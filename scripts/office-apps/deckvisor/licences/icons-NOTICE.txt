@@ -1,0 +1,9 @@
+Deckvisor's interface icons come from craft-ui (crates/ui-contract/icons in https://github.com/storytold/craft-libs), which embeds
+files of four icon sets. The files are unchanged, except for glyphs craft-ui draws itself under MIT OR Apache-2.0.
+
+  Lucide 1.63.0          https://github.com/lucide-icons/lucide   ISC; icons derived from Feather: MIT
+  Phosphor Icons 2.0.8   https://github.com/phosphor-icons/core   MIT
+  IBM Carbon 11.91.0     https://github.com/carbon-design-system/carbon   Apache-2.0
+  Tabler Icons 3.50.0    https://github.com/tabler/tabler-icons   MIT
+
+Insert > Icons offers Lucide 1.56.0 paths (commit 440a1e1dfb1e712505308da46bead3c28b1f1398), under the same Lucide licence.

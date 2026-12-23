@@ -152,6 +152,16 @@ export const useUpdater = create<UpdaterState>((set, get) => ({
     // 버튼은 누른 뒤 원격 PC 판 조회(IPC)를 기다렸다 여기 온다 — 그 사이 여러 번 누르면 같은 조회 결과로 여러 번 불린다.
     if (!update || status !== "available") return;
     set({ status: "downloading", progress: 0, error: null });
+    // 설치는 앱을 끝낸다 — 오피스 도구 창의 저장 안 한 문서가 말없이 사라진다. 조회가 실패하면 업데이트를 막지는 않는다(문서 창이 없는 것이 보통이다).
+    const unsaved = await ipc.officeAppUnsaved().catch((e: unknown) => {
+      console.error("office_app_unsaved", e);
+      return [];
+    });
+    if (unsaved.length > 0) {
+      set({ status: "available" });
+      useUi.getState().pushToast("error", currentMessages().officeApp.updateBlocked(unsaved.join(", ")));
+      return;
+    }
     // Windows 는 플러그인의 install() 을 쓰지 않는다. 그 install 은 설치 프로그램을 띄우고 UAC 승인 여부와 무관하게
     // `std::process::exit(0)` 한다(tauri-plugin-updater 2.10.1 updater.rs). 예전에는 그 앞에서 prepare_relaunch 로 원격
     // 수신까지 내렸다 — 2026-12-07 원격으로 쓰던 PC 에서 UAC 를 누를 사람이 없어 설치는 시작도 안 되고 앱·원격 수신만

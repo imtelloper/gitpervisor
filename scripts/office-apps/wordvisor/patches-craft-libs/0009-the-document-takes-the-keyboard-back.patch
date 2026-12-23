@@ -1,0 +1,365 @@
+`focus::keyboard_belongs_to(ctx, document)`: the app names its document each pass, and at the end of the pass, after every other move of the
+focus, the document takes the keyboard unless a text field, a dialog or an open menu has it (runtime/focus/home.rs). A control the user walked
+to with Tab, F6 or the menu-bar keys keeps it until Escape. Escape in a field outside every layer gives it back; when that Escape first closed
+the field's list, the field takes it too, so what was typed is not committed. On a page without a document Escape leaves the field and the next
+one is the window's. The pass runs again, so the same frame carries the input-method output the browser's hidden input needs.
+`ui.accessTree` also says where each node is and whether it is greyed out (used by our checks).
+
+---
+diff --git a/crates/automation/src/control.rs b/crates/automation/src/control.rs
+index 2bab7eecefa4e85654944606f8c3c48feea8bb1a..6ee1816aad8d56374ade7f36cf54359c68f75923 100644
+--- a/crates/automation/src/control.rs
++++ b/crates/automation/src/control.rs
+@@ -373,6 +373,13 @@ impl ControlChannel {
+                 if let Some(value) = node.value() {
+                     entry["value"] = json!(value);
+                 }
++                // Where a client clicks it, in points of the window, and whether it takes the click.
++                if let Some(rect) = node.bounds() {
++                    entry["rect"] = json!([rect.x0.round(), rect.y0.round(), rect.x1.round(), rect.y1.round()]);
++                }
++                if node.is_disabled() {
++                    entry["disabled"] = json!(true);
++                }
+                 if let Some(selection) = node.text_selection() {
+                     entry["textSelection"] = json!({
+                         "anchor": {"node": selection.anchor.node.0, "character": selection.anchor.character_index},
+diff --git a/crates/ui-contract/src/runtime/focus.rs b/crates/ui-contract/src/runtime/focus.rs
+index df8c16e079ecfdb62dddcbb3205ea02bc2c1ce5b..061e00ea4f3fc185f17d9b0a34197bca37698a07 100644
+--- a/crates/ui-contract/src/runtime/focus.rs
++++ b/crates/ui-contract/src/runtime/focus.rs
+@@ -4,6 +4,7 @@
+ //! egui's focus sits on an arena root. The focused member or part is runtime data keyed by that root, and
+ //! every focus read of component code goes through `is_focused`.
+ 
++mod home;
+ mod nav;
+ mod policy;
+ mod press;
+@@ -28,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ pub use crate::runtime::keys::Intents;
+ pub use craft_behavior::{Letters, Roving};
++pub use home::keyboard_belongs_to;
+ pub use policy::{
+     ActivateKeys, DeleteRouting, DialogFocus, EditSet, EndKey, EnterRule, FocusPolicy, FocusRequest, FocusTarget, Initial, KeepKeys, KeyUse,
+     NudgeMods, TabReach,
+@@ -280,6 +282,8 @@ pub(crate) struct State {
+     last_drafts: Vec<Id>,
+     /// This viewport's `begin` ran and its `end` has not: a commit asked for now applies to the running pass.
+     in_pass: bool,
++    /// The document's claim on the keyboard (`keyboard_belongs_to`).
++    home: home::Home,
+ }
+ 
+ fn viewport(ctx: &Context) -> ViewportId {
+@@ -978,6 +982,7 @@ pub fn take_for_bar(ctx: &Context, bar: Id, target: FocusTarget) {
+         if held.is_some() || state.bar_return.is_none() {
+             state.bar_return = held.map(|held| (bar, held));
+         }
++        state.home.walked = true;
+     });
+     request(ctx, target);
+ }
+@@ -1154,6 +1159,11 @@ pub fn has(ctx: &Context, id: Id) -> bool {
+     focused_rec(ctx).is_some_and(|rec| rec.stop.id == id)
+ }
+ 
++/// Keeps the focus on the control assistive technology chose, as on one the user walked to with the keyboard.
++pub(crate) fn chosen_by_access(ctx: &Context) {
++    with(ctx, |state| state.home.walked = true);
++}
++
+ /// Applies `target` now, for an AccessKit `Focus` action, which moves focus in the pass that carries it.
+ pub(crate) fn request_now(ctx: &Context, target: FocusTarget) {
+     let acts = with(ctx, |state| state.apply_target(target));
+@@ -1594,8 +1604,20 @@ pub(crate) fn end(ctx: &Context) {
+     let focused = egui_focus::focused(ctx);
+     let on_app_widget = focused.is_some_and(app_widget);
+     let frame = crate::runtime::egui::pass::frame_nr(ctx, viewport);
+-    let acts = with(ctx, |state| nav::end(state, focused, on_app_widget, frame));
++    let facts = home::facts(ctx);
++    let (acts, home) = with(ctx, |state| nav::end(state, focused, on_app_widget, frame, facts));
+     apply(ctx, acts);
++    let cancels = with(ctx, |state| std::mem::take(&mut state.home.cancel_field));
++    if cancels {
++        crate::runtime::keys::cancel_field(ctx);
++    }
++    // The document shows its caret and gives the platform its input-method output in the frame that hands it the keyboard.
++    let home = home || cancels;
++    if home && crate::runtime::egui::sizing::discardable(ctx) {
++        crate::runtime::egui::sizing::request_discard(ctx, crate::runtime::egui::sizing::Rerun::App("the document takes the keyboard"));
++    } else if home {
++        crate::runtime::egui::repaint::request_of(ctx, viewport);
++    }
+     settle_given(ctx, app_widget);
+     // Escape over a captured framework press or drag cancels it (`frame::begin_pass`), whatever egui has focused.
+     let captured = crate::runtime::pointer::press_captured(ctx) || crate::runtime::drag::running(ctx);
+diff --git a/crates/ui-contract/src/runtime/focus/home.rs b/crates/ui-contract/src/runtime/focus/home.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0ceb0e0979852a0e169b1d2b3de827b7851e084
+--- /dev/null
++++ b/crates/ui-contract/src/runtime/focus/home.rs
+@@ -0,0 +1,139 @@
++//! The document's claim on the keyboard: a window whose app asks for it ([`keyboard_belongs_to`]) gives the keyboard
++//! to its document whenever no text field, dialog or open menu has it.
++
++use super::{Act, State, StopRec, with};
++use craft_behavior::ScopeKind;
++use egui::{Context, Id};
++
++/// Says, for the running pass, that the keyboard is the `document`'s, the component that takes it at the pass's end when
++/// nothing else needs it: focus is nowhere, or on a control that types nothing (a button a press or a closed
++/// menu left it on). Fields, dialogs and open menus keep it; so does a control the user walked to with Tab, F6 or the
++/// menu-bar keys, until Escape. Escape in a field outside every layer (a ribbon box, a pane's search) gives it back too.
++/// Where the platform takes text only from a focused editor (a browser's hidden input), typing is lost otherwise.
++/// With `None` (a page that shows no document) only the last rule holds: Escape in a field leaves the field, and the next
++/// one is the window's.
++pub fn keyboard_belongs_to(ctx: &Context, document: Option<Id>) {
++    if !crate::runtime::measure::active(ctx) {
++        with(ctx, |state| state.home.asked = Some(document));
++    }
++}
++
++/// What the state keeps for the claim.
++#[derive(Default)]
++pub(super) struct Home {
++    /// What the app said in the running pass: the document, or that none shows.
++    asked: Option<Option<Id>>,
++    /// The keyboard moved the focus to where it is, in no layer: it stays there.
++    pub(super) walked: bool,
++    /// A popup or a modal was open at the end of the last pass: an Escape of this pass was for it.
++    layers_before: bool,
++    /// The Escape pressed in a field.
++    escaped: Option<Escaped>,
++    /// The Escape closed the field's list: the field takes it too, in the next pass, before it lets the keyboard go.
++    pub(super) cancel_field: bool,
++    /// Passes in a row that gave the document the focus and did not find it there afterwards.
++    tries: u8,
++}
++
++/// An Escape pressed in a field: the frame, and whether it went to a list the field had open, which goes away in the next
++/// frame.
++#[derive(Clone, Copy)]
++struct Escaped {
++    field: Id,
++    frame: u64,
++    list: bool,
++}
++
++/// What the end hook reads for the claim before it takes the state lock.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct HomeFacts {
++    /// A popup or a modal is open, the framework's or egui's.
++    pub(super) layers: bool,
++    /// A pointer button is down, or a press or a drag runs: the release decides.
++    pub(super) held: bool,
++    /// Escape was pressed in this pass.
++    pub(super) escaped: bool,
++    /// egui's focus is on a text edit the app drew itself.
++    pub(super) host_text: bool,
++}
++
++pub(super) fn facts(ctx: &Context) -> HomeFacts {
++    HomeFacts {
++        layers: crate::runtime::overlay::popup_or_modal_shown(ctx) || crate::runtime::egui::areas::popup_open(ctx),
++        held: crate::runtime::egui::input::button_down(ctx)
++            || crate::runtime::pointer::press_captured(ctx)
++            || crate::runtime::drag::running(ctx),
++        escaped: !crate::runtime::keys::escape_places(ctx).is_empty(),
++        host_text: ctx.text_edit_focused(),
++    }
++}
++
++impl State {
++    /// Whether `rec` sits in a dialog, a popup or a menu that is still open.
++    pub(super) fn in_open_layer(&self, rec: &StopRec) -> bool {
++        let mut at = rec.scope;
++        while let Some(id) = at {
++            let Some(scope) = self.scopes.get(&id).or_else(|| self.last_scopes.get(&id)) else { return false };
++            if scope.closing {
++                return false;
++            }
++            if matches!(scope.policy.kind, ScopeKind::Dialog | ScopeKind::Popup | ScopeKind::Menu) {
++                return true;
++            }
++            at = scope.parent;
++        }
++        false
++    }
++
++    /// The move that gives the document the keyboard, once the pass's other moves left the focus on `focused`.
++    pub(super) fn home_move(&mut self, focused: Option<Id>, facts: HomeFacts) -> Vec<Act> {
++        let asked = std::mem::take(&mut self.home.asked);
++        let layers_before = std::mem::replace(&mut self.home.layers_before, facts.layers);
++        let document = match asked {
++            None => return Vec::new(),
++            Some(None) => None,
++            Some(Some(id)) => {
++                let own = self.stops.iter().find(|rec| rec.stop.key() == (id, None));
++                // A document this pass did not show takes nothing.
++                let Some(rec) = own.or_else(|| self.stops.iter().find(|rec| rec.stop.id == id)) else { return Vec::new() };
++                Some(rec.clone())
++            }
++        };
++        self.focus_now = focused;
++        let held = self.stop_of_focus();
++        // The document's own parts (its editor, the handles of a frame) count as the document.
++        if let Some(document) = &document
++            && (focused == Some(document.stop.root) || held.as_ref().is_some_and(|rec| rec.stop.id == document.stop.id))
++        {
++            self.home.walked = false;
++            self.home.tries = 0;
++            return Vec::new();
++        }
++        let types = facts.host_text || held.as_ref().is_some_and(|rec| rec.stop.text);
++        if facts.escaped {
++            self.home.escaped = focused.filter(|_| types).map(|field| Escaped { field, frame: self.frame, list: layers_before });
++        }
++        if facts.layers || facts.held || self.pending.is_some() || held.as_ref().is_some_and(|rec| self.in_open_layer(rec)) {
++            return Vec::new();
++        }
++        let left = self.home.escaped.filter(|escaped| focused == Some(escaped.field) && self.frame <= escaped.frame + 2);
++        if types && left.is_some_and(|escaped| escaped.list) {
++            // Without its Escape the field would commit what was typed as it loses the keyboard.
++            self.home.escaped = left.map(|escaped| Escaped { list: false, frame: self.frame, ..escaped });
++            self.home.cancel_field = true;
++            return Vec::new();
++        }
++        let Some(document) = document else {
++            return focused.filter(|_| types && left.is_some()).map(Act::Surrender).into_iter().collect();
++        };
++        let stays = if types { left.is_none() } else { focused.is_some() && self.home.walked && !(facts.escaped && !layers_before) };
++        // Something that takes the focus back in every pass must not keep the window running.
++        if stays || self.home.tries >= 4 {
++            return Vec::new();
++        }
++        self.home.walked = false;
++        self.home.escaped = None;
++        self.home.tries += 1;
++        self.focus_stop_in_place(document)
++    }
++}
+diff --git a/crates/ui-contract/src/runtime/focus/nav.rs b/crates/ui-contract/src/runtime/focus/nav.rs
+index ed17008234dbb06c695401d66fef940be68fad5b..46632a7463ab1967e7f12fd937d88a8687d3e274 100644
+--- a/crates/ui-contract/src/runtime/focus/nav.rs
++++ b/crates/ui-contract/src/runtime/focus/nav.rs
+@@ -1013,7 +1013,12 @@ pub(super) fn begin(state: &mut State, input: BeginIn) -> (Vec<Act>, Vec<String>
+         acts.extend(moved);
+         announcements.extend(said);
+     }
++    // A move inside an open menu or dialog is over with it; one along the window's own controls holds.
++    if state.press.by_keys && state.stop_of_focus().is_some_and(|rec| !state.in_open_layer(&rec)) {
++        state.home.walked = true;
++    }
+     if let Some(at) = &input.press {
++        state.home.walked = false;
+         state.classify_press(at);
+     }
+     (acts, announcements)
+@@ -1021,7 +1026,8 @@ pub(super) fn begin(state: &mut State, input: BeginIn) -> (Vec<Act>, Vec<String>
+ 
+ /// The end hook's focus moves, and the record the next input hook reads.
+ /// `on_app_widget`: `focused` is an app's own widget (`State::app_widget`).
+-pub(super) fn end(state: &mut State, focused: Option<Id>, on_app_widget: bool, frame: u64) -> Vec<Act> {
++/// Returns the moves, and whether the last one gives the document the keyboard (`home`).
++pub(super) fn end(state: &mut State, focused: Option<Id>, on_app_widget: bool, frame: u64, facts: super::home::HomeFacts) -> (Vec<Act>, bool) {
+     // The moves below belong to the next frame's passes.
+     state.frame = frame + 1;
+     let mut acts = state.apply_press(focused, on_app_widget);
+@@ -1036,10 +1042,16 @@ pub(super) fn end(state: &mut State, focused: Option<Id>, on_app_widget: bool, f
+             None => state.removed_focus(focused).unwrap_or_default(),
+         };
+     }
+-    let now = acts.last().map_or(focused, |act| match act {
+-        Act::Focus(id, _) => Some(*id),
+-        Act::Surrender(_) => None,
+-    });
++    let after = |acts: &[Act]| {
++        acts.last().map_or(focused, |act| match act {
++            Act::Focus(id, _) => Some(*id),
++            Act::Surrender(_) => None,
++        })
++    };
++    let home = state.home_move(after(&acts), facts);
++    let given = !home.is_empty();
++    acts.extend(home);
++    let now = after(&acts);
+     state.focus_now = now;
+     state.focused.retain(|root, _| Some(*root) == now);
+     let stop = state.stop_of_focus().map(|rec| rec.stop);
+@@ -1061,7 +1073,7 @@ pub(super) fn end(state: &mut State, focused: Option<Id>, on_app_widget: bool, f
+         host_text: false,
+         label_selection: false,
+     };
+-    acts
++    (acts, given)
+ }
+ 
+ /// Applies a roving move of the group that `from` belongs to. `None` when `from` is no group member or the
+diff --git a/crates/ui-contract/src/runtime/keys.rs b/crates/ui-contract/src/runtime/keys.rs
+index 2592b56c5adbb81e31d917a36d2058841b331819..681474f34c8cda52c2e85ece970b779e5c8302d4 100644
+--- a/crates/ui-contract/src/runtime/keys.rs
++++ b/crates/ui-contract/src/runtime/keys.rs
+@@ -112,6 +112,12 @@ pub fn escape_places(ctx: &Context) -> Vec<usize> {
+     current(ctx, |stage| stage.escape_places.clone())
+ }
+ 
++/// The Escape that closed the focused field's list is the field's too: it takes a `Cancel` in the next pass, which gives
++/// up what was typed.
++pub(crate) fn cancel_field(ctx: &Context) {
++    current(ctx, |stage| stage.cancel_field = true);
++}
++
+ /// A menu-bar key of an in-window bar (spec 9.7). F10 reaches the bar on every OS; Alt keys only off a Mac.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum MenuKey {
+@@ -529,6 +535,8 @@ pub(crate) struct Stage {
+     /// The Escapes that windows opened from this one handed on (`intents::hand_on_cancel`), by their modifiers: the next
+     /// pass's `Cancel`s.
+     handed_cancels: Vec<Mods>,
++    /// The focused field takes a `Cancel` in the next pass (`cancel_field`).
++    cancel_field: bool,
+     /// How many lent keys session members have taken (`lend`), counted over the viewport's life.
+     lent_taken: u64,
+     /// The pane moves that menu, palette or automation fires of `NavCommand` asked for: `true` is forward.
+diff --git a/crates/ui-contract/src/runtime/keys/route.rs b/crates/ui-contract/src/runtime/keys/route.rs
+index 51177ba01e5c270c5a33c82f9c5b1b21baaec070..7e09801afdf963d4068912f919950fecf1d79746 100644
+--- a/crates/ui-contract/src/runtime/keys/route.rs
++++ b/crates/ui-contract/src/runtime/keys/route.rs
+@@ -287,6 +287,10 @@ pub(crate) fn begin(ctx: &Context, press_captured: bool) -> EscapeRouting {
+         routed.entry(focused).or_default().items.push(Item { intent: Intent::Cancel, horizontal: false, source, reported: None });
+         cancel_mods = Some(escape.mods);
+     }
++    if current(ctx, |stage| std::mem::take(&mut stage.cancel_field)) && target.as_ref().is_some_and(|rec| rec.stop.text) {
++        push(&mut routed, focused, Intent::Cancel, false);
++        cancel_mods = Some(Mods::NONE);
++    }
+     // The Escapes the windows opened from this one handed on are the window's. A modal that opened meanwhile blocks the
+     // window they were pressed in, so they reach nothing.
+     let handed = current(ctx, |stage| std::mem::take(&mut stage.handed_cancels));
+@@ -1266,6 +1270,7 @@ fn route_access(
+     if node.focusable && nodes.contains_key(&request.node()) && !request.scrolls() {
+         let target = node.part.map_or(focus::FocusTarget::Id(node.owner), |part| focus::FocusTarget::Part(node.owner, part));
+         focus::request_now(ctx, target);
++        focus::chosen_by_access(ctx);
+     }
+     if matches!(request.kind(), ActionKind::Click) {
+         routed.entry(owner).or_default().access_click = Some(node.part);
+diff --git a/crates/ui-contract/src/runtime/overlay.rs b/crates/ui-contract/src/runtime/overlay.rs
+index 960bf91295d095f45731b585be7933f0a216f9e4..54bf1dd095abbe7ae1f359f62cb061cf681cd6a2 100644
+--- a/crates/ui-contract/src/runtime/overlay.rs
++++ b/crates/ui-contract/src/runtime/overlay.rs
+@@ -516,6 +516,12 @@ pub(crate) fn popup_or_modal_open(ctx: &Context) -> bool {
+     with_pass(ctx, |pass| pass.last.iter().any(|entry| !entry.exiting && entry.rank.takes_keys()))
+ }
+ 
++/// Whether the running pass has shown a popup or a modal so far, for the end hook, which reads the pass that ends and not
++/// the one before.
++pub(crate) fn popup_or_modal_shown(ctx: &Context) -> bool {
++    with_pass(ctx, |pass| pass.current.iter().any(|entry| !entry.exiting && entry.rank.takes_keys()))
++}
++
+ /// The popups and modals shown last frame by rank, leaving out the layers that take keys only for their focus scope (a
+ /// floating panel).
+ pub(crate) fn popup_layers(ctx: &Context) -> Vec<Id> {

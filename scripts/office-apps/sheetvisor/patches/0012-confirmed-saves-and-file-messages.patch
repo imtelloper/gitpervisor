@@ -1,0 +1,1469 @@
+The page says when a save is on disk, and the messages about files are Korean.
+
+- `gpv:saved`: New, Open and Close after "Save" in Save Changes? wait for it, and so does replacing a workbook whose last save is still on its
+  way. On `gpv:unsaved` everything is as before the question. A failed save that the page tries again later is recognised.
+- `gpv:replaced` after New, a dropped file and Close, and when a file the page handed over could not be opened.
+- Ctrl+S, Ctrl+Shift+S and F12 work while a cell, the formula bar or a text box is being edited, also while an input method composes (eframe
+  doesn't pass those keys on). Typing that isn't entered yet counts as unsaved.
+- Keys pressed in one slow frame with the letter that opens the cell editor, or in a frame skipped while a workbook's font comes in, were
+  lost: they wait for the next frame.
+- `i18n/ko_messages.rs`: Korean for import notes, open errors and password messages, matched as templates. Import notes go to the info bar
+  with a Details button instead of a message box on each open. An .xlsb no longer claims to hold macros.
+- A text file larger than a sheet says what was left out. Dropped CP949 files are read like opened ones.
+- Password fields take the focus. Bottom-aligned text in fonts with a wide line gap (Calibri) sits lower, so the tops of Hangul aren't cut.
+- The English sample workbook is gone.
+
+---
+diff --git a/apps/gridcraft-web/Cargo.toml b/apps/gridcraft-web/Cargo.toml
+index 6770c0388a43d0bf47e069650ca33896e5ab0688..6c132f2a5bb151a98ce5eded5cfaf506fe7c9d88 100644
+--- a/apps/gridcraft-web/Cargo.toml
++++ b/apps/gridcraft-web/Cargo.toml
+@@ -28,4 +28,4 @@ rfd = { workspace = true }
+ wasm-bindgen = "0.2"
+ wasm-bindgen-futures = "0.4"
+ js-sys = "0.3"
+-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlCanvasElement", "HtmlAnchorElement", "HtmlIFrameElement", "Blob", "BlobPropertyBag", "Url", "Location", "CssStyleDeclaration", "Clipboard", "ClipboardItem", "Navigator", "MessageEvent", "UrlSearchParams", "AddEventListenerOptions", "Storage", "CustomEvent", "CustomEventInit"] }
++web-sys = { version = "0.3", features = ["Window", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlCanvasElement", "HtmlAnchorElement", "HtmlIFrameElement", "Blob", "BlobPropertyBag", "Url", "Location", "CssStyleDeclaration", "Clipboard", "ClipboardItem", "Navigator", "MessageEvent", "UrlSearchParams", "AddEventListenerOptions", "Storage", "CustomEvent", "CustomEventInit", "KeyboardEvent"] }
+diff --git a/apps/gridcraft-web/src/host.rs b/apps/gridcraft-web/src/host.rs
+index 4a02c233f293ea80ea4ded9964648f18155ab2b4..8f67e9875ce8948d882f3141d90a47e1dbd77363 100644
+--- a/apps/gridcraft-web/src/host.rs
++++ b/apps/gridcraft-web/src/host.rs
+@@ -9,15 +9,16 @@
+ //!   for. Otherwise the bytes are the file `name` the page knows (`app::hosted` in the UI crate decides).
+ //! - `gridcraft:dirty` `{ dirty }` when unsaved changes appear or go away, `gridcraft:failed` `{ error }` when the app
+ //!   couldn't start.
+-//! - `gpv:unsaved` (from the page) `{ name }`: that save never reached a file (its dialog was cancelled, or writing failed),
+-//!   so the workbook has unsaved changes again.
++//! - `gpv:saved` and `gpv:unsaved` (from the page) `{ name }`: that save is on disk, or never reached a file (its dialog was
++//!   cancelled, or writing failed) and the workbook has unsaved changes again. New, Open and Close after Save wait for it.
++//! - `gpv:replaced`, without detail: the window holds a new workbook, a sample or a dropped file, not the page's file.
+ //! - `gpv:pick`, without detail: File › Open. The page asks for the file, since a browser picker doesn't tell its path.
+ 
+ use std::cell::{Cell, RefCell};
+ use std::collections::HashMap;
+ use std::rc::Rc;
+ 
+-use gridcraft_ui_egui::{Inbox, Services, SheetApp, Unsaved};
++use gridcraft_ui_egui::{HostEvent, HostEvents, Inbox, Services, SheetApp};
+ use wasm_bindgen::closure::Closure;
+ use wasm_bindgen::{JsCast as _, JsValue};
+ 
+@@ -31,6 +32,8 @@ pub struct Bridge {
+     canvas: web_sys::HtmlCanvasElement,
+     /// The last state reported, so a repeat isn't sent.
+     dirty: Rc<Cell<Option<bool>>>,
++    /// An input method is composing: the first syllable of an entry is not in the cell editor yet.
++    composing: Rc<Cell<bool>>,
+     /// How each text file the page sent was written, by name: Save writes it the same way.
+     text_forms: Rc<RefCell<HashMap<String, TextForm>>>,
+ }
+@@ -40,6 +43,7 @@ impl Bridge {
+         (canvas.get_attribute("data-host").as_deref() == Some("page")).then(|| Self {
+             canvas: canvas.clone(),
+             dirty: Rc::default(),
++            composing: Rc::default(),
+             text_forms: Rc::default(),
+         })
+     }
+@@ -49,15 +53,33 @@ impl Bridge {
+         let inbox = Inbox::default();
+         services.host_inbox = Some(inbox.clone());
+         self.listen(inbox, ctx.clone());
+-        let unsaved = Unsaved::default();
+-        services.host_unsaved = Some(unsaved.clone());
+-        self.on("gpv:unsaved", move |detail| {
+-            unsaved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file_name(&text_field(detail, "name")));
+-            ctx.request_repaint();
+-        });
++        let events = HostEvents::default();
++        services.host_events = Some(events.clone());
++        for (kind, event) in [("gpv:saved", HostEvent::Saved as fn(String) -> HostEvent), ("gpv:unsaved", HostEvent::Unsaved)] {
++            let (events, ctx) = (events.clone(), ctx.clone());
++            self.on(kind, move |detail| {
++                events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event(file_name(&text_field(detail, "name"))));
++                ctx.request_repaint();
++            });
++        }
++        hear_save_keys_of_an_input_method(events, ctx.clone());
++        for (kind, composing) in [("compositionstart", true), ("compositionend", false)] {
++            let (state, ctx) = (self.composing.clone(), ctx.clone());
++            on_document(kind, move |_: web_sys::Event| {
++                state.set(composing);
++                ctx.request_repaint();
++            });
++        }
++        let bridge = self.clone();
++        services.host_replaced = Some(Box::new(move || {
++            if let Err(e) = bridge.post("gpv:replaced", &[]) {
++                log::error!("couldn't tell the page about the new workbook: {e}");
++            }
++        }));
+         let bridge = self.clone();
+         services.host_save = Some(Box::new(move |name: &str, bytes: &[u8], save_as: bool| {
+-            let form = bridge.text_forms.borrow().get(name).copied();
++            // A text file that is new gets the form Korean Excel reads.
++            let form = bridge.text_forms.borrow().get(name).copied().or_else(|| crate::text_file::is_text_file(name).then_some(TextForm::EXPORT));
+             let written = form.map(|form| form.write(bytes));
+             bridge.post_save(name, written.as_deref().unwrap_or(bytes), save_as, false)
+         }));
+@@ -90,9 +112,9 @@ impl Bridge {
+         }
+     }
+ 
+-    /// After each frame: tells the page when unsaved changes appear or go away.
++    /// After each frame: tells the page when unsaved changes appear or go away. An entry being typed is one.
+     pub fn sync(&self, app: &SheetApp) {
+-        let dirty = app.session.documents().iter().any(|d| d.is_dirty());
++        let dirty = app.session.documents().iter().any(|d| d.is_dirty()) || app.has_unentered_text() || self.composing.get();
+         // Recorded before the send: the page answers while the event is still running.
+         let before = self.dirty.replace(Some(dirty));
+         if before != Some(dirty)
+@@ -123,8 +145,19 @@ impl Bridge {
+         self.canvas.dispatch_event(&event).map(|_| ()).map_err(error)
+     }
+ 
++    /// The bytes of the page's file for the engine: a text file as UTF-8, its own form remembered for saving under this name.
++    fn read_file(&self, name: &str, bytes: Vec<u8>) -> Vec<u8> {
++        match crate::text_file::read(name, &bytes) {
++            Some((form, text)) => {
++                self.text_forms.borrow_mut().insert(name.to_string(), form);
++                text
++            }
++            None => bytes,
++        }
++    }
++
+     fn listen(&self, inbox: Inbox, ctx: egui::Context) {
+-        let text_forms = self.text_forms.clone();
++        let bridge = self.clone();
+         self.on("gridcraft:open", move |detail| {
+             let bytes = field(detail, "bytes");
+             let bytes = if bytes.is_instance_of::<js_sys::ArrayBuffer>() { js_sys::Uint8Array::new(&bytes).into() } else { bytes };
+@@ -133,15 +166,14 @@ impl Bridge {
+                 return;
+             };
+             if bytes.length() > MAX_OPEN_BYTES {
+-                log::error!("the page sent {} bytes, over the {} MiB limit; not opened", bytes.length(), MAX_OPEN_BYTES >> 20);
++                bridge.post_failed(crate::page::language().tr("This file is over 512 MB, which is more than Sheetvisor can open."));
++                if let Err(e) = bridge.post("gpv:replaced", &[]) {
++                    log::error!("couldn't tell the page that the file isn't open: {e}");
++                }
+                 return;
+             }
+             let name = file_name(&text_field(detail, "name"));
+-            let mut bytes = bytes.to_vec();
+-            if let Some((form, text)) = crate::text_file::read(&name, &bytes) {
+-                text_forms.borrow_mut().insert(name.clone(), form);
+-                bytes = text;
+-            }
++            let bytes = bridge.read_file(&name, bytes.to_vec());
+             inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name, bytes));
+             ctx.request_repaint();
+         });
+@@ -157,6 +189,36 @@ impl Bridge {
+     }
+ }
+ 
++/// Ctrl+S, Ctrl+Shift+S and F12 while an input method composes: eframe keeps the keys of a composition from egui, so Hangul
++/// typed right up to Ctrl+S would neither be saved nor say so. Leaving the input for a moment makes the browser commit the
++/// composition, which reaches the app before the save does.
++fn hear_save_keys_of_an_input_method(events: HostEvents, ctx: egui::Context) {
++    on_document("keydown", move |key: web_sys::KeyboardEvent| {
++        let save = (key.ctrl_key() || key.meta_key()) && !key.alt_key() && key.code() == "KeyS";
++        if !(key.is_composing() || key.key_code() == 229) || !(save || key.code() == "F12") {
++            return;
++        }
++        key.prevent_default();
++        let document = web_sys::window().and_then(|w| w.document());
++        if let Some(input) = document.and_then(|d| d.active_element()).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
++            let _ = input.blur().and_then(|()| input.focus());
++        }
++        let event = HostEvent::SaveKey { save_as: !save || key.shift_key() };
++        events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event);
++        ctx.request_repaint();
++    });
++}
++
++/// Hears the document's `kind` events, before anything else on the page does, for as long as the page lives.
++fn on_document<E: wasm_bindgen::convert::FromWasmAbi + 'static>(kind: &str, handler: impl Fn(E) + 'static) {
++    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
++    let listener = Closure::<dyn Fn(E)>::new(handler);
++    match document.add_event_listener_with_callback_and_bool(kind, listener.as_ref().unchecked_ref(), true) {
++        Ok(()) => listener.forget(),
++        Err(e) => log::error!("couldn't listen for {kind}: {e:?}"),
++    }
++}
++
+ fn field(detail: &JsValue, key: &str) -> JsValue {
+     js_sys::Reflect::get(detail, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
+ }
+diff --git a/apps/gridcraft-web/src/text_file.rs b/apps/gridcraft-web/src/text_file.rs
+index a2f46734e25e351b56f8b930e9334712d99663c1..660f8f3e89d17c27519da57f091590001f3effd3 100644
+--- a/apps/gridcraft-web/src/text_file.rs
++++ b/apps/gridcraft-web/src/text_file.rs
+@@ -91,7 +91,7 @@ impl TextForm {
+     }
+ }
+ 
+-fn is_text_file(name: &str) -> bool {
++pub fn is_text_file(name: &str) -> bool {
+     let name = name.to_lowercase();
+     [".csv", ".tsv", ".tab", ".txt"].iter().any(|ext| name.ends_with(ext))
+ }
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index d30cafcf319ec8dce33902d0a8a9553982596941..e8a011aa98f55df85c358029a8bb9e79d473b4ec 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -113,6 +113,8 @@ impl eframe::App for WebShell {
+                 let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped.xlsx".into());
+                 match f.bytes_async().await {
+                     Ok(bytes) => {
++                        // Its own encoding is not remembered: it will be a new file, and one of this name may still be open.
++                        let bytes = crate::text_file::read(&name, &bytes).map_or(bytes, |(_, text)| text);
+                         inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes));
+                         ctx.request_repaint();
+                     }
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 106ad04705b8feb634845a4fb8c5f24e51cc6445..0c820d850518cfb2fd680c72c24285c6685335aa 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -122,7 +122,8 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
+     let i = s.add_document(doc);
+     // The decrypted-workbook notice is for the info bar, not a message box.
+     let shown: Vec<&str> = warnings.iter().map(String::as_str).filter(|w| *w != crate::io::DECRYPTED_NOTICE).collect();
+-    if !shown.is_empty() {
++    // A host window shows them in the info bar, from the result: they come up each time the file is opened.
++    if !shown.is_empty() && p.get("hostFile").is_none() {
+         let mut message = shown.iter().take(5).copied().collect::<Vec<_>>().join("\n\n");
+         if shown.len() > 5 {
+             message.push_str(&format!("\n\n{} additional import warnings.", shown.len() - 5));
+diff --git a/crates/engine/src/sample.rs b/crates/engine/src/sample.rs
+index d7f248593839325d35e14be84d260db274853471..bb57bc2188c96dbd237ec2b8d86941cc2fbbc6b2 100644
+--- a/crates/engine/src/sample.rs
++++ b/crates/engine/src/sample.rs
+@@ -1,16 +1,18 @@
+ //! Sample workbooks built in code (original content), for the start screen, demos, README
+ //! screenshots and tests.
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ use std::sync::Arc;
+ 
+ use gridcraft_model::{Sheet, Workbook};
++#[cfg(not(target_arch = "wasm32"))]
+ use serde_json::json;
+ 
+ use crate::{DocState, Session};
+ 
+-/// The browser build carries one.
++/// The browser build carries none: they are in English throughout.
+ #[cfg(target_arch = "wasm32")]
+-pub const SAMPLES: &[(&str, &str)] = &[("sales", "Quarterly Sales Dashboard")];
++pub const SAMPLES: &[(&str, &str)] = &[];
+ #[cfg(not(target_arch = "wasm32"))]
+ pub const SAMPLES: &[(&str, &str)] = &[("budget", "Household Budget"), ("sales", "Quarterly Sales Dashboard"), ("grades", "Gradebook")];
+ 
+@@ -34,6 +36,7 @@ pub fn build(name: &str) -> Option<Workbook> {
+     let ok = match name {
+         #[cfg(not(target_arch = "wasm32"))]
+         "budget" => budget(&mut s),
++        #[cfg(not(target_arch = "wasm32"))]
+         "sales" => sales(&mut s),
+         #[cfg(not(target_arch = "wasm32"))]
+         "grades" => grades(&mut s),
+@@ -50,6 +53,7 @@ pub fn build(name: &str) -> Option<Workbook> {
+     Some(wb)
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ fn run(s: &mut Session, id: &str, p: serde_json::Value) -> bool {
+     match s.execute(id, p) {
+         Ok(_) => true,
+@@ -60,6 +64,7 @@ fn run(s: &mut Session, id: &str, p: serde_json::Value) -> bool {
+     }
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ fn sales(s: &mut Session) -> bool {
+     let rows = json!([
+         ["Region", "Q1", "Q2", "Q3", "Q4", "Total", "Growth", "Trend"],
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index e5d7b9c0e09b5fddfe7c3781990797768c305509..c9e6be4266acb0eb0ad4656bb9d2fa3bbdf404af 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -64,6 +64,8 @@ impl SheetApp {
+             fonts_bound: Vec::new(),
+             fonts_seen: (0, 0),
+             fonts_rebind: false,
++            held_input: Vec::new(),
++            held_focus: None,
+             fonts_han: None,
+             effective_dark: false,
+             desktop_theme: desktop_theme::DesktopTheme::default(),
+@@ -150,7 +152,7 @@ impl SheetApp {
+         updates_ui::tick(self, ctx);
+         // Files read asynchronously (web file picker, dropped files).
+         self.drop_unanswered_command();
+-        self.take_back_failed_saves();
++        self.poll_host_events(ctx);
+         self.poll_async_opens();
+         self.autosave(ctx);
+         self.update_title(ctx);
+@@ -165,7 +167,12 @@ impl SheetApp {
+         if self.session.active().is_none() && !self.native_windows {
+             self.session.new_workbook();
+             self.name_for_host();
++            // The blank workbook the window starts with is not news: the page may be reading its file just now.
++            if self.host.started {
++                self.tell_host_replaced();
++            }
+         }
++        self.host.started = true;
+     }
+ 
+     /// Window title, next to the close/autosave state: `ViewportCommand::Title` is valid outside a
+@@ -204,13 +211,33 @@ impl SheetApp {
+         ctx.request_repaint();
+     }
+ 
++    /// Gives keyboard input that nothing could take in this frame to the next one.
++    pub(crate) fn hold_keys(&mut self, events: impl Iterator<Item = egui::Event>) {
++        let keys = |e: &egui::Event| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Ime(_) | egui::Event::Paste(_));
++        self.held_input.extend(events.filter(keys));
++    }
++
+     /// Lays out the whole window.
+     pub fn ui(&mut self, ui: &mut egui::Ui) {
+         let ctx = ui.ctx().clone();
+         if !self.fonts_ready || self.fonts_rebind {
++            // egui has taken this frame's input, and takes the keyboard from a widget that isn't drawn: what was typed while
++            // a workbook's font comes in waits for the next frame, with the widget it was typed in.
++            self.held_focus = self.held_focus.or_else(|| ctx.memory(|m| m.focused()));
++            // (A synthetic step is offered again by `raw_input_hook`.)
++            if !self.synthetic_pending {
++                self.held_input.append(&mut ctx.input_mut(|i| std::mem::take(&mut i.events)));
++            }
+             ctx.request_repaint();
+             return;
+         }
++        if let Some(widget) = self.held_focus.take() {
++            ctx.memory_mut(|m| m.request_focus(widget));
++        }
++        if !self.held_input.is_empty() {
++            let held = std::mem::take(&mut self.held_input);
++            ctx.input_mut(|i| drop(i.events.splice(0..0, held)));
++        }
+         let t0 = now_ms();
+         // A script may have switched windows since the last frame.
+         self.follow_active_window();
+@@ -218,6 +245,7 @@ impl SheetApp {
+         // shown); any other window's request was dropped before it.
+         self.ui.keytip_invoke = self.ui.keytip_invoke_next.take();
+         text_box::before_ui(self, &ctx);
++        self.take_save_keys(&ctx);
+         // Another window came forward without going through a command (which settles drafts
+         // first): the draft goes into its own window instead of floating over this one. If its
+         // workbook refuses it, its window comes back to the front with the draft open.
+@@ -429,6 +457,28 @@ mod lifecycle_tests {
+         egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() }
+     }
+ 
++    #[test]
++    fn typing_in_a_frame_skipped_for_fonts_is_not_lost() {
++        let skipped = [(true, "B"), (true, "C"), (false, "D"), (false, "")];
++        // Right after the letter that opened the cell editor, and a frame later.
++        // Also with two letters in the frame that opens it.
++        for before in [vec![(false, ""), (false, "A")], vec![(false, ""), (false, "A"), (false, "")], vec![(false, ""), (false, "0A")]] {
++        let ctx = egui::Context::default();
++        crate::framework::install_headless(&ctx);
++        ctx.set_fonts(theme::font_definitions());
++        let mut app = app();
++        (app.fonts_ready, app.fonts_set) = (true, true);
++        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
++        for (rebind, text) in before.into_iter().chain(skipped) {
++            app.fonts_rebind = rebind;
++            let mut raw = raw_with_size(egui::vec2(900.0, 700.0));
++            raw.events.extend(text.chars().map(|c| egui::Event::Text(c.into())));
++            let _ = ui_pass(&ctx, raw, |ui| app.ui(ui));
++        }
++        assert_eq!(app.editor.as_ref().map(|e| e.text.trim_start_matches('0')), Some("ABCD"));
++        }
++    }
++
+     #[test]
+     /// A font-gated early-returning pass does not lose the queued step; the hook offers it again and a later real pass applies it.
+     fn a_font_gated_pass_offers_the_synthetic_step_again() {
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 0de85f914744e8a90c4bc336e42597c9dfeb2c22..54605cf8dd70feddd44e5af3cbf296e68dba413d 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -114,7 +114,7 @@ impl SheetApp {
+                     n.text = format!("{} {scan}", n.text);
+                     n.kind = NoticeKind::Warning;
+                 }
+-                None => self.notice = Some(Notice { text: scan.into(), kind: NoticeKind::Warning, action: None }),
++                None => self.notice = Some(Notice { text: scan.into(), kind: NoticeKind::Warning, action: None, details: None }),
+             }
+         }
+         r
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 0d8a83703c24a02ecaefcb798e68f00c98c80a87..1608ba2eaa9c0a42b83ac3df0b2c6f066d7189ac 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -44,8 +44,9 @@ impl SheetApp {
+             self.notice = None;
+             return;
+         }
+-        let vba: Vec<&str> = msgs.iter().copied().filter(|m| m.to_lowercase().contains("macro") || m.contains("VBA")).collect();
+-        if !vba.is_empty() {
++        // (The XLSB import note says that macros are not imported, whether there are any or not.)
++        let vba: Vec<&str> = msgs.iter().copied().filter(|m| m.starts_with("macros (VBA project)")).collect();
++        if !vba.is_empty() && vba.len() == msgs.len() {
+             // The reader says "dropped" when the VBA project was missing or unreadable; never promise to keep it then.
+             let dropped = vba.iter().any(|m| m.contains("dropped"));
+             let text = if dropped {
+@@ -53,14 +54,13 @@ impl SheetApp {
+             } else {
+                 "This workbook contains VBA macros. Sheetvisor keeps them when you save as .xlsm, but does not run them."
+             };
+-            self.notice = Some(Notice { text: text.into(), kind: NoticeKind::Warning, action: Some(("What this means".into(), "macros".into())) });
++            self.notice = Some(Notice { text: text.into(), kind: NoticeKind::Warning, action: Some(("What this means".into(), "macros".into())), details: None });
+         } else {
+-            let text = if msgs.len() == 1 {
+-                msgs[0].to_string()
+-            } else {
+-                format!("{} items in this file were handled differently. First: {}", msgs.len(), msgs[0])
+-            };
+-            self.notice = Some(Notice { text, kind: NoticeKind::Info, action: None });
++            let one = msgs.len() == 1;
++            let count = msgs.len().to_string();
++            let text = if one { msgs[0].to_string() } else { self.ui.language.tr_fill("There are {count} notes about this file.", &[("count", &count)]) };
++            let action = (!one).then(|| ("Details".into(), crate::widgets::DETAILS.into()));
++            self.notice = Some(Notice { text, kind: NoticeKind::Info, action, details: (!one).then(|| msgs.join("\n\n")) });
+         }
+     }
+ 
+@@ -91,7 +91,10 @@ impl SheetApp {
+ 
+     /// Opens one file that arrived as bytes: `file.open`'s `{name, base64, hostFile}`.
+     pub(super) fn open_arrived(&mut self, mut file: Json) {
+-        match self.run("file.open", file.clone()) {
++        let result = self.run("file.open", file.clone());
++        // Save Changes? may still stand between the file and the window.
++        let opened = result.as_ref().is_ok_and(|r| r.get("waiting").is_none());
++        match result {
+             // A file picked from File › Open (web) arrives here: show it, not the Backstage.
+             Ok(r) => {
+                 self.backstage = None;
+@@ -106,9 +109,18 @@ impl SheetApp {
+                 file["modify"] = json!(true);
+                 self.open_dialog("openPassword", file);
+             }
+-            Err(e) => self.message = Some(("Sheetvisor".into(), clean_error(&e))),
++            Err(e) => {
++                self.message = Some(("Sheetvisor".into(), clean_error(&e)));
++                // The page takes the window to hold the file it handed over: it doesn't.
++                if file.get("hostFile").and_then(Json::as_bool) == Some(true) {
++                    self.tell_host_not_opened();
++                }
++            }
+         }
+         self.after_engine();
++        if opened {
++            self.show_what_was_left_out();
++        }
+     }
+ 
+     /// AutoSave: save workbooks that have a file shortly after they change. This decision lives in
+diff --git a/crates/ui-egui/src/app/hosted.rs b/crates/ui-egui/src/app/hosted.rs
+index c1d61b171522a75b1eeee0c66f95564005dc8de9..9d79057b2a18a81bf428f5d8fd8d3d07ec5d767b 100644
+--- a/crates/ui-egui/src/app/hosted.rs
++++ b/crates/ui-egui/src/app/hosted.rs
+@@ -7,26 +7,53 @@
+ //!   Changes? when it has unsaved changes) instead of opening a second one beside it.
+ //! - **A name belongs to one workbook.** A workbook the page did not hand over starts under a name this window has not
+ //!   used, and its first Save asks for a file (`save_as`). So does everything that must not be written back: an import
+-//!   (.xls, .xlsb, .ods, .slk), a decrypted copy and a read-only open (`DocState::host_file`).
++//!   (.xls, .xlsb, .ods, .slk), a decrypted copy, a read-only open (`DocState::host_file`), and a text file that is larger
++//!   than a sheet (`Workbook::keep_file`).
++//!
++//! The page writes the bytes after `save_to_host` returned, and says later whether they reached a file. Until it does, the
++//! workbook counts as saved but is not dropped: a command that replaces it waits (`HostState::handed_over`).
+ 
+ use std::collections::HashSet;
++use std::sync::Arc;
+ 
+ use gridcraft_engine::cmd::file;
+ use gridcraft_engine::io::FileKind;
++use gridcraft_engine::model::KeepFile;
+ 
+ use super::{Json, Notice, NoticeKind, SheetApp, clean_error, json};
++use crate::HostEvent;
+ 
+ /// Host mode's own state, kept for the life of the window.
+ #[derive(Debug, Default)]
+ pub struct HostState {
+     /// Every file name the page has handed over or been handed, in lower case.
+     names: HashSet<String>,
+-    /// The command (`file.new`, `file.open`) that waits for the answer to Save Changes?.
++    /// The command (`file.new`, `file.open`, `file.close`) that waits for the answer to Save Changes?, and then for the save
++    /// to reach a file.
+     waiting: Option<(String, Json)>,
++    /// The window has shown a workbook.
++    pub(super) started: bool,
+     /// `waiting` goes through [`SheetApp::run_command`] again, this time to run.
+     replacing: bool,
+-    /// The last save: the workbook, and the file and title it had before.
+-    last_save: Option<(u64, Option<String>, String)>,
++    /// The saves the page has said nothing about yet, oldest first.
++    handed_over: Vec<HandedOver>,
++    /// The last save that never reached a file: the page offers to try it again.
++    taken_back: Option<HandedOver>,
++    /// Save (`false`) or Save As (`true`), pressed in this frame: it runs in the next one, after the cell editor has taken
++    /// the frame's typing.
++    save_key: Option<bool>,
++}
++
++/// A workbook on its way to a file.
++#[derive(Debug)]
++struct HandedOver {
++    /// The workbook, and what of it was handed over.
++    uid: u64,
++    saved: Arc<gridcraft_engine::model::Workbook>,
++    /// The file it goes to.
++    name: String,
++    /// The file and title it had before.
++    before: (Option<String>, String),
+ }
+ 
+ /// The file name of a workbook titled `title`: as it is when it ends in an extension Save writes, else an .xlsx.
+@@ -68,6 +95,7 @@ impl SheetApp {
+             return None;
+         }
+         match id {
++            "file.close" if !self.host.handed_over.is_empty() => Some(self.wait_for_host(id, p)),
+             "file.new" => Some(self.replace_workbook(id, p)),
+             "file.open" if p.get("base64").is_some() => Some(self.replace_workbook(id, p)),
+             "file.save" => Some(self.save_to_host(false)),
+@@ -89,6 +117,9 @@ impl SheetApp {
+             self.host.waiting = Some((id.to_string(), p.clone()));
+             return Ok(json!({"waiting": true}));
+         }
++        if !self.host.handed_over.is_empty() {
++            return self.wait_for_host(id, p);
++        }
+         let before: Vec<u64> = self.session.documents().iter().map(|d| d.uid).collect();
+         self.host.replacing = true;
+         let result = self.run_command(id, p.clone());
+@@ -102,9 +133,43 @@ impl SheetApp {
+             self.after_engine();
+             self.name_for_host();
+         }
++        // A file the page handed over is what it takes the window to hold.
++        let from_host = p.get("hostFile").and_then(Json::as_bool).unwrap_or(false);
++        if result.is_ok() && !from_host {
++            self.tell_host_replaced();
++        }
+         result
+     }
+ 
++    /// Keeps a command that drops the workbook until the page says that its last save is on disk ([`Self::poll_host_events`]).
++    fn wait_for_host(&mut self, id: &str, p: &Json) -> Result<Json, String> {
++        self.backstage = None;
++        self.host.waiting = Some((id.to_string(), p.clone()));
++        Ok(json!({"waiting": true}))
++    }
++
++    /// The Save Changes? question was answered with Save, and the workbook was handed over: what waited for the answer waits
++    /// for the file now, and when nothing did, closing the workbook does.
++    pub(super) fn finish_after_save(&mut self) {
++        self.host.waiting.get_or_insert_with(|| ("file.close".into(), json!({"document": true})));
++        if self.host.handed_over.is_empty() {
++            self.run_waiting_command();
++        }
++    }
++
++    /// The file the page handed over last could not be opened, so the window doesn't hold it, as the page takes it to.
++    pub(crate) fn tell_host_not_opened(&self) {
++        if self.session.active().is_none_or(|d| d.host_file.is_none()) {
++            self.tell_host_replaced();
++        }
++    }
++
++    pub(super) fn tell_host_replaced(&self) {
++        if let Some(tell) = &self.services.host_replaced {
++            tell();
++        }
++    }
++
+     /// The Save Changes? question was settled by saving or by dropping the changes: what waited for it runs now.
+     pub(super) fn run_waiting_command(&mut self) {
+         let Some((id, p)) = self.host.waiting.take() else { return };
+@@ -113,7 +178,7 @@ impl SheetApp {
+ 
+     /// Forgets the waiting command once its question is gone without an answer (Cancel, Esc, the close button).
+     pub(super) fn drop_unanswered_command(&mut self) {
+-        if self.host.waiting.is_some() && self.window_with_dialog("saveChanges").is_none() {
++        if self.host.waiting.is_some() && self.host.handed_over.is_empty() && self.window_with_dialog("saveChanges").is_none() {
+             self.host.waiting = None;
+         }
+     }
+@@ -145,35 +210,146 @@ impl SheetApp {
+         }
+         let save_as = save_as || own.as_deref() != Some(name.as_str());
+         let drops = is_text(&name) && file::text_save_drops(&d.wb);
+-        self.host.last_save = Some((d.uid, own, d.title.clone()));
++        let (uid, before) = (d.uid, (own, d.title.clone()));
+         let Some(host_save) = &self.services.host_save else { return Err("No page keeps this workbook.".into()) };
+         file::save_to_host(&mut self.session, &name, |bytes| host_save(&name, bytes, save_as)).map_err(|e| clean_error(&e.to_string()))?;
+         self.host.names.insert(name.to_lowercase());
++        self.host.taken_back = None;
++        // Without a page that answers, a save is done once it was handed over.
++        if self.services.host_events.is_some()
++            && let Some(saved) = self.session.active().map(|d| d.saved.clone())
++        {
++            self.host.handed_over.push(HandedOver { uid, saved, name: name.clone(), before });
++        }
+         self.after_engine();
+         if drops {
+             let lang = self.ui.language;
+             let text = lang.tr("Only this sheet's values were saved: a CSV or text file can't keep formulas, formatting, objects or other sheets.");
+             let label = lang.tr("Save as Excel Workbook…");
+-            self.notice = Some(Notice { text: text.into(), kind: NoticeKind::Warning, action: Some((label.into(), "saveAs".into())) });
++            self.notice = Some(Notice { text: text.into(), kind: NoticeKind::Warning, action: Some((label.into(), "saveAs".into())), details: None });
+         }
+         Ok(json!({"name": name, "saveAs": save_as}))
+     }
+ 
+-    /// Takes back saves the page reports as never having reached a file: the workbook has unsaved changes again, and one that
+-    /// was getting its first file, or another one, goes back to the file it had.
+-    pub(super) fn take_back_failed_saves(&mut self) {
+-        let Some(queue) = &self.services.host_unsaved else { return };
+-        let names = std::mem::take(&mut *queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+-        for name in names {
+-            let Some(d) = self.session.active_mut().filter(|d| d.host_file.as_deref() == Some(name.as_str())) else { continue };
++    /// Hears what the page did with the saves, and runs a save key pressed in the last frame.
++    pub(super) fn poll_host_events(&mut self, ctx: &egui::Context) {
++        if !self.held_input.is_empty() && self.host.save_key.is_some() {
++            // Typed before the key was pressed, and still on its way to the editor.
++            ctx.request_repaint();
++        } else if let Some(save_as) = self.host.save_key.take() {
++            self.run_or_alert(if save_as { "file.saveAs" } else { "file.save" }, json!({}));
++        }
++        let events = self.services.host_events.as_ref();
++        let events = events.map(|queue| std::mem::take(&mut *queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
++        for event in events.unwrap_or_default() {
++            match event {
++                HostEvent::Saved(name) => self.save_reached_its_file(&name),
++                HostEvent::Unsaved(name) => self.take_back_failed_save(&name),
++                HostEvent::SaveKey { save_as } => self.press_save_key(save_as, ctx),
++            }
++        }
++    }
++
++    /// Save and Save As work wherever the keyboard is: in a cell or the formula bar being edited, in a text box, on the
++    /// ribbon. A dialog or message has the keyboard for itself.
++    pub(super) fn take_save_keys(&mut self, ctx: &egui::Context) {
++        if !self.hosted() || self.dialog.is_some() || self.message.is_some() {
++            return;
++        }
++        let pressed = ctx.input_mut(|i| {
++            let ctrl = egui::Modifiers::COMMAND;
++            let save_as = i.consume_key(ctrl | egui::Modifiers::SHIFT, egui::Key::S) || i.consume_key(egui::Modifiers::NONE, egui::Key::F12);
++            if save_as { Some(true) } else { i.consume_key(ctrl, egui::Key::S).then_some(false) }
++        });
++        if let Some(save_as) = pressed {
++            self.press_save_key(save_as, ctx);
++        }
++    }
++
++    fn press_save_key(&mut self, save_as: bool, ctx: &egui::Context) {
++        if self.dialog.is_none() && self.message.is_none() {
++            self.host.save_key = Some(save_as);
++            ctx.request_repaint();
++        }
++    }
++
++    /// Whether a cell or text box holds typing that its workbook doesn't have yet: the page must ask before it closes the
++    /// window over that too.
++    pub fn has_unentered_text(&self) -> bool {
++        let cell = self.editor.as_ref().is_some_and(|e| match &e.original {
++            Some(original) => *original != e.text,
++            None => !e.text.is_empty(),
++        });
++        cell || self.text_box_editor.as_ref().is_some_and(crate::text_box::EditState::is_changed)
++    }
++
++    fn take_handed_over(&mut self, name: &str) -> Option<HandedOver> {
++        let i = self.host.handed_over.iter().position(|h| h.name == name)?;
++        Some(self.host.handed_over.remove(i))
++    }
++
++    /// The page wrote the save `name`, now or when it tried a failed one again: the workbook has that file, and only changes
++    /// made since are unsaved. What waited for the last of the saves runs.
++    fn save_reached_its_file(&mut self, name: &str) {
++        let answered = self.take_handed_over(name);
++        let waited = answered.is_some();
++        let Some(h) = answered.or_else(|| self.host.taken_back.take_if(|h| h.name == name)) else { return };
++        if !self.host.handed_over.is_empty() {
++            return;
++        }
++        if let Some(d) = self.session.active_mut().filter(|d| d.uid == h.uid) {
++            (d.host_file, d.title, d.saved) = (Some(h.name), name.to_string(), h.saved);
++        }
++        if waited {
++            self.run_waiting_command();
++        }
++    }
++
++    /// The save `name` never reached a file: the workbook has unsaved changes again, one that was getting its first file, or
++    /// another one, goes back to the file it had, and what waited to replace the workbook is forgotten.
++    fn take_back_failed_save(&mut self, name: &str) {
++        let Some(h) = self.take_handed_over(name) else { return };
++        self.host.waiting = None;
++        // A save that followed went to the file this one should have made.
++        for later in self.host.handed_over.iter_mut().filter(|later| later.uid == h.uid && later.before.0.as_deref() == Some(name)) {
++            later.before = h.before.clone();
++        }
++        if let Some(d) = self.session.active_mut().filter(|d| d.uid == h.uid) {
+             // Unsaved means that `saved` is another workbook than `wb`.
+             d.saved = Default::default();
+-            if let Some((_, file, title)) = self.host.last_save.take().filter(|(uid, ..)| *uid == d.uid) {
+-                (d.host_file, d.title) = (file, title);
+-            }
++            (d.host_file, d.title) = h.before.clone();
++            self.host.taken_back = Some(h);
+         }
+     }
+ 
++    /// Says what was left out of the file just opened, when that is why Save won't go back to it ([`KeepFile`]).
++    pub(super) fn show_what_was_left_out(&mut self) {
++        let Some(why) = self.session.active().and_then(|d| d.wb.keep_file) else { return };
++        let lang = self.ui.language;
++        let mut text = match why {
++            KeepFile::WebPage => {
++                lang.tr("This file is a web page with the extension of a text file. Only the table in it was opened.").to_string()
++            }
++            KeepFile::Cut { rows, columns, texts } => {
++                let mut text = lang.tr("This file is larger than a sheet, so not all of it was opened. Left out:").to_string();
++                for (count, line) in [
++                    (rows, "• {count} rows below row 1,048,576"),
++                    (columns, "• {count} columns to the right of column 16,384 (XFD)"),
++                    (texts, "• the rest of the text in {count} cells that hold more than 32,767 characters"),
++                ] {
++                    if count > 0 {
++                        text.push('\n');
++                        text.push_str(&lang.tr_fill(line, &[("count", &crate::credits::group(count))]));
++                    }
++                }
++                text
++            }
++        };
++        text.push_str("\n\n");
++        text.push_str(lang.tr("The file itself stays as it is: Save asks for a new file."));
++        self.message = Some(("Sheetvisor".into(), text));
++    }
++
+     /// Share › Save a Copy: the workbook as an .xlsx of its own, leaving the workbook's file and unsaved state alone.
+     pub(crate) fn hand_over_copy(&mut self) -> Result<(), String> {
+         self.settle_drafts()?;
+@@ -195,11 +371,14 @@ mod tests {
+     #![allow(clippy::unwrap_used)]
+     use std::sync::{Arc, Mutex};
+ 
++    use gridcraft_engine::core::CellRef;
++
+     use super::*;
+     use crate::{Inbox, SaveAnswer, Services};
+ 
+     type Saves = Arc<Mutex<Vec<(String, Vec<u8>, bool)>>>;
+ 
++    /// A page that answers nothing.
+     fn hosted_app() -> (SheetApp, Saves, Inbox) {
+         let saves = Saves::default();
+         let (log, inbox) = (saves.clone(), Inbox::default());
+@@ -330,31 +509,149 @@ mod tests {
+         assert!(app.session.active().is_some_and(|d| d.is_dirty() && d.host_file.is_none()));
+     }
+ 
++    /// A page that answers, and counts how often it heard that the window holds another workbook.
++    fn answering_app() -> (SheetApp, Saves, Inbox, impl Fn(&mut SheetApp, HostEvent), Arc<Mutex<u32>>) {
++        let (mut app, saves, inbox) = hosted_app();
++        let (queue, replaced) = (crate::HostEvents::default(), Arc::<Mutex<u32>>::default());
++        app.services.host_events = Some(queue.clone());
++        let count = replaced.clone();
++        app.services.host_replaced = Some(Box::new(move || *count.lock().unwrap() += 1));
++        app.session.close_document(0);
++        app.keep_one_workbook_open();
++        assert_eq!(*replaced.lock().unwrap(), 0, "the first workbook");
++        let answer = move |app: &mut SheetApp, event| {
++            queue.lock().unwrap().push(event);
++            app.poll_host_events(&egui::Context::default());
++        };
++        (app, saves, inbox, answer, replaced)
++    }
++
++    fn text_of(app: &SheetApp) -> String {
++        gridcraft_engine::display::value_text(&app.session.active().unwrap().wb, &app.session.active().unwrap().wb.sheets[0], CellRef::new(2, 2))
++    }
++
+     #[test]
+     fn a_save_that_never_reached_a_file_is_taken_back() {
+-        let (mut app, saves, inbox) = hosted_app();
+-        let queue = crate::Unsaved::default();
+-        app.services.host_unsaved = Some(queue.clone());
++        let (mut app, _, _, answer, _) = answering_app();
++        app.run("file.save", json!({})).unwrap();
++        answer(&mut app, HostEvent::Saved("Book1.xlsx".into()));
++        assert!(!app.session.active().unwrap().is_dirty());
++        let (mut app, saves, inbox, answer, _) = answering_app();
+         // The first save's dialog was cancelled: the workbook is unsaved, and asks for a file again.
+         for _ in 0..2 {
+             edit(&mut app, "1");
+             app.run("file.save", json!({})).unwrap();
+             assert_eq!(last_save(&saves), ("Book1.xlsx".into(), true));
+-            queue.lock().unwrap().push("Book1.xlsx".into());
+-            app.take_back_failed_saves();
++            answer(&mut app, HostEvent::Unsaved("Book1.xlsx".into()));
+             assert!(app.session.active().is_some_and(|d| d.is_dirty() && d.host_file.is_none()));
+         }
++        // The page tried again and wrote it: it has that file now, and only later changes are unsaved.
++        answer(&mut app, HostEvent::Saved("Book1.xlsx".into()));
++        assert!(app.session.active().is_some_and(|d| !d.is_dirty() && d.host_file.as_deref() == Some("Book1.xlsx")));
++        // Two saves on their way, neither written.
++        edit(&mut app, "2");
++        app.run("file.saveAs", json!({})).unwrap();
++        app.session.active_mut().unwrap().host_file = None;
++        for _ in 0..2 {
++            app.run("file.save", json!({})).unwrap();
++        }
++        for _ in 0..3 {
++            answer(&mut app, HostEvent::Unsaved("Book1.xlsx".into()));
++        }
++        assert!(app.session.active().is_some_and(|d| d.is_dirty() && d.host_file.is_none()));
+         app.run("file.new", json!({})).unwrap();
+         app.answer_save_changes(SaveAnswer::DontSave, false, &egui::Context::default());
+         // A cancelled Save As of a CSV: Save still writes the CSV.
+         from_host(&mut app, &inbox, "list.csv", b"a\r\n");
+         app.run("file.saveAs", json!({})).unwrap();
+-        queue.lock().unwrap().push("list.xlsx".into());
+-        app.take_back_failed_saves();
++        answer(&mut app, HostEvent::Unsaved("list.xlsx".into()));
+         app.run("file.save", json!({})).unwrap();
+         assert_eq!(last_save(&saves), ("list.csv".into(), false));
+     }
+ 
++    #[test]
++    fn save_in_the_save_changes_question_keeps_the_workbook_until_it_is_on_disk() {
++        for command in ["file.new", "file.close"] {
++            let (mut app, saves, _, answer, replaced) = answering_app();
++            edit(&mut app, "precious");
++            app.run(command, json!({})).unwrap();
++            app.after_engine();
++            app.answer_save_changes(SaveAnswer::Save, false, &egui::Context::default());
++            app.dialog = None;
++            app.drop_unanswered_command();
++            assert_eq!((last_save(&saves), text_of(&app)), (("Book1.xlsx".into(), true), "precious".into()), "{command}");
++            // The dialog was cancelled: everything is as it was before the question.
++            answer(&mut app, HostEvent::Unsaved("Book1.xlsx".into()));
++            assert!(text_of(&app) == "precious" && app.session.active().unwrap().is_dirty() && app.host.waiting.is_none(), "{command}");
++            assert_eq!(*replaced.lock().unwrap(), 0);
++            // This time it is written.
++            app.run(command, json!({})).unwrap();
++            app.after_engine();
++            app.answer_save_changes(SaveAnswer::Save, false, &egui::Context::default());
++            assert_eq!(text_of(&app), "precious");
++            answer(&mut app, HostEvent::Saved("Book1.xlsx".into()));
++            app.keep_one_workbook_open();
++            assert_eq!((text_of(&app), app.session.active().unwrap().display_title()), (String::new(), "Book2".into()), "{command}");
++            assert_eq!(*replaced.lock().unwrap(), 1, "{command}");
++        }
++    }
++
++    #[test]
++    fn a_workbook_still_being_written_is_not_replaced() {
++        let (mut app, _, _, answer, _) = answering_app();
++        edit(&mut app, "precious");
++        app.run("file.save", json!({})).unwrap();
++        app.run("file.new", json!({})).unwrap();
++        app.drop_unanswered_command();
++        assert_eq!(text_of(&app), "precious");
++        // Changed since: written, but the change is asked about.
++        edit(&mut app, "newer");
++        answer(&mut app, HostEvent::Saved("Book1.xlsx".into()));
++        assert_eq!((text_of(&app), app.dialog.as_ref().map(|d| d.name())), ("newer".into(), Some("saveChanges")));
++    }
++
++    #[test]
++    fn the_page_hears_of_a_new_workbook_and_of_a_dropped_file_but_not_of_its_own() {
++        let (mut app, _, inbox, _, replaced) = answering_app();
++        from_host(&mut app, &inbox, "list.csv", b"a\r\n");
++        assert_eq!(*replaced.lock().unwrap(), 0);
++        app.run("file.new", json!({"sample": "sales"})).unwrap();
++        assert_eq!(*replaced.lock().unwrap(), 1);
++        app.services.inbox.as_ref().unwrap().lock().unwrap().push(("other.csv".into(), b"b\r\n".to_vec()));
++        app.poll_async_opens();
++        assert_eq!(*replaced.lock().unwrap(), 2);
++    }
++
++    #[test]
++    fn a_text_file_larger_than_a_sheet_is_never_saved_over() {
++        let (mut app, saves, inbox) = hosted_app();
++        let wide = format!("{}1\r\n", ",".repeat(16_384));
++        from_host(&mut app, &inbox, "wide.csv", wide.as_bytes());
++        assert!(app.message.as_ref().is_some_and(|(_, m)| m.contains("16,384")), "{:?}", app.message);
++        app.run("file.save", json!({})).unwrap();
++        assert_eq!(last_save(&saves), ("wide.csv".into(), true));
++        from_host(&mut app, &inbox, "page.csv", b"<html><table><tr><td>1</td></tr></table></html>");
++        app.run("file.save", json!({})).unwrap();
++        assert_eq!(last_save(&saves), ("page.csv".into(), true));
++    }
++
++    #[test]
++    fn a_save_key_enters_what_is_being_typed_and_typing_is_unsaved() {
++        let (mut app, saves, _) = hosted_app();
++        let ctx = egui::Context::default();
++        app.begin_edit(Some("abc".into()), false);
++        assert!(app.has_unentered_text());
++        let key = egui::Event::Key { key: egui::Key::S, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
++        let mut out = ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| app.take_save_keys(ui.ctx()));
++        out.textures_delta.clear();
++        assert!(saves.lock().unwrap().is_empty(), "the editor sees this frame's typing first");
++        app.poll_host_events(&ctx);
++        assert_eq!(last_save(&saves), ("Book1.xlsx".into(), true));
++        assert!(!app.has_unentered_text() && app.editor.is_none());
++        let wb = &app.session.active().unwrap().wb;
++        assert_eq!(gridcraft_engine::display::value_text(wb, &wb.sheets[0], CellRef::new(0, 0)), "abc");
++    }
++
+     #[test]
+     fn free_titles() {
+         let taken: HashSet<String> = ["book1.xlsx", "a.xlsx", "a (2).xlsx", "b.csv"].map(str::to_string).into();
+diff --git a/crates/ui-egui/src/app/quit.rs b/crates/ui-egui/src/app/quit.rs
+index 69b861dedb7fbc6c8806b6e772c0415152f9d2ea..7524600d486970fe7034e46f7fc7fe10782cb035 100644
+--- a/crates/ui-egui/src/app/quit.rs
++++ b/crates/ui-egui/src/app/quit.rs
+@@ -81,6 +81,12 @@ impl SheetApp {
+                     return false;
+                 }
+                 self.run_or_alert("file.save", json!({}));
++                if self.hosted() {
++                    if self.session.active().is_some_and(|x| !x.is_dirty()) {
++                        self.finish_after_save();
++                    }
++                    return true;
++                }
+                 if self.session.active().is_some_and(|x| !x.is_dirty()) {
+                     self.run_or_alert("file.close", json!({"force": true, "document": true}));
+                     if quitting {
+diff --git a/crates/ui-egui/src/credits.rs b/crates/ui-egui/src/credits.rs
+index ec506322e925ac8e331aa26cae8b6372d1e1b33d..20d649ff9b67e22dc2c18fb5edce5babfcaf3cb5 100644
+--- a/crates/ui-egui/src/credits.rs
++++ b/crates/ui-egui/src/credits.rs
+@@ -174,7 +174,7 @@ pub fn sorted(list: &[Contributor], mode: NameMode, key: SortKey, ascending: boo
+     v
+ }
+ 
+-fn group(n: u64) -> String {
++pub(crate) fn group(n: u64) -> String {
+     let s = n.to_string();
+     let mut out = String::with_capacity(s.len() + s.len() / 3);
+     for (i, ch) in s.chars().enumerate() {
+diff --git a/crates/ui-egui/src/dialogs/show.rs b/crates/ui-egui/src/dialogs/show.rs
+index b86cc3454d6911d5adf12ab83e4413f153f61adc..d9e0d7ff0c7bc924668c4b525c1b38d36ca88553 100644
+--- a/crates/ui-egui/src/dialogs/show.rs
++++ b/crates/ui-egui/src/dialogs/show.rs
+@@ -137,6 +137,7 @@ fn command_error(app: &mut SheetApp, d: &mut Dialog, e: String) {
+         // A wrong password: say so, clear the field and stay open for another try.
+         let field = if d.values.contains_key("modifyPassword") { "modifyPassword" } else { "password" };
+         d.values.insert(field.into(), json!(""));
++        d.focus_first_field = true;
+         app.message = Some((d.title.clone(), crate::clean_error(&e)));
+     } else {
+         app.message = Some((d.title.clone(), crate::clean_error(&e)));
+@@ -473,6 +474,10 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+     } else if confirm {
+         open = false;
+     }
++    if !open && !confirm && d.name == "openPassword" && d.values.get("hostFile").and_then(Json::as_bool) == Some(true) {
++        // The window never got the file the page handed over.
++        app.tell_host_not_opened();
++    }
+     if !open
+         && !confirm
+         && let Err(e) = end_pick(app, &mut d)
+@@ -655,8 +660,9 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+                     ui.vertical(|ui| {
+                         let label = ui.label(lang.tr(label));
+                         let mut s = d.values.get(key).and_then(Json::as_str).unwrap_or_default().to_string();
+-                        if ui.add(egui::TextEdit::singleline(&mut s).password(!d.show_password).desired_width(320.0)).labelled_by(label.id).changed()
+-                        {
++                        let r = ui.add(egui::TextEdit::singleline(&mut s).password(!d.show_password).desired_width(320.0)).labelled_by(label.id);
++                        take_first_focus(d, &r);
++                        if r.changed() {
+                             d.values.insert(key.into(), json!(s));
+                         }
+                         ui.checkbox(&mut d.show_password, lang.tr("Show password"));
+@@ -723,7 +729,7 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+                 Field::Note(t) => {
+                     // A note can carry user data (a URL, a file or sheet name); `tr` reads a `|` as a
+                     // context separator, so such a note is shown as it is.
+-                    let text = if t.contains('|') { t.as_str() } else { lang.tr(&t) };
++                    let text = if t.contains('|') { t.clone() } else { lang.tr_error(&t) };
+                     ui.label(egui::RichText::new(text).small());
+                 }
+             }
+diff --git a/crates/ui-egui/src/grid/cell_paint.rs b/crates/ui-egui/src/grid/cell_paint.rs
+index 2fc283df9a46aff14f8f9d34f04f04278343bcd3..7f45e8b90ce6b9cd31678f84e7b7b6bc3b43e544 100644
+--- a/crates/ui-egui/src/grid/cell_paint.rs
++++ b/crates/ui-egui/src/grid/cell_paint.rs
+@@ -144,9 +144,15 @@ pub(crate) fn wrapped_cell_text_y(valign: VAlign, rect: Rect, gh: f32, z: f32) -
+     }
+ }
+ 
+-/// Bounds of the primary font's line boxes, excluding extra row height added only for fallbacks.
++/// How far below the baseline a line box reaches at most, in font sizes. Some fonts state a wide gap between lines, which
++/// lies below the letters here (Calibri: half a font size under the baseline): bottom-aligned Hangul, taller than the
++/// Latin letters its row is as high as, would be cut off at the top with that space empty under it.
++const MAX_BELOW_BASELINE: f32 = 0.27;
++
++/// Bounds of the primary font's line boxes, excluding extra row height added only for fallbacks and a wide line gap.
+ /// Centered fallbacks do not identify that baseline; empty or centered-only rows use their layout bounds.
+ pub(crate) fn galley_baseline_bounds(galley: &egui::Galley) -> (f32, f32) {
++    let size = galley.job.sections.iter().map(|s| s.format.font_id.size).fold(0.0, f32::max);
+     let row_bounds = |row: &egui::epaint::text::PlacedRow| {
+         row.glyphs
+             .iter()
+@@ -156,7 +162,7 @@ pub(crate) fn galley_baseline_bounds(galley: &egui::Galley) -> (f32, f32) {
+             })
+             .map_or((row.rect().top(), row.rect().bottom()), |glyph| {
+                 let top = row.pos.y + glyph.pos.y - glyph.font_ascent;
+-                (top, top + glyph.font_height)
++                (top, top + glyph.font_height.min(glyph.font_ascent + MAX_BELOW_BASELINE * size))
+             })
+     };
+     let first = galley.rows.first().map(|row| row_bounds(row).0);
+diff --git a/crates/ui-egui/src/grid/keyboard.rs b/crates/ui-egui/src/grid/keyboard.rs
+index 393ae68b2d7559f43e1fa8409e623d4143c0f5de..b6884035d1c0b87557e3fe8baea59b63917b7ad6 100644
+--- a/crates/ui-egui/src/grid/keyboard.rs
++++ b/crates/ui-egui/src/grid/keyboard.rs
+@@ -51,11 +51,19 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
+     // Alt shortcuts type their character too on Windows and Linux (Alt+= sends Text("=")): once
+     // a shortcut ran, that text must not start an edit over what it just did.
+     let mut shortcut_ran = false;
+-    for ev in events {
++    let mut events = events.into_iter();
++    while let Some(ev) = events.next() {
++        // The event before opened the cell editor, which reads the keyboard from the next frame on. A slow frame (a file
++        // opened or saved) brings several keys at once.
++        if app.editor.is_some() {
++            app.hold_keys(std::iter::once(ev).chain(events));
++            ctx.request_repaint();
++            return;
++        }
+         // IME events are handled outside the match to keep this loop's complexity down. Any
+         // non-commit IME event (preedit, delete-surrounding) falls through to `_ => {}` below.
+         if handle_ime_commit(app, &ev, shortcut_pressed, shortcut_ran) {
+-            return;
++            continue;
+         }
+         match ev {
+             egui::Event::Copy => {
+@@ -79,7 +87,6 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
+             egui::Event::Text(text) if text == " " && is_checkbox(sh, app) => {}
+             egui::Event::Text(text) if text.chars().all(|c| !c.is_control()) && !text.is_empty() => {
+                 seed_editor(app, text);
+-                return;
+             }
+             egui::Event::Key { key, physical_key, pressed: true, modifiers: m, .. } => {
+                 use egui::Key;
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index 3f4866c91a9fc3f4ca92300d23e80502c496da85..8951718022d66d1e4691c676e6c26bfb7446b11f 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -28,6 +28,7 @@ mod it;
+ #[cfg(not(target_arch = "wasm32"))]
+ mod ja;
+ mod ko;
++mod ko_messages;
+ mod ko_more;
+ #[cfg(not(target_arch = "wasm32"))]
+ mod nl;
+@@ -287,7 +288,23 @@ impl Language {
+         let translated = self.tr(&message);
+         let fallback = message.rsplit_once('|').map_or(message.as_str(), |(_, label)| label);
+ 
+-        if translated == fallback { message } else { translated.to_owned() }
++        if translated == fallback { self.tr_message(&message) } else { translated.to_owned() }
++    }
++
++    /// A message the engine put together, paragraph by paragraph; what has no translation stays as it is.
++    fn tr_message(self, message: &str) -> String {
++        if self != Self::Ko {
++            return message.to_owned();
++        }
++        let whole = |text: &str| ko_messages::MESSAGES.iter().find(|(english, _)| *english == text).map(|(_, korean)| *korean);
++        let paragraph = |text: &str| {
++            let (values, korean) = ko_messages::MESSAGES.iter().find_map(|(english, korean)| Some((unfill(english, text)?, *korean)))?;
++            // A value can be a list of names.
++            let values: Vec<(&str, String)> =
++                values.into_iter().map(|(name, value)| (name, value.split(", ").map(|v| whole(v).unwrap_or(v)).collect::<Vec<_>>().join(", "))).collect();
++            Some(fill(korean, &values.iter().map(|(name, value)| (*name, value.as_str())).collect::<Vec<_>>()))
++        };
++        message.split("\n\n").map(|text| paragraph(text).unwrap_or_else(|| self.tr(text).to_owned())).collect::<Vec<_>>().join("\n\n")
+     }
+ 
+     /// A worksheet function's description in this language, looked up by the English text of the
+diff --git a/crates/ui-egui/src/i18n/ko_messages.rs b/crates/ui-egui/src/i18n/ko_messages.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d0cdbb4da8e2588a6c7a8703876d758e00713fb
+--- /dev/null
++++ b/crates/ui-egui/src/i18n/ko_messages.rs
+@@ -0,0 +1,146 @@
++//! Korean for the messages about files that the engine puts together (import notes, open and save errors): templates with
++//! `{name}` placeholders, matched against the English text by [`super::unfill`]. The first one that fits is used, so a more
++//! specific one goes first. A value may itself be a message.
++
++pub(super) const MESSAGES: &[(&str, &str)] = &[
++    // Opening.
++    ("'{name}' is protected.", "'{name}'은(는) 암호로 보호되어 있습니다."),
++    ("'{name}' is password-protected. Enter its password to open it.", "'{name}'은(는) 암호로 보호되어 있습니다. 열려면 암호를 입력하세요."),
++    (
++        "'{name}' is reserved by its author. Enter the password to modify it, or open it read-only.",
++        "'{name}'은(는) 만든 사람이 쓰기를 제한했습니다. 수정하려면 암호를 입력하거나 읽기 전용으로 여세요.",
++    ),
++    ("The password is incorrect. Check that Caps Lock is off and try again.", "암호가 맞지 않습니다. Caps Lock이 꺼져 있는지 확인하고 다시 입력하세요."),
++    ("The password is incorrect.", "암호가 맞지 않습니다."),
++    (
++        "This workbook was password-protected. Sheetvisor saves it without the password.",
++        "암호로 보호된 통합 문서입니다. Sheetvisor는 암호 없이 저장합니다. 원본은 그대로 두고 새 파일로 저장합니다.",
++    ),
++    ("We can't open '{name}': the encrypted file is damaged ({detail}).", "'{name}'을(를) 열 수 없습니다. 암호화된 파일이 손상되었습니다."),
++    (
++        "'{name}' uses {scheme} encryption, which Sheetvisor can't open yet. Remove the password in Excel and try again.",
++        "'{name}'은(는) Sheetvisor가 아직 열지 못하는 암호화 방식({scheme})을 씁니다. Excel에서 암호를 없앤 뒤 다시 여세요.",
++    ),
++    (
++        "We can't open '{name}': the file is not a valid zip package: {detail}",
++        "'{name}'을(를) 열 수 없습니다. 파일이 손상되었거나 끝까지 받지 못했거나, 실제로는 Excel 통합 문서가 아닙니다.",
++    ),
++    (
++        "We can't open '{name}': its part {part} unpacks to {size}, over Sheetvisor's limit of {limit} MB for one part (a guard against damaged or malicious files). {remedy}",
++        "'{name}'을(를) 열 수 없습니다. 파일 안의 {part}이(가) 풀면 {size}로, 한 부분의 한도({limit}MB)를 넘습니다. 데이터를 여러 시트로 나누거나 CSV로 저장한 뒤 여세요.",
++    ),
++    ("We can't open '{name}': no workbook part", "'{name}'을(를) 열 수 없습니다. Excel 통합 문서가 아닙니다."),
++    ("We can't open '{name}': {detail}", "'{name}'을(를) 열 수 없습니다. ({detail})"),
++    (
++        "'{name}' is a legacy binary file but not an Excel workbook (no workbook stream). Sheetvisor can't open it.",
++        "'{name}'은(는) 옛 이진 형식의 파일이지만 Excel 통합 문서가 아니어서 열 수 없습니다.",
++    ),
++    ("We can't import '{name}': {detail}", "'{name}'을(를) 가져올 수 없습니다. ({detail})"),
++    ("{name}: unknown file format. Save as .xlsx, .csv, .tsv, .json or .html.", "{name}: 알 수 없는 파일 형식입니다. .xlsx, .csv, .tsv, .json, .html 중 하나로 저장하세요."),
++    (
++        "'{name}' is a web page (HTML), not a workbook in the format its name says: its table was opened as a sheet. Save as .xlsx to keep your changes.",
++        "'{name}'은(는) 확장자와 달리 웹 페이지(HTML)입니다. 그 안의 표를 시트로 열었습니다. 바꾼 내용은 .xlsx로 저장하세요.",
++    ),
++    // Imports.
++    (
++        "Imported from an Excel 97-2003 (.xls) workbook: values, formulas, cell formatting, merged cells, column widths, row heights, defined names and data validation were read. Charts, pictures, comments and other features are not imported yet. Save as .xlsx; saving .xls is not supported.",
++        "Excel 97-2003(.xls) 통합 문서에서 값, 수식, 셀 서식, 병합, 열 너비와 행 높이, 정의된 이름, 데이터 유효성 검사를 가져왔습니다. 차트, 그림, 메모 등은 가져오지 않았습니다. 원본은 그대로 두고 새 .xlsx 파일로 저장합니다.",
++    ),
++    (
++        "XLSB import: formatting, charts, images, macros and other features are not imported; dates, currency and percentages may display as numbers. Save a new .xlsx file; XLSB saving is not supported.",
++        ".xlsb 파일에서 값과 수식만 가져왔습니다. 서식, 차트, 그림 등은 가져오지 않았고 날짜, 통화, 백분율이 숫자로 보일 수 있습니다. 원본은 그대로 두고 새 .xlsx 파일로 저장합니다.",
++    ),
++    ("unsupported XLSB future-record and alternate-content blocks were skipped", ".xlsb 파일의 최신 Excel 전용 항목 일부는 가져오지 않았습니다."),
++    ("XLSB non-worksheet sheets were skipped.", "워크시트가 아닌 시트(차트 시트 등)는 가져오지 않았습니다."),
++    (
++        "ODS data-only import: formulas become their saved results and will not recalculate. Source formatting, charts, images and other features are not imported. Save a new .xlsx file; ODS saving is not supported.",
++        ".ods 파일에서 값만 가져왔습니다. 수식은 저장된 결과로 바뀌어 다시 계산되지 않고, 서식, 차트, 그림 등은 가져오지 않았습니다. 원본은 그대로 두고 새 .xlsx 파일로 저장합니다.",
++    ),
++    ("Some formulas use syntax Sheetvisor can't parse yet; their saved results were kept as values.", "Sheetvisor가 읽지 못하는 수식 일부는 저장된 결과값으로 바꾸었습니다."),
++    // CSV.
++    ("column {column}: every date is ambiguous, so it was read month first ({example})", "{column}열: 날짜의 월과 일 순서를 알 수 없어 월을 먼저 읽었습니다(예: {example})."),
++    (
++        "column {column}: it holds both day-first and month-first dates ({day} and {month}), so its dates stay text",
++        "{column}열: 일이 먼저인 날짜와 월이 먼저인 날짜({day}, {month})가 섞여 있어 텍스트로 두었습니다.",
++    ),
++    // What a workbook holds.
++    ("macros (VBA project) were kept but not executed", "VBA 매크로가 있습니다. 실행하지는 않지만 .xlsm으로 저장하면 그대로 남습니다."),
++    ("macros (VBA project) reference a missing part and were dropped", "VBA 매크로를 읽지 못했습니다. 저장하면 파일에서 사라집니다."),
++    ("macros (VBA project) could not be read and were dropped: {why}", "VBA 매크로를 읽지 못했습니다. 저장하면 파일에서 사라집니다."),
++    (
++        "sheet \"{sheet}\": {count} drawing objects are not shown but stay in the file when it is saved: {kinds}",
++        "'{sheet}' 시트: 여기에 보이지 않는 개체 {count}개({kinds})가 있습니다. 저장해도 파일에 그대로 남습니다.",
++    ),
++    ("sheet \"{sheet}\": {count} drawing objects were skipped: {kinds}", "'{sheet}' 시트: 개체 {count}개({kinds})를 읽지 못했습니다. 저장하면 파일에서 사라집니다."),
++    (
++        "sheet \"{sheet}\": embedded objects and form controls are not shown; they are kept for saving",
++        "'{sheet}' 시트: 양식 컨트롤이나 포함된 개체가 있습니다. 여기에는 보이지 않지만 저장해도 파일에 그대로 남습니다.",
++    ),
++    (
++        "sheet \"{sheet}\": pictures in the header and footer are not shown; they are kept for saving",
++        "'{sheet}' 시트: 머리글과 바닥글의 그림은 여기에 보이지 않지만 저장해도 파일에 그대로 남습니다.",
++    ),
++    ("sheet \"{sheet}\": controls and embedded objects were dropped: {why}", "'{sheet}' 시트: 컨트롤과 포함된 개체를 읽지 못했습니다. 저장하면 파일에서 사라집니다."),
++    ("sheet \"{sheet}\" could not be read: {why}", "'{sheet}' 시트를 읽지 못했습니다. ({why})"),
++    ("sheet \"{sheet}\" is damaged ({why})", "'{sheet}' 시트가 손상되어 일부만 읽었습니다. ({why})"),
++    ("links to external workbooks were kept; they are not followed or refreshed", "다른 통합 문서로 가는 연결이 있습니다. 저장된 값을 보여 주며 새로 고치지 않습니다."),
++    (
++        "the workbook's Data Model is kept for saving as it is; it can't be viewed, edited or refreshed here",
++        "통합 문서에 데이터 모델이 있습니다. 여기서 보거나 고칠 수 없지만 저장해도 파일에 그대로 남습니다.",
++    ),
++    (
++        "PivotTable \"{table}\" on sheet \"{sheet}\" gets its data from {source}: it is kept for saving as it is, but can't be edited or refreshed here",
++        "'{sheet}' 시트의 피벗 테이블 '{table}'은(는) 통합 문서 밖의 데이터를 씁니다. 저장해도 그대로 남지만 여기서 고치거나 새로 고칠 수 없습니다.",
++    ),
++    (
++        "{owner}: {count} Excel extensions Sheetvisor does not model were dropped ({ids})",
++        "최신 Excel 전용 설정 {count}개를 읽지 못했습니다. 저장하면 파일에서 사라집니다.",
++    ),
++    (
++        "{owner}: {count} Excel extension Sheetvisor does not model was dropped ({ids})",
++        "최신 Excel 전용 설정 {count}개를 읽지 못했습니다. 저장하면 파일에서 사라집니다.",
++    ),
++    ("conditional format type \"{kind}\" is not supported", "읽지 못한 조건부 서식 규칙({kind})이 있습니다. 저장하면 파일에서 사라집니다."),
++    ("Excel 2010 conditional format extension \"{kind}\" was skipped", "읽지 못한 조건부 서식 규칙({kind})이 있습니다. 저장하면 파일에서 사라집니다."),
++    ("date filters in AutoFilters are not supported", "자동 필터의 날짜 조건은 읽지 못했습니다."),
++    ("what-if data tables are not supported; kept their values", "가상 분석 데이터 표는 계산된 값으로만 가져왔습니다."),
++    ("a chart without its chart part was skipped ({part}, object {count})", "손상된 차트 하나를 읽지 못했습니다."),
++    ("chart {part} has no supported plot and was skipped", "지원하지 않는 종류의 차트 하나를 읽지 못했습니다. 저장하면 파일에서 사라집니다."),
++    ("missing part {part}", "파일의 일부({part})가 없습니다."),
++    ("skipped {part}: {why}", "파일의 일부({part})가 손상되어 건너뛰었습니다."),
++    ("shared strings are damaged ({why}); kept {count} strings", "문자열 목록이 손상되어 {count}개만 읽었습니다."),
++    ("{count} additional import warnings.", "그 밖에 알림 {count}개가 더 있습니다."),
++    // Kinds of objects in a list.
++    ("grouped shapes", "그룹으로 묶은 도형"),
++    ("hidden objects", "숨긴 개체"),
++    ("linked pictures", "연결된 그림"),
++    ("slicers", "슬라이서"),
++    ("other objects", "기타 개체"),
++    // Saving.
++    ("the CSV would be more than {limit} MiB (stopped at row {row})", "CSV가 {limit}MB를 넘어 저장할 수 없습니다({row}행까지)."),
++    ("sheet name \"{sheet}\" {why}; rename the sheet before saving as XLSX", "시트 이름 '{sheet}'은(는) Excel에서 쓸 수 없습니다. 이름을 바꾼 뒤 저장하세요."),
++];
++
++#[cfg(test)]
++mod tests {
++    use crate::i18n::Language;
++
++    #[test]
++    fn file_messages_are_korean() {
++        for (english, korean) in [
++            ("We can't open '반쪽.xlsx': the file is not a valid zip package: invalid Zip archive: Could not find EOCD", "'반쪽.xlsx'을(를) 열 수 없습니다."),
++            ("'암호.xlsx' is password-protected. Enter its password to open it.", "'암호.xlsx'은(는) 암호로"),
++            (
++                "sheet \"개체\": 2 drawing objects are not shown but stay in the file when it is saved: SmartArt, grouped shapes",
++                "'개체' 시트: 여기에 보이지 않는 개체 2개(SmartArt, 그룹으로 묶은 도형)가",
++            ),
++            ("column A: every date is ambiguous, so it was read month first (03/04/2026)", "A열: 날짜의 월과 일 순서를 알 수 없어 월을 먼저 읽었습니다(예: 03/04/2026)."),
++            ("missing part a.xml\n\nmissing part b.xml", "파일의 일부(a.xml)가 없습니다.\n\n파일의 일부(b.xml)가"),
++        ] {
++            let shown = Language::Ko.tr_error(english);
++            assert!(shown.starts_with(korean), "{shown}");
++        }
++        assert_eq!(Language::Ko.tr_error("Nobody translated this."), "Nobody translated this.");
++        assert_eq!(Language::En.tr_error("missing part a.xml"), "missing part a.xml");
++    }
++}
+diff --git a/crates/ui-egui/src/i18n/ko_more.rs b/crates/ui-egui/src/i18n/ko_more.rs
+index 9328fffc25ff2937a88b93a61a534b8c4e7ea26f..cd936306e0f9e1403d1c2edb70804525993836b1 100644
+--- a/crates/ui-egui/src/i18n/ko_more.rs
++++ b/crates/ui-egui/src/i18n/ko_more.rs
+@@ -1071,6 +1071,7 @@ pub(super) const MORE: super::HelpTable = &[
+     ("The cell or chart you're trying to change is on a protected sheet.", "바꾸려는 셀이나 차트가 보호된 시트에 있습니다."),
+     ("The chart no longer exists.", "차트가 더 이상 없습니다."),
+     ("The control is gone.", "컨트롤이 없어졌습니다."),
++    ("The file itself stays as it is: Save asks for a new file.", "원본 파일은 바꾸지 않습니다. 저장하면 새 파일로 저장합니다."),
+     ("The input range holds column labels in its first row and sample labels in its first column.", "입력 범위의 첫 행에는 열 이름표, 첫 열에는 표본 이름표가 있습니다."),
+     ("The macro step editor has unsaved steps: save them or close the editor in its window.", "매크로 단계 편집기에 저장하지 않은 단계가 있습니다. 저장하거나 그 창에서 편집기를 닫으세요."),
+     ("The model was loaded.", "모델을 읽었습니다."),
+@@ -1091,10 +1092,14 @@ pub(super) const MORE: super::HelpTable = &[
+     ("Then", "참이면"),
+     ("There are no conditional formatting rules on this sheet.", "이 시트에는 조건부 서식 규칙이 없습니다."),
+     ("There are no shapes, pictures or charts on this sheet.", "이 시트에는 도형, 그림, 차트가 없습니다."),
++    ("There are {count} notes about this file.", "이 파일에 대해 알릴 것이 {count}가지 있습니다."),
+     ("Thesaurus", "동의어 사전"),
+     ("Thick Bottom Border", "굵은 아래쪽 테두리"),
+     ("Thick Outside Borders", "굵은 바깥쪽 테두리"),
+     ("This build has no update feed.", "이 빌드는 업데이트를 확인하지 않습니다."),
++    ("This file is a web page with the extension of a text file. Only the table in it was opened.", "이 파일은 확장자만 텍스트 파일이고 내용은 웹 페이지입니다. 그 안의 표만 열었습니다."),
++    ("This file is over 512 MB, which is more than Sheetvisor can open.", "512MB가 넘는 파일은 Sheetvisor에서 열 수 없습니다."),
++    ("This file is larger than a sheet, so not all of it was opened. Left out:", "이 파일은 시트 한 장보다 커서 다 열지 못했습니다. 여기에 없는 것:"),
+     ("This month", "이번 달"),
+     ("This week", "이번 주"),
+     ("This workbook", "이 통합 문서"),
+@@ -1264,6 +1269,9 @@ pub(super) const MORE: super::HelpTable = &[
+     ("¥ Chinese (PRC)", "¥ 중국어(중국)"),
+     ("¥ Japanese", "¥ 일본어"),
+     ("Σ Values", "Σ 값"),
++    ("• the rest of the text in {count} cells that hold more than 32,767 characters", "• 32,767자를 넘는 셀 {count}개의 나머지 글자"),
++    ("• {count} columns to the right of column 16,384 (XFD)", "• 16,384열(XFD) 오른쪽의 {count}열"),
++    ("• {count} rows below row 1,048,576", "• 1,048,576행 아래의 {count}행"),
+     ("₩ Korean", "₩ 한국어"),
+     ("€ Euro", "€ 유로"),
+     ("₹ English (India)", "₹ 영어(인도)"),
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index d850ea30c3b3b9b2942a5c2e7f29982a2600a57a..e218ffea129eafdccc28a86aad7500e326eeaefe 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -89,7 +89,7 @@ mod services;
+ mod state;
+ 
+ pub use clock::{monotonic_ms, now_ms};
+-pub use services::{Chrome, Inbox, Services, Unsaved};
++pub use services::{Chrome, HostEvent, HostEvents, Inbox, Services};
+ pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
+ pub mod desktop_theme;
+ 
+@@ -234,6 +234,8 @@ pub struct Notice {
+     pub kind: NoticeKind,
+     /// Optional button: `(label, dialog name)` — opens that dialog when clicked.
+     pub action: Option<(String, String)>,
++    /// What the action [`widgets::DETAILS`] shows in a message box.
++    pub details: Option<String>,
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+@@ -293,6 +295,10 @@ pub struct SheetApp {
+     /// Set while a font-set change is pending activation: skip this frame's paint, like the
+     /// startup `fonts_ready` gate (egui applies new definitions at the next pass).
+     fonts_rebind: bool,
++    /// Input of the frames skipped that way.
++    held_input: Vec<egui::Event>,
++    /// The widget that had the keyboard before them.
++    held_focus: Option<egui::Id>,
+     /// Han face order the installed fonts were built with; a language switch rebuilds the fonts
+     /// only when it changes this (see `theme::HanOrder`).
+     fonts_han: Option<theme::HanOrder>,
+diff --git a/crates/ui-egui/src/ribbon/shortcuts.rs b/crates/ui-egui/src/ribbon/shortcuts.rs
+index d03326df900cf1a0a7cc827d50bce5da144e13f9..d9630a67d50395ba9be5f17f62cc6058370ac398 100644
+--- a/crates/ui-egui/src/ribbon/shortcuts.rs
++++ b/crates/ui-egui/src/ribbon/shortcuts.rs
+@@ -24,6 +24,7 @@ pub fn shortcut(app: &mut SheetApp, key: Key, m: Modifiers) {
+         Key::D => Some(("edit.fillDown", json!({}))),
+         Key::R => Some(("edit.fillRight", json!({}))),
+         Key::S if shift => Some(("file.saveAs", json!({}))),
++        Key::F12 => Some(("file.saveAs", json!({}))),
+         Key::S => Some(("file.save", json!({}))),
+         Key::O => Some(("file.open", json!({}))),
+         Key::N => Some(("file.new", json!({}))),
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index 38a962bf9c4cf8df8030c9e89800c8433e6279f9..e73721ab8e01b3ae5e503ab291adaf694e31840a 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -42,8 +42,10 @@ pub struct Services {
+     pub host_save: Option<HostSave>,
+     /// Host mode: files the page handed over. Unlike the ones in `inbox`, Save writes back to them.
+     pub host_inbox: Option<Inbox>,
+-    /// Host mode: names of saves that never reached a file, because the user cancelled the page's dialog or writing failed.
+-    pub host_unsaved: Option<Unsaved>,
++    /// Host mode: what the page says about the saves it was handed.
++    pub host_events: Option<HostEvents>,
++    /// Host mode: tells the page that the window holds another workbook than the file it handed over last.
++    pub host_replaced: Option<Box<dyn Fn()>>,
+     /// Web: deliver a file to the user (name, bytes).
+     pub download: Option<Download>,
+     /// Web: start an asynchronous file pick; the bytes arrive later in `inbox`.
+@@ -58,8 +60,19 @@ pub struct Services {
+ /// Shared queue of files read asynchronously (browser file picker, drag and drop).
+ pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+ 
+-/// Shared queue of file names, see [`Services::host_unsaved`].
+-pub type Unsaved = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
++/// What the page that keeps the files tells the app, by file name.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum HostEvent {
++    /// The save under this name is on disk.
++    Saved(String),
++    /// It never reached a file: the user cancelled the page's dialog, or writing failed.
++    Unsaved(String),
++    /// Ctrl+S (or Save As) was pressed while an input method was composing, which egui is not told about.
++    SaveKey { save_as: bool },
++}
++
++/// Shared queue of [`HostEvent`]s, in the order they happened.
++pub type HostEvents = std::sync::Arc<std::sync::Mutex<Vec<HostEvent>>>;
+ 
+ /// Which parts of the app's own window chrome are drawn. Everything is on by default; a host
+ /// that embeds the sheet in its own window (and owns files itself) can turn off the title bar
+diff --git a/crates/ui-egui/src/text_box.rs b/crates/ui-egui/src/text_box.rs
+index 54ac872962ca6165081312965ff4868ee847b239..7d6700b68dd308d46ea688a88720160ee48f2528 100644
+--- a/crates/ui-egui/src/text_box.rs
++++ b/crates/ui-egui/src/text_box.rs
+@@ -17,6 +17,13 @@ pub struct EditState {
+     rect: Option<Rect>,
+ }
+ 
++impl EditState {
++    /// Whether the text differs from the shape's.
++    pub(crate) fn is_changed(&self) -> bool {
++        self.text != self.original
++    }
++}
++
+ /// Returns the stable id for the text-box editor.
+ pub(crate) fn editor_id() -> egui::Id {
+     egui::Id::unique("gridcraft.text_box_editor")
+diff --git a/crates/ui-egui/src/widgets.rs b/crates/ui-egui/src/widgets.rs
+index 5c5cb970d5cf96ac9b5411c05a0da599a850d032..4485df8a45ac0737c2252fa612517891a4c8b9e4 100644
+--- a/crates/ui-egui/src/widgets.rs
++++ b/crates/ui-egui/src/widgets.rs
+@@ -655,6 +655,14 @@ pub fn toast(app: &mut SheetApp, ctx: &egui::Context) {
+     ctx.request_repaint_after(std::time::Duration::from_millis(200));
+ }
+ 
++/// The action of a notice that shows its [`crate::Notice::details`] in a message box.
++pub const DETAILS: &str = "notice.details";
++
++fn show_details(app: &mut SheetApp) -> bool {
++    app.message = app.notice.as_ref().and_then(|n| n.details.clone()).map(|text| ("Sheetvisor".into(), text));
++    app.message.is_some()
++}
++
+ /// The info bar under the ribbon (Excel's message-bar slot). Shows an open-time notice with an
+ /// optional action button and a dismiss ✕. Returns nothing; dismissing clears `app.notice`.
+ pub fn notice_bar(app: &mut SheetApp, ui: &mut Ui) {
+@@ -682,7 +690,7 @@ pub fn notice_bar(app: &mut SheetApp, ui: &mut Ui) {
+                 border,
+             );
+             ui.add_space(6.0);
+-            ui.label(egui::RichText::new(i18n::t(ui, &notice.text)).font(theme::ui_font(12.5)).color(t.text));
++            ui.label(egui::RichText::new(i18n::current(ui.ctx()).tr_error(&notice.text)).font(theme::ui_font(12.5)).color(t.text));
+             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                 if icon_button(ui, Icon::Close, t.text_dim, "Dismiss", vec2(20.0, 20.0)).clicked() {
+                     dismiss = true;
+@@ -695,7 +703,7 @@ pub fn notice_bar(app: &mut SheetApp, ui: &mut Ui) {
+             });
+         });
+     });
+-    if let Some((_, dialog)) = action {
++    if let Some((_, dialog)) = action.filter(|(_, dialog)| dialog != DETAILS || !show_details(app)) {
+         app.open_dialog(&dialog, serde_json::json!({}));
+     }
+     if dismiss {
+diff --git a/crates/xlsx/src/extlist.rs b/crates/xlsx/src/extlist.rs
+index 90402c05c47b124d34699675c1d5737782c2e2f9..b56cc7c010abafa8361d30ffe7cdf3f172c0f6cf 100644
+--- a/crates/xlsx/src/extlist.rs
++++ b/crates/xlsx/src/extlist.rs
+@@ -116,8 +116,21 @@ fn calc_features(ext: &El) -> Option<String> {
+     Some(x)
+ }
+ 
++/// The lists and caches of slicers and timelines: the notice about the drawing objects that weren't read names them.
++const SLICERS: [&str; 6] = [
++    "{A8765BA9-456A-4dab-B4F3-ACF838C121DE}",
++    "{3A4CF648-6AED-40f4-86FF-DC5316D8AED3}",
++    "{7E03D99C-DC04-49d9-9315-930204A7B6E9}",
++    "{BBE1A952-AA13-448e-AADC-164F8A28A991}",
++    "{46BE6895-7355-4a93-B00E-2C351335B9C9}",
++    "{D0CA8CA8-9F24-4464-BF8E-62219DCF47F9}",
++];
++
+ /// Adds `uri` to the dropped list once.
+ fn dropped(list: &mut Vec<String>, uri: &str) {
++    if SLICERS.iter().any(|s| s.eq_ignore_ascii_case(uri)) {
++        return;
++    }
+     let u = if uri.is_empty() { "(no URI)".to_string() } else { uri.to_string() };
+     if !list.iter().any(|d| d.eq_ignore_ascii_case(&u)) {
+         list.push(u);

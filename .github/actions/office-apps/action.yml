@@ -1,0 +1,54 @@
+# 오피스 도구(Sheetvisor · Wordvisor · Deckvisor)의 WASM 을 src-tauri/office-apps 에 놓는다 — 캐시에 있으면 꺼내고, 없으면
+# scripts/office-apps/build.mjs 로 빌드한다. 결과가 OS · 아키텍처와 상관없는 한 벌이라 Linux 러너 하나에서만 부른다: release.yml 은 그 결과를
+# 아티팩트로 네 빌드 잡에 나눠 준다.
+#
+# 캐시 키는 빌드 입력(build.mjs · 도구마다 config.mjs · patches/ · i18n/ · 코덱 검사가 빌려 쓰는 license-inventory.mjs · 이 파일)의 해시다. 업스트림
+# 커밋은 config.mjs 에 고정돼 있어 같이 바뀐다. 태그 실행이 저장한 캐시는 다른 태그가 못 읽으므로 태그에서는 저장하지 않는다(figvisor-bin 과 같다).
+name: Office apps
+description: Restore or build the office app WASM bundles into src-tauri/office-apps
+runs:
+  using: composite
+  steps:
+    - name: Restore office apps cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: src-tauri/office-apps
+        key: office-apps-${{ hashFiles('scripts/office-apps/build.mjs', 'scripts/office-apps/*/config.mjs', 'scripts/office-apps/*/patches/**', 'scripts/office-apps/*/patches-craft-libs/**', 'scripts/office-apps/*/i18n/**', 'scripts/figvisor-native/license-inventory.mjs', '.github/actions/office-apps/action.yml') }}
+
+    # 작업 폴더(업스트림 사본 + target, 수 GB)는 도구 하나가 끝날 때마다 target 을 지운다 — 러너 디스크가 셋을 다 담지 못한다.
+    - name: Build office apps
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        WORK="$RUNNER_TEMP/office-apps-build"
+        for pair in sheetvisor:gridcraft wordvisor:wordcraft deckvisor:deckcraft; do
+          CARGO_BUILD_JOBS="$(nproc)" node scripts/office-apps/build.mjs "${pair%%:*}" --work "$WORK"
+          rm -rf "$WORK/${pair##*:}/target"
+        done
+        rm -rf "$WORK"
+
+    - name: Save office apps cache
+      if: steps.restore.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: src-tauri/office-apps
+        key: ${{ steps.restore.outputs.cache-primary-key }}
+
+    - name: Check the office app bundles
+      shell: bash
+      run: |
+        set -euo pipefail
+        for tool in sheetvisor wordvisor deckvisor; do
+          for f in app.js app.wasm.br manifest.json; do
+            test -s "src-tauri/office-apps/$tool/$f" || { echo "::error title=Office apps::src-tauri/office-apps/$tool/$f is missing"; exit 1; }
+          done
+          ls -la "src-tauri/office-apps/$tool"
+        done
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: office-apps
+        path: src-tauri/office-apps
+        retention-days: 7

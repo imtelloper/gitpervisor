@@ -15,6 +15,7 @@ pub mod pptx_geom;
 pub mod pptx_table;
 pub mod pptx_text;
 pub mod pptx_theme;
+pub mod rewrite_loss;
 pub mod xlsx;
 pub mod xlsx_condfmt;
 pub mod xlsx_drawing;

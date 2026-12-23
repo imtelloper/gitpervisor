@@ -133,13 +133,15 @@ export default function App() {
   // 되돌려 다음 X에서 다시 묻는다 — 안 되돌리면 그다음 오클릭이 확인 없이 통과한다.
   useEffect(() => {
     // 모양의 정본은 lib.rs 의 CloseRequested 처리(`app://close-requested` emit)다.
-    const un = listen<{ terminals: number; remoteHosting: number }>("app://close-requested", (e) => {
-      const { terminals, remoteHosting } = e.payload;
+    const un = listen<{ terminals: number; remoteHosting: number; officeUnsaved: string[] }>("app://close-requested", (e) => {
+      const { terminals, remoteHosting, officeUnsaved } = e.payload;
       const msg = currentMessages();
       const t = msg.windows.app;
       useUi.getState().askConfirm({
-        title: terminals > 0 ? t.closeConfirmTitle : msg.remote.closeConfirmHostingTitle,
+        // 문서를 잃는 것이 가장 크다 — 있으면 그것부터 말한다.
+        title: officeUnsaved.length > 0 ? msg.officeApp.closeUnsavedTitle : terminals > 0 ? t.closeConfirmTitle : msg.remote.closeConfirmHostingTitle,
         message: [
+          ...(officeUnsaved.length > 0 ? [msg.officeApp.closeUnsaved(officeUnsaved.join(", "))] : []),
           ...(terminals > 0 ? [t.closeConfirmMessage(terminals)] : []),
           ...(remoteHosting > 0 ? [msg.remote.closeConfirmHosting(remoteHosting)] : []),
         ].join(" "),

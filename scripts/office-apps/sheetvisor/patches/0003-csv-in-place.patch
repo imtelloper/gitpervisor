@@ -1,0 +1,444 @@
+CSV and text files saved in place change only what the user edited.
+
+Save writes a CSV back over the original, so what the reader normalizes away must survive:
+
+- A value the user left alone keeps the file's spelling (`1234.50`, `true`, a date's own format): `model::Spellings`.
+- Codes a number can't hold (`00123`, more than 15 digits) stay text in the browser build (`CsvOptions::keep_codes`).
+- `text_file.rs` keeps the byte order mark, LF line ends and a missing final line end, and reads and writes CP949, the encoding Korean Excel
+  saves CSV in, with the browser's own decoder. A character CP949 lacks turns the file into UTF-8 with a mark.
+
+---
+diff --git a/apps/gridcraft-web/src/main.rs b/apps/gridcraft-web/src/main.rs
+index 6f367112946b274878700844b47d6b1556f2277f..c692c5a96b81ba6b1ea2e45545d0ae144cc19f0f 100644
+--- a/apps/gridcraft-web/src/main.rs
++++ b/apps/gridcraft-web/src/main.rs
+@@ -31,6 +31,8 @@ mod host_save;
+ mod hostmode;
+ #[cfg(any(target_arch = "wasm32", test))]
+ mod prefs;
++#[cfg(any(target_arch = "wasm32", test))]
++mod text_file;
+ #[cfg(target_arch = "wasm32")]
+ mod web;
+ 
+diff --git a/apps/gridcraft-web/src/text_file.rs b/apps/gridcraft-web/src/text_file.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..47b7ead2aef78a23bc8b13373532105432efd195
+--- /dev/null
++++ b/apps/gridcraft-web/src/text_file.rs
+@@ -0,0 +1,175 @@
++//! How a CSV or text file on disk was written, so that saving it changes what the user edited and nothing else.
++//!
++//! The engine reads UTF-8 (and UTF-16 with a mark) and writes UTF-8 with CRLF. Files that Korean Excel saves as CSV are
++//! CP949, which the engine would read as Windows-1252 and hand back garbled; and in a repository, new line ends or a new byte
++//! order mark turn a one-cell edit into a change of every line.
++
++/// The byte order mark of UTF-8.
++const BOM: &[u8] = b"\xEF\xBB\xBF";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct TextForm {
++    /// CP949 (`euc-kr` to a browser) instead of UTF-8.
++    cp949: bool,
++    bom: bool,
++    /// Lines end in LF alone.
++    lf: bool,
++    /// The last line has a line end too.
++    ends_with_line_end: bool,
++}
++
++impl TextForm {
++    /// For a CSV that did not come from a file: Korean Excel reads UTF-8 only with a mark.
++    pub const EXPORT: TextForm = TextForm { cp949: false, bom: true, lf: false, ends_with_line_end: true };
++
++    fn of(bytes: &[u8], cp949: bool) -> Self {
++        let has_line_end = bytes.contains(&b'\n');
++        TextForm {
++            cp949,
++            bom: bytes.starts_with(BOM),
++            lf: has_line_end && !bytes.windows(2).any(|w| w == b"\r\n"),
++            ends_with_line_end: bytes.is_empty() || matches!(bytes.last(), Some(b'\n' | b'\r')),
++        }
++    }
++
++    /// The engine's text (UTF-8, CRLF) in this form. Characters CP949 lacks make it UTF-8 with a mark, which Excel reads.
++    pub fn write(self, text: &[u8]) -> Vec<u8> {
++        self.write_with(text, encode_cp949)
++    }
++
++    fn write_with(self, text: &[u8], encode_cp949: impl Fn(&str) -> Option<Vec<u8>>) -> Vec<u8> {
++        let mut text = String::from_utf8_lossy(text.strip_prefix(BOM).unwrap_or(text)).into_owned();
++        if self.lf {
++            text = text.replace("\r\n", "\n");
++        }
++        if !self.ends_with_line_end {
++            text.truncate(text.trim_end_matches(['\r', '\n']).len());
++        }
++        let encoded = if self.cp949 { encode_cp949(&text) } else { None };
++        match encoded {
++            Some(bytes) => bytes,
++            None if self.bom || self.cp949 => [BOM, text.as_bytes()].concat(),
++            None => text.into_bytes(),
++        }
++    }
++}
++
++fn is_text_file(name: &str) -> bool {
++    let name = name.to_lowercase();
++    [".csv", ".tsv", ".tab", ".txt"].iter().any(|ext| name.ends_with(ext))
++}
++
++/// The form of the text file `name` and its text as UTF-8; `None` for anything else, and for UTF-16, which the engine reads
++/// itself and which is saved as UTF-8.
++pub fn read(name: &str, bytes: &[u8]) -> Option<(TextForm, Vec<u8>)> {
++    if !is_text_file(name) || bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") || bytes.starts_with(b"PK\x03\x04") {
++        return None;
++    }
++    if std::str::from_utf8(bytes).is_ok() {
++        return Some((TextForm::of(bytes, false), bytes.to_vec()));
++    }
++    let text = decode_cp949(bytes)?;
++    Some((TextForm::of(bytes, true), text.into_bytes()))
++}
++
++#[cfg(target_arch = "wasm32")]
++mod browser {
++    use std::cell::OnceCell;
++    use std::collections::HashMap;
++
++    use wasm_bindgen::{JsCast as _, JsValue};
++
++    /// `TextDecoder`'s `decode`, strict or not. Browsers know CP949 as `euc-kr`.
++    fn decode(bytes: &[u8], fatal: bool) -> Option<String> {
++        let options = js_sys::Object::new();
++        js_sys::Reflect::set(&options, &"fatal".into(), &fatal.into()).ok()?;
++        let constructor: js_sys::Function = js_sys::Reflect::get(&js_sys::global(), &"TextDecoder".into()).ok()?.dyn_into().ok()?;
++        let decoder = js_sys::Reflect::construct(&constructor, &js_sys::Array::of2(&"euc-kr".into(), &options)).ok()?;
++        let decode: js_sys::Function = js_sys::Reflect::get(&decoder, &"decode".into()).ok()?.dyn_into().ok()?;
++        decode.call1(&decoder, &JsValue::from(js_sys::Uint8Array::from(bytes))).ok()?.as_string()
++    }
++
++    /// CP949 text, or `None` when `bytes` isn't that.
++    pub fn decode_cp949(bytes: &[u8]) -> Option<String> {
++        decode(bytes, true)
++    }
++
++    thread_local! {
++        static TWO_BYTE: OnceCell<HashMap<char, [u8; 2]>> = const { OnceCell::new() };
++    }
++
++    /// Browsers decode CP949 but don't encode it: the table is what every two-byte code decodes to, one code to a line. A
++    /// line that is an unassigned code holds U+FFFD, alone or with the second byte read as a letter.
++    fn two_byte_codes() -> HashMap<char, [u8; 2]> {
++        let codes: Vec<[u8; 2]> = (0x81..=0xFEu8).flat_map(|lead| (0x41..=0xFEu8).map(move |trail| [lead, trail])).collect();
++        let lines: Vec<u8> = codes.iter().flat_map(|[lead, trail]| [*lead, *trail, b'\n']).collect();
++        let text = decode(&lines, false).unwrap_or_default();
++        let mut table = HashMap::new();
++        for (code, line) in codes.into_iter().zip(text.split('\n')) {
++            let mut chars = line.chars();
++            if let (Some(c), None) = (chars.next().filter(|&c| c != '\u{FFFD}'), chars.next()) {
++                table.entry(c).or_insert(code);
++            }
++        }
++        table
++    }
++
++    /// `text` in CP949, or `None` when it has a character CP949 lacks.
++    pub fn encode_cp949(text: &str) -> Option<Vec<u8>> {
++        TWO_BYTE.with(|table| {
++            let table = table.get_or_init(two_byte_codes);
++            let mut out = Vec::with_capacity(text.len());
++            for c in text.chars() {
++                if c.is_ascii() { out.push(c as u8) } else { out.extend(table.get(&c)?) }
++            }
++            Some(out)
++        })
++    }
++}
++#[cfg(target_arch = "wasm32")]
++use browser::{decode_cp949, encode_cp949};
++
++#[cfg(not(target_arch = "wasm32"))]
++fn decode_cp949(_bytes: &[u8]) -> Option<String> {
++    None
++}
++#[cfg(not(target_arch = "wasm32"))]
++fn encode_cp949(_text: &str) -> Option<Vec<u8>> {
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// What the engine makes of a file is always CRLF with a final line end and no mark.
++    fn round_trip(file: &str) -> Vec<u8> {
++        let (form, text) = read("a.csv", file.as_bytes()).expect("a text file");
++        let text = String::from_utf8(text).expect("UTF-8");
++        let mut engine = text.trim_start_matches('\u{feff}').trim_end_matches(['\r', '\n']).replace("\r\n", "\n").replace('\n', "\r\n");
++        engine.push_str("\r\n");
++        form.write(engine.as_bytes())
++    }
++
++    #[test]
++    fn a_text_file_keeps_its_mark_and_line_ends() {
++        for file in ["a,b\r\n1,2\r\n", "a,b\n1,2\n", "a,b\n1,2", "\u{feff}가,나\r\n1,2", "a,b", "가\n"] {
++            assert_eq!(round_trip(file), file.as_bytes(), "{file:?}");
++        }
++    }
++
++    #[test]
++    fn characters_cp949_lacks_make_the_file_utf8_with_a_mark() {
++        let form = TextForm { cp949: true, bom: false, lf: false, ends_with_line_end: true };
++        assert_eq!(form.write_with("가\r\n".as_bytes(), |_| Some(vec![0xB0, 0xA1])), [0xB0, 0xA1]);
++        assert_eq!(form.write_with("🙂\r\n".as_bytes(), |_| None), "\u{feff}🙂\r\n".as_bytes());
++    }
++
++    #[test]
++    fn workbooks_and_utf16_are_not_touched() {
++        assert_eq!(read("a.xlsx", b"PK"), None);
++        assert_eq!(read("a.csv", b"PK\x03\x04"), None);
++        assert_eq!(read("a.txt", b"\xFF\xFEa\0"), None);
++        assert_eq!(TextForm::EXPORT.write("가\r\n".as_bytes()), "\u{feff}가\r\n".as_bytes());
++    }
++}
+diff --git a/crates/engine/src/io.rs b/crates/engine/src/io.rs
+index 4535dd74d9b05a944b703f8e46692ba99d2a66c8..403853d0866512e18ae6497101a39b374af8647f 100644
+--- a/crates/engine/src/io.rs
++++ b/crates/engine/src/io.rs
+@@ -276,6 +276,9 @@ fn sane_python_output(v: &gridcraft_core::Value) -> bool {
+     }
+ }
+ 
++/// In the browser build Save writes a CSV back in place, so opening one must not lose what a number can't hold.
++const KEEP_CODES: bool = cfg!(target_arch = "wasm32");
++
+ /// Parses bytes that aren't encrypted, as they are.
+ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, Vec<String>)> {
+     let kind = FileKind::from_path(name);
+@@ -347,7 +350,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook,
+             Ok((wb, warnings))
+         }
+         Some(FileKind::Tsv) => {
+-            let opts = gridcraft_xlsx::CsvOptions { delimiter: b'\t', parse_values: !csv_as_text, ..Default::default() };
++            let opts = gridcraft_xlsx::CsvOptions { delimiter: b'\t', parse_values: !csv_as_text, keep_codes: KEEP_CODES, ..Default::default() };
+             let (mut wb, report) = gridcraft_xlsx::read_csv_with_report(bytes, &opts).map_err(|e| EngineError::Other(e.to_string()))?;
+             // Tab is what makes it a .tsv/.txt; saved as .csv it gets the CSV default.
+             wb.csv_delimiter = None;
+@@ -355,7 +358,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook,
+             Ok((wb, report.warnings))
+         }
+         _ => {
+-            let opts = gridcraft_xlsx::CsvOptions { delimiter: 0, parse_values: !csv_as_text, ..Default::default() };
++            let opts = gridcraft_xlsx::CsvOptions { delimiter: 0, parse_values: !csv_as_text, keep_codes: KEEP_CODES, ..Default::default() };
+             let (mut wb, report) = gridcraft_xlsx::read_csv_with_report(bytes, &opts).map_err(|e| EngineError::Other(e.to_string()))?;
+             rename_first_sheet(&mut wb, name);
+             Ok((wb, report.warnings))
+@@ -434,7 +437,7 @@ fn read_html_table(name: &str, kind: Option<FileKind>, bytes: &[u8], csv_as_text
+         tsv.push_str(&fields.join("\t"));
+         tsv.push('\n');
+     }
+-    let opts = gridcraft_xlsx::CsvOptions { delimiter: b'\t', parse_values: !csv_as_text, ..Default::default() };
++    let opts = gridcraft_xlsx::CsvOptions { delimiter: b'\t', parse_values: !csv_as_text, keep_codes: KEEP_CODES, ..Default::default() };
+     let read = gridcraft_xlsx::read_csv_with_report(tsv.as_bytes(), &opts).map_err(|e| EngineError::Other(e.to_string()));
+     Some(read.map(|(mut wb, report)| {
+         wb.csv_delimiter = None;
+@@ -573,7 +576,10 @@ pub fn source_path(path: &str) -> Option<std::path::PathBuf> {
+ /// that `&` writes in scientific notation as their 15 digits in full.
+ /// `delimiter` `None` writes a tab-separated file (`.tsv`, `.txt`).
+ fn csv(wb: &Workbook, sh: &Sheet, delimiter: Option<u8>) -> Result<Vec<u8>> {
+-    let text = |c| crate::display::value_text(wb, sh, c);
++    let text = |c| match wb.spellings.get(c, &sh.value(c), sh.style_id(c)) {
++        Some(spelling) => spelling.to_string(),
++        None => crate::display::value_text(wb, sh, c),
++    };
+     match delimiter {
+         Some(d) => gridcraft_xlsx::write_csv(sh, d, text),
+         None => gridcraft_xlsx::write_tsv(sh, text),
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index 9ee52a809998a1cec686d8883ae1b3da9940c26e..f7585f3bf42f30f911165599b2b4b241b10f87b6 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -6,6 +6,8 @@
+ 
+ pub mod b64;
+ pub mod cell;
++mod spelling;
++pub use spelling::Spellings;
+ mod cellmap;
+ pub mod features;
+ pub mod macros;
+diff --git a/crates/model/src/spelling.rs b/crates/model/src/spelling.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a795cbb011cd2bede570294c0a5a22916723da1f
+--- /dev/null
++++ b/crates/model/src/spelling.rs
+@@ -0,0 +1,74 @@
++//! How a CSV or text file spelled its numbers, dates and logical values, where that differs from how the sheet shows them:
++//! `1234.50` is the number 1234.5, `true` is TRUE. Saving the file again writes the original spelling for what the user
++//! left alone, so editing one cell changes one cell.
++
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use gridcraft_core::{CellRef, Value};
++
++use crate::StyleId;
++
++/// A value and the number format it is shown in, as a key: text has none, since it is written as it is.
++type Key = (StyleId, u8, u64);
++
++fn key(value: &Value, style: StyleId) -> Option<Key> {
++    match value {
++        Value::Number(n) => Some((style, 0, n.to_bits())),
++        Value::Bool(b) => Some((style, 1, u64::from(*b))),
++        _ => None,
++    }
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct Spellings {
++    cells: HashMap<CellRef, (Key, Arc<str>)>,
++    /// The first spelling of a value in each column, for cells an inserted or deleted row moved.
++    columns: HashMap<(u32, Key), Arc<str>>,
++}
++
++impl Spellings {
++    /// Notes that the file had `field` at `at`, unless the plain number says it all.
++    pub fn note(&mut self, at: CellRef, value: &Value, style: StyleId, field: &str) {
++        let Some(key) = key(value, style) else { return };
++        if matches!(value, Value::Number(n) if style == StyleId::DEFAULT && n.to_string() == field) {
++            return;
++        }
++        let field: Arc<str> = field.into();
++        self.columns.entry((at.col, key)).or_insert_with(|| field.clone());
++        self.cells.insert(at, (key, field));
++    }
++
++    /// The file's spelling of a cell that still holds the value it was read with, in the same number format.
++    pub fn get(&self, at: CellRef, value: &Value, style: StyleId) -> Option<&str> {
++        let key = key(value, style)?;
++        match self.cells.get(&at) {
++            Some((k, field)) if *k == key => Some(field),
++            _ => self.columns.get(&(at.col, key)).map(|field| &**field),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_spelling_holds_while_the_value_and_its_format_do() {
++        let at = CellRef::new;
++        let mut s = Spellings::default();
++        let n = Value::Number(1234.5);
++        s.note(at(1, 0), &n, StyleId::DEFAULT, "1234.50");
++        s.note(at(2, 0), &n, StyleId::DEFAULT, "1,234.5");
++        s.note(at(3, 0), &Value::Number(7.0), StyleId::DEFAULT, "7");
++        s.note(at(4, 0), &Value::Bool(true), StyleId::DEFAULT, "true");
++        assert_eq!(s.get(at(1, 0), &n, StyleId::DEFAULT), Some("1234.50"));
++        assert_eq!(s.get(at(2, 0), &n, StyleId::DEFAULT), Some("1,234.5"));
++        // A row above was inserted: the column still knows the value.
++        assert_eq!(s.get(at(9, 0), &n, StyleId::DEFAULT), Some("1234.50"));
++        assert_eq!(s.get(at(9, 1), &n, StyleId::DEFAULT), None, "another column spells its own way");
++        assert_eq!(s.get(at(1, 0), &Value::Number(2.0), StyleId::DEFAULT), None);
++        assert_eq!(s.get(at(3, 0), &Value::Number(7.0), StyleId::DEFAULT), None, "nothing to remember");
++        assert_eq!(s.get(at(4, 0), &Value::Bool(true), StyleId::DEFAULT), Some("true"));
++    }
++}
+diff --git a/crates/model/src/workbook.rs b/crates/model/src/workbook.rs
+index e38c3d19d87f2b7d740562a1fec26eb62b45d40b..07a1455642f0f036b7bcefff6cfd86abd3cf2863 100644
+--- a/crates/model/src/workbook.rs
++++ b/crates/model/src/workbook.rs
+@@ -302,6 +302,9 @@ pub struct Workbook {
+     /// separator back (a `;` file stays a `;` file). `None` = not read from CSV: CSV saves use `,`.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub csv_delimiter: Option<u8>,
++    /// How the CSV or text file it was read from spelled its values.
++    #[serde(skip)]
++    pub spellings: Arc<crate::Spellings>,
+     /// GridCraft macros (typed command lists, not VBA), in the order the macro list shows them.
+     /// The JSON format keeps them as this field; xlsx keeps them in hidden defined names.
+     #[serde(default, skip_serializing_if = "crate::macros::Macros::is_empty", skip_deserializing)]
+@@ -637,6 +640,7 @@ impl Workbook {
+             phonetics: vec![],
+             vba_project: None,
+             csv_delimiter: None,
++            spellings: Default::default(),
+             macros: crate::macros::Macros::default(),
+             macros_read: vec![],
+             macros_unread: Arc::default(),
+diff --git a/crates/xlsx/src/csv.rs b/crates/xlsx/src/csv.rs
+index d406c9a8fbcc5109789540dab9788a33bdb5c5d1..bd496952e43e7689a48ea946df7f02d12932149d 100644
+--- a/crates/xlsx/src/csv.rs
++++ b/crates/xlsx/src/csv.rs
+@@ -299,6 +299,12 @@ fn date_warnings(columns: &[(DateRule, DateEvidence)], report: &mut ReadReport)
+     }
+ }
+ 
++/// Whether a field is a code rather than a quantity: digits that a number would drop (`00123`) or round.
++fn is_code(field: &str) -> bool {
++    let digits = field.trim();
++    digits.bytes().all(|b| b.is_ascii_digit()) && ((digits.len() > 1 && digits.starts_with('0')) || digits.len() > 15)
++}
++
+ /// Reads one field with the column's date rule; other values go through typed input.
+ fn read_field(field: &str, sys: DateSystem, rule: DateRule) -> Parsed {
+     match numeric_date(field, sys) {
+@@ -347,6 +353,7 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
+     let mut sheet = Sheet::new("Sheet1");
+     let mut styles = std::mem::take(&mut wb.styles);
+     let mut fmt_cache: Vec<(&'static str, StyleId)> = vec![];
++    let mut spellings = gridcraft_model::Spellings::default();
+     let mut row: u32 = 0;
+     // The bounding box of the non-empty cells, which is the sheet's used range.
+     let mut used: Option<(u32, u32, u32, u32)> = None;
+@@ -366,7 +373,7 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
+             let pos = CellRef::new(row, col as u32);
+             let (r0, c0, c1) = used.map_or((row, col as u32, col as u32), |(r0, c0, _, c1)| (r0, c0.min(col as u32), c1.max(col as u32)));
+             used = Some((r0, c0, row, c1));
+-            let cell = if opts.parse_values {
++            let cell = if opts.parse_values && !(opts.keep_codes && is_code(&f)) {
+                 let rule = date_columns.get(col).map_or(DateRule::NoDates, |(rule, _)| *rule);
+                 let p = read_field(&f, opts.date_system, rule);
+                 let style = match p.format {
+@@ -380,6 +387,7 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
+                     },
+                     None => StyleId::DEFAULT,
+                 };
++                spellings.note(pos, &p.value, style, &f);
+                 Cell { value: gridcraft_core::cap_value(p.value), formula: None, style, py: None }
+             } else {
+                 Cell::value(Value::Text(Arc::from(gridcraft_core::cap_text(f))))
+@@ -401,6 +409,7 @@ pub fn read_csv_with_report(bytes: &[u8], opts: &CsvOptions) -> Result<(Workbook
+     }
+     wb.styles = styles;
+     wb.sheets = vec![Arc::new(sheet)];
++    wb.spellings = Arc::new(spellings);
+     Ok((wb, report))
+ }
+ 
+diff --git a/crates/xlsx/src/lib.rs b/crates/xlsx/src/lib.rs
+index a1537533de21dd7d2cd8608e149d72dfa4e262e6..8482cfc366737bb1895a4fb7c2fcb8894b06fd98 100644
+--- a/crates/xlsx/src/lib.rs
++++ b/crates/xlsx/src/lib.rs
+@@ -231,6 +231,8 @@ pub struct CsvOptions {
+     pub date_system: DateSystem,
+     /// Interpret fields like typed input (numbers, dates, booleans…); otherwise keep text.
+     pub parse_values: bool,
++    /// Keep a number that reads as a code as text: leading zeros (`00123`) or more digits than a number holds.
++    pub keep_codes: bool,
+     /// Refuse (with [`IoError::TooLarge`], while reading) a file whose used range, from its first to
+     /// its last non-empty cell, would pass this many cells; `None` for no limit.
+     pub max_used_cells: Option<u64>,
+@@ -238,7 +240,7 @@ pub struct CsvOptions {
+ 
+ impl Default for CsvOptions {
+     fn default() -> Self {
+-        CsvOptions { delimiter: b',', quote: b'"', date_system: DateSystem::D1900, parse_values: true, max_used_cells: None }
++        CsvOptions { delimiter: b',', quote: b'"', date_system: DateSystem::D1900, parse_values: true, keep_codes: false, max_used_cells: None }
+     }
+ }
+ 

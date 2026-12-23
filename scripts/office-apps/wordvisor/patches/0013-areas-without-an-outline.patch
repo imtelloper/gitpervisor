@@ -1,0 +1,174 @@
+A shape's path can be only filled (craft-libs 0007): brackets and braces have no line on the side they are open on.
+
+---
+diff --git a/crates/doc/src/freeform.rs b/crates/doc/src/freeform.rs
+index 6b46d3b0f4024bb354e3390e61fe81d0d72af624..864a7648dadd56f362f8ee9ac47302575c7ec2b5 100644
+--- a/crates/doc/src/freeform.rs
++++ b/crates/doc/src/freeform.rs
+@@ -71,6 +71,9 @@ impl InkTool {
+ pub struct FreePath {
+     pub pts: Vec<[f32; 2]>,
+     pub closed: bool,
++    /// Only filled (`stroke="0"`): the area of a bracket, whose outline is another path, open on one side.
++    #[serde(skip_serializing_if = "std::ops::Not::not")]
++    pub no_outline: bool,
+ }
+ 
+ /// A freeform shape's geometry: paths in a `w` × `h` coordinate space that is stretched over the
+@@ -103,7 +106,7 @@ impl Default for Freeform {
+ impl Freeform {
+     /// An ink stroke through `pts` (shape-local points, already in the `w` × `h` frame).
+     pub fn ink(tool: InkTool, w: f32, h: f32, pts: Vec<[f32; 2]>) -> Freeform {
+-        Freeform { w, h, paths: vec![FreePath { pts, closed: false }], alpha: tool.alpha(), ink: Some(tool), order: None }.sanitized()
++        Freeform { w, h, paths: vec![FreePath { pts, closed: false, ..Default::default() }], alpha: tool.alpha(), ink: Some(tool), order: None }.sanitized()
+     }
+ 
+     /// The same geometry with non-finite points dropped, coordinates clamped, the counts capped
+@@ -187,7 +190,7 @@ mod tests {
+     fn hostile_geometry_is_sanitized() {
+         let mut pts = vec![[f32::NAN, 1.0], [2.0, f32::INFINITY], [1.0, 2.0], [1e30, -1e30]];
+         pts.extend(std::iter::repeat_n([3.0, 3.0], MAX_POINTS * 2));
+-        let f = Freeform { w: f32::NAN, h: -4.0, paths: vec![FreePath { pts, closed: false }], alpha: 7.0, ink: None, order: None }.sanitized();
++        let f = Freeform { w: f32::NAN, h: -4.0, paths: vec![FreePath { pts, closed: false, ..Default::default() }], alpha: 7.0, ink: None, order: None }.sanitized();
+         assert_eq!((f.w, f.h, f.alpha), (0.0, 0.0, 1.0));
+         let p = &f.paths[0].pts;
+         assert_eq!(p.len(), MAX_POINTS);
+diff --git a/crates/docx/tests/it/roundtrip.rs b/crates/docx/tests/it/roundtrip.rs
+index 594d348accea89c916982119b45a74f4e85755f2..f55a531f31bfb8dc512a48e900ac32f9b0d79cbe 100644
+--- a/crates/docx/tests/it/roundtrip.rs
++++ b/crates/docx/tests/it/roundtrip.rs
+@@ -2219,7 +2219,7 @@ fn ink_and_freeforms_round_trip_as_custom_geometry() {
+     let triangle = Freeform {
+         w: 40.0,
+         h: 40.0,
+-        paths: vec![FreePath { pts: vec![[0.0, 40.0], [20.0, 0.0], [40.0, 40.0]], closed: true }],
++        paths: vec![FreePath { pts: vec![[0.0, 40.0], [20.0, 0.0], [40.0, 40.0]], closed: true, ..Default::default() }],
+         ..Default::default()
+     };
+     let tri = shape(Some(Rgb(0, 0x80, 0)), 1.0, Wrap::Square, triangle);
+diff --git a/crates/engine/src/cmd/draw.rs b/crates/engine/src/cmd/draw.rs
+index 490bdc31a9f953c4ca0ae6210c4222fff56b4aa8..13c7fd841b59688f0a323ce4c0a661ea2d4345d9 100644
+--- a/crates/engine/src/cmd/draw.rs
++++ b/crates/engine/src/cmd/draw.rs
+@@ -874,7 +874,7 @@ fn set_shape(s: &mut Session, pos: &Pos, found: &InkShape) -> Result<(), CmdErro
+     let [bx, by, bw, bh] = found.bounds();
+     let (bw, bh) = (bw.max(1.0), bh.max(1.0));
+     let outline = |pts: Vec<[f32; 2]>, closed: bool| {
+-        Some(Arc::new(Freeform { w: bw, h: bh, paths: vec![FreePath { pts, closed }], ..Default::default() }.sanitized()))
++        Some(Arc::new(Freeform { w: bw, h: bh, paths: vec![FreePath { pts, closed, ..Default::default() }], ..Default::default() }.sanitized()))
+     };
+     let local = |c: &[[f32; 2]]| c.iter().map(|[x, y]| [x - bx, y - by]).collect::<Vec<_>>();
+     let (new_kind, geometry) = match found {
+diff --git a/crates/layout/src/display/objects.rs b/crates/layout/src/display/objects.rs
+index 445e5eedbdad4307126a746d06dd938a4407a16b..c582ba5d7427259af8a2e65b9c45f37bc48baec5 100644
+--- a/crates/layout/src/display/objects.rs
++++ b/crates/layout/src/display/objects.rs
+@@ -208,7 +208,8 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
+         return;
+     }
+     let width = if stroke_width.is_finite() { stroke_width.clamp(0.0, 200.0) } else { 0.75 };
+-    for (pts, closed) in f.placed(rect.x, rect.y, rect.w, rect.h) {
++    for ((pts, closed), path) in f.placed(rect.x, rect.y, rect.w, rect.h).into_iter().zip(&f.paths) {
++        let stroke = stroke.filter(|_| !path.no_outline);
+         if f.is_ink() || (!closed && fill.is_none()) {
+             if let Some(color) = stroke {
+                 let mut pts: Vec<(f32, f32)> = pts.iter().map(|[x, y]| (*x, *y)).collect();
+diff --git a/crates/layout/src/display/objects/fill_alpha_tests.rs b/crates/layout/src/display/objects/fill_alpha_tests.rs
+index 25f175c9ee9a1d8b1141c3efb5069ca2e826f954..53a45158fb8b05618dc750c8a77e8192db064a8a 100644
+--- a/crates/layout/src/display/objects/fill_alpha_tests.rs
++++ b/crates/layout/src/display/objects/fill_alpha_tests.rs
+@@ -10,7 +10,7 @@ fn freeform_fill_has_own_alpha() {
+             let freeform = Freeform {
+                 w: 24.0,
+                 h: 24.0,
+-                paths: vec![FreePath { pts: vec![[0.0, 0.0], [24.0, 0.0], [24.0, 24.0]], closed }],
++                paths: vec![FreePath { pts: vec![[0.0, 0.0], [24.0, 0.0], [24.0, 24.0]], closed, ..Default::default() }],
+                 alpha: 0.25,
+                 ..Default::default()
+             };
+diff --git a/crates/layout/src/tests.rs b/crates/layout/src/tests.rs
+index 71406e2889d2443b49d0511059878ce5f03def9d..8434cafdc7f0c7fe0701eade0170bd26a7b317e0 100644
+--- a/crates/layout/src/tests.rs
++++ b/crates/layout/src/tests.rs
+@@ -6070,7 +6070,7 @@ fn freeform_arrow_end_draws_at_the_last_point() {
+         freeform: Some(Arc::new(Freeform {
+             w: 60.0,
+             h: 40.0,
+-            paths: vec![FreePath { pts: vec![[0.0, 40.0], [60.0, 0.0]], closed: false }],
++            paths: vec![FreePath { pts: vec![[0.0, 40.0], [60.0, 0.0]], closed: false, ..Default::default() }],
+             ..Default::default()
+         })),
+         effects: Default::default(),
+@@ -6094,6 +6094,46 @@ fn freeform_arrow_end_draws_at_the_last_point() {
+     assert_eq!(arrow_tip, endpoint, "the arrowhead tip meets the custom path's final point");
+ }
+ 
++/// A bracket's area is filled without an outline: a line on its open side would close it.
++#[test]
++fn an_area_without_an_outline_draws_no_line() {
++    crate::test_fonts();
++    use std::sync::Arc;
++    use wordcraft_doc::fill::Fill;
++    use wordcraft_doc::freeform::{FreePath, Freeform};
++    use wordcraft_doc::para::ShapeKind;
++    use wordcraft_doc::props::Rgb;
++
++    let pts = vec![[40.0, 0.0], [0.0, 10.0], [0.0, 50.0], [40.0, 60.0]];
++    let paths = vec![FreePath { pts: pts.clone(), closed: true, no_outline: true }, FreePath { pts, closed: false, no_outline: false }];
++    let strokes = |fill: Option<Fill>| {
++        let shape = InlineObject::Shape {
++            kind: ShapeKind::Freeform,
++            w: 40.0,
++            h: 60.0,
++            fill,
++            stroke: Some(Rgb::BLACK),
++            stroke_width: 1.0,
++            float: Default::default(),
++            story: None,
++            freeform: Some(Arc::new(Freeform { w: 40.0, h: 60.0, paths: paths.clone(), ..Default::default() })),
++            effects: Default::default(),
++            extra: Default::default(),
++        };
++        let mut doc = Document::from_text("");
++        doc.insert_object(&Pos::body(0, 0), shape, &Default::default()).unwrap();
++        let draws = flat(display::page_display(&doc, &lay(&doc).pages[0], &Default::default()));
++        let of = |draw: &display::Draw| match draw {
++            display::Draw::Path { fill, stroke, .. } => Some((fill.is_some(), stroke.is_some())),
++            display::Draw::Ink { .. } => Some((false, true)),
++            _ => None,
++        };
++        draws.iter().filter_map(of).collect::<Vec<_>>()
++    };
++    assert_eq!(strokes(Some(Fill::solid(Rgb(255, 255, 0)))), [(true, false), (false, true)]);
++    assert_eq!(strokes(None).iter().filter(|(_, line)| *line).count(), 1, "only the open line");
++}
++
+ #[test]
+ fn an_arrowhead_is_as_long_and_wide_as_its_sizes_make_it() {
+     // Word draws an arrowhead 2, 3 or 5 times the line's width long and wide (small, medium,
+diff --git a/crates/pdf/src/fill_alpha_tests.rs b/crates/pdf/src/fill_alpha_tests.rs
+index b90381f1cf026104f5131ed18b27e8326d52959b..8b7cdc8897f28195b2855e20efc3624551363f84 100644
+--- a/crates/pdf/src/fill_alpha_tests.rs
++++ b/crates/pdf/src/fill_alpha_tests.rs
+@@ -110,7 +110,7 @@ fn freeform_fill_keeps_outline() {
+             *freeform = Some(std::sync::Arc::new(Freeform {
+                 w: 24.0,
+                 h: 24.0,
+-                paths: vec![FreePath { pts: vec![[0.0, 0.0], [24.0, 0.0], [24.0, 24.0], [0.0, 24.0]], closed: true }],
++                paths: vec![FreePath { pts: vec![[0.0, 0.0], [24.0, 0.0], [24.0, 24.0], [0.0, 24.0]], closed: true, ..Default::default() }],
+                 alpha: 0.25,
+                 ..Default::default()
+             }));
+diff --git a/crates/pdf/src/tests.rs b/crates/pdf/src/tests.rs
+index 74c2ff9d80691d7e84baf2c9b0e2be6c2ed9fbd6..c77771cdd50b009e744aa32a4be7da593d2b17df 100644
+--- a/crates/pdf/src/tests.rs
++++ b/crates/pdf/src/tests.rs
+@@ -3146,7 +3146,7 @@ fn zero_width_connector_dashes() {
+                 std::sync::Arc::new(wordcraft_doc::freeform::Freeform {
+                     w: 70.0,
+                     h: 28.0,
+-                    paths: vec![wordcraft_doc::freeform::FreePath { pts: vec![[0.0, 0.0], [70.0, 0.0], [70.0, 28.0]], closed: true }],
++                    paths: vec![wordcraft_doc::freeform::FreePath { pts: vec![[0.0, 0.0], [70.0, 0.0], [70.0, 28.0]], closed: true, ..Default::default() }],
+                     ..Default::default()
+                 })
+             }),

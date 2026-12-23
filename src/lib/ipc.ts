@@ -4033,7 +4033,19 @@ export const ipc = {
   pdfvisorLaunch: () => callMutating<void>("pdfvisor_launch", {}),
   pdfvisorOpenProjectFile: (projectId: string, relPath: string) =>
     callMutating<void>("pdfvisor_open_project_file", { projectId, relPath }),
+
+  // ---- 오피스 도구 (commands/office_app.rs) — 함께 실린 WASM 편집기 창. 열기 · 저장은 그 창과 Rust 가 스스로 한다 ----
+  /** 함께 실린 도구만 온다 — 빠진 것은 기능 모음이 칸을 숨긴다. */
+  officeAppsAvailable: () => call<OfficeAppTool[]>("office_apps_available"),
+  officeAppLaunch: (tool: OfficeAppTool, dark: boolean) => callMutating<void>("office_app_launch", { tool, dark }),
+  officeAppOpenProjectFile: (tool: OfficeAppTool, dark: boolean, projectId: string, relPath: string) =>
+    callMutating<void>("office_app_open_project_file", { tool, dark, projectId, relPath }),
+  /** 저장 안 한 문서가 있는 오피스 도구 창의 문서 이름들 — 앱을 끝내기 전에 본다. */
+  officeAppUnsaved: () => call<string[]>("office_app_unsaved"),
 };
+
+/** 오피스 도구 — 이름은 Rust `OfficeAppTool` 의 직렬화 값이다. */
+export type OfficeAppTool = "sheetvisor" | "wordvisor" | "deckvisor";
 
 // ---- 로컬 LLM 타입 (llm/acquire.rs · chat.rs, 태스크 59) ----
 

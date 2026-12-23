@@ -1,0 +1,274 @@
+A watermark stays in the headers that had it.
+
+- `Watermark::only_in` names the headers it was read in. It is written back there alone; a first page without one no longer gets it. Set in
+  the app, or found in every header the pages show, it is the whole document's as before.
+- A second watermark with another text is kept in its header as word art instead of being replaced by the first.
+- Page borders made or changed in the app are written as measured from the page's edge, where the layout draws them.
+
+---
+diff --git a/crates/docx/src/read.rs b/crates/docx/src/read.rs
+index 4fe076e7cb1de5203b914d2a99796181c3baa86a..62e4ee3e33d71773086f0bbdd147345f87f6d6fd 100644
+--- a/crates/docx/src/read.rs
++++ b/crates/docx/src/read.rs
+@@ -83,6 +83,8 @@ pub(crate) struct Reader<'p> {
+     hf_by_path: HashMap<String, u32>,
+     /// Header/footer parts being read right now (see [`MAX_HF_DEPTH`]).
+     hf_depth: usize,
++    /// The header being read has the document's watermark.
++    watermark_here: bool,
+     pub footnotes: HashMap<i64, u32>,
+     pub endnotes: HashMap<i64, u32>,
+     /// The note being read (kind, part id): its `w:footnoteRef` / `w:endnoteRef` mark is a
+@@ -185,6 +187,7 @@ fn read_opened_in(pkg: &Package, chunks: ChunkState) -> Result<(Document, usize,
+         media_by_path: HashMap::new(),
+         hf_by_path: HashMap::new(),
+         hf_depth: 0,
++        watermark_here: false,
+         footnotes: HashMap::new(),
+         endnotes: HashMap::new(),
+         current_note: None,
+@@ -345,6 +348,11 @@ fn read_opened_in(pkg: &Package, chunks: ChunkState) -> Result<(Document, usize,
+             wm.size = None;
+         }
+     }
++    if watermark_on_every_page(&r.doc)
++        && let Some(wm) = r.doc.settings.watermark.as_mut()
++    {
++        wm.only_in.clear();
++    }
+ 
+     let core = root_rels.by_type(rt::CORE).map(|x| x.target.clone()).unwrap_or_else(|| "docProps/core.xml".into());
+     r.read_core(&core);
+@@ -501,3 +509,16 @@ fn keep_glued_ids(doc: &mut Document, glued: &HashSet<u32>) {
+         o => clear(o),
+     });
+ }
++
++/// Whether each header the pages show, of every section, has the watermark: then it is the whole document's.
++fn watermark_on_every_page(doc: &Document) -> bool {
++    let Some(wm) = &doc.settings.watermark else { return false };
++    let mut linked = craft_wordmodel::section::HeaderSet::default();
++    doc.sections().iter().all(|(_, s)| {
++        linked.default = s.headers.default.or(linked.default);
++        linked.first = s.headers.first.or(linked.first);
++        linked.even = s.headers.even.or(linked.even);
++        let has = |id: Option<u32>| id.is_some_and(|id| wm.only_in.contains(&id));
++        has(linked.default) && (!s.title_page || has(linked.first)) && (!doc.settings.even_odd_headers || has(linked.even))
++    })
++}
+diff --git a/crates/docx/src/read/parts.rs b/crates/docx/src/read/parts.rs
+index 21fd6ad0358245378970b998a6d2872fd70b9735..542e5b8296c3817b45b0f791169cf2578f405970 100644
+--- a/crates/docx/src/read/parts.rs
++++ b/crates/docx/src/read/parts.rs
+@@ -170,7 +170,13 @@ impl Reader<'_> {
+         let mut blocks = Blocks::new();
+         self.hf_depth += 1;
+         let outer = std::mem::replace(&mut self.story, name);
++        let nested = std::mem::replace(&mut self.watermark_here, false);
+         self.read_blocks(&mut sc, &root, &rels, &mut blocks, self.chunks.depth);
++        if std::mem::replace(&mut self.watermark_here, nested)
++            && let Some(wm) = &mut self.doc.settings.watermark
++        {
++            wm.only_in.push(id);
++        }
+         self.story = outer;
+         self.hf_depth = self.hf_depth.saturating_sub(1);
+         self.flush_pending(&mut sc, &mut blocks);
+diff --git a/crates/docx/src/read/story/vml.rs b/crates/docx/src/read/story/vml.rs
+index 44f6769bca35361676969941945b39de97e67c4f..90747150fb59a4cd034c1273aa944768d3d3e903 100644
+--- a/crates/docx/src/read/story/vml.rs
++++ b/crates/docx/src/read/story/vml.rs
+@@ -89,10 +89,14 @@ impl Reader<'_> {
+             if sc.in_hf
+                 && let Some(wm) = vml_watermark(e)
+             {
+-                // The document's watermark (the first one found); drawn on every page, not as
+-                // a shape, so it is not one of the objects this picture contributes.
+-                self.doc.settings.watermark.get_or_insert(wm);
+-                continue;
++                // The document's watermark (the first one found); drawn on the pages of the
++                // headers that have it, not as a shape, so it is not one of the objects this
++                // picture contributes. Another one stays a shape of its own header.
++                let first = self.doc.settings.watermark.get_or_insert(wm.clone());
++                if (craft_wordmodel::Watermark { only_in: Vec::new(), ..first.clone() }) == wm {
++                    self.watermark_here = true;
++                    continue;
++                }
+             }
+             let o = if e.local() == "group" { self.read_vml_group(sc, &links, e, rels) } else { self.read_vml_shape(sc, pict, e, rels, None) };
+             out.extend(o.map(|o| (o, links.target(e))));
+@@ -799,7 +803,7 @@ fn vml_watermark(shape: &El) -> Option<craft_wordmodel::Watermark> {
+     // The box the text is stretched to (`fitshape`).
+     let len = |k: &str| vml_style(style, k).and_then(|v| measure(v, 1.0)).filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(4000.0));
+     let size = len("width").zip(len("height")).map(|(w, h)| [w, h]);
+-    Some(craft_wordmodel::Watermark { text, font, color, diagonal: vml_spin(style).deg != 0.0, semitransparent: opacity < 1.0, size })
++    Some(craft_wordmodel::Watermark { text, font, color, diagonal: vml_spin(style).deg != 0.0, semitransparent: opacity < 1.0, size, only_in: Vec::new() })
+ }
+ 
+ /// A VML `opacity`, 0..=1.
+diff --git a/crates/docx/src/write/parts.rs b/crates/docx/src/write/parts.rs
+index 6b761e2b8046a940e87fca476b78b7e514691e59..bae6b3b55c36c11f61afe933cd5b6fb0de7e940d 100644
+--- a/crates/docx/src/write/parts.rs
++++ b/crates/docx/src/write/parts.rs
+@@ -100,9 +100,9 @@ pub(crate) fn write_parts(doc: &Document, flavor: Flavor, options: WriteOptions)
+         let tag = if footer { "w:ftr" } else { "w:hdr" };
+         w.open(tag, &ns_refs);
+         let blocks: Blocks = doc.parts.get(&id).map(|p| p.blocks.clone()).unwrap_or_default();
+-        // The watermark goes in every header, at the start of its first paragraph.
++        // The watermark goes in every header, or those the file had it in, at the start of its first paragraph.
+         wr.pending_watermark = match &doc.settings.watermark {
+-            Some(wm) if !footer => watermark::run(wm, done, &doc.last_section),
++            Some(wm) if !footer && wm.is_in(Some(id)) => watermark::run(wm, done, &doc.last_section),
+             _ => None,
+         };
+         wr.blocks(&mut w, &blocks, &mut prels, false, 0);
+diff --git a/crates/docx/src/write/story/section.rs b/crates/docx/src/write/story/section.rs
+index 1506c190b0f2ce299e8191d32f97760c3ea1a346..7eb80cde210f0abfc3d0fa733d7029171044304b 100644
+--- a/crates/docx/src/write/story/section.rs
++++ b/crates/docx/src/write/story/section.rs
+@@ -2,9 +2,9 @@ use crate::as_read::or_as_read;
+ 
+ use super::{LineNumberRestart, NoteProps, PartRels, SectionProps, SectionStart, W, Writer, borders, n, open_change, twips};
+ 
+-/// `w:pgBorders`, whose spaces the model measures from the text.
++/// `w:pgBorders`. The layout measures their spaces from the page's edge.
+ pub(crate) fn page_borders(w: &mut W, b: &craft_wordmodel::props::Borders) {
+-    borders(w, "w:pgBorders", b, None, &[("w:offsetFrom", "text")]);
++    borders(w, "w:pgBorders", b, None, &[("w:offsetFrom", "page")]);
+ }
+ 
+ impl Writer<'_> {
+@@ -14,7 +14,7 @@ impl Writer<'_> {
+     fn watermark_headers(&mut self, s: &SectionProps) -> craft_wordmodel::section::HeaderSet {
+         let mut set = s.headers;
+         let linked = &mut self.linked_headers;
+-        if self.doc.settings.watermark.as_ref().and_then(crate::write::watermark::text).is_some() {
++        if self.doc.settings.watermark.as_ref().filter(|wm| wm.only_in.is_empty()).and_then(crate::write::watermark::text).is_some() {
+             let id = self.wm_header;
+             if set.default.or(linked.default).is_none() {
+                 set.default = Some(id);
+diff --git a/crates/docx/tests/it/as_read_parts.rs b/crates/docx/tests/it/as_read_parts.rs
+index cce30088ff5eddd1bbaa5c35390b44d2155dabf2..83d525838e536ed80f1eaf6547441b476e4db484 100644
+--- a/crates/docx/tests/it/as_read_parts.rs
++++ b/crates/docx/tests/it/as_read_parts.rs
+@@ -154,3 +154,63 @@ fn page_borders_stay_where_they_were_measured_from_and_fitted_text_stays_fitted(
+     p.section.as_mut().unwrap().page_borders = Some(craft_wordmodel::props::Borders { left: Some(Default::default()), ..Default::default() });
+     assert!(!saved(&doc).contains(r#"w:shadow="1""#), "new borders take the old ones' place");
+ }
++
++/// A document whose first page has a header of its own, with `default` in the header of the other pages.
++fn with_headers(default: &str, first: &str) -> Vec<u8> {
++    let file = package(r#"<w:p><w:r><w:t>본문</w:t></w:r></w:p>"#);
++    let mut old = zip::ZipArchive::new(std::io::Cursor::new(file)).unwrap();
++    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
++    let mut put = |name: &str, bytes: &[u8]| {
++        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
++        zip.write_all(bytes).unwrap();
++    };
++    for i in 0..old.len() {
++        let (name, mut bytes) = (old.by_index(i).unwrap().name().unwrap().to_string(), Vec::new());
++        old.by_index(i).unwrap().read_to_end(&mut bytes).unwrap();
++        let text = || String::from_utf8(bytes.clone()).unwrap();
++        let bytes = match name.as_str() {
++            "word/document.xml" => text().replace("<w:sectPr/>", r#"<w:sectPr><w:headerReference w:type="default" r:id="rIdH1"/><w:headerReference w:type="first" r:id="rIdH2"/><w:titlePg/></w:sectPr>"#).into_bytes(),
++            "word/_rels/document.xml.rels" => {
++                let rel = |n: u32| format!(r#"<Relationship Id="rIdH{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header{n}.xml"/>"#);
++                text().replace("</Relationships>", &format!("{}{}</Relationships>", rel(1), rel(2))).into_bytes()
++            }
++            _ => bytes,
++        };
++        put(&name, &bytes);
++    }
++    for (n, body) in [(1, default), (2, first)] {
++        put(&format!("word/header{n}.xml"), format!(r#"<w:hdr {NS} xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><w:p>{body}</w:p></w:hdr>"#).as_bytes());
++    }
++    zip.finish().unwrap().into_inner()
++}
++
++/// The watermark texts in the headers of the first page and of the others.
++fn watermarks(doc: &Document) -> [Vec<String>; 2] {
++    let bytes = craft_docx::write(doc).unwrap();
++    let (xml, rels) = (part(&bytes, "word/document.xml"), part(&bytes, "word/_rels/document.xml.rels"));
++    let quoted = |text: &str, before: &str| text.split_once(before).unwrap().1.split_once('"').unwrap().0.to_string();
++    ["first", "default"].map(|kind| {
++        let id = quoted(&xml, &format!(r#"<w:headerReference w:type="{kind}" r:id=""#));
++        let rel = rels.split("<Relationship ").find(|r| r.contains(&format!(r#"Id="{id}""#))).unwrap().to_string();
++        part(&bytes, &format!("word/{}", quoted(&rel, r#"Target=""#))).split(r#"string=""#).skip(1).map(|t| t.split_once('"').unwrap().0.to_string()).collect()
++    })
++}
++
++#[test]
++fn a_watermark_stays_in_the_headers_that_had_it() {
++    let mark = |text: &str| {
++        format!(
++            r##"<w:r><w:pict><v:shape id="PowerPlusWaterMarkObject1" type="#_x0000_t136" style="position:absolute;width:400pt;height:100pt;rotation:315" fillcolor="silver" stroked="f"><v:fill opacity=".5"/><v:textpath style="font-family:&quot;맑은 고딕&quot;" string="{text}"/></v:shape></w:pict></w:r>"##
++        )
++    };
++    let mut doc = craft_docx::read(&with_headers(&mark("초안"), "")).unwrap();
++    assert_eq!(watermarks(&doc), [vec![], vec!["초안".to_string()]]);
++    // One made in the app is for every page.
++    let wm = doc.settings.watermark.as_mut().unwrap();
++    (wm.text, wm.only_in) = ("대외비".into(), Vec::new());
++    assert_eq!(watermarks(&doc), [["대외비".to_string()], ["대외비".to_string()]]);
++    // Another text isn't written over: it stays in its header, as word art.
++    let doc = craft_docx::read(&with_headers(&mark("초안"), &mark("표지"))).unwrap();
++    assert_eq!(watermarks(&doc), [vec![], vec!["초안".to_string()]]);
++    assert!(doc.parts.values().any(|p| p.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.plain_text() == "표지")), "{:?}", doc.parts);
++}
+diff --git a/crates/docx/tests/it/roundtrip.rs b/crates/docx/tests/it/roundtrip.rs
+index 665f78a305bf614d5fad733ccfd6f32d47d66812..fa69c5e82eef138c9523e63dba23e53eb5377c50 100644
+--- a/crates/docx/tests/it/roundtrip.rs
++++ b/crates/docx/tests/it/roundtrip.rs
+@@ -1875,6 +1875,7 @@ fn watermark_roundtrips() {
+             diagonal: false,
+             semitransparent: false,
+             size: None,
++            only_in: Vec::new(),
+         },
+         // A box of its own (not Word's default for the page) is kept.
+         Watermark { text: "COPY".into(), size: Some([300.0, 80.0]), ..Default::default() },
+diff --git a/crates/odf/src/text/body/drawing.rs b/crates/odf/src/text/body/drawing.rs
+index 96d1ba38815c94b9b45e2d3bb6769c34e30263e5..2a36c6162d9613b576d78dea9d70f40d68ce1992 100644
+--- a/crates/odf/src/text/body/drawing.rs
++++ b/crates/odf/src/text/body/drawing.rs
+@@ -216,6 +216,7 @@ impl Body<'_> {
+             diagonal: turned > 1.0 && turned < 359.0,
+             semitransparent: see_through,
+             size: Some([w, h]).filter(|[w, h]| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0),
++            only_in: Vec::new(),
+         });
+         true
+     }
+diff --git a/crates/wordmodel/src/settings.rs b/crates/wordmodel/src/settings.rs
+index 6a2ba925bd6a704e9bcab6abd6bee5d259834b4d..b04805430234bcb27b378229b683e4c26482b6b4 100644
+--- a/crates/wordmodel/src/settings.rs
++++ b/crates/wordmodel/src/settings.rs
+@@ -256,6 +256,10 @@ pub struct Watermark {
+     /// ([`Watermark::frame`]).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub size: Option<[f32; 2]>,
++    /// The headers the file has it in ([`crate::Document::parts`] ids), when it isn't meant for all of them: a first page
++    /// may go without. Empty: every header, as a watermark made here.
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    pub only_in: Vec<u32>,
+ }
+ 
+ impl Default for Watermark {
+@@ -267,11 +271,17 @@ impl Default for Watermark {
+             diagonal: true,
+             semitransparent: true,
+             size: None,
++            only_in: Vec::new(),
+         }
+     }
+ }
+ 
+ impl Watermark {
++    /// Whether the pages with the header `header` show it.
++    pub fn is_in(&self, header: Option<u32>) -> bool {
++        self.only_in.is_empty() || header.is_some_and(|id| self.only_in.contains(&id))
++    }
++
+     /// The box the text fills on a page `page_w` × `page_h` (points): its own size, else half the
+     /// page diagonal across (half the page width when not diagonal), as high as the text's length
+     /// makes it. Centred on the margins and, when diagonal, turned 45° counterclockwise (Word's

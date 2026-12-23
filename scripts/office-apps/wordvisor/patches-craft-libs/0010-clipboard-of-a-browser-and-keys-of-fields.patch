@@ -1,0 +1,466 @@
+- What a browser's paste event holds can be handed to the clipboard of the running window (`ClipboardHandle::offer_paste`), pictures included as
+  the files they are (`offered_pictures`). Until now only the tests could, so a paste reached the document as nothing.
+- `AppCatalog::document_commands`: the chord of a command that acts on the document does nothing while a text field beside the document has the
+  keyboard. Ctrl+Enter posted a comment and broke the page behind it; Ctrl+E in the font box centred the paragraph; an undo or redo the field had
+  no step for went to the document. Buttons and menu rows still reach the document.
+- The arrow of a combo box and of the font picker brings the keyboard with the list (`ListKeys`): the arrow keys moved the document's caret and
+  Enter broke its paragraph. The field's text is selected, so typing replaces it, and the document has the keyboard again when the list closes.
+
+---
+diff --git a/crates/font-manager/src/picker.rs b/crates/font-manager/src/picker.rs
+index ec836be94db6ce3059788e3f84d67912b1b4c3ab..24905b0f8363de0b7e248061efe112a0a267922d 100644
+--- a/crates/font-manager/src/picker.rs
++++ b/crates/font-manager/src/picker.rs
+@@ -850,6 +850,8 @@ struct Typing {
+     expanded: Vec<String>,
+     rested: Vec<String>,
+     focused: bool,
++    /// The chevron opened the list and took the keyboard for it.
++    borrowed_keys: craft_ui::pickers::ListKeys,
+     /// The closed field's arrow and wheel input that waits to replay in a later pass, at most [`MAX_QUEUED_INPUTS`]. While
+     /// the filtered order waits on font reads, it holds the input of every pass until the reads finish.
+     steps: Vec<ClosedInput>,
+@@ -1525,6 +1527,13 @@ impl Component for FontPicker<'_> {
+         }
+         let open = list.is_open(cx);
+         cx.memory::<ListOpen>().0 = open;
++        let clicked = cx.text(&text_key()).is_some_and(|outcome| outcome.clicked);
++        let ctx = cx.response.ctx.clone();
++        match cx.memory::<Typing>().borrowed_keys.step(&ctx, open, focused, clicked, draft.is_some()) {
++            craft_ui::pickers::ListKeysStep::TakeFocus => cx.request_focus(craft_ui::runtime::focus::FocusRequest::Take),
++            craft_ui::pickers::ListKeysStep::SelectText => cx.select_all_text(),
++            craft_ui::pickers::ListKeysStep::Nothing => {}
++        }
+         if open {
+             drop_steps(cx, self.current_host.as_ref());
+             return;
+diff --git a/crates/platform/src/clipboard/backend.rs b/crates/platform/src/clipboard/backend.rs
+index f5c9a7aa8601a600f9f244ea9567f5e3fdbd8541..157e3a66beb9e494260a3afd734b358354340dff 100644
+--- a/crates/platform/src/clipboard/backend.rs
++++ b/crates/platform/src/clipboard/backend.rs
+@@ -131,6 +131,12 @@ pub trait ClipboardBackend: Send {
+     fn formats(&mut self) -> Vec<String> {
+         Vec::new()
+     }
++
++    /// Every picture a paste event brought, as the browser gave them (the bytes of PNG, JPEG ... files), each within
++    /// `limit`. Only a clipboard fed by events has them: elsewhere [`read_image`](Self::read_image) answers with pixels.
++    fn offered_pictures(&mut self, _limit: u64) -> Vec<Flavor> {
++        Vec::new()
++    }
+     /// Whether this process owns the clipboard; `None` when the backend cannot tell.
+     fn owns(&mut self) -> Option<bool> {
+         None
+@@ -177,6 +183,10 @@ impl<B: ClipboardBackend + ?Sized> ClipboardBackend for Box<B> {
+     fn formats(&mut self) -> Vec<String> {
+         (**self).formats()
+     }
++
++    fn offered_pictures(&mut self, limit: u64) -> Vec<Flavor> {
++        (**self).offered_pictures(limit)
++    }
+     fn owns(&mut self) -> Option<bool> {
+         (**self).owns()
+     }
+diff --git a/crates/platform/src/clipboard/event.rs b/crates/platform/src/clipboard/event.rs
+index 1eceb3e1532bdedc1a54db07742219413eba8627..7771e56fc1fc406713b9ff4b2394ca9652647bf8 100644
+--- a/crates/platform/src/clipboard/event.rs
++++ b/crates/platform/src/clipboard/event.rs
+@@ -146,6 +146,14 @@ impl ClipboardBackend for EventClipboard {
+         self.pasted.iter().map(|flavor| flavor.mime.to_string()).collect()
+     }
+ 
++    fn offered_pictures(&mut self, limit: u64) -> Vec<Flavor> {
++        if (self.pass)() != self.offered_in {
++            return Vec::new();
++        }
++        let encoded = |f: &&Flavor| f.mime.starts_with("image/") && f.mime != BITMAP && f.mime != RGBA8 && f.data.len() as u64 <= limit;
++        self.pasted.iter().filter(encoded).cloned().collect()
++    }
++
+     /// Holds one paste's flavours, best first, until the pass it was offered in ends.
+     fn offer(&mut self, flavors: Vec<Flavor>) {
+         self.pasted = flavors;
+diff --git a/crates/platform/src/clipboard/facade.rs b/crates/platform/src/clipboard/facade.rs
+index 0794cd1113b1874c659b0af5c123de328fbddfb9..d22810eca431063f959fa8f4894d8d5d448c3745 100644
+--- a/crates/platform/src/clipboard/facade.rs
++++ b/crates/platform/src/clipboard/facade.rs
+@@ -161,6 +161,12 @@ impl Clipboard {
+         self.backend.formats()
+     }
+ 
++    /// Every picture a paste event brought, encoded as it came
++    /// ([`ClipboardBackend::offered_pictures`](crate::clipboard::ClipboardBackend::offered_pictures)).
++    pub fn offered_pictures(&mut self) -> Vec<Flavor> {
++        self.backend.offered_pictures(self.limits.image_bytes)
++    }
++
+     /// Whether a late paste arrived since the last call.
+     pub fn take_arrived_paste(&mut self) -> bool {
+         self.backend.take_arrived()
+diff --git a/crates/platform/src/clipboard_tests.rs b/crates/platform/src/clipboard_tests.rs
+index cf953d59920be52c7ddd6cf75b3831f67fe2f950..78103b4f6cf3b806c28f8085063f84024d91d0f0 100644
+--- a/crates/platform/src/clipboard_tests.rs
++++ b/crates/platform/src/clipboard_tests.rs
+@@ -243,6 +243,21 @@ fn only_a_clipboard_outside_paste_events_is_readable_any_time() {
+     assert!(!Clipboard::new(EventClipboard::new(|| 0, |_| Ok(0))).readable_any_time());
+ }
+ 
++// A paste event brings pictures as files of their own; pixels in memory are not among them, and nothing is left for the
++// next pass.
++#[test]
++fn a_paste_event_offers_its_encoded_pictures_in_order() {
++    let pass = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
++    let clock = pass.clone();
++    let mut clipboard = Clipboard::new(EventClipboard::new(move || clock.load(std::sync::atomic::Ordering::SeqCst), |_| Ok(0)));
++    let (png, jpeg) = (Flavor::new(crate::clipboard::PNG, vec![1, 2]), Flavor::new("image/jpeg", vec![3]));
++    clipboard.offer_paste(vec![Flavor::text("words"), png.clone(), Flavor::rgba8(&image(1)), jpeg.clone()]);
++    assert_eq!(clipboard.offered_pictures(), [png, jpeg]);
++    pass.store(1, std::sync::atomic::Ordering::SeqCst);
++    assert!(clipboard.offered_pictures().is_empty());
++    assert!(Clipboard::new(MemoryClipboard::default()).offered_pictures().is_empty());
++}
++
+ // A host picks its backend at run time and hands it over boxed; the box answers what the backend
+ // overrides, not the trait's defaults.
+ #[test]
+diff --git a/crates/ui-contract/src/primitives/text_adapter.rs b/crates/ui-contract/src/primitives/text_adapter.rs
+index c9b4d60a295426cf37dbe5ba82eff13a2f164a3b..368fb380fef09ec14e375f9d38a59337d59adc45 100644
+--- a/crates/ui-contract/src/primitives/text_adapter.rs
++++ b/crates/ui-contract/src/primitives/text_adapter.rs
+@@ -507,7 +507,7 @@ fn apply(input: &mut AdapterIn<'_>, state: &mut TextState, text: &mut String, wi
+         return changed;
+     }
+     changed |= apply_ime(ctx, state, text, widget, edits);
+-    while let Some(command) = input.intents.take_edit() {
++    while let Some((Intent::Edit(command), place)) = input.intents.take_where_placed(|intent| matches!(intent, Intent::Edit(_))) {
+         if input.read_only && !EditorInput::Edit(command).is_read_only_safe() {
+             continue;
+         }
+@@ -562,6 +562,7 @@ fn apply(input: &mut AdapterIn<'_>, state: &mut TextState, text: &mut String, wi
+                         *text = previous;
+                         changed = true;
+                     }
++                    None if place.is_some() && commands::key_stays_in_field(ctx, command) => {}
+                     None => commands::fall_through(ctx, command, None),
+                 }
+             }
+diff --git a/crates/ui-contract/src/runtime/commands/board.rs b/crates/ui-contract/src/runtime/commands/board.rs
+index d734ddd7d8dcd13af49eb3354d75bf580d107ed9..b1b8dc6abff2a4500e854b1846ee0a80c0380d7a 100644
+--- a/crates/ui-contract/src/runtime/commands/board.rs
++++ b/crates/ui-contract/src/runtime/commands/board.rs
+@@ -1914,6 +1914,13 @@ fn queue(ctx: &Context, fired: Fired) {
+     repaint::request_of(ctx, ViewportId::ROOT);
+ }
+ 
++/// Whether the key of `command` stays with the focused field that had nothing to do for it: the command acts on the
++/// document and the field is not the document. A button's or a menu row's undo goes on to the document.
++pub(crate) fn key_stays_in_field(ctx: &Context, command: craft_behavior::EditCommand) -> bool {
++    let Some(command) = EditCommands::of(command).map(CommandRef::from) else { return false };
++    with(ctx, |board| board.app.as_ref().is_some_and(|app| app.acts_on_document(&command))) && focus::in_field_beside_document(ctx)
++}
++
+ /// An undo or redo a text part or editor had nothing to do for goes to the instance that declares the command or,
+ /// with none, to the app command of the same id (11.3), when it is enabled there as its key would be: the gate and the
+ /// modal rule hold, so an undo in a dialog's field never undoes the document under the dialog. When `place` is `Some`,
+@@ -2391,7 +2398,13 @@ pub(crate) fn begin(ctx: &Context) {
+     }
+     // The fired press of `hit`, or `None` when its command is disabled now or blocked by a modal layer an earlier hit of
+     // the pass opened (kb.C9). A momentary or tool command is kept with its key, whose release fires it again.
++    // A field beside the document keeps the document's chords from it (`AppCatalog::document_commands`): they run nothing,
++    // not the next binding of the chord either.
++    let in_a_field = focus::in_field_beside_document(ctx);
+     let press = |hit: Hit, key: Option<craft_keymap::Key>, time: f64, place: Option<usize>| -> Option<Fired> {
++        if in_a_field && with(ctx, |board| board.app.as_ref().is_some_and(|app| app.acts_on_document(&hit.command))) {
++            return None;
++        }
+         let (blocked, holds_key) = with(ctx, |board| {
+             board.def(&hit.command).map_or((false, false), |def| {
+                 (def.modal == ModalRule::Blocked, matches!(def.kind, CommandKind::Momentary | CommandKind::Tool { .. }))
+diff --git a/crates/ui-contract/src/runtime/commands/clipboard.rs b/crates/ui-contract/src/runtime/commands/clipboard.rs
+index 00da3dbcca3a75dbc1c9c9ee5fc249aef3f0b250..aeb9ac96236915d855ac6ff4e7df59f97a98deea 100644
+--- a/crates/ui-contract/src/runtime/commands/clipboard.rs
++++ b/crates/ui-contract/src/runtime/commands/clipboard.rs
+@@ -139,6 +139,23 @@ impl ClipboardHandle {
+         clipboard::with(&self.ctx, |clipboard| clipboard.formats())
+     }
+ 
++    /// Every picture a paste event brought, encoded as it came; empty on a clipboard that is read at any time.
++    pub fn offered_pictures(&self) -> Vec<Flavor> {
++        clipboard::with(&self.ctx, |clipboard| clipboard.offered_pictures())
++    }
++
++    /// Whether the clipboard can be read outside a paste event; `false` in a browser.
++    pub fn readable_any_time(&self) -> bool {
++        clipboard::with(&self.ctx, |clipboard| clipboard.readable_any_time())
++    }
++
++    /// Hands the clipboard the flavours of a paste event for the coming frame, whose input holds the event's text
++    /// (`egui::Event::Paste`): the host calls it between frames, so what takes the paste finds its formatting too. A
++    /// paste egui has no event for (a picture) goes through `LateOffers` instead.
++    pub fn offer_paste(&self, flavors: Vec<Flavor>) {
++        clipboard::with(&self.ctx, |clipboard| clipboard.offer_paste(flavors));
++    }
++
+     /// Whether a late paste offer arrived this frame; true in every pass of that frame.
+     pub fn arrived(&self) -> bool {
+         clipboard::arrived(&self.ctx)
+diff --git a/crates/ui-contract/src/runtime/commands/mod.rs b/crates/ui-contract/src/runtime/commands/mod.rs
+index fcb926611c8c9501bb71dc7281c473631e43740b..20c74b9103acc626d36f469ce332ed86b6937de1 100644
+--- a/crates/ui-contract/src/runtime/commands/mod.rs
++++ b/crates/ui-contract/src/runtime/commands/mod.rs
+@@ -59,7 +59,7 @@ use craft_behavior::edit_history::Step;
+ use craft_keymap::{Chord, Overrides};
+ use egui::{Context, Id, ViewportId};
+ use std::borrow::Cow;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::fmt;
+ use std::sync::Arc;
+ 
+@@ -79,6 +79,8 @@ pub struct AppCatalog {
+     replaced: Arc<[(String, Vec<Binding>)]>,
+     /// Which chords fire while a text component has the keyboard (`typing_rule`); `None` keeps the keymap's default.
+     typing: Option<TypingRule>,
++    /// The commands that act on the document (`document_commands`).
++    of_document: Arc<HashSet<String>>,
+ }
+ 
+ impl AppCatalog {
+@@ -93,7 +95,7 @@ impl AppCatalog {
+             }
+             registry::index_id(&mut index, &def.command.key_text(), at)?;
+         }
+-        Ok(AppCatalog { defs: defs.into(), index: Arc::new(index), generation, replaced: Arc::from([]), typing: None })
++        Ok(AppCatalog { defs: defs.into(), index: Arc::new(index), generation, replaced: Arc::from([]), typing: None, of_document: Arc::default() })
+     }
+ 
+     /// Gives the linked set's command `id` the default chords `bindings` in place of the set's own; an empty list drops
+@@ -120,6 +122,20 @@ impl AppCatalog {
+         self
+     }
+ 
++    /// Names the commands that act on the document, linked ones included. Their chords do nothing while a text field that is
++    /// not the document has the keyboard (the one [`focus::keyboard_belongs_to`](crate::runtime::focus::keyboard_belongs_to)
++    /// names is): Ctrl+Enter posts a comment without breaking the page behind it. A menu row or a button still runs them.
++    #[must_use]
++    pub fn document_commands(mut self, ids: impl IntoIterator<Item = String>) -> Self {
++        self.of_document = Arc::new(ids.into_iter().collect());
++        self
++    }
++
++    /// Whether `command` acts on the document.
++    pub(crate) fn acts_on_document(&self, command: &CommandRef) -> bool {
++        self.of_document.contains(&command.id)
++    }
++
+     /// The default chords the app gives the linked set's command `id`, when it replaced them.
+     pub(crate) fn replaced_defaults(&self, id: &str) -> Option<&[Binding]> {
+         self.replaced.iter().find(|(at, _)| at == id).map(|(_, bindings)| bindings.as_slice())
+@@ -955,6 +971,11 @@ pub(crate) fn set_modal_open(ctx: &Context, open: bool, viewport: ViewportId, ro
+     board::set_modal_open(ctx, open, viewport, root);
+ }
+ 
++/// See [`board::key_stays_in_field`].
++pub(crate) fn key_stays_in_field(ctx: &Context, command: craft_behavior::EditCommand) -> bool {
++    board::key_stays_in_field(ctx, command)
++}
++
+ /// An undo or redo a text part or editor had nothing to do for goes to the app command of the same id (11.3).
+ pub(crate) fn fall_through(ctx: &Context, command: craft_behavior::EditCommand, place: Option<usize>) {
+     board::fall_through(ctx, command, place);
+diff --git a/crates/ui-contract/src/runtime/focus.rs b/crates/ui-contract/src/runtime/focus.rs
+index 061e00ea4f3fc185f17d9b0a34197bca37698a07..1c01f4fc7f20139d69ef6417d8fab7be95b055b8 100644
+--- a/crates/ui-contract/src/runtime/focus.rs
++++ b/crates/ui-contract/src/runtime/focus.rs
+@@ -29,7 +29,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ pub use crate::runtime::keys::Intents;
+ pub use craft_behavior::{Letters, Roving};
+-pub use home::keyboard_belongs_to;
++pub(crate) use home::in_field_beside_document;
++pub use home::{give_keyboard_back, keyboard_belongs_to};
+ pub use policy::{
+     ActivateKeys, DeleteRouting, DialogFocus, EditSet, EndKey, EnterRule, FocusPolicy, FocusRequest, FocusTarget, Initial, KeepKeys, KeyUse,
+     NudgeMods, TabReach,
+diff --git a/crates/ui-contract/src/runtime/focus/home.rs b/crates/ui-contract/src/runtime/focus/home.rs
+index d0ceb0e0979852a0e169b1d2b3de827b7851e084..ce4cca42f3f82f29b7a39677856f9735eadb4ede 100644
+--- a/crates/ui-contract/src/runtime/focus/home.rs
++++ b/crates/ui-contract/src/runtime/focus/home.rs
+@@ -18,16 +18,38 @@ pub fn keyboard_belongs_to(ctx: &Context, document: Option<Id>) {
+     }
+ }
+ 
++/// A field that took the keyboard for its list alone is done with it: the window's document has it again. Without a
++/// document the field keeps it.
++pub fn give_keyboard_back(ctx: &Context) {
++    let focused = crate::runtime::egui::focus::focused(ctx);
++    with(ctx, |state| {
++        let frame = state.frame;
++        state.home.escaped = focused.map(|field| Escaped { field, frame, list: false });
++    });
++}
++
++/// Whether a text field that is not the window's document has the keyboard. Always `false` in a window whose app names no
++/// document.
++pub(crate) fn in_field_beside_document(ctx: &Context) -> bool {
++    let Some(document) = with(ctx, |state| state.home.document) else { return false };
++    match super::focused_rec(ctx) {
++        Some(rec) => rec.stop.text && document.is_none_or(|id| rec.stop.id != id && rec.stop.root != id),
++        None => ctx.text_edit_focused(),
++    }
++}
++
+ /// What the state keeps for the claim.
+ #[derive(Default)]
+ pub(super) struct Home {
++    /// The document the app named last, or that none shows.
++    document: Option<Option<Id>>,
+     /// What the app said in the running pass: the document, or that none shows.
+     asked: Option<Option<Id>>,
+     /// The keyboard moved the focus to where it is, in no layer: it stays there.
+     pub(super) walked: bool,
+     /// A popup or a modal was open at the end of the last pass: an Escape of this pass was for it.
+     layers_before: bool,
+-    /// The Escape pressed in a field.
++    /// The Escape pressed in a field, or the end of a list a field took the keyboard for.
+     escaped: Option<Escaped>,
+     /// The Escape closed the field's list: the field takes it too, in the next pass, before it lets the keyboard go.
+     pub(super) cancel_field: bool,
+@@ -88,6 +110,7 @@ impl State {
+     /// The move that gives the document the keyboard, once the pass's other moves left the focus on `focused`.
+     pub(super) fn home_move(&mut self, focused: Option<Id>, facts: HomeFacts) -> Vec<Act> {
+         let asked = std::mem::take(&mut self.home.asked);
++        self.home.document = asked;
+         let layers_before = std::mem::replace(&mut self.home.layers_before, facts.layers);
+         let document = match asked {
+             None => return Vec::new(),
+@@ -113,6 +136,10 @@ impl State {
+         if facts.escaped {
+             self.home.escaped = focused.filter(|_| types).map(|field| Escaped { field, frame: self.frame, list: layers_before });
+         }
++        // A press that closed a field's list is still down: what it left waits for the release.
++        if facts.held && let Some(escaped) = &mut self.home.escaped {
++            escaped.frame = self.frame;
++        }
+         if facts.layers || facts.held || self.pending.is_some() || held.as_ref().is_some_and(|rec| self.in_open_layer(rec)) {
+             return Vec::new();
+         }
+diff --git a/crates/ui-widgets/src/pickers/combo_box.rs b/crates/ui-widgets/src/pickers/combo_box.rs
+index 76708bf69f02737981f7e6721fdd2782b9d4a227..fcc04f593c4fc23090a6562544704300bc4ddc1c 100644
+--- a/crates/ui-widgets/src/pickers/combo_box.rs
++++ b/crates/ui-widgets/src/pickers/combo_box.rs
+@@ -45,6 +45,55 @@ struct Typing {
+     lead: Option<String>,
+     /// The pointer proposed the lead, so it ends when the pointer leaves the rows (a keyed row keeps its preview).
+     lead_by_pointer: bool,
++    /// The chevron opened the list and took the keyboard for it.
++    borrowed_keys: ListKeys,
++}
++
++/// The keyboard of a list that a press on its field's chevron opened. The list's keys go through the field, so the field
++/// takes the keyboard with the list: left where it was, the arrows moved the caret of the document behind and Enter broke
++/// its paragraph. It gives the keyboard back when the list closes, unless the person went on in the field.
++#[derive(Clone, Copy, Default)]
++pub struct ListKeys {
++    open: bool,
++    borrowed: bool,
++    /// The field took the focus and has not been seen with it.
++    asked: bool,
++}
++
++/// What a field does for its list in this pass.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ListKeysStep {
++    /// The field takes the focus.
++    TakeFocus,
++    /// The field has it: its text is selected, so that typing replaces it.
++    SelectText,
++    Nothing,
++}
++
++impl ListKeys {
++    /// Call from `update` with whether the list is open now, whether the field has the focus, whether its text was clicked
++    /// and whether something was typed in it that is not committed.
++    pub fn step(&mut self, ctx: &egui::Context, open: bool, focused: bool, clicked: bool, typing: bool) -> ListKeysStep {
++        let was_open = std::mem::replace(&mut self.open, open);
++        if open && !was_open && !focused {
++            (self.borrowed, self.asked) = (true, true);
++            return ListKeysStep::TakeFocus;
++        }
++        if focused && std::mem::take(&mut self.asked) {
++            return ListKeysStep::SelectText;
++        }
++        if clicked {
++            self.borrowed = false;
++        }
++        // A list with no match closes while the person still types.
++        if self.borrowed && !open && !typing {
++            self.borrowed = false;
++            if focused {
++                crate::runtime::focus::give_keyboard_back(ctx);
++            }
++        }
++        ListKeysStep::Nothing
++    }
+ }
+ 
+ /// The option text the keys in the open list put in the field, and the draft from before the keys (`None` when the keys
+@@ -266,7 +315,15 @@ impl Component for ComboBox<'_> {
+                 _ => list.close(cx),
+             }
+         }
+-        if list.is_open(cx) {
++        let (open, focused) = (list.is_open(cx), cx.is_focused());
++        let clicked = cx.text(&text_key()).is_some_and(|outcome| outcome.clicked);
++        let ctx = cx.response.ctx.clone();
++        match cx.memory::<Typing>().borrowed_keys.step(&ctx, open, focused, clicked, draft.is_some()) {
++            ListKeysStep::TakeFocus => cx.request_focus(crate::runtime::focus::FocusRequest::Take),
++            ListKeysStep::SelectText => cx.select_all_text(),
++            ListKeysStep::Nothing => {}
++        }
++        if open {
+             return;
+         }
+         // A list closed by any path (a pick, Escape, a click outside, the draft ending) ends its preview.
+diff --git a/crates/ui-widgets/src/pickers/mod.rs b/crates/ui-widgets/src/pickers/mod.rs
+index 0ed13031a824004970fef34c8bf5847d619871fc..2d35ce8fb9495a3bdefbe8f4178e33d12fd46c49 100644
+--- a/crates/ui-widgets/src/pickers/mod.rs
++++ b/crates/ui-widgets/src/pickers/mod.rs
+@@ -14,7 +14,7 @@ mod words;
+ 
+ pub(crate) mod reference_point;
+ 
+-pub use combo_box::{ComboBox, ComboBoxOutput};
++pub use combo_box::{ComboBox, ComboBoxOutput, ListKeys, ListKeysStep};
+ pub use date::{
+     Calendar, CalendarOutput, CalendarPopover, CalendarPopoverStyle, CalendarStyle, CalendarView, DateCodec, DatePicker, DatePrecision, PickedDate,
+     local_month_grid, month_grid,
+diff --git a/crates/ui-widgets/tests/it/pickers/combo_list.rs b/crates/ui-widgets/tests/it/pickers/combo_list.rs
+index 90322bee0660888972852d369762da7da4714460..119f86a76791e07c99be4ae94ec0566372f88537 100644
+--- a/crates/ui-widgets/tests/it/pickers/combo_list.rs
++++ b/crates/ui-widgets/tests/it/pickers/combo_list.rs
+@@ -179,3 +179,23 @@ fn changing_a_combo_edit_target_retires_its_open_draft_without_moving_focus() {
+         }
+     }
+ }
++
++/// A press on the arrow of a field that has no focus brings the list and its keys: the arrows are the list's, and what is
++/// typed goes into the field in place of its text.
++#[trial]
++fn the_arrow_of_an_unfocused_combo_brings_the_keys_with_the_list() {
++    let opened = || {
++        let mut fixture = Fixture::story(&Story::new("combo_arrow_keys", combo));
++        fixture.settle();
++        let field = fixture.by_role(Role::COMBO_BOX)[0].rect;
++        fixture.click_at(Pos2::new(field.max.x - 6.0, field.center().y)).settle();
++        assert!(list_open(&mut fixture), "the arrow opens the list");
++        fixture
++    };
++    let mut fixture = opened();
++    fixture.key(Key::ArrowUp, Modifiers::NONE).settle();
++    assert_eq!(font(&mut fixture), "Georgia", "the keys move in the list");
++    let mut fixture = opened();
++    fixture.type_text("Q").settle();
++    assert_eq!(font(&mut fixture), "Q", "what is typed takes the place of the text");
++}

@@ -71,3 +71,6 @@ vite.config.d.ts
 
 # 뷰어 창의 자체 화면 코덱 WASM — predev/prebuild 가 크레이트에서 굽는다(scripts/build-screen-codec-wasm.mjs)
 /src/lib/screen-codec-wasm/
+
+# 오피스 도구 WASM(scripts/office-apps/build.mjs 산출물)
+/src-tauri/office-apps/

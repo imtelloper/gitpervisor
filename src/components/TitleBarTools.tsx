@@ -3,6 +3,8 @@ import {
   Clapperboard,
   Database,
   FilePenLine,
+  FileSpreadsheet,
+  FileText,
   FolderOpen,
   Grip,
   History,
@@ -14,6 +16,7 @@ import {
   MonitorOff,
   Network,
   PenTool,
+  Presentation,
   RotateCcw,
   ScreenShare,
   Server,
@@ -42,6 +45,7 @@ import { DisplaySleepButton } from "./launcher/DisplaySleepTool";
 import { FavoriteFilesButton } from "./launcher/FavoriteFilesTool";
 import { HyperVButton, useHyperVAvailable } from "./launcher/HyperVTool";
 import { NetworkConnectionsButton } from "./launcher/NetworkConnectionsTool";
+import { OfficeAppButton, useOfficeApps } from "./launcher/OfficeAppTools";
 import { UrlGroupsButton } from "./launcher/UrlGroupsTool";
 import { PmButton } from "./pm/PmButton";
 import {
@@ -75,6 +79,9 @@ const TITLEBAR_TOOL_IDS = [
   "figvisor",
   "filmvisor",
   "pdfvisor",
+  "sheetvisor",
+  "wordvisor",
+  "deckvisor",
 ] as const;
 export type TitleBarToolId = (typeof TITLEBAR_TOOL_IDS)[number];
 
@@ -102,6 +109,9 @@ const TOOL_ICON: Record<TitleBarToolId, LucideIcon> = {
   figvisor: PenTool,
   filmvisor: Clapperboard,
   pdfvisor: FilePenLine,
+  sheetvisor: FileSpreadsheet,
+  wordvisor: FileText,
+  deckvisor: Presentation,
 };
 
 export function normalizeTitleBarPins(raw: unknown): TitleBarToolId[] {
@@ -140,6 +150,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   const figvisorAvailable = useFigvisorAvailable();
   const filmvisorAvailable = useFilmvisorAvailable();
   const pdfvisorAvailable = usePdfvisorAvailable();
+  const officeApps = useOfficeApps();
 
   // 다른 창(메인 ↔ 모아보기)에서 저장하면 따라간다 — storage 이벤트는 저장한 창이 아닌 쪽에만 온다.
   useEffect(() => {
@@ -170,7 +181,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   // 모아보기 창(withAggregate=false)에는 코드 지도가 없다 — 그 창의 selectedProjectId 는 창을 연 순간 localStorage 에서
   // 읽은 값이라 메인 창의 선택을 따라가지 않는다("지금 프로젝트"가 아니다, code-map-design §7).
   const available = TITLEBAR_TOOL_IDS.filter(
-    (id) => (withAggregate || (id !== "aggregate" && id !== "codeMap")) && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (figvisorAvailable || id !== "figvisor") && (filmvisorAvailable || id !== "filmvisor") && (pdfvisorAvailable || id !== "pdfvisor") && (isMac || id !== "displaySleep"),
+    (id) => (withAggregate || (id !== "aggregate" && id !== "codeMap")) && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (figvisorAvailable || id !== "figvisor") && (filmvisorAvailable || id !== "filmvisor") && (pdfvisorAvailable || id !== "pdfvisor") && ((id !== "sheetvisor" && id !== "wordvisor" && id !== "deckvisor") || officeApps.includes(id)) && (isMac || id !== "displaySleep"),
   );
   const t = msg.app.titleBar;
   const label: Record<TitleBarToolId, string> = {
@@ -193,6 +204,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
     figvisor: msg.figvisor.name,
     filmvisor: msg.filmvisor.name,
     pdfvisor: msg.pdfvisor.name,
+    ...msg.officeApp.names,
   };
   const render = (id: TitleBarToolId, className?: string): ReactNode => {
     switch (id) {
@@ -215,6 +227,9 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
       case "figvisor": return <FigvisorToolButton className={className} />;
       case "filmvisor": return <FilmvisorToolButton className={className} />;
       case "pdfvisor": return <PdfvisorToolButton className={className} />;
+      case "sheetvisor":
+      case "wordvisor":
+      case "deckvisor": return <OfficeAppButton tool={id} className={className} />;
       default: {
         const never: never = id;
         return never;

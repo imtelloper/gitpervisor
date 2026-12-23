@@ -1,0 +1,24 @@
+Command search opens on a click anywhere in its box.
+
+The closed box opened only on a click on its magnifier. A click on its text focused the editor inside, which took the typing but showed no
+results.
+
+---
+diff --git a/crates/ui-egui/src/chrome/search.rs b/crates/ui-egui/src/chrome/search.rs
+index ae00ae0db..8eaa003a3 100644
+--- a/crates/ui-egui/src/chrome/search.rs
++++ b/crates/ui-egui/src/chrome/search.rs
+@@ -117,6 +117,13 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect
+             .show(ui);
+         (rect.unwrap_or(out.response.rect), out, cache)
+     });
++    // The closed palette opens on a click its field reports, and a click on the field's text goes to the editor inside
++    // it, which has the focus then but no results.
++    let on_text = !compact && !app.chrome.search && ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.primary_clicked());
++    if on_text && !open {
++        open = true;
++        ui.ctx().request_repaint();
++    }
+     app.search_cache = Some(cache);
+     app.chrome.search = open;
+     if let Some(text) = out.fallback {

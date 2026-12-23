@@ -1,0 +1,807 @@
+- Numbering: 가. 나. 다. / 가) 나) 다) / ① ② ③ in the gallery, the levels of a Korean official document (1. 가. 1) 가) (1) (가) ①) in the multilevel gallery, the
+  Hangul and circled styles in Define New Multilevel List, and "가. ", "가) ", "① " start a list as "1. " does.
+- What a command writes into the document is in the interface's language: the title of a table of contents, the built-in caption labels (그림, 표, 수식 -
+  the words and SEQ names Word's Korean interface writes, too), "1/3페이지". Cross-references find captions of both languages.
+- Dates: Korean names of days and months, 오전/오후, and Korean pictures in the Date and Time dialog, the default with a Korean interface.
+
+---
+diff --git a/crates/doc/src/numbering.rs b/crates/doc/src/numbering.rs
+index fc045ed0aebe221922fa0902cc0ca9fb6791eabc..73f23316012b0d9e91de40df2f78b9aeb20ce348 100644
+--- a/crates/doc/src/numbering.rs
++++ b/crates/doc/src/numbering.rs
+@@ -186,6 +186,14 @@ pub enum ListKind {
+     LowerRoman,
+     /// 1. 1.1. 1.1.1.
+     Legal,
++    /// 가. 1) ①
++    Ganada,
++    /// 가) (1) ①
++    GanadaParen,
++    /// ① 가. 1)
++    EnclosedCircle,
++    /// 1. 가. 1) 가) (1) (가) ①: the levels of a Korean official document.
++    KoreanOutline,
+ }
+ 
+ impl ListKind {
+@@ -200,6 +208,10 @@ impl ListKind {
+             "lowerLetterDot" => ListKind::LowerLetterDot,
+             "lowerRoman" => ListKind::LowerRoman,
+             "legal" | "multilevel" => ListKind::Legal,
++            "ganada" => ListKind::Ganada,
++            "ganadaParen" => ListKind::GanadaParen,
++            "enclosedCircle" => ListKind::EnclosedCircle,
++            "koreanOutline" => ListKind::KoreanOutline,
+             s if s.chars().count() == 1 => ListKind::BulletChar(s.chars().next()?),
+             _ => return None,
+         })
+@@ -245,6 +257,12 @@ pub fn levels_for(kind: ListKind) -> Vec<Level> {
+             };
+             let lvl = |format: NumFormat, text: String| Level { format, text, indent: ind, hanging: 18.0, ..Level::default() };
+             let n = i + 1;
++            let (circle, ganada, paren, both) = (
++                || lvl(NumFormat::DecimalEnclosedCircle, format!("%{n}")),
++                || lvl(NumFormat::Ganada, format!("%{n}.")),
++                |f: NumFormat| lvl(f, format!("%{n})")),
++                |f: NumFormat| lvl(f, format!("(%{n})")),
++            );
+             match kind {
+                 ListKind::Bullet => bullet_level(i, default_bullet(i)),
+                 ListKind::BulletChar(c) => bullet_level(i, if i == 0 { c } else { default_bullet(i) }),
+@@ -261,6 +279,30 @@ pub fn levels_for(kind: ListKind) -> Vec<Level> {
+                         .unwrap_or(NumFormat::Decimal);
+                     lvl(f, format!("%{n}."))
+                 }
++                ListKind::Ganada => match i % 3 {
++                    0 => ganada(),
++                    1 => paren(NumFormat::Decimal),
++                    _ => circle(),
++                },
++                ListKind::GanadaParen => match i % 3 {
++                    0 => paren(NumFormat::Ganada),
++                    1 => both(NumFormat::Decimal),
++                    _ => circle(),
++                },
++                ListKind::EnclosedCircle => match i % 3 {
++                    0 => circle(),
++                    1 => ganada(),
++                    _ => paren(NumFormat::Decimal),
++                },
++                ListKind::KoreanOutline => match i {
++                    1 => ganada(),
++                    2 => paren(NumFormat::Decimal),
++                    3 => paren(NumFormat::Ganada),
++                    4 => both(NumFormat::Decimal),
++                    5 => both(NumFormat::Ganada),
++                    6 => circle(),
++                    _ => lvl(if i == 7 { NumFormat::LowerLetter } else { NumFormat::Decimal }, format!("%{n}.")),
++                },
+                 ListKind::Legal => {
+                     let text: String = (1..=n).map(|k| format!("%{k}.")).collect();
+                     Level { format: NumFormat::Decimal, text, indent: 18.0 + 25.0 * i as f32, hanging: 18.0 + 7.0 * i as f32, ..Level::default() }
+diff --git a/crates/engine/src/cmd/citations/cross_refs.rs b/crates/engine/src/cmd/citations/cross_refs.rs
+index 6c35c27797ac3a36b816a9127e3a220191b6522f..eb8aeeadd846f777df12f294df91bf8d661f8316 100644
+--- a/crates/engine/src/cmd/citations/cross_refs.rs
++++ b/crates/engine/src/cmd/citations/cross_refs.rs
+@@ -125,15 +125,16 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
+                 .collect();
+         }
+         "figure" | "table" | "equation" => {
+-            let label = match to {
+-                "table" => "Table",
+-                "equation" => "Equation",
+-                _ => "Figure",
++            // The built-in labels as the English and the Korean interface write them, here and in Word.
++            let labels = match to {
++                "table" => ["Table", "표"],
++                "equation" => ["Equation", "수식"],
++                _ => ["Figure", "그림"],
+             };
+             for path in s.doc.para_paths(StoryRef::Body) {
+                 if let Some(p) = s.doc.para(StoryRef::Body, &path)
+                     && is_caption(&s.doc, p)
+-                    && p.plain_text().starts_with(label)
++                    && labels.iter().any(|label| p.plain_text().starts_with(label))
+                 {
+                     targets.push((p.plain_text(), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
+                 }
+diff --git a/crates/engine/src/cmd/insert.rs b/crates/engine/src/cmd/insert.rs
+index 45c0749dfb9da55df72652a977956859d77b790a..f66b131a5e97d80a62177f63c9771f19aa0ddcae 100644
+--- a/crates/engine/src/cmd/insert.rs
++++ b/crates/engine/src/cmd/insert.rs
+@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
+         CommandSpec::new("insert.deleteBookmark", "Delete Bookmark", "Insert › Links", delete_bookmark).params(r#"{"name": string}"#),
+         CommandSpec::new("insert.header", "Header", "Insert › Header & Footer", |s, v| header_footer(s, v, true)).params(r#"{"text"?: string, "preset"?: "blank|blankThree|title"}"#),
+         CommandSpec::new("insert.footer", "Footer", "Insert › Header & Footer", |s, v| header_footer(s, v, false)).params(r#"{"text"?: string, "preset"?: "blank|blankThree|pageNumber"}"#),
+-        CommandSpec::new("insert.pageNumber", "Page Number", "Insert › Header & Footer", page_number).params(r#"{"position"?: "top|bottom|current", "align"?: "left|center|right", "format"?: "x of y"}"#),
++        CommandSpec::new("insert.pageNumber", "Page Number", "Insert › Header & Footer", page_number).params(r#"{"position"?: "top|bottom|current", "align"?: "left|center|right", "format"?: "x of y|x/y페이지"}"#),
+         // Pure: going into an existing header/footer changes nothing; one the page doesn't have yet
+         // is made by the mutating `insert.createHeader`/`insert.createFooter` (undoable, refused in
+         // a protected document).
+@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
+             }
+             sel_result(s)
+         }),
+-        CommandSpec::new("insert.dateTime", "Date & Time", "Insert › Text", date_time).params(r#"{"format"?: "M/d/yyyy", "update"?: bool, "language"?: "en-US|pt-BR"}"#),
++        CommandSpec::new("insert.dateTime", "Date & Time", "Insert › Text", date_time).params(r#"{"format"?: "M/d/yyyy", "update"?: bool, "language"?: "en-US|pt-BR|ko-KR"}"#),
+         CommandSpec::new("insert.symbol", "Symbol", "Insert › Symbols", symbol).params(r#"{"char": string, "font"?: family (the symbol's own font)}"#),
+         CommandSpec::new("insert.field", "Field", "Insert › Text › Quick Parts", field).key("Mod+F9").params(r#"{"instr": string, "result"?: string}"#),
+         // Word's Alt+Shift+D / T / P (Control+Shift+… in Word for Mac): DATE, TIME and PAGE fields.
+diff --git a/crates/engine/src/cmd/insert/items.rs b/crates/engine/src/cmd/insert/items.rs
+index 405069f71e1d35ce133395f482f8b8044beadb97..d4381528f293dc4c6c3e92d109d78de455eb3075 100644
+--- a/crates/engine/src/cmd/insert/items.rs
++++ b/crates/engine/src/cmd/insert/items.rs
+@@ -35,20 +35,54 @@ fn story_has_page_field(doc: &wordcraft_doc::Document, story: StoryRef, except:
+     false
+ }
+ 
+-fn page_number_paragraph(style: &str, align: Align, x_of_y: bool) -> Result<Paragraph, CmdError> {
++/// What a page number of the gallery reads.
++#[derive(Clone, Copy)]
++enum PageText {
++    Number,
++    /// Page 1 of 3
++    XOfY,
++    /// 1/3페이지
++    KoreanXOfY,
++}
++
++impl PageText {
++    const ALL: [PageText; 3] = [PageText::Number, PageText::XOfY, PageText::KoreanXOfY];
++
++    fn of(format: Option<&str>) -> PageText {
++        match format {
++            Some("x/y페이지") => PageText::KoreanXOfY,
++            Some(f) if f.contains("of") => PageText::XOfY,
++            _ => PageText::Number,
++        }
++    }
++
++    /// The words before the page number, between it and the number of pages, and after that.
++    fn words(self) -> Option<[&'static str; 3]> {
++        match self {
++            PageText::Number => None,
++            PageText::XOfY => Some(["Page ", " of ", ""]),
++            PageText::KoreanXOfY => Some(["", "/", "페이지"]),
++        }
++    }
++}
++
++fn page_number_paragraph(style: &str, align: Align, text: PageText) -> Result<Paragraph, CmdError> {
+     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+     let mut para = Paragraph::new().styled(style);
+     para.props.align = Some(align);
+     para.props.tabs = Some(vec![TabStop { pos: 0.0, align: TabAlign::Clear, leader: Default::default() }]);
+-    if x_of_y {
+-        para.insert_text(0, "Page  of ", &CharProps::default())?;
+-        para.insert_object(5, field, &CharProps { bold: Some(true), ..Default::default() })?;
++    if let Some([before, between, after]) = text.words() {
++        para.insert_text(0, &format!("{before}{between}"), &CharProps::default())?;
++        para.insert_object(before.len(), field, &CharProps { bold: Some(true), ..Default::default() })?;
+         let end = para.len();
+         para.insert_object(
+             end,
+             InlineObject::Field { instr: "NUMPAGES".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() },
+             &CharProps { bold: Some(true), ..Default::default() },
+         )?;
++        if !after.is_empty() {
++            para.insert_text(para.len(), after, &CharProps::default())?;
++        }
+     } else {
+         para.insert_object(0, field, &CharProps::default())?;
+     }
+@@ -75,7 +109,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
+         "right" => Align::Right,
+         _ => Align::Center,
+     };
+-    let x_of_y = p::str(v, "format").is_some_and(|f| f.contains("of"));
++    let text = PageText::of(p::str(v, "format"));
+     let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+     if position == "current" {
+         let props = s.typing_props();
+@@ -88,7 +122,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
+     let id = shown_or_create_hf_part(s, header);
+     let story = StoryRef::Part(id);
+     let style = if header { "Header" } else { "Footer" };
+-    let mut para = page_number_paragraph(style, align, x_of_y)?;
++    let mut para = page_number_paragraph(style, align, text)?;
+     // Replace only a top-level paragraph matching our generated structure. User text,
+     // field switches/metadata and paragraph/run formatting must not be mistaken for a gallery number.
+     // Cached field results and paragraph-mark formatting survive gallery changes and identical requests.
+@@ -97,10 +131,10 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
+             blocks.iter().enumerate().find_map(|(i, block)| {
+                 let Block::Para(existing) = &**block else { return None };
+                 let Some(align @ (Align::Left | Align::Center | Align::Right)) = existing.props.align else { return None };
+-                [false, true]
++                PageText::ALL
+                     .into_iter()
+-                    .any(|x_of_y| {
+-                        page_number_paragraph(style, align, x_of_y).is_ok_and(|mut p| {
++                    .any(|text| {
++                        page_number_paragraph(style, align, text).is_ok_and(|mut p| {
+                             if p.objects.len() != existing.objects.len() {
+                                 return false;
+                             }
+@@ -147,8 +181,8 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
+ /// Insert date and time at the caret or selection, formatted with a Word picture or default format.
+ pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
+     let language = p::str(v, "language");
+-    if language.is_some_and(|l| !matches!(l, "en-US" | "pt-BR")) {
+-        return Err(CmdError::Params("language must be en-US or pt-BR".into()));
++    if language.is_some_and(|l| !matches!(l, "en-US" | "pt-BR" | "ko-KR")) {
++        return Err(CmdError::Params("language must be en-US, pt-BR or ko-KR".into()));
+     }
+     let mut props = s.typing_props();
+     if let Some(lang) = language {
+@@ -220,6 +254,8 @@ struct DateNames {
+     default: &'static str,
+     /// The picture of a `TIME` field without `\@`.
+     default_time: &'static str,
++    /// What `am/pm` writes before and after noon.
++    halves: [&'static str; 2],
+ }
+ 
+ const ENGLISH: DateNames = DateNames {
+@@ -229,6 +265,7 @@ const ENGLISH: DateNames = DateNames {
+     days_short: ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"],
+     default: "M/d/yyyy",
+     default_time: "h:mm am/pm",
++    halves: ["AM", "PM"],
+ };
+ 
+ /// Portuguese (observed in Word for Mac with a pt-BR document): lower-case names, `MMM` = `out`,
+@@ -240,6 +277,7 @@ const PORTUGUESE: DateNames = DateNames {
+     days_short: ["qui", "sex", "sáb", "dom", "seg", "ter", "qua"],
+     default: "dd/MM/yyyy",
+     default_time: "h:mm am/pm",
++    halves: ["AM", "PM"],
+ };
+ 
+ /// German (Word's Windows NLS forms): `MMMM` = `März`, `MMM` = `Mrz`, `ddd` = `Fr` (two
+@@ -251,6 +289,7 @@ const GERMAN: DateNames = DateNames {
+     days_short: ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"],
+     default: "dd.MM.yyyy",
+     default_time: "HH:mm",
++    halves: ["AM", "PM"],
+ };
+ 
+ /// Austrian Standard German: January is `Jänner`, abbreviated `Jän` (Österreichisches
+@@ -262,6 +301,19 @@ const GERMAN_AUSTRIA: DateNames = DateNames {
+     days_short: ["Do", "Fr", "Sa", "So", "Mo", "Di", "Mi"],
+     default: "dd.MM.yyyy",
+     default_time: "HH:mm",
++    halves: ["AM", "PM"],
++};
++
++/// Korean (Windows NLS `ko-KR`, as Word writes it): a month is its number with 월, short without it, and the halves of
++/// the day are words that go before the hour.
++const KOREAN: DateNames = DateNames {
++    months: ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"],
++    months_short: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"],
++    days: ["목요일", "금요일", "토요일", "일요일", "월요일", "화요일", "수요일"],
++    days_short: ["목", "금", "토", "일", "월", "화", "수"],
++    default: "yyyy-MM-dd",
++    default_time: "am/pm h:mm",
++    halves: ["오전", "오후"],
+ };
+ 
+ /// Choose month and weekday names from the language tag: the primary subtag picks the language,
+@@ -272,6 +324,8 @@ fn date_names(lang: Option<&str>) -> &'static DateNames {
+     let primary = subtags.next().unwrap_or("");
+     if primary.eq_ignore_ascii_case("pt") {
+         &PORTUGUESE
++    } else if primary.eq_ignore_ascii_case("ko") {
++        &KOREAN
+     } else if primary.eq_ignore_ascii_case("de") {
+         // Austria keeps `Jänner` / `Jän`; Germany and Switzerland keep `Januar` / `Jan`.
+         if subtags.any(|region| region.eq_ignore_ascii_case("AT")) { &GERMAN_AUSTRIA } else { &GERMAN }
+@@ -334,9 +388,9 @@ pub fn format_date_parts_in(fmt: &str, lang: Option<&str>, y: i64, m: usize, d:
+             }
+             continue;
+         }
+-        // `am/pm` (any case) is one token: AM or PM.
++        // `am/pm` (any case) is one token: AM or PM, or the language's own words.
+         if chars.get(i..i + 5).is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("am/pm")) {
+-            out.push_str(if hh < 12 { "AM" } else { "PM" });
++            out.push_str(names.halves[usize::from(hh >= 12)]);
+             i += 5;
+             continue;
+         }
+@@ -685,6 +739,34 @@ mod date_time_locale_tests {
+         }
+     }
+ 
++    #[test]
++    fn korean_dates_read_as_word_writes_them() {
++        let format = |pic| format_date_parts_in(pic, Some("ko-KR"), 2026, 12, 3, (15, 5, 9), 20_790);
++        for (picture, want) in [
++            ("yyyy년 M월 d일", "2026년 12월 3일"),
++            ("yyyy년 M월 d일 dddd", "2026년 12월 3일 목요일"),
++            ("yyyy-MM-dd (ddd)", "2026-12-03 (목)"),
++            ("MMMM", "12월"),
++            ("am/pm h:mm", "오후 3:05"),
++        ] {
++            assert_eq!(format(picture), want, "{picture}");
++        }
++        let mut s = crate::Session::new(wordcraft_doc::Document::new());
++        s.run("insert.dateTime", &json!({"format": "yyyy년 M월 d일", "language": "ko-KR"})).unwrap();
++        assert_eq!(s.doc.plain_text(StoryRef::Body), format_date_in("yyyy년 M월 d일", Some("ko-KR")));
++    }
++
++    /// The Korean gallery's number of pages, and from it to the English one and to the plain number.
++    #[test]
++    fn a_korean_page_number_reads_as_one() {
++        let mut s = crate::Session::new(wordcraft_doc::Document::new());
++        for (format, want) in [("x/y페이지", "1/1페이지"), ("x of y", "Page 1 of 1"), ("x/y페이지", "1/1페이지"), ("plain", "1")] {
++            let id = s.run("insert.pageNumber", &json!({"format": format})).unwrap()["story"].as_u64().unwrap() as u32;
++            let texts: Vec<String> = s.doc.story(StoryRef::Part(id)).unwrap().iter().filter_map(|b| b.as_para()).map(Paragraph::plain_text).collect();
++            assert_eq!(texts, [want], "one page number, {format}");
++        }
++    }
++
+     /// A pt-BR dynamic field keeps its result after DOCX round-trip and refresh.
+     #[test]
+     fn pt_br_date_time_dialog_inserts_dynamic_field() {
+diff --git a/crates/engine/src/cmd/lists.rs b/crates/engine/src/cmd/lists.rs
+index e713b73d3132f91cd0259bbc054ef2f8eb328a91..50a35dad865c9c3499bed0f5b210665f980fd8f5 100644
+--- a/crates/engine/src/cmd/lists.rs
++++ b/crates/engine/src/cmd/lists.rs
+@@ -19,7 +19,7 @@ pub const LEVELS: usize = 9;
+ pub fn specs() -> Vec<CommandSpec> {
+     vec![
+         CommandSpec::new("list.define", "Define New Multilevel List", "Home › Paragraph › Multilevel List", define).params(
+-            r#"{"levels": [{"format"?: "decimal|lowerLetter|upperLetter|lowerRoman|upperRoman|decimalZero|ordinal|bullet|none", "text"?: "%1.%2." (%n = level n's number; the bullet character for bullet), "start"?: n, "restartAfter"?: 0-8 (0 = never; omit = the level above), "style"?: paragraph style linked to the level | null, "align"?: "left|center|right", "alignedAt"?: pt, "indentAt"?: pt, "follow"?: "tab|space|nothing", "tabAt"?: pt | null, "font"?: string | null, "bold"?: bool, "italic"?: bool, "color"?: "RRGGBB" | null, "legal"?: bool}, …] (index = level, up to 9; fields left out keep the base list's), "num"?: non-negative 32-bit JSON integer list id to change in place (default: a new list), "apply"?: bool (default true: number the selected paragraphs), "name"?: string}"#,
++            r#"{"levels": [{"format"?: "decimal|lowerLetter|upperLetter|lowerRoman|upperRoman|decimalZero|ordinal|ganada|chosung|decimalEnclosedCircle|bullet|none", "text"?: "%1.%2." (%n = level n's number; the bullet character for bullet), "start"?: n, "restartAfter"?: 0-8 (0 = never; omit = the level above), "style"?: paragraph style linked to the level | null, "align"?: "left|center|right", "alignedAt"?: pt, "indentAt"?: pt, "follow"?: "tab|space|nothing", "tabAt"?: pt | null, "font"?: string | null, "bold"?: bool, "italic"?: bool, "color"?: "RRGGBB" | null, "legal"?: bool}, …] (index = level, up to 9; fields left out keep the base list's), "num"?: non-negative 32-bit JSON integer list id to change in place (default: a new list), "apply"?: bool (default true: number the selected paragraphs), "name"?: string}"#,
+         ),
+         CommandSpec::new("list.get", "List Definition", "Home › Paragraph › Multilevel List", get)
+             .params(r#"{"num"?: non-negative 32-bit JSON integer list id (default: the caret's list)} → {"num", "levels": [as list.define]}"#)
+diff --git a/crates/engine/src/cmd/para.rs b/crates/engine/src/cmd/para.rs
+index fba4efc105bfeac2fd429383377b6a064acd7223..6dd39335f787a68fd9ab4db20ac585ab223626ef 100644
+--- a/crates/engine/src/cmd/para.rs
++++ b/crates/engine/src/cmd/para.rs
+@@ -167,8 +167,8 @@ pub fn specs() -> Vec<CommandSpec> {
+         CommandSpec::new("para.heading3", "Heading 3", "Home › Styles", |s, _| apply_paragraph_style(s, "Heading3")).key("Mod+Alt+3"),
+         CommandSpec::new("para.bullets", "Bullets", "Home › Paragraph", |s, v| list(s, v, ListKind::Bullet)).params(r#"{"kind"?: "bullet" | single char, "off"?: bool}"#).key("Mod+Shift+L"),
+         CommandSpec::new("para.numbering", "Numbering", "Home › Paragraph", |s, v| list(s, v, ListKind::Numbered))
+-            .params(r#"{"kind"?: "numbered|numberedParen|outline|upperLetter|lowerLetter|lowerLetterDot|lowerRoman", "off"?: bool}"#),
+-        CommandSpec::new("para.multilevel", "Multilevel List", "Home › Paragraph", |s, v| list(s, v, ListKind::Legal)).params(r#"{"kind"?: "legal|outline"}"#),
++            .params(r#"{"kind"?: "numbered|numberedParen|outline|upperLetter|lowerLetter|lowerLetterDot|lowerRoman|ganada|ganadaParen|enclosedCircle", "off"?: bool}"#),
++        CommandSpec::new("para.multilevel", "Multilevel List", "Home › Paragraph", |s, v| list(s, v, ListKind::Legal)).params(r#"{"kind"?: "legal|outline|koreanOutline"}"#),
+         CommandSpec::new("para.listLevel", "Change List Level", "Home › Paragraph › Bullets", |s, v| {
+             let lvl = p::u64(v, "level").unwrap_or(0).min(8) as u8;
+             fmt(s, &|p| {
+diff --git a/crates/engine/src/cmd/text/autoformat.rs b/crates/engine/src/cmd/text/autoformat.rs
+index 3b7606860010aee75e886950f50bf1a56266f338..a62837d7e43f4de7ed8e708c1841379c1aa35b74 100644
+--- a/crates/engine/src/cmd/text/autoformat.rs
++++ b/crates/engine/src/cmd/text/autoformat.rs
+@@ -133,7 +133,7 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
+     sel_result(s)
+ }
+ 
+-/// "* " / "- " / "> " → bullets, "1. " / "a) " → numbering, typed at the start of a paragraph
++/// "* " / "- " / "> " → bullets, "1. " / "a) " / "가. " → numbering, typed at the start of a paragraph
+ /// (Word triggers on the paragraph's first characters, whatever text already follows the caret,
+ /// not only when the trigger is the paragraph's entire content — #3352).
+ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
+@@ -160,6 +160,9 @@ fn list_autoformat(s: &mut Session) -> Result<bool, CmdError> {
+         "A. " => ListKind::UpperLetter,
+         "i. " => ListKind::LowerRoman,
+         "I. " => ListKind::Outline,
++        "가. " => ListKind::Ganada,
++        "가) " => ListKind::GanadaParen,
++        "① " => ListKind::EnclosedCircle,
+         _ => return Ok(false),
+     };
+     let ac = &s.prefs.autocorrect;
+diff --git a/crates/engine/src/tests/typing.rs b/crates/engine/src/tests/typing.rs
+index 4fc0883959bc82e5560d17ea96c2761a340e2d0f..96f80c31a7ee7f14fa7403acbfe082d5cd3c68d4 100644
+--- a/crates/engine/src/tests/typing.rs
++++ b/crates/engine/src/tests/typing.rs
+@@ -4888,6 +4888,9 @@ fn the_numbering_gallery_presets_each_apply_and_switch_between_each_other() {
+         ("lowerLetter", ["a)", "b)", "c)"]),
+         ("lowerLetterDot", ["a.", "b.", "c."]),
+         ("lowerRoman", ["i.", "ii.", "iii."]),
++        ("ganada", ["가.", "나.", "다."]),
++        ("ganadaParen", ["가)", "나)", "다)"]),
++        ("enclosedCircle", ["①", "②", "③"]),
+     ] {
+         let mut s = s();
+         typ(&mut s, "One\nTwo\nThree");
+@@ -4909,11 +4912,48 @@ fn the_numbering_gallery_presets_each_apply_and_switch_between_each_other() {
+     }
+ }
+ 
++/// 가. at the start of a paragraph starts a list as 1. does, and the levels of a Korean document go 1. 가. 1) 가).
++#[test]
++fn hangul_and_circled_numbers_start_a_list_as_they_are_typed() {
++    for (typed, want) in [("가. ", ["가.", "나."]), ("가) ", ["가)", "나)"]), ("① ", ["①", "②"])] {
++        let mut s = s();
++        typ(&mut s, typed);
++        typ(&mut s, "첫 조항\n둘째 조항");
++        let labels: Vec<_> = numbers(&mut s).into_iter().map(|(l, _)| l.unwrap_or_default()).collect();
++        assert_eq!(labels, want, "{typed:?}");
++        assert_eq!(s.doc.plain_text(StoryRef::Body), "첫 조항\n둘째 조항");
++    }
++    let mut s = s();
++    typ(&mut s, "가나다. ");
++    assert!(numbers(&mut s)[0].0.is_none(), "a word is no number");
++    let mut s = self::s();
++    typ(&mut s, "하나\n둘\n셋\n넷");
++    run(&mut s, "select.all", json!({}));
++    run(&mut s, "para.multilevel", json!({"kind": "koreanOutline"}));
++    for at in 1..4u32 {
++        s.sel = crate::Selection::caret(Pos::body(at as usize, 0));
++        run(&mut s, "para.listLevel", json!({"level": at}));
++    }
++    let labels: Vec<_> = numbers(&mut s).into_iter().map(|(l, _)| l.unwrap_or_default()).collect();
++    assert_eq!(labels, ["1.", "가.", "1)", "가)"]);
++}
++
+ /// #4281: whatever level a list item is on, picking a different Numbering preset changes the list
+ /// and never turns it off; deeper levels of two presets can look alike.
+ #[test]
+ fn another_numbering_preset_never_switches_a_list_off_at_any_level() {
+-    let kinds = ["numbered", "numberedParen", "outline", "upperLetter", "lowerLetter", "lowerLetterDot", "lowerRoman"];
++    let kinds = [
++        "numbered",
++        "numberedParen",
++        "outline",
++        "upperLetter",
++        "lowerLetter",
++        "lowerLetterDot",
++        "lowerRoman",
++        "ganada",
++        "ganadaParen",
++        "enclosedCircle",
++    ];
+     for a in kinds {
+         for b in kinds.into_iter().filter(|b| *b != a) {
+             for level in 0..9 {
+diff --git a/crates/ui-egui/src/dialogs/dialogs_insert/date_time.rs b/crates/ui-egui/src/dialogs/dialogs_insert/date_time.rs
+index 941145060d2c118cc669e2dca18916aab8b322c9..97ff9f20dfaf32cd267de19069ef776e01999fde 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_insert/date_time.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_insert/date_time.rs
+@@ -37,9 +37,42 @@ const PT_DATE_FORMATS: &[&str] = &[
+     "HH:mm:ss",
+ ];
+ 
++/// Predefined Korean date and time format pictures, as Word offers them.
++const KO_DATE_FORMATS: &[&str] = &[
++    "yyyy년 M월 d일",
++    "yyyy년 M월 d일 dddd",
++    "yyyy-MM-dd",
++    "yyyy. M. d.",
++    "yyyy-MM-dd (ddd)",
++    "yyyy/MM/dd",
++    "yy-MM-dd",
++    "yyyy년 M월",
++    "M월 d일",
++    "M월 d일 dddd",
++    "yyyy-MM-dd am/pm h:mm",
++    "yyyy-MM-dd HH:mm:ss",
++    "am/pm h:mm",
++    "am/pm h:mm:ss",
++    "HH:mm",
++    "HH:mm:ss",
++];
++
++/// The languages the dialog offers, each with its name's catalog key.
++const LANGUAGES: [(&str, &str); 3] = [("ko-KR", "Korean"), ("en-US", "English (United States)"), ("pt-BR", "Portuguese (Brazil)")];
++
++/// The offered language of the tag `tag`; English for one without pictures here.
++fn offered(tag: &str) -> &'static str {
++    let tag = tag.to_ascii_lowercase();
++    LANGUAGES.iter().map(|(offered, _)| *offered).find(|offered| tag.get(..2) == offered.get(..2)).unwrap_or("en-US")
++}
++
+ /// Offer the day-first numeric picture in the English picker as well.
+ fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone + use<> {
+-    let (pictures, extra) = if language == "pt-BR" { (PT_DATE_FORMATS, None) } else { (DATE_FORMATS, Some(DAY_FIRST_DATE)) };
++    let (pictures, extra) = match language {
++        "pt-BR" => (PT_DATE_FORMATS, None),
++        "ko-KR" => (KO_DATE_FORMATS, None),
++        _ => (DATE_FORMATS, Some(DAY_FIRST_DATE)),
++    };
+     let (default, other) = pictures.split_at(1);
+     default.iter().copied().chain(extra).chain(other.iter().copied())
+ }
+@@ -50,7 +83,7 @@ fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone +
+ #[cfg(test)]
+ pub(crate) fn date_time_previews_at(unix: u64) -> impl Iterator<Item = String> {
+     let offset = wordcraft_engine::cmd::local_offset_secs(unix);
+-    ["pt-BR", "en-US"].into_iter().flat_map(move |lang| {
++    ["pt-BR", "en-US", "ko-KR"].into_iter().flat_map(move |lang| {
+         date_formats(lang).map(move |picture| wordcraft_engine::cmd::insert::format_date_at_in(picture, Some(lang), unix, offset))
+     })
+ }
+@@ -69,13 +102,8 @@ pub struct DateTimeForm {
+ impl DateTimeForm {
+     /// Restore a saved format/language or choose a sensible default for the UI language.
+     pub fn new(app: &WordApp) -> Self {
+-        let language = if app.ui.date_time_language.is_empty() {
+-            if crate::i18n::current().code().to_ascii_lowercase().starts_with("pt") { "pt-BR" } else { "en-US" }.to_string()
+-        } else if app.ui.date_time_language.to_ascii_lowercase().starts_with("pt") {
+-            "pt-BR".to_string()
+-        } else {
+-            "en-US".to_string()
+-        };
++        let kept = app.ui.date_time_language.as_str();
++        let language = offered(if kept.is_empty() { crate::i18n::current().code() } else { kept }).to_string();
+         let mut formats = date_formats(&language);
+         let format = formats.clone().find(|picture| *picture == app.ui.date_time_format).or_else(|| formats.next()).unwrap_or_default().to_string();
+         Self { format, language, update: app.ui.date_time_update }
+@@ -109,23 +137,16 @@ impl WordForm for DateTimeForm {
+                 }
+             });
+             Stack::new().show(ui, |ui, _| {
+-                let entries = [Entry::new(0u8, word("Portuguese (Brazil)")), Entry::new(1u8, word("English (United States)"))];
+-                let current = Mixed::Same(if self.language == "pt-BR" { 0u8 } else { 1u8 });
++                let entries = LANGUAGES.map(|(tag, name)| Entry::new(tag, word(name)));
++                let current = Mixed::Same(offered(&self.language));
+                 let picked = Field::new(word("Language"))
+                     .show(ui, |ui, _| Select::new(word("Language"), Bind::given(current), &entries).show(ui).value().copied())
+                     .inner
+                     .flatten();
+                 // A language change starts the format over from that language's first picture.
+-                match picked {
+-                    Some(0) if self.language != "pt-BR" => {
+-                        self.language = "pt-BR".into();
+-                        self.format = PT_DATE_FORMATS[0].into();
+-                    }
+-                    Some(1) if self.language != "en-US" => {
+-                        self.language = "en-US".into();
+-                        self.format = DATE_FORMATS[0].into();
+-                    }
+-                    _ => {}
++                if let Some(tag) = picked.filter(|tag| *tag != self.language) {
++                    self.language = tag.into();
++                    self.format = date_formats(tag).next().unwrap_or_default().into();
+                 }
+                 Checkbox::new(Bind::bound(&mut self.update)).label(word("Update automatically")).show(ui);
+             });
+@@ -166,6 +187,10 @@ mod tests {
+         assert_eq!(portuguese.iter().filter(|picture| **picture == "dd/MM/yyyy").count(), 1);
+ 
+         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
++        crate::i18n::apply_language(crate::i18n::Lang::from_code("ko").expect("the Korean catalog"));
++        let korean = DateTimeForm::new(&app);
++        assert_eq!((korean.language.as_str(), korean.format.as_str()), ("ko-KR", "yyyy년 M월 d일"));
++        crate::i18n::apply_language(crate::i18n::Lang::EN);
+         app.ui.date_time_language = "en-US".into();
+         assert_eq!(DateTimeForm::new(&app).format, "M/d/yyyy");
+ 
+diff --git a/crates/ui-egui/src/dialogs/dialogs_lists.rs b/crates/ui-egui/src/dialogs/dialogs_lists.rs
+index ea487cbc23f0b168e5cc5c91d85adedb544569d1..3c663acce9361761b58e96750cd8603b81d9a3ea 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_lists.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_lists.rs
+@@ -29,8 +29,11 @@ use crate::colors::{AutoFace, ColorFieldEmpty, Palette};
+ use crate::options::lengths;
+ 
+ /// Number styles a level can have: OOXML name and a sample.
+-const STYLES: [(&str, &str); 10] = [
++const STYLES: [(&str, &str); 13] = [
+     ("decimal", "1, 2, 3, …"),
++    ("ganada", "가, 나, 다, …"),
++    ("chosung", "ㄱ, ㄴ, ㄷ, …"),
++    ("decimalEnclosedCircle", "①, ②, ③, …"),
+     ("lowerLetter", "a, b, c, …"),
+     ("upperLetter", "A, B, C, …"),
+     ("lowerRoman", "i, ii, iii, …"),
+diff --git a/crates/ui-egui/src/dialogs/dialogs_refs/caption.rs b/crates/ui-egui/src/dialogs/dialogs_refs/caption.rs
+index 916423aaea9c302bd195265e78c01509d9a53661..f3fab0a764610029b5ad0574fc96a737952e49d8 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_refs/caption.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_refs/caption.rs
+@@ -14,7 +14,7 @@ use serde_json::{Value, json};
+ use wordcraft_doc::Block;
+ use wordcraft_engine::Selection;
+ 
+-use super::labels::{BUILT_IN_LABELS, NUMBER_FORMATS, SEPARATORS, own_labels};
++use super::labels::{NUMBER_FORMATS, SEPARATORS, built_in_label, is_built_in, own_labels};
+ use crate::WordApp;
+ use crate::dialogs::host::{Asks, ChildAnswer, Filed, WordForm, open_form};
+ use egui::Ui;
+@@ -66,9 +66,9 @@ impl CaptionForm {
+                 .get(app.session.sel.focus.path.0.first().copied().unwrap_or(0) as usize)
+                 .is_some_and(|b| matches!(&**b, Block::Table(_)));
+         let last = &app.ui.last_caption_label;
+-        let label = if labels.contains(last) { last.as_str() } else { "Figure" };
++        let label = if labels.contains(last) { last.clone() } else { built_in_label("Figure") };
+         CaptionForm {
+-            label: if in_table { "Table" } else { label }.into(),
++            label: if in_table { built_in_label("Table") } else { label },
+             labels,
+             text: String::new(),
+             position: "below".into(),
+@@ -203,10 +203,10 @@ impl WordForm for CaptionForm {
+         if Button::new(Label::from(tl!("New Label…").to_string())).show(ui).clicked() {
+             asks.push(Asks::Open("newLabel".to_string(), Value::Null));
+         }
+-        let custom = !BUILT_IN_LABELS.contains(&self.label.as_str());
++        let custom = !is_built_in(&self.label);
+         if Button::new(Label::from(tl!("Delete Label").to_string())).enabled(custom).show(ui).clicked() {
+             self.labels.retain(|l| *l != self.label);
+-            self.label = "Figure".into();
++            self.label = built_in_label("Figure");
+             asks.push(Asks::Act(DELETE_LABEL));
+         }
+         if Button::new(Label::from(tl!("Numbering…").to_string())).show(ui).clicked() {
+@@ -300,7 +300,7 @@ impl WordForm for NewLabelForm {
+ 
+     fn applied(&mut self, app: &mut WordApp, filed: Filed, _outcome: Result<&[Value], &str>) {
+         if let (Filed::Ok, Some(name)) = (filed, self.label())
+-            && !BUILT_IN_LABELS.contains(&name.as_str())
++            && !is_built_in(&name)
+             && !app.ui.caption_labels.contains(&name)
+         {
+             app.ui.caption_labels.push(name);
+diff --git a/crates/ui-egui/src/dialogs/dialogs_refs/cross_ref.rs b/crates/ui-egui/src/dialogs/dialogs_refs/cross_ref.rs
+index 640eda8e10cc50bfe317f42e6fa7ca47020e9d47..7f27663dfd198ab4d9e43a935f55eb5e408e4929 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_refs/cross_ref.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_refs/cross_ref.rs
+@@ -11,7 +11,7 @@ use egui::Ui;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ 
+-use super::labels::{BUILT_IN_LABELS, caption_labels};
++use super::labels::{caption_labels, is_built_in};
+ use crate::WordApp;
+ use crate::dialogs::host::{Asks, DialogHooks, FormHost, WordForm, open_form_with};
+ 
+@@ -24,7 +24,7 @@ const REF_TYPES: [(&str, &str); 5] =
+ pub(super) fn ref_types(app: &WordApp) -> Vec<(String, String)> {
+     let mut types: Vec<(String, String)> = REF_TYPES.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
+     for l in caption_labels(app) {
+-        if !BUILT_IN_LABELS.contains(&l.as_str()) {
++        if !is_built_in(&l) {
+             types.push((format!("label:{l}"), l));
+         }
+     }
+diff --git a/crates/ui-egui/src/dialogs/dialogs_refs/labels.rs b/crates/ui-egui/src/dialogs/dialogs_refs/labels.rs
+index 757fb69aca6ff1a98af346d8f98990b2447e455e..dd2cdb50fa7f60b7333a63b607fc4501f96a44fd 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_refs/labels.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_refs/labels.rs
+@@ -3,7 +3,18 @@
+ use crate::WordApp;
+ 
+ /// Labels every document has.
+-pub(crate) const BUILT_IN_LABELS: [&str; 3] = ["Equation", "Figure", "Table"];
++const BUILT_IN_LABELS: [&str; 3] = ["Equation", "Figure", "Table"];
++
++/// The built-in label `label` as the interface's language writes it into a document. Word's Korean interface writes the
++/// same words, also as the name of the `SEQ` field that counts them.
++pub(crate) fn built_in_label(label: &str) -> String {
++    tl!(label).to_string()
++}
++
++/// Whether `label` is a built-in one, in English or in the interface's language.
++pub(crate) fn is_built_in(label: &str) -> bool {
++    BUILT_IN_LABELS.iter().any(|built_in| *built_in == label || built_in_label(built_in) == label)
++}
+ 
+ /// Caption number formats: (`\*` switch value, example).
+ pub(crate) const NUMBER_FORMATS: [(&str, &str); 5] =
+@@ -17,7 +28,7 @@ pub(crate) const SEPARATORS: [(&str, &str); 5] =
+ /// preferences. A label only a document's captions use is not the person's to delete, so it is not
+ /// here (the cross-reference and table-of-figures dialogs add it through [`caption_labels`]).
+ pub(crate) fn own_labels(app: &WordApp) -> Vec<String> {
+-    let mut labels: Vec<String> = BUILT_IN_LABELS.iter().map(ToString::to_string).collect();
++    let mut labels: Vec<String> = BUILT_IN_LABELS.iter().map(|label| built_in_label(label)).collect();
+     for l in &app.ui.caption_labels {
+         if !labels.contains(l) {
+             labels.push(l.clone());
+@@ -29,7 +40,7 @@ pub(crate) fn own_labels(app: &WordApp) -> Vec<String> {
+ /// The caption labels to offer: the built-in ones, the person's own (kept with the preferences) and
+ /// those the document's captions already use, each once.
+ pub(crate) fn caption_labels(app: &WordApp) -> Vec<String> {
+-    let mut labels: Vec<String> = BUILT_IN_LABELS.iter().map(ToString::to_string).collect();
++    let mut labels: Vec<String> = BUILT_IN_LABELS.iter().map(|label| built_in_label(label)).collect();
+     let in_document = wordcraft_engine::cmd::citations::caption_labels(&app.session);
+     for l in app.ui.caption_labels.iter().chain(&in_document) {
+         if !labels.contains(l) {
+diff --git a/crates/ui-egui/src/dialogs/dialogs_refs/tests.rs b/crates/ui-egui/src/dialogs/dialogs_refs/tests.rs
+index 07cfe79c2e8d794a6ddece937871268b87385e76..4e1f7706ae2416188f42d55ca84295eda785525e 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_refs/tests.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_refs/tests.rs
+@@ -65,6 +65,26 @@ fn caption_dialog_numbers_with_chapters() {
+     assert_eq!(a.prefs().caption_labels, vec!["Plate".to_string()]);
+ }
+ 
++/// With the Korean interface the labels go into the document in Korean, as Word's do; the cross-reference dialog finds
++/// both kinds.
++#[test]
++fn korean_captions_and_titles_go_in_in_korean() {
++    crate::i18n::apply_language(crate::i18n::Lang::from_code("ko").expect("the Korean catalog"));
++    let mut a = app("그래프\n본문");
++    let mut form = CaptionForm::read(&a);
++    assert_eq!((form.label.as_str(), form.labels.as_slice()), ("그림", ["수식", "그림", "표"].map(String::from).as_slice()));
++    form.text = "매출".into();
++    a.run("references.caption", form.params()).unwrap();
++    assert!(a.session.doc.plain_text(StoryRef::Body).contains("그림 1: 매출"), "{}", a.session.doc.plain_text(StoryRef::Body));
++    assert!(instrs(&a).contains(&"SEQ 그림 \\* ARABIC".to_string()), "{:?}", instrs(&a));
++    let figures = wordcraft_engine::cmd::citations::ref_targets(&a.session, "figure");
++    assert_eq!(figures.len(), 1, "{figures:?}");
++    assert_eq!(super::cross_ref::ref_types(&a).len(), 5, "그림 is the built-in figure, not a label of its own");
++    assert_eq!(super::toc::TocForm::read(&a).params()["title"], "목차");
++    crate::i18n::apply_language(crate::i18n::Lang::EN);
++    assert_eq!(super::toc::TocForm::read(&a).params()["title"], "Contents");
++}
++
+ #[test]
+ fn caption_preview_matches_the_inserted_sequence_after_changing_label() {
+     let mut a = app("Results\nA chart\nAnother chart");
+diff --git a/crates/ui-egui/src/dialogs/dialogs_refs/toc.rs b/crates/ui-egui/src/dialogs/dialogs_refs/toc.rs
+index a4d9f743eea1636e161e01fe42c738beb65473f7..602f610da9dab21ebc3a89f0c08d296563b09dce 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_refs/toc.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_refs/toc.rs
+@@ -105,6 +105,7 @@ impl TocForm {
+             "outlineLevels": self.outline_levels,
+             "tcFields": self.tc_fields,
+             "styleLevels": styles,
++            "title": crate::i18n::tc("toc", "Contents"),
+         })
+     }
+ 
+@@ -375,7 +376,7 @@ impl FiguresForm {
+     /// Word's defaults for a new table of figures, listing every caption label the user can pick.
+     pub fn read(app: &WordApp) -> FiguresForm {
+         FiguresForm {
+-            label: "Figure".into(),
++            label: super::labels::built_in_label("Figure"),
+             labels: caption_labels(app),
+             include_label: true,
+             page_numbers: true,
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index aec085d35d4eb3d1e2297399df08090b45947f9d..ad2d0c80d39bfe9f97f670a756211e25ad519093 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -423,6 +423,9 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                             for (l, k) in [
+                                 ("1. 2. 3.", "numbered"),
+                                 ("1) 2) 3)", "numberedParen"),
++                                ("가. 나. 다.", "ganada"),
++                                ("가) 나) 다)", "ganadaParen"),
++                                ("① ② ③", "enclosedCircle"),
+                                 ("I. II. III.", "outline"),
+                                 ("A. B. C.", "upperLetter"),
+                                 ("a) b) c)", "lowerLetter"),
+@@ -445,7 +448,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                     SplitButton::<String>::command(
+                         CommandRef::with_params("para.multilevel", json!({})),
+                         SplitMenu::Body(Box::new(|ui, _| {
+-                            for (l, k) in [("1. 1.1. 1.1.1.", "legal"), ("I. A. 1. a.", "outline")] {
++                            for (l, k) in [("1. 1.1. 1.1.1.", "legal"), ("1. 가. 1) 가)", "koreanOutline"), ("I. A. 1. a.", "outline")] {
+                                 MenuItem::command(CommandRef::with_params("para.multilevel", json!({"kind": k}))).label(tl!(l).to_string()).show(ui);
+                             }
+                             Divider::horizontal().show(ui);
+diff --git a/crates/ui-egui/src/ribbon/insert.rs b/crates/ui-egui/src/ribbon/insert.rs
+index deef85b5232905ff2e331701821f8d23fcdc17fc..3e1e206cab5768001bd6ff2b6e3325e7f751dd7c 100644
+--- a/crates/ui-egui/src/ribbon/insert.rs
++++ b/crates/ui-egui/src/ribbon/insert.rs
+@@ -206,10 +206,11 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             crate::tl!("Page Number"),
+             Some("insert.pageNumber"),
+             |ui, _| {
++                let x_of_y = if crate::i18n::current().prefers_korean() { "x/y페이지" } else { "x of y" };
+                 for (label, params) in [
+                     ("Top of Page", json!({"position": "top", "align": "right"})),
+                     ("Bottom of Page", json!({"position": "bottom", "align": "center"})),
+-                    ("Page X of Y", json!({"position": "bottom", "format": "x of y"})),
++                    ("Page X of Y", json!({"position": "bottom", "format": x_of_y})),
+                     ("Current Position", json!({"position": "current"})),
+                 ] {
+                     MenuItem::command(CommandRef::with_params("insert.pageNumber", params)).label(crate::tl!(label)).show(ui);
+diff --git a/crates/ui-egui/src/ribbon/references.rs b/crates/ui-egui/src/ribbon/references.rs
+index 557ba23d0f60cffddbe527921090848673b89302..27ef99d3cd40a5525b7cf86c92c08b36f69fb0c2 100644
+--- a/crates/ui-egui/src/ribbon/references.rs
++++ b/crates/ui-egui/src/ribbon/references.rs
+@@ -21,8 +21,8 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             Some("references.toc"),
+             |ui, _| {
+                 for (label, params) in [
+-                    ("Automatic Table 1 (3 levels)", json!({"levels": 3})),
+-                    ("Automatic Table 2 (2 levels)", json!({"levels": 2, "title": "Table of Contents"})),
++                    ("Automatic Table 1 (3 levels)", json!({"levels": 3, "title": crate::i18n::tc("toc", "Contents")})),
++                    ("Automatic Table 2 (2 levels)", json!({"levels": 2, "title": crate::tl!("Table of Contents")})),
+                 ] {
+                     MenuItem::command(CommandRef::with_params("references.toc", params)).label(crate::tl!(label)).show(ui);
+                 }

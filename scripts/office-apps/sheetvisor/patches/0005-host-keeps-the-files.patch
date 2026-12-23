@@ -1,0 +1,1529 @@
+Host mode: the page keeps the files and tells them apart by name within a window (`app/hosted.rs`).
+
+- One workbook per window: New, a sample, a dropped file and Open replace the workbook, asking about unsaved changes first.
+- Save writes back (`saveAs: false`) only to a file the page handed over or was handed before, in the file's own format (.xlsx, .xlsm with its
+  VBA project, .csv, .tsv, .txt). Everything else asks for a new file (`saveAs: true`): a new workbook's first save, Save As, imports (.xls,
+  .xlsb, .ods, .slk), decrypted copies, read-only opens, files whose content isn't what their name says. A workbook that didn't come from the
+  page never takes a name this window has used.
+- Copies (PDF, CSV, HTML, Share > Save a Copy) go out with `export: true` and leave the workbook's file and unsaved state alone. A CSV save
+  that drops formulas, formatting or sheets says so.
+- File > Open, Ctrl+O and the start dialog send `gpv:pick`. Print makes a PDF: the page's CSP has no frame to print one from.
+- `gpv:unsaved` `{ name }` from the page takes a save back that never reached a file. Optional: without it nothing changes.
+- `host.rs` speaks the page's CustomEvents itself instead of through craft-web-host, whose other transports and services pulled in a catalog
+  and settings stack.
+
+---
+diff --git a/Cargo.lock b/Cargo.lock
+index 5674c39a936df399a263f5278c70bf4c6b562fb9..6c8e5f6f838de27970c08ea25070b08ec2d9bd8d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1615,18 +1615,6 @@ dependencies = [
+  "wasm-bindgen-futures",
+ ]
+ 
+-[[package]]
+-name = "craft-web-host"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
+-dependencies = [
+- "craft-host",
+- "craft-platform",
+- "wasm-bindgen",
+- "wasm-bindgen-futures",
+- "web-sys",
+-]
+-
+ [[package]]
+ name = "craft-win32"
+ version = "0.1.0"
+@@ -3060,7 +3048,6 @@ name = "gridcraft-web"
+ version = "0.20.0"
+ dependencies = [
+  "craft-web-api",
+- "craft-web-host",
+  "eframe",
+  "egui",
+  "gridcraft-engine",
+diff --git a/apps/gridcraft-web/Cargo.toml b/apps/gridcraft-web/Cargo.toml
+index 66635755dc27158422a03f4aaa21baa9cef60868..6770c0388a43d0bf47e069650ca33896e5ab0688 100644
+--- a/apps/gridcraft-web/Cargo.toml
++++ b/apps/gridcraft-web/Cargo.toml
+@@ -16,10 +16,8 @@ path = "src/main.rs"
+ [dependencies]
+ gridcraft-engine = { workspace = true }
+ gridcraft-ui-egui = { workspace = true }
+-# The host messages (storytold/craft-libs): one contract and one bridge for the web builds.
+ # The page command API (storytold/craft-libs#413): window.gridcraft over the control channel.
+ craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", version = "0.1.0" }
+-craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", version = "0.1.0" }
+ egui = { workspace = true }
+ log = { workspace = true }
+ serde_json = { workspace = true }
+diff --git a/apps/gridcraft-web/src/host.rs b/apps/gridcraft-web/src/host.rs
+index a59e39a46612cb7b7edd76e5cbc24beee04ee40d..4a02c233f293ea80ea4ded9964648f18155ab2b4 100644
+--- a/apps/gridcraft-web/src/host.rs
++++ b/apps/gridcraft-web/src/host.rs
+@@ -1,173 +1,173 @@
+-//! Host modes: a page that runs GridCraft (as an iframe, or in its own document) opens workbooks
+-//! in it and stores what it saves instead of the browser downloading. The messages and the two
+-//! transports are `craft-web-host`'s (storytold/craft-libs), the same contract as the other Craft
+-//! apps' bridges, with the `gridcraft:` prefix. This module is GridCraft's part of it.
++//! The page that hosts the app keeps the files: `data-host="page"` on the canvas. Messages are DOM `CustomEvent`s on that
++//! canvas, the contract of the Craft apps' web builds with the `gridcraft:` prefix. (The upstream bridge crate also speaks
++//! to a framing window and carries its own catalogs; this build needs one transport and four messages.)
+ //!
+-//! - `?host=parent` (an `<iframe>`, such as a Nextcloud app) talks to the same-origin parent over
+-//!   `postMessage`; `data-host="page"` on the canvas (the page's own document, no iframe) uses
+-//!   DOM `CustomEvent`s on the canvas instead. `?host=parent` wins when both are present. With no
+-//!   parent, or a parent on another origin, there is no bridge: the normal app with downloads.
+-//! - `gridcraft:ready` once the app is listening; send a file now. GridCraft reads bytes, so it
+-//!   says `file: false` and a host sends `bytes`.
+-//! - `gridcraft:open` (from the host): `{ name, bytes }`. It opens like a workbook picked with
+-//!   File › Open or dropped on the window; a file over [`MAX_OPEN_BYTES`] is refused before it is
+-//!   copied.
+-//! - `gridcraft:save` (to the host): `{ name, saveAs, bytes, export }` for every file GridCraft
+-//!   would otherwise download. With `export: false`, the host stores the XLSX workbook; with
+-//!   `export: true`, it stores a separate file (such as a PDF) without replacing the workbook.
+-//!   `saveAs` remains `false`; it does not distinguish Save from Save As here.
+-//! - `gridcraft:dirty` whenever unsaved changes appear or go away, `gridcraft:failed` when the
+-//!   app couldn't start.
+-//!
+-//! In both host modes the page starts with an empty workbook instead of a sample, saves and PDF
+-//! exports are handed to the page rather than downloaded, and `?author=` names the user for new
+-//! notes and comments.
+-
+-use std::cell::RefCell;
++//! - `gridcraft:ready` `{ version, appVersion, file }` once the app is listening; the page sends its file now.
++//! - `gridcraft:open` (from the page) `{ name, bytes }`: opened in place of the current workbook, and Save writes back to it.
++//! - `gridcraft:save` `{ name, bytes, saveAs, export }`. `export: true` is a copy (PDF, CSV, HTML, Save a Copy) that
++//!   replaces nothing. `saveAs: true` asks for a new file: Save As, and the first save of a workbook the page has no file
++//!   for. Otherwise the bytes are the file `name` the page knows (`app::hosted` in the UI crate decides).
++//! - `gridcraft:dirty` `{ dirty }` when unsaved changes appear or go away, `gridcraft:failed` `{ error }` when the app
++//!   couldn't start.
++//! - `gpv:unsaved` (from the page) `{ name }`: that save never reached a file (its dialog was cancelled, or writing failed),
++//!   so the workbook has unsaved changes again.
++//! - `gpv:pick`, without detail: File › Open. The page asks for the file, since a browser picker doesn't tell its path.
++
++use std::cell::{Cell, RefCell};
++use std::collections::HashMap;
+ use std::rc::Rc;
+ 
+-use craft_web_host::web::{FileData, Host, Message};
+-use craft_web_host::{Mode, Outgoing, file_name, message_type};
+-use gridcraft_ui_egui::{Inbox, Services, SheetApp};
+-use wasm_bindgen::JsValue;
+-
+-use crate::host_save::{SaveMessage, sync_saved};
+-use crate::hostmode::open_name;
+-
+-/// The app id in the host messages (`gridcraft:ready`).
+-const APP: &str = "gridcraft";
++use gridcraft_ui_egui::{Inbox, Services, SheetApp, Unsaved};
++use wasm_bindgen::closure::Closure;
++use wasm_bindgen::{JsCast as _, JsValue};
+ 
+-/// The largest workbook taken from the host page, refused before it is copied.
+-const MAX_OPEN_BYTES: u64 = 512 << 20;
++use crate::text_file::TextForm;
+ 
+-/// The longest user name taken from `?author=`.
+-const MAX_AUTHOR_CHARS: usize = 200;
++/// The largest workbook taken from the page, refused before it is copied.
++const MAX_OPEN_BYTES: u32 = 512 << 20;
+ 
+ #[derive(Clone)]
+ pub struct Bridge {
+-    host: Rc<Host>,
+-    save_target: Rc<SaveTarget>,
+-    /// Names of the files handed to the host since the last frame.
+-    saved: Rc<RefCell<Vec<String>>>,
++    canvas: web_sys::HtmlCanvasElement,
++    /// The last state reported, so a repeat isn't sent.
++    dirty: Rc<Cell<Option<bool>>>,
++    /// How each text file the page sent was written, by name: Save writes it the same way.
++    text_forms: Rc<RefCell<HashMap<String, TextForm>>>,
+ }
+ 
+ impl Bridge {
+-    /// The bridge for this page, or `None` when GridCraft isn't hosted: no `?host=parent` and no
+-    /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
+-    /// with downloads), or a parent on another origin.
+     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
+-        let host = Host::connect(APP, canvas)?;
+-        let save_target = match host.mode() {
+-            Mode::Parent => {
+-                // Host::connect already admitted only a same-origin parent. Keep that origin
+-                // as the postMessage target so later navigation can't receive workbook bytes.
+-                let window = web_sys::window()?;
+-                let parent = window.parent().ok().flatten()?;
+-                let origin = window.location().origin().ok()?;
+-                SaveTarget::Parent { parent, origin }
+-            }
+-            Mode::Page => SaveTarget::Page(canvas.clone()),
+-        };
+-        Some(Self { host: Rc::new(host), save_target: Rc::new(save_target), saved: Rc::default() })
++        (canvas.get_attribute("data-host").as_deref() == Some("page")).then(|| Self {
++            canvas: canvas.clone(),
++            dirty: Rc::default(),
++            text_forms: Rc::default(),
++        })
+     }
+ 
+-    /// Send saved and exported files to the host instead of downloading them, and hear files
+-    /// from it.
+-    pub fn connect(&self, services: &mut Services, inbox: Inbox, ctx: egui::Context) {
+-        self.listen(inbox, ctx);
++    /// Sends saved and exported files to the page instead of downloading them, asks it for File › Open, and hears its files.
++    pub fn connect(&self, services: &mut Services, ctx: egui::Context) {
++        let inbox = Inbox::default();
++        services.host_inbox = Some(inbox.clone());
++        self.listen(inbox, ctx.clone());
++        let unsaved = Unsaved::default();
++        services.host_unsaved = Some(unsaved.clone());
++        self.on("gpv:unsaved", move |detail| {
++            unsaved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file_name(&text_field(detail, "name")));
++            ctx.request_repaint();
++        });
++        let bridge = self.clone();
++        services.host_save = Some(Box::new(move |name: &str, bytes: &[u8], save_as: bool| {
++            let form = bridge.text_forms.borrow().get(name).copied();
++            let written = form.map(|form| form.write(bytes));
++            bridge.post_save(name, written.as_deref().unwrap_or(bytes), save_as, false)
++        }));
+         let bridge = self.clone();
+         services.download = Some(Box::new(move |name: &str, bytes: &[u8]| {
+-            if let Err(e) = bridge.post_save(name, bytes) {
++            let written = name.to_lowercase().ends_with(".csv").then(|| TextForm::EXPORT.write(bytes));
++            if let Err(e) = bridge.post_save(name, written.as_deref().unwrap_or(bytes), false, true) {
+                 log::error!("couldn't hand {name} to the page: {e}");
+             }
+         }));
++        let bridge = self.clone();
++        services.open_async = Some(Box::new(move || {
++            if let Err(e) = bridge.post("gpv:pick", &[]) {
++                log::error!("couldn't ask the page for a file: {e}");
++            }
++        }));
++        services.print = None;
+     }
+ 
+-    /// `?author=`: the host's name for the user signs new notes and comments.
+-    pub fn set_author(app: &mut SheetApp, author: &str) {
+-        let author: String = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
+-        if !author.is_empty() {
+-            app.session.prefs.user_name = author;
++    pub fn post_ready(&self) {
++        let version = JsValue::from(env!("CARGO_PKG_VERSION"));
++        if let Err(e) = self.post("gridcraft:ready", &[("version", 1.into()), ("appVersion", version), ("file", false.into())]) {
++            log::error!("couldn't tell the page the app is ready: {e}");
+         }
+     }
+ 
+-    pub fn post_ready(&self) {
+-        let _ = self.host.post_ready(env!("CARGO_PKG_VERSION"), false);
++    pub fn post_failed(&self, error: &str) {
++        if let Err(e) = self.post("gridcraft:failed", &[("error", error.into())]) {
++            log::error!("couldn't tell the page about {error}: {e}");
++        }
+     }
+ 
+-    pub fn post_failed(&self, error: &str) {
+-        let _ = self.host.post_failed(error, None);
++    /// After each frame: tells the page when unsaved changes appear or go away.
++    pub fn sync(&self, app: &SheetApp) {
++        let dirty = app.session.documents().iter().any(|d| d.is_dirty());
++        // Recorded before the send: the page answers while the event is still running.
++        let before = self.dirty.replace(Some(dirty));
++        if before != Some(dirty)
++            && let Err(e) = self.post("gridcraft:dirty", &[("dirty", dirty.into())])
++        {
++            log::error!("couldn't report unsaved changes: {e}");
++            self.dirty.set(before);
++        }
+     }
+ 
+-    /// After each frame: a workbook handed to the host this frame counts as saved under the
+-    /// name it was saved as, and the host hears when unsaved changes appear or go away (the
+-    /// crate does not repeat a state it already reported).
+-    pub fn sync(&self, app: &mut SheetApp) {
+-        let saved = std::mem::take(&mut *self.saved.borrow_mut());
+-        sync_saved(&saved, app);
+-        self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
++    fn post_save(&self, name: &str, bytes: &[u8], save_as: bool, export: bool) -> Result<(), String> {
++        let bytes = js_sys::Uint8Array::from(bytes).buffer();
++        self.post(
++            "gridcraft:save",
++            &[("name", file_name(name).into()), ("bytes", bytes.into()), ("saveAs", save_as.into()), ("export", export.into())],
++        )
+     }
+ 
+-    fn post_save(&self, path: &str, bytes: &[u8]) -> Result<(), String> {
+-        let name = file_name(Some(path), "document");
+-        self.save_target.post(SaveMessage::new(&name, bytes)).map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
+-        self.saved.borrow_mut().push(name);
+-        Ok(())
++    fn post(&self, kind: &str, fields: &[(&str, JsValue)]) -> Result<(), String> {
++        let error = |e: JsValue| e.as_string().unwrap_or_else(|| format!("{e:?}"));
++        let detail = js_sys::Object::new();
++        for (key, value) in fields {
++            js_sys::Reflect::set(&detail, &JsValue::from_str(key), value).map_err(error)?;
++        }
++        let init = web_sys::CustomEventInit::new();
++        init.set_detail(&detail.into());
++        let event = web_sys::CustomEvent::new_with_event_init_dict(kind, &init).map_err(error)?;
++        self.canvas.dispatch_event(&event).map(|_| ()).map_err(error)
+     }
+ 
+     fn listen(&self, inbox: Inbox, ctx: egui::Context) {
+-        self.host.listen(move |message| {
+-            if let Message::Open { name, data } = message {
+-                deliver_open(&inbox, &ctx, &name, &data);
++        let text_forms = self.text_forms.clone();
++        self.on("gridcraft:open", move |detail| {
++            let bytes = field(detail, "bytes");
++            let bytes = if bytes.is_instance_of::<js_sys::ArrayBuffer>() { js_sys::Uint8Array::new(&bytes).into() } else { bytes };
++            let Ok(bytes) = bytes.dyn_into::<js_sys::Uint8Array>() else {
++                log::error!("the page sent a file without bytes; not opened");
++                return;
++            };
++            if bytes.length() > MAX_OPEN_BYTES {
++                log::error!("the page sent {} bytes, over the {} MiB limit; not opened", bytes.length(), MAX_OPEN_BYTES >> 20);
++                return;
+             }
++            let name = file_name(&text_field(detail, "name"));
++            let mut bytes = bytes.to_vec();
++            if let Some((form, text)) = crate::text_file::read(&name, &bytes) {
++                text_forms.borrow_mut().insert(name.clone(), form);
++                bytes = text;
++            }
++            inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name, bytes));
++            ctx.request_repaint();
+         });
+     }
++
++    /// Hears the page's `kind` events for as long as it lives.
++    fn on(&self, kind: &str, handler: impl Fn(&JsValue) + 'static) {
++        let listener = Closure::<dyn Fn(web_sys::CustomEvent)>::new(move |event: web_sys::CustomEvent| handler(&event.detail()));
++        match self.canvas.add_event_listener_with_callback(kind, listener.as_ref().unchecked_ref()) {
++            Ok(()) => listener.forget(),
++            Err(e) => log::error!("couldn't listen for {kind}: {e:?}"),
++        }
++    }
+ }
+ 
+-/// A save-only adapter: the pinned host crate's `post_save` cannot add app-specific fields.
+-/// All other messages and transport detection still go through `Host`.
+-enum SaveTarget {
+-    Parent { parent: web_sys::Window, origin: String },
+-    Page(web_sys::HtmlCanvasElement),
++fn field(detail: &JsValue, key: &str) -> JsValue {
++    js_sys::Reflect::get(detail, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
+ }
+ 
+-impl SaveTarget {
+-    fn post(&self, save: SaveMessage<'_>) -> Result<(), JsValue> {
+-        let buffer = js_sys::Uint8Array::from(save.bytes).buffer();
+-        let kind = message_type(APP, Outgoing::Save.kind());
+-        let payload = js_sys::Object::new();
+-        let set = |key, value: JsValue| js_sys::Reflect::set(&payload, &JsValue::from_str(key), &value);
+-        set("name", save.name.into())?;
+-        set("bytes", buffer.clone().into())?;
+-        set("saveAs", JsValue::FALSE)?;
+-        set("export", JsValue::from_bool(save.export))?;
+-        match self {
+-            Self::Parent { parent, origin } => {
+-                set("type", kind.as_str().into())?;
+-                parent.post_message_with_transfer(&payload, origin, &js_sys::Array::of1(&buffer))
+-            }
+-            Self::Page(canvas) => {
+-                let init = web_sys::CustomEventInit::new();
+-                init.set_detail(&payload.into());
+-                let event = web_sys::CustomEvent::new_with_event_init_dict(&kind, &init)?;
+-                canvas.dispatch_event(&event).map(|_| ())
+-            }
+-        }
+-    }
++fn text_field(detail: &JsValue, key: &str) -> String {
++    field(detail, key).as_string().unwrap_or_default()
+ }
+ 
+-/// The file an open message carries, pushed onto the inbox for the next frame, like a dropped
+-/// file. A host's file is untrusted input: an oversized one is refused before it is copied into
+-/// the app's memory (the data's own length, not the host's claim).
+-fn deliver_open(inbox: &Inbox, ctx: &egui::Context, name: &str, data: &FileData) {
+-    let FileData::Bytes(array) = data else {
+-        log::warn!("host file {name} came as a File; GridCraft reads bytes only; not opened");
+-        return;
+-    };
+-    if data.size() > MAX_OPEN_BYTES as f64 {
+-        log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
+-        return;
+-    }
+-    inbox.lock().unwrap_or_else(|e| e.into_inner()).push((open_name(name), array.to_vec()));
+-    ctx.request_repaint();
++/// A file name without folders or control characters.
++fn file_name(name: &str) -> String {
++    let base: String = name.rsplit(['/', '\\']).next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
++    let base = base.trim();
++    if matches!(base, "" | "." | "..") { "Book.xlsx".into() } else { base.chars().take(200).collect() }
+ }
+diff --git a/apps/gridcraft-web/src/host_save.rs b/apps/gridcraft-web/src/host_save.rs
+deleted file mode 100644
+index d8f14c7dcab6a6e88e5b3891a0abae8fc68f14f6..0000000000000000000000000000000000000000
+--- a/apps/gridcraft-web/src/host_save.rs
++++ /dev/null
+@@ -1,104 +0,0 @@
+-//! Host save payloads and workbook receipts, shared with native regression tests.
+-
+-use gridcraft_ui_egui::SheetApp;
+-
+-/// Only these outputs replace the editable workbook in the host.
+-const WORKBOOK_EXTS: &[&str] = &["xlsx"];
+-
+-pub struct SaveMessage<'a> {
+-    pub name: &'a str,
+-    pub bytes: &'a [u8],
+-    pub export: bool,
+-}
+-
+-impl<'a> SaveMessage<'a> {
+-    pub fn new(name: &'a str, bytes: &'a [u8]) -> Self {
+-        // All other outputs are exports, not necessarily PDFs.
+-        Self { name, bytes, export: !is_workbook(name) }
+-    }
+-}
+-
+-fn is_workbook(name: &str) -> bool {
+-    name.rsplit_once('.').is_some_and(|(_, ext)| WORKBOOK_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+-}
+-
+-/// Preserve the bridge's existing rule: only a workbook receipt marks the document saved.
+-pub fn sync_saved(saved: &[String], app: &mut SheetApp) {
+-    if let Some(name) = saved.iter().rev().find(|name| is_workbook(name))
+-        && let Some(doc) = app.session.active_mut()
+-    {
+-        doc.saved = doc.wb.clone();
+-        if doc.path.is_none() {
+-            doc.title = name.clone();
+-        }
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-    use gridcraft_engine::Session;
+-    use serde_json::json;
+-    use std::sync::Arc;
+-
+-    #[test]
+-    fn save_payload_marks_exports_and_preserves_name_and_bytes() {
+-        let bytes = [0, 1, 127, 128, 255];
+-        for (name, export) in [("finance.xlsx", false), ("finance.XLSX", false), ("finance.pdf", true), ("finance.PDF", true)] {
+-            let message = SaveMessage::new(name, &bytes);
+-            assert_eq!(message.export, export, "{name}");
+-            assert_eq!(message.name, name);
+-            assert_eq!(message.bytes, bytes.as_slice());
+-            assert_eq!(message.bytes.as_ptr(), bytes.as_ptr(), "the payload borrows the original bytes");
+-        }
+-    }
+-
+-    #[test]
+-    fn other_outputs_are_exports_not_workbook_saves() {
+-        for name in ["finance.csv", "finance.bin", "finance", "finance.xlsx.pdf", "finance.xlsx.bak"] {
+-            assert!(SaveMessage::new(name, &[]).export, "{name}");
+-        }
+-        assert!(!SaveMessage::new("finance.pdf.xlsx", &[]).export);
+-    }
+-
+-    fn edited_app() -> Result<SheetApp, String> {
+-        let mut session = Session::new();
+-        session.new_workbook();
+-        session.execute("cell.set", json!({"cell": "A1", "input": "42"})).map_err(|e| e.to_string())?;
+-        Ok(SheetApp::new(session, Default::default()))
+-    }
+-
+-    #[test]
+-    fn pdf_receipts_leave_the_workbook_dirty_and_its_title_unchanged() -> Result<(), String> {
+-        for name in ["finance.pdf", "finance.PDF"] {
+-            let mut app = edited_app()?;
+-            let doc = app.session.active().ok_or("no active document")?;
+-            assert!(doc.is_dirty());
+-            let title = doc.title.clone();
+-            let saved = doc.saved.clone();
+-            sync_saved(&[name.to_string()], &mut app);
+-            let doc = app.session.active().ok_or("no active document")?;
+-            assert!(doc.is_dirty(), "{name}");
+-            assert!(Arc::ptr_eq(&saved, &doc.saved), "an export must not replace the saved snapshot");
+-            assert_eq!(doc.title, title);
+-        }
+-        Ok(())
+-    }
+-
+-    #[test]
+-    fn workbook_receipts_mark_saved_and_later_exports_do_not_replace_them() -> Result<(), String> {
+-        for name in ["finance.xlsx", "finance.XLSX"] {
+-            let mut app = edited_app()?;
+-            assert!(app.session.active().ok_or("no active document")?.is_dirty());
+-            sync_saved(&[name.to_string(), "finance.pdf".to_string()], &mut app);
+-            let doc = app.session.active().ok_or("no active document")?;
+-            assert!(!doc.is_dirty());
+-            assert!(Arc::ptr_eq(&doc.saved, &doc.wb));
+-            assert_eq!(doc.title, name);
+-            app.session.execute("cell.set", json!({"cell": "A1", "input": "43"})).map_err(|e| e.to_string())?;
+-            sync_saved(&["finance.PDF".to_string()], &mut app);
+-            assert!(app.session.active().ok_or("no active document")?.is_dirty(), "a subsequent export leaves new edits unsaved");
+-        }
+-        Ok(())
+-    }
+-}
+diff --git a/apps/gridcraft-web/src/hostmode.rs b/apps/gridcraft-web/src/hostmode.rs
+deleted file mode 100644
+index 3ac4bd723c6d6969d770f1209e5e13de43ec67cc..0000000000000000000000000000000000000000
+--- a/apps/gridcraft-web/src/hostmode.rs
++++ /dev/null
+@@ -1,28 +0,0 @@
+-//! Pure host-mode rules, shared by the bridge ([`crate::host`]) and testable without a browser
+-//! (like [`crate::prefs`]): the name the bridge fills in when a host's open request has none.
+-//! Which pages host the app is `craft-web-host`'s.
+-
+-/// The file name used when an open request carries no usable one.
+-pub const DEFAULT_OPEN_NAME: &str = "Book.xlsx";
+-
+-/// The name `craft-web-host` gives an open request that carries no usable one (it cleans a host's
+-/// name and falls back to this).
+-const NAMELESS: &str = "document";
+-
+-/// A usable file name for an open request: the cleaned name the crate hands over, or
+-/// [`DEFAULT_OPEN_NAME`] when the host sent none.
+-pub fn open_name(name: &str) -> String {
+-    if name == NAMELESS { DEFAULT_OPEN_NAME.to_string() } else { name.to_string() }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn open_names_fall_back_to_the_default_when_the_host_sent_none() {
+-        assert_eq!(open_name("Budget.xlsx"), "Budget.xlsx");
+-        assert_eq!(open_name("Sheet2!Book.xlsx"), "Sheet2!Book.xlsx");
+-        assert_eq!(open_name("document"), DEFAULT_OPEN_NAME, "what the crate says for a missing or blank name");
+-    }
+-}
+diff --git a/apps/gridcraft-web/src/main.rs b/apps/gridcraft-web/src/main.rs
+index 08c15de5186fcdd9eee13582b774218245b4bed2..dbc2902de001022eed76130edf35b346cfe78473 100644
+--- a/apps/gridcraft-web/src/main.rs
++++ b/apps/gridcraft-web/src/main.rs
+@@ -8,11 +8,8 @@
+ //! (bytes arrive asynchronously through `Services::inbox`); Save downloads the file; dropped
+ //! files are read asynchronously.
+ //!
+-//! URL query flags: `?webgl` forces WebGL2; `?sample=sales|budget|grades` opens a sample;
+-//! `?host=parent` (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the
+-//! workbook to open and stores what GridCraft saves (`host`). A page can host GridCraft in its
+-//! own document (no iframe) with `data-host="page"` on the canvas, talking over DOM `CustomEvent`s
+-//! on the canvas. `&author=` names the user for notes and comments in either host mode.
++//! A page hosts the app in its own document with `data-host="page"` on the canvas, talking over DOM `CustomEvent`s on the
++//! canvas (`host`), and prepares the language, theme and fonts (`page`).
+ //! `window.gridcraft` (`craft-web-api`) is the page command API in every mode: `request`,
+ //! `execute`, `commands`, `docInspect`, `uiInspect` and `screenshot` over the control methods
+ //! (`api`).
+@@ -25,10 +22,6 @@
+ mod api;
+ #[cfg(target_arch = "wasm32")]
+ mod host;
+-#[cfg(any(target_arch = "wasm32", test))]
+-mod host_save;
+-#[cfg(any(target_arch = "wasm32", test))]
+-mod hostmode;
+ #[cfg(target_arch = "wasm32")]
+ mod page;
+ #[cfg(any(target_arch = "wasm32", test))]
+diff --git a/apps/gridcraft-web/src/prefs.rs b/apps/gridcraft-web/src/prefs.rs
+index 987343c56897fe5c0c7c7112ffae1d1c0321f54c..440c839fe8c2f2bd07d05a25017e12ddd293cb74 100644
+--- a/apps/gridcraft-web/src/prefs.rs
++++ b/apps/gridcraft-web/src/prefs.rs
+@@ -37,29 +37,18 @@ pub fn restore(app: &mut SheetApp, ui: Option<&str>, prefs: Option<&str>) {
+ pub struct PrefsSync {
+     ui: Option<String>,
+     prefs: Option<String>,
+-    /// The user name to store in place of the session's (see [`Self::keep_user_name`]).
+-    user_name: Option<String>,
+ }
+ 
+ impl PrefsSync {
+     /// Starts from what is already stored, so restoring doesn't write it straight back.
+     pub fn new(ui: Option<String>, prefs: Option<String>) -> Self {
+-        Self { ui, prefs, user_name: None }
+-    }
+-
+-    /// Stores `name` as the user name whatever the session's becomes: under `?host=parent` the
+-    /// framing page names the author for this visit only, and must not replace the user's own.
+-    pub fn keep_user_name(&mut self, name: String) {
+-        self.user_name = Some(name);
++        Self { ui, prefs }
+     }
+ 
+     /// The `(key, JSON)` pairs to store because they differ from what was last written.
+     pub fn changed(&mut self, app: &SheetApp) -> Vec<(&'static str, String)> {
+         let mut out = Vec::new();
+-        let prefs = match &self.user_name {
+-            Some(name) => serde_json::to_string(&gridcraft_engine::Prefs { user_name: name.clone(), ..app.session.prefs.clone() }),
+-            None => serde_json::to_string(&app.session.prefs),
+-        };
++        let prefs = serde_json::to_string(&app.session.prefs);
+         for (key, last, json) in [(UI_KEY, &mut self.ui, serde_json::to_string(&app.ui)), (PREFS_KEY, &mut self.prefs, prefs)] {
+             match json {
+                 Ok(json) if last.as_deref() != Some(json.as_str()) => {
+@@ -114,29 +103,6 @@ mod tests {
+         assert!(PrefsSync::new(ui, prefs).changed(&reloaded).is_empty(), "restoring doesn't write back");
+     }
+ 
+-    /// `?host=parent`: the author the framing page names is not stored over the user's own name.
+-    #[test]
+-    fn host_author_is_not_stored() {
+-        let mut first = app();
+-        first.session.prefs.user_name = "Ada".into();
+-        let mut sync = PrefsSync::new(None, None);
+-        let stored_prefs = stored(&sync.changed(&first), PREFS_KEY);
+-
+-        let mut hosted = app();
+-        restore(&mut hosted, None, stored_prefs.as_deref());
+-        let mut sync = PrefsSync::new(None, stored_prefs);
+-        sync.keep_user_name(hosted.session.prefs.user_name.clone());
+-        hosted.session.prefs.user_name = "Host Author".into();
+-        hosted.session.prefs.r1c1 = true;
+-        let writes = sync.changed(&hosted);
+-        let prefs = stored(&writes, PREFS_KEY).expect("other preferences are still stored");
+-
+-        let mut reloaded = app();
+-        restore(&mut reloaded, None, Some(&prefs));
+-        assert_eq!(reloaded.session.prefs.user_name, "Ada");
+-        assert!(reloaded.session.prefs.r1c1);
+-    }
+-
+     /// A stored `ui` without a language keeps the browser's, as the desktop keeps the system's.
+     #[test]
+     fn missing_language_keeps_the_browsers() {
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index 9e0e689b8d96ad71deea21a54b8e8a64c324bff9..d30cafcf319ec8dce33902d0a8a9553982596941 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -32,17 +32,10 @@ pub fn start() {
+                 Box::new(move |cc| {
+                     gridcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
+                     let inbox: Inbox = Inbox::default();
+-                    let mut session = Session::new();
+-                    // In host mode the host sends the workbook to edit; no sample meanwhile.
+-                    let q = if app_bridge.is_some() { String::new() } else { query() };
+-                    if let Some(name) = q.split(['?', '&']).find_map(|kv| kv.strip_prefix("sample=")) {
+-                        let _ = session.execute("file.new", serde_json::json!({"sample": name}));
+-                    } else if q.contains("sample") {
+-                        let _ = session.execute("file.new", serde_json::json!({"sample": "sales"}));
+-                    }
++                    let session = Session::new();
+                     let mut services = services(inbox.clone(), cc.egui_ctx.clone());
+                     if let Some(bridge) = &app_bridge {
+-                        bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone());
++                        bridge.connect(&mut services, cc.egui_ctx.clone());
+                     }
+                     let mut app = SheetApp::new(session, services);
+                     // The page's theme and language, until the user chooses their own.
+@@ -64,13 +57,9 @@ pub fn start() {
+                     // and `prefs.json`; a saved language replaces the page's.
+                     let (stored_ui, stored_prefs) = (stored(crate::prefs::UI_KEY), stored(crate::prefs::PREFS_KEY));
+                     crate::prefs::restore(&mut app, stored_ui.as_deref(), stored_prefs.as_deref());
+-                    let mut prefs = crate::prefs::PrefsSync::new(stored_ui, stored_prefs);
+-                    SheetApp::setup_context_for_language(&cc.egui_ctx, false, app.ui.language);
++                    let prefs = crate::prefs::PrefsSync::new(stored_ui, stored_prefs);
++                    SheetApp::setup_context_for_language(&cc.egui_ctx, app.ui.dark, app.ui.language);
+                     if let Some(bridge) = &app_bridge {
+-                        prefs.keep_user_name(app.session.prefs.user_name.clone());
+-                        if let Some(author) = query_param("author") {
+-                            crate::host::Bridge::set_author(&mut app, &author);
+-                        }
+                         bridge.post_ready();
+                     }
+                     crate::api::install(&mut app, cc.egui_ctx.clone());
+@@ -158,7 +147,7 @@ impl eframe::App for WebShell {
+     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+         self.app.ui(ui);
+         if let Some(bridge) = &self.bridge {
+-            bridge.sync(&mut self.app);
++            bridge.sync(&self.app);
+         }
+     }
+ }
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 62fd1c12ca18f753c1c1db78ff46608883049620..fe070913b9e3270d26f1872df1c62f9749f95355 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -58,6 +58,16 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
+         return ok();
+     };
+     let encrypted = gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Encrypted;
++    // `hostFile`: the host page keeps this very file, so Save may go back to it, under the rules a path follows below.
++    // The bytes must also be what the name says, or Save would turn the file into another format behind its name.
++    let host_file = bool_param(p, "hostFile").unwrap_or(false).then(|| name.clone()).filter(|_| {
++        let is_package = gridcraft_xlsx::sniff(&bytes) == gridcraft_xlsx::Format::Xlsx;
++        match crate::io::FileKind::from_path(&name) {
++            Some(crate::io::FileKind::Xlsx) => is_package,
++            Some(crate::io::FileKind::Csv | crate::io::FileKind::Tsv | crate::io::FileKind::Json) => !is_package,
++            _ => false,
++        }
++    });
+     let (mut wb, warnings) = crate::io::open_bytes_with(&name, &bytes, str_param(p, "password"), bool_param(p, "csvAsText").unwrap_or(false))?;
+     // A password to modify: the right one or a read-only open, or the workbook doesn't open.
+     let mut read_only = false;
+@@ -100,6 +110,7 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
+     }
+     // Someone else may have made the file: its active content asks before it runs.
+     let mut doc = DocState::new(wb, path, title, crate::Trust::FromFile);
++    doc.host_file = host_file.filter(|_| !imported && !encrypted && !read_only);
+     if read_only {
+         doc.read_only_source = str_param(p, "path").map(str::to_string);
+     }
+@@ -182,6 +193,48 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
+     Ok(json!({"path": path, "bytes": bytes.len()}))
+ }
+ 
++/// Whether saving `wb` as CSV or TSV leaves something out besides number formats and column widths: a formula, another
++/// sheet, an object, a merged cell or a cell style.
++pub fn text_save_drops(wb: &gridcraft_model::Workbook) -> bool {
++    let default = gridcraft_model::Style::default();
++    let plain = |id| {
++        let st = wb.styles.get(id);
++        st.fill == default.fill && st.borders == default.borders && !st.font.bold && !st.font.italic && st.font.color == default.font.color
++    };
++    wb.sheets.len() > 1
++        || wb.sheets.iter().any(|sh| {
++            !(sh.charts.is_empty() && sh.images.is_empty() && sh.shapes.is_empty() && sh.pivots.is_empty() && sh.controls.is_empty())
++                || !(sh.merges.is_empty() && sh.comments.is_empty() && sh.hyperlinks.is_empty() && sh.cond_formats.is_empty() && sh.tables.is_empty())
++                || sh.cells.iter().any(|(_, cell)| cell.formula.is_some() || !plain(cell.style))
++        })
++}
++
++/// Encodes the active workbook for a host page that keeps the file itself, as `name`'s extension says, and records it as
++/// saved under that name. The page is handed the bytes before anything is recorded, so a refusal leaves the workbook as it was.
++pub fn save_to_host(s: &mut Session, name: &str, hand_over: impl FnOnce(&[u8]) -> std::result::Result<(), String>) -> Result<()> {
++    let d = s.doc_mut()?;
++    let bytes = crate::io::save_bytes(&d.wb, name)?;
++    hand_over(&bytes).map_err(EngineError::Other)?;
++    let is_xlsx = crate::io::FileKind::from_path(name) == Some(crate::io::FileKind::Xlsx);
++    let distinct = distinct_count_fields(&d.wb);
++    let distinct_notice = is_xlsx && distinct.iter().any(|f| !d.distinct_disclosed.contains(f));
++    if is_xlsx {
++        d.distinct_disclosed = distinct;
++    }
++    // `CELL("filename")` reports the new name; set before the `saved` snapshot, as `save` does.
++    let file = Some(std::path::PathBuf::from(name));
++    if d.wb.source_path != file {
++        std::sync::Arc::make_mut(&mut d.wb).source_path = file;
++    }
++    d.saved = d.wb.clone();
++    d.title = name.to_string();
++    d.host_file = Some(name.to_string());
++    if distinct_notice {
++        s.ui_requests.push(crate::UiRequest::Message(DISTINCT_COUNT_NOTICE.into()));
++    }
++    Ok(())
++}
++
+ /// Shown when a workbook with a Distinct Count PivotTable value field is saved as .xlsx for the first time (#3336): the
+ /// file stores a plain Count that only GridCraft's private marker turns back into Distinct Count.
+ const DISTINCT_COUNT_NOTICE: &str = "This workbook has a PivotTable with a Distinct Count value field. In the .xlsx file it is stored as a plain Count plus a marker that only Sheetvisor reads, so Excel's Refresh turns it into a plain count.";
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index dce79d3d08e70cfd96494756ea3143726a799023..7da9d1d710eb016824031f2c904bcfb0aa830382 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -211,6 +211,10 @@ pub struct DocState {
+     /// The file a read-only open came from (`readOnly` on a workbook with a password to modify).
+     /// Save never writes over it, so the reservation holds; Save As to another file still works.
+     pub read_only_source: Option<String>,
++    /// The name under which a host page keeps this workbook's file (`cmd::file::host_bytes`): Save writes back to it
++    /// without asking. `None` until the first save of a new workbook, and for anything that must not be written over
++    /// (an import, a decrypted copy, a read-only open), so its first Save asks for a new file.
++    pub host_file: Option<String>,
+     /// Whether the scripts stored in this workbook may run (`automate.runScript`). A workbook
+     /// that arrives already carrying scripts (opened from a file) starts untrusted until the
+     /// user trusts it in this session (`automate.trustScripts`); one with no scripts starts
+@@ -370,6 +374,7 @@ impl DocState {
+             unlocked_ranges: vec![],
+             content_kind: None,
+             read_only_source: None,
++            host_file: None,
+             scripts_trusted,
+             trust,
+             touched: None,
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index eb71c4e6058cb81f8fc8d3378d1385597f56a8f8..e5d7b9c0e09b5fddfe7c3781990797768c305509 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -18,6 +18,8 @@ mod editing;
+ pub(crate) use editing::{DRAFT_CODE_HIDDEN, DRAFT_SHEET_GONE};
+ mod files;
+ mod fonts;
++mod hosted;
++pub use hosted::HostState;
+ mod input;
+ mod keys;
+ mod prefs;
+@@ -41,6 +43,7 @@ impl SheetApp {
+             toast: None,
+             notice: None,
+             services,
++            host: Default::default(),
+             printing: Default::default(),
+             print_feedback_seen: None,
+             synthetic: Default::default(),
+@@ -146,23 +149,30 @@ impl SheetApp {
+         #[cfg(not(target_arch = "wasm32"))]
+         updates_ui::tick(self, ctx);
+         // Files read asynchronously (web file picker, dropped files).
++        self.drop_unanswered_command();
++        self.take_back_failed_saves();
+         self.poll_async_opens();
+         self.autosave(ctx);
+         self.update_title(ctx);
+         self.request_hidden_paint(ctx);
+-        // One window always shows a workbook, unless each workbook has a native window of its own
+-        // (`doc_windows` decides what having none left means).
++        self.keep_one_workbook_open();
++        self.follow_active_window();
++    }
++
++    /// One window always shows a workbook, unless each workbook has a native window of its own
++    /// (`doc_windows` decides what having none left means).
++    fn keep_one_workbook_open(&mut self) {
+         if self.session.active().is_none() && !self.native_windows {
+             self.session.new_workbook();
++            self.name_for_host();
+         }
+-        self.follow_active_window();
+     }
+ 
+     /// Window title, next to the close/autosave state: `ViewportCommand::Title` is valid outside a
+     /// pass and a control-channel rename while hidden updates it on return.
+     fn update_title(&mut self, ctx: &egui::Context) {
+-        // Native windows get theirs from `doc_windows`.
+-        if self.native_windows {
++        // Native windows get theirs from `doc_windows`, and the browser build's window belongs to the page.
++        if self.native_windows || cfg!(target_arch = "wasm32") {
+             return;
+         }
+         let Some(d) = self.session.active() else { return };
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 779d619128308fd3964a9463edf491363fc86062..0de85f914744e8a90c4bc336e42597c9dfeb2c22 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -49,6 +49,9 @@ impl SheetApp {
+         if let Some(r) = self.run_ui_command(id, &params) {
+             return r;
+         }
++        if let Some(r) = self.run_host_command(id, &params) {
++            return r;
++        }
+         // The macro editor's unsaved draft is part of its workbook: closing the workbook asks
+         // about it first, and goes on once the editor has closed. A close asked while it is
+         // asking waits for the answer, or is refused when it asks for a different close.
+@@ -120,7 +123,7 @@ impl SheetApp {
+     pub fn run_or_alert(&mut self, id: &str, params: Json) {
+         // A menu/shortcut opens the settings first; the Print page's button submits explicitly.
+         if id == "file.print" {
+-            if self.services.print_native.is_some() {
++            if self.services.print_native.is_some() || self.hosted() {
+                 self.open_backstage(backstage::Page::Print);
+                 return;
+             }
+@@ -458,6 +461,7 @@ impl SheetApp {
+                     self.open_path(&path);
+                 }
+             }
++            "saveAs" if self.hosted() => self.run_or_alert("file.saveAs", json!({})),
+             "saveAs" => {
+                 let suggested = self.session.active().map(|d| d.display_title()).unwrap_or_else(|| "Book1".into());
+                 if let Some(pick) = &self.services.pick_save {
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 83e4020961f06a203a2f0fabad6ae8f1bf66989c..0d8a83703c24a02ecaefcb798e68f00c98c80a87 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -80,34 +80,37 @@ impl SheetApp {
+ 
+     /// Opens files that arrived asynchronously (web file picker, dropped files).
+     pub(super) fn poll_async_opens(&mut self) {
+-        let arrived: Vec<(String, Vec<u8>)> = self
+-            .services
+-            .inbox
+-            .as_ref()
+-            .map(|i| std::mem::take(&mut *i.lock().unwrap_or_else(std::sync::PoisonError::into_inner)))
+-            .unwrap_or_default();
+-        for (name, bytes) in arrived {
+-            let b64 = gridcraft_engine::io::base64_encode(&bytes);
+-            match self.run("file.open", json!({"name": &name, "base64": &b64})) {
+-                // A file picked from File › Open (web) arrives here: show it, not the Backstage.
+-                Ok(r) => {
+-                    self.backstage = None;
+-                    self.show_open_warnings(&r);
+-                }
+-                Err(e) if e.contains(gridcraft_engine::io::PASSWORD_REQUIRED) => {
+-                    self.backstage = None;
+-                    self.open_dialog("openPassword", json!({"name": name, "base64": b64}));
+-                }
+-                Err(e) if e.contains(gridcraft_engine::io::MODIFY_PASSWORD_REQUIRED) => {
+-                    self.backstage = None;
+-                    self.open_dialog("openPassword", json!({"name": name, "base64": b64, "modify": true}));
+-                }
+-                Err(e) => self.message = Some(("GridCraft".into(), clean_error(&e))),
++        for (inbox, from_host) in [(&self.services.host_inbox, true), (&self.services.inbox, false)]
++            .map(|(inbox, from_host)| (inbox.as_ref().map(|i| std::mem::take(&mut *i.lock().unwrap_or_else(std::sync::PoisonError::into_inner))), from_host))
++        {
++            for (name, bytes) in inbox.unwrap_or_default() {
++                self.open_arrived(json!({"name": name, "base64": gridcraft_engine::io::base64_encode(&bytes), "hostFile": from_host}));
+             }
+-            self.after_engine();
+         }
+     }
+ 
++    /// Opens one file that arrived as bytes: `file.open`'s `{name, base64, hostFile}`.
++    pub(super) fn open_arrived(&mut self, mut file: Json) {
++        match self.run("file.open", file.clone()) {
++            // A file picked from File › Open (web) arrives here: show it, not the Backstage.
++            Ok(r) => {
++                self.backstage = None;
++                self.show_open_warnings(&r);
++            }
++            Err(e) if e.contains(gridcraft_engine::io::PASSWORD_REQUIRED) => {
++                self.backstage = None;
++                self.open_dialog("openPassword", file);
++            }
++            Err(e) if e.contains(gridcraft_engine::io::MODIFY_PASSWORD_REQUIRED) => {
++                self.backstage = None;
++                file["modify"] = json!(true);
++                self.open_dialog("openPassword", file);
++            }
++            Err(e) => self.message = Some(("Sheetvisor".into(), clean_error(&e))),
++        }
++        self.after_engine();
++    }
++
+     /// AutoSave: save workbooks that have a file shortly after they change. This decision lives in
+     /// `logic` so a hidden or logic-only frame still saves; the monotonic timestamp check keeps a
+     /// forced hidden UI pass from saving the same change twice.
+diff --git a/crates/ui-egui/src/app/hosted.rs b/crates/ui-egui/src/app/hosted.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1d61b171522a75b1eeee0c66f95564005dc8de9
+--- /dev/null
++++ b/crates/ui-egui/src/app/hosted.rs
+@@ -0,0 +1,365 @@
++//! Host mode: a page keeps the files and this app hands it bytes (`Services::host_save`).
++//!
++//! The page tells workbooks apart by file NAME within a window, so two workbooks with one name and different contents
++//! would write over each other. Two rules keep that from happening:
++//!
++//! - **One workbook per window.** File › New, a sample, a dropped file and File › Open replace the workbook (after Save
++//!   Changes? when it has unsaved changes) instead of opening a second one beside it.
++//! - **A name belongs to one workbook.** A workbook the page did not hand over starts under a name this window has not
++//!   used, and its first Save asks for a file (`save_as`). So does everything that must not be written back: an import
++//!   (.xls, .xlsb, .ods, .slk), a decrypted copy and a read-only open (`DocState::host_file`).
++
++use std::collections::HashSet;
++
++use gridcraft_engine::cmd::file;
++use gridcraft_engine::io::FileKind;
++
++use super::{Json, Notice, NoticeKind, SheetApp, clean_error, json};
++
++/// Host mode's own state, kept for the life of the window.
++#[derive(Debug, Default)]
++pub struct HostState {
++    /// Every file name the page has handed over or been handed, in lower case.
++    names: HashSet<String>,
++    /// The command (`file.new`, `file.open`) that waits for the answer to Save Changes?.
++    waiting: Option<(String, Json)>,
++    /// `waiting` goes through [`SheetApp::run_command`] again, this time to run.
++    replacing: bool,
++    /// The last save: the workbook, and the file and title it had before.
++    last_save: Option<(u64, Option<String>, String)>,
++}
++
++/// The file name of a workbook titled `title`: as it is when it ends in an extension Save writes, else an .xlsx.
++fn file_name(title: &str) -> String {
++    match FileKind::from_path(title) {
++        Some(FileKind::Xlsx | FileKind::Csv | FileKind::Tsv | FileKind::Json) => title.to_string(),
++        Some(_) => std::path::Path::new(title).with_extension("xlsx").to_string_lossy().into_owned(),
++        None => format!("{title}.xlsx"),
++    }
++}
++
++/// `title` when `taken` has no such file yet, else the first free `Book2`, `Book3`… or `name (2).xlsx`, `name (3).xlsx`….
++fn free_title(title: &str, taken: &HashSet<String>) -> String {
++    let is_taken = |t: &str| taken.contains(&file_name(t).to_lowercase());
++    if !is_taken(title) {
++        return title.to_string();
++    }
++    let (stem, ext) = title
++        .rsplit_once('.')
++        .filter(|_| FileKind::from_path(title).is_some())
++        .map_or((title, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
++    let book = stem.trim_end_matches(|c: char| c.is_ascii_digit());
++    let numbered = ext.is_empty() && book.len() < stem.len();
++    (2u32..)
++        .map(|n| if numbered { format!("{book}{n}") } else { format!("{stem} ({n}){ext}") })
++        .find(|t| !is_taken(t))
++        .unwrap_or_else(|| title.to_string())
++}
++
++impl SheetApp {
++    /// Whether a page keeps the files (see the module documentation).
++    pub fn hosted(&self) -> bool {
++        self.services.host_save.is_some()
++    }
++
++    /// Runs the file commands host mode has its own way for; `None` leaves the command to the engine.
++    pub(super) fn run_host_command(&mut self, id: &str, p: &Json) -> Option<Result<Json, String>> {
++        if !self.hosted() || self.host.replacing || p.get("path").is_some() {
++            return None;
++        }
++        match id {
++            "file.new" => Some(self.replace_workbook(id, p)),
++            "file.open" if p.get("base64").is_some() => Some(self.replace_workbook(id, p)),
++            "file.save" => Some(self.save_to_host(false)),
++            "file.saveAs" => Some(self.save_to_host(true)),
++            _ => None,
++        }
++    }
++
++    /// Runs `id` (`file.new` or `file.open`) and closes the workbook that was open, asking about its unsaved changes first.
++    fn replace_workbook(&mut self, id: &str, p: &Json) -> Result<Json, String> {
++        if self.window_with_dialog("macroEditor").is_some() {
++            return Err(
++                "Close the macro step editor first: it keeps its window until it closes itself, so its steps and debug run are not lost.".into()
++            );
++        }
++        if let Some(title) = self.session.documents().iter().find(|d| d.is_dirty()).map(|d| d.display_title()) {
++            self.backstage = None;
++            self.open_dialog("saveChanges", json!({"title": title}));
++            self.host.waiting = Some((id.to_string(), p.clone()));
++            return Ok(json!({"waiting": true}));
++        }
++        let before: Vec<u64> = self.session.documents().iter().map(|d| d.uid).collect();
++        self.host.replacing = true;
++        let result = self.run_command(id, p.clone());
++        self.host.replacing = false;
++        if result.is_ok() {
++            for uid in before {
++                if let Some(i) = self.session.document_index(uid) {
++                    self.session.close_document(i);
++                }
++            }
++            self.after_engine();
++            self.name_for_host();
++        }
++        result
++    }
++
++    /// The Save Changes? question was settled by saving or by dropping the changes: what waited for it runs now.
++    pub(super) fn run_waiting_command(&mut self) {
++        let Some((id, p)) = self.host.waiting.take() else { return };
++        if id == "file.open" { self.open_arrived(p) } else { self.run_or_alert(&id, p) }
++    }
++
++    /// Forgets the waiting command once its question is gone without an answer (Cancel, Esc, the close button).
++    pub(super) fn drop_unanswered_command(&mut self) {
++        if self.host.waiting.is_some() && self.window_with_dialog("saveChanges").is_none() {
++            self.host.waiting = None;
++        }
++    }
++
++    /// Records the active workbook's file name, or gives a workbook the page does not know a name of its own.
++    pub(super) fn name_for_host(&mut self) {
++        if !self.hosted() {
++            return;
++        }
++        let Some(d) = self.session.active_mut() else { return };
++        match &d.host_file {
++            Some(name) => {
++                self.host.names.insert(name.to_lowercase());
++            }
++            // An import is a new file already by its first save asking for one; the engine's mark would end up in its name.
++            None => d.title = free_title(&d.title.replace(" (imported).xlsx", ".xlsx"), &self.host.names),
++        }
++    }
++
++    /// Hands the active workbook to the page. `save_as` asks for a new file there, as does the first save of a workbook
++    /// that has none; a CSV or TSV becomes a workbook (.xlsx) that way.
++    pub(crate) fn save_to_host(&mut self, save_as: bool) -> Result<Json, String> {
++        let Some(d) = self.session.active() else { return Err("No workbook is open.".into()) };
++        let is_text = |name: &str| matches!(FileKind::from_path(name), Some(FileKind::Csv | FileKind::Tsv));
++        let own = d.host_file.clone();
++        let mut name = own.clone().unwrap_or_else(|| file_name(&d.title));
++        if save_as && is_text(&name) {
++            name = std::path::Path::new(&name).with_extension("xlsx").to_string_lossy().into_owned();
++        }
++        let save_as = save_as || own.as_deref() != Some(name.as_str());
++        let drops = is_text(&name) && file::text_save_drops(&d.wb);
++        self.host.last_save = Some((d.uid, own, d.title.clone()));
++        let Some(host_save) = &self.services.host_save else { return Err("No page keeps this workbook.".into()) };
++        file::save_to_host(&mut self.session, &name, |bytes| host_save(&name, bytes, save_as)).map_err(|e| clean_error(&e.to_string()))?;
++        self.host.names.insert(name.to_lowercase());
++        self.after_engine();
++        if drops {
++            let lang = self.ui.language;
++            let text = lang.tr("Only this sheet's values were saved: a CSV or text file can't keep formulas, formatting, objects or other sheets.");
++            let label = lang.tr("Save as Excel Workbook…");
++            self.notice = Some(Notice { text: text.into(), kind: NoticeKind::Warning, action: Some((label.into(), "saveAs".into())) });
++        }
++        Ok(json!({"name": name, "saveAs": save_as}))
++    }
++
++    /// Takes back saves the page reports as never having reached a file: the workbook has unsaved changes again, and one that
++    /// was getting its first file, or another one, goes back to the file it had.
++    pub(super) fn take_back_failed_saves(&mut self) {
++        let Some(queue) = &self.services.host_unsaved else { return };
++        let names = std::mem::take(&mut *queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
++        for name in names {
++            let Some(d) = self.session.active_mut().filter(|d| d.host_file.as_deref() == Some(name.as_str())) else { continue };
++            // Unsaved means that `saved` is another workbook than `wb`.
++            d.saved = Default::default();
++            if let Some((_, file, title)) = self.host.last_save.take().filter(|(uid, ..)| *uid == d.uid) {
++                (d.host_file, d.title) = (file, title);
++            }
++        }
++    }
++
++    /// Share › Save a Copy: the workbook as an .xlsx of its own, leaving the workbook's file and unsaved state alone.
++    pub(crate) fn hand_over_copy(&mut self) -> Result<(), String> {
++        self.settle_drafts()?;
++        self.store_view_state();
++        let Some(d) = self.session.active() else { return Err("No workbook is open.".into()) };
++        let title = d.display_title();
++        let stem = std::path::Path::new(&title).file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Book").to_string();
++        let name = format!("{stem} {}.xlsx", self.ui.language.tr("(copy)"));
++        let bytes = gridcraft_engine::io::save_bytes(&d.wb, &name).map_err(|e| e.to_string())?;
++        if let Some(deliver) = &self.services.download {
++            deliver(&name, &bytes);
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #![allow(clippy::unwrap_used)]
++    use std::sync::{Arc, Mutex};
++
++    use super::*;
++    use crate::{Inbox, SaveAnswer, Services};
++
++    type Saves = Arc<Mutex<Vec<(String, Vec<u8>, bool)>>>;
++
++    fn hosted_app() -> (SheetApp, Saves, Inbox) {
++        let saves = Saves::default();
++        let (log, inbox) = (saves.clone(), Inbox::default());
++        let services = Services {
++            host_save: Some(Box::new(move |name, bytes, save_as| {
++                log.lock().unwrap().push((name.to_owned(), bytes.to_vec(), save_as));
++                Ok(())
++            })),
++            host_inbox: Some(inbox.clone()),
++            inbox: Some(Inbox::default()),
++            ..Default::default()
++        };
++        let mut session = gridcraft_engine::Session::new();
++        session.new_workbook();
++        (SheetApp::new(session, services), saves, inbox)
++    }
++
++    fn from_host(app: &mut SheetApp, inbox: &Inbox, name: &str, bytes: &[u8]) {
++        inbox.lock().unwrap().push((name.into(), bytes.to_vec()));
++        app.poll_async_opens();
++    }
++
++    fn edit(app: &mut SheetApp, input: &str) {
++        app.run("cell.set", json!({"cell": "C3", "input": input})).unwrap();
++        assert!(app.session.active().unwrap().is_dirty());
++    }
++
++    fn last_save(saves: &Saves) -> (String, bool) {
++        saves.lock().unwrap().last().map(|(name, _, save_as)| (name.clone(), *save_as)).unwrap()
++    }
++
++    #[test]
++    fn a_new_workbook_asks_for_a_file_once_and_then_saves_in_place() {
++        let (mut app, saves, _) = hosted_app();
++        for (input, save_as) in [("1", true), ("2", false)] {
++            edit(&mut app, input);
++            app.run("file.save", json!({})).unwrap();
++            assert_eq!(last_save(&saves), ("Book1.xlsx".to_string(), save_as));
++            assert!(!app.session.active().unwrap().is_dirty());
++        }
++    }
++
++    #[test]
++    fn a_file_from_the_page_is_saved_in_its_own_format_under_its_own_name() {
++        let (mut app, saves, inbox) = hosted_app();
++        from_host(&mut app, &inbox, "list.csv", b"a,b\r\n1,2\r\n");
++        assert_eq!(app.session.documents().len(), 1);
++        edit(&mut app, "x");
++        app.run("file.save", json!({})).unwrap();
++        assert_eq!(last_save(&saves), ("list.csv".to_string(), false));
++        let bytes = saves.lock().unwrap().pop().unwrap().1;
++        assert!(String::from_utf8(bytes).unwrap().starts_with("a,b"));
++        // Save As turns the text file into a workbook, which then has a file of its own.
++        for (command, save_as) in [("file.saveAs", true), ("file.save", false)] {
++            app.run(command, json!({})).unwrap();
++            assert_eq!(last_save(&saves), ("list.xlsx".to_string(), save_as));
++        }
++    }
++
++    #[test]
++    fn new_replaces_the_workbook_and_never_reuses_a_name() {
++        let (mut app, saves, inbox) = hosted_app();
++        let blank = gridcraft_engine::io::save_bytes(&app.session.active().unwrap().wb, "x.xlsx").unwrap();
++        from_host(&mut app, &inbox, "Book1.xlsx", &blank);
++        edit(&mut app, "kept");
++        // Unsaved changes: New waits for the answer, and Cancel keeps the workbook.
++        app.run("file.new", json!({})).unwrap();
++        assert_eq!(app.dialog.as_ref().map(|d| d.name()), Some("saveChanges"));
++        app.dialog = None;
++        app.drop_unanswered_command();
++        assert_eq!(app.session.active().unwrap().display_title(), "Book1.xlsx");
++        app.run("file.new", json!({})).unwrap();
++        app.answer_save_changes(SaveAnswer::Save, false, &egui::Context::default());
++        assert_eq!(last_save(&saves), ("Book1.xlsx".into(), false));
++        assert_eq!(app.session.documents().len(), 1);
++        // The page still knows Book1.xlsx as the old file: the new workbook must not go by that name.
++        assert_eq!(app.session.active().unwrap().display_title(), "Book2");
++        edit(&mut app, "new");
++        app.run("file.save", json!({})).unwrap();
++        assert_eq!(last_save(&saves), ("Book2.xlsx".into(), true));
++    }
++
++    #[test]
++    fn dont_save_drops_the_changes_and_closing_leaves_a_blank_workbook_with_a_free_name() {
++        let (mut app, saves, inbox) = hosted_app();
++        let blank = gridcraft_engine::io::save_bytes(&app.session.active().unwrap().wb, "x.xlsx").unwrap();
++        from_host(&mut app, &inbox, "Book1.xlsx", &blank);
++        edit(&mut app, "dropped");
++        app.run("file.new", json!({"sample": "sales"})).unwrap();
++        app.answer_save_changes(SaveAnswer::DontSave, false, &egui::Context::default());
++        assert_eq!(app.session.documents().len(), 1);
++        assert!(app.session.active().unwrap().host_file.is_none() && saves.lock().unwrap().is_empty());
++        app.run("file.close", json!({})).unwrap();
++        app.keep_one_workbook_open();
++        assert_eq!(app.session.active().unwrap().display_title(), "Book2");
++    }
++
++    #[test]
++    fn a_dropped_file_never_takes_over_the_file_it_shares_a_name_with() {
++        let (mut app, saves, inbox) = hosted_app();
++        from_host(&mut app, &inbox, "list.csv", b"a\r\n");
++        app.services.inbox.as_ref().unwrap().lock().unwrap().push(("list.csv".into(), b"other\r\n".to_vec()));
++        app.poll_async_opens();
++        assert_eq!(app.session.documents().len(), 1);
++        app.run("file.save", json!({})).unwrap();
++        assert_eq!(last_save(&saves), ("list (2).csv".into(), true));
++    }
++
++    #[test]
++    fn imports_and_mislabelled_files_are_saved_as_new_files() {
++        let (mut app, saves, inbox) = hosted_app();
++        let xlsx = gridcraft_engine::io::save_bytes(&app.session.active().unwrap().wb, "x.xlsx").unwrap();
++        for (name, bytes, first_save) in
++            [("t.slk", &b"ID;PX\r\nC;Y1;X1;K1\r\nE\r\n"[..], "t.xlsx"), ("wrong.csv", &xlsx[..], "wrong.csv")]
++        {
++            from_host(&mut app, &inbox, name, bytes);
++            app.run("file.save", json!({})).unwrap();
++            assert_eq!(last_save(&saves), (first_save.into(), true), "{name}");
++        }
++    }
++
++    #[test]
++    fn a_page_that_refuses_the_bytes_leaves_the_workbook_unsaved() {
++        let (mut app, _, _) = hosted_app();
++        app.services.host_save = Some(Box::new(|_, _, _| Err("gone".into())));
++        edit(&mut app, "1");
++        assert!(app.run("file.save", json!({})).is_err());
++        assert!(app.session.active().is_some_and(|d| d.is_dirty() && d.host_file.is_none()));
++    }
++
++    #[test]
++    fn a_save_that_never_reached_a_file_is_taken_back() {
++        let (mut app, saves, inbox) = hosted_app();
++        let queue = crate::Unsaved::default();
++        app.services.host_unsaved = Some(queue.clone());
++        // The first save's dialog was cancelled: the workbook is unsaved, and asks for a file again.
++        for _ in 0..2 {
++            edit(&mut app, "1");
++            app.run("file.save", json!({})).unwrap();
++            assert_eq!(last_save(&saves), ("Book1.xlsx".into(), true));
++            queue.lock().unwrap().push("Book1.xlsx".into());
++            app.take_back_failed_saves();
++            assert!(app.session.active().is_some_and(|d| d.is_dirty() && d.host_file.is_none()));
++        }
++        app.run("file.new", json!({})).unwrap();
++        app.answer_save_changes(SaveAnswer::DontSave, false, &egui::Context::default());
++        // A cancelled Save As of a CSV: Save still writes the CSV.
++        from_host(&mut app, &inbox, "list.csv", b"a\r\n");
++        app.run("file.saveAs", json!({})).unwrap();
++        queue.lock().unwrap().push("list.xlsx".into());
++        app.take_back_failed_saves();
++        app.run("file.save", json!({})).unwrap();
++        assert_eq!(last_save(&saves), ("list.csv".into(), false));
++    }
++
++    #[test]
++    fn free_titles() {
++        let taken: HashSet<String> = ["book1.xlsx", "a.xlsx", "a (2).xlsx", "b.csv"].map(str::to_string).into();
++        for (title, free) in [("Book1", "Book2"), ("Book3", "Book3"), ("A.xlsx", "A (3).xlsx"), ("b.csv", "b (2).csv"), ("b", "b")] {
++            assert_eq!(free_title(title, &taken), free);
++        }
++    }
++}
+diff --git a/crates/ui-egui/src/app/print.rs b/crates/ui-egui/src/app/print.rs
+index 0cf6785055d2c09e827942356c225cbc13f9f88b..695744dd1ab89e22a84863377d9adcced1214b31 100644
+--- a/crates/ui-egui/src/app/print.rs
++++ b/crates/ui-egui/src/app/print.rs
+@@ -51,6 +51,11 @@ impl SheetApp {
+             return Err("Select an available printer in File > Print before submitting.".into());
+         }
+         let pdf = self.run("file.print", params)?;
++        // A page can't print a PDF for the app (its frames are closed to blobs): the user gets the PDF to print.
++        if self.hosted() {
++            self.deliver_pdf(&pdf);
++            return Ok(json!({"printing": false, "pdf": true}));
++        }
+         let encoded = pdf.get("base64").and_then(Json::as_str).ok_or("The print command did not produce a PDF.")?;
+         let bytes = gridcraft_engine::io::base64_decode(encoded).ok_or("Couldn't decode the generated PDF.")?;
+         let len = bytes.len();
+diff --git a/crates/ui-egui/src/app/quit.rs b/crates/ui-egui/src/app/quit.rs
+index d9a64f006af73b77e650ee03cd3d38f2869cd94c..69b861dedb7fbc6c8806b6e772c0415152f9d2ea 100644
+--- a/crates/ui-egui/src/app/quit.rs
++++ b/crates/ui-egui/src/app/quit.rs
+@@ -73,6 +73,7 @@ impl SheetApp {
+                 if quitting {
+                     self.continue_quit(ctx);
+                 }
++                self.run_waiting_command();
+             }
+             SaveAnswer::Save => {
+                 // File operations include the cell still being edited, as File › Save does.
+@@ -85,6 +86,7 @@ impl SheetApp {
+                     if quitting {
+                         self.continue_quit(ctx);
+                     }
++                    self.run_waiting_command();
+                 }
+             }
+         }
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index a49e338e737783f233f54f66a2936a2e3309bf9a..2141d5f980d1e524e3d5d0e46f7020c3de9e7ff1 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -278,7 +278,8 @@ fn save(app: &mut SheetApp, out: &mut Outcome) {
+     if !app.commit_edit(0, 0, false, false) {
+         return;
+     }
+-    if app.session.active().is_some_and(|d| d.path.is_some()) {
++    // In host mode the page asks where to put a new workbook.
++    if app.hosted() || app.session.active().is_some_and(|d| d.path.is_some()) {
+         app.run_or_alert("file.save", json!({}));
+         out.close = true;
+     } else {
+@@ -576,6 +577,10 @@ fn home(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcome)
+     let lang = app.ui.language;
+     section(ui, lang, "New");
+     new_tiles(app, ui, out);
++    // A page keeps its own list of files; none has a path here.
++    if app.hosted() {
++        return;
++    }
+     ui.add_space(22.0);
+     section(ui, lang, "Recent");
+     recent_list(app, ui, bs, out, 8);
+@@ -601,6 +606,9 @@ fn open_page(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outc
+             out.close = true;
+         }
+     }
++    if app.hosted() {
++        return;
++    }
+     ui.add_space(22.0);
+     section(ui, lang, "Recent");
+     recent_list(app, ui, bs, out, usize::MAX);
+@@ -630,6 +638,8 @@ fn info(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage) {
+     };
+     let title = d.display_title();
+     let path = d.path.clone();
++    // In host mode the page knows the folder and the app only the name, which is the title above.
++    let hosted_file = d.host_file.is_some();
+     let sheets = d.wb.sheets.len();
+     let protected = d.wb.protected_structure;
+     let current: Vec<String> = {
+@@ -643,6 +653,7 @@ fn info(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage) {
+             ui.label(RichText::new(&title).font(theme::ui_bold(16.0)).color(t.text));
+             match &path {
+                 Some(p) => dim(ui, p),
++                None if hosted_file => {}
+                 None => dim(ui, lang.tr("Not saved yet")),
+             }
+         });
+@@ -667,9 +678,11 @@ fn info(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage) {
+     ui.add_space(22.0);
+     section(ui, lang, "Properties");
+     egui::Grid::new("backstage_props").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
+-        ui.label(RichText::new(lang.tr("Location")).color(t.text_dim));
+-        ui.label(path.as_deref().unwrap_or(lang.tr("Not saved yet")));
+-        ui.end_row();
++        if !hosted_file {
++            ui.label(RichText::new(lang.tr("Location")).color(t.text_dim));
++            ui.label(path.as_deref().unwrap_or(lang.tr("Not saved yet")));
++            ui.end_row();
++        }
+         ui.label(RichText::new(lang.tr("Sheets")).color(t.text_dim));
+         ui.label(sheets.to_string());
+         ui.end_row();
+@@ -716,7 +729,7 @@ fn save_as(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &mut Outcom
+     });
+     ui.add_space(14.0);
+     // Desktop: the system Save dialog. Web: the file downloads.
+-    let web = app.services.pick_save.is_none() && app.services.download.is_some();
++    let web = app.services.pick_save.is_none() && app.services.download.is_some() && !app.hosted();
+     let label = if web { format!("{} (.{fmt})", lang.tr("Download")) } else { lang.tr("Browse…").to_string() };
+     if square_button(ui, Icon::OpenFolder, &label).clicked() && app.commit_edit(0, 0, false, false) {
+         if fmt == "xlsx" {
+diff --git a/crates/ui-egui/src/backstage/print.rs b/crates/ui-egui/src/backstage/print.rs
+index a15c037064491d2124727ad3d52d2eb4d25e1549..baecc45e13069855534b5adf5936b30bd96c33a5 100644
+--- a/crates/ui-egui/src/backstage/print.rs
++++ b/crates/ui-egui/src/backstage/print.rs
+@@ -36,7 +36,9 @@ pub(super) fn print(app: &mut SheetApp, ui: &mut Ui, bs: &mut Backstage, out: &m
+                 crate::printing::show(&mut app.printing, ui, discover, |label| lang.tr(label).to_owned());
+             }
+             let can_print = app.services.print_native.is_none() || app.printing.ready();
+-            if ui.add_enabled_ui(can_print, |ui| square_button(ui, Icon::Print, lang.tr("Print"))).inner.clicked()
++            // In host mode this makes a PDF (`SheetApp::submit_print`), so it is not called Print.
++            let label = lang.tr(if app.hosted() { "Create PDF" } else { "Print" });
++            if ui.add_enabled_ui(can_print, |ui| square_button(ui, Icon::Print, label)).inner.clicked()
+                 && app.commit_edit(0, 0, false, false)
+             {
+                 app.print_now(params.clone());
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 3d960dd2e03afb75ffa4babb0c08260e3e393963..d850ea30c3b3b9b2942a5c2e7f29982a2600a57a 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -89,7 +89,7 @@ mod services;
+ mod state;
+ 
+ pub use clock::{monotonic_ms, now_ms};
+-pub use services::{Chrome, Inbox, Services};
++pub use services::{Chrome, Inbox, Services, Unsaved};
+ pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
+ pub mod desktop_theme;
+ 
+@@ -262,6 +262,8 @@ pub struct SheetApp {
+     /// Dismissible info bar under the ribbon (open-time notices).
+     pub notice: Option<Notice>,
+     pub services: Services,
++    /// Host mode's file names and waiting command (`app::hosted`).
++    host: app::HostState,
+     pub printing: printing::State,
+     print_feedback_seen: Option<printing::Feedback>,
+     /// Synthetic input from agents, one batch per step (drags need several steps).
+diff --git a/crates/ui-egui/src/ribbon/title_bar.rs b/crates/ui-egui/src/ribbon/title_bar.rs
+index e6de96f20c3ef4b8e72e3bf3f4f24152106afe7a..94cb6eb3ade79a74a681d46e1a194ea1dade79eb 100644
+--- a/crates/ui-egui/src/ribbon/title_bar.rs
++++ b/crates/ui-egui/src/ribbon/title_bar.rs
+@@ -47,18 +47,10 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
+         }
+         ui.horizontal_centered(|ui| {
+             ui.add_space(TITLE_LEFT_PAD);
+-            // AutoSave toggle (saves after each change when the workbook has a file).
+-            ui.label(egui::RichText::new(app.ui.language.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.text_dim));
+-            let on = app.ui.autosave;
+-            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
+-            ui.painter().rect_filled(r, 8.0, if on { t.accent } else { Color32::TRANSPARENT });
+-            ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
+-            let knob = if on { pos2(r.right() - 8.0, r.center().y) } else { pos2(r.left() + 8.0, r.center().y) };
+-            ui.painter().circle_filled(knob, 5.0, if on { t.on_accent } else { t.text_dim });
+-            if resp.on_hover_text(app.ui.language.tr("AutoSave: save after every change (workbooks saved to a file)")).clicked() {
+-                app.toggle_autosave();
++            // The browser build has no path to save to, so nothing would be saved automatically.
++            if !cfg!(target_arch = "wasm32") {
++                autosave_switch(app, ui, &t);
+             }
+-            ui.add_space(6.0);
+             let __k = icon_button(ui, Icon::Home, t.text_dim, "Home", vec2(26.0, ch));
+             control_keytip(app, ui, &__k, "start");
+             if __k.clicked() {
+@@ -168,6 +160,33 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
+     });
+ }
+ 
++/// Share › Save a Copy and the exports beside it. In host mode the page asks where the copy goes; elsewhere the dialog
++/// asks for a path.
++fn save_a_copy(app: &mut SheetApp, fmt: &str) {
++    if !app.hosted() {
++        app.open_dialog("saveCopy", json!({"format": fmt}));
++    } else if fmt != "xlsx" {
++        crate::backstage::export_as(app, fmt);
++    } else if let Err(e) = app.hand_over_copy() {
++        app.alert(e);
++    }
++}
++
++/// The AutoSave switch (saves after each change when the workbook has a file).
++fn autosave_switch(app: &mut SheetApp, ui: &mut Ui, t: &Tokens) {
++    ui.label(egui::RichText::new(app.ui.language.tr("AutoSave")).font(theme::ui_font(12.5)).color(t.text_dim));
++    let on = app.ui.autosave;
++    let (r, resp) = ui.allocate_exact_size(vec2(30.0, 16.0), Sense::click());
++    ui.painter().rect_filled(r, 8.0, if on { t.accent } else { Color32::TRANSPARENT });
++    ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, if on { t.accent } else { t.text_dim }), StrokeKind::Inside);
++    let knob = if on { pos2(r.right() - 8.0, r.center().y) } else { pos2(r.left() + 8.0, r.center().y) };
++    ui.painter().circle_filled(knob, 5.0, if on { t.on_accent } else { t.text_dim });
++    if resp.on_hover_text(app.ui.language.tr("AutoSave: save after every change (workbooks saved to a file)")).clicked() {
++        app.toggle_autosave();
++    }
++    ui.add_space(6.0);
++}
++
+ /// Lay out the title truncated to fit `max_w` together with the unsaved marker (when `dirty`).
+ fn title_galleys(
+     painter: &egui::Painter,
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index 20b8da851e530b833f3975f5dc7a67e435f19aec..38a962bf9c4cf8df8030c9e89800c8433e6279f9 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -5,6 +5,8 @@ type OpenUrl = Box<dyn Fn(&str)>;
+ type CopyHtml = Box<dyn FnMut(&str, &str) -> Result<(), String>>;
+ type Download = Box<dyn Fn(&str, &[u8])>;
+ type PrintPdf = Box<dyn Fn(&[u8])>;
++/// (name, bytes, whether the page has to ask for a new file) → an error when the page can't take them.
++type HostSave = Box<dyn Fn(&str, &[u8], bool) -> Result<(), String>>;
+ 
+ /// Host services the platform shell provides (file pickers, opening URLs).
+ #[derive(Default)]
+@@ -35,6 +37,13 @@ pub struct Services {
+     /// Read the picture on the system clipboard for the ribbon and menu Paste commands when it
+     /// holds no text (Cmd/Ctrl+V gets it from egui's `Event::PasteImage`).
+     pub paste_image: Option<Box<dyn FnMut() -> Option<image::RgbaImage>>>,
++    /// Host mode (`app::hosted`): hand the workbook itself to the page that keeps the files. `download` then carries only
++    /// copies (PDF, CSV, HTML, Save a Copy).
++    pub host_save: Option<HostSave>,
++    /// Host mode: files the page handed over. Unlike the ones in `inbox`, Save writes back to them.
++    pub host_inbox: Option<Inbox>,
++    /// Host mode: names of saves that never reached a file, because the user cancelled the page's dialog or writing failed.
++    pub host_unsaved: Option<Unsaved>,
+     /// Web: deliver a file to the user (name, bytes).
+     pub download: Option<Download>,
+     /// Web: start an asynchronous file pick; the bytes arrive later in `inbox`.
+@@ -49,6 +58,9 @@ pub struct Services {
+ /// Shared queue of files read asynchronously (browser file picker, drag and drop).
+ pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+ 
++/// Shared queue of file names, see [`Services::host_unsaved`].
++pub type Unsaved = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
++
+ /// Which parts of the app's own window chrome are drawn. Everything is on by default; a host
+ /// that embeds the sheet in its own window (and owns files itself) can turn off the title bar
+ /// and the File tab, whose Backstage view then never opens. Not persisted: it describes the

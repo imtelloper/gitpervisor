@@ -1,0 +1,2084 @@
+Every way to paste takes what is on the system clipboard
+
+- The ribbon's Paste, its menu, the menus of cells and headers, Paste Special and the key tips pasted only what had been copied in this window.
+  The page has no clipboard it can read at once: `Services::read_clipboard` asks the browser (`gridcraft-web/clipboard.rs`), which answers later,
+  and `app/clipboard.rs` holds the paste until then. The input queue waits with it, so what is typed next goes in after it. A browser that
+  refuses, or does not answer in 8 s, is said so. While a cell is typed in the text goes to its caret; the sheet changed under the open cell. The app's own copy is known by its text, whatever line breaks the system clipboard gives it.
+- Text from another program can be pasted as values or formulas, turned, combined with an operation, or without its blanks
+  (`engine/cmd/edit/paste_text.rs`); it was "Nothing to paste." It keeps the formatting of the cells. Paste Formatting takes the look of an
+  HTML table: bold, italic, underlined and struck text, colours, alignment, and number formats, stated at the cell or by a class of Excel's.
+- Ctrl+V: eframe reports the text of a paste event and nothing else. The numbers in the HTML that comes with it, a table that is only HTML,
+  pictures, and blank formatted cells copied here are pasted too.
+- A paste that would run off the sheet is refused. Part of the text was lost.
+- Cut, then Paste: a note, link or merge made on the cut cells in between moves along; it was lost. The cells are found when sheets were put in
+  before theirs. After Undo or Redo, which can put other cells in their place, they are pasted as a copy.
+- Korean for the messages about pasting.
+- The font of embedded letters in a PDF has a neutral name.
+
+---
+diff --git a/apps/gridcraft-web/Cargo.toml b/apps/gridcraft-web/Cargo.toml
+index 87460524c626269d08870cfeee58d3ac05c78a93..b902315c476ab7a563b2f500971db4abfba606c1 100644
+--- a/apps/gridcraft-web/Cargo.toml
++++ b/apps/gridcraft-web/Cargo.toml
+@@ -28,4 +28,4 @@ rfd = { workspace = true }
+ wasm-bindgen = "0.2"
+ wasm-bindgen-futures = "0.4"
+ js-sys = "0.3"
+-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlCanvasElement", "HtmlAnchorElement", "HtmlIFrameElement", "Blob", "BlobPropertyBag", "Url", "Location", "CssStyleDeclaration", "Clipboard", "ClipboardItem", "Navigator", "MessageEvent", "UrlSearchParams", "AddEventListenerOptions", "Storage", "CustomEvent", "CustomEventInit", "KeyboardEvent", "KeyboardEventInit"] }
++web-sys = { version = "0.3", features = ["Window", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlCanvasElement", "HtmlAnchorElement", "HtmlIFrameElement", "Blob", "BlobPropertyBag", "Url", "Location", "CssStyleDeclaration", "Clipboard", "ClipboardEvent", "ClipboardItem", "DataTransfer", "File", "FileList", "Navigator", "MessageEvent", "UrlSearchParams", "AddEventListenerOptions", "Storage", "CustomEvent", "CustomEventInit", "KeyboardEvent", "KeyboardEventInit"] }
+diff --git a/apps/gridcraft-web/src/clipboard.rs b/apps/gridcraft-web/src/clipboard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab984717cba0a4fd401b659c920888caeee6e4d0
+--- /dev/null
++++ b/apps/gridcraft-web/src/clipboard.rs
+@@ -0,0 +1,181 @@
++//! The system clipboard, by way of the browser.
++//!
++//! Ctrl+C, X and V come as events of the browser's, and eframe reports the text of a paste event and nothing else. What it
++//! leaves out (the HTML flavour, pictures) is kept here for the app. The ribbon and the menus have no such event: they copy
++//! with `navigator.clipboard.write()` and paste with `read()`, which answers later.
++
++use std::cell::RefCell;
++
++use gridcraft_ui_egui::{BrowserPaste, BrowserPastes, ClipboardContent, ClipboardInbox};
++use js_sys::{Array, Object, Promise, Reflect};
++use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
++use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
++
++thread_local! {
++    /// The last copy on its way to the system clipboard: resolves to whether it got there. Forgotten when the window loses the
++    /// focus, since another program may have copied something by the time it is back.
++    static LAST_WRITE: RefCell<Option<Promise>> = const { RefCell::new(None) };
++}
++
++fn system_clipboard() -> Result<web_sys::Clipboard, String> {
++    let clipboard = web_sys::window().ok_or("no window")?.navigator().clipboard();
++    if clipboard.is_undefined() || clipboard.is_null() {
++        return Err("browser clipboard is unavailable (a secure context is required)".into());
++    }
++    Ok(clipboard)
++}
++
++fn has_method(object: &JsValue, name: &str) -> bool {
++    Reflect::get(object, &name.into()).is_ok_and(|f| f.is_function())
++}
++
++/// Start inside the copy gesture; deferring `write` can lose browser user activation.
++pub fn copy_html(html: &str, text: &str) -> Result<(), String> {
++    let js = |e: JsValue| format!("{e:?}");
++    let clipboard = system_clipboard()?;
++    if !has_method(&clipboard, "write") {
++        return Err("browser does not support rich clipboard writes".into());
++    }
++    let data = Object::new();
++    for (mime, value) in [("text/html", html), ("text/plain", text)] {
++        let opts = web_sys::BlobPropertyBag::new();
++        opts.set_type(mime);
++        let blob = web_sys::Blob::new_with_str_sequence_and_options(&Array::of1(&JsValue::from_str(value)), &opts).map_err(js)?;
++        Reflect::set(&data, &mime.into(), &blob).map_err(js)?;
++    }
++    let item = web_sys::ClipboardItem::new_with_record_from_str_to_blob_promise(&data).map_err(js)?;
++    let promise = clipboard.write(&Array::of1(&item));
++    let text = text.to_owned();
++    let written = future_to_promise(async move {
++        let Err(e) = JsFuture::from(promise).await else { return Ok(JsValue::TRUE) };
++        log::warn!("Rich clipboard write failed; trying plain text: {e:?}");
++        let Err(e) = JsFuture::from(clipboard.write_text(&text)).await else { return Ok(JsValue::TRUE) };
++        log::error!("Plain-text clipboard fallback also failed: {e:?}");
++        Ok(JsValue::FALSE)
++    });
++    LAST_WRITE.with_borrow_mut(|last| *last = Some(written));
++    Ok(())
++}
++
++/// Reads the clipboard into `inbox` and has the app look at it.
++pub fn read(inbox: ClipboardInbox, ctx: egui::Context) {
++    spawn_local(async move {
++        let content = read_all().await;
++        *inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(content);
++        ctx.request_repaint();
++    });
++}
++
++async fn read_all() -> Result<ClipboardContent, String> {
++    let js = |e: JsValue| format!("{e:?}");
++    // What the user copied here a moment ago comes first. If it never got to the clipboard, what is there is older.
++    if let Some(write) = LAST_WRITE.with_borrow(Clone::clone)
++        && JsFuture::from(write).await.is_ok_and(|written| written == JsValue::FALSE)
++    {
++        return Err("the last copy did not get to the system clipboard".into());
++    }
++    let clipboard = system_clipboard()?;
++    let items = match read_items(&clipboard).await {
++        Ok(items) => items,
++        Err(e) => {
++            log::warn!("clipboard.read() failed; trying the text alone: {e:?}");
++            let text = JsFuture::from(clipboard.read_text()).await.map_err(js)?;
++            return Ok(ClipboardContent { text: text.as_string().unwrap_or_default(), ..Default::default() });
++        }
++    };
++    let mut content = ClipboardContent::default();
++    let mut pictures = Vec::new();
++    for item in items.iter() {
++        let item: web_sys::ClipboardItem = item.unchecked_into();
++        for mime in item.types().iter().filter_map(|t| t.as_string()) {
++            match mime.as_str() {
++                "text/plain" if content.text.is_empty() => content.text = text_of(&item, &mime).await.map_err(js)?,
++                "text/html" if content.html.is_none() => content.html = Some(text_of(&item, &mime).await.map_err(js)?),
++                _ if mime.starts_with("image/") => pictures.push((item.clone(), mime)),
++                _ => {}
++            }
++        }
++    }
++    // (Spreadsheets put a picture of the cells beside them.)
++    if content.text.is_empty() {
++        for (item, mime) in pictures {
++            let blob = JsFuture::from(item.get_type(&mime)).await.map_err(js)?;
++            content.pictures.push((bytes_of(blob.unchecked_ref()).await.map_err(js)?, mime));
++        }
++    }
++    Ok(content)
++}
++
++/// The browser cleans up HTML it hands over unless asked not to, and the numbers and formats spreadsheets note in it are gone.
++/// It is only ever read as text here. A browser that doesn't know the option ignores it or refuses.
++async fn read_items(clipboard: &web_sys::Clipboard) -> Result<Array, JsValue> {
++    let read: js_sys::Function = Reflect::get(clipboard, &"read".into())?.dyn_into()?;
++    let options = Object::new();
++    Reflect::set(&options, &"unsanitized".into(), &Array::of1(&"text/html".into()))?;
++    let as_is = async { JsFuture::from(read.call1(clipboard, &options)?.dyn_into::<Promise>()?).await }.await;
++    let items = match as_is {
++        Ok(items) => items,
++        Err(_) => JsFuture::from(read.call0(clipboard)?.dyn_into::<Promise>()?).await?,
++    };
++    items.dyn_into()
++}
++
++async fn text_of(item: &web_sys::ClipboardItem, mime: &str) -> Result<String, JsValue> {
++    let blob: web_sys::Blob = JsFuture::from(item.get_type(mime)).await?.dyn_into()?;
++    Ok(JsFuture::from(blob.text()).await?.as_string().unwrap_or_default())
++}
++
++async fn bytes_of(blob: &web_sys::Blob) -> Result<Vec<u8>, JsValue> {
++    Ok(js_sys::Uint8Array::new(&JsFuture::from(blob.array_buffer()).await?).to_vec())
++}
++
++/// Notes what comes with the browser's paste events before eframe sees them (in the capture phase).
++pub fn watch_pastes(ctx: egui::Context) -> BrowserPastes {
++    let pastes = BrowserPastes::default();
++    let queue = pastes.clone();
++    let on_paste = Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |event: web_sys::ClipboardEvent| {
++        let Some(data) = event.clipboard_data() else { return };
++        // The same text as eframe's `Event::Paste`, which is told apart by it.
++        let text = data.get_data("text").unwrap_or_default().replace("\r\n", "\n");
++        let html = data.get_data("text/html").ok().filter(|html| !html.is_empty());
++        let files = data.files().filter(|_| text.is_empty());
++        let pictures: Vec<web_sys::File> =
++            files.map(|f| (0..f.length()).filter_map(|i| f.get(i)).collect()).unwrap_or_default();
++        let pictures: Vec<web_sys::File> = pictures.into_iter().filter(|f| f.type_().starts_with("image/")).collect();
++        let content = ClipboardInbox::default();
++        let mut found = ClipboardContent { text: text.clone(), html, pictures: Vec::new() };
++        let fill = |inbox: &ClipboardInbox, answer| *inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
++        if pictures.is_empty() {
++            fill(&content, Ok(found));
++        } else {
++            let (inbox, ctx) = (content.clone(), ctx.clone());
++            spawn_local(async move {
++                for file in pictures {
++                    match bytes_of(&file).await {
++                        Ok(bytes) => found.pictures.push((bytes, file.type_())),
++                        Err(e) => return fill(&inbox, Err(format!("{}: {e:?}", file.name()))),
++                    }
++                }
++                fill(&inbox, Ok(found));
++                ctx.request_repaint();
++            });
++        }
++        queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(BrowserPaste { text, content });
++        ctx.request_repaint();
++    });
++    let on_blur = Closure::<dyn FnMut()>::new(|| LAST_WRITE.with_borrow_mut(|last| *last = None));
++    let window = web_sys::window();
++    let listening = window.as_ref().and_then(web_sys::Window::document).map(|d| {
++        d.add_event_listener_with_callback_and_bool("paste", on_paste.as_ref().unchecked_ref(), true)
++    });
++    if !matches!(listening, Some(Ok(()))) {
++        log::error!("paste events can't be watched: {listening:?}");
++    }
++    if let Some(Err(e)) = window.map(|w| w.add_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref())) {
++        log::warn!("window focus can't be watched: {e:?}");
++    }
++    // The page lives as long as the app.
++    on_paste.forget();
++    on_blur.forget();
++    pastes
++}
+diff --git a/apps/gridcraft-web/src/main.rs b/apps/gridcraft-web/src/main.rs
+index dbc2902de001022eed76130edf35b346cfe78473..bea14f081b2089d04c10443fbb3065da0d7af665 100644
+--- a/apps/gridcraft-web/src/main.rs
++++ b/apps/gridcraft-web/src/main.rs
+@@ -21,6 +21,8 @@
+ #[cfg(any(target_arch = "wasm32", test))]
+ mod api;
+ #[cfg(target_arch = "wasm32")]
++mod clipboard;
++#[cfg(target_arch = "wasm32")]
+ mod host;
+ #[cfg(target_arch = "wasm32")]
+ mod page;
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index e8a011aa98f55df85c358029a8bb9e79d473b4ec..69dda6345473ae03e6c152a724f5e9ea4e4976ea 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -157,8 +157,11 @@ impl eframe::App for WebShell {
+ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+     let open_inbox = inbox.clone();
+     let picture_ctx = ctx.clone();
++    let clipboard_ctx = ctx.clone();
+     Services {
+-        copy_html: Some(Box::new(copy_html)),
++        copy_html: Some(Box::new(crate::clipboard::copy_html)),
++        read_clipboard: Some(Box::new(move |inbox| crate::clipboard::read(inbox, clipboard_ctx.clone()))),
++        browser_pastes: Some(crate::clipboard::watch_pastes(ctx.clone())),
+         open_async: Some(Box::new(move || {
+             let inbox = open_inbox.clone();
+             let ctx = ctx.clone();
+@@ -211,39 +214,6 @@ fn services(inbox: Inbox, ctx: egui::Context) -> Services {
+     }
+ }
+ 
+-/// Start inside the copy gesture; deferring `write` can lose browser user activation.
+-fn copy_html(html: &str, text: &str) -> Result<(), String> {
+-    let js = |e: wasm_bindgen::JsValue| format!("{e:?}");
+-    let window = web_sys::window().ok_or("no window")?;
+-    let clipboard = window.navigator().clipboard();
+-    if clipboard.is_undefined() || clipboard.is_null() {
+-        return Err("browser clipboard is unavailable (a secure context is required)".into());
+-    }
+-    if !js_sys::Reflect::get(&clipboard, &"write".into()).map_err(js)?.is_function() {
+-        return Err("browser does not support rich clipboard writes".into());
+-    }
+-    let data = js_sys::Object::new();
+-    for (mime, value) in [("text/html", html), ("text/plain", text)] {
+-        let opts = web_sys::BlobPropertyBag::new();
+-        opts.set_type(mime);
+-        let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(value));
+-        let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &opts).map_err(js)?;
+-        js_sys::Reflect::set(&data, &mime.into(), &blob).map_err(js)?;
+-    }
+-    let item = web_sys::ClipboardItem::new_with_record_from_str_to_blob_promise(&data).map_err(js)?;
+-    let promise = clipboard.write(&js_sys::Array::of1(&item));
+-    let text = text.to_owned();
+-    wasm_bindgen_futures::spawn_local(async move {
+-        if let Err(e) = wasm_bindgen_futures::JsFuture::from(promise).await {
+-            log::warn!("Rich clipboard write failed; trying plain text: {e:?}");
+-            if let Err(e) = wasm_bindgen_futures::JsFuture::from(clipboard.write_text(&text)).await {
+-                log::error!("Plain-text clipboard fallback also failed: {e:?}");
+-            }
+-        }
+-    });
+-    Ok(())
+-}
+-
+ /// Opens `bytes` (a PDF) as an object URL in a hidden iframe and calls the iframe's own
+ /// `print()` once it has finished loading — the standard way to drive the browser's native print
+ /// dialog on a PDF without a download or a popup window the browser might block. The blob URL and
+diff --git a/crates/engine/src/clip_html.rs b/crates/engine/src/clip_html.rs
+index fa9822390e6bc42a43b10280c3d98d125030dfc1..d4290ad9925775e6b8661fc50f2b974877fb5790 100644
+--- a/crates/engine/src/clip_html.rs
++++ b/crates/engine/src/clip_html.rs
+@@ -4,8 +4,11 @@
+ //! what each cell *shows* ("Rp10,000.00"), which en-US input parsing can't always turn back into a
+ //! number. The HTML of the common sources also carries the underlying number as a cell attribute:
+ //! `x:num="10000"` (Excel, Excel for the web) and `sdval="10000"` (LibreOffice Calc). Paste uses
+-//! it to keep such cells numeric (#257). Only the table structure, the cell text and these two
+-//! attributes are read; everything else in the markup is ignored.
++//! it to keep such cells numeric (#257). Paste Formatting also reads how a cell looks: bold, italic, underlined or struck text,
++//! the colours of text and background, and the alignment, from attributes, `style` and the classes of a `<style>`. Everything
++//! else in the markup is ignored.
++
++use gridcraft_model::{Color, HAlign};
+ 
+ /// Largest clipboard HTML we look at; past this the paste uses the plain text alone.
+ const MAX_HTML: usize = 16 * 1024 * 1024;
+@@ -24,6 +27,174 @@ pub(crate) struct HtmlCell {
+     pub text: String,
+     pub num: Option<f64>,
+     pub header: bool,
++    pub look: HtmlLook,
++}
++
++/// What the HTML says about how a cell looks, as far as Paste Formatting takes it over. `None` is what it doesn't state.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(crate) struct HtmlLook {
++    pub bold: Option<bool>,
++    pub italic: Option<bool>,
++    pub underline: Option<bool>,
++    pub strike: Option<bool>,
++    pub color: Option<Color>,
++    pub fill: Option<u32>,
++    pub align: Option<HAlign>,
++}
++
++impl HtmlLook {
++    /// Takes over the declarations of a `style` attribute or a rule.
++    fn declare(&mut self, declarations: &str) {
++        for (name, value) in declarations.split(';').filter_map(|d| d.split_once(':')) {
++            let value = value.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
++            match name.trim().to_ascii_lowercase().as_str() {
++                "font-weight" => match value.as_str() {
++                    "bold" | "bolder" => self.bold = Some(true),
++                    "normal" | "lighter" => self.bold = Some(false),
++                    _ => self.bold = value.parse::<f32>().ok().map(|w| w >= 600.0).or(self.bold),
++                },
++                "font-style" => self.italic = Some(matches!(value.as_str(), "italic" | "oblique")),
++                "text-decoration" | "text-decoration-line" => {
++                    self.underline = Some(value.contains("underline"));
++                    self.strike = Some(value.contains("line-through"));
++                }
++                // (Black is what text is when nobody has chosen a colour: it stays so, and can be read in the dark theme.)
++                "color" if value == "windowtext" => self.color = Some(Color::Auto),
++                "color" => self.color = css_color(&value).map(|c| if c == 0 { Color::Auto } else { Color::Rgb(c) }).or(self.color),
++                "background" | "background-color" => self.fill = css_color(&value).or(self.fill),
++                "text-align" => self.align = css_align(&value).or(self.align),
++                _ => {}
++            }
++        }
++    }
++
++    /// The attributes of a cell, a row or a tag around a cell's text. Rules of `sheet` come first: they are the weaker ones.
++    fn attributes(&mut self, attrs: &str, sheet: &StyleSheet) {
++        for class in attr(attrs, "class").unwrap_or_default().split_ascii_whitespace() {
++            if let Some(rule) = sheet.get(class) {
++                self.declare(rule);
++            }
++        }
++        self.fill = attr(attrs, "bgcolor").and_then(|v| css_color(&v.trim().to_ascii_lowercase())).or(self.fill);
++        self.align = attr(attrs, "align").and_then(|v| css_align(&v.trim().to_ascii_lowercase())).or(self.align);
++        if let Some(style) = attr(attrs, "style") {
++            self.declare(&decode_quotes(style));
++        }
++    }
++
++    /// A tag that opens before the cell's text: it is how the whole cell looks.
++    fn tag(&mut self, name: &str, attrs: &str, sheet: &StyleSheet) {
++        match name {
++            "b" | "strong" => self.bold = Some(true),
++            "i" | "em" => self.italic = Some(true),
++            "u" => self.underline = Some(true),
++            "s" | "strike" | "del" => self.strike = Some(true),
++            "font" => {
++                if let Some(c) = attr(attrs, "color") {
++                    self.declare(&format!("color:{c}"));
++                }
++                self.attributes(attrs, sheet);
++            }
++            "span" | "p" | "div" => self.attributes(attrs, sheet),
++            _ => {}
++        }
++    }
++}
++
++/// The rules of the clipboard's `<style>`: by class name, and by tag name with a `<` before it. Excel writes one class per format.
++type StyleSheet = std::collections::HashMap<String, String>;
++
++/// Most rules read from the clipboard's `<style>` elements.
++const MAX_RULES: usize = 10_000;
++
++fn read_rules(css: &str, sheet: &mut StyleSheet) {
++    for rule in css.trim_start().trim_start_matches("<!--").split('}') {
++        let Some((selectors, declarations)) = rule.split_once('{') else { continue };
++        for selector in selectors.split(',').map(str::trim) {
++            let key = match selector.split_once('.') {
++                Some(("" | "td" | "th" | "tr", class)) => class.to_string(),
++                None if matches!(selector, "td" | "th" | "tr") => format!("<{selector}"),
++                _ => continue,
++            };
++            if sheet.len() < MAX_RULES {
++                sheet.entry(key).and_modify(|d| *d = format!("{d};{declarations}")).or_insert_with(|| declarations.to_string());
++            }
++        }
++    }
++}
++
++/// `style="font-family:&quot;Arial&quot;;color:red"`: the entity's semicolon doesn't end a declaration.
++fn decode_quotes(style: &str) -> std::borrow::Cow<'_, str> {
++    if style.contains("&quot;") { style.replace("&quot;", "'").into() } else { style.into() }
++}
++
++fn css_align(value: &str) -> Option<HAlign> {
++    Some(match value {
++        "left" | "start" => HAlign::Left,
++        "center" | "middle" => HAlign::Center,
++        "right" | "end" => HAlign::Right,
++        "justify" => HAlign::Justify,
++        "general" => HAlign::General,
++        _ => return None,
++    })
++}
++
++/// The colour a lower-case CSS value begins with, as 0xRRGGBB. `None` for one we don't know, and for a transparent one.
++fn css_color(value: &str) -> Option<u32> {
++    if let Some((function, inside)) = value.split_once('(')
++        && matches!(function, "rgb" | "rgba")
++    {
++        let parts: Vec<f32> = inside.split(')').next()?.split([',', ' ', '/']).filter(|p| !p.is_empty()).map_while(|p| p.parse().ok()).collect();
++        let (channels, alpha) = parts.split_at_checked(3)?;
++        if alpha.first().is_some_and(|a| *a == 0.0) {
++            return None;
++        }
++        return Some(channels.iter().fold(0, |rgb, c| (rgb << 8) | c.clamp(0.0, 255.0).round() as u32));
++    }
++    let word = value.split_ascii_whitespace().next()?;
++    if let Some(hex) = word.strip_prefix('#') {
++        let n = u32::from_str_radix(hex, 16).ok()?;
++        return match hex.len() {
++            3 => Some((n >> 8 & 15) * 0x11_00_00 + (n >> 4 & 15) * 0x11_00 + (n & 15) * 0x11),
++            6 => Some(n),
++            _ => None,
++        };
++    }
++    Some(match word {
++        "black" => 0,
++        "white" => 0xFF_FF_FF,
++        "red" => 0xFF_00_00,
++        "lime" => 0x00_FF_00,
++        "blue" => 0x00_00_FF,
++        "yellow" => 0xFF_FF_00,
++        "aqua" | "cyan" => 0x00_FF_FF,
++        "fuchsia" | "magenta" => 0xFF_00_FF,
++        "gray" | "grey" => 0x80_80_80,
++        "silver" => 0xC0_C0_C0,
++        "maroon" => 0x80_00_00,
++        "green" => 0x00_80_00,
++        "navy" => 0x00_00_80,
++        "olive" => 0x80_80_00,
++        "purple" => 0x80_00_80,
++        "teal" => 0x00_80_80,
++        "orange" => 0xFF_A5_00,
++        _ => return None,
++    })
++}
++
++/// Whether `html` holds a table with something in it.
++pub fn has_table_text(html: &str) -> bool {
++    table_text(html).is_some()
++}
++
++/// The first table of `html` as tab-separated text, for a clipboard that holds no text of its own. `None` if it holds none either.
++pub(crate) fn table_text(html: &str) -> Option<String> {
++    let rows = table_cells(html, MAX_ROW_SPAN, MAX_SPAN);
++    if rows.iter().flatten().all(|c| c.text.is_empty()) {
++        return None;
++    }
++    let field = |c: &HtmlCell| if c.text.starts_with('"') { format!("\"{}\"", c.text.replace('"', "\"\"")) } else { c.text.clone() };
++    Some(rows.iter().map(|row| row.iter().map(field).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"))
+ }
+ 
+ /// The cells of the first table in `html`, row by row, read no further than `max_rows` rows of
+@@ -38,6 +209,8 @@ pub(crate) fn table_cells(html: &str, max_rows: usize, max_cols: usize) -> Vec<V
+     }
+     let mut cell: Option<OpenCell> = None;
+     let mut in_table = false;
++    let mut sheet = StyleSheet::new();
++    let mut row_look = HtmlLook::default();
+     let mut rest = html;
+     while !rest.is_empty() && !grid.full {
+         let Some(lt) = rest.find('<') else {
+@@ -66,7 +239,11 @@ pub(crate) fn table_cells(html: &str, max_rows: usize, max_cols: usize) -> Vec<V
+             ("style" | "script", false) => {
+                 // Raw text: skip to the closing tag.
+                 let end = format!("</{name}");
+-                rest = find_ci(rest, &end).and_then(|i| rest.get(i..)).unwrap_or_default();
++                let at = find_ci(rest, &end).unwrap_or(rest.len());
++                if name == "style" {
++                    read_rules(rest.get(..at).unwrap_or_default(), &mut sheet);
++                }
++                rest = rest.get(at..).unwrap_or_default();
+             }
+             ("table", false) => {
+                 if in_table {
+@@ -84,13 +261,23 @@ pub(crate) fn table_cells(html: &str, max_rows: usize, max_cols: usize) -> Vec<V
+             ("tr", false) if in_table => {
+                 grid.finish(&mut cell);
+                 grid.start_row();
++                row_look = HtmlLook::default();
++                row_look.declare(sheet.get("<tr").map_or("", String::as_str));
++                row_look.attributes(attrs, &sheet);
+             }
+             ("td" | "th", false) if in_table => {
+                 grid.finish(&mut cell);
+                 let num = attr(attrs, "x:num").or_else(|| attr(attrs, "sdval")).and_then(|v| v.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
+                 let colspan = span(attrs, "colspan", MAX_SPAN);
+                 let rowspan = span(attrs, "rowspan", MAX_ROW_SPAN);
+-                cell = Some(OpenCell { cell: HtmlCell { text: String::new(), num, header: name == "th" }, colspan, rowspan });
++                let header = name == "th";
++                let mut look = row_look;
++                if header {
++                    (look.bold, look.align) = (Some(true), look.align.or(Some(HAlign::Center)));
++                }
++                look.declare(sheet.get(if header { "<th" } else { "<td" }).map_or("", String::as_str));
++                look.attributes(attrs, &sheet);
++                cell = Some(OpenCell { cell: HtmlCell { text: String::new(), num, header, look }, colspan, rowspan });
+             }
+             ("td" | "th", true) | ("tr", true) => grid.finish(&mut cell),
+             ("br", _) => {
+@@ -98,6 +285,11 @@ pub(crate) fn table_cells(html: &str, max_rows: usize, max_cols: usize) -> Vec<V
+                     c.cell.text.push(' ');
+                 }
+             }
++            (_, false) => {
++                if let Some(c) = cell.as_mut().filter(|c| c.cell.text.trim().is_empty()) {
++                    c.cell.look.tag(&name, attrs, &sheet);
++                }
++            }
+             _ => {}
+         }
+     }
+@@ -178,11 +370,12 @@ impl Grid {
+         }
+         let start = self.col();
+         cell.text = decode(&cell.text);
++        let look = cell.look;
+         if !self.push(cell) {
+             return;
+         }
+         for _ in 1..colspan {
+-            if !self.push(HtmlCell::default()) {
++            if !self.push(HtmlCell { look, ..Default::default() }) {
+                 break;
+             }
+         }
+@@ -386,7 +579,7 @@ mod tests {
+ 
+         let calc = r#"<table cellspacing="0" border="0"><colgroup width="85"></colgroup><tr>
+             <td height="17" align="right" sdval="10000" sdnum="1033;0;[$Rp-421]#,##0.00"><font face="Liberation Sans">Rp10,000.00</font></td></tr></table>"#;
+-        assert_eq!(table_cells(calc, 1, 1), vec![vec![HtmlCell { text: "Rp10,000.00".into(), num: Some(10000.0), ..HtmlCell::default() }]]);
++        assert_eq!(table_cells(calc, 1, 1), vec![vec![HtmlCell { text: "Rp10,000.00".into(), num: Some(10000.0), look: HtmlLook { align: Some(HAlign::Right), ..HtmlLook::default() }, ..HtmlCell::default() }]]);
+ 
+         let quoted_gt = r#"<table><tr><td style='mso-number-format:"\[>=1000\]0"' x:num="1500">1500</td></tr></table>"#;
+         assert_eq!(table_cells(quoted_gt, 1, 1), vec![vec![HtmlCell { text: "1500".into(), num: Some(1500.0), ..HtmlCell::default() }]]);
+diff --git a/crates/engine/src/cmd/edit.rs b/crates/engine/src/cmd/edit.rs
+index b8ce56bf635d3770a0386cb4b9b4d476c7c371cd..93f834ecd36b97ee26195027f63ba64371ebcf33 100644
+--- a/crates/engine/src/cmd/edit.rs
++++ b/crates/engine/src/cmd/edit.rs
+@@ -5,7 +5,7 @@ use gridcraft_model::{Cell, Formula, StyleId};
+ use serde_json::{Value as Json, json};
+ 
+ use super::{
+-    CommandSpec, EngineError, Result, bad, bool_param, can_redo, can_undo, cell_param, cell_param_on, cmd, edit, f64_param, has_clipboard, has_doc,
++    CommandSpec, EngineError, Result, bad, bool_param, can_redo, can_undo, cell_param, cell_param_on, cmd, edit, f64_param, has_doc,
+     locked_cell_error, ok, split_sheet, str_param, target_range, target_ranges, target_sheet, u32_param,
+ };
+ use crate::selection::{current_region, jump};
+@@ -17,6 +17,7 @@ mod fill;
+ mod find;
+ mod go_to;
+ mod paste_special;
++mod paste_text;
+ mod selection;
+ 
+ use cell::{cell_set, range_fill, range_set_values};
+@@ -35,6 +36,7 @@ use go_to::go_to_special;
+ #[cfg(test)]
+ use go_to::{GO_TO_MAX_AREAS, GO_TO_RECENT, reference_parts};
+ use paste_special::paste_special;
++pub(crate) use clipboard::bring_cut_up_to_date;
+ pub(crate) use paste_special::{place_moved_rules, rewrite_all_formulas_many, rewrite_python_refs};
+ use selection::{select_all, select_col, select_region, select_row, selection_move, selection_next, selection_next_corner, selection_set};
+ 
+@@ -106,8 +108,8 @@ pub fn specs() -> Vec<CommandSpec> {
+                 "Paste Special…",
+                 ["Home", "Clipboard"],
+                 Some("Ctrl+Alt+V"),
+-                "{what: all|formulas|values|formats|comments|validation|allExceptBorders|columnWidths|formulasAndNumberFormats|valuesAndNumberFormats, operation?: none|add|subtract|multiply|divide, skipBlanks?, transpose?, link?}",
+-                has_clipboard,
++                "{what: all|formulas|values|formats|comments|validation|allExceptBorders|columnWidths|formulasAndNumberFormats|valuesAndNumberFormats, operation?: none|add|subtract|multiply|divide, skipBlanks?, transpose?, link?, text?: \"text from the system clipboard\", html?: \"its HTML flavour\"}",
++                has_doc,
+                 paste_special
+             )
+         },
+@@ -192,6 +194,7 @@ fn coalesce(cells: &[CellRef]) -> Vec<RangeRef> {
+ // ---------------------------------------------------------------- history
+ 
+ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
++    clipboard::cut_becomes_copy(s);
+     let steps = u32_param(p, "steps").unwrap_or(1).max(1);
+     let d = s.doc_mut()?;
+     let mut label = String::new();
+@@ -216,6 +219,7 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
+ }
+ 
+ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
++    clipboard::cut_becomes_copy(s);
+     let steps = u32_param(p, "steps").unwrap_or(1).max(1);
+     let d = s.doc_mut()?;
+     let mut label = String::new();
+diff --git a/crates/engine/src/cmd/edit/clipboard.rs b/crates/engine/src/cmd/edit/clipboard.rs
+index 9feb380a0be3bd4bebe91bbe86b117d51fc3fe7f..2682f78b371ad856ee9d543549929910448658a7 100644
+--- a/crates/engine/src/cmd/edit/clipboard.rs
++++ b/crates/engine/src/cmd/edit/clipboard.rs
+@@ -1,7 +1,7 @@
+-use super::cell::input_to_cell;
+ use super::paste_special::paste_special;
++use super::paste_text::{paste_text, text_from_elsewhere};
+ use super::{
+-    Cell, CellRef, Clipboard, EngineError, Json, RangeRef, Result, Session, Value, bad, bool_param, cell_param_on, edit, json, ok, str_param,
++    Cell, CellRef, Clipboard, EngineError, Json, RangeRef, Result, Session, Value, bad, bool_param, cell_param_on, json, ok, str_param,
+     target_ranges, target_sheet,
+ };
+ 
+@@ -241,6 +241,32 @@ pub(super) fn cut(s: &mut Session, p: &Json) -> Result<Json> {
+     copy_impl(s, p, true)
+ }
+ 
++/// A cut moves what its cells hold when it is pasted, not what they held when they were cut: a value typed or a note added in
++/// between would be gone with the cells. It moves them from the place their sheet has by then.
++pub(crate) fn bring_cut_up_to_date(s: &mut Session) -> Result<()> {
++    let Some(clip) = s.clipboard.as_ref().filter(|c| c.cut) else { return Ok(()) };
++    let live = &s.doc()?.wb;
++    if s.doc()?.uid != clip.doc_uid || std::sync::Arc::ptr_eq(live, &clip.wb) {
++        return Ok(());
++    }
++    let uid = clip.wb.sheet(clip.sheet).map(|sh| sh.uid.get());
++    let sheet = live.sheets.iter().position(|sh| Some(sh.uid.get()) == uid);
++    let Some(sheet) = sheet else { return Err(EngineError::Other("The copied sheet no longer exists.".into())) };
++    let wb = live.clone();
++    if let Some(clip) = s.clipboard.as_mut() {
++        (clip.wb, clip.sheet) = (wb, sheet);
++    }
++    Ok(())
++}
++
++/// Undo and Redo may put other cells in the place of the ones that were cut. What was cut is pasted as a copy from then on.
++pub(super) fn cut_becomes_copy(s: &mut Session) {
++    let uid = s.doc().map(|d| d.uid).ok();
++    if let Some(clip) = s.clipboard.as_mut().filter(|c| Some(c.doc_uid) == uid) {
++        clip.cut = false;
++    }
++}
++
+ pub(super) fn clear_clipboard(s: &mut Session, _: &Json) -> Result<Json> {
+     s.clipboard = None;
+     s.format_painter = None;
+@@ -261,12 +287,29 @@ pub(super) enum What {
+     ValuesAndNumberFormats,
+ }
+ 
++impl What {
++    /// The `what` of `edit.pasteSpecial`.
++    pub(super) fn of(p: &Json) -> Result<What> {
++        Ok(match str_param(p, "what").unwrap_or("all") {
++            "all" => What::All,
++            "formulas" => What::Formulas,
++            "values" => What::Values,
++            "formats" => What::Formats,
++            "comments" | "notes" => What::Comments,
++            "validation" => What::Validation,
++            "allExceptBorders" => What::AllExceptBorders,
++            "columnWidths" => What::ColumnWidths,
++            "formulasAndNumberFormats" => What::FormulasAndNumberFormats,
++            "valuesAndNumberFormats" => What::ValuesAndNumberFormats,
++            other => return Err(bad("edit.pasteSpecial", format!("unknown `what`: {other}"))),
++        })
++    }
++}
++
+ pub(super) fn paste(s: &mut Session, p: &Json) -> Result<Json> {
+     // External text (from the system clipboard) when it differs from ours.
+-    if let Some(text) = str_param(p, "text")
+-        && s.clipboard.as_ref().is_none_or(|c| c.text.trim_end_matches(['\r', '\n']) != text.trim_end_matches(['\r', '\n']))
+-    {
+-        return paste_text(s, p, text);
++    if let Some(text) = text_from_elsewhere(s, p) {
++        return paste_text(s, p, &text, Default::default());
+     }
+     if s.clipboard.is_none() {
+         return Err(EngineError::Other("Nothing to paste.".into()));
+@@ -308,63 +351,6 @@ pub(super) fn range_move(s: &mut Session, p: &Json) -> Result<Json> {
+     moved
+ }
+ 
+-fn paste_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
+-    let sheet = target_sheet(s, p)?;
+-    let at = cell_param_on(s, p, "at", sheet)?.unwrap_or(s.doc()?.selection.current().start);
+-    let rows: Vec<Vec<String>> = parse_tsv(text);
+-    let h = rows.len();
+-    let w = rows.iter().map(Vec::len).max().unwrap_or(0);
+-    // The HTML flavour, when the host passed it: the number behind each cell's shown text. Read
+-    // only as far as the text's own shape, so spans in the markup can't expand without bound.
+-    let html = str_param(p, "html").map(|html| crate::clip_html::table_cells(html, h, w)).unwrap_or_default();
+-    edit(s, |cx| {
+-        for (ri, row) in rows.iter().enumerate() {
+-            for (ci, v) in row.iter().enumerate() {
+-                let Some(c) = at.offset(ri as i64, ci as i64) else { continue };
+-                let mut cell = input_to_cell(v, sheet, c, &mut cx.wb).unwrap_or_else(|_| Some(Cell::value(Value::text(v.as_str()))));
+-                if let Some(cl) = cell.as_mut() {
+-                    numeric_from_html(cl, v, html.get(ri).and_then(|r| r.get(ci)), &mut cx.wb);
+-                }
+-                let sh = cx.sheet_mut(sheet)?;
+-                match cell {
+-                    Some(cell) => sh.set_cell(c, cell),
+-                    None => {
+-                        sh.remove_cell(c);
+-                    }
+-                }
+-                cx.touch(sheet, c);
+-            }
+-        }
+-        if h > 0 && w > 0 {
+-            let end = at.offset_clamped(h as i64 - 1, w as i64 - 1);
+-            *cx.sel = crate::Selection { active: at, anchor: at, ranges: vec![RangeRef::new(at, end)] };
+-        }
+-        Ok(())
+-    })?;
+-    Ok(json!({"rows": h, "cols": w}))
+-}
+-
+-/// A pasted cell that came out as text ("Rp10,000.00" isn't en-US input) becomes the number the
+-/// source recorded for it in its HTML, with a format that shows the same text when one can be
+-/// inferred and the cell has none. The HTML cell must show the same text as the tab-separated
+-/// field, so HTML that belongs to another copy (or a table laid out differently) changes nothing.
+-fn numeric_from_html(cell: &mut Cell, field: &str, html: Option<&crate::clip_html::HtmlCell>, wb: &mut gridcraft_model::Workbook) {
+-    let Some(hc) = html else { return };
+-    let Some(n) = hc.num else { return };
+-    if cell.formula.is_some() || !matches!(cell.value, Value::Text(_)) || wb.styles.get(cell.style).num_fmt.as_str() == "@" {
+-        return;
+-    }
+-    if crate::clip_html::normalized(&hc.text) != crate::clip_html::normalized(field) {
+-        return;
+-    }
+-    cell.value = Value::number(n);
+-    if wb.styles.get(cell.style).num_fmt.as_str() == "General"
+-        && let Some(code) = crate::clip_html::format_for(field, n)
+-    {
+-        cell.style = wb.styles.derive(cell.style, |s| s.num_fmt = gridcraft_model::NumFmt::new(&code));
+-    }
+-}
+-
+ /// Tab-separated text with Excel-style quoting.
+ pub(crate) fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+     let mut rows = Vec::new();
+diff --git a/crates/engine/src/cmd/edit/paste_special.rs b/crates/engine/src/cmd/edit/paste_special.rs
+index 45b8472e7be5b91531f1347e394f60b8ad18634f..910823ad07e867198dfb49aa9ef05b35b705b356 100644
+--- a/crates/engine/src/cmd/edit/paste_special.rs
++++ b/crates/engine/src/cmd/edit/paste_special.rs
+@@ -1,25 +1,18 @@
+-use super::clipboard::What;
++use super::clipboard::{What, bring_cut_up_to_date};
++use super::paste_text::{paste_text_special, text_from_elsewhere};
+ use super::{
+-    Cell, CellRef, EngineError, Formula, Json, RangeRef, Result, Session, StyleId, Value, bad, bool_param, cell_param_on, edit, json, str_param,
++    Cell, CellRef, EngineError, Formula, Json, RangeRef, Result, Session, StyleId, Value, bool_param, cell_param_on, edit, json, str_param,
+     target_sheet,
+ };
+ 
+ #[allow(clippy::cognitive_complexity)] // The command applies the selected paste mode in one atomic edit.
+ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
++    if let Some(text) = text_from_elsewhere(s, p) {
++        return paste_text_special(s, p, &text);
++    }
++    bring_cut_up_to_date(s)?;
+     let Some(clip) = s.clipboard.clone() else { return Err(EngineError::Other("Nothing to paste.".into())) };
+-    let what = match str_param(p, "what").unwrap_or("all") {
+-        "all" => What::All,
+-        "formulas" => What::Formulas,
+-        "values" => What::Values,
+-        "formats" => What::Formats,
+-        "comments" | "notes" => What::Comments,
+-        "validation" => What::Validation,
+-        "allExceptBorders" => What::AllExceptBorders,
+-        "columnWidths" => What::ColumnWidths,
+-        "formulasAndNumberFormats" => What::FormulasAndNumberFormats,
+-        "valuesAndNumberFormats" => What::ValuesAndNumberFormats,
+-        other => return Err(bad("edit.pasteSpecial", format!("unknown `what`: {other}"))),
+-    };
++    let what = What::of(p)?;
+     let op = str_param(p, "operation").unwrap_or("none").to_string();
+     let skip_blanks = bool_param(p, "skipBlanks").unwrap_or(false);
+     let transpose = bool_param(p, "transpose").unwrap_or(false);
+diff --git a/crates/engine/src/cmd/edit/paste_text.rs b/crates/engine/src/cmd/edit/paste_text.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7fea6aaf2df8d95494c10f7dc5f1efcd81b3438
+--- /dev/null
++++ b/crates/engine/src/cmd/edit/paste_text.rs
+@@ -0,0 +1,441 @@
++//! Pasting what another program copied: tab-separated text, the HTML table that came with it, or an HTML table alone.
++
++use super::cell::input_to_cell;
++use super::clipboard::{What, parse_tsv};
++use super::paste_special::paste_special;
++use super::{
++    Cell, CellRef, Clipboard, EngineError, Json, RangeRef, Result, Session, Value, bool_param, cell_param_on, edit, json, str_param, target_sheet,
++};
++use crate::clip_html::{HtmlCell, HtmlLook, table_cells, table_text};
++
++/// The text of `p` (its `html` alone if there is none), unless it is what this app copied itself.
++pub(super) fn text_from_elsewhere(s: &Session, p: &Json) -> Option<String> {
++    let text = match str_param(p, "text") {
++        Some(text) => text.to_string(),
++        None => table_text(str_param(p, "html")?)?,
++    };
++    (!s.clipboard.as_ref().is_some_and(|c| same_text(&c.text, &text))).then_some(text)
++}
++
++/// Whether two clipboard texts are the same copy. Line breaks at the end don't count, nor how they are written: the system
++/// clipboard may turn LF into CRLF.
++fn same_text(a: &str, b: &str) -> bool {
++    fn chars(t: &str) -> impl Iterator<Item = char> + '_ {
++        t.trim_end_matches(['\r', '\n']).chars().filter(|c| *c != '\r')
++    }
++    chars(a).eq(chars(b))
++}
++
++/// How to paste a text: the choices of Paste Special that mean something for one.
++#[derive(Clone, Copy, Default)]
++pub(super) struct TextPaste {
++    /// A field that would be entered as a formula is pasted as it reads.
++    values: bool,
++    skip_blanks: bool,
++    transpose: bool,
++}
++
++/// Paste Special with the text of another program on the clipboard. The cells keep their formatting; numbers and dates get a
++/// number format where there is none, as when they are typed.
++pub(super) fn paste_text_special(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
++    let refuse = |why: &str| Err(EngineError::Other(why.into()));
++    if bool_param(p, "link") == Some(true) {
++        return refuse("What is on the clipboard was copied in another program, so it can't be linked to: paste it with Paste.");
++    }
++    let what = What::of(p)?;
++    let how = TextPaste {
++        values: matches!(what, What::Values | What::ValuesAndNumberFormats),
++        skip_blanks: bool_param(p, "skipBlanks").unwrap_or(false),
++        transpose: bool_param(p, "transpose").unwrap_or(false),
++    };
++    match (what, str_param(p, "operation").unwrap_or("none")) {
++        (What::Formats, _) => paste_looks(s, p, text, how),
++        (What::Comments | What::Validation | What::ColumnWidths, _) => {
++            refuse("What is on the clipboard was copied in another program: it has no notes, validation rules or column widths to paste.")
++        }
++        (_, "none") => paste_text(s, p, text, how),
++        (_, _) => combine_text(s, p, text),
++    }
++}
++
++/// Fields with tabs and line breaks in between, turned if asked.
++fn fields(text: &str, transpose: bool) -> Vec<Vec<String>> {
++    let rows = parse_tsv(text);
++    if transpose { turn(&rows) } else { rows }
++}
++
++fn turn<T: Clone + Default>(rows: &[Vec<T>]) -> Vec<Vec<T>> {
++    let w = rows.iter().map(Vec::len).max().unwrap_or(0);
++    (0..w).map(|c| rows.iter().map(|row| row.get(c).cloned().unwrap_or_default()).collect()).collect()
++}
++
++/// The cells of the HTML flavour, when the host passed one. Read only as far as the text's own shape, so spans in the markup
++/// can't expand without bound.
++fn html_cells(p: &Json, rows: &[Vec<String>], transpose: bool) -> Vec<Vec<HtmlCell>> {
++    let Some(html) = str_param(p, "html") else { return Vec::new() };
++    let (h, w) = (rows.len(), width(rows));
++    if transpose { turn(&table_cells(html, w, h)) } else { table_cells(html, h, w) }
++}
++
++fn width(rows: &[Vec<String>]) -> usize {
++    rows.iter().map(Vec::len).max().unwrap_or(0)
++}
++
++fn check_room(at: CellRef, rows: &[Vec<String>]) -> Result<()> {
++    if at.offset(rows.len().max(1) as i64 - 1, width(rows).max(1) as i64 - 1).is_none() {
++        return Err(EngineError::Other("The copied cells don't fit here: paste them where the whole copied area fits on the sheet.".into()));
++    }
++    Ok(())
++}
++
++fn pasted_selection(at: CellRef, h: usize, w: usize) -> crate::Selection {
++    let end = at.offset_clamped(h as i64 - 1, w as i64 - 1);
++    crate::Selection { active: at, anchor: at, ranges: vec![RangeRef::new(at, end)] }
++}
++
++pub(super) fn paste_text(s: &mut Session, p: &Json, text: &str, how: TextPaste) -> Result<Json> {
++    let sheet = target_sheet(s, p)?;
++    let at = cell_param_on(s, p, "at", sheet)?.unwrap_or(s.doc()?.selection.current().start);
++    let rows = fields(text, how.transpose);
++    check_room(at, &rows)?;
++    let (h, w) = (rows.len(), width(&rows));
++    let html = html_cells(p, &rows, how.transpose);
++    edit(s, |cx| {
++        for (ri, row) in rows.iter().enumerate() {
++            for (ci, v) in row.iter().enumerate() {
++                let Some(c) = at.offset(ri as i64, ci as i64) else { continue };
++                if how.skip_blanks && v.is_empty() {
++                    continue;
++                }
++                let as_text = |wb: &gridcraft_model::Workbook| Cell {
++                    style: wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default(),
++                    ..Cell::value(gridcraft_core::cap_value(Value::text(v.as_str())))
++                };
++                let mut cell = input_to_cell(v, sheet, c, &mut cx.wb).unwrap_or_else(|_| Some(as_text(&cx.wb)));
++                if how.values && cell.as_ref().is_some_and(|cl| cl.formula.is_some() || cl.py.is_some()) {
++                    cell = Some(as_text(&cx.wb));
++                }
++                if let Some(cl) = cell.as_mut() {
++                    numeric_from_html(cl, v, html.get(ri).and_then(|r| r.get(ci)), &mut cx.wb);
++                }
++                let sh = cx.sheet_mut(sheet)?;
++                match cell {
++                    Some(cell) => sh.set_cell(c, cell),
++                    None => {
++                        sh.remove_cell(c);
++                    }
++                }
++                cx.touch(sheet, c);
++            }
++        }
++        if h > 0 && w > 0 {
++            *cx.sel = pasted_selection(at, h, w);
++        }
++        Ok(())
++    })?;
++    Ok(json!({"rows": h, "cols": w}))
++}
++
++/// Paste Formatting: how the cells of the HTML table look, over what the cells here hold.
++fn paste_looks(s: &mut Session, p: &Json, text: &str, how: TextPaste) -> Result<Json> {
++    let sheet = target_sheet(s, p)?;
++    let at = cell_param_on(s, p, "at", sheet)?.unwrap_or(s.doc()?.selection.current().start);
++    let rows = fields(text, how.transpose);
++    check_room(at, &rows)?;
++    let html = html_cells(p, &rows, how.transpose);
++    let format_of = |ri: usize, ci: usize, hc: &HtmlCell| {
++        let field = rows.get(ri).and_then(|r| r.get(ci))?;
++        crate::clip_html::format_for(field, hc.num?)
++    };
++    let stated = |ri: usize, ci: usize, hc: &HtmlCell| hc.look != HtmlLook::default() || format_of(ri, ci, hc).is_some();
++    if !html.iter().enumerate().any(|(ri, row)| row.iter().enumerate().any(|(ci, hc)| stated(ri, ci, hc))) {
++        return Err(EngineError::Other("What is on the clipboard has no formatting to paste.".into()));
++    }
++    let (h, w) = (rows.len(), width(&rows));
++    edit(s, |cx| {
++        for (ri, row) in html.iter().enumerate() {
++            for (ci, hc) in row.iter().enumerate().filter(|(ci, hc)| stated(ri, *ci, hc)) {
++                let Some(c) = at.offset(ri as i64, ci as i64) else { continue };
++                let mut cell = cx.wb.sheet(sheet).and_then(|sh| sh.cell(c)).cloned().unwrap_or_default();
++                let old = cx.wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default();
++                let num_fmt = format_of(ri, ci, hc);
++                cell.style = cx.wb.styles.derive(old, |style| {
++                    wear(style, &hc.look);
++                    if let Some(code) = &num_fmt {
++                        style.num_fmt = gridcraft_model::NumFmt::new(code);
++                    }
++                });
++                cx.sheet_mut(sheet)?.set_cell(c, cell);
++                cx.touch(sheet, c);
++            }
++        }
++        *cx.sel = pasted_selection(at, h, w);
++        Ok(())
++    })?;
++    Ok(json!({"rows": h, "cols": w}))
++}
++
++fn wear(style: &mut gridcraft_model::Style, look: &HtmlLook) {
++    use gridcraft_model::{Color, Fill, PatternType, Underline};
++    let font = &mut style.font;
++    font.bold = look.bold.unwrap_or(font.bold);
++    font.italic = look.italic.unwrap_or(font.italic);
++    font.strike = look.strike.unwrap_or(font.strike);
++    font.color = look.color.unwrap_or(font.color);
++    if let Some(underline) = look.underline {
++        font.underline = if underline { Underline::Single } else { Underline::None };
++    }
++    if let Some(rgb) = look.fill {
++        style.fill = Fill { pattern: PatternType::Solid, fg: Color::Rgb(rgb), ..Default::default() };
++    }
++    style.align.h = look.align.unwrap_or(style.align.h);
++}
++
++/// An operation of Paste Special (Add, Multiply…): the fields become cells of a workbook of their own, which are pasted as copied
++/// cells are. Their formatting stays behind.
++fn combine_text(s: &mut Session, p: &Json, text: &str) -> Result<Json> {
++    let sheet = target_sheet(s, p)?;
++    let at = cell_param_on(s, p, "at", sheet)?.unwrap_or(s.doc()?.selection.current().start);
++    let rows = fields(text, false);
++    check_room(at, &rows)?;
++    let html = html_cells(p, &rows, false);
++    let mut wb = gridcraft_model::Workbook::new();
++    for (ri, row) in rows.iter().enumerate() {
++        for (ci, v) in row.iter().enumerate() {
++            let Some(c) = at.offset(ri as i64, ci as i64) else { continue };
++            // A formula has no result in that workbook, and would combine as a zero.
++            let entered = input_to_cell(v, 0, c, &mut wb).ok().flatten().filter(|cl| cl.formula.is_none() && cl.py.is_none());
++            let Some(mut cell) = entered.or_else(|| (!v.is_empty()).then(|| Cell::value(Value::text(v.as_str())))) else { continue };
++            numeric_from_html(&mut cell, v, html.get(ri).and_then(|r| r.get(ci)), &mut wb);
++            if let Some(sh) = wb.sheet_mut(0) {
++                sh.set_cell(c, cell);
++            }
++        }
++    }
++    let range = RangeRef::new(at, at.offset_clamped(rows.len().max(1) as i64 - 1, width(&rows).max(1) as i64 - 1));
++    let clip = Clipboard {
++        wb: std::sync::Arc::new(wb),
++        sheet: 0,
++        range,
++        selected: range,
++        cut: false,
++        doc_uid: u64::MAX,
++        text: String::new(),
++        areas: Vec::new(),
++        trust: s.doc()?.trust,
++    };
++    let own = s.clipboard.replace(clip);
++    let mut params = p.clone();
++    if let Some(params) = params.as_object_mut() {
++        params.remove("text");
++        params.remove("html");
++        params.insert("what".into(), json!("values"));
++    }
++    let done = paste_special(s, &params);
++    s.clipboard = own;
++    done
++}
++
++/// A pasted cell that came out as text ("Rp10,000.00" isn't en-US input) becomes the number the
++/// source recorded for it in its HTML, with a format that shows the same text when one can be
++/// inferred and the cell has none. The HTML cell must show the same text as the tab-separated
++/// field, so HTML that belongs to another copy (or a table laid out differently) changes nothing.
++fn numeric_from_html(cell: &mut Cell, field: &str, html: Option<&crate::clip_html::HtmlCell>, wb: &mut gridcraft_model::Workbook) {
++    let Some(hc) = html else { return };
++    let Some(n) = hc.num else { return };
++    if cell.formula.is_some() || !matches!(cell.value, Value::Text(_)) || wb.styles.get(cell.style).num_fmt.as_str() == "@" {
++        return;
++    }
++    if crate::clip_html::normalized(&hc.text) != crate::clip_html::normalized(field) {
++        return;
++    }
++    cell.value = Value::number(n);
++    if wb.styles.get(cell.style).num_fmt.as_str() == "General"
++        && let Some(code) = crate::clip_html::format_for(field, n)
++    {
++        cell.style = wb.styles.derive(cell.style, |s| s.num_fmt = gridcraft_model::NumFmt::new(&code));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Excel's flavour: a class per format in `<style>`, the number behind the text in `x:num`.
++    const EXCEL: &str = r##"<html><head><style><!--table {mso-displayed-decimal-separator:"\.";}
++td {color:black; font-weight:400; text-align:general;}
++.xl65 {color:white; font-weight:700; text-align:center; background:#4472C4; mso-pattern:black none;}
++.xl66 {mso-number-format:"\#\,\#\#0";}
++--></style></head><body><table><!--StartFragment--><tr><td class=xl65>품목</td><td class=xl65>금액</td></tr>
++<tr><td>사과</td><td class=xl66 x:num="1500">₩1,500</td></tr><!--EndFragment--></table></body></html>"##;
++    const EXCEL_TEXT: &str = "품목\t금액\n사과\t₩1,500\n";
++
++    fn sheet_with(cells: &[(&str, &str)]) -> Session {
++        let mut s = Session::new();
++        s.new_workbook();
++        for (cell, input) in cells {
++            run(&mut s, "cell.set", json!({"cell": cell, "input": input}));
++        }
++        s
++    }
++
++    #[track_caller]
++    fn run(s: &mut Session, id: &str, p: Json) -> Json {
++        s.execute(id, p).unwrap_or_else(|e| panic!("{id}: {e}"))
++    }
++
++    fn cell(s: &Session, a1: &str) -> Cell {
++        let sh = s.doc().unwrap().wb.active().unwrap();
++        let mut cell = sh.cell(CellRef::parse(a1).unwrap()).cloned().unwrap_or_default();
++        cell.value = sh.value(CellRef::parse(a1).unwrap());
++        cell
++    }
++
++    /// The values of `cells`, in order, as they read.
++    fn read(s: &Session, cells: &str) -> Vec<String> {
++        cells.split(' ').map(|a1| cell(s, a1).value.to_text().unwrap_or_else(|e| e.to_string())).collect()
++    }
++
++    fn style(s: &Session, a1: &str) -> gridcraft_model::Style {
++        s.doc().unwrap().wb.styles.get(cell(s, a1).style).clone()
++    }
++
++    fn formula(s: &Session, a1: &str) -> Option<String> {
++        cell(s, a1).formula.map(|f| f.text.clone())
++    }
++
++    #[test]
++    fn paste_special_takes_the_text_of_another_program() {
++        for (what, formula_there) in [("all", true), ("formulas", true), ("formulasAndNumberFormats", true), ("values", false)] {
++            let mut s = sheet_with(&[("B1", "20"), ("C3", "x")]);
++            run(&mut s, "home.bold", json!({"range": "C3"}));
++            run(&mut s, "selection.set", json!({"cell": "C3"}));
++            run(&mut s, "edit.pasteSpecial", json!({"what": what, "text": "이름\t12\n=B1*2\t2026-12-23"}));
++            assert_eq!(read(&s, "C3 D3")[..], ["이름", "12"], "{what}");
++            assert_eq!(formula(&s, "C4").is_some(), formula_there, "{what}");
++            assert_eq!(read(&s, "C4")[0], if formula_there { "40" } else { "=B1*2" }, "{what}");
++            assert!(cell(&s, "D4").value.is_number(), "{what}: a date is a date");
++            assert_ne!(style(&s, "D4").num_fmt.as_str(), "General", "{what}: and shows as one");
++            assert!(style(&s, "C3").font.bold, "{what}: the cell keeps its formatting");
++            assert_eq!(s.doc().unwrap().selection.a1(), "C3:D4");
++            run(&mut s, "edit.undo", json!({}));
++            assert_eq!(read(&s, "C3 D3 C4 D4")[..], ["x", "", "", ""], "{what}: one step to undo");
++        }
++    }
++
++    #[test]
++    fn text_is_transposed_and_its_blanks_skipped() {
++        let mut s = sheet_with(&[("A2", "keep"), ("B1", "old")]);
++        run(&mut s, "edit.pasteSpecial", json!({"what": "all", "transpose": true, "at": "A1", "text": "a\t\tc\n1\t2"}));
++        assert_eq!(read(&s, "A1 B1 A2 B2 A3 B3")[..], ["a", "1", "", "2", "c", ""]);
++        run(&mut s, "cell.set", json!({"cell": "A2", "input": "keep"}));
++        run(&mut s, "edit.pasteSpecial", json!({"what": "values", "transpose": true, "skipBlanks": true, "at": "A1", "text": "z\t\ty"}));
++        assert_eq!(read(&s, "A1 A2 A3")[..], ["z", "keep", "y"]);
++    }
++
++    #[test]
++    fn text_is_combined_with_what_is_there() {
++        let mut s = sheet_with(&[("A1", "10"), ("A2", "=A1*2"), ("A3", "글"), ("A4", "7")]);
++        run(&mut s, "home.bold", json!({"range": "A1"}));
++        run(&mut s, "edit.copy", json!({"range": "A4"}));
++        run(&mut s, "edit.pasteSpecial", json!({"what": "all", "operation": "multiply", "at": "A1", "text": "3\n5\n2"}));
++        assert_eq!(read(&s, "A1 A2 A3 A4")[..], ["30", "300", "글", "7"]);
++        assert!(formula(&s, "A2").is_some(), "a formula stays one");
++        assert!(style(&s, "A1").font.bold);
++        assert_eq!(s.clipboard.as_ref().map(|c| c.text.trim_end()), Some("7"), "the app's own copy is still there");
++    }
++
++    #[test]
++    fn formatting_comes_from_the_html_and_the_contents_stay() {
++        use gridcraft_model::{Color, HAlign};
++        let mut s = sheet_with(&[("A1", "여기"), ("B2", "2000")]);
++        run(&mut s, "edit.pasteSpecial", json!({"what": "formats", "at": "A1", "text": EXCEL_TEXT, "html": EXCEL}));
++        assert_eq!(read(&s, "A1 B1 A2 B2")[..], ["여기", "", "", "2000"]);
++        for a1 in ["A1", "B1"] {
++            let st = style(&s, a1);
++            assert_eq!((st.font.bold, st.font.color, st.fill.fg, st.align.h), (true, Color::Rgb(0xFF_FF_FF), Color::Rgb(0x44_72_C4), HAlign::Center));
++        }
++        assert!(!style(&s, "A2").font.bold && style(&s, "B2").num_fmt.as_str().contains('₩'));
++        // Google Sheets and LibreOffice state it at the cell, or with tags around its text.
++        let inline = r##"<table><tr style="height:21px"><td style="font-family:&quot;Arial&quot;;font-weight:bold;color:rgb(255, 0, 0)">a</td>
++            <td bgcolor="#FFFF00" align=right><b><i><font color="#0000FF">b</font></i></b> c</td></tr></table>"##;
++        run(&mut s, "edit.pasteSpecial", json!({"what": "formats", "transpose": true, "at": "D1", "text": "a\tb c", "html": inline}));
++        let (a, b) = (style(&s, "D1"), style(&s, "D2"));
++        assert_eq!((a.font.bold, a.font.color, a.fill.fg), (true, Color::Rgb(0xFF_00_00), Color::Auto));
++        assert_eq!((b.font.bold, b.font.italic, b.font.color), (true, true, Color::Rgb(0xFF)));
++        assert_eq!((b.fill.fg, b.align.h), (Color::Rgb(0xFF_FF_00), HAlign::Right));
++    }
++
++    #[test]
++    fn an_html_table_is_pasted_without_text_beside_it() {
++        let mut s = sheet_with(&[]);
++        run(&mut s, "edit.paste", json!({"at": "A1", "html": EXCEL}));
++        assert_eq!(read(&s, "A1 B1 A2 B2")[..], ["품목", "금액", "사과", "1500"]);
++        run(&mut s, "edit.pasteSpecial", json!({"what": "values", "transpose": true, "at": "D1", "html": "<table><tr><td>\"a\" b<td>2</table>"}));
++        assert_eq!(read(&s, "D1 D2")[..], ["\"a\" b", "2"]);
++    }
++
++    #[test]
++    fn what_the_text_of_another_program_lacks_is_said_and_nothing_changes() {
++        let mut s = sheet_with(&[("A1", "x")]);
++        for p in [
++            json!({"what": "formats", "text": "a\tb"}),
++            json!({"what": "formats", "text": "a", "html": "<table><tr><td>a</table>"}),
++            json!({"what": "comments", "text": "a"}),
++            json!({"what": "validation", "text": "a"}),
++            json!({"what": "columnWidths", "text": "a"}),
++            json!({"what": "all", "link": true, "text": "a"}),
++            json!({"what": "values", "text": "a\tb", "at": "XFD1"}),
++        ] {
++            let revision = s.doc().unwrap().revision;
++            s.execute("edit.pasteSpecial", p.clone()).expect_err(&p.to_string());
++            assert_eq!((read(&s, "A1"), s.doc().unwrap().revision), (vec!["x".to_string()], revision), "{p}");
++        }
++        s.execute("edit.paste", json!({"text": "a\nb", "at": "A1048576"})).expect_err("runs off the sheet");
++    }
++
++    #[test]
++    fn the_apps_own_copy_is_pasted_as_cells_when_its_text_comes_back() {
++        let mut s = sheet_with(&[("A1", "1"), ("A2", "=A1+1")]);
++        run(&mut s, "edit.copy", json!({"range": "A1:A2"}));
++        run(&mut s, "edit.pasteSpecial", json!({"what": "formulas", "transpose": true, "at": "C1", "text": "1\r\n2\r\n"}));
++        assert_eq!(read(&s, "C1 D1")[..], ["1", "2"]);
++        assert_eq!(formula(&s, "D1").as_deref(), Some("C1+1"));
++    }
++
++    /// Whatever is done between Cut and Paste, everything on the sheet is still on it somewhere.
++    #[test]
++    fn a_cut_loses_nothing_that_was_changed_before_the_paste() {
++        let mut s = sheet_with(&[("A1", "old"), ("A2", "b")]);
++        run(&mut s, "edit.cut", json!({"range": "A1:A2"}));
++        run(&mut s, "cell.set", json!({"cell": "A1", "input": "typed since"}));
++        run(&mut s, "review.newNote", json!({"cell": "A1", "text": "note since"}));
++        run(&mut s, "edit.paste", json!({"at": "C1"}));
++        assert_eq!(read(&s, "A1 A2 C1 C2")[..], ["", "", "typed since", "b"]);
++        let sh = s.doc().unwrap().wb.active().unwrap().clone();
++        assert!(sh.comments.contains_key(&CellRef::parse("C1").unwrap()) && sh.comments.len() == 1, "{:?}", sh.comments.keys());
++        // A row put in and taken out again with Undo moved the cells under the cut.
++        let mut s = sheet_with(&[("A1", "one"), ("A2", "two")]);
++        run(&mut s, "home.insertRows", json!({"range": "1:1"}));
++        run(&mut s, "edit.cut", json!({"range": "A2"}));
++        run(&mut s, "edit.undo", json!({}));
++        run(&mut s, "edit.paste", json!({"at": "C1"}));
++        assert_eq!(read(&s, "A1 A2 C1")[..], ["one", "two", "one"]);
++        // Sheets put in before the cut one, and the cut one given another name.
++        for renamed in [false, true] {
++            let mut s = sheet_with(&[("A1", "one")]);
++            run(&mut s, "edit.cut", json!({"range": "A1"}));
++            if renamed {
++                run(&mut s, "sheet.rename", json!({"sheet": 0, "name": "이름"}));
++            } else {
++                run(&mut s, "home.insertSheet", json!({"at": 0}));
++                run(&mut s, "sheet.move", json!({"sheet": "Sheet1", "to": 1}));
++            }
++            run(&mut s, "home.insertSheet", json!({"name": "Last"}));
++            let pasted = s.execute("edit.paste", json!({"at": "B2"}));
++            let everywhere: Vec<String> = s.doc().unwrap().wb.sheets.iter().flat_map(|sh| sh.cells.iter().map(|(c, x)| format!("{}!{}={:?}", sh.name, c.a1(), x.value))).collect();
++            assert_eq!(everywhere.len(), 1, "{everywhere:?} {pasted:?}");
++            assert!(pasted.is_ok() && everywhere[0].contains("Last!B2"), "{pasted:?} {everywhere:?}");
++        }
++    }
++}
+diff --git a/crates/engine/src/cmd/sheet.rs b/crates/engine/src/cmd/sheet.rs
+index ec81738e90c619085a216e901fd29b4f65291815..48a39331db5269c5613d5ffccb1141a4b19cc9ea 100644
+--- a/crates/engine/src/cmd/sheet.rs
++++ b/crates/engine/src/cmd/sheet.rs
+@@ -589,6 +589,7 @@ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
+ /// Insert Copied Cells / Insert Cut Cells: makes room at the destination, then pastes (or, for a
+ /// cut, moves) the clipboard there, as one undo step.
+ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
++    super::edit::bring_cut_up_to_date(s)?;
+     let Some(clip) = s.clipboard.clone() else { return Err(EngineError::Other("Nothing to paste.".into())) };
+     let sheet = target_sheet(s, p)?;
+     let d = s.doc()?;
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 7da9d1d710eb016824031f2c904bcfb0aa830382..62c8b0fba1139996a8f38feeaedc37513ccfb55b 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -13,6 +13,7 @@ pub mod cf;
+ pub mod chart_data;
+ mod chart_svg;
+ mod clip_html;
++pub use clip_html::has_table_text;
+ pub mod cmd;
+ pub mod display;
+ pub mod fill;
+diff --git a/crates/pdf/src/arabic.rs b/crates/pdf/src/arabic.rs
+index d553b373d84707555e29542afc52bc2e7e196231..569a266ee3454c0ff03dc7efb61053f8ce3f654c 100644
+--- a/crates/pdf/src/arabic.rs
++++ b/crates/pdf/src/arabic.rs
+@@ -607,7 +607,7 @@ impl Subset {
+                     mappings.push(format!("<{code:02X}> {}\n", unicode_string(&glyph.source, false)));
+                 }
+             }
+-            let mut cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /GridCraftArabicUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n".to_string();
++            let mut cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /EmbeddedOutlinesUnicode def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n".to_string();
+             for group in mappings.chunks(100) {
+                 let _ = writeln!(cmap, "{} beginbfchar", group.len());
+                 for mapping in group {
+@@ -619,7 +619,7 @@ impl Subset {
+             out.stream(cmap_id, "", cmap.as_bytes())?;
+             out.object(id,
+                 &format!(
+-                    "<< /Type /Font /Subtype /Type3 /Name /GridCraftArabic /FontBBox [{} {} {} {}] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {procs}>> /Encoding << /Type /Encoding /Differences [1 {names}] >> /FirstChar 1 /LastChar {} /Widths [{widths}] /Resources << >> /ToUnicode {cmap_id} 0 R >>",
++                    "<< /Type /Font /Subtype /Type3 /Name /EmbeddedOutlines /FontBBox [{} {} {} {}] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {procs}>> /Encoding << /Type /Encoding /Differences [1 {names}] >> /FirstChar 1 /LastChar {} /Widths [{widths}] /Resources << >> /ToUnicode {cmap_id} 0 R >>",
+                     n(bounds[0]),
+                     n(bounds[1]),
+                     n(bounds[2]),
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 663be893399c06ee6a21eff1734927aa20139046..ca98131c0bcaab120cbea6e4e788649eca0526dd 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -12,6 +12,7 @@ use super::{
+ };
+ 
+ mod clipboard;
++pub(crate) use clipboard::WaitingPaste;
+ pub(crate) mod composition;
+ mod commands;
+ mod editing;
+@@ -89,6 +90,9 @@ impl SheetApp {
+             chart_cache: Default::default(),
+             clipboard_text_at_copy: None,
+             cut_text: None,
++            unpublished_copy: false,
++            paste_waiting: None,
++            browser_pastes: Default::default(),
+             tab_run: None,
+             macros: macro_ui::MacroUi::default(),
+             started: now_ms(),
+@@ -162,6 +166,7 @@ impl SheetApp {
+         // Files read asynchronously (web file picker, dropped files).
+         self.drop_unanswered_command();
+         self.poll_host_events();
++        self.finish_waiting_paste(ctx);
+         self.poll_async_opens();
+         self.autosave(ctx);
+         self.update_title(ctx);
+diff --git a/crates/ui-egui/src/app/clipboard.rs b/crates/ui-egui/src/app/clipboard.rs
+index dd08ba5a83c4ad4a0c09cfdf1145786840ed5e9e..4430e10fe3e4de92b320c47c75b5d7c395eb39b4 100644
+--- a/crates/ui-egui/src/app/clipboard.rs
++++ b/crates/ui-egui/src/app/clipboard.rs
+@@ -1,4 +1,27 @@
+-use super::{Json, SheetApp, json};
++use super::{Json, SheetApp, json, now_ms};
++use crate::services::{BrowserPaste, ClipboardContent, ClipboardInbox};
++
++/// A paste the user asked for, before the browser has said what is on the clipboard.
++pub(crate) struct WaitingPaste {
++    /// `edit.paste` or `edit.pasteSpecial`, and its parameters.
++    command: &'static str,
++    params: Json,
++    content: ClipboardInbox,
++    since: f64,
++}
++
++#[cfg(test)]
++impl WaitingPaste {
++    pub(super) fn since_long_ago(&mut self) {
++        self.since = 0.0;
++    }
++}
++
++/// How long the browser gets to answer, in milliseconds. (No other input is taken in the meantime, and a browser may ask the
++/// user first.)
++const CLIPBOARD_PATIENCE: f64 = 8000.0;
++/// Paste events of the browser's kept for a grid that never asked for them (they went into a text field).
++const BROWSER_PASTES_KEPT: usize = 32;
+ 
+ impl SheetApp {
+     /// Copy or cut the selected cells to the system clipboard. Engine-only commands keep
+@@ -12,6 +35,7 @@ impl SheetApp {
+         let Some(text) = result.get("text").and_then(Json::as_str) else { return };
+         // The system clipboard gets this copy, so its text decides what Paste pastes.
+         self.clipboard_text_at_copy = None;
++        self.unpublished_copy = false;
+         self.text_field.has_copied(text);
+         self.cut_text = (command == "edit.cut").then(|| text.replace("\r\n", "\n"));
+         if let Some(html) = result.get("html").and_then(Json::as_str)
+@@ -33,19 +57,141 @@ impl SheetApp {
+     /// clipboard is pasted instead, which reports "Nothing to paste.". Other text means the
+     /// clipboard has moved on, so the cut's text is forgotten and pastes normally later.
+     pub fn paste_external(&mut self, text: String) {
+-        if Self::same_clipboard_text(Some(&text), self.cut_text.as_deref()) {
++        if let Some(paste) = self.browser_paste_of(&text) {
++            self.paste_waiting = Some(WaitingPaste { command: "edit.paste", params: json!({}), content: paste.content, since: now_ms() });
++            return self.finish_waiting_paste_if_answered();
++        }
++        if text.is_empty() && !self.is_own_text(&text) {
++            return;
++        }
++        let content = ClipboardContent { text, ..Default::default() };
++        self.paste_content("edit.paste", json!({}), content);
++    }
++
++    /// Whether `text` is what this app's clipboard holds.
++    fn is_own_text(&self, text: &str) -> bool {
++        self.session.clipboard.as_ref().is_some_and(|c| Self::same_clipboard_text(Some(&c.text), Some(text)))
++    }
++
++    /// Pastes what the system clipboard holds with `command`: `edit.paste` or `edit.pasteSpecial`.
++    fn paste_content(&mut self, command: &str, params: Json, mut content: ClipboardContent) {
++        if let Some(editor) = &mut self.editor {
++            // A cell is being typed in: the text goes where its caret is, as Ctrl+V puts it. The sheet can't change under it.
++            return editor.insert_at_caret(content.text.replace("\r\n", "\n").trim_end_matches('\n'));
++        }
++        let own = self.is_own_text(&content.text) && (!content.text.is_empty() || content.pictures.is_empty());
++        if Self::same_clipboard_text(Some(&content.text), self.cut_text.as_deref()) {
+             if self.session.clipboard.is_none() {
+                 return self.run_or_alert("edit.paste", json!({}));
+             }
+         } else {
+             self.cut_text = None;
+         }
+-        let html = self.services.paste_html.as_mut().and_then(|read| read());
+-        let params = match html {
+-            Some(html) => json!({"text": text, "html": html}),
+-            None => json!({"text": text}),
++        if own {
++            return self.run_or_alert(command, params);
++        }
++        if content.text.is_empty() {
++            let table = content.html.as_deref().is_some_and(gridcraft_engine::has_table_text);
++            if !table && !content.pictures.is_empty() {
++                return self.paste_picture_files(command, &params, std::mem::take(&mut content.pictures));
++            }
++            if !table {
++                // Nothing we can read, or nothing at all: what this app has copied.
++                return self.run_or_alert(command, params);
++            }
++        }
++        let html = content.html.take().or_else(|| self.services.paste_html.as_mut().and_then(|read| read()));
++        let mut params = params;
++        if !content.text.is_empty() {
++            params["text"] = Json::String(content.text);
++        }
++        if let Some(html) = html {
++            params["html"] = Json::String(html);
++        }
++        self.run_or_alert(command, params);
++    }
++
++    /// Whether the clipboard can only be read by asking the browser, which answers later.
++    pub(crate) fn reads_clipboard_later(&self) -> bool {
++        self.services.read_clipboard.is_some()
++    }
++
++    /// Paste, or a choice of Paste Special, from the ribbon, a menu or a dialog: of what is on the system clipboard.
++    pub fn paste_command(&mut self, id: &str, params: Json) {
++        let command = if id == "edit.paste" { "edit.paste" } else { "edit.pasteSpecial" };
++        if self.unpublished_copy
++            && self.reads_clipboard_later()
++            && let Some(own) = &self.session.clipboard
++        {
++            let content = ClipboardContent { text: own.text.clone(), ..Default::default() };
++            return self.paste_content(command, params, content);
++        }
++        let Some(read) = &self.services.read_clipboard else {
++            return if command == "edit.paste" { self.paste_from_clipboard() } else { self.run_or_alert(command, params) };
+         };
+-        self.run_or_alert("edit.paste", params);
++        let content = ClipboardInbox::default();
++        read(content.clone());
++        self.paste_waiting = Some(WaitingPaste { command, params, content, since: now_ms() });
++        self.finish_waiting_paste_if_answered();
++    }
++
++    /// Goes on with the paste once the browser has answered, and gives up when it doesn't.
++    pub(super) fn finish_waiting_paste(&mut self, ctx: &egui::Context) {
++        self.finish_waiting_paste_if_answered();
++        let Some(waiting) = &self.paste_waiting else { return };
++        if now_ms() - waiting.since > CLIPBOARD_PATIENCE {
++            self.paste_waiting = None;
++            return self.alert(CLIPBOARD_UNREADABLE.into());
++        }
++        ctx.request_repaint_after(std::time::Duration::from_millis(100));
++    }
++
++    fn finish_waiting_paste_if_answered(&mut self) {
++        let Some(waiting) = &self.paste_waiting else { return };
++        let Some(answer) = waiting.content.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
++        let Some(WaitingPaste { command, params, .. }) = self.paste_waiting.take() else { return };
++        match answer {
++            Ok(content) => self.paste_content(command, params, content),
++            Err(why) => {
++                log::warn!("the browser did not hand over the clipboard: {why}");
++                match &self.session.clipboard {
++                    Some(own) => self.paste_content(command, params, ClipboardContent { text: own.text.clone(), ..Default::default() }),
++                    None => self.alert(CLIPBOARD_UNREADABLE.into()),
++                }
++            }
++        }
++    }
++
++    /// The texts of the paste events the browser has raised since this was last asked.
++    pub(super) fn browser_pastes_reported(&mut self) -> Vec<String> {
++        let Some(pastes) = &self.services.browser_pastes else { return Vec::new() };
++        let mut new: Vec<BrowserPaste> = pastes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..).collect();
++        let texts = new.iter().map(|p| p.text.clone()).collect();
++        self.browser_pastes.extend(new.drain(..));
++        let extra = self.browser_pastes.len().saturating_sub(BROWSER_PASTES_KEPT);
++        self.browser_pastes.drain(..extra);
++        texts
++    }
++
++    /// The browser's paste event behind an `Event::Paste`. The ones before it went into a text field.
++    fn browser_paste_of(&mut self, text: &str) -> Option<BrowserPaste> {
++        let at = self.browser_pastes.iter().position(|p| p.text == text)?;
++        self.browser_pastes.drain(..=at).next_back()
++    }
++
++    /// Pictures that came as files: floating pictures with their top-left corner at the active cell.
++    fn paste_picture_files(&mut self, command: &str, params: &Json, pictures: Vec<(Vec<u8>, String)>) {
++        // (The dialog names every option, those left alone too.)
++        let left_alone = |(name, value): (&String, &Json)| *value == json!(if name == "what" { "all" } else { "none" }) || *value == json!(false);
++        if command != "edit.paste" && !params.as_object().is_none_or(|p| p.iter().all(left_alone)) {
++            return self.alert("What is on the clipboard is a picture: it can only be pasted with Paste.".into());
++        }
++        for (bytes, mime) in pictures {
++            if let Err(e) = check_picture_file(&bytes) {
++                return self.alert(e);
++            }
++            self.run_or_alert("insert.picture", json!({"base64": gridcraft_engine::io::base64_encode(&bytes), "mime": mime}));
++        }
+     }
+ 
+     /// Ribbon and menu Paste: paste the text on the system clipboard, as Cmd/Ctrl+V does. With no
+@@ -53,6 +199,9 @@ impl SheetApp {
+     /// the text that was there when GridCraft last copied without publishing, GridCraft's own
+     /// clipboard is pasted.
+     pub fn paste_from_clipboard(&mut self) {
++        if self.reads_clipboard_later() {
++            return self.paste_command("edit.paste", json!({}));
++        }
+         match self.system_clipboard_text() {
+             Some(text) if self.session.clipboard.is_none() || self.clipboard_text_at_copy.as_ref() != Some(&text) => self.paste_external(text),
+             Some(_) => self.run_or_alert("edit.paste", json!({})),
+@@ -106,6 +255,19 @@ impl SheetApp {
+     }
+ }
+ 
++/// Said when the browser refuses to hand over the clipboard, or never answers.
++const CLIPBOARD_UNREADABLE: &str = "The clipboard couldn't be read. Press Ctrl+V to paste.";
++
++/// Whether a picture file can be pasted: PNG and JPEG are what the sheet can hold.
++fn check_picture_file(bytes: &[u8]) -> Result<(), String> {
++    let format = image::guess_format(bytes).ok().filter(|f| matches!(f, image::ImageFormat::Png | image::ImageFormat::Jpeg));
++    let Some(format) = format else { return Err("Only PNG and JPEG pictures can be pasted.".into()) };
++    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
++        .into_dimensions()
++        .map_err(|_| "The picture on the clipboard can't be read.".to_string())?;
++    check_picture_size(w, h)
++}
++
+ /// Largest clipboard picture pasted, per side and in total (an 8K screenshot fits).
+ const MAX_PICTURE_SIDE: u32 = 16_384;
+ const MAX_PICTURE_PIXELS: u64 = 64 * 1024 * 1024;
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 54605cf8dd70feddd44e5af3cbf296e68dba413d..9d740978f3fc804859d3c41457bf2a0485273fe6 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -11,6 +11,7 @@ impl SheetApp {
+         // that GridCraft's copy is newer while that text is still there.
+         if matches!(id, "edit.copy" | "edit.cut") && r.is_ok() {
+             self.clipboard_text_at_copy = self.system_clipboard_text();
++            self.unpublished_copy = true;
+             self.cut_text = if id == "edit.cut" { self.clipboard_text_at_copy.clone() } else { None };
+         }
+         r
+diff --git a/crates/ui-egui/src/app/keys.rs b/crates/ui-egui/src/app/keys.rs
+index 1facc5a4f0fe969719bdbcfb7f3e04f5f414c53d..7b80f6668e9469f6c1bb969967d1f89664bc6897 100644
+--- a/crates/ui-egui/src/app/keys.rs
++++ b/crates/ui-egui/src/app/keys.rs
+@@ -45,7 +45,11 @@ impl SheetApp {
+                     {
+                         self.grid.last_border = preset.to_string();
+                     }
+-                    self.run_or_alert(id, params);
++                    if id == "edit.pasteSpecial" {
++                        self.paste_command(id, params);
++                    } else {
++                        self.run_or_alert(id, params);
++                    }
+                 }
+                 keytips::Action::Dialog(name) => self.open_dialog(name, json!({})),
+                 keytips::Action::DialogWith(name, params) => self.open_dialog(name, serde_json::from_str(params).unwrap_or_else(|_| json!({}))),
+diff --git a/crates/ui-egui/src/app/keystrokes.rs b/crates/ui-egui/src/app/keystrokes.rs
+index c1dcfafd74449a8f6a9a80df3d2cd1ce4b61612b..78a4ea3497ab60d9d53849ccb24f0058aef87b30 100644
+--- a/crates/ui-egui/src/app/keystrokes.rs
++++ b/crates/ui-egui/src/app/keystrokes.rs
+@@ -149,8 +149,24 @@ fn paste_what_was_copied(events: &mut Vec<Event>, copied: &str) {
+     for event in events.iter_mut().filter(|e| is_paste(e)) {
+         *event = Event::Paste(copied.replace("\r\n", "\n"));
+     }
+-    if copied.is_empty() {
+-        events.retain(|e| !is_paste(e));
++}
++
++/// eframe reports no paste when the clipboard holds no text: a picture, a table that is only HTML, blank cells of our own.
++/// `pastes` are the texts of the paste events that the browser raised since the last frame, in order.
++fn report_pastes_without_text(events: &mut Vec<Event>, pastes: &[String]) {
++    let mut at = 0;
++    for text in pastes {
++        let rest = &events[at..];
++        if !text.is_empty() {
++            // (Reported, or the window was told of the paste before it had the keyboard.)
++            at += rest.iter().position(|e| matches!(e, Event::Paste(t) if t == text)).map_or(0, |i| i + 1);
++            continue;
++        }
++        let is_key = |e: &Event| matches!(e, Event::Key { key: Key::V | Key::Insert | Key::Paste, pressed: true, .. });
++        let after_key = rest.iter().enumerate().position(|(i, e)| is_key(e) && !matches!(rest.get(i + 1), Some(Event::Paste(_))));
++        at = after_key.map_or(events.len(), |i| at + i + 1);
++        events.insert(at, Event::Paste(String::new()));
++        at += 1;
+     }
+ }
+ 
+@@ -160,6 +176,10 @@ impl SheetApp {
+         let text_field = self.text_field.clone();
+         text_field.watch(ctx);
+         let mut text_field = text_field.lock();
++        let pastes = self.browser_pastes_reported();
++        if raw.focused {
++            report_pastes_without_text(&mut raw.events, &pastes);
++        }
+         text_field.reported(&raw.events);
+         let mut waiting = std::mem::take(&mut self.held_input);
+         waiting.append(&mut raw.events);
+@@ -185,8 +205,8 @@ impl SheetApp {
+         let now = if hidden {
+             // No pass is run: eframe takes these back and offers them again, before anything newer.
+             waiting.len()
+-        } else if undrawn || new_owner || self.host.save_key.is_some() {
+-            // (The last: it saves what was typed before the save's key.)
++        } else if undrawn || new_owner || self.host.save_key.is_some() || self.paste_waiting.is_some() {
++            // (The last two: it saves what was typed before the save's key, and pastes where the paste was asked for.)
+             0
+         } else {
+             let length = next_step(&waiting, on_grid);
+diff --git a/crates/ui-egui/src/app/keystrokes/tests.rs b/crates/ui-egui/src/app/keystrokes/tests.rs
+index b696d17f0aaf217c52c52b9a555706c0b5c10ec9..49e7c0f0af0c98001a2e406c68e938550f59d2b8 100644
+--- a/crates/ui-egui/src/app/keystrokes/tests.rs
++++ b/crates/ui-egui/src/app/keystrokes/tests.rs
+@@ -2,6 +2,9 @@ use egui::ImeEvent;
+ 
+ use super::super::super::{Services, Session, theme};
+ use super::*;
++use serde_json::{Value as Json, json};
++
++mod browser_clipboard;
+ 
+ /// What a hand on the keyboard makes eframe report, a list for each event of the browser. In a line of what is typed, a
+ /// run of capitals is one hold of Shift, a syllable of Hangul is composed letter by letter, and `KEYS` stand for keys.
+diff --git a/crates/ui-egui/src/app/keystrokes/tests/browser_clipboard.rs b/crates/ui-egui/src/app/keystrokes/tests/browser_clipboard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce4ed0aaf95563edbb058adc0a2713e04857dfcb
+--- /dev/null
++++ b/crates/ui-egui/src/app/keystrokes/tests/browser_clipboard.rs
+@@ -0,0 +1,293 @@
++//! Pasting in the browser: it says what is on the clipboard in its own time (the ribbon, menus and dialogs), or in an event of
++//! which eframe reports only the text (Ctrl+V).
++
++use std::cell::RefCell;
++use std::rc::Rc;
++
++use super::super::super::super::{BrowserPaste, BrowserPastes, ClipboardContent, ClipboardInbox};
++use super::*;
++
++const TABLE: &str = r##"<table><tr><td style="background:#FFFF00;font-weight:700" x:num="1500">₩1,500</td><td>나</td></tr></table>"##;
++
++struct Browser {
++    desk: Desk,
++    /// What the system clipboard holds, or why the browser won't tell.
++    clipboard: Rc<RefCell<Result<ClipboardContent, String>>>,
++    asked: Rc<RefCell<Vec<ClipboardInbox>>>,
++    pastes: BrowserPastes,
++}
++
++fn text(text: &str) -> ClipboardContent {
++    ClipboardContent { text: text.into(), ..Default::default() }
++}
++
++fn picture() -> ClipboardContent {
++    let mut png = Vec::new();
++    image::RgbaImage::new(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
++    ClipboardContent { html: Some("<img src='x'>".into()), pictures: vec![(png, "image/png".into())], ..Default::default() }
++}
++
++impl Browser {
++    fn with(content: ClipboardContent) -> Self {
++        let mut desk = Desk::new();
++        let clipboard = Rc::new(RefCell::new(Ok(content)));
++        let asked = Rc::new(RefCell::new(Vec::new()));
++        let pastes = BrowserPastes::default();
++        let (copied, asks) = (clipboard.clone(), asked.clone());
++        desk.app.services.copy_html = Some(Box::new(move |html, text| {
++            *copied.borrow_mut() = Ok(ClipboardContent { text: text.into(), html: Some(html.into()), pictures: Vec::new() });
++            Ok(())
++        }));
++        desk.app.services.read_clipboard = Some(Box::new(move |inbox| asks.borrow_mut().push(inbox)));
++        desk.app.services.browser_pastes = Some(pastes.clone());
++        Self { desk, clipboard, asked, pastes }
++    }
++
++    fn answer(&self) {
++        for inbox in self.asked.borrow_mut().drain(..) {
++            *inbox.lock().unwrap() = Some(self.clipboard.borrow().clone());
++        }
++    }
++
++    /// A choice of the ribbon, a menu or a dialog, answered a few frames later.
++    fn choose(&mut self, id: &str, params: Json) -> String {
++        self.desk.app.paste_command(id, params);
++        self.desk.frame(vec![]);
++        self.desk.frame(vec![]);
++        self.answer();
++        self.desk.drain();
++        self.desk.shown()
++    }
++
++    fn select(&mut self, range: &str) {
++        self.desk.app.run("selection.set", json!({"range": range})).unwrap();
++    }
++
++    fn key(key: Key) -> Vec<Event> {
++        [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND }).into()
++    }
++
++    /// Ctrl+V: the browser raises its paste event, and eframe reports it if there is text.
++    fn ctrl_v(&mut self) -> Vec<Event> {
++        let content = self.clipboard.borrow().clone();
++        let text = content.as_ref().map(|c| c.text.clone()).unwrap_or_default();
++        let mut events = Self::key(Key::V);
++        if !text.is_empty() {
++            events.insert(1, Event::Paste(text.clone()));
++            self.desk.clipboard.clone_from(&text);
++        }
++        let inbox = ClipboardInbox::default();
++        if content.as_ref().is_ok_and(|c| c.pictures.is_empty()) {
++            *inbox.lock().unwrap() = Some(content);
++        } else {
++            self.asked.borrow_mut().push(inbox.clone());
++        }
++        self.pastes.lock().unwrap().push_back(BrowserPaste { text, content: inbox });
++        events
++    }
++
++    fn pictures(&self) -> usize {
++        self.desk.app.session.active().unwrap().wb.sheets[0].images.len()
++    }
++
++    fn style(&self, a1: &str) -> gridcraft_engine::model::Style {
++        let wb = &self.desk.app.session.active().unwrap().wb;
++        wb.styles.get(wb.sheets[0].style_id(crate::CellRef::parse(a1).unwrap())).clone()
++    }
++
++    /// The message shown, which is then closed.
++    fn message(&mut self) -> Option<String> {
++        self.desk.app.message.take().map(|m| m.1)
++    }
++}
++
++#[test]
++fn typing_waits_behind_a_paste_the_browser_has_not_answered() {
++    let mut b = Browser::with(text("가\t2"));
++    b.desk.app.paste_command("edit.paste", json!({}));
++    let mut hand = Hand::default();
++    hand.type_line("→→x⏎서울⏎");
++    for events in hand.reported {
++        b.desk.frame(events);
++    }
++    assert_eq!(b.desk.shown(), "", "nothing goes into the cells before the paste does");
++    b.answer();
++    b.desk.drain();
++    assert_eq!(b.desk.shown(), "A1=가 B1=2 C1=x C2=서울");
++}
++
++#[test]
++fn every_choice_pastes_what_another_program_copied() {
++    for (id, params, shown) in [
++        ("edit.paste", json!({}), "B2=₩1,500 C2=나"),
++        ("edit.pasteSpecial", json!({"what": "values"}), "B2=₩1,500 C2=나"),
++        ("edit.pasteSpecial", json!({"what": "formulas"}), "B2=₩1,500 C2=나"),
++        ("edit.pasteSpecial", json!({"what": "all", "transpose": true}), "B2=₩1,500 B3=나"),
++        ("edit.pasteSpecial", json!({"what": "formats"}), ""),
++    ] {
++        for content in [ClipboardContent { html: Some(TABLE.into()), ..text("₩1,500\t나") }, ClipboardContent { html: Some(TABLE.into()), ..text("") }] {
++            let mut b = Browser::with(content);
++            b.select("B2");
++            assert_eq!(b.choose(id, params.clone()), shown, "{params}");
++            let formats = params["what"] == "formats";
++            assert_eq!(b.style("B2").font.bold, formats, "{params}");
++            assert!(b.style("B2").num_fmt.as_str().contains('₩'), "{params}: the number behind the text");
++        }
++        // An older copy of the app's own does not come in between.
++        let mut b = Browser::with(text(""));
++        b.desk.app.session.execute("cell.set", json!({"cell": "A1", "input": "old"})).unwrap();
++        b.desk.app.copy_to_clipboard(&b.desk.ctx.clone(), "edit.copy");
++        *b.clipboard.borrow_mut() = Ok(text("새\t것"));
++        b.select("B2");
++        let shown = b.choose(id, params.clone());
++        assert_eq!(shown.contains("새") && !shown.contains("B2=old"), params["what"] != "formats", "{params}: {shown}");
++        assert_eq!(b.message().is_some(), params["what"] == "formats", "{params}: plain text has no formatting");
++    }
++}
++
++#[test]
++fn every_choice_pastes_the_apps_own_cells_as_cells() {
++    for (id, params, shown) in [
++        ("edit.paste", json!({}), "A1=5 C1=5 A2=10 C2=10"),
++        ("edit.pasteSpecial", json!({"what": "values"}), "A1=5 C1=5 A2=10 C2=10"),
++        ("edit.pasteSpecial", json!({"what": "formulas"}), "A1=5 C1=5 A2=10 C2=10"),
++        ("edit.pasteSpecial", json!({"what": "all", "transpose": true}), "A1=5 C1=5 D1=10 A2=10"),
++        ("edit.pasteSpecial", json!({"what": "formats"}), "A1=5 A2=10"),
++    ] {
++        let mut b = Browser::with(text("elsewhere"));
++        b.desk.app.session.execute("range.setValues", json!({"range": "A1", "values": [[5], ["=A1*2"]]})).unwrap();
++        b.desk.app.session.execute("home.bold", json!({"range": "A1:A2"})).unwrap();
++        b.select("A1:A2");
++        b.desk.app.copy_to_clipboard(&b.desk.ctx.clone(), "edit.copy");
++        // Windows hands text back with CRLF.
++        if let Ok(c) = b.clipboard.borrow_mut().as_mut() {
++            c.text = c.text.replace("\r\n", "\n").replace('\n', "\r\n");
++        }
++        b.select("C1");
++        assert_eq!(b.choose(id, params.clone()), shown, "{params}");
++        let at = if params["transpose"] == true { "D1" } else { "C2" };
++        let d = b.desk.app.session.active().unwrap();
++        let has_formula = d.wb.sheets[0].cell(crate::CellRef::parse(at).unwrap()).is_some_and(|c| c.formula.is_some());
++        assert_eq!(has_formula, !matches!(params["what"].as_str(), Some("values" | "formats")), "{params}");
++        assert_eq!(b.style(at).font.bold, !matches!(params["what"].as_str(), Some("values" | "formulas")), "{params}");
++    }
++}
++
++#[test]
++fn pictures_are_pasted_by_the_ribbon_and_by_ctrl_v() {
++    let mut b = Browser::with(picture());
++    assert_eq!(b.choose("edit.paste", json!({})), "");
++    assert_eq!(b.pictures(), 1);
++    b.choose("edit.pasteSpecial", json!({"what": "all", "operation": "none", "skipBlanks": false, "transpose": false}));
++    assert_eq!((b.pictures(), b.message()), (2, None));
++    b.choose("edit.pasteSpecial", json!({"what": "values"}));
++    assert_eq!((b.pictures(), b.message().is_some()), (2, true));
++    let paste = b.ctrl_v();
++    b.desk.frame(paste);
++    b.desk.frame(vec![]);
++    b.answer();
++    b.desk.drain();
++    assert_eq!((b.pictures(), b.message()), (3, None));
++    *b.clipboard.borrow_mut() = Ok(ClipboardContent { pictures: vec![(b"GIF89a".to_vec(), "image/gif".into())], ..Default::default() });
++    b.choose("edit.paste", json!({}));
++    assert_eq!((b.pictures(), b.message().as_deref()), (3, Some("Only PNG and JPEG pictures can be pasted.")));
++}
++
++#[test]
++fn ctrl_v_brings_the_html_and_the_table_without_text() {
++    for text_there in [true, false] {
++        let mut b = Browser::with(ClipboardContent { html: Some(TABLE.into()), ..text(if text_there { "₩1,500\t나" } else { "" }) });
++        let mut events = b.ctrl_v();
++        events.extend(Browser::key(Key::B));
++        b.desk.frame(events);
++        b.desk.drain();
++        assert_eq!(b.desk.shown(), "A1=₩1,500 B1=나", "{text_there}");
++        let value = b.desk.app.session.active().unwrap().wb.sheets[0].value(crate::CellRef::parse("A1").unwrap());
++        assert!(value.is_number() && b.style("A1").font.bold && b.style("B1").font.bold, "{text_there}: then Ctrl+B is for what was pasted");
++    }
++}
++
++#[test]
++fn cut_then_paste_loses_nothing() {
++    for by_key in [true, false] {
++        let mut b = Browser::with(text("elsewhere"));
++        b.desk.app.session.execute("range.setValues", json!({"range": "A1", "values": [[5], ["=A1*2"]]})).unwrap();
++        let paste = |b: &mut Browser, at: &str| {
++            b.select(at);
++            if by_key {
++                let events = b.ctrl_v();
++                b.desk.frame(events);
++                b.desk.drain();
++                b.desk.shown()
++            } else {
++                b.choose("edit.paste", json!({}))
++            }
++        };
++        b.select("A1:A2");
++        b.desk.app.copy_to_clipboard(&b.desk.ctx.clone(), "edit.cut");
++        assert_eq!(b.desk.shown(), "A1=5 A2=10", "it stays until it is pasted");
++        // Values, formats and the like of cut cells: refused, and the cells stay.
++        for params in [json!({"what": "values"}), json!({"what": "formats"}), json!({"what": "all", "transpose": true})] {
++            b.select("C1");
++            b.desk.app.paste_command("edit.pasteSpecial", params);
++            b.answer();
++            b.desk.drain();
++            assert!(b.message().is_some());
++            assert_eq!(b.desk.shown(), "A1=5 A2=10");
++        }
++        assert_eq!(paste(&mut b, "C1"), "C1=5 C2=10");
++        // Once pasted, the text it left on the clipboard is not pasted over anything.
++        assert_eq!(paste(&mut b, "C2"), "C1=5 C2=10 message Nothing to paste.");
++        b.message();
++        // A blank cell that is only coloured: there is no text on the clipboard.
++        b.desk.app.session.execute("home.fillColor", json!({"range": "E1", "color": "#FF0000"})).unwrap();
++        b.select("E1");
++        b.desk.app.copy_to_clipboard(&b.desk.ctx.clone(), "edit.cut");
++        paste(&mut b, "F1");
++        assert_eq!(b.message(), None);
++        assert_ne!(b.style("F1").fill, b.style("E1").fill, "{by_key}: the colour went along");
++    }
++}
++
++#[test]
++fn a_clipboard_that_cannot_be_read_is_said_so_and_holds_nothing_up() {
++    let mut b = Browser::with(text(""));
++    *b.clipboard.borrow_mut() = Err("NotAllowedError".into());
++    b.choose("edit.paste", json!({}));
++    assert!(b.message().is_some_and(|m| m.contains("Ctrl+V")));
++    // It never answers.
++    b.desk.app.paste_command("edit.paste", json!({}));
++    b.desk.app.paste_waiting.as_mut().unwrap().since_long_ago();
++    let mut hand = Hand::default();
++    hand.type_line("x⏎");
++    b.desk.frame(vec![]);
++    assert!(b.message().is_some());
++    b.desk.frame(hand.reported.concat());
++    b.desk.drain();
++    assert_eq!(b.desk.shown(), "A1=x");
++    b.answer();
++    b.desk.drain();
++    assert_eq!(b.desk.shown(), "A1=x", "too late");
++    // The app's own copy never got to the system clipboard.
++    b.select("A1");
++    b.desk.app.copy_to_clipboard(&b.desk.ctx.clone(), "edit.copy");
++    *b.clipboard.borrow_mut() = Err("not written".into());
++    b.select("B1");
++    assert_eq!(b.choose("edit.paste", json!({})), "A1=x B1=x");
++}
++
++#[test]
++fn a_paste_chosen_while_a_cell_is_typed_in_goes_into_its_text() {
++    let mut b = Browser::with(text("붙임\r\n"));
++    let mut hand = Hand::default();
++    hand.type_line("ab");
++    for events in hand.reported {
++        b.desk.frame(events);
++    }
++    assert_eq!(b.choose("edit.paste", json!({})), "editing ab붙임");
++    let mut hand = Hand::default();
++    hand.type_line("c⏎");
++    b.desk.frame(hand.reported.concat());
++    b.desk.drain();
++    assert_eq!(b.desk.shown(), "A1=ab붙임c");
++}
+diff --git a/crates/ui-egui/src/dialogs/show.rs b/crates/ui-egui/src/dialogs/show.rs
+index edc1faaa3bc77e69ba7a3352d273a44ad631a8fe..a02188f3504e3dc2827a9590295e7f5c7985d92b 100644
+--- a/crates/ui-egui/src/dialogs/show.rs
++++ b/crates/ui-egui/src/dialogs/show.rs
+@@ -467,7 +467,11 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+         app.message = Some((d.title.clone(), crate::clean_error(&e)));
+         confirm = false;
+     }
+-    if confirm && let Some(cmd) = d.command {
++    if confirm && d.name == "pasteSpecial" && app.reads_clipboard_later() {
++        // The browser has yet to say what there is to paste: what goes wrong then is told in a message.
++        app.paste_command("edit.pasteSpecial", build_params(&d));
++        open = false;
++    } else if confirm && let Some(cmd) = d.command {
+         let params = build_params(&d);
+         match app.run(cmd, params) {
+             Ok(r) => {
+diff --git a/crates/ui-egui/src/i18n/ko_messages.rs b/crates/ui-egui/src/i18n/ko_messages.rs
+index f3dfe4a6b25cc5db7b7f94f746849a87345c6d08..47344902e7ae43a094c6102727e2666b337df31b 100644
+--- a/crates/ui-egui/src/i18n/ko_messages.rs
++++ b/crates/ui-egui/src/i18n/ko_messages.rs
+@@ -3,6 +3,40 @@
+ //! specific one goes first. A value may itself be a message.
+ 
+ pub(super) const MESSAGES: &[(&str, &str)] = &[
++    // Pasting.
++    ("Nothing to paste.", "붙여넣을 것이 없습니다."),
++    ("Cut cells can only be pasted with Paste. To use Paste Special, copy them instead.", "잘라낸 셀은 [붙여넣기]로만 붙여넣을 수 있습니다. 선택하여 붙여넣으려면 잘라내지 말고 복사하세요."),
++    (
++        "The cut cells and the paste area aren't the same size and shape: select one cell, or an area the size of the cut cells.",
++        "잘라낸 셀과 붙여넣을 영역의 크기가 다릅니다. 셀 하나를 고르거나 잘라낸 셀과 같은 크기로 고르세요.",
++    ),
++    ("The cut area can't be pasted into rows the filter hides.", "필터로 숨은 행에는 잘라낸 셀을 붙여넣을 수 없습니다."),
++    (
++        "The cut area can only be pasted as it is: paste it without Transpose or Skip Blanks, into one cell.",
++        "잘라낸 셀은 그대로만 붙여넣을 수 있습니다. 행/열 바꿈이나 내용 있는 셀만 붙여넣기 없이, 셀 하나를 골라 붙여넣으세요.",
++    ),
++    ("The copied cells don't fit here: paste them where the whole copied area fits on the sheet.", "복사한 셀이 시트를 벗어납니다. 복사한 영역 전체가 들어가는 자리에 붙여넣으세요."),
++    ("This action won't work on multiple selections.", "여러 영역을 함께 선택했을 때는 쓸 수 없습니다."),
++    ("Too many cells to paste as links at once.", "한 번에 연결하여 붙여넣기에는 셀이 너무 많습니다."),
++    ("The copied sheet no longer exists.", "복사하거나 잘라낸 시트가 없습니다. 셀을 다시 복사하거나 잘라내세요."),
++    ("The cut rows or columns can't be inserted inside themselves.", "잘라낸 행이나 열을 그 안에 삽입할 수는 없습니다."),
++    (
++        "Insert Cut Cells works on whole rows or columns; cut whole rows or columns, or use Paste.",
++        "잘라낸 셀 삽입은 행이나 열 전체를 잘라냈을 때만 됩니다. 행이나 열 전체를 잘라내거나 [붙여넣기]를 쓰세요.",
++    ),
++    ("The copy area is the whole sheet; there is no room to insert it.", "시트 전체를 복사했으므로 삽입할 자리가 없습니다."),
++    (
++        "What is on the clipboard was copied in another program, so it can't be linked to: paste it with Paste.",
++        "클립보드에는 다른 프로그램에서 복사한 내용이 있어 연결할 수 없습니다. [붙여넣기]를 쓰세요.",
++    ),
++    (
++        "What is on the clipboard was copied in another program: it has no notes, validation rules or column widths to paste.",
++        "클립보드에는 다른 프로그램에서 복사한 내용이 있어 붙여넣을 메모 · 유효성 검사 · 열 너비가 없습니다.",
++    ),
++    ("What is on the clipboard has no formatting to paste.", "클립보드의 내용에 붙여넣을 서식이 없습니다."),
++    ("What is on the clipboard is a picture: it can only be pasted with Paste.", "클립보드에는 그림이 있습니다. 그림은 [붙여넣기]로만 붙여넣을 수 있습니다."),
++    ("The clipboard couldn't be read. Press Ctrl+V to paste.", "클립보드를 읽지 못했습니다. Ctrl+V 를 눌러 붙여넣으세요."),
++    ("Only PNG and JPEG pictures can be pasted.", "PNG 와 JPEG 그림만 붙여넣을 수 있습니다."),
+     // Formulas.
+     ("There's a problem with this formula: formula is longer than {limit} characters{more}", "수식이 너무 깁니다. {limit}자까지 쓸 수 있습니다."),
+     ("There's a problem with this formula: too many arguments{more}", "수식의 함수에 인수가 너무 많습니다."),
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 45d0d48d2d8ad60e0c1a395e4a07e8b84b8f2386..766f877fe18927d058580034434e7302f2c8ccf6 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -89,7 +89,7 @@ mod services;
+ mod state;
+ 
+ pub use clock::{monotonic_ms, now_ms};
+-pub use services::{Chrome, HostEvent, HostEvents, Inbox, Services};
++pub use services::{BrowserPaste, BrowserPastes, Chrome, ClipboardContent, ClipboardInbox, HostEvent, HostEvents, Inbox, Services};
+ pub use state::{NoticeKind, OpenWindow, SaveAnswer, SheetView};
+ pub mod desktop_theme;
+ 
+@@ -345,6 +345,13 @@ pub struct SheetApp {
+     /// text noted for an unpublished cut); `None` after a copy, or once the clipboard is seen
+     /// holding other text. Once the cut has been pasted, Paste leaves this text alone.
+     cut_text: Option<String>,
++    /// The last copy or cut was made by a macro or the page's API and is not on the system clipboard: with a clipboard that
++    /// can't be read at once there is nothing to compare, so the ribbon's Paste takes that copy.
++    unpublished_copy: bool,
++    /// A paste that waits for the browser to say what is on the clipboard (`app/clipboard.rs`).
++    paste_waiting: Option<app::WaitingPaste>,
++    /// What came with the browser's paste events that the grid hasn't pasted (yet).
++    browser_pastes: std::collections::VecDeque<services::BrowserPaste>,
+     /// A run of Tabs: (doc uid, sheet, column it started in, cell the last Tab landed on).
+     /// Enter on that cell goes to the next row in the starting column, as in Excel (#911).
+     tab_run: Option<(u64, usize, u32, CellRef)>,
+diff --git a/crates/ui-egui/src/ribbon/controls.rs b/crates/ui-egui/src/ribbon/controls.rs
+index cc9c468f4d7dccfa2dd69d0cd9019f40293bd663..0c2a40cd123a66c4665e29ce71c28f83185c0ba7 100644
+--- a/crates/ui-egui/src/ribbon/controls.rs
++++ b/crates/ui-egui/src/ribbon/controls.rs
+@@ -287,8 +287,8 @@ pub(super) fn menu_items(app: &mut SheetApp, ui: &mut Ui, items: &[(&str, &str,
+         if response.clicked() {
+             if let Some(d) = id.strip_prefix("dialog:") {
+                 app.open_dialog(d, p.clone());
+-            } else if *id == "edit.paste" {
+-                app.paste_from_clipboard();
++            } else if matches!(*id, "edit.paste" | "edit.pasteSpecial") {
++                app.paste_command(id, p.clone());
+             } else {
+                 act(app, id, p.clone());
+             }
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index 2aa4d16725b572ee5a0305611d0fce0561391754..281b011c3fbafbe742f5c3667243c1764c673061 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -37,6 +37,12 @@ pub struct Services {
+     /// Read the picture on the system clipboard for the ribbon and menu Paste commands when it
+     /// holds no text (Cmd/Ctrl+V gets it from egui's `Event::PasteImage`).
+     pub paste_image: Option<Box<dyn FnMut() -> Option<image::RgbaImage>>>,
++    /// Web: read the system clipboard for the ribbon and menu Paste commands. The browser answers later, in the inbox; until
++    /// then the app takes no other input.
++    pub read_clipboard: Option<Box<dyn Fn(ClipboardInbox)>>,
++    /// Web: what came with the browser's paste events (Ctrl+V), the oldest first. egui's `Event::Paste` carries the text
++    /// alone, and nothing is reported when there is none.
++    pub browser_pastes: Option<BrowserPastes>,
+     /// Host mode (`app::hosted`): hand the workbook itself to the page that keeps the files. `download` then carries only
+     /// copies (PDF, CSV, HTML, Save a Copy).
+     pub host_save: Option<HostSave>,
+@@ -57,6 +63,26 @@ pub struct Services {
+     pub print: Option<PrintPdf>,
+ }
+ 
++/// What the system clipboard holds.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct ClipboardContent {
++    pub text: String,
++    pub html: Option<String>,
++    /// Pictures: the bytes of a file and its type (`image/png`).
++    pub pictures: Vec<(Vec<u8>, String)>,
++}
++
++/// Where the browser puts what it read, or why it couldn't.
++pub type ClipboardInbox = std::sync::Arc<std::sync::Mutex<Option<Result<ClipboardContent, String>>>>;
++
++/// A paste event of the browser's. Its text is known at once, the bytes of a picture come later.
++pub struct BrowserPaste {
++    pub text: String,
++    pub content: ClipboardInbox,
++}
++
++pub type BrowserPastes = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<BrowserPaste>>>;
++
+ /// Shared queue of files read asynchronously (browser file picker, drag and drop).
+ pub type Inbox = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+ 

@@ -32,6 +32,7 @@ pub mod text_pm;
 pub mod text_office;
 pub mod text_update;
 pub mod text_bundled_editor;
+pub mod text_office_app;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {

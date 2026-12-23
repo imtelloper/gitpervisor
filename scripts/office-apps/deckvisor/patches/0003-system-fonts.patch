@@ -1,0 +1,783 @@
+The page's language, theme and fonts.
+
+- The web shell reads `globalThis.gpvOffice` (`lang`, `theme`, `uiFonts`) and `queryLocalFonts()`. Language and theme are defaults: a choice
+  the user saved wins.
+- No font is built in. The interface is drawn in `uiFonts`, or in a Latin face of the system when the page has none (page.rs
+  `font_definitions`), and eframe has the browser draw what those lack. craft-ui's own font stack, which embeds Inter and egui's faces, is
+  not used on wasm32. `line-face.ttf` has no letters; it keeps the row height craft-ui's controls are laid out for.
+- Documents: `crates/fonts/src/page.rs` offers the system's families by name and reads a family's files when text first asks for it; pictures
+  drawn meanwhile in a stand-in are drawn again (`epoch`). A face answers to every language's name of its family (맑은 고딕).
+
+---
+diff --git a/apps/deckcraft-web/src/fonts.rs b/apps/deckcraft-web/src/fonts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..85ba8055cef069b37ad9f4a2a0f5a4012e931026
+--- /dev/null
++++ b/apps/deckcraft-web/src/fonts.rs
+@@ -0,0 +1,118 @@
++//! The operating system's fonts. The page puts two things on `globalThis` before it starts the app:
++//!
++//! - `gpvOffice.uiFonts`: `[{ name, index, bytes }]`, faces with Hangul (and Latin letters) that the interface is drawn in.
++//!   They serve documents as well. When the page has none, a Latin face of the list below takes their place.
++//! - `queryLocalFonts()`: every installed face by name, each with a `blob()` that reads its file. Files are read when a
++//!   presentation's text asks for the family (`deckcraft_fonts::page`).
++
++use std::cell::RefCell;
++
++use deckcraft_fonts::page::{self, PageFace};
++use deckcraft_ui_egui::page::UiFace;
++use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
++use wasm_bindgen::{JsCast as _, JsValue};
++use wasm_bindgen_futures::JsFuture;
++
++/// The largest font file read. A CJK collection is up to about 80 MB.
++const MAX_FONT_BYTES: f64 = 128.0 * 1024.0 * 1024.0;
++
++thread_local! {
++    /// The page's faces, by the number `deckcraft_fonts::page` asks for them with.
++    static LOCAL: RefCell<Vec<JsValue>> = const { RefCell::new(Vec::new()) };
++}
++
++fn get(object: &JsValue, key: &str) -> JsValue {
++    Reflect::get(object, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
++}
++
++fn text(object: &JsValue, key: &str) -> String {
++    get(object, key).as_string().unwrap_or_default()
++}
++
++/// Calls `object.method()` and awaits its promise.
++async fn call(object: &JsValue, method: &str) -> Result<JsValue, JsValue> {
++    let function: Function = get(object, method).dyn_into()?;
++    let promise: Promise = function.call0(object)?.dyn_into()?;
++    JsFuture::from(promise).await
++}
++
++/// The page's settings object, `undefined` when it set none.
++pub fn settings() -> JsValue {
++    get(&js_sys::global(), "gpvOffice")
++}
++
++/// The faces for the interface, which documents without a readable font of their own fall back to as well. `Err`: the page
++/// gave none that can be read, and nothing could be drawn. Call it before anything asks for a font.
++pub async fn install_interface_fonts() -> Result<Vec<UiFace>, String> {
++    let mut faces = Vec::new();
++    for font in Array::from(&get(&settings(), "uiFonts")).iter() {
++        if let Ok(bytes) = get(&font, "bytes").dyn_into::<Uint8Array>() {
++            add_face(&mut faces, text(&font, "name"), get(&font, "index").as_f64().unwrap_or(0.0) as u32, bytes.to_vec());
++        }
++    }
++    if faces.is_empty() {
++        for (id, name) in page::latin_interface_faces() {
++            let Some(face) = LOCAL.with_borrow(|faces| faces.get(id).cloned()) else { continue };
++            match read(face).await {
++                Ok(bytes) => add_face(&mut faces, name, 0, bytes),
++                Err(e) => log::warn!("font {name}: {e:?}"),
++            }
++        }
++    }
++    let base = faces.first().ok_or("the system offers no font the interface can be drawn in")?;
++    page::set_base_font(base.bytes, base.index);
++    Ok(faces)
++}
++
++fn add_face(faces: &mut Vec<UiFace>, name: String, index: u32, bytes: Vec<u8>) {
++    if !page::is_font(&bytes, index) {
++        log::warn!("font {name}: not a font file");
++        return;
++    }
++    // The interface and the documents read it as long as the app runs.
++    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
++    page::add_static_font(bytes);
++    let bold = name.to_ascii_lowercase().contains("bold");
++    faces.push(UiFace { name, bold, bytes, index });
++}
++
++/// Offers the installed faces to documents, by name.
++pub async fn offer_local_fonts() {
++    let list = match call(&js_sys::global(), "queryLocalFonts").await {
++        Ok(list) => Array::from(&list),
++        Err(e) => {
++            log::warn!("queryLocalFonts: {e:?}");
++            return;
++        }
++    };
++    let faces: Vec<JsValue> = list.iter().collect();
++    page::offer(faces.iter().enumerate().map(|(id, face)| PageFace {
++        family: text(face, "family"),
++        style: text(face, "style"),
++        postscript_name: text(face, "postscriptName"),
++        id,
++    }));
++    LOCAL.set(faces);
++}
++
++async fn read(face: JsValue) -> Result<Vec<u8>, JsValue> {
++    let blob: web_sys::Blob = call(&face, "blob").await?.dyn_into()?;
++    if blob.size() > MAX_FONT_BYTES {
++        return Err(JsValue::from_str("the font file is too large"));
++    }
++    let buffer = JsFuture::from(blob.array_buffer()).await?;
++    Ok(Uint8Array::new(&buffer).to_vec())
++}
++
++/// Reads the files text has asked for since the last frame.
++pub fn read_wanted(ctx: &egui::Context) {
++    for wanted in page::take_wanted() {
++        let Some(face) = LOCAL.with_borrow(|faces| faces.get(wanted.id).cloned()) else { continue };
++        let ctx = ctx.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let bytes = read(face).await.inspect_err(|e| log::warn!("font {}: {e:?}", wanted.family)).ok();
++            page::deliver(&wanted.family, bytes);
++            ctx.request_repaint();
++        });
++    }
++}
+diff --git a/crates/engine/src/fonts.rs b/crates/engine/src/fonts.rs
+index 3d99d3f57258f66397a159685b0e12d6b86e42ad..65839ef2c66d1b58cdb6b0a17c865c89c4968e5c 100644
+--- a/crates/engine/src/fonts.rs
++++ b/crates/engine/src/fonts.rs
+@@ -35,7 +35,12 @@ pub fn install_embedded_fonts(p: &Presentation) {
+ pub fn missing_fonts(p: &Presentation) -> Vec<String> {
+     let db = FontDb::global();
+     // used_fonts is already free of case-insensitive duplicates.
+-    let mut out: Vec<String> = used_fonts(p).into_iter().filter(|f| !f.starts_with('.') && !db.has_family(f)).collect();
++    let used = used_fonts(p);
++    // In a page the files come later: asking now fetches them before the slides are shown, not one by one.
++    for family in &used {
++        let _ = db.document_face(family, "Regular");
++    }
++    let mut out: Vec<String> = used.into_iter().filter(|f| !f.starts_with('.') && !db.has_family(f)).collect();
+     out.sort_by_key(|f| f.to_lowercase());
+     out
+ }
+diff --git a/crates/fonts/src/fontdb.rs b/crates/fonts/src/fontdb.rs
+index a720941d41e1b00dfcd3742a6425f51aad4582b6..d63ffa89335f6d4ac4bdb2368ac9b14ca087ed07 100644
+--- a/crates/fonts/src/fontdb.rs
++++ b/crates/fonts/src/fontdb.rs
+@@ -23,10 +23,18 @@ pub const LAST_RESORT_FAMILY: &str = "Ubuntu";
+ /// empty without `CRAFT_FONTS_DIR`), then the last-resort face.
+ pub fn bundled() -> Vec<&'static [u8]> {
+     let mut v: Vec<&'static [u8]> = crate::CRAFT_FONTS.iter().map(|f| f.bytes).collect();
+-    v.push(epaint_default_fonts::UBUNTU_LIGHT);
++    v.push(last_resort_font().0);
+     v
+ }
+ 
++/// The last-resort font file, and the face's place in it.
++fn last_resort_font() -> (&'static [u8], u32) {
++    #[cfg(not(target_arch = "wasm32"))]
++    return (epaint_default_fonts::UBUNTU_LIGHT, 0);
++    #[cfg(target_arch = "wasm32")]
++    crate::page::base_font()
++}
++
+ /// Open substitutes for families documents often ask for but we can't ship (metric-compatible
+ /// where one exists), tried in order after the family itself.
+ pub fn substitutes(family: &str) -> &'static [&'static str] {
+@@ -608,6 +616,18 @@ fn face_names(f: &skrifa::FontRef<'_>) -> Option<(String, String)> {
+     Some((family, style))
+ }
+ 
++/// A face's family in every language its file names it in.
++fn family_names(f: &skrifa::FontRef<'_>) -> Vec<String> {
++    let named = |id| f.localized_strings(id).map(|s| s.to_string()).filter(|s| !s.trim().is_empty()).collect::<Vec<_>>();
++    let mut names = named(StringId::TYPOGRAPHIC_FAMILY_NAME);
++    if names.is_empty() {
++        names = named(StringId::FAMILY_NAME);
++    }
++    names.sort();
++    names.dedup();
++    names
++}
++
+ /// A face's Windows (GDI) family and style (`name` IDs 1 and 2) when that family differs from the
+ /// typographic `family`.
+ fn legacy_names(f: &skrifa::FontRef<'_>, family: &str) -> Option<(String, String)> {
+@@ -721,9 +741,10 @@ pub(crate) fn last_resort_face() -> Arc<FontFace> {
+     static FACE: std::sync::OnceLock<Arc<FontFace>> = std::sync::OnceLock::new();
+     FACE.get_or_init(|| {
+         // The font is compiled in (`include_bytes!`), so parsing it can't depend on input; the
+-        // `last_resort_face_parses` test proves it on every run.
++        // `last_resort_face_parses` test proves it on every run. The web shell checks the page's font before it starts.
++        let (bytes, index) = last_resort_font();
+         #[allow(clippy::expect_used)]
+-        let face = make_face(FontBytes::Static(epaint_default_fonts::UBUNTU_LIGHT), 0, LAST_RESORT_FAMILY.into(), "Regular".into(), Vec::new())
++        let face = make_face(FontBytes::Static(bytes), index, LAST_RESORT_FAMILY.into(), "Regular".into(), Vec::new())
+             .expect("the compiled-in last-resort face parses");
+         Arc::new(face)
+     })
+@@ -988,6 +1009,56 @@ impl FontDb {
+         added
+     }
+ 
++    /// A font file the page read for text in `family` ([`crate::page`]).
++    pub(crate) fn add_page_font(&self, family: &str, bytes: Vec<u8>) {
++        // One collection file serves several families and names; its bytes are kept once.
++        let known = self.read_faces().iter().find(|f| f.data() == bytes).map(|f| f.bytes.clone());
++        self.add_named_faces(known.unwrap_or_else(|| FontBytes::Owned(bytes.into())), Some(family));
++    }
++
++    /// A font file that lives as long as the program.
++    pub(crate) fn add_static_font(&self, bytes: &'static [u8]) {
++        self.add_named_faces(FontBytes::Static(bytes), None);
++    }
++
++    /// Adds the faces of a file under every language's name of their family: a Korean presentation asks for "맑은 고딕",
++    /// not "Malgun Gothic". When none of the names is `family`, the name the page found the file by, the first face
++    /// answers to that too.
++    fn add_named_faces(&self, bytes: FontBytes, family: Option<&str>) {
++        let data: &[u8] = match &bytes {
++            FontBytes::Static(b) => b,
++            FontBytes::Owned(v) => v,
++        };
++        let mut found: Vec<(u32, String, String, Vec<([u8; 4], f32)>)> = Vec::new();
++        for (i, main, style, coords) in enumerate_faces(data) {
++            let names = skrifa::FontRef::from_index(data, i).map(|f| family_names(&f)).unwrap_or_default();
++            for name in std::iter::once(main).chain(names) {
++                if !found.iter().any(|(_, n, s, _)| n.eq_ignore_ascii_case(&name) && *s == style) {
++                    found.push((i, name, style.clone(), coords.clone()));
++                }
++            }
++        }
++        if let Some(family) = family
++            && !found.iter().any(|(_, name, ..)| name.to_lowercase() == family.to_lowercase())
++            && let Some((i, _, style, coords)) = found.first().cloned()
++        {
++            found.push((i, family.to_owned(), style, coords));
++        }
++        let new: Vec<_> =
++            found.into_iter().filter_map(|(i, name, style, coords)| Some(Arc::new(make_face(bytes.clone(), i, name, style, coords)?))).collect();
++        let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
++        for f in new {
++            if !faces.iter().any(|known| known.family.eq_ignore_ascii_case(&f.family) && known.style.eq_ignore_ascii_case(&f.style)) {
++                faces.push(f);
++            }
++        }
++    }
++
++    /// What draws text whose family is still being read ([`crate::page`]).
++    fn stand_in(&self, style: &str) -> Arc<FontFace> {
++        self.find(FALLBACK_FAMILY, style).or_else(|| self.find(LAST_RESORT_FAMILY, style)).unwrap_or_else(last_resort_face)
++    }
++
+     /// Starts the catalogue's shared background discovery.
+     pub fn scan_in_background(&'static self) {
+         self.catalog.scan_in_background();
+@@ -1073,17 +1144,13 @@ impl FontDb {
+     /// an open substitute ([`substitutes`]), then to Inter. Installed system fonts are found by name
+     /// whatever ran before.
+     pub fn face(&self, family: &str, style: &str) -> Arc<FontFace> {
+-        if let Some(f) = self.try_family(family, style) {
+-            return f;
+-        }
+-        for sub in substitutes(family) {
+-            if let Some(f) = self.try_family(sub, style) {
++        let last = [FALLBACK_FAMILY, "Helvetica Neue", "Arial", "Liberation Sans", "DejaVu Sans", "Segoe UI"];
++        for name in std::iter::once(family).chain(substitutes(family).iter().copied()).chain(last) {
++            if let Some(f) = self.try_family(name, style) {
+                 return f;
+             }
+-        }
+-        for sub in [FALLBACK_FAMILY, "Helvetica Neue", "Arial", "Liberation Sans", "DejaVu Sans", "Segoe UI"] {
+-            if let Some(f) = self.try_family(sub, style) {
+-                return f;
++            if crate::page::ask(name) {
++                return self.stand_in(style);
+             }
+         }
+         self.find(LAST_RESORT_FAMILY, "Regular")
+@@ -1137,7 +1204,7 @@ impl FontDb {
+ 
+     /// Is `family` available (loaded, or installed on the system)?
+     pub fn has_family(&self, family: &str) -> bool {
+-        if self.is_loaded(family) {
++        if self.is_loaded(family) || crate::page::may_come(family) {
+             return true;
+         }
+         self.catalog.family(family).is_some() || !self.legacy_faces(family).is_empty()
+@@ -1257,6 +1324,7 @@ impl FontDb {
+         if self.system_fallback(c) {
+             return self.loaded_fallback(c, exclude);
+         }
++        crate::page::ask_for_char(c);
+         None
+     }
+ 
+@@ -1369,7 +1437,7 @@ impl FontDb {
+         if self.system_color_fallback(key) {
+             return pick(self);
+         }
+-        let _ = key;
++        crate::page::ask_for_char(key);
+         None
+     }
+ 
+diff --git a/crates/fonts/src/lib.rs b/crates/fonts/src/lib.rs
+index 7aea1153adb7916a381cc63d5ec5937380b07923..a4582fccd494a84fc0a55523d2c7bc92ea23d916 100644
+--- a/crates/fonts/src/lib.rs
++++ b/crates/fonts/src/lib.rs
+@@ -10,6 +10,7 @@
+ 
+ mod fallback;
+ mod fontdb;
++pub mod page;
+ pub mod script;
+ mod shape;
+ 
+diff --git a/crates/fonts/src/page.rs b/crates/fonts/src/page.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e17148ed1d2d73970e2cab9c3247be6f7edf5ec
+--- /dev/null
++++ b/crates/fonts/src/page.rs
+@@ -0,0 +1,223 @@
++//! The operating system's fonts in Deckvisor's page. A browser lists no fonts and reads no font folders; the page does
++//! it instead. It offers names, and a family's files are read only when text asks for the family: all of them together
++//! are hundreds of megabytes.
++//!
++//! The web shell calls [`offer`] once, then each frame reads what [`take_wanted`] names and hands it to [`deliver`].
++//! Until a family arrives its text is drawn in a stand-in; [`epoch`] moves on when it does, and pictures drawn before
++//! are drawn again.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
++
++use crate::FontDb;
++
++/// A face the page can read, by the page's own number `id`.
++pub struct PageFace {
++    pub family: String,
++    /// `Regular`, `Bold`, `Italic` or `Bold Italic`: the page knows no finer styles.
++    pub style: String,
++    pub postscript_name: String,
++    pub id: usize,
++}
++
++/// A file to read for `family`.
++pub struct Wanted {
++    pub family: String,
++    pub id: usize,
++}
++
++struct Family {
++    /// The name as the page spells it.
++    name: String,
++    /// One face for each style.
++    faces: Vec<PageFace>,
++    /// Text has asked for it.
++    asked: bool,
++    /// Files asked for that have not come yet.
++    waiting: usize,
++}
++
++#[derive(Default)]
++struct Offered {
++    families: HashMap<String, Family>,
++    /// The families' names, sorted.
++    names: Arc<[String]>,
++    wanted: Vec<Wanted>,
++}
++
++static OFFERED: Mutex<Option<Offered>> = Mutex::new(None);
++static EPOCH: AtomicU64 = AtomicU64::new(0);
++
++fn offered() -> MutexGuard<'static, Option<Offered>> {
++    OFFERED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// How well a face's PostScript name says its style: a family's light and black faces are "Regular" and "Bold" to the page.
++fn misfit(face: &PageFace) -> usize {
++    let suffix = face.postscript_name.rsplit_once('-').map_or("", |(_, suffix)| suffix).to_ascii_lowercase();
++    let style = face.style.replace(' ', "").to_ascii_lowercase();
++    match suffix.as_str() {
++        "" => usize::from(style != "regular"),
++        s if s == style || (style == "regular" && matches!(s, "book" | "roman" | "normal")) => 0,
++        s => 2 + s.len(),
++    }
++}
++
++/// The families the page can read. A later call replaces the list.
++pub fn offer(faces: impl IntoIterator<Item = PageFace>) {
++    let mut families: HashMap<String, Family> = HashMap::new();
++    for face in faces {
++        let family = families.entry(face.family.to_lowercase()).or_insert_with(|| Family {
++            name: face.family.clone(),
++            faces: Vec::new(),
++            asked: false,
++            waiting: 0,
++        });
++        match family.faces.iter_mut().find(|known| known.style == face.style) {
++            Some(known) if misfit(&face) < misfit(known) => *known = face,
++            Some(_) => {}
++            None => family.faces.push(face),
++        }
++    }
++    let mut names: Vec<String> = families.values().map(|f| f.name.clone()).collect();
++    names.sort_by_key(|name| name.to_lowercase());
++    *offered() = Some(Offered { families, names: names.into(), wanted: Vec::new() });
++}
++
++/// The regular and bold faces (the page's numbers and names) of the first of the systems' interface families the page offers,
++/// for a page that hands over no interface font.
++pub fn latin_interface_faces() -> Vec<(usize, String)> {
++    const FAMILIES: &[&str] =
++        &["Segoe UI", "Helvetica Neue", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", "Liberation Sans", "Arial", "Verdana"];
++    let offered = offered();
++    let family = offered.as_ref().and_then(|o| FAMILIES.iter().find_map(|name| o.families.get(&name.to_lowercase())));
++    let style = |wanted: &str| family.and_then(|f| f.faces.iter().find(|face| face.style.eq_ignore_ascii_case(wanted)).map(|face| (&f.name, face)));
++    ["Regular", "Bold"].into_iter().filter_map(style).map(|(name, face)| (face.id, format!("{name} {}", face.style))).collect()
++}
++
++/// Whether `bytes` holds a readable face at `index`.
++pub fn is_font(bytes: &[u8], index: u32) -> bool {
++    skrifa::FontRef::from_index(bytes, index).is_ok()
++}
++
++/// The offered families' names, sorted.
++pub fn offered_families() -> Arc<[String]> {
++    offered().as_ref().map(|o| Arc::clone(&o.names)).unwrap_or_default()
++}
++
++/// Whether `family` is still to come: the page offers it, and it has not been read (or found unreadable).
++pub(crate) fn may_come(family: &str) -> bool {
++    offered().as_ref().and_then(|o| o.families.get(&family.to_lowercase())).is_some_and(|f| !f.asked || f.waiting > 0)
++}
++
++/// Asks for `family` the first time its text is laid out. Whether it is still to come.
++pub(crate) fn ask(family: &str) -> bool {
++    let mut offered = offered();
++    let Some(o) = offered.as_mut() else { return false };
++    let Some(f) = o.families.get_mut(&family.to_lowercase()) else { return false };
++    if !f.asked {
++        f.asked = true;
++        f.waiting = f.faces.len();
++        o.wanted.extend(f.faces.iter().map(|face| Wanted { family: f.name.clone(), id: face.id }));
++    }
++    f.waiting > 0
++}
++
++/// The systems' families for the characters no text font has, by kind of character.
++const EMOJI: &[&str] = &["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"];
++const SYMBOLS: &[&str] = &["Segoe UI Symbol", "Apple Symbols", "Noto Sans Symbols2", "Noto Sans Symbols 2", "DejaVu Sans"];
++const CJK: &[&str] =
++    &["Microsoft YaHei", "Yu Gothic", "PingFang SC", "Hiragino Sans", "Noto Sans CJK SC", "Noto Sans CJK JP", "Microsoft JhengHei"];
++const LETTERS: &[&str] =
++    &["Segoe UI", "Arial", "Tahoma", "Leelawadee UI", "Nirmala UI", "Arial Unicode MS", "Thonburi", "Geeza Pro", "Noto Sans", "DejaVu Sans"];
++
++/// Asks for a family that may draw `c`, which no face read so far has: the next of its list each time, as every arrival
++/// lays the text out again.
++pub(crate) fn ask_for_char(c: char) {
++    let lists: [&[&str]; 2] = match u32::from(c) {
++        0x1F000..=0x1FAFF => [EMOJI, SYMBOLS],
++        0x2190..=0x2BFF | 0xE000..=0xF8FF => [SYMBOLS, EMOJI],
++        0x2E80..=0xA4CF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => [CJK, LETTERS],
++        _ => [LETTERS, SYMBOLS],
++    };
++    for family in lists.into_iter().flatten() {
++        let state = offered().as_ref().and_then(|o| o.families.get(&family.to_lowercase())).map(|f| (f.asked, f.waiting));
++        match state {
++            Some((true, 0)) | None => {}
++            Some(_) => {
++                ask(family);
++                return;
++            }
++        }
++    }
++}
++
++/// The files text has asked for since the last call.
++pub fn take_wanted() -> Vec<Wanted> {
++    offered().as_mut().map(|o| std::mem::take(&mut o.wanted)).unwrap_or_default()
++}
++
++/// The answer to a [`Wanted`]: the font file, or `None` when the page couldn't read it.
++pub fn deliver(family: &str, bytes: Option<Vec<u8>>) {
++    if let Some(f) = offered().as_mut().and_then(|o| o.families.get_mut(&family.to_lowercase())) {
++        f.waiting = f.waiting.saturating_sub(1);
++    }
++    if let Some(bytes) = bytes {
++        FontDb::global().add_page_font(family, bytes);
++    }
++    EPOCH.fetch_add(1, Ordering::Relaxed);
++}
++
++/// Changes when fonts arrive: part of the key of every picture with text in it.
++pub fn epoch() -> u64 {
++    EPOCH.load(Ordering::Relaxed)
++}
++
++static BASE: OnceLock<(&'static [u8], u32)> = OnceLock::new();
++
++/// The face every text can fall back to. Set before anything asks for a font; the web build compiles none in for documents.
++pub fn set_base_font(bytes: &'static [u8], index: u32) {
++    let _ = BASE.set((bytes, index));
++}
++
++#[cfg(target_arch = "wasm32")]
++pub(crate) fn base_font() -> (&'static [u8], u32) {
++    BASE.get().copied().unwrap_or_default()
++}
++
++/// Compiled-in or page-supplied files that live as long as the program: the interface's own faces, for documents too.
++pub fn add_static_font(bytes: &'static [u8]) {
++    FontDb::global().add_static_font(bytes);
++    EPOCH.fetch_add(1, Ordering::Relaxed);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn face(style: &str, postscript_name: &str, id: usize) -> PageFace {
++        PageFace { family: "Noto Sans KR".into(), style: style.into(), postscript_name: postscript_name.into(), id }
++    }
++
++    /// A family with nine weights is read as at most four files, the plain ones, and only once text asks for it.
++    #[test]
++    fn a_family_is_read_once_in_its_plain_styles() {
++        offer([
++            face("Regular", "NotoSansKR-Thin", 1),
++            face("Regular", "NotoSansKR-Regular", 2),
++            face("Regular", "NotoSansKR-Medium", 3),
++            face("Bold", "NotoSansKR-Black", 4),
++            face("Bold", "NotoSansKR-Bold", 5),
++        ]);
++        assert!(take_wanted().is_empty() && may_come("noto sans kr"));
++        assert!(ask("Noto Sans KR") && ask("Noto Sans KR") && !ask("Unknown"));
++        let mut ids: Vec<usize> = take_wanted().into_iter().map(|w| w.id).collect();
++        ids.sort_unstable();
++        assert_eq!(ids, [2, 5]);
++        deliver("Noto Sans KR", None);
++        assert!(may_come("Noto Sans KR"), "the second file is still to come");
++        deliver("Noto Sans KR", None);
++        assert!(!may_come("Noto Sans KR"), "an unreadable family is not waited for");
++    }
++}
+diff --git a/crates/ui-egui/fonts/line-face.ttf b/crates/ui-egui/fonts/line-face.ttf
+new file mode 100644
+index 0000000000000000000000000000000000000000..862b6b4701155671fa72a61d37464f78b7757678
+GIT binary patch
+literal 724
+zcmaJ<ze~el5Pj(nqf%6)qe2D;#eyIrD1wVn3aw&wR%489Xqtp1Ep>COn}3L-e?S#S
+z2XS}PO>`3LlKQ?cEmjaO+}(TkzPs-d0tLW0&XI(+v$wQdXqJ6InP>ILsOugwU%TX&
+z<SP~X?39_N+>1~(^^=9qUYGcazFK8Ly@|5K&-A%!J!~=4ls3bN?HanIQ0@e;>n)G>
+zCa8~+YmQzwZ(lPP<PYS}o*RVJX^Cs0L+nalSbMh*CpSKj6m7tZ_jEp-1*XZ#60t|^
+zMAH(-K};GpMb73XefvR!3isewNFy~U{FkSO#7!E|jk;01gW6Hv26E~k{Yb10xXj{i
+z@zz;Jv1gWdYRoA<<lU&(i=!Irlz!O=wq>6v&eFvU5huuEoPdf&F+DX#WgW|XtY8Lq
+zA18Reowq{I^qW@T`kLW7p>G{GLe~#+TB)$VWg4|uDq4<NHY*KV_mPK%5FSkUXc7l-
+xi8L6@4i%rZV>F0FJwT3H2?gw9i#-Nvzq*P%?XX^^SJ-7kXP5jZ<Xin2z5(J|X>$Mo
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/ui-egui/fonts/make-line-face.py b/crates/ui-egui/fonts/make-line-face.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7139bc11aa2fb76ebb959b8d2239b7ee147fd70f
+--- /dev/null
++++ b/crates/ui-egui/fonts/make-line-face.py
+@@ -0,0 +1,20 @@
++# Makes line-face.ttf: no letters, only the line height craft-ui's controls are laid out for (Inter's 1.21 em, numbers alone).
++# usage: python make-line-face.py (needs fonttools)
++from pathlib import Path
++
++from fontTools.fontBuilder import FontBuilder
++from fontTools.ttLib.tables._g_l_y_f import Glyph
++
++ASCENT, DESCENT = 1984, 494  # of 2048
++font = FontBuilder(2048, isTTF=True)
++font.setupGlyphOrder([".notdef", "unused"])
++font.setupCharacterMap({0xF8FE: "unused"})
++font.setupGlyf({".notdef": Glyph(), "unused": Glyph()})
++font.setupHorizontalMetrics({".notdef": (0, 0), "unused": (0, 0)})
++font.setupHorizontalHeader(ascent=ASCENT, descent=-DESCENT)
++font.setupNameTable({"familyName": "Deckvisor Line", "styleName": "Regular", "copyright": "Gitpervisor contributors, MIT"})
++font.setupOS2(sTypoAscender=ASCENT, sTypoDescender=-DESCENT, sTypoLineGap=0, usWinAscent=ASCENT, usWinDescent=DESCENT, sxHeight=1118, sCapHeight=1490)
++font.setupPost(keepGlyphNames=False)
++font.font["head"].created = font.font["head"].modified = 3_849_379_200
++font.font.recalcTimestamp = False
++font.save(Path(__file__).with_name("line-face.ttf"))
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 5056611982d04cf9f085e92e0362f4eb3c05b466..361136e24abcd3a18565dbf40f0091772abaaba1 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -95,8 +95,13 @@ impl SlideApp {
+         crate::icons::register();
+         let Platform { mut install, host, settings: location, intake, audio_out, control, frame, at_exit } = platform;
+         install.jobs = Some(host.jobs_shared().clone());
+-        let fonts = ui_fonts().ui_language(host.language_code());
+-        embed::install(ctx, install, &fonts)?;
++        #[cfg(not(target_arch = "wasm32"))]
++        embed::install(ctx, install, &ui_fonts().ui_language(host.language_code()))?;
++        #[cfg(target_arch = "wasm32")]
++        {
++            craft::ui::install(ctx, install)?;
++            craft::ui::fonts::load(ctx, crate::page::font_definitions());
++        }
+         host.clone().install(ctx);
+ 
+         let mut options = craft::settings::OpenOptions::<crate::settings::DeckSettings>::new(location);
+@@ -128,6 +133,10 @@ impl SlideApp {
+         let (store, report) = craft::settings::SettingsStore::open_with(options);
+         // PLAN: assumed DeckSettings { ui: UiState, prefs: Prefs } (shell-w12)
+         let saved = store.get().clone().sanitized();
++        let mut ui = saved.ui;
++        if let Some(dark) = crate::page::get().and_then(|page| page.dark).filter(|_| !ui.brightness_chosen) {
++            ui.brightness = if dark { crate::Brightness::Dark } else { crate::Brightness::Light };
++        }
+         let mut session = Session::default();
+         session.prefs = saved.prefs;
+         let catalog = catalog::build(&session, 1).map_err(AppError::Catalog)?;
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 8206f305f51f2257897140788540b6a5baa2da14..68d5d800b34f943231ccccd903f9eefe6a7351c3 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -206,6 +206,7 @@ impl SlideApp {
+             "view.dark" => {
+                 let on = self.flag(p, self.ui.brightness == crate::Brightness::Dark);
+                 self.ui.brightness = if on { crate::Brightness::Dark } else { crate::Brightness::Light };
++                self.ui.brightness_chosen = true;
+             }
+             "view.grayscale" => self.ui.grayscale = self.flag(p, self.ui.grayscale),
+             "view.newWindow" => return doc_window::command(self, p),
+diff --git a/crates/ui-egui/src/canvas/picture.rs b/crates/ui-egui/src/canvas/picture.rs
+index eaeb47b785bc22ee5d3201ee386e1f36ac0fc245..161d863315643f90ef4673fb9b3d548bbf73da9a 100644
+--- a/crates/ui-egui/src/canvas/picture.rs
++++ b/crates/ui-egui/src/canvas/picture.rs
+@@ -135,6 +135,7 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut egui::Ui, space: &CanvasSpace) {
+             // The interface language the placeholder prompts are drawn in; a master or layout page
+             // draws none, so a language switch doesn't redraw it.
+             layout.is_none().then(|| crate::i18n::current().code()),
++            deckcraft_fonts::page::epoch(),
+         ))
+     };
+     let store = TextureStore::in_context(ui.ctx(), "slide-canvas", TextureStoreOptions::pages().filter(crate::textures::editor_texture_options()));
+diff --git a/crates/ui-egui/src/dialogs/font.rs b/crates/ui-egui/src/dialogs/font.rs
+index beb12ab0528fdd4744233522d342c58c175b790f..70f7a84595e2ac6bd4dbc89211b47e313e93db6c 100644
+--- a/crates/ui-egui/src/dialogs/font.rs
++++ b/crates/ui-egui/src/dialogs/font.rs
+@@ -49,8 +49,9 @@ pub(crate) fn open(app: &SlideApp, ctx: &egui::Context, params: &Value) -> Hoste
+         let mut rows = vec![
+             Param::custom("family", tl!("Font"), move |ui, fields, custom| {
+                 let mut family = fields.text("family").unwrap_or_default().to_owned();
+-                let groups = [HostFontGroup::new(None, theme_rows.as_slice())];
+-                let output = FontPicker::new("Font", Bind::bound(&mut family), crate::ribbon::fonts::catalog()).host(&groups).show(ui);
++                let system = crate::ribbon::fonts::page_font_rows();
++                let groups = [HostFontGroup::new(None, theme_rows.as_slice()), HostFontGroup::new(None, &system)];
++                let output = FontPicker::new(tl!("Font"), Bind::bound(&mut family), crate::ribbon::fonts::catalog()).host(&groups).show(ui);
+                 if let Some(picked) = output.host_picked {
+                     family = picked;
+                 }
+diff --git a/crates/ui-egui/src/dialogs/replace_fonts.rs b/crates/ui-egui/src/dialogs/replace_fonts.rs
+index 1213a676f0f5c8bf2b6fc7a8827a92a4a02f4496..efe8870eb2838ab755cf5ce3d3e41c9f969d44bd 100644
+--- a/crates/ui-egui/src/dialogs/replace_fonts.rs
++++ b/crates/ui-egui/src/dialogs/replace_fonts.rs
+@@ -1,4 +1,4 @@
+-use craft::font_manager::picker::FontPicker;
++use craft::font_manager::picker::{FontPicker, HostFontGroup};
+ use craft::ui::contract::{Bind, Show as _};
+ use craft::ui::dialog::DialogHost;
+ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamLayout, ParamResult};
+@@ -28,7 +28,12 @@ pub(crate) fn open(_app: &SlideApp, ctx: &egui::Context, params: &Value) -> Host
+                 Param::new("from", tl!("Replace"), ParamKind::choice(options, Some(String::new()))),
+                 Param::custom("to", tl!("With"), |ui, fields, custom| {
+                     let mut family = fields.text("to").unwrap_or_default().to_owned();
+-                    let output = FontPicker::new("With", Bind::bound(&mut family), crate::ribbon::fonts::catalog()).show(ui);
++                    let system = crate::ribbon::fonts::page_font_rows();
++                    let groups = [HostFontGroup::new(None, &system)];
++                    let output = FontPicker::new(tl!("With"), Bind::bound(&mut family), crate::ribbon::fonts::catalog()).host(&groups).show(ui);
++                    if let Some(picked) = output.host_picked {
++                        family = picked;
++                    }
+                     custom.gesture(&output.edit.events);
+                     custom.unparsed(output.edit.unparsed);
+                     if fields.text("to") != Some(family.as_str()) {
+diff --git a/crates/ui-egui/src/icons/geometry.rs b/crates/ui-egui/src/icons/geometry.rs
+index fde1973d66ca06de40518a47c8970fee3d003131..bba3e5484623aae1107a80c106f7af9dd70f13de 100644
+--- a/crates/ui-egui/src/icons/geometry.rs
++++ b/crates/ui-egui/src/icons/geometry.rs
+@@ -175,14 +175,20 @@ pub(super) fn tf(c: P2, ang: f32, pts: &[P2]) -> Vec<P2> {
+ pub(super) fn text_face() -> Option<&'static ttf_parser::Face<'static>> {
+     static FACE: OnceLock<Option<ttf_parser::Face<'static>>> = OnceLock::new();
+     FACE.get_or_init(|| {
++        // The page's interface face, which lives for the process.
++        #[cfg(target_arch = "wasm32")]
++        let face = crate::page::get()
++            .and_then(|page| page.ui_faces.into_iter().next())
++            .and_then(|face| ttf_parser::Face::parse(face.bytes, face.index).ok());
+         // The suite's interface face ships with the framework's default faces; its bytes live for the process.
++        #[cfg(not(target_arch = "wasm32"))]
+         let face = craft::ui::fonts::deflated_default_definitions()
+             .font_data
+             .get("Inter-Regular")
+             .map(|data| &*Box::leak((*data.font).as_ref().to_vec().into_boxed_slice()))
+             .and_then(|bytes| ttf_parser::Face::parse(bytes, 0).ok());
+         if face.is_none() {
+-            log::warn!("DeckCraft icon text omitted: the framework's Inter Regular is missing or invalid");
++            log::warn!("Deckvisor icon text omitted: the interface face is missing or invalid");
+         }
+         face
+     })
+diff --git a/crates/ui-egui/src/ribbon/fonts.rs b/crates/ui-egui/src/ribbon/fonts.rs
+index 3a410ea33d549c371a58f3162c772be77772df89..4aa5391f37fb774e7deb82a9b383173ae4b7fea9 100644
+--- a/crates/ui-egui/src/ribbon/fonts.rs
++++ b/crates/ui-egui/src/ribbon/fonts.rs
+@@ -3,6 +3,24 @@ pub fn catalog() -> &'static std::sync::Arc<craft::font_catalog::Catalog> {
+     craft::font_catalog::Catalog::global()
+ }
+ 
++/// The operating system's families the page offers, for the pickers: the catalogue holds the read ones only. Empty on the
++/// desktop.
++pub fn page_font_rows() -> std::rc::Rc<Vec<craft::font_manager::picker::HostFontRow>> {
++    use craft::font_manager::picker::HostFontRow;
++    thread_local! {
++        // The page offers its list once; the ribbon asks for the rows every frame.
++        static ROWS: std::cell::OnceCell<std::rc::Rc<Vec<HostFontRow>>> = const { std::cell::OnceCell::new() };
++    }
++    ROWS.with(|rows| {
++        rows.get_or_init(|| {
++            std::rc::Rc::new(
++                deckcraft_fonts::page::offered_families().iter().map(|name| HostFontRow::face(name.clone(), name.clone(), None)).collect(),
++            )
++        })
++        .clone()
++    })
++}
++
+ /// Returns the presentation theme font rows.
+ pub fn theme_font_rows(app: &crate::SlideApp) -> Vec<craft::font_manager::picker::HostFontRow> {
+     use craft::font_manager::picker::HostFontRow;
+diff --git a/crates/ui-egui/src/state.rs b/crates/ui-egui/src/state.rs
+index 42e4f81a788e7156de8207098cc70b5b5d584a7e..6c02d88a6ac58cb69ac1dd1b1bc65babd1220872 100644
+--- a/crates/ui-egui/src/state.rs
++++ b/crates/ui-egui/src/state.rs
+@@ -51,6 +51,8 @@ pub enum ViewMode {
+ #[serde(default, rename_all = "camelCase")]
+ pub struct UiState {
+     pub brightness: Brightness,
++    /// The user picked `brightness`; until then it follows the page's appearance ([`crate::page`]).
++    pub brightness_chosen: bool,
+     pub tab: String,
+     pub ribbon_collapsed: bool,
+     pub view: ViewMode,
+@@ -94,6 +96,7 @@ impl Default for UiState {
+     fn default() -> Self {
+         UiState {
+             brightness: Brightness::Light,
++            brightness_chosen: false,
+             tab: "Home".into(),
+             ribbon_collapsed: false,
+             view: ViewMode::Normal,
+diff --git a/crates/ui-egui/src/thumb_source.rs b/crates/ui-egui/src/thumb_source.rs
+index 94756c6fc2a18702e047a2fc39449e8eb4f39aaa..3f49be966302d6a2087dff0dc31991109ebd1a3a 100644
+--- a/crates/ui-egui/src/thumb_source.rs
++++ b/crates/ui-egui/src/thumb_source.rs
+@@ -72,7 +72,7 @@ impl ThumbSource<ThumbKey> for DeckThumbs {
+ 
+     fn revision(&self, key: &ThumbKey, _request: &ThumbRequest) -> Revision {
+         let Some(Inputs { slide, master }) = self.inputs(key) else { return Revision::new(0) };
+-        Revision::of(&(key, slide.map(|slide| Arc::as_ptr(slide) as usize), master.map(|master| Arc::as_ptr(master) as usize), self.grayscale))
++        Revision::of(&(key, slide.map(|slide| Arc::as_ptr(slide) as usize), master.map(|master| Arc::as_ptr(master) as usize), self.grayscale, deckcraft_fonts::page::epoch()))
+     }
+ 
+     fn render(&self, key: &ThumbKey, request: &ThumbRequest) -> ThumbRender {

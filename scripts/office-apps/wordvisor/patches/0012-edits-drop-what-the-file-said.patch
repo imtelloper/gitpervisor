@@ -1,0 +1,238 @@
+An edit of a picture, a shape or a table drops what the file said of that side of it (craft-libs 0006).
+
+- Color and Icon Color replace a recolouring; a border the outline and the shape the picture is cropped to; a style the effects too; Reset Picture
+  all of them. A border and a style end a soft edge, which would fade them out. Undo brings them back.
+- A fill, outline or effect chosen for a shape replaces the file's also when the model reads them the same (a pattern read as no fill).
+- No Border also takes a cell's diagonal lines.
+
+---
+diff --git a/crates/engine/src/cmd/objects/picture.rs b/crates/engine/src/cmd/objects/picture.rs
+index b64c1c8c08506960d6456882ec5f53455eceae5c..2b244e02cedb7742ee4c6c7c524d735742f43080 100644
+--- a/crates/engine/src/cmd/objects/picture.rs
++++ b/crates/engine/src/cmd/objects/picture.rs
+@@ -258,6 +258,32 @@ pub(super) fn original_media(s: &Session) -> Result<String, CmdError> {
+     Ok(s.originals.get(&media).cloned().unwrap_or(media))
+ }
+ 
++/// What the file says of a picture's recolouring, and of the frame it shows in, beyond what the app shows
++/// (`Float::as_read`).
++pub(super) const RECOLOUR: [&str; 2] = ["blip", "recolour"];
++pub(super) const FRAME: [&str; 3] = ["shape", "outline", "effects"];
++
++/// Drops the parts `names` of the selected picture that are saved back as the file had them, after an edit that takes
++/// their place: written on top of the edited bitmap they would hide or undo it in the saved file.
++pub(super) fn replace_as_read(s: &mut Session, names: &[&str]) -> CmdResult {
++    with_obj(s, |o| {
++        if let InlineObject::Image { float, .. } = o {
++            float.as_read.forget(names);
++        }
++    })
++}
++
++/// [`replace_as_read`] for a frame (a border, a style) drawn into the bitmap. A soft edge the file gives the picture goes
++/// too: it fades the picture out from its edge inwards, and the frame with it.
++pub(super) fn replace_frame(s: &mut Session, names: &[&str]) -> CmdResult {
++    with_obj(s, |o| {
++        if let InlineObject::Image { fx, .. } = o {
++            fx.soft_edge_emu = None;
++        }
++    })?;
++    replace_as_read(s, names)
++}
++
+ /// Drops brightness and contrast read from the file: an edit baked them from the original.
+ pub(super) fn clear_lum(fx: &mut PicFx) {
+     fx.bright = 0;
+@@ -428,10 +454,12 @@ pub(super) fn reset(s: &mut Session, _: &Value) -> CmdResult {
+     // Like Word, Reset Picture discards every correction, those read from the file (`fx`:
+     // brightness, contrast, transparency, #1711, #1766) included.
+     with_obj(s, |o| {
+-        if let InlineObject::Image { media, crop, fx, .. } = o {
++        if let InlineObject::Image { media, crop, fx, float, .. } = o {
+             *media = orig.clone();
+             *crop = [0.0; 4];
+             *fx = PicFx::default();
++            float.as_read.forget(&RECOLOUR);
++            float.as_read.forget(&FRAME);
+         }
+     })
+ }
+diff --git a/crates/engine/src/cmd/objects/shape.rs b/crates/engine/src/cmd/objects/shape.rs
+index d60b94e02259ff048b16326708f12b15e119d9b1..7e036b8be317533289ed2905f10f34e7a1753019 100644
+--- a/crates/engine/src/cmd/objects/shape.rs
++++ b/crates/engine/src/cmd/objects/shape.rs
+@@ -178,6 +178,7 @@ pub(super) fn shape_effects(s: &mut Session, v: &Value) -> CmdResult {
+                     e.soft_edge = x;
+                 }
+                 *effects = e.sanitized();
++                float.as_read.forget(&["effects"]);
+                 // Room around the shape for its shadow and glow, as Word's effect extent.
+                 float.effect = effects.extent();
+             }
+diff --git a/crates/engine/src/cmd/objects/specs.rs b/crates/engine/src/cmd/objects/specs.rs
+index 54efe6a1145b9003e590985308ee9143cd3a9699..918eef9ce0674a3e30cdefe1c856e1fe35e9c93d 100644
+--- a/crates/engine/src/cmd/objects/specs.rs
++++ b/crates/engine/src/cmd/objects/specs.rs
+@@ -1,6 +1,7 @@
+ use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
+ use super::group::{add_object, group, ungroup};
+ use super::picture::{
++    FRAME, RECOLOUR, replace_as_read, replace_frame,
+     adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
+ };
+ use super::select::{
+@@ -97,7 +98,8 @@ pub fn specs() -> Vec<CommandSpec> {
+                 // as brightness and contrast (`a:lum`), replaces the file's own (`fx`).
+                 let base = original_media(s)?;
+                 let fx: fn(&mut PicFx) = if mode == "washout" { clear_lum } else { |_| {} };
+-                adjust_media(s, &base, fx, move |img| Ok(recolor(img, &mode, sat)))
++                adjust_media(s, &base, fx, move |img| Ok(recolor(img, &mode, sat)))?;
++                replace_as_read(s, &RECOLOUR)
+             })
+         })
+         .params(r#"{"mode": "grayscale|sepia|washout|blackAndWhite|saturation|tint", "saturation"?: 0..400}"#)
+@@ -113,7 +115,8 @@ pub fn specs() -> Vec<CommandSpec> {
+                         px.0 = [c.0, c.1, c.2, px.0[3]];
+                     }
+                     Ok(image::DynamicImage::ImageRgba8(rgba))
+-                })
++                })?;
++                replace_as_read(s, &RECOLOUR)
+             })
+         })
+         .params(r#"{"color": "RRGGBB"}"#)
+@@ -206,7 +209,8 @@ pub fn specs() -> Vec<CommandSpec> {
+                 relook(s, move |l| {
+                     l.style = Some(style);
+                     l.border = None;
+-                })
++                })?;
++                replace_frame(s, &FRAME)
+             })
+         })
+         .params(r#"{"style": "simpleFrame|thickFrame|rounded|softEdge|shadow"} (replaces the picture's style and border)"#)
+@@ -216,7 +220,10 @@ pub fn specs() -> Vec<CommandSpec> {
+                 let c = p::str(v, "color").and_then(Rgb::parse).unwrap_or(Rgb::BLACK);
+                 let w = p::u64(v, "width").unwrap_or(4).clamp(1, 200) as u32;
+                 // Replaces the picture's border, keeping its style (#2052).
+-                relook(s, move |l| l.border = Some((c, w)))
++                relook(s, move |l| l.border = Some((c, w)))?;
++                // The border is drawn around the whole picture, as the page shows it: a shape the file crops it to
++                // would cut it off.
++                replace_frame(s, &["outline", "shape"])
+             })
+         })
+         .params(r#"{"color"?: "RRGGBB", "width"?: px} (replaces the picture's border)"#)
+@@ -382,7 +389,8 @@ pub fn specs() -> Vec<CommandSpec> {
+             let mut last = serde_json::Value::Null;
+             for (pos, _) in &targets {
+                 let o = edit_obj(s, pos, |o| {
+-                    if let InlineObject::Shape { stroke, stroke_width, extra, .. } = o {
++                    if let InlineObject::Shape { stroke, stroke_width, extra, float, .. } = o {
++                        float.as_read.forget(&["line"]);
+                         if let Some(c) = color {
+                             *stroke = c;
+                             // A colour chosen here replaces an outline gradient from a file.
+diff --git a/crates/engine/src/cmd/objects/tests.rs b/crates/engine/src/cmd/objects/tests.rs
+index d7075e41fc012335adc2e6b68620373b2a622266..3c0019f29fbeaeeaa31e3f134e3d462ab7779af1 100644
+--- a/crates/engine/src/cmd/objects/tests.rs
++++ b/crates/engine/src/cmd/objects/tests.rs
+@@ -2791,3 +2791,58 @@ fn an_ungrouped_member_in_a_turned_section_in_read_mode_keeps_its_size() {
+     let page_h = s.doc.last_section.page_h;
+     ungroups_keeping_widths(&mut s, RelSize { from: SizeFrom::Page, pct: 2_000_000 }, (page_h * 20.0).min(wordcraft_doc::para::MAX_SHARE_LEN));
+ }
++
++/// What a file says of a picture beyond the app's own model goes back into the saved file until the user changes that
++/// side of the picture: the edit is drawn into the bitmap, and the old recolouring, outline or shape would be laid over
++/// it when another program opens the file.
++#[test]
++fn an_edited_side_of_a_picture_drops_what_the_file_said_of_it() {
++    let picture = || {
++        let mut s = Session::new(wordcraft_doc::Document::new());
++        let data = super::super::insert::base64_encode(&png(40, 20));
++        s.run("insert.picture", &json!({"data": data})).unwrap();
++        super::with_obj(&mut s, |o| {
++            let InlineObject::Image { float, .. } = o else { panic!("a picture") };
++            for (name, xml) in [("blip", "<a:grayscl/>"), ("shape", "<a:prstGeom prst=\"ellipse\"/>"), ("effects", "<a:effectLst/>")] {
++                float.as_read.keep(name, xml.into(), "");
++            }
++            float.as_read.keep_extra("recolour", "<a:grayscl/>".into());
++            float.as_read.keep_extra("outline", "<a:ln/>".into());
++        })
++        .unwrap();
++        s
++    };
++    let kept = |s: &Session| {
++        let Some((_, InlineObject::Image { float, .. })) = selected(s) else { panic!("a picture") };
++        let k = &float.as_read;
++        [k.unchanged("blip", ""), k.extra("recolour"), k.unchanged("shape", ""), k.extra("outline"), k.unchanged("effects", "")].map(|x| x.is_some())
++    };
++    for (command, params, left) in [
++        ("picture.color", json!({"mode": "sepia"}), [false, false, true, true, true]),
++        ("picture.iconColor", json!({"color": "00FF00"}), [false, false, true, true, true]),
++        ("picture.border", json!({"color": "00B050", "width": 6}), [true, true, false, false, true]),
++        ("picture.style", json!({"style": "simpleFrame"}), [true, true, false, false, false]),
++        ("picture.reset", json!({}), [false; 5]),
++        ("picture.corrections", json!({"brightness": 20}), [true; 5]),
++        ("picture.effects", json!({"effect": "blur"}), [true; 5]),
++    ] {
++        let mut s = picture();
++        s.run(command, &params).unwrap();
++        assert_eq!(kept(&s), left, "{command}");
++        s.run("edit.undo", &json!({})).unwrap();
++        assert_eq!(kept(&s), [true; 5], "{command} undone");
++    }
++    // A soft edge is part of the model, but it would fade the frame out as well.
++    for (command, soft) in [("picture.border", None), ("picture.style", None), ("picture.color", Some(63_500))] {
++        let mut s = picture();
++        super::with_obj(&mut s, |o| {
++            if let InlineObject::Image { fx, .. } = o {
++                fx.soft_edge_emu = Some(63_500);
++            }
++        })
++        .unwrap();
++        s.run(command, &json!({})).unwrap();
++        let Some((_, InlineObject::Image { fx, .. })) = selected(&s) else { panic!("a picture") };
++        assert_eq!(fx.soft_edge_emu, soft, "{command}");
++    }
++}
+diff --git a/crates/engine/src/cmd/shape_fill.rs b/crates/engine/src/cmd/shape_fill.rs
+index 7dccea866ce454c78aff69a8525fa19cf5d86d37..cc78da6a6b1d93c3040eac035e53b1aafdad975e 100644
+--- a/crates/engine/src/cmd/shape_fill.rs
++++ b/crates/engine/src/cmd/shape_fill.rs
+@@ -43,7 +43,10 @@ fn shape_fill(s: &mut Session, v: &Value) -> CmdResult {
+     for pos in &targets {
+         let o = edit_obj(s, pos, |o| {
+             let slot = match o {
+-                InlineObject::Shape { fill, .. } => fill,
++                InlineObject::Shape { fill, float, .. } => {
++                    float.as_read.forget(&["fill"]);
++                    fill
++                }
+                 o => match super::canvas::style_mut(o) {
+                     Some(style) => &mut style.fill,
+                     None => return,
+diff --git a/crates/engine/src/cmd/table/layout.rs b/crates/engine/src/cmd/table/layout.rs
+index a3b17531734ecf4dff7271d4827f65d0bbbfd49c..6554a11c1a6a12b38e5c168a46919449c0e8dad5 100644
+--- a/crates/engine/src/cmd/table/layout.rs
++++ b/crates/engine/src/cmd/table/layout.rs
+@@ -345,6 +345,9 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
+         for r in &mut t.rows {
+             for c in &mut r.cells {
+                 c.props.borders = None;
++                if kind == "none" {
++                    c.props.as_read.forget(&["diagonal"]);
++                }
+             }
+         }
+     })
+@@ -442,6 +445,9 @@ pub(crate) fn cell_block_borders(s: &mut Session, range: &crate::CellRange, kind
+         let mut cur = cl.props.borders.unwrap_or_default();
+         *side_mut(&mut cur, i) = Some(new);
+         cl.props.borders = Some(cur);
++        if kind == "none" && picked.contains(&(r, c)) {
++            cl.props.as_read.forget(&["diagonal"]);
++        }
+     }
+     touch_cells(s, &range.table)?;
+     sel_result(s)

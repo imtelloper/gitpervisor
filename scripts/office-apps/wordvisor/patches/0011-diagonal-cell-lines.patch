@@ -1,0 +1,87 @@
+A cell's diagonal lines are drawn, on screen and in a PDF. Forms strike out the cells that aren't filled in with them; the layout didn't
+show them.
+
+---
+diff --git a/crates/doc/src/props/table_props.rs b/crates/doc/src/props/table_props.rs
+index 5c7d3dc06714315c4912f011ff4f238ddf5cdee4..2baeec65d3dd75b2e023410c7bea64f36a001a1a 100644
+--- a/crates/doc/src/props/table_props.rs
++++ b/crates/doc/src/props/table_props.rs
+@@ -318,6 +318,21 @@ pub struct CellProps {
+     pub as_read: crate::as_read::AsRead,
+ }
+ 
++impl CellProps {
++    /// The lines from corner to corner, kept as the file has them (`w:tl2br`, `w:tr2bl`): from the top left, and from the
++    /// top right.
++    pub fn diagonals(&self) -> [Option<super::Border>; 2] {
++        let xml = self.as_read.extra("diagonal").unwrap_or_default();
++        ["<w:tl2br ", "<w:tr2bl "].map(|tag| {
++            let attrs = xml.split_once(tag)?.1.split_once('>')?.0;
++            let of = |name: &str| attrs.split_once(name).and_then(|(_, rest)| rest.split_once('"')).map(|(v, _)| v);
++            let style = super::BorderStyle::from_ooxml(of("w:val=\"").unwrap_or("single"));
++            let width = of("w:sz=\"").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) / 8.0;
++            Some(super::Border { style, width: width.clamp(0.0, 12.0), color: of("w:color=\"").and_then(super::Rgb::parse), space: 0.0 })
++        })
++    }
++}
++
+ /// A tracked vertical merge or split of a table cell (ECMA-376 §17.13.5.3, `w:cellMerge`): the
+ /// revision that made it, and the cell's vertical merge after it (`w:vMerge`) and before it
+ /// (`w:vMergeOrig`). The table already shows the change. Word for Windows lists one with
+diff --git a/crates/layout/src/table.rs b/crates/layout/src/table.rs
+index 327505feae67f4bbcef1a0522e6a8bb64c46ed7d..3a49b9834fef739c5d5d4d6c1e37d82c33a1c796 100644
+--- a/crates/layout/src/table.rs
++++ b/crates/layout/src/table.rs
+@@ -1202,6 +1202,14 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
+             if let Some(e) = b.right.filter(Border::is_visible) {
+                 items.push(Placed::Rule { x0: x1, y0, x1, y1, border: e });
+             }
++            // Corner to corner, as forms strike out the cells that aren't filled in.
++            if c.vmerge != VMerge::Continue
++                && let Some(cell) = t.rows.get(ri).and_then(|r| r.cells.get(ci))
++            {
++                let [down, up] = cell.props.diagonals().map(|b| b.filter(Border::is_visible));
++                items.extend(down.map(|border| Placed::Rule { x0, y0: 0.0, x1, y1: span_h, border }));
++                items.extend(up.map(|border| Placed::Rule { x0: x1, y0: 0.0, x1: x0, y1: span_h, border }));
++            }
+             items.push(Placed::Cell {
+                 rect: Rect::new(c.x, 0.0, c.w, if c.vmerge == VMerge::Continue { rh } else { span_h }),
+                 covered: c.vmerge == VMerge::Continue,
+diff --git a/crates/layout/src/tests.rs b/crates/layout/src/tests.rs
+index 125b01832f9232777991f1c5bf789bf2c8e25716..71406e2889d2443b49d0511059878ce5f03def9d 100644
+--- a/crates/layout/src/tests.rs
++++ b/crates/layout/src/tests.rs
+@@ -4540,6 +4540,33 @@ fn table_own_border_overrides_only_that_side() {
+     assert!(w.iter().filter(|x| (**x - 0.5).abs() < 1e-6).count() >= 6, "style sides missing: {w:?}");
+ }
+ 
++/// A form's struck out cell (`w:tl2br`, `w:tr2bl`): lines between its corners.
++#[test]
++fn diagonal_cell_lines_run_from_corner_to_corner() {
++    crate::test_fonts();
++    let mut doc = Document::from_text("before\nafter");
++    let mut t = Table::new(2, 1, 200.0);
++    let line = r#"<w:tl2br w:val="single" w:sz="8" w:space="0" w:color="FF0000"/><w:tr2bl w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#;
++    t.rows[0].cells[0].props.as_read.keep_extra("diagonal", line.into());
++    doc.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
++    let layout = lay(&doc);
++    let cell = layout.pages[0].items.iter().find_map(|it| if let Placed::Cell { rect, row: 0, .. } = it { Some(*rect) } else { None }).unwrap();
++    let lines: Vec<_> = layout.pages[0]
++        .items
++        .iter()
++        .filter_map(|it| match it {
++            Placed::Rule { x0, y0, x1, y1, border } if (x0 - x1).abs() > 1.0 && (y0 - y1).abs() > 1.0 => Some(([*x0, *y0, *x1, *y1], *border)),
++            _ => None,
++        })
++        .collect();
++    let [(down, thick), (up, thin)] = lines[..] else { panic!("{lines:?}") };
++    let (l, r, top, bottom) = (cell.x, cell.right(), cell.y, cell.bottom());
++    for (got, want) in down.iter().zip([l, top, r, bottom]).chain(up.iter().zip([r, top, l, bottom])) {
++        assert!((got - want).abs() < 0.01, "{down:?} {up:?} in {cell:?}");
++    }
++    assert_eq!((thick.width, thick.color, thin.width, thin.color), (1.0, Some(Rgb(255, 0, 0)), 0.5, None));
++}
++
+ #[test]
+ fn table_nil_border_hides_style_side() {
+     crate::test_fonts();

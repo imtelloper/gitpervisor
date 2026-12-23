@@ -1,0 +1,398 @@
+- A composition replaces the selected text from its first letter on, as typing does (primitives/text_adapter.rs). It was put behind it: 바탕 typed
+  over the selected font name gave "바탕Malgun Gothic". The same fix as in Deckvisor's copy (its patches-craft-libs/0002). The two tests that described the
+  selection staying beside the marked text describe the new rule.
+- `RootEnv::ime_keeps_its_keys`, on in a browser: Enter, Escape, Space, Backspace and Delete are no longer dropped while the framework thinks a
+  composition runs and in the frame after a commit. That guard is for hosts where the key that confirms a composition arrives late. A browser marks
+  those keys and eframe drops them, so the guard only lost real ones: Enter within a third of a second of a Hangul syllable applied nothing.
+- A click on a combo box selects its text (the size box of the ribbon), as a click on the font picker does: 12 and a typed 20 gave 1220.
+- The link dialog: a whole address pasted behind the `https://` the field starts with is taken as it is (https://https://… was stored).
+
+---
+diff --git a/crates/text/src/ui/hyperlink.rs b/crates/text/src/ui/hyperlink.rs
+index ea3caf0a109f55f613b6f6c8709939085fb65797..78372ebbc5992bbc91392549df2109f7878eac35 100644
+--- a/crates/text/src/ui/hyperlink.rs
++++ b/crates/text/src/ui/hyperlink.rs
+@@ -198,6 +198,15 @@ struct Form {
+ 
+ const NEW_ADDRESS: &str = "https://";
+ 
++/// `address` without the `https://` a new link's address starts with, where a whole address was pasted behind it.
++fn without_start(address: &str) -> &str {
++    let scheme = |rest: &str| {
++        let name = rest.split_once(':').map_or("", |(name, _)| name);
++        rest.get(name.len()..).is_some_and(|rest| rest.starts_with("://")) || matches!(name, "mailto" | "tel")
++    };
++    address.strip_prefix(NEW_ADDRESS).map(str::trim_start).filter(|rest| scheme(rest)).unwrap_or(address)
++}
++
+ impl Form {
+     /// The fields a new link starts with, and the ones `current` fills in.
+     fn of(current: &CurrentLink, text: Option<&str>) -> Form {
+@@ -261,7 +270,7 @@ impl Given {
+     /// The target the fields name, if they name one.
+     fn target(&self, form: &Form) -> Option<LinkTarget> {
+         match form.mode {
+-            Mode::Url => Some(form.url.trim()).filter(|u| !u.is_empty() && *u != NEW_ADDRESS).map(|u| LinkTarget::Url(u.to_owned())),
++            Mode::Url => Some(without_start(form.url.trim())).filter(|u| !u.is_empty() && *u != NEW_ADDRESS).map(|u| LinkTarget::Url(u.to_owned())),
+             Mode::Email => Some(form.email.trim()).filter(|e| !e.is_empty()).map(|address| LinkTarget::Email {
+                 address: address.to_owned(),
+                 subject: Some(form.subject.trim()).filter(|s| !s.is_empty()).map(str::to_owned),
+diff --git a/crates/text/tests/it/hyperlink.rs b/crates/text/tests/it/hyperlink.rs
+index a1e0c30e18261e048ef6e0e9419b1cc838aea09c..7698890f00ee77a9a7302ba921915869eae92c7d 100644
+--- a/crates/text/tests/it/hyperlink.rs
++++ b/crates/text/tests/it/hyperlink.rs
+@@ -84,6 +84,33 @@ fn an_other_or_mixed_link_answers_keep_until_a_new_target() {
+     }
+ }
+ 
++/// A whole address pasted behind the `https://` the field starts with is the address; one without a scheme goes on from
++/// the start.
++#[trial]
++fn an_address_pasted_behind_the_start_is_taken_whole() {
++    for (pasted, want) in [
++        ("https://www.naver.com", "https://www.naver.com"),
++        ("http://example.com/a?b=c://d", "http://example.com/a?b=c://d"),
++        ("www.naver.com", "https://www.naver.com"),
++        ("localhost:8080/x", "https://localhost:8080/x"),
++    ] {
++        let mut dialog = HyperlinkDialog::new(CurrentLink::None, None);
++        let answer = Rc::new(RefCell::new(None));
++        let got = answer.clone();
++        let mut fixture = Fixture::new(move |ui| {
++            if let Some(result) = dialog.show(ui).answer {
++                *got.borrow_mut() = Some(result);
++            }
++        });
++        fixture.idle(30);
++        fixture.key(egui::Key::End, egui::Modifiers::NONE).idle(4);
++        fixture.type_text(pasted).settle();
++        let ok = fixture.by_label("OK").expect("OK");
++        fixture.click(&ok).idle(30);
++        assert_eq!(*answer.borrow(), Some(HyperlinkAnswer::set(Hyperlink::new(LinkTarget::Url(want.to_owned())), None)), "{pasted}");
++    }
++}
++
+ #[trial]
+ fn address_field_selects_its_text_on_focus() {
+     let current = CurrentLink::One(Hyperlink::new(LinkTarget::Url("https://example.com".to_owned())));
+diff --git a/crates/ui-contract/src/contract/text.rs b/crates/ui-contract/src/contract/text.rs
+index 028416b654f2a7b7112e69039f7b1f8cab269d9c..16a147f8f91226da59bd5477980703f68f8d2773 100644
+--- a/crates/ui-contract/src/contract/text.rs
++++ b/crates/ui-contract/src/contract/text.rs
+@@ -599,7 +599,11 @@ fn splice_of_ime(ctx: &egui::Context, state: &TextState, widget: egui::Id, draft
+             if state.preedit.as_ref().is_some_and(|p| p.text == text.as_ref()) {
+                 return None;
+             }
+-            let (start, removed) = composing.unwrap_or((selection.1, 0));
++            // The first letter of a composition replaces the selection.
++            let (start, removed) = composing.unwrap_or_else(|| {
++                let (lo, hi) = (selection.0.min(selection.1), selection.0.max(selection.1));
++                (lo, if text.is_empty() { 0 } else { hi - lo })
++            });
+             Some(Splice { start, removed, inserted: text.chars().count() })
+         }
+         EditorInput::Text(typed) => {
+diff --git a/crates/ui-contract/src/primitives/text_adapter.rs b/crates/ui-contract/src/primitives/text_adapter.rs
+index 368fb380fef09ec14e375f9d38a59337d59adc45..2ec7d0f7675c3d740d020b15e3fb304c90c87c00 100644
+--- a/crates/ui-contract/src/primitives/text_adapter.rs
++++ b/crates/ui-contract/src/primitives/text_adapter.rs
+@@ -429,6 +429,13 @@ pub(crate) fn apply_ime(ctx: &Context, state: &mut TextState, text: &mut String,
+     for edit in edits {
+         match edit {
+             EditorInput::Preedit { text: composing, .. } => {
++                // A composition replaces the selection from its first letter on, as typing does. It was put behind it: 바탕
++                // typed over the selected font name gave "바탕Malgun Gothic".
++                let (a, b) = selection(text);
++                if state.preedit.is_none() && !composing.is_empty() && a != b {
++                    replace_selection(ctx, widget, text, (a, b), "");
++                    changed = true;
++                }
+                 state.preedit = (!composing.is_empty())
+                     .then(|| Preedit { at: state.preedit.as_ref().map_or_else(|| selection(text).1, |p| p.at), text: composing.to_string() });
+             }
+diff --git a/crates/ui-contract/src/runtime/env/root.rs b/crates/ui-contract/src/runtime/env/root.rs
+index 6a08f05bec0cba89df39f65d94896a164c26ed0e..2df0d15f22b4e5b56f2db28efac67c074d0150fe 100644
+--- a/crates/ui-contract/src/runtime/env/root.rs
++++ b/crates/ui-contract/src/runtime/env/root.rs
+@@ -83,6 +83,11 @@ pub struct RootEnv {
+     /// does something else or zooms at its own rate (Zoom with Trackpad Pinch off). Whole notches stay wheel events
+     /// either way; macOS sends a pinch as its own event.
+     pub ctrl_wheel_pinch: bool,
++    /// The host hands the app no key an input method used itself, so an Enter, Escape, Space, Backspace or Delete right
++    /// behind a commit is one the user pressed for the app. On in a browser, which marks such keys (`isComposing`, key
++    /// code 229) and whose host drops them. Off, those keys are dropped while the input method composes and in the frame
++    /// after a commit: the key that confirms a composition can arrive a frame late there.
++    pub ime_keeps_its_keys: bool,
+ }
+ 
+ impl Default for RootEnv {
+@@ -118,6 +123,7 @@ impl Default for RootEnv {
+             alt_codes: AltCodePages::default(),
+             alt_code_keys: AltCodeKeys::default(),
+             ctrl_wheel_pinch: true,
++            ime_keeps_its_keys: cfg!(target_arch = "wasm32"),
+         }
+     }
+ }
+@@ -326,6 +332,12 @@ impl RootEnv {
+         self.ctrl_wheel_pinch = pinch;
+         self
+     }
++
++    /// Sets whether the host keeps the input method's own keys from the app (`ime_keeps_its_keys`).
++    pub fn ime_keeps_its_keys(mut self, keeps: bool) -> Self {
++        self.ime_keeps_its_keys = keeps;
++        self
++    }
+ }
+ 
+ /// The mode, contrast and motion of a pass, with `System` resolved.
+diff --git a/crates/ui-contract/src/runtime/frame.rs b/crates/ui-contract/src/runtime/frame.rs
+index e5861eb8e2e3b513f57dd3dde533359e3f109b54..543ae7bff7b61e7d123432169025fcae55a9c275 100644
+--- a/crates/ui-contract/src/runtime/frame.rs
++++ b/crates/ui-contract/src/runtime/frame.rs
+@@ -517,11 +517,18 @@ pub(crate) struct RootInput {
+     pub(crate) alt_codes: AltCodePages,
+     pub(crate) alt_code_keys: AltCodeKeys,
+     pub(crate) ctrl_wheel_pinch: bool,
++    pub(crate) ime_keeps_its_keys: bool,
+ }
+ 
+ impl RootInput {
+     fn of(root: &RootEnv) -> Self {
+-        RootInput { wheel: root.wheel, alt_codes: root.alt_codes, alt_code_keys: root.alt_code_keys, ctrl_wheel_pinch: root.ctrl_wheel_pinch }
++        RootInput {
++            wheel: root.wheel,
++            alt_codes: root.alt_codes,
++            alt_code_keys: root.alt_code_keys,
++            ctrl_wheel_pinch: root.ctrl_wheel_pinch,
++            ime_keeps_its_keys: root.ime_keeps_its_keys,
++        }
+     }
+ }
+ 
+diff --git a/crates/ui-contract/src/runtime/ime.rs b/crates/ui-contract/src/runtime/ime.rs
+index bf08e1f7e851cde2d7a2104ce321f58f3d8b269d..54aa66c63fe7f4f6c404e52d48c09cedee756c9a 100644
+--- a/crates/ui-contract/src/runtime/ime.rs
++++ b/crates/ui-contract/src/runtime/ime.rs
+@@ -352,6 +352,8 @@ fn current<R>(ctx: &Context, f: impl FnOnce(&mut Engine) -> R) -> R {
+ /// completion ends the fence too.
+ pub(crate) fn input_hook(ctx: &Context, events: &mut Vec<Arrived>, viewport: ViewportId) -> Vec<(Arrived, usize)> {
+     let held_answers = crate::runtime::frame::held_reset_answers(ctx, viewport);
++    // Behind a browser the guard only lost keys: Enter within a frame of a Hangul syllable applied nothing.
++    let own_keys_arrive = !crate::runtime::frame::root_input(ctx).ime_keeps_its_keys;
+     with(ctx, viewport, |engine| {
+         let take = engine.owner.is_some() || engine.next.is_some() || engine.reset.is_some();
+         let host_resets = engine.host_resets.clone();
+@@ -380,7 +382,7 @@ pub(crate) fn input_hook(ctx: &Context, events: &mut Vec<Arrived>, viewport: Vie
+             }
+             _ => None,
+         };
+-        let guarded = engine.composing || engine.guard > 0;
++        let guarded = own_keys_arrive && (engine.composing || engine.guard > 0);
+         let ends_composition = |event: &Event| {
+             matches!(event, Event::Key { key: Key::Enter | Key::Escape | Key::Backspace | Key::Delete | Key::Space, pressed: true, .. })
+         };
+diff --git a/crates/ui-widgets/src/pickers/combo_box.rs b/crates/ui-widgets/src/pickers/combo_box.rs
+index fcc04f593c4fc23090a6562544704300bc4ddc1c..14458370901285ec31bc8297dbb31067963812da 100644
+--- a/crates/ui-widgets/src/pickers/combo_box.rs
++++ b/crates/ui-widgets/src/pickers/combo_box.rs
+@@ -207,6 +207,8 @@ impl<'a> ComboBox<'a> {
+         let mut options = TextOptions::new();
+         options.placeholder = self.placeholder.clone();
+         options.edit_target = self.edit_target;
++        // As the font picker's name does: a click on the size 12 and "20" gave 1220.
++        options.select_on_focus = true;
+         options
+     }
+ 
+diff --git a/crates/ui-widgets/tests/it/text/ime_delete.rs b/crates/ui-widgets/tests/it/text/ime_delete.rs
+index 7bb987b802ba60cd99ed01a0827474c6e2306c11..5365930831be197f963177af2784272bcee8b699 100644
+--- a/crates/ui-widgets/tests/it/text/ime_delete.rs
++++ b/crates/ui-widgets/tests/it/text/ime_delete.rs
+@@ -90,10 +90,9 @@ fn a_delete_before_marked_text_moves_the_caret_it_leaves_behind() {
+     assert_eq!(*text.borrow(), "abZd", "typing then goes in between \"ab\" and \"d\"");
+ }
+ 
+-/// A delete after the marked text moves the saved selection's own endpoints with it: one that lay beyond the deleted
+-/// characters loses them, so the next edit replaces the characters the selection covered and not one more.
++/// The marked text takes the selection's place, so a delete after it takes what followed the selection.
+ #[trial]
+-fn a_delete_after_marked_text_moves_the_selection_endpoints_beyond_it() {
++fn a_delete_after_marked_text_begins_behind_the_selection_it_replaced() {
+     let text = Rc::new(RefCell::new("abcdef".to_owned()));
+     let field = Rc::new(std::cell::Cell::new(egui::Id::NULL));
+     let (held, seen) = (text.clone(), field.clone());
+@@ -104,22 +103,21 @@ fn a_delete_after_marked_text_moves_the_selection_endpoints_beyond_it() {
+     let name = fixture.by_label("Name").expect("the field");
+     fixture.click(&name).settle();
+     let widget = craft_ui::testing::text::widget_id(field.get(), craft_behavior::PartKey::new("text"));
+-    // The saved selection is "cde" (caret 5, anchor 2), and the input method marks its text at the anchor.
++    // The selection is "cde": the input method's first letter takes its place.
+     let mut state = egui::text_edit::TextEditState::load(fixture.ctx(), widget).unwrap_or_default();
+     state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(2), egui::text::CCursor::new(5))));
+     state.store(fixture.ctx(), widget);
+     fixture.frame(vec![Event::Ime(ImeEvent::Preedit { text: "XY".to_owned(), active_range_chars: None })]).settle();
+-    // One character is deleted after the marked text: "c" goes, and the caret that lay at 5 belongs at 4.
++    // One character is deleted after the marked text: "f", as "cde" is gone already.
+     fixture.frame(vec![Event::Ime(ImeEvent::DeleteSurrounding { before_chars: 0, after_chars: 1 })]).settle();
+     fixture.frame(vec![Event::Ime(ImeEvent::Preedit { text: String::new(), active_range_chars: None })]).settle();
+     fixture.type_text("Z").settle();
+-    assert_eq!(*text.borrow(), "abZf", "the caret followed the deletion, so Z replaces only the \"de\" the selection still covers");
++    assert_eq!(*text.borrow(), "abZ");
+ }
+ 
+-/// When the caret is at the start of a backwards selection, deleting around the marked text must move its
+-/// anchor without reversing the selection or moving the caret past surviving text.
++/// The marked text takes the place of a backwards selection too, and deleting around it takes its neighbours.
+ #[trial]
+-fn a_delete_around_marked_text_preserves_a_reversed_selection() {
++fn a_delete_around_marked_text_goes_by_where_a_reversed_selection_was() {
+     let text = Rc::new(RefCell::new("abcdé🙂g".to_owned()));
+     let field = Rc::new(std::cell::Cell::new(egui::Id::NULL));
+     let (held, seen) = (text.clone(), field.clone());
+@@ -130,19 +128,19 @@ fn a_delete_around_marked_text_preserves_a_reversed_selection() {
+     let name = fixture.by_label("Name").expect("the field");
+     fixture.click(&name).settle();
+     let widget = craft_ui::testing::text::widget_id(field.get(), craft_behavior::PartKey::new("text"));
+-    // Select "cdé" backwards: the input method marks at the anchor, between "é" and "🙂".
++    // Select "cdé" backwards: the input method marks between "b" and "🙂".
+     let mut state = egui::text_edit::TextEditState::load(fixture.ctx(), widget).unwrap_or_default();
+     state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(5), egui::text::CCursor::new(2))));
+     state.store(fixture.ctx(), widget);
+     fixture.frame(vec![Event::Ime(ImeEvent::Preedit { text: "XY".to_owned(), active_range_chars: None })]).settle();
+     fixture.frame(vec![Event::Ime(ImeEvent::DeleteSurroundingBytes { before_bytes: 2, after_bytes: 4 })]).settle();
+-    assert_eq!(*text.borrow(), "abcdg", "the characters on either side of the marked text are deleted");
++    assert_eq!(*text.borrow(), "g", "the characters on either side of the marked text are deleted");
+     fixture.frame(vec![Event::Ime(ImeEvent::Preedit { text: String::new(), active_range_chars: None })]).settle();
+     let selection = egui::text_edit::TextEditState::load(fixture.ctx(), widget).and_then(|state| state.cursor.char_range());
+     let endpoints = selection.map(|range| (range.primary.index.0, range.secondary.index.0));
+-    assert_eq!(endpoints, Some((2, 4)), "the caret stays at the start and the anchor follows the deleted character");
++    assert_eq!(endpoints, Some((0, 0)), "nothing is selected any more");
+     fixture.type_text("Z").settle();
+-    assert_eq!(*text.borrow(), "abZg", "typing replaces the surviving selection, leaving both neighbours intact");
++    assert_eq!(*text.borrow(), "Zg");
+ }
+ 
+ /// A deletion after a selection leaves the selection covering the same characters: the text the input method deletes
+diff --git a/crates/ui-widgets/tests/it/text/ime_over_selection.rs b/crates/ui-widgets/tests/it/text/ime_over_selection.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5feff97a41f120ddf51e56856987e2fc001bc79
+--- /dev/null
++++ b/crates/ui-widgets/tests/it/text/ime_over_selection.rs
+@@ -0,0 +1,103 @@
++//! Hangul typed into fields as a browser sends it: a composition replaces the selected text from its first letter on,
++//! and the Enter right behind a syllable is the field's.
++
++use craft_ui::contract::{Bind, Entry, Show as _};
++use craft_ui::pickers::ComboBox;
++use craft_ui::runtime::env::RootEnv;
++use craft_ui::testing::{Fixture, trial};
++use craft_ui::text::TextField;
++use egui::{Event, ImeEvent, Key, Modifiers};
++use std::cell::{Cell, RefCell};
++use std::rc::Rc;
++
++fn preedit(text: &str) -> Event {
++    Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None })
++}
++
++fn commit(text: &str) -> Event {
++    Event::Ime(ImeEvent::Commit(text.into()))
++}
++
++fn key(key: Key) -> Event {
++    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
++}
++
++/// What a field holds and how often it was submitted.
++type Seen = (Rc<RefCell<String>>, Rc<Cell<u32>>);
++
++/// A focused field holding `start` in a window whose host keeps the input method's keys or not.
++fn field(start: &str, ime_keeps_its_keys: bool) -> (Fixture, Seen) {
++    let seen: Seen = (Rc::new(RefCell::new(start.to_owned())), Rc::default());
++    let (text, submits) = seen.clone();
++    let mut fixture = Fixture::new(move |ui| {
++        let out = TextField::new("Name", Bind::bound(&mut *text.borrow_mut())).show(ui);
++        submits.set(submits.get() + u32::from(out.submitted));
++    });
++    fixture.root(RootEnv::default().ime_keeps_its_keys(ime_keeps_its_keys));
++    fixture.settle();
++    let name = fixture.by_label("Name").expect("the field");
++    fixture.click(&name).settle();
++    (fixture, seen)
++}
++
++#[trial]
++fn a_composition_replaces_the_selected_text() {
++    let (mut fixture, (text, _)) = field("Malgun Gothic", true);
++    fixture.key(Key::A, Modifiers::COMMAND).settle();
++    fixture.frame(vec![preedit("ㅂ")]);
++    fixture.frame(vec![preedit("바")]);
++    fixture.frame(vec![commit("바"), preedit("타")]);
++    fixture.frame(vec![commit("탕")]).settle();
++    assert_eq!(*text.borrow(), "바탕");
++}
++
++/// With nothing selected the letters go where the caret is, and a composition given up leaves the text as it was.
++#[trial]
++fn a_composition_at_a_caret_takes_nothing() {
++    let (mut fixture, (text, _)) = field("ab", true);
++    fixture.key(Key::End, Modifiers::NONE).settle();
++    fixture.key(Key::ArrowLeft, Modifiers::NONE).settle();
++    fixture.frame(vec![preedit("가")]);
++    fixture.frame(vec![preedit("")]).settle();
++    assert_eq!(*text.borrow(), "ab");
++    fixture.frame(vec![preedit("가")]);
++    fixture.frame(vec![commit("가")]).settle();
++    assert_eq!(*text.borrow(), "a가b");
++}
++
++/// A click on a combo box selects its text, as a click on the font picker's name does, for keys and for Hangul.
++#[trial]
++fn typing_after_a_click_on_a_combo_box_replaces_its_text() {
++    for (typed, want) in [(Event::Text("20".into()), "20"), (commit("스물"), "스물")] {
++        let text = Rc::new(RefCell::new("12".to_owned()));
++        let shown = text.clone();
++        let entries: Vec<Entry<String>> = ["10", "12"].map(|size| Entry::new(size.to_owned(), size)).into();
++        let mut fixture = Fixture::new(move |ui| {
++            ComboBox::new("Size", Bind::bound(&mut *shown.borrow_mut()), &entries).show(ui);
++        });
++        fixture.settle();
++        let size = fixture.by_label("Size").expect("the combo box");
++        fixture.click(&size).settle();
++        fixture.frame(vec![typed]);
++        fixture.key(Key::Enter, Modifiers::NONE).settle();
++        assert_eq!(*text.borrow(), want);
++    }
++}
++
++/// Behind a browser the Enter is the user's own, in the frame of the last syllable or in the next one. Elsewhere it may
++/// be the key that confirmed the composition, so one frame of them is dropped.
++#[trial]
++fn an_enter_right_behind_a_syllable_submits_behind_a_browser() {
++    for (keeps, one_frame) in [(true, true), (true, false), (false, true), (false, false)] {
++        let (mut fixture, (text, submits)) = field("", keeps);
++        fixture.frame(vec![preedit("요")]);
++        if one_frame {
++            fixture.frame(vec![commit("요"), key(Key::Enter)]);
++        } else {
++            fixture.frame(vec![commit("요")]);
++            fixture.frame(vec![key(Key::Enter)]);
++        }
++        fixture.settle();
++        assert_eq!((text.borrow().as_str(), submits.get()), ("요", u32::from(keeps)), "keeps {keeps}, in one frame {one_frame}");
++    }
++}
+diff --git a/crates/ui-widgets/tests/it/text/mod.rs b/crates/ui-widgets/tests/it/text/mod.rs
+index 3ed97a290fb54e6e01347c19bbe6386daff9161a..4a6fe879b3c64290a45bffca44f0348d438197ed 100644
+--- a/crates/ui-widgets/tests/it/text/mod.rs
++++ b/crates/ui-widgets/tests/it/text/mod.rs
+@@ -10,6 +10,7 @@ pub(crate) mod hex;
+ pub(crate) mod hex_short_input;
+ pub(crate) mod idle_fields;
+ pub(crate) mod ime_delete;
++pub(crate) mod ime_over_selection;
+ mod kit;
+ pub(crate) mod line_breaks;
+ pub(crate) mod linked;

@@ -58,7 +58,7 @@ const types = (...overrides) =>
   `<Default Extension="png" ContentType="image/png"/>${overrides.map(([p, t]) => `<Override PartName="${p}" ContentType="${t}"/>`).join("")}</Types>`;
 
 const XLSX_SHEET_PART = "xl/worksheets/sheet1.xml";
-function buildXlsx() {
+export function buildXlsx() {
   const S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
   return ooxmlZipWrite([
     ["[Content_Types].xml", types(
@@ -88,7 +88,7 @@ const PNG_1X1 = Buffer.from(
     "0D0A2DB40000000049454E44AE426082",
   "hex",
 );
-function buildDocx(firstParagraph = "첫 문단입니다") {
+export function buildDocx(firstParagraph = "첫 문단입니다") {
   const body = [
     `<w:p><w:r><w:t>${firstParagraph}</w:t></w:r></w:p>`,
     `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">굵은 글씨와 </w:t></w:r>${DOCX_ITALIC_RUN}<w:r><w:t>그리고 보통 글자</w:t></w:r></w:p>`,
@@ -121,7 +121,7 @@ function buildDocx(firstParagraph = "첫 문단입니다") {
 }
 
 const PPTX_SLIDE_PART = "ppt/slides/slide1.xml";
-function buildPptx() {
+export function buildPptx() {
   const A = "http://schemas.openxmlformats.org/drawingml/2006/main";
   const P = "http://schemas.openxmlformats.org/presentationml/2006/main";
   const shape = (id, nm, [x, y, cx, cy], paras) =>

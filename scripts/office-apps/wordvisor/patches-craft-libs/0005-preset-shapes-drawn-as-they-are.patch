@@ -1,0 +1,163 @@
+Preset shapes the app has no kind for (flowchart documents, chevrons, callouts, cylinders, braces…) are drawn with their own outline.
+
+- Their geometry comes from craft-drawingml's presets with the shape's adjust values, as a freeform. They were drawn as the nearest kind the
+  app has, mostly a rectangle. `a:prstGeom` is still what a save writes, also after moving, resizing or recolouring.
+
+---
+diff --git a/crates/docx/src/read/freeform.rs b/crates/docx/src/read/freeform.rs
+index c0f6b1e94d657150dee539265dcdd18c6119b34b..9915076321671cbc0099e929743aade5d73ef766 100644
+--- a/crates/docx/src/read/freeform.rs
++++ b/crates/docx/src/read/freeform.rs
+@@ -18,13 +18,38 @@ const MAX_EMU: f64 = 1.0e12;
+ pub fn cust_geom(sppr: &El, w: f32, h: f32) -> Option<Freeform> {
+     let cg = sppr.child("a:custGeom")?;
+     let (w_emu, h_emu) = (w as f64 * 12_700.0, h as f64 * 12_700.0);
++    let paths = craft_drawingml::custgeom::read_cust_geom(&crate::xml::to_craft(cg), w_emu, h_emu);
++    flattened(paths.into_iter().map(|p| (p.d, p.w, p.h, p.fill == craft_drawingml::preset::FillMode::None)), w, h)
++}
++
++/// The paths of the preset `prst` with the adjust values of its `a:prstGeom` (`geom`), at `w` × `h` points: for one that
++/// has no [`craft_wordmodel::para::ShapeKind`] of its own. `None` for a name DrawingML doesn't have.
++pub fn preset(prst: &str, geom: Option<&El>, w: f32, h: f32) -> Option<Freeform> {
++    let mut adj = craft_drawingml::preset::adjust_defaults(prst).to_vec();
++    for gd in geom.and_then(|g| g.child("a:avLst")).into_iter().flat_map(|l| l.children("a:gd")) {
++        // `adj`, or `adj1`, `adj2`… in the preset's own order.
++        let at = gd.attr("name").and_then(|n| n.strip_prefix("adj")).and_then(|n| if n.is_empty() { Some(0) } else { n.parse::<usize>().ok()?.checked_sub(1) });
++        let value = gd.attr("fmla").and_then(|f| f.trim().strip_prefix("val")).and_then(|v| v.trim().parse::<f64>().ok());
++        if let (Some(slot), Some(value)) = (at.and_then(|i| adj.get_mut(i)), value) {
++            *slot = value;
++        }
++    }
++    let shape = craft_drawingml::preset::build(prst, w as f64 * 12_700.0, h as f64 * 12_700.0, &adj)?;
++    flattened(shape.paths.into_iter().map(|p| (p.path.to_svg(), 0.0, 0.0, p.fill == craft_drawingml::preset::FillMode::None)), w, h)
++}
++
++/// A `w` × `h` shape (points) of `paths`: SVG path data, the size of its coordinate space (0: the shape's, in EMUs), and
++/// whether it is only an outline.
++fn flattened(paths: impl Iterator<Item = (String, f64, f64, bool)>, w: f32, h: f32) -> Option<Freeform> {
++    let (w_emu, h_emu) = (w as f64 * 12_700.0, h as f64 * 12_700.0);
++    let from = paths;
+     let mut paths = Vec::new();
+-    for p in craft_drawingml::custgeom::read_cust_geom(&crate::xml::to_craft(cg), w_emu, h_emu).into_iter().take(MAX_PATHS) {
++    for (d, path_w, path_h, fill_none) in from.take(MAX_PATHS) {
+         // Subpaths count too: stop once the shape has as many paths as it may keep.
+         if paths.len() >= MAX_PATHS {
+             break;
+         }
+-        let (pw, ph) = (if p.w > 0.0 { p.w } else { w_emu }, if p.h > 0.0 { p.h } else { h_emu });
++        let (pw, ph) = (if path_w > 0.0 { path_w } else { w_emu }, if path_h > 0.0 { path_h } else { h_emu });
+         let sx = if pw > 0.0 { w as f64 / pw } else { 1.0 / 12_700.0 };
+         let sy = if ph > 0.0 { h as f64 / ph } else { 1.0 / 12_700.0 };
+         let scale = |[x, y]: [f64; 2]| -> [f32; 2] { [(x * sx) as f32, (y * sy) as f32] };
+@@ -33,7 +58,7 @@ pub fn cust_geom(sppr: &El, w: f32, h: f32) -> Option<Freeform> {
+         // Each subpath (from a move) becomes a path of its own.
+         let mut cur: Vec<[f64; 2]> = Vec::new();
+         let mut done: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
+-        for (op, args) in craft_drawingml::custgeom::parse_path(&p.d) {
++        for (op, args) in craft_drawingml::custgeom::parse_path(&d) {
+             if cur.len() >= MAX_POINTS || done.len() >= MAX_PATHS {
+                 break;
+             }
+@@ -67,7 +92,6 @@ pub fn cust_geom(sppr: &El, w: f32, h: f32) -> Option<Freeform> {
+             let back = cur.len() > 2 && cur.first() == cur.last();
+             done.push((cur, back));
+         }
+-        let fill_none = p.fill == craft_drawingml::preset::FillMode::None;
+         for (pts, closed) in done.into_iter().take(MAX_PATHS.saturating_sub(paths.len())) {
+             paths.push(FreePath { pts: pts.into_iter().take(MAX_POINTS).map(scale).collect(), closed: closed && !fill_none });
+         }
+diff --git a/crates/docx/src/read/shape_style.rs b/crates/docx/src/read/shape_style.rs
+index 983218f9e13c6625d61fe8a39c5636fdb2b735d8..1eeded514dd3d99e87853c0177e76da04d3bf655 100644
+--- a/crates/docx/src/read/shape_style.rs
++++ b/crates/docx/src/read/shape_style.rs
+@@ -52,6 +52,17 @@ pub(crate) fn preset_kind(prst: &str) -> ShapeKind {
+     }
+ }
+ 
++/// Whether [`preset_kind`] draws `prst` as it is, not as something near it. `adjusted`: it has adjust values, which only
++/// some kinds follow.
++pub(crate) fn has_its_kind(prst: &str, adjusted: bool) -> bool {
++    match prst {
++        "rect" | "flowChartProcess" | "roundRect" | "flowChartAlternateProcess" | "ellipse" | "flowChartConnector" | "flowChartOr" | "rtTriangle"
++        | "diamond" | "flowChartDecision" | "flowChartExtract" | "line" | "lineInv" | "straightConnector1" | "heart" | "frame" => true,
++        "triangle" | "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "star5" => !adjusted,
++        _ => prst.starts_with("bentConnector") || prst.starts_with("curvedConnector"),
++    }
++}
++
+ /// The shape kind drawn for a legacy VML preset shape type `spt` (`o:spt`, the MSOSPT numbers of
+ /// [MS-ODRAW] §2.4.24): that of the DrawingML preset of the same shape, through [`preset_kind`],
+ /// so a preset WordCraft has no shape for is drawn as the nearest one; None for shapes with no
+diff --git a/crates/docx/src/read/story/drawing.rs b/crates/docx/src/read/story/drawing.rs
+index 17fdb3b5bebcc65ba193cb4c82b6e8a659850a21..e98a91c202495977c1df5f9fd61c6eec1eb18a6d 100644
+--- a/crates/docx/src/read/story/drawing.rs
++++ b/crates/docx/src/read/story/drawing.rs
+@@ -9,6 +9,7 @@ use super::{
+     INK_REL, INK_URI, InlineObject, MAX_STORY_DEPTH, Node, PartKind, Reader, Rels, Rgb, Shadow, ShapeEffects, ShapeExtra, ShapeKind, StoryCtx,
+     TextWarp, Wrap, WrapText, cap_alt, children_of_choice, int, measure, on_off_attr, own_fill, preset_kind, rt, shape_paint, u32_of,
+ };
++use crate::read::shape_style::has_its_kind;
+ 
+ impl Reader<'_> {
+     // ---- drawings ----
+@@ -692,8 +693,11 @@ impl Reader<'_> {
+             self.glued.extend(extra.start.iter().chain(extra.end.iter()).map(|e| e.id));
+         }
+         extra.warp = wsp.child("wps:bodyPr").and_then(|b| b.child("a:prstTxWarp")).and_then(text_warp);
+-        // A freeform: its custom geometry (#743: in a group too).
+-        let freeform = sppr.and_then(|s| crate::read::freeform::cust_geom(s, w, h)).map(|mut f| {
++        // A freeform: its custom geometry (#743: in a group too), or that of a preset the app has no kind for.
++        let geom = sppr.and_then(|s| s.child("a:prstGeom"));
++        let adjusted = geom.and_then(|g| g.child("a:avLst")).is_some_and(|l| l.els().next().is_some());
++        let drawn = || geom.filter(|_| !has_its_kind(prst, adjusted)).and_then(|g| crate::read::freeform::preset(prst, Some(g), w, h));
++        let freeform = sppr.and_then(|s| crate::read::freeform::cust_geom(s, w, h)).or_else(drawn).map(|mut f| {
+             f.alpha = crate::read::freeform::line_alpha(ln);
+             kind = ShapeKind::Freeform;
+             Arc::new(f)
+diff --git a/crates/docx/tests/it/as_read_parts.rs b/crates/docx/tests/it/as_read_parts.rs
+index f83a546d0c283b41ada0361f324a8229ed9ef38d..6bc2bc539a30b622beec164eda08f4bce1490f49 100644
+--- a/crates/docx/tests/it/as_read_parts.rs
++++ b/crates/docx/tests/it/as_read_parts.rs
+@@ -85,6 +85,20 @@ fn a_preset_shape_the_model_has_no_kind_for_keeps_its_geometry_and_style() {
+     assert!(xml.contains("010203") && !xml.contains(r#"val="accent2""#), "{xml}");
+ }
+ 
++/// A preset without a kind of its own is drawn with its own outline, and stays that preset when it is resized.
++#[test]
++fn a_preset_is_drawn_as_it_is() {
++    let geometry = r#"<a:prstGeom prst="homePlate"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>"#;
++    let mut doc = craft_docx::read(&shape(geometry, BODY)).unwrap();
++    let InlineObject::Shape { kind, freeform, w, h, .. } = object(&mut doc) else { panic!("a shape") };
++    assert_eq!(*kind, craft_wordmodel::para::ShapeKind::Freeform);
++    let points = &freeform.as_ref().unwrap().paths[0].pts;
++    // 100 × 50 points: the tip is a quarter of the height deep.
++    assert!(points.contains(&[87.5, 0.0]) && points.contains(&[100.0, 25.0]) && points.contains(&[0.0, 50.0]), "{points:?}");
++    (*w, *h) = (200.0, 80.0);
++    assert!(saved(&doc).contains(geometry));
++}
++
+ #[test]
+ fn a_shape_made_another_kind_leaves_its_old_geometry() {
+     let mut doc = craft_docx::read(&shape(GEOMETRY, BODY)).unwrap();
+diff --git a/crates/docx/tests/it/fixtures.rs b/crates/docx/tests/it/fixtures.rs
+index 0240da00694fd5caa884657c0bed0b0e8ba5e266..b503a799772ff3c44538b69f1b46a31c463e2e03 100644
+--- a/crates/docx/tests/it/fixtures.rs
++++ b/crates/docx/tests/it/fixtures.rs
+@@ -3148,7 +3148,7 @@ fn theme_styled_connectors_and_callout_boxes_keep_their_paint() {
+     assert_eq!(shape(1), (ShapeKind::TextBox, Some(theme[1]), Some(Rgb(0, 0, 0)), 0.5, false, true));
+     assert_eq!(shape(2), (ShapeKind::Rectangle, Some(theme[4]), Some(theme[4]), 1.0, false, false));
+     assert_eq!(shape(3), (ShapeKind::ElbowConnector, None, Some(theme[5]), 0.5, false, false));
+-    assert_eq!(shape(4).0, ShapeKind::RoundedRectangle);
++    assert_eq!(shape(4).0, ShapeKind::Freeform, "the preset's own outline");
+     // The themed outline and the arrowhead survive saving.
+     let again = craft_docx::read(&craft_docx::write(&d).unwrap()).unwrap();
+     assert!(matches!(&paras(&again)[0].objects[0], InlineObject::Shape { stroke, extra, .. } if *stroke == Some(theme[7]) && extra.arrow_end));
+@@ -3186,7 +3186,7 @@ fn rounded_rectangle_corners_are_read_and_saved() {
+     };
+     let rounded = ShapeKind::RoundedRectangle;
+     let expected =
+-        vec![(rounded, Some(3565)), (rounded, None), (rounded, Some(50_000)), (rounded, Some(0)), (rounded, None), (rounded, None), (rounded, None)];
++        vec![(rounded, Some(3565)), (rounded, None), (rounded, Some(50_000)), (rounded, Some(0)), (rounded, None), (rounded, None), (ShapeKind::Freeform, None)];
+     let d = read_body(&format!("<w:p>{body}</w:p>"));
+     assert_eq!(corners(&d), expected);
+     let bytes = craft_docx::write(&d).unwrap();

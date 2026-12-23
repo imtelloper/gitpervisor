@@ -1,0 +1,653 @@
+Size: leave out of the browser build what a page can't use or doesn't need.
+
+- eframe draws with glow (WebGL2, which every system webview has) instead of wgpu, which brought naga and its own shader compilers.
+- The craft-ui runtime serves native windows, printers and the updater. On wasm32 `framework_web.rs` and `printing_web.rs` take its place
+  (Escape, the interface scale, no printers), which also drops its locale data, icons and SVG renderer.
+- No font is built in. The next patches hand the system's fonts over, and eframe draws what those lack through a browser canvas.
+- Korean and English are the only interface languages (`Language::ALL` on wasm32), and one sample workbook of three stays.
+- Hidden because nothing stands behind them in a page: Agent Control, Check for Updates, Spelling (no word list), AutoSave (no path), and the
+  native-only commands in the control list.
+
+Native builds are unchanged: every cut is behind `target_arch = "wasm32"` or in the web app's own manifest.
+
+---
+diff --git a/Cargo.lock b/Cargo.lock
+index 5984a1102eed5cad66a0e07b1c4ed80387d7c0b4..5674c39a936df399a263f5278c70bf4c6b562fb9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2040,6 +2040,7 @@ dependencies = [
+  "egui-wgpu",
+  "egui-winit",
+  "egui_glow",
++ "glow",
+  "glutin",
+  "glutin-winit",
+  "image",
+diff --git a/apps/gridcraft-web/Cargo.toml b/apps/gridcraft-web/Cargo.toml
+index 2b27a5d93253c807c0cf761c04bd6868714cfe22..66635755dc27158422a03f4aaa21baa9cef60868 100644
+--- a/apps/gridcraft-web/Cargo.toml
++++ b/apps/gridcraft-web/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "gridcraft-web"
+-description = "GridCraft in the browser (eframe web runner, WebGPU with WebGL2 fallback)"
++description = "GridCraft in the browser (eframe web runner, WebGL2)"
+ version.workspace = true
+ edition.workspace = true
+ license.workspace = true
+@@ -25,7 +25,7 @@ log = { workspace = true }
+ serde_json = { workspace = true }
+ 
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
++eframe = { workspace = true, features = ["glow"] }
+ rfd = { workspace = true }
+ wasm-bindgen = "0.2"
+ wasm-bindgen-futures = "0.4"
+diff --git a/apps/gridcraft-web/src/main.rs b/apps/gridcraft-web/src/main.rs
+index a321bb937cddef8f9a0573accf853f00881ac232..6f367112946b274878700844b47d6b1556f2277f 100644
+--- a/apps/gridcraft-web/src/main.rs
++++ b/apps/gridcraft-web/src/main.rs
+@@ -1,8 +1,8 @@
+ //! GridCraft in the browser.
+ //!
+ //! Runs the same [`gridcraft_ui_egui::SheetApp`] as the desktop app through eframe's web runner
+-//! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from
+-//! this directory (output in `dist/web`).
++//! (WebGL2: what the system webviews of every desktop have, in a fraction of wgpu's size). Built by Gitpervisor's
++//! `scripts/office-apps/build.mjs`, which also makes the page around it.
+ //!
+ //! Differences from the desktop app: no TCP control channel; Open uses the browser file picker
+ //! (bytes arrive asynchronously through `Services::inbox`); Save downloads the file; dropped
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index f79eba155941c3e80f502dac8f9d658593f2ec08..3e9529807cd09179daf5594e43715e1f630a7980 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -20,23 +20,7 @@ pub fn start() {
+             log::error!("missing <canvas id=\"{CANVAS_ID}\">");
+             return;
+         };
+-        let mut options = eframe::WebOptions::default();
+-        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+-            let default_descriptor = std::sync::Arc::clone(&setup.device_descriptor);
+-
+-            setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+-                let mut descriptor = default_descriptor(adapter);
+-
+-                descriptor.required_limits = descriptor.required_limits.or_worse_values_from(&adapter.limits());
+-
+-                descriptor
+-            });
+-        }
+-        if query().contains("webgl")
+-            && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
+-        {
+-            create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+-        }
++        let options = eframe::WebOptions::default();
+         // Host modes (`craft-web-host`): `?host=parent`, a same-origin page framing GridCraft (such
+         // as a Nextcloud app), opens workbooks in it and stores what it saves (`host`). Unframed
+         // there is no parent, so that URL on its own stays the normal app with downloads.
+@@ -159,7 +143,6 @@ impl eframe::App for WebShell {
+             });
+         }
+         self.app.logic(ctx);
+-        self.app.close_path(ctx);
+         // Store changed preferences straight away: a reload or closed tab runs no exit code (#1562).
+         let changed = self.prefs.changed(&self.app);
+         if !changed.is_empty() {
+diff --git a/crates/engine/src/sample.rs b/crates/engine/src/sample.rs
+index 82d7838a7b066eae99c17a49eb76b1f700a3453d..d7f248593839325d35e14be84d260db274853471 100644
+--- a/crates/engine/src/sample.rs
++++ b/crates/engine/src/sample.rs
+@@ -8,6 +8,10 @@ use serde_json::json;
+ 
+ use crate::{DocState, Session};
+ 
++/// The browser build carries one.
++#[cfg(target_arch = "wasm32")]
++pub const SAMPLES: &[(&str, &str)] = &[("sales", "Quarterly Sales Dashboard")];
++#[cfg(not(target_arch = "wasm32"))]
+ pub const SAMPLES: &[(&str, &str)] = &[("budget", "Household Budget"), ("sales", "Quarterly Sales Dashboard"), ("grades", "Gradebook")];
+ 
+ pub fn title(name: &str) -> String {
+@@ -28,8 +32,10 @@ pub fn build(name: &str) -> Option<Workbook> {
+     }
+     s.add_document(DocState::new(wb, None, title(name), crate::Trust::Local));
+     let ok = match name {
++        #[cfg(not(target_arch = "wasm32"))]
+         "budget" => budget(&mut s),
+         "sales" => sales(&mut s),
++        #[cfg(not(target_arch = "wasm32"))]
+         "grades" => grades(&mut s),
+         _ => false,
+     };
+@@ -131,6 +137,7 @@ fn sales(s: &mut Session) -> bool {
+     ok
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ fn budget(s: &mut Session) -> bool {
+     let rows = json!([
+         ["Category", "Budget", "Actual", "Difference", "% Used"],
+@@ -176,6 +183,7 @@ fn budget(s: &mut Session) -> bool {
+     ok
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ fn grades(s: &mut Session) -> bool {
+     let rows = json!([
+         ["Student", "Essay", "Midterm", "Project", "Final", "Average", "Grade"],
+diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
+index 1796a8b6d97656a44eb5d51fce1991d83d20a1f0..224c3841b8738207f86b70966bdc2c1d58d571ad 100644
+--- a/crates/ui-egui/Cargo.toml
++++ b/crates/ui-egui/Cargo.toml
+@@ -9,21 +9,9 @@ description = "GridCraft egui frontend (Excel-style UI); swappable — nothing b
+ workspace = true
+ 
+ [dependencies]
+-# The UI runtime that hosts this egui UI (`src/framework.rs`) and the framework dialogs, from the
+-# one craft-libs revision every craft-libs dependency uses (see the root Cargo.toml).
+-craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+-craft-behavior = { workspace = true }
+-craft-host = { workspace = true }
+-craft-keymap = { workspace = true }
+-craft-print = { workspace = true }
+-craft-theme = { workspace = true }
+-craft-window = { workspace = true }
+ gridcraft-engine = { workspace = true }
+ gridcraft-chart = { workspace = true }
+-# `monochrome_emoji_fonts` restores the Noto Emoji and emoji-icon faces that 0.37 moved behind
+-# this feature. The UI draws ✕, ◀, ↘ and 📋 as text; without these faces the strict kittest
+-# harness (and a host with no symbol font) renders them as tofu.
+-egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
++egui = { workspace = true }
+ egui_extras = { workspace = true }
+ serde = { workspace = true }
+ serde_json = { workspace = true }
+@@ -45,6 +33,21 @@ epaint_default_fonts = { workspace = true }
+ gridcraft-xlsx = { workspace = true, features = ["test-support"] }
+ 
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++# `monochrome_emoji_fonts` restores the Noto Emoji and emoji-icon faces that 0.37 moved behind
++# this feature. The UI draws ✕, ◀, ↘ and 📋 as text; without these faces the strict kittest
++# harness (and a host with no symbol font) renders them as tofu. The web build bundles no font at
++# all: the page hands it the system's, and eframe draws what those lack through a browser canvas.
++egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
++# The UI runtime that hosts this egui UI (`src/framework.rs`) and the framework dialogs, from the
++# one craft-libs revision every craft-libs dependency uses (see the root Cargo.toml). The web build
++# has no native window, printer or updater for it to serve (`src/framework_web.rs`).
++craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
++craft-behavior = { workspace = true }
++craft-host = { workspace = true }
++craft-keymap = { workspace = true }
++craft-print = { workspace = true }
++craft-theme = { workspace = true }
++craft-window = { workspace = true }
+ craft-update = { workspace = true }
+ # The desktop's preferred language for the first-run interface language.
+ sys-locale = { workspace = true }
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index e5480eb578954cff44ed59b42bdb7165478eaa89..eb71c4e6058cb81f8fc8d3378d1385597f56a8f8 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -89,7 +89,9 @@ impl SheetApp {
+             arrange_windows: None,
+             #[cfg(not(target_arch = "wasm32"))]
+             updates_rt: Default::default(),
++            #[cfg(not(target_arch = "wasm32"))]
+             framework_dialogs: Default::default(),
++            #[cfg(not(target_arch = "wasm32"))]
+             framework_host: crate::framework::host(),
+         }
+     }
+@@ -105,7 +107,7 @@ impl SheetApp {
+ 
+     /// Sets up fonts and visuals for a specific persisted interface language.
+     pub fn setup_context_for_language(ctx: &egui::Context, dark: bool, language: i18n::Language) {
+-        craft_ui::fonts::load(ctx, theme::font_definitions_for_language(language));
++        theme::load_fonts(ctx, theme::font_definitions_for_language(language));
+         theme::apply(ctx, dark);
+     }
+ 
+diff --git a/crates/ui-egui/src/app/fonts.rs b/crates/ui-egui/src/app/fonts.rs
+index 6a84a09dc59f144f7eff523cb39c51a51175e694..2b5df064633f6a6305db75698feb88785854cf68 100644
+--- a/crates/ui-egui/src/app/fonts.rs
++++ b/crates/ui-egui/src/app/fonts.rs
+@@ -81,7 +81,7 @@ impl SheetApp {
+             return;
+         }
+         if self.prepared_fonts {
+-            craft_ui::fonts::load(ctx, theme::pinned_font_definitions());
++            theme::load_fonts(ctx, theme::pinned_font_definitions());
+             theme::apply(ctx, self.ui.dark);
+         } else {
+             SheetApp::setup_context_for_language(ctx, self.ui.dark, self.ui.language);
+@@ -107,7 +107,7 @@ impl SheetApp {
+         if used == self.fonts_bound {
+             return;
+         }
+-        craft_ui::fonts::load(ctx, theme::font_definitions_with(self.ui.language, &used));
++        theme::load_fonts(ctx, theme::font_definitions_with(self.ui.language, &used));
+         self.fonts_bound = used;
+         self.fonts_rebind = true;
+         ctx.request_repaint();
+diff --git a/crates/ui-egui/src/app/quit.rs b/crates/ui-egui/src/app/quit.rs
+index 43ec478cd06f4886c6b59deb60668d024e45fc0a..d9a64f006af73b77e650ee03cd3d38f2869cd94c 100644
+--- a/crates/ui-egui/src/app/quit.rs
++++ b/crates/ui-egui/src/app/quit.rs
+@@ -1,3 +1,4 @@
++#[cfg(not(target_arch = "wasm32"))]
+ use craft_ui::shell::embed::CloseDecision;
+ 
+ use super::{SaveAnswer, SheetApp, json};
+@@ -7,6 +8,7 @@ impl SheetApp {
+     /// now. A running print job holds it. With a native window per workbook the close is that window's
+     /// ([`crate::doc_windows`]) unless the app is quitting. Otherwise unsaved changes hold it while they are asked
+     /// about.
++    #[cfg(not(target_arch = "wasm32"))]
+     pub fn close_decision(&mut self, ctx: &egui::Context) -> CloseDecision {
+         if self.printing.busy() {
+             return CloseDecision::Hold;
+diff --git a/crates/ui-egui/src/backstage/options.rs b/crates/ui-egui/src/backstage/options.rs
+index 5708b059b00a3d48f490cb925f5b2fe2c15329fb..ecec1caad28291d98fbd8faf6844dfd819c98a30 100644
+--- a/crates/ui-egui/src/backstage/options.rs
++++ b/crates/ui-egui/src/backstage/options.rs
+@@ -25,11 +25,14 @@ pub(super) fn options(app: &mut SheetApp, ui: &mut Ui) {
+     if ui.checkbox(&mut autocomplete, lang.tr("Enable AutoComplete for cell values")).changed() {
+         app.run_or_alert("options.autoComplete", json!({"on": autocomplete}));
+     }
+-    ui.add_space(18.0);
+-    section(ui, lang, "Options|Save");
+-    let mut autosave = app.ui.autosave;
+-    if ui.checkbox(&mut autosave, lang.tr("Save .xlsx workbooks automatically after every change")).changed() {
+-        app.toggle_autosave();
++    // AutoSave needs a path, which the browser build never has.
++    if !cfg!(target_arch = "wasm32") {
++        ui.add_space(18.0);
++        section(ui, lang, "Options|Save");
++        let mut autosave = app.ui.autosave;
++        if ui.checkbox(&mut autosave, lang.tr("Save .xlsx workbooks automatically after every change")).changed() {
++            app.toggle_autosave();
++        }
+     }
+     let Some((calc, view)) = app.session.active().map(|d| (d.wb.calc.clone(), d.wb.view)) else { return };
+     ui.add_space(18.0);
+diff --git a/crates/ui-egui/src/control.rs b/crates/ui-egui/src/control.rs
+index e882a98d9e0a3190dcc8192aeece6f5ebea16bab..8c5d638f2294053ece5cc67033060e123156e5aa 100644
+--- a/crates/ui-egui/src/control.rs
++++ b/crates/ui-egui/src/control.rs
+@@ -302,6 +302,19 @@ pub fn handle(app: &mut SheetApp, ctx: &egui::Context, method: &str, p: &Json) -
+             ] {
+                 v.push(json!({"id": id, "label": label, "params": params, "enabled": true, "ui": true}));
+             }
++            // What the browser build has nothing for: an updater, native windows, printers and languages it doesn't carry.
++            if cfg!(target_arch = "wasm32") {
++                const NOT_HERE: [&str; 7] = [
++                    "app.checkForUpdates",
++                    "app.language.japanese",
++                    "ui.printSettings",
++                    "ui.printSubmit",
++                    "ui.window.beginResize",
++                    "ui.window.maximize",
++                    "ui.window.minimize",
++                ];
++                v.retain(|c| c.get("id").and_then(Json::as_str).is_none_or(|id| !NOT_HERE.contains(&id)));
++            }
+             ok(Json::Array(filter_commands(v, s("search"))))
+         }
+         "engine.journal" => ok(json!(app.session.journal.iter().map(|(id, p)| json!({"command": id, "params": p})).collect::<Vec<_>>())),
+diff --git a/crates/ui-egui/src/framework_web.rs b/crates/ui-egui/src/framework_web.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..235c3a7e0ffb07772dda0f7e761f09474a6b0856
+--- /dev/null
++++ b/crates/ui-egui/src/framework_web.rs
+@@ -0,0 +1,40 @@
++//! The browser build's stand-in for `framework.rs`. The craft-ui runtime serves native windows, printers and the updater,
++//! none of which a page has, and it was more than a fifth of the download. egui alone does what is left: Escape comes from
++//! its input, and the interface scale is its zoom factor.
++
++use crate::SheetApp;
++
++/// Prepares a context for the browser's canvas: the interface scale is a preference, so egui's own zoom keys stay off.
++pub fn install_headless(ctx: &egui::Context) {
++    ctx.options_mut(|o| o.zoom_with_keyboard = false);
++}
++
++impl SheetApp {
++    /// Once per frame before the first pass.
++    pub fn before_input(&mut self, ctx: &egui::Context) {
++        let zoom = self.ui.zoom_factor();
++        if ctx.zoom_factor() != zoom {
++            ctx.set_zoom_factor(zoom);
++        }
++    }
++
++    pub(crate) fn run_framework_dialogs(&mut self, _ui: &mut egui::Ui) {}
++}
++
++/// The grid's own focus lock keeps Tab, the arrows and Escape for it (`grid::keyboard`).
++pub(crate) fn host_canvas(_ctx: &egui::Context, _id: egui::Id) {}
++
++/// Whether Escape was pressed in this pass. Leaves it for later readers.
++pub(crate) fn escape_pressed(ctx: &egui::Context) -> bool {
++    ctx.input(|i| i.key_pressed(egui::Key::Escape))
++}
++
++/// Takes a plain Escape pressed in this pass: no later reader sees it.
++pub(crate) fn consume_escape(ctx: &egui::Context) -> bool {
++    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
++}
++
++/// The runtime's window cancel, which only the desktop app has.
++pub(crate) fn take_window_cancel(_ctx: &egui::Context) -> bool {
++    false
++}
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index edb1bf64d09cd7e214d46f0424cca2ee1fd48ce3..3b3c77e84b606e2b4f7aac929fb9edc077166025 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -9,25 +9,46 @@
+ 
+ use serde::{Deserialize, Serialize};
+ 
++// The web build carries Korean only, besides the English source text: every other table is left
++// out of it (and out of `Language::ALL`, so nothing offers a language without words).
++#[cfg(not(target_arch = "wasm32"))]
+ mod cs;
++#[cfg(not(target_arch = "wasm32"))]
+ mod de;
++#[cfg(not(target_arch = "wasm32"))]
+ mod el;
++#[cfg(not(target_arch = "wasm32"))]
+ mod es;
++#[cfg(not(target_arch = "wasm32"))]
+ mod es_functions;
++#[cfg(not(target_arch = "wasm32"))]
+ mod fr;
++#[cfg(not(target_arch = "wasm32"))]
+ mod it;
++#[cfg(not(target_arch = "wasm32"))]
+ mod ja;
+ mod ko;
++#[cfg(not(target_arch = "wasm32"))]
+ mod nl;
++#[cfg(not(target_arch = "wasm32"))]
+ mod pl;
++#[cfg(not(target_arch = "wasm32"))]
+ mod pt;
++#[cfg(not(target_arch = "wasm32"))]
+ mod pt_functions;
++#[cfg(not(target_arch = "wasm32"))]
+ mod ro;
++#[cfg(not(target_arch = "wasm32"))]
+ mod ru;
++#[cfg(not(target_arch = "wasm32"))]
+ mod sr;
++#[cfg(not(target_arch = "wasm32"))]
+ mod tr;
++#[cfg(not(target_arch = "wasm32"))]
+ mod uk;
++#[cfg(not(target_arch = "wasm32"))]
+ mod vi;
++#[cfg(not(target_arch = "wasm32"))]
+ mod zh;
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+@@ -57,6 +78,9 @@ pub enum Language {
+ }
+ 
+ impl Language {
++    #[cfg(target_arch = "wasm32")]
++    pub const ALL: [Self; 2] = [Self::En, Self::Ko];
++    #[cfg(not(target_arch = "wasm32"))]
+     pub const ALL: [Self; 19] = [
+         Self::En,
+         Self::Es,
+@@ -149,6 +173,10 @@ impl Language {
+     }
+ 
+     fn from_tag(tag: &str) -> Option<Self> {
++        Self::known_tag(tag).filter(|language| Self::ALL.contains(language))
++    }
++
++    fn known_tag(tag: &str) -> Option<Self> {
+         match tag.trim().split(['-', '_']).next()?.to_ascii_lowercase().as_str() {
+             "en" => Some(Self::En),
+             "es" => Some(Self::Es),
+@@ -208,25 +236,42 @@ impl Language {
+     /// The catalog entry for `text`, if this language has one.
+     fn translated(self, text: &str) -> Option<&'static str> {
+         match self {
+-            Self::En => None,
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Es => es::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::El => el::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Ja => ja::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Zh => zh::translate(text),
+             Self::Ko => ko::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Ru => ru::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::PtBr => pt::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::De => de::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Cs => cs::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Fr => fr::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Sr => sr::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Tr => tr::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Pl => pl::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::It => it::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Uk => uk::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Vi => vi::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Nl => nl::translate(text),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Ro => ro::translate(text),
++            _ => None,
+         }
+     }
+ 
+@@ -259,7 +304,9 @@ impl Language {
+     /// The function help tables (descriptions, argument names) of the languages that have them.
+     fn function_help(self) -> Option<(HelpTable, HelpTable)> {
+         match self {
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::Es => Some((es_functions::DESCRIPTIONS, es_functions::ARGUMENTS)),
++            #[cfg(not(target_arch = "wasm32"))]
+             Self::PtBr => Some((pt_functions::DESCRIPTIONS, pt_functions::ARGUMENTS)),
+             _ => None,
+         }
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index cee822bb533404ad08478771ffe4e9f8b75790ae..3d960dd2e03afb75ffa4babb0c08260e3e393963 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -40,6 +40,7 @@ pub mod form_controls;
+ pub mod formula_bar;
+ mod formula_locale;
+ pub mod frame;
++#[cfg_attr(target_arch = "wasm32", path = "framework_web.rs")]
+ pub mod framework;
+ pub mod function_library;
+ pub mod grid;
+@@ -54,6 +55,7 @@ pub mod outline;
+ pub mod panes;
+ pub mod paper_view;
+ pub mod pivot_pane;
++#[cfg_attr(target_arch = "wasm32", path = "printing_web.rs")]
+ pub mod printing;
+ pub mod quick_analysis;
+ pub mod ribbon;
+@@ -358,8 +360,10 @@ pub struct SheetApp {
+     updates_rt: updates_ui::Runtime,
+     /// The framework dialogs GridCraft keeps as values (the update dialogs), run once per frame
+     /// after GridCraft's own UI in the root window's pass.
++    #[cfg(not(target_arch = "wasm32"))]
+     pub framework_dialogs: craft_ui::dialog::DialogHost,
+     /// Who GridCraft is to the framework's dialogs.
++    #[cfg(not(target_arch = "wasm32"))]
+     framework_host: std::sync::Arc<craft_host::Host>,
+ }
+ 
+diff --git a/crates/ui-egui/src/printing_web.rs b/crates/ui-egui/src/printing_web.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0d4c15abe1c73781b63a56cbb3c7c4a5d2f6033
+--- /dev/null
++++ b/crates/ui-egui/src/printing_web.rs
+@@ -0,0 +1,44 @@
++//! The browser build has no printers: File › Print hands over a PDF instead (`SheetApp::submit_print`). These are the parts
++//! of `printing.rs` the shared code names.
++
++pub type Discover = Box<dyn Fn()>;
++pub type Submit = Box<dyn Fn(Vec<u8>, Settings)>;
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Settings;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Feedback {
++    Submitted(String),
++    Failed(String),
++    WorkerStopped,
++}
++
++#[derive(Debug, Default)]
++pub struct State {
++    pub settings: Settings,
++    pub message: Option<Feedback>,
++}
++
++impl State {
++    pub fn ready(&self) -> bool {
++        false
++    }
++    pub fn poll(&mut self, _ctx: &egui::Context) {}
++    pub fn begin(&mut self, _job: ()) -> Result<(), &'static str> {
++        Err("there are no printers here")
++    }
++}
++
++pub fn show(_state: &mut State, _ui: &mut egui::Ui, _discover: &Discover, _translate: impl Fn(&str) -> String) {}
++
++pub fn settings(_state: &mut State, _params: &serde_json::Value, _discover: Option<&Discover>) -> Result<serde_json::Value, String> {
++    Err("there are no printers here".into())
++}
++
++pub fn feedback(message: &Feedback, _language: crate::i18n::Language, _translate: impl Fn(&str) -> String) -> String {
++    match message {
++        Feedback::Submitted(text) | Feedback::Failed(text) => text.clone(),
++        Feedback::WorkerStopped => String::new(),
++    }
++}
+diff --git a/crates/ui-egui/src/ribbon/automate.rs b/crates/ui-egui/src/ribbon/automate.rs
+index f2deb7fbc174ae0046f437c29d9e3b05257d1215..af1cf8c409e755af8525b041bd750f407fe31f12 100644
+--- a/crates/ui-egui/src/ribbon/automate.rs
++++ b/crates/ui-egui/src/ribbon/automate.rs
+@@ -75,20 +75,25 @@ pub(super) fn automate(app: &mut SheetApp, ui: &mut Ui) {
+     if __k.clicked() {
+         app.open_dialog("commandSearch", json!({}));
+     }
+-    let __k = big_button(ui, Icon::Script, "Agent\nControl", "How agents drive Sheetvisor (MCP / control channel)", false);
+-    control_keytip(app, ui, &__k, "agents");
+-    if __k.clicked() {
+-        app.open_dialog("agents", json!({}));
++    // The browser build has no control channel to describe and no updater: the app around it keeps it up to date.
++    if !cfg!(target_arch = "wasm32") {
++        let __k = big_button(ui, Icon::Script, "Agent\nControl", "How agents drive Sheetvisor (MCP / control channel)", false);
++        control_keytip(app, ui, &__k, "agents");
++        if __k.clicked() {
++            app.open_dialog("agents", json!({}));
++        }
+     }
+     let __k = big_button(ui, Icon::Script, "Action\nJournal", "Every command run in this session (replayable)", false);
+     control_keytip(app, ui, &__k, "journal");
+     if __k.clicked() {
+         app.open_dialog("journal", json!({}));
+     }
+-    let __k = big_button(ui, Icon::Script, "Check for\nUpdates…", "Look for a newer Sheetvisor release", false);
+-    control_keytip(app, ui, &__k, "checkForUpdates");
+-    if __k.clicked() {
+-        app.run_or_alert("app.checkForUpdates", json!({}));
++    if !cfg!(target_arch = "wasm32") {
++        let __k = big_button(ui, Icon::Script, "Check for\nUpdates…", "Look for a newer Sheetvisor release", false);
++        control_keytip(app, ui, &__k, "checkForUpdates");
++        if __k.clicked() {
++            app.run_or_alert("app.checkForUpdates", json!({}));
++        }
+     }
+     let __k = big_button(ui, Icon::Script, "About\nSheetvisor", "Version and what this tool is based on", false);
+     control_keytip(app, ui, &__k, "about");
+diff --git a/crates/ui-egui/src/ribbon/review.rs b/crates/ui-egui/src/ribbon/review.rs
+index 95ee3050111529a1419d4b17c6fd77b1748e2908..ea278450c4338033215691312003b5628f43aedc 100644
+--- a/crates/ui-egui/src/ribbon/review.rs
++++ b/crates/ui-egui/src/ribbon/review.rs
+@@ -2,10 +2,13 @@ use super::controls::{act, anchor_keytip, control_keytip, menu_items, sep};
+ use super::{Icon, SheetApp, Stroke, StrokeKind, Tokens, Ui, big_button, json, small_button};
+ 
+ pub(super) fn review(app: &mut SheetApp, ui: &mut Ui) {
+-    let __k = big_button(ui, Icon::Spell, "Spelling", "Spelling (F7)", false);
+-    control_keytip(app, ui, &__k, "dialog:spelling");
+-    if __k.clicked() {
+-        app.open_dialog("spelling", json!({}));
++    // Spelling reads the system's word list, which a page can't.
++    if !cfg!(target_arch = "wasm32") {
++        let __k = big_button(ui, Icon::Spell, "Spelling", "Spelling (F7)", false);
++        control_keytip(app, ui, &__k, "dialog:spelling");
++        if __k.clicked() {
++            app.open_dialog("spelling", json!({}));
++        }
+     }
+     let __k = big_button(ui, Icon::Calc, "Workbook\nStatistics", "Workbook Statistics", false);
+     control_keytip(app, ui, &__k, "statistics");
+diff --git a/crates/ui-egui/src/theme.rs b/crates/ui-egui/src/theme.rs
+index 1910a8aa9315c0b44fa7685e563df8a472307412..6247e9f8c9c2cd16b45b0ba7ea5e3df9bc59b680 100644
+--- a/crates/ui-egui/src/theme.rs
++++ b/crates/ui-egui/src/theme.rs
+@@ -32,6 +32,7 @@ use font_fallback::{
+ #[cfg(all(test, unix, not(target_os = "macos")))]
+ use font_fallback::{covers_arabic, fontconfig_arabic, parse_fc_match};
+ use font_setup::pick;
++pub(crate) use font_setup::load_fonts;
+ pub use font_setup::{
+     CELL, CELL_BOLD, CELL_BOLD_ITALIC, CELL_ITALIC, CraftFont, HanOrder, MATH, MATH_BOLD, MATH_ITALIC, MONO, SERIF, UI, UI_BOLD, available_text,
+     cell_family, cell_text_width, chinese_font_loaded, craft_font_scripts, craft_fonts_cover, craft_fonts_loaded, craft_fonts_required,
+diff --git a/crates/ui-egui/src/theme/font_setup.rs b/crates/ui-egui/src/theme/font_setup.rs
+index 72f5058eb14fbd6b422d6ec627a390e8d0e65fd1..7898efffed957ebe8927b490911b6532df00c3f9 100644
+--- a/crates/ui-egui/src/theme/font_setup.rs
++++ b/crates/ui-egui/src/theme/font_setup.rs
+@@ -444,6 +444,14 @@ pub(super) fn candidates(role: &str) -> Vec<(String, u32)> {
+     v
+ }
+ 
++/// Hands a font set to egui, through the UI runtime where there is one.
++pub(crate) fn load_fonts(ctx: &egui::Context, fonts: FontDefinitions) {
++    #[cfg(not(target_arch = "wasm32"))]
++    craft_ui::fonts::load(ctx, fonts);
++    #[cfg(target_arch = "wasm32")]
++    ctx.set_fonts(fonts);
++}
++
+ /// Builds the font set from system fonts (with egui's defaults as fallback), with the default
+ /// (non-Japanese) Han order. Never reads the host locale, so tests and snapshots are stable.
+ pub fn font_definitions() -> FontDefinitions {
+@@ -529,7 +537,9 @@ pub(super) fn font_definitions_impl(
+     // The framework's signature family follows the proportional one; a family left out draws
+     // missing-glyph boxes. Its semibold role falls back to the proportional family when the
+     // definitions have no semibold family.
++    #[cfg(not(target_arch = "wasm32"))]
+     let proportional = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
++    #[cfg(not(target_arch = "wasm32"))]
+     fonts.families.insert(craft_ui::fonts::FontRef::signature().family(), proportional);
+     // Installed workbook fonts, so a cell's chosen font actually renders in it. They are bound
+     // after the proportional chain has the script faces, which their chains end with.

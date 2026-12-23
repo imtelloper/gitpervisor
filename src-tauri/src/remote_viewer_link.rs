@@ -152,7 +152,11 @@ pub(crate) fn guard_remote_viewer_window_commands<R: tauri::Runtime>(
         let allowed = {
             let webview = invoke.message.webview_ref();
             let window = webview.window_ref();
-            remote_viewer_window_may_call(webview.label(), window.label(), invoke.message.command())
+            let command = invoke.message.command();
+            // 오피스 도구 창도 자기 허용 목록만 부른다(commands/office_app.rs) — 가드는 이 한 곳이다
+            remote_viewer_window_may_call(webview.label(), window.label(), command)
+                && crate::commands::office_app_window_may_call(webview.label(), command)
+                && crate::commands::office_app_window_may_call(window.label(), command)
         };
         if allowed {
             return app_commands(invoke);

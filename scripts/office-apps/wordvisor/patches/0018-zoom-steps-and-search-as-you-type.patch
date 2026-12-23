@@ -1,0 +1,320 @@
+- apps/wordcraft-web/src/wheel_zoom.rs (new): Ctrl and a notch of the wheel is one step of 10%, inside 10-500%, as Word and the buttons beside the zoom
+  slider go. A browser's notch is 100 pixels and the framework zooms by the exponential of the distance: 2.7 times per notch, and the label ran past the
+  limits. A touchpad's pinch, which arrives the same way in small pieces, stays smooth.
+- crates/ui-egui/src/panes/nav.rs: the search of the Navigation pane looks from where the current match begins, not from its end. Each typed letter or
+  syllable went one match on. Enter goes to the next match, Shift+Enter to the one before; the field keeps the keyboard.
+
+---
+diff --git a/apps/wordcraft-web/src/main.rs b/apps/wordcraft-web/src/main.rs
+index cb9ce1a9d16da05ba2339dfb5c488ff428b0ace7..da7f3eabf65b174c233f2c137c24b664c822c6b5 100644
+--- a/apps/wordcraft-web/src/main.rs
++++ b/apps/wordcraft-web/src/main.rs
+@@ -33,6 +33,8 @@ mod page;
+ mod page_params;
+ #[cfg(target_arch = "wasm32")]
+ mod web;
++#[cfg(any(target_arch = "wasm32", test))]
++mod wheel_zoom;
+ 
+ #[cfg(target_arch = "wasm32")]
+ fn main() {
+diff --git a/apps/wordcraft-web/src/web.rs b/apps/wordcraft-web/src/web.rs
+index 02d395bb6c18ba4cdc48401852741f34cf0a8da8..c237b066aeb083c01da7c15705fd17d8d2feedeb 100644
+--- a/apps/wordcraft-web/src/web.rs
++++ b/apps/wordcraft-web/src/web.rs
+@@ -173,6 +173,7 @@ pub fn start() {
+                         pastes,
+                         pasted: None,
+                         later: Vec::new(),
++                        notches: crate::wheel_zoom::Notches::default(),
+                     }))
+                 }),
+             )
+@@ -225,6 +226,8 @@ struct WebShell {
+     pasted: Option<ClipboardAnswer>,
+     /// Input that waits for the next frame ([`crate::frame_order`]).
+     later: Vec<egui::Event>,
++    /// Ctrl and the wheel, notch by notch.
++    notches: crate::wheel_zoom::Notches,
+ }
+ 
+ impl eframe::App for WebShell {
+@@ -277,6 +280,8 @@ impl eframe::App for WebShell {
+         if !self.later.is_empty() {
+             ctx.request_repaint();
+         }
++        let page = self.app.canvas.canvas_rect().filter(|page| ctx.pointer_hover_pos().is_some_and(|at| page.contains(at)));
++        self.notches.steps(&mut raw.events, page.map(|_| self.app.canvas.zoom()));
+         self.pasted = self.pastes.before_frame(ctx, raw, &mut self.app);
+         embed::before_input(ctx, |out| self.app.frame_input(out));
+     }
+diff --git a/apps/wordcraft-web/src/wheel_zoom.rs b/apps/wordcraft-web/src/wheel_zoom.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1124554e578a410b0b81ea5eb74727179d67c179
+--- /dev/null
++++ b/apps/wordcraft-web/src/wheel_zoom.rs
+@@ -0,0 +1,157 @@
++//! Ctrl and a notch of the mouse wheel, as Word takes it: 10% on.
++//!
++//! A browser reports a notch as some 100 pixels, and the framework zooms by the exponential of the distance: a notch was
++//! 2.7 times the size (1.6 when egui saw the Ctrl key go down itself). A pinch on a touchpad comes the same way, a few
++//! pixels at a time, and stays smooth.
++
++use egui::{Event, MouseWheelUnit};
++
++/// The shortest way a notch goes, in pixels: 100, or less where the screen is scaled. A pinch step goes a few.
++const NOTCH_FROM: f32 = 30.0;
++/// How far a wheel that reports parts of a notch turns for one step.
++const NOTCH: f32 = 100.0;
++/// egui's zoom of one pixel of a wheel the browser says is a pinch (eframe, `install_wheel`).
++const PINCH: f32 = 0.01;
++/// What one notch does where there is no page under the pointer to count its percent.
++const STEP: f32 = 1.1;
++/// The zoom of a page, as the app holds it.
++const PAGE_ZOOM: std::ops::RangeInclusive<f64> = 0.1..=5.0;
++
++/// The wheel's turns that have not made a whole notch yet.
++#[derive(Default)]
++pub struct Notches {
++    turned: f32,
++}
++
++impl Notches {
++    /// Makes each notch of the wheel under Ctrl one step of 10% among `events`, and keeps a page inside its limits.
++    /// `page` is the zoom of the page under the pointer (1.0 = 100%), if there is one.
++    pub fn steps(&mut self, events: &mut Vec<Event>, page: Option<f64>) {
++        let mut zoom = page;
++        events.retain_mut(|event| {
++            let notch = match event {
++                Event::Zoom(factor) if factor.is_finite() && *factor > 0.0 => {
++                    let way = factor.ln() / PINCH;
++                    if way.abs() < NOTCH_FROM {
++                        let Some(from) = zoom else { return true };
++                        let to = (from * f64::from(*factor)).clamp(*PAGE_ZOOM.start(), *PAGE_ZOOM.end());
++                        zoom = Some(to);
++                        *factor = (to / from) as f32;
++                        return true;
++                    }
++                    way
++                }
++                Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command && !modifiers.alt && !modifiers.shift && delta.y != 0.0 => {
++                    let way = if *unit == MouseWheelUnit::Point { delta.y } else { NOTCH.copysign(delta.y) };
++                    if way.abs() < NOTCH_FROM {
++                        if self.turned * way < 0.0 {
++                            self.turned = 0.0;
++                        }
++                        self.turned += way;
++                        if self.turned.abs() < NOTCH {
++                            return false;
++                        }
++                    }
++                    self.turned = 0.0;
++                    way
++                }
++                _ => return true,
++            };
++            let factor = match zoom {
++                Some(from) => {
++                    let to = next_step(from, notch > 0.0);
++                    zoom = Some(to);
++                    (to / from) as f32
++                }
++                None if notch > 0.0 => STEP,
++                None => 1.0 / STEP,
++            };
++            *event = Event::Zoom(factor);
++            true
++        });
++    }
++}
++
++/// The next whole 10% above or below `zoom`, as the buttons beside the slider go.
++fn next_step(zoom: f64, larger: bool) -> f64 {
++    let tens = (zoom * 10.0).round();
++    ((if larger { tens + 1.0 } else { tens - 1.0 }) / 10.0).clamp(*PAGE_ZOOM.start(), *PAGE_ZOOM.end())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use egui::{Modifiers, MouseWheelSource, TouchPhase, vec2};
++
++    /// A wheel event as eframe makes it of the browser's: with Ctrl seen by egui, or as a pinch.
++    fn wheel(delta_y: f32, ctrl_seen: bool) -> Event {
++        if ctrl_seen {
++            let modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
++            Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, -delta_y), modifiers, phase: TouchPhase::Move, source: MouseWheelSource::Unknown }
++        } else {
++            Event::Zoom((-delta_y * PINCH).exp())
++        }
++    }
++
++    /// The zoom of a page at `zoom` after `events`.
++    fn after(notches: &mut Notches, zoom: f64, mut events: Vec<Event>) -> f64 {
++        notches.steps(&mut events, Some(zoom));
++        events.iter().fold(zoom, |zoom, event| match event {
++            Event::Zoom(factor) => zoom * f64::from(*factor),
++            other => panic!("{other:?} would zoom on its own"),
++        })
++    }
++
++    #[test]
++    fn a_notch_goes_ten_percent() {
++        for ctrl_seen in [false, true] {
++            let mut notches = Notches::default();
++            let mut zoom = 1.0;
++            let mut seen = Vec::new();
++            for delta_y in [-100.0, -100.0, -66.7, 100.0, 120.0, 100.0, 100.0, 53.0] {
++                zoom = after(&mut notches, zoom, vec![wheel(delta_y, ctrl_seen)]);
++                seen.push((zoom * 100.0).round());
++            }
++            assert_eq!(seen, [110.0, 120.0, 130.0, 120.0, 110.0, 100.0, 90.0, 80.0], "ctrl seen: {ctrl_seen}");
++        }
++    }
++
++    #[test]
++    fn notches_of_one_frame_add_up_and_stop_at_the_limits() {
++        let mut notches = Notches::default();
++        assert!((after(&mut notches, 1.0, vec![wheel(-100.0, true), wheel(-100.0, true)]) - 1.2).abs() < 1e-6);
++        assert!((after(&mut notches, 4.95, vec![wheel(-100.0, false); 3]) - 5.0).abs() < 1e-6);
++        assert!((after(&mut notches, 0.14, vec![wheel(100.0, false); 3]) - 0.1).abs() < 1e-6);
++    }
++
++    #[test]
++    fn a_pinch_stays_smooth_inside_the_limits() {
++        let mut notches = Notches::default();
++        assert!((after(&mut notches, 1.0, vec![wheel(-4.0, false)]) - 1.0408).abs() < 1e-3);
++        assert!((after(&mut notches, 4.9, vec![wheel(-20.0, false)]) - 5.0).abs() < 1e-6);
++    }
++
++    #[test]
++    fn a_fine_wheel_makes_a_step_of_a_whole_notch() {
++        let mut notches = Notches::default();
++        let mut zoom = 1.0;
++        for _ in 0..8 {
++            zoom = after(&mut notches, zoom, vec![wheel(-12.5, true)]);
++        }
++        assert!((zoom - 1.1).abs() < 1e-6, "{zoom}");
++    }
++
++    #[test]
++    fn a_plain_wheel_scrolls() {
++        let scroll = Event::MouseWheel {
++            unit: MouseWheelUnit::Point,
++            delta: vec2(0.0, -100.0),
++            modifiers: Modifiers::NONE,
++            phase: TouchPhase::Move,
++            source: MouseWheelSource::Unknown,
++        };
++        let mut events = vec![scroll.clone()];
++        Notches::default().steps(&mut events, None);
++        assert_eq!(events, [scroll]);
++    }
++}
+diff --git a/crates/ui-egui/src/panes/nav.rs b/crates/ui-egui/src/panes/nav.rs
+index 08ab92273d04814aea72c42b28ee71e7fcd94f1a..2e3e79426376254cf9eb21690fd08e2c51d74081 100644
+--- a/crates/ui-egui/src/panes/nav.rs
++++ b/crates/ui-egui/src/panes/nav.rs
+@@ -13,6 +13,7 @@ use serde_json::json;
+ use wordcraft_doc::numbering::{Counters, LevelSuffix};
+ use wordcraft_doc::section::NumFormat;
+ use wordcraft_doc::{Document, Path, Pos, StoryRef};
++use wordcraft_engine::Selection as TextSelection;
+ 
+ use super::WordApp;
+ 
+@@ -41,7 +42,8 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
+ 
+ /// The search field. Ctrl+F with text selected searches for it, as Word does (a selection within one line, at
+ /// most 255 characters): the text is the field's and the field takes focus with it selected. The search runs as
+-/// the user types; an edit event that carries the text already searched for runs nothing.
++/// the user types; an edit event that carries the text already searched for runs nothing. Enter goes to the next match
++/// and Shift+Enter to the one before, the focus staying in the field.
+ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+     let qid = app.window_id("nav_query");
+     let field = app.window_id("nav_query_field");
+@@ -51,7 +53,7 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+     let focus = app.nav_search_focus;
+     let picked = focus.then(|| app.session.selected_text()).filter(|t| !t.is_empty() && !t.contains(['\n', '\r']) && t.chars().count() <= 255);
+     let shown = picked.clone().unwrap_or_else(|| stored.clone());
+-    let mut text_field = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field);
++    let mut text_field = TextField::search(tl!("Search document").to_owned(), Bind::given(shown.clone())).id(field).submits();
+     if focus {
+         text_field = text_field.select_on_focus();
+     }
+@@ -72,13 +74,28 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
+         app.nav_query = q.clone();
+         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
+         if !q.is_empty() {
+-            let _ = app.session.run("edit.find", &json!({"text": q}));
++            find_from_the_match(app, &q);
+             app.nav_results_gen = Some(app.session.find.results_gen);
+         } else {
+             app.session.find.clear_results();
+             app.nav_results_gen = None;
+         }
+     }
++    if out.submitted && !q.is_empty() {
++        let _ = app.run(if out.submit_mods.shift { "edit.findPrevious" } else { "edit.findNext" }, json!({"text": q}));
++        app.nav_results_gen = Some(app.session.find.results_gen);
++    }
++}
++
++/// Finds `query` from where the selection begins. While a word is typed the selection is the match of its first
++/// letters: a search from its end went one match on with every letter. With no match the selection stays.
++fn find_from_the_match(app: &mut WordApp, query: &str) {
++    let before = app.session.sel.clone();
++    app.session.sel = TextSelection::caret(before.ordered().0);
++    let _ = app.session.run("edit.find", &json!({"text": query}));
++    if app.session.find.results.is_empty() {
++        app.session.sel = before;
++    }
+ }
+ 
+ fn tabs(app: &mut WordApp, ui: &mut Ui) {
+diff --git a/crates/ui-egui/src/tests/dialogs.rs b/crates/ui-egui/src/tests/dialogs.rs
+index 4e0e9a0986ae38e32e3a5912116f7f6e0813dc3f..4467bac96eb952d4292c59ea02d834f29b92c35d 100644
+--- a/crates/ui-egui/src/tests/dialogs.rs
++++ b/crates/ui-egui/src/tests/dialogs.rs
+@@ -471,6 +471,41 @@ fn find_replace_and_go_to_keys_like_word() {
+     assert_eq!(h.state().session.find.results.len(), 2);
+ }
+ 
++/// A word typed into the pane's search box, letter by letter or syllable by syllable, stays on the first match that it
++/// makes: each letter went one match on. Enter goes to the next match, Shift+Enter back.
++#[test]
++fn a_word_typed_into_the_navigation_search_lands_on_the_first_match() {
++    for (lines, typed) in [("보고 하나\n보고 둘\n보고 셋", ["보", "고"]), ("ab one\nab two\nab three", ["a", "b"])] {
++        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| app());
++        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
++        let press = |h: &mut egui_kittest::Harness<WordApp>, at, modifiers| {
++            h.event_modifiers(key(at, modifiers), modifiers);
++            h.step();
++            h.step();
++        };
++        for _ in 0..6 {
++            h.step();
++        }
++        h.state_mut().run("text.insert", json!({"text": lines, "paragraphs": true})).unwrap();
++        h.state_mut().run("caret.docStart", json!({})).unwrap();
++        press(&mut h, egui::Key::F, egui::Modifiers::COMMAND);
++        let found = |h: &egui_kittest::Harness<WordApp>| (h.state().session.sel.anchor.path.last(), h.state().session.selected_text().to_lowercase());
++        for letter in typed {
++            h.event(egui::Event::Ime(egui::ImeEvent::Commit(letter.into())));
++            h.step();
++            h.step();
++        }
++        let word = typed.concat();
++        assert_eq!(found(&h), (0, word.clone()), "typing stays on the first match");
++        for (modifiers, line) in [(egui::Modifiers::NONE, 1), (egui::Modifiers::NONE, 2), (egui::Modifiers::SHIFT, 1)] {
++            press(&mut h, egui::Key::Enter, modifiers);
++            assert_eq!(found(&h), (line, word.clone()), "Enter with {modifiers:?}");
++        }
++        assert_eq!(h.state().session.find.results.len(), 3);
++        assert!(crate::panes::results_match(h.state()), "the list still shows the matches");
++    }
++}
++
+ /// Inline-jobs Navigation pane harness: deterministic page picture renders without background-thread races.
+ fn nav_pane_inline_harness() -> egui_kittest::Harness<'static, WordApp> {
+     let jobs = Arc::new(craft::host::InlineJobs);

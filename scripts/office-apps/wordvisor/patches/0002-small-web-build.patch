@@ -1,0 +1,984 @@
+Size and codecs: leave out of the browser build what a page can't use or doesn't need.
+
+- Pictures: PNG, JPEG, GIF, BMP, TIFF and WebP. craft-image-codecs' default set also has OpenEXR and a JPEG XL encoder, which we do not ship.
+- `crates/craft` is the craft-libs umbrella crate with only the features used here. The original names every craft library in weak features
+  ("craft-audio?/ui"), so Cargo.lock and `cargo metadata` listed audio and media codecs that nothing compiles. One that shows up there now is
+  really a dependency.
+- eframe draws with glow (WebGL2, which every system webview has) instead of wgpu, which brought naga and its own shader compilers.
+- `crates/epaint-default-fonts` stands in for egui's font crate, so its text fonts are not embedded next to the framework's Inter.
+
+Only the browser app is built from these patches: this one, 0003 and 0004 compile together, and the native apps are not kept working.
+
+---
+diff --git a/Cargo.lock b/Cargo.lock
+index c04d2f7d7..3541ea60d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -558,12 +558,6 @@ dependencies = [
+  "serde",
+ ]
+ 
+-[[package]]
+-name = "bit_field"
+-version = "0.10.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cb2907cc03d08cdb1c6724ad0670ce67c4a71e1c45a6d7635224011714cfc4b1"
+-
+ [[package]]
+ name = "bitflags"
+ version = "1.3.2"
+@@ -1109,9 +1103,7 @@ dependencies = [
+ [[package]]
+ name = "craft"
+ version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+ dependencies = [
+- "craft-audio",
+  "craft-automation",
+  "craft-behavior",
+  "craft-browse",
+@@ -1125,7 +1117,6 @@ dependencies = [
+  "craft-gpu",
+  "craft-host",
+  "craft-i18n",
+- "craft-imaging",
+  "craft-keymap",
+  "craft-menu",
+  "craft-pages",
+@@ -1137,8 +1128,6 @@ dependencies = [
+  "craft-table",
+  "craft-text",
+  "craft-theme",
+- "craft-theme-store",
+- "craft-timeline",
+  "craft-ui",
+  "craft-update",
+  "craft-web-api",
+@@ -1179,19 +1168,6 @@ dependencies = [
+  "winapi-util",
+ ]
+ 
+-[[package]]
+-name = "craft-audio"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+-dependencies = [
+- "craft-behavior",
+- "craft-media",
+- "craft-theme",
+- "craft-ui",
+- "egui",
+- "thiserror 2.0.21",
+-]
+-
+ [[package]]
+ name = "craft-automation"
+ version = "0.1.0"
+@@ -1647,10 +1623,8 @@ dependencies = [
+  "craft-metadata",
+  "craft-tiff",
+  "crc32fast",
+- "exr",
+  "flate2",
+  "half",
+- "hayro-jpeg2000",
+  "image",
+  "image-webp",
+  "jpeg-encoder",
+@@ -1661,26 +1635,6 @@ dependencies = [
+  "tiff",
+  "zune-core",
+  "zune-jpeg",
+- "zune-jpegxl",
+-]
+-
+-[[package]]
+-name = "craft-imaging"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+-dependencies = [
+- "craft-behavior",
+- "craft-color",
+- "craft-color-ui",
+- "craft-host",
+- "craft-i18n",
+- "craft-keymap",
+- "craft-theme",
+- "craft-ui",
+- "egui",
+- "kurbo",
+- "serde",
+- "serde_json",
+ ]
+ 
+ [[package]]
+@@ -1745,11 +1699,6 @@ dependencies = [
+  "serde_json",
+ ]
+ 
+-[[package]]
+-name = "craft-media"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+-
+ [[package]]
+ name = "craft-menu"
+ version = "0.1.0"
+@@ -2173,21 +2122,6 @@ dependencies = [
+  "smallvec",
+ ]
+ 
+-[[package]]
+-name = "craft-theme-store"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+-dependencies = [
+- "craft-atomic",
+- "craft-behavior",
+- "craft-theme",
+- "craft-ui",
+- "dirs",
+- "egui",
+- "serde",
+- "serde_json",
+-]
+-
+ [[package]]
+ name = "craft-tiff"
+ version = "0.1.0"
+@@ -2198,30 +2132,6 @@ dependencies = [
+  "tiff",
+ ]
+ 
+-[[package]]
+-name = "craft-time"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+-dependencies = [
+- "serde",
+- "thiserror 2.0.21",
+-]
+-
+-[[package]]
+-name = "craft-timeline"
+-version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=21804e1e7e523b7d17d6ad6b80d401eee3e14320#21804e1e7e523b7d17d6ad6b80d401eee3e14320"
+-dependencies = [
+- "craft-behavior",
+- "craft-keymap",
+- "craft-theme",
+- "craft-time",
+- "craft-ui",
+- "egui",
+- "serde",
+- "web-time",
+-]
+-
+ [[package]]
+ name = "craft-tracked"
+ version = "0.1.0"
+@@ -2280,7 +2190,7 @@ dependencies = [
+  "craft-ui-macros",
+  "craft-window",
+  "egui",
+- "epaint_default_fonts",
++ "epaint_default_fonts 0.37.0",
+  "flate2",
+  "inventory",
+  "log",
+@@ -2923,6 +2833,7 @@ dependencies = [
+  "egui-wgpu",
+  "egui-winit",
+  "egui_glow",
++ "glow",
+  "glutin",
+  "glutin-winit",
+  "image",
+@@ -3152,7 +3063,7 @@ dependencies = [
+  "bytemuck",
+  "ecolor",
+  "emath",
+- "epaint_default_fonts",
++ "epaint_default_fonts 0.37.0 (git+https://github.com/storytold/egui.git?rev=c4550042e06a4bb43b2c453464b21e247e295dff)",
+  "font-types 0.12.7",
+  "harfrust 0.12.0",
+  "log",
+@@ -3169,6 +3080,10 @@ dependencies = [
+  "vello_cpu",
+ ]
+ 
++[[package]]
++name = "epaint_default_fonts"
++version = "0.37.0"
++
+ [[package]]
+ name = "epaint_default_fonts"
+ version = "0.37.0"
+@@ -3229,22 +3144,6 @@ dependencies = [
+  "pin-project-lite",
+ ]
+ 
+-[[package]]
+-name = "exr"
+-version = "1.74.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cb29d0be702adf92c645d9b2f93472906ba83d400e59f98adb3770ce5c18c2f6"
+-dependencies = [
+- "bit_field",
+- "half",
+- "lebe",
+- "miniz_oxide 0.8.9",
+- "multiversion",
+- "rayon-core",
+- "smallvec",
+- "zune-inflate",
+-]
+-
+ [[package]]
+ name = "fastrand"
+ version = "2.5.0"
+@@ -4636,12 +4535,6 @@ version = "1.5.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+ 
+-[[package]]
+-name = "lebe"
+-version = "0.5.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
+-
+ [[package]]
+ name = "libc"
+ version = "0.2.191"
+@@ -4915,28 +4808,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "multiversion"
+-version = "0.8.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "eb8a68be21d0755f83bfe47e79b896cc732687cf1903f0e50585e8d6ecc53076"
+-dependencies = [
+- "multiversion-macros",
+- "target-features",
+-]
+-
+-[[package]]
+-name = "multiversion-macros"
+-version = "0.8.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a05e0c3c3e4edaa21d87c645852ed0b0c3663752bcc6ec43353bd6189dce35e1"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 2.0.119",
+- "target-features",
+-]
+-
+ [[package]]
+ name = "multiversion_no_op"
+ version = "1.0.0"
+@@ -7238,12 +7109,6 @@ dependencies = [
+  "libc",
+ ]
+ 
+-[[package]]
+-name = "target-features"
+-version = "0.1.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
+-
+ [[package]]
+ name = "target-lexicon"
+ version = "0.13.5"
+@@ -8931,7 +8796,6 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "sys-locale",
+- "toml",
+  "toml_edit",
+  "web-time",
+  "wordcraft-doc",
+@@ -9460,15 +9324,6 @@ version = "0.5.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+ 
+-[[package]]
+-name = "zune-inflate"
+-version = "0.2.54"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "73ab332fe2f6680068f3582b16a24f90ad7096d5d39b974d1c0aff0125116f02"
+-dependencies = [
+- "simd-adler32",
+-]
+-
+ [[package]]
+ name = "zune-jpeg"
+ version = "0.5.15"
+@@ -9478,15 +9333,6 @@ dependencies = [
+  "zune-core",
+ ]
+ 
+-[[package]]
+-name = "zune-jpegxl"
+-version = "0.5.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cba11ecd07cc23351500e840ae03841b7e4997923ec8e4832ee3ae199ea0b6b4"
+-dependencies = [
+- "zune-core",
+-]
+-
+ [[package]]
+ name = "zvariant"
+ version = "5.15.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 05a188351..d143dd314 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -48,7 +48,7 @@ wordcraft-control-key = { path = "crates/control-key" }
+ wordcraft-ui-egui = { path = "crates/ui-egui" }
+ wordcraft-validate = { path = "crates/validate" }
+ craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
+-craft = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", default-features = false }
++craft = { path = "crates/craft", version = "=0.1.0", default-features = false }
+ craft-ui-test-kit = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
+ craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
+ craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
+@@ -85,7 +85,9 @@ wuff = "0.2.9"
+ brotli-decompressor = "5"
+ vello_cpu = "0.2"
+ image = { version = "0.25", default-features = false }
+-craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
++# Only the picture formats a Word document holds here: PNG, JPEG, GIF and BMP are always in, TIFF and WebP
++# are features. The default set also has OpenEXR and a JPEG XL encoder, which we do not ship.
++craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", default-features = false, features = ["tiff", "webp"] }
+ craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
+ craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", default-features = false, features = ["write"] }
+ 
+@@ -185,7 +187,8 @@ linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e
+ ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+ emath = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+ epaint = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
++# egui's text fonts are left out of the web build; see the crate.
++epaint_default_fonts = { path = "crates/epaint-default-fonts" }
+ egui = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+ egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+ egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }
+diff --git a/apps/wordcraft-web/Cargo.toml b/apps/wordcraft-web/Cargo.toml
+index 5cf1a2f0f..c5737e387 100644
+--- a/apps/wordcraft-web/Cargo.toml
++++ b/apps/wordcraft-web/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "wordcraft-web"
+-description = "WordCraft in the browser (eframe web runner, WebGPU with WebGL2 fallback)"
++description = "WordCraft in a hosting page (eframe web runner, WebGL2)"
+ version.workspace = true
+ edition.workspace = true
+ license.workspace = true
+@@ -26,8 +26,9 @@ wordcraft-doc = { workspace = true }
+ wordcraft-fonts = { workspace = true }
+ 
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+-# `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.
+-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
++# `glow` draws with WebGL2, which every webview the page runs in has; the app paints through egui alone, so wgpu and
++# its shader compiler would only add size.
++eframe = { workspace = true, features = ["glow", "accesskit"] }
+ web-time = "1.1"
+ wasm-bindgen = "0.2"
+ wasm-bindgen-futures = "0.4"
+diff --git a/apps/wordcraft-web/src/main.rs b/apps/wordcraft-web/src/main.rs
+index 7a5cc7365..ef37d101b 100644
+--- a/apps/wordcraft-web/src/main.rs
++++ b/apps/wordcraft-web/src/main.rs
+@@ -1,18 +1,18 @@
+ //! WordCraft in the browser.
+ //!
+ //! Runs the same [`wordcraft_ui_egui::WordApp`] as the desktop app through eframe's web runner
+-//! (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release` from this
+-//! directory (output in `dist/web`).
++//! (WebGL2).
+ //!
+ //! Differences from the desktop app: no TCP control channel; Open and Insert › Pictures use the
+ //! browser file picker (bytes arrive through the host's `Files`); Save and Export download.
+ //! Preferences (theme, interface size, editing options…) are kept by the settings store in
+ //! `localStorage` (`prefs`).
+-//! URL flags: `?webgl` forces WebGL2; `?sample` opens the sample document.
++//! URL flags: `?sample` opens the sample document.
+ //! `?host=parent` (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the
+ //! document to open and stores what WordCraft saves (`host`). A page can also host WordCraft in
+ //! its own document (no iframe) with `data-host="page"` on the canvas, talking over DOM
+-//! `CustomEvent`s on the canvas. `&author=` names the user for comments and tracked changes in
++//! `CustomEvent`s on the canvas; what it offers besides (language, theme, the system's fonts) is
++//! `page`. `&author=` names the user for comments and tracked changes in
+ //! either host mode.
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
+@@ -23,6 +23,8 @@ mod prefs;
+ mod api;
+ #[cfg(target_arch = "wasm32")]
+ mod host;
++#[cfg(target_arch = "wasm32")]
++mod page;
+ #[cfg(any(target_arch = "wasm32", test))]
+ mod page_params;
+ #[cfg(target_arch = "wasm32")]
+diff --git a/crates/craft/Cargo.toml b/crates/craft/Cargo.toml
+new file mode 100644
+index 000000000..6b437753b
+--- /dev/null
++++ b/crates/craft/Cargo.toml
+@@ -0,0 +1,84 @@
++# The craft-libs umbrella crate (crates/craft, same revision) with only the features this workspace turns on. The original names every craft
++# library in weak features ("craft-audio?/ui"), which puts the audio, media and other codecs we do not ship into Cargo.lock and `cargo metadata`,
++# although nothing compiles them. A codec that shows up there now is really a dependency.
++[package]
++name = "craft"
++version = "0.1.0"
++edition.workspace = true
++license.workspace = true
++publish = false
++description = "The craft libraries this workspace uses in one dependency, one feature per crate"
++
++[lints]
++workspace = true
++
++[features]
++automation = ["dep:craft-automation", "keymap"]
++automation-agents = ["automation", "craft-automation/agents"]
++browse = ["dep:craft-browse", "keymap"]
++codepage = ["dep:craft-codepage"]
++color = ["dep:craft-color"]
++color-ui = ["dep:craft-color-ui", "keymap", "settings", "window", "platform"]
++control = ["dep:craft-control"]
++dialogs = ["dep:craft-dialogs", "browse"]
++draw = ["dep:craft-draw", "keymap", "color-ui", "settings"]
++font-manager = ["dep:craft-font-manager"]
++gpu = ["dep:craft-gpu"]
++gpu-startup = ["gpu", "craft-gpu/startup"]
++keymap = ["dep:craft-keymap"]
++menu = ["dep:craft-menu"]
++pages = ["dep:craft-pages", "keymap", "text"]
++platform = ["dep:craft-platform"]
++platform-appearance = ["platform", "craft-platform/appearance"]
++platform-apple-events = ["platform", "craft-platform/apple-events"]
++platform-browser = ["platform", "craft-platform/browser"]
++platform-clipboard = ["platform", "craft-platform/clipboard"]
++platform-clipboard-system = ["platform", "craft-platform/clipboard-system"]
++print = ["dep:craft-print"]
++quit = ["dep:craft-quit"]
++review = ["dep:craft-review", "keymap", "pages"]
++settings = ["dep:craft-settings"]
++settings-testing = ["settings", "craft-settings/testing"]
++table = ["dep:craft-table", "keymap"]
++text = ["dep:craft-text", "keymap"]
++text-find = ["text", "craft-text/find"]
++ui = ["dep:craft-ui", "dep:egui", "craft-automation?/ui", "craft-browse?/ui", "craft-color-ui?/ui", "craft-dialogs?/ui", "craft-draw?/ui", "craft-font-manager?/ui", "craft-host/ui", "craft-pages?/ui", "craft-print?/ui", "craft-quit?/ui", "craft-review?/ui", "craft-table?/ui", "craft-text?/ui", "craft-update?/ui", "craft-window?/ui"]
++ui-app = ["ui", "craft-ui/app"]
++ui-testing = ["ui", "craft-ui/testing"]
++update = ["dep:craft-update"]
++web-api = ["dep:craft-web-api"]
++web-host = ["dep:craft-web-host"]
++window = ["dep:craft-window"]
++
++[dependencies]
++craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
++craft-browse = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-color = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-color-ui = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-control = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-draw = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-font-manager = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-gpu = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-host = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
++craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
++craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-pages = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-print = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-quit = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-review = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-table = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-text = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0" }
++craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-update = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++craft-window = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", version = "=0.1.0", optional = true }
++egui = { version = "0.37", default-features = false, optional = true }
++toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }
+diff --git a/crates/craft/src/egui_fork.rs b/crates/craft/src/egui_fork.rs
+new file mode 100644
+index 000000000..3a27ab0c9
+--- /dev/null
++++ b/crates/craft/src/egui_fork.rs
+@@ -0,0 +1,64 @@
++//! The egui fork the library is built with, and the check that an app's lockfile uses it.
++
++/// The egui fork the library is built and tested with. Apps patch egui to exactly this.
++pub const GIT: &str = "https://github.com/storytold/egui.git";
++/// The commit of [`GIT`].
++pub const REV: &str = "c4550042e06a4bb43b2c453464b21e247e295dff";
++
++/// The winit fork that egui-winit at [`REV`] is built with. Apps patch winit to exactly this.
++pub const WINIT_GIT: &str = "https://github.com/storytold/winit.git";
++/// The commit of [`WINIT_GIT`]. egui-winit at [`REV`] calls `with_tool_window`, which this commit
++/// adds, so an app that moves the egui pin moves this pin with it.
++pub const WINIT_REV: &str = "3fd7ae64762f82a73b78bd24f453f82c4291067d";
++
++/// The egui-family packages an app takes from the fork. The workspace's `[patch.crates-io]` names
++/// [`GIT`] for the ones its own crate graph uses.
++pub const PACKAGES: &[&str] = &[
++    "ecolor",
++    "eframe",
++    "egui",
++    "egui-wgpu",
++    "egui-winit",
++    "egui_demo_lib",
++    "egui_extras",
++    "egui_glow",
++    "egui_inspection",
++    "egui_kittest",
++    "egui_system_font_provider",
++    "emath",
++    "epaint",
++    "epaint_default_fonts",
++];
++
++/// Checks an app's Cargo.lock: every egui-family package must come from [`GIT`] at [`REV`], winit
++/// must come from [`WINIT_GIT`] at [`WINIT_REV`], and none from crates.io. Err lists each package
++/// and the source it has.
++pub fn check_lockfile(lock: &str) -> Result<(), String> {
++    let doc: toml::Table = lock.parse().map_err(|e| format!("Cargo.lock does not parse: {e}"))?;
++    let expected = format!("git+{GIT}?rev={REV}#{REV}");
++    let expected_winit = format!("git+{WINIT_GIT}?rev={WINIT_REV}#{WINIT_REV}");
++    let mut bad = Vec::new();
++    let packages = doc.get("package").and_then(|p| p.as_array()).map_or(&[][..], Vec::as_slice);
++    for package in packages {
++        let Some(name) = package.get("name").and_then(|n| n.as_str()) else { continue };
++        let wanted = if name == "winit" {
++            &expected_winit
++        } else if PACKAGES.contains(&name) {
++            &expected
++        } else {
++            continue;
++        };
++        let source = package.get("source").and_then(|s| s.as_str()).unwrap_or("(a path)");
++        if source != wanted {
++            let version = package.get("version").and_then(|v| v.as_str()).unwrap_or("?");
++            bad.push(format!("  {name} {version}: {source}"));
++        }
++    }
++    if bad.is_empty() {
++        return Ok(());
++    }
++    Err(format!(
++        "egui packages must come from {GIT} at {REV} and winit from {WINIT_GIT} at {WINIT_REV}; patch them in the workspace's [patch.crates-io]:\n{}",
++        bad.join("\n")
++    ))
++}
+diff --git a/crates/craft/src/lib.rs b/crates/craft/src/lib.rs
+new file mode 100644
+index 000000000..1bf83118f
+--- /dev/null
++++ b/crates/craft/src/lib.rs
+@@ -0,0 +1,71 @@
++//! The craft libraries in one dependency. Turn on one feature per crate and `ui` for their
++//! egui side; import through `craft::<crate>`.
++#![warn(missing_docs)]
++
++pub mod egui_fork;
++
++#[cfg(feature = "automation")]
++pub use craft_automation as automation;
++pub use craft_behavior as behavior;
++#[cfg(feature = "browse")]
++pub use craft_browse as browse;
++#[cfg(feature = "codepage")]
++pub use craft_codepage as codepage;
++#[cfg(feature = "color")]
++pub use craft_color as color;
++#[cfg(feature = "color-ui")]
++pub use craft_color_ui as color_ui;
++#[cfg(feature = "control")]
++pub use craft_control as control;
++#[cfg(feature = "dialogs")]
++pub use craft_dialogs as dialogs;
++#[cfg(feature = "draw")]
++pub use craft_draw as draw;
++#[cfg(feature = "font-manager")]
++pub use craft_font_manager as font_manager;
++#[cfg(feature = "gpu")]
++pub use craft_gpu as gpu;
++pub use craft_host as host;
++pub use craft_i18n as i18n;
++#[cfg(feature = "keymap")]
++pub use craft_keymap as keymap;
++#[cfg(feature = "menu")]
++pub use craft_menu as menu;
++#[cfg(feature = "pages")]
++pub use craft_pages as pages;
++#[cfg(feature = "platform")]
++pub use craft_platform as platform;
++#[cfg(feature = "print")]
++pub use craft_print as print;
++#[cfg(feature = "quit")]
++pub use craft_quit as quit;
++#[cfg(feature = "review")]
++pub use craft_review as review;
++#[cfg(feature = "settings")]
++pub use craft_settings as settings;
++#[cfg(feature = "table")]
++pub use craft_table as table;
++#[cfg(feature = "text")]
++pub use craft_text as text;
++pub use craft_theme as theme;
++#[cfg(feature = "ui")]
++pub use craft_ui as ui;
++#[cfg(feature = "update")]
++pub use craft_update as update;
++#[cfg(feature = "web-api")]
++pub use craft_web_api as web_api;
++#[cfg(feature = "web-host")]
++pub use craft_web_host as web_host;
++#[cfg(feature = "window")]
++pub use craft_window as window;
++#[cfg(feature = "ui")]
++pub use egui;
++
++/// The types an app imports first: the host handle, a dialog stack, the dialog outcome and the theme
++/// tokens.
++pub mod prelude {
++    pub use craft_host::{AppInfo, Host, Section};
++    pub use craft_theme::Tokens;
++    #[cfg(feature = "ui")]
++    pub use craft_ui::{contract::Outcome, dialog::DialogStack};
++}
+diff --git a/crates/epaint-default-fonts/Cargo.toml b/crates/epaint-default-fonts/Cargo.toml
+new file mode 100644
+index 000000000..6d0ebecc8
+--- /dev/null
++++ b/crates/epaint-default-fonts/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "epaint_default_fonts"
++version = "0.37.0"
++edition.workspace = true
++license.workspace = true
++publish = false
++description = "Stands in for egui's font crate in the web build: its icon font alone, so no text font is embedded twice"
++
++[lints]
++workspace = true
++
++[features]
++monochrome_emoji_fonts = []
+diff --git a/crates/epaint-default-fonts/fonts/egui-icons.ttf b/crates/epaint-default-fonts/fonts/egui-icons.ttf
+new file mode 100644
+index 0000000000000000000000000000000000000000..47937bea9957ea8c5bf7b0f68020be8daf046214
+GIT binary patch
+literal 3484
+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
+E0Z*2ItpET3
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/epaint-default-fonts/fonts/egui-icons.txt b/crates/epaint-default-fonts/fonts/egui-icons.txt
+new file mode 100644
+index 000000000..96d584d7d
+--- /dev/null
++++ b/crates/epaint-default-fonts/fonts/egui-icons.txt
+@@ -0,0 +1,23 @@
++egui-icons.ttf
++
++A subset of emoji-icon-font.ttf (https://github.com/jslegers/emoji-icon-font),
++containing only the five glyphs that egui exposes as `egui::special_emojis`:
++
++    U+E618  the Android logo
++    U+E61F  the Windows logo
++    U+E624  the GitHub logo
++    U+E625  the word `git`
++    U+F8FF  the Apple logo
++
++No platform font has these, so egui bundles them even when the rest of
++emoji-icon-font.ttf is left out (the `monochrome_emoji_fonts` feature).
++
++Regenerate with:
++
++    pip install fonttools
++    python3 -m fontTools.subset emoji-icon-font.ttf \
++        --unicodes=E618,E61F,E624,E625,F8FF \
++        --no-hinting --desubroutinize \
++        --output-file=egui-icons.ttf
++
++The license is that of emoji-icon-font.ttf: see emoji-icon-font-mit-license.txt.
+diff --git a/crates/epaint-default-fonts/fonts/emoji-icon-font-mit-license.txt b/crates/epaint-default-fonts/fonts/emoji-icon-font-mit-license.txt
+new file mode 100644
+index 000000000..99016e120
+--- /dev/null
++++ b/crates/epaint-default-fonts/fonts/emoji-icon-font-mit-license.txt
+@@ -0,0 +1,9 @@
++MIT License
++
++Copyright (c) 2014 John Slegers
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+diff --git a/crates/epaint-default-fonts/src/lib.rs b/crates/epaint-default-fonts/src/lib.rs
+new file mode 100644
+index 000000000..31025cfb8
+--- /dev/null
++++ b/crates/epaint-default-fonts/src/lib.rs
+@@ -0,0 +1,53 @@
++//! egui's font crate without its text fonts (`[patch.crates-io]` in the workspace manifest).
++//!
++//! The interface framework puts egui's Ubuntu Light and Hack behind its own Inter in every build, 0.3 MB that
++//! compresses no further, for characters Inter lacks. In a page those come from the system: the hosting page's
++//! interface fonts, then the browser itself (eframe draws a cluster no font has with Canvas 2D). So the two names
++//! hold egui's icon font (3 KB, MIT; a small subset of emoji-icon-font), which every stack has anyway, and the
++//! emoji fonts are empty: nothing in the web build asks for them.
++
++pub mod special_emojis;
++
++/// Stands in for Hack: the icon font.
++pub const HACK_REGULAR: &[u8] = EGUI_ICONS;
++
++/// Stands in for Ubuntu Light: the icon font.
++pub const UBUNTU_LIGHT: &[u8] = EGUI_ICONS;
++
++/// Not carried.
++#[cfg(feature = "monochrome_emoji_fonts")]
++pub const NOTO_EMOJI_REGULAR: &[u8] = b"";
++
++/// Not carried.
++#[cfg(feature = "monochrome_emoji_fonts")]
++pub const EMOJI_ICON: &[u8] = b"";
++
++/// The few icons egui exposes as `egui::special_emojis` (`fonts/egui-icons.txt`).
++pub const EGUI_ICONS: &[u8] = include_bytes!("../fonts/egui-icons.ttf");
++
++/// [`HACK_REGULAR`], as egui's `default_fonts` asks for it.
++pub fn hack_regular() -> &'static [u8] {
++    HACK_REGULAR
++}
++
++/// [`UBUNTU_LIGHT`], as egui's `default_fonts` asks for it.
++pub fn ubuntu_light() -> &'static [u8] {
++    UBUNTU_LIGHT
++}
++
++/// [`EGUI_ICONS`], as egui's `default_fonts` asks for it.
++pub fn egui_icons() -> &'static [u8] {
++    EGUI_ICONS
++}
++
++/// [`NOTO_EMOJI_REGULAR`], as egui's `monochrome_emoji_fonts` asks for it.
++#[cfg(feature = "monochrome_emoji_fonts")]
++pub fn noto_emoji_regular() -> &'static [u8] {
++    NOTO_EMOJI_REGULAR
++}
++
++/// [`EMOJI_ICON`], as egui's `monochrome_emoji_fonts` asks for it.
++#[cfg(feature = "monochrome_emoji_fonts")]
++pub fn emoji_icon() -> &'static [u8] {
++    EMOJI_ICON
++}
+diff --git a/crates/epaint-default-fonts/src/special_emojis.rs b/crates/epaint-default-fonts/src/special_emojis.rs
+new file mode 100644
+index 000000000..57fa9c2c5
+--- /dev/null
++++ b/crates/epaint-default-fonts/src/special_emojis.rs
+@@ -0,0 +1,47 @@
++//! A few special emojis that are not part of the unicode standard.
++//!
++//! Except for [`OS_LINUX`] they live in the private use area, so no platform
++//! font has them, which is why they are bundled in [`crate::EGUI_ICONS`].
++//!
++//! Besides these, egui renders whatever emoji the platform fonts have.
++//! With the `monochrome_emoji_fonts` feature you also get the bundled
++//! [`crate::NOTO_EMOJI_REGULAR`] and [`crate::EMOJI_ICON`], which add
++//! monochrome emoji and icons like:
++//!
++//! ```text
++//! ∞⊗⎗⎘⎙⏏⏴⏵⏶⏷
++//! ⏩⏪⏭⏮⏸⏹⏺■▶📾🔀🔁🔃
++//! ☀☁★☆☐☑☜☝☞☟⛃⛶✔
++//! ↺↻⟲⟳⬅➡⬆⬇⬈⬉⬊⬋⬌⬍⮨⮩⮪⮫
++//! ♡
++//! 📅📆
++//! 📈📉📊
++//! 📋📌📎📤📥🔆
++//! 🔈🔉🔊🔍🔎🔗🔘
++//! 🕓🖧🖩🖮🖱🖴🖵🖼🗀🗁🗋🗐🗑🗙🚫❓
++//! ```
++//!
++//! You can explore all the emoji of the current fonts in the Font Book in
++//! [the online demo](https://www.egui.rs/#demo).
++
++/// Tux, the Linux penguin.
++///
++/// A normal emoji, covered by most emoji fonts.
++pub const OS_LINUX: char = '🐧';
++
++/// The Windows logo.
++pub const OS_WINDOWS: char = '\u{E61F}';
++
++/// The Android logo.
++pub const OS_ANDROID: char = '\u{E618}';
++
++/// The Apple logo.
++pub const OS_APPLE: char = '\u{F8FF}';
++
++/// The Github logo.
++pub const GITHUB: char = '\u{E624}';
++
++/// The word `git`.
++pub const GIT: char = '\u{E625}';
++
++// I really would like to have ferris here.
+diff --git a/crates/geom/src/picture.rs b/crates/geom/src/picture.rs
+index 52a43ddde..eb55bc945 100644
+--- a/crates/geom/src/picture.rs
++++ b/crates/geom/src/picture.rs
+@@ -8,10 +8,11 @@
+ use std::borrow::Cow;
+ 
+ use craft_image_codecs::{
+-    ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format as CodecFormat, Image as CodecImage, Limits as CodecLimits, RasterColorType,
+-    SampleType, bmp_probe, decode_as_with, detect, encode as codec_encode, inspect_raster, jpeg_worst_case_coefficients, png_probe, probe_size,
+-    webp_probe,
++    ChannelLayout, CodecError, DecodeOptions, Format as CodecFormat, Image as CodecImage, Limits as CodecLimits, RasterColorType, SampleType,
++    bmp_probe, decode_as_with, detect, inspect_raster, jpeg_worst_case_coefficients, png_probe, probe_size, webp_probe,
+ };
++#[cfg(test)]
++use craft_image_codecs::{EncodeOptions, encode as codec_encode};
+ use image::{DynamicImage, ImageBuffer, ImageFormat};
+ 
+ /// Why a picture isn't decoded.
+@@ -83,6 +84,7 @@ fn codec_limits(max_width: Option<u32>, max_height: Option<u32>, max_bytes: u64)
+     limits
+ }
+ 
++#[cfg(test)]
+ fn dynamic_to_codec(img: &DynamicImage) -> Result<CodecImage, String> {
+     let (w, h) = (img.width(), img.height());
+     match img {
+@@ -118,12 +120,28 @@ fn codec_to_dynamic(img: CodecImage) -> Result<DynamicImage, Refusal> {
+     ImageBuffer::from_raw(w, h, rgba8).map(DynamicImage::ImageRgba8).ok_or_else(|| Refusal::Broken("decoded image buffer size mismatch".into()))
+ }
+ 
+-/// Encode `img` as PNG via `craft-image-codecs`.
++/// Encode `img` as PNG. Through the `image` crate's own encoder: `craft-image-codecs`' one entry point for encoding
++/// brings the writers of every format it has (TIFF's alone is 1.8 MB of code), and nothing but PNG and JPEG is ever
++/// written.
+ pub fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
+-    encode_format(img, ImageFormat::Png)
++    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
++    let mut out = Vec::new();
++    img.write_with_encoder(PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive)).map_err(|e| e.to_string())?;
++    Ok(out)
++}
++
++/// Encode `img` in `format`: PNG or JPEG ([`encode_png`], [`encode_jpeg`]).
++#[cfg(not(test))]
++pub fn encode_format(img: &DynamicImage, format: ImageFormat) -> Result<Vec<u8>, String> {
++    match format {
++        ImageFormat::Png => encode_png(img),
++        ImageFormat::Jpeg => encode_jpeg(&img.to_rgb8(), img.width(), img.height(), 90),
++        other => Err(format!("unsupported format: {other:?}")),
++    }
+ }
+ 
+-/// Encode `img` in `format` via `craft-image-codecs`.
++/// Encode `img` in any format the tests read back.
++#[cfg(test)]
+ pub fn encode_format(img: &DynamicImage, format: ImageFormat) -> Result<Vec<u8>, String> {
+     let codec_img = dynamic_to_codec(img)?;
+     let codec_fmt = to_codec_format(format).ok_or_else(|| format!("unsupported format: {format:?}"))?;
+@@ -137,11 +155,19 @@ pub fn decode_memory(bytes: &[u8]) -> Result<DynamicImage, Refusal> {
+     codec_to_dynamic(img)
+ }
+ 
+-/// Encode tightly-packed RGB8 pixels as JPEG at `quality` (1..=100) via `craft-image-codecs`.
++/// Encode tightly-packed RGB8 pixels as JPEG at `quality` (1..=100).
+ pub fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
+-    let codec_img = CodecImage::from_u8(width, height, ChannelLayout::Rgb, rgb.to_vec()).map_err(|e| e.to_string())?;
+-    let opts = EncodeOptions { jpeg_quality: quality.clamp(1, 100), ..EncodeOptions::default() };
+-    codec_encode(&codec_img, CodecFormat::Jpeg, &opts).map_err(|e| e.to_string())
++    use image::ImageEncoder as _;
++    let mut out = Vec::new();
++    // The encoder refuses a buffer of the wrong size by panicking.
++    let want = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(3);
++    if u64::try_from(rgb.len()).unwrap_or(u64::MAX) != want {
++        return Err(format!("{} bytes for {width} × {height} RGB pixels", rgb.len()));
++    }
++    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100))
++        .write_image(rgb, width, height, image::ExtendedColorType::Rgb8)
++        .map_err(|e| e.to_string())?;
++    Ok(out)
+ }
+ 
+ /// Read `(width, height)` from a raster image header without decoding pixels.
+diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
+index 0687cce21..61bc41034 100644
+--- a/crates/ui-egui/Cargo.toml
++++ b/crates/ui-egui/Cargo.toml
+@@ -25,7 +25,7 @@ wordcraft-layout = { workspace = true }
+ wordcraft-render = { workspace = true }
+ wordcraft-engine = { workspace = true }
+ wordcraft-zotero = { workspace = true }
+-egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
++egui = { workspace = true }
+ egui_extras = { workspace = true }
+ serde = { workspace = true }
+ serde_json = { workspace = true }

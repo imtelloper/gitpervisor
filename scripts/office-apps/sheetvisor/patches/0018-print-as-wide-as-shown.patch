@@ -1,0 +1,962 @@
+What the screen shows in full prints in full, and three small ends of everyday work
+
+- The PDF sets Latin text in the standard fonts, and Helvetica is wider than Calibri, the font of a new workbook, to which columns are fitted: dates,
+  times and amounts printed as ########, and 123456789 as 1.23E+08. Cell text is now measured in the font the screen draws it with
+  (`cmd/print/cell_fonts.rs`, asked of `Session::text_width`) and drawn condensed to that width where the standard font is wider. What fits, where a
+  line breaks, how far a text runs over empty cells and so which columns are printed, underlines and the text of shapes go by the same width; the
+  preview's page list and the Page Layout view as well. Without a front end that measures (the command line) nothing changes.
+- A formula given up (Esc, or the button beside the formula bar) while it points at another sheet goes back to the sheet it was started on. What was
+  typed next went over A1 of the other one.
+- Flash Fill leaves the empty cell beside the list's headings alone.
+- A text field that is left as it was adds no step to the undo history: after the title of a chart was changed the first Ctrl+Z seemed dead.
+
+---
+diff --git a/crates/engine/src/cmd/print.rs b/crates/engine/src/cmd/print.rs
+index 3e594fe8b696953c704d53c8f8c9423c796e955c..f18f904df62835017e3d74068a1948c12b03e7c1 100644
+--- a/crates/engine/src/cmd/print.rs
++++ b/crates/engine/src/cmd/print.rs
+@@ -23,6 +23,7 @@ use super::{
+     CommandSpec, EngineError, Result, Session, bad, bool_param, cmd, edit, f64_param, has_doc, split_sheet, str_param, target_sheet, u32_param,
+ };
+ 
++mod cell_fonts;
+ mod draw;
+ mod header_footer;
+ mod layout;
+@@ -55,6 +56,7 @@ const MAX_CHART_PRIMS: usize = 4_000_000;
+ 
+ #[cfg(test)]
+ use layout::bands;
++pub(crate) use cell_fonts::CellFonts;
+ pub(crate) use layout::split_bands;
+ pub use layout::{PrintOptions, SheetLayout, layout_sheet, layouts, paper_size, print_range};
+ use layout::{seg_size, segments};
+@@ -220,7 +222,7 @@ fn render_pdf_with_image_budget(wb: &Workbook, layouts: &[SheetLayout], file: &s
+ // ---------------------------------------------------------------- commands
+ 
+ fn build_pdf(s: &mut Session, p: &Json, cmd: &str) -> Result<(Vec<u8>, usize)> {
+-    let opts = PrintOptions::from_params(p, cmd)?;
++    let opts = PrintOptions { fonts: CellFonts::new(s.text_width.clone()), ..PrintOptions::from_params(p, cmd)? };
+     let d = s.doc()?;
+     let lays = layouts(&d.wb, &opts);
+     let path = d.path.clone().unwrap_or_default();
+@@ -253,7 +255,7 @@ fn print(s: &mut Session, p: &Json) -> Result<Json> {
+ }
+ 
+ fn print_preview(s: &mut Session, p: &Json) -> Result<Json> {
+-    let opts = PrintOptions::from_params(p, "file.printPreview")?;
++    let opts = PrintOptions { fonts: CellFonts::new(s.text_width.clone()), ..PrintOptions::from_params(p, "file.printPreview")? };
+     let d = s.doc()?;
+     let lays = layouts(&d.wb, &opts);
+     let mut list = Vec::new();
+diff --git a/crates/engine/src/cmd/print/cell_fonts.rs b/crates/engine/src/cmd/print/cell_fonts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..afb6baf3023bfeec5a3e0be73eeaecc0fc609f97
+--- /dev/null
++++ b/crates/engine/src/cmd/print/cell_fonts.rs
+@@ -0,0 +1,118 @@
++//! Cell text as wide as the screen shows it.
++//!
++//! Columns are fitted to the font a cell names, while the PDF sets Latin text in a standard font standing in for it. Helvetica is
++//! wider than Calibri, the font of a new workbook: a date the screen shows in full had no room on paper and printed as ########.
++//! So the text is measured in the cell's own font, and drawn condensed to that width where the font standing in is wider.
++use super::{Baseline, Font, Page, Rgb, TextDirection};
++use crate::TextWidth;
++use gridcraft_model::Font as CellFont;
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::rc::Rc;
++
++/// Advances of a font's characters in 1/1000 em, asked for once each.
++type Advances = Rc<RefCell<HashMap<char, f32>>>;
++
++struct Measured {
++    text_width: TextWidth,
++    /// By name, size, bold and italic.
++    fonts: RefCell<HashMap<(String, u32, bool, bool), Advances>>,
++}
++
++/// The fonts the screen draws cells with, or nothing where there is no screen (the command line): text is then as wide as
++/// the font standing in.
++#[derive(Clone, Default)]
++pub(crate) struct CellFonts(Option<Rc<Measured>>);
++
++impl std::fmt::Debug for CellFonts {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(if self.0.is_some() { "CellFonts(measured)" } else { "CellFonts(none)" })
++    }
++}
++
++impl CellFonts {
++    pub(crate) fn new(text_width: Option<TextWidth>) -> CellFonts {
++        CellFonts(text_width.map(|text_width| Rc::new(Measured { text_width, fonts: Default::default() })))
++    }
++
++    pub(super) fn face<'a>(&'a self, font: &'a CellFont) -> CellFace<'a> {
++        let set = Font::styled(Font::family_for(&font.name), font.bold, font.italic);
++        let shown = self.0.as_deref().filter(|_| font.size.is_finite() && font.size > 0.0).map(|measured| {
++            let key = (font.name.clone(), font.size.to_bits(), font.bold, font.italic);
++            let advances = measured.fonts.borrow_mut().entry(key).or_default().clone();
++            Shown { font, text_width: &measured.text_width, advances }
++        });
++        CellFace { set, shown }
++    }
++}
++
++struct Shown<'a> {
++    font: &'a CellFont,
++    text_width: &'a TextWidth,
++    advances: Advances,
++}
++
++impl Shown<'_> {
++    /// Points on paper at `size` for a width the screen measures.
++    fn on_paper(&self, width: f32, size: f32) -> f32 {
++        width * super::PX_TO_PT * size / self.font.size
++    }
++
++    fn advance(&self, c: char) -> f32 {
++        *self.advances.borrow_mut().entry(c).or_insert_with(|| {
++            // The quick measure is the sum of the advances and a constant: twice the character less once is its advance.
++            let mut text = String::from(c);
++            let once = (self.text_width)(&text, self.font, false);
++            text.push(c);
++            self.on_paper((self.text_width)(&text, self.font, false) - once, 1000.0).max(0.0)
++        })
++    }
++}
++
++/// The font of a cell: the standard font its text is set in, and the one the screen shows it in.
++pub(super) struct CellFace<'a> {
++    pub(super) set: Font,
++    shown: Option<Shown<'a>>,
++}
++
++impl From<Font> for CellFace<'_> {
++    fn from(set: Font) -> Self {
++        CellFace { set, shown: None }
++    }
++}
++
++impl CellFace<'_> {
++    /// Whether the width of `text` is the sum of its characters' [`Self::advance`].
++    pub(super) fn adds_up(&self, text: &str, direction: TextDirection) -> bool {
++        match self.shown {
++            Some(_) => gridcraft_pdf::is_plain_run(text, direction),
++            None => gridcraft_pdf::width_is_char_sum(self.set, text, direction),
++        }
++    }
++
++    /// A character's width in 1/1000 em, on the screen where there is one.
++    pub(super) fn advance(&self, c: char) -> f64 {
++        self.shown.as_ref().map_or_else(|| f64::from(self.set.char_width(c)), |shown| f64::from(shown.advance(c)))
++    }
++
++    /// Width of one line as it is drawn at `size` points: as on the screen, or less where the font standing in is narrower.
++    pub(super) fn width(&self, size: f32, text: &str, direction: TextDirection) -> f32 {
++        let set = gridcraft_pdf::text_width_with_direction(self.set, size, text, direction);
++        if self.shown.is_none() || !self.adds_up(text, direction) {
++            return set;
++        }
++        let shown = (text.chars().map(|c| self.advance(c)).sum::<f64>() * f64::from(size) / 1000.0) as f32;
++        if shown > 0.0 { shown.min(set) } else { set }
++    }
++
++    /// Whether the screen fits `text` into `room` with the kerning that the sum of its advances leaves out.
++    pub(super) fn is_shown_within(&self, size: f32, text: &str, room: f32) -> bool {
++        self.shown.as_ref().is_some_and(|shown| shown.on_paper((shown.text_width)(text, shown.font, true), size) <= room + 0.01)
++    }
++
++    pub(super) fn draw(&self, pg: &mut Page, baseline: Baseline, size: f32, color: Rgb, text: &str, direction: TextDirection) {
++        let set = gridcraft_pdf::text_width_with_direction(self.set, size, text, direction);
++        let condense = if set > 0.0 { self.width(size, text, direction) / set } else { 1.0 };
++        pg.text_condensed(baseline, condense, (size, self.set, color), text, direction);
++    }
++}
+diff --git a/crates/engine/src/cmd/print/draw.rs b/crates/engine/src/cmd/print/draw.rs
+index c1789c424e5717d4ac618c3521dcd0af2f4ba31f..281691219bbe0b4eee15aefc20353f5f389f34fd 100644
+--- a/crates/engine/src/cmd/print/draw.rs
++++ b/crates/engine/src/cmd/print/draw.rs
+@@ -1,3 +1,4 @@
++use super::cell_fonts::CellFonts;
+ use super::layout::{DENSE_BLOCK, SheetLayout};
+ use super::objects::{PicCache, draw_cell_picture};
+ use super::text::{TextPlacement, draw_text};
+@@ -175,6 +176,7 @@ pub(super) struct Block<'a> {
+     pub(super) ys: Vec<f32>,
+     pub(super) k: f32,
+     pub(super) scale: f32,
++    pub(super) fonts: CellFonts,
+     pub(super) mirror_axis: f32,
+ }
+ 
+@@ -319,13 +321,14 @@ impl<'a> Covered<'a> {
+ }
+ 
+ /// The cells left (`true`) and right of `block` whose text runs into its `row`.
+-fn cells_running_in(wb: &Workbook, sh: &Sheet, block: RangeRef, row: u32) -> Vec<(CellRef, bool)> {
++fn cells_running_in(b: &Block, block: RangeRef, row: u32) -> Vec<(CellRef, bool)> {
++    let sh = b.sh;
+     let filled = |from: u32, to: u32| {
+         sh.cells.row(row, from, to).filter(|(_, cell)| !cell.value.is_empty()).map(move |(col, _)| CellRef::new(row, col))
+     };
+     let left = block.start.col.checked_sub(1).and_then(|to| filled(0, to).last());
+     let right = (block.end.col + 1 < MAX_COLS).then(|| filled(block.end.col + 1, MAX_COLS - 1).next()).flatten();
+-    let reaches = |c: CellRef| super::text::text_columns(wb, sh, c, &sh.merges);
++    let reaches = |c: CellRef| super::text::text_columns(b.wb, sh, c, &sh.merges, &b.fonts);
+     let left = left.filter(|c| reaches(*c).1 >= block.start.col).map(|c| (c, true));
+     left.into_iter().chain(right.filter(|c| reaches(*c).0 <= block.end.col).map(|c| (c, false))).collect()
+ }
+@@ -455,7 +458,7 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
+     }
+     // Text of a cell on the page before or after that goes on here.
+     for row in (block.start.row..=block.end.row).filter(|row| sh.row_height(*row) > 0.0) {
+-        for (c, beside) in cells_running_in(b.wb, sh, block, row) {
++        for (c, beside) in cells_running_in(b, block, row) {
+             let (_, y, _, h) = b.rect(RangeRef::cell(CellRef::new(row, block.start.col)));
+             let between = |from: u32, to: u32| (from..to).map(|col| sh.col_width(col)).sum::<f32>() * b.k;
+             let x = if beside { bx - between(c.col, block.start.col) } else { bx + bw + between(block.end.col + 1, c.col) };
+@@ -622,7 +625,7 @@ pub(super) fn make_block<'a>(
+         acc += sh.row_height(r) * k;
+         ys.push(acc);
+     }
+-    Block { wb, si, sh, rows, cols, xs, ys, k, scale: lay.scale, mirror_axis: lay.page_w }
++    Block { wb, si, sh, rows, cols, xs, ys, k, scale: lay.scale, fonts: lay.fonts.clone(), mirror_axis: lay.page_w }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/engine/src/cmd/print/layout.rs b/crates/engine/src/cmd/print/layout.rs
+index a2015bfff3180e632151fab1e67d667c5b0042c7..0bb2a853809a2a042c019e3daec085a5efad0154 100644
+--- a/crates/engine/src/cmd/print/layout.rs
++++ b/crates/engine/src/cmd/print/layout.rs
+@@ -1,3 +1,4 @@
++use super::cell_fonts::CellFonts;
+ use super::header_footer::HF_FIXED_SIDE_MARGIN;
+ use super::{
+     Anchor, CellRef, Json, MAX_COLS, MAX_PAGES, MAX_ROWS, Orientation, PX_TO_PT, PageOrder, PrintSettings, RangeRef, Result, Sheet, Visibility,
+@@ -40,6 +41,8 @@ pub struct SheetLayout {
+     pub heading_h: f32,
+     /// Manual page breaks apply (they don't when the sheet is fitted to pages).
+     pub manual_breaks: bool,
++    /// The fonts cell text is measured in.
++    pub(crate) fonts: CellFonts,
+ }
+ 
+ impl SheetLayout {
+@@ -74,6 +77,7 @@ pub struct PrintOptions {
+     /// Areas of the active sheet to print instead of its print area, in order (Print Selection).
+     pub ranges: Vec<RangeRef>,
+     pub fit_to_page: Option<bool>,
++    pub(crate) fonts: CellFonts,
+ }
+ 
+ impl PrintOptions {
+@@ -89,7 +93,7 @@ impl PrintOptions {
+                 ranges.push(RangeRef::parse(split_sheet(part.trim()).1.trim()).ok_or_else(|| bad(cmd, format!("not a range: `{r}`")))?);
+             }
+         }
+-        Ok(PrintOptions { all_sheets, ranges, fit_to_page: bool_param(p, "fitToPage") })
++        Ok(PrintOptions { all_sheets, ranges, fit_to_page: bool_param(p, "fitToPage"), fonts: CellFonts::default() })
+     }
+ }
+ 
+@@ -141,7 +145,7 @@ pub fn print_range(sh: &Sheet) -> Option<RangeRef> {
+ }
+ 
+ /// `r` with the empty columns beside it that the text of its cells runs into, which Excel prints too.
+-fn with_running_text(wb: &Workbook, sh: &Sheet, r: RangeRef) -> RangeRef {
++fn with_running_text(wb: &Workbook, sh: &Sheet, r: RangeRef, fonts: &CellFonts) -> RangeRef {
+     // Only the first and the last filled cell of a row have nothing between them and the edge.
+     let mut ends: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new();
+     let filled = sh.cells.iter_range(r).filter(|(_, cell)| !cell.value.is_empty()).map(|(c, _)| c);
+@@ -152,7 +156,7 @@ fn with_running_text(wb: &Workbook, sh: &Sheet, r: RangeRef) -> RangeRef {
+     let mut out = r;
+     for (row, (first, last)) in ends {
+         for col in [first, last] {
+-            let (from, to) = super::text::text_columns(wb, sh, CellRef::new(row, col), &sh.merges);
++            let (from, to) = super::text::text_columns(wb, sh, CellRef::new(row, col), &sh.merges, fonts);
+             out = out.union(&RangeRef::new(CellRef::new(r.start.row, from), CellRef::new(r.start.row, to)));
+         }
+     }
+@@ -232,7 +236,7 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
+     let area = match range_override {
+         Some(r) => trim_full(sh, r),
+         None => match print_range(sh) {
+-            Some(r) if sh.print.print_area.is_none() => with_running_text(wb, sh, r),
++            Some(r) if sh.print.print_area.is_none() => with_running_text(wb, sh, r, &opts.fonts),
+             r => r.unwrap_or(RangeRef::cell(CellRef::new(0, 0))),
+         },
+     };
+@@ -267,6 +271,7 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
+         heading_w,
+         heading_h,
+         manual_breaks: fit.is_none(),
++        fonts: opts.fonts.clone(),
+     };
+     let paginate = |lay: &mut SheetLayout, manual: bool| {
+         lay.manual_breaks = manual;
+diff --git a/crates/engine/src/cmd/print/objects.rs b/crates/engine/src/cmd/print/objects.rs
+index ddd9300a2c398bd07df1470ae7e10d74fc08f776..a1dd7888219e1dd9ec99b525d4480e76c547c2a0 100644
+--- a/crates/engine/src/cmd/print/objects.rs
++++ b/crates/engine/src/cmd/print/objects.rs
+@@ -313,12 +313,14 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
+     use gridcraft_model::{ShapeTextAlign, ShapeTextAnchor};
+     let fm = &shp.format;
+     let text_box = shp.kind == ShapeKind::TextBox;
+-    let size = fm.font_size.unwrap_or(11.0).clamp(1.0, 4000.0) * b.scale;
+-    let font = Font::styled(Font::family_for(fm.font.as_deref().unwrap_or("")), fm.bold, fm.italic);
++    let points = fm.font_size.unwrap_or(11.0).clamp(1.0, 4000.0);
++    let font = gridcraft_model::Font { name: fm.font.clone().unwrap_or_default(), size: points, bold: fm.bold, italic: fm.italic, ..Default::default() };
++    let face = b.fonts.face(&font);
++    let size = points * b.scale;
+     let color = fm.text_color.and_then(|c| rgb_of(c, wb)).unwrap_or([0, 0, 0]);
+     let align = fm.align.unwrap_or(if text_box { ShapeTextAlign::Left } else { ShapeTextAlign::Center });
+     let anchor = fm.anchor.unwrap_or(if text_box { ShapeTextAnchor::Top } else { ShapeTextAnchor::Middle });
+-    let lines = wrap_lines(&shp.text, font, size, (w - 4.0 * b.k).max(size), TextDirection::Auto);
++    let lines = wrap_lines(&shp.text, b.fonts.face(&font), size, (w - 4.0 * b.k).max(size), TextDirection::Auto);
+     let block_h = lines.len().min(500) as f32 * size * 1.2;
+     let mut yy = match anchor {
+         ShapeTextAnchor::Top => y + 2.0 * b.k,
+@@ -326,7 +328,7 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
+         ShapeTextAnchor::Bottom => y + h - 2.0 * b.k - block_h,
+     } + size * 0.8;
+     for l in lines.iter().take(500) {
+-        let lw = gridcraft_pdf::text_width_with_direction(font, size, &l.text, l.direction);
++        let lw = face.width(size, &l.text, l.direction);
+         let lx = match align {
+             ShapeTextAlign::Left => x + 2.0 * b.k,
+             ShapeTextAlign::Center => x + (w - lw) / 2.0,
+@@ -336,7 +338,7 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
+         if let Some(sc) = fm.text_shadow.and_then(|c| rgb_of(c, wb)) {
+             let off = (size * 0.06).max(0.5);
+             let [sx, sy] = turn([lx + off, yy + off]);
+-            pg.text_rotated_with_direction(Baseline { origin: Point::new(sx, sy), angle }, size, font, sc, &l.text, l.direction);
++            face.draw(pg, Baseline { origin: Point::new(sx, sy), angle }, size, sc, &l.text, l.direction);
+         }
+         // WordArt's text outline, as on screen: the line in the outline colour, offset in eight
+         // directions by half the outline width, under the filled text.
+@@ -346,11 +348,11 @@ fn draw_shape(pg: &mut Page, wb: &Workbook, shp: &gridcraft_model::Shape, b: &Bl
+             let d = (ow * b.scale / 2.0).clamp(0.25, 20.0);
+             for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+                 let [ox, oy] = turn([lx + dx * d, yy + dy * d]);
+-                pg.text_rotated_with_direction(Baseline { origin: Point::new(ox, oy), angle }, size, font, oc, &l.text, l.direction);
++                face.draw(pg, Baseline { origin: Point::new(ox, oy), angle }, size, oc, &l.text, l.direction);
+             }
+         }
+         let [tx, ty] = turn([lx, yy]);
+-        pg.text_rotated_with_direction(Baseline { origin: Point::new(tx, ty), angle }, size, font, color, &l.text, l.direction);
++        face.draw(pg, Baseline { origin: Point::new(tx, ty), angle }, size, color, &l.text, l.direction);
+         yy += size * 1.2;
+     }
+ }
+diff --git a/crates/engine/src/cmd/print/tests.rs b/crates/engine/src/cmd/print/tests.rs
+index 677bc49102fb41e2e32e20adaaad825e35ff1ec8..caf0428bb283dd8071ecf32229b32b9af66949c5 100644
+--- a/crates/engine/src/cmd/print/tests.rs
++++ b/crates/engine/src/cmd/print/tests.rs
+@@ -1486,3 +1486,83 @@ fn text_running_over_a_page_break_goes_on_on_the_next_page() {
+     let needle = format!("({long}) Tj");
+     assert_eq!(pdf.windows(needle.len()).filter(|w| *w == needle.as_bytes()).count(), 2);
+ }
++
++/// A screen that shows cells in a font as narrow as Calibri, `scale` times as wide.
++fn on_screen(scale: f32) -> crate::TextWidth {
++    std::sync::Arc::new(move |text, font, exact| {
++        let em = |c: char| match c {
++            '0'..='9' => 0.507,
++            ',' | '.' | ':' => 0.25,
++            '-' => 0.306,
++            ' ' => 0.226,
++            c if c.is_ascii() => 0.498,
++            _ => 0.92,
++        };
++        let slack = if exact { 0.0 } else { 0.5 };
++        text.chars().map(em).sum::<f32>() * scale * font.size * 96.0 / 72.0 + slack
++    })
++}
++
++#[test]
++fn what_the_screen_shows_in_full_prints_in_full() {
++    // As typed, and the part of it that is set in the standard font.
++    let typed = [
++        ("2026-12-24", "(2026-12-24)"),
++        ("1,234,567", "(1,234,567)"),
++        ("123456789", "(123456789)"),
++        ("₩1,500,000", "(1,500,000)"),
++        ("₩12,400,000", "(12,400,000)"),
++        ("오전 9:30", "( 9:30)"),
++        ("9:30:15", "(9:30:15)"),
++        ("12.5%", "(12.50%)"),
++    ];
++    for (scale, bold, zoom) in [(1.0, false, 100), (1.0, true, 100), (0.8, false, 100), (1.3, false, 100), (1.0, false, 73)] {
++        for (input, printed) in typed {
++            let mut s = s();
++            s.text_width = Some(on_screen(scale));
++            s.execute("cell.set", json!({"cell": "A1", "input": input})).unwrap();
++            if bold {
++                s.execute("home.bold", json!({"range": "A1"})).unwrap();
++            }
++            s.execute("home.autofitColumnWidth", json!({"cols": "A:A"})).unwrap();
++            s.execute("pageLayout.pageSetup", json!({"scale": zoom})).unwrap();
++            let (pdf, _) = pdf_of(&mut s, json!({}));
++            let ops = String::from_utf8_lossy(&pdf).into_owned();
++            assert!(ops.contains(printed), "{input} at {scale} bold {bold} zoom {zoom}: {:?}", ops.lines().filter(|l| l.ends_with("Tj")).collect::<Vec<_>>());
++            // Condensed to the width it has on the screen, or as wide as the standard font makes it.
++            let matrix = ops.lines().find(|l| l.ends_with(" Tm")).unwrap();
++            let condense: f32 = matrix.split(' ').next().unwrap().parse().unwrap();
++            assert!(if scale > 1.0 { condense == 1.0 } else { (0.6..1.0).contains(&condense) }, "{input}: {matrix}");
++            // A column too narrow for it still says so.
++            s.execute("home.columnWidth", json!({"cols": "A:A", "width": 3})).unwrap();
++            let (pdf, _) = pdf_of(&mut s, json!({}));
++            assert!(!contains(&pdf, printed), "{input}");
++        }
++    }
++    let mut s = s();
++    s.text_width = Some(on_screen(1.0));
++    s.execute("cell.set", json!({"cell": "A1", "input": "2026-12-24"})).unwrap();
++    s.execute("home.columnWidth", json!({"cols": "A:A", "width": 40})).unwrap();
++    assert!(contains(&pdf_of(&mut s, json!({})).0, "(####) Tj"));
++}
++
++#[test]
++fn text_prints_over_the_columns_and_lines_it_has_on_the_screen() {
++    let mut s = s();
++    let fonts = CellFonts::new(Some(on_screen(1.0)));
++    let font = gridcraft_model::Font { name: "Calibri".into(), size: 11.0, ..Default::default() };
++    // Ten digits and a space: two to a line where the screen has room for two, one in Helvetica.
++    let text = "1234567890 1234567890 1234567890";
++    let count = |lines: Vec<text::TextLine>| lines.len();
++    let room = 21.0 * 0.507 * 11.0;
++    assert_eq!(count(wrap_lines(text, fonts.face(&font), 11.0, room, TextDirection::Auto)), 2);
++    assert_eq!(count(wrap_lines(text, Font::Helvetica, 11.0, room, TextDirection::Auto)), 3);
++    // A text that stays in its column on the screen doesn't add the next one to what is printed.
++    s.text_width = Some(on_screen(1.0));
++    s.execute("cell.set", json!({"cell": "A1", "input": "Invoice no 00012345"})).unwrap();
++    s.execute("home.autofitColumnWidth", json!({"cols": "A:A"})).unwrap();
++    let preview = |s: &mut Session| s.execute("file.printPreview", json!({})).unwrap()["pageList"][0]["range"].clone();
++    assert_eq!(preview(&mut s), "A1");
++    s.execute("home.columnWidth", json!({"cols": "A:A", "width": 8})).unwrap();
++    assert_eq!(preview(&mut s), "A1:C1");
++}
+diff --git a/crates/engine/src/cmd/print/text.rs b/crates/engine/src/cmd/print/text.rs
+index 63c89818be2310adb936a6a17330cd0ecf097189..cff961344c1ce523bd5c03bae63f6f94dab42d88 100644
+--- a/crates/engine/src/cmd/print/text.rs
++++ b/crates/engine/src/cmd/print/text.rs
+@@ -1,6 +1,7 @@
++use super::cell_fonts::{CellFace, CellFonts};
+ use super::draw::{Block, Look, rgb_of};
+ use super::{
+-    Baseline, CellRef, Color, Font, HAlign, MAX_COLS, PX_TO_PT, Page, Point, RangeRef, ReadingOrder, Sheet, Style, StyleTable, TextDirection, Underline,
++    Baseline, CellRef, Color, HAlign, MAX_COLS, PX_TO_PT, Page, Point, RangeRef, ReadingOrder, Sheet, StyleTable, TextDirection, Underline,
+     VAlign, Value, Workbook,
+ };
+ use unicode_segmentation::UnicodeSegmentation;
+@@ -18,18 +19,19 @@ pub(super) struct TextLine {
+ /// Word-wraps `text` to `width` points, keeping each paragraph's base direction on every
+ /// continuation line.
+ ///
+-/// Widths are kept as running sums of glyph widths (the sum `text_width` makes), so each
++/// Widths are kept as running sums of glyph widths (the sum [`CellFace::width`] makes), so each
+ /// character is measured once: re-measuring the line for every word, or the rest of an
+ /// over-long word for every piece cut from it, made a long paragraph or word quadratic.
+ /// A paragraph whose width is not that sum is measured as drawn by [`wrap_measured_paragraph`].
+-pub(super) fn wrap_lines(text: &str, font: Font, size: f32, width: f32, direction: TextDirection) -> Vec<TextLine> {
++pub(super) fn wrap_lines<'a>(text: &str, face: impl Into<CellFace<'a>>, size: f32, width: f32, direction: TextDirection) -> Vec<TextLine> {
++    let face = face.into();
+     let mut out = Vec::new();
+     for para in text.split('\n') {
+         let direction = direction.resolve(para);
+-        if gridcraft_pdf::width_is_char_sum(font, para, direction) {
+-            wrap_summed_paragraph(para, font, size, width, direction, &mut out);
++        if face.adds_up(para, direction) {
++            wrap_summed_paragraph(para, &face, size, width, direction, &mut out);
+         } else {
+-            let fits = |s: &str| gridcraft_pdf::text_width_with_direction(font, size, s, direction) <= width;
++            let fits = |s: &str| face.width(size, s, direction) <= width;
+             wrap_measured_paragraph(para, &fits, direction, &mut out);
+         }
+         if out.len() > MAX_WRAP_LINES {
+@@ -39,12 +41,12 @@ pub(super) fn wrap_lines(text: &str, font: Font, size: f32, width: f32, directio
+     out
+ }
+ 
+-fn wrap_summed_paragraph(para: &str, font: Font, size: f32, width: f32, direction: TextDirection, out: &mut Vec<TextLine>) {
+-    let units_of = |s: &str| -> u64 { s.chars().map(|c| u64::from(font.char_width(c))).sum() };
+-    let fits = |units: u64| units as f32 * size / 1000.0 <= width;
++fn wrap_summed_paragraph(para: &str, face: &CellFace, size: f32, width: f32, direction: TextDirection, out: &mut Vec<TextLine>) {
++    let units_of = |s: &str| -> f64 { s.chars().map(|c| face.advance(c)).sum() };
++    let fits = |units: f64| units as f32 * size / 1000.0 <= width;
+     let space = units_of(" ");
+     let mut line = String::new();
+-    let mut line_units: u64 = 0;
++    let mut line_units = 0.0;
+     for word in para.split(' ') {
+         let word_units = units_of(word);
+         if line.is_empty() {
+@@ -61,12 +63,12 @@ fn wrap_summed_paragraph(para: &str, font: Font, size: f32, width: f32, directio
+         }
+         if !fits(line_units) && line.graphemes(true).nth(1).is_some() {
+             let mut piece = String::new();
+-            let mut units: u64 = 0;
++            let mut units = 0.0;
+             for g in line.graphemes(true) {
+                 let w = units_of(g);
+                 if !piece.is_empty() && !fits(units + w) {
+                     out.push(TextLine { text: std::mem::take(&mut piece), direction });
+-                    units = 0;
++                    units = 0.0;
+                     if out.len() > MAX_WRAP_LINES {
+                         return;
+                     }
+@@ -147,10 +149,6 @@ fn break_measured_word(word: &str, fits: &impl Fn(&str) -> bool, direction: Text
+     }
+ }
+ 
+-fn font_for(style: &Style) -> Font {
+-    Font::styled(Font::family_for(&style.font.name), style.font.bold, style.font.italic)
+-}
+-
+ fn text_direction(order: ReadingOrder) -> TextDirection {
+     match order {
+         ReadingOrder::Context => TextDirection::Context,
+@@ -214,7 +212,7 @@ fn extend_text_bounds(sh: &Sheet, c: CellRef, merges: &[RangeRef], k: f32, need:
+ }
+ 
+ /// The columns the text of `c` is shown over: its own, and the empty ones beside it that it runs into.
+-pub(super) fn text_columns(wb: &Workbook, sh: &Sheet, c: CellRef, merges: &[RangeRef]) -> (u32, u32) {
++pub(super) fn text_columns(wb: &Workbook, sh: &Sheet, c: CellRef, merges: &[RangeRef], fonts: &CellFonts) -> (u32, u32) {
+     let own = (c.col, c.col);
+     let v = sh.value(c);
+     let st = wb.styles.get(sh.style_id(c));
+@@ -226,7 +224,7 @@ pub(super) fn text_columns(wb: &Workbook, sh: &Sheet, c: CellRef, merges: &[Rang
+     // Excel runs no more than this much of a cell's text over its neighbours.
+     let text: String = text.replace(['\n', '\r'], " ").chars().take(1024).collect();
+     let direction = text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
+-    let width = gridcraft_pdf::text_width_with_direction(font_for(&st), st.font.size.clamp(1.0, 409.0), &text, direction);
++    let width = fonts.face(&st.font).width(st.font.size.clamp(1.0, 409.0), &text, direction);
+     let need = width + 2.0 * PAD_PX * PX_TO_PT + st.align.indent as f32 * 9.0 * PX_TO_PT - sh.col_width(c.col) * PX_TO_PT;
+     if need <= 0.0 || merges.iter().any(|m| m.contains(c)) {
+         return own;
+@@ -286,7 +284,7 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+     }
+     let st = &l.style;
+     let mut size = st.font.size.clamp(1.0, 409.0) * b.scale;
+-    let font = font_for(st);
++    let face = b.fonts.face(&st.font);
+     let pad = PAD_PX * b.k;
+     let indent = st.align.indent as f32 * 9.0 * b.k;
+     let avail = (w - 2.0 * pad - indent).max(0.0);
+@@ -303,7 +301,7 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+     } else if code == "General"
+         && let Value::Number(n) = v
+     {
+-        let digit = gridcraft_pdf::text_width(font, size, "0").max(0.1);
++        let digit = face.width(size, "0", TextDirection::LeftToRight).max(0.1);
+         let max_chars = (avail / digit).floor().max(1.0) as usize;
+         gridcraft_numfmt::format_general_fit(n, max_chars.min(11)).unwrap_or_else(|| "#".repeat(max_chars.min(255)))
+     } else {
+@@ -317,29 +315,31 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+         return;
+     }
+     let direction = text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
+-    let mut tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
++    let mut tw = face.width(size, &text, direction);
+     if st.align.shrink && !wrap && tw > avail && tw > 0.0 {
+         size = (size * avail / tw).max(1.0);
+-        tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
++        tw = face.width(size, &text, direction);
+     }
+-    if is_num && !wrap && tw > avail + 0.01 && !sh.show_formulas {
+-        let hash = gridcraft_pdf::text_width(font, size, "#").max(0.1);
++    // A little too wide may be in the kerning the sum leaves out.
++    let fits = |text: &str| tw <= avail + 0.01 || tw * 0.9 <= avail && face.is_shown_within(size, text, avail);
++    if is_num && !wrap && !sh.show_formulas && !fits(&text) {
++        let hash = face.width(size, "#", TextDirection::LeftToRight).max(0.1);
+         text = "#".repeat(((avail / hash).floor().max(1.0) as usize).min(255));
+-        tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
++        tw = face.width(size, &text, direction);
+     }
+     let h_align = text_align(st.align.h, &v, direction, sh.right_to_left);
+     let rot = st.align.rotation;
+     let rotated = rot != 0 && rot != 255;
+     // Rotated text wraps along its own direction: upright (±90°) text to the row height.
+     let lines: Vec<TextLine> = match (wrap, rotated) {
+-        (true, false) => wrap_lines(&text, font, size, avail.max(size), direction),
+-        (true, true) if rot.abs() == 90 => wrap_lines(&text, font, size, (h - 2.0 * pad).max(size), direction),
++        (true, false) => wrap_lines(&text, b.fonts.face(&st.font), size, avail.max(size), direction),
++        (true, true) if rot.abs() == 90 => wrap_lines(&text, b.fonts.face(&st.font), size, (h - 2.0 * pad).max(size), direction),
+         (true, true) => vec![TextLine { text: text.lines().next().unwrap_or_default().to_string(), direction }],
+         (false, _) => vec![TextLine { text, direction }],
+     };
+     let extents = lines
+         .iter()
+-        .filter_map(|line| pg.text_vertical_extents_with_direction(font, size, &line.text, line.direction))
++        .filter_map(|line| pg.text_vertical_extents_with_direction(face.set, size, &line.text, line.direction))
+         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+         .map(|(ascent, descent)| (ascent.max(size * 0.8), descent.max(size * 0.22)));
+     let line_h = extents.map_or(size * 1.2, |(ascent, descent)| (ascent + descent + size * 0.2).max(size * 1.2));
+@@ -384,11 +384,11 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+             } else {
+                 (x + pad + (last - i) * line_h, y + pad + extents.map_or(size * 0.8, |e| e.0))
+             };
+-            let tw = gridcraft_pdf::text_width_with_direction(font, size, &t.text, t.direction);
++            let tw = face.width(size, &t.text, t.direction);
+             let (sn, cs) = angle.sin_cos();
+             let (ascent, descent) = extents.unwrap_or((size * 0.8, size * 0.22));
+             let ox = if sh.right_to_left { b.mirror_axis - ox - tw * cs - (ascent - descent) * sn } else { ox };
+-            pg.text_rotated_with_direction(Baseline { origin: Point::new(ox, oy), angle }, size, font, color, &t.text, t.direction);
++            face.draw(pg, Baseline { origin: Point::new(ox, oy), angle }, size, color, &t.text, t.direction);
+         }
+         pg.restore();
+         return;
+@@ -399,8 +399,8 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+         let chars: Vec<&str> = stacked.graphemes(true).take(500).collect();
+         let mut yy = y + pad + extents.map_or(size * 0.8, |e| e.0);
+         for ch in chars {
+-            let cw = gridcraft_pdf::text_width(font, size, ch);
+-            pg.text_with_direction(Point::new(b.text_x(x + (w - cw) / 2.0, cw), yy), size, font, color, ch, direction);
++            let cw = face.width(size, ch, direction);
++            face.draw(pg, Baseline { origin: Point::new(b.text_x(x + (w - cw) / 2.0, cw), yy), angle: 0.0 }, size, color, ch, direction);
+             yy += line_h;
+             if yy > y + h + line_h {
+                 break;
+@@ -410,7 +410,7 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+         return;
+     }
+     for (i, line) in lines.iter().enumerate() {
+-        let lw = gridcraft_pdf::text_width_with_direction(font, size, &line.text, line.direction);
++        let lw = face.width(size, &line.text, line.direction);
+         let lx = match h_align {
+             HAlign::Right => x + w - pad - lw - indent,
+             HAlign::Center => x + (w + across - lw) / 2.0,
+@@ -421,7 +421,7 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+             continue;
+         }
+         let lx = b.text_x(lx, lw);
+-        pg.text_with_direction(Point::new(lx, ly), size, font, color, &line.text, line.direction);
++        face.draw(pg, Baseline { origin: Point::new(lx, ly), angle: 0.0 }, size, color, &line.text, line.direction);
+         if st.font.underline != Underline::None {
+             let uw = (size * 0.06).max(0.2);
+             pg.stroke_line(lx, ly + size * 0.12, lx + lw, ly + size * 0.12, uw, color);
+diff --git a/crates/engine/src/fill.rs b/crates/engine/src/fill.rs
+index 765709866a73a13b5bb3e2d73a9ddf0af138e6c1..55eea72caf35c66a97f7253bdb8c174c33fdd67e 100644
+--- a/crates/engine/src/fill.rs
++++ b/crates/engine/src/fill.rs
+@@ -821,7 +821,6 @@ pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<usize> {
+     while bottom + 1 < gridcraft_core::MAX_ROWS && !sh.value(CellRef::new(bottom + 1, src_col)).is_empty() && bottom - top < 1_000_000 {
+         bottom += 1;
+     }
+-    // Header row: skip a first row whose target is text and source looks like a header? Keep simple.
+     let mut examples = Vec::new();
+     let mut todo = Vec::new();
+     // Flash Fill works on the text cells show (a date as formatted, not its serial number).
+@@ -829,7 +828,8 @@ pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<usize> {
+     for r in top..=bottom {
+         let src = crate::display::cell_text(&cx.wb, sh, CellRef::new(r, src_col));
+         if sh.value(CellRef::new(r, at.col)).is_empty() {
+-            if !hidden.contains(&r) {
++            // The first row with no example of its own is the list's headings: the column's name is still to be typed there.
++            if r > top && !hidden.contains(&r) {
+                 todo.push((r, src));
+             }
+         } else {
+@@ -1000,6 +1000,19 @@ mod tests {
+         assert_eq!(sh.value(CellRef::new(1, 1)), Value::from("03/12/2023"));
+     }
+ 
++    #[test]
++    fn flash_fill_leaves_the_empty_heading_alone() {
++        let mut s = crate::Session::new();
++        s.new_workbook();
++        let values = serde_json::json!([["고객 이름", null], ["김 하나", "하나"], ["이 두리", null], ["박 세나", null]]);
++        s.execute("range.setValues", serde_json::json!({"range": "A1", "values": values})).unwrap();
++        s.execute("selection.set", serde_json::json!({"cell": "B3"})).unwrap();
++        assert_eq!(s.execute("edit.flashFill", serde_json::json!({})).unwrap()["filled"], 2);
++        let sh = s.doc().unwrap().wb.active().unwrap();
++        let column: Vec<_> = (0..4).map(|r| sh.value(CellRef::new(r, 1))).collect();
++        assert_eq!(column, vec![Value::Empty, Value::from("하나"), Value::from("두리"), Value::from("세나")]);
++    }
++
+     #[test]
+     fn round15_matches_the_decimal_expansion_without_allocating() {
+         let by_string = |x: f64| match format!("{x:.14e}").parse::<f64>() {
+diff --git a/crates/engine/src/paper.rs b/crates/engine/src/paper.rs
+index 99981fc8cb477f2752287a79996c4837f317b235..6b4d5ce2a01628495da3b80b92f74d0c5d1c6749 100644
+--- a/crates/engine/src/paper.rs
++++ b/crates/engine/src/paper.rs
+@@ -12,6 +12,7 @@
+ use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
+ use gridcraft_model::{LineIndex, PageOrder, Sheet, Workbook};
+ 
++use crate::TextWidth;
+ use crate::cmd::print::{self, PX_TO_PT, PrintOptions};
+ 
+ /// Gap between pages on screen, in pixels at 100% zoom.
+@@ -61,10 +62,11 @@ pub struct HfZone {
+ 
+ impl PageGrid {
+     /// Paginates sheet `si` far enough to cover row `need_row` and column `need_col` (and at
+-    /// least the printed area). `None` when the sheet doesn't exist.
+-    pub fn build(wb: &Workbook, si: usize, need_row: u32, need_col: u32) -> Option<PageGrid> {
++    /// least the printed area), with the text as wide as it prints. `None` when the sheet doesn't exist.
++    pub fn build(wb: &Workbook, si: usize, need_row: u32, need_col: u32, text_width: Option<TextWidth>) -> Option<PageGrid> {
+         let sh = wb.sheet(si)?;
+-        let printed = print::layout_sheet(wb, si, &PrintOptions::default(), None)?;
++        let fonts = print::CellFonts::new(text_width);
++        let printed = print::layout_sheet(wb, si, &PrintOptions { fonts, ..Default::default() }, None)?;
+         let mut lay = printed.clone();
+         let end_row = need_row.max(printed.area.end.row).min(MAX_ROWS - 1);
+         let end_col = need_col.max(printed.area.end.col).min(MAX_COLS - 1);
+@@ -266,7 +268,7 @@ mod tests {
+     #[test]
+     fn pages_match_print_pagination_and_cells_map_both_ways() {
+         let wb = wb_with(120, 14);
+-        let g = PageGrid::build(&wb, 0, 400, 40).unwrap();
++        let g = PageGrid::build(&wb, 0, 400, 40, None).unwrap();
+         let printed = print::layout_sheet(&wb, 0, &PrintOptions::default(), None).unwrap();
+         // The printed area starts at A1, so the view's page edges are the printed ones (the
+         // last printed page simply ends with the data).
+@@ -297,7 +299,7 @@ mod tests {
+         if let Some(sh) = wb.sheet_mut(0) {
+             sh.print.orientation = Orientation::Landscape;
+         }
+-        let g = PageGrid::build(&wb, 0, 50, 20).unwrap();
++        let g = PageGrid::build(&wb, 0, 50, 20, None).unwrap();
+         assert!(g.page_w > g.page_h, "landscape pages are wider than tall");
+         // A point in the top margin hits the header, thirds pick the section.
+         let (px, py, w, h) = g.page_rect(0, 0);
+@@ -320,7 +322,7 @@ mod tests {
+         // Two pages tall and two wide, as printed; the pages beyond are "Click to add data" pages.
+         let mut wb = wb_with(60, 15);
+         let numbers = |wb: &Workbook| {
+-            let g = PageGrid::build(wb, 0, 200, 60).unwrap();
++            let g = PageGrid::build(wb, 0, 200, 60, None).unwrap();
+             assert_eq!((g.data_rows, g.data_cols), ((0, 1), (0, 1)));
+             assert_eq!((g.page_number(2, 0), g.page_number(0, 2)), (None, None));
+             [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| g.page_number(i, j).unwrap())
+@@ -337,7 +339,7 @@ mod tests {
+             sh.print.scale = 50;
+             sh.print.margins = [2.0, 2.0, 0.75, 0.75, 0.3, 0.3];
+         }
+-        let g = PageGrid::build(&wb, 0, 50, 20).unwrap();
++        let g = PageGrid::build(&wb, 0, 50, 20, None).unwrap();
+         let (px, py, _, _) = g.page_rect(0, 0);
+         // Both on: the sections sit between the 2-inch side margins and the text scales with the cells.
+         assert_eq!(g.hf_sides, [g.margins[0], g.margins[1]]);
+@@ -347,7 +349,7 @@ mod tests {
+             sh.print.hf_scale_with_doc = false;
+             sh.print.hf_align_with_margins = false;
+         }
+-        let g = PageGrid::build(&wb, 0, 50, 20).unwrap();
++        let g = PageGrid::build(&wb, 0, 50, 20, None).unwrap();
+         // Both off: 0.7 inch (67.2 sheet pixels, 134.4 layout units at 50%) on each side, and the
+         // text keeps its point size on paper.
+         assert!(g.hf_sides.iter().all(|s| (s - 134.4).abs() < 1e-3), "{:?}", g.hf_sides);
+@@ -363,7 +365,7 @@ mod tests {
+             sh.print.margins = [f32::NAN, 1e9, -4.0, f32::INFINITY, 0.0, 0.0];
+             sh.print.row_breaks = vec![0, 1, 2, u32::MAX];
+         }
+-        let g = PageGrid::build(&wb, 0, MAX_ROWS, MAX_COLS).unwrap();
++        let g = PageGrid::build(&wb, 0, MAX_ROWS, MAX_COLS, None).unwrap();
+         assert!(g.rows_complete && g.cols_complete);
+         assert!(g.page_w.is_finite() && g.page_h.is_finite() && g.page_w > 0.0);
+         let (ex, ey) = g.extent();
+@@ -371,6 +373,6 @@ mod tests {
+         assert_eq!(g.row_at(ey * 2.0), MAX_ROWS - 1);
+         assert_eq!(g.col_at(-5.0), 0);
+         assert_eq!(need_for(&Sheet::new("S"), f64::MAX, f64::MAX), (MAX_ROWS - 1, MAX_COLS - 1));
+-        assert!(PageGrid::build(&wb, 7, 0, 0).is_none());
++        assert!(PageGrid::build(&wb, 7, 0, 0, None).is_none());
+     }
+ }
+diff --git a/crates/pdf/src/lib.rs b/crates/pdf/src/lib.rs
+index 928b5014471e491b2db111c9d36bbff2c604de2e..5e7a677eac500b50ddc94de159fa7e4149530199 100644
+--- a/crates/pdf/src/lib.rs
++++ b/crates/pdf/src/lib.rs
+@@ -271,6 +271,13 @@ pub fn width_is_char_sum(font: Font, text: &str, direction: TextDirection) -> bo
+     !arabic::shaped(font, text) && arabic::is_logical_order(text, direction)
+ }
+ 
++/// Whether each character of `text` takes its own advance in any font, one after the other: no Arabic to join, no right-to-left
++/// order and no bidi controls.
++pub fn is_plain_run(text: &str, direction: TextDirection) -> bool {
++    let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
++    !arabic::needed(text) && arabic::is_logical_order(text, direction)
++}
++
+ /// Width of `text` in points when set in `font` at `size` points.
+ /// Arabic uses shaped advances. If its font cannot render the text, measurement returns zero
+ /// and drawing that text causes [`PdfDoc::finish`] to return the rendering error.
+@@ -953,14 +960,20 @@ impl Page {
+ 
+     /// Rotated text with an explicit paragraph base direction.
+     pub fn text_rotated_with_direction(&mut self, baseline: Baseline, size: f32, font: Font, color: Rgb, text: &str, direction: TextDirection) {
++        self.text_condensed(baseline, 1.0, (size, font, color), text, direction);
++    }
++
++    /// Text drawn `condense` times as wide as `font` makes it, for a font that stands in for a narrower one.
++    pub fn text_condensed(&mut self, baseline: Baseline, condense: f32, (size, font, color): (f32, Font, Rgb), text: &str, direction: TextDirection) {
+         let Baseline { origin, angle } = baseline;
+         if text.is_empty() || !extent(size) || !finite(&[origin.x, origin.y]) {
+             return;
+         }
++        let condense = if condense.is_finite() && condense > 0.0 { condense } else { 1.0 };
+         let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
+         let (sn, cs) = if angle.is_finite() { angle.sin_cos() } else { (0.0, 1.0) };
+         // Clockwise in y-down = counter-clockwise negated in PDF's y-up space.
+-        let matrix = format!("{} {} {} {} {} {}", n(cs), n(-sn), n(sn), n(cs), n(origin.x), n(self.y(origin.y)));
++        let matrix = format!("{} {} {} {} {} {}", n(cs * condense), n(-sn * condense), n(sn), n(cs), n(origin.x), n(self.y(origin.y)));
+         let size = size.min(10_000.0);
+         let shaping = arabic::shaping(font, text);
+         self.missing_arabic_font |= shaping == arabic::Shaping::NoFont;
+diff --git a/crates/ui-egui/src/app/editing.rs b/crates/ui-egui/src/app/editing.rs
+index 7eb62c46c9e14505e511444b673c241fcee63b09..e5cd3abe2bf34c72cb7670ebfec7e7ef20bb3a78 100644
+--- a/crates/ui-egui/src/app/editing.rs
++++ b/crates/ui-egui/src/app/editing.rs
+@@ -303,9 +303,18 @@ impl SheetApp {
+         ok
+     }
+ 
++    /// Drops the draft. Point mode can leave another sheet active: the one the draft was started on comes back with its
++    /// selection, or what is typed next would go over a cell of the sheet the formula only looked at.
+     pub fn cancel_edit(&mut self) {
+-        self.editor = None;
++        let elsewhere = self.draft_elsewhere();
+         self.session.mode = gridcraft_engine::Mode::Ready;
++        let Some(ed) = self.editor.take().filter(|_| !elsewhere) else { return };
++        let Some(d) = self.session.active() else { return };
++        let Some(sheet) = ed.sheet_in(&d.wb).filter(|sheet| *sheet != d.wb.active_sheet()) else { return };
++        match self.session.run("sheet.activate", json!({"sheet": sheet})) {
++            Ok(_) => self.after_engine(),
++            Err(e) => self.message = Some(("Sheetvisor".into(), clean_error(&e))),
++        }
+     }
+ 
+     /// Starts editing the active cell in Python mode, in the formula bar: its code, or no code
+diff --git a/crates/ui-egui/src/app/keystrokes/tests/everyday.rs b/crates/ui-egui/src/app/keystrokes/tests/everyday.rs
+index 4f8c3794f7291c55a0d79f3bc32a52ae683d1ba9..8d7a075102cfe6c05739134eee1801f95937a388 100644
+--- a/crates/ui-egui/src/app/keystrokes/tests/everyday.rs
++++ b/crates/ui-egui/src/app/keystrokes/tests/everyday.rs
+@@ -121,6 +121,48 @@ fn a_formula_that_points_at_another_sheet_keeps_the_keyboard() {
+     }
+ }
+ 
++/// The formula looks at Sheet1; given up, with Esc or the button beside the formula bar, what is typed next goes where it was
++/// started and not over A1 of Sheet1.
++#[test]
++fn a_formula_given_up_on_another_sheet_goes_back_to_its_cell() {
++    let mut w = Work::with(json!([["품목", "금액"], ["연필", 100]]));
++    let (start, target) = (w.place_of("C4"), w.place_of("B2"));
++    // The button is the first thing in the row of the formula bar that ends an edit and leaves the cell empty.
++    let spots = (165..200).step_by(6).flat_map(|y| (20..220).step_by(8).map(move |x| egui::pos2(x as f32, y as f32)));
++    let button = spots.into_iter().find(|pos| {
++        w.click(start);
++        w.types("=1");
++        w.click(*pos);
++        let found = w.0.app.editor.is_none() && w.text("C4").is_empty();
++        w.0.app.cancel_edit();
++        w.run("edit.clearAll", json!({"range": "C4"}));
++        found
++    });
++    let button = button.expect("the Cancel button wasn't found");
++    w.run("home.insertSheet", json!({}));
++    for cancel in [None, Some(button)] {
++        w.click(target); // or the second click on C4 is a double click
++        w.click(start);
++        w.types("=");
++        w.run("sheet.activate", json!({"sheet": 0}));
++        w.click(target);
++        assert_eq!(w.0.app.editor.as_ref().map(|e| e.text.clone()).as_deref(), Some("=Sheet1!B2"));
++        match cancel {
++            None => w.types("⎋"),
++            Some(pos) => w.click(pos),
++        }
++        assert!(w.0.app.editor.is_none());
++        let active = w.0.app.session.active().unwrap().selection.active.a1();
++        assert_eq!((w.sheet(), active.as_str()), (1, "C4"), "{cancel:?}");
++        w.types("새 글⏎");
++        assert_eq!(w.text("C4"), "새 글");
++        w.run("edit.clearAll", json!({"range": "C4"}));
++        w.run("sheet.activate", json!({"sheet": 0}));
++        assert_eq!((w.text("A1"), w.text("B2"), w.text("C4")), ("품목".into(), "100".into(), String::new()));
++        w.run("sheet.activate", json!({"sheet": 1}));
++    }
++}
++
+ #[test]
+ fn sorting_one_column_asks_and_enter_extends_the_selection() {
+     let list = || json!([["이름", "매출"], ["김", 30], ["이", 10], ["박", 50]]);
+@@ -190,6 +232,10 @@ fn typing_over_a_chart_title_never_writes_a_cell() {
+         assert_eq!(w.text("B2"), "3500", "{title}");
+         assert!(w.0.app.editor.is_none());
+         assert_eq!(chart(&w).title.as_deref(), Some(if spot { title } else { "Chart Title" }));
++        if spot {
++            w.types("ᶻ");
++            assert_eq!(chart(&w).title.as_deref(), Some("Chart Title"), "one Ctrl+Z brings the title back");
++        }
+     }
+ }
+ 
+diff --git a/crates/ui-egui/src/paper_view.rs b/crates/ui-egui/src/paper_view.rs
+index eaf551e77e042e4a540ba050a75e5b9cabef4d51..6e9df5df79ba7e5cdc9dfec7fb5e6ba202836616 100644
+--- a/crates/ui-egui/src/paper_view.rs
++++ b/crates/ui-egui/src/paper_view.rs
+@@ -72,7 +72,7 @@ pub fn ensure_covers(app: &mut SheetApp, wb: &Workbook, si: usize, cell: gridcra
+         Some((_, g)) => (g.row_bands.last().map_or(0, |b| b.1), g.col_bands.last().map_or(0, |b| b.1)),
+         None => (0, 0),
+     };
+-    if let Some(g) = PageGrid::build(wb, si, rows.max(cell.row).saturating_add(64), cols.max(cell.col).saturating_add(8)) {
++    if let Some(g) = PageGrid::build(wb, si, rows.max(cell.row).saturating_add(64), cols.max(cell.col).saturating_add(8), app.session.text_width.clone()) {
+         app.grid.paper = Some((key, Arc::new(g)));
+     }
+ }
+@@ -83,7 +83,7 @@ pub fn grid_for(app: &mut SheetApp, wb: &Workbook, si: usize, sh: &Sheet, view:
+     let cached = app.grid.paper.as_ref().filter(|(k, _)| *k == key).map(|(_, g)| g.clone());
+     let base = match cached {
+         Some(g) => g,
+-        None => Arc::new(PageGrid::build(wb, si, 0, 0)?),
++        None => Arc::new(PageGrid::build(wb, si, 0, 0, app.session.text_width.clone())?),
+     };
+     let z = ((sh.zoom as f32 / 100.0).clamp(0.1, 4.0) * DISPLAY_SCALE * base.scale.clamp(0.1, 4.0)).max(0.001);
+     let (x1, y1) = (scroll.x as f64 + (view.x / z) as f64, scroll.y as f64 + (view.y / z) as f64);
+@@ -92,7 +92,8 @@ pub fn grid_for(app: &mut SheetApp, wb: &Workbook, si: usize, sh: &Sheet, view:
+         base
+     } else {
+         // Grow in steps so scrolling doesn't re-paginate every frame.
+-        Arc::new(PageGrid::build(wb, si, need_r.saturating_add(511) / 512 * 512, need_c.saturating_add(31) / 32 * 32)?)
++        let (rows, cols) = (need_r.saturating_add(511) / 512 * 512, need_c.saturating_add(31) / 32 * 32);
++        Arc::new(PageGrid::build(wb, si, rows, cols, app.session.text_width.clone())?)
+     };
+     app.grid.paper = Some((key, g.clone()));
+     Some(g)
+@@ -749,7 +750,7 @@ pub(crate) fn with_dragged_margin(app: &mut SheetApp, wb: &Workbook, si: usize,
+     *slot = d.inches;
+     let rows = pg.row_bands.last().map_or(0, |b| b.1);
+     let cols = pg.col_bands.last().map_or(0, |b| b.1);
+-    let Some(g) = PageGrid::build(&w, si, rows, cols) else { return pg };
++    let Some(g) = PageGrid::build(&w, si, rows, cols, app.session.text_width.clone()) else { return pg };
+     let g = Arc::new(g);
+     d.preview = Some((d.inches, g.clone()));
+     g
+diff --git a/crates/ui-egui/src/widgets.rs b/crates/ui-egui/src/widgets.rs
+index 4485df8a45ac0737c2252fa612517891a4c8b9e4..110ca4b224e5b33847c5145a82ff65268da5b78f 100644
+--- a/crates/ui-egui/src/widgets.rs
++++ b/crates/ui-egui/src/widgets.rs
+@@ -295,7 +295,8 @@ pub fn small_split_button(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> (R
+ }
+ 
+ /// A one-line text field for a value stored in the workbook, which callers reload every frame. The text being typed is
+-/// kept in egui memory until the field loses focus, then returned to commit (`None` when Escape cancels the edit).
++/// kept in egui memory until the field loses focus, then returned to commit (`None` when Escape cancels the edit, or when it is
++/// what the workbook has: a step in the undo history that changes nothing makes Ctrl+Z look dead).
+ pub fn committed_text(ui: &mut Ui, id: egui::Id, current: &str, width: Option<f32>) -> Option<String> {
+     let width = width.unwrap_or(ui.spacing().text_edit_width);
+     let draft = id.with("draft");
+@@ -303,7 +304,7 @@ pub fn committed_text(ui: &mut Ui, id: egui::Id, current: &str, width: Option<f3
+     let r = ui.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(width));
+     if r.lost_focus() {
+         ui.data_mut(|d| d.remove::<String>(draft));
+-        return (!crate::framework::escape_pressed(ui.ctx())).then_some(text);
++        return (!crate::framework::escape_pressed(ui.ctx()) && text != current).then_some(text);
+     }
+     if r.has_focus() {
+         ui.data_mut(|d| d.insert_temp(draft, text));

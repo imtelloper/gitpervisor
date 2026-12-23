@@ -1,0 +1,1945 @@
+A day of work with Korean presentations: fonts, table cells, formatting before typing, new slides, text boxes.
+
+- Fonts (ribbon/home.rs, dialogs/font.rs, engine format/font.rs): a font picked for text is also its East Asian typeface. A deck made elsewhere names one
+  in `a:ea`, Hangul is drawn in that, and with only `a:latin` replaced nothing changed on the screen or in PowerPoint.
+- Tables (engine tools/{pointer,click,hit}.rs, ui canvas/cell_drag.rs): a press in a cell starts there. A click puts the caret into it and a drag selects its
+  text or, past its border, cells, so a block can be formatted and merged; only the border moves the table. The text of an edited cell is a field that
+  keeps the pointer, so the canvas follows a drag that leaves it. Shift+click selects cells from the caret's.
+- Formatting at the caret (engine text/formatting.rs `TypingFormat`): kept for what is typed there next; the engine put it on the paragraph's end mark, which
+  counts only in an empty paragraph. Hangul words are words (model words.rs): each syllable was one, so nothing was "inside a word".
+- Text Box arms the tool the engine has: the box is where the user clicks or draws. Text typed before that goes into a box in the middle.
+- New slides (engine keys.rs `typing_target`, `next_placeholder`): with nothing selected typing goes into the slide's empty title; Ctrl+Enter goes to the next
+  placeholder; Ctrl+M adds a slide and so does Enter in the slide list, which started the show.
+- Charts: a field in the chart's tab changes the title, emptied it removes it; a new chart's title is in the interface's language.
+- apps/deckcraft-web/src/wheel.rs: a notch of the wheel with Ctrl zooms by a tenth (eframe read it as a pinch: 2.7 times).
+- Links (dialogs/hyperlink.rs): one scheme for every address, `http://` for www.naver.com, and Enter answers the window.
+- Fields of the ribbon: the first click on one after a row was picked from a menu with the mouse was lost (app/document_keyboard.rs), and a Space typed
+  right before a syllable could vanish (apps/deckcraft-web/src/ime_keys.rs: a composition waits for the frame behind the text before it).
+- Tests: ui everyday_tests.rs, engine tests.rs, words.rs, wheel.rs, ime_keys.rs.
+
+---
+diff --git a/apps/deckcraft-web/src/ime_keys.rs b/apps/deckcraft-web/src/ime_keys.rs
+index ba5c7158f28f8872eb88e021f99796b0ffd88643..3d891e92bdfd3f904e4d8bce973d76a25a2c5dbd 100644
+--- a/apps/deckcraft-web/src/ime_keys.rs
++++ b/apps/deckcraft-web/src/ime_keys.rs
+@@ -32,17 +32,22 @@ impl AfterCommit {
+             let new = std::mem::replace(events, std::mem::take(&mut self.waiting));
+             events.extend(new);
+         }
+-        let mut at = 0;
++        let (mut at, mut typed) = (0, false);
+         while let Some(event) = events.get(at) {
+-            if matches!(event, Event::Ime(ImeEvent::Commit(_))) {
+-                self.dropping = DROPPING;
+-            } else if self.dropping > 0 && (!self.waiting.is_empty() || dropped(event)) {
++            // craft-ui's text fields take a frame's composition before its typed text: in one frame with a Space the next
++            // syllable took its place ("월별매출" for "월별 매출").
++            let behind_text = typed && matches!(event, Event::Ime(_));
++            if !self.waiting.is_empty() || behind_text || self.dropping > 0 && dropped(event) {
+                 self.waiting.append(&mut events.split_off(at));
+                 break;
+             }
++            typed |= matches!(event, Event::Text(_));
++            if matches!(event, Event::Ime(ImeEvent::Commit(_))) {
++                self.dropping = DROPPING;
++            }
+             at += 1;
+         }
+-        self.dropping > 0
++        self.dropping > 0 || !self.waiting.is_empty()
+     }
+ }
+ 
+@@ -159,6 +164,14 @@ mod tests {
+         assert_eq!(got, [vec![commit()], vec![], vec![key(Key::Enter), text, key(Key::Backspace)], vec![]]);
+     }
+ 
++    #[test]
++    fn a_syllable_behind_a_space_comes_after_it() {
++        let (space, text) = (key(Key::Space), Event::Text(" ".into()));
++        let preedit = || Event::Ime(ImeEvent::Preedit { text: "매".into(), active_range_chars: None });
++        let got = run(vec![vec![commit(), space.clone(), text.clone()], vec![preedit(), commit()], vec![], vec![], vec![]]);
++        assert_eq!(got, [vec![commit()], vec![], vec![space, text], vec![preedit(), commit()], vec![]]);
++    }
++
+     #[test]
+     fn a_key_in_the_frame_after_the_commit_waits_one_frame() {
+         let got = run(vec![vec![commit()], vec![key(Key::Enter)], vec![], vec![key(Key::Enter)]]);
+@@ -204,7 +217,7 @@ mod tests {
+ 
+     #[test]
+     fn other_input_is_left_alone() {
+-        let frame = vec![key(Key::Enter), Event::Text(" ".into()), commit(), Event::Text(" ".into())];
++        let frame = vec![key(Key::Enter), Event::Text(" ".into()), Event::PointerGone, Event::Text("a".into())];
+         assert_eq!(run(vec![frame.clone()]), [frame]);
+     }
+ }
+diff --git a/apps/deckcraft-web/src/main.rs b/apps/deckcraft-web/src/main.rs
+index 4dd8f3a24da396350d221c36d9827448f7b2ece6..a7bc9f5894b23089df0f8979aed0e7f38f6912f3 100644
+--- a/apps/deckcraft-web/src/main.rs
++++ b/apps/deckcraft-web/src/main.rs
+@@ -25,6 +25,8 @@ mod ime_keys;
+ mod paste_order;
+ #[cfg(target_arch = "wasm32")]
+ mod web;
++#[cfg(any(target_arch = "wasm32", test))]
++mod wheel;
+ 
+ #[cfg(target_arch = "wasm32")]
+ fn main() {
+diff --git a/apps/deckcraft-web/src/web.rs b/apps/deckcraft-web/src/web.rs
+index 9eef1e195a8e74b1714c5242db1781f0ebdec1d6..dae9212aa79e0d28e11869d514a84af2f242daf8 100644
+--- a/apps/deckcraft-web/src/web.rs
++++ b/apps/deckcraft-web/src/web.rs
+@@ -209,6 +209,7 @@ impl eframe::App for WebShell {
+             });
+         }
+         SlideApp::browser_events(ctx, &mut raw.events);
++        crate::wheel::zoom_by_notches(&mut raw.events);
+         drop_passing_focus_loss(&mut raw.events);
+         raw.events.extend(self.composed_keys.take());
+         if self.after_commit.frame(&mut raw.events) {
+diff --git a/apps/deckcraft-web/src/wheel.rs b/apps/deckcraft-web/src/wheel.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..74fc53c3f912ac0f0502b44c9c7b1825ddfa5da2
+--- /dev/null
++++ b/apps/deckcraft-web/src/wheel.rs
+@@ -0,0 +1,61 @@
++//! One notch of the wheel with Ctrl zooms by a tenth, as in PowerPoint.
++//!
++//! eframe reads the wheel's 100 pixels as a pinch or as a touchpad's scroll, which send many small steps: one notch zoomed the
++//! slide by 2.7, or by 1.6 with the Ctrl key reported on its own.
++
++use egui::{Event, MouseWheelUnit};
++
++/// Pixels of one notch. A browser reports fewer on a scaled screen.
++const NOTCH: f32 = 100.0;
++/// From here on it is a notch; the steps of a pinch are smaller.
++const LEAST: f32 = 50.0;
++const STEP: f32 = 1.1;
++/// Pixels to the logarithm of eframe's zoom factor for a pinch.
++const PINCH: f32 = 0.01;
++
++/// Makes whole notches of the frame's zooms by the wheel.
++pub fn zoom_by_notches(events: &mut [Event]) {
++    for event in events {
++        let pixels = match event {
++            Event::Zoom(factor) => factor.ln() / PINCH,
++            Event::MouseWheel { unit, delta, modifiers, .. } if (modifiers.ctrl || modifiers.command) && !modifiers.alt => match unit {
++                MouseWheelUnit::Point => delta.y,
++                // (Firefox: three lines a notch.)
++                MouseWheelUnit::Line => delta.y / 3.0 * NOTCH,
++                MouseWheelUnit::Page => delta.y * NOTCH,
++            },
++            _ => continue,
++        };
++        if pixels.is_finite() && pixels.abs() >= LEAST {
++            *event = Event::Zoom(STEP.powf((pixels.abs() / NOTCH).round().max(1.0) * pixels.signum()));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use egui::{Modifiers, MouseWheelSource, TouchPhase, vec2};
++
++    fn zoom(event: Event) -> Option<f32> {
++        let mut events = [event];
++        zoom_by_notches(&mut events);
++        let [Event::Zoom(factor)] = events else { return None };
++        Some((factor * 100.0).round() / 100.0)
++    }
++
++    fn wheel(pixels: f32, modifiers: Modifiers) -> Event {
++        Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, pixels), modifiers, phase: TouchPhase::Move, source: MouseWheelSource::Unknown }
++    }
++
++    #[test]
++    fn a_notch_zooms_by_a_tenth_and_a_pinch_stays_smooth() {
++        assert_eq!(zoom(Event::Zoom(1.0_f32.exp())), Some(1.1));
++        assert_eq!(zoom(wheel(100.0, Modifiers::CTRL)), Some(1.1));
++        assert_eq!(zoom(wheel(-66.7, Modifiers::CTRL)), Some(0.91));
++        assert_eq!(zoom(wheel(300.0, Modifiers::CTRL)), Some(1.33));
++        assert_eq!(zoom(Event::Zoom(1.04)), Some(1.04));
++        assert_eq!(zoom(wheel(4.0, Modifiers::CTRL)), None);
++        assert_eq!(zoom(wheel(100.0, Modifiers::NONE)), None, "a plain wheel scrolls");
++    }
++}
+diff --git a/crates/engine/src/cmd/format.rs b/crates/engine/src/cmd/format.rs
+index 73a3e94563823c9f609870dfcaa3d4c775b898df..d645394088cb421773c2589b9a37b4ac756fc6a0 100644
+--- a/crates/engine/src/cmd/format.rs
++++ b/crates/engine/src/cmd/format.rs
+@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
+             "Font…",
+             ["Home", "Font"],
+             Some("Cmd+T"),
+-            "{family?, size?: pt, bold?: bool, italic?: bool, underline?: none|sng|dbl|heavy|dotted|dash|wavy, color?, strike?: none|sng|dbl, baseline?: none|super|sub|<fraction>, caps?: none|small|all, spacing?: pt} — with none of these, opens the Font dialog",
++            "{family?, eastAsia?, size?: pt, bold?: bool, italic?: bool, underline?: none|sng|dbl|heavy|dotted|dash|wavy, color?, strike?: none|sng|dbl, baseline?: none|super|sub|<fraction>, caps?: none|small|all, spacing?: pt} — with none of these, opens the Font dialog",
+             has_text_or_shapes,
+             font_dialog
+         ),
+@@ -303,7 +303,11 @@ fn current_run(s: &Session) -> RunProps {
+         Some(t) => {
+             let Some(body) = super::text::body_of(st, t) else { return RunProps::default() };
+             let a = t.ordered().0;
+-            let rp = if t.is_range() { ed::props_at(body, (a.0, a.1 + 1)) } else { ed::props_at(body, a) };
++            let rp = if t.is_range() {
++                ed::props_at(body, (a.0, a.1 + 1))
++            } else {
++                super::text::typing_props(st).unwrap_or_else(|| ed::props_at(body, a))
++            };
+             let para = body.paragraphs.get(a.0).cloned().unwrap_or_default();
+             (st.shape(t.shape).cloned().unwrap_or_default(), para, rp)
+         }
+diff --git a/crates/engine/src/cmd/format/font.rs b/crates/engine/src/cmd/format/font.rs
+index 13dcd5cd094cff4de3304018201fcca11f9a08f0..e6a5f26be5271abb2ac8ef4b5c2ea9f1b003a0f9 100644
+--- a/crates/engine/src/cmd/format/font.rs
++++ b/crates/engine/src/cmd/format/font.rs
+@@ -297,6 +297,7 @@ pub(super) fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
+ /// Character formatting applied together, so the Font dialog is one undo step.
+ struct FontEdits {
+     family: Option<String>,
++    east_asia: Option<String>,
+     size: Option<f64>,
+     bold: Option<bool>,
+     italic: Option<bool>,
+@@ -311,6 +312,7 @@ struct FontEdits {
+ impl FontEdits {
+     fn is_empty(&self) -> bool {
+         self.family.is_none()
++            && self.east_asia.is_none()
+             && self.size.is_none()
+             && self.bold.is_none()
+             && self.italic.is_none()
+@@ -323,6 +325,9 @@ impl FontEdits {
+     }
+ 
+     fn write(&self, r: &mut RunProps) {
++        if let Some(f) = &self.east_asia {
++            r.font_ea = Some(f.clone());
++        }
+         if let Some(f) = &self.family {
+             r.font = Some(f.clone());
+         }
+@@ -436,7 +441,8 @@ fn font_edits(p: &Value) -> Result<FontEdits> {
+             Some(n.clamp(-100.0, 400.0))
+         }
+     };
+-    Ok(FontEdits { family, size, bold: font_bool(p, "bold")?, italic: font_bool(p, "italic")?, underline, color, strike, baseline, caps, spacing })
++    let east_asia = typeface_param(p, "eastAsia")?;
++    Ok(FontEdits { family, east_asia, size, bold: font_bool(p, "bold")?, italic: font_bool(p, "italic")?, underline, color, strike, baseline, caps, spacing })
+ }
+ 
+ /// A colour as a `format.fontDialog` / `format.color` parameter, including transforms.
+diff --git a/crates/engine/src/cmd/text.rs b/crates/engine/src/cmd/text.rs
+index c6ebba9b1e466ae07a5e6bde4e001bfc8dd81a8b..4660d98b96e6bef2fe9e006ed740760840ff6959 100644
+--- a/crates/engine/src/cmd/text.rs
++++ b/crates/engine/src/cmd/text.rs
+@@ -29,7 +29,7 @@ use caret::{delete, delete_surrounding, get, insert, move_caret, select, select_
+ pub(crate) use editing::{insert_field, insert_text, paste_body};
+ pub use formatting::format_range;
+ use formatting::{fonts_used, replace_font};
+-pub(crate) use formatting::{format_body, format_para, format_run, format_run_levels, link_text};
++pub(crate) use formatting::{TypingFormat, format_body, format_para, format_run, format_run_levels, link_text, typing_props};
+ pub use ime::{cell_range_underlines, range_underlines};
+ use ime::{commit, compose};
+ pub(crate) use layout::ctx_for;
+diff --git a/crates/engine/src/cmd/text/editing.rs b/crates/engine/src/cmd/text/editing.rs
+index af7db63ee0312a43633dcff62a7ce047c02d759e..266b0a73607f38918cf2111c64dd641dcf268743 100644
+--- a/crates/engine/src/cmd/text/editing.rs
++++ b/crates/engine/src/cmd/text/editing.rs
+@@ -2,7 +2,7 @@ use super::autocorrect::autocorrect;
+ use super::layout::{ctx_for, pos_param};
+ use super::{
+     Align, Pos, Result, Run, RunKind, RunProps, Session, ShapeId, ShapeKind, TextBody, TextSel, Value, bad, body_of, bool_or, ed, edit_text,
+-    id_param, json, ok, resolve, shape_of,
++    id_param, json, ok, resolve, shape_of, typing_props,
+ };
+ 
+ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
+@@ -48,6 +48,7 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
+ }
+ 
+ pub(super) fn exit(s: &mut Session, _p: &Value) -> Result<Value> {
++    s.tool.left_cell = s.doc()?.selection.text.as_ref().and_then(|t| Some((t.shape, t.cell?)));
+     s.select(|_, sel| {
+         if let Some(t) = sel.text.take()
+             && !t.notes
+@@ -93,6 +94,7 @@ pub(crate) fn insert_text(s: &mut Session, text: &str, props: Option<RunProps>)
+ /// Shares insertion styling and paragraph direction rules across typing, pasting and deletion.
+ pub(super) fn replace_selection(s: &mut Session, text: &str, props: Option<RunProps>) -> Result<Pos> {
+     let inherited = inherited_aligns_for_edit(s);
++    let props = props.or(typing_props(s.doc()?));
+     edit_text(s, |body, t| {
+         let (a, b) = t.ordered();
+         let at = ed::delete(body, a, b);
+diff --git a/crates/engine/src/cmd/text/formatting.rs b/crates/engine/src/cmd/text/formatting.rs
+index d7254beae205205aab29a4a66cde64357c5f51a4..8371f55fde012a71167653810e25ef0b06ead575 100644
+--- a/crates/engine/src/cmd/text/formatting.rs
++++ b/crates/engine/src/cmd/text/formatting.rs
+@@ -1,9 +1,25 @@
++use super::editing::unlinked_at_link_end;
+ use super::layout::fit_text_box;
+ use super::{
+     DocState, Hyperlink, Pos, Result, RunProps, SELECT_TEXT_OR_SHAPE, Session, ShapeId, ShapeKind, TextBody, TextSel, Value, bad, body_of, ed,
+     edit_shapes, edit_text, json, ok, str_param,
+ };
+ 
++/// Formatting picked at the caret `at` with nothing selected. The text there keeps its own; what is typed next gets `props`.
++#[derive(Clone, Debug)]
++pub(crate) struct TypingFormat {
++    at: TextSel,
++    props: RunProps,
++}
++
++/// The run props picked for the text typed at the caret next, while the caret is still where they were picked.
++pub(crate) fn typing_props(st: &DocState) -> Option<RunProps> {
++    let (format, t) = (st.typing.as_ref()?, st.selection.text.as_ref()?);
++    let at = &format.at;
++    let same = (at.shape, at.cell, at.notes, at.caret) == (t.shape, t.cell, t.notes, t.caret) && !t.is_range();
++    same.then(|| format.props.clone())
++}
++
+ /// Apply run formatting to the text selection (or, when not editing, to all text of the
+ /// selected shapes). A caret without a range formats the word it's in (PowerPoint behaviour),
+ /// or sets the formatting for what is typed next at a word boundary.
+@@ -22,6 +38,17 @@ pub(crate) fn format_run_levels(
+     let st = s.doc()?;
+     if let Some(t) = st.selection.text.clone() {
+         let (a, b) = format_range(st, &t);
++        // A caret beside text: no run is there to hold the formatting (an empty paragraph keeps it on its end mark).
++        if a == b
++            && let Some(body) = body_of(st, &t).filter(|body| body.paragraphs.get(a.0).is_some_and(|p| p.char_len() > 0))
++        {
++            let mut props = typing_props(st).or_else(|| unlinked_at_link_end(body, a)).unwrap_or_else(|| ed::props_at(body, a));
++            f(&mut props);
++            let st = s.doc_mut()?;
++            st.typing = Some(TypingFormat { at: t, props });
++            st.revision += 1;
++            return ok();
++        }
+         // Only the levels of the paragraphs the selected range touches.
+         let levels = if a == b { Vec::new() } else { master_levels(st, &t, t.ordered()) };
+         edit_text(s, |body, _| {
+diff --git a/crates/engine/src/cmd/text/ime.rs b/crates/engine/src/cmd/text/ime.rs
+index 16622b490e854893f8824aa132c4dbad9b44da82..e46a69a6fe1ecc22b528550bdfea96e3402b686f 100644
+--- a/crates/engine/src/cmd/text/ime.rs
++++ b/crates/engine/src/cmd/text/ime.rs
+@@ -1,6 +1,6 @@
+ use super::editing::unlinked_at_link_end;
+ use super::layout::{ctx_for, layout_for};
+-use super::{DocState, Paragraph, Result, Session, TextBody, TextSel, Value, bad, body_of, ed, edit_text, json, str_param, xfrm_of};
++use super::{DocState, Paragraph, Result, Session, TextBody, TextSel, Value, bad, body_of, ed, edit_text, json, str_param, typing_props, xfrm_of};
+ 
+ /// How a soft line break reads in the IME view: a newline, like a paragraph break.
+ ///
+@@ -188,10 +188,11 @@ pub(super) fn compose(s: &mut Session, p: &Value) -> Result<Value> {
+             s.begin_text_edit_session()?;
+             let st = s.doc()?;
+             let (before, before_selection) = (st.doc.clone(), st.selection.clone());
++            let typing = typing_props(st);
+             let (start, props) = edit_text(s, |body, t| {
+                 let (a, b) = t.ordered();
+                 let at = ed::delete(body, a, b);
+-                let props = if a != b { Some(ed::props_at(body, at)) } else { unlinked_at_link_end(body, at) };
++                let props = if a != b { Some(ed::props_at(body, at)) } else { typing.or_else(|| unlinked_at_link_end(body, at)) };
+                 let c = ed::insert(body, at, &text, props.clone());
+                 t.anchor = c;
+                 t.caret = c;
+diff --git a/crates/engine/src/keys.rs b/crates/engine/src/keys.rs
+index ad1c4578a5525dabac02c8a9ebfaba132a7961cb..2a6100e5620b30bd497135e9eb4b58ccbe94ec45 100644
+--- a/crates/engine/src/keys.rs
++++ b/crates/engine/src/keys.rs
+@@ -3,6 +3,8 @@
+ 
+ use serde_json::{Value, json};
+ 
++use deckcraft_model::PhType;
++
+ use crate::tools::Mods;
+ use crate::{Result, Session};
+ 
+@@ -44,6 +46,19 @@ pub fn key_token(key: &str) -> String {
+     .to_string()
+ }
+ 
++/// Where typed text goes while no text is being edited ([`Session::typing_target`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum TypingTarget {
++    /// The selected shape: its text is replaced.
++    Shape(deckcraft_model::ShapeId),
++    /// The first of the selected cells of a table: its text is replaced.
++    Cell(deckcraft_model::ShapeId, (usize, usize)),
++    /// The slide's title, which is empty.
++    Title(deckcraft_model::ShapeId),
++    /// A new text box: Text Box was picked and nothing drawn yet.
++    NewTextBox,
++}
++
+ impl Session {
+     /// Handle one key press. `key` is a name (`Enter`, `Escape`, `Backspace`, `Delete`, `Tab`,
+     /// `ArrowLeft`…, `Home`, `End`, `PageUp`, `PageDown`, `F5`) or a character (`b`, `]`).
+@@ -66,6 +81,17 @@ impl Session {
+             self.tool.edit_segment = None;
+             return Ok(json!({"handled": true, "command": "shape.editPoints"}));
+         }
++        // Text Box was picked and nothing drawn yet.
++        if !editing && self.tool.kind == crate::tools::ToolKind::TextBox && !mods.cmd {
++            match k {
++                "escape" | "esc" => self.set_tool(crate::tools::ToolKind::Select),
++                "enter" | "return" => {
++                    self.start_typing("\n")?;
++                }
++                _ => return Ok(json!({"handled": false})),
++            }
++            return Ok(json!({"handled": true}));
++        }
+         if editing && let Some((id, params)) = self.text_key(k, mods) {
+             let r = self.execute(id, &params)?;
+             return Ok(json!({"handled": true, "command": id, "result": r}));
+@@ -101,6 +127,21 @@ impl Session {
+                 return Ok(json!({"handled": true}));
+             }
+         }
++        // An arrow or Enter leaves a range of cells for the first of them; the table stays where it is.
++        if !editing
++            && !mods.cmd
++            && !mods.alt
++            && !mods.shift
++            && matches!(k, "left" | "right" | "up" | "down" | "enter" | "return" | "f2")
++            && let Some(TypingTarget::Cell(id, (row, col))) = self.typing_target()
++        {
++            let mut p = json!({"id": id, "cell": [row, col]});
++            if matches!(k, "left" | "up") {
++                p["at"] = json!([0, 0]);
++            }
++            self.execute("text.edit", &p)?;
++            return Ok(json!({"handled": true}));
++        }
+         if !editing && has_shapes && !mods.cmd {
+             let step = if mods.alt { 1.0 } else { 6.0 };
+             let d = match k {
+@@ -226,15 +267,8 @@ impl Session {
+ 
+     /// Type text: into the text being edited, or (a shape selected) start editing it.
+     pub fn type_text(&mut self, text: &str) -> Result<Value> {
+-        let st = self.doc()?;
+-        if st.selection.text.is_none() {
+-            let Some(id) = st.selection.shapes.first().copied() else { return Ok(json!({"handled": false})) };
+-            if st.selection.shapes.len() != 1 {
+-                return Ok(json!({"handled": false}));
+-            }
+-            // Typing on a selected shape replaces its text (PowerPoint behaviour).
+-            self.execute("text.edit", &json!({"id": id}))?;
+-            self.execute("text.selectAll", &json!({}))?;
++        if !self.start_typing(text)? {
++            return Ok(json!({"handled": false}));
+         }
+         self.execute("text.insert", &json!({"text": text}))
+     }
+@@ -271,23 +305,83 @@ impl Session {
+         self.execute("text.deleteSurrounding", &json!({"before": before, "after": after, "bytes": bytes}))
+     }
+ 
+-    /// Ready to take typed `text`: editing text already, or one selected shape whose text editing
++    /// Ready to take typed `text`: editing text already, or [`Session::typing_target`], whose text editing
+     /// starts with everything selected. False when there is nowhere to type (or nothing to type
+     /// and nothing being edited).
+     fn start_typing(&mut self, text: &str) -> Result<bool> {
+-        let st = self.doc()?;
+-        if st.selection.text.is_some() {
++        if self.doc()?.selection.text.is_some() {
+             return Ok(true);
+         }
+-        let Some(id) = st.selection.shapes.first().copied() else { return Ok(false) };
+-        if st.selection.shapes.len() != 1 || text.is_empty() {
++        if text.is_empty() {
+             return Ok(false);
+         }
+-        self.execute("text.edit", &json!({"id": id}))?;
++        match self.typing_target() {
++            None => return Ok(false),
++            // Space alone writes no title.
++            Some(TypingTarget::Title(_)) if text.trim().is_empty() => return Ok(false),
++            Some(TypingTarget::Shape(id) | TypingTarget::Title(id)) => self.execute("text.edit", &json!({"id": id}))?,
++            Some(TypingTarget::Cell(id, (row, col))) => self.execute("text.edit", &json!({"id": id, "cell": [row, col]}))?,
++            Some(TypingTarget::NewTextBox) => {
++                self.set_tool(crate::tools::ToolKind::Select);
++                self.execute("insert.textBox", &json!({}))?
++            }
++        };
+         self.execute("text.selectAll", &json!({}))?;
+         Ok(true)
+     }
+ 
++    /// Ctrl+Enter in a placeholder's text: the caret goes to the slide's next text placeholder, and from the last one to
++    /// a new slide, as in PowerPoint. Any other text just stops being edited.
++    pub fn next_placeholder(&mut self) -> Result<()> {
++        let st = self.doc()?;
++        let edited = st.selection.text.as_ref().filter(|t| !t.notes).map(|t| t.shape);
++        let takes_text = |sh: &&deckcraft_model::Shape| {
++            let kind = sh.ph.as_ref().map(|ph| ph.kind);
++            !sh.hidden
++                && !sh.locked
++                && matches!(sh.kind, deckcraft_model::ShapeKind::Shape)
++                && matches!(kind, Some(PhType::Title | PhType::CtrTitle | PhType::SubTitle | PhType::Body | PhType::Obj))
++        };
++        let mut placeholders: Vec<_> = st.shapes().iter().filter(takes_text).map(|sh| (sh.ph.as_ref().is_none_or(|ph| !ph.kind.is_title()), sh.id)).collect();
++        // The title comes first wherever it lies.
++        placeholders.sort_by_key(|(not_title, _)| *not_title);
++        let on_slide = st.selection.target == crate::Target::Slides;
++        self.execute("text.exit", &json!({}))?;
++        let Some(at) = placeholders.iter().position(|(_, id)| Some(*id) == edited).filter(|_| on_slide) else { return Ok(()) };
++        match placeholders.get(at + 1) {
++            Some((_, id)) => self.execute("text.edit", &json!({"id": id}))?,
++            None => self.execute("slide.new", &json!({}))?,
++        };
++        Ok(())
++    }
++
++    /// Where typed text goes while no text is being edited, as in PowerPoint: into the box Text Box is about to draw, the
++    /// one selected shape (its text is replaced) or the first of the selected cells, and with nothing selected into the
++    /// slide's title while that is empty, so a new slide can be typed on at once. A locked shape takes none.
++    pub fn typing_target(&self) -> Option<TypingTarget> {
++        let st = self.active()?;
++        if self.tool.kind == crate::tools::ToolKind::TextBox {
++            return Some(TypingTarget::NewTextBox);
++        }
++        match st.selection.shapes[..] {
++            [] if st.selection.target == crate::Target::Slides => {
++                let sh = st.shapes().iter().find(|sh| sh.ph.as_ref().is_some_and(|ph| ph.kind.is_title()))?;
++                let empty = sh.text.as_ref().is_none_or(deckcraft_model::text::TextBody::is_empty);
++                (empty && !sh.hidden && !sh.locked).then_some(TypingTarget::Title(sh.id))
++            }
++            [id] => {
++                let sh = st.shape(id).filter(|sh| !sh.locked)?;
++                match (&sh.kind, st.selection.cells.filter(|cells| cells.0 == id)) {
++                    (deckcraft_model::ShapeKind::Table(table), Some(_)) => {
++                        crate::cmd::table::selected_range(st.selection.cells, id, table).map(|(first, _)| TypingTarget::Cell(id, first))
++                    }
++                    _ => Some(TypingTarget::Shape(id)),
++                }
++            }
++            _ => None,
++        }
++    }
++
+     /// Whether Tab has something to do here: text is being edited (it indents, types a tab or goes to the next table
+     /// cell), or the slide has an object after the selected one. Past the last object it has nothing left to select.
+     pub fn tab_has_work(&self) -> bool {
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index dfb6e78da9fba0e0760db46141206aff3d40cf91..bb17eb872d6e8a96b3dd6e1e65b32ae50fc9bd72 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -246,6 +246,8 @@ pub struct DocState {
+     /// The presentation and selection between a typed character and the AutoCorrect it set off,
+     /// so the command's undo step splits in two and Undo takes back only the correction (#2184).
+     pub autocorrected: Option<(Arc<Presentation>, Selection)>,
++    /// Formatting picked at a caret with nothing selected, for what is typed there next.
++    pub(crate) typing: Option<cmd::text::TypingFormat>,
+     /// The slide whose editor's consecutive notes changes share one undo step.
+     pub notes_run: Option<SlideId>,
+     notes_before: Option<Arc<Presentation>>,
+@@ -278,6 +280,7 @@ impl DocState {
+             opened_format: None,
+             missing_fonts: Vec::new(),
+             composition: None,
++            typing: None,
+             compare: None,
+             last_duplicate: None,
+             auto_list: None,
+@@ -917,6 +920,10 @@ impl Session {
+         let slide_before = st.selection.slide;
+         f(&doc, &mut st.selection);
+         clamp_selection(st);
++        // The caret left the place the formatting was picked at.
++        if cmd::text::typing_props(st).is_none() {
++            st.typing = None;
++        }
+         if st.selection.slide != slide_before {
+             st.notes_run = None;
+             st.notes_before = None;
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index ee67ce5e7b7eaa4ea0fce1e6bbb4adf117bc63e4..dcc4452fbc1d54faa073c2baa8c182b6b3cf662e 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -2429,7 +2429,7 @@ fn double_click_in_a_cell_selects_the_word_clicked() {
+     // As the UI sends it: press, release, press, double-click (on release), then the release.
+     s.pointer(tev(PointerKind::Down, p.x, p.y)).unwrap();
+     s.pointer(tev(PointerKind::Up, p.x, p.y)).unwrap();
+-    assert!(text_sel(&s).is_none(), "a click on an unselected table selects it");
++    assert_eq!(text_sel(&s).and_then(|t| t.cell), Some((0, 0)), "a click on an unselected table puts the caret into the cell");
+     s.pointer(tev(PointerKind::Down, p.x, p.y)).unwrap();
+     s.pointer(tev(PointerKind::DoubleClick, p.x, p.y)).unwrap();
+     s.pointer(tev(PointerKind::Up, p.x, p.y)).unwrap();
+@@ -2460,13 +2460,17 @@ fn clicks_while_editing_a_cell_move_the_caret_between_cells() {
+     s.pointer(tev(PointerKind::Up, 600.0, p11.y)).unwrap();
+     let t = text_sel(&s).unwrap();
+     assert_eq!((t.cell, t.ordered()), (Some((0, 1)), ((0, 6), (0, 11))));
+-    // Shift+click in another cell starts a new caret there instead of extending across cells.
++    // Shift+click in another cell selects the cells between.
+     let shift = Mods { shift: true, ..Default::default() };
+     s.pointer(PointerEvent { mods: shift, ..tev(PointerKind::Down, 150.0, 165.0) }).unwrap();
+     s.pointer(tev(PointerKind::Up, 150.0, 165.0)).unwrap();
+-    let t = text_sel(&s).unwrap();
+-    assert_eq!((t.cell, t.is_range()), (Some((1, 0)), false));
++    assert_eq!((text_sel(&s), s.doc().unwrap().selection.cells), (None, Some((id, (0, 1), (1, 0)))));
++    s.pointer(PointerEvent { mods: shift, ..tev(PointerKind::Down, 350.0, 165.0) }).unwrap();
++    s.pointer(tev(PointerKind::Up, 350.0, 165.0)).unwrap();
++    assert_eq!(s.doc().unwrap().selection.cells, Some((id, (0, 1), (1, 1))), "Shift+click again moves the end");
+     // Typing goes into the clicked cell.
++    s.pointer(tev(PointerKind::Down, 150.0, 165.0)).unwrap();
++    s.pointer(tev(PointerKind::Up, 150.0, 165.0)).unwrap();
+     s.execute("text.insert", &json!({"text": "X"})).unwrap();
+     assert_eq!(table_of(&s, id).cell(1, 0).unwrap().text.text(), "cX");
+     // A click outside the table stops editing.
+@@ -2614,20 +2618,163 @@ fn a_click_in_a_selected_table_enters_the_clicked_cell() {
+     let id = table_at(&mut s, &[200.0, 200.0], json!([["a", "b"], ["c", "Hello world"]]));
+     s.pointer(tev(PointerKind::Down, 350.0, 160.0)).unwrap();
+     s.pointer(tev(PointerKind::Up, 350.0, 160.0)).unwrap();
+-    assert_eq!((s.doc().unwrap().selection.shapes.clone(), text_sel(&s)), (vec![id], None), "the first click selects the table");
++    assert_eq!(text_sel(&s).and_then(|t| t.cell), Some((1, 1)), "the first click puts the caret into the cell");
++    s.execute("text.exit", &json!({})).unwrap();
+     let st = s.doc().unwrap();
+     let p = text_point(st, &TextSel { shape: id, cell: Some((1, 1)), ..Default::default() }, 0, 6);
+     s.pointer(tev(PointerKind::Down, p.x, p.y)).unwrap();
+     s.pointer(tev(PointerKind::Up, p.x, p.y)).unwrap();
+     let t = text_sel(&s).unwrap();
+     assert_eq!((t.cell, t.caret), (Some((1, 1)), (0, 6)), "caret at the click");
+-    // Dragging a selected table still moves it.
++}
++
++/// Dragging over a table selects cells whether or not the table or a cell had the selection before; only the border moves it.
++#[test]
++fn only_its_border_moves_a_table() {
++    let mut s = session();
++    let id = table_at(&mut s, &[100.0, 100.0, 100.0], json!([["a", "b", "c"], ["d", "e", "f"], ["g", "h", "i"]]));
++    let at = |s: &Session| s.doc().unwrap().shape(id).unwrap().xfrm.map(|x| (x.x, x.y)).unwrap();
++    let drag = |s: &mut Session, from: (f64, f64), to: (f64, f64)| {
++        s.pointer(tev(PointerKind::Down, from.0, from.1)).unwrap();
++        s.pointer(tev(PointerKind::Drag, to.0, to.1)).unwrap();
++        s.pointer(tev(PointerKind::Up, to.0, to.1)).unwrap();
++    };
++    for before in ["edit.deselect", "text.exit"] {
++        s.execute(before, &json!({})).unwrap();
++        drag(&mut s, (150.0, 120.0), (250.0, 160.0));
++        assert_eq!((s.doc().unwrap().selection.cells, at(&s)), (Some((id, (0, 0), (1, 1))), (100.0, 100.0)));
++    }
++    // An arrow leaves the range for its first cell, and typing replaces that cell's text.
++    s.key("Down", Mods::default()).unwrap();
++    assert_eq!((text_sel(&s).and_then(|t| t.cell), at(&s)), (Some((0, 0)), (100.0, 100.0)));
++    drag(&mut s, (250.0, 160.0), (350.0, 200.0));
++    s.compose_text("값", None).unwrap();
++    s.commit_text("값").unwrap();
++    let t = table_of(&s, id);
++    assert_eq!([(0, 0), (1, 1), (2, 2)].map(|(r, c)| t.cell(r, c).unwrap().text.text()), ["a", "값", "i"]);
++    // With the caret in a cell or without: the top and left edges move the table.
++    let x = at(&s);
++    drag(&mut s, (170.0, 99.0), (190.0, 109.0));
++    assert_eq!((at(&s).0, at(&s) != x), (x.0 + 20.0, true));
++    s.execute("edit.deselect", &json!({})).unwrap();
++    drag(&mut s, (121.0, 130.0), (101.0, 130.0));
++    assert!((at(&s).0 - x.0).abs() < 8.0, "back again, by the guides: {:?}", at(&s));
++}
++
++/// A drag that began in a cell's own text editor goes on over the table (`canvas::cell_drag` in the app); merging takes
++/// the cells it selected.
++#[test]
++fn a_drag_out_of_an_edited_cell_selects_cells_to_merge() {
++    let mut s = session();
++    let id = table_at(&mut s, &[100.0, 100.0, 100.0], json!([["제목", "", ""], ["d", "e", "f"]]));
++    assert!(!s.begin_cell_drag(), "no cell is being edited");
++    s.execute("text.edit", &json!({"id": id, "cell": [0, 0]})).unwrap();
++    assert!(s.begin_cell_drag());
++    s.pointer(tev(PointerKind::Drag, 350.0, 120.0)).unwrap();
++    s.pointer(tev(PointerKind::Up, 350.0, 120.0)).unwrap();
++    s.execute("table.merge", &json!({})).unwrap();
++    let t = table_of(&s, id);
++    assert_eq!((t.cell(0, 0).unwrap().grid_span, t.cell(0, 0).unwrap().text.text()), (3, "제목".to_owned()));
++}
++
++/// Formatting picked at a caret beside text is for what is typed next, with keys and with an input method.
++#[test]
++fn formatting_at_the_caret_applies_to_what_is_typed_next() {
++    let runs = |s: &Session, id: ShapeId| -> Vec<(String, bool)> {
++        let text = s.doc().unwrap().shape(id).unwrap().text.clone().unwrap();
++        text.paragraphs.iter().flat_map(|p| &p.runs).map(|r| (r.content().to_string(), r.props.bold == Some(true))).collect()
++    };
++    let mut s = session();
++    s.execute("insert.textBox", &json!({"rect": [100, 100, 300, 30]})).unwrap();
++    let id = text_sel(&s).unwrap().shape;
++    let run = |text: &str, bold: bool| (text.to_owned(), bold);
++    s.type_text("보통 ").unwrap();
++    s.execute("format.bold", &json!({})).unwrap();
++    assert_eq!(s.execute("format.state", &json!({})).unwrap()["bold"], true, "the button shows it");
++    s.compose_text("ㄱ", None).unwrap();
++    s.compose_text("굵", None).unwrap();
++    s.commit_text("굵").unwrap();
++    s.compose_text("게", None).unwrap();
++    s.commit_text("게").unwrap();
++    s.execute("format.bold", &json!({})).unwrap();
++    s.type_text(" 끝").unwrap();
++    assert_eq!(runs(&s, id), [run("보통 ", false), run("굵게", true), run(" 끝", false)]);
++    // A caret that went away and came back types as the text there.
++    s.execute("format.bold", &json!({})).unwrap();
++    s.key("Left", Mods::default()).unwrap();
++    s.key("Right", Mods::default()).unwrap();
++    s.type_text("!").unwrap();
++    assert_eq!(runs(&s, id).last(), Some(&run(" 끝!", false)));
++    // The next line goes on with the formatting of the caret.
++    s.execute("format.bold", &json!({})).unwrap();
++    s.key("Enter", Mods::default()).unwrap();
++    s.type_text("담당:").unwrap();
++    s.execute("format.bold", &json!({})).unwrap();
++    s.type_text(" 김민수").unwrap();
++    assert_eq!(runs(&s, id)[3..], [run("담당:", true), run(" 김민수", false)]);
++    // Inside a word it is the word's, Hangul too.
++    s.key("Left", Mods::default()).unwrap();
++    s.execute("format.bold", &json!({})).unwrap();
++    assert_eq!(runs(&s, id)[3..], [run("담당:", true), run(" ", false), run("김민수", true)]);
++}
++
++/// A new slide can be typed on at once, and Ctrl+Enter walks its placeholders and goes on to the next slide.
++#[test]
++fn a_new_slide_is_typed_on_at_once() {
++    let mut s = session();
++    s.execute("slide.new", &json!({"layout": "titleAndContent"})).unwrap();
++    let texts = |s: &Session| -> Vec<String> {
++        let slide = s.doc().unwrap().current_slide().unwrap();
++        slide.shapes.iter().map(|sh| sh.text.as_ref().map(|t| t.text()).unwrap_or_default()).collect()
++    };
++    assert_eq!(s.type_text(" ").unwrap()["handled"], false, "Space alone writes no title");
++    s.compose_text("주", None).unwrap();
++    s.commit_text("주요 현황").unwrap();
++    s.next_placeholder().unwrap();
++    s.type_text("매출").unwrap();
++    assert_eq!(texts(&s)[..2], ["주요 현황", "매출"]);
++    let slide = s.doc().unwrap().selection.slide;
++    s.next_placeholder().unwrap();
++    assert_eq!(s.doc().unwrap().selection.slide, slide + 1);
++    s.type_text("다음").unwrap();
++    assert_eq!(texts(&s)[0], "다음");
++    // A slide that has its title takes nothing without a selection.
+     s.execute("text.exit", &json!({})).unwrap();
+-    s.pointer(tev(PointerKind::Down, 150.0, 120.0)).unwrap();
+-    s.pointer(tev(PointerKind::Drag, 170.0, 130.0)).unwrap();
+-    s.pointer(tev(PointerKind::Up, 170.0, 130.0)).unwrap();
+-    assert!(text_sel(&s).is_none());
+-    assert_ne!(s.doc().unwrap().shape(id).unwrap().xfrm.unwrap().x, 100.0);
++    s.execute("edit.deselect", &json!({})).unwrap();
++    assert_eq!(s.type_text("x").unwrap()["handled"], false);
++}
++
++/// Text Box waits for the click or the drag that places it; text typed at once goes into a box in the middle.
++#[test]
++fn a_text_box_is_where_it_is_drawn() {
++    let mut s = session();
++    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
++    let count = |s: &Session| s.doc().unwrap().shapes().len();
++    let shape = |s: &Session| s.doc().unwrap().shapes().last().cloned().unwrap();
++    s.set_tool(ToolKind::TextBox);
++    s.pointer(tev(PointerKind::Down, 200.0, 300.0)).unwrap();
++    s.pointer(tev(PointerKind::Drag, 420.0, 340.0)).unwrap();
++    s.pointer(tev(PointerKind::Up, 420.0, 340.0)).unwrap();
++    s.type_text("끌어서 만든 상자").unwrap();
++    let x = shape(&s).xfrm.unwrap();
++    assert_eq!((count(&s), x.x, x.y, x.w, s.tool.kind.clone()), (1, 200.0, 300.0, 220.0, ToolKind::Select));
++    s.execute("text.exit", &json!({})).unwrap();
++    s.execute("edit.deselect", &json!({})).unwrap();
++    s.set_tool(ToolKind::TextBox);
++    s.pointer(tev(PointerKind::Down, 100.0, 100.0)).unwrap();
++    s.pointer(tev(PointerKind::Up, 100.0, 100.0)).unwrap();
++    s.type_text("누른 자리").unwrap();
++    let x = shape(&s).xfrm.unwrap();
++    assert_eq!((count(&s), x.x, x.y), (2, 100.0, 100.0));
++    s.execute("text.exit", &json!({})).unwrap();
++    s.execute("edit.deselect", &json!({})).unwrap();
++    s.set_tool(ToolKind::TextBox);
++    s.key("Escape", Mods::default()).unwrap();
++    assert_eq!((count(&s), s.tool.kind.clone()), (2, ToolKind::Select), "Escape puts the tool away");
++    s.set_tool(ToolKind::TextBox);
++    s.compose_text("바", None).unwrap();
++    s.commit_text("바로").unwrap();
++    assert_eq!((count(&s), shape(&s).text.unwrap().text(), s.tool.kind.clone()), (3, "바로".to_owned(), ToolKind::Select));
+ }
+ 
+ #[test]
+@@ -3255,6 +3402,8 @@ fn ime_on_a_selected_shape_replaces_its_text() {
+         sel.shapes.clear();
+     })
+     .unwrap();
++    // (A slide with a title would take it there.)
++    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+     assert_eq!(s.compose_text("x", None).unwrap()["handled"], false);
+     assert_eq!(s.commit_text("x").unwrap()["handled"], false);
+ }
+diff --git a/crates/engine/src/tests_keys.rs b/crates/engine/src/tests_keys.rs
+index b8cf7379639983010de606001c7d351e8676445c..05d11a89df580a6dd6dfb2fc233c76b6ee535f60 100644
+--- a/crates/engine/src/tests_keys.rs
++++ b/crates/engine/src/tests_keys.rs
+@@ -78,7 +78,7 @@ fn ctrl_arrows_stop_where_powerpoint_does() {
+ #[test]
+ fn ctrl_arrows_over_cjk_rtl_emoji_and_marks() {
+     let (mut s, _) = editing("日本語のテキスト abc 한국어", (0, 0));
+-    assert_eq!(walk(&mut s, "Right", CTRL), vec![0, 1, 2, 3, 4, 5, 6, 7, 9, 13, 14, 15, 16]);
++    assert_eq!(walk(&mut s, "Right", CTRL), vec![0, 1, 2, 3, 4, 5, 6, 7, 9, 13, 16]);
+     // Arabic and Hebrew words inside a left-to-right paragraph: in logical order.
+     let (mut s, _) = editing("Hello مرحبا بالعالم world שלום end", (0, 0));
+     assert_eq!(walk(&mut s, "Right", CTRL), vec![0, 6, 12, 20, 26, 31, 34]);
+diff --git a/crates/engine/src/tools.rs b/crates/engine/src/tools.rs
+index 4473aeaf7c8b0d7d40cd1a9f782fd9c028ce0f5d..06ae20ea12463c10bf267e7817619b37ca86d711 100644
+--- a/crates/engine/src/tools.rs
++++ b/crates/engine/src/tools.rs
+@@ -258,6 +258,9 @@ pub struct ToolState {
+     pub kind: ToolKind,
+     /// Keep the tool after one use (double-click on a shape in the gallery: lock drawing mode).
+     pub sticky: bool,
++    /// The cell whose text was edited last, and its table: Shift+click in another cell ends the editor and then selects
++    /// the cells from here.
++    pub(crate) left_cell: Option<(ShapeId, (usize, usize))>,
+     drag: Option<Drag>,
+     pub marquee: Option<Rect>,
+     pub preview: Option<Xfrm>,
+diff --git a/crates/engine/src/tools/click.rs b/crates/engine/src/tools/click.rs
+index 10bc03d983bc482f97ff8673523a9f034aeda811..c89f719b39143436e641327ab404949c9fcd8577 100644
+--- a/crates/engine/src/tools/click.rs
++++ b/crates/engine/src/tools/click.rs
+@@ -1,4 +1,4 @@
+-use super::hit::{EditZone, edit_zone, edited_box, shape_in_front, text_member_at, text_pos};
++use super::hit::{EditZone, edit_zone, edited_box, in_table_cell, shape_in_front, text_member_at, text_pos};
+ use super::{Drag, Hit, Point, Result, Session, ShapeId, ShapeKind, TextSel, ToolKind, Value, cmd, json, xfrm_of};
+ 
+ impl Session {
+@@ -140,7 +140,7 @@ impl Session {
+         // A table cell: anywhere over the table.
+         let inside = match t.cell {
+             None => edited_box(st).is_some_and(|e| edit_zone(&e.xfrm, p, tol) != EditZone::Outside),
+-            Some(_) => xfrm_of(&st.doc, &st.selection, sh).bounds().inflate(tol, tol).contains(p),
++            Some(_) => in_table_cell(st, t.shape, p, tol),
+         };
+         // A shape in front of the edited text takes the click, as in PowerPoint (#931).
+         let in_front = shape_in_front(st, st.shapes(), t.shape, p, tol, 0);
+@@ -168,7 +168,20 @@ impl Session {
+             t.cell = f.cell_at(f.local(p)).or(old_cell);
+         }
+         let pos = cmd::text::text_pos_at(st, &t, p);
+-        // A selection can't span cells: a click in another cell starts afresh.
++        if extend
++            && t.cell != old_cell
++            && let (Some(from), Some(to)) = (old_cell, t.cell)
++        {
++            // Shift+click in another cell selects the cells from the caret's to it.
++            let shape = t.shape;
++            self.select(|_, sel| {
++                sel.text = None;
++                sel.shapes = vec![shape];
++                sel.cells = Some((shape, from, to));
++            })?;
++            return Ok(Some((shape, pos)));
++        }
++        // A text selection can't span cells: a click in another cell starts afresh.
+         let extend = extend && t.cell == old_cell;
+         let cell = t.cell;
+         self.select(|_, sel| {
+@@ -203,6 +216,29 @@ impl Session {
+         Ok(true)
+     }
+ 
++    /// Has the drag that a cell's own text editor began, and that has left the cell, select cells from there
++    /// ([`Session::pointer`] with `Drag` and `Up` goes on with it). False when no cell is being edited.
++    pub fn begin_cell_drag(&mut self) -> bool {
++        let Some(press) = self.active().and_then(|st| st.selection.text.clone()).filter(|t| t.cell.is_some()) else { return false };
++        self.settle_composition();
++        self.tool.drag = Some(Drag::TextSelect { shape: press.shape, before: None, press: Some(press) });
++        true
++    }
++
++    /// Where a range of cells of table `id` starts for Shift+click: in the first selected cell, else where the caret was.
++    pub(super) fn first_cell(&self, id: ShapeId) -> Option<(usize, usize)> {
++        let cells = self.active()?.selection.cells.map(|(table, from, _)| (table, from));
++        cells.or(self.tool.left_cell).filter(|(table, _)| *table == id).map(|(_, cell)| cell)
++    }
++
++    /// Shift+click in a cell of table `id`: the range goes from the cell it began in to the one at `p`.
++    pub(super) fn extend_cells_to(&mut self, id: ShapeId, p: Point) -> Result<()> {
++        let st = self.doc()?;
++        let Some(from) = self.first_cell(id) else { return Ok(()) };
++        let Some(to) = st.shape(id).and_then(|sh| cmd::table::table_frame(st, sh)).and_then(|f| f.cell_at(f.local(p))) else { return Ok(()) };
++        self.select(|_, sel| sel.cells = Some((id, from, to)))
++    }
++
+     /// Press on a table border: dragging it resizes the column or row. Editing a cell of the
+     /// table goes on; otherwise the table becomes the selection.
+     pub(super) fn begin_table_border(&mut self, id: ShapeId, column: bool, index: usize, p: Point) -> Result<()> {
+diff --git a/crates/engine/src/tools/hit.rs b/crates/engine/src/tools/hit.rs
+index 247ab1e79bd118701731fc2b57d7a410d258a520..e604fdeaa10bf8ba86e742352aef25d37647deb1 100644
+--- a/crates/engine/src/tools/hit.rs
++++ b/crates/engine/src/tools/hit.rs
+@@ -209,10 +209,12 @@ pub fn resize_box(o: &Xfrm, h: u8, d: Vec2, keep_aspect: bool, from_center: bool
+ 
+ /// Whether `p` lies in a cell of table `id`, not in the grab band around it (`cell_at` would take
+ /// the nearest cell).
+-pub(super) fn in_table_cell(st: &crate::DocState, id: ShapeId, p: Point) -> bool {
++/// Whether `p` is over the cells of table `id`, short of its left and top border (`tol`), which move it as its outside
++/// does; the other borders resize it.
++pub(super) fn in_table_cell(st: &crate::DocState, id: ShapeId, p: Point, tol: f64) -> bool {
+     st.shape(id).and_then(|sh| cmd::table::table_frame(st, sh)).is_some_and(|f| {
+         let q = f.local(p);
+-        (0.0..=f.width()).contains(&q.x) && (0.0..=f.height()).contains(&q.y) && f.cell_at(q).is_some()
++        (tol..=f.width()).contains(&q.x) && (tol..=f.height()).contains(&q.y) && f.cell_at(q).is_some()
+     })
+ }
+ 
+@@ -292,7 +294,8 @@ pub(super) fn hit_shape(st: &crate::DocState, sh: &Shape, p: Point, tol: f64) ->
+                 || (filled && in_geo)
+                 || deckcraft_geom::near_path(&geo.outline(), local, tol)
+             {
+-                return Some(Hit::Shape { id: sh.id, text: has_text || matches!(sh.kind, ShapeKind::Shape) });
++                let cell = matches!(sh.kind, ShapeKind::Table(_)) && in_table_cell(st, sh.id, p, tol);
++                return Some(Hit::Shape { id: sh.id, text: has_text || cell || matches!(sh.kind, ShapeKind::Shape) });
+             }
+             None
+         }
+diff --git a/crates/engine/src/tools/pointer.rs b/crates/engine/src/tools/pointer.rs
+index d19cbb36faf48d5a2e911d74a737aea709a53be1..f6544c5911e8e9ae4a12ef42d39d898dd0bb7a0b 100644
+--- a/crates/engine/src/tools/pointer.rs
++++ b/crates/engine/src/tools/pointer.rs
+@@ -314,9 +314,11 @@ impl Session {
+         }
+         // Clicking inside the text being edited moves the caret / starts a text selection.
+         let before = self.text_selection();
++        let edited = self.doc()?.selection.text.clone();
+         let canonical_transform = matches!(transform_hit, Some(Some(Hit::Resize { .. } | Hit::Rotate { .. })));
+         if !canonical_transform && let Some((shape, pos)) = self.place_caret(p, tol, mods.shift)? {
+-            let press = self.doc()?.selection.text.clone();
++            // (No text is selected after Shift+click in another cell: the drag goes on from the first one.)
++            let press = self.doc()?.selection.text.clone().or(edited);
+             self.tool.drag = Some(Drag::TextSelect { shape, before, press });
+             return Ok(json!({"caret": [pos.0, pos.1]}));
+         }
+@@ -408,13 +410,15 @@ impl Session {
+                 }
+             }
+             Some(Hit::Shape { id, .. })
+-                if !(mods.shift || mods.cmd)
+-                    && st.selection.cells.is_some_and(|c| c.0 == id && st.selection.shapes == [id])
+-                    && in_table_cell(st, id, p) =>
++                if !(mods.shift || mods.cmd || mods.alt)
++                    && self.painter.is_none()
++                    && self.anim_painter.is_none()
++                    && st.shape(id).is_some_and(|sh| !sh.locked)
++                    && in_table_cell(st, id, p, tol) =>
+             {
+-                // A press in a table whose cells are selected starts again in the cell under the
+-                // pointer: a click puts the caret there and a drag selects another range. A press
+-                // on the table outside its cells selects and moves the table like any shape.
++                // A press in a cell of a table starts there, as in PowerPoint: a click puts the caret into the cell and
++                // a drag selects its text or, past its border, cells. A press on the table outside its cells selects and
++                // moves the table like any shape.
+                 let before = self.text_selection();
+                 if self.edit_text_at(id, p)? {
+                     self.select(|_, sel| sel.cells = None)?;
+@@ -422,6 +426,11 @@ impl Session {
+                     self.tool.drag = Some(Drag::TextSelect { shape: id, before, press });
+                 }
+             }
++            Some(Hit::Shape { id, .. })
++                if mods.shift && !mods.cmd && st.selection.shapes == [id] && in_table_cell(st, id, p, tol) && self.first_cell(id).is_some() =>
++            {
++                self.extend_cells_to(id, p)?;
++            }
+             Some(Hit::Shape { id, text }) => {
+                 let selected = st.selection.shapes.contains(&id);
+                 let toggle = mods.shift || mods.cmd;
+@@ -454,7 +463,7 @@ impl Session {
+                     && is_text_first(st, id)
+                     && st.shape(id).is_some_and(|s| edit_zone(&xfrm_of(&st.doc, &st.selection, s), p, tol) == EditZone::Frame);
+                 let enter_text =
+-                    (!toggle && !on_frame && ((text && (selected || is_text_first(st, id))) || (table && selected && in_table_cell(st, id, p))))
++                    (!toggle && !on_frame && ((text && (selected || is_text_first(st, id))) || (table && selected && in_table_cell(st, id, p, tol))))
+                         .then_some((id, p));
+                 let ids2 = ids.clone();
+                 self.select(|_, sel| {
+diff --git a/crates/model/src/words.rs b/crates/model/src/words.rs
+index bcf662e229b8d26739d080df53c1fe890443f572..aa68f721ed9061cb33b3b0c04118618c6e19ed37 100644
+--- a/crates/model/src/words.rs
++++ b/crates/model/src/words.rs
+@@ -12,7 +12,8 @@
+ //! - **punctuation**: everything else that is not a symbol; a run of it is one token (`...`,
+ //!   `?!`, `),`, `。。`). `_`, `@`, `/`, `#`, quotes and brackets are punctuation.
+ //! - **symbol**: emoji and pictographs (a run of them is one token, `👍👍`), `©`, `®`, `™`.
+-//! - **ideograph**: each CJK ideograph, kana or Hangul syllable is a token of its own.
++//! - **ideograph**: each CJK ideograph or kana is a token of its own. Hangul has spaces between its words: its
++//!   syllables are letters.
+ //! - **tab** and **line break**: each is a token of its own, and spaces after one form their own
+ //!   token instead of joining it.
+ //! - **space**: U+0020, no-break space, ideographic space and the other fixed-width spaces. Spaces
+@@ -48,25 +49,22 @@ pub fn is_space(c: char) -> bool {
+     matches!(c, ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
+ }
+ 
+-/// CJK ideographs, kana and Hangul: every one is a word of its own.
++/// CJK ideographs and kana: every one is a word of its own.
+ fn is_ideo(c: char) -> bool {
+     matches!(c,
+-        '\u{1100}'..='\u{11ff}'
+-        | '\u{2e80}'..='\u{2fdf}'
++        '\u{2e80}'..='\u{2fdf}'
+         | '\u{3005}'..='\u{3007}'
+         | '\u{3021}'..='\u{3029}'
+         | '\u{3031}'..='\u{3035}'
+         | '\u{3038}'..='\u{303c}'
+         | '\u{3040}'..='\u{309f}'
+         | '\u{30a0}'..='\u{30ff}'
+-        | '\u{3100}'..='\u{318f}'
++        | '\u{3100}'..='\u{312f}'
+         | '\u{31a0}'..='\u{31ff}'
+         | '\u{3400}'..='\u{4dbf}'
+         | '\u{4e00}'..='\u{9fff}'
+-        | '\u{a960}'..='\u{a97f}'
+-        | '\u{ac00}'..='\u{d7ff}'
+         | '\u{f900}'..='\u{faff}'
+-        | '\u{ff66}'..='\u{ffdc}'
++        | '\u{ff66}'..='\u{ff9f}'
+         | '\u{20000}'..='\u{3134f}')
+ }
+ 
+@@ -345,7 +343,7 @@ mod tests {
+     #[test]
+     fn cjk_each_character() {
+         let t = "日本語のテキストです。カタカナ漢字 abc 中文字符，标点。한국어 문장 a。。b";
+-        assert_eq!(fwd(t), "|日|本|語|の|テ|キ|ス|ト|で|す|。|カ|タ|カ|ナ|漢|字 |abc |中|文|字|符|，|标|点|。|한|국|어 |문|장 |a|。。|b|");
++        assert_eq!(fwd(t), "|日|本|語|の|テ|キ|ス|ト|で|す|。|カ|タ|カ|ナ|漢|字 |abc |中|文|字|符|，|标|点|。|한국어 |문장 |a|。。|b|");
+         assert_eq!(back(t), fwd(t));
+     }
+ 
+@@ -389,6 +387,7 @@ mod tests {
+         assert_eq!(word_at(t, 13), (12, 14));
+         assert_eq!(word_at(t, 21), (18, 21));
+         assert_eq!(word_at("日本語のテキスト abc", 5), (5, 6));
++        assert_eq!(word_at("검토 의견 정리", 4), (3, 5));
+         assert_eq!(word_at("", 3), (0, 0));
+         assert_eq!(word_at("x👨\u{200d}👩\u{200d}👧y", 2), (1, 6));
+     }
+diff --git a/crates/ui-egui/i18n/ko.tsv b/crates/ui-egui/i18n/ko.tsv
+index b68962245eab2bc1e7a5477a97a93b672ec8711d..78b20ea53ac0e54abe0970ec2a60f7c1d48cd145 100644
+--- a/crates/ui-egui/i18n/ko.tsv
++++ b/crates/ui-egui/i18n/ko.tsv
+@@ -5,6 +5,8 @@
+ # --- Deckvisor
+ 	Presentation{n}	프레젠테이션{n}
+ 	Deckvisor can't play audio or video. The clip stays in the presentation.	Deckvisor에서는 오디오와 비디오를 재생할 수 없습니다. 클립은 프레젠테이션에 그대로 남아 있습니다.
++	Chart Title	차트 제목
++	No title	제목 없음
+ # --- opening and saving files
+ 	{name} isn't installed on this computer. Text that uses it is shown in a similar font.	{name} 글꼴이 이 컴퓨터에 없습니다. 이 글꼴을 쓴 글자는 비슷한 글꼴로 표시합니다.
+ 	{names} aren't installed on this computer. Text that uses them is shown in a similar font.	{names} 글꼴이 이 컴퓨터에 없습니다. 이 글꼴을 쓴 글자는 비슷한 글꼴로 표시합니다.
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 17fb1ee0671771ad08b7e29da2433358c62022a7..01a387aceb703a617f02477f9964171224d80203 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -191,6 +191,7 @@ impl SlideApp {
+             ruler_tab_kind: Default::default(),
+             canvas_menu: None,
+             caret_blink: None,
++            cell_drag: false,
+             selection_ime: Default::default(),
+             waiting_paste: None,
+             last_fill: json!("accent1"),
+diff --git a/crates/ui-egui/src/app/catalog.rs b/crates/ui-egui/src/app/catalog.rs
+index 68855094567e5942392632de19ff8a7853a49fc6..ba2413db41fffd443f2d7f383c9329ce2de7150b 100644
+--- a/crates/ui-egui/src/app/catalog.rs
++++ b/crates/ui-egui/src/app/catalog.rs
+@@ -107,6 +107,8 @@ pub(crate) struct DefaultChord {
+ pub(crate) static DEFAULT_CHORDS: &[DefaultChord] = &[
+     DefaultChord { keys: &["F5", "Cmd+Shift+Enter"], id: "show.start", params: "", label: "Slide Show" },
+     DefaultChord { keys: &["Shift+F5", "Cmd+Enter"], id: "show.fromCurrent", params: "", label: "Play from Current Slide" },
++    // (The engine's own chord for it, Ctrl+Shift+N, opens a private window in a browser and isn't PowerPoint's.)
++    DefaultChord { keys: &["Cmd+M", "Cmd+Shift+N"], id: "slide.new", params: "", label: "New Slide" },
+     DefaultChord { keys: &["Cmd+S"], id: "file.save", params: "", label: "Save" },
+     DefaultChord { keys: &["Cmd+Shift+S"], id: "app.saveAsDialog", params: "", label: "Save As…" },
+     DefaultChord { keys: &["Alt+F"], id: "app.backstage", params: r#"{"page":"home","keyboard":true}"#, label: "File" },
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index bf71851a721be066911a763a8e760835e982265f..6b306f62f628c9011c710319487d60da71f2e1c4 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -96,6 +96,10 @@ impl SlideApp {
+                     requested
+                 };
+                 self.session.set_tool(kind);
++                // What is typed before anything is drawn goes into the new box, not into the text or shape picked before.
++                if self.session.tool.kind == deckcraft_engine::ToolKind::TextBox && self.session.active().is_some() {
++                    self.session.execute("edit.deselect", &json!({})).map_err(|error| error.to_string())?;
++                }
+             }
+             "view.handoutPerPage" => {
+                 let n = p.get("n").and_then(Value::as_u64).filter(|n| matches!(*n, 1 | 2 | 3 | 4 | 6 | 9)).ok_or("`n` must be 1, 2, 3, 4, 6 or 9")?;
+diff --git a/crates/ui-egui/src/app/document_keyboard.rs b/crates/ui-egui/src/app/document_keyboard.rs
+index 6a44a931369ad034d2b2c8affb2d4ea923a21bff..f2b5b28a919595fe5a2895bf7609f909b33c96b9 100644
+--- a/crates/ui-egui/src/app/document_keyboard.rs
++++ b/crates/ui-egui/src/app/document_keyboard.rs
+@@ -147,7 +147,9 @@ impl DocumentKeyboard {
+             keyboard.escape_away = escape && keyboard.away;
+             keyboard.typed = false;
+             keyboard.used = mouse || escape || enter || pressed(&[Key::Space]);
+-            keyboard.picks = !typed && (keyboard.picks || mouse && popup_open(ctx));
++            // The next press is no pick any more. A field clicked after a chart was picked from its menu lost the first click.
++            let pressed_beside = || raw.events.iter().any(|event| matches!(event, Event::PointerButton { pressed: true, .. })) && !popup_open(ctx);
++            keyboard.picks = !typed && (mouse && popup_open(ctx) || keyboard.picks && !pressed_beside());
+             keyboard.walking = !keyboard.used && (keyboard.walking || alt || pressed(&WALKING));
+             if !raw.events.is_empty() {
+                 keyboard.tries = 0;
+diff --git a/crates/ui-egui/src/app/keys.rs b/crates/ui-egui/src/app/keys.rs
+index 300ff2d0e43c1cd2c8b429b45a8ddb2c1c7dd69f..bd389d968f04d9c1d757a02c3c2941eb55c50c8b 100644
+--- a/crates/ui-egui/src/app/keys.rs
++++ b/crates/ui-egui/src/app/keys.rs
+@@ -61,16 +61,11 @@ impl SlideApp {
+         if DocumentKeyboard::is_away(ctx) && self.session.active().is_some_and(|state| state.composition.is_some()) {
+             self.session.settle_composition();
+         }
+-        // Typing starts in the text being edited or in the one selected shape, unless that is locked.
++        // Typing goes on in the text being edited or starts where the engine says, unless that is locked.
+         let takes_text = |session: &deckcraft_engine::Session| {
+-            session.active().is_some_and(|state| {
+-                let shape = match &state.selection.text {
+-                    Some(text) if text.notes => return true,
+-                    Some(text) => Some(text.shape),
+-                    None if state.selection.shapes.len() == 1 => state.selection.shapes.first().copied(),
+-                    None => None,
+-                };
+-                shape.and_then(|id| state.shape(id)).is_some_and(|shape| !shape.locked)
++            session.active().is_some_and(|state| match &state.selection.text {
++                Some(text) => text.notes || state.shape(text.shape).is_some_and(|shape| !shape.locked),
++                None => session.typing_target().is_some(),
+             })
+         };
+         for event in ctx.input(|input| input.events.clone()) {
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 7b24ebf3e51768ca44e496706ac69b6fbd8fa7fc..63cb082aa8cff959077e050518afeebd5a05a9e4 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -17,6 +17,7 @@ use egui::{Rect, Ui};
+ use crate::SlideApp;
+ use crate::app::document_keyboard::DocumentKeyboard;
+ 
++mod cell_drag;
+ pub(crate) mod context_menu;
+ mod find;
+ pub(crate) mod guides;
+@@ -103,6 +104,7 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut Ui) {
+             find::show(app, ui, &space);
+             handles::show(app, ui, &space);
+             ask = text_host::show_editor(app, ui, &space).and_then(|output| output.context);
++            cell_drag::follow(app, ui, &space);
+             text_host::show_selection_ime(app, ui, Some(&space));
+             rulers::show_text_ruler(app, ui, &space, room, strips_clip);
+             squiggles::show_marks(app, ui, &space);
+diff --git a/crates/ui-egui/src/canvas/cell_drag.rs b/crates/ui-egui/src/canvas/cell_drag.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..10981c14b9301700349e749d6e1671885dc10f20
+--- /dev/null
++++ b/crates/ui-egui/src/canvas/cell_drag.rs
+@@ -0,0 +1,57 @@
++//! A drag that leaves the table cell it began in selects cells, as in PowerPoint.
++//!
++//! The text of an edited cell is a text field of its own. It keeps the pointer that was pressed on it, so the canvas tool never
++//! hears of the drag, and dragging over a table selected nothing. The engine does the rest: it knows the cells and goes back
++//! to the cell's text when the pointer comes back.
++
++use craft::ui::canvas::CanvasSpace;
++use deckcraft_engine::{Mods, PointerEvent, PointerKind, ToolKind, cmd::table::table_frame};
++use egui::Ui;
++
++use crate::SlideApp;
++
++/// Takes over a drag from a cell's text editor once the pointer is over another cell, and follows it until the button is let go.
++pub(super) fn follow(app: &mut SlideApp, ui: &Ui, space: &CanvasSpace) {
++    let (down, origin, at) = ui.input(|input| (input.pointer.primary_down(), input.pointer.press_origin(), input.pointer.latest_pos()));
++    let doc = |at: egui::Pos2| space.view.to_doc(at);
++    if !app.cell_drag {
++        let (true, Some(origin), Some(at)) = (down, origin, at) else { return };
++        if origin == at || app.session.tool.kind != ToolKind::Select || app.session.tool.dragging() || !space.view.rect.contains(origin) {
++            return;
++        }
++        let leaves = app.session.active().is_some_and(|st| {
++            let edited = st.selection.text.as_ref().and_then(|text| Some((text.shape, text.cell?)));
++            edited.is_some_and(|(shape, cell)| {
++                let Some(frame) = st.shape(shape).and_then(|shape| table_frame(st, shape)) else { return false };
++                let cell_at = |at: egui::Pos2| {
++                    let at = doc(at);
++                    frame.cell_at(frame.local(deckcraft_engine::geom::Point::new(at.x, at.y)))
++                };
++                cell_at(origin) == Some(cell) && cell_at(at).is_some_and(|over| over != cell)
++            })
++        });
++        if !leaves || !app.session.begin_cell_drag() {
++            return;
++        }
++        app.cell_drag = true;
++    }
++    let mut pointer = |kind, at: egui::Pos2| {
++        let (point, tol) = (doc(at), 4.0 / space.view.zoom);
++        let event = PointerEvent { kind, x: point.x, y: point.y, mods: Mods::default(), tol, pressure: None };
++        if let Err(error) = app.session.pointer(event) {
++            app.set_status(error.to_string());
++        }
++    };
++    if let Some(at) = at {
++        pointer(PointerKind::Drag, at);
++        if !down {
++            pointer(PointerKind::Up, at);
++        }
++    }
++    if !down {
++        app.session.cancel_drag();
++        app.cell_drag = false;
++    }
++    // The cell's own editor is on the screen until the next frame.
++    ui.ctx().request_repaint();
++}
+diff --git a/crates/ui-egui/src/canvas/text_host.rs b/crates/ui-egui/src/canvas/text_host.rs
+index 223c5b66405d2880ae244805933a744e24d67a17..035c3471dd1e374bebb0d5fda37e9fabde6226eb 100644
+--- a/crates/ui-egui/src/canvas/text_host.rs
++++ b/crates/ui-egui/src/canvas/text_host.rs
+@@ -12,6 +12,7 @@ use craft::ui::runtime::{
+     focus::{self, FocusRequest},
+ };
+ use crate::app::document_keyboard::DocumentKeyboard;
++use deckcraft_engine::keys::TypingTarget;
+ use deckcraft_engine::{Session, TextReplaceKind, TextSel, cmd::text};
+ use deckcraft_geom::Affine;
+ use deckcraft_model::{edit, text::TextBody};
+@@ -437,6 +438,12 @@ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &Canvas
+         // for. Without another frame the first key would come before that, and a browser composes nothing on a canvas.
+         ui.ctx().request_repaint();
+         match app.session.finish_text_edit_session(ended == EditorEnd::Cancel) {
++            // Ctrl+Enter ends the editor as Escape does.
++            Ok(()) if ui.input(|input| input.key_pressed(egui::Key::Enter)) => {
++                if let Err(error) = app.session.next_placeholder() {
++                    app.set_status(error.to_string());
++                }
++            }
+             Ok(()) => {
+                 let _ = app.run("text.exit", serde_json::json!({}));
+             }
+@@ -457,7 +464,8 @@ pub(crate) fn restart_editor(ctx: &egui::Context) {
+     ctx.data_mut(|data| data.remove::<(egui::Id, u64, u64)>(shown_id()));
+ }
+ 
+-/// Publishes the input method for the one selected shape while the keyboard is the document's and no editor focus owns it:
++/// Publishes the input method for the shape typed text goes to (`Session::typing_target`: the one selected shape, or the empty
++/// title of a slide with nothing selected) while the keyboard is the document's and no editor focus owns it:
+ /// the canvas is then the app's own IME editor, so the platform composes and the first preedit starts editing the shape
+ /// (`Session::compose_text`, from the key stage). It also covers the frame that edit starts in, until the framework
+ /// editor takes the focus and adopts the composition. Keys and typed text stay with the key stage.
+@@ -470,8 +478,14 @@ pub(crate) fn show_selection_ime(app: &mut crate::SlideApp, ui: &Ui, space: Opti
+         let id = match &st.selection.text {
+             Some(edited) if !edited.notes => edited.shape,
+             Some(_) => return None,
+-            None if st.selection.shapes.len() == 1 => st.selection.shapes[0],
+-            None => return None,
++            None => match app.session.typing_target()? {
++                TypingTarget::Shape(id) | TypingTarget::Cell(id, _) | TypingTarget::Title(id) => id,
++                TypingTarget::NewTextBox => {
++                    // It will be in the middle of the slide.
++                    let rect = space.map_or(ui.max_rect(), |space| space.view.rect);
++                    return Some((egui::Id::unique(("slide-new-text-ime", st.uid)), st.revision, Rect::from_center_size(rect.center(), egui::Vec2::ZERO)));
++                }
++            },
+         };
+         let shape = st.shape(id).filter(|shape| !shape.locked)?;
+         let x = deckcraft_engine::cmd::xfrm_of(&st.doc, &st.selection, shape);
+diff --git a/crates/ui-egui/src/canvas/tool.rs b/crates/ui-egui/src/canvas/tool.rs
+index 9196c1dd4144a47934d615dac6e6e8f06e4905c9..20ce740b771e708bf9c9bf884e0ebfe5e93fa26a 100644
+--- a/crates/ui-egui/src/canvas/tool.rs
++++ b/crates/ui-egui/src/canvas/tool.rs
+@@ -160,7 +160,9 @@ impl<'a> EngineTool<'a> {
+         let slots = !self.app.session.mac_keys;
+         if st.selection.text.is_some() || self.blocked() || self.app.anim_preview_active() {
+             &[]
+-        } else if self.app.session.tool.drawing_freeform() || self.app.session.tool.editing_points(st).is_some() {
++        } else if self.app.session.tool.kind == ToolKind::TextBox
++            || self.app.session.tool.drawing_freeform()
++            || self.app.session.tool.editing_points(st).is_some() {
+             if slots { &FINISH_KEYS_QAT[..] } else { FINISH_KEYS }
+         } else if st.selection.shapes.is_empty() {
+             if slots { &SLIDE_KEYS_QAT[..] } else { SLIDE_KEYS }
+@@ -356,7 +358,13 @@ impl CanvasTool for EngineTool<'_> {
+                 (_, Some(Hit::TableColumn { .. })) => CursorIcon::ResizeColumn,
+                 (_, Some(Hit::TableRow { .. })) => CursorIcon::ResizeRow,
+                 (_, Some(Hit::Adjust { .. } | Hit::Warp { .. } | Hit::LineEnd { .. })) => CursorIcon::PointingHand,
+-                (_, Some(Hit::Shape { text: true, .. })) if session.active().is_some_and(|st| st.selection.text.is_some()) => CursorIcon::Text,
++                (_, Some(Hit::Shape { id, text: true }))
++                    if session.active().is_some_and(|st| {
++                        st.selection.text.is_some() || st.shape(*id).is_some_and(|sh| matches!(sh.kind, deckcraft_model::ShapeKind::Table(_)))
++                    }) =>
++                {
++                    CursorIcon::Text
++                }
+                 (_, Some(Hit::Shape { .. } | Hit::Frame { .. })) => CursorIcon::Move,
+                 _ => CursorIcon::Default,
+             }
+diff --git a/crates/ui-egui/src/composition_tests.rs b/crates/ui-egui/src/composition_tests.rs
+index 437c8f0cec8cbe9cd6f44f66d4789212576e97b3..3ad51578a227d3e6ef5fdb5ba0c8a0aa225a3197 100644
+--- a/crates/ui-egui/src/composition_tests.rs
++++ b/crates/ui-egui/src/composition_tests.rs
+@@ -9,21 +9,21 @@ use serde_json::{Value, json};
+ 
+ use crate::{Services, SlideApp};
+ 
+-type App = Harness<'static, SlideApp>;
++pub(crate) type App = Harness<'static, SlideApp>;
+ 
+-fn deck() -> App {
++pub(crate) fn deck() -> App {
+     let builder = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).allow_missing_glyphs();
+     let mut h = crate::test_harness::harness_with(Session::with_new(), Services::default(), builder, |_| {});
+     h.run_steps(3);
+     h
+ }
+ 
+-fn run(h: &mut App, command: &str, params: Value) -> Value {
++pub(crate) fn run(h: &mut App, command: &str, params: Value) -> Value {
+     h.state_mut().run(command, params).unwrap_or_else(|error| panic!("{command}: {error:?}"))
+ }
+ 
+ /// One frame, and what it does to the hidden text field as eframe reads its output.
+-fn frame(h: &mut App, events: impl IntoIterator<Item = Event>) -> &'static str {
++pub(crate) fn frame(h: &mut App, events: impl IntoIterator<Item = Event>) -> &'static str {
+     h.input_mut().events.extend(events);
+     // The web shell's steps before the app's own.
+     let ctx = h.ctx.clone();
+@@ -42,7 +42,7 @@ fn frame(h: &mut App, events: impl IntoIterator<Item = Event>) -> &'static str {
+ }
+ 
+ /// Types 한글 with an idle frame after every event, and says what cut it.
+-fn hangul(h: &mut App) -> Vec<String> {
++pub(crate) fn hangul(h: &mut App) -> Vec<String> {
+     let mut cuts = Vec::new();
+     for steps in [["ㅎ", "하", "한"], ["ㄱ", "그", "글"]] {
+         for step in steps {
+@@ -59,13 +59,13 @@ fn hangul(h: &mut App) -> Vec<String> {
+     cuts
+ }
+ 
+-fn key(h: &mut App, key: Key, modifiers: Modifiers) {
++pub(crate) fn key(h: &mut App, key: Key, modifiers: Modifiers) {
+     for pressed in [true, false] {
+         frame(h, [Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
+     }
+ }
+ 
+-fn slide_text(h: &App) -> String {
++pub(crate) fn slide_text(h: &App) -> String {
+     let state = h.state().session.active().unwrap();
+     let shapes = &state.doc.slides[state.selection.slide].shapes;
+     let text = |shape: &deckcraft_model::Shape| shape.text.as_ref().map(|t| t.paragraphs.iter().map(|p| p.text()).collect::<Vec<_>>().join("/")).unwrap_or_default();
+diff --git a/crates/ui-egui/src/dialogs/font.rs b/crates/ui-egui/src/dialogs/font.rs
+index 91efbf1ee8cfde934477d251903f2f920878e518..d928a8f96a83ee19922b3909b3cfa19dc38f5c76 100644
+--- a/crates/ui-egui/src/dialogs/font.rs
++++ b/crates/ui-egui/src/dialogs/font.rs
+@@ -32,6 +32,7 @@ const SAMPLE_PT: std::ops::RangeInclusive<f32> = 12.0..=28.0;
+ pub(crate) fn open(app: &SlideApp, ctx: &egui::Context, params: &Value) -> HostedParamDialog {
+     let mut fields = DialogFields::new();
+     fields.set("family", params["family"].as_str().unwrap_or(""));
++    fields.set("familyWas", params["family"].as_str().unwrap_or(""));
+     fields.set("size", params["size"].as_f64().unwrap_or(18.0));
+     fields.set("spacing", params["spacing"].as_f64().unwrap_or(0.0));
+     for key in ["bold", "italic"] {
+@@ -113,7 +114,9 @@ pub(crate) fn open(app: &SlideApp, ctx: &egui::Context, params: &Value) -> Hoste
+             output.edit.response
+         }));
+         // PLAN: plan error: no hidden Json row kind in Param; the hidden custom row needs a response without a raw egui allocation
+-        rows.push(Param::custom("colorWas", "", |ui, _, _| ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())).shown(false));
++        for was in ["colorWas", "familyWas"] {
++            rows.push(Param::custom(was, "", |ui, _, _| ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover())).shown(false));
++        }
+         let ready = !fields.text("family").unwrap_or_default().trim().is_empty();
+         ParamDialog::new("font", tl!("Font"), rows)
+             .layout(ParamLayout::Document)
+@@ -165,5 +168,9 @@ pub(crate) fn finish(app: &mut SlideApp, result: &ParamResult, _host: &mut Dialo
+     if color != color_label(original) && !color.trim().is_empty() {
+         params["color"] = json!(color.trim());
+     }
++    // A new font is also the one Hangul is drawn in; a font left alone keeps the East Asian one it goes with.
++    if fields.text("family") != fields.text("familyWas") {
++        params["eastAsia"] = params["family"].clone();
++    }
+     app.run("format.fontDialog", params).map(|_| ())
+ }
+diff --git a/crates/ui-egui/src/dialogs/hyperlink.rs b/crates/ui-egui/src/dialogs/hyperlink.rs
+index 2361b267cc8bb2c69622380d370a1e7d833c602b..4f808fcfe7d108ffb0ad8507aff41d5297afc0bf 100644
+--- a/crates/ui-egui/src/dialogs/hyperlink.rs
++++ b/crates/ui-egui/src/dialogs/hyperlink.rs
+@@ -1,5 +1,6 @@
+ use craft::text::ui::hyperlink::{CurrentLink, Hyperlink, HyperlinkAnswer, HyperlinkDialog, HyperlinkParts, LinkPlace, LinkPlaceGroup, LinkTarget};
+-use craft::ui::dialog::{DialogHost, DialogId};
++use craft::ui::dialog::{DialogHost, DialogId, StackDialog as _};
++use craft::ui::runtime::focus;
+ use deckcraft_model::SlideId;
+ use egui::Context;
+ use serde_json::{Value, json};
+@@ -102,6 +103,31 @@ pub(crate) fn current_link_of(st: Option<&deckcraft_engine::DocState>) -> Curren
+     }
+ }
+ 
++/// The address to save for `typed`. A page's address without its scheme names a file beside the presentation, so it gets one.
++/// The window's field starts with `https://`; an address pasted behind it brings its own.
++fn link_address(typed: &str) -> String {
++    const SCHEMES: [&str; 6] = ["https://", "http://", "ftp://", "file://", "mailto:", "tel:"];
++    /// Endings of a bare host. Anything else with a dot may be a file (`보고서.pptx`).
++    const DOMAINS: [&str; 16] = ["com", "net", "org", "kr", "jp", "cn", "eu", "io", "ai", "app", "dev", "edu", "gov", "info", "biz", "me"];
++    let scheme = |text: &str| SCHEMES.iter().find(|scheme| text.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme))).map(|s| s.len());
++    let mut address = typed.trim();
++    while let Some(rest) = scheme(address).map(|at| address[at..].trim_start())
++        && scheme(rest).is_some()
++    {
++        address = rest;
++    }
++    if scheme(address).is_some() || address.contains(char::is_whitespace) {
++        return address.to_owned();
++    }
++    let host = address.split(['/', '?', '#', ':']).next().unwrap_or_default();
++    if let Some((name, server)) = host.split_once('@') {
++        return if !name.is_empty() && server.contains('.') { format!("mailto:{address}") } else { address.to_owned() };
++    }
++    let ends = |(name, end): (&str, &str)| !name.is_empty() && DOMAINS.iter().any(|domain| end.eq_ignore_ascii_case(domain));
++    let page = host.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("www.")) || host.rsplit_once('.').is_some_and(ends);
++    if page { format!("http://{address}") } else { address.to_owned() }
++}
++
+ /// Opens the selection's link with the deck's slides in one flat place group.
+ pub(crate) fn open(app: &mut SlideApp, _ctx: &Context, host: &mut DialogHost, _params: &Value) -> Result<Option<DialogId>, String> {
+     let places = app
+@@ -122,8 +148,17 @@ pub(crate) fn open(app: &mut SlideApp, _ctx: &Context, host: &mut DialogHost, _p
+ }
+ 
+ /// Applies each held answer once and leaves refused commands open with their reason.
+-pub(crate) fn pump(app: &mut SlideApp, _ctx: &Context, host: &mut DialogHost) {
++pub(crate) fn pump(app: &mut SlideApp, ctx: &Context, host: &mut DialogHost) {
+     let _ = host.take::<HyperlinkDialog>();
++    // Enter in a field answers OK. The field takes the key for itself, and the window stayed open. (This runs
++    // twice in a pass: an answer already given closes the window when it is shown next.)
++    let in_field = focus::focused_rec(ctx).is_some_and(|record| record.stop.text && !record.stop.keys.is_document_editor());
++    if in_field
++        && ctx.input(|input| input.key_pressed(egui::Key::Enter))
++        && let Some(dialog) = host.get_mut::<HyperlinkDialog>().filter(|dialog| dialog.held_state().is_none())
++    {
++        let _ = dialog.confirm(ctx);
++    }
+     let Some(answer) = host.get_mut::<HyperlinkDialog>().and_then(HyperlinkDialog::take_ok) else { return };
+     let result = match answer {
+         HyperlinkAnswer::Keep => Ok(()),
+@@ -131,7 +166,7 @@ pub(crate) fn pump(app: &mut SlideApp, _ctx: &Context, host: &mut DialogHost) {
+             let mut params = json!({"tooltip": link.tooltip, "highlightClick": link.highlight_click});
+             let target = match link.target {
+                 LinkTarget::Url(url) => {
+-                    params["url"] = json!(url);
++                    params["url"] = json!(link_address(&url));
+                     Ok(())
+                 }
+                 LinkTarget::Email { address, .. } => {
+@@ -156,3 +191,26 @@ pub(crate) fn pump(app: &mut SlideApp, _ctx: &Context, host: &mut DialogHost) {
+         dialog.answer_ok(result.map_err(Into::into));
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::link_address;
++
++    #[test]
++    fn an_address_gets_one_scheme() {
++        for (typed, saved) in [
++            ("www.naver.com", "http://www.naver.com"),
++            ("naver.com/news?id=3", "http://naver.com/news?id=3"),
++            ("https://https://www.example.co.kr/notice?id=3", "https://www.example.co.kr/notice?id=3"),
++            ("https://http://intra.example.kr", "http://intra.example.kr"),
++            (" https://example.com ", "https://example.com"),
++            ("https://web.archive.org/web/https://example.com", "https://web.archive.org/web/https://example.com"),
++            ("kim@example.co.kr", "mailto:kim@example.co.kr"),
++            ("보고서.pptx", "보고서.pptx"),
++            ("자료/www.txt", "자료/www.txt"),
++            ("https://", "https://"),
++        ] {
++            assert_eq!(link_address(typed), saved, "{typed}");
++        }
++    }
++}
+diff --git a/crates/ui-egui/src/everyday_tests.rs b/crates/ui-egui/src/everyday_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ef4c1031eb27ec9791b86eb1eeccff3f680cc2d
+--- /dev/null
++++ b/crates/ui-egui/src/everyday_tests.rs
+@@ -0,0 +1,290 @@
++//! What a day of work with Korean presentations runs into: fonts for Hangul, blocks of table cells, formatting before typing,
++//! new slides and boxes, chart titles.
++#![allow(clippy::unwrap_used, clippy::expect_used)]
++
++use deckcraft_model::{ShapeId, ShapeKind};
++use egui::accesskit::Role;
++use egui::{Event, Key, Modifiers, PointerButton, Pos2};
++use egui_kittest::kittest::{NodeT, Queryable};
++use serde_json::json;
++
++use crate::composition_tests::{App, deck, frame, hangul, key, run, slide_text};
++
++fn button(h: &mut App, pos: Pos2, pressed: bool) {
++    frame(h, [Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
++}
++
++/// The frames in which keys still wait behind a click (`AfterClick`).
++fn settle(h: &mut App) {
++    for _ in 0..4 {
++        frame(h, []);
++    }
++}
++
++fn click(h: &mut App, pos: Pos2) {
++    // Far enough from the last click not to be a double click with it.
++    h.input_mut().time = Some(h.ctx.input(|input| input.time) + 2.0);
++    button(h, pos, true);
++    button(h, pos, false);
++    settle(h);
++}
++
++fn drag(h: &mut App, from: Pos2, to: Pos2) {
++    h.input_mut().time = Some(h.ctx.input(|input| input.time) + 2.0);
++    button(h, from, true);
++    for step in 1..=6 {
++        frame(h, [Event::PointerMoved(from + (to - from) * step as f32 / 6.0)]);
++    }
++    button(h, to, false);
++    settle(h);
++}
++
++fn on_screen(h: &App, x: f64, y: f64) -> Pos2 {
++    h.state().canvas_view.to_screen(craft::behavior::kurbo::Point::new(x, y))
++}
++
++fn field(h: &App, name: &str, roles: &[Role]) -> Pos2 {
++    h.get_all_by_label(name).find(|node| roles.contains(&node.accesskit_node().role())).unwrap_or_else(|| panic!("no field {name}")).rect().center()
++}
++
++/// The deck as the app saves it, read again.
++fn saved(h: &App) -> deckcraft_model::Presentation {
++    let bytes = deckcraft_engine::cmd::file::save_bytes(&h.state().session.active().unwrap().doc, "pptx").unwrap();
++    let mut read = deckcraft_engine::Session::default();
++    read.execute("file.openBytes", &json!({"name": "saved.pptx", "data": deckcraft_engine::cmd::base64_encode(&bytes)})).unwrap();
++    (*read.active().unwrap().doc).clone()
++}
++
++/// The bug this prevents: a font picked for Korean text in a deck made elsewhere left `a:ea` alone, so the text stayed as it
++/// was here and in PowerPoint.
++#[test]
++fn a_font_picked_for_hangul_is_saved_for_hangul() {
++    for made_elsewhere in [true, false] {
++        let mut h = deck();
++        let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++        run(&mut h, "text.edit", json!({"id": title}));
++        run(&mut h, "text.insert", json!({"text": "상반기 보고 Report"}));
++        run(&mut h, "text.selectAll", json!({}));
++        if made_elsewhere {
++            run(&mut h, "format.font", json!({"family": "궁서", "eastAsia": "궁서"}));
++        }
++        h.run_steps(3);
++        let font = field(&h, "Font", &[Role::ComboBox, Role::EditableComboBox]);
++        click(&mut h, font);
++        frame(&mut h, [Event::Text("나눔체".into())]);
++        key(&mut h, Key::Enter, Modifiers::NONE);
++        h.run_steps(3);
++        let doc = saved(&h);
++        let runs: Vec<_> = doc.slides[0].shapes[0].text.as_ref().unwrap().paragraphs.iter().flat_map(|p| &p.runs).collect();
++        assert!(!runs.is_empty());
++        for run in runs {
++            let fonts = (run.props.font.as_deref(), run.props.font_ea.as_deref());
++            assert_eq!(fonts, (Some("나눔체"), Some("나눔체")), "made elsewhere: {made_elsewhere}");
++        }
++    }
++}
++
++fn with_table() -> (App, ShapeId) {
++    let mut h = deck();
++    run(&mut h, "slide.new", json!({"layout": "blank"}));
++    let data = json!([["구분", "1분기", "2분기"], ["한빛", "120", "135"], ["대한", "98", "102"]]);
++    let made = run(&mut h, "insert.table", json!({"rows": 3, "cols": 3, "rect": [100, 100, 600, 150], "data": data}));
++    run(&mut h, "edit.deselect", json!({}));
++    h.run_steps(3);
++    (h, ShapeId(made["id"].as_u64().unwrap() as u32))
++}
++
++/// The cells of the table whose text is bold.
++fn bold(h: &App, id: ShapeId) -> Vec<(usize, usize)> {
++    let state = h.state().session.active().unwrap();
++    let ShapeKind::Table(table) = &state.shape(id).unwrap().kind else { panic!("no table") };
++    let is_bold = |cell: &deckcraft_model::Cell| cell.text.paragraphs.iter().flat_map(|p| &p.runs).any(|run| run.props.bold == Some(true));
++    table.rows.iter().enumerate().flat_map(|(r, row)| row.cells.iter().enumerate().filter(|(_, cell)| is_bold(cell)).map(move |(c, _)| (r, c))).collect()
++}
++
++/// The bug this prevents: dragging over a table moved it, or did nothing with the caret in a cell, whose text editor kept the
++/// drag. So no block of cells could be formatted or merged.
++#[test]
++fn dragging_over_a_table_selects_cells() {
++    for caret_first in [false, true] {
++        let (mut h, id) = with_table();
++        let place = |h: &App| h.state().session.active().unwrap().shape(id).unwrap().xfrm.map(|x| (x.x, x.y));
++        let before = place(&h);
++        let (first, last) = (on_screen(&h, 130.0, 125.0), on_screen(&h, 400.0, 175.0));
++        if caret_first {
++            click(&mut h, first);
++            assert_eq!(h.state().session.active().unwrap().selection.text.as_ref().and_then(|t| t.cell), Some((0, 0)));
++        }
++        drag(&mut h, first, last);
++        let cells = h.state().session.active().unwrap().selection.cells;
++        assert_eq!((cells, place(&h)), (Some((id, (0, 0), (1, 1))), before), "with the caret in a cell first: {caret_first}");
++        key(&mut h, Key::B, Modifiers::COMMAND);
++        h.run_steps(2);
++        assert_eq!(bold(&h, id), [(0, 0), (0, 1), (1, 0), (1, 1)]);
++        // Merging takes the block too, by its button.
++        let end = on_screen(&h, 600.0, 125.0);
++        drag(&mut h, first, end);
++        h.state_mut().ui.tab = "Layout".into();
++        h.run_steps(3);
++        let merge = h.get_all_by_role(Role::Button).find(|node| node.accesskit_node().label().is_some_and(|label| label.starts_with("Merge"))).unwrap();
++        let at = merge.rect().center();
++        click(&mut h, at);
++        let state = h.state().session.active().unwrap();
++        let ShapeKind::Table(table) = &state.shape(id).unwrap().kind else { panic!("no table") };
++        assert_eq!(table.cell(0, 0).unwrap().grid_span, 3, "with the caret in a cell first: {caret_first}");
++        // Typing goes into the merged cell, whole syllables.
++        assert_eq!(hangul(&mut h), Vec::<String>::new());
++        let state = h.state().session.active().unwrap();
++        let ShapeKind::Table(table) = &state.shape(id).unwrap().kind else { panic!("no table") };
++        assert_eq!(table.cell(0, 0).unwrap().text.text(), "한글");
++    }
++}
++
++#[test]
++fn shift_click_selects_cells_from_the_caret() {
++    let (mut h, id) = with_table();
++    let (first, last) = (on_screen(&h, 130.0, 125.0), on_screen(&h, 600.0, 175.0));
++    click(&mut h, first);
++    h.input_mut().time = Some(h.ctx.input(|input| input.time) + 2.0);
++    for pressed in [true, false] {
++        frame(&mut h, [Event::PointerMoved(last), Event::PointerButton { pos: last, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT }]);
++    }
++    settle(&mut h);
++    assert_eq!(h.state().session.active().unwrap().selection.cells, Some((id, (0, 0), (1, 2))));
++}
++
++/// A drag that comes back to its cell selects text there again, and one inside the cell never selects cells.
++#[test]
++fn a_drag_inside_a_cell_selects_its_text() {
++    let (mut h, _) = with_table();
++    let (from, inside, outside) = (on_screen(&h, 110.0, 125.0), on_screen(&h, 230.0, 125.0), on_screen(&h, 400.0, 125.0));
++    click(&mut h, from);
++    for past in [inside, outside] {
++        h.input_mut().time = Some(h.ctx.input(|input| input.time) + 2.0);
++        button(&mut h, from, true);
++        for at in [past, inside] {
++            frame(&mut h, [Event::PointerMoved(at)]);
++            frame(&mut h, []);
++        }
++        button(&mut h, inside, false);
++        h.run_steps(3);
++        let selection = &h.state().session.active().unwrap().selection;
++        assert_eq!(selection.cells, None);
++        assert_eq!(selection.text.as_ref().map(|t| (t.cell, t.ordered())), Some((Some((0, 0)), ((0, 0), (0, 2)))));
++    }
++}
++
++#[test]
++fn a_new_slide_takes_what_is_typed_in_its_title() {
++    let mut h = deck();
++    key(&mut h, Key::M, Modifiers::COMMAND);
++    h.run_steps(2);
++    assert_eq!(h.state().session.active().unwrap().selection.slide, 1, "Ctrl+M adds a slide");
++    assert_eq!(hangul(&mut h), Vec::<String>::new());
++    assert_eq!(slide_text(&h), "한글|");
++    // Ctrl+Enter goes on to the body, and from there to another slide.
++    key(&mut h, Key::Enter, Modifiers::COMMAND);
++    h.run_steps(3);
++    assert_eq!(hangul(&mut h), Vec::<String>::new());
++    assert_eq!(slide_text(&h), "한글|한글");
++    key(&mut h, Key::Enter, Modifiers::COMMAND);
++    h.run_steps(3);
++    assert_eq!(h.state().session.active().unwrap().selection.slide, 2);
++    assert_eq!(hangul(&mut h), Vec::<String>::new());
++    assert_eq!(slide_text(&h), "한글|");
++}
++
++/// Enter on a slide of the list started the slide show.
++#[test]
++fn enter_in_the_slide_list_adds_a_slide_behind_the_one_picked() {
++    let mut h = deck();
++    run(&mut h, "slide.new", json!({"title": "둘째"}));
++    h.run_steps(3);
++    let tile = h.get_by_role_and_label(Role::ListItem, "1").rect().center();
++    click(&mut h, tile);
++    key(&mut h, Key::Enter, Modifiers::NONE);
++    settle(&mut h);
++    assert!(h.state().show.is_none());
++    let state = h.state().session.active().unwrap();
++    assert_eq!((state.doc.slides.len(), state.selection.slide), (3, 1));
++    assert_eq!(hangul(&mut h), Vec::<String>::new());
++    assert_eq!(slide_text(&h), "한글|");
++}
++
++#[test]
++fn a_text_box_waits_for_its_place() {
++    for (typed_at_once, picked_before) in [(false, false), (true, false), (true, true)] {
++        let mut h = deck();
++        run(&mut h, "slide.new", json!({"layout": "blank"}));
++        if picked_before {
++            run(&mut h, "insert.textBox", json!({"rect": [50, 50, 100, 30], "text": "앞"}));
++        }
++        run(&mut h, "tool.set", json!({"kind": "textBox"}));
++        h.run_steps(3);
++        if !typed_at_once {
++            let at = on_screen(&h, 200.0, 300.0);
++            click(&mut h, at);
++        }
++        assert_eq!(hangul(&mut h), Vec::<String>::new(), "typed at once: {typed_at_once}");
++        assert_eq!(slide_text(&h), if picked_before { "앞|한글" } else { "한글" });
++        if !typed_at_once {
++            let x = h.state().session.active().unwrap().shapes()[0].xfrm.unwrap();
++            assert!((x.x - 200.0).abs() < 1.0 && (x.y - 300.0).abs() < 1.0, "{x:?}");
++        }
++    }
++}
++
++#[test]
++fn a_chart_title_is_changed_and_removed() {
++    let mut h = deck();
++    h.state_mut().ui.tab = "Insert".into();
++    h.run_steps(3);
++    let button = h.get_by_role_and_label(Role::Button, "Chart").rect().center();
++    click(&mut h, button);
++    let row = h.get_all_by_role(Role::MenuItem).next().unwrap().rect().center();
++    click(&mut h, row);
++    let id = h.state().session.active().unwrap().selection.shapes[0];
++    let tab = h.get_by_role_and_label(Role::Tab, "Chart Design").rect().center();
++    click(&mut h, tab);
++    let title = |h: &App| match &h.state().session.active().unwrap().shape(id).unwrap().kind {
++        ShapeKind::Chart(chart) => chart.title.clone(),
++        _ => panic!("no chart"),
++    };
++    for (typed, then) in [(true, Some("한글".to_owned())), (false, None)] {
++        let field = field(&h, "Chart Title", &[Role::TextInput]);
++        click(&mut h, field);
++        key(&mut h, Key::A, Modifiers::COMMAND);
++        if typed {
++            assert_eq!(hangul(&mut h), Vec::<String>::new());
++        } else {
++            key(&mut h, Key::Delete, Modifiers::NONE);
++        }
++        key(&mut h, Key::Enter, Modifiers::NONE);
++        h.run_steps(3);
++        assert_eq!(title(&h), then);
++    }
++}
++
++/// Enter in the address answers the link window, and the address is saved with a scheme.
++#[test]
++fn enter_answers_the_link_window() {
++    let mut h = deck();
++    let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++    run(&mut h, "text.edit", json!({"id": title}));
++    run(&mut h, "text.insert", json!({"text": "네이버"}));
++    run(&mut h, "text.selectAll", json!({}));
++    h.run_steps(2);
++    key(&mut h, Key::K, Modifiers::COMMAND);
++    settle(&mut h);
++    let open = |h: &App| h.query_by_role_and_label(Role::Button, "OK").is_some();
++    assert!(open(&h));
++    key(&mut h, Key::A, Modifiers::COMMAND);
++    frame(&mut h, [Event::Text("www.naver.com".into())]);
++    key(&mut h, Key::Enter, Modifiers::NONE);
++    settle(&mut h);
++    assert!(!open(&h));
++    let state = h.state().session.active().unwrap();
++    let text = state.doc.slides[0].shapes[0].text.as_ref().unwrap();
++    let link = format!("{:?}", text.paragraphs[0].runs[0].props.link);
++    assert!(text.text() == "네이버" && link.contains("\"http://www.naver.com\""), "{link}");
++}
+diff --git a/crates/ui-egui/src/ime_tests.rs b/crates/ui-egui/src/ime_tests.rs
+index c6ec9ba62c8309cd77485ed30873a9cd4e3883e4..9be1f515488e798286c3ab9912b41f33bf2ddd3d 100644
+--- a/crates/ui-egui/src/ime_tests.rs
++++ b/crates/ui-egui/src/ime_tests.rs
+@@ -30,7 +30,6 @@ fn undo_len(app: &SlideApp) -> usize {
+ #[test]
+ fn korean_composes_in_a_slide_text_box() {
+     let mut h = harness(Session::with_new());
+-    assert!(!crate::app::composition::asked_for(&h.ctx));
+     let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
+     let original = title_text(h.state());
+     h.state_mut().run("text.edit", json!({"id": title})).unwrap();
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 49200ead717768a910edde7084d28169db30d71b..718858aa3e5dca3285ff7492da6aa7fe9e375104 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -213,6 +213,8 @@ pub struct SlideApp {
+     pub(crate) canvas_menu: Option<canvas::context_menu::CanvasMenu>,
+     /// Optional motion-mode request for the text editor host: `Some(false)` turns the caret blink off.
+     pub(crate) caret_blink: Option<bool>,
++    /// A drag from a cell's text editor has left the cell and selects cells (`canvas::cell_drag`).
++    pub(crate) cell_drag: bool,
+     /// The input method context of the selected shape the canvas composes for (`text_host::show_selection_ime`).
+     pub(crate) selection_ime: egui::ime_context::ImeContextTracker,
+     /// A paste that waits for the browser's clipboard (`app::clipboard`).
+@@ -312,6 +314,8 @@ mod huge_deck_tests;
+ #[cfg(test)]
+ mod composition_tests;
+ #[cfg(test)]
++mod everyday_tests;
++#[cfg(test)]
+ mod document_keyboard_tests;
+ #[cfg(test)]
+ mod ime_tests;
+diff --git a/crates/ui-egui/src/panels/thumbs.rs b/crates/ui-egui/src/panels/thumbs.rs
+index 0bab887412c59ce625bf841b6451b057c40e7a9b..a127d46d6fc6ad68debcaa709fe48a1a93e93fa0 100644
+--- a/crates/ui-egui/src/panels/thumbs.rs
++++ b/crates/ui-egui/src/panels/thumbs.rs
+@@ -147,6 +147,11 @@ pub(crate) fn body(app: &mut SlideApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
+             CollectionEvent::Activate(NEW_SLIDE) => {
+                 let _ = app.run("slide.new", json!({}));
+             }
++            // Enter (no click then) adds a slide behind this one, as in PowerPoint; a double click shows it.
++            CollectionEvent::Activate(key) if !ui.input(|input| input.pointer.any_released()) => {
++                let _ = app.run("slide.go", json!({"id": key}));
++                let _ = app.run("slide.new", json!({}));
++            }
+             CollectionEvent::Activate(key) => {
+                 if let Some(at) = doc.slides.iter().position(|slide| u64::from(slide.id.0) == key) {
+                     app.start_show(at, false);
+diff --git a/crates/ui-egui/src/ribbon/chart.rs b/crates/ui-egui/src/ribbon/chart.rs
+index df0ab0a446342f3a2a3c6643e2a20469a90430db..8b6a071b70d0dbde8147b3d144d78a7534fc11a0 100644
+--- a/crates/ui-egui/src/ribbon/chart.rs
++++ b/crates/ui-egui/src/ribbon/chart.rs
+@@ -4,8 +4,11 @@ use super::{Icon, SlideApp, json};
+ use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button};
+ use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
++use craft::ui::contract::{Bind, Gap};
+ use craft::ui::controls::disclosure::DisclosureGlyph;
+-use craft::ui::display::Divider;
++use craft::ui::text::TextField;
++use craft::ui::display::{Divider, Text};
++use craft::ui::layout_components::Stack;
+ use craft::ui::menu::{Menu, MenuItem};
+ use craft::ui::runtime::commands::CommandRef;
+ 
+@@ -39,5 +42,24 @@ pub(crate) fn chart_design(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+             .arrangement(Arrangement::Stacked)
+             .show(ui);
+     });
++    row.group(RibbonGroup::new("chart.title", tl!("Chart Title"), Icon::TextBox.id().into()), |ui| {
++        let chart = app.session.active().and_then(|st| match st.selection.shapes[..] {
++            [id] => match &st.shape(id)?.kind {
++                deckcraft_model::ShapeKind::Chart(chart) => Some((id, chart.title.clone().unwrap_or_default())),
++                _ => None,
++            },
++            _ => None,
++        });
++        let Some((id, title)) = chart else { return };
++        // An empty field is a chart without a title.
++        let field = Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
++            Text::new(tl!("Chart Title")).show(ui);
++            TextField::new(tl!("Chart Title"), Bind::given(title.clone())).id_salt(id.0).placeholder(tl!("No title")).show(ui)
++        });
++        if let Some(text) = field.inner.as_ref().and_then(|field| field.events.committed()).filter(|text| **text != title) {
++            let title = (!text.trim().is_empty()).then(|| text.trim());
++            let _ = app.run("chart.options", json!({"id": id.0, "title": title}));
++        }
++    });
+     arrange_group(app, row);
+ }
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index f84b0b4ff1d2dfc1e601a4d09217e58e9388f075..7b587d5869df53f89c9a7ba930076fa2cec5ca2a 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -159,7 +159,9 @@ fn font(app: &mut SlideApp, ui: &mut Ui, state: &Value) {
+                 .enabled(commands::resolve(ui.ctx(), "format.font").enabled)
+                 .show(ui);
+             if let Some(family) = picked.host_picked.as_ref().or(picked.picked.as_ref()).or_else(|| picked.edit.events.committed()) {
+-                let _ = app.run("format.font", json!({"family": family}));
++                // Hangul is drawn in the run's East Asian typeface. A deck made elsewhere names one, and with only the Latin
++                // one replaced the text stayed as it was, here and in PowerPoint.
++                let _ = app.run("format.font", json!({"family": family, "eastAsia": family}));
+             }
+             // Actions have their own index: action 0 is Rescan even with two theme faces and many families.
+             if picked.action == Some(0) {
+@@ -415,7 +417,7 @@ fn drawing(app: &mut SlideApp, ui: &mut Ui) {
+             let _ = app.run("tool.set", json!({"kind": "shape", "preset": preset}));
+         }
+     });
+-    Button::command("insert.textBox").label(Word::plain(tl!("Text Box"))).icon(Icon::TextBox.id()).arrangement(Arrangement::Stacked).show(ui);
++    Button::command(super::states::tool_ref(&deckcraft_engine::ToolKind::TextBox, false)).label(Word::plain(tl!("Text Box"))).icon(Icon::TextBox.id()).arrangement(Arrangement::Stacked).show(ui);
+     let arrange = Button::new(Word::plain(tl!("Arrange")))
+         .icon(Icon::Arrange.id())
+         .arrangement(Arrangement::Stacked)
+diff --git a/crates/ui-egui/src/ribbon/insert.rs b/crates/ui-egui/src/ribbon/insert.rs
+index 8fa9d4a7fe857f7ef60c04098dfabc93d01c4937..7b5e250ab2fb4f6a20d2368d523e26bfe780174c 100644
+--- a/crates/ui-egui/src/ribbon/insert.rs
++++ b/crates/ui-egui/src/ribbon/insert.rs
+@@ -114,7 +114,7 @@ pub(crate) fn insert(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+             })
+             .collect();
+         if let Some(kind) = Menu::new("Chart types").opened_by(&chart.response, Trigger::Click).pick(ui, &entries).picked {
+-            let _ = app.run("insert.chart", json!({"type": kind}));
++            let _ = app.run("insert.chart", json!({"type": kind, "title": tl!("Chart Title")}));
+         }
+     });
+     row.group(RibbonGroup::new("links", tl!("Links"), Icon::Link.id().into()), |ui| {
+@@ -163,7 +163,7 @@ pub(crate) fn insert(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+             .show(ui);
+     });
+     row.group(RibbonGroup::new("text", tl!("Text"), Icon::TextBox.id().into()), |ui| {
+-        Button::command("insert.textBox").icon(Icon::TextBox.id()).arrangement(Arrangement::Stacked).show(ui);
++        Button::command(states::tool_ref(&ToolKind::TextBox, false)).label(tl!("Text Box")).icon(Icon::TextBox.id()).arrangement(Arrangement::Stacked).show(ui);
+         Button::command(CommandRef::with_params("app.dialog", json!({"id": "headerFooter"})))
+             .label(crate::i18n::t_flat("Header & Footer"))
+             .icon(Icon::HeaderFooter.id())
+diff --git a/crates/ui-egui/src/ribbon/shape_format.rs b/crates/ui-egui/src/ribbon/shape_format.rs
+index c7b71a43362e4472337219fe2b2dca60ab12ee3e..41848576c34a9eaf53d34b4adf8fce9039e96e59 100644
+--- a/crates/ui-egui/src/ribbon/shape_format.rs
++++ b/crates/ui-egui/src/ribbon/shape_format.rs
+@@ -96,7 +96,7 @@ pub(crate) fn shape_format(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+                 let _ = app.run("tool.set", json!({"kind": "shape", "preset": preset}));
+             }
+         });
+-        Button::command("insert.textBox").icon(Icon::TextBox.id()).label(tl!("Text Box")).arrangement(Arrangement::Stacked).show(ui);
++        Button::command(super::states::tool_ref(&deckcraft_engine::ToolKind::TextBox, false)).icon(Icon::TextBox.id()).label(tl!("Text Box")).arrangement(Arrangement::Stacked).show(ui);
+         let response = Button::new(crate::i18n::t_flat("Edit Shape"))
+             .icon(Icon::EditShape.id())
+             .arrangement(Arrangement::Stacked)
+diff --git a/crates/ui-egui/src/ribbon/table.rs b/crates/ui-egui/src/ribbon/table.rs
+index 6b57e0b47a5911e4ab151b93311409435d488dbf..bf2e730a42a8d638ac55d13f99461c6d63264232 100644
+--- a/crates/ui-egui/src/ribbon/table.rs
++++ b/crates/ui-egui/src/ribbon/table.rs
+@@ -267,7 +267,9 @@ pub(crate) fn table_layout(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+     });
+     row.group(RibbonGroup::new("table.merge", tl!("Merge"), Icon::MergeCells.id().into()), |ui| {
+         for (icon, label, id) in [(Icon::MergeCells, "Merge\nCells", "table.merge"), (Icon::SplitCells, "Split\nCells", "table.split")] {
+-            Button::command(id).icon(icon.id()).label(tl!(label)).arrangement(Arrangement::Stacked).show(ui);
++            // One cell has nothing to merge with.
++            let on = id != "table.merge" || app.session.active().is_some_and(|st| st.selection.cells.is_some_and(|(_, from, to)| from != to));
++            Button::command(id).icon(icon.id()).label(tl!(label)).arrangement(Arrangement::Stacked).enabled(on).show(ui);
+         }
+     });
+     row.group(RibbonGroup::new("table.distribute", tl!("Cell Size"), Icon::DistributeV.id().into()), |ui| {
+diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
+index a671d7e88f6ee78ca937155c7abd94f450677af8..c5373990a6e65259437079f476047eefcf9193b5 100644
+--- a/crates/ui-egui/src/tests.rs
++++ b/crates/ui-egui/src/tests.rs
+@@ -1848,7 +1848,8 @@ fn alt_digit_runs_a_quick_access_slot_unless_text_is_edited() {
+             "mac={mac}, editing={editing}, backstage={backstage}, key={key:?}"
+         );
+         let after = serde_json::to_value(&h.state().session.active().unwrap().doc).unwrap();
+-        if editing {
++        // (On a Mac Alt with a digit is a letter, and with nothing selected the empty title takes it.)
++        if editing || mac {
+             // The framework composes a top-row Alt code into the text being edited (craft-libs alt_code, the suite's
+             // rule since the sync); what this guards is that the slot does not run, and only the edited text changes.
+             let title = |doc: &serde_json::Value| doc["slides"][0]["shapes"][0].clone();

@@ -1,0 +1,254 @@
+- The right password after a wrong one opens the document: the prompt asked again had lost what its answer does.
+- A document of the page the user gives up (its password, Save Changes) tells the page `gpv:replaced`.
+- What an old Word file (.doc) lost is said in a dialog. The status bar cut the line off, and took it away.
+
+---
+diff --git a/crates/ui-egui/src/dialogs/host.rs b/crates/ui-egui/src/dialogs/host.rs
+index c33d2a125bce8553b358a31335467f0bebaa1327..eb83eed066fceb6393099e96571091580ad3608e 100644
+--- a/crates/ui-egui/src/dialogs/host.rs
++++ b/crates/ui-egui/src/dialogs/host.rs
+@@ -74,16 +74,22 @@ fn open_node<D: StackDialog + 'static>(app: &mut WordApp, parent: Option<DialogI
+     }
+ }
+ 
++/// One registration of hooks: a dialog asked again under the same id (a wrong password) has new ones.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Registration(u64);
++
+ /// Replaces the hooks of `id` with `entries`; the last entry settles first.
+ fn register(app: &mut WordApp, id: DialogId, entries: &[DialogHooks]) {
+-    app.dialog_hooks.retain(|(held, _)| *held != id);
+-    app.dialog_hooks.extend(entries.iter().map(|hooks| (id, *hooks)));
++    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let registration = Registration(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
++    app.dialog_hooks.retain(|(held, ..)| *held != id);
++    app.dialog_hooks.extend(entries.iter().map(|hooks| (id, *hooks, registration)));
+ }
+ 
+ /// Runs every `prepare` hook; once per window pass, before `DialogHost::run`.
+ pub(crate) fn prepare(app: &mut WordApp) {
+     let todo: Vec<(DialogId, fn(&mut WordApp, DialogId))> =
+-        app.dialog_hooks.iter().filter_map(|(id, hooks)| hooks.prepare.map(|run| (*id, run))).collect();
++        app.dialog_hooks.iter().filter_map(|(id, hooks, _)| hooks.prepare.map(|run| (*id, run))).collect();
+     for (id, run) in todo {
+         run(app, id);
+     }
+@@ -94,9 +100,9 @@ pub(crate) fn prepare(app: &mut WordApp) {
+ pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
+     let window = app.windows.shown();
+     let snapshot = app.dialog_hooks.clone();
+-    let mut done = vec![false; snapshot.len()];
+-    for (at, (id, hooks)) in snapshot.iter().enumerate().rev() {
+-        if let Some(flag) = done.get_mut(at) {
++    let mut spent = vec![false; snapshot.len()];
++    for (at, (id, hooks, _)) in snapshot.iter().enumerate().rev() {
++        if let Some(flag) = spent.get_mut(at) {
+             *flag = (hooks.settle)(app, ctx, *id) == Settle::Done;
+         }
+         // A command can open a new document window. Its hooks belong to that window.
+@@ -104,10 +110,12 @@ pub(crate) fn settle(app: &mut WordApp, ctx: &Context) {
+             return;
+         }
+     }
+-    let added = app.dialog_hooks.split_off(snapshot.len().min(app.dialog_hooks.len()));
+     let open: Vec<DialogId> = app.dialog_host.open_dialogs().into_iter().map(|dialog| dialog.id).collect();
+-    app.dialog_hooks =
+-        snapshot.into_iter().zip(done).filter(|((id, _), finished)| !*finished && open.contains(id)).map(|(entry, _)| entry).chain(added).collect();
++    // Hooks registered while these settled stay, whatever dialog they are for: the prompt a wrong password opens again
++    // has the id of the one just answered.
++    let added: Vec<_> = app.dialog_hooks.drain(..).filter(|(.., new)| snapshot.iter().all(|(.., old)| old != new)).collect();
++    let kept = snapshot.into_iter().zip(spent).filter(|((id, ..), spent)| !*spent && open.contains(id)).map(|(entry, _)| entry);
++    app.dialog_hooks = kept.filter(|(id, ..)| added.iter().all(|(new, ..)| new != id)).chain(added.iter().copied()).collect();
+ }
+ 
+ /// Cancels every open dialog, the top one first, lets their hooks take the cancelled results and forgets the ribbon's
+diff --git a/crates/ui-egui/src/dialogs/prompts.rs b/crates/ui-egui/src/dialogs/prompts.rs
+index dde94fa4449dea5acdb638d75776b02f97dda982..d647c664089d9e943b6246dcf5c40b1973033083 100644
+--- a/crates/ui-egui/src/dialogs/prompts.rs
++++ b/crates/ui-egui/src/dialogs/prompts.rs
+@@ -148,6 +148,23 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
+     Settle::Done
+ }
+ 
++/// Says what a document from the old Word format may have lost: more than the status bar has room for, and the reader
++/// has to know it before relying on the text.
++pub(crate) fn open_old_format_note(app: &mut WordApp, name: &str) -> DialogId {
++    let prompt = StandardPrompt::custom(crate::i18n::fmt(tl!("{name} was converted from the old Word format."), &[("name", name)]))
++        .title(tl!("Old Word format"))
++        .paragraph(tl!(
++            "Pictures, comments, bookmarks and some fields may be missing here. The original file stays as it is: saving makes a new Word document."
++        ))
++        .button(PromptChoice::Proceed, tl!("OK"));
++    open_with(app, None, Keyed::new("oldWordFormat", prompt), DialogHooks { prepare: None, settle: settle_note })
++}
++
++/// A note has no answer: closed is read.
++fn settle_note(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
++    if app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id).is_some() { Settle::Done } else { Settle::Keep }
++}
++
+ /// Asks whether to discard recovery copy `id` of the document called `name`.
+ pub(crate) fn open_discard_recovery(app: &mut WordApp, id: &str, name: &str) -> DialogId {
+     let prompt = StandardPrompt::custom(crate::i18n::fmt(tl!("Discard the recovery copy of {name}?"), &[("name", name)]))
+diff --git a/crates/ui-egui/src/host_page.rs b/crates/ui-egui/src/host_page.rs
+index 49728e647c0f0bb880487a41f73b3f8b6f547323..bc47000b4e75f45a8d7d521045ceeabfa3d70cde 100644
+--- a/crates/ui-egui/src/host_page.rs
++++ b/crates/ui-egui/src/host_page.rs
+@@ -48,6 +48,8 @@ pub struct HostPage {
+     /// The document in the window as the page knows it, and the one it sent.
+     shown: Option<u64>,
+     from_page: Option<u64>,
++    /// The page sent a document that is neither open nor refused yet: a question about it is on screen.
++    awaited: bool,
+ }
+ 
+ /// A save the page was given.
+@@ -72,7 +74,7 @@ pub(crate) struct SaveTarget {
+ impl HostPage {
+     /// A page that hears `messages`. It holds no file yet.
+     pub fn new(messages: PageMessages) -> Self {
+-        HostPage { messages, files: HashMap::new(), sent: HashMap::new(), texts: HashMap::new(), shown: None, from_page: None }
++        HostPage { messages, files: HashMap::new(), sent: HashMap::new(), texts: HashMap::new(), shown: None, from_page: None, awaited: false }
+     }
+ 
+     /// The page holds `document` as the file `name` now: it sent the file, or was asked to store it.
+@@ -262,6 +264,9 @@ impl WordApp {
+                 None => page.texts.remove(name),
+             };
+         }
++        if let Some(page) = &mut self.services.host_page {
++            page.awaited = true;
++        }
+         // A failure is reported by name where a failed open always is.
+         let _ = self.run("file.open", json!({"path": name, "data": data, "fromHost": true}));
+         // The page of the document, or the status bar with the reason.
+@@ -274,6 +279,9 @@ impl WordApp {
+         let from_host = params.get("fromHost").and_then(Value::as_bool) == Some(true);
+         let document = self.session.document_id();
+         let Some(page) = self.services.host_page.as_mut() else { return };
++        if from_host {
++            page.awaited = false;
++        }
+         if let Some(message) = message {
+             (page.messages.notice)(message);
+             if from_host {
+@@ -283,17 +291,20 @@ impl WordApp {
+         } else if from_host && let Some(name) = params.get("path").and_then(Value::as_str) {
+             page.sent_document(name, document);
+             if matches!(extension(name).as_str(), "doc" | "dot") {
+-                self.status_long(tl!(
+-                    "Opened from the old Word format. Comments, bookmarks and some fields may be missing here; the original file stays as it is."
+-                ));
++                crate::dialogs::prompts::open_old_format_note(self, name);
+             }
+         }
+     }
+ 
+     /// Tells the page when the window no longer shows the document of its file: after New, a template, a dropped file or
+-    /// Close. Called every frame.
++    /// Close, or when the user gave up the one it sent (its password, Save Changes). Called every frame.
+     pub(crate) fn tell_page_of_replacement(&mut self) {
+         let shown = self.has_document().then(|| self.session.document_id());
++        let asking = self.closing.is_some() || !self.dialog_host.is_empty();
++        if let Some(page) = self.services.host_page.as_mut().filter(|p| p.awaited && !asking) {
++            page.awaited = false;
++            (page.messages.replaced)();
++        }
+         if let Some(page) = self.services.host_page.as_mut().filter(|p| p.shown != shown) {
+             page.shown = shown;
+             if shown.is_none() || shown != page.from_page {
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 3510885527ed85347af16157c5940ad6e3f20fe8..f6faa52047debee0f08ec93e9c0a4b803973c69f 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -589,7 +589,7 @@ pub struct WordApp {
+     /// The dialogs this window has open.
+     pub dialog_host: craft::ui::dialog::DialogHost,
+     /// What the window's dialogs ask of the app, by dialog.
+-    pub(crate) dialog_hooks: Vec<(craft::ui::dialog::DialogId, dialogs::host::DialogHooks)>,
++    pub(crate) dialog_hooks: Vec<(craft::ui::dialog::DialogId, dialogs::host::DialogHooks, dialogs::host::Registration)>,
+     /// A finished child form's answer for its parent form, by parent dialog and form key; the parent's pass takes it.
+     pub(crate) dialog_answers: Vec<(craft::ui::dialog::DialogId, String, serde_json::Value)>,
+     /// Field gestures as undo steps ([`undo_marks`]).
+diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
+index 3130188fad392affa2841ecc31ee0d90657002bd..a5e2a4745bf3314e2d9d3a0f2d705fa1da79ef8a 100644
+--- a/crates/ui-egui/src/tests.rs
++++ b/crates/ui-egui/src/tests.rs
+@@ -4917,3 +4917,64 @@ fn autosave_leaves_a_file_another_program_changed() {
+     assert!(a.session.dirty);
+     let _ = std::fs::remove_dir_all(&dir);
+ }
++
++/// A protected document the page sent: a wrong password asks again and the right one then opens it as the page's file;
++/// giving up tells the page that the window has no file.
++#[test]
++fn a_protected_document_of_the_page_opens_after_a_wrong_password_or_is_given_up() {
++    let page = |answers: &[Option<&str>]| {
++        let (mut a, got) = host_app(false);
++        let replaced = std::rc::Rc::new(std::cell::Cell::new(0));
++        let heard = replaced.clone();
++        let messages = crate::host_page::PageMessages { replaced: Box::new(move || heard.set(heard.get() + 1)), ..Default::default() };
++        a.services.host_page = Some(crate::host_page::HostPage::new(messages));
++        a.session.one_document = true;
++        a.session.dirty = false;
++        let bytes = wordcraft_engine::io::save_bytes_with("secret.docx", &typed().session.doc, Some("1234"), &Default::default()).unwrap();
++        // The window's own first document.
++        a.tell_page_of_replacement();
++        replaced.set(0);
++        a.open_from_page("secret.docx", &bytes);
++        let mut h = harness(a);
++        h.run_steps(4);
++        assert_eq!(replaced.get(), 0, "the question is on screen");
++        for answer in answers {
++            assert!(!h.state().dialog_host.is_empty(), "a password is asked for");
++            match answer {
++                Some(password) => {
++                    h.event(egui::Event::Text((*password).to_string()));
++                    h.run_steps(2);
++                    h.key_press(egui::Key::Enter);
++                }
++                None => h.key_press(egui::Key::Escape),
++            }
++            h.run_steps(8);
++        }
++        assert!(h.state().dialog_host.is_empty(), "nothing is asked any more");
++        (h, replaced.get(), got)
++    };
++    let (mut h, replaced, got) = page(&[Some("9999"), Some("0000"), Some("1234")]);
++    assert_eq!((h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), replaced), (typed().session.doc.plain_text(wordcraft_doc::StoryRef::Body), 0));
++    h.state_mut().execute("file.save", json!({})).unwrap();
++    assert_eq!(got.borrow().iter().map(|(n, s, _)| (n.clone(), *s)).collect::<Vec<_>>(), [("secret.docx".to_string(), false)], "the page's own file");
++    assert_eq!(page(&[None]).1, 1, "cancelled at once");
++    assert_eq!(page(&[Some("9999"), None]).1, 1, "cancelled after a wrong password");
++}
++
++/// What the old Word format loses is said in a note that stays until it is read, not on the status bar.
++#[test]
++fn a_document_in_the_old_word_format_says_what_it_lost() {
++    let (mut a, _) = host_app(false);
++    a.services.host_page = Some(crate::host_page::HostPage::new(Default::default()));
++    a.session.dirty = false;
++    let params = json!({"path": "old.doc", "fromHost": true});
++    a.note_open_from_page(&params, None);
++    let mut h = harness(a);
++    h.run_steps(4);
++    assert!(h.query_by_label_contains("Pictures, comments, bookmarks").is_some(), "the note");
++    h.key_press(egui::Key::Enter);
++    h.run_steps(6);
++    assert!(h.state().dialog_host.is_empty(), "read");
++    let ctx = h.ctx.clone();
++    assert!(h.state().canvas.focused(&ctx), "typing goes to the page");
++}
+diff --git a/crates/ui-egui/src/window_ui.rs b/crates/ui-egui/src/window_ui.rs
+index 023be008fcc3b602326180eaf8469c7231b31c5c..7c35f2d875d2941ea1aa0e0c61be2388866c8209 100644
+--- a/crates/ui-egui/src/window_ui.rs
++++ b/crates/ui-egui/src/window_ui.rs
+@@ -49,7 +49,7 @@ pub(crate) struct WindowUi {
+     pub(crate) backstage_state: backstage::BackstageState,
+     pub(crate) chrome: chrome::ChromeOpen,
+     pub(crate) dialog_host: craft::ui::dialog::DialogHost,
+-    pub(crate) dialog_hooks: Vec<(craft::ui::dialog::DialogId, dialogs::host::DialogHooks)>,
++    pub(crate) dialog_hooks: Vec<(craft::ui::dialog::DialogId, dialogs::host::DialogHooks, dialogs::host::Registration)>,
+     pub(crate) dialog_answers: Vec<(craft::ui::dialog::DialogId, String, serde_json::Value)>,
+     pub(crate) edits: craft::ui::edit::GestureHost<WordApp>,
+     pub(crate) edits_gesture: Option<(craft::behavior::GestureId, bool)>,

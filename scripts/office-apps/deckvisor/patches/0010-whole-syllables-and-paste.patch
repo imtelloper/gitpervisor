@@ -1,0 +1,2120 @@
+No syllable is cut, open lists have the keys, and pasting works everywhere.
+
+- crates/ui-egui/src/app/composition.rs: one egui plugin has the last word on every frame's output. The browser composes in a hidden field that eframe
+  leaves or empties when a frame names no place for text or egui asks for an end; both happened with the first letter typed on a selected shape,
+  after Animation Preview and beside the slide list, and an input method then wrote "ㅏㄴ글" for 한글. `ime` is never `None` now, and while a
+  composition runs nothing interrupts it. A field craft-ui wants replaced meanwhile is answered as replaced: the next event spells the whole syllable.
+- app/after_click.rs: keys wait three frames behind a click. End within 25 ms of the click into a text went to the slide and left the keyboard dead.
+- app/document_keyboard.rs: the speaker notes are the document while they were typed in last, so a click on a button gives the keyboard back to them.
+  A list that is open has the keys, and a row picked with the mouse ends the field it belongs to.
+- Goes with patches-craft-libs/0002: craft-ui-contract comes from ../craft-libs-deckvisor.
+- Pasting: apps/deckcraft-web/src/clipboard.rs reads the browser's paste event with its HTML and pictures (eframe passes on text only) and asks
+  `navigator.clipboard` for the ribbon, the menus and Paste Special, which did nothing or knew only what was copied here. paste_order.rs keeps the
+  order: what was typed before a paste goes in first.
+- app/clipboard.rs decides once for all of them what is pasted. A copy goes out as HTML with a mark (engine `Clipboard::mark`), also when it has no
+  words: a cut shape or slide without text left the clipboard as it was, and pasting gave the text another app had copied before. A copy with
+  nothing selected keeps the one before. Slides are pasted as slides also with the caret in a text.
+- Tests: composition_tests.rs, paste_tests.rs, document_keyboard_tests.rs, paste_order.rs.
+
+---
+diff --git a/Cargo.lock b/Cargo.lock
+index 087e9bee00adb6ce373916adf3bee7ad462a1e48..2e7bf4bd0f0764edc61a18b57ddfe5464bf6d833 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2041,7 +2041,6 @@ dependencies = [
+ [[package]]
+ name = "craft-ui-contract"
+ version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=c7f3ca30aba60683533097983e3a3a18eace6348#c7f3ca30aba60683533097983e3a3a18eace6348"
+ dependencies = [
+  "accesskit",
+  "craft-behavior",
+diff --git a/Cargo.toml b/Cargo.toml
+index 431eab1f3a7128910f94622475c1acbc20488b7c..9a825bc5567d89604c55dcb136ba7012115174dc 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -138,6 +138,8 @@ craft-i18n = { path = "crates/i18n" }
+ # Deckvisor's patched copy (scripts/office-apps/deckvisor/patches-craft-libs): reading and writing .pptx.
+ craft-drawingml = { path = "../craft-libs-deckvisor/crates/drawingml" }
+ craft-pptx = { path = "../craft-libs-deckvisor/crates/pptx" }
++# The same copy: text fields and the lists they open.
++craft-ui-contract = { path = "../craft-libs-deckvisor/crates/ui-contract" }
+ 
+ [patch.crates-io]
+ # BEGIN port-kit framework overrides
+diff --git a/apps/deckcraft-web/src/clipboard.rs b/apps/deckcraft-web/src/clipboard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f41f5797cde0de428fe3e2a468f04762eb18fb3f
+--- /dev/null
++++ b/apps/deckcraft-web/src/clipboard.rs
+@@ -0,0 +1,283 @@
++//! The browser's clipboard. Ctrl+C, X and V come as the browser's own `copy`, `cut` and `paste` events, which carry every
++//! format there and then; a button or a menu row has no such event, so the clipboard is asked for (`navigator.clipboard`)
++//! and the paste runs when it answers.
++//!
++//! eframe hears the same events and passes on nothing but text. The listeners here run before its own: what a paste holds
++//! beside its text waits for the frame that has eframe's `Event::Paste`, a paste without text comes whole, and a copy leaves
++//! with its formatting inside the event.
++
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::rc::Rc;
++
++use craft::platform::clipboard::{ClipboardError, Flavor, HTML, TEXT};
++use deckcraft_ui_egui::{Clipped, SlideApp};
++use wasm_bindgen::JsCast as _;
++use wasm_bindgen::prelude::{Closure, JsValue, wasm_bindgen};
++
++use crate::paste_order;
++
++#[wasm_bindgen(inline_js = r##"
++const TYPES = ["text/plain", "text/html"];
++const bytes = new TextEncoder();
++// The clipboard of the copy or cut event being handled: writing there needs no leave and is done when the event ends.
++let copying = null;
++// What this page copied and the system's clipboard has not taken: a paste takes it from here. Another program may have
++// copied something else once this window has lost the keyboard.
++let unsent = null;
++
++const parts = (texts) => texts.flatMap(([type, text]) => [type, bytes.encode(text)]);
++// An address beside a picture is the picture's: the browser's own Copy Image.
++const address = (text) => /^\s*(https?|file|data):\S*\s*$/i.test(text);
++
++export function listen(pasted) {
++  const early = (type, heard) => window.addEventListener(type, heard, { capture: true });
++  early("copy", (e) => { copying = e.clipboardData; });
++  early("cut", (e) => { copying = e.clipboardData; });
++  window.addEventListener("blur", (e) => { if (e.target === window) unsent = null; });
++  early("paste", (e) => {
++    const data = e.clipboardData;
++    if (!data) return;
++    const texts = TYPES.map((type) => [type, data.getData(type)]).filter(([, text]) => text);
++    const plain = texts.find(([type]) => type === "text/plain")?.[1] ?? "";
++    const files = [...data.files];
++    const pictures = files.filter((file) => file.type.startsWith("image/"));
++    if (!unsent && plain && !(pictures.length && address(plain))) return pasted("beside", parts(texts));
++    // eframe makes nothing of the rest: a picture, or markup alone.
++    e.preventDefault();
++    e.stopImmediatePropagation();
++    if (unsent) return pasted("whole", unsent);
++    pasted("loading", []);
++    const held = parts(texts);
++    if (files.length > pictures.length) held.push("other", new Uint8Array());
++    Promise.all(pictures.map((file) => file.arrayBuffer().then((buffer) => [file.type, new Uint8Array(buffer)])))
++      .catch((error) => { console.error("the pasted picture can't be read", error); return [["other", new Uint8Array()]]; })
++      .then((read) => pasted("whole", held.concat(...read)));
++  });
++}
++
++// Called once eframe listens too: on the same target, so it runs after eframe has handled the event.
++export function listen_last() {
++  for (const type of ["copy", "cut"]) document.addEventListener(type, () => { copying = null; });
++}
++
++export function write(texts) {
++  if (copying) {
++    for (const [type, text] of texts) copying.setData(type, text);
++    unsent = null;
++    return;
++  }
++  const mine = parts(texts);
++  unsent = mine;
++  const taken = () => { if (unsent === mine) unsent = null; };
++  const item = {};
++  for (const [type, text] of texts) item[type] = new Blob([text], { type });
++  const plain = texts.find(([type]) => type === "text/plain");
++  (async () => navigator.clipboard.write([new ClipboardItem(item)]))()
++    // A webview that takes no markup still takes the text.
++    .catch((error) => { if (!plain) throw error; return navigator.clipboard.writeText(plain[1]); })
++    .then(taken, (error) => console.warn("the copy did not reach the system's clipboard and stays in this window", error));
++}
++
++export async function read() {
++  if (unsent) return unsent;
++  const held = [];
++  try {
++    for (const item of await navigator.clipboard.read({ unsanitized: ["text/html"] }))
++      for (const type of item.types)
++        if (TYPES.includes(type) || type.startsWith("image/")) held.push(type, new Uint8Array(await (await item.getType(type)).arrayBuffer()));
++  } catch (error) {
++    // No such call in this webview, or nothing it can name. Refused reads are refused here as well.
++    const text = await navigator.clipboard.readText();
++    held.splice(0, held.length, ...(text ? ["text/plain", bytes.encode(text)] : []));
++  }
++  return held;
++}
++"##)]
++extern "C" {
++    fn listen(pasted: &Closure<dyn FnMut(String, js_sys::Array)>);
++    fn listen_last();
++    fn write(texts: js_sys::Array);
++    #[wasm_bindgen(catch)]
++    async fn read() -> Result<JsValue, JsValue>;
++}
++
++/// Largest picture pasted from the browser's clipboard.
++const MAX_PASTED_BYTES: u32 = 200 << 20;
++/// How long a paste key waits for the browser's paste event before the clipboard is asked for, in seconds.
++const EVENT_COMES: f64 = 0.3;
++/// Most pictures one paste inserts.
++const MAX_PASTED_PICTURES: usize = 20;
++
++/// What came from the browser and waits for the next frame.
++#[derive(Default)]
++struct Arrivals {
++    /// What each paste event held whose text eframe passes on as `Event::Paste`.
++    beside: VecDeque<Clipped>,
++    /// Whole contents: a paste event eframe has nothing for, or the answer to a request. `None`: the browser refused.
++    whole: VecDeque<Option<Clipped>>,
++    /// Paste events whose pictures are being read.
++    loading: usize,
++    /// The clipboard was asked for and has not answered.
++    asked: bool,
++}
++
++/// The clipboard's side of the shell.
++pub struct Clipboard {
++    arrivals: Rc<RefCell<Arrivals>>,
++    /// The events of the last frame from a paste on: it goes in once those before it have been handled.
++    later: Vec<egui::Event>,
++    /// When a paste key was pressed, on egui's clock, until its paste event has come.
++    key_at: Option<f64>,
++    /// A text field asked for the clipboard.
++    requested: bool,
++}
++
++/// The script's flat list of types and bytes.
++fn clipped(parts: &js_sys::Array) -> Clipped {
++    let mut held = Clipped::default();
++    for at in (0..parts.length()).step_by(2) {
++        let (Some(mime), Ok(data)) = (parts.get(at).as_string(), parts.get(at + 1).dyn_into::<js_sys::Uint8Array>()) else { continue };
++        let text = |data: &js_sys::Uint8Array| Some(String::from_utf8_lossy(&data.to_vec()).replace('\0', "")).filter(|text| !text.is_empty());
++        match mime.as_str() {
++            // Windows keeps text with its own line ends; the app compares it with what it copied.
++            TEXT => held.text = text(&data).map(|text| text.replace("\r\n", "\n")),
++            HTML => held.html = text(&data),
++            _ if mime.starts_with("image/") && held.pictures.len() < MAX_PASTED_PICTURES && data.length() <= MAX_PASTED_BYTES => {
++                held.pictures.push(data.to_vec());
++            }
++            _ => held.other = true,
++        }
++    }
++    held
++}
++
++impl Clipboard {
++    /// Listens to the page's paste events; `wake` asks for a frame.
++    pub fn listen(wake: impl Fn() + 'static) -> Self {
++        let arrivals: Rc<RefCell<Arrivals>> = Rc::default();
++        let into = arrivals.clone();
++        let pasted = Closure::<dyn FnMut(String, js_sys::Array)>::new(move |kind: String, parts: js_sys::Array| {
++            let mut arrivals = into.borrow_mut();
++            match kind.as_str() {
++                "beside" => arrivals.beside.push_back(clipped(&parts)),
++                "loading" => arrivals.loading += 1,
++                _ => {
++                    arrivals.loading = arrivals.loading.saturating_sub(1);
++                    arrivals.whole.push_back(Some(clipped(&parts)));
++                }
++            }
++            wake();
++        });
++        listen(&pasted);
++        // The listener lives as long as the page.
++        pasted.forget();
++        Clipboard { arrivals, later: Vec::new(), key_at: None, requested: false }
++    }
++
++    /// Call once eframe listens to the page.
++    pub fn listen_last() {
++        listen_last();
++    }
++
++    /// Before a frame: a paste for the slides runs here, with everything the clipboard holds, after the events before it and
++    /// before those behind it. What a text field takes stays egui's own event.
++    pub fn before_frame(&mut self, ctx: &egui::Context, events: &mut Vec<egui::Event>, app: &mut SlideApp) {
++        events.splice(0..0, std::mem::take(&mut self.later));
++        let is_paste_key = |event: &egui::Event| matches!(event, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt);
++        if let Some(at) = events.iter().position(is_paste_key) {
++            self.key_at = Some(ctx.input(|input| input.time));
++            // Ctrl+Shift+V. The app's own shortcut would paste a second time beside the browser's event.
++            if matches!(events[at], egui::Event::Key { modifiers, .. } if modifiers.shift) && app.pastes_on_slides(ctx) {
++                events.remove(at);
++                app.wait_for_words();
++            }
++        }
++        let whole = self.arrivals.borrow_mut().whole.pop_front();
++        if let Some(held) = whole {
++            self.arrived();
++            if app.pastes_on_slides(ctx) {
++                app.clipboard_answered(held);
++            } else {
++                app.forget_waiting_paste();
++                events.splice(0..0, held.and_then(|held| held.text).map(egui::Event::Paste));
++            }
++            ctx.request_repaint();
++        }
++        if let Some(text) = paste_order::first_paste(events, &mut self.later) {
++            self.arrived();
++            let mut arrivals = self.arrivals.borrow_mut();
++            let beside = loop {
++                match arrivals.beside.pop_front() {
++                    Some(held) if held.text.as_deref() == Some(text.as_str()) => break held,
++                    Some(_) => {}
++                    None => break Clipped { text: Some(text.clone()), ..Clipped::default() },
++                }
++            };
++            drop(arrivals);
++            if app.pastes_on_slides(ctx) {
++                app.clipboard_answered(Some(beside));
++            } else {
++                app.forget_waiting_paste();
++                events.insert(0, egui::Event::Paste(text));
++            }
++        }
++        if !self.later.is_empty() {
++            ctx.request_repaint();
++        }
++    }
++
++    fn arrived(&mut self) {
++        (self.key_at, self.requested) = (None, false);
++    }
++
++    /// After a frame: asks the browser for the clipboard when a paste of this frame needs it.
++    pub fn after_frame(&mut self, ctx: &egui::Context, app: &SlideApp) {
++        self.requested |= ctx.viewport(|v| v.commands.contains(&egui::ViewportCommand::RequestPaste));
++        let mut arrivals = self.arrivals.borrow_mut();
++        // The content of a paste event is on its way: it is the answer.
++        let comes = arrivals.loading > 0 || !arrivals.whole.is_empty() || self.later.iter().any(|event| matches!(event, egui::Event::Paste(_)));
++        if !(self.requested || app.waits_for_clipboard()) || arrivals.asked || comes {
++            return;
++        }
++        // Asked at once, the clipboard would answer beside the key's own paste event, and the text come in twice.
++        if let Some(pressed) = self.key_at {
++            let left = EVENT_COMES - (ctx.input(|input| input.time) - pressed);
++            if left > 0.0 {
++                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
++                return;
++            }
++        }
++        (self.key_at, self.requested) = (None, false);
++        arrivals.asked = true;
++        let (into, ctx) = (self.arrivals.clone(), ctx.clone());
++        wasm_bindgen_futures::spawn_local(async move {
++            let answer = read().await;
++            let mut arrivals = into.borrow_mut();
++            arrivals.asked = false;
++            let held = match answer.map(|parts| parts.unchecked_into::<js_sys::Array>()) {
++                Ok(parts) => Some(clipped(&parts)),
++                Err(e) => {
++                    log::warn!("the clipboard can't be read: {e:?}");
++                    None
++                }
++            };
++            arrivals.whole.push_back(held);
++            ctx.request_repaint();
++        });
++    }
++}
++
++/// Puts a copy on the browser's clipboard. Answers which of `copied` tells it apart later.
++pub fn copy_out(copied: &[Flavor]) -> Result<usize, ClipboardError> {
++    let texts = js_sys::Array::new();
++    for mime in [TEXT, HTML] {
++        if let Some(flavor) = copied.iter().find(|f| f.mime == mime) {
++            texts.push(&js_sys::Array::of2(&JsValue::from_str(mime), &JsValue::from_str(&String::from_utf8_lossy(&flavor.data))));
++        }
++    }
++    let kept = copied.iter().position(|f| f.mime == TEXT).or_else(|| copied.iter().position(|f| f.mime == HTML));
++    let Some(kept) = kept else { return Err(ClipboardError::NoFormat) };
++    write(texts);
++    Ok(kept)
++}
+diff --git a/apps/deckcraft-web/src/main.rs b/apps/deckcraft-web/src/main.rs
+index 460869388ce1b7241065ed16414b3cb32449284e..4dd8f3a24da396350d221c36d9827448f7b2ece6 100644
+--- a/apps/deckcraft-web/src/main.rs
++++ b/apps/deckcraft-web/src/main.rs
+@@ -3,6 +3,7 @@
+ //! Runs the same [`deckcraft_ui_egui::SlideApp`] as the desktop app through eframe's web runner, drawn with WebGL2.
+ //!
+ //! - [`host`]: the presentations the page sends and the ones the app hands back.
++//! - [`clipboard`]: the browser's clipboard, and [`paste_order`]: a paste after what was typed before it.
+ //! - [`files`]: the file service: what each save says to the page, and the browser's picker for pictures and other parts.
+ //! - [`fonts`]: the operating system's fonts, which the page reads for the app.
+ //! - [`ime_keys`]: Enter and the like right after an input method's commit.
+@@ -10,6 +11,8 @@
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ #![forbid(unsafe_code)]
+ 
++#[cfg(target_arch = "wasm32")]
++mod clipboard;
+ #[cfg(target_arch = "wasm32")]
+ mod files;
+ #[cfg(target_arch = "wasm32")]
+@@ -18,6 +21,8 @@ mod fonts;
+ mod host;
+ #[cfg(any(target_arch = "wasm32", test))]
+ mod ime_keys;
++#[cfg(any(target_arch = "wasm32", test))]
++mod paste_order;
+ #[cfg(target_arch = "wasm32")]
+ mod web;
+ 
+diff --git a/apps/deckcraft-web/src/paste_order.rs b/apps/deckcraft-web/src/paste_order.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..27c9486c56ecb927a9fa626d52c4466093a0a910
+--- /dev/null
++++ b/apps/deckcraft-web/src/paste_order.rs
+@@ -0,0 +1,63 @@
++//! A paste in the order it was typed. The shell runs a paste for the slides itself, before the frame's events reach the app, so
++//! what was typed before it needs a frame of its own: the syllable the browser commits when Ctrl+V is pressed goes in first.
++
++use egui::Event;
++
++/// Takes the first paste out of `events` and answers its text, when nothing before it has to be handled first. Else the paste
++/// and everything behind it go to `later`, for the next frame. A second paste always waits.
++pub fn first_paste(events: &mut Vec<Event>, later: &mut Vec<Event>) -> Option<String> {
++    let at = events.iter().position(|event| matches!(event, Event::Paste(_)))?;
++    if events[..at].iter().any(does_something) {
++        later.splice(0..0, events.split_off(at));
++        return None;
++    }
++    let Event::Paste(text) = events.remove(at) else { return None };
++    if let Some(next) = events.iter().position(|event| matches!(event, Event::Paste(_))) {
++        later.splice(0..0, events.split_off(next));
++    }
++    Some(text)
++}
++
++fn does_something(event: &Event) -> bool {
++    !matches!(event, Event::PointerMoved(_) | Event::PointerGone | Event::MouseMoved(_) | Event::WindowFocused(_) | Event::Key { pressed: false, .. })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use egui::{ImeEvent, Key, Modifiers};
++
++    fn paste(text: &str) -> Event {
++        Event::Paste(text.into())
++    }
++
++    fn run(events: &mut Vec<Event>, later: &mut Vec<Event>) -> Option<String> {
++        events.splice(0..0, std::mem::take(later));
++        first_paste(events, later)
++    }
++
++    #[test]
++    fn a_paste_waits_for_what_was_typed_before_it() {
++        let typed = Event::Ime(ImeEvent::Commit("한".into()));
++        let after = Event::Text("a".into());
++        let mut later = Vec::new();
++        let mut events = vec![typed.clone(), paste("x"), after.clone()];
++        assert_eq!(run(&mut events, &mut later), None);
++        assert_eq!(events, [typed]);
++        events.clear();
++        assert_eq!(run(&mut events, &mut later).as_deref(), Some("x"));
++        assert_eq!((events, later), (vec![after], vec![]));
++    }
++
++    #[test]
++    fn two_pastes_take_two_frames() {
++        let release = Event::Key { key: Key::V, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
++        let mut later = Vec::new();
++        let mut events = vec![paste("x"), release.clone(), paste("y")];
++        assert_eq!(run(&mut events, &mut later).as_deref(), Some("x"));
++        assert_eq!(events, [release]);
++        events.clear();
++        assert_eq!(run(&mut events, &mut later).as_deref(), Some("y"));
++        assert!(later.is_empty());
++    }
++}
+diff --git a/apps/deckcraft-web/src/web.rs b/apps/deckcraft-web/src/web.rs
+index 68ee41140ccb1756ffe5d65c0303a363e13a1982..9eef1e195a8e74b1714c5242db1781f0ebdec1d6 100644
+--- a/apps/deckcraft-web/src/web.rs
++++ b/apps/deckcraft-web/src/web.rs
+@@ -5,6 +5,7 @@ use std::sync::Arc;
+ 
+ use craft::host::target::ShellInfo;
+ use craft::host::{AppInfo, Host, Wake};
++use craft::platform::clipboard::{Clipboard as SystemClipboard, EventClipboard};
+ use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
+ use craft::settings::Location;
+ use craft::ui::runtime::InstallSpec;
+@@ -12,9 +13,10 @@ use craft::ui::runtime::env::SystemReader;
+ use craft::window::policy::Frame;
+ use craft::window::system::SystemWindows;
+ use deckcraft_ui_egui::page::{self, Page};
+-use deckcraft_ui_egui::{Platform, SlideApp};
++use deckcraft_ui_egui::{AfterClick, Platform, SlideApp};
+ use wasm_bindgen::{JsCast as _, JsValue};
+ 
++use crate::clipboard::{Clipboard, copy_out};
+ use crate::ime_keys::{AfterCommit, ComposedKeys, drop_passing_focus_loss};
+ use crate::{files, fonts, host};
+ 
+@@ -58,6 +60,7 @@ pub fn start() {
+         let result = eframe::WebRunner::new()
+             .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebShell::new(&cc.egui_ctx, shell, &target)?))))
+             .await;
++        Clipboard::listen_last();
+         // Ready only once the runner is up: starting can still fail after the app is made.
+         match &result {
+             Ok(()) => bridge.post_ready(),
+@@ -80,7 +83,9 @@ struct WebShell {
+     drops: IntakeSender,
+     screen: ShowScreen,
+     after_commit: AfterCommit,
++    after_click: AfterClick,
+     composed_keys: ComposedKeys,
++    clipboard: Clipboard,
+ }
+ 
+ impl WebShell {
+@@ -88,7 +93,11 @@ impl WebShell {
+         let repaint = ctx.clone();
+         let install = InstallSpec::new(ShellInfo::default(), Arc::new(SystemWindows))
+             .system(SystemReader::start(move || repaint.request_repaint()))
+-            .app_id(deckcraft_ui_egui::os_window::app_id());
++            .app_id(deckcraft_ui_egui::os_window::app_id())
++            // Copies go out through it. What is on the browser's clipboard comes with each paste (`Clipboard::before_frame`).
++            .clipboard(SystemClipboard::new(EventClipboard::new(|| 0, copy_out)));
++        let wake = ctx.clone();
++        let clipboard = Clipboard::listen(move || wake.request_repaint());
+         let wake = ctx.clone();
+         let files = files::PageFiles::new(canvas, move || wake.request_repaint());
+         let host = Host::builder(AppInfo { id: "deckcraft", name: "Deckvisor", version: env!("CARGO_PKG_VERSION") })
+@@ -113,8 +122,9 @@ impl WebShell {
+         let mut app = SlideApp::new(ctx, platform).map_err(|error| std::io::Error::other(error.to_string()))?;
+         // Presenter View needs a second window, which this page can't open.
+         app.disable_presenter_view();
++        app.session.copy_seed = js_sys::Math::random().to_bits();
+         app.start_for_host().map_err(std::io::Error::other)?;
+-        Ok(Self { app, bridge, drops, screen: ShowScreen::default(), after_commit: AfterCommit::default(), composed_keys })
++        Ok(Self { app, bridge, drops, screen: ShowScreen::default(), after_commit: AfterCommit::default(), after_click: AfterClick::default(), composed_keys, clipboard })
+     }
+ }
+ 
+@@ -198,15 +208,19 @@ impl eframe::App for WebShell {
+                 drops.dropped(files);
+             });
+         }
++        SlideApp::browser_events(ctx, &mut raw.events);
+         drop_passing_focus_loss(&mut raw.events);
+         raw.events.extend(self.composed_keys.take());
+         if self.after_commit.frame(&mut raw.events) {
+             ctx.request_repaint();
+         }
++        self.after_click.frame(ctx, &mut raw.events);
++        self.clipboard.before_frame(ctx, &mut raw.events, &mut self.app);
+         self.app.raw_input_hook(ctx, raw);
+     }
+ 
+     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+         self.app.ui(ui);
++        self.clipboard.after_frame(ui.ctx(), &self.app);
+     }
+ }
+diff --git a/crates/engine/src/cmd.rs b/crates/engine/src/cmd.rs
+index 389f0268948c31112b3fd025914e23224f5cee98..c20992826e585a9a276e0da0d01a53c528f45c65 100644
+--- a/crates/engine/src/cmd.rs
++++ b/crates/engine/src/cmd.rs
+@@ -20,7 +20,7 @@ pub mod points;
+ pub mod recolor;
+ pub mod reuse;
+ pub mod review;
+-mod richclip;
++pub(crate) mod richclip;
+ pub mod selection;
+ pub mod shape;
+ pub mod slide;
+diff --git a/crates/engine/src/cmd/edit.rs b/crates/engine/src/cmd/edit.rs
+index f0ba7524ce6ca07771d64f85939d91d8b374e2c4..523c83e3c877783b617fb1ac56b6ab46116f7ba5 100644
+--- a/crates/engine/src/cmd/edit.rs
++++ b/crates/engine/src/cmd/edit.rs
+@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
+             "Paste",
+             ["Home", "Clipboard"],
+             Some("Cmd+V"),
+-            "{text?: plain text to paste, html?: rich text from another app, scope?: slides}",
++            "{text?: plain text to paste, html?: rich text from another app, scope?: slides} — without them, what was copied here",
+             has_doc,
+             paste
+         ),
+@@ -33,11 +33,11 @@ pub fn specs() -> Vec<CommandSpec> {
+             "Paste Special",
+             ["Home", "Clipboard"],
+             None,
+-            "{as: destinationTheme|keepSource|picture|text} — Use Destination Theme, Keep Source Formatting, Picture (PNG), Keep Text Only",
++            "{as: destinationTheme|keepSource|picture|text, text?, html?} — Use Destination Theme, Keep Source Formatting, Picture (PNG), Keep Text Only",
+             has_doc,
+             paste_special
+         ),
+-        cmd!("edit.pasteText", "Paste and Match Formatting", ["Edit"], Some("Cmd+Shift+V"), "{text?}", has_doc, paste_text),
++        cmd!("edit.pasteText", "Paste and Match Formatting", ["Edit"], Some("Cmd+Shift+V"), "{text?, html?}", has_doc, paste_text),
+         cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+D"), "{ids?}", has_selection, duplicate),
+         cmd!("edit.delete", "Delete", ["Edit"], Some("Delete"), "{ids?, scope?: slides}", has_doc, delete),
+         cmd!(noundo "edit.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{scope?: slides}", has_slide, select_all),
+@@ -75,7 +75,8 @@ fn slides_scope(s: &Session, p: &Value) -> bool {
+         || s.active().is_some_and(|d| d.selection.shapes.is_empty() && d.selection.text.is_none() && !d.selection.slides.is_empty())
+ }
+ 
+-fn copy_inner(s: &mut Session, p: &Value) -> Result<String> {
++/// The words of what was copied; `None` when nothing was, and the clipboard is as before.
++fn copy_inner(s: &mut Session, p: &Value) -> Result<Option<String>> {
+     let st = s.doc()?;
+     // Text selection.
+     if let Some(t) = &st.selection.text {
+@@ -85,14 +86,17 @@ fn copy_inner(s: &mut Session, p: &Value) -> Result<String> {
+             let plain = deckcraft_model::edit::text_range(&body, a, b);
+             let sliced = deckcraft_model::edit::slice(&body, a, b);
+             s.clipboard = crate::Clipboard { text: Some(sliced), plain: plain.clone(), ..Default::default() };
+-            return Ok(plain);
++            return Ok(Some(plain));
+         }
+-        return Ok(String::new());
++        return Ok(None);
+     }
+     if slides_scope(s, p) {
+         let ids: Vec<SlideId> =
+             if st.selection.slides.is_empty() { st.current_slide().map(|x| vec![x.id]).unwrap_or_default() } else { st.selection.slides.clone() };
+         let slides: Vec<Slide> = ids.iter().filter_map(|id| st.doc.slide(*id).cloned()).collect();
++        if slides.is_empty() {
++            return Ok(None);
++        }
+         let mut mids = vec![];
+         for sl in &slides {
+             mids.extend(crate::media_refs::slide_media(sl));
+@@ -100,12 +104,12 @@ fn copy_inner(s: &mut Session, p: &Value) -> Result<String> {
+         let media = st.doc.media.iter().filter(|m| mids.contains(&m.id)).cloned().collect();
+         let plain = slides.iter().map(|x| x.title()).collect::<Vec<_>>().join("\n");
+         s.clipboard = crate::Clipboard { slides, media, plain: plain.clone(), ..Default::default() };
+-        return Ok(plain);
++        return Ok(Some(plain));
+     }
+     // Selected table cells copy as their text: a tab between cells and a paragraph per row.
+     if let Some(plain) = super::table::selected_cells_text(st).filter(|_| p.get("id").is_none() && p.get("ids").is_none()) {
+         s.clipboard = crate::Clipboard { text: Some(TextBody::from_text(&plain)), plain: plain.clone(), ..Default::default() };
+-        return Ok(plain);
++        return Ok(Some(plain));
+     }
+     let mut shapes: Vec<Shape> = st
+         .selection
+@@ -120,6 +124,10 @@ fn copy_inner(s: &mut Session, p: &Value) -> Result<String> {
+             })
+         })
+         .collect();
++    if shapes.is_empty() {
++        // Nothing is selected: what was cut before must stay.
++        return Ok(None);
++    }
+     // A shape in a group is copied with the box it is drawn in, so it pastes where it was seen.
+     for sh in &mut shapes {
+         if let Some(x) = sh.xfrm.and_then(|x| box_on_slide(&st.doc, &st.selection, st.shapes(), sh.id, &x)) {
+@@ -140,7 +148,7 @@ fn copy_inner(s: &mut Session, p: &Value) -> Result<String> {
+         fonts: ctx.master.theme.fonts.clone(),
+     });
+     s.clipboard = crate::Clipboard { shapes, placeholders, media, plain: plain.clone(), source_theme, ..Default::default() };
+-    Ok(plain)
++    Ok(Some(plain))
+ }
+ 
+ /// On a slide, a copy of a placeholder is a regular shape: give `shapes` the look they inherit
+@@ -186,16 +194,20 @@ fn box_on_slide(
+     rec(doc, sel, shapes, id, x, 0)
+ }
+ 
+-fn copying_caret(s: &Session) -> bool {
+-    s.active().is_some_and(|d| d.selection.text.as_ref().is_some_and(|t| !t.is_range()))
+-}
+-
+ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
+     // A caret copies nothing; the previous clipboard must not leak into this answer.
+-    let caret = copying_caret(s);
+-    let t = copy_inner(s, p)?;
+-    let html = if caret { String::new() } else { copied_html(s) };
+-    Ok(json!({"text": t, "html": html}))
++    let copied = copy_inner(s, p)?;
++    Ok(copied_reply(s, copied))
++}
++
++/// The words and the HTML of what was just copied. The HTML carries the copy's mark, also when there are no words.
++fn copied_reply(s: &mut Session, copied: Option<String>) -> Value {
++    let Some(text) = copied else { return json!({"text": "", "html": ""}) };
++    s.copies += 1;
++    s.clipboard.mark = format!("copy-{:016x}-{}", s.copy_seed, s.copies);
++    let html = copied_html(s);
++    let html = if html.is_empty() { "&nbsp;" } else { &html };
++    json!({"text": text, "html": format!("<div data-copy=\"{}\">{html}</div>", s.clipboard.mark)})
+ }
+ 
+ /// HTML for what was just copied, when it is text (a selection, or the text on the copied shapes).
+@@ -209,6 +221,9 @@ fn copied_html(s: &Session) -> String {
+             paragraphs.extend(t.paragraphs.clone());
+         }
+     }
++    if !s.clipboard.slides.is_empty() {
++        paragraphs = TextBody::from_text(&s.clipboard.plain).paragraphs;
++    }
+     if paragraphs.is_empty() {
+         return String::new();
+     }
+@@ -216,15 +231,11 @@ fn copied_html(s: &Session) -> String {
+ }
+ 
+ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
+-    let caret = copying_caret(s);
+-    let t = copy_inner(s, p)?;
+-    if caret {
+-        // Nothing is selected, so there is nothing to cut; `delete` would remove the next character.
+-        return Ok(json!({"text": t, "html": ""}));
+-    }
+-    let html = copied_html(s);
++    // With nothing selected there is nothing to cut; `delete` would remove the character behind the caret.
++    let Some(text) = copy_inner(s, p)? else { return Ok(copied_reply(s, None)) };
++    let reply = copied_reply(s, Some(text));
+     delete(s, p)?;
+-    Ok(json!({"text": t, "html": html}))
++    Ok(reply)
+ }
+ 
+ /// Give pasted shapes fresh ids (groups included) and return the old-to-new map. Connector ends
+@@ -327,22 +338,21 @@ fn bring_media(cmd: &str, doc: &mut deckcraft_model::Presentation, media: &[deck
+ }
+ 
+ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
+-    // External plain text (from the system clipboard) wins when given and differs from ours.
++    // What another app put on the system's clipboard wins over what was copied here.
+     // HTML from Pages or Keynote keeps bold, italic and underline when it says the same words.
+-    if let Some(t) = str_param(p, "text")
+-        && t != s.clipboard.plain
+-    {
+-        if let Some(html) = str_param(p, "html")
+-            && let Some(body) = richclip::html_to_body(html)
+-            && richclip::same_words(&body.text(), t)
+-        {
+-            return paste_external_body(s, &body);
+-        }
+-        return paste_plain(s, t);
++    let (text, html) = (str_param(p, "text"), str_param(p, "html"));
++    if (text.is_some() || html.is_some()) && !s.clipboard.is_on_system(text, html) {
++        let body = html.and_then(richclip::html_to_body);
++        return match (body, text) {
++            (Some(body), Some(text)) if !richclip::same_words(&body.text(), text) => paste_plain(s, text),
++            (Some(body), None) if body.text().trim().is_empty() => Err(bad("edit.paste", "there are no words to paste")),
++            (Some(body), _) => paste_external_body(s, &body),
++            (None, text) => paste_plain(s, text.unwrap_or_default()),
++        };
+     }
+     let (editing, notes) = s.doc()?.selection.text.as_ref().map_or((false, false), |t| (true, t.notes));
+-    // Copied shapes are pasted as shapes even while a text box is being edited (the caret leaves it), but never into the notes.
+-    if editing && (notes || s.clipboard.text.is_some() || s.clipboard.shapes.is_empty()) {
++    // Copied shapes and slides are pasted as such even while a text box is being edited (the caret leaves it), but never into the notes.
++    if editing && (notes || s.clipboard.text.is_some() || s.clipboard.shapes.is_empty() && s.clipboard.slides.is_empty()) {
+         if let Some(body) = s.clipboard.text.clone() {
+             return super::text::paste_body(s, &body);
+         }
+@@ -372,6 +382,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
+             sel.slide = (at + new_ids.len()).saturating_sub(1).min(doc.slides.len().saturating_sub(1));
+             sel.slides = new_ids.clone();
+             sel.shapes.clear();
++            sel.text = None;
+             Ok(json!({"slides": new_ids.len()}))
+         });
+     }
+@@ -473,15 +484,15 @@ fn paste_plain(s: &mut Session, text: &str) -> Result<Value> {
+ 
+ fn paste_special(s: &mut Session, p: &Value) -> Result<Value> {
+     match str_param(p, "as").unwrap_or("destinationTheme") {
+-        "destinationTheme" | "useDestinationTheme" => paste(s, &json!({})),
+-        "text" | "keepTextOnly" => paste_text(s, &json!({})),
++        "destinationTheme" | "useDestinationTheme" => paste(s, p),
++        "text" | "keepTextOnly" => paste_text(s, p),
+         "keepSource" | "keepSourceFormatting" => {
+             let saved = s.clipboard.clone();
+             if let Some(theme) = &saved.source_theme {
+                 bake_theme(&mut s.clipboard.shapes, theme);
+                 bake_theme(&mut s.clipboard.placeholders, theme);
+             }
+-            let r = paste(s, &json!({}));
++            let r = paste(s, p);
+             let pastes = s.clipboard.pastes;
+             s.clipboard = saved;
+             s.clipboard.pastes = pastes;
+@@ -581,8 +592,17 @@ fn paste_picture(s: &mut Session) -> Result<Value> {
+ }
+ 
+ fn paste_text(s: &mut Session, p: &Value) -> Result<Value> {
+-    let t = str_param(p, "text").map(String::from).unwrap_or_else(|| s.clipboard.plain.clone());
+-    paste_plain(s, &t)
++    let (text, html) = (str_param(p, "text"), str_param(p, "html"));
++    let from_html = || html.and_then(richclip::html_to_body).map(|body| body.text());
++    let words = if (text.is_some() || html.is_some()) && !s.clipboard.is_on_system(text, html) {
++        text.map(String::from).or_else(from_html).unwrap_or_default()
++    } else {
++        s.clipboard.plain.clone()
++    };
++    if words.is_empty() {
++        return Err(bad("edit.pasteText", "there are no words to paste"));
++    }
++    paste_plain(s, &words)
+ }
+ 
+ /// Duplicate gives a copy the next automatic name ("Rectangle 4" after "Rectangle 1"), as
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index a4eecac132df976c684b5a8ef71b923073aa5216..dfb6e78da9fba0e0760db46141206aff3d40cf91 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -504,6 +504,21 @@ pub struct Clipboard {
+     pub source_theme: Option<SourceTheme>,
+     /// How many times the shapes were pasted (each paste offsets further).
+     pub pastes: u32,
++    /// Tells this copy from others in the HTML that goes to the system's clipboard. Shapes without text and slides without a
++    /// title have no words to be known by.
++    pub mark: String,
++}
++
++impl Clipboard {
++    /// Whether the system's clipboard, which holds `text` and `html`, still has this copy.
++    pub fn is_on_system(&self, text: Option<&str>, html: Option<&str>) -> bool {
++        !self.mark.is_empty() && html.is_some_and(|html| html.contains(&self.mark))
++            || !self.plain.is_empty() && text.is_some_and(|text| cmd::richclip::same_words(&self.plain, text))
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.shapes.is_empty() && self.slides.is_empty() && self.text.is_none() && self.plain.is_empty()
++    }
+ }
+ 
+ type TextEditTarget = (u64, usize, Target, ShapeId, Option<(usize, usize)>, bool);
+@@ -522,6 +537,9 @@ pub struct Session {
+     pub prefs: Prefs,
+     pub journal: Vec<(String, Value)>,
+     pub clipboard: Clipboard,
++    /// Any number that another window has not: windows share the system's clipboard.
++    pub copy_seed: u64,
++    copies: u64,
+     pub ui_requests: Vec<UiRequest>,
+     pub tool: tools::ToolState,
+     pub(crate) untitled: u32,
+@@ -572,6 +590,8 @@ impl Session {
+             prefs: Prefs::default(),
+             journal: vec![],
+             clipboard: Clipboard::default(),
++            copy_seed: 0,
++            copies: 0,
+             ui_requests: vec![],
+             tool: tools::ToolState::default(),
+             untitled: 0,
+diff --git a/crates/ui-egui/i18n/ko.tsv b/crates/ui-egui/i18n/ko.tsv
+index d7d83787e5267c2abd13117374297af13f69da4e..b68962245eab2bc1e7a5477a97a93b672ec8711d 100644
+--- a/crates/ui-egui/i18n/ko.tsv
++++ b/crates/ui-egui/i18n/ko.tsv
+@@ -330,3 +330,7 @@
+ 	There are no spelling dictionaries here	여기에는 맞춤법 사전이 없습니다
+ 	This picture's original is in a format only PowerPoint reads.	이 그림의 원본은 PowerPoint만 읽을 수 있는 형식입니다.
+ 	Its artistic effect stays.	예술 효과는 그대로 둡니다.
++	The browser doesn't hand over the clipboard here. Press Ctrl+V instead.	여기서는 클립보드를 읽을 수 없습니다. Ctrl+V 를 누르세요.
++	There is nothing on the clipboard to paste.	클립보드에 붙여넣을 내용이 없습니다.
++	What is on the clipboard can't be pasted here.	클립보드의 내용은 여기에 붙여넣을 수 없습니다.
++	What was copied has no text.	복사한 내용에 글자가 없습니다.
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 9831a0561306bc9a6325113411036b845ada61fc..17fb1ee0671771ad08b7e29da2433358c62022a7 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -16,8 +16,10 @@ use craft::ui::runtime::frame::FrameInput;
+ use craft::ui::runtime::windows::WindowHost;
+ use craft::ui::shell::{AppShell, PageKind, Slot, SlotSize, embed};
+ 
++pub(crate) mod after_click;
+ pub(crate) mod clipboard;
+ mod commands;
++pub(crate) mod composition;
+ mod control;
+ pub(crate) mod document_keyboard;
+ pub(crate) mod files;
+@@ -105,6 +107,7 @@ impl SlideApp {
+         }
+         host.clone().install(ctx);
+         document_keyboard::DocumentKeyboard::install(ctx);
++        composition::KeepComposition::install(ctx);
+ 
+         let mut options = craft::settings::OpenOptions::<crate::settings::DeckSettings>::new(location);
+         #[cfg(not(target_arch = "wasm32"))]
+@@ -189,6 +192,7 @@ impl SlideApp {
+             canvas_menu: None,
+             caret_blink: None,
+             selection_ime: Default::default(),
++            waiting_paste: None,
+             last_fill: json!("accent1"),
+             last_outline: json!("tx1"),
+             last_font_color: None,
+@@ -352,6 +356,11 @@ impl SlideApp {
+         }
+     }
+ 
++    /// Hears a frame's events as the browser sent them, before the shell holds any of them back for a later frame.
++    pub fn browser_events(ctx: &egui::Context, events: &mut Vec<egui::Event>) {
++        composition::KeepComposition::reported(ctx, events);
++    }
++
+     /// Supplies commands and root values once before the frame's first input pass.
+     /// Additional layout passes read that input and apply only their own events.
+     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+@@ -396,7 +405,8 @@ impl SlideApp {
+                         || *command == craft::ui::runtime::commands::CommandRef::from(craft::menu::ribbon::BackstageCommands::Back)
+                         || catalog::START_SCREEN.contains(&command.id.as_str())
+                 }))
+-                .paste_reads_clipboard(true);
++                // (In a page the paste itself asks the browser, which has more than the text the command would come with.)
++                .paste_reads_clipboard(crate::page::get().is_none());
+             // PLAN: plan error: InterfaceScale::apply is absent; runtime::frame::set_input applies this root Scale.
+             let mut root = self.root.clone().scale(Scale::new(self.ui.ui_scale));
+             root.mode = match self.ui.brightness {
+diff --git a/crates/ui-egui/src/app/after_click.rs b/crates/ui-egui/src/app/after_click.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..610cb49a373261b4d2983f7682ab2b45c8b73e91
+--- /dev/null
++++ b/crates/ui-egui/src/app/after_click.rs
+@@ -0,0 +1,40 @@
++//! Keys pressed right behind a click wait until the click has done its work.
++//!
++//! A click into a text takes a few frames: the shape, then its text, then the focus of the editor. A key that came in between
++//! went to the slide. End within 25 ms of the click showed the last slide, and the keyboard was dead until the next click.
++
++use egui::{Context, Event, PointerButton};
++
++/// Frames from the one that lets the button go to the one whose keys reach the editor.
++const FRAMES: u8 = 3;
++
++/// The keyboard's events that wait, with everything behind them.
++#[derive(Clone, Default)]
++pub struct AfterClick {
++    waiting: Vec<Event>,
++    /// Frames since the button was let go.
++    since: Option<u8>,
++}
++
++impl AfterClick {
++    /// Takes out of a frame's `events` what must wait, and puts in what has waited long enough.
++    pub fn frame(&mut self, ctx: &Context, events: &mut Vec<Event>) {
++        events.splice(0..0, std::mem::take(&mut self.waiting));
++        self.since = self.since.map(|frames| frames + 1).filter(|frames| *frames < FRAMES);
++        let mut at = 0;
++        while let Some(event) = events.get(at) {
++            if matches!(event, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }) {
++                self.since = Some(0);
++            } else if self.since.is_some() && is_typed(event) {
++                self.waiting = events.split_off(at);
++                ctx.request_repaint();
++                return;
++            }
++            at += 1;
++        }
++    }
++}
++
++fn is_typed(event: &Event) -> bool {
++    matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Copy | Event::Cut)
++}
+diff --git a/crates/ui-egui/src/app/clipboard.rs b/crates/ui-egui/src/app/clipboard.rs
+index e41cae5fd6514948ee06a6255aae09e706547ca7..c97d826e3b628b657595f79d39c9628f5057132b 100644
+--- a/crates/ui-egui/src/app/clipboard.rs
++++ b/crates/ui-egui/src/app/clipboard.rs
+@@ -1,3 +1,4 @@
++use super::document_keyboard::DocumentKeyboard;
+ use super::keys::{color_image_png, paste_image_pixels};
+ use super::{SlideApp, Value, json};
+ use craft::platform::clipboard::HTML;
+@@ -49,6 +50,28 @@ fn visible_text(html: &str) -> String {
+     out.replace("&nbsp;", " ")
+ }
+ 
++/// What a paste makes of the clipboard.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) enum PasteAs {
++    /// What was copied, as well as it goes in where the paste lands.
++    Copied,
++    /// Its words only.
++    Text,
++    /// A choice of Paste Special, by its name in `edit.pasteSpecial`.
++    Special(String),
++}
++
++/// What the system's clipboard holds.
++#[derive(Clone, Debug, Default)]
++pub struct Clipped {
++    pub text: Option<String>,
++    pub html: Option<String>,
++    /// Picture files as another app copied them.
++    pub pictures: Vec<Vec<u8>>,
++    /// Something the presentation can't take, such as other files.
++    pub other: bool,
++}
++
+ impl SlideApp {
+     /// Copies or cuts the selection and offers the engine's reply to the installed clipboard.
+     pub(crate) fn publish_clipboard(&mut self, ctx: &egui::Context, cut: bool) {
+@@ -58,98 +81,162 @@ impl SlideApp {
+         }
+     }
+ 
+-    /// Offers an already executed copy reply without executing the command again.
++    /// Offers an already executed copy reply without executing the command again. Shapes without text go out as HTML that
++    /// carries the copy's mark: else a paste would find what was on the clipboard before them.
+     pub(crate) fn offer_clipboard(&mut self, ctx: &egui::Context, reply: &Value) {
+-        let text = reply.get("text").and_then(Value::as_str).unwrap_or("");
+-        let html = reply.get("html").and_then(Value::as_str).filter(|html| !html.is_empty());
+-        let items = if self.session.clipboard.slides.is_empty()
+-            && let Some(html) = html
+-        {
+-            vec![ClipItem::Html(html.into()), ClipItem::Text(text.into())]
+-        } else if !text.is_empty() {
+-            vec![ClipItem::Text(text.into())]
+-        } else {
++        let given = |key: &str| reply.get(key).and_then(Value::as_str).filter(|part| !part.is_empty());
++        let items: Vec<ClipItem> =
++            given("html").map(|html| ClipItem::Html(html.into())).into_iter().chain(given("text").map(|text| ClipItem::Text(text.into()))).collect();
++        if items.is_empty() {
+             return;
+-        };
++        }
+         if let Err(error) = ClipboardHandle::of(ctx).offer(&items) {
+             self.set_status(error.to_string());
+         }
+     }
+ 
+-    /// Pastes this event's content, or reads the installed clipboard for a bare paste chord.
+-    pub(crate) fn paste(&mut self, ctx: &egui::Context, pasted: Option<ClipContent>) {
+-        let result = (|| -> Result<(), String> {
+-            let clipboard = ClipboardHandle::of(ctx);
+-            let pasted = pasted.unwrap_or_default();
+-            if let Some(image) = pasted.image {
+-                return self.paste_picture(&image);
+-            }
+-            let event_text = pasted.text.filter(|text| !text.is_empty());
+-            let read_image = || -> Result<Option<egui::ColorImage>, String> {
+-                let Some(image) = clipboard.read_image().map_err(|e| e.to_string())? else { return Ok(None) };
+-                let size = [image.width as usize, image.height as usize];
+-                paste_image_pixels(size)?;
+-                Ok(Some(egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba)))
+-            };
+-            if event_text.is_none()
+-                && let Some(image) = read_image()?
+-            {
+-                return self.paste_picture(&image);
+-            }
+-            let html = clipboard
+-                .read(&[HTML])
+-                .map_err(|e| e.to_string())?
+-                .map(|flavor| String::from_utf8(flavor.data).map_err(|e| format!("invalid clipboard HTML: {e}")))
+-                .transpose()?
+-                .filter(|html| !html.is_empty());
+-            if event_text.as_deref().is_some_and(|text| names_a_picture(text, html.as_deref()))
+-                && let Some(image) = read_image()?
+-            {
+-                return self.paste_picture(&image);
+-            }
+-            let text = match event_text {
+-                Some(text) => Some(text.to_string()),
+-                None => clipboard.read_text().map_err(|e| e.to_string())?.filter(|text| !text.is_empty()),
+-            };
+-            let mut params = json!({});
+-            if let Some(text) = text {
+-                params["text"] = json!(text);
+-            }
+-            if let Some(html) = html {
+-                params["html"] = json!(html);
+-            }
+-            self.run("edit.paste", params).map(|_| ())
+-        })();
++    /// Pastes what came with the command. In a page the browser is asked first when nothing did: a button or a menu has no
++    /// paste event, and `clipboard_answered` goes on from here.
++    pub(crate) fn paste(&mut self, ctx: &egui::Context, how: PasteAs, pasted: Option<ClipContent>) {
++        if crate::page::get().is_some() && pasted.is_none() {
++            self.waiting_paste = Some(how);
++            ctx.request_repaint();
++            return;
++        }
++        let result = clipped(ctx, pasted.unwrap_or_default()).and_then(|held| self.paste_clipped(&how, &held));
+         if let Err(error) = result {
+             self.set_status(error);
+         }
+     }
+ 
+-    /// Read the clipboard for this command only: no pending request can change a later Ctrl+V.
+-    pub(crate) fn paste_text(&mut self, ctx: &egui::Context) {
+-        let result = (|| -> Result<(), String> {
+-            // The text last copied inside DeckCraft stands in for a host that has no readable system clipboard
+-            // (the web app) and for DeckCraft's own sentinel, never for a picture or HTML the user copied elsewhere.
+-            let clipboard = ClipboardHandle::of(ctx);
+-            let system = clipboard.read_text().map_err(|e| e.to_string())?.filter(|text| !text.is_empty());
+-            let text = match system {
+-                Some(text) if text != "\u{2060}" => text,
+-                Some(_) => self.session.clipboard.plain.clone(),
+-                None if clipboard.formats().iter().all(|mime| mime.starts_with("text/plain")) => self.session.clipboard.plain.clone(),
+-                None => String::new(),
+-            };
+-            if text.is_empty() {
+-                return Ok(());
++    /// Pastes as chosen in Paste Special.
++    pub(crate) fn paste_special(&mut self, choice: &str) -> Result<(), String> {
++        if crate::page::get().is_some() {
++            self.waiting_paste = Some(PasteAs::Special(choice.to_owned()));
++            return Ok(());
++        }
++        self.run("edit.pasteSpecial", json!({"as": choice})).map(|_| ())
++    }
++
++    /// Whether a paste waits for the browser to say what is on the clipboard.
++    pub fn waits_for_clipboard(&self) -> bool {
++        self.waiting_paste.is_some()
++    }
++
++    /// The next paste brings only the words (Ctrl+Shift+V).
++    pub fn wait_for_words(&mut self) {
++        self.waiting_paste = Some(PasteAs::Text);
++    }
++
++    /// Whether a paste goes to the slides. Else a text field, the speaker notes or a dialog has the keyboard, which take
++    /// egui's own paste event.
++    pub fn pastes_on_slides(&self, ctx: &egui::Context) -> bool {
++        let open = self.session.active().is_some() && !self.backstage_open() && !self.presenting();
++        open && if self.waits_for_clipboard() { !DocumentKeyboard::in_notes(ctx) } else { DocumentKeyboard::takes_paste(ctx) }
++    }
++
++    /// The paste that waited goes to a text field instead.
++    pub fn forget_waiting_paste(&mut self) {
++        self.waiting_paste = None;
++    }
++
++    /// The browser's clipboard, for the paste that waits, else for one the user just asked for with the keys. `None`: the
++    /// browser refused to hand it over.
++    pub fn clipboard_answered(&mut self, held: Option<Clipped>) {
++        let how = self.waiting_paste.take().unwrap_or(PasteAs::Copied);
++        let result = match held {
++            Some(held) => self.paste_clipped(&how, &held),
++            None if self.session.clipboard.is_empty() => {
++                Err(crate::i18n::t("The browser doesn't hand over the clipboard here. Press Ctrl+V instead.").to_string())
+             }
+-            self.run("edit.pasteText", json!({"text": text})).map(|_| ())
+-        })();
++            None => self.paste_clipped(&how, &Clipped::default()),
++        };
+         if let Err(error) = result {
+             self.set_status(error);
+         }
+     }
+ 
++    fn paste_clipped(&mut self, how: &PasteAs, held: &Clipped) -> Result<(), String> {
++        let (text, html) = (held.text.as_deref(), held.html.as_deref());
++        let copied_here = text.is_none() && html.is_none() && held.pictures.is_empty() && !held.other || self.session.clipboard.is_on_system(text, html);
++        if copied_here {
++            if self.session.clipboard.is_empty() {
++                return Err(crate::i18n::t("There is nothing on the clipboard to paste.").to_string());
++            }
++        } else if (held.pictures.is_empty() || *how == PasteAs::Text) && text.is_none() && html.is_none_or(|html| visible_text(html).trim().is_empty()) {
++            return Err(crate::i18n::t("What is on the clipboard can't be pasted here.").to_string());
++        } else if !held.pictures.is_empty() && *how != PasteAs::Text && text.is_none_or(|text| names_a_picture(text, html)) {
++            for picture in &held.pictures {
++                self.paste_picture_file(picture)?;
++            }
++            return Ok(());
++        }
++        let mut params = json!({});
++        if !copied_here {
++            for (key, part) in [("text", text), ("html", html)] {
++                if let Some(part) = part {
++                    params[key] = json!(part);
++                }
++            }
++        }
++        let words = !copied_here || !self.session.clipboard.plain.is_empty();
++        let command = match how {
++            PasteAs::Copied => "edit.paste",
++            PasteAs::Text if words => "edit.pasteText",
++            PasteAs::Special(choice) if choice != "text" || words => {
++                // What another app copied has no shapes to draw.
++                params["as"] = json!(if copied_here { choice } else if choice == "text" { "text" } else { "destinationTheme" });
++                "edit.pasteSpecial"
++            }
++            PasteAs::Text | PasteAs::Special(_) => return Err(crate::i18n::t("What was copied has no text.").to_string()),
++        };
++        self.run(command, params).map(|_| ())
++    }
++
+     pub(super) fn paste_picture(&mut self, image: &egui::ColorImage) -> Result<(), String> {
+-        let png = color_image_png(image)?;
+-        self.run("insert.picture", json!({"name": "Pasted image.png", "data": deckcraft_engine::cmd::base64_encode(&png)})).map(|_| ())
++        self.paste_picture_file(&color_image_png(image)?)
++    }
++
++    fn paste_picture_file(&mut self, bytes: &[u8]) -> Result<(), String> {
++        const KINDS: [(&[u8], &str); 5] = [(b"\xff\xd8", "jpg"), (b"GIF8", "gif"), (b"BM", "bmp"), (b"RIFF", "webp"), (b"<", "svg")];
++        let kind = KINDS.iter().find(|(start, _)| bytes.starts_with(start)).map_or("png", |(_, kind)| kind);
++        let data = deckcraft_engine::cmd::base64_encode(bytes);
++        self.run("insert.picture", json!({"name": format!("Pasted image.{kind}"), "data": data})).map(|_| ())
++    }
++}
++
++/// What a paste event brought and what can be read beside it on the installed clipboard.
++fn clipped(ctx: &egui::Context, pasted: ClipContent) -> Result<Clipped, String> {
++    let clipboard = ClipboardHandle::of(ctx);
++    if let Some(image) = pasted.image {
++        return Ok(Clipped { pictures: vec![color_image_png(&image)?], ..Clipped::default() });
++    }
++    let read_image = || -> Result<Option<Vec<u8>>, String> {
++        let Some(image) = clipboard.read_image().map_err(|e| e.to_string())? else { return Ok(None) };
++        let size = [image.width as usize, image.height as usize];
++        paste_image_pixels(size)?;
++        color_image_png(&egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba)).map(Some)
++    };
++    let event_text = pasted.text.filter(|text| !text.is_empty()).map(|text| text.to_string());
++    if event_text.is_none()
++        && let Some(picture) = read_image()?
++    {
++        return Ok(Clipped { pictures: vec![picture], ..Clipped::default() });
+     }
++    let html = clipboard
++        .read(&[HTML])
++        .map_err(|e| e.to_string())?
++        .map(|flavor| String::from_utf8(flavor.data).map_err(|e| format!("invalid clipboard HTML: {e}")))
++        .transpose()?
++        .filter(|html| !html.is_empty());
++    let text = match event_text {
++        Some(text) => Some(text),
++        // (The word joiner alone stands for a copy without words.)
++        None => clipboard.read_text().map_err(|e| e.to_string())?.filter(|text| !text.is_empty() && text != "\u{2060}"),
++    };
++    let pictures = match &text {
++        Some(text) if names_a_picture(text, html.as_deref()) => read_image()?.into_iter().collect(),
++        _ => Vec::new(),
++    };
++    Ok(Clipped { text, html, pictures, other: false })
+ }
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 41b7df79f39eee5df05db88032e7e6dddcdd5e10..bf71851a721be066911a763a8e760835e982265f 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -1,4 +1,5 @@
+ use super::catalog::{START_SCREEN, edit_command_of, is_ui_command};
++use super::clipboard::PasteAs;
+ use super::files::SaveOutcome;
+ #[cfg(not(target_arch = "wasm32"))]
+ use super::updates_ui;
+@@ -411,11 +412,8 @@ impl SlideApp {
+         };
+         match id {
+             "edit.paste" | "edit.pasteText" if !["text", "html"].iter().any(|key| fired.command.params.get(*key).is_some()) => {
+-                if id == "edit.pasteText" {
+-                    self.paste_text(ctx);
+-                } else {
+-                    self.paste(ctx, fired.pasted.clone());
+-                }
++                let how = if id == "edit.pasteText" { PasteAs::Text } else { PasteAs::Copied };
++                self.paste(ctx, how, fired.pasted.clone());
+             }
+             "edit.copy" | "edit.cut" if fired.command.key_text().as_ref() == fired.command.id.as_str() => {
+                 self.publish_clipboard(ctx, id == "edit.cut");
+diff --git a/crates/ui-egui/src/app/composition.rs b/crates/ui-egui/src/app/composition.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d94ecb9346a53c8ae5bd8e2b7d9313f89d98ca7
+--- /dev/null
++++ b/crates/ui-egui/src/app/composition.rs
+@@ -0,0 +1,84 @@
++//! What is being spelled with an input method is not cut.
++//!
++//! In the browser text comes in through a hidden text field of eframe's. Whatever moves the keyboard away from that field or
++//! empties it ends the composition: the syllable is cut in two, and an input method that has forgotten it starts a new one
++//! with the next letter (한글 became ㅏㄴ글). eframe does so after every frame whose output has no place for text (`ime` is
++//! `None`): a preview, an open menu, a frame that isn't drawn. egui asks for it whenever the focus moves, also when the first
++//! letter typed on a selected shape opens the editor of its text. The one plugin here sees to both, whatever drew the frame.
++
++use egui::output::IMEOutput;
++use egui::{Context, Event, IMEPurpose, Id, ImeEvent, ImeResetId, Rect};
++
++#[derive(Default)]
++pub(crate) struct KeepComposition {
++    /// The browser has a composition running, whether or not what it spells has been handed to the widgets.
++    composing: bool,
++    /// Requests for a fresh text field that came while a composition was running.
++    held_back: Vec<ImeResetId>,
++    /// Where text was last said to go.
++    last: Option<IMEOutput>,
++    /// The last frame said nothing about it itself.
++    #[cfg(test)]
++    filled_in: bool,
++}
++
++impl KeepComposition {
++    pub(super) fn install(ctx: &Context) {
++        ctx.add_plugin(Self::default());
++    }
++
++    /// Takes note of a frame's events as the browser sent them, before any of them waits for a later frame, and puts in the
++    /// answers to the resets that were held back.
++    pub(super) fn reported(ctx: &Context, events: &mut Vec<Event>) {
++        ctx.with_plugin(|keep: &mut Self| {
++            keep.composing = events.iter().fold(keep.composing, still_composing);
++            events.splice(0..0, keep.held_back.drain(..).map(|request_id| Event::ImeResetCompleted { request_id }));
++        });
++    }
++}
++
++/// Whether a composition is running after `event`. eframe reports no key that the input method takes.
++fn still_composing(before: bool, event: &Event) -> bool {
++    match event {
++        Event::Ime(ImeEvent::Preedit { .. }) => true,
++        Event::Ime(ImeEvent::Commit(_)) | Event::Text(_) | Event::Key { pressed: true, .. } => false,
++        _ => before,
++    }
++}
++
++impl egui::Plugin for KeepComposition {
++    fn debug_name(&self) -> &'static str {
++        "deckcraft.keep_composition"
++    }
++
++    /// The last word on a frame's output: egui adds its own interruption after the pass has ended.
++    fn output_hook(&mut self, ctx: &Context, output: &mut egui::FullOutput) {
++        #[cfg(test)]
++        {
++            self.filled_in = output.platform_output.ime.is_none();
++        }
++        let ime = output.platform_output.ime.get_or_insert_with(|| {
++            self.last.clone().unwrap_or_else(|| {
++                let corner = Rect::from_min_size(ctx.content_rect().min, egui::vec2(1.0, 1.0));
++                IMEOutput::new(Id::unique("deckcraft.no_text"), 0, IMEPurpose::Normal, corner, corner)
++            })
++        });
++        if self.composing {
++            ime.should_interrupt_composition = false;
++            // craft-ui asks for a fresh field when the place for text changes, and waits for it. The browser's next event spells
++            // the whole syllable again, which is as good as a fresh start: it goes to the new place in one piece.
++            if let Some(request) = ime.reset_request.take() {
++                self.held_back.push(request);
++                ctx.request_repaint();
++            }
++        }
++        // Not its purpose: eframe composes nothing in a password field, which may be gone by the next frame.
++        self.last = Some(IMEOutput::new(ime.owner, ime.context_generation, IMEPurpose::Normal, ime.rect, ime.cursor_rect));
++    }
++}
++
++/// Whether the last frame's widgets asked for the input method.
++#[cfg(test)]
++pub(crate) fn asked_for(ctx: &Context) -> bool {
++    ctx.with_plugin(|keep: &mut KeepComposition| !keep.filled_in).unwrap_or(false)
++}
+diff --git a/crates/ui-egui/src/app/document_keyboard.rs b/crates/ui-egui/src/app/document_keyboard.rs
+index 2415b94b2f70cbfccb2e6a8aba3cb801f26e35b6..6a44a931369ad034d2b2c8affb2d4ea923a21bff 100644
+--- a/crates/ui-egui/src/app/document_keyboard.rs
++++ b/crates/ui-egui/src/app/document_keyboard.rs
+@@ -80,6 +80,12 @@ pub(crate) struct DocumentKeyboard {
+     home: Option<Home>,
+     /// The editor of the slide's text that was drawn last: a text field, but the document's.
+     editor: Option<Id>,
++    /// The slide's own stop, as drawn last.
++    slide: Option<Id>,
++    /// The editor of the speaker notes, as the running pass drew it.
++    notes: Option<Id>,
++    /// The notes were typed in last: they are the document until the focus goes to the slide or a list beside it.
++    in_notes: Option<Id>,
+     /// The last pass drew a slide to type on. A show or the slide sorter over it would hide what typing does.
+     shown: bool,
+     /// The running pass draws a preview of the slide's transition.
+@@ -103,6 +109,8 @@ pub(crate) struct DocumentKeyboard {
+     escape_away: bool,
+     /// This frame has a press or a key that closes menus and dialogs.
+     used: bool,
++    /// The mouse was used in the open list of a field and no key since: a row picked with it ends the field.
++    picks: bool,
+     tries: u8,
+ }
+ 
+@@ -139,6 +147,7 @@ impl DocumentKeyboard {
+             keyboard.escape_away = escape && keyboard.away;
+             keyboard.typed = false;
+             keyboard.used = mouse || escape || enter || pressed(&[Key::Space]);
++            keyboard.picks = !typed && (keyboard.picks || mouse && popup_open(ctx));
+             keyboard.walking = !keyboard.used && (keyboard.walking || alt || pressed(&WALKING));
+             if !raw.events.is_empty() {
+                 keyboard.tries = 0;
+@@ -153,7 +162,10 @@ impl DocumentKeyboard {
+ 
+     /// The slide is drawn. It has the keyboard while no text on it is edited.
+     pub(crate) fn offer_slide(ctx: &Context, stop: Id) {
+-        Self::with(ctx, |keyboard| keyboard.home = Some(Home { stop, slide: true, types: false }));
++        Self::with(ctx, |keyboard| {
++            keyboard.home = Some(Home { stop, slide: true, types: false });
++            keyboard.slide = Some(stop);
++        });
+     }
+ 
+     /// The editor of the text being edited is drawn.
+@@ -164,6 +176,21 @@ impl DocumentKeyboard {
+         });
+     }
+ 
++    /// The editor of the speaker notes is drawn.
++    pub(crate) fn offer_notes(ctx: &Context, editor: Id) {
++        Self::with(ctx, |keyboard| keyboard.notes = Some(editor));
++    }
++
++    /// Whether what is typed goes on in the speaker notes, also while the focus passes through a control.
++    pub(crate) fn in_notes(ctx: &Context) -> bool {
++        ctx.with_plugin(|keyboard: &mut Self| keyboard.in_notes.is_some()).unwrap_or(false)
++    }
++
++    /// Whether a paste is the slides': no text field, dialog, open menu or the notes would take it.
++    pub(crate) fn takes_paste(ctx: &Context) -> bool {
++        ctx.with_plugin(|keyboard: &mut Self| keyboard.in_notes.is_none() && keyboard.owner(ctx).is_none()).unwrap_or(false)
++    }
++
+     /// A preview plays in the slide's place, which typing ends.
+     pub(super) fn offer_preview(ctx: &Context) {
+         Self::with(ctx, |keyboard| keyboard.preview = true);
+@@ -181,7 +208,7 @@ impl DocumentKeyboard {
+     /// Whether typed text and the input method are the slide's own in this pass: it is on the screen, no other owner has them,
+     /// and the framework doesn't hand them to the editor of the slide's text.
+     pub(crate) fn types_on_slide(ctx: &Context) -> bool {
+-        ctx.with_plugin(|keyboard: &mut Self| keyboard.shown && !keyboard.field_types && keyboard.owner(ctx).is_none()).unwrap_or(true)
++        ctx.with_plugin(|keyboard: &mut Self| keyboard.shown && !keyboard.field_types && keyboard.in_notes.is_none() && keyboard.owner(ctx).is_none()).unwrap_or(true)
+     }
+ 
+     /// Whether this frame's Escape brings the keyboard back from a control or a field. The slide's own Escape would end the
+@@ -202,22 +229,37 @@ impl DocumentKeyboard {
+ 
+     /// Whether the focus may stay where it is, away from the document.
+     fn rests(&self, ctx: &Context) -> bool {
+-        if self.typed {
++        // (On the slide the focus only waits for the editor of the text that was just clicked.)
++        if self.typed || focus::focused_rec(ctx).is_some_and(|record| self.slide == Some(record.stop.id)) {
+             return false;
+         }
+         let in_a_list = || focus::focused_rec(ctx).is_some_and(|record| record.stop.role.moves && self.in_body(ctx, record.stop.root));
+         self.walking || self.leaving == Leaving::Stays && in_a_list()
+     }
+ 
++    /// Follows the focus into the notes and out of them.
++    fn follow_notes(&mut self, ctx: &Context) {
++        let Some(notes) = self.notes.take() else {
++            self.in_notes = None;
++            return;
++        };
++        let Some(stop) = focus::focused_rec(ctx).map(|record| record.stop) else { return };
++        if stop.id == notes || stop.root == notes {
++            self.in_notes = (self.leaving != Leaving::Left).then_some(stop.id);
++        } else if self.editor == Some(stop.id) || self.slide == Some(stop.id) || stop.role.moves && self.in_body(ctx, stop.root) {
++            self.in_notes = None;
++        }
++    }
++
+     fn in_body(&self, ctx: &Context, widget: Id) -> bool {
+         self.body.zip(ctx.read_response(widget)).is_some_and(|(body, response)| body.contains(response.rect.center()))
+     }
+ 
+     fn owner(&self, ctx: &Context) -> Option<Owner> {
+-        let menu_or_modal = overlay::top(ctx)
+-            .and_then(|layer| overlay::entry(ctx, layer))
+-            .is_some_and(|layer| matches!(layer.rank, Rank::Popup | Rank::Modal { .. }) && layer.keys != OwnerClass::PassivePopup);
+-        if menu_or_modal {
++        let top = overlay::top(ctx).and_then(|layer| overlay::entry(ctx, layer)).filter(|layer| matches!(layer.rank, Rank::Popup | Rank::Modal { .. }));
++        // A list that is picked from with the keys of the control it hangs from.
++        let list = top.as_ref().is_some_and(|layer| layer.keys == OwnerClass::PassivePopup);
++        if top.is_some() && !list {
+             return Some(Owner::Layer);
+         }
+         let Some(record) = focus::focused_rec(ctx) else { return ctx.text_edit_focused().then_some(Owner::Field) };
+@@ -225,6 +267,9 @@ impl DocumentKeyboard {
+         if self.editor == Some(stop.id) {
+             return None;
+         }
++        if list && self.slide != Some(stop.id) && !stop.text {
++            return Some(Owner::Layer);
++        }
+         // A dialog that stays open beside the document has the keyboard while the focus is in it.
+         if ctx.read_response(stop.root).is_some_and(|response| response.layer_id.order != Order::Background) {
+             return Some(Owner::Layer);
+@@ -233,7 +278,8 @@ impl DocumentKeyboard {
+         let left = match self.leaving {
+             Leaving::Left => true,
+             Leaving::Entered => !popup_open(ctx) && !self.in_body(ctx, stop.root),
+-            Leaving::Stays | Leaving::Asked | Leaving::Again => false,
++            Leaving::Stays => self.picks && !popup_open(ctx) && !self.in_body(ctx, stop.root),
++            Leaving::Asked | Leaving::Again => false,
+         };
+         (field && !left).then_some(Owner::Field)
+     }
+@@ -278,10 +324,12 @@ impl egui::Plugin for DocumentKeyboard {
+         }
+         let opens = self.opens_a_layer(ctx);
+         self.shown = self.home.is_some() || std::mem::take(&mut self.preview);
++        self.follow_notes(ctx);
+         let Some(home) = self.home.take() else {
+             self.away = false;
+             return;
+         };
++        let home = self.in_notes.map_or(home, |stop| Home { stop, slide: false, types: true });
+         if let Some(owner) = self.owner(ctx).or(opens.then_some(Owner::Layer)) {
+             self.away = true;
+             self.walking = false;
+diff --git a/crates/ui-egui/src/backstage/tests.rs b/crates/ui-egui/src/backstage/tests.rs
+index 1c1bf705c60a2a3e41c11b9a40bd324549877ca5..b0aa2a9a61301d06407cb0ee267817d6beb53b91 100644
+--- a/crates/ui-egui/src/backstage/tests.rs
++++ b/crates/ui-egui/src/backstage/tests.rs
+@@ -772,7 +772,7 @@ fn start_screen_ignores_text_paste_and_ime_while_file_keys_navigate() {
+     assert!(h.state().session.documents().is_empty());
+     assert!(h.state().status.is_none());
+     assert_eq!(page(&h), Some(Page::New));
+-    assert!(h.output().platform_output.ime.is_none());
++    assert!(!crate::app::composition::asked_for(&h.ctx));
+ }
+ 
+ #[test]
+diff --git a/crates/ui-egui/src/canvas/text_host.rs b/crates/ui-egui/src/canvas/text_host.rs
+index 11dd806d96bd0859fdc2c10c32cdde7670b0f274..223c5b66405d2880ae244805933a744e24d67a17 100644
+--- a/crates/ui-egui/src/canvas/text_host.rs
++++ b/crates/ui-egui/src/canvas/text_host.rs
+@@ -388,7 +388,7 @@ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &Canvas
+     let shown = shown_id();
+     let frame = ui.ctx().cumulative_frame_nr();
+     let hosted = ui.data(|data| data.get_temp::<(egui::Id, u64, u64)>(shown)).filter(|(_, at, _)| at + 1 >= frame);
+-    let blocked = crate::dialogs::modal_open(ui.ctx()) || app.palette_open || app.backstage_open() || app.opening.is_some();
++    let blocked = crate::dialogs::modal_open(ui.ctx()) || app.palette_open || app.backstage_open() || app.opening.is_some() || DocumentKeyboard::in_notes(ui.ctx());
+     let target = app.session.active().and_then(|state| {
+         let target = state.selection.text.as_ref().filter(|target| !target.notes)?;
+         Some((state.uid, target.clone()))
+diff --git a/crates/ui-egui/src/composition_tests.rs b/crates/ui-egui/src/composition_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..437c8f0cec8cbe9cd6f44f66d4789212576e97b3
+--- /dev/null
++++ b/crates/ui-egui/src/composition_tests.rs
+@@ -0,0 +1,179 @@
++//! No syllable is cut: while the browser's input method composes, no frame takes the keyboard from the hidden text field or
++//! empties it (`app::composition`).
++#![allow(clippy::unwrap_used, clippy::expect_used)]
++
++use deckcraft_engine::Session;
++use egui::{Event, ImeEvent, Key, Modifiers};
++use egui_kittest::Harness;
++use serde_json::{Value, json};
++
++use crate::{Services, SlideApp};
++
++type App = Harness<'static, SlideApp>;
++
++fn deck() -> App {
++    let builder = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).allow_missing_glyphs();
++    let mut h = crate::test_harness::harness_with(Session::with_new(), Services::default(), builder, |_| {});
++    h.run_steps(3);
++    h
++}
++
++fn run(h: &mut App, command: &str, params: Value) -> Value {
++    h.state_mut().run(command, params).unwrap_or_else(|error| panic!("{command}: {error:?}"))
++}
++
++/// One frame, and what it does to the hidden text field as eframe reads its output.
++fn frame(h: &mut App, events: impl IntoIterator<Item = Event>) -> &'static str {
++    h.input_mut().events.extend(events);
++    // The web shell's steps before the app's own.
++    let ctx = h.ctx.clone();
++    SlideApp::browser_events(&ctx, &mut h.input_mut().events);
++    let id = egui::Id::unique("after-click");
++    let mut after_click = ctx.data_mut(|data| data.get_temp::<crate::AfterClick>(id)).unwrap_or_default();
++    after_click.frame(&ctx, &mut h.input_mut().events);
++    ctx.data_mut(|data| data.insert_temp(id, after_click));
++    h.run_steps(1);
++    match &h.output().platform_output.ime {
++        None => "left",
++        Some(ime) if ime.reset_request.is_some() => "replaced",
++        Some(ime) if ime.should_interrupt_composition => "emptied",
++        Some(_) => "",
++    }
++}
++
++/// Types 한글 with an idle frame after every event, and says what cut it.
++fn hangul(h: &mut App) -> Vec<String> {
++    let mut cuts = Vec::new();
++    for steps in [["ㅎ", "하", "한"], ["ㄱ", "그", "글"]] {
++        for step in steps {
++            for (events, which) in [(vec![Event::Ime(ImeEvent::Preedit { text: step.into(), active_range_chars: Some(1..1) })], "with"), (vec![], "after")] {
++                let did = frame(h, events);
++                if !did.is_empty() {
++                    cuts.push(format!("{did} {which} {step}"));
++                }
++            }
++        }
++        frame(h, [Event::Ime(ImeEvent::Commit(steps[2].into()))]);
++        frame(h, []);
++    }
++    cuts
++}
++
++fn key(h: &mut App, key: Key, modifiers: Modifiers) {
++    for pressed in [true, false] {
++        frame(h, [Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
++    }
++}
++
++fn slide_text(h: &App) -> String {
++    let state = h.state().session.active().unwrap();
++    let shapes = &state.doc.slides[state.selection.slide].shapes;
++    let text = |shape: &deckcraft_model::Shape| shape.text.as_ref().map(|t| t.paragraphs.iter().map(|p| p.text()).collect::<Vec<_>>().join("/")).unwrap_or_default();
++    shapes.iter().map(text).collect::<Vec<_>>().join("|")
++}
++
++/// The bug this prevents: after an edit the first letter typed on a selected shape emptied the hidden field, and an input
++/// method that forgets the syllable then wrote "ㅏㄴ글" for 한글.
++#[test]
++fn a_selected_shape_composes_from_the_first_letter() {
++    let cases: [(&str, fn(&mut App)); 6] = [
++        ("Escape", |_| {}),
++        ("Tab to the subtitle", |h| key(h, Key::Tab, Modifiers::NONE)),
++        ("an arrow key", |h| key(h, Key::ArrowRight, Modifiers::NONE)),
++        ("Ctrl+D", |h| key(h, Key::D, Modifiers::COMMAND)),
++        ("Bold", |h| drop(run(h, "format.bold", json!({})))),
++        ("a new shape", |h| {
++            run(h, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]}));
++            run(h, "text.exit", json!({}));
++        }),
++    ];
++    for (name, act) in cases {
++        for rest in [0, 3] {
++            let mut h = deck();
++            let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++            run(&mut h, "text.edit", json!({"id": title}));
++            h.run_steps(3);
++            assert_eq!(hangul(&mut h), Vec::<String>::new(), "{name}: in the title");
++            key(&mut h, Key::Escape, Modifiers::NONE);
++            act(&mut h);
++            h.run_steps(rest);
++            assert!(h.state().session.active().unwrap().selection.text.is_none(), "{name}");
++            assert_eq!(hangul(&mut h), Vec::<String>::new(), "{name}, {rest} frames later");
++            println!("{name} {rest}: {}", slide_text(&h));
++        }
++    }
++}
++
++/// A key pressed so soon after the click that both are in one frame, or the key comes before the text's editor has the focus.
++#[test]
++fn a_key_right_after_the_click_into_a_text_leaves_the_caret_there() {
++    use egui::{PointerButton, Pos2};
++    for pressed in [Key::End, Key::Home, Key::ArrowRight] {
++        for (gap, split) in (0..4).flat_map(|gap| [(gap, false), (gap, true)]) {
++            let mut h = deck();
++            let state = h.state().session.active().unwrap();
++            let at = deckcraft_engine::cmd::xfrm_of(&state.doc, &state.selection, &state.doc.slides[0].shapes[0]);
++            let center = h.state().canvas_view.to_screen(craft::behavior::kurbo::Point::new(at.x + at.w / 2.0, at.y + at.h * 0.8));
++            let pos = Pos2::new(center.x as f32, center.y as f32);
++            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
++            let stroke = |down| Event::Key { key: pressed, physical_key: None, pressed: down, repeat: false, modifiers: Modifiers::NONE };
++            frame(&mut h, [Event::PointerMoved(pos)]);
++            let mut events = vec![];
++            if split {
++                frame(&mut h, [button(true)]);
++            } else {
++                events.push(button(true));
++            }
++            events.push(button(false));
++            if gap == 0 {
++                events.extend([stroke(true), stroke(false)]);
++                frame(&mut h, events);
++            } else {
++                frame(&mut h, events);
++                h.run_steps(gap - 1);
++                frame(&mut h, [stroke(true), stroke(false)]);
++            }
++            assert_eq!(hangul(&mut h), Vec::<String>::new(), "{pressed:?}, {gap} frames, {split}");
++            assert_eq!(slide_text(&h), "한글|", "{pressed:?}, {gap} frames, {split}");
++        }
++    }
++}
++
++/// What plays, opens or closes while a syllable is being spelled, and what the first letter ends, doesn't cut it.
++#[test]
++fn nothing_the_app_does_cuts_a_syllable() {
++    let cases: [(&str, fn(&mut App)); 6] = [
++        ("a preview of the animation", |h| drop(run(h, "animation.preview", json!({})))),
++        ("a slide show", |h| {
++            h.state_mut().disable_presenter_view();
++            run(h, "show.start", json!({}));
++        }),
++        ("a menu of commands", |h| h.state_mut().palette_open = !h.state().palette_open),
++        ("the File page", |h| h.state_mut().open_backstage(crate::backstage::Page::Home)),
++        ("a deleted shape", |h| drop(run(h, "slide.new", json!({})))),
++        ("a dialog", |h| h.state_mut().open_dialog("about", json!({}))),
++    ];
++    for (name, act) in cases {
++        let mut h = deck();
++        let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++        run(&mut h, "text.edit", json!({"id": title}));
++        run(&mut h, "text.insert", json!({"text": "가"}));
++        run(&mut h, "transition.set", json!({"kind": "fade", "duration": 5000}));
++        run(&mut h, "animation.add", json!({"effect": "fade"}));
++        run(&mut h, "text.edit", json!({"id": title}));
++        h.run_steps(3);
++        // Before the first letter, and in the middle of a syllable.
++        for before in [true, false] {
++            if !before {
++                assert_eq!(frame(&mut h, [Event::Ime(ImeEvent::Preedit { text: "ㅎ".into(), active_range_chars: None })]), "", "{name}");
++            }
++            act(&mut h);
++            for step in ["하", "한"] {
++                assert_eq!(frame(&mut h, [Event::Ime(ImeEvent::Preedit { text: step.into(), active_range_chars: None })]), "", "{name}, {step}, {before}");
++                assert_eq!(frame(&mut h, []), "", "{name}, after {step}, {before}");
++            }
++            frame(&mut h, [Event::Ime(ImeEvent::Commit("한".into()))]);
++            h.run_steps(3);
++        }
++    }
++}
+diff --git a/crates/ui-egui/src/dialogs/choice_forms.rs b/crates/ui-egui/src/dialogs/choice_forms.rs
+index 18cda48d09a0d6dc44b569d249fbc1de048ca140..46497ca035e3aaaea17e50fb5815fc8b2ef2229b 100644
+--- a/crates/ui-egui/src/dialogs/choice_forms.rs
++++ b/crates/ui-egui/src/dialogs/choice_forms.rs
+@@ -68,7 +68,7 @@ pub(crate) mod setup_show {
+ pub(crate) mod paste_special {
+     use super::{
+         Bind, Context, DialogFields, DialogHost, HostedParamDialog, Param, ParamDialog, ParamKind, ParamLayout, ParamResult, RadioLayout, SlideApp,
+-        Value, json,
++        Value,
+     };
+     use craft::ui::runtime::env::Word;
+ 
+@@ -106,6 +106,6 @@ pub(crate) mod paste_special {
+ 
+     /// Pastes the clipboard using the accepted representation.
+     pub(crate) fn finish(app: &mut SlideApp, result: &ParamResult, _: &mut DialogHost) -> Result<(), String> {
+-        app.run("edit.pasteSpecial", json!({"as": result.fields.text("as")})).map(|_| ())
++        app.paste_special(result.fields.text("as").unwrap_or("destinationTheme"))
+     }
+ }
+diff --git a/crates/ui-egui/src/document_keyboard_tests.rs b/crates/ui-egui/src/document_keyboard_tests.rs
+index 20ee06cdef42e28442f0498632ba36d71c4a1fef..03053b42d697f35675ec6b17488d16f09a7e3d10 100644
+--- a/crates/ui-egui/src/document_keyboard_tests.rs
++++ b/crates/ui-egui/src/document_keyboard_tests.rs
+@@ -57,7 +57,7 @@ fn key(h: &mut App, key: Key) {
+ /// Whether the last frame asked for the input method, or had no reason to.
+ fn ready(h: &App) -> bool {
+     let edited = h.state().session.active().is_some_and(|state| state.selection.text.is_some());
+-    !edited || crate::app::document_keyboard::has_other_owner(&h.ctx) || h.output().platform_output.ime.is_some()
++    !edited || crate::app::document_keyboard::has_other_owner(&h.ctx) || crate::app::composition::asked_for(&h.ctx)
+ }
+ 
+ /// One syllable as a browser's input method sends it, in frames that follow each other.
+@@ -352,3 +352,123 @@ fn escape_closes_the_menu_of_the_ribbon_and_not_the_editing() {
+     assert!(h.state().session.active().unwrap().selection.text.is_some(), "the text is still edited");
+     assert_types(&mut h, "the ribbon's menu");
+ }
++
++fn compose(h: &mut App, word: &str) {
++    for syllable in word.chars() {
++        frame(h, [Event::Ime(ImeEvent::Preedit { text: syllable.into(), active_range_chars: None })]);
++        frame(h, [Event::Ime(ImeEvent::Commit(syllable.into()))]);
++        h.run_steps(2);
++    }
++}
++
++/// The font and the size of the title's first run.
++fn style(h: &App) -> (Option<String>, Option<f64>) {
++    let shape = &h.state().session.active().unwrap().doc.slides[0].shapes[0];
++    let props = shape.text.as_ref().unwrap().paragraphs[0].runs.first().map(|run| run.props.clone()).unwrap_or_default();
++    (props.font.map(|font| format!("{font:?}")), props.size.map(Into::into))
++}
++
++/// The bug this prevents: 굴림 typed over the selected name of the font gave the font "굴림Calibri".
++#[test]
++fn hangul_replaces_what_is_selected_in_a_field() {
++    let mut h = editing();
++    h.state_mut().run("text.selectAll", json!({})).unwrap();
++    h.run_steps(2);
++    for name in ["가나체", "다라체"] {
++        let field = named(&h, "Font");
++        press(&mut h, field, PointerButton::Primary);
++        h.run_steps(2);
++        compose(&mut h, name);
++        key(&mut h, Key::Enter);
++        h.run_steps(3);
++        let font = style(&h).0.unwrap();
++        assert!(font.contains(&format!("\"{name}\"")), "{font}");
++    }
++    assert_eq!(text(&h), "Title");
++}
++
++/// A list opened by its arrow is picked from with the keys and typed for, and none of it reaches the text.
++#[test]
++fn an_open_list_has_the_keyboard() {
++    for (name, typed) in [("Font", "Arial"), ("Font size", "32")] {
++        let mut h = editing();
++        h.state_mut().run("text.selectAll", json!({})).unwrap();
++        h.run_steps(2);
++        let role = [Role::ComboBox, Role::EditableComboBox, Role::SpinButton];
++        let rect = |h: &App| h.get_all_by_label(name).find(|node| role.contains(&node.accesskit_node().role())).unwrap().rect();
++        let open = |h: &mut App| {
++            let arrow = rect(h).right_center() - egui::vec2(8.0, 0.0);
++            press(h, arrow, PointerButton::Primary);
++            h.run_steps(3);
++        };
++        let before = style(&h);
++        open(&mut h);
++        for step in [Key::ArrowDown, Key::ArrowDown, Key::Enter] {
++            key(&mut h, step);
++            h.run_steps(2);
++        }
++        assert_eq!(text(&h), "Title", "{name}: the arrows and Enter");
++        assert_ne!(style(&h), before, "{name}: the arrows and Enter pick a row");
++        open(&mut h);
++        frame(&mut h, [Event::Text(typed.into())]);
++        h.run_steps(2);
++        key(&mut h, Key::Enter);
++        h.run_steps(3);
++        assert_eq!(text(&h), "Title", "{name}: typed");
++        let style = format!("{:?}", style(&h));
++        assert!(style.contains(typed), "{name}: {style}");
++        // One Escape closes the list and gives the keyboard back.
++        let picked = style.clone();
++        open(&mut h);
++        key(&mut h, Key::Escape);
++        h.run_steps(3);
++        assert!(!crate::app::document_keyboard::has_other_owner(&h.ctx), "{name}: Escape");
++        key(&mut h, Key::ArrowRight);
++        assert_types(&mut h, name);
++        for _ in 0..2 {
++            h.state_mut().run("edit.undo", json!({})).unwrap();
++        }
++        h.run_steps(2);
++        assert_eq!((text(&h).as_str(), format!("{:?}", self::style(&h))), ("Title", picked), "{name}: Escape");
++        open(&mut h);
++        let row = rect(&h).left_bottom() + egui::vec2(20.0, 40.0);
++        press(&mut h, row, PointerButton::Primary);
++        h.run_steps(3);
++        key(&mut h, Key::ArrowRight);
++        assert_types(&mut h, name);
++    }
++}
++
++/// The notes were typed in last, so typing goes on there and not in the slide, whose text may still be edited.
++#[test]
++fn the_notes_get_the_keyboard_back() {
++    let notes = |h: &App| h.state().session.active().unwrap().doc.slides[0].notes.paragraphs.iter().map(|p| p.text()).collect::<String>();
++    let mut h = editing();
++    h.run_steps(3);
++    let slide = h.state().slide_rect().unwrap();
++    let pane = h.get_by_role_and_label(Role::MultilineTextInput, "Notes").rect();
++    press(&mut h, pane.center(), PointerButton::Primary);
++    h.run_steps(2);
++    compose(&mut h, "노");
++    assert_eq!((text(&h).as_str(), notes(&h).as_str()), ("Title", "노"));
++    let mut expected = "노".to_owned();
++    for name in ["Bold", "Zoom In", "Center"] {
++        let at = named(&h, name);
++        press(&mut h, at, PointerButton::Primary);
++        compose(&mut h, "트");
++        expected.push('트');
++        assert_eq!((text(&h).as_str(), notes(&h).as_str()), ("Title", expected.as_str()), "after {name}");
++    }
++    let tab = h.get_by_label("Insert").rect().center();
++    press(&mut h, tab, PointerButton::Primary);
++    frame(&mut h, [Event::Text("a".into())]);
++    expected.push('a');
++    assert_eq!((text(&h).as_str(), notes(&h).as_str()), ("Title", expected.as_str()), "after a tab");
++    // A click on the slide's text brings the keyboard there.
++    let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++    h.state_mut().run("text.edit", json!({"id": title})).unwrap();
++    press(&mut h, slide.min + egui::vec2(8.0, 8.0), PointerButton::Primary);
++    h.run_steps(3);
++    frame(&mut h, [Event::Text("b".into())]);
++    assert_eq!(notes(&h), expected, "the slide was clicked");
++}
+diff --git a/crates/ui-egui/src/ime_tests.rs b/crates/ui-egui/src/ime_tests.rs
+index cf6ff4d3883630c87225020ee2b4d699dcdd20c0..c6ec9ba62c8309cd77485ed30873a9cd4e3883e4 100644
+--- a/crates/ui-egui/src/ime_tests.rs
++++ b/crates/ui-egui/src/ime_tests.rs
+@@ -30,7 +30,7 @@ fn undo_len(app: &SlideApp) -> usize {
+ #[test]
+ fn korean_composes_in_a_slide_text_box() {
+     let mut h = harness(Session::with_new());
+-    assert!(h.output().platform_output.ime.is_none());
++    assert!(!crate::app::composition::asked_for(&h.ctx));
+     let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
+     let original = title_text(h.state());
+     h.state_mut().run("text.edit", json!({"id": title})).unwrap();
+@@ -68,7 +68,7 @@ fn japanese_conversion_shows_the_active_part() {
+     h.state_mut().run("text.edit", json!({"id": title})).unwrap();
+     // The platform composes only after a frame's output turned the input method on.
+     h.run_steps(2);
+-    assert!(h.output().platform_output.ime.is_some());
++    assert!(crate::app::composition::asked_for(&h.ctx));
+     let undo = undo_len(h.state());
+     let converted = "日本ご";
+     h.event(Event::Ime(ImeEvent::Preedit { text: converted.into(), active_range_chars: Some(2..3) }));
+@@ -95,7 +95,7 @@ fn composing_on_a_selected_shape_starts_editing_it() {
+     h.state_mut().run("text.exit", json!({})).unwrap();
+     h.run_steps(2);
+     assert!(h.state().session.active().unwrap().selection.text.is_none());
+-    assert!(h.output().platform_output.ime.is_some());
++    assert!(crate::app::composition::asked_for(&h.ctx));
+     let undo = undo_len(h.state());
+     let marked = "新";
+     h.ctx.request_discard("adopt the canvas composition in the editor's next pass");
+@@ -170,7 +170,8 @@ fn opening_backstage_palette_and_modal_routes_are_explicitly_ineligible() {
+             _ => h.state_mut().open_dialog("about", json!({})),
+         }
+         h.run_steps(2);
+-        assert!(h.output().platform_output.ime.as_ref().is_none_or(|ime| ime.owner != owner), "route {route} hides the canvas owner");
++        let ime = h.output().platform_output.ime.as_ref().filter(|_| crate::app::composition::asked_for(&h.ctx));
++        assert!(ime.is_none_or(|ime| ime.owner != owner), "route {route} hides the canvas owner");
+         match route {
+             0 => h.state_mut().opening = None,
+             1 => h.state_mut().close_backstage(),
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 662867b9df02d356f8bc550743a1111988507e8f..49200ead717768a910edde7084d28169db30d71b 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -71,6 +71,8 @@ use serde_json::{Value, json};
+ 
+ #[cfg(test)]
+ use app::web_image_files;
++pub use app::after_click::AfterClick;
++pub use app::clipboard::Clipped;
+ pub use app::{AppError, key_name};
+ use canvas::preview;
+ pub use canvas::squiggles;
+@@ -213,6 +215,8 @@ pub struct SlideApp {
+     pub(crate) caret_blink: Option<bool>,
+     /// The input method context of the selected shape the canvas composes for (`text_host::show_selection_ime`).
+     pub(crate) selection_ime: egui::ime_context::ImeContextTracker,
++    /// A paste that waits for the browser's clipboard (`app::clipboard`).
++    pub(crate) waiting_paste: Option<app::clipboard::PasteAs>,
+     /// Shape Fill's last command colour, initially Accent 1.
+     pub last_fill: Value,
+     /// Shape Outline's last command colour, initially Text 1.
+@@ -306,6 +310,8 @@ mod host_save_tests;
+ #[cfg(test)]
+ mod huge_deck_tests;
+ #[cfg(test)]
++mod composition_tests;
++#[cfg(test)]
+ mod document_keyboard_tests;
+ #[cfg(test)]
+ mod ime_tests;
+@@ -314,6 +320,8 @@ mod inbox_tests;
+ #[cfg(test)]
+ mod last_color_tests;
+ #[cfg(test)]
++mod paste_tests;
++#[cfg(test)]
+ mod presenter_tests;
+ #[cfg(test)]
+ mod reflection_pane_tests;
+diff --git a/crates/ui-egui/src/panels/notes.rs b/crates/ui-egui/src/panels/notes.rs
+index 92f72421e25f95d63916b5a1292d42cc44442d82..920ecd16bb8f726034a4ca8477a7847b4eb2337d 100644
+--- a/crates/ui-egui/src/panels/notes.rs
++++ b/crates/ui-egui/src/panels/notes.rs
+@@ -109,6 +109,7 @@ pub(crate) fn pane_body(app: &mut SlideApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
+         .flags(&flags)
+         .flag_policy(NotesFlagPolicy::OutsideCaret)
+         .show(ui);
++    crate::app::document_keyboard::DocumentKeyboard::offer_notes(ui.ctx(), out.response.id);
+     if out.changed {
+         let _ = app.run("slide.notes", json!({"body": apply(&body, &notes), "index": index, "coalesce": true}));
+     }
+diff --git a/crates/ui-egui/src/paste_tests.rs b/crates/ui-egui/src/paste_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..701fa05308b51b27cddc2e0a3bf67ad735f544aa
+--- /dev/null
++++ b/crates/ui-egui/src/paste_tests.rs
+@@ -0,0 +1,190 @@
++//! What was copied comes back, whatever asks for the paste and whatever else the clipboard holds (`app::clipboard`). In a page
++//! the browser's clipboard answers a frame later.
++#![allow(clippy::unwrap_used, clippy::expect_used)]
++
++use craft::platform::clipboard::{HTML, TEXT};
++use craft::ui::runtime::commands::ClipboardHandle;
++use deckcraft_engine::Session;
++use egui::Event;
++use egui_kittest::Harness;
++use serde_json::{Value, json};
++
++use crate::app::clipboard::PasteAs;
++use crate::{Clipped, Services, SlideApp};
++
++type App = Harness<'static, SlideApp>;
++
++fn deck() -> App {
++    crate::page::set(crate::page::Page { language: None, dark: None, ui_faces: Vec::new(), pick_document: std::rc::Rc::new(|| {}) });
++    let builder = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).allow_missing_glyphs();
++    let mut h = crate::test_harness::harness_with(Session::with_new(), Services::default(), builder, |_| {});
++    h.run_steps(3);
++    h
++}
++
++fn run(h: &mut App, command: &str, params: Value) -> Value {
++    h.state_mut().run(command, params).unwrap_or_else(|error| panic!("{command}: {error:?}"))
++}
++
++/// What the app has put on the system's clipboard.
++fn system(h: &App) -> Clipped {
++    let clipboard = ClipboardHandle::of(&h.ctx);
++    let read = |mime: &str| clipboard.read(&[mime]).unwrap().map(|flavor| String::from_utf8(flavor.data).unwrap());
++    Clipped { text: read(TEXT), html: read(HTML), ..Clipped::default() }
++}
++
++/// Pastes the way a button of the ribbon does: the command asks, and the browser's answer comes with a later frame.
++fn paste(h: &mut App, how: &PasteAs, held: Clipped) {
++    match how {
++        PasteAs::Special(choice) => h.state_mut().paste_special(choice).unwrap(),
++        how => {
++            let ctx = h.ctx.clone();
++            h.state_mut().paste(&ctx, how.clone(), None);
++        }
++    }
++    h.run_steps(2);
++    assert!(h.state().waits_for_clipboard(), "{how:?} asks the browser");
++    assert!(h.state().pastes_on_slides(&h.ctx));
++    h.state_mut().clipboard_answered(Some(held));
++    h.run_steps(2);
++}
++
++fn shapes(h: &App) -> Vec<deckcraft_model::Shape> {
++    let state = h.state().session.active().unwrap();
++    state.doc.slides[state.selection.slide].shapes.to_vec()
++}
++
++fn copy_event(h: &mut App, event: Event) {
++    h.input_mut().events.push(event);
++    h.run_steps(3);
++}
++
++const EVERY_WAY: [&str; 3] = ["Copied", "destinationTheme", "keepSource"];
++
++fn way(name: &str) -> PasteAs {
++    if name == "Copied" { PasteAs::Copied } else { PasteAs::Special(name.into()) }
++}
++
++/// The bug this prevents: a shape without text left the clipboard as it was, so cutting it and pasting gave the text another
++/// app had copied before, and the shape was gone.
++#[test]
++fn a_cut_shape_without_text_comes_back() {
++    for name in EVERY_WAY {
++        for editing in [false, true] {
++            let mut h = deck();
++            let title = shapes(&h)[0].id.0;
++            run(&mut h, "shape.insert", json!({"preset": "star5", "rect": [100, 100, 200, 100]}));
++            run(&mut h, "text.exit", json!({}));
++            let before = shapes(&h).len();
++            copy_event(&mut h, Event::Cut);
++            assert_eq!(shapes(&h).len(), before - 1);
++            let held = system(&h);
++            assert!(held.html.is_some());
++            // A second cut with nothing selected, and a copy at a caret, take nothing away.
++            run(&mut h, "edit.deselect", json!({}));
++            copy_event(&mut h, Event::Copy);
++            if editing {
++                run(&mut h, "text.edit", json!({"id": title}));
++                h.run_steps(2);
++                copy_event(&mut h, Event::Copy);
++            }
++            assert_eq!(system(&h).html, held.html);
++            paste(&mut h, &way(name), held);
++            let now = shapes(&h);
++            assert_eq!(now.len(), before, "{name}, editing {editing}");
++            assert!(format!("{:?}", now.last().unwrap()).to_lowercase().contains("star5"), "{name}");
++        }
++    }
++}
++
++#[test]
++fn a_cut_slide_without_a_title_comes_back() {
++    let mut h = deck();
++    run(&mut h, "slide.new", json!({}));
++    run(&mut h, "shape.insert", json!({"preset": "rect", "rect": [100, 100, 200, 100]}));
++    run(&mut h, "text.exit", json!({}));
++    let reply = run(&mut h, "edit.cut", json!({"scope": "slides"}));
++    let ctx = h.ctx.clone();
++    h.state_mut().offer_clipboard(&ctx, &reply);
++    assert_eq!(h.state().session.active().unwrap().doc.slides.len(), 1);
++    // The caret in a text of another slide is no reason to paste only the title's words.
++    let title = shapes(&h)[0].id.0;
++    run(&mut h, "text.edit", json!({"id": title}));
++    h.run_steps(2);
++    let held = system(&h);
++    paste(&mut h, &PasteAs::Copied, held);
++    assert_eq!(h.state().session.active().unwrap().doc.slides.len(), 2);
++    assert!(h.state().session.active().unwrap().selection.text.is_none());
++}
++
++#[test]
++fn text_keeps_its_formatting_unless_only_the_words_are_asked_for() {
++    for (how, bold) in [(PasteAs::Copied, true), (way("destinationTheme"), true), (PasteAs::Text, false), (way("text"), false)] {
++        let mut h = deck();
++        let [title, subtitle] = [0, 1].map(|at| shapes(&h)[at].id.0);
++        run(&mut h, "text.edit", json!({"id": title}));
++        run(&mut h, "text.insert", json!({"text": "굵은\n글"}));
++        run(&mut h, "text.selectAll", json!({}));
++        run(&mut h, "format.bold", json!({"on": true}));
++        h.run_steps(3);
++        copy_event(&mut h, Event::Copy);
++        run(&mut h, "text.edit", json!({"id": subtitle}));
++        h.run_steps(3);
++        let held = system(&h);
++        paste(&mut h, &how, held);
++        let text = shapes(&h)[1].text.clone().unwrap();
++        assert_eq!(text.text(), "굵은\n글", "{how:?}");
++        assert_eq!(text.paragraphs[0].runs[0].props.bold == Some(true), bold, "{how:?}");
++    }
++}
++
++#[test]
++fn what_another_app_copied_wins_over_the_copy_here() {
++    let png = deckcraft_render::Image { width: 2, height: 2, pixels: vec![255; 16] }.to_png();
++    let words = |text: &str| Clipped { text: Some(text.into()), ..Clipped::default() };
++    let mut h = deck();
++    run(&mut h, "shape.insert", json!({"preset": "star5", "rect": [100, 100, 200, 100]}));
++    run(&mut h, "text.exit", json!({}));
++    copy_event(&mut h, Event::Copy);
++    run(&mut h, "edit.deselect", json!({}));
++    for (held, picture) in [
++        (words("다른 앱"), false),
++        (Clipped { html: Some("<p><b>다른 앱</b></p>".into()), ..Clipped::default() }, false),
++        (Clipped { pictures: vec![png.clone()], ..Clipped::default() }, true),
++        (Clipped { pictures: vec![png.clone()], html: Some("<img src=\"https://x/y.png\">".into()), ..Clipped::default() }, true),
++        (Clipped { pictures: vec![png.clone()], text: Some("다른 앱".into()), ..Clipped::default() }, false),
++    ] {
++        let before = shapes(&h).len();
++        paste(&mut h, &PasteAs::Copied, held.clone());
++        let now = shapes(&h);
++        assert_eq!(now.len(), before + 1, "{held:?}");
++        let last = now.last().unwrap();
++        assert_eq!(matches!(last.kind, deckcraft_model::ShapeKind::Picture { .. }), picture, "{:?}", last.kind);
++        assert!(picture || last.text.as_ref().unwrap().text() == "다른 앱");
++        run(&mut h, "text.exit", json!({}));
++        run(&mut h, "edit.deselect", json!({}));
++    }
++    // Pasting words only finds none in a picture, and other files are nothing to paste: neither gives the shape copied here.
++    for (how, held) in [
++        (PasteAs::Text, Clipped { pictures: vec![png], ..Clipped::default() }),
++        (PasteAs::Copied, Clipped { other: true, ..Clipped::default() }),
++    ] {
++        let before = shapes(&h).len();
++        paste(&mut h, &how, held);
++        assert_eq!(shapes(&h).len(), before);
++    }
++}
++
++/// A browser that refuses, or a clipboard the copy hasn't reached, leaves the copy that is here.
++#[test]
++fn a_refused_clipboard_pastes_the_copy_here() {
++    let mut h = deck();
++    run(&mut h, "shape.insert", json!({"preset": "star5", "rect": [100, 100, 200, 100]}));
++    run(&mut h, "text.exit", json!({}));
++    copy_event(&mut h, Event::Cut);
++    let before = shapes(&h).len();
++    let ctx = h.ctx.clone();
++    h.state_mut().paste(&ctx, PasteAs::Copied, None);
++    h.state_mut().clipboard_answered(None);
++    assert_eq!(shapes(&h).len(), before + 1);
++}

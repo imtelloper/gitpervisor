@@ -1,0 +1,1540 @@
+What the model doesn't hold is written back as the .pptx had it. Goes with patches-craft-libs.
+
+- Cargo.toml takes craft-pptx and craft-drawingml from ../craft-libs-deckvisor. Those two name their own craft-libs crates by git, so the rest of
+  the graph stays one version.
+- The model carries what the reader leaves for the writer: a slide's original `p:timing` (used while its animations are the ones it was read with),
+  the people of modern comments, a picture's SVG original, the unprocessed picture behind effects and corrections, the part name of each media item.
+- A slide that is duplicated, cut or copied and pasted, or reused from another file takes its `p:timing` along (`keep_timing` in
+  crates/engine/src/cmd/edit.rs).
+- Reset Picture and Artistic Effects › None keep the picture when the original behind it is PowerPoint's JPEG XR, which nothing here decodes: it was
+  replaced by a crossed-out box (`can_show_original` in crates/engine/src/cmd/artistic.rs).
+- Another layout doesn't end the editing of a placeholder both layouts have (`set_layout` in cmd/slide.rs; goes with 0009).
+- A clip whose media node is in the kept `p:timing` gets no second one: every save added one more (`patch_slide_media_timing`).
+- crates/render/src/vector.rs draws SVG pictures (shapes, no text) with the parser craft-ui draws its icons with. PowerPoint inserts SVGs without a
+  bitmap.
+- Tests: crates/pptx/tests/it/{kept_as_written,comments}.rs.
+
+---
+diff --git a/Cargo.lock b/Cargo.lock
+index da6d3e8959317a9ae62ce064aacb4c7a19f666b0..087e9bee00adb6ce373916adf3bee7ad462a1e48 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1460,7 +1460,6 @@ dependencies = [
+ [[package]]
+ name = "craft-drawingml"
+ version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=c7f3ca30aba60683533097983e3a3a18eace6348#c7f3ca30aba60683533097983e3a3a18eace6348"
+ dependencies = [
+  "chrono",
+  "craft-xml",
+@@ -1792,7 +1791,6 @@ dependencies = [
+ [[package]]
+ name = "craft-pptx"
+ version = "0.1.0"
+-source = "git+https://github.com/storytold/craft-libs?rev=c7f3ca30aba60683533097983e3a3a18eace6348#c7f3ca30aba60683533097983e3a3a18eace6348"
+ dependencies = [
+  "craft-drawingml",
+  "craft-opc",
+@@ -2469,6 +2467,7 @@ dependencies = [
+  "deckcraft-pptx",
+  "deckcraft-render",
+  "deckcraft-text",
++ "encoding_rs",
+  "i_overlay",
+  "image",
+  "js-sys",
+@@ -2611,6 +2610,7 @@ name = "deckcraft-render"
+ version = "0.20.0"
+ dependencies = [
+  "craft-metafile",
++ "craft-svg",
+  "deckcraft-anim",
+  "deckcraft-color",
+  "deckcraft-fonts",
+diff --git a/Cargo.toml b/Cargo.toml
+index 3c5579c32f9f08f99a24af9ec6e928b30a813255..431eab1f3a7128910f94622475c1acbc20488b7c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -77,6 +77,7 @@ craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30
+ # H.264, HEVC, VP9 and AV1 decoders.
+ craft-video = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348", version = "=0.1.0", default-features = false, features = ["h264-decode", "hevc-decode", "vp9-decode", "av1-decode", "threads"] }
+ # WMF, EMF and EMF+ reader.
++craft-svg = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348", version = "=0.1.0", features = ["draw"] }
+ craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348", version = "=0.1.0" }
+ craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348", version = "=0.1.0", default-features = false, features = ["write", "write-simple-text"] }
+ # craft-update: app-specific pretend versions apply to startup and manual checks.
+@@ -134,6 +135,9 @@ debug = 0
+ # Deckvisor's web build of craft-i18n (crates/i18n): without the collation data and the dates of 40 languages.
+ [patch."https://github.com/storytold/craft-libs"]
+ craft-i18n = { path = "crates/i18n" }
++# Deckvisor's patched copy (scripts/office-apps/deckvisor/patches-craft-libs): reading and writing .pptx.
++craft-drawingml = { path = "../craft-libs-deckvisor/crates/drawingml" }
++craft-pptx = { path = "../craft-libs-deckvisor/crates/pptx" }
+ 
+ [patch.crates-io]
+ # BEGIN port-kit framework overrides
+diff --git a/crates/engine/src/cmd/artistic.rs b/crates/engine/src/cmd/artistic.rs
+index 7f65cd4a22f9d14b75d7e5a5eabe293491a9e351..71580494cfc14bdc1c2f0d14f978c2947e83d5df 100644
+--- a/crates/engine/src/cmd/artistic.rs
++++ b/crates/engine/src/cmd/artistic.rs
+@@ -139,6 +139,18 @@ fn process(effect: &str, data: &[u8]) -> Result<Vec<u8>> {
+     Ok(png)
+ }
+ 
++/// Whether the original behind a picture's effect can take the picture's place. PowerPoint keeps it as JPEG XR, which nothing here
++/// decodes: the picture would be a crossed-out box.
++pub(super) fn can_show_original(doc: &deckcraft_model::Presentation, original: MediaId) -> bool {
++    doc.media(original).is_some_and(|item| item.content_type != "image/vnd.ms-photo" && !item.data.starts_with(b"II\xBC"))
++}
++
++/// Says why an effect is still there.
++pub(super) fn say_effect_stays(s: &mut Session) {
++    let text = "This picture's original is in a format only PowerPoint reads. Its artistic effect stays.".to_string();
++    s.ui_requests.push(crate::UiRequest::Message { text });
++}
++
+ fn artistic_effect(s: &mut Session, p: &Value) -> Result<Value> {
+     let effect = match str_param(p, "effect") {
+         Some("none") => None,
+@@ -158,6 +170,20 @@ fn artistic_effect(s: &mut Session, p: &Value) -> Result<Value> {
+     if work.is_empty() {
+         return Err(bad("picture.artisticEffect", "select a picture"));
+     }
++    if effect.is_none() {
++        let all = work.len();
++        let st = s.doc()?;
++        work.retain(|(id, original, _)| {
++            let affected = matches!(st.shape(*id).map(|sh| &sh.kind), Some(ShapeKind::Picture { fill }) if fill.artistic.is_some());
++            !affected || can_show_original(&st.doc, *original)
++        });
++        if work.len() < all {
++            say_effect_stays(s);
++        }
++        if work.is_empty() {
++            return Ok(json!({"effect": Value::Null, "kept": all}));
++        }
++    }
+     let mut results: Vec<(ShapeId, MediaId, Option<(String, Vec<u8>)>)> = Vec::new();
+     for (id, original, item) in work {
+         let processed = match (&effect, item) {
+diff --git a/crates/engine/src/cmd/edit.rs b/crates/engine/src/cmd/edit.rs
+index 9b1086df1834f43a952a11876ba421e4798ec3e0..f0ba7524ce6ca07771d64f85939d91d8b374e2c4 100644
+--- a/crates/engine/src/cmd/edit.rs
++++ b/crates/engine/src/cmd/edit.rs
+@@ -275,6 +275,11 @@ pub(crate) fn remap_animations(anims: &mut Vec<deckcraft_model::Animation>, map:
+     });
+ }
+ 
++/// Carries the file's own animations of `src` over to `copy`, whose shapes got the ids `map` gives.
++pub(crate) fn keep_timing(src: &Slide, copy: &mut Slide, map: &HashMap<ShapeId, ShapeId>) {
++    copy.kept_timing = src.kept_timing.as_ref().and_then(|kept| kept.0.for_copy(src, copy, &|id| map.get(&id).copied()));
++}
++
+ /// Visit every shape mutably, depth-first (groups included, depth-bounded like `walk`).
+ fn walk_mut(shapes: &mut [Shape], f: &mut dyn FnMut(&mut Shape)) {
+     fn rec(shapes: &mut [Shape], f: &mut dyn FnMut(&mut Shape), depth: usize) {
+@@ -313,7 +318,7 @@ fn bring_media(cmd: &str, doc: &mut deckcraft_model::Presentation, media: &[deck
+             }
+             Some(x) if x.data == m.data => {}
+             Some(_) => {
+-                let id = doc.add_media(&m.name, &m.content_type, m.data.as_ref().clone()).ok_or_else(|| bad(cmd, NO_ID_SPACE))?;
++                let id = doc.add_media_item(m).ok_or_else(|| bad(cmd, NO_ID_SPACE))?;
+                 map.insert(m.id, id);
+             }
+         }
+@@ -350,12 +355,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
+         return s.edit(|doc, sel| {
+             let media = bring_media("edit.paste", doc, &clip.media)?;
+             let mut new_ids = vec![];
+-            for (k, sl) in clip.slides.iter().enumerate() {
+-                let mut sl = sl.clone();
++            for (k, copied) in clip.slides.iter().enumerate() {
++                let mut sl = copied.clone();
+                 sl.id = SlideId(doc.alloc_id().ok_or_else(|| bad("edit.paste", NO_ID_SPACE))?);
+                 let map = reid("edit.paste", doc, &mut sl.shapes)?;
+                 remap_animations(&mut sl.animations, &map);
+                 crate::media_refs::visit_mut::slide(&mut sl, &mut remap_media(&media));
++                keep_timing(copied, &mut sl, &map);
+                 if doc.layout(sl.layout).is_none() {
+                     sl.layout = doc.masters.first().and_then(|m| m.layouts.first()).map(|l| l.id).unwrap_or_default();
+                 }
+diff --git a/crates/engine/src/cmd/reuse.rs b/crates/engine/src/cmd/reuse.rs
+index 22190d4a73788da1106baaca4f736d38571f6ddf..e55d0b56cf91a387bb6f748f4bd9a78d4e92eb5f 100644
+--- a/crates/engine/src/cmd/reuse.rs
++++ b/crates/engine/src/cmd/reuse.rs
+@@ -449,6 +449,7 @@ fn reuse(s: &mut Session, p: &Value) -> Result<Value> {
+                 a.shape = map.get(&a.shape).copied().unwrap_or(a.shape);
+                 a.trigger = a.trigger.map(|t| map.get(&t).copied().unwrap_or(t));
+             }
++            super::edit::keep_timing(from, &mut sl, &map);
+             sl.layout = match layout_map.get(&sl.layout) {
+                 Some(l) => *l,
+                 None => {
+@@ -520,7 +521,7 @@ fn copy_media(cmd: &str, doc: &mut Presentation, src: &Presentation, used: &[Med
+             doc.media.push(item);
+             new
+         } else {
+-            doc.add_media(&m.name, &m.content_type, m.data.as_ref().clone()).ok_or_else(|| bad(cmd, NO_ID_SPACE))?
++            doc.add_media_item(m).ok_or_else(|| bad(cmd, NO_ID_SPACE))?
+         };
+         map.insert(id, new);
+     }
+@@ -813,7 +814,7 @@ mod tests {
+                     name: "tag1.xml".into(),
+                     content_type: TAGS.into(),
+                     data: Arc::new(tags.clone()),
+-                    link: None,
++                    ..Default::default()
+                 });
+                 id
+             })
+diff --git a/crates/engine/src/cmd/shape/picture.rs b/crates/engine/src/cmd/shape/picture.rs
+index 5db75277fb385ca3f14b9669c66b16ab1701ff46..7c015ccb9b01b73ff89556a7939495ffb7240666 100644
+--- a/crates/engine/src/cmd/shape/picture.rs
++++ b/crates/engine/src/cmd/shape/picture.rs
+@@ -43,19 +43,30 @@ pub(super) fn picture_adjust(s: &mut Session, p: &Value) -> Result<Value> {
+ }
+ 
+ pub(super) fn picture_reset(s: &mut Session, p: &Value) -> Result<Value> {
+-    edit_shapes(s, p, "picture.reset", |sh| {
++    let doc = s.doc()?.doc.clone();
++    let stays = std::cell::Cell::new(false);
++    let done = edit_shapes(s, p, "picture.reset", |sh| {
+         if let deckcraft_model::ShapeKind::Picture { fill } = &mut sh.kind {
+             fill.adjust = Default::default();
+             fill.crop = [0.0; 4];
+             fill.alpha = None;
+-            if let Some(a) = fill.artistic.take() {
+-                fill.media = a.original;
++            if let Some(a) = &fill.artistic {
++                if crate::cmd::artistic::can_show_original(&doc, a.original) {
++                    fill.media = a.original;
++                    fill.artistic = None;
++                } else {
++                    stays.set(true);
++                }
+             }
+         }
+         sh.effects = None;
+         sh.line = None;
+         Ok(())
+-    })
++    })?;
++    if stays.get() {
++        crate::cmd::artistic::say_effect_stays(s);
++    }
++    Ok(done)
+ }
+ 
+ pub(super) fn picture_change(s: &mut Session, p: &Value) -> Result<Value> {
+diff --git a/crates/engine/src/cmd/slide.rs b/crates/engine/src/cmd/slide.rs
+index d76251b3f5d396a8490ac2484ef121847f5c6a10..b929641e9833b6a73ca857891d2965cd47a21cff 100644
+--- a/crates/engine/src/cmd/slide.rs
++++ b/crates/engine/src/cmd/slide.rs
+@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
+ 
+ use deckcraft_model::text::TextBody;
+-use deckcraft_model::{LayoutId, LayoutType, Presentation, Section, SlideId, defaults};
++use deckcraft_model::{LayoutId, LayoutType, Presentation, Section, ShapeId, SlideId, defaults};
+ use serde_json::{Value, json};
+ 
+ use super::{CommandSpec, NO_ID_SPACE, bad, bool_or, bool_param, cmd, has_doc, has_slide, ok, opt_usize_param, str_param, usize_param};
+@@ -227,6 +227,9 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
+             // Animations follow the new shape ids, triggers included.
+             let map = super::edit::reid("slide.duplicate", doc, &mut copy.shapes)?;
+             super::edit::remap_animations(&mut copy.animations, &map);
++            if let Some(src) = doc.slides.get(*i) {
++                super::edit::keep_timing(src, &mut copy, &map);
++            }
+             let section = doc.section_of(src_id(doc, *i));
+             let at = (last + 1 + k).min(doc.slides.len());
+             new_ids.push(copy.id);
+@@ -593,11 +596,21 @@ fn set_layout(s: &mut Session, p: &Value) -> Result<Value> {
+     s.edit(|doc, sel| {
+         let master = current_master(doc, sel);
+         let layout = find_layout(doc, &key, master).ok_or_else(|| bad("slide.layout", format!("no layout {key}")))?;
++        let slide = sel.slide;
++        let words = |doc: &Presentation, id: ShapeId| {
++            let shape = doc.slides.get(slide).and_then(|slide| deckcraft_model::find_shape(&slide.shapes, id))?;
++            Some(shape.text.as_ref()?.paragraphs.iter().map(|p| p.text()).collect::<Vec<_>>())
++        };
++        let edited = sel.text.as_ref().filter(|text| !text.notes && text.cell.is_none()).map(|text| text.shape);
++        let before = edited.and_then(|id| words(doc, id));
+         for i in &targets {
+             apply_layout(doc, *i, layout)?;
+         }
+-        sel.shapes.clear();
+-        sel.text = None;
++        // The caret stays in a placeholder that the new layout has as well, as in PowerPoint.
++        if before.is_none() || before != edited.and_then(|id| words(doc, id)) {
++            sel.shapes.clear();
++            sel.text = None;
++        }
+         Ok(json!({"layout": layout}))
+     })
+ }
+@@ -1351,4 +1364,21 @@ mod tests {
+         assert!(sel.cells.is_none());
+         assert_eq!(sel.target, crate::Target::Slides);
+     }
++
++    /// The bug this prevents: another layout ended the editing of the title, and what was typed next went nowhere.
++    #[test]
++    fn the_caret_stays_in_the_title_when_the_layout_changes() {
++        let mut s = Session::with_new();
++        let title = s.doc().expect("doc").doc.slides[0].shapes[0].id.0;
++        s.execute("text.edit", &json!({"id": title})).expect("edit");
++        s.execute("text.insert", &json!({"text": "Title"})).expect("type");
++        s.execute("slide.layout", &json!({"layout": "titleAndContent"})).expect("layout");
++        s.execute("text.insert", &json!({"text": "!"})).expect("type on");
++        let slide = &s.doc().expect("doc").doc.slides[0];
++        assert!(slide.shapes.iter().any(|shape| shape.text.as_ref().is_some_and(|text| text.text() == "Title!")));
++        // With nothing edited the change leaves nothing selected, as before.
++        s.execute("text.exit", &json!({})).expect("exit");
++        s.execute("slide.layout", &json!({"layout": "title"})).expect("layout");
++        assert!(s.doc().expect("doc").selection.shapes.is_empty());
++    }
+ }
+diff --git a/crates/engine/src/media_refs.rs b/crates/engine/src/media_refs.rs
+index 407bc3c3bb4734b9c96b11c894b7c92e1b7f67bf..ce1e1057f08106d5d4bfa1b86ae5351ad166d874 100644
+--- a/crates/engine/src/media_refs.rs
++++ b/crates/engine/src/media_refs.rs
+@@ -31,6 +31,14 @@ macro_rules! walkers {
+             if let Some(a) = &$($m)? p.artistic {
+                 f(&$($m)? a.original);
+             }
++            if let Some(v) = &$($m)? p.svg {
++                f(&$($m)? v.media);
++                f(&$($m)? v.of);
++            }
++            if let Some(l) = &$($m)? p.layer {
++                f(&$($m)? l.media);
++                f(&$($m)? l.of);
++            }
+         }
+ 
+         pub fn fill(x: &$($m)? Fill, f: &mut F) {
+diff --git a/crates/format/src/golden_tests.rs b/crates/format/src/golden_tests.rs
+index 8cc241b12ac4c0dbc5afd02b18ff8e5f053d03a4..ec298646245a26f4bf8b21d0cd77e1ec23a70494 100644
+--- a/crates/format/src/golden_tests.rs
++++ b/crates/format/src/golden_tests.rs
+@@ -21,7 +21,7 @@ fn golden(name: &str) -> PathBuf {
+ }
+ 
+ fn media(id: u32, name: &str, content_type: &str, data: &[u8], link: Option<&str>) -> MediaItem {
+-    MediaItem { id: MediaId(id), name: name.into(), content_type: content_type.into(), data: Arc::new(data.to_vec()), link: link.map(Into::into) }
++    MediaItem { id: MediaId(id), name: name.into(), content_type: content_type.into(), data: Arc::new(data.to_vec()), link: link.map(Into::into), ..Default::default() }
+ }
+ 
+ /// A deck that reaches every kind of package member: stored and deflated media, linked media
+diff --git a/crates/model/src/defaults.rs b/crates/model/src/defaults.rs
+index f8200e09648250cc9ea67c9ce2634935b7cb294e..ed1fe5e8a6f9ad16f94de4d22bc65fd7466ccd6b 100644
+--- a/crates/model/src/defaults.rs
++++ b/crates/model/src/defaults.rs
+@@ -515,6 +515,7 @@ pub fn blank_presentation(size: Size, theme: Theme, title_slide: bool) -> Presen
+         table_styles: vec![],
+         tags: vec![],
+         kept_parts: vec![],
++        comment_authors: vec![],
+         guides: vec![],
+         raw_ext: None,
+     };
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index 713cc7b62693f33fb1652c208b71908d26a244e3..8db97ec889e194abde43279a35d9c78b4bc80760 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -606,6 +606,18 @@ pub enum Background {
+     },
+ }
+ 
++/// Who wrote modern comments: the account PowerPoint shows and mentions.
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub struct CommentAuthor {
++    /// The GUID comments name the author by.
++    pub id: String,
++    pub name: String,
++    pub initials: String,
++    pub user_id: String,
++    pub provider_id: String,
++}
++
+ #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+ #[serde(default, rename_all = "camelCase")]
+ pub struct Comment {
+@@ -650,6 +662,33 @@ pub struct Slide {
+     /// Unmodelled XML kept for round-trip (custom data).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub raw_ext: Option<String>,
++    /// The .pptx reader's own record of the slide's animations: every behaviour of an effect, where [`Self::animations`] has
++    /// its preset. The writer uses it while the animations are the ones it was read with.
++    #[serde(skip)]
++    pub kept_timing: Option<Kept>,
++}
++
++/// What the reader of a file format leaves for its writer. It is no part of the presentation's content, so it doesn't count
++/// when two are compared.
++#[derive(Clone)]
++pub struct Kept(pub std::sync::Arc<dyn KeptState>);
++
++/// The state behind [`Kept`], known to the file format's crate alone.
++pub trait KeptState: std::any::Any + Send + Sync {
++    /// The state for `copy`, a duplicate of `slide` whose shapes got the ids `map` gives, if it can go along.
++    fn for_copy(&self, slide: &Slide, copy: &Slide, map: &dyn Fn(ShapeId) -> Option<ShapeId>) -> Option<Kept>;
++}
++
++impl std::fmt::Debug for Kept {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("Kept")
++    }
++}
++
++impl PartialEq for Kept {
++    fn eq(&self, _: &Self) -> bool {
++        true
++    }
+ }
+ 
+ impl Default for Slide {
+@@ -670,6 +709,7 @@ impl Default for Slide {
+             color_map: None,
+             tags: vec![],
+             raw_ext: None,
++            kept_timing: None,
+         }
+     }
+ }
+@@ -959,6 +999,9 @@ pub struct MediaItem {
+     pub data: Arc<Vec<u8>>,
+     /// External link instead of embedded bytes.
+     pub link: Option<String>,
++    /// The name of the .pptx part it was read from, which a save gives it again.
++    #[serde(skip_serializing_if = "String::is_empty")]
++    pub part: String,
+ }
+ 
+ /// A size whose sides may be missing, null or not numbers (NaN then); see `Presentation::slide_size`.
+@@ -1020,6 +1063,9 @@ pub struct Presentation {
+     /// sensitivity label and custom document properties.
+     #[serde(skip_serializing_if = "Vec::is_empty")]
+     pub kept_parts: Vec<KeptPart>,
++    /// The people of the file's modern comments (`ppt/authors.xml`). Not empty: it uses modern comments, not legacy ones.
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    pub comment_authors: Vec<CommentAuthor>,
+     /// Drawing guides (View › Guides), shared by every slide (`p:guideLst` in viewProps).
+     #[serde(skip_serializing_if = "Vec::is_empty")]
+     pub guides: Vec<DrawGuide>,
+@@ -1111,7 +1157,16 @@ impl Presentation {
+             return Some(m.id);
+         }
+         let id = MediaId(self.alloc_id()?);
+-        self.media.push(MediaItem { id, name: name.into(), content_type: content_type.into(), data: Arc::new(data), link: None });
++        self.media.push(MediaItem { id, name: name.into(), content_type: content_type.into(), data: Arc::new(data), link: None, part: String::new() });
++        Some(id)
++    }
++    /// [`Self::add_media`] for an item of another deck: a new one keeps the name of its part.
++    pub fn add_media_item(&mut self, item: &MediaItem) -> Option<MediaId> {
++        let known = self.media.len();
++        let id = self.add_media(&item.name, &item.content_type, item.data.as_ref().clone())?;
++        if let Some(new) = self.media.get_mut(known) {
++            new.part.clone_from(&item.part);
++        }
+         Some(id)
+     }
+     /// Section index containing a slide (by position), when sections exist.
+diff --git a/crates/model/src/style.rs b/crates/model/src/style.rs
+index 565b21aa1d00e13afa3dccf1282137f9f7840b50..3a5f8e302dea2cd25ec4ad15e0a3a1b168e7d04c 100644
+--- a/crates/model/src/style.rs
++++ b/crates/model/src/style.rs
+@@ -181,6 +181,30 @@ pub struct PictureFill {
+     /// picture; the original is kept to change or remove the effect.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub artistic: Option<Artistic>,
++    /// The SVG that `media` is a bitmap of.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub svg: Option<Vector>,
++    /// What the .pptx had behind `media`: the unprocessed picture and every setting of the effects and corrections made of it.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub layer: Option<PictureLayer>,
++}
++
++/// `a14:imgLayer` as the file had it. Like [`Vector`] it only holds for the picture it came with.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct PictureLayer {
++    pub media: MediaId,
++    pub of: MediaId,
++    pub rel_type: String,
++    pub effects: String,
++}
++
++/// The vector original of a picture. It only holds for the bitmap it came with: a compressed or changed picture has none.
++#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct Vector {
++    pub media: MediaId,
++    pub of: MediaId,
+ }
+ 
+ /// An applied artistic effect: its `a14` name (e.g. `artisticBlur`) and the original picture.
+diff --git a/crates/pptx/src/audio.rs b/crates/pptx/src/audio.rs
+index e0d38bb1ee82723a3c4a253ad9e39e2cbabad9b9..a994ec4ea35db0bd0b00f2ae7c0585eb17977ac8 100644
+--- a/crates/pptx/src/audio.rs
++++ b/crates/pptx/src/audio.rs
+@@ -57,6 +57,7 @@ fn convert_within_budget(presentation: &mut craft_pptx::Presentation, budget: us
+         item.name = format!("{stem}.wav");
+         item.content_type = "audio/wav".into();
+         item.data = Arc::new(wav);
++        item.part.clear();
+     }
+     Ok(())
+ }
+diff --git a/crates/pptx/src/convert.rs b/crates/pptx/src/convert.rs
+index 3b306ef3553957188acff702b21d6abf61173733..a489441cbcd3d3ce843a61635aa1a03a7a85d4b0 100644
+--- a/crates/pptx/src/convert.rs
++++ b/crates/pptx/src/convert.rs
+@@ -181,13 +181,18 @@ fn picture_adjust_from(a: cd_style::PictureAdjust) -> dm_style::PictureAdjust {
+ fn picture_fill_to(p: &dm_style::PictureFill) -> cd_style::PictureFill {
+     cd_style::PictureFill {
+         media: media_id_to(p.media),
+-        svg: None,
++        svg: p.svg.filter(|v| v.of == p.media).map(|v| media_id_to(v.media)),
+         crop: p.crop,
+         mode: picture_mode_to(&p.mode),
+         alpha: p.alpha,
+         adjust: picture_adjust_to(&p.adjust),
+         upright: p.upright,
+         artistic: p.artistic.as_ref().map(|a| cd_style::Artistic { effect: a.effect.clone(), original: media_id_to(a.original) }),
++        layer: p.layer.as_ref().filter(|l| l.of == p.media).map(|l| cd_style::PictureLayer {
++            media: media_id_to(l.media),
++            rel_type: l.rel_type.clone(),
++            effects: l.effects.clone(),
++        }),
+     }
+ }
+ 
+@@ -200,6 +205,13 @@ fn picture_fill_from(p: cd_style::PictureFill) -> dm_style::PictureFill {
+         adjust: picture_adjust_from(p.adjust),
+         upright: p.upright,
+         artistic: p.artistic.map(|a| dm_style::Artistic { effect: a.effect, original: media_id_from(a.original) }),
++        svg: p.svg.map(|svg| dm_style::Vector { media: media_id_from(svg), of: media_id_from(p.media) }),
++        layer: p.layer.map(|l| dm_style::PictureLayer {
++            media: media_id_from(l.media),
++            of: media_id_from(p.media),
++            rel_type: l.rel_type,
++            effects: l.effects,
++        }),
+     }
+ }
+ 
+@@ -1993,10 +2005,37 @@ fn slide_to(s: &deckcraft_model::Slide) -> craft_pptx::Slide {
+         color_map: s.color_map.clone(),
+         tags: s.tags.clone(),
+         raw_ext: s.raw_ext.clone(),
++        kept_timing: s.kept_timing.as_ref().and_then(|kept| (&*kept.0 as &dyn std::any::Any).downcast_ref::<Timing>()).map(|t| t.0.clone()),
++    }
++}
++
++fn slide_from(mut s: craft_pptx::Slide) -> deckcraft_model::Slide {
++    let kept = s.kept_timing.take();
++    let mut slide = slide_fields_from(s);
++    if let Some(mut kept) = kept {
++        // As this model hands the slide back: what it rounds must not look like an edit.
++        kept.settle(&slide_to(&slide));
++        slide.kept_timing = Some(deckcraft_model::Kept(std::sync::Arc::new(Timing(kept))));
+     }
++    slide
+ }
+ 
+-fn slide_from(s: craft_pptx::Slide) -> deckcraft_model::Slide {
++struct Timing(craft_pptx::KeptTiming);
++
++impl deckcraft_model::KeptState for Timing {
++    fn for_copy(
++        &self,
++        slide: &deckcraft_model::Slide,
++        copy: &deckcraft_model::Slide,
++        map: &dyn Fn(deckcraft_model::ShapeId) -> Option<deckcraft_model::ShapeId>,
++    ) -> Option<deckcraft_model::Kept> {
++        let map = |id| map(shape_id_from(id)).map(shape_id_to);
++        let kept = self.0.for_copy(&slide_to(slide), &slide_to(copy), &map)?;
++        Some(deckcraft_model::Kept(std::sync::Arc::new(Timing(kept))))
++    }
++}
++
++fn slide_fields_from(s: craft_pptx::Slide) -> deckcraft_model::Slide {
+     deckcraft_model::Slide {
+         id: slide_id_from(s.id),
+         layout: layout_id_from(s.layout),
+@@ -2013,6 +2052,7 @@ fn slide_from(s: craft_pptx::Slide) -> deckcraft_model::Slide {
+         color_map: s.color_map,
+         tags: s.tags,
+         raw_ext: s.raw_ext,
++        kept_timing: None,
+     }
+ }
+ 
+@@ -2113,7 +2153,7 @@ fn master_from(m: craft_pptx::Master) -> deckcraft_model::Master {
+ }
+ 
+ pub(crate) fn media_item_from_craft(m: craft_pptx::MediaItem) -> deckcraft_model::MediaItem {
+-    deckcraft_model::MediaItem { id: media_id_from(m.id), name: m.name, content_type: m.content_type, data: m.data, link: m.link }
++    deckcraft_model::MediaItem { id: media_id_from(m.id), name: m.name, content_type: m.content_type, data: m.data, link: m.link, part: m.part }
+ }
+ 
+ fn media_item_to(m: &deckcraft_model::MediaItem) -> craft_pptx::MediaItem {
+@@ -2123,6 +2163,7 @@ fn media_item_to(m: &deckcraft_model::MediaItem) -> craft_pptx::MediaItem {
+         content_type: m.content_type.clone(),
+         data: Arc::clone(&m.data),
+         link: m.link.clone(),
++        part: m.part.clone(),
+     }
+ }
+ 
+@@ -2201,6 +2242,17 @@ pub(crate) fn pres_to_craft(p: &deckcraft_model::Presentation) -> craft_pptx::Pr
+             .collect(),
+         table_styles: p.table_styles.iter().map(table_style_def_to).collect(),
+         tags: p.tags.clone(),
++        comment_authors: p
++            .comment_authors
++            .iter()
++            .map(|a| craft_pptx::CommentAuthor {
++                id: a.id.clone(),
++                name: a.name.clone(),
++                initials: a.initials.clone(),
++                user_id: a.user_id.clone(),
++                provider_id: a.provider_id.clone(),
++            })
++            .collect(),
+         kept_parts: p
+             .kept_parts
+             .iter()
+@@ -2328,6 +2380,17 @@ pub(crate) fn pres_from_craft(p: craft_pptx::Presentation) -> deckcraft_model::P
+             .collect(),
+         table_styles: p.table_styles.into_iter().map(table_style_def_from).collect(),
+         tags: p.tags,
++        comment_authors: p
++            .comment_authors
++            .into_iter()
++            .map(|a| deckcraft_model::CommentAuthor {
++                id: a.id,
++                name: a.name,
++                initials: a.initials,
++                user_id: a.user_id,
++                provider_id: a.provider_id,
++            })
++            .collect(),
+         kept_parts: p
+             .kept_parts
+             .into_iter()
+diff --git a/crates/pptx/src/lib.rs b/crates/pptx/src/lib.rs
+index bfbf779f6a48dd1cbaa32fa7a6597acf672c02cd..a8bb8738803f0b45d22d4db422f68d739aba63f0 100644
+--- a/crates/pptx/src/lib.rs
++++ b/crates/pptx/src/lib.rs
+@@ -852,14 +852,20 @@ fn patch_slide_media_timing(xml_bytes: &[u8], media: &[(u32, &deckcraft_model::M
+         return xml_bytes.to_vec();
+     };
+     let mut next_id = 1u32;
++    // The timing kept from the file has the clips' nodes already.
++    let mut written = std::collections::HashSet::new();
+     if let Ok(el) = craft_drawingml::xmlx::parse(xml_bytes) {
+         max_ctn_id(&el, &mut next_id, 0);
++        written.extend(el.find_all(craft_xml::Local("cMediaNode")).filter_map(|node| node.find(craft_xml::Local("spTgt"))?.attr_u32("spid")));
+     }
+     let mut w = craft_xml::Writer::new();
+-    for &(spid, clip) in media {
++    for &(spid, clip) in media.iter().filter(|(spid, _)| !written.contains(spid)) {
+         write_media_node(&mut w, &mut next_id, spid, clip);
+     }
+     let nodes = w.finish();
++    if nodes.is_empty() {
++        return xml.into_bytes();
++    }
+     if let Some(tn_end) = xml.rfind("</p:tnLst>")
+         && let Some(pos) = xml[..tn_end].rfind("</p:childTnLst>")
+     {
+diff --git a/crates/pptx/tests/it/comments.rs b/crates/pptx/tests/it/comments.rs
+index 9b0e85bdeff3f884597b4e9ccc6a66bd4e4270e9..8282905a581473a5bbcb9bee198e0eab921aed0b 100644
+--- a/crates/pptx/tests/it/comments.rs
++++ b/crates/pptx/tests/it/comments.rs
+@@ -1,5 +1,5 @@
+-//! Comment threads through PPTX: the modern part keeps replies and resolved state, the legacy
+-//! part stays readable, and a package with both imports every thread once.
++//! Comment threads through PPTX: the modern part keeps replies and resolved state, comments without either stay legacy ones,
++//! a package never has both kinds, and one that does imports every thread once.
+ 
+ use std::io::Read;
+ use std::sync::Arc;
+@@ -45,6 +45,20 @@ fn deck() -> Presentation {
+     p
+ }
+ 
++/// [`deck`] without what only modern comments have.
++fn plain_deck() -> Presentation {
++    let mut p = deck();
++    for c in &mut Arc::make_mut(&mut p.slides[0]).comments {
++        c.resolved = false;
++        c.replies.clear();
++    }
++    p
++}
++
++fn names(bytes: &[u8]) -> Vec<String> {
++    zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("zip").file_names().map(str::to_string).collect()
++}
++
+ fn part(bytes: &[u8], name: &str) -> String {
+     let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("zip");
+     let mut out = String::new();
+@@ -52,21 +66,6 @@ fn part(bytes: &[u8], name: &str) -> String {
+     out
+ }
+ 
+-/// Rewrite the package, dropping or replacing entries by name.
+-fn rewrite(bytes: &[u8], drop: &[&str]) -> Vec<u8> {
+-    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("zip");
+-    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+-    for i in 0..z.len() {
+-        let mut f = z.by_index(i).expect("entry");
+-        if drop.iter().any(|d| f.name() == *d) {
+-            continue;
+-        }
+-        out.start_file(f.name(), zip::write::SimpleFileOptions::default()).expect("start");
+-        std::io::copy(&mut f, &mut out).expect("copy");
+-    }
+-    out.finish().expect("finish").into_inner()
+-}
+-
+ #[test]
+ fn threads_and_resolved_round_trip() {
+     let p = deck();
+@@ -93,7 +92,7 @@ fn threads_and_resolved_round_trip() {
+ }
+ 
+ #[test]
+-fn package_carries_both_parts_and_the_slide_anchor() {
++fn threads_are_written_as_modern_comments_only() {
+     let bytes = deckcraft_pptx::export(&deck()).expect("export");
+     let modern = part(&bytes, "ppt/comments/modernComment1.xml");
+     assert!(modern.contains("p188:cmLst"), "{modern}");
+@@ -101,11 +100,11 @@ fn package_carries_both_parts_and_the_slide_anchor() {
+     assert_eq!(modern.matches(r#"status="resolved""#).count(), 2, "{modern}");
+     assert!(modern.contains("p188:replyLst") && modern.contains("A &lt;reply&gt; &amp; more"), "{modern}");
+     assert!(modern.contains(r#"<a:t>second line</a:t>"#), "{modern}");
+-    let legacy = part(&bytes, "ppt/comments/comment1.xml");
+-    assert!(legacy.contains("<p:cm ") && legacy.contains("Top thread"), "{legacy}");
++    // PowerPoint reads both kinds, so with a legacy copy every comment came back twice.
++    let names = names(&bytes);
++    assert!(!names.iter().any(|n| n == "ppt/comments/comment1.xml" || n == "ppt/commentAuthors.xml"), "{names:?}");
+     let authors = part(&bytes, "ppt/authors.xml");
+     assert!(authors.contains("p188:authorLst") && authors.contains("Ada"), "{authors}");
+-    assert!(part(&bytes, "ppt/commentAuthors.xml").contains("p:cmAuthorLst"));
+     let rels = part(&bytes, "ppt/slides/_rels/slide1.xml.rels");
+     assert!(rels.contains("2018/10/relationships/comments"), "{rels}");
+     // The slide's commentRel anchor names the relationship that points at THIS modern part —
+@@ -120,7 +119,34 @@ fn package_carries_both_parts_and_the_slide_anchor() {
+     assert!(ct.contains("application/vnd.ms-powerpoint.comments+xml") && ct.contains("application/vnd.ms-powerpoint.authors+xml"), "{ct}");
+ }
+ 
+-/// Comments on several slides: every comment slide gets its own numbered pair of parts and its
++/// Without replies and resolved threads the comments are legacy ones, unless the file they came from had modern ones.
++#[test]
++fn the_kind_of_plain_comments_is_the_files() {
++    let mut p = plain_deck();
++    let bytes = deckcraft_pptx::export(&p).expect("export");
++    assert!(part(&bytes, "ppt/comments/comment1.xml").contains("Top thread"));
++    let written = names(&bytes);
++    assert!(!written.iter().any(|n| n.contains("modernComment") || n == "ppt/authors.xml"), "{written:?}");
++
++    let ada = deckcraft_model::CommentAuthor {
++        id: "{11111111-2222-3333-4444-555555555555}".into(),
++        name: "Ada".into(),
++        initials: "AL".into(),
++        user_id: "S::ada@example.com::1".into(),
++        provider_id: "AD".into(),
++    };
++    p.comment_authors = vec![ada.clone()];
++    let bytes = deckcraft_pptx::export(&p).expect("export");
++    assert!(!names(&bytes).iter().any(|n| n == "ppt/comments/comment1.xml"));
++    let authors = part(&bytes, "ppt/authors.xml");
++    assert!(authors.contains(r#"userId="S::ada@example.com::1" providerId="AD""#), "{authors}");
++    assert_eq!((authors.matches("name=\"Ada\"").count(), authors.matches("name=\"Bob\"").count()), (1, 1), "{authors}");
++    assert!(part(&bytes, "ppt/comments/modernComment1.xml").contains(r#"authorId="{11111111-2222-3333-4444-555555555555}""#));
++    let again = deckcraft_pptx::import(&bytes).expect("import");
++    assert!(again.comment_authors.contains(&ada), "{:?}", again.comment_authors);
++}
++
++/// Comments on several slides: every comment slide gets its own numbered part and its
+ /// own anchor; comment-free slides get none.
+ #[test]
+ fn comments_on_several_slides_round_trip() {
+@@ -135,7 +161,6 @@ fn comments_on_several_slides_round_trip() {
+     let bytes = deckcraft_pptx::export(&p).expect("export");
+     assert!(part(&bytes, "ppt/comments/modernComment1.xml").contains("Top thread"));
+     // The parts are numbered by comment slide: the comment-free middle slide is skipped.
+-    assert!(part(&bytes, "ppt/comments/comment2.xml").contains("Slide three"));
+     assert!(part(&bytes, "ppt/comments/modernComment2.xml").contains("Slide three"));
+     let rels2 = part(&bytes, "ppt/slides/_rels/slide2.xml.rels");
+     assert!(!rels2.contains("relationships/comments"), "{rels2}");
+@@ -156,7 +181,8 @@ fn owned_modern_part_still_suppresses_later_legacy() {
+     p.slides.push(Arc::new(s2));
+     Arc::make_mut(&mut p.slides[1]).comments = vec![Comment { author: "Cara".into(), text: "Slide two".into(), ..Default::default() }];
+     let bytes = deckcraft_pptx::export(&p).expect("export");
+-    let rels2 = part(&bytes, "ppt/slides/_rels/slide2.xml.rels").replace("modernComment2.xml", "modernComment1.xml");
++    let legacy = r#"<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment2.xml"/></Relationships>"#;
++    let rels2 = part(&bytes, "ppt/slides/_rels/slide2.xml.rels").replace("modernComment2.xml", "modernComment1.xml").replace("</Relationships>", legacy);
+     let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).expect("zip");
+     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+     for i in 0..z.len() {
+@@ -168,65 +194,30 @@ fn owned_modern_part_still_suppresses_later_legacy() {
+             std::io::copy(&mut f, &mut out).expect("copy");
+         }
+     }
++    out.start_file("ppt/comments/comment2.xml", zip::write::SimpleFileOptions::default()).expect("start");
++    let legacy = part(&deckcraft_pptx::export(&plain_deck()).expect("export"), "ppt/comments/comment1.xml");
++    std::io::Write::write_all(&mut out, legacy.as_bytes()).expect("write");
+     let q = deckcraft_pptx::import(&out.finish().expect("finish").into_inner()).expect("import");
+     assert_eq!(q.slides[0].comments.len(), 2);
+     assert!(q.slides[1].comments.is_empty(), "{:?}", q.slides[1].comments);
+ }
+ 
+-/// A legacy-only package (what older tools read and write) still imports: 1/8 pt positions,
+-/// flattened replies.
++/// A legacy-only package (what older tools read and write) still imports: 1/8 pt positions.
+ #[test]
+ fn legacy_only_package_imports() {
+-    let bytes = deckcraft_pptx::export(&deck()).expect("export");
+-    let trimmed = rewrite(
+-        &bytes,
+-        &[
+-            "ppt/comments/modernComment1.xml",
+-            "ppt/authors.xml",
+-            "ppt/slides/_rels/slide1.xml.rels", // rewritten below without the modern rel
+-        ],
+-    );
+-    // Re-add the slide rels without the modern-comments relationship and without the anchor ext.
+-    let legacy_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment1.xml"/></Relationships>"#;
+-    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&trimmed)).expect("zip");
+-    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+-    for i in 0..z.len() {
+-        let mut f = z.by_index(i).expect("entry");
+-        out.start_file(f.name(), zip::write::SimpleFileOptions::default()).expect("start");
+-        if f.name() == "ppt/slides/slide1.xml" {
+-            let mut xml = String::new();
+-            f.read_to_string(&mut xml).expect("utf8");
+-            if let Some(start) = xml.find("<p:extLst>") {
+-                let end = xml.find("</p:extLst>").map(|e| e + "</p:extLst>".len()).unwrap_or(xml.len());
+-                xml.replace_range(start..end, "");
+-            }
+-            std::io::Write::write_all(&mut out, xml.as_bytes()).expect("write");
+-        } else {
+-            std::io::copy(&mut f, &mut out).expect("copy");
+-        }
+-    }
+-    out.start_file("ppt/slides/_rels/slide1.xml.rels", zip::write::SimpleFileOptions::default()).expect("start");
+-    std::io::Write::write_all(&mut out, legacy_rels.as_bytes()).expect("write");
+-    let legacy_pkg = out.finish().expect("finish").into_inner();
+-
+-    let q = deckcraft_pptx::import(&legacy_pkg).expect("import");
++    let q = deckcraft_pptx::import(&deckcraft_pptx::export(&plain_deck()).expect("export")).expect("import");
+     let b = &q.slides[0].comments;
+-    // The legacy part flattened the two replies into siblings: four top-level comments.
+-    assert_eq!(b.len(), 4, "{b:?}");
++    assert_eq!(b.len(), 2, "{b:?}");
+     assert_eq!(b[0].text, "Top thread\nsecond line");
+-    // The legacy format has no resolved state — exactly what the modern part adds.
+-    assert!(!b[0].resolved);
+     assert_eq!((b[0].x, b[0].y), (90.0, 45.0), "legacy positions are 1/8 pt");
+-    assert!(b.iter().all(|c| c.replies.is_empty()));
++    assert!(q.comment_authors.is_empty());
+ }
+ 
+ /// A modern-only package (no legacy part) imports threads and EMU positions.
+ #[test]
+ fn modern_only_package_imports() {
+     let bytes = deckcraft_pptx::export(&deck()).expect("export");
+-    let trimmed = rewrite(&bytes, &["ppt/comments/comment1.xml"]);
+-    let q = deckcraft_pptx::import(&trimmed).expect("import");
++    let q = deckcraft_pptx::import(&bytes).expect("import");
+     let b = &q.slides[0].comments;
+     assert_eq!(b.len(), 2, "{b:?}");
+     assert_eq!(b[0].replies.len(), 2);
+diff --git a/crates/pptx/tests/it/corpus_media.rs b/crates/pptx/tests/it/corpus_media.rs
+index ccd788a82e7aba7626394f0002e007e8ad0542b2..d463aae8e53ebb610883b70ee0429279d74b1860 100644
+--- a/crates/pptx/tests/it/corpus_media.rs
++++ b/crates/pptx/tests/it/corpus_media.rs
+@@ -447,7 +447,7 @@ fn an_alternate_content_model_keeps_the_glb_and_its_poster() {
+ }
+ 
+ #[test]
+-fn an_ink_content_part_still_uses_its_fallback_picture() {
++fn an_ink_content_part_shows_its_fallback_picture() {
+     let poster = png([10, 10, 10]);
+     let frame = r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="p14"><p:contentPart r:id="rIdInk"><p:nvContentPartPr><p:cNvPr id="50" name="Ink marks"/><p:cNvContentPartPr/><p:nvPr/></p:nvContentPartPr></p:contentPart></mc:Choice><mc:Fallback><p:pic><p:nvPicPr><p:cNvPr id="51" name="Ink poster"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdPoster"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></mc:Fallback></mc:AlternateContent>"#;
+     let bytes = with_parts(&[("ppt/ink/ink1.xml", b"<ink/>".to_vec()), ("ppt/media/ink-poster.png", poster.clone())], |name, s| {
+@@ -464,8 +464,8 @@ fn an_ink_content_part_still_uses_its_fallback_picture() {
+         }
+     });
+     let p = deckcraft_pptx::import(&bytes).expect("import");
+-    assert!(p.slides[0].shapes.iter().all(|s| s.name != "Ink marks"));
+-    let s = by_name(&p, "Ink poster");
+-    let ShapeKind::Picture { fill } = &s.kind else { panic!("{:?}", s.kind) };
+-    assert_eq!(p.media(fill.media).expect("poster").data.as_ref(), poster.as_slice());
++    assert!(p.slides[0].shapes.iter().all(|s| s.name != "Ink poster"), "one shape, not two");
++    let s = by_name(&p, "Ink marks");
++    let ShapeKind::Opaque { preview: Some(preview), .. } = &s.kind else { panic!("{:?}", s.kind) };
++    assert_eq!(p.media(*preview).expect("poster").data.as_ref(), poster.as_slice());
+ }
+diff --git a/crates/pptx/tests/it/kept_as_written.rs b/crates/pptx/tests/it/kept_as_written.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c7cd5f52041c55a4be0e9c08cb16b753fead1d2
+--- /dev/null
++++ b/crates/pptx/tests/it/kept_as_written.rs
+@@ -0,0 +1,506 @@
++//! What the model doesn't hold is written back as the file had it: animations nobody touched, shapes in a newer form, SVG
++//! pictures, extensions whose namespace a wrapper declares.
++
++use std::io::{Cursor, Read, Write};
++use std::sync::Arc;
++
++use deckcraft_model::{Presentation, Shape, ShapeId, ShapeKind, TextBody, Xfrm};
++use zip::write::SimpleFileOptions;
++
++const P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
++const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
++const INK: &str = r#"<inkml:ink xmlns:inkml="http://www.w3.org/2003/InkML"><inkml:trace>0 0, 9 9</inkml:trace></inkml:ink>"#;
++const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000"/></svg>"##;
++
++/// One slide with two text shapes, 20 and 21.
++fn deck() -> Vec<u8> {
++    let mut p = deckcraft_model::defaults::new_presentation(None);
++    let slide = Arc::make_mut(&mut p.slides[0]);
++    slide.shapes.clear();
++    for id in [20, 21] {
++        slide.shapes.push(Shape {
++            id: ShapeId(id),
++            name: format!("Shape {id}"),
++            xfrm: Some(Xfrm::new(50.0, 50.0, 200.0, 100.0)),
++            text: Some(TextBody::from_text("one\ntwo")),
++            ..Default::default()
++        });
++    }
++    deckcraft_pptx::export(&p).expect("export")
++}
++
++/// The package with `edit` applied to every part, and `more` parts added (their content types by extension).
++fn patched(bytes: &[u8], more: &[(&str, &str)], edit: impl Fn(&str, String) -> String) -> Vec<u8> {
++    let mut src = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip");
++    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
++    for i in 0..src.len() {
++        let mut f = src.by_index(i).expect("entry");
++        let name = f.name().to_string();
++        let mut data = Vec::new();
++        f.read_to_end(&mut data).expect("read");
++        let data = match String::from_utf8(data) {
++            Ok(text) if name == "[Content_Types].xml" => {
++                let types = r#"<Default Extension="ink" ContentType="application/inkml+xml"/><Default Extension="svg" ContentType="image/svg+xml"/><Default Extension="wdp" ContentType="image/vnd.ms-photo"/>"#;
++                text.replacen("<Default ", &format!("{types}<Default "), 1).into_bytes()
++            }
++            Ok(text) => edit(&name, text).into_bytes(),
++            Err(e) => e.into_bytes(),
++        };
++        out.start_file(name, SimpleFileOptions::default()).expect("start");
++        out.write_all(&data).expect("write");
++    }
++    for (name, data) in more {
++        out.start_file(*name, SimpleFileOptions::default()).expect("start");
++        out.write_all(data.as_bytes()).expect("write");
++    }
++    out.finish().expect("finish").into_inner()
++}
++
++/// The slide with `xml` put before the first of `anchors` it has, and `rels` added to its relationships.
++fn with_slide(xml: &str, anchors: &[&str], rels: &str, more: &[(&str, &str)]) -> Vec<u8> {
++    patched(&deck(), more, |name, text| match name {
++        "ppt/slides/slide1.xml" => {
++            let at = anchors.iter().find_map(|anchor| text.find(anchor)).expect("anchor");
++            format!("{}{xml}{}", &text[..at], &text[at..])
++        }
++        "ppt/slides/_rels/slide1.xml.rels" => text.replace("</Relationships>", &format!("{rels}</Relationships>")),
++        _ => text,
++    })
++}
++
++fn part(bytes: &[u8], name: &str) -> String {
++    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip");
++    let mut out = String::new();
++    z.by_name(name).unwrap_or_else(|e| panic!("{name}: {e}")).read_to_string(&mut out).expect("utf8");
++    out
++}
++
++/// Well-formed with every prefix bound: PowerPoint refuses the whole file otherwise.
++fn assert_well_formed(xml: &str) {
++    use quick_xml::events::Event;
++    use quick_xml::name::ResolveResult;
++    let mut reader = quick_xml::NsReader::from_str(xml);
++    loop {
++        match reader.read_resolved_event().unwrap_or_else(|e| panic!("{e}: {xml}")) {
++            (_, Event::Eof) => return,
++            (ns, Event::Start(e) | Event::Empty(e)) => {
++                assert!(!matches!(ns, ResolveResult::Unknown(_)), "unbound prefix on {e:?}: {xml}");
++                for attr in e.attributes() {
++                    let (ns, _) = reader.resolver().resolve_attribute(attr.unwrap_or_else(|e| panic!("{e}: {xml}")).key);
++                    assert!(!matches!(ns, ResolveResult::Unknown(_)), "unbound prefix in {e:?}: {xml}");
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++fn saved_slide(p: &Presentation) -> String {
++    let xml = part(&deckcraft_pptx::export(p).expect("export"), "ppt/slides/slide1.xml");
++    assert_well_formed(&xml);
++    xml
++}
++
++/// A Peek In as PowerPoint writes it, with two paragraphs of shape 20: the model knows it by its preset only.
++fn peek_in(shape: u32) -> String {
++    let effect = |paragraph: u32| {
++        format!(
++            r##"<p:par><p:cTn id="{0}" presetID="12" presetClass="entr" presetSubtype="4" fill="hold" grpId="0" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="{1}" dur="1" fill="hold"/><p:tgtEl><p:spTgt spid="{shape}"><p:txEl><p:pRg st="{paragraph}" end="{paragraph}"/></p:txEl></p:spTgt></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set><p:anim calcmode="lin" valueType="num"><p:cBhvr additive="base"><p:cTn id="{2}" dur="500"/><p:tgtEl><p:spTgt spid="{shape}"><p:txEl><p:pRg st="{paragraph}" end="{paragraph}"/></p:txEl></p:spTgt></p:tgtEl><p:attrNameLst><p:attrName>ppt_y</p:attrName></p:attrNameLst></p:cBhvr><p:tavLst><p:tav tm="0"><p:val><p:strVal val="#ppt_y+#ppt_h*1.125000"/></p:val></p:tav></p:tavLst></p:anim></p:childTnLst></p:cTn></p:par>"##,
++            10 + paragraph * 10,
++            11 + paragraph * 10,
++            12 + paragraph * 10
++        )
++    };
++    let click = |paragraph: u32| {
++        format!(
++            r#"<p:par><p:cTn id="{0}" fill="hold"><p:stCondLst><p:cond delay="indefinite"/></p:stCondLst><p:childTnLst><p:par><p:cTn id="{1}" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst>{2}</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par>"#,
++            30 + paragraph * 2,
++            31 + paragraph * 2,
++            effect(paragraph)
++        )
++    };
++    format!(
++        r#"<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>{}{}</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst><p:bldLst><p:bldP spid="{shape}" grpId="0" build="p"/></p:bldLst></p:timing>"#,
++        click(0),
++        click(1)
++    )
++}
++
++const BEHAVIOUR: &str = "#ppt_y+#ppt_h*1.125000";
++
++/// The bug this prevents: an edit anywhere rewrote every slide's animations from the model, so Peek In lost its movement.
++#[test]
++fn animations_nobody_touched_keep_every_behaviour() {
++    let bytes = with_slide(&peek_in(20), &["<p:extLst", "</p:sld>"], "", &[]);
++    let mut p = deckcraft_pptx::import(&bytes).expect("import");
++    assert!(!p.slides[0].animations.is_empty());
++    let slide = Arc::make_mut(&mut p.slides[0]);
++    slide.shapes[1].text = Some(TextBody::from_text("edited"));
++    slide.shapes[0].name = "Renamed".into();
++    assert_eq!(saved_slide(&p).matches(BEHAVIOUR).count(), 2);
++
++    let again = deckcraft_pptx::import(&deckcraft_pptx::export(&p).expect("export")).expect("import");
++    assert_eq!(saved_slide(&again).matches(BEHAVIOUR).count(), 2, "and through a second save");
++}
++
++/// Duplicate Slide gives the shapes new ids; the copy's animations keep their behaviours too.
++#[test]
++fn a_duplicated_slide_keeps_its_animations() {
++    let bytes = with_slide(&peek_in(20), &["<p:extLst", "</p:sld>"], "", &[]);
++    let mut session = deckcraft_engine::Session::new();
++    let data = deckcraft_engine::cmd::base64_encode(&bytes);
++    session.execute("file.openBytes", &serde_json::json!({"name": "a.pptx", "data": data})).expect("open");
++    session.execute("slide.duplicate", &serde_json::json!({})).expect("duplicate");
++    let saved = deckcraft_pptx::export(&session.doc().expect("doc").doc).expect("export");
++    let ids = |name: &str| {
++        let xml = part(&saved, name);
++        assert_eq!(xml.matches(BEHAVIOUR).count(), 2, "{name}: {xml}");
++        let id = xml.split("<p:spTgt spid=\"").nth(1).and_then(|t| t.split('"').next()).expect("a target").to_string();
++        assert!(xml.contains(&format!(r#"<p:cNvPr id="{id}" name="Shape 20""#)), "{name}: {xml}");
++        id
++    };
++    assert_ne!(ids("ppt/slides/slide1.xml"), ids("ppt/slides/slide2.xml"));
++}
++
++/// The bug this prevents: a slide cut and pasted lost its animations' behaviours, and so did one reused from another file.
++#[test]
++fn a_moved_or_reused_slide_keeps_its_animations() {
++    let bytes = with_slide(&peek_in(20), &["<p:extLst", "</p:sld>"], "", &[]);
++    let data = deckcraft_engine::cmd::base64_encode(&bytes);
++    let mut session = deckcraft_engine::Session::new();
++    session.execute("file.openBytes", &serde_json::json!({"name": "a.pptx", "data": data})).expect("open");
++    session.execute("slide.duplicate", &serde_json::json!({})).expect("duplicate");
++    session.execute("edit.cut", &serde_json::json!({"scope": "slides"})).expect("cut");
++    session.execute("edit.paste", &serde_json::json!({"scope": "slides"})).expect("paste");
++    session.execute("slide.reuse", &serde_json::json!({"name": "a.pptx", "data": data})).expect("reuse");
++    let doc = &session.doc().expect("doc").doc;
++    assert_eq!(doc.slides.len(), 3);
++    let saved = deckcraft_pptx::export(doc).expect("export");
++    for n in 1..=3 {
++        let xml = part(&saved, &format!("ppt/slides/slide{n}.xml"));
++        assert_eq!(xml.matches(BEHAVIOUR).count(), 2, "slide {n}: {xml}");
++    }
++}
++
++/// The bug this prevents: one more bullet in a text box that comes in by paragraph made every effect on the slide a simple one.
++#[test]
++fn a_paragraph_build_follows_the_number_of_paragraphs() {
++    // On the click of the last paragraph another shape fades in with it.
++    let with = r#"<p:par><p:cTn id="90" presetID="10" presetClass="entr" presetSubtype="0" fill="hold" nodeType="withEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:animEffect transition="in" filter="fade"><p:cBhvr><p:cTn id="91" dur="777"/><p:tgtEl><p:spTgt spid="21"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par>"#;
++    let build = peek_in(20);
++    let end = "</p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:seq>";
++    assert!(build.contains(end));
++    let shared = build.replace(end, &format!("{with}{end}"));
++    let saved = |build: &str, text: &str| {
++        let mut p = deckcraft_pptx::import(&with_slide(build, &["<p:extLst", "</p:sld>"], "", &[])).expect("import");
++        Arc::make_mut(&mut p.slides[0]).shapes[0].text = Some(TextBody::from_text(text));
++        let xml = saved_slide(&p);
++        let ids: Vec<&str> = xml.split("<p:cTn id=\"").skip(1).filter_map(|t| t.split('"').next()).collect();
++        let distinct: std::collections::HashSet<_> = ids.iter().collect();
++        assert_eq!(ids.len(), distinct.len(), "{xml}");
++        xml
++    };
++    for build in [&build, &shared] {
++        let longer = saved(build, "one\ntwo\nthree\nfour");
++        assert_eq!(longer.matches(BEHAVIOUR).count(), 4, "{longer}");
++        assert!(longer.find(r#"<p:pRg st="2" end="2"/>"#) < longer.find(r#"<p:pRg st="3" end="3"/>"#), "{longer}");
++        assert_eq!(longer.matches(r#"dur="777""#).count(), build.matches(r#"dur="777""#).count(), "{longer}");
++    }
++    for (build, clicks) in [(&build, 1), (&shared, 2)] {
++        let shorter = saved(build, "one");
++        assert!(shorter.matches(BEHAVIOUR).count() == 1 && !shorter.contains(r#"<p:pRg st="1""#), "{shorter}");
++        assert_eq!(shorter.matches("clickEffect").count(), clicks, "{shorter}");
++        assert_eq!(shorter.matches(r#"dur="777""#).count(), build.matches(r#"dur="777""#).count(), "{shorter}");
++    }
++}
++
++/// The kept animations go as soon as they no longer fit the slide.
++#[test]
++fn edited_animations_are_written_from_the_model() {
++    let bytes = with_slide(&peek_in(20), &["<p:extLst", "</p:sld>"], "", &[]);
++    let original = deckcraft_pptx::import(&bytes).expect("import");
++    let edited = |edit: &dyn Fn(&mut deckcraft_model::Slide)| {
++        let mut p = original.clone();
++        edit(Arc::make_mut(&mut p.slides[0]));
++        saved_slide(&p)
++    };
++    let slower = edited(&|slide| slide.animations[0].duration_ms += 250);
++    assert!(slower.contains("<p:timing") && !slower.contains(BEHAVIOUR), "{slower}");
++    let removed = edited(&|slide| slide.animations.clear());
++    assert!(!removed.contains("<p:timing"), "{removed}");
++    let gone = edited(&|slide| {
++        slide.shapes.remove(0);
++    });
++    assert!(!gone.contains(r#"spid="20""#), "{gone}");
++}
++
++fn ink() -> (String, String) {
++    let xml = format!(
++        r#"<mc:AlternateContent xmlns:mc="{MC}"><mc:Choice xmlns:p14="{P14}" Requires="p14"><p:contentPart p14:bwMode="auto" r:id="rId80"><p14:nvContentPartPr><p14:cNvPr id="30" name="Ink 1"/><p14:cNvContentPartPr/><p14:nvPr/></p14:nvContentPartPr><p14:xfrm><a:off x="127000" y="254000"/><a:ext cx="1270000" cy="635000"/></p14:xfrm></p:contentPart></mc:Choice><mc:Fallback><p:pic><p:nvPicPr><p:cNvPr id="30" name="Ink 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId81"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="127000" y="254000"/><a:ext cx="1270000" cy="635000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></mc:Fallback></mc:AlternateContent>"#
++    );
++    let rel = |id: &str, kind: &str, target: &str| {
++        format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
++    };
++    (xml, rel("rId80", "customXml", "../ink/ink1.ink") + &rel("rId81", "image", "../media/fallback.svg"))
++}
++
++/// The bug this prevents: pen strokes and 3-D models came back as the flat picture meant for older readers.
++#[test]
++fn a_shape_in_a_newer_form_is_kept_with_its_parts_and_moves() {
++    let (xml, rels) = ink();
++    let bytes = with_slide(&xml, &["</p:spTree>"], &rels, &[("ppt/ink/ink1.ink", INK), ("ppt/media/fallback.svg", SVG)]);
++    let mut p = deckcraft_pptx::import(&bytes).expect("import");
++    let shape = p.slides[0].shapes.last().expect("the ink").clone();
++    assert_eq!((shape.id, shape.name.as_str()), (ShapeId(30), "Ink 1"));
++    assert!(matches!(shape.kind, ShapeKind::Opaque { preview: Some(_), .. }), "{shape:?}");
++    assert_eq!(shape.xfrm, Some(Xfrm::new(10.0, 20.0, 100.0, 50.0)));
++
++    let holds_ink = |p: &Presentation| {
++        let bytes = deckcraft_pptx::export(p).expect("export");
++        let mut z = zip::ZipArchive::new(Cursor::new(&bytes)).expect("zip");
++        (0..z.len()).any(|i| {
++            let mut data = vec![];
++            z.by_index(i).expect("entry").read_to_end(&mut data).expect("read");
++            data == INK.as_bytes()
++        })
++    };
++    let xml = saved_slide(&p);
++    assert!(xml.contains("<p:contentPart") && xml.contains("mc:Fallback") && holds_ink(&p), "{xml}");
++
++    Arc::make_mut(&mut p.slides[0]).shapes.last_mut().expect("the ink").xfrm = Some(Xfrm::new(30.0, 40.0, 100.0, 50.0));
++    let xml = saved_slide(&p);
++    assert_eq!(xml.matches(r#"<a:off x="381000" y="508000"/>"#).count(), 2, "both branches move: {xml}");
++}
++
++/// A part that can't be carried leaves the picture, as an older reader has it.
++#[test]
++fn a_newer_form_with_a_missing_part_is_its_picture() {
++    let (xml, rels) = ink();
++    let bytes = with_slide(&xml, &["</p:spTree>"], &rels, &[("ppt/media/fallback.svg", SVG)]);
++    let p = deckcraft_pptx::import(&bytes).expect("import");
++    let shape = p.slides[0].shapes.last().expect("the picture");
++    assert!(matches!(shape.kind, ShapeKind::Picture { .. }), "{shape:?}");
++}
++
++/// The bug this prevents: PowerPoint inserts an SVG with no bitmap beside it, and such a picture was dropped with its file.
++#[test]
++fn a_picture_that_is_only_an_svg_survives() {
++    let xml = r#"<p:pic><p:nvPicPr><p:cNvPr id="40" name="Graphic 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip><a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId80"/></a:ext></a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#;
++    let rel = r#"<Relationship Id="rId80" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/only.svg"/>"#;
++    let p = deckcraft_pptx::import(&with_slide(xml, &["</p:spTree>"], rel, &[("ppt/media/only.svg", SVG)])).expect("import");
++    let ShapeKind::Picture { fill } = &p.slides[0].shapes.last().expect("the picture").kind else { panic!("not a picture") };
++    assert_eq!(p.media(fill.media).map(|m| m.data.as_slice()), Some(SVG.as_bytes()));
++
++    let bytes = deckcraft_pptx::export(&p).expect("export");
++    let slide = saved_slide(&p);
++    assert!(slide.contains("svgBlip") && !slide.contains("<a:blip r:embed"), "PowerPoint draws no SVG from r:embed: {slide}");
++    let rels = part(&bytes, "ppt/slides/_rels/slide1.xml.rels");
++    let target = rels.split("Target=\"../media/").nth(1).and_then(|t| t.split('"').next()).expect("the picture's part");
++    assert_eq!(part(&bytes, &format!("ppt/media/{target}")), SVG);
++}
++
++/// The bug this prevents: the layer behind a picture's effects came back with the relationship type of a picture and without its
++/// settings, and PowerPoint dropped it.
++#[test]
++fn the_layer_behind_picture_effects_is_kept() {
++    const HD: &str = "http://schemas.microsoft.com/office/2007/relationships/hdphoto";
++    let effects = r#"<a14:imgEffect><a14:artisticCutout numberOfShades="3"/></a14:imgEffect><a14:imgEffect><a14:brightnessContrast bright="20000"/></a14:imgEffect>"#;
++    let picture = |effects: &str| {
++        format!(
++            r#"<p:pic><p:nvPicPr><p:cNvPr id="40" name="Picture 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId80"><a:extLst><a:ext uri="{{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer r:embed="rId81">{effects}</a14:imgLayer></a14:imgProps></a:ext></a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
++        )
++    };
++    let rels = format!(
++        r#"<Relationship Id="rId80" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/shown.svg"/><Relationship Id="rId81" Type="{HD}" Target="../media/hdphoto1.wdp"/>"#
++    );
++    let parts = [("ppt/media/shown.svg", SVG), ("ppt/media/hdphoto1.wdp", "the layer")];
++    // Corrections alone have no artistic effect.
++    for effects in [effects, r#"<a14:imgEffect><a14:sharpenSoften amount="25000"/></a14:imgEffect>"#] {
++        let mut p = deckcraft_pptx::import(&with_slide(&picture(effects), &["</p:spTree>"], &rels, &parts)).expect("import");
++        let bytes = deckcraft_pptx::export(&p).expect("export");
++        let plain = saved_slide(&p).replace(r#" xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main""#, "");
++        assert!(plain.contains(effects), "{plain}");
++        let written = part(&bytes, "ppt/slides/_rels/slide1.xml.rels");
++        assert!(written.contains(&format!(r#"Type="{HD}" Target="../media/hdphoto1.wdp""#)), "{written}");
++        assert_eq!(part(&bytes, "ppt/media/hdphoto1.wdp"), "the layer");
++
++        let other = p.add_media("other.png", "image/png", b"\x89PNG other".to_vec()).expect("media");
++        let ShapeKind::Picture { fill } = &mut Arc::make_mut(&mut p.slides[0]).shapes.last_mut().expect("the picture").kind else { panic!() };
++        (fill.media, fill.artistic) = (other, None);
++        assert!(!saved_slide(&p).contains("imgLayer"), "another picture doesn't have the layer");
++
++        // An effect of our own is reached the same way.
++        let original = p.add_media("before.png", "image/png", b"\x89PNG before".to_vec()).expect("media");
++        let ShapeKind::Picture { fill } = &mut Arc::make_mut(&mut p.slides[0]).shapes.last_mut().expect("the picture").kind else { panic!() };
++        fill.artistic = Some(deckcraft_model::style::Artistic { effect: "artisticBlur".into(), original });
++        let written = part(&deckcraft_pptx::export(&p).expect("export"), "ppt/slides/_rels/slide1.xml.rels");
++        assert!(saved_slide(&p).contains("<a14:artisticBlur/>") && written.contains(HD), "{written}");
++    }
++}
++
++/// The bug this prevents: Reset Picture and Artistic Effects › None put in PowerPoint's own original, a JPEG XR that can't be
++/// drawn, and a crossed-out box was all that was left.
++#[test]
++fn a_picture_whose_original_cannot_be_drawn_stays_when_it_is_reset() {
++    const HD: &str = "http://schemas.microsoft.com/office/2007/relationships/hdphoto";
++    let picture = r#"<p:pic><p:nvPicPr><p:cNvPr id="40" name="Picture 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId80"><a:extLst><a:ext uri="{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}"><a14:imgProps xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"><a14:imgLayer r:embed="rId81"><a14:imgEffect><a14:artisticCutout/></a14:imgEffect></a14:imgLayer></a14:imgProps></a:ext></a:extLst></a:blip><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="900000" cy="900000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln w="12700"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln></p:spPr></p:pic>"#;
++    let rels = format!(
++        r#"<Relationship Id="rId80" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/shown.svg"/><Relationship Id="rId81" Type="{HD}" Target="../media/hdphoto1.wdp"/>"#
++    );
++    let bytes = with_slide(picture, &["</p:spTree>"], &rels, &[("ppt/media/shown.svg", SVG), ("ppt/media/hdphoto1.wdp", "the layer")]);
++    for (command, params) in [("picture.reset", serde_json::json!({})), ("picture.artisticEffect", serde_json::json!({"effect": "none"}))] {
++        let mut session = deckcraft_engine::Session::new();
++        let data = deckcraft_engine::cmd::base64_encode(&bytes);
++        session.execute("file.openBytes", &serde_json::json!({"name": "a.pptx", "data": data})).expect("open");
++        let shape = session.doc().expect("doc").doc.slides[0].shapes.last().expect("the picture").clone();
++        let ShapeKind::Picture { fill: before } = &shape.kind else { panic!("a picture") };
++        assert!(before.artistic.is_some());
++        session.execute("selection.select", &serde_json::json!({"ids": [shape.id.0]})).expect("select");
++        session.ui_requests.clear();
++        session.execute(command, &params).expect(command);
++        assert!(!session.ui_requests.is_empty(), "{command} says why the effect stays");
++        let doc = &session.doc().expect("doc").doc;
++        let after = doc.slides[0].shapes.last().expect("the picture");
++        let ShapeKind::Picture { fill } = &after.kind else { panic!("a picture") };
++        assert_eq!((fill.media, &fill.artistic), (before.media, &before.artistic), "{command}");
++        assert_eq!(after.line.is_none(), command == "picture.reset", "the rest is reset");
++        assert!(saved_slide(doc).contains("artisticCutout"), "{command}");
++    }
++}
++
++/// The bug this prevents: workbooks and ink moved to ppt/media under new names.
++#[test]
++fn parts_keep_their_names() {
++    let rel = |id: u32, ty: &str, target: &str| {
++        format!(r#"<Relationship Id="rId{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{ty}" Target="../{target}"/>"#)
++    };
++    let object = r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="40" name="Object 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/ole"><p:oleObj name="Worksheet" r:id="rId80" imgW="1" imgH="1" progId="Excel.Sheet.12"><p:embed/><p:pic><p:nvPicPr><p:cNvPr id="0" name=""/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rId81"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:oleObj></a:graphicData></a:graphic></p:graphicFrame>"#;
++    let rels = format!("{}{}", rel(80, "package", "embeddings/Microsoft_Excel_Worksheet.xlsx"), rel(81, "image", "media/image1.png"));
++    let parts = [("ppt/embeddings/Microsoft_Excel_Worksheet.xlsx", "a workbook"), ("ppt/media/image1.png", "a picture")];
++    let mut p = deckcraft_pptx::import(&with_slide(object, &["</p:spTree>"], &rels, &parts)).expect("import");
++    // Pictures added since keep off those names, and a part from another deck with the same name stays beside its like.
++    for (n, id) in [(1, 41), (2, 42)] {
++        let media = p.add_media("new.png", "image/png", format!("\u{89}PNG {n}").into_bytes()).expect("media");
++        let fill = deckcraft_model::style::PictureFill { media, ..Default::default() };
++        let shape = Shape { id: ShapeId(id), kind: ShapeKind::Picture { fill }, xfrm: Some(Xfrm::new(0.0, 0.0, 9.0, 9.0)), ..Default::default() };
++        Arc::make_mut(&mut p.slides[0]).shapes.push(shape);
++    }
++    let workbook = p.media.iter().find(|m| m.name.ends_with(".xlsx")).expect("the workbook").clone();
++    let other = deckcraft_model::MediaItem { data: Arc::new(b"another workbook".to_vec()), ..workbook.clone() };
++    let other = p.add_media_item(&other).expect("media");
++    let mut copy = p.slides[0].shapes.iter().find(|s| matches!(s.kind, ShapeKind::Opaque { .. })).expect("the object").clone();
++    let ShapeKind::Opaque { parts, .. } = &mut copy.kind else { panic!() };
++    parts.iter_mut().filter(|(.., m)| *m == workbook.id).for_each(|(.., m)| *m = other);
++    copy.id = ShapeId(43);
++    Arc::make_mut(&mut p.slides[0]).shapes.push(copy);
++
++    let bytes = deckcraft_pptx::export(&p).expect("export");
++    assert_eq!(part(&bytes, "ppt/embeddings/Microsoft_Excel_Worksheet.xlsx"), "a workbook");
++    assert_eq!(part(&bytes, "ppt/embeddings/Microsoft_Excel_Worksheet-2.xlsx"), "another workbook");
++    assert_eq!(part(&bytes, "ppt/media/image1.png"), "a picture");
++    let names: Vec<String> = zip::ZipArchive::new(Cursor::new(&bytes)).expect("zip").file_names().map(str::to_string).collect();
++    assert!(["ppt/media/image2.png", "ppt/media/image3.png"].iter().all(|n| names.iter().any(|m| m == n)), "{names:?}");
++}
++
++/// The bug this prevents: other writers declare an extension's namespace on `p:extLst`; the kept extension lost it, and
++/// PowerPoint refused the whole file.
++#[test]
++fn an_extension_keeps_a_namespace_its_wrapper_declares() {
++    const P15: &str = "http://schemas.microsoft.com/office/powerpoint/2012/main";
++    let ext = format!(r#"<p:extLst xmlns:p15="{P15}"><p:ext uri="{{EFAFB233-063F-42B5-8137-9DF3F51BA10A}}"><p15:sldGuideLst/></p:ext></p:extLst>"#);
++    let bytes = patched(&deck(), &[], |name, mut text| {
++        for (part, end) in [("ppt/presentation.xml", "</p:presentation>"), ("ppt/slides/slide1.xml", "</p:sld>")] {
++            if name == part {
++                if let Some(at) = text.find("<p:extLst") {
++                    text.replace_range(at..text.rfind(end).expect("the end"), "");
++                }
++                text = text.replace(end, &format!("{ext}{end}"));
++            }
++        }
++        text
++    });
++    let p = deckcraft_pptx::import(&bytes).expect("import");
++    let saved = deckcraft_pptx::export(&p).expect("export");
++    for name in ["ppt/presentation.xml", "ppt/slides/slide1.xml"] {
++        let xml = part(&saved, name);
++        assert!(xml.contains("p15:sldGuideLst"), "{name}: {xml}");
++        assert_well_formed(&xml);
++    }
++}
++
++/// Peek In with a sound, which sits in a part of its own.
++fn peek_in_with_a_sound() -> (String, Vec<u8>) {
++    let sound = r#"<p:subTnLst><p:audio><p:cMediaNode><p:cTn display="0" masterRel="sameClick"><p:stCondLst><p:cond evt="begin" delay="0"><p:tn val="10"/></p:cond></p:stCondLst></p:cTn><p:tgtEl><p:sndTgt r:embed="rId99" name="ding.wav"/></p:tgtEl></p:cMediaNode></p:audio></p:subTnLst>"#;
++    let xml = peek_in(20).replacen("</p:childTnLst></p:cTn></p:par></p:childTnLst>", &format!("</p:childTnLst>{sound}</p:cTn></p:par></p:childTnLst>"), 1);
++    let rel = r#"<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio" Target="../media/ding.wav"/>"#;
++    let bytes = with_slide(&xml, &["<p:extLst", "</p:sld>"], rel, &[("ppt/media/ding.wav", "RIFF ding")]);
++    (xml, bytes)
++}
++
++/// The part the slide's animation plays, through its relationship.
++fn sound_of(bytes: &[u8], slide: &str) -> (String, String) {
++    let xml = part(bytes, &format!("ppt/slides/{slide}.xml"));
++    assert_well_formed(&xml);
++    let id = xml.split(r#"<p:sndTgt r:embed=""#).nth(1).and_then(|rest| rest.split('"').next()).expect("the sound").to_string();
++    let rels = part(bytes, &format!("ppt/slides/_rels/{slide}.xml.rels"));
++    let rel = rels.split("<Relationship ").find(|rel| rel.contains(&format!(r#"Id="{id}""#))).expect("its relationship").to_string();
++    assert!(rel.contains("relationships/audio"), "{rel}");
++    let target = rel.split(r#"Target="../"#).nth(1).and_then(|rest| rest.split('"').next()).expect("target").to_string();
++    let data = part(bytes, &format!("ppt/{target}"));
++    (target, data)
++}
++
++/// The bug this prevents: any save wrote an animation with a sound from the model, without the sound and most behaviours.
++#[test]
++fn an_animation_keeps_its_sound() {
++    let (_, bytes) = peek_in_with_a_sound();
++    let mut p = deckcraft_pptx::import(&bytes).expect("import");
++    Arc::make_mut(&mut p.slides[0]).shapes[1].text = Some(TextBody::from_text("edited"));
++    for save in 1..=3 {
++        let bytes = deckcraft_pptx::export(&p).expect("export");
++        assert_eq!(sound_of(&bytes, "slide1"), ("media/ding.wav".into(), "RIFF ding".into()), "save {save}");
++        assert!(part(&bytes, "[Content_Types].xml").contains("wav"));
++        p = deckcraft_pptx::import(&bytes).expect("import");
++        assert_eq!(saved_slide(&p).matches(BEHAVIOUR).count(), 2, "save {save}");
++    }
++}
++
++/// A duplicated slide plays the sound too, from the same part.
++#[test]
++fn a_duplicated_slide_keeps_its_sound() {
++    let (_, bytes) = peek_in_with_a_sound();
++    let mut session = deckcraft_engine::Session::new();
++    let data = deckcraft_engine::cmd::base64_encode(&bytes);
++    session.execute("file.openBytes", &serde_json::json!({"name": "a.pptx", "data": data})).expect("open");
++    session.execute("slide.duplicate", &serde_json::json!({})).expect("duplicate");
++    let bytes = deckcraft_pptx::export(&session.doc().expect("doc").doc).expect("export");
++    let (first, second) = (sound_of(&bytes, "slide1"), sound_of(&bytes, "slide2"));
++    assert_eq!(first, second);
++    assert_eq!(first.1, "RIFF ding");
++}
++
++/// The bug this prevents: every save added one more `p:video` for the same clip.
++#[test]
++fn a_clip_has_one_media_node_however_often_it_is_saved() {
++    let mut p = deckcraft_pptx::import(&deck()).expect("import");
++    let clip = p.add_media("clip.mp4", "video/mp4", b"clip".to_vec()).expect("media");
++    Arc::make_mut(&mut p.slides[0]).shapes.push(Shape {
++        id: ShapeId(30),
++        name: "Clip".into(),
++        xfrm: Some(Xfrm::new(10.0, 10.0, 90.0, 60.0)),
++        kind: ShapeKind::Media(deckcraft_model::MediaClip { media: clip, video: true, ..Default::default() }),
++        ..Default::default()
++    });
++    for save in 1..=4 {
++        let xml = saved_slide(&p);
++        assert_eq!(xml.matches("<p:cMediaNode").count(), 1, "save {save}");
++        p = deckcraft_pptx::import(&deckcraft_pptx::export(&p).expect("export")).expect("import");
++    }
++    // Another volume is written, once as well.
++    if let ShapeKind::Media(clip) = &mut Arc::make_mut(&mut p.slides[0]).shapes[2].kind {
++        clip.volume = 0.25;
++    }
++    let xml = saved_slide(&p);
++    assert_eq!(xml.matches("<p:cMediaNode").count(), 1);
++    assert!(xml.contains(r#"vol="25000""#), "{xml}");
++}
+diff --git a/crates/pptx/tests/it/main.rs b/crates/pptx/tests/it/main.rs
+index a6ad5f1a7df10e736abcffb02bdd3d0e9455866b..a210819bfdf4714b857cffca2937e7e395d523fa 100644
+--- a/crates/pptx/tests/it/main.rs
++++ b/crates/pptx/tests/it/main.rs
+@@ -12,6 +12,7 @@ mod corpus_themes;
+ mod default_text_style;
+ mod export_scale;
+ mod fills;
++mod kept_as_written;
+ mod kept_parts;
+ mod locks;
+ mod malformed;
+diff --git a/crates/pptx/tests/it/roundtrip.rs b/crates/pptx/tests/it/roundtrip.rs
+index 8d7ca872ab810fd7748cb09e9352c187e88af3a4..240af3476dd6015c2e7f768eaa0dff8e7d4ccc70 100644
+--- a/crates/pptx/tests/it/roundtrip.rs
++++ b/crates/pptx/tests/it/roundtrip.rs
+@@ -245,6 +245,8 @@ pub fn rich_deck() -> Presentation {
+             adjust: PictureAdjust { brightness: 0.2, contrast: -0.1, grayscale: true, ..Default::default() },
+             upright: false,
+             artistic: None,
++            svg: None,
++            layer: None,
+         },
+     };
+     let mut tiled = shape(&mut p, "Tiled", 350.0, 120.0, 200.0, 150.0);
+@@ -1337,6 +1339,7 @@ fn linked_pictures_are_written_with_r_link() {
+         content_type: "image/png".into(),
+         data: Arc::new(Vec::new()),
+         link: Some("file:///tmp/linked.png".into()),
++        part: String::new(),
+     });
+     let mut pic = shape(&mut p, "Linked", 100.0, 100.0, 200.0, 150.0);
+     pic.kind = ShapeKind::Picture { fill: PictureFill { media, ..Default::default() } };
+diff --git a/crates/render/Cargo.toml b/crates/render/Cargo.toml
+index 72df9b79a1c55ac5997c2fabd20b9932ce6c2b4a..f522a6935ccdc4456ac28e3a87eb530b98f2264a 100644
+--- a/crates/render/Cargo.toml
++++ b/crates/render/Cargo.toml
+@@ -12,6 +12,7 @@ workspace = true
+ deckcraft-geom = { workspace = true }
+ deckcraft-color = { workspace = true }
+ craft-metafile = { workspace = true }
++craft-svg = { workspace = true }
+ deckcraft-model = { workspace = true }
+ deckcraft-anim = { workspace = true }
+ deckcraft-fonts = { workspace = true }
+diff --git a/crates/render/src/images.rs b/crates/render/src/images.rs
+index f13be21d74e03be2162b73fa57c646822fd77cef..896c8d9eee5650d20138f64157f979609d3ac615 100644
+--- a/crates/render/src/images.rs
++++ b/crates/render/src/images.rs
+@@ -119,13 +119,13 @@ fn duotone_rgb(a: &PictureAdjust) -> Option<(deckcraft_color::Rgba, deckcraft_co
+     Some((rgb(d, deckcraft_color::Rgba::BLACK), rgb(l, deckcraft_color::Rgba::WHITE)))
+ }
+ 
+-/// Decode encoded bytes (PNG, JPEG, GIF, WebP, BMP, TIFF; WMF and EMF drawn at
++/// Decode encoded bytes (PNG, JPEG, GIF, WebP, BMP, TIFF; WMF, EMF and SVG drawn at
+ /// [`crate::metafile::DEFAULT_SIDE`]) to straight RGBA.
+ pub fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
+     decode_at(bytes, crate::metafile::DEFAULT_SIDE)
+ }
+ 
+-/// [`decode`], with a metafile drawn with its longer side `side` px.
++/// [`decode`], with a metafile or an SVG drawn with its longer side `side` px.
+ fn decode_at(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
+     if bytes.len() > 512 << 20 {
+         return None;
+@@ -133,6 +133,9 @@ fn decode_at(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
+     if crate::metafile::is_metafile(bytes) {
+         return crate::metafile::rasterize(bytes, side);
+     }
++    if crate::vector::is_svg(bytes) {
++        return crate::vector::rasterize(bytes, side);
++    }
+     decode_raster(bytes, MAX_RGBA)
+ }
+ 
+diff --git a/crates/render/src/lib.rs b/crates/render/src/lib.rs
+index ad2baa3b9a102de3bb73f5238de8f9beefb41cfe..3b4a2bb3b8589709df53a8b6c435e7ab015d0230 100644
+--- a/crates/render/src/lib.rs
++++ b/crates/render/src/lib.rs
+@@ -30,6 +30,7 @@ mod radar;
+ mod ramp;
+ mod table;
+ mod transition;
++mod vector;
+ mod warp;
+ 
+ use std::collections::HashMap;
+diff --git a/crates/render/src/vector.rs b/crates/render/src/vector.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..232046c5c9302aabbc651e8639b619b95e1e3a78
+--- /dev/null
++++ b/crates/render/src/vector.rs
+@@ -0,0 +1,46 @@
++//! SVG pictures. PowerPoint inserts them with no bitmap for older readers, so the vector itself has to be drawn. Shapes only:
++//! the parser craft-ui draws its icons with is in the app anyway, but one with text would bring a second text stack.
++
++use craft_svg::tree::{self, Limits, draw, usvg};
++
++/// The RGBA one picture may take.
++const BUDGET: u64 = 256 << 20;
++
++pub fn is_svg(bytes: &[u8]) -> bool {
++    craft_svg::sniff::is_svg(bytes)
++}
++
++/// The picture with its longer side `side` px, transparent where nothing is drawn. `None` when it can't be read or costs too much.
++pub fn rasterize(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
++    let options = usvg::Options::default();
++    let tree = tree::parse(bytes, &Limits::default(), &options).inspect_err(|e| log::warn!("svg: {e}")).ok()?;
++    let (w, h) = (tree.size().width(), tree.size().height());
++    let side = side.clamp(16, 8192);
++    let scale = side as f32 / w.max(h);
++    if !scale.is_finite() || scale <= 0.0 {
++        return None;
++    }
++    let px = |v: f32| ((v * scale).round() as u32).clamp(1, side);
++    let (pw, ph) = (px(w), px(h));
++    let ts = draw::tiny_skia::Transform::from_scale(pw as f32 / w, ph as f32 / h);
++    let drawn = draw::render(&tree, ts, pw, ph, 0, BUDGET).inspect_err(|e| log::warn!("svg: {}", e.message)).ok()?;
++    let straight = drawn.pixels().iter().flat_map(|p| {
++        let c = p.demultiply();
++        [c.red(), c.green(), c.blue(), c.alpha()]
++    });
++    image::RgbaImage::from_raw(pw, ph, straight.collect())
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn an_svg_is_drawn_at_the_size_asked_for() {
++        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="20" height="20" fill="#ff0000"/></svg>"##;
++        assert!(super::is_svg(svg));
++        let img = super::rasterize(svg, 200).unwrap();
++        assert_eq!(img.dimensions(), (200, 100));
++        assert_eq!(img.get_pixel(50, 50).0, [255, 0, 0, 255]);
++        assert_eq!(img.get_pixel(150, 50).0[3], 0);
++        assert!(super::rasterize(b"<svg", 200).is_none());
++    }
++}

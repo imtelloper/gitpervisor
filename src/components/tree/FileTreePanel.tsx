@@ -102,6 +102,7 @@ import { CollapsedPanelStrip } from "../common/CollapsedPanelStrip";
 import { DragGhost, type DragGhostHandle } from "../common/DragGhost";
 import { useFigvisorAvailable, useFilmvisorAvailable, usePdfvisorAvailable } from "../launcher/BundledEditorTools";
 import { sameFavoriteFile } from "../launcher/FavoriteFilesTool";
+import { officeAppForFile, useOfficeApps, useOpenOfficeApp } from "../launcher/OfficeAppTools";
 import { ProjectLogo } from "../common/ProjectLogo";
 import { ResizeHandle } from "../common/ResizeHandle";
 import { PathPropertiesDialog, type PropsTarget, usePathProperties } from "./PathPropertiesDialog";
@@ -873,6 +874,8 @@ export function FileTreePanel({
   const figvisorAvailable = useFigvisorAvailable();
   const filmvisorAvailable = useFilmvisorAvailable();
   const pdfvisorAvailable = usePdfvisorAvailable();
+  const officeApps = useOfficeApps();
+  const openOfficeApp = useOpenOfficeApp();
   // 더블클릭 — 실행 파일이면 즉시 OS로 실행한다.
   // 확인 다이얼로그는 사용자 요청으로 제거했다(2026-08-27) — 매번 묻는 것이 더 큰 마찰이었다.
   // 더블클릭 자체가 의도 표현이고, 실행 여부·결과는 성공/실패 토스트가 알린다.
@@ -1579,6 +1582,8 @@ export function FileTreePanel({
   const menuIsRunnable = menu
     ? !menu.isDir && !menu.root && isRunnable(menu.name)
     : false;
+  // 오피스 도구로 고칠 수 있는 문서 — 더블클릭은 앱 안의 뷰어 그대로 두고 우클릭에만 둔다.
+  const menuOfficeApp = menu && !menu.isDir && !menu.root ? officeAppForFile(menu.name) : null;
   // 즐겨찾는 파일(기능 모음) — 파일만. 실행 파일이 아니어도 된다: 누르면 OS 기본 앱으로 열린다.
   const menuFavorite: FavoriteFile | null =
     menu && !menu.isDir && !menu.root ? { projectId, relPath: menu.path } : null;
@@ -1779,6 +1784,16 @@ export function FileTreePanel({
                   onClick={() => {
                     // 더블클릭 실행과 동일 경로 — 토스트 처리까지 onDouble이 담당한다.
                     onDouble(menu.path, menu.name);
+                    setMenu(null);
+                  }}
+                />
+              )}
+              {menuOfficeApp && officeApps.includes(menuOfficeApp) && (
+                <MenuItem
+                  icon={Pencil}
+                  label={msg.officeApp.openIn(msg.officeApp.names[menuOfficeApp])}
+                  onClick={() => {
+                    openOfficeApp(menuOfficeApp, { projectId, relPath: menu.path });
                     setMenu(null);
                   }}
                 />

@@ -1,0 +1,471 @@
+What can't work in a page has no button, KeyTip, option or command search result (`host_page::NOT_ON_PAGE`).
+
+- Network: Check for Updates, Translate, Dictate, Researcher, online pictures, video and add-ins, language packs, missing-font downloads.
+- Another program or a path: Zotero's Citations tab, agents, Compare, document templates, Save as Word Template, importing sources, recovery
+  copies, dictionary folders.
+- Several windows: New Window, Arrange All, View Side by Side, Synchronous Scrolling, Switch Windows. Read Aloud has no voice here.
+
+The Share button exports instead.
+
+---
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index c25492263..c44d846ba 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -296,7 +296,8 @@ fn footer_links(ui: &mut Ui, choice: &MenuChoice) {
+ 
+ /// The side menu's page rows, one full-width button per page.
+ fn page_rows(ui: &mut Ui, current: &str, has_document: bool, choice: &MenuChoice) {
+-    for (id, name, icon) in PAGES {
++    // Recovery copies are kept in a folder, which the browser has none of.
++    for (id, name, icon) in PAGES.into_iter().filter(|(id, ..)| !cfg!(target_arch = "wasm32") || *id != "recover") {
+         // No document open (#1129): Info, Save, Save As, Print and Export are greyed out.
+         let on = has_document || works_without_document(id);
+         let row = Button::new(label(name))
+diff --git a/crates/ui-egui/src/backstage/pages.rs b/crates/ui-egui/src/backstage/pages.rs
+index 03054f810..8cf7533bc 100644
+--- a/crates/ui-egui/src/backstage/pages.rs
++++ b/crates/ui-egui/src/backstage/pages.rs
+@@ -71,6 +71,7 @@ pub(super) fn save_as(ui: &mut Ui, app: &mut WordApp) {
+         let _ = app.run("ui.fileBrowser", json!({"purpose": "save"}));
+     }
+     // A Word template in the user templates folder, which File › New lists under Personal (#2852).
++    #[cfg(not(target_arch = "wasm32"))]
+     if clicked(
+         &Button::new(label("Save as Word Template…"))
+             .id_salt("save-as-template")
+diff --git a/crates/ui-egui/src/chrome/search.rs b/crates/ui-egui/src/chrome/search.rs
+index f63012769..ae00ae0db 100644
+--- a/crates/ui-egui/src/chrome/search.rs
++++ b/crates/ui-egui/src/chrome/search.rs
+@@ -49,7 +49,7 @@ pub(crate) fn help_entries(app: &WordApp) -> Vec<HelpEntry> {
+         .registry
+         .all()
+         .iter()
+-        .filter(|c| !crate::dialogs::NOT_IN_SEARCH.contains(&c.id))
++        .filter(|c| !crate::dialogs::NOT_IN_SEARCH.contains(&c.id) && !crate::host_page::NOT_ON_PAGE.contains(&c.id))
+         .map(|c| {
+             let command = if c.id == "view.paperColor" || c.id == "view.textSmoothing" {
+                 CommandRef::with_params("file.options", json!({"pane": "general"}))
+diff --git a/crates/ui-egui/src/chrome/status_bar.rs b/crates/ui-egui/src/chrome/status_bar.rs
+index 0d782f821..b99c6c7f4 100644
+--- a/crates/ui-egui/src/chrome/status_bar.rs
++++ b/crates/ui-egui/src/chrome/status_bar.rs
+@@ -215,7 +215,7 @@ fn missing_fonts(app: &mut WordApp, ui: &mut Ui) {
+             MenuItem::heading(crate::i18n::tn((count - SHOWN) as u64, "…and {n} more", "…and {n} more")).show(ui);
+         }
+         Divider::horizontal().show(ui);
+-        if missing.iter().any(|f| f.download.is_some()) {
++        if !cfg!(target_arch = "wasm32") && missing.iter().any(|f| f.download.is_some()) {
+             MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "fontDownload"})))
+                 .label(tl!("Get the Missing Fonts…").to_string())
+                 .show(ui);
+diff --git a/crates/ui-egui/src/dialogs/dialogs_refs/sources.rs b/crates/ui-egui/src/dialogs/dialogs_refs/sources.rs
+index e04c89316..fb7e759a1 100644
+--- a/crates/ui-egui/src/dialogs/dialogs_refs/sources.rs
++++ b/crates/ui-egui/src/dialogs/dialogs_refs/sources.rs
+@@ -323,11 +323,11 @@ impl WordForm for SourceManagerForm {
+         }
+         let tag = self.picked().cloned();
+         // Importing reads a path, which the web has no way to hand over.
+-        let can_import = cfg!(not(target_arch = "wasm32")) && Env::of(ui).view().host().is_some_and(|h| h.files().can_pick());
++        let can_import = Env::of(ui).view().host().is_some_and(|h| h.files().can_pick());
+         if Button::new(Label::from(tl!("New…").to_string())).show(ui).clicked() {
+             asks.push(Asks::Open("createSource".to_string(), Value::Null));
+         }
+-        if Button::new(Label::from(tl!("Import…").to_string())).enabled(can_import).show(ui).clicked() {
++        if !cfg!(target_arch = "wasm32") && Button::new(Label::from(tl!("Import…").to_string())).enabled(can_import).show(ui).clicked() {
+             asks.push(Asks::Act(IMPORT));
+         }
+         if Button::new(Label::from(tl!("Edit…").to_string())).enabled(tag.is_some()).show(ui).clicked()
+diff --git a/crates/ui-egui/src/documents.rs b/crates/ui-egui/src/documents.rs
+index e50c7791e..040682d5f 100644
+--- a/crates/ui-egui/src/documents.rs
++++ b/crates/ui-egui/src/documents.rs
+@@ -10,9 +10,6 @@
+ use serde_json::{Value, json};
+ use wordcraft_engine::DocInfo;
+ 
+-use craft::ui::contract::Show as _;
+-use craft::ui::menu::MenuItem;
+-
+ use crate::{WordApp, panes};
+ 
+ /// What the window keeps for an open document while another one is shown.
+@@ -273,27 +270,6 @@ pub(crate) fn untitled_title(english: &str) -> Option<String> {
+     })
+ }
+ 
+-/// View › Window › Switch Windows: the open windows (in one window, the open documents) in the
+-/// order they were opened, this one marked, unsaved ones with the title bar's dot. Choosing one
+-/// brings that window to the front (in one window, shows the document).
+-pub(crate) fn switch_windows_menu(ui: &mut egui::Ui, app: &mut WordApp) {
+-    let native = app.windows.native();
+-    let entries: Vec<(u64, String, bool)> = if native {
+-        app.switch_windows_entries()
+-    } else {
+-        app.session.documents().into_iter().map(|d| (d.id, format!("{}{}", display_title(&d), if d.dirty { " •" } else { "" }), d.active)).collect()
+-    };
+-    for (key, label, current) in entries {
+-        if MenuItem::new(label).radio_mark(current).show(ui).ran {
+-            if native {
+-                app.show_window(key);
+-            } else {
+-                let _ = app.run("view.switchWindows", json!({"id": key}));
+-            }
+-        }
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use serde_json::json;
+diff --git a/crates/ui-egui/src/keytips.rs b/crates/ui-egui/src/keytips.rs
+index 932b3e28e..a0ad05391 100644
+--- a/crates/ui-egui/src/keytips.rs
++++ b/crates/ui-egui/src/keytips.rs
+@@ -257,7 +257,6 @@ fn controls(tab: &str) -> Vec<Control> {
+             c("Find", "edit.find"),
+             d("Replace", "replace"),
+             m("Select", "select.all"),
+-            c("Dictate", "tools.dictate"),
+             c("Editor", "review.spelling"),
+         ],
+         "Insert" => vec![
+@@ -338,7 +337,6 @@ fn controls(tab: &str) -> Vec<Control> {
+             c("Insert Endnote", "references.endnote"),
+             c("Next Footnote", "references.nextFootnote"),
+             c("Show Notes", "references.notes"),
+-            c("Researcher", "references.researcher"),
+             c("Insert Citation", "references.citation"),
+             c("Manage Sources", "references.sources"),
+             m("Citation Style", "references.citationStyle"),
+@@ -378,9 +376,9 @@ fn controls(tab: &str) -> Vec<Control> {
+             c("Spelling & Grammar", "review.spelling"),
+             c("Thesaurus", "review.thesaurus"),
+             d("Word Count", "wordCount"),
++            #[cfg(not(target_arch = "wasm32"))]
+             c("Read Aloud", "review.readAloud"),
+             c("Check Accessibility", "file.accessibility"),
+-            c("Translate", "review.translate"),
+             c("Language", "review.language"),
+             c("New Comment", "review.newComment"),
+             c("Delete", "review.deleteComment"),
+@@ -394,6 +392,7 @@ fn controls(tab: &str) -> Vec<Control> {
+             p("Reject", "review.reject", serde_json::json!({"next": true})),
+             c("Previous", "review.previousChange"),
+             c("Next", "review.nextChange"),
++            #[cfg(not(target_arch = "wasm32"))]
+             c("Compare", "review.compare"),
+             c("Block Authors", "review.blockAuthors"),
+             c("Restrict Editing", "review.restrict"),
+@@ -416,16 +415,11 @@ fn controls(tab: &str) -> Vec<Control> {
+             c("Multiple Pages", "view.multiplePages"),
+             c("Page Width", "view.pageWidth"),
+             c("Switch Modes", "view.darkMode"),
+-            c("New Window", "view.newWindow"),
+-            c("Arrange All", "view.arrangeAll"),
+             c("Split", "view.split"),
+-            c("View Side by Side", "view.sideBySide"),
+-            c("Synchronous Scrolling", "view.syncScroll"),
+-            m("Switch Windows", "view.switchWindows"),
+             c("Full Screen", "view.fullScreen"),
+             c("Macros", "tools.macros"),
+         ],
+-        "Help" => vec![d("Help", "about"), c("Community Discord", "ui.discord"), d("Commands", "commands")],
++        "Help" => vec![d("Help", "about")],
+         "Table Design" => {
+             vec![m("Shading", "table.shading"), m("Borders", "table.borders"), c("Border Painter", "table.borderPainter")]
+         }
+diff --git a/crates/ui-egui/src/options.rs b/crates/ui-egui/src/options.rs
+index ffd49b186..f2a12a46d 100644
+--- a/crates/ui-egui/src/options.rs
++++ b/crates/ui-egui/src/options.rs
+@@ -518,13 +518,18 @@ impl PreferencesModel for OptionsModel<'_> {
+                     Some(tl!("Proofing language")),
+                     vec![custom("language.proofingLanguage", tl!("Proofing language")).keywords(&s.proofing_language)],
+                 ),
+-                GroupSpec::new(Some(tl!("Your languages")), vec![custom("language.yourLanguages", tl!("Your languages"))]),
++                // Language packs are downloads, and the dictionaries lie in a folder: neither works in the browser.
++                GroupSpec::new(
++                    Some(tl!("Your languages")),
++                    vec![custom("language.yourLanguages", tl!("Your languages")).visible(!cfg!(target_arch = "wasm32"))],
++                ),
+                 GroupSpec::new(
+                     Some(tl!("Dictionaries")),
+                     vec![
+                         RowSpec::new("language.dictionariesFolder", tl!("Dictionaries folder:"), RowKind::Custom)
+-                        .help(tl!("Hunspell .aff and .dic files here (pl_PL, pt_BR, it_IT, hr_HR, tr_TR) are used before the system's.\nAn installed Language pack is used after this folder.")),
+-                        custom("language.dictionaryFiles", tl!("Dictionary files")),
++                        .help(tl!("Hunspell .aff and .dic files here (pl_PL, pt_BR, it_IT, hr_HR, tr_TR) are used before the system's.\nAn installed Language pack is used after this folder."))
++                        .visible(!cfg!(target_arch = "wasm32")),
++                        custom("language.dictionaryFiles", tl!("Dictionary files")).visible(!cfg!(target_arch = "wasm32")),
+                     ],
+                 ),
+             ],
+@@ -557,8 +562,10 @@ impl PreferencesModel for OptionsModel<'_> {
+                 GroupSpec::new(
+                     Some(tl!("Read Aloud")),
+                     vec![
+-                        RowSpec::new("accessibility.readAloudSpeed", tl!("Speed"), RowKind::Custom),
+-                        b("accessibility.skipCitations", tl!("Skip citations & bibliography"), app.session.read_aloud.skip_citations),
++                        // The browser build has no voice to read with.
++                        RowSpec::new("accessibility.readAloudSpeed", tl!("Speed"), RowKind::Custom).visible(!cfg!(target_arch = "wasm32")),
++                        b("accessibility.skipCitations", tl!("Skip citations & bibliography"), app.session.read_aloud.skip_citations)
++                            .visible(!cfg!(target_arch = "wasm32")),
+                     ],
+                 ),
+             ],
+@@ -569,7 +576,8 @@ impl PreferencesModel for OptionsModel<'_> {
+                 "advanced.recentCount",
+                 tl!("Recent documents to show:"),
+                 RowKind::int(app.ui.recent_shown() as i64, 0..=(crate::MAX_RECENT as i64)),
+-            ),
++            )
++            .visible(app.services.host_page.is_none()),
+             RowSpec::new("advanced.units", tl!("Measurement units:"), RowKind::choice(&s.unit_id, owned(&s.units))),
+             RowSpec::new("advanced.region", tl!("Region:"), RowKind::choice(&s.region_id, owned(&s.regions))),
+             b("advanced.keytips", tl!("Show KeyTips (Alt or F10)"), app.ui.keytips_enabled),
+@@ -654,8 +662,12 @@ impl PreferencesModel for OptionsModel<'_> {
+         ));
+         let advanced = page_of("advanced", tl!("Advanced"), groups);
+ 
+-        let agents = PageSpec::custom("agents", tl!("Agents"));
+-        vec![general, display, proofing, save, language, accessibility, advanced, agents]
++        let mut pages = vec![general, display, proofing, save, language, accessibility, advanced];
++        // Agents connect to a program on this computer, not to a page.
++        if !cfg!(target_arch = "wasm32") {
++            pages.push(PageSpec::custom("agents", tl!("Agents")));
++        }
++        pages
+     }
+ 
+     fn set(&mut self, key: &str, value: PrefValue) {
+diff --git a/crates/ui-egui/src/proofing_pane.rs b/crates/ui-egui/src/proofing_pane.rs
+index 8c87bf675..069ffa458 100644
+--- a/crates/ui-egui/src/proofing_pane.rs
++++ b/crates/ui-egui/src/proofing_pane.rs
+@@ -182,7 +182,7 @@ fn body(app: &mut WordApp, ui: &mut Ui, form: &mut SpellingForm) {
+     Row::new().show(ui, |ui, _| {
+         Text::styled(spans.clone()).show(ui);
+         // PLAN: assumed IconSpec::svg("readAloud") from WORDCRAFT_ICONS (rb.A7, ribbon-w13); the icon is registered by name
+-        if IconButton::new(crate::icons::spec("readAloud")).label(tl!("Read Aloud")).show(ui).clicked() {
++        if !cfg!(target_arch = "wasm32") && IconButton::new(crate::icons::spec("readAloud")).label(tl!("Read Aloud")).show(ui).clicked() {
+             ask = Some(Ask::ReadAloud);
+         }
+     });
+diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
+index 6bbbf2688..9dded89fe 100644
+--- a/crates/ui-egui/src/ribbon.rs
++++ b/crates/ui-egui/src/ribbon.rs
+@@ -120,7 +120,9 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+     // Format) may be stored while the selection moved away, and a tab may have been hidden.
+     let user_tabs = app.session.ribbon.tabs().into_owned();
+     let mut names: Vec<(String, bool)> = vec![("File".to_string(), false)];
+-    names.extend(user_tabs.iter().filter(|e| !e.hidden).map(|e| (e.name.clone(), e.custom)));
++    // The Citations tab is Zotero's, a desktop program the browser can't reach.
++    let here = |e: &wordcraft_engine::ribbon::TabEntry| e.custom || !cfg!(target_arch = "wasm32") || e.name != "Citations";
++    names.extend(user_tabs.iter().filter(|e| !e.hidden && here(e)).map(|e| (e.name.clone(), e.custom)));
+     for ct in contextual_tabs(&app.session) {
+         if ct == "Outlining" {
+             names.insert(1.min(names.len()), (ct.to_string(), false));
+@@ -156,12 +158,12 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
+             .checked(track),
+     ];
+     let ends = [
+-        // The strip lays these out start to end, so Share, the old strip's outermost button, comes last. Comments and
+-        // Editing are plain (ghost) buttons, as in v0.18.1; Share is a filled accent button.
++        // The strip lays these out start to end, so Export, the old strip's outermost button (Share), comes last. Comments
++        // and Editing are plain (ghost) buttons, as in v0.18.1; Export is a filled accent button.
+         StripEnd::command(tl!("Comments").to_string(), IconSpec::svg(IconId::new("comment")), CommandRef::new("view.commentsPane")),
+         StripEnd::menu(editing_label.to_string(), IconSpec::svg(IconId::new("wordcraft.pencil")), &modes),
+         StripEnd::command(
+-            tl!("Share").to_string(),
++            tl!("Export").to_string(),
+             IconSpec::svg(IconId::new("share")),
+             CommandRef::with_params("ui.backstage", json!({"value": true, "page": "export"})),
+         )
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index d09db46f0..aec085d35 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -615,13 +615,6 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             });
+         });
+     });
+-    row.group(ribbon_group("voice", "Voice", "dictate", None), |ui| {
+-        Button::command(CommandRef::new("tools.dictate"))
+-            .icon(IconId::new("dictate"))
+-            .label(tl!("Dictate").to_string())
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+-    });
+     row.group(ribbon_group("editor", "Editor", "editor", None), |ui| {
+         Button::command(CommandRef::new("review.spelling"))
+             .icon(crate::icons::spec("editor"))
+diff --git a/crates/ui-egui/src/ribbon/references.rs b/crates/ui-egui/src/ribbon/references.rs
+index f05bf7f33..557ba23d0 100644
+--- a/crates/ui-egui/src/ribbon/references.rs
++++ b/crates/ui-egui/src/ribbon/references.rs
+@@ -73,13 +73,6 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             }
+         });
+     });
+-    row.group(RibbonGroup::new("Research", crate::tl!("Research"), IconId::new("researcher").into()), |ui| {
+-        Button::command(CommandRef::with_params("references.researcher", json!({})))
+-            .label(crate::tl!("Researcher"))
+-            .icon(IconId::new("researcher"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+-    });
+     row.group(RibbonGroup::new("Citations & Bibliography", crate::tl!("Citations & Bibliography"), crate::icons::spec("citation")), |ui| {
+         // The document's sources to cite, then a new one (Create Source, #402).
+         menu_button(
+diff --git a/crates/ui-egui/src/ribbon/review.rs b/crates/ui-egui/src/ribbon/review.rs
+index 7402e2517..e7934708d 100644
+--- a/crates/ui-egui/src/ribbon/review.rs
++++ b/crates/ui-egui/src/ribbon/review.rs
+@@ -26,6 +26,8 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                 .show(ui);
+         });
+     });
++    // The browser build has no voice to read with.
++    #[cfg(not(target_arch = "wasm32"))]
+     row.group(RibbonGroup::new("review.speech", tl!("Speech").to_string(), crate::icons::spec("readAloud")), |ui| {
+         Button::command(CommandRef::new("review.readAloud"))
+             .label(tl!("Read\nAloud").to_string())
+@@ -41,11 +43,6 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             .show(ui);
+     });
+     row.group(RibbonGroup::new("review.language", tl!("Language").to_string(), crate::icons::spec("language")), |ui| {
+-        Button::command(CommandRef::new("review.translate"))
+-            .label(tl!("Translate").to_string())
+-            .icon(crate::icons::spec("translate"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+         let face = Button::new(tl!("Language").to_string()).icon(crate::icons::spec("language")).arrangement(Arrangement::Stacked);
+         menu_button(ui, face, tl!("Language").to_string(), None, |ui, _| language_menu(ui, app));
+     });
+@@ -167,6 +164,8 @@ pub(super) fn review(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+                 .show(ui);
+         });
+     });
++    // The other document is read by path, which a browser has none of.
++    #[cfg(not(target_arch = "wasm32"))]
+     row.group(RibbonGroup::new("review.compare", tl!("Compare").to_string(), IconId::new("compare").into()), |ui| {
+         Button::command(CommandRef::new("review.compare"))
+             .label(tl!("Compare").to_string())
+@@ -234,22 +233,5 @@ pub(super) fn help(row: &mut RibbonRow<'_>, _app: &mut WordApp) {
+             .icon(crate::icons::spec("help"))
+             .arrangement(Arrangement::Stacked)
+             .show(ui);
+-        Button::command(CommandRef::new("ui.checkForUpdates"))
+-            .label(tl!("Check for\nUpdates…").to_string())
+-            .icon(IconId::new("update"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+-        Button::command(CommandRef::new("ui.discord"))
+-            .label(tl!("Community\nDiscord").to_string())
+-            .icon(IconId::new("discord"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+-    });
+-    row.group(RibbonGroup::new("help.agents", tl!("Agents").to_string(), IconId::new("macros").into()), |ui| {
+-        Button::command(CommandRef::with_params("ui.dialog", json!({"name": "commands"})))
+-            .label(tl!("Commands").to_string())
+-            .icon(IconId::new("macros"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+     });
+ }
+diff --git a/crates/ui-egui/src/ribbon/view.rs b/crates/ui-egui/src/ribbon/view.rs
+index 0b8808e98..eca90cd78 100644
+--- a/crates/ui-egui/src/ribbon/view.rs
++++ b/crates/ui-egui/src/ribbon/view.rs
+@@ -1,7 +1,7 @@
+ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+ use craft::menu::ribbon::{RibbonGroup, RibbonRow}; // PLAN: assumed ribbon-w8 adds the craft-menu dependency and passes the `RibbonRow`
+-use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
++use craft::ui::buttons::{Arrangement, Button, IconButton, ToggleButton};
+ use craft::ui::choice::Checkbox;
+ use craft::ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::layout_components::{Row, Stack};
+@@ -133,54 +133,11 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+         });
+     });
+     row.group(RibbonGroup::new("view.window", tl!("Window").to_string(), IconId::new("wordcraft.more").into()), |ui| {
+-        Button::command(CommandRef::new("view.newWindow"))
+-            .label(tl!("New\nWindow").to_string())
+-            .icon(IconId::new("newWindow"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+-        Button::command(CommandRef::new("view.arrangeAll"))
+-            .label(tl!("Arrange\nAll").to_string())
+-            .icon(IconId::new("arrangeAll"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+         Button::command(CommandRef::new("view.split"))
+             .label(tl!("Split").to_string())
+             .icon(IconId::new("wordcraft.split"))
+             .arrangement(Arrangement::Stacked)
+             .show(ui);
+-        // Across the app's windows (#322; `windows`), read in this pass.
+-        let w = app.session.windows.clone();
+-        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+-            if w.side_by_side.is_none() && w.others.len() > 1 {
+-                SplitButton::<u8>::command(
+-                    CommandRef::new("view.sideBySide"),
+-                    SplitMenu::Body(Box::new(|ui, _| window_list(ui, &w.others, "view.sideBySide"))),
+-                )
+-                .label(tl!("View Side by Side").to_string())
+-                .icon(IconId::new("sideBySide"))
+-                .show(ui);
+-            } else {
+-                ToggleButton::command(CommandRef::new("view.sideBySide"))
+-                    .label(tl!("View Side by Side").to_string())
+-                    .icon(IconId::new("sideBySide"))
+-                    .selected(w.side_by_side.is_some())
+-                    .show(ui);
+-            }
+-            ToggleButton::command(CommandRef::new("view.syncScroll"))
+-                .label(tl!("Synchronous Scrolling").to_string())
+-                .icon(IconId::new("syncScroll"))
+-                .selected(w.sync_scroll)
+-                .show(ui);
+-        });
+-        // PLAN: assumed `switch_windows_menu(ui: &mut Ui, app: &mut WordApp)` draws `MenuItem` rows (shell-w8).
+-        SplitButton::<u8>::command(
+-            CommandRef::new("view.switchWindows"),
+-            SplitMenu::Body(Box::new(|ui, _| crate::documents::switch_windows_menu(ui, app))),
+-        )
+-        .label(tl!("Switch\nWindows").to_string())
+-        .icon(IconId::new("switchWindows"))
+-        .arrangement(Arrangement::Stacked)
+-        .show(ui);
+         ToggleButton::command(CommandRef::new("view.fullScreen"))
+             .label(tl!("Full\nScreen").to_string())
+             .icon(IconId::new("fullScreen"))
+@@ -195,6 +152,8 @@ pub(super) fn view(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             .arrangement(Arrangement::Stacked)
+             .show(ui);
+     });
++    // Templates lie in a folder, which a browser has none of.
++    #[cfg(not(target_arch = "wasm32"))]
+     row.group(RibbonGroup::new("view.templates", tl!("Templates").to_string(), crate::icons::spec("documentTemplate")), |ui| {
+         Button::command(CommandRef::new("tools.templates"))
+             .label(tl!("Templates").to_string())
+@@ -260,13 +219,3 @@ pub(super) fn outlining(row: &mut RibbonRow<'_>, app: &mut WordApp) {
+             .show(ui);
+     });
+ }
+-
+-/// The other WordCraft windows by title; picking one runs `id` with it.
+-fn window_list(ui: &mut Ui, others: &[wordcraft_engine::cmd::view::OtherWindow], id: &str) {
+-    if others.is_empty() {
+-        MenuItem::new(tl!("No other WordCraft windows are open.").to_string()).enabled(false).show(ui);
+-    }
+-    for o in others {
+-        MenuItem::command(CommandRef::with_params(id, json!({"window": o.id}))).label(o.title.clone()).show(ui);
+-    }
+-}

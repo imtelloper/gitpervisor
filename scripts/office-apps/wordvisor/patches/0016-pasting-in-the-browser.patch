@@ -1,0 +1,1200 @@
+Upstream listened to the browser's paste event only for pictures and never put its content on the app's clipboard, so every paste into the
+document found it empty: Ctrl+V, the Paste button, Keep Text Only, the context menu, Paste Special, and Cut then Paste lost the words.
+- apps/wordcraft-web/src/clipboard.rs hears the browser's own events before eframe does. A paste event's text, HTML, RTF and pictures are offered
+  to the frame that takes the paste. A copy or a cut leaves inside its event with its text, HTML and RTF, a picture as PNG too.
+- A button or a menu row has no event: the command waits (`WordApp::waits_for_clipboard`) while the shell asks `navigator.clipboard`, and runs with
+  the answer. When the browser refuses, the app's own last copy is pasted. A copy the system's clipboard has not taken yet is pasted from here.
+- Our own copy is known by its text, a picture by its pixels: the browser gives both back rewritten. It keeps all its formatting.
+- One paste stays one: a frame runs its work once per pass, and the key of a paste event fires its command a frame later.
+- apps/wordcraft-web/src/frame_order.rs: a frame ends where typing and pressing change places, and takes one paste.
+With craft-libs 0010.
+
+---
+diff --git a/apps/wordcraft-web/src/clipboard.rs b/apps/wordcraft-web/src/clipboard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d87d4bc34fc35bc2a47d0435c6196df1f5c45385
+--- /dev/null
++++ b/apps/wordcraft-web/src/clipboard.rs
+@@ -0,0 +1,277 @@
++//! The browser's clipboard. Ctrl+C, X and V come as the browser's own `copy`, `cut` and `paste` events, which carry every
++//! format there and then; a button or a menu row has no such event, so the clipboard is asked for (`navigator.clipboard`)
++//! and the paste runs when it answers.
++//!
++//! eframe hears the same events and passes on nothing but text. The listeners here run before its own: what a paste holds
++//! is offered to the frame that has its `Event::Paste`, and a copy leaves with its formatting inside the event.
++
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::rc::Rc;
++
++use craft::platform::clipboard::{ClipboardError, Flavor, HTML, LateOffers, RGBA8, RTF, TEXT};
++use craft::ui::runtime::commands::ClipboardHandle;
++use wasm_bindgen::JsCast as _;
++use wasm_bindgen::prelude::{Closure, JsValue, wasm_bindgen};
++use wordcraft_ui_egui::WordApp;
++use wordcraft_ui_egui::system_clipboard::ClipboardAnswer;
++
++#[wasm_bindgen(inline_js = r##"
++const TYPES = ["text/plain", "text/html", "text/rtf"];
++const bytes = new TextEncoder();
++// The clipboard of the copy or cut event being handled: writing there needs no leave and is done when the event ends.
++let copying = null;
++// What this page copied and the system's clipboard has not taken: a paste takes it from here. Another program may have
++// copied something else once this window has lost the keyboard.
++let unsent = null;
++
++export function listen(pasted) {
++  const early = (type, heard) => window.addEventListener(type, heard, { capture: true });
++  early("copy", (e) => { copying = e.clipboardData; });
++  early("cut", (e) => { copying = e.clipboardData; });
++  window.addEventListener("blur", (e) => { if (e.target === window) unsent = null; });
++  early("paste", (e) => {
++    const data = e.clipboardData;
++    if (!data) return;
++    const texts = TYPES.map((type) => [type, data.getData(type)]).filter(([, text]) => text);
++    const words = texts.some(([type, text]) => type === "text/plain" && text.trim());
++    const pictures = [...data.files].filter((file) => file.type.startsWith("image/"));
++    if (!unsent && words) return pasted("beside", texts.flatMap(([type, text]) => [type, bytes.encode(text)]));
++    // eframe makes nothing of the rest: a picture, or markup alone.
++    if (!unsent && !pictures.length && texts.some(([type]) => type === "text/plain")) {
++      return pasted("beside", texts.flatMap(([type, text]) => [type, bytes.encode(text)]));
++    }
++    e.preventDefault();
++    e.stopImmediatePropagation();
++    if (unsent) return pasted("whole", unsent);
++    pasted("loading", []);
++    const held = texts.filter(([type]) => type !== "text/plain").flatMap(([type, text]) => [type, bytes.encode(text)]);
++    Promise.all(pictures.map((file) => file.arrayBuffer().then((buffer) => [file.type, new Uint8Array(buffer)])))
++      .catch((error) => { console.error("the pasted picture can't be read", error); return []; })
++      .then((read) => pasted("whole", held.concat(...read)));
++  });
++}
++
++// Called once eframe listens too: on the same target, so it runs after eframe has handled the event.
++export function listen_last() {
++  for (const type of ["copy", "cut"]) document.addEventListener(type, () => { copying = null; });
++}
++
++export function write(texts, picture) {
++  if (copying) for (const [type, text] of texts) copying.setData(type, text);
++  unsent = null;
++  if (copying && !picture) return;
++  const mine = texts.flatMap(([type, text]) => [type, bytes.encode(text)]);
++  if (picture) mine.push("image/png", picture);
++  unsent = mine;
++  const taken = () => { if (unsent === mine) unsent = null; };
++  const item = {};
++  for (const [type, text] of texts) if (type !== "text/rtf") item[type] = new Blob([text], { type });
++  if (picture) item["image/png"] = new Blob([picture], { type: "image/png" });
++  const plain = texts.find(([type]) => type === "text/plain");
++  (async () => navigator.clipboard.write([new ClipboardItem(item)]))()
++    // A webview that takes no markup still takes the text.
++    .catch((error) => { if (!plain) throw error; return navigator.clipboard.writeText(plain[1]); })
++    .then(taken, (error) => console.error("the copy did not reach the system's clipboard", error));
++}
++
++export async function read() {
++  if (unsent) return unsent;
++  const held = [];
++  try {
++    for (const item of await navigator.clipboard.read({ unsanitized: ["text/html"] }))
++      for (const type of item.types)
++        if (TYPES.includes(type) || type.startsWith("image/")) held.push(type, new Uint8Array(await (await item.getType(type)).arrayBuffer()));
++  } catch (error) {
++    // No such call in this webview, or nothing it can name. Refused reads are refused here as well.
++    const text = await navigator.clipboard.readText();
++    held.splice(0, held.length, ...(text ? ["text/plain", bytes.encode(text)] : []));
++  }
++  return held;
++}
++"##)]
++extern "C" {
++    fn listen(pasted: &Closure<dyn FnMut(String, js_sys::Array)>);
++    fn listen_last();
++    fn write(texts: js_sys::Array, picture: Option<js_sys::Uint8Array>);
++    #[wasm_bindgen(catch)]
++    async fn read() -> Result<JsValue, JsValue>;
++}
++
++/// Largest picture pasted from the browser's clipboard (as `insert.picture` allows).
++const MAX_PASTED_BYTES: u32 = 200 << 20;
++/// Most pictures one paste inserts.
++const MAX_PASTED_PICTURES: usize = 20;
++
++/// What came from the browser and waits for the next frame.
++#[derive(Default)]
++struct Arrivals {
++    /// The formats of each paste event whose text eframe passes on as `Event::Paste`.
++    beside: VecDeque<Vec<Flavor>>,
++    /// What the last frame's paste event held. A command its key fired (Ctrl+Shift+V) runs as the next frame begins.
++    last: Option<Vec<Flavor>>,
++    /// Whole contents: a paste event eframe has nothing for, or the answer to a request.
++    whole: VecDeque<Whole>,
++    /// Paste events whose pictures are being read.
++    loading: usize,
++    /// The clipboard was asked for and has not answered.
++    asked: bool,
++    /// The browser refused to hand it over.
++    refused: bool,
++}
++
++/// One whole content of the clipboard.
++struct Whole {
++    held: Vec<Flavor>,
++    /// Came with a paste event since the last frame. The command of the event's key runs one frame after the key: content
++    /// that did not wait for it would be pasted twice.
++    fresh: bool,
++}
++
++/// The clipboard's side of the shell.
++#[derive(Clone)]
++pub struct Clipboard {
++    arrivals: Rc<RefCell<Arrivals>>,
++    late: LateOffers,
++}
++
++/// The flavours in the script's flat list of types and bytes.
++fn flavors(parts: &js_sys::Array) -> Vec<Flavor> {
++    let mut held = Vec::new();
++    let mut pictures = 0;
++    for at in (0..parts.length()).step_by(2) {
++        let (Some(mime), Ok(data)) = (parts.get(at).as_string(), parts.get(at + 1).dyn_into::<js_sys::Uint8Array>()) else { continue };
++        let picture = mime.starts_with("image/");
++        pictures += usize::from(picture);
++        if picture && (pictures > MAX_PASTED_PICTURES || data.length() > MAX_PASTED_BYTES) {
++            log::warn!("a pasted picture is left out: larger than 200 MB, or more than {MAX_PASTED_PICTURES} at once");
++            continue;
++        }
++        let bytes = data.to_vec();
++        // Windows keeps text with its own line ends; the app compares it with what it copied.
++        held.push(match mime.as_str() {
++            TEXT => Flavor::text(&String::from_utf8_lossy(&bytes).replace("\r\n", "\n").replace('\0', "")),
++            _ => Flavor::new(mime, bytes),
++        });
++    }
++    held
++}
++
++/// The text in `flavors`.
++fn text_of(flavors: &[Flavor]) -> Option<String> {
++    flavors.iter().find(|f| f.mime == TEXT).map(|f| String::from_utf8_lossy(&f.data).into_owned()).filter(|t| !t.is_empty())
++}
++
++impl Clipboard {
++    /// Listens to the page's paste events; `wake` asks for a frame.
++    pub fn listen(late: LateOffers, wake: impl Fn() + 'static) -> Self {
++        let arrivals: Rc<RefCell<Arrivals>> = Rc::default();
++        let into = arrivals.clone();
++        let pasted = Closure::<dyn FnMut(String, js_sys::Array)>::new(move |kind: String, parts: js_sys::Array| {
++            let mut arrivals = into.borrow_mut();
++            match kind.as_str() {
++                "beside" => arrivals.beside.push_back(flavors(&parts)),
++                "loading" => arrivals.loading += 1,
++                _ => {
++                    arrivals.loading = arrivals.loading.saturating_sub(1);
++                    arrivals.whole.push_back(Whole { held: flavors(&parts), fresh: true });
++                }
++            }
++            wake();
++        });
++        listen(&pasted);
++        // The listener lives as long as the page.
++        pasted.forget();
++        Clipboard { arrivals, late }
++    }
++
++    /// Call once eframe listens to the page.
++    pub fn listen_last() {
++        listen_last();
++    }
++
++    /// Before a frame: puts what arrived where the frame's paste finds it. The answer is for the app's paste that waited.
++    pub fn before_frame(&self, ctx: &egui::Context, raw: &mut egui::RawInput, app: &mut WordApp) -> Option<ClipboardAnswer> {
++        let mut arrivals = self.arrivals.borrow_mut();
++        let clipboard = ClipboardHandle::of(ctx);
++        let last = arrivals.last.take();
++        if raw.events.iter().any(|e| matches!(e, egui::Event::Paste(_))) {
++            if let Some(held) = arrivals.beside.pop_front() {
++                arrivals.last = Some(held.clone());
++                clipboard.offer_paste(held);
++            }
++            return None;
++        }
++        if let Some(held) = last {
++            clipboard.offer_paste(held);
++        }
++        if std::mem::take(&mut arrivals.refused) {
++            return Some(ClipboardAnswer::Refused);
++        }
++        let ready = arrivals.whole.pop_front_if(|whole| !std::mem::take(&mut whole.fresh));
++        if !arrivals.whole.is_empty() {
++            ctx.request_repaint();
++        }
++        let held = ready?.held;
++        if app.waits_for_clipboard() {
++            clipboard.offer_paste(held);
++            return Some(ClipboardAnswer::Read);
++        }
++        match text_of(&held) {
++            // As if the browser's event had brought it: whatever has the keyboard takes it.
++            Some(text) => {
++                clipboard.offer_paste(held);
++                raw.events.push(egui::Event::Paste(text));
++            }
++            // egui has no event for the rest. An empty offer still tells the page that nothing can be pasted.
++            None => self.late.offer(held),
++        }
++        None
++    }
++
++    /// After a frame: asks the browser for the clipboard when a paste of this frame needs it.
++    pub fn after_frame(&self, ctx: &egui::Context, app: &WordApp) {
++        let requested = ctx.viewport(|v| v.commands.contains(&egui::ViewportCommand::RequestPaste));
++        let mut arrivals = self.arrivals.borrow_mut();
++        // The content of a paste event is on its way: it is the answer.
++        if !(requested || app.waits_for_clipboard()) || arrivals.asked || arrivals.loading > 0 || !arrivals.whole.is_empty() {
++            return;
++        }
++        arrivals.asked = true;
++        let (into, ctx) = (self.arrivals.clone(), ctx.clone());
++        wasm_bindgen_futures::spawn_local(async move {
++            let answer = read().await;
++            let mut arrivals = into.borrow_mut();
++            arrivals.asked = false;
++            match answer.map(|parts| parts.unchecked_into::<js_sys::Array>()) {
++                Ok(parts) => arrivals.whole.push_back(Whole { held: flavors(&parts), fresh: false }),
++                Err(e) => {
++                    log::warn!("the clipboard can't be read: {e:?}");
++                    arrivals.refused = true;
++                }
++            }
++            ctx.request_repaint();
++        });
++    }
++}
++
++/// Puts a copy on the browser's clipboard: text, HTML and RTF, and a lone picture as PNG. Answers which of `copied` tells it
++/// apart later.
++pub fn copy_out(copied: &[Flavor]) -> Result<usize, ClipboardError> {
++    let texts = js_sys::Array::new();
++    for mime in [TEXT, HTML, RTF] {
++        if let Some(flavor) = copied.iter().find(|f| f.mime == mime) {
++            texts.push(&js_sys::Array::of2(&JsValue::from_str(mime), &JsValue::from_str(&String::from_utf8_lossy(&flavor.data))));
++        }
++    }
++    let pixels = copied.iter().find(|f| f.mime == RGBA8).and_then(Flavor::rgba8_image);
++    let picture = pixels.and_then(|image| {
++        wordcraft_ui_egui::paste_picture::png_from_rgba(image.width as usize, image.height as usize, image.rgba)
++            .inspect_err(|e| log::error!("the copied picture stays inside the app: {e}"))
++            .ok()
++    });
++    let kept = copied.iter().position(|f| f.mime == TEXT).or_else(|| copied.iter().position(|f| f.mime == RGBA8 || f.mime == HTML));
++    let Some(kept) = kept else { return Err(ClipboardError::NoFormat) };
++    write(texts, picture.map(|png| js_sys::Uint8Array::from(png.as_slice())));
++    Ok(kept)
++}
+diff --git a/apps/wordcraft-web/src/frame_order.rs b/apps/wordcraft-web/src/frame_order.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..908f9d682ad019ca6265b6be0fa4147a87f76b65
+--- /dev/null
++++ b/apps/wordcraft-web/src/frame_order.rs
+@@ -0,0 +1,71 @@
++//! What of the browser's input goes into one frame.
++//!
++//! The app takes a frame's keys and its presses each as a whole, not in the order they came: in one frame, the syllable a
++//! press put an end to would land where the press put the caret. So a frame ends where typing and pressing change places.
++//! It also takes one paste: a held Ctrl+V that came twice while a frame was slow pastes twice.
++
++use egui::Event;
++
++fn types(event: &Event) -> bool {
++    matches!(event, Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Cut | Event::Copy | Event::Key { pressed: true, .. })
++}
++
++fn presses(event: &Event) -> bool {
++    matches!(event, Event::PointerButton { pressed: true, .. })
++}
++
++/// Takes from `events` what has to wait for the next frame.
++pub fn later_part(events: &mut Vec<Event>) -> Vec<Event> {
++    let (mut typed, mut pressed, mut pasted) = (false, false, false);
++    let cut = events.iter().position(|event| {
++        typed |= types(event);
++        pressed |= presses(event);
++        let again = matches!(event, Event::Paste(_)) && std::mem::replace(&mut pasted, true);
++        typed && pressed || again
++    });
++    cut.map(|at| events.split_off(at)).unwrap_or_default()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use egui::{ImeEvent, Modifiers, PointerButton, pos2};
++
++    fn button(pressed: bool) -> Event {
++        Event::PointerButton { pos: pos2(1.0, 1.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
++    }
++
++    #[test]
++    fn a_press_waits_for_the_syllable_it_ended() {
++        let commit = Event::Ime(ImeEvent::Commit("눈".into()));
++        let mut events = vec![Event::PointerMoved(pos2(1.0, 1.0)), commit.clone(), button(true), button(false)];
++        let later = later_part(&mut events);
++        assert_eq!(events, [Event::PointerMoved(pos2(1.0, 1.0)), commit]);
++        assert_eq!(later, [button(true), button(false)]);
++    }
++
++    #[test]
++    fn text_typed_after_a_click_waits_for_the_click() {
++        let mut events = vec![button(true), button(false), Event::Text("a".into()), button(true)];
++        let mut later = later_part(&mut events);
++        assert_eq!(events, [button(true), button(false)]);
++        let rest = later_part(&mut later);
++        assert_eq!((later, rest), (vec![Event::Text("a".into())], vec![button(true)]));
++    }
++
++    #[test]
++    fn a_frame_takes_one_paste() {
++        let paste = || Event::Paste("a".into());
++        let mut events = vec![paste(), Event::Text("b".into()), paste()];
++        assert_eq!(later_part(&mut events), [paste()]);
++        assert_eq!(events, [paste(), Event::Text("b".into())]);
++    }
++
++    #[test]
++    fn one_kind_of_input_stays_in_its_frame() {
++        let typed = vec![Event::Text("a".into()), button(false), Event::Text("b".into())];
++        let mut events = typed.clone();
++        assert!(later_part(&mut events).is_empty());
++        assert_eq!(events, typed);
++    }
++}
+diff --git a/apps/wordcraft-web/src/main.rs b/apps/wordcraft-web/src/main.rs
+index ef37d101b3f26d50bc6710d23aa4a213b3d2d66c..cb9ce1a9d16da05ba2339dfb5c488ff428b0ace7 100644
+--- a/apps/wordcraft-web/src/main.rs
++++ b/apps/wordcraft-web/src/main.rs
+@@ -22,6 +22,10 @@ mod prefs;
+ #[cfg(target_arch = "wasm32")]
+ mod api;
+ #[cfg(target_arch = "wasm32")]
++mod clipboard;
++#[cfg(any(target_arch = "wasm32", test))]
++mod frame_order;
++#[cfg(target_arch = "wasm32")]
+ mod host;
+ #[cfg(target_arch = "wasm32")]
+ mod page;
+diff --git a/apps/wordcraft-web/src/web.rs b/apps/wordcraft-web/src/web.rs
+index cfc50d93532812a0307f5076d04fa7bb1fd785e1..02d395bb6c18ba4cdc48401852741f34cf0a8da8 100644
+--- a/apps/wordcraft-web/src/web.rs
++++ b/apps/wordcraft-web/src/web.rs
+@@ -9,7 +9,7 @@ use craft::automation::control::ControlChannel;
+ use craft::host::{Files, Host, Wake};
+ use craft::platform::appearance::SystemReader;
+ use craft::platform::browser_files::BrowserFiles;
+-use craft::platform::clipboard::{Clipboard, ClipboardError, EventClipboard, Flavor, LateOffers, TEXT};
++use craft::platform::clipboard::{Clipboard, EventClipboard};
+ use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
+ use craft::print::spool::Spool;
+ use craft::settings::SharedSettings;
+@@ -20,6 +20,7 @@ use wasm_bindgen::JsCast as _;
+ use wordcraft_fonts::FontDb;
+ use wordcraft_engine::Session;
+ use wordcraft_ui_egui::prefs::Prefs;
++use wordcraft_ui_egui::system_clipboard::ClipboardAnswer;
+ use wordcraft_ui_egui::{Services, WordApp};
+ 
+ use crate::page;
+@@ -76,17 +77,11 @@ pub fn start() {
+                     // Fonts the user added on an earlier visit (#582); the app notices them arrive.
+                     font_store::load_all(ctx.clone());
+ 
+-                    // The clipboard: the browser's paste event feeds it; a late paste (a picture read
+-                    // asynchronously) arrives through `late_offers`. The pass clock counts frames, so a late
+-                    // offer is readable in every pass of its frame.
++                    // The clipboard holds what the browser handed over for the running frame. The pass clock counts
++                    // frames, so an offer is readable in every pass of its frame.
+                     let frame_ctx = ctx.clone();
+-                    let copy_ctx = ctx.clone();
+-                    let event_clipboard = EventClipboard::new(move || frame_ctx.cumulative_frame_nr(), move |flavors| copy_out(&copy_ctx, flavors))
+-                        .with_wake(waker(&ctx));
+-                    let late_offers = event_clipboard.late_offers();
+-                    if let Err(e) = listen_for_pasted_pictures(late_offers) {
+-                        log::error!("pasting pictures is unavailable: {e}");
+-                    }
++                    let event_clipboard = EventClipboard::new(move || frame_ctx.cumulative_frame_nr(), crate::clipboard::copy_out).with_wake(waker(&ctx));
++                    let pastes = crate::clipboard::Clipboard::listen(event_clipboard.late_offers(), waker(&ctx));
+ 
+                     // The browser's locale picks the new document's paper, the units and the
+                     // decimal separator (#838).
+@@ -168,10 +163,21 @@ pub fn start() {
+                         crate::host::Bridge::set_author(&mut app, &name);
+                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
+                     }
+-                    Ok(Box::new(WebShell { app, sender, settings, author, bridge: app_bridge, save_next: None }))
++                    Ok(Box::new(WebShell {
++                        app,
++                        sender,
++                        settings,
++                        author,
++                        bridge: app_bridge,
++                        save_next: None,
++                        pastes,
++                        pasted: None,
++                        later: Vec::new(),
++                    }))
+                 }),
+             )
+             .await;
++        crate::clipboard::Clipboard::listen_last();
+         // Ready only once the runner is up: starting can still fail after the app is made.
+         if let Some(bridge) = &bridge {
+             match &result {
+@@ -202,13 +208,6 @@ fn waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + Clone + 'static {
+     move || ctx.request_repaint()
+ }
+ 
+-/// The clipboard's copy path: eframe's own text copy is the browser's only write.
+-fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+-    let (index, text) = flavors.iter().enumerate().find(|(_, f)| f.mime == TEXT).ok_or(ClipboardError::NoFormat)?;
+-    ctx.copy_text(String::from_utf8_lossy(&text.data).into_owned());
+-    Ok(index)
+-}
+-
+ /// Wraps the app to read dropped files asynchronously (browsers can't read them synchronously)
+ /// and feed them through the intake.
+ struct WebShell {
+@@ -221,6 +220,11 @@ struct WebShell {
+     bridge: Option<crate::host::Bridge>,
+     /// Ctrl+S that came in the middle of a composition, run in the next frame (`true`: Save As).
+     save_next: Option<bool>,
++    pastes: crate::clipboard::Clipboard,
++    /// The clipboard's answer to a paste that waited for it, for the coming pass.
++    pasted: Option<ClipboardAnswer>,
++    /// Input that waits for the next frame ([`crate::frame_order`]).
++    later: Vec<egui::Event>,
+ }
+ 
+ impl eframe::App for WebShell {
+@@ -238,6 +242,9 @@ impl eframe::App for WebShell {
+         if let Some(save_as) = std::mem::take(&mut self.save_next) {
+             let _ = self.app.run(if save_as { "file.saveAs" } else { "file.save" }, serde_json::json!({}));
+         }
++        if let Some(answer) = self.pasted.take() {
++            self.app.clipboard_answered(answer);
++        }
+         self.app.logic(ctx);
+         page::read_wanted_fonts(ctx);
+         if let Some(author) = &self.author {
+@@ -263,6 +270,14 @@ impl eframe::App for WebShell {
+                 }
+             });
+         }
++        if !self.later.is_empty() {
++            raw.events.splice(0..0, std::mem::take(&mut self.later));
++        }
++        self.later = crate::frame_order::later_part(&mut raw.events);
++        if !self.later.is_empty() {
++            ctx.request_repaint();
++        }
++        self.pasted = self.pastes.before_frame(ctx, raw, &mut self.app);
+         embed::before_input(ctx, |out| self.app.frame_input(out));
+     }
+ 
+@@ -270,6 +285,7 @@ impl eframe::App for WebShell {
+     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+         // No `embed::before_ui`: it fits and routes a native window, and the page's canvas is neither.
+         self.app.ui(ui);
++        self.pastes.after_frame(ui.ctx(), &self.app);
+         if let Some(save_as) = self.bridge.as_ref().and_then(crate::host::Bridge::take_save_key) {
+             self.save_next = Some(save_as);
+             ui.ctx().request_repaint();
+@@ -277,53 +293,6 @@ impl eframe::App for WebShell {
+     }
+ }
+ 
+-/// Largest picture pasted from the browser's clipboard (as `insert.picture` allows).
+-const MAX_PASTED_BYTES: f64 = (200u32 << 20) as f64;
+-/// Most pictures one paste inserts.
+-const MAX_PASTED_PICTURES: u32 = 20;
+-
+-/// Pasting a picture (#45): eframe's paste handler only reads text, so a clipboard holding just
+-/// pictures (a screenshot, a browser's Copy Image) is read here and offered to the clipboard as a
+-/// late paste; the app inserts it only when the page is the edit target (#1349). A clipboard with
+-/// text is left to eframe.
+-fn listen_for_pasted_pictures(late: LateOffers) -> Result<(), String> {
+-    let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
+-    let late = Rc::new(late);
+-    let on_paste = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::ClipboardEvent)>::new(move |e: web_sys::ClipboardEvent| {
+-        // The target is always eframe's hidden text input while the page has focus; the app decides (#1349).
+-        let Some(data) = e.clipboard_data() else { return };
+-        if !data.get_data("text").unwrap_or_default().is_empty() {
+-            return;
+-        }
+-        let Some(files) = data.files() else { return };
+-        for i in 0..files.length().min(MAX_PASTED_PICTURES) {
+-            let Some(file) = files.get(i) else { continue };
+-            if !file.type_().starts_with("image/") {
+-                continue;
+-            }
+-            if file.size() > MAX_PASTED_BYTES {
+-                log::warn!("pasted picture is larger than 200 MB; not inserted");
+-                continue;
+-            }
+-            let late = late.clone();
+-            let mime = file.type_();
+-            wasm_bindgen_futures::spawn_local(async move {
+-                match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
+-                    Ok(buf) => {
+-                        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+-                        late.offer(vec![Flavor::new(mime, bytes)]);
+-                    }
+-                    Err(e) => log::error!("couldn't read the pasted picture: {e:?}"),
+-                }
+-            });
+-        }
+-    });
+-    document.add_event_listener_with_callback("paste", on_paste.as_ref().unchecked_ref()).map_err(|e| format!("{e:?}"))?;
+-    // The listener lives as long as the page.
+-    on_paste.forget();
+-    Ok(())
+-}
+-
+ /// `dirty` is the flag the `beforeunload` guard reads ([`guard_unload`]).
+ fn services(host: &Host, dirty: Rc<Cell<bool>>, intake: FileIntake) -> Services {
+     Services {
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 7a6716ae4c2235a44986b52f51e0e2fcd1199875..c606bbc27cb944d544bb4b3e8d4a1cad3187c3b0 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -112,6 +112,10 @@ impl WordApp {
+             search_cache: None,
+             fonts_frames: 0,
+             clipboard_published: false,
++            copied_picture: None,
++            arrived_paste: None,
++            waiting_paste: None,
++            clipboard_answer: None,
+             printing: Default::default(),
+             print_feedback_seen: None,
+             print_gen: 0,
+diff --git a/crates/ui-egui/src/app/command_board.rs b/crates/ui-egui/src/app/command_board.rs
+index 49026db0c22b2696af5b144a680ac385fa37f5c9..940851019c20496f57a7a29e0c7b5fa8f774eafa 100644
+--- a/crates/ui-egui/src/app/command_board.rs
++++ b/crates/ui-egui/src/app/command_board.rs
+@@ -450,8 +450,8 @@ impl WordApp {
+     /// Paste Formatting from its key. Mod+Shift+V pastes the formatting Mod+Shift+C (or the Format
+     /// Painter) picked up; with none picked up it pastes the clipboard as text only, as Word for
+     /// Windows does (#1537, #4943). Another key bound to Paste Formatting only pastes formatting.
+-    /// On platforms where a browser paste event follows Mod+Shift+V, pasting formatting arms
+-    /// `ignore_next_paste` so that paired paste event is dropped.
++    /// On platforms where a browser paste event follows Mod+Shift+V, the key arms `ignore_next_paste` so that paired
++    /// paste event is dropped: the key already pasted the formatting or the text.
+     fn paste_format_command(&mut self, ctx: &egui::Context, fired_mods: craft::keymap::Mods, params: Value) -> (&'static str, Value) {
+         let formatting = self.session.painter.is_some() || self.session.copied_format.is_some();
+         // `fired.mods` carries the chord's modifiers across every OS window, even after a quick
+@@ -468,7 +468,7 @@ impl WordApp {
+             && craft::ui::runtime::commands::bindings(ctx, &CommandRef::new("edit.pasteFormat"))
+                 .iter()
+                 .any(|binding| Some(binding.trigger.chord.effective(platform)) == default);
+-        if formatting && chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
++        if chord && self.canvas.paste_event_follows_chord && !std::mem::take(&mut self.canvas.paste_event_consumed_same_frame) {
+             self.canvas.ignore_next_paste = true;
+             self.canvas.paste_wait_since = Some(ctx.input(|i| i.time));
+         }
+diff --git a/crates/ui-egui/src/app/pictures.rs b/crates/ui-egui/src/app/pictures.rs
+index 3d42616cf14e1994dea4df2ecb2600940db1a730..4e2846a3839ad42e519bc688e81d48be7a812e59 100644
+--- a/crates/ui-egui/src/app/pictures.rs
++++ b/crates/ui-egui/src/app/pictures.rs
+@@ -71,16 +71,24 @@ impl WordApp {
+ 
+     /// A paste the host delivered as an event (the browser's): run Paste once when the page is the
+     /// edit target, otherwise leave it so the focused field's own paste applies (a text field
+-    /// ignores a picture). `arrived` holds in every pass of the frame, so this runs once per
+-    /// frame, from `frame_input`.
++    /// ignores a picture). `arrived` holds in every pass of the frame.
+     pub(crate) fn paste_arrived(&mut self, ctx: &egui::Context) {
+         if !ClipboardHandle::of(ctx).arrived() {
+             return;
+         }
++        // The frame's work runs again in each pass the layout asks for; a paste is one.
++        let frame = ctx.cumulative_frame_nr();
++        if self.arrived_paste.replace(frame) == Some(frame) {
++            return;
++        }
+         if std::mem::take(&mut self.canvas.ignore_next_paste) {
+             self.canvas.paste_wait_since = None;
+             return;
+         }
++        // The key of this paste event ran its command before the content was there.
++        if self.waits_for_clipboard() {
++            return self.clipboard_answered(crate::system_clipboard::ClipboardAnswer::Read);
++        }
+         // PLAN(canvas-w9): cv.A10 `CanvasState::focused(&self, &egui::Context) -> bool`
+         if paste_target(self.canvas.focused(ctx), self.ui.backstage, self.modal_open()) {
+             let _ = self.run("edit.paste", json!({}));
+diff --git a/crates/ui-egui/src/keys/canvas.rs b/crates/ui-egui/src/keys/canvas.rs
+index f87e7fef797b9574ad5106647ff29586427562a1..c1cef1151f743aa6cc814c2d233da4d12867ee10 100644
+--- a/crates/ui-egui/src/keys/canvas.rs
++++ b/crates/ui-egui/src/keys/canvas.rs
+@@ -148,7 +148,7 @@ fn mod_shift_v_pressed_this_frame(ctx: &egui::Context) -> bool {
+     })
+ }
+ 
+-/// The browser's paste event that follows a Mod+Shift+V that pasted formatting is the same
++/// The browser's paste event that follows a Mod+Shift+V that pasted formatting, or the text alone, is the same
+ /// keystroke: ignored before an equation or document paste can take it (#5616).
+ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> bool {
+     if !matches!(e, EditorInput::Edit(EditCommand::Paste)) {
+@@ -160,7 +160,6 @@ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> boo
+     }
+     if app.canvas.paste_event_follows_chord
+         && !app.canvas.paste_event_consumed_same_frame
+-        && (app.session.painter.is_some() || app.session.copied_format.is_some())
+         && mod_shift_v_pressed_this_frame(ctx)
+     {
+         app.canvas.paste_event_consumed_same_frame = true;
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index f6faa52047debee0f08ec93e9c0a4b803973c69f..02433971d6bf6657984c556aefd627ad43f821b0 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -429,6 +429,14 @@ pub struct WordApp {
+     pub(crate) fonts_frames: u8,
+     /// Only a successfully published copy may reuse this window's private fragment.
+     pub clipboard_published: bool,
++    /// The lone picture this window copied last.
++    pub(crate) copied_picture: Option<paste_picture::PictureMark>,
++    /// The frame whose arrived paste ran ([`WordApp::paste_arrived`]).
++    pub(crate) arrived_paste: Option<u64>,
++    /// The paste that waits for the browser's clipboard.
++    pub(crate) waiting_paste: Option<system_clipboard::WaitingPaste>,
++    /// How that request ended, while the paste that waited runs.
++    pub(crate) clipboard_answer: Option<system_clipboard::ClipboardAnswer>,
+     pub printing: printing::State,
+     print_feedback_seen: Option<printing::Feedback>,
+     /// Which job message is current: bumped when a job starts and whenever the message changes,
+diff --git a/crates/ui-egui/src/paste_picture.rs b/crates/ui-egui/src/paste_picture.rs
+index 638e4247f3aa9c6f51d96fcb107280e83164dae6..294eeef07ddf8318e2149f6686f3ba897e0ed37e 100644
+--- a/crates/ui-egui/src/paste_picture.rs
++++ b/crates/ui-egui/src/paste_picture.rs
+@@ -78,9 +78,53 @@ fn paste_files(app: &mut WordApp, files: Vec<PathBuf>) -> Option<Result<Value, S
+     Some(r)
+ }
+ 
++/// What tells a picture this app copied from another program's: its size and some of its pixels. A browser encodes the
++/// picture again, and rounds the colours of see-through pixels while at it.
++#[derive(Clone, PartialEq, Debug)]
++pub(crate) struct PictureMark {
++    size: [usize; 2],
++    pixels: Vec<egui::Color32>,
++}
++
++impl PictureMark {
++    pub(crate) fn of(image: &egui::ColorImage) -> Self {
++        let step = (image.pixels.len() / 4096).max(1) | 1;
++        PictureMark { size: image.size, pixels: image.pixels.iter().step_by(step).copied().collect() }
++    }
++
++    fn is_same_picture(&self, other: &Self) -> bool {
++        let near = |a: &egui::Color32, b: &egui::Color32| a.to_array().iter().zip(b.to_array()).all(|(a, b)| a.abs_diff(b) <= 2);
++        self.size == other.size && self.pixels.iter().zip(&other.pixels).all(|(a, b)| near(a, b))
++    }
++}
++
++/// Whether the picture the browser offers is the one this app copied last, so that pasting it keeps its size, its crop and
++/// its place in the text.
++pub(crate) fn is_our_copy(app: &WordApp, clip: &ClipboardHandle) -> bool {
++    let Some(copied) = &app.copied_picture else { return false };
++    let offered = clip.offered_pictures();
++    let [picture] = offered.as_slice() else { return false };
++    let size = wordcraft_geom::picture::dimensions(&picture.data).map(|(w, h)| [w as usize, h as usize]);
++    size == Some(copied.size) && system_clipboard::decode_image(&picture.data).is_ok_and(|image| PictureMark::of(&image).is_same_picture(copied))
++}
++
+ /// Paste copied picture files, or the bitmap if allowed and there are no copied files.
+ pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Value, String>> {
+     let clip = system_clipboard::handle(app)?;
++    // The pictures of a browser's paste event: one bitmap, or the picture files copied in a file manager.
++    let offered = if allow_bitmap { clip.offered_pictures() } else { Vec::new() };
++    if !offered.is_empty() {
++        let mut r = Err(String::new());
++        for picture in offered.into_iter().take(MAX_FILES) {
++            r = app.execute("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&picture.data)}));
++            if let Err(e) = &r {
++                app.status(e.clone());
++                break;
++            }
++        }
++        app.select_inserted_picture(&r);
++        return Some(r);
++    }
+     let r = match clip.read_files().ok().flatten().filter(|f| !f.is_empty()) {
+         Some(files) => paste_files(app, files)?,
+         None if !allow_bitmap => return None,
+@@ -101,6 +145,9 @@ pub(crate) fn paste(app: &mut WordApp, allow_bitmap: bool) -> Option<Result<Valu
+ 
+ /// Encode the bounded native bitmap through the same path for ordinary and mixed clipboard pastes.
+ pub(crate) fn bitmap_png(clip: &ClipboardHandle) -> Result<Option<Vec<u8>>, String> {
++    if let Some(picture) = clip.offered_pictures().into_iter().next() {
++        return Ok(Some(picture.data));
++    }
+     let image = clip.read_image().map_err(|e| match e {
+         ClipboardError::TooLarge { .. } => "the clipboard picture is too large to paste".to_string(),
+         e => crate::i18n::fmt(tl!("The picture on the clipboard couldn't be read: {error}"), &[("error", &e.to_string())]),
+@@ -118,6 +165,9 @@ pub(crate) fn insert_bitmap(app: &mut WordApp, png: &[u8]) -> Result<Value, Stri
+ /// Paste Special to offer. `None` when there is none, or it is too large or unreadable.
+ pub(crate) fn clipboard_png(app: &WordApp) -> Option<Vec<u8>> {
+     let clip = system_clipboard::handle(app)?;
++    if let Some(picture) = clip.offered_pictures().into_iter().next() {
++        return Some(picture.data);
++    }
+     if let Some(image) = clip.read_image().ok().flatten() {
+         return png_from_rgba(image.width as usize, image.height as usize, image.rgba).ok();
+     }
+diff --git a/crates/ui-egui/src/system_clipboard.rs b/crates/ui-egui/src/system_clipboard.rs
+index 578e12c403d77f1d69bf97e4327fe960f73d50d0..0fba7f248ccb235080dc2ffc2a3b655d84c52204 100644
+--- a/crates/ui-egui/src/system_clipboard.rs
++++ b/crates/ui-egui/src/system_clipboard.rs
+@@ -12,7 +12,7 @@ use std::sync::Arc;
+ use craft::platform::clipboard::{HTML, RTF, Written};
+ // PLAN(app-hub): craft facade path of the framework's clipboard handle, and the craft-platform dependency
+ use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+-use serde_json::Value;
++use serde_json::{Value, json};
+ use wordcraft_engine::cmd::paste::{MAX_PASTE_BYTES, MAX_PICTURE_BYTES};
+ 
+ use crate::{WordApp, paste_picture};
+@@ -94,6 +94,55 @@ fn single_image_offer(html: &str, text: Option<&str>) -> bool {
+         || text.split_once('\n').is_some_and(|(address, description)| address.trim() == src && description.trim() == alt)
+ }
+ 
++/// A paste command whose clipboard the browser hands over later: outside its paste event (a ribbon button, a menu row) it
++/// reads only on request.
++pub(crate) struct WaitingPaste {
++    id: String,
++    params: Value,
++    /// The document it was asked in; the answer goes nowhere else.
++    document: u64,
++}
++
++/// What a request for the browser's clipboard brought.
++pub enum ClipboardAnswer {
++    /// The clipboard was read; what it held, if anything, is offered for this frame.
++    Read,
++    /// The browser refused.
++    Refused,
++}
++
++impl WordApp {
++    /// Whether a paste waits for the clipboard. The browser shell reads it and answers with
++    /// [`clipboard_answered`](Self::clipboard_answered).
++    pub fn waits_for_clipboard(&self) -> bool {
++        self.waiting_paste.is_some()
++    }
++
++    /// Runs the paste that waited, in the frame that has the clipboard's content on offer.
++    pub fn clipboard_answered(&mut self, answer: ClipboardAnswer) {
++        let refused = matches!(answer, ClipboardAnswer::Refused);
++        let on_page = self.ctx.clone().is_some_and(|ctx| self.canvas.focused(&ctx));
++        let document = self.session.document_id();
++        // The framework asks by itself for a Paste button pressed over the page; only a refusal comes back here.
++        let asked = || (refused && on_page).then(|| WaitingPaste { id: "edit.paste".into(), params: json!({}), document });
++        let waiting = self.waiting_paste.take().or_else(asked);
++        // Without the browser's leave the app still has its own last copy, and a cut that can't be pasted would be lost.
++        if refused && (waiting.is_none() || self.session.clipboard.is_none()) {
++            self.status(tl!("The clipboard can't be read from here. Press Ctrl+V to paste.").to_string());
++            return;
++        }
++        let Some(waiting) = waiting.filter(|waiting| waiting.document == document) else { return };
++        self.clipboard_answer = Some(answer);
++        let _ = self.run(&waiting.id, waiting.params);
++        self.clipboard_answer = None;
++    }
++}
++
++/// Whether the clipboard has to be asked for: it can't be read at any time and no paste event's content is on offer.
++fn must_ask(app: &WordApp, clip: &ClipboardHandle) -> bool {
++    app.clipboard_answer.is_none() && !clip.readable_any_time() && !clip.arrived() && clip.formats().is_empty()
++}
++
+ pub(crate) enum PasteFill {
+     Continue,
+     BitmapIfEmpty,
+@@ -110,13 +159,33 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
+     }
+     let (Some(clip), Some(o)) = (handle(app), params.as_object_mut()) else { return PasteFill::Continue };
+     let explicit = ["text", "html", "rtf", "picture"].iter().any(|k| o.contains_key(*k));
++    if !explicit && must_ask(app, &clip) {
++        let pending = json!({"pending": "clipboard"});
++        app.waiting_paste = Some(WaitingPaste { id: id.to_string(), params: Value::Object(std::mem::take(o)), document: app.session.document_id() });
++        return PasteFill::Handled(Ok(pending));
++    }
+     // A caller that captured ownership already (Paste Special's dialog) keeps that value.
+     if !o.contains_key("privateClipboard") {
+-        let own = app.clipboard_published && clip.holds_ours();
++        let refused = matches!(app.clipboard_answer, Some(ClipboardAnswer::Refused));
++        let own = refused || app.clipboard_published && (clip.holds_ours() || paste_picture::is_our_copy(app, &clip));
+         o.insert("privateClipboard".into(), Value::Bool(own));
+     }
+     let owned = app.session.clipboard.is_some() && o.get("privateClipboard").and_then(Value::as_bool) == Some(true);
+     let ordinary = id == "edit.paste" && !explicit && !owned;
++    // A browser gives a copy back with its HTML and RTF rewritten, and nothing at all when it refuses: our own copy is
++    // named by our own words.
++    if owned && !explicit && !clip.readable_any_time() {
++        let s = &app.session;
++        o.insert("text".into(), Value::String(s.clipboard_text.clone()));
++        if id == "edit.pasteSpecial" {
++            for (key, copied) in [("html", &s.clipboard_html), ("rtf", &s.clipboard_rtf)] {
++                if !copied.is_empty() {
++                    o.insert(key.into(), Value::String(copied.clone()));
++                }
++            }
++        }
++        return PasteFill::Continue;
++    }
+     if !o.contains_key("text")
+         && let Some(text) = clip.read_text().ok().flatten().filter(|t| !t.is_empty())
+     {
+@@ -129,6 +198,10 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
+         }
+         o.insert("text".into(), Value::String(text));
+     }
++    // The engine takes its own last copy for a text that is not given, and the clipboard holds something else by now.
++    if !explicit && !owned && matches!(id, "edit.pasteText" | "edit.pasteSpecial") && !o.contains_key("text") {
++        o.insert("text".into(), Value::String(String::new()));
++    }
+     // Keep Text Only needs nothing more; a caller that passed formats of its own (an agent, Paste
+     // Special's OK) has them already.
+     if id == "edit.pasteText" || ["html", "rtf", "picture"].iter().any(|k| o.contains_key(*k)) {
+@@ -153,13 +226,12 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> PasteFill
+             return PasteFill::Handled(r);
+         }
+         if app.session.math.is_none()
+-            && !cfg!(target_arch = "wasm32")
+             && html.is_some_and(|html| single_image_offer(html, text))
+             && let Ok(Some(png)) = paste_picture::bitmap_png(&clip)
+         {
+             return PasteFill::Handled(paste_picture::insert_bitmap(app, &png));
+         }
+-        if text.is_none() && app.session.math.is_none() && !cfg!(target_arch = "wasm32") {
++        if text.is_none() && app.session.math.is_none() {
+             return PasteFill::BitmapIfEmpty;
+         }
+     }
+@@ -198,7 +270,9 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
+     }
+     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
+     let item = |make: fn(Arc<str>) -> ClipItem, text: &str| (!text.is_empty()).then(|| make(Arc::from(text)));
+-    let items: Vec<ClipItem> = match copied_image(app) {
++    let picture = copied_image(app);
++    app.copied_picture = picture.as_ref().and_then(|p| p.as_ref().ok()).map(paste_picture::PictureMark::of);
++    let items: Vec<ClipItem> = match picture {
+         Some(Ok(image)) => {
+             [Some(ClipItem::Image(Arc::new(image))), item(ClipItem::Html, s("html")), item(ClipItem::Text, s("text"))].into_iter().flatten().collect()
+         }
+@@ -261,7 +335,7 @@ fn copied_image(app: &WordApp) -> Option<Result<egui::ColorImage, String>> {
+ }
+ 
+ /// Decode raster image bytes into an unpremultiplied RGBA8 image under bounded size limits.
+-fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
++pub(crate) fn decode_image(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+     if bytes.len() as u64 > paste_picture::MAX_FILE_BYTES {
+         return Err("the picture file is larger than 200 MB".into());
+     }
+@@ -304,7 +378,7 @@ pub(crate) fn nothing_to_paste(app: &WordApp) -> String {
+     if more > 0 {
+         list.push_str(&format!(" and {more} more"));
+     }
+-    format!("nothing on the clipboard can be pasted here (it holds {list})")
++    crate::i18n::fmt(tl!("nothing on the clipboard can be pasted here (it holds {list})"), &[("list", &list)])
+ }
+ 
+ /// A paste that found the clipboard empty, explained (#833): the status bar says what is there.
+@@ -312,13 +386,16 @@ pub(crate) fn explain(app: &mut WordApp, id: &str, r: Result<Value, String>) ->
+     match r {
+         Err(e) if is_paste(id) && e == "the clipboard is empty" => {
+             let e = nothing_to_paste(app);
+-            app.status(e.clone());
++            app.status(if e == "the clipboard is empty" { tl!("The clipboard is empty.").to_string() } else { e.clone() });
+             Err(e)
+         }
+         r => r,
+     }
+ }
+ 
++#[cfg(test)]
++mod browser_tests;
++
+ /// An app over an installed in-memory clipboard, for the paste and picture tests.
+ #[cfg(test)]
+ pub(crate) mod testing {
+diff --git a/crates/ui-egui/src/system_clipboard/browser_tests.rs b/crates/ui-egui/src/system_clipboard/browser_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d98201040cbeda151dbdff39b8c1d30b23d709a3
+--- /dev/null
++++ b/crates/ui-egui/src/system_clipboard/browser_tests.rs
+@@ -0,0 +1,216 @@
++//! Pasting where the clipboard is read only while the browser hands it over: inside a paste event, or as the answer to a
++//! request.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use craft::platform::clipboard::{Clipboard, EventClipboard, Flavor, HTML, PNG, RTF};
++use craft::ui::runtime::commands::ClipboardHandle;
++use serde_json::json;
++use wordcraft_engine::Session;
++
++use super::ClipboardAnswer;
++use crate::WordApp;
++
++/// An app in a browser, and what its page copied last.
++struct Page {
++    app: WordApp,
++    frame: Arc<AtomicU64>,
++}
++
++impl Page {
++    fn new(text: &str) -> Page {
++        let frame = Arc::new(AtomicU64::new(1));
++        let clock = frame.clone();
++        let backend = EventClipboard::new(move || clock.load(Ordering::SeqCst), |_: &[Flavor]| Ok(0));
++        let ctx = egui::Context::default();
++        craft::ui::install(&ctx, crate::test_harness::install_spec().clipboard(Clipboard::new(backend))).unwrap();
++        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), crate::Services::default());
++        app.ctx = Some(ctx);
++        app.run("caret.docEnd", json!({})).unwrap();
++        Page { app, frame }
++    }
++
++    fn body(&self) -> String {
++        self.app.session.doc.plain_text(wordcraft_doc::StoryRef::Body)
++    }
++
++    fn pictures(&mut self) -> usize {
++        self.app.session.run("arrange.selectionPane", &json!({})).unwrap().as_array().map_or(0, Vec::len)
++    }
++
++    /// The next frame, with `flavors` on offer.
++    fn offered(&mut self, flavors: Vec<Flavor>) {
++        self.frame.fetch_add(1, Ordering::SeqCst);
++        ClipboardHandle::of(self.app.ctx.as_ref().unwrap()).offer_paste(flavors);
++    }
++
++    /// The next frame, with the clipboard's answer.
++    fn answered(&mut self, flavors: Vec<Flavor>) {
++        assert!(self.app.waits_for_clipboard(), "the clipboard was asked for");
++        self.offered(flavors);
++        self.app.clipboard_answered(ClipboardAnswer::Read);
++        assert!(!self.app.waits_for_clipboard());
++    }
++
++    /// Whether the last letter is bold.
++    fn ends_bold(&mut self) -> bool {
++        self.app.run("caret.docEnd", json!({})).unwrap();
++        wordcraft_engine::cmd::format::cached_state(&self.app.session)["bold"] == json!(true)
++    }
++}
++
++fn web(text: &str, html: &str) -> Vec<Flavor> {
++    vec![Flavor::text(text), Flavor::new(HTML, html.as_bytes().to_vec())]
++}
++
++fn png(width: usize, height: usize, value: u8) -> Vec<u8> {
++    let rgba: Vec<u8> = (0..width * height).flat_map(|i| [value, (i % 251) as u8, 40, 255]).collect();
++    crate::paste_picture::png_from_rgba(width, height, rgba).unwrap()
++}
++
++/// A paste event's content reaches Paste with the formatting the event carried.
++#[test]
++fn a_paste_event_keeps_the_formatting_it_brings() {
++    let mut page = Page::new("");
++    page.offered(web("one two", "<p>one <b>two</b></p>"));
++    page.app.run("edit.paste", json!({})).unwrap();
++    assert!(!page.app.waits_for_clipboard());
++    assert_eq!(page.body(), "one two");
++    assert!(page.ends_bold());
++}
++
++/// A button or a menu row has no event: the command waits, and each runs as itself once the clipboard is there.
++#[test]
++fn a_paste_without_an_event_waits_for_the_clipboard() {
++    for (id, bold) in [("edit.paste", true), ("edit.pasteMerge", true), ("edit.pasteText", false)] {
++        let mut page = Page::new("");
++        page.app.run(id, json!({})).unwrap();
++        assert_eq!(page.body(), "", "{id}");
++        page.answered(web("one two", "<p>one <b>two</b></p>"));
++        assert_eq!(page.body(), "one two", "{id}");
++        assert_eq!(page.ends_bold(), bold, "{id}");
++    }
++    // An empty clipboard is no reason to ask again.
++    let mut page = Page::new("");
++    page.app.run("edit.paste", json!({})).unwrap();
++    page.answered(Vec::new());
++    assert_eq!(page.body(), "");
++}
++
++#[test]
++fn paste_special_offers_what_the_clipboard_holds() {
++    let mut page = Page::new("");
++    page.app.run("edit.pasteSpecial", json!({})).unwrap();
++    assert!(page.app.dialog_host.is_empty(), "nothing to choose from yet");
++    page.answered(web("one", "<p><b>one</b></p>"));
++    assert!(!page.app.dialog_host.is_empty(), "the dialog opens with the clipboard's formats");
++}
++
++/// The browser gives our copy back with its HTML rewritten. It is still ours, with all its formatting.
++#[test]
++fn a_copy_that_comes_back_rewritten_is_still_ours() {
++    let mut page = Page::new("plain");
++    page.app.run("select.all", json!({})).unwrap();
++    page.app.run("format.color", json!({"color": "#C00000"})).unwrap();
++    page.app.run("edit.cut", json!({})).unwrap();
++    assert_eq!(page.body(), "");
++    page.offered([web("plain", "<html><body><!--StartFragment--><p>plain</p></body></html>"), vec![Flavor::new(RTF, b"{\\rtf1 plain}".to_vec())]].concat());
++    page.app.run("edit.paste", json!({})).unwrap();
++    assert_eq!(page.body(), "plain");
++    page.app.run("caret.docEnd", json!({})).unwrap();
++    let color = wordcraft_engine::cmd::format::cached_state(&page.app.session)["color"].to_string();
++    assert!(color.to_lowercase().contains("c00000"), "{color}");
++    // Another program's words are not.
++    page.offered(web("other", "<p><b>other</b></p>"));
++    page.app.run("edit.paste", json!({})).unwrap();
++    assert_eq!(page.body(), "plainother");
++    assert!(page.ends_bold());
++}
++
++/// When the browser refuses, what was cut here can still be put back.
++#[test]
++fn a_refused_clipboard_leaves_the_apps_own_copy() {
++    let mut page = Page::new("words");
++    page.app.run("select.all", json!({})).unwrap();
++    page.app.run("edit.cut", json!({})).unwrap();
++    for id in ["edit.paste", "edit.pasteText"] {
++        page.app.run(id, json!({})).unwrap();
++        assert!(page.app.waits_for_clipboard());
++        page.app.clipboard_answered(ClipboardAnswer::Refused);
++    }
++    assert_eq!(page.body(), "wordswords");
++
++    let mut page = Page::new("");
++    page.app.run("edit.paste", json!({})).unwrap();
++    page.app.clipboard_answered(ClipboardAnswer::Refused);
++    assert_eq!(page.body(), "");
++    assert!(page.app.status_message().is_some(), "with nothing of its own the app says what to do");
++}
++
++/// The answer is for the document that asked.
++#[test]
++fn an_answer_does_not_reach_another_document() {
++    let mut page = Page::new("");
++    page.app.run("edit.paste", json!({})).unwrap();
++    page.app.session.set_document(wordcraft_doc::Document::from_text("another"));
++    page.answered(web("one", "<p>one</p>"));
++    assert_eq!(page.body(), "another");
++}
++
++#[test]
++fn pictures_of_a_paste_event_come_in_as_they_are() {
++    let mut page = Page::new("");
++    let picture = png(40, 20, 200);
++    page.offered(vec![Flavor::new(PNG, picture.clone())]);
++    page.app.run("edit.paste", json!({})).unwrap();
++    assert_eq!(page.pictures(), 1);
++    assert_eq!(page.app.session.doc.media.values().next().map(|m| m.to_vec()), Some(picture), "the file is not encoded again");
++
++    // Two files copied in a file manager.
++    let mut page = Page::new("");
++    page.offered(vec![Flavor::new(PNG, png(40, 20, 1)), Flavor::new(PNG, png(20, 20, 2))]);
++    page.app.run("edit.paste", json!({})).unwrap();
++    assert_eq!(page.pictures(), 2);
++
++    // A web page's Copy Image: its address in HTML, its pixels beside it.
++    let mut page = Page::new("");
++    page.offered(vec![Flavor::new(HTML, b"<img src=\"https://a.example/x.png\" alt=\"x\">".to_vec()), Flavor::new(PNG, png(30, 30, 3))]);
++    page.app.run("edit.paste", json!({})).unwrap();
++    assert_eq!(page.pictures(), 1);
++}
++
++/// A picture copied here comes back as a new PNG of the same pixels. It keeps the size it had on the page.
++#[test]
++fn our_own_picture_comes_back_as_it_was() {
++    let mut page = Page::new("");
++    let picture = png(40, 20, 200);
++    page.offered(vec![Flavor::new(PNG, picture.clone())]);
++    page.app.run("edit.paste", json!({})).unwrap();
++    page.app.run("picture.size", json!({"width": 200, "height": 100})).unwrap();
++    page.app.run("edit.cut", json!({})).unwrap();
++    assert_eq!(page.pictures(), 0);
++    page.offered(vec![Flavor::new(HTML, b"<img src=\"data:image/png;base64,AAAA\">".to_vec()), Flavor::new(PNG, picture)]);
++    page.app.run("edit.paste", json!({})).unwrap();
++    let objects = page.app.session.run("arrange.selectionPane", &json!({})).unwrap();
++    assert_eq!(objects[0]["size"], json!([200.0, 100.0]), "{objects}");
++    // Another picture of the same size is another picture.
++    page.app.run("caret.docEnd", json!({})).unwrap();
++    page.offered(vec![Flavor::new(PNG, png(40, 20, 90))]);
++    page.app.run("edit.paste", json!({})).unwrap();
++    let objects = page.app.session.run("arrange.selectionPane", &json!({})).unwrap();
++    assert_eq!(objects.as_array().map(Vec::len), Some(2));
++    assert!(objects.as_array().unwrap().iter().any(|o| o["size"] == json!([30.0, 15.0])), "{objects}");
++}
++
++/// Something else is on the clipboard by now: the words copied here before are not what Keep Text Only pastes.
++#[test]
++fn a_picture_on_the_clipboard_has_no_text_to_keep() {
++    let mut page = Page::new("words");
++    page.app.run("select.all", json!({})).unwrap();
++    page.app.run("edit.copy", json!({})).unwrap();
++    page.app.run("caret.docEnd", json!({})).unwrap();
++    page.offered(vec![Flavor::new(PNG, png(10, 10, 5))]);
++    assert!(page.app.run("edit.pasteText", json!({})).is_err());
++    assert_eq!(page.body(), "words");
++}
+diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
+index a5e2a4745bf3314e2d9d3a0f2d705fa1da79ef8a..e0a66de4d6d5480f1c8b11bc2a710c265eff34ab 100644
+--- a/crates/ui-egui/src/tests.rs
++++ b/crates/ui-egui/src/tests.rs
+@@ -4268,6 +4268,27 @@ fn a_paste_onto_the_focused_page_inserts_one_picture() {
+     assert_eq!(object_count(h.state_mut()), 1, "once");
+ }
+ 
++/// The frame's work runs once more for every pass the layout asks for, and a paste stays one paste.
++#[test]
++fn a_paste_is_one_however_often_its_frame_runs() {
++    use craft::platform::clipboard::Clipboard;
++    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(LatePaste::default()));
++    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
++        |ui, app: &mut WordApp| {
++            let ctx = ui.ctx().clone();
++            app.logic(&ctx);
++            app.logic(&ctx);
++            app.ui(ui);
++        },
++        app(),
++    );
++    crate::test_harness::frames(&mut h, 6);
++    offer_paste(&h.ctx, png_bytes([9, 9, 9, 255]));
++    crate::test_harness::frames(&mut h, 3);
++    let undo = h.state_mut().session.run("edit.undoHistory", &json!({})).unwrap();
++    assert_eq!(undo["undo"].as_array().map(|steps| steps.iter().filter(|s| **s == json!("Pictures")).count()), Some(1), "{undo}");
++}
++
+ /// A pending Change Picture replaces the selected image instead of inserting (#147).
+ #[test]
+ fn change_picture_replaces_instead_of_inserting() {
+diff --git a/crates/ui-egui/src/window_ui.rs b/crates/ui-egui/src/window_ui.rs
+index 7c35f2d875d2941ea1aa0e0c61be2388866c8209..afa16013a04a52654cf5e46dc2df9b7d3c047f7f 100644
+--- a/crates/ui-egui/src/window_ui.rs
++++ b/crates/ui-egui/src/window_ui.rs
+@@ -195,6 +195,10 @@ impl WordApp {
+             windows: _,
+             print_document: _,
+             clipboard_published: _,
++            copied_picture: _,
++            arrived_paste: _,
++            waiting_paste: _,
++            clipboard_answer: _,
+             // Per document: the shown document's, swapped with `parked` on a document switch.
+             autosave_path: _,
+             autosave_choice: _,

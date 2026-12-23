@@ -1,0 +1,379 @@
+Korean typing: the first syllable on a selected shape, and Enter right after a syllable.
+
+- A press on the slide gives its canvas the framework's focus, and typed text and input methods were only heard with no focus at all. So a
+  shape selected with the mouse, or left with Escape, ignored typing. The canvas's focus now counts as the slide's.
+- The text editor of a shape is a new component each time it opens. The framework keeps a closed editor's state for a while, and one that opened
+  on a composition's first letter took its old caret for a click and ended the composition: "ㅎ한글" for "한글".
+- One more frame after Escape lets the browser's text field take the focus before the next key.
+- `apps/deckcraft-web/src/ime_keys.rs`: craft-ui drops Enter, Backspace and the like next to an input method's commit, as the key that confirmed
+  a candidate. In a browser that key never arrives, so what it dropped was the user's new line after a Korean word. These keys now wait the two
+  frames.
+
+---
+diff --git a/apps/deckcraft-web/src/ime_keys.rs b/apps/deckcraft-web/src/ime_keys.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..527d820187b1edd76db0e4004b277082967577f9
+--- /dev/null
++++ b/apps/deckcraft-web/src/ime_keys.rs
+@@ -0,0 +1,96 @@
++//! Enter, Backspace and the other editing keys pressed right after an input method's commit.
++//!
++//! craft-ui drops these keys in the frame of a commit and the next one: on the desktop the key that confirms a candidate arrives a
++//! second time as a key press. A browser marks that key as the input method's own, and eframe leaves it out, so here every key
++//! that arrives is the user's: Enter after "한글" ends the Hangul composition and starts a new line with one press. The keys
++//! wait for the frame in which craft-ui takes them again.
++
++use egui::{Event, ImeEvent, Key};
++
++/// Frames from a commit on in which craft-ui drops the keys: the commit's own and the next.
++const DROPPING: u8 = 2;
++
++/// The keys that wait, with everything after them.
++#[derive(Default)]
++pub struct AfterCommit {
++    waiting: Vec<Event>,
++    /// Frames left in which the keys would be dropped.
++    dropping: u8,
++}
++
++impl AfterCommit {
++    /// Takes out of a frame's `events` what must wait, and puts in what has waited long enough. `true`: another frame is
++    /// needed soon.
++    pub fn frame(&mut self, events: &mut Vec<Event>) -> bool {
++        self.dropping = self.dropping.saturating_sub(1);
++        if self.dropping == 0 && !self.waiting.is_empty() {
++            let new = std::mem::replace(events, std::mem::take(&mut self.waiting));
++            events.extend(new);
++        }
++        let mut at = 0;
++        while let Some(event) = events.get(at) {
++            if matches!(event, Event::Ime(ImeEvent::Commit(_))) {
++                self.dropping = DROPPING;
++            } else if self.dropping > 0 && (!self.waiting.is_empty() || dropped(event)) {
++                self.waiting.append(&mut events.split_off(at));
++                break;
++            }
++            at += 1;
++        }
++        self.dropping > 0
++    }
++}
++
++/// Whether craft-ui takes the event for the key that ended the composition.
++fn dropped(event: &Event) -> bool {
++    matches!(event, Event::Key { key: Key::Enter | Key::Escape | Key::Backspace | Key::Delete | Key::Space, pressed: true, .. })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn key(key: Key) -> Event {
++        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }
++    }
++
++    fn commit() -> Event {
++        Event::Ime(ImeEvent::Commit("글".into()))
++    }
++
++    fn run(frames: Vec<Vec<Event>>) -> Vec<Vec<Event>> {
++        let mut after = AfterCommit::default();
++        frames
++            .into_iter()
++            .map(|mut events| {
++                after.frame(&mut events);
++                events
++            })
++            .collect()
++    }
++
++    #[test]
++    fn enter_after_a_commit_comes_two_frames_later_in_order() {
++        let text = Event::Text("a".into());
++        let got = run(vec![vec![commit(), key(Key::Enter), text.clone()], vec![key(Key::Backspace)], vec![], vec![]]);
++        assert_eq!(got, [vec![commit()], vec![], vec![key(Key::Enter), text, key(Key::Backspace)], vec![]]);
++    }
++
++    #[test]
++    fn a_key_in_the_frame_after_the_commit_waits_one_frame() {
++        let got = run(vec![vec![commit()], vec![key(Key::Enter)], vec![], vec![key(Key::Enter)]]);
++        assert_eq!(got, [vec![commit()], vec![], vec![key(Key::Enter)], vec![key(Key::Enter)]]);
++    }
++
++    #[test]
++    fn a_commit_among_waiting_events_starts_the_wait_again() {
++        let got = run(vec![vec![commit(), key(Key::Enter), commit(), key(Key::Enter)], vec![], vec![], vec![], vec![]]);
++        assert_eq!(got, [vec![commit()], vec![], vec![key(Key::Enter), commit()], vec![], vec![key(Key::Enter)]]);
++    }
++
++    #[test]
++    fn other_input_is_left_alone() {
++        let frame = vec![key(Key::Enter), Event::Text(" ".into()), commit(), Event::Text(" ".into())];
++        assert_eq!(run(vec![frame.clone()]), [frame]);
++    }
++}
+diff --git a/apps/deckcraft-web/src/main.rs b/apps/deckcraft-web/src/main.rs
+index b9832cbf8933dbc61dff51fa26bfc54e4056105c..460869388ce1b7241065ed16414b3cb32449284e 100644
+--- a/apps/deckcraft-web/src/main.rs
++++ b/apps/deckcraft-web/src/main.rs
+@@ -2,17 +2,11 @@
+ //!
+ //! Runs the same [`deckcraft_ui_egui::SlideApp`] as the desktop app through eframe's web runner, drawn with WebGL2.
+ //!
+-//! Differences from the desktop app:
+-//! - no TCP control channel (browsers can't listen on sockets);
+-//! - pickers, saves and drops use the framework's browser services, which read files asynchronously;
+-//! - Save and Export reach the framing page through `Files` when hosted, or use browser saves;
+-//! - preferences are not persisted.
+-//!
+-//! URL query flags: `?webgl` forces the WebGL2 backend instead of WebGPU; `?blank` starts with an
+-//! empty presentation instead of the sample deck; `?show` starts the slide show.
+-//! `?host=parent` (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the
+-//! presentation to open and stores what DeckCraft saves (`host`), and `&author=` names the user
+-//! for comments.
++//! - [`host`]: the presentations the page sends and the ones the app hands back.
++//! - [`files`]: the file service: what each save says to the page, and the browser's picker for pictures and other parts.
++//! - [`fonts`]: the operating system's fonts, which the page reads for the app.
++//! - [`ime_keys`]: Enter and the like right after an input method's commit.
++//! - [`web`]: start-up and the frame loop.
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ #![forbid(unsafe_code)]
+ 
+@@ -23,7 +17,7 @@ mod fonts;
+ #[cfg(target_arch = "wasm32")]
+ mod host;
+ #[cfg(any(target_arch = "wasm32", test))]
+-mod query_flag;
++mod ime_keys;
+ #[cfg(target_arch = "wasm32")]
+ mod web;
+ 
+diff --git a/apps/deckcraft-web/src/web.rs b/apps/deckcraft-web/src/web.rs
+index 7c58a03408d6ee909ff5a0524a546ad4c8dee14a..40e0146acede619a1f57398214c9b7500f155b52 100644
+--- a/apps/deckcraft-web/src/web.rs
++++ b/apps/deckcraft-web/src/web.rs
+@@ -13,7 +13,10 @@ use craft::window::policy::Frame;
+ use craft::window::system::SystemWindows;
+ use deckcraft_ui_egui::page::{self, Page};
+ use deckcraft_ui_egui::{Platform, SlideApp};
+-use wasm_bindgen::JsCast as _;
++use wasm_bindgen::{JsCast as _, JsValue};
++
++use crate::ime_keys::AfterCommit;
++use crate::{files, fonts, host};
+ 
+ const CANVAS_ID: &str = "deckcraft_canvas";
+ /// The `localStorage` key prefix of the settings.
+@@ -69,14 +72,47 @@ fn settings_location() -> Location {
+     if stored { Location::Dir(SETTINGS.into()) } else { Location::Memory }
+ }
+ 
+-fn query_param(key: &str) -> Option<String> {
+-    web_sys::UrlSearchParams::new_with_str(&query()).ok()?.get(key)
++/// The app with the page's files, fonts and full screen around it.
++struct WebShell {
++    app: SlideApp,
++    bridge: host::Bridge,
++    /// Feeds the files dropped on the canvas into the app's intake once the browser has read them.
++    drops: IntakeSender,
++    screen: ShowScreen,
++    after_commit: AfterCommit,
+ }
+ 
+-/// Whether the URL has the flag `key` (`?show`, `&blank=1`). A whole parameter, never a substring:
+-/// `?author=` is free text.
+-fn query_has(key: &str) -> bool {
+-    web_sys::UrlSearchParams::new_with_str(&query()).is_ok_and(|q| q.has(key))
++impl WebShell {
++    fn new(ctx: &egui::Context, bridge: host::Bridge, canvas: &web_sys::HtmlCanvasElement) -> Result<Self, std::io::Error> {
++        let repaint = ctx.clone();
++        let install = InstallSpec::new(ShellInfo::default(), Arc::new(SystemWindows))
++            .system(SystemReader::start(move || repaint.request_repaint()))
++            .app_id(deckcraft_ui_egui::os_window::app_id());
++        let wake = ctx.clone();
++        let files = files::PageFiles::new(canvas, move || wake.request_repaint());
++        let host = Host::builder(AppInfo { id: "deckcraft", name: "Deckvisor", version: env!("CARGO_PKG_VERSION") })
++            .files(Arc::new(files))
++            .i18n(deckcraft_ui_egui::i18n::host_i18n())
++            .build();
++        let wake = ctx.clone();
++        let (intake, drops) = FileIntake::new(Wake::new(move || wake.request_repaint()));
++        let platform = Platform {
++            install,
++            host,
++            settings: settings_location(),
++            intake: Some(intake),
++            audio_out: None,
++            control: None,
++            frame: Frame::Native,
++            at_exit: None,
++        };
++        bridge.listen(canvas, ctx.clone());
++        let mut app = SlideApp::new(ctx, platform).map_err(|error| std::io::Error::other(error.to_string()))?;
++        // Presenter View needs a second window, which this page can't open.
++        app.disable_presenter_view();
++        app.start_for_host().map_err(std::io::Error::other)?;
++        Ok(Self { app, bridge, drops, screen: ShowScreen::default(), after_commit: AfterCommit::default() })
++    }
+ }
+ 
+ /// Takes the screen for a slide show and gives it back.
+@@ -159,6 +195,9 @@ impl eframe::App for WebShell {
+                 drops.dropped(files);
+             });
+         }
++        if self.after_commit.frame(&mut raw.events) {
++            ctx.request_repaint();
++        }
+         self.app.raw_input_hook(ctx, raw);
+     }
+ 
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 1207dec014bd59c399f9f000a158a36330b4fd66..518f29b46cce20544cf9bfa53a4cacaddb281486 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -180,6 +180,7 @@ impl SlideApp {
+             smooth_corners: Default::default(),
+             host_answers: Vec::new(),
+             icon_sheet: None,
++            slide_canvas: None,
+             canvas_view: craft::behavior::CanvasView::new(egui::Rect::NOTHING, craft::behavior::kurbo::Point::ZERO, 1.0),
+             picture: Default::default(),
+             ruler_tab_kind: Default::default(),
+diff --git a/crates/ui-egui/src/app/keys.rs b/crates/ui-egui/src/app/keys.rs
+index 8c28dd2958742cc934e00766d99c39eb32bdeb95..cc3f843680ed29d309329b2a8cd87dac1ab9d680 100644
+--- a/crates/ui-egui/src/app/keys.rs
++++ b/crates/ui-egui/src/app/keys.rs
+@@ -17,6 +17,12 @@ pub(crate) const QAT_CLAIMS: &[Chord] = &[
+ ];
+ 
+ impl SlideApp {
++    /// Whether typed text is for the slide: nothing else has the focus. A press on the slide focuses its canvas, so a click
++    /// on a shape, or Escape out of its text, must count as well as no focus at all.
++    pub(crate) fn slide_has_keyboard(&self, ctx: &egui::Context) -> bool {
++        !focus::has_any(ctx) || self.slide_canvas.is_some_and(|id| focus::has(ctx, id))
++    }
++
+     /// Applies only the raw input this pass receives after the framework has routed owned keys.
+     /// A second pass has no earlier pass's events or queued key state to replay.
+     pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
+@@ -43,19 +49,19 @@ impl SlideApp {
+             match event {
+                 // Bound chords fire through the command catalogue and the canvas tool's key claims
+                 // run the slide's own keys, so a key event here only keeps Tab on the slide.
+-                egui::Event::Key { key: egui::Key::Tab, pressed: true, .. } if !focus::has_any(ctx) => {
++                egui::Event::Key { key: egui::Key::Tab, pressed: true, .. } if self.slide_has_keyboard(ctx) => {
+                     // The slide has the keyboard, so Tab is ours (indent, tab character, next
+                     // shape). Left to egui it would also focus the first ribbon widget, and
+                     // every key after it would go there instead of the slide (#78).
+                     ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                 }
+                 // egui 0.37 carries a clipboard image as its own event; it inserts once.
+-                egui::Event::PasteImage(image) if !focus::has_any(ctx) => {
++                egui::Event::PasteImage(image) if self.slide_has_keyboard(ctx) => {
+                     if let Err(error) = self.paste_picture(&image) {
+                         self.set_status(error);
+                     }
+                 }
+-                egui::Event::Text(text) if !focus::has_any(ctx) => {
++                egui::Event::Text(text) if self.slide_has_keyboard(ctx) => {
+                     if self.session.active().is_some_and(|d| d.selection.text.is_some() || d.selection.shapes.len() == 1)
+                         && let Err(error) = self.session.type_text(&text)
+                     {
+@@ -65,7 +71,7 @@ impl SlideApp {
+                 // The canvas composes for a selected shape (`text_host::show_selection_ime`): the first preedit starts
+                 // editing it, and the framework editor takes the composition from there. A commit or deletion with
+                 // nothing edited is a stale one and must not replace the shape's text.
+-                egui::Event::Ime(egui::ImeEvent::Preedit { text, active_range_chars }) if !focus::has_any(ctx) => {
++                egui::Event::Ime(egui::ImeEvent::Preedit { text, active_range_chars }) if self.slide_has_keyboard(ctx) => {
+                     if self.session.active().is_some_and(|d| d.selection.text.is_none() && d.selection.shapes.len() == 1)
+                         && let Err(error) = self.session.compose_text(&text, active_range_chars.map(|range| (range.start, range.end)))
+                     {
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 4b02a3ef2a1991ede007f57322ae3f4e438281e0..c886dcff4b8673e0b65ec221f4e351e7a3712ca4 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -66,6 +66,7 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut Ui) {
+     }
+     let strips = (app.ui.ruler && !app.anim_preview_active()).then(|| rulers::rulers(app)).flatten();
+     let canvas_id = ui.scope_id().with("slide_canvas");
++    app.slide_canvas = Some(canvas_id);
+     let strips_clip = ui.clip_rect().intersect(room);
+     let mut canvas = Canvas::new(Word::plain("Slide canvas"))
+         .id(canvas_id)
+diff --git a/crates/ui-egui/src/canvas/text_host.rs b/crates/ui-egui/src/canvas/text_host.rs
+index c06f5dfd054647bb371421e649ac9b4b4e7d3a54..be29425e5c4e89f84263c1ba805d30698943f491 100644
+--- a/crates/ui-egui/src/canvas/text_host.rs
++++ b/crates/ui-egui/src/canvas/text_host.rs
+@@ -386,17 +386,23 @@ fn document_bounds(points: [deckcraft_geom::Point; 4], transform: Affine) -> Rec
+ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &CanvasSpace) -> Option<TextEditorOutput> {
+     let shown = egui::Id::unique("slide-text-editor-shown");
+     let frame = ui.ctx().cumulative_frame_nr();
+-    let hosted = ui.data(|data| data.get_temp::<(egui::Id, u64)>(shown)).filter(|(_, at)| at + 1 >= frame).map(|(id, _)| id);
++    let hosted = ui.data(|data| data.get_temp::<(egui::Id, u64, u64)>(shown)).filter(|(_, at, _)| at + 1 >= frame);
+     let blocked = crate::dialogs::modal_open(ui.ctx()) || app.palette_open || app.backstage_open() || app.opening.is_some();
+     let target = app.session.active().and_then(|state| {
+         let target = state.selection.text.as_ref().filter(|target| !target.notes)?;
+         Some((state.uid, target.clone()))
+     });
+     let (Some((uid, target)), false) = (target, blocked) else {
+-        ui.data_mut(|data| data.remove::<(egui::Id, u64)>(shown));
++        ui.data_mut(|data| data.remove::<(egui::Id, u64, u64)>(shown));
+         return None;
+     };
+-    let id = ui.make_persistent_id(("slide-text-editor", uid, target.shape, target.cell));
++    let key = ui.make_persistent_id(("slide-text-editor", uid, target.shape, target.cell));
++    let hosted = hosted.filter(|(hosted, ..)| *hosted == key);
++    // Every run of the editor is a component of its own. The framework keeps a closed editor's state for a while, and one
++    // that opens on a composition's first letter would take the old caret for a click and end the composition there:
++    // “ㅎ한글” for “한글”.
++    let since = hosted.map_or(frame, |(_, _, since)| since);
++    let id = key.with(since);
+     if focus::focused_rec(ui.ctx()).is_some_and(|record| record.stop.id != id && record.stop.text && !record.stop.keys.is_document_editor()) {
+         return None;
+     }
+@@ -408,10 +414,10 @@ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &Canvas
+     let bounds = host.bounds(space)?;
+     let mut selection = host.offsets.selection(&host.target);
+     let mut editor = TextEditor::new(tl!("Text"), &mut host, Bind::bound(&mut selection)).id(id).click_runs(ClickRuns::Paragraphs);
+-    if hosted != Some(id) {
++    if hosted.is_none() {
+         editor = editor.request_focus(FocusRequest::Take);
+     }
+-    ui.data_mut(|data| data.insert_temp(shown, (id, frame)));
++    ui.data_mut(|data| data.insert_temp(shown, (key, frame, since)));
+     let output = if app.caret_blink == Some(false) {
+         with_env(ui, |env| env.motion = Some(MotionMode::Off), |ui| editor.show_at(ui, bounds))
+     } else {
+@@ -425,6 +431,9 @@ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &Canvas
+         app.set_status(error);
+     }
+     if let Some(ended) = output.ended {
++        // The editor lets go of the focus after this pass, and only then can `show_selection_ime` have the shape composed
++        // for. Without another frame the first key would come before that, and a browser composes nothing on a canvas.
++        ui.ctx().request_repaint();
+         match app.session.finish_text_edit_session(ended == EditorEnd::Cancel) {
+             Ok(()) => {
+                 let _ = app.run("text.exit", serde_json::json!({}));
+@@ -442,7 +451,7 @@ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &Canvas
+ pub(crate) fn show_selection_ime(app: &mut crate::SlideApp, ui: &Ui, space: &CanvasSpace) {
+     let ctx = ui.ctx();
+     let viewport = ctx.viewport_id();
+-    let blocked = crate::dialogs::modal_open(ctx) || app.palette_open || app.backstage_open() || app.opening.is_some() || focus::has_any(ctx);
++    let blocked = crate::dialogs::modal_open(ctx) || app.palette_open || app.backstage_open() || app.opening.is_some() || !app.slide_has_keyboard(ctx);
+     let target = app.session.active().filter(|_| !blocked).and_then(|st| {
+         let id = match &st.selection.text {
+             Some(edited) if !edited.notes => edited.shape,
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 6a4f63e79cbccccd09da9db96ea5276eeb1ce466..e443ca88072f9ce8a3105d3d8f2dedddce3a15b1 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -201,6 +201,8 @@ pub struct SlideApp {
+     pub(crate) icon_sheet: Option<String>,
+     /// The editor canvas's authoritative view and geometry.
+     pub canvas_view: craft::behavior::CanvasView,
++    /// The slide's canvas component, whose focus is the slide's.
++    pub(crate) slide_canvas: Option<egui::Id>,
+     /// The document picture and its rendered region.
+     pub picture: canvas::picture::SlidePicture,
+     /// Alignment of the next tab stop inserted with the ruler.

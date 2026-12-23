@@ -1,0 +1,1133 @@
+The objects of a sheet's drawing are written back as the file has them (`xlsx/kept_objects.rs`).
+
+The model holds little of a drawing, so saving lost rotation and crop, text-box borders, connectors, names and effects, and groups, SmartArt
+and hidden or linked objects altogether. Each anchor is now kept as XML with the relationships and parts it uses, and written back in its
+place in the drawing order: unchanged while the model's object is, with a new place when it moved, and with the changed parts replaced when a
+shape's text, fill, outline, geometry or rotation changed. Objects the model has no kind for move with the rows and columns.
+The hidden doubles that Excel keeps beside form controls are no longer read as shapes, which put a second shape on top of each control.
+
+---
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index b2801d2236e50419c0a59b66daac968a74079444..9809af08a73276c7f8635aaf631fabea4858a80d 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -23,7 +23,7 @@ pub use cell::{Cell, CellPicture, Formula};
+ pub use features::*;
+ pub use macros::*;
+ pub use password::PasswordHash;
+-pub use preserved::{Preserved, PreservedChart, PreservedPart, PreservedRel, PreservedSheet, PreservedXml};
++pub use preserved::{Preserved, PreservedChart, PreservedDrawing, PreservedObject, PreservedPart, PreservedRel, PreservedSheet, PreservedXml, ReadAs};
+ pub use python::{PyCode, PyOutput};
+ pub use text_source::{KeepFile, TextSource};
+ pub use sheet::{DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, LineIndex, Sheet, SheetUid, SheetViewMode, Visibility, points_to_chars};
+diff --git a/crates/model/src/preserved.rs b/crates/model/src/preserved.rs
+index fa440697ffed91a5bf990130b3da45bd391606ce..369ad5e535320a48ca3315b4d3786a671064e2a0 100644
+--- a/crates/model/src/preserved.rs
++++ b/crates/model/src/preserved.rs
+@@ -7,7 +7,7 @@
+ 
+ use std::sync::Arc;
+ 
+-use crate::features::Chart;
++use crate::features::{Anchor, Chart, Image, Shape};
+ use crate::sheet::Visibility;
+ use crate::style::Style;
+ 
+@@ -85,6 +85,36 @@ pub struct PreservedChart {
+     pub parts: Vec<PreservedPart>,
+ }
+ 
++/// What the reader made of a drawing object, to tell later whether it changed.
++#[derive(Clone, Debug, PartialEq)]
++pub enum ReadAs {
++    /// Nothing: the model has no kind for it (a group, SmartArt, a hidden object).
++    Unshown,
++    Image(Image),
++    Shape(Shape),
++    /// The chart with this id; [`PreservedChart`] tells whether the chart itself changed.
++    Chart(u32),
++}
++
++/// A drawing object as it was in the source file, written back with what changed since.
++#[derive(Clone, Debug, PartialEq)]
++pub struct PreservedObject {
++    pub read_as: ReadAs,
++    /// Where it stood in the file, and where an unshown object stands now (another one stands where its model object does).
++    pub was_at: Anchor,
++    pub anchor: Anchor,
++    /// Its anchor element, with the namespace declarations it needs.
++    pub xml: String,
++}
++
++/// A sheet's drawing: its objects in order, bottom first, and the relationships and parts their XML refers to by id.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct PreservedDrawing {
++    pub objects: Vec<PreservedObject>,
++    pub rels: Vec<PreservedRel>,
++    pub parts: Vec<PreservedPart>,
++}
++
+ /// Unmodelled content kept for one owner (the workbook, which also holds package-root content,
+ /// or one sheet).
+ #[derive(Clone, Debug, Default, PartialEq)]
+@@ -104,6 +134,8 @@ pub struct Preserved {
+     pub sheets: Vec<PreservedSheet>,
+     /// The original parts of the sheet's embedded charts (sheet owner only).
+     pub charts: Vec<PreservedChart>,
++    /// The original objects of the sheet's drawing (sheet owner only).
++    pub drawing: PreservedDrawing,
+ }
+ 
+ impl Preserved {
+@@ -115,6 +147,7 @@ impl Preserved {
+             && self.vml.is_none()
+             && self.sheets.is_empty()
+             && self.charts.is_empty()
++            && self.drawing.objects.is_empty()
+     }
+     /// Total bytes held.
+     pub fn byte_len(&self) -> usize {
+@@ -122,6 +155,7 @@ impl Preserved {
+             .iter()
+             .chain(self.vml.iter())
+             .chain(self.charts.iter().flat_map(|c| c.parts.iter()))
++            .chain(&self.drawing.parts)
+             .fold(0usize, |n, p| n.saturating_add(p.data.len()))
+     }
+ }
+diff --git a/crates/model/src/sheet.rs b/crates/model/src/sheet.rs
+index 860be1b5e6ed091abb1c8bc39942cf12a6ac4ce8..30327606d8f485b7d9f87d9a152fd6f5d2268143 100644
+--- a/crates/model/src/sheet.rs
++++ b/crates/model/src/sheet.rs
+@@ -12,6 +12,7 @@ use crate::features::{
+     Anchor, AutoFilter, Chart, Comment, CondFormat, FormControl, Hyperlink, Image, LineInfo, ObjKind, ObjRef, PivotTable, PrintSettings, Shape,
+     ShapeKind, SheetProtection, Slicer, Sparkline, Table, Validation,
+ };
++use crate::preserved::ReadAs;
+ use crate::store::CellStore;
+ use crate::style::{Color, StyleId};
+ 
+@@ -348,7 +349,7 @@ impl Sheet {
+         }
+     }
+ 
+-    /// Every floating object's anchor in a fixed order (charts, images, shapes, slicers, controls)
++    /// Every floating object's anchor in a fixed order (charts, images, shapes, slicers, controls, objects only the file knows)
+     /// that [`Sheet::object_anchors_mut`] repeats, so a pass can compute new anchors from the old
+     /// ones and write them back in step.
+     pub fn object_anchors(&self) -> impl Iterator<Item = &Anchor> {
+@@ -359,6 +360,7 @@ impl Sheet {
+             .chain(self.shapes.iter().map(|o| &o.anchor))
+             .chain(self.slicers.iter().map(|o| &o.anchor))
+             .chain(self.controls.iter().map(|o| &o.anchor))
++            .chain(self.preserved.iter().flat_map(|p| &p.drawing.objects).filter(|o| o.read_as == ReadAs::Unshown).map(|o| &o.anchor))
+     }
+ 
+     pub fn object_anchors_mut(&mut self) -> impl Iterator<Item = &mut Anchor> {
+@@ -369,6 +371,15 @@ impl Sheet {
+             .chain(self.shapes.iter_mut().map(|o| &mut o.anchor))
+             .chain(self.slicers.iter_mut().map(|o| &mut o.anchor))
+             .chain(self.controls.iter_mut().map(|o| &mut o.anchor))
++            .chain(
++                self.preserved
++                    .iter_mut()
++                    // Copied only when there is something to move: what is kept can be large.
++                    .filter(|p| p.drawing.objects.iter().any(|o| o.read_as == ReadAs::Unshown))
++                    .flat_map(|p| &mut Arc::make_mut(p).drawing.objects)
++                    .filter(|o| o.read_as == ReadAs::Unshown)
++                    .map(|o| &mut o.anchor),
++            )
+     }
+     /// Displayed value of a cell: its own value, or a spilled value.
+     pub fn value(&self, c: CellRef) -> Value {
+diff --git a/crates/xlsx/src/drawing.rs b/crates/xlsx/src/drawing.rs
+index 7858bbf84169cfaef4febb38e54f12bb0882f1fa..6a402e622575dd70821576fd42b10e71cc5bb239 100644
+--- a/crates/xlsx/src/drawing.rs
++++ b/crates/xlsx/src/drawing.rs
+@@ -6,11 +6,14 @@
+ //! text. Both carry the source in `descr="gridcraft:latex:…"`, which wins on reading; without it,
+ //! Office Math in the subset `omml` reads is converted back to LaTeX.
+ 
++use std::collections::HashSet;
+ use std::fmt::Write as _;
+ 
+ use craft_xlsx::{Anchor as CraftAnchor, Drawing as CraftDrawing, Item as CraftItem, Marker as CraftMarker, Placement as CraftPlacement};
+ use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
+-use gridcraft_model::{Anchor, AnchorMode, Color, Image, Shape, ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor, Sheet, Theme};
++use gridcraft_model::{
++    Anchor, AnchorMode, Color, Image, PreservedObject, ReadAs, Shape, ShapeFormat, ShapeKind, ShapeTextAlign, ShapeTextAnchor, Sheet, Theme,
++};
+ 
+ use crate::IoError;
+ use crate::read::Ctx;
+@@ -160,20 +163,46 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
+     };
+     let dr = CraftDrawing::read(&root);
+     let rels = cx.pkg.rels(part)?;
+-    let mut anchors: Vec<&CraftAnchor> = Vec::new();
+-    let mut alt_anchors: Vec<CraftAnchor> = Vec::new();
+-    for item in &dr.items {
+-        match item {
+-            CraftItem::Anchor(a) => anchors.push(a),
+-            CraftItem::Other(e) if e.name == "mc:AlternateContent" => {
+-                alt_anchors.extend(CraftDrawing::alternate_anchors(e));
+-            }
+-            CraftItem::Other(_) => {}
++    // The same objects as the file spells them, to be written back that way.
++    let raw = Some(crate::kept_objects::elements(&bytes)).filter(|raw| raw.len() == dr.items.len());
++    let mut objects = Vec::new();
++    for (i, item) in dr.items.iter().enumerate() {
++        let raw = raw.as_ref().and_then(|raw| raw.get(i));
++        let anchors = match item {
++            CraftItem::Anchor(a) => vec![a.clone()],
++            CraftItem::Other(e) if e.name == "mc:AlternateContent" => CraftDrawing::alternate_anchors(e),
++            CraftItem::Other(_) => vec![],
++        };
++        if raw.is_some_and(crate::kept_objects::is_control_double) {
++            continue;
++        }
++        let before = (sheet.images.len(), sheet.charts.len(), sheet.shapes.len());
++        if !raw.is_some_and(crate::kept_objects::is_hidden) {
++            read_objects(cx, part, i + 1, &anchors, &rels, sheet)?;
++        }
++        let new = (sheet.images.get(before.0..).unwrap_or_default(), sheet.charts.get(before.1..).unwrap_or_default(), sheet.shapes.get(before.2..).unwrap_or_default());
++        let read_as = match new {
++            ([], [], []) => ReadAs::Unshown,
++            ([image], [], []) => ReadAs::Image(image.clone()),
++            ([], [chart], []) => ReadAs::Chart(chart.id),
++            ([], [], [shape]) => ReadAs::Shape(shape.clone()),
++            // Several objects in one anchor: there is no telling which one a change is about.
++            _ => continue,
++        };
++        if let (Some(raw), Some(first)) = (raw, anchors.first()) {
++            let was_at = placement_to_anchor(&first.placement, sheet);
++            objects.push(PreservedObject { read_as, was_at, anchor: was_at, xml: raw.to_xml() });
+         }
+     }
+-    for (n, craft_a) in anchors.into_iter().chain(alt_anchors.iter()).enumerate() {
++    cx.drawing = Some((part.to_string(), objects));
++    Ok(())
++}
++
++/// Reads what the anchors of the `n`th element of the drawing hold into the sheet. What the model has no kind for is left
++/// out, to be kept or reported by [`crate::passthrough::KeptReader::objects`].
++fn read_objects(cx: &mut Ctx<'_>, part: &str, n: usize, anchors: &[CraftAnchor], rels: &[crate::package::Rel], sheet: &mut Sheet) -> Result<(), IoError> {
++    for craft_a in anchors {
+         let anchor = placement_to_anchor(&craft_a.placement, sheet);
+-        let n = n + 1;
+         let obj_el = from_craft_el(&craft_a.object);
+         let objs: Vec<&El> = match obj_el.name.as_str() {
+             "AlternateContent" => obj_el
+@@ -191,10 +220,7 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
+             match obj.name.as_str() {
+                 "pic" => {
+                     let Some(rid) = obj.path(&["blipFill", "blip"]).and_then(|b| b.attr("embed")) else { continue };
+-                    let Some(rel) = rels.iter().find(|r| r.id == rid && !r.external) else {
+-                        cx.warn("a linked (not embedded) picture was skipped");
+-                        continue;
+-                    };
++                    let Some(rel) = rels.iter().find(|r| r.id == rid && !r.external) else { continue };
+                     let target = rel.target.clone();
+                     let Some(data) = cx.pkg.read(&target)? else {
+                         cx.warn(format!("missing picture {target}"));
+@@ -243,8 +269,6 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
+                         }
+                     } else if uri.contains("chartex") || uri.contains("chartEx") {
+                         cx.warn(format!("a histogram, waterfall, treemap… chart without its chart part was skipped ({part}, object {n})"));
+-                    } else {
+-                        cx.warn(format!("an embedded object (SmartArt, OLE…) was skipped ({part}, object {n})"));
+                     }
+                 }
+                 "sp" | "cxnSp" => {
+@@ -253,7 +277,6 @@ pub fn read_drawing(cx: &mut Ctx<'_>, part: &str, sheet: &mut Sheet) -> Result<(
+                         sheet.shapes.push(Shape { id, ..s });
+                     }
+                 }
+-                "grpSp" => cx.warn(format!("grouped shapes are not supported and were skipped ({part}, object {n})")),
+                 _ => {}
+             }
+         }
+@@ -377,7 +400,7 @@ fn read_text_format(body: Option<&El>) -> ShapeFormat {
+ /// The `descr` prefix that carries an equation's LaTeX source, as
+ /// `gridcraft:latex:<marker>:<source>`: the marker is [`crate::omml::body_marker`] of the text
+ /// body written beside it, 16 hex digits.
+-const LATEX_DESCR: &str = "gridcraft:latex:";
++pub(crate) const LATEX_DESCR: &str = "gridcraft:latex:";
+ 
+ /// The marker and source of a `gridcraft:latex:<marker>:<source>` description; `None` for any
+ /// other description, a malformed marker or a blank source.
+@@ -644,11 +667,49 @@ pub enum Obj<'a> {
+     Shape(&'a Shape),
+ }
+ 
+-/// The drawing part for a sheet's objects (relationship ids already assigned).
+-pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
+-    let mut items = Vec::with_capacity(objs.len());
+-    for (i, o) in objs.iter().enumerate() {
+-        let id = i + 2;
++/// The drawing part for a sheet's objects (relationship ids already assigned), and the ids of the file's own relationships
++/// ([`PreservedDrawing::rels`]) that its kept objects use.
++pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> (String, HashSet<String>) {
++    let kept = sheet.preserved.as_deref().map(|p| &p.drawing);
++    let ordered = crate::kept_objects::Ordered::new(kept, objs);
++    let mut next_id = ordered.first_free_id();
++    let mut used = HashSet::new();
++    let mut all = Vec::with_capacity(ordered.items.len());
++    for (kept, o) in &ordered.items {
++        let mut written = o.map(|o| write_object(sheet, theme, o, next_id)).unwrap_or_default();
++        let as_in_file = kept.and_then(|k| {
++            let new = written.first().and_then(|item| if let CraftItem::Anchor(a) = item { Some(a) } else { None });
++            crate::kept_objects::element(k, *o, new, |a| to_placement(sheet, a), &mut used)
++        });
++        if let Some(e) = as_in_file {
++            all.push(CraftItem::Other(e));
++            continue;
++        }
++        if let Some(CraftItem::Anchor(a)) = written.first_mut()
++            && let Some(name) = kept.and_then(crate::kept_objects::name)
++            && let Some(p) = object_props(&mut a.object)
++        {
++            p.set_attr("name", name);
++        }
++        all.append(&mut written);
++        next_id += 1;
++    }
++    let dr = CraftDrawing { items: all, attrs: Vec::new() };
++    (String::from_utf8_lossy(&dr.to_xml()).into_owned(), used)
++}
++
++/// The first `xdr:cNvPr` of a written object.
++fn object_props(e: &mut craft_xml::El) -> Option<&mut craft_xml::El> {
++    if e.name == "xdr:cNvPr" {
++        return Some(e);
++    }
++    e.elements_mut().find_map(object_props)
++}
++
++/// One object as the model says it.
++fn write_object(sheet: &Sheet, theme: &Theme, o: &Obj<'_>, id: usize) -> Vec<CraftItem> {
++    let mut items = Vec::with_capacity(1);
++    {
+         match o {
+             Obj::Image(img, rid) => {
+                 let placement = to_placement(sheet, &img.anchor);
+@@ -706,8 +767,7 @@ pub fn write_drawing(sheet: &Sheet, theme: &Theme, objs: &[Obj<'_>]) -> String {
+             }
+         }
+     }
+-    let dr = CraftDrawing { items, attrs: Vec::new() };
+-    String::from_utf8_lossy(&dr.to_xml()).into_owned()
++    items
+ }
+ 
+ fn write_plain_shape(s: &mut String, sh: &Shape, id: usize, theme: &Theme) {
+diff --git a/crates/xlsx/src/kept_objects.rs b/crates/xlsx/src/kept_objects.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b1a84a83394d82d1552d05c4aa1940fa69c976c
+--- /dev/null
++++ b/crates/xlsx/src/kept_objects.rs
+@@ -0,0 +1,290 @@
++//! Drawing objects kept as the source file has them. A sheet's drawing says far more than the model holds (a picture's
++//! rotation and crop, a connector, a text box's border, names, effects) and has objects the model has no kind for: groups,
++//! SmartArt, linked pictures. Each anchor element is kept with the relationships it uses ([`PreservedObject`]) and written
++//! back in its place in the drawing order:
++//!
++//! - unchanged as long as the model's object still says what was read from it, with a new place when it moved;
++//! - for a changed shape, with the parts that changed (text, fill, outline, geometry, rotation) taken from the model;
++//! - rewritten from the model when more than that changed (another picture, an edited equation).
++//!
++//! An object the model has no kind for is written back always, and moves with the rows and columns like the others.
++//! The hidden shapes that Excel keeps beside form controls for newer versions of itself are left out: `controls.rs` writes
++//! the controls, and Excel adds such shapes again.
++
++use std::collections::{BTreeSet, HashMap, HashSet};
++
++use craft_xlsx::{Anchor as CraftAnchor, Placement as CraftPlacement};
++use craft_xml::{El, Local, Node};
++use gridcraft_model::{Anchor, PreservedDrawing, PreservedObject, ReadAs, Shape, ShapeKind};
++
++use crate::drawing::Obj;
++use crate::passthrough::map_rel_ids;
++
++/// Names as the file writes them, so that an element of any namespace survives.
++pub(crate) fn parse(bytes: &[u8]) -> Option<El> {
++    let limits = craft_xml::Limits {
++        max_input: crate::package::MAX_PART as usize,
++        max_depth: crate::xml::MAX_DEPTH,
++        max_nodes: crate::xml::MAX_XML_NODES,
++        ..craft_xml::Limits::DEFAULT
++    };
++    craft_xml::Options::default().with_limits(limits).parse(bytes).ok()
++}
++
++/// The elements of a drawing part, each with the root's namespace declarations.
++pub(crate) fn elements(drawing: &[u8]) -> Vec<El> {
++    let Some(root) = parse(drawing) else { return Vec::new() };
++    let outer: Vec<&(String, String)> = root.attrs.iter().filter(|(k, _)| k.starts_with("xmlns") || k.ends_with(":Ignorable")).collect();
++    let mut found: Vec<El> = root.elements().cloned().collect();
++    for e in &mut found {
++        for (name, value) in &outer {
++            if !e.has_attr(name) {
++                e.attrs.push((name.clone(), value.clone()));
++            }
++        }
++    }
++    found
++}
++
++/// Excel's hidden double of a form control (`a14:compatExt`).
++pub(crate) fn is_control_double(e: &El) -> bool {
++    e.find(Local("compatExt")).is_some()
++}
++
++/// An object the user hid in the Selection pane.
++pub(crate) fn is_hidden(e: &El) -> bool {
++    e.find(Local("cNvPr")).is_some_and(|p| p.flag("hidden", false))
++}
++
++/// What an object the model has no kind for is called in the notice about it.
++pub(crate) fn describe(e: &El) -> &'static str {
++    let has = |name: &str| e.find(Local(name)).is_some();
++    if is_hidden(e) {
++        "hidden objects"
++    } else if has("slicer") || has("timeslicer") {
++        "slicers"
++    } else if has("grpSp") {
++        "grouped shapes"
++    } else if has("relIds") {
++        "SmartArt"
++    } else if has("pic") {
++        "linked pictures"
++    } else {
++        "other objects"
++    }
++}
++
++/// The relationship ids `xml` uses.
++pub(crate) fn rel_ids(xml: &str) -> BTreeSet<String> {
++    let mut ids = BTreeSet::new();
++    let read = map_rel_ids(xml, &mut |id| {
++        ids.insert(id.to_string());
++        Some(id.to_string())
++    });
++    if read.is_some() { ids } else { BTreeSet::new() }
++}
++
++/// The relationship of an object whose part the model holds: the picture of an image, the chart part of a chart.
++pub(crate) fn own_rel(e: &El, read_as: &ReadAs) -> Option<String> {
++    let (holder, id) = match read_as {
++        ReadAs::Image(_) => (Local("blip"), "embed"),
++        ReadAs::Chart(_) => (Local("chart"), "id"),
++        ReadAs::Shape(_) | ReadAs::Unshown => return None,
++    };
++    e.find(holder)?.attr_local(id).map(str::to_string)
++}
++
++/// A drawing being written: the objects of the sheet between the kept ones, in the file's order.
++pub(crate) struct Ordered<'a> {
++    pub items: Vec<(Option<&'a PreservedObject>, Option<&'a Obj<'a>>)>,
++}
++
++impl<'a> Ordered<'a> {
++    /// Puts `objs` in the places that objects of their kind have in the file, in their own order; new ones come last.
++    pub fn new(kept: Option<&'a PreservedDrawing>, objs: &'a [Obj<'a>]) -> Self {
++        let kept: &[PreservedObject] = kept.map_or(&[], |k| &k.objects);
++        let of = |o: &Obj<'_>| {
++            kept.iter().find(|k| match (&k.read_as, o) {
++                (ReadAs::Image(was), Obj::Image(now, _)) => was.id == now.id,
++                (ReadAs::Shape(was), Obj::Shape(now)) => was.id == now.id,
++                (ReadAs::Chart(was), Obj::Chart(now, _)) => *was == now.id,
++                _ => false,
++            })
++        };
++        let from_file: Vec<(&PreservedObject, &Obj<'_>)> = objs.iter().filter_map(|o| Some((of(o)?, o))).collect();
++        let kind = |r: &ReadAs| std::mem::discriminant(r);
++        // The objects of one kind that are still there, in the model's order, fill the places of that kind that still have
++        // their object: sending a shape back moves it past other shapes.
++        let mut queues: HashMap<std::mem::Discriminant<ReadAs>, std::collections::VecDeque<(&PreservedObject, &Obj<'_>)>> = HashMap::new();
++        for &(k, o) in &from_file {
++            queues.entry(kind(&k.read_as)).or_default().push_back((k, o));
++        }
++        let mut items = Vec::with_capacity(kept.len() + objs.len());
++        for k in kept {
++            if k.read_as == ReadAs::Unshown {
++                items.push((Some(k), None));
++            } else if from_file.iter().any(|(other, _)| std::ptr::eq(*other, k))
++                && let Some((k, o)) = queues.get_mut(&kind(&k.read_as)).and_then(std::collections::VecDeque::pop_front)
++            {
++                items.push((Some(k), Some(o)));
++            }
++        }
++        items.extend(objs.iter().filter(|o| of(o).is_none()).map(|o| (None, Some(o))));
++        Ordered { items }
++    }
++
++    /// An object id larger than every one of the kept objects, which keep theirs: connectors name the shapes they join.
++    pub fn first_free_id(&self) -> usize {
++        let ids = self.items.iter().filter_map(|(k, _)| parse(k.as_ref()?.xml.as_bytes()));
++        let max = ids.flat_map(|e| e.find_all(Local("cNvPr")).filter_map(|p| p.attr_u32("id")).collect::<Vec<_>>()).max();
++        max.map_or(2, |m| m as usize + 1)
++    }
++}
++
++/// The anchor element to write for `kept`: the file's own with what changed since. `written` is the object as the model says
++/// it, `None` for one the model has no kind for. `None`: write `written` instead. Adds the relationships it uses to `used`.
++pub(crate) fn element(
++    kept: &PreservedObject,
++    now: Option<&Obj<'_>>,
++    written: Option<&CraftAnchor>,
++    placement: impl Fn(&Anchor) -> CraftPlacement,
++    used: &mut HashSet<String>,
++) -> Option<El> {
++    let mut e = parse(kept.xml.as_bytes())?;
++    let mut anchor = kept.anchor;
++    let mut own = None;
++    match (&kept.read_as, now) {
++        (ReadAs::Unshown, _) => {}
++        (ReadAs::Image(was), Some(Obj::Image(now, rid))) if was.data == now.data => {
++            anchor = now.anchor;
++            own = own_rel(&e, &kept.read_as).map(|id| (id, rid.clone()));
++            if was.alt != now.alt
++                && let Some(p) = find_mut(&mut e, "cNvPr")
++            {
++                p.set_attr("descr", &now.alt);
++            }
++        }
++        (ReadAs::Chart(_), Some(Obj::Chart(now, rid))) if kept.xml.contains("/chartex") == crate::chartex::is_chartex(now.kind) => {
++            anchor = now.anchor;
++            own = own_rel(&e, &kept.read_as).map(|id| (id, rid.clone()));
++        }
++        // An equation this app wrote says its source beside the formula, which may have been edited elsewhere since.
++        (ReadAs::Shape(was), _) if was.kind == ShapeKind::Equation && kept.xml.contains(crate::drawing::LATEX_DESCR) => return None,
++        (ReadAs::Shape(was), Some(Obj::Shape(now))) => {
++            anchor = now.anchor;
++            if (Shape { anchor: was.anchor, ..(*now).clone() }) != *was {
++                change_shape(&mut e, was, now, &written?.object)?;
++            }
++        }
++        _ => return None,
++    }
++    if anchor != kept.was_at {
++        place(&mut e, &placement(&anchor), &anchor);
++    }
++    let xml = map_rel_ids(&e.to_xml(), &mut |id| match &own {
++        Some((old, new)) if old == id => Some(new.clone()),
++        _ => {
++            used.insert(id.to_string());
++            Some(id.to_string())
++        }
++    })?;
++    parse(xml.as_bytes())
++}
++
++/// The first element named `local` in `e`, itself included.
++fn find_mut<'a>(e: &'a mut El, local: &str) -> Option<&'a mut El> {
++    if e.local() == local {
++        return Some(e);
++    }
++    e.elements_mut().find_map(|c| find_mut(c, local))
++}
++
++/// The object's name in the file, for one that is written from the model.
++pub(crate) fn name(kept: &PreservedObject) -> Option<String> {
++    parse(kept.xml.as_bytes())?.find(Local("cNvPr"))?.attr("name").filter(|n| !n.is_empty()).map(str::to_string)
++}
++
++/// Moves each anchor in `e` (one, or one per branch of an `mc:AlternateContent`) to `to`.
++fn place(e: &mut El, to: &CraftPlacement, anchor: &Anchor) {
++    if !matches!(e.local(), "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor") {
++        e.elements_mut().for_each(|c| place(c, to, anchor));
++        return;
++    }
++    let new = CraftAnchor { placement: to.clone(), object: El::new("xdr:sp"), client_data: None }.to_el();
++    let prefix = if e.prefix().is_empty() { String::new() } else { format!("{}:", e.prefix()) };
++    e.name = format!("{prefix}{}", new.local());
++    e.remove_attr("editAs");
++    if let Some(edit_as) = new.attr("editAs") {
++        e.set_attr("editAs", edit_as);
++    }
++    e.children.retain(|n| !matches!(n, Node::El(c) if matches!(c.local(), "from" | "to" | "ext" | "pos")));
++    let corners = new.elements().filter(|c| matches!(c.local(), "from" | "to" | "ext" | "pos")).cloned().map(Node::El);
++    e.children.splice(0..0, corners.collect::<Vec<_>>());
++    // A group's own transform also scales what is in it: Excel works it out from the anchor.
++    if let Some(x) = e.elements_mut().filter(|c| c.local() != "grpSp").find_map(|c| find_mut(c, "xfrm"))
++        && let Some(size) = find_mut(x, "ext")
++    {
++        size.set_attr("cx", emu(anchor.width));
++        size.set_attr("cy", emu(anchor.height));
++    }
++}
++
++fn emu(px: f32) -> i64 {
++    (f64::from(px.max(0.0)) * 9525.0).round() as i64
++}
++
++const FILLS: &[&str] = &["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"];
++const GEOMETRY: &[&str] = &["prstGeom", "custGeom"];
++
++/// Takes what differs between `was` and `now` from `written`, the shape as the model writes it. `None` for the kinds whose
++/// body is made of more than text.
++fn change_shape(e: &mut El, was: &Shape, now: &Shape, written: &El) -> Option<()> {
++    let plain = |s: &Shape| !matches!(s.kind, ShapeKind::Equation | ShapeKind::Ink | ShapeKind::Icon | ShapeKind::WordArt);
++    if !plain(was) || !plain(now) || e.local() == "AlternateContent" || e.find(Local("AlternateContent")).is_some() {
++        return None;
++    }
++    let shape = e.elements_mut().find(|c| matches!(c.local(), "sp" | "cxnSp"))?;
++    let new = written.child(Local("spPr"))?;
++    let props = shape.child_mut(Local("spPr"))?;
++    if was.kind != now.kind {
++        swap(props, GEOMETRY, new, &["xfrm"]);
++    }
++    if was.fill != now.fill {
++        swap(props, FILLS, new, &["xfrm", "prstGeom", "custGeom"]);
++    }
++    if was.line != now.line || was.format.no_line != now.format.no_line || was.kind != now.kind {
++        match (props.child_mut(Local("ln")), new.child(Local("ln"))) {
++            // Its width, dashes and ends stay.
++            (Some(ln), Some(new)) if was.kind == now.kind => swap(ln, FILLS, new, &[]),
++            _ => swap(props, &["ln"], new, &["xfrm", "prstGeom", "custGeom", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"]),
++        }
++    }
++    if was.rotation != now.rotation {
++        let turned = new.child(Local("xfrm")).and_then(|x| x.attr("rot")).unwrap_or("0").to_string();
++        props.child_mut(Local("xfrm"))?.set_attr("rot", turned);
++    }
++    let outline_aside = |s: &Shape| gridcraft_model::ShapeFormat { no_line: false, ..s.format.clone() };
++    if was.text != now.text || outline_aside(was) != outline_aside(now) {
++        let mut body = written.child(Local("txBody")).cloned();
++        if was.format.anchor == now.format.anchor
++            && let (Some(body), Some(margins)) = (&mut body, shape.child(Local("txBody")).and_then(|b| b.child(Local("bodyPr"))).cloned())
++        {
++            swap(body, &["bodyPr"], &El::new("a").with_child(margins), &[]);
++        }
++        let new = body.map_or_else(|| El::new("a"), |b| El::new("a").with_child(b));
++        swap(shape, &["txBody"], &new, &["nvSpPr", "nvCxnSpPr", "spPr", "style"]);
++        // Text that came from a cell is the user's own now.
++        if was.text != now.text && shape.has_attr("textlink") {
++            shape.set_attr("textlink", "");
++        }
++    }
++    Some(())
++}
++
++/// Replaces the children of `e` named in `names` by the ones `from` has, after its children named in `after`.
++fn swap(e: &mut El, names: &[&str], from: &El, after: &[&str]) {
++    let is = |n: &Node, names: &[&str]| matches!(n, Node::El(c) if names.contains(&c.local()));
++    e.children.retain(|n| !is(n, names));
++    let at = e.children.iter().rposition(|n| is(n, after)).map_or(0, |i| i + 1);
++    e.children.splice(at..at, from.children.iter().filter(|n| is(n, names)).cloned().collect::<Vec<_>>());
++}
+diff --git a/crates/xlsx/src/lib.rs b/crates/xlsx/src/lib.rs
+index c1b9d5f2abf54f6af870108fdde26f1f64ff1b93..5b6798cb714d86d1b97ce5fd883663f25e53c069 100644
+--- a/crates/xlsx/src/lib.rs
++++ b/crates/xlsx/src/lib.rs
+@@ -22,6 +22,7 @@ mod drawing;
+ mod extlist;
+ mod feature_bags;
+ mod fmla;
++mod kept_objects;
+ mod ods;
+ mod omml;
+ mod package;
+diff --git a/crates/xlsx/src/passthrough.rs b/crates/xlsx/src/passthrough.rs
+index 6b5ae6c5399ceff66e679f73f961fb6e0259c307..879cc24b3b574adccf76eb3a5606598ffee91685 100644
+--- a/crates/xlsx/src/passthrough.rs
++++ b/crates/xlsx/src/passthrough.rs
+@@ -14,7 +14,7 @@
+ //! workbook and its `<pivotCache>` entry, its `cacheId` unchanged; a cache on a connection only
+ //! when the connections are kept, and on the Data Model only when the model is kept. The workbook
+ //! also keeps its `<fileVersion>` and the calcFeatures extension, which Excel needs to trust the
+-//! saved values. Chart sheets are kept whole, and each embedded chart GridCraft reads keeps its
++//! saved values. The objects of a sheet's drawing are kept as `kept_objects.rs` says. Chart sheets are kept whole, and each embedded chart GridCraft reads keeps its
+ //! original chart part with the style, colour and shape parts behind it, together with the chart
+ //! as it was read.
+ //!
+@@ -43,7 +43,8 @@ use std::path::{Component, Path};
+ use std::sync::Arc;
+ 
+ use gridcraft_model::{
+-    Anchor, Chart, Preserved, PreservedChart, PreservedPart, PreservedRel, PreservedSheet, PreservedXml, Sheet, Visibility, Workbook,
++    Anchor, Chart, Preserved, PreservedChart, PreservedDrawing, PreservedObject, PreservedPart, PreservedRel, PreservedSheet, PreservedXml, ReadAs,
++    Sheet, Visibility, Workbook,
+ };
+ use quick_xml::events::attributes::Attribute;
+ use quick_xml::events::{BytesStart, Event};
+@@ -61,12 +62,13 @@ mod read;
+ mod rebase;
+ mod write;
+ 
++pub(crate) use read::map_rel_ids;
+ pub use read::KeptReader;
+ pub use rebase::{SheetKept, rebase_links};
+ #[cfg(test)]
+ pub(crate) use write::sheet_names_in;
+ pub use write::{
+-    KeptOut, SheetIds, WorkbookKept, finish_style_ids, kept_chart, workbook_elements, write_kept_chart, write_package_rels, write_workbook,
++    KeptOut, SheetIds, WorkbookKept, finish_style_ids, kept_chart, workbook_elements, write_drawing_rels, write_kept_chart, write_package_rels, write_workbook,
+ };
+ 
+ /// Most bytes kept for one workbook.
+@@ -179,6 +181,9 @@ const CHART_SHEET_GRAPH: &[&str] = &["chartsheet", "drawing", "chart", "chartex"
+ /// colour and user-shape parts are kept with it. A drawing or worksheet is never reached.
+ const CHART_GRAPH: &[&str] = &["chart", "chartstyle", "chartcolorstyle", "chartusershapes"];
+ 
++/// Relationship kinds a kept drawing object reaches that are otherwise rewritten: a chart in a group is kept whole.
++const OBJECT_GRAPH: &[&str] = &["chart", "chartex", "chartstyle", "chartcolorstyle", "chartusershapes"];
++
+ /// Part-name prefixes (lower case) GridCraft's writer never produces: kept parts there keep their
+ /// original names. Anything else is renamed so it can't collide with written parts.
+ const OWN_DIRS: &[&str] = &[
+diff --git a/crates/xlsx/src/passthrough/read.rs b/crates/xlsx/src/passthrough/read.rs
+index 8b29b5700731cce4543725c5e98ec8521e6791cb..517ed10c3b90888071510bde59d4361102b7a805 100644
+--- a/crates/xlsx/src/passthrough/read.rs
++++ b/crates/xlsx/src/passthrough/read.rs
+@@ -325,6 +325,90 @@ impl KeptReader {
+         }
+     }
+ 
++    /// Keeps the drawing objects `read_drawing` found on `sheet` (`Ctx::drawing`) with the parts behind them, and says which
++    /// ones the sheet doesn't show.
++    pub fn objects(&mut self, cx: &mut Ctx<'_>, sheet: &mut Sheet) {
++        let Some((part, read)) = cx.drawing.take() else { return };
++        let mut drawing = PreservedDrawing::default();
++        let mut seen = HashSet::new();
++        let (mut unshown, mut lost) = (vec![], vec![]);
++        let rels = if self.on { raw_rels(cx, &part).ok() } else { None };
++        for object in read {
++            let describe = || crate::kept_objects::parse(object.xml.as_bytes()).map_or("other objects", |e| crate::kept_objects::describe(&e));
++            let kept = match &rels {
++                Some(rels) => self.object(cx, &object, rels, &mut drawing, &mut seen),
++                None => false,
++            };
++            if object.read_as == ReadAs::Unshown {
++                if kept { &mut unshown } else { &mut lost }.push(describe());
++            }
++            if kept {
++                drawing.objects.push(object);
++            }
++        }
++        let name = &sheet.name;
++        let list = |mut kinds: Vec<&str>| {
++            let count = kinds.len();
++            kinds.sort_unstable();
++            kinds.dedup();
++            (count, kinds.join(", "))
++        };
++        if !unshown.is_empty() {
++            let (count, kinds) = list(unshown);
++            cx.warn(format!("sheet \"{name}\": {count} drawing objects are not shown but stay in the file when it is saved: {kinds}"));
++        }
++        if !lost.is_empty() {
++            let (count, kinds) = list(lost);
++            cx.warn(format!("sheet \"{name}\": {count} drawing objects were skipped: {kinds}"));
++        }
++        if !drawing.objects.is_empty() {
++            let mut p = sheet.preserved.as_deref().cloned().unwrap_or_default();
++            p.drawing = drawing;
++            sheet.preserved = Some(Arc::new(p));
++        }
++    }
++
++    /// Keeps the relationships of one drawing object, all or none.
++    fn object(
++        &mut self,
++        cx: &mut Ctx<'_>,
++        object: &PreservedObject,
++        rels: &[PreservedRel],
++        drawing: &mut PreservedDrawing,
++        seen: &mut HashSet<String>,
++    ) -> bool {
++        let Some(e) = crate::kept_objects::parse(object.xml.as_bytes()) else { return false };
++        if crate::kept_objects::describe(&e) == "slicers" {
++            return false;
++        }
++        let own = crate::kept_objects::own_rel(&e, &object.read_as);
++        let ids = crate::kept_objects::rel_ids(&object.xml);
++        let mut used: Vec<&PreservedRel> = rels.iter().filter(|r| ids.contains(&r.id)).collect();
++        if used.len() < ids.len() {
++            return false;
++        }
++        // The picture of SmartArt that Excel shows until it lays it out again is named from inside its data part.
++        if used.iter().any(|r| is_kind(r, &["diagramData"])) {
++            used.extend(rels.iter().filter(|r| is_kind(r, &["diagramDrawing"])));
++        }
++        let mut parts = vec![];
++        let mut scratch = seen.clone();
++        // What the model holds itself (the picture, the chart) is written from there.
++        for r in used.iter().filter(|r| own.as_deref() != Some(&r.id)) {
++            let Ok(new) = self.closure(cx, r, &scratch, OBJECT_GRAPH) else { return false };
++            scratch.extend(new.iter().map(|q| normalize(&q.name)));
++            parts.extend(new);
++        }
++        *seen = scratch;
++        drawing.parts.extend(parts);
++        for r in used {
++            if !drawing.rels.iter().any(|x| x.id == r.id) {
++                drawing.rels.push(r.clone());
++            }
++        }
++        true
++    }
++
+     /// The caches of the kept PivotTables, each with its `<pivotCache>` entry (original `cacheId`
+     /// and relationship id).
+     fn keep_pivot_caches(&mut self, cx: &mut Ctx<'_>, wb_xml: &xml::El, wb_rels: &[PreservedRel], p: &mut Preserved, seen: &mut HashSet<String>) {
+diff --git a/crates/xlsx/src/passthrough/write.rs b/crates/xlsx/src/passthrough/write.rs
+index f6636b7af66cebf4c306ca917197632afcf187b4..a790a91dd9072ec1cba23241e9e1ba8b5493cd88 100644
+--- a/crates/xlsx/src/passthrough/write.rs
++++ b/crates/xlsx/src/passthrough/write.rs
+@@ -430,6 +430,39 @@ pub fn write_kept_chart(k: &PreservedChart, name: &str, drawing_rels: &mut Rels,
+     drawing_rels.add("chart", &format!("/{name}"))
+ }
+ 
++/// Writes the relationships (by `ids`) that the kept objects of a drawing use, under their own ids, and the parts behind
++/// them. Pictures go where every other picture goes, so one that is on several sheets is written once.
++pub fn write_drawing_rels(k: &PreservedDrawing, ids: &HashSet<String>, drawing_rels: &mut Rels, out: &mut Out) {
++    let used: Vec<&PreservedRel> =
++        k.rels.iter().filter(|r| ids.contains(&r.id) || (is_kind(r, &["diagramDrawing"]) && k.rels.iter().any(|d| ids.contains(&d.id) && is_kind(d, &["diagramData"])))).collect();
++    let mut reached: HashSet<String> = used.iter().filter(|r| !r.external).map(|r| normalize(&r.target)).collect();
++    while let Some(more) = {
++        let next = k.parts.iter().filter(|q| reached.contains(&normalize(&q.name))).flat_map(|q| &q.rels);
++        let new: Vec<String> = next.filter(|r| !r.external).map(|r| normalize(&r.target)).filter(|n| !reached.contains(n)).collect();
++        (!new.is_empty()).then_some(new)
++    } {
++        reached.extend(more);
++    }
++    let mut names = NameMap::new();
++    let mut rest = vec![];
++    for q in k.parts.iter().filter(|q| reached.contains(&normalize(&q.name))) {
++        match q.name.rsplit_once('.') {
++            Some((_, ext)) if q.content_type.starts_with("image/") && q.rels.is_empty() => {
++                let ext = ext.to_ascii_lowercase();
++                out.default_type(&ext, &q.content_type);
++                names.insert(normalize(&q.name), format!("xl/media/{}", out.image_part(&ext, &q.data)));
++            }
++            _ => rest.push(q.clone()),
++        }
++    }
++    let names = write_parts_named(out, &rest, names);
++    for r in used {
++        if let Some(target) = rel_target(r, &names) {
++            drawing_rels.add_as(&r.id, &r.rel_type, &target, r.external);
++        }
++    }
++}
++
+ /// Writes the workbook's kept parts and relationships. Chart sheets that can't be written back
+ /// (see [`chart_sheet_usable`]) are left out with the parts only they reach.
+ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> WorkbookKept {
+diff --git a/crates/xlsx/src/read.rs b/crates/xlsx/src/read.rs
+index b52cbe5b37f72e4c2a97ade166984a5089eb846c..4453af21810fb279a2660d43b2874b875c1bb838 100644
+--- a/crates/xlsx/src/read.rs
++++ b/crates/xlsx/src/read.rs
+@@ -58,6 +58,8 @@ pub struct Ctx<'a> {
+     /// The current sheet's charts read from chart parts: (model chart id, chart part name). Their
+     /// original XML is kept for saving (see `passthrough`).
+     pub chart_parts: Vec<(u32, String)>,
++    /// The drawing part of the sheet being read and its objects, for [`crate::passthrough::KeptReader::objects`].
++    pub drawing: Option<(String, Vec<gridcraft_model::PreservedObject>)>,
+     /// Cell elements read so far, across every sheet (capped by `sheet_read::MAX_CELLS`).
+     pub cells: u64,
+ }
+@@ -348,6 +350,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
+         known_function,
+         python: Default::default(),
+         chart_parts: vec![],
++        drawing: None,
+         cells: 0,
+     };
+     let root_rels = cx.pkg.rels("")?;
+@@ -454,6 +457,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
+         sheet.preserved = crate::extlist::keep_sheet(&mut cx, &name, sheet.preserved.take(), kept.keeps());
+         sheet.file_id = se.attr_u32("sheetId").unwrap_or(0);
+         kept.charts(&mut cx, &mut sheet);
++        kept.objects(&mut cx, &mut sheet);
+         sheet.visibility = match se.attr("state") {
+             Some("hidden") => Visibility::Hidden,
+             Some("veryHidden") => Visibility::VeryHidden,
+diff --git a/crates/xlsx/src/sheet_read.rs b/crates/xlsx/src/sheet_read.rs
+index 54aec55ba26d271b6a2faccb745103d5c568eb49..9fda6b52d5613f82bb4b4e482770082c2af1b257 100644
+--- a/crates/xlsx/src/sheet_read.rs
++++ b/crates/xlsx/src/sheet_read.rs
+@@ -1121,6 +1121,7 @@ mod tests {
+             known_function: None,
+             python: Default::default(),
+             chart_parts: vec![],
++            drawing: None,
+             cells: 0,
+             shared_formula_bytes: 0,
+             legacy_formulas: vec![],
+diff --git a/crates/xlsx/src/sheet_write.rs b/crates/xlsx/src/sheet_write.rs
+index 99ad6cadb98d180a6f22fc8807de5abf8d82f4f2..5df5a26c0d47c3b7d982ebcc0ce76ada7c76d030 100644
+--- a/crates/xlsx/src/sheet_write.rs
++++ b/crates/xlsx/src/sheet_write.rs
+@@ -431,12 +431,15 @@ fn write_sheet_notes_frag(
+ }
+ 
+ fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut Rels, out: &mut Out) -> Option<String> {
+-    if sheet.images.is_empty() && sheet.charts.is_empty() && sheet.shapes.is_empty() {
++    let kept = sheet.preserved.as_deref().map(|p| &p.drawing);
++    let unshown = kept.is_some_and(|k| k.objects.iter().any(|o| o.read_as == gridcraft_model::ReadAs::Unshown));
++    if sheet.images.is_empty() && sheet.charts.is_empty() && sheet.shapes.is_empty() && !unshown {
+         return None;
+     }
+     out.drawings += 1;
+     let dn = out.drawings;
+     let mut drels = Rels::default();
++    drels.reserve(kept.into_iter().flat_map(|k| &k.rels).map(|r| r.id.clone()));
+     let mut objs: Vec<Obj<'_>> = vec![];
+     for img in &sheet.images {
+         if img.data.is_empty() {
+@@ -477,7 +480,11 @@ fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut R
+     for sh in &sheet.shapes {
+         objs.push(Obj::Shape(sh));
+     }
+-    out.part(&format!("xl/drawings/drawing{dn}.xml"), Some(CT_DRAWING), crate::drawing::write_drawing(sheet, &wb.theme, &objs).into_bytes());
++    let (xml, used) = crate::drawing::write_drawing(sheet, &wb.theme, &objs);
++    if let Some(kept) = kept {
++        crate::passthrough::write_drawing_rels(kept, &used, &mut drels, out);
++    }
++    out.part(&format!("xl/drawings/drawing{dn}.xml"), Some(CT_DRAWING), xml.into_bytes());
+     if !drels.is_empty() {
+         out.part(&format!("xl/drawings/_rels/drawing{dn}.xml.rels"), None, drels.xml().into_bytes());
+     }
+diff --git a/crates/xlsx/src/tests.rs b/crates/xlsx/src/tests.rs
+index 7308ad5f6b3da64cefabd21a40314ea6f10fbe75..ee9a97fd97ed1f7669747b5597fb3520f48ea2fa 100644
+--- a/crates/xlsx/src/tests.rs
++++ b/crates/xlsx/src/tests.rs
+@@ -18,6 +18,7 @@ mod extlist;
+ mod fixtures;
+ mod google_sheets_dummy;
+ mod ink_roundtrip;
++mod kept_objects;
+ mod literal_category_roundtrip;
+ mod locale_numfmt;
+ mod malformed;
+diff --git a/crates/xlsx/src/tests/kept_objects.rs b/crates/xlsx/src/tests/kept_objects.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0efcf3daba920c9d3f934fae1f6055791a897a9
+--- /dev/null
++++ b/crates/xlsx/src/tests/kept_objects.rs
+@@ -0,0 +1,168 @@
++//! Drawing objects come back from a save as the file had them, with what the user changed.
++
++use std::io::Read as _;
++use std::sync::Arc;
++
++use gridcraft_core::CellRef;
++use gridcraft_model::{Color, Sheet, Workbook};
++
++use super::minimal;
++use crate::{read_xlsx, write_xlsx};
++
++const ROOT: &str = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#;
++const REL: &str = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
++const PICTURE: &str = r#"<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="7" name="그림 1" descr="logo"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId3"/><a:srcRect l="10000" t="5000"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm rot="900000"><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>"#;
++const TEXT_BOX: &str = r#"<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="4" name="TextBox 3"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:ln w="25400" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"><a:shade val="50000"/></a:schemeClr></a:solidFill><a:prstDash val="dash"/></a:ln></xdr:spPr><xdr:style><a:lnRef idx="0"/></xdr:style><xdr:txBody><a:bodyPr vert="eaVert" lIns="1"/><a:lstStyle/><a:p><a:r><a:rPr lang="ko-KR" b="1"/><a:t>굵게</a:t></a:r><a:r><a:rPr lang="ko-KR"/><a:t> 보통</a:t></a:r></a:p></xdr:txBody></xdr:sp>"#;
++const CONNECTOR: &str = r#"<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="9" name="직선 화살표 연결선 8"/><xdr:cNvCxnSpPr><a:stCxn id="4" idx="2"/></xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr><a:xfrm flipV="1"><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="bentConnector3"><a:avLst/></a:prstGeom><a:ln><a:tailEnd type="triangle"/></a:ln></xdr:spPr></xdr:cxnSp>"#;
++const GROUP: &str = r#"<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="12" name="그룹 11"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/><a:chOff x="0" y="0"/><a:chExt cx="100" cy="100"/></a:xfrm></xdr:grpSpPr><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="13" name="안의 그림"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId5"/></xdr:blipFill><xdr:spPr/></xdr:pic></xdr:grpSp>"#;
++const SMART_ART: &str = r#"<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="14" name="다이어그램 13"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId8"/></a:graphicData></a:graphic></xdr:graphicFrame>"#;
++
++fn at(row: u32, object: &str) -> String {
++    let object = object.replacen("<a:blip ", &format!("<a:blip {REL} "), 1).replacen("<dgm:relIds ", &format!("<dgm:relIds {REL} "), 1);
++    format!(
++        r#"<xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>3</xdr:col><xdr:colOff>7</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>9</xdr:rowOff></xdr:to>{object}<xdr:clientData fPrintsWithSheet="0"/></xdr:twoCellAnchor>"#,
++        row + 3
++    )
++}
++
++fn open(anchors: &str) -> (Workbook, Vec<String>) {
++    let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
++    let sheet_rels = format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{office}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#);
++    let rels = format!(
++        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId3" Type="{office}/image" Target="../media/image1.png"/><Relationship Id="rId5" Type="{office}/image" Target="../media/image2.png"/><Relationship Id="rId8" Type="{office}/diagramData" Target="../diagrams/data1.xml"/><Relationship Id="rId6" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/drawing1.xml"/></Relationships>"#
++    );
++    let types = r#"<Default Extension="png" ContentType="image/png"/><Override PartName="/xl/diagrams/data1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"/><Override PartName="/xl/diagrams/drawing1.xml" ContentType="application/vnd.ms-office.drawingml.diagramDrawing+xml"/>"#;
++    let bytes = minimal(
++        r#"<sheetData/><drawing r:id="rId1"/>"#,
++        &[
++            ("xl/worksheets/_rels/sheet1.xml.rels", &sheet_rels),
++            ("xl/drawings/drawing1.xml", &format!("{ROOT}{anchors}</xdr:wsDr>")),
++            ("xl/drawings/_rels/drawing1.xml.rels", &rels),
++            ("xl/media/image1.png", "picture one"),
++            ("xl/media/image2.png", "picture two"),
++            ("xl/diagrams/data1.xml", r#"<dgm:dataModel xmlns:dgm="d"><dsp:dataModelExt xmlns:dsp="s" relId="rId6"/></dgm:dataModel>"#),
++            ("xl/diagrams/drawing1.xml", "<dsp:drawing xmlns:dsp=\"s\"/>"),
++        ],
++        "",
++        "",
++    );
++    let bytes = with_types(&bytes, types);
++    let (wb, report) = read_xlsx(&bytes).unwrap();
++    (wb, report.warnings)
++}
++
++/// The package with `types` added to its content types.
++fn with_types(package: &[u8], types: &str) -> Vec<u8> {
++    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(package)).unwrap();
++    let mut parts = Vec::new();
++    for i in 0..zip.len() {
++        let mut file = zip.by_index(i).unwrap();
++        let mut text = String::new();
++        file.read_to_string(&mut text).unwrap();
++        parts.push((file.name().unwrap().to_string(), text.replace("</Types>", &format!("{types}</Types>"))));
++    }
++    super::make_zip(&parts.iter().map(|(n, d)| (n.as_str(), d.as_bytes())).collect::<Vec<_>>())
++}
++
++fn part(bytes: &[u8], name: &str) -> String {
++    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
++    let mut text = String::new();
++    zip.by_name(name).unwrap_or_else(|e| panic!("{name}: {e}")).read_to_string(&mut text).unwrap();
++    text
++}
++
++fn drawing(wb: &Workbook) -> String {
++    let saved = part(&write_xlsx(wb).unwrap(), "xl/drawings/drawing1.xml");
++    without_declarations(&saved)
++}
++
++/// Without the namespace declarations, which each object brings along.
++fn without_declarations(xml: &str) -> String {
++    xml.split(" xmlns:").enumerate().map(|(i, s)| if i == 0 { s } else { s.splitn(3, '"').nth(2).unwrap_or_default() }).collect()
++}
++
++fn sheet(wb: &mut Workbook) -> &mut Sheet {
++    Arc::make_mut(&mut wb.sheets[0])
++}
++
++#[test]
++fn untouched_objects_come_back_as_they_were() {
++    for object in [PICTURE, TEXT_BOX, CONNECTOR, GROUP, SMART_ART] {
++        let (wb, _) = open(&at(2, object));
++        let saved = drawing(&wb);
++        let expected = without_declarations(&at(2, object)).replace("<xdr:twoCellAnchor", "").replace("rId3", "rId1");
++        assert!(saved.contains(&expected), "{saved}\n  has not\n{expected}");
++        // And again from the saved file.
++        let again = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap().0;
++        // (A picture the model holds takes the id its new relationship gets.)
++        assert_eq!(drawing(&again).replace("rId2", "rId1"), saved);
++    }
++}
++
++#[test]
++fn objects_the_model_does_not_know_keep_their_parts_and_their_place_among_the_others() {
++    let (wb, warnings) = open(&format!("{}{}{}{}", at(1, SMART_ART), at(5, TEXT_BOX), at(10, GROUP), at(15, PICTURE)));
++    assert_eq!((wb.sheets[0].shapes.len(), wb.sheets[0].images.len()), (1, 1));
++    assert_eq!(warnings[1..], [r#"sheet "Data": 2 drawing objects are not shown but stay in the file when it is saved: SmartArt, grouped shapes"#]);
++    let bytes = write_xlsx(&wb).unwrap();
++    let saved = part(&bytes, "xl/drawings/drawing1.xml");
++    let places: Vec<_> = ["다이어그램 13", "TextBox 3", "그룹 11", "그림 1"].map(|n| saved.find(n)).into();
++    assert!(places.is_sorted() && places[0].is_some(), "{saved}");
++    let rels = part(&bytes, "xl/drawings/_rels/drawing1.xml.rels");
++    // The data part names the drawing by its id.
++    assert!(rels.contains(r#"Id="rId6" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing""#), "{rels}");
++    let target = |id: &str| rels.split("<Relationship ").find(|r| r.contains(&format!("Id=\"{id}\""))).and_then(|r| r.split("Target=\"").nth(1)).and_then(|r| r.split('"').next()).unwrap().to_string();
++    assert!(part(&bytes, target("rId8").trim_start_matches('/')).contains("relId=\"rId6\""));
++    assert_eq!(part(&bytes, target("rId5").trim_start_matches('/')), "picture two");
++}
++
++#[test]
++fn a_moved_object_keeps_everything_but_its_place() {
++    let (mut wb, _) = open(&format!("{}{}", at(2, PICTURE), at(2, GROUP)));
++    for anchor in sheet(&mut wb).object_anchors_mut() {
++        anchor.cell = CellRef::new(anchor.cell.row + 4, 0);
++    }
++    let saved = drawing(&wb);
++    assert_eq!(saved.matches("<xdr:row>6</xdr:row>").count(), 2, "{saved}");
++    assert!(saved.contains(r#"rot="900000""#) && saved.contains("srcRect") && saved.contains(r#"<a:chExt cx="100""#) && saved.contains(r#"fPrintsWithSheet="0""#));
++}
++
++#[test]
++fn a_changed_shape_keeps_what_did_not_change() {
++    let (mut wb, _) = open(&at(2, TEXT_BOX));
++    sheet(&mut wb).shapes[0].text = "새 글".into();
++    let saved = drawing(&wb);
++    assert!(saved.contains("새 글") && !saved.contains("보통") && saved.contains(r#"vert="eaVert""#), "{saved}");
++    for kept in ["TextBox 3", r#"<a:ln w="25400" cmpd="sng">"#, r#"prstDash val="dash""#, "lnRef", r#"<a:schemeClr val="lt1"/></a:solidFill><a:ln"#] {
++        assert!(saved.contains(kept), "{kept}: {saved}");
++    }
++    sheet(&mut wb).shapes[0].line = Color::Rgb(0x01_02_03);
++    sheet(&mut wb).shapes[0].rotation = 90.0;
++    let saved = drawing(&wb);
++    assert!(saved.contains(r#"<a:ln w="25400" cmpd="sng"><a:solidFill><a:srgbClr val="010203"/></a:solidFill><a:prstDash"#) && saved.contains(r#"rot="5400000""#), "{saved}");
++}
++
++#[test]
++fn deleted_objects_are_gone_and_new_ones_get_ids_of_their_own() {
++    let (mut wb, _) = open(&format!("{}{}", at(2, PICTURE), at(8, CONNECTOR)));
++    let sh = sheet(&mut wb);
++    sh.images.clear();
++    let mut new = sh.shapes[0].clone();
++    new.id = 99;
++    sh.shapes.push(new);
++    let saved = drawing(&wb);
++    assert!(!saved.contains("xdr:pic") && saved.contains(r#"<xdr:cNvPr id="9" name="직선 화살표 연결선 8"/>"#) && saved.contains(r#"<xdr:cNvPr id="10""#), "{saved}");
++}
++
++#[test]
++fn hidden_objects_stay_hidden_and_the_doubles_of_form_controls_go() {
++    let hidden = TEXT_BOX.replace(r#"name="TextBox 3""#, r#"name="TextBox 3" hidden="1""#);
++    let double = CONNECTOR.replace(
++        r#"연결선 8"/>"#,
++        r#"연결선 8" hidden="1"><a:extLst><a:ext uri="{63B3BB69-23CF-44E3-9099-C40C66FF867C}"><a14:compatExt xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" spid="_x0000_s1025"/></a:ext></a:extLst></xdr:cNvPr>"#,
++    );
++    let (wb, _) = open(&format!("{}{}", at(2, &hidden), at(8, &double)));
++    assert!(wb.sheets[0].shapes.is_empty());
++    let saved = drawing(&wb);
++    assert!(saved.contains(r#"hidden="1""#) && !saved.contains("compatExt") && !saved.contains("cxnSp"), "{saved}");
++}
+diff --git a/crates/xlsx/src/write.rs b/crates/xlsx/src/write.rs
+index 96cd4e703f5e9843a2573e70e0076fba3793f779..7af4494396226fcfc836c11780819760fc73992e 100644
+--- a/crates/xlsx/src/write.rs
++++ b/crates/xlsx/src/write.rs
+@@ -33,12 +33,25 @@ pub const NS_THREADED: &str = "http://schemas.microsoft.com/office/spreadsheetml
+ #[derive(Default)]
+ pub struct Rels {
+     items: Vec<(String, String, String, bool)>,
++    /// Ids of a kept drawing: its parts name some of them, so they are not given to anything else.
++    reserved: std::collections::HashSet<String>,
+ }
+ 
+ impl Rels {
++    fn free_id(&self) -> String {
++        let taken = |id: &String| self.reserved.contains(id) || self.items.iter().any(|(other, ..)| other == id);
++        (self.items.len() + 1..).map(|n| format!("rId{n}")).find(|id| !taken(id)).unwrap_or_default()
++    }
++    pub fn reserve(&mut self, ids: impl IntoIterator<Item = String>) {
++        self.reserved.extend(ids);
++    }
++    /// Adds a relationship under its own (reserved) id.
++    pub fn add_as(&mut self, id: &str, ty: &str, target: &str, external: bool) {
++        self.items.push((crate::xml::esc_attr(id), crate::xml::esc_attr(ty), target.to_string(), external));
++    }
+     /// Adds a relationship of type `kind` (last segment, e.g. `worksheet`); returns its id.
+     pub fn add(&mut self, kind: &str, target: &str) -> String {
+-        let id = format!("rId{}", self.items.len() + 1);
++        let id = self.free_id();
+         let ty = match kind {
+             "core-properties" => "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties".to_string(),
+             // The VBA project relationship lives in the Microsoft-documented namespace, not the
+@@ -50,19 +63,19 @@ impl Rels {
+         id
+     }
+     pub fn add_external(&mut self, kind: &str, target: &str) -> String {
+-        let id = format!("rId{}", self.items.len() + 1);
++        let id = self.free_id();
+         self.items.push((id.clone(), format!("{NS_REL}/{kind}"), target.to_string(), true));
+         id
+     }
+     /// Adds a Microsoft extension relationship with its complete namespace URI.
+     pub fn add_uri(&mut self, ty: &str, target: &str) -> String {
+-        let id = format!("rId{}", self.items.len() + 1);
++        let id = self.free_id();
+         self.items.push((id.clone(), ty.to_string(), target.to_string(), false));
+         id
+     }
+     /// Adds a relationship with its complete type URI, internal or external (kept content).
+     pub fn add_raw(&mut self, ty: &str, target: &str, external: bool) -> String {
+-        let id = format!("rId{}", self.items.len() + 1);
++        let id = self.free_id();
+         self.items.push((id.clone(), crate::xml::esc_attr(ty), target.to_string(), external));
+         id
+     }

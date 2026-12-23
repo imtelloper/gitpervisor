@@ -1,0 +1,3229 @@
+A day of office work loses nothing, and looks Korean where the interface is
+
+What was lost without a word:
+- Rows an applied filter hides are never deleted or filled: Delete Sheet Rows (keys, menus, ribbon), the fill handle, Series and Flash Fill work on
+  the rows that show. Deleting part of a hidden row is refused. A list of 30,000 rows goes in thousands of runs: heights move once, and
+  `adjust_deleted_rows` moves a formula past the runs above it in one step.
+- Sorting some columns of a list asks whether to extend the selection (`EngineError::Confirm`, answered in the question box of the macros;
+  Enter extends). The row of the filter's buttons is a heading, and under a filter only the rows that show are sorted. A message or question has the keyboard to itself (`SheetApp::is_asking`).
+- Merging cells that hold several values asks first; a single value is kept wherever it stands.
+- The total row of a table moves what stands below the table down, or is refused.
+- A copied cell goes into a merged cell once. A block of cells takes the merge away; values that a merge would hide are refused.
+- A formula that points at another sheet keeps the keyboard: its editor is there, undrawn.
+- What is typed over the title of a chart is the title; with a chart selected nothing typed goes to a cell.
+- TODAY, NOW, the date and time keys, headers and the year of a date typed without one go by the PC's clock, not UTC.
+Korean:
+- `aaa`, `aaaa`, and month and weekday names, 오전 and 오후 under `[$-412]` (`[$-411]` weekdays too). `[$-F800]` and `[$-F400]` follow the interface.
+- 2026년 1월 5일, 12월 30일, 오전 9:30 and ₩24,000 are values; 26/12/24 and \\24,000 too where the interface is Korean. Won, 0 decimals and
+  yyyy-mm-dd are its default formats (`region::korean_interface`, `format::in_region`).
+- The font box lists the installed fonts, Korean ones first, and takes any name.
+Smaller:
+- Columns nobody sized by hand widen for typed and pasted numbers and dates.
+- Ctrl+wheel zooms by 10% a notch in a browser. Only a double click hides the ribbon. Find and Replace say what came of it.
+
+---
+diff --git a/crates/calc/src/recalc.rs b/crates/calc/src/recalc.rs
+index 0b753821f991908f282abb99426ce0b34598ba5a..baa90c3bdab36e258923fa68a04e96846671b881 100644
+--- a/crates/calc/src/recalc.rs
++++ b/crates/calc/src/recalc.rs
+@@ -810,10 +810,9 @@ fn fill_spill(sheet: &mut gridcraft_model::Sheet, anchor: CellRef, range: RangeR
+ }
+ 
+ /// Current date-time as a serial (1900 system), from the system clock (browser clock on wasm).
+-/// UTC; the local offset isn't available without platform calls. Falls back to a fixed date only
+-/// when no clock is available.
++/// Local time, as in Excel. Falls back to a fixed date only when no clock is available.
+ pub fn now_serial() -> f64 {
+-    gridcraft_core::date::unix_now_ms().map_or(46302.5, gridcraft_core::date::serial_from_unix_ms)
++    gridcraft_core::date::local_now_ms().map_or(46302.5, gridcraft_core::date::serial_from_unix_ms)
+ }
+ 
+ /// Evaluates a formula in the context of a cell without storing it (conditional formats, data
+diff --git a/crates/chart/src/lib.rs b/crates/chart/src/lib.rs
+index 9092ef2c3e37e191ce4d26ea83755f9a59d70e7b..6f27d64ae2ee1fa47c1261a340d9d84542297536 100644
+--- a/crates/chart/src/lib.rs
++++ b/crates/chart/src/lib.rs
+@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
+ 
+ pub use axis::{Scale, format_number, nice_scale};
+ pub use raster::rasterize;
+-pub use render::{Swatch, legend_entries, render, supports_trendline};
++pub use render::{Swatch, legend_entries, render, supports_trendline, title_bottom};
+ pub use resolve::{default_palette, has_volatile_series, resolve, series_color};
+ pub use sparkline::render_sparkline;
+ 
+diff --git a/crates/chart/src/render.rs b/crates/chart/src/render.rs
+index 48259d4c2947c6d1a35d4bc96c94ee16dc083752..a4b06690e6ce53851b2ee777620f512907fddccd 100644
+--- a/crates/chart/src/render.rs
++++ b/crates/chart/src/render.rs
+@@ -215,6 +215,11 @@ pub(crate) fn sanitized(d: &ChartData) -> Cow<'_, ChartData> {
+     if needs_sanitizing(d) { Cow::Owned(apply_budget(sanitize(d))) } else { Cow::Borrowed(d) }
+ }
+ 
++/// How far down the title of a chart of this size reaches.
++pub fn title_bottom(w: f32, h: f32) -> f32 {
++    (w.min(h) * 0.04).clamp(2.0, 10.0) + TITLE_SIZE.min(h * 0.12).max(4.0) * 1.3 + 4.0
++}
++
+ /// Lays out and draws a chart into a `w`×`h` box at the origin. Empty for a degenerate box.
+ pub fn render(chart: &Chart, data: &ChartData, w: f32, h: f32, m: &dyn Measure) -> Vec<Prim> {
+     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 || w > 1e7 || h > 1e7 {
+diff --git a/crates/core/src/date.rs b/crates/core/src/date.rs
+index c44e63968f7c7bddf57b1b4c9645c7296ada0947..ed6294726decc8e922d252a66b103d9f3dacfca7 100644
+--- a/crates/core/src/date.rs
++++ b/crates/core/src/date.rs
+@@ -59,6 +59,21 @@ pub fn unix_now_ms() -> Option<f64> {
+     }
+ }
+ 
++/// What the clock on the wall shows now, as milliseconds since 1970 as if it were UTC: the time TODAY, NOW and the
++/// keys for the date and the time mean. The browser's own offset, so daylight saving time is in it.
++pub fn local_now_ms() -> Option<f64> {
++    #[cfg(not(target_arch = "wasm32"))]
++    let behind_utc = f64::from(chrono::Local::now().offset().utc_minus_local()) / 60.0;
++    #[cfg(target_arch = "wasm32")]
++    let behind_utc = js_sys::Date::new_0().get_timezone_offset();
++    unix_now_ms().map(|ms| wall_clock_ms(ms, behind_utc))
++}
++
++/// `ms` (UTC) on a clock that is `behind_utc` minutes behind UTC (-540 in Korea), as JavaScript states it.
++fn wall_clock_ms(ms: f64, behind_utc: f64) -> f64 {
++    ms - behind_utc * 60_000.0
++}
++
+ /// Date serial (1900 system, with fraction) for a Unix time in milliseconds.
+ pub fn serial_from_unix_ms(ms: f64) -> f64 {
+     25569.0 + ms / 86_400_000.0
+@@ -329,6 +344,22 @@ mod tests {
+         assert_eq!(days_in_month_in(s4, 1900, 2), 28);
+     }
+ 
++    /// 06:03 on 23 December in Korea is still the 22nd in UTC.
++    #[test]
++    fn the_wall_clock_is_the_local_one() {
++        let ms = 1_797_973_380_000.0; // 2026-12-22T21:03Z
++        let shown = |behind| {
++            let t = datetime_from_serial(DateSystem::D1900, serial_from_unix_ms(wall_clock_ms(ms, behind)) + 1e-9).unwrap();
++            (t.day, t.hour, t.minute)
++        };
++        assert_eq!(shown(-540.0), (23, 6, 3));
++        assert_eq!(shown(0.0), (22, 21, 3));
++        assert_eq!(shown(300.0), (22, 16, 3));
++        assert_eq!(shown(-330.0), (23, 2, 33));
++        let offset = f64::from(chrono::Local::now().offset().local_minus_utc()) * 1000.0;
++        assert!((local_now_ms().unwrap() - unix_now_ms().unwrap() - offset).abs() < 5_000.0);
++    }
++
+     #[test]
+     fn serial_from_unix_time() {
+         assert_eq!(serial_from_unix_ms(0.0), 25569.0);
+diff --git a/crates/core/src/parse.rs b/crates/core/src/parse.rs
+index ffad72c84962ac7b02b357f253c880b03933d4b6..7b5c23ae0a9e40f6d68784f09181f8ca5ee582a2 100644
+--- a/crates/core/src/parse.rs
++++ b/crates/core/src/parse.rs
+@@ -76,6 +76,14 @@ pub fn number_stored_as_text(s: &str) -> Option<f64> {
+ }
+ 
+ fn parse_numeric(t: &str, sys: DateSystem) -> Option<(f64, Option<&'static str>)> {
++    if let Some(t) = won_as_dollar(t) {
++        let won = |f| match f {
++            "\"$\"#,##0.00" => "\"₩\"#,##0.00",
++            "\"$\"#,##0" => "\"₩\"#,##0",
++            other => other,
++        };
++        return parse_numeric(&t, sys).map(|(n, f)| (n, f.map(won)));
++    }
+     // Parenthesised negatives: (100) = -100, and the accounting forms `$(100)` and `(5)%`.
+     if let Some(inner) = parenthesized(t) {
+         // Excel reads no sign and no nested parentheses inside: `(-5)`, `($-5)`, `((5))`.
+@@ -88,6 +96,16 @@ fn parse_numeric(t: &str, sys: DateSystem) -> Option<(f64, Option<&'static str>)
+     parse_unparenthesised(t, sys)
+ }
+ 
++/// An amount in won, with a dollar sign where `₩` stands: they are written alike (`₩24,000`, `-₩500`, `(₩500)`). The key for
++/// it on a Korean keyboard types a backslash, which many fonts show as `₩`.
++fn won_as_dollar(t: &str) -> Option<String> {
++    let at = t.find(|c: char| !matches!(c, '-' | '+' | '(' | ' '))?;
++    let sign = t.get(at..)?.chars().next()?;
++    let won = matches!(sign, '₩' | '￦') || (sign == '\\' && crate::region::korean_interface());
++    let rest = t.get(at + sign.len_utf8()..)?;
++    (won && !rest.contains('$')).then(|| format!("{}${rest}", t.get(..at).unwrap_or_default()))
++}
++
+ fn parse_unparenthesised(t: &str, sys: DateSystem) -> Option<(f64, Option<&'static str>)> {
+     if t.is_empty() {
+         return None;
+@@ -240,6 +258,45 @@ fn month_from_name(s: &str) -> Option<u32> {
+ }
+ 
+ /// Time part: `h:mm`, `h:mm:ss`, `h:mm:ss.000`, `h AM`, with optional AM/PM.
++/// `오전 9:30` and `오후 3:05:10`. The flag says whether it has seconds.
++fn parse_korean_time(t: &str) -> Option<(f64, bool)> {
++    let (rest, half) = t.strip_prefix("오전").map(|r| (r, "am")).or_else(|| t.strip_prefix("오후").map(|r| (r, "pm")))?;
++    let rest = rest.trim_start();
++    if !rest.ends_with(|c: char| c.is_ascii_digit()) || !rest.contains(':') {
++        return None;
++    }
++    parse_time(&format!("{rest} {half}")).map(|(time, seconds, _)| (time, seconds))
++}
++
++/// `2026년 1월 5일`, `26년 1월 5일`, `12월 30일` (this year) and `2026년 1월`. A month alone stays text: it is a heading more
++/// often than a date.
++fn parse_korean_date(t: &str, sys: DateSystem) -> Option<(f64, &'static str)> {
++    let number = |s: &str, digits: std::ops::RangeInclusive<usize>| {
++        let s = s.trim();
++        (digits.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i64>().ok())?
++    };
++    let (year, rest) = match t.split_once('년') {
++        Some((y, rest)) => (Some(number(y, 2..=4).filter(|_| y.trim().len() != 3).map(|n| if n < 100 { two_digit_year(n) } else { n })?), rest),
++        None => (None, t),
++    };
++    let (month, rest) = rest.split_once('월')?;
++    let month = number(month, 1..=2)?;
++    match (year, rest.trim()) {
++        (Some(year), "") => valid_ymd(sys, year, month, 1).map(|s| (s, "yyyy\"년\" m\"월\"")),
++        (None, "") => None,
++        (year, day) => {
++            let day = number(day.strip_suffix('일')?, 1..=2)?;
++            let format = if year.is_some() { "yyyy\"년\" m\"월\" d\"일\"" } else { "m\"월\" d\"일\"" };
++            valid_ymd(sys, year.unwrap_or_else(current_year), month, day).map(|s| (s, format))
++        }
++    }
++}
++
++/// The year two digits stand for: 1930 to 2029, as in Excel.
++fn two_digit_year(y: i64) -> i64 {
++    if y < 30 { 2000 + y } else { 1900 + y }
++}
++
+ fn parse_time(t: &str) -> Option<(f64, bool, bool)> {
+     let t = t.trim();
+     let lower = t.to_ascii_lowercase();
+@@ -281,6 +338,10 @@ fn parse_time(t: &str) -> Option<(f64, bool, bool)> {
+ 
+ fn parse_date(t: &str, sys: DateSystem) -> Option<(f64, &'static str)> {
+     let t = t.trim().trim_end_matches(',');
++    if let Some(date) = parse_korean_date(t, sys) {
++        return Some(date);
++    }
++    let korean = crate::region::korean_interface();
+     let num = |s: &str| {
+         let s = s.trim();
+         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+@@ -298,9 +359,18 @@ fn parse_date(t: &str, sys: DateSystem) -> Option<(f64, &'static str)> {
+         {
+             return valid_ymd(sys, y, m, d).map(|s| (s, "yyyy-mm-dd"));
+         }
++        // 26/12/24: the year comes first in Korea.
++        if korean
++            && a.len() <= 2
++            && c.len() <= 2
++            && let (Some(y), Some(m), Some(d)) = (num(a), num(b), num(c))
++            && let Some(s) = valid_ymd(sys, two_digit_year(y), m, d)
++        {
++            return Some((s, "yyyy-mm-dd"));
++        }
+         if let (Some(m), Some(d), Some(y)) = (num(a), num(b), num(c)) {
+             let y = if c.len() <= 2 { if y < 30 { 2000 + y } else { 1900 + y } } else { y };
+-            return valid_ymd(sys, y, m, d).map(|s| (s, "m/d/yyyy"));
++            return valid_ymd(sys, y, m, d).map(|s| (s, if korean { "yyyy-mm-dd" } else { "m/d/yyyy" }));
+         }
+         // 4-Mar-2026
+         if let (Some(d), Some(m), Some(y)) = (num(a), month_from_name(b), num(c)) {
+@@ -315,7 +385,7 @@ fn parse_date(t: &str, sys: DateSystem) -> Option<(f64, &'static str)> {
+         if let (Some(m), Some(d)) = (num(a), num(b)) {
+             let y = current_year();
+             if (1..=12).contains(&m) && (1..=31).contains(&d) {
+-                return valid_ymd(sys, y, m, d).map(|s| (s, "d-mmm"));
++                return valid_ymd(sys, y, m, d).map(|s| (s, if korean { "mm\"월\" dd\"일\"" } else { "d-mmm" }));
+             }
+             // m/yyyy
+             if (1..=12).contains(&m) && b.len() == 4 {
+@@ -362,7 +432,7 @@ fn valid_ymd(sys: DateSystem, y: i64, m: i64, d: i64) -> Option<f64> {
+ /// The year used for dates typed without one, from the system clock (browser clock on wasm).
+ /// Falls back to 2026 only when no clock is available.
+ pub fn current_year() -> i64 {
+-    if let Some(ms) = crate::date::unix_now_ms() {
++    if let Some(ms) = crate::date::local_now_ms() {
+         let days = (ms / 86_400_000.0).floor() as i64;
+         return crate::date::civil_from_days(days).0 as i64;
+     }
+@@ -381,6 +451,9 @@ fn parse_datetime(t: &str, sys: DateSystem) -> Option<(f64, Option<&'static str>
+         };
+         return Some((tf, Some(f)));
+     }
++    if let Some((tf, secs)) = parse_korean_time(t) {
++        return Some((tf, Some(if secs { "[$-412]AM/PM h:mm:ss" } else { "[$-412]AM/PM h:mm" })));
++    }
+     if let Some((d, f)) = parse_date(t, sys) {
+         return Some((d, Some(f)));
+     }
+@@ -390,11 +463,14 @@ fn parse_datetime(t: &str, sys: DateSystem) -> Option<(f64, Option<&'static str>
+     for (i, _) in t.match_indices(' ') {
+         let Some(b) = t.get(i + 1..) else { continue };
+         let bytes = b.as_bytes();
+-        if b.len() > 36 || !bytes.first().is_some_and(u8::is_ascii_digit) || !b.contains(':') {
++        let korean_half = b.starts_with("오전") || b.starts_with("오후");
++        if b.len() > 36 || !(korean_half || bytes.first().is_some_and(u8::is_ascii_digit)) || !b.contains(':') {
+             continue;
+         }
+-        if let (Some((d, _)), Some((tf, _, _))) = (t.get(..i).and_then(|a| parse_date(a, sys)), parse_time(b)) {
+-            return Some((d + tf, Some("m/d/yyyy h:mm")));
++        let time = if korean_half { parse_korean_time(b).map(|t| t.0) } else { parse_time(b).map(|t| t.0) };
++        if let (Some((d, _)), Some(tf)) = (t.get(..i).and_then(|a| parse_date(a, sys)), time) {
++            let korean = crate::region::korean_interface();
++            return Some((d + tf, Some(if korean { "yyyy-mm-dd h:mm" } else { "m/d/yyyy h:mm" })));
+         }
+     }
+     None
+@@ -408,6 +484,46 @@ mod tests {
+         parse_input(s, DateSystem::D1900)
+     }
+ 
++    fn read(text: &str) -> Option<(f64, &'static str)> {
++        let parsed = p(text);
++        if let Value::Number(n) = parsed.value { Some((n, parsed.format.unwrap_or("General"))) } else { None }
++    }
++
++    /// Dates, times and amounts as they are written in Korea. 46380 is 2026-12-24.
++    #[test]
++    fn korean_dates_times_and_amounts() {
++        for korean in [false, true] {
++            crate::region::set_korean_interface(korean);
++            assert_eq!(read("2026년 12월 24일"), Some((46380.0, "yyyy\"년\" m\"월\" d\"일\"")));
++            assert_eq!(read("26년12월24일"), Some((46380.0, "yyyy\"년\" m\"월\" d\"일\"")));
++            assert_eq!(read("2026년 12월"), Some((46357.0, "yyyy\"년\" m\"월\"")));
++            let this_year = serial_from_ymd(DateSystem::D1900, current_year(), 12, 30).unwrap();
++            assert_eq!(read("12월 30일"), Some((this_year, "m\"월\" d\"일\"")));
++            assert_eq!(read("오전 9:30"), Some((9.5 / 24.0, "[$-412]AM/PM h:mm")));
++            assert_eq!(read("오후 12:15:30"), Some((time_fraction(12.0, 15.0, 30.0), "[$-412]AM/PM h:mm:ss")));
++            assert_eq!(read("₩24,000"), Some((24000.0, "\"₩\"#,##0")));
++            assert_eq!(read("-₩1,500.50"), Some((-1500.5, "\"₩\"#,##0.00")));
++            assert_eq!(read("(￦500)"), Some((-500.0, "\"₩\"#,##0")));
++            for text in ["12월", "2026년", "3월 32일", "2월 30일", "13월 1일", "오전", "오전 회의", "오전 9시", "1월 5일 회의", "₩", "₩$5", "제1월 5일", "126년 1월 5일"] {
++                assert_eq!(read(text), None, "{text}");
++            }
++        }
++        // What only a Korean interface reads so.
++        crate::region::set_korean_interface(true);
++        assert_eq!(read("26/12/24"), Some((46380.0, "yyyy-mm-dd")));
++        assert_eq!(read("26-1-5"), Some((46027.0, "yyyy-mm-dd")));
++        assert_eq!(read("10/11/12"), read("2010-11-12"));
++        assert_eq!(read("12/24/2026"), Some((46380.0, "yyyy-mm-dd")));
++        assert_eq!(read("12/28").unwrap().1, "mm\"월\" dd\"일\"");
++        assert_eq!(read("2026-12-24 오전 9:30"), Some((46380.0 + 9.5 / 24.0, "yyyy-mm-dd h:mm")));
++        assert_eq!(read("\\24,000"), Some((24000.0, "\"₩\"#,##0")));
++        assert_eq!(read("\\\\server\\share"), None);
++        crate::region::set_korean_interface(false);
++        assert_eq!(read("10/11/12").unwrap(), (serial_from_ymd(DateSystem::D1900, 2012, 10, 11).unwrap(), "m/d/yyyy"));
++        assert_eq!(read("12/28").unwrap().1, "d-mmm");
++        assert_eq!(read("\\24,000"), None);
++    }
++
+     /// #2163: digits too many for a finite number don't make one (∞/∞ was NaN).
+     #[test]
+     fn overlong_digits_stay_text() {
+diff --git a/crates/core/src/region.rs b/crates/core/src/region.rs
+index 30632603c5823c19bd8501e6e4202ebe59829435..3ee1738407bfb1e51739472baa4d3de0a35ce997 100644
+--- a/crates/core/src/region.rs
++++ b/crates/core/src/region.rs
+@@ -637,6 +637,20 @@ pub fn all() -> &'static [&'static Region] {
+     &ALL
+ }
+ 
++thread_local! {
++    static KOREAN_INTERFACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Says that the interface is in Korean (or no longer is). It stands for the system's region, which a web page doesn't know:
++/// dates are read year first, and new dates, times and amounts look Korean. (A web page has one thread.)
++pub fn set_korean_interface(on: bool) {
++    KOREAN_INTERFACE.set(on);
++}
++
++pub fn korean_interface() -> bool {
++    KOREAN_INTERFACE.get()
++}
++
+ /// The default region, English (United States).
+ pub fn default_region() -> &'static Region {
+     &EN_US
+diff --git a/crates/engine/src/cmd/data.rs b/crates/engine/src/cmd/data.rs
+index b53db3d35388ba802e15568deb8b6fc75534718a..4c823cc84c3fe294bbcf17f4194b87dea8107542 100644
+--- a/crates/engine/src/cmd/data.rs
++++ b/crates/engine/src/cmd/data.rs
+@@ -232,6 +232,10 @@ fn guess_header(wb: &Workbook, sh: &Sheet, r: RangeRef) -> bool {
+     if r.height() < 2 {
+         return false;
+     }
++    // The row the filter's buttons are on.
++    if sh.autofilter.as_ref().is_some_and(|af| af.range.start.row == r.start.row && af.range.intersects(&r)) {
++        return true;
++    }
+     let mut votes = 0i32;
+     for c in r.start.col..=r.end.col {
+         let a = sh.value(CellRef::new(r.start.row, c));
+diff --git a/crates/engine/src/cmd/data/sort.rs b/crates/engine/src/cmd/data/sort.rs
+index 1ee850490974a71a89e74a5bb244bb9f09f46215..5ea6a61fd6c9f6da58157cc0e826c1a69de93e87 100644
+--- a/crates/engine/src/cmd/data/sort.rs
++++ b/crates/engine/src/cmd/data/sort.rs
+@@ -28,6 +28,41 @@ fn sort_target(s: &Session, p: &Json) -> Result<(usize, RangeRef)> {
+     Ok((sheet, data_range(s, p)?))
+ }
+ 
++/// What a sort of the selection works on when it is only some columns of a list: the same rows of the
++/// whole list. Sorting those columns alone leaves the other ones where they are, and names no longer
++/// belong to their amounts, so it is asked first (Excel's Sort Warning). `expand` is the answer; the
++/// result is `None` when there is nothing to ask, or when only the selection is wanted.
++fn expanded_selection(s: &Session, p: &Json, sheet: usize) -> Result<Option<RangeRef>> {
++    let d = s.doc()?;
++    let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
++    let selected = d.selection.current();
++    if p.get("range").is_some() || selected.is_single() || sh.table_at(d.selection.active).is_some() {
++        return Ok(None);
++    }
++    let Some(sel) = sh.used_range().and_then(|used| selected.intersection(&used)) else { return Ok(None) };
++    let holds = |c: &CellRef| !sh.value(*c).is_empty();
++    let first = CellRef::new(d.selection.active.row, d.selection.active.col);
++    let Some(inside) = Some(first).filter(|c| sel.contains(*c) && holds(c)).or_else(|| sh.cells.iter_range(sel).map(|(c, _)| c).find(holds)) else {
++        return Ok(None);
++    };
++    let list = super::current_region(sh, inside);
++    // Whole columns take the rows of the list: what stands above or below it is not part of it.
++    let rows = if selected.is_full_cols() { list } else { sel };
++    let whole = RangeRef::new(
++        CellRef::new(rows.start.row, sel.start.col.min(list.start.col)),
++        CellRef::new(rows.end.row, sel.end.col.max(list.end.col)),
++    );
++    let beside = |(c, _): (CellRef, &gridcraft_model::Cell)| !(sel.start.col..=sel.end.col).contains(&c.col) && holds(&c);
++    if !sh.cells.iter_range(whole).any(beside) {
++        return Ok(None);
++    }
++    match bool_param(p, "expand") {
++        Some(true) => Ok(Some(whole)),
++        Some(false) => Ok(None),
++        None => Err(EngineError::Confirm("There is data next to the selection. It is not selected, so it would not be sorted with it.".into())),
++    }
++}
++
+ /// The worksheet (index), range and header guess the Custom Sort dialog works on: the sheet named by
+ /// `sheet` or a `Sheet!` prefix on `range`, else the active one.
+ pub fn sort_context(s: &Session, p: &Json) -> Result<(usize, RangeRef, bool)> {
+@@ -36,8 +71,9 @@ pub fn sort_context(s: &Session, p: &Json) -> Result<(usize, RangeRef, bool)> {
+     let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+     let sel = d.selection.current();
+     // An explicit block wins over the table range, so a selected totals row can be sorted.
+-    let r = match sh.used_range() {
+-        Some(used) if p.get("range").is_none() && !sel.is_single() => sel.intersection(&used).unwrap_or(sel),
++    let r = match (expanded_selection(s, p, sheet)?, sh.used_range()) {
++        (Some(whole), _) => whole,
++        (None, Some(used)) if p.get("range").is_none() && !sel.is_single() => sel.intersection(&used).unwrap_or(sel),
+         _ => explicit,
+     };
+     Ok((sheet, r, bool_param(p, "header").unwrap_or_else(|| guess_header(&d.wb, sh, r))))
+@@ -45,6 +81,7 @@ pub fn sort_context(s: &Session, p: &Json) -> Result<(usize, RangeRef, bool)> {
+ 
+ pub(super) fn quick_sort(s: &mut Session, p: &Json, asc: bool) -> Result<Json> {
+     let (sheet, r) = sort_target(s, p)?;
++    let r = expanded_selection(s, p, sheet)?.unwrap_or(r);
+     let col = col_param(p.get("column"), r.start.col).unwrap_or(s.doc()?.selection.active.col).clamp(r.start.col, r.end.col);
+     let d = s.doc()?;
+     let sh = d.wb.sheet(sheet).ok_or(EngineError::NoDocument)?;
+@@ -130,9 +167,13 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
+             };
+             (v, color)
+         };
+-        let mut order: Vec<u32> = (0..n).collect();
++        // Under a filter only the rows that show are sorted, among their own places, as in Excel. The filter's marks stay
++        // where they are, so other records would show, and be edited and deleted, otherwise.
++        let hidden = if by_cols { Default::default() } else { crate::cmd::edit::filtered_rows(sh, body) };
++        let places: Vec<u32> = (0..n).filter(|i| !hidden.contains(&(body.start.row + i))).collect();
++        let mut sorted = places.clone();
+         let keyed: Vec<Vec<(Value, u32)>> = (0..n).map(|i| keys.iter().map(|k| key_val(i, k)).collect()).collect();
+-        order.sort_by(|&a, &b| {
++        sorted.sort_by(|&a, &b| {
+             for (ki, k) in keys.iter().enumerate() {
+                 let (va, ca) = &keyed[a as usize][ki];
+                 let (vb, cb) = &keyed[b as usize][ki];
+@@ -168,6 +209,10 @@ fn do_sort(s: &mut Session, sheet: usize, r: RangeRef, header: bool, keys: Vec<S
+             }
+             Ordering::Equal
+         });
++        let mut order: Vec<u32> = (0..n).collect();
++        for (place, line) in places.into_iter().zip(sorted) {
++            order[place as usize] = line;
++        }
+         if order.iter().enumerate().all(|(i, &o)| i as u32 == o) {
+             return Ok(Json::Null);
+         }
+diff --git a/crates/engine/src/cmd/edit.rs b/crates/engine/src/cmd/edit.rs
+index 93f834ecd36b97ee26195027f63ba64371ebcf33..1c8978a73fa89ddcfb8778b1c516a16c0d5d89b7 100644
+--- a/crates/engine/src/cmd/edit.rs
++++ b/crates/engine/src/cmd/edit.rs
+@@ -244,7 +244,7 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
+ // ---------------------------------------------------------------- clear
+ 
+ /// The rows of `range` an applied filter hides (rows hidden by hand are not among them).
+-fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collections::BTreeSet<u32> {
++pub(crate) fn filtered_rows(sh: &gridcraft_model::Sheet, range: RangeRef) -> std::collections::BTreeSet<u32> {
+     let spans = sh.filter_row_spans();
+     if spans.is_empty() {
+         return Default::default();
+diff --git a/crates/engine/src/cmd/edit/cell.rs b/crates/engine/src/cmd/edit/cell.rs
+index dfa3bf0deb0f72c5a7183808a3e86a4232608a95..46f2160d136e95494c1380f45fa0221bfe7f4d77 100644
+--- a/crates/engine/src/cmd/edit/cell.rs
++++ b/crates/engine/src/cmd/edit/cell.rs
+@@ -56,11 +56,11 @@ pub(crate) fn input_to_cell(input: &str, sheet: usize, at: CellRef, wb: &mut gri
+                 || f.starts_with("EOMONTH(")
+                 || f.starts_with("WORKDAY(")
+             {
+-                Some("m/d/yyyy")
++                Some(crate::cmd::format::format_code_for("Short Date"))
+             } else if f.starts_with("NOW(") {
+-                Some("m/d/yyyy h:mm")
++                Some(crate::cmd::format::in_region("m/d/yyyy h:mm", "yyyy-mm-dd h:mm"))
+             } else if f.starts_with("TIME(") {
+-                Some("h:mm AM/PM")
++                Some(crate::cmd::format::in_region("h:mm AM/PM", "[$-412]AM/PM h:mm"))
+             } else {
+                 None
+             };
+@@ -230,6 +230,7 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
+         cx.touch(sheet, at);
+         Ok(Json::Null)
+     })?;
++    crate::cmd::format::widen_for_entry(s, sheet, RangeRef::cell(at))?;
+     let v = s.doc()?.wb.sheet(sheet).map(|sh| sh.value(at)).unwrap_or_default();
+     Ok(json!({"cell": at.a1(), "value": v.display()}))
+ }
+diff --git a/crates/engine/src/cmd/edit/clipboard.rs b/crates/engine/src/cmd/edit/clipboard.rs
+index 2682f78b371ad856ee9d543549929910448658a7..981499e6f867e9382fdb4e36c7c08589e722af44 100644
+--- a/crates/engine/src/cmd/edit/clipboard.rs
++++ b/crates/engine/src/cmd/edit/clipboard.rs
+@@ -288,6 +288,11 @@ pub(super) enum What {
+ }
+ 
+ impl What {
++    /// Whether it writes values or formulas.
++    pub(super) fn writes_content(self) -> bool {
++        !matches!(self, What::Formats | What::Comments | What::Validation | What::ColumnWidths)
++    }
++
+     /// The `what` of `edit.pasteSpecial`.
+     pub(super) fn of(p: &Json) -> Result<What> {
+         Ok(match str_param(p, "what").unwrap_or("all") {
+diff --git a/crates/engine/src/cmd/edit/fill.rs b/crates/engine/src/cmd/edit/fill.rs
+index 869d5273b917ef9bba57ce19730166db69d71cbb..01000410196dcbbba54609b440a1bad1afea7ddb 100644
+--- a/crates/engine/src/cmd/edit/fill.rs
++++ b/crates/engine/src/cmd/edit/fill.rs
+@@ -65,8 +65,10 @@ pub(super) fn auto_fill(s: &mut Session, p: &Json) -> Result<Json> {
+     if !crate::fill::holds_source_in_corner(src, target) {
+         return Err(bad("edit.autoFill", "the target must contain the source in one of its corners"));
+     }
++    // A list under a filter fills the rows that show, as in Excel.
++    let skip = s.doc()?.wb.sheet(sheet).map(|sh| super::filtered_rows(sh, target)).unwrap_or_default();
+     edit(s, |cx| {
+-        crate::fill::fill(cx, sheet, src, target, mode)?;
++        crate::fill::fill_except(cx, sheet, src, target, mode, &skip)?;
+         *cx.sel = crate::Selection { active: src.start, anchor: src.start, ranges: vec![target.union(&src)] };
+         Ok(Json::Null)
+     })
+diff --git a/crates/engine/src/cmd/edit/paste_special.rs b/crates/engine/src/cmd/edit/paste_special.rs
+index 910823ad07e867198dfb49aa9ef05b35b705b356..6859bfa7267b487a2fa8671918e836842cc2e306 100644
+--- a/crates/engine/src/cmd/edit/paste_special.rs
++++ b/crates/engine/src/cmd/edit/paste_special.rs
+@@ -5,6 +5,24 @@ use super::{
+     target_sheet,
+ };
+ 
++/// The cells of an area that merged cells cover: nobody sees what they hold, but a total counts it and the file keeps it.
++#[derive(Default)]
++pub(super) struct Covered(Vec<RangeRef>);
++
++impl Covered {
++    pub(super) fn by(sh: &gridcraft_model::Sheet, area: RangeRef) -> Self {
++        Self(sh.merges.iter().filter(|m| m.intersects(&area)).copied().collect())
++    }
++
++    pub(super) fn hides(&self, c: CellRef) -> bool {
++        self.0.iter().any(|m| m.contains(c) && m.start != c)
++    }
++
++    pub(super) fn refused() -> EngineError {
++        EngineError::Other("Merged cells here would hide some of the pasted values. Unmerge them first, or paste somewhere else.".into())
++    }
++}
++
+ #[allow(clippy::cognitive_complexity)] // The command applies the selected paste mode in one atomic edit.
+ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
+     if let Some(text) = text_from_elsewhere(s, p) {
+@@ -22,6 +40,11 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
+     }
+     let dest_sheet = target_sheet(s, p)?;
+     let sel = s.doc()?.selection.current();
++    // A merged cell is one cell, whatever it covers: the copy goes into it once.
++    let sel = match s.doc()?.wb.sheet(dest_sheet).and_then(|sh| sh.merge_at(sel.start)) {
++        Some(m) if m == sel => RangeRef::cell(sel.start),
++        _ => sel,
++    };
+     let at = cell_param_on(s, p, "at", dest_sheet)?.unwrap_or(sel.start);
+     // Whole columns or rows paste whole (the copy keeps only their used part as its text), so
+     // what the destination columns hold further down is replaced too, as in Excel. The cells are
+@@ -111,7 +134,14 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
+     if cut_move && (transpose || skip_blanks || tiles_r > 1 || tiles_c > 1) {
+         return Err(EngineError::Other("The cut area can only be pasted as it is: paste it without Transpose or Skip Blanks, into one cell.".into()));
+     }
++    let whole_area = RangeRef::new(at, at.offset_clamped(i64::from(tiles_r * h) - 1, i64::from(tiles_c * w) - 1));
+     edit(s, |cx| {
++        // A block of cells takes away the merged cells it lands on (its own ones come with it). One copied cell goes into them.
++        let one_cell = h == 1 && w == 1;
++        if matches!(what, What::All | What::Formats) && !one_cell {
++            cx.sheet_mut(dest_sheet)?.merges.retain(|m| !whole_area.contains_range(m));
++        }
++        let covered = cx.wb.sheet(dest_sheet).map(|sh| Covered::by(sh, whole_area)).unwrap_or_default();
+         // Styles from another workbook must be re-interned.
+         let dest_name = cx.wb.sheet(dest_sheet).map(|sh| sh.name.clone()).unwrap_or_default();
+         let mut style_map = std::collections::HashMap::new();
+@@ -200,6 +230,12 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
+                     {
+                         continue;
+                     }
++                    if covered.hides(dest) {
++                        if one_cell || src_val.is_empty() || !what.writes_content() {
++                            continue;
++                        }
++                        return Err(Covered::refused());
++                    }
+                     let old = cx.wb.sheet(dest_sheet).and_then(|sh| sh.cell(dest)).cloned().unwrap_or_default();
+                     let old_picture = cx.wb.sheet(dest_sheet).and_then(|sh| sh.cell_pictures.get(&dest)).cloned();
+                     let mut new_picture = old_picture.clone();
+@@ -408,9 +444,10 @@ pub(super) fn paste_special(s: &mut Session, p: &Json) -> Result<Json> {
+         // Merged areas inside the copied block travel with it.
+         if matches!(what, What::All | What::Formats) && !transpose {
+             let merges: Vec<RangeRef> = src_sheet.merges.iter().filter(|m| src.contains_range(m)).copied().collect();
+-            for m in merges {
+-                let dr = at.row as i64 - src.start.row as i64;
+-                let dc = at.col as i64 - src.start.col as i64;
++            let tiles = (0..tiles_r).flat_map(|tr| (0..tiles_c).map(move |tc| (tr, tc)));
++            for (m, (tr, tc)) in tiles.flat_map(|tile| merges.iter().map(move |m| (*m, tile))) {
++                let dr = i64::from(at.row) + i64::from(tr * h) - i64::from(src.start.row);
++                let dc = i64::from(at.col) + i64::from(tc * w) - i64::from(src.start.col);
+                 if let (Some(a), Some(b)) = (m.start.offset(dr, dc), m.end.offset(dr, dc)) {
+                     let nm = RangeRef::new(a, b);
+                     let sh = cx.sheet_mut(dest_sheet)?;
+@@ -677,9 +714,18 @@ pub(crate) fn rewrite_all_formulas(wb: &mut gridcraft_model::Workbook, target: &
+ 
+ /// [`rewrite_all_formulas`] for several edits applied in order, visiting each formula once.
+ pub(crate) fn rewrite_all_formulas_many(wb: &mut gridcraft_model::Workbook, target: &str, edits: &[gridcraft_formula::adjust::Edit]) -> Result<()> {
+-    use gridcraft_formula::adjust::Edit;
+-    let adjust_all =
+-        |host: &str, expr: gridcraft_formula::Expr| edits.iter().fold(expr, |expr, e| gridcraft_formula::adjust::adjust(expr, host, target, e));
++    use gridcraft_formula::adjust::{Axis, Edit};
++    // The rows of a filtered list go as one run per visible block, from the last to the first.
++    let runs: Vec<(u32, u32)> =
++        edits.iter().map_while(|e| if let Edit::Delete { axis: Axis::Rows, at, count } = e { Some((*at, *count)) } else { None }).collect();
++    let descending = runs.is_sorted_by(|below, above| above.0.saturating_add(above.1) <= below.0);
++    let runs = Some(runs).filter(|r| r.len() == edits.len() && r.len() > 1 && descending);
++    let mut gone: Vec<u32> = runs.iter().flatten().rev().scan(0u32, |sum, r| Some(std::mem::replace(sum, *sum + r.1) + r.1)).collect();
++    gone.reverse();
++    let adjust_all = |host: &str, expr: gridcraft_formula::Expr| match &runs {
++        Some(runs) => gridcraft_formula::adjust::adjust_deleted_rows(expr, host, target, runs, &gone),
++        None => edits.iter().fold(expr, |expr, e| gridcraft_formula::adjust::adjust(expr, host, target, e)),
++    };
+     wb.rewrite_references(&|host, expr| adjust_all(host.name, expr));
+     // Rows and columns inserted or deleted on the target sheet move its legacy array ranges too
+     // (a cut moves its arrays itself).
+diff --git a/crates/engine/src/cmd/edit/paste_text.rs b/crates/engine/src/cmd/edit/paste_text.rs
+index c7fea6aaf2df8d95494c10f7dc5f1efcd81b3438..6601045ca379b1296d66cb220e9ef3e2a0aa3414 100644
+--- a/crates/engine/src/cmd/edit/paste_text.rs
++++ b/crates/engine/src/cmd/edit/paste_text.rs
+@@ -100,6 +100,8 @@ pub(super) fn paste_text(s: &mut Session, p: &Json, text: &str, how: TextPaste)
+     check_room(at, &rows)?;
+     let (h, w) = (rows.len(), width(&rows));
+     let html = html_cells(p, &rows, how.transpose);
++    let area = pasted_selection(at, h, w).current();
++    let covered = s.doc()?.wb.sheet(sheet).map(|sh| super::paste_special::Covered::by(sh, area)).unwrap_or_default();
+     edit(s, |cx| {
+         for (ri, row) in rows.iter().enumerate() {
+             for (ci, v) in row.iter().enumerate() {
+@@ -107,6 +109,12 @@ pub(super) fn paste_text(s: &mut Session, p: &Json, text: &str, how: TextPaste)
+                 if how.skip_blanks && v.is_empty() {
+                     continue;
+                 }
++                if covered.hides(c) {
++                    if v.is_empty() {
++                        continue;
++                    }
++                    return Err(super::paste_special::Covered::refused());
++                }
+                 let as_text = |wb: &gridcraft_model::Workbook| Cell {
+                     style: wb.sheet(sheet).map(|sh| sh.style_id(c)).unwrap_or_default(),
+                     ..Cell::value(gridcraft_core::cap_value(Value::text(v.as_str())))
+@@ -133,6 +141,7 @@ pub(super) fn paste_text(s: &mut Session, p: &Json, text: &str, how: TextPaste)
+         }
+         Ok(())
+     })?;
++    crate::cmd::format::widen_for_entry(s, sheet, area)?;
+     Ok(json!({"rows": h, "cols": w}))
+ }
+ 
+diff --git a/crates/engine/src/cmd/format.rs b/crates/engine/src/cmd/format.rs
+index 0525e922a6dc122075070bb756082a7a111e99f9..9107116e2cd6ce1e26a2e7e2ef14c43c81f0e857 100644
+--- a/crates/engine/src/cmd/format.rs
++++ b/crates/engine/src/cmd/format.rs
+@@ -144,7 +144,7 @@ pub fn specs() -> Vec<CommandSpec> {
+         ),
+         cmd!("home.accounting", "Accounting Number Format", ["Home", "Number"], None, "{range?, symbol?: \"$\"}", has_doc, accounting),
+         cmd!("home.percent", "Percent Style", ["Home", "Number"], Some("Ctrl+Shift+%"), "{range?}", has_doc, |s, p| set_fmt(s, p, "0%")),
+-        cmd!("home.comma", "Comma Style", ["Home", "Number"], None, "{range?}", has_doc, |s, p| set_fmt(s, p, COMMA)),
++        cmd!("home.comma", "Comma Style", ["Home", "Number"], None, "{range?}", has_doc, |s, p| set_fmt(s, p, format_code_for("Comma"))),
+         cmd!("home.increaseDecimal", "Increase Decimal", ["Home", "Number"], None, "{range?}", has_doc, |s, p| decimals(s, p, 1)),
+         cmd!("home.decreaseDecimal", "Decrease Decimal", ["Home", "Number"], None, "{range?}", has_doc, |s, p| decimals(s, p, -1)),
+         // Styles
+@@ -213,6 +213,14 @@ pub fn specs() -> Vec<CommandSpec> {
+ }
+ 
+ const ACCOUNTING: &str = "_(\"$\"* #,##0.00_);_(\"$\"* \\(#,##0.00\\);_(\"$\"* \"-\"??_);_(@_)";
++const ACCOUNTING_WON: &str = "_-\"₩\"* #,##0_-;-\"₩\"* #,##0_-;_-\"₩\"* \"-\"_-;_-@_-";
++const COMMA_KOREAN: &str = "_-* #,##0_-;-* #,##0_-;_-* \"-\"_-;_-@_-";
++
++/// The format Excel gives by default in the region the interface stands for: won have no decimals, dates go from the year down.
++pub fn in_region(english: &'static str, korean: &'static str) -> &'static str {
++    if gridcraft_core::region::korean_interface() { korean } else { english }
++}
++
+ const COMMA: &str = "_(* #,##0.00_);_(* \\(#,##0.00\\);_(* \"-\"??_);_(@_)";
+ 
+ /// Accounting Number Format with the currency symbol to use (Excel's own button takes the system
+@@ -224,6 +232,9 @@ fn accounting(s: &mut Session, p: &Json) -> Result<Json> {
+     if symbol.contains(['"', '\\']) || symbol.chars().any(char::is_control) {
+         return Err(bad("home.accounting", "the symbol can't contain a quote, a backslash or a control character"));
+     }
++    if p.get("symbol").is_none() {
++        return set_fmt(s, p, format_code_for("Accounting"));
++    }
+     set_fmt(s, p, &accounting_format(symbol))
+ }
+ 
+@@ -647,6 +658,23 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
+     if how != "unmerge" && s.doc()?.wb.sheet(sheet).is_some_and(|sh| sh.tables.iter().any(|t| ranges.iter().any(|r| t.range.intersects(r)))) {
+         return Err(EngineError::Other("You can't merge cells in a table.".into()));
+     }
++    // Only one value of each merged cell stays, so more than one is asked about first, as in Excel.
++    let merged = |r: &RangeRef| -> Vec<RangeRef> {
++        match how {
++            "unmerge" => vec![],
++            "across" => (r.start.row..=r.end.row).map(|row| RangeRef::new(CellRef::new(row, r.start.col), CellRef::new(row, r.end.col))).collect(),
++            _ => vec![*r],
++        }
++    };
++    if bool_param(p, "overwrite") != Some(true)
++        && how != "unmerge"
++        && let Some(sh) = s.doc()?.wb.sheet(sheet)
++    {
++        let several = |m: RangeRef| sh.cells.iter_range(m).filter(|(_, x)| x.has_content()).nth(1).is_some();
++        if ranges.iter().any(|r| several(*r) && merged(r).into_iter().any(several)) {
++            return Err(EngineError::Confirm("Merging cells keeps only the upper-left value and deletes the other values.".into()));
++        }
++    }
+     edit(s, |cx| {
+         let mut touched = Vec::new();
+         // Areas whose merging changes: a merged cell blocks a dynamic array's spill.
+@@ -655,6 +683,17 @@ fn merge(s: &mut Session, p: &Json, how: &str) -> Result<Json> {
+             let sh = cx.sheet_mut(sheet)?;
+             areas.extend(sh.merges.iter().filter(|m| m.intersects(r)));
+             sh.merges.retain(|m| !m.intersects(r));
++            // A single value that isn't the upper-left one is kept: it moves there.
++            for m in merged(r) {
++                let mut held = sh.cells.iter_range(m).filter(|(_, x)| x.has_content()).map(|(c, x)| (c, x.clone()));
++                if let (Some((c, cell)), None) = (held.next(), held.next())
++                    && c != m.start
++                {
++                    drop(held);
++                    sh.set_cell(m.start, cell);
++                    touched.push((sheet, m.start));
++                }
++            }
+             match how {
+                 "unmerge" => {}
+                 "across" => {
+@@ -720,16 +759,16 @@ pub fn format_code_for(name: &str) -> &str {
+     match name {
+         "General" => "General",
+         "Number" => "0.00",
+-        "Currency" => "\"$\"#,##0.00",
+-        "Accounting" => ACCOUNTING,
+-        "Short Date" => "m/d/yyyy",
++        "Currency" => in_region("\"$\"#,##0.00", "\"₩\"#,##0"),
++        "Accounting" => in_region(ACCOUNTING, ACCOUNTING_WON),
++        "Short Date" => in_region("m/d/yyyy", "yyyy-mm-dd"),
+         "Long Date" => "[$-F800]dddd, mmmm dd, yyyy",
+         "Time" => "[$-F400]h:mm:ss AM/PM",
+         "Percentage" => "0.00%",
+         "Fraction" => "# ?/?",
+         "Scientific" => "0.00E+00",
+         "Text" => "@",
+-        "Comma" => COMMA,
++        "Comma" => in_region(COMMA, COMMA_KOREAN),
+         other => other,
+     }
+ }
+@@ -759,10 +798,20 @@ fn set_fmt(s: &mut Session, p: &Json, code: &str) -> Result<Json> {
+ /// columns, text, General numbers (they round to fit), shrink-to-fit and merged cells don't widen,
+ /// and columns never narrow.
+ fn widen_for_numbers(s: &mut Session, p: &Json) -> Result<Json> {
+-    let sheet = target_sheet(s, p)?;
+-    let ranges = target_ranges(s, p)?;
++    let (sheet, ranges) = (target_sheet(s, p)?, target_ranges(s, p)?);
++    widen(s, sheet, &ranges, false)
++}
++
++/// The same after numbers, dates and amounts were typed or pasted as text into `range`. A typed General number widens
++/// its column too, for the digits before its decimal point: they can't be rounded away.
++pub(super) fn widen_for_entry(s: &mut Session, sheet: usize, range: RangeRef) -> Result<Json> {
++    widen(s, sheet, &[range], true)
++}
++
++fn widen(s: &mut Session, sheet: usize, ranges: &[RangeRef], entered: bool) -> Result<Json> {
+     let measure = s.text_width.clone();
+-    edit(s, |cx| {
++    let cx = s.doc()?;
++    let widen: Vec<(u32, f32)> = {
+         let Some(sh) = cx.wb.sheet(sheet) else { return Ok(Json::Null) };
+         let Some(used) = sh.used_range() else { return Ok(Json::Null) };
+         if sh.show_formulas {
+@@ -802,18 +851,19 @@ fn widen_for_numbers(s: &mut Session, p: &Json) -> Result<Json> {
+                     break;
+                 }
+                 budget -= 1;
+-                if !matches!(sh.value_ref(c), Some(gridcraft_core::Value::Number(_)))
+-                    || sh.cols.get(&c.col).is_some_and(|i| i.custom || i.hidden)
++                let Some(gridcraft_core::Value::Number(n)) = sh.value_ref(c) else { continue };
++                if sh.cols.get(&c.col).is_some_and(|i| i.custom || i.hidden)
+                     || in_merge(c)
+                 {
+                     continue;
+                 }
+                 let id = sh.style_id(c);
+                 let st = cx.wb.styles.get(id);
+-                if st.num_fmt.as_str() == "General" || st.align.shrink || st.align.h == HAlign::Fill {
++                let general = st.num_fmt.as_str() == "General";
++                if general && !entered || st.align.shrink || st.align.h == HAlign::Fill {
+                     continue;
+                 }
+-                let text = crate::display::cell_text(&cx.wb, sh, c);
++                let text = if general && n.abs() < 1e11 { format!("{:.0}", n.trunc()) } else { crate::display::cell_text(&cx.wb, sh, c) };
+                 let exact = measured.len() < EXACT_TEXT_WIDTHS;
+                 let w = *measured.entry((id, text)).or_insert_with_key(|(_, t)| match &measure {
+                     Some(m) => m(t, &st.font, exact),
+@@ -824,7 +874,12 @@ fn widen_for_numbers(s: &mut Session, p: &Json) -> Result<Json> {
+                 *e = e.max(w);
+             }
+         }
+-        let widen: Vec<(u32, f32)> = need.into_iter().filter(|&(c, w)| w > sh.col_width(c)).collect();
++        need.into_iter().filter(|&(c, w)| w > sh.col_width(c)).collect()
++    };
++    if widen.is_empty() {
++        return Ok(Json::Null);
++    }
++    edit(s, |cx| {
+         let sh = cx.sheet_mut(sheet)?;
+         for (c, w) in widen {
+             sh.cols.entry(c).or_default().size = Some(w.ceil().min(1785.0));
+@@ -928,7 +983,7 @@ mod tests {
+         s.new_workbook();
+         s.execute("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4]]})).unwrap();
+         s.execute("cell.set", json!({"cell": "D1", "input": "=SUM(A1:B2)"})).unwrap();
+-        s.execute("home.mergeAcross", json!({"range": "A1:B2"})).unwrap();
++        s.execute("home.mergeAcross", json!({"range": "A1:B2", "overwrite": true})).unwrap();
+         let v = |s: &mut crate::Session, a: &str| s.execute("cell.get", json!({"cell": a})).unwrap()["value"].clone();
+         assert_eq!(v(&mut s, "B1"), Json::Null);
+         assert_eq!(v(&mut s, "B2"), Json::Null);
+diff --git a/crates/engine/src/cmd/insert/table.rs b/crates/engine/src/cmd/insert/table.rs
+index 9cb6b720220d932e0312f786969be7aaaa74b7ba..b48df07b964fde6e43ed5ad8c74f3066763ebf29 100644
+--- a/crates/engine/src/cmd/insert/table.rs
++++ b/crates/engine/src/cmd/insert/table.rs
+@@ -163,6 +163,9 @@ pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json>
+     let (si, ti) = find_table(s, p)?;
+     let on = bool_param(p, "on");
+     edit(s, |cx| {
++        if which == "totals" && on != Some(false) {
++            room_for_totals(cx, si, ti)?;
++        }
+         let sh = cx.sheet_mut(si)?;
+         let Some(t) = sh.tables.get_mut(ti) else { return Ok(Json::Null) };
+         match which {
+@@ -212,6 +215,29 @@ pub(super) fn table_flag(s: &mut Session, p: &Json, which: &str) -> Result<Json>
+     })
+ }
+ 
++/// Moves what stands right below a table without a total row down, as Excel does: it is most often a row typed after the
++/// last one. Refused where that would tear a merged cell or another table.
++fn room_for_totals(cx: &mut crate::cmd::Ctx, si: usize, ti: usize) -> Result<()> {
++    let sh = cx.sheet_mut(si)?;
++    let Some(t) = sh.tables.get(ti) else { return Ok(()) };
++    let row = t.range.end.row.saturating_add(1);
++    if t.totals_row || row >= MAX_ROWS {
++        return Ok(());
++    }
++    let below = RangeRef::new(CellRef::new(row, t.range.start.col), CellRef::new(row, t.range.end.col));
++    let holds = |c: CellRef| sh.cells.get(c).is_some_and(gridcraft_model::Cell::has_content) || sh.comments.contains_key(&c) || sh.spill.contains_key(&c);
++    let merged = |m: &RangeRef| m.intersects(&below);
++    if !below.iter().any(holds) && !sh.merges.iter().any(merged) {
++        return Ok(());
++    }
++    let column = RangeRef::new(below.start, CellRef::new(MAX_ROWS - 1, below.end.col));
++    let torn = |m: &RangeRef| m.intersects(&column) && !(column.contains(m.start) && column.contains(m.end));
++    if sh.merges.iter().any(torn) {
++        return Err(EngineError::Other("A merged cell below the table is in the way of the total row. Unmerge it first.".into()));
++    }
++    crate::cmd::sheet::make_room(cx, si, below, gridcraft_formula::adjust::Axis::Rows)
++}
++
+ /// Writes the totals row cells (labels and SUBTOTAL formulas).
+ fn write_totals(sh: &mut Sheet, ti: usize) {
+     let Some(t) = sh.tables.get(ti).cloned() else { return };
+diff --git a/crates/engine/src/cmd/print/header_footer.rs b/crates/engine/src/cmd/print/header_footer.rs
+index 2dede3a2c32990719afb67b3023d8ff55bd816e4..dda5bb65e00503d61cdd3230a9f5495178b76ea0 100644
+--- a/crates/engine/src/cmd/print/header_footer.rs
++++ b/crates/engine/src/cmd/print/header_footer.rs
+@@ -21,8 +21,8 @@ pub struct HfContext {
+ /// Today's date and the current time as headers and footers show them (`&D`, `&T`).
+ pub fn hf_date_time(wb: &Workbook) -> (String, String) {
+     let now = gridcraft_core::date::serial_in_system(wb.date_system, gridcraft_calc::now_serial());
+-    let date = crate::display::format(&Value::Number(now.floor()), "m/d/yyyy", wb).text;
+-    let time = crate::display::format(&Value::Number(now), "h:mm AM/PM", wb).text;
++    let date = crate::display::format(&Value::Number(now.floor()), crate::cmd::format::format_code_for("Short Date"), wb).text;
++    let time = crate::display::format(&Value::Number(now), crate::cmd::format::in_region("h:mm AM/PM", "[$-412]AM/PM h:mm"), wb).text;
+     (date, time)
+ }
+ 
+diff --git a/crates/engine/src/cmd/sheet.rs b/crates/engine/src/cmd/sheet.rs
+index 48a39331db5269c5613d5ffccb1141a4b19cc9ea..a15474e4e78b19b14761acd61785fb9d94601415 100644
+--- a/crates/engine/src/cmd/sheet.rs
++++ b/crates/engine/src/cmd/sheet.rs
+@@ -353,7 +353,36 @@ fn delete_areas(s: &Session, p: &Json, axis: Axis) -> Result<Vec<(u32, u32)>> {
+             _ => merged.push((a, b)),
+         }
+     }
+-    Ok(merged.into_iter().rev().map(|(a, b)| (a, b - a + 1)).collect())
++    let mut areas: Vec<(u32, u32)> = merged.into_iter().rev().map(|(a, b)| (a, b - a + 1)).collect();
++    // The rows an applied filter hides stay, as in Excel: they are other people's rows, and nobody
++    // sees them go.
++    if axis == Axis::Rows
++        && let Some(sh) = s.doc()?.wb.sheet(target_sheet(s, p)?)
++        && !sh.filter_row_spans().is_empty()
++    {
++        areas = areas.into_iter().flat_map(|(at, count)| unfiltered_runs(sh, at, count).into_iter().rev()).collect();
++        if areas.is_empty() {
++            return Err(EngineError::Other("The filter hides every row you want to delete. Clear the filter first.".into()));
++        }
++    }
++    Ok(areas)
++}
++
++/// The runs `(first, count)` of the lines `at..at + count` that no applied filter hides, top to bottom.
++fn unfiltered_runs(sh: &Sheet, at: u32, count: u32) -> Vec<(u32, u32)> {
++    let end = at.saturating_add(count);
++    let mut runs = Vec::new();
++    let mut from = at;
++    for row in super::edit::filtered_rows(sh, RangeRef::rows(at, end.saturating_sub(1))) {
++        if row > from {
++            runs.push((from, row - from));
++        }
++        from = row.saturating_add(1);
++    }
++    if end > from {
++        runs.push((from, end - from));
++    }
++    runs
+ }
+ 
+ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
+@@ -373,10 +402,16 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
+                 Axis::Rows => sh.cells.delete_rows(&ascending),
+                 Axis::Cols => sh.cells.delete_cols(&ascending),
+             }
++            // The heights and hidden marks move once as well: a filtered list has a mark for every
++            // hidden row and an area for every visible one. Floating objects need them in between.
++            let lines = (axis == Axis::Rows && sh.object_anchors().next().is_none()).then(|| std::mem::take(&mut sh.rows));
+             // Last area first, so the earlier ones keep their positions.
+             for &(at, count) in &areas {
+                 shift_sheet_features(sh, axis, at, count, false);
+             }
++            if let Some(lines) = lines {
++                sh.rows = lines_after_delete(lines, &ascending);
++            }
+         }
+         let edits: Vec<Edit> = areas.iter().map(|&(at, count)| Edit::Delete { axis, at, count }).collect();
+         rewrite_many(cx, &name, &edits)?;
+@@ -387,6 +422,22 @@ fn delete_lines(s: &mut Session, p: &Json, axis: Axis) -> Result<Json> {
+     Ok(out)
+ }
+ 
++/// `lines` without the ones in `areas` (`(first, count)`, ascending), the later ones moved up.
++fn lines_after_delete<T>(lines: std::collections::BTreeMap<u32, T>, areas: &[(u32, u32)]) -> std::collections::BTreeMap<u32, T> {
++    let mut areas = areas.iter().copied().peekable();
++    let mut gone = 0u32;
++    let mut out = std::collections::BTreeMap::new();
++    for (k, v) in lines {
++        while let Some((_, count)) = areas.next_if(|&(at, count)| at.saturating_add(count) <= k) {
++            gone = gone.saturating_add(count);
++        }
++        if areas.peek().is_none_or(|&(at, _)| k < at) {
++            out.insert(k - gone, v);
++        }
++    }
++    out
++}
++
+ /// Reorders a contiguous block of whole columns without replacing the destination columns.
+ /// `before` is a boundary in the original sheet: moving B:C before E produces A,D,B,C,E.
+ fn move_columns(s: &mut Session, p: &Json) -> Result<Json> {
+@@ -519,38 +570,42 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
+         "column" | "entireColumn" => return insert_lines(s, &json!({"cols": RangeRef::cols(r.start.col, r.end.col).a1()}), Axis::Cols),
+         _ => {}
+     }
+-    let e = Edit::InsertCells { axis: if shift == "right" { Axis::Cols } else { Axis::Rows }, range: r };
+     let sheet = target_sheet(s, p)?;
+-    if let Some(sh) = s.doc()?.wb.sheet(sheet) {
+-        check_table_shift(sh, &e)?;
+-        // Refuse to push data off the sheet: cells in the last `width`/`height` positions would be dropped.
+-        let doomed = if shift == "right" {
+-            RangeRef::new(CellRef::new(r.start.row, r.start.col.max(MAX_COLS.saturating_sub(r.width()))), CellRef::new(r.end.row, MAX_COLS - 1))
+-        } else {
+-            RangeRef::new(CellRef::new(r.start.row.max(MAX_ROWS.saturating_sub(r.height())), r.start.col), CellRef::new(MAX_ROWS - 1, r.end.col))
+-        };
+-        if sh.cells.iter_range(doomed).any(|(_, x)| x.has_content()) {
+-            return Err(EngineError::Other("To prevent possible loss of data, Sheetvisor cannot shift nonblank cells off of the worksheet.".into()));
+-        }
+-    }
+-    let right = shift == "right";
+     let out = edit(s, |cx| {
+-        let sh = cx.sheet_mut(sheet)?;
+-        if right {
+-            sh.cells.shift_cols_in_rows(r.start.row, r.end.row, r.start.col, r.width() as i64);
+-        } else {
+-            sh.cells.shift_rows_in_cols(r.start.col, r.end.col, r.start.row, r.height() as i64);
+-        }
+-        shift_cell_features(sh, &e);
+-        let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
+-        rewrite(cx, &name, &e)?;
+-        cx.structural = true;
++        make_room(cx, sheet, r, if shift == "right" { Axis::Cols } else { Axis::Rows })?;
+         Ok(Json::Null)
+     })?;
+     cancel_copy_mode(s);
+     Ok(out)
+ }
+ 
++/// Empties the cells of `r` by moving them and what lies below them down (`Axis::Rows`) or to the right.
++pub(super) fn make_room(cx: &mut Ctx, sheet: usize, r: RangeRef, axis: Axis) -> Result<()> {
++    let e = Edit::InsertCells { axis, range: r };
++    let right = axis == Axis::Cols;
++    let sh = cx.sheet_mut(sheet)?;
++    check_table_shift(sh, &e)?;
++    // Refuse to push data off the sheet: cells in the last `width`/`height` positions would be dropped.
++    let doomed = if right {
++        RangeRef::new(CellRef::new(r.start.row, r.start.col.max(MAX_COLS.saturating_sub(r.width()))), CellRef::new(r.end.row, MAX_COLS - 1))
++    } else {
++        RangeRef::new(CellRef::new(r.start.row.max(MAX_ROWS.saturating_sub(r.height())), r.start.col), CellRef::new(MAX_ROWS - 1, r.end.col))
++    };
++    if sh.cells.iter_range(doomed).any(|(_, x)| x.has_content()) {
++        return Err(EngineError::Other("To prevent possible loss of data, Sheetvisor cannot shift nonblank cells off of the worksheet.".into()));
++    }
++    if right {
++        sh.cells.shift_cols_in_rows(r.start.row, r.end.row, r.start.col, r.width() as i64);
++    } else {
++        sh.cells.shift_rows_in_cols(r.start.col, r.end.col, r.start.row, r.height() as i64);
++    }
++    shift_cell_features(sh, &e);
++    let name = cx.wb.sheet(sheet).map(|s| s.name.clone()).unwrap_or_default();
++    rewrite(cx, &name, &e)?;
++    cx.structural = true;
++    Ok(())
++}
++
+ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
+     let shift = str_param(p, "shift").unwrap_or("up");
+     let r = target_range(s, p)?;
+@@ -562,6 +617,10 @@ fn delete_cells(s: &mut Session, p: &Json) -> Result<Json> {
+     let e = Edit::DeleteCells { axis: if shift == "left" { Axis::Cols } else { Axis::Rows }, range: r };
+     let sheet = target_sheet(s, p)?;
+     if let Some(sh) = s.doc()?.wb.sheet(sheet) {
++        // Part of a hidden row would go with them, and the rest of its row would stay.
++        if !super::edit::filtered_rows(sh, r).is_empty() {
++            return Err(EngineError::Other("A filter hides some of these cells. Delete entire rows, or clear the filter first.".into()));
++        }
+         check_table_shift(sh, &e)?;
+     }
+     let left = shift == "left";
+diff --git a/crates/engine/src/fill.rs b/crates/engine/src/fill.rs
+index a43fa6e81ba420766bfc75e23f7d0d40c9cf0688..765709866a73a13b5bb3e2d73a9ddf0af138e6c1 100644
+--- a/crates/engine/src/fill.rs
++++ b/crates/engine/src/fill.rs
+@@ -231,7 +231,11 @@ pub fn fill_except(
+                 let c = if vertical { CellRef::new(src.start.row + i, lane) } else { CellRef::new(lane, src.start.col + i) };
+                 (c, sh.cell(c).cloned())
+             })
++            .filter(|(c, _)| !vertical || !skip_rows.contains(&c.row))
+             .collect();
++        if src_cells.is_empty() {
++            continue;
++        }
+         let mut targets: Vec<CellRef> = if vertical {
+             let rows: Vec<u32> =
+                 if forward { (src.end.row + 1..=target.end.row).collect() } else { (target.start.row..src.start.row).rev().collect() };
+@@ -751,15 +755,17 @@ pub fn series(cx: &mut Ctx, sheet: usize, options: SeriesOptions<'_>) -> Result<
+     let SeriesOptions { range: r, rows, kind, step, stop, unit } = options;
+     let sys = cx.wb.date_system;
+     let Some(sh) = cx.wb.sheet(sheet) else { return Ok(()) };
+-    let lanes: Vec<u32> = if rows { (r.start.row..=r.end.row).collect() } else { (r.start.col..=r.end.col).collect() };
+-    let len = if rows { r.width() } else { r.height() };
++    let hidden = crate::cmd::edit::filtered_rows(sh, r);
++    let shown = (r.start.row..=r.end.row).filter(|row| !hidden.contains(row));
++    let lanes: Vec<u32> = if rows { shown.clone().collect() } else { (r.start.col..=r.end.col).collect() };
++    let places: Vec<u32> = if rows { (r.start.col + 1..=r.end.col).collect() } else { shown.filter(|row| *row > r.start.row).collect() };
+     let mut writes = Vec::new();
+     for lane in lanes {
+         let first_cell = if rows { CellRef::new(lane, r.start.col) } else { CellRef::new(r.start.row, lane) };
+         let Some(start) = sh.value(first_cell).as_f64() else { continue };
+         let style = sh.style_id(first_cell);
+         let mut v = start;
+-        for i in 1..len {
++        for (i, place) in (1u32..).zip(places.iter().copied()) {
+             let prev = v;
+             v = match kind {
+                 "growth" => v * step,
+@@ -782,7 +788,7 @@ pub fn series(cx: &mut Ctx, sheet: usize, options: SeriesOptions<'_>) -> Result<
+             {
+                 break;
+             }
+-            let c = if rows { CellRef::new(lane, r.start.col + i) } else { CellRef::new(r.start.row + i, lane) };
++            let c = if rows { CellRef::new(lane, place) } else { CellRef::new(place, lane) };
+             writes.push((c, Cell { value: Value::number(round15(v)), formula: None, style, py: None }));
+         }
+     }
+@@ -819,10 +825,13 @@ pub fn flash_fill(cx: &mut Ctx, sheet: usize, at: CellRef) -> Result<usize> {
+     let mut examples = Vec::new();
+     let mut todo = Vec::new();
+     // Flash Fill works on the text cells show (a date as formatted, not its serial number).
++    let hidden = crate::cmd::edit::filtered_rows(sh, RangeRef::rows(top, bottom));
+     for r in top..=bottom {
+         let src = crate::display::cell_text(&cx.wb, sh, CellRef::new(r, src_col));
+         if sh.value(CellRef::new(r, at.col)).is_empty() {
+-            todo.push((r, src));
++            if !hidden.contains(&r) {
++                todo.push((r, src));
++            }
+         } else {
+             examples.push((src, crate::display::cell_text(&cx.wb, sh, CellRef::new(r, at.col))));
+         }
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index cd7c8b22a7fba242890ea6c8e8a472563b904611..d82cf3dc9e356b3c9fd24f8b430b4ae2c0131124 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -5100,7 +5100,7 @@ fn a_cut_moves_the_sources_notes_hyperlinks_and_merges() {
+     s.execute("cell.set", json!({"cell": "B1", "input": "y"})).unwrap();
+     s.execute("review.newNote", json!({"cell": "A1", "text": "note", "author": "Example"})).unwrap();
+     s.execute("insert.link", json!({"cell": "A1", "target": "https://example.com"})).unwrap();
+-    s.execute("home.mergeCells", json!({"range": "A1:B1"})).unwrap();
++    s.execute("home.mergeCells", json!({"range": "A1:B1", "overwrite": true})).unwrap();
+ 
+     s.execute("edit.cut", json!({"range": "A1:B1"})).unwrap();
+     s.execute("edit.paste", json!({"at": "D1"})).unwrap();
+@@ -7403,6 +7403,7 @@ mod csv_in_place;
+ mod chart_data;
+ mod controls;
+ mod equation;
++mod everyday;
+ mod json_golden;
+ mod macros;
+ mod objects;
+@@ -8251,8 +8252,8 @@ fn tables_never_hold_merged_cells() {
+ 
+     // A table over merged cells unmerges them; undo brings them back.
+     let mut s = base();
+-    s.execute("home.mergeCells", json!({"range": "A2:B2"})).unwrap();
+-    s.execute("home.mergeCells", json!({"range": "C3:D4"})).unwrap();
++    s.execute("home.mergeCells", json!({"range": "A2:B2", "overwrite": true})).unwrap();
++    s.execute("home.mergeCells", json!({"range": "C3:D4", "overwrite": true})).unwrap();
+     s.execute("home.mergeCells", json!({"range": "F1:G1"})).unwrap();
+     s.execute("insert.table", json!({"range": "A1:C4"})).unwrap();
+     assert_eq!(merges(&s), vec![gridcraft_core::RangeRef::parse("F1:G1").unwrap()]);
+@@ -8263,7 +8264,7 @@ fn tables_never_hold_merged_cells() {
+     // Resizing a table over merged cells is refused, as in Excel; the merge stays.
+     let mut s = base();
+     s.execute("insert.table", json!({"range": "A1:B4", "name": "T"})).unwrap();
+-    s.execute("home.mergeCells", json!({"range": "C2:D2"})).unwrap();
++    s.execute("home.mergeCells", json!({"range": "C2:D2", "overwrite": true})).unwrap();
+     let e = s.execute("table.resize", json!({"table": "T", "range": "A1:C4"})).unwrap_err().to_string();
+     assert!(e.contains("can't overlap merged cells"), "{e}");
+     s.execute("home.unmergeCells", json!({"range": "C2:D2"})).unwrap();
+diff --git a/crates/engine/src/tests/everyday.rs b/crates/engine/src/tests/everyday.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f9a5825c283affa2e6aa0934a9f6615ddefe39a
+--- /dev/null
++++ b/crates/engine/src/tests/everyday.rs
+@@ -0,0 +1,395 @@
++//! What a day of office work does to a list: filter, delete, fill, sort, merge, total. Nothing that isn't on
++//! the screen may be lost, and what would be lost is asked about first.
++
++use gridcraft_core::Value;
++use serde_json::{Value as Json, json};
++
++use super::{s, v};
++use crate::{EngineError, Session};
++
++/// 이름 · 팀 · 점수 in A1:C11, the teams alternating; the filter shows 나 (rows 3, 5, 7, 9, 11).
++fn filtered() -> Session {
++    let mut s = s();
++    let mut rows = vec![json!(["이름", "팀", "점수"])];
++    for i in 1..=10 {
++        rows.push(json!([format!("사람{i}"), if i % 2 == 1 { "가" } else { "나" }, i * 10]));
++    }
++    s.execute("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
++    s.execute("selection.set", json!({"range": "A1:C1"})).unwrap();
++    s.execute("data.filter", json!({})).unwrap();
++    assert_eq!(s.execute("data.filterBy", json!({"column": "B", "values": ["나"]})).unwrap()["hiddenRows"], 5);
++    s
++}
++
++fn column(s: &Session, col: &str, rows: std::ops::RangeInclusive<u32>) -> Vec<String> {
++    rows.map(|r| v(s, &format!("{col}{r}")).display()).collect()
++}
++
++fn run(s: &mut Session, id: &str, params: Json) {
++    s.execute(id, params).unwrap();
++}
++
++#[test]
++fn deleting_rows_of_a_filtered_list_leaves_the_hidden_ones() {
++    for how in ["rows", "selection", "cells"] {
++        let mut s = filtered();
++        match how {
++            "rows" => run(&mut s, "home.deleteRows", json!({"rows": "3:11"})),
++            "selection" => {
++                run(&mut s, "selection.set", json!({"range": "3:11"}));
++                run(&mut s, "home.deleteRows", json!({}));
++            }
++            _ => run(&mut s, "home.deleteCells", json!({"range": "A3:C11", "shift": "row"})),
++        }
++        run(&mut s, "data.clearFilter", json!({}));
++        assert_eq!(column(&s, "A", 1..=7), ["이름", "사람1", "사람3", "사람5", "사람7", "사람9", ""], "{how}");
++        let sh = s.doc().unwrap().wb.active().unwrap();
++        assert!((0..11).all(|r| !sh.is_row_hidden(r)), "{how}");
++        run(&mut s, "edit.undo", json!({}));
++        run(&mut s, "edit.undo", json!({}));
++        assert_eq!(column(&s, "A", 10..=11), ["사람9", "사람10"]);
++    }
++    // Only hidden rows, and part of a hidden row: refused.
++    let mut s = filtered();
++    assert!(s.execute("home.deleteRows", json!({"rows": "4:4"})).is_err());
++    assert!(s.execute("home.deleteCells", json!({"range": "A3:A7", "shift": "up"})).is_err());
++    assert_eq!(column(&s, "A", 1..=11).len(), column(&filtered(), "A", 1..=11).iter().filter(|x| !x.is_empty()).count());
++    // Rows hidden by hand are deleted, as in Excel.
++    let mut s = self::s();
++    run(&mut s, "range.setValues", json!({"range": "A1", "values": [[1], [2], [3], [4]]}));
++    run(&mut s, "home.hideRows", json!({"rows": "2:2"}));
++    run(&mut s, "home.deleteRows", json!({"rows": "1:3"}));
++    assert_eq!(v(&s, "A1"), Value::number(4.0));
++}
++
++/// The formulas, heights and hidden rows after the deleted ones follow, in a long list as well.
++#[test]
++fn deleting_every_other_row_of_a_long_list_keeps_formulas_and_marks() {
++    let mut s = s();
++    let n = 4000u32;
++    let rows: Vec<Json> = (1..=n).map(|i| json!([if i % 2 == 0 { "나" } else { "가" }, i, format!("=B{}*2", i + 1)])).collect();
++    run(&mut s, "range.setValues", json!({"range": "A1", "values": [["팀", "번호", "두 배"]]}));
++    run(&mut s, "range.setValues", json!({"range": "A2", "values": rows}));
++    run(&mut s, "cell.set", json!({"cell": "E1", "input": format!("=SUM(B2:B{})", n + 1)}));
++    run(&mut s, "home.rowHeight", json!({"rows": "4000:4000", "height": 40}));
++    run(&mut s, "selection.set", json!({"range": "A1"}));
++    run(&mut s, "data.filter", json!({}));
++    run(&mut s, "data.filterBy", json!({"column": "A", "values": ["나"]}));
++    run(&mut s, "home.deleteRows", json!({"rows": format!("2:{}", n + 1)}));
++    run(&mut s, "data.clearFilter", json!({}));
++    assert_eq!(v(&s, "B2001"), Value::number(3999.0));
++    assert_eq!(v(&s, "C2001"), Value::number(7998.0));
++    assert_eq!(v(&s, "A2002"), Value::Empty);
++    assert_eq!(v(&s, "E1"), Value::number(4_000_000.0));
++    let sh = s.doc().unwrap().wb.active().unwrap();
++    assert_eq!(sh.row_height(2000), 40.0, "row 4000 (번호 3999) is row 2001 now");
++}
++
++#[test]
++fn filling_a_filtered_list_leaves_the_hidden_rows() {
++    let want = |s: &Session, col: &str, shown: [&str; 5]| {
++        for (i, r) in (2..=11).enumerate() {
++            let text = if r % 2 == 1 { shown[i / 2] } else { "" };
++            assert_eq!(v(s, &format!("{col}{r}")).display(), text, "{col}{r}");
++        }
++    };
++    let mut s = filtered();
++    run(&mut s, "cell.set", json!({"cell": "D3", "input": "확인"}));
++    run(&mut s, "edit.autoFill", json!({"source": "D3", "target": "D3:D11"}));
++    run(&mut s, "cell.set", json!({"cell": "E3", "input": "1"}));
++    run(&mut s, "cell.set", json!({"cell": "E5", "input": "2"}));
++    run(&mut s, "edit.autoFill", json!({"source": "E3:E5", "target": "E3:E11"}));
++    run(&mut s, "cell.set", json!({"cell": "F3", "input": "5"}));
++    run(&mut s, "edit.fillSeries", json!({"range": "F3:F11", "step": 1, "direction": "columns"}));
++    run(&mut s, "data.clearFilter", json!({}));
++    want(&s, "D", ["확인"; 5]);
++    want(&s, "E", ["1", "2", "3", "4", "5"]);
++    want(&s, "F", ["5", "6", "7", "8", "9"]);
++    // Formulas keep to their own rows.
++    let mut s = filtered();
++    run(&mut s, "cell.set", json!({"cell": "D3", "input": "=C3+1"}));
++    run(&mut s, "edit.autoFill", json!({"source": "D3", "target": "D3:D11"}));
++    run(&mut s, "data.clearFilter", json!({}));
++    want(&s, "D", ["21", "41", "61", "81", "101"]);
++}
++
++fn list() -> Session {
++    let mut s = s();
++    let rows = json!([["이름", "부서", "매출"], ["김", "가", 30], ["이", "나", 10], ["박", "다", 50], ["최", "라", 20], ["정", "마", 40]]);
++    run(&mut s, "range.setValues", json!({"range": "A1", "values": rows}));
++    s
++}
++
++#[test]
++fn sorting_one_column_of_a_list_asks_to_extend() {
++    for selection in ["C:C", "C2:C6", "C1:C6"] {
++        for id in ["data.sortDescending", "data.sort"] {
++            let mut s = list();
++            run(&mut s, "selection.set", json!({"range": selection}));
++            let e = s.execute(id, json!({})).unwrap_err();
++            assert!(matches!(e, EngineError::Confirm(_)), "{selection} {id}: {e}");
++            assert_eq!(column(&s, "C", 2..=6), ["30", "10", "50", "20", "40"]);
++        }
++        let mut s = list();
++        run(&mut s, "selection.set", json!({"range": selection}));
++        run(&mut s, "data.sortDescending", json!({"expand": true}));
++        assert_eq!(column(&s, "A", 1..=6), ["이름", "박", "정", "김", "최", "이"], "{selection}");
++        assert_eq!(column(&s, "C", 1..=6), ["매출", "50", "40", "30", "20", "10"], "{selection}");
++        let mut s = list();
++        run(&mut s, "selection.set", json!({"range": selection}));
++        run(&mut s, "data.sortDescending", json!({"expand": false}));
++        assert_eq!(column(&s, "A", 1..=6), ["이름", "김", "이", "박", "최", "정"], "{selection}");
++        assert_eq!(column(&s, "C", 1..=6), ["매출", "50", "40", "30", "20", "10"], "{selection}");
++    }
++    // One cell, the whole list and a column that stands alone: nothing to ask.
++    for selection in ["C3", "A1:C6", "A2:C6"] {
++        let mut s = list();
++        run(&mut s, "selection.set", json!({"range": selection}));
++        run(&mut s, "data.sortAscending", json!({"column": "C"}));
++        assert_eq!(column(&s, "A", 2..=6), ["이", "최", "김", "정", "박"], "{selection}");
++    }
++    let mut s = list();
++    run(&mut s, "range.setValues", json!({"range": "F1", "values": [[3], [1], [2]]}));
++    run(&mut s, "selection.set", json!({"range": "F1:F3"}));
++    run(&mut s, "data.sortAscending", json!({}));
++    assert_eq!(column(&s, "F", 1..=3), ["1", "2", "3"]);
++}
++
++/// The headings of a filtered list stay on top even when every column holds text.
++#[test]
++fn the_filter_row_is_a_heading() {
++    let mut s = s();
++    run(&mut s, "range.setValues", json!({"range": "A1", "values": [["이름", "부서"], ["최", "가"], ["김", "나"]]}));
++    run(&mut s, "selection.set", json!({"range": "A1"}));
++    run(&mut s, "data.filter", json!({}));
++    run(&mut s, "data.sortAscending", json!({}));
++    assert_eq!(column(&s, "A", 1..=3), ["이름", "김", "최"]);
++}
++
++#[test]
++fn merging_cells_with_several_values_asks_first() {
++    for id in ["home.mergeCenter", "home.mergeCells"] {
++        let mut s = s();
++        run(&mut s, "range.setValues", json!({"range": "C1", "values": [[1], [2], [3], [4]]}));
++        let e = s.execute(id, json!({"range": "C1:C4"})).unwrap_err();
++        assert!(matches!(e, EngineError::Confirm(_)), "{id}: {e}");
++        assert_eq!(column(&s, "C", 1..=4), ["1", "2", "3", "4"]);
++        assert!(s.doc().unwrap().wb.active().unwrap().merges.is_empty());
++        run(&mut s, id, json!({"range": "C1:C4", "overwrite": true}));
++        assert_eq!(column(&s, "C", 1..=4), ["1", "", "", ""]);
++        // Merged already: the button takes the merge away and asks nothing.
++        run(&mut s, "home.mergeCenter", json!({"range": "C1:C4"}));
++        assert!(s.doc().unwrap().wb.active().unwrap().merges.is_empty());
++    }
++    // One value is kept wherever it stands, and across asks about each row.
++    let mut s = s();
++    run(&mut s, "range.setValues", json!({"range": "A1", "values": [["", "제목"], ["가", ""], ["나", ""]]}));
++    run(&mut s, "home.mergeAcross", json!({"range": "A1:B3"}));
++    assert_eq!(column(&s, "A", 1..=3), ["제목", "가", "나"]);
++    assert_eq!(column(&s, "B", 1..=3), ["", "", ""]);
++    run(&mut s, "range.setValues", json!({"range": "D1", "values": [["가", "나"]]}));
++    assert!(matches!(s.execute("home.mergeAcross", json!({"range": "D1:E1"})), Err(EngineError::Confirm(_))));
++}
++
++/// TODAY and NOW show the clock of the PC, not UTC.
++#[test]
++fn today_and_now_are_local() {
++    use gridcraft_core::date::{local_now_ms, serial_from_unix_ms};
++    let now = || serial_from_unix_ms(local_now_ms().unwrap());
++    let mut s = s();
++    let before = now();
++    run(&mut s, "range.setValues", json!({"range": "A1", "values": [["=NOW()", "=TODAY()"]]}));
++    let after = now();
++    let at = |a: &str| v(&s, a).as_f64().unwrap();
++    assert!((before - 1e-6..=after + 1e-6).contains(&at("A1")), "{} not in {before}..{after}", at("A1"));
++    assert!(at("B1") == before.floor() || at("B1") == after.floor());
++}
++
++/// The row typed right below a table moves down; what refers to it follows.
++#[test]
++fn the_total_row_never_overwrites_a_row_below_the_table() {
++    let table = || {
++        let mut s = list();
++        run(&mut s, "insert.table", json!({"range": "A1:C6", "name": "표1"}));
++        run(&mut s, "range.setValues", json!({"range": "A7", "values": [["박민수", "총무팀", 900], ["", "", 7]]}));
++        run(&mut s, "cell.set", json!({"cell": "E1", "input": "=C7"}));
++        s
++    };
++    let mut s = table();
++    run(&mut s, "table.totalRow", json!({"table": "표1"}));
++    assert_eq!(column(&s, "C", 7..=9), ["150", "900", "7"]);
++    assert_eq!([v(&s, "A8"), v(&s, "B8")], [Value::text("박민수"), Value::text("총무팀")]);
++    assert_eq!(v(&s, "E1"), Value::number(900.0));
++    assert_eq!(s.doc().unwrap().wb.active().unwrap().tables[0].range.a1(), "A1:C7");
++    run(&mut s, "edit.undo", json!({}));
++    assert_eq!(column(&s, "A", 6..=8), ["정", "박민수", ""]);
++    // Nothing below: nothing moves. Off again: the rows below stay.
++    let mut s = table();
++    run(&mut s, "edit.clearContents", json!({"range": "A7:C7"}));
++    run(&mut s, "table.totalRow", json!({"table": "표1", "on": true}));
++    assert_eq!(column(&s, "C", 7..=8), ["150", "7"]);
++    run(&mut s, "table.totalRow", json!({"table": "표1", "on": false}));
++    assert_eq!(column(&s, "C", 6..=8), ["40", "", "7"]);
++    // Another table that would be torn, or a merged cell: refused, and nothing changes.
++    let mut s = table();
++    run(&mut s, "range.setValues", json!({"range": "C12", "values": [["x", "y"], [1, 2]]}));
++    run(&mut s, "insert.table", json!({"range": "C12:D13"}));
++    assert!(s.execute("table.totalRow", json!({"table": "표1"})).is_err());
++    assert_eq!(column(&s, "A", 7..=7), ["박민수"]);
++    let mut s = table();
++    run(&mut s, "home.mergeCells", json!({"range": "C9:D9"}));
++    assert!(s.execute("table.totalRow", json!({"table": "표1"})).is_err());
++    assert_eq!(column(&s, "A", 7..=7), ["박민수"]);
++}
++
++/// A merged cell takes one copy of a cell, in its upper-left cell: the ones it covers would be counted and nobody sees them.
++#[test]
++fn pasting_into_a_merged_cell_writes_one_value() {
++    let merged = |s: &Session| s.doc().unwrap().wb.active().unwrap().merges.iter().map(|m| m.a1()).collect::<Vec<_>>();
++    for params in [json!({}), json!({"what": "values"}), json!({"what": "formulas"})] {
++        let mut s = s();
++        run(&mut s, "cell.set", json!({"cell": "A1", "input": "100"}));
++        run(&mut s, "home.mergeCells", json!({"range": "C1:D2"}));
++        run(&mut s, "home.mergeCells", json!({"range": "C3:D3"}));
++        run(&mut s, "cell.set", json!({"cell": "F1", "input": "=SUM(C1:D3)"}));
++        run(&mut s, "edit.copy", json!({"range": "A1"}));
++        run(&mut s, "selection.set", json!({"range": "C1:D2"}));
++        run(&mut s, "edit.pasteSpecial", params.clone());
++        assert_eq!(v(&s, "F1"), Value::number(100.0), "{params}");
++        assert_eq!(merged(&s), ["C1:D2", "C3:D3"]);
++        // Over several merged cells: once in each.
++        run(&mut s, "selection.set", json!({"range": "C1:D3"}));
++        run(&mut s, "edit.pasteSpecial", params.clone());
++        assert_eq!(v(&s, "F1"), Value::number(200.0), "{params}");
++        assert_eq!([v(&s, "D1"), v(&s, "C2"), v(&s, "D2"), v(&s, "D3")], [const { Value::Empty }; 4]);
++    }
++    // A block of cells takes the merge away; its values alone would be hidden, and are refused.
++    let block = || {
++        let mut s = s();
++        run(&mut s, "range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4]]}));
++        run(&mut s, "home.mergeCells", json!({"range": "C1:D2"}));
++        run(&mut s, "edit.copy", json!({"range": "A1:B2"}));
++        run(&mut s, "selection.set", json!({"range": "C1:D2"}));
++        s
++    };
++    let mut s = block();
++    run(&mut s, "edit.paste", json!({}));
++    assert_eq!((column(&s, "C", 1..=2), column(&s, "D", 1..=2)), (vec!["1".into(), "3".into()], vec!["2".into(), "4".into()]));
++    assert!(merged(&s).is_empty());
++    let mut s = block();
++    assert!(s.execute("edit.pasteSpecial", json!({"what": "values"})).is_err());
++    assert_eq!((v(&s, "C1"), v(&s, "D2")), (Value::Empty, Value::Empty));
++    // A merged cell copied down merged rows, and text from another program.
++    let mut s = self::s();
++    run(&mut s, "cell.set", json!({"cell": "A1", "input": "가"}));
++    run(&mut s, "home.mergeAcross", json!({"range": "A1:B4"}));
++    run(&mut s, "edit.copy", json!({"range": "A1:B1"}));
++    run(&mut s, "selection.set", json!({"range": "A2:B4"}));
++    run(&mut s, "edit.paste", json!({}));
++    assert_eq!((column(&s, "A", 1..=4).concat(), column(&s, "B", 1..=4).concat()), ("가가가가".into(), String::new()));
++    assert_eq!(merged(&s).len(), 4);
++    let mut s = self::s();
++    run(&mut s, "home.mergeCells", json!({"range": "A1:B2"}));
++    run(&mut s, "selection.set", json!({"range": "A1:B2"}));
++    run(&mut s, "edit.paste", json!({"text": "5"}));
++    assert_eq!((v(&s, "A1"), v(&s, "B1")), (Value::number(5.0), Value::Empty));
++    assert!(s.execute("edit.paste", json!({"text": "5\t6"})).is_err());
++}
++
++/// The 요일 column of a duty roster: in the cells and in TEXT.
++#[test]
++fn korean_weekdays_show_in_cells_and_text() {
++    let mut s = s();
++    run(&mut s, "range.setValues", json!({"range": "A1", "values": [["2026-12-24", "=A1", "=A1", "=TEXT(A1,\"aaa\")", "=TEXT(A1,\"[$-412]mmmm dddd\")"]]}));
++    run(&mut s, "home.numberFormat", json!({"range": "B1", "format": "aaa"}));
++    run(&mut s, "home.numberFormat", json!({"range": "C1", "format": "yyyy\"년\" m\"월\" d\"일\" (aaaa)"}));
++    let d = s.doc().unwrap();
++    let shown = |a| crate::display::cell_text(&d.wb, d.wb.active().unwrap(), gridcraft_core::CellRef::parse(a).unwrap());
++    assert_eq!(["B1", "C1", "D1", "E1"].map(shown), ["목", "2026년 12월 24일 (목요일)", "목", "12월 목요일"]);
++}
++
++/// What the money and date buttons give, and typed dates and amounts, when the interface is Korean.
++#[test]
++fn a_korean_interface_makes_won_and_korean_dates() {
++    let mut s = s();
++    gridcraft_core::region::set_korean_interface(true);
++    let shown = |s: &Session, a: &str| {
++        let d = s.doc().unwrap();
++        crate::display::cell_text(&d.wb, d.wb.active().unwrap(), gridcraft_core::CellRef::parse(a).unwrap()).trim().to_string()
++    };
++    run(&mut s, "range.setValues", json!({"range": "A1", "values": [[45000, 45000, 45000, 46380, 46380, 46380]]}));
++    for (cell, format) in [("A1", "Currency"), ("B1", "Accounting"), ("C1", "Comma"), ("D1", "Short Date"), ("E1", "Long Date")] {
++        run(&mut s, "home.numberFormat", json!({"range": cell, "format": format}));
++    }
++    assert_eq!(["A1", "B1", "C1", "D1", "E1"].map(|a| shown(&s, a)), ["₩45,000", "₩ 45,000", "45,000", "2026-12-24", "2026년 12월 24일 목요일"]);
++    for (id, cell) in [("home.accounting", "F1"), ("home.comma", "F1")] {
++        run(&mut s, id, json!({"range": cell}));
++        assert!(!shown(&s, cell).contains(['$', '.']), "{id}: {}", shown(&s, cell));
++    }
++    // 단가 35 x ₩24,000.
++    for (cell, input) in [("A3", "35"), ("B3", "₩24,000"), ("C3", "=A3*B3"), ("D3", "26/12/24"), ("E3", "=TODAY()"), ("F3", "오후 1:30")] {
++        run(&mut s, "cell.set", json!({"cell": cell, "input": input}));
++    }
++    assert_eq!(v(&s, "C3"), Value::number(840_000.0));
++    assert_eq!([shown(&s, "B3"), shown(&s, "D3"), shown(&s, "F3")], ["₩24,000", "2026-12-24", "오후 1:30"]);
++    assert_eq!(shown(&s, "E3").matches('-').count(), 2);
++    // Pasted as text: the same.
++    run(&mut s, "selection.set", json!({"range": "A5"}));
++    run(&mut s, "edit.paste", json!({"text": "12월 30일\t₩3,500\t2026년 1월 5일"}));
++    assert_eq!([shown(&s, "A5"), shown(&s, "B5"), shown(&s, "C5")], ["12월 30일", "₩3,500", "2026년 1월 5일"]);
++    assert_eq!(v(&s, "B5"), Value::number(3500.0));
++    gridcraft_core::region::set_korean_interface(false);
++    run(&mut s, "home.numberFormat", json!({"range": "A1", "format": "Currency"}));
++    assert_eq!(shown(&s, "A1"), "$45,000.00");
++}
++
++/// A typed date, amount or long number is not shown as ####: its column widens, unless it was sized by hand.
++#[test]
++fn columns_widen_for_what_is_typed() {
++    let width = |s: &Session, col| s.doc().unwrap().wb.active().unwrap().col_width(col);
++    for input in ["2026-12-24 13:30", "12,345,678.00", "20261224999", "₩123,456,789", "=DATE(2026,12,24)+TIME(9,30,0)"] {
++        let mut s = s();
++        let before = width(&s, 0);
++        run(&mut s, "cell.set", json!({"cell": "A1", "input": input}));
++        if input.starts_with('=') {
++            run(&mut s, "home.numberFormat", json!({"range": "A1", "code": "yyyy-mm-dd hh:mm:ss"}));
++        }
++        assert!(width(&s, 0) > before, "{input}");
++        run(&mut s, "edit.undo", json!({}));
++        if !input.starts_with('=') {
++            assert_eq!((width(&s, 0), v(&s, "A1")), (before, Value::Empty), "{input}: one step");
++        }
++        run(&mut s, "home.columnWidth", json!({"cols": "A:A", "width": 4}));
++        let by_hand = width(&s, 0);
++        run(&mut s, "cell.set", json!({"cell": "A1", "input": input}));
++        assert_eq!(width(&s, 0), by_hand, "{input}");
++    }
++    for input in ["1234", "3.14159265358979", "아주 긴 글이 여기에 있습니다"] {
++        let mut s = s();
++        let before = width(&s, 0);
++        run(&mut s, "cell.set", json!({"cell": "A1", "input": input}));
++        assert_eq!(width(&s, 0), before, "{input}");
++    }
++    let mut s = s();
++    run(&mut s, "edit.paste", json!({"text": "날짜\t금액\n2026-12-24 13:30\t12,345,678.00"}));
++    assert!(width(&s, 0) > width(&s, 5) && width(&s, 1) > width(&s, 5));
++}
++
++/// Sorting a filtered list keeps every record whole, and the same records hidden.
++#[test]
++fn sorting_a_filtered_list_keeps_its_records_whole() {
++    for selection in ["C3", "C3:C11", "A3:C11", "C:C"] {
++        let mut s = filtered();
++        run(&mut s, "selection.set", json!({"range": selection}));
++        run(&mut s, "data.sortDescending", json!({"column": "C", "expand": true}));
++        let sh = s.doc().unwrap().wb.active().unwrap();
++        for row in 2..=11 {
++            let (name, team, score) = (v(&s, &format!("A{row}")).display(), v(&s, &format!("B{row}")).display(), v(&s, &format!("C{row}")).display());
++            let n: u32 = name.trim_start_matches("사람").parse().unwrap();
++            assert_eq!((team.as_str(), score), (if n % 2 == 1 { "가" } else { "나" }, (n * 10).to_string()), "{selection} row {row}");
++            assert_eq!(sh.is_row_hidden(row - 1), n % 2 == 1, "{selection} row {row}");
++        }
++        let shown: Vec<String> = (3..=11).step_by(2).map(|row| v(&s, &format!("A{row}")).display()).collect();
++        assert_eq!(shown, ["사람10", "사람8", "사람6", "사람4", "사람2"], "{selection}");
++    }
++}
+diff --git a/crates/engine/src/tests/python_cells.rs b/crates/engine/src/tests/python_cells.rs
+index 297fc10707e9655ec900dfd69f1a9f2effbd8e0b..32eaa5635ae86796035bad565012bd4f6d2f0a1a 100644
+--- a/crates/engine/src/tests/python_cells.rs
++++ b/crates/engine/src/tests/python_cells.rs
+@@ -323,7 +323,7 @@ fn every_merge_keeps_only_the_upper_left_cells_python_code() {
+     for (cmd, row) in [("home.mergeAcross", 1), ("home.mergeCells", 2), ("home.mergeCenter", 3)] {
+         plant(&mut s, 0, &format!("A{row}"), "'kept'");
+         plant(&mut s, 0, &format!("B{row}"), "'merged away'");
+-        s.execute(cmd, json!({"range": format!("A{row}:B{row}")})).unwrap();
++        s.execute(cmd, json!({"range": format!("A{row}:B{row}"), "overwrite": true})).unwrap();
+         assert_eq!(code(&s, 0, &format!("A{row}")).as_deref(), Some("'kept'"), "{cmd}");
+         assert_eq!(code(&s, 0, &format!("B{row}")), None, "{cmd}: the hidden cell is no Python cell");
+         assert_eq!(super::v(&s, &format!("B{row}")), Value::Empty, "{cmd}");
+diff --git a/crates/formula/src/adjust.rs b/crates/formula/src/adjust.rs
+index ed76fe310011a2f70837e73b50222cb171a2870d..17a8abe55149583213c987e647c525dbaf7557d6 100644
+--- a/crates/formula/src/adjust.rs
++++ b/crates/formula/src/adjust.rs
+@@ -199,6 +199,32 @@ pub fn adjust(e: Expr, host: &str, target: &str, edit: &Edit) -> Expr {
+     })
+ }
+ 
++/// [`adjust`] for the deletion of many runs of rows, `runs` as `(first, count)` from the last to the first and `gone` the rows
++/// deleted by each run and all after it in that order (that is, above it). A list under a filter is thousands of runs, and
++/// all but a few of them lie below or above everything a formula refers to: those move it at once.
++pub fn adjust_deleted_rows(e: Expr, host: &str, target: &str, runs: &[(u32, u32)], gone: &[u32]) -> Expr {
++    let mut extent: Option<(u32, u32)> = None;
++    e.walk(&mut |x| {
++        let Expr::Ref(r) = x else { return };
++        let (a, b) = match &r.kind {
++            RefKind::Cell(a) => (a.row, a.row),
++            RefKind::Range(a, b) => (a.row, b.row),
++            RefKind::Rows(a, _, b, _) => (*a, *b),
++            _ => return,
++        };
++        if on_target(r, host, target) {
++            let (lo, hi) = extent.unwrap_or((u32::MAX, 0));
++            extent = Some((lo.min(a).min(b), hi.max(a).max(b)));
++        }
++    });
++    let Some((lo, hi)) = extent else { return e };
++    let first = runs.partition_point(|&(at, _)| at > hi);
++    let above = runs.partition_point(|&(at, count)| at.saturating_add(count) > lo).max(first);
++    let near = runs.get(first..above).unwrap_or_default().iter().map(|&(at, count)| Edit::Delete { axis: Axis::Rows, at, count });
++    let far = gone.get(above).map(|&count| Edit::Delete { axis: Axis::Rows, at: 0, count });
++    near.chain(far).fold(e, |e, edit| adjust(e, host, target, &edit))
++}
++
+ /// [`adjust`] for a borrowed formula: `None` when the edit leaves it exactly as it is, so a
+ /// caller can skip unaffected formulas without copying, rebuilding or printing them.
+ pub fn adjust_if_changed(e: &Expr, host: &str, target: &str, edit: &Edit) -> Option<Expr> {
+diff --git a/crates/formula/tests/it/adjust_oracle.rs b/crates/formula/tests/it/adjust_oracle.rs
+index 42c5314dc94bcbbe1a90933b6c669f8cd3856bf8..daa37ecf5bec7917de7f3937b89d986c5d647050 100644
+--- a/crates/formula/tests/it/adjust_oracle.rs
++++ b/crates/formula/tests/it/adjust_oracle.rs
+@@ -492,3 +492,24 @@ fn unaffected_formula_is_returned_as_is() {
+     let same_place = Edit::MoveToSheet { from: range(0, 0, 2, 0), to_sheet: "S".into(), to_row: 0, to_col: 0 };
+     assert_eq!(adjust_if_changed(&e, "S", "S", &same_place).map(|x| print(&x)).as_deref(), Some("Other!B2+SUM(S!A1:A3)"));
+ }
++
++/// Many runs of rows at once give what each run on its own gives.
++#[test]
++fn deleting_many_runs_of_rows_is_deleting_each() {
++    use gridcraft_formula::adjust::{Axis, Edit, adjust, adjust_deleted_rows};
++    let runs = [(40u32, 3u32), (30, 1), (20, 5), (12, 2), (3, 1), (0, 2)];
++    let gone: Vec<u32> = (0..runs.len()).map(|i| runs[i..].iter().map(|r| r.1).sum()).collect();
++    for n in 1..=50 {
++        for text in [
++            format!("A{n}+Other!A{n}"),
++            format!("SUM(A{n}:B{})", n + 7),
++            format!("SUM($A$1:A{n})*C:C"),
++            format!("COUNTA({n}:{})+S!A{}", n + 2, 51 - n),
++        ] {
++            let e = gridcraft_formula::parse(&text).unwrap();
++            let each = runs.iter().fold(e.clone(), |e, &(at, count)| adjust(e, "S", "S", &Edit::Delete { axis: Axis::Rows, at, count }));
++            let once = adjust_deleted_rows(e, "S", "S", &runs, &gone);
++            assert_eq!(gridcraft_formula::print(&once), gridcraft_formula::print(&each), "{text}");
++        }
++    }
++}
+diff --git a/crates/numfmt/src/calendar.rs b/crates/numfmt/src/calendar.rs
+index ab5bd4bbd4c6b9580cccc34bc137321493fcf6d1..b57f5c8569f7c0b2c09d398b3c0f4d198703e10b 100644
+--- a/crates/numfmt/src/calendar.rs
++++ b/crates/numfmt/src/calendar.rs
+@@ -1,5 +1,6 @@
+ //! Calendars a format section can show dates in: the `B1` (Gregorian) and `B2` (Hijri) prefixes.
+ 
++use crate::parse::Names;
+ use gridcraft_core::date::{DateTime, MONTHS, WEEKDAYS, days_from_civil, days_in_month};
+ 
+ /// The calendar a section's year, month and day parts count in.
+@@ -31,6 +32,46 @@ const HIJRI_MONTHS: [&str; 12] = [
+ /// Arabic weekday names, Sunday first, shown for `ddd` and `dddd` under `B2`.
+ const ARABIC_WEEKDAYS: [&str; 7] = ["الأحد", "الإثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+ 
++/// `mmmm` (and `mmm`), `dddd`, `ddd` and the halves of the day under `[$-412]`, Sunday first.
++const KOREAN_MONTHS: [&str; 12] = ["1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월"];
++const KOREAN_WEEKDAYS: [&str; 7] = ["일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"];
++const JAPANESE_WEEKDAYS: [&str; 7] = ["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"];
++
++/// The first letter: 월 of 월요일, 月 of 月曜日.
++fn first_letter(name: &'static str) -> &'static str {
++    name.char_indices().nth(1).and_then(|(end, _)| name.get(..end)).unwrap_or(name)
++}
++
++impl Names {
++    /// Puts the names of the section's language in place of the English ones.
++    pub(crate) fn translate(self, date: &mut CalendarDate, weekday: u32) {
++        let days = match self {
++            Names::Korean => &KOREAN_WEEKDAYS,
++            Names::Japanese => &JAPANESE_WEEKDAYS,
++            _ => return,
++        };
++        let name = days.get(weekday as usize).copied().unwrap_or("");
++        (date.day_name, date.day_short) = (name, first_letter(name));
++        if self == Names::Korean {
++            let month = KOREAN_MONTHS.get((date.month as usize).wrapping_sub(1)).copied().unwrap_or("");
++            (date.month_name, date.month_short) = (month, month);
++        }
++    }
++
++    /// `aaa` and `aaaa`: Korean unless the section names another language.
++    pub(crate) fn weekday(self, date: &CalendarDate, weekday: u32, long: bool) -> &'static str {
++        let name = match self {
++            Names::Japanese | Names::Other => date.day_name,
++            _ => KOREAN_WEEKDAYS.get(weekday as usize).copied().unwrap_or(""),
++        };
++        match self {
++            _ if long => name,
++            Names::Other => date.day_short,
++            _ => first_letter(name),
++        }
++    }
++}
++
+ /// Year, month and day of a date in a section's calendar, with the month and weekday names.
+ pub(crate) struct CalendarDate {
+     pub year: i64,
+diff --git a/crates/numfmt/src/parse.rs b/crates/numfmt/src/parse.rs
+index e9804b5c769ab260956e5621ad5ff92c79265440..5a88788750bd9b1ed3ccccdce5d72f4472ba5367 100644
+--- a/crates/numfmt/src/parse.rs
++++ b/crates/numfmt/src/parse.rs
+@@ -19,6 +19,8 @@ pub(crate) enum DatePart {
+     ElapsedH(u8),
+     ElapsedM(u8),
+     ElapsedS(u8),
++    /// `aaa` (월) and `aaaa` (월요일): the day of the week in Korean and Japanese formats.
++    Weekday(u8),
+     AmPm,
+     /// `A/P` with the letters as typed.
+     AP(char, char),
+@@ -31,7 +33,7 @@ impl DatePart {
+     }
+ 
+     pub(crate) fn is_calendar(self) -> bool {
+-        matches!(self, DatePart::Year(_) | DatePart::Month(_) | DatePart::Day(_))
++        matches!(self, DatePart::Year(_) | DatePart::Month(_) | DatePart::Day(_) | DatePart::Weekday(_))
+     }
+ }
+ 
+@@ -146,11 +148,46 @@ pub(crate) struct Section {
+     /// Date sections: has `AM/PM` or `A/P`, so hours show on the 12-hour clock.
+     pub ampm: bool,
+     pub calendar: Calendar,
++    /// The language of its month and weekday names.
++    pub names: Names,
+     /// Excel rejects the whole code because of this section: a `B` and digit that is not a
+     /// calendar prefix, or a prefix before a number format (`B20.00`).
+     pub invalid: bool,
+ }
+ 
++/// The language a `[$-…]` tag asks the names of a date in.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(crate) enum Names {
++    /// No tag: English names, and Korean ones for `aaa`, which only Korean and Japanese formats use.
++    #[default]
++    Unstated,
++    Korean,
++    Japanese,
++    /// Another language: English names.
++    Other,
++    /// `[$-F800]` and `[$-F400]`: the long date and the time as the system shows them.
++    SystemDate,
++    SystemTime,
++}
++
++impl Names {
++    /// The tag after `[$` and the currency: a language id in hexadecimal, whose higher digits choose digits and calendars
++    /// (`[$-1000412]`), or a language tag (`[$-ko-KR]`).
++    fn of_tag(tag: &str) -> Names {
++        let tag = tag.split(',').next().unwrap_or_default().trim().to_ascii_lowercase();
++        match u32::from_str_radix(&tag, 16).map(|id| id & 0xffff) {
++            Ok(0x0412) => Names::Korean,
++            Ok(0x0411) => Names::Japanese,
++            Ok(0xf800) => Names::SystemDate,
++            Ok(0xf400) => Names::SystemTime,
++            Ok(0) => Names::Unstated,
++            _ if tag == "ko" || tag.starts_with("ko-") => Names::Korean,
++            _ if tag == "ja" || tag.starts_with("ja-") => Names::Japanese,
++            _ => Names::Other,
++        }
++    }
++}
++
+ /// Splits a code into sections at unquoted, unescaped, unbracketed semicolons.
+ ///
+ /// A `[` opens a bracket only when a `]` follows it; the bracket then runs to the next `]` (quotes
+@@ -273,12 +310,13 @@ fn parse_cond(s: &str) -> Option<Cond> {
+     value.is_finite().then_some(Cond { op, value })
+ }
+ 
+-struct Raw {
++pub(crate) struct Raw {
+     toks: Vec<Tok>,
+     color: Option<FormatColor>,
+     cond: Option<Cond>,
+     currency: bool,
+     calendar: Calendar,
++    names: Names,
+     /// The section's calendar prefix as written, `'1'` or `'2'` (whether or not a locale tag
+     /// cancels it).
+     prefix: Option<char>,
+@@ -303,9 +341,9 @@ fn after_leading_brackets(cs: &[char]) -> (usize, bool) {
+     (i, locale)
+ }
+ 
+-fn tokenize(src: &str) -> Raw {
++pub(crate) fn tokenize(src: &str) -> Raw {
+     let cs: Vec<char> = src.chars().collect();
+-    let mut raw = Raw { toks: Vec::new(), color: None, cond: None, currency: false, calendar: Calendar::Gregorian, prefix: None, invalid: false };
++    let mut raw = Raw { toks: Vec::new(), color: None, cond: None, currency: false, calendar: Calendar::Gregorian, names: Names::Unstated, prefix: None, invalid: false };
+     let toks = &mut raw.toks;
+     // With no `]` at or after a `[`, that `[` is a literal; checking this once keeps the scan linear.
+     let last_close = cs.iter().rposition(|&c| c == ']');
+@@ -378,6 +416,9 @@ fn tokenize(src: &str) -> Raw {
+                 let close = if last_close.is_some_and(|l| l > i) { cs.get(i + 1..).and_then(|r| r.iter().position(|&d| d == ']')) } else { None };
+                 if let Some(p) = close {
+                     let content: String = cs.get(i + 1..i + 1 + p).unwrap_or(&[]).iter().collect();
++                    if let Some((_, tag)) = content.strip_prefix('$').and_then(|body| body.split_once('-')) {
++                        raw.names = Names::of_tag(tag);
++                    }
+                     bracket(&mut raw_parts(toks, &mut raw.color, &mut raw.cond, &mut raw.currency), &content);
+                     i += p + 2;
+                 } else {
+@@ -428,6 +469,12 @@ fn tokenize(src: &str) -> Raw {
+                 i += 3;
+                 continue;
+             }
++            'A' | 'a' if starts_with_ci(&cs, i, "aaa") => {
++                let n = cs.iter().skip(i).take_while(|c| c.eq_ignore_ascii_case(&'a')).count();
++                toks.push(Tok::Date(DatePart::Weekday(n.min(4) as u8)));
++                i += n;
++                continue;
++            }
+             'y' | 'Y' | 'm' | 'M' | 'd' | 'D' | 'h' | 'H' | 's' | 'S' | 'e' | 'E' => {
+                 let lc = c.to_ascii_lowercase();
+                 let mut n = 0usize;
+@@ -514,8 +561,8 @@ fn date_part(t: &Tok) -> Option<DatePart> {
+     if let Tok::Date(d) = t { Some(*d) } else { None }
+ }
+ 
+-fn analyze(raw: Raw) -> Section {
+-    let Raw { toks, color, cond, currency, calendar, prefix, invalid } = raw;
++pub(crate) fn analyze(raw: Raw) -> Section {
++    let Raw { toks, color, cond, currency, calendar, names, prefix, invalid } = raw;
+     let is_date = toks.iter().any(|t| matches!(t, Tok::Date(_)));
+     let has_general = toks.iter().any(|t| matches!(t, Tok::General));
+     let mut sec = Section {
+@@ -536,6 +583,7 @@ fn analyze(raw: Raw) -> Section {
+         needs_date: false,
+         ampm: false,
+         calendar,
++        names,
+         invalid,
+     };
+     if is_date {
+diff --git a/crates/numfmt/src/render.rs b/crates/numfmt/src/render.rs
+index dc5935d653706719fbd2f9775b0385d659f680bd..a9c7fdb41c9b7f098dab9bc158bc76be408a55c7 100644
+--- a/crates/numfmt/src/render.rs
++++ b/crates/numfmt/src/render.rs
+@@ -1,13 +1,14 @@
+ //! Rendering a value with a parsed section.
+ 
+ use std::fmt::Write as _;
++use std::sync::OnceLock;
+ 
+ use gridcraft_core::DateSystem;
+ use gridcraft_core::date::{datetime_from_serial, max_serial};
+ 
+ use crate::calendar::Calendar;
+ use crate::decimal::{decimal_digits, fixed, fixed_from_digits};
+-use crate::parse::{DatePart, Section, Tok};
++use crate::parse::{DatePart, Names, Section, Tok, analyze, tokenize};
+ 
+ /// Text being built plus the first repeat-fill position.
+ #[derive(Default)]
+@@ -95,8 +96,21 @@ pub(crate) fn render_general(sec: &Section, general: &str) -> Out {
+     out
+ }
+ 
++/// What `[$-F800]` and `[$-F400]` show on a Korean system, whatever pattern follows them.
++fn korean_system_section(names: Names) -> Option<&'static Section> {
++    static LONG_DATE: OnceLock<Section> = OnceLock::new();
++    static TIME: OnceLock<Section> = OnceLock::new();
++    let section = |code| analyze(tokenize(code));
++    match names {
++        Names::SystemDate => Some(LONG_DATE.get_or_init(|| section("[$-412]yyyy\"년\" m\"월\" d\"일\" dddd"))),
++        Names::SystemTime => Some(TIME.get_or_init(|| section("[$-412]AM/PM h:mm:ss"))),
++        _ => None,
++    }
++}
++
+ /// Renders a date/time. `None` when the serial is outside the supported range.
+ pub(crate) fn render_date(sec: &Section, v: f64, sys: DateSystem) -> Option<Out> {
++    let sec = korean_system_section(sec.names).filter(|_| gridcraft_core::region::korean_interface()).unwrap_or(sec);
+     if !v.is_finite() || !(0.0..max_serial(sys) as f64 + 1.0).contains(&v) {
+         return None;
+     }
+@@ -124,7 +138,8 @@ pub(crate) fn render_date(sec: &Section, v: f64, sys: DateSystem) -> Option<Out>
+     let second = (ms / 1000) % 60;
+     let milli = ms % 1000;
+     // No date in the section's calendar (serial 60 under `B2`): shown like an out-of-range date.
+-    let date = sec.calendar.date(&dt)?;
++    let mut date = sec.calendar.date(&dt)?;
++    sec.names.translate(&mut date, dt.weekday);
+     let mut out = Out::default();
+     for t in &sec.toks {
+         match t {
+@@ -172,7 +187,13 @@ pub(crate) fn render_date(sec: &Section, v: f64, sys: DateSystem) -> Option<Out>
+                     DatePart::ElapsedH(n) => push_padded(text, total_ms / 3_600_000, n),
+                     DatePart::ElapsedM(n) => push_padded(text, total_ms / 60_000, n),
+                     DatePart::ElapsedS(n) => push_padded(text, total_ms / 1000, n),
+-                    DatePart::AmPm => text.push_str(if hour >= 12 { "PM" } else { "AM" }),
++                    DatePart::Weekday(n) => text.push_str(sec.names.weekday(&date, dt.weekday, n > 3)),
++                    DatePart::AmPm => text.push_str(match (sec.names, hour >= 12) {
++                        (Names::Korean, false) => "오전",
++                        (Names::Korean, true) => "오후",
++                        (_, false) => "AM",
++                        (_, true) => "PM",
++                    }),
+                     DatePart::AP(a, p) => text.push(if hour >= 12 { p } else { a }),
+                 }
+             }
+diff --git a/crates/numfmt/src/tests.rs b/crates/numfmt/src/tests.rs
+index 2c1cf04ec549cba4d1c10242a3ce21064cb4bdaa..f8063d6c3fd7e952b5719279597b822334c7f011 100644
+--- a/crates/numfmt/src/tests.rs
++++ b/crates/numfmt/src/tests.rs
+@@ -1247,3 +1247,53 @@ fn round_as_displayed_matches_excel() {
+     assert_eq!(r("0", f64::MAX), f64::MAX);
+     assert_eq!(r("0.0E+0", f64::MIN_POSITIVE), 2.2e-308);
+ }
++
++/// The weekday and month names of Korean formats. 2026-12-24 (46380) is a Thursday.
++#[test]
++fn korean_weekdays_and_months() {
++    let day = 46380.0;
++    for (code, text) in [
++        ("aaa", "목"),
++        ("aaaa", "목요일"),
++        ("AAA", "목"),
++        ("yyyy\"년\" m\"월\" d\"일\" (aaa)", "2026년 12월 24일 (목)"),
++        ("yyyy-mm-dd\\ \\(aaaa\\)", "2026-12-24 (목요일)"),
++        ("[$-412]dddd", "목요일"),
++        ("[$-412]ddd", "목"),
++        ("[$-ko-KR]mmmm\\ d\"일\"", "12월 24일"),
++        ("[$-412]mmm", "12월"),
++        ("[$-1000412]yyyy\"년\" mmmm dddd;@", "2026년 12월 목요일"),
++        ("[$-412]aaaa", "목요일"),
++        ("[$-411]aaa", "木"),
++        ("[$-411]aaaa", "木曜日"),
++        ("[$-409]aaa", "Thu"),
++        // No Korean is asked for: as before.
++        ("dddd", "Thursday"),
++        ("mmm", "Dec"),
++        ("[$-409]mmmm", "December"),
++        ("\"aaa\"", "aaa"),
++        ("aa", "aa"),
++    ] {
++        assert_eq!(f(code, day), text, "{code}");
++    }
++    assert_eq!(f("[$-412]AM/PM h:mm", 0.396), "오전 9:30");
++    assert_eq!(f("[$-412]AM/PM h:mm:ss", 0.75), "오후 6:00:00");
++    assert_eq!(f("h:mm AM/PM", 0.75), "6:00 PM");
++    // Sunday to Saturday.
++    assert_eq!((0..7).map(|i| f("aaa", 46376.0 + f64::from(i))).collect::<String>(), "일월화수목금토");
++    assert!(NumberFormat::parse("aaa").is_date());
++}
++
++/// `[$-F800]` and `[$-F400]` are the system's own long date and time.
++#[test]
++fn the_long_date_and_time_of_a_korean_system() {
++    let shown = |code, v| {
++        [false, true].map(|korean| {
++            gridcraft_core::region::set_korean_interface(korean);
++            f(code, v)
++        })
++    };
++    assert_eq!(shown("[$-F800]dddd, mmmm dd, yyyy", 46380.0), ["Thursday, December 24, 2026", "2026년 12월 24일 목요일"]);
++    assert_eq!(shown("[$-F400]h:mm:ss AM/PM", 0.75), ["6:00:00 PM", "오후 6:00:00"]);
++    assert_eq!(shown("dddd", 46380.0), ["Thursday", "Thursday"]);
++}
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 9d740978f3fc804859d3c41457bf2a0485273fe6..03e877c32ccdd623ecfb5b2b3db2be4b0f556cd2 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -6,6 +6,7 @@ use super::{
+ impl SheetApp {
+     /// Runs an engine command (or a UI command) and handles UI requests it makes.
+     pub fn run(&mut self, id: &str, params: Json) -> Result<Json, String> {
++        let asked = params.clone();
+         let r = self.run_command(id, params);
+         // This copy leaves the system clipboard alone: note what it holds, so Paste can tell
+         // that GridCraft's copy is newer while that text is still there.
+@@ -14,9 +15,25 @@ impl SheetApp {
+             self.unpublished_copy = true;
+             self.cut_text = if id == "edit.cut" { self.clipboard_text_at_copy.clone() } else { None };
+         }
++        // The questions these ask before they lose something, wherever they were called from (a menu, the ribbon, a key).
++        if let Err(e) = &r
++            && let Some(title) = match id {
++                "data.sort" | "data.sortAscending" | "data.sortDescending" => Some("Sort"),
++                "home.mergeCenter" | "home.mergeAcross" | "home.mergeCells" => Some("Merge Cells"),
++                _ => None,
++            }
++            && crate::macro_ui::ask(self, title, id, &asked, e)
++        {
++            return Ok(Json::Null);
++        }
+         r
+     }
+ 
++    /// Whether a message or a question is open: it has the keyboard to itself.
++    pub(crate) fn is_asking(&self) -> bool {
++        self.message.is_some() || self.macros.question.is_some()
++    }
++
+     pub(super) fn run_command(&mut self, id: &str, params: Json) -> Result<Json, String> {
+         let switches_window = id.starts_with("window.")
+             || matches!(id, "view.newWindow" | "view.hideWindow" | "view.unhideWindow")
+diff --git a/crates/ui-egui/src/app/fonts.rs b/crates/ui-egui/src/app/fonts.rs
+index 81190399b5c269e6b6955cce6f5ac4e0c21485c3..98c3783bca1622a9dca94dc2726da250a24f9ae7 100644
+--- a/crates/ui-egui/src/app/fonts.rs
++++ b/crates/ui-egui/src/app/fonts.rs
+@@ -90,7 +90,7 @@ impl SheetApp {
+     /// Whether a frame that isn't drawn would undo something: egui forgets what a button is held on, that a syllable is
+     /// unfinished (it would be there twice), and which button of a message the keyboard is on.
+     pub(super) fn in_the_middle(&self, spelling: bool, ctx: &egui::Context) -> bool {
+-        spelling || self.message.is_some() || ctx.input(|i| i.pointer.any_down())
++        spelling || self.is_asking() || ctx.input(|i| i.pointer.any_down())
+     }
+ 
+     /// Whether this frame has been given nothing that was typed or clicked, and is not in the middle of something, nor of the
+diff --git a/crates/ui-egui/src/app/hosted.rs b/crates/ui-egui/src/app/hosted.rs
+index 5074e9629cb704af1b05e0ca65f8698fe257bd1c..913be5b549a963e978e9afc3609dde02fe17fc46 100644
+--- a/crates/ui-egui/src/app/hosted.rs
++++ b/crates/ui-egui/src/app/hosted.rs
+@@ -253,7 +253,7 @@ impl SheetApp {
+     /// Save and Save As work wherever the keyboard is: in a cell or the formula bar being edited, in a text box, on the
+     /// ribbon. A dialog or message has the keyboard for itself.
+     pub(super) fn take_save_keys(&mut self, ctx: &egui::Context) {
+-        if !self.hosted() || self.dialog.is_some() || self.message.is_some() {
++        if !self.hosted() || self.dialog.is_some() || self.is_asking() {
+             return;
+         }
+         let pressed = ctx.input_mut(|i| {
+diff --git a/crates/ui-egui/src/app/input.rs b/crates/ui-egui/src/app/input.rs
+index b203b15e758d0eadec50513d5383dc667cacd5b5..226b990fbeb3d99805575190e680a2a2e07997af 100644
+--- a/crates/ui-egui/src/app/input.rs
++++ b/crates/ui-egui/src/app/input.rs
+@@ -25,6 +25,10 @@ impl SheetApp {
+             self.synthetic_pending = true;
+             self.synthetic_injected_at_pass = Some(ctx.cumulative_pass_nr());
+         }
++        if cfg!(target_arch = "wasm32") {
++            let (line, speed) = ctx.options(|o| (o.input_options.line_scroll_speed, o.input_options.scroll_zoom_speed));
++            crate::grid::even_out_ctrl_wheel(&mut raw.events, line, speed);
++        }
+         // Wayland never ends a wheel touch, so egui would keep an earlier Ctrl+wheel's Ctrl (#2213).
+         // After the synthetic batch is added, so agent-sent wheel events are tracked too.
+         if cfg!(all(unix, not(target_vendor = "apple"))) {
+diff --git a/crates/ui-egui/src/app/keys.rs b/crates/ui-egui/src/app/keys.rs
+index 7b80f6668e9469f6c1bb969967d1f89664bc6897..2bf38c3dd3bf2db38fed44ea352468665917f20c 100644
+--- a/crates/ui-egui/src/app/keys.rs
++++ b/crates/ui-egui/src/app/keys.rs
+@@ -5,7 +5,7 @@ impl SheetApp {
+         let before = self.keytips.prefix().map(str::to_string);
+         let enabled = self.editor.is_none()
+             && self.dialog.is_none()
+-            && self.message.is_none()
++            && !self.is_asking()
+             && self.name_box.is_none()
+             && !ctx.text_edit_focused()
+             && self.grid.context_menu.is_none()
+diff --git a/crates/ui-egui/src/app/keystrokes.rs b/crates/ui-egui/src/app/keystrokes.rs
+index 78a4ea3497ab60d9d53849ccb24f0058aef87b30..a1dad64611484dcd7570a1bc1a55ce053cc63319 100644
+--- a/crates/ui-egui/src/app/keystrokes.rs
++++ b/crates/ui-egui/src/app/keystrokes.rs
+@@ -193,19 +193,21 @@ impl SheetApp {
+         // over, egui moves the focus with an arrow or Tab. (Two widgets that keep taking the focus from each other end it too.)
+         let owner = KeyOwner {
+             focus: ctx.memory(|m| m.focused()),
+-            open: [self.editor.is_some(), self.text_box_editor.is_some(), self.dialog.is_some(), self.message.is_some()],
++            open: [self.editor.is_some(), self.text_box_editor.is_some(), self.dialog.is_some(), self.is_asking()],
+         };
+         // The frame before was not drawn: what opened in the one before that has not been drawn yet either, and waits anew.
+         let owner = if self.fonts_rebind { KeyOwner::default() } else { owner };
+         self.owner_changed = std::mem::replace(&mut self.keys_go_to, owner) != owner;
+         let new_owner = self.owner_changed && !self.fonts_rebind && !waiting.is_empty() && self.key_owner_waits < 4;
+         self.key_owner_waits = if new_owner { self.key_owner_waits + 1 } else { 0 };
+-        let on_grid = std::mem::take(&mut self.grid.reads_keys) && self.editor.is_none() && self.dialog.is_none() && self.message.is_none();
++        let on_grid = std::mem::take(&mut self.grid.reads_keys) && self.editor.is_none() && self.dialog.is_none() && !self.is_asking();
+         let undrawn = !self.fonts_ready || self.fonts_rebind || (self.fonts_wait > 0 && !self.in_the_middle(text_field.spelling, ctx));
++        self.grid.chart_title_edit = self.grid.chart_title_edit.and_then(|(chart, frames)| Some((chart, frames.checked_sub(1)?)));
++        let title_opens = self.grid.chart_title_edit.is_some();
+         let now = if hidden {
+             // No pass is run: eframe takes these back and offers them again, before anything newer.
+             waiting.len()
+-        } else if undrawn || new_owner || self.host.save_key.is_some() || self.paste_waiting.is_some() {
++        } else if undrawn || new_owner || self.host.save_key.is_some() || self.paste_waiting.is_some() || title_opens {
+             // (The last two: it saves what was typed before the save's key, and pastes where the paste was asked for.)
+             0
+         } else {
+diff --git a/crates/ui-egui/src/app/keystrokes/tests.rs b/crates/ui-egui/src/app/keystrokes/tests.rs
+index 49e7c0f0af0c98001a2e406c68e938550f59d2b8..23e55aa0251be08581c1465964533fa9e56c1d56 100644
+--- a/crates/ui-egui/src/app/keystrokes/tests.rs
++++ b/crates/ui-egui/src/app/keystrokes/tests.rs
+@@ -5,6 +5,7 @@ use super::*;
+ use serde_json::{Value as Json, json};
+ 
+ mod browser_clipboard;
++mod everyday;
+ 
+ /// What a hand on the keyboard makes eframe report, a list for each event of the browser. In a line of what is typed, a
+ /// run of capitals is one hold of Shift, a syllable of Hangul is composed letter by letter, and `KEYS` stand for keys.
+@@ -176,6 +177,7 @@ struct Desk {
+     /// Whether the browser has a composition running.
+     composing: bool,
+     clipboard: String,
++    double_clicks: bool,
+     /// Now and then a font comes in, and a frame is not drawn.
+     fonts_come_in: Option<Random>,
+ }
+@@ -190,7 +192,7 @@ impl Desk {
+         let mut app = SheetApp::new(session, Services::default());
+         (app.fonts_ready, app.fonts_set) = (true, true);
+         let clipboard = "넣은 글".to_owned();
+-        let mut desk = Self { ctx, app, time: 0.0, focused: true, interruptions: 0, composing: false, clipboard, fonts_come_in: None };
++        let mut desk = Self { ctx, app, time: 0.0, focused: true, interruptions: 0, composing: false, clipboard, double_clicks: false, fonts_come_in: None };
+         desk.frame(vec![]);
+         desk.frame(vec![]);
+         desk
+@@ -213,7 +215,7 @@ impl Desk {
+         // Two clicks on a cell are never near enough in time to be a double click, nor so far apart that Ctrl+Z in the cell
+         // editor, which goes by the clock, takes back less.
+         let presses = raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
+-        self.time += if presses { 0.45 } else { 0.01 };
++        self.time += if presses && !self.double_clicks { 0.45 } else { 0.01 };
+         raw.time = Some(self.time);
+         let app = &mut self.app;
+         let mut out = self.ctx.run_ui(raw, |ui| {
+diff --git a/crates/ui-egui/src/app/keystrokes/tests/everyday.rs b/crates/ui-egui/src/app/keystrokes/tests/everyday.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f8c3794f7291c55a0d79f3bc32a52ae683d1ba9
+--- /dev/null
++++ b/crates/ui-egui/src/app/keystrokes/tests/everyday.rs
+@@ -0,0 +1,238 @@
++//! What the defects of an ordinary day of office work looked like at the keyboard and the mouse.
++
++use super::*;
++
++/// The desk, and what is typed at it one browser event a frame.
++struct Work(Desk);
++
++impl Work {
++    fn new() -> Self {
++        Self(Desk::new())
++    }
++
++    fn with(cells: Json) -> Self {
++        let mut w = Self::new();
++        w.run("range.setValues", json!({"range": "A1", "values": cells}));
++        w
++    }
++
++    fn run(&mut self, id: &str, params: Json) -> Json {
++        let out = self.0.app.run(id, params);
++        self.0.drain();
++        out.unwrap_or_else(|e| panic!("{id}: {e}"))
++    }
++
++    fn types(&mut self, line: &str) {
++        let mut hand = Hand::default();
++        hand.type_line(line);
++        for events in &hand.reported {
++            self.0.frame(events.clone());
++        }
++        self.0.drain();
++    }
++
++    fn click(&mut self, pos: egui::Pos2) {
++        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
++        for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]] {
++            self.0.frame(events);
++        }
++        self.0.drain();
++    }
++
++    fn double_click(&mut self, pos: egui::Pos2) {
++        self.click(pos);
++        self.0.double_clicks = true;
++        self.click(pos);
++        self.0.double_clicks = false;
++    }
++
++    /// Where a cell of the sheet shown is on the screen, found by clicking.
++    fn place_of(&mut self, at: &str) -> egui::Pos2 {
++        let want = crate::CellRef::parse(at).unwrap();
++        for x in (60..860).step_by(40) {
++            for y in (200..660).step_by(12) {
++                let pos = egui::pos2(x as f32, y as f32);
++                self.0.time += 1.0;
++                self.click(pos);
++                let active = self.0.app.session.active().unwrap().selection.active;
++                if active == want {
++                    return pos;
++                }
++                if active.col != want.col {
++                    break;
++                }
++            }
++        }
++        panic!("{at} is not on the screen");
++    }
++
++    fn text(&self, at: &str) -> String {
++        let d = self.0.app.session.active().unwrap();
++        let sheet = d.wb.active().unwrap();
++        gridcraft_engine::display::cell_text(&d.wb, sheet, crate::CellRef::parse(at).unwrap())
++    }
++
++    fn sheet(&self) -> usize {
++        self.0.app.session.active().unwrap().wb.active_sheet()
++    }
++
++    fn question(&self) -> Option<String> {
++        self.0.app.macros.question.as_ref().map(|q| q.text.clone())
++    }
++}
++
++/// The formula is on Sheet2 and points at Sheet1: its editor isn't on the sheet that is shown, and still has the keyboard.
++#[test]
++fn a_formula_that_points_at_another_sheet_keeps_the_keyboard() {
++    for (formula, value) in [("=SUM(Sheet1!B5:B6)", "300"), ("=Sheet1!B5+2", "102")] {
++        let mut w = Work::with(json!([[], [], [], [], ["", 100], ["", 200]]));
++        let (from, to) = (w.place_of("B5"), w.place_of("B6"));
++        w.run("home.insertSheet", json!({}));
++        assert_eq!(w.sheet(), 1);
++        let sum = formula.starts_with("=SUM");
++        w.types(if sum { "=SUM(" } else { "=" });
++        // The tab of Sheet1 is the first one of the row at the bottom.
++        let mut spots = (0..5).flat_map(|row| (10..200).step_by(12).map(move |x| egui::pos2(x as f32, 690.0 - row as f32 * 10.0)));
++        let tab = spots.find(|pos| {
++            w.click(*pos);
++            w.sheet() == 0
++        });
++        assert!(tab.is_some(), "no tab was found");
++        if sum {
++            let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
++            for events in [vec![Event::PointerMoved(from)], vec![button(from, true)], vec![Event::PointerMoved(to)], vec![button(to, false)]] {
++                w.0.frame(events);
++            }
++            w.0.drain();
++            w.types(")");
++        } else {
++            w.click(from);
++            w.types("+2");
++        }
++        assert_eq!(w.0.app.editor.as_ref().map(|e| e.text.clone()).as_deref(), Some(formula));
++        w.types("⏎");
++        assert!(w.0.app.editor.is_none(), "{formula}: Enter does nothing");
++        assert_eq!((w.sheet(), w.text("A1")), (1, value.into()), "{formula}");
++        // Esc leaves it as well.
++        w.types("=①");
++        w.run("sheet.activate", json!({"sheet": 0}));
++        w.types("⎋");
++        assert!(w.0.app.editor.is_none(), "Esc does nothing");
++    }
++}
++
++#[test]
++fn sorting_one_column_asks_and_enter_extends_the_selection() {
++    let list = || json!([["이름", "매출"], ["김", 30], ["이", 10], ["박", 50]]);
++    for (answer, names) in [("⏎", ["박", "김", "이"]), ("⎋", ["김", "이", "박"])] {
++        let mut w = Work::with(list());
++        w.run("selection.set", json!({"range": "B:B"}));
++        w.run("data.sortDescending", json!({}));
++        assert!(w.question().is_some_and(|q| q.contains("next to the selection")));
++        assert_eq!(w.text("B2"), "30");
++        // What is typed goes to the question, not to the cells behind it.
++        w.types("7");
++        w.types(answer);
++        assert_eq!(w.question(), None);
++        assert_eq!([w.text("A2"), w.text("A3"), w.text("A4")], names, "{answer}");
++        assert_eq!(w.text("A1") + &w.text("B1"), "이름매출");
++    }
++}
++
++#[test]
++fn merging_filled_cells_asks_first() {
++    for (answer, left) in [("⏎", ["1", "", ""]), ("⎋", ["1", "2", "3"])] {
++        let mut w = Work::with(json!([[1], [2], [3]]));
++        w.run("selection.set", json!({"range": "A1:A3"}));
++        w.run("home.mergeCenter", json!({}));
++        assert!(w.question().is_some_and(|q| q.contains("upper-left")));
++        w.types(answer);
++        assert_eq!([w.text("A1"), w.text("A2"), w.text("A3")], left, "{answer}");
++    }
++}
++
++/// Double-click on the title of a chart, type the new one, Enter: the title changes, and no cell does.
++#[test]
++fn typing_over_a_chart_title_never_writes_a_cell() {
++    for (title, spot) in [("분기 매출 현황", true), ("Sales 2026", true), ("분기", false)] {
++        let mut w = Work::with(json!([["월", "매출", "비용"], ["1월", 3500, 1000], ["2월", 3700, 1100], ["3월", 3900, 1200]]));
++        w.run("selection.set", json!({"range": "A1:C4"}));
++        w.run("insert.chart", json!({"type": "column", "title": "Chart Title"}));
++        w.run("selection.set", json!({"range": "B2"}));
++        let chart = |w: &Work| w.0.app.session.active().unwrap().wb.active().unwrap().charts[0].clone();
++        let c = chart(&w);
++        // The chart's place, from the cell its corner is on.
++        w.0.app.selected_object = None;
++        let corner = {
++            let d = w.0.app.session.active().unwrap();
++            let sh = d.wb.active().unwrap();
++            let corner_of = |c: crate::CellRef| (sh.col_left(c.col), sh.row_top(c.row));
++            let (x, y) = corner_of(c.anchor.cell);
++            let (bx, by) = corner_of(crate::CellRef::parse("B2").unwrap());
++            (x - bx, y - by)
++        };
++        let b2 = w.place_of("B2");
++        w.run("selection.set", json!({"range": "B2"}));
++        // Down the middle of the chart, until the pane's field has the keyboard (or, on the plot, only the pane is open).
++        let mut hit = false;
++        for step in 0..60 {
++            let pos = egui::pos2(b2.x + corner.0 as f32 + c.anchor.width / 2.0, b2.y + corner.1 as f32 + 4.0 * step as f32);
++            w.0.time += 1.0;
++            w.double_click(pos);
++            let titled = w.0.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(("gridcraft.chart_title", c.id)));
++            if w.0.app.selected_chart() == Some(c.id) && (titled || !spot) && step > if spot { 0 } else { 20 } {
++                hit = true;
++                break;
++            }
++        }
++        assert!(hit, "the chart was not found");
++        w.types(&format!("{title}⏎"));
++        assert_eq!(w.text("B2"), "3500", "{title}");
++        assert!(w.0.app.editor.is_none());
++        assert_eq!(chart(&w).title.as_deref(), Some(if spot { title } else { "Chart Title" }));
++    }
++}
++
++/// A click on the open tab leaves the ribbon where it is; a double click hides it, and brings it back.
++#[test]
++fn only_a_double_click_hides_the_ribbon() {
++    let mut w = Work::new();
++    // The tabs are in the row under the title bar: the one that opens Insert.
++    let spots = (0..12).flat_map(|row| (60..400).step_by(16).map(move |x| egui::pos2(x as f32, 30.0 + 4.0 * row as f32)));
++    let mut tab = None;
++    for pos in spots {
++        w.click(pos);
++        if w.0.app.ui.ribbon_tab == "Insert" {
++            tab = Some(pos);
++            break;
++        }
++    }
++    let tab = tab.expect("the Insert tab");
++    w.0.time += 2.0;
++    w.click(tab);
++    w.0.time += 2.0;
++    w.click(tab);
++    assert!(!w.0.app.ui.ribbon_collapsed);
++    for hidden in [true, false, true] {
++        w.0.time += 2.0;
++        w.double_click(tab);
++        assert_eq!(w.0.app.ui.ribbon_collapsed, hidden);
++    }
++    w.0.time += 2.0;
++    w.click(tab);
++    assert!(!w.0.app.ui.ribbon_collapsed);
++}
++
++/// Find says when there is nothing to find, and the Enter that asked for it doesn't answer the message.
++#[test]
++fn find_and_replace_say_what_came_of_it() {
++    let mut w = Work::with(json!([["있는말"], ["있는말 둘"]]));
++    w.0.app.open_dialog("find", json!({}));
++    w.0.drain();
++    w.types("없는말⏎");
++    let message = |w: &Work| w.0.app.message.as_ref().map(|m| m.1.clone());
++    assert!(message(&w).is_some_and(|m| m.contains("없는말")), "{:?}", message(&w));
++    w.types("⏎");
++    assert_eq!(message(&w), None);
++    assert!(w.0.app.dialog.is_some(), "the dialog stays");
++}
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index af1f370778ff6934c5d395947095ba443cadab55..4bad7086050410a339029401449dccd25d36a59c 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -258,7 +258,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
+         });
+     });
+     bs.text_edit_focused = ctx.text_edit_focused();
+-    if !typing && app.dialog.is_none() && app.message.is_none() && !egui::Popup::is_any_open(&ctx) && crate::framework::consume_escape(&ctx) {
++    if !typing && app.dialog.is_none() && !app.is_asking() && !egui::Popup::is_any_open(&ctx) && crate::framework::consume_escape(&ctx) {
+         out.close = true;
+     }
+     if let Some(page) = out.page {
+diff --git a/crates/ui-egui/src/dialogs/find.rs b/crates/ui-egui/src/dialogs/find.rs
+index ddcfcf775fea8b891121b7b80ab060c721043584..865b6bd7d6d9b054ba1d10859ec013c2a23ec1ea 100644
+--- a/crates/ui-egui/src/dialogs/find.rs
++++ b/crates/ui-egui/src/dialogs/find.rs
+@@ -3,12 +3,22 @@ use egui::Modifiers;
+ use super::show::ok_cancel;
+ use super::{Dialog, Json, Key, SheetApp, json};
+ 
++fn not_found(what: &str) -> String {
++    format!("We couldn't find what you were looking for: {what}")
++}
++
++/// What came of it, in a message as in Excel: a note at the edge of the window is gone before it is seen.
++fn say(app: &mut SheetApp, text: &str) {
++    let text = if text.contains("missing `what`") { "Type what to find first." } else { text };
++    app.message = Some(("Find and Replace".into(), crate::clean_error(text)));
++}
++
+ /// Draws the Find/Replace form with case, whole-cell and workbook options, requests field focus once, and runs find/replace with the current parameters.
+ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+     // The dialog stays open over the sheet, so Undo and Redo reach the workbook (a Replace All
+     // is undone without closing it first); inside a text box they edit the typed text instead.
+     // A modal message blocks workbook shortcuts; otherwise use the grid's own shortcut table.
+-    if app.message.is_none() && !ui.ctx().text_edit_focused() {
++    if !app.is_asking() && !ui.ctx().text_edit_focused() {
+         let pressed = ui.input_mut(|i| {
+             [(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z), (Modifiers::COMMAND, Key::Z), (Modifiers::COMMAND, Key::Y)]
+                 .into_iter()
+@@ -77,26 +87,34 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+                 p["with"] = json!(with);
+                 p["all"] = json!(true);
+                 match app.run("edit.replace", p) {
+-                    Ok(r) => app.toast = Some((format!("All done. We made {} replacements.", r["replaced"]), crate::now_ms())),
+-                    Err(e) => app.message = Some(("Find and Replace".into(), crate::clean_error(&e))),
++                    Ok(r) if r["replaced"] == 0 => say(app, &not_found(&what)),
++                    Ok(r) => say(app, &format!("All done. We made {} replacements.", r["replaced"])),
++                    Err(e) => say(app, &e),
+                 }
+             }
+             if ui.button(crate::i18n::t(ui, "Replace")).clicked() {
+                 let mut p = base.clone();
+                 p["with"] = json!(with);
+                 p["all"] = json!(false);
+-                let _ = app.run("edit.replace", p);
+-                let _ = app.run("edit.find", base.clone());
++                let replaced = app.run("edit.replace", p);
++                let next = app.run("edit.find", base.clone());
++                match (replaced, next) {
++                    (Err(e), _) => say(app, &e),
++                    // (After the last one there is nothing more to go to, which is no news.)
++                    (Ok(r), Err(e)) if r["replaced"] == 0 => say(app, &e),
++                    _ => {}
++                }
+             }
+         }
+         if ui.button(crate::i18n::t(ui, "Find All")).clicked() {
+             let mut p = base.clone();
+             p["all"] = json!(true);
+-            d.result = app.run("edit.find", p).ok();
++            d.result = app.run("edit.find", p).map_err(|e| say(app, &e)).ok();
+         }
+-        if ui.button(crate::i18n::t(ui, "Find Next")).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
++        if ui.button(crate::i18n::t(ui, "Find Next")).clicked() || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
++            // (The Enter is used up: the message it leads to would take it for its OK, and be gone unseen.)
+             if let Err(e) = app.run("edit.find", base.clone()) {
+-                app.message = Some(("Find and Replace".into(), crate::clean_error(&e)));
++                say(app, &e);
+             }
+             app.grid.ensure_visible = true;
+         }
+diff --git a/crates/ui-egui/src/dialogs/format_cells.rs b/crates/ui-egui/src/dialogs/format_cells.rs
+index 156ec2028045ce047fdc2e387a4ad323e705ef46..9b49e4e46ed35388982a110a3132d561d8868277 100644
+--- a/crates/ui-egui/src/dialogs/format_cells.rs
++++ b/crates/ui-egui/src/dialogs/format_cells.rs
+@@ -1,5 +1,6 @@
+ use super::show::ok_cancel;
+ use super::{Dialog, SheetApp, json, theme};
++use gridcraft_engine::cmd::format::in_region;
+ 
+ /// Draws the six-tab Format Cells editor (number, alignment, font, border, fill, protection); the Number tab shows a sample preview, and the style draft updates.
+ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool) {
+@@ -53,10 +54,10 @@ pub(super) fn format_cells(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
+                     "0.00%",
+                     "0.00E+00",
+                     "# ?/?",
+-                    "m/d/yyyy",
++                    in_region("m/d/yyyy", "yyyy-mm-dd"),
+                     "d-mmm-yy",
+-                    "mmmm d, yyyy",
+-                    "h:mm AM/PM",
++                    in_region("mmmm d, yyyy", "yyyy\"년\" m\"월\" d\"일\" (aaa)"),
++                    in_region("h:mm AM/PM", "[$-412]AM/PM h:mm"),
+                     "h:mm:ss",
+                     "[h]:mm:ss",
+                     "@",
+diff --git a/crates/ui-egui/src/dialogs/sort_dialog.rs b/crates/ui-egui/src/dialogs/sort_dialog.rs
+index 16fd5ae420d4f5cda0ddf85ea0ec940457bd312a..a6ca689bad73b2b10efe2368f3af11b03868f9d3 100644
+--- a/crates/ui-egui/src/dialogs/sort_dialog.rs
++++ b/crates/ui-egui/src/dialogs/sort_dialog.rs
+@@ -49,7 +49,10 @@ pub(super) fn open(app: &mut SheetApp, params: &Json) -> Option<Dialog> {
+     let (sheet, range, header) = match gridcraft_engine::cmd::data::sort_context(&app.session, params) {
+         Ok(context) => context,
+         Err(e) => {
+-            app.message = Some(("Sort".into(), crate::clean_error(&e.to_string())));
++            let e = e.to_string();
++            if !crate::macro_ui::ask(app, "Sort", "data.sort", params, &e) {
++                app.message = Some(("Sort".into(), crate::clean_error(&e)));
++            }
+             return None;
+         }
+     };
+diff --git a/crates/ui-egui/src/fonts.rs b/crates/ui-egui/src/fonts.rs
+index ff76833300c3e27b50b48b54fe9cefc8291ab89a..e55cef79d4dfe7984c10bd649304bc13a52e4a25 100644
+--- a/crates/ui-egui/src/fonts.rs
++++ b/crates/ui-egui/src/fonts.rs
+@@ -294,10 +294,32 @@ fn installed_in(cat: &[Face], names: &[String]) -> Vec<String> {
+ /// The font list a combo box shows: the standard [`crate::ribbon::FONTS`] names first (what Excel
+ /// offers, and what we substitute), then every other installed family A–Z. Never blocks: until the
+ /// background scan finishes it returns just the standard names.
++///
++/// With a Korean interface the Korean fonts come before all others, under their Korean names, as in Korean Excel.
+ pub fn families() -> Vec<String> {
+-    let mut out: Vec<String> = crate::ribbon::FONTS.iter().map(|s| s.to_string()).collect();
+-    let Some(cat) = catalog_now() else { return out };
+-    let mut seen: HashSet<String> = out.iter().map(|s| s.to_lowercase()).collect();
++    list_families(catalog_now().unwrap_or_default(), gridcraft_engine::core::region::korean_interface())
++}
++
++fn list_families(cat: &[Face], korean: bool) -> Vec<String> {
++    let mut out: Vec<String> = Vec::new();
++    let mut seen: HashSet<String> = HashSet::new();
++    if korean {
++        for face in cat {
++            if let Some(name) = face.names.iter().find(|n| is_korean(n))
++                && !seen.contains(&name.to_lowercase())
++            {
++                out.push(name.clone());
++                seen.extend(face.names.iter().map(|n| n.to_lowercase()));
++            }
++        }
++        out.sort();
++        // The one every PC has comes first.
++        if let Some(at) = out.iter().position(|n| n == "맑은 고딕") {
++            out[..=at].rotate_right(1);
++        }
++    }
++    let standard = crate::ribbon::FONTS.iter().filter(|f| seen.insert(f.to_lowercase())).map(|f| f.to_string());
++    out.extend(standard.collect::<Vec<_>>());
+     let mut installed: Vec<String> = cat.iter().map(|f| f.family.clone()).collect();
+     installed.sort_by_key(|a| a.to_lowercase());
+     installed.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+@@ -309,6 +331,21 @@ pub fn families() -> Vec<String> {
+     out
+ }
+ 
++fn is_korean(name: &str) -> bool {
++    name.chars().any(|c| ('가'..='힣').contains(&c))
++}
++
++/// A family as the font box shows it, with the name it has in the other language: either can be typed.
++pub fn family_label(name: &str) -> String {
++    let face = catalog_now().unwrap_or_default().iter().find(|f| f.answers_to(name));
++    let other = face.and_then(|f| f.names.iter().find(|n| is_korean(n) != is_korean(name)));
++    // A face has many names in many languages; only a Korean one is worth telling.
++    match other.filter(|o| is_korean(o) || is_korean(name)) {
++        Some(other) => format!("{name} ({other})"),
++        None => name.to_string(),
++    }
++}
++
+ /// The egui family name for one role of one family: `fnt:{family}:{b|n}{i|n}`.
+ pub fn role_key(family: &str, bold: bool, italic: bool) -> String {
+     format!("fnt:{family}:{}{}", if bold { 'b' } else { 'n' }, if italic { 'i' } else { 'n' })
+@@ -729,4 +766,31 @@ mod tests {
+         let faces = file_faces(&data);
+         assert!(faces.iter().any(|(_, family, names, _)| family == "Malgun Gothic" && names.iter().any(|n| n == "맑은 고딕")), "{faces:?}");
+     }
++
++    /// 맑은 고딕, 굴림 … come first under their Korean names in a Korean interface, and nothing is there twice.
++    #[test]
++    fn korean_fonts_come_first_in_a_korean_interface() {
++        let face = |family: &str, names: &[&str]| Face {
++            family: family.into(),
++            names: names.iter().map(|n| n.to_string()).collect(),
++            path: PathBuf::new(),
++            index: 0,
++            weight: 400.0,
++            italic: false,
++        };
++        let cat = [
++            face("Gulim", &["Gulim", "굴림"]),
++            face("Malgun Gothic", &["Malgun Gothic", "맑은 고딕"]),
++            face("Malgun Gothic", &["Malgun Gothic", "맑은 고딕"]),
++            face("Arial", &["Arial"]),
++            face("Zapfino", &["Zapfino"]),
++        ];
++        let korean = list_families(&cat, true);
++        assert_eq!(korean[..3], ["맑은 고딕", "굴림", "Aptos"]);
++        assert_eq!(korean.last().map(String::as_str), Some("Zapfino"));
++        assert!(!korean.iter().any(|f| f == "Gulim" || f == "Malgun Gothic"));
++        let english = list_families(&cat, false);
++        assert_eq!((english[0].as_str(), english.iter().filter(|f| *f == "Malgun Gothic").count()), ("Aptos", 1));
++        assert!(!english.iter().any(|f| f == "굴림"));
++    }
+ }
+diff --git a/crates/ui-egui/src/formula_bar.rs b/crates/ui-egui/src/formula_bar.rs
+index c85afd22ee42831e437d83dff3600b46ced97136..e94f4317e28e4f9670dc5e52bb962c770406d9ac 100644
+--- a/crates/ui-egui/src/formula_bar.rs
++++ b/crates/ui-egui/src/formula_bar.rs
+@@ -671,7 +671,7 @@ fn editor_shortcuts(
+ ) -> EditorKeyOutcome {
+     let mut outcome = EditorKeyOutcome { action: None, arrow: false, cancel: false, to_python: false };
+     // A message or dialog owns Enter and Escape until it closes.
+-    if !has_focus || !mine || app.message.is_some() || app.dialog.is_some() {
++    if !has_focus || !mine || app.is_asking() || app.dialog.is_some() {
+         return outcome;
+     }
+     // Ctrl+Alt+Shift+P turns the edit into Python code.
+diff --git a/crates/ui-egui/src/grid.rs b/crates/ui-egui/src/grid.rs
+index 3c8dfa8b4554d3adca2e7dbc544762af24ddc995..4c07272ec0e7fc0b015d23c5402e6f9b09cefcec 100644
+--- a/crates/ui-egui/src/grid.rs
++++ b/crates/ui-egui/src/grid.rs
+@@ -106,8 +106,13 @@ pub(crate) fn end_stuck_ctrl_wheel(events: &mut Vec<egui::Event>, ctrl_wheel: &m
+ /// The zoom one Ctrl+wheel notch goes to from `zoom`: the next step on [`WHEEL_ZOOM_LADDER`] in
+ /// that direction, skipping a step less than 5% away (121% out goes to 100%, not 120%), but never
+ /// 100% or the 10% / 400% limits (99% or 101% towards 100% goes to 100%).
++///
++/// On the web a notch goes to the next multiple of 10%, as the zoom buttons do.
+ pub fn wheel_zoom_step(zoom: u16, zoom_in: bool) -> u16 {
+     let zoom = zoom.clamp(10, 400);
++    if cfg!(target_arch = "wasm32") {
++        return ten_percent_step(zoom, zoom_in);
++    }
+     let z = u32::from(zoom);
+     let far = |l: u32| if zoom_in { l * 100 >= z * 105 } else { l * 105 <= z * 100 };
+     let mut ahead = WHEEL_ZOOM_LADDER.iter().copied().filter(|&l| if zoom_in { l > zoom } else { l < zoom }).collect::<Vec<_>>();
+@@ -118,6 +123,31 @@ pub fn wheel_zoom_step(zoom: u16, zoom_in: bool) -> u16 {
+     ahead.into_iter().find(|&l| l == 100 || far(u32::from(l))).unwrap_or(limit)
+ }
+ 
++fn ten_percent_step(zoom: u16, zoom_in: bool) -> u16 {
++    let next = if zoom_in { (zoom / 10 + 1) * 10 } else { zoom.div_ceil(10).saturating_sub(1) * 10 };
++    next.clamp(10, 400)
++}
++
++/// Makes one notch of a mouse wheel with Ctrl held one notch of the zoom, which is `line_points` of a wheel or a zoom factor of
++/// e^(`zoom_speed` x `line_points`). A browser reports a notch as 100 or 120 pixels, and egui counts 8 pixels as a line there.
++/// Where Ctrl is known only from the wheel event itself, eframe takes it for two fingers on a trackpad and makes it a factor of
++/// e^(0.01 x pixels). The small steps that fingers do make add up to a notch every 20 pixels.
++pub(crate) fn even_out_ctrl_wheel(events: &mut [egui::Event], line_points: f32, zoom_speed: f32) {
++    let notches = |pixels: f32| if pixels.abs() < 50.0 { None } else { Some((pixels / 110.0).round().abs().max(1.0) * pixels.signum()) };
++    for e in events {
++        match e {
++            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers, .. } if modifiers.ctrl || modifiers.command => {
++                delta.y = notches(delta.y).unwrap_or(delta.y / 100.0) * line_points;
++            }
++            egui::Event::Zoom(factor) => {
++                let pixels = factor.ln() * 100.0;
++                *factor = (notches(pixels).unwrap_or(pixels / 20.0) * zoom_speed * line_points).exp();
++            }
++            _ => {}
++        }
++    }
++}
++
+ /// One frame of the zoom gliding from `from` to `to` percent: the share `t` (0–1) of the way,
+ /// measured as a ratio so zooming in and out feel alike, and at least one percent, so it arrives.
+ pub fn zoom_glide_step(from: u16, to: u16, t: f32) -> u16 {
+@@ -363,6 +393,9 @@ pub struct GridState {
+     pub list_picker_items: Option<ListPickerItems>,
+     /// Open task pane: comments, watch, selection, formatChart.
+     pub pane: Option<String>,
++    /// The chart whose title was double-clicked: the pane opens on it and gives its field the keyboard. (What is typed waits
++    /// so many frames for that at most.)
++    pub chart_title_edit: Option<(u32, u8)>,
+     /// Ink stroke being drawn (sheet points).
+     pub ink: Vec<[f32; 2]>,
+     /// Page ranges for Page Break Preview, cached per (doc uid, revision, sheet).
+diff --git a/crates/ui-egui/src/grid/editor.rs b/crates/ui-egui/src/grid/editor.rs
+index 28fb89fc5257fc9dc3e07066ccb86b5de735f287..39a6c8ba0d9a3254bbf9b6de38b856d335449750 100644
+--- a/crates/ui-egui/src/grid/editor.rs
++++ b/crates/ui-egui/src/grid/editor.rs
+@@ -21,6 +21,17 @@ pub(super) fn editor_width(text_w: f32, cell_w: f32, size: f32) -> f32 {
+ pub(super) fn in_cell_editor(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, sh: &Sheet, wb: &Workbook) {
+     let Some(ed) = app.editor.as_ref() else { return };
+     if app.view_key() != Some((ed.doc, ed.sheet)) {
++        // The formula points at another sheet. The cell isn't on it, but its editor still has the keyboard: undrawn here (the
++        // formula bar shows the text), it goes on with ")", Enter and Esc.
++        if ui.memory(|m| m.focused()).is_none()
++            && let Some(ed) = app.editor.as_mut()
++        {
++            ed.request_focus = true;
++            ed.keep_selection = true;
++        }
++        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(geo.cells.min, vec2(240.0, 24.0))));
++        child.set_clip_rect(Rect::NOTHING);
++        crate::formula_bar::editor_widget(app, &mut child, egui::Id::unique("gridcraft.cell_editor"), theme::ui_font(13.0), false, 240.0, 24.0);
+         return;
+     }
+     let cell = ed.cell;
+diff --git a/crates/ui-egui/src/grid/interact.rs b/crates/ui-egui/src/grid/interact.rs
+index 28025ad33533ce62e87d176f4360925f56611d49..e6a0ea434fa32881938bf6372e6f7593fd3b5216 100644
+--- a/crates/ui-egui/src/grid/interact.rs
++++ b/crates/ui-egui/src/grid/interact.rs
+@@ -157,10 +157,18 @@ pub(super) fn interact(app: &mut SheetApp, ui: &mut egui::Ui, resp: &egui::Respo
+         let under = at.and_then(|p| object_under(app, geo, sh, p));
+         let handle = under.and_then(|(.., h)| h);
+         if let Some(p) = at
+-            && let Some((obj, _, _)) = under
++            && let Some((obj, rect, _)) = under
+         {
+             app.selected_object = Some(obj);
+             if resp.double_clicked() && app.open_object(obj) != crate::objects::OpenAction::Select {
++                // On the title: what is typed next is the title.
++                let titled = |c: &gridcraft_engine::model::Chart| c.id == obj.id && c.title.as_deref() != Some("");
++                if obj.kind == gridcraft_engine::model::ObjKind::Chart
++                    && sh.charts.iter().any(titled)
++                    && p.y - rect.top() <= gridcraft_chart::title_bottom(rect.width() / geo.z, rect.height() / geo.z) * geo.z
++                {
++                    app.grid.chart_title_edit = Some((obj.id, 12));
++                }
+                 return;
+             }
+             if primary_drag && let Some(a) = sh.object_anchor(obj) {
+diff --git a/crates/ui-egui/src/grid/keyboard.rs b/crates/ui-egui/src/grid/keyboard.rs
+index 73617cedbffd078a619047e7468576e81cd95d33..b20da7712d2bb09cac1b2b0384169ecbde134b79 100644
+--- a/crates/ui-egui/src/grid/keyboard.rs
++++ b/crates/ui-egui/src/grid/keyboard.rs
+@@ -173,6 +173,10 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
+ 
+ /// Open the in-cell editor with typed or committed text and put the caret after it.
+ fn seed_editor(app: &mut SheetApp, text: String) {
++    // A chart is selected: this was not meant for the cell somewhere behind it.
++    if app.selected_chart().is_some() {
++        return;
++    }
+     app.begin_edit(Some(text), false);
+     if let Some(ed) = app.editor.as_mut() {
+         ed.caret = ed.text.chars().count();
+diff --git a/crates/ui-egui/src/grid/tests.rs b/crates/ui-egui/src/grid/tests.rs
+index f2689f71c5780b27458e23d8a4b40c68808e6330..b9e28c99138dc1eefd3c2613b068ed5efa7372f3 100644
+--- a/crates/ui-egui/src/grid/tests.rs
++++ b/crates/ui-egui/src/grid/tests.rs
+@@ -530,3 +530,37 @@ fn kept_sheet_geometry_and_cf_statistics_follow_every_change() {
+     assert!(!Arc::ptr_eq(&kept(&app).0, &ri));
+     check_cf(&mut app);
+ }
++
++/// Ctrl+wheel on the web: 10% a notch, whichever of its two ways the browser's event was read in.
++#[test]
++fn a_notch_of_the_wheel_in_a_browser_is_ten_percent() {
++    for (from, zoom_in, to) in
++        [(100, true, 110), (100, false, 90), (112, true, 120), (112, false, 110), (10, false, 10), (395, true, 400), (400, true, 400), (15, false, 10)]
++    {
++        assert_eq!(super::ten_percent_step(from, zoom_in), to, "{from}%");
++    }
++    let wheel = |y, modifiers| egui::Event::MouseWheel {
++        unit: egui::MouseWheelUnit::Point,
++        source: egui::MouseWheelSource::Unknown,
++        delta: vec2(0.0, y),
++        phase: egui::TouchPhase::Move,
++        modifiers,
++    };
++    // (egui's line is 8 points in a browser.)
++    let evened = |mut e: egui::Event| {
++        super::even_out_ctrl_wheel(std::slice::from_mut(&mut e), 8.0, 1.0 / 200.0);
++        match e {
++            egui::Event::MouseWheel { delta, .. } => delta.y / 8.0,
++            egui::Event::Zoom(factor) => factor.ln() / (8.0 / 200.0),
++            _ => f32::NAN,
++        }
++    };
++    for (pixels, notches) in [(100.0, 1.0), (-100.0, -1.0), (120.0, 1.0), (-240.0, -2.0), (300.0, 3.0), (5.0, 0.05), (-5.0, -0.05)] {
++        assert!((evened(wheel(pixels, egui::Modifiers::COMMAND)) - notches).abs() < 1e-3, "{pixels} px with the key");
++    }
++    for (pixels, notches) in [(100.0, 1.0), (-120.0, -1.0), (200.0, 2.0), (5.0, 0.25)] {
++        assert!((evened(egui::Event::Zoom((0.01_f32 * pixels).exp())) - notches).abs() < 1e-3, "{pixels} px without it");
++    }
++    // Scrolling is left alone.
++    assert!((evened(wheel(100.0, egui::Modifiers::NONE)) - 12.5).abs() < 1e-3);
++}
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index 8951718022d66d1e4691c676e6c26bfb7446b11f..7ce5aba5cc3eb5b8280dc2530ce7da864ccb197f 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -456,6 +456,7 @@ pub(crate) fn t<'a>(ui: &egui::Ui, text: &'a str) -> &'a str {
+ /// Sets the language for the current frame; call once per frame before anything is drawn.
+ pub fn set_current(ctx: &egui::Context, language: Language) {
+     ctx.data_mut(|d| d.insert_temp(lang_key(), language));
++    gridcraft_engine::core::region::set_korean_interface(language == Language::Ko);
+ }
+ 
+ /// `name` lowercased with the Latin accents that occur in language names folded away, so a
+diff --git a/crates/ui-egui/src/i18n/ko_messages.rs b/crates/ui-egui/src/i18n/ko_messages.rs
+index 47344902e7ae43a094c6102727e2666b337df31b..51c9c2a5f8f1c450de171fa67aec3a084c9e688f 100644
+--- a/crates/ui-egui/src/i18n/ko_messages.rs
++++ b/crates/ui-egui/src/i18n/ko_messages.rs
+@@ -3,6 +3,39 @@
+ //! specific one goes first. A value may itself be a message.
+ 
+ pub(super) const MESSAGES: &[(&str, &str)] = &[
++    // Questions.
++    (
++        "There is data next to the selection. It is not selected, so it would not be sorted with it.",
++        "선택한 셀 옆에 데이터가 있습니다. 선택하지 않은 데이터는 함께 정렬되지 않습니다.",
++    ),
++    ("Merging cells keeps only the upper-left value and deletes the other values.", "셀을 병합하면 왼쪽 위의 값만 남고 나머지 값은 지워집니다."),
++    ("There's already data here. Do you want to replace it?", "여기에 이미 데이터가 있습니다. 바꾸시겠습니까?"),
++    (
++        "Merged cells here would hide some of the pasted values. Unmerge them first, or paste somewhere else.",
++        "병합된 셀에 가려지는 값이 있어 붙여넣을 수 없습니다. 병합을 먼저 해제하거나 다른 곳에 붙여넣으세요.",
++    ),
++    // Find and Replace.
++    ("We couldn't find what you were looking for: {what}", "찾는 내용이 없습니다: {what}"),
++    ("All done. We made {count} replacements.", "모두 바꿨습니다. {count}개 항목을 바꿨습니다."),
++    ("Type what to find first.", "찾을 내용을 먼저 입력하세요."),
++    ("The replacement makes the text of {cell} too long.", "바꾸면 {cell} 셀의 글이 너무 길어집니다."),
++    ("The replacements make too much text. Replace in a smaller range.", "바꾼 글이 너무 많습니다. 더 작은 범위에서 바꾸세요."),
++    // Tables.
++    (
++        "A merged cell below the table is in the way of the total row. Unmerge it first.",
++        "표 아래의 병합된 셀 때문에 요약 행을 넣을 수 없습니다. 먼저 병합을 해제하세요.",
++    ),
++    (
++        "This operation isn't allowed: it would shift cells in a table on your worksheet.",
++        "이 작업은 할 수 없습니다. 워크시트의 표에 있는 셀이 밀려납니다.",
++    ),
++    ("There's no room below the table for the total row.", "표 아래에 요약 행을 넣을 자리가 없습니다."),
++    // Filtered lists.
++    ("The filter hides every row you want to delete. Clear the filter first.", "삭제하려는 행이 모두 필터로 숨어 있습니다. 필터를 먼저 해제하세요."),
++    (
++        "A filter hides some of these cells. Delete entire rows, or clear the filter first.",
++        "이 셀 가운데 일부가 필터로 숨어 있습니다. 행 전체를 삭제하거나 필터를 먼저 해제하세요.",
++    ),
+     // Pasting.
+     ("Nothing to paste.", "붙여넣을 것이 없습니다."),
+     ("Cut cells can only be pasted with Paste. To use Paste Special, copy them instead.", "잘라낸 셀은 [붙여넣기]로만 붙여넣을 수 있습니다. 선택하여 붙여넣으려면 잘라내지 말고 복사하세요."),
+diff --git a/crates/ui-egui/src/i18n/ko_more.rs b/crates/ui-egui/src/i18n/ko_more.rs
+index cd936306e0f9e1403d1c2edb70804525993836b1..89c1d92069371e5905970317de0f74589d03eea0 100644
+--- a/crates/ui-egui/src/i18n/ko_more.rs
++++ b/crates/ui-egui/src/i18n/ko_more.rs
+@@ -368,6 +368,7 @@ pub(super) const MORE: super::HelpTable = &[
+     ("Example (what Check, Run and Debug use here):", "예시(확인 · 실행 · 디버그에 사용):"),
+     ("Expand formula bar", "수식 입력줄 확장"),
+     ("Expand the editor", "편집기 펼치기"),
++    ("Expand the selection", "선택 영역 확장"),
+     ("Expand/Collapse Field", "필드 확장/축소"),
+     ("Explanatory Text", "설명 텍스트"),
+     ("Exponential Smoothing", "지수 평활법"),
+@@ -993,6 +994,7 @@ pub(super) const MORE: super::HelpTable = &[
+     ("Sort Ascending", "오름차순 정렬"),
+     ("Sort Descending", "내림차순 정렬"),
+     ("Sort Field", "필드 정렬"),
++    ("Sort the selection only", "선택한 셀만 정렬"),
+     ("Sort…", "정렬…"),
+     ("Source:", "원본:"),
+     ("Space", "공백"),
+diff --git a/crates/ui-egui/src/icons.rs b/crates/ui-egui/src/icons.rs
+index 38884785485217039d0617bf9d76f9bbb5b9e6f0..dc16c1cb8e8fe8f7060579f45afe5034567f7205 100644
+--- a/crates/ui-egui/src/icons.rs
++++ b/crates/ui-egui/src/icons.rs
+@@ -424,7 +424,7 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, c: Color32, pal: &Palette) {
+             g.poly(&[(3.0, 8.0), (5.5, 6.5), (5.5, 9.5)], blue);
+             g.poly(&[(13.0, 8.0), (10.5, 6.5), (10.5, 9.5)], blue);
+         }
+-        Icon::Currency => g.text(8.0, 8.5, "$", 12.0, c, (false, false)),
++        Icon::Currency => g.text(8.0, 8.5, if gridcraft_engine::core::region::korean_interface() { "₩" } else { "$" }, 12.0, c, (false, false)),
+         Icon::Percent => g.text(8.0, 8.5, "%", 11.0, c, (false, false)),
+         Icon::Comma => g.text(8.0, 7.0, ",", 14.0, c, (true, false)),
+         Icon::DecInc => {
+diff --git a/crates/ui-egui/src/keymap.rs b/crates/ui-egui/src/keymap.rs
+index 63aa0353feba83d0b93f30c3eb244eda004c170a..fa0f2c55878343c8d7cc54c5c7970a8bfefd80b0 100644
+--- a/crates/ui-egui/src/keymap.rs
++++ b/crates/ui-egui/src/keymap.rs
+@@ -4,6 +4,7 @@
+ //! audit against Microsoft's published Windows and Mac shortcut lists.
+ 
+ use egui::{Key, Modifiers};
++use gridcraft_engine::cmd::format::{format_code_for, in_region};
+ use gridcraft_engine::core::{CellRef, RangeRef};
+ use gridcraft_engine::model::Sheet;
+ use serde_json::{Value as Json, json};
+@@ -149,9 +150,9 @@ fn lookup_number_formats(ctx: LookupContext) -> Option<Shortcut> {
+         // Ctrl+Shift+~ ! @ # $ % ^ & _ : number formats and borders (Windows and Mac).
+         Backtick if ctrl && s => Shortcut::Run("home.numberFormat", json!({"format": "General"})),
+         Num1 if ctrl && s => number_format("#,##0.00"),
+-        Num2 if ctrl && s => number_format("h:mm AM/PM"),
+-        Num3 if ctrl && s => number_format("d-mmm-yy"),
+-        Num4 if ctrl && s => number_format("$#,##0.00_);($#,##0.00)"),
++        Num2 if ctrl && s => number_format(in_region("h:mm AM/PM", "[$-412]AM/PM h:mm")),
++        Num3 if ctrl && s => number_format(in_region("d-mmm-yy", "yyyy-mm-dd")),
++        Num4 if ctrl && s => number_format(in_region("$#,##0.00_);($#,##0.00)", "\"₩\"#,##0")),
+         Num5 if ctrl && s => number_format("0%"),
+         Num6 if ctrl && s => number_format("0.00E+00"),
+         Num7 if ctrl && s => borders("outside"),
+@@ -357,7 +358,11 @@ pub(crate) fn dispatch(app: &mut SheetApp, ctx: &egui::Context, key: Key, physic
+                 .active()
+                 .map(|d| {
+                     let now = gridcraft_engine::core::date::serial_in_system(d.wb.date_system, gridcraft_engine::calc::now_serial());
+-                    let (value, format) = if shortcut == Shortcut::Date { (now.floor(), "m/d/yyyy") } else { (now.fract(), "h:mm AM/PM") };
++                    let (value, format) = if shortcut == Shortcut::Date {
++                        (now.floor(), format_code_for("Short Date"))
++                    } else {
++                        (now.fract(), in_region("h:mm AM/PM", "[$-412]AM/PM h:mm"))
++                    };
+                     gridcraft_engine::display::format(&gridcraft_engine::core::Value::Number(value), format, &d.wb).text
+                 })
+                 .unwrap_or_default();
+diff --git a/crates/ui-egui/src/macro_ui.rs b/crates/ui-egui/src/macro_ui.rs
+index 8717f80c7b56c67b616ba3d05f14a8309f2c177a..6f396ac1aa0c3f7d820073a0004bc40bab48dde4 100644
+--- a/crates/ui-egui/src/macro_ui.rs
++++ b/crates/ui-egui/src/macro_ui.rs
+@@ -150,6 +150,10 @@ pub fn ask(app: &mut SheetApp, title: &str, id: &str, params: &Json, e: &str) ->
+                     ("Shift Right".to_string(), json!({"onConflict": "shiftRight"})),
+                 ],
+             )
++        } else if id.starts_with("data.sort") {
++            // Extending comes first: Enter picks it.
++            let choices = [("Expand the selection", true), ("Sort the selection only", false)];
++            (q, choices.map(|(label, on)| (label.to_string(), json!({"expand": on}))).into())
+         } else {
+             (q, vec![("OK".to_string(), json!({"overwrite": true}))])
+         }
+@@ -212,8 +216,8 @@ pub fn question_box(app: &mut SheetApp, ctx: &egui::Context) {
+     let mut answer: Option<Option<Json>> = None;
+     egui::Modal::new(egui::Id::unique("gridcraft.macro_question")).show(ctx, |ui| {
+         ui.set_width(400.0);
+-        ui.label(egui::RichText::new(&q.title).strong());
+-        ui.add(egui::Label::new(&q.text).wrap());
++        ui.label(egui::RichText::new(app.ui.language.tr(&q.title)).strong());
++        ui.add(egui::Label::new(app.ui.language.tr_error(&q.text)).wrap());
+         ui.add_space(8.0);
+         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+             if ui.button(crate::i18n::t(ui, "Cancel")).clicked() || crate::framework::escape_pressed(ui.ctx()) {
+@@ -222,7 +226,7 @@ pub fn question_box(app: &mut SheetApp, ctx: &egui::Context) {
+             // Right to left: list the choices reversed, so the first one ends up next to Cancel
+             // and Enter picks it.
+             for (k, (label, extra)) in q.choices.iter().enumerate().rev() {
+-                if ui.add(egui::Button::new(label.as_str()).min_size(vec2(72.0, 0.0))).clicked()
++                if ui.add(egui::Button::new(app.ui.language.tr(label)).min_size(vec2(72.0, 0.0))).clicked()
+                     || (k == 0 && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                 {
+                     answer = Some(Some(extra.clone()));
+diff --git a/crates/ui-egui/src/panes.rs b/crates/ui-egui/src/panes.rs
+index 2127660d895d16a99d6ead2f44a5f9f6f8b36acf..ff507efc336521f80035cab0680997f53aa1dbcd 100644
+--- a/crates/ui-egui/src/panes.rs
++++ b/crates/ui-egui/src/panes.rs
+@@ -179,8 +179,18 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
+     };
+     let theme = app.session.active().map(|d| d.wb.theme.clone()).unwrap_or_default();
+     let lang = crate::i18n::current(ui.ctx());
+-    ui.collapsing(crate::i18n::t(ui, "Chart Title"), |ui| {
++    let edit_title = app.grid.chart_title_edit.is_some_and(|(chart, _)| chart == id);
++    let title = egui::CollapsingHeader::new(crate::i18n::t(ui, "Chart Title")).open(edit_title.then_some(true));
++    title.show(ui, |ui| {
+         let field = egui::Id::unique(("gridcraft.chart_title", id));
++        if edit_title {
++            let mut state = egui::TextEdit::load_state(ui.ctx(), field).unwrap_or_default();
++            let all = egui::text::CCursor::new(chart.title.as_deref().unwrap_or("").chars().count());
++            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), all)));
++            state.store(ui.ctx(), field);
++            ui.memory_mut(|m| m.request_focus(field));
++            app.grid.chart_title_edit = None;
++        }
+         if let Some(title) = crate::widgets::committed_text(ui, field, chart.title.as_deref().unwrap_or(""), None) {
+             app.run_or_alert("chart.set", json!({"chart": id, "title": title}));
+         }
+diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
+index d42f912979e0328ce48f60853ae032a1ae3ef4c9..16e8e871ab82ddfe7a61a5f55a2de070bd4fa521 100644
+--- a/crates/ui-egui/src/ribbon.rs
++++ b/crates/ui-egui/src/ribbon.rs
+@@ -94,16 +94,16 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
+                             let ul = Rect::from_center_size(pos2(r.center().x, r.bottom() - 3.0), vec2(tw.clamp(20.0, 40.0), 3.0));
+                             ui.painter().rect_filled(ul, 1.5, t.accent);
+                         }
+-                        if resp.clicked() {
+-                            if active && !collapsed {
+-                                app.ui.ribbon_collapsed = true;
+-                            } else {
+-                                app.ui.ribbon_tab = tab.to_string();
+-                                app.ui.ribbon_collapsed = false;
+-                            }
+-                        }
++                        // Only a double click hides the ribbon, as in Excel: a click on the open tab does nothing. The first click of
++                        // a double click has opened a hidden ribbon already.
++                        let opened = egui::Id::unique("gridcraft.ribbon_opened_by_click");
+                         if resp.double_clicked() {
+-                            app.ui.ribbon_collapsed = !collapsed;
++                            let just_opened = ui.data_mut(|d| d.remove_temp::<bool>(opened)).unwrap_or(false);
++                            app.ui.ribbon_collapsed = !collapsed && !just_opened;
++                        } else if resp.clicked() {
++                            ui.data_mut(|d| d.insert_temp(opened, collapsed));
++                            app.ui.ribbon_tab = tab.to_string();
++                            app.ui.ribbon_collapsed = false;
+                         }
+                         if app.keytips.prefix() == Some("")
+                             && let Some(sequence) = keytip_table::tab_sequence(tab)
+diff --git a/crates/ui-egui/src/ribbon/controls.rs b/crates/ui-egui/src/ribbon/controls.rs
+index 0c2a40cd123a66c4665e29ce71c28f83185c0ba7..4cb145b13101f03ae48d4bf6afd25e0a91b88179 100644
+--- a/crates/ui-egui/src/ribbon/controls.rs
++++ b/crates/ui-egui/src/ribbon/controls.rs
+@@ -106,7 +106,19 @@ pub(crate) fn editable_combo(
+     items: &[(&str, String)],
+     forced: bool,
+ ) -> ComboResult {
+-    combo_popup(ui, anchor, salt, current_value, items, ComboPopupOptions { forced, filter: true, under: None })
++    combo_popup(ui, anchor, salt, current_value, items, ComboPopupOptions { forced, filter: true, free: false, under: None })
++}
++
++/// [`editable_combo`] whose typed text is taken as it is when no item matches it (Font: a name another PC may have).
++pub(crate) fn free_combo(
++    ui: &mut Ui,
++    anchor: &egui::Response,
++    salt: &'static str,
++    current_value: &str,
++    items: &[(&str, String)],
++    forced: bool,
++) -> ComboResult {
++    combo_popup(ui, anchor, salt, current_value, items, ComboPopupOptions { forced, filter: true, free: true, under: None })
+ }
+ 
+ /// The dropdown of [`editable_combo`] without the filter field: the whole list, picked by click or
+@@ -120,7 +132,7 @@ pub(super) fn list_combo(
+     current_value: &str,
+     items: &[(&str, String)],
+ ) -> ComboResult {
+-    combo_popup(ui, anchor, salt, current_value, items, ComboPopupOptions { forced: false, filter: false, under: Some(under) })
++    combo_popup(ui, anchor, salt, current_value, items, ComboPopupOptions { forced: false, filter: false, free: false, under: Some(under) })
+ }
+ 
+ /// What the header of a combo popup hands to its list: the rows to show and the highlighted one.
+@@ -130,11 +142,14 @@ struct ComboHead {
+     down: bool,
+     up: bool,
+     enter: bool,
++    /// The filter as typed.
++    typed: String,
+ }
+ 
+ struct ComboPopupOptions {
+     forced: bool,
+     filter: bool,
++    free: bool,
+     under: Option<Rect>,
+ }
+ 
+@@ -153,7 +168,8 @@ fn combo_head(ui: &mut Ui, text: Option<(&mut String, egui::Id)>, open_now: bool
+                 .retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::ArrowDown | egui::Key::ArrowUp | egui::Key::Enter, pressed: true, .. }));
+         });
+     }
+-    let mut lower = String::new();
++    let mut typed = String::new();
++    let mut sel = sel;
+     if let Some((text, text_id)) = text {
+         let te = ui.add(egui::TextEdit::singleline(text).id(text_id).desired_width(220.0).hint_text(crate::i18n::t(ui, "Type to filter…")));
+         if open_now && !te.has_focus() {
+@@ -166,10 +182,14 @@ fn combo_head(ui: &mut Ui, text: Option<(&mut String, egui::Id)>, open_now: bool
+             }
+         }
+         ui.separator();
+-        lower = text.to_lowercase();
++        // Another list: its first row is the one Enter takes.
++        if te.changed() {
++            sel = 0;
++        }
++        typed.clone_from(text);
+     }
++    let lower = typed.trim().to_lowercase();
+     let filtered: Vec<usize> = items.iter().enumerate().filter(|(_, (_, d))| d.to_lowercase().contains(&lower)).map(|(i, _)| i).collect();
+-    let mut sel = sel;
+     if !filtered.is_empty() {
+         let n = filtered.len() as i32;
+         sel = sel.clamp(0, n - 1);
+@@ -180,16 +200,25 @@ fn combo_head(ui: &mut Ui, text: Option<(&mut String, egui::Id)>, open_now: bool
+             sel = (sel - 1).rem_euclid(n);
+         }
+     }
+-    ComboHead { filtered, sel, down, up, enter }
++    ComboHead { filtered, sel, down, up, enter, typed }
++}
++
++/// What Enter takes from a list: the item typed in full (굴림 before 굴림체, by either of its names), else the highlighted
++/// one, else, where any text will do, what was typed.
++fn enter_picks(typed: &str, items: &[(&str, String)], filtered: &[usize], sel: i32, free: bool) -> Option<String> {
++    let lower = typed.to_lowercase();
++    let in_full = |(value, label): &&(&str, String)| value.to_lowercase() == lower || label.to_lowercase().ends_with(&format!(" ({lower})"));
++    let typed_in_full = || items.iter().filter(|_| !lower.is_empty()).find(in_full).map(|(value, _)| value.to_string());
++    let highlighted = || Some(items.get(*filtered.get(usize::try_from(sel).unwrap_or(0).min(filtered.len().checked_sub(1)?))?)?.0.to_string());
++    typed_in_full().or_else(highlighted).or_else(|| (free && !typed.is_empty()).then(|| typed.to_string()))
+ }
+ 
+ /// The rows of a combo popup. Returns the picked value and the highlighted row.
+-fn combo_rows(ui: &mut Ui, head: ComboHead, items: &[(&str, String)], row_w: f32) -> (Option<String>, i32) {
+-    let ComboHead { filtered, mut sel, down, up, enter } = head;
++fn combo_rows(ui: &mut Ui, head: ComboHead, items: &[(&str, String)], row_w: f32, free: bool) -> (Option<String>, i32) {
++    let ComboHead { filtered, mut sel, down, up, enter, typed } = head;
+     let mut picked = None;
+-    if enter && !filtered.is_empty() {
+-        let idx = filtered[sel.clamp(0, filtered.len() as i32 - 1) as usize];
+-        picked = Some(items[idx].0.to_string());
++    if enter {
++        picked = enter_picks(typed.trim(), items, &filtered, sel, free);
+     }
+     for (pos, i) in filtered.iter().enumerate() {
+         let (value, disp) = &items[*i];
+@@ -218,7 +247,7 @@ fn combo_popup(
+     items: &[(&str, String)],
+     options: ComboPopupOptions,
+ ) -> ComboResult {
+-    let ComboPopupOptions { forced, filter, under } = options;
++    let ComboPopupOptions { forced, filter, free, under } = options;
+     let popup_id = egui::Popup::default_response_id(anchor);
+     let state_id = anchor.id.with(salt).with("__combo_state");
+     let mut st = ui.data_mut(|d| d.get_temp::<ComboState>(state_id)).unwrap_or_default();
+@@ -254,12 +283,12 @@ fn combo_popup(
+     let shown = if filter {
+         menu.show_ui_with_header(
+             |ui| combo_head(ui, Some((&mut st.text, text_id)), open_now, sel0, items),
+-            |ui, head| combo_rows(ui, head, items, row_w),
++            |ui, head| combo_rows(ui, head, items, row_w, free),
+         )
+     } else {
+         menu.show_ui(|ui| {
+             let head = combo_head(ui, None, open_now, sel0, items);
+-            combo_rows(ui, head, items, row_w)
++            combo_rows(ui, head, items, row_w, false)
+         })
+     };
+     let mut result = ComboResult::None;
+@@ -309,4 +338,18 @@ mod checkbox_on_tests {
+         assert!(checkbox_on(false, false));
+         assert!(!checkbox_on(false, true));
+     }
++
++    #[test]
++    fn a_typed_name_is_taken_in_full_by_part_or_as_it_is() {
++        let items = [("맑은 고딕", "맑은 고딕 (Malgun Gothic)".to_string()), ("굴림체", "굴림체 (GulimChe)".into()), ("굴림", "굴림 (Gulim)".into()), ("Arial", "Arial".into())];
++        let enter = |typed: &str, free| {
++            let filtered: Vec<usize> = (0..items.len()).filter(|i| items[*i].1.to_lowercase().contains(&typed.to_lowercase())).collect();
++            enter_picks(typed, &items, &filtered, 0, free)
++        };
++        for (typed, picked) in [("맑은 고딕", "맑은 고딕"), ("malgun", "맑은 고딕"), ("굴림", "굴림"), ("gulim", "굴림"), ("arial", "Arial"), ("굴림c", "굴림c"), ("나눔고딕", "나눔고딕")] {
++            assert_eq!(enter(typed, true).as_deref(), Some(picked), "{typed}");
++        }
++        assert_eq!(enter("나눔고딕", false), None);
++        assert_eq!(enter("", true).as_deref(), Some("맑은 고딕"));
++    }
+ }
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index 47e40e1cf55b0ea9d499a103f3975289f2ec8240..a8df719b17964dd1e57253e001b0fe86ebc5e5e7 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -1,5 +1,5 @@
+ use super::controls::{
+-    ComboResult, act, active_style, anchor_keytip, control_keytip, editable_combo, invoke, keytip, list_combo, menu_items, popup_command, sep,
++    ComboResult, act, active_style, anchor_keytip, control_keytip, editable_combo, free_combo, invoke, keytip, list_combo, menu_items, popup_command, sep,
+     theme_colors,
+ };
+ use super::galleries::{cell_style_gallery, table_gallery};
+@@ -335,6 +335,12 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
+             }
+             egui::Popup::menu(&ca).show(|ui| {
+                 let mut items: Vec<_> = ACCOUNTING_SYMBOLS.iter().map(|(label, code)| (*label, "home.numberFormat", json!({"code": code}))).collect();
++                // The won first where it is the button's own.
++                if gridcraft_engine::core::region::korean_interface()
++                    && let Some(won) = items.iter().position(|(label, ..)| label.starts_with('₩'))
++                {
++                    items[..=won].rotate_right(1);
++                }
+                 items.push(("-", "", json!(null)));
+                 items.push(("More Accounting Formats…", "dialog:formatCells", json!({"tab": "Number"})));
+                 menu_items(app, ui, &items);
+@@ -579,8 +585,10 @@ fn font_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
+     let resp = ui.add_sized([150.0, 24.0], egui::Button::new(egui::RichText::new(&name).font(theme::ui_font(12.5))).right_text(()));
+     control_keytip(app, ui, &resp, "home.fontName");
+     let forced = invoke(app, "home.fontName");
+-    let items: Vec<(&str, String)> = FONTS.iter().map(|f| (*f, f.to_string())).collect();
+-    if let ComboResult::Picked(value) = editable_combo(ui, &resp, "font", &name, &items, forced) {
++    let open = forced || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
++    let families = if open { crate::fonts::families() } else { Vec::new() };
++    let items: Vec<(&str, String)> = families.iter().map(|f| (f.as_str(), crate::fonts::family_label(f))).collect();
++    if let ComboResult::Picked(value) = free_combo(ui, &resp, "font", &name, &items, forced) {
+         act(app, "home.fontName", json!({"name": value}));
+     }
+ }
+diff --git a/crates/ui-egui/src/ribbon/shortcuts.rs b/crates/ui-egui/src/ribbon/shortcuts.rs
+index d9630a67d50395ba9be5f17f62cc6058370ac398..52230b835cef7c242f85106c62046545df8e41e0 100644
+--- a/crates/ui-egui/src/ribbon/shortcuts.rs
++++ b/crates/ui-egui/src/ribbon/shortcuts.rs
+@@ -95,7 +95,7 @@ pub fn shortcut(app: &mut SheetApp, key: Key, m: Modifiers) {
+                 .active()
+                 .map(|d| {
+                     let today = gridcraft_engine::core::date::serial_in_system(d.wb.date_system, gridcraft_engine::calc::now_serial()).floor();
+-                    gridcraft_engine::display::format(&gridcraft_engine::core::Value::Number(today), "m/d/yyyy", &d.wb).text
++                    gridcraft_engine::display::format(&gridcraft_engine::core::Value::Number(today), gridcraft_engine::cmd::format::format_code_for("Short Date"), &d.wb).text
+                 })
+                 .unwrap_or_default();
+             app.begin_edit(Some(text), false);
+diff --git a/crates/ui-egui/tests/it/interaction.rs b/crates/ui-egui/tests/it/interaction.rs
+index 75f743f5f54e7539ea90556ad00a3d1470bb41dc..bb34c255504db897794afc31c5b08b1ce9071d5d 100644
+--- a/crates/ui-egui/tests/it/interaction.rs
++++ b/crates/ui-egui/tests/it/interaction.rs
+@@ -353,6 +353,10 @@ fn undo_and_redo_reach_the_sheet_while_find_and_replace_is_open() {
+     h.get_by_label("Replace All").click();
+     h.run_steps(3);
+     assert_eq!((value(&h, "A1"), value(&h, "A2")), (Value::from("y1"), Value::from("y2")));
++    // How many were replaced is said in a message, which has the keyboard until it is answered.
++    assert!(h.state().message.as_ref().is_some_and(|(_, text)| text.contains("2 replacements")));
++    key(&mut h, Key::Enter, Modifiers::NONE);
++    h.run_steps(2);
+     // Keyboard focus on a button must not reserve Undo/Redo for text editing.
+     h.get_by_label("Replace All").focus();
+     h.run_steps(2);
+diff --git a/crates/ui-egui/tests/it/sort_dialog_columns.rs b/crates/ui-egui/tests/it/sort_dialog_columns.rs
+index 18cf47743082ca75914eded22d9ee09982aa3887..e6642c6e32a61cd1c0642c2829f36f0425f0d7fb 100644
+--- a/crates/ui-egui/tests/it/sort_dialog_columns.rs
++++ b/crates/ui-egui/tests/it/sort_dialog_columns.rs
+@@ -74,7 +74,7 @@ fn add_level_keeps_adding_levels_when_every_column_is_used() {
+     let mut s = sales();
+     s.execute("selection.set", json!({"range": "A1:A4", "active": "A2"})).unwrap();
+     let mut h = harness(s);
+-    h.state_mut().open_dialog("sort", json!({}));
++    h.state_mut().open_dialog("sort", json!({"expand": false}));
+     h.run_steps(2);
+     for _ in 0..2 {
+         h.get_by_label("Add Level").click();
+diff --git a/crates/ui-egui/tests/keytips.rs b/crates/ui-egui/tests/keytips.rs
+index 6835c0d8dcffe5169edada2b784e19acfce80b72..c333c41f4d2a02100b0ea9d0db4503e8cb956d55 100644
+--- a/crates/ui-egui/tests/keytips.rs
++++ b/crates/ui-egui/tests/keytips.rs
+@@ -667,9 +667,8 @@ fn every_sequence_terminates_without_panicking() {
+ }
+ 
+ /// The font list's highlight is a position in the filtered rows (#1365): with "ar" typed the rows
+-/// are Aptos Narrow, Arial, Candara, Garamond, and the highlight starts on the current font's
+-/// row (index 3, clamped to the filtered list). Down twice lands on the second row, Arial. Clearing
+-/// the filter brings the other fonts back.
++/// are Aptos Narrow, Arial, Candara, Garamond, and the highlight starts on the first of them. Down
++/// lands on the second row, Arial. Clearing the filter brings the other fonts back.
+ #[test]
+ fn font_dropdown_highlight_follows_the_filtered_rows() {
+     let mut h = harness(blank());
+@@ -679,7 +678,6 @@ fn font_dropdown_highlight_follows_the_filtered_rows() {
+     h.run_steps(3);
+     assert_eq!(h.query_all_by_label("Georgia").count(), 0, "typing must narrow the list");
+     key(&mut h, Key::ArrowDown);
+-    key(&mut h, Key::ArrowDown);
+     key(&mut h, Key::Enter);
+     h.run_steps(3);
+     let d = h.state().session.active().unwrap();

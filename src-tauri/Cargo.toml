@@ -102,6 +102,9 @@ base64 = "0.22"
 # 로컬 HTML 프리뷰 루프백 서버의 URL 경로 인코딩/디코딩(공백·#·?·한글). url 크레이트가
 # 이미 트리에 가진 것과 동일 버전이라 추가 컴파일 비용 없음.
 percent-encoding = "2"
+# 오피스 도구 창(commands/office_app.rs). fontdb: OS 글꼴 목록(싣지 않고 읽어 넘긴다). brotli: 함께 실린 WASM 을 푼다(tauri 가 이미 끌어온다).
+fontdb = "0.24"
+brotli = "8"
 # LSP 서버 앱 내 다운로드(태스크 17 M2 획득 자동화) — npm tgz 해제 + sha512 무결성.
 # node 런타임 다운로드(PATH에 node 없을 때): win=zip, unix=tar.gz(flate2+tar), 무결성=SHASUMS256(sha256).
 flate2 = "1"

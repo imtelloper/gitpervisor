@@ -27,6 +27,7 @@
 | 로컬 LLM · AI | Local LLM · AI | 모델 이름은 번역하지 않는다 |
 | 메모리 경보 | Memory alert | health 배너 |
 | 코드 지도 | Code map | 저장소를 트리맵 한 장으로 그리고 바뀐 곳을 색으로 겹친 창(DOCS/code-map-design.md) |
+| Sheetvisor · Wordvisor · Deckvisor | Sheetvisor · Wordvisor · Deckvisor | 설치본에 함께 실린 오피스 도구(스프레드시트 · 문서 · 발표), 오픈소스 GridCraft · WordCraft · DeckCraft(MIT) 기반 · 별도 창. 묶어 부를 때는 "오피스 도구 / office tools". 이름은 번역하지 않는다. 상용 제품 이름을 쓰지 않는다 |
 | Figvisor | Figvisor | 설치본에 함께 실린 디자인 편집기(화면 설계 · 프로토타입 · 벡터 편집), 오픈소스 FigCraft(MIT) 기반 · 별도 창. 기능 모음 버튼과 파일 트리의 .figcraft 더블클릭이 띄운다. 이름은 번역하지 않는다. 상용 제품 이름을 쓰지 않는다 |
 | Filmvisor | Filmvisor | 설치본에 함께 실린 영상 편집기(컷 편집 · 색 보정 · 오디오 · 자막), 오픈소스 FilmCraft(MIT) 기반 · 별도 창. 기능 모음 버튼과 파일 트리의 .fcproj 더블클릭이 띄운다. 이름은 번역하지 않는다. 상용 제품 이름을 쓰지 않는다 |
 | Pdfvisor | Pdfvisor | 설치본에 함께 실린 PDF 편집기(편집 · 페이지 정리 · 양식 · 서명), 오픈소스 PdfCraft(MIT) 기반 · 별도 창. 기능 모음 버튼과 파일 트리의 .pdf 우클릭 메뉴가 띄운다(더블클릭은 앱 안 뷰어). 이름은 번역하지 않는다. 상용 제품 이름을 쓰지 않는다 |

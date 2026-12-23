@@ -1,0 +1,1976 @@
+Host mode: the page keeps the files and tells them apart by name within a window (`crates/ui-egui/src/page.rs`).
+
+- One presentation per window: New, a template, the sample, a dropped file and a file from the page take the open one's place, after the usual
+  Save question about unsaved changes.
+- Save writes back (`saveAs: false`) only to a file the page handed over or was handed before, in the file's own format. Everything else asks
+  for a new file (`saveAs: true`): a new presentation's first save, Save As, imports (.ppt, outlines), repaired copies. A presentation that
+  didn't come from the page never takes a name this window has used. New files are .pptx.
+- Copies (PDF, pictures, outline) go out with `export: true` and leave the presentation's file and unsaved state alone. Every slide's picture
+  goes as one .zip, as the page asks where to put each file.
+- File > Open, Ctrl+O and the start page send `gpv:pick`. `gpv:unsaved` `{ name }` takes a save back that never reached a file.
+- The slide show takes this window (full screen where the page allows it). There is no presenter window.
+- Hidden because nothing stands behind them in a page: recent files, recovery, presenter view, recording, screenshots, Translate, spelling (no
+  dictionary folders), font folder rescans.
+
+---
+diff --git a/apps/deckcraft-web/src/api.rs b/apps/deckcraft-web/src/api.rs
+deleted file mode 100644
+index 00c284ec75f1b035bee80f20623161eca785a4d4..0000000000000000000000000000000000000000
+--- a/apps/deckcraft-web/src/api.rs
++++ /dev/null
+@@ -1,122 +0,0 @@
+-//! `window.deckcraft`: the page command API (`craft::web_api`) over the
+-//! app's own control channel, the one the desktop control server drives (`docs/control-protocol.md`).
+-//!
+-//! The crate owns the JavaScript side (`request`, `execute`, `commands`, `docInspect`, `uiInspect`,
+-//! `screenshot`, as promises with a timeout). This module is DeckCraft's part: a page request that
+-//! queues a [`ControlRequest`](craft::automation::control::ControlRequest) for the app, which answers it on its next frame, and waits for the
+-//! reply. A call the page gave up on is released ([`Pending`]), so the app skips it if it has not started it, instead of
+-//! applying a command the page was told had failed.
+-
+-use std::sync::mpsc::{Receiver, TryRecvError};
+-
+-use craft::automation::control::Dispatch;
+-use serde_json::{Value, json};
+-
+-/// How often a waiting call looks for the app's reply, in milliseconds (about a frame).
+-#[cfg(target_arch = "wasm32")]
+-const POLL_MS: i32 = 16;
+-
+-/// A queued control request whose reply has not arrived. Dropping it before the reply (the page's
+-/// timeout fired, or the call was abandoned) releases the request: the app skips it if it has not started it (one it has taken still finishes).
+-struct Pending {
+-    reply: Receiver<Value>,
+-    dispatch: Dispatch,
+-    answered: bool,
+-}
+-
+-impl Pending {
+-    /// `Some` once the app has answered or gone away; `None` while the request is still waiting.
+-    fn poll(&mut self) -> Option<Value> {
+-        match self.reply.try_recv() {
+-            Ok(reply) => {
+-                self.answered = true;
+-                Some(reply)
+-            }
+-            Err(TryRecvError::Empty) => None,
+-            Err(TryRecvError::Disconnected) => {
+-                self.answered = true;
+-                Some(json!({"ok": false, "error": "the app dropped the request"}))
+-            }
+-        }
+-    }
+-}
+-
+-impl Drop for Pending {
+-    fn drop(&mut self) {
+-        if !self.answered {
+-            self.dispatch.give_up();
+-        }
+-    }
+-}
+-
+-#[cfg(target_arch = "wasm32")]
+-pub use web::install;
+-
+-#[cfg(target_arch = "wasm32")]
+-mod web {
+-    use std::rc::Rc;
+-    use std::sync::mpsc::{Receiver, channel};
+-
+-    use craft::automation::control::ControlRequest;
+-    use craft::web_api::methods::Methods;
+-    use craft::web_api::page::{PageApi, Request};
+-    use serde_json::json;
+-    use wasm_bindgen_futures::JsFuture;
+-
+-    use super::{POLL_MS, Pending};
+-
+-    /// The app id in `window.<app>`.
+-    const APP: &str = "deckcraft";
+-
+-    /// Return the app's control queue and put `window.deckcraft` on the page. An existing
+-    /// `window.deckcraft` keeps the functions it already has.
+-    pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
+-        let (queue, requests) = channel::<ControlRequest>();
+-        let request: Request = Rc::new(move |method, params| {
+-            let (control, reply) = ControlRequest::new(method, params);
+-            let mut pending = Pending { reply, dispatch: control.dispatch.clone(), answered: false };
+-            if queue.send(control).is_err() {
+-                pending.answered = true;
+-                return Box::pin(async { json!({"ok": false, "error": "the app is not running"}) });
+-            }
+-            ctx.request_repaint();
+-            Box::pin(async move {
+-                loop {
+-                    if let Some(reply) = pending.poll() {
+-                        return reply;
+-                    }
+-                    sleep(POLL_MS).await;
+-                }
+-            })
+-        });
+-        if let Err(e) = Rc::new(PageApi::new(APP, Methods::default(), request)).install() {
+-            log::warn!("couldn't install window.{APP}: {e:?}");
+-        }
+-        requests
+-    }
+-
+-    async fn sleep(ms: i32) {
+-        let promise = js_sys::Promise::new(&mut |resolve, _| {
+-            if let Some(window) = web_sys::window() {
+-                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+-            }
+-        });
+-        let _ = JsFuture::from(promise).await;
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use craft::automation::control::ControlRequest;
+-
+-    use super::*;
+-
+-    #[test]
+-    fn a_call_the_page_gave_up_on_is_released_so_the_app_skips_it() {
+-        let (control, reply) = ControlRequest::new("document.inspect", json!({}));
+-        let mut waiting = Pending { reply, dispatch: control.dispatch.clone(), answered: false };
+-        assert!(waiting.poll().is_none());
+-        drop(waiting);
+-        assert!(!control.dispatch.start(), "the app must not run a request the page was told had failed");
+-    }
+-}
+diff --git a/apps/deckcraft-web/src/files.rs b/apps/deckcraft-web/src/files.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e57a22c9f57bb9ed3cefe1c37d2497a98488bcf3
+--- /dev/null
++++ b/apps/deckcraft-web/src/files.rs
+@@ -0,0 +1,112 @@
++//! The file service the app saves and picks through.
++//!
++//! Every save becomes one `deckcraft:save` event on the canvas, `{ name, bytes, saveAs, export }`:
++//! - `export: true`: a copy (PDF, pictures, an outline). The page asks where to put it and the presentation keeps its file.
++//! - `saveAs: true`: the presentation has no file yet, or the user asked for another. The page asks where to put it.
++//! - both `false`: the presentation's own file, which the page overwrites without asking.
++//!
++//! Only a save the app marks as the presentation's own (purpose `document`) can be anything but a copy, so a save this
++//! file has never heard of asks first instead of overwriting.
++
++use std::cell::{Cell, RefCell};
++use std::path::{Path, PathBuf};
++
++use craft::host::{FileError, Files, PendingPick, PickId, PickRequest, Picked, WriteIntent};
++use craft::platform::browser_files::BrowserFiles;
++use wasm_bindgen::JsValue;
++use web_sys::{CustomEvent, CustomEventInit, EventTarget};
++
++thread_local! {
++    static CANVAS: RefCell<Option<EventTarget>> = const { RefCell::new(None) };
++    /// The save being handed over is a copy.
++    static EXPORT: Cell<bool> = const { Cell::new(true) };
++}
++
++pub struct PageFiles {
++    inner: BrowserFiles,
++}
++
++impl PageFiles {
++    /// `wake` runs when a picker answers.
++    pub fn new(canvas: &EventTarget, wake: impl Fn() + Send + Sync + 'static) -> Self {
++        CANVAS.set(Some(canvas.clone()));
++        Self { inner: BrowserFiles::new(wake).page_saves(|name, bytes, save_as| Some(post_save(name, bytes, save_as))) }
++    }
++}
++
++/// Sends the event named `kind` to the page.
++fn post(kind: &str, fields: &[(&str, JsValue)]) -> Result<(), String> {
++    let reason = |e: JsValue| e.as_string().unwrap_or_else(|| format!("{e:?}"));
++    let detail = js_sys::Object::new();
++    for (key, value) in fields {
++        js_sys::Reflect::set(&detail, &JsValue::from_str(key), value).map_err(reason)?;
++    }
++    let init = CustomEventInit::new();
++    init.set_detail(&detail);
++    let event = CustomEvent::new_with_event_init_dict(kind, &init).map_err(reason)?;
++    let canvas = CANVAS.with_borrow(Clone::clone).ok_or("the page is gone")?;
++    canvas.dispatch_event(&event).map(|_| ()).map_err(reason)
++}
++
++fn post_save(name: &str, bytes: &[u8], save_as: bool) -> Result<(), String> {
++    let export = EXPORT.replace(true);
++    let bytes = js_sys::Uint8Array::from(bytes);
++    post("deckcraft:save", &[("name", name.into()), ("bytes", bytes.into()), ("saveAs", (save_as && !export).into()), ("export", export.into())])
++}
++
++/// File › Open: the page shows the system's dialog and answers with `deckcraft:open`, here or in another window.
++pub fn post_pick() {
++    if let Err(e) = post("gpv:pick", &[]) {
++        log::error!("gpv:pick: {e}");
++    }
++}
++
++impl Files for PageFiles {
++    fn pick(&self, request: PickRequest) -> PickId {
++        self.inner.pick(request)
++    }
++
++    fn take_answer(&self, id: PickId) -> Option<Picked> {
++        self.inner.take_answer(id)
++    }
++
++    fn forget(&self, id: PickId) {
++        self.inner.forget(id);
++    }
++
++    fn pending_pick(&self) -> Option<PendingPick> {
++        self.inner.pending_pick()
++    }
++
++    fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
++        self.inner.read(path)
++    }
++
++    fn write(&self, path: &Path, bytes: &[u8], intent: WriteIntent) -> Result<bool, FileError> {
++        EXPORT.set(true);
++        self.inner.write(path, bytes, intent)
++    }
++
++    fn last_folder(&self, purpose: &str) -> Option<PathBuf> {
++        self.inner.last_folder(purpose)
++    }
++
++    fn save(&self, request: PickRequest, bytes: Vec<u8>) -> PickId {
++        EXPORT.set(request.purpose != "document");
++        self.inner.save(request, bytes)
++    }
++
++    /// The app asks before it offers a picker for a theme, a sound or a presentation to compare with. Every one of them
++    /// takes the picked file's bytes.
++    fn can_pick(&self) -> bool {
++        true
++    }
++
++    fn browser_saves(&self) -> bool {
++        self.inner.browser_saves()
++    }
++
++    fn saves_to_page(&self) -> bool {
++        true
++    }
++}
+diff --git a/apps/deckcraft-web/src/host.rs b/apps/deckcraft-web/src/host.rs
+index a844af147719698a48143ed9403f5b6fc4af2307..5979e7fd2b59a016ffeaa96254073eff7a8b6803 100644
+--- a/apps/deckcraft-web/src/host.rs
++++ b/apps/deckcraft-web/src/host.rs
+@@ -1,117 +1,104 @@
+-//! The host bridge, for pages that embed DeckCraft and keep its files (a Nextcloud app, a personal
+-//! file server). The messages and the two transports are `craft::web_host`'s
+-//! (storytold/craft-libs), the same contract as the other Craft apps' bridges, with the
+-//! `deckcraft:` prefix. This module is DeckCraft's part of it.
++//! The page that runs Deckvisor and keeps its files, over `craft::web_host`'s messages: DOM `CustomEvent`s on the canvas
++//! (`data-host="page"`). The event names keep DeckCraft's `deckcraft:` prefix.
+ //!
+-//! - `?host=parent` (an `<iframe>`) talks to the same-origin parent over `postMessage`;
+-//!   `data-host="page"` on the canvas (the page's own document, no iframe) uses DOM
+-//!   `CustomEvent`s on the canvas instead. `?host=parent` wins when both are present. With no
+-//!   parent, or a parent on another origin, there is no bridge: the normal app with downloads.
+-//! - `deckcraft:ready` (to the host): sent once the app is running and listening; send a file now. DeckCraft
+-//!   reads bytes, so it says `file: false` and a host sends `bytes`.
+-//! - `deckcraft:open` (from the host): `{ name, bytes }`, bytes an `ArrayBuffer` or
+-//!   `Uint8Array`, name a bare file name. It opens like a file picked with File › Open on the
+-//!   desktop: a presentation sent with its name (.pptx, .potx, .ppsx, .deckcraft) has that name
+-//!   as its file, so Save goes back to it; an outline (.txt, .md, .rtf), a file without a name and
+-//!   a damaged file open untitled.
+-//! - `deckcraft:save` (to the host): `{ name, saveAs, bytes }` (with the bytes as a transferred `ArrayBuffer` over `postMessage`) for
+-//!   every file delivered through `Files::save` or `Files::write`. The host stores it and reports failures
+-//!   itself. `saveAs` says whether the file becomes the presentation's file:
+-//!   - Save: `false`. It writes the opened file under its own name and format (a .pptx stays a
+-//!     .pptx), as the desktop app does. A name the parent never sent (an untitled presentation, an
+-//!     outline, a file sent without a name, a repaired copy of a damaged file, a file the user
+-//!     picked or dropped) is a new file: `true`, as for Save As, named `<title>.deckcraft` as
+-//!     Save suggests on the desktop.
+-//!   - Save As (File › Save As as .pptx or .deckcraft, Ctrl+Shift+S): `true`. The presentation is
+-//!     now that file; the next Save sends its name with `false`.
+-//!   - Export (PDF, pictures, outline, GIF, handouts, a Save As type that isn't a presentation)
+-//!     and Print: `false`. They are copies; the presentation's file stays the same.
+-//! - `deckcraft:dirty` whenever unsaved changes appear or go away, `deckcraft:failed` when the
+-//!   app couldn't start or refused a file of 2 GiB or larger.
+-//!
+-//! In host mode the app starts with an empty presentation instead of the sample, which gives way to
+-//! the first file the host sends; the host guards leaving the page, and `?author=` names the user
+-//! for comments.
++//! - `deckcraft:ready` (to the page): the app is running and listening; send a file now.
++//! - `deckcraft:open` (from the page): `{ name, bytes }`, bytes an `ArrayBuffer` or `Uint8Array`, name a bare file name.
++//!   A presentation Deckvisor can write (.pptx, .potx, .ppsx, .deckcraft) has that name as its file, so Save goes back to
++//!   it; anything else (.ppt, .pptm, a damaged file opened as a repaired copy) opens untitled and its first Save is a new
++//!   file. The window holds one presentation: the file takes the open one's place, after the Save question if it has
++//!   unsaved changes.
++//! - `deckcraft:save` (to the page): see [`crate::files`].
++//! - `deckcraft:dirty` whenever unsaved changes appear or go away, `deckcraft:failed` when the app couldn't start or
++//!   refused a file.
++//! - `gpv:unsaved` (from the page): `{ name }`, the save under that name reached no file (its dialog was cancelled, or
++//!   writing failed), so the presentation has unsaved changes again.
++//! - `gpv:pick` (to the page): File › Open; see [`crate::files::post_pick`].
+ 
+ use std::cell::RefCell;
+ use std::rc::Rc;
+ 
+ use craft::web_host::web::{FileData, Host, Message};
+ use deckcraft_ui_egui::SlideApp;
++use wasm_bindgen::JsCast as _;
++use wasm_bindgen::prelude::{Closure, JsValue};
+ 
+-/// The app id in the host messages (`deckcraft:ready`).
++/// The app id in the messages (`deckcraft:ready`).
+ const APP: &str = "deckcraft";
+ 
+-/// The largest file a host may send. File › Open on the desktop refuses anything over 2 GiB.
+-/// On wasm32 a `Vec` cannot hold 2 GiB (`isize::MAX` is one byte less), so a file of exactly
+-/// 2 GiB is refused too, before its bytes are copied.
++/// The largest file the page may send. On wasm32 a `Vec` cannot hold 2 GiB, so such a file is refused before its bytes
++/// are copied.
+ const MAX_OPEN_BYTES: f64 = 2_147_483_648.0;
+ 
+-/// The longest user name taken from `?author=` (the preferences' own limit).
+-const MAX_AUTHOR_CHARS: usize = 256;
+-
+-/// The embedding page's connection and files waiting for the app to open them.
++/// The page's connection and the files waiting for the app to open them.
+ #[derive(Clone)]
+ pub struct Bridge {
+     host: Rc<Host>,
+-    /// Files the host sent (the name, if it sent one), waiting for the next frame.
++    /// Files the page sent (the name, if it sent one), waiting for the next frame.
+     opened: Rc<RefCell<Vec<(Option<String>, Vec<u8>)>>>,
++    /// Names of saves that reached no file, waiting for the next frame.
++    unsaved: Rc<RefCell<Vec<String>>>,
+ }
+ 
+ impl Bridge {
+-    /// The bridge for this page, or `None` when DeckCraft isn't hosted: no `?host=parent` and no
+-    /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
+-    /// with downloads), or a parent on another origin.
++    /// The bridge for this page, or `None` without `data-host="page"` on the canvas.
+     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
+-        Host::connect(APP, canvas).map(|host| Self { host: Rc::new(host), opened: Rc::default() })
+-    }
+-
+-    /// `?author=`: the host's name for the user signs new comments.
+-    pub fn set_author(app: &mut SlideApp, author: &str) {
+-        let author: String = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
+-        if !author.is_empty() {
+-            app.session.prefs.author = author;
+-        }
++        Host::connect(APP, canvas).map(|host| Self { host: Rc::new(host), opened: Rc::default(), unsaved: Rc::default() })
+     }
+ 
+-    /// Tell the embedding page it can send files after the runner has started.
++    /// Tell the page it can send files, once the runner has started.
+     pub fn post_ready(&self) {
+         let _ = self.host.post_ready(env!("CARGO_PKG_VERSION"), false);
+     }
+ 
+-    /// The app couldn't start (no WebGPU or WebGL2, for example): let the host say so.
++    /// The app couldn't start (no WebGL2, for example): let the page say so.
+     pub fn post_failed(&self, error: &str) {
+         let _ = self.host.post_failed(error, None);
+     }
+ 
+-    /// Opens the files the page sent since the last call.
+-    pub fn open_files(&self, app: &mut SlideApp) {
++    /// Takes in what the page sent since the last call: saves that reached no file, then the files to open.
++    pub fn take_messages(&self, app: &mut SlideApp) {
++        for name in std::mem::take(&mut *self.unsaved.borrow_mut()) {
++            app.unsaved_from_host(&name);
++        }
+         let opened = std::mem::take(&mut *self.opened.borrow_mut());
+         for (name, bytes) in opened {
+             app.open_from_host(name.as_deref(), &bytes);
+         }
+     }
+ 
+-    /// After each frame: tell the host when unsaved changes appear or go away (the crate does not
++    /// After each frame: tell the page when unsaved changes appear or go away (the crate does not
+     /// repeat a state it already reported).
+     pub fn report_dirty(&self, app: &SlideApp) {
+         self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
+     }
+ 
+-    /// Hear `deckcraft:open` and queue the file for the next frame.
+-    pub fn listen(&self, ctx: egui::Context) {
++    /// Hear `deckcraft:open` and `gpv:unsaved` and queue them for the next frame.
++    pub fn listen(&self, canvas: &web_sys::HtmlCanvasElement, ctx: egui::Context) {
++        let unsaved = self.unsaved.clone();
++        let wake = ctx.clone();
++        let hear = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |event: web_sys::CustomEvent| {
++            let name = js_sys::Reflect::get(&event.detail(), &JsValue::from_str("name")).ok().and_then(|name| name.as_string());
++            if let Some(name) = name {
++                unsaved.borrow_mut().push(name);
++                wake.request_repaint();
++            }
++        });
++        if let Err(e) = canvas.add_event_listener_with_callback("gpv:unsaved", hear.as_ref().unchecked_ref()) {
++            log::error!("gpv:unsaved: {e:?}");
++        }
++        // The canvas lives as long as the page.
++        hear.forget();
+         let opened = self.opened.clone();
+         let host = self.host.clone();
+         self.host.listen(move |message| {
+             let Message::Open { name, data } = message else { return };
++            let label = name.clone().unwrap_or_else(|| "the file".into());
+             if data.size() >= MAX_OPEN_BYTES {
+-                let label = name.as_deref().unwrap_or("a file");
+-                log::warn!("host file {label} is 2 GiB or larger; not opened");
+-                let _ = host.post_failed(&format!("{label} is 2 GiB or larger, which DeckCraft's web build cannot open"), None);
++                let _ = host.post_failed(&format!("{label} is 2 GiB or larger, which Deckvisor cannot open"), None);
+                 return;
+             }
+             let FileData::Bytes(array) = data else {
+-                log::warn!("host file {} came as a File; DeckCraft reads bytes only; not opened", name.as_deref().unwrap_or("a file"));
++                let _ = host.post_failed(&format!("{label} came without its bytes"), None);
+                 return;
+             };
+             opened.borrow_mut().push((name, array.to_vec()));
+diff --git a/apps/deckcraft-web/src/main.rs b/apps/deckcraft-web/src/main.rs
+index f122bbbf21c0016f042743d805089aecfaf02669..b9832cbf8933dbc61dff51fa26bfc54e4056105c 100644
+--- a/apps/deckcraft-web/src/main.rs
++++ b/apps/deckcraft-web/src/main.rs
+@@ -1,8 +1,6 @@
+-//! DeckCraft in the browser.
++//! Deckvisor: DeckCraft's web build, run by a page that keeps the files (Gitpervisor's office window).
+ //!
+-//! Runs the same [`deckcraft_ui_egui::SlideApp`] as the desktop app through eframe's web
+-//! runner (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release`
+-//! from this directory (output in `dist/web`).
++//! Runs the same [`deckcraft_ui_egui::SlideApp`] as the desktop app through eframe's web runner, drawn with WebGL2.
+ //!
+ //! Differences from the desktop app:
+ //! - no TCP control channel (browsers can't listen on sockets);
+@@ -18,12 +16,12 @@
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ #![forbid(unsafe_code)]
+ 
+-#[cfg(any(target_arch = "wasm32", test))]
+-mod api;
+ #[cfg(target_arch = "wasm32")]
+-mod host;
++mod files;
+ #[cfg(target_arch = "wasm32")]
+-mod presenter;
++mod fonts;
++#[cfg(target_arch = "wasm32")]
++mod host;
+ #[cfg(any(target_arch = "wasm32", test))]
+ mod query_flag;
+ #[cfg(target_arch = "wasm32")]
+@@ -36,5 +34,5 @@ fn main() {
+ 
+ #[cfg(not(target_arch = "wasm32"))]
+ fn main() {
+-    eprintln!("deckcraft-web only runs in the browser: build it with `trunk build --release` in apps/deckcraft-web");
++    eprintln!("deckcraft-web only runs in the browser");
+ }
+diff --git a/apps/deckcraft-web/src/presenter.rs b/apps/deckcraft-web/src/presenter.rs
+deleted file mode 100644
+index 38c67df95833d6e16eee75a71136d1412cc44a97..0000000000000000000000000000000000000000
+--- a/apps/deckcraft-web/src/presenter.rs
++++ /dev/null
+@@ -1,196 +0,0 @@
+-//! Browser presenter peer; the audience owns playback and this page emits requests.
+-
+-use craft::i18n::Word;
+-use craft::ui::contract::{Politeness, Props as _, Show as _};
+-use craft::ui::fonts::{I18nScripts, UiFonts};
+-use craft::ui::notices::{Notice, NoticeLayout};
+-use craft::ui::primitives::{CachedTexture, Revision, TextureStore, TextureStoreOptions};
+-use craft::ui::runtime::env::WindowKey;
+-use craft::ui::runtime::frame::FrameInput;
+-use craft::ui::shell::{AppShell, embed};
+-use craft::web_host::link::{LinkLimits, LinkState, WindowLink};
+-use craft::web_host::popup::{PopupOpener, PopupPeer};
+-use deckcraft_ui_egui::presenter::{Command, Preview, Snapshot, SnapshotDelta, merge};
+-// PLAN: assumed pub const SHOW_SCOPE: craft::ui::runtime::commands::CommandScope in presenter_view (show-w7)
+-use deckcraft_ui_egui::presenter_view::{NextPic, PresenterModel, PreviewPic, SHOW_SCOPE, presenter_body};
+-use deckcraft_ui_egui::show::{Blank, GridSource};
+-
+-const MAX_SNAPSHOT: usize = 16 * 1024 * 1024;
+-const MAX_COMMAND: usize = 8192;
+-
+-fn limits(max_in: usize, max_out: usize) -> LinkLimits {
+-    let mut limits = LinkLimits::default();
+-    limits.max_in = max_in;
+-    limits.max_out = max_out;
+-    limits.max_queued = 64;
+-    limits
+-}
+-
+-/// Creates the audience's presenter link; opening it remains a user action.
+-pub fn opener(ctx: &egui::Context) -> Option<Box<dyn WindowLink>> {
+-    let ctx = ctx.clone();
+-    PopupOpener::new("deckcraft", "popup,width=1100,height=700", limits(MAX_COMMAND, MAX_SNAPSHOT), move || ctx.request_repaint())
+-        .ok()
+-        .map(|link| Box::new(link) as Box<dyn WindowLink>)
+-}
+-
+-// Separate variants keep slide zero distinct from either large preview.
+-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+-enum Picture {
+-    Current,
+-    Next,
+-    Slide(usize),
+-}
+-
+-/// A presenter page with its own show command scope and no playback state.
+-pub struct PopupApp {
+-    peer: PopupPeer,
+-    snapshot: Option<Snapshot>,
+-    /// The number of the last delta received.
+-    seq: Option<u64>,
+-    textures: TextureStore<Picture>,
+-    current_revision: u64,
+-    next_revision: u64,
+-    slides_revision: u64,
+-}
+-
+-impl PopupApp {
+-    /// Installs the page runtime and connects to its same-origin audience window.
+-    pub fn new(ctx: &egui::Context, install: craft::ui::runtime::InstallSpec) -> Result<Self, String> {
+-        embed::install(ctx, install, &UiFonts::new(&I18nScripts)).map_err(|error| error.to_string())?;
+-        let wake = ctx.clone();
+-        let peer = PopupPeer::connect("deckcraft", limits(MAX_SNAPSHOT, MAX_COMMAND), move || wake.request_repaint())
+-            .ok_or_else(|| "The audience window is unavailable".to_owned())?;
+-        if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+-            document.set_title("Presenter View — DeckCraft");
+-        }
+-        Ok(Self {
+-            peer,
+-            snapshot: None,
+-            seq: None,
+-            textures: TextureStore::in_context(ctx, "deckcraft.popup", TextureStoreOptions::frames()),
+-            current_revision: 0,
+-            next_revision: 0,
+-            slides_revision: 0,
+-        })
+-    }
+-
+-    fn receive(&mut self, ctx: &egui::Context) {
+-        // take drains only this pass's arrivals; a second pass sees no replay of earlier deltas.
+-        for payload in self.peer.take() {
+-            let Some(delta) = SnapshotDelta::from_payload(&payload) else { continue };
+-            if self.seq.is_some_and(|seq| delta.seq != seq.wrapping_add(1)) {
+-                // A full inbox dropped a delta, which may have carried an image: ask for every image again.
+-                let _ = self.peer.post(&Command::Resync.to_payload());
+-            }
+-            self.seq = Some(delta.seq);
+-            if delta.current_changed {
+-                self.current_revision = self.current_revision.wrapping_add(1);
+-                self.textures.forget(ctx, &Picture::Current);
+-            }
+-            if delta.next_changed {
+-                self.next_revision = self.next_revision.wrapping_add(1);
+-                self.textures.forget(ctx, &Picture::Next);
+-            }
+-            if delta.snapshot.slides.is_some() {
+-                self.slides_revision = self.slides_revision.wrapping_add(1);
+-                self.textures.retain(ctx, |key| !matches!(key, Picture::Slide(_)));
+-            }
+-            self.snapshot = Some(merge(self.snapshot.take(), delta));
+-        }
+-    }
+-
+-    fn picture(&self, ctx: &egui::Context, key: Picture, revision: u64, preview: Option<&Preview>) -> Option<CachedTexture> {
+-        let preview = preview?;
+-        let revision = Revision::new(revision);
+-        self.textures.state(ctx, &key, revision).shown().or_else(|| Some(self.textures.put(ctx, key, revision, preview.image()?)))
+-    }
+-
+-    fn page(&mut self, ui: &mut egui::Ui, cx: &mut craft::ui::contract::BodyCx<'_>) {
+-        let notice = if self.peer.state() == LinkState::Closed {
+-            Some((deckcraft_ui_egui::tl!("The audience window has closed."), ""))
+-        } else if js_sys::Date::now() - self.peer.last_heard() > 10_000.0 {
+-            Some((
+-                deckcraft_ui_egui::tl!("The audience window is not responding."),
+-                deckcraft_ui_egui::tl!("Return to the audience window to resume the connection."),
+-            ))
+-        } else if self.snapshot.is_none() {
+-            Some((deckcraft_ui_egui::tl!("Waiting for the audience window…"), ""))
+-        } else {
+-            None
+-        };
+-        if let Some((title, detail)) = notice {
+-            Notice::new(craft::theme::variant::Tone::Info, Word::plain(detail))
+-                .id_salt("audience-link-state")
+-                .title(Word::plain(title))
+-                .layout(NoticeLayout::Centred)
+-                .announce(Politeness::Polite)
+-                .show(ui);
+-            return;
+-        }
+-        let Some(snapshot) = &self.snapshot else { return };
+-        let current = self.picture(ui.ctx(), Picture::Current, self.current_revision, snapshot.current.as_ref());
+-        let next = self.picture(ui.ctx(), Picture::Next, self.next_revision, snapshot.next.as_ref());
+-        // Slide(0), Slide(1), Slide(2) remain tiles 1, 2, 3; a malformed image must not shift later picks.
+-        let slides: Vec<_> = snapshot
+-            .slides
+-            .as_deref()
+-            .unwrap_or_default()
+-            .iter()
+-            .enumerate()
+-            .map(|(index, preview)| self.picture(ui.ctx(), Picture::Slide(index), self.slides_revision, Some(preview)))
+-            .collect::<Option<_>>()
+-            .unwrap_or_default();
+-        let model = PresenterModel {
+-            aspect: snapshot.aspect,
+-            slide: snapshot.slide,
+-            total: snapshot.total,
+-            ended: snapshot.ended,
+-            elapsed: snapshot.elapsed,
+-            paused: snapshot.paused,
+-            notes: &snapshot.notes,
+-            notes_px: snapshot.notes_px,
+-            blank: match snapshot.blank.as_deref() {
+-                Some("black") => Some(Blank::Black),
+-                Some("white") => Some(Blank::White),
+-                _ => None,
+-            },
+-            grid: snapshot.grid,
+-            zoom_armed: snapshot.zoom_armed,
+-            zoomed: snapshot.zoomed,
+-            zoom_frame: None,
+-            current: current.as_ref().map_or(PreviewPic::Pending, PreviewPic::Shown),
+-            next: if let Some(next) = &next {
+-                NextPic::Shown(next)
+-            } else if snapshot.slide.saturating_add(1) >= snapshot.total {
+-                NextPic::End
+-            } else {
+-                NextPic::Pending
+-            },
+-            slides: GridSource::Pictures(&slides),
+-        };
+-        let mut out = Vec::new();
+-        presenter_body(ui, cx, &model, &mut out);
+-        for command in out {
+-            let _ = self.peer.post(&command.to_payload());
+-        }
+-    }
+-}
+-
+-impl eframe::App for PopupApp {
+-    fn raw_input_hook(&mut self, ctx: &egui::Context, _input: &mut egui::RawInput) {
+-        embed::before_input(ctx, |_| FrameInput::new(deckcraft_ui_egui::theme::root_env()));
+-    }
+-
+-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+-        embed::logic(ctx, || embed::CloseDecision::Close);
+-    }
+-
+-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+-        self.receive(ui.ctx());
+-        // The popup is its own program: it draws in the audience window's language (the system's before the first snapshot).
+-        deckcraft_ui_egui::presenter::apply_language(self.snapshot.as_ref());
+-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+-        AppShell::new(WindowKey::main()).page(true, SHOW_SCOPE, |_| None, |ui, cx, app: &mut Self| app.page(ui, cx)).show(ui, self);
+-    }
+-}
+diff --git a/apps/deckcraft-web/src/query_flag.rs b/apps/deckcraft-web/src/query_flag.rs
+deleted file mode 100644
+index f3b5f71e5fd5c5ecb3239ddb40ae02fad080669c..0000000000000000000000000000000000000000
+--- a/apps/deckcraft-web/src/query_flag.rs
++++ /dev/null
+@@ -1,27 +0,0 @@
+-/// Whether the first decoded value of a present URL flag enables it.
+-///
+-/// URL presence, decoding, and repeated-key ordering belong to the browser's `URLSearchParams`;
+-/// this is only the value policy shared with host-executable tests.
+-pub(crate) fn first_value_enables(value: Option<&str>) -> bool {
+-    value.is_some_and(|value| value != "0" && value != "false")
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::first_value_enables;
+-
+-    #[test]
+-    fn present_flag_values_follow_pdfcraft_policy() {
+-        for (value, expected) in [
+-            (None, false),
+-            (Some(""), true),
+-            (Some("0"), false),
+-            (Some("false"), false),
+-            (Some("1"), true),
+-            (Some("FALSE"), true),
+-            (Some(" false "), true),
+-        ] {
+-            assert_eq!(first_value_enables(value), expected, "{value:?}");
+-        }
+-    }
+-}
+diff --git a/apps/deckcraft-web/src/web.rs b/apps/deckcraft-web/src/web.rs
+index 46860057ff961650edb0eb91f38414d50cc65b46..7c58a03408d6ee909ff5a0524a546ad4c8dee14a 100644
+--- a/apps/deckcraft-web/src/web.rs
++++ b/apps/deckcraft-web/src/web.rs
+@@ -1,162 +1,72 @@
+-//! The browser shell: platform services, the embedding page, and the eframe web runner.
++//! Start-up and the frame loop: the page's settings and fonts, the app's services, and the eframe web runner.
+ 
++use std::rc::Rc;
+ use std::sync::Arc;
+ 
+-use craft::automation::control::ControlChannel;
+ use craft::host::target::ShellInfo;
+ use craft::host::{AppInfo, Host, Wake};
+-use craft::platform::browser_files::BrowserFiles;
+ use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
+ use craft::settings::Location;
+ use craft::ui::runtime::InstallSpec;
+ use craft::ui::runtime::env::SystemReader;
+-use craft::web_host::{Mode, link::role_token};
+ use craft::window::policy::Frame;
+ use craft::window::system::SystemWindows;
++use deckcraft_ui_egui::page::{self, Page};
+ use deckcraft_ui_egui::{Platform, SlideApp};
+ use wasm_bindgen::JsCast as _;
+ 
+ const CANVAS_ID: &str = "deckcraft_canvas";
+-const LOADING_ID: &str = "deckcraft_loading";
++/// The `localStorage` key prefix of the settings.
++const SETTINGS: &str = "deckvisor";
+ 
+-/// Start the browser shell: install logging, locate the canvas, launch the eframe runner,
+-/// build the sample or blank deck, and replace the loading element when launch finishes.
++fn document() -> Option<web_sys::Document> {
++    web_sys::window()?.document()
++}
++
++/// Starts the app on the page's canvas and tells the page when it runs, or why it doesn't.
+ pub fn start() {
+-    eframe::WebLogger::init(log::LevelFilter::Info).ok();
++    eframe::WebLogger::init(log::LevelFilter::Warn).ok();
+     craft::font_catalog::app::start(craft::font_catalog::app::AppFonts { store_poll: None, ..Default::default() });
+     wasm_bindgen_futures::spawn_local(async {
+-        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+-            log::error!("no document");
++        let canvas = document().and_then(|d| d.get_element_by_id(CANVAS_ID)).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok());
++        let Some(canvas) = canvas else {
++            log::error!("missing <canvas id=\"{CANVAS_ID}\">");
+             return;
+         };
+-        let Some(canvas) = document.get_element_by_id(CANVAS_ID).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()) else {
+-            log::error!("missing <canvas id=\"{CANVAS_ID}\">");
++        let Some(bridge) = host::Bridge::detect(&canvas) else {
++            log::error!("the canvas needs data-host=\"page\": without a page that keeps the files nothing can be saved");
+             return;
+         };
+-        // Host modes (`craft-web-host`): `?host=parent`, a same-origin page framing DeckCraft,
+-        // opens presentations in it and stores what it saves (`host`); `data-host="page"` on the
+-        // canvas opts a page in that runs DeckCraft in its own document. The presenter popup is
+-        // never the framed page.
+-        let hash = web_sys::window().and_then(|window| window.location().hash().ok()).unwrap_or_default();
+-        let hosted = role_token(&hash).is_none();
+-        let bridge = if hosted { crate::host::Bridge::detect(&canvas) } else { None };
+-        if hosted && bridge.is_none() && query_param("host").as_deref() == Some("parent") {
+-            log::warn!("?host=parent needs a framing page on the same origin; saves download instead");
+-        }
+-        let presenter_disabled =
+-            bridge.is_some() && Mode::detect(&query(), None) == Some(Mode::Parent) && query_param("presenter").as_deref() == Some("false");
+-        let app_bridge = bridge.clone();
+-        let hide_about_community_link = query_flag("embedded");
+-        let mut options = eframe::WebOptions::default();
+-        if query_has("webgl")
+-            && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
+-        {
+-            create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+-        }
++        let settings = fonts::settings();
++        let setting = |key: &str| js_sys::Reflect::get(&settings, &JsValue::from_str(key)).ok().and_then(|v| v.as_string());
++        fonts::offer_local_fonts().await;
++        let ui_faces = match fonts::install_interface_fonts().await {
++            Ok(faces) => faces,
++            Err(e) => return bridge.post_failed(&e),
++        };
++        page::set(Page {
++            language: setting("lang"),
++            dark: setting("theme").map(|theme| theme == "dark"),
++            ui_faces,
++            pick_document: Rc::new(files::post_pick),
++        });
++        let shell = bridge.clone();
++        let target = canvas.clone();
+         let result = eframe::WebRunner::new()
+-            .start(
+-                canvas,
+-                options,
+-                Box::new(move |cc| {
+-                    if let Some(rs) = &cc.wgpu_render_state {
+-                        log::info!("deckcraft-web {}: wgpu backend {:?}", env!("CARGO_PKG_VERSION"), rs.adapter.get_info().backend);
+-                    }
+-                    let shell_info = ShellInfo::default();
+-                    let repaint = cc.egui_ctx.clone();
+-                    let install = InstallSpec::new(shell_info, Arc::new(SystemWindows))
+-                        .system(SystemReader::start(move || repaint.request_repaint()))
+-                        .app_id(deckcraft_ui_egui::os_window::app_id());
+-                    if role_token(&hash).is_some() {
+-                        let presenter = crate::presenter::PopupApp::new(&cc.egui_ctx, install).map_err(std::io::Error::other)?;
+-                        return Ok(Box::new(presenter) as Box<dyn eframe::App>);
+-                    }
+-                    let wake = cc.egui_ctx.clone();
+-                    let files = BrowserFiles::new(move || wake.request_repaint());
+-                    let files = if app_bridge.is_some() { files.page_saves(craft::web_host::files::page_save) } else { files };
+-                    let host = Host::builder(AppInfo { id: "deckcraft", name: "DeckCraft", version: env!("CARGO_PKG_VERSION") })
+-                        .files(Arc::new(files))
+-                        .i18n(deckcraft_ui_egui::i18n::host_i18n())
+-                        .build();
+-                    let wake = cc.egui_ctx.clone();
+-                    let (intake, drops) = FileIntake::new(Wake::new(move || wake.request_repaint()));
+-                    let platform = Platform {
+-                        install,
+-                        host,
+-                        settings: Location::Memory,
+-                        intake: Some(intake),
+-                        audio_out: None,
+-                        control: Some(ControlChannel::new(crate::api::install(cc.egui_ctx.clone()))),
+-                        frame: Frame::Native,
+-                        at_exit: None,
+-                    };
+-                    if let Some(bridge) = &app_bridge {
+-                        bridge.listen(cc.egui_ctx.clone());
+-                    }
+-                    let mut app = SlideApp::new(&cc.egui_ctx, platform).map_err(|error| std::io::Error::other(error.to_string()))?;
+-                    app.services.presenter = if presenter_disabled {
+-                        app.disable_presenter_view();
+-                        None
+-                    } else {
+-                        crate::presenter::opener(&cc.egui_ctx)
+-                    };
+-                    if hide_about_community_link {
+-                        app.hide_about_community_link();
+-                    }
+-                    // In host mode the parent sends the presentation to edit; no sample meanwhile.
+-                    if app_bridge.is_some() {
+-                        if let Err(e) = app.start_for_host() {
+-                            log::error!("new presentation: {e}");
+-                        }
+-                    } else if !query_has("blank") {
+-                        if let Err(e) = deckcraft_engine::sample::open_sample(&mut app.session) {
+-                            log::error!("sample deck: {e}");
+-                        }
+-                    } else if let Err(e) = app.run("file.new", serde_json::json!({})) {
+-                        log::error!("new presentation: {e}");
+-                    }
+-                    if query_has("show") {
+-                        app.start_show(0, false);
+-                    }
+-                    if app_bridge.is_some()
+-                        && let Some(author) = query_param("author")
+-                    {
+-                        crate::host::Bridge::set_author(&mut app, &author);
+-                    }
+-                    Ok(Box::new(WebShell { app, bridge: app_bridge, drops }))
+-                }),
+-            )
++            .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(WebShell::new(&cc.egui_ctx, shell, &target)?))))
+             .await;
+         // Ready only once the runner is up: starting can still fail after the app is made.
+-        if let Some(bridge) = &bridge {
+-            match &result {
+-                Ok(()) => bridge.post_ready(),
+-                Err(e) => bridge.post_failed(&format!("{e:?}")),
+-            }
+-        }
+-        if let Some(el) = document.get_element_by_id(LOADING_ID) {
+-            match result {
+-                Ok(()) => el.remove(),
+-                Err(e) => {
+-                    el.set_text_content(None);
+-                    for text in [format!("DeckCraft failed to start: {e:?}"), "A browser with WebGPU or WebGL2 is required.".to_owned()] {
+-                        match document.create_element("p") {
+-                            Ok(paragraph) => {
+-                                paragraph.set_text_content(Some(&text));
+-                                if let Err(error) = el.append_child(&paragraph) {
+-                                    log::error!("couldn't display startup failure: {error:?}");
+-                                }
+-                            }
+-                            Err(error) => log::error!("couldn't display startup failure: {error:?}"),
+-                        }
+-                    }
+-                }
+-            }
++        match &result {
++            Ok(()) => bridge.post_ready(),
++            Err(e) => bridge.post_failed(&e.as_string().unwrap_or_else(|| format!("{e:?}"))),
+         }
+     });
+ }
+ 
+-fn query() -> String {
+-    web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
++/// Where the settings live: the page's `localStorage`, or nowhere when the browser refuses one.
++fn settings_location() -> Location {
++    let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).is_some();
++    if stored { Location::Dir(SETTINGS.into()) } else { Location::Memory }
+ }
+ 
+ fn query_param(key: &str) -> Option<String> {
+@@ -169,48 +79,66 @@ fn query_has(key: &str) -> bool {
+     web_sys::UrlSearchParams::new_with_str(&query()).is_ok_and(|q| q.has(key))
+ }
+ 
+-/// PdfCraft-compatible flag: present values are enabled except exact `0` and lowercase `false`.
+-fn query_flag(key: &str) -> bool {
+-    query_flag_in(&query(), key)
++/// Takes the screen for a slide show and gives it back.
++#[derive(Default)]
++struct ShowScreen {
++    showing: bool,
++    /// The browser went full screen for the running show.
++    entered: bool,
+ }
+ 
+-fn query_flag_in(search: &str, key: &str) -> bool {
+-    web_sys::UrlSearchParams::new_with_str(search).is_ok_and(|q| {
+-        let first_value = q.has(key).then(|| q.get(key)).flatten();
+-        crate::query_flag::first_value_enables(first_value.as_deref())
+-    })
++impl ShowScreen {
++    /// Follows the show, after each frame's logic. `true`: the user left full screen (the browser takes Escape for that
++    /// and tells the app nothing), so the show ends.
++    fn follow(&mut self, showing: bool) -> bool {
++        let Some(document) = document() else { return false };
++        let full = document.fullscreen_element().is_some();
++        let started = showing && !self.showing;
++        let ended = !showing && self.showing;
++        self.showing = showing;
++        if started {
++            self.entered = false;
++            // A refusal (no recent click, a web view without it) leaves the show inside the window.
++            if let Some(root) = document.document_element() {
++                call_quietly(&root, "requestFullscreen");
++            }
++        } else if ended && full {
++            call_quietly(&document, "exitFullscreen");
++        }
++        if showing && full {
++            self.entered = true;
++        }
++        showing && self.entered && !full
++    }
+ }
+ 
+-/// Opens the embedding page's files before app logic and reports dirtiness afterwards.
+-struct WebShell {
+-    app: SlideApp,
+-    /// The parent page that keeps the files (`?host=parent`).
+-    bridge: Option<crate::host::Bridge>,
+-    /// Feeds the files dropped on the canvas into the app's intake once the browser has read them.
+-    drops: IntakeSender,
++/// Calls `object.method()` and swallows a refusal, also a later one: an unhandled rejection would reach the page's error
++/// handling.
++fn call_quietly(object: &JsValue, method: &str) {
++    let function = js_sys::Reflect::get(object, &JsValue::from_str(method)).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
++    let Some(promise) = function.and_then(|f| f.call0(object).ok()).and_then(|p| p.dyn_into::<js_sys::Promise>().ok()) else { return };
++    wasm_bindgen_futures::spawn_local(async move {
++        if let Err(e) = wasm_bindgen_futures::JsFuture::from(promise).await {
++            log::debug!("full screen: {e:?}");
++        }
++    });
+ }
+ 
+ impl eframe::App for WebShell {
+-    /// Delegate one eframe logic pass to the wrapped application, opening the files the parent
+-    /// page sent first and telling it about unsaved changes after.
++    /// One logic pass of the app, after the files the page sent and before it hears about unsaved changes.
+     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+-        if let Some(bridge) = &self.bridge {
+-            bridge.open_files(&mut self.app);
+-        }
++        self.bridge.take_messages(&mut self.app);
+         self.app.logic(ctx);
+-        if let Some(bridge) = &self.bridge {
+-            bridge.report_dirty(&self.app);
+-        }
+-        if self.app.show.is_none()
+-            && let Some(host) = self.app.services.presenter.as_mut()
+-        {
+-            host.close();
++        if self.screen.follow(self.app.presenting()) {
++            let _ = self.app.run("show.end", serde_json::json!({}));
++            self.screen.showing = false;
+         }
++        fonts::read_wanted(ctx);
++        self.bridge.report_dirty(&self.app);
+     }
+ 
+-    /// Delegate only this pass's input to the app's framework hooks. Browsers read dropped files
+-    /// only asynchronously: this pass's drops are taken here and reach the app's intake, in drop
+-    /// order, once read. A file that cannot be read arrives without bytes, which the app reports.
++    /// Browsers read dropped files only asynchronously: this pass's drops are taken here and reach the app's intake, in
++    /// drop order, once read. A file that cannot be read arrives without bytes, which the app reports.
+     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+         let dropped = std::mem::take(&mut raw.dropped_files);
+         if !dropped.is_empty() {
+@@ -238,111 +166,3 @@ impl eframe::App for WebShell {
+         self.app.ui(ui);
+     }
+ }
+-
+-#[cfg(test)]
+-mod wasm_smoke_tests {
+-    use deckcraft_engine::Session;
+-
+-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+-
+-    /// Remove the test's installed global even when a check returns an error.
+-    struct InstalledApi;
+-
+-    impl Drop for InstalledApi {
+-        fn drop(&mut self) {
+-            let _ = js_sys::Reflect::delete_property(&js_sys::global(), &wasm_bindgen::JsValue::from_str("deckcraft"));
+-        }
+-    }
+-
+-    async fn exercise_browser_commands() -> Result<(), wasm_bindgen::JsValue> {
+-        use craft::automation::control::{ControlChannel, result_reply};
+-        use wasm_bindgen::{JsCast as _, JsValue};
+-        use wasm_bindgen_futures::JsFuture;
+-
+-        let global = js_sys::global();
+-        let name = JsValue::from_str("deckcraft");
+-        if js_sys::Reflect::has(&global, &name)? {
+-            return Err(JsValue::from_str("window.deckcraft already exists"));
+-        }
+-        let requests = super::super::api::install(egui::Context::default());
+-        let _installed = InstalledApi;
+-        let mut channel = ControlChannel::new(requests);
+-        let api = js_sys::Reflect::get(&global, &name)?;
+-        let execute = js_sys::Reflect::get(&api, &JsValue::from_str("execute"))?.dyn_into::<js_sys::Function>()?;
+-        let mut session = Session::new();
+-
+-        for (command, params, succeeds) in [
+-            ("file.new", serde_json::json!({}), true),
+-            ("font.add", serde_json::json!({"data": "AAAA"}), false),
+-            ("shape.insert", serde_json::json!({"preset": "not-a-shape"}), false),
+-            ("shape.insert", serde_json::json!({"preset": "rect", "rect": [0, 0, 10, 10]}), true),
+-        ] {
+-            let params_js = js_sys::JSON::parse(&params.to_string())?;
+-            let promise = execute.call2(&api, &JsValue::from_str(command), &params_js)?.dyn_into::<js_sys::Promise>()?;
+-            // The exported function schedules its request in a microtask. Check the real
+-            // queue before awaiting the promise so a missing dispatch cannot hang the test.
+-            JsFuture::from(js_sys::Promise::resolve(&JsValue::UNDEFINED)).await?;
+-            let request = channel.next_request().ok_or_else(|| JsValue::from_str("execute did not queue a request"))?;
+-            if request.method != "engine.execute" || request.params != serde_json::json!({"command": command, "params": params}) {
+-                return Err(JsValue::from_str("unexpected browser control request"));
+-            }
+-            let queued_command =
+-                request.params.get("command").and_then(serde_json::Value::as_str).ok_or_else(|| JsValue::from_str("missing queued command"))?;
+-            let queued_params = request.params.get("params").ok_or_else(|| JsValue::from_str("missing queued params"))?;
+-            let result = session.execute(queued_command, queued_params).map_err(|e| e.to_string());
+-            let reply = result_reply(result);
+-            let expected = reply.get("result").cloned();
+-            let error = reply.get("error").and_then(serde_json::Value::as_str).map(str::to_owned);
+-            if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(succeeds) {
+-                return Err(JsValue::from_str("unexpected command outcome"));
+-            }
+-            request.reply.send(reply).map_err(|_| JsValue::from_str("browser reply receiver dropped"))?;
+-            match (JsFuture::from(promise).await, succeeds) {
+-                (Ok(value), true) => {
+-                    let actual = js_sys::JSON::stringify(&value)?.as_string().and_then(|s| serde_json::from_str(&s).ok());
+-                    if actual != expected {
+-                        return Err(JsValue::from_str("browser resolved with a different result"));
+-                    }
+-                }
+-                (Err(value), false) => {
+-                    let message = value.dyn_ref::<js_sys::Error>().map(|e| String::from(e.message()));
+-                    if message != error {
+-                        return Err(JsValue::from_str("browser rejected with a different error"));
+-                    }
+-                }
+-                _ => return Err(JsValue::from_str("unexpected browser promise outcome")),
+-            }
+-        }
+-        if channel.next_request().is_some() {
+-            return Err(JsValue::from_str("unexpected extra browser request"));
+-        }
+-        Ok(())
+-    }
+-
+-    // Run in a real browser. Malformed commands must reject without stopping the
+-    // session, and a later valid command must still resolve.
+-    #[wasm_bindgen_test::wasm_bindgen_test]
+-    async fn malformed_commands_return_errors_and_the_session_remains_usable() {
+-        let result = exercise_browser_commands().await;
+-        assert!(result.is_ok(), "browser execute smoke failed: {result:?}");
+-    }
+-
+-    #[wasm_bindgen_test::wasm_bindgen_test]
+-    fn embedded_flag_matches_pdfcraft_query_semantics() {
+-        for (search, expected) in [
+-            ("", false),
+-            ("?other=1", false),
+-            ("?embedded", true),
+-            ("?embedded=", true),
+-            ("?embedded=0", false),
+-            ("?embedded=false", false),
+-            ("?embedded=1", true),
+-            ("?embedded=FALSE", true),
+-            ("?Embedded", false),
+-            ("?embedded=false&embedded=1", false),
+-            ("?embedded=1&embedded=false", true),
+-        ] {
+-            assert_eq!(super::query_flag_in(search, "embedded"), expected, "{search}");
+-        }
+-    }
+-}
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 1bd3101db48c5e37203d8977f44b4a36a0ff3e0a..6eed7035365943f5aeb8f1d3c4c1137d498c6788 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -454,6 +454,11 @@ fn report_damage(s: &mut Session, damaged: &Damage) -> Result<()> {
+     Ok(())
+ }
+ 
++/// A ZIP archive of `files`: every slide's picture as one file to save.
++pub fn zip_files(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
++    deckcraft_pptx::zip_files(files).map_err(|e| EngineError::Other(e.to_string()))
++}
++
+ /// Encode the presentation in `format` (`deckcraft`, `pptx`, `potx`, `ppsx`, `outline`, `txt`, `pdf`, `gif`).
+ pub fn save_bytes(doc: &Presentation, format: &str) -> Result<Vec<u8>> {
+     match format {
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 30b284a6e8c6b8f6609961066964b9c8546ff0c5..a4eecac132df976c684b5a8ef71b923073aa5216 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -617,6 +617,9 @@ impl Session {
+     pub fn documents(&self) -> &[DocState] {
+         &self.docs
+     }
++    pub fn documents_mut(&mut self) -> &mut [DocState] {
++        &mut self.docs
++    }
+     pub fn active_index(&self) -> Option<usize> {
+         self.active
+     }
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 361136e24abcd3a18565dbf40f0091772abaaba1..1207dec014bd59c399f9f000a158a36330b4fd66 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -192,7 +192,7 @@ impl SlideApp {
+             table_pen: json!({"width": 1.0}),
+             session,
+             services: Services::default(),
+-            ui: saved.ui,
++            ui,
+             squiggles,
+             thesaurus_query: String::new(),
+             presenter_disabled: false,
+@@ -222,7 +222,8 @@ impl SlideApp {
+             sorter: Default::default(),
+             recent_checked: HashMap::new(),
+             pending_files: Vec::new(),
+-            host_start: None,
++            replacement: None,
++            saved_over: None,
+             store,
+             intake,
+             at_exit,
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 68d5d800b34f943231ccccd903f9eefe6a7351c3..41b7df79f39eee5df05db88032e7e6dddcdd5e10 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -29,7 +29,10 @@ impl SlideApp {
+         // The current slide by place and by id: a delete or an undo can put another slide at the same place.
+         let current = |d: &deckcraft_engine::DocState| (d.uid, d.selection.slide, d.current_slide().map(|slide| slide.id));
+         let before = self.session.active().map(current);
+-        let r = if is_ui_command(id) {
++        let r = if id == "file.new" && crate::page::hosted() {
++            self.replace_presentation(crate::page::Replacement::New(params));
++            Ok(Value::Null)
++        } else if is_ui_command(id) {
+             self.run_ui(id, &params)
+         } else if id == "file.save" && self.host.files().saves_to_page() && params.get("path").is_none() {
+             match self.session.active() {
+@@ -337,7 +340,7 @@ impl SlideApp {
+                 }
+             }
+             "app.insertVideoDialog" => self.pick_and_insert("video", "insert.video"),
+-            "app.saveAsDialog" => self.save_as_dialog("deckcraft"),
++            "app.saveAsDialog" => self.save_as_dialog(self.preferred_format()),
+             "app.exportDialog" => self.open_dialog("export", p.clone()),
+             "app.pasteSpecial" => self.open_dialog("pasteSpecial", p.clone()),
+             "app.browseThemeDialog" => {
+@@ -419,6 +422,7 @@ impl SlideApp {
+             }
+             "file.save" if fired.command.params.get("path").is_none() => self.save(),
+             "show.fromStart" => self.start_show(self.show_start_index(), false),
++            "review.spelling" if cfg!(target_arch = "wasm32") => self.set_status(tl!("There are no spelling dictionaries here")),
+             "review.spelling" => self.open_dialog("spelling", fired.command.params.clone()),
+             id => {
+                 let params = if fired.command.params.is_null() { json!({}) } else { fired.command.params.clone() };
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index fb971242b3194b6a13b4926cd8ceb087568f6dce..42d21eb41416b8c8a314b99ac4742532c1577ece 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -284,6 +284,15 @@ impl SlideApp {
+                 }
+             }
+         };
++        // The page asks where to put each file it is handed: every slide's picture goes as one.
++        let files = if crate::page::hosted() && files.len() > 1 {
++            match deckcraft_engine::cmd::file::zip_files(&files) {
++                Ok(zip) => vec![(self.suggested_name("zip"), zip)],
++                Err(e) => return self.file_failure(e.to_string()),
++            }
++        } else {
++            files
++        };
+         let source = if format == "txt" { SaveSource::Outline(doc) } else { SaveSource::Copy };
+         self.submit_save(uid, source, files, &suggested, false, instance)
+     }
+@@ -337,6 +346,11 @@ impl SlideApp {
+ 
+     /// Pick a document or outline without borrowing a platform picker closure.
+     pub(crate) fn pick_and_open(&mut self) {
++        // A browser picker gives a name without its folder: a file picked there could be saved over another of that name.
++        if let Some(page) = crate::page::get() {
++            (page.pick_document)();
++            return;
++        }
+         self.queue_file_pick("document", FileOperation::Apply(purpose_of("document")));
+     }
+ 
+@@ -479,8 +493,10 @@ impl SlideApp {
+         let Some(uid) = self.session.active().map(|d| d.uid) else {
+             return SaveOutcome::Failed("no presentation is open".into());
+         };
+-        let ext = if format == "pptx" { "pptx" } else { "deckcraft" };
+-        let suggested = self.suggested_name(ext);
++        let ext = if is_presentation_save_format(format) { format } else { NEW_FILE_FORMAT };
++        let title = self.session.active().map(|d| d.title()).unwrap_or_default();
++        let own = self.session.active().and_then(|d| d.path.clone());
++        let suggested = crate::page::free_name(&title, ext, own.as_deref());
+         self.save_as_outcome_for(uid, ext, &suggested, instance)
+     }
+ 
+@@ -522,53 +538,116 @@ impl SlideApp {
+         }
+     }
+ 
+-    /// A file the page that keeps the files sent (`?host=parent`), with the name it sent, if any.
++    /// A file the page that keeps the files sent, with the name it sent, if any.
+     /// It opens as File › Open opens it on the desktop: a presentation as itself, an outline
+     /// (.txt, .md, .rtf) as a new untitled presentation. The name is the presentation's file only
+     /// when the page sent one with a presentation extension and the file is an intact
+-    /// presentation, so Save hands it back under that name and format (except a type DeckCraft
+-    /// can't write, such as a legacy .slidecraft, which Save writes as a new .deckcraft); anything
++    /// presentation, so Save hands it back under that name and format (except a type Deckvisor
++    /// can't write, such as a legacy .ppt, which Save writes as a new file); anything
+     /// else (no name, an outline, a damaged file opened as a repaired copy) is untitled, and its
+-    /// first Save is a new file. The first presentation that opens takes the place of the empty one host mode started
+-    /// with ([`Self::start_for_host`]), if that one is still open, untitled and unchanged; later
+-    /// files open beside the others.
++    /// first Save is a new file. The window holds one presentation, so the file takes the open one's place
++    /// ([`Self::replace_presentation`]).
+     pub fn open_from_host(&mut self, name: Option<&str>, bytes: &[u8]) {
+-        let blank = self.host_start.filter(|&uid| self.session.documents().iter().any(|d| d.uid == uid && d.path.is_none() && !d.is_dirty()));
+-        let before = self.session.documents().len();
+         let shown = name.unwrap_or("Presentation");
+         let named = name.is_some_and(|n| is_presentation_name(&n.to_ascii_lowercase()));
+-        let opened = deckcraft_engine::cmd::file::loaded_file(shown, bytes).and_then(|mut f| {
+-            // `file.adopt` only retains a presentation path when the page supplied such a name.
+-            if !named {
+-                f.format = None;
++        self.replace_with_file(shown, bytes, named);
++    }
++
++    /// The page's word that the save under `name` reached no file: see [`crate::page::SavedOver::undo`].
++    pub fn unsaved_from_host(&mut self, name: &str) {
++        crate::page::SavedOver::undo(&mut self.saved_over, self.session.documents_mut(), name);
++    }
++
++    /// Reads `bytes` before asking about the open presentation, so a file that can't be read closes nothing.
++    /// `named`: `name` is a file the page holds, which a plain Save may write.
++    fn replace_with_file(&mut self, name: &str, bytes: &[u8], named: bool) {
++        match deckcraft_engine::cmd::file::loaded_file(name, bytes) {
++            Ok(mut file) => {
++                // `file.adopt` only retains a presentation path when the page supplied such a name.
++                if named {
++                    crate::page::note_name(name);
++                } else {
++                    file.format = None;
++                }
++                self.replace_presentation(crate::page::Replacement::Loaded(Box::new(file)));
+             }
+-            let token = self.session.stage_loaded(f);
+-            self.session.execute("file.adopt", &json!({"path": shown, "token": token}))
+-        });
+-        if let Err(e) = opened {
+-            self.notify(e.to_string());
++            Err(e) => self.notify(e.to_string()),
+         }
+-        self.drain_requests();
+-        if self.session.documents().len() <= before {
++    }
++
++    /// In a page's window `next` takes the open presentation's place: the page knows a presentation by its file name
++    /// only, so two open at once could be saved over each other. Unsaved changes are asked about first; Cancel keeps
++    /// the open presentation.
++    pub(crate) fn replace_presentation(&mut self, next: crate::page::Replacement) {
++        match self.session.documents().iter().find(|d| d.is_dirty()).map(|d| d.uid) {
++            Some(uid) => {
++                self.replacement = Some(next);
++                self.start_closing(craft::quit::CloseScope::Close, vec![uid]);
++            }
++            None => self.put_in_place(next),
++        }
++    }
++
++    /// Once the Save question of [`Self::replace_presentation`] is settled: goes on, or keeps the open presentation when
++    /// the answer was Cancel.
++    pub(crate) fn settle_replacement(&mut self) {
++        if self.dialogs.closing.is_some() {
+             return;
+         }
+-        self.host_start = None;
+-        if let Some(opened) = self.session.active().map(|d| d.uid)
+-            && let Some(i) = self.session.documents().iter().position(|d| Some(d.uid) == blank)
++        if let Some(next) = self.replacement.take()
++            && !self.session.documents().iter().any(|d| d.is_dirty())
+         {
+-            self.session.close_document(i);
+-            if let Some(i) = self.session.documents().iter().position(|d| d.uid == opened) {
++            self.put_in_place(next);
++        }
++    }
++
++    fn put_in_place(&mut self, next: crate::page::Replacement) {
++        use crate::page::Replacement;
++        let old: Vec<u64> = self.session.documents().iter().map(|d| d.uid).collect();
++        let opened = match next {
++            Replacement::New(params) => {
++                let made = self.session.execute("file.new", &params).map(|_| ());
++                // The title is also the file name the first Save suggests.
++                if made.is_ok()
++                    && let Some(doc) = self.session.active_mut()
++                    && let Some(n) = doc.title.strip_prefix("Presentation").filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
++                {
++                    doc.title = crate::i18n::fmt_plain(tl!("Presentation{n}"), &[("n", n)]);
++                }
++                made
++            }
++            Replacement::Loaded(file) => {
++                let path = file.path.clone();
++                let token = self.session.stage_loaded(*file);
++                self.session.execute("file.adopt", &json!({"path": path, "token": token})).map(|_| ())
++            }
++            Replacement::Sample => deckcraft_engine::sample::open_sample(&mut self.session),
++        };
++        if let Err(e) = opened {
++            self.notify(e.to_string());
++        }
++        let shown = self.session.active().map(|d| d.uid).filter(|uid| !old.contains(uid));
++        if let Some(shown) = shown {
++            while let Some(i) = self.session.documents().iter().position(|d| old.contains(&d.uid)) {
++                self.session.close_document(i);
++            }
++            if let Some(i) = self.session.documents().iter().position(|d| d.uid == shown) {
+                 self.session.set_active(i);
+             }
++            self.ui.view = ViewMode::Normal;
++            self.close_backstage();
+         }
++        self.drain_requests();
+     }
+ 
+-    /// Host mode (`?host=parent`) starts with an empty presentation instead of the sample, for
+-    /// the first file the page sends to take its place ([`Self::open_from_host`]).
++    /// The format a new file of the open presentation is written in unless the user picks another: its own, or .pptx.
++    pub(crate) fn preferred_format(&self) -> &'static str {
++        self.session.active().and_then(|d| presentation_save_format(d.path.as_deref()?)).unwrap_or(NEW_FILE_FORMAT)
++    }
++
++    /// Host mode starts with an empty presentation instead of the sample; the first file the page sends takes its place.
+     pub fn start_for_host(&mut self) -> Result<(), String> {
+-        self.run("file.new", json!({}))?;
+-        self.host_start = self.session.active().map(|d| d.uid);
+-        Ok(())
++        self.run("file.new", json!({})).map(|_| ())
+     }
+ 
+     /// Act on requests commands left for the UI.
+@@ -581,7 +660,7 @@ impl SlideApp {
+                 UiRequest::Message { text } => self.set_status(text),
+                 UiRequest::PickFile { purpose } => {
+                     if purpose == "saveAs" {
+-                        self.save_as_dialog("deckcraft");
++                        self.save_as_dialog(self.preferred_format());
+                     }
+                 }
+                 UiRequest::Media { action, shape, ms, selection } => {
+@@ -686,6 +765,10 @@ impl SlideApp {
+             self.set_status(e);
+             return;
+         }
++        if cmd == "file.openBytes" && crate::page::hosted() {
++            self.replace_with_file(name, bytes, false);
++            return;
++        }
+         params["name"] = json!(name);
+         params["data"] = json!(deckcraft_engine::cmd::base64_encode(bytes));
+         if picture {
+@@ -977,9 +1060,11 @@ impl SlideApp {
+             deferred: false,
+         }));
+         let target = FileTarget::Document { doc: uid, place: FilePlace::Unspecified };
++        // The page's file service tells a presentation's own file from a copy by this ([`crate::page::EXPORT`]).
++        let purpose = if source.document_snapshot().is_some() { "document" } else { crate::page::EXPORT };
+         let request = |name: &str| {
+             let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("deckcraft");
+-            PickRequest::save("document").file_name(name).suggested_extension(ext).filter(ext, &[ext]).save_as(save_as)
++            PickRequest::save(purpose).file_name(name).suggested_extension(ext).filter(ext, &[ext]).save_as(save_as)
+         };
+         let mut tickets = Vec::new();
+         if browser {
+@@ -1042,12 +1127,20 @@ impl SlideApp {
+             Picked::Saved { path, .. } => {
+                 let result = self.write_saved_files(&transfer, &path).and_then(|()| {
+                     if records && let Some(snapshot) = transfer.source.document_snapshot() {
+-                        mark_saved_snapshot(&mut self.session, uid, snapshot.clone(), Some(path.to_string_lossy().to_string()))
+-                            .map_err(|e| e.to_string())?;
+-                        let path = path.to_string_lossy().to_string();
+-                        self.ui.recent.retain(|p| p != &path);
+-                        self.ui.recent.insert(0, path);
+-                        self.ui.recent.truncate(RECENT_MAX);
++                        let before = self.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
++                        let file = path.to_string_lossy().to_string();
++                        mark_saved_snapshot(&mut self.session, uid, snapshot.clone(), Some(file.clone())).map_err(|e| e.to_string())?;
++                        if crate::page::hosted() {
++                            let new_name = crate::page::note_name(&file);
++                            self.saved_over = Some(crate::page::SavedOver { uid, name: file, path: before, new_name });
++                        }
++                        // The page keeps the files: a name alone reopens nothing.
++                        if !crate::page::hosted() {
++                            let path = path.to_string_lossy().to_string();
++                            self.ui.recent.retain(|p| p != &path);
++                            self.ui.recent.insert(0, path);
++                            self.ui.recent.truncate(RECENT_MAX);
++                        }
+                     }
+                     Ok(())
+                 });
+@@ -1154,7 +1247,7 @@ pub(crate) fn save_target(doc: &deckcraft_engine::DocState) -> (String, &'static
+     use deckcraft_engine::cmd::file::OpenedFileFormat;
+ 
+     let Some(current) = doc.path.as_deref().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned()) else {
+-        return (format!("{}.deckcraft", doc.title()), "deckcraft", None);
++        return (crate::page::free_name(&doc.title(), NEW_FILE_FORMAT, None), NEW_FILE_FORMAT, None);
+     };
+     match presentation_save_format(&current) {
+         Some(format) => (current, format, None),
+@@ -1165,11 +1258,14 @@ pub(crate) fn save_target(doc: &deckcraft_engine::DocState) -> (String, &'static
+                 None if current.to_ascii_lowercase().ends_with(".slidecraft") => "deckcraft",
+                 None => "pptx",
+             };
+-            (format!("{}.{format}", doc.title()), format, Some(current))
++            (crate::page::free_name(&doc.title(), format, None), format, Some(current))
+         }
+     }
+ }
+ 
++/// The format an untitled presentation is first saved in: the one other programs open.
++const NEW_FILE_FORMAT: &str = "pptx";
++
+ fn image_file_name(stem: &str, ext: &str, index: usize, single: bool) -> String {
+     if single { format!("{stem}.{ext}") } else { format!("{stem}{}.{ext}", index + 1) }
+ }
+diff --git a/crates/ui-egui/src/app/playback.rs b/crates/ui-egui/src/app/playback.rs
+index f5b48fb11ca823063e8f6dce2cbb6ada99da853b..7ef3571e8c87a56d88a9da25c72d3ff1861db546 100644
+--- a/crates/ui-egui/src/app/playback.rs
++++ b/crates/ui-egui/src/app/playback.rs
+@@ -21,6 +21,11 @@ impl SlideApp {
+         self.presenter_disabled = true;
+     }
+ 
++    /// Whether a slide show runs (Reading View stays in the window).
++    pub fn presenting(&self) -> bool {
++        self.show.as_ref().is_some_and(|show| !show.reading)
++    }
++
+     /// First slide Play from Start should open: the custom show or range, skipping hidden slides.
+     pub fn show_start_index(&self) -> usize {
+         self.session.active().and_then(|d| deckcraft_anim::show_order(&d.doc).first().copied()).unwrap_or(0)
+diff --git a/crates/ui-egui/src/backstage/files.rs b/crates/ui-egui/src/backstage/files.rs
+index f3bb5b7dec86e0f86f4dddc795645ba4edac4dd5..8b8951a6d86d9ab774f49bc79c097d7c06a8152f 100644
+--- a/crates/ui-egui/src/backstage/files.rs
++++ b/crates/ui-egui/src/backstage/files.rs
+@@ -103,7 +103,7 @@ fn show_tiles(app: &mut SlideApp, ui: &mut Ui, label: &'static str, tiles: &[New
+         .sizing(Sizing::FillWidth)
+         .natural_height(true);
+     let out = grid.show_items(ui, &source, &mut |key, _| {
+-        let Some(tile) = tiles.iter().find(|tile| &tile.key == key) else {
++        let Some(tile) = tiles.get(*key) else {
+             return Tile::new("");
+         };
+         let theme = tile.theme.as_ref();
+diff --git a/crates/ui-egui/src/backstage/info.rs b/crates/ui-egui/src/backstage/info.rs
+index fa902e4cf7ac8b68174798a61f25d62d431e678c..550239e5d914a106c75d43394718059d70f2a1d2 100644
+--- a/crates/ui-egui/src/backstage/info.rs
++++ b/crates/ui-egui/src/backstage/info.rs
+@@ -70,7 +70,8 @@ pub(super) fn info(app: &mut SlideApp, ui: &mut Ui, _cx: &mut BodyCx<'_>, bs: &m
+     let dirty = v.get("dirty").and_then(Value::as_bool).unwrap_or(false);
+     Text::new(title.to_string()).role(TypeRole::Display).tone(Tone::Accent).show(ui);
+     Text::new(path.as_deref().unwrap_or(tl!("Not saved yet")).to_string()).shade(Shade::Muted).show(ui);
+-    if let Some(path) = &path {
++    // In a page's window the path is the bare name: there is no place to copy or show.
++    if let Some(path) = path.as_ref().filter(|_| !crate::page::hosted()) {
+         Row::new().wrap(true).show(ui, |ui, _| {
+             if Button::new(tl!("Copy path")).show(ui).clicked() {
+                 match ClipboardHandle::of(ui.ctx()).offer(&[ClipItem::Text(path.as_str().into())]) {
+diff --git a/crates/ui-egui/src/backstage/print.rs b/crates/ui-egui/src/backstage/print.rs
+index 1f741175dfc6c71a5ced4f0598c141deaeaaa7c1..90f721285347be169804dfd374f13ed0857c4ea4 100644
+--- a/crates/ui-egui/src/backstage/print.rs
++++ b/crates/ui-egui/src/backstage/print.rs
+@@ -95,8 +95,8 @@ pub(super) fn print(app: &mut SlideApp, ui: &mut Ui, _cx: &mut BodyCx<'_>, bs: &
+         let mut range_changed = false;
+         Stack::new().wrap_width(WrapWidth::Column).show(ui, |ui, _| {
+             let good_range = slides.as_ref().is_ok_and(|slides| !slides.is_empty());
+-            let detail = if app.host.files().can_pick() {
+-                "DeckCraft prints through a PDF: it opens in your PDF viewer, where you choose the printer."
++            let detail = if !app.host.files().browser_saves() {
++                "Deckvisor prints through a PDF: it opens in your PDF viewer, where you choose the printer."
+             } else {
+                 "Deckvisor prints through a PDF: it downloads, ready to print from your browser or PDF viewer."
+             };
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index 2d5255d2d892c602b6c083fb3b46b198ba11dad6..3f6f453d8fb27c7be94cef7fb493a9d1d781487c 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -289,7 +289,12 @@ fn settle(app: &mut SlideApp, ctx: &Context, host: &mut DialogHost, spelled: &mu
+     hyperlink::pump(app, ctx, host);
+     custom_shows::pump(app, ctx, host);
+     // PLAN: assumed spelling::pump(&mut SlideApp, &Context, &mut DialogHost) -> bool, true when an action was consumed (dialogs-w15)
+-    *spelled |= spelling::pump(app, ctx, host);
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        *spelled |= spelling::pump(app, ctx, host);
++    }
++    #[cfg(target_arch = "wasm32")]
++    let _ = spelled;
+     accessibility::pump(app, ctx, host);
+     find::pump(app, ctx, host);
+     closing::pump(app, ctx, host);
+@@ -327,6 +332,7 @@ pub(crate) fn pump(app: &mut SlideApp, ctx: &Context) {
+         #[cfg(not(target_arch = "wasm32"))]
+         updates_ui::run(app, ctx, host);
+     });
++    app.settle_replacement();
+ }
+ 
+ /// Handles dialog automation on the same host as pointer and keyboard interaction.
+@@ -399,7 +405,7 @@ fn current_fields(host: &DialogHost, id: DialogId) -> Value {
+ 
+ /// The dialog key `id` opened under: the typed dialogs' own, or the key a form carries.
+ fn dialog_key(host: &DialogHost, id: DialogId) -> Option<String> {
+-    ["paragraph", "tabs", "hyperlink", "customShow", "spelling", "find", "quit", "about"]
++    ["paragraph", "tabs", "hyperlink", "customShow", "spelling", "find", "quit"]
+         .into_iter()
+         .find(|key| matching_dialog(host, key) == Some(id))
+         .map(str::to_owned)
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 523026ac652c2c286b2a54fef66d46b3d6a8a991..6a4f63e79cbccccd09da9db96ea5276eeb1ce466 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -38,6 +38,7 @@ pub mod media;
+ pub mod menus;
+ pub mod opening;
+ pub mod os_window;
++pub mod page;
+ pub mod panels;
+ /// Platform choices supplied by native and browser entry points.
+ pub mod platform;
+@@ -273,7 +274,10 @@ pub struct SlideApp {
+     pub sorter: sorter::State,
+     recent_checked: HashMap<String, bool>,
+     pending_files: Vec<PendingFile>,
+-    host_start: Option<u64>,
++    /// In a page's window: what takes the open presentation's place once its Save question is settled.
++    replacement: Option<page::Replacement>,
++    /// The file the last save handed to the page took over from.
++    saved_over: Option<page::SavedOver>,
+     store: craft::settings::SettingsStore<settings::DeckSettings>,
+     intake: Option<craft::platform::open::FileIntake>,
+     at_exit: Option<Box<dyn FnOnce()>>,
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index a37a827a9b86c4525e23d8ff3642b2dd14155505..64b237384e4ca5f1b16a970eaab9a350f7a431bc 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -9,6 +9,21 @@ use deckcraft_engine::cmd::needs_arguments;
+ /// Language is picked in Preferences…, which the palette lists.
+ const PALETTE_HIDDEN: &[&str] = &["app.language"];
+ 
++/// What the palette leaves out in a page's window as well: commands for a second window, for the font folders and for the
++/// recovery files and spelling dictionaries a page doesn't have, and for the second presentation the window never holds.
++const PAGE_HIDDEN: &[&str] = &[
++    "show.presenter",
++    "font.rescan",
++    "file.recovery.save",
++    "file.recovery.list",
++    "file.recovery.open",
++    "file.recovery.discard",
++    "file.list",
++    "window.next",
++    "review.spelling",
++    "review.dictionary",
++];
++
+ /// A palette entry shown in the interface language and found by that label or the English one.
+ fn entry(id: &'static str, label: &'static str) -> HelpEntry {
+     let shown = crate::i18n::t(label);
+@@ -20,12 +35,14 @@ fn entry(id: &'static str, label: &'static str) -> HelpEntry {
+ /// A UI command hides an engine row with the same label so file actions open their pickers.
+ /// Built each frame the palette is open, so labels follow the interface language.
+ pub(crate) fn palette_entries(session: &crate::Session) -> Vec<HelpEntry> {
++    let hidden = |id: &str| PALETTE_HIDDEN.contains(&id) || crate::page::hosted() && PAGE_HIDDEN.contains(&id);
+     session
+         .commands()
+         .into_iter()
++        .filter(|row| !hidden(row.id))
+         .filter(|row| row.enabled && !needs_arguments(row.params) && !UI_COMMANDS.iter().any(|ui| ui.label == row.label))
+         .map(|row| entry(row.id, row.label).with_path(row.menu.iter().map(|segment| crate::i18n::t(segment))))
+-        .chain(UI_COMMANDS.iter().filter(|row| !needs_arguments(row.params) && !PALETTE_HIDDEN.contains(&row.id)).map(|row| entry(row.id, row.label)))
++        .chain(UI_COMMANDS.iter().filter(|row| !needs_arguments(row.params) && !hidden(row.id)).map(|row| entry(row.id, row.label)))
+         .collect()
+ }
+ 
+diff --git a/crates/ui-egui/src/page.rs b/crates/ui-egui/src/page.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..145b017130d6dde547d9decec2a9acc903269ef7
+--- /dev/null
++++ b/crates/ui-egui/src/page.rs
+@@ -0,0 +1,149 @@
++//! What the page that runs Deckvisor decides for it (`data-host="page"`): the first language and appearance, the interface
++//! fonts, and its own dialog for opening a presentation. The web shell sets this once, before the app is made; a desktop
++//! build never does.
++//!
++//! The page keeps the files and tells them apart by name inside one window, so a window holds one presentation: New, a
++//! dropped file and a file the page sends take the open one's place, after the usual Save question (see [`Replacement`]).
++
++use std::cell::RefCell;
++use std::collections::HashSet;
++use std::rc::Rc;
++
++/// The purpose of a save that makes a copy (PDF, pictures, an outline): the presentation keeps its own file. Every other
++/// save of the app is the presentation's own (`"document"`).
++pub const EXPORT: &str = "export";
++
++/// The page's choices.
++#[derive(Clone)]
++pub struct Page {
++    /// The interface language (`ko`) while the `language` setting follows the system.
++    pub language: Option<String>,
++    /// The appearance until the user picks one.
++    pub dark: Option<bool>,
++    /// The operating system's faces the interface is drawn in, the first choice first.
++    pub ui_faces: Vec<UiFace>,
++    /// Asks the page for its Open dialog. The page answers by sending the presentation, here or in another window.
++    pub pick_document: Rc<dyn Fn()>,
++}
++
++/// One interface face of the operating system.
++#[derive(Clone)]
++pub struct UiFace {
++    pub name: String,
++    pub bold: bool,
++    pub bytes: &'static [u8],
++    /// The face's place in a collection file.
++    pub index: u32,
++}
++
++/// The interface's fonts in a page: the system's own faces, so none is compiled in (craft-ui's font stack brings Inter and
++/// egui's faces along). eframe has the browser draw the characters they lack.
++#[cfg(target_arch = "wasm32")]
++pub(crate) fn font_definitions() -> egui::FontDefinitions {
++    use craft::ui::fonts::{FontRef, SEMIBOLD};
++    let faces = get().map(|page| page.ui_faces).unwrap_or_default();
++    let mut definitions = egui::FontDefinitions::empty();
++    // The first face sets the height of every row. craft-ui lays its controls out for Inter's; a taller one (Malgun Gothic's)
++    // cuts the labels of round buttons short.
++    const LINE: &str = "line";
++    let line = egui::FontData::from_static(include_bytes!("../fonts/line-face.ttf"));
++    definitions.font_data.insert(LINE.to_owned(), std::sync::Arc::new(line));
++    for face in &faces {
++        let mut data = egui::FontData::from_static(face.bytes);
++        data.index = face.index;
++        definitions.font_data.insert(face.name.clone(), std::sync::Arc::new(data));
++    }
++    let chain = |bold: bool| -> Vec<String> {
++        let (first, rest): (Vec<_>, Vec<_>) = faces.iter().partition(|face| face.bold == bold);
++        std::iter::once(LINE.to_owned()).chain(first.into_iter().chain(rest).map(|face| face.name.clone())).collect()
++    };
++    for family in [FontRef::proportional(), FontRef::monospace(), FontRef::signature()] {
++        definitions.families.insert(family.family(), chain(false));
++    }
++    definitions.families.insert(FontRef::named(SEMIBOLD).family(), chain(true));
++    definitions
++}
++
++thread_local! {
++    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
++    /// Every file name the page has sent or been handed for a presentation, lower case.
++    static NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
++}
++
++/// Installs the page's choices. Call it before [`crate::SlideApp::new`].
++pub fn set(page: Page) {
++    PAGE.set(Some(page));
++}
++
++/// The page's choices, when a page runs the app.
++pub(crate) fn get() -> Option<Page> {
++    PAGE.with_borrow(Clone::clone)
++}
++
++/// Whether a page runs the app and keeps its files.
++pub(crate) fn hosted() -> bool {
++    PAGE.with_borrow(Option::is_some)
++}
++
++/// The page may now hold a file under `name`. Whether the name is new to it.
++pub(crate) fn note_name(name: &str) -> bool {
++    hosted() && NAMES.with_borrow_mut(|names| names.insert(name.to_lowercase()))
++}
++
++/// The page holds no file under `name` after all.
++fn forget_name(name: &str) {
++    NAMES.with_borrow_mut(|names| names.remove(&name.to_lowercase()));
++}
++
++/// The presentation's file before the last save, for the page's word that the save reached no file.
++pub(crate) struct SavedOver {
++    /// The presentation.
++    pub uid: u64,
++    /// The name it was handed over under.
++    pub name: String,
++    /// Its file until then.
++    pub path: Option<String>,
++    /// Whether the page first heard the name with this save.
++    pub new_name: bool,
++}
++
++impl SavedOver {
++    /// Takes the save under `name` back: the presentation has unsaved changes and its earlier file again. An app that
++    /// hands a file over takes it for saved, but the page's dialog may be cancelled and its write may fail.
++    pub(crate) fn undo(over: &mut Option<Self>, documents: &mut [deckcraft_engine::DocState], name: &str) {
++        let same = |path: &str| path.to_lowercase() == name.to_lowercase();
++        let Some(doc) = documents.iter_mut().find(|doc| doc.path.as_deref().is_some_and(same)) else { return };
++        // Dirty means that the saved presentation is another object than the open one.
++        doc.saved_doc = std::sync::Arc::new((*doc.doc).clone());
++        if let Some(last) = over.take_if(|last| last.uid == doc.uid && same(&last.name)) {
++            doc.path = last.path;
++            if last.new_name {
++                forget_name(&last.name);
++            }
++        }
++    }
++}
++
++/// `stem.ext`, or `stem (2).ext` … when the page already holds another presentation's file under that name; `own` is the
++/// presentation's own file. The page overwrites the file a plain Save names, and it doesn't tell the app when its Save As
++/// dialog was cancelled: were the name shared, the next Save would write this presentation over the other file.
++pub(crate) fn free_name(stem: &str, ext: &str, own: Option<&str>) -> String {
++    let first = format!("{stem}.{ext}");
++    if own.is_some_and(|own| own.eq_ignore_ascii_case(&first)) {
++        return first;
++    }
++    NAMES.with_borrow(|names| {
++        let taken = |name: &String| names.contains(&name.to_lowercase());
++        std::iter::once(first.clone()).chain((2u32..).map(|n| format!("{stem} ({n}).{ext}"))).find(|name| !taken(name)).unwrap_or(first)
++    })
++}
++
++/// What takes the open presentation's place once its Save question is settled.
++pub(crate) enum Replacement {
++    /// `file.new` with these parameters.
++    New(serde_json::Value),
++    /// A presentation the page sent, or a dropped one.
++    Loaded(Box<deckcraft_engine::cmd::file::LoadedFile>),
++    /// The built-in sample.
++    Sample,
++}
+diff --git a/crates/ui-egui/src/ribbon.rs b/crates/ui-egui/src/ribbon.rs
+index af98b2611f1e3ce31cc54c10eaa4c04f29147ce5..fdf7a1480f0f47026aa364bef6f815bc870c346a 100644
+--- a/crates/ui-egui/src/ribbon.rs
++++ b/crates/ui-egui/src/ribbon.rs
+@@ -51,7 +51,7 @@ use picture_format::picture_format;
+ use playback::playback;
+ use review::review;
+ use shape_format::shape_format;
+-use slide_show::{record, slide_show};
++use slide_show::slide_show;
+ use smartart::smartart_design;
+ pub use states::fmt_state;
+ use table::{table_design, table_layout};
+@@ -103,7 +103,8 @@ fn tab_label(id: &str) -> &str {
+     if id == DIAGRAM_TAB_ID { "Diagram Design" } else { id }
+ }
+ 
+-const TABS: [&str; 10] = ["Home", "Insert", "Draw", "Design", "Transitions", "Animations", "Slide Show", "Record", "Review", "View"];
++// No Record tab: nothing here can capture a camera or a microphone, and Slide Show has the rehearsal.
++const TABS: [&str; 9] = ["Home", "Insert", "Draw", "Design", "Transitions", "Animations", "Slide Show", "Review", "View"];
+ 
+ /// A ribbon tab's stable identity, independent of its displayed words.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -212,7 +213,6 @@ pub fn show(app: &mut SlideApp, ui: &mut Ui) {
+             TabKey::Tab("Transitions") => transitions(app, row),
+             TabKey::Tab("Animations") => animations(app, row),
+             TabKey::Tab("Slide Show") => slide_show(app, row),
+-            TabKey::Tab("Record") => record(app, row),
+             TabKey::Tab("Review") => review(app, row),
+             TabKey::Tab("View") => view(app, row),
+             TabKey::Tab("Shape Format") => shape_format(app, row),
+diff --git a/crates/ui-egui/src/ribbon/draw.rs b/crates/ui-egui/src/ribbon/draw.rs
+index 8dae10656fa7d84aa67cd0596721078b4416fd07..e725d70458dfd81f801d3749316569937ce51033 100644
+--- a/crates/ui-egui/src/ribbon/draw.rs
++++ b/crates/ui-egui/src/ribbon/draw.rs
+@@ -51,15 +51,5 @@ pub(crate) fn draw(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+             let _ = app.run(&select.id, select.params);
+             let _ = app.run("draw.inkToShape", json!({}));
+         }
+-        for (icon, label, reason) in
+-            [(Icon::InkToText, "Ink to Text", "Ink to Text (coming soon)"), (Icon::InkToMath, "Ink to Math", "Ink to Math (coming soon)")]
+-        {
+-            Button::new(crate::i18n::t_flat(label))
+-                .icon(icon.id())
+-                .arrangement(Arrangement::Stacked)
+-                .enabled(false)
+-                .tooltip(TooltipSpec::new(crate::i18n::t_flat(label)).disabled_text(tl!(reason)))
+-                .show(ui);
+-        }
+     });
+ }
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index b0b8bf5d58d784dc004a085032bcd3bea14ee6e6..61f25bb4dabd2f4ac9e18ddce41bf0c66ae615af 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -152,7 +152,7 @@ fn font(app: &mut SlideApp, ui: &mut Ui, state: &Value) {
+                 .kind(FontPickerKind::Plain)
+                 .name_click(NameClick::OpensList)
+                 .host(&groups)
+-                .actions(&actions)
++                .actions(actions)
+                 .enabled(commands::resolve(ui.ctx(), "format.font").enabled)
+                 .show(ui);
+             if let Some(family) = picked.host_picked.as_ref().or(picked.picked.as_ref()).or_else(|| picked.edit.events.committed()) {
+diff --git a/crates/ui-egui/src/ribbon/insert.rs b/crates/ui-egui/src/ribbon/insert.rs
+index f3aa0826459ce7664f998b7f390a7583812a160f..bdc55890eb7a0299c351aa1d0663b0b0974d9b7b 100644
+--- a/crates/ui-egui/src/ribbon/insert.rs
++++ b/crates/ui-egui/src/ribbon/insert.rs
+@@ -5,7 +5,7 @@ use craft::keymap::CommandRef;
+ use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::pages::ui::TableSizePicker;
+ use craft::ui::buttons::{Arrangement, Button, SplitButton, SplitMenu};
+-use craft::ui::contract::{Bind, BodyCx, Entry, MemoKey, MemoProps, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
++use craft::ui::contract::{Bind, BodyCx, Entry, MemoKey, MemoProps, Props as _, Show as _, ShowContainer as _, Trigger};
+ use craft::ui::display::Divider;
+ use craft::ui::menu::{Menu, MenuItem};
+ use craft::ui::pickers::{IconPicker, IconPickerGroup, IconPickerGroups, IconPickerItem, IconPickerSearch};
+@@ -71,12 +71,6 @@ pub(crate) fn insert(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+     row.group(RibbonGroup::new("pictures", tl!("Images"), Icon::Picture.id().into()), |ui| {
+         Button::command("app.insertPictureDialog").label(tl!("Pictures")).icon(Icon::Picture.id()).arrangement(Arrangement::Stacked).show(ui);
+         photo_album_button(app, ui);
+-        Button::new(tl!("Screenshot"))
+-            .icon(Icon::Screenshot.id())
+-            .arrangement(Arrangement::Stacked)
+-            .enabled(false)
+-            .tooltip(TooltipSpec::new(tl!("Screenshot")).disabled_text(tl!("Screenshot (not available yet)")))
+-            .show(ui);
+     });
+     row.group(RibbonGroup::new("illustrations", "Illustrations", Icon::Shapes.id().into()), |ui| {
+         let shapes = Button::new(tl!("Shapes"))
+diff --git a/crates/ui-egui/src/ribbon/review.rs b/crates/ui-egui/src/ribbon/review.rs
+index 507cffdbc7e4f24db418ac0a706d935ac3473504..13a209d52db3ef574b72d37127d3c1a2183417e7 100644
+--- a/crates/ui-egui/src/ribbon/review.rs
++++ b/crates/ui-egui/src/ribbon/review.rs
+@@ -2,7 +2,7 @@ use super::{Icon, SlideApp, json};
+ use craft::keymap::CommandRef;
+ use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button, ToggleButton};
+-use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, TooltipSpec};
++use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+ use craft::ui::layout_components::Stack;
+ use craft::ui::runtime::commands;
+ 
+@@ -23,13 +23,7 @@ pub(crate) fn review(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+             .arrangement(Arrangement::Stacked)
+             .show(ui);
+     });
+-    row.group(RibbonGroup::new("review.language", "Language", Icon::Language.id().into()), |ui| {
+-        Button::new(tl!("Translate"))
+-            .icon(Icon::Translate.id())
+-            .arrangement(Arrangement::Stacked)
+-            .enabled(false)
+-            .tooltip(TooltipSpec::new(tl!("Translate")).disabled_text(tl!("Translation needs a language model (not bundled)")))
+-            .show(ui);
++    row.group(RibbonGroup::new("review.language", tl!("Language"), Icon::Language.id().into()), |ui| {
+         Button::command(CommandRef::with_params("app.dialog", json!({"id": "language"})))
+             .icon(Icon::Language.id())
+             .label(tl!("Language"))
+diff --git a/crates/ui-egui/src/ribbon/slide_show.rs b/crates/ui-egui/src/ribbon/slide_show.rs
+index 99d1c2609edee3d64c78269537ae863fecb716a6..20bcb6122465d51bd31311d65cb34644a63f65fa 100644
+--- a/crates/ui-egui/src/ribbon/slide_show.rs
++++ b/crates/ui-egui/src/ribbon/slide_show.rs
+@@ -3,7 +3,7 @@ use craft::keymap::CommandRef;
+ use craft::menu::ribbon::{RibbonGroup, RibbonRow};
+ use craft::ui::buttons::{Arrangement, Button, ToggleButton};
+ use craft::ui::choice::Checkbox;
+-use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, TooltipSpec};
++use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::layout_components::Stack;
+ 
+ /// Opens the slide show's start, setup, rehearsal and playback controls.
+@@ -46,12 +46,6 @@ pub(crate) fn slide_show(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+             .label(crate::i18n::t_flat("Rehearse Timings"))
+             .arrangement(Arrangement::Stacked)
+             .show(ui);
+-        Button::new(tl!("Record"))
+-            .icon(Icon::Record.id())
+-            .arrangement(Arrangement::Stacked)
+-            .enabled(false)
+-            .tooltip(TooltipSpec::new(tl!("Record")).disabled_text(tl!("Recording narration needs audio capture (coming soon)")))
+-            .show(ui);
+     });
+     row.group(RibbonGroup::new("slideShow.options", "Show Options", Icon::SetUpShow.id().into()), |ui| {
+         Stack::new().show(ui, |ui, _| {
+@@ -73,31 +67,3 @@ pub(crate) fn slide_show(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+         });
+     });
+ }
+-
+-/// Opens rehearsal recording and its help link.
+-pub(crate) fn record(app: &mut SlideApp, row: &mut RibbonRow<'_>) {
+-    row.group(RibbonGroup::new("record.start", "Start", Icon::Record.id().into()), |ui| {
+-        Button::new(tl!("Cameo"))
+-            .icon(Icon::Cameo.id())
+-            .arrangement(Arrangement::Stacked)
+-            .enabled(false)
+-            .tooltip(TooltipSpec::new(tl!("Cameo")).disabled_text(tl!("Camera capture is not available yet")))
+-            .show(ui);
+-        Button::command(CommandRef::with_params("show.start", json!({"rehearse": true})))
+-            .icon(Icon::PlayFromStart.id())
+-            .label(crate::i18n::t_flat("From Beginning"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+-        let from = app.session.active().map_or(0, |d| d.selection.slide);
+-        Button::command(CommandRef::with_params("show.start", json!({"from": from, "rehearse": true})))
+-            .icon(Icon::PlayFromCurrent.id())
+-            .label(crate::i18n::t_flat("From Current Slide"))
+-            .arrangement(Arrangement::Stacked)
+-            .show(ui);
+-    });
+-    row.group(RibbonGroup::new("record.help", "Learn More", Icon::Help.id().into()), |ui| {
+-        if Button::new(crate::i18n::t_flat("Learn More")).icon(Icon::Help.id()).arrangement(Arrangement::Stacked).show(ui).clicked() {
+-            app.open_url(deckcraft_engine::links::APP_PAGE);
+-        }
+-    });
+-}

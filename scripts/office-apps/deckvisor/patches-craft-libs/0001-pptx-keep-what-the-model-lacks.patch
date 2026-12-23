@@ -1,0 +1,1380 @@
+.pptx: write back what the model doesn't hold, and comments once.
+
+- Animations (crates/pptx/src/kept_timing.rs): the model knows an effect by its preset, so writing it anew turned Peek In into a fade. A slide's
+  `p:timing` is kept and written back while the animations and the clips are the ones it was read with. When a text box that comes in by paragraph
+  has more or fewer of them now, the last paragraph's effects are repeated or the surplus is taken out. The sounds of effects travel with the
+  timing (`KeptTiming::parts`), not in the media list, and go back under their names.
+- The unprocessed picture behind artistic effects and corrections (`a14:imgLayer`) keeps its settings and its relationship type, `hdphoto`. PowerPoint
+  drops the layer when it is reached as an `image`, so effects of our own are written with that type too.
+- Parts go back under the names they had (`ppt/embeddings/…`, `ppt/ink/…`); all of them went to `ppt/media` under new names. New parts keep off
+  those names.
+- Shapes in `mc:AlternateContent` whose newer form isn't modelled (3-D models, ink, newer chart kinds) are kept whole with their parts and shown
+  as their fallback picture; moving one moves every branch. They were replaced by that picture.
+- Pictures that are only an SVG (`a:blip` without `r:embed`) are read, and an SVG is written that way: PowerPoint draws none from `r:embed`.
+- Comments are written as one kind, modern or legacy. PowerPoint reads both parts and showed each comment twice, twice as many after each save.
+  The authors of modern comments keep their accounts.
+- Kept extensions carry a namespace that only `p:extLst` declares. Without it presentation.xml wasn't well-formed.
+- craft-pptx and craft-drawingml name the other craft-libs crates by git, not by path: the app takes only these two from this folder.
+
+---
+diff --git a/crates/drawingml/Cargo.toml b/crates/drawingml/Cargo.toml
+index 46a6c596f23520c4946cebefc733e6271a600ebc..36c656c20f3170edda9794a35e78ff4cb00b3013 100644
+--- a/crates/drawingml/Cargo.toml
++++ b/crates/drawingml/Cargo.toml
+@@ -12,7 +12,9 @@ workspace = true
+ 
+ [dependencies]
+ chrono = { workspace = true }
+-craft-xml = { workspace = true }
++# From git, not from this folder: the app takes only the patched crates from here, and shares every other one with the rest of
++# its graph (`[patch]` in its Cargo.toml).
++craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348" }
+ kurbo = { workspace = true }
+ log = "0.4"
+ serde = { workspace = true }
+diff --git a/crates/drawingml/src/part.rs b/crates/drawingml/src/part.rs
+index af2f6b736b138dab1f32175e1d6dedced74f9a6d..1da89ccef1207e4998624aa3e0bc46046171bd1c 100644
+--- a/crates/drawingml/src/part.rs
++++ b/crates/drawingml/src/part.rs
+@@ -11,6 +11,8 @@ pub struct Rel {
+     /// The part name for an internal relationship, the address for an external one.
+     pub target: String,
+     pub external: bool,
++    /// The full relationship type.
++    pub ty: String,
+ }
+ 
+ /// The part being read.
+@@ -108,7 +110,7 @@ mod tests {
+ 
+     impl Source for Part {
+         fn rel(&self, id: &str) -> Option<Rel> {
+-            self.rels.get(id).map(|(target, external)| Rel { target: target.clone(), external: *external })
++            self.rels.get(id).map(|(target, external)| Rel { target: target.clone(), external: *external, ..Default::default() })
+         }
+         fn media(&mut self, target: &str, external: bool) -> Option<MediaId> {
+             self.asked.push((target.into(), external));
+diff --git a/crates/drawingml/src/read.rs b/crates/drawingml/src/read.rs
+index f26bf20737d64680691064c1fd26b72a6cd839d9..b512840ca3fdf77db0aa965c5a07e8e78d9b4412 100644
+--- a/crates/drawingml/src/read.rs
++++ b/crates/drawingml/src/read.rs
+@@ -152,26 +152,29 @@ pub fn gradient(f: &El) -> Gradient {
+ /// `blipFill` (either `a:` or `p:`) → picture fill, registering the image as media.
+ pub fn blip_fill(src: &mut dyn Source, bf: &El) -> Option<PictureFill> {
+     let blip = bf.child(Local("blip"));
+-    let media = blip.and_then(|b| media_ref(src, b));
+-    let media = media?;
++    let svg = blip.and_then(|b| b.child(Local("extLst"))).and_then(|extensions| {
++        extensions
++            .elements()
++            .filter(|extension| extension.local() == "ext" && extension.attr_local("uri") == Some("{96DAC541-7B7A-43D3-8B79-37D633B846F1}"))
++            .find_map(|extension| extension.child(Local("svgBlip")).and_then(|svg| media_ref(src, svg)))
++    });
++    // Newer PowerPoint inserts an SVG without a bitmap for older readers: the vector is the picture then.
++    let media = blip.and_then(|b| media_ref(src, b)).or(svg)?;
+     let mut pf = PictureFill { media, upright: !bf.attr_local("rotWithShape").and_then(value::to_bool).unwrap_or(true), ..Default::default() };
+     if let Some(layer) = blip.and_then(|b| b.child(Local("extLst"))).and_then(|x| x.find(Local("imgLayer")))
+-        && let Some(effect) = layer
+-            .elements()
+-            .filter(|e| e.local() == "imgEffect")
++        && let Some(original) = media_ref(src, layer)
++    {
++        let effects = || layer.elements().filter(|e| e.local() == "imgEffect");
++        pf.artistic = effects()
+             .flat_map(|e| e.elements())
+             .map(|e| e.local().to_string())
+             .find(|n| n.starts_with("artistic"))
+-        && let Some(original) = media_ref(src, layer)
+-    {
+-        pf.artistic = Some(crate::style::Artistic { effect, original });
++            .map(|effect| crate::style::Artistic { effect, original });
++        pf.layer = layer.attr_local("r:embed").and_then(|id| src.rel(id)).filter(|rel| !rel.external && !rel.ty.is_empty()).map(|rel| {
++            crate::style::PictureLayer { media: original, rel_type: rel.ty, effects: effects().map(|e| src.keep_inner(e)).collect() }
++        });
+     }
+-    pf.svg = blip.and_then(|b| b.child(Local("extLst"))).and_then(|extensions| {
+-        extensions
+-            .elements()
+-            .filter(|extension| extension.local() == "ext" && extension.attr_local("uri") == Some("{96DAC541-7B7A-43D3-8B79-37D633B846F1}"))
+-            .find_map(|extension| extension.child(Local("svgBlip")).and_then(|svg| media_ref(src, svg)))
+-    });
++    pf.svg = svg.filter(|svg| *svg != media);
+     if let Some(b) = blip {
+         for e in b.elements() {
+             match e.local() {
+diff --git a/crates/drawingml/src/style.rs b/crates/drawingml/src/style.rs
+index 36b5a6922380143000b4f054605ec22863097606..b2020991c2103613eb1d9d3b6232dd878c6c7870 100644
+--- a/crates/drawingml/src/style.rs
++++ b/crates/drawingml/src/style.rs
+@@ -201,6 +201,20 @@ pub struct PictureFill {
+     /// picture; the original is kept to change or remove the effect.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub artistic: Option<Artistic>,
++    /// The file's own record of `artistic` and of the corrections made the same way. Written instead of `artistic`.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub layer: Option<PictureLayer>,
++}
++
++/// The unprocessed picture PowerPoint keeps behind the one it shows (`a14:imgLayer`), with what it made of it.
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub struct PictureLayer {
++    pub media: MediaId,
++    /// The full relationship type: PowerPoint drops a layer that it doesn't reach as `hdphoto`.
++    pub rel_type: String,
++    /// The `a14:imgEffect` elements.
++    pub effects: String,
+ }
+ 
+ /// An applied artistic effect: its `a14` name (e.g. `artisticBlur`) and the original picture.
+diff --git a/crates/drawingml/src/write.rs b/crates/drawingml/src/write.rs
+index da3f10d79e6d100f7637a603f6f6b60a0b7396ab..8a444336f7cb1cf352218920832000a728ed2a06 100644
+--- a/crates/drawingml/src/write.rs
++++ b/crates/drawingml/src/write.rs
+@@ -98,6 +98,9 @@ pub fn fill(w: &mut Writer, out: &mut dyn Sink, f: &Fill) {
+     }
+ }
+ 
++/// The relationship to the original behind picture effects, whatever its format: PowerPoint drops one that is an `image`.
++const HD_PHOTO: &str = "http://schemas.microsoft.com/office/2007/relationships/hdphoto";
++
+ /// `a:blipFill` / `p:blipFill`.
+ pub fn blip_fill(w: &mut Writer, out: &mut dyn Sink, tag: &str, pf: &PictureFill) {
+     // An image that lives outside the package is a linked picture: `a:blip` names it through
+@@ -106,8 +109,11 @@ pub fn blip_fill(w: &mut Writer, out: &mut dyn Sink, tag: &str, pf: &PictureFill
+     let rid = out.media_rel(pf.media, "image").unwrap_or_else(|| out.placeholder_rel());
+     w.tag(tag).attr("rotWithShape", if pf.upright { "0" } else { "1" }).open();
+     let adj = &pf.adjust;
++    // `r:embed` names a bitmap: PowerPoint shows an SVG there as a broken picture, and reads it from the extension alone.
++    let vector = !linked && out.media_name(pf.media).is_some_and(|name| name.to_ascii_lowercase().ends_with(".svg"));
+     let has_kids = pf.alpha.is_some()
+         || pf.svg.is_some()
++        || vector
+         || adj.brightness != 0.0
+         || adj.contrast != 0.0
+         || adj.grayscale
+@@ -115,8 +121,13 @@ pub fn blip_fill(w: &mut Writer, out: &mut dyn Sink, tag: &str, pf: &PictureFill
+         || adj.clear_color.is_some()
+         || adj.bilevel.is_some()
+         || adj.alpha_inv
+-        || pf.artistic.is_some();
+-    let a = if linked { A::new().a("r:link", &rid) } else { A::new().a("r:embed", &rid) };
++        || pf.artistic.is_some()
++        || pf.layer.is_some();
++    let a = match (linked, vector) {
++        (true, _) => A::new().a("r:link", &rid),
++        (false, true) => A::new(),
++        (false, false) => A::new().a("r:embed", &rid),
++    };
+     if has_kids {
+         w.tag("a:blip").list(a).open();
+         if let Some(c) = adj.clear_color {
+@@ -152,28 +163,29 @@ pub fn blip_fill(w: &mut Writer, out: &mut dyn Sink, tag: &str, pf: &PictureFill
+         }
+         // Artistic effect: the blip is the processed picture; the original rides in an
+         // `a14:imgLayer` with the effect's name, as PowerPoint writes it.
+-        if let Some(art) = &pf.artistic
+-            && art.effect.starts_with("artistic")
+-            && art.effect.chars().all(|c| c.is_ascii_alphanumeric())
+-            && let Some(orig) = out.media_rel(art.original, "image")
+-        {
+-            w.open("a:extLst", &[]);
+-            w.tag("a:ext").attr("uri", "{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}").open();
+-            w.tag("a14:imgProps").attr("xmlns:a14", crate::ns::NS_A14).open();
+-            w.tag("a14:imgLayer").attr("r:embed", &orig).open();
+-            w.open("a14:imgEffect", &[]);
+-            w.empty(&format!("a14:{}", art.effect), &[]);
+-            w.close();
+-            w.close();
+-            w.close();
+-            w.close();
+-            w.close();
+-        }
+-        if let Some(svg) = pf.svg.and_then(|id| out.media_rel(id, "image")) {
++        let artistic = || {
++            let art = pf.artistic.as_ref().filter(|art| art.effect.starts_with("artistic") && art.effect.chars().all(|c| c.is_ascii_alphanumeric()))?;
++            Some((art.original, HD_PHOTO, format!("<a14:imgEffect><a14:{}/></a14:imgEffect>", art.effect)))
++        };
++        let layer = pf.layer.as_ref().map(|l| (l.media, l.rel_type.as_str(), l.effects.clone())).or_else(artistic);
++        let layer = layer.and_then(|(original, kind, effects)| Some((out.media_rel(original, kind)?, effects)));
++        let svg = if vector { Some(rid) } else { pf.svg.and_then(|id| out.media_rel(id, "image")) };
++        if layer.is_some() || svg.is_some() {
+             w.open("a:extLst", &[]);
+-            w.tag("a:ext").attr("uri", "{96DAC541-7B7A-43D3-8B79-37D633B846F1}").open();
+-            w.tag("asvg:svgBlip").attr("xmlns:asvg", "http://schemas.microsoft.com/office/drawing/2016/SVG/main").attr("r:embed", &svg).empty();
+-            w.close();
++            if let Some((original, effects)) = layer {
++                w.tag("a:ext").attr("uri", "{BEBA8EAE-BF5A-486C-A8C5-ECC9F3942E4B}").open();
++                w.tag("a14:imgProps").attr("xmlns:a14", crate::ns::NS_A14).open();
++                w.tag("a14:imgLayer").attr("r:embed", &original).open();
++                w.raw(&effects);
++                w.close();
++                w.close();
++                w.close();
++            }
++            if let Some(svg) = svg {
++                w.tag("a:ext").attr("uri", "{96DAC541-7B7A-43D3-8B79-37D633B846F1}").open();
++                w.tag("asvg:svgBlip").attr("xmlns:asvg", "http://schemas.microsoft.com/office/drawing/2016/SVG/main").attr("r:embed", &svg).empty();
++                w.close();
++            }
+             w.close();
+         }
+         w.close();
+diff --git a/crates/pptx/Cargo.toml b/crates/pptx/Cargo.toml
+index 8b5c28f82b63e4c9a44e1a822a00aedc5ead0958..995df5026408b2075dc581f8abf1fbb83a689a0d 100644
+--- a/crates/pptx/Cargo.toml
++++ b/crates/pptx/Cargo.toml
+@@ -11,11 +11,13 @@ repository.workspace = true
+ workspace = true
+ 
+ [dependencies]
+-craft-drawingml = { workspace = true }
++# From git, not from this folder: the app takes only the patched crates from here, and shares every other one with the rest of
++# its graph (`[patch]` in its Cargo.toml).
++craft-drawingml = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348" }
+ kurbo = { workspace = true, features = ["serde"] }
+ serde = { workspace = true, features = ["rc"] }
+ serde_json = { workspace = true }
+-craft-opc = { workspace = true }
+-craft-xml = { workspace = true }
++craft-opc = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348" }
++craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "c7f3ca30aba60683533097983e3a3a18eace6348" }
+ log = "0.4"
+ thiserror = { workspace = true }
+diff --git a/crates/pptx/src/kept_timing.rs b/crates/pptx/src/kept_timing.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f44a63d96398e60260f9523a6ca3493f5cfb2654
+--- /dev/null
++++ b/crates/pptx/src/kept_timing.rs
+@@ -0,0 +1,323 @@
++//! A slide's `p:timing` as the file had it. [`crate::anim::Animation`] holds an effect's preset, timing and options but not
++//! every behaviour in it: written from the model, Peek In becomes a fade and a bounce a single step. So the original stays
++//! beside the model and is written back for as long as everything in it still holds.
++
++use craft_drawingml::xmlx;
++use craft_xml::{El, Local, Node, value};
++use std::collections::{HashMap, HashSet};
++
++use crate::package::Package;
++use crate::read::Part;
++use crate::read::shapes::IdCtx;
++use crate::write::shapes::IdMap;
++use crate::{Animation, MediaClip, MediaItem, ShapeId, ShapeKind, Slide, find_shape, walk};
++
++/// The original `p:timing` of a slide and the state of the slide it goes with.
++#[derive(Clone, Debug, PartialEq)]
++pub struct KeptTiming {
++    /// `p:timing`, or the `mc:AlternateContent` around it. The shape ids in it are the model's.
++    xml: String,
++    /// The shapes whose paragraphs it counts.
++    by_paragraph: Vec<ShapeId>,
++    /// The shapes whose characters it counts.
++    by_character: Vec<ShapeId>,
++    /// The parts it names, the sounds of effects: the relationship's id and type, and the part. They stay out of the
++    /// presentation's media list, which holds what the model knows, and go wherever the timing goes.
++    pub(crate) parts: Vec<(String, String, MediaItem)>,
++    seen: Seen,
++}
++
++/// What of a slide the timing describes: changing any of it calls for a new one.
++#[derive(Clone, Debug, Default, PartialEq)]
++struct Seen {
++    animations: Vec<Animation>,
++    clips: Vec<(ShapeId, MediaClip)>,
++    paragraphs: Vec<usize>,
++    texts: Vec<String>,
++}
++
++impl KeptTiming {
++    /// The timing of the slide in `part`, whose root as written (`mc:AlternateContent` unresolved) is `root`. `None` when it
++    /// can't stand alone: it names shapes that weren't read, parts that can't be carried or SmartArt nodes (they get new
++    /// ids), or needs the root's `mc:Ignorable`.
++    pub(crate) fn read(pkg: &Package, part: &Part, root: &El, ctx: &IdCtx) -> Option<Self> {
++        let timing = root.elements().find(|e| e.is(Local("timing")) || (e.is(Local("AlternateContent")) && e.find(Local("timing")).is_some()))?;
++        if timing.find(Local("dgm")).is_some() || needs_ignorable(timing, 0) {
++            return None;
++        }
++        let parts = xmlx::rel_refs(timing).into_iter().map(|id| carried_part(pkg, part, id)).collect::<Option<Vec<_>>>()?;
++        let mut timing = timing.clone();
++        declare_required(&mut timing, &part.ns, 0);
++        let (mut by_paragraph, mut by_character) = (HashSet::new(), HashSet::new());
++        map_ids(&mut timing, 0, &mut |e, id| {
++            let shape = ctx.lookup(id)?;
++            if e.child(Local("txEl")).is_some_and(|text| text.child(Local("charRg")).is_some()) {
++                by_character.insert(shape);
++            } else if e.child(Local("txEl")).is_some() || e.attr_local("build") == Some("p") {
++                by_paragraph.insert(shape);
++            }
++            Some(shape.0)
++        })?;
++        let sorted = |ids: HashSet<ShapeId>| {
++            let mut ids: Vec<ShapeId> = ids.into_iter().collect();
++            ids.sort_unstable();
++            ids
++        };
++        Some(KeptTiming {
++            xml: part.keep_inner(&timing),
++            by_paragraph: sorted(by_paragraph),
++            by_character: sorted(by_character),
++            parts,
++            seen: Seen::default(),
++        })
++    }
++
++    /// Takes `slide` for the state the timing describes. An app with a model of its own calls this with the slide as it would
++    /// hand it to the writer: a value its model rounds must not look like an edit.
++    pub fn settle(&mut self, slide: &Slide) {
++        self.seen = self.seen_in(slide);
++    }
++
++    fn seen_in(&self, slide: &Slide) -> Seen {
++        let mut clips = vec![];
++        walk(&slide.shapes, &mut |shape, _| {
++            if let ShapeKind::Media(clip) = &shape.kind {
++                clips.push((shape.id, clip.clone()));
++            }
++        });
++        let paragraphs = self.by_paragraph.iter().map(|id| {
++            find_shape(&slide.shapes, *id).and_then(|shape| shape.text.as_ref()).map_or(0, |text| text.paragraphs.len())
++        });
++        let texts = self.by_character.iter().map(|id| {
++            let text = find_shape(&slide.shapes, *id).and_then(|shape| shape.text.as_ref());
++            text.map_or_else(String::new, |text| text.paragraphs.iter().map(|p| p.text()).collect::<Vec<_>>().join("\n"))
++        });
++        Seen { animations: slide.animations.clone(), clips, paragraphs: paragraphs.collect(), texts: texts.collect() }
++    }
++
++    /// The timing for `copy`, a duplicate of `slide` whose shapes got the ids `map` gives; `None` when `slide` has outgrown it.
++    pub fn for_copy(&self, slide: &Slide, copy: &Slide, map: &dyn Fn(ShapeId) -> Option<ShapeId>) -> Option<Self> {
++        let mut root = self.fitted(slide)?;
++        map_ids(&mut root, 0, &mut |_, id| map(ShapeId(id)).map(|id| id.0))?;
++        let mapped = |ids: &[ShapeId]| ids.iter().map(|id| map(*id)).collect::<Option<_>>();
++        let (by_paragraph, by_character) = (mapped(&self.by_paragraph)?, mapped(&self.by_character)?);
++        let mut kept = KeptTiming { xml: root.to_xml(), by_paragraph, by_character, parts: self.parts.clone(), seen: Seen::default() };
++        kept.settle(copy);
++        Some(kept)
++    }
++
++    /// The timing for `slide` with the shape ids it is written under and the relationships `rel` makes to its parts, unless the
++    /// slide has changed too much for it.
++    pub(crate) fn write(&self, slide: &Slide, ids: &IdMap, rel: &mut dyn FnMut(&str, &MediaItem) -> String) -> Option<String> {
++        let mut root = self.fitted(slide)?;
++        map_ids(&mut root, 0, &mut |_, id| ids.get(ShapeId(id)))?;
++        let rels = self.parts.iter().map(|(id, kind, item)| (id.clone(), rel(kind, item))).collect();
++        crate::write::shapes::set_rel_ids(&mut root, &rels, 0);
++        Some(root.to_xml())
++    }
++
++    /// The timing with an effect for each paragraph that `slide` has by now. `None` when anything else has changed.
++    fn fitted(&self, slide: &Slide) -> Option<El> {
++        let now = self.seen_in(slide);
++        if now.animations != self.seen.animations || now.clips != self.seen.clips || now.texts != self.seen.texts {
++            return None;
++        }
++        let mut root = crate::package::parse(self.xml.as_bytes()).ok()?.root;
++        for (shape, (was, now)) in self.by_paragraph.iter().zip(self.seen.paragraphs.iter().zip(&now.paragraphs)) {
++            if was != now {
++                let mut fit = Fit { shape: shape.0, was: *was, now: *now, next_id: next_id(&root), found: false };
++                fit.sequences(&mut root)?;
++                fit.found.then_some(())?;
++            }
++        }
++        Some(root)
++    }
++}
++
++/// The part behind the relationship `id` of `part`, when it is one file and no more: a sound.
++fn carried_part(pkg: &Package, part: &Part, id: String) -> Option<(String, String, MediaItem)> {
++    let rel = part.rels.by_id(&id).filter(|rel| !rel.external && pkg.rels(&rel.target).list.is_empty())?;
++    let name = pkg.original_name(&rel.target).unwrap_or(&rel.target).to_string();
++    let file = craft_opc::file_of(&name).to_string();
++    let content_type = pkg.content_type(&name).filter(|c| !c.is_empty()).unwrap_or_else(|| crate::mime_for(&file).to_string());
++    let data = pkg.get_shared(&rel.target)?.clone();
++    Some((id, rel.ty.clone(), MediaItem { name: file, content_type, data, part: name, ..MediaItem::default() }))
++}
++
++/// Makes the effects on a shape's paragraphs go with another number of them. As in PowerPoint a new paragraph gets the effects of
++/// the last one, on a click of its own. `None` when the last paragraph shares its click with the ones before.
++struct Fit {
++    shape: u32,
++    was: usize,
++    now: usize,
++    next_id: u32,
++    found: bool,
++}
++
++impl Fit {
++    /// The click groups of the main sequence and of those that a click on a shape starts.
++    fn sequences(&mut self, e: &mut El) -> Option<()> {
++        if e.is(Local("cTn")) && matches!(e.attr_local("nodeType"), Some("mainSeq" | "interactiveSeq")) {
++            return e.child_mut(Local("childTnLst")).map_or(Some(()), |groups| self.groups(groups));
++        }
++        e.elements_mut().try_for_each(|c| self.sequences(c))
++    }
++
++    fn groups(&mut self, groups: &mut El) -> Option<()> {
++        let mut out = vec![];
++        for node in std::mem::take(&mut groups.children) {
++            let Node::El(mut group) = node else { continue };
++            if self.now < self.was {
++                if group.find_all(Local("spTgt")).any(|t| self.paragraph(t).is_some_and(|(_, end)| end >= self.now)) {
++                    self.found = true;
++                    // What else came in on that click still does.
++                    let start = first_effect(&mut group)?.attr_local("nodeType")?.to_string();
++                    if !keep_effects(&mut group, &|effect| !self.only_on(effect, &|first, _| first >= self.now)) {
++                        continue;
++                    }
++                    first_effect(&mut group)?.set_attr("nodeType", start);
++                    // An effect on several paragraphs at once.
++                    (!group.find_all(Local("spTgt")).any(|t| self.paragraph(t).is_some_and(|(_, end)| end >= self.now))).then_some(())?;
++                }
++                out.push(Node::El(group));
++                continue;
++            }
++            let last = self.was.checked_sub(1)?;
++            let more = if group.find_all(Local("spTgt")).any(|t| self.paragraph(t).is_some_and(|(_, end)| end >= last)) {
++                let first = first_effect(&mut group)?;
++                (first.attr_local("nodeType") == Some("clickEffect") && self.only_on(first, &|a, b| (a, b) == (last, last))).then_some(())?;
++                self.found = true;
++                (self.was..self.now).map(|paragraph| self.group_for(&group, last, paragraph)).collect()
++            } else {
++                vec![]
++            };
++            out.push(Node::El(group));
++            out.extend(more.into_iter().map(Node::El));
++        }
++        groups.children = out;
++        // An empty list isn't valid.
++        (!groups.children.is_empty()).then_some(())
++    }
++
++    /// The paragraphs of the shape that a target (`p:spTgt`) names.
++    fn paragraph(&self, target: &El) -> Option<(usize, usize)> {
++        (target.attr_u32("spid") == Some(self.shape)).then_some(())?;
++        let range = target.child(Local("txEl"))?.child(Local("pRg"))?;
++        Some((range.attr_u32("st")? as usize, range.attr_u32("end")? as usize))
++    }
++
++    /// Whether `effect` is on paragraphs of the shape that `are` goes for, and on nothing else.
++    fn only_on(&self, effect: &El, are: &dyn Fn(usize, usize) -> bool) -> bool {
++        let mut targets = effect.find_all(Local("spTgt")).peekable();
++        targets.peek().is_some() && targets.all(|t| self.paragraph(t).is_some_and(|(first, end)| are(first, end)))
++    }
++
++    /// `group` with the effects on paragraph `last` alone, moved to paragraph `to`.
++    fn group_for(&mut self, group: &El, last: usize, to: usize) -> El {
++        let mut group = group.clone();
++        keep_effects(&mut group, &|effect| self.only_on(effect, &|a, b| (a, b) == (last, last)));
++        let mut ids = HashMap::new();
++        self.renumber(&mut group, to, &mut ids);
++        retarget(&mut group, &ids);
++        group
++    }
++
++    fn renumber(&mut self, e: &mut El, paragraph: usize, ids: &mut HashMap<String, u32>) {
++        if e.is(Local("cTn"))
++            && let Some(id) = e.attr_local("id").map(str::to_string)
++        {
++            ids.insert(id, self.next_id);
++            e.set_attr("id", self.next_id);
++            self.next_id += 1;
++        } else if e.is(Local("pRg")) {
++            e.set_attr("st", paragraph);
++            e.set_attr("end", paragraph);
++        }
++        for c in e.elements_mut() {
++            self.renumber(c, paragraph, ids);
++        }
++    }
++}
++
++/// Takes the effects that `keep` doesn't want out of a click group. Whether anything is left of `e`.
++fn keep_effects(e: &mut El, keep: &dyn Fn(&El) -> bool) -> bool {
++    let Some(node) = e.child_mut(Local("cTn")) else { return true };
++    if node.attr_local("presetID").is_some() {
++        return keep(node);
++    }
++    let Some(list) = node.child_mut(Local("childTnLst")) else { return true };
++    list.children.retain_mut(|c| match c {
++        Node::El(c) => keep_effects(c, keep),
++        _ => true,
++    });
++    !list.children.is_empty()
++}
++
++fn first_effect(e: &mut El) -> Option<&mut El> {
++    if e.is(Local("cTn")) && e.attr_local("presetID").is_some() {
++        return Some(e);
++    }
++    e.elements_mut().find_map(first_effect)
++}
++
++/// Points conditions on other time nodes (`p:tn`) at the copies of those.
++fn retarget(e: &mut El, ids: &HashMap<String, u32>) {
++    if e.is(Local("tn"))
++        && let Some(id) = e.attr_local("val").and_then(|id| ids.get(id))
++    {
++        e.set_attr("val", id);
++    }
++    for c in e.elements_mut() {
++        retarget(c, ids);
++    }
++}
++
++/// The first id after those of all time nodes.
++fn next_id(timing: &El) -> u32 {
++    timing.find_all(Local("cTn")).filter_map(|e| e.attr_u32("id")).max().unwrap_or(0).saturating_add(1)
++}
++
++/// Replaces every shape id (`spid`) by what `map` makes of it; `None` when it has nothing for one.
++fn map_ids(e: &mut El, depth: usize, map: &mut dyn FnMut(&El, u32) -> Option<u32>) -> Option<()> {
++    if depth > xmlx::MAX_DEPTH {
++        return None;
++    }
++    if let Some(id) = e.attr_local("spid") {
++        let id = map(e, value::to_u32_lossy(id)?)?;
++        e.set_attr("spid", id);
++    }
++    e.elements_mut().try_for_each(|c| map_ids(c, depth + 1, map))
++}
++
++/// Whether anything outside `mc:AlternateContent` and extension lists is in a namespace that only the root's `mc:Ignorable`
++/// lets older readers skip.
++fn needs_ignorable(e: &El, depth: usize) -> bool {
++    if e.is(Local("AlternateContent")) || e.is(Local("extLst")) {
++        return false;
++    }
++    depth > xmlx::MAX_DEPTH
++        || !matches!(e.prefix(), "p" | "a")
++        || e.attrs.iter().any(|(k, _)| k.split_once(':').is_some_and(|(prefix, _)| !matches!(prefix, "xmlns" | "r" | "xml")))
++        || e.elements().any(|c| needs_ignorable(c, depth + 1))
++}
++
++/// Declares on each `mc:Choice` the prefixes its `Requires` names and only the part's root binds.
++pub(crate) fn declare_required(e: &mut El, ns: &[(String, String)], depth: usize) {
++    if depth > xmlx::MAX_DEPTH {
++        return;
++    }
++    if e.is(Local("Choice")) {
++        let required = e.attr_local("Requires").unwrap_or("").to_string();
++        for prefix in required.split_whitespace() {
++            let name = format!("xmlns:{prefix}");
++            if e.attr(&name).is_none()
++                && let Some((_, uri)) = ns.iter().find(|(k, _)| *k == name)
++            {
++                e.set_attr(&name, uri);
++            }
++        }
++    }
++    for c in e.elements_mut() {
++        declare_required(c, ns, depth + 1);
++    }
++}
+diff --git a/crates/pptx/src/lib.rs b/crates/pptx/src/lib.rs
+index 5f868eaddeb16d88961d546a61c01deec7b41d7d..3f5a3d3baaeb8b16c3b49a54d33f7a12e2d92dfd 100644
+--- a/crates/pptx/src/lib.rs
++++ b/crates/pptx/src/lib.rs
+@@ -12,12 +12,14 @@
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
+ pub mod anim;
++mod kept_timing;
+ mod maps;
+ mod package;
+ pub mod placeholder;
+ mod read;
+ mod write;
+ 
++pub use kept_timing::KeptTiming;
+ pub use package::{LIMITS, MAX_ENTRIES, MAX_INFLATE_WORK, MAX_PART, MAX_TOTAL, MAX_XML_PART};
+ pub use read::MAX_TAG_BYTES;
+ 
+@@ -679,6 +681,18 @@ pub enum Background {
+     },
+ }
+ 
++/// Who wrote modern comments (`ppt/authors.xml`): the account PowerPoint shows and mentions.
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(default, rename_all = "camelCase")]
++pub struct CommentAuthor {
++    /// The GUID comments name the author by.
++    pub id: String,
++    pub name: String,
++    pub initials: String,
++    pub user_id: String,
++    pub provider_id: String,
++}
++
+ #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+ #[serde(default, rename_all = "camelCase")]
+ pub struct Comment {
+@@ -723,6 +737,9 @@ pub struct Slide {
+     /// Unmodelled XML kept for round-trip (custom data).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub raw_ext: Option<String>,
++    /// The file's own `p:timing`, written back while the animations are the ones read from it.
++    #[serde(skip)]
++    pub kept_timing: Option<KeptTiming>,
+ }
+ 
+ impl Default for Slide {
+@@ -743,6 +760,7 @@ impl Default for Slide {
+             color_map: None,
+             tags: vec![],
+             raw_ext: None,
++            kept_timing: None,
+         }
+     }
+ }
+@@ -1032,6 +1050,9 @@ pub struct MediaItem {
+     pub data: Arc<Vec<u8>>,
+     /// External link instead of embedded bytes.
+     pub link: Option<String>,
++    /// The name of the part it was read from (`ppt/embeddings/Microsoft_Excel_Worksheet.xlsx`): it is written there again.
++    #[serde(skip_serializing_if = "String::is_empty")]
++    pub part: String,
+ }
+ 
+ /// A size whose sides may be missing, null or not numbers (NaN then); see `Presentation::slide_size`.
+@@ -1095,6 +1116,9 @@ pub struct Presentation {
+     /// sensitivity label and custom document properties.
+     #[serde(skip_serializing_if = "Vec::is_empty")]
+     pub kept_parts: Vec<KeptPart>,
++    /// The people of the file's modern comments. Not empty: the presentation uses modern comments.
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    pub comment_authors: Vec<CommentAuthor>,
+     /// Drawing guides (View › Guides), shared by every slide (`p:guideLst` in viewProps).
+     #[serde(skip_serializing_if = "Vec::is_empty")]
+     pub guides: Vec<DrawGuide>,
+@@ -1137,6 +1161,7 @@ impl Default for Presentation {
+             table_styles: vec![],
+             tags: vec![],
+             kept_parts: vec![],
++            comment_authors: vec![],
+             guides: vec![],
+             raw_ext: None,
+         }
+@@ -1211,7 +1236,7 @@ impl Presentation {
+             return Some(m.id);
+         }
+         let id = MediaId(self.alloc_id()?);
+-        self.media.push(MediaItem { id, name: name.into(), content_type: content_type.into(), data: Arc::new(data), link: None });
++        self.media.push(MediaItem { id, name: name.into(), content_type: content_type.into(), data: Arc::new(data), link: None, part: String::new() });
+         Some(id)
+     }
+     /// Section index containing a slide (by position), when sections exist.
+diff --git a/crates/pptx/src/read.rs b/crates/pptx/src/read.rs
+index b3fd815c06552aa63ffadbddfd0bbf6a703abe72..064878fe97f358236db409aac18902cc791805bc 100644
+--- a/crates/pptx/src/read.rs
++++ b/crates/pptx/src/read.rs
+@@ -1,7 +1,7 @@
+ //! PPTX import: package → [`Presentation`].
+ 
+ pub(crate) mod chart;
+-mod shapes;
++pub(crate) mod shapes;
+ mod timing;
+ 
+ use std::cell::Cell;
+@@ -108,10 +108,11 @@ impl<'a> Imp<'a> {
+             return Some(*m);
+         }
+         let data = self.pkg.get_shared(part)?.clone();
+-        let name = craft_opc::file_of(self.pkg.original_name(part).unwrap_or(part)).to_string();
+-        let content_type = self.pkg.content_type(part).filter(|c| !c.is_empty()).unwrap_or_else(|| crate::mime_for(&name).to_string());
++        let part = self.pkg.original_name(part).unwrap_or(part).to_string();
++        let name = craft_opc::file_of(&part).to_string();
++        let content_type = self.pkg.content_type(&part).filter(|c| !c.is_empty()).unwrap_or_else(|| crate::mime_for(&name).to_string());
+         let id = MediaId(self.alloc());
+-        self.media.push(MediaItem { id, name, content_type, data, link: None });
++        self.media.push(MediaItem { id, name, content_type, data, link: None, part });
+         self.media_by_part.insert(key, id);
+         Some(id)
+     }
+@@ -123,7 +124,7 @@ impl<'a> Imp<'a> {
+         let id = MediaId(self.alloc());
+         let name = url.rsplit('/').next().unwrap_or(url).to_string();
+         let content_type = crate::mime_for(&name).to_string();
+-        self.media.push(MediaItem { id, name, content_type, data: Arc::new(vec![]), link: Some(url.to_string()) });
++        self.media.push(MediaItem { id, name, content_type, data: Arc::new(vec![]), link: Some(url.to_string()), ..Default::default() });
+         id
+     }
+ }
+@@ -165,7 +166,7 @@ pub(crate) struct Src<'s, 'a>(pub &'s mut Imp<'a>, pub &'s Part);
+ 
+ impl Source for Src<'_, '_> {
+     fn rel(&self, id: &str) -> Option<part::Rel> {
+-        self.1.rels.by_id(id).map(|r| part::Rel { target: r.target.clone(), external: r.external })
++        self.1.rels.by_id(id).map(|r| part::Rel { target: r.target.clone(), external: r.external, ty: r.ty.clone() })
+     }
+     fn media(&mut self, target: &str, external: bool) -> Option<MediaId> {
+         if external { Some(self.0.media_link(target)) } else { self.0.media_for(target) }
+@@ -350,8 +351,11 @@ fn load(pkg: &Package, name: &str) -> Option<Doc> {
+     let mut d = pkg.xml(name)?;
+     let rels = pkg.rels(name);
+     // A 3-D model choice stays (even when its `Requires` prefix is not otherwise understood), so
+-    // the shape reader can keep the model and its fallback picture.
+-    xmlx::resolve_mc_keeping(&mut d.root, &|ac| ac.children(Local("Choice")).any(|ch| choice_has_model3d(ch, &rels)));
++    // the shape reader can keep the model and its fallback picture. So does every shape whose newer
++    // form isn't modelled: it is kept whole.
++    xmlx::resolve_mc_keeping(&mut d.root, &|ac| {
++        ac.children(Local("Choice")).any(|ch| choice_has_model3d(ch, &rels)) || shapes::is_unmodelled_alternate(ac)
++    });
+     Some(d)
+ }
+ 
+@@ -452,6 +456,7 @@ fn import_report_with_chart_points(
+     read_sections(&mut p, &pres_part, pres_el, &file_slide_ids);
+     p.tags = tags(&mut imp, &pres_part, pres_el);
+     read_custom_shows(&mut p, &imp, &pres_part, pres_el);
++    read_comment_authors(&mut p, imp.pkg, &pres_part);
+     read_guides_and_show(&mut p, &imp, &pres_part);
+     read_notes_master(&mut imp, &mut p, &pres_part);
+     read_handout_master(&mut imp, &mut p, &pres_part);
+@@ -696,13 +701,33 @@ fn read_sections(p: &mut Presentation, pres_part: &Part, pres_el: &El, file_slid
+     let kept: String = ext
+         .children(Local("ext"))
+         .filter(|e| e.attr_local("uri") != Some(crate::SECTION_EXT_URI) && !has_rel_refs(e))
+-        .map(|e| pres_part.keep(e))
++        // A wrapper may bind what the extensions use: some writers declare p15 on `p:extLst`.
++        .map(|e| pres_part.keep_inner(e))
+         .collect();
+     if !kept.is_empty() {
+         p.raw_ext = Some(kept);
+     }
+ }
+ 
++/// The people of modern comments, as `ppt/authors.xml` lists them.
++fn read_comment_authors(p: &mut Presentation, pkg: &Package, pres_part: &Part) {
++    let Some(doc) = pres_part.rels.first("authors").and_then(|rel| pkg.xml(&rel.target)) else { return };
++    let of = |e: &El, name: &str| e.attr_local(name).unwrap_or("").to_string();
++    p.comment_authors = doc
++        .root
++        .children(Local("author"))
++        .take(10_000)
++        .map(|e| crate::CommentAuthor {
++            id: of(e, "id"),
++            name: of(e, "name"),
++            initials: of(e, "initials"),
++            user_id: of(e, "userId"),
++            provider_id: of(e, "providerId"),
++        })
++        .filter(|author| !author.id.is_empty())
++        .collect();
++}
++
+ fn read_custom_shows(p: &mut Presentation, imp: &Imp, pres_part: &Part, pres_el: &El) {
+     let Some(l) = pres_el.child(Local("custShowLst")) else { return };
+     for cs in l.children(Local("custShow")) {
+@@ -1146,7 +1171,7 @@ fn read_master(imp: &mut Imp, path: &str, doc: &Doc, docs: &HashMap<String, Doc>
+         });
+     }
+     if let Some(ext) = root.child(Local("extLst")).filter(|e| !has_rel_refs(e)) {
+-        m.raw_ext = Some(ext.elements().map(|e| part.keep(e)).collect());
++        m.raw_ext = Some(ext.elements().map(|e| part.keep_inner(e)).collect());
+     }
+     m
+ }
+@@ -1170,7 +1195,7 @@ fn read_layout(imp: &mut Imp, part: &Part, doc: &Doc) -> Layout {
+     }
+     l.color_map = color_map_override(root);
+     if let Some(ext) = root.child(Local("extLst")).filter(|e| !has_rel_refs(e)) {
+-        l.raw_ext = Some(ext.elements().map(|e| part.keep(e)).collect());
++        l.raw_ext = Some(ext.elements().map(|e| part.keep_inner(e)).collect());
+     }
+     l
+ }
+@@ -1209,9 +1234,14 @@ fn read_slide(imp: &mut Imp, part: &Part, doc: &Doc, id: SlideId, layout: Layout
+     if let Some(t) = root.child(Local("timing")) {
+         s.animations = timing::animations(imp, part, &ctx, t, &s.shapes);
+         timing::media_settings(t, &ctx, &mut s.shapes);
++        // From the part as written: `doc` has its `mc:AlternateContent` resolved.
++        if let Some(mut kept) = imp.pkg.xml(&part.name).and_then(|raw| crate::KeptTiming::read(imp.pkg, part, &raw.root, &ctx)) {
++            kept.settle(&s);
++            s.kept_timing = Some(kept);
++        }
+     }
+     if let Some(ext) = root.child(Local("extLst")).filter(|e| !has_rel_refs(e)) {
+-        s.raw_ext = Some(ext.elements().map(|e| part.keep(e)).collect());
++        s.raw_ext = Some(ext.elements().map(|e| part.keep_inner(e)).collect());
+     }
+     s
+ }
+diff --git a/crates/pptx/src/read/shapes.rs b/crates/pptx/src/read/shapes.rs
+index 3ebaddb9948d1697fbb6a0945da1fbd469ab696d..135d3d71bbf64af77385bdb3761885192e879f07 100644
+--- a/crates/pptx/src/read/shapes.rs
++++ b/crates/pptx/src/read/shapes.rs
+@@ -76,7 +76,16 @@ pub fn sp_tree(imp: &mut Imp, part: &Part, ctx: &mut IdCtx, tree: &El, depth: us
+                 log::warn!("pptx: content part in {} not imported", part.name);
+                 None
+             }),
+-            "AlternateContent" => read_model_alternate(imp, part, ctx, e),
++            "AlternateContent" if e.children(Local("Choice")).any(|ch| find_content_part(ch).is_some_and(|c| is_model_part(part, c))) => {
++                read_model_alternate(imp, part, ctx, e)
++            }
++            "AlternateContent" => match kept_alternate(imp, part, ctx, e) {
++                Some(s) => Some(s),
++                None => {
++                    out.extend(alternate_fallback(imp, part, ctx, e, depth));
++                    None
++                }
++            },
+             _ => None,
+         };
+         if let Some(s) = s {
+@@ -301,6 +310,71 @@ fn find_content_part(el: &El) -> Option<&El> {
+     rec(el, 0)
+ }
+ 
++fn is_model_part(part: &Part, content: &El) -> bool {
++    content.attr_local("r:id").filter(|id| !id.is_empty()).and_then(|id| part.rels.by_id(id)).is_some_and(super::is_model3d)
++}
++
++/// The elements a shape tree holds.
++fn is_shape_element(e: &El) -> bool {
++    matches!(e.local(), "sp" | "pic" | "grpSp" | "cxnSp" | "graphicFrame" | "contentPart")
++}
++
++/// A shape written in a newer form that isn't modelled (a 3-D model, ink, a slide zoom, a map chart) with a picture for older
++/// readers: `mc:AlternateContent` around whole shapes, none of whose choices the reader takes.
++pub(super) fn is_unmodelled_alternate(ac: &El) -> bool {
++    let mut resolved = El { name: ac.name.clone(), attrs: vec![], children: vec![craft_xml::Node::El(El { children: choices(ac), ..ac.clone() })] };
++    xmlx::resolve_mc(&mut resolved);
++    ac.elements().any(|branch| branch.elements().any(is_shape_element)) && resolved.elements().next().is_none()
++}
++
++fn choices(ac: &El) -> Vec<craft_xml::Node> {
++    ac.children.iter().filter(|node| matches!(node, craft_xml::Node::El(e) if e.is(Local("Choice")))).cloned().collect()
++}
++
++/// Such a shape, kept whole: its XML with the parts it names, shown as its picture for older readers. `None` when a part can't
++/// be carried; the picture then stands for it, as in an older reader.
++fn kept_alternate(imp: &mut Imp, part: &Part, ctx: &mut IdCtx, e: &El) -> Option<Shape> {
++    let parts = carried_parts(imp, part, e)?;
++    let shape = e.elements().flat_map(El::elements).find(|c| is_shape_element(c))?;
++    let mut s = base(imp, part, ctx, shape.elements().find(|c| c.local().starts_with("nv")));
++    s.xfrm = placed(e).map(|x| dml::xfrm(x).0);
++    let preview = e.child(Local("Fallback")).and_then(|fb| fb.find_all(Local("blip")).into_iter().find_map(|b| dml::media_ref(&mut Src(imp, part), b)));
++    let label = e.child(Local("Choice")).and_then(|ch| ch.attr_local("Requires")).unwrap_or("Object").to_string();
++    let mut xml = e.clone();
++    crate::kept_timing::declare_required(&mut xml, &part.ns, 0);
++    s.kind = ShapeKind::Opaque { xml: part.keep_inner(&xml), preview, label, parts };
++    Some(s)
++}
++
++/// The first position in a kept shape: of a frame or a content part, or in its shape properties.
++fn placed(e: &El) -> Option<&El> {
++    e.find(Local("xfrm")).filter(|x| x.child(Local("off")).is_some() && x.child(Local("ext")).is_some())
++}
++
++fn alternate_fallback(imp: &mut Imp, part: &Part, ctx: &mut IdCtx, e: &El, depth: usize) -> Vec<Shape> {
++    let Some(mut fallback) = e.child(Local("Fallback")).cloned() else { return vec![] };
++    xmlx::resolve_mc(&mut fallback);
++    sp_tree(imp, part, ctx, &fallback, depth + 1)
++}
++
++/// The parts `e` names, so that a save writes it back whole: (relationship id, relationship type, the part as media). `None`
++/// when one has relationships of its own or is an external link, which can't be carried.
++fn carried_parts(imp: &mut Imp, part: &Part, e: &El) -> Option<Vec<(String, String, crate::MediaId)>> {
++    xmlx::rel_refs(e)
++        .into_iter()
++        .map(|id| {
++            let rel = part.rels.by_id(&id).filter(|r| !r.external)?;
++            let pkg = imp.pkg;
++            if *imp.has_rels.entry(craft_opc::normalize(&rel.target)).or_insert_with(|| !pkg.rels(&rel.target).list.is_empty()) {
++                return None;
++            }
++            let (kind, target) = (rel.ty.clone(), rel.target.clone());
++            let media = if rel.kind() == "diagramData" { diagram_data(imp, &target) } else { imp.media_for(&target) };
++            Some((id, kind, media?))
++        })
++        .collect()
++}
++
+ /// `p:contentPart` whose relationship is a 3-D model. Other content parts (ink) are left out.
+ fn content_part(imp: &mut Imp, part: &Part, ctx: &mut IdCtx, e: &El) -> Option<Shape> {
+     let id = e.attr_local("r:id").filter(|s| !s.is_empty())?;
+@@ -485,22 +559,8 @@ fn frame(imp: &mut Imp, part: &Part, ctx: &mut IdCtx, e: &El, depth: usize) -> S
+     } else {
+         uri.rsplit('/').next().unwrap_or("Object").to_string()
+     };
+-    // Keep the parts it points to so a save writes it back whole. A part with relationships
+-    // of its own, or an external link, can't be carried: the save then falls back to the preview.
+-    let parts = xmlx::rel_refs(e)
+-        .into_iter()
+-        .map(|id| {
+-            let rel = part.rels.by_id(&id).filter(|r| !r.external)?;
+-            let pkg = imp.pkg;
+-            if *imp.has_rels.entry(craft_opc::normalize(&rel.target)).or_insert_with(|| !pkg.rels(&rel.target).list.is_empty()) {
+-                return None;
+-            }
+-            let (kind, target) = (rel.ty.clone(), rel.target.clone());
+-            let media = if rel.kind() == "diagramData" { diagram_data(imp, &target) } else { imp.media_for(&target) };
+-            Some((id, kind, media?))
+-        })
+-        .collect::<Option<Vec<_>>>()
+-        .unwrap_or_default();
++    // Without all its parts the save falls back to the preview.
++    let parts = carried_parts(imp, part, e).unwrap_or_default();
+     s.kind = ShapeKind::Opaque { xml: part.keep(e), preview, label, parts };
+     s
+ }
+@@ -569,6 +629,7 @@ fn diagram_data(imp: &mut Imp, target: &str) -> Option<crate::MediaId> {
+         content_type,
+         data: std::sync::Arc::new(xml.into_bytes()),
+         link: None,
++        part: imp.pkg.original_name(target).unwrap_or(target).to_string(),
+     });
+     imp.media_by_part.insert(norm_target, id);
+     Some(id)
+diff --git a/crates/pptx/src/write.rs b/crates/pptx/src/write.rs
+index 2b0d8825d33d3b91b44c3b5a2b2e932052b87019..8e4f89540490b196bee7fd3483062ad2859b295b 100644
+--- a/crates/pptx/src/write.rs
++++ b/crates/pptx/src/write.rs
+@@ -1,10 +1,10 @@
+ //! PPTX export: [`Presentation`] → package.
+ 
+ pub(crate) mod chart;
+-mod shapes;
++pub(crate) mod shapes;
+ mod timing;
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
+ 
+ use craft_drawingml::Xfrm;
+@@ -72,6 +72,14 @@ pub struct Exp<'a> {
+     pub defaults: &'a dyn Defaults,
+     pub pkg: PackageOut,
+     media_parts: HashMap<MediaId, String>,
++    /// The part names of media that keep the one they had in the file they were read from.
++    original_parts: HashMap<MediaId, String>,
++    /// `original_parts` in lower case, which new parts keep off.
++    reserved: HashSet<String>,
++    /// The names the parts of kept timings had, by where their bytes are.
++    carried_parts: HashMap<usize, String>,
++    /// Those written so far, under these names.
++    carried_written: HashMap<usize, String>,
+     /// Each media id's item in `p.media` (the first with the id, as `Presentation::media`).
+     media_at: HashMap<MediaId, usize>,
+     n_image: u32,
+@@ -85,7 +93,7 @@ pub struct Exp<'a> {
+     pub slide_parts: HashMap<SlideId, String>,
+     pub table_styles: Vec<String>,
+     /// The ids in `table_styles`, for checking membership without a scan.
+-    pub table_style_set: std::collections::HashSet<String>,
++    pub table_style_set: HashSet<String>,
+     placeholder: Option<String>,
+ }
+ 
+@@ -181,6 +189,20 @@ fn ext_for(content_type: &str, name: &str, data: &[u8]) -> String {
+     if !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()) { e } else { "bin".into() }
+ }
+ 
++/// The part name `item` had in the file it was read from, when it can have it again: PowerPoint's own files keep workbooks in
++/// `ppt/embeddings` and ink in `ppt/ink`. `None` in the folders whose names the writer hands out itself.
++fn original_part(item: &crate::MediaItem) -> Option<&str> {
++    let (folder, file) = item.part.strip_prefix("ppt/")?.split_once('/')?;
++    let plain = |s: &str| {
++        s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) && !s.starts_with(['_', '.', '-']) && !s.ends_with('.') && !s.is_empty()
++    };
++    let (_, ext) = file.rsplit_once('.')?;
++    let numbered = ["slides", "slideLayouts", "slideMasters", "notesSlides", "notesMasters", "handoutMasters", "theme", "tags", "comments", "charts", "fonts"];
++    // `kept…` are the parts of charts (see `chart::write_kept`).
++    let taken = numbered.iter().any(|f| f.eq_ignore_ascii_case(folder)) || file.to_ascii_lowercase().starts_with("kept");
++    (plain(folder) && plain(file) && !ext.eq_ignore_ascii_case("rels") && !taken).then_some(item.part.as_str())
++}
++
+ impl<'a> Exp<'a> {
+     /// The media item `id`, found through the index rather than a scan of every item.
+     pub fn media(&self, id: MediaId) -> Option<&'a crate::MediaItem> {
+@@ -195,22 +217,59 @@ impl<'a> Exp<'a> {
+         if m.data.is_empty() {
+             return None;
+         }
++        let original = self.original_parts.get(&id).cloned();
++        let name = self.write_item(m, original);
++        self.media_parts.insert(id, name.clone());
++        Some(name)
++    }
++    /// A relationship from `o` to a part beside the media list, the sound of an animation. Slides that name the same one share it.
++    pub fn carried_rel(&mut self, o: &mut Out, item: &crate::MediaItem, kind: &str) -> String {
++        // The same file may be a clip of the presentation as well.
++        let p: &'a Presentation = self.p;
++        if let Some(rel) = p.media.iter().find(|m| Arc::ptr_eq(&m.data, &item.data)).and_then(|m| self.media_rel(o, m.id, kind)) {
++            return rel;
++        }
++        let at = Arc::as_ptr(&item.data) as usize;
++        let part = match self.carried_written.get(&at) {
++            Some(part) => part.clone(),
++            None => {
++                let part = self.write_item(item, self.carried_parts.get(&at).cloned());
++                self.carried_written.insert(at, part.clone());
++                part
++            }
++        };
++        o.rels.add(kind, &craft_opc::relative(&o.name, &part), false)
++    }
++    /// Writes `m` as the part `original`, or under a new name.
++    fn write_item(&mut self, m: &crate::MediaItem, original: Option<String>) -> String {
+         let ext = ext_for(&m.content_type, &m.name, &m.data);
+         let ct = if m.content_type.is_empty() || !m.content_type.contains('/') {
+             crate::mime_for(&format!("x.{ext}")).to_string()
+         } else {
+             m.content_type.clone()
+         };
+-        let name = if ct.starts_with("image/") {
+-            self.n_image += 1;
+-            format!("ppt/media/image{}.{ext}", self.n_image)
+-        } else {
+-            self.n_media += 1;
+-            format!("ppt/media/media{}.{ext}", self.n_media)
++        let name = match original {
++            Some(name) => name,
++            None if ct.starts_with("image/") => self.new_image(&ext),
++            None => loop {
++                self.n_media += 1;
++                let name = format!("ppt/media/media{}.{ext}", self.n_media);
++                if !self.reserved.contains(&name) {
++                    break name;
++                }
++            },
+         };
+         self.pkg.binary(&name, &ct, m.data.as_ref().clone());
+-        self.media_parts.insert(id, name.clone());
+-        Some(name)
++        name
++    }
++    fn new_image(&mut self, ext: &str) -> String {
++        loop {
++            self.n_image += 1;
++            let name = format!("ppt/media/image{}.{ext}", self.n_image);
++            if !self.reserved.contains(&name) {
++                return name;
++            }
++        }
+     }
+     /// A relationship from `o` to a media item (embedded part, or external link).
+     pub fn media_rel(&mut self, o: &mut Out, id: MediaId, kind: &str) -> Option<String> {
+@@ -235,8 +294,7 @@ impl<'a> Exp<'a> {
+         let part = match &self.placeholder {
+             Some(p) => p.clone(),
+             None => {
+-                self.n_image += 1;
+-                let name = format!("ppt/media/image{}.png", self.n_image);
++                let name = self.new_image("png");
+                 self.pkg.binary(&name, "image/png", TRANSPARENT_PNG.to_vec());
+                 self.placeholder = Some(name.clone());
+                 name
+@@ -246,8 +304,13 @@ impl<'a> Exp<'a> {
+     }
+     /// The number of the next SmartArt graphic's parts.
+     pub fn next_diagram(&mut self) -> u32 {
+-        self.n_diagram += 1;
+-        self.n_diagram
++        loop {
++            self.n_diagram += 1;
++            let n = self.n_diagram;
++            if !["data", "layout", "quickStyle", "colors", "drawing"].iter().any(|kind| self.reserved.contains(&format!("ppt/diagrams/{}{n}.xml", kind.to_ascii_lowercase()))) {
++                return n;
++            }
++        }
+     }
+     /// A new `ppt/tags/tagN.xml` part holding `tags`, related from `o`.
+     pub fn tags_rel(&mut self, o: &mut Out, tags: &Tags) -> String {
+@@ -525,7 +588,7 @@ fn valid_date(s: &str) -> bool {
+ /// A copy of the presentation with every slide pointing at a layout that exists.
+ fn sanitized<'p>(p: &'p Presentation, defaults: &dyn Defaults) -> std::borrow::Cow<'p, Presentation> {
+     let mut need = p.masters.is_empty() || p.masters.iter().any(|m| m.layouts.is_empty());
+-    let layouts: std::collections::HashSet<_> = p.masters.iter().flat_map(|m| m.layouts.iter().map(|l| l.id)).collect();
++    let layouts: HashSet<_> = p.masters.iter().flat_map(|m| m.layouts.iter().map(|l| l.id)).collect();
+     need |= p.slides.iter().any(|s| !layouts.contains(&s.layout));
+     if !need {
+         return std::borrow::Cow::Borrowed(p);
+@@ -570,6 +633,10 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         defaults,
+         pkg: PackageOut::default(),
+         media_parts: HashMap::new(),
++        original_parts: HashMap::new(),
++        reserved: HashSet::new(),
++        carried_parts: HashMap::new(),
++        carried_written: HashMap::new(),
+         media_at: {
+             let mut m = HashMap::new();
+             for (i, item) in p.media.iter().enumerate() {
+@@ -589,6 +656,28 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         table_style_set: Default::default(),
+         placeholder: None,
+     };
++    // Items pasted from another deck may have had the same name there.
++    let mut reserve = |item: &crate::MediaItem| {
++        let (stem, ext) = original_part(item)?.rsplit_once('.')?;
++        let mut names = std::iter::once(item.part.clone()).chain((2..1000).map(|n| format!("{stem}-{n}.{ext}")));
++        names.find(|name| x.reserved.insert(name.to_ascii_lowercase()))
++    };
++    for item in &p.media {
++        if !x.original_parts.contains_key(&item.id)
++            && let Some(name) = reserve(item)
++        {
++            x.original_parts.insert(item.id, name);
++        }
++    }
++    for (_, _, item) in p.slides.iter().filter_map(|s| s.kept_timing.as_ref()).flat_map(|kept| &kept.parts) {
++        let at = Arc::as_ptr(&item.data) as usize;
++        if !x.carried_parts.contains_key(&at)
++            && !p.media.iter().any(|m| Arc::ptr_eq(&m.data, &item.data))
++            && let Some(name) = reserve(item)
++        {
++            x.carried_parts.insert(at, name);
++        }
++    }
+     for (i, s) in p.slides.iter().enumerate() {
+         x.slide_parts.insert(s.id, format!("ppt/slides/slide{}.xml", i + 1));
+     }
+@@ -685,6 +774,9 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+     let mut authors: Vec<(String, String, u32)> = vec![];
+     let mut author_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+     let mut n_comments = 0u32;
++    // One kind for the whole presentation: PowerPoint reads both and would show every comment twice. Legacy comments, which every
++    // reader knows, unless the file had modern ones or a thread needs what only those have.
++    let modern = !p.comment_authors.is_empty() || p.slides.iter().flat_map(|s| &s.comments).any(|c| c.resolved || !c.replies.is_empty());
+ 
+     // Slides.
+     let mut slide_rids = vec![];
+@@ -708,37 +800,38 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         if !s.comments.is_empty() {
+             n_comments += 1;
+             let cname = format!("ppt/comments/comment{n_comments}.xml");
+-            so.rels.add("comments", &craft_opc::relative(&sname, &cname), false);
+-            x.pkg.xml_part(&cname, CT_COMMENTS, comments_xml(&s.comments, &mut authors, &mut author_map));
+-            // The modern threaded part next to the flattened legacy one:
+-            // PowerPoint 2021+ and DeckCraft read replies and resolved state from it,
+-            // older readers keep the legacy part.
+-            let mname = format!("ppt/comments/modernComment{n_comments}.xml");
+-            let rid = so.rels.add(RT_COMMENTS_MODERN, &craft_opc::relative(&sname, &mname), false);
+-            x.pkg.xml_part(&mname, CT_COMMENTS_MODERN, modern_comments_xml(&s.comments, &cname, &mut authors, &mut author_map));
+-            comment_rel = Some(rid);
++            if modern {
++                let mname = format!("ppt/comments/modernComment{n_comments}.xml");
++                let rid = so.rels.add(RT_COMMENTS_MODERN, &craft_opc::relative(&sname, &mname), false);
++                let xml = modern_comments_xml(&s.comments, &cname, &mut authors, &mut author_map, &p.comment_authors);
++                x.pkg.xml_part(&mname, CT_COMMENTS_MODERN, xml);
++                comment_rel = Some(rid);
++            } else {
++                so.rels.add("comments", &craft_opc::relative(&sname, &cname), false);
++                x.pkg.xml_part(&cname, CT_COMMENTS, comments_xml(&s.comments, &mut authors, &mut author_map));
++            }
+         }
+         let xml = slide_xml(&mut x, &mut so, s, comment_rel.as_deref());
+         x.pkg.xml_part(&sname, CT_SLIDE, xml);
+         x.pkg.rels(&sname, &so.rels);
+         slide_rids.push(pres.rels.add("slide", &craft_opc::relative("ppt/presentation.xml", &sname), false));
+     }
+-    if !authors.is_empty() {
+-        let name = "ppt/commentAuthors.xml";
+-        let mut w = Writer::document();
+-        root_open(&mut w, "p:cmAuthorLst", A::new());
+-        for (i, (n, ini, last)) in authors.iter().enumerate() {
+-            w.tag("p:cmAuthor").attr("id", i).attr("name", n).attr("initials", ini).attr("lastIdx", last).attr("clrIdx", i % 8).empty();
+-        }
+-        w.close();
+-        x.pkg.xml_part(name, CT_AUTHORS, w.into_bytes());
+-        pres.rels.add("commentAuthors", "commentAuthors.xml", false);
+-        // The modern authors part the threaded comments' authorId GUIDs point at.
++    if modern {
++        // The people the threaded comments' authorId GUIDs point at: the file's own, then new ones.
+         let mut w = Writer::document();
+         w.tag("p188:authorLst").attr("xmlns:p188", NS_P188).open();
+-        for (n, ini, _) in authors.iter() {
++        for a in &p.comment_authors {
+             w.tag("p188:author")
+-                .attr("id", author_guid(n))
++                .attr("id", &a.id)
++                .attr("name", &a.name)
++                .attr("initials", &a.initials)
++                .attr("userId", &a.user_id)
++                .attr("providerId", &a.provider_id)
++                .empty();
++        }
++        for (n, ini, _) in authors.iter().filter(|(n, ..)| !p.comment_authors.iter().any(|a| a.name == *n)) {
++            w.tag("p188:author")
++                .attr("id", author_guid(n, &[]))
+                 .attr("name", n)
+                 .attr("initials", ini)
+                 .attr("userId", "")
+@@ -748,6 +841,16 @@ pub fn export(p: &Presentation, defaults: &dyn Defaults, main_ct: &str) -> Resul
+         w.close();
+         x.pkg.xml_part("ppt/authors.xml", CT_AUTHORS_MODERN, w.into_bytes());
+         pres.rels.add(RT_AUTHORS_MODERN, "authors.xml", false);
++    } else if !authors.is_empty() {
++        let name = "ppt/commentAuthors.xml";
++        let mut w = Writer::document();
++        root_open(&mut w, "p:cmAuthorLst", A::new());
++        for (i, (n, ini, last)) in authors.iter().enumerate() {
++            w.tag("p:cmAuthor").attr("id", i).attr("name", n).attr("initials", ini).attr("lastIdx", last).attr("clrIdx", i % 8).empty();
++        }
++        w.close();
++        x.pkg.xml_part(name, CT_AUTHORS, w.into_bytes());
++        pres.rels.add("commentAuthors", "commentAuthors.xml", false);
+     }
+ 
+     // Presentation-level parts.
+@@ -847,8 +950,12 @@ fn slide_xml(x: &mut Exp, o: &mut Out, s: &Slide, comment_rel: Option<&str>) ->
+     if let Some(t) = &s.transition {
+         timing::transition(&mut w, x, o, t);
+     }
+-    if !s.animations.is_empty() {
+-        timing::timing(&mut w, x, &s.animations, &s.shapes, &ids);
++    match s.kept_timing.as_ref().and_then(|kept| kept.write(s, &ids, &mut |kind, item| x.carried_rel(o, item, kind))) {
++        Some(xml) => {
++            w.raw(&xml);
++        }
++        None if !s.animations.is_empty() => timing::timing(&mut w, x, &s.animations, &s.shapes, &ids),
++        None => {}
+     }
+     slide_ext_list(&mut w, s.raw_ext.as_deref(), comment_rel);
+     w.close();
+@@ -932,11 +1039,12 @@ fn modern_comments_xml(
+     part: &str,
+     authors: &mut Vec<(String, String, u32)>,
+     author_map: &mut std::collections::HashMap<String, usize>,
++    known: &[crate::CommentAuthor],
+ ) -> Vec<u8> {
+     let mut w = Writer::document();
+     w.tag("p188:cmLst").attr("xmlns:p188", NS_P188).attr("xmlns:a", NS_A).attr("xmlns:r", NS_R).open();
+     for (ti, c) in list.iter().take(10_000).enumerate() {
+-        modern_comment(&mut w, c, part, ti, authors, author_map, 0);
++        modern_comment(&mut w, c, part, ti, authors, author_map, known, 0);
+     }
+     w.close();
+     w.into_bytes()
+@@ -949,6 +1057,7 @@ fn modern_comment(
+     ti: usize,
+     authors: &mut Vec<(String, String, u32)>,
+     author_map: &mut std::collections::HashMap<String, usize>,
++    known: &[crate::CommentAuthor],
+     depth: usize,
+ ) {
+     let ai = author_slot(c, authors, author_map);
+@@ -956,7 +1065,7 @@ fn modern_comment(
+     let dt = if valid_date(&c.date) { c.date.clone() } else { "2024-01-01T00:00:00.000".into() };
+     let mut a = A::new()
+         .a("id", craft_drawingml::table::styles::guid(&format!("deckcraft-comment:{part}:{ti}")))
+-        .a("authorId", author_guid(&author))
++        .a("authorId", author_guid(&author, known))
+         .a("created", dt);
+     if c.resolved {
+         a = a.a("status", "resolved");
+@@ -973,7 +1082,7 @@ fn modern_comment(
+             let rdt = if valid_date(&r.date) { r.date.clone() } else { "2024-01-01T00:00:00.000".into() };
+             let mut ra = A::new()
+                 .a("id", craft_drawingml::table::styles::guid(&format!("deckcraft-comment:{part}:{ti}:{ri}")))
+-                .a("authorId", author_guid(&r_author))
++                .a("authorId", author_guid(&r_author, known))
+                 .a("created", rdt);
+             if r.resolved {
+                 ra = ra.a("status", "resolved");
+@@ -1003,9 +1112,12 @@ fn tx_body(w: &mut Writer, text: &str) {
+     w.close();
+ }
+ 
+-/// The modern author id for a name: the same GUID the authors part writes. The `deckcraft-`
+-/// seeds here and on comment ids are part of the format: files written earlier carry them.
+-fn author_guid(name: &str) -> String {
++/// The modern author id for a name: the file's own (`known`), or the GUID the authors part writes for a new one. The
++/// `deckcraft-` seeds here and on comment ids are part of the format: files written earlier carry them.
++fn author_guid(name: &str, known: &[crate::CommentAuthor]) -> String {
++    if let Some(author) = known.iter().find(|author| author.name == name) {
++        return author.id.clone();
++    }
+     craft_drawingml::table::styles::guid(&format!("deckcraft-comment-author:{name}"))
+ }
+ 
+diff --git a/crates/pptx/src/write/shapes.rs b/crates/pptx/src/write/shapes.rs
+index 22248a3a92a24a58ba1ab3aa4ba2a6d82379f7b9..0a8408ef61a3786087ea8d60918bbd59d66458d4 100644
+--- a/crates/pptx/src/write/shapes.rs
++++ b/crates/pptx/src/write/shapes.rs
+@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
+ use crate::style::Fill;
+ use crate::table::Table;
+ use crate::{Geom, PhType, Shape, ShapeId, ShapeKind, ShapeStyle, walk};
+-use craft_drawingml::Xfrm;
++use craft_drawingml::{Xfrm, read as dml_read};
+ 
+ use craft_drawingml::write::{self as dml, emu, emu_pos};
+ use craft_drawingml::xmlx::{self, A, TagExt};
+@@ -879,7 +879,7 @@ fn opaque(
+     // Kept XML is written back as it was when every part it references was kept too, with those
+     // parts re-added under this slide's relationship ids.
+     if let Ok(doc) = crate::package::parse(xml.as_bytes())
+-        && matches!(doc.root.local(), "graphicFrame" | "sp" | "grpSp" | "cxnSp")
++        && matches!(doc.root.local(), "graphicFrame" | "sp" | "grpSp" | "cxnSp" | "AlternateContent")
+     {
+         let mut part_map: std::collections::HashMap<&str, (&str, crate::MediaId)> = std::collections::HashMap::new();
+         for (id, kind, m) in parts {
+@@ -895,9 +895,18 @@ fn opaque(
+         {
+             let mut root = doc.root;
+             set_rel_ids(&mut root, &ids, 0);
+-            ole_fallback(&mut root, x, o, preview);
+             let id = cx.id_for(s);
+-            set_cnvpr_id(&mut root, id);
++            if root.is(Local("AlternateContent")) {
++                // Every branch is the same shape.
++                for shape in root.elements_mut().flat_map(|branch| branch.elements_mut()) {
++                    set_cnvpr_id(shape, id);
++                    place(shape, s.xfrm.as_ref());
++                }
++            } else {
++                place(&mut root, s.xfrm.as_ref());
++                ole_fallback(&mut root, x, o, preview);
++                set_cnvpr_id(&mut root, id);
++            }
+             w.raw(&root.to_xml());
+             return;
+         }
+@@ -980,7 +989,7 @@ fn ole_fallback(root: &mut craft_xml::El, x: &mut Exp, o: &mut Out, preview: Opt
+     }
+ }
+ 
+-fn set_rel_ids(e: &mut craft_xml::El, ids: &std::collections::HashMap<String, String>, depth: usize) {
++pub(crate) fn set_rel_ids(e: &mut craft_xml::El, ids: &std::collections::HashMap<String, String>, depth: usize) {
+     if depth > xmlx::MAX_DEPTH {
+         return;
+     }
+@@ -996,6 +1005,34 @@ fn set_rel_ids(e: &mut craft_xml::El, ids: &std::collections::HashMap<String, St
+     }
+ }
+ 
++/// Moves a kept shape to where the slide has it now: a frame's or content part's own `xfrm`, or the one in its properties.
++fn place(shape: &mut craft_xml::El, to: Option<&Xfrm>) {
++    let Some(to) = to else { return };
++    let own = shape.elements().any(|e| e.is(Local("xfrm")));
++    let holder = if own { Some(shape) } else { shape.elements_mut().find(|e| matches!(e.local(), "spPr" | "grpSpPr")) };
++    let Some(xfrm) = holder.and_then(|e| e.elements_mut().find(|e| e.is(Local("xfrm")))) else { return };
++    let moved = dml_read::xfrm(xfrm).0;
++    // What wasn't moved keeps its exact numbers.
++    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
++    if near(moved.x, to.x) && near(moved.y, to.y) && near(moved.w, to.w) && near(moved.h, to.h) && near(moved.rot, to.rot) {
++        return;
++    }
++    xfrm.set_attr("rot", (to.rot * 60_000.0).round() as i64);
++    for e in xfrm.elements_mut() {
++        match e.local() {
++            "off" => {
++                e.set_attr("x", emu(to.x));
++                e.set_attr("y", emu(to.y));
++            }
++            "ext" => {
++                e.set_attr("cx", emu_pos(to.w));
++                e.set_attr("cy", emu_pos(to.h));
++            }
++            _ => {}
++        }
++    }
++}
++
+ fn set_cnvpr_id(el: &mut craft_xml::El, id: u32) {
+     fn rec(e: &mut craft_xml::El, id: u32, depth: usize) -> bool {
+         if depth > 8 {

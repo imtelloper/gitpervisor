@@ -1,0 +1,38 @@
+# 오피스 도구 WASM(scripts/office-apps/build.mjs)을 빌드해 main 캐시를 데운다. 릴리스는 만들지 않는다 — 태그 실행이 만든 캐시는 다른 태그가 못 읽지만
+# main 의 캐시는 모든 ref 가 읽는다. 빌드 입력을 바꿨으면 main 을 먼저 밀어 이것이 끝난 뒤 태그를 민다. 아니면 release.yml 이 그 자리에서 빌드한다.
+# schedule 은 캐시를 살려 두려는 것이다: GitHub 은 7일 동안 읽지 않은 캐시를 지운다(figvisor.yml 과 같다).
+name: office-apps
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "47 3 * * 1,4"
+  push:
+    branches: [main]
+    paths:
+      - scripts/office-apps/build.mjs
+      - scripts/office-apps/*/config.mjs
+      - scripts/office-apps/*/patches/**
+      - scripts/office-apps/*/patches-craft-libs/**
+      - scripts/office-apps/*/i18n/**
+      - scripts/figvisor-native/license-inventory.mjs
+      - .github/actions/office-apps/**
+      - .github/workflows/office-apps.yml
+
+permissions:
+  contents: read
+
+jobs:
+  office-apps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/office-apps

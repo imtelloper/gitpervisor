@@ -1,0 +1,896 @@
+The page's language, theme and fonts.
+
+- `page.rs` reads `globalThis.gpvOffice` (`lang`, `theme`, `uiFonts`) and `queryLocalFonts()`. Language and theme are defaults: a choice the
+  user saved wins. Korean is an ordinary choice again, now that the page brings a face with Hangul.
+- `fonts_host.rs` makes the page's list the font catalog. The interface's faces are read before the first frame; a workbook's fonts only once
+  a style uses them, by family, weight and slant. `uiFonts` end every chain, the bold one first in bold text. Korean Excel's names (맑은 고딕)
+  find the fonts the system lists in English.
+- PDF export: text the standard fonts lack was set in a non-embedded Adobe-GB1 font, which has no Hangul. With `uiFonts` such characters are
+  embedded as outlines with their text, the way Arabic already is; Latin text stays in the standard fonts.
+
+---
+diff --git a/apps/gridcraft-web/src/main.rs b/apps/gridcraft-web/src/main.rs
+index c692c5a96b81ba6b1ea2e45545d0ae144cc19f0f..08c15de5186fcdd9eee13582b774218245b4bed2 100644
+--- a/apps/gridcraft-web/src/main.rs
++++ b/apps/gridcraft-web/src/main.rs
+@@ -29,6 +29,8 @@ mod host;
+ mod host_save;
+ #[cfg(any(target_arch = "wasm32", test))]
+ mod hostmode;
++#[cfg(target_arch = "wasm32")]
++mod page;
+ #[cfg(any(target_arch = "wasm32", test))]
+ mod prefs;
+ #[cfg(any(target_arch = "wasm32", test))]
+diff --git a/apps/gridcraft-web/src/page.rs b/apps/gridcraft-web/src/page.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..03e5bdc5b48eac15647a14ba59412cbe9266b0ff
+--- /dev/null
++++ b/apps/gridcraft-web/src/page.rs
+@@ -0,0 +1,100 @@
++//! What the page prepares before the app starts: `globalThis.gpvOffice` (interface language, theme, last-resort fonts) and
++//! the system's fonts behind `queryLocalFonts()`.
++
++use std::cell::RefCell;
++
++use gridcraft_ui_egui::fonts::host::{self, HostFont};
++use gridcraft_ui_egui::i18n::Language;
++use wasm_bindgen::{JsCast as _, JsValue};
++use wasm_bindgen_futures::JsFuture;
++
++thread_local! {
++    /// The entries of the page's font list, in the order the UI crate numbers them.
++    static ENTRIES: RefCell<Vec<JsValue>> = const { RefCell::new(Vec::new()) };
++}
++
++fn get(object: &JsValue, key: &str) -> JsValue {
++    js_sys::Reflect::get(object, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
++}
++
++fn text(object: &JsValue, key: &str) -> String {
++    get(object, key).as_string().unwrap_or_default()
++}
++
++/// `gpvOffice`'s value for `key`; undefined without a page that sets it.
++fn setting(key: &str) -> JsValue {
++    let office = get(&js_sys::global(), "gpvOffice");
++    if office.is_object() { get(&office, key) } else { JsValue::UNDEFINED }
++}
++
++/// The language to start in while the user has not chosen one.
++pub fn language() -> Language {
++    setting("lang").as_string().and_then(|code| Language::parse(&code)).unwrap_or_else(Language::system)
++}
++
++/// Whether to start dark while the user has not chosen a theme; `None` follows the browser.
++pub fn dark() -> Option<bool> {
++    setting("theme").as_string().map(|theme| theme == "dark")
++}
++
++async fn call(object: &JsValue, method: &str) -> Result<JsValue, JsValue> {
++    let function: js_sys::Function = get(object, method).dyn_into().map_err(|_| JsValue::from_str("no such method"))?;
++    let promise: js_sys::Promise = function.call0(object)?.dyn_into().map_err(|_| JsValue::from_str("not a promise"))?;
++    JsFuture::from(promise).await
++}
++
++/// Gives the UI crate the page's fonts and reads the ones the interface itself is drawn in, before the first frame.
++pub async fn load_fonts() {
++    let fallback = js_sys::Array::from(&setting("uiFonts"))
++        .iter()
++        .filter_map(|font| {
++            let bytes = get(&font, "bytes").dyn_into::<js_sys::Uint8Array>().ok()?;
++            Some((text(&font, "name"), bytes.to_vec(), get(&font, "index").as_f64().unwrap_or(0.0) as u32))
++        })
++        .collect();
++    let entries = match call(&js_sys::global(), "queryLocalFonts").await {
++        Ok(list) => js_sys::Array::from(&list).to_vec(),
++        Err(e) => {
++            log::warn!("the page lists no system fonts: {e:?}");
++            Vec::new()
++        }
++    };
++    let fonts = entries
++        .iter()
++        .map(|e| HostFont { family: text(e, "family"), full_name: text(e, "fullName"), postscript_name: text(e, "postscriptName"), style: text(e, "style") })
++        .collect();
++    ENTRIES.with_borrow_mut(|list| *list = entries);
++    host::set_fonts(fonts, fallback);
++    host::want_interface_fonts();
++    read_fonts(host::take_wanted()).await;
++}
++
++/// Starts reading the files something was drawn in since the last frame.
++pub fn read_wanted_fonts(ctx: &egui::Context) {
++    let wanted = host::take_wanted();
++    if wanted.is_empty() {
++        return;
++    }
++    let ctx = ctx.clone();
++    wasm_bindgen_futures::spawn_local(async move {
++        read_fonts(wanted).await;
++        ctx.request_repaint();
++    });
++}
++
++async fn read_fonts(numbers: Vec<usize>) {
++    let mut read = Vec::new();
++    for number in numbers {
++        let Some(entry) = ENTRIES.with_borrow(|list| list.get(number).cloned()) else { continue };
++        match read_font(&entry).await {
++            Ok(bytes) => read.push((number, bytes)),
++            Err(e) => log::warn!("couldn't read the system font {}: {e:?}", text(&entry, "fullName")),
++        }
++    }
++    host::add_files(read);
++}
++
++async fn read_font(entry: &JsValue) -> Result<Vec<u8>, JsValue> {
++    let blob = call(entry, "blob").await?;
++    Ok(js_sys::Uint8Array::new(&call(&blob, "arrayBuffer").await?).to_vec())
++}
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index 3e9529807cd09179daf5594e43715e1f630a7980..9e0e689b8d96ad71deea21a54b8e8a64c324bff9 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -8,7 +8,7 @@ use wasm_bindgen::JsValue;
+ const CANVAS_ID: &str = "gridcraft_canvas";
+ const LOADING_ID: &str = "gridcraft_loading";
+ 
+-/// Starts the eframe web runner for the GridCraft canvas. It adjusts the WebGPU device limits to the adapter's, optionally selects the WebGL backend from the query string, and builds the shell with the requested sample or host bridge, browser language rules, stored preferences and the loading/error page state.
++/// Starts the eframe web runner for the canvas: reads the page's fonts, then builds the shell with the host bridge, the page's language and theme, stored preferences and the loading/error page state.
+ pub fn start() {
+     eframe::WebLogger::init(log::LevelFilter::Info).ok();
+     wasm_bindgen_futures::spawn_local(async {
+@@ -21,11 +21,8 @@ pub fn start() {
+             return;
+         };
+         let options = eframe::WebOptions::default();
+-        // Host modes (`craft-web-host`): `?host=parent`, a same-origin page framing GridCraft (such
+-        // as a Nextcloud app), opens workbooks in it and stores what it saves (`host`). Unframed
+-        // there is no parent, so that URL on its own stays the normal app with downloads.
+-        // `data-host="page"` on the canvas opts a page in instead: it runs GridCraft in its own
+-        // document and talks over DOM `CustomEvent`s on the canvas.
++        crate::page::load_fonts().await;
++        // `data-host="page"` on the canvas: the page keeps the files. Without it, saving downloads.
+         let bridge = crate::host::Bridge::detect(&canvas);
+         let app_bridge = bridge.clone();
+         let result = eframe::WebRunner::new()
+@@ -48,7 +45,10 @@ pub fn start() {
+                         bridge.connect(&mut services, inbox.clone(), cc.egui_ctx.clone());
+                     }
+                     let mut app = SheetApp::new(session, services);
+-                    app.ui.system_theme = true;
++                    // The page's theme and language, until the user chooses their own.
++                    app.ui.system_theme = crate::page::dark().is_none();
++                    app.ui.dark = crate::page::dark().unwrap_or(false);
++                    app.ui.language = crate::page::language();
+                     // `?chrome=none|notitlebar|nofiletab`: a host that embeds the sheet in its own window and owns the files
+                     // can leave the title bar and/or the File tab undrawn (`Chrome`, #1877). An unknown value keeps
+                     // everything, as the default does.
+@@ -60,19 +60,8 @@ pub fn start() {
+                             _ => {}
+                         }
+                     }
+-                    // Follow the browser's language, except a CJK one. CJK coverage comes from
+-                    // optional craft-fonts input, not a guaranteed web font set, so a CJK browser
+-                    // cannot be assumed to render localized labels without tofu. Users can still
+-                    // choose a language explicitly.
+-                    let browser = gridcraft_ui_egui::i18n::Language::system();
+-                    if !matches!(
+-                        browser,
+-                        gridcraft_ui_egui::i18n::Language::Zh | gridcraft_ui_egui::i18n::Language::Ja | gridcraft_ui_egui::i18n::Language::Ko
+-                    ) {
+-                        app.ui.language = browser;
+-                    }
+                     // Preferences from an earlier visit (#1562), as the desktop app reads `ui.json`
+-                    // and `prefs.json`; a saved language replaces the browser's.
++                    // and `prefs.json`; a saved language replaces the page's.
+                     let (stored_ui, stored_prefs) = (stored(crate::prefs::UI_KEY), stored(crate::prefs::PREFS_KEY));
+                     crate::prefs::restore(&mut app, stored_ui.as_deref(), stored_prefs.as_deref());
+                     let mut prefs = crate::prefs::PrefsSync::new(stored_ui, stored_prefs);
+@@ -143,6 +132,7 @@ impl eframe::App for WebShell {
+             });
+         }
+         self.app.logic(ctx);
++        crate::page::read_wanted_fonts(ctx);
+         // Store changed preferences straight away: a reload or closed tab runs no exit code (#1562).
+         let changed = self.prefs.changed(&self.app);
+         if !changed.is_empty() {
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 130033d37a318495daa55e2d89202077103a7497..dce79d3d08e70cfd96494756ea3143726a799023 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -6,6 +6,8 @@
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ #![forbid(unsafe_code)]
+ 
++pub use gridcraft_pdf::set_fallback_fonts as set_pdf_fallback_fonts;
++
+ pub mod catalog;
+ pub mod cf;
+ pub mod chart_data;
+diff --git a/crates/pdf/src/arabic.rs b/crates/pdf/src/arabic.rs
+index d072f64c7554a85f8c129ce193d311d0976aa966..d553b373d84707555e29542afc52bc2e7e196231 100644
+--- a/crates/pdf/src/arabic.rs
++++ b/crates/pdf/src/arabic.rs
+@@ -1,6 +1,14 @@
+ //! Arabic shaping and subset Type3 fonts. Outlines use the same variation coordinates as the
+ //! shaper; ActualText preserves the logical source independently of visual glyph order.
+-use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, sync::OnceLock};
++//!
++//! Text the standard fonts lack (Korean and the like) takes the same way once the app hands over faces for it
++//! ([`set_fallback_fonts`]); only the characters no standard font has are set in them.
++use std::{
++    borrow::Cow,
++    collections::BTreeMap,
++    fmt::Write as _,
++    sync::{Arc, OnceLock},
++};
+ 
+ use harfrust::{Direction, ShaperData, ShaperInstance, UnicodeBuffer};
+ use skrifa::{
+@@ -30,9 +38,12 @@ pub(crate) enum Shaping {
+ }
+ 
+ pub(crate) fn shaping(font: Font, text: &str) -> Shaping {
+-    if font == Font::Symbol || !needed(text) {
++    if font == Font::Symbol {
+         return Shaping::Plain;
+     }
++    if !needed(text) {
++        return if fallback_covers(text) { Shaping::Shaped } else { Shaping::Plain };
++    }
+     match face(bold(font)) {
+         Ok(None) => Shaping::NoFont,
+         Ok(Some(_)) | Err(_) => Shaping::Shaped,
+@@ -66,8 +77,13 @@ fn italic(font: Font) -> bool {
+     )
+ }
+ 
++enum Bytes {
++    Arabic(Cow<'static, [u8]>),
++    Fallback(Arc<Vec<u8>>, u32),
++}
++
+ struct Face {
+-    bytes: Cow<'static, [u8]>,
++    bytes: Bytes,
+     data: ShaperData,
+     instance: ShaperInstance,
+     synthetic_bold: bool,
+@@ -81,14 +97,47 @@ impl Face {
+         }
+         let data = ShaperData::new(&font);
+         let instance = ShaperInstance::from_variations(&font, [("wght", if bold { 700.0 } else { 400.0 })]);
+-        Ok(Self { bytes, data, instance, synthetic_bold: false })
++        Ok(Self { bytes: Bytes::Arabic(bytes), data, instance, synthetic_bold: false })
++    }
++
++    fn fallback(bytes: Arc<Vec<u8>>, index: u32, synthetic_bold: bool) -> Option<Self> {
++        let font = FontRef::from_index(&bytes, index).ok()?;
++        let data = ShaperData::new(&font);
++        let instance = ShaperInstance::from_variations(&font, [("wght", if synthetic_bold { 700.0 } else { 400.0 })]);
++        Some(Self { bytes: Bytes::Fallback(bytes, index), data, instance, synthetic_bold })
+     }
+ 
+     fn font(&self) -> Result<FontRef<'_>, Error> {
+-        FontRef::from_index(&self.bytes, 0).map_err(|e| Error(format!("Invalid Arabic PDF font: {e}")))
++        match &self.bytes {
++            Bytes::Arabic(bytes) => FontRef::from_index(bytes, 0),
++            Bytes::Fallback(bytes, index) => FontRef::from_index(bytes, *index),
++        }
++        .map_err(|e| Error(format!("Invalid PDF font: {e}")))
+     }
+ }
+ 
++/// The regular and the bold fallback face.
++static FALLBACK: OnceLock<(Face, Face)> = OnceLock::new();
++
++/// Faces for the text the standard fonts lack, as file bytes and face index. Without a bold one the regular is emboldened.
++/// Kept from the first call on; a file that can't be read is ignored, and such text stays in the non-embedded CID font.
++pub fn set_fallback_fonts(regular: (Arc<Vec<u8>>, u32), bold: Option<(Arc<Vec<u8>>, u32)>) {
++    let bold_face = bold.and_then(|(bytes, index)| Face::fallback(bytes, index, false)).or_else(|| Face::fallback(regular.0.clone(), regular.1, true));
++    if let (Some(regular), Some(bold)) = (Face::fallback(regular.0, regular.1, false), bold_face) {
++        let _ = FALLBACK.set((regular, bold));
++    }
++}
++
++/// Whether the fallback faces have a character of `text` that no standard font has.
++fn fallback_covers(text: &str) -> bool {
++    if !text.chars().any(|ch| run_kind(ch) == Run::Cid) {
++        return false;
++    }
++    let Some(font) = FALLBACK.get().and_then(|(regular, _)| regular.font().ok()) else { return false };
++    let map = font.charmap();
++    text.chars().any(|ch| run_kind(ch) == Run::Cid && map.map(ch).is_some())
++}
++
+ #[cfg(test)]
+ pub(crate) fn bold_face_is_synthetic() -> bool {
+     face(true).is_ok_and(|face| face.is_some_and(|face| face.synthetic_bold))
+@@ -103,7 +152,11 @@ fn face(is_bold: bool) -> Result<Option<&'static Face>, Error> {
+     cache.get_or_init(|| find_face(ARABIC_FONTS, &system_font_dirs(), is_bold)).as_ref().map(Option::as_ref).map_err(Error::clone)
+ }
+ 
+-fn loaded_face(font: Font) -> Result<&'static Face, Error> {
++fn loaded_face(font: Font, fallback: bool) -> Result<&'static Face, Error> {
++    if fallback {
++        let faces = FALLBACK.get().ok_or_else(|| Error("No PDF fallback font".into()))?;
++        return Ok(if bold(font) { &faces.1 } else { &faces.0 });
++    }
+     face(bold(font))?.ok_or_else(|| Error("Arabic PDF export needs Noto Sans Arabic".into()))
+ }
+ 
+@@ -229,7 +282,8 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
+         return Err(Error("Arabic PDF text exceeds the 128 KiB per-line limit".into()));
+     }
+     let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
+-    let face = loaded_face(font)?;
++    let fallback = !needed(text);
++    let face = loaded_face(font, fallback)?;
+     let raw = face.font()?;
+     let shaper = face.data.shaper(&raw).instance(Some(&face.instance)).build();
+     let units = shaper.units_per_em();
+@@ -250,7 +304,7 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
+             let mut start = 0;
+             let mut embedded = None;
+             for (i, ch) in run_text.char_indices() {
+-                let supported = embeddable(raw.charmap().map(ch).is_some(), ch);
++                let supported = embeddable(raw.charmap().map(ch).is_some(), ch) && (!fallback || run_kind(ch) == Run::Cid);
+                 if embedded.is_some_and(|v| v != supported) {
+                     spans.push((start..i, embedded.unwrap_or(false)));
+                     start = i;
+@@ -322,7 +376,7 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
+ 
+ pub(crate) fn vertical_extents(font: Font, text: &str, direction: TextDirection) -> Result<(f32, f32), Error> {
+     let layout = layout(font, text, direction)?;
+-    let face = loaded_face(font)?;
++    let face = loaded_face(font, !needed(text))?;
+     let raw = face.font()?;
+     let metrics = raw.glyph_metrics(Size::new(1000.0), skrifa::instance::LocationRef::new(face.instance.coords()));
+     let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
+@@ -425,7 +479,7 @@ fn is_control(ch: char) -> bool {
+ 
+ #[derive(Default)]
+ pub(crate) struct Subset {
+-    keys: BTreeMap<(u32, bool, bool, String), usize>,
++    keys: BTreeMap<(u32, bool, bool, bool, String), usize>,
+     glyphs: Vec<Glyph>,
+     bytes: usize,
+     /// Some text on the page set a run in the CJK CID font, so the page must declare it.
+@@ -452,15 +506,15 @@ fn glyph_procedure(glyph: &Glyph) -> String {
+ }
+ 
+ impl Subset {
+-    fn insert(&mut self, font: Font, id: u32, source: String) -> Result<usize, Error> {
+-        let key = (id, bold(font), italic(font), source.clone());
++    fn insert(&mut self, font: Font, fallback: bool, id: u32, source: String) -> Result<usize, Error> {
++        let key = (id, fallback, bold(font), italic(font), source.clone());
+         if let Some(index) = self.keys.get(&key) {
+             return Ok(*index);
+         }
+         if self.glyphs.len() >= MAX_SUBSET_GLYPHS {
+             return Err(Error("PDF page has too many distinct Arabic glyphs".into()));
+         }
+-        let face = loaded_face(font)?;
++        let face = loaded_face(font, fallback)?;
+         let raw = face.font()?;
+         let location = skrifa::instance::LocationRef::new(face.instance.coords());
+         let glyph = raw.outline_glyphs().get(id.into()).ok_or_else(|| Error("Missing Arabic PDF glyph outline".into()))?;
+@@ -483,11 +537,12 @@ impl Subset {
+ 
+     pub(crate) fn text(&mut self, font: Font, text: &str, size: f32, direction: TextDirection) -> Result<String, Error> {
+         let layout = layout(font, text, direction)?;
++        let fallback = !needed(text);
+         let mut out = format!("/Span << /ActualText {} >> BDC\nBT\n", unicode_string(text, true));
+         for item in layout.items {
+             match item {
+                 Item::Glyph { id, x, y, source } => {
+-                    let index = self.insert(font, id, source)?;
++                    let index = self.insert(font, fallback, id, source)?;
+                     let _ = writeln!(
+                         out,
+                         "/A{} {} Tf 1 0 0 1 {} {} Tm <{:02X}> Tj",
+diff --git a/crates/pdf/src/lib.rs b/crates/pdf/src/lib.rs
+index 426d98b627c598cf5d62ba2a72f895c50447b3ab..928b5014471e491b2db111c9d36bbff2c604de2e 100644
+--- a/crates/pdf/src/lib.rs
++++ b/crates/pdf/src/lib.rs
+@@ -22,6 +22,7 @@ mod arabic;
+ mod metrics;
+ mod symbol;
+ 
++pub use arabic::set_fallback_fonts;
+ pub use symbol::{symbol_code, symbol_width};
+ 
+ /// Paragraph base direction. Context follows spreadsheet reading order: the first
+diff --git a/crates/ui-egui/src/app/fonts.rs b/crates/ui-egui/src/app/fonts.rs
+index 2b5df064633f6a6305db75698feb88785854cf68..6cd4ac6039a2c7210efaf41b6a63dca0544efb8a 100644
+--- a/crates/ui-egui/src/app/fonts.rs
++++ b/crates/ui-egui/src/app/fonts.rs
+@@ -32,6 +32,19 @@ impl SheetApp {
+         names
+     }
+ 
++    /// The styles' fonts with the weight and slant each is used in, and whether anything is an equation: in the browser only
++    /// those files are read.
++    #[cfg(target_arch = "wasm32")]
++    pub fn used_font_styles(&self) -> (std::collections::BTreeSet<(String, bool, bool)>, bool) {
++        let mut styles: std::collections::BTreeSet<_> = self.used_fonts().into_iter().map(|name| (name, false, false)).collect();
++        let mut equations = self.dialog.as_ref().is_some_and(|d| d.name() == "equation");
++        for d in self.session.documents() {
++            styles.extend(d.wb.styles.iter().map(|(_, s)| (s.font.name.clone(), s.font.bold, s.font.italic)));
++            equations |= d.wb.sheets.iter().any(|sh| sh.shapes.iter().any(|s| s.kind == gridcraft_engine::model::ShapeKind::Equation));
++        }
++        (styles, equations)
++    }
++
+     /// The open workbooks' (uid, revision), folded: [`Self::used_fonts`] changes only with it.
+     fn fonts_key(&self) -> (u64, u64) {
+         self.session
+@@ -98,13 +111,28 @@ impl SheetApp {
+     /// re-applies the font set, which egui activates at the next pass, so skip this frame's paint
+     /// (same one-frame cost as startup). Only when an open workbook changed.
+     fn rebind_workbook_fonts(&mut self, ctx: &egui::Context) {
+-        let seen = self.fonts_key();
+-        if seen == self.fonts_seen {
++        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
++        let mut seen = self.fonts_key();
++        // In the browser font files arrive on their own schedule, and which ones are read depends on the styles in use.
++        #[cfg(target_arch = "wasm32")]
++        let arrived = fonts::host::take_arrived();
++        #[cfg(not(target_arch = "wasm32"))]
++        let arrived = false;
++        #[cfg(target_arch = "wasm32")]
++        if self.dialog.as_ref().is_some_and(|d| d.name() == "equation") {
++            seen.0 = !seen.0;
++        }
++        if seen == self.fonts_seen && !arrived {
+             return;
+         }
+         let used = self.used_fonts();
+         self.fonts_seen = seen;
+-        if used == self.fonts_bound {
++        #[cfg(target_arch = "wasm32")]
++        let arrived = {
++            let (styles, equations) = self.used_font_styles();
++            fonts::host::set_used(styles, equations) || arrived
++        };
++        if used == self.fonts_bound && !arrived {
+             return;
+         }
+         theme::load_fonts(ctx, theme::font_definitions_with(self.ui.language, &used));
+diff --git a/crates/ui-egui/src/fonts.rs b/crates/ui-egui/src/fonts.rs
+index 9c083bccfc5f56b056a6ae47803165380b80857e..ff76833300c3e27b50b48b54fe9cefc8291ab89a 100644
+--- a/crates/ui-egui/src/fonts.rs
++++ b/crates/ui-egui/src/fonts.rs
+@@ -7,8 +7,11 @@
+ //! and bind the files a workbook actually uses into the families
+ //! [`theme::font_definitions`](crate::theme::font_definitions) assembles.
+ //!
+-//! Native only: on wasm there are no system fonts, every function here reports "nothing", and the
+-//! font list is the standard [`crate::ribbon::FONTS`] set.
++//! In the browser the page lists the system's fonts and their files arrive when they are needed (see `host`).
++
++#[cfg(target_arch = "wasm32")]
++#[path = "fonts_host.rs"]
++pub mod host;
+ 
+ use std::collections::HashSet;
+ use std::path::PathBuf;
+@@ -32,9 +35,16 @@ pub(crate) fn read_font(path: &std::path::Path) -> Option<Vec<u8>> {
+     (bytes.len() as u64 <= MAX_FONT_FILE).then_some(bytes)
+ }
+ 
+-#[cfg(target_arch = "wasm32")]
+-pub(crate) fn read_font(_path: &std::path::Path) -> Option<Vec<u8>> {
+-    None
++/// The file of an installed face, ready for egui; `None` when it can't be read (in the browser also while it is on its way).
++fn face_data(face: &Face) -> Option<egui::FontData> {
++    #[cfg(target_arch = "wasm32")]
++    return host::font_data(face);
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        let mut fd = egui::FontData::from_owned(read_font(&face.path)?);
++        fd.index = face.index;
++        Some(fd)
++    }
+ }
+ 
+ /// A face keeps at most this many family names, so a hostile `name` table can't grow the catalog.
+@@ -94,7 +104,6 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
+ }
+ 
+ /// Weight implied by a style name (`"Bold"` → 700, `"Light"` → 300).
+-#[cfg(not(target_arch = "wasm32"))]
+ fn style_weight(style: &str) -> f32 {
+     let s: String = style.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+     const TABLE: &[(&str, f32)] = &[
+@@ -123,7 +132,6 @@ impl Face {
+ }
+ 
+ /// Whether a style name reads as italic or oblique.
+-#[cfg(not(target_arch = "wasm32"))]
+ fn style_italic(style: &str) -> bool {
+     let s: String = style.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+     s.contains("italic") || s.contains("oblique")
+@@ -342,8 +350,17 @@ pub fn bind_faces(fonts: &mut egui::FontDefinitions, family: &str, faces: &[Face
+         return Vec::new();
+     }
+     let base: Vec<String> = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
++    // In the browser the last-resort faces are the only ones with Hangul, and they come with a bold.
++    #[cfg(target_arch = "wasm32")]
++    let bold_base: Vec<String> = fonts.families.get(&egui::FontFamily::Name(crate::theme::UI_BOLD.into())).cloned().unwrap_or_default();
+     let mut bound: Vec<String> = Vec::new();
+     for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
++        #[cfg(target_arch = "wasm32")]
++        if !host::is_used(family, bold, italic) {
++            continue;
++        }
++        #[cfg(target_arch = "wasm32")]
++        let base = if bold { &bold_base } else { &base };
+         let Some(primary) = pick_face(faces, bold, italic) else { continue };
+         let role = role_key(family, bold, italic);
+         let mut chain: Vec<String> = Vec::new();
+@@ -356,9 +373,7 @@ pub fn bind_faces(fonts: &mut egui::FontDefinitions, family: &str, faces: &[Face
+                 continue;
+             }
+             if !fonts.font_data.contains_key(&key) {
+-                let Some(bytes) = read_font(&face.path) else { continue };
+-                let mut fd = egui::FontData::from_owned(bytes);
+-                fd.index = face.index;
++                let Some(fd) = face_data(face) else { continue };
+                 fonts.font_data.insert(key.clone(), std::sync::Arc::new(fd));
+             }
+             chain.push(key);
+diff --git a/crates/ui-egui/src/fonts_host.rs b/crates/ui-egui/src/fonts_host.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..68029782aba45fb9ad35aafacbdb8be5e6023191
+--- /dev/null
++++ b/crates/ui-egui/src/fonts_host.rs
+@@ -0,0 +1,259 @@
++//! The browser build's fonts. Nothing is bundled: the page hands over the interface's last-resort faces (they carry the
++//! Korean the interface is written in) and a list of the system's fonts, and each file on that list is read only once
++//! something is drawn in it. Reading them all would take hundreds of megabytes.
++//!
++//! The list becomes [`super::catalog`]'s catalog, whose `path` is the entry's number; [`font_data`] answers for the files
++//! that have arrived and notes the ones that haven't ([`take_wanted`]), which the shell reads and gives to [`add_files`].
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++
++use egui::FontData;
++
++use super::{CATALOG, Face, style_italic, style_weight};
++use crate::theme::{CELL, CELL_BOLD, CELL_BOLD_ITALIC, CELL_ITALIC, MATH, MATH_BOLD, MATH_ITALIC, MONO, SERIF, UI, UI_BOLD};
++
++/// One entry of the page's font list (`queryLocalFonts`).
++#[derive(Clone, Debug, Default)]
++pub struct HostFont {
++    pub family: String,
++    pub full_name: String,
++    pub postscript_name: String,
++    pub style: String,
++}
++
++/// A font file and the face in it.
++type File = (Arc<Vec<u8>>, u32);
++
++#[derive(Default)]
++struct Files {
++    fonts: Vec<HostFont>,
++    /// The interface's last-resort faces by full name, in the page's order.
++    fallback: Vec<(String, File)>,
++    /// By number in `fonts`; `None` for one that couldn't be read, which is not asked for again.
++    read: BTreeMap<usize, Option<File>>,
++    wanted: BTreeSet<usize>,
++    /// The styles in use as (family, bold, italic), and the built-in roles that stand in for fonts that aren't installed.
++    styles: BTreeSet<(String, bool, bool)>,
++    roles: BTreeSet<&'static str>,
++}
++
++static FILES: Mutex<Option<Files>> = Mutex::new(None);
++static ARRIVED: AtomicBool = AtomicBool::new(false);
++
++fn files() -> MutexGuard<'static, Option<Files>> {
++    FILES.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// Names a workbook may give a font under another language than the system lists it in: Korean Excel saves `맑은 고딕`.
++const OTHER_NAMES: &[(&str, &str)] = &[
++    ("Malgun Gothic", "맑은 고딕"),
++    ("Gulim", "굴림"),
++    ("GulimChe", "굴림체"),
++    ("New Gulim", "새굴림"),
++    ("Dotum", "돋움"),
++    ("DotumChe", "돋움체"),
++    ("Batang", "바탕"),
++    ("BatangChe", "바탕체"),
++    ("Gungsuh", "궁서"),
++    ("GungsuhChe", "궁서체"),
++    ("NanumGothic", "나눔고딕"),
++    ("NanumMyeongjo", "나눔명조"),
++    ("NanumBarunGothic", "나눔바른고딕"),
++    ("NanumSquare", "나눔스퀘어"),
++    ("HCR Dotum", "함초롬돋움"),
++    ("HCR Batang", "함초롬바탕"),
++    ("KoPubWorldDotum", "KoPubWorld돋움체"),
++];
++
++fn names_of(family: &str) -> Vec<String> {
++    let other = OTHER_NAMES.iter().find_map(|&(a, b)| if a == family { Some(b) } else { (b == family).then_some(a) });
++    std::iter::once(family).chain(other).map(str::to_string).collect()
++}
++
++/// Takes the page's font list and the interface's last-resort faces (full name, bytes, face index in the file), once,
++/// before the first frame.
++pub fn set_fonts(fonts: Vec<HostFont>, fallback: Vec<(String, Vec<u8>, u32)>) {
++    let faces = fonts.iter().enumerate().map(|(i, f)| Face {
++        family: f.family.clone(),
++        names: names_of(&f.family),
++        path: PathBuf::from(i.to_string()),
++        index: 0,
++        weight: style_weight(&f.style),
++        italic: style_italic(&f.style),
++    });
++    let _ = CATALOG.set(faces.collect());
++    let fallback: Vec<(String, File)> = fallback
++        .into_iter()
++        .filter(|(name, bytes, index)| {
++            let usable = crate::theme::font_parses(bytes, *index);
++            if !usable {
++                log::warn!("the page's font {name} (face {index}) can't be read");
++            }
++            usable
++        })
++        .map(|(name, bytes, index)| (name, (Arc::new(bytes), index)))
++        .collect();
++    // The same file is on the list too: a workbook set in it needs no second copy.
++    let read = fonts
++        .iter()
++        .enumerate()
++        .filter_map(|(i, f)| fallback.iter().find(|(name, _)| *name == f.full_name).map(|(_, file)| (i, Some(file.clone()))))
++        .collect();
++    *files() = Some(Files { fonts, fallback, read, ..Default::default() });
++    if let Some(regular) = fallback_file(false) {
++        gridcraft_engine::set_pdf_fallback_fonts(regular, fallback_file(true));
++    }
++}
++
++/// The last-resort faces as (key, data), for a bold role the bold ones first.
++pub fn fallback_faces(bold: bool) -> Vec<(String, FontData)> {
++    let files = files();
++    let Some(f) = files.as_ref() else { return Vec::new() };
++    let mut faces: Vec<&(String, File)> = f.fallback.iter().collect();
++    faces.sort_by_key(|(name, _)| name.to_lowercase().contains("bold") != bold);
++    faces
++        .into_iter()
++        .map(|(name, file)| {
++            let mut data = FontData::from_blob(file.0.clone(), file.1);
++            // Hangul beside Latin text sits on its baseline.
++            data.tweak.set_baseline_fallback(true);
++            (format!("host-{name}"), data)
++        })
++        .collect()
++}
++
++/// The last-resort face as bytes and face index, for the PDF export.
++fn fallback_file(bold: bool) -> Option<(Arc<Vec<u8>>, u32)> {
++    let files = files();
++    let faces = &files.as_ref()?.fallback;
++    let is_bold = |name: &str| name.to_lowercase().contains("bold");
++    faces.iter().find(|(name, _)| is_bold(name) == bold).or(faces.first().filter(|_| !bold)).map(|(_, file)| file.clone())
++}
++
++/// A face's data, if its file has been read. Otherwise the file is noted for [`take_wanted`].
++pub(super) fn font_data(face: &Face) -> Option<FontData> {
++    let number = face.path.to_str()?.parse::<usize>().ok()?;
++    let mut files = files();
++    let f = files.as_mut()?;
++    match f.read.get(&number) {
++        Some(file) => file.as_ref().map(|(bytes, index)| FontData::from_blob(bytes.clone(), *index)),
++        None => {
++            f.wanted.insert(number);
++            None
++        }
++    }
++}
++
++/// The families tried for a built-in role, first installed first: the desktop build's choices (`theme::candidates`) by name.
++fn role_families(role: &str) -> &'static [&'static str] {
++    match role {
++        UI | UI_BOLD => &["Segoe UI", "Helvetica Neue", "Cantarell", "Noto Sans", "Ubuntu", "DejaVu Sans", "Liberation Sans", "Arial"],
++        CELL | CELL_BOLD | CELL_ITALIC | CELL_BOLD_ITALIC => {
++            &["Calibri", "Carlito", "Arial", "Helvetica Neue", "Liberation Sans", "Noto Sans", "DejaVu Sans"]
++        }
++        SERIF => &["Times New Roman", "Liberation Serif", "Noto Serif", "DejaVu Serif"],
++        MONO => &["Consolas", "Menlo", "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Courier New"],
++        MATH => &["Cambria Math", "STIX Two Math", "Latin Modern Math", "DejaVu Serif", "Times New Roman"],
++        MATH_ITALIC | MATH_BOLD => &["Cambria", "STIX Two Text", "Liberation Serif", "DejaVu Serif", "Times New Roman"],
++        _ => &[],
++    }
++}
++
++fn role_style(role: &str) -> (bool, bool) {
++    (matches!(role, UI_BOLD | CELL_BOLD | CELL_BOLD_ITALIC | MATH_BOLD), matches!(role, CELL_ITALIC | CELL_BOLD_ITALIC | MATH_ITALIC))
++}
++
++/// The face of a built-in role, once its file has been read. Roles nothing is drawn in are not read.
++pub fn role_data(role: &str) -> Option<FontData> {
++    if !files().as_ref()?.roles.contains(role) {
++        return None;
++    }
++    let (bold, italic) = role_style(role);
++    let named = role_families(role).iter().map(|family| super::faces_of(family)).find(|faces| !faces.is_empty());
++    font_data(super::pick_face(&named.or_else(any_family)?, bold, italic)?)
++}
++
++/// On a system with none of the usual families: some family, a sans-serif one if its name says so. A role without any face
++/// is drawn by the browser glyph by glyph, spaces as boxes.
++fn any_family() -> Option<Vec<Face>> {
++    let catalog = super::catalog_now()?;
++    let family = catalog.iter().find(|f| f.family.contains("Sans")).or(catalog.first())?;
++    Some(super::faces_of(&family.family))
++}
++
++/// Whether some text is set in this style of this family.
++pub(super) fn is_used(family: &str, bold: bool, italic: bool) -> bool {
++    files().as_ref().is_some_and(|f| f.styles.contains(&(family.to_string(), bold, italic)))
++}
++
++/// Records what the open workbooks are set in, as (family, bold, italic). Returns whether it changed.
++pub fn set_used(styles: BTreeSet<(String, bool, bool)>, equations: bool) -> bool {
++    let mut roles = BTreeSet::from([UI, UI_BOLD, CELL, MONO]);
++    if equations {
++        roles.extend([MATH, MATH_ITALIC, MATH_BOLD, SERIF]);
++    }
++    for (family, bold, italic) in styles.iter().filter(|(family, ..)| super::faces_of(family).is_empty()) {
++        roles.insert(crate::theme::built_in_role(family, *bold, *italic));
++    }
++    let mut files = files();
++    let Some(f) = files.as_mut() else { return false };
++    let changed = f.styles != styles || f.roles != roles;
++    (f.styles, f.roles) = (styles, roles);
++    changed
++}
++
++/// Asks for the files of the roles the interface is drawn in.
++pub fn want_interface_fonts() {
++    set_used(BTreeSet::new(), false);
++    for role in [UI, UI_BOLD, CELL, MONO] {
++        role_data(role);
++    }
++}
++
++/// The numbers of the files that were asked for and are not read yet. Each is given out once.
++pub fn take_wanted() -> Vec<usize> {
++    let mut files = files();
++    let Some(f) = files.as_mut() else { return Vec::new() };
++    let wanted = std::mem::take(&mut f.wanted);
++    // Marked as read (and missing) until the bytes come, so the next frame doesn't ask again.
++    f.read.extend(wanted.iter().map(|&i| (i, None)));
++    wanted.into_iter().collect()
++}
++
++/// Files the shell has read. One with several faces (.ttc) is searched for the face the list named.
++pub fn add_files(read: Vec<(usize, Vec<u8>)>) {
++    let mut files = files();
++    let Some(f) = files.as_mut() else { return };
++    for (number, bytes) in read {
++        let Some(font) = f.fonts.get(number) else { continue };
++        let index = face_index(&bytes, font);
++        if crate::theme::font_parses(&bytes, index) {
++            f.read.insert(number, Some((Arc::new(bytes), index)));
++        } else {
++            log::warn!("the system font {} can't be read", font.full_name);
++        }
++    }
++    ARRIVED.store(true, Ordering::Relaxed);
++}
++
++/// Whether files were added since the last call.
++pub fn take_arrived() -> bool {
++    ARRIVED.swap(false, Ordering::Relaxed)
++}
++
++fn face_index(bytes: &[u8], font: &HostFont) -> u32 {
++    use skrifa::MetadataProvider as _;
++    use skrifa::string::StringId;
++    let Ok(skrifa::raw::FileRef::Collection(faces)) = skrifa::raw::FileRef::new(bytes) else { return 0 };
++    let named = |face: &skrifa::FontRef<'_>, id: StringId, name: &str| face.localized_strings(id).any(|s| s.chars().eq(name.chars()));
++    (0..faces.len())
++        .find(|&i| {
++            faces.get(i).is_ok_and(|face| {
++                named(&face, StringId::POSTSCRIPT_NAME, &font.postscript_name) || named(&face, StringId::FULL_NAME, &font.full_name)
++            })
++        })
++        .unwrap_or(0)
++}
+diff --git a/crates/ui-egui/src/theme.rs b/crates/ui-egui/src/theme.rs
+index 6247e9f8c9c2cd16b45b0ba7ea5e3df9bc59b680..14486fca2e85c3c0d84602839aaad539c0dc7ed9 100644
+--- a/crates/ui-egui/src/theme.rs
++++ b/crates/ui-egui/src/theme.rs
+@@ -33,6 +33,8 @@ use font_fallback::{
+ use font_fallback::{covers_arabic, fontconfig_arabic, parse_fc_match};
+ use font_setup::pick;
+ pub(crate) use font_setup::load_fonts;
++#[cfg(target_arch = "wasm32")]
++pub(crate) use font_setup::{built_in_role, font_parses};
+ pub use font_setup::{
+     CELL, CELL_BOLD, CELL_BOLD_ITALIC, CELL_ITALIC, CraftFont, HanOrder, MATH, MATH_BOLD, MATH_ITALIC, MONO, SERIF, UI, UI_BOLD, available_text,
+     cell_family, cell_text_width, chinese_font_loaded, craft_font_scripts, craft_fonts_cover, craft_fonts_loaded, craft_fonts_required,
+diff --git a/crates/ui-egui/src/theme/font_setup.rs b/crates/ui-egui/src/theme/font_setup.rs
+index 7898efffed957ebe8927b490911b6532df00c3f9..f92c2473810967569d57933376330e812b6d8f71 100644
+--- a/crates/ui-egui/src/theme/font_setup.rs
++++ b/crates/ui-egui/src/theme/font_setup.rs
+@@ -81,9 +81,14 @@ pub fn cell_family(name: &str, bold: bool, italic: bool) -> FontFamily {
+     if crate::fonts::is_bound(&role) {
+         return FontFamily::Name(role.into());
+     }
++    FontFamily::Name(built_in_role(name, bold, italic).into())
++}
++
++/// The built-in role that stands in for a cell font that isn't installed.
++pub(crate) fn built_in_role(name: &str, bold: bool, italic: bool) -> &'static str {
+     let lower = name.to_ascii_lowercase();
+     if lower.contains("courier") || lower.contains("mono") || lower.contains("consolas") {
+-        return FontFamily::Name(MONO.into());
++        return MONO;
+     }
+     if lower.contains("times")
+         || lower.contains("georgia")
+@@ -91,17 +96,14 @@ pub fn cell_family(name: &str, bold: bool, italic: bool) -> FontFamily {
+         || lower.contains("serif") && !lower.contains("sans")
+         || lower.contains("garamond")
+     {
+-        return FontFamily::Name(SERIF.into());
++        return SERIF;
++    }
++    match (bold, italic) {
++        (true, true) => CELL_BOLD_ITALIC,
++        (true, false) => CELL_BOLD,
++        (false, true) => CELL_ITALIC,
++        (false, false) => CELL,
+     }
+-    FontFamily::Name(
+-        match (bold, italic) {
+-            (true, true) => CELL_BOLD_ITALIC,
+-            (true, false) => CELL_BOLD,
+-            (false, true) => CELL_ITALIC,
+-            (false, false) => CELL,
+-        }
+-        .into(),
+-    )
+ }
+ 
+ /// Width in points, at 100% zoom, of one line of cell text drawn as the grid draws it: in the
+@@ -575,6 +577,9 @@ fn build_role_chain(
+     let refs: Vec<(&str, u32)> = paths.iter().map(|(p, i)| (p.as_str(), *i)).collect();
+     let mut chain: Vec<String> = Vec::new();
+     let loaded = if system { try_load(&refs) } else { None };
++    // In the browser the page has the faces, by name instead of by path.
++    #[cfg(target_arch = "wasm32")]
++    let (loaded, fallback) = (loaded.or_else(|| crate::fonts::host::role_data(role)), &[host_fallback(fonts, role).as_slice(), fallback].concat());
+     if let Some(mut fd) = loaded {
+         // Helvetica Neue Bold's own TrueType hints close Cyrillic е into ө at 13 pt on a Retina
+         // screen (#1184). Core Text never runs them, so this draws it the way macOS does.
+@@ -612,6 +617,18 @@ fn build_role_chain(
+     chain
+ }
+ 
++/// Adds the page's last-resort faces and returns their keys in the order the role wants them.
++#[cfg(target_arch = "wasm32")]
++fn host_fallback(fonts: &mut FontDefinitions, role: &str) -> Vec<String> {
++    let bold = matches!(role, UI_BOLD | CELL_BOLD | CELL_BOLD_ITALIC | MATH_BOLD);
++    let mut keys = Vec::new();
++    for (key, data) in crate::fonts::host::fallback_faces(bold) {
++        fonts.font_data.entry(key.clone()).or_insert_with(|| Arc::new(data));
++        keys.push(key);
++    }
++    keys
++}
++
+ /// Inserts the loaded cell face before the script fallbacks of the interface families, so the
+ /// formula bar and dialogs can draw whatever a cell can (#349).
+ fn bind_cell_fallback(fonts: &mut FontDefinitions, fallback: &[String]) {

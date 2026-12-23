@@ -1,0 +1,955 @@
+Shapes and pictures keep what the model has no place for.
+
+- `craft_wordmodel::as_read`: named parts of an object as XML, each with a fingerprint of what the writer makes of the model as read. A
+  save writes the file's own XML back for as long as the model still makes the same of it; an edited part is written from the model.
+- Shapes: `a:prstGeom`/`a:custGeom` (168 of 188 presets were saved as another shape), fill, outline, effects with 3-D, `wps:style` (white
+  text in theme shapes turned black), `wps:bodyPr`, shape locks.
+- Pictures: recolouring and other `a:blip` effects, outline, shadow, the shape a picture is cropped to, the SVG original with its part.
+- Theme: `a:fmtScheme` and `a:objectDefaults` as read, since saved shapes refer to its styles again.
+
+---
+diff --git a/crates/docx/src/package.rs b/crates/docx/src/package.rs
+index e45c9b2adc051302109a4f46e7e42e6ac1b09c2e..08a653dc912aeed66e227979820da5b3836193a7 100644
+--- a/crates/docx/src/package.rs
++++ b/crates/docx/src/package.rs
+@@ -123,6 +123,10 @@ pub const MAIL_MERGE_RELS: &str = "wordcraft:settings.mailMerge.rels";
+ /// `w:eastAsiaTheme` and `w:cstheme` slots a save keeps still name a font in Word. Not a package
+ /// part: WordCraft's own bookkeeping.
+ pub const THEME_FONTS: &str = "wordcraft:theme.fonts";
++/// The theme's `a:fmtScheme` as read (fill, line and effect styles), which shapes saved with their `wps:style` follow,
++/// and its `a:objectDefaults`. Neither is a package part: bookkeeping like [`THEME_FONTS`].
++pub const THEME_FORMATS: &str = "wordcraft:theme.formats";
++pub const THEME_DEFAULTS: &str = "wordcraft:theme.defaults";
+ /// Extended properties (`docProps/app.xml`) the model doesn't hold but a save keeps
+ /// ([`APP_KEPT_PROPS`]): `name\tvalue` lines. Not a package part: WordCraft's own bookkeeping.
+ pub const APP_KEPT: &str = "wordcraft:app.kept";
+diff --git a/crates/docx/src/read/parts.rs b/crates/docx/src/read/parts.rs
+index 793ff76b8e38a0bfc53e839fe3e58c7a0d8011f1..21fd6ad0358245378970b998a6d2872fd70b9735 100644
+--- a/crates/docx/src/read/parts.rs
++++ b/crates/docx/src/read/parts.rs
+@@ -207,6 +207,19 @@ impl Reader<'_> {
+             self.doc.settings.theme_colors = colors;
+         }
+         self.theme_fills = shape_style::ThemeFills::read(el.child("a:fmtScheme"));
++        // Shapes are saved with their style references, so the styles stay the file's own. The theme part declares only `a:`.
++        fn drawing_only(e: &El) -> bool {
++            e.name.starts_with("a:") && e.els().all(drawing_only)
++        }
++        let whole = |f: &&El| ["a:fillStyleLst", "a:lnStyleLst", "a:effectStyleLst", "a:bgFillStyleLst"].iter().all(|l| f.child(l).is_some_and(|l| l.els().count() >= 3));
++        let formats = el.child("a:fmtScheme").filter(whole).filter(|f| drawing_only(f));
++        let defaults = t.child("a:objectDefaults").filter(|d| d.els().next().is_some() && drawing_only(d));
++        let xml = |part: Option<&El>| part.and_then(|p| crate::xml::xml_of(std::iter::once(p))).unwrap_or_default();
++        // Empty when the theme has styles that can't be written back.
++        self.doc.passthrough.insert(crate::package::THEME_FORMATS.into(), Arc::new(xml(formats).into_bytes()));
++        if let Some(defaults) = Some(xml(defaults)).filter(|x| !x.is_empty()) {
++            self.doc.passthrough.insert(crate::package::THEME_DEFAULTS.into(), Arc::new(defaults.into_bytes()));
++        }
+         if let Some(fs) = el.child("a:fontScheme") {
+             let face =
+                 |n: &str| fs.child(n).and_then(|f| f.child("a:latin")).and_then(|l| l.attr("typeface")).filter(|t| !t.is_empty()).map(str::to_string);
+diff --git a/crates/docx/src/read/story/drawing.rs b/crates/docx/src/read/story/drawing.rs
+index 7c4e3e29e7f68cc140472f9f5349961fc8bd8a98..3c28b2668de3f0268787ca9882162c4bf734dc96 100644
+--- a/crates/docx/src/read/story/drawing.rs
++++ b/crates/docx/src/read/story/drawing.rs
+@@ -1,3 +1,8 @@
++use craft_wordmodel::as_read::AsRead;
++
++use crate::write;
++use crate::xml::{W, xml_of};
++
+ use super::{
+     AltText, Anchor, Arc, Blocks, CHARTEX_URI, ConnEnd, ContentTypes, El, Embedded, Float, FloatAlign, Glow, Graphic, GraphicItem, GraphicKind,
+     INK_REL, INK_URI, InlineObject, MAX_STORY_DEPTH, Node, PartKind, Reader, Rels, Rgb, Shadow, ShapeEffects, ShapeExtra, ShapeKind, StoryCtx,
+@@ -345,9 +350,31 @@ impl Reader<'_> {
+             .and_then(|value| value.parse().ok())
+             .unwrap_or(0);
+         let fx = crate::units::blip_fx(blip).with_soft_edge_emu(radius);
++        self.keep_picture(&mut float.as_read, blip, props, rels, (&media, fx));
+         Some(InlineObject::Image { media, w, h, alt, float, crop, fx, ole: None })
+     }
+ 
++    /// Keeps what a picture's `a:blip` and `pic:spPr` say beyond the model: recolouring and artistic effects, an outline,
++    /// shadows, a shape it is cropped to, and the SVG file it is a drawing of.
++    fn keep_picture(&mut self, kept: &mut AsRead, blip: &El, props: Option<&El>, rels: &Rels, (media, fx): (&str, craft_wordmodel::picfx::PicFx)) {
++        let effects = xml_of(blip.els().filter(|e| e.name != "a:extLst"));
++        keep(kept, "blip", effects, |w| write::picture_effects(w, fx));
++        let exts: Vec<&El> = blip.children("a:extLst").flat_map(|l| l.children("a:ext")).collect();
++        let others = xml_of(exts.iter().copied().filter(|x| x.els().next().is_some() && crate::xml::self_contained(x)));
++        if let Some(others) = others.filter(|x| !x.is_empty()) {
++            kept.keep_extra("blipExt", others);
++        }
++        let svg = exts.iter().flat_map(|x| x.els()).find(|e| e.local() == "svgBlip").and_then(|e| e.attr("r:embed"));
++        if let Some(svg) = svg.and_then(|id| self.media_for(rels, id)) {
++            kept.keep("svg", svg, media);
++        }
++        let frame = props.and_then(|p| xml_of(p.els().filter(|e| e.name != "a:xfrm")));
++        // A soft edge out of bounds was read as another one.
++        let edge = props.and_then(|p| p.child("a:effectLst")).and_then(|l| l.child("a:softEdge")).and_then(|e| e.attr("rad"));
++        let frame = frame.filter(|_| edge.map(str::to_string) == fx.soft_edge_emu.map(|v| v.to_string()));
++        keep(kept, "frame", frame, |w| write::picture_frame(w, fx));
++    }
++
+     /// A `wpg:wgp` group (`w` × `h`): its pictures, shapes and text boxes, nested groups
+     /// flattened into it unless they carry their own hyperlink. `None` when it has no member we can show.
+     fn read_group(&mut self, sc: &mut StoryCtx, g: &El, rels: &Rels, w: f32, h: f32, mut float: Float) -> Option<InlineObject> {
+@@ -670,6 +697,29 @@ impl Reader<'_> {
+             kind = ShapeKind::Freeform;
+             Arc::new(f)
+         });
++        // What the file says of it beyond the model, saved back while the model still says the same (see `AsRead`): a
++        // preset drawn as its nearest kind, colours and lines of the theme, effects.
++        let kept = &mut float.as_read;
++        let part = |names: &[&str]| sppr.map(|s| xml_of(s.els().filter(|e| names.contains(&e.name.as_str())))).unwrap_or_default();
++        let nv = wsp.els().filter(|e| e.name == "wps:cNvSpPr" || e.name == "wps:cNvCnPr");
++        keep(kept, "nv", xml_of(nv), |w| write::shape_nv(w, kind, &extra));
++        let f = freeform.as_deref();
++        keep(kept, "geometry", part(&["a:prstGeom", "a:custGeom"]).filter(|x| !x.is_empty()), |x| write::shape_geometry(x, kind, f, (w, h), &extra));
++        let fills = ["a:noFill", "a:solidFill", "a:gradFill", "a:blipFill", "a:pattFill", "a:grpFill"];
++        // Without the theme's own styles in the saved theme, what came from them is written out.
++        let styled = wsp.child("wps:style").is_none() || self.doc.passthrough.get(crate::package::THEME_FORMATS).is_none_or(|b| !b.is_empty());
++        let explicit = |x: &String| styled || (!x.is_empty() && !x.starts_with("<a:ln"));
++        keep(kept, "fill", part(&fills).filter(|x| !x.contains("<a:grpFill")).filter(explicit), |w| write::shape_fill(w, kind, f, fill.as_ref()));
++        keep(kept, "line", part(&["a:ln"]).filter(explicit), |w| write::shape_line(w, kind, f, (stroke, stroke_width), &extra));
++        let others = ["a:effectLst", "a:effectDag", "a:scene3d", "a:sp3d", "a:extLst"];
++        keep(kept, "effects", part(&others), |w| write::effect_list(w, &effects));
++        if let Some(style) = wsp.child("wps:style").and_then(|s| xml_of(std::iter::once(s))) {
++            kept.keep_extra("style", style);
++        }
++        if let Some(body) = wsp.child("wps:bodyPr") {
++            let now = story.and_then(|id| self.doc.parts.get(&id)).map(|p| p.body).unwrap_or_default();
++            keep(kept, "body", xml_of(std::iter::once(body)), |w| write::shape_body(w, now, &extra));
++        }
+         InlineObject::Shape { kind, w, h, fill, stroke, stroke_width, float, story, freeform, effects, extra }
+     }
+ 
+@@ -695,6 +745,19 @@ impl Reader<'_> {
+     }
+ }
+ 
++/// Keeps `xml` as the part `name`, if there is any, with what `make` writes for the model just read. Nothing is kept of
++/// a part that is written just like that.
++fn keep(kept: &mut AsRead, name: &str, xml: Option<String>, make: impl FnOnce(&mut W)) {
++    let Some(xml) = xml else { return };
++    let mut w = W::new();
++    let start = w.s.len();
++    make(&mut w);
++    let made = w.s.get(start..).unwrap_or_default();
++    if made != xml {
++        kept.keep(name, xml, made);
++    }
++}
++
+ /// The frame of a `w:drawing`: its `wp:inline` or `wp:anchor` element, the size in points,
+ /// the alternative text, and the placement with its effect extent (rotation not yet settled).
+ struct Frame<'a> {
+diff --git a/crates/docx/src/write.rs b/crates/docx/src/write.rs
+index b0afa81ea8eb33598747608f26aef95b543d7a3b..aa447ec5a454dd320c4b4a49317189da18360fa5 100644
+--- a/crates/docx/src/write.rs
++++ b/crates/docx/src/write.rs
+@@ -14,7 +14,7 @@ mod props;
+ mod save_cost;
+ mod sdt;
+ mod story;
+-pub(crate) use story::written_toc_span;
++pub(crate) use story::{effect_list, picture_effects, picture_frame, shape_body, shape_fill, shape_geometry, shape_line, shape_nv, written_toc_span};
+ mod watermark;
+ mod wordart;
+ 
+diff --git a/crates/docx/src/write/settings.rs b/crates/docx/src/write/settings.rs
+index b9e67c310f27f29e5008f51778dde07749e69063..6c579f557b7cb6c097710fae31fd09b22901c70d 100644
+--- a/crates/docx/src/write/settings.rs
++++ b/crates/docx/src/write/settings.rs
+@@ -334,7 +334,24 @@ pub(super) fn theme_xml(doc: &Document) -> Vec<u8> {
+         w.close(tag);
+     }
+     w.close("a:fontScheme");
+-    // A minimal format scheme (three entries per list, as the schema requires).
++    let as_read = |key: &str| doc.passthrough.get(key).and_then(|b| std::str::from_utf8(b).ok()).filter(|x| !x.is_empty());
++    let formats = as_read(crate::package::THEME_FORMATS);
++    match formats {
++        Some(formats) => w.raw(formats),
++        None => minimal_formats(&mut w, name),
++    }
++    w.close("a:themeElements");
++    match as_read(crate::package::THEME_DEFAULTS) {
++        Some(defaults) => w.raw(defaults),
++        None => w.empty("a:objectDefaults", &[]),
++    }
++    w.empty("a:extraClrSchemeLst", &[]);
++    w.close("a:theme");
++    w.into_bytes()
++}
++
++/// A minimal format scheme (three entries per list, as the schema requires).
++fn minimal_formats(w: &mut W, name: &str) {
+     w.open("a:fmtScheme", &[("name", name)]);
+     w.open("a:fillStyleLst", &[]);
+     for _ in 0..3 {
+@@ -359,11 +376,6 @@ pub(super) fn theme_xml(doc: &Document) -> Vec<u8> {
+     }
+     w.close("a:bgFillStyleLst");
+     w.close("a:fmtScheme");
+-    w.close("a:themeElements");
+-    w.empty("a:objectDefaults", &[]);
+-    w.empty("a:extraClrSchemeLst", &[]);
+-    w.close("a:theme");
+-    w.into_bytes()
+ }
+ 
+ /// The author the saved file gives a comment or tracked change when the document removes personal
+diff --git a/crates/docx/src/write/story.rs b/crates/docx/src/write/story.rs
+index 377abc75c477f3e21eda3229f2a895beb97c0656..46af171d6425fedf45a7151233b71abe7528a82b 100644
+--- a/crates/docx/src/write/story.rs
++++ b/crates/docx/src/write/story.rs
+@@ -24,6 +24,7 @@ mod toc;
+ 
+ pub(super) use drawing::spin_attrs;
+ pub(super) use section::note_pr_inner;
++pub(crate) use drawing::{effect_list, picture_effects, picture_frame, shape_body, shape_fill, shape_geometry, shape_line, shape_nv};
+ pub(crate) use toc::written_toc_span;
+ 
+ const MAX_DEPTH: usize = 24;
+diff --git a/crates/docx/src/write/story/drawing.rs b/crates/docx/src/write/story/drawing.rs
+index 8216e774f0cdb90de3f8eabfbf3dc998e8fb0d95..df86af1731219ef2e841ab206cf422157e3df8e4 100644
+--- a/crates/docx/src/write/story/drawing.rs
++++ b/crates/docx/src/write/story/drawing.rs
+@@ -1,3 +1,9 @@
++use craft_wordmodel::TextBody;
++use craft_wordmodel::as_read::AsRead;
++use craft_wordmodel::connector::ShapeExtra;
++use craft_wordmodel::freeform::Freeform;
++use craft_wordmodel::picfx::PicFx;
++
+ use super::object::ink_name;
+ use super::{
+     AltText, Anchor, Fill, Float, GradientFlip, GradientKind, InlineObject, PartRels, PathShape, Rgb, ShapeEffects, ShapeKind, W, Wrap, Writer, emu,
+@@ -44,21 +50,24 @@ impl Writer<'_> {
+         w.close("pic:cNvPicPr");
+         w.close("pic:nvPicPr");
+         w.open("pic:blipFill", &[]);
+-        // Brightness, contrast and transparency (#1711, #1766) as `a:blip` effects (ECMA-376
+-        // §20.1.8.13 CT_Blip: an unbounded choice of effects, in any order).
+-        let fx = fx.clamped();
+-        if !fx.changes_pixels() && fx.transparency == 0 {
+-            w.empty("a:blip", &[("r:embed", &rid)]);
+-        } else {
+-            w.open("a:blip", &[("r:embed", &rid)]);
+-            if fx.transparency != 0 {
+-                w.empty("a:alphaModFix", &[("amt", &n(i64::from(100_000 - fx.transparency)))]);
+-            }
+-            if fx.bright != 0 || fx.contrast != 0 {
+-                w.empty("a:lum", &[("bright", &n(i64::from(fx.bright))), ("contrast", &n(i64::from(fx.contrast)))]);
++        w.open("a:blip", &[("r:embed", &rid)]);
++        or_as_read(w, &float.as_read, "blip", |w| picture_effects(w, *fx));
++        // A picture's SVG original, while this is still the picture shown for it.
++        let svg = float.as_read.unchanged("svg", media).and_then(|key| Some((key, self.media_files.get(key)?.clone())));
++        let others = float.as_read.extra("blipExt").unwrap_or_default();
++        if svg.is_some() || !others.is_empty() {
++            w.open("a:extLst", &[]);
++            w.raw(others);
++            if let Some((key, file)) = svg {
++                self.used_media.insert(key.to_string());
++                let rid = rels.add(rt::IMAGE, &format!("media/{file}"), false);
++                w.open("a:ext", &[("uri", SVG_EXT)]);
++                w.empty("asvg:svgBlip", &[("xmlns:asvg", SVG_NS), ("r:embed", &rid)]);
++                w.close("a:ext");
+             }
+-            w.close("a:blip");
++            w.close("a:extLst");
+         }
++        w.close("a:blip");
+         if crop.iter().any(|c| *c > 0.0) {
+             let c = |v: f32| n((craft_wordmodel::geom::finite(v).clamp(0.0, 1.0) * 100_000.0).round() as i64);
+             w.empty("a:srcRect", &[("l", &c(crop[0])), ("t", &c(crop[1])), ("r", &c(crop[2])), ("b", &c(crop[3]))]);
+@@ -69,14 +78,7 @@ impl Writer<'_> {
+         w.close("pic:blipFill");
+         w.open("pic:spPr", &[("bwMode", "auto")]);
+         xfrm(w, member.off, *iw, *ih, float.spin());
+-        w.open("a:prstGeom", &[("prst", "rect")]);
+-        w.empty("a:avLst", &[]);
+-        w.close("a:prstGeom");
+-        if let Some(radius) = fx.soft_edge_emu {
+-            w.open("a:effectLst", &[]);
+-            w.empty("a:softEdge", &[("rad", &n(i64::from(radius)))]);
+-            w.close("a:effectLst");
+-        }
++        or_as_read(w, &float.as_read, "frame", |w| picture_frame(w, *fx));
+         w.close("pic:spPr");
+         w.close("pic:pic");
+     }
+@@ -93,116 +95,22 @@ impl Writer<'_> {
+         depth: usize,
+     ) -> Option<std::ops::Range<usize>> {
+         let InlineObject::Shape { kind, w: sw, h: sh, fill, stroke, stroke_width, story, effects, float, freeform, extra } = o else { return None };
+-        let geom = freeform.as_deref().filter(|_| *kind == ShapeKind::Freeform);
+         w.open("wps:wsp", &[]);
+         if let Some(id) = member.id {
+             let name = shape_name(*kind, freeform.as_deref(), id);
+             nv_props(w, "wps:cNvPr", (id, &name), &float.alt.text, &float.alt, float.hidden, member.link);
+         }
+-        if kind.is_connector() {
+-            // A connector's glued ends (ECMA-376 §20.1.2.2.8 `cNvCxnSpPr`).
+-            let ends = [("a:stCxn", extra.start), ("a:endCxn", extra.end)];
+-            if ends.iter().any(|(_, e)| e.is_some()) {
+-                w.open("wps:cNvCnPr", &[]);
+-                for (tag, e) in ends {
+-                    if let Some(e) = e {
+-                        w.empty(tag, &[("id", &e.id.to_string()), ("idx", &e.site.to_string())]);
+-                    }
+-                }
+-                w.close("wps:cNvCnPr");
+-            } else {
+-                w.empty("wps:cNvCnPr", &[]);
+-            }
+-        } else if *kind == ShapeKind::TextBox {
+-            w.empty("wps:cNvSpPr", &[("txBox", "1")]);
+-        } else {
+-            w.empty("wps:cNvSpPr", &[]);
+-        }
++        or_as_read(w, &float.as_read, "nv", |w| shape_nv(w, *kind, extra));
+         w.open("wps:spPr", &[]);
+         xfrm(w, member.off, *sw, *sh, float.spin());
+-        let prst = match kind {
+-            ShapeKind::Rectangle | ShapeKind::TextBox | ShapeKind::Freeform => "rect",
+-            ShapeKind::RoundedRectangle => "roundRect",
+-            ShapeKind::Ellipse => "ellipse",
+-            ShapeKind::FlowchartOr => "flowChartOr",
+-            ShapeKind::Triangle => "triangle",
+-            ShapeKind::RightTriangle => "rtTriangle",
+-            ShapeKind::Diamond => "diamond",
+-            ShapeKind::Line => "line",
+-            ShapeKind::StraightConnector => "straightConnector1",
+-            ShapeKind::ElbowConnector => "bentConnector3",
+-            ShapeKind::CurvedConnector => "curvedConnector3",
+-            ShapeKind::Arrow => "rightArrow",
+-            ShapeKind::ArrowLeft => "leftArrow",
+-            ShapeKind::ArrowUp => "upArrow",
+-            ShapeKind::ArrowDown => "downArrow",
+-            ShapeKind::Star => "star5",
+-            ShapeKind::Heart => "heart",
+-            ShapeKind::Frame => "frame",
+-        };
+-        match geom {
+-            Some(f) => cust_geom(w, f, *sw, *sh),
+-            None => {
+-                w.open("a:prstGeom", &[("prst", prst)]);
+-                let adj = match kind {
+-                    ShapeKind::RoundedRectangle => Some("adj"),
+-                    ShapeKind::Frame => Some("adj1"),
+-                    _ => None,
+-                };
+-                match adj.zip(extra.corner) {
+-                    Some((name, c)) => {
+-                        w.open("a:avLst", &[]);
+-                        let fmla = format!("val {}", c.min(craft_wordmodel::connector::MAX_CORNER));
+-                        w.empty("a:gd", &[("name", name), ("fmla", &fmla)]);
+-                        w.close("a:avLst");
+-                    }
+-                    None => w.empty("a:avLst", &[]),
+-                }
+-                w.close("a:prstGeom");
+-            }
+-        }
+-        let alpha = geom.map_or(1.0, |f| f.alpha);
+-        let ink = geom.is_some_and(|f| f.is_ink());
+-        write_fill(w, fill.as_ref().filter(|_| !ink && !kind.is_open()));
+-        match stroke {
+-            Some(c) => {
+-                let width = emu(stroke_width.clamp(0.0, 100.0));
+-                let cap = if ink { "rnd" } else { extra.cap.ooxml() };
+-                let ln: &[(&str, &str)] = if ink || !extra.cap.is_flat() { &[("w", width.as_str()), ("cap", cap)] } else { &[("w", width.as_str())] };
+-                w.open("a:ln", ln);
+-                // An outline gradient read from a file, while the outline keeps its colour (#1500).
+-                let grad = extra.outline_fill.as_ref().filter(|f| !ink && f.main_color() == *c);
+-                if grad.is_some() {
+-                    write_fill(w, grad);
+-                } else {
+-                    w.open("a:solidFill", &[]);
+-                    if alpha < 1.0 {
+-                        w.open("a:srgbClr", &[("val", &c.hex())]);
+-                        w.empty("a:alpha", &[("val", &n((alpha.clamp(0.0, 1.0) * 100_000.0).round() as i64))]);
+-                        w.close("a:srgbClr");
+-                    } else {
+-                        w.empty("a:srgbClr", &[("val", &c.hex())]);
+-                    }
+-                    w.close("a:solidFill");
+-                }
+-                line_dash(w, &extra.dash);
+-                if ink {
+-                    w.empty("a:round", &[]);
+-                }
+-                arrow_ends(w, extra);
+-                w.close("a:ln");
+-            }
+-            None => {
+-                let cap = extra.cap.ooxml();
+-                let ln: &[(&str, &str)] = if extra.cap.is_flat() { &[] } else { &[("cap", cap)] };
+-                w.open("a:ln", ln);
+-                w.empty("a:noFill", &[]);
+-                line_dash(w, &extra.dash);
+-                w.close("a:ln");
+-            }
+-        }
+-        effect_list(w, effects);
++        let (kept, freeform) = (&float.as_read, freeform.as_deref());
++        or_as_read(w, kept, "geometry", |w| shape_geometry(w, *kind, freeform, (*sw, *sh), extra));
++        or_as_read(w, kept, "fill", |w| shape_fill(w, *kind, freeform, fill.as_ref()));
++        or_as_read(w, kept, "line", |w| shape_line(w, *kind, freeform, (*stroke, *stroke_width), extra));
++        or_as_read(w, kept, "effects", |w| effect_list(w, effects));
+         w.close("wps:spPr");
++        // The theme's styles it follows: what the parts above don't say, and its text's colour.
++        w.raw(kept.extra("style").unwrap_or_default());
+         // Its text, within the same bounds layout shows boxes inside boxes with. A box linked
+         // from another (Create Link) shows the rest of that box's text: it names the chain and
+         // its place in it instead.
+@@ -233,33 +141,7 @@ impl Writer<'_> {
+         }
+         // Text direction and alignment, when not the defaults.
+         let body = part.map(|(_, p)| p.body).unwrap_or_default();
+-        let mut attrs: Vec<(&str, &str)> = Vec::new();
+-        if body.vert != craft_wordmodel::props::TextVert::Horz {
+-            attrs.push(("vert", body.vert.ooxml()));
+-        }
+-        if body.anchor != craft_wordmodel::props::VAlign::Top {
+-            attrs.push(("anchor", craft_wordmodel::props::anchor_ooxml(body.anchor)));
+-        }
+-        // Internal margins, when the box has its own.
+-        let inset = body.inset.map(|i| i.map(|v| v.min(craft_wordmodel::MAX_TEXT_BOX_INSET).to_string()));
+-        if let Some(inset) = &inset {
+-            for (n, v) in ["lIns", "tIns", "rIns", "bIns"].into_iter().zip(inset) {
+-                attrs.push((n, v));
+-            }
+-        }
+-        let warp = extra.warp.as_ref().and_then(|t| t.sanitized());
+-        if warp.is_none() && !body.auto_fit {
+-            w.empty("wps:bodyPr", &attrs);
+-        } else {
+-            w.open("wps:bodyPr", &attrs);
+-            if let Some(warp) = &warp {
+-                text_warp(w, warp);
+-            }
+-            if body.auto_fit {
+-                w.empty("a:spAutoFit", &[]);
+-            }
+-            w.close("wps:bodyPr");
+-        }
++        or_as_read(w, kept, "body", |w| shape_body(w, body, extra));
+         w.close("wps:wsp");
+         content
+     }
+@@ -471,7 +353,7 @@ fn text_warp(w: &mut W, warp: &craft_wordmodel::wordart::TextWarp) {
+     w.close("a:prstTxWarp");
+ }
+ 
+-fn effect_list(w: &mut W, effects: &ShapeEffects) {
++pub(crate) fn effect_list(w: &mut W, effects: &ShapeEffects) {
+     let fx = effects.sanitized();
+     if fx.is_empty() {
+         return;
+@@ -523,6 +405,193 @@ fn effect_list(w: &mut W, effects: &ShapeEffects) {
+     w.close("a:effectLst");
+ }
+ 
++const SVG_EXT: &str = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}";
++const SVG_NS: &str = "http://schemas.microsoft.com/office/drawing/2016/SVG/main";
++
++/// Writes what `make` makes of the model or, while that is what it made of the model as read, the part `name` as the
++/// file had it.
++fn or_as_read(w: &mut W, kept: &AsRead, name: &str, make: impl FnOnce(&mut W)) {
++    let start = w.s.len();
++    make(w);
++    if let Some(xml) = w.s.get(start..).and_then(|made| kept.unchanged(name, made)) {
++        w.s.truncate(start);
++        w.s.push_str(xml);
++    }
++}
++
++/// Brightness, contrast and transparency (#1711, #1766) as `a:blip` effects (ECMA-376 §20.1.8.13 CT_Blip: an
++/// unbounded choice of effects, in any order).
++pub(crate) fn picture_effects(w: &mut W, fx: PicFx) {
++    let fx = fx.clamped();
++    if fx.transparency != 0 {
++        w.empty("a:alphaModFix", &[("amt", &n(i64::from(100_000 - fx.transparency)))]);
++    }
++    if fx.bright != 0 || fx.contrast != 0 {
++        w.empty("a:lum", &[("bright", &n(i64::from(fx.bright))), ("contrast", &n(i64::from(fx.contrast)))]);
++    }
++}
++
++/// What follows a picture's `a:xfrm`: its outline shape and soft edge.
++pub(crate) fn picture_frame(w: &mut W, fx: PicFx) {
++    w.open("a:prstGeom", &[("prst", "rect")]);
++    w.empty("a:avLst", &[]);
++    w.close("a:prstGeom");
++    if let Some(radius) = fx.clamped().soft_edge_emu {
++        w.open("a:effectLst", &[]);
++        w.empty("a:softEdge", &[("rad", &n(i64::from(radius)))]);
++        w.close("a:effectLst");
++    }
++}
++
++/// A shape's `wps:cNvSpPr` or connector's `wps:cNvCnPr`.
++pub(crate) fn shape_nv(w: &mut W, kind: ShapeKind, extra: &ShapeExtra) {
++    if kind.is_connector() {
++        // A connector's glued ends (ECMA-376 §20.1.2.2.8 `cNvCxnSpPr`).
++        let ends = [("a:stCxn", extra.start), ("a:endCxn", extra.end)];
++        if ends.iter().any(|(_, e)| e.is_some()) {
++            w.open("wps:cNvCnPr", &[]);
++            for (tag, e) in ends {
++                if let Some(e) = e {
++                    w.empty(tag, &[("id", &e.id.to_string()), ("idx", &e.site.to_string())]);
++                }
++            }
++            w.close("wps:cNvCnPr");
++        } else {
++            w.empty("wps:cNvCnPr", &[]);
++        }
++    } else if kind == ShapeKind::TextBox {
++        w.empty("wps:cNvSpPr", &[("txBox", "1")]);
++    } else {
++        w.empty("wps:cNvSpPr", &[]);
++    }
++}
++
++/// A shape's `a:prstGeom` or `a:custGeom`, `sw` × `sh` points.
++pub(crate) fn shape_geometry(w: &mut W, kind: ShapeKind, freeform: Option<&Freeform>, (sw, sh): (f32, f32), extra: &ShapeExtra) {
++    let geom = freeform.filter(|_| kind == ShapeKind::Freeform);
++    let prst = match kind {
++        ShapeKind::Rectangle | ShapeKind::TextBox | ShapeKind::Freeform => "rect",
++        ShapeKind::RoundedRectangle => "roundRect",
++        ShapeKind::Ellipse => "ellipse",
++        ShapeKind::FlowchartOr => "flowChartOr",
++        ShapeKind::Triangle => "triangle",
++        ShapeKind::RightTriangle => "rtTriangle",
++        ShapeKind::Diamond => "diamond",
++        ShapeKind::Line => "line",
++        ShapeKind::StraightConnector => "straightConnector1",
++        ShapeKind::ElbowConnector => "bentConnector3",
++        ShapeKind::CurvedConnector => "curvedConnector3",
++        ShapeKind::Arrow => "rightArrow",
++        ShapeKind::ArrowLeft => "leftArrow",
++        ShapeKind::ArrowUp => "upArrow",
++        ShapeKind::ArrowDown => "downArrow",
++        ShapeKind::Star => "star5",
++        ShapeKind::Heart => "heart",
++        ShapeKind::Frame => "frame",
++    };
++    match geom {
++        Some(f) => cust_geom(w, f, sw, sh),
++        None => {
++            w.open("a:prstGeom", &[("prst", prst)]);
++            let adj = match kind {
++                ShapeKind::RoundedRectangle => Some("adj"),
++                ShapeKind::Frame => Some("adj1"),
++                _ => None,
++            };
++            match adj.zip(extra.corner) {
++                Some((name, c)) => {
++                    w.open("a:avLst", &[]);
++                    let fmla = format!("val {}", c.min(craft_wordmodel::connector::MAX_CORNER));
++                    w.empty("a:gd", &[("name", name), ("fmla", &fmla)]);
++                    w.close("a:avLst");
++                }
++                None => w.empty("a:avLst", &[]),
++            }
++            w.close("a:prstGeom");
++        }
++    }
++}
++
++pub(crate) fn shape_fill(w: &mut W, kind: ShapeKind, freeform: Option<&Freeform>, fill: Option<&Fill>) {
++    let ink = kind == ShapeKind::Freeform && freeform.is_some_and(Freeform::is_ink);
++    write_fill(w, fill.filter(|_| !ink && !kind.is_open()));
++}
++
++/// A shape's outline, `a:ln`.
++pub(crate) fn shape_line(w: &mut W, kind: ShapeKind, freeform: Option<&Freeform>, (stroke, stroke_width): (Option<Rgb>, f32), extra: &ShapeExtra) {
++    let geom = freeform.filter(|_| kind == ShapeKind::Freeform);
++    let alpha = geom.map_or(1.0, |f| f.alpha);
++    let ink = geom.is_some_and(|f| f.is_ink());
++    match stroke {
++        Some(c) => {
++            let width = emu(stroke_width.clamp(0.0, 100.0));
++            let cap = if ink { "rnd" } else { extra.cap.ooxml() };
++            let ln: &[(&str, &str)] = if ink || !extra.cap.is_flat() { &[("w", width.as_str()), ("cap", cap)] } else { &[("w", width.as_str())] };
++            w.open("a:ln", ln);
++            // An outline gradient read from a file, while the outline keeps its colour (#1500).
++            let grad = extra.outline_fill.as_ref().filter(|f| !ink && f.main_color() == c);
++            if grad.is_some() {
++                write_fill(w, grad);
++            } else {
++                w.open("a:solidFill", &[]);
++                if alpha < 1.0 {
++                    w.open("a:srgbClr", &[("val", &c.hex())]);
++                    w.empty("a:alpha", &[("val", &n((alpha.clamp(0.0, 1.0) * 100_000.0).round() as i64))]);
++                    w.close("a:srgbClr");
++                } else {
++                    w.empty("a:srgbClr", &[("val", &c.hex())]);
++                }
++                w.close("a:solidFill");
++            }
++            line_dash(w, &extra.dash);
++            if ink {
++                w.empty("a:round", &[]);
++            }
++            arrow_ends(w, extra);
++            w.close("a:ln");
++        }
++        None => {
++            let cap = extra.cap.ooxml();
++            let ln: &[(&str, &str)] = if extra.cap.is_flat() { &[] } else { &[("cap", cap)] };
++            w.open("a:ln", ln);
++            w.empty("a:noFill", &[]);
++            line_dash(w, &extra.dash);
++            w.close("a:ln");
++        }
++    }
++}
++
++/// Text direction and alignment, `wps:bodyPr`, when not the defaults.
++pub(crate) fn shape_body(w: &mut W, body: TextBody, extra: &ShapeExtra) {
++    let mut attrs: Vec<(&str, &str)> = Vec::new();
++    if body.vert != craft_wordmodel::props::TextVert::Horz {
++        attrs.push(("vert", body.vert.ooxml()));
++    }
++    if body.anchor != craft_wordmodel::props::VAlign::Top {
++        attrs.push(("anchor", craft_wordmodel::props::anchor_ooxml(body.anchor)));
++    }
++    // Internal margins, when the box has its own.
++    let inset = body.inset.map(|i| i.map(|v| v.min(craft_wordmodel::MAX_TEXT_BOX_INSET).to_string()));
++    if let Some(inset) = &inset {
++        for (n, v) in ["lIns", "tIns", "rIns", "bIns"].into_iter().zip(inset) {
++            attrs.push((n, v));
++        }
++    }
++    let warp = extra.warp.as_ref().and_then(|t| t.sanitized());
++    if warp.is_none() && !body.auto_fit {
++        w.empty("wps:bodyPr", &attrs);
++    } else {
++        w.open("wps:bodyPr", &attrs);
++        if let Some(warp) = &warp {
++            text_warp(w, warp);
++        }
++        if body.auto_fit {
++            w.empty("a:spAutoFit", &[]);
++        }
++        w.close("wps:bodyPr");
++    }
++}
++
+ fn xfrm(w: &mut W, (x, y): (f32, f32), cw: f32, ch: f32, spin: craft_wordmodel::geom::Spin) {
+     w.open("a:xfrm", &spin_attrs(spin).iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>());
+     w.empty("a:off", &[("x", &emu(x)), ("y", &emu(y))]);
+diff --git a/crates/docx/src/xml.rs b/crates/docx/src/xml.rs
+index de7c768f61a183880b83425390ed4bd0e8cd4340..3b1bb1eacf0324838df872721614e2a230a0f8cd 100644
+--- a/crates/docx/src/xml.rs
++++ b/crates/docx/src/xml.rs
+@@ -558,6 +558,39 @@ impl W {
+     }
+ }
+ 
++/// Whether `e` can be written into another place as it is: nothing in it names a part of the package (relationships are
++/// numbered anew on saving), and all its namespaces are among those a part declares ([`body_ns`]).
++pub(crate) fn self_contained(e: &El) -> bool {
++    let declared = |name: &str| name.split_once(':').is_none_or(|(prefix, _)| NAMESPACES.iter().any(|(p, _)| *p == prefix));
++    declared(&e.name) && e.attrs.iter().all(|(k, _)| !is_rel_attr(&e.name, k) && declared(k)) && e.els().all(self_contained)
++}
++
++/// `els` as XML to write back, without the extensions (`a:ext`) that aren't [`self_contained`]; `None` when anything else isn't.
++pub(crate) fn xml_of<'a>(els: impl Iterator<Item = &'a El>) -> Option<String> {
++    fn portable(e: &El) -> Option<El> {
++        let mut out = El { name: e.name.clone(), attrs: e.attrs.clone(), kids: Vec::with_capacity(e.kids.len()) };
++        for kid in &e.kids {
++            match kid {
++                Node::El(x) if x.name == "a:ext" && x.attr("uri").is_some() && (x.els().next().is_none() || !self_contained(x)) => {}
++                Node::El(x) => {
++                    let x = portable(x)?;
++                    if x.name != "a:extLst" || !x.kids.is_empty() {
++                        out.kids.push(Node::El(x));
++                    }
++                }
++                Node::Text(_) => out.kids.push(kid.clone()),
++            }
++        }
++        let alone = El { name: e.name.clone(), attrs: e.attrs.clone(), kids: Vec::new() };
++        self_contained(&alone).then_some(out)
++    }
++    let mut xml = String::new();
++    for e in els {
++        xml.push_str(&portable(e)?.to_xml());
++    }
++    Some(xml)
++}
++
+ /// `xmlns:` declarations for the body-part namespaces, plus `mc:Ignorable`.
+ pub fn body_ns() -> Vec<(String, String)> {
+     let mut v: Vec<(String, String)> = NAMESPACES.iter().map(|(p, u)| (format!("xmlns:{p}"), (*u).to_string())).collect();
+diff --git a/crates/docx/tests/it/as_read_parts.rs b/crates/docx/tests/it/as_read_parts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..803e4c54ae0dfd7f8cca999c3b6520747e48ff18
+--- /dev/null
++++ b/crates/docx/tests/it/as_read_parts.rs
+@@ -0,0 +1,122 @@
++//! What a file says beyond the model goes back with a save, until the user changes that part: see `craft_wordmodel::as_read`.
++use craft_wordmodel::{Document, InlineObject};
++use std::io::{Read, Write};
++
++const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
++
++fn package(body: &str) -> Vec<u8> {
++    let xml = format!(r#"<w:document {NS}><w:body>{body}<w:sectPr/></w:body></w:document>"#);
++    let rel = |id: &str, kind: &str, target: &str| {
++        format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#)
++    };
++    let rels = |list: String| format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{list}</Relationships>"#);
++    let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="svg" ContentType="image/svg+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
++    let mut png = Vec::new();
++    image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 90, 200, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
++    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
++    for (name, bytes) in [
++        ("[Content_Types].xml", types.as_bytes()),
++        ("_rels/.rels", rels(rel("rId1", "officeDocument", "word/document.xml")).as_bytes()),
++        ("word/document.xml", xml.as_bytes()),
++        ("word/_rels/document.xml.rels", rels(rel("rIdPng", "image", "media/a.png") + &rel("rIdSvg", "image", "media/a.svg")).as_bytes()),
++        ("word/media/a.png", png.as_slice()),
++        ("word/media/a.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#),
++    ] {
++        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
++        zip.write_all(bytes).unwrap();
++    }
++    zip.finish().unwrap().into_inner()
++}
++
++fn part(bytes: &[u8], name: &str) -> String {
++    let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
++    let mut s = String::new();
++    z.by_name(name).unwrap_or_else(|e| panic!("{name}: {e}")).read_to_string(&mut s).unwrap();
++    s
++}
++
++fn drawing(uri: &str, graphic: &str) -> String {
++    format!(
++        r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="1270000" cy="635000"/><wp:docPr id="1" name="x"/><a:graphic><a:graphicData uri="{uri}">{graphic}</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
++    )
++}
++
++fn shape(props: &str, rest: &str) -> Vec<u8> {
++    package(&drawing(
++        "http://schemas.microsoft.com/office/word/2010/wordprocessingShape",
++        &format!(r#"<wps:wsp><wps:cNvSpPr><a:spLocks noChangeArrowheads="1"/></wps:cNvSpPr><wps:spPr bwMode="auto"><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm>{props}</wps:spPr>{rest}</wps:wsp>"#),
++    ))
++}
++
++/// Saves `doc` and gives its main part.
++fn saved(doc: &Document) -> String {
++    part(&craft_docx::write(doc).unwrap(), "word/document.xml")
++}
++
++fn object(doc: &mut Document) -> &mut InlineObject {
++    match std::sync::Arc::make_mut(&mut doc.body[0]) {
++        craft_wordmodel::Block::Para(p) => &mut p.objects[0],
++        craft_wordmodel::Block::Table(_) => panic!("a paragraph"),
++    }
++}
++
++const GEOMETRY: &str = r#"<a:prstGeom prst="flowChartDocument"><a:avLst/></a:prstGeom>"#;
++const LINE: &str = r#"<a:ln w="19050"><a:solidFill><a:schemeClr val="accent2"/></a:solidFill><a:miter lim="800000"/></a:ln>"#;
++const STYLE: &str = r#"<wps:style><a:lnRef idx="2"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></wps:style>"#;
++const BODY: &str = r#"<wps:bodyPr rot="0" vert="horz" wrap="square" anchor="ctr" anchorCtr="1"><a:noAutofit/></wps:bodyPr>"#;
++
++#[test]
++fn a_preset_shape_the_model_has_no_kind_for_keeps_its_geometry_and_style() {
++    let text = r#"<wps:txbx><w:txbxContent><w:p><w:r><w:t>검토</w:t></w:r></w:p></w:txbxContent></wps:txbx>"#;
++    let file = shape(&format!("{GEOMETRY}{LINE}"), &format!("{STYLE}{text}{BODY}"));
++    let mut doc = craft_docx::read(&file).unwrap();
++    let xml = saved(&doc);
++    for kept in [GEOMETRY, LINE, STYLE, BODY, r#"<a:spLocks noChangeArrowheads="1"/>"#, "검토"] {
++        assert!(xml.contains(kept), "{kept} in {xml}");
++    }
++    assert!(!xml.contains("<a:solidFill><a:srgbClr"), "the fill is still the theme's: {xml}");
++
++    // An edited part is written from the model, and only that one.
++    let InlineObject::Shape { stroke, w, .. } = object(&mut doc) else { panic!("a shape") };
++    *stroke = Some(craft_wordmodel::Rgb(1, 2, 3));
++    *w = 200.0;
++    let xml = saved(&doc);
++    assert!(xml.contains(GEOMETRY) && xml.contains(STYLE), "{xml}");
++    assert!(xml.contains("010203") && !xml.contains(r#"val="accent2""#), "{xml}");
++}
++
++#[test]
++fn a_shape_made_another_kind_leaves_its_old_geometry() {
++    let mut doc = craft_docx::read(&shape(GEOMETRY, BODY)).unwrap();
++    let InlineObject::Shape { kind, .. } = object(&mut doc) else { panic!("a shape") };
++    *kind = craft_wordmodel::para::ShapeKind::Heart;
++    let xml = saved(&doc);
++    assert!(xml.contains(r#"prst="heart""#) && !xml.contains("flowChartDocument"), "{xml}");
++}
++
++#[test]
++fn picture_effects_outline_and_the_svg_original_are_kept() {
++    let blip = r#"<a:grayscl/><a:lum bright="10000" contrast="0"/>"#;
++    let svg = r#"<a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rIdSvg"/></a:ext></a:extLst>"#;
++    let frame = r#"<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:ln w="28575"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln><a:effectLst><a:softEdge rad="63500"/></a:effectLst>"#;
++    let pic = format!(
++        r#"<pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="a.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdPng">{blip}{svg}</a:blip><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm>{frame}</pic:spPr></pic:pic>"#
++    );
++    let file = package(&drawing("http://schemas.openxmlformats.org/drawingml/2006/picture", &pic));
++    let mut doc = craft_docx::read(&file).unwrap();
++    let bytes = craft_docx::write(&doc).unwrap();
++    let (xml, rels) = (part(&bytes, "word/document.xml"), part(&bytes, "word/_rels/document.xml.rels"));
++    assert!(xml.contains(blip) && xml.contains(frame), "{xml}");
++    let id = xml.split_once("svgBlip").and_then(|(_, rest)| rest.split_once(r#"r:embed=""#)).and_then(|(_, rest)| rest.split_once('"')).unwrap().0;
++    let target = rels.split("<Relationship ").find(|r| r.contains(&format!(r#"Id="{id}""#))).and_then(|r| r.split_once(r#"Target=""#)).unwrap().1;
++    let target = target.split_once('"').unwrap().0;
++    assert!(part(&bytes, &format!("word/{target}")).starts_with("<svg"));
++
++    // Another picture in its place isn't a drawing of that file.
++    let other = "other.png".to_string();
++    let png = doc.media.iter().find(|(key, _)| key.ends_with(".png")).map(|(_, bytes)| bytes.clone()).unwrap();
++    doc.media.insert(other.clone(), png);
++    let InlineObject::Image { media, .. } = object(&mut doc) else { panic!("a picture") };
++    *media = other;
++    assert!(!saved(&doc).contains("svgBlip"));
++}
+diff --git a/crates/docx/tests/it/main.rs b/crates/docx/tests/it/main.rs
+index e556c1dedfc65379022707bc8be0abd818098056..8e62eb5c677ab673855c15807558d0f8913f24fa 100644
+--- a/crates/docx/tests/it/main.rs
++++ b/crates/docx/tests/it/main.rs
+@@ -1,6 +1,7 @@
+ // The code came from an app whose lints allow this.
+ #![allow(clippy::type_complexity)]
+ mod alt_chunks;
++mod as_read_parts;
+ mod bidi;
+ mod bidi_runs;
+ mod border_lines;
+diff --git a/crates/docx/tests/it/roundtrip.rs b/crates/docx/tests/it/roundtrip.rs
+index 945bb2fbbe74d06b080c4d0d64b4c613b643d709..c1657eab6d1025db491165d0eb3ce891d322ad93 100644
+--- a/crates/docx/tests/it/roundtrip.rs
++++ b/crates/docx/tests/it/roundtrip.rs
+@@ -29,6 +29,8 @@ fn unstacked(mut doc: Document) -> Document {
+     doc.objects_mut(&|_| true, &mut |o| {
+         if let Some(f) = o.float_mut() {
+             f.z = 0;
++            // What the file said of it is no part of the shape.
++            f.as_read = Default::default();
+         }
+     });
+     doc
+diff --git a/crates/wordmodel/src/as_read.rs b/crates/wordmodel/src/as_read.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2019cc0970af412d8f3a9d2f2a21b45eb2bf8ed6
+--- /dev/null
++++ b/crates/wordmodel/src/as_read.rs
+@@ -0,0 +1,84 @@
++//! What a file said about something the model keeps less of: a preset shape drawn as its nearest kind, colours of the
++//! theme, picture effects, a cell's diagonal lines. Saving writes such a part back as the file had it.
++
++use std::collections::BTreeMap;
++use std::collections::hash_map::DefaultHasher;
++use std::hash::Hasher;
++use std::sync::Arc;
++
++use serde::{Deserialize, Serialize};
++
++/// The most text kept of one part. A longer one is saved from the model, as before.
++const MAX_PART: usize = 256 * 1024;
++
++/// Named parts of one object as its file had them, each with a fingerprint of what saving the model as read makes in
++/// its place. A part goes back for as long as the model still makes that: an edit of it wins.
++#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
++#[serde(transparent)]
++pub struct AsRead(Option<Arc<BTreeMap<String, Part>>>);
++
++#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
++struct Part {
++    xml: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    made: Option<u64>,
++}
++
++fn fingerprint(made: &str) -> u64 {
++    let mut h = DefaultHasher::new();
++    h.write(made.as_bytes());
++    h.finish()
++}
++
++impl AsRead {
++    /// Nothing is kept: the case for all but a few objects.
++    pub fn is_empty(&self) -> bool {
++        self.0.is_none()
++    }
++
++    fn put(&mut self, name: &str, part: Part) {
++        if part.xml.len() <= MAX_PART {
++            Arc::make_mut(self.0.get_or_insert_default()).insert(name.to_string(), part);
++        }
++    }
++
++    /// Keeps the part `name`, for which the model as read makes `made`.
++    pub fn keep(&mut self, name: &str, xml: String, made: &str) {
++        self.put(name, Part { xml, made: Some(fingerprint(made)) });
++    }
++
++    /// Keeps the part `name`, which the model has nothing of.
++    pub fn keep_extra(&mut self, name: &str, xml: String) {
++        self.put(name, Part { xml, made: None });
++    }
++
++    /// The part `name` when the model, which makes `made` in its place now, hasn't been changed there.
++    pub fn unchanged(&self, name: &str, made: &str) -> Option<&str> {
++        let part = self.0.as_ref()?.get(name)?;
++        (part.made == Some(fingerprint(made))).then_some(part.xml.as_str())
++    }
++
++    /// The part `name` that the model has nothing of.
++    pub fn extra(&self, name: &str) -> Option<&str> {
++        self.0.as_ref()?.get(name).filter(|p| p.made.is_none()).map(|p| p.xml.as_str())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_part_goes_back_until_the_model_makes_something_else() {
++        let mut kept = AsRead::default();
++        assert!(kept.is_empty() && kept.unchanged("fill", "").is_none());
++        kept.keep("fill", "<theme/>".into(), "<rgb/>");
++        kept.keep_extra("style", "<style/>".into());
++        let json = serde_json::to_string(&kept).unwrap();
++        let kept: AsRead = serde_json::from_str(&json).unwrap();
++        assert_eq!(kept.unchanged("fill", "<rgb/>"), Some("<theme/>"));
++        assert_eq!(kept.unchanged("fill", "<other/>"), None);
++        assert_eq!((kept.extra("style"), kept.extra("fill")), (Some("<style/>"), None));
++        assert_eq!(serde_json::to_string(&AsRead::default()).unwrap(), "null");
++    }
++}
+diff --git a/crates/wordmodel/src/lib.rs b/crates/wordmodel/src/lib.rs
+index fbe28bb982d8099b61df6fef50750c152527cd02..80d72060ca6f14952f26e6c83da4535e674bbec0 100644
+--- a/crates/wordmodel/src/lib.rs
++++ b/crates/wordmodel/src/lib.rs
+@@ -16,6 +16,7 @@
+ #[doc = include_str!("../README.md")]
+ struct ReadmeExamples;
+ 
++pub mod as_read;
+ pub mod bidi;
+ mod byte_store;
+ pub mod chart;
+diff --git a/crates/wordmodel/src/para/float.rs b/crates/wordmodel/src/para/float.rs
+index e3c7b7624b5f1dea967ad05b7f17f2aa51996d3e..67ac498e57c084aabd660e229ba4561d7f8d256b 100644
+--- a/crates/wordmodel/src/para/float.rs
++++ b/crates/wordmodel/src/para/float.rs
+@@ -199,6 +199,9 @@ pub struct Float {
+     /// the turned object overhang it (see [`Float::line_pad`]). Cleared by [`Float::set_spin`].
+     #[serde(skip_serializing_if = "is_false")]
+     pub bare_turn: bool,
++    /// Parts of the object's drawing as the file had them.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ /// Longest alternative text kept (characters): hostile files and commands are capped.

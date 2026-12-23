@@ -1,0 +1,1582 @@
+What is typed during a slow frame does what it does in a quick one, and a few messages and lines read better.
+
+- `ui-egui/app/keystrokes.rs`: what a workbook ends up with depends on the order of the events, not on how they fall into frames. A frame
+  gets one step: a keystroke with its character, one spelling of an input method, or the press or release of a button; the rest waits for
+  the next frames. The grid, the cell editor and the ribbon each search a frame's events for the keys they know, so numbers typed while a
+  large workbook was being saved went a digit to a cell over the cells below, and text next to a Ctrl key was dropped. A change of Shift,
+  Ctrl or the window's focus starts a step, so an Enter that waited is not a Shift+Enter because the next word is a capital one. Only an
+  arrow held down on the grid goes together. What just opened is drawn before it gets keys, and a click is over before the next step.
+  Takes the place of the held keys of 0012. `keystrokes/tests.rs` types the same lines, 300 random ones among them, an event a frame and
+  all in one frame.
+- `ui-egui/app/composition.rs`: a syllable that is being spelled is not cut. eframe empties the browser's text field when egui asks for it
+  (the focus moves), and takes the keyboard from it after a frame whose output has no place for text (a font has come in, a button has the
+  keyboard); an input method that forgets the syllable then goes on with half of it. An egui plugin sees to it that every frame has one, the
+  last or else the selected cell, and that nothing asks for an interruption while the browser composes. A click in the middle of a syllable
+  waits for its end, which the browser reports after the click, and the text stays in the cell it was typed in.
+- Ctrl+V takes what a Ctrl+C or Ctrl+X before it copied, if that was still waiting when the browser read the clipboard.
+- A font that comes in while something is typed changes nothing else. The frame that isn't drawn for it took the keyboard from the cell
+  editor, whose arrow keys then no longer left the cell (after the first bold), doubled the syllable being spelled and lost the click of a
+  button held down. It waits for a frame that is given nothing, and what has the keyboard keeps it.
+- Enter and Tab in the cell editor take Shift from the key's own event.
+- Enter answers the "save changes?" question with Save, as in Excel. It did nothing.
+- Save takes what was typed before its key, not what follows it. The save key of an input method is sent once more as an ordinary key, behind
+  the text it commits, instead of a message past the queue.
+- A CP949 or Windows-1252 file that is saved as UTF-8 for a character its encoding lacks says so in the info bar.
+- An empty .xlsx from the page is reported as damaged. It was taken for no file at all, and the window kept its old workbook while the page
+  took it to hold the new file.
+- Korean for the errors of a formula that can't be entered.
+- Wrapped lines a little taller than their row lose the space under the last line, not the tops of the letters of the first.
+
+---
+diff --git a/apps/gridcraft-web/Cargo.toml b/apps/gridcraft-web/Cargo.toml
+index 6c132f2a5bb151a98ce5eded5cfaf506fe7c9d88..87460524c626269d08870cfeee58d3ac05c78a93 100644
+--- a/apps/gridcraft-web/Cargo.toml
++++ b/apps/gridcraft-web/Cargo.toml
+@@ -28,4 +28,4 @@ rfd = { workspace = true }
+ wasm-bindgen = "0.2"
+ wasm-bindgen-futures = "0.4"
+ js-sys = "0.3"
+-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlCanvasElement", "HtmlAnchorElement", "HtmlIFrameElement", "Blob", "BlobPropertyBag", "Url", "Location", "CssStyleDeclaration", "Clipboard", "ClipboardItem", "Navigator", "MessageEvent", "UrlSearchParams", "AddEventListenerOptions", "Storage", "CustomEvent", "CustomEventInit", "KeyboardEvent"] }
++web-sys = { version = "0.3", features = ["Window", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlCanvasElement", "HtmlAnchorElement", "HtmlIFrameElement", "Blob", "BlobPropertyBag", "Url", "Location", "CssStyleDeclaration", "Clipboard", "ClipboardItem", "Navigator", "MessageEvent", "UrlSearchParams", "AddEventListenerOptions", "Storage", "CustomEvent", "CustomEventInit", "KeyboardEvent", "KeyboardEventInit"] }
+diff --git a/apps/gridcraft-web/src/host.rs b/apps/gridcraft-web/src/host.rs
+index 8f67e9875ce8948d882f3141d90a47e1dbd77363..fbba9bc6dcc1c49f6260a9dd3fa492bb1d80a330 100644
+--- a/apps/gridcraft-web/src/host.rs
++++ b/apps/gridcraft-web/src/host.rs
+@@ -15,7 +15,7 @@
+ //! - `gpv:pick`, without detail: File › Open. The page asks for the file, since a browser picker doesn't tell its path.
+ 
+ use std::cell::{Cell, RefCell};
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::rc::Rc;
+ 
+ use gridcraft_ui_egui::{HostEvent, HostEvents, Inbox, Services, SheetApp};
+@@ -36,6 +36,8 @@ pub struct Bridge {
+     composing: Rc<Cell<bool>>,
+     /// How each text file the page sent was written, by name: Save writes it the same way.
+     text_forms: Rc<RefCell<HashMap<String, TextForm>>>,
++    /// The ones last written as UTF-8 because their encoding lacks a character.
++    became_utf8: Rc<RefCell<HashSet<String>>>,
+ }
+ 
+ impl Bridge {
+@@ -45,6 +47,7 @@ impl Bridge {
+             dirty: Rc::default(),
+             composing: Rc::default(),
+             text_forms: Rc::default(),
++            became_utf8: Rc::default(),
+         })
+     }
+ 
+@@ -62,7 +65,7 @@ impl Bridge {
+                 ctx.request_repaint();
+             });
+         }
+-        hear_save_keys_of_an_input_method(events, ctx.clone());
++        hear_save_keys_of_an_input_method(self.canvas.clone());
+         for (kind, composing) in [("compositionstart", true), ("compositionend", false)] {
+             let (state, ctx) = (self.composing.clone(), ctx.clone());
+             on_document(kind, move |_: web_sys::Event| {
+@@ -81,6 +84,12 @@ impl Bridge {
+             // A text file that is new gets the form Korean Excel reads.
+             let form = bridge.text_forms.borrow().get(name).copied().or_else(|| crate::text_file::is_text_file(name).then_some(TextForm::EXPORT));
+             let written = form.map(|form| form.write(bytes));
++            let utf8 = form.zip(written.as_deref()).is_some_and(|(form, written)| form.became_utf8(written));
++            if !utf8 {
++                bridge.became_utf8.borrow_mut().remove(name);
++            } else if bridge.became_utf8.borrow_mut().insert(name.to_string()) {
++                events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(HostEvent::BecameUtf8(name.to_string()));
++            }
+             bridge.post_save(name, written.as_deref().unwrap_or(bytes), save_as, false)
+         }));
+         let bridge = self.clone();
+@@ -191,8 +200,9 @@ impl Bridge {
+ 
+ /// Ctrl+S, Ctrl+Shift+S and F12 while an input method composes: eframe keeps the keys of a composition from egui, so Hangul
+ /// typed right up to Ctrl+S would neither be saved nor say so. Leaving the input for a moment makes the browser commit the
+-/// composition, which reaches the app before the save does.
+-fn hear_save_keys_of_an_input_method(events: HostEvents, ctx: egui::Context) {
++/// composition; the key follows it once more, without an input method, so egui gets it behind what was typed. (On the canvas:
++/// eframe's text field takes a key press without a key code for an input method's.)
++fn hear_save_keys_of_an_input_method(canvas: web_sys::HtmlCanvasElement) {
+     on_document("keydown", move |key: web_sys::KeyboardEvent| {
+         let save = (key.ctrl_key() || key.meta_key()) && !key.alt_key() && key.code() == "KeyS";
+         if !(key.is_composing() || key.key_code() == 229) || !(save || key.code() == "F12") {
+@@ -200,12 +210,20 @@ fn hear_save_keys_of_an_input_method(events: HostEvents, ctx: egui::Context) {
+         }
+         key.prevent_default();
+         let document = web_sys::window().and_then(|w| w.document());
+-        if let Some(input) = document.and_then(|d| d.active_element()).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) {
+-            let _ = input.blur().and_then(|()| input.focus());
++        let Some(input) = document.and_then(|d| d.active_element()).and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) else { return };
++        let again = web_sys::KeyboardEventInit::new();
++        again.set_key(if save { "s" } else { "F12" });
++        again.set_code(&key.code());
++        (again.set_ctrl_key(key.ctrl_key()), again.set_meta_key(key.meta_key()), again.set_shift_key(key.shift_key()));
++        (again.set_bubbles(true), again.set_cancelable(true));
++        let sent = input
++            .blur()
++            .and_then(|()| input.focus())
++            .and_then(|()| web_sys::KeyboardEvent::new_with_keyboard_event_init_dict("keydown", &again))
++            .and_then(|again| canvas.dispatch_event(&again));
++        if let Err(e) = sent {
++            log::error!("couldn't pass on the save key: {e:?}");
+         }
+-        let event = HostEvent::SaveKey { save_as: !save || key.shift_key() };
+-        events.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(event);
+-        ctx.request_repaint();
+     });
+ }
+ 
+diff --git a/apps/gridcraft-web/src/text_file.rs b/apps/gridcraft-web/src/text_file.rs
+index 660f8f3e89d17c27519da57f091590001f3effd3..adb660a1594cf5447788464db33e9b0f2c5e2c7c 100644
+--- a/apps/gridcraft-web/src/text_file.rs
++++ b/apps/gridcraft-web/src/text_file.rs
+@@ -47,6 +47,11 @@ impl TextForm {
+         }
+     }
+ 
++    /// Whether `written` by this form is in another encoding than its own ([`Self::write`]).
++    pub fn became_utf8(self, written: &[u8]) -> bool {
++        matches!(self.encoding, Encoding::Cp949 | Encoding::Windows1252) && written.starts_with(BOM)
++    }
++
+     /// The engine's text in this form. Characters the encoding lacks make it UTF-8 with a mark, which Excel reads.
+     pub fn write(self, text: &[u8]) -> Vec<u8> {
+         self.write_with(text, two_byte_code)
+@@ -319,7 +324,9 @@ mod tests {
+     #[test]
+     fn characters_cp949_lacks_make_the_file_utf8_with_a_mark() {
+         let form = TextForm::of("가\r\n", Encoding::Cp949, false);
+-        assert_eq!(form.write_with("🙂\r\n".as_bytes(), |_| None), "\u{feff}🙂\r\n".as_bytes());
++        let written = form.write_with("🙂\r\n".as_bytes(), |_| None);
++        assert_eq!(written, "\u{feff}🙂\r\n".as_bytes());
++        assert!(form.became_utf8(&written) && !form.became_utf8(b"a\r\n") && !TextForm::EXPORT.became_utf8(&written));
+     }
+ 
+     #[test]
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 0c820d850518cfb2fd680c72c24285c6685335aa..7259fc09e2bd5e9ff809390900be9e2a616a9e6a 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -44,7 +44,8 @@ fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
+ }
+ 
+ fn open(s: &mut Session, p: &Json) -> Result<Json> {
+-    let (name, bytes) = if let Some(b) = str_param(p, "base64") {
++    // (An empty file is one too: `str_param` takes empty text for none.)
++    let (name, bytes) = if let Some(b) = p.get("base64").and_then(Json::as_str) {
+         (str_param(p, "name").unwrap_or("Book.xlsx").to_string(), crate::io::base64_decode(b).ok_or_else(|| bad("file.open", "invalid base64"))?)
+     } else if let Some(path) = str_param(p, "path") {
+         // Already open? Switch to it.
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index c9e6be4266acb0eb0ad4656bb9d2fa3bbdf404af..663be893399c06ee6a21eff1734927aa20139046 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -12,6 +12,7 @@ use super::{
+ };
+ 
+ mod clipboard;
++pub(crate) mod composition;
+ mod commands;
+ mod editing;
+ #[cfg(test)]
+@@ -22,6 +23,7 @@ mod hosted;
+ pub use hosted::HostState;
+ mod input;
+ mod keys;
++pub(crate) mod keystrokes;
+ mod prefs;
+ mod print;
+ mod quit;
+@@ -64,8 +66,15 @@ impl SheetApp {
+             fonts_bound: Vec::new(),
+             fonts_seen: (0, 0),
+             fonts_rebind: false,
++            fonts_wait: 0,
++            step_given: false,
++            owner_changed: false,
+             held_input: Vec::new(),
+-            held_focus: None,
++            keys_go_to: Default::default(),
++            key_owner_waits: 0,
++            frames_since_step: 0,
++            last_was_pointer: false,
++            text_field: Default::default(),
+             fonts_han: None,
+             effective_dark: false,
+             desktop_theme: desktop_theme::DesktopTheme::default(),
+@@ -152,7 +161,7 @@ impl SheetApp {
+         updates_ui::tick(self, ctx);
+         // Files read asynchronously (web file picker, dropped files).
+         self.drop_unanswered_command();
+-        self.poll_host_events(ctx);
++        self.poll_host_events();
+         self.poll_async_opens();
+         self.autosave(ctx);
+         self.update_title(ctx);
+@@ -211,33 +220,25 @@ impl SheetApp {
+         ctx.request_repaint();
+     }
+ 
+-    /// Gives keyboard input that nothing could take in this frame to the next one.
+-    pub(crate) fn hold_keys(&mut self, events: impl Iterator<Item = egui::Event>) {
+-        let keys = |e: &egui::Event| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Ime(_) | egui::Event::Paste(_));
+-        self.held_input.extend(events.filter(keys));
+-    }
+-
+     /// Lays out the whole window.
+     pub fn ui(&mut self, ui: &mut egui::Ui) {
+         let ctx = ui.ctx().clone();
+         if !self.fonts_ready || self.fonts_rebind {
+             // egui has taken this frame's input, and takes the keyboard from a widget that isn't drawn: what was typed while
+-            // a workbook's font comes in waits for the next frame, with the widget it was typed in.
+-            self.held_focus = self.held_focus.or_else(|| ctx.memory(|m| m.focused()));
++            // a workbook's font comes in waits for the next frame, and the widget it was typed in counts as drawn. (Given
++            // the keyboard back a frame later, the cell editor would take that for a click into it, and its arrow keys
++            // would no longer leave the cell.)
++            self.frames_since_step = self.frames_since_step.saturating_sub(1);
++            if let Some(widget) = ctx.memory(|m| m.focused()) {
++                ctx.check_for_id_clash(widget, egui::Rect::NOTHING, "");
++            }
+             // (A synthetic step is offered again by `raw_input_hook`.)
+             if !self.synthetic_pending {
+-                self.held_input.append(&mut ctx.input_mut(|i| std::mem::take(&mut i.events)));
++                self.held_input.splice(0..0, ctx.input_mut(|i| std::mem::take(&mut i.events)));
+             }
+             ctx.request_repaint();
+             return;
+         }
+-        if let Some(widget) = self.held_focus.take() {
+-            ctx.memory_mut(|m| m.request_focus(widget));
+-        }
+-        if !self.held_input.is_empty() {
+-            let held = std::mem::take(&mut self.held_input);
+-            ctx.input_mut(|i| drop(i.events.splice(0..0, held)));
+-        }
+         let t0 = now_ms();
+         // A script may have switched windows since the last frame.
+         self.follow_active_window();
+@@ -469,10 +470,11 @@ mod lifecycle_tests {
+         let mut app = app();
+         (app.fonts_ready, app.fonts_set) = (true, true);
+         let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+-        for (rebind, text) in before.into_iter().chain(skipped) {
++        for (rebind, text) in before.into_iter().chain(skipped).chain([(false, ""); 6]) {
+             app.fonts_rebind = rebind;
+             let mut raw = raw_with_size(egui::vec2(900.0, 700.0));
+             raw.events.extend(text.chars().map(|c| egui::Event::Text(c.into())));
++            app.raw_input_hook(&ctx, &mut raw);
+             let _ = ui_pass(&ctx, raw, |ui| app.ui(ui));
+         }
+         assert_eq!(app.editor.as_ref().map(|e| e.text.trim_start_matches('0')), Some("ABCD"));
+diff --git a/crates/ui-egui/src/app/clipboard.rs b/crates/ui-egui/src/app/clipboard.rs
+index 4b7cc74d936410346dc83832b83d6bf242bc3d67..dd08ba5a83c4ad4a0c09cfdf1145786840ed5e9e 100644
+--- a/crates/ui-egui/src/app/clipboard.rs
++++ b/crates/ui-egui/src/app/clipboard.rs
+@@ -12,6 +12,7 @@ impl SheetApp {
+         let Some(text) = result.get("text").and_then(Json::as_str) else { return };
+         // The system clipboard gets this copy, so its text decides what Paste pastes.
+         self.clipboard_text_at_copy = None;
++        self.text_field.has_copied(text);
+         self.cut_text = (command == "edit.cut").then(|| text.replace("\r\n", "\n"));
+         if let Some(html) = result.get("html").and_then(Json::as_str)
+             && let Some(copy_html) = &mut self.services.copy_html
+diff --git a/crates/ui-egui/src/app/composition.rs b/crates/ui-egui/src/app/composition.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a433a843f3e67f1f41e95154c2dcb153be77d986
+--- /dev/null
++++ b/crates/ui-egui/src/app/composition.rs
+@@ -0,0 +1,107 @@
++//! What is being spelled with an input method is not cut.
++//!
++//! In the browser text comes in through a hidden text field of eframe's. Whatever moves the keyboard away from that field or
++//! empties it ends the composition: the syllable is cut in two, and an input method that has forgotten it starts a new one
++//! with the next letter (서울 became ㅜㄹ). eframe does so after every frame whose output has no place for text (`ime` is
++//! `None`): a frame that isn't drawn because a font has come in, or one in which a button of the ribbon has the keyboard.
++//! egui asks for it when the focus moves. The one plugin here sees to both, whatever the widgets put out.
++
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++
++use egui::output::IMEOutput;
++use egui::{Event, ImeEvent, OutputCommand, Rect};
++
++/// What the app knows of the browser's text field and clipboard. Shared with the egui plugin, which sees a frame's output.
++#[derive(Default)]
++pub(crate) struct TextField {
++    /// The browser has a composition running, whether or not what it spells has been handed over to the widgets.
++    composing: bool,
++    /// The widgets have been handed the beginning of a syllable, and not its end.
++    pub(super) spelling: bool,
++    /// How many frames the press of a button has waited for the end of the composition.
++    pub(super) press_waits: u8,
++    /// Where text was last said to go.
++    last: Option<IMEOutput>,
++    /// The selected cell and its caret, as last drawn: the place for text as long as nothing has asked for any.
++    cell: Option<(Rect, Rect)>,
++    /// What the app has put on the clipboard since the queue last asked.
++    copied: Option<String>,
++}
++
++#[derive(Clone, Default)]
++pub(crate) struct SharedTextField(Arc<Mutex<TextField>>);
++
++impl SharedTextField {
++    pub(super) fn lock(&self) -> MutexGuard<'_, TextField> {
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// (Only the first one is added to a context.)
++    pub(super) fn watch(&self, ctx: &egui::Context) {
++        ctx.add_plugin(KeepComposition { field: self.clone() });
++    }
++
++    pub(crate) fn cell_drawn(&self, rect: Rect, caret: Rect) {
++        self.lock().cell = Some((rect, caret));
++    }
++
++    pub(crate) fn has_copied(&self, text: &str) {
++        self.lock().copied = Some(text.to_owned());
++    }
++}
++
++impl TextField {
++    /// Takes note of what the browser reports, before any of it waits.
++    pub(super) fn reported(&mut self, events: &[Event]) {
++        self.composing = events.iter().fold(self.composing, still_spelling);
++    }
++
++    /// The browser didn't end the composition when a button was pressed (it reports no end after a touch): what the widgets
++    /// have been handed of it is all there is.
++    pub(super) fn give_up(&mut self) {
++        (self.composing, self.spelling, self.press_waits) = (false, false, 0);
++    }
++
++    pub(super) fn take_copied(&mut self) -> Option<String> {
++        self.copied.take()
++    }
++}
++
++/// Whether a composition is running after `event`. eframe reports no key that the input method takes.
++pub(super) fn still_spelling(before: bool, event: &Event) -> bool {
++    match event {
++        Event::Ime(ImeEvent::Preedit { .. }) => true,
++        Event::Ime(ImeEvent::Commit(_)) | Event::Text(_) | Event::Key { pressed: true, .. } => false,
++        _ => before,
++    }
++}
++
++struct KeepComposition {
++    field: SharedTextField,
++}
++
++impl egui::Plugin for KeepComposition {
++    fn debug_name(&self) -> &'static str {
++        "KeepComposition"
++    }
++
++    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
++        let mut field = self.field.lock();
++        let output = &mut output.platform_output;
++        for command in &output.commands {
++            if let OutputCommand::CopyText(text) = command {
++                field.copied = Some(text.clone());
++            }
++        }
++        let ime = output.ime.get_or_insert_with(|| {
++            let corner = Rect::from_min_size(ctx.content_rect().min, egui::vec2(1.0, 1.0));
++            let (rect, caret) = field.cell.unwrap_or((corner, corner));
++            field.last.clone().unwrap_or_else(|| IMEOutput::new(egui::Id::unique("gridcraft.no_text"), 0, egui::IMEPurpose::Normal, rect, caret))
++        });
++        if field.composing && ime.reset_request.is_none() {
++            ime.should_interrupt_composition = false;
++        }
++        // (Not its purpose: eframe composes nothing in a password field, which may be gone by the next frame.)
++        field.last = Some(IMEOutput::new(ime.owner, ime.context_generation, egui::IMEPurpose::Normal, ime.rect, ime.cursor_rect));
++    }
++}
+diff --git a/crates/ui-egui/src/app/fonts.rs b/crates/ui-egui/src/app/fonts.rs
+index 6cd4ac6039a2c7210efaf41b6a63dca0544efb8a..81190399b5c269e6b6955cce6f5ac4e0c21485c3 100644
+--- a/crates/ui-egui/src/app/fonts.rs
++++ b/crates/ui-egui/src/app/fonts.rs
+@@ -69,7 +69,10 @@ impl SheetApp {
+         // before it handles input, so a font change requested now would consume the step without
+         // applying it. Delay the change one frame; the hidden-paint request keeps it coming.
+         let defer_font_change = self.synthetic_pending || !self.synthetic.is_empty();
+-        if !defer_font_change && self.fonts_han.is_some_and(|han| han != theme::HanOrder::of(self.ui.language)) {
++        if !defer_font_change
++            && self.fonts_han.is_some_and(|han| han != theme::HanOrder::of(self.ui.language))
++            && self.frame_can_go_undrawn(ctx)
++        {
+             self.fonts_ready = false;
+             self.fonts_set = false;
+         }
+@@ -84,6 +87,28 @@ impl SheetApp {
+         }
+     }
+ 
++    /// Whether a frame that isn't drawn would undo something: egui forgets what a button is held on, that a syllable is
++    /// unfinished (it would be there twice), and which button of a message the keyboard is on.
++    pub(super) fn in_the_middle(&self, spelling: bool, ctx: &egui::Context) -> bool {
++        spelling || self.message.is_some() || ctx.input(|i| i.pointer.any_down())
++    }
++
++    /// Whether this frame has been given nothing that was typed or clicked, and is not in the middle of something, nor of the
++    /// keyboard going over to what just opened. egui has taken what it was given by now, and what it makes of the end of a
++    /// click, or of a key that moves the keyboard on, can't be had a second time. Otherwise the fonts change in the next
++    /// frame that can go undrawn, and none is given anything new until then (see `hand_over_one_step`).
++    pub(super) fn frame_can_go_undrawn(&mut self, ctx: &egui::Context) -> bool {
++        let spelling = self.text_field.lock().spelling;
++        let in_the_middle = self.step_given || self.in_the_middle(spelling, ctx);
++        // (Two widgets that keep taking the keyboard from each other don't hold up the fonts.)
++        let wait = in_the_middle || (self.owner_changed && self.fonts_wait < 8);
++        self.fonts_wait = if wait { self.fonts_wait.saturating_add(1) } else { 0 };
++        if wait {
++            ctx.request_repaint();
++        }
++        !wait
++    }
++
+     /// Applies the pending font set. New fonts apply from the next frame on: paint nothing until
+     /// then. Startup always proceeds: without it a queued step would be re-offered forever.
+     fn start_font_setup(&mut self, ctx: &egui::Context) {
+@@ -115,9 +140,9 @@ impl SheetApp {
+         let mut seen = self.fonts_key();
+         // In the browser font files arrive on their own schedule, and which ones are read depends on the styles in use.
+         #[cfg(target_arch = "wasm32")]
+-        let arrived = fonts::host::take_arrived();
++        let arrived = fonts::host::take_arrived() | (self.fonts_wait > 0);
+         #[cfg(not(target_arch = "wasm32"))]
+-        let arrived = false;
++        let arrived = self.fonts_wait > 0;
+         #[cfg(target_arch = "wasm32")]
+         if self.dialog.as_ref().is_some_and(|d| d.name() == "equation") {
+             seen.0 = !seen.0;
+@@ -132,7 +157,7 @@ impl SheetApp {
+             let (styles, equations) = self.used_font_styles();
+             fonts::host::set_used(styles, equations) || arrived
+         };
+-        if used == self.fonts_bound && !arrived {
++        if used == self.fonts_bound && !arrived || !self.frame_can_go_undrawn(ctx) {
+             return;
+         }
+         theme::load_fonts(ctx, theme::font_definitions_with(self.ui.language, &used));
+diff --git a/crates/ui-egui/src/app/hosted.rs b/crates/ui-egui/src/app/hosted.rs
+index 9d79057b2a18a81bf428f5d8fd8d3d07ec5d767b..5074e9629cb704af1b05e0ca65f8698fe257bd1c 100644
+--- a/crates/ui-egui/src/app/hosted.rs
++++ b/crates/ui-egui/src/app/hosted.rs
+@@ -41,7 +41,7 @@ pub struct HostState {
+     taken_back: Option<HandedOver>,
+     /// Save (`false`) or Save As (`true`), pressed in this frame: it runs in the next one, after the cell editor has taken
+     /// the frame's typing.
+-    save_key: Option<bool>,
++    pub(super) save_key: Option<bool>,
+ }
+ 
+ /// A workbook on its way to a file.
+@@ -232,11 +232,8 @@ impl SheetApp {
+     }
+ 
+     /// Hears what the page did with the saves, and runs a save key pressed in the last frame.
+-    pub(super) fn poll_host_events(&mut self, ctx: &egui::Context) {
+-        if !self.held_input.is_empty() && self.host.save_key.is_some() {
+-            // Typed before the key was pressed, and still on its way to the editor.
+-            ctx.request_repaint();
+-        } else if let Some(save_as) = self.host.save_key.take() {
++    pub(super) fn poll_host_events(&mut self) {
++        if let Some(save_as) = self.host.save_key.take() {
+             self.run_or_alert(if save_as { "file.saveAs" } else { "file.save" }, json!({}));
+         }
+         let events = self.services.host_events.as_ref();
+@@ -245,7 +242,10 @@ impl SheetApp {
+             match event {
+                 HostEvent::Saved(name) => self.save_reached_its_file(&name),
+                 HostEvent::Unsaved(name) => self.take_back_failed_save(&name),
+-                HostEvent::SaveKey { save_as } => self.press_save_key(save_as, ctx),
++                HostEvent::BecameUtf8(name) => {
++                    let text = format!("'{name}' is saved as UTF-8: it has a character that the file's own encoding can't hold.");
++                    self.notice = Some(Notice { text, kind: NoticeKind::Info, action: None, details: None });
++                }
+             }
+         }
+     }
+@@ -261,14 +261,9 @@ impl SheetApp {
+             let save_as = i.consume_key(ctrl | egui::Modifiers::SHIFT, egui::Key::S) || i.consume_key(egui::Modifiers::NONE, egui::Key::F12);
+             if save_as { Some(true) } else { i.consume_key(ctrl, egui::Key::S).then_some(false) }
+         });
+-        if let Some(save_as) = pressed {
+-            self.press_save_key(save_as, ctx);
+-        }
+-    }
+-
+-    fn press_save_key(&mut self, save_as: bool, ctx: &egui::Context) {
+-        if self.dialog.is_none() && self.message.is_none() {
+-            self.host.save_key = Some(save_as);
++        if pressed.is_some() {
++            // The editor sees this frame's typing first; what is typed behind the key waits for the save.
++            self.host.save_key = pressed;
+             ctx.request_repaint();
+         }
+     }
+@@ -521,7 +516,7 @@ mod tests {
+         assert_eq!(*replaced.lock().unwrap(), 0, "the first workbook");
+         let answer = move |app: &mut SheetApp, event| {
+             queue.lock().unwrap().push(event);
+-            app.poll_host_events(&egui::Context::default());
++            app.poll_host_events();
+         };
+         (app, saves, inbox, answer, replaced)
+     }
+@@ -569,6 +564,30 @@ mod tests {
+         assert_eq!(last_save(&saves), ("list.csv".into(), false));
+     }
+ 
++    #[test]
++    fn enter_answers_the_save_changes_question_with_save() {
++        let ctx = egui::Context::default();
++        crate::framework::install_headless(&ctx);
++        ctx.set_fonts(crate::theme::font_definitions());
++        let (mut app, saves, ..) = answering_app();
++        (app.fonts_ready, app.fonts_set) = (true, true);
++        edit(&mut app, "precious");
++        app.run("file.new", json!({})).unwrap();
++        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
++        for events in [vec![], vec![], vec![enter], vec![], vec![]] {
++            assert_eq!(saves.lock().unwrap().len(), 0);
++            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0)));
++            let mut raw = egui::RawInput { screen_rect, events, ..Default::default() };
++            app.raw_input_hook(&ctx, &mut raw);
++            ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
++            if !saves.lock().unwrap().is_empty() {
++                break;
++            }
++        }
++        assert_eq!(last_save(&saves), ("Book1.xlsx".into(), true));
++        assert!(app.dialog.is_none());
++    }
++
+     #[test]
+     fn save_in_the_save_changes_question_keeps_the_workbook_until_it_is_on_disk() {
+         for command in ["file.new", "file.close"] {
+@@ -620,6 +639,11 @@ mod tests {
+         app.services.inbox.as_ref().unwrap().lock().unwrap().push(("other.csv".into(), b"b\r\n".to_vec()));
+         app.poll_async_opens();
+         assert_eq!(*replaced.lock().unwrap(), 2);
++        // An empty file is as damaged as any.
++        app.message = None;
++        from_host(&mut app, &inbox, "empty.xlsx", b"");
++        assert!(app.message.is_some());
++        assert_eq!(*replaced.lock().unwrap(), 3);
+     }
+ 
+     #[test]
+@@ -645,13 +669,25 @@ mod tests {
+         let mut out = ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |ui| app.take_save_keys(ui.ctx()));
+         out.textures_delta.clear();
+         assert!(saves.lock().unwrap().is_empty(), "the editor sees this frame's typing first");
+-        app.poll_host_events(&ctx);
++        app.poll_host_events();
+         assert_eq!(last_save(&saves), ("Book1.xlsx".into(), true));
+         assert!(!app.has_unentered_text() && app.editor.is_none());
+         let wb = &app.session.active().unwrap().wb;
+         assert_eq!(gridcraft_engine::display::value_text(wb, &wb.sheets[0], CellRef::new(0, 0)), "abc");
+     }
+ 
++    #[test]
++    fn a_text_file_that_becomes_utf8_says_so() {
++        let (mut app, _, _) = hosted_app();
++        app.ui.language = crate::i18n::Language::Ko;
++        let events = crate::HostEvents::default();
++        events.lock().unwrap().push(HostEvent::BecameUtf8("명단.csv".into()));
++        app.services.host_events = Some(events);
++        app.poll_host_events();
++        let shown = app.notice.map(|n| app.ui.language.tr_error(&n.text)).unwrap_or_default();
++        assert!(shown.starts_with("원래 인코딩") && shown.contains("'명단.csv'"), "{shown}");
++    }
++
+     #[test]
+     fn free_titles() {
+         let taken: HashSet<String> = ["book1.xlsx", "a.xlsx", "a (2).xlsx", "b.csv"].map(str::to_string).into();
+diff --git a/crates/ui-egui/src/app/input.rs b/crates/ui-egui/src/app/input.rs
+index 45a7c5f46d2758c59f9af6b1e218b701d19f4d47..b203b15e758d0eadec50513d5383dc667cacd5b5 100644
+--- a/crates/ui-egui/src/app/input.rs
++++ b/crates/ui-egui/src/app/input.rs
+@@ -3,6 +3,7 @@ use super::{SheetApp, control};
+ impl SheetApp {
+     /// Records capture geometry from the fresh raw frame, then offers exactly one pending synthetic batch and tracks whether it was applied.
+     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
++        self.hand_over_one_step(ctx, raw);
+         // Capture geometry from this frame's real input before any synthetic event is added. This
+         // runs on every native frame, including hidden/minimized logic-only ticks, so a resize,
+         // DPI/zoom change, Wayland frame without `inner_rect`, or minimize/restore is recorded
+diff --git a/crates/ui-egui/src/app/keystrokes.rs b/crates/ui-egui/src/app/keystrokes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1dcfafd74449a8f6a9a80df3d2cd1ce4b61612b
+--- /dev/null
++++ b/crates/ui-egui/src/app/keystrokes.rs
+@@ -0,0 +1,248 @@
++//! One keystroke per frame.
++//!
++//! A slow frame (a file being opened or saved, a long recalculation) leaves every key pressed during it to the next frame.
++//! The grid, the cell editor, the ribbon and the dialogs each look through a frame's events for the keys they know, so
++//! with several keystrokes in one frame Enter would act before the digits typed ahead of it, or a save after what was typed
++//! behind it. What is waiting is therefore handed over in the order it came, a frame for each step, and a step sees the
++//! keyboard as it was then: whether Shift is held, or the window has the keyboard, is part of the order too. What a
++//! workbook ends up with depends on the order of the events alone, not on how they fall into frames.
++
++use egui::{Event, ImeEvent, Key, Modifiers};
++
++use super::SheetApp;
++use super::composition::still_spelling;
++
++/// Who reads the keyboard, as far as it shows: the widget with the focus, and whether a cell editor, a text box, a dialog
++/// or a message is open.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct KeyOwner {
++    focus: Option<egui::Id>,
++    open: [bool; 4],
++}
++
++/// What the next frame has been given so far.
++#[derive(Clone, Debug, PartialEq)]
++enum Step {
++    /// Nothing that anyone acts on.
++    Empty,
++    /// A key went down. The character it types, or what the browser makes of Ctrl+C, X and V, comes after it.
++    Key(Key, Modifiers),
++    /// A character. Without a text field that has the browser's focus, eframe reports it before its key.
++    Character(String),
++    /// An input method spelling something. Only its latest spelling counts.
++    Composing,
++    /// A button went down or up. Where the pointer moves after it is for the next frame: egui goes by its last place.
++    Button,
++    /// All there is of a keystroke.
++    Done,
++}
++
++/// How many of the waiting `events` make up the next frame's step: one keystroke, composed text, or press or release of a
++/// button. An arrow held down on the grid (`arrows_together`) is one step, for it must not run on after it is let go.
++fn next_step(events: &[Event], arrows_together: bool) -> usize {
++    let (mut step, mut moved) = (Step::Empty, false);
++    for (i, event) in events.iter().enumerate() {
++        let next = match event {
++            // The whole step is taken with the keys that are held at its start.
++            Event::ModifiersChanged(_) | Event::WindowFocused(_) => (i == 0).then_some(Step::Empty),
++            Event::Key { key: Key::ShiftLeft | Key::ShiftRight | Key::ControlLeft | Key::ControlRight, pressed: true, .. } => {
++                (step == Step::Empty).then_some(Step::Empty)
++            }
++            Event::Key { key, pressed: true, modifiers, .. } => match &step {
++                Step::Empty => Some(Step::Key(*key, *modifiers)),
++                Step::Character(text) if types(*key, text) => Some(Step::Done),
++                Step::Key(k, m) if arrows_together && k == key && m == modifiers && moves(*k) => Some(step.clone()),
++                _ => None,
++            },
++            Event::Key { key, pressed: false, .. } => Some(if matches!(&step, Step::Key(k, _) if k == key) { Step::Done } else { step.clone() }),
++            Event::Text(text) => match &step {
++                Step::Empty => Some(Step::Character(text.clone())),
++                Step::Key(k, m) if (m.alt || !commands(*m)) && !names_a_command(*k) => Some(Step::Done),
++                _ => None,
++            },
++            Event::Ime(ime) => match step {
++                Step::Empty | Step::Composing => Some(if matches!(ime, ImeEvent::Preedit { .. }) { Step::Composing } else { Step::Done }),
++                _ => None,
++            },
++            Event::Copy | Event::Cut | Event::Paste(_) | Event::PasteImage(_) => match step {
++                Step::Empty => Some(Step::Done),
++                Step::Key(k, m) if commands(m) || matches!(k, Key::Copy | Key::Cut | Key::Paste | Key::Insert | Key::Delete) => Some(Step::Done),
++                _ => None,
++            },
++            // (A release in the frame of the movement would end a drag before it began.)
++            event if is_button(event) => (step == Step::Empty && !moved).then_some(Step::Button),
++            Event::MiddleClickPaste { .. } => matches!(step, Step::Empty | Step::Button).then_some(Step::Done),
++            Event::PointerMoved(_) | Event::MouseWheel { .. } | Event::Zoom(_) => {
++                moved = true;
++                (step != Step::Button).then(|| step.clone())
++            }
++            _ => continue,
++        };
++        match next {
++            Some(next) => step = next,
++            None => return i,
++        }
++    }
++    events.len()
++}
++
++fn is_button(event: &Event) -> bool {
++    matches!(event, Event::PointerButton { .. })
++}
++
++fn is_typing(event: &Event) -> bool {
++    matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::PasteImage(_))
++}
++
++fn commands(m: Modifiers) -> bool {
++    m.ctrl || m.command || m.mac_cmd
++}
++
++/// Whether `key` types no character: a character that comes after it has a key that eframe doesn't know.
++fn names_a_command(key: Key) -> bool {
++    matches!(key, Key::Enter | Key::Tab | Key::Escape | Key::Backspace | Key::Delete | Key::Insert | Key::Home | Key::End)
++        || moves(key)
++        || (Key::F1..=Key::F35).contains(&key)
++}
++
++/// Whether `text` is what `key` types.
++fn types(key: Key, text: &str) -> bool {
++    if key == Key::Space { text == " " } else { Key::from_name(&text.to_uppercase()) == Some(key) }
++}
++
++fn moves(key: Key) -> bool {
++    matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::PageUp | Key::PageDown)
++}
++
++/// Pressing a button ends what is being spelled, which was typed before it and belongs to the cell it was typed in. The browser
++/// reports the press first and then the finished text, as the keyboard leaves the text field, so the text is put back in
++/// front of the press. Returns the place of a press that still waits for it. `spelling`: when the first event came.
++fn finish_spelling_before_press(events: &mut [Event], mut spelling: bool) -> Option<usize> {
++    let mut i = 0;
++    while i < events.len() {
++        if spelling && matches!(events[i], Event::PointerButton { pressed: true, .. }) {
++            let Some(end) = events[i..].iter().position(|e| matches!(e, Event::Ime(ImeEvent::Commit(_)))) else { return Some(i) };
++            events[i..=i + end].sort_by_key(|e| !matches!(e, Event::Ime(_)));
++        }
++        spelling = still_spelling(spelling, &events[i]);
++        i += 1;
++    }
++    None
++}
++
++/// The browser reads the clipboard when Ctrl+V goes down. If a copy or cut typed before it was still waiting then, what it
++/// read is older than what was `copied`, and it reported no paste at all if there was no text.
++fn paste_what_was_copied(events: &mut Vec<Event>, copied: &str) {
++    let is_paste = |e: &Event| matches!(e, Event::Paste(_) | Event::PasteImage(_));
++    let mut i = 0;
++    while i < events.len() {
++        let pastes = match &events[i] {
++            Event::Key { key: Key::V, pressed: true, modifiers, .. } => modifiers.command && !modifiers.alt,
++            Event::Key { key: Key::Insert, pressed: true, modifiers, .. } => modifiers.shift_only(),
++            _ => false,
++        };
++        if pastes && !events.get(i + 1).is_some_and(is_paste) {
++            events.insert(i + 1, Event::Paste(String::new()));
++        }
++        i += 1;
++    }
++    for event in events.iter_mut().filter(|e| is_paste(e)) {
++        *event = Event::Paste(copied.replace("\r\n", "\n"));
++    }
++    if copied.is_empty() {
++        events.retain(|e| !is_paste(e));
++    }
++}
++
++impl SheetApp {
++    /// Leaves one step's events in `raw` and keeps the rest for the frames after it.
++    pub(super) fn hand_over_one_step(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
++        let text_field = self.text_field.clone();
++        text_field.watch(ctx);
++        let mut text_field = text_field.lock();
++        text_field.reported(&raw.events);
++        let mut waiting = std::mem::take(&mut self.held_input);
++        waiting.append(&mut raw.events);
++        // (All that waits was typed after the copy. What came during its frame was too, and the browser may not have had it yet.)
++        if let Some(copied) = text_field.take_copied() {
++            paste_what_was_copied(&mut waiting, &copied);
++        }
++        let mut press = finish_spelling_before_press(&mut waiting, text_field.spelling);
++        let hidden = raw.viewports.get(&egui::ViewportId::ROOT).and_then(egui::ViewportInfo::visible) == Some(false);
++        // What just opened takes the keyboard when it is next drawn, and only then says which keys are its own. Until that is
++        // over, egui moves the focus with an arrow or Tab. (Two widgets that keep taking the focus from each other end it too.)
++        let owner = KeyOwner {
++            focus: ctx.memory(|m| m.focused()),
++            open: [self.editor.is_some(), self.text_box_editor.is_some(), self.dialog.is_some(), self.message.is_some()],
++        };
++        // The frame before was not drawn: what opened in the one before that has not been drawn yet either, and waits anew.
++        let owner = if self.fonts_rebind { KeyOwner::default() } else { owner };
++        self.owner_changed = std::mem::replace(&mut self.keys_go_to, owner) != owner;
++        let new_owner = self.owner_changed && !self.fonts_rebind && !waiting.is_empty() && self.key_owner_waits < 4;
++        self.key_owner_waits = if new_owner { self.key_owner_waits + 1 } else { 0 };
++        let on_grid = std::mem::take(&mut self.grid.reads_keys) && self.editor.is_none() && self.dialog.is_none() && self.message.is_none();
++        let undrawn = !self.fonts_ready || self.fonts_rebind || (self.fonts_wait > 0 && !self.in_the_middle(text_field.spelling, ctx));
++        let now = if hidden {
++            // No pass is run: eframe takes these back and offers them again, before anything newer.
++            waiting.len()
++        } else if undrawn || new_owner || self.host.save_key.is_some() {
++            // (The last: it saves what was typed before the save's key.)
++            0
++        } else {
++            let length = next_step(&waiting, on_grid);
++            let step = &waiting[..length];
++            // The grid ends a click, and sees where a drag has got to, in the frame after it. A list that typing opened can be
++            // clicked in the second one.
++            let drawn = match (step.iter().any(is_button), self.last_was_pointer) {
++                (false, true) if step.iter().any(is_typing) => 1,
++                (true, true) => 1,
++                (true, false) => 2,
++                (false, _) => 0,
++            };
++            // The end of the composition comes with the next frame: eframe runs one while the browser is still reporting the press.
++            if press == Some(0) {
++                text_field.press_waits += 1;
++                if text_field.press_waits > 2 {
++                    text_field.give_up();
++                    press = None;
++                }
++            }
++            if self.frames_since_step < drawn { 0 } else { length.min(press.unwrap_or(length)) }
++        };
++        self.held_input = waiting.split_off(now);
++        let dragged = || ctx.input(|i| i.pointer.any_down()) && waiting.iter().any(|e| matches!(e, Event::PointerMoved(_)));
++        if waiting.iter().any(is_typing) {
++            (self.frames_since_step, self.last_was_pointer) = (0, false);
++        } else if waiting.iter().any(is_button) || dragged() {
++            (self.frames_since_step, self.last_was_pointer) = (0, true);
++        } else {
++            self.frames_since_step = self.frames_since_step.saturating_add(1);
++        }
++        // Without its Cmd key let go, macOS never tells that a letter pressed with it was. eframe lets go of those that egui
++        // knows to be down when the browser reports the Cmd key, and the letter may have been waiting here then.
++        let let_go = |e: &Event| matches!(e, Event::Key { key: Key::SuperLeft | Key::SuperRight | Key::ControlLeft | Key::ControlRight, pressed: false, .. });
++        if let Some(at) = waiting.iter().position(let_go) {
++            let down = ctx.input(|i| i.keys_down.clone());
++            let release = |key| Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
++            waiting.splice(at..at, down.into_iter().map(release));
++        }
++        self.step_given = waiting.iter().any(|e| is_typing(e) || is_button(e) || matches!(e, Event::Copy | Event::Cut));
++        raw.events = waiting;
++        if !hidden {
++            text_field.spelling = raw.events.iter().fold(text_field.spelling, still_spelling);
++        }
++        if raw.events.iter().any(is_button) {
++            text_field.press_waits = 0;
++        }
++        // The window may have lost the keyboard since: a text field takes no key in a window without it.
++        if let Some(changed_to) = self.held_input.iter().find_map(|e| if let Event::WindowFocused(focused) = e { Some(*focused) } else { None }) {
++            raw.focused = !changed_to;
++        }
++        if !self.held_input.is_empty() {
++            ctx.request_repaint();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/ui-egui/src/app/keystrokes/tests.rs b/crates/ui-egui/src/app/keystrokes/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b696d17f0aaf217c52c52b9a555706c0b5c10ec9
+--- /dev/null
++++ b/crates/ui-egui/src/app/keystrokes/tests.rs
+@@ -0,0 +1,447 @@
++use egui::ImeEvent;
++
++use super::super::super::{Services, Session, theme};
++use super::*;
++
++/// What a hand on the keyboard makes eframe report, a list for each event of the browser. In a line of what is typed, a
++/// run of capitals is one hold of Shift, a syllable of Hangul is composed letter by letter, and `KEYS` stand for keys.
++#[derive(Default)]
++struct Hand {
++    reported: Vec<Vec<Event>>,
++    held: Modifiers,
++    /// Lets a key go only after the next one is down, as quick typists do.
++    rolls_over: bool,
++    still_down: Option<Key>,
++}
++
++const KEYS: [(char, Key, Modifiers); 20] = [
++    ('⏎', Key::Enter, Modifiers::NONE),
++    ('⇥', Key::Tab, Modifiers::NONE),
++    ('⇤', Key::Tab, Modifiers::SHIFT),
++    ('⤒', Key::Enter, Modifiers::SHIFT),
++    ('↑', Key::ArrowUp, Modifiers::NONE),
++    ('↓', Key::ArrowDown, Modifiers::NONE),
++    ('←', Key::ArrowLeft, Modifiers::NONE),
++    ('→', Key::ArrowRight, Modifiers::NONE),
++    ('⇓', Key::ArrowDown, Modifiers::SHIFT),
++    ('⌫', Key::Backspace, Modifiers::NONE),
++    ('⌦', Key::Delete, Modifiers::NONE),
++    ('⎋', Key::Escape, Modifiers::NONE),
++    ('✎', Key::F2, Modifiers::NONE),
++    ('ᵇ', Key::B, Modifiers::COMMAND),
++    ('ᶻ', Key::Z, Modifiers::COMMAND),
++    ('⏬', Key::Enter, Modifiers::COMMAND),
++    ('⌂', Key::Home, Modifiers::COMMAND),
++    ('ᶜ', Key::C, Modifiers::COMMAND),
++    ('ˣ', Key::X, Modifiers::COMMAND),
++    ('ᵛ', Key::V, Modifiers::COMMAND),
++];
++
++/// Clicks on cells, an arrow held down, cells selected by dragging, and another window that has the keyboard for a while.
++const CLICKS: [(char, egui::Pos2); 2] = [('①', egui::pos2(230.0, 330.0)), ('②', egui::pos2(420.0, 470.0))];
++/// The same clicks in the middle of a syllable: the browser reports the end of the composition after the press.
++const CUTTING_CLICKS: [(char, char); 2] = [('❶', '①'), ('❷', '②')];
++const HELD_DOWN: char = '▼';
++const DRAG: char = '▭';
++const ELSEWHERE: char = '☾';
++
++impl Hand {
++    fn type_line(&mut self, line: &str) {
++        for c in line.chars() {
++            let shift = c.is_ascii_uppercase() || "+()\"".contains(c);
++            if let Some((_, key, m)) = KEYS.iter().find(|k| k.0 == c) {
++                self.hold(*m);
++                self.press(*key, None);
++            } else if let Some((_, pos)) = CLICKS.iter().find(|k| k.0 == c) {
++                self.hold(Modifiers::NONE);
++                let button = |pressed| Event::PointerButton { pos: *pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
++                self.reported.extend([vec![Event::PointerMoved(*pos)], vec![button(true)], vec![button(false)]]);
++            } else if let Some((_, click)) = CUTTING_CLICKS.iter().find(|k| k.0 == c) {
++                let finished = self.reported.pop_if(|e| matches!(e[0], Event::Ime(ImeEvent::Commit(_))));
++                self.type_line(&click.to_string());
++                if let Some(finished) = finished {
++                    self.reported.insert(self.reported.len() - 1, finished);
++                }
++            } else if c == DRAG {
++                self.hold(Modifiers::NONE);
++                let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
++                let [from, to] = CLICKS.map(|c| c.1);
++                self.reported.extend([vec![Event::PointerMoved(from)], vec![button(from, true)]]);
++                self.reported.extend([0.3, 0.7, 1.0].map(|t| vec![Event::PointerMoved(from + t * (to - from))]));
++                self.reported.push(vec![button(to, false)]);
++            } else if c == ELSEWHERE {
++                self.hold(Modifiers::NONE);
++                self.let_go();
++                self.reported.extend([vec![Event::WindowFocused(false)], vec![Event::WindowFocused(true)]]);
++            } else if c == HELD_DOWN {
++                self.hold(Modifiers::NONE);
++                self.let_go();
++                let key = |pressed| Event::Key { key: Key::ArrowDown, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
++                self.reported.extend([vec![key(true)], vec![key(true)], vec![key(true)], vec![key(false)]]);
++            } else if ('가'..='힣').contains(&c) {
++                self.hold(Modifiers::NONE);
++                self.compose(c);
++            } else {
++                self.hold(if shift { Modifiers::SHIFT } else { Modifiers::NONE });
++                let key = match c {
++                    '+' => Key::Equals,
++                    '(' => Key::Num9,
++                    ')' => Key::Num0,
++                    '"' => Key::Quote,
++                    ' ' => Key::Space,
++                    _ => Key::from_name(&c.to_ascii_uppercase().to_string()).expect("a key"),
++                };
++                self.press(key, Some(c));
++            }
++        }
++        self.hold(Modifiers::NONE);
++        self.let_go();
++    }
++
++    /// Presses and lets go of Shift and Ctrl until `m` is what is held.
++    fn hold(&mut self, m: Modifiers) {
++        for (key, now, then) in [(Key::ShiftLeft, self.held.shift, m.shift), (Key::ControlLeft, self.held.command, m.command)] {
++            if now != then {
++                let mut held = self.held;
++                if key == Key::ShiftLeft {
++                    held.shift = then;
++                } else {
++                    (held.ctrl, held.command) = (then, then);
++                }
++                self.held = held;
++                self.reported.push(vec![Event::ModifiersChanged(held), self.key(key, then)]);
++            }
++        }
++    }
++
++    fn key(&self, key: Key, pressed: bool) -> Event {
++        Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: self.held }
++    }
++
++    fn press(&mut self, key: Key, types: Option<char>) {
++        if self.still_down == Some(key) {
++            self.let_go();
++        }
++        let mut events = vec![self.key(key, true)];
++        events.extend(types.map(|c| Event::Text(c.to_string())));
++        if self.held.command {
++            events.extend(match key {
++                Key::C => Some(Event::Copy),
++                Key::X => Some(Event::Cut),
++                // (`Desk` puts in what is on its clipboard.)
++                Key::V => Some(Event::Paste(String::new())),
++                _ => None,
++            });
++        }
++        self.reported.push(events);
++        if self.rolls_over {
++            self.let_go();
++            self.still_down = Some(key);
++        } else {
++            self.reported.push(vec![self.key(key, false)]);
++        }
++    }
++
++    fn let_go(&mut self) {
++        if let Some(key) = self.still_down.take() {
++            self.reported.push(vec![self.key(key, false)]);
++        }
++    }
++
++    /// The browser reports no keys for what the input method takes, only the spelling so far and the finished syllable.
++    fn compose(&mut self, syllable: char) {
++        const LEADS: &str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ";
++        let index = syllable as u32 - 0xAC00;
++        let open = char::from_u32(syllable as u32 - index % 28).expect("a syllable");
++        let lead = LEADS.chars().nth(index as usize / 588).expect("a consonant");
++        let mut spelled = vec![lead, open, syllable];
++        spelled.dedup();
++        let preedit = |c: char| vec![Event::Ime(ImeEvent::Preedit { text: c.to_string(), active_range_chars: Some(1..1) })];
++        self.reported.extend(spelled.into_iter().map(preedit));
++        self.reported.push(vec![Event::Ime(ImeEvent::Commit(syllable.to_string()))]);
++    }
++}
++
++struct Desk {
++    ctx: egui::Context,
++    app: SheetApp,
++    time: f64,
++    /// Whether the window has the keyboard when the frame begins, whatever still waits.
++    focused: bool,
++    /// How often egui told the browser to drop what the input method is spelling.
++    interruptions: u32,
++    /// Whether the browser has a composition running.
++    composing: bool,
++    clipboard: String,
++    /// Now and then a font comes in, and a frame is not drawn.
++    fonts_come_in: Option<Random>,
++}
++
++impl Desk {
++    fn new() -> Self {
++        let ctx = egui::Context::default();
++        crate::framework::install_headless(&ctx);
++        ctx.set_fonts(theme::font_definitions());
++        let mut session = Session::new();
++        session.new_workbook();
++        let mut app = SheetApp::new(session, Services::default());
++        (app.fonts_ready, app.fonts_set) = (true, true);
++        let clipboard = "넣은 글".to_owned();
++        let mut desk = Self { ctx, app, time: 0.0, focused: true, interruptions: 0, composing: false, clipboard, fonts_come_in: None };
++        desk.frame(vec![]);
++        desk.frame(vec![]);
++        desk
++    }
++
++    fn frame(&mut self, mut events: Vec<Event>) {
++        // The browser gives what is on the clipboard now, and reports no paste if that is nothing.
++        events.retain(|e| !matches!(e, Event::Paste(_)) || !self.clipboard.is_empty());
++        for event in &mut events {
++            if let Event::Paste(text) = event {
++                text.clone_from(&self.clipboard);
++            }
++        }
++        let ends_it = |e: &Event| matches!(e, Event::PointerButton { pressed: false, .. });
++        self.composing = events.iter().fold(self.composing, |before, e| still_spelling(before, e) && !ends_it(e));
++        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0)));
++        self.focused = events.iter().rev().find_map(|e| if let Event::WindowFocused(f) = e { Some(*f) } else { None }).unwrap_or(self.focused);
++        let mut raw = egui::RawInput { screen_rect, events, focused: self.focused, ..Default::default() };
++        self.app.raw_input_hook(&self.ctx, &mut raw);
++        // Two clicks on a cell are never near enough in time to be a double click, nor so far apart that Ctrl+Z in the cell
++        // editor, which goes by the clock, takes back less.
++        let presses = raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. }));
++        self.time += if presses { 0.45 } else { 0.01 };
++        raw.time = Some(self.time);
++        let app = &mut self.app;
++        let mut out = self.ctx.run_ui(raw, |ui| {
++            let came_in = app.fonts_rebind;
++            app.logic(ui.ctx());
++            let comes_in = !came_in && self.fonts_come_in.as_mut().is_some_and(|random| random.below(4) == 0);
++            if app.fonts_wait > 0 || comes_in {
++                app.fonts_rebind = app.frame_can_go_undrawn(ui.ctx());
++            }
++            app.ui(ui);
++        });
++        out.textures_delta.clear();
++        for command in out.platform_output.commands {
++            if let egui::OutputCommand::CopyText(text) = command {
++                self.clipboard = text.replace("\r\n", "\n");
++            }
++        }
++        // eframe takes the keyboard from the text field when there is no place for text, which ends a composition.
++        let ime = out.platform_output.ime.expect("a place for text in every frame");
++        assert!(!(self.composing && ime.should_interrupt_composition), "a composition is cut");
++        self.interruptions += u32::from(ime.should_interrupt_composition);
++    }
++
++    /// Frames without anything new until everything has been handed over.
++    fn drain(&mut self) {
++        let mut frames = 0;
++        while !self.app.held_input.is_empty() {
++            self.frame(vec![]);
++            frames += 1;
++            assert!(frames < 5000, "the queue does not empty");
++        }
++        self.frame(vec![]);
++    }
++
++    /// The filled cells, and the text of an open editor.
++    fn shown(&self) -> String {
++        let d = self.app.session.active().expect("a workbook");
++        let sheet = &d.wb.sheets[0];
++        let mut cells = Vec::new();
++        for row in 0..40 {
++            for col in 0..12 {
++                let at = crate::CellRef::new(row, col);
++                let text = gridcraft_engine::display::value_text(&d.wb, sheet, at);
++                if !text.is_empty() {
++                    cells.push(format!("{}={text}", at.a1()));
++                }
++            }
++        }
++        cells.extend(self.app.editor.as_ref().map(|e| format!("editing {}", e.text)));
++        cells.extend(self.app.message.as_ref().map(|m| format!("message {}", m.1)));
++        cells.join(" ")
++    }
++}
++
++/// Types into a new workbook, with as many of the browser's events in each frame as `frame_length` says.
++fn typed(hand: &Hand, frame_length: impl FnMut() -> usize) -> Desk {
++    typed_at(Desk::new(), hand, frame_length)
++}
++
++fn typed_at(mut desk: Desk, hand: &Hand, mut frame_length: impl FnMut() -> usize) -> Desk {
++    let mut rest = &hand.reported[..];
++    while !rest.is_empty() {
++        let (now, later) = rest.split_at(frame_length().clamp(1, rest.len()));
++        desk.frame(now.concat());
++        rest = later;
++    }
++    desk.drain();
++    desk
++}
++
++/// The workbook that `hand` makes must not depend on how its events fall into frames: here of at most `longest` events.
++/// With `fonts`, once more while fonts come in.
++fn same_in_frames_of(longest: usize, fonts: bool, what: &str, hand: &Hand, one_by_one: &Desk, random: &mut Random) {
++    let state = |desk: &Desk| {
++        let doc = desk.app.session.active().expect("a workbook");
++        (doc.wb.clone(), doc.selection.clone())
++    };
++    for fonts_come_in in std::iter::once(None).chain(fonts.then(|| Some(Random(random.0)))) {
++        let how = format!("in frames of {longest}{}", if fonts_come_in.is_some() { " while fonts come in" } else { "" });
++        let desk = Desk { fonts_come_in, ..Desk::new() };
++        let desk = typed_at(desk, hand, || if longest == usize::MAX { longest } else { 1 + random.below(longest) });
++        assert_eq!(desk.shown(), one_by_one.shown(), "{what}, {how}");
++        assert!(state(&desk) == state(one_by_one), "{what}, {how}: the text is right but not the rest");
++    }
++}
++
++/// xorshift64
++struct Random(u64);
++
++impl Random {
++    fn below(&mut self, n: usize) -> usize {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        (self.0 % n as u64) as usize
++    }
++}
++
++#[test]
++fn the_same_keys_make_the_same_workbook_however_they_fall_into_frames() {
++    let mut random = Random(0x5EED_0F_5EE7);
++    for (line, cells) in [
++        ("111⏎222⏎333⏎444⏎555⏎666⏎777⏎888⏎", "A1=111 A2=222 A3=333 A4=444 A5=555 A6=666 A7=777 A8=888"),
++        ("KRW⏎USD⏎EUR⏎JPY⏎", "A1=KRW A2=USD A3=EUR A4=JPY"),
++        ("AB⇥CD⇥EF⇥GH⏎x⏎", "A1=AB B1=CD C1=EF D1=GH A2=x"),
++        ("Ab⇥cD⇤E⤒f⏎", "A1=f B1=cD"),
++        ("여⏎나⏎예⏎무⏎", "A1=여 A2=나 A3=예 A4=무"),
++        ("서울⏎부산⇥대구⏎인천↓", "A1=서울 A2=부산 B2=대구 A3=인천"),
++        ("매출ab합계⏎IT 부서⏎", "A1=매출ab합계 A2=IT 부서"),
++        ("bold⏎↑ᵇ↓plain⏎", "A1=bold A2=plain"),
++        ("한글⏎↑ᵇ↓보통⏎", "A1=한글 A2=보통"),
++        ("p⏎q⏎ᶻs⏎t⏎", "A1=p A2=s A3=t"),
++        ("1↓23⌫4⇥9⎋←↓↓↑5⏎", "A1=1 A2=24 A3=5"),
++        ("12⏎↑✎3⏎↑⌦가⏎", "A1=가"),
++        ("=(1+2)⏎=↑+↑⏎", "A1=3 A2=6"),
++        ("a▼b⏎", "A1=a A4=b"),
++        ("x⏎①y⏎②Z⏎z", ""),
++        ("1⏎2⏎=▭⏎가▭나⏎", ""),
++        ("b⏎ᵛ⇥Cᵛ⏎", "A1=b A2=넣은 글 B2=C넣은 글"),
++        ("a⏎↑ᶜ↓b⏎ᵛ⇥Cᵛ⏎", "A1=a A2=b A3=a B3=Ca "),
++        ("a⏎b⏎c⏎↑↑↑ᶜ→ᵛ↓←ˣ→→ᵛ↓←←ᶜ→ᵛ⏎", "A1=a B1=a C2=b A3=c B3=c"),
++        ("가⏎나❶다❷라⏎마❶", ""),
++        ("한글날abc↓end⏎x⏎", "A1=한글날abc A2=end A3=x"),
++        ("제목⏎↑ᵇ↓한글날ab↓end⏎x⏎", "A1=제목 A2=한글날ab A3=end A4=x"),
++        ("ab⏎cd☾ef⏎g⏎", "A1=ab A2=cdef A3=g"),
++        ("KRW⏎K⏎=SUM⇥7)⏎", "A1=KRW A2=KRW A3=7"),
++    ] {
++        for rolls_over in [false, true] {
++            let mut hand = Hand { rolls_over, ..Hand::default() };
++            hand.type_line(line);
++            let desk = typed(&hand, || 1);
++            if !cells.is_empty() {
++                assert_eq!(desk.shown(), cells, "{line}");
++            }
++            same_in_frames_of(usize::MAX, true, line, &hand, &desk, &mut random);
++            same_in_frames_of(12, true, line, &hand, &desk, &mut random);
++        }
++    }
++}
++
++#[test]
++fn a_syllable_being_spelled_survives_the_move_to_the_cell_editor() {
++    // 서 on the grid opens the editor, and Enter hands the keyboard back, while the next syllable is being spelled.
++    let mut hand = Hand::default();
++    hand.type_line("서울⏎부");
++    let spelled = |to: &str| hand.reported.iter().rposition(|e| matches!(&e[0], Event::Ime(ImeEvent::Preedit { text, .. }) if text == to)).expect("spelled");
++    for (from, to) in [(0, spelled("ㅇ")), (spelled("ㅇ") + 1, spelled("ㅂ"))] {
++        let mut desk = Desk::new();
++        desk.frame(hand.reported[..from].concat());
++        desk.drain();
++        desk.interruptions = 0;
++        desk.frame(hand.reported[from..=to].concat());
++        desk.drain();
++        assert_eq!(desk.interruptions, 0, "{from}..={to}");
++    }
++    // Nothing is being spelled here.
++    let mut desk = Desk::new();
++    desk.frame(hand.reported[..=spelled("울") + 1].concat());
++    desk.drain();
++    assert_ne!(desk.interruptions, 0);
++}
++
++#[test]
++fn a_syllable_ended_by_a_click_belongs_to_the_cell_it_was_typed_in() {
++    let mut random = Random(0xC11C);
++    for cutting in ["서울❶부산⏎", "서❶울❷", "값⏎서울❷부❶산⏎", "ab서❶c⏎"] {
++        let hand = |line: &str| {
++            let mut hand = Hand::default();
++            hand.type_line(line);
++            hand
++        };
++        let after = cutting.replace('❶', "①").replace('❷', "②");
++        let desk = typed(&hand(&after), || 1);
++        same_in_frames_of(1, true, cutting, &hand(cutting), &desk, &mut random);
++        same_in_frames_of(4, true, cutting, &hand(cutting), &desk, &mut random);
++        same_in_frames_of(usize::MAX, true, cutting, &hand(cutting), &desk, &mut random);
++    }
++}
++
++/// After a touch eframe takes the keyboard from the text field itself and misses the end of the composition.
++#[test]
++fn a_press_does_not_wait_for_a_composition_that_never_ends() {
++    let mut hand = Hand::default();
++    hand.type_line("서울❶");
++    hand.reported.retain(|e| !matches!(&e[0], Event::Ime(ImeEvent::Commit(text)) if text == "울"));
++    let desk = typed(&hand, || 1);
++    assert_eq!(desk.shown(), "A1=서울");
++}
++
++/// The browser reports no paste when there is no text on the clipboard.
++#[test]
++fn a_waiting_paste_takes_what_was_copied_after_an_empty_clipboard() {
++    let mut hand = Hand::default();
++    hand.type_line("ab⏎↑ᶜ↓ᵛ⏎");
++    for longest in [1, usize::MAX] {
++        let desk = typed_at(Desk { clipboard: String::new(), ..Desk::new() }, &hand, || longest);
++        assert_eq!(desk.shown(), "A1=ab A2=ab", "{longest}");
++    }
++}
++
++/// macOS does not report that a letter pressed with Cmd was let go.
++#[test]
++fn a_letter_pressed_with_the_command_key_does_not_stay_down() {
++    let mut hand = Hand::default();
++    hand.type_line("ᵇ");
++    hand.reported.retain(|e| !matches!(e[0], Event::Key { key: Key::B, pressed: false, .. }));
++    let mut desk = Desk::new();
++    desk.frame(hand.reported.concat());
++    desk.drain();
++    assert!(desk.ctx.input(|i| i.keys_down.is_empty()));
++}
++
++#[test]
++fn random_typing_makes_the_same_workbook_however_it_falls_into_frames() {
++    let mut random = Random(0x9E37_79B9_7F4A_7C15);
++    let clicks = CLICKS.iter().map(|k| k.0).chain(CUTTING_CLICKS.iter().map(|k| k.0));
++    let keys: Vec<char> = KEYS.iter().map(|k| k.0).chain(clicks).chain([HELD_DOWN, DRAG, ELSEWHERE]).collect();
++    let words = ["a", "bc", "7", "42", "KRW", "Ab", "가", "서울", "값", "한 줄", "=1+2", "=", "K", "=SU", "+", " ", "\"Q\"", "("];
++    for n in 0..300 {
++        let mut line = String::new();
++        for _ in 0..4 + random.below(12) {
++            if random.below(2) == 0 {
++                line.push_str(words[random.below(words.len())]);
++            }
++            // Enter, Tab and the arrows more often than the rest.
++            let key = if random.below(2) == 0 { random.below(8) } else { random.below(keys.len()) };
++            line.push(keys[key]);
++        }
++        let mut hand = Hand { rolls_over: random.below(2) == 0, ..Hand::default() };
++        hand.type_line(&line);
++        let longest = if random.below(3) == 0 { 12 } else { usize::MAX };
++        same_in_frames_of(longest, n % 4 == 0, &line, &hand, &typed(&hand, || 1), &mut random);
++    }
++}
+diff --git a/crates/ui-egui/src/dialogs/show.rs b/crates/ui-egui/src/dialogs/show.rs
+index d9e0d7ff0c7bc924668c4b525c1b38d36ca88553..edc1faaa3bc77e69ba7a3352d273a44ad631a8fe 100644
+--- a/crates/ui-egui/src/dialogs/show.rs
++++ b/crates/ui-egui/src/dialogs/show.rs
+@@ -366,15 +366,25 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+                     let title = d.values.get("title").and_then(Json::as_str).unwrap_or(lang.tr("this workbook"));
+                     ui.label(lang.tr_fill("Do you want to save the changes you made to {title}?", &[("title", title)]));
+                     let quitting = d.values.get("quit").and_then(Json::as_bool) == Some(true);
++                    let (mut chosen, mut on_a_button) = (None, false);
+                     ui.horizontal(|ui| {
+                         for (label, answer) in
+                             [("Don't Save", crate::SaveAnswer::DontSave), ("Cancel", crate::SaveAnswer::Cancel), ("Save", crate::SaveAnswer::Save)]
+                         {
+-                            if ui.button(crate::i18n::t(ui, label)).clicked() && app.answer_save_changes(answer, quitting, ui.ctx()) {
+-                                open = false;
++                            let button = ui.button(crate::i18n::t(ui, label));
++                            on_a_button |= button.has_focus();
++                            if button.clicked() {
++                                chosen = Some(answer);
+                             }
+                         }
+                     });
++                    // Enter is Save, as in Excel, unless Tab went to another button.
++                    if !on_a_button && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
++                        chosen = Some(crate::SaveAnswer::Save);
++                    }
++                    if chosen.is_some_and(|answer| app.answer_save_changes(answer, quitting, ui.ctx())) {
++                        open = false;
++                    }
+                 }
+                 "start" => {
+                     ui.heading(crate::i18n::t(ui, "Start a new workbook"));
+diff --git a/crates/ui-egui/src/formula_bar.rs b/crates/ui-egui/src/formula_bar.rs
+index 760dc412b04976bf45b6caf81d2b1995c8bc822b..c85afd22ee42831e437d83dff3600b46ced97136 100644
+--- a/crates/ui-egui/src/formula_bar.rs
++++ b/crates/ui-egui/src/formula_bar.rs
+@@ -691,7 +691,8 @@ fn editor_shortcuts(
+ /// whether `=PY` then Tab starts Python mode.
+ fn editor_confirm_keys(ui: &mut egui::Ui, ed: &mut crate::editor::EditState) -> (Option<EditorAction>, bool, bool) {
+     let (enter, tab, esc, alt_enter, cmd_enter, ctrl_shift_enter, shift) = ui.input_mut(|i| {
+-        let m = i.modifiers;
++        // Whether Shift was held for the key, not whether it is by now (as in `editor_arrow_keys`).
++        let shift = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter | Key::Tab, pressed: true, modifiers, .. } if modifiers.shift));
+         let alt_enter = i.consume_key(egui::Modifiers::ALT, Key::Enter) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, Key::Enter);
+         let ctrl_shift_enter = i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Enter);
+         let cmd_enter = i.consume_key(egui::Modifiers::COMMAND, Key::Enter);
+@@ -699,7 +700,7 @@ fn editor_confirm_keys(ui: &mut egui::Ui, ed: &mut crate::editor::EditState) ->
+         let tab = i.consume_key(egui::Modifiers::NONE, Key::Tab) || i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+         let esc = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+         dismiss_completion(i, &mut ed.completion);
+-        (enter, tab, esc, alt_enter, cmd_enter, ctrl_shift_enter, m.shift)
++        (enter, tab, esc, alt_enter, cmd_enter, ctrl_shift_enter, shift)
+     });
+     if alt_enter {
+         let b = ed.text.char_indices().nth(ed.caret).map(|(i, _)| i).unwrap_or(ed.text.len());
+diff --git a/crates/ui-egui/src/grid.rs b/crates/ui-egui/src/grid.rs
+index ee1413ec2de300424d489fb6bac12b7afc23c231..3c8dfa8b4554d3adca2e7dbc544762af24ddc995 100644
+--- a/crates/ui-egui/src/grid.rs
++++ b/crates/ui-egui/src/grid.rs
+@@ -298,6 +298,8 @@ pub struct ListPickerItems {
+ 
+ #[derive(Default)]
+ pub struct GridState {
++    /// The grid read the last frame's keys: no editor, dialog or other widget has the keyboard.
++    pub(crate) reads_keys: bool,
+     /// The active sheet's line positions and outlines, kept with a weak reference to the sheet
+     /// they were built from: while it still upgrades to the very sheet shown, the sheet hasn't
+     /// changed (every change goes through `Arc::make_mut`, which moves or copies a sheet that
+diff --git a/crates/ui-egui/src/grid/keyboard.rs b/crates/ui-egui/src/grid/keyboard.rs
+index b6884035d1c0b87557e3fe8baea59b63917b7ad6..73617cedbffd078a619047e7468576e81cd95d33 100644
+--- a/crates/ui-egui/src/grid/keyboard.rs
++++ b/crates/ui-egui/src/grid/keyboard.rs
+@@ -41,6 +41,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
+         m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
+     });
+     request_grid_ime(app, ctx, resp, geo, sh);
++    app.grid.reads_keys = true;
+     let events = grid_events(app, ctx, sh);
+     // A shortcut key that also types a character (Shift+Space sends Text(" ")) must not start an edit.
+     let shortcut_pressed = events.iter().any(|e| {
+@@ -51,19 +52,11 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
+     // Alt shortcuts type their character too on Windows and Linux (Alt+= sends Text("=")): once
+     // a shortcut ran, that text must not start an edit over what it just did.
+     let mut shortcut_ran = false;
+-    let mut events = events.into_iter();
+-    while let Some(ev) = events.next() {
+-        // The event before opened the cell editor, which reads the keyboard from the next frame on. A slow frame (a file
+-        // opened or saved) brings several keys at once.
+-        if app.editor.is_some() {
+-            app.hold_keys(std::iter::once(ev).chain(events));
+-            ctx.request_repaint();
+-            return;
+-        }
++    for ev in events {
+         // IME events are handled outside the match to keep this loop's complexity down. Any
+         // non-commit IME event (preedit, delete-surrounding) falls through to `_ => {}` below.
+         if handle_ime_commit(app, &ev, shortcut_pressed, shortcut_ran) {
+-            continue;
++            return;
+         }
+         match ev {
+             egui::Event::Copy => {
+@@ -87,6 +80,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
+             egui::Event::Text(text) if text == " " && is_checkbox(sh, app) => {}
+             egui::Event::Text(text) if text.chars().all(|c| !c.is_control()) && !text.is_empty() => {
+                 seed_editor(app, text);
++                return;
+             }
+             egui::Event::Key { key, physical_key, pressed: true, modifiers: m, .. } => {
+                 use egui::Key;
+@@ -210,21 +204,12 @@ fn handle_ime_commit(app: &mut SheetApp, ev: &egui::Event, shortcut_pressed: boo
+ /// the frame, so a key arriving while IME is still off cannot be recovered.
+ ///
+ /// `PlatformOutput` is rebuilt every frame, so returning early (an editor, a dialog or another
+-/// widget taking focus) simply leaves `ime` as `None` and the input method turns off.
++/// widget taking focus) simply leaves `ime` as `None`, and `app/composition.rs` sees to it that
++/// the browser's text field stays where it is.
+ fn request_grid_ime(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
+-    if !ctx.memory(|m| m.owns_ime_events(resp.id)) {
+-        return;
+-    }
+     let Some(d) = app.session.active() else { return };
+     let active = d.selection.active;
+     let merged = sh.merge_at(active);
+-    // `begin_edit` refuses a locked cell on a protected sheet. Publishing an IME request for
+-    // one would let the user compose text that is then discarded, so skip it up front, using
+-    // the same merged-cell anchor and protection check as `SheetApp::begin_edit`.
+-    let anchor = merged.map(|m| m.start).unwrap_or(active);
+-    if app.session.locked_cell_message(d.wb.active_sheet(), anchor).is_some() {
+-        return;
+-    }
+     // `cell_rect`/`range_rect` are logical coordinates, but `IMEOutput` needs screen ones.
+     // On a right-to-left sheet the grid is mirrored, so publishing the logical rect puts the
+     // candidate window on the opposite side. After mirroring, `rect.min` is the screen-side
+@@ -234,6 +219,17 @@ fn request_grid_ime(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response,
+         None => geo.mirror_rect(geo.cell_rect(sh, active)),
+     };
+     let cursor_rect = egui::Rect::from_min_size(rect.min, egui::vec2(1.0, rect.height()));
++    app.text_field.cell_drawn(rect, cursor_rect);
++    if !ctx.memory(|m| m.owns_ime_events(resp.id)) {
++        return;
++    }
++    // `begin_edit` refuses a locked cell on a protected sheet. Publishing an IME request for
++    // one would let the user compose text that is then discarded, so skip it up front, using
++    // the same merged-cell anchor and protection check as `SheetApp::begin_edit`.
++    let anchor = merged.map(|m| m.start).unwrap_or(active);
++    if app.session.locked_cell_message(d.wb.active_sheet(), anchor).is_some() {
++        return;
++    }
+     // egui 0.37 identifies an IME context by (owner, generation). The generation must change
+     // when this owner gains focus and stay stable for ordinary text and selection updates.
+     let gained_focus = resp.gained_focus();
+diff --git a/crates/ui-egui/src/grid/quadrant.rs b/crates/ui-egui/src/grid/quadrant.rs
+index a222222654f6c20cbbbc86c996ac6f99ae8ffdb8..edab702a02f66ebb6ca45112b60ab0005ccfaec6 100644
+--- a/crates/ui-egui/src/grid/quadrant.rs
++++ b/crates/ui-egui/src/grid/quadrant.rs
+@@ -401,6 +401,10 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
+         };
+         let (text_top, text_bottom) = galley_baseline_bounds(&galley);
+         let y = wrapped_cell_text_y(st.align.v, *rect, text_bottom - text_top, z) - text_top;
++        // Lines a little taller here than in the row's own height lose the space under the last one, not the top of the first.
++        let top = wrapped_cell_text_y(VAlign::Top, *rect, text_bottom - text_top, z) - text_top;
++        let line = (text_bottom - text_top) / galley.rows.len().max(1) as f32;
++        let y = if (0.0..0.4 * line).contains(&(top - y)) { top } else { y };
+         let text_clip = wrapped_text_clip(p, *rect, &galley, y, st.align.v);
+         paint_cell_galley(&p.with_clip_rect(text_clip), pos2(x, y), galley, color, bold_dx(size));
+         return;
+diff --git a/crates/ui-egui/src/i18n/ko_messages.rs b/crates/ui-egui/src/i18n/ko_messages.rs
+index 6d0cdbb4da8e2588a6c7a8703876d758e00713fb..f3dfe4a6b25cc5db7b7f94f746849a87345c6d08 100644
+--- a/crates/ui-egui/src/i18n/ko_messages.rs
++++ b/crates/ui-egui/src/i18n/ko_messages.rs
+@@ -3,6 +3,15 @@
+ //! specific one goes first. A value may itself be a message.
+ 
+ pub(super) const MESSAGES: &[(&str, &str)] = &[
++    // Formulas.
++    ("There's a problem with this formula: formula is longer than {limit} characters{more}", "수식이 너무 깁니다. {limit}자까지 쓸 수 있습니다."),
++    ("There's a problem with this formula: too many arguments{more}", "수식의 함수에 인수가 너무 많습니다."),
++    ("There's a problem with this formula: formula is nested too deeply{more}", "수식이 너무 여러 겹으로 겹쳐 있습니다."),
++    (
++        "There's a problem with this formula: {why}",
++        "수식에 문제가 있습니다. 괄호나 큰따옴표의 짝이 맞는지, 쉼표와 셀 주소를 올바르게 썼는지 확인하세요. 수식이 아니라 글자를 입력하려면 맨 앞에 작은따옴표(')를 붙이세요.",
++    ),
++    ("There's a problem with this formula.", "수식에 문제가 있습니다."),
+     // Opening.
+     ("'{name}' is protected.", "'{name}'은(는) 암호로 보호되어 있습니다."),
+     ("'{name}' is password-protected. Enter its password to open it.", "'{name}'은(는) 암호로 보호되어 있습니다. 열려면 암호를 입력하세요."),
+@@ -117,6 +126,10 @@ pub(super) const MESSAGES: &[(&str, &str)] = &[
+     ("slicers", "슬라이서"),
+     ("other objects", "기타 개체"),
+     // Saving.
++    (
++        "'{name}' is saved as UTF-8: it has a character that the file's own encoding can't hold.",
++        "원래 인코딩(CP949 등)에 없는 글자가 있어 '{name}'을(를) UTF-8로 저장합니다. 이 파일을 읽는 프로그램이 UTF-8을 지원하는지 확인하세요.",
++    ),
+     ("the CSV would be more than {limit} MiB (stopped at row {row})", "CSV가 {limit}MB를 넘어 저장할 수 없습니다({row}행까지)."),
+     ("sheet name \"{sheet}\" {why}; rename the sheet before saving as XLSX", "시트 이름 '{sheet}'은(는) Excel에서 쓸 수 없습니다. 이름을 바꾼 뒤 저장하세요."),
+ ];
+@@ -135,6 +148,8 @@ mod tests {
+                 "'개체' 시트: 여기에 보이지 않는 개체 2개(SmartArt, 그룹으로 묶은 도형)가",
+             ),
+             ("column A: every date is ambiguous, so it was read month first (03/04/2026)", "A열: 날짜의 월과 일 순서를 알 수 없어 월을 먼저 읽었습니다(예: 03/04/2026)."),
++            ("There's a problem with this formula: unexpected `)` at 7", "수식에 문제가 있습니다. 괄호나"),
++            ("There's a problem with this formula: formula is longer than 8192 characters at 0", "수식이 너무 깁니다. 8192자까지"),
+             ("missing part a.xml\n\nmissing part b.xml", "파일의 일부(a.xml)가 없습니다.\n\n파일의 일부(b.xml)가"),
+         ] {
+             let shown = Language::Ko.tr_error(english);
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index e218ffea129eafdccc28a86aad7500e326eeaefe..45d0d48d2d8ad60e0c1a395e4a07e8b84b8f2386 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -295,10 +295,22 @@ pub struct SheetApp {
+     /// Set while a font-set change is pending activation: skip this frame's paint, like the
+     /// startup `fonts_ready` gate (egui applies new definitions at the next pass).
+     fonts_rebind: bool,
+-    /// Input of the frames skipped that way.
++    /// For how many frames new fonts have waited for one that can go undrawn; whether this frame was given something that
++    /// was typed or clicked, and whether the keyboard has gone over to something else since the one before.
++    fonts_wait: u8,
++    step_given: bool,
++    owner_changed: bool,
++    /// Input that came with an earlier frame and waits for its turn (see `app/keystrokes.rs`).
+     held_input: Vec<egui::Event>,
+-    /// The widget that had the keyboard before them.
+-    held_focus: Option<egui::Id>,
++    /// What had the keyboard in the last frame, and how many frames input has waited for a new owner.
++    keys_go_to: app::keystrokes::KeyOwner,
++    key_owner_waits: u8,
++    /// How many frames were drawn since the last one with a keystroke or something done with a button of the mouse, and
++    /// whether it was the mouse.
++    frames_since_step: u8,
++    last_was_pointer: bool,
++    /// The browser's text field, where an input method spells, and what was copied (see `app/composition.rs`).
++    text_field: app::composition::SharedTextField,
+     /// Han face order the installed fonts were built with; a language switch rebuilds the fonts
+     /// only when it changes this (see `theme::HanOrder`).
+     fonts_han: Option<theme::HanOrder>,
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index e73721ab8e01b3ae5e503ab291adaf694e31840a..2aa4d16725b572ee5a0305611d0fce0561391754 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -67,8 +67,8 @@ pub enum HostEvent {
+     Saved(String),
+     /// It never reached a file: the user cancelled the page's dialog, or writing failed.
+     Unsaved(String),
+-    /// Ctrl+S (or Save As) was pressed while an input method was composing, which egui is not told about.
+-    SaveKey { save_as: bool },
++    /// This text file is written as UTF-8 from now on: it has a character that its own encoding lacks.
++    BecameUtf8(String),
+ }
+ 
+ /// Shared queue of [`HostEvent`]s, in the order they happened.
+diff --git a/crates/ui-egui/tests/it/interaction.rs b/crates/ui-egui/tests/it/interaction.rs
+index 20f251f9ace37e2297803376bc276f96a7abd39d..75f743f5f54e7539ea90556ad00a3d1470bb41dc 100644
+--- a/crates/ui-egui/tests/it/interaction.rs
++++ b/crates/ui-egui/tests/it/interaction.rs
+@@ -1546,6 +1546,7 @@ fn circle_invalid_data_warns_when_its_scan_was_cut_short() {
+         text: "Macros.".into(),
+         kind: gridcraft_ui_egui::NoticeKind::Info,
+         action: Some(("More".into(), "macros".into())),
++        details: None,
+     });
+     h.state_mut().run("data.circleInvalid", json!({})).unwrap();
+     let n = h.state().notice.clone().unwrap();

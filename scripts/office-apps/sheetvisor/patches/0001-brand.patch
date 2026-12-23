@@ -1,0 +1,1011 @@
+Brand: this is a modified version, so it carries its own name.
+
+docs/brand/LICENSE-brand.txt ("Forks and modified versions") asks modified versions to drop the ArtCraft marks and links; it allows saying in
+plain text what the work is based on.
+
+- About shows the name, the version and "Based on GridCraft, MIT OR Apache-2.0" with the repository's address. The suite sentence, the
+  getartcraft.com and Discord links and the contributor and model lists are gone.
+- Messages, titles and the program name written into files say Sheetvisor where they mean the running app. Ids, storage keys, host messages
+  ("gridcraft:*"), hidden names inside workbooks ("GridCraft data") and namespaces stay, for compatibility.
+- The GridCraft app icon is no longer built in; nothing in the browser build shows one.
+
+---
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index 428772f3cbcc8ce91b36c0ea7ee71f030c0a7bea..f79eba155941c3e80f502dac8f9d658593f2ec08 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -111,7 +111,7 @@ pub fn start() {
+         if let Some(el) = document.get_element_by_id(LOADING_ID) {
+             match result {
+                 Ok(()) => el.remove(),
+-                Err(e) => el.set_inner_html(&format!("<p>GridCraft failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>")),
++                Err(e) => el.set_inner_html(&format!("<p>Sheetvisor failed to start: {e:?}</p><p>WebGL2 is required.</p>")),
+             }
+         }
+     });
+diff --git a/crates/engine/src/cmd/extra.rs b/crates/engine/src/cmd/extra.rs
+index 47526bf4af82e41a8703523b6053cf018a9395aa..f0f7d305c2e5613bff4ddecb7d924943548ce142 100644
+--- a/crates/engine/src/cmd/extra.rs
++++ b/crates/engine/src/cmd/extra.rs
+@@ -319,7 +319,7 @@ pub fn specs() -> Vec<CommandSpec> {
+             has_doc,
+             new_cell_style
+         ),
+-        cmd!(query "home.addIns", "Add-ins", ["Home", "Add-ins"], None, "{} → GridCraft extends through MCP and scripts instead of add-ins", always, |_, _| Ok(json!({"addIns": [], "hint": "Use gridcraft-cli mcp or Automate › scripts"}))),
++        cmd!(query "home.addIns", "Add-ins", ["Home", "Add-ins"], None, "{} → Sheetvisor extends through MCP and scripts instead of add-ins", always, |_, _| Ok(json!({"addIns": [], "hint": "Use gridcraft-cli mcp or Automate › scripts"}))),
+         cmd!(query "formulas.recentlyUsed", "Recently Used", ["Formulas", "Function Library"], None, "{} → the functions most recently entered in formulas, newest first", has_doc, recently_used),
+         cmd!(query "formulas.financial", "Financial", ["Formulas", "Function Library"], None, "{}", always, |s, _| s.execute("formulas.functions", json!({"category": "Financial"}))),
+         cmd!(query "formulas.logical", "Logical", ["Formulas", "Function Library"], None, "{}", always, |s, _| s.execute("formulas.functions", json!({"category": "Logical"}))),
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 1887b06a896590f06d2f60efa7486265845720df..62fd1c12ca18f753c1c1db78ff46608883049620 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -184,7 +184,7 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
+ 
+ /// Shown when a workbook with a Distinct Count PivotTable value field is saved as .xlsx for the first time (#3336): the
+ /// file stores a plain Count that only GridCraft's private marker turns back into Distinct Count.
+-const DISTINCT_COUNT_NOTICE: &str = "This workbook has a PivotTable with a Distinct Count value field. In the .xlsx file it is stored as a plain Count plus a marker that only GridCraft reads, so Excel's Refresh turns it into a plain count.";
++const DISTINCT_COUNT_NOTICE: &str = "This workbook has a PivotTable with a Distinct Count value field. In the .xlsx file it is stored as a plain Count plus a marker that only Sheetvisor reads, so Excel's Refresh turns it into a plain count.";
+ 
+ /// Every Distinct Count value field of the workbook, as (sheet, pivot, value) positions.
+ fn distinct_count_fields(wb: &gridcraft_model::Workbook) -> Vec<(usize, usize, usize)> {
+diff --git a/crates/engine/src/cmd/formulas.rs b/crates/engine/src/cmd/formulas.rs
+index 7b2e2732ff53ce4756dca2139534ae3bb6fd0976..cd2b0bd5928464532617e04ca41db3454f3f7e82 100644
+--- a/crates/engine/src/cmd/formulas.rs
++++ b/crates/engine/src/cmd/formulas.rs
+@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
+             "Define Name…",
+             ["Formulas", "Defined Names"],
+             None,
+-            "{name, refersTo?: \"=Sheet1!$A$1:$A$10\" (default: the selection), scope?: \"Workbook\"|sheet name, comment?, oldName?, oldScope?, force?: bool} (oldName: edit that name (Name Manager › Edit); a new name also renames it in formulas; a hidden name GridCraft keeps its own data in, `_gc_<key>_<n>` or `_sc_<key>`, is refused unless force is true)",
++            "{name, refersTo?: \"=Sheet1!$A$1:$A$10\" (default: the selection), scope?: \"Workbook\"|sheet name, comment?, oldName?, oldScope?, force?: bool} (oldName: edit that name (Name Manager › Edit); a new name also renames it in formulas; a hidden name Sheetvisor keeps its own data in, `_gc_<key>_<n>` or `_sc_<key>`, is refused unless force is true)",
+             has_doc,
+             define_name
+         ),
+@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
+             "Delete Name",
+             [],
+             None,
+-            "{name, scope?: \"Workbook\"|sheet name (default: every scope), force?: bool} (a hidden name GridCraft keeps its own data in, `_gc_<key>_<n>` or `_sc_<key>`, is refused unless force is true)",
++            "{name, scope?: \"Workbook\"|sheet name (default: every scope), force?: bool} (a hidden name Sheetvisor keeps its own data in, `_gc_<key>_<n>` or `_sc_<key>`, is refused unless force is true)",
+             has_doc,
+             delete_name
+         ),
+@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
+             "Create from Selection",
+             ["Formulas", "Defined Names"],
+             Some("Cmd+Shift+F3"),
+-            "{range?, top?: true, left?: false, bottom?: false, right?: false, replace?: false (existing names are kept and listed in `skipped`), force?: false (labels of the shape GridCraft keeps its own data in, `_gc_<key>_<n>` and `_sc_<key>`, are listed in `skipped` unless force is true)}",
++            "{range?, top?: true, left?: false, bottom?: false, right?: false, replace?: false (existing names are kept and listed in `skipped`), force?: false (labels of the shape Sheetvisor keeps its own data in, `_gc_<key>_<n>` and `_sc_<key>`, are listed in `skipped` unless force is true)}",
+             has_doc,
+             create_from_selection
+         ),
+@@ -557,7 +557,7 @@ fn holds_gridcraft_data(wb: &Workbook, name: &str) -> bool {
+ fn refuse_stash_name(wb: &Workbook, p: &Json, name: &str) -> Result<()> {
+     if holds_gridcraft_data(wb, name) && !bool_param(p, "force").unwrap_or(false) {
+         return Err(EngineError::Other(format!(
+-            "'{name}' is a name GridCraft keeps its own data in (stored macros, scripts or views). Pass `force: true` to change it anyway."
++            "'{name}' is a name Sheetvisor keeps its own data in (stored macros, scripts or views). Pass `force: true` to change it anyway."
+         )));
+     }
+     Ok(())
+diff --git a/crates/engine/src/cmd/macros.rs b/crates/engine/src/cmd/macros.rs
+index 37f400f053c490ddfdfecd06f5be8e883f6000ea..7119037c08a79eac0f43903362799d1e38d090cb 100644
+--- a/crates/engine/src/cmd/macros.rs
++++ b/crates/engine/src/cmd/macros.rs
+@@ -137,7 +137,7 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
+ /// The refusal of a name that a macro kept in a newer format has.
+ fn taken_by_kept(name: &str) -> String {
+     format!(
+-        "A macro called '{name}' made by a newer version of GridCraft is kept in this workbook; this version can't change it. Choose another name."
++        "A macro called '{name}' made by a newer version of Sheetvisor is kept in this workbook; this version can't change it. Choose another name."
+     )
+ }
+ 
+diff --git a/crates/engine/src/cmd/sheet.rs b/crates/engine/src/cmd/sheet.rs
+index d0d1ed62352681b591d9fd05abea5bc9b25e933e..91528344974910dd865ded3f48fa327d7ae65a4f 100644
+--- a/crates/engine/src/cmd/sheet.rs
++++ b/crates/engine/src/cmd/sheet.rs
+@@ -282,7 +282,7 @@ fn check_push_off_sheet(s: &Session, sheet: usize, axis: Axis, at: u32, count: u
+     if let Some(u) = s.doc()?.wb.sheet(sheet).and_then(|sh| sh.used_range()) {
+         let last = if axis == Axis::Rows { u.end.row } else { u.end.col };
+         if last >= at && last as u64 + count as u64 >= limit as u64 {
+-            return Err(EngineError::Other("To prevent possible loss of data, GridCraft cannot shift nonblank cells off of the worksheet.".into()));
++            return Err(EngineError::Other("To prevent possible loss of data, Sheetvisor cannot shift nonblank cells off of the worksheet.".into()));
+         }
+     }
+     Ok(())
+@@ -526,7 +526,7 @@ fn insert_cells(s: &mut Session, p: &Json) -> Result<Json> {
+             RangeRef::new(CellRef::new(r.start.row.max(MAX_ROWS.saturating_sub(r.height())), r.start.col), CellRef::new(MAX_ROWS - 1, r.end.col))
+         };
+         if sh.cells.iter_range(doomed).any(|(_, x)| x.has_content()) {
+-            return Err(EngineError::Other("To prevent possible loss of data, GridCraft cannot shift nonblank cells off of the worksheet.".into()));
++            return Err(EngineError::Other("To prevent possible loss of data, Sheetvisor cannot shift nonblank cells off of the worksheet.".into()));
+         }
+     }
+     let right = shift == "right";
+diff --git a/crates/engine/src/cmd/solver/reports.rs b/crates/engine/src/cmd/solver/reports.rs
+index c2a5c6d84c4bb5e5b58776e1399806af2bca5060..f06427b3ae96f389958b82be3ed88a5465930319 100644
+--- a/crates/engine/src/cmd/solver/reports.rs
++++ b/crates/engine/src/cmd/solver/reports.rs
+@@ -102,7 +102,7 @@ pub(super) struct ReportInput<'a> {
+ }
+ 
+ pub(super) fn title(out: &mut Lines, kind: ReportKind, sheet: &str) -> u32 {
+-    out.push((0, 0, Value::text(format!("GridCraft {} Report", kind.title())), true));
++    out.push((0, 0, Value::text(format!("Sheetvisor {} Report", kind.title())), true));
+     out.push((1, 0, Value::text(format!("Worksheet: {sheet}")), false));
+     3
+ }
+diff --git a/crates/engine/src/cmd/solver/tests.rs b/crates/engine/src/cmd/solver/tests.rs
+index 90ae3306758d78f12b18bbd0a69863c07d67d456..748493da14c53bc4203c6842a572fe0ac59d26ea 100644
+--- a/crates/engine/src/cmd/solver/tests.rs
++++ b/crates/engine/src/cmd/solver/tests.rs
+@@ -221,7 +221,7 @@ fn answer_and_limits_reports_describe_the_wyndor_glass_solution() {
+     assert_eq!(d.wb.active().unwrap().name, "Sheet1", "the model's sheet stays active");
+     assert_eq!(saved(&s), "solver_opt", "the saved model follows its sheet");
+     let a = "Answer Report 1";
+-    assert_eq!(at(&s, a, "A1"), Value::text("GridCraft Answer Report"));
++    assert_eq!(at(&s, a, "A1"), Value::text("Sheetvisor Answer Report"));
+     // Objective: $D$6 "Profit Used", from 0 to 36.
+     let r = row_of(&s, a, "$D$6");
+     assert_eq!(at(&s, a, &format!("C{}", r + 1)), Value::text("Profit Used"));
+@@ -435,7 +435,7 @@ fn sensitivity_report_gives_the_wyndor_glass_shadow_prices_and_ranges() {
+         .unwrap();
+     assert_eq!(solved["reports"], json!(["Sensitivity Report 1"]), "{solved}");
+     let rep = "Sensitivity Report 1";
+-    assert_eq!(at(&s, rep, "A1"), Value::text("GridCraft Sensitivity Report"));
++    assert_eq!(at(&s, rep, "A1"), Value::text("Sheetvisor Sensitivity Report"));
+     let r = row_of(&s, rep, "Reduced Cost");
+     assert_eq!(at(&s, rep, &format!("F{}", r + 1)), Value::text("Objective Coefficient"));
+     let cols = ["D", "E", "F", "G", "H"];
+diff --git a/crates/engine/src/cmd/spelling.rs b/crates/engine/src/cmd/spelling.rs
+index 470cf6ccb99a40c8ccf8d037fa8b63288affda3a..16842d8687e3ad4f4125f2070aa9948b36b55999 100644
+--- a/crates/engine/src/cmd/spelling.rs
++++ b/crates/engine/src/cmd/spelling.rs
+@@ -123,7 +123,7 @@ fn suggestions(w: &str) -> Vec<String> {
+ 
+ fn spelling(s: &mut Session, p: &Json) -> Result<Json> {
+     if dictionary().is_empty() {
+-        return Err(EngineError::Other("No dictionary is available on this system (GridCraft uses the system word list).".into()));
++        return Err(EngineError::Other("No dictionary is available on this system (Sheetvisor uses the system word list).".into()));
+     }
+     let si = target_sheet(s, p)?;
+     let d = s.doc()?;
+diff --git a/crates/engine/src/cmd/stash.rs b/crates/engine/src/cmd/stash.rs
+index 9c45540560c2e23faa64022c1652f61fc5a97111..67fb3670fa190aefecfd9506b303e8027c8a70c8 100644
+--- a/crates/engine/src/cmd/stash.rs
++++ b/crates/engine/src/cmd/stash.rs
+@@ -214,7 +214,7 @@ pub fn set_many(wb: &mut Workbook, items: &[(String, String)]) -> Result<()> {
+     let names: HashSet<String> = planned.iter().map(|n| n.name.to_ascii_lowercase()).collect();
+     if let Some(n) = wb.names.iter().find(|n| n.scope.is_none() && !n.hidden && names.contains(&n.name.to_ascii_lowercase())) {
+         return Err(EngineError::Other(format!(
+-            "The workbook has a defined name '{}', which GridCraft needs for its own data. Rename it first.",
++            "The workbook has a defined name '{}', which Sheetvisor needs for its own data. Rename it first.",
+             n.name
+         )));
+     }
+diff --git a/crates/engine/src/io.rs b/crates/engine/src/io.rs
+index 63415fd8717bd92299655971da6ba9d1bb904da4..4535dd74d9b05a944b703f8e46692ba99d2a66c8 100644
+--- a/crates/engine/src/io.rs
++++ b/crates/engine/src/io.rs
+@@ -60,7 +60,7 @@ pub const MODIFY_PASSWORD_REQUIRED: &str = "is reserved by its author. Enter the
+ /// The error for a wrong password contains this.
+ pub const WRONG_PASSWORD: &str = "The password is incorrect.";
+ /// The first open warning of a workbook decrypted with its password.
+-pub const DECRYPTED_NOTICE: &str = "This workbook was password-protected. GridCraft saves it without the password.";
++pub const DECRYPTED_NOTICE: &str = "This workbook was password-protected. Sheetvisor saves it without the password.";
+ 
+ /// Parses a file's bytes into a workbook. `name` picks the format by extension when the bytes
+ /// don't say. An encrypted workbook needs [`open_bytes_with_password`].
+@@ -133,7 +133,7 @@ fn decrypt_message(name: &str, e: gridcraft_xlsx::DecryptError) -> String {
+     match e {
+         gridcraft_xlsx::DecryptError::WrongPassword => format!("{WRONG_PASSWORD} Check that Caps Lock is off and try again."),
+         gridcraft_xlsx::DecryptError::Unsupported(scheme) => {
+-            format!("'{name}' uses {scheme} encryption, which GridCraft can't open yet. Remove the password in Excel and try again.")
++            format!("'{name}' uses {scheme} encryption, which Sheetvisor can't open yet. Remove the password in Excel and try again.")
+         }
+         gridcraft_xlsx::DecryptError::Malformed(detail) => format!("We can't open '{name}': the encrypted file is damaged ({detail})."),
+     }
+@@ -287,7 +287,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook,
+     }
+     if sniffed == gridcraft_xlsx::Format::LegacyBinary {
+         return Err(EngineError::Other(format!(
+-            "'{name}' is a legacy binary file but not an Excel workbook (no workbook stream). GridCraft can't open it."
++            "'{name}' is a legacy binary file but not an Excel workbook (no workbook stream). Sheetvisor can't open it."
+         )));
+     }
+     // Content wins over the extension: an ODS or XLSB package is imported as what it is,
+@@ -377,7 +377,7 @@ fn part_too_large_message(name: &str, part: &str, size: u64) -> String {
+         "To open it, save the data as CSV, which keeps only its values."
+     };
+     format!(
+-        "We can't open '{name}': its part {part} unpacks to {size}, over GridCraft's limit of {limit} MB for one part \
++        "We can't open '{name}': its part {part} unpacks to {size}, over Sheetvisor's limit of {limit} MB for one part \
+          (a guard against damaged or malicious files). {remedy}"
+     )
+ }
+diff --git a/crates/engine/src/io/sylk.rs b/crates/engine/src/io/sylk.rs
+index 114574e9faf4efb3e62d9317a456e7e1a24417d7..9a9c837c9a4f82ba96fcb68e45e1007c0004f3f4 100644
+--- a/crates/engine/src/io/sylk.rs
++++ b/crates/engine/src/io/sylk.rs
+@@ -58,7 +58,7 @@ pub fn read(name: &str, bytes: &[u8]) -> Result<(Workbook, Vec<String>)> {
+     }
+     let mut warnings = Vec::new();
+     if skipped > 0 {
+-        warnings.push(format!("{name}: {skipped} SYLK records GridCraft couldn't read were skipped"));
++        warnings.push(format!("{name}: {skipped} SYLK records Sheetvisor couldn't read were skipped"));
+     }
+     Ok((wb, warnings))
+ }
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 52a0c6482f79dba607fe4095bcbc8de6d398739c..130033d37a318495daa55e2d89202077103a7497 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -468,7 +468,7 @@ impl Default for Prefs {
+         Prefs {
+             enter_direction: "down".into(),
+             autocomplete: true,
+-            user_name: "GridCraft User".into(),
++            user_name: "Sheetvisor User".into(),
+             default_font: gridcraft_model::DEFAULT_FONT.into(),
+             default_font_size: gridcraft_model::DEFAULT_FONT_SIZE,
+             sheets_in_new_workbook: 1,
+diff --git a/crates/engine/src/macros/mod.rs b/crates/engine/src/macros/mod.rs
+index 5df823805a43604f8d4cb409d4ebbd90fb051f85..3e42d40d8c95f3575d05a85ef1c1e372e76a9783 100644
+--- a/crates/engine/src/macros/mod.rs
++++ b/crates/engine/src/macros/mod.rs
+@@ -105,7 +105,7 @@ pub fn check_room(wb: &Workbook) -> Result<(), String> {
+     Err(match wb.macros_unread.len() {
+         0 => format!("A workbook can hold at most {max} macros."),
+         kept => format!(
+-            "A workbook can hold at most {max} macros, and {kept} of the {} in this one {} made by a newer version of GridCraft and kept unchanged.",
++            "A workbook can hold at most {max} macros, and {kept} of the {} in this one {} made by a newer version of Sheetvisor and kept unchanged.",
+             count(wb),
+             if kept == 1 { "was" } else { "were" }
+         ),
+@@ -310,7 +310,7 @@ pub fn load(wb: &mut Workbook) -> Vec<String> {
+     if !unread.is_empty() {
+         let one = unread.len() == 1;
+         warnings.push(format!(
+-            "{} macro{} in the workbook {} made by a newer version of GridCraft: this version can't show or run {}, and saving keeps {} unchanged.",
++            "{} macro{} in the workbook {} made by a newer version of Sheetvisor: this version can't show or run {}, and saving keeps {} unchanged.",
+             unread.len(),
+             if one { "" } else { "s" },
+             if one { "was" } else { "were" },
+@@ -470,7 +470,7 @@ pub fn check_new_name(wb: &Workbook, name: &str) -> Result<String, String> {
+         return Err(format!("A macro called “{name}” already exists. Choose another name."));
+     }
+     if let Some(kept) = kept_name(wb, name) {
+-        return Err(format!("A macro called “{kept}” is kept from a newer version of GridCraft. Choose another name."));
++        return Err(format!("A macro called “{kept}” is kept from a newer version of Sheetvisor. Choose another name."));
+     }
+     Ok(name.to_string())
+ }
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index 098f714e1042ab97e62ab183b435c9770496f833..b4e302305f31f58be4c0e3c25b07a0775d2e4c4c 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -2667,7 +2667,7 @@ fn inserting_a_column_next_to_far_right_data_names_gridcraft_in_the_refusal() {
+     let mut sess = s();
+     sess.execute("cell.set", json!({"cell": "XFD1", "input": "2"})).unwrap();
+     let e = sess.execute("home.insertColumns", json!({"cols": "A:A"})).unwrap_err();
+-    assert!(e.to_string().contains("GridCraft cannot shift nonblank cells"), "{e}");
++    assert!(e.to_string().contains("Sheetvisor cannot shift nonblank cells"), "{e}");
+     assert!(!e.to_string().contains("Excel"), "{e}");
+ }
+ 
+@@ -2679,7 +2679,7 @@ fn inserting_cells_refuses_to_push_values_off_the_sheet() {
+         sess.execute("cell.set", json!({"cell": edge, "input": "2"})).unwrap();
+         let e = sess.execute("home.insertCells", json!({"range": "A1", "shift": shift})).unwrap_err();
+         assert!(e.to_string().contains("loss of data"), "{e}");
+-        assert!(e.to_string().contains("GridCraft") && !e.to_string().contains("Excel"), "{e}");
++        assert!(e.to_string().contains("Sheetvisor") && !e.to_string().contains("Excel"), "{e}");
+         assert_eq!(v(&sess, "A1"), Value::Number(1.0));
+         assert_eq!(v(&sess, edge), Value::Number(2.0));
+         // A value that still fits moves to the last valid cell.
+diff --git a/crates/engine/tests/it/workbook_author.rs b/crates/engine/tests/it/workbook_author.rs
+index 7af8b5d6875c993f809f326a80cd24bcb1407f06..7a246c90e413feb86b1dffe0a2176ad6d28de1db 100644
+--- a/crates/engine/tests/it/workbook_author.rs
++++ b/crates/engine/tests/it/workbook_author.rs
+@@ -34,7 +34,7 @@ fn opening_and_resaving_preserves_the_existing_workbook_author() {
+     let (opened, _) = io::open_bytes("source.xlsx", &bytes).unwrap();
+ 
+     let mut session = Session::new();
+-    session.prefs.user_name = "Current GridCraft User".into();
++    session.prefs.user_name = "Current Sheetvisor User".into();
+ 
+     session.add_document(DocState::new(opened, None, "source".into(), Trust::FromFile));
+ 
+diff --git a/crates/functions/src/info.rs b/crates/functions/src/info.rs
+index 82eda5828fb7cd5102cfcfa421c185a68920c1be..9009722f8bdf5463bfd417d40be2c00b8fde2460 100644
+--- a/crates/functions/src/info.rs
++++ b/crates/functions/src/info.rs
+@@ -113,7 +113,7 @@ fn info(a: &[Arg], _c: &mut dyn Ctx) -> R<Value> {
+         "directory" => "/".into(),
+         "numfile" => Value::Number(1.0),
+         "origin" => "$A:$A$1".into(),
+-        "osversion" => "GridCraft".into(),
++        "osversion" => "Sheetvisor".into(),
+         "recalc" => "Automatic".into(),
+         "release" => "16.0".into(),
+         "system" => "pcdos".into(),
+diff --git a/crates/model/src/macros.rs b/crates/model/src/macros.rs
+index 3459cdb3667680a4c1a0429cedecb1c2bb66cd4d..4c31df4f5b98dd73146deb2ee444323b069a82da 100644
+--- a/crates/model/src/macros.rs
++++ b/crates/model/src/macros.rs
+@@ -288,7 +288,7 @@ impl FromIterator<Macro> for Macros {
+ /// doesn't know, and a save would then write the rest back as if it were the whole macro.
+ pub fn check_version(v: u64) -> Result<(), String> {
+     if v > u64::from(MACRO_VERSION) {
+-        return Err(format!("This macro was made by a newer version of GridCraft (macro format {v}); this version reads format {MACRO_VERSION}."));
++        return Err(format!("This macro was made by a newer version of Sheetvisor (macro format {v}); this version reads format {MACRO_VERSION}."));
+     }
+     Ok(())
+ }
+diff --git a/crates/pdf/src/lib.rs b/crates/pdf/src/lib.rs
+index a329c10ef94c4408622cdf3dc8043cfdffc45c99..426d98b627c598cf5d62ba2a72f895c50447b3ab 100644
+--- a/crates/pdf/src/lib.rs
++++ b/crates/pdf/src/lib.rs
+@@ -1422,8 +1422,8 @@ impl PdfDoc {
+         out.object(1, "<< /Type /Catalog /Pages 2 0 R >>")?;
+         let kids_s: Vec<String> = kids.iter().map(|k| format!("{k} 0 R")).collect();
+         out.object(2, &format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids_s.join(" "), kids.len()))?;
+-        let creator = if self.info.creator.is_empty() { "GridCraft" } else { &self.info.creator };
+-        let mut info = format!("<< /Producer {} /Creator {}", pdf_text_string("GridCraft PDF"), pdf_text_string(creator));
++        let creator = if self.info.creator.is_empty() { "Sheetvisor" } else { &self.info.creator };
++        let mut info = format!("<< /Producer {} /Creator {}", pdf_text_string("Sheetvisor PDF"), pdf_text_string(creator));
+         if !self.info.title.is_empty() {
+             let _ = write!(info, " /Title {}", pdf_text_string(&self.info.title));
+         }
+diff --git a/crates/pdf/src/tests.rs b/crates/pdf/src/tests.rs
+index 7d36e1cd9531ab1910b19d6fc6b966ea15e86992..51068116b301918c54e2354c637808fc5b5ee336 100644
+--- a/crates/pdf/src/tests.rs
++++ b/crates/pdf/src/tests.rs
+@@ -891,7 +891,7 @@ fn ascii_info_strings_stay_literal_and_escaped() {
+     doc.info.title = r"Q1 (draft) a\b".into();
+     let pdf = doc.finish().unwrap();
+     assert!(find(&pdf, br"/Title (Q1 \(draft\) a\\b)").is_some());
+-    assert!(find(&pdf, b"/Producer (GridCraft PDF)").is_some());
++    assert!(find(&pdf, b"/Producer (Sheetvisor PDF)").is_some());
+ }
+ 
+ #[test]
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 68694b0028af3addeb621abd710a497f1cf0000e..779d619128308fd3964a9463edf491363fc86062 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -186,7 +186,7 @@ impl SheetApp {
+         if e.contains("is not available right now") {
+             self.toast = Some((e, now_ms()));
+         } else {
+-            self.message = Some(("GridCraft".into(), clean_error(&e)));
++            self.message = Some(("Sheetvisor".into(), clean_error(&e)));
+         }
+     }
+ 
+@@ -384,7 +384,7 @@ impl SheetApp {
+         for req in self.session.take_ui_requests() {
+             match req {
+                 UiRequest::Dialog(name, params) => self.open_dialog(&name, params),
+-                UiRequest::Message(m) => self.message = Some(("GridCraft".into(), m)),
++                UiRequest::Message(m) => self.message = Some(("Sheetvisor".into(), m)),
+                 UiRequest::EditCell(text) => {
+                     let text = text.map(|text| {
+                         self.session
+diff --git a/crates/ui-egui/src/app/editing.rs b/crates/ui-egui/src/app/editing.rs
+index 3cd9f9eb34f6a032ffc92732567d262d1d0fd713..7eb62c46c9e14505e511444b673c241fcee63b09 100644
+--- a/crates/ui-egui/src/app/editing.rs
++++ b/crates/ui-egui/src/app/editing.rs
+@@ -27,7 +27,7 @@ impl SheetApp {
+         // refuses `cell.set` anyway): refuse before a draft exists, rather than leaving one that
+         // can never be committed and blocks Save (#2945).
+         if let Some(m) = self.session.locked_cell_message(d.wb.active_sheet(), at) {
+-            self.message = Some(("GridCraft".into(), m));
++            self.message = Some(("Sheetvisor".into(), m));
+             return;
+         }
+         // A picture has no editable scalar text. Selecting it, F2, or clicking
+@@ -173,13 +173,13 @@ impl SheetApp {
+         // open) can't be entered: drop it with the warning instead of keeping it, which would
+         // block Save with a draft that can never be committed (#2945).
+         if let Some(m) = self.session.locked_cell_message(ed.sheet, ed.cell) {
+-            self.message = Some(("GridCraft".into(), m));
++            self.message = Some(("Sheetvisor".into(), m));
+             return true;
+         }
+         let text = match self.session.active().map(|d| formula_locale::canonical(&text, ed.locale, &d.wb, ed.sheet, ed.cell)) {
+             Some(Ok(text)) => text,
+             Some(Err(error)) => {
+-                self.message = Some(("GridCraft".into(), error.to_string()));
++                self.message = Some(("Sheetvisor".into(), error.to_string()));
+                 self.editor = Some(ed);
+                 self.session.mode = gridcraft_engine::Mode::Edit;
+                 return false;
+@@ -191,7 +191,7 @@ impl SheetApp {
+             && let Some((dv, msg)) = gridcraft_engine::cmd::data::check_validation(&d.wb, ed.sheet, ed.cell, &text)
+         {
+             if dv.error_style == gridcraft_engine::model::ErrorStyle::Stop {
+-                let title = if dv.error_title.is_empty() { "GridCraft".to_string() } else { dv.error_title.clone() };
++                let title = if dv.error_title.is_empty() { "Sheetvisor".to_string() } else { dv.error_title.clone() };
+                 self.message = Some((title, msg));
+                 self.editor = Some(ed);
+                 self.session.mode = gridcraft_engine::Mode::Edit;
+@@ -203,7 +203,7 @@ impl SheetApp {
+         if self.session.active().is_some_and(|d| d.wb.active_sheet() != ed.sheet)
+             && let Err(e) = self.session.run("sheet.activate", json!({"sheet": ed.sheet}))
+         {
+-            self.message = Some(("GridCraft".into(), clean_error(&e)));
++            self.message = Some(("Sheetvisor".into(), clean_error(&e)));
+             self.editor = Some(ed);
+             self.session.mode = gridcraft_engine::Mode::Edit;
+             return false;
+@@ -232,7 +232,7 @@ impl SheetApp {
+                 true
+             }
+             Err(e) => {
+-                self.message = Some(("GridCraft".into(), clean_error(&e)));
++                self.message = Some(("Sheetvisor".into(), clean_error(&e)));
+                 self.editor = Some(ed);
+                 self.session.mode = gridcraft_engine::Mode::Edit;
+                 false
+@@ -265,7 +265,7 @@ impl SheetApp {
+         if let Some(why) = why {
+             self.editor = None;
+             self.session.mode = gridcraft_engine::Mode::Ready;
+-            self.message = Some(("GridCraft".into(), why.into()));
++            self.message = Some(("Sheetvisor".into(), why.into()));
+             return;
+         }
+         if let (true, Some(sheet), Some(ed)) = (moved, found, self.editor.as_mut()) {
+@@ -288,7 +288,7 @@ impl SheetApp {
+                 true
+             }
+             None => {
+-                self.message = Some(("GridCraft".into(), DRAFT_SHEET_GONE.into()));
++                self.message = Some(("Sheetvisor".into(), DRAFT_SHEET_GONE.into()));
+                 false
+             }
+         }
+@@ -325,7 +325,7 @@ impl SheetApp {
+         // A locked cell on a protected sheet is refused before a draft exists, as `begin_edit`
+         // refuses it (#2945).
+         if let Some(m) = self.session.locked_cell_message(d.wb.active_sheet(), at) {
+-            self.message = Some(("GridCraft".into(), m));
++            self.message = Some(("Sheetvisor".into(), m));
+             return;
+         }
+         let py = sh.cell(at).and_then(|c| c.py.as_deref());
+@@ -403,7 +403,7 @@ impl SheetApp {
+         // A draft on a cell sheet protection now locks can never be entered: it is dropped with
+         // the warning, as `commit_edit_here` drops an ordinary one (#2945).
+         if let Some(m) = self.session.locked_cell_message(ed.sheet, ed.cell) {
+-            self.message = Some(("GridCraft".into(), m));
++            self.message = Some(("Sheetvisor".into(), m));
+             return true;
+         }
+         // No code at all: a Python cell is cleared through cell.set, as an empty entry clears any
+@@ -419,7 +419,7 @@ impl SheetApp {
+                 true
+             }
+             Err(e) => {
+-                self.message = Some(("GridCraft".into(), clean_error(&e)));
++                self.message = Some(("Sheetvisor".into(), clean_error(&e)));
+                 self.editor = Some(ed);
+                 self.session.mode = gridcraft_engine::Mode::Edit;
+                 false
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 74de61aade0eaf6f6b04e523859f0813f85489a3..83e4020961f06a203a2f0fabad6ae8f1bf66989c 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -9,7 +9,7 @@ impl SheetApp {
+             Err(e) if e.contains(gridcraft_engine::io::MODIFY_PASSWORD_REQUIRED) => {
+                 self.open_dialog("openPassword", json!({"path": path, "modify": true}))
+             }
+-            Err(e) => self.message = Some(("GridCraft".into(), clean_error(&e))),
++            Err(e) => self.message = Some(("Sheetvisor".into(), clean_error(&e))),
+         }
+         self.after_engine();
+     }
+@@ -51,7 +51,7 @@ impl SheetApp {
+             let text = if dropped {
+                 "This workbook's VBA macros could not be loaded and were dropped, so they will not be in the saved file. Keep the original file."
+             } else {
+-                "This workbook contains VBA macros. GridCraft keeps them when you save as .xlsm, but does not run them."
++                "This workbook contains VBA macros. Sheetvisor keeps them when you save as .xlsm, but does not run them."
+             };
+             self.notice = Some(Notice { text: text.into(), kind: NoticeKind::Warning, action: Some(("What this means".into(), "macros".into())) });
+         } else {
+diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
+index 47dfe1b9bd26d492466897159f0706c6fdf4f4cf..29bd040eee8c0171647623c9e7590cf75f7e44ed 100644
+--- a/crates/ui-egui/src/app/prefs.rs
++++ b/crates/ui-egui/src/app/prefs.rs
+@@ -42,14 +42,14 @@ impl SheetApp {
+         // Never from the nightly channel: a check would download into, and record in, the stable
+         // app's folders, and an install would replace a Launcher-managed copy.
+         if !crate::channel::stable_services_allowed() {
+-            self.message = Some((crate::channel::name().into(), "GridCraft Nightly is updated by ArtCraft Launcher.".into()));
++            self.message = Some((crate::channel::name().into(), "This build has no update feed.".into()));
+             return;
+         }
+         #[cfg(not(target_arch = "wasm32"))]
+         updates_ui::start(self, true);
+         #[cfg(target_arch = "wasm32")]
+         {
+-            self.message = Some(("GridCraft".into(), "The web version is always the latest release.".into()));
++            self.message = Some(("Sheetvisor".into(), "Gitpervisor keeps this tool up to date.".into()));
+         }
+     }
+ 
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index 014844238a6d2f3aa85a77009cd5d8b75b3d15c6..a49e338e737783f233f54f66a2936a2e3309bf9a 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -774,13 +774,13 @@ pub fn export_as(app: &mut SheetApp, fmt: &str) -> bool {
+         return match app.run(id, json!({"path": path})) {
+             Ok(_) => true,
+             Err(e) => {
+-                app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++                app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+                 false
+             }
+         };
+     }
+     if app.services.download.is_none() {
+-        app.message = Some(("GridCraft".into(), "Exporting needs a file picker, which this window doesn't have.".into()));
++        app.message = Some(("Sheetvisor".into(), "Exporting needs a file picker, which this window doesn't have.".into()));
+         return false;
+     }
+     if fmt == "pdf" {
+@@ -788,7 +788,7 @@ pub fn export_as(app: &mut SheetApp, fmt: &str) -> bool {
+         return match app.run(id, json!({})) {
+             Ok(_) => true,
+             Err(e) => {
+-                app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++                app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+                 false
+             }
+         };
+@@ -807,7 +807,7 @@ pub fn export_as(app: &mut SheetApp, fmt: &str) -> bool {
+             }
+         }
+         Err(e) => {
+-            app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++            app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+             false
+         }
+     }
+@@ -831,14 +831,14 @@ fn account(app: &mut SheetApp, ui: &mut Ui) {
+     });
+     ui.add_space(18.0);
+     ui.horizontal(|ui| {
+-        if square_button(ui, Icon::Info, lang.tr("About GridCraft")).clicked() {
++        if square_button(ui, Icon::Info, lang.tr("About Sheetvisor")).clicked() {
+             app.open_dialog("about", json!({}));
+         }
+         ui.add_space(12.0);
+         ui.vertical(|ui| {
+             ui.add_space(14.0);
+-            ui.label(RichText::new(lang.tr("About GridCraft")).font(theme::ui_bold(13.5)).color(t.text));
+-            dim(ui, lang.tr("Version, contributors and the AI models that helped"));
++            ui.label(RichText::new(lang.tr("About Sheetvisor")).font(theme::ui_bold(13.5)).color(t.text));
++            dim(ui, lang.tr("Version and what this tool is based on"));
+         });
+     });
+ }
+diff --git a/crates/ui-egui/src/backstage/options.rs b/crates/ui-egui/src/backstage/options.rs
+index fd68ea07a1d7aa707a987950f541ecfeabf24b1e..5708b059b00a3d48f490cb925f5b2fe2c15329fb 100644
+--- a/crates/ui-egui/src/backstage/options.rs
++++ b/crates/ui-egui/src/backstage/options.rs
+@@ -164,7 +164,7 @@ fn iteration_options(app: &mut SheetApp, ui: &mut Ui, lang: Language, calc: &gri
+ /// committed the field is consumed so it doesn't also dismiss the message box in this frame.
+ fn refuse(app: &mut SheetApp, ui: &mut Ui, text: &str) {
+     ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+-    app.message = Some(("GridCraft".into(), app.ui.language.tr(text).into()));
++    app.message = Some(("Sheetvisor".into(), app.ui.language.tr(text).into()));
+ }
+ 
+ /// Maximum Iterations as typed: a whole number from 1 to 32767, or `None` (Excel refuses others).
+diff --git a/crates/ui-egui/src/channel.rs b/crates/ui-egui/src/channel.rs
+index 4a19d72dff7f22a774c5ccb723adc4a45eddbc45..648c3225eb9733f3d6435f726eb69794296a86ae 100644
+--- a/crates/ui-egui/src/channel.rs
++++ b/crates/ui-egui/src/channel.rs
+@@ -55,7 +55,7 @@ pub fn app_id() -> &'static str {
+ 
+ pub const fn name_for(channel: Channel) -> &'static str {
+     match channel {
+-        Channel::Stable => "GridCraft",
++        Channel::Stable => "Sheetvisor",
+         Channel::NightlyV1 => "GridCraft Nightly",
+     }
+ }
+@@ -132,7 +132,7 @@ mod tests {
+         assert_eq!(NIGHTLY_PACKAGE_ID, "ai.storyteller.gridcraft.nightly");
+         assert_ne!(NIGHTLY_PACKAGE_ID, id_for(Channel::NightlyV1));
+         assert_ne!(NIGHTLY_PACKAGE_ID, id_for(Channel::Stable));
+-        assert_eq!(name_for(Channel::Stable), "GridCraft");
++        assert_eq!(name_for(Channel::Stable), "Sheetvisor");
+         assert_eq!(name_for(Channel::NightlyV1), "GridCraft Nightly");
+         assert!(stable_services_for(Channel::Stable));
+         assert!(!stable_services_for(Channel::NightlyV1));
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index f5268610197a8c60459be0e028aa6ee368779abb..f320806c44d429a145cf49ddf0669a603aaceead 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -1037,12 +1037,7 @@ impl Dialog {
+             "commandSearch" => Dialog::custom("commandSearch", "Search Commands", json!({})),
+             "agents" => Dialog::custom("agents", "Agent Control", json!({})),
+             "about" => {
+-                let mut d = Dialog::custom("about", "About GridCraft", json!({}));
+-                d.tab = match p("tab").as_str() {
+-                    Some(t @ ("Contributors" | "Models")) => t.to_string(),
+-                    _ => "About".into(),
+-                };
+-                d
++                Dialog::custom("about", "About Sheetvisor", json!({}))
+             }
+             "recommendedCharts" => {
+                 // Insert › Recommended Charts: chart types for the selected data, with previews.
+@@ -1140,7 +1135,7 @@ impl Dialog {
+             "controlQuestion" => return crate::control_ui::open_question(&params),
+             "saveCopy" => Dialog::custom("saveCopy", "Save a Copy", json!({"format": p("format")})),
+             "saveChanges" => Dialog::custom("saveChanges", "Save Changes?", json!({"title": p("title"), "quit": p("quit")})),
+-            "start" => Dialog::custom("start", "GridCraft", json!({})),
++            "start" => Dialog::custom("start", "Sheetvisor", json!({})),
+             "comments" => {
+                 app.grid.pane = None;
+                 app.run_or_alert("review.showComments", json!({"on": true}));
+diff --git a/crates/ui-egui/src/dialogs/about.rs b/crates/ui-egui/src/dialogs/about.rs
+index c48c624923ecaadb66adc7d3c45ea2426c5f5e8b..f088a0cf27700d374ebcf54cf3fd8e929cb2608e 100644
+--- a/crates/ui-egui/src/dialogs/about.rs
++++ b/crates/ui-egui/src/dialogs/about.rs
+@@ -1,29 +1,12 @@
+ use super::Dialog;
+ 
+-/// Help ▸ About GridCraft: the app, its contributors and the AI models that helped. The credits
+-/// are compiled in (`crate::credits`, docs/contributors.md).
+-pub(super) fn about(ui: &mut egui::Ui, d: &mut Dialog) {
+-    ui.horizontal(|ui| {
+-        for tab in ["About", "Contributors", "Models"] {
+-            if ui.selectable_label(d.tab == tab, tab).clicked() {
+-                d.tab = tab.to_string();
+-            }
+-        }
+-    });
+-    ui.separator();
+-    match d.tab.as_str() {
+-        "Contributors" => crate::credits::contributors_ui(ui),
+-        "Models" => crate::credits::models_ui(ui),
+-        _ => {
+-            ui.heading(crate::channel::name());
+-            ui.label(format!("Version {}", crate::channel::version()));
+-            if let Some(commit) = crate::channel::commit() {
+-                ui.label(egui::RichText::new(format!("Built from {commit}")).small());
+-            }
+-            ui.add_space(4.0);
+-            ui.label("A clean-room, open-source, Rust-native spreadsheet. Part of ArtCraft.");
+-            ui.hyperlink_to("getartcraft.com/apps/gridcraft", "https://getartcraft.com/apps/gridcraft");
+-            ui.hyperlink_to("Join the ArtCraft Discord", "https://discord.gg/artcraft");
+-        }
+-    }
++/// Help ▸ About: the name, the version and what this tool is built from. A modified version may say in plain text which
++/// project it is based on; it carries none of the upstream's names, marks, links or credits (docs/brand/LICENSE-brand.txt).
++pub(super) fn about(ui: &mut egui::Ui, _: &mut Dialog) {
++    let lang = crate::i18n::current(ui.ctx());
++    ui.heading(crate::channel::name());
++    ui.label(format!("{} {}", lang.tr("Version"), crate::channel::version()));
++    ui.add_space(4.0);
++    ui.label(lang.tr("Based on GridCraft, MIT OR Apache-2.0"));
++    ui.hyperlink("https://github.com/storytold/gridcraft");
+ }
+diff --git a/crates/ui-egui/src/dialogs/show.rs b/crates/ui-egui/src/dialogs/show.rs
+index d2f1f0bfefea8306e7d32b21643c82e7bda840d7..d66813c8e1b045ab77a4e16d701fe94f59ac2c06 100644
+--- a/crates/ui-egui/src/dialogs/show.rs
++++ b/crates/ui-egui/src/dialogs/show.rs
+@@ -170,7 +170,6 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+     let mut confirm = false;
+     let width = match d.name.as_str() {
+         "formatCells" => 560.0,
+-        "about" => 820.0,
+         "insertFunction" | "commandSearch" | "nameManager" | "manageRules" | "newFormattingRule" | "journal" | "agents" | "equation" => 520.0,
+         "macros" => 480.0,
+         "recommendedCharts" => 600.0,
+@@ -232,7 +231,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+                 "formatControl" => crate::control_ui::format_dialog(app, ui, &mut d, &mut open),
+                 "controlQuestion" => crate::control_ui::question_dialog(app, ui, &mut d, &mut open),
+                 "agents" => {
+-                    ui.label("GridCraft is fully drivable by agents. Every menu item, button and gesture is a command:");
++                    ui.label("Sheetvisor is fully drivable by agents. Every menu item, button and gesture is a command:");
+                     ui.add_space(4.0);
+                     ui.monospace("gridcraft --control 7979        # JSON-lines control channel\ngridcraft-cli mcp --connect 7979   # MCP bridged to this window\ngridcraft-cli mcp                   # headless MCP server");
+                     ui.add_space(4.0);
+diff --git a/crates/ui-egui/src/formula_bar.rs b/crates/ui-egui/src/formula_bar.rs
+index 00ebf6ce4b0c465f79c09a575f20de4e4c16733c..64f78908a07f4224f11dbd0dd16549ac750c9ec5 100644
+--- a/crates/ui-egui/src/formula_bar.rs
++++ b/crates/ui-egui/src/formula_bar.rs
+@@ -418,7 +418,7 @@ fn name_box(app: &mut SheetApp, ui: &mut egui::Ui, t: &Tokens) -> Rect {
+                     app.run("formulas.defineName", json!({"name": target}))
+                 };
+                 if let Err(e) = r {
+-                    app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++                    app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+                 }
+                 app.grid.ensure_visible = true;
+             }
+diff --git a/crates/ui-egui/src/framework.rs b/crates/ui-egui/src/framework.rs
+index 3bcbf9711be7d4d612a1b14c5c9a38182a0a92fd..1dd501429aaaa2249e42cba990f0b91cea9c8822 100644
+--- a/crates/ui-egui/src/framework.rs
++++ b/crates/ui-egui/src/framework.rs
+@@ -66,9 +66,7 @@ pub fn install_headless(ctx: &egui::Context) {
+ /// Who GridCraft is to the framework's dialogs (the update dialogs show its name and icon).
+ pub(crate) fn host() -> Arc<Host> {
+     Arc::new(
+-        Host::builder(AppInfo { id: "gridcraft", name: "GridCraft", version: env!("CARGO_PKG_VERSION") })
+-            .icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.gridcraft.png"))
+-            .build(),
++        Host::builder(AppInfo { id: "gridcraft", name: "Sheetvisor", version: env!("CARGO_PKG_VERSION") }).build(),
+     )
+ }
+ 
+diff --git a/crates/ui-egui/src/grid/interact.rs b/crates/ui-egui/src/grid/interact.rs
+index fdf3039304a0b6a196bf923012a6b619224f0da0..28025ad33533ce62e87d176f4360925f56611d49 100644
+--- a/crates/ui-egui/src/grid/interact.rs
++++ b/crates/ui-egui/src/grid/interact.rs
+@@ -623,7 +623,7 @@ fn handle_cell_double_click(app: &mut SheetApp, input: &InteractionInput<'_>, c:
+                 Ok(_) => return true,
+                 Err(e) if e == not_a_value_cell => {}
+                 Err(e) => {
+-                    app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++                    app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+                     return true;
+                 }
+             }
+@@ -859,7 +859,7 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
+                     let mode = if mods.command { "alternate" } else { "series" };
+                     match app.run("edit.autoFill", json!({"source": src.a1(), "target": t.a1(), "mode": mode})) {
+                         Ok(_) => set_fill_tag(app, src, t),
+-                        Err(e) => app.message = Some(("GridCraft".into(), crate::clean_error(&e))),
++                        Err(e) => app.message = Some(("Sheetvisor".into(), crate::clean_error(&e))),
+                     }
+                 }
+             }
+@@ -875,7 +875,7 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
+                 let src = sel.current();
+                 // Dropping on cells that hold data asks first, as in Excel.
+                 if to != src.start {
+-                    crate::macro_ui::call(app, "GridCraft", "range.move", json!({"range": src.a1(), "to": to.a1()}));
++                    crate::macro_ui::call(app, "Sheetvisor", "range.move", json!({"range": src.a1(), "to": to.a1()}));
+                 }
+             }
+             Drag::ResizeCol { col, to: Some(w), .. } => {
+@@ -912,7 +912,7 @@ fn handle_release(app: &mut SheetApp, input: &InteractionInput<'_>) {
+             }
+             Drag::MoveCols { source, before: Some(before) } => {
+                 if let Err(e) = app.run("sheet.moveColumns", json!({"cols": source.a1(), "before": before})) {
+-                    app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++                    app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+                 }
+             }
+             _ => {}
+@@ -932,7 +932,7 @@ fn format_painter_apply(app: &mut SheetApp) {
+         if let Some(dest) = dest
+             && let Err(e) = app.run("edit.formatPainter", json!({"apply": dest}))
+         {
+-            app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++            app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+         }
+     }
+ }
+diff --git a/crates/ui-egui/src/grid/menus.rs b/crates/ui-egui/src/grid/menus.rs
+index d832c2df9aee9fb05feeb34a5a6d08b9c4b52158..f1fa89a8c1d65a5e00ab2173a0984a6b50acfc67 100644
+--- a/crates/ui-egui/src/grid/menus.rs
++++ b/crates/ui-egui/src/grid/menus.rs
+@@ -360,14 +360,14 @@ pub(super) fn fill_options_tag(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo,
+     if let Some(mode) = chosen {
+         if let Err(e) = app.run("edit.undo", json!({})) {
+             app.grid.fill_tag = None;
+-            app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++            app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+             return;
+         }
+         match app.run("edit.autoFill", json!({"source": tag.src.a1(), "target": tag.target.a1(), "mode": mode})) {
+             Ok(_) => set_fill_tag(app, tag.src, tag.target),
+             Err(e) => {
+                 app.grid.fill_tag = None;
+-                app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++                app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+             }
+         }
+     }
+@@ -396,7 +396,7 @@ pub(super) fn fill_menu(app: &mut SheetApp, ui: &mut egui::Ui, was_open: bool) {
+                         let direction = if target.width() != src.width() { "rows" } else { "columns" };
+                         app.open_dialog("series", json!({"direction": direction}));
+                     } else if let Err(e) = app.run("edit.autoFill", json!({"source": src.a1(), "target": target.a1(), "mode": mode})) {
+-                        app.message = Some(("GridCraft".into(), crate::clean_error(&e)));
++                        app.message = Some(("Sheetvisor".into(), crate::clean_error(&e)));
+                     }
+                 }
+             }
+diff --git a/crates/ui-egui/src/i18n/ko.rs b/crates/ui-egui/src/i18n/ko.rs
+index 9490134eb59da1fc6208b6548ff6dccb01bef0e5..8c1d095195a741e0ebb8678d19781e6b7fe5b7ca 100644
+--- a/crates/ui-egui/src/i18n/ko.rs
++++ b/crates/ui-egui/src/i18n/ko.rs
+@@ -251,7 +251,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
+         "Command\nPalette" => "명령\n팔레트",
+         "Agent\nControl" => "에이전트\n제어",
+         "Action\nJournal" => "작업\n기록",
+-        "About\nGridCraft" => "GridCraft\n정보",
++        "About\nSheetvisor" => "Sheetvisor\n정보",
+         "Share" => "공유",
+         "Add Chart\nElement" => "차트\n요소 추가",
+         "Change\nChart Type" => "차트 종류\n변경",
+@@ -381,7 +381,7 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
+         "Options" => "옵션",
+         "Account" => "계정",
+         "Product Information" => "제품 정보",
+-        "About GridCraft" => "GridCraft 정보",
++        "About Sheetvisor" => "Sheetvisor 정보",
+         "Version" => "버전",
+         "Platform" => "플랫폼",
+         "Licence" => "라이선스",
+@@ -499,8 +499,8 @@ pub(super) fn translate(text: &str) -> Option<&'static str> {
+         "Distinct Count" => "고유 개수",
+         "Summarize by Distinct Count" => "고유 개수로 요약",
+         "A calculated field can't use Distinct Count." => "계산 필드에는 고유 개수를 사용할 수 없습니다.",
+-        "This workbook has a PivotTable with a Distinct Count value field. In the .xlsx file it is stored as a plain Count plus a marker that only GridCraft reads, so Excel's Refresh turns it into a plain count." => {
+-            "이 통합 문서에는 값 필드가 '고유 개수'인 피벗 테이블이 있습니다. .xlsx 파일에는 일반 개수와 GridCraft만 읽는 표식으로 저장되므로, Excel에서 새로 고치면 일반 개수로 바뀝니다."
++        "This workbook has a PivotTable with a Distinct Count value field. In the .xlsx file it is stored as a plain Count plus a marker that only Sheetvisor reads, so Excel's Refresh turns it into a plain count." => {
++            "이 통합 문서에는 값 필드가 '고유 개수'인 피벗 테이블이 있습니다. .xlsx 파일에는 일반 개수와 Sheetvisor만 읽는 표식으로 저장되므로, Excel에서 새로 고치면 일반 개수로 바뀝니다."
+         }
+         "My list has headers" => "내 데이터에 머리글 표시",
+         "Sort by" => "정렬 기준",
+diff --git a/crates/ui-egui/src/macro_ui.rs b/crates/ui-egui/src/macro_ui.rs
+index 7dc4248bae95b5a1d309dc15496f856313cd53e2..218a97edce6f0ca93e7b51f517e4dd7f04cfd0e1 100644
+--- a/crates/ui-egui/src/macro_ui.rs
++++ b/crates/ui-egui/src/macro_ui.rs
+@@ -514,7 +514,7 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+     if vba {
+         ui.add_space(6.0);
+         ui.label(
+-            egui::RichText::new("This workbook also has a VBA project. GridCraft keeps it when you save but does not run it.").color(t.text_dim),
++            egui::RichText::new("This workbook also has a VBA project. Sheetvisor keeps it when you save but does not run it.").color(t.text_dim),
+         );
+     }
+     d.values.insert("name".into(), json!(name));
+diff --git a/crates/ui-egui/src/ribbon/automate.rs b/crates/ui-egui/src/ribbon/automate.rs
+index f2546658dca3d5f891822a9f0b68044f1b1d4ffe..f2deb7fbc174ae0046f437c29d9e3b05257d1215 100644
+--- a/crates/ui-egui/src/ribbon/automate.rs
++++ b/crates/ui-egui/src/ribbon/automate.rs
+@@ -75,7 +75,7 @@ pub(super) fn automate(app: &mut SheetApp, ui: &mut Ui) {
+     if __k.clicked() {
+         app.open_dialog("commandSearch", json!({}));
+     }
+-    let __k = big_button(ui, Icon::Script, "Agent\nControl", "How agents drive GridCraft (MCP / control channel)", false);
++    let __k = big_button(ui, Icon::Script, "Agent\nControl", "How agents drive Sheetvisor (MCP / control channel)", false);
+     control_keytip(app, ui, &__k, "agents");
+     if __k.clicked() {
+         app.open_dialog("agents", json!({}));
+@@ -85,12 +85,12 @@ pub(super) fn automate(app: &mut SheetApp, ui: &mut Ui) {
+     if __k.clicked() {
+         app.open_dialog("journal", json!({}));
+     }
+-    let __k = big_button(ui, Icon::Script, "Check for\nUpdates…", "Look for a newer GridCraft release", false);
++    let __k = big_button(ui, Icon::Script, "Check for\nUpdates…", "Look for a newer Sheetvisor release", false);
+     control_keytip(app, ui, &__k, "checkForUpdates");
+     if __k.clicked() {
+         app.run_or_alert("app.checkForUpdates", json!({}));
+     }
+-    let __k = big_button(ui, Icon::Script, "About\nGridCraft", "Version, contributors and the AI models that helped", false);
++    let __k = big_button(ui, Icon::Script, "About\nSheetvisor", "Version and what this tool is based on", false);
+     control_keytip(app, ui, &__k, "about");
+     if __k.clicked() {
+         app.open_dialog("about", json!({}));
+diff --git a/crates/ui-egui/tests/it/file_menu.rs b/crates/ui-egui/tests/it/file_menu.rs
+index d17f943c9b7e08d57c7dfdbc759746bd260e07dd..882fce36f739d6eeca95f9a23e49747e4c4acd40 100644
+--- a/crates/ui-egui/tests/it/file_menu.rs
++++ b/crates/ui-egui/tests/it/file_menu.rs
+@@ -280,7 +280,7 @@ fn file_account_shows_the_version_and_opens_about() {
+     // The About dialog also shows the version; it must not be open yet.
+     h.get_by_label(env!("CARGO_PKG_VERSION"));
+     h.get_by_label(env!("CARGO_PKG_LICENSE"));
+-    click(&mut h, "About GridCraft");
++    click(&mut h, "About Sheetvisor");
+     assert_eq!(h.state().dialog.as_ref().map(|d| d.name()), Some("about"));
+     assert_eq!(page(&h), Some("account"), "About opens over the File view, like Protect Workbook on Info");
+ }
+diff --git a/crates/ui-egui/tests/it/ime_composition.rs b/crates/ui-egui/tests/it/ime_composition.rs
+index 8d0d4c2ffe92d9d2571e194c7047baa04e115eb8..d8496bea3a50af05b1192d11eba7a05d49d46316 100644
+--- a/crates/ui-egui/tests/it/ime_composition.rs
++++ b/crates/ui-egui/tests/it/ime_composition.rs
+@@ -64,7 +64,7 @@ fn grid_publishes_ime_request_before_the_first_keystroke() {
+ #[test]
+ fn grid_withholds_ime_request_when_it_does_not_own_keyboard_input() {
+     let mut h = fixture();
+-    h.state_mut().message = Some(("GridCraft".into(), "busy".into()));
++    h.state_mut().message = Some(("Sheetvisor".into(), "busy".into()));
+     h.run_steps(1);
+     assert!(h.output().platform_output.ime.is_none(), "a message dialog must take IME ownership away from the grid");
+ }
+diff --git a/crates/xlsx/src/extlist.rs b/crates/xlsx/src/extlist.rs
+index 9bd27eddc7f56a20a70b54fe69482b35c941fd76..90402c05c47b124d34699675c1d5737782c2e2f9 100644
+--- a/crates/xlsx/src/extlist.rs
++++ b/crates/xlsx/src/extlist.rs
+@@ -135,7 +135,7 @@ fn warn_dropped(cx: &mut Ctx<'_>, owner: &str, list: &[String]) {
+     }
+     let n = list.len();
+     cx.warn(format!(
+-        "{owner}: {n} Excel extension{} GridCraft does not model {} dropped ({named})",
++        "{owner}: {n} Excel extension{} Sheetvisor does not model {} dropped ({named})",
+         if n == 1 { "" } else { "s" },
+         if n == 1 { "was" } else { "were" }
+     ));
+diff --git a/crates/xlsx/src/pivot/write.rs b/crates/xlsx/src/pivot/write.rs
+index 078b821e52178c51ffc339d6ab12a9abccaf16c7..eeec589c9e89a80affa75a463bd88482d12b3698 100644
+--- a/crates/xlsx/src/pivot/write.rs
++++ b/crates/xlsx/src/pivot/write.rs
+@@ -555,7 +555,7 @@ fn cache_xml(c: &Cache, records_rid: Option<&str>, sys: DateSystem, refresh_on_l
+     if refresh_on_load {
+         s.push_str(" refreshOnLoad=\"1\"");
+     }
+-    s.push_str(" refreshedBy=\"GridCraft\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\">");
++    s.push_str(" refreshedBy=\"Sheetvisor\" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\">");
+     let _ = write!(s, "<cacheSource type=\"worksheet\">{}</cacheSource>", c.source_xml);
+     let _ = write!(s, "<cacheFields count=\"{}\">", c.fields.len());
+     for f in &c.fields {
+diff --git a/crates/xlsx/src/tests/passthrough_tests.rs b/crates/xlsx/src/tests/passthrough_tests.rs
+index 8c36cfe1dd8017abc39bcdf1bf175f97aca81312..ac81960ae90f7e361826423bad537c8cdde9c72d 100644
+--- a/crates/xlsx/src/tests/passthrough_tests.rs
++++ b/crates/xlsx/src/tests/passthrough_tests.rs
+@@ -1374,7 +1374,7 @@ fn kept_bytes(wb: &gridcraft_model::Workbook) -> usize {
+ #[test]
+ fn pivot_tables_on_the_data_model_and_a_connection_survive_a_save() {
+     let (wb, rep) = read_xlsx(&conn_pivot_package(CONN_PKG)).unwrap();
+-    assert!(wb.sheets.iter().all(|s| s.pivots.is_empty()), "not modelled: GridCraft can't refresh them");
++    assert!(wb.sheets.iter().all(|s| s.pivots.is_empty()), "not modelled: Sheetvisor can't refresh them");
+     assert!(rep.warnings.iter().any(|w| w.contains("OnModel") && w.contains("Data Model")), "{:?}", rep.warnings);
+     assert!(rep.warnings.iter().any(|w| w.contains("OnConnection") && w.contains("a data connection")), "{:?}", rep.warnings);
+     assert!(rep.warnings.iter().any(|w| w.contains("Data Model is kept")), "{:?}", rep.warnings);
+diff --git a/crates/xlsx/src/write.rs b/crates/xlsx/src/write.rs
+index 8845f1b8ff38a9381db2b2d5021d1b8ff167d3d3..96cd4e703f5e9843a2573e70e0076fba3793f779 100644
+--- a/crates/xlsx/src/write.rs
++++ b/crates/xlsx/src/write.rs
+@@ -248,7 +248,7 @@ fn append_file_sharing(w: &mut String, wb: &Workbook) {
+     // Office needs a userName beside a legacy reservationPassword, so a nameless one gets a placeholder
+     // rather than losing the password.
+     let legacy = matches!(r.password, Some(gridcraft_model::PasswordHash::Legacy(_)));
+-    let name = if r.user_name.is_empty() && legacy { "GridCraft" } else { r.user_name.as_str() };
++    let name = if r.user_name.is_empty() && legacy { "Sheetvisor" } else { r.user_name.as_str() };
+     if !name.is_empty() {
+         let _ = write!(w, " userName=\"{}\"", esc_attr(name));
+     }
+@@ -439,7 +439,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
+     core.push_str("</cp:coreProperties>");
+     out.part("docProps/core.xml", Some("application/vnd.openxmlformats-package.core-properties+xml"), core.into_bytes());
+     let mut app = String::from(XML_DECL);
+-    app.push_str("<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><Application>GridCraft</Application>");
++    app.push_str("<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><Application>Sheetvisor</Application>");
+     if !company.is_empty() {
+         let _ = write!(app, "<Company>{}</Company>", esc(&company));
+     }
+diff --git a/crates/xlsx/src/xls.rs b/crates/xlsx/src/xls.rs
+index dbb27534cfbca6d1a2de126c96b85880fe50b62c..4c3c162a73a0df5d897fafb42e759e136ccc9b73 100644
+--- a/crates/xlsx/src/xls.rs
++++ b/crates/xlsx/src/xls.rs
+@@ -27,7 +27,7 @@ pub(crate) fn invalid(msg: impl Into<String>) -> IoError {
+ 
+ /// The message for an encrypted workbook (a FilePass record).
+ const ENCRYPTED: &str =
+-    "this .xls workbook is password-protected (encrypted). GridCraft can't open encrypted .xls files; remove the password in Excel and try again.";
++    "this .xls workbook is password-protected (encrypted). Sheetvisor can't open encrypted .xls files; remove the password in Excel and try again.";
+ 
+ /// Whether the bytes are a compound file holding an Excel workbook stream (BIFF8 `Workbook`
+ /// or BIFF5 `Book`).
+@@ -128,7 +128,7 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
+         wb.sheets.push(Arc::new(sheet));
+     }
+     if unparsed {
+-        report.warn("Some formulas use syntax GridCraft can't parse yet; their saved results were kept as values.");
++        report.warn("Some formulas use syntax Sheetvisor can't parse yet; their saved results were kept as values.");
+     }
+     wb.calc = calc_of(&book.calc);
+     wb.calc.precision_as_displayed = book.precision_as_displayed;

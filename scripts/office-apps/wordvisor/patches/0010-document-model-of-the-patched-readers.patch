@@ -1,0 +1,356 @@
+The document model carries what the patched docx reader and writer keep.
+
+- `as_read` (the type of craft-wordmodel, used as it is) on drawings, tables, rows, cells and page setup, `fit_text` on runs, the soft edge
+  of a picture, the headers a watermark is in. See patches-craft-libs.
+- A watermark is drawn and exported on the pages whose header has it. Set by the command, it is for all pages.
+- Tests: how a page is told about saves, encodings of text files.
+
+---
+diff --git a/Cargo.lock b/Cargo.lock
+index 6a57b6060b9fc9e4f4a58bf0ca442a94bb1edc02..75f885e3dc73377b811c2fc5c199d0db2797cc19 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8475,6 +8475,7 @@ version = "0.21.0"
+ dependencies = [
+  "base64 0.23.1",
+  "craft-codepage",
++ "craft-wordmodel",
+  "craft-zip",
+  "log",
+  "proptest",
+diff --git a/crates/doc/Cargo.toml b/crates/doc/Cargo.toml
+index 11aeb4df7a9a6b38b1edb91b6c4c3752096c68dd..df882a2152a5ddadad523a8442de4f89174cb4d2 100644
+--- a/crates/doc/Cargo.toml
++++ b/crates/doc/Cargo.toml
+@@ -17,6 +17,7 @@ test-support = ["craft-zip/test-support"]
+ 
+ [dependencies]
+ craft-codepage = { workspace = true }
++craft-wordmodel = { workspace = true }
+ wordcraft-geom = { workspace = true }
+ craft-zip = { workspace = true }
+ base64 = { workspace = true }
+diff --git a/crates/doc/src/lib.rs b/crates/doc/src/lib.rs
+index ee89da0269e6dd3ab9bdecb5cb7fa0af4fc66ab0..dbccda89968a43def83647e946bfe5e51394f3d8 100644
+--- a/crates/doc/src/lib.rs
++++ b/crates/doc/src/lib.rs
+@@ -10,6 +10,7 @@
+ //! compare in document order.
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+ 
++pub use craft_wordmodel::as_read;
+ pub mod bidi;
+ mod byte_store;
+ pub mod cfb_guard;
+diff --git a/crates/doc/src/para/float.rs b/crates/doc/src/para/float.rs
+index 7a26e5ffb9b9420eaaffae67358e1b79a6bab346..35c7378f857aca4e4af009c77c4428809ebba649 100644
+--- a/crates/doc/src/para/float.rs
++++ b/crates/doc/src/para/float.rs
+@@ -243,6 +243,9 @@ pub struct Float {
+     /// the turned object overhang it (see [`Float::line_pad`]). Cleared by [`Float::set_spin`].
+     #[serde(skip_serializing_if = "is_false")]
+     pub bare_turn: bool,
++    /// Parts of the object's drawing as the file had them.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ /// Longest alternative text kept (characters): hostile files and commands are capped.
+diff --git a/crates/doc/src/picfx.rs b/crates/doc/src/picfx.rs
+index 21d5bcf5b3b85eddcf0e73c33569a885b13bae90..08a977f87fb031e1d58b13eebf407c821c6aa7ff 100644
+--- a/crates/doc/src/picfx.rs
++++ b/crates/doc/src/picfx.rs
+@@ -40,17 +40,25 @@ pub struct PicFx {
+     pub contrast: i32,
+     /// 0 (opaque) ..= 100 000 (invisible).
+     pub transparency: i32,
++    /// Radius of a DrawingML soft edge in EMUs, as craft-wordmodel's: kept for saving, not drawn.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub soft_edge_emu: Option<u32>,
+ }
+ 
+ impl PicFx {
+     /// Corrections clamped to their ranges.
+     pub fn new(bright: i32, contrast: i32, transparency: i32) -> PicFx {
+-        PicFx { bright: bright.clamp(-FX_MAX, FX_MAX), contrast: contrast.clamp(-FX_MAX, FX_MAX), transparency: transparency.clamp(0, FX_MAX) }
++        PicFx {
++            bright: bright.clamp(-FX_MAX, FX_MAX),
++            contrast: contrast.clamp(-FX_MAX, FX_MAX),
++            transparency: transparency.clamp(0, FX_MAX),
++            soft_edge_emu: None,
++        }
+     }
+ 
+     /// The same corrections, each clamped to its range (for values that came from anywhere).
+     pub fn clamped(self) -> PicFx {
+-        PicFx::new(self.bright, self.contrast, self.transparency)
++        PicFx { soft_edge_emu: self.soft_edge_emu, ..PicFx::new(self.bright, self.contrast, self.transparency) }
+     }
+ 
+     /// No correction at all.
+@@ -174,7 +182,7 @@ mod tests {
+     #[test]
+     fn hostile_values_clamp() {
+         for v in [i32::MIN, -100_001, 0, 100_001, i32::MAX] {
+-            let fx = PicFx { bright: v, contrast: v, transparency: v };
++            let fx = PicFx { bright: v, contrast: v, transparency: v, soft_edge_emu: None };
+             let _ = fx.table();
+             assert!((0.0..=1.0).contains(&fx.opacity()));
+             let mut px = [1u8, 2, 3, 4];
+diff --git a/crates/doc/src/props.rs b/crates/doc/src/props.rs
+index 6ab00e960b1f8b9ad905631f685452e7d3a41a5c..1422aa132a21b6441d99eec7ac91575a19cf97a6 100644
+--- a/crates/doc/src/props.rs
++++ b/crates/doc/src/props.rs
+@@ -23,6 +23,7 @@ mod para_props;
+ mod table_props;
+ 
+ pub use char_props::{
++    FitText,
+     CharProps, CombineBrackets, DEFAULT_FONT_SIZE, EastAsianLayout, EmphasisMark, Highlight, Ligatures, NumChange, PropChange, ThemeFont, Underline,
+     VertAlign,
+ };
+diff --git a/crates/doc/src/props/char_props.rs b/crates/doc/src/props/char_props.rs
+index 77a77ddec137666b393af1ecfe2694b44c133130..2b8a453e48f87ee4f53d475636a8f6369c451f75 100644
+--- a/crates/doc/src/props/char_props.rs
++++ b/crates/doc/src/props/char_props.rs
+@@ -226,6 +226,8 @@ impl Highlight {
+ /// The text size, in points, of a run whose size no style or default sets.
+ pub const DEFAULT_FONT_SIZE: f32 = 11.0;
+ 
++pub use craft_wordmodel::props::FitText;
++
+ /// Character formatting (direct or in a style). `None` = inherit.
+ #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+ #[serde(default, rename_all = "camelCase")]
+@@ -363,6 +365,9 @@ pub struct CharProps {
+     /// Tracked formatting change (`w:rPrChange`): the formatting before it.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub fmt_change: Option<Box<PropChange<CharProps>>>,
++    /// Text fitted into a width (`w:fitText`), kept for saving.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub fit_text: Option<FitText>,
+ }
+ 
+ /// East Asian typography settings of a run (ISO/IEC 29500-1 §17.3.2.10, `w:eastAsianLayout`):
+@@ -572,7 +577,7 @@ impl CharProps {
+         // A theme slot stays while its named font does; a same font stays when its slot differs.
+         let keep = self.font_ea_theme;
+         let ea = self.font_ea.clone();
+-        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
++        drop_same_fields!(self, base; fit_text, cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+         if self.font_ea.is_none() && keep != base.font_ea_theme {
+             self.font_ea = ea;
+         }
+@@ -614,7 +619,7 @@ impl CharProps {
+         if patch.font_ea.is_some() && patch.font_ea_theme.is_none() {
+             self.font_ea_theme = None;
+         }
+-        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
++        overlay_fields!(self, patch; fit_text, cs, font_cs, font_ea, font_ea_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+     }
+ 
+     fn overlay_document_marks(&mut self, patch: &CharProps) {
+diff --git a/crates/doc/src/props/table_props.rs b/crates/doc/src/props/table_props.rs
+index 75eccd10ce21afb4c4cc9ad86355bfbe5a74ccda..5c7d3dc06714315c4912f011ff4f238ddf5cdee4 100644
+--- a/crates/doc/src/props/table_props.rs
++++ b/crates/doc/src/props/table_props.rs
+@@ -164,6 +164,9 @@ pub struct TableProps {
+     pub space_before: Option<f32>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub space_after: Option<f32>,
++    /// What the file says of the table beyond this: cell spacing, and the sides a row exception leaves out.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ /// Where a floating table sits; the text after it wraps around it.
+@@ -248,6 +251,9 @@ pub struct RowProps {
+     /// Tracked formatting change (`w:trPrChange`).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub fmt_change: Option<Box<PropChange<RowProps>>>,
++    /// What the file says of the row beyond this: cell spacing, alignment.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ fn is_zero(v: &u32) -> bool {
+@@ -307,6 +313,9 @@ pub struct CellProps {
+     /// none).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub picture: Option<Box<CellPicture>>,
++    /// What the file says of the cell beyond this: diagonal lines, text fitted to the width.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ /// A tracked vertical merge or split of a table cell (ECMA-376 §17.13.5.3, `w:cellMerge`): the
+diff --git a/crates/doc/src/section.rs b/crates/doc/src/section.rs
+index ddd2f25f260b3e2f1c4eeba3b25474fc4488acfb..00db9a796351283f612943179b1fc358f998c5ca 100644
+--- a/crates/doc/src/section.rs
++++ b/crates/doc/src/section.rs
+@@ -845,12 +845,16 @@ pub struct SectionProps {
+     /// the end of the document, `Some(false)` never.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub balance_columns: Option<bool>,
++    /// What the file says of the page borders beyond [`SectionProps::page_borders`]: measured from the page's edge, shadows.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ impl Default for SectionProps {
+     /// Word's default: US Letter, 1" margins, 0.5" header/footer distance.
+     fn default() -> Self {
+         SectionProps {
++            as_read: crate::as_read::AsRead::default(),
+             start: SectionStart::NextPage,
+             page_w: 612.0,
+             page_h: 792.0,
+diff --git a/crates/doc/src/settings.rs b/crates/doc/src/settings.rs
+index 46333ec9765fa03c01f1738a6b70c712555df920..70d0f360b371ecccf491a0e202b7fd50f3dce822 100644
+--- a/crates/doc/src/settings.rs
++++ b/crates/doc/src/settings.rs
+@@ -268,6 +268,10 @@ pub struct Watermark {
+     /// ([`Watermark::frame`]).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub size: Option<[f32; 2]>,
++    /// The headers the file has it in ([`crate::Document::parts`] ids), when it isn't meant for all of them: a first page
++    /// may go without. Empty: every header, as a watermark made here.
++    #[serde(skip_serializing_if = "Vec::is_empty")]
++    pub only_in: Vec<u32>,
+ }
+ 
+ impl Default for Watermark {
+@@ -279,11 +283,17 @@ impl Default for Watermark {
+             diagonal: true,
+             semitransparent: true,
+             size: None,
++            only_in: Vec::new(),
+         }
+     }
+ }
+ 
+ impl Watermark {
++    /// Whether the pages with the header `header` show it.
++    pub fn is_in(&self, header: Option<u32>) -> bool {
++        self.only_in.is_empty() || header.is_some_and(|id| self.only_in.contains(&id))
++    }
++
+     /// The box the text fills on a page `page_w` × `page_h` (points): its own size, else half the
+     /// page diagonal across (half the page width when not diagonal), as high as the text's length
+     /// makes it. Centred on the margins and, when diagonal, turned 45° counterclockwise (Word's
+diff --git a/crates/docx/tests/it/fixtures.rs b/crates/docx/tests/it/fixtures.rs
+index 16eae289a1ab23c849edf1975e78b842eb8d7fde..abb15b3bb31d0aa272b62bafd3dac62a829d8c29 100644
+--- a/crates/docx/tests/it/fixtures.rs
++++ b/crates/docx/tests/it/fixtures.rs
+@@ -2681,7 +2681,7 @@ fn theme_styled_connectors_and_callout_boxes_keep_their_paint() {
+     assert_eq!(shape(1), (ShapeKind::TextBox, Some(theme[1]), Some(Rgb(0, 0, 0)), 0.5, false, true));
+     assert_eq!(shape(2), (ShapeKind::Rectangle, Some(theme[4]), Some(theme[4]), 1.0, false, false));
+     assert_eq!(shape(3), (ShapeKind::ElbowConnector, None, Some(theme[5]), 0.5, false, false));
+-    assert_eq!(shape(4).0, ShapeKind::RoundedRectangle);
++    assert_eq!(shape(4).0, ShapeKind::Freeform, "the preset's own outline");
+     // The themed outline and the arrowhead survive saving.
+     let again = wordcraft_docx::read(&wordcraft_docx::write(&d).unwrap()).unwrap();
+     assert!(matches!(&paras(&again)[0].objects[0], InlineObject::Shape { stroke, extra, .. } if *stroke == Some(theme[7]) && extra.arrow_end));
+@@ -2719,7 +2719,7 @@ fn rounded_rectangle_corners_are_read_and_saved() {
+     };
+     let rounded = ShapeKind::RoundedRectangle;
+     let expected =
+-        vec![(rounded, Some(3565)), (rounded, None), (rounded, Some(50_000)), (rounded, Some(0)), (rounded, None), (rounded, None), (rounded, None)];
++        vec![(rounded, Some(3565)), (rounded, None), (rounded, Some(50_000)), (rounded, Some(0)), (rounded, None), (rounded, None), (ShapeKind::Freeform, None)];
+     let d = read_body(&format!("<w:p>{body}</w:p>"));
+     assert_eq!(corners(&d), expected);
+     let bytes = wordcraft_docx::write(&d).unwrap();
+diff --git a/crates/docx/tests/it/roundtrip.rs b/crates/docx/tests/it/roundtrip.rs
+index aaa4656c9d1cb32cdb06961ffcebcc7e6efd555c..594d348accea89c916982119b45a74f4e85755f2 100644
+--- a/crates/docx/tests/it/roundtrip.rs
++++ b/crates/docx/tests/it/roundtrip.rs
+@@ -31,6 +31,8 @@ fn unstacked(mut doc: Document) -> Document {
+             for o in &mut p.objects {
+                 if let Some(f) = o.float_mut() {
+                     f.z = 0;
++                    // What the file said of it is no part of the shape.
++                    f.as_read = Default::default();
+                 }
+             }
+         }
+@@ -74,6 +76,7 @@ fn tiny_png() -> Vec<u8> {
+ #[test]
+ fn every_char_prop_round_trips() {
+     let all = CharProps {
++        fit_text: Some(wordcraft_doc::props::FitText { width: 1200, id: Some(-7) }),
+         style: Some("Strong".into()),
+         font: Some("Georgia".into()),
+         // The symbol's own font: the run is written as `w:sym` characters (#2036).
+@@ -1740,6 +1743,7 @@ fn watermark_roundtrips() {
+             diagonal: false,
+             semitransparent: false,
+             size: None,
++            only_in: Vec::new(),
+         },
+         // A box of its own (not Word's default for the page) is kept.
+         Watermark { text: "COPY".into(), size: Some([300.0, 80.0]), ..Default::default() },
+diff --git a/crates/engine/src/cmd/design.rs b/crates/engine/src/cmd/design.rs
+index d3393501c1ada27ed275257e982a8659e5f2ba70..365e10ce64e8aad423e67225ab3ec916dfd29b3e 100644
+--- a/crates/engine/src/cmd/design.rs
++++ b/crates/engine/src/cmd/design.rs
+@@ -276,7 +276,8 @@ fn watermark(s: &mut Session, v: &Value) -> CmdResult {
+     if let Some(c) = p::str(v, "color").and_then(Rgb::parse) {
+         wm.color = c;
+     }
+-    s.doc.settings.watermark = Some(Watermark { ..wm });
++    // Set here, it is for every page, also those whose header had none in the file.
++    s.doc.settings.watermark = Some(Watermark { only_in: Vec::new(), ..wm });
+     sel_result(s)
+ }
+ 
+diff --git a/crates/formats/src/tests.rs b/crates/formats/src/tests.rs
+index be4d46da5830352c9409c4aeb524844983605265..ba781fc175360de85587e9fba40fb9d592fb10f5 100644
+--- a/crates/formats/src/tests.rs
++++ b/crates/formats/src/tests.rs
+@@ -491,7 +491,7 @@ fn a_header_band_as_tall_as_the_page_leaves_the_text_room() {
+ fn latex_round_trip() {
+     check_round_trip("tex", true);
+     let tex = String::from_utf8(export("tex", &sample()).unwrap().unwrap()).unwrap();
+-    assert!(tex.starts_with("% Written by WordCraft") && tex.contains("\\documentclass{article}"), "{tex}");
++    assert!(tex.contains("\\documentclass{article}"), "{tex}");
+     assert!(tex.contains("\\section*{Main Heading}") && tex.contains("\\subsection*{Second Level}"), "{tex}");
+     assert!(tex.contains("\\textbf{bold}") && tex.contains("\\textit{italic}"), "{tex}");
+     assert!(tex.contains("\\href{https://example.com/x}{a link}"), "{tex}");
+diff --git a/crates/pdf/src/exporter.rs b/crates/pdf/src/exporter.rs
+index 21179bdc5a094e600e22ccbd610abfc72b002d47..a7c48dc051eb7edc34ec7672cb2ae7c1982158c8 100644
+--- a/crates/pdf/src/exporter.rs
++++ b/crates/pdf/src/exporter.rs
+@@ -325,6 +325,7 @@ impl Exporter<'_> {
+         }
+         if let Some(wm) = self.doc.settings.watermark.clone()
+             && !wm.text.trim().is_empty()
++            && wm.is_in(page.header_story)
+         {
+             let area = page.body;
+             self.tagged(s, Role::Artifact(ArtifactType::Watermark), None, |me, s| me.watermark(s, &wm, w, h, area));
+diff --git a/crates/pdf/src/tests.rs b/crates/pdf/src/tests.rs
+index 54b6d9892fb9a63dd310fe049d7fc673dddd8701..74c2ff9d80691d7e84baf2c9b0e2be6c2ed9fbd6 100644
+--- a/crates/pdf/src/tests.rs
++++ b/crates/pdf/src/tests.rs
+@@ -2917,7 +2917,7 @@ fn picture_fx_is_baked_into_the_embedded_image() {
+     assert!(pdf_fill_opacities(&faded).iter().any(|a| (a - 0.4).abs() < 0.01), "{:?}", pdf_fill_opacities(&faded));
+     assert!(!pdf_fill_opacities(&export_with(&jpeg, "jpeg", &[PicFx::default()])).iter().any(|a| *a < 0.99));
+     // Hostile corrections export.
+-    assert_eq!(pdf_images(&export_with(&jpeg, "jpeg", &[PicFx { bright: i32::MAX, contrast: i32::MIN, transparency: -7 }])).len(), 1);
++    assert_eq!(pdf_images(&export_with(&jpeg, "jpeg", &[PicFx { bright: i32::MAX, contrast: i32::MIN, transparency: -7, soft_edge_emu: None }])).len(), 1);
+ }
+ 
+ /// A hostile header (a few bytes claiming 20 000 × 20 000 RGBA, 1.6 GB decoded) is refused by
+diff --git a/crates/render/src/lib.rs b/crates/render/src/lib.rs
+index 88004eb098bcfd060cac08ad834170d07a148fd6..2fd2f2791937d45479fd56790938fee64c49dfa8 100644
+--- a/crates/render/src/lib.rs
++++ b/crates/render/src/lib.rs
+@@ -382,7 +382,7 @@ fn raster_page(doc: &Document, page: &Page, size: (u16, u16), view: Affine, opts
+         draw_page_picture(&mut ctx, doc, page, view);
+     }
+     let visible = view.inverse().transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, w16 as f64, h16 as f64)).inflate(40.0, 40.0);
+-    if let Some(wm) = &doc.settings.watermark {
++    if let Some(wm) = doc.settings.watermark.as_ref().filter(|wm| wm.is_in(page.header_story)) {
+         draw_watermark(&mut ctx, view, page, wm, opts);
+     }
+     // A dimmed layer is drawn whole, then faded once, so its overlaps don't darken.

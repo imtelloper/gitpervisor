@@ -1,0 +1,1088 @@
+Host mode: the page keeps the files and tells documents apart by name within a window (`ui-egui/src/host_page.rs`).
+
+- One document per window (`Session::one_document`): New, a template, Open, a dropped file, Envelopes, Labels and Finish & Merge take the
+  document's place and ask about unsaved changes first. Choosing Save there for a document without a file only saves it: the page asks where
+  it goes and answers nothing when it was written, so the command has to be chosen again.
+- `saveAs: false` goes out only for the document the page holds under exactly that name: one it sent, or one saved before. A new document's
+  first save, Save As, a .doc (saved as .docx) and an opened .html or .tex (whose hand-written source a save would replace) say `saveAs: true`,
+  and a name the page holds for another document gets a number.
+- Copies (PDF, page images, File > Export) go out with `export: true` and leave the document's file and unsaved state alone.
+- File > Open, Ctrl+O and the start screen send `gpv:pick`. Print makes a PDF: the page's CSP has no frame to print one from.
+- `gpv:unsaved` `{ name }` from the page takes a save back that never reached a file: unsaved again, with the file it had before.
+- Save in the document's own format counts as saved for .txt, .md, .html and .tex too, as on the desktop, and a Markdown file keeps its text.
+- A .txt file keeps its line ends, byte order mark and missing final line end.
+- There is no recent list, AutoSave or renaming of the open file: the page tells no paths.
+
+---
+diff --git a/apps/wordcraft-web/src/host.rs b/apps/wordcraft-web/src/host.rs
+index f783063be..ac4564ee0 100644
+--- a/apps/wordcraft-web/src/host.rs
++++ b/apps/wordcraft-web/src/host.rs
+@@ -26,21 +26,33 @@
+ //! - `wordcraft:dirty` whenever unsaved changes appear or go away, `wordcraft:failed` when the
+ //!   app couldn't start.
+ //!
++//! In the page's own document WordCraft says more (`bytes` is a `Uint8Array`):
++//!
++//! - `wordcraft:save` also carries `export`: `true` for a copy (PDF, a page image, File › Export), which never becomes
++//!   the document's file. `saveAs: false` with `export: false` is a save over the file the page holds of this very
++//!   document (`wordcraft_ui_egui::host_page`).
++//! - `gpv:pick`: File › Open, Ctrl+O. The page shows its own dialog and sends the file. The browser's picker is not
++//!   used for documents: it tells no path, so a file of the same name elsewhere would be saved over.
++//! - `gpv:unsaved` `{name}`, from the page: that save never reached a file (its dialog was cancelled, or writing failed).
++//!
+ //! In both host modes the host sends the document to edit, so no sample opens, saves are handed
+ //! to the host rather than downloaded, the host guards leaving the page, and `?author=` names the
+ //! user for comments and tracked changes.
+ 
+ use std::cell::RefCell;
+-use std::collections::HashMap;
++use std::collections::{HashMap, VecDeque};
+ use std::path::{Path, PathBuf};
+ use std::rc::Rc;
+ use std::sync::Arc;
+ use std::sync::Mutex;
+ 
+-use craft::host::{FileError, Files, PendingPick, PickId, PickRequest, Picked, WriteIntent};
++use craft::host::{FileError, Files, PendingPick, PickId, PickKind, PickRequest, Picked, WriteIntent};
+ use craft::platform::browser_files::BrowserFiles;
+-use craft::platform::open::{DroppedFile, IntakeSender};
++use craft::web_host::Mode;
+ use craft::web_host::web::{FileData, Host, Message};
++use wasm_bindgen::closure::Closure;
++use wasm_bindgen::{JsCast as _, JsValue};
++use wordcraft_ui_egui::host_page::HostPage;
+ use wordcraft_ui_egui::{Services, WordApp};
+ 
+ /// The app id in the host messages (`wordcraft:ready`).
+@@ -49,6 +61,12 @@ const APP: &str = "wordcraft";
+ /// The name a document gets when the host sent none (the crate says `document` for a blank name).
+ const DEFAULT_NAME: &str = "Document.docx";
+ 
++/// The message that asks the page for its Open dialog.
++const PICK: &str = "gpv:pick";
++
++/// The page's message that a save never reached a file.
++const UNSAVED: &str = "gpv:unsaved";
++
+ /// The largest document taken from the host page, refused before it is copied.
+ const MAX_OPEN_BYTES: u64 = 512 << 20;
+ 
+@@ -64,6 +82,12 @@ thread_local! {
+ #[derive(Clone)]
+ pub struct Bridge {
+     host: Rc<Host>,
++    /// The canvas the page's messages travel on.
++    canvas: web_sys::HtmlCanvasElement,
++    /// Documents the page sent, not yet opened.
++    sent: Rc<RefCell<VecDeque<(String, Vec<u8>)>>>,
++    /// The names of saves the page couldn't store, not yet taken back.
++    unsaved: Rc<RefCell<VecDeque<String>>>,
+ }
+ 
+ impl Bridge {
+@@ -71,14 +95,23 @@ impl Bridge {
+     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
+     /// with downloads), or a parent on another origin.
+     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
+-        Some(Self { host: Rc::new(Host::connect(APP, canvas)?) })
++        Some(Self { host: Rc::new(Host::connect(APP, canvas)?), canvas: canvas.clone(), sent: Default::default(), unsaved: Default::default() })
+     }
+ 
+-    /// Report unsaved changes to the host page, hear the files it sends, and let [`HostedFiles`]
+-    /// hand it the saves.
+-    pub fn connect(&self, services: &mut Services, intake: IntakeSender) {
+-        self.listen(intake);
++    /// Report unsaved changes to the host page, hear the files it sends (`ctx` wakes to open them), and let
++    /// [`HostedFiles`] hand it the saves.
++    pub fn connect(&self, services: &mut Services, ctx: egui::Context) {
++        self.listen(ctx.clone());
++        self.listen_unsaved(ctx);
+         BRIDGE.with(|b| *b.borrow_mut() = Some(self.clone()));
++        let canvas = self.canvas.clone();
++        services.host_page = Some(HostPage::new(move || {
++            if let Err(e) = send(&canvas, PICK, &JsValue::NULL) {
++                log::error!("couldn't ask the page for its Open dialog: {e}");
++            }
++        }));
++        // The page can't show the browser's print dialog for a PDF; File › Print saves one instead.
++        services.print = None;
+         // The crate does not repeat a state it already reported.
+         let host = self.host.clone();
+         services.on_dirty = Some(Box::new(move |dirty: bool| host.post_dirty(dirty)));
+@@ -101,37 +134,85 @@ impl Bridge {
+         let _ = self.host.post_failed(error, None);
+     }
+ 
+-    fn post_save(&self, path: &str, bytes: &[u8], save_as: bool) -> Result<(), String> {
++    fn post_save(&self, path: &str, bytes: &[u8], save_as: bool, export: bool) -> Result<(), String> {
+         let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+-        self.host.post_save(&name, bytes, None, save_as)
++        if self.host.mode() == Mode::Parent {
++            return self.host.post_save(&name, bytes, None, save_as);
++        }
++        let detail = js_sys::Object::new();
++        // A copy of the bytes in the page's own memory: it stores them after this call.
++        for (key, value) in [
++            ("name", JsValue::from_str(&name)),
++            ("bytes", js_sys::Uint8Array::from(bytes).into()),
++            ("saveAs", save_as.into()),
++            ("export", export.into()),
++        ] {
++            js_sys::Reflect::set(&detail, &JsValue::from_str(key), &value).map_err(|e| format!("{e:?}"))?;
++        }
++        send(&self.canvas, &format!("{APP}:save"), &detail)
+     }
+ 
+-    /// Hear `wordcraft:open` and queue the file like a dropped one.
+-    fn listen(&self, intake: IntakeSender) {
++    /// Hear `wordcraft:open` and keep the file for the next frame.
++    fn listen(&self, ctx: egui::Context) {
++        let sent = self.sent.clone();
+         self.host.listen(move |message| {
+-            if let Message::Open { name, data } = message {
+-                deliver_open(&intake, name.as_deref().unwrap_or("document"), &data);
++            if let Message::Open { name, data } = message
++                && let Some(file) = opened(name.as_deref().unwrap_or(DEFAULT_NAME), &data)
++            {
++                sent.borrow_mut().push_back(file);
++                ctx.request_repaint();
+             }
+         });
+     }
++
++    /// Hear `gpv:unsaved` and keep the name for the next frame.
++    fn listen_unsaved(&self, ctx: egui::Context) {
++        let unsaved = self.unsaved.clone();
++        let heard = Closure::<dyn FnMut(web_sys::CustomEvent)>::new(move |event: web_sys::CustomEvent| {
++            if let Some(name) = js_sys::Reflect::get(&event.detail(), &JsValue::from_str("name")).ok().and_then(|n| n.as_string()) {
++                unsaved.borrow_mut().push_back(name);
++                ctx.request_repaint();
++            }
++        });
++        if let Err(e) = self.canvas.add_event_listener_with_callback(UNSAVED, heard.as_ref().unchecked_ref()) {
++            log::error!("saves the page can't store won't be noticed: {e:?}");
++        }
++        // Heard until the page closes.
++        heard.forget();
++    }
++
++    /// The next save the page couldn't store.
++    pub fn take_unsaved(&self) -> Option<String> {
++        self.unsaved.borrow_mut().pop_front()
++    }
++
++    /// The next document the page sent.
++    pub fn take_sent(&self) -> Option<(String, Vec<u8>)> {
++        self.sent.borrow_mut().pop_front()
++    }
+ }
+ 
+-/// The file an open message carries, queued for the next frame like a dropped file. A host's file
+-/// is untrusted input: an oversized one is refused before it is copied into the app's memory (the
+-/// data's own length, not the host's claim). The crate has cleaned the name (and cut it to 255
+-/// characters); a missing one comes as `None` and becomes `Document.docx`.
+-fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
+-    let name = if name == "document" { DEFAULT_NAME } else { name }.to_string();
++/// Dispatch a message to the page on `canvas`.
++fn send(canvas: &web_sys::HtmlCanvasElement, kind: &str, detail: &JsValue) -> Result<(), String> {
++    let init = web_sys::CustomEventInit::new();
++    init.set_detail(detail);
++    let event = web_sys::CustomEvent::new_with_event_init_dict(kind, &init).map_err(|e| format!("{e:?}"))?;
++    canvas.dispatch_event(&event).map(|_| ()).map_err(|e| format!("{e:?}"))
++}
++
++/// The file an open message carries. A host's file is untrusted input: an oversized one is refused before it is
++/// copied into the app's memory (the data's own length, not the host's claim). The crate has cleaned the name (and cut
++/// it to 255 characters).
++fn opened(name: &str, data: &FileData) -> Option<(String, Vec<u8>)> {
+     let FileData::Bytes(array) = data else {
+-        log::warn!("host file {name} came as a File; WordCraft reads bytes only; not opened");
+-        return;
++        log::warn!("host file {name} came as a File; only bytes are read; not opened");
++        return None;
+     };
+     if data.size() > MAX_OPEN_BYTES as f64 {
+         log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
+-        return;
++        return None;
+     }
+-    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())), handle: None };
+-    intake.dropped(vec![file]);
++    Some((name.to_string(), array.to_vec()))
+ }
+ 
+ /// The files of a hosted page: reads go to the browser's files, but a save goes to the host page,
+@@ -147,10 +228,26 @@ impl HostedFiles {
+     pub fn new(inner: Arc<BrowserFiles>) -> Self {
+         Self { inner, answers: Mutex::new(HashMap::new()) }
+     }
++
++    /// A ticket that is answered already.
++    fn answer(&self, answer: Picked) -> PickId {
++        // The inner files own the id space: a Folder pick is answered `Unavailable` at once, so it
++        // opens no picker and only yields an id, which is released and reused for this answer.
++        let id = self.inner.pick(PickRequest::folder("hosted-save"));
++        self.inner.forget(id);
++        self.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(id.0, answer);
++        id
++    }
+ }
+ 
+ impl Files for HostedFiles {
++    /// Pictures, fonts and lists come from the browser's picker. A Save asks nothing here: the page asks where the file
++    /// goes once it has the bytes, so the request is answered with its own name at once.
+     fn pick(&self, request: PickRequest) -> PickId {
++        if request.kind == PickKind::Save {
++            let name = request.file_name.unwrap_or_else(|| DEFAULT_NAME.to_string());
++            return self.answer(Picked::Downloaded(name));
++        }
+         self.inner.pick(request)
+     }
+ 
+@@ -185,8 +282,9 @@ impl Files for HostedFiles {
+ 
+     fn save(&self, request: PickRequest, bytes: Vec<u8>) -> PickId {
+         let name = request.file_name.clone().unwrap_or_else(|| DEFAULT_NAME.to_string());
++        let export = request.purpose == "export";
+         let sent = BRIDGE.with(|b| match b.borrow().as_ref() {
+-            Some(bridge) => bridge.post_save(&name, &bytes, request.save_as),
++            Some(bridge) => bridge.post_save(&name, &bytes, request.save_as, export),
+             None => Err("no host page".to_string()),
+         });
+         let answer = match sent {
+@@ -197,12 +295,7 @@ impl Files for HostedFiles {
+             Ok(()) => Picked::Downloaded(name),
+             Err(error) => Picked::Failed(error),
+         };
+-        // The inner files own the id space: a Folder pick is answered `Unavailable` at once, so it
+-        // opens no picker and only yields an id, which is released and reused for this answer.
+-        let id = self.inner.pick(PickRequest::folder("hosted-save"));
+-        self.inner.forget(id);
+-        self.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(id.0, answer);
+-        id
++        self.answer(answer)
+     }
+ 
+     /// The host page opens documents, so no picker is offered.
+diff --git a/crates/engine/src/cmd/md_source.rs b/crates/engine/src/cmd/md_source.rs
+index b302e0a96..2b7bcbb6d 100644
+--- a/crates/engine/src/cmd/md_source.rs
++++ b/crates/engine/src/cmd/md_source.rs
+@@ -111,7 +111,7 @@ fn exact_text(s: &Session) -> Option<String> {
+ /// What Save writes to the Markdown file `path`, in place of the document written out again: the
+ /// file's own text, while it stands for the document. Not for a Print Markup copy, which adds
+ /// the comments.
+-pub(crate) fn text_to_save(s: &Session, path: &std::path::Path, markup: bool) -> Option<String> {
++pub fn text_to_save(s: &Session, path: &std::path::Path, markup: bool) -> Option<String> {
+     if markup || !is_markdown_file(path) {
+         return None;
+     }
+diff --git a/crates/engine/src/session.rs b/crates/engine/src/session.rs
+index 9158e2c59..04aaa3fa1 100644
+--- a/crates/engine/src/session.rs
++++ b/crates/engine/src/session.rs
+@@ -238,6 +238,15 @@ pub struct Session {
+     /// browser's locale on the web); headless sessions keep `en-US`. A region the user chose
+     /// ([`Prefs::region`]) wins: read it with [`Session::region`].
+     pub system_region: wordcraft_geom::Region,
++    /// Keep at most one document open: a document added beside the active one takes its place
++    /// ([`Session::add_document`]). A page that keeps the files tells documents apart by file name
++    /// within its window, so a second one there could be saved over the first. The front end asks
++    /// about unsaved changes before it runs a command that adds one.
++    pub one_document: bool,
++    /// The family new documents are set in instead of the bundled [`wordcraft_doc::styles::BODY_FONT`],
++    /// for a build that doesn't carry that font: one the person's computer has, so the document
++    /// looks the same in the next program.
++    pub blank_font: Option<String>,
+     /// Custom keyboard shortcuts (`tools.customizeKeyboard`) over the registry's keys; the front
+     /// end saves them too. Read with [`Session::keymap`].
+     keymap: craft_keymap::Overrides,
+diff --git a/crates/engine/src/session/documents.rs b/crates/engine/src/session/documents.rs
+index 0c45f6707..5d2b88759 100644
+--- a/crates/engine/src/session/documents.rs
++++ b/crates/engine/src/session/documents.rs
+@@ -285,6 +285,8 @@ impl Session {
+             read_aloud: _,
+             prefs: _,
+             system_region: _,
++            one_document: _,
++            blank_font: _,
+             keymap: _,
+             // Stamped with the document id and revision, so one cache serves every document.
+             findings: _,
+@@ -496,7 +498,7 @@ impl Session {
+     /// Open `doc` as another document and make it active; the one that was active stays open.
+     /// The new document starts as a replaced one does ([`Session::set_document`]): caret at the
+     /// start, no undo history, not dirty, no path, an untitled name (`Document2`), and the view
+-    /// the active document had. Returns its id.
++    /// the active document had. Returns its id. With [`Session::one_document`] the others close.
+     pub fn add_document(&mut self, doc: Document) -> u64 {
+         self.untitled_count = self.untitled_count.saturating_add(1);
+         self.add(doc, self.untitled_count)
+@@ -521,6 +523,11 @@ impl Session {
+         self.order.push(id);
+         self.swap_doc(&mut d);
+         self.others.push(d);
++        if self.one_document {
++            for parked in self.others.iter().map(|d| d.document_id).collect::<Vec<_>>() {
++                self.remove_parked(parked);
++            }
++        }
+         self.stop_reading_elsewhere();
+         id
+     }
+diff --git a/crates/engine/src/session/lifecycle.rs b/crates/engine/src/session/lifecycle.rs
+index 97e2ec62c..021f4307c 100644
+--- a/crates/engine/src/session/lifecycle.rs
++++ b/crates/engine/src/session/lifecycle.rs
+@@ -172,6 +172,8 @@ impl Session {
+             member: None,
+             prefs: Prefs::default(),
+             system_region: Default::default(),
++            one_document: false,
++            blank_font: None,
+             keymap: craft_keymap::Overrides::default(),
+             findings: None,
+             ribbon: crate::RibbonLayout::default(),
+diff --git a/crates/engine/src/session/snapshot.rs b/crates/engine/src/session/snapshot.rs
+index 41a3cc9f2..67a64051f 100644
+--- a/crates/engine/src/session/snapshot.rs
++++ b/crates/engine/src/session/snapshot.rs
+@@ -166,6 +166,8 @@ impl Session {
+             windows: _,
+             prefs: _,
+             system_region: _,
++            one_document: _,
++            blank_font: _,
+             keymap: _,
+             // Derived from `document_id` and `rev`: rebuilt on the next read, not an edit.
+             findings: _,
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 3c581fa77..7fdb5983e 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -57,7 +57,11 @@ impl WordApp {
+         // close, New or Open counts it as a change (#1348). A draft the document refuses is not
+         // part of it: saving and exporting go on without it (the refusal stays on the status
+         // line), and replacing the document asks Save / Don't Save / Cancel about it.
+-        let refused = if flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
++        let refused = if flushes_comment_drafts(id, &params) || self.replaces_document(id, &params) {
++            panes::flush_comment_drafts(self).err()
++        } else {
++            None
++        };
+         if id == "file.recover" && params.as_object().is_none_or(|p| p.is_empty()) {
+             self.ui.backstage = true;
+             self.ui.backstage_page = "recover".into();
+@@ -75,7 +79,10 @@ impl WordApp {
+         }
+         // The same unsaved work the control channel's refusal covers, so the prompt and the
+         // refusal can't drift apart (#3274).
+-        if (self.document_unsaved() || refused.is_some()) && discards_document(id, &params) && !self.closes_only_its_window(id, &params) {
++        if (self.document_unsaved() || refused.is_some())
++            && (discards_document(id, &params) || self.replaces_document(id, &params))
++            && !self.closes_only_its_window(id, &params)
++        {
+             // PLAN: assumed shell-w8's `begin_closing(scope, documents, then, params) -> Result<Value, String>` opens the prompt.
+             return self.begin_closing(CloseScope::Close, vec![self.session.document_id()], id.to_string(), params);
+         }
+@@ -159,6 +166,20 @@ impl WordApp {
+         panes::set_comment_draft(self, id, String::new());
+     }
+ 
++    /// Whether command `id` puts another document in this one's place: every command that makes or
++    /// opens one, in a window that holds a single document
++    /// ([`wordcraft_engine::Session::one_document`]). It asks about unsaved changes first.
++    pub(crate) fn replaces_document(&self, id: &str, params: &Value) -> bool {
++        self.session.one_document
++            && match id {
++                "file.new" | "file.newFromTemplate" | "mailings.finish" | "mailings.printDocuments" => true,
++                // Without a path Open only shows the picker.
++                "file.open" => has_value(params, "path"),
++                "mailings.envelopes" | "mailings.labels" => !no_settings(params),
++                _ => false,
++            }
++    }
++
+     /// File › Export's `copy` (#6131) writes a copy and never the document's own file. A host
+     /// page's Save writes the opened file under its own name and its flag can't say "copy", so a
+     /// copy named like the opened file would overwrite it with unsaved text; and `password`
+@@ -168,7 +189,14 @@ impl WordApp {
+         if !as_copy {
+             return Ok(false);
+         }
+-        let opened = self.session.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
++        // A hosting page asks where every copy goes (`export`), so a copy never lands on the opened file.
++        let opened = self
++            .session
++            .path
++            .as_ref()
++            .filter(|_| self.services.host_page.is_none())
++            .and_then(|p| p.file_name())
++            .map(|n| n.to_string_lossy().to_string());
+         // Compare file names only: a copy given as a path still lands on the opened file's name.
+         let copy_name = std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+         if opened.as_deref() == Some(copy_name.as_str()) {
+@@ -258,6 +286,11 @@ impl WordApp {
+         {
+             return Err(e.into());
+         }
++        if id == "file.rename" && !self.can_rename() {
++            let e = tl!("Save the document under another name to rename it.").to_string();
++            self.status(e.clone());
++            return Err(e);
++        }
+         if id == "file.autosave" {
+             let r = self.set_autosave(&params);
+             if let Err(e) = &r {
+@@ -276,11 +309,11 @@ impl WordApp {
+             return r;
+         }
+         // Web: saving and exporting become downloads.
+-        if self.browser_saves() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
++        if self.browser_saves() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng" | "file.printPdf") {
+             let name = params.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.web_save_name(id));
+             // Inspect only the suffix bytes: no full-name allocation or UTF-8 slicing.
+             let has_pdf_suffix = name.as_bytes().last_chunk::<4>().is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pdf"));
+-            let name = if id == "file.exportPdf" && !has_pdf_suffix { format!("{name}.pdf") } else { name };
++            let name = if matches!(id, "file.exportPdf" | "file.printPdf") && !has_pdf_suffix { format!("{name}.pdf") } else { name };
+             // `copy` (File › Export, #6131) writes a copy: the document keeps its unsaved changes,
+             // its name and its save stamps, as for a PDF.
+             let as_copy = self.copy_save(id, &name, &params)?;
+@@ -319,7 +352,24 @@ impl WordApp {
+             let password =
+                 if matches!(id, "file.save" | "file.saveAs") { self.session.password.as_ref().map(wordcraft_engine::Password::as_str) } else { None };
+             let opts = wordcraft_engine::cmd::file::export_options(&self.session, &params);
+-            let bytes = match wordcraft_engine::io::save_bytes_with(&name, &self.session.doc, password, &opts) {
++            // The document's own file is a save in any format, as on the desktop (#2376): a note.txt
++            // that was opened and saved is saved.
++            let own_name = self.session.path.as_ref().and_then(|p| p.file_name()).is_some_and(|n| n.to_string_lossy() == name.as_str());
++            let own_file = id == "file.save" && !as_copy && own_name;
++            // A Markdown file's own text goes back as it is while it still says what the document holds.
++            let exact = if own_file { wordcraft_engine::cmd::md_source::text_to_save(&self.session, std::path::Path::new(&name), opts.markup) } else { None };
++            let made = if id == "file.printPdf" {
++                self.session.print_pdf(&params).map(|(bytes, _)| bytes).map_err(|e| e.to_string())
++            } else if let Some(text) = &exact {
++                Ok(text.clone().into_bytes())
++            } else {
++                wordcraft_engine::io::save_bytes_with(&name, &self.session.doc, password, &opts)
++            };
++            let bytes = match made {
++                Ok(bytes) if own_file => match &self.services.host_page {
++                    Some(page) => page.in_its_style(&name, bytes),
++                    None => bytes,
++                },
+                 Ok(bytes) => bytes,
+                 Err(error) => {
+                     (
+@@ -335,7 +385,7 @@ impl WordApp {
+             self.restore_copy_stamps(as_copy, &before_stamp);
+             // An export is a copy, and so is a save in a format that doesn't keep everything (a
+             // page image, plain text): the document itself still has unsaved changes.
+-            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && keeps_everything(&name);
++            let marked_saved = matches!(id, "file.save" | "file.saveAs") && !as_copy && (own_file || keeps_everything(&name));
+             // The ticket's answer may be a failure: what the save stamped is put back then (`settle_saves`).
+             // A copy already restored its stamps above, so settling it leaves the document's own stamps alone.
+             let undo_stamp: Option<Box<dyn FnOnce(&mut wordcraft_engine::Session)>> =
+@@ -357,9 +407,21 @@ impl WordApp {
+             // an imported .doc saved as .docx) is a new file too, never an overwrite.
+             let opened_name = self.session.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+             let new_file = id == "file.saveAs" || opened_name.as_deref() != Some(name.as_str());
++            // A hosting page overwrites only the file it holds of this very document.
++            let (name, new_file) = match self.services.host_page.as_mut().filter(|_| marked_saved) {
++                Some(page) => {
++                    let document = self.session.document_id();
++                    let target = page.save_target(document, &name, new_file);
++                    page.hand_over(&target.name, document, self.session.path.clone());
++                    (target.name, target.save_as)
++                }
++                None => (name, new_file),
++            };
+             let len = bytes.len();
+             // PLAN: assumed `self.host.files()` is the app's `craft::host::Files`.
+-            let request = PickRequest::save("document").file_name(name.clone()).save_as(marked_saved && new_file);
++            // The purpose tells a hosting page a copy (`export`) from the document's own save.
++            let request =
++                PickRequest::save(if marked_saved { "document" } else { "export" }).file_name(name.clone()).save_as(marked_saved && new_file);
+             let ticket = self.host.files().save(request, bytes);
+             if marked_saved {
+                 self.session.dirty = false;
+@@ -411,6 +473,7 @@ impl WordApp {
+         }
+         if let Ok(v) = &r {
+             self.note_file_on_disk(id, &params, v);
++            self.note_file_on_page(id, &params);
+         }
+         // A Markdown file edited in the formatted view was written out again, not kept as it was.
+         if let Ok(v) = &r
+@@ -516,6 +579,19 @@ impl WordApp {
+         r
+     }
+ 
++    /// A document the hosting page sent (`fromHost`) is one it holds the file of. A dropped file only
++    /// has a name: saving it asks the page where to write, and so does the first save of a source text.
++    fn note_file_on_page(&mut self, id: &str, params: &Value) {
++        if id == "file.open"
++            && params.get("fromHost").and_then(Value::as_bool) == Some(true)
++            && let Some(name) = params.get("path").and_then(Value::as_str)
++            && !crate::host_page::is_source_text(name)
++            && let Some(page) = &mut self.services.host_page
++        {
++            page.holds(name, self.session.document_id());
++        }
++    }
++
+     /// Which file on disk the document is in, after `file.save`, `file.saveAs` or `file.open`.
+     fn note_file_on_disk(&mut self, id: &str, params: &Value, v: &Value) {
+         // A save makes the file eligible for AutoSave without changing the document's switch choice.
+@@ -592,7 +668,8 @@ impl WordApp {
+         // The open document goes to the front of the recent list after every command. The recent
+         // commands (`ui.recentRemove`, `ui.recentClear`) return from `ui_command` before this
+         // runs, so taking a document off the list is never undone by the re-add (#2716).
+-        if let Some(p) = self.session.path.as_ref().map(|p| p.to_string_lossy().to_string())
++        // A page's document is a name without a path: it can't be opened again from here.
++        if let Some(p) = self.session.path.as_ref().filter(|_| self.services.host_page.is_none()).map(|p| p.to_string_lossy().to_string())
+             && self.ui.recent.first() != Some(&p)
+         {
+             self.ui.recent.retain(|r| *r != p);
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 0751d3e2b..547c4cbbc 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -477,6 +477,14 @@ impl WordApp {
+                 continue;
+             }
+             let result = match picked {
++                // The page asks where a new file goes only now, and says no more unless it wasn't written. Going on
++                // would close the only copy of the document while that question is still open.
++                Picked::Saved { .. } if self.services.host_page.is_some() => {
++                    self.cancel_closing();
++                    let message = tl!("{name} is being saved, so it stays open. Choose the command again when it has its file.");
++                    self.status(i18n::fmt(message, &[("name", &save.name)]));
++                    Ok(Value::Null)
++                }
+                 // Only when nothing changed since and no later save of it is still unconfirmed.
+                 Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)
+                     if !self.session.dirty && self.session.rev() == save.rev && !self.save_unconfirmed() =>
+@@ -652,7 +660,7 @@ impl WordApp {
+     /// the desktop app writes it, except an import-only Word 97–2003 file (#2445).
+     pub(super) fn web_save_name(&self, id: &str) -> String {
+         match id {
+-            "file.exportPdf" => return format!("{}.pdf", self.title_stem()),
++            "file.exportPdf" | "file.printPdf" => return format!("{}.pdf", self.title_stem()),
+             "file.exportPng" => return format!("{}.png", self.title_stem()),
+             _ => {}
+         }
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index 55ebe6a86..c25492263 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -322,6 +322,10 @@ pub(crate) fn go_to_page(app: &mut WordApp, id: &str) {
+         return;
+     }
+     match id {
++        // The page's own dialog, at once: there is no recent list to show beside it.
++        "open" if app.services.host_page.is_some() => {
++            let _ = app.run("ui.openFileDialog", json!({}));
++        }
+         // A document without a file goes to the Save As page (as in Word) instead
+         // of `file.save`, which would also open the native Save As dialog.
+         // In the browser a save is a download, so it saves right away.
+diff --git a/crates/ui-egui/src/backstage/home.rs b/crates/ui-egui/src/backstage/home.rs
+index c97d492e2..584e84c26 100644
+--- a/crates/ui-egui/src/backstage/home.rs
++++ b/crates/ui-egui/src/backstage/home.rs
+@@ -90,7 +90,8 @@ pub(super) fn home(ui: &mut Ui, app: &mut WordApp) {
+         .title(label(greeting))
+         .templates(&cards)
+         .more_templates(label("More templates →"))
+-        .max_recent(app.ui.recent_shown())
++        // A page tells no paths, so nothing is kept to open again.
++        .max_recent(if app.services.host_page.is_some() { 0 } else { app.ui.recent_shown() })
+         .picture_aspect(wide, high)
+         .card_zoom(1.0)
+         .page_paper(DataColor::new(Color32::WHITE))
+diff --git a/crates/ui-egui/src/chrome/title_bar.rs b/crates/ui-egui/src/chrome/title_bar.rs
+index 855aeb7ab..6fe890c8f 100644
+--- a/crates/ui-egui/src/chrome/title_bar.rs
++++ b/crates/ui-egui/src/chrome/title_bar.rs
+@@ -36,11 +36,11 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
+         } else {
+             tl!("Not saved")
+         };
+-        Title::new(format!("{} — {state}", craft::i18n::file_name(&app.title_stem(), super::interface_direction())))
+-            .action(tl!("Rename Document").to_string())
++        let title = Title::new(format!("{} — {state}", craft::i18n::file_name(&app.title_stem(), super::interface_direction())));
++        if app.can_rename() { title.action(tl!("Rename Document").to_string()) } else { title }
+     } else {
+         // No document open (#1129): the app's name alone.
+-        Title::new("WordCraft")
++        Title::new(crate::APP.name)
+     };
+     // The controls at the end give way in a narrow window (#5886): the step that fits the room the leading controls
+     // left in the last pass.
+@@ -92,10 +92,11 @@ const TITLE_FIT_GAP: f32 = 16.0;
+ 
+ /// AutoSave and the Quick Access Toolbar, at the start of the bar; returns the rect they took.
+ fn leading(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
+-    let switch = autosave(app, ui);
++    // A page's files are written when the person saves (`AutoSaveBlock::Browser`), so there is no switch to show.
++    let switch = app.services.host_page.is_none().then(|| autosave(app, ui));
+     // Hidden (#1945): neither the buttons nor the … menu; the title centres as before.
+     let toolbar = if app.ui.quick_access_toolbar { quick_access(app, ui) } else { None };
+-    super::union([Some(switch), toolbar].into_iter().flatten())
++    super::union([switch, toolbar].into_iter().flatten())
+ }
+ 
+ /// The AutoSave switch: off and with the reason as its tooltip when AutoSave can't cover the document (#196,
+diff --git a/crates/ui-egui/src/control/handler.rs b/crates/ui-egui/src/control/handler.rs
+index 1cc1f7f7f..fa7d44560 100644
+--- a/crates/ui-egui/src/control/handler.rs
++++ b/crates/ui-egui/src/control/handler.rs
+@@ -111,6 +111,8 @@ pub(crate) fn close_refused(app: &WordApp, id: &str, params: &Value) -> Option<&
+             // An `id` that isn't a document is the engine's error to give.
+             Some(v) => v.as_u64()?,
+         },
++        // A window that holds one document closes it to make room for the next.
++        _ if app.replaces_document(id, params) => app.session.document_id(),
+         _ => return None,
+     };
+     let refusal = close_refused_for(app, target, params);
+diff --git a/crates/ui-egui/src/file_dialogs.rs b/crates/ui-egui/src/file_dialogs.rs
+index acc714949..787b5117f 100644
+--- a/crates/ui-egui/src/file_dialogs.rs
++++ b/crates/ui-egui/src/file_dialogs.rs
+@@ -493,6 +493,8 @@ impl WordApp {
+                     self.run("file.saveAs", json!({"path": path, "copy": true}))
+                 };
+                 match &r {
++                    // A hosting page still asks where the copy goes, and may be told not to write it.
++                    Ok(_) if self.services.host_page.is_some() => self.clear_export_error(),
+                     Ok(_) => {
+                         self.clear_export_error();
+                         self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(&path))]));
+@@ -508,7 +510,7 @@ impl WordApp {
+                 let mut params = settings;
+                 params["path"] = json!(path);
+                 let r = self.run("file.printPdf", params);
+-                if r.is_ok() {
++                if r.is_ok() && self.services.host_page.is_none() {
+                     self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(&path))]));
+                 }
+                 r
+@@ -526,7 +528,9 @@ impl WordApp {
+                 // failed write would otherwise leave the Save As page with nothing to say why,
+                 // since its own render loop skips the status bar while Backstage is open.
+                 // `fail_save_as` reaches both.
+-                let result = picked.map(|path| self.run("file.save", json!({"path": path})));
++                // In the browser the picked name is no path that was agreed to: Save As says it is a new file.
++                let command = if self.browser_saves() { "file.saveAs" } else { "file.save" };
++                let result = picked.map(|path| self.run(command, json!({"path": path})));
+                 let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
+                 if saved {
+                     self.ui.backstage = false;
+@@ -674,6 +678,11 @@ impl WordApp {
+     }
+ 
+     pub(crate) fn open_dialog(&mut self) {
++        // A page that keeps the files shows its own dialog and sends the document.
++        if let Some(page) = &self.services.host_page {
++            (page.ask_open)();
++            return;
++        }
+         let req = with_open_filters(PickRequest::open("document"), "document");
+         let _ = self.ask_file(req, AfterPick::OpenDocument { document: self.session.document_id() });
+     }
+diff --git a/crates/ui-egui/src/host_page.rs b/crates/ui-egui/src/host_page.rs
+new file mode 100644
+index 000000000..bb46374f4
+--- /dev/null
++++ b/crates/ui-egui/src/host_page.rs
+@@ -0,0 +1,272 @@
++//! A page that runs WordCraft and keeps its files (`data-host="page"`, the web shell's host mode).
++//!
++//! The page knows a document only by the file name in its messages, within one window: a save with
++//! `saveAs: false` goes, unasked, over the file it holds under that name. So a name must never stand
++//! for two documents. [`HostPage`] remembers which document each name belongs to, and
++//! [`HostPage::save_target`] is the one place that decides whether a save may say `saveAs: false`.
++//! The window also holds one document at a time ([`wordcraft_engine::Session::one_document`]).
++//!
++//! The page answers a save only when it did *not* reach a file (`gpv:unsaved`): [`WordApp::page_did_not_save`] takes it back.
++
++use std::collections::HashMap;
++use std::path::PathBuf;
++
++use serde_json::json;
++
++use crate::WordApp;
++
++/// What the web shell gives the app when a page hosts it.
++pub struct HostPage {
++    /// Asks the page for its Open dialog (`gpv:pick`). The page knows the file's path, which a
++    /// browser's own picker never tells, and answers with an open message.
++    pub ask_open: Box<dyn Fn()>,
++    /// The document ([`wordcraft_engine::Session::document_id`]) behind each file name the page holds.
++    files: HashMap<String, u64>,
++    /// The last save handed over under each name, for one the page reports as not written.
++    sent: HashMap<String, SentSave>,
++    /// How each plain text file the page sent was written.
++    texts: HashMap<String, TextStyle>,
++}
++
++/// What a plain text file has besides its words. The document doesn't hold it, and a save that changed it would touch
++/// every line of a file under version control.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct TextStyle {
++    /// It begins with a UTF-8 byte order mark.
++    mark: bool,
++    /// Its lines end in LF alone.
++    unix: bool,
++    /// Its last line has a line end.
++    ended: bool,
++}
++
++const UTF8_MARK: &[u8] = b"\xEF\xBB\xBF";
++
++impl TextStyle {
++    /// The style of the file `name`, or `None` when it isn't plain text of one byte a character or more (UTF-16 becomes UTF-8).
++    fn of(name: &str, bytes: &[u8]) -> Option<Self> {
++        let ext = std::path::Path::new(name).extension()?.to_string_lossy().to_ascii_lowercase();
++        if !matches!(ext.as_str(), "txt" | "text") || bytes.contains(&0) {
++            return None;
++        }
++        let breaks = bytes.iter().filter(|b| **b == b'\n').count();
++        let crlf = bytes.windows(2).filter(|w| *w == b"\r\n").count();
++        Some(TextStyle { mark: bytes.starts_with(UTF8_MARK), unix: breaks > 0 && crlf == 0, ended: bytes.is_empty() || bytes.ends_with(b"\n") })
++    }
++
++    /// `text`, UTF-8 with CRLF line ends as the engine writes it, in this style.
++    fn apply(self, text: &[u8]) -> Vec<u8> {
++        let mut text = text.strip_prefix(UTF8_MARK).unwrap_or(text);
++        if !self.ended {
++            text = text.strip_suffix(b"\r\n").or_else(|| text.strip_suffix(b"\n")).unwrap_or(text);
++        }
++        let mut out = if self.mark { UTF8_MARK.to_vec() } else { Vec::new() };
++        let bytes = text.iter().enumerate();
++        out.extend(bytes.filter(|(i, b)| !(self.unix && **b == b'\r' && text.get(i + 1) == Some(&b'\n'))).map(|(_, b)| *b));
++        out
++    }
++}
++
++/// What a save changed about where its document lives.
++struct SentSave {
++    document: u64,
++    /// The document's file before it.
++    path: Option<PathBuf>,
++    /// The page already held the document under this name, so it still does if the save fails.
++    held: bool,
++}
++
++/// Where a save goes on the page.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct SaveTarget {
++    /// The file name the page is told.
++    pub name: String,
++    /// The page asks where to write: Save As, or a document it holds no file of.
++    pub save_as: bool,
++}
++
++impl HostPage {
++    /// A page whose Open dialog `ask_open` brings up. It holds no file yet.
++    pub fn new(ask_open: impl Fn() + 'static) -> Self {
++        HostPage { ask_open: Box::new(ask_open), files: HashMap::new(), sent: HashMap::new(), texts: HashMap::new() }
++    }
++
++    /// The page holds `document` as the file `name` now: it sent the file, or was asked to store it.
++    pub(crate) fn holds(&mut self, name: &str, document: u64) {
++        self.files.insert(name.to_string(), document);
++    }
++
++    /// The bytes of a save over the file `name`: a plain text file keeps its line ends and byte order mark.
++    pub(crate) fn in_its_style(&self, name: &str, bytes: Vec<u8>) -> Vec<u8> {
++        match self.texts.get(name) {
++            Some(style) => style.apply(&bytes),
++            None => bytes,
++        }
++    }
++
++    /// `document`, whose file was `path`, goes to the page as the file `name`.
++    pub(crate) fn hand_over(&mut self, name: &str, document: u64, path: Option<PathBuf>) {
++        let held = self.files.get(name) == Some(&document);
++        self.sent.insert(name.to_string(), SentSave { document, path, held });
++        self.holds(name, document);
++    }
++
++    /// The save `name` never reached a file. Gives the document it was of and the file that document had before.
++    fn take_back(&mut self, name: &str) -> Option<(u64, Option<PathBuf>)> {
++        let save = self.sent.remove(name)?;
++        if !save.held {
++            self.files.remove(name);
++        }
++        Some((save.document, save.path))
++    }
++
++    /// Where a save of `document` as `name` goes. Only a plain save of the document the page holds
++    /// under exactly that name overwrites; a name the page holds for another document gets a number.
++    pub(crate) fn save_target(&self, document: u64, name: &str, save_as: bool) -> SaveTarget {
++        match self.files.get(name) {
++            Some(&owner) if owner == document => SaveTarget { name: name.to_string(), save_as },
++            Some(_) => SaveTarget { name: self.free_name(name), save_as: true },
++            None => SaveTarget { name: name.to_string(), save_as: true },
++        }
++    }
++
++    /// `name` with the first number that no file the page holds has: `Report (2).docx`.
++    fn free_name(&self, name: &str) -> String {
++        let path = std::path::Path::new(name);
++        let stem = path.file_stem().map_or_else(|| name.to_string(), |s| s.to_string_lossy().into_owned());
++        let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
++        // One more number than there are names, so one of them is free.
++        (2..=self.files.len().saturating_add(2))
++            .map(|n| format!("{stem} ({n}){ext}"))
++            .find(|n| !self.files.contains_key(n))
++            .unwrap_or_else(|| format!("{stem} (new){ext}"))
++    }
++}
++
++/// Whether `name` is a source somebody wrote by hand, a web page or a LaTeX paper. A save writes the document out anew,
++/// without the scripts, comments and preamble that were never part of it, so the first one asks for a file instead of
++/// replacing the original.
++pub(crate) fn is_source_text(name: &str) -> bool {
++    let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
++    matches!(ext.as_deref(), Some("html" | "htm" | "xhtml" | "tex"))
++}
++
++/// Commands this build doesn't offer: they need a network the page has none of (updates, downloads, translation,
++/// dictation, online media), a program beside it (Zotero), a file or folder read by its path (a template, a document to
++/// compare with, an inserted object), a voice (Read Aloud), or several windows. Their buttons are taken out where they
++/// were; command search leaves them out by this list.
++pub(crate) const NOT_ON_PAGE: &[&str] = &[
++    "help.checkForUpdates",
++    "tools.dictate",
++    "review.readAloud",
++    "review.compare",
++    "review.combine",
++    "tools.templates",
++    "tools.attachTemplate",
++    "tools.detachTemplate",
++    "styles.organizer",
++    "file.listTemplates",
++    "file.newFromTemplate",
++    "file.saveTemplate",
++    "review.translate",
++    "references.researcher",
++    "insert.onlinePicture",
++    "insert.video",
++    "insert.screenshot",
++    "insert.model3d",
++    "insert.object",
++    "addins.get",
++    "file.autosave",
++    "file.recover",
++    "file.share",
++    "proof.languagePacks",
++    "proof.packs",
++    "view.newWindow",
++    "view.arrangeAll",
++    "view.sideBySide",
++    "view.syncScroll",
++    "view.switchWindows",
++];
++
++impl WordApp {
++    /// Whether the document can be given another name here: the page keeps the files, so one it holds is renamed by
++    /// saving it under another name.
++    pub(crate) fn can_rename(&self) -> bool {
++        self.services.host_page.is_none() || self.session.path.is_none()
++    }
++
++    /// The page reports that the save it was given as `name` was cancelled or failed: the document has unsaved changes
++    /// again, and one that was getting its first file, or another one, goes back to the file it had.
++    pub fn page_did_not_save(&mut self, name: &str) {
++        let Some((document, path)) = self.services.host_page.as_mut().and_then(|page| page.take_back(name)) else { return };
++        // Another document is open by now: the page still offers to store this one.
++        if document != self.session.document_id() {
++            return;
++        }
++        self.session.path = path;
++        self.session.dirty = true;
++        self.status(crate::i18n::fmt(tl!("{name} was not saved."), &[("name", name)]));
++    }
++
++    /// Opens a document the page sent, the file it holds under `name`. Unsaved changes are asked about first, as for
++    /// every other way of opening one.
++    pub fn open_from_page(&mut self, name: &str, bytes: &[u8]) {
++        let data = wordcraft_engine::cmd::insert::base64_encode(bytes);
++        if let Some(page) = &mut self.services.host_page
++            && let Some(style) = TextStyle::of(name, bytes)
++        {
++            page.texts.insert(name.to_string(), style);
++        }
++        // A failure is reported by name where a failed open always is.
++        let _ = self.run("file.open", json!({"path": name, "data": data, "fromHost": true}));
++        // The page of the document, or the status bar with the reason.
++        self.ui.backstage = false;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn target(name: &str, save_as: bool) -> SaveTarget {
++        SaveTarget { name: name.into(), save_as }
++    }
++
++    #[test]
++    fn only_the_document_the_page_holds_under_that_name_is_overwritten() {
++        let mut page = HostPage::new(|| {});
++        assert_eq!(page.save_target(1, "a.docx", false), target("a.docx", true), "a name the page never had");
++        page.holds("a.docx", 1);
++        assert_eq!(page.save_target(1, "a.docx", false), target("a.docx", false));
++        assert_eq!(page.save_target(1, "a.docx", true), target("a.docx", true), "Save As");
++        assert_eq!(page.save_target(2, "a.docx", false), target("a (2).docx", true), "another document of the same name");
++        page.holds("a (2).docx", 2);
++        assert_eq!(page.save_target(2, "a (2).docx", false), target("a (2).docx", false));
++        assert_eq!(page.save_target(3, "a.docx", true), target("a (3).docx", true));
++        assert_eq!(page.save_target(1, "a.docx", false), target("a.docx", false), "the first one is still its own");
++    }
++
++    #[test]
++    fn a_text_file_keeps_its_line_ends_and_mark() {
++        let round = |file: &[u8]| TextStyle::of("a.txt", file).map(|s| s.apply(b"a\r\nb\r\n"));
++        assert_eq!(round(b"x\ny\n").as_deref(), Some(&b"a\nb\n"[..]));
++        assert_eq!(round(b"x\r\ny").as_deref(), Some(&b"a\r\nb"[..]));
++        assert_eq!(round(b"\xEF\xBB\xBFx\ny").as_deref(), Some(&b"\xEF\xBB\xBFa\nb"[..]));
++        assert_eq!(TextStyle::of("a.txt", b"\xFF\xFEa\0"), None);
++        assert_eq!(TextStyle::of("a.docx", b"x\n"), None);
++    }
++
++    #[test]
++    fn a_save_the_page_takes_back_leaves_no_file_to_overwrite() {
++        let mut page = HostPage::new(|| {});
++        page.hand_over("a.docx", 1, None);
++        assert_eq!(page.take_back("a.docx"), Some((1, None)));
++        assert_eq!(page.save_target(1, "a.docx", false), target("a.docx", true), "it asks again");
++        // A failed overwrite: the page still holds the file.
++        page.hand_over("a.docx", 1, None);
++        page.hand_over("a.docx", 1, Some("a.docx".into()));
++        assert_eq!(page.take_back("a.docx"), Some((1, Some("a.docx".into()))));
++        assert_eq!(page.save_target(1, "a.docx", false), target("a.docx", false));
++        assert_eq!(page.take_back("b.docx"), None);
++    }
++}
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index fdd588eab..351088552 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -45,6 +45,7 @@ pub mod equation_tab;
+ pub mod file_dialogs;
+ pub mod font_download;
+ pub mod format_shape;
++pub mod host_page;
+ pub mod i18n;
+ pub mod icons;
+ pub mod ink;
+diff --git a/crates/ui-egui/src/options.rs b/crates/ui-egui/src/options.rs
+index 30b5b129b..ffd49b186 100644
+--- a/crates/ui-egui/src/options.rs
++++ b/crates/ui-egui/src/options.rs
+@@ -458,8 +458,10 @@ impl PreferencesModel for OptionsModel<'_> {
+         );
+ 
+         let save = page_of("save", tl!("Save"), {
+-            let mut groups = vec![
+-                GroupSpec::new(Some(tl!("Save documents")), {
++            let mut groups = Vec::new();
++            // A page has no AutoSave to set.
++            if app.services.host_page.is_none() {
++                groups.push(GroupSpec::new(Some(tl!("Save documents")), {
+                     // The browser can't write to the user's files, so AutoSave can't be turned on there (#176).
+                     let autosaving = !browser && app.autosave && app.autosave_choice != Some(false);
+                     let row = b("save.autosave", tl!("AutoSave documents you have saved in WordCraft"), autosaving).enabled(!browser);
+@@ -468,7 +470,9 @@ impl PreferencesModel for OptionsModel<'_> {
+                     } else {
+                         tl!("AutoSave writes your changes to the file a moment after you stop typing.")
+                     })]
+-                }),
++                }));
++            }
++            groups.push(
+                 // The open document's `file.privacyOptions` (#1062): saved with it, honoured when it is saved.
+                 GroupSpec::new(
+                     Some(tl!("Privacy for this document")),
+@@ -486,7 +490,7 @@ impl PreferencesModel for OptionsModel<'_> {
+                         .help(tl!("The document you are editing keeps the names and dates; only the saved file leaves them out.")),
+                     ],
+                 ),
+-            ];
++            );
+             if !cfg!(target_arch = "wasm32") {
+                 groups.push(GroupSpec::new(
+                     Some(tl!("File locations")),
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index df03a4e76..0c7edfd7f 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -24,6 +24,8 @@ pub struct Services {
+     /// used while File › Options names none. File › New lists personal templates from it and Save
+     /// as Word Template starts in it. `None` (web) hides personal templates.
+     pub templates_dir: Option<std::path::PathBuf>,
++    /// Web: the page that runs the app and keeps its files. `None` in a browser tab of its own.
++    pub host_page: Option<crate::host_page::HostPage>,
+     /// Files the system asked the app to open, and files dropped on a window, read once per frame.
+     pub intake: Option<craft::platform::open::FileIntake>,
+ }
+diff --git a/crates/ui-egui/src/tests.rs b/crates/ui-egui/src/tests.rs
+index 28e9a01a3..4032040c1 100644
+--- a/crates/ui-egui/src/tests.rs
++++ b/crates/ui-egui/src/tests.rs
+@@ -2706,15 +2706,43 @@ fn host_saves_go_back_to_the_opened_file() {
+     assert!(got.iter().all(|(_, _, len)| *len > 0));
+ }
+ 
+-/// A Markdown file goes back as Markdown, which doesn't keep everything: the document stays
+-/// unsaved, as on the desktop.
++/// A page tells documents apart by name: a first save asks for a file, one the page couldn't store asks again, and New
++/// takes the document's place, so its name can't be written over.
+ #[test]
+-fn host_save_of_markdown_keeps_its_format_and_stays_unsaved() {
++fn a_page_that_keeps_the_files_is_told_when_to_ask() {
++    let (mut a, got) = host_app(false);
++    a.services.host_page = Some(crate::host_page::HostPage::new(|| {}));
++    a.session.one_document = true;
++    a.session.dirty = false;
++    a.execute("file.new", json!({})).unwrap();
++    let (saves, text) = ("file.save", |a: &mut WordApp, s: &str| a.run("text.insert", json!({"text": s})).map(|_| ()).unwrap());
++    text(&mut a, "Alpha");
++    a.execute(saves, json!({})).unwrap();
++    a.settle_saves();
++    assert!(!a.session.dirty && a.session.path.is_some());
++    a.page_did_not_save("Alpha.docx");
++    assert!(a.session.dirty && a.session.path.is_none(), "the dialog was cancelled");
++    for _ in 0..2 {
++        a.execute(saves, json!({})).unwrap();
++        a.settle_saves();
++    }
++    a.execute("file.new", json!({})).unwrap();
++    assert_eq!(a.session.documents().len(), 1, "one document");
++    text(&mut a, "Alpha");
++    a.execute(saves, json!({})).unwrap();
++    let got = got.borrow();
++    let calls: Vec<(&str, bool)> = got.iter().map(|(n, s, _)| (n.as_str(), *s)).collect();
++    assert_eq!(calls, [("Alpha.docx", true), ("Alpha.docx", true), ("Alpha.docx", false), ("Alpha (2).docx", true)]);
++}
++
++/// A Markdown file goes back as Markdown over itself, which is saving it, as on the desktop (#2376).
++#[test]
++fn host_save_of_markdown_keeps_its_format_and_saves_it() {
+     let (mut a, got) = host_app(false);
+     host_open(&mut a, "notes.md");
+     a.execute("file.save", json!({})).unwrap();
+     assert_eq!(got.borrow().first().map(|(n, s, _)| (n.as_str(), *s)), Some(("notes.md", false)));
+-    assert!(a.session.dirty);
++    assert!(!a.session.dirty);
+     assert_eq!(a.session.path.as_deref(), Some(std::path::Path::new("notes.md")));
+ }
+ 

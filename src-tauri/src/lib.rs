@@ -1232,6 +1232,7 @@ fn is_secondary_window(label: &str) -> bool {
         || label.starts_with(PROJECT_WINDOW_LABEL_PREFIX)
         || AUX_WINDOW_LABELS.contains(&label)
         || remote_viewer_link::is_remote_viewer_window_label(label)
+        || commands::is_office_app_window_label(label)
 }
 
 /// 종료 정리가 이미 돌았는가 — 종료 경로가 여러 개라 중복 실행을 막는다.
@@ -1501,6 +1502,8 @@ pub fn run() {
         // 폴더 창 썸네일 — `<img src>` 로 바로 받는다(IPC·base64 를 타지 않는다). 토큰·허용 루트 검사는
         // 처리기가 한다(commands/thumb_protocol.rs). CSP img-src 에 이 스킴이 있어야 뜬다.
         .register_asynchronous_uri_scheme_protocol(commands::THUMB_SCHEME, commands::thumb_scheme_handler)
+        // 오피스 도구 창의 페이지 · WASM · OS 글꼴 — 그 창의 요청에만 답한다(commands/office_app.rs).
+        .register_asynchronous_uri_scheme_protocol(commands::OFFICE_APP_SCHEME, commands::office_app_scheme_handler)
         .setup(|app| {
             // 파일 로그(앱 로그 폴더) + stdout. log::error!·패닉·프론트 미처리 에러까지 한 파일에 모인다.
             // 무한 증가 방지: 10MB마다 회전하고 최신 8개 아카이브만 보존(= 활성 + 8 ≈ 최신 90MB).
@@ -1866,6 +1869,18 @@ pub fn run() {
             commands::pdfvisor_available,
             commands::pdfvisor_launch,
             commands::pdfvisor_open_project_file,
+            commands::office_apps_available,
+            commands::office_app_launch,
+            commands::office_app_open_project_file,
+            commands::office_app_unsaved,
+            commands::office_app_boot,
+            commands::office_app_read_document,
+            commands::office_app_save,
+            commands::office_app_set_dirty,
+            commands::office_app_document_replaced,
+            commands::office_app_pick,
+            commands::office_app_open_link,
+            commands::office_app_set_fullscreen,
             commands::video_tool_status,
             commands::video_tool_ensure,
             commands::video_probe,
@@ -2142,6 +2157,7 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 remote_viewer_menu::on_window_focused(window, *focused);
                 if *focused {
+                    commands::office_app_window_focused(window.label());
                     // 다음 [접속]의 새 탭이 마지막으로 본 뷰어 창에 붙는다
                     remote_viewer_link::note_viewer_window_focused(window.label());
                 }
@@ -2154,11 +2170,21 @@ pub fn run() {
                 }
                 return;
             }
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                commands::office_app_files_dropped(window.app_handle(), window.label(), paths);
+                return;
+            }
             // 메인 창을 실수로 닫는 경로가 두 개 있다: 최대화 버튼 옆 X 오클릭, 그리고 Alt+F4.
             // 둘 다 지금까지는 **확인 없이** 빌드·dev 서버·AI 에이전트가 도는 터미널을 통째로
             // 종료시켰다. 잃을 게 실제로 있을 때(살아있는 PTY 세션)만 한 번 물어본다.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() != "main" {
+                    // 오피스 도구 창 — 저장 안 한 문서가 있으면 묻고, 답이 올 때까지 닫지 않는다. 종료 정리가 닫는 중이면 막지 않는다:
+                    // 메인 닫기 확인에서 이미 물었고, 막으면 메인 없이 이 창만 남아 프로세스가 끝나지 않는다.
+                    if !SHUTDOWN_DONE.load(std::sync::atomic::Ordering::SeqCst) && commands::office_app_close_requested(window) {
+                        api.prevent_close();
+                        return;
+                    }
                     // 이 창이 가진 브라우저 webview를 원하는 창(메인)으로 넘긴다 — 창과 같이 사라지지 않게.
                     // 닫힘 전에 해야 한다(Destroyed에선 webview가 이미 없다). browser.rs 모듈 주석.
                     commands::browser_window_closing(window.app_handle(), window.label());
@@ -2176,20 +2202,23 @@ pub fn run() {
                 });
                 // 이 PC 로 들어온 원격 세션(동시에 하나) — 닫으면 끊기고 앱을 다시 켤 때까지 원격으로는 못 들어온다
                 let remote_hosting = usize::from(remote_host_link::remote_host_session_now().is_some());
-                if live == 0 && remote_hosting == 0 {
+                // 저장 안 한 문서가 있는 오피스 도구 창 — 메인과 함께 닫히므로(is_secondary_window) 여기서 묻지 않으면 말없이 사라진다
+                let office_unsaved = commands::office_app_unsaved_names();
+                if live == 0 && remote_hosting == 0 && office_unsaved.is_empty() {
                     // 물어보지 않았으므로 표식을 되돌린다(다음 X도 정상 판정되게).
                     CLOSE_ASKED.store(false, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
                 api.prevent_close();
                 // 메인 창에만 보낸다 — 플로팅/모아보기 창은 확인 UI(ConfirmHost)가 없다. 모양은 App.tsx 의 `AppCloseRequest`.
-                let _ = window.emit_to("main", "app://close-requested", serde_json::json!({ "terminals": live, "remoteHosting": remote_hosting }));
+                let _ = window.emit_to("main", "app://close-requested", serde_json::json!({ "terminals": live, "remoteHosting": remote_hosting, "officeUnsaved": office_unsaved }));
                 return;
             }
             if let tauri::WindowEvent::Destroyed = event {
                 let label = window.label();
                 if label != "main" {
                     commands::browser_window_destroyed(window.app_handle(), label);
+                    shutdown_step("office-app-close", || commands::office_app_window_destroyed(label));
                     // 파일 매니저 창이었으면 그 창의 원격 연결 · 전송 · 질문을 접는다(file_manager/mod.rs). 아니면 할 일이 없다.
                     shutdown_step("file-manager-close", || file_manager::fm_window_destroyed(label));
                 }
@@ -2366,6 +2395,9 @@ mod tests {
         }
         let stem = remote_viewer_link::REMOTE_VIEWER_WINDOW_LABEL_STEM;
         assert!(!stem.starts_with(FLOAT_LABEL_PREFIX) && !stem.starts_with(DOC_LABEL_PREFIX));
+        // 오피스 도구 창: 메인과 같이 닫히되 float · 문서 창 분기에 걸리지 않아야 한다
+        assert!(is_secondary_window("office-app-sheetvisor-3"));
+        assert!(!"office-app-sheetvisor-3".starts_with(FLOAT_LABEL_PREFIX) && !"office-app-sheetvisor-3".starts_with(DOC_LABEL_PREFIX));
         // 프로젝트 창: 메인과 같이 닫히되 float 분기에 걸려 그 프로젝트 PTY 를 죽이면 안 된다(모아보기 창과 같은 이유)
         let project = project_window_label("0b6c1c62-7d0e-4d2a-9a51-2f3c4d5e6f70").expect("UUID 는 라벨이 된다");
         assert!(is_secondary_window(&project));

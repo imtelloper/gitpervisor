@@ -1,0 +1,2 @@
+# The patches carry upstream bytes, CRs included: the root "* text=auto eol=lf" would strip them and the patch would no longer apply.
+*.patch -text

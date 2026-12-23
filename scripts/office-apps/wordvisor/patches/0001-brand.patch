@@ -1,0 +1,1845 @@
+Brand: this is a modified version, so it carries its own name.
+
+docs/brand/LICENSE-brand.txt ("Forks and modified versions") asks modified versions to drop the ArtCraft marks and links; it allows saying in
+plain text what the work is based on.
+
+- The app calls itself Wordvisor. The source strings keep the original's name, because they are the keys of the translation catalogs:
+  `i18n::named` puts this build's name in when one is looked up.
+- About shows the name, the version and "Based on WordCraft, MIT OR Apache-2.0" with the repository's address. The suite sentence, the
+  contributor and model lists, the Discord buttons and links, and the getartcraft.com link in the sample document are gone.
+- LaTeX export wrote a comment with the original's name and site into every file. The exporter lives in a git dependency, so
+  `formats/src/latex_export.rs` is a copy of it (craft-libs crates/latex/src/export.rs) without that line.
+- Ids, host messages ("wordcraft:*"), storage keys and the generator names in HTML, RTF and ODF files stay, for compatibility.
+
+---
+diff --git a/crates/engine/src/sample.rs b/crates/engine/src/sample.rs
+index db2719428..de3e6a030 100644
+--- a/crates/engine/src/sample.rs
++++ b/crates/engine/src/sample.rs
+@@ -31,7 +31,7 @@ fn italic() -> CharProps {
+ pub fn sample_document() -> Document {
+     let mut d = Document::new();
+     d.core.title = "The Open Studio Handbook".into();
+-    d.core.creator = "WordCraft".into();
++    d.core.creator = "Wordvisor".into();
+     let mut b: Vec<Block> = Vec::new();
+     b.push(Block::Para(styled("The Open Studio Handbook", "Title")));
+     b.push(Block::Para(styled("How a small community of makers shares space, tools and time", "Subtitle")));
+@@ -113,7 +113,7 @@ pub fn sample_document() -> Document {
+     add(
+         &mut h,
+         "Visit the community board",
+-        CharProps { style: Some("Hyperlink".into()), link: Some("https://getartcraft.com/".into()), ..Default::default() },
++        CharProps { underline: Some(wordcraft_doc::props::Underline::Single), ..Default::default() },
+     );
+     add(&mut h, " for events.", CharProps::default());
+     b.push(Block::Para(h));
+diff --git a/crates/engine/src/session/lifecycle.rs b/crates/engine/src/session/lifecycle.rs
+index 18a5e753a..97e2ec62c 100644
+--- a/crates/engine/src/session/lifecycle.rs
++++ b/crates/engine/src/session/lifecycle.rs
+@@ -116,7 +116,7 @@ impl Session {
+             goal_x,
+             page_hint,
+             registry,
+-            author: "WordCraft User".into(),
++            author: "Wordvisor User".into(),
+             initials: String::new(),
+             painter: None,
+             copied_format: None,
+diff --git a/crates/formats/src/latex.rs b/crates/formats/src/latex.rs
+index 6d7da9cb2..306341a5c 100644
+--- a/crates/formats/src/latex.rs
++++ b/crates/formats/src/latex.rs
+@@ -1,4 +1,4 @@
+-//! LaTeX (`.tex`) import and export via `craft-latex`.
++//! LaTeX (`.tex`) import via `craft-latex`, export via [`crate::latex_export`].
+ 
+ use wordcraft_doc::{Document, SectionProps};
+ 
+@@ -21,5 +21,5 @@ pub fn parse(text: &str) -> craft_flow::Flow {
+ }
+ 
+ pub fn export(doc: &Document) -> Result<String, String> {
+-    Ok(craft_latex::export(&to_shared(doc)?))
++    Ok(crate::latex_export::export(&to_shared(doc)?))
+ }
+diff --git a/crates/formats/src/latex_export.rs b/crates/formats/src/latex_export.rs
+new file mode 100644
+index 000000000..66520c927
+--- /dev/null
++++ b/crates/formats/src/latex_export.rs
+@@ -0,0 +1,492 @@
++//! `craft-latex`'s exporter (`craft-libs` `crates/latex/src/export.rs`) without the comment its files begin with, which
++//! names the original program and its site.
++
++use craft_flow::{self as model, Cell, FBlock, FTable, Fmt, Inline, Kind, Para};
++use craft_wordmodel::{Align, Document, Rgb};
++use craft_math::latex_text::linear_to_latex;
++
++/// Text width of the exported article in points (`\linewidth` when reading widths).
++pub(super) const LINE_WIDTH: f32 = 345.0;
++
++/// LaTeX's `\tabcolsep` (both sides of a cell), points.
++pub(super) const TABCOLSEP: f32 = 6.0;
++
++// =============================================================================================
++// Export
++
++/// Export `doc` as a LaTeX source file.
++pub fn export(doc: &Document) -> String {
++    let flow = model::from_doc(doc);
++    let mut w = Writer::default();
++    let title_at = flow.blocks.iter().position(|b| matches!(b, FBlock::Para(p) if p.kind == Kind::Title && !p.is_empty()));
++    let mut title = String::new();
++    if let Some(FBlock::Para(p)) = title_at.and_then(|i| flow.blocks.get(i)) {
++        title = w.inlines(&p.inlines);
++    }
++    w.title_at = title_at;
++    w.blocks(&flow.blocks);
++    let body = std::mem::take(&mut w.out);
++
++    let meta = &flow.meta;
++    let mut o = String::new();
++    o.push_str("\\documentclass{article}\n");
++    o.push_str("\\usepackage[T1]{fontenc}\n");
++    if w.uses.ulem {
++        o.push_str("\\usepackage[normalem]{ulem}\n");
++    }
++    if w.uses.color {
++        o.push_str("\\usepackage[table]{xcolor}\n");
++    }
++    if w.uses.multirow {
++        o.push_str("\\usepackage{multirow}\n");
++    }
++    if w.uses.math {
++        o.push_str("\\usepackage{amsmath}\n");
++        o.push_str("\\usepackage{amssymb}\n");
++    }
++    o.push_str("\\usepackage{hyperref}\n");
++    let pdf = [("pdftitle", &meta.title), ("pdfauthor", &meta.author), ("pdfsubject", &meta.subject), ("pdfkeywords", &meta.keywords)];
++    let set: Vec<String> = pdf.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| format!("{k}={{{}}}", escape_text(v.trim()))).collect();
++    if !set.is_empty() {
++        o.push_str(&format!("\\hypersetup{{{}}}\n", set.join(", ")));
++    }
++    if title_at.is_some() {
++        o.push_str(&format!("\\title{{{title}}}\n"));
++        // `\maketitle` shows only the title: the document didn't show an author or a date.
++        o.push_str("\\author{}\n\\date{}\n");
++    }
++    o.push_str("\n\\begin{document}\n\n");
++    o.push_str(body.trim_end());
++    o.push_str("\n\n\\end{document}\n");
++    o
++}
++
++#[derive(Default)]
++struct Uses {
++    ulem: bool,
++    color: bool,
++    multirow: bool,
++    math: bool,
++}
++
++#[derive(Default)]
++pub(super) struct Writer {
++    pub(super) out: String,
++    uses: Uses,
++    /// Index of the paragraph `\maketitle` stands for (top level only).
++    title_at: Option<usize>,
++    /// Inside a table cell: no `verbatim`, paragraphs separated by `\par`.
++    in_cell: bool,
++    depth: usize,
++}
++
++const SECTIONS: [&str; 6] = ["section", "subsection", "subsubsection", "paragraph", "subparagraph", "subparagraph"];
++
++impl Writer {
++    fn blocks(&mut self, blocks: &[FBlock]) {
++        let mut lists: Vec<bool> = Vec::new();
++        let mut i = 0;
++        while let Some(b) = blocks.get(i) {
++            let list = if let FBlock::Para(p) = b { p.list } else { None };
++            match list {
++                Some(li) => {
++                    let depth = (li.level.min(3) + 1) as usize;
++                    while lists.len() > depth || (lists.len() == depth && lists.last() != Some(&li.ordered)) {
++                        self.close_list(&mut lists);
++                    }
++                    while lists.len() < depth {
++                        let env = if li.ordered { "enumerate" } else { "itemize" };
++                        self.out.push_str(&format!("{}\\begin{{{env}}}\n", "  ".repeat(lists.len())));
++                        lists.push(li.ordered);
++                    }
++                }
++                None => {
++                    while !lists.is_empty() {
++                        self.close_list(&mut lists);
++                    }
++                }
++            }
++            match b {
++                FBlock::Para(p) if p.list.is_some() => {
++                    let text = self.inlines(&p.inlines);
++                    self.page_break(p);
++                    self.out.push_str(&format!("{}\\item {}\n", "  ".repeat(lists.len()), text.trim()));
++                }
++                FBlock::Para(p) if p.kind == Kind::Code => {
++                    let mut j = i;
++                    let mut lines = Vec::new();
++                    while let Some(FBlock::Para(q)) = blocks.get(j) {
++                        if q.kind != Kind::Code || q.list.is_some() {
++                            break;
++                        }
++                        lines.push(q.text());
++                        j += 1;
++                    }
++                    self.page_break(p);
++                    self.code(&lines);
++                    i = j.max(i + 1);
++                    continue;
++                }
++                FBlock::Para(p) if p.kind == Kind::Quote => {
++                    let mut j = i;
++                    let mut paras = Vec::new();
++                    while let Some(FBlock::Para(q)) = blocks.get(j) {
++                        if q.kind != Kind::Quote || q.list.is_some() {
++                            break;
++                        }
++                        paras.push(self.inlines(&q.inlines));
++                        j += 1;
++                    }
++                    self.page_break(p);
++                    let body: Vec<&str> = paras.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
++                    let sep = if self.in_cell { "\\par\n" } else { "\n\n" };
++                    self.out.push_str(&format!("\\begin{{quote}}\n{}\n\\end{{quote}}\n\n", body.join(sep)));
++                    i = j.max(i + 1);
++                    continue;
++                }
++                FBlock::Para(p) => {
++                    let top_title = self.depth == 0 && self.title_at == Some(i);
++                    self.para(p, top_title);
++                }
++                FBlock::Table(t) => self.table(t),
++            }
++            i += 1;
++        }
++        while !lists.is_empty() {
++            self.close_list(&mut lists);
++        }
++    }
++
++    fn close_list(&mut self, lists: &mut Vec<bool>) {
++        if let Some(ordered) = lists.pop() {
++            let env = if ordered { "enumerate" } else { "itemize" };
++            self.out.push_str(&format!("{}\\end{{{env}}}\n", "  ".repeat(lists.len())));
++            if lists.is_empty() && !self.in_cell {
++                self.out.push('\n');
++            }
++        }
++    }
++
++    fn page_break(&mut self, p: &Para) {
++        if p.page_break && !self.in_cell {
++            self.out.push_str("\\clearpage\n\n");
++        }
++    }
++
++    fn para(&mut self, p: &Para, top_title: bool) {
++        self.page_break(p);
++        if p.kind == Kind::Rule {
++            self.out.push_str("\\noindent\\rule{\\linewidth}{0.4pt}\n\n");
++            return;
++        }
++        if top_title {
++            self.out.push_str("\\maketitle\n\n");
++            return;
++        }
++        let text = self.inlines(&p.inlines);
++        let text = text.trim();
++        if text.is_empty() {
++            return;
++        }
++        let end = if self.in_cell { "\\par\n" } else { "\n\n" };
++        match p.kind {
++            Kind::Heading(n) if !self.in_cell => {
++                let cmd = SECTIONS.get(usize::from(n.clamp(1, 6)) - 1).copied().unwrap_or("section");
++                // `\\` (a line break) isn't allowed in a heading.
++                let text = text.replace("\\\\\n", " ");
++                self.out.push_str(&format!("\\{cmd}*{{{text}}}\n\n"));
++            }
++            Kind::Title => self.out.push_str(&format!("\\begin{{center}}\n{{\\LARGE {text}\\par}}\n\\end{{center}}\n\n")),
++            Kind::Heading(_) => self.out.push_str(&format!("\\textbf{{{text}}}{end}")),
++            _ => match p.align {
++                Some(Align::Center) => self.out.push_str(&format!("\\begin{{center}}\n{text}\n\\end{{center}}\n\n")),
++                Some(Align::Right) => self.out.push_str(&format!("\\begin{{flushright}}\n{text}\n\\end{{flushright}}\n\n")),
++                _ => {
++                    self.out.push_str(text);
++                    self.out.push_str(end);
++                }
++            },
++        }
++    }
++
++    fn code(&mut self, lines: &[String]) {
++        if self.in_cell {
++            // `verbatim` can't go in a table cell: typewriter lines instead.
++            let v: Vec<String> = lines.iter().map(|l| format!("\\texttt{{{}}}", escape_text(&l.replace(' ', "\u{A0}")))).collect();
++            self.out.push_str(&v.join("\\\\\n"));
++            self.out.push_str("\\par\n");
++            return;
++        }
++        self.out.push_str("\\begin{verbatim}\n");
++        for l in lines {
++            // The environment ends at the first `\end{verbatim}`, so keep it from appearing. The
++            // control characters go first: removing one afterwards could join a delimiter back up.
++            let l: String = l.chars().filter(|c| *c == '\t' || !c.is_control()).collect();
++            let l = l.replace("\\end{verbatim}", "\\end {verbatim}");
++            self.out.push_str(&l);
++            self.out.push('\n');
++        }
++        self.out.push_str("\\end{verbatim}\n\n");
++    }
++
++    /// LaTeX for a run of inlines.
++    fn inlines(&mut self, inlines: &[Inline]) -> String {
++        let mut o = String::new();
++        for i in inlines {
++            match i {
++                Inline::Text(t, f) => {
++                    let s = self.span(t, f);
++                    push_apart(&mut o, &s);
++                }
++                Inline::Image(img) => {
++                    let alt = if img.alt.trim().is_empty() { "Picture".to_string() } else { format!("Picture: {}", img.alt.trim()) };
++                    o.push_str(&format!("\\textit{{[{}]}}", escape_text(&alt)));
++                }
++                Inline::Anchor(name) => o.push_str(&format!("\\hypertarget{{{}}}{{}}", escape_url(name))),
++                Inline::Figure(_)
++                | Inline::Chart(_)
++                | Inline::Note { .. }
++                | Inline::Comment { .. }
++                | Inline::CommentEnd(_)
++                | Inline::Shape { .. }
++                | Inline::Group { .. }
++                | Inline::FieldStart(_)
++                | Inline::FieldEnd
++                | Inline::AnchorEnd(_) => {}
++                // ASK and SET show nothing (see `model::shows_nothing`).
++                Inline::Field { instr, .. } if model::shows_nothing(instr) => {}
++                Inline::Field { result, fmt, .. } | Inline::Control { text: result, fmt, .. } => {
++                    let s = self.span(result, fmt);
++                    push_apart(&mut o, &s);
++                }
++                // LaTeX keeps no ruby (no package): its base text, in the run's formatting.
++                Inline::Ruby { base, fmt, .. } => {
++                    let s = self.span(base, fmt);
++                    push_apart(&mut o, &s);
++                }
++                Inline::Equation { linear, display } => {
++                    self.uses.math = true;
++                    let src = linear_to_latex(linear);
++                    if *display && !self.in_cell {
++                        o.push_str(&format!("\n\\[ {src} \\]\n"));
++                    } else {
++                        o.push_str(&format!("${src}$"));
++                    }
++                }
++            }
++        }
++        o
++    }
++
++    fn span(&mut self, text: &str, f: &Fmt) -> String {
++        let mut s = if f.code { escape_text(&text.replace(' ', "\u{A0}")) } else { escape_text(text) };
++        if s.is_empty() {
++            return s;
++        }
++        let wrap = |s: String, cmd: &str| format!("\\{cmd}{{{s}}}");
++        if f.code {
++            s = wrap(s, "texttt");
++        }
++        if f.sup {
++            s = wrap(s, "textsuperscript");
++        } else if f.sub {
++            s = wrap(s, "textsubscript");
++        }
++        if f.bold {
++            s = wrap(s, "textbf");
++        }
++        if f.italic {
++            s = wrap(s, "textit");
++        }
++        if f.underline {
++            self.uses.ulem = true;
++            s = wrap(s, "uline");
++        }
++        if f.strike {
++            self.uses.ulem = true;
++            s = wrap(s, "sout");
++        }
++        if let Some(c) = f.color.filter(|c| *c != Rgb(0, 0, 0)) {
++            self.uses.color = true;
++            s = format!("\\textcolor[HTML]{{{}}}{{{s}}}", hex(c));
++        }
++        if let Some(size) = f.size.filter(|v| v.is_finite() && *v >= 1.0 && *v <= 1638.0) {
++            s = format!("{{\\fontsize{{{}}}{{{}}}\\selectfont {s}}}", num(size), num(size * 1.2));
++        }
++        if let Some(l) = f.link.as_deref().filter(|l| !l.is_empty()) {
++            s = match l.strip_prefix('#') {
++                // An internal bookmark reference, not a URL.
++                Some(target) => format!("\\hyperlink{{{}}}{{{s}}}", escape_url(target)),
++                // A script, `file:`, UNC or other non-web target becomes plain text: a `\href`
++                // compiles to a PDF `/URI` action the reader would otherwise follow on click.
++                None if craft_wordmodel::link::is_safe_href(l) => format!("\\href{{{}}}{{{s}}}", escape_url(l)),
++                None => s,
++            };
++        }
++        s
++    }
++
++    pub(super) fn table(&mut self, t: &FTable) {
++        let cols = t.cols().clamp(1, craft_wordmodel::table::MAX_COLS);
++        let widths: Vec<f32> = if t.widths.len() == cols && t.widths.iter().all(|w| w.is_finite() && *w > 1.0) {
++            let total: f32 = t.widths.iter().sum();
++            // Scale a table wider than the page to fit.
++            let k = if total > LINE_WIDTH { LINE_WIDTH / total } else { 1.0 };
++            t.widths.iter().map(|w| w * k).collect()
++        } else {
++            vec![LINE_WIDTH / cols as f32; cols]
++        };
++        let col = |w: f32| format!("p{{{}pt}}", num((w - 2.0 * TABCOLSEP).max(12.0)));
++        let spec: String = if t.borderless {
++            widths.iter().map(|w| col(*w)).collect::<Vec<_>>().join(" ")
++        } else {
++            let s: String = widths.iter().map(|w| format!("{}|", col(*w))).collect();
++            format!("|{s}")
++        };
++        let mut o = if t.borderless {
++            format!("\\noindent\\begin{{tabular}}{{{spec}}}\n")
++        } else {
++            format!("\\noindent\\begin{{tabular}}{{{spec}}}\n\\hline\n")
++        };
++        for row in &t.rows {
++            let mut cells = Vec::new();
++            let mut g = 0usize;
++            for c in row {
++                let span = (c.colspan.clamp(1, 63) as usize).min(cols.saturating_sub(g).max(1));
++                let w: f32 = widths.get(g..(g + span).min(widths.len())).map(|s| s.iter().sum()).unwrap_or(72.0);
++                let mut body = if c.covered { String::new() } else { self.cell(c) };
++                if c.rowspan > 1 && !c.covered {
++                    self.uses.multirow = true;
++                    body = format!("\\multirow{{{}}}{{=}}{{{body}}}", c.rowspan.min(1000));
++                }
++                if let Some(sh) = c.shading {
++                    self.uses.color = true;
++                    body = format!("\\cellcolor[HTML]{{{}}}{body}", hex(sh));
++                }
++                if span > 1 {
++                    let col_spec = if t.borderless {
++                        col(w)
++                    } else {
++                        let left = if g == 0 { "|" } else { "" };
++                        format!("{left}{}|", col(w))
++                    };
++                    body = format!("\\multicolumn{{{span}}}{{{col_spec}}}{{{body}}}");
++                }
++                cells.push(body);
++                g += span;
++            }
++            if cells.is_empty() {
++                continue;
++            }
++            o.push_str(&cells.join(" & "));
++            if t.borderless {
++                o.push_str(" \\\\\n");
++            } else {
++                o.push_str(" \\\\\n\\hline\n");
++            }
++        }
++        o.push_str("\\end{tabular}\n");
++        self.out.push_str(&o);
++        self.out.push_str(if self.in_cell { "\\par\n" } else { "\n" });
++    }
++
++    fn cell(&mut self, c: &Cell) -> String {
++        let mut sub = Writer { in_cell: true, depth: self.depth + 1, ..Default::default() };
++        if self.depth < model::MAX_DEPTH {
++            sub.blocks(&c.blocks);
++        } else {
++            sub.out = escape_text(&c.text());
++        }
++        self.uses.ulem |= sub.uses.ulem;
++        self.uses.color |= sub.uses.color;
++        self.uses.multirow |= sub.uses.multirow;
++        self.uses.math |= sub.uses.math;
++        let s = sub.out.trim().trim_end_matches("\\par").trim_end().to_string();
++        s.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n")
++    }
++}
++
++fn hex(c: Rgb) -> String {
++    format!("{:02X}{:02X}{:02X}", c.0, c.1, c.2)
++}
++
++/// A length without needless decimals.
++fn num(v: f32) -> String {
++    let r = (v * 100.0).round() / 100.0;
++    if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r}") }
++}
++
++/// Appends a run, writing `{}` between a `-` or `'` ending `o` and the same character starting
++/// `s`, so TeX does not join them across runs into a dash or quote.
++fn push_apart(o: &mut String, s: &str) {
++    if let Some(c) = s.chars().next()
++        && (c == '-' || c == '\'')
++        && o.ends_with(c)
++    {
++        o.push_str("{}");
++    }
++    o.push_str(s);
++}
++
++/// Text with LaTeX's special characters escaped.
++pub fn escape_text(s: &str) -> String {
++    let mut o = String::with_capacity(s.len() + 8);
++    let mut prev = '\0';
++    let mut line_has_text = false;
++    for c in s.chars() {
++        match c {
++            '\\' => o.push_str("\\textbackslash{}"),
++            '{' => o.push_str("\\{"),
++            '}' => o.push_str("\\}"),
++            '$' | '&' | '#' | '%' | '_' => {
++                o.push('\\');
++                o.push(c);
++            }
++            '~' => o.push_str("\\textasciitilde{}"),
++            '^' => o.push_str("\\textasciicircum{}"),
++            '<' => o.push_str("\\textless{}"),
++            '>' => o.push_str("\\textgreater{}"),
++            '|' => o.push_str("\\textbar{}"),
++            '\u{A0}' => o.push('~'),
++            // TeX collapses a run of spaces into one; a control space keeps each further one.
++            ' ' if prev == ' ' => o.push_str("\\ "),
++            // An opening bracket here would become an optional item or line-break argument.
++            '[' if !line_has_text => o.push_str("{[}"),
++            // Keep TeX from joining `--`, ``` `` ``` and `''` into dashes and quotes.
++            '-' if prev == '-' => o.push_str("{}-"),
++            '`' => o.push_str("\\textasciigrave{}"),
++            '\'' if prev == '\'' => o.push_str("{}'"),
++            '\t' => o.push_str("\\quad{}"),
++            '\n' | '\u{000B}' => {
++                // A line break; LaTeX refuses one with nothing before it on the line.
++                o.push_str(if line_has_text { "\\\\\n" } else { "\\mbox{}\\\\\n" });
++                line_has_text = false;
++                prev = c;
++                continue;
++            }
++            c if c.is_control() => {}
++            c => o.push(c),
++        }
++        if !c.is_whitespace() {
++            line_has_text = true;
++        }
++        prev = c;
++    }
++    o
++}
++
++/// A URL or anchor name for `\href`/`\hyperlink`: `%`, `#`, `\`, braces escaped.
++fn escape_url(s: &str) -> String {
++    let mut o = String::new();
++    for c in s.chars().filter(|c| !c.is_control()) {
++        // Never `^^`: TeX reads `^^5c` as a backslash, which would start a command.
++        if c == '^' && o.ends_with('^') {
++            continue;
++        }
++        if matches!(c, '%' | '#' | '\\' | '{' | '}') {
++            o.push('\\');
++        }
++        o.push(c);
++    }
++    o
++}
+diff --git a/crates/formats/src/lib.rs b/crates/formats/src/lib.rs
+index dabd8b8b2..fd3a17d7d 100644
+--- a/crates/formats/src/lib.rs
++++ b/crates/formats/src/lib.rs
+@@ -13,6 +13,7 @@
+ pub mod comments;
+ pub mod html;
+ pub mod latex;
++mod latex_export;
+ pub mod markdown;
+ pub mod mathml;
+ pub mod mht;
+diff --git a/crates/pdf/src/metadata.rs b/crates/pdf/src/metadata.rs
+index 256897ee1..bfc770f33 100644
+--- a/crates/pdf/src/metadata.rs
++++ b/crates/pdf/src/metadata.rs
+@@ -3,7 +3,7 @@ use super::{DateTime, Document, Metadata};
+ 
+ pub(crate) fn metadata(doc: &Document, opts: &PdfOptions) -> Metadata {
+     let c = &doc.core;
+-    let mut m = Metadata { creator: "WordCraft".into(), producer: "WordCraft".into(), ..Default::default() };
++    let mut m = Metadata { creator: "Wordvisor".into(), producer: "Wordvisor".into(), ..Default::default() };
+     let title = opts.title.clone().unwrap_or_else(|| c.title.clone());
+     if !title.trim().is_empty() {
+         m.title = Some(title);
+diff --git a/crates/ui-egui/Cargo.toml b/crates/ui-egui/Cargo.toml
+index 3ba57f4a3..0687cce21 100644
+--- a/crates/ui-egui/Cargo.toml
++++ b/crates/ui-egui/Cargo.toml
+@@ -78,8 +78,6 @@ craft = { workspace = true, features = ["ui-testing"] }
+ 
+ [build-dependencies]
+ craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "21804e1e7e523b7d17d6ad6b80d401eee3e14320", features = ["subset"] }
+-serde_json = { workspace = true }
+-toml = "1"
+ 
+ # The headless screenshot tool is a program, so `cl build ui_shot` (a test build) runs its main.
+ [[example]]
+diff --git a/crates/ui-egui/build.rs b/crates/ui-egui/build.rs
+index 01c61c2f4..5d04178e6 100644
+--- a/crates/ui-egui/build.rs
++++ b/crates/ui-egui/build.rs
+@@ -1,12 +1,4 @@
+-//! Bake the contributor credits into the binary as static Rust tables, and embed the craft-i18n interface
+-//! catalogs. Nothing is read at run time.
+-//!
+-//! - contributors/contributors.json: commit stats per GitHub username, with a mark for whose people.toml
+-//!   entry is verified.
+-//! - contributors/people.toml: the names people chose for themselves. A name is used only when the
+-//!   JSON says the entry was verified (`people_entry`).
+-//!
+-//! A missing or malformed file gives empty tables (or no names) and a warning.
++//! Embed the craft-i18n interface catalogs. Nothing is read at run time.
+ //!
+ //! - `CRAFT_I18N_DIR`, a craft-i18n checkout (storytold/craft-i18n, at the SHA in
+ //!   `craft-i18n.rev`): `craft_i18n.rs` holds `CRAFT_I18N`, one (locale, shared catalog, WordCraft
+@@ -16,22 +8,9 @@
+ 
+ use std::fmt::Write as _;
+ 
+-use serde_json::Value;
+-
+ fn main() {
+-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contributors");
+-    let json = read(&dir.join("contributors.json"), "the About window shows no contributors", |t| {
+-        serde_json::from_str::<Value>(t).map_err(|e| e.to_string())
+-    })
+-    .unwrap_or(Value::Null);
+-    let people = read(&dir.join("people.toml"), "contributors are shown by username only", |t| t.parse::<toml::Table>().map_err(|e| e.to_string()))
+-        .unwrap_or_default();
+-    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("credits.rs");
+-    if let Err(e) = std::fs::write(&out, generate(&json, &people)) {
+-        println!("cargo::warning=writing {}: {e}", out.display());
+-    }
+     let (table, catalogs) = craft_i18n();
+-    let out = out.with_file_name("craft_i18n.rs");
++    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("craft_i18n.rs");
+     if let Err(e) = std::fs::write(&out, table) {
+         println!("cargo::error=writing {}: {e}", out.display());
+     }
+@@ -129,81 +108,3 @@ fn locales(dir: &std::path::Path) -> Result<Vec<Locale>, String> {
+     out.sort();
+     Ok(out)
+ }
+-
+-fn read<T>(path: &std::path::Path, fallback: &str, parse: impl Fn(&str) -> Result<T, String>) -> Option<T> {
+-    println!("cargo::rerun-if-changed={}", path.display());
+-    let r = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| parse(&t));
+-    if let Err(e) = &r {
+-        println!("cargo::warning={}: {e}; {fallback}", path.display());
+-    }
+-    r.ok()
+-}
+-
+-/// A non-empty string field of someone's people.toml entry, as a Rust `Option<&str>` literal.
+-fn name(v: Option<&str>) -> String {
+-    match v.map(str::trim).filter(|s| !s.is_empty()) {
+-        Some(x) => format!("Some({x:?})"),
+-        None => "None".into(),
+-    }
+-}
+-
+-fn s(v: &Value, k: &str) -> String {
+-    format!("{:?}", v.get(k).and_then(Value::as_str).unwrap_or(""))
+-}
+-
+-fn n(v: &Value, k: &str) -> u64 {
+-    v.get(k).and_then(Value::as_u64).unwrap_or(0)
+-}
+-
+-fn rows(json: &Value, k: &str) -> Vec<Value> {
+-    json.get(k).and_then(Value::as_array).cloned().unwrap_or_default()
+-}
+-
+-fn generate(json: &Value, people: &toml::Table) -> String {
+-    let mut o = String::new();
+-    let _ = writeln!(o, "pub static TOTAL_COMMITS: u64 = {};", n(json, "commits"));
+-    let _ = writeln!(o, "pub static CONTRIBUTORS: &[Contributor] = &[");
+-    for c in rows(json, "contributors") {
+-        let login = c.get("login").and_then(Value::as_str).unwrap_or("");
+-        if login.is_empty() {
+-            continue;
+-        }
+-        // Names only from a verified, self-chosen people.toml entry.
+-        let entry = people.get("people").and_then(|p| p.get(login)).filter(|_| c.get("people_entry").and_then(Value::as_bool) == Some(true));
+-        let field = |k: &str| entry.and_then(|e| e.get(k)).and_then(toml::Value::as_str);
+-        let synced = entry.and_then(|e| e.get("sync_github_name")).and_then(toml::Value::as_bool) == Some(true);
+-        let display = field("display_name")
+-            .filter(|s| !s.trim().is_empty())
+-            .or_else(|| if synced { c.get("github_name").and_then(Value::as_str) } else { None });
+-        let _ = writeln!(
+-            o,
+-            "    Contributor {{ login: {login:?}, display_name: {}, real_name: {}, prs: {}, commits: {}, lines_added: {}, lines_deleted: {}, binary_added: {}, binary_deleted: {}, first_commit: {}, last_commit: {} }},",
+-            name(display),
+-            name(field("real_name")),
+-            n(&c, "prs"),
+-            n(&c, "commits"),
+-            n(&c, "lines_added"),
+-            n(&c, "lines_deleted"),
+-            n(&c, "binary_added"),
+-            n(&c, "binary_deleted"),
+-            s(&c, "first_commit"),
+-            s(&c, "last_commit"),
+-        );
+-    }
+-    let _ = writeln!(o, "];");
+-    let _ = writeln!(o, "pub static MODELS: &[Model] = &[");
+-    for m in rows(json, "models") {
+-        let _ = writeln!(
+-            o,
+-            "    Model {{ company: {}, model: {}, version: {}, commits: {}, lines_added: {}, lines_deleted: {} }},",
+-            s(&m, "company"),
+-            s(&m, "model"),
+-            s(&m, "version"),
+-            n(&m, "commits"),
+-            n(&m, "lines_added"),
+-            n(&m, "lines_deleted"),
+-        );
+-    }
+-    let _ = writeln!(o, "];");
+-    o
+-}
+diff --git a/crates/ui-egui/icons/discord.svg b/crates/ui-egui/icons/discord.svg
+deleted file mode 100644
+index f660b5225..000000000
+--- a/crates/ui-egui/icons/discord.svg
++++ /dev/null
+@@ -1,3 +0,0 @@
+-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" width="20" height="20">
+-  <path d="M3 6 L7 3.5 L13 3.5 L17 6 L17.5 14 L13.5 16.5 L6.5 16.5 L2.5 14 Z M6 10.5 A1.5 1.5 0 1 0 9 10.5 A1.5 1.5 0 1 0 6 10.5 Z M11 10.5 A1.5 1.5 0 1 0 14 10.5 A1.5 1.5 0 1 0 11 10.5 Z" fill="#1E6FD9" class="accent" fill-rule="evenodd"/>
+-</svg>
+diff --git a/crates/ui-egui/icons/discordPill.svg b/crates/ui-egui/icons/discordPill.svg
+deleted file mode 100644
+index e17b06c9c..000000000
+--- a/crates/ui-egui/icons/discordPill.svg
++++ /dev/null
+@@ -1,3 +0,0 @@
+-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" width="20" height="20">
+-  <path d="M3 6 L7 3.5 L13 3.5 L17 6 L17.5 14 L13.5 16.5 L6.5 16.5 L2.5 14 Z M6 10.5 A1.5 1.5 0 1 0 9 10.5 A1.5 1.5 0 1 0 6 10.5 Z M11 10.5 A1.5 1.5 0 1 0 14 10.5 A1.5 1.5 0 1 0 11 10.5 Z" fill="currentColor" fill-rule="evenodd"/>
+-</svg>
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index b882e80d3..342cafd26 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -1003,10 +1003,6 @@ impl WordApp {
+                         .into(),
+                 ));
+             }
+-            "ui.discord" => {
+-                self.canvas.open_url = Some("https://discord.gg/artcraft".into());
+-                json!({})
+-            }
+             "ui.caretAnimation" => {
+                 // File › Options › Advanced › Animation: `value` true or false turns the caret's
+                 // glide and fading blink on or off; no value reads it.
+@@ -1140,7 +1136,7 @@ impl WordApp {
+                     _ => "",
+                 };
+                 let msg = match e.text() {
+-                    Some(text) => i18n::fmt(tl!(text.english), &[("app", "WordCraft"), ("error", detail)]),
++                    Some(text) => i18n::fmt(tl!(text.english), &[("app", crate::APP.name), ("error", detail)]),
+                     None => i18n::fmt(tl!("Couldn't make WordCraft the default: {error}"), &[("error", detail)]),
+                 };
+                 self.status(msg.clone());
+@@ -1424,7 +1420,6 @@ pub(crate) fn works_without_document(id: &str) -> bool {
+             | "ui.printCancel"
+             | "ui.fileBrowser"
+             | "ui.makeDefaultApp"
+-            | "ui.discord"
+             | "ui.caretAnimation"
+             | "ui.startScreen"
+             | "ui.citations.provider"
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index 0242d0830..3ab8cac54 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -36,7 +36,7 @@ impl WordApp {
+     }
+ 
+     fn post_status(&mut self, text: String, ms: f64, tone: Tone) {
+-        self.status = Some(Status { text, until: monotonic_ms() + ms, tone });
++        self.status = Some(Status { text: crate::i18n::named_text(&text), until: monotonic_ms() + ms, tone });
+     }
+ 
+     /// The message the status bar shows now, until its time is up.
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index c7c491f42..55ebe6a86 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -160,7 +160,6 @@ fn activated<K, E>(events: Vec<CollectionEvent<K, E>>) -> Vec<K> {
+ struct MenuChoice {
+     page: RefCell<Option<&'static str>>,
+     about: Cell<bool>,
+-    discord: Cell<bool>,
+ }
+ 
+ /// The File page, shown in the shell's page slot: the side menu and the active page. Without a
+@@ -190,10 +189,9 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+     let page_band = (band - craft::ui::contract::pad_of(&craft::ui::runtime::env::Env::of(ui).tokens, Pad::Page)).max(0.0);
+     let choice = MenuChoice::default();
+     let current = app.ui.backstage_page.clone();
+-    let show_discord = app.ui.show_discord;
+     // The row starts at the reading start, so the side menu is at the right in a mirrored interface.
+     let _ = Row::new().fill().show(ui, |ui, _| {
+-        side_menu(ui, band, &current, has_document, show_discord, &choice);
++        side_menu(ui, band, &current, has_document, &choice);
+         let print = current == "print";
+         // Stacked rows' spacing between a page's controls, as production's (Browse… over Browse in WordCraft…).
+         // The page stands on the window's background (production's `t.ribbon`, #f9f9f9 light), not the white panel,
+@@ -214,9 +212,6 @@ pub(crate) fn show(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+     if choice.about.get() {
+         let _ = crate::dialogs::open(app, "about", &json!({}));
+     }
+-    if choice.discord.get() {
+-        let _ = app.run("ui.discord", json!({}));
+-    }
+ }
+ 
+ /// The active page's body.
+@@ -240,9 +235,8 @@ fn page_body(ui: &mut Ui, app: &mut WordApp, page: &str) {
+ }
+ 
+ /// The side menu: Back, one button per page (the page buttons are one inspected region, from which
+-/// the keytips take their rects), then About and the community link unless the user turned the
+-/// community button off, as the title bar's pill does.
+-fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_discord: bool, choice: &MenuChoice) {
++/// the keytips take their rects), then About.
++fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, choice: &MenuChoice) {
+     // At least the side menu's width and as tall as the window, About at its foot (production's 200 pt full-height
+     // rail); its rows are the side menu place's (production's 38 pt rows of 14 pt names).
+     let _ = Stack::new()
+@@ -266,15 +260,15 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
+                 },
+             );
+         })
+-        // The community link above About, both at the reading start, as production's bottom links: rows of the side
+-        // menu place too, so they read in the rail's white ink over the brand colour, not a panel button's dark ink.
++        // About at the reading start, as production's bottom links: a row of the side menu place too, so it reads in
++        // the rail's white ink over the brand colour, not a panel button's dark ink.
+         .footer(move |ui, _| {
+             with_env(
+                 ui,
+                 |overrides| {
+                     overrides.values.set(ControlPlace::SideMenu);
+                 },
+-                |ui| footer_links(ui, show_discord, choice),
++                |ui| footer_links(ui, choice),
+             );
+         })
+         .show(ui, |ui, _| {
+@@ -291,20 +285,8 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
+         });
+ }
+ 
+-/// The side menu's foot: the community link (unless the user turned it off) above About.
+-fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
+-    if show_discord
+-        && clicked(
+-            &Button::new(label("Discord community"))
+-                .id_salt("backstage-discord")
+-                .variant(Variant::GHOST)
+-                .sizing(Sizing::FillWidth)
+-                .align(HAlign::Start)
+-                .show(ui),
+-        )
+-    {
+-        choice.discord.set(true);
+-    }
++/// The side menu's foot: About.
++fn footer_links(ui: &mut Ui, choice: &MenuChoice) {
+     if clicked(
+         &Button::new(label("About")).id_salt("backstage-about").variant(Variant::GHOST).sizing(Sizing::FillWidth).align(HAlign::Start).show(ui),
+     ) {
+diff --git a/crates/ui-egui/src/backstage/tests.rs b/crates/ui-egui/src/backstage/tests.rs
+index e96cbf102..e0f7432c1 100644
+--- a/crates/ui-egui/src/backstage/tests.rs
++++ b/crates/ui-egui/src/backstage/tests.rs
+@@ -827,8 +827,6 @@ fn about_stays_at_the_bottom_of_a_side_menu_that_fits() {
+     assert!(about.max.y <= 900.0, "About is inside the window: {about:?}");
+     // The menu is as tall as the window, so its footer is at the window's foot, not under Options.
+     assert!(about.max.y > 820.0, "About is at the foot of the window: {about:?}");
+-    let discord = h.get_by_label("Discord community").rect();
+-    assert!(discord.max.y <= about.min.y + 1.0, "the community link is above About: {discord:?} {about:?}");
+     assert!((about.min.x - options.min.x).abs() < 1.0 && about.width() > 80.0, "About spans the menu: {about:?}");
+     assert!((about.min.x - options.min.x).abs() < 1.0, "in the same column: {about:?} {options:?}");
+ }
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index 262eb3747..6d07a9649 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -326,7 +326,6 @@ impl WordApp {
+         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
+         self.ui.language.hash(&mut h);
+         self.ui.quick_access_toolbar.hash(&mut h);
+-        self.ui.show_discord.hash(&mut h);
+         self.ui.backstage.hash(&mut h);
+         self.chrome.title_fit.step().hash(&mut h);
+         self.chrome.focus_tick.hash(&mut h);
+diff --git a/crates/ui-egui/src/chrome/tests.rs b/crates/ui-egui/src/chrome/tests.rs
+index c59709588..44eee0a3b 100644
+--- a/crates/ui-egui/src/chrome/tests.rs
++++ b/crates/ui-egui/src/chrome/tests.rs
+@@ -517,11 +517,10 @@ fn the_asian_box_names_the_face_cjk_text_gets_even_for_a_font_latin_text_uses()
+     assert_eq!(a.east_asian_font_box_warning(gone, "JetBrains Mono"), want);
+ }
+ 
+-/// The whole app at `width` × 700 with the interface at `percent`, Discord shown, a selection over a document with
++/// The whole app at `width` × 700 with the interface at `percent`, a selection over a document with
+ /// Track Changes on, past the frames the fonts need.
+ fn narrow_harness(width: f32, percent: u16) -> egui_kittest::Harness<'static, WordApp> {
+     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Several words here")), crate::Services::default());
+-    a.ui.show_discord = true;
+     a.run("ui.interfaceSize", json!({"percent": percent})).unwrap();
+     a.run("review.trackChanges", json!({"value": true})).unwrap();
+     a.run("select.all", json!({})).unwrap();
+@@ -958,165 +957,6 @@ fn ribbon_and_chrome_buttons_have_responsive_hover_lighting_and_contrast() {
+     }
+ }
+ 
+-/// #7311: the title bar's Discord community button keeps its solid accent fill and contrasting
+-/// `on_strong` icon/label in both wide (pill with label) and narrow (compact icon-only) windows,
+-/// across Light and Dark themes, and still dispatches `ui.discord` when clicked.
+-#[test]
+-fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narrow_windows() {
+-    use egui::accesskit::Role;
+-
+-    fn to_color32(rgba: craft::theme::Rgba) -> egui::Color32 {
+-        egui::Color32::from(craft::theme::Srgba::from(rgba))
+-    }
+-
+-    for theme in ["light", "dark"] {
+-        for (width, expect_compact) in [(1440.0_f32, false), (520.0_f32, true)] {
+-            let mut a = new_app();
+-            a.ui.show_discord = true;
+-            a.run("ui.theme", json!({"value": theme})).unwrap();
+-            let mut h = crate::test_harness::builder().with_size(egui::vec2(width, 700.0)).build_ui_state(app_frame, a);
+-            crate::test_harness::frames(&mut h, 10);
+-
+-            let node = h.get_by_role_and_label(Role::Button, "Discord");
+-            let rect = node.rect();
+-            assert!(rect.is_positive(), "{theme} {width}: Discord button must be laid out");
+-            if expect_compact {
+-                assert!(rect.width() <= rect.height() + 4.0, "{theme} {width}: expected compact icon-only Discord button, got {rect:?}");
+-            } else {
+-                assert!(rect.width() > rect.height() + 10.0, "{theme} {width}: expected full labelled Discord pill, got {rect:?}");
+-            }
+-
+-            let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+-            let accent_strong = to_color32(env.tokens.color.accent.strong);
+-            let on_strong = to_color32(env.tokens.color.text.on_strong);
+-
+-            let mut shapes = Vec::new();
+-            collect_shapes(&h.output().shapes, &mut shapes);
+-
+-            let bg = shapes.iter().find_map(|s| match s {
+-                egui::Shape::Rect(r)
+-                    if (r.rect.min.x - rect.min.x).abs() <= 1.5
+-                        && (r.rect.max.x - rect.max.x).abs() <= 1.5
+-                        && (r.rect.min.y - rect.min.y).abs() <= 1.5
+-                        && (r.rect.max.y - rect.max.y).abs() <= 1.5
+-                        && r.fill != egui::Color32::TRANSPARENT =>
+-                {
+-                    Some(r)
+-                }
+-                _ => None,
+-            });
+-            let bg = bg.unwrap_or_else(|| panic!("{theme} {width}: expected a filled background rect for Discord button {rect:?}"));
+-            assert_eq!(bg.fill, accent_strong, "{theme} {width}: Discord button fill should be accent.strong");
+-            if !expect_compact {
+-                let min_pill_radius = (rect.height() / 2.0 - 1.5).floor().max(0.0) as u8;
+-                assert!(
+-                    bg.corner_radius.nw >= min_pill_radius,
+-                    "{theme} {width}: wide Discord button should have pill corners (>= {min_pill_radius}), got {:?}",
+-                    bg.corner_radius
+-                );
+-            }
+-
+-            let icon_tinted_on_strong = shapes.iter().any(|s| match s {
+-                egui::Shape::Mesh(mesh) => {
+-                    let bounds = mesh.calc_bounds();
+-                    rect.expand(1.5).contains_rect(bounds) && !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == on_strong)
+-                }
+-                _ => false,
+-            });
+-            assert!(
+-                icon_tinted_on_strong,
+-                "{theme} {width}: Discord icon inside {rect:?} must paint in text.on_strong ({on_strong:?}), not accent ink"
+-            );
+-
+-            if !expect_compact {
+-                let has_label = shapes.iter().any(|s| match s {
+-                    egui::Shape::Text(t) => rect.expand(1.5).contains_rect(s.visual_bounding_rect()) && t.galley.text() == "Discord",
+-                    _ => false,
+-                });
+-                assert!(has_label, "{theme} {width}: wide Discord pill must paint its \"Discord\" label");
+-            }
+-
+-            // Clicking the button dispatches `ui.discord` and opens the community URL.
+-            h.get_by_role_and_label(Role::Button, "Discord").click();
+-            let mut opened = None;
+-            for _ in 0..4 {
+-                crate::test_harness::step(&mut h);
+-                for cmd in &h.output().platform_output.commands {
+-                    if let egui::OutputCommand::OpenUrl(url) = cmd {
+-                        opened = Some(url.url.clone());
+-                    }
+-                }
+-            }
+-            assert_eq!(
+-                opened.as_deref(),
+-                Some("https://discord.gg/artcraft"),
+-                "{theme} {width}: clicking the Discord button should open the community URL"
+-            );
+-        }
+-    }
+-}
+-
+-/// #7445: the title bar's Discord community button uses the dedicated single-ink `discordPill` icon
+-/// with `on_strong` contrast over the solid accent pill, while the ribbon's Review › Help › Community
+-/// Discord button retains the branded `discord` icon with `class="accent"` ink.
+-#[test]
+-fn discord_icons_distinguish_title_bar_pill_and_ribbon_accent() {
+-    use egui::accesskit::Role;
+-
+-    fn to_color32(rgba: craft::theme::Rgba) -> egui::Color32 {
+-        egui::Color32::from(craft::theme::Srgba::from(rgba))
+-    }
+-
+-    for theme in ["light", "dark"] {
+-        let mut a = new_app();
+-        a.ui.show_discord = true;
+-        a.ui.language = "en".into();
+-        a.run("ui.theme", json!({"value": theme})).unwrap();
+-        a.run("ui.tab", json!({"tab": "Help"})).unwrap();
+-
+-        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 700.0)).build_ui_state(app_frame, a);
+-        crate::test_harness::frames(&mut h, 6);
+-
+-        let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+-        let on_strong = to_color32(env.tokens.color.text.on_strong);
+-        let accent_solid = to_color32(env.tokens.color.accent.solid);
+-
+-        let mut shapes = Vec::new();
+-        collect_shapes(&h.output().shapes, &mut shapes);
+-
+-        // 1. Title-bar button uses discordPill icon (single-ink text.on_strong).
+-        let title_bar_node = h.get_by_role_and_label(Role::Button, "Discord");
+-        let title_bar_rect = title_bar_node.rect();
+-        assert!(title_bar_rect.is_positive(), "{theme}: Title-bar Discord button must be laid out");
+-
+-        let title_bar_icon_on_strong = shapes.iter().any(|s| match s {
+-            egui::Shape::Mesh(mesh) => {
+-                let bounds = mesh.calc_bounds();
+-                title_bar_rect.expand(1.5).contains_rect(bounds) && !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == on_strong)
+-            }
+-            _ => false,
+-        });
+-        assert!(title_bar_icon_on_strong, "{theme}: Title-bar Discord icon inside {title_bar_rect:?} must paint in text.on_strong ({on_strong:?})");
+-
+-        // 2. Ribbon Help › Community Discord button uses discord icon with class="accent".
+-        let ribbon_node = h
+-            .query_all_by_role(Role::Button)
+-            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Discord")) && n.rect() != title_bar_rect)
+-            .expect("Ribbon Community Discord button");
+-        let ribbon_rect = ribbon_node.rect();
+-        assert!(ribbon_rect.is_positive(), "{theme}: Ribbon Community Discord button must be laid out");
+-
+-        let ribbon_icon_accent = shapes.iter().any(|s| match s {
+-            egui::Shape::Mesh(mesh) => {
+-                let bounds = mesh.calc_bounds();
+-                ribbon_rect.expand(1.5).contains_rect(bounds) && !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == accent_solid)
+-            }
+-            _ => false,
+-        });
+-        assert!(ribbon_icon_accent, "{theme}: Ribbon Community Discord icon inside {ribbon_rect:?} must paint in accent.solid ({accent_solid:?})");
+-    }
+-}
+-
+ /// #7319: view mode toggle buttons (Read Mode, Print Layout, Web Layout) in the status bar are grouped
+ /// with `Gap::Item` intra-group spacing, separated from Focus and Zoom controls via `Gap::Section`.
+ /// The Zoom slider has size `ControlSize::Md`, giving its thumb a 14 pt grab affordance matching sibling `IconButton`s.
+diff --git a/crates/ui-egui/src/chrome/title_bar.rs b/crates/ui-egui/src/chrome/title_bar.rs
+index 34636adb3..855aeb7ab 100644
+--- a/crates/ui-egui/src/chrome/title_bar.rs
++++ b/crates/ui-egui/src/chrome/title_bar.rs
+@@ -1,4 +1,4 @@
+-//! The title bar: AutoSave, the Quick Access Toolbar, the document title, search, community and account.
++//! The title bar: AutoSave, the Quick Access Toolbar, the document title, search and account.
+ 
+ use std::cell::RefCell;
+ 
+@@ -6,10 +6,7 @@ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+ use craft::menu::RibbonMenuRequest;
+ use craft::review::ui::Avatar;
+-use craft::theme::variant::Tone;
+-use craft::theme::{ControlSize, CustomVariant, Emphasis, RadiusStep, Tokens, Variant, VariantLook};
+-use craft::ui::buttons::button::ButtonStyleKey;
+-use craft::ui::buttons::icon_button::IconButtonStyleKey;
++use craft::theme::ControlSize;
+ use craft::ui::buttons::{Button, IconButton};
+ use craft::ui::choice::Switch;
+ use craft::ui::contract::{AfterInk, Bind, BodyCx, Props as _, Show as _, ShowCollection as _, ShowContainer as _, TooltipSpec, Trigger};
+@@ -258,45 +255,10 @@ fn qat_menu(app: &mut WordApp, ui: &mut Ui) -> egui::Rect {
+     out.response.rect
+ }
+ 
+-/// Solid accent pill look for the full title bar Discord button (#656, #7311).
+-fn discord_pill_look(tokens: &Tokens) -> VariantLook {
+-    VariantLook::of(Emphasis::Solid, Tone::Accent, tokens).radius(RadiusStep::Pill)
+-}
+-
+-/// Solid accent look for the compact icon-only Discord button when the title bar narrows (#5886, #7311).
+-fn discord_icon_look(tokens: &Tokens) -> VariantLook {
+-    VariantLook::of(Emphasis::Solid, Tone::Accent, tokens)
+-}
+-
+-const DISCORD_PILL: CustomVariant = CustomVariant::new::<ButtonStyleKey>("wordcraft.discord-pill", discord_pill_look);
+-const DISCORD_ICON: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wordcraft.discord-icon", discord_icon_look);
+-
+-/// Search, the community button and the account, at the end of the bar; returns the rect they took. In a narrow
+-/// window they give way by `step` (#5886, as the old bar's fit): at 1 the Discord button drops its label, at 2 the
+-/// search shows its magnifier alone as well.
++/// Search and the account, at the end of the bar; returns the rect they took. In a narrow window the search shows its
++/// magnifier alone, at `step` 2 (#5886, as the old bar's fit).
+ fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
+     let mut rects = vec![super::search::show(app, ui, step >= 2)];
+-    if app.ui.show_discord {
+-        let tip = TooltipSpec::new(tl!("Join the ArtCraft community on Discord").to_string());
+-        let clicked = if step >= 1 {
+-            let out = IconButton::new(IconId::new("discordPill"))
+-                .label(tl!("Discord").to_string())
+-                .variant(Variant::Custom(DISCORD_ICON))
+-                .glyphs(GlyphRole::Tool)
+-                .tooltip(tip)
+-                .show(ui);
+-            rects.push(out.response.rect);
+-            out.response.clicked()
+-        } else {
+-            let out =
+-                Button::new(tl!("Discord").to_string()).icon(IconId::new("discordPill")).variant(Variant::Custom(DISCORD_PILL)).tooltip(tip).show(ui);
+-            rects.push(out.response.rect);
+-            out.clicked()
+-        };
+-        if clicked {
+-            let _ = app.run("ui.discord", json!({}));
+-        }
+-    }
+     let initials: String = app.session.user_initials().chars().take(2).collect();
+     let out = Avatar::new(app.session.author.clone())
+         .initials(initials)
+diff --git a/crates/ui-egui/src/credits.rs b/crates/ui-egui/src/credits.rs
+index a104ca923..941dc5aaf 100644
+--- a/crates/ui-egui/src/credits.rs
++++ b/crates/ui-egui/src/credits.rs
+@@ -1,220 +1,60 @@
+-//! The About window's credits: every contributor (GitHub login always; display and real names only
+-//! with recorded consent) and the AI models that helped. The tables are baked into the binary by
+-//! build.rs from contributors/contributors.json; nothing is
+-//! read at run time.
+-
+-use std::borrow::Cow;
+-
+-use craft::ui::patterns::form_dialogs::{
+-    AboutInfo, AboutLayout, AboutLink, AboutTab, Contributor as ContributorCredit, Credits, HostedAbout, ModelCredit,
+-};
+-
+-use crate::language_packs::language_data_tab;
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct Contributor {
+-    pub login: &'static str,
+-    pub display_name: Option<&'static str>,
+-    pub real_name: Option<&'static str>,
+-    pub prs: u64,
+-    pub commits: u64,
+-    pub lines_added: u64,
+-    pub lines_deleted: u64,
+-    pub binary_added: u64,
+-    pub binary_deleted: u64,
+-    /// ISO 8601 UTC; empty for someone credited only through a merged PR.
+-    pub first_commit: &'static str,
+-    pub last_commit: &'static str,
+-}
+-
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct Model {
+-    pub company: &'static str,
+-    pub model: &'static str,
+-    pub version: &'static str,
+-    pub commits: u64,
+-    pub lines_added: u64,
+-    pub lines_deleted: u64,
+-}
+-
+-include!(concat!(env!("OUT_DIR"), "/credits.rs"));
+-
+-/// The baked contributor and model tables as the About dialog's credits. A name is only present where
+-/// build.rs recorded consent for it; the profile link is the contributor's GitHub page.
+-pub fn credits() -> Credits {
+-    let contributors: Vec<ContributorCredit> = CONTRIBUTORS
+-        .iter()
+-        .map(|c| {
+-            let mut credit = ContributorCredit::new(c.login)
+-                .profile(Cow::Owned(format!("https://github.com/{}", c.login)))
+-                .counts(c.prs, c.commits)
+-                .lines(c.lines_added, c.lines_deleted)
+-                .binary(c.binary_added, c.binary_deleted)
+-                .active(c.first_commit, c.last_commit);
+-            if let Some(name) = c.display_name {
+-                credit = credit.display_name(name);
+-            }
+-            if let Some(name) = c.real_name {
+-                credit = credit.real_name(name);
+-            }
+-            credit
+-        })
+-        .collect();
+-    let models: Vec<ModelCredit> =
+-        MODELS.iter().map(|m| ModelCredit::new(m.company, m.model, m.version).work(m.commits, m.lines_added, m.lines_deleted)).collect();
+-    Credits::new(contributors, models, TOTAL_COMMITS)
+-}
+-
+-/// The About tab's contents: name, blurb, version and build, and the project links in the old About's order (site,
+-/// Discord, source), one to a line. A Nightly window names its channel, its exact feed version
+-/// and commit, and offers a link to report a problem.
+-pub fn about_info() -> AboutInfo {
+-    about_info_for(crate::os_window::identity(), option_env!("WORDCRAFT_BUILD_SHA"))
+-}
+-
+-/// The About tab's three lines for `identity`: (name, blurb, version line). A Nightly window's
+-/// are English only: they are not one of the stable catalogs' strings.
+-fn about_text(identity: crate::os_window::LaunchIdentity, commit: Option<&str>) -> (String, String, String) {
+-    match identity {
+-        crate::os_window::LaunchIdentity::NightlyV1 => {
+-            let version = option_env!("WORDCRAFT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+-            let commit = commit.filter(|value| !value.is_empty()).unwrap_or("unavailable");
+-            (
+-                crate::os_window::name_for(identity).to_string(),
+-                "A free, open-source word processor written from scratch in Rust.\nPart of the Crafting Apps from the ArtCraft team.".to_string(),
+-                format!("{version}\nCommit: {commit}"),
+-            )
+-        }
+-        crate::os_window::LaunchIdentity::Stable => {
+-            let build = commit.map(|s| s.get(..8).unwrap_or(s)).unwrap_or(tl!("development build"));
+-            // The dialog's own "Version {version}" words the line, so this is the number and the build only.
+-            let version = crate::i18n::fmt(tl!("{version} ({build})"), &[("version", env!("CARGO_PKG_VERSION")), ("build", build)]);
+-            (
+-                tl!("WordCraft").to_string(),
+-                tl!("A free, open-source word processor written from scratch in Rust.\nPart of the Crafting Apps from the ArtCraft team.")
+-                    .to_string(),
+-                version.to_string(),
+-            )
+-        }
+-    }
+-}
+-
+-fn about_info_for(identity: crate::os_window::LaunchIdentity, commit: Option<&str>) -> AboutInfo {
+-    let (name, blurb, version) = about_text(identity, commit);
+-    if identity == crate::os_window::LaunchIdentity::NightlyV1 {
+-        return AboutInfo::new(name, blurb, version)
+-            .links([
+-                AboutLink::new("getartcraft.com/apps/wordcraft".to_string(), "https://getartcraft.com/apps/wordcraft"),
+-                AboutLink::new("Join us on Discord: discord.gg/artcraft".to_string(), "https://discord.gg/artcraft"),
+-                AboutLink::new("Source code: github.com/storytold/wordcraft".to_string(), "https://github.com/storytold/wordcraft"),
+-                // Opens only after a click; nothing is collected or sent automatically.
+-                AboutLink::new("Report a problem".to_string(), "https://github.com/storytold/wordcraft/issues"),
+-            ])
+-            .built_with("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.".to_string());
+-    }
+-    AboutInfo::new(name, blurb, version)
+-        .links([
+-            AboutLink::new(tl!("getartcraft.com/apps/wordcraft").to_string(), "https://getartcraft.com/apps/wordcraft"),
+-            AboutLink::new(tl!("Join us on Discord: discord.gg/artcraft").to_string(), "https://discord.gg/artcraft"),
+-            AboutLink::new(tl!("Source code: github.com/storytold/wordcraft").to_string(), "https://github.com/storytold/wordcraft"),
+-        ])
+-        .built_with(tl!("MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the WordCraft contributors.").to_string())
+-}
+-
+-/// The About dialog opened on `tab`, with the Language data tab after Models (`AboutTab::App(0)`). The name
+-/// table of the dialogs opens it for `about`, `contributors`, `models` and `languageData`.
+-pub(crate) fn about(tab: AboutTab) -> HostedAbout {
+-    // PLAN: assumed `HostedAbout::layout(self, AboutLayout) -> Self` (look-dialogs-b framework fix)
+-    HostedAbout::new(about_info(), credits()).app_tab(language_data_tab()).tab(tab).layout(AboutLayout::Listed)
+-}
+-
+-/// A Nightly window's About names its channel, keeps the full feed version and commit, invents
+-/// nothing when the commit is missing, and adds the report link the stable About does not have.
+-#[cfg(test)]
+-mod nightly_about_tests {
+-    use crate::os_window::LaunchIdentity;
+-
+-    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+-
+-    #[test]
+-    fn nightly_about_names_the_channel_and_keeps_the_full_version_and_commit() {
+-        let (name, blurb, version) = super::about_text(LaunchIdentity::NightlyV1, Some(COMMIT));
+-        assert_eq!(name, "WordCraft Nightly");
+-        assert!(blurb.contains("word processor"));
+-        let package = option_env!("WORDCRAFT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+-        assert_eq!(version, format!("{package}\nCommit: {COMMIT}"));
+-    }
+-
+-    #[test]
+-    fn nightly_about_invents_no_provenance_when_the_commit_is_missing() {
+-        for commit in [None, Some("")] {
+-            let (_, _, version) = super::about_text(LaunchIdentity::NightlyV1, commit);
+-            assert!(version.ends_with("\nCommit: unavailable"), "{version}");
+-        }
+-    }
+-
+-    #[test]
+-    fn only_the_nightly_about_offers_the_report_link_and_the_stable_name_is_unchanged() {
+-        let nightly = super::about_info_for(LaunchIdentity::NightlyV1, Some(COMMIT));
+-        assert!(nightly.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft/issues"));
+-        let stable = super::about_info_for(LaunchIdentity::Stable, Some(COMMIT));
+-        assert!(!stable.links.iter().any(|link| link.url == "https://github.com/storytold/wordcraft/issues"));
+-        let (name, _, _) = super::about_text(LaunchIdentity::Stable, Some(COMMIT));
+-        assert_eq!(name, "WordCraft");
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use std::cell::RefCell;
+-    use std::rc::Rc;
+-
+-    use craft::ui::contract::Role;
+-    use craft::ui::dialog::DialogHost;
+-    use craft::ui::testing::Fixture;
+-
+-    use super::*;
+-
+-    fn column_header(fixture: &Fixture, label: &str) -> egui::Rect {
+-        fixture
+-            .by_role(Role::COLUMN_HEADER)
+-            .into_iter()
+-            .find(|cell| fixture.tree().name_of(cell.node) == Some(label))
+-            .unwrap_or_else(|| panic!("missing column header {label:?}"))
+-            .rect
+-    }
+-
+-    fn table_rect(fixture: &Fixture) -> egui::Rect {
+-        fixture.by_role(Role::TABLE).first().expect("the credits table shows").rect
+-    }
+-
+-    /// Verifies that WordCraft's `about(AboutTab::Models)` (`AboutLayout::Listed` with the baked
+-    /// `MODELS` table) fits within the dialog and refits its `Company` column when narrowed.
+-    /// The original drag-then-content-change refit check (#5588) belongs in `craft-libs` and is
+-    /// tracked in `storytold/craft-libs#3372`.
+-    #[test]
+-    fn models_table_refits_to_narrower_window() {
+-        let wide = egui::vec2(1400.0, 800.0);
+-        let narrow = egui::vec2(660.0, 800.0);
+-
+-        let host = Rc::new(RefCell::new(DialogHost::new()));
+-        let shown_host = Rc::clone(&host);
+-        let mut fixture = Fixture::new(move |ui| shown_host.borrow_mut().run(ui));
+-        fixture.room(wide);
+-        host.borrow_mut().open(about(AboutTab::Models));
+-        fixture.settle();
+-
+-        let wide_table = table_rect(&fixture);
+-        let wide_company = column_header(&fixture, "Company");
+-        let wide_last = column_header(&fixture, "Lines +/\u{2212}");
+-        assert!(wide_last.right() <= wide_table.right() + 1.0, "the table opens fitted to the dialog: {wide_last:?} in {wide_table:?}");
+-
+-        fixture.room(narrow).settle();
+-        let slim_table = table_rect(&fixture);
+-        let slim_company = column_header(&fixture, "Company");
+-        let slim_last = column_header(&fixture, "Lines +/\u{2212}");
+-        assert!(slim_table.width() < wide_table.width() - 1.0, "hosted About shrinks with window: {slim_table:?} vs {wide_table:?}");
+-        assert!(slim_company.width() < wide_company.width() - 1.0, "hosted About refits its Company column: {slim_company:?} vs {wide_company:?}");
+-        assert!(slim_last.right() <= slim_table.right() + 1.0, "the narrower table still fits its last column: {slim_last:?} in {slim_table:?}");
++//! The About box: what this program is, the version it is built from and where it comes from.
++//!
++//! It is a modified build of WordCraft and says so in words, with the address of the original. The original's
++//! contributor lists, links and marks are not carried (docs/brand/LICENSE-brand.txt, "Forks and modified versions").
++
++use craft::ui::buttons::Link;
++use craft::ui::contract::{Pad, Show as _, ShowContainer as _};
++use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
++use craft::ui::display::{Shade, Text};
++use craft::ui::layout_components::Stack;
++use craft::ui::sections::{DialogRole, FooterButton};
++use craft::ui::style::TypeRole;
++use egui::Ui;
++
++/// Where the original's source is.
++const UPSTREAM_URL: &str = "https://github.com/storytold/wordcraft";
++
++/// The About box on the dialog host.
++#[derive(Default)]
++pub(crate) struct About {
++    /// The address clicked in this pass, for the app to open.
++    link: Option<&'static str>,
++}
++
++impl About {
++    /// The address clicked since the last call.
++    pub(crate) fn take_link(&mut self) -> Option<&'static str> {
++        self.link.take()
++    }
++}
++
++impl StackDialog for About {
++    type Result = ();
++
++    fn id(&self) -> DialogId {
++        dialog_id("about")
++    }
++
++    fn key(&self) -> Option<&str> {
++        Some("about")
++    }
++
++    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
++        let link = &mut self.link;
++        let shown =
++            Dialog::new(tl!("About")).close_on_enter(true).buttons([FooterButton::new(tl!("Close"), DialogRole::Cancel)]).show(ui, |ui, _| {
++                Stack::new().pad(Pad::Regular).show(ui, |ui, _| {
++                    Text::new(crate::APP.name).role(TypeRole::Heading).show(ui);
++                    Text::new(tl!("A word processor.")).show(ui);
++                    Text::new(crate::i18n::fmt(tl!("Based on {name} {version}, MIT OR Apache-2.0."), &[("name", "WordCraft"), ("version", env!("CARGO_PKG_VERSION"))]))
++                        .show(ui);
++                    if Link::new("github.com/storytold/wordcraft").url(UPSTREAM_URL).show(ui).clicked() {
++                        *link = Some(UPSTREAM_URL);
++                    }
++                    Text::new(tl!("This is a modified version. The original's authors neither made nor endorse it.")).shade(Shade::Faint).show(ui);
++                });
++            });
++        shown.output.closed.map(|_| DialogResult::Ok(()))
+     }
+ }
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index f7fddb121..e26e2d702 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -3,7 +3,6 @@
+ //! same result without the dialog.
+ 
+ use craft::ui::dialog::DialogId;
+-use craft::ui::patterns::form_dialogs::AboutTab;
+ use serde_json::Value;
+ 
+ use crate::WordApp;
+@@ -50,10 +49,7 @@ pub fn open(app: &mut WordApp, name: &str, params: &Value) -> Option<DialogId> {
+ /// The name table: the one place a dialog name picks its module. `parent` is the dialog the new one opens over.
+ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
+     match name {
+-        "about" => host::open_about(app, AboutTab::About),
+-        "contributors" => host::open_about(app, AboutTab::Contributors),
+-        "models" => host::open_about(app, AboutTab::Models),
+-        "languageData" => host::open_about(app, AboutTab::App(0)),
++        "about" => host::open_about(app),
+         // The Restrict Editing pane is the one name that is not a dialog.
+         "restrictEditing" => {
+             app.restrict.open = true;
+diff --git a/crates/ui-egui/src/dialogs/host.rs b/crates/ui-egui/src/dialogs/host.rs
+index fb61ef4c4..c33d2a125 100644
+--- a/crates/ui-egui/src/dialogs/host.rs
++++ b/crates/ui-egui/src/dialogs/host.rs
+@@ -10,7 +10,7 @@ use craft::color_ui::ui::{ColorPickerDialog, ColorPickerTab};
+ use craft::ui::contract::{Bind, FieldLayout, ShowContainer as _};
+ use craft::ui::dialog::{ChildDialog, DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
+ use craft::ui::form::Field;
+-use craft::ui::patterns::form_dialogs::{AboutTab, FormButtons, FormCx, FormDialog, HostedAbout};
++use craft::ui::patterns::form_dialogs::{FormButtons, FormCx, FormDialog};
+ use craft::ui::runtime::env::Label;
+ use craft::ui::sections::FooterButton;
+ use egui::{Context, Ui};
+@@ -129,20 +129,18 @@ pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
+     }
+ }
+ 
+-/// Opens the About dialog on `tab`. A second About while one is open opens nothing: the first keeps the input.
+-pub(crate) fn open_about(app: &mut WordApp, tab: AboutTab) -> Option<DialogId> {
+-    // PLAN: assumed `credits::about(tab: AboutTab) -> HostedAbout` (chrome-w12)
+-    let about = crate::credits::about(tab);
+-    let id = app.dialog_host.open_unless_open(about).ok()?;
++/// Opens the About box. A second About while one is open opens nothing: the first keeps the input.
++pub(crate) fn open_about(app: &mut WordApp) -> Option<DialogId> {
++    let id = app.dialog_host.open_unless_open(crate::credits::About::default()).ok()?;
+     register(app, id, &[DialogHooks { prepare: None, settle: about_settle }]);
+     Some(id)
+ }
+ 
+ fn about_settle(app: &mut WordApp, ctx: &Context, id: DialogId) -> Settle {
+-    if let Some(url) = app.dialog_host.get_mut_by_id::<HostedAbout>(id).and_then(HostedAbout::take_link) {
++    if let Some(url) = app.dialog_host.get_mut_by_id::<crate::credits::About>(id).and_then(crate::credits::About::take_link) {
+         ctx.open_url(egui::OpenUrl::new_tab(url));
+     }
+-    if app.dialog_host.take_by_id::<HostedAbout>(id).is_some() { Settle::Done } else { Settle::Keep }
++    if app.dialog_host.take_by_id::<crate::credits::About>(id).is_some() { Settle::Done } else { Settle::Keep }
+ }
+ 
+ /// What the form's body asks the app for in a pass; `settle` answers each.
+diff --git a/crates/ui-egui/src/dialogs/tests.rs b/crates/ui-egui/src/dialogs/tests.rs
+index 8cb54d73b..69efeb509 100644
+--- a/crates/ui-egui/src/dialogs/tests.rs
++++ b/crates/ui-egui/src/dialogs/tests.rs
+@@ -2302,7 +2302,7 @@ fn every_dialog_name_opens_its_dialog_or_none() {
+         let expect = match name {
+             "goto" => "find",
+             // The framework's About dialog keys itself `help.about` whichever tab it opens on.
+-            "about" | "contributors" | "models" | "languageData" => "help.about",
++            "about" => "help.about",
+             "pageBorders" | "shading" => "borders",
+             // Type a New List is the Recipient List dialog started on an empty list.
+             "newRecipientList" => "recipientList",
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index 1fb267f0e..5f2f7b0aa 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -391,7 +391,7 @@ pub fn tc<'a>(context: &str, s: &'a str) -> &'a str {
+ /// [`tc`] in a given language.
+ pub fn trc<'a>(lang: Lang, context: &str, s: &'a str) -> &'a str {
+     let s = display_source(s);
+-    lang.i18n().tc(lang.lang, context, s)
++    named(lang.i18n().tc(lang.lang, context, s))
+ }
+ 
+ /// `s`'s translation for `context` in the current language, with no fallback to the plain row
+@@ -406,7 +406,38 @@ pub fn get<'a>(context: &str, s: &'a str) -> Option<&'a str> {
+ /// `s` in `lang`; strings without a translation come back unchanged.
+ pub fn tr(lang: Lang, s: &str) -> &str {
+     let s = display_source(s);
+-    lang.i18n().t(lang.lang, s)
++    named(lang.i18n().t(lang.lang, s))
++}
++
++/// The original's name, as the source strings and their translations say it.
++const ORIGINAL_NAME: &str = "WordCraft";
++
++/// Most strings [`named`] remembers: the catalogs hold a few dozen that name the app, but an engine message with a
++/// file's name in it comes through here too.
++const MAX_NAMED: usize = 512;
++
++/// A looked-up string with this build's name where it says the original's. The strings keep the original's name in the
++/// code, since they are the catalogs' keys.
++fn named(s: &str) -> &str {
++    if !s.contains(ORIGINAL_NAME) {
++        return s;
++    }
++    static NAMED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, &'static str>>> = LazyLock::new(Default::default);
++    let mut known = NAMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    if let Some(text) = known.get(s) {
++        return text;
++    }
++    if known.len() >= MAX_NAMED {
++        return s;
++    }
++    let text: &'static str = Box::leak(named_text(s).into_boxed_str());
++    known.insert(s.to_string(), text);
++    text
++}
++
++/// [`named`] for a text that isn't looked up: an engine error, a status message.
++pub(crate) fn named_text(s: &str) -> String {
++    s.replace(ORIGINAL_NAME, crate::APP.name)
+ }
+ 
+ /// A style's name as the interface shows it: built-in styles (`Normal`, `Heading 2`, `TOC 3`) in
+diff --git a/crates/ui-egui/src/i18n/audit.rs b/crates/ui-egui/src/i18n/audit.rs
+index 304f6647f..b18c0e9fe 100644
+--- a/crates/ui-egui/src/i18n/audit.rs
++++ b/crates/ui-egui/src/i18n/audit.rs
+@@ -263,9 +263,6 @@ impl<'a> Exempt<'a> {
+             names.extend(row.tags.iter().cloned());
+             names.insert(tag);
+         }
+-        for m in crate::credits::MODELS {
+-            names.extend([m.company, m.model, m.version].map(str::to_string));
+-        }
+         // The spelling/grammar suggestions popup (#3340): dictionary and grammar-rule words, not
+         // interface text.
+         if let Some(sugg) = app.canvas.context_issue.as_ref().and_then(|i| i.get("suggestions")).and_then(Value::as_array) {
+@@ -469,9 +466,6 @@ fn untranslated_interface_text() {
+         "pasteSpecial",
+         "about",
+         "fontDownload",
+-        "contributors",
+-        "models",
+-        "languageData",
+         "insertMergeField",
+         "findRecipient",
+         "mergeRecords",
+@@ -926,8 +920,6 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
+         "pasteSpecial",
+         "about",
+         "fontDownload",
+-        "contributors",
+-        "models",
+         "insertMergeField",
+         "findRecipient",
+         "fieldCode",
+diff --git a/crates/ui-egui/src/icons.rs b/crates/ui-egui/src/icons.rs
+index c3888be0c..f01a45465 100644
+--- a/crates/ui-egui/src/icons.rs
++++ b/crates/ui-egui/src/icons.rs
+@@ -89,8 +89,6 @@ static WORDCRAFT_ICONS_TABLE: &[(&str, &[u8])] = &[
+     ("demote", include_bytes!("../icons/demote.svg")),
+     ("designMode", include_bytes!("../icons/designMode.svg")),
+     ("dictate", include_bytes!("../icons/dictate.svg")),
+-    ("discord", include_bytes!("../icons/discord.svg")),
+-    ("discordPill", include_bytes!("../icons/discordPill.svg")),
+     ("distributeCols", include_bytes!("../icons/distributeCols.svg")),
+     ("distributeRows", include_bytes!("../icons/distributeRows.svg")),
+     ("docPrefs", include_bytes!("../icons/docPrefs.svg")),
+diff --git a/crates/ui-egui/src/language_packs.rs b/crates/ui-egui/src/language_packs.rs
+index c2603adc9..4cee21317 100644
+--- a/crates/ui-egui/src/language_packs.rs
++++ b/crates/ui-egui/src/language_packs.rs
+@@ -21,10 +21,9 @@ use craft::ui::layout::RowAlign;
+ use craft::ui::layout_components::{Row, Stack};
+ use craft::ui::list::{List, ListRow};
+ use craft::ui::notices::{Notice, NoticeAction};
+-use craft::ui::patterns::form_dialogs::AboutAppTab;
+ use craft::ui::runtime::env::{Env, Label};
+ use craft::ui::runtime::windows::WindowHost;
+-use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
++use craft::ui::sections::{DialogRole, FooterButton};
+ use craft::ui::table::Table;
+ use craft::ui::text::TextField;
+ use egui::Ui;
+@@ -45,11 +44,6 @@ pub(crate) fn shown(text: &str, max: usize) -> String {
+     shown_keeping(text, max, false)
+ }
+ 
+-/// [`shown`] keeping line breaks and tabs: a licence's text.
+-fn shown_text(text: &str) -> String {
+-    shown_keeping(text, usize::MAX, true)
+-}
+-
+ /// Most characters of a failure the window shows: the font store's errors can quote the index
+ /// URL or the server's answer, which aren't ours to trust either.
+ const MAX_ERROR: usize = 500;
+@@ -940,38 +934,6 @@ fn settle_picker(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settl
+     Settle::Keep
+ }
+ 
+-/// The licence texts About shows, read again only when the dictionaries change (they can run to
+-/// megabytes).
+-static LICENCES: std::sync::Mutex<Option<(u64, Arc<Vec<(String, String)>>)>> = std::sync::Mutex::new(None);
+-
+-fn licence_texts() -> Arc<Vec<(String, String)>> {
+-    let generation = wordcraft_engine::proof::dictionary_generation();
+-    let mut cached = LICENCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+-    if let Some((g, texts)) = cached.as_ref()
+-        && *g == generation
+-    {
+-        return texts.clone();
+-    }
+-    let texts: Arc<Vec<(String, String)>> =
+-        Arc::new(packs::licence_texts().into_iter().map(|(title, text)| (shown(&title, 200), shown_text(&text))).collect());
+-    *cached = Some((generation, texts.clone()));
+-    texts
+-}
+-
+-/// About › Language data: the full licence text of the embedded English data and of each
+-/// installed pack. The body reads only the static licence texts, so the tab needs no app; the About dialog's tab
+-/// body scrolls, so a long text does not change the dialog's size.
+-pub(crate) fn language_data_tab() -> AboutAppTab {
+-    AboutAppTab::new("languageData", tl!("Language data"), |ui: &mut Ui| {
+-        Text::new(tl!("The spelling and hyphenation data WordCraft uses, and their licences.")).shade(Shade::Faint).show(ui);
+-        for (at, (title, text)) in licence_texts().iter().enumerate() {
+-            GroupBox::new(title.clone(), None).id_salt(("language_data", at)).show(ui, |ui, _| {
+-                Text::new(text.clone()).shade(Shade::Faint).show(ui);
+-            });
+-        }
+-    })
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use std::sync::atomic::Ordering;
+@@ -1296,7 +1258,7 @@ mod tests {
+     fn shown_strips_tag_characters_and_separators() {
+         let name = "Ned\u{E0001}\u{E0041}\u{E007F}erlands\u{2028}\u{2029}";
+         assert_eq!(super::shown(name, 100), "Nederlands");
+-        assert_eq!(super::shown_text("one\u{2028}two\nthree\u{2029}\tfour\u{E0020}"), "onetwo\nthree\tfour");
++        assert_eq!(super::shown_keeping("one\u{2028}two\nthree\u{2029}\tfour\u{E0020}", usize::MAX, true), "onetwo\nthree\tfour");
+         // A cut never splits what's left, and counts characters, not bytes.
+         assert_eq!(super::shown("\u{E0041}ab\u{2028}cd", 3), "ab…");
+     }
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 856fcab49..356e712da 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -14,9 +14,10 @@ pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
+     ..craft::update::suite::WORDCRAFT
+ };
+ 
+-/// WordCraft as the host and the theme pins know it. [`UPDATE_APP`] stays beside it: the updater
++/// The app as the host and the theme pins know it: the original's id (files, messages and saved settings stay
++/// compatible) under this build's name. [`UPDATE_APP`] stays beside it: the updater
+ /// takes that type, which carries the icon and accent this one has no place for.
+-pub const APP: craft::host::AppInfo = craft::host::AppInfo { id: "wordcraft", name: "WordCraft", version: env!("CARGO_PKG_VERSION") };
++pub const APP: craft::host::AppInfo = craft::host::AppInfo { id: "wordcraft", name: "Wordvisor", version: env!("CARGO_PKG_VERSION") };
+ 
+ /// An English UI string in the current interface language ([`i18n::t`]).
+ #[macro_export]
+diff --git a/crates/ui-egui/src/options.rs b/crates/ui-egui/src/options.rs
+index c10bfc4a3..30b5b129b 100644
+--- a/crates/ui-egui/src/options.rs
++++ b/crates/ui-egui/src/options.rs
+@@ -257,7 +257,6 @@ impl<'a> OptionsModel<'a> {
+                 ("general.textSmoothing", Choice(id_of(&prefs.text_smoothing))),
+                 ("general.miniToolbar", Bool(ui.mini_toolbar)),
+                 ("general.darkPage", Bool(view.dark_mode)),
+-                ("general.showCommunity", Bool(ui.show_discord)),
+                 ("general.fontDownloadNotice", Bool(ui.font_download_notice)),
+                 ("general.startScreen", Bool(ui.start_screen)),
+                 ("general.initials", Text(String::new())),
+@@ -356,12 +355,12 @@ impl PreferencesModel for OptionsModel<'_> {
+                         b("general.miniToolbar", tl!("Show the mini toolbar when text is selected"), app.ui.mini_toolbar),
+                         b("general.darkPage", tl!("Dark page (white text on black)"), app.session.view.dark_mode)
+                             .help(tl!("Show documents with their colours inverted, like View › Switch Modes. Saving, printing and PDFs are unchanged.")),
+-                        b("general.showCommunity", tl!("Show the community button in the title bar"), app.ui.show_discord),
+                         b(
+                             "general.fontDownloadNotice",
+                             tl!("Tell me when a document's missing fonts can be downloaded"),
+                             app.ui.font_download_notice,
+-                        ),
++                        )
++                        .visible(!cfg!(target_arch = "wasm32")),
+                         RowSpec::new("general.defaultApp", "", RowKind::CustomRows)
+                             .keywords(tl!("Make WordCraft the default for Word documents…"))
+                             .visible(can_default),
+@@ -666,7 +665,6 @@ impl PreferencesModel for OptionsModel<'_> {
+             ("general.paperColor", Choice(c)) => self.run("view.paperColor", json!({"value": c})),
+             ("general.textSmoothing", Choice(c)) => self.run("view.textSmoothing", json!({"value": c})),
+             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
+-            ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
+             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
+             ("general.darkPage", Bool(v)) => self.run("view.darkMode", json!({"value": v})),
+             ("general.startScreen", Bool(v)) => self.run("ui.startScreen", json!({"value": v})),
+diff --git a/crates/ui-egui/src/os_window.rs b/crates/ui-egui/src/os_window.rs
+index 7bcc78ac5..b600d3be8 100644
+--- a/crates/ui-egui/src/os_window.rs
++++ b/crates/ui-egui/src/os_window.rs
+@@ -43,7 +43,7 @@ pub fn app_id() -> &'static str {
+ 
+ pub const fn name_for(identity: LaunchIdentity) -> &'static str {
+     match identity {
+-        LaunchIdentity::Stable => "WordCraft",
++        LaunchIdentity::Stable => crate::APP.name,
+         LaunchIdentity::NightlyV1 => "WordCraft Nightly",
+     }
+ }
+@@ -69,7 +69,7 @@ mod tests {
+ 
+     #[test]
+     fn the_channel_names_are_distinct_and_keep_the_stable_name() {
+-        assert_eq!(name_for(LaunchIdentity::Stable), "WordCraft");
++        assert_eq!(name_for(LaunchIdentity::Stable), "Wordvisor");
+         assert_eq!(name_for(LaunchIdentity::NightlyV1), "WordCraft Nightly");
+     }
+ }
+diff --git a/crates/ui-egui/src/prefs.rs b/crates/ui-egui/src/prefs.rs
+index 1a384a513..117a8a50b 100644
+--- a/crates/ui-egui/src/prefs.rs
++++ b/crates/ui-egui/src/prefs.rs
+@@ -93,7 +93,6 @@ pub struct Prefs {
+     /// Headings whose sub-headings the Navigation pane hides (#1997); per session, not saved.
+     #[serde(skip)]
+     pub nav_collapsed: std::collections::HashSet<wordcraft_doc::Path>,
+-    pub show_discord: bool,
+     /// User name (File › Options) for comments and tracked changes. `None` (no saved name) keeps
+     /// the default; a saved empty name stays empty (#4368).
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -208,7 +207,6 @@ impl Default for Prefs {
+             pane_places: Default::default(),
+             pane_order: Vec::new(),
+             nav_collapsed: Default::default(),
+-            show_discord: true,
+             author: None,
+             language: i18n::AUTO.into(),
+             editing: wordcraft_engine::Prefs::default(),
+diff --git a/crates/ui-egui/src/tests/chrome.rs b/crates/ui-egui/src/tests/chrome.rs
+index 2cf1aee0f..ed352a7c8 100644
+--- a/crates/ui-egui/src/tests/chrome.rs
++++ b/crates/ui-egui/src/tests/chrome.rs
+@@ -8,10 +8,6 @@ use craft::print::ui::Feedback;
+ 
+ /// The title bar's search field.
+ const SEARCH_NAME: &str = "Search commands and help";
+-/// The title bar's community button.
+-const DISCORD_TITLE_NAME: &str = "Discord";
+-/// The community link of the File page's menu.
+-const DISCORD_LINK_NAME: &str = "Discord community";
+ 
+ /// What a job of the test spooler does when it runs.
+ #[derive(Clone)]
+@@ -304,25 +300,6 @@ fn focus_screen_bar_offers_exit_focus_button() {
+     assert!(shows_tabs(&h), "normal chrome returns after exiting Focus");
+ }
+ 
+-/// The Options toggle hides the community pill in the title bar; the backstage menu's
+-/// Discord link hides with it — one setting, everywhere the link shows.
+-///
+-/// The File page fills the window in place of the title bar (`AppShell::page`, ch.C5), so the title bar's button is
+-/// read in the editor window and the link on the File page.
+-#[test]
+-fn the_community_button_off_hides_the_backstage_discord_link_too() {
+-    for show in [true, false] {
+-        let mut a = app();
+-        a.ui.show_discord = show;
+-        let mut h = harness(a);
+-        h.run_steps(2);
+-        assert_eq!(h.query_by_label(DISCORD_TITLE_NAME).is_some(), show, "show {show}: the title bar's community button follows the setting");
+-        h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
+-        h.run_steps(2);
+-        assert_eq!(h.query_by_label(DISCORD_LINK_NAME).is_some(), show, "show {show}: the File page's link honors the same setting");
+-    }
+-}
+-
+ /// #766: started with nothing to open, the app shows File › Home (the Start screen) as Word
+ /// does. #1129: no document is open behind it, so Esc (or Back) shows an empty window, with
+ /// no page, the ribbon greyed out but for Help, and nothing to save on close. With the setting
+@@ -353,7 +330,7 @@ fn start_screen_shows_file_home_and_esc_leaves_no_document() {
+     for id in ["format.bold", "text.insert", "file.save", "file.saveAs", "file.print", "edit.paste", "insert.table", "ui.print"] {
+         assert!(!enabled(&ctx, id), "{id} is off with no document");
+     }
+-    for id in ["file.new", "file.open", "ui.backstage", "ui.tab", "ui.discord", "file.options", "ui.theme", "ui.statusCount"] {
++    for id in ["file.new", "file.open", "ui.backstage", "ui.tab", "file.options", "ui.theme", "ui.statusCount"] {
+         assert!(enabled(&ctx, id), "{id} works with no document");
+     }
+     assert!(!crate::chrome::qat_enabled(&ctx, a, "file.save"));
+diff --git a/crates/ui-egui/src/window_ui.rs b/crates/ui-egui/src/window_ui.rs
+index 8cd1b7b3c..023be008f 100644
+--- a/crates/ui-egui/src/window_ui.rs
++++ b/crates/ui-egui/src/window_ui.rs
+@@ -265,7 +265,6 @@ impl WordApp {
+             touchpad_scroll_speed: _,
+             integrations: _,
+             nav_pane: _,
+-            show_discord: _,
+             author: _,
+             language: _,
+             editing: _,

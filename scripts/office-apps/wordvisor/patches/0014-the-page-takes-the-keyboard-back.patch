@@ -1,0 +1,560 @@
+Whenever no text field, dialog or open menu has the keyboard it belongs to the page (`WordApp::page_owns_the_keyboard`, decided in craft-libs
+0009): after Escape or a click that closed a menu, after a click on any ribbon, title bar, status bar or pane control, and after Escape in the
+navigation search, the font box or a comment. On the File page Escape leaves a field, and the next one the File page. In the browser typing
+went nowhere until the text was clicked. Replaces WordCraft's own rule for clicks on the chrome. The native test clicks every control of every
+ribbon tab. With craft-libs 0008.
+In the web crate: the canvas and the hidden input are one place to type in. Our page sends the focus from the first to the second at once;
+eframe took that for the window losing the keyboard and dropped the held press, so plain ribbon buttons did nothing.
+
+---
+diff --git a/apps/wordcraft-web/Cargo.toml b/apps/wordcraft-web/Cargo.toml
+index c9078b965665c2e7d7dd35d12709756657e12d42..ccb9dcabe2d2215ffd26f493646068a35e72e319 100644
+--- a/apps/wordcraft-web/Cargo.toml
++++ b/apps/wordcraft-web/Cargo.toml
+@@ -33,7 +33,7 @@ web-time = "1.1"
+ wasm-bindgen = "0.2"
+ wasm-bindgen-futures = "0.4"
+ js-sys = "0.3"
+-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "Blob", "Location", "CssStyleDeclaration", "Event", "EventTarget", "BeforeUnloadEvent", "ClipboardEvent", "DataTransfer", "FileList", "File", "DomStringList", "IdbFactory", "IdbOpenDbRequest", "IdbRequest", "IdbDatabase", "IdbObjectStore", "IdbTransaction", "IdbTransactionMode", "MessageEvent", "Storage", "UrlSearchParams", "CustomEvent", "CustomEventInit", "KeyboardEvent"] }
++web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "Blob", "Location", "CssStyleDeclaration", "Event", "EventTarget", "BeforeUnloadEvent", "ClipboardEvent", "DataTransfer", "FileList", "File", "DomStringList", "IdbFactory", "IdbOpenDbRequest", "IdbRequest", "IdbDatabase", "IdbObjectStore", "IdbTransaction", "IdbTransactionMode", "MessageEvent", "Storage", "UrlSearchParams", "CustomEvent", "CustomEventInit", "KeyboardEvent", "FocusEvent", "HtmlInputElement"] }
+ 
+ [dev-dependencies]
+ # The in-memory settings files the host-author trial runs over.
+diff --git a/apps/wordcraft-web/src/host.rs b/apps/wordcraft-web/src/host.rs
+index 32b9cdaaa0426f4ae2aab32342f04c79fbd7d127..8210b80bfb1445ae3a627fb618cf3747dd022b84 100644
+--- a/apps/wordcraft-web/src/host.rs
++++ b/apps/wordcraft-web/src/host.rs
+@@ -115,6 +115,7 @@ impl Bridge {
+         self.listen_answers(SAVED, true, ctx.clone());
+         self.listen_answers(UNSAVED, false, ctx.clone());
+         self.listen_save_keys(ctx);
++        self.keep_focus_inside();
+         BRIDGE.with(|b| *b.borrow_mut() = Some(self.clone()));
+         let tell = |kind: &'static str| {
+             let canvas = self.canvas.clone();
+@@ -227,6 +228,27 @@ impl Bridge {
+         heard.forget();
+     }
+ 
++    /// The canvas and the hidden input that takes the text are one place to type in, so going from one to the other is not
++    /// leaving the app. eframe asks what has the focus inside the canvas's blur, when the browser has nothing focused yet,
++    /// and tells the app the window lost the keyboard; a press that was held is dropped then, and the ribbon button under
++    /// it does nothing. Our page sends the focus on to the input the moment the canvas gets it, so every press met this.
++    fn keep_focus_inside(&self) {
++        let Some(window) = web_sys::window() else { return };
++        let canvas: web_sys::EventTarget = self.canvas.clone().into();
++        let heard = Closure::<dyn FnMut(web_sys::FocusEvent)>::new(move |blur: web_sys::FocusEvent| {
++            let left = blur.target().is_some_and(|target| target == canvas);
++            let input = blur.related_target().is_some_and(|to| to.has_type::<web_sys::HtmlInputElement>());
++            if left && input {
++                blur.stop_immediate_propagation();
++            }
++        });
++        // Before eframe's own listener on the canvas.
++        if let Err(e) = window.add_event_listener_with_callback_and_bool("blur", heard.as_ref().unchecked_ref(), true) {
++            log::error!("the canvas's focus can't be followed: {e:?}");
++        }
++        heard.forget();
++    }
++
+     /// Ctrl+S that came while an input method was composing (`true`: Save As).
+     pub fn take_save_key(&self) -> Option<bool> {
+         self.save_key.take()
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 054125b9c6a8c73b1e4e5d6095fc36215953e790..7a6716ae4c2235a44986b52f51e0e2fcd1199875 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -479,9 +479,9 @@ impl WordApp {
+             self.backstage_state.clear_errors();
+             self.export_error.clear();
+         }
+-        let regions = self.paint_window(ui);
++        self.paint_window(ui);
+         if !moved(self) {
+-            self.show_overlays(ui, &ctx, &regions);
++            self.show_overlays(ui, &ctx);
+         }
+         // Last in the pass: the Escape that nothing in the window took.
+         if !moved(self) {
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index 3ab8cac542049a7967332bd4817749c01b048345..985703cb30d252de3e120a801120ecd5d624f5e8 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -202,7 +202,7 @@ impl WordApp {
+ 
+     /// Dialogs, panes and other overlays drawn over the window. A command that brings another
+     /// window's state in ends the drawing: the rest would be the other window's.
+-    pub(super) fn show_overlays(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, regions: &ShellRegions) {
++    pub(super) fn show_overlays(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+         let window = self.windows.shown();
+         let moved = |app: &WordApp| app.windows.shown() != window;
+         crate::font_download::tick(self);
+@@ -223,7 +223,7 @@ impl WordApp {
+             self.canvas.focus_page_after_pass();
+             ctx.request_repaint();
+         }
+-        self.refocus_after_chrome_click(ctx, regions);
++        self.page_owns_the_keyboard(ctx);
+         if let Some(url) = self.canvas.open_url.take() {
+             open_in_new_tab(ctx, url);
+         }
+diff --git a/crates/ui-egui/src/app/input.rs b/crates/ui-egui/src/app/input.rs
+index a02e05a87d982d9a05d8dc2beb554fee2b77a7f2..0de3b3cee5a0ae1c70370474c6ee1ebb160bbcdb 100644
+--- a/crates/ui-egui/src/app/input.rs
++++ b/crates/ui-egui/src/app/input.rs
+@@ -1,30 +1,17 @@
+ use super::WordApp;
+-use craft::ui::runtime::env::ShellRegions;
+ 
+ impl WordApp {
+-    /// A click on the window's chrome (ribbon tabs and empty ribbon space, galleries, check
+-    /// boxes, the status bar, panes) hands keyboard focus back to the document, as in Word, so the
+-    /// caret keeps blinking and typing continues where it was (#1093). egui drops the page's focus
+-    /// on any click elsewhere; only a click that left nothing focused counts, so a text field
+-    /// (font size, zoom, command search) keeps the focus it took, and clicks on a dialog, menu or
+-    /// popup, or while one is open, leave focus alone. Clicks on the page are the canvas's own,
+-    /// except those on a shell slot drawn over it (the ribbon dropped down in Focus): `regions`
+-    /// are this pass's slot rects.
+-    pub(super) fn refocus_after_chrome_click(&mut self, ctx: &egui::Context, regions: &ShellRegions) {
+-        if self.ui.backstage || !self.dialog_host.is_empty() {
+-            return;
+-        }
+-        let Some(pos) = ctx.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None }) else { return };
+-        // The page handles its own clicks (comment balloons there take the keyboard themselves).
+-        let on_slot = regions.slots.iter().any(|(_, rect)| rect.contains(pos));
+-        if self.canvas.selected_balloon().is_some() || (!on_slot && self.canvas.contains(pos)) {
+-            return;
+-        }
+-        let on_chrome = ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background);
+-        if on_chrome && ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(ctx) {
+-            // The canvas claims the keyboard now, so the click doesn't swallow the first keystroke.
+-            self.canvas.focus_page(ctx);
+-            ctx.request_repaint();
+-        }
++    /// Whenever no text field, dialog or open menu has the keyboard it belongs to the page, as in Word: after a menu, a
++    /// pane or a ribbon control, however it was closed or clicked, typing goes on where the caret was. The framework
++    /// decides at the end of the pass, once every other move of the focus is made, and hands it over in the same frame.
++    /// On the web nothing else would take what is typed: the browser composes text only in the hidden input that shows
++    /// where an editor has the keyboard. The File page and an empty window have no page to type in: there Escape leaves
++    /// a field, and the next one closes the File page.
++    pub(super) fn page_owns_the_keyboard(&self, ctx: &egui::Context) {
++        let types = !self.ui.backstage && self.has_document();
++        craft::ui::runtime::focus::keyboard_belongs_to(ctx, self.canvas.canvas_id().filter(|_| types));
+     }
+ }
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/ui-egui/src/app/input/tests.rs b/crates/ui-egui/src/app/input/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..34242f586871ba5801f0f2c281bbdcb2f631f713
+--- /dev/null
++++ b/crates/ui-egui/src/app/input/tests.rs
+@@ -0,0 +1,262 @@
++//! The keyboard is the page's whenever no field, dialog or menu has it.
++
++use craft::ui::runtime::overlay::{OpenFilter, any_open};
++use egui::accesskit::Role;
++use egui_kittest::Harness;
++use egui_kittest::kittest::{NodeT as _, Queryable as _};
++use serde_json::json;
++
++use crate::WordApp;
++use crate::test_harness::{AppFrames as _, frames};
++
++type Window = Harness<'static, WordApp>;
++
++fn window() -> Window {
++    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
++    app.font_catalog = Some(crate::test_harness::fixed_catalog());
++    let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(
++        |ui, app: &mut WordApp| {
++            let ctx = ui.ctx().clone();
++            app.logic(&ctx);
++            app.ui(ui);
++        },
++        app,
++    );
++    frames(&mut h, 4);
++    h.state_mut().run("text.insert", json!({"text": "some text"})).unwrap();
++    let ctx = h.ctx.clone();
++    h.state_mut().canvas.focus_page(&ctx);
++    frames(&mut h, 3);
++    assert!(page_types(&h), "the page has the keyboard to begin with");
++    h
++}
++
++/// Whether the page has the keyboard as the browser needs it: the frame carries an input-method output for it.
++fn page_types(h: &Window) -> bool {
++    h.state().canvas.focused(&h.ctx) && h.output().platform_output.ime.is_some()
++}
++
++/// Types one syllable as an input method does. Whether the page got it.
++fn syllable_arrives(h: &mut Window) -> bool {
++    let count = |h: &Window| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).matches('한').count();
++    let before = count(h);
++    for text in ["ㅎ", "하", "한"] {
++        h.event(egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None }));
++        h.app_frame();
++    }
++    h.event(egui::Event::Ime(egui::ImeEvent::Commit("한".into())));
++    frames(h, 2);
++    count(h) == before + 1
++}
++
++/// Presses the left button at `at` for a frame and lets it go in the next one, as a mouse does.
++fn click(h: &mut Window, at: egui::Pos2) {
++    h.event(egui::Event::PointerMoved(at));
++    h.app_frame();
++    for pressed in [true, false] {
++        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
++        h.app_frame();
++    }
++}
++
++fn place(h: &Window, name: &str) -> egui::Pos2 {
++    h.get_all_by_label(name).next().unwrap_or_else(|| panic!("no {name}")).rect().center()
++}
++
++#[test]
++fn escape_from_a_ribbon_menu_gives_the_page_the_keyboard_in_the_same_frame() {
++    for name in ["Text Effects and Typography", "Line and Paragraph Spacing", "Change Case", "Find", "Select"] {
++        let mut h = window();
++        let at = place(&h, name);
++        click(&mut h, at);
++        frames(&mut h, 6);
++        assert!(any_open(&h.ctx, OpenFilter::Keys), "{name} opens its menu");
++        h.key_press(egui::Key::Escape);
++        h.app_frame();
++        assert!(page_types(&h), "{name}: the frame that takes the Escape hands the keyboard over");
++        assert!(syllable_arrives(&mut h), "{name}");
++    }
++}
++
++#[test]
++fn a_menu_closed_by_its_own_button_and_the_shown_tab_give_the_keyboard_back() {
++    for (name, clicks) in [("Change Case", 2), ("Home", 1), ("Home", 2)] {
++        let mut h = window();
++        let at = place(&h, name);
++        for _ in 0..clicks {
++            click(&mut h, at);
++            // Far enough apart to be no double-click, which collapses the ribbon.
++            frames(&mut h, 60);
++        }
++        assert!(page_types(&h), "{name} clicked {clicks} times");
++        assert!(syllable_arrives(&mut h), "{name} clicked {clicks} times");
++    }
++}
++
++#[test]
++fn escape_in_a_field_gives_the_page_the_keyboard() {
++    // The navigation pane's search box.
++    let mut h = window();
++    h.state_mut().run("view.navigationPane", json!({"value": true})).unwrap();
++    frames(&mut h, 6);
++    h.get_by_role_and_label(Role::TextInput, "Search document").click();
++    frames(&mut h, 3);
++    assert!(!page_types(&h), "the search box has the keyboard");
++    h.event(egui::Event::Text("some".into()));
++    frames(&mut h, 3);
++    h.key_press(egui::Key::Escape);
++    h.app_frame();
++    assert!(page_types(&h), "Escape in the search box");
++    assert!(syllable_arrives(&mut h), "after the search box");
++
++    // The font name box of the ribbon: one Escape closes its list and leaves it.
++    let mut h = window();
++    let font = |h: &Window| wordcraft_engine::cmd::format::cached_state(&h.state().session).get("font").cloned();
++    let before = font(&h);
++    let at = h.get_all_by_role(Role::ComboBox).next().expect("the font box").rect().center();
++    click(&mut h, at);
++    frames(&mut h, 3);
++    assert!(!page_types(&h), "the font box has the keyboard");
++    h.event(egui::Event::Text("Cour".into()));
++    frames(&mut h, 3);
++    h.key_press(egui::Key::Escape);
++    frames(&mut h, 2);
++    assert!(page_types(&h), "Escape in the font box");
++    assert_eq!(font(&h), before, "Escape leaves the font alone");
++    assert!(syllable_arrives(&mut h), "after the font box");
++
++    // A new comment.
++    let mut h = window();
++    h.state_mut().run("select.all", json!({})).unwrap();
++    h.state_mut().run("review.newComment", json!({})).unwrap();
++    frames(&mut h, 8);
++    assert!(!page_types(&h), "the new comment has the keyboard");
++    h.key_press(egui::Key::Escape);
++    frames(&mut h, 2);
++    assert!(page_types(&h), "Escape in a new comment");
++}
++
++/// The File page has no page to type in: Escape leaves its field, the next one the File page.
++#[test]
++fn escape_leaves_a_field_of_the_file_page_and_then_the_file_page() {
++    for (page, field) in [("new", "Search for templates"), ("info", "Title")] {
++        let mut h = window();
++        h.state_mut().run("ui.backstage", json!({"value": true, "page": page})).unwrap();
++        frames(&mut h, 6);
++        let at = h.get_all_by_role(Role::TextInput).find(|n| n.accesskit_node().label().is_some_and(|l| l.contains(field)));
++        let at = at.unwrap_or_else(|| panic!("no {field} on {page}")).rect().center();
++        click(&mut h, at);
++        frames(&mut h, 2);
++        h.event(egui::Event::Text("abc".into()));
++        frames(&mut h, 2);
++        for _ in 0..2 {
++            h.key_press(egui::Key::Escape);
++            frames(&mut h, 4);
++        }
++        assert!(!h.state().ui.backstage, "two Escapes leave the field and the File page: {page}");
++        assert!(syllable_arrives(&mut h), "after {field} on {page}");
++    }
++}
++
++/// Fields, dialogs and controls reached with the keyboard keep what they have.
++#[test]
++fn what_needs_the_keyboard_keeps_it() {
++    let mut h = window();
++    h.state_mut().run("view.navigationPane", json!({"value": true})).unwrap();
++    frames(&mut h, 6);
++    h.get_by_role_and_label(Role::TextInput, "Search document").click();
++    frames(&mut h, 20);
++    assert!(!h.state().canvas.focused(&h.ctx), "a clicked field keeps the keyboard");
++    h.state_mut().run("view.navigationPane", json!({"value": false})).unwrap();
++    frames(&mut h, 4);
++    assert!(page_types(&h), "its pane closed");
++
++    h.key_press(egui::Key::F6);
++    frames(&mut h, 20);
++    let walked = !h.state().canvas.focused(&h.ctx);
++    assert!(walked, "F6 leaves the page");
++    h.key_press(egui::Key::Escape);
++    frames(&mut h, 2);
++    assert!(page_types(&h), "Escape comes back to it");
++
++    h.state_mut().run("ui.dialog", json!({"name": "font"})).unwrap();
++    frames(&mut h, 20);
++    assert!(!h.state().canvas.focused(&h.ctx), "a dialog keeps the keyboard");
++    h.key_press(egui::Key::Escape);
++    frames(&mut h, 4);
++    assert!(syllable_arrives(&mut h), "after the dialog");
++}
++
++/// Every enabled control of every ribbon tab, the title bar and the status bar: click it, press Escape until nothing is
++/// open, type a syllable. Controls are found in the accessibility tree, so a new one is covered by itself.
++#[test]
++fn the_page_gets_what_is_typed_after_every_control() {
++    let tabs = ["Home", "Insert", "Draw", "Design", "Layout", "References", "Mailings", "Review", "View"];
++    let mut lost = Vec::new();
++    let mut tried = 0;
++    for tab in tabs {
++        let open = |tab: &str| {
++            let mut h = window();
++            h.state_mut().run("ui.tab", json!({"tab": tab})).unwrap();
++            frames(&mut h, 4);
++            h
++        };
++        let mut h = open(tab);
++        let page = h.state().canvas.canvas_rect().expect("a page view");
++        let mut controls: Vec<(String, egui::Pos2)> = Vec::new();
++        for node in h.get_all_by(|_| true) {
++            let access = node.accesskit_node();
++            if access.raw_bounds().is_none() {
++                continue;
++            }
++            let clickable = matches!(
++                access.role(),
++                Role::Button | Role::DefaultButton | Role::CheckBox | Role::RadioButton | Role::Switch | Role::ComboBox | Role::EditableComboBox | Role::Tab | Role::ListBoxOption | Role::Slider
++            );
++            let at = node.rect().center();
++            // The title bar and the status bar are the same on every tab.
++            let shared = at.y < 30.0 || at.y > page.max.y;
++            let name = access.label().unwrap_or_default();
++            // Views to read in, where nothing can be typed, and the voice, which has a bar of its own.
++            if ["Read Mode", "Immersive Reader", "Read Aloud"].contains(&name.as_str()) {
++                continue;
++            }
++            if clickable && !access.is_disabled() && !page.contains(at) && node.rect().area() > 0.0 && !(shared && tab != "Home") {
++                controls.push((name, at));
++            }
++        }
++        for (name, at) in controls {
++            // File opens its own page; the next window starts clean.
++            let mut typed = false;
++            for fresh in [false, true] {
++                if fresh {
++                    h = open(tab);
++                }
++                click(&mut h, at);
++                frames(&mut h, 4);
++                for _ in 0..3 {
++                    h.key_press(egui::Key::Escape);
++                    frames(&mut h, 3);
++                    if page_types(&h) && !h.state().ui.backstage {
++                        break;
++                    }
++                }
++                typed = page_types(&h);
++                if typed {
++                    break;
++                }
++            }
++            tried += 1;
++            if !typed {
++                lost.push(format!("{tab}: {name:?} at {at:?}"));
++            }
++            // What the control did to the document or the view does not carry over.
++            if !typed || h.state().ui.tab != tab || !h.state().dialog_host.is_empty() {
++                h = open(tab);
++            }
++        }
++    }
++    println!("{tried} controls");
++    assert!(tried > 150, "only {tried} controls found");
++    assert!(lost.is_empty(), "{} of {tried} controls keep the keyboard:\n{}", lost.len(), lost.join("\n"));
++}
+diff --git a/crates/ui-egui/src/backstage/tests.rs b/crates/ui-egui/src/backstage/tests.rs
+index e0f7432c18f792eb8aacfe12fc28f730926b5c55..ffe7557ebf926a23e5fff3b434cdc84a6020dfa8 100644
+--- a/crates/ui-egui/src/backstage/tests.rs
++++ b/crates/ui-egui/src/backstage/tests.rs
+@@ -1043,3 +1043,62 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
+         assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
+     }
+ }
++
++/// The page takes the keyboard back on every way out of the File page: without an input-method output the web build
++/// keeps the browser's focus on the canvas, where typed text never arrives.
++#[test]
++fn the_page_takes_input_again_after_the_file_page() {
++    for way in ["Escape", "Back"] {
++        for page in ["info", "print"] {
++            let mut h = harness(new_app(), egui::vec2(1100.0, 700.0));
++            h.run_steps(4);
++            let ctx = h.ctx.clone();
++            h.state_mut().canvas.focus_page(&ctx);
++            h.run_steps(3);
++            let ime = |h: &egui_kittest::Harness<'_, WordApp>| h.output().platform_output.ime.is_some();
++            assert!(ime(&h), "{page}: the page reports its caret before");
++            h.state_mut().run("ui.backstage", json!({"value": true, "page": page})).unwrap();
++            h.run_steps(6);
++            assert!(h.state().ui.backstage, "{page} opened");
++            if way == "Escape" { h.key_press(egui::Key::Escape) } else { h.get_by_label("Back").click() }
++            h.run_steps(8);
++            assert!(!h.state().ui.backstage, "{way} closes {page}");
++            assert!(h.state().canvas.focused(&h.ctx), "{way} from {page}: the page has the keyboard");
++            assert!(ime(&h), "{way} from {page}: the page reports its caret again");
++            h.event(egui::Event::Text("typed".into()));
++            h.run_steps(3);
++            assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "typed", "{way} from {page}");
++        }
++    }
++}
++
++/// A pane that goes away with the keyboard in its search box gives it to the page, also when something was typed there.
++#[test]
++fn the_page_takes_input_again_after_a_pane_closes() {
++    for typed in ["", "a"] {
++        let mut h = harness(new_app(), egui::vec2(1100.0, 700.0));
++        h.run_steps(4);
++        // Something to find: the mini toolbar floats over the selected match, and takes no typing.
++        h.state_mut().run("text.insert", json!({"text": "a cat"})).unwrap();
++        h.state_mut().run("view.navigationPane", json!({"value": true})).unwrap();
++        h.run_steps(6);
++        assert!(h.state().session.view.nav_pane, "the navigation pane opens");
++        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search document").click();
++        h.run_steps(3);
++        assert!(!h.state().canvas.focused(&h.ctx), "its search box has the keyboard");
++        if !typed.is_empty() {
++            h.event(egui::Event::Text(typed.into()));
++            // The search waits for a pause in the typing.
++            for _ in 0..20 {
++                std::thread::sleep(std::time::Duration::from_millis(20));
++                h.run_steps(1);
++            }
++        }
++        h.state_mut().run("view.navigationPane", json!({"value": false})).unwrap();
++        h.run_steps(6);
++        assert!(h.state().canvas.focused(&h.ctx), "the page has the keyboard");
++        h.event(egui::Event::Text("typed".into()));
++        h.run_steps(3);
++        assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("typed"), "after searching for {typed:?}");
++    }
++}
+diff --git a/crates/ui-egui/src/canvas/balloons.rs b/crates/ui-egui/src/canvas/balloons.rs
+index 69f035971d5f3e3a7b7022b8249c669c0c03950f..67e933af1c3b989504afa0741133b5a68c0e190f 100644
+--- a/crates/ui-egui/src/canvas/balloons.rs
++++ b/crates/ui-egui/src/canvas/balloons.rs
+@@ -94,7 +94,9 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
+ // lean: mouse only; a keyboard path (Enter/F2 on the selected card) is a follow-up.
+ fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui) {
+     let Some(id) = app.canvas.selected_balloon() else { return };
+-    if app.canvas.comments.editing.is_some() || ui.ctx().egui_wants_keyboard_input() {
++    // A field has the keyboard, not the page, which takes it back after a click on a card.
++    let in_field = ui.ctx().egui_wants_keyboard_input() && !app.canvas.focused(ui.ctx());
++    if app.canvas.comments.editing.is_some() || in_field {
+         return;
+     }
+     let at = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary).then(|| i.pointer.interact_pos())).flatten();
+diff --git a/crates/ui-egui/src/canvas/tests/markup.rs b/crates/ui-egui/src/canvas/tests/markup.rs
+index 173895235b4624a81f9bec7857979468fdb0464d..2d49bf0231ed9731dcf946d6daa7ae727f62807f 100644
+--- a/crates/ui-egui/src/canvas/tests/markup.rs
++++ b/crates/ui-egui/src/canvas/tests/markup.rs
+@@ -321,7 +321,7 @@ fn comment_harness_in(size: egui::Vec2, settle: usize) -> (H, u32) {
+     a.run("select.text", json!({"text": "text"})).unwrap();
+     let id = a.run("review.newComment", json!({"text": "Original"})).unwrap()["id"].as_u64().unwrap() as u32;
+     a.run("view.commentsPane", json!({"value": false})).unwrap();
+-    (sized_window(a, size, Some(0.08), settle), id)
++    (sized_window(a, size, Some(0.05), settle), id)
+ }
+ 
+ /// Click comment `id`'s balloon (from no selected balloon): the card is selected with no edit open (as in Word), then
+diff --git a/crates/ui-egui/src/format_shape.rs b/crates/ui-egui/src/format_shape.rs
+index cf84e084b82ef2e576015f311f70b9be9cc09c0a..b2313b00f73e48e666cdafd2c64da4967d02b567 100644
+--- a/crates/ui-egui/src/format_shape.rs
++++ b/crates/ui-egui/src/format_shape.rs
+@@ -1112,6 +1112,9 @@ mod tests {
+ 
+         h.get_by_label("Color stop 2 of 2").click();
+         h.run_steps(3);
++        // The click leaves the keyboard with the page: Enter opens the stop's colours once the keyboard is moved to it.
++        h.get_by_label("Color stop 2 of 2").focus();
++        h.run_steps(2);
+         h.key_press(egui::Key::Enter);
+         h.run_steps(3);
+         h.get_by_label("More Colors…").click();
+diff --git a/crates/ui-egui/src/keys/tests.rs b/crates/ui-egui/src/keys/tests.rs
+index ea8fb6c3d9fb4e8fdcd21d6a9a6bc2669265063a..1bcb1a1655c224bb0812f872370467861051a075 100644
+--- a/crates/ui-egui/src/keys/tests.rs
++++ b/crates/ui-egui/src/keys/tests.rs
+@@ -572,9 +572,7 @@ fn alt_shortcuts_work_without_the_canvas_focused() {
+     if let Some(focused_id) = h.ctx.memory(|m| m.focused()) {
+         h.ctx.memory_mut(|m| m.surrender_focus(focused_id));
+     }
+-    crate::test_harness::frames(&mut h, 1);
+-    assert!(!h.state().canvas.focused(&h.ctx.clone()), "canvas is unfocused");
+-
++    // Nothing has the keyboard when the chord arrives; the page takes it at the end of that pass.
+     let alt = egui::Modifiers { alt: true, ..Default::default() };
+     mods_frame(&mut h, alt, vec![key_event(Key::Q, true, alt)]);
+     crate::test_harness::frames(&mut h, 2);
+@@ -1481,6 +1479,8 @@ fn oversized_ime_events_are_ignored() {
+ 
+ #[test]
+ fn observe_ime_drops_a_preedit_without_focus() {
++    use egui_kittest::kittest::Queryable as _;
++
+     let a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+     let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+         |ui, app: &mut WordApp| {
+@@ -1498,9 +1498,8 @@ fn observe_ime_drops_a_preedit_without_focus() {
+     assert_eq!(h.state().canvas.ime_preedit.as_str(), "に");
+     assert_eq!(h.state().canvas.ime_preedit_range, Some(0..1));
+ 
+-    if let Some(focused_id) = h.ctx.memory(|m| m.focused()) {
+-        h.ctx.memory_mut(|m| m.surrender_focus(focused_id));
+-    }
++    // Into a field: the page takes a keyboard that nothing has.
++    h.get_by_label("Search commands and help").click();
+     crate::test_harness::frames(&mut h, 1);
+     assert!(!h.state().canvas.focused(&h.ctx.clone()), "focus moved off canvas");
+     assert!(h.state().canvas.ime_preedit.is_empty(), "no composition is kept for an unfocused editor");

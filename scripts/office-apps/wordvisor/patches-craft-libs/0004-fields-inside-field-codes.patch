@@ -1,0 +1,217 @@
+A field whose code has fields in it, as mail merge letters have (`{ IF { MERGEFIELD sex } = "F" … }`), is saved with them.
+
+- The runs of the code are kept beside its text in the field's `form` and written back while the text is the same.
+
+---
+diff --git a/crates/docx/src/field_code.rs b/crates/docx/src/field_code.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3084edadb1e4e21403aa4cd13ed7a50f3b90352a
+--- /dev/null
++++ b/crates/docx/src/field_code.rs
+@@ -0,0 +1,21 @@
++//! The code of a field with fields in it, `{ IF { MERGEFIELD sex } = "F" … }`. The model has the code as text, in which
++//! the result of an inner field stands for it. The runs it was read from are kept beside it, in the field's `form` (which
++//! only form fields use otherwise), and written back while the text is the same.
++
++/// Before the text of the code and before its runs. `form` holds XML otherwise, which can't begin with it.
++const MARK: char = '\u{1}';
++
++/// What `form` keeps of the code `instr` read from `runs`.
++pub(crate) fn keep(instr: &str, runs: &str) -> String {
++    format!("{MARK}{}{MARK}{runs}", instr.trim())
++}
++
++pub(crate) fn is_code(form: &str) -> bool {
++    form.starts_with(MARK)
++}
++
++/// The runs `form` keeps of the code `instr`.
++pub(crate) fn runs<'a>(form: &'a str, instr: &str) -> Option<&'a str> {
++    let (text, runs) = form.strip_prefix(MARK)?.split_once(MARK)?;
++    (text == instr.trim()).then_some(runs)
++}
+diff --git a/crates/docx/src/lib.rs b/crates/docx/src/lib.rs
+index c7063b0d58da2c20e89b791b799d51d73b2bcc08..183e1cf5bbf2b13ff9e5c91d0ee3b08d4e8dba91 100644
+--- a/crates/docx/src/lib.rs
++++ b/crates/docx/src/lib.rs
+@@ -18,6 +18,7 @@ mod bibliography;
+ mod chart_spec;
+ mod crypt;
+ mod custom;
++mod field_code;
+ mod flat;
+ mod fonts;
+ mod package;
+diff --git a/crates/docx/src/read/story.rs b/crates/docx/src/read/story.rs
+index 8d97db6afb4b8e06576efdb2d0094a41bafbc600..25528f9d8550d11a37f3079f1d7e82f655c1d706 100644
+--- a/crates/docx/src/read/story.rs
++++ b/crates/docx/src/read/story.rs
+@@ -84,6 +84,18 @@ struct FieldState {
+     sizes: Vec<(usize, Option<f32>)>,
+     /// A legacy form field's `w:ffData`, as raw XML.
+     form: String,
++    /// The runs of the code of an outermost field, for one with fields in it ([`crate::field_code`]).
++    code: CodeRuns,
++}
++
++/// The runs a field's code is made of, as read.
++#[derive(Default)]
++struct CodeRuns {
++    xml: String,
++    /// It has a field in it, which the text of the code holds only the result of.
++    nested: bool,
++    /// Something in it can't be written back as it is.
++    broken: bool,
+ }
+ 
+ /// The last paragraph of a block list: its last block, or inside a final table the last
+diff --git a/crates/docx/src/read/story/fields.rs b/crates/docx/src/read/story/fields.rs
+index 2f9ad71d4f8a66322b2cab9ed657ff08687ea363..4671771752a95dcf500dc0a76686352c8dbfe444 100644
+--- a/crates/docx/src/read/story/fields.rs
++++ b/crates/docx/src/read/story/fields.rs
+@@ -1,4 +1,5 @@
+-use super::{CharProps, FieldState, InlineObject, Item, MAX_FIELD_DEPTH, PB, Phase, Reader, StoryCtx};
++use super::{CharProps, CodeRuns, FieldState, InlineObject, Item, MAX_FIELD_DEPTH, MAX_INSTR, PB, Phase, Reader, StoryCtx};
++use crate::xml::El;
+ use craft_wordmodel::link::hyperlink_target;
+ 
+ /// Enclosed characters (`eq \o\ac(○,字)`), with their style from the code's font sizes: Word
+@@ -33,6 +34,11 @@ impl Reader<'_> {
+             sc.ignored_begins += 1;
+             return;
+         }
++        if Self::in_field_code(sc)
++            && let Some(outer) = sc.fields.first_mut()
++        {
++            outer.code.nested = true;
++        }
+         // Fields nested deeper than the cap are ignored (their content flows to the enclosing field).
+         sc.fields.push(FieldState {
+             instr,
+@@ -45,9 +51,26 @@ impl Reader<'_> {
+             range: false,
+             sizes: Vec::new(),
+             form,
++            code: CodeRuns::default(),
+         });
+     }
+ 
++    /// Whether the outermost open field is still at its code.
++    pub(super) fn in_field_code(sc: &StoryCtx) -> bool {
++        sc.fields.first().is_some_and(|f| f.phase == Phase::Instr && !f.spilled && !f.range)
++    }
++
++    /// Keeps `k`, a child of the run `r` in the code of the outermost field: `{ IF { MERGEFIELD sex } = … }` is written
++    /// back with its inner fields.
++    pub(super) fn keep_code(sc: &mut StoryCtx, r: &El, k: &El, props: &CharProps) {
++        let Some(f) = sc.fields.first_mut().filter(|f| !f.code.broken) else { return };
++        let run = r.child("w:rPr").into_iter().chain(std::iter::once(k));
++        match crate::xml::xml_of(run).filter(|x| f.code.xml.len() + x.len() < MAX_INSTR && (&props.ins, &props.del) == (&f.props.ins, &f.props.del)) {
++            Some(xml) => f.code.xml.push_str(&format!("<w:r>{xml}</w:r>")),
++            None => f.code.broken = true,
++        }
++    }
++
+     /// Whether the field below the innermost one is still collecting its code (a field nested
+     /// in another's code contributes text to that code, never content).
+     fn parent_in_instr(sc: &StoryCtx) -> bool {
+@@ -147,7 +170,8 @@ impl Reader<'_> {
+             })
+             .unwrap_or(&f.props)
+             .clone();
+-        let obj = InlineObject::Field { instr, result, locked: f.locked, dirty: f.dirty, code: false, form: f.form };
++        let form = if f.form.is_empty() && f.code.nested && !f.code.broken { crate::field_code::keep(&instr, &f.code.xml) } else { f.form };
++        let obj = InlineObject::Field { instr, result, locked: f.locked, dirty: f.dirty, code: false, form };
+         if let Some(parent) = sc.fields.last_mut()
+             && !parent.spilled
+             && parent.phase == Phase::Instr
+diff --git a/crates/docx/src/read/story/runs.rs b/crates/docx/src/read/story/runs.rs
+index 475539319acd0bdbaf14866ec0ccdbee467645f7..90c170612907876678f4d49eb0316f718ce9436f 100644
+--- a/crates/docx/src/read/story/runs.rs
++++ b/crates/docx/src/read/story/runs.rs
+@@ -54,6 +54,9 @@ impl Reader<'_> {
+             "w:moveFromRangeStart" | "w:moveFromRangeEnd" | "w:moveToRangeStart" | "w:moveToRangeEnd" => self.move_range(k),
+             "w:fldSimple" => {
+                 let instr = k.attr("w:instr").unwrap_or("").to_string();
++                if let Some(outer) = sc.fields.first_mut() {
++                    outer.code.broken = true;
++                }
+                 let props = k.child("w:r").and_then(|r| r.child("w:rPr")).map(|p| self.run_props(p, ctx)).unwrap_or_else(|| self.run_props_none(ctx));
+                 self.begin_field(sc, props, instr, on_off_attr(k, "w:fldLock"), on_off_attr(k, "w:dirty"), String::new());
+                 self.separate_field(sc, pb);
+@@ -169,7 +172,11 @@ impl Reader<'_> {
+         };
+         let mut note: Option<(NoteKind, u32, Option<String>)> = None;
+         for k in r.els() {
++            let code = Self::in_field_code(sc);
+             self.read_run_child(sc, pb, k, (&props, rels), &mut note, depth + 1);
++            if code && k.name != "w:rPr" && Self::in_field_code(sc) {
++                Self::keep_code(sc, r, k, &props);
++            }
+         }
+         if let Some((kind, id, custom)) = note.take() {
+             self.emit_obj(sc, pb, InlineObject::NoteRef { kind, id, custom: custom.unwrap_or_default() }, &props);
+diff --git a/crates/docx/src/write/story/field.rs b/crates/docx/src/write/story/field.rs
+index b7e1d351c4d98bde9b11239c8e2918aee9718b73..e2ae695878f8261a49ecbbe3b36b6a915adc2e11 100644
+--- a/crates/docx/src/write/story/field.rs
++++ b/crates/docx/src/write/story/field.rs
+@@ -128,7 +128,7 @@ impl Writer<'_> {
+             if dirty {
+                 attrs.push(("w:dirty", "true"));
+             }
+-            if form.is_empty() {
++            if form.is_empty() || crate::field_code::is_code(form) {
+                 w.empty("w:fldChar", &attrs);
+             } else {
+                 w.open("w:fldChar", &attrs);
+@@ -137,7 +137,10 @@ impl Writer<'_> {
+             }
+         });
+         let instr_text = format!(" {} ", instr.trim());
+-        run(w, &|w| w.leaf(if del { "w:delInstrText" } else { "w:instrText" }, &[("xml:space", "preserve")], &instr_text));
++        match crate::field_code::runs(form, instr) {
++            Some(runs) => w.raw(runs),
++            None => run(w, &|w| w.leaf(if del { "w:delInstrText" } else { "w:instrText" }, &[("xml:space", "preserve")], &instr_text)),
++        }
+         run(w, &|w| w.empty("w:fldChar", &[("w:fldCharType", "separate")]));
+     }
+ }
+diff --git a/crates/docx/src/xml.rs b/crates/docx/src/xml.rs
+index 3b1bb1eacf0324838df872721614e2a230a0f8cd..9636de0dbfa4cac10497c016981eb310790d9ac8 100644
+--- a/crates/docx/src/xml.rs
++++ b/crates/docx/src/xml.rs
+@@ -561,7 +561,7 @@ impl W {
+ /// Whether `e` can be written into another place as it is: nothing in it names a part of the package (relationships are
+ /// numbered anew on saving), and all its namespaces are among those a part declares ([`body_ns`]).
+ pub(crate) fn self_contained(e: &El) -> bool {
+-    let declared = |name: &str| name.split_once(':').is_none_or(|(prefix, _)| NAMESPACES.iter().any(|(p, _)| *p == prefix));
++    let declared = |name: &str| name.split_once(':').is_none_or(|(prefix, _)| prefix == "xml" || NAMESPACES.iter().any(|(p, _)| *p == prefix));
+     declared(&e.name) && e.attrs.iter().all(|(k, _)| !is_rel_attr(&e.name, k) && declared(k)) && e.els().all(self_contained)
+ }
+ 
+diff --git a/crates/docx/tests/it/as_read_parts.rs b/crates/docx/tests/it/as_read_parts.rs
+index 83d525838e536ed80f1eaf6547441b476e4db484..f83a546d0c283b41ada0361f324a8229ed9ef38d 100644
+--- a/crates/docx/tests/it/as_read_parts.rs
++++ b/crates/docx/tests/it/as_read_parts.rs
+@@ -214,3 +214,21 @@ fn a_watermark_stays_in_the_headers_that_had_it() {
+     assert_eq!(watermarks(&doc), [vec![], vec!["초안".to_string()]]);
+     assert!(doc.parts.values().any(|p| p.blocks.iter().filter_map(|b| b.as_para()).any(|p| p.plain_text() == "표지")), "{:?}", doc.parts);
+ }
++
++#[test]
++fn a_field_in_the_code_of_another_is_kept() {
++    let ch = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
++    let code = |text: &str| format!(r#"<w:r><w:rPr><w:b/></w:rPr><w:instrText xml:space="preserve">{text}</w:instrText></w:r>"#);
++    let inner = [ch("begin"), code(" MERGEFIELD 성별 "), ch("separate"), "<w:r><w:t>남</w:t></w:r>".to_string(), ch("end")].concat();
++    let whole = [code(" IF "), inner.clone(), code(r#" = "남" "귀하" "님" "#)].concat().replace(r#" = "남" "귀하" "님" "#, " = &quot;남&quot; &quot;귀하&quot; &quot;님&quot; ");
++    let file = package(&format!("<w:p>{}{whole}{}<w:r><w:t>귀하</w:t></w:r>{}</w:p>", ch("begin"), ch("separate"), ch("end")));
++    let mut doc = craft_docx::read(&file).unwrap();
++    let xml = saved(&doc);
++    assert!(xml.contains(&whole), "{xml}");
++    assert_eq!(xml.matches("<w:fldChar ").count(), 6, "{xml}");
++    let InlineObject::Field { instr, result, .. } = object(&mut doc) else { panic!("a field") };
++    assert_eq!((instr.as_str(), result.as_str()), (r#"IF 남 = "남" "귀하" "님""#, "귀하"));
++    *instr = "AUTHOR".into();
++    let xml = saved(&doc);
++    assert!(xml.contains(" AUTHOR ") && !xml.contains("MERGEFIELD"), "an edited code is the one written: {xml}");
++}

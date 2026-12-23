@@ -1,0 +1,229 @@
+A path that is only filled (`stroke="0"`, and the areas of brackets and braces) is drawn and written without an outline: they had a line on the
+side they are open on. A closed path without a fill is drawn back to its start.
+
+---
+diff --git a/crates/docx/src/read/freeform.rs b/crates/docx/src/read/freeform.rs
+index 9915076321671cbc0099e929743aade5d73ef766..7ece8d285ae7db1e4d2377e164cfe51a96b7ebe7 100644
+--- a/crates/docx/src/read/freeform.rs
++++ b/crates/docx/src/read/freeform.rs
+@@ -1,6 +1,7 @@
+ //! Freeform shapes (DrawingML custom geometry, `a:custGeom`; legacy VML paths) and ink strokes
+ //! drawn with them.
+ 
++use craft_drawingml::preset::FillMode;
+ use craft_wordmodel::freeform::{FreePath, Freeform, InkTool, MAX_PATHS, MAX_POINTS};
+ 
+ use crate::units::int;
+@@ -19,7 +20,7 @@ pub fn cust_geom(sppr: &El, w: f32, h: f32) -> Option<Freeform> {
+     let cg = sppr.child("a:custGeom")?;
+     let (w_emu, h_emu) = (w as f64 * 12_700.0, h as f64 * 12_700.0);
+     let paths = craft_drawingml::custgeom::read_cust_geom(&crate::xml::to_craft(cg), w_emu, h_emu);
+-    flattened(paths.into_iter().map(|p| (p.d, p.w, p.h, p.fill == craft_drawingml::preset::FillMode::None)), w, h)
++    flattened(paths.into_iter().map(|p| (p.d, p.w, p.h, Marks { filled: p.fill != FillMode::None, outlined: p.stroke })), w, h)
+ }
+ 
+ /// The paths of the preset `prst` with the adjust values of its `a:prstGeom` (`geom`), at `w` × `h` points: for one that
+@@ -35,16 +36,23 @@ pub fn preset(prst: &str, geom: Option<&El>, w: f32, h: f32) -> Option<Freeform>
+         }
+     }
+     let shape = craft_drawingml::preset::build(prst, w as f64 * 12_700.0, h as f64 * 12_700.0, &adj)?;
+-    flattened(shape.paths.into_iter().map(|p| (p.path.to_svg(), 0.0, 0.0, p.fill == craft_drawingml::preset::FillMode::None)), w, h)
++    flattened(shape.paths.into_iter().map(|p| (p.path.to_svg(), 0.0, 0.0, Marks { filled: p.fill != FillMode::None, outlined: p.stroke })), w, h)
++}
++
++/// How a path is painted.
++#[derive(Clone, Copy)]
++struct Marks {
++    filled: bool,
++    outlined: bool,
+ }
+ 
+ /// A `w` × `h` shape (points) of `paths`: SVG path data, the size of its coordinate space (0: the shape's, in EMUs), and
+-/// whether it is only an outline.
+-fn flattened(paths: impl Iterator<Item = (String, f64, f64, bool)>, w: f32, h: f32) -> Option<Freeform> {
++/// how it is painted.
++fn flattened(paths: impl Iterator<Item = (String, f64, f64, Marks)>, w: f32, h: f32) -> Option<Freeform> {
+     let (w_emu, h_emu) = (w as f64 * 12_700.0, h as f64 * 12_700.0);
+     let from = paths;
+     let mut paths = Vec::new();
+-    for (d, path_w, path_h, fill_none) in from.take(MAX_PATHS) {
++    for (d, path_w, path_h, marks) in from.take(MAX_PATHS) {
+         // Subpaths count too: stop once the shape has as many paths as it may keep.
+         if paths.len() >= MAX_PATHS {
+             break;
+@@ -92,8 +100,17 @@ fn flattened(paths: impl Iterator<Item = (String, f64, f64, bool)>, w: f32, h: f
+             let back = cur.len() > 2 && cur.first() == cur.last();
+             done.push((cur, back));
+         }
++        if !marks.filled && !marks.outlined {
++            continue;
++        }
+         for (pts, closed) in done.into_iter().take(MAX_PATHS.saturating_sub(paths.len())) {
+-            paths.push(FreePath { pts: pts.into_iter().take(MAX_POINTS).map(scale).collect(), closed: closed && !fill_none });
++            let mut pts: Vec<[f32; 2]> = pts.into_iter().take(MAX_POINTS).map(scale).collect();
++            // The model fills what is closed, so an outline that isn't filled is drawn back to its start instead; an area
++            // without an outline (a bracket's) can be closed whether or not the file closes it.
++            if closed && !marks.filled && pts.first() != pts.last() {
++                pts.extend(pts.first().copied());
++            }
++            paths.push(FreePath { pts, closed: marks.filled && (closed || !marks.outlined), no_outline: !marks.outlined });
+         }
+     }
+     let f = Freeform { w, h, paths, alpha: 1.0, ink: None, order: None }.sanitized();
+@@ -199,7 +216,7 @@ pub fn vml_path(path: &str, coordsize: Option<&str>, coordorigin: Option<&str>,
+         }
+     }
+     d.end(false);
+-    let paths = d.done.into_iter().map(|(pts, closed)| FreePath { pts: pts.into_iter().map(scale).collect(), closed }).collect();
++    let paths = d.done.into_iter().map(|(pts, closed)| FreePath { pts: pts.into_iter().map(scale).collect(), closed, ..Default::default() }).collect();
+     let freeform = Freeform { w, h, paths, alpha: 1.0, ink: None, order: None }.sanitized();
+     (!freeform.paths.is_empty()).then_some(VmlPath { freeform, no_fill, no_stroke })
+ }
+diff --git a/crates/docx/src/write/story/drawing.rs b/crates/docx/src/write/story/drawing.rs
+index f5aee99692c3084245c4312a99f461b11a8da29c..ed78d6e8d1ed4af27539ad3714d9068fdf4e4d6f 100644
+--- a/crates/docx/src/write/story/drawing.rs
++++ b/crates/docx/src/write/story/drawing.rs
+@@ -292,6 +292,9 @@ fn cust_geom(w: &mut W, f: &craft_wordmodel::freeform::Freeform, sw: f32, sh: f3
+         if !p.closed || f.is_ink() {
+             attrs.push(("fill", "none".to_string()));
+         }
++        if p.no_outline {
++            attrs.push(("stroke", "0".to_string()));
++        }
+         let attrs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+         w.open("a:path", &attrs);
+         for (i, xy) in p.pts.iter().take(craft_wordmodel::freeform::MAX_POINTS).enumerate() {
+diff --git a/crates/docx/tests/it/as_read_parts.rs b/crates/docx/tests/it/as_read_parts.rs
+index 9c6ae81c2104932603b30bd4e53e5c950e47b3f9..1044cf07d85bf96222405401e2800f20a1b178bd 100644
+--- a/crates/docx/tests/it/as_read_parts.rs
++++ b/crates/docx/tests/it/as_read_parts.rs
+@@ -99,6 +99,28 @@ fn a_preset_is_drawn_as_it_is() {
+     assert!(saved(&doc).contains(geometry));
+ }
+ 
++/// A bracket is an area without an outline and an outline open on one side; `stroke="0"` says the same of a file's own path.
++#[test]
++fn an_area_without_an_outline_stays_without_one() {
++    let read = |geometry: &str| {
++        let mut doc = craft_docx::read(&shape(geometry, BODY)).unwrap();
++        let InlineObject::Shape { freeform, .. } = object(&mut doc) else { panic!("a shape") };
++        freeform.as_ref().unwrap().paths.clone()
++    };
++    for prst in ["leftBracket", "rightBracket", "leftBrace", "rightBrace"] {
++        let paths = read(&format!(r#"<a:prstGeom prst="{prst}"><a:avLst/></a:prstGeom>"#));
++        let marks: Vec<_> = paths.iter().map(|p| (p.closed, p.no_outline)).collect();
++        assert_eq!(marks, [(true, true), (false, false)], "{prst}");
++        let line = &paths[1].pts;
++        let ([x0, y0], [x1, y1]) = (line[0], line[line.len() - 1]);
++        assert!((x0 - x1).abs() < 0.01 && (y0 - y1).abs() > 40.0, "{prst}: open on its straight side");
++    }
++    let path = |marks: &str| format!(r#"<a:path w="100" h="100"{marks}><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="100" y="0"/></a:lnTo><a:lnTo><a:pt x="100" y="100"/></a:lnTo><a:close/></a:path>"#);
++    let paths = read(&format!("<a:custGeom><a:pathLst>{}{}</a:pathLst></a:custGeom>", path(r#" stroke="0""#), path(r#" fill="none""#)));
++    assert_eq!((paths[0].closed, paths[0].no_outline, paths[0].pts.len()), (true, true, 3));
++    assert_eq!((paths[1].closed, paths[1].no_outline, paths[1].pts.len()), (false, false, 4), "drawn back to its start");
++}
++
+ #[test]
+ fn a_shape_made_another_kind_leaves_its_old_geometry() {
+     let mut doc = craft_docx::read(&shape(GEOMETRY, BODY)).unwrap();
+diff --git a/crates/docx/tests/it/roundtrip.rs b/crates/docx/tests/it/roundtrip.rs
+index fa69c5e82eef138c9523e63dba23e53eb5377c50..81922d11ffab5326f0c5027d8d73d34a20cd0852 100644
+--- a/crates/docx/tests/it/roundtrip.rs
++++ b/crates/docx/tests/it/roundtrip.rs
+@@ -2352,7 +2352,7 @@ fn ink_and_freeforms_round_trip_as_custom_geometry() {
+     let triangle = Freeform {
+         w: 40.0,
+         h: 40.0,
+-        paths: vec![FreePath { pts: vec![[0.0, 40.0], [20.0, 0.0], [40.0, 40.0]], closed: true }],
++        paths: vec![FreePath { pts: vec![[0.0, 40.0], [20.0, 0.0], [40.0, 40.0]], closed: true, ..Default::default() }],
+         ..Default::default()
+     };
+     let tri = shape(Some(Rgb(0, 0x80, 0)), 1.0, Wrap::Square, triangle);
+diff --git a/crates/flow/src/from_doc.rs b/crates/flow/src/from_doc.rs
+index 4162d89d048d7abe3003e4c968b87f033ff3ed91..82e325590fd274aa5b080576972e70e3cdd4c5f9 100644
+--- a/crates/flow/src/from_doc.rs
++++ b/crates/flow/src/from_doc.rs
+@@ -376,9 +376,9 @@ fn frame_freeform(corner: Option<u32>, w: f32, h: f32) -> craft_wordmodel::freef
+     use craft_wordmodel::freeform::{FreePath, Freeform};
+     let (w, h) = (craft_wordmodel::geom::finite(w).max(0.0), craft_wordmodel::geom::finite(h).max(0.0));
+     let t = craft_wordmodel::connector::frame_width(corner, w, h);
+-    let mut paths = vec![FreePath { pts: vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], closed: true }];
++    let mut paths = vec![FreePath { pts: vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], closed: true, ..Default::default() }];
+     if w - 2.0 * t > 0.0 && h - 2.0 * t > 0.0 {
+-        paths.push(FreePath { pts: vec![[t, t], [t, h - t], [w - t, h - t], [w - t, t]], closed: true });
++        paths.push(FreePath { pts: vec![[t, t], [t, h - t], [w - t, h - t], [w - t, t]], closed: true, ..Default::default() });
+     }
+     Freeform { w, h, paths, ..Default::default() }
+ }
+diff --git a/crates/odf/src/text/path.rs b/crates/odf/src/text/path.rs
+index 56700227264679bd3e0b5c196eadfaf9c3ff73fb..fd459b0e0815e5d1f34cf0bc2709f05d72ec153a 100644
+--- a/crates/odf/src/text/path.rs
++++ b/crates/odf/src/text/path.rs
+@@ -43,7 +43,7 @@ fn freeform(paths: Vec<FreePath>, vb: Option<[f32; 4]>) -> Option<Freeform> {
+     let paths: Vec<FreePath> = paths
+         .into_iter()
+         .take(MAX_PATHS)
+-        .map(|p| FreePath { pts: p.pts.into_iter().take(MAX_POINTS).map(|[x, y]| [x - x0, y - y0]).collect(), closed: p.closed })
++        .map(|p| FreePath { pts: p.pts.into_iter().take(MAX_POINTS).map(|[x, y]| [x - x0, y - y0]).collect(), closed: p.closed, ..Default::default() })
+         .filter(|p| !p.pts.is_empty())
+         .collect();
+     (!paths.is_empty()).then(|| Freeform { w: w.max(0.0), h: h.max(0.0), paths, ..Default::default() }.sanitized())
+@@ -53,7 +53,7 @@ fn freeform(paths: Vec<FreePath>, vb: Option<[f32; 4]>) -> Option<Freeform> {
+ pub(super) fn points(v: &str, closed: bool, vb: Option<[f32; 4]>) -> Option<Freeform> {
+     let n: Vec<f32> = numbers(v).collect();
+     let pts = n.as_chunks::<2>().0.iter().map(|c| [c[0], c[1]]).take(MAX_POINTS).collect();
+-    freeform(vec![FreePath { pts, closed }], vb)
++    freeform(vec![FreePath { pts, closed, ..Default::default() }], vb)
+ }
+ 
+ /// A regular polygon (§10.3.6) of `corners` corners in a `w` × `h` box, its first corner at the
+@@ -72,7 +72,7 @@ pub(super) fn regular(corners: u32, concave: bool, sharpness: f32, w: f32, h: f3
+             pts.push([(rx + rx * inner * b.cos()) as f32, (ry + ry * inner * b.sin()) as f32]);
+         }
+     }
+-    freeform(vec![FreePath { pts, closed: true }], Some([0.0, 0.0, w, h]))
++    freeform(vec![FreePath { pts, closed: true, ..Default::default() }], Some([0.0, 0.0, w, h]))
+ }
+ 
+ /// A path's SVG path data (`svg:d`, §19.523: moves, lines, cubic and quadratic curves and
+@@ -214,7 +214,7 @@ impl PathReader {
+     fn end(&mut self, closed: bool) {
+         let pts = std::mem::take(&mut self.cur);
+         if !pts.is_empty() && self.paths.len() < MAX_PATHS {
+-            self.paths.push(FreePath { pts, closed });
++            self.paths.push(FreePath { pts, closed, ..Default::default() });
+         }
+     }
+ 
+diff --git a/crates/wordmodel/src/freeform.rs b/crates/wordmodel/src/freeform.rs
+index 6b46d3b0f4024bb354e3390e61fe81d0d72af624..864a7648dadd56f362f8ee9ac47302575c7ec2b5 100644
+--- a/crates/wordmodel/src/freeform.rs
++++ b/crates/wordmodel/src/freeform.rs
+@@ -71,6 +71,9 @@ impl InkTool {
+ pub struct FreePath {
+     pub pts: Vec<[f32; 2]>,
+     pub closed: bool,
++    /// Only filled (`stroke="0"`): the area of a bracket, whose outline is another path, open on one side.
++    #[serde(skip_serializing_if = "std::ops::Not::not")]
++    pub no_outline: bool,
+ }
+ 
+ /// A freeform shape's geometry: paths in a `w` × `h` coordinate space that is stretched over the
+@@ -103,7 +106,7 @@ impl Default for Freeform {
+ impl Freeform {
+     /// An ink stroke through `pts` (shape-local points, already in the `w` × `h` frame).
+     pub fn ink(tool: InkTool, w: f32, h: f32, pts: Vec<[f32; 2]>) -> Freeform {
+-        Freeform { w, h, paths: vec![FreePath { pts, closed: false }], alpha: tool.alpha(), ink: Some(tool), order: None }.sanitized()
++        Freeform { w, h, paths: vec![FreePath { pts, closed: false, ..Default::default() }], alpha: tool.alpha(), ink: Some(tool), order: None }.sanitized()
+     }
+ 
+     /// The same geometry with non-finite points dropped, coordinates clamped, the counts capped
+@@ -187,7 +190,7 @@ mod tests {
+     fn hostile_geometry_is_sanitized() {
+         let mut pts = vec![[f32::NAN, 1.0], [2.0, f32::INFINITY], [1.0, 2.0], [1e30, -1e30]];
+         pts.extend(std::iter::repeat_n([3.0, 3.0], MAX_POINTS * 2));
+-        let f = Freeform { w: f32::NAN, h: -4.0, paths: vec![FreePath { pts, closed: false }], alpha: 7.0, ink: None, order: None }.sanitized();
++        let f = Freeform { w: f32::NAN, h: -4.0, paths: vec![FreePath { pts, closed: false, ..Default::default() }], alpha: 7.0, ink: None, order: None }.sanitized();
+         assert_eq!((f.w, f.h, f.alpha), (0.0, 0.0, 1.0));
+         let p = &f.paths[0].pts;
+         assert_eq!(p.len(), MAX_POINTS);

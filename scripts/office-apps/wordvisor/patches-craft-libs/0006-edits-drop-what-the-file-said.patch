@@ -1,0 +1,205 @@
+What a file says of an object beyond the model (0001) can be dropped for the side of it the user edits: `AsRead::forget`.
+
+- An edit the model doesn't show is drawn into the picture's bitmap. The old recolouring and outline were written on top of it, so another
+  program showed the picture without the edit.
+- A picture's recolouring, shape, outline and effects are kept apart, so an edit of one leaves the others.
+
+---
+diff --git a/crates/docx/src/as_read.rs b/crates/docx/src/as_read.rs
+index 209432ea589ea81e6d27e75d14966d5769a9d540..07344c6e80d012cefae246f0b114f9e59282515b 100644
+--- a/crates/docx/src/as_read.rs
++++ b/crates/docx/src/as_read.rs
+@@ -25,12 +25,12 @@ pub(crate) fn keep_children(kept: &mut AsRead, name: &str, e: &El, names: &[&str
+ }
+ 
+ /// Writes what `make` makes of the model or, while that is what it made of the model as read, the part `name` as the
+-/// file had it.
+-pub(crate) fn or_as_read(w: &mut W, kept: &AsRead, name: &str, make: impl FnOnce(&mut W)) {
++/// file had it. Whether it was the file's.
++pub(crate) fn or_as_read(w: &mut W, kept: &AsRead, name: &str, make: impl FnOnce(&mut W)) -> bool {
+     let start = w.s.len();
+     make(w);
+-    if let Some(xml) = w.s.get(start..).and_then(|made| kept.unchanged(name, made)) {
+-        w.s.truncate(start);
+-        w.s.push_str(xml);
+-    }
++    let Some(xml) = w.s.get(start..).and_then(|made| kept.unchanged(name, made)) else { return false };
++    w.s.truncate(start);
++    w.s.push_str(xml);
++    true
+ }
+diff --git a/crates/docx/src/read/story/drawing.rs b/crates/docx/src/read/story/drawing.rs
+index e98a91c202495977c1df5f9fd61c6eec1eb18a6d..100b94f6d2146bb3b14f1331d9a0155b18bbf553 100644
+--- a/crates/docx/src/read/story/drawing.rs
++++ b/crates/docx/src/read/story/drawing.rs
+@@ -1,6 +1,6 @@
+ use craft_wordmodel::as_read::AsRead;
+ 
+-use crate::as_read::keep;
++use crate::as_read::{keep, keep_children};
+ use crate::write;
+ use crate::xml::xml_of;
+ 
+@@ -361,6 +361,8 @@ impl Reader<'_> {
+     fn keep_picture(&mut self, kept: &mut AsRead, blip: &El, props: Option<&El>, rels: &Rels, (media, fx): (&str, craft_wordmodel::picfx::PicFx)) {
+         let effects = xml_of(blip.els().filter(|e| e.name != "a:extLst"));
+         keep(kept, "blip", effects, |w| write::picture_effects(w, fx));
++        // Recolouring on its own, for a picture whose brightness or transparency is changed: the model has no more of it.
++        keep_children(kept, "recolour", blip, &["a:biLevel", "a:clrChange", "a:clrRepl", "a:duotone", "a:grayscl", "a:hsl", "a:tint"]);
+         let exts: Vec<&El> = blip.children("a:extLst").flat_map(|l| l.children("a:ext")).collect();
+         let others = xml_of(exts.iter().copied().filter(|x| x.els().next().is_some() && crate::xml::self_contained(x)));
+         if let Some(others) = others.filter(|x| !x.is_empty()) {
+@@ -370,11 +372,17 @@ impl Reader<'_> {
+         if let Some(svg) = svg.and_then(|id| self.media_for(rels, id)) {
+             kept.keep("svg", svg, media);
+         }
+-        let frame = props.and_then(|p| xml_of(p.els().filter(|e| e.name != "a:xfrm")));
++        // The shape it is cropped to, its outline and its effects, each on its own: an edit replaces one of them.
++        let Some(props) = props else { return };
++        let effects = ["a:effectLst", "a:effectDag", "a:scene3d", "a:sp3d", "a:extLst"];
++        let shape = props.els().filter(|e| !["a:xfrm", "a:ln"].contains(&e.name.as_str()) && !effects.contains(&e.name.as_str()));
++        keep(kept, "shape", xml_of(shape), write::picture_shape);
++        keep_children(kept, "outline", props, &["a:ln"]);
+         // A soft edge out of bounds was read as another one.
+-        let edge = props.and_then(|p| p.child("a:effectLst")).and_then(|l| l.child("a:softEdge")).and_then(|e| e.attr("rad"));
+-        let frame = frame.filter(|_| edge.map(str::to_string) == fx.soft_edge_emu.map(|v| v.to_string()));
+-        keep(kept, "frame", frame, |w| write::picture_frame(w, fx));
++        let edge = props.child("a:effectLst").and_then(|l| l.child("a:softEdge")).and_then(|e| e.attr("rad"));
++        let effects = xml_of(props.els().filter(|e| effects.contains(&e.name.as_str())));
++        let effects = effects.filter(|_| edge.map(str::to_string) == fx.soft_edge_emu.map(|v| v.to_string()));
++        keep(kept, "effects", effects, |w| write::picture_edges(w, fx));
+     }
+ 
+     /// A `wpg:wgp` group (`w` × `h`): its pictures, shapes and text boxes, nested groups
+diff --git a/crates/docx/src/write.rs b/crates/docx/src/write.rs
+index 0f739c81de22e84d8c30ecaa7a4338fbea5f0a95..4912eab01b6ee5ff243c42a7048ed9984c3b0d7e 100644
+--- a/crates/docx/src/write.rs
++++ b/crates/docx/src/write.rs
+@@ -15,7 +15,7 @@ mod save_cost;
+ mod sdt;
+ mod story;
+ pub(crate) use props::margins;
+-pub(crate) use story::{effect_list, page_borders, picture_effects, picture_frame, shape_body, shape_fill, shape_geometry, shape_line, shape_nv, written_toc_span};
++pub(crate) use story::{effect_list, page_borders, picture_edges, picture_effects, picture_shape, shape_body, shape_fill, shape_geometry, shape_line, shape_nv, written_toc_span};
+ mod watermark;
+ mod wordart;
+ 
+diff --git a/crates/docx/src/write/story.rs b/crates/docx/src/write/story.rs
+index 6eefe0710ba58bda808e8a9e458b737c67b812a5..1d3443973f2ff089a35dc7bace33f4e62b3d71f3 100644
+--- a/crates/docx/src/write/story.rs
++++ b/crates/docx/src/write/story.rs
+@@ -25,7 +25,7 @@ mod toc;
+ pub(super) use drawing::spin_attrs;
+ pub(super) use section::note_pr_inner;
+ pub(crate) use section::page_borders;
+-pub(crate) use drawing::{effect_list, picture_effects, picture_frame, shape_body, shape_fill, shape_geometry, shape_line, shape_nv};
++pub(crate) use drawing::{effect_list, picture_edges, picture_effects, picture_shape, shape_body, shape_fill, shape_geometry, shape_line, shape_nv};
+ pub(crate) use toc::written_toc_span;
+ 
+ const MAX_DEPTH: usize = 24;
+diff --git a/crates/docx/src/write/story/drawing.rs b/crates/docx/src/write/story/drawing.rs
+index 6c06bb4948530e876b7e4112a91851b6efe09961..f5aee99692c3084245c4312a99f461b11a8da29c 100644
+--- a/crates/docx/src/write/story/drawing.rs
++++ b/crates/docx/src/write/story/drawing.rs
+@@ -51,7 +51,9 @@ impl Writer<'_> {
+         w.close("pic:nvPicPr");
+         w.open("pic:blipFill", &[]);
+         w.open("a:blip", &[("r:embed", &rid)]);
+-        or_as_read(w, &float.as_read, "blip", |w| picture_effects(w, *fx));
++        if !or_as_read(w, &float.as_read, "blip", |w| picture_effects(w, *fx)) {
++            w.raw(float.as_read.extra("recolour").unwrap_or_default());
++        }
+         // A picture's SVG original, while this is still the picture shown for it.
+         let svg = float.as_read.unchanged("svg", media).and_then(|key| Some((key, self.media_files.get(key)?.clone())));
+         let others = float.as_read.extra("blipExt").unwrap_or_default();
+@@ -78,7 +80,9 @@ impl Writer<'_> {
+         w.close("pic:blipFill");
+         w.open("pic:spPr", &[("bwMode", "auto")]);
+         xfrm(w, member.off, *iw, *ih, float.spin());
+-        or_as_read(w, &float.as_read, "frame", |w| picture_frame(w, *fx));
++        or_as_read(w, &float.as_read, "shape", picture_shape);
++        w.raw(float.as_read.extra("outline").unwrap_or_default());
++        or_as_read(w, &float.as_read, "effects", |w| picture_edges(w, *fx));
+         w.close("pic:spPr");
+         w.close("pic:pic");
+     }
+@@ -420,11 +424,15 @@ pub(crate) fn picture_effects(w: &mut W, fx: PicFx) {
+     }
+ }
+ 
+-/// What follows a picture's `a:xfrm`: its outline shape and soft edge.
+-pub(crate) fn picture_frame(w: &mut W, fx: PicFx) {
++/// What follows a picture's `a:xfrm`: the shape it shows in.
++pub(crate) fn picture_shape(w: &mut W) {
+     w.open("a:prstGeom", &[("prst", "rect")]);
+     w.empty("a:avLst", &[]);
+     w.close("a:prstGeom");
++}
++
++/// A picture's soft edge.
++pub(crate) fn picture_edges(w: &mut W, fx: PicFx) {
+     if let Some(radius) = fx.clamped().soft_edge_emu {
+         w.open("a:effectLst", &[]);
+         w.empty("a:softEdge", &[("rad", &n(i64::from(radius)))]);
+diff --git a/crates/docx/tests/it/as_read_parts.rs b/crates/docx/tests/it/as_read_parts.rs
+index 6bc2bc539a30b622beec164eda08f4bce1490f49..9c6ae81c2104932603b30bd4e53e5c950e47b3f9 100644
+--- a/crates/docx/tests/it/as_read_parts.rs
++++ b/crates/docx/tests/it/as_read_parts.rs
+@@ -126,6 +126,21 @@ fn picture_effects_outline_and_the_svg_original_are_kept() {
+     let target = target.split_once('"').unwrap().0;
+     assert!(part(&bytes, &format!("word/{target}")).starts_with("<svg"));
+ 
++    // Each side of it that is edited goes without the others: another brightness keeps the recolouring and the frame.
++    let edit = |change: &dyn Fn(&mut craft_wordmodel::picfx::PicFx, &mut craft_wordmodel::as_read::AsRead)| {
++        let mut doc = doc.clone();
++        let InlineObject::Image { fx, float, .. } = object(&mut doc) else { panic!("a picture") };
++        change(fx, &mut float.as_read);
++        saved(&doc)
++    };
++    let brighter = edit(&|fx, _| fx.bright = 20_000);
++    assert!(brighter.contains(r#"<a:lum bright="20000" contrast="0"/><a:grayscl/>"#) && brighter.contains(frame), "{brighter}");
++    let recoloured = edit(&|_, kept| kept.forget(&["blip", "recolour"]));
++    assert!(!recoloured.contains("grayscl") && recoloured.contains(r#"<a:lum bright="10000""#) && recoloured.contains(frame), "{recoloured}");
++    let bordered = edit(&|_, kept| kept.forget(&["outline", "shape"]));
++    assert!(!bordered.contains("<a:ln") && !bordered.contains("ellipse") && bordered.contains(r#"prst="rect""#), "{bordered}");
++    assert!(bordered.contains(blip) && bordered.contains(r#"<a:softEdge rad="63500"/>"#), "{bordered}");
++
+     // Another picture in its place isn't a drawing of that file.
+     let other = "other.png".to_string();
+     let png = doc.media.iter().find(|(key, _)| key.ends_with(".png")).map(|(_, bytes)| bytes.clone()).unwrap();
+diff --git a/crates/wordmodel/src/as_read.rs b/crates/wordmodel/src/as_read.rs
+index 2019cc0970af412d8f3a9d2f2a21b45eb2bf8ed6..1d8c128ef9a3a3cc3876d969cc2c69551d8a6bae 100644
+--- a/crates/wordmodel/src/as_read.rs
++++ b/crates/wordmodel/src/as_read.rs
+@@ -58,6 +58,18 @@ impl AsRead {
+         (part.made == Some(fingerprint(made))).then_some(part.xml.as_str())
+     }
+ 
++    /// Drops the parts `names`: the user changed that side of the object, in a way the model may not show (a recolour
++    /// drawn into the picture's own bitmap, "no fill" for a pattern read as none).
++    pub fn forget(&mut self, names: &[&str]) {
++        let Some(parts) = &mut self.0 else { return };
++        if names.iter().any(|name| parts.contains_key(*name)) {
++            Arc::make_mut(parts).retain(|name, _| !names.contains(&name.as_str()));
++        }
++        if parts.is_empty() {
++            self.0 = None;
++        }
++    }
++
+     /// The part `name` that the model has nothing of.
+     pub fn extra(&self, name: &str) -> Option<&str> {
+         self.0.as_ref()?.get(name).filter(|p| p.made.is_none()).map(|p| p.xml.as_str())
+@@ -79,6 +91,12 @@ mod tests {
+         assert_eq!(kept.unchanged("fill", "<rgb/>"), Some("<theme/>"));
+         assert_eq!(kept.unchanged("fill", "<other/>"), None);
+         assert_eq!((kept.extra("style"), kept.extra("fill")), (Some("<style/>"), None));
++        let mut edited = kept.clone();
++        edited.forget(&["fill", "none such"]);
++        assert_eq!((edited.unchanged("fill", "<rgb/>"), edited.extra("style")), (None, Some("<style/>")));
++        assert_eq!(kept.unchanged("fill", "<rgb/>"), Some("<theme/>"), "the copy before the edit (Undo) keeps it");
++        edited.forget(&["style"]);
++        assert!(edited.is_empty());
+         assert_eq!(serde_json::to_string(&AsRead::default()).unwrap(), "null");
+     }
+ }

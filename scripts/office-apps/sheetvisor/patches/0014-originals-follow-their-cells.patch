@@ -1,0 +1,1240 @@
+What is kept of the original file follows inserted and deleted rows and renamed sheets instead of being written anew, or left behind.
+
+- Charts: `Preserved::refs` lists the references in the kept XML, `Workbook::rewrite_references` moves them with every other one, and
+  `xlsx/passthrough/kept_refs.rs` puts them back into the original part. A chart whose cells moved was written from the model before, which
+  holds one of a treemap's six series and none of the fonts, axis bounds and point colours. References the model has no place for (a title,
+  a filtered series, hidden names) move too. So do those of chart sheets, which kept plotting the old cells, or were dropped with a rename.
+- Form controls the model has no kind for (check boxes, list boxes) and embedded objects move with their cells, as buttons and sliders do,
+  and their linked cells and lists follow.
+- Sparkline groups keep their settings, colours, date axis and grouping (`SparklineGroup`).
+- The apostrophe that keeps a cell's text as text (`quotePrefix`), and the page size of a spin button.
+
+---
+diff --git a/crates/engine/src/cmd/insert/objects.rs b/crates/engine/src/cmd/insert/objects.rs
+index 4079d7f2af077077dffad6a3e3c4ca26b85ca16f..3aa4d77161baded9e9b20e064463cbfb177d3865 100644
+--- a/crates/engine/src/cmd/insert/objects.rs
++++ b/crates/engine/src/cmd/insert/objects.rs
+@@ -22,7 +22,7 @@ pub(super) fn insert_sparkline(s: &mut Session, p: &Json) -> Result<Json> {
+     edit(s, |cx| {
+         let sh = cx.sheet_mut(sheet)?;
+         sh.sparklines.retain(|x| x.cell != loc);
+-        sh.sparklines.push(Sparkline { cell: loc, source: src.clone(), kind, color: Color::Theme(4, 0), markers });
++        sh.sparklines.push(Sparkline { cell: loc, source: src.clone(), kind, color: Color::Theme(4, 0), markers, group: None });
+         Ok(Json::Null)
+     })
+ }
+diff --git a/crates/engine/src/cmd/print/tests.rs b/crates/engine/src/cmd/print/tests.rs
+index 4fca8ce705b48ee076c109365b7e35b1cae09122..e366e1c2dfe8b5132d67bc82ac73b8ccd17b892f 100644
+--- a/crates/engine/src/cmd/print/tests.rs
++++ b/crates/engine/src/cmd/print/tests.rs
+@@ -247,6 +247,7 @@ fn rtl_sheet_sparkline_reflects_with_cell_geometry() {
+         kind: SparklineKind::Line,
+         color: Color::rgb(255, 0, 0),
+         markers: false,
++        group: None,
+     });
+     let options = PrintOptions { ranges: RangeRef::parse("A1:B2").into_iter().collect(), ..PrintOptions::default() };
+     let ltr = render_pdf(&wb, &layouts(&wb, &options), "", "").unwrap().bytes;
+diff --git a/crates/engine/src/cmd/quick_analysis.rs b/crates/engine/src/cmd/quick_analysis.rs
+index fc4358777fc8fe3ca04a0ab125da4c83196ba0ec..56b5a1c67e6d165f5f68d5efec3190912dd516d9 100644
+--- a/crates/engine/src/cmd/quick_analysis.rs
++++ b/crates/engine/src/cmd/quick_analysis.rs
+@@ -279,7 +279,7 @@ fn add_sparklines(s: &mut Session, p: &Json) -> Result<Json> {
+         let sh = cx.sheet_mut(sheet)?;
+         for (cell, source) in sparks {
+             sh.sparklines.retain(|x| x.cell != cell);
+-            sh.sparklines.push(Sparkline { cell, source, kind, color: Color::Theme(4, 0), markers });
++            sh.sparklines.push(Sparkline { cell, source, kind, color: Color::Theme(4, 0), markers, group: None });
+         }
+         Ok(())
+     })?;
+diff --git a/crates/engine/src/cmd/sheet/tabs.rs b/crates/engine/src/cmd/sheet/tabs.rs
+index 77852566c58b3a47a10bb3a99cd826e895ff7ce2..afedf24d2ff1efd7964d03d7ab1212d5371a667b 100644
+--- a/crates/engine/src/cmd/sheet/tabs.rs
++++ b/crates/engine/src/cmd/sheet/tabs.rs
+@@ -94,13 +94,15 @@ pub(super) fn rename_sheet(s: &mut Session, p: &Json) -> Result<Json> {
+                 continue;
+             }
+             let Some(sh) = cx.wb.sheet_mut(si) else { continue };
+-            for ch in sh.charts.iter_mut() {
++            let mut kept = sh.preserved.take().map(std::sync::Arc::unwrap_or_clone);
++            for ch in sh.charts.iter_mut().chain(kept.iter_mut().flat_map(|p| &mut p.charts).map(|k| &mut k.chart)) {
+                 if let Some((sheet, pivot)) = ch.pivot.as_deref().and_then(crate::pivot::parse_chart_link)
+                     && sheet.eq_ignore_ascii_case(&old)
+                 {
+                     ch.pivot = Some(crate::pivot::chart_link(&name, &pivot));
+                 }
+             }
++            sh.preserved = kept.map(std::sync::Arc::new);
+         }
+         crate::cmd::edit::rewrite_python_refs(&mut cx.wb, &|_, e| gridcraft_formula::adjust::rename_sheet(e, &old, &name))?;
+         cx.structural = true;
+diff --git a/crates/model/src/features.rs b/crates/model/src/features.rs
+index bd29eb1d208bb773fa9624655cf740d3f699768a..2f81ef39b068ed21339fbbf858058e170ab7b020 100644
+--- a/crates/model/src/features.rs
++++ b/crates/model/src/features.rs
+@@ -1305,6 +1305,22 @@ pub struct Sparkline {
+     pub kind: SparklineKind,
+     pub color: Color,
+     pub markers: bool,
++    /// The settings its file gives it beyond these; sparklines of one group are next to each other.
++    #[serde(skip)]
++    pub group: Option<std::sync::Arc<SparklineGroup>>,
++}
++
++/// A file's sparkline group with everything it says about itself. A save writes it back.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct SparklineGroup {
++    /// Its attributes but for the type: high, low, first, last and negative points, axes, line weight, gaps.
++    pub settings: Vec<(String, String)>,
++    /// The colour elements by name, each with its attributes.
++    pub colors: Vec<(String, Vec<(String, String)>)>,
++    /// The cells with the dates of a date axis.
++    pub dates: Option<String>,
++    /// What tells it from another group that says the same.
++    pub uid: Option<String>,
+ }
+ 
+ // ---------------------------------------------------------------- filter & sort
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index a0473a61acb47a9f31a6d128ff3090c8b88e2905..192c3581fe721e8e76916dd5b31a636b03839594 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -24,7 +24,7 @@ pub use cell::{Cell, CellPicture, Formula};
+ pub use features::*;
+ pub use macros::*;
+ pub use password::PasswordHash;
+-pub use preserved::{Preserved, PreservedChart, PreservedDrawing, PreservedObject, PreservedPart, PreservedRel, PreservedSheet, PreservedXml, ReadAs};
++pub use preserved::{Preserved, PreservedChart, PreservedControl, PreservedDrawing, PreservedObject, PreservedPart, PreservedRel, PreservedSheet, PreservedXml, ReadAs};
+ pub use python::{PyCode, PyOutput};
+ pub use rich_text::{RichRun, RichText, RichTexts};
+ pub use text_source::{KeepFile, TextSource};
+diff --git a/crates/model/src/preserved.rs b/crates/model/src/preserved.rs
+index 8cb9a89d2e95b2e48c78ff4ddbf85266cbc0cdd6..2fa6f34ed162f34c2003c4d701655f0d933af385 100644
+--- a/crates/model/src/preserved.rs
++++ b/crates/model/src/preserved.rs
+@@ -109,6 +109,16 @@ pub struct PreservedObject {
+     pub xml: String,
+ }
+ 
++/// A form control of a kind the model doesn't have (a check box, a list box) or an embedded object, kept as the file has it.
++#[derive(Clone, Debug, PartialEq)]
++pub struct PreservedControl {
++    /// The number of its VML shape, which its sheet entry gives too.
++    pub number: u64,
++    /// Where it stood in the file, and where it stands now.
++    pub was_at: Anchor,
++    pub anchor: Anchor,
++}
++
+ /// A sheet's drawing: its objects in order, bottom first, and the relationships and parts their XML refers to by id.
+ #[derive(Clone, Debug, Default, PartialEq)]
+ pub struct PreservedDrawing {
+@@ -138,6 +148,11 @@ pub struct Preserved {
+     pub charts: Vec<PreservedChart>,
+     /// The original objects of the sheet's drawing (sheet owner only).
+     pub drawing: PreservedDrawing,
++    /// The kept form controls and embedded objects (sheet owner only).
++    pub controls: Vec<PreservedControl>,
++    /// The references in the kept charts, chart sheets and form controls, each as the source file has it and as it reads now:
++    /// `Workbook::rewrite_references` moves the second with the cells, and a save writes it in place of the first.
++    pub refs: Vec<(String, String)>,
+ }
+ 
+ impl Preserved {
+diff --git a/crates/model/src/sheet.rs b/crates/model/src/sheet.rs
+index 6dba84fc94fb04a7a483d81a39694760fa8ee139..5b38f1ebef6f48a72df8647517e26ff65c1ea83d 100644
+--- a/crates/model/src/sheet.rs
++++ b/crates/model/src/sheet.rs
+@@ -370,6 +370,7 @@ impl Sheet {
+             .chain(self.slicers.iter().map(|o| &o.anchor))
+             .chain(self.controls.iter().map(|o| &o.anchor))
+             .chain(self.preserved.iter().flat_map(|p| &p.drawing.objects).filter(|o| o.read_as == ReadAs::Unshown).map(|o| &o.anchor))
++            .chain(self.preserved.iter().flat_map(|p| &p.controls).map(|c| &c.anchor))
+     }
+ 
+     pub fn object_anchors_mut(&mut self) -> impl Iterator<Item = &mut Anchor> {
+@@ -384,10 +385,12 @@ impl Sheet {
+                 self.preserved
+                     .iter_mut()
+                     // Copied only when there is something to move: what is kept can be large.
+-                    .filter(|p| p.drawing.objects.iter().any(|o| o.read_as == ReadAs::Unshown))
+-                    .flat_map(|p| &mut Arc::make_mut(p).drawing.objects)
+-                    .filter(|o| o.read_as == ReadAs::Unshown)
+-                    .map(|o| &mut o.anchor),
++                    .filter(|p| !p.controls.is_empty() || p.drawing.objects.iter().any(|o| o.read_as == ReadAs::Unshown))
++                    .flat_map(|p| {
++                        let p = Arc::make_mut(p);
++                        let objects = p.drawing.objects.iter_mut().filter(|o| o.read_as == ReadAs::Unshown).map(|o| &mut o.anchor);
++                        objects.chain(p.controls.iter_mut().map(|c| &mut c.anchor))
++                    }),
+             )
+     }
+     /// Displayed value of a cell: its own value, or a spilled value.
+diff --git a/crates/model/src/style.rs b/crates/model/src/style.rs
+index fefb5db0049dbeae140c93eae6ec8a8e9fc5cdcc..1c4588456b7328833c3f2e4e28f086c0eb56a7de 100644
+--- a/crates/model/src/style.rs
++++ b/crates/model/src/style.rs
+@@ -417,6 +417,9 @@ pub struct Style {
+     /// Number format code; "General" by default.
+     pub num_fmt: NumFmt,
+     pub protection: Protection,
++    /// Its text was typed after an apostrophe: Excel keeps it text when it is edited there.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub quote_prefix: bool,
+     /// Differential formats only.
+     #[serde(default)]
+     pub dxf_stated: DxfStated,
+diff --git a/crates/model/src/workbook.rs b/crates/model/src/workbook.rs
+index 765c7a7841a3ced5665030f0858968f1bfe488b3..dbd2d93487cb348ba0e73dc1e8072412174cbb8f 100644
+--- a/crates/model/src/workbook.rs
++++ b/crates/model/src/workbook.rs
+@@ -8,6 +8,8 @@ use gridcraft_formula::Expr;
+ use serde::{Deserialize, Serialize};
+ 
+ use crate::cell::Formula;
++use crate::features::{Chart, Sparkline};
++use crate::preserved::Preserved;
+ use crate::sheet::Sheet;
+ use crate::style::{StyleTable, Theme};
+ 
+@@ -463,6 +465,22 @@ fn rewrite_text(t: &mut String, f: &dyn Fn(Expr) -> Expr) -> bool {
+     rewrite_with(t, f, gridcraft_formula::parse)
+ }
+ 
++/// The kept original parts with their charts' references moved, if any of them moves: they are written in place of what the
++/// model holds of those charts, so `chart` is what does the same to the charts of the model.
++fn rewrite_kept(kept: Option<&Preserved>, f: &dyn Fn(Expr) -> Expr, chart: &dyn Fn(&mut Chart)) -> Option<Arc<Preserved>> {
++    let kept = kept?;
++    let texts = kept.refs.iter().chain(kept.charts.iter().flat_map(|k| &k.names)).map(|(_, now)| now);
++    if !texts.into_iter().any(|t| rewrite_text(&mut t.clone(), f)) {
++        return None;
++    }
++    let mut kept = kept.clone();
++    kept.charts.iter_mut().for_each(|k| chart(&mut k.chart));
++    kept.refs.iter_mut().chain(kept.charts.iter_mut().flat_map(|k| &mut k.names)).for_each(|(_, now)| {
++        rewrite_text(now, f);
++    });
++    Some(Arc::new(kept))
++}
++
+ impl Workbook {
+     /// Rewrites every reference the workbook holds with `f`, given where each is held, in one
+     /// place: cell formulas (keeping their array and spill kind), defined names, conditional
+@@ -498,6 +516,10 @@ impl Workbook {
+             let defined = || names.iter().any(|(n, scope)| scope.is_none_or(|s| s == si) && *n == t.to_lowercase());
+             !t.starts_with('=') && !t.contains('!') && !defined()
+         };
++        let host = RefHost { sheet: None, name: NAME_HOST };
++        if let Some(kept) = rewrite_kept(self.preserved.as_deref(), &|e| f(host, e), &|_| {}) {
++            self.preserved = Some(kept);
++        }
+         for (si, shared) in self.sheets.iter_mut().enumerate() {
+             // Worked out on the shared sheet; a list is copied only when something in it
+             // changes, and a sheet nothing changes on stays shared with undo snapshots.
+@@ -539,6 +561,27 @@ impl Workbook {
+                     hit
+                 })
+             };
++            let rewrite_chart = |ch: &mut Chart| {
++                for se in &mut ch.series {
++                    rewrite_text(&mut se.values, &f);
++                    for t in [&mut se.categories, &mut se.bubble_sizes].into_iter().flatten() {
++                        rewrite_text(t, &f);
++                    }
++                    if let Some(t) = se.name.as_mut().filter(|t| !label(t, si)) {
++                        rewrite_text(t, &f);
++                    }
++                }
++                // A source this edit breaks is dropped; one already broken before it
++                // (from a file, or an earlier edit) is kept as it was.
++                let was_dead = dead(ch.source.as_deref());
++                if let Some(src) = &mut ch.source {
++                    rewrite_text(src, &f);
++                }
++                if !was_dead && dead(ch.source.as_deref()) {
++                    ch.source = None;
++                }
++            };
++            let preserved = rewrite_kept(sh.preserved.as_deref(), &f, &rewrite_chart);
+             let charts = sh
+                 .charts
+                 .iter()
+@@ -552,32 +595,17 @@ impl Workbook {
+                 })
+                 .then(|| {
+                     let mut v = sh.charts.clone();
+-                    for ch in &mut v {
+-                        for se in &mut ch.series {
+-                            rewrite_text(&mut se.values, &f);
+-                            for t in [&mut se.categories, &mut se.bubble_sizes].into_iter().flatten() {
+-                                rewrite_text(t, &f);
+-                            }
+-                            if let Some(t) = se.name.as_mut().filter(|t| !label(t, si)) {
+-                                rewrite_text(t, &f);
+-                            }
+-                        }
+-                        // A source this edit breaks is dropped; one already broken before it
+-                        // (from a file, or an earlier edit) is kept as it was.
+-                        let was_dead = dead(ch.source.as_deref());
+-                        if let Some(src) = &mut ch.source {
+-                            rewrite_text(src, &f);
+-                        }
+-                        if !was_dead && dead(ch.source.as_deref()) {
+-                            ch.source = None;
+-                        }
+-                    }
++                    v.iter_mut().for_each(rewrite_chart);
+                     v
+                 });
+-            let sparklines = sh.sparklines.iter().any(|sp| changes(&sp.source)).then(|| {
++            let dates = |sp: &Sparkline| sp.group.as_ref().and_then(|g| g.dates.clone());
++            let sparklines = sh.sparklines.iter().any(|sp| changes(&sp.source) || dates(sp).is_some_and(|t| changes(&t))).then(|| {
+                 let mut v = sh.sparklines.clone();
+                 v.iter_mut().for_each(|sp| {
+                     rewrite_text(&mut sp.source, &f);
++                    if let Some(t) = sp.group.as_mut().and_then(|g| Arc::make_mut(g).dates.as_mut()) {
++                        rewrite_text(t, &f);
++                    }
+                 });
+                 v
+             });
+@@ -603,6 +631,7 @@ impl Workbook {
+                 && sparklines.is_none()
+                 && pivots.is_none()
+                 && controls.is_none()
++                && preserved.is_none()
+             {
+                 continue;
+             }
+@@ -630,6 +659,9 @@ impl Workbook {
+             if let Some(v) = controls {
+                 sh.controls = v;
+             }
++            if preserved.is_some() {
++                sh.preserved = preserved;
++            }
+         }
+     }
+ 
+diff --git a/crates/xlsx/src/controls.rs b/crates/xlsx/src/controls.rs
+index 7136633ed07ff1b56cfea47cb53dbdb0cc14ff66..2c12e83de2b1a5e34c12d8127157f23a2fed2890 100644
+--- a/crates/xlsx/src/controls.rs
++++ b/crates/xlsx/src/controls.rs
+@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
+ use std::fmt::Write as _;
+ 
+ use gridcraft_core::CellRef;
+-use gridcraft_model::{Anchor, AnchorMode, CONTROL_MAX, ControlAction, ControlKind, FormControl, MacroInput, Sheet};
++use gridcraft_model::{Anchor, AnchorMode, CONTROL_MAX, ControlAction, ControlKind, FormControl, MacroInput, PreservedControl, Sheet};
+ 
+ use crate::package::Rel;
+ use crate::read::Ctx;
+@@ -72,7 +72,7 @@ fn cell_at(sheet: &Sheet, x: f64, y: f64) -> (CellRef, f64, f64) {
+ }
+ 
+ /// The two corners of a control: ((from, dx, dy), (to, dx, dy)), offsets in sheet pixels.
+-fn corners(sheet: &Sheet, a: &Anchor) -> ((CellRef, f64, f64), (CellRef, f64, f64)) {
++pub(crate) fn corners(sheet: &Sheet, a: &Anchor) -> ((CellRef, f64, f64), (CellRef, f64, f64)) {
+     let x1 = sheet.col_left(a.cell.col) + a.dx.max(0.0) as f64;
+     let y1 = sheet.row_top(a.cell.row) + a.dy.max(0.0) as f64;
+     let from = (a.cell, a.dx.max(0.0) as f64, a.dy.max(0.0) as f64);
+@@ -166,11 +166,8 @@ fn ctrl_prop(c: &FormControl) -> String {
+             if c.kind == ControlKind::Slider && c.horizontal {
+                 s.push_str(" horiz=\"1\"");
+             }
+-            let _ = write!(s, " inc=\"{}\" max=\"{}\" min=\"{}\"", c.step, c.max, c.min);
+-            if c.kind == ControlKind::Slider {
+-                let _ = write!(s, " page=\"{}\"", c.page);
+-            }
+-            let _ = write!(s, " val=\"{}\"", c.value);
++            // A spin button has no pages to turn, but Excel gives it a page size too.
++            let _ = write!(s, " inc=\"{}\" max=\"{}\" min=\"{}\" page=\"{}\" val=\"{}\"", c.step, c.max, c.min, c.page, c.value);
+         }
+     }
+     s.push_str("/>");
+@@ -217,11 +214,9 @@ fn vml_shape(sheet: &Sheet, c: &FormControl, id: u64, z: usize) -> String {
+                 let _ = write!(data, "<x:FmlaLink>{}</x:FmlaLink>", esc(l));
+             }
+             let _ = write!(data, "<x:Val>{}</x:Val><x:Min>{}</x:Min><x:Max>{}</x:Max><x:Inc>{}</x:Inc>", c.value, c.min, c.max, c.step);
+-            if c.kind == ControlKind::Slider {
+-                let _ = write!(data, "<x:Page>{}</x:Page>", c.page);
+-                if c.horizontal {
+-                    data.push_str("<x:Horiz/>");
+-                }
++            let _ = write!(data, "<x:Page>{}</x:Page>", c.page);
++            if c.kind == ControlKind::Slider && c.horizontal {
++                data.push_str("<x:Horiz/>");
+             }
+             data.push_str("<x:Dx>22</x:Dx>");
+         }
+@@ -408,6 +403,8 @@ pub struct ReadControls {
+     /// hold (a check box only the drawing has): the drawing is kept for it even when no
+     /// `<controls>` element is left to keep.
+     pub vml_only_unmodelled: bool,
++    /// The controls of kinds the model doesn't hold, and embedded objects.
++    pub kept: Vec<PreservedControl>,
+ }
+ 
+ /// Whether a VML shape the sheet doesn't list is a control that only pass-through can keep: it
+@@ -433,7 +430,7 @@ pub(crate) fn is_note_data(data: &El) -> bool {
+ /// The shapes come from the VML drawing with relationship id `vml_rid` (`<legacyDrawing r:id>`).
+ /// Returns the shape numbers of the controls it read, so pass-through keeps only the others.
+ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels: &[Rel], sheet: &mut Sheet) -> ReadControls {
+-    let mut read = HashSet::new();
++    let (mut read, mut kept) = (HashSet::new(), vec![]);
+     let vml = match vml_rid.and_then(|id| rels.iter().find(|r| r.id == id && r.kind == "vmlDrawing")) {
+         Some(r) => cx.pkg.read_xml(&r.target).ok().flatten(),
+         None => None,
+@@ -498,11 +495,16 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
+             p.print = pr.attr_bool("print").or(p.print);
+             p.locked = pr.attr_bool("locked").or(p.locked);
+         }
+-        // Other kinds (a check box, a list box) stay with pass-through.
+-        let Some(kind) = p.kind else { continue };
+         let anchor =
+             pr.and_then(|pr| pr.child("anchor")).and_then(|a| anchor_from_markers(a, sheet)).or_else(|| shape.and_then(|s| vml_anchor(s, sheet)));
+         let Some(anchor) = anchor else { continue };
++        // Other kinds (a check box, a list box) stay with pass-through.
++        let Some(kind) = p.kind else {
++            if kept.len() < MAX_CONTROLS {
++                kept.push(PreservedControl { number: n, was_at: anchor, anchor });
++            }
++            continue;
++        };
+         let id = cx.next_object_id();
+         sheet.controls.push(build(p, kind, anchor, ctl.attr("name"), id));
+         read.insert(n);
+@@ -526,8 +528,16 @@ pub fn read(cx: &mut Ctx<'_>, controls: Option<&El>, vml_rid: Option<&str>, rels
+         if modelled.is_none() && unlisted_kept(s) {
+             vml_only_unmodelled = true;
+         }
++        // An embedded object has such a shape too.
++        if modelled.is_none()
++            && kept.len() < MAX_CONTROLS
++            && !object_type_of(s).is_some_and(|t| t.eq_ignore_ascii_case("note"))
++            && let (Some(number), Some(anchor)) = (n, vml_anchor(s, sheet))
++        {
++            kept.push(PreservedControl { number, was_at: anchor, anchor });
++        }
+     }
+-    ReadControls { modelled: read, vml_only_unmodelled }
++    ReadControls { modelled: read, vml_only_unmodelled, kept }
+ }
+ 
+ fn anchor_from_markers(a: &El, sheet: &Sheet) -> Option<Anchor> {
+diff --git a/crates/xlsx/src/passthrough.rs b/crates/xlsx/src/passthrough.rs
+index 74f4641bfd554fa6fd7205a0685ffe73360e859f..51d3d8253950bc793881f8fc80fd5d290194b3c7 100644
+--- a/crates/xlsx/src/passthrough.rs
++++ b/crates/xlsx/src/passthrough.rs
+@@ -28,11 +28,13 @@
+ //!   workbook is saved into another folder ([`rebase_links`]), so it still names the same file.
+ //! - Sheet content lives on the sheet: deleting the sheet drops it, Copy Sheet doesn't copy it.
+ //!   A kept pivot cache no kept PivotTable uses any more is dropped with it.
+-//!   Cell references inside kept parts (a control's linked cell, a query table's range, a cell
++//!   The linked cell and the place of a kept form control follow the cells (`kept_refs.rs`). Other cell references inside
++//!   kept parts (a query table's range, a cell
+ //!   mapped to an XML element) are kept as they were, not adjusted to inserted or deleted rows.
+ //! - An embedded chart's original XML is written back only while the model's chart still equals
+ //!   what was read from it (its position aside) and every sheet its formulas name still exists;
+-//!   otherwise GridCraft writes the chart from the model, as it does for charts it created.
++//!   otherwise GridCraft writes the chart from the model, as it does for charts it created. Formulas that follow their
++//!   cells or a renamed sheet are changed in the original XML (`kept_refs.rs`), in chart sheets too.
+ //! - Strict Open XML files are not passed through (their namespaces differ from what we write).
+ //! - Sizes are bounded: per part and per workbook.
+ 
+@@ -58,6 +60,7 @@ use crate::read::Ctx;
+ use crate::write::{NS_REL, Out, Rels, XML_DECL};
+ use crate::xml::{self, esc_attr};
+ 
++pub(crate) mod kept_refs;
+ mod read;
+ mod rebase;
+ mod write;
+diff --git a/crates/xlsx/src/passthrough/kept_refs.rs b/crates/xlsx/src/passthrough/kept_refs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1041e61a81c798913b6be42840ed815dd86d408e
+--- /dev/null
++++ b/crates/xlsx/src/passthrough/kept_refs.rs
+@@ -0,0 +1,148 @@
++//! What changes in kept XML when cells move: the references in charts, chart sheets and form controls (Preserved::refs), and
++//! where the form controls stand. Everything else in it stays as the file has it.
++
++use std::collections::HashMap;
++use std::ops::Range;
++use std::sync::Arc;
++
++use gridcraft_core::CellRef;
++use gridcraft_model::PreservedPart;
++
++use super::CT_VML;
++use super::read::shape_spans;
++use crate::controls::CT_CTRL_PROP;
++
++/// What is left of a reference whose cells or sheet were deleted. Excel writes it, and a chart then shows its last data.
++const DEAD: &str = "#REF!";
++
++/// A corner of a control: the cell, and the offset into it in pixels.
++type Corner = (CellRef, f64, f64);
++pub type Moved = HashMap<u64, (Corner, Corner)>;
++
++/// The elements of `xml` that `wanted` takes by their local name, each with where its text is.
++fn texts<'a>(xml: &'a str, wanted: impl Fn(&str) -> bool) -> Vec<(&'a str, Range<usize>)> {
++    let mut found = vec![];
++    let mut at = 0;
++    while let Some(open) = xml.get(at..).and_then(|rest| rest.find('<')).map(|i| at + i + 1) {
++        let Some(end) = xml.get(open..).and_then(|rest| rest.find('>')).map(|i| open + i) else { break };
++        at = end + 1;
++        let tag = &xml[open..end];
++        let name = tag.split_ascii_whitespace().next().unwrap_or_default();
++        let local = name.rsplit(':').next().unwrap_or_default();
++        if name.starts_with('/') || tag.ends_with('/') || !wanted(local) {
++            continue;
++        }
++        let Some(close) = xml[at..].find('<').map(|i| at + i) else { break };
++        found.push((local, at..close));
++    }
++    found
++}
++
++/// Where the values of the attributes that `wanted` takes by name are.
++fn attributes(xml: &str, wanted: impl Fn(&str) -> bool) -> Vec<Range<usize>> {
++    let mut found = vec![];
++    for (quote, _) in xml.match_indices("=\"") {
++        let start = quote + 2;
++        let name = xml[..quote].rsplit(|c: char| c.is_whitespace()).next().unwrap_or_default();
++        if let Some(end) = xml[start..].find('"').filter(|_| wanted(name)) {
++            found.push(start..start + end);
++        }
++    }
++    found
++}
++
++/// Where each reference of a kept part is. A chart has them in `<c:f>`, `<cx:f>` and a filtered series' `<c15:sqref>`.
++fn spans(part: &PreservedPart, xml: &str) -> Vec<Range<usize>> {
++    let formula = |name: &str| matches!(name, "FmlaLink" | "FmlaRange" | "FmlaGroup" | "FmlaTxbx" | "fmlaLink" | "fmlaRange" | "fmlaGroup" | "fmlaTxbx");
++    let all = match part.content_type.as_str() {
++        CT_VML => texts(xml, formula).into_iter().map(|(_, at)| at).collect(),
++        CT_CTRL_PROP => attributes(xml, formula),
++        ty if ty.contains("chart") => texts(xml, |name| matches!(name, "f" | "sqref")).into_iter().map(|(_, at)| at).collect(),
++        _ => vec![],
++    };
++    all.into_iter().filter(|at| !xml[at.clone()].trim().is_empty()).collect()
++}
++
++fn text(xml: &str, at: &Range<usize>) -> String {
++    let raw = &xml[at.clone()];
++    quick_xml::escape::unescape(raw).map_or_else(|_| raw.to_string(), |t| t.into_owned()).trim().to_string()
++}
++
++/// Adds the references in `parts` that `refs` doesn't have, each with itself as what it reads now.
++pub fn add<'a>(refs: &mut Vec<(String, String)>, parts: impl IntoIterator<Item = &'a PreservedPart>) {
++    let mut known: std::collections::HashSet<String> = refs.iter().map(|(file, _)| file.clone()).collect();
++    for part in parts {
++        let Ok(xml) = std::str::from_utf8(&part.data) else { continue };
++        let new = spans(part, xml).into_iter().map(|at| text(xml, &at)).filter(|t| known.insert(t.clone()));
++        refs.extend(new.map(|t| (t.clone(), t)));
++    }
++}
++
++/// What the file's reference `file` reads now, or nothing when it is dead.
++pub fn now<'a>(file: &'a str, refs: &'a [(String, String)]) -> &'a str {
++    without_dead(refs.iter().find(|(f, _)| f == file).map_or(file, |(_, now)| now))
++}
++
++pub fn without_dead(t: &str) -> &str {
++    if t == DEAD { "" } else { t }
++}
++
++/// Puts what the references read now into a kept part.
++pub fn follow(part: &mut PreservedPart, refs: &[(String, String)]) {
++    let changed: HashMap<&str, &str> = refs.iter().filter(|(file, now)| file != now).map(|(file, now)| (file.as_str(), now.as_str())).collect();
++    let Ok(xml) = std::str::from_utf8(&part.data) else { return };
++    if changed.is_empty() {
++        return;
++    }
++    let new = |at: Range<usize>| Some((at.clone(), crate::xml::esc_attr(changed.get(text(xml, &at).as_str())?).to_string()));
++    let edits: Vec<_> = spans(part, xml).into_iter().filter_map(new).collect();
++    if !edits.is_empty() {
++        part.data = Arc::from(edited(xml, edits).into_bytes());
++    }
++}
++
++/// `xml` with the text at each place of `edits`, which are in order, replaced.
++fn edited(xml: &str, edits: Vec<(Range<usize>, String)>) -> String {
++    let mut out = String::with_capacity(xml.len());
++    let mut done = 0;
++    for (at, new) in edits {
++        out.push_str(&xml[done..at.start]);
++        out.push_str(&new);
++        done = at.end;
++    }
++    out.push_str(&xml[done..]);
++    out
++}
++
++/// The sheet's `<controls>` or `<oleObjects>` XML with the ones that moved where they are now.
++pub fn place_controls(xml: &str, moved: &Moved) -> String {
++    let mut edits = vec![];
++    for id in attributes(xml, |name| name == "shapeId") {
++        let Some((from, to)) = crate::controls::shape_number(&xml[id.clone()]).and_then(|n| moved.get(&n)) else { continue };
++        // Up to the next one, if this one has no end tag of its own.
++        let rest = &xml[id.end..];
++        let end = ["</control>", "<control ", "</oleObject>", "<oleObject "].iter().filter_map(|t| rest.find(t)).min().unwrap_or(rest.len());
++        let markers = texts(&rest[..end], |name| matches!(name, "col" | "colOff" | "row" | "rowOff"));
++        let emu = |px: f64| format!("{:.0}", px * 9525.0);
++        let of = |(cell, dx, dy): &Corner| [("col", cell.col.to_string()), ("colOff", emu(*dx)), ("row", cell.row.to_string()), ("rowOff", emu(*dy))];
++        let new = [of(from), of(to)].concat();
++        if markers.len() == new.len() && markers.iter().zip(&new).all(|((name, _), (wanted, _))| name == wanted) {
++            edits.extend(markers.into_iter().zip(new).map(|((_, at), (_, n))| (id.end + at.start..id.end + at.end, n)));
++        }
++    }
++    edited(xml, edits)
++}
++
++/// The VML drawing with the controls that moved where they are now.
++pub fn place_shapes(vml: &str, moved: &Moved) -> String {
++    let mut edits = vec![];
++    for (start, end) in shape_spans(vml) {
++        let shape = &vml[start..end];
++        let number = crate::xml::first_start(shape.as_bytes(), "shape").and_then(|s| crate::controls::number_of(&s));
++        let Some((from, to)) = number.and_then(|n| moved.get(&n)) else { continue };
++        let Some((_, at)) = texts(shape, |name| name == "Anchor").into_iter().next() else { continue };
++        let of = |(cell, dx, dy): &Corner| format!("{}, {dx:.0}, {}, {dy:.0}", cell.col, cell.row);
++        edits.push((start + at.start..start + at.end, format!("{}, {}", of(from), of(to))));
++    }
++    edited(vml, edits)
++}
+diff --git a/crates/xlsx/src/passthrough/read.rs b/crates/xlsx/src/passthrough/read.rs
+index 8c08eae550b96fa24bbe881d91006afd1b812748..1933a863d9048956c62a02b5f44cfc59213d0e16 100644
+--- a/crates/xlsx/src/passthrough/read.rs
++++ b/crates/xlsx/src/passthrough/read.rs
+@@ -299,6 +299,8 @@ impl KeptReader {
+         }
+         // calcFeatures and the self-contained extensions (x14/x15 workbookPr, Mac entries).
+         crate::extlist::keep_workbook(cx, wb_xml.child("extLst"), &mut p);
++        // Chart sheets are the workbook's only kept charts.
++        kept_refs::add(&mut p.refs, &p.parts);
+         (!p.is_empty()).then(|| Arc::new(p))
+     }
+ 
+@@ -339,6 +341,8 @@ impl KeptReader {
+                 let text = data.map(|d| String::from_utf8_lossy(d).to_ascii_lowercase()).unwrap_or_default();
+                 k.names = chart_names.iter().filter(|(n, _)| text.contains(&format!(">{n}<"))).cloned().collect();
+             }
++            let p = Arc::make_mut(p);
++            kept_refs::add(&mut p.refs, p.charts.iter().flat_map(|k| &k.parts));
+         }
+     }
+ 
+@@ -622,6 +626,8 @@ impl KeptReader {
+         }
+         if p.elements.iter().any(|e| e.slot == "oleObjects" || e.slot == "controls") || (controls.vml_only_unmodelled && p.vml.is_some()) {
+             cx.warn(format!("sheet \"{name}\": embedded objects and form controls are not shown; they are kept for saving"));
++            p.controls.clone_from(&controls.kept);
++            kept_refs::add(&mut p.refs, p.parts.iter().chain(&p.vml));
+         } else {
+             p.vml = None;
+         }
+@@ -834,7 +840,7 @@ fn with_decls(frag: &str, decls: &[(String, String)]) -> String {
+ }
+ 
+ /// Byte ranges of the `<v:shape …>…</v:shape>` (or self-closed) elements in VML text.
+-fn shape_spans(vml: &str) -> Vec<(usize, usize)> {
++pub(super) fn shape_spans(vml: &str) -> Vec<(usize, usize)> {
+     let mut spans = vec![];
+     let mut from = 0;
+     while let Some(i) = vml.get(from..).and_then(|s| s.find("<v:shape")).map(|i| i + from) {
+diff --git a/crates/xlsx/src/passthrough/rebase.rs b/crates/xlsx/src/passthrough/rebase.rs
+index 5535eb2b274997f2e28d5ba9da724730bff2756b..5125231bbf3076a5c792516cc11a95c041fbe82c 100644
+--- a/crates/xlsx/src/passthrough/rebase.rs
++++ b/crates/xlsx/src/passthrough/rebase.rs
+@@ -5,6 +5,8 @@ use super::*;
+ /// A sheet's kept content being written.
+ pub struct SheetKept<'a> {
+     p: Option<&'a Preserved>,
++    /// The kept form controls that moved, by shape number, with their two corners.
++    moved: kept_refs::Moved,
+     names: NameMap,
+     ids: HashMap<String, String>,
+ }
+@@ -12,7 +14,7 @@ pub struct SheetKept<'a> {
+ impl<'a> SheetKept<'a> {
+     /// Writes the sheet's kept parts and adds their relationships to the sheet's.
+     pub fn write(sheet: &'a Sheet, rels: &mut Rels, out: &mut Out) -> SheetKept<'a> {
+-        let Some(p) = sheet.preserved.as_deref() else { return SheetKept { p: None, names: NameMap::new(), ids: HashMap::new() } };
++        let Some(p) = sheet.preserved.as_deref() else { return SheetKept { p: None, moved: HashMap::new(), names: NameMap::new(), ids: HashMap::new() } };
+         // A kept PivotTable whose cache wasn't kept with the workbook is left out.
+         let (wb_names, cache_ids) = (&out.kept.wb_names, &out.kept.cache_ids);
+         let orphan: HashSet<String> = p
+@@ -38,13 +40,24 @@ impl<'a> SheetKept<'a> {
+                 p.rels.iter().filter(|r| r.external || !orphan.contains(&normalize(&r.target))).cloned().collect(),
+             )
+         };
++        let mut parts = parts;
++        if p.refs.iter().any(|(file, now)| file != now) {
++            parts.to_mut().iter_mut().for_each(|q| kept_refs::follow(q, &p.refs));
++        }
+         let names = write_parts(out, &parts);
+         let ids = attach(rels, &sheet_rels, &names);
+-        SheetKept { p: Some(p), names, ids }
++        let moved = p.controls.iter().filter(|c| c.anchor != c.was_at).map(|c| (c.number, crate::controls::corners(sheet, &c.anchor))).collect();
++        SheetKept { p: Some(p), moved, names, ids }
+     }
+ 
+-    fn vml(&self) -> Option<&'a PreservedPart> {
+-        self.p?.vml.as_ref()
++    fn vml(&self) -> Option<PreservedPart> {
++        let p = self.p?;
++        let mut vml = p.vml.clone()?;
++        kept_refs::follow(&mut vml, &p.refs);
++        if !self.moved.is_empty() {
++            vml.data = Arc::from(kept_refs::place_shapes(&String::from_utf8_lossy(&vml.data), &self.moved).into_bytes());
++        }
++        Some(vml)
+     }
+ 
+     fn write_vml_rels(&self, vml: &PreservedPart, name: &str, out: &mut Out) {
+@@ -64,7 +77,7 @@ impl<'a> SheetKept<'a> {
+     /// object shapes.
+     pub fn notes_vml(&self, ours: String, name: &str, out: &mut Out) -> String {
+         let Some(vml) = self.vml() else { return ours };
+-        self.write_vml_rels(vml, name, out);
++        self.write_vml_rels(&vml, name, out);
+         merge_vml(&String::from_utf8_lossy(&vml.data), &ours)
+     }
+ 
+@@ -73,7 +86,7 @@ impl<'a> SheetKept<'a> {
+         let vml = self.vml()?;
+         let name = out.kept.claim(&vml.name);
+         out.part(&name, Some(CT_VML), vml.data.to_vec());
+-        self.write_vml_rels(vml, &name, out);
++        self.write_vml_rels(&vml, &name, out);
+         Some(rels.add("vmlDrawing", &format!("/{name}")))
+     }
+ 
+@@ -92,6 +105,9 @@ impl<'a> SheetKept<'a> {
+             for slot in SHEET_SLOTS {
+                 for e in p.elements.iter().filter(|e| e.slot == *slot) {
+                     if let Some(mut x) = remap(&e.xml, &self.ids) {
++                        if matches!(*slot, "controls" | "oleObjects") && !self.moved.is_empty() {
++                            x = kept_refs::place_controls(&x, &self.moved);
++                        }
+                         if *slot == "controls"
+                             && !placed
+                             && let Some(i) = controls_insert_at(&x)
+diff --git a/crates/xlsx/src/passthrough/write.rs b/crates/xlsx/src/passthrough/write.rs
+index 4b1c7c5588e41d68a3efee8e5f2edc74803f8cb3..2c8ff13010fa277d0b3441aa7dea65b592ea19d8 100644
+--- a/crates/xlsx/src/passthrough/write.rs
++++ b/crates/xlsx/src/passthrough/write.rs
+@@ -314,14 +314,14 @@ fn reachable(p: &Preserved, root: &PreservedRel) -> HashSet<String> {
+ 
+ /// The sheet names the formulas of a kept chart-kind part refer to; `None` when its XML doesn't
+ /// parse. Parts without formulas (styles, colours) give none.
+-fn plotted_sheets(q: &PreservedPart) -> Option<Vec<String>> {
++fn plotted_sheets(q: &PreservedPart, refs: &[(String, String)]) -> Option<Vec<String>> {
+     if !q.content_type.contains("chart") {
+         return Some(vec![]);
+     }
+     let x = xml::parse(&q.data).ok()?;
+     let mut formulas = vec![];
+     chart_formulas(&x, &mut formulas);
+-    Some(formulas.iter().flat_map(|f| sheet_names_in(f)).collect())
++    Some(formulas.iter().flat_map(|f| sheet_names_in(kept_refs::now(f, refs))).collect())
+ }
+ 
+ /// Sheet names as Excel compares them: the first 31 characters, ignoring ASCII case.
+@@ -404,32 +404,32 @@ fn chart_sheet_usable(wb: &Workbook, p: &Preserved, s: &PreservedSheet, usable:
+                 chart_formulas(&x, &mut formulas);
+             }
+         }
+-        formulas.iter().flat_map(|f| sheet_names_in(f)).all(|n| wb.sheets.iter().any(|w| same(&w.name, &n)))
++        formulas.iter().flat_map(|f| sheet_names_in(kept_refs::now(f, &p.refs))).all(|n| wb.sheets.iter().any(|w| same(&w.name, &n)))
+     })
+ }
+ 
+ /// The kept original of the embedded chart `ch` of `sheet`, when it can be written in place of
+ /// GridCraft's chart part: the chart is unchanged since it was read (moving or resizing it only
+-/// changes the drawing, which GridCraft writes), every sheet the kept formulas name still exists
+-/// under the same name (a rename or delete would leave them pointing at nothing), and the kept
+-/// XML still parses. `None` means: write the chart from the model.
++/// changes the drawing, which GridCraft writes, and references that follow their cells are put
++/// into the kept XML), every sheet the references name still exists, and the kept XML still parses. `None` means: write the chart from the model.
+ pub fn kept_chart<'a>(wb: &Workbook, sheet: &'a Sheet, ch: &Chart) -> Option<&'a PreservedChart> {
+-    let k = sheet.preserved.as_deref()?.charts.iter().find(|k| k.id == ch.id)?;
++    let p = sheet.preserved.as_deref()?;
++    let k = p.charts.iter().find(|k| k.id == ch.id)?;
+     if unplaced(ch) != k.chart || !k.parts.iter().any(|q| normalize(&q.name) == normalize(&k.part)) {
+         return None;
+     }
+     if k.names.iter().any(|(n, _)| !n.starts_with(crate::chartex::NAME_PREFIX)) {
+         return None;
+     }
+-    let mut names: Vec<Vec<String>> = k.parts.iter().map(plotted_sheets).collect::<Option<_>>()?;
+-    names.extend(k.names.iter().map(|(_, f)| sheet_names_in(f)));
++    let mut names: Vec<Vec<String>> = k.parts.iter().map(|q| plotted_sheets(q, &p.refs)).collect::<Option<_>>()?;
++    names.extend(k.names.iter().map(|(_, f)| sheet_names_in(kept_refs::without_dead(f))));
+     names.iter().flatten().all(|n| wb.sheets.iter().any(|w| same_sheet(&w.name, n))).then_some(k)
+ }
+ 
+ /// Writes a kept chart (see [`kept_chart`]): the chart part as `name` (the name GridCraft's writer
+ /// gives that chart), the parts behind it under fresh names. Returns the id of the drawing's new
+ /// relationship to it.
+-pub fn write_kept_chart(k: &PreservedChart, name: &str, drawing_rels: &mut Rels, out: &mut Out) -> String {
++pub fn write_kept_chart(k: &PreservedChart, refs: &[(String, String)], name: &str, drawing_rels: &mut Rels, out: &mut Out) -> String {
+     let is_chart = |q: &&mut PreservedPart| normalize(&q.name) == normalize(&k.part);
+     let mut parts = Cow::Borrowed(&k.parts);
+     // A PivotChart names the workbook file its PivotTable is in.
+@@ -439,7 +439,8 @@ pub fn write_kept_chart(k: &PreservedChart, name: &str, drawing_rels: &mut Rels,
+     {
+         let mut xml = String::from_utf8_lossy(&q.data).into_owned();
+         if let Some(at) = pivot_source.filter(|_| !out.book_name.is_empty()) {
+-            xml.replace_range(at, &crate::xml::esc(&out.book_name));
++            let link = k.chart.pivot.as_deref().unwrap_or_default();
++            xml.replace_range(at, &format!("{}]{}", crate::xml::esc(&out.book_name), crate::xml::esc(link)));
+         }
+         // The names are the workbook's: this chart's go after those of the charts before it.
+         let first = out.chart_names.len();
+@@ -459,18 +460,21 @@ pub fn write_kept_chart(k: &PreservedChart, name: &str, drawing_rels: &mut Rels,
+         xml = renamed;
+         q.data = Arc::from(xml.into_bytes());
+     }
++    if refs.iter().any(|(file, now)| file != now) {
++        parts.to_mut().iter_mut().for_each(|q| kept_refs::follow(q, refs));
++    }
+     write_parts_named(out, &parts, NameMap::from([(normalize(&k.part), name.to_string())]));
+     let chartex = parts.iter().any(|q| normalize(&q.name) == normalize(&k.part) && q.content_type == crate::chartex::CT_CHARTEX);
+     if chartex { drawing_rels.add_uri(crate::chartex::REL_CHARTEX, &format!("/{name}")) } else { drawing_rels.add("chart", &format!("/{name}")) }
+ }
+ 
+-/// Where a chart part says the file name of its PivotTable's workbook: `<c:pivotSource><c:name>[Book.xlsx]Sheet!Name`.
++/// Where a chart part says what its PivotTable is, from the file name in `<c:pivotSource><c:name>[Book.xlsx]Sheet!Name` on.
+ fn pivot_book(chart: &[u8]) -> Option<std::ops::Range<usize>> {
+     let text = std::str::from_utf8(chart).ok()?;
+     let source = text.find("pivotSource>")?;
+     let start = source + text.get(source..)?.find('[')? + 1;
+-    let end = start + text.get(start..)?.find(']')?;
+-    (end - start < 300 && end < source + text.get(source..)?.find("</")?).then_some(start..end)
++    let end = source + text.get(source..)?.find("</")?;
++    text.get(start..end)?.contains(']').then_some(start..end)
+ }
+ 
+ /// Writes the relationships (by `ids`) that the kept objects of a drawing use, under their own ids, and the parts behind
+@@ -552,7 +556,8 @@ pub fn write_workbook(wb: &Workbook, wb_rels: &mut Rels, out: &mut Out) -> Workb
+             gone.remove(&n);
+         }
+     }
+-    let parts: Vec<PreservedPart> = p.parts.iter().filter(|q| !gone.contains(&normalize(&q.name))).cloned().collect();
++    let mut parts: Vec<PreservedPart> = p.parts.iter().filter(|q| !gone.contains(&normalize(&q.name))).cloned().collect();
++    parts.iter_mut().for_each(|q| kept_refs::follow(q, &p.refs));
+     let rels: Vec<PreservedRel> = p.rels.iter().filter(|r| !dropped_ids.contains(r.id.as_str())).cloned().collect();
+     let names = write_parts(out, &parts);
+     let ids = attach(wb_rels, &rels, &names);
+diff --git a/crates/xlsx/src/sheet_read.rs b/crates/xlsx/src/sheet_read.rs
+index 5cc3f8fed59e570d8dfc8ec647e2da6441289158..c84e334f41721736aa2c8d573f3089d48f0ff367 100644
+--- a/crates/xlsx/src/sheet_read.rs
++++ b/crates/xlsx/src/sheet_read.rs
+@@ -12,7 +12,7 @@ use gridcraft_core::{CellError, CellRef, DateSystem, MAX_COLS, MAX_ROWS, RangeRe
+ use gridcraft_formula::Expr;
+ use gridcraft_model::{
+     AutoFilter, Cell, CfOperator, CfRule, CfValueKind, Comment, CondFormat, EditRange, ErrorStyle, FilterCriterion, Formula, Hyperlink, LineInfo,
+-    NoteBox, NoteCorner, Orientation, PageOrder, PasswordHash, Sheet, SheetProtection, Sparkline, SparklineKind, Style, Table, TableColumn, TotalsFn,
++    NoteBox, NoteCorner, Orientation, PageOrder, PasswordHash, Sheet, SheetProtection, Sparkline, SparklineGroup, SparklineKind, Style, Table, TableColumn, TotalsFn,
+     Validation, ValidationKind, XmlColumnPr,
+ };
+ 
+@@ -1029,6 +1029,23 @@ pub fn parse_sqref(s: Option<&str>) -> Vec<RangeRef> {
+     s.unwrap_or("").split_whitespace().filter_map(RangeRef::parse).collect()
+ }
+ 
++/// A sparkline group's settings but for its type, to be written back as they are.
++fn sparkline_group(g: &El) -> SparklineGroup {
++    const SETTINGS: [&str; 15] = [
++        "manualMax", "manualMin", "lineWeight", "dateAxis", "displayEmptyCellsAs", "markers", "high", "low", "first", "last", "negative",
++        "displayXAxis", "displayHidden", "minAxisType", "maxAxisType",
++    ];
++    const COLORS: [&str; 8] =
++        ["colorSeries", "colorNegative", "colorAxis", "colorMarkers", "colorFirst", "colorLast", "colorHigh", "colorLow"];
++    let attrs = |e: &El, names: &[&str]| names.iter().filter_map(|n| Some((n.to_string(), e.attr(n)?.to_string()))).collect::<Vec<_>>();
++    SparklineGroup {
++        settings: attrs(g, &[&SETTINGS[..], &["rightToLeft"]].concat()),
++        colors: COLORS.iter().filter_map(|c| Some((c.to_string(), attrs(g.child(c)?, &["auto", "indexed", "rgb", "theme", "tint"])))).collect(),
++        dates: g.child("f").map(|f| f.text.trim().to_string()).filter(|t| !t.is_empty()),
++        uid: g.attr("uid").map(str::to_string),
++    }
++}
++
+ /// Worksheet extensions: x14 data validations and sparklines.
+ fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, cf_kept_cells: &mut u64) {
+     for ext in e.kids("ext") {
+@@ -1051,10 +1068,11 @@ fn read_ext(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, cf_kept_cells: &mut u64
+                         };
+                         let color = g.child("colorSeries").map(|c| read_color(c, &cx.palette)).unwrap_or_default();
+                         let markers = g.flag("markers", false);
++                        let group = std::sync::Arc::new(sparkline_group(g));
+                         for s in g.child("sparklines").map(|s| s.kids("sparkline").collect::<Vec<_>>()).unwrap_or_default() {
+                             let source = s.child("f").map(|f| f.text.trim().to_string()).unwrap_or_default();
+                             if let Some(cell) = s.child("sqref").and_then(|q| CellRef::parse(q.text.trim())) {
+-                                sheet.sparklines.push(Sparkline { cell, source, kind, color, markers });
++                                sheet.sparklines.push(Sparkline { cell, source, kind, color, markers, group: Some(group.clone()) });
+                             }
+                         }
+                     }
+diff --git a/crates/xlsx/src/sheet_write.rs b/crates/xlsx/src/sheet_write.rs
+index 586b237a29b4397ec3d3c240cd81afa1defe78b9..ca79e5ac586ebc5139169f99d066e38f4009a5b2 100644
+--- a/crates/xlsx/src/sheet_write.rs
++++ b/crates/xlsx/src/sheet_write.rs
+@@ -14,7 +14,7 @@ use craft_xlsx::{
+ use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
+ use gridcraft_model::{
+     Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, Formula, LineInfo, NoteBox, NoteCorner, Orientation,
+-    PageOrder, RichRun, Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
++    PageOrder, RichRun, Sheet, Sparkline, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
+ };
+ 
+ use crate::drawing::{Obj, image_content_type, image_ext};
+@@ -379,6 +379,48 @@ fn rich_runs_of(wb: &Workbook, cell: &Cell) -> Option<Vec<RichRun>> {
+     }
+ }
+ 
++fn write_sparkline_group(s: &mut String, sheet: &Sheet, sparklines: &[Sparkline]) {
++    let Some(first) = sparklines.first() else { return };
++    s.push_str("<x14:sparklineGroup");
++    match first.kind {
++        SparklineKind::Line => {}
++        SparklineKind::Column => s.push_str(" type=\"column\""),
++        SparklineKind::WinLoss => s.push_str(" type=\"stacked\""),
++    }
++    let attrs = |s: &mut String, list: &[(String, String)]| list.iter().for_each(|(k, v)| drop(write!(s, " {k}=\"{}\"", esc_attr(v))));
++    match first.group.as_deref() {
++        Some(g) => {
++            attrs(s, &g.settings);
++            s.push('>');
++            for (name, color) in &g.colors {
++                let _ = write!(s, "<x14:{name}");
++                attrs(s, color);
++                s.push_str("/>");
++            }
++            if let Some(f) = &g.dates {
++                let _ = write!(s, "<xm:f>{}</xm:f>", esc(f));
++            }
++        }
++        None => {
++            let color = if first.color == Color::Auto { "rgb=\"FF376092\"".to_string() } else { color_attrs(&first.color) };
++            let markers = if first.markers { " markers=\"1\"" } else { "" };
++            let _ = write!(s, " displayEmptyCellsAs=\"gap\"{markers}><x14:colorSeries {color}/>");
++        }
++    }
++    s.push_str("<x14:sparklines>");
++    for sp in sparklines {
++        s.push_str("<x14:sparkline>");
++        // One whose cells were deleted has no data range.
++        if !sp.source.is_empty() && !sp.source.contains("#REF!") {
++            let own = |src: &str| format!("{}!{src}", gridcraft_formula::quote_sheet(&sheet.name));
++            let src = if sp.source.contains('!') { sp.source.clone() } else { own(&sp.source) };
++            let _ = write!(s, "<xm:f>{}</xm:f>", esc(&src));
++        }
++        let _ = write!(s, "<xm:sqref>{}</xm:sqref></x14:sparkline>", sp.cell.a1());
++    }
++    s.push_str("</x14:sparklines></x14:sparklineGroup>");
++}
++
+ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str) {
+     // Excel 2010 extensions: conditional formats, then sparklines.
+     let has_kept_exts = !crate::extlist::sheet_exts(sheet, "").is_empty();
+@@ -392,22 +434,12 @@ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str) {
+     }
+     if !sheet.sparklines.is_empty() {
+         let _ = write!(s, "<ext uri=\"{{05C60535-1F16-4fd2-B633-F4F36F0B64E0}}\" xmlns:x14=\"{X14_NS}\"><x14:sparklineGroups xmlns:xm=\"{XM_NS}\">");
+-        for sp in &sheet.sparklines {
+-            let ty = match sp.kind {
+-                SparklineKind::Line => "",
+-                SparklineKind::Column => " type=\"column\"",
+-                SparklineKind::WinLoss => " type=\"stacked\"",
+-            };
+-            let src =
+-                if sp.source.contains('!') { sp.source.clone() } else { format!("{}!{}", gridcraft_formula::quote_sheet(&sheet.name), sp.source) };
+-            let color = if sp.color == Color::Auto { "rgb=\"FF376092\"".to_string() } else { color_attrs(&sp.color) };
+-            let _ = write!(
+-                s,
+-                "<x14:sparklineGroup displayEmptyCellsAs=\"gap\"{ty}{}><x14:colorSeries {color}/><x14:sparklines><x14:sparkline><xm:f>{}</xm:f><xm:sqref>{}</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup>",
+-                if sp.markers { " markers=\"1\"" } else { "" },
+-                esc(&src),
+-                sp.cell.a1()
+-            );
++        let mut rest = &sheet.sparklines[..];
++        while let Some(first) = rest.first() {
++            let same = |sp: &&Sparkline| sp.group.is_some() && (&sp.group, sp.kind) == (&first.group, first.kind);
++            let (group, others) = rest.split_at(rest.iter().take_while(same).count().max(1));
++            write_sparkline_group(s, sheet, group);
++            rest = others;
+         }
+         s.push_str("</x14:sparklineGroups></ext>");
+     }
+@@ -493,7 +525,7 @@ fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut R
+         out.charts += 1;
+         let rid = if crate::chartex::is_chartex(ch.kind) && let Some(k) = crate::passthrough::kept_chart(wb, sheet, ch) {
+             let name = format!("xl/charts/chartEx{}.xml", out.charts);
+-            crate::passthrough::write_kept_chart(k, &name, &mut drels, out)
++            crate::passthrough::write_kept_chart(k, sheet.preserved.as_deref().map_or(&[], |p| &p.refs), &name, &mut drels, out)
+         } else if crate::chartex::is_chartex(ch.kind) {
+             let n = out.charts;
+             let xml = crate::chartex::write_chartex(wb, si, ch, &mut out.chart_names);
+@@ -509,7 +541,7 @@ fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut R
+             let name = format!("xl/charts/chart{}.xml", out.charts);
+             match crate::passthrough::kept_chart(wb, sheet, ch) {
+                 // Unchanged since it was read: the original part, with what the model doesn't hold.
+-                Some(k) => crate::passthrough::write_kept_chart(k, &name, &mut drels, out),
++                Some(k) => crate::passthrough::write_kept_chart(k, sheet.preserved.as_deref().map_or(&[], |p| &p.refs), &name, &mut drels, out),
+                 None => {
+                     out.part(&name, Some(CT_CHART), crate::chart::write_chart(wb, si, ch, &out.book_name).into_bytes());
+                     drels.add("chart", &format!("../charts/chart{}.xml", out.charts))
+diff --git a/crates/xlsx/src/styles.rs b/crates/xlsx/src/styles.rs
+index a52e11d3e8a1fa01761a7452aaf28f5196b275e1..ab3462e9b89b25ac0aa127cc11652e49b4a594d7 100644
+--- a/crates/xlsx/src/styles.rs
++++ b/crates/xlsx/src/styles.rs
+@@ -351,6 +351,7 @@ fn read_xf(xf: &El, fonts: &[Font], fills: &[Fill], borders: &[Borders], fmts: &
+     if let Some(p) = xf.child("protection") {
+         s.protection = read_protection(p);
+     }
++    s.quote_prefix = xf.flag("quotePrefix", false);
+     s
+ }
+ 
+@@ -796,6 +797,9 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
+         if pr.is_some() {
+             xfs.push_str(" applyProtection=\"1\"");
+         }
++        if st.quote_prefix {
++            xfs.push_str(" quotePrefix=\"1\"");
++        }
+         if al.is_none() && pr.is_none() && !checkbox {
+             xfs.push_str("/>");
+         } else {
+diff --git a/crates/xlsx/src/tests.rs b/crates/xlsx/src/tests.rs
+index e83dc0ab507a83db3c876b2ef1e18d4a9a5145c9..a62fb465bf58ead25fd3203741b673b6a5d76b85 100644
+--- a/crates/xlsx/src/tests.rs
++++ b/crates/xlsx/src/tests.rs
+@@ -39,6 +39,7 @@ mod shared_media;
+ mod sheet_data_pin;
+ mod sheet_names;
+ mod smooth_roundtrip;
++mod sparkline_tests;
+ mod tablefilter;
+ mod trendline_roundtrip;
+ mod xls_dv_tests;
+diff --git a/crates/xlsx/src/tests/passthrough_tests.rs b/crates/xlsx/src/tests/passthrough_tests.rs
+index ac81960ae90f7e361826423bad537c8cdde9c72d..bff0f84469d00ae7ffdc9bcd81dd4de1c6b2b2e2 100644
+--- a/crates/xlsx/src/tests/passthrough_tests.rs
++++ b/crates/xlsx/src/tests/passthrough_tests.rs
+@@ -5,7 +5,7 @@ use std::collections::HashMap;
+ use std::io::Read;
+ use std::sync::Arc;
+ 
+-use gridcraft_model::Sheet;
++use gridcraft_model::{Sheet, Workbook};
+ 
+ use super::make_zip;
+ use crate::package::{normalize, resolve, split_dir};
+@@ -1811,3 +1811,83 @@ fn damaged_or_oversized_kept_charts_fall_back_to_the_model() {
+         check(&wb, what);
+     }
+ }
++
++/// `wb` with a row inserted above row `at + 1` of `sheet`, as far as its references go.
++fn insert_row(wb: &mut Workbook, sheet: &str, at: u32) {
++    use gridcraft_formula::adjust::{Axis, Edit, adjust};
++    wb.rewrite_references(&|host, e| adjust(e, host.name, sheet, &Edit::Insert { axis: Axis::Rows, at, count: 1 }));
++}
++
++#[test]
++fn a_kept_chart_follows_its_cells_and_sheet_and_keeps_the_rest() {
++    let chart = formatted_chart_xml().replace("Data!$A$2:$A$4", "(Data!$A$2:$A$3,Data!$A$4)");
++    let (mut wb, _) = read_xlsx(&embedded_chart_package(&chart, CHART_RELS)).unwrap();
++    insert_row(&mut wb, "Data", 1);
++    let moved =
++        chart.replace("(Data!$A$2:$A$3,Data!$A$4)", "(Data!$A$3:$A$4,Data!$A$5)").replace("Data!$B$2:$B$4", "Data!$B$3:$B$5");
++    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
++    u.assert_valid();
++    assert_eq!(u.text(&written_chart(&u)), moved);
++    assert!(!u.find(CHART_STYLE.as_bytes()).is_empty());
++
++    // Both sheets renamed; the title's sheet isn't in the model's chart at all.
++    for (i, old, new) in [(0, "Data", "Q&A 'n"), (1, "Notes", "메모")] {
++        wb.sheet_mut(i).unwrap().name = new.into();
++        wb.rewrite_references(&|_, e| gridcraft_formula::adjust::rename_sheet(e, old, new));
++    }
++    let renamed = moved.replace("Data!", "'Q&amp;A ''n'!").replace("Notes!", "메모!");
++    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
++    u.assert_valid();
++    assert_eq!(u.text(&written_chart(&u)), renamed);
++    // It reads back as the chart it was, so the next edit and save keep it too.
++    let (again, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
++    assert_eq!(again.sheets[0].charts[0].series, wb.sheets[0].charts[0].series);
++
++    // The title's sheet deleted: the chart stays as Excel leaves it.
++    wb.sheets.remove(1);
++    wb.rewrite_references(&|_, e| gridcraft_formula::adjust::delete_sheet(e, "메모", &[]));
++    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
++    u.assert_valid();
++    assert_eq!(u.text(&written_chart(&u)), renamed.replace("메모!$A$1", "#REF!"));
++
++    // Another title given in the app: this chart is the model's again, with its references where they are now.
++    Arc::make_mut(&mut wb.sheets[0]).charts[0].title = Some("New".into());
++    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
++    let text = u.text(&written_chart(&u));
++    assert!(text.contains("New") && text.contains("$B$3:$B$5"), "{text}");
++}
++
++#[test]
++fn a_chart_sheet_follows_its_cells_and_sheet() {
++    let (mut wb, _) = read_xlsx(&chartsheet_package()).unwrap();
++    insert_row(&mut wb, "Data", 0);
++    wb.sheet_mut(1).unwrap().name = "Other".into();
++    wb.rewrite_references(&|_, e| gridcraft_formula::adjust::rename_sheet(e, "More", "Other"));
++    let u = Unpacked::new(&write_xlsx(&wb).unwrap());
++    u.assert_valid();
++    for (name, chart) in [("Chart1", "Data!$A$2:$A$4"), ("Last", "Other!$A$1")] {
++        assert_eq!(u.text(&chart_sheet_chain(&u, name).2), chart_xml(chart), "{name}");
++    }
++}
++
++#[test]
++fn kept_controls_and_objects_move_with_their_cells_and_a_linked_cell_follows() {
++    let (mut wb, _) = read_xlsx(&rich_package()).unwrap();
++    let (i, name) = wb.sheets.iter().enumerate().find(|(_, s)| !s.preserved.as_ref().unwrap().controls.is_empty()).map(|(i, s)| (i, s.name.clone())).unwrap();
++    let before = Unpacked::new(&write_xlsx(&wb).unwrap());
++    let holding = |u: &Unpacked, what: &str| {
++        let all = u.parts.values().filter_map(|data| String::from_utf8(data.clone()).ok());
++        all.into_iter().find(|text| text.contains(what)).unwrap()
++    };
++    insert_row(&mut wb, &name, 0);
++    wb.sheet_mut(i).unwrap().object_anchors_mut().for_each(|a| a.cell.row += 1);
++    let after = Unpacked::new(&write_xlsx(&wb).unwrap());
++    after.assert_valid();
++    let (old, new) = (holding(&before, "shapeId=\"1026\""), holding(&after, "shapeId=\"1026\""));
++    let rows = |x: &str| x.split("<xdr:row>").skip(1).map(|r| r.split('<').next().unwrap().parse::<u32>().unwrap()).collect::<Vec<_>>();
++    assert_eq!(rows(&old).len(), 2);
++    assert_eq!(rows(&new), rows(&old).iter().map(|r| r + 1).collect::<Vec<_>>(), "{new}");
++    assert!(!after.find(CTRL_PROP.replace("$C$1", "$C$2").as_bytes()).is_empty());
++    let vml = holding(&after, "\"Checkbox\"");
++    assert!(vml.contains("1, 0, 2, 0, 3, 0, 6, 0") && vml.contains("<x:FmlaLink>$C$2</x:FmlaLink>") && vml.contains("4, 0, 2, 0, 6, 0, 3, 0"), "{vml}");
++}
+diff --git a/crates/xlsx/src/tests/roundtrip.rs b/crates/xlsx/src/tests/roundtrip.rs
+index 1f56d46b954457fca3ef33c349673aafb4e7c962..ed654c26b4c8e8bfdbca5023a02df0ca1d0a6208 100644
+--- a/crates/xlsx/src/tests/roundtrip.rs
++++ b/crates/xlsx/src/tests/roundtrip.rs
+@@ -321,7 +321,7 @@ fn sample() -> Workbook {
+         page_order: PageOrder::OverThenDown,
+         first_page_number: Some(7),
+     };
+-    s.sparklines.push(Sparkline { cell: at("J2"), source: "B2:B3".into(), kind: SparklineKind::WinLoss, color: Color::Rgb(0x112233), markers: true });
++    s.sparklines.push(Sparkline { cell: at("J2"), source: "B2:B3".into(), kind: SparklineKind::WinLoss, color: Color::Rgb(0x112233), markers: true, group: None });
+     s.tables.push(Table {
+         id: 1,
+         name: "Sales Table".into(),
+@@ -589,6 +589,7 @@ fn assert_sheet_cells_and_settings(wb: &Workbook, back: &Workbook, a: &Sheet, b:
+     assert_eq!(b.print, a.print);
+     let mut sp = a.sparklines.clone();
+     sp[0].source = "'Data & Stuff'!B2:B3".into();
++    sp[0].group = b.sparklines[0].group.clone();
+     assert_eq!(b.sparklines, sp);
+ }
+ 
+@@ -1129,7 +1130,7 @@ fn cross_sheet_rules_are_written_in_the_x14_extension() {
+     for (i, (rule, stop_if_true)) in rules.into_iter().enumerate() {
+         s.cond_formats.push(CondFormat { ranges: vec![rr("E1:E20")], rule, priority: i as u32 + 1, stop_if_true });
+     }
+-    s.sparklines.push(Sparkline { cell: at("J2"), source: "B2:B3".into(), kind: SparklineKind::Line, color: Color::Auto, markers: false });
++    s.sparklines.push(Sparkline { cell: at("J2"), source: "B2:B3".into(), kind: SparklineKind::Line, color: Color::Auto, markers: false, group: None });
+     let bytes = write_xlsx(&wb).unwrap();
+     let (xml, _) = sheet1_xml(&bytes);
+     let (main, ext) = xml.split_once("<extLst>").unwrap();
+@@ -1872,7 +1873,7 @@ fn solid_data_bar_survives_with_sparklines_and_gradient_neighbours() {
+     for (i, (gradient, range, max)) in rules.into_iter().enumerate() {
+         s.cond_formats.push(CondFormat { ranges: vec![rr(range)], rule: bar(gradient, max), priority: i as u32 + 1, stop_if_true: false });
+     }
+-    s.sparklines.push(Sparkline { cell: at("F1"), source: "A1:C1".into(), kind: SparklineKind::Line, color: Color::Rgb(0x376092), markers: false });
++    s.sparklines.push(Sparkline { cell: at("F1"), source: "A1:C1".into(), kind: SparklineKind::Line, color: Color::Rgb(0x376092), markers: false, group: None });
+     let bytes = write_xlsx(&wb).unwrap();
+     // x14 cfvo values are `xm:f` children; a `val` attribute there is not valid x14.
+     let (xml, _) = sheet1_xml(&bytes);
+@@ -2553,3 +2554,17 @@ fn issue_778_full_workbook_import_save_reopen_roundtrip() {
+     let out_chart = read_part("xl/charts/chart1.xml");
+     assert!(out_chart.contains("<c:numCache>") && out_chart.contains("<c:v>42.5</c:v>"), "{out_chart}");
+ }
++
++#[test]
++fn an_apostrophe_before_text_and_a_spin_buttons_page_survive() {
++    let mut wb = Workbook::new();
++    let quoted = wb.styles.intern(Style { quote_prefix: true, ..Style::default() });
++    let sh = wb.sheet_mut(0).unwrap();
++    sh.set_value(at("A1"), Value::text("001"));
++    sh.set_style(at("A1"), quoted);
++    sh.controls.push(gridcraft_model::FormControl { id: 1, kind: gridcraft_model::ControlKind::Spin, page: 25, ..Default::default() });
++    let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
++    assert!(back.styles.get(back.sheets[0].style_id(at("A1"))).quote_prefix);
++    assert!(!back.styles.get(back.sheets[0].style_id(at("A2"))).quote_prefix);
++    assert_eq!(back.sheets[0].controls[0].page, 25);
++}
+diff --git a/crates/xlsx/src/tests/sparkline_tests.rs b/crates/xlsx/src/tests/sparkline_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fc2b2208ec9e1a682e6e30cd2cc5bbbd4aacce6
+--- /dev/null
++++ b/crates/xlsx/src/tests/sparkline_tests.rs
+@@ -0,0 +1,55 @@
++//! Sparkline groups as Excel writes them.
++
++use std::io::Read;
++
++use gridcraft_formula::adjust::{Axis, Edit, adjust};
++
++use super::minimal;
++use crate::{read_xlsx, write_xlsx};
++
++const COLORS: &str = r#"<x14:colorSeries theme="4" tint="-0.249977111117893"/><x14:colorNegative rgb="FFD00000"/><x14:colorAxis rgb="FF000000"/><x14:colorMarkers rgb="FF112233"/><x14:colorFirst rgb="FF223344"/><x14:colorLast rgb="FF334455"/><x14:colorHigh rgb="FF00B050"/><x14:colorLow rgb="FF445566"/>"#;
++
++fn groups(start: u32) -> String {
++    let (a, b) = (start, start + 3);
++    let sparkline = |cell: &str| format!("<x14:sparkline><xm:f>Data!$A${a}:$A${b}</xm:f><xm:sqref>{cell}</xm:sqref></x14:sparkline>");
++    format!(
++        r#"<x14:sparklineGroup type="column" high="1" negative="1" displayXAxis="1" displayEmptyCellsAs="span" minAxisType="group">{COLORS}<x14:sparklines>{}{}</x14:sparklines></x14:sparklineGroup><x14:sparklineGroup manualMax="9.5" manualMin="0" lineWeight="2.25" dateAxis="1" displayEmptyCellsAs="gap" markers="1" low="1" first="1" last="1" displayHidden="1" minAxisType="custom" maxAxisType="custom" rightToLeft="1">{COLORS}<xm:f>Data!$B${a}:$B${b}</xm:f><x14:sparklines>{}</x14:sparklines></x14:sparklineGroup>"#,
++        sparkline("D1"),
++        sparkline("E1"),
++        sparkline("F1"),
++    )
++}
++
++/// `groups` with their attributes in one order, whichever the writer uses.
++fn sorted(groups: &str) -> Vec<Vec<String>> {
++    let tag = |t: &str| {
++        let mut words: Vec<String> = t.trim_end_matches('/').split(' ').map(str::to_string).collect();
++        words.sort();
++        words
++    };
++    groups.split(['<', '>']).filter(|t| !t.is_empty()).map(tag).collect()
++}
++
++fn written(wb: &gridcraft_model::Workbook) -> String {
++    let mut xml = String::new();
++    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(write_xlsx(wb).unwrap())).unwrap();
++    zip.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut xml).unwrap();
++    let (_, rest) = xml.split_once("<x14:sparklineGroup ").unwrap();
++    format!("<x14:sparklineGroup {}", rest.split_once("</x14:sparklineGroups>").unwrap().0)
++}
++
++#[test]
++fn sparkline_groups_keep_their_settings_and_follow_their_cells() {
++    let sheet = format!(
++        r#"<sheetData><row r="2"><c r="A2"><v>1</v></c></row></sheetData><extLst><ext uri="{{05C60535-1F16-4fd2-B633-F4F36F0B64E0}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">{}</x14:sparklineGroups></ext></extLst>"#,
++        groups(2)
++    );
++    let file = minimal(&sheet, &[], "", "");
++    let (mut wb, _) = read_xlsx(&file).unwrap();
++    assert_eq!(sorted(&written(&wb)), sorted(&groups(2)));
++    wb.rewrite_references(&|host, e| adjust(e, host.name, "Data", &Edit::Insert { axis: Axis::Rows, at: 0, count: 1 }));
++    assert_eq!(sorted(&written(&wb)), sorted(&groups(3)));
++    // A sparkline whose cells are gone has no range, as in Excel.
++    wb.rewrite_references(&|host, e| adjust(e, host.name, "Data", &Edit::Delete { axis: Axis::Cols, at: 0, count: 1 }));
++    assert!(!written(&wb).contains("#REF!") && written(&wb).contains("<x14:sparkline><xm:sqref>D1<"));
++}

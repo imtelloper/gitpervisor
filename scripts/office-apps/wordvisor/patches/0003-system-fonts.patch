@@ -1,0 +1,1417 @@
+The page's language, theme and fonts.
+
+- `page.rs` reads `globalThis.gpvOffice` (`lang`, `theme`, `uiFonts`) before the app starts. Language and theme are what "Automatic" and "Use
+  system setting" mean: a choice the user saved wins. `uiFonts`, with their index in a collection, end the interface's font chain and are
+  base fonts of the document font database.
+- `fontdb/host.rs` keeps the names `queryLocalFonts()` lists. Text that asks for a family the database lacks marks it as wanted, the web shell
+  reads the wanted files after the frame, and the arrival of one lays the document out again. Korean names (맑은 고딕, 바탕) find the fonts the
+  system lists in English. The Load System Installed Fonts command, which read up to 256 MB of everything, is gone.
+- The document fonts in assets/fonts (Source Sans 3, Source Serif 4, Inter, JetBrains Mono) are not embedded on wasm32. The framework's Inter
+  Regular, cut to Latin, Greek and Cyrillic, is the document face of last resort.
+- New documents are set in a font this computer has (`Session::blank_font`): with a Korean interface the page's Korean face, else Calibri,
+  Helvetica Neue, Arial or what Linux has. The bundled face upstream uses isn't in this build.
+
+---
+diff --git a/apps/wordcraft-web/src/page.rs b/apps/wordcraft-web/src/page.rs
+new file mode 100644
+index 000000000..d7e8adde9
+--- /dev/null
++++ b/apps/wordcraft-web/src/page.rs
+@@ -0,0 +1,168 @@
++//! What a hosting page gives WordCraft besides documents: its settings, read once before the app starts
++//! (`globalThis.gpvOffice`), and the system's fonts, read one by one as text needs them
++//! (`globalThis.queryLocalFonts`, of the shape of the browser's Local Font Access API).
++
++use std::cell::RefCell;
++
++use wasm_bindgen::{JsCast as _, JsValue};
++use wordcraft_fonts::{FontDb, HostFont};
++
++/// The page's settings object.
++const SETTINGS: &str = "gpvOffice";
++
++/// Most interface fonts taken from the page: a regular and a bold face, with room for a second family.
++const MAX_UI_FONTS: u32 = 4;
++
++/// Largest font file read, an interface font or one for a document. Korean and pan-CJK collections run to 100 MB.
++const MAX_PAGE_FONT_BYTES: f64 = (160u32 << 20) as f64;
++
++/// Most fonts the page may list, a name each (a designer's machine has thousands).
++const MAX_PAGE_FONTS: u32 = 20_000;
++
++/// Most font bytes read for documents in one visit.
++const MAX_DOCUMENT_FONT_BYTES: usize = 512 << 20;
++
++thread_local! {
++    /// The page's font objects, in the order [`FontDb::set_host_fonts`] was given them, and the bytes read so far.
++    static FONTS: RefCell<(Vec<JsValue>, usize)> = const { RefCell::new((Vec::new(), 0)) };
++}
++
++/// An interface font the page read from the system.
++pub struct UiFont {
++    /// Its full name, the family's name for a regular face.
++    pub name: String,
++    /// Its number in the file (a collection holds several).
++    pub index: u32,
++    pub bytes: &'static [u8],
++}
++
++/// The page's settings.
++#[derive(Default)]
++pub struct PageSettings {
++    /// `ko` or `en`.
++    pub lang: Option<String>,
++    pub dark: Option<bool>,
++    pub ui_fonts: Vec<UiFont>,
++}
++
++fn field(object: &JsValue, key: &str) -> JsValue {
++    js_sys::Reflect::get(object, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
++}
++
++fn text(object: &JsValue, key: &str) -> Option<String> {
++    field(object, key).as_string()
++}
++
++/// The page's settings; all unset when there are none.
++pub fn settings() -> PageSettings {
++    let object = field(&js_sys::global(), SETTINGS);
++    if !object.is_object() {
++        return PageSettings::default();
++    }
++    let mut ui_fonts: Vec<UiFont> = Vec::new();
++    if let Ok(list) = field(&object, "uiFonts").dyn_into::<js_sys::Array>() {
++        for entry in list.iter().take(MAX_UI_FONTS as usize) {
++            let Ok(bytes) = field(&entry, "bytes").dyn_into::<js_sys::Uint8Array>() else { continue };
++            if f64::from(bytes.byte_length()) > MAX_PAGE_FONT_BYTES || bytes.byte_length() == 0 {
++                continue;
++            }
++            // Two faces of one collection come as the same file twice: keep one copy.
++            let bytes = bytes.to_vec();
++            let kept = ui_fonts.iter().map(|f| f.bytes).find(|b| *b == bytes.as_slice());
++            // The fonts are used until the page closes.
++            let bytes = kept.unwrap_or_else(|| Box::leak(bytes.into_boxed_slice()));
++            let index = field(&entry, "index").as_f64().map_or(0, |n| n as u32);
++            ui_fonts.push(UiFont { name: text(&entry, "name").unwrap_or_default(), index, bytes });
++        }
++    }
++    let dark = text(&object, "theme").map(|t| t == "dark");
++    PageSettings { lang: text(&object, "lang"), dark, ui_fonts }
++}
++
++/// Learns the names of the fonts the page has; nothing is read yet.
++pub async fn list_fonts() {
++    let Ok(query) = field(&js_sys::global(), "queryLocalFonts").dyn_into::<js_sys::Function>() else { return };
++    let listed = match query.call0(&js_sys::global()) {
++        Ok(promise) => wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await,
++        Err(e) => Err(e),
++    };
++    let listed = match listed {
++        Ok(listed) => js_sys::Array::from(&listed),
++        Err(e) => {
++            log::warn!("the page's fonts are unavailable: {e:?}");
++            return;
++        }
++    };
++    let (mut fonts, mut objects) = (Vec::new(), Vec::new());
++    for i in 0..listed.length().min(MAX_PAGE_FONTS) {
++        let font = listed.get(i);
++        let Some(family) = text(&font, "family").filter(|f| !f.trim().is_empty()) else { continue };
++        fonts.push(HostFont {
++            full_name: text(&font, "fullName").unwrap_or_else(|| family.clone()),
++            postscript: text(&font, "postscriptName").unwrap_or_else(|| format!("page-font-{i}")),
++            style: text(&font, "style").unwrap_or_else(|| "Regular".into()),
++            family,
++        });
++        objects.push(font);
++    }
++    log::info!("the page offers {} fonts", fonts.len());
++    FONTS.with(|f| f.borrow_mut().0 = objects);
++    FontDb::global().set_host_fonts(fonts);
++}
++
++/// Reads the fonts text has asked for since the last call and adds them; the app lays out again when one arrives
++/// (the font database's generation moves). Called every frame.
++pub fn read_wanted_fonts(ctx: &egui::Context) {
++    for at in FontDb::global().take_wanted_host_fonts() {
++        let Some(font) = FONTS.with(|f| f.borrow().0.get(at).cloned()) else { continue };
++        let ctx = ctx.clone();
++        wasm_bindgen_futures::spawn_local(async move {
++            let name = text(&font, "fullName").unwrap_or_default();
++            match read_font(&font).await {
++                Ok(bytes) => {
++                    let size = bytes.len();
++                    let faces = FontDb::global().add_host_font(bytes);
++                    log::info!("read the font {name}: {} KB, {faces} faces", size >> 10);
++                    ctx.request_repaint();
++                }
++                Err(e) => log::warn!("couldn't read the font {name}: {e}"),
++            }
++        });
++    }
++}
++
++async fn read_font(font: &JsValue) -> Result<Vec<u8>, String> {
++    let js = |e: JsValue| format!("{e:?}");
++    let blob = field(font, "blob").dyn_into::<js_sys::Function>().map_err(|_| "it has no blob()".to_string())?;
++    let blob = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(blob.call0(font).map_err(js)?)).await.map_err(js)?;
++    let blob = blob.dyn_into::<web_sys::Blob>().map_err(|_| "blob() gave no Blob".to_string())?;
++    if blob.size() > MAX_PAGE_FONT_BYTES {
++        return Err(format!("it is {} MB", (blob.size() / 1_048_576.0).round()));
++    }
++    let size = blob.size() as usize;
++    // Counted before the read: several fonts are read at once.
++    let room = FONTS.with(|f| {
++        let read = &mut f.borrow_mut().1;
++        let fits = read.saturating_add(size) <= MAX_DOCUMENT_FONT_BYTES;
++        if fits {
++            *read += size;
++        }
++        fits
++    });
++    if !room {
++        return Err("the documents' fonts already take the most memory they may".into());
++    }
++    let buffer = wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await.map_err(js)?;
++    Ok(js_sys::Uint8Array::new(&buffer).to_vec())
++}
++
++/// The family new documents are set in: one this computer has, so the document looks the same in the next program
++/// that opens it. A Korean interface takes the page's own Korean face.
++pub fn blank_font(lang: &str, ui_fonts: &[UiFont]) -> Option<String> {
++    const LATIN: [&str; 6] = ["Calibri", "Helvetica Neue", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans"];
++    let db = FontDb::global();
++    let page = ui_fonts.first().map(|f| f.name.as_str()).filter(|name| db.has_family(name));
++    let latin = LATIN.into_iter().find(|name| db.has_family(name));
++    let picked = if lang == "ko" { page.or(latin) } else { latin.or(page) };
++    picked.map(str::to_string)
++}
+diff --git a/apps/wordcraft-web/src/web.rs b/apps/wordcraft-web/src/web.rs
+index e7a3f04c2..a14d3c344 100644
+--- a/apps/wordcraft-web/src/web.rs
++++ b/apps/wordcraft-web/src/web.rs
+@@ -1,7 +1,7 @@
+ //! The browser shell: the framework host (files, intake, clipboard, print, settings), the
+ //! unsaved-changes guard and the eframe web runner.
+ 
+-use std::cell::{Cell, RefCell};
++use std::cell::Cell;
+ use std::rc::Rc;
+ use std::sync::Arc;
+ 
+@@ -17,10 +17,13 @@ use craft::ui::InstallSpec;
+ use craft::ui::shell::embed;
+ use craft::window::system::NoWindows;
+ use wasm_bindgen::JsCast as _;
++use wordcraft_fonts::FontDb;
+ use wordcraft_engine::Session;
+ use wordcraft_ui_egui::prefs::Prefs;
+ use wordcraft_ui_egui::{Services, WordApp};
+ 
++use crate::page;
++
+ mod font_store;
+ const CANVAS_ID: &str = "wordcraft_canvas";
+ const LOADING_ID: &str = "wordcraft_loading";
+@@ -44,20 +47,29 @@ pub fn start() {
+         let bridge = crate::host::Bridge::detect(&canvas);
+         let app_bridge = bridge.clone();
+         let dirty = Rc::new(Cell::new(false));
+-        let mut options = eframe::WebOptions::default();
+-        if query().contains("webgl")
+-            && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
+-        {
+-            create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
++        // The page's settings and the names of its fonts, both needed before the first frame.
++        let page = if bridge.is_some() { page::settings() } else { page::PageSettings::default() };
++        let mut base: Vec<&'static [u8]> = page.ui_fonts.iter().map(|f| f.bytes).collect();
++        base.dedup();
++        if let Some(face) = wordcraft_ui_egui::interface_face() {
++            // Shares the framework's bytes, which live as long.
++            base.push(Box::leak(Box::new(face)).bytes());
++        }
++        FontDb::set_base_fonts(base);
++        wordcraft_ui_egui::set_page_ui_fonts(page.ui_fonts.iter().map(|f| (f.bytes, f.index, f.name.ends_with(" Bold"))));
++        if let Some(lang) = &page.lang {
++            wordcraft_ui_egui::i18n::set_system_lang(lang);
++        }
++        wordcraft_ui_egui::theme::set_system_dark(page.dark);
++        if bridge.is_some() {
++            page::list_fonts().await;
++            wordcraft_ui_egui::list_page_fonts();
+         }
+         let result = eframe::WebRunner::new()
+             .start(
+                 canvas,
+-                options,
++                eframe::WebOptions::default(),
+                 Box::new(move |cc| {
+-                    if let Some(rs) = &cc.wgpu_render_state {
+-                        log::info!("wordcraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
+-                    }
+                     let ctx = cc.egui_ctx.clone();
+                     // Fonts the user added on an earlier visit (#582); the app notices them arrive.
+                     font_store::load_all(ctx.clone());
+@@ -120,16 +132,19 @@ pub fn start() {
+                     let mut session = Session::new(doc);
+                     session.system_region = region;
+                     session.normal_store = Some(std::sync::Arc::new(NormalStore));
+-                    let messages = Rc::new(RefCell::new(Vec::new()));
+-                    let mut services = services(&host, ctx.clone(), dirty, messages.clone(), intake);
++                    if app_bridge.is_some() {
++                        // The page tells documents apart by name within its window: one at a time.
++                        session.one_document = true;
++                        session.blank_font = page::blank_font(lang.code(), &page.ui_fonts);
++                    }
++                    let mut services = services(&host, dirty, intake);
+                     if let Some(bridge) = &app_bridge {
+-                        bridge.connect(&mut services, sender.clone());
++                        bridge.connect(&mut services, ctx.clone());
+                     }
+                     let requests = crate::api::install(ctx.clone());
+                     let mut app =
+                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
+                     app.autosave = false;
+-                    app.tell_about_font_downloads();
+                     // The first blank document, like every other: the Normal template's formatting
+                     // (#4237), on the paper of the region chosen in File › Options, else the
+                     // browser's (#838).
+@@ -151,7 +166,7 @@ pub fn start() {
+                         crate::host::Bridge::set_author(&mut app, &name);
+                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
+                     }
+-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
++                    Ok(Box::new(WebShell { app, sender, settings, author, bridge: app_bridge }))
+                 }),
+             )
+             .await;
+@@ -165,7 +180,7 @@ pub fn start() {
+         if let Some(el) = document.get_element_by_id(LOADING_ID) {
+             match result {
+                 Ok(()) => el.remove(),
+-                Err(e) => el.set_inner_html(&format!("<p>WordCraft failed to start: {e:?}</p><p>A browser with WebGPU or WebGL2 is required.</p>")),
++                Err(e) => el.set_inner_html(&format!("<p>Wordvisor failed to start: {e:?}</p><p>A browser with WebGL2 is required.</p>")),
+             }
+         }
+     });
+@@ -197,22 +212,26 @@ fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardE
+ struct WebShell {
+     app: WordApp,
+     sender: IntakeSender,
+-    messages: Rc<RefCell<Vec<String>>>,
+     settings: SharedSettings<Prefs>,
+     /// Set when a host page named the user: its name is not kept in the stored preferences.
+     author: Option<crate::prefs::HostAuthor>,
++    /// The hosting page, when there is one.
++    bridge: Option<crate::host::Bridge>,
+ }
+ 
+ impl eframe::App for WebShell {
+-    /// Runs one browser frame: forwards queued host messages to the status bar, advances the app,
++    /// Runs one browser frame: opens what the page sent, advances the app, reads the fonts its text asked for,
+     /// then ticks the settings store, which writes changed preferences to browser storage at once
+     /// (a reload or closed tab never runs an exit path). The browser has no window-close path.
+     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+-        let msgs = std::mem::take(&mut *self.messages.borrow_mut());
+-        for msg in msgs {
+-            self.app.status(msg);
++        if let Some((name, bytes)) = self.bridge.as_ref().and_then(crate::host::Bridge::take_sent) {
++            self.app.open_from_page(&name, &bytes);
++        }
++        while let Some(name) = self.bridge.as_ref().and_then(crate::host::Bridge::take_unsaved) {
++            self.app.page_did_not_save(&name);
+         }
+         self.app.logic(ctx);
++        page::read_wanted_fonts(ctx);
+         if let Some(author) = &self.author {
+             author.keep_own_author(&self.settings);
+         }
+@@ -294,121 +313,17 @@ fn listen_for_pasted_pictures(late: LateOffers) -> Result<(), String> {
+ }
+ 
+ /// `dirty` is the flag the `beforeunload` guard reads ([`guard_unload`]).
+-fn services(host: &Host, ctx: egui::Context, dirty: Rc<Cell<bool>>, messages: Rc<RefCell<Vec<String>>>, intake: FileIntake) -> Services {
+-    let font_ctx = ctx;
+-    let font_messages = messages;
++fn services(host: &Host, dirty: Rc<Cell<bool>>, intake: FileIntake) -> Services {
+     Services {
+         print: Some(Spool::new(host.jobs_shared().clone())),
+         intake: Some(intake),
+         on_dirty: Some(Box::new(move |d| dirty.set(d))),
+         store_font: Some(Box::new(font_store::store)),
+         forget_font: Some(Box::new(font_store::forget)),
+-        load_system_fonts: Some(Box::new(move || {
+-            load_system_fonts(font_ctx.clone(), font_messages.clone());
+-        })),
+         ..Default::default()
+     }
+ }
+ 
+-/// Most local fonts one Load System Installed Fonts installs (a designer's machine has thousands).
+-const MAX_SYSTEM_FONTS: usize = 500;
+-/// Most font bytes one Load System Installed Fonts reads into memory (wasm memory is small).
+-const MAX_SYSTEM_FONT_BYTES: usize = 256 << 20;
+-/// Most local fonts looked at, installed or not (already available, unreadable, too big).
+-const MAX_SYSTEM_FONTS_TRIED: u32 = 4000;
+-
+-/// Query the browser's Local Font Access API (`window.queryLocalFonts()`) and install the faces
+-/// into the global font database, up to [`MAX_SYSTEM_FONTS`] faces and [`MAX_SYSTEM_FONT_BYTES`].
+-fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>) {
+-    wasm_bindgen_futures::spawn_local(async move {
+-        let Some(window) = web_sys::window() else {
+-            return;
+-        };
+-        let query_fn = match js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("queryLocalFonts")) {
+-            Ok(val) if val.is_function() => js_sys::Function::from(val),
+-            _ => {
+-                messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("Local font access is not supported by your browser.").to_string());
+-                ctx.request_repaint();
+-                return;
+-            }
+-        };
+-        let fonts_promise = match query_fn.call0(&window) {
+-            Ok(p) => js_sys::Promise::from(p),
+-            Err(e) => {
+-                log::warn!("queryLocalFonts call failed: {e:?}");
+-                messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("Local font access was denied.").to_string());
+-                ctx.request_repaint();
+-                return;
+-            }
+-        };
+-        let fonts_val = match wasm_bindgen_futures::JsFuture::from(fonts_promise).await {
+-            Ok(val) => val,
+-            Err(e) => {
+-                log::warn!("queryLocalFonts promise rejected: {e:?}");
+-                messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("Local font access was denied.").to_string());
+-                ctx.request_repaint();
+-                return;
+-            }
+-        };
+-        let font_list = js_sys::Array::from(&fonts_val);
+-        let len = font_list.length();
+-        let mut loaded = 0usize;
+-        let mut total_bytes = 0usize;
+-        for i in 0..len.min(MAX_SYSTEM_FONTS_TRIED) {
+-            if loaded >= MAX_SYSTEM_FONTS || total_bytes >= MAX_SYSTEM_FONT_BYTES {
+-                log::warn!("local fonts: stopped after {loaded} fonts ({total_bytes} bytes)");
+-                break;
+-            }
+-            let font_data = font_list.get(i);
+-            let Ok(blob_fn) = js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("blob")) else {
+-                continue;
+-            };
+-            if !blob_fn.is_function() {
+-                continue;
+-            }
+-            let Ok(blob_val) = js_sys::Function::from(blob_fn).call0(&font_data) else {
+-                continue;
+-            };
+-            let Ok(blob_js) = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(blob_val)).await else {
+-                continue;
+-            };
+-            let Ok(blob) = blob_js.dyn_into::<web_sys::Blob>() else {
+-                continue;
+-            };
+-            // Skip a face too big on its own or for what is left of the budget, before reading it.
+-            let size = blob.size().clamp(0.0, usize::MAX as f64) as usize;
+-            if size > wordcraft_fonts::MAX_FONT_FILE_BYTES || total_bytes.saturating_add(size) > MAX_SYSTEM_FONT_BYTES {
+-                continue;
+-            }
+-            let Ok(array_buffer) = wasm_bindgen_futures::JsFuture::from(blob.array_buffer()).await else {
+-                continue;
+-            };
+-            let bytes = js_sys::Uint8Array::new(&array_buffer).to_vec();
+-            if bytes.len() > wordcraft_fonts::MAX_FONT_FILE_BYTES {
+-                continue;
+-            }
+-            total_bytes = total_bytes.saturating_add(bytes.len());
+-            let ps_name = js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("postscriptName"))
+-                .ok()
+-                .and_then(|v| v.as_string())
+-                .unwrap_or_else(|| format!("local-font-{i}"));
+-            let name = format!("{ps_name}.ttf");
+-            match wordcraft_fonts::FontDb::global().install_font(&name, &bytes) {
+-                Ok(_) => loaded += 1,
+-                Err(wordcraft_fonts::UserFontError::AlreadyAvailable(_)) => {}
+-                Err(e) => log::warn!("local font {name} skipped: {e}"),
+-            }
+-        }
+-        if loaded > 0 {
+-            let msg = wordcraft_ui_egui::i18n::fmt(wordcraft_ui_egui::i18n::t("Loaded {count} system fonts."), &[("count", &loaded.to_string())]);
+-            messages.borrow_mut().push(msg);
+-        } else {
+-            messages.borrow_mut().push(wordcraft_ui_egui::i18n::t("All system fonts are already available.").to_string());
+-        }
+-        ctx.request_repaint();
+-    });
+-}
+-
+ /// Closing, reloading or leaving the tab with unsaved changes asks first. Browsers show their own
+ /// confirmation (a page can only ask for it), so there is no Save button: Cancel, then File › Save.
+ fn guard_unload(dirty: Rc<Cell<bool>>, files: Arc<BrowserFiles>) -> Result<(), String> {
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index c188b1aeb..5fd1b20b8 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -219,13 +219,14 @@ fn privacy(s: &Session) -> Value {
+ /// Open a new document beside the open ones and make it active: a blank one in the saved
+ /// proofing language, or the requested template.
+ fn new(s: &mut Session, v: &Value) -> CmdResult {
+-    let doc = match p::str(v, "template").unwrap_or("blank") {
++    let mut doc = match p::str(v, "template").unwrap_or("blank") {
+         "sample" => crate::sample::sample_document(),
+         "letter" => crate::sample::letter(),
+         "resume" => crate::sample::resume(),
+         "report" => crate::sample::report(),
+         _ => s.normal_document(),
+     };
++    s.use_blank_font(&mut doc);
+     s.add_document(doc);
+     sel_result(s)
+ }
+@@ -323,6 +324,10 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
+     if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
+         s.apply_normal_to_import(&mut doc);
+     }
++    // A file that names no font gets the one new documents are set in.
++    if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown" | "tex") {
++        s.use_blank_font(&mut doc);
++    }
+     Ok((doc, encrypted))
+ }
+ 
+diff --git a/crates/engine/src/cmd/font.rs b/crates/engine/src/cmd/font.rs
+index bea3d68b9..4180f53d4 100644
+--- a/crates/engine/src/cmd/font.rs
++++ b/crates/engine/src/cmd/font.rs
+@@ -22,18 +22,12 @@ pub fn specs() -> Vec<CommandSpec> {
+             .pure(),
+         CommandSpec::new("font.list", "Added Fonts", "Home › Font", list).params(r#"{"all"?: bool (also every available family)}"#).pure(),
+         CommandSpec::new("font.remove", "Remove Added Font", "Home › Font", remove).params(r#"{"family": string}"#).pure(),
+-        CommandSpec::new("font.loadSystem", "Load System Installed Fonts…", "Home › Font", load_system).pure(),
+         CommandSpec::new("font.missing", "Missing Fonts", "Status Bar", missing)
+             .params(r#"{} → {"missing": [{"font": string, "shownAs": [string] (the families drawn instead), "metricCompatible": bool (its substitute measures like the font), "download"?: {"name": string, "publisher": string, "url": string, "restricted": bool (the publisher limits who may use it: check its licence terms)} (its publisher's download page, when it offers the font at no charge)}]} — the text the current view shows"#)
+             .pure(),
+     ]
+ }
+ 
+-fn load_system(s: &mut Session, _v: &Value) -> CmdResult {
+-    s.push_ui_request(json!({"open": "loadSystemFonts"}));
+-    Ok(json!({"pending": true}))
+-}
+-
+ fn font_json(f: &UserFont) -> Value {
+     json!({
+         "file": f.file,
+diff --git a/crates/engine/src/session/query.rs b/crates/engine/src/session/query.rs
+index 68a9a1f1d..6552bcb1f 100644
+--- a/crates/engine/src/session/query.rs
++++ b/crates/engine/src/session/query.rs
+@@ -205,7 +205,29 @@ impl Session {
+     /// regions, A4 elsewhere (#838). Margins stay 2.54 cm (1") all round. New documents come
+     /// from [`Session::normal_document`], which starts here and applies the Normal template.
+     pub(crate) fn blank_document(&self) -> Document {
+-        blank_document(&self.region())
++        let mut d = blank_document(&self.region());
++        self.use_blank_font(&mut d);
++        d
++    }
++
++    /// Sets `d`, a document made here, in [`Session::blank_font`] where it names the built-in
++    /// body and heading font.
++    pub(crate) fn use_blank_font(&self, d: &mut Document) {
++        let Some(family) = &self.blank_font else { return };
++        let ours = |f: &str| f == wordcraft_doc::styles::BODY_FONT || f == wordcraft_doc::styles::HEADING_FONT;
++        let set = |c: &mut wordcraft_doc::CharProps| {
++            if c.font.as_deref().is_some_and(ours) {
++                c.font = Some(family.clone());
++            }
++        };
++        let sheet = std::sync::Arc::make_mut(&mut d.styles);
++        set(&mut sheet.default_chr);
++        sheet.styles.iter_mut().for_each(|s| set(&mut s.chr));
++        for theme in [&mut d.settings.major_font, &mut d.settings.minor_font] {
++            if ours(theme) {
++                theme.clone_from(family);
++            }
++        }
+     }
+ 
+     /// The paragraph path the caret is in.
+diff --git a/crates/engine/src/tests/fonts.rs b/crates/engine/src/tests/fonts.rs
+index 1c261c8bb..610f79458 100644
+--- a/crates/engine/src/tests/fonts.rs
++++ b/crates/engine/src/tests/fonts.rs
+@@ -135,10 +135,6 @@ fn bad_font_input_is_an_error() {
+     let r = s.run("font.add", &json!({})).unwrap();
+     assert_eq!(r["pending"], true);
+     assert!(s.ui_requests.iter().any(|r| r["open"] == "addFont"));
+-
+-    let r = s.run("font.loadSystem", &json!({})).unwrap();
+-    assert_eq!(r["pending"], true);
+-    assert!(s.ui_requests.iter().any(|r| r["open"] == "loadSystemFonts"));
+ }
+ 
+ /// A .docx whose text is set in `family`, embedding `font` through the font table (#1171): as an
+diff --git a/crates/fonts/src/fontdb.rs b/crates/fonts/src/fontdb.rs
+index 490ae5808..9b6d0acfa 100644
+--- a/crates/fonts/src/fontdb.rs
++++ b/crates/fonts/src/fontdb.rs
+@@ -21,11 +21,16 @@ mod catalog;
+ mod face;
+ mod fallback;
+ mod fallback_data;
++mod host;
+ mod lookup;
+ mod names;
+ 
+ use face::{BUNDLED, FontBytes};
+-pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, UnscaledMetrics, bundled, bundled_inter};
++#[cfg(not(target_arch = "wasm32"))]
++pub use face::bundled_inter;
++pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, UnscaledMetrics, bundled};
++use fallback_data::BALLOT_BOXES;
++pub use host::HostFont;
+ #[cfg(test)]
+ use fallback_data::{Coverage, RUN_FALLBACK_CACHE_CHARS, SYS_FALLBACK_MAX_FILE, file_coverage, ranges_hold};
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -42,6 +47,9 @@ pub(crate) use names::{last_resort_face, legacy_family};
+ 
+ static GLOBAL: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
+ 
++/// Fonts the shell gives before the first lookup ([`FontDb::set_base_fonts`]).
++static BASE: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
++
+ /// Fixed-capacity FIFO cache shared by outline and hinting tables so old zoom/script entries evict
+ /// incrementally instead of wiping the whole table at once.
+ pub(super) struct BoundedCache<K, V> {
+@@ -107,6 +115,8 @@ pub struct FontDb {
+     catalog: RwLock<Vec<CatalogEntry>>,
+     /// Fonts the user added at run time, and the folder they are stored in (#582).
+     user: RwLock<user::UserFonts>,
++    /// The fonts a hosting page can hand over ([`FontDb::set_host_fonts`]).
++    host: Mutex<host::HostFonts>,
+     /// Bumped whenever user fonts are added or removed ([`FontDb::generation`]).
+     generation: AtomicU64,
+     /// The folders the system font scan reads (the platform's font folders for [`FontDb::global`]).
+@@ -178,6 +188,7 @@ impl FontDb {
+             #[cfg(not(target_arch = "wasm32"))]
+             catalog: RwLock::new(Vec::new()),
+             user: RwLock::new(user::UserFonts::default()),
++            host: Mutex::new(host::HostFonts::default()),
+             generation: AtomicU64::new(0),
+             font_dirs,
+             #[cfg(not(target_arch = "wasm32"))]
+@@ -215,7 +226,17 @@ impl FontDb {
+     /// first time a lookup by family name needs them (or ahead of time by
+     /// [`FontDb::scan_in_background`]).
+     pub fn global() -> &'static FontDb {
+-        GLOBAL.get_or_init(|| FontDb::with_font_dirs(system_font_dirs()))
++        GLOBAL.get_or_init(|| match BASE.get() {
++            Some(base) => FontDb::with_static_fonts(Vec::new(), BUNDLED.iter().copied().chain(base.iter().copied())),
++            None => FontDb::with_font_dirs(system_font_dirs()),
++        })
++    }
++
++    /// Font files (collections too) the process-wide database holds beside the bundled ones, the first of them the face
++    /// for text no other font is found for. The web build bundles none of its own: its shell gives it the interface
++    /// face and the page's fonts. Call it before the first [`FontDb::global`]; later calls change nothing.
++    pub fn set_base_fonts(fonts: Vec<&'static [u8]>) {
++        let _ = BASE.set(fonts);
+     }
+ 
+     /// Initialize a test process with only the repository's pinned bundled fonts: no optional
+diff --git a/crates/fonts/src/fontdb/catalog.rs b/crates/fonts/src/fontdb/catalog.rs
+index 03793e7cb..088c3bc76 100644
+--- a/crates/fonts/src/fontdb/catalog.rs
++++ b/crates/fonts/src/fontdb/catalog.rs
+@@ -14,6 +14,7 @@ impl FontDb {
+         let mut v: Vec<String> = self.read_faces().iter().flat_map(|f| [f.family.clone(), f.legacy_family.clone()]).collect();
+         #[cfg(not(target_arch = "wasm32"))]
+         v.extend(self.read_catalog().iter().flat_map(|c| [c.family.clone(), c.legacy.clone()]));
++        v.extend(self.host_families());
+         v.sort_by_key(|a| a.to_lowercase());
+         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+         v
+@@ -104,6 +105,11 @@ impl FontDb {
+                     v.push((style_italic(&c.style), style_weight(&c.style), c.style.clone()));
+                 }
+             }
++            for style in self.host_styles(family) {
++                if !v.iter().any(|(_, _, s)| s.eq_ignore_ascii_case(&style)) {
++                    v.push((super::names::style_italic(&style), super::names::style_weight(&style), style));
++                }
++            }
+             if !v.is_empty() {
+                 break;
+             }
+diff --git a/crates/fonts/src/fontdb/face.rs b/crates/fonts/src/fontdb/face.rs
+index 1011f25c6..b44cdd6f0 100644
+--- a/crates/fonts/src/fontdb/face.rs
++++ b/crates/fonts/src/fontdb/face.rs
+@@ -16,13 +16,21 @@ pub fn bundled() -> &'static [&'static [u8]] {
+ /// The bundled Inter Regular and SemiBold, each with its style name: the same bytes as in [`bundled`], so a caller
+ /// adds no second copy to the binary. The interface draws with them behind the suite's Inter, which is cut to Latin,
+ /// Greek and Cyrillic.
++#[cfg(not(target_arch = "wasm32"))]
+ pub fn bundled_inter() -> [(&'static str, &'static [u8]); 2] {
+     [("Regular", INTER_REGULAR), ("SemiBold", INTER_SEMIBOLD)]
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
++#[cfg(not(target_arch = "wasm32"))]
+ static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf");
+ 
++/// The web build carries no document font: [`super::FontDb::set_base_fonts`].
++#[cfg(target_arch = "wasm32")]
++pub(super) static BUNDLED: &[&[u8]] = &[];
++
++#[cfg(not(target_arch = "wasm32"))]
+ pub(super) static BUNDLED: &[&[u8]] = &[
+     include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
+     include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
+diff --git a/crates/fonts/src/fontdb/fallback.rs b/crates/fonts/src/fontdb/fallback.rs
+index 916ba0146..5c154b347 100644
+--- a/crates/fonts/src/fontdb/fallback.rs
++++ b/crates/fonts/src/fontdb/fallback.rs
+@@ -116,6 +116,7 @@ impl FontDb {
+         if !BALLOT_BOXES.contains(&c) {
+             return None;
+         }
++        self.want_host_ballot_boxes(c);
+         let n = self.read_faces().len();
+         let all = |f: &Arc<FontFace>| f.id != exclude && BALLOT_BOXES.iter().all(|b| f.covers(*b));
+         for family in crate::word::SYMBOL {
+@@ -151,8 +152,10 @@ impl FontDb {
+         (found, n)
+     }
+ 
++    /// The browser has no font folders to search; a hosting page may have a font for `c`, which comes later.
+     #[cfg(target_arch = "wasm32")]
+-    fn system_search(&self, _c: char, _exclude: u32) -> (Option<Arc<FontFace>>, usize) {
++    fn system_search(&self, c: char, _exclude: u32) -> (Option<Arc<FontFace>>, usize) {
++        self.want_host_fallback(c);
+         (None, self.read_faces().len())
+     }
+ 
+diff --git a/crates/fonts/src/fontdb/host.rs b/crates/fonts/src/fontdb/host.rs
+new file mode 100644
+index 000000000..b958cff3d
+--- /dev/null
++++ b/crates/fonts/src/fontdb/host.rs
+@@ -0,0 +1,308 @@
++//! Fonts a hosting page can hand over (its `queryLocalFonts`): known by name from the start, read only
++//! when text asks for them.
++//!
++//! A computer has hundreds of font files, together hundreds of megabytes, and a page reads each of them
++//! asynchronously. So the database first learns the names ([`FontDb::set_host_fonts`]): the font lists show
++//! them and lookups by name count them as available. The first lookup that needs one notes it down and
++//! answers with the best face loaded so far; the shell fetches what was noted
++//! ([`FontDb::take_wanted_host_fonts`]) and adds it ([`FontDb::add_host_font`]), which moves
++//! [`FontDb::generation`], so the layout is made again with the real font.
++
++use std::collections::HashSet;
++use std::sync::{Arc, PoisonError};
++
++use super::face::FontFace;
++use super::names::{norm, style_italic, style_weight};
++use super::{BALLOT_BOXES, FontDb};
++
++/// One name of a font the page has. A font with a name in another language ("맑은 고딕" for Malgun Gothic) comes
++/// once under each.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct HostFont {
++    pub family: String,
++    pub full_name: String,
++    pub postscript: String,
++    /// `Regular`, `Bold`, `Italic` or `Bold Italic`.
++    pub style: String,
++}
++
++impl HostFont {
++    fn named(&self, family: &str) -> bool {
++        self.family.eq_ignore_ascii_case(family) || self.full_name.eq_ignore_ascii_case(family) || self.postscript.eq_ignore_ascii_case(family)
++    }
++
++    /// How far this face is from the `style` asked for; the smallest wins. The page's `style` has four values only,
++    /// so a light or black face is told from the plain one by its PostScript name.
++    fn distance(&self, style: &str) -> f32 {
++        const OFF: [&str; 9] = ["thin", "light", "medium", "demi", "black", "heavy", "condensed", "narrow", "cond"];
++        let off = |s: &str| OFF.iter().filter(|w| s.contains(*w)).count() as f32;
++        let own = off(&norm(&self.postscript)) - off(&norm(style));
++        (style_weight(&self.style) - style_weight(style)).abs()
++            + if style_italic(&self.style) == style_italic(style) { 0.0 } else { 1000.0 }
++            + own.abs() * 100.0
++    }
++}
++
++#[derive(Default)]
++pub(super) struct HostFonts {
++    fonts: Vec<HostFont>,
++    /// PostScript names noted down already, whether or not they came: each font is asked for once.
++    asked: HashSet<String>,
++    wanted: Vec<usize>,
++}
++
++impl HostFonts {
++    fn has(&self, family: &str) -> bool {
++        self.fonts.iter().any(|f| f.named(family))
++    }
++
++    /// Notes down the face of `family` closest to `style`, when it is closer than `than`; whether it wasn't noted
++    /// before.
++    fn want(&mut self, family: &str, style: &str, than: f32) -> bool {
++        let best = self.fonts.iter().enumerate().filter(|(_, f)| f.named(family)).min_by(|(_, a), (_, b)| a.distance(style).total_cmp(&b.distance(style)));
++        let Some((at, font)) = best.filter(|(_, f)| f.distance(style) < than) else { return false };
++        if !self.asked.insert(font.postscript.to_lowercase()) {
++            return false;
++        }
++        self.wanted.push(at);
++        true
++    }
++}
++
++/// Families asked for a character nothing loaded has, by the kind of character, first the ones the platforms ship.
++fn fallback_families(c: char) -> &'static [&'static str] {
++    let own = crate::script_fallbacks(c);
++    if !own.is_empty() {
++        // Apple's emoji font is 180 MB: such a character stays as the last face draws it.
++        return if crate::is_emoji(c) { &["Segoe UI Emoji", "Noto Color Emoji", "Segoe UI Symbol", "Apple Symbols"] } else { own };
++    }
++    match u32::from(c) {
++        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7FF => {
++            &["Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans CJK KR", "Noto Sans KR", "NanumGothic", "Gulim"]
++        }
++        0x3040..=0x30FF | 0x31F0..=0x31FF => &["Yu Gothic", "Hiragino Sans", "Noto Sans CJK JP", "Noto Sans JP", "MS Gothic"],
++        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => {
++            &["Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "Yu Gothic", "Hiragino Sans", "SimSun", "MingLiU", "SimSun-ExtB"]
++        }
++        0x2100..=0x2BFF | 0xE000..=0xF8FF | 0x1D400..=0x1D7FF | 0x1F000..=0x1FAFF => {
++            &["Segoe UI Symbol", "Apple Symbols", "Cambria Math", "STIX Two Math", "Noto Sans Symbols 2", "Noto Sans Symbols2", "Noto Sans Symbols", "DejaVu Sans"]
++        }
++        _ => &["Segoe UI", "Arial", "Tahoma", "Helvetica Neue", "Arial Unicode MS", "Noto Sans", "DejaVu Sans"],
++    }
++}
++
++/// A TrueType collection with a face for each of `families`: a `name` table with the family's name, and an empty `glyf`
++/// table so readers take it for a font.
++fn names_collection(families: &[String]) -> Vec<u8> {
++    let u16_of = |n: usize| u16::try_from(n).unwrap_or(u16::MAX).to_be_bytes();
++    let u32_of = |n: usize| u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes();
++    let mut file = Vec::new();
++    file.extend_from_slice(b"ttcf");
++    file.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
++    file.extend_from_slice(&u32_of(families.len()));
++    let offsets = file.len();
++    file.resize(offsets + 4 * families.len(), 0);
++    for (i, family) in families.iter().enumerate() {
++        let at = file.len();
++        if let Some(slot) = file.get_mut(offsets + 4 * i..offsets + 4 * i + 4) {
++            slot.copy_from_slice(&u32_of(at));
++        }
++        // Family (1) and style (2), Windows Unicode, US English.
++        let family: Vec<u8> = family.chars().take(MAX_NAME_CHARS).collect::<String>().encode_utf16().flat_map(u16::to_be_bytes).collect();
++        let style: Vec<u8> = "Regular".encode_utf16().flat_map(u16::to_be_bytes).collect();
++        let mut name = Vec::new();
++        for field in [0, 2, 6 + 2 * 12] {
++            name.extend_from_slice(&u16_of(field));
++        }
++        for (id, len, from) in [(1, family.len(), 0), (2, style.len(), family.len())] {
++            for field in [3, 1, 0x409, id, len, from] {
++                name.extend_from_slice(&u16_of(field));
++            }
++        }
++        name.extend_from_slice(&family);
++        name.extend_from_slice(&style);
++        // The offset table: two tables, no search hints.
++        file.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
++        file.extend_from_slice(&u16_of(2));
++        file.extend_from_slice(&[0; 6]);
++        let data = at + 12 + 2 * 16;
++        for (tag, len) in [(b"glyf", 0), (b"name", name.len())] {
++            file.extend_from_slice(tag);
++            file.extend_from_slice(&[0; 4]);
++            file.extend_from_slice(&u32_of(data));
++            file.extend_from_slice(&u32_of(len));
++        }
++        file.extend_from_slice(&name);
++        file.resize(file.len().next_multiple_of(4), 0);
++    }
++    file
++}
++
++/// Longest family name put in a list.
++const MAX_NAME_CHARS: usize = 128;
++
++/// Most fonts looked up in vain for one missing character's kind before it is left as it is.
++const MAX_FALLBACK_TRIES: usize = 4;
++
++impl FontDb {
++    fn host_fonts(&self) -> std::sync::MutexGuard<'_, HostFonts> {
++        self.host.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// The fonts the page can hand over. Names already loaded stay loaded.
++    pub fn set_host_fonts(&self, fonts: Vec<HostFont>) {
++        *self.host_fonts() = HostFonts { fonts, ..Default::default() };
++        self.fonts_changed();
++    }
++
++    /// The fonts text has asked for since the last call, as positions in the list given to
++    /// [`FontDb::set_host_fonts`]: read them and hand each to [`FontDb::add_host_font`].
++    pub fn take_wanted_host_fonts(&self) -> Vec<usize> {
++        std::mem::take(&mut self.host_fonts().wanted)
++    }
++
++    /// Adds a font file the page read. Returns how many faces it brought.
++    pub fn add_host_font(&self, bytes: Vec<u8>) -> usize {
++        let added = self.add_font(bytes);
++        if added > 0 {
++            self.fonts_changed();
++        }
++        added
++    }
++
++    /// A font collection that holds the page's family names and no glyphs, for a font list that reads names out of font
++    /// files; `None` without page fonts. A family is one face there, whatever its styles.
++    pub fn host_font_names(&self) -> Option<Vec<u8>> {
++        let mut families = self.host_families();
++        families.sort_by_key(|f| f.to_lowercase());
++        families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
++        (!families.is_empty()).then(|| names_collection(&families))
++    }
++
++    /// Whether the page has `family`.
++    pub(super) fn host_has(&self, family: &str) -> bool {
++        self.host_fonts().has(family)
++    }
++
++    /// Every family name the page has.
++    pub(super) fn host_families(&self) -> Vec<String> {
++        self.host_fonts().fonts.iter().map(|f| f.family.clone()).collect()
++    }
++
++    /// The styles the page has of `family`.
++    pub(super) fn host_styles(&self, family: &str) -> Vec<String> {
++        self.host_fonts().fonts.iter().filter(|f| f.family.eq_ignore_ascii_case(family)).map(|f| f.style.clone()).collect()
++    }
++
++    /// Text set in `family` and `style` resolved to `found` (`None`: nothing loaded has the name). Notes the page's own
++    /// face down when it would be a better one.
++    pub(super) fn want_host_font(&self, family: &str, style: &str, found: Option<&Arc<FontFace>>) {
++        let mut host = self.host_fonts();
++        if host.fonts.is_empty() || style.contains('{') {
++            return;
++        }
++        let off = |f: &Arc<FontFace>| (f.weight - style_weight(style)).abs() + if f.italic == style_italic(style) { 0.0 } else { 1000.0 };
++        let than = found.map_or(f32::INFINITY, off);
++        // Near enough: a weight away is another face of the family (400 and 700).
++        if than < 150.0 {
++            return;
++        }
++        // A loaded face goes by all its names, the page's rows each by one.
++        let english = found.map(|f| f.family.clone()).filter(|f| !f.eq_ignore_ascii_case(family));
++        if !host.want(family, style, than)
++            && let Some(english) = english
++        {
++            host.want(&english, style, than);
++        }
++    }
++
++    /// No loaded face has `c`: notes down the next font that may.
++    pub(super) fn want_host_fallback(&self, c: char) {
++        let mut host = self.host_fonts();
++        if host.fonts.is_empty() {
++            return;
++        }
++        let families = fallback_families(c);
++        let mut tried = 0;
++        for family in families {
++            if !host.has(family) {
++                continue;
++            }
++            // One still on its way, or one that came and doesn't have it: the next only once this one is here.
++            if host.want(family, "Regular", f32::INFINITY) {
++                return;
++            }
++            tried += 1;
++            if tried >= MAX_FALLBACK_TRIES || !self.is_loaded(family) {
++                return;
++            }
++        }
++    }
++
++    /// A check box's symbols want a font that has all three ([`FontDb::fallback_for`]).
++    pub(super) fn want_host_ballot_boxes(&self, c: char) {
++        if BALLOT_BOXES.contains(&c) {
++            self.want_host_fallback(c);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn font(family: &str, style: &str, postscript: &str) -> HostFont {
++        HostFont { family: family.into(), full_name: format!("{family} {style}"), postscript: postscript.into(), style: style.into() }
++    }
++
++    fn page() -> Vec<HostFont> {
++        vec![
++            font("Malgun Gothic", "Regular", "MalgunGothic-Semilight"),
++            font("Malgun Gothic", "Regular", "MalgunGothic"),
++            font("맑은 고딕", "Regular", "MalgunGothic"),
++            font("Malgun Gothic", "Bold", "MalgunGothicBold"),
++            font("Segoe UI Symbol", "Regular", "SegoeUISymbol"),
++        ]
++    }
++
++    #[test]
++    fn a_name_is_available_at_once_and_its_file_is_asked_for_once() {
++        let db = FontDb::with_font_dirs(Vec::new());
++        db.set_host_fonts(page());
++        assert!(db.has_family("Malgun Gothic") && db.has_family("맑은 고딕"));
++        assert!(db.families().iter().any(|f| f == "맑은 고딕"));
++        assert!(db.take_wanted_host_fonts().is_empty(), "nothing is read before text asks");
++        let _ = db.face("맑은 고딕", "Regular");
++        assert_eq!(db.take_wanted_host_fonts(), [2]);
++        // The same file under its other name.
++        let _ = db.face("Malgun Gothic", "Regular");
++        assert!(db.take_wanted_host_fonts().is_empty());
++        let _ = db.face("Malgun Gothic", "Bold");
++        assert_eq!(db.take_wanted_host_fonts(), [3]);
++        // A loaded family needs nothing from the page.
++        let _ = db.face("Source Sans 3", "Bold");
++        assert!(db.take_wanted_host_fonts().is_empty());
++    }
++
++    #[test]
++    fn the_names_collection_reads_as_fonts_with_those_names() {
++        let db = FontDb::with_font_dirs(Vec::new());
++        db.set_host_fonts(page());
++        let file = db.host_font_names().unwrap();
++        let faces = super::super::names::enumerate_faces(&file, 100);
++        let names: Vec<&str> = faces.iter().map(|f| f.family.as_str()).collect();
++        assert_eq!(names, ["Malgun Gothic", "Segoe UI Symbol", "맑은 고딕"]);
++    }
++
++    #[test]
++    fn a_missing_character_asks_for_a_font_of_its_kind() {
++        let db = FontDb::with_font_dirs(Vec::new());
++        db.set_host_fonts(page());
++        db.want_host_fallback('한');
++        assert_eq!(db.take_wanted_host_fonts(), [1], "the plain weight, not Semilight");
++        db.want_host_fallback('글');
++        assert!(db.take_wanted_host_fonts().is_empty());
++        db.want_host_fallback('\u{2610}');
++        assert_eq!(db.take_wanted_host_fonts(), [4]);
++    }
++}
+diff --git a/crates/fonts/src/fontdb/lookup.rs b/crates/fonts/src/fontdb/lookup.rs
+index 432c42cb9..7f8f64807 100644
+--- a/crates/fonts/src/fontdb/lookup.rs
++++ b/crates/fonts/src/fontdb/lookup.rs
+@@ -13,6 +13,7 @@ impl FontDb {
+     /// found by name whatever ran before. An exact full or PostScript name selects its face.
+     pub fn face(&self, family: &str, style: &str) -> Arc<FontFace> {
+         if let Some(f) = self.find(family, style) {
++            self.want_host_font(family, style, Some(&f));
+             return f;
+         }
+         // Look again even when this load added nothing: another thread may have just loaded it.
+@@ -26,6 +27,7 @@ impl FontDb {
+         // A localized family name (宋体 → SimSun).
+         if let Some(en) = self.english_family(family).filter(|en| !en.eq_ignore_ascii_case(family)) {
+             if let Some(f) = self.find(&en, style) {
++                self.want_host_font(family, style, Some(&f));
+                 return f;
+             }
+             #[cfg(not(target_arch = "wasm32"))]
+@@ -36,6 +38,7 @@ impl FontDb {
+                 }
+             }
+         }
++        self.want_host_font(family, style, None);
+         self.find(FALLBACK_FAMILY, style)
+             .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
+             .or_else(|| self.read_faces().first().cloned())
+@@ -112,7 +115,7 @@ impl FontDb {
+     /// Is `family` available (loaded, or installed on the system)? English and localized family
+     /// names and exact full or PostScript face names count.
+     pub fn has_family(&self, family: &str) -> bool {
+-        if self.is_loaded(family) {
++        if self.is_loaded(family) || self.host_has(family) {
+             return true;
+         }
+         #[cfg(not(target_arch = "wasm32"))]
+diff --git a/crates/fonts/src/fontdb/names.rs b/crates/fonts/src/fontdb/names.rs
+index 40ba5ba5d..4337fe47a 100644
+--- a/crates/fonts/src/fontdb/names.rs
++++ b/crates/fonts/src/fontdb/names.rs
+@@ -391,10 +391,11 @@ pub(super) fn enumerate_faces(data: &[u8], limit: usize) -> Vec<Found> {
+ pub(crate) fn last_resort_face() -> Arc<FontFace> {
+     static FACE: std::sync::OnceLock<Arc<FontFace>> = std::sync::OnceLock::new();
+     FACE.get_or_init(|| {
++        let first: Option<&'static [u8]> = BUNDLED.first().copied().or_else(|| super::BASE.get().and_then(|base| base.first().copied()));
+         // The font is compiled in (`include_bytes!`), so parsing it can't depend on input; the
+         // `last_resort_face_parses` test proves it on every run.
+         #[allow(clippy::expect_used)]
+-        let face = make_face(FontBytes::Static(BUNDLED[0]), 0, FALLBACK_FAMILY.into(), "Regular".into(), FALLBACK_FAMILY.into(), Vec::new())
++        let face = make_face(FontBytes::Static(first.unwrap_or_default()), 0, FALLBACK_FAMILY.into(), "Regular".into(), FALLBACK_FAMILY.into(), Vec::new())
+             .expect("the compiled-in Source Sans 3 Regular parses");
+         Arc::new(face)
+     })
+diff --git a/crates/fonts/src/fontdb/user.rs b/crates/fonts/src/fontdb/user.rs
+index 1aec916c8..b945c110e 100644
+--- a/crates/fonts/src/fontdb/user.rs
++++ b/crates/fonts/src/fontdb/user.rs
+@@ -557,7 +557,7 @@ impl FontDb {
+     }
+ 
+     /// Forget cached fallback choices and tell watchers ([`FontDb::generation`]).
+-    fn fonts_changed(&self) {
++    pub(super) fn fonts_changed(&self) {
+         self.generation.fetch_add(1, Ordering::AcqRel);
+         *self.fallbacks.write().unwrap_or_else(|e| e.into_inner()) = super::FallbackCache::default();
+         *self.run_fallbacks.write().unwrap_or_else(|e| e.into_inner()) = super::RunFallbackCache::default();
+diff --git a/crates/fonts/src/lib.rs b/crates/fonts/src/lib.rs
+index d79f91fe0..3865b3f7a 100644
+--- a/crates/fonts/src/lib.rs
++++ b/crates/fonts/src/lib.rs
+@@ -16,9 +16,11 @@ mod ui_fallback;
+ pub mod word;
+ 
+ pub use fontdb::{
+-    FALLBACK_FAMILY, FONT_FILE_EXTS, FaceRef, FontDb, FontFace, FontFormat, Installed, LocalName, MAX_FONT_FILE_BYTES, UnscaledMetrics, UserFont,
+-    UserFontError, base_style, bundled, bundled_inter, decode_font_file, is_font_file_name, name_language_matches, sniff, system_font_dirs,
++    FALLBACK_FAMILY, FONT_FILE_EXTS, FaceRef, FontDb, FontFace, FontFormat, HostFont, Installed, LocalName, MAX_FONT_FILE_BYTES, UnscaledMetrics,
++    UserFont, UserFontError, base_style, bundled, decode_font_file, is_font_file_name, name_language_matches, sniff, system_font_dirs,
+ };
++#[cfg(not(target_arch = "wasm32"))]
++pub use fontdb::bundled_inter;
+ pub use harfrust::Feature;
+ use harfrust::{Buffer, Direction, ShapeOptions, ShapePlan, ShapePlanKey, ShaperFont, Tag};
+ pub use kurbo::BezPath;
+diff --git a/crates/fonts/src/word.rs b/crates/fonts/src/word.rs
+index 349d08001..fd8dd69d0 100644
+--- a/crates/fonts/src/word.rs
++++ b/crates/fonts/src/word.rs
+@@ -132,6 +132,23 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
+     const KHMER: &[&str] = &["Khmer Sangam MN", "Khmer MN", "Noto Sans Khmer"];
+     #[cfg(not(any(windows, target_os = "macos")))]
+     const KHMER: &[&str] = &["Noto Sans Khmer", "Noto Serif Khmer"];
++    // Korean document fonts: Windows' and Hancom's own names, then each platform's and the open ones, serif
++    // (Batang, Myeongjo) and sans (Gothic, Dotum) apart. Without them a missing 바탕 gets a Latin face and its
++    // Hangul whatever covers it, a sans.
++    const KOREAN_SERIF: &[&str] =
++        &["Batang", "AppleMyungjo", "Nanum Myeongjo", "NanumMyeongjo", "Noto Serif CJK KR", "Noto Serif KR", "Source Han Serif KR", "HCR Batang", "UnBatang"];
++    const KOREAN_SANS: &[&str] = &[
++        "Malgun Gothic",
++        "Apple SD Gothic Neo",
++        "Noto Sans CJK KR",
++        "Noto Sans KR",
++        "Source Han Sans KR",
++        "Nanum Gothic",
++        "NanumGothic",
++        "Gulim",
++        "Dotum",
++        "UnDotum",
++    ];
+     // Palatino Linotype / Book Antiqua: macOS ships the same design as "Palatino"; open
+     // look-alikes with matching metrics (TeX Gyre Pagella, URW P052 / Palladio) on Linux.
+     const PALATINO: &[&str] = &[
+@@ -163,6 +180,9 @@ fn substitutes_by_name(family: &str) -> (&'static [&'static str], bool) {
+     if is_khmer(&f) {
+         return (KHMER, true);
+     }
++    if let Some(serif) = korean_family(&f) {
++        return (if serif { KOREAN_SERIF } else { KOREAN_SANS }, true);
++    }
+     if is_persian_naskh(&f) {
+         return (NASKH, true);
+     }
+@@ -549,6 +569,16 @@ fn is_khmer(f: &str) -> bool {
+         || matches!(f, "daunpenh" | "moolboran" | "limon" | "battambang" | "bokor" | "content" | "dangrek" | "angkor")
+ }
+ 
++/// Korean document fonts by name, English or Korean, and whether they are serif ones.
++fn korean_family(f: &str) -> Option<bool> {
++    const SERIF: &[&str] = &["batang", "gungsuh", "myeongjo", "myungjo", "바탕", "궁서", "명조", "신명"];
++    const SANS: &[&str] = &["malgun", "gulim", "dotum", "nanum", "apple sd gothic", "맑은", "굴림", "돋움", "나눔", "고딕", "윤고딕"];
++    if SERIF.iter().any(|n| f.contains(n)) {
++        return Some(true);
++    }
++    SANS.iter().any(|n| f.contains(n)).then_some(false)
++}
++
+ /// Hebrew document fonts.
+ fn is_hebrew(f: &str) -> bool {
+     const NAMES: &[&str] = &["david", "miriam", "noto sans hebrew", "arial hebrew", "calibri hebrew"];
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 342cafd26..3c581fa77 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -649,7 +649,6 @@ impl WordApp {
+                 "exportPng" => self.export_dialog("png"),
+                 "insertPicture" => self.pick_picture(),
+                 "addFont" => self.pick_font(),
+-                "loadSystemFonts" => self.load_system_fonts(),
+                 "print" => {
+                     self.ui.backstage = true;
+                     self.ui.backstage_page = "print".into();
+diff --git a/crates/ui-egui/src/app/fonts.rs b/crates/ui-egui/src/app/fonts.rs
+index 4359c6d1f..b5cc914c9 100644
+--- a/crates/ui-egui/src/app/fonts.rs
++++ b/crates/ui-egui/src/app/fonts.rs
+@@ -28,6 +28,13 @@ pub(crate) fn ui_fonts_with_optional_faces(lang: Lang, faces: &[EmbeddedFace]) -
+     let codes: Vec<&str> = Lang::all().map(Lang::code).collect();
+     let os_locale = wordcraft_engine::system_locale();
+     let fonts = UiFonts::new(&I18nScripts).craft_faces(&own_inter()).craft_faces(faces).languages(&codes).ui_language(lang.code());
++    // The web build's framework has the interface face alone (`crates/epaint-default-fonts`), so fixed-width text draws
++    // in it too.
++    #[cfg(target_arch = "wasm32")]
++    let fonts = match interface_face() {
++        Some(face) => fonts.app_face("Interface", face, &[craft::ui::fonts::FontRef::monospace()]),
++        None => fonts,
++    };
+     let fonts = match os_locale {
+         Some(locale) => fonts.os_locale(locale),
+         None => fonts,
+@@ -37,10 +44,47 @@ pub(crate) fn ui_fonts_with_optional_faces(lang: Lang, faces: &[EmbeddedFace]) -
+     fonts
+ }
+ 
++/// The page's fonts for the interface ([`set_page_ui_fonts`]).
++#[cfg(target_arch = "wasm32")]
++static PAGE_UI_FONTS: std::sync::OnceLock<Vec<EmbeddedFace>> = std::sync::OnceLock::new();
++
++/// Gives the interface the fonts a hosting page read from the system, as (file, number in the file, bold), for the text
++/// the interface face lacks: Hangul, Hanja, and what else they have. Call it before the first [`ui_fonts`].
++#[cfg(target_arch = "wasm32")]
++pub fn set_page_ui_fonts(fonts: impl IntoIterator<Item = (&'static [u8], u32, bool)>) {
++    let faces = fonts
++        .into_iter()
++        .map(|(bytes, index, bold)| EmbeddedFace {
++            family: "Page UI",
++            style: if bold { "Bold" } else { "Regular" },
++            scripts: &["Kore"],
++            index,
++            bytes,
++            role: None,
++        })
++        .collect();
++    let _ = PAGE_UI_FONTS.set(faces);
++}
++
++/// The framework's own interface face, Inter Regular cut to Latin, Greek and Cyrillic: also the document face of last
++/// resort on the web, which carries no document font.
++#[cfg(target_arch = "wasm32")]
++pub fn interface_face() -> Option<egui::FontData> {
++    craft::ui::fonts::deflated_default_definitions().font_data.get("Inter-Regular").map(|face| (**face).clone())
++}
++
++/// The web build has no Inter of its own beside the framework's: a character that lacks is drawn from the page's
++/// interface fonts, else by the browser (eframe's canvas glyphs).
++#[cfg(target_arch = "wasm32")]
++fn own_inter() -> Vec<EmbeddedFace> {
++    PAGE_UI_FONTS.get().cloned().unwrap_or_default()
++}
++
+ /// WordCraft's own Inter Regular and SemiBold, from the bytes the document fonts embed. The suite's interface face is
+ /// the same Inter release cut to Latin, Greek and Cyrillic; tagged with those scripts, these come right after the
+ /// suite's faces and draw the rest of Inter (○ ✓ ★, the macOS key symbols) in the same design and row height, as the
+ /// interface did before it moved onto the shared font stack (#7101).
++#[cfg(not(target_arch = "wasm32"))]
+ fn own_inter() -> [EmbeddedFace; 2] {
+     wordcraft_fonts::bundled_inter().map(|(style, bytes)| EmbeddedFace {
+         family: "Inter",
+diff --git a/crates/ui-egui/src/dialogs/font.rs b/crates/ui-egui/src/dialogs/font.rs
+index 3692306fb..12a23714a 100644
+--- a/crates/ui-egui/src/dialogs/font.rs
++++ b/crates/ui-egui/src/dialogs/font.rs
+@@ -431,12 +431,10 @@ fn font_row(
+         Text::new(Label::from(family.clone())).show(ui);
+         return;
+     };
+-    let actions = [Label::from(tl!("Add Font…")), Label::from(tl!("Load System Installed Fonts…"))];
++    let actions = [Label::from(tl!("Add Font…"))];
+     let out = font_picker(label, Bind::bound(family), catalog, Bind::bound(settings), &actions, shown_as).show(ui);
+-    match out.action {
+-        Some(0) => asks.push(Asks::Run("font.add".into(), json!({}))),
+-        Some(1) => asks.push(Asks::Run("font.loadSystem".into(), json!({}))),
+-        _ => {}
++    if out.action == Some(0) {
++        asks.push(Asks::Run("font.add".into(), json!({})));
+     }
+ }
+ 
+diff --git a/crates/ui-egui/src/file_dialogs.rs b/crates/ui-egui/src/file_dialogs.rs
+index 53bc11089..acc714949 100644
+--- a/crates/ui-egui/src/file_dialogs.rs
++++ b/crates/ui-egui/src/file_dialogs.rs
+@@ -699,14 +699,6 @@ impl WordApp {
+         let _ = self.ask_file(req, AfterPick::Font);
+     }
+ 
+-    /// Request loading local system installed fonts (web: queryLocalFonts).
+-    pub(crate) fn load_system_fonts(&mut self) {
+-        if let Some(f) = &self.services.load_system_fonts {
+-            f();
+-        } else {
+-            self.status(tl!("All system fonts are already available."));
+-        }
+-    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index 5f2f7b0aa..f1aae61dc 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -305,10 +305,17 @@ pub fn system_lang() -> Lang {
+     if cfg!(test) {
+         return Lang::EN;
+     }
+-    static SYSTEM: OnceLock<Lang> = OnceLock::new();
+     *SYSTEM.get_or_init(detect_system_lang)
+ }
+ 
++static SYSTEM: OnceLock<Lang> = OnceLock::new();
++
++/// The language Automatic means, when what runs the app knows better than the browser: a hosting page whose own
++/// interface is in `tag`. Call it before the first lookup of the system's language.
++pub fn set_system_lang(tag: &str) {
++    let _ = SYSTEM.set(lang_from_tag(tag).unwrap_or(Lang::EN));
++}
++
+ fn detect_system_lang() -> Lang {
+     // An explicit override, then the platform's preferred UI languages (Windows display language,
+     // macOS preferred languages, `LC_ALL`/`LC_MESSAGES`/`LANG` on Unix, the browser on the web).
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 356e712da..fdd588eab 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -116,6 +116,10 @@ mod state;
+ pub(crate) use app::works_without_document;
+ // PLAN: assumed shell-w13 leaves `HostSaveFn` and `Inbox` out of `services` (sh.A14 removes `host_save` and `inbox`).
+ pub use app::fonts::ui_fonts;
++#[cfg(target_arch = "wasm32")]
++pub use app::fonts::{interface_face, set_page_ui_fonts};
++#[cfg(target_arch = "wasm32")]
++pub use widgets::font_box::list_page_fonts;
+ pub use services::Services;
+ pub use state::{AutoSaveBlock, keeps_everything};
+ 
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index ff3090a89..df03a4e76 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -13,8 +13,6 @@ pub struct Services {
+     pub store_font: Option<Box<dyn Fn(&str, &[u8])>>,
+     /// Web: forget a stored font (its stored file name) once the user removes it.
+     pub forget_font: Option<Box<dyn Fn(&str)>>,
+-    /// Web: request browser to query and load local installed fonts (`window.queryLocalFonts()`).
+-    pub load_system_fonts: Option<Box<dyn Fn()>>,
+     /// Desktop: File › Options › General › Make WordCraft the default for Word documents (#295),
+     /// only from that button (never a programmatic command). Windows opens the Settings app's
+     /// Default apps page (apps can't set defaults themselves); Linux and BSD set it with
+diff --git a/crates/ui-egui/src/theme.rs b/crates/ui-egui/src/theme.rs
+index 89e85b062..12741e21a 100644
+--- a/crates/ui-egui/src/theme.rs
++++ b/crates/ui-egui/src/theme.rs
+@@ -43,16 +43,29 @@ impl Appearance {
+     }
+ 
+     /// The runtime's mode choice: `System` stays the OS's answer rather than resolving here, so the
+-    /// native window keeps its own appearance.
++    /// native window keeps its own appearance. A hosting page's own theme stands for the system's.
+     pub fn mode(self) -> ModeChoice {
+         match self {
+             Appearance::Light => ModeChoice::Light,
+             Appearance::Dark => ModeChoice::Dark,
+-            Appearance::System => ModeChoice::System,
++            Appearance::System => match SYSTEM_DARK.get() {
++                Some(true) => ModeChoice::Dark,
++                Some(false) => ModeChoice::Light,
++                None => ModeChoice::System,
++            },
+         }
+     }
+ }
+ 
++static SYSTEM_DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++
++/// What "Use system setting" means inside a hosting page: the page's theme. `None` leaves it to the browser.
++pub fn set_system_dark(dark: Option<bool>) {
++    if let Some(dark) = dark {
++        let _ = SYSTEM_DARK.set(dark);
++    }
++}
++
+ /// An unknown saved value reads as the default rather than discarding the whole `ui.json`.
+ impl From<String> for Appearance {
+     fn from(s: String) -> Self {
+diff --git a/crates/ui-egui/src/widgets/font_box.rs b/crates/ui-egui/src/widgets/font_box.rs
+index 73f92d450..209693ff2 100644
+--- a/crates/ui-egui/src/widgets/font_box.rs
++++ b/crates/ui-egui/src/widgets/font_box.rs
+@@ -39,8 +39,24 @@ impl CatalogRef {
+     }
+ }
+ 
+-/// The action rows after the font families, in the order `FontPickerOutput::action` indexes them:
+-/// Add Font…, and in the browser Load System Installed Fonts….
++/// Lists the page's fonts in the font boxes: their names only, since a page reads a font file when text needs it
++/// ([`wordcraft_fonts::HostFont`]). Call it once, before the first frame.
++#[cfg(target_arch = "wasm32")]
++pub fn list_page_fonts() {
++    use craft::font_manager::Source;
++    use craft::font_manager::craft_font_catalog::Limits;
++    let catalog = Catalog::global();
++    if let Some(names) = wordcraft_fonts::FontDb::global().host_font_names() {
++        let limits = Limits { max_faces_per_file: 20_000, max_added_faces: 20_000, ..Limits::default() };
++        if let Err(e) = catalog.add_bytes(names, Source::System, &limits) {
++            log::warn!("the font boxes can't list the page's fonts: {e}");
++        }
++    }
++    // No thread can scan in the browser, and there is no folder to scan: done at once, so the boxes don't wait for it.
++    let _ = catalog.rescan();
++}
++
++/// The action rows after the font families, in the order `FontPickerOutput::action` indexes them: Add Font….
+ fn actions() -> Arc<Vec<Label>> {
+     static CACHE: OnceLock<Mutex<Option<(&'static str, Arc<Vec<Label>>)>>> = OnceLock::new();
+     let lang = crate::i18n::current().code();
+@@ -51,9 +67,7 @@ fn actions() -> Arc<Vec<Label>> {
+     {
+         return Arc::clone(rows);
+     }
+-    let add = Label::from(tl!("Add Font…").to_string());
+-    let load = cfg!(target_arch = "wasm32").then(|| Label::from(tl!("Load System Installed Fonts…").to_string()));
+-    let rows = Arc::new(std::iter::once(add).chain(load).collect());
++    let rows = Arc::new(vec![Label::from(tl!("Add Font…").to_string())]);
+     *guard = Some((lang, Arc::clone(&rows)));
+     rows
+ }
+@@ -62,8 +76,6 @@ fn actions() -> Arc<Vec<Label>> {
+ fn action_command(index: usize) -> Option<&'static str> {
+     match index {
+         0 => Some("font.add"),
+-        #[cfg(target_arch = "wasm32")]
+-        1 => Some("font.loadSystem"),
+         _ => None,
+     }
+ }
+@@ -86,8 +98,8 @@ pub fn font_picker<'a>(
+     }
+ }
+ 
+-/// The ribbon's and mini toolbar's font box over `family`. Add Font… and Load System Installed
+-/// Fonts… run their commands here; the output carries the pick and its hover preview.
++/// The ribbon's and mini toolbar's font box over `family`. Add Font… runs its command here; the output carries the
++/// pick and its hover preview.
+ pub fn font_box(ui: &mut Ui, app: &mut WordApp, label: impl Into<Label>, family: &mut String) -> FontPickerOutput {
+     let warning = app.font_box_warning(family);
+     let rows = actions();

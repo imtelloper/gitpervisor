@@ -394,6 +394,16 @@ rm -f installers/Gitpervisor_<이전버전>*
 - 되살리지 마라: 0007 이 뺀 OpenEXR · JPEG XL · PRC 3D, 0008 이 뺀 글꼴(JetBrains Mono · Dancing Script), OCR 모델(CC BY-SA).
   `vendor/craft-image-codecs` 는 craft-libs 사본이라 판을 올릴 때 새 rev 에서 다시 만든다(`PROVENANCE.md`).
 
+## 오피스 도구 — 함께 싣는 Sheetvisor · Wordvisor · Deckvisor
+
+- 오픈소스 GridCraft · WordCraft · DeckCraft **웹(WASM) 판의 수정판**이다. 별도 창에서 전용 스킴 `gpvoffice` 로 뜬다(`commands/office_app.rs`).
+  네이티브로 싣지 않는 이유는 설치 파일 크기다 — 숫자와 계약은 `scripts/office-apps/README.md`.
+- 빌드는 `node scripts/office-apps/build.mjs all` → `src-tauri/office-apps/`(gitignore). 없으면 기능 모음의 칸이 숨는다. CI 는 `office-apps` 잡이
+  한 번 만들어 네 OS 에 나눠 준다. 입력을 바꾸면 Figvisor 처럼 **main 을 먼저 밀고** `office-apps.yml` 이 끝난 뒤 태그를 민다.
+- **그 창에 파일 경로 · capability · 다른 앱 커맨드를 주지 마라.** 남이 만든 문서를 해석하는 창이다. 저장할 곳은 Rust 가 창마다 들고 있다.
+- 저장은 문서를 통째로 다시 쓴다 — 도구가 모르는 기능은 사라질 수 있다. `office_app_replace_file` 의 원본 백업(`office-backups`)을 빼지 마라.
+- 글꼴은 싣지 않는다(OS 글꼴을 읽어 넘긴다). 코덱 · 이미지 형식 · 표장 · 크기 상한은 build.mjs 가 검사한다.
+
 ## 문서 위치
 
 | 무엇 | 어디 |
@@ -406,6 +416,7 @@ rm -f installers/Gitpervisor_<이전버전>*
 | 조기경보(health) 설계 | `DOCS/health-watchdog-design.md` |
 | 알려진 증상별 해결 | `DOCS/TROUBLESHOOTING.md` |
 | 기능별 설계 | `DOCS/*-design.md` |
+| 오피스 도구 계약 · 빌드 · 출처 | `scripts/office-apps/README.md` · `<도구>/PROVENANCE.md` |
 | Figvisor 출처 · 패치 · 판 올리기 | `scripts/figvisor-native/PROVENANCE.md` · `LICENSES.md` |
 | Filmvisor 출처 · 패치 · 판 올리기 | `scripts/filmvisor-native/PROVENANCE.md` · `LICENSES.md` |
 | Pdfvisor 출처 · 패치 · 판 올리기 | `scripts/pdfvisor-native/PROVENANCE.md` · `LICENSES.md` |

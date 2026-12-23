@@ -15,7 +15,7 @@ use super::projects::project_path;
 use super::tree::resolve_in_repo;
 use crate::error::{ErrorCode, IpcError};
 use crate::git::runner;
-use crate::i18n::{text_files, text_office};
+use crate::i18n::{text_files, text_office, text_office_app};
 use crate::office::docx::{read_docx, DocxView};
 use crate::office::ooxml_package::OoxmlReadError;
 use crate::office::ooxml_text_edit::{
@@ -28,7 +28,7 @@ use crate::office::xlsx_edit_input::XlsxEditInputError;
 use crate::office::xlsx_write::{apply_xlsx_cell_edits, verify_xlsx_edit_outcome, XlsxCellEdit, XlsxWriteError, XLSX_EDITS_MAX};
 use crate::state::AppState;
 
-const OFFICE_FILE_MAX: u64 = 100 * 1024 * 1024;
+pub(crate) const OFFICE_FILE_MAX: u64 = 100 * 1024 * 1024;
 const PPTX_FILE_MAX: u64 = 500 * 1024 * 1024;
 
 /// 프로젝트 안 문서 파일을 연다 — 레포 밖 · 심볼릭 링크 · `max` 초과는 거절.
@@ -315,6 +315,7 @@ const OFFICE_BACKUP_KEEP: usize = 5;
 
 /// 형식마다 다른 안전장치 재료 — 나머지 순서 · 백업 · 쓰기는 `office_save_at` 한 벌.
 struct OfficeSaveFormat {
+    /// 비어 있으면 부르는 쪽이 이미 검사했다
     extensions: &'static [&'static str],
     extension_rejected: fn(&str) -> String,
     /// 같은 폴더에서 찾을 잠금 파일 이름 후보(대상 파일 이름 → 후보들)
@@ -361,7 +362,20 @@ const PPTX_SAVE_FORMAT: OfficeSaveFormat = OfficeSaveFormat {
     locked: |p| text_office::pptx_save_powerpoint_lock(p),
 };
 
-fn office_backup_dir(app: &AppHandle) -> Result<PathBuf, IpcError> {
+/// 오피스 도구 창(office_app.rs)이 다시 쓴 문서 — 형식 검사는 그쪽이 한다. 잠금 파일은 세 형식의 규칙을 다 본다.
+const OFFICE_APP_SAVE_FORMAT: OfficeSaveFormat = OfficeSaveFormat {
+    extensions: &[],
+    extension_rejected: |p| text_office_app::office_app_extension_rejected(p),
+    lock_names: word_lock_names,
+    locked: |p| text_office_app::office_app_locked(p),
+};
+
+/// 오피스 도구 창이 만든 문서 전체로 `target` 을 바꿔 끼운다 — 셀 · 문단 저장과 같은 안전장치. 새 stamp 를 돌려준다.
+pub(crate) fn office_app_replace_file(target: &Path, backup_dir: &Path, expected_stamp: &str, bytes: Vec<u8>) -> Result<String, IpcError> {
+    office_save_at(target, backup_dir, expected_stamp, &OFFICE_APP_SAVE_FORMAT, |_| Ok(bytes)).map(|saved| saved.stamp)
+}
+
+pub(crate) fn office_backup_dir(app: &AppHandle) -> Result<PathBuf, IpcError> {
     Ok(app
         .path()
         .app_local_data_dir()
@@ -417,7 +431,7 @@ fn office_save_at(
     let shown = target.display().to_string();
     // 1. 경로 가드(프로젝트 밖은 커맨드의 resolve_in_repo 가 막았다)
     let ext = target.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-    if !ext.as_deref().is_some_and(|e| format.extensions.contains(&e)) {
+    if !format.extensions.is_empty() && !ext.as_deref().is_some_and(|e| format.extensions.contains(&e)) {
         return Err(IpcError::new(ErrorCode::Io, (format.extension_rejected)(&shown)));
     }
     let meta = fs::symlink_metadata(target).map_err(|_| IpcError::new(ErrorCode::NotFound, text_files::file_not_found()))?;

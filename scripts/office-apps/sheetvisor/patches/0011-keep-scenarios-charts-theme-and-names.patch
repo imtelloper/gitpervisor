@@ -1,0 +1,819 @@
+More of an .xlsx file survives a save.
+
+- What-If scenarios (following inserted and deleted rows and columns), and the Excel 2010 settings of data bars.
+- PivotCharts and the Excel 2016 chart types keep their original part, as the other charts already do.
+- The theme part, whose fills, lines and effects shapes refer to, while the theme is unchanged.
+- The creation date and last author, and a modification date; built-in cell styles by `builtinId` instead of a second `Normal` next to a
+  Korean `표준`.
+
+Slicers are still dropped: their caches number the items of a pivot cache that is written anew.
+
+---
+diff --git a/crates/engine/src/cmd/sheet.rs b/crates/engine/src/cmd/sheet.rs
+index c2d2ef7619e2b9fe95315ba97a87c18ea36dea32..ec81738e90c619085a216e901fd29b4f65291815 100644
+--- a/crates/engine/src/cmd/sheet.rs
++++ b/crates/engine/src/cmd/sheet.rs
+@@ -195,6 +195,7 @@ fn shift_sheet_features(sh: &mut Sheet, axis: Axis, at: u32, count: u32, insert:
+         std::mem::take(&mut sh.cell_pictures).into_iter().filter_map(|(c, v)| map_cell(c).filter(CellRef::is_valid).map(|c| (c, v))).collect();
+     sh.comments = std::mem::take(&mut sh.comments).into_iter().filter_map(|(c, v)| map_cell(c).map(|c| (c, v))).collect();
+     sh.hyperlinks = std::mem::take(&mut sh.hyperlinks).into_iter().filter_map(|(c, v)| map_cell(c).map(|c| (c, v))).collect();
++    sh.scenarios = sh.scenarios.take().and_then(|xml| gridcraft_xlsx::move_scenarios(&xml, map_cell));
+     // Floating objects follow their anchor lines per their [`AnchorMode`]. New anchors are
+     // computed against the post-shift grid first (the re-fit needs its sizes), then written back
+     // in the same `object_anchors` order the corners were snapshotted in.
+diff --git a/crates/engine/src/io.rs b/crates/engine/src/io.rs
+index 8bf66586843c99784e511392c50179859edb9f28..a9be7563d1dda8f21af58eb38d01830427d59bee 100644
+--- a/crates/engine/src/io.rs
++++ b/crates/engine/src/io.rs
+@@ -14,6 +14,12 @@ mod sylk;
+ pub const XLSX_FUNCTIONS: gridcraft_xlsx::FunctionInfo = gridcraft_xlsx::FunctionInfo {
+     is_builtin: |name| gridcraft_functions::lookup(name).is_some(),
+     is_scalar_arg: |name, i| gridcraft_functions::lookup(name).is_none_or(|s| s.is_scalar_arg(i)),
++    now_utc: || {
++        let now = gridcraft_core::date::unix_now_ms().map(gridcraft_core::date::serial_from_unix_ms);
++        now.and_then(|n| gridcraft_core::date::datetime_from_serial(Default::default(), n))
++            .map(|d| format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", d.year, d.month, d.day, d.hour, d.minute, d.second))
++            .unwrap_or_default()
++    },
+ };
+ 
+ /// File formats GridCraft reads or writes.
+diff --git a/crates/model/src/preserved.rs b/crates/model/src/preserved.rs
+index 369ad5e535320a48ca3315b4d3786a671064e2a0..8cb9a89d2e95b2e48c78ff4ddbf85266cbc0cdd6 100644
+--- a/crates/model/src/preserved.rs
++++ b/crates/model/src/preserved.rs
+@@ -83,6 +83,8 @@ pub struct PreservedChart {
+     pub part: String,
+     /// The chart part and every part its relationships reach (style, colours, user shapes…).
+     pub parts: Vec<PreservedPart>,
++    /// The hidden workbook names (`_xlchart.v1.0`) its data goes by, with what they refer to.
++    pub names: Vec<(String, String)>,
+ }
+ 
+ /// What the reader made of a drawing object, to tell later whether it changed.
+diff --git a/crates/model/src/sheet.rs b/crates/model/src/sheet.rs
+index 30327606d8f485b7d9f87d9a152fd6f5d2268143..6dba84fc94fb04a7a483d81a39694760fa8ee139 100644
+--- a/crates/model/src/sheet.rs
++++ b/crates/model/src/sheet.rs
+@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
+ 
+ use crate::cell::{Cell, CellPicture};
+ use crate::features::{
+-    Anchor, AutoFilter, Chart, Comment, CondFormat, FormControl, Hyperlink, Image, LineInfo, ObjKind, ObjRef, PivotTable, PrintSettings, Shape,
++    Anchor, AutoFilter, CfRule, Chart, Comment, CondFormat, FormControl, Hyperlink, Image, LineInfo, ObjKind, ObjRef, PivotTable, PrintSettings, Shape,
+     ShapeKind, SheetProtection, Slicer, Sparkline, Table, Validation,
+ };
+ use crate::preserved::ReadAs;
+@@ -170,6 +170,13 @@ pub struct Sheet {
+     /// tables). Goes away with the sheet; not in JSON.
+     #[serde(skip)]
+     pub preserved: Option<Arc<crate::preserved::Preserved>>,
++    /// The Excel 2010 form (`<x14:dataBar>`: negative colour, axis, border, lengths) of the data bars of an .xlsx file, by
++    /// the rule read with it: written again for a rule that is still the same.
++    #[serde(skip)]
++    pub data_bars: Vec<(CfRule, Arc<str>)>,
++    /// What-If scenarios of an .xlsx file: the `<scenarios>` element, kept for saving.
++    #[serde(skip)]
++    pub scenarios: Option<Arc<str>>,
+     /// The CSV or text file the sheet was read from, when it is saved back in place.
+     #[serde(skip)]
+     pub text_source: Option<Arc<crate::TextSource>>,
+@@ -236,6 +243,8 @@ impl Sheet {
+             view_top_left: CellRef::default(),
+             view: SheetViewMode::Normal,
+             preserved: None,
++            data_bars: vec![],
++            scenarios: None,
+             text_source: None,
+         }
+     }
+diff --git a/crates/model/src/workbook.rs b/crates/model/src/workbook.rs
+index 3bf3a3360150bbec13c22f0cb9697ec87d3a6c6a..765c7a7841a3ced5665030f0858968f1bfe488b3 100644
+--- a/crates/model/src/workbook.rs
++++ b/crates/model/src/workbook.rs
+@@ -202,6 +202,11 @@ pub struct DocProps {
+     pub company: String,
+     pub keywords: String,
+     pub description: String,
++    /// When the file was first saved (`2026-01-02T03:04:05Z`), and who saved it last.
++    #[serde(default, skip_serializing_if = "String::is_empty")]
++    pub created: String,
++    #[serde(default, skip_serializing_if = "String::is_empty")]
++    pub last_modified_by: String,
+ }
+ 
+ /// One phonetic (furigana) run of a string item (`<rPh>`): the reading `text` and the range of the
+@@ -308,6 +313,10 @@ pub struct Workbook {
+     /// Gradient fills of an .xlsx file, by [`crate::Fill::gradient`]: the `<gradientFill>` elements.
+     #[serde(skip)]
+     pub gradients: Arc<std::collections::BTreeMap<u64, String>>,
++    /// The file's theme part, which holds more than [`Theme`] does (the fills, lines and effects shapes refer to), with the
++    /// theme read from it: written again while that is still the workbook's theme.
++    #[serde(skip)]
++    pub theme_part: Option<Arc<(Theme, Vec<u8>)>>,
+     /// Set when the file it was read from holds more than the workbook does, so saving must not replace that file.
+     #[serde(skip)]
+     pub keep_file: Option<crate::KeepFile>,
+@@ -648,6 +657,7 @@ impl Workbook {
+             csv_delimiter: None,
+             rich_texts: Default::default(),
+             gradients: Default::default(),
++            theme_part: None,
+             keep_file: None,
+             macros: crate::macros::Macros::default(),
+             macros_read: vec![],
+diff --git a/crates/xlsx/src/drawing.rs b/crates/xlsx/src/drawing.rs
+index 54906bd06055011746886e32240a719884352a66..f48e38b9995dcaff5340a0263afebef57ae15810 100644
+--- a/crates/xlsx/src/drawing.rs
++++ b/crates/xlsx/src/drawing.rs
+@@ -257,9 +257,7 @@ fn read_objects(cx: &mut Ctx<'_>, part: &str, n: usize, anchors: &[CraftAnchor],
+                                     if !caches.is_empty() {
+                                         cx.pivot_charts.push((ch.id, caches));
+                                     }
+-                                    if !chartex {
+-                                        cx.chart_parts.push((ch.id, target.clone()));
+-                                    }
++                                    cx.chart_parts.push((ch.id, target.clone()));
+                                     sheet.charts.push(ch);
+                                 }
+                                 None => cx.warn(format!("chart {target} has no supported plot and was skipped")),
+diff --git a/crates/xlsx/src/lib.rs b/crates/xlsx/src/lib.rs
+index 5b6798cb714d86d1b97ce5fd883663f25e53c069..1b6220768cff9a6cfff8c7d926286bf8ce8a48dd 100644
+--- a/crates/xlsx/src/lib.rs
++++ b/crates/xlsx/src/lib.rs
+@@ -51,6 +51,7 @@ use gridcraft_model::Workbook;
+ 
+ pub use crypto::{DecryptError, check_encryption, decrypt};
+ pub use csv_in_place::write_csv_in_place;
++pub use sheet_write::move_scenarios;
+ pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, write_csv, write_csv_limited, write_tsv};
+ pub use ods::read_ods;
+ pub use package::MAX_PART;
+@@ -100,13 +101,15 @@ pub struct FunctionInfo {
+     /// Whether parameter `i` of the built-in function `name` takes a single value, as opposed to
+     /// a reference or array taken as a whole.
+     pub is_scalar_arg: fn(&str, usize) -> bool,
++    /// The time a file is saved at (`2026-01-02T03:04:05Z`), empty when it is not to say.
++    pub now_utc: fn() -> String,
+ }
+ 
+ impl Default for FunctionInfo {
+     /// Without the function library: every name counts as built in, and this crate's table of
+     /// reference- and array-taking parameters alone decides parameter types.
+     fn default() -> Self {
+-        FunctionInfo { is_builtin: |_| true, is_scalar_arg: |_, _| true }
++        FunctionInfo { is_builtin: |_| true, is_scalar_arg: |_, _| true, now_utc: String::new }
+     }
+ }
+ 
+diff --git a/crates/xlsx/src/passthrough.rs b/crates/xlsx/src/passthrough.rs
+index 879cc24b3b574adccf76eb3a5606598ffee91685..74f4641bfd554fa6fd7205a0685ffe73360e859f 100644
+--- a/crates/xlsx/src/passthrough.rs
++++ b/crates/xlsx/src/passthrough.rs
+@@ -179,7 +179,7 @@ const CHART_SHEET_GRAPH: &[&str] = &["chartsheet", "drawing", "chart", "chartex"
+ 
+ /// Relationship kinds an embedded chart part reaches that are otherwise rewritten: its style,
+ /// colour and user-shape parts are kept with it. A drawing or worksheet is never reached.
+-const CHART_GRAPH: &[&str] = &["chart", "chartstyle", "chartcolorstyle", "chartusershapes"];
++const CHART_GRAPH: &[&str] = &["chart", "chartex", "chartstyle", "chartcolorstyle", "chartusershapes"];
+ 
+ /// Relationship kinds a kept drawing object reaches that are otherwise rewritten: a chart in a group is kept whole.
+ const OBJECT_GRAPH: &[&str] = &["chart", "chartex", "chartstyle", "chartcolorstyle", "chartusershapes"];
+diff --git a/crates/xlsx/src/passthrough/read.rs b/crates/xlsx/src/passthrough/read.rs
+index 517ed10c3b90888071510bde59d4361102b7a805..8c08eae550b96fa24bbe881d91006afd1b812748 100644
+--- a/crates/xlsx/src/passthrough/read.rs
++++ b/crates/xlsx/src/passthrough/read.rs
+@@ -315,7 +315,7 @@ impl KeptReader {
+             let Some(ch) = sheet.charts.iter().find(|c| c.id == id) else { continue };
+             let root = PreservedRel { id: String::new(), rel_type: format!("{NS_REL}/chart"), target: part.clone(), external: false };
+             if let Ok(parts) = self.closure(cx, &root, &HashSet::new(), CHART_GRAPH) {
+-                kept.push(PreservedChart { id, chart: unplaced(ch), part, parts });
++                kept.push(PreservedChart { id, chart: unplaced(ch), part, parts, names: vec![] });
+             }
+         }
+         if !kept.is_empty() {
+@@ -325,6 +325,23 @@ impl KeptReader {
+         }
+     }
+ 
++    /// Charts whose data came in after they were read (a PivotChart plots its cache, a histogram or waterfall goes by hidden
++    /// names) are compared with what they are now.
++    pub fn charts_are_complete(wb: &mut Workbook, chart_names: &[(String, String)]) {
++        for sheet in &mut wb.sheets {
++            let sheet = Arc::make_mut(sheet);
++            let Some(p) = sheet.preserved.as_mut().filter(|p| !p.charts.is_empty()) else { continue };
++            for k in &mut Arc::make_mut(p).charts {
++                if let Some(ch) = sheet.charts.iter().find(|c| c.id == k.id) {
++                    k.chart = unplaced(ch);
++                }
++                let data = k.parts.iter().find(|q| normalize(&q.name) == normalize(&k.part)).map(|q| &q.data);
++                let text = data.map(|d| String::from_utf8_lossy(d).to_ascii_lowercase()).unwrap_or_default();
++                k.names = chart_names.iter().filter(|(n, _)| text.contains(&format!(">{n}<"))).cloned().collect();
++            }
++        }
++    }
++
+     /// Keeps the drawing objects `read_drawing` found on `sheet` (`Ctx::drawing`) with the parts behind them, and says which
+     /// ones the sheet doesn't show.
+     pub fn objects(&mut self, cx: &mut Ctx<'_>, sheet: &mut Sheet) {
+diff --git a/crates/xlsx/src/passthrough/write.rs b/crates/xlsx/src/passthrough/write.rs
+index a790a91dd9072ec1cba23241e9e1ba8b5493cd88..4b1c7c5588e41d68a3efee8e5f2edc74803f8cb3 100644
+--- a/crates/xlsx/src/passthrough/write.rs
++++ b/crates/xlsx/src/passthrough/write.rs
+@@ -418,7 +418,11 @@ pub fn kept_chart<'a>(wb: &Workbook, sheet: &'a Sheet, ch: &Chart) -> Option<&'a
+     if unplaced(ch) != k.chart || !k.parts.iter().any(|q| normalize(&q.name) == normalize(&k.part)) {
+         return None;
+     }
+-    let names: Vec<Vec<String>> = k.parts.iter().map(plotted_sheets).collect::<Option<_>>()?;
++    if k.names.iter().any(|(n, _)| !n.starts_with(crate::chartex::NAME_PREFIX)) {
++        return None;
++    }
++    let mut names: Vec<Vec<String>> = k.parts.iter().map(plotted_sheets).collect::<Option<_>>()?;
++    names.extend(k.names.iter().map(|(_, f)| sheet_names_in(f)));
+     names.iter().flatten().all(|n| wb.sheets.iter().any(|w| same_sheet(&w.name, n))).then_some(k)
+ }
+ 
+@@ -426,8 +430,47 @@ pub fn kept_chart<'a>(wb: &Workbook, sheet: &'a Sheet, ch: &Chart) -> Option<&'a
+ /// gives that chart), the parts behind it under fresh names. Returns the id of the drawing's new
+ /// relationship to it.
+ pub fn write_kept_chart(k: &PreservedChart, name: &str, drawing_rels: &mut Rels, out: &mut Out) -> String {
+-    write_parts_named(out, &k.parts, NameMap::from([(normalize(&k.part), name.to_string())]));
+-    drawing_rels.add("chart", &format!("/{name}"))
++    let is_chart = |q: &&mut PreservedPart| normalize(&q.name) == normalize(&k.part);
++    let mut parts = Cow::Borrowed(&k.parts);
++    // A PivotChart names the workbook file its PivotTable is in.
++    let pivot_source = k.parts.iter().find(|q| normalize(&q.name) == normalize(&k.part)).and_then(|q| pivot_book(&q.data));
++    if (!k.names.is_empty() || pivot_source.is_some())
++        && let Some(q) = parts.to_mut().iter_mut().find(is_chart)
++    {
++        let mut xml = String::from_utf8_lossy(&q.data).into_owned();
++        if let Some(at) = pivot_source.filter(|_| !out.book_name.is_empty()) {
++            xml.replace_range(at, &crate::xml::esc(&out.book_name));
++        }
++        // The names are the workbook's: this chart's go after those of the charts before it.
++        let first = out.chart_names.len();
++        out.chart_names.extend(k.names.iter().map(|(_, formula)| formula.clone()));
++        let prefix = crate::chartex::NAME_PREFIX;
++        let mut pieces = xml.split(prefix);
++        let mut renamed = pieces.next().unwrap_or_default().to_string();
++        for piece in pieces {
++            let after = piece.trim_start_matches(|c: char| c.is_ascii_digit());
++            let number = piece.strip_suffix(after).unwrap_or_default();
++            let known = k.names.iter().position(|(old, _)| old.strip_prefix(prefix) == Some(number));
++            let new = known.filter(|_| renamed.ends_with('>') && after.starts_with('<')).map(|i| (first + i).to_string());
++            renamed.push_str(prefix);
++            renamed.push_str(new.as_deref().unwrap_or(number));
++            renamed.push_str(after);
++        }
++        xml = renamed;
++        q.data = Arc::from(xml.into_bytes());
++    }
++    write_parts_named(out, &parts, NameMap::from([(normalize(&k.part), name.to_string())]));
++    let chartex = parts.iter().any(|q| normalize(&q.name) == normalize(&k.part) && q.content_type == crate::chartex::CT_CHARTEX);
++    if chartex { drawing_rels.add_uri(crate::chartex::REL_CHARTEX, &format!("/{name}")) } else { drawing_rels.add("chart", &format!("/{name}")) }
++}
++
++/// Where a chart part says the file name of its PivotTable's workbook: `<c:pivotSource><c:name>[Book.xlsx]Sheet!Name`.
++fn pivot_book(chart: &[u8]) -> Option<std::ops::Range<usize>> {
++    let text = std::str::from_utf8(chart).ok()?;
++    let source = text.find("pivotSource>")?;
++    let start = source + text.get(source..)?.find('[')? + 1;
++    let end = start + text.get(start..)?.find(']')?;
++    (end - start < 300 && end < source + text.get(source..)?.find("</")?).then_some(start..end)
+ }
+ 
+ /// Writes the relationships (by `ids`) that the kept objects of a drawing use, under their own ids, and the parts behind
+diff --git a/crates/xlsx/src/read.rs b/crates/xlsx/src/read.rs
+index c66aec45a7e3c2c7ebb80aef88c2479a6d724ed0..80d7ab485425bac313c17c54803b6666f26efa92 100644
+--- a/crates/xlsx/src/read.rs
++++ b/crates/xlsx/src/read.rs
+@@ -230,6 +230,11 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
+         && let Some(x) = cx.optional_xml(&r.target)?
+     {
+         wb.theme = crate::theme::read_theme(&x);
++        // (A theme with pictures has parts of its own; a Strict one names things differently.)
++        let plain = cx.pkg.rels(&r.target).is_ok_and(|rels| rels.is_empty());
++        if let Some(part) = cx.pkg.read(&r.target)?.filter(|part| plain && !part.windows(13).any(|w| w == b"purl.oclc.org")) {
++            wb.theme_part = Some(Arc::new((wb.theme.clone(), part)));
++        }
+     }
+     // Cell checkboxes live in the feature property bags, which styles refer to.
+     let mut checkboxes = Vec::new();
+@@ -546,6 +551,8 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
+         }
+     }
+ 
++    crate::passthrough::KeptReader::charts_are_complete(&mut wb, &chart_names);
++
+     // Document properties.
+     if let Some(r) = find_rel(&root_rels, "core-properties").cloned()
+         && let Ok(Some(x)) = cx.pkg.read_xml(&r.target)
+@@ -556,6 +563,8 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
+         wb.props.author = get("creator");
+         wb.props.keywords = get("keywords");
+         wb.props.description = get("description");
++        wb.props.created = get("created").trim().to_string();
++        wb.props.last_modified_by = get("lastModifiedBy");
+     }
+     if let Some(r) = find_rel(&root_rels, "extended-properties").cloned()
+         && let Ok(Some(x)) = cx.pkg.read_xml(&r.target)
+diff --git a/crates/xlsx/src/sheet_read.rs b/crates/xlsx/src/sheet_read.rs
+index 2490086d230040dfb2c576cd6fd418f68a6202a8..5cc3f8fed59e570d8dfc8ec647e2da6441289158 100644
+--- a/crates/xlsx/src/sheet_read.rs
++++ b/crates/xlsx/src/sheet_read.rs
+@@ -363,6 +363,7 @@ fn apply_craft_sheet_part(
+             }
+             "protectedRanges" => read_protected_ranges(&from_craft_el(child), sheet),
+             "autoFilter" => sheet.autofilter = read_autofilter(cx, &from_craft_el(child)),
++            "scenarios" => sheet.scenarios = Some(crate::xml::el_xml(&from_craft_el(child)).into()),
+             "extLst" => read_ext(cx, &from_craft_el(child), sheet, &mut cf_kept_cells),
+             _ => {}
+         }
+diff --git a/crates/xlsx/src/sheet_read/rules.rs b/crates/xlsx/src/sheet_read/rules.rs
+index b985953c9cecff4f7870d45c199991fd0b36b242..4497a7d70e265078317256d349599ce0dd15dd1a 100644
+--- a/crates/xlsx/src/sheet_read/rules.rs
++++ b/crates/xlsx/src/sheet_read/rules.rs
+@@ -150,6 +150,17 @@ fn cf_rule(cx: &Ctx<'_>, r: &El, ty: &str, formulas: Vec<String>, style: Box<Sty
+     })
+ }
+ 
++/// An x14 element read with local names, as XML with the prefixes the writer declares.
++fn x14_xml(e: &El) -> String {
++    let mut e = e.clone();
++    fn add_prefix(e: &mut El) {
++        e.name = format!("{}:{}", if e.name == "f" { "xm" } else { "x14" }, e.name);
++        e.children.iter_mut().for_each(add_prefix);
++    }
++    add_prefix(&mut e);
++    crate::xml::el_xml(&e)
++}
++
+ /// `x14:conditionalFormattings` (MS-XLSX 2.4.6): rules kept out of the main section, such as
+ /// those whose formulas refer to other sheets in the one LibreOffice-saved file seen. They carry
+ /// `xm:f` formulas, an inline `x14:dxf` and priorities shared with the main-section rules.
+@@ -166,18 +177,20 @@ pub(super) fn read_x14_cf(cx: &mut Ctx<'_>, e: &El, sheet: &mut Sheet, kept_cell
+             let ty = r.attr("type").unwrap_or("");
+             let linked = r.attr("id").and_then(|id| cx.cf_ext_ids.iter().find(|(i, _)| i == id.trim())).map(|(_, n)| *n);
+             if let Some(n) = linked {
+-                match (sheet.cond_formats.get_mut(n), r.child("dataBar")) {
+-                    (Some(CondFormat { rule: CfRule::DataBar { gradient, .. }, .. }), Some(db)) => {
+-                        *gradient = db.flag("gradient", true);
+-                        // Only the fill style is modelled, with negatives in the bar's colour and no axis;
+-                        // borders, lengths, other axis positions or negative colours are lost.
++                match (sheet.cond_formats.get_mut(n).map(|c| &mut c.rule), r.child("dataBar")) {
++                    (Some(rule @ CfRule::DataBar { .. }), Some(db)) => {
++                        if let CfRule::DataBar { gradient, .. } = rule {
++                            *gradient = db.flag("gradient", true);
++                        }
++                        // Only the fill style is modelled, with negatives in the bar's colour and no axis; borders,
++                        // lengths, other axis positions and negative colours are kept for saving.
+                         let modelled = |k: &str, v: &str| {
+                             k == "gradient"
+                                 || (k == "axisPosition" && v == "none")
+                                 || (k == "negativeBarColorSameAsPositive" && matches!(v, "1" | "true"))
+                         };
+                         if db.attrs.iter().any(|(k, v)| !modelled(k, v)) || db.children.iter().any(|k| k.name != "cfvo") {
+-                            cx.warn(format!("Excel 2010 conditional format extension \"{ty}\" was partly skipped (only its solid fill is kept)"));
++                            sheet.data_bars.push((rule.clone(), x14_xml(db).into()));
+                         }
+                     }
+                     _ => cx.warn(format!("Excel 2010 conditional format extension \"{ty}\" was skipped")),
+diff --git a/crates/xlsx/src/sheet_write.rs b/crates/xlsx/src/sheet_write.rs
+index 7bbab65d488477a813dff6e940152d11a9a2a10e..586b237a29b4397ec3d3c240cd81afa1defe78b9 100644
+--- a/crates/xlsx/src/sheet_write.rs
++++ b/crates/xlsx/src/sheet_write.rs
+@@ -2,6 +2,7 @@
+ 
+ use std::collections::{BTreeMap, BTreeSet, HashSet};
+ use std::fmt::Write as _;
++use std::sync::Arc;
+ 
+ use craft_xlsx::{
+     Break as CraftBreak, Cell as CraftCell, CellError as CraftCellError, CellFormula as CraftFormula, CellRef as CraftCellRef,
+@@ -342,6 +343,29 @@ struct CellWriteInput<'a> {
+     rich: Option<Vec<RichRun>>,
+ }
+ 
++/// Kept What-If scenarios ([`Sheet::scenarios`]) after cells moved: `map` tells where a cell is now, `None` when it was
++/// deleted. A scenario left without cells goes, and `None` when none is left.
++pub fn move_scenarios(xml: &str, map: impl Fn(CellRef) -> Option<CellRef>) -> Option<Arc<str>> {
++    let mut e = crate::xml::parse(xml.as_bytes()).ok()?;
++    let moved = |at: &str| CellRef::parse(&at.replace('$', "")).and_then(&map).map(|c| c.a1());
++    for scenario in &mut e.children {
++        scenario.children.retain_mut(|input| match input.attrs.iter_mut().find(|(name, _)| name == "r") {
++            Some((_, at)) => moved(at).map(|to| *at = to).is_some(),
++            None => true,
++        });
++        let count = scenario.children.len().to_string();
++        scenario.attrs.iter_mut().filter(|(name, _)| name == "count").for_each(|(_, n)| n.clone_from(&count));
++    }
++    e.children.retain(|scenario| !scenario.children.is_empty());
++    // The result cells: a range that lost an end is left out.
++    let range = |r: &str| r.split(':').map(moved).collect::<Option<Vec<_>>>().map(|ends| ends.join(":"));
++    for (_, cells) in e.attrs.iter_mut().filter(|(name, _)| name == "sqref") {
++        *cells = cells.split(' ').filter_map(range).collect::<Vec<_>>().join(" ");
++    }
++    e.attrs.retain(|(name, value)| name != "sqref" || !value.is_empty());
++    (!e.children.is_empty()).then(|| crate::xml::el_xml(&e).into())
++}
++
+ /// The formatting inside the text of a cell that still holds the string it came from the file with
+ /// ([`gridcraft_model::RichTexts`]).
+ fn rich_runs_of(wb: &Workbook, cell: &Cell) -> Option<Vec<RichRun>> {
+@@ -467,7 +491,10 @@ fn write_sheet_drawing_rel(wb: &Workbook, si: usize, sheet: &Sheet, rels: &mut R
+     }
+     for ch in &sheet.charts {
+         out.charts += 1;
+-        let rid = if crate::chartex::is_chartex(ch.kind) {
++        let rid = if crate::chartex::is_chartex(ch.kind) && let Some(k) = crate::passthrough::kept_chart(wb, sheet, ch) {
++            let name = format!("xl/charts/chartEx{}.xml", out.charts);
++            crate::passthrough::write_kept_chart(k, &name, &mut drels, out)
++        } else if crate::chartex::is_chartex(ch.kind) {
+             let n = out.charts;
+             let xml = crate::chartex::write_chartex(wb, si, ch, &mut out.chart_names);
+             out.part(&format!("xl/charts/chartEx{n}.xml"), Some(crate::chartex::CT_CHARTEX), xml.into_bytes());
+@@ -607,6 +634,7 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
+         frag.push_str("/>");
+     }
+     frag.push_str(&protected_ranges_xml(sheet));
++    frag.push_str(sheet.scenarios.as_deref().unwrap_or_default());
+     if let Some(af) = &sheet.autofilter
+         && !sheet.tables.iter().any(|t| t.range.intersects(&af.range))
+     {
+@@ -627,15 +655,16 @@ fn build_sheet_rules(sheet: &Sheet, features: &mut CraftFeatures, rels: &mut Rel
+             continue;
+         }
+         let priority = prio.get(i).copied().unwrap_or(1);
++        let kept_bar = sheet.data_bars.iter().find(|(rule, _)| *rule == cf.rule).map(|(_, xml)| &**xml);
+         let x14 = match x14_cf_rule_xml(cf, &sheet.name, priority, out) {
+             Some(rule) => Some(rule),
+             None => {
+                 let xml =
+-                    format!("<conditionalFormatting sqref=\"{}\">{}</conditionalFormatting>", sqref(&cf.ranges), cf_rule_xml(cf, priority, out));
++                    format!("<conditionalFormatting sqref=\"{}\">{}</conditionalFormatting>", sqref(&cf.ranges), cf_rule_xml(cf, priority, kept_bar, out));
+                 if let Some(el) = parse_craft_fragment(&xml) {
+                     features.conditional_formats.push(CraftCf::read(&el));
+                 }
+-                solid_bar_x14(cf, priority)
++                solid_bar_x14(cf, priority, kept_bar)
+             }
+         };
+         if let Some(rule) = x14 {
+@@ -853,7 +882,7 @@ fn build_craft_cell(input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_model::Sty
+         Value::Number(n) => CraftValue::Number(*n),
+         Value::Text(t) if extra.is_some() => CraftValue::Text(t.as_ref().into()),
+         Value::Text(t) => CraftValue::Shared(match rich {
+-            Some(runs) => out.sst.index_rich(runs),
++            Some(runs) => out.sst.index_rich(t, runs),
+             None => out.sst.index(t),
+         }),
+         Value::Bool(b) => CraftValue::Bool(*b),
+diff --git a/crates/xlsx/src/sheet_write/rules.rs b/crates/xlsx/src/sheet_write/rules.rs
+index 5710f717d8c9c81f465ac8f37135eb1f455c3f24..a3cce6059b888fe95849442d532d30a903fc38f6 100644
+--- a/crates/xlsx/src/sheet_write/rules.rs
++++ b/crates/xlsx/src/sheet_write/rules.rs
+@@ -54,7 +54,7 @@ pub(super) fn x14_cfvo(v: &CfValueKind) -> String {
+ 
+ /// One `cfRule` element. The formulas generated for text, blank, error and date rules refer to the
+ /// top-left cell of all the rule's areas, the cell Excel reads relative references from.
+-pub(super) fn cf_rule_xml(cf: &CondFormat, priority: u32, out: &mut Out) -> String {
++pub(super) fn cf_rule_xml(cf: &CondFormat, priority: u32, kept_bar: Option<&str>, out: &mut Out) -> String {
+     let tl = RangeRef::top_left(&cf.ranges).map(|c| c.a1()).unwrap_or_else(|| "A1".into());
+     let stop = if cf.stop_if_true { " stopIfTrue=\"1\"" } else { "" };
+     let mut dxf = |st: &Style| dxf_id(&mut out.dxfs, st);
+@@ -155,7 +155,7 @@ pub(super) fn cf_rule_xml(cf: &CondFormat, priority: u32, out: &mut Out) -> Stri
+             cfvo_xml(min),
+             cfvo_xml(max),
+             if *color == Color::Auto { "rgb=\"FF638EC6\"".to_string() } else { color_attrs(color) },
+-            if *gradient { String::new() } else { solid_bar_ext(priority) }
++            if *gradient && kept_bar.is_none() { String::new() } else { solid_bar_ext(priority) }
+         ),
+         CfRule::IconSet { set, thresholds, reverse, show_value } => {
+             let mut b = format!("<iconSet iconSet=\"{}\"", esc_attr(set));
+@@ -186,7 +186,10 @@ pub(super) fn cf_rule_xml(cf: &CondFormat, priority: u32, out: &mut Out) -> Stri
+ /// The x14 rule a solid data bar's `cfRule` links to (it holds the fill); `None` for other rules.
+ /// GridCraft draws negative values in the bar's colour from the low end, with no axis; the x14
+ /// defaults are an automatic axis and a separate negative colour, so both are written out.
+-pub(super) fn solid_bar_x14(cf: &CondFormat, priority: u32) -> Option<String> {
++pub(super) fn solid_bar_x14(cf: &CondFormat, priority: u32, kept_bar: Option<&str>) -> Option<String> {
++    if let Some(kept) = kept_bar {
++        return Some(format!("<x14:cfRule type=\"dataBar\" id=\"{}\">{kept}</x14:cfRule>", solid_bar_id(priority)));
++    }
+     let CfRule::DataBar { min, max, gradient: false, .. } = &cf.rule else { return None };
+     let (id, lo, hi) = (solid_bar_id(priority), x14_cfvo(min), x14_cfvo(max));
+     Some(format!(
+diff --git a/crates/xlsx/src/styles.rs b/crates/xlsx/src/styles.rs
+index 373161600864427460b0b7bb91286eb40e3a64ad..a52e11d3e8a1fa01761a7452aaf28f5196b275e1 100644
+--- a/crates/xlsx/src/styles.rs
++++ b/crates/xlsx/src/styles.rs
+@@ -10,7 +10,7 @@ use gridcraft_model::{
+     Workbook,
+ };
+ 
+-use crate::tables::{INDEXED, builtin_format, builtin_id};
++use crate::tables::{INDEXED, builtin_format, builtin_id, builtin_style_id, builtin_style_name};
+ use crate::xml::{El, esc_attr, num};
+ 
+ // ---------------------------------------------------------------- reading
+@@ -414,9 +414,11 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str) -> StylesIn
+     if let Some(cs) = root.child("cellStyles") {
+         for c in cs.kids("cellStyle") {
+             if let (Some(name), Some(s)) = (c.attr("name"), c.attr_u32("xfId").and_then(|i| style_xfs.get(i as usize)))
+-                && name != "Normal"
+             {
+-                named.push((name.to_string(), s.clone()));
++                let name = c.attr_u32("builtinId").and_then(builtin_style_name).unwrap_or(name);
++                if name != "Normal" {
++                    named.push((name.to_string(), s.clone()));
++                }
+             }
+         }
+     }
+@@ -828,7 +830,8 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
+         } else {
+             let _ = write!(style_xfs, ">{}{}</xf>", al.unwrap_or_default(), pr.unwrap_or_default());
+         }
+-        let _ = write!(cell_styles, "<cellStyle name=\"{}\" xfId=\"{named}\" customBuiltin=\"1\"/>", esc_attr(name));
++        let builtin = builtin_style_id(name).map(|id| format!(" builtinId=\"{id}\"")).unwrap_or_default();
++        let _ = write!(cell_styles, "<cellStyle name=\"{}\" xfId=\"{named}\"{builtin}/>", esc_attr(name));
+         named += 1;
+     }
+ 
+diff --git a/crates/xlsx/src/tables.rs b/crates/xlsx/src/tables.rs
+index a1d4eb82d600ec9661b74fac031f028869143075..3f5be93d6b0b6057d20c9e7f8cff783333a0cbac 100644
+--- a/crates/xlsx/src/tables.rs
++++ b/crates/xlsx/src/tables.rs
+@@ -3,6 +3,68 @@
+ 
+ /// Built-in number format codes (en-US) by id. Ids not listed (23–36 are East Asian
+ /// locale formats) read as General.
++/// The built-in cell styles by `builtinId`, under their English names: a file says the name in the language of the Excel
++/// that wrote it (`표준`, `Standard`), and Excel shows them in its own.
++const BUILTIN_STYLES: [(u32, &str); 49] = [
++    (0, "Normal"),
++    (3, "Comma"),
++    (4, "Currency"),
++    (5, "Percent"),
++    (6, "Comma [0]"),
++    (7, "Currency [0]"),
++    (8, "Hyperlink"),
++    (9, "Followed Hyperlink"),
++    (10, "Note"),
++    (11, "Warning Text"),
++    (15, "Title"),
++    (16, "Heading 1"),
++    (17, "Heading 2"),
++    (18, "Heading 3"),
++    (19, "Heading 4"),
++    (20, "Input"),
++    (21, "Output"),
++    (22, "Calculation"),
++    (23, "Check Cell"),
++    (24, "Linked Cell"),
++    (25, "Total"),
++    (26, "Good"),
++    (27, "Bad"),
++    (28, "Neutral"),
++    (29, "Accent1"),
++    (30, "20% - Accent1"),
++    (31, "40% - Accent1"),
++    (32, "60% - Accent1"),
++    (33, "Accent2"),
++    (34, "20% - Accent2"),
++    (35, "40% - Accent2"),
++    (36, "60% - Accent2"),
++    (37, "Accent3"),
++    (38, "20% - Accent3"),
++    (39, "40% - Accent3"),
++    (40, "60% - Accent3"),
++    (41, "Accent4"),
++    (42, "20% - Accent4"),
++    (43, "40% - Accent4"),
++    (44, "60% - Accent4"),
++    (45, "Accent5"),
++    (46, "20% - Accent5"),
++    (47, "40% - Accent5"),
++    (48, "60% - Accent5"),
++    (49, "Accent6"),
++    (50, "20% - Accent6"),
++    (51, "40% - Accent6"),
++    (52, "60% - Accent6"),
++    (53, "Explanatory Text"),
++];
++
++pub fn builtin_style_name(id: u32) -> Option<&'static str> {
++    BUILTIN_STYLES.iter().find(|(i, _)| *i == id).map(|(_, name)| *name)
++}
++
++pub fn builtin_style_id(name: &str) -> Option<u32> {
++    BUILTIN_STYLES.iter().find(|(_, n)| *n == name).map(|(i, _)| *i)
++}
++
+ const BUILTIN_FORMATS: [(u32, &str); 36] = [
+     (0, "General"),
+     (1, "0"),
+diff --git a/crates/xlsx/src/tests.rs b/crates/xlsx/src/tests.rs
+index 43b5a5611cad586c61c63eff289d50ed97b40482..e83dc0ab507a83db3c876b2ef1e18d4a9a5145c9 100644
+--- a/crates/xlsx/src/tests.rs
++++ b/crates/xlsx/src/tests.rs
+@@ -19,6 +19,7 @@ mod fixtures;
+ mod google_sheets_dummy;
+ mod ink_roundtrip;
+ mod kept_objects;
++mod kept_parts;
+ mod literal_category_roundtrip;
+ mod locale_numfmt;
+ mod malformed;
+diff --git a/crates/xlsx/src/tests/fixtures.rs b/crates/xlsx/src/tests/fixtures.rs
+index 703878f488c6b5b2c9ef4798d2b3deb6fe00c4a7..30dbb3d751b6686aacf77d099052a33b10713881 100644
+--- a/crates/xlsx/src/tests/fixtures.rs
++++ b/crates/xlsx/src/tests/fixtures.rs
+@@ -832,7 +832,7 @@ fn legacy_formulas_use_the_callers_function_facts() {
+       <row r="3"><c r="A3"><v>3</v></c></row>
+     </sheetData>"#;
+     let bytes = minimal(body, &[], "", "");
+-    let library = crate::FunctionInfo { is_builtin: |n| n != "MYUDF", is_scalar_arg: |n, _| n != "TANH" };
++    let library = crate::FunctionInfo { is_builtin: |n| n != "MYUDF", is_scalar_arg: |n, _| n != "TANH", now_utc: String::new };
+     let text =
+         |wb: &gridcraft_model::Workbook, a: &str| wb.sheet(0).unwrap().cell(at(a)).and_then(|c| c.formula.as_ref()).map(|f| f.text.clone()).unwrap();
+     let (plain, _) = read_xlsx(&bytes).unwrap();
+diff --git a/crates/xlsx/src/tests/kept_parts.rs b/crates/xlsx/src/tests/kept_parts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..49caff0d7e20e6e3fa1408117a607bf19099d39d
+--- /dev/null
++++ b/crates/xlsx/src/tests/kept_parts.rs
+@@ -0,0 +1,59 @@
++//! What else of a file comes back from a save: scenarios, the theme part, dates and built-in style names.
++
++use std::io::Read as _;
++
++use gridcraft_core::CellRef;
++use gridcraft_model::Workbook;
++
++use super::minimal;
++use crate::{FunctionInfo, XlsxKind, read_xlsx};
++
++const SCENARIOS: &str = r#"<scenarios current="0" sqref="B5 B6:B7"><scenario name="낙관" locked="1" count="2" user="nts"><inputCells r="B2" val="1"/><inputCells r="B3" val="2"/></scenario></scenarios>"#;
++
++fn part(wb: &Workbook, name: &str) -> String {
++    let functions = FunctionInfo { now_utc: || "2026-12-22T01:02:03Z".into(), ..Default::default() };
++    let bytes = crate::write_xlsx_named_with(wb, XlsxKind::Workbook, "a.xlsx", functions).unwrap();
++    let mut text = String::new();
++    zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap().by_name(name).unwrap().read_to_string(&mut text).unwrap();
++    text
++}
++
++#[test]
++fn scenarios_stay_and_follow_their_cells() {
++    let wb = read_xlsx(&minimal(&format!("<sheetData/>{SCENARIOS}"), &[], "", "")).unwrap().0;
++    assert!(part(&wb, "xl/worksheets/sheet1.xml").contains(SCENARIOS));
++    // Row 3 deleted.
++    let below = |c: CellRef| match c.row {
++        2 => None,
++        row => Some(CellRef::new(row - u32::from(row > 2), c.col)),
++    };
++    let moved = crate::move_scenarios(SCENARIOS, below).unwrap();
++    assert!(moved.contains(r#"sqref="B4 B5:B6""#) && moved.contains(r#"count="1""#) && !moved.contains(r#"r="B3""#), "{moved}");
++    assert_eq!(crate::move_scenarios(SCENARIOS, |_| None), None);
++}
++
++#[test]
++fn the_theme_dates_and_style_names_stay() {
++    let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
++    let theme = r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office"><a:themeElements><a:clrScheme name="x"/><a:fmtScheme name="kept"/></a:themeElements></a:theme>"#;
++    let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/></font></fonts><fills count="1"><fill/></fills><borders count="1"><border/></borders><cellStyleXfs count="3"><xf/><xf/><xf/></cellStyleXfs><cellXfs count="1"><xf/></cellXfs><cellStyles count="3"><cellStyle name="표준" xfId="0" builtinId="0"/><cellStyle name="하이퍼링크" xfId="1" builtinId="8"/><cellStyle name="내 스타일" xfId="2"/></cellStyles></styleSheet>"#;
++    let bytes = minimal(
++        "<sheetData/>",
++        &[("xl/theme/theme1.xml", theme), ("xl/styles.xml", styles)],
++        &format!(r#"<Relationship Id="rId8" Type="{office}/theme" Target="theme/theme1.xml"/><Relationship Id="rId9" Type="{office}/styles" Target="styles.xml"/>"#),
++        "",
++    );
++    let mut wb = read_xlsx(&bytes).unwrap().0;
++    assert_eq!(part(&wb, "xl/theme/theme1.xml"), theme);
++    let saved = part(&wb, "xl/styles.xml");
++    for style in [r#"name="Normal" xfId="0" builtinId="0""#, r#"name="Hyperlink" xfId="1" builtinId="8"/>"#, r#"name="내 스타일" xfId="2"/>"#] {
++        assert!(saved.contains(style), "{style}: {saved}");
++    }
++    assert!(saved.contains(r#"<cellStyles count="3">"#));
++    assert!(part(&wb, "docProps/core.xml").contains("2026-12-22T01:02:03Z</dcterms:created>"));
++    wb.props.created = "2020-01-01T00:00:00Z".into();
++    let core = part(&wb, "docProps/core.xml");
++    assert!(core.contains("2020-01-01T00:00:00Z</dcterms:created>") && core.contains("2026-12-22T01:02:03Z</dcterms:modified>"), "{core}");
++    wb.theme.colors[4] = 0x112233;
++    assert!(!part(&wb, "xl/theme/theme1.xml").contains("kept"));
++}
+diff --git a/crates/xlsx/src/tests/roundtrip.rs b/crates/xlsx/src/tests/roundtrip.rs
+index 7cfa75911994abbdb8302751f73e933cff61b7b6..1f56d46b954457fca3ef33c349673aafb4e7c962 100644
+--- a/crates/xlsx/src/tests/roundtrip.rs
++++ b/crates/xlsx/src/tests/roundtrip.rs
+@@ -35,6 +35,8 @@ fn sample() -> Workbook {
+         company: "Co".into(),
+         keywords: "k".into(),
+         description: "d".into(),
++        created: "2026-01-02T03:04:05Z".into(),
++        last_modified_by: "You".into(),
+     };
+     wb.theme.colors[4] = 0x112233;
+     wb.theme.minor_font = "Aptos".into();
+@@ -1102,9 +1104,10 @@ fn x14_conditional_formats_are_read() {
+         r => panic!("{r:?}"),
+     }
+     // Unsupported x14 kinds still warn, by name; nothing else does.
+-    assert!(rep.warnings.iter().any(|w| w.contains("\"dataBar\"")), "{:?}", rep.warnings);
++    // (What the model doesn't hold of a data bar is kept for saving.)
++    assert_eq!(wb.sheets[0].data_bars.len(), 1);
+     assert!(rep.warnings.iter().any(|w| w.contains("\"iconSet\"")), "{:?}", rep.warnings);
+-    assert_eq!(rep.warnings.iter().filter(|w| w.contains("conditional format")).count(), 2, "{:?}", rep.warnings);
++    assert_eq!(rep.warnings.iter().filter(|w| w.contains("conditional format")).count(), 1, "{:?}", rep.warnings);
+ }
+ 
+ /// A rule referring to another sheet is written in the x14 extension (as the LibreOffice-saved
+@@ -1896,6 +1899,7 @@ fn doc_props_keep_boundary_whitespace() {
+         company: " Co ".into(),
+         keywords: " a, b ".into(),
+         description: "\n  d\n".into(),
++        ..Default::default()
+     };
+     let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
+     assert_eq!(back.props, wb.props);
+diff --git a/crates/xlsx/src/tests/xls_tests.rs b/crates/xlsx/src/tests/xls_tests.rs
+index bdc167e3c115672ab3e79ad9b7b66a406967ea41..2626fde0e8dec2f965759c106933b5eeff2fc4d4 100644
+--- a/crates/xlsx/src/tests/xls_tests.rs
++++ b/crates/xlsx/src/tests/xls_tests.rs
+@@ -754,7 +754,7 @@ fn legacy_formulas_read_with_implicit_intersection() {
+     assert_eq!(formula(&wb, "H4"), ("SQRT(@Data!$A$2:$A$3)".into(), None));
+ 
+     // The caller's function facts decide: here SQRT takes its argument as a whole.
+-    let library = crate::FunctionInfo { is_builtin: |_| true, is_scalar_arg: |n, _| n != "SQRT" };
++    let library = crate::FunctionInfo { is_builtin: |_| true, is_scalar_arg: |n, _| n != "SQRT", now_utc: String::new };
+     let (custom, _) = crate::read_xls_with(&bytes, library).unwrap();
+     assert_eq!(formula(&custom, "H4"), ("SQRT(Data!$A$2:$A$3)".into(), None));
+     assert_eq!(formula(&custom, "A1"), ("@Data!A1:G1".into(), None));
+diff --git a/crates/xlsx/src/write.rs b/crates/xlsx/src/write.rs
+index b014363442705124ad9bb272fd3f7a7315d16cc5..c94c6c8e641437da4ad3a1742c589f63248cd56c 100644
+--- a/crates/xlsx/src/write.rs
++++ b/crates/xlsx/src/write.rs
+@@ -2,6 +2,7 @@
+ 
+ use std::collections::{BTreeMap, HashMap};
+ use std::fmt::Write as _;
++use std::sync::Arc;
+ 
+ use gridcraft_core::RangeRef;
+ use gridcraft_formula::quote_sheet;
+@@ -118,10 +119,10 @@ impl Sst {
+         self.map.insert(s.to_string(), i);
+         i
+     }
+-    /// [`Self::index`] for a text with formatting inside.
+-    pub fn index_rich(&mut self, runs: Vec<RichRun>) -> u32 {
+-        // Its own items apart from the plain text: no text of a cell holds what separates the runs here.
+-        let key = format!("\u{0}{runs:?}");
++    /// [`Self::index`] for `text` with formatting inside: an item for each string of the file, so none seems to be missing.
++    pub fn index_rich(&mut self, text: &Arc<str>, runs: Vec<RichRun>) -> u32 {
++        // (No text of a cell starts like this.)
++        let key = format!("\u{0}{:p}{runs:?}", Arc::as_ptr(text));
+         let known = self.map.contains_key(&key);
+         let i = self.index(&key);
+         if !known {
+@@ -405,7 +406,10 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
+     out.part(
+         "xl/theme/theme1.xml",
+         Some("application/vnd.openxmlformats-officedocument.theme+xml"),
+-        crate::theme::write_theme(&wb.theme).into_bytes(),
++        match wb.theme_part.as_deref() {
++            Some((read, part)) if *read == wb.theme => part.clone(),
++            _ => crate::theme::write_theme(&wb.theme).into_bytes(),
++        },
+     );
+     wb_rels.add("theme", "theme/theme1.xml");
+     // Phonetic (furigana) data is kept per string text: the table below holds each text once, so
+@@ -452,7 +456,7 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
+     let p = &wb.props;
+     // "Remove personal information on save": the author and company are not saved (#3089).
+     let private = |v: &String| if wb.remove_personal_info { String::new() } else { v.clone() };
+-    let (author, company) = (private(&p.author), private(&p.company));
++    let (author, company, last_modified_by) = (private(&p.author), private(&p.company), private(&p.last_modified_by));
+     let mut core = format!(
+         "{XML_DECL}<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+     );
+@@ -462,11 +466,19 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
+         ("dc:creator", &author),
+         ("cp:keywords", &p.keywords),
+         ("dc:description", &p.description),
++        ("cp:lastModifiedBy", &last_modified_by),
+     ] {
+         if !v.is_empty() {
+             let _ = write!(core, "<{tag}>{}</{tag}>", esc(v));
+         }
+     }
++    let now = (functions.now_utc)();
++    let is_date = |d: &str| (10..=30).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit() || b"-:.TZ+".contains(&b));
++    for (tag, date) in [("created", if p.created.is_empty() { &now } else { &p.created }), ("modified", &now)] {
++        if is_date(date) {
++            let _ = write!(core, "<dcterms:{tag} xsi:type=\"dcterms:W3CDTF\">{date}</dcterms:{tag}>");
++        }
++    }
+     core.push_str("</cp:coreProperties>");
+     out.part("docProps/core.xml", Some("application/vnd.openxmlformats-package.core-properties+xml"), core.into_bytes());
+     let mut app = String::from(XML_DECL);

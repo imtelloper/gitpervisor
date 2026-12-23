@@ -1,0 +1,1747 @@
+# 한국어 (ko) interface catalog for DeckCraft.
+# Columns, separated by a TAB:  context <TAB> English source text <TAB> translation
+#   context  usually empty. `@plural`, `@id` and `@msg` mean something to the apps; any other
+#            word is a label that tells apart two meanings of the same English.
+#   escapes  \n  \t  \\  inside a column. `{name}` placeholders must appear in both columns (in any
+#            order), and a trailing "…" in one needs one in the other.
+#   @plural  English `one|other`; the translation lists this language's plural forms, `|`-separated.
+#   Lines starting with # and blank lines are ignored. A missing entry shows in English.
+#
+# Clean room: every entry was written from the plain meaning of the English text in ordinary
+# computing vocabulary. No other product's localisation, string table or translated UI was
+# consulted or copied; add entries the same way.
+
+	  Fixed date (empty = update automatically):	  고정 날짜(비워 두면 자동으로 업데이트):
+	  Footer text:	  바닥글 텍스트:
+	  Format:	  형식:
+	  Present  	  발표  
+	 (not checked)	 (검사 안 함)
+	 (notes)	 (노트)
+	 — Edited	 — 편집됨
+	(missing)	(없음)
+	(no spelling suggestions)	(추천 단어 없음)
+	(no title)	(제목 없음)
+	({n} slides)	(슬라이드 {n}장)
+	+ Add	+ 추가
+	+ New Comment	+ 새 댓글
+	+ New Slide	+ 새 슬라이드
+	+ Row	+ 행
+	+ Series	+ 계열
+	1 Column	1단
+	1 picture	그림 1개
+	1 picture with title	제목 있는 그림 1개
+	1 slide per page	페이지당 슬라이드 1장
+	1.5 lines	1.5줄
+	100% Stacked Bar	100% 누적 가로 막대형
+	100% Stacked Column	100% 누적 세로 막대형
+	2 Columns	2단
+	2 pictures	그림 2개
+	2 pictures with title	제목 있는 그림 2개
+	2 slides per page	페이지당 슬라이드 2장
+	3 Columns	3단
+	3 slides per page	페이지당 슬라이드 3장
+	3-D	3차원
+	3-D Format	3차원 서식
+	3-D Rotation	3차원 회전
+	35mm Slides	35mm 슬라이드
+	4 pictures	그림 4개
+	4 pictures with title	제목 있는 그림 4개
+	4 Point Star	꼭짓점 4개인 별
+	4 slides per page	페이지당 슬라이드 4장
+	5 Point Star	꼭짓점 5개인 별
+	6 Point Star	꼭짓점 6개인 별
+	6 slides per page	페이지당 슬라이드 6장
+	8 Point Star	꼭짓점 8개인 별
+	9 slides per page	페이지당 슬라이드 9장
+	[No Sound]	[소리 없음]
+	[Stop Previous Sound]	[이전 소리 중지]
+	a dictionaries folder	사전 폴더
+	A fixed copy that keeps its layout on any device	어느 기기에서나 레이아웃이 유지되는 고정된 사본입니다
+	A photo album holds at most 48 pictures or text boxes	사진 앨범에는 그림과 텍스트 상자를 합해 48개까지 넣을 수 있습니다
+	A3 Paper (297x420 mm)	A3 용지(297x420mm)
+	A4 Paper (210x297 mm)	A4 용지(210x297mm)
+	About DeckCraft	Deckvisor 정보
+	Accent 1	강조 1
+	Accent 2	강조 2
+	Accent 3	강조 3
+	Accent 4	강조 4
+	Accent 5	강조 5
+	Accent 6	강조 6
+	Accept	수락
+	Accept\nAll	모두\n수락
+	Accept All	모두 수락
+	Accept All ({n})	모두 수락({n})
+	Accept Revision	변경 내용 수락
+	Accessibility Checker	접근성 검사기
+	Account	계정
+	Across	가로질러
+	Action	실행
+	Action Button: {kind}	실행 단추: {kind}
+	Action Buttons	실행 단추
+	Action on click	클릭할 때 실행
+	Action on mouse over	마우스를 올릴 때 실행
+	Action Settings	실행 설정
+	Action Settings…	실행 설정…
+	Add\nAnimation	애니메이션\n추가
+	Add a category	범주 추가
+	Add a picture or a text box first	먼저 그림이나 텍스트 상자를 추가하세요
+	Add a tag	태그 추가
+	Add a title	제목 추가
+	Add a title with a picture or some text to get layout ideas.	제목과 함께 그림이나 텍스트를 넣으면 레이아웃 아이디어를 볼 수 있습니다.
+	Add an author	작성자 추가
+	Add Animation	애니메이션 추가
+	Add Assistant	보조자 추가
+	Add comments	댓글 추가
+	Add Font	글꼴 추가
+	Add Horizontal Guide	가로 안내선 추가
+	Add Pictures…	그림 추가…
+	Add Point	점 추가
+	Add Section	구역 추가
+	Add Shape	도형 추가
+	Add Shape Above	위에 도형 추가
+	Add Shape After	뒤에 도형 추가
+	Add Shape Before	앞에 도형 추가
+	Add Shape Below	아래에 도형 추가
+	Add to Quick Access Toolbar	빠른 실행 도구 모음에 추가
+	Add Vertical Guide	세로 안내선 추가
+	Address:	주소:
+	Adjust Shape	도형 조정
+	Advanced Animation	고급 애니메이션
+	After	다음 시간 후
+	After Previous	이전 효과 다음에
+	After text	텍스트 뒤
+	After:	다음 시간 후:
+	Airplane	비행기
+	Album theme	앨범 테마
+	Align Bottom	아래쪽 맞춤
+	Align Cell Text	셀 텍스트 맞춤
+	Align Center	가운데 맞춤
+	Align Left	왼쪽 맞춤
+	Align Middle	중간 맞춤
+	Align or Distribute	맞춤 또는 균등 배치
+	Align Right	오른쪽 맞춤
+	Align Selected Objects	선택한 개체 맞춤
+	Align text to the bottom of the cell	텍스트를 셀 아래쪽에 맞춤
+	Align text to the center of the cell	텍스트를 셀 가운데에 맞춤
+	Align text to the top of the cell	텍스트를 셀 위쪽에 맞춤
+	Align to Slide	슬라이드에 맞춤
+	Align Top	위쪽 맞춤
+	Alignment	맞춤
+	All Borders	모든 테두리
+	All caps	모두 대문자
+	ALL pictures black and white	모든 그림을 흑백으로
+	All slides	모든 슬라이드
+	All slides on	모든 슬라이드 켜짐
+	Alt\nText	대체\n텍스트
+	Alt Text	대체 텍스트
+	Alt text	대체 텍스트
+	An open-source, clean-room project. Not affiliated with Microsoft.	클린룸 방식으로 만든 오픈 소스 프로젝트입니다. Microsoft와 관련이 없습니다.
+	Animated GIF (.gif)	움직이는 GIF (.gif)
+	Animation\nPainter	애니메이션\n복사
+	Animation\nPane	애니메이션\n창
+	Animation Gallery	애니메이션 갤러리
+	Animation Painter	애니메이션 복사
+	Animation Painter (double-click to keep it on)	애니메이션 복사(두 번 클릭하면 계속 사용)
+	Animation Pane	애니메이션 창
+	Animation Styles	애니메이션 스타일
+	Animations	애니메이션
+	Animations on Slide	슬라이드의 애니메이션
+	Appear	나타나기
+	Applies to this presentation's theme colours.	이 프레젠테이션의 테마 색에 적용됩니다.
+	Apply\nTo All	모두에\n적용
+	Apply Animation	애니메이션 적용
+	Apply Design Idea	디자인 아이디어 적용
+	Apply only to this picture	이 그림에만 적용
+	Apply to	적용 대상
+	Apply To All	모두에 적용
+	Apply to All	모두에 적용
+	Arcs	호
+	Arrange	정렬
+	Arrow at end	끝에 화살표
+	Arrow at start	시작에 화살표
+	Arrows at both ends	양쪽 끝에 화살표
+	Art deco	아르 데코
+	Artistic\nEffects	예술\n효과
+	Artistic Effects	예술 효과
+	As One Object	하나의 개체로
+	As:	형식:
+	At	값
+	Audio from File…	파일에서 오디오 삽입…
+	AutoCorrect	자동 고침
+	AutoCorrect as you type	입력할 때 자동 고침
+	AutoCorrect Options	자동 고침 옵션
+	AutoCorrect Options…	자동 고침 옵션…
+	Autofit	자동 맞춤
+	Automatic bulleted and numbered lists	자동 글머리 기호 및 번호 매기기 목록
+	Available formats:	사용 가능한 형식:
+	B4 (ISO) Paper (250x353 mm)	B4(ISO) 용지(250x353mm)
+	B5 (ISO) Paper (176x250 mm)	B5(ISO) 용지(176x250mm)
+	Back	뒤로
+	Back (Esc)	뒤로(Esc)
+	Back 0.25 seconds	0.25초 뒤로
+	Back or Previous	뒤로 또는 이전
+	Background\nStyles	배경\n스타일
+	Background fill	배경 채우기
+	Background Styles	배경 스타일
+	Balanced	균형 조명
+	Banded Columns	줄무늬 열
+	Banded Rows	줄무늬 행
+	Banner	배너
+	Basic Cycle	기본 주기
+	Basic List	기본 목록
+	Basic Process	기본 프로세스
+	Bean	콩
+	Before text	텍스트 앞
+	Before you share it, check the presentation for things people with disabilities might find hard to read.	공유하기 전에 장애가 있는 사람이 읽기 어려운 부분이 있는지 프레젠테이션을 확인합니다.
+	Begin arrow	시작 화살표
+	Begin size	시작 화살표 크기
+	Beginning	시작 부분
+	Bevel	베벨
+	Black on	검은 화면 켜짐
+	Black Pen	검은색 펜
+	Blank Presentation	새 프레젠테이션
+	Blank presentation	새 프레젠테이션
+	Blinds	블라인드
+	Blue Pen	파란색 펜
+	Body	본문
+	Body font	본문 글꼴
+	Body sample  {font}	본문 예시  {font}
+	Body:	본문:
+	Bold Flash	굵게 깜박이기
+	Bottom bevel	아래쪽 베벨
+	Bottom Border	아래쪽 테두리
+	Bottom left	왼쪽 아래
+	Bottom right	오른쪽 아래
+	Bottom shadow	아래쪽 그림자
+	Bounce	튀어 오르기
+	Bounce Left	왼쪽으로 튀기
+	Bounce Right	오른쪽으로 튀기
+	Box	상자
+	Box and Whisker	상자 수염 그림
+	Brick Scene	벽돌 장면
+	Briefing	브리핑
+	Bright room	밝은 방
+	Brightness {pct}	밝기 {pct}
+	Brightness {pct}%	밝기 {pct}%
+	Bring\nForward	앞으로\n가져오기
+	Browse for Themes needs the desktop app for now	테마 찾아보기는 아직 데스크톱 앱에서만 사용할 수 있습니다
+	Browse for Themes…	테마 찾아보기…
+	Browsed at a kiosk (full screen)	키오스크에서 탐색(전체 화면)
+	Browsed by an individual (window)	개인이 탐색(창)
+	Bubble	거품형
+	Bulleted	글머리 기호
+	Bullets	글머리 기호
+	Bullets and Numbering	글머리 기호 및 번호 매기기
+	Bullets and Numbering…	글머리 기호 및 번호 매기기…
+	By	값
+	By Paragraph	단락별로
+	Cameo	카메오
+	Camera	카메라
+	Camera capture is not available yet	아직 카메라 캡처를 사용할 수 없습니다
+	Canvas scroll bars	캔버스 스크롤 막대
+	Cap type	끝 모양 종류
+	Capitalize Each Word	각 단어의 첫 글자를 대문자로
+	Capitalize first letter of sentences	문장 첫 글자를 대문자로 바꾸기
+	Capitalize names of days	요일 이름을 대문자로 시작하기
+	Caps	대문자
+	Captions under pictures	그림 아래에 캡션 넣기
+	Cartoon	만화
+	Cell Margins	셀 여백
+	Center	가운데
+	Center Tab	가운데 탭
+	Centered shadow	가운데 그림자
+	Change\nChart Type	차트 종류\n변경
+	Change Case	대/소문자 바꾸기
+	Change Chart Type	차트 종류 변경
+	Change Colors	색 변경
+	Change File Type	파일 형식 변경
+	Change Layout	레이아웃 변경
+	Change Picture	그림 변경
+	Change Picture…	그림 변경…
+	Change Shape	도형 변경
+	Change Spelling	맞춤법 수정
+	Change to:	바꿀 단어:
+	Character Spacing	문자 간격
+	Character spacing must be a number	문자 간격은 숫자여야 합니다
+	Chart	차트
+	Chart cell	차트 셀
+	Chart Data	차트 데이터
+	Chart data	차트 데이터
+	Chart Design	차트 디자인
+	Chart Elements	차트 요소
+	Chart Layouts	차트 레이아웃
+	Chart…	차트…
+	Check\nAccessibility	접근성\n검사
+	Check Accessibility	접근성 검사
+	Check for Issues	문제 확인
+	Check for Updates…	업데이트 확인…
+	Checking for updates…	업데이트를 확인하는 중…
+	Chilly	차가운 조명
+	Chime	차임벨
+	Choose a body font.	본문 글꼴을 선택하세요.
+	Choose a Diagram Graphic	다이어그램 그래픽 선택
+	Choose a font	글꼴 선택
+	Choose a heading font.	제목 글꼴을 선택하세요.
+	Choose a slide to show it, or press G to return.	표시할 슬라이드를 고르거나 G를 눌러 돌아가세요.
+	Choose a SmartArt Graphic	SmartArt 그래픽 선택
+	Choose where to save	저장할 위치 선택
+	Choosing a presentation to reuse needs the desktop app	다시 사용할 프레젠테이션을 고르려면 데스크톱 앱이 필요합니다
+	Choosing a sound file needs the desktop app	소리 파일을 고르려면 데스크톱 앱이 필요합니다
+	Clear All Formatting	모든 서식 지우기
+	Clear the tab at {pos}	{pos}의 탭 지우기
+	Click	클릭
+	Click a colour in the picture to make it transparent	그림에서 색을 클릭하면 그 색이 투명해집니다
+	Click a symbol to insert it at the insertion point.	기호를 클릭하면 커서 위치에 삽입됩니다.
+	Click icon to add chart	차트를 추가하려면 아이콘을 클릭하세요
+	Click icon to add media	미디어를 추가하려면 아이콘을 클릭하세요
+	Click icon to add picture	그림을 추가하려면 아이콘을 클릭하세요
+	Click icon to add SmartArt graphic	SmartArt 그래픽을 추가하려면 아이콘을 클릭하세요
+	Click icon to add table	표를 추가하려면 아이콘을 클릭하세요
+	Click the preview to zoom.	확대하려면 미리 보기를 클릭하세요.
+	Click the slide to take the colour under the pointer	포인터 아래의 색을 가져오려면 슬라이드를 클릭하세요
+	Click the slide to zoom in. Esc cancels.	확대하려면 슬라이드를 클릭하세요. Esc를 누르면 취소됩니다.
+	Click to add first slide	클릭하여 첫 슬라이드 추가
+	Click to add notes	클릭하여 노트 추가
+	Click to add subtitle	클릭하여 부제목 추가
+	Click to add text	클릭하여 텍스트 추가
+	Click to add title	클릭하여 제목 추가
+	Click to change this one; Shift-click to change all	클릭하면 이것만, Shift+클릭하면 모두 바뀝니다
+	Clock	시계
+	Clockwise	시계 방향
+	Close\nMaster View	마스터 보기\n닫기
+	Close Master View	마스터 보기 닫기
+	Close Path	경로 닫기
+	Clustered Bar	묶은 가로 막대형
+	Clustered Column	묶은 세로 막대형
+	Collapse the Ribbon	리본 메뉴 축소
+	Color At	지점의 색
+	Color Pulse	색 파동
+	Color to dark	색에서 어두운 색으로
+	Color to shade	색에서 음영으로
+	Color to transparent	색에서 투명으로
+	Colorful	다채로운 색
+	Colorful Range - Accent Colors 2 to 3	다채로운 범위 - 강조 2~3
+	Colorful Range - Accent Colors 3 to 4	다채로운 범위 - 강조 3~4
+	Colorful Range - Accent Colors 4 to 5	다채로운 범위 - 강조 4~5
+	Colorful Range - Accent Colors 5 to 6	다채로운 범위 - 강조 5~6
+	Colors	색
+	Columns	단
+	Columns…	단…
+	Comb	빗살
+	Combo	혼합형
+	Command Palette	명령 팔레트
+	Comment	댓글
+	Commit Composition	조합 확정
+	Community Links	커뮤니티 링크
+	Compare needs the desktop app for now	비교는 아직 데스크톱 앱에서만 사용할 수 있습니다
+	Compare this presentation with a revised copy from Review › Compare.	검토 › 비교에서 이 프레젠테이션을 수정된 사본과 비교하세요.
+	Compared with {name}	{name}과(와) 비교함
+	Compare…	비교…
+	Complementary Color	보색
+	Compose Text	텍스트 조합
+	Compound type	겹선 종류
+	Compress	압축
+	Compress Pictures	그림 압축
+	Compression options	압축 옵션
+	Connect Shapes	도형 연결
+	Connection Sites	연결 지점
+	Content	콘텐츠
+	Contour	윤곽선
+	Contract	수축
+	Contrast {pct}	대비 {pct}
+	Contrast {pct}%	대비 {pct}%
+	Contrasting	대비 조명
+	Convert to Diagram	다이어그램으로 변환
+	Convert to Shapes	도형으로 변환
+	Convert to SmartArt	SmartArt로 변환
+	Convert to Text	텍스트로 변환
+	Convex	볼록형
+	Conveyor	컨베이어
+	Cool slant	완만한 경사
+	Copied the path	경로를 복사했습니다
+	Copy path	경로 복사
+	Copy shapes to keep their source formatting.	원본 서식을 유지하려면 도형을 복사하세요.
+	Copy shapes to paste them as a picture.	그림으로 붙여넣으려면 도형을 복사하세요.
+	Coral Reef	산호초
+	Corner Point	모서리 점
+	Correct accidental use of cAPS LOCK key	Caps Lock 키를 실수로 사용한 경우 바로잡기
+	Correct TWo INitial CApitals	연속된 두 대문자를 바로잡기
+	Corrections	수정
+	Couldn't save AutoRecover information: {error}	자동 복구 정보를 저장할 수 없습니다: {error}
+	Counterclockwise	시계 반대 방향
+	Cover	덮기
+	Create a PDF Document	PDF 문서 만들기
+	Create Graphic	그래픽 만들기
+	Create Handouts	유인물 만들기
+	Create New Theme Colors	새 테마 색 만들기
+	Create New Theme Fonts	새 테마 글꼴 만들기
+	Create PDF	PDF 만들기
+	Create PDF Document	PDF 문서 만들기
+	Crescent Moon	초승달
+	Crop 10% each side	각 면을 10%씩 자르기
+	Crop 20% each side	각 면을 20%씩 자르기
+	Crop to Shape	도형에 맞춰 자르기
+	Crush	구기기
+	Cube	큐브
+	Current slide	현재 슬라이드
+	Curtains	커튼
+	Curved Segment	곡선 선분
+	Curved Square	둥근 사각형
+	Custom\nShow	사용자 지정\n쇼
+	Custom character	사용자 지정 문자
+	Custom character:	사용자 지정 문자:
+	Custom Path	사용자 지정 경로
+	Custom Range	범위 지정
+	Custom Show	사용자 지정 쇼
+	Custom show	사용자 지정 쇼
+	Custom Show 1	사용자 지정 쇼 1
+	Custom Shows	사용자 지정 쇼
+	Custom Show…	사용자 지정 쇼…
+	Custom Slide Show	사용자 지정 슬라이드 쇼
+	Custom width	사용자 지정 너비
+	Customize	사용자 지정
+	Customize Colors…	색 사용자 지정…
+	Customize Fonts…	글꼴 사용자 지정…
+	Customize Quick Access Toolbar	빠른 실행 도구 모음 사용자 지정
+	Cycle	주기
+	Dark\nMode	어두운\n모드
+	Dark appearance	어두운 모드
+	Dark appearance, switch to light	어두운 모드, 밝은 모드로 전환
+	Dark downward diagonal	어두운 하향 대각선
+	Dark horizontal	어두운 가로선
+	Dark Mode	어두운 모드
+	Dark upward diagonal	어두운 상향 대각선
+	Dark vertical	어두운 세로선
+	Dash	파선
+	Dash Dot	파선-점선
+	Dash dot	파선-점선
+	Dashed downward diagonal	하향 대각 파선
+	Dashed horizontal	가로 파선
+	Dashed upward diagonal	상향 대각 파선
+	Dashed vertical	세로 파선
+	Dashes	파선 종류
+	Date	날짜
+	Date &\nTime	날짜 및\n시간
+	Date & Time	날짜 및 시간
+	Date and time	날짜 및 시간
+	Decaying Wave	줄어드는 물결
+	Decimal	소수점
+	Decimal Tab	소수점 탭
+	DeckCraft	Deckvisor
+	DeckCraft can't export “{format}”	Deckvisor에서 “{format}” 형식으로 내보낼 수 없습니다
+	DeckCraft can't find “{text}”.	Deckvisor에서 “{text}”을(를) 찾을 수 없습니다.
+	DeckCraft has no accounts: there is nothing to sign in to, and your presentations stay on your device.	Deckvisor에는 계정이 없습니다. 로그인할 필요가 없으며 프레젠테이션은 이 기기에만 보관됩니다.
+	DeckCraft Presentation (*.deckcraft)	Deckvisor 프레젠테이션 (*.deckcraft)
+	DeckCraft prints through a PDF: it downloads, ready to print from your browser or PDF viewer.	Deckvisor는 PDF로 인쇄합니다. 다운로드된 파일을 브라우저나 PDF 뷰어에서 인쇄하세요.
+	DeckCraft prints through a PDF: it opens in your PDF viewer, where you choose the printer.	Deckvisor는 PDF로 인쇄합니다. PDF 뷰어에서 열리면 프린터를 선택하세요.
+	DeckCraft's own format: everything is kept	Deckvisor 고유 형식으로, 모든 내용이 그대로 유지됩니다
+	Decorative Text	장식 텍스트
+	Decorative Text style {n}	장식 텍스트 스타일 {n}
+	Decorative Text Styles	장식 텍스트 스타일
+	Decrease List Level	목록 수준 줄임
+	Decrease {label}	{label} 줄이기
+	Default tab stops (in):	기본 탭 간격(인치):
+	Delay	지연
+	Delay:	지연:
+	Delete Columns	열 삭제
+	Delete Comment	댓글 삭제
+	Delete cropped areas of pictures	그림의 잘린 영역 삭제
+	Delete Guide	안내선 삭제
+	Delete Layout	레이아웃 삭제
+	Delete Point	점 삭제
+	Delete Repeated Word	반복된 단어 삭제
+	Delete Rows	행 삭제
+	Delete Segment	선분 삭제
+	Delete Slide	슬라이드 삭제
+	Delete Surrounding Text	주변 텍스트 삭제
+	Delete Table	표 삭제
+	Delete Text	텍스트 삭제
+	Demote	수준 내리기
+	Design	디자인
+	Design\nIdeas	디자인\n아이디어
+	Design Ideas	디자인 아이디어
+	Designer	디자이너
+	Diagonal brick	대각선 벽돌
+	Diagonal cross	대각선 격자
+	Diagonal Down Border	하향 대각선 테두리
+	Diagonal Down Right	오른쪽 아래 대각선
+	Diagonal Up Border	상향 대각선 테두리
+	Diagonal Up Right	오른쪽 위 대각선
+	Diagram	다이어그램
+	Diagram Design	다이어그램 디자인
+	Diagram items	다이어그램 항목
+	Diagram Styles	다이어그램 스타일
+	Diagram text	다이어그램 텍스트
+	Diamonds From Left	왼쪽에서 다이아몬드
+	Dictionary: {dictionary}	사전: {dictionary}
+	Dictionary: {name}	사전: {name}
+	Disappear	사라지기
+	Discard Recovered Presentations	복구된 프레젠테이션 삭제
+	Display drawing guides on screen	화면에 그리기 안내선 표시
+	Display grid on screen	화면에 눈금 표시
+	Dissolve	디졸브
+	Dissolve In	디졸브로 나타나기
+	Dissolve Out	디졸브로 사라지기
+	Distance from ground	바닥에서의 거리
+	Distribute	균등 배치
+	Distribute Columns	열 균등 분할
+	Distribute Horizontally	가로 간격을 동일하게
+	Distribute Rows	행 균등 분할
+	Distribute Vertically	세로 간격을 동일하게
+	Distributed	균등 분할
+	Divot	파인 자국
+	Dk edge	어두운 가장자리
+	Do not Autofit	자동 맞춤 안 함
+	Do not check spelling or grammar	맞춤법 및 문법 검사 안 함
+	Do you want to save the changes you made to {what}?	{what}의 변경 내용을 저장하시겠습니까?
+	Do you want to save the changes you made to “{name}”?	“{name}”의 변경 내용을 저장하시겠습니까?
+	Don't show on title slide	제목 슬라이드에는 표시 안 함
+	Doors	문
+	Dotted diamond	점선 다이아몬드
+	Dotted grid	점선 눈금
+	Double	두 줄
+	Double Left	두 장 왼쪽으로
+	Double Right	두 장 오른쪽으로
+	Doughnut	도넛형
+	Download the file	파일 다운로드
+	Downward diagonal	하향 대각선
+	Drape	휘장
+	Draw Borders	테두리 그리기
+	Draw Table	표 그리기
+	Drawing	그리기
+	Drum Roll	드럼 연타
+	Duplicate Selected Slides	선택한 슬라이드 복제
+	Duplicate Slide	슬라이드 복제
+	Duration	재생 시간
+	Duration handle {n}	재생 시간 핸들 {n}
+	Duration:	재생 시간:
+	Dynamic Content	동적 콘텐츠
+	E-mail (96 ppi): minimise document size for sharing	이메일(96ppi): 공유하기 좋게 문서 크기 최소화
+	e.g. 1-3, 5	예: 1-3, 5
+	Edit\nData	데이터\n편집
+	Edit\nShape	도형\n편집
+	Edit Alt Text…	대체 텍스트 편집…
+	Edit Data	데이터 편집
+	Edit Diagram Text	다이어그램 텍스트 편집
+	Edit Header & Footer	머리글 및 바닥글 편집
+	Edit Master	마스터 편집
+	Edit Photo Album…	사진 앨범 편집…
+	Edit Points	점 편집
+	Edit Shape	도형 편집
+	Edit SmartArt Text	SmartArt 텍스트 편집
+	Edit Text	텍스트 편집
+	Edit the data: first row = series names, first column = categories.	데이터를 편집하세요. 첫 행은 계열 이름, 첫 열은 항목 이름입니다.
+	Editor	편집기
+	Effect\nOptions	효과\n옵션
+	Effect Options	효과 옵션
+	Email Address	이메일 주소
+	Email address:	이메일 주소:
+	Ember	잉걸불
+	Emphasis	강조
+	End	끝
+	End\nReview	검토\n끝내기
+	End arrow	끝 화살표
+	End of slide show	슬라이드 쇼 끝
+	End of slide show, click to exit.	슬라이드 쇼가 끝났습니다. 클릭하면 나갑니다.
+	End Review	검토 끝내기
+	End Show	쇼 끝내기
+	End size	끝 화살표 크기
+	End trim (s):	끝 자르기(초):
+	English (United Kingdom)	영어(영국)
+	English (United States)	영어(미국)
+	Enter a scheme name.	색 구성표 이름을 입력하세요.
+	Enter a zoom percent	확대/축소 비율을 입력하세요
+	Entrance	나타내기
+	Equation	수식
+	Evening Talk	저녁 강연
+	Every slide as its own compressed picture	슬라이드마다 압축된 그림으로 저장합니다
+	Every slide as its own picture	슬라이드마다 그림으로 저장합니다
+	Exactly	정확히
+	Exciting	화려한 효과
+	Exit	끝내기
+	Exit Edit Points	점 편집 끝내기
+	Export the presentation as:	프레젠테이션을 내보낼 형식:
+	Exported {name}	{name}을(를) 내보냈습니다
+	Extra Large (1920 px wide)	아주 크게(너비 1920픽셀)
+	Eyedropper: click the slide (Esc cancels)	스포이트: 슬라이드를 클릭하세요(Esc로 취소)
+	Fade	페이드
+	Fade in (s):	페이드 인(초):
+	Fade out (s):	페이드 아웃(초):
+	Fall Over	넘어지기
+	Ferris Wheel	대관람차
+	Field Notes	현장 기록
+	File type	파일 형식
+	Fill	채우기
+	Fill & Line	채우기 및 선
+	Fill Color	채우기 색
+	Fill type	채우기 종류
+	Filled Radar	채워진 방사형
+	Find what:	찾을 내용:
+	Find whole words only	단어 단위로 찾기
+	First Column	첫 번째 열
+	First line	첫 줄
+	First Slide	첫 슬라이드
+	First {n} slides	처음 슬라이드 {n}장
+	Fit slide to current window	슬라이드를 현재 창 크기에 맞춤
+	Fit to\nWindow	창에\n맞춤
+	Fit to slide	슬라이드에 맞춤
+	Fit to Window	창에 맞춤
+	Flat	평면
+	Float In	떠오르며 나타나기
+	Float Out	떠가며 사라지기
+	Flood	투광 조명
+	Fly In	날아오기
+	Fly Out	날아가기
+	Fly Through	통과하기
+	Follow Path	경로 따라가기
+	Follow the layout	레이아웃을 따름
+	Font Color	글꼴 색
+	Font name	글꼴 이름
+	Font size must be a number	글꼴 크기는 숫자여야 합니다
+	Fonts in Presentation	프레젠테이션의 글꼴
+	Font…	글꼴…
+	Football	미식축구공
+	Footer	바닥글
+	Footers	바닥글
+	For rectangles and rounded rectangles	사각형과 둥근 사각형에 사용할 수 있습니다
+	Foreground	전경
+	Format\nBackground	배경\n서식
+	Format\nPane	서식\n창
+	Format Background	배경 서식
+	Format Background…	배경 서식…
+	Format options	서식 옵션
+	Format Painter	서식 복사
+	Format Painter (double-click to keep it on)	서식 복사(두 번 클릭하면 계속 사용)
+	Format Pane	서식 창
+	Format Shape	도형 서식
+	Format Shape…	도형 서식…
+	Formatting State	서식 상태
+	Forward 0.25 seconds	0.25초 앞으로
+	Forward or Next	앞으로 또는 다음
+	Fracture	깨지기
+	Fragment	조각
+	Frame shape	액자 모양
+	Frame Slides	슬라이드 테두리 인쇄
+	Freeform	자유형
+	Freezing	매우 차가운 조명
+	French (France)	프랑스어(프랑스)
+	From	기준
+	From\nBeginning	처음부터
+	From\nCurrent Slide	현재\n슬라이드부터
+	From Beginning	처음부터
+	From Bottom	아래쪽에서
+	From bottom left	왼쪽 아래에서
+	From bottom right	오른쪽 아래에서
+	From Bottom-Left	왼쪽 아래에서
+	From center	가운데에서
+	From Current Slide	현재 슬라이드부터
+	From Left	왼쪽에서
+	From Right	오른쪽에서
+	From slide:	시작 슬라이드:
+	From the top-left corner of the slide	슬라이드의 왼쪽 위 모서리 기준
+	From Top	위쪽에서
+	From top left	왼쪽 위에서
+	From top right	오른쪽 위에서
+	Full Page Slides	전체 페이지 슬라이드
+	Funnel	깔때기
+	Gallery	갤러리
+	Get Text	텍스트 가져오기
+	Glitter	반짝이
+	Glow	광채
+	Go to	이동
+	Go to Slide	슬라이드로 이동
+	Go to slide	슬라이드로 이동
+	Go to slide {n}	슬라이드 {n}(으)로 이동
+	Grab bag	모음
+	Gradient	그라데이션
+	Gradient bar	그라데이션 막대
+	Gradient fill	그라데이션 채우기
+	Gradient Range - Accent 1	그라데이션 범위 - 강조 1
+	Gradient Range - Accent 2	그라데이션 범위 - 강조 2
+	Gradient Range - Accent 3	그라데이션 범위 - 강조 3
+	Gradient Range - Accent 4	그라데이션 범위 - 강조 4
+	Gradient Range - Accent 5	그라데이션 범위 - 강조 5
+	Gradient Range - Accent 6	그라데이션 범위 - 강조 6
+	Gradient stop {n}	그라데이션 중지점 {n}
+	Gradient stops	그라데이션 중지점
+	Gradient…	그라데이션…
+	Grid	눈금
+	Grid\nOptions	눈금\n옵션
+	Grid and Guides	눈금 및 안내선
+	Grid Options	눈금 옵션
+	Grid Options…	눈금 옵션…
+	Gridlines	눈금선
+	Group Objects	개체 그룹화
+	Grow & Turn	커지며 회전
+	Grow/Shrink	크게/작게
+	Half	1/2
+	Handout\nMaster	유인물\n마스터
+	Handout Master	유인물 마스터
+	Handout Placeholders	유인물 개체 틀
+	Handouts (1 slide per page)	유인물(페이지당 슬라이드 1장)
+	Handouts (2 slides per page)	유인물(페이지당 슬라이드 2장)
+	Handouts (3 slides per page)	유인물(페이지당 슬라이드 3장)
+	Handouts (4 slides per page)	유인물(페이지당 슬라이드 4장)
+	Handouts (6 slides per page)	유인물(페이지당 슬라이드 6장)
+	Handouts (9 slides per page)	유인물(페이지당 슬라이드 9장)
+	Hanging	내어쓰기
+	Harbor	항구
+	Hard edge	날카로운 가장자리
+	Harsh	강한 조명
+	Has animation or transition	애니메이션 또는 전환 있음
+	HD (330 ppi): good quality for high-definition displays	HD(330ppi): 고화질 디스플레이에 적합한 품질
+	Header	머리글
+	Header &\nFooter	머리글 및\n바닥글
+	Header & Footer	머리글 및 바닥글
+	Header and Footer	머리글 및 바닥글
+	Header and Footer…	머리글 및 바닥글…
+	Header Row	머리글 행
+	Heading and body fonts for this presentation.	이 프레젠테이션의 제목 및 본문 글꼴입니다.
+	Heading font	제목 글꼴
+	Heading sample  {font}	제목 예시  {font}
+	Heading:	제목:
+	Heartbeat	심장 박동
+	Heavy	굵은 선
+	Height (cm):	높이(cm):
+	Height (in):	높이(인치):
+	Height (pt):	높이(pt):
+	Height (px):	높이(px):
+	Height ({abbr}):	높이({abbr}):
+	Hexagons From Top	위쪽에서 육각형
+	Hidden slides	숨겨진 슬라이드
+	Hide\nSlide	슬라이드\n숨기기
+	Hide Background Graphics	배경 그래픽 숨기기
+	Hide background graphics	배경 그래픽 숨기기
+	Hide During Show	쇼 동안 숨기기
+	Hide Slide	슬라이드 숨기기
+	Hierarchy	계층 구조
+	Highlight click	클릭할 때 강조 표시
+	Highlighter	형광펜
+	Honeycomb	벌집
+	Horizontal (in):	가로(인치):
+	Horizontal brick	가로 벽돌
+	Horizontal Figure 8	가로 8자
+	How would you describe this object and its context to someone who is blind or has low vision?	시각 장애가 있거나 시력이 낮은 사람에게 이 개체와 맥락을 어떻게 설명하시겠습니까?
+	Hyperlink to:	하이퍼링크:
+	Hyperlink…	하이퍼링크…
+	Icon Gallery	아이콘 갤러리
+	Icons	아이콘
+	Illustrations	일러스트레이션
+	In	안쪽으로
+	in	안쪽으로
+	Include hidden slides	숨겨진 슬라이드 포함
+	Increase List Level	목록 수준 늘림
+	Increase {label}	{label} 늘리기
+	Indent after text must be a number of inches	텍스트 뒤 들여쓰기는 인치 단위 숫자여야 합니다
+	Indent before text must be a number of inches	텍스트 앞 들여쓰기는 인치 단위 숫자여야 합니다
+	Indentation	들여쓰기
+	Information	정보
+	Ink to\nMath	잉크를\n수식으로
+	Ink to\nShape	잉크를\n도형으로
+	Ink to\nText	잉크를\n텍스트로
+	Ink to Math	잉크를 수식으로 변환
+	Ink to Math (coming soon)	잉크를 수식으로 변환(준비 중)
+	Ink to Shape	잉크를 도형으로 변환
+	Ink to Shape: turn drawn lines, rectangles, ovals and triangles into shapes	잉크를 도형으로 변환: 그린 선, 사각형, 타원, 삼각형을 도형으로 바꿉니다
+	Ink to Text	잉크를 텍스트로 변환
+	Ink to Text (coming soon)	잉크를 텍스트로 변환(준비 중)
+	Inner	안쪽
+	Inner shadow	안쪽 그림자
+	Insert\nAbove	위에\n삽입
+	Insert\nBelow	아래에\n삽입
+	Insert\nLayout	레이아웃\n삽입
+	Insert\nLeft	왼쪽에\n삽입
+	Insert\nPlaceholder	개체 틀\n삽입
+	Insert\nRight	오른쪽에\n삽입
+	Insert Above	위에 삽입
+	Insert Below	아래에 삽입
+	Insert Hyperlink	하이퍼링크 삽입
+	Insert Layout	레이아웃 삽입
+	Insert Left	왼쪽에 삽입
+	Insert Picture	그림 삽입
+	Insert picture from file…	파일에서 그림 삽입…
+	Insert Picture in Diagram	다이어그램에 그림 삽입
+	Insert Picture in Diagram…	다이어그램에 그림 삽입…
+	Insert Picture in SmartArt	SmartArt에 그림 삽입
+	Insert Picture in SmartArt…	SmartArt에 그림 삽입…
+	Insert Placeholder	개체 틀 삽입
+	Insert Right	오른쪽에 삽입
+	Insert Shapes	도형 삽입
+	Insert slides from {name} after the current slide:	{name}의 슬라이드를 현재 슬라이드 뒤에 삽입:
+	Insert Synonym	유의어 삽입
+	Insert Table	표 삽입
+	Insert Table…	표 삽입…
+	Insert…	삽입…
+	Inset	안쪽 모서리
+	Inside Borders	안쪽 테두리
+	Inside Horizontal Border	안쪽 가로 테두리
+	Inside Vertical Border	안쪽 세로 테두리
+	Inspect Presentation	프레젠테이션 검사
+	Inspect Shape	도형 검사
+	Inspect Slide	슬라이드 검사
+	Inspect Slide Actions	슬라이드 실행 항목 검사
+	Intense Effect	강한 효과
+	Interface language:	인터페이스 언어:
+	Interface size	인터페이스 크기
+	Isometric bottom down	등각 투영 아래쪽, 아래로
+	Isometric bottom up	등각 투영 아래쪽, 위로
+	Isometric left down	등각 투영 왼쪽, 아래로
+	Isometric left up	등각 투영 왼쪽, 위로
+	Isometric right down	등각 투영 오른쪽, 아래로
+	Isometric right up	등각 투영 오른쪽, 위로
+	Isometric top down	등각 투영 위쪽, 아래로
+	Isometric top up	등각 투영 위쪽, 위로
+	Join type	연결점 종류
+	JPEG image (current slide)	JPEG 이미지(현재 슬라이드)
+	JPEG images (all slides)	JPEG 이미지(모든 슬라이드)
+	JPEG Picture (*.jpg)	JPEG 그림 (*.jpg)
+	Justify low	약하게 양쪽 맞춤
+	Keep Mouse Cursor Visible	마우스 커서 항상 표시
+	Keep mouse cursor visible	마우스 커서 항상 표시
+	Keep Source Formatting	원본 서식 유지
+	Keep source formatting	원본 서식 유지
+	Keep Text Only	텍스트만 유지
+	Keeps the layout, fonts and pictures	레이아웃, 글꼴, 그림을 그대로 유지합니다
+	Landscape Orientation	가로 방향
+	Language for All Text	모든 텍스트의 언어
+	Large (1280 px wide)	크게(너비 1280픽셀)
+	Large checkerboard	큰 바둑판무늬
+	Large confetti	큰 색종이
+	Large grid	큰 눈금
+	Laser	레이저
+	Last Column	마지막 열
+	Last Slide	마지막 슬라이드
+	Last Slide Viewed	마지막으로 본 슬라이드
+	Layout ideas	레이아웃 아이디어
+	Layout Placeholders	레이아웃 개체 틀
+	Layouts	레이아웃
+	Learn\nMore	자세히\n알아보기
+	Learn More	자세히 알아보기
+	Leave the slide background out: only what is on the slide is drawn	슬라이드 배경을 빼고 슬라이드에 있는 내용만 그립니다
+	Ledger Paper (11x17 in)	레저 용지(11x17인치)
+	Left Border	왼쪽 테두리
+	Left Tab	왼쪽 탭
+	Legacy wireframe	이전 와이어프레임
+	Less Brightness	밝기 낮추기
+	Less Contrast	대비 낮추기
+	Lesson	수업
+	Letter Paper (8.5x11 in)	레터 용지(8.5x11인치)
+	Light appearance, switch to dark	밝은 모드, 어두운 모드로 전환
+	Light downward diagonal	밝은 하향 대각선
+	Light horizontal	밝은 가로선
+	Light through color to shade	밝은 색에서 색을 거쳐 음영으로
+	Light to color	밝은 색에서 색으로
+	Light upward diagonal	밝은 상향 대각선
+	Light vertical	밝은 세로선
+	Light/Dark appearance	밝은/어두운 모드
+	Line	선
+	Line Color	선 색
+	Line Spacing	줄 간격
+	Line spacing must be a number	줄 간격은 숫자여야 합니다
+	Line Spacing Options…	줄 간격 옵션…
+	Line type	선 종류
+	Line with Markers	표식이 있는 꺾은선형
+	Link…	링크…
+	List Commands	명령 목록
+	List Documents	문서 목록
+	List Slides to Reuse	다시 사용할 슬라이드 목록
+	Lock aspect ratio	가로 세로 비율 고정
+	Long Dash	긴 파선
+	Long dash	긴 파선
+	Long Dash Dot	긴 파선-점선
+	Look up	유의어 찾기
+	Loop continuously until 'Esc'	'Esc'를 누를 때까지 계속 반복
+	Loop de Loop	공중제비
+	Loop forever	계속 반복
+	Loop Until Next Sound	다음 소리까지 반복
+	Loop until Stopped	중지할 때까지 반복
+	Loops	고리
+	Loose	넓게
+	Manage Presentation	프레젠테이션 관리
+	Map	지도
+	Margins (pt)	여백(pt)
+	Mark all text in the presentation as:	프레젠테이션의 모든 텍스트를 다음으로 표시:
+	Mark as decorative	장식용으로 표시
+	Mark selected text as:	선택한 텍스트를 다음으로 표시:
+	Master Layout	마스터 레이아웃
+	Master Views	마스터 보기
+	Masters	마스터
+	Match case	대/소문자 구분
+	Match {n} of {total} on slide {slide} (notes).	슬라이드 {slide}에서 {total}개 중 {n}번째 일치 항목(노트).
+	Match {n} of {total} on slide {slide}.	슬라이드 {slide}에서 {total}개 중 {n}번째 일치 항목.
+	Material	재질
+	Matrix	행렬
+	Maximize content (else ensure fit)	콘텐츠 최대화(끄면 크기에 맞춤)
+	Meadow	초원
+	Measurement units	측정 단위
+	Measurement units:	측정 단위:
+	Media	미디어
+	Media control	미디어 컨트롤
+	Media controls	미디어 컨트롤
+	Media Info	미디어 정보
+	Media position	미디어 위치
+	Medium (960 px wide)	보통(너비 960픽셀)
+	Merge\nCells	셀\n병합
+	Merge\nShapes	도형\n병합
+	Merge Shapes	도형 병합
+	Metal	금속
+	Mirror type	미러 종류
+	Missing alternative text	대체 텍스트 없음
+	Missing slide title	슬라이드 제목 없음
+	Miter	마이터
+	Month names and AM/PM are listed for English. Other languages list the numeric date and 24-hour time.	영어는 월 이름과 AM/PM 형식을 표시하고, 다른 언어는 숫자 날짜와 24시간제 시간을 표시합니다.
+	More Brightness	밝기 높이기
+	More Colors… #	다른 색… #
+	More Columns…	단 더 보기…
+	More Contrast	대비 높이기
+	More presentations	프레젠테이션 더 보기
+	More templates	서식 파일 더 보기
+	More themes	테마 더 보기
+	Morning	아침
+	Morph	모핑
+	Motion Paths	이동 경로
+	Mouse Click	마우스를 클릭할 때
+	Mouse Over	마우스를 올릴 때
+	Move Guide	안내선 이동
+	Move Handle	핸들 이동
+	Move Insertion Point	커서 이동
+	Move Point	점 이동
+	Move Section	구역 이동
+	Move Section Down	구역을 아래로 이동
+	Move Section Up	구역을 위로 이동
+	Move Slide	슬라이드 이동
+	Multiple	배수
+	Mute	음소거
+	Narrow	좁게
+	Narrow horizontal	좁은 가로선
+	Narrow vertical	좁은 세로선
+	Neutron	중성자
+	New\nComment	새\n댓글
+	New\nSlide	새\n슬라이드
+	New\nWindow	새\n창
+	New Comment	새 댓글
+	New Photo Album…	새 사진 앨범…
+	New Presentation	새 프레젠테이션
+	New presentations	새 프레젠테이션
+	New show name:	새 쇼 이름:
+	New Slide	새 슬라이드
+	New Slide (⇧⌘N)	새 슬라이드(⇧⌘N)
+	New Text Box	새 텍스트 상자
+	New Window needs a slide	새 창을 열려면 슬라이드가 필요합니다
+	New Window needs an open presentation	새 창을 열려면 열려 있는 프레젠테이션이 필요합니다
+	Next Comment	다음 댓글
+	Next Slide	다음 슬라이드
+	Next slide	다음 슬라이드
+	Next Window	다음 창
+	Next ▶	다음 ▶
+	No accessibility issues found. People with disabilities should not have difficulty reading this document.	접근성 문제가 없습니다. 장애가 있는 사람도 이 문서를 어려움 없이 읽을 수 있습니다.
+	No Border	테두리 없음
+	No Color	색 없음
+	No comments.	댓글이 없습니다.
+	No contributor data was built into this copy.	이 빌드에는 기여자 정보가 포함되지 않았습니다.
+	No differences left.	남은 차이점이 없습니다.
+	No Fill	채우기 없음
+	No fill	채우기 없음
+	No Glow	광채 없음
+	No glow	광채 없음
+	No icons match.	일치하는 아이콘이 없습니다.
+	No line	선 없음
+	No model credits were built into this copy.	이 빌드에는 모델 크레딧이 포함되지 않았습니다.
+	No notes.	노트가 없습니다.
+	No Outline	윤곽선 없음
+	No pictures yet	아직 그림이 없습니다
+	No presentation is open.	열려 있는 프레젠테이션이 없습니다.
+	No recent presentations match “{query}”.	“{query}”와(과) 일치하는 최근 프레젠테이션이 없습니다.
+	No Recolor	다시 칠하기 안 함
+	No Reflection	반사 없음
+	No Shadow	그림자 없음
+	No shadow	그림자 없음
+	No slides.	슬라이드가 없습니다.
+	No Soft Edges	부드러운 가장자리 없음
+	No soft edges	부드러운 가장자리 없음
+	No synonyms for "{word}".	"{word}"의 유의어가 없습니다.
+	No themes or templates match “{query}”.	“{query}”와(과) 일치하는 테마나 서식 파일이 없습니다.
+	No Transform	변형 없음
+	No {lang} dictionary is installed, so only common misspellings are found. Put a Hunspell .aff/.dic pair in {folder}.	{lang} 사전이 설치되어 있지 않아 흔한 맞춤법 오류만 찾습니다. {folder}에 Hunspell .aff/.dic 파일 쌍을 넣으세요.
+	Nocturne	야상곡
+	Normal	기본
+	Not a copy of this presentation: slides are matched by position.	이 프레젠테이션의 사본이 아니므로 슬라이드를 위치로 맞춰 비교합니다.
+	Not saved yet	아직 저장되지 않음
+	Notes	노트
+	Notes\nMaster	노트\n마스터
+	Notes\nPage	노트\n페이지
+	Notes Master	노트 마스터
+	Notes Page	노트 페이지
+	Notes Pages	노트 페이지
+	Notes Placeholders	노트 개체 틀
+	Nothing to print: every slide in the range is hidden.	인쇄할 내용이 없습니다. 범위에 있는 슬라이드가 모두 숨겨져 있습니다.
+	nothing to print: no presentation is open	인쇄할 내용이 없습니다. 열려 있는 프레젠테이션이 없습니다
+	Nudge	미세 이동
+	Number must be a whole number from 1 to 16	번호는 1에서 16 사이의 정수여야 합니다
+	Number of columns:	열 수:
+	Number of rows:	행 수:
+	Number:	개수:
+	Numbered	번호 매기기
+	Numbering	번호 매기기
+	Object Color	개체 색
+	Objects	개체
+	Oblique bottom left	빗각 투영 왼쪽 아래
+	Oblique bottom right	빗각 투영 오른쪽 아래
+	Oblique top left	빗각 투영 왼쪽 위
+	Oblique top right	빗각 투영 오른쪽 위
+	Offset bottom	아래쪽 오프셋
+	Offset left	왼쪽 오프셋
+	Offset right	오른쪽 오프셋
+	Offset top	위쪽 오프셋
+	Offset X	X 오프셋
+	Offset Y	Y 오프셋
+	On Click	클릭할 때
+	On Click Of	클릭할 개체
+	On Click of {name}	{name}을(를) 클릭할 때
+	On Click of… (none)	클릭할 개체… (없음)
+	On Mouse Click	마우스를 클릭할 때
+	On-screen Show (16:10)	화면 슬라이드 쇼(16:10)
+	open a presentation first	먼저 프레젠테이션을 여세요
+	Open a presentation from a folder (Ctrl+O)	폴더에서 프레젠테이션 열기(Ctrl+O)
+	Open another window on this presentation	이 프레젠테이션을 다른 창에서 하나 더 열기
+	Open Arrow	열린 화살표
+	Open Data	데이터 열기
+	Open Dialog	대화 상자 열기
+	Open file location	파일 위치 열기
+	Open from	열 위치
+	Open Path	경로 열기
+	Open presenter window	발표자 도구 창 열기
+	Open Recovered Presentations	복구된 프레젠테이션 열기
+	Open source under MIT OR Apache-2.0. Not affiliated with Microsoft.	MIT OR Apache-2.0 라이선스의 오픈 소스입니다. Microsoft와 관련이 없습니다.
+	open the presentation to compare first	비교할 프레젠테이션을 먼저 여세요
+	Opened presentation	열려 있는 프레젠테이션
+	Opened the presentation as a PDF to print	인쇄할 수 있도록 프레젠테이션을 PDF로 열었습니다
+	Opening {name}…	{name} 여는 중…
+	Opens in PowerPoint and other presentation apps	PowerPoint 및 다른 프레젠테이션 앱에서 열 수 있습니다
+	Opens on any device with a PDF viewer	PDF 뷰어가 있는 모든 기기에서 열 수 있습니다
+	Orbit	궤도 회전
+	Order Objects	개체 순서
+	Ordinals (1st) with superscript	서수(1st)를 위 첨자로 바꾸기
+	Origami	종이접기
+	Orthographic front	정투영 정면
+	Other Sound…	다른 소리…
+	Out	바깥쪽으로
+	Outer	바깥쪽
+	Outer shadow	바깥쪽 그림자
+	Outline	개요
+	Outline\nView	개요\n보기
+	Outline (*.txt)	개요 (*.txt)
+	Outline (.txt)	개요 (.txt)
+	Outline View	개요 보기
+	Outline/RTF (*.rtf)	개요/RTF (*.rtf)
+	Outline/RTF (.rtf)	개요/RTF (.rtf)
+	Outlined diamond	윤곽선 다이아몬드
+	Outside Borders	바깥쪽 테두리
+	Oval ends	양쪽 끝에 타원
+	Overhead	OHP
+	Page Curl	페이지 넘기기
+	Page Number	페이지 번호
+	Page Setup…	페이지 설정…
+	Pan	화면 이동
+	Pane	창
+	Paper size	용지 크기
+	Paragraph…	단락…
+	Parallelogram	평행 사변형
+	Particles Out	입자가 흩어지며
+	Pass pictures to insert.photoAlbum	삽입할 그림을 insert.photoAlbum에 전달하세요
+	Paste (⌘V)	붙여넣기(⌘V)
+	Paste and Match Formatting	서식에 맞춰 붙여넣기
+	Paste Formatting	서식 붙여넣기
+	Paste or type an outline. Unindented lines become slide titles; tab-indented lines become bullets.	개요를 붙여넣거나 입력하세요. 들여쓰지 않은 줄은 슬라이드 제목이 되고, 탭으로 들여쓴 줄은 글머리 기호가 됩니다.
+	Paste Special…	선택하여 붙여넣기…
+	Path	경로
+	Pattern fill	패턴 채우기
+	Pause animated GIF	움직이는 GIF 일시 정지
+	PDF (*.pdf)	PDF (*.pdf)
+	PDF document (.pdf)	PDF 문서 (.pdf)
+	Peanut	땅콩
+	Peek In	살짝 들어오기
+	Peek Out	살짝 나가기
+	Peel Off	벗겨 내기
+	Pen Color	펜 색
+	Pen Style	펜 스타일
+	Pen Weight	펜 두께
+	Pens	펜
+	Percent:	퍼센트:
+	Perspective above	원근감 위
+	Perspective above left facing	원근감 위, 왼쪽 향함
+	Perspective above right facing	원근감 위, 오른쪽 향함
+	Perspective below	원근감 아래
+	Perspective contrasting left facing	대비되는 원근감, 왼쪽 향함
+	Perspective contrasting right facing	대비되는 원근감, 오른쪽 향함
+	Perspective front	원근감 정면
+	Perspective heroic extreme left facing	매우 극적인 원근감, 왼쪽 향함
+	Perspective heroic extreme right facing	매우 극적인 원근감, 오른쪽 향함
+	Perspective heroic left facing	극적인 원근감, 왼쪽 향함
+	Perspective heroic right facing	극적인 원근감, 오른쪽 향함
+	Perspective left	원근감 왼쪽
+	Perspective relaxed	완만한 원근감
+	Perspective relaxed moderately	적당히 완만한 원근감
+	Perspective right	원근감 오른쪽
+	Perspective shadow	원근 그림자
+	Photo\nAlbum	사진\n앨범
+	Photo Album	사진 앨범
+	Photo Album options	사진 앨범 옵션
+	Photo Album…	사진 앨범…
+	Pick a design for this slide. Ideas are generated on your device.	이 슬라이드에 쓸 디자인을 고르세요. 아이디어는 이 기기에서 만들어집니다.
+	Pick a graphic; type one item per line.	그래픽을 고르고 한 줄에 항목을 하나씩 입력하세요.
+	picking a Diagram picture needs the desktop app	다이어그램 그림을 고르려면 데스크톱 앱이 필요합니다
+	Picture	그림
+	Picture (PNG)	그림(PNG)
+	Picture Border	그림 테두리
+	Picture Corrections	그림 수정
+	Picture Format	그림 서식
+	Picture from File…	파일에서 그림 삽입…
+	Picture layout	그림 레이아웃
+	Picture or texture fill	그림 또는 질감 채우기
+	Picture source	그림 원본
+	Picture Style Gallery	그림 스타일 갤러리
+	Picture Styles	그림 스타일
+	Pictures	그림
+	Pictures are already at or below that resolution	그림이 이미 이 해상도 이하입니다
+	Pictures in album	앨범의 그림
+	Pie	원형
+	Pitch	피치
+	Placeholders	개체 틀
+	Plaid	체크무늬
+	Plan\nBuild\nLaunch	계획\n제작\n출시
+	Plastic	플라스틱
+	Play Across Slides	슬라이드가 바뀌어도 계속 재생
+	Play animated GIF	움직이는 GIF 재생
+	Play from\nCurrent Slide	현재 슬라이드부터\n재생
+	Play from\nStart	처음부터\n재생
+	Play from Current Slide	현재 슬라이드부터 재생
+	Play from Start	처음부터 재생
+	Play Full Screen	전체 화면으로 재생
+	Play Narrations	내레이션 재생
+	Play or pause media	미디어 재생 또는 일시 정지
+	Play the shape's media	도형의 미디어 재생
+	Play this slide's animations on the canvas	이 슬라이드의 애니메이션을 캔버스에서 재생
+	Play this slide's transition	이 슬라이드의 전환 효과 재생
+	Play/Pause	재생/일시 정지
+	Play/Pause GIF	GIF 재생/일시 정지
+	Playback	재생
+	Plus	더하기
+	PNG images (all slides)	PNG 이미지(모든 슬라이드)
+	PNG images (current slide)	PNG 이미지(현재 슬라이드)
+	PNG Picture (*.png)	PNG 그림 (*.png)
+	Point Type	점 종류
+	Points	점
+	Polished	광택
+	Popup blocked. Allow popups, then click to retry.	팝업이 차단되었습니다. 팝업을 허용한 뒤 클릭하여 다시 시도하세요.
+	Portrait (9:16)	세로(9:16)
+	Portrait Orientation	세로 방향
+	Position and Size	위치 및 크기
+	Position Objects	개체 위치
+	Post	게시
+	Poster Frame	포스터 프레임
+	Powder	파우더
+	PowerPoint Presentation (*.pptx)	PowerPoint 프레젠테이션 (*.pptx)
+	PowerPoint Presentation (.pptx)	PowerPoint 프레젠테이션 (.pptx)
+	Present	발표
+	Presentation themes	프레젠테이션 테마
+	Presentation Views	프레젠테이션 보기
+	Presentations	프레젠테이션
+	Presentations and slide shows, rebuilt from scratch in pure Rust.	순수 Rust로 처음부터 새로 만든 프레젠테이션 및 슬라이드 쇼 앱입니다.
+	Presentations you open show up here. Use Open to browse for one.	열어 본 프레젠테이션이 여기에 표시됩니다. 열기를 눌러 파일을 찾아보세요.
+	Presented by a speaker (full screen)	발표자가 진행(전체 화면)
+	Presenter\nView	발표자\n도구
+	Presenter popup was blocked. Use Open presenter window to retry.	발표자 도구 팝업이 차단되었습니다. 다시 시도하려면 발표자 도구 창 열기를 사용하세요.
+	Presenter View	발표자 도구
+	Presenter View — DeckCraft	발표자 도구 — Deckvisor
+	Presenter window is closed.	발표자 도구 창이 닫혔습니다.
+	Presenter window is unavailable.	발표자 도구 창을 사용할 수 없습니다.
+	Presenter window update exceeds the message size limit.	발표자 도구 창 업데이트가 메시지 크기 제한을 넘었습니다.
+	Preset gradients	미리 설정된 그라데이션
+	Prestige	프레스티지
+	Preview Animations	애니메이션 미리 보기
+	Previewing animations	애니메이션 미리 보는 중
+	Previous Comment	이전 댓글
+	Previous Slide	이전 슬라이드
+	Print (220 ppi): excellent quality on most printers and screens	인쇄(220ppi): 대부분의 프린터와 화면에서 매우 좋은 품질
+	Print All Slides	모든 슬라이드 인쇄
+	Print Current Slide	현재 슬라이드 인쇄
+	Print Hidden Slides	숨겨진 슬라이드 인쇄
+	Print layout	인쇄 레이아웃
+	Print layout:	인쇄 레이아웃:
+	Print range	인쇄 범위
+	Print them for your audience	인쇄해서 청중에게 나누어 주세요
+	Process	프로세스
+	Product Information	제품 정보
+	Program:	프로그램:
+	Promote	수준 올리기
+	Proofing	교정
+	pt	pt
+	Pulse	펄스
+	Push	밀기
+	Put a picture in the selected node's picture placeholder	선택한 노드의 그림 개체 틀에 그림을 넣습니다
+	Quarterly	분기 보고서
+	Quick\nStyles	빠른\n스타일
+	Quick Access Toolbar	빠른 실행 도구 모음
+	Quick Styles	빠른 스타일
+	Radar	방사형
+	Radial light to shade	방사형, 밝은 색에서 음영으로
+	Random Bars	무작위 막대
+	Reading\nView	읽기용\n보기
+	Reading the file: {seconds} s	파일을 읽는 중: {seconds}초
+	Reading View	읽기용 보기
+	Recolor	다시 칠하기
+	Recolor Gallery	다시 칠하기 갤러리
+	Record	녹화
+	Recording narration needs audio capture (coming soon)	내레이션을 녹음하려면 오디오 캡처가 필요합니다(준비 중)
+	Recover Unsaved Presentations	저장하지 않은 프레젠테이션 복구
+	Recovered Presentations	복구된 프레젠테이션
+	Red Pen	빨간색 펜
+	Reflection	반사
+	Regroup	다시 그룹화
+	Rehearse\nTimings	예행\n연습
+	Rehearse Timings	예행 연습
+	Reject	거부
+	Reject All ({n})	모두 거부({n})
+	Reject Revision	변경 내용 거부
+	Relationship	관계
+	Relaxed inset	완만한 안쪽 모서리
+	Remove\nBackground	배경\n제거
+	Remove All Animations	모든 애니메이션 제거
+	Remove All Sections	모든 구역 제거
+	Remove Animation	애니메이션 제거
+	Remove bullets and numbering	글머리 기호 및 번호 매기기 제거
+	Remove from Quick Access Toolbar	빠른 실행 도구 모음에서 제거
+	Remove from Recent	최근 항목에서 제거
+	Remove Less (tighter)	덜 제거(좁게)
+	Remove More (looser)	더 제거(넓게)
+	Remove Section	구역 제거
+	Remove Section & Slides	구역 및 슬라이드 제거
+	Remove Section && Slides	구역 및 슬라이드 제거
+	Remove Shape	도형 제거
+	Remove stop	중지점 제거
+	Remove the picture style	그림 스타일 제거
+	Rename Layout	레이아웃 이름 바꾸기
+	Rename Section	구역 이름 바꾸기
+	Rename Section…	구역 이름 바꾸기…
+	Rename Slide	슬라이드 이름 바꾸기
+	Render Slide	슬라이드 렌더링
+	Reopen	다시 열기
+	Reorder Animation	애니메이션 순서 바꾸기
+	Reorder Objects	개체 순서 바꾸기
+	Repeated word	반복된 단어
+	Replace All	모두 바꾸기
+	Replace Font	글꼴 바꾸기
+	Replace Fonts	글꼴 바꾸기
+	Replace Fonts…	글꼴 바꾸기…
+	Replace fractions (1/2) with fraction characters (½)	분수(1/2)를 분수 문자(½)로 바꾸기
+	Replace straight quotes with smart quotes	곧은 따옴표를 둥근 따옴표로 바꾸기
+	Replace text as you type	입력할 때 텍스트 바꾸기
+	Replace with:	바꿀 내용:
+	Replaced “{font}” with “{replacement}”.	“{font}”을(를) “{replacement}”(으)로 바꿨습니다.
+	Replacements	바꾸기 목록
+	Replace…	바꾸기…
+	Reply…	답글…
+	Rescan Installed Fonts	설치된 글꼴 다시 검색
+	Reset 3-D	3차원 재설정
+	Reset Background	배경 재설정
+	Reset Crop	자르기 재설정
+	Reset Effects	효과 재설정
+	Reset Picture	그림 재설정
+	Reset Slide	슬라이드 재설정
+	Reset Slide Background	슬라이드 배경 재설정
+	Reset Style	스타일 재설정
+	Reset to Defaults	기본값으로 재설정
+	Resize shape to fit text	텍스트에 맞게 도형 크기 조정
+	Resolve	해결
+	Resolve Thread	댓글 스레드 해결
+	Resume	다시 시작
+	Return	돌아가기
+	Return to the audience window to resume the connection.	연결을 다시 시작하려면 청중 창으로 돌아가세요.
+	Reuse Slides	슬라이드 다시 사용
+	Reuse Slides (Keep Source Formatting)…	슬라이드 다시 사용(원본 서식 유지)…
+	Reuse Slides needs the desktop app	슬라이드를 다시 사용하려면 데스크톱 앱이 필요합니다
+	Reuse Slides…	슬라이드 다시 사용…
+	Reveal	드러내기
+	Revisions	변경 내용
+	Rewind after Playing	재생 후 되감기
+	Ribbon Tab	리본 탭
+	Riblet	잔홈
+	Right Border	오른쪽 테두리
+	Right Tab	오른쪽 탭
+	Right Triangle	직각 삼각형
+	Right-click any ribbon button to add it.	리본 단추를 마우스 오른쪽 단추로 클릭하면 추가할 수 있습니다.
+	Right-to-Left Text Direction	오른쪽에서 왼쪽 텍스트 방향
+	Ripple	잔물결
+	Rise Up	솟아오르기
+	Rotate all text 270°	텍스트를 270° 회전
+	Rotate all text 90°	텍스트를 90° 회전
+	Rotate Left	왼쪽으로 회전
+	Rotate Left 90°	왼쪽으로 90° 회전
+	Rotate or Flip	회전 또는 뒤집기
+	Rotate Right	오른쪽으로 회전
+	Rotate Right 90°	오른쪽으로 90° 회전
+	Rotate with shape	도형과 함께 회전
+	Rotation (°):	회전(°):
+	Rotation {rot}°, brightness {brightness}, contrast {contrast}	회전 {rot}°, 밝기 {brightness}, 대비 {contrast}
+	Round	원형
+	Round Dot	둥근 점선
+	Round dot	둥근 점선
+	Rounded	둥근 모서리
+	Rows & Columns	행 및 열
+	Run program:	프로그램 실행:
+	S Curve 1	S자 곡선 1
+	S Curve 2	S자 곡선 2
+	Sample deck: Northern Lights	예제 프레젠테이션: 북극광
+	Saturation {pct}	채도 {pct}
+	Saturation {pct}%	채도 {pct}%
+	Save as Template…	서식 파일로 저장…
+	Save as type	파일 형식
+	Save AutoRecover Information	자동 복구 정보 저장
+	Save to Data	데이터로 저장
+	Save to the page	페이지에 저장
+	Saved {name}	{name}을(를) 저장했습니다
+	Saving a copy needs a file picker, which this window doesn't have.	사본을 저장하려면 파일 선택기가 필요하지만 이 창에는 없습니다.
+	Scale Height	높이 비율
+	Scale height	높이 비율
+	Scale height (%):	높이 비율(%):
+	Scale Width	너비 비율
+	Scale width	너비 비율
+	Scale width (%):	너비 비율(%):
+	Scale X	X 배율
+	Scale Y	Y 배율
+	Scatter	분산형
+	Scheme name	색 구성표 이름
+	Screenshot	스크린샷
+	Screenshot (not available yet)	스크린샷(아직 사용할 수 없음)
+	ScreenTip:	화면 설명:
+	Scroll ribbon left	리본을 왼쪽으로 스크롤
+	Scroll ribbon right	리본을 오른쪽으로 스크롤
+	Search commands	명령 검색
+	Search commands (⇧⌘P)	명령 검색(⇧⌘P)
+	Search commands…	명령 검색…
+	Search for a file	파일 검색
+	Search for a word	단어 검색
+	Search for themes and templates	테마 및 서식 파일 검색
+	Search icons	아이콘 검색
+	Seconds per slide:	슬라이드당 시간(초):
+	Seconds per slide: enter {min} to {max}	슬라이드당 시간(초): {min}에서 {max} 사이로 입력하세요
+	Section	구역
+	Section Zoom	구역 확대/축소
+	Seek	탐색
+	Segment Type	선분 종류
+	Select a chart first.	먼저 차트를 선택하세요.
+	Select a Diagram graphic to edit its text.	텍스트를 편집할 다이어그램 그래픽을 선택하세요.
+	Select a picture to rotate it or change brightness and contrast	그림을 선택하면 회전하거나 밝기와 대비를 바꿀 수 있습니다
+	Select a shape to format it.	서식을 지정할 도형을 선택하세요.
+	Select a SmartArt graphic to edit its text.	텍스트를 편집할 SmartArt 그래픽을 선택하세요.
+	Select a word on the slide, or type one above.	슬라이드에서 단어를 선택하거나 위에 입력하세요.
+	Select All Text	모든 텍스트 선택
+	Select an object on the slide and add an animation from the Animations tab.	슬라이드에서 개체를 선택하고 애니메이션 탭에서 애니메이션을 추가하세요.
+	Select Cells	셀 선택
+	Select None	선택 안 함
+	Select Paragraph	단락 선택
+	Select Slide Range	슬라이드 범위 선택
+	Select Slides	슬라이드 선택
+	Select Text	텍스트 선택
+	Select Word	단어 선택
+	Selected text	선택한 텍스트
+	Selection\nPane	선택\n창
+	Selection Pane	선택 창
+	Selection Pane…	선택 창…
+	Send\nBackward	뒤로\n보내기
+	Sentence case.	문장식 대소문자.
+	Set as Default Shape	기본 도형으로 설정
+	Set Guides	안내선 설정
+	Set Text	텍스트 설정
+	Set Transparent Color	투명한 색 설정
+	Set Transparent Color: click the colour in the picture (Esc cancels)	투명한 색 설정: 그림에서 색을 클릭하세요(Esc로 취소)
+	Set Up	설정
+	Set Up\nSlide Show	슬라이드 쇼\n설정
+	Set Up Show…	쇼 설정…
+	Set Up Slide Show	슬라이드 쇼 설정
+	Set Up Slide Show…	슬라이드 쇼 설정…
+	Set Zoom	확대/축소 설정
+	Several slides on each page of a PDF	PDF의 각 페이지에 슬라이드를 여러 장 넣습니다
+	Shading	음영
+	Shape\nStyles	도형\n스타일
+	Shape Effects	도형 효과
+	Shape Fill	도형 채우기
+	Shape Format	도형 서식
+	Shape Gallery	도형 갤러리
+	Shape Outline	도형 윤곽선
+	Shape Styles	도형 스타일
+	Shapes	도형
+	Shingle	지붕널
+	Show\nComments	댓글\n표시
+	Show Comments	댓글 표시
+	Show Media Controls	미디어 컨트롤 표시
+	Show Slide	슬라이드 표시
+	Show smart guides	스마트 안내선 표시
+	Show type	쇼 형식
+	Show without animation	애니메이션 없이 표시
+	Show without narration	내레이션 없이 표시
+	Show/Hide	표시/숨기기
+	Shred	파쇄하기
+	Shrink & Turn	작아지며 회전
+	Shrink text on overflow	넘치는 텍스트 축소
+	Simple Fill	단순 채우기
+	Simple, white	단순형, 흰색
+	Sine Wave	사인파
+	Single	한 줄
+	Single Left	한 장 왼쪽으로
+	Single Right	한 장 오른쪽으로
+	Sink Down	가라앉기
+	Size & Properties	크기 및 속성
+	Size (% of text)	크기(텍스트 대비 %)
+	Size (% of text):	크기(텍스트 대비 %):
+	size (pt)	크기(pt)
+	Size and Position	크기 및 위치
+	Size and Position…	크기 및 위치…
+	Slate	점판암
+	Slide	슬라이드
+	Slide\nMaster	슬라이드\n마스터
+	Slide\nNumber	슬라이드\n번호
+	Slide\nSize	슬라이드\n크기
+	Slide\nSorter	여러 슬라이드\n보기
+	Slide background fill	슬라이드 배경 채우기
+	Slide canvas	슬라이드 캔버스
+	Slide Image	슬라이드 이미지
+	Slide inserted after {slide}	슬라이드 {slide} 뒤에 슬라이드 삽입됨
+	Slide Master	슬라이드 마스터
+	Slide Number	슬라이드 번호
+	Slide number	슬라이드 번호
+	Slide pasteboard	슬라이드 작업 영역
+	Slide Show	슬라이드 쇼
+	Slide show	슬라이드 쇼
+	Slide show controls	슬라이드 쇼 컨트롤
+	Slide show pasteboard	슬라이드 쇼 작업 영역
+	Slide Size	슬라이드 크기
+	Slide Sorter	여러 슬라이드 보기
+	Slide text	슬라이드 텍스트
+	Slide timings recorded.	슬라이드 타이밍을 기록했습니다.
+	Slide title	슬라이드 제목
+	Slide Zoom	슬라이드 확대/축소
+	Slide {number}	슬라이드 {number}
+	Slide {n}	슬라이드 {n}
+	Slide {n} of {N}	슬라이드 {n}/{N}
+	Slide {n} of {total}	슬라이드 {n}/{total}
+	Slide {n}: {issue}	슬라이드 {n}: {issue}
+	Slide {n}: {issue} — {name}	슬라이드 {n}: {issue} — {name}
+	Slide {n}: “{word}”	슬라이드 {n}: “{word}”
+	Slide {slide}   Total {total}	슬라이드 {slide}   전체 {total}
+	Slide {slide} changed	슬라이드 {slide} 변경됨
+	Slide {slide} deleted	슬라이드 {slide} 삭제됨
+	Slide {slide} of {count}	슬라이드 {slide}/{count}
+	Slides	슬라이드
+	Slides (e.g. 1,3,5):	슬라이드(예: 1,3,5):
+	Slides From	슬라이드 가져오기
+	Slides from Outline	개요에서 슬라이드 만들기
+	Slides from Outline…	개요에서 슬라이드 만들기…
+	Slides Per\nPage: {n}	페이지당\n슬라이드 수: {n}
+	Slides per Handout Page	유인물 페이지당 슬라이드 수
+	Slides per page	페이지당 슬라이드 수
+	Slides sized for:	슬라이드 용도:
+	Slides:	슬라이드:
+	Slides: choose a range from 1 to {n}	슬라이드: 1에서 {n} 사이의 범위를 선택하세요
+	Slide…	슬라이드…
+	Slope	비스듬한 모서리
+	Small (640 px wide)	작게(너비 640픽셀)
+	Small caps	작은 대문자
+	Small checkerboard	작은 바둑판무늬
+	Small confetti	작은 색종이
+	Small grid	작은 눈금
+	Smaller PDF (150 DPI)	작은 PDF(150DPI)
+	SmartArt Design	SmartArt 디자인
+	SmartArt items	SmartArt 항목
+	SmartArt Styles	SmartArt 스타일
+	SmartArt text	SmartArt 텍스트
+	Smooth Corners	부드러운 모서리
+	Smooth Point	부드러운 점
+	Smoothly	부드럽게
+	Snap	맞추기
+	Snap objects to grid	개체를 눈금에 맞추기
+	Snap objects to other objects	개체를 다른 개체에 맞추기
+	Soft edge	부드러운 가장자리
+	Soft Edges	부드러운 가장자리
+	Soft round	부드럽고 둥근 모서리
+	Softmetal	부드러운 금속
+	Solid	실선
+	Solid diamond	채운 다이아몬드
+	Solid fill	단색 채우기
+	Solid line	실선
+	Sound	소리
+	Sound:	소리:
+	Source on GitHub	GitHub의 소스 코드
+	Spacing (in):	간격(인치):
+	Spacing (pt):	간격(pt):
+	Spacing after	뒤 간격
+	Spacing after must be a number	뒤 간격은 숫자여야 합니다
+	Spacing before	앞 간격
+	Spacing before must be a number	앞 간격은 숫자여야 합니다
+	Spacing must be from 0 to 22 inches	간격은 0에서 22인치 사이여야 합니다
+	Special indent must be a number of inches	특수 들여쓰기는 인치 단위 숫자여야 합니다
+	Specify the company	회사 지정
+	Specify the subject	주제 지정
+	Spelling Dictionary	맞춤법 사전
+	Spelling is checked for languages marked (dictionary).	(사전) 표시가 있는 언어는 맞춤법을 검사합니다.
+	Sphere	구
+	Spin	회전
+	Spinner	맴돌기
+	Spiral Left	왼쪽 나선
+	Spiral Right	오른쪽 나선
+	Split\nCells	셀\n나누기
+	Split Cells	셀 나누기
+	Spring	스프링
+	Square (1:1)	정사각형(1:1)
+	Square Dot	사각 점선
+	Stacked	세로로 쌓기
+	Stacked Area	누적 영역형
+	Stacked Bar	누적 가로 막대형
+	Stacked Column	누적 세로 막대형
+	Stacked Line	누적 꺾은선형
+	Stairs Down	아래로 계단
+	Standard (4:3)	표준(4:3)
+	Standard Colors	표준 색
+	Start	시작
+	Start After Previous	이전 효과 다음에 시작
+	Start at	시작 번호
+	Start Automatically	자동으로 시작
+	Start from Beginning	처음부터 시작
+	Start On Click	클릭할 때 시작
+	Start Slide Show	슬라이드 쇼 시작
+	Start time (s):	시작 시간(초):
+	Start With Previous	이전 효과와 함께 시작
+	Start:	시작:
+	Starter Templates	기본 제공 서식 파일
+	Starter templates	기본 제공 서식 파일
+	Stealth	날카로운 화살표
+	Stealth end	끝에 날카로운 화살표
+	Still opening {name}	{name} 여는 중(계속)
+	Stock	주식형
+	Stop color	중지점 색
+	Stop Editing Text	텍스트 편집 끝내기
+	Stopped opening {name}	{name} 열기를 중지했습니다
+	Straight Point	직선 점
+	Straight Segment	직선 선분
+	Strips	줄무늬
+	Style {n}	스타일 {n}
+	Subtle	은은한 효과
+	Subtle Effect	은은한 효과
+	Summary Zoom	요약 확대/축소
+	Sunrise	해돋이
+	Sunset	해넘이
+	Surface	표면형
+	Swedish	스웨덴어
+	Switch	교대하기
+	Swivel	축 회전
+	Swoosh	휙 돌기
+	Symbols	기호
+	Synonyms	유의어
+	System language	시스템 언어
+	Tab stop position (in):	탭 위치(인치):
+	Tab stops:	탭 위치:
+	Table Design	표 디자인
+	Table Eraser	표 지우개
+	Table Layout	표 레이아웃
+	Table Style Options	표 스타일 옵션
+	Table Styles	표 스타일
+	Table…	표…
+	Tabs…	탭…
+	Task Pane	작업창
+	Teardrop	눈물방울
+	Teeter	흔들기
+	Templates	서식 파일
+	Text\nBox	텍스트\n상자
+	Text\nPane	텍스트\n창
+	Text Box	텍스트 상자
+	Text Box Margins	텍스트 상자 여백
+	Text box:	텍스트 상자:
+	Text boxes have no picture options	텍스트 상자에는 그림 옵션이 없습니다
+	Text Direction	텍스트 방향
+	Text Effects	텍스트 효과
+	Text Fill	텍스트 채우기
+	Text Highlight Color	텍스트 강조 색
+	Text is longer than 400 characters	텍스트가 400자를 넘습니다
+	Text Options	텍스트 옵션
+	Text Outline	텍스트 윤곽선
+	Text Pane	텍스트 창
+	Text ruler	텍스트 눈금자
+	Text Shadow	텍스트 그림자
+	Text Transform	텍스트 변형
+	Text Transparency	텍스트 투명도
+	That file is empty	파일이 비어 있습니다
+	That picture is larger than 32 MB	그림이 32MB보다 큽니다
+	The audience window has closed.	청중 창이 닫혔습니다.
+	The audience window is not responding.	청중 창이 응답하지 않습니다.
+	The current slide as a compressed picture	현재 슬라이드를 압축된 그림으로 저장합니다
+	The current slide as a picture	현재 슬라이드를 그림으로 저장합니다
+	The Eyedropper takes colours from a slide	스포이트는 슬라이드에서 색을 가져옵니다
+	The file was not saved	파일이 저장되지 않았습니다
+	The people and models who built DeckCraft.	Deckvisor를 만든 사람들과 모델입니다.
+	The picture list is invalid	그림 목록이 올바르지 않습니다
+	The presentation has no sections. Add one with Home › Section.	프레젠테이션에 구역이 없습니다. 홈 › 구역에서 추가하세요.
+	The presentation keeps its own file	프레젠테이션 원본 파일은 그대로 남습니다
+	The slide titles and bullet text as plain text	슬라이드 제목과 글머리 기호 텍스트를 일반 텍스트로 저장합니다
+	The slide titles and bullet text for word processors	슬라이드 제목과 글머리 기호 텍스트를 워드 프로세서용으로 저장합니다
+	The spelling check is complete. No issues found.	맞춤법 검사를 마쳤습니다. 문제가 없습니다.
+	The web build inserts album pictures from data passed to insert.photoAlbum	웹 버전에서는 insert.photoAlbum에 전달된 데이터로 앨범 그림을 삽입합니다
+	Theme Colors	테마 색
+	Theme Gallery	테마 갤러리
+	Themes	테마
+	Themes (whole presentation)	테마(전체 프레젠테이션)
+	There are no unsaved changes.	저장하지 않은 변경 내용이 없습니다.
+	There are no unsaved presentations to recover	복구할 저장하지 않은 프레젠테이션이 없습니다
+	Thesaurus	유의어 사전
+	Thick Thin	굵고 얇은 선
+	Thin Thick	얇고 굵은 선
+	This Document	현재 문서
+	This presentation has never been saved.	이 프레젠테이션은 아직 저장된 적이 없습니다.
+	This presentation has no custom shows (Slide Show ▸ Custom Slide Show).	이 프레젠테이션에는 사용자 지정 쇼가 없습니다(슬라이드 쇼 ▸ 사용자 지정 슬라이드 쇼).
+	This presentation has no custom shows.	이 프레젠테이션에는 사용자 지정 쇼가 없습니다.
+	This presentation has unsaved changes. Revert goes back to the saved file.	이 프레젠테이션에 저장하지 않은 변경 내용이 있습니다. 되돌리기를 누르면 저장된 파일 상태로 돌아갑니다.
+	This slide has no animations	이 슬라이드에는 애니메이션이 없습니다
+	This slide has no title placeholder.	이 슬라이드에는 제목 개체 틀이 없습니다.
+	Three a page leaves lines for notes	페이지당 3장으로 하면 노트를 적을 줄이 생깁니다
+	Three pt	3점 조명
+	Through Black	검은 화면을 거쳐
+	Tick at least one slide to insert	삽입할 슬라이드를 하나 이상 선택하세요
+	Tight	좁게
+	Tile picture as texture	그림을 질감으로 바둑판식 배열
+	Timing	타이밍
+	Timing bar {n}	타이밍 막대 {n}
+	To slide:	끝 슬라이드:
+	tOGGLE cASE	대/소문자 전환
+	Top bevel	위쪽 베벨
+	Top Border	위쪽 테두리
+	Top left	왼쪽 위
+	Top Left Corner	왼쪽 위 모서리
+	Top right	오른쪽 위
+	Total Row	요약 행
+	Transition	전환
+	Transition Gallery	전환 갤러리
+	Transition to This Slide	이 슬라이드로 전환
+	Transitions	전환
+	Translation needs a language model (not bundled)	번역하려면 언어 모델이 필요합니다(포함되어 있지 않음)
+	Translucent powder	반투명 파우더
+	Transparent background	투명 배경
+	Trapezoid	사다리꼴
+	Trellis	격자 울타리
+	Trigger	트리거
+	Trim	자르기
+	Trim Media	미디어 자르기
+	Triple	삼중선
+	Turns	꺾기
+	Two pt	2점 조명
+	Type an equation in linear form (e.g. a^2+b^2=c^2, x=(-b±√(b^2-4ac))/2a).	수식을 선형 형식으로 입력하세요(예: a^2+b^2=c^2, x=(-b±√(b^2-4ac))/2a).
+	Type and organise the diagram's text	다이어그램의 텍스트를 입력하고 정리합니다
+	Type Text	텍스트 입력
+	Type the text for the new text box	새 텍스트 상자에 넣을 텍스트를 입력하세요
+	Type your text here	여기에 텍스트를 입력하세요
+	Uncover	걷어 내기
+	Update automatically	자동으로 업데이트
+	updates are handled by the browser: reload the page	업데이트는 브라우저에서 처리합니다. 페이지를 새로 고치세요
+	Upward diagonal	상향 대각선
+	URL…	URL…
+	Use Destination Theme	대상 테마 사용
+	Use Timings	타이밍 사용
+	Use timings, if present	타이밍이 있으면 사용
+	User Information	사용자 정보
+	Variant Gallery	테마 변형 갤러리
+	Variants	테마 변형
+	Vertical (in):	세로(인치):
+	Vertical alignment	세로 맞춤
+	Vertical Figure 8	세로 8자
+	Vertical In	세로 안쪽으로
+	Very Loose	매우 넓게
+	Very loose	매우 넓게
+	Very Tight	매우 좁게
+	Very tight	매우 좁게
+	Video Format	비디오 서식
+	Video from File…	파일에서 비디오 삽입…
+	Volume	볼륨
+	Vortex	소용돌이
+	Waiting for the audience window…	청중 창을 기다리는 중…
+	Warm matte	따뜻한 무광
+	Waterfall	폭포형
+	Wave	물결
+	Wavy	물결선
+	Weave	직물
+	Web (150 ppi): good for web pages and projectors	웹(150ppi): 웹 페이지와 프로젝터에 적합
+	Web Page or File	웹 페이지 또는 파일
+	Wedge	쐐기
+	Wheel	바퀴
+	White on	흰 화면 켜짐
+	White Outline	흰색 윤곽선
+	Whole presentation	전체 프레젠테이션
+	Whoosh	휙 소리
+	Wide	넓게
+	Wide downward diagonal	넓은 하향 대각선
+	Wide upward diagonal	넓은 상향 대각선
+	Widescreen (13.333x7.5 in)	와이드스크린(13.333x7.5인치)
+	Widescreen (16:9)	와이드스크린(16:9)
+	Width (cm):	너비(cm):
+	Width (in):	너비(인치):
+	Width (pixels):	너비(픽셀):
+	Width (pt):	너비(pt):
+	Width (px):	너비(px):
+	Width ({abbr}):	너비({abbr}):
+	Width: 	너비: 
+	Width: enter {min} to {max} pixels	너비: {min}에서 {max}픽셀 사이로 입력하세요
+	Wind	바람
+	Window status bar	창 상태 표시줄
+	Window title bar	창 제목 표시줄
+	Wipe	닦아 내기
+	With	바꿀 내용
+	With Previous	이전 효과와 함께
+	With:	바꿀 내용:
+	Word	단어
+	WordArt style {n}	WordArt 스타일 {n}
+	Wrap Text in Shape	도형 안에서 텍스트 줄 바꿈
+	Wrap text in shape	도형 안에서 텍스트 줄 바꿈
+	X Rotation	X 회전
+	Y Rotation	Y 회전
+	Your changes will be lost if you don't save them.	저장하지 않으면 변경 내용이 사라집니다.
+	Your name (comments)	사용자 이름(댓글)
+	Your name (comments):	사용자 이름(댓글):
+	Z Rotation	Z 회전
+	Zig zag	지그재그
+	Zigzag	지그재그
+	Zoom and Rotate	확대/축소하며 회전
+	Zoom level	확대/축소 수준
+	Zoom on	확대 켜짐
+	Zoom to	확대/축소 배율
+	Zoom…	확대/축소…
+	{char}  Bullet	{char}  글머리 기호
+	{color} hex	{color} 16진수
+	{kind} (click to change)	{kind}(클릭하여 변경)
+	{label} color	{label} 색
+	{label} value	{label} 값
+	{language} (not checked)	{language}(검사 안 함)
+	{name}  (dictionary)	{name}  (사전)
+	{name} (opened presentation)	{name}(열려 있는 프레젠테이션)
+	{name} options	{name} 옵션
+	{name} Slide Master	{name} 슬라이드 마스터
+	{n} pt glow	{n}pt 광채
+	{path} — this file can't be found	{path} — 이 파일을 찾을 수 없습니다
+	{radius} pt glow	{radius}pt 광채
+	{radius} pt soft edges	{radius}pt 부드러운 가장자리
+	“{font}” isn't used explicitly.	“{font}”은(는) 명시적으로 사용되지 않았습니다.
+	“{name}”	“{name}”
+	“{name}” is not available yet.	“{name}”은(는) 아직 사용할 수 없습니다.
+	■ Stop	■ 중지
+	▶ Play All	▶ 모두 재생
+	▶ Play From	▶ 여기부터 재생
+	◀ Previous	◀ 이전
+	◉ on	◉ 켜짐
+	★ {kind}	★ {kind}
+	✏ on	✏ 켜짐
+@plural	First {n} slide|First {n} slides	처음 슬라이드 {n}장
+@plural	Inserted {n} slide|Inserted {n} slides	슬라이드 {n}장을 삽입했습니다
+@plural	Replaced {n} occurrence.|Replaced {n} occurrences.	{n}개를 바꿨습니다.
+@plural	{name} ({n} slide)|{name} ({n} slides)	{name}(슬라이드 {n}장)
+@plural	{n} Column|{n} Columns	{n}단
+@plural	{n} contributor|{n} contributors	기여자 {n}명
+@plural	{n} presentation|{n} presentations	프레젠테이션 {n}개
+@plural	{n} Slide|{n} Slides	슬라이드 {n}장
+dash style	Dash	파선

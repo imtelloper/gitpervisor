@@ -6,6 +6,11 @@
       "binaries/figvisor",
       "binaries/filmvisor",
       "binaries/pdfvisor"
-    ]
+    ],
+    "resources": {
+      "office-apps/sheetvisor/*": "office-apps/sheetvisor",
+      "office-apps/wordvisor/*": "office-apps/wordvisor",
+      "office-apps/deckvisor/*": "office-apps/deckvisor"
+    }
   }
 }

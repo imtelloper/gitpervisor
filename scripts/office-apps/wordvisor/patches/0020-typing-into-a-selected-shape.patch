@@ -1,0 +1,126 @@
+A shape is selected once it is inserted, and the first letter typed then deleted it. The text goes into the shape now, in the middle and white on a dark
+fill, as in Word; a shape that has a text already goes on with it. A line holds no text: it stays and the text goes behind it.
+
+---
+diff --git a/crates/engine/src/cmd/objects.rs b/crates/engine/src/cmd/objects.rs
+index 1c895a335e5ba6840df330bbad89ab7fe14bd655..3678ce537b328e0b4f8da875c6c99eccd53a3367 100644
+--- a/crates/engine/src/cmd/objects.rs
++++ b/crates/engine/src/cmd/objects.rs
+@@ -38,7 +38,7 @@ pub use select::{
+ };
+ #[cfg(test)]
+ use shape::can_link;
+-pub(crate) use shape::set_text_body;
++pub(crate) use shape::{set_text_body, type_into_selected_shape};
+ pub use shape::{text_box_target, text_box_targets};
+ pub use specs::specs;
+ 
+diff --git a/crates/engine/src/cmd/objects/shape.rs b/crates/engine/src/cmd/objects/shape.rs
+index 7e036b8be317533289ed2905f10f34e7a1753019..ad95947103186a3c5e47b1581e1427bc514b1030 100644
+--- a/crates/engine/src/cmd/objects/shape.rs
++++ b/crates/engine/src/cmd/objects/shape.rs
+@@ -1,5 +1,9 @@
+-use super::select::{all_objects, edit_obj, picked_objects, selected, target_objects};
++use super::select::{all_objects, edit_obj, object_selection, picked_objects, selected, target_objects};
+ use super::{CmdError, CmdResult, InlineObject, Pos, Rgb, Session, StoryRef, TextBody, Value, json, p};
++use crate::Selection;
++use crate::cmd::accessibility::contrast_ratio;
++use wordcraft_doc::props::{Align, TextColor, VAlign};
++use wordcraft_doc::{Paragraph, PartKind, para_block};
+ 
+ pub(super) const NO_TEXT_BOX: &str = "select a text box first";
+ 
+@@ -7,6 +11,41 @@ pub(super) fn has_text_box(s: &Session) -> Option<&'static str> {
+     if text_box_targets(s).is_empty() { Some(NO_TEXT_BOX) } else { None }
+ }
+ 
++/// Text typed while one shape is selected goes into the shape, as in Word: a shape is selected once it is inserted, and
++/// the first letter took it away. A line holds no text: it stays and the text goes behind it. The new text sits in the
++/// middle, white on a dark fill, as Word's own shape style has it.
++pub(crate) fn type_into_selected_shape(s: &mut Session) -> Result<(), CmdError> {
++    let Some((pos, InlineObject::Shape { kind, fill, story, freeform, .. })) = object_selection(s).map(|(pos, o)| (pos, o.clone()))
++    else {
++        return Ok(());
++    };
++    if kind.is_open() || (story.is_none() && freeform.is_some_and(|freeform| freeform.ink.is_some())) {
++        s.sel = Selection::caret(s.sel.ordered().1);
++        return Ok(());
++    }
++    let id = match story {
++        Some(id) => id,
++        None => {
++            let dark = fill.map(|fill| fill.main_color()).is_some_and(|c| contrast_ratio(c, Rgb::WHITE) > contrast_ratio(c, Rgb::BLACK));
++            let mut text = Paragraph::new();
++            text.props.align = Some(Align::Center);
++            text.mark.color = dark.then(|| TextColor::Rgb(Rgb::WHITE));
++            let id = s.doc.try_add_part(PartKind::TextBox, vec![para_block(text)])?;
++            if let Some(part) = s.doc.parts.get_mut(&id) {
++                part.body.anchor = VAlign::Center;
++            }
++            edit_obj(s, &pos, |o| {
++                if let InlineObject::Shape { story, .. } = o {
++                    *story = Some(id);
++                }
++            })?;
++            id
++        }
++    };
++    s.sel = Selection::caret(s.doc.end_of(StoryRef::Part(id)));
++    Ok(())
++}
++
+ fn is_text_box(s: &Session, id: u32) -> bool {
+     s.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox)
+ }
+diff --git a/crates/engine/src/cmd/text/autoformat.rs b/crates/engine/src/cmd/text/autoformat.rs
+index a62837d7e43f4de7ed8e708c1841379c1aa35b74..15e97e671dfe826130629dbbc39ac85a9407ebd9 100644
+--- a/crates/engine/src/cmd/text/autoformat.rs
++++ b/crates/engine/src/cmd/text/autoformat.rs
+@@ -72,6 +72,9 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
+     if p::bool(v, "paragraphs").unwrap_or(false) {
+         return insert_paragraphs(s, text);
+     }
++    if !text.is_empty() && s.prefs.typing_replaces_selection {
++        crate::cmd::objects::type_into_selected_shape(s)?;
++    }
+     typing_options(s, text);
+     let smart_quote = if raw { None } else { autoformat(s, text) };
+     let was_collapsed = s.sel.is_collapsed();
+diff --git a/crates/engine/src/tests/typing.rs b/crates/engine/src/tests/typing.rs
+index 96f80c31a7ee7f14fa7403acbfe082d5cd3c68d4..fe2ebf3ff178a1a5fa7f041ac8b020d95b59d28c 100644
+--- a/crates/engine/src/tests/typing.rs
++++ b/crates/engine/src/tests/typing.rs
+@@ -4938,6 +4938,33 @@ fn hangul_and_circled_numbers_start_a_list_as_they_are_typed() {
+     assert_eq!(labels, ["1.", "가.", "1)", "가)"]);
+ }
+ 
++/// Text typed right after a shape is inserted, or with one selected, goes into the shape: it took the shape's place. A
++/// line has no text of its own and stays as well.
++#[test]
++fn typing_with_a_shape_selected_types_into_it() {
++    let mut s = s();
++    run(&mut s, "insert.shape", json!({"kind": "rectangle"}));
++    for syllable in ["도", "형", " ", "글"] {
++        run(&mut s, "text.insert", json!({"text": syllable}));
++    }
++    let shape = |s: &Session| match s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).and_then(|p| p.object_at(0)).cloned() {
++        Some(wordcraft_doc::para::InlineObject::Shape { story, .. }) => story,
++        other => panic!("the shape is gone: {other:?}"),
++    };
++    let id = shape(&s).expect("the shape holds a text");
++    assert_eq!(s.doc.plain_text(StoryRef::Part(id)), "도형 글");
++    // Selected again: the text goes on, nothing is lost.
++    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, '\u{FFFC}'.len_utf8()) };
++    run(&mut s, "text.insert", json!({"text": "씨"}));
++    assert_eq!((shape(&s), s.doc.plain_text(StoryRef::Part(id))), (Some(id), "도형 글씨".to_string()));
++
++    let mut s = self::s();
++    run(&mut s, "insert.shape", json!({"kind": "line"}));
++    run(&mut s, "text.insert", json!({"text": "뒤"}));
++    assert_eq!(shape(&s), None);
++    assert_eq!(s.doc.plain_text(StoryRef::Body), "뒤");
++}
++
+ /// #4281: whatever level a list item is on, picking a different Numbering preset changes the list
+ /// and never turns it off; deeper levels of two presets can look alike.
+ #[test]

@@ -12,7 +12,26 @@ on:
         default: "v0.0.0-dev"
 
 jobs:
+  # 오피스 도구 WASM(Sheetvisor · Wordvisor · Deckvisor)은 OS 와 상관없는 한 벌이라 한 번만 만들어 아래 네 잡에 나눠 준다. main 에서 돈
+  # office-apps.yml 이 데운 캐시가 있으면 꺼내기만 한다.
+  office-apps:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/office-apps
+
   build-tauri:
+    needs: office-apps
     permissions:
       contents: write
     # Windows Authenticode 서명용 (Azure Artifact Signing, 구 Trusted Signing).
@@ -208,6 +227,12 @@ jobs:
           editor: pdfvisor
           universal: ${{ matrix.platform == 'macos-latest' }}
 
+      - name: Download office apps
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: office-apps
+          path: src-tauri/office-apps
+
       - name: Build & release Tauri app
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
@@ -231,13 +256,14 @@ jobs:
           # 태그 푸시(진짜 릴리스)는 false → 정식 공개.
           prerelease: ${{ github.event_name == 'workflow_dispatch' }}
           # TAURI_SIGN_ARGS: Windows 서명 스텝이 시크릿 존재 시에만 --config 주입(없으면 빈 값)
-          # tauri.remote-bins.conf.json: 원격 exe 둘과 Figvisor · Filmvisor · Pdfvisor 를 externalBin 으로 싣는다 — 릴리스에서만 넘긴다(dev · e2e 빌드는 그
+          # tauri.remote-bins.conf.json: 원격 exe 둘과 Figvisor · Filmvisor · Pdfvisor 를 externalBin 으로, 오피스 도구를 리소스로 싣는다 — 릴리스에서만 넘긴다(dev · e2e 빌드는 그
           # 파일들이 없다). --config 를 여럿 넘기면 배열이 통째로 바뀌므로(JSON merge patch) 따로 나누지 않는다.
           args: ${{ matrix.args }} --config src-tauri/tauri.remote-bins.conf.json ${{ env.TAURI_SIGN_ARGS }}
 
       # 원격 exe 가 빠진 채 나가면 원격 버튼은 보여도 켜기 · 접속이 "구성 요소를 찾을 수 없습니다"로 끝난다 — 겉으로는 멀쩡한 유형이다.
       # Figvisor · Filmvisor · Pdfvisor 가 빠지면 버튼만 숨는다(메인 exe 옆에 없으면 감춘다) — 오류 없이 기능이 사라지는, 역시 겉으로는 멀쩡한 유형이다.
-      - name: Verify remote desktop and bundled editor executables in the bundle
+      # 오피스 도구도 같다 — 리소스에 없으면 기능 모음의 칸만 숨는다.
+      - name: Verify remote desktop, bundled editors and office apps in the bundle
         shell: bash
         run: |
           set -euo pipefail
@@ -248,21 +274,24 @@ jobs:
               grep -c "gitpervisor-remote-agent.exe" "$NSI"
               grep -c "figvisor.exe" "$NSI"
               grep -c "filmvisor.exe" "$NSI"
-              grep -c "pdfvisor.exe" "$NSI" ;;
+              grep -c "pdfvisor.exe" "$NSI"
+              for tool in sheetvisor wordvisor deckvisor; do grep -cE "office-apps.$tool.app\.wasm\.br" "$NSI"; done ;;
             macos-latest)
               BIN="src-tauri/target/universal-apple-darwin/release/bundle/macos/Gitpervisor.app/Contents/MacOS"
               ls -la "$BIN"
               for name in gitpervisor-remote-net gitpervisor-remote-agent figvisor filmvisor pdfvisor; do
                 ARCHS="$(lipo -archs "$BIN/$name")"; echo "$name: $ARCHS"
                 [[ "$ARCHS" == *x86_64* && "$ARCHS" == *arm64* ]]
-              done ;;
+              done
+              for tool in sheetvisor wordvisor deckvisor; do test -s "$BIN/../Resources/office-apps/$tool/app.wasm.br"; done ;;
             ubuntu-*)
               DEB="$(ls src-tauri/target/release/bundle/deb/*.deb | head -1)"
               dpkg-deb -c "$DEB" | grep -E "usr/bin/gitpervisor-remote-(net|agent)$"
               test "$(dpkg-deb -c "$DEB" | grep -cE "usr/bin/gitpervisor-remote-(net|agent)$")" = 2
               dpkg-deb -c "$DEB" | grep -E "usr/bin/figvisor$"
               dpkg-deb -c "$DEB" | grep -E "usr/bin/filmvisor$"
-              dpkg-deb -c "$DEB" | grep -E "usr/bin/pdfvisor$" ;;
+              dpkg-deb -c "$DEB" | grep -E "usr/bin/pdfvisor$"
+              test "$(dpkg-deb -c "$DEB" | grep -cE "office-apps/(sheetvisor|wordvisor|deckvisor)/app\.wasm\.br$")" = 3 ;;
           esac
 
       # 릴리스는 위 단계에서 이미 공개됐다 — 여기서 빨개지는 것은 "서명이 빠진 채 나갔다"는 경보다.

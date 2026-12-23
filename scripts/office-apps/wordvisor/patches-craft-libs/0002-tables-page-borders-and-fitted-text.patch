@@ -1,0 +1,562 @@
+Parts of tables, page borders and runs that forms use and the model has nothing of are saved as they were read.
+
+- Cells: diagonal lines (`w:tl2br`, `w:tr2bl`) and `w:tcFitText`. Tables and rows: `w:tblCellSpacing`; rows: alignment.
+- A row's `w:tblPrEx` with only top and bottom margins no longer sets the left and right ones to 0.
+- `w:pgBorders` that weren't edited keep their origin (the page's edge) and shadows.
+- Runs: `w:fitText`.
+
+---
+diff --git a/crates/docx/src/as_read.rs b/crates/docx/src/as_read.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..209432ea589ea81e6d27e75d14966d5769a9d540
+--- /dev/null
++++ b/crates/docx/src/as_read.rs
+@@ -0,0 +1,36 @@
++//! Reading and writing back what a file says beyond the model: see [`craft_wordmodel::as_read`].
++
++use craft_wordmodel::as_read::AsRead;
++
++use crate::xml::{El, W, xml_of};
++
++/// Keeps `xml` as the part `name`, if there is any, with what `make` writes for the model just read. Nothing is kept of
++/// a part that is written just like that.
++pub(crate) fn keep(kept: &mut AsRead, name: &str, xml: Option<String>, make: impl FnOnce(&mut W)) {
++    let Some(xml) = xml else { return };
++    let mut w = W::new();
++    let start = w.s.len();
++    make(&mut w);
++    let made = w.s.get(start..).unwrap_or_default();
++    if made != xml {
++        kept.keep(name, xml, made);
++    }
++}
++
++/// Keeps those children of `e` that are in `names` and that the model has nothing of, as the part `name`.
++pub(crate) fn keep_children(kept: &mut AsRead, name: &str, e: &El, names: &[&str]) {
++    if let Some(xml) = xml_of(e.els().filter(|k| names.contains(&k.name.as_str()))).filter(|x| !x.is_empty()) {
++        kept.keep_extra(name, xml);
++    }
++}
++
++/// Writes what `make` makes of the model or, while that is what it made of the model as read, the part `name` as the
++/// file had it.
++pub(crate) fn or_as_read(w: &mut W, kept: &AsRead, name: &str, make: impl FnOnce(&mut W)) {
++    let start = w.s.len();
++    make(w);
++    if let Some(xml) = w.s.get(start..).and_then(|made| kept.unchanged(name, made)) {
++        w.s.truncate(start);
++        w.s.push_str(xml);
++    }
++}
+diff --git a/crates/docx/src/lib.rs b/crates/docx/src/lib.rs
+index c23f8d2e2c12e10cd5c9c6c6da30cae17d620acb..c7063b0d58da2c20e89b791b799d51d73b2bcc08 100644
+--- a/crates/docx/src/lib.rs
++++ b/crates/docx/src/lib.rs
+@@ -13,6 +13,7 @@
+ #[doc = include_str!("../README.md")]
+ struct ReadmeExamples;
+ 
++mod as_read;
+ mod bibliography;
+ mod chart_spec;
+ mod crypt;
+diff --git a/crates/docx/src/read/props.rs b/crates/docx/src/read/props.rs
+index 81a4f1f6ab7bddb65f269190054b6ab94a1ce4ab..ad8e0344ad94ba6012c680322c5e86731db6b941 100644
+--- a/crates/docx/src/read/props.rs
++++ b/crates/docx/src/read/props.rs
+@@ -4,7 +4,7 @@ use std::collections::HashMap;
+ 
+ use craft_wordmodel::para::cap_alt;
+ use craft_wordmodel::props::{
+-    Align, Border, BorderStyle, Borders, CellProps, CharProps, CombineBrackets, EastAsianLayout, HeightRule, Highlight, Kashida, LineSpacing, NumRef,
++    Align, Border, BorderStyle, Borders, CellProps, CharProps, CombineBrackets, EastAsianLayout, FitText, HeightRule, Highlight, Kashida, LineSpacing, NumRef,
+     ParaProps, ParagraphTextDirection, Rgb, RowProps, TabAlign, TabLeader, TabStop, TableFloat, TableLook, TableProps, TextAlignment, TextColor,
+     TextDirection, ThemeFont, Underline, VAlign, VMerge, VertAlign,
+ };
+@@ -39,7 +39,8 @@ fn text_frame(k: &El) -> craft_wordmodel::props::TextFrame {
+         v_space: len("w:vSpace").unwrap_or(0.0).max(0.0),
+     }
+ }
+-use crate::xml::El;
++use crate::as_read::{keep, keep_children};
++use crate::xml::{El, xml_of};
+ 
+ /// Context for property reading: theme fonts and colours, and style id aliases.
+ #[derive(Default)]
+@@ -332,6 +333,10 @@ impl PropCtx {
+                 }
+                 "w:bdr" => c.border = Some(self.border(k)),
+                 "w:shd" => c.shading = self.shd_fill(k),
++                "w:fitText" => {
++                    let id = k.attr("w:id").and_then(int);
++                    c.fit_text = k.attr("w:val").and_then(|v| measure(v, 1.0)).map(|v| FitText { width: v.clamp(0.0, 31_680.0) as u32, id });
++                }
+                 "w:vertAlign" => {
+                     c.vert_align = k.attr("w:val").map(|v| match v {
+                         "superscript" => VertAlign::Superscript,
+@@ -634,7 +639,13 @@ impl PropCtx {
+                 "w:shd" => t.shading = self.shd_fill(k),
+                 "w:tblLayout" => t.fixed = k.attr("w:type") == Some("fixed"),
+                 "w:bidiVisual" => t.bidi_visual = on_off(k),
+-                "w:tblCellMar" => t.cell_margins = Some(margins(k)),
++                "w:tblCellMar" => {
++                    t.cell_margins = Some(margins(k));
++                    // A row's exception (`w:tblPrEx`) leaves out the sides it doesn't change.
++                    if e.name == "w:tblPrEx" {
++                        keep(&mut t.as_read, "margins", xml_of(std::iter::once(k)), |w| crate::write::margins(w, "w:tblCellMar", &margins(k)));
++                    }
++                }
+                 "w:tblLook" => t.look = look(k),
+                 "w:tblpPr" => t.float = Some(table_float(k)),
+                 "w:tblOverlap" => {
+@@ -647,6 +658,7 @@ impl PropCtx {
+                 _ => {}
+             }
+         }
++        keep_children(&mut t.as_read, "spacing", e, &["w:tblCellSpacing"]);
+         t
+     }
+ }
+@@ -706,6 +718,7 @@ pub fn trpr(e: &El) -> RowProps {
+             _ => {}
+         }
+     }
++    keep_children(&mut r.as_read, "rest", e, &["w:tblCellSpacing", "w:jc", "w:hidden"]);
+     r
+ }
+ 
+@@ -736,7 +749,10 @@ pub fn tcpr(pc: &PropCtx, e: &El) -> (CellProps, bool) {
+             "w:gridSpan" => c.span = k.attr("w:val").and_then(u32_of).unwrap_or(1).clamp(1, 63),
+             "w:hMerge" => hcont = k.attr("w:val") != Some("restart"),
+             "w:vMerge" => c.vmerge = if k.attr("w:val") == Some("restart") { VMerge::Restart } else { VMerge::Continue },
+-            "w:tcBorders" => c.borders = Some(pc.table_borders(k)),
++            "w:tcBorders" => {
++                c.borders = Some(pc.table_borders(k));
++                keep_children(&mut c.as_read, "diagonal", k, &["w:tl2br", "w:tr2bl"]);
++            }
+             "w:shd" => c.shading = pc.shd_fill(k),
+             "w:noWrap" => c.no_wrap = on_off(k),
+             "w:hideMark" => c.hide_mark = on_off(k),
+@@ -762,6 +778,7 @@ pub fn tcpr(pc: &PropCtx, e: &El) -> (CellProps, bool) {
+             _ => {}
+         }
+     }
++    keep_children(&mut c.as_read, "fit", e, &["w:tcFitText"]);
+     (c, hcont)
+ }
+ 
+@@ -897,7 +914,11 @@ pub fn sectpr(pc: &PropCtx, e: &El) -> (SectionProps, Vec<HfRef>) {
+                     _ => PageVAlign::Top,
+                 }
+             }
+-            "w:pgBorders" => s.page_borders = Some(pc.borders(k)),
++            "w:pgBorders" => {
++                let b = pc.borders(k);
++                keep(&mut s.as_read, "pageBorders", xml_of(std::iter::once(k)), |w| crate::write::page_borders(w, &b));
++                s.page_borders = Some(b);
++            }
+             "w:docGrid" => {
+                 let mut g = DocGrid::default();
+                 if let Some(t) = k.attr("w:type").and_then(DocGridType::from_ooxml) {
+diff --git a/crates/docx/src/read/story/drawing.rs b/crates/docx/src/read/story/drawing.rs
+index 3c28b2668de3f0268787ca9882162c4bf734dc96..17fdb3b5bebcc65ba193cb4c82b6e8a659850a21 100644
+--- a/crates/docx/src/read/story/drawing.rs
++++ b/crates/docx/src/read/story/drawing.rs
+@@ -1,7 +1,8 @@
+ use craft_wordmodel::as_read::AsRead;
+ 
++use crate::as_read::keep;
+ use crate::write;
+-use crate::xml::{W, xml_of};
++use crate::xml::xml_of;
+ 
+ use super::{
+     AltText, Anchor, Arc, Blocks, CHARTEX_URI, ConnEnd, ContentTypes, El, Embedded, Float, FloatAlign, Glow, Graphic, GraphicItem, GraphicKind,
+@@ -745,19 +746,6 @@ impl Reader<'_> {
+     }
+ }
+ 
+-/// Keeps `xml` as the part `name`, if there is any, with what `make` writes for the model just read. Nothing is kept of
+-/// a part that is written just like that.
+-fn keep(kept: &mut AsRead, name: &str, xml: Option<String>, make: impl FnOnce(&mut W)) {
+-    let Some(xml) = xml else { return };
+-    let mut w = W::new();
+-    let start = w.s.len();
+-    make(&mut w);
+-    let made = w.s.get(start..).unwrap_or_default();
+-    if made != xml {
+-        kept.keep(name, xml, made);
+-    }
+-}
+-
+ /// The frame of a `w:drawing`: its `wp:inline` or `wp:anchor` element, the size in points,
+ /// the alternative text, and the placement with its effect extent (rotation not yet settled).
+ struct Frame<'a> {
+diff --git a/crates/docx/src/write.rs b/crates/docx/src/write.rs
+index aa447ec5a454dd320c4b4a49317189da18360fa5..0f739c81de22e84d8c30ecaa7a4338fbea5f0a95 100644
+--- a/crates/docx/src/write.rs
++++ b/crates/docx/src/write.rs
+@@ -14,7 +14,8 @@ mod props;
+ mod save_cost;
+ mod sdt;
+ mod story;
+-pub(crate) use story::{effect_list, picture_effects, picture_frame, shape_body, shape_fill, shape_geometry, shape_line, shape_nv, written_toc_span};
++pub(crate) use props::margins;
++pub(crate) use story::{effect_list, page_borders, picture_effects, picture_frame, shape_body, shape_fill, shape_geometry, shape_line, shape_nv, written_toc_span};
+ mod watermark;
+ mod wordart;
+ 
+diff --git a/crates/docx/src/write/props.rs b/crates/docx/src/write/props.rs
+index 086d0cad5a464e867e2ed9e0b25c2f1ad774f3b3..3819a60086d593b8514320ab5f03e6bbc8dd7bdb 100644
+--- a/crates/docx/src/write/props.rs
++++ b/crates/docx/src/write/props.rs
+@@ -5,6 +5,7 @@ use craft_wordmodel::props::{
+     TabAlign, TabLeader, TableFloat, TableLook, TableProps, TextColor, ThemeFont, VAlign, VMerge, VertAlign,
+ };
+ 
++use crate::as_read::or_as_read;
+ use crate::units::{n, twips};
+ use crate::xml::W;
+ 
+@@ -147,6 +148,13 @@ pub fn rpr_inner(w: &mut W, c: &CharProps) {
+     if let Some(s) = c.shading {
+         w.empty("w:shd", &[("w:val", "clear"), ("w:color", "auto"), ("w:fill", &s.hex())]);
+     }
++    if let Some(f) = c.fit_text {
++        let (width, id) = (f.width.to_string(), f.id.map(|id| id.to_string()));
++        match &id {
++            Some(id) => w.empty("w:fitText", &[("w:val", &width), ("w:id", id)]),
++            None => w.val("w:fitText", &width),
++        }
++    }
+     if let Some(v) = c.vert_align {
+         w.val(
+             "w:vertAlign",
+@@ -286,6 +294,11 @@ fn border_el(w: &mut W, name: &str, b: &Border) {
+ /// `w:insideH` for tables/cells; `None` for page borders).
+ pub fn borders(w: &mut W, tag: &str, b: &Borders, inner: Option<&str>, extra: &[(&str, &str)]) {
+     w.open(tag, extra);
++    border_sides(w, b, inner);
++    w.close(tag);
++}
++
++fn border_sides(w: &mut W, b: &Borders, inner: Option<&str>) {
+     if let Some(x) = &b.top {
+         border_el(w, "w:top", x);
+     }
+@@ -308,7 +321,6 @@ pub fn borders(w: &mut W, tag: &str, b: &Borders, inner: Option<&str>, extra: &[
+             border_el(w, "w:insideV", x);
+         }
+     }
+-    w.close(tag);
+ }
+ 
+ /// `w:pPr` content except the paragraph mark `w:rPr` and `w:sectPr`, which the caller appends.
+@@ -590,6 +602,7 @@ fn tblpr_inner(w: &mut W, t: &TableProps) {
+     if let Some(a) = t.align {
+         w.val("w:jc", align_val(if a == Align::Justify || a == Align::Distribute { Align::Left } else { a }));
+     }
++    w.raw(t.as_read.extra("spacing").unwrap_or_default());
+     if let Some(i) = t.indent {
+         w.empty("w:tblInd", &[("w:w", &twips(i)), ("w:type", "dxa")]);
+     }
+@@ -623,7 +636,7 @@ pub fn trpr(w: &mut W, r: &RowProps, change: Option<&ChangeAttrs>) {
+     }
+     let change = change.zip(r.fmt_change.as_ref());
+     let gaps = r.grid_before > 0 || r.grid_after > 0 || r.w_before.is_some() || r.w_after.is_some();
+-    if r.height.is_none() && !r.header && !r.cant_split && !gaps && change.is_none() {
++    if r.height.is_none() && !r.header && !r.cant_split && !gaps && change.is_none() && r.as_read.is_empty() {
+         return;
+     }
+     w.open("w:trPr", &[]);
+@@ -645,6 +658,7 @@ fn tblprex(w: &mut W, t: &TableProps) {
+     if let Some(a) = t.align {
+         w.val("w:jc", align_val(if a == Align::Justify || a == Align::Distribute { Align::Left } else { a }));
+     }
++    w.raw(t.as_read.extra("spacing").unwrap_or_default());
+     if let Some(i) = t.indent {
+         w.empty("w:tblInd", &[("w:w", &twips(i)), ("w:type", "dxa")]);
+     }
+@@ -658,7 +672,7 @@ fn tblprex(w: &mut W, t: &TableProps) {
+         w.empty("w:tblLayout", &[("w:type", "fixed")]);
+     }
+     if let Some(m) = &t.cell_margins {
+-        margins(w, "w:tblCellMar", m);
++        or_as_read(w, &t.as_read, "margins", |w| margins(w, "w:tblCellMar", m));
+     }
+     w.close("w:tblPrEx");
+ }
+@@ -690,6 +704,7 @@ fn trpr_inner(w: &mut W, r: &RowProps) {
+     if r.header {
+         w.empty("w:tblHeader", &[]);
+     }
++    w.raw(r.as_read.extra("rest").unwrap_or_default());
+ }
+ 
+ /// `w:tcPr`, with a tracked change last as for [`tblpr`].
+@@ -716,8 +731,12 @@ fn tcpr_inner(w: &mut W, c: &CellProps) {
+         VMerge::Continue => w.empty("w:vMerge", &[]),
+         VMerge::None => {}
+     }
+-    if let Some(b) = &c.borders {
+-        borders(w, "w:tcBorders", b, Some("w:insideH"), &[]);
++    let diagonal = c.as_read.extra("diagonal");
++    if c.borders.is_some() || diagonal.is_some() {
++        w.open("w:tcBorders", &[]);
++        border_sides(w, c.borders.as_ref().unwrap_or(&Borders::default()), Some("w:insideH"));
++        w.raw(diagonal.unwrap_or_default());
++        w.close("w:tcBorders");
+     }
+     if let Some(s) = c.shading {
+         w.empty("w:shd", &[("w:val", "clear"), ("w:color", "auto"), ("w:fill", &s.hex())]);
+@@ -733,6 +752,7 @@ fn tcpr_inner(w: &mut W, c: &CellProps) {
+     if c.text_direction.is_turned() || c.text_direction_set {
+         w.val("w:textDirection", c.text_direction.ooxml());
+     }
++    w.raw(c.as_read.extra("fit").unwrap_or_default());
+     match c.valign {
+         None => {}
+         Some(VAlign::Top) => w.val("w:vAlign", "top"),
+diff --git a/crates/docx/src/write/story.rs b/crates/docx/src/write/story.rs
+index 46af171d6425fedf45a7151233b71abe7528a82b..6eefe0710ba58bda808e8a9e458b737c67b812a5 100644
+--- a/crates/docx/src/write/story.rs
++++ b/crates/docx/src/write/story.rs
+@@ -24,6 +24,7 @@ mod toc;
+ 
+ pub(super) use drawing::spin_attrs;
+ pub(super) use section::note_pr_inner;
++pub(crate) use section::page_borders;
+ pub(crate) use drawing::{effect_list, picture_effects, picture_frame, shape_body, shape_fill, shape_geometry, shape_line, shape_nv};
+ pub(crate) use toc::written_toc_span;
+ 
+diff --git a/crates/docx/src/write/story/drawing.rs b/crates/docx/src/write/story/drawing.rs
+index df86af1731219ef2e841ab206cf422157e3df8e4..6c06bb4948530e876b7e4112a91851b6efe09961 100644
+--- a/crates/docx/src/write/story/drawing.rs
++++ b/crates/docx/src/write/story/drawing.rs
+@@ -1,10 +1,10 @@
+ use craft_wordmodel::TextBody;
+-use craft_wordmodel::as_read::AsRead;
+ use craft_wordmodel::connector::ShapeExtra;
+ use craft_wordmodel::freeform::Freeform;
+ use craft_wordmodel::picfx::PicFx;
+ 
+ use super::object::ink_name;
++use crate::as_read::or_as_read;
+ use super::{
+     AltText, Anchor, Fill, Float, GradientFlip, GradientKind, InlineObject, PartRels, PathShape, Rgb, ShapeEffects, ShapeKind, W, Wrap, Writer, emu,
+     n, rt,
+@@ -408,17 +408,6 @@ pub(crate) fn effect_list(w: &mut W, effects: &ShapeEffects) {
+ const SVG_EXT: &str = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}";
+ const SVG_NS: &str = "http://schemas.microsoft.com/office/drawing/2016/SVG/main";
+ 
+-/// Writes what `make` makes of the model or, while that is what it made of the model as read, the part `name` as the
+-/// file had it.
+-fn or_as_read(w: &mut W, kept: &AsRead, name: &str, make: impl FnOnce(&mut W)) {
+-    let start = w.s.len();
+-    make(w);
+-    if let Some(xml) = w.s.get(start..).and_then(|made| kept.unchanged(name, made)) {
+-        w.s.truncate(start);
+-        w.s.push_str(xml);
+-    }
+-}
+-
+ /// Brightness, contrast and transparency (#1711, #1766) as `a:blip` effects (ECMA-376 §20.1.8.13 CT_Blip: an
+ /// unbounded choice of effects, in any order).
+ pub(crate) fn picture_effects(w: &mut W, fx: PicFx) {
+diff --git a/crates/docx/src/write/story/section.rs b/crates/docx/src/write/story/section.rs
+index 47429a9a7234a1b3a1c109c5f28f5589015f1bc9..1506c190b0f2ce299e8191d32f97760c3ea1a346 100644
+--- a/crates/docx/src/write/story/section.rs
++++ b/crates/docx/src/write/story/section.rs
+@@ -1,5 +1,12 @@
++use crate::as_read::or_as_read;
++
+ use super::{LineNumberRestart, NoteProps, PartRels, SectionProps, SectionStart, W, Writer, borders, n, open_change, twips};
+ 
++/// `w:pgBorders`, whose spaces the model measures from the text.
++pub(crate) fn page_borders(w: &mut W, b: &craft_wordmodel::props::Borders) {
++    borders(w, "w:pgBorders", b, None, &[("w:offsetFrom", "text")]);
++}
++
+ impl Writer<'_> {
+     /// The section's headers, plus the header holding only the watermark in each slot the
+     /// pages show (first page with a title page, even pages with even/odd headers) that has no
+@@ -89,7 +96,7 @@ fn sectpr_body(w: &mut W, s: &SectionProps) {
+         );
+         paper_source(w, s);
+         if let Some(b) = &s.page_borders {
+-            borders(w, "w:pgBorders", b, None, &[("w:offsetFrom", "text")]);
++            or_as_read(w, &s.as_read, "pageBorders", |w| page_borders(w, b));
+         }
+         if let Some(l) = &s.line_numbers {
+             let restart = match l.restart {
+diff --git a/crates/docx/tests/it/as_read_parts.rs b/crates/docx/tests/it/as_read_parts.rs
+index 803e4c54ae0dfd7f8cca999c3b6520747e48ff18..cce30088ff5eddd1bbaa5c35390b44d2155dabf2 100644
+--- a/crates/docx/tests/it/as_read_parts.rs
++++ b/crates/docx/tests/it/as_read_parts.rs
+@@ -120,3 +120,37 @@ fn picture_effects_outline_and_the_svg_original_are_kept() {
+     *media = other;
+     assert!(!saved(&doc).contains("svgBlip"));
+ }
++
++#[test]
++fn a_table_keeps_diagonal_lines_cell_spacing_and_inherited_row_margins() {
++    let spacing = r#"<w:tblCellSpacing w:w="30" w:type="dxa"/>"#;
++    let diagonal = r#"<w:tl2br w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:tr2bl w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#;
++    let exception = r#"<w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/></w:tblCellMar>"#;
++    let file = package(&format!(
++        r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>{spacing}</w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tblPrEx>{spacing}{exception}</w:tblPrEx><w:trPr>{spacing}<w:jc w:val="center"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/><w:tcBorders>{diagonal}</w:tcBorders><w:tcFitText/></w:tcPr><w:p/></w:tc></w:tr></w:tbl><w:p/>"#
++    ));
++    let mut doc = craft_docx::read(&file).unwrap();
++    let xml = saved(&doc);
++    assert_eq!(xml.matches(spacing).count(), 3, "{xml}");
++    for kept in [format!("<w:tcBorders>{diagonal}</w:tcBorders>"), exception.to_string(), "<w:tcFitText/>".into(), r#"<w:jc w:val="center"/>"#.into()] {
++        assert!(xml.contains(&kept), "{kept} in {xml}");
++    }
++    // Other lines round the cell don't take the diagonal ones away.
++    let craft_wordmodel::Block::Table(t) = std::sync::Arc::make_mut(&mut doc.body[0]) else { panic!("a table") };
++    t.rows[0].cells[0].props.borders = Some(craft_wordmodel::props::Borders { top: Some(Default::default()), ..Default::default() });
++    let xml = saved(&doc);
++    assert!(xml.contains("<w:tcBorders><w:top ") && xml.contains(diagonal), "{xml}");
++}
++
++#[test]
++fn page_borders_stay_where_they_were_measured_from_and_fitted_text_stays_fitted() {
++    let borders = r#"<w:pgBorders w:offsetFrom="page"><w:top w:val="single" w:sz="12" w:space="24" w:color="auto" w:shadow="1"/></w:pgBorders>"#;
++    let fit = r#"<w:fitText w:val="1200" w:id="-1204123456"/>"#;
++    let file = package(&format!(r#"<w:p><w:pPr><w:sectPr>{borders}</w:sectPr></w:pPr></w:p><w:p><w:r><w:rPr>{fit}</w:rPr><w:t>성명</w:t></w:r></w:p>"#));
++    let mut doc = craft_docx::read(&file).unwrap();
++    let xml = saved(&doc);
++    assert!(xml.contains(borders) && xml.contains(fit), "{xml}");
++    let craft_wordmodel::Block::Para(p) = std::sync::Arc::make_mut(&mut doc.body[0]) else { panic!("a paragraph") };
++    p.section.as_mut().unwrap().page_borders = Some(craft_wordmodel::props::Borders { left: Some(Default::default()), ..Default::default() });
++    assert!(!saved(&doc).contains(r#"w:shadow="1""#), "new borders take the old ones' place");
++}
+diff --git a/crates/docx/tests/it/roundtrip.rs b/crates/docx/tests/it/roundtrip.rs
+index c1657eab6d1025db491165d0eb3ce891d322ad93..665f78a305bf614d5fad733ccfd6f32d47d66812 100644
+--- a/crates/docx/tests/it/roundtrip.rs
++++ b/crates/docx/tests/it/roundtrip.rs
+@@ -68,6 +68,7 @@ fn tiny_png() -> Vec<u8> {
+ #[test]
+ fn every_char_prop_round_trips() {
+     let all = CharProps {
++        fit_text: Some(craft_wordmodel::props::FitText { width: 1200, id: Some(-7) }),
+         style: Some("Strong".into()),
+         font: Some("Georgia".into()),
+         // Theme slots naming Georgia in the document's theme (set below).
+diff --git a/crates/wordmodel/src/props.rs b/crates/wordmodel/src/props.rs
+index 0165d6dc43eba31e48575919a646c18eaa8ec9a6..b6384893858bf7f489eab3bd2f8adb2dfe6ed1d4 100644
+--- a/crates/wordmodel/src/props.rs
++++ b/crates/wordmodel/src/props.rs
+@@ -23,7 +23,7 @@ mod para_props;
+ mod table_props;
+ 
+ pub use char_props::{
+-    CharProps, CombineBrackets, DEFAULT_FONT_SIZE, EastAsianLayout, EmphasisMark, Highlight, Ligatures, LinkHistory, NumChange, PropChange,
++    CharProps, CombineBrackets, DEFAULT_FONT_SIZE, EastAsianLayout, EmphasisMark, FitText, Highlight, Ligatures, LinkHistory, NumChange, PropChange,
+     ThemeFont, Underline, VertAlign,
+ };
+ pub use color::{Rgb, TextColor};
+diff --git a/crates/wordmodel/src/props/char_props.rs b/crates/wordmodel/src/props/char_props.rs
+index f5e6a93a7612f1ac00c7ae4b8f8dcf3b6cadb306..1ebb76538111adf209010448ab46412a985d186a 100644
+--- a/crates/wordmodel/src/props/char_props.rs
++++ b/crates/wordmodel/src/props/char_props.rs
+@@ -302,6 +302,16 @@ impl Highlight {
+ /// The text size, in points, of a run whose size no style or default sets.
+ pub const DEFAULT_FONT_SIZE: f32 = 11.0;
+ 
++/// `w:fitText` (ECMA-376 Part 1 §17.3.2.14): the text of the run, together with the runs beside it of the same `id`, is
++/// stretched or squeezed to `width`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub struct FitText {
++    /// Twips.
++    pub width: u32,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub id: Option<i64>,
++}
++
+ /// Character formatting (direct or in a style). `None` = inherit.
+ #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+ #[serde(default, rename_all = "camelCase")]
+@@ -460,6 +470,9 @@ pub struct CharProps {
+     /// Tracked formatting change (`w:rPrChange`): the formatting before it.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub fmt_change: Option<Box<PropChange<CharProps>>>,
++    /// Text fitted into a width (`w:fitText`), kept for saving.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub fit_text: Option<FitText>,
+ }
+ 
+ /// East Asian typography settings of a run (ISO/IEC 29500-1 §17.3.2.10, `w:eastAsianLayout`):
+@@ -632,7 +645,7 @@ impl CharProps {
+         // As for the Latin slots: a slot stays while its named font does.
+         let keep = (self.font_ea_theme, self.font_cs_theme);
+         let (ea, cs) = (self.font_ea.clone(), self.font_cs.clone());
+-        drop_same_fields!(self, base; cs, font_cs, font_ea, font_ea_theme, font_cs_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
++        drop_same_fields!(self, base; fit_text, cs, font_cs, font_ea, font_ea_theme, font_cs_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+         // A font equal to the base's stays when its slot differs, as for the Latin slots.
+         if self.font_ea.is_none() && keep.0 != base.font_ea_theme {
+             self.font_ea = ea;
+@@ -700,7 +713,7 @@ impl CharProps {
+         if patch.font_cs.is_some() && patch.font_cs_theme.is_none() {
+             self.font_cs_theme = None;
+         }
+-        overlay_fields!(self, patch; cs, font_cs, font_ea, font_ea_theme, font_cs_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
++        overlay_fields!(self, patch; fit_text, cs, font_cs, font_ea, font_ea_theme, font_cs_theme, size_cs, bold_cs, italic_cs, lang_bidi, lang_ea, east_asian_layout);
+     }
+ 
+     fn overlay_document_marks(&mut self, patch: &CharProps) {
+diff --git a/crates/wordmodel/src/props/table_props.rs b/crates/wordmodel/src/props/table_props.rs
+index 312644d8bb2ec48824c23331f9bf20eb47cf36bb..be3065139f0bcd712392dcaa200523f2d2fa5e31 100644
+--- a/crates/wordmodel/src/props/table_props.rs
++++ b/crates/wordmodel/src/props/table_props.rs
+@@ -164,6 +164,9 @@ pub struct TableProps {
+     pub space_before: Option<f32>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub space_after: Option<f32>,
++    /// What the file says of the table beyond this: cell spacing, and the sides a row exception leaves out.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ /// Where a floating table sits; the text after it wraps around it.
+@@ -248,6 +251,9 @@ pub struct RowProps {
+     /// Tracked formatting change (`w:trPrChange`).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub fmt_change: Option<Box<PropChange<RowProps>>>,
++    /// What the file says of the row beyond this: cell spacing, alignment.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ fn is_zero(v: &u32) -> bool {
+@@ -304,6 +310,9 @@ pub struct CellProps {
+     /// none).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub picture: Option<Box<CellPicture>>,
++    /// What the file says of the cell beyond this: diagonal lines, text fitted to the width.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ /// A cell's background picture: drawn at its own size where `align` puts it, tiled, or stretched
+diff --git a/crates/wordmodel/src/section.rs b/crates/wordmodel/src/section.rs
+index 538dd27a8406c39c97fc7cba262cbf6a3dab39fa..ece11714a902fc0e7b067be96d8427502f42c69c 100644
+--- a/crates/wordmodel/src/section.rs
++++ b/crates/wordmodel/src/section.rs
+@@ -833,12 +833,16 @@ pub struct SectionProps {
+     /// the end of the document, `Some(false)` never.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub balance_columns: Option<bool>,
++    /// What the file says of the page borders beyond [`SectionProps::page_borders`]: measured from the page's edge, shadows.
++    #[serde(skip_serializing_if = "crate::as_read::AsRead::is_empty")]
++    pub as_read: crate::as_read::AsRead,
+ }
+ 
+ impl Default for SectionProps {
+     /// Word's default: US Letter, 1" margins, 0.5" header/footer distance.
+     fn default() -> Self {
+         SectionProps {
++            as_read: crate::as_read::AsRead::default(),
+             start: SectionStart::NextPage,
+             page_w: 612.0,
+             page_h: 792.0,

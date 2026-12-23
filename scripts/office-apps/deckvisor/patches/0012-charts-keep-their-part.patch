@@ -1,0 +1,1687 @@
+A chart another program made keeps its own part when its title or numbers are edited; fonts without Hangul; two small ones.
+
+- Charts (crates/pptx/src/{chart_edit,chart_workbook}.rs, new; convert.rs `chart_to`; engine cmd/insert/chart.rs no longer forgets the original part when the
+  title or the data change): any edit wrote the chart from the model, which has no label formats, no size or colour of the title, no fonts and no workbook. When
+  only the title, the names, the categories or the values differ from the original part, that part is written with just these places changed:
+  `c:title` / `c:autoTitleDeleted` (the look of the title's runs stays), the points of the caches and, for added rows, their ranges. The cells behind them
+  change in the embedded .xlsx too (shared strings, the table's column names and size, formulas and the calculation chain). A workbook that can't follow
+  (.xlsb, a shared formula, taken cells) goes, as it would bring the old numbers back. Any other edit is written from the model as before.
+- Fonts (ui app/picked_font.rs, new; fonts fontdb.rs `family_has`): a font without Hangul (Arial, Calibri) changes `a:latin` only and Hangul keeps its
+  typeface, as in PowerPoint. The page reads a font's file when it is first asked for, so the pick waits for it and the keys behind it wait too.
+- Tables (engine tools/{hit,pointer}.rs): the border that moves a table, and the inner half of its handles, end halfway to the text of the cell.
+- A new slide takes the keyboard out of the speaker notes (ui app/document_keyboard.rs): what was typed after Ctrl+M went into its notes.
+- Tests: pptx tests/it/chart_edit.rs, ui everyday_tests.rs, engine tests.rs.
+
+---
+diff --git a/Cargo.lock b/Cargo.lock
+index 2e7bf4bd0f0764edc61a18b57ddfe5464bf6d833..c47ac6f0effe2a0d6e141b0a403bbc89fc694907 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2598,6 +2598,7 @@ dependencies = [
+  "deckcraft-geom",
+  "deckcraft-model",
+  "image",
++ "log",
+  "quick-xml 0.41.0",
+  "serde_json",
+  "thiserror 2.0.21",
+diff --git a/apps/deckcraft-web/src/web.rs b/apps/deckcraft-web/src/web.rs
+index dae9212aa79e0d28e11869d514a84af2f242daf8..e00068a7573fbd0cb21aef8a818083251bfd8ecf 100644
+--- a/apps/deckcraft-web/src/web.rs
++++ b/apps/deckcraft-web/src/web.rs
+@@ -215,7 +215,9 @@ impl eframe::App for WebShell {
+         if self.after_commit.frame(&mut raw.events) {
+             ctx.request_repaint();
+         }
+-        self.after_click.frame(ctx, &mut raw.events);
++        let pressed = raw.events.iter().any(|event| matches!(event, egui::Event::PointerButton { pressed: true, .. }));
++        let font_is_coming = self.app.picked_font_is_coming(raw.time, pressed);
++        self.after_click.frame(ctx, &mut raw.events, font_is_coming);
+         self.clipboard.before_frame(ctx, &mut raw.events, &mut self.app);
+         self.app.raw_input_hook(ctx, raw);
+     }
+diff --git a/crates/engine/src/cmd/insert/chart.rs b/crates/engine/src/cmd/insert/chart.rs
+index 171029eeddbe696427ae28b0cc1ac55253c6b098..f94e269781e1c36d9ca20854acf1e3fae30683bf 100644
+--- a/crates/engine/src/cmd/insert/chart.rs
++++ b/crates/engine/src/cmd/insert/chart.rs
+@@ -130,7 +130,7 @@ pub(super) fn chart_data(s: &mut Session, p: &Value) -> Result<Value> {
+                 })
+                 .collect();
+         }
+-        c.raw = None;
++        // `raw` stays: a save compares it with the chart, and writes the new numbers into it.
+         Ok(())
+     })
+ }
+@@ -216,7 +216,7 @@ pub(super) fn chart_options(s: &mut Session, p: &Value) -> Result<Value> {
+         if let Some(v) = str_param(p, "palette") {
+             c.palette = v.to_string();
+         }
+-        c.raw = None;
++        // `raw` stays: a save compares it with the chart, and writes a new title into it.
+         Ok(())
+     })
+ }
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index dcc4452fbc1d54faa073c2baa8c182b6b3cf662e..2e6a4a5b2db64df02842bf852fc7ad746c10180f 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -2629,6 +2629,29 @@ fn a_click_in_a_selected_table_enters_the_clicked_cell() {
+ }
+ 
+ /// Dragging over a table selects cells whether or not the table or a cell had the selection before; only the border moves it.
++/// The bug this prevents: in a small view, or at the handle on the left border, a drag from the first letter of a cell moved
++/// or resized the table.
++#[test]
++fn a_drag_from_the_first_letter_of_a_cell_selects_its_text() {
++    let mut s = session();
++    let id = table_at(&mut s, &[100.0, 100.0, 100.0], json!([["abc", "b", "c"], ["def", "e", "f"], ["ghi", "h", "i"]]));
++    let frame = |s: &Session| s.doc().unwrap().shape(id).unwrap().xfrm.map(|x| (x.x, x.y, x.w, x.h)).unwrap();
++    let was = frame(&s);
++    for (row, at) in [(0, 0.5), (1, 1.5)] {
++        s.execute("edit.deselect", &json!({})).unwrap();
++        s.execute("selection.select", &json!({"ids": [id.0]})).unwrap();
++        // Half the size on the screen: 4 pixels are 8 points, and the text starts 7.2 points in.
++        let event = |kind, x: f64| crate::PointerEvent { tol: 8.0, ..tev(kind, x, was.1 + was.3 / 3.0 * at) };
++        let handle = (row == 1).then_some(crate::tools::Hit::Resize { id, handle: 7 });
++        s.pointer_with_hit(event(PointerKind::Down, was.0 + 5.0), handle).unwrap();
++        s.pointer(event(PointerKind::Drag, was.0 + 60.0)).unwrap();
++        s.pointer(event(PointerKind::Up, was.0 + 60.0)).unwrap();
++        assert_eq!(frame(&s), was, "row {row}");
++        let text = text_sel(&s).unwrap();
++        assert_eq!((text.cell, text.is_range()), (Some((row, 0)), true), "row {row}");
++    }
++}
++
+ #[test]
+ fn only_its_border_moves_a_table() {
+     let mut s = session();
+diff --git a/crates/engine/src/tools/hit.rs b/crates/engine/src/tools/hit.rs
+index e604fdeaa10bf8ba86e742352aef25d37647deb1..46ed39d2361fd9847b478ca365dfac0d71c01091 100644
+--- a/crates/engine/src/tools/hit.rs
++++ b/crates/engine/src/tools/hit.rs
+@@ -207,15 +207,17 @@ pub fn resize_box(o: &Xfrm, h: u8, d: Vec2, keep_aspect: bool, from_center: bool
+     Xfrm { x: c.x - nw / 2.0, y: c.y - nh / 2.0, w: nw, h: nh, rot: o.rot, flip_h: fh, flip_v: fv }
+ }
+ 
+-/// Whether `p` lies in a cell of table `id`, not in the grab band around it (`cell_at` would take
+-/// the nearest cell).
+ /// Whether `p` is over the cells of table `id`, short of its left and top border (`tol`), which move it as its outside
+-/// does; the other borders resize it.
++/// does; the other borders resize it. The border ends halfway to the text of the cell: in a small view `tol` is wider
++/// than the cell's margin, and a drag from the first letter moved the table.
+ pub(super) fn in_table_cell(st: &crate::DocState, id: ShapeId, p: Point, tol: f64) -> bool {
+-    st.shape(id).and_then(|sh| cmd::table::table_frame(st, sh)).is_some_and(|f| {
+-        let q = f.local(p);
+-        (tol..=f.width()).contains(&q.x) && (tol..=f.height()).contains(&q.y) && f.cell_at(q).is_some()
+-    })
++    let Some(sh) = st.shape(id) else { return false };
++    let (ShapeKind::Table(table), Some(f)) = (&sh.kind, cmd::table::table_frame(st, sh)) else { return false };
++    let q = f.local(p);
++    let Some((row, col)) = f.cell_at(q) else { return false };
++    let [left, _, top, _] = table.cell(row, col).and_then(|cell| cell.margins).unwrap_or([7.2, 7.2, 3.6, 3.6]);
++    let band = |margin: f64| tol.min(margin.max(0.0) / 2.0);
++    (band(left)..=f.width()).contains(&q.x) && (band(top)..=f.height()).contains(&q.y)
+ }
+ 
+ /// Resolve a shape's target at slide point `p`, using its effective fill for interior hits.
+diff --git a/crates/engine/src/tools/pointer.rs b/crates/engine/src/tools/pointer.rs
+index f6544c5911e8e9ae4a12ef42d39d898dd0bb7a0b..0c7f7432e3ec1aeab3dca79e959fd2d68884ad7a 100644
+--- a/crates/engine/src/tools/pointer.rs
++++ b/crates/engine/src/tools/pointer.rs
+@@ -112,6 +112,7 @@ impl Session {
+         if !(p.x.is_finite() && p.y.is_finite()) {
+             return Ok(Value::Null);
+         }
++        let transform_hit = self.handles_beside_cells(p, tol, transform_hit);
+         // A press (not a hover) settles an input method's composition, as clicking does in PowerPoint.
+         if !matches!(ev.kind, PointerKind::Move) {
+             self.settle_composition();
+@@ -164,6 +165,16 @@ impl Session {
+         result
+     }
+ 
++    /// What `transform_hit` says, less the inner half of a table's handles: they stand on its border, and reached over the
++    /// first letters of the cells there.
++    fn handles_beside_cells(&self, p: Point, tol: f64, transform_hit: Option<Option<Hit>>) -> Option<Option<Hit>> {
++        let over_a_cell = |hit: &Hit| match hit {
++            Hit::Resize { id, .. } => self.active().is_some_and(|st| in_table_cell(st, *id, p, tol)),
++            _ => false,
++        };
++        transform_hit.map(|hit| hit.filter(|hit| !over_a_cell(hit)))
++    }
++
+     fn pointer_hit(&self, p: Point, tol: f64, transform_hit: Option<Option<Hit>>) -> Option<Hit> {
+         match transform_hit {
+             Some(hit) => hit.or_else(|| self.hit_test_with_transform(p, tol, false)),
+diff --git a/crates/fonts/src/fontdb.rs b/crates/fonts/src/fontdb.rs
+index d63ffa89335f6d4ac4bdb2368ac9b14ca087ed07..f1c01114c9dbedcddbf695b89aed1a5154591c73 100644
+--- a/crates/fonts/src/fontdb.rs
++++ b/crates/fonts/src/fontdb.rs
+@@ -1210,6 +1210,15 @@ impl FontDb {
+         self.catalog.family(family).is_some() || !self.legacy_faces(family).is_empty()
+     }
+ 
++    /// Whether `family` itself has `c`, whatever would stand in for it. `None` when it is neither installed nor read yet
++    /// nor one of the Latin families documents often name.
++    pub fn family_has(&self, family: &str, c: char) -> Option<bool> {
++        if let Some(face) = self.try_family(family, "Regular") {
++            return Some(face.covers(c));
++        }
++        (has_metric_twin(family) || is_office_cloud_font(family) || office_twin(family).is_some()).then_some(false)
++    }
++
+     /// The cataloged faces whose Windows family is `family` ("Segoe UI Semibold"): the catalogue
+     /// lists them under their typographic family only.
+     fn legacy_faces(&self, family: &str) -> Vec<craft::font_catalog::FaceInfo> {
+diff --git a/crates/fonts/src/page.rs b/crates/fonts/src/page.rs
+index 3e17148ed1d2d73970e2cab9c3247be6f7edf5ec..9dfe9122370873a86cdb38b927972f85341de60f 100644
+--- a/crates/fonts/src/page.rs
++++ b/crates/fonts/src/page.rs
+@@ -124,6 +124,11 @@ pub(crate) fn ask(family: &str) -> bool {
+     f.waiting > 0
+ }
+ 
++/// Asks for `family` as text does, for one who has to know what is in it. Whether it is still to come.
++pub fn coming(family: &str) -> bool {
++    ask(family)
++}
++
+ /// The systems' families for the characters no text font has, by kind of character.
+ const EMOJI: &[&str] = &["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"];
+ const SYMBOLS: &[&str] = &["Segoe UI Symbol", "Apple Symbols", "Noto Sans Symbols2", "Noto Sans Symbols 2", "DejaVu Sans"];
+diff --git a/crates/pptx/Cargo.toml b/crates/pptx/Cargo.toml
+index a7d02017d0175ad9d7f06ce11bbd00dd700bd9f9..3ac22de5b046e456a1da5440c44221f4891c7165 100644
+--- a/crates/pptx/Cargo.toml
++++ b/crates/pptx/Cargo.toml
+@@ -22,6 +22,7 @@ deckcraft-model = { workspace = true }
+ deckcraft-geom = { workspace = true }
+ deckcraft-color = { workspace = true }
+ thiserror = { workspace = true }
++log = { workspace = true }
+ 
+ [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+ craft-audio = { workspace = true, features = ["flac-encode"] }
+diff --git a/crates/pptx/src/chart_edit.rs b/crates/pptx/src/chart_edit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..70df179a6011faf7ec5525f4b499934ad0977a20
+--- /dev/null
++++ b/crates/pptx/src/chart_edit.rs
+@@ -0,0 +1,508 @@
++//! Edits to a chart another program made, written into its own part.
++//!
++//! The model holds only some of what a chart part says. Written from the model, the chart loses the
++//! rest (label formats, the title's size and colour, fonts, the embedded workbook) and PowerPoint
++//! draws a different one. So when only the title, the names, the categories or the values changed,
++//! the original part stays and those places in it change, with the workbook cells behind them.
++
++use std::collections::BTreeMap;
++
++use craft_drawingml::chart::{Chart, ChartType};
++use craft_drawingml::xmlx;
++use craft_xml::{El, Local, Node};
++
++use crate::chart_workbook::{self, Cell, CellValue, Range};
++
++/// Turns `now` into its original part with the edits in it. `read` is that part as the model reads
++/// it. `false`, with `now` as it was, when something else was edited too or the part has no place
++/// for an edit.
++pub(crate) fn keep_original(now: &mut Chart, read: &Chart) -> bool {
++    let Some(raw) = read.raw.as_deref() else { return false };
++    if !only_text_and_values_differ(now, read) {
++        return false;
++    }
++    let Ok(mut doc) = xmlx::parse(raw.as_bytes()) else { return false };
++    let Some(cells) = edit_points(&mut doc, now, read) else { return false };
++    if now.title != read.title && !edit_title(&mut doc, now.title.as_deref()) {
++        return false;
++    }
++    if !cells.is_empty() {
++        update_workbook(now, &doc, &cells);
++    }
++    now.raw = Some(doc.to_xml());
++    // Written as it is. A chartEx part is compared with the model again, and is equal to it.
++    now.verbatim = !now.kind.is_chartex();
++    true
++}
++
++fn only_text_and_values_differ(now: &mut Chart, read: &Chart) -> bool {
++    if now.series.len() != read.series.len() {
++        return false;
++    }
++    // The workbook's bytes are not worth a copy; they are no part of the comparison.
++    let kept = std::mem::take(&mut now.kept);
++    let mut same = now.clone();
++    now.kept = kept;
++    same.title.clone_from(&read.title);
++    same.categories.clone_from(&read.categories);
++    for (series, original) in same.series.iter_mut().zip(&read.series) {
++        series.name.clone_from(&original.name);
++        series.values.clone_from(&original.values);
++    }
++    same == *read
++}
++
++// ---------------------------------------------------------------------------
++// Title
++// ---------------------------------------------------------------------------
++
++/// `local` with the prefix `e` has.
++fn named(e: &El, local: &str) -> String {
++    if e.prefix().is_empty() { local.to_string() } else { format!("{}:{local}", e.prefix()) }
++}
++
++fn edit_title(doc: &mut El, text: Option<&str>) -> bool {
++    // Text elements are `a:`; a part that calls that namespace something else gets a declaration.
++    let declared = doc.ns_decls().any(|(prefix, uri)| prefix == "a" && uri.contains("/drawingml/") && uri.ends_with("/main"));
++    let Some(chart) = doc.child_mut(Local("chart")) else { return false };
++    let is_title = |n: &Node| matches!(n, Node::El(e) if e.is(Local("title")));
++    let ex = chart.prefix() == "cx";
++    match text {
++        None => chart.children.retain(|n| !is_title(n)),
++        Some(text) => {
++            if !chart.children.iter().any(is_title) {
++                let mut title = El::new(named(chart, "title"));
++                if ex {
++                    title = title.with_attr("pos", "t").with_attr("align", "ctr").with_attr("overlay", 0);
++                } else {
++                    title.push(El::new(named(chart, "overlay")).with_attr("val", 0));
++                }
++                chart.children.insert(0, title.into());
++            }
++            let Some(title) = chart.child_mut(Local("title")) else { return false };
++            if ex { retype_chartex_title(title, text) } else { retype_title(title, text, declared) }
++        }
++    }
++    if !ex {
++        set_auto_title_deleted(chart, text.is_none());
++    }
++    true
++}
++
++/// `c:autoTitleDeleted`, which follows the title. Without it a chart of one series draws the name of
++/// the series where the title was.
++fn set_auto_title_deleted(chart: &mut El, deleted: bool) {
++    if let Some(e) = chart.child_mut(Local("autoTitleDeleted")) {
++        e.set_attr("val", u8::from(deleted));
++    } else if deleted {
++        let e = El::new(named(chart, "autoTitleDeleted")).with_attr("val", 1);
++        chart.children.insert(0, e.into());
++    }
++}
++
++fn retype_title(title: &mut El, text: &str, declared: bool) {
++    if let Some(rich) = title.child_mut(Local("tx")).and_then(|tx| tx.child_mut(Local("rich"))) {
++        retype(rich, text);
++        return;
++    }
++    // A title taken from a cell, or the automatic one: typed text takes its place, as in
++    // PowerPoint, and looks as `c:txPr` says.
++    let style = title.child(Local("txPr")).cloned();
++    title.children.retain(|n| !matches!(n, Node::El(e) if e.is(Local("tx")) || e.is(Local("txPr"))));
++    let part = |name: &str| style.as_ref().and_then(|s| s.child(Local(name))).cloned();
++    let mut rich = El::new(named(title, "rich"));
++    if !declared {
++        rich.set_attr("xmlns:a", "http://schemas.openxmlformats.org/drawingml/2006/main");
++    }
++    rich.push(part("bodyPr").unwrap_or_else(|| El::new("a:bodyPr")));
++    rich.push(part("lstStyle").unwrap_or_else(|| El::new("a:lstStyle")));
++    let mut paragraph = El::new("a:p");
++    let mut run = El::new("a:r");
++    if let Some(properties) = part("p").and_then(|p| p.child(Local("pPr")).cloned()) {
++        if let Some(mut look) = properties.child(Local("defRPr")).cloned() {
++            look.name = "a:rPr".into();
++            run.push(look);
++        }
++        paragraph.push(properties);
++    }
++    run.push(El::new("a:t"));
++    paragraph.push(run);
++    rich.push(paragraph);
++    retype(&mut rich, text);
++    let tx = El::new(named(title, "tx")).with_child(rich);
++    title.children.insert(0, tx.into());
++}
++
++/// An Office 2016 chart holds its title twice: as data, and in the text that gives its look.
++fn retype_chartex_title(title: &mut El, text: &str) {
++    if let Some(rich) = title.child_mut(Local("tx")).and_then(|tx| tx.child_mut(Local("rich"))) {
++        retype(rich, text);
++        return;
++    }
++    let (tx, data, v) = (named(title, "tx"), named(title, "txData"), named(title, "v"));
++    title.children.retain(|n| !matches!(n, Node::El(e) if e.is(Local("tx"))));
++    title.children.insert(0, El::new(tx).with_child(El::new(data).with_child(El::new(v).with_text(text))).into());
++    if let Some(look) = title.child_mut(Local("txPr")).filter(|look| look.find(Local("r")).is_some()) {
++        retype(look, text);
++    }
++}
++
++/// Types `text` over what a text body says, one paragraph a line, and keeps the look of what stands
++/// around the changed characters.
++fn retype(body: &mut El, text: &str) {
++    let lines: Vec<&str> = text.split('\n').collect();
++    let mut seen = 0;
++    body.children.retain(|n| {
++        let paragraph = matches!(n, Node::El(e) if e.is(Local("p")));
++        seen += usize::from(paragraph);
++        !paragraph || seen <= lines.len()
++    });
++    let mut last = None;
++    let mut lines = lines.into_iter();
++    for (at, node) in body.children.iter_mut().enumerate() {
++        if let Node::El(e) = node
++            && e.is(Local("p"))
++            && let Some(line) = lines.next()
++        {
++            retype_paragraph(e, line);
++            last = Some((at, e.clone()));
++        }
++    }
++    let (mut at, pattern) = last.unwrap_or_else(|| (body.children.len(), El::new("a:p")));
++    for line in lines {
++        let mut paragraph = pattern.clone();
++        retype_paragraph(&mut paragraph, line);
++        at = (at + 1).min(body.children.len());
++        body.children.insert(at, paragraph.into());
++    }
++}
++
++fn retype_paragraph(p: &mut El, line: &str) {
++    let is_run = |e: &El| e.is(Local("r")) || e.is(Local("fld"));
++    let said = |e: &El| e.child(Local("t")).map(El::deep_text).unwrap_or_default();
++    let old: String = p.elements().filter(|e| is_run(e)).map(said).collect();
++    if old == line && !old.is_empty() {
++        return;
++    }
++    if !p.elements().any(is_run) {
++        let end = p.children.iter().position(|n| matches!(n, Node::El(e) if e.is(Local("endParaRPr"))));
++        let mut run = El::new("a:r");
++        if let Some(Node::El(look)) = end.and_then(|at| p.children.get(at)) {
++            let mut look = look.clone();
++            look.name = "a:rPr".into();
++            run.push(look);
++        }
++        run.push(El::new("a:t"));
++        p.children.insert(end.unwrap_or(p.children.len()), run.into());
++    }
++    let old: Vec<char> = old.chars().collect();
++    let new: Vec<char> = line.chars().collect();
++    let before = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
++    let after = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count().min(old.len().min(new.len()) - before);
++    let (gone, typed) = (before..old.len() - after, &new[before..new.len() - after]);
++    // What is typed belongs to the run it replaces the start of, else to the one before it.
++    let place = if gone.is_empty() { before.saturating_sub(1) } else { before };
++    let mut typed = Some(typed);
++    let mut start = 0;
++    let runs = p.elements().filter(|e| is_run(e)).count();
++    let mut left = runs;
++    for node in &mut p.children {
++        let Node::El(run) = node else { continue };
++        if !is_run(run) {
++            continue;
++        }
++        left -= 1;
++        let end = start + said(run).chars().count();
++        let mut text: Vec<char> = old[start..end.min(gone.start).max(start)].to_vec();
++        if (place < end || left == 0)
++            && let Some(typed) = typed.take()
++        {
++            text.extend(typed);
++            if !typed.is_empty() && run.is(Local("fld")) {
++                // A field would write its own text over it.
++                run.name = named(run, "r");
++                run.attrs.clear();
++                run.children.retain(|n| matches!(n, Node::El(e) if e.is(Local("rPr")) || e.is(Local("t"))));
++            }
++        }
++        text.extend(&old[end.min(gone.end.max(start))..end]);
++        if let Some(t) = run.child_mut(Local("t")) {
++            t.children = vec![Node::Text(text.into_iter().collect())];
++        }
++        start = end;
++    }
++    if !line.is_empty() {
++        p.children.retain(|n| !matches!(n, Node::El(e) if is_run(e) && said(e).is_empty()));
++    }
++    // A line break that now stands before or after everything is an empty line.
++    let runs_at = |p: &El, last: bool| {
++        let mut found = p.children.iter().enumerate().filter(|(_, n)| matches!(n, Node::El(e) if is_run(e))).map(|(at, _)| at);
++        if last { found.next_back() } else { found.next() }
++    };
++    if let (Some(first), Some(last)) = (runs_at(p, false), runs_at(p, true)) {
++        let mut at = 0;
++        p.children.retain(|n| {
++            at += 1;
++            (first..=last).contains(&(at - 1)) || !matches!(n, Node::El(e) if e.is(Local("br")))
++        });
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Data
++// ---------------------------------------------------------------------------
++
++/// Workbook cells to write; `lost` when the workbook can no longer say what the chart says.
++#[derive(Default)]
++struct Cells {
++    list: BTreeMap<(String, u32, u32), Cell>,
++    lost: bool,
++}
++
++impl Cells {
++    fn is_empty(&self) -> bool {
++        self.list.is_empty() && !self.lost
++    }
++
++    fn add(&mut self, sheet: &str, (column, row): (u32, u32), value: CellValue, fresh: bool) {
++        let cell = Cell { value, fresh };
++        match self.list.entry((sheet.to_string(), row, column)) {
++            std::collections::btree_map::Entry::Vacant(e) => {
++                e.insert(cell);
++            }
++            std::collections::btree_map::Entry::Occupied(e) => self.lost |= e.get().value != cell.value,
++        }
++    }
++}
++
++type Change = (usize, CellValue);
++
++/// Writes the changed names, categories and values into the caches. `None` when there is no place
++/// for one of them.
++fn edit_points(doc: &mut El, now: &Chart, read: &Chart) -> Option<Cells> {
++    let mut cells = Cells::default();
++    let category = |c: &Chart, at: usize| c.categories.get(at).cloned().unwrap_or_default();
++    let categories: Vec<Change> = (0..now.categories.len().max(read.categories.len()))
++        .filter(|at| category(now, *at) != category(read, *at))
++        .map(|at| (at, text_value(category(now, at))))
++        .collect();
++    let value = |v: &[Option<f64>], at: usize| v.get(at).copied().flatten();
++    let values: Vec<Vec<Change>> = now
++        .series
++        .iter()
++        .zip(&read.series)
++        .map(|(new, old)| {
++            (0..new.values.len().max(old.values.len()))
++                .filter(|at| value(&new.values, *at) != value(&old.values, *at))
++                .map(|at| (at, value(&new.values, at).map_or(CellValue::Blank, CellValue::Number)))
++                .collect()
++        })
++        .collect();
++    let renamed = now.series.iter().zip(&read.series).any(|(new, old)| new.name != old.name);
++    if categories.is_empty() && !renamed && values.iter().all(Vec::is_empty) {
++        return Some(cells);
++    }
++    // An Office 2016 chart keeps its data elsewhere; the first column of a scatter chart is its x values.
++    if now.kind.is_chartex() || !categories.is_empty() && matches!(now.kind, ChartType::Scatter | ChartType::Bubble) {
++        return None;
++    }
++    let plot = doc.child_mut(Local("chart"))?.child_mut(Local("plotArea"))?;
++    let series: Vec<&mut El> = plot
++        .elements_mut()
++        .filter(|g| g.local().ends_with("Chart"))
++        .flat_map(|g| g.elements_mut().filter(|s| s.is(Local("ser"))))
++        .collect();
++    if series.len() != read.series.len() {
++        return None;
++    }
++    // Rows added at the end: every series gets them, or their ranges would no longer agree.
++    let had = read.series.iter().map(|s| s.values.len()).fold(read.categories.len(), usize::max);
++    let has = values.iter().flatten().chain(&categories).map(|(at, _)| at + 1).fold(0, usize::max);
++    let grow = (has > had).then_some(has);
++    for (at, series) in series.into_iter().enumerate() {
++        let (new, old) = (now.series.get(at)?, read.series.get(at)?);
++        if new.name != old.name {
++            rename_series(series, &new.name, &mut cells)?;
++        }
++        if let Some(source) = series.child_mut(Local("cat")) {
++            // A series with categories of its own keeps them.
++            let own: Vec<Change> = categories.iter().filter(|(at, _)| point_text(source, *at) == category(read, *at)).cloned().collect();
++            if !own.is_empty() || grow.is_some() {
++                set_points(source, &own, grow, &mut cells)?;
++            }
++        } else if at == 0 && !categories.is_empty() {
++            return None;
++        }
++        let changed = values.get(at)?;
++        if !changed.is_empty() || grow.is_some() {
++            let source = if series.child(Local("val")).is_some() { "val" } else { "yVal" };
++            set_points(series.child_mut(Local(source))?, changed, grow, &mut cells)?;
++        }
++    }
++    Some(cells)
++}
++
++fn text_value(text: String) -> CellValue {
++    if text.is_empty() { CellValue::Blank } else { CellValue::Text(text) }
++}
++
++fn rename_series(series: &mut El, name: &str, cells: &mut Cells) -> Option<()> {
++    if let Some(tx) = series.child_mut(Local("tx")) {
++        if let Some(v) = tx.child_mut(Local("v")) {
++            v.children = vec![Node::Text(name.to_string())];
++            return Some(());
++        }
++        return set_points(tx, &[(0, text_value(name.to_string()))], None, cells);
++    }
++    let after = series.children.iter().rposition(|n| matches!(n, Node::El(e) if e.is(Local("idx")) || e.is(Local("order"))))?;
++    let v = El::new(named(series, "v")).with_text(name);
++    let tx = El::new(named(series, "tx")).with_child(v);
++    series.children.insert(after + 1, tx.into());
++    Some(())
++}
++
++const SOURCES: [&str; 4] = ["numRef", "strRef", "numLit", "strLit"];
++
++fn cache_of(source: &El) -> Option<&El> {
++    let data = source.elements().find(|e| SOURCES.contains(&e.local()))?;
++    if data.local().ends_with("Lit") { Some(data) } else { data.elements().find(|e| matches!(e.local(), "strCache" | "numCache")) }
++}
++
++fn point_at(e: &El) -> Option<usize> {
++    e.is(Local("pt")).then(|| e.attr_local("idx").and_then(|i| i.trim().parse().ok())).flatten()
++}
++
++fn point_text(source: &El, at: usize) -> String {
++    let point = cache_of(source).and_then(|c| c.elements().find(|e| point_at(e) == Some(at)));
++    point.and_then(|p| p.child(Local("v"))).map(El::deep_text).unwrap_or_default()
++}
++
++/// Writes `changes` into the cache (or the literal) of a data source and notes the cells they came
++/// from; `grow` is the number of points it has from now on.
++fn set_points(source: &mut El, changes: &[Change], grow: Option<usize>, cells: &mut Cells) -> Option<()> {
++    let count = cache_of(source)?.child(Local("ptCount"))?.attr_local("val")?.trim().parse::<usize>().ok()?;
++    let data = source.elements_mut().find(|e| SOURCES.contains(&e.local()))?;
++    let numeric = data.local().starts_with("num");
++    let mut changes = changes.to_vec();
++    if numeric {
++        for (_, value) in &mut changes {
++            if let CellValue::Text(text) = value
++                && let Some(number) = text.trim().parse::<f64>().ok().filter(|n| n.is_finite())
++            {
++                *value = CellValue::Number(number);
++            }
++        }
++        if changes.iter().any(|(_, v)| matches!(v, CellValue::Text(_))) {
++            to_text_source(data);
++        }
++    }
++    let literal = data.local().ends_with("Lit");
++    let formula = data.child(Local("f")).map(El::deep_text);
++    let cache = if literal { &mut *data } else { data.elements_mut().find(|e| matches!(e.local(), "strCache" | "numCache"))? };
++    for (at, value) in &changes {
++        set_point(cache, *at, value);
++    }
++    let len = grow.unwrap_or(count).max(count);
++    if let Some(n) = cache.child_mut(Local("ptCount")) {
++        n.set_attr("val", len);
++    }
++    if literal {
++        return Some(());
++    }
++    // With hidden or odd ranges a point's place in the cache doesn't say which cell it came from.
++    let Some(range) = formula.as_deref().and_then(Range::parse).filter(|r| r.len() == count) else {
++        cells.lost = true;
++        return Some(());
++    };
++    for (at, value) in changes {
++        cells.add(&range.sheet, range.cell(at), value, at >= count);
++    }
++    if len > count
++        && let Some(f) = data.child_mut(Local("f"))
++    {
++        f.children = vec![Node::Text(range.grown(len))];
++    }
++    Some(())
++}
++
++/// Numbers (years, dates) of which one is now a word: the source says text, as Excel's would.
++fn to_text_source(data: &mut El) {
++    let to = data.local().replacen("num", "str", 1);
++    data.name = named(data, &to);
++    data.children.retain(|n| !matches!(n, Node::El(e) if e.is(Local("formatCode"))));
++    if let Some(cache) = data.child_mut(Local("numCache")) {
++        cache.name = named(cache, "strCache");
++        cache.children.retain(|n| !matches!(n, Node::El(e) if e.is(Local("formatCode"))));
++    }
++}
++
++fn set_point(cache: &mut El, at: usize, value: &CellValue) {
++    let text = match value {
++        CellValue::Blank => {
++            cache.children.retain(|n| !matches!(n, Node::El(e) if point_at(e) == Some(at)));
++            return;
++        }
++        CellValue::Number(n) => n.to_string(),
++        CellValue::Text(t) => t.clone(),
++    };
++    let v = El::new(named(cache, "v")).with_text(text);
++    let place = cache.children.iter().position(|n| matches!(n, Node::El(e) if point_at(e) == Some(at)));
++    if let Some(Node::El(point)) = place.and_then(|i| cache.children.get_mut(i)) {
++        point.children.retain(|n| !matches!(n, Node::El(e) if e.is(Local("v"))));
++        point.children.insert(0, v.into());
++        return;
++    }
++    let point = El::new(named(cache, "pt")).with_attr("idx", at).with_child(v);
++    let next = cache.children.iter().position(|n| matches!(n, Node::El(e) if point_at(e).is_some_and(|i| i > at) || e.is(Local("extLst"))));
++    cache.children.insert(next.unwrap_or(cache.children.len()), point.into());
++}
++
++/// The embedded workbook gets the same numbers: "Edit Data" in PowerPoint reads the chart from it
++/// again. One that can't be written (.xlsb, a cell out of a shared formula) goes, as it would bring the old
++/// numbers back.
++fn update_workbook(now: &mut Chart, doc: &El, cells: &Cells) {
++    let Some(id) = doc.child(Local("externalData")).and_then(|e| e.attr_local("r:id")) else { return };
++    let Some(rel) = now.kept.rels.iter().find(|r| r.id == id && !r.external) else { return };
++    let name = craft_opc::normalize(&rel.part);
++    let id = rel.id.clone();
++    if let Some(part) = now.kept.parts.iter_mut().find(|p| craft_opc::normalize(&p.name) == name)
++        && !cells.lost
++        && let Some(bytes) = chart_workbook::with_cells(&part.bytes, &cells.list)
++    {
++        part.bytes = bytes;
++        return;
++    }
++    // The writer drops `c:externalData` with its relationship.
++    log::warn!("pptx: chart data changed; {name} can't follow and was not written back");
++    now.kept.rels.retain(|r| r.id != id);
++    now.kept.parts.retain(|p| craft_opc::normalize(&p.name) != name);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A waterfall chart (`cx:`) says its title in two places and is compared with the model again when it is written.
++    #[test]
++    fn an_office_2016_chart_keeps_its_part_with_a_new_title() {
++        let part = |title: &str| {
++            format!(
++                r#"<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><cx:chartData><cx:data id="0"><cx:strDim type="cat"><cx:lvl ptCount="1"><cx:pt idx="0">1월</cx:pt></cx:lvl></cx:strDim><cx:numDim type="val"><cx:lvl ptCount="1" formatCode="General"><cx:pt idx="0">3</cx:pt></cx:lvl></cx:numDim></cx:data></cx:chartData><cx:chart>{title}<cx:plotArea><cx:plotAreaRegion><cx:series layoutId="waterfall"><cx:dataId val="0"/></cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>"#
++            )
++        };
++        let title = |text: &str| {
++            format!(
++                r#"<cx:title pos="t" align="ctr" overlay="0"><cx:tx><cx:txData><cx:v>{text}</cx:v></cx:txData></cx:tx><cx:txPr><a:bodyPr/><a:p><a:r><a:rPr sz="2000"/><a:t>{text}</a:t></a:r></a:p></cx:txPr></cx:title>"#
++            )
++        };
++        let read = craft_drawingml::chart::chartex::read_chartex_xml(part(&title("원래")).as_bytes()).expect("a waterfall chart");
++        for (to, expected) in [(Some("새 제목"), title("새 제목")), (None, String::new())] {
++            let mut now = read.clone();
++            now.title = to.map(String::from);
++            assert!(keep_original(&mut now, &read));
++            assert_eq!(now.raw.as_deref(), Some(part(&expected).as_str()));
++            let written = craft_drawingml::chart::write::chartex_part(&now).expect("a chartEx part");
++            assert!(written.1, "the original part is written");
++        }
++    }
++}
+diff --git a/crates/pptx/src/chart_workbook.rs b/crates/pptx/src/chart_workbook.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8f590e48f131603def970b8afa7c96f9a196df6
+--- /dev/null
++++ b/crates/pptx/src/chart_workbook.rs
+@@ -0,0 +1,303 @@
++//! Writes cells of the workbook embedded in a chart, and leaves the rest of it as it was.
++
++use std::collections::BTreeMap;
++
++use craft_opc::{Compression, LazyPackage, Limits, ZipOut, compression_for, rels_path};
++use craft_xml::{El, Local, Node, Options, Writer};
++
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) enum CellValue {
++    Blank,
++    Number(f64),
++    Text(String),
++}
++
++pub(crate) struct Cell {
++    pub value: CellValue,
++    /// Outside the range the chart read so far: whatever stands there belongs to someone else.
++    pub fresh: bool,
++}
++
++/// A row or a column of one sheet, as a chart's formula names it. Columns and rows count from 1.
++#[derive(Debug, PartialEq)]
++pub(crate) struct Range {
++    pub sheet: String,
++    /// The sheet as the formula writes it, with its `!`.
++    prefix: String,
++    column: u32,
++    row: u32,
++    columns: u32,
++    rows: u32,
++}
++
++impl Range {
++    /// `Sheet1!$B$2:$B$5`. `None` for names, areas in other files and areas of several rows and columns.
++    pub fn parse(formula: &str) -> Option<Range> {
++        let formula = formula.trim();
++        let (sheet, area) = formula.rsplit_once('!')?;
++        let name = match sheet.strip_prefix('\'') {
++            Some(quoted) => quoted.strip_suffix('\'')?.replace("''", "'"),
++            None => sheet.to_string(),
++        };
++        if name.is_empty() || name.contains(['[', '(', ',']) {
++            return None;
++        }
++        let (from, to) = area.split_once(':').unwrap_or((area, area));
++        let ((column, row), (last_column, last_row)) = (cell_ref(from)?, cell_ref(to)?);
++        let (columns, rows) = (last_column.checked_sub(column)? + 1, last_row.checked_sub(row)? + 1);
++        (columns == 1 || rows == 1).then(|| Range { sheet: name, prefix: format!("{sheet}!"), column, row, columns, rows })
++    }
++
++    pub fn len(&self) -> usize {
++        (self.columns.max(self.rows)) as usize
++    }
++
++    /// The cell of point `at`; past the end it is the next one in the same direction.
++    pub fn cell(&self, at: usize) -> (u32, u32) {
++        let at = at as u32;
++        if self.columns > 1 { (self.column + at, self.row) } else { (self.column, self.row + at) }
++    }
++
++    /// The formula for `len` points.
++    pub fn grown(&self, len: usize) -> String {
++        let (column, row) = self.cell(len.saturating_sub(1));
++        format!("{}${}${}:${}${row}", self.prefix, column_name(self.column), self.row, column_name(column))
++    }
++}
++
++/// `$B$2` as (column, row).
++fn cell_ref(text: &str) -> Option<(u32, u32)> {
++    let text: String = text.chars().filter(|c| *c != '$').collect();
++    let digits = text.find(|c: char| c.is_ascii_digit())?;
++    let (letters, row) = text.split_at(digits);
++    if letters.is_empty() || letters.len() > 3 || !letters.chars().all(|c| c.is_ascii_alphabetic()) {
++        return None;
++    }
++    let column = letters.bytes().fold(0, |n, b| n * 26 + u32::from(b.to_ascii_uppercase() - b'A') + 1);
++    let row = row.parse().ok().filter(|r| (1..=1_048_576).contains(r))?;
++    Some((column, row))
++}
++
++fn column_name(mut column: u32) -> String {
++    let mut out = String::new();
++    while column > 0 {
++        column -= 1;
++        out.insert(0, char::from(b'A' + (column % 26) as u8));
++        column /= 26;
++    }
++    out
++}
++
++const LIMITS: Limits = Limits::new(10_000, 256 << 20, 512 << 20);
++
++fn document(root: &El) -> Vec<u8> {
++    let mut w = Writer::document();
++    w.raw(&root.to_xml());
++    w.into_bytes()
++}
++
++/// A SpreadsheetML element in the prefix `like` has.
++fn named(like: &El, local: &str) -> String {
++    if like.prefix().is_empty() { local.to_string() } else { format!("{}:{local}", like.prefix()) }
++}
++
++/// The workbook with `cells` (sheet, row, column) written. `None` when it is no .xlsx, or a cell can't be
++/// written without harm to its neighbours.
++pub(crate) fn with_cells(workbook: &[u8], cells: &BTreeMap<(String, u32, u32), Cell>) -> Option<Vec<u8>> {
++    let mut package = LazyPackage::open(workbook, &LIMITS).ok()?;
++    let options = Options::default();
++    let book_part = package.rels("").ok()?.first("officeDocument")?.target.clone();
++    let mut book = package.read_xml(&book_part, &options).ok()??;
++    let book_rels = package.rels(&book_part).ok()?;
++    let mut changed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
++    let mut strings = match book_rels.first("sharedStrings") {
++        Some(rel) => Some((rel.target.clone(), package.read_xml(&rel.target, &options).ok()??)),
++        None => None,
++    };
++    let (mut words, mut formula_gone, mut formulas) = (0u32, false, book_rels.first("calcChain").is_some());
++
++    let mut sheets: Vec<&str> = cells.keys().map(|(sheet, ..)| sheet.as_str()).collect();
++    sheets.dedup();
++    for name in sheets {
++        let entry = book.child(Local("sheets"))?.children(Local("sheet")).find(|s| s.attr("name").is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
++        let rel = book_rels.by_id(entry.attr_local("r:id")?).filter(|r| r.kind() == "worksheet")?;
++        let mut sheet = package.read_xml(&rel.target, &options).ok()??;
++        formulas |= sheet.find(Local("f")).is_some();
++        let sheet_rels = package.rels(&rel.target).ok()?;
++        let mut tables = vec![];
++        for table in sheet_rels.all("table") {
++            tables.push((table.target.clone(), package.read_xml(&table.target, &options).ok()??, false));
++        }
++        for ((_, row, column), cell) in cells.iter().filter(|((sheet, ..), _)| sheet == name) {
++            for (_, table, touched) in &mut tables {
++                *touched |= follow_in_table(table, (*column, *row), &cell.value, &sheet)?;
++            }
++            formula_gone |= set_cell(&mut sheet, (*column, *row), cell, &mut strings, &mut words)?;
++        }
++        changed.insert(rel.target.clone(), document(&sheet));
++        changed.extend(tables.into_iter().filter(|(.., touched)| *touched).map(|(part, table, _)| (part, document(&table))));
++    }
++    if words > 0
++        && let Some((part, mut table)) = strings
++    {
++        for count in ["count", "uniqueCount"] {
++            if let Some(n) = table.attr_u32(count) {
++                table.set_attr(count, n + words);
++            }
++        }
++        changed.insert(part, document(&table));
++    }
++    let mut dropped = None;
++    if formula_gone && let Some(chain) = book_rels.first("calcChain") {
++        // It names cells with a formula; Excel makes it again.
++        dropped = Some(chain.target.clone());
++        let rels = rels_path(&book_part);
++        changed.insert(rels.clone(), without(package.read_xml(&rels, &options).ok()??, |e| e.attr("Id") == Some(chain.id.as_str())));
++        let types = "[Content_Types].xml";
++        let part = format!("/{}", chain.target.trim_start_matches('/'));
++        changed.insert(types.into(), without(package.read_xml(types, &options).ok()??, |e| e.attr("PartName").is_some_and(|n| n.eq_ignore_ascii_case(&part))));
++    }
++    if formulas {
++        recalculate(&mut book);
++        changed.insert(book_part, document(&book));
++    }
++    let key = |part: &str| craft_opc::normalize(part);
++    let changed: BTreeMap<String, Vec<u8>> = changed.into_iter().map(|(part, bytes)| (key(&part), bytes)).collect();
++    let dropped = dropped.map(|part| key(&part));
++    let mut out = ZipOut::new();
++    let names: Vec<String> = package.names().into_iter().filter(|n| Some(*n) != dropped.as_deref()).filter_map(|n| package.canonical(n)).collect();
++    for name in names {
++        match changed.get(&key(&name)) {
++            Some(bytes) => out.add(&name, bytes, Compression::Deflate).ok()?,
++            None => {
++                let bytes = package.read(&name).ok()??;
++                out.add(&name, &bytes, compression_for(&name)).ok()?;
++            }
++        }
++    }
++    out.finish().ok()
++}
++
++fn without(mut root: El, gone: impl Fn(&El) -> bool) -> Vec<u8> {
++    root.children.retain(|n| !matches!(n, Node::El(e) if gone(e)));
++    document(&root)
++}
++
++/// Formulas are worked out again when the workbook is opened: some read the cells written here.
++fn recalculate(book: &mut El) {
++    if let Some(calc) = book.child_mut(Local("calcPr")) {
++        calc.set_attr("fullCalcOnLoad", 1);
++        return;
++    }
++    let before = ["sheets", "functionGroups", "externalReferences", "definedNames"];
++    let at = book.children.iter().rposition(|n| matches!(n, Node::El(e) if before.contains(&e.local())));
++    let calc = El::new(named(book, "calcPr")).with_attr("fullCalcOnLoad", 1);
++    book.children.insert(at.map_or(book.children.len(), |at| at + 1), calc.into());
++}
++
++/// The table (the blue frame PowerPoint puts around chart data) follows its cells as it does in
++/// Excel: a heading names its column, and a row typed below joins it. Whether it changed.
++fn follow_in_table(table: &mut El, (column, row): (u32, u32), value: &CellValue, sheet: &El) -> Option<bool> {
++    let (from, to) = table.attr("ref")?.split_once(':').map(|(a, b)| (a.to_string(), b.to_string()))?;
++    let ((left, top), (right, bottom)) = (cell_ref(&from)?, cell_ref(&to)?);
++    if !(left..=right).contains(&column) {
++        return Some(false);
++    }
++    let headed = table.attr_u32("headerRowCount") != Some(0);
++    if headed && row == top {
++        let CellValue::Text(name) = value else { return None };
++        // A formula may call the column by its name.
++        if sheet.find_all(Local("f")).any(|f| f.deep_text().contains('[')) {
++            return None;
++        }
++        let columns = table.child_mut(Local("tableColumns"))?;
++        let at = (column - left) as usize;
++        if columns.elements().enumerate().any(|(i, c)| i != at && c.attr("name").is_some_and(|n| n.eq_ignore_ascii_case(name))) {
++            return None;
++        }
++        columns.elements_mut().nth(at)?.set_attr("name", name);
++        return Some(true);
++    }
++    if row == bottom + 1 && table.attr_u32("totalsRowCount").unwrap_or(0) == 0 {
++        let area = format!("{from}:{}{row}", column_name(right));
++        table.set_attr("ref", &area);
++        if let Some(filter) = table.child_mut(Local("autoFilter")) {
++            filter.set_attr("ref", &area);
++        }
++        return Some(true);
++    }
++    Some(false)
++}
++
++/// Writes one cell; `true` when a formula went for it. `None` when the cell is part of a formula of several
++/// cells, or a fresh one is taken.
++fn set_cell(sheet: &mut El, (column, row): (u32, u32), cell: &Cell, strings: &mut Option<(String, El)>, words: &mut u32) -> Option<bool> {
++    let data = sheet.child_mut(Local("sheetData"))?;
++    let row_of = |e: &El| e.attr("r").and_then(|r| r.trim().parse::<u32>().ok());
++    let column_of = |e: &El| e.attr("r").and_then(cell_ref).map(|(column, _)| column);
++    // Rows and cells may leave their place out; counting them is not worth it here.
++    if data.elements().any(|r| row_of(r).is_none() || (row_of(r) == Some(row) && r.children(Local("c")).any(|c| column_of(c).is_none()))) {
++        return None;
++    }
++    // A new row looks like the one above it.
++    let above = data.elements().find(|r| row_of(r) == Some(row.saturating_sub(1)));
++    let look = above.and_then(|r| r.children(Local("c")).find(|c| column_of(c) == Some(column))).and_then(|c| c.attr("s")).map(str::to_string);
++    let at = data.elements().position(|r| row_of(r) >= Some(row)).unwrap_or(data.elements().count());
++    if data.elements().nth(at).and_then(row_of) != Some(row) {
++        if cell.value == CellValue::Blank {
++            return Some(false);
++        }
++        insert_element(data, at, El::new(named(data, "row")).with_attr("r", row));
++    }
++    let line = data.elements_mut().nth(at)?;
++    let at = line.elements().position(|c| column_of(c) >= Some(column)).unwrap_or(line.elements().count());
++    if line.elements().nth(at).and_then(column_of) != Some(column) {
++        if cell.value == CellValue::Blank {
++            return Some(false);
++        }
++        let mut new = El::new(named(line, "c")).with_attr("r", format!("{}{row}", column_name(column)));
++        if let Some(look) = look {
++            new.set_attr("s", look);
++        }
++        insert_element(line, at, new);
++    }
++    let target = line.elements_mut().nth(at)?;
++    let filled = target.elements().any(|e| matches!(e.local(), "v" | "f" | "is"));
++    if cell.fresh && filled {
++        return None;
++    }
++    let formula = target.child(Local("f"));
++    if formula.is_some_and(|f| f.attr("t").is_some_and(|t| t != "normal")) {
++        return None;
++    }
++    let formula = formula.is_some();
++    target.children.retain(|n| !matches!(n, Node::El(e) if matches!(e.local(), "v" | "f" | "is")));
++    target.remove_attr("t");
++    let v = named(target, "v");
++    match &cell.value {
++        CellValue::Blank => {}
++        CellValue::Number(n) => target.children.insert(0, El::new(v).with_text(n.to_string()).into()),
++        CellValue::Text(text) => {
++            let place = |like: &El| El::new(named(like, "t")).with_attr("xml:space", "preserve").with_text(text.as_str());
++            if let Some((_, table)) = strings {
++                let index = table.children(Local("si")).count();
++                let (item, text) = (named(table, "si"), place(table));
++                insert_element(table, index, El::new(item).with_child(text));
++                *words += 1;
++                target.set_attr("t", "s");
++                target.children.insert(0, El::new(v).with_text(index.to_string()).into());
++            } else {
++                let item = El::new(named(target, "is")).with_child(place(target));
++                target.set_attr("t", "inlineStr");
++                target.children.insert(0, item.into());
++            }
++        }
++    }
++    Some(formula)
++}
++
++/// Inserts `new` before the `at`-th element child.
++fn insert_element(parent: &mut El, at: usize, new: El) {
++    let place = parent.children.iter().enumerate().filter(|(_, n)| matches!(n, Node::El(_))).nth(at).map(|(i, _)| i);
++    parent.children.insert(place.unwrap_or(parent.children.len()), new.into());
++}
+diff --git a/crates/pptx/src/convert.rs b/crates/pptx/src/convert.rs
+index a489441cbcd3d3ce843a61635aa1a03a7a85d4b0..de457ed496a86561f6fcb299c67ac4c16183c54d 100644
+--- a/crates/pptx/src/convert.rs
++++ b/crates/pptx/src/convert.rs
+@@ -1364,14 +1364,20 @@ fn chart_to(c: &dm_chart::Chart) -> cd_chart::Chart {
+         // The adapter understands series-level label deletion, but the shared reader does
+         // not. Compare using the same interpretation as import before letting its writer
+         // discard the original chart and its workbook/style/colour relationships.
+-        if apply_series_dlbls_delete(raw, parsed.series.iter_mut().map(|s| &mut s.data_labels)) {
+-            let kept = std::mem::take(&mut out.kept);
+-            out.verbatim = out == parsed;
+-            out.kept = kept;
+-            if !out.verbatim {
+-                // The shared reader could otherwise mistake an edit back to inherited
+-                // labels for unchanged state and resurrect the original deletion.
+-                out.raw = None;
++        let deletes_labels = apply_series_dlbls_delete(raw, parsed.series.iter_mut().map(|s| &mut s.data_labels));
++        let kept = std::mem::take(&mut out.kept);
++        let unchanged = out == parsed;
++        out.kept = kept;
++        if unchanged {
++            out.verbatim = deletes_labels;
++        } else if !crate::chart_edit::keep_original(&mut out, &parsed) {
++            // Written from the model, without the workbook: its cells are not named, and the shared
++            // reader could otherwise mistake an edit back to inherited labels for unchanged state
++            // and resurrect the original deletion.
++            out.raw = None;
++            out.pivot_source = None;
++            for series in &mut out.series {
++                series.refs = Default::default();
+             }
+         }
+     }
+diff --git a/crates/pptx/src/lib.rs b/crates/pptx/src/lib.rs
+index a8bb8738803f0b45d22d4db422f68d739aba63f0..8281ea3fed822f2f9a20caf05bd9f8df94b7728a 100644
+--- a/crates/pptx/src/lib.rs
++++ b/crates/pptx/src/lib.rs
+@@ -10,6 +10,8 @@
+ #[cfg(not(target_arch = "wasm32"))]
+ mod audio;
+ mod cfb;
++mod chart_edit;
++mod chart_workbook;
+ mod convert;
+ mod xml;
+ 
+diff --git a/crates/pptx/tests/it/chart_edit.rs b/crates/pptx/tests/it/chart_edit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cffd0f01ec07008109fcd62603f9b18182f9efc
+--- /dev/null
++++ b/crates/pptx/tests/it/chart_edit.rs
+@@ -0,0 +1,272 @@
++//! Changing the title or a number of a chart another program made changes only that in the file.
++//! The chart part and the workbook are written here in the shape PowerPoint 16 gives them.
++
++use std::io::{Cursor, Read, Write};
++use std::sync::Arc;
++
++use deckcraft_geom::Xfrm;
++use deckcraft_model::chart::{Chart, ChartType};
++use deckcraft_model::{LayoutType, Shape, ShapeId, ShapeKind, defaults};
++use serde_json::{Value, json};
++
++const SHEET: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
++const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
++const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
++const TITLE: &str = r#"<c:title><c:tx><c:rich><a:bodyPr rot="0"/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="2400"/></a:pPr><a:r><a:rPr lang="ko-KR" sz="2400"><a:solidFill><a:srgbClr val="C00000"/></a:solidFill></a:rPr><a:t>원래 제목</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>"#;
++const LABELS: &str = r##"<c:dLbls><c:numFmt formatCode="#,##0&quot;원&quot;" sourceLinked="0"/><c:spPr><a:noFill/></c:spPr><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1200"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr><c:dLblPos val="outEnd"/><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>"##;
++
++fn cache(points: &[&str]) -> String {
++    let points_xml: String = points.iter().enumerate().map(|(i, v)| format!(r#"<c:pt idx="{i}"><c:v>{v}</c:v></c:pt>"#)).collect();
++    format!(r#"<c:ptCount val="{}"/>{points_xml}"#, points.len())
++}
++
++fn series(at: usize, name: &str, values: &[&str], labels: &str) -> String {
++    let column = ["B", "C"][at];
++    format!(
++        r#"<c:ser><c:idx val="{at}"/><c:order val="{at}"/><c:tx><c:strRef><c:f>Sheet1!${column}$1</c:f><c:strCache>{}</c:strCache></c:strRef></c:tx><c:invertIfNegative val="1"/>{labels}<c:cat><c:strRef><c:f>Sheet1!$A$2:$A$4</c:f><c:strCache>{}</c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>Sheet1!${column}$2:${column}$4</c:f><c:numCache><c:formatCode>#,##0</c:formatCode>{}</c:numCache></c:numRef></c:val></c:ser>"#,
++        cache(&[name]),
++        cache(&["1월", "2월", "3월"]),
++        cache(values)
++    )
++}
++
++fn chart_xml(title: &str, labels: &str) -> String {
++    format!(
++        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{OFFICE}"><c:date1904 val="0"/><c:lang val="ko-KR"/><c:roundedCorners val="1"/><c:chart>{title}<c:autoTitleDeleted val="0"/><c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>{}{}<c:gapWidth val="60"/><c:axId val="1"/><c:axId val="2"/></c:barChart><c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/><c:max val="2000"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx></c:plotArea><c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/></c:chart><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1800"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr><c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#,
++        series(0, "매출", &["1200", "1350", "980"], LABELS),
++        series(1, "이익", &["120", "140", "90"], labels),
++    )
++}
++
++fn zipped(parts: &[(String, Vec<u8>)]) -> Vec<u8> {
++    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
++    for (name, data) in parts {
++        out.start_file(name, zip::write::SimpleFileOptions::default()).expect("start");
++        out.write_all(data).expect("write");
++    }
++    out.finish().expect("finish").into_inner()
++}
++
++fn unzipped(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
++    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip");
++    (0..zip.len())
++        .map(|i| {
++            let mut file = zip.by_index(i).expect("entry");
++            let mut data = vec![];
++            file.read_to_end(&mut data).expect("read");
++            (file.name().to_string(), data)
++        })
++        .collect()
++}
++
++/// A workbook with a table over the data, a note beside it, and `C4` worked out by `c4`.
++fn workbook(c4: &str, below: &str) -> Vec<u8> {
++    let rels = |list: &str| format!(r#"<Relationships xmlns="{PACKAGE}/relationships">{list}</Relationships>"#);
++    let rel = |id: &str, kind: &str, target: &str| format!(r#"<Relationship Id="{id}" Type="{OFFICE}/{kind}" Target="{target}"/>"#);
++    let row = |n: u32, name: u32, b: &str, c: &str| {
++        format!(r#"<row r="{n}"><c r="A{n}" s="1" t="s"><v>{name}</v></c><c r="B{n}" s="2"><v>{b}</v></c><c r="C{n}" s="2">{c}</c></row>"#)
++    };
++    let sheet = format!(
++        r#"<worksheet xmlns="{SHEET}" xmlns:r="{OFFICE}"><sheetData><row r="1"><c r="A1" t="s"><v>6</v></c><c r="B1" t="s"><v>3</v></c><c r="C1" t="s"><v>4</v></c><c r="E1" t="s"><v>5</v></c></row>{}{}{}{below}</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>"#,
++        row(2, 0, "1200", "<v>120</v>"),
++        row(3, 1, "1350", "<v>140</v>"),
++        row(4, 2, "980", c4),
++    );
++    let strings: String = ["1월", "2월", "3월", "매출", "이익", "메모", " "].iter().map(|s| format!(r#"<si><t xml:space="preserve">{s}</t></si>"#)).collect();
++    let parts = [
++        (
++            "[Content_Types].xml",
++            format!(r#"<Types xmlns="{PACKAGE}/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>"#),
++        ),
++        ("_rels/.rels", rels(&rel("rId1", "officeDocument", "xl/workbook.xml"))),
++        ("xl/workbook.xml", format!(r#"<workbook xmlns="{SHEET}" xmlns:r="{OFFICE}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#)),
++        (
++            "xl/_rels/workbook.xml.rels",
++            rels(&(rel("rId1", "worksheet", "worksheets/sheet1.xml") + &rel("rId2", "sharedStrings", "sharedStrings.xml") + &rel("rId3", "calcChain", "calcChain.xml"))),
++        ),
++        ("xl/worksheets/sheet1.xml", sheet),
++        ("xl/worksheets/_rels/sheet1.xml.rels", rels(&rel("rId1", "table", "../tables/table1.xml"))),
++        ("xl/tables/table1.xml", format!(r#"<table xmlns="{SHEET}" id="1" name="Table1" displayName="Table1" ref="A1:C4"><autoFilter ref="A1:C4"/><tableColumns count="3"><tableColumn id="1" name=" "/><tableColumn id="2" name="매출"/><tableColumn id="3" name="이익"/></tableColumns></table>"#)),
++        ("xl/sharedStrings.xml", format!(r#"<sst xmlns="{SHEET}" count="7" uniqueCount="7">{strings}</sst>"#)),
++        ("xl/calcChain.xml", format!(r#"<calcChain xmlns="{SHEET}"><c r="C4" i="1"/></calcChain>"#)),
++    ];
++    zipped(&parts.map(|(name, xml)| (name.to_string(), xml.into_bytes())))
++}
++
++/// A presentation whose one shape is a chart with these parts.
++fn presentation(chart: &str, book: &[u8]) -> Vec<u8> {
++    let mut p = defaults::new_presentation(None);
++    p.slides.clear();
++    let layout = defaults::layout_of_kind(&p, LayoutType::Blank).unwrap_or_default();
++    let mut slide = defaults::new_slide(&mut p, layout).expect("slide");
++    let id = ShapeId(p.alloc_id().expect("id"));
++    let kind = ShapeKind::Chart(Box::new(Chart::sample(ChartType::Column)));
++    slide.shapes.push(Shape { id, name: "Chart".into(), xfrm: Some(Xfrm::new(40.0, 40.0, 400.0, 300.0)), kind, ..Default::default() });
++    p.slides.push(Arc::new(slide));
++    let mut parts = unzipped(&deckcraft_pptx::export(&p).expect("export"));
++    for (name, data) in &mut parts {
++        if name == "ppt/charts/chart1.xml" {
++            *data = chart.as_bytes().to_vec();
++        } else if name == "[Content_Types].xml" {
++            let xml = String::from_utf8(std::mem::take(data)).expect("types");
++            let workbook = r#"<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/></Types>"#;
++            *data = xml.replacen("</Types>", workbook, 1).into_bytes();
++        }
++    }
++    let rels = format!(
++        r#"<Relationships xmlns="{PACKAGE}/relationships"><Relationship Id="rId1" Type="{OFFICE}/package" Target="../embeddings/Microsoft_Excel_Worksheet.xlsx"/></Relationships>"#
++    );
++    parts.push(("ppt/charts/_rels/chart1.xml.rels".into(), rels.into_bytes()));
++    parts.push(("ppt/embeddings/Microsoft_Excel_Worksheet.xlsx".into(), book.to_vec()));
++    zipped(&parts)
++}
++
++/// The chart part and its workbook after opening `file`, running `commands` on the chart and saving.
++fn saved_after(file: &[u8], commands: &[(&str, Value)]) -> (String, Option<Vec<u8>>) {
++    let mut session = deckcraft_engine::Session::new();
++    let data = deckcraft_engine::cmd::base64_encode(file);
++    session.execute("file.openBytes", &json!({"name": "a.pptx", "data": data})).expect("open");
++    let id = session.doc().expect("doc").doc.slides[0].shapes[0].id.0;
++    for (command, params) in commands {
++        let mut params = params.clone();
++        params["id"] = json!(id);
++        session.execute(command, &params).expect(command);
++    }
++    let parts = unzipped(&deckcraft_pptx::export(&session.doc().expect("doc").doc).expect("export"));
++    let find = |test: &dyn Fn(&str) -> bool| parts.iter().find(|(n, _)| test(n)).map(|(_, d)| d.clone());
++    let chart = String::from_utf8(find(&|n| n == "ppt/charts/chart1.xml").expect("chart")).expect("utf-8");
++    let book = find(&|n| n.starts_with("ppt/embeddings/"));
++    let rels = find(&|n| n == "ppt/charts/_rels/chart1.xml.rels").map(|r| String::from_utf8(r).expect("utf-8")).unwrap_or_default();
++    assert_eq!(book.is_some(), rels.contains("../embeddings/"), "the workbook and its relationship: {rels}");
++    assert_eq!(book.is_some(), chart.contains("<c:externalData r:id=\"rId1\">"), "the workbook and its place in the chart");
++    (chart, book)
++}
++
++fn title(text: Value) -> (&'static str, Value) {
++    ("chart.options", json!({"title": text}))
++}
++
++/// The data window sends everything it shows.
++fn data(categories: &[&str], names: [&str; 2], values: [&[f64]; 2]) -> (&'static str, Value) {
++    ("chart.data", json!({"categories": categories, "series": [{"name": names[0], "values": values[0]}, {"name": names[1], "values": values[1]}]}))
++}
++
++const MONTHS: [&str; 3] = ["1월", "2월", "3월"];
++const NAMES: [&str; 2] = ["매출", "이익"];
++
++/// `chart` with every line of `edits` (old, new) made, each in one place or more.
++fn with(chart: &str, edits: &[(&str, &str)]) -> String {
++    edits.iter().fold(chart.to_string(), |xml, (old, new)| {
++        assert!(xml.contains(old), "{old} is not in the chart");
++        xml.replace(old, new)
++    })
++}
++
++#[test]
++fn a_new_title_changes_nothing_else_of_the_chart() {
++    let (chart, book) = (chart_xml(TITLE, LABELS), workbook("<v>90</v>", ""));
++    let file = presentation(&chart, &book);
++    let untouched = saved_after(&file, &[]);
++    let expected = |edits: &[(&str, &str)]| (with(&untouched.0, edits), Some(book.clone()));
++    assert_eq!(untouched.1.as_ref(), Some(&book));
++
++    assert_eq!(saved_after(&file, &[title(json!("새 제목"))]), expected(&[("원래 제목", "새 제목")]));
++    // Taken away, and given back in the look it had.
++    let title_xml = untouched.0.split_once("<c:title>").and_then(|(_, t)| t.split_once("</c:title>")).map(|(t, _)| format!("<c:title>{t}</c:title>")).expect("title");
++    let gone = [(title_xml.as_str(), ""), (r#"<c:autoTitleDeleted val="0"/>"#, r#"<c:autoTitleDeleted val="1"/>"#)];
++    assert_eq!(saved_after(&file, &[title(Value::Null)]), expected(&gone));
++    assert_eq!(saved_after(&file, &[title(Value::Null), title(json!("다시"))]), expected(&[("원래 제목", "다시")]));
++    // The old title typed again is the chart as it was.
++    assert_eq!(saved_after(&file, &[title(json!("잠깐")), title(json!("원래 제목"))]), untouched);
++}
++
++#[test]
++fn a_title_is_added_to_a_chart_without_one_and_to_labels_taken_away() {
++    // The second series has its labels deleted, which the model reads in its own way.
++    let chart = chart_xml("", r#"<c:dLbls><c:delete val="1"/></c:dLbls>"#).replace(r#"<c:autoTitleDeleted val="0"/>"#, r#"<c:autoTitleDeleted val="1"/>"#);
++    let book = workbook("<v>90</v>", "");
++    let (saved, workbook) = saved_after(&presentation(&chart, &book), &[title(json!("새 제목"))]);
++    assert_eq!(workbook, Some(book));
++    assert!(saved.contains(LABELS) && saved.contains(r#"<c:delete val="1"/></c:dLbls>"#), "{saved}");
++    let title = r#"<c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>새 제목</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>"#;
++    assert!(saved.contains(title), "{saved}");
++}
++
++#[test]
++fn a_title_of_several_looks_or_from_a_cell_keeps_them() {
++    let runs = r#"<a:r><a:rPr lang="ko-KR" b="1"/><a:t>2026년</a:t></a:r><a:r><a:rPr lang="ko-KR" i="1"/><a:t> 매출</a:t></a:r>"#;
++    let two = format!(r#"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p>{runs}</a:p></c:rich></c:tx><c:overlay val="0"/></c:title>"#);
++    let file = presentation(&chart_xml(&two, LABELS), &workbook("<v>90</v>", ""));
++    let saved = |text: &str| saved_after(&file, &[title(json!(text))]).0;
++    assert!(saved("2026년 매출액").contains(&runs.replace(" 매출", " 매출액")));
++    assert!(saved("2027년 매출").contains(&runs.replace("2026", "2027")));
++    assert!(saved("이익").contains(r#"<a:p><a:r><a:rPr lang="ko-KR" b="1"/><a:t>이익</a:t></a:r></a:p>"#));
++
++    let linked = r#"<c:title><c:tx><c:strRef><c:f>Sheet1!$E$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>메모</c:v></c:pt></c:strCache></c:strRef></c:tx><c:layout/><c:overlay val="0"/><c:txPr><a:bodyPr rot="0"/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1600" b="1"/></a:pPr><a:endParaRPr lang="ko-KR"/></a:p></c:txPr></c:title>"#;
++    let saved = saved_after(&presentation(&chart_xml(linked, LABELS), &workbook("<v>90</v>", "")), &[title(json!("새 제목"))]).0;
++    let typed = r#"<c:title><c:tx><c:rich><a:bodyPr rot="0"/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1600" b="1"/></a:pPr><a:r><a:rPr sz="1600" b="1"/><a:t>새 제목</a:t></a:r></a:p></c:rich></c:tx><c:layout/><c:overlay val="0"/></c:title>"#;
++    assert!(saved.contains(typed), "{saved}");
++}
++
++fn part(book: &[u8], name: &str) -> String {
++    unzipped(book).into_iter().find(|(n, _)| n == name).map(|(_, d)| String::from_utf8(d).expect("utf-8")).unwrap_or_default()
++}
++
++#[test]
++fn a_new_number_changes_its_cache_and_its_cell() {
++    let (chart, book) = (chart_xml(TITLE, LABELS), workbook("<v>90</v>", ""));
++    let file = presentation(&chart, &book);
++    let untouched = saved_after(&file, &[]).0;
++    let edit = data(&["1월", "이월", "3월"], ["매출액", "이익"], [&[1200.0, 1400.5, 980.0], &[120.0, 140.0, 90.0]]);
++    let (saved, workbook) = saved_after(&file, &[edit, title(json!("새 제목"))]);
++    let edits = [("<c:v>1350<", "<c:v>1400.5<"), ("<c:v>2월<", "<c:v>이월<"), ("<c:v>매출<", "<c:v>매출액<"), ("원래 제목", "새 제목")];
++    assert_eq!(saved, with(&untouched, &edits));
++
++    let workbook = workbook.expect("the workbook");
++    let sheet = part(&workbook, "xl/worksheets/sheet1.xml");
++    let was = part(&book, "xl/worksheets/sheet1.xml");
++    let cells = [("<v>1350</v>", "<v>1400.5</v>"), (r#"s="1" t="s"><v>1</v>"#, r#"s="1" t="s"><v>8</v>"#), (r#"<c r="B1" t="s"><v>3</v>"#, r#"<c r="B1" t="s"><v>7</v>"#)];
++    assert!(sheet.ends_with(&with(&was, &cells)), "{sheet}");
++    let strings = part(&workbook, "xl/sharedStrings.xml");
++    assert!(strings.contains(r#"count="9" uniqueCount="9""#) && strings.ends_with(r#"<si><t xml:space="preserve">매출액</t></si><si><t xml:space="preserve">이월</t></si></sst>"#), "{strings}");
++    assert!(part(&workbook, "xl/tables/table1.xml").contains(r#"name="매출액""#), "a heading is the name of its column");
++    let names = |b: &[u8]| unzipped(b).into_iter().map(|(n, _)| n).collect::<std::collections::BTreeSet<_>>();
++    assert_eq!(names(&workbook), names(&book));
++}
++
++#[test]
++fn a_number_over_a_formula_and_an_added_row_reach_the_workbook() {
++    let chart = chart_xml(TITLE, LABELS);
++    let file = presentation(&chart, &workbook("<f>SUM(C2:C3)</f><v>90</v>", ""));
++    let four = ["1월", "2월", "3월", "4월"];
++    let (saved, workbook) = saved_after(&file, &[data(&four, NAMES, [&[1200.0, 1350.0, 980.0, 1500.0], &[120.0, 140.0, 95.0, 160.0]])]);
++    assert!(saved.contains(LABELS) && saved.contains("Sheet1!$A$2:$A$5") && saved.contains("Sheet1!$C$2:$C$5"), "{saved}");
++    assert!(saved.contains(r#"<c:ptCount val="4"/><c:pt idx="0"><c:v>120</c:v></c:pt><c:pt idx="1"><c:v>140</c:v></c:pt><c:pt idx="2"><c:v>95</c:v></c:pt><c:pt idx="3"><c:v>160</c:v></c:pt></c:numCache>"#), "{saved}");
++    let workbook = workbook.expect("the workbook");
++    let sheet = part(&workbook, "xl/worksheets/sheet1.xml");
++    assert!(sheet.contains(r#"<c r="C4" s="2"><v>95</v></c>"#), "{sheet}");
++    assert!(sheet.contains(r#"<row r="5"><c r="A5" s="1" t="s"><v>7</v></c><c r="B5" s="2"><v>1500</v></c><c r="C5" s="2"><v>160</v></c></row>"#), "{sheet}");
++    assert_eq!(part(&workbook, "xl/tables/table1.xml").matches(r#"ref="A1:C5""#).count(), 2);
++    // Excel repairs a workbook whose calculation chain names a cell without a formula.
++    for name in ["[Content_Types].xml", "xl/_rels/workbook.xml.rels", "xl/calcChain.xml"] {
++        assert!(!part(&workbook, name).contains("calcChain"), "{name}");
++    }
++    assert!(part(&workbook, "xl/workbook.xml").contains(r#"</sheets><calcPr fullCalcOnLoad="1"/>"#));
++}
++
++/// Where the workbook can't follow it goes, as it would bring the old numbers back; the look stays.
++#[test]
++fn a_workbook_that_cannot_follow_goes_and_the_look_stays() {
++    let edit = |third: f64| data(&MONTHS, NAMES, [&[1200.0, 1350.0, 980.0], &[120.0, 140.0, third]]);
++    for book in [b"an .xlsb or something else".to_vec(), workbook(r#"<f t="shared" si="0"/><v>90</v>"#, "")] {
++        let (saved, workbook) = saved_after(&presentation(&chart_xml(TITLE, LABELS), &book), &[edit(95.0)]);
++        assert!(saved.contains(LABELS) && saved.contains("<c:v>95</c:v>") && saved.contains(TITLE), "{saved}");
++        assert_eq!(workbook, None);
++    }
++    // A note under the data is not written over.
++    let below = r#"<row r="5"><c r="B5"><v>7</v></c></row>"#;
++    let row = data(&["1월", "2월", "3월", "4월"], NAMES, [&[1200.0, 1350.0, 980.0, 1.0], &[120.0, 140.0, 90.0, 2.0]]);
++    let (saved, workbook) = saved_after(&presentation(&chart_xml(TITLE, LABELS), &workbook("<v>90</v>", below)), &[row]);
++    assert!(saved.contains(LABELS) && workbook.is_none(), "{saved}");
++}
+diff --git a/crates/pptx/tests/it/main.rs b/crates/pptx/tests/it/main.rs
+index a210819bfdf4714b857cffca2937e7e395d523fa..a5c1af93e1b76d617679e42530da5db389f84e51 100644
+--- a/crates/pptx/tests/it/main.rs
++++ b/crates/pptx/tests/it/main.rs
+@@ -1,5 +1,6 @@
+ mod anchor;
+ mod anim_auto_reverse;
++mod chart_edit;
+ mod chart_embed;
+ mod comments;
+ mod corpus;
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 01a387aceb703a617f02477f9964171224d80203..f63213648b2d1b470d623d320ba2a2bb8fa013ae 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -26,6 +26,7 @@ pub(crate) mod files;
+ mod frame;
+ mod input;
+ mod keys;
++pub(crate) mod picked_font;
+ mod playback;
+ 
+ pub(crate) use commands::GRID_SPACING_RANGE;
+@@ -194,6 +195,8 @@ impl SlideApp {
+             cell_drag: false,
+             selection_ime: Default::default(),
+             waiting_paste: None,
++            picked_font: None,
++            to_new_slide: false,
+             last_fill: json!("accent1"),
+             last_outline: json!("tx1"),
+             last_font_color: None,
+@@ -520,7 +523,7 @@ impl SlideApp {
+             )
+             .page_kind(page_kind)
+             .body(|ui, _, app| {
+-                document_keyboard::DocumentKeyboard::offer_body(ui.ctx(), ui.max_rect());
++                document_keyboard::DocumentKeyboard::offer_body(ui.ctx(), ui.max_rect(), std::mem::take(&mut app.to_new_slide));
+                 if app.session.active().is_some() {
+                     match app.ui.view {
+                         ViewMode::Sorter => sorter::show(app, ui),
+diff --git a/crates/ui-egui/src/app/after_click.rs b/crates/ui-egui/src/app/after_click.rs
+index 610cb49a373261b4d2983f7682ab2b45c8b73e91..5ff8dc7b7d2a6b302e640bc5f0b9878b85387acb 100644
+--- a/crates/ui-egui/src/app/after_click.rs
++++ b/crates/ui-egui/src/app/after_click.rs
+@@ -17,15 +17,16 @@ pub struct AfterClick {
+ }
+ 
+ impl AfterClick {
+-    /// Takes out of a frame's `events` what must wait, and puts in what has waited long enough.
+-    pub fn frame(&mut self, ctx: &Context, events: &mut Vec<Event>) {
++    /// Takes out of a frame's `events` what must wait, and puts in what has waited long enough. With `held` the keys wait
++    /// for something else too: a picked font whose file is still being read.
++    pub fn frame(&mut self, ctx: &Context, events: &mut Vec<Event>, held: bool) {
+         events.splice(0..0, std::mem::take(&mut self.waiting));
+         self.since = self.since.map(|frames| frames + 1).filter(|frames| *frames < FRAMES);
+         let mut at = 0;
+         while let Some(event) = events.get(at) {
+             if matches!(event, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }) {
+                 self.since = Some(0);
+-            } else if self.since.is_some() && is_typed(event) {
++            } else if (held || self.since.is_some()) && is_typed(event) {
+                 self.waiting = events.split_off(at);
+                 ctx.request_repaint();
+                 return;
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 6b306f62f628c9011c710319487d60da71f2e1c4..76e1a01f48f3ee2cdb15300c1311f4d5cc4fe1aa 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -63,6 +63,7 @@ impl SlideApp {
+                     let _ = self.run_ui("view.pane", &json!({"pane": "comments"}));
+                 }
+             }
++            Ok(_) if id == "slide.new" => self.to_new_slide = true,
+             Ok(_) => {}
+             Err(e) => self.set_status(e.clone()),
+         }
+diff --git a/crates/ui-egui/src/app/document_keyboard.rs b/crates/ui-egui/src/app/document_keyboard.rs
+index f2b5b28a919595fe5a2895bf7609f909b33c96b9..0282a45ccff023042696030faabf06596a5cae0b 100644
+--- a/crates/ui-egui/src/app/document_keyboard.rs
++++ b/crates/ui-egui/src/app/document_keyboard.rs
+@@ -86,6 +86,8 @@ pub(crate) struct DocumentKeyboard {
+     notes: Option<Id>,
+     /// The notes were typed in last: they are the document until the focus goes to the slide or a list beside it.
+     in_notes: Option<Id>,
++    /// A new slide was added: the keyboard goes to it, not on in its empty notes.
++    leave_notes: bool,
+     /// The last pass drew a slide to type on. A show or the slide sorter over it would hide what typing does.
+     shown: bool,
+     /// The running pass draws a preview of the slide's transition.
+@@ -157,9 +159,12 @@ impl DocumentKeyboard {
+         });
+     }
+ 
+-    /// The window's body, before the slide and the panes are drawn in it.
+-    pub(super) fn offer_body(ctx: &Context, body: Rect) {
+-        Self::with(ctx, |keyboard| keyboard.body = Some(body));
++    /// The window's body, before the slide and the panes are drawn in it. `new_slide`: one was just added.
++    pub(super) fn offer_body(ctx: &Context, body: Rect, new_slide: bool) {
++        Self::with(ctx, |keyboard| {
++            keyboard.body = Some(body);
++            keyboard.leave_notes |= new_slide;
++        });
+     }
+ 
+     /// The slide is drawn. It has the keyboard while no text on it is edited.
+@@ -331,6 +336,11 @@ impl egui::Plugin for DocumentKeyboard {
+             self.away = false;
+             return;
+         };
++        if std::mem::take(&mut self.leave_notes) && self.in_notes.take().is_some() {
++            focus::request(ctx, FocusTarget::Id(home.stop));
++            Self::run_again(ctx, "typing goes to the new slide");
++            return;
++        }
+         let home = self.in_notes.map_or(home, |stop| Home { stop, slide: false, types: true });
+         if let Some(owner) = self.owner(ctx).or(opens.then_some(Owner::Layer)) {
+             self.away = true;
+diff --git a/crates/ui-egui/src/app/picked_font.rs b/crates/ui-egui/src/app/picked_font.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c7bfe049ce45c37dcfbbc17e7d956057a00f832
+--- /dev/null
++++ b/crates/ui-egui/src/app/picked_font.rs
+@@ -0,0 +1,56 @@
++//! The font picked in the ribbon or the Font dialog, for text with Hangul in it.
++//!
++//! Hangul is drawn in a run's East Asian typeface, so a font with Hangul is written there too. One without
++//! (Arial, Calibri) changes only the letters it has and Hangul keeps the font it is in, as in PowerPoint.
++//!
++//! A page reads a font's file when it is first asked for. A pick waits for that, and the keys typed behind it wait too.
++
++use deckcraft_fonts::{FontDb, page};
++use serde_json::Value;
++
++use super::SlideApp;
++
++/// Seconds a pick waits for its file. A font nobody could read is written for Hangul as well.
++const LONGEST_WAIT: f64 = 2.0;
++
++pub(crate) struct PickedFont {
++    command: &'static str,
++    params: Value,
++    since: Option<f64>,
++}
++
++impl SlideApp {
++    /// Runs the font command `command`; its `family` was just picked.
++    pub(crate) fn pick_font(&mut self, command: &'static str, params: Value) -> Result<(), String> {
++        if page::coming(params["family"].as_str().unwrap_or_default()) {
++            self.picked_font = Some(PickedFont { command, params, since: None });
++            return Ok(());
++        }
++        self.apply_picked_font(command, params)
++    }
++
++    fn apply_picked_font(&mut self, command: &str, mut params: Value) -> Result<(), String> {
++        let family = params["family"].clone();
++        if FontDb::global().family_has(family.as_str().unwrap_or_default(), '가') != Some(false) {
++            params["eastAsia"] = family;
++        }
++        self.run(command, params).map(|_| ())
++    }
++
++    /// Applies a picked font whose file has come, before the frame's input. Whether one is still to come: keys
++    /// must wait then. A press of the mouse (`pressed`) may leave the text the font is for, so it ends the wait.
++    pub fn picked_font_is_coming(&mut self, time: Option<f64>, pressed: bool) -> bool {
++        let Some(mut picked) = self.picked_font.take() else { return false };
++        let since = picked.since.or(time);
++        picked.since = since;
++        let waited = time.zip(since).is_some_and(|(now, since)| now - since > LONGEST_WAIT);
++        if !pressed && !waited && page::coming(picked.params["family"].as_str().unwrap_or_default()) {
++            self.picked_font = Some(picked);
++            return true;
++        }
++        if let Err(error) = self.apply_picked_font(picked.command, picked.params) {
++            log::warn!("the picked font: {error}");
++        }
++        false
++    }
++}
+diff --git a/crates/ui-egui/src/composition_tests.rs b/crates/ui-egui/src/composition_tests.rs
+index 3ad51578a227d3e6ef5fdb5ba0c8a0aa225a3197..82fb552333b53ed9e96fcb03dccd260bc96354af 100644
+--- a/crates/ui-egui/src/composition_tests.rs
++++ b/crates/ui-egui/src/composition_tests.rs
+@@ -30,7 +30,7 @@ pub(crate) fn frame(h: &mut App, events: impl IntoIterator<Item = Event>) -> &'s
+     SlideApp::browser_events(&ctx, &mut h.input_mut().events);
+     let id = egui::Id::unique("after-click");
+     let mut after_click = ctx.data_mut(|data| data.get_temp::<crate::AfterClick>(id)).unwrap_or_default();
+-    after_click.frame(&ctx, &mut h.input_mut().events);
++    after_click.frame(&ctx, &mut h.input_mut().events, false);
+     ctx.data_mut(|data| data.insert_temp(id, after_click));
+     h.run_steps(1);
+     match &h.output().platform_output.ime {
+diff --git a/crates/ui-egui/src/dialogs/font.rs b/crates/ui-egui/src/dialogs/font.rs
+index d928a8f96a83ee19922b3909b3cfa19dc38f5c76..5ab204df31c69536f194e459b1c64f050ea318ca 100644
+--- a/crates/ui-egui/src/dialogs/font.rs
++++ b/crates/ui-egui/src/dialogs/font.rs
+@@ -168,9 +168,9 @@ pub(crate) fn finish(app: &mut SlideApp, result: &ParamResult, _host: &mut Dialo
+     if color != color_label(original) && !color.trim().is_empty() {
+         params["color"] = json!(color.trim());
+     }
+-    // A new font is also the one Hangul is drawn in; a font left alone keeps the East Asian one it goes with.
++    // A font left alone keeps the East Asian one it goes with.
+     if fields.text("family") != fields.text("familyWas") {
+-        params["eastAsia"] = params["family"].clone();
++        return app.pick_font("format.fontDialog", params);
+     }
+     app.run("format.fontDialog", params).map(|_| ())
+ }
+diff --git a/crates/ui-egui/src/everyday_tests.rs b/crates/ui-egui/src/everyday_tests.rs
+index 7ef4c1031eb27ec9791b86eb1eeccff3f680cc2d..965bd0c5b94adafd59744e870c1d3a94118d005c 100644
+--- a/crates/ui-egui/src/everyday_tests.rs
++++ b/crates/ui-egui/src/everyday_tests.rs
+@@ -84,6 +84,92 @@ fn a_font_picked_for_hangul_is_saved_for_hangul() {
+     }
+ }
+ 
++/// The typefaces of the text in the first shape.
++fn typefaces(h: &App) -> Vec<(Option<String>, Option<String>)> {
++    let doc = saved(h);
++    let body = doc.slides[0].shapes[0].text.as_ref().unwrap();
++    body.paragraphs.iter().flat_map(|p| &p.runs).map(|run| (run.props.font.clone(), run.props.font_ea.clone())).collect()
++}
++
++fn hangul_in_gungsuh(h: &mut App) {
++    let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++    run(h, "text.edit", json!({"id": title}));
++    run(h, "text.insert", json!({"text": "상반기 보고 Report"}));
++    run(h, "text.selectAll", json!({}));
++    run(h, "format.font", json!({"family": "궁서", "eastAsia": "궁서"}));
++}
++
++/// The bug this prevents: Arial picked for Korean text was written for Hangul too, which it doesn't have: the text left its
++/// font for whatever stands in.
++#[test]
++fn a_font_without_hangul_leaves_hangul_in_its_font() {
++    for in_dialog in [false, true] {
++        let mut h = deck();
++        hangul_in_gungsuh(&mut h);
++        h.run_steps(3);
++        if in_dialog {
++            h.state_mut().pick_font("format.fontDialog", json!({"family": "Arial", "size": 30})).unwrap();
++        } else {
++            let font = field(&h, "Font", &[Role::ComboBox, Role::EditableComboBox]);
++            click(&mut h, font);
++            frame(&mut h, [Event::Text("Arial".into())]);
++            key(&mut h, Key::Enter, Modifiers::NONE);
++        }
++        h.run_steps(3);
++        assert_eq!(typefaces(&h), [(Some("Arial".into()), Some("궁서".into()))], "dialog: {in_dialog}");
++    }
++}
++
++/// In a page the file of a picked font is read only now. Until it has come nobody knows whether it has Hangul, and what is
++/// typed waits behind it.
++#[test]
++fn a_picked_font_waits_for_its_file_and_the_keys_wait_behind_it() {
++    use deckcraft_fonts::page;
++    let families = ["글자 없는 글꼴", "못 읽는 글꼴"];
++    let face = |family: &str| page::PageFace { family: family.into(), style: "Regular".into(), postscript_name: family.into(), id: 0 };
++    page::offer(families.map(face));
++    let files: [Option<&[u8]>; 2] = [Some(include_bytes!("../fonts/line-face.ttf")), None];
++    for (family, file) in families.into_iter().zip(files) {
++        let mut h = deck();
++        hangul_in_gungsuh(&mut h);
++        h.state_mut().pick_font("format.font", json!({"family": family})).unwrap();
++        assert!(h.state_mut().picked_font_is_coming(Some(1.0), false));
++        assert_eq!(typefaces(&h), [(Some("궁서".into()), Some("궁서".into()))]);
++        let mut keys = crate::AfterClick::default();
++        let mut events = vec![Event::Text("가".into())];
++        keys.frame(&h.ctx, &mut events, true);
++        assert_eq!(events, []);
++        page::deliver(family, file.map(<[u8]>::to_vec));
++        assert!(!h.state_mut().picked_font_is_coming(Some(1.1), false));
++        let hangul = if file.is_some() { "궁서" } else { family };
++        assert_eq!(typefaces(&h), [(Some(family.into()), Some(hangul.into()))]);
++        keys.frame(&h.ctx, &mut events, false);
++        assert_eq!(events, [Event::Text("가".into())]);
++    }
++}
++
++/// The bug this prevents: with the caret in the speaker notes, what was typed after Ctrl+M went into the notes of the new
++/// slide.
++#[test]
++fn a_new_slide_is_typed_on_also_from_the_notes() {
++    for by_key in [true, false] {
++        let mut h = deck();
++        let notes = field(&h, "Notes", &[Role::MultilineTextInput]);
++        click(&mut h, notes);
++        assert_eq!(hangul(&mut h), Vec::<String>::new());
++        if by_key {
++            key(&mut h, Key::M, Modifiers::COMMAND);
++        } else {
++            run(&mut h, "slide.new", json!({}));
++        }
++        h.run_steps(3);
++        assert_eq!(hangul(&mut h), Vec::<String>::new());
++        let state = h.state().session.active().unwrap();
++        let notes = |at: usize| state.doc.slides[at].notes.paragraphs.iter().map(|p| p.text()).collect::<String>();
++        assert_eq!((state.selection.slide, slide_text(&h).as_str(), notes(0).as_str(), notes(1).as_str()), (1, "한글|", "한글", ""), "key: {by_key}");
++    }
++}
++
+ fn with_table() -> (App, ShapeId) {
+     let mut h = deck();
+     run(&mut h, "slide.new", json!({"layout": "blank"}));
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 718858aa3e5dca3285ff7492da6aa7fe9e375104..f4546fc39086d53a1758737b711254de6198a079 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -219,6 +219,10 @@ pub struct SlideApp {
+     pub(crate) selection_ime: egui::ime_context::ImeContextTracker,
+     /// A paste that waits for the browser's clipboard (`app::clipboard`).
+     pub(crate) waiting_paste: Option<app::clipboard::PasteAs>,
++    /// A picked font whose file is still being read (`app::picked_font`).
++    pub(crate) picked_font: Option<app::picked_font::PickedFont>,
++    /// A slide was added since the last pass: typing goes to it, also out of the speaker notes.
++    pub(crate) to_new_slide: bool,
+     /// Shape Fill's last command colour, initially Accent 1.
+     pub last_fill: Value,
+     /// Shape Outline's last command colour, initially Text 1.
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index 7b587d5869df53f89c9a7ba930076fa2cec5ca2a..6974639412aa59136539275ddc988eb7bb7a9832 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -159,9 +159,7 @@ fn font(app: &mut SlideApp, ui: &mut Ui, state: &Value) {
+                 .enabled(commands::resolve(ui.ctx(), "format.font").enabled)
+                 .show(ui);
+             if let Some(family) = picked.host_picked.as_ref().or(picked.picked.as_ref()).or_else(|| picked.edit.events.committed()) {
+-                // Hangul is drawn in the run's East Asian typeface. A deck made elsewhere names one, and with only the Latin
+-                // one replaced the text stayed as it was, here and in PowerPoint.
+-                let _ = app.run("format.font", json!({"family": family, "eastAsia": family}));
++                let _ = app.pick_font("format.font", json!({"family": family}));
+             }
+             // Actions have their own index: action 0 is Rescan even with two theme faces and many families.
+             if picked.action == Some(0) {

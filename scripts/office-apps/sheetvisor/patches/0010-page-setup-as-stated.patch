@@ -1,0 +1,169 @@
+Page setup is written as the file states it, and the paper defaults to A4 in the browser build.
+
+A sheet without `<pageSetup>` got one without a paper size, which Excel reads as US Letter. A paper size Excel has a number for but no name
+is kept as that number.
+
+---
+diff --git a/crates/engine/src/cmd/print.rs b/crates/engine/src/cmd/print.rs
+index 615215bbb9a05801afd598fd62e61cd8ec0ab8c6..3e594fe8b696953c704d53c8f8c9423c796e955c 100644
+--- a/crates/engine/src/cmd/print.rs
++++ b/crates/engine/src/cmd/print.rs
+@@ -271,7 +271,7 @@ fn print_preview(s: &mut Session, p: &Json) -> Result<Json> {
+                 "rows": format!("{}:{}", rb.0 + 1, rb.1 + 1),
+                 "columns": format!("{}:{}", gridcraft_core::col_to_letters(cb.0), gridcraft_core::col_to_letters(cb.1)),
+                 "scale": (lay.scale * 1000.0).round() / 10.0,
+-                "paper": lay.settings.paper,
++                "paper": if lay.settings.paper.is_empty() { gridcraft_model::paper::DEFAULT } else { &lay.settings.paper },
+                 "orientation": if lay.settings.orientation == Orientation::Landscape { "landscape" } else { "portrait" },
+                 "pageOrder": lay.settings.page_order.id(),
+                 "width": lay.page_w,
+diff --git a/crates/engine/src/cmd/print/layout.rs b/crates/engine/src/cmd/print/layout.rs
+index 30bf5842ba5d232a51174826056d0bee31414ed0..ba8c2d369a39cf4a23e035569fd6f3da5cdc5a48 100644
+--- a/crates/engine/src/cmd/print/layout.rs
++++ b/crates/engine/src/cmd/print/layout.rs
+@@ -10,9 +10,10 @@ pub(super) const DENSE_BLOCK: u64 = 60_000;
+ // ---------------------------------------------------------------- paper
+ 
+ /// Paper size in points, as named (see `gridcraft_model::paper`); unknown names, and the empty
+-/// name of a file that stated no paper, fall back to Letter.
++/// name of a file that stated no paper, fall back to `paper::DEFAULT`.
+ pub fn paper_size(name: &str) -> (f32, f32) {
+-    gridcraft_model::paper::size_pt(name).unwrap_or((612.0, 792.0))
++    use gridcraft_model::paper;
++    paper::size_pt(name).or_else(|| paper::size_pt(paper::DEFAULT)).unwrap_or((612.0, 792.0))
+ }
+ 
+ // ---------------------------------------------------------------- layout
+diff --git a/crates/model/src/features/print.rs b/crates/model/src/features/print.rs
+index e8758df131f3e3e8fcb7b526ba1ba68359e15cc4..44e463189bf094c770b1552f6fd986b3423179e7 100644
+--- a/crates/model/src/features/print.rs
++++ b/crates/model/src/features/print.rs
+@@ -12,9 +12,9 @@ pub enum Orientation {
+ pub struct PrintSettings {
+     pub orientation: Orientation,
+     /// Paper size name (`Letter`, `A4`, `Legal`…; see [`crate::paper`]). Empty means no paper is
+-    /// stated, so the printer's or locale's paper applies: a reader may leave it so for a file
+-    /// that states none (none does yet). Print layout falls back to Letter and XLSX writes no
+-    /// `paperSize`. New sheets default to Letter.
++    /// stated, as in a file whose sheet has no page setup: it prints on [`crate::paper::DEFAULT`],
++    /// and the file is saved without a page setup again. A paper Excel has a number for but no
++    /// name is `#` and that number.
+     pub paper: String,
+     /// Margins in inches: left, right, top, bottom, header, footer.
+     pub margins: [f32; 6],
+@@ -171,7 +171,7 @@ impl Default for PrintSettings {
+     fn default() -> Self {
+         PrintSettings {
+             orientation: Orientation::Portrait,
+-            paper: "Letter".into(),
++            paper: crate::paper::DEFAULT.into(),
+             margins: [0.7, 0.7, 0.75, 0.75, 0.3, 0.3],
+             print_area: None,
+             title_rows: None,
+diff --git a/crates/model/src/paper.rs b/crates/model/src/paper.rs
+index 2db5c28e846069c7f22d3c9de9df6dbe1976d4d4..ce373f6d9e43294b36919d0da6474c48476bd677 100644
+--- a/crates/model/src/paper.rs
++++ b/crates/model/src/paper.rs
+@@ -58,6 +58,9 @@ fn key(name: &str) -> String {
+     name.trim().to_ascii_lowercase().replace([' ', '-', '_', '(', ')'], "")
+ }
+ 
++/// The paper of a new sheet, and of one whose file states none. The browser build's users are outside North America.
++pub const DEFAULT: &str = if cfg!(target_arch = "wasm32") { "A4" } else { "Letter" };
++
+ /// The paper `name` stands for, under its table name.
+ pub fn canonical(name: &str) -> Option<&'static str> {
+     // No paper name is long; a huge one (from a file or a command) is not worth folding.
+diff --git a/crates/xlsx/src/sheet_read.rs b/crates/xlsx/src/sheet_read.rs
+index 0d8957c1120cece71cfa9ecfb084e46d192a5ee8..2490086d230040dfb2c576cd6fd418f68a6202a8 100644
+--- a/crates/xlsx/src/sheet_read.rs
++++ b/crates/xlsx/src/sheet_read.rs
+@@ -563,15 +563,18 @@ fn apply_craft_print(print: &craft_xlsx::Print, fit_to_page: bool, sheet: &mut S
+             }
+         }
+     }
++    if print.setup.is_none() {
++        sheet.print.paper.clear();
++    }
+     if let Some(ps) = &print.setup {
+         if ps.orientation.as_deref() == Some("landscape") {
+             sheet.print.orientation = Orientation::Landscape;
+         }
+         sheet.print.page_order = ps.page_order.as_deref().and_then(PageOrder::parse).unwrap_or_default();
+         sheet.print.first_page_number = if ps.use_first_page_number.unwrap_or(false) { ps.first_page_number } else { None };
+-        if let Some(p) = ps.paper_size.and_then(paper_name) {
+-            sheet.print.paper = p.to_string();
+-        }
++        // A page setup that names no paper means number 1.
++        let id = ps.paper_size.unwrap_or(1);
++        sheet.print.paper = paper_name(id).map_or_else(|| format!("#{id}"), str::to_string);
+         if let Some(s) = ps.scale {
+             sheet.print.scale = s.clamp(10, 400) as u16;
+         }
+diff --git a/crates/xlsx/src/sheet_write.rs b/crates/xlsx/src/sheet_write.rs
+index 9b7d2f5b7462b870ba7a749836690bfb05a357f3..7bbab65d488477a813dff6e940152d11a9a2a10e 100644
+--- a/crates/xlsx/src/sheet_write.rs
++++ b/crates/xlsx/src/sheet_write.rs
+@@ -531,8 +531,17 @@ fn build_sheet_printing<'a>(sheet: &'a Sheet, print: &mut CraftPrint, rels: &mut
+         footer: Some(m(5)),
+         ..Default::default()
+     });
+-    print.setup = Some(CraftPageSetup {
+-        paper_size: paper_id(&p.paper).filter(|&id| id != 1),
++    // Excel prints a page setup without a paper on US Letter, and a sheet without a page setup on the printer's paper.
++    let stated = !p.paper.is_empty()
++        || p.scale != 100
++        || p.first_page_number.is_some()
++        || p.fit_to.is_some()
++        || p.page_order != PageOrder::DownThenOver
++        || p.orientation != Orientation::Portrait
++        || kept.page_setup_id().is_some();
++    let paper = if p.paper.is_empty() { gridcraft_model::paper::DEFAULT } else { &p.paper };
++    print.setup = stated.then(|| CraftPageSetup {
++        paper_size: paper_id(paper).or_else(|| paper.strip_prefix('#')?.parse().ok()).filter(|&id| id != 1),
+         scale: (p.scale != 100 && (10..=400).contains(&p.scale)).then_some(u32::from(p.scale)),
+         first_page_number: p.first_page_number,
+         fit_to_width: p.fit_to.map(|(w, _)| u32::from(w)),
+diff --git a/crates/xlsx/src/tests.rs b/crates/xlsx/src/tests.rs
+index 9abd04f57b3a671c044e3d37d12487fbbe552b84..43b5a5611cad586c61c63eff289d50ed97b40482 100644
+--- a/crates/xlsx/src/tests.rs
++++ b/crates/xlsx/src/tests.rs
+@@ -26,6 +26,7 @@ mod multilevel_category_roundtrip;
+ mod note_box;
+ mod ods_tests;
+ mod page_order;
++mod page_setup;
+ mod passthrough_tests;
+ mod phonetic_tests;
+ mod pivot_tests;
+diff --git a/crates/xlsx/src/tests/page_setup.rs b/crates/xlsx/src/tests/page_setup.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..14dcbc9ec82d5f63280a19444a98f64658ef473e
+--- /dev/null
++++ b/crates/xlsx/src/tests/page_setup.rs
+@@ -0,0 +1,25 @@
++//! A sheet keeps the paper its file states, or that it states none.
++
++use super::minimal;
++use crate::{read_xlsx, write_xlsx};
++
++fn saved_page_setup(page_setup: &str) -> (String, String) {
++    let wb = read_xlsx(&minimal(&format!("<sheetData/>{page_setup}"), &[], "", "")).unwrap().0;
++    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(write_xlsx(&wb).unwrap())).unwrap();
++    let mut xml = String::new();
++    std::io::Read::read_to_string(&mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut xml).unwrap();
++    let setup = xml.split("<pageSetup").nth(1).and_then(|s| s.split("/>").next()).unwrap_or("none").trim().to_string();
++    (wb.sheets[0].print.paper.clone(), setup)
++}
++
++#[test]
++fn the_paper_is_the_one_the_file_states() {
++    for (setup, paper, saved) in [
++        ("", "", "none"),
++        (r#"<pageSetup orientation="portrait"/>"#, "Letter", r#"orientation="portrait""#),
++        (r#"<pageSetup paperSize="9" orientation="landscape"/>"#, "A4", r#"paperSize="9" orientation="landscape""#),
++        (r#"<pageSetup paperSize="256"/>"#, "#256", r#"paperSize="256" orientation="portrait""#),
++    ] {
++        assert_eq!(saved_page_setup(setup), (paper.into(), saved.into()), "{setup}");
++    }
++}

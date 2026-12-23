@@ -1,0 +1,3653 @@
+Korean for the interface text that was still English.
+
+- `i18n/ko_more.rs`: about 1,270 strings beside the ~640 of `ko.rs` (dialogs, menus, panes, the macro editor, command names), in Korean Excel's
+  terms, sorted for binary search.
+- Labels that were drawn as English literals go through `i18n::t`. The command search shows and finds translated names, and leaves out
+  commands a page can't run.
+- Function descriptions and most of the engine's error messages are still English.
+
+---
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index 2141d5f980d1e524e3d5d0e46f7020c3de9e7ff1..af1f370778ff6934c5d395947095ba443cadab55 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -373,7 +373,7 @@ fn new_tiles(app: &mut SheetApp, ui: &mut Ui, out: &mut Outcome) {
+             out.close = true;
+         }
+         for (i, (name, title)) in gridcraft_engine::sample::SAMPLES.iter().enumerate() {
+-            if tile(ui, title, Some(i)).clicked() {
++            if tile(ui, lang.tr(title), Some(i)).clicked() {
+                 app.run_or_alert("file.new", json!({"sample": name}));
+                 out.close = true;
+             }
+diff --git a/crates/ui-egui/src/border_preview.rs b/crates/ui-egui/src/border_preview.rs
+index dc0a83ae4d70d242592500c047de62751855c4c3..532c3bed37f475d5fca098f161167bd8d5af2f86 100644
+--- a/crates/ui-egui/src/border_preview.rs
++++ b/crates/ui-egui/src/border_preview.rs
+@@ -53,7 +53,7 @@ pub(crate) fn preset_button(ui: &mut Ui, label: &str, preset: &str) -> Response
+ /// and explicit border colors faithful in both light and dark application themes.
+ pub(crate) fn sample(ui: &mut Ui, borders: &Borders, theme: &Theme) {
+     ui.add_space(8.0);
+-    ui.label("Preview");
++    ui.label(crate::i18n::t(ui, "Preview"));
+     let (area, response) = ui.allocate_exact_size(vec2(248.0, 104.0), Sense::hover());
+     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Border preview"));
+     let t = Tokens::get(ui.ctx());
+diff --git a/crates/ui-egui/src/control_ui.rs b/crates/ui-egui/src/control_ui.rs
+index f099752c02a417cbdd63e206da8948180b1b079a..b5b15065276bfed9682c3918f6ac9d7efb2e0617 100644
+--- a/crates/ui-egui/src/control_ui.rs
++++ b/crates/ui-egui/src/control_ui.rs
+@@ -200,11 +200,11 @@ pub fn question_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &m
+         .unwrap_or_default();
+     let mut answer = None;
+     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-        if ui.button(" Cancel ").clicked() {
++        if ui.button(crate::i18n::t(ui, " Cancel ")).clicked() {
+             *open = false;
+         }
+         for (label, extra) in choices.iter().rev() {
+-            if ui.button(format!(" {label} ")).clicked() {
++            if ui.button(format!(" {} ", crate::i18n::t(ui, label))).clicked() {
+                 answer = Some(extra.clone());
+             }
+         }
+@@ -337,13 +337,13 @@ pub fn assign_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+     if mode == "macro" {
+         let macros = macros(app);
+         let mut name = val(d, "macro");
+-        ui.label("Macro name:");
++        ui.label(crate::i18n::t(ui, "Macro name:"));
+         ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).id_salt("assign_macro"));
+         egui::Frame::NONE.fill(t.input_bg).stroke(Stroke::new(1.0, t.input_border)).inner_margin(2.0).show(ui, |ui| {
+             ui.set_min_size(vec2(ui.available_width(), 110.0));
+             egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                 if macros.is_empty() {
+-                    ui.label(egui::RichText::new("This workbook has no macros yet.").italics().color(t.text_dim));
++                    ui.label(egui::RichText::new(crate::i18n::t(ui, "This workbook has no macros yet.")).italics().color(t.text_dim));
+                 }
+                 for (n, desc) in &macros {
+                     let r =
+@@ -358,7 +358,7 @@ pub fn assign_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+         d.values.insert("macro".into(), json!(name));
+         ui.add_space(4.0);
+         let mut input = val(d, "input");
+-        ui.label("Run it on:");
++        ui.label(crate::i18n::t(ui, "Run it on:"));
+         ui.radio_value(&mut input, "selection".to_string(), "The selection when the button is pressed");
+         ui.horizontal(|ui| {
+             ui.radio_value(&mut input, "fixed".to_string(), "Always this range:");
+@@ -368,14 +368,14 @@ pub fn assign_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+         });
+         d.values.insert("input".into(), json!(input));
+         ui.horizontal(|ui| {
+-            ui.label("Output to (optional):");
++            ui.label(crate::i18n::t(ui, "Output to (optional):"));
+             text_field(ui, d, "output", 120.0);
+         });
+     } else {
+         let mut search = val(d, "search");
+         let command = val(d, "command");
+-        ui.label("Command:");
+-        ui.add(egui::TextEdit::singleline(&mut search).hint_text("Search commands").desired_width(f32::INFINITY).id_salt("assign_search"));
++        ui.label(crate::i18n::t(ui, "Command:"));
++        ui.add(egui::TextEdit::singleline(&mut search).hint_text(crate::i18n::t(ui, "Search commands")).desired_width(f32::INFINITY).id_salt("assign_search"));
+         egui::Frame::NONE.fill(t.input_bg).stroke(Stroke::new(1.0, t.input_border)).inner_margin(2.0).show(ui, |ui| {
+             ui.set_min_size(vec2(ui.available_width(), 130.0));
+             egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+@@ -392,7 +392,7 @@ pub fn assign_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+         if !doc.is_empty() {
+             ui.label(egui::RichText::new(doc).small().color(t.text_dim));
+         }
+-        ui.label("Parameters (JSON):");
++        ui.label(crate::i18n::t(ui, "Parameters (JSON):"));
+         let mut params = val(d, "params");
+         ui.add(egui::TextEdit::multiline(&mut params).code_editor().desired_rows(3).desired_width(f32::INFINITY).id_salt("assign_params"));
+         d.values.insert("params".into(), json!(params));
+@@ -414,8 +414,8 @@ fn ok_cancel(ui: &mut Ui, enabled: bool) -> (bool, bool) {
+     ui.add_space(8.0);
+     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+         let t = Tokens::get(ui.ctx());
+-        ok = ui.add_enabled(enabled, egui::Button::new(egui::RichText::new("   OK   ").color(t.on_accent)).fill(t.accent)).clicked();
+-        cancel = ui.button(" Cancel ").clicked();
++        ok = ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(crate::i18n::t(ui, "   OK   ")).color(t.on_accent)).fill(t.accent)).clicked();
++        cancel = ui.button(crate::i18n::t(ui, " Cancel ")).clicked();
+     });
+     (ok, cancel)
+ }
+@@ -512,7 +512,7 @@ pub fn format_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+     let text_only = d.values.get("textOnly").and_then(Json::as_bool) == Some(true);
+     if c.kind == ControlKind::Button {
+         let mut text = val(d, "text");
+-        ui.label("Text:");
++        ui.label(crate::i18n::t(ui, "Text:"));
+         ui.add(egui::TextEdit::multiline(&mut text).desired_rows(2).desired_width(f32::INFINITY).id_salt("control_text"));
+         d.values.insert("text".into(), json!(text));
+     } else {
+@@ -523,7 +523,7 @@ pub fn format_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+             }
+             fields.push(("link", "Cell link:"));
+             for (key, label) in fields {
+-                ui.label(label);
++                ui.label(crate::i18n::t(ui, label));
+                 text_field(ui, d, key, if key == "link" { 160.0 } else { 90.0 });
+                 ui.end_row();
+             }
+@@ -531,9 +531,9 @@ pub fn format_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+         if c.kind == ControlKind::Slider {
+             let mut h = d.values.get("horizontal").and_then(Json::as_bool).unwrap_or(true);
+             ui.horizontal(|ui| {
+-                ui.label("Orientation:");
+-                ui.radio_value(&mut h, true, "Horizontal");
+-                ui.radio_value(&mut h, false, "Vertical");
++                ui.label(crate::i18n::t(ui, "Orientation:"));
++                ui.radio_value(&mut h, true, crate::i18n::t(ui, "Horizontal"));
++                ui.radio_value(&mut h, false, crate::i18n::t(ui, "Vertical"));
+             });
+             d.values.insert("horizontal".into(), json!(h));
+         }
+@@ -541,14 +541,14 @@ pub fn format_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+     if !text_only {
+         ui.add_space(4.0);
+         ui.horizontal(|ui| {
+-            ui.label("Name:");
++            ui.label(crate::i18n::t(ui, "Name:"));
+             let mut name = val(d, "name");
+             ui.add(egui::TextEdit::singleline(&mut name).hint_text(c.display_name()).desired_width(200.0).id_salt("control_name"));
+             d.values.insert("name".into(), json!(name));
+         });
+         for (key, label) in [("locked", "Locked (when the sheet is protected)"), ("print", "Print object")] {
+             let mut on = d.values.get(key).and_then(Json::as_bool).unwrap_or(true);
+-            ui.checkbox(&mut on, label);
++            ui.checkbox(&mut on, crate::i18n::t(ui, label));
+             d.values.insert(key.into(), json!(on));
+         }
+     }
+diff --git a/crates/ui-egui/src/dialogs/analysis.rs b/crates/ui-egui/src/dialogs/analysis.rs
+index a2e022da1c941933b4391a80e1884f14c0dea141..0c430e0bce2ecd8e7c2dbc9c3f132b9700ee34d4 100644
+--- a/crates/ui-egui/src/dialogs/analysis.rs
++++ b/crates/ui-egui/src/dialogs/analysis.rs
+@@ -6,16 +6,16 @@ use super::{Dialog, Field, Json, Map, SheetApp, json, vec2};
+ /// the shared buttons do, so cancelling is never taken for a confirmation.
+ pub(super) fn goal_seek(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
+     egui::Grid::new("gs").show(ui, |ui| {
+-        let l = ui.label("Set cell:");
++        let l = ui.label(crate::i18n::t(ui, "Set cell:"));
+         ref_edit(app, ui, d, "set", RefLabel::By(l.id), 200.0);
+         ui.end_row();
+-        let l = ui.label("To value:");
++        let l = ui.label(crate::i18n::t(ui, "To value:"));
+         let mut to = d.values.get("to").and_then(Json::as_str).unwrap_or("").to_string();
+         if ui.add(egui::TextEdit::singleline(&mut to).desired_width(170.0)).labelled_by(l.id).changed() {
+             d.values.insert("to".into(), json!(to));
+         }
+         ui.end_row();
+-        let l = ui.label("By changing cell:");
++        let l = ui.label(crate::i18n::t(ui, "By changing cell:"));
+         ref_edit(app, ui, d, "changing", RefLabel::By(l.id), 200.0);
+         ui.end_row();
+     });
+@@ -231,14 +231,14 @@ const TOOLPAK_CHROME: f32 = 240.0;
+ pub(super) fn analysis_toolpak(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
+     use gridcraft_engine::cmd::analysis::TOOLS;
+     if d.values.get("askOverwrite").and_then(Json::as_bool) == Some(true) {
+-        ui.label("The output range already holds data. Replace it with the report?");
++        ui.label(crate::i18n::t(ui, "The output range already holds data. Replace it with the report?"));
+         ui.horizontal(|ui| {
+-            if ui.button("Replace").clicked() {
++            if ui.button(crate::i18n::t(ui, "Replace")).clicked() {
+                 d.values.remove("askOverwrite");
+                 d.values.insert("overwrite".into(), json!(true));
+                 *confirm = true;
+             }
+-            if ui.button("Cancel").clicked() {
++            if ui.button(crate::i18n::t(ui, "Cancel")).clicked() {
+                 d.values.remove("askOverwrite");
+             }
+         });
+@@ -246,12 +246,12 @@ pub(super) fn analysis_toolpak(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Di
+     }
+     let tool = d.values.get("tool").and_then(Json::as_str).unwrap_or("").to_string();
+     let Some((_, label)) = TOOLS.iter().find(|(id, _)| *id == tool) else {
+-        ui.label(egui::RichText::new("Analysis Tools").strong());
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "Analysis Tools")).strong());
+         let pick = d.values.get("pick").and_then(Json::as_str).unwrap_or("").to_string();
+         let mut chosen = false;
+         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+             for (id, label) in TOOLS {
+-                let r = ui.selectable_label(pick == *id, *label);
++                let r = ui.selectable_label(pick == *id, crate::i18n::t(ui, *label));
+                 if r.clicked() {
+                     d.values.insert("pick".into(), json!(id));
+                 }
+@@ -278,11 +278,11 @@ pub(super) fn analysis_toolpak(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Di
+     let room = (ui.ctx().content_rect().height() - TOOLPAK_CHROME).max(120.0);
+     egui::ScrollArea::vertical().id_salt("toolpakForm").max_height(room).show(ui, |ui| form_fields(app, ui, d));
+     ui.separator();
+-    ui.label(egui::RichText::new("Output options").strong());
++    ui.label(egui::RichText::new(crate::i18n::t(ui, "Output options")).strong());
+     let to = d.values.get("outputTo").and_then(Json::as_str).unwrap_or("newSheet").to_string();
+     for (key, choice, text_label) in [("output", "range", "Output Range:"), ("newSheet", "newSheet", "New Worksheet Ply:")] {
+         ui.horizontal(|ui| {
+-            let r = ui.radio(to == choice, text_label);
++            let r = ui.radio(to == choice, crate::i18n::t(ui, text_label));
+             if r.clicked() {
+                 d.values.insert("outputTo".into(), json!(choice));
+                 // Another output option ends picking into Output Range, so a later selection on
+@@ -332,14 +332,14 @@ fn solver_options(ui: &mut egui::Ui, d: &mut Dialog, edit: impl Fn(&mut egui::Ui
+             ui.label(egui::RichText::new(title).strong());
+             ui.end_row();
+             for (key, label, _) in keys {
+-                ui.label(*label);
++                ui.label(crate::i18n::t(ui, *label));
+                 edit(ui, d, key, 100.0, label);
+                 ui.end_row();
+             }
+         }
+     });
+     let mut bounds = d.values.get("requireBounds").and_then(Json::as_bool).unwrap_or(true);
+-    if ui.checkbox(&mut bounds, "Require Bounds on Variables").changed() {
++    if ui.checkbox(&mut bounds, crate::i18n::t(ui, "Require Bounds on Variables")).changed() {
+         d.values.insert("requireBounds".into(), json!(bounds));
+     }
+     ui.add_space(8.0);
+@@ -347,10 +347,10 @@ fn solver_options(ui: &mut egui::Ui, d: &mut Dialog, edit: impl Fn(&mut egui::Ui
+     // window takes all the height it is offered.
+     ui.horizontal(|ui| {
+         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-            if ui.button(" Cancel ").clicked() {
++            if ui.button(crate::i18n::t(ui, " Cancel ")).clicked() {
+                 cancel_solver_options(d);
+             }
+-            if ui.button("  OK  ").clicked() {
++            if ui.button(crate::i18n::t(ui, "  OK  ")).clicked() {
+                 done = true;
+             }
+         });
+@@ -458,22 +458,22 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+         return;
+     }
+     ui.horizontal(|ui| {
+-        let l = ui.label("Set Objective:");
++        let l = ui.label(crate::i18n::t(ui, "Set Objective:"));
+         ref_edit(app, ui, d, "objective", RefLabel::By(l.id), 230.0);
+     });
+     let goal = text(d, "goal");
+     ui.horizontal(|ui| {
+-        ui.label("To:");
++        ui.label(crate::i18n::t(ui, "To:"));
+         for (g, label) in [("max", "Max"), ("min", "Min"), ("value", "Value Of:")] {
+-            if ui.radio(goal == g, label).clicked() {
++            if ui.radio(goal == g, crate::i18n::t(ui, label)).clicked() {
+                 d.values.insert("goal".into(), json!(g));
+             }
+         }
+         edit(ui, d, "value", 80.0, "Value Of:");
+     });
+-    let l = ui.label("By Changing Variable Cells:");
++    let l = ui.label(crate::i18n::t(ui, "By Changing Variable Cells:"));
+     ref_edit(app, ui, d, "variables", RefLabel::By(l.id), 420.0);
+-    ui.label("Subject to the Constraints:");
++    ui.label(crate::i18n::t(ui, "Subject to the Constraints:"));
+     let list: Vec<String> = d
+         .values
+         .get("constraints")
+@@ -508,7 +508,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+         if !matches!(op.as_str(), "int" | "bin") {
+             ref_edit(app, ui, d, "newRhs", RefLabel::Named("Constraint Value"), 130.0);
+         }
+-        if ui.button("Add").clicked() {
++        if ui.button(crate::i18n::t(ui, "Add")).clicked() {
+             let lhs = text(d, "newLhs");
+             if !lhs.trim().is_empty() {
+                 let rhs = if matches!(op.as_str(), "int" | "bin") { String::new() } else { format!(" {}", text(d, "newRhs").trim()) };
+@@ -519,7 +519,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+                 d.values.insert("newRhs".into(), json!(""));
+             }
+         }
+-        if ui.add_enabled(d.list_index < list.len(), egui::Button::new("Delete")).clicked() {
++        if ui.add_enabled(d.list_index < list.len(), egui::Button::new(crate::i18n::t(ui, "Delete"))).clicked() {
+             let mut list = list.clone();
+             if d.list_index < list.len() {
+                 list.remove(d.list_index);
+@@ -528,22 +528,22 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+         }
+     });
+     let mut nonneg = d.values.get("nonNegative").and_then(Json::as_bool).unwrap_or(true);
+-    if ui.checkbox(&mut nonneg, "Make Unconstrained Variables Non-Negative").changed() {
++    if ui.checkbox(&mut nonneg, crate::i18n::t(ui, "Make Unconstrained Variables Non-Negative")).changed() {
+         d.values.insert("nonNegative".into(), json!(nonneg));
+     }
+     let method = text(d, "method");
+     ui.horizontal(|ui| {
+-        ui.label("Select a Solving Method:");
++        ui.label(crate::i18n::t(ui, "Select a Solving Method:"));
+         let label = |m: &str| match m {
+             "simplex" => "Simplex LP",
+             "evolutionary" => "Evolutionary",
+             _ => "GRG Nonlinear",
+         };
+         egui::ComboBox::from_id_salt("solverMethod")
+-            .selected_text(label(&method))
++            .selected_text(crate::i18n::t(ui, label(&method)))
+             .show_ui(ui, |ui| {
+                 for m in ["grg", "simplex", "evolutionary"] {
+-                    if ui.selectable_label(method == m, label(m)).clicked() {
++                    if ui.selectable_label(method == m, crate::i18n::t(ui, label(m))).clicked() {
+                         d.values.insert("method".into(), json!(m));
+                     }
+                 }
+@@ -552,16 +552,16 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+             .accessible_name(lang.tr("Select a Solving Method:"));
+     });
+     ui.label(
+-        egui::RichText::new(match method.as_str() {
++        egui::RichText::new(lang.tr(match method.as_str() {
+             "simplex" => "Simplex LP: for linear models; integer and binary constraints by branch and bound.",
+             "evolutionary" => "Evolutionary: a genetic search for models that aren't smooth; every variable cell needs bounds.",
+             _ => "GRG Nonlinear: a local optimum of a smooth model, from the current values.",
+-        })
++        }))
+         .small(),
+     );
+     ui.add_space(4.0);
+     ui.horizontal(|ui| {
+-        if ui.button("Reset All").clicked() && at_home(app, d) {
++        if ui.button(crate::i18n::t(ui, "Reset All")).clicked() && at_home(app, d) {
+             match app.run("data.solverReset", json!({})) {
+                 Ok(_) => {
+                     for (k, v) in [
+@@ -589,20 +589,20 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+         let shown = d.values.get("modelArea").and_then(Json::as_bool).unwrap_or(false);
+         // Hiding the area ends picking into Model Range, as a box that is not drawn is no longer
+         // picked into (`ref_edit::window_shown`).
+-        if ui.selectable_label(shown, "Load/Save").clicked() {
++        if ui.selectable_label(shown, crate::i18n::t(ui, "Load/Save")).clicked() {
+             d.values.insert("modelArea".into(), json!(!shown));
+         }
+-        if ui.button("Options").clicked() {
++        if ui.button(crate::i18n::t(ui, "Options")).clicked() {
+             open_solver_options(d);
+         }
+     });
+     if d.values.get("modelArea").and_then(Json::as_bool) == Some(true) {
+         ui.horizontal(|ui| {
+-            let l = ui.label("Model Range:");
++            let l = ui.label(crate::i18n::t(ui, "Model Range:"));
+             ref_edit(app, ui, d, "modelRange", RefLabel::By(l.id), 170.0);
+             let range = text(d, "modelRange");
+             let ready = !range.trim().is_empty();
+-            if ui.add_enabled(ready, egui::Button::new("Load")).clicked() && at_home(app, d) {
++            if ui.add_enabled(ready, egui::Button::new(crate::i18n::t(ui, "Load"))).clicked() && at_home(app, d) {
+                 d.values.remove("askModelOverwrite");
+                 match app.run("data.solverLoadModel", json!({"from": range.trim()})) {
+                     Ok(r) => {
+@@ -620,7 +620,7 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+                     }
+                 }
+             }
+-            if ui.add_enabled(ready, egui::Button::new("Save")).clicked() && at_home(app, d) {
++            if ui.add_enabled(ready, egui::Button::new(crate::i18n::t(ui, "Save"))).clicked() && at_home(app, d) {
+                 save_solver_model(app, d, &range, false);
+             }
+         });
+@@ -633,10 +633,10 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+         } else if let Some(asked) = asked {
+             ui.horizontal_wrapped(|ui| {
+                 ui.label(format!("{asked} already holds data. Replace it with the model?"));
+-                if ui.button("Replace").clicked() && at_home(app, d) {
++                if ui.button(crate::i18n::t(ui, "Replace")).clicked() && at_home(app, d) {
+                     save_solver_model(app, d, &asked, true);
+                 }
+-                if ui.button("Don't Replace").clicked() {
++                if ui.button(crate::i18n::t(ui, "Don't Replace")).clicked() {
+                     d.values.remove("askModelOverwrite");
+                     d.values.remove("modelNote");
+                 }
+@@ -654,11 +654,11 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+     ui.horizontal(|ui| {
+         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+             let t = crate::theme::Tokens::get(ui.ctx());
+-            let solve = ui.add(egui::Button::new(egui::RichText::new("  Solve  ").color(t.on_accent)).fill(t.accent));
++            let solve = ui.add(egui::Button::new(egui::RichText::new(crate::i18n::t(ui, "  Solve  ")).color(t.on_accent)).fill(t.accent));
+             if solve.clicked() && !text(d, "objective").trim().is_empty() {
+                 *confirm = true;
+             }
+-            if ui.button(" Close ").clicked() {
++            if ui.button(crate::i18n::t(ui, " Close ")).clicked() {
+                 *open = false;
+             }
+         });
+@@ -668,15 +668,15 @@ pub(super) fn solver(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, conf
+ /// Solver Results: the outcome, and keeping or restoring the variable cells.
+ pub(super) fn solver_results(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, open: &mut bool) {
+     let message = d.values.get("message").and_then(Json::as_str).unwrap_or("").to_string();
+-    ui.label(message);
++    ui.label(crate::i18n::t(ui, &message));
+     let changed = d.values.get("changed").and_then(Json::as_bool).unwrap_or(false);
+     let restore = d.values.get("restore").and_then(Json::as_bool).unwrap_or(false);
+     if changed {
+         ui.add_space(4.0);
+-        if ui.radio(!restore, "Keep Solver Solution").clicked() {
++        if ui.radio(!restore, crate::i18n::t(ui, "Keep Solver Solution")).clicked() {
+             d.values.insert("restore".into(), json!(false));
+         }
+-        if ui.radio(restore, "Restore Original Values").clicked() {
++        if ui.radio(restore, crate::i18n::t(ui, "Restore Original Values")).clicked() {
+             d.values.insert("restore".into(), json!(true));
+         }
+     }
+@@ -696,7 +696,7 @@ pub(super) fn solver_results(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dial
+     let offered = |key: &str| key != "sensitivityReport" || sensitivity;
+     if solved {
+         ui.add_space(4.0);
+-        ui.label("Reports:");
++        ui.label(crate::i18n::t(ui, "Reports:"));
+         for (key, label) in [("answerReport", "Answer"), ("sensitivityReport", "Sensitivity"), ("limitsReport", "Limits")] {
+             let mut on = offered(key) && d.values.get(key).and_then(Json::as_bool).unwrap_or(false);
+             let check = ui.add_enabled(offered(key), egui::Checkbox::new(&mut on, label)).on_disabled_hover_text(why_not);
+diff --git a/crates/ui-egui/src/dialogs/charts.rs b/crates/ui-egui/src/dialogs/charts.rs
+index 35ce03cf53702615a64858f49b7c8408abbea461..adcf2905259ac817c12e5c137801acbe81f3f8a9 100644
+--- a/crates/ui-egui/src/dialogs/charts.rs
++++ b/crates/ui-egui/src/dialogs/charts.rs
+@@ -62,7 +62,7 @@ fn chart_icon(t: &str) -> Icon {
+ pub(super) fn recommended_charts(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
+     ui.horizontal(|ui| {
+         for tab in ["Recommended Charts", "All Charts"] {
+-            if ui.selectable_label(d.tab == tab, tab).clicked() && d.tab != tab {
++            if ui.selectable_label(d.tab == tab, crate::i18n::t(ui, tab)).clicked() && d.tab != tab {
+                 d.tab = tab.to_string();
+                 select_chart(d, 0);
+             }
+@@ -80,7 +80,7 @@ pub(super) fn recommended_charts(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut
+                         .horizontal(|ui| {
+                             let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                             icons::paint(ui.painter(), r.shrink(2.0), chart_icon(kind), t.text);
+-                            ui.selectable_label(i == d.list_index, label.as_str())
++                            ui.selectable_label(i == d.list_index, crate::i18n::t(ui, label))
+                         })
+                         .inner;
+                     if resp.clicked() {
+@@ -96,7 +96,7 @@ pub(super) fn recommended_charts(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut
+         ui.add_space(12.0);
+         ui.vertical(|ui| {
+             let label = choices.get(d.list_index).map(|c| c.2.clone()).unwrap_or_default();
+-            ui.strong(label);
++            ui.strong(crate::i18n::t(ui, &label));
+             let (rect, _) = ui.allocate_exact_size(vec2(360.0, 216.0), Sense::hover());
+             ui.painter().rect_filled(rect, 2.0, Color32::WHITE);
+             ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
+@@ -128,7 +128,7 @@ pub(super) fn recommended_charts(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut
+ pub(super) fn select_data(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
+     let text = |d: &Dialog, k: &str| d.values.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+     let edit = |ui: &mut egui::Ui, d: &mut Dialog, key: &str, label: &str| {
+-        let label = ui.label(label);
++        let label = ui.label(crate::i18n::t(ui, label));
+         let mut v = text(d, key);
+         if ui.add(egui::TextEdit::singleline(&mut v).desired_width(420.0)).labelled_by(label.id).changed() {
+             d.values.insert(key.into(), json!(v));
+@@ -136,7 +136,7 @@ pub(super) fn select_data(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog,
+     };
+     edit(ui, d, "range", "Chart data range:");
+     ui.add_space(6.0);
+-    ui.strong("Legend Entries (Series)");
++    ui.strong(crate::i18n::t(ui, "Legend Entries (Series)"));
+     let names: Vec<String> =
+         d.values.get("names").and_then(Json::as_array).map(|a| a.iter().map(|n| n.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+     let mut remove: Vec<u64> =
+@@ -150,10 +150,10 @@ pub(super) fn select_data(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog,
+                 let label = if name.is_empty() { format!("Series{}", i + 1) } else { name.clone() };
+                 ui.label(if removed { egui::RichText::new(label).strikethrough().weak() } else { egui::RichText::new(label) });
+                 if removed {
+-                    if ui.small_button("Keep").clicked() {
++                    if ui.small_button(crate::i18n::t(ui, "Keep")).clicked() {
+                         remove.retain(|x| *x != i);
+                     }
+-                } else if ui.add_enabled(kept > 1, egui::Button::new("Remove").small()).clicked() {
++                } else if ui.add_enabled(kept > 1, egui::Button::new(crate::i18n::t(ui, "Remove")).small()).clicked() {
+                     remove.push(i);
+                 }
+             });
+diff --git a/crates/ui-egui/src/dialogs/command_search.rs b/crates/ui-egui/src/dialogs/command_search.rs
+index 44b518ff9b4c8804a20497cdc9ace3960a741d3b..05ce97896edec4c3467acd39126f7b96da1c21aa 100644
+--- a/crates/ui-egui/src/dialogs/command_search.rs
++++ b/crates/ui-egui/src/dialogs/command_search.rs
+@@ -13,7 +13,7 @@ pub(super) fn command_search(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dial
+         )
+     });
+     let width = ui.available_width();
+-    let r = ui.add(egui::TextEdit::singleline(&mut d.search).desired_width(width).hint_text("Type a command, e.g. freeze, chart, bold…"));
++    let r = ui.add(egui::TextEdit::singleline(&mut d.search).desired_width(width).hint_text(crate::i18n::t(ui, "Type a command, e.g. freeze, chart, bold…")));
+ 
+     if !d.focus_initialized {
+         r.request_focus();
+@@ -21,14 +21,22 @@ pub(super) fn command_search(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dial
+     }
+ 
+     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+-    let q = d.search.to_ascii_lowercase();
++    let q = d.search.to_lowercase();
++    let lang = app.ui.language;
++    // Commands that need a word list, a printer or programs of the system's have nothing to work with in a page.
++    let absent = |id: &str| cfg!(target_arch = "wasm32") && matches!(id, "review.spelling" | "review.thesaurus" | "home.addIns");
+     let cmds: Vec<(String, String, String, Option<String>)> = app
+         .session
+         .commands()
+         .into_iter()
+-        .filter(|c| c.enabled)
+-        .filter(|c| q.is_empty() || c.label.to_ascii_lowercase().contains(&q) || c.id.to_ascii_lowercase().contains(&q))
+-        .map(|c| (c.id.to_string(), c.label.to_string(), c.menu.join(" › "), c.shortcut_for_platform(mac)))
++        .filter(|c| c.enabled && !absent(c.id))
++        .filter(|c| {
++            q.is_empty() || c.label.to_ascii_lowercase().contains(&q) || lang.tr(c.label).to_lowercase().contains(&q) || c.id.to_ascii_lowercase().contains(&q)
++        })
++        .map(|c| {
++            let menu = c.menu.iter().map(|m| lang.tr(m)).collect::<Vec<_>>().join(" › ");
++            (c.id.to_string(), lang.tr(c.label).replace('\n', " "), menu, c.shortcut_for_platform(mac))
++        })
+         .take(40)
+         .collect();
+ 
+diff --git a/crates/ui-egui/src/dialogs/cond_format_rules.rs b/crates/ui-egui/src/dialogs/cond_format_rules.rs
+index b65504be4fa324e84f8570d19ff352a7fe43414d..d398885d4ee96e54c2400bae22d21c68e4c61718 100644
+--- a/crates/ui-egui/src/dialogs/cond_format_rules.rs
++++ b/crates/ui-egui/src/dialogs/cond_format_rules.rs
+@@ -17,7 +17,7 @@ pub(super) fn manage_rules(app: &mut SheetApp, ui: &mut egui::Ui) {
+     // serialised every rule and journaled a step 60 times a second.
+     let count = app.session.active().and_then(|d| d.wb.active()).map_or(0, |sh| sh.cond_formats.len());
+     if count == 0 {
+-        ui.label("There are no conditional formatting rules on this sheet.");
++        ui.label(crate::i18n::t(ui, "There are no conditional formatting rules on this sheet."));
+         return;
+     }
+     let mut action: Option<Json> = None;
+@@ -41,7 +41,7 @@ pub(super) fn manage_rules(app: &mut SheetApp, ui: &mut egui::Ui) {
+                 if ui.small_button("▼").clicked() {
+                     action = Some(json!({"moveDown": i}));
+                 }
+-                if ui.small_button("Delete").clicked() {
++                if ui.small_button(crate::i18n::t(ui, "Delete")).clicked() {
+                     action = Some(json!({"delete": i}));
+                 }
+             });
+diff --git a/crates/ui-egui/src/dialogs/find.rs b/crates/ui-egui/src/dialogs/find.rs
+index 9d67aeaa8681f30ce385cbd9d9c603a8e89865ac..ddcfcf775fea8b891121b7b80ab060c721043584 100644
+--- a/crates/ui-egui/src/dialogs/find.rs
++++ b/crates/ui-egui/src/dialogs/find.rs
+@@ -20,7 +20,7 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+     }
+     ui.horizontal(|ui| {
+         for tab in ["Find", "Replace"] {
+-            if ui.selectable_label(d.tab == tab, tab).clicked() {
++            if ui.selectable_label(d.tab == tab, crate::i18n::t(ui, tab)).clicked() {
+                 d.tab = tab.into();
+             }
+         }
+@@ -28,7 +28,7 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+     let mut what = d.values.get("what").and_then(Json::as_str).unwrap_or("").to_string();
+     let mut with = d.values.get("with").and_then(Json::as_str).unwrap_or("").to_string();
+     ui.horizontal(|ui| {
+-        let label = ui.label("Find what:");
++        let label = ui.label(crate::i18n::t(ui, "Find what:"));
+         let r = ui.add(egui::TextEdit::singleline(&mut what).desired_width(260.0)).labelled_by(label.id);
+         // Like Excel, the cursor starts in "Find what" - asked for once, so clicking another field still works.
+         if !d.values.contains_key("focused") {
+@@ -38,7 +38,7 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+     });
+     if d.tab == "Replace" {
+         ui.horizontal(|ui| {
+-            let label = ui.label("Replace with:");
++            let label = ui.label(crate::i18n::t(ui, "Replace with:"));
+             ui.add(egui::TextEdit::singleline(&mut with).desired_width(244.0)).labelled_by(label.id);
+         });
+     }
+@@ -46,9 +46,9 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+     let mut whole = d.values.get("wholeCell").and_then(Json::as_bool).unwrap_or(false);
+     let mut wb = d.values.get("within").and_then(Json::as_str) == Some("workbook");
+     ui.horizontal(|ui| {
+-        ui.checkbox(&mut case, "Match case");
+-        ui.checkbox(&mut whole, "Match entire cell contents");
+-        ui.checkbox(&mut wb, "Within workbook");
++        ui.checkbox(&mut case, crate::i18n::t(ui, "Match case"));
++        ui.checkbox(&mut whole, crate::i18n::t(ui, "Match entire cell contents"));
++        ui.checkbox(&mut wb, crate::i18n::t(ui, "Within workbook"));
+     });
+     d.values.insert("what".into(), json!(what));
+     d.values.insert("with".into(), json!(with));
+@@ -72,7 +72,7 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+     let base = json!({"what": what, "matchCase": case, "wholeCell": whole, "within": within});
+     ui.horizontal(|ui| {
+         if d.tab == "Replace" {
+-            if ui.button("Replace All").clicked() {
++            if ui.button(crate::i18n::t(ui, "Replace All")).clicked() {
+                 let mut p = base.clone();
+                 p["with"] = json!(with);
+                 p["all"] = json!(true);
+@@ -81,7 +81,7 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+                     Err(e) => app.message = Some(("Find and Replace".into(), crate::clean_error(&e))),
+                 }
+             }
+-            if ui.button("Replace").clicked() {
++            if ui.button(crate::i18n::t(ui, "Replace")).clicked() {
+                 let mut p = base.clone();
+                 p["with"] = json!(with);
+                 p["all"] = json!(false);
+@@ -89,12 +89,12 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+                 let _ = app.run("edit.find", base.clone());
+             }
+         }
+-        if ui.button("Find All").clicked() {
++        if ui.button(crate::i18n::t(ui, "Find All")).clicked() {
+             let mut p = base.clone();
+             p["all"] = json!(true);
+             d.result = app.run("edit.find", p).ok();
+         }
+-        if ui.button("Find Next").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
++        if ui.button(crate::i18n::t(ui, "Find Next")).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+             if let Err(e) = app.run("edit.find", base.clone()) {
+                 app.message = Some(("Find and Replace".into(), crate::clean_error(&e)));
+             }
+@@ -105,7 +105,7 @@ pub(super) fn find(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+         && let Some(list) = r["results"].as_array()
+     {
+         ui.separator();
+-        ui.label(format!("{} cell(s) found", list.len()));
++        ui.label(crate::i18n::current(ui.ctx()).tr_fill("{count} cell(s) found", &[("count", &list.len().to_string())]));
+         egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+             for item in list {
+                 let label = format!(
+@@ -149,7 +149,7 @@ pub(super) fn go_to(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confi
+     let row_height = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+     egui::ScrollArea::vertical().max_height(160.0).auto_shrink([false, true]).show_rows(ui, row_height, entries.len(), |ui, rows| {
+         for n in entries.get(rows).unwrap_or_default() {
+-            let resp = ui.selectable_label(current == *n, n);
++            let resp = ui.selectable_label(current == *n, crate::i18n::t(ui, n));
+             if resp.clicked() || resp.double_clicked() {
+                 d.values.insert("reference".into(), json!(n));
+             }
+@@ -164,7 +164,7 @@ pub(super) fn go_to(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confi
+         ui.text_edit_singleline(&mut r).labelled_by(label.id).request_focus();
+     });
+     d.values.insert("reference".into(), json!(r.clone()));
+-    if ui.button("Special…").clicked() {
++    if ui.button(crate::i18n::t(ui, "Special…")).clicked() {
+         app.open_dialog("goToSpecial", json!({}));
+         return;
+     }
+diff --git a/crates/ui-egui/src/dialogs/names.rs b/crates/ui-egui/src/dialogs/names.rs
+index d892b2999ce8a81a108077d741345c73b3bf9e7e..c89bd5b8114511af3d58f8b49bbac1ff3860834e 100644
+--- a/crates/ui-egui/src/dialogs/names.rs
++++ b/crates/ui-egui/src/dialogs/names.rs
+@@ -7,10 +7,10 @@ pub(super) fn name_manager(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
+     let selected = names.get(d.list_index).cloned();
+     let field = |n: &Json, k: &str| n.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+     ui.horizontal(|ui| {
+-        if ui.button("New…").clicked() {
++        if ui.button(crate::i18n::t(ui, "New…")).clicked() {
+             app.open_dialog("defineName", json!({}));
+         }
+-        if ui.add_enabled(selected.is_some(), egui::Button::new("Edit…")).clicked()
++        if ui.add_enabled(selected.is_some(), egui::Button::new(crate::i18n::t(ui, "Edit…"))).clicked()
+             && let Some(n) = &selected
+         {
+             app.open_dialog(
+@@ -21,7 +21,7 @@ pub(super) fn name_manager(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
+                 }),
+             );
+         }
+-        if ui.add_enabled(selected.is_some(), egui::Button::new("Delete")).clicked()
++        if ui.add_enabled(selected.is_some(), egui::Button::new(crate::i18n::t(ui, "Delete"))).clicked()
+             && let Some(n) = &selected
+         {
+             app.run_or_alert("formulas.deleteName", json!({"name": field(n, "name"), "scope": field(n, "scope")}));
+@@ -30,13 +30,13 @@ pub(super) fn name_manager(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
+     ui.add_space(4.0);
+     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+         egui::Grid::new("names").striped(true).num_columns(4).show(ui, |ui| {
+-            ui.strong("Name");
+-            ui.strong("Value");
+-            ui.strong("Refers To");
+-            ui.strong("Scope");
++            ui.strong(crate::i18n::t(ui, "Name"));
++            ui.strong(crate::i18n::t(ui, "Value"));
++            ui.strong(crate::i18n::t(ui, "Refers To"));
++            ui.strong(crate::i18n::t(ui, "Scope"));
+             ui.end_row();
+             if names.is_empty() {
+-                ui.label(egui::RichText::new("No names defined").italics());
++                ui.label(egui::RichText::new(crate::i18n::t(ui, "No names defined")).italics());
+                 ui.end_row();
+             }
+             for (i, n) in names.iter().enumerate() {
+@@ -52,7 +52,7 @@ pub(super) fn name_manager(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
+     });
+     ui.add_space(8.0);
+     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-        if ui.button(" Close ").clicked() {
++        if ui.button(crate::i18n::t(ui, " Close ")).clicked() {
+             *open = false;
+         }
+     });
+diff --git a/crates/ui-egui/src/dialogs/show.rs b/crates/ui-egui/src/dialogs/show.rs
+index d66813c8e1b045ab77a4e16d701fe94f59ac2c06..b86cc3454d6911d5adf12ab83e4413f153f61adc 100644
+--- a/crates/ui-egui/src/dialogs/show.rs
++++ b/crates/ui-egui/src/dialogs/show.rs
+@@ -231,7 +231,7 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+                 "formatControl" => crate::control_ui::format_dialog(app, ui, &mut d, &mut open),
+                 "controlQuestion" => crate::control_ui::question_dialog(app, ui, &mut d, &mut open),
+                 "agents" => {
+-                    ui.label("Sheetvisor is fully drivable by agents. Every menu item, button and gesture is a command:");
++                    ui.label(crate::i18n::t(ui, "Sheetvisor is fully drivable by agents. Every menu item, button and gesture is a command:"));
+                     ui.add_space(4.0);
+                     ui.monospace("gridcraft --control 7979        # JSON-lines control channel\ngridcraft-cli mcp --connect 7979   # MCP bridged to this window\ngridcraft-cli mcp                   # headless MCP server");
+                     ui.add_space(4.0);
+@@ -275,16 +275,16 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+                     }
+                     if app.services.pick_picture_async.is_some() {
+                         let name = d.values.get("alt").and_then(Json::as_str).unwrap_or("No picture selected");
+-                        ui.label(name);
++                        ui.label(crate::i18n::t(ui, name));
+                     } else {
+-                        ui.label("Picture file path (PNG or JPEG):");
++                        ui.label(crate::i18n::t(ui, "Picture file path (PNG or JPEG):"));
+                         let mut path = d.values.get("path").and_then(Json::as_str).unwrap_or("").to_string();
+                         if ui.text_edit_singleline(&mut path).changed() {
+                             d.values.remove("base64");
+                             d.values.insert("path".into(), json!(path));
+                         }
+                     }
+-                    if (app.services.pick_picture.is_some() || app.services.pick_picture_async.is_some()) && ui.button("Browse…").clicked() {
++                    if (app.services.pick_picture.is_some() || app.services.pick_picture_async.is_some()) && ui.button(crate::i18n::t(ui, "Browse…")).clicked() {
+                         if let Some(start) = &app.services.pick_picture_async {
+                             let inbox = crate::Inbox::default();
+                             start(inbox.clone());
+@@ -298,13 +298,13 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+                             d.values.insert("path".into(), json!(path));
+                         }
+                     }
+-                    ui.label("Description (optional):");
++                    ui.label(crate::i18n::t(ui, "Description (optional):"));
+                     let mut alt = d.values.get("alt").and_then(Json::as_str).unwrap_or("").to_string();
+                     if ui.text_edit_singleline(&mut alt).changed() {
+                         d.values.insert("alt".into(), json!(alt));
+                     }
+                     if d.values.get("placement").and_then(Json::as_str) == Some("cell") {
+-                        ui.label(egui::RichText::new("Fits inside the selected cell and moves with its content.").small());
++                        ui.label(egui::RichText::new(crate::i18n::t(ui, "Fits inside the selected cell and moves with its content.")).small());
+                     }
+                     ok_cancel(ui, &mut confirm, &mut open);
+                 }
+@@ -361,41 +361,45 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
+                     }
+                 }
+                 "saveChanges" => {
+-                    ui.label(format!("Do you want to save the changes you made to {}?", d.values.get("title").and_then(Json::as_str).unwrap_or("this workbook")));
++                    let lang = app.ui.language;
++                    let title = d.values.get("title").and_then(Json::as_str).unwrap_or(lang.tr("this workbook"));
++                    ui.label(lang.tr_fill("Do you want to save the changes you made to {title}?", &[("title", title)]));
+                     let quitting = d.values.get("quit").and_then(Json::as_bool) == Some(true);
+                     ui.horizontal(|ui| {
+                         for (label, answer) in
+                             [("Don't Save", crate::SaveAnswer::DontSave), ("Cancel", crate::SaveAnswer::Cancel), ("Save", crate::SaveAnswer::Save)]
+                         {
+-                            if ui.button(label).clicked() && app.answer_save_changes(answer, quitting, ui.ctx()) {
++                            if ui.button(crate::i18n::t(ui, label)).clicked() && app.answer_save_changes(answer, quitting, ui.ctx()) {
+                                 open = false;
+                             }
+                         }
+                     });
+                 }
+                 "start" => {
+-                    ui.heading("Start a new workbook");
++                    ui.heading(crate::i18n::t(ui, "Start a new workbook"));
+                     ui.horizontal_wrapped(|ui| {
+-                        if ui.button("Blank workbook").clicked() {
++                        if ui.button(crate::i18n::t(ui, "Blank workbook")).clicked() {
+                             app.run_or_alert("file.new", json!({}));
+                             open = false;
+                         }
+                         for (n, t) in gridcraft_engine::sample::SAMPLES {
+-                            if ui.button(*t).clicked() {
++                            if ui.button(crate::i18n::t(ui, *t)).clicked() {
+                                 app.run_or_alert("file.new", json!({"sample": n}));
+                                 open = false;
+                             }
+                         }
+                     });
+                     ui.separator();
+-                    ui.label(egui::RichText::new("Recent").strong());
++                    if !app.hosted() {
++                        ui.label(egui::RichText::new(crate::i18n::t(ui, "Recent")).strong());
++                    }
+                     for path in app.ui.recent.clone() {
+                         if ui.link(&path).clicked() {
+                             app.open_path(&path);
+                             open = false;
+                         }
+                     }
+-                    if ui.button("Open…").clicked() {
++                    if ui.button(crate::i18n::t(ui, "Open…")).clicked() {
+                         app.open_dialog("open", json!({}));
+                         open = false;
+                     }
+@@ -678,7 +682,7 @@ pub(super) fn form_fields(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog) {
+                         if d.name == "dataValidation" {
+                             let selected = options.iter().find(|(val, _)| *val == cur).map(|(_, text)| lang.tr(text)).unwrap_or("");
+                             egui::ComboBox::from_id_salt(("dataValidation", key))
+-                                .selected_text(selected)
++                                .selected_text(crate::i18n::t(ui, selected))
+                                 .width(300.0)
+                                 .show_ui(ui, |ui| {
+                                     for (val, text) in options {
+diff --git a/crates/ui-egui/src/dialogs/spelling.rs b/crates/ui-egui/src/dialogs/spelling.rs
+index d9ca98c9ef7eb4911aadd58001f3c427becc3e4b..5abfadc9a32bd3bd3f8a6069e23b61bed0f2ae82 100644
+--- a/crates/ui-egui/src/dialogs/spelling.rs
++++ b/crates/ui-egui/src/dialogs/spelling.rs
+@@ -8,19 +8,19 @@ pub(super) fn spelling(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, op
+     }
+     let issues = r["issues"].as_array().cloned().unwrap_or_default();
+     let Some(it) = issues.get(d.list_index) else {
+-        ui.label("The spelling check is complete for the entire sheet.");
+-        if ui.button("OK").clicked() {
++        ui.label(crate::i18n::t(ui, "The spelling check is complete for the entire sheet."));
++        if ui.button(crate::i18n::t(ui, "OK")).clicked() {
+             *open = false;
+         }
+         return;
+     };
+     let word = it["word"].as_str().unwrap_or("").to_string();
+     let cell = it["cell"].as_str().unwrap_or("").to_string();
+-    ui.label(format!("Not in Dictionary ({cell}):"));
++    ui.label(crate::i18n::current(ui.ctx()).tr_fill("Not in Dictionary ({cell}):", &[("cell", &cell.to_string())]));
+     ui.label(egui::RichText::new(&word).strong().color(crate::theme::Tokens::get(ui.ctx()).danger));
+     let sugg: Vec<String> =
+         it["suggestions"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+-    ui.label("Suggestions:");
++    ui.label(crate::i18n::t(ui, "Suggestions:"));
+     let mut pick = d.values.get("pick").and_then(Json::as_str).unwrap_or("").to_string();
+     for s in &sugg {
+         if ui.selectable_label(pick == *s, s).clicked() {
+@@ -28,24 +28,24 @@ pub(super) fn spelling(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, op
+         }
+     }
+     if sugg.is_empty() {
+-        ui.label(egui::RichText::new("(No suggestions)").italics());
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "(No suggestions)")).italics());
+     }
+     d.values.insert("pick".into(), json!(pick.clone()));
+     let _ = app.session.run("selection.set", json!({"cell": cell}));
+     ui.horizontal(|ui| {
+-        if ui.button("Ignore Once").clicked() {
++        if ui.button(crate::i18n::t(ui, "Ignore Once")).clicked() {
+             d.list_index += 1;
+         }
+-        if ui.button("Add to Dictionary").clicked() {
++        if ui.button(crate::i18n::t(ui, "Add to Dictionary")).clicked() {
+             let _ = app.session.run("review.addToDictionary", json!({"word": word}));
+             d.list_index += 1;
+         }
+         if !pick.is_empty() {
+-            if ui.button("Change").clicked() {
++            if ui.button(crate::i18n::t(ui, "Change")).clicked() {
+                 app.run_or_alert("review.changeSpelling", json!({"cell": cell, "word": word, "to": pick}));
+                 d.list_index += 1;
+             }
+-            if ui.button("Change All").clicked() {
++            if ui.button(crate::i18n::t(ui, "Change All")).clicked() {
+                 app.run_or_alert("review.changeSpelling", json!({"word": word, "to": pick, "all": true}));
+                 d.list_index += 1;
+             }
+diff --git a/crates/ui-egui/src/dialogs/zoom.rs b/crates/ui-egui/src/dialogs/zoom.rs
+index 6ba57738e345d6ed7dda98b4462f8cc00e13820a..cbe842c2caa6a898fcca9ead3402dc875aef53d3 100644
+--- a/crates/ui-egui/src/dialogs/zoom.rs
++++ b/crates/ui-egui/src/dialogs/zoom.rs
+@@ -17,7 +17,7 @@ pub(super) fn zoom(ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open:
+     let cur = d.values.get("preset").and_then(Json::as_str).unwrap_or("custom").to_string();
+     ui.label(egui::RichText::new(lang.tr("Magnification")).strong());
+     for (val, text) in ZOOM_PRESETS {
+-        if ui.radio(cur == val, text).clicked() {
++        if ui.radio(cur == val, crate::i18n::t(ui, text)).clicked() {
+             d.set_value("preset", json!(val));
+         }
+     }
+diff --git a/crates/ui-egui/src/equation.rs b/crates/ui-egui/src/equation.rs
+index b7b8625cc18d6d54a75b1b98d65dfbf08566d849..9b5afaa61062b3bbb4ec12867f2c57c0ad10b7ac 100644
+--- a/crates/ui-egui/src/equation.rs
++++ b/crates/ui-egui/src/equation.rs
+@@ -210,7 +210,7 @@ pub fn editor(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &m
+         }
+     });
+     ui.add_space(6.0);
+-    ui.label("LaTeX:");
++    ui.label(crate::i18n::t(ui, "LaTeX:"));
+     let pv = preview(ui.ctx(), ui.scope_id().with("equation-preview"), &text);
+     let mark = pv.result.as_ref().err().and_then(|e| e.span.clone()).or_else(|| pv.result.as_ref().err().map(|_| text.len()..text.len()));
+     let mark = mark.filter(|_| !text.trim().is_empty());
+@@ -232,7 +232,7 @@ pub fn editor(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &m
+             ui.colored_label(t.danger, msg);
+         }
+         _ => {
+-            ui.label(egui::RichText::new("Preview").color(t.text_dim));
++            ui.label(egui::RichText::new(crate::i18n::t(ui, "Preview")).color(t.text_dim));
+         }
+     }
+     // The preview card is the sheet's colour, with the sheet's ink, in both themes.
+@@ -255,11 +255,11 @@ pub fn editor(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &m
+     let valid = pv.result.as_ref().is_ok_and(|l| !l.items.is_empty());
+     let cmd_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+     ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-        let ok = ui.add_enabled(valid, egui::Button::new(egui::RichText::new("OK").color(t.on_accent)).fill(t.accent).min_size(vec2(64.0, 0.0)));
++        let ok = ui.add_enabled(valid, egui::Button::new(egui::RichText::new(crate::i18n::t(ui, "OK")).color(t.on_accent)).fill(t.accent).min_size(vec2(64.0, 0.0)));
+         if ok.clicked() || (valid && cmd_enter) {
+             *confirm = true;
+         }
+-        if ui.add(egui::Button::new("Cancel").min_size(vec2(64.0, 0.0))).clicked() {
++        if ui.add(egui::Button::new(crate::i18n::t(ui, "Cancel")).min_size(vec2(64.0, 0.0))).clicked() {
+             *open = false;
+         }
+         let verb = if d.command == Some("equation.edit") { "apply" } else { "insert" };
+diff --git a/crates/ui-egui/src/formula_bar.rs b/crates/ui-egui/src/formula_bar.rs
+index 64f78908a07f4224f11dbd0dd16549ac750c9ec5..760dc412b04976bf45b6caf81d2b1995c8bc822b 100644
+--- a/crates/ui-egui/src/formula_bar.rs
++++ b/crates/ui-egui/src/formula_bar.rs
+@@ -434,7 +434,7 @@ fn name_box(app: &mut SheetApp, ui: &mut egui::Ui, t: &Tokens) -> Rect {
+     let r = ui.interact(mb, id.with("drop"), Sense::click());
+     egui::Popup::menu(&r).show(|ui| {
+         if names.is_empty() {
+-            ui.label(egui::RichText::new("No names defined").italics());
++            ui.label(egui::RichText::new(crate::i18n::t(ui, "No names defined")).italics());
+         }
+         for n in names {
+             if ui.button(&n).clicked() {
+diff --git a/crates/ui-egui/src/grid/menus.rs b/crates/ui-egui/src/grid/menus.rs
+index f1fa89a8c1d65a5e00ab2173a0984a6b50acfc67..7d12e6296d9071403852e65e1af22b7d7b9711b8 100644
+--- a/crates/ui-egui/src/grid/menus.rs
++++ b/crates/ui-egui/src/grid/menus.rs
+@@ -40,22 +40,22 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
+     let response = area.show(ui.ctx(), |ui| {
+         egui::Frame::popup(ui.style()).show(ui, |ui| {
+             ui.set_width(230.0);
+-            let ascending = ui.button("↑  Sort Ascending");
++            let ascending = ui.button(crate::i18n::t(ui, "↑  Sort Ascending"));
+             if ascending.clicked() {
+                 let _ = app.run("data.sortAscending", json!({"column": col_to_letters(col)}));
+                 close = true;
+             }
+-            let descending = ui.button("↓  Sort Descending");
++            let descending = ui.button(crate::i18n::t(ui, "↓  Sort Descending"));
+             if descending.clicked() {
+                 let _ = app.run("data.sortDescending", json!({"column": col_to_letters(col)}));
+                 close = true;
+             }
+             ui.separator();
+-            ui.label(egui::RichText::new("Filter").strong());
++            ui.label(egui::RichText::new(crate::i18n::t(ui, "Filter")).strong());
+             let mut checks = app.grid.filter_checks.clone().unwrap_or_else(|| gridcraft_engine::cmd::data::filter_choices(&wb, si, col));
+             // A search narrows the list; Select All and Apply then only cover the matches.
+             let mut search = app.grid.filter_search.clone();
+-            let field = ui.add(egui::TextEdit::singleline(&mut search).hint_text("Search").desired_width(f32::INFINITY));
++            let field = ui.add(egui::TextEdit::singleline(&mut search).hint_text(crate::i18n::t(ui, "Search")).desired_width(f32::INFINITY));
+             if !was_open {
+                 field.request_focus();
+             }
+@@ -64,7 +64,7 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
+             let all = checks.iter().filter(|c| matches(&c.label)).all(|c| c.checked);
+             let mut all_new = all;
+             let label = if needle.is_empty() { "(Select All)" } else { "(Select All Search Results)" };
+-            if ui.checkbox(&mut all_new, label).changed() {
++            if ui.checkbox(&mut all_new, crate::i18n::t(ui, label)).changed() {
+                 for c in checks.iter_mut().filter(|c| matches(&c.label)) {
+                     c.checked = all_new;
+                 }
+@@ -88,14 +88,14 @@ pub(super) fn filter_menu(app: &mut SheetApp, ui: &mut egui::Ui, geo: &Geo, was_
+                 .collect();
+             ui.separator();
+             ui.horizontal(|ui| {
+-                let clear = ui.button("Clear Filter");
++                let clear = ui.button(crate::i18n::t(ui, "Clear Filter"));
+                 if clear.clicked() {
+                     let _ = app.run("data.filterBy", json!({"column": col_to_letters(col), "clear": true}));
+                     close = true;
+                 }
+                 // Nothing checked would hide every row, so Enter (unlike a click on Apply) does nothing then.
+                 let any = visible_checks.iter().any(|c| c.checked);
+-                let apply = ui.button("Apply");
++                let apply = ui.button(crate::i18n::t(ui, "Apply"));
+                 app.grid.filter_buttons = vec![ascending.id, descending.id, clear.id, apply.id];
+                 if apply.clicked() || (enter && any) {
+                     let mut merged = gridcraft_engine::cmd::data::filter_choices_selection(&wb, si, col, &visible_checks);
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index 3b3c77e84b606e2b4f7aac929fb9edc077166025..3f4866c91a9fc3f4ca92300d23e80502c496da85 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -28,6 +28,7 @@ mod it;
+ #[cfg(not(target_arch = "wasm32"))]
+ mod ja;
+ mod ko;
++mod ko_more;
+ #[cfg(not(target_arch = "wasm32"))]
+ mod nl;
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -244,7 +245,7 @@ impl Language {
+             Self::Ja => ja::translate(text),
+             #[cfg(not(target_arch = "wasm32"))]
+             Self::Zh => zh::translate(text),
+-            Self::Ko => ko::translate(text),
++            Self::Ko => ko::translate(text).or_else(|| lookup(ko_more::MORE, text)),
+             #[cfg(not(target_arch = "wasm32"))]
+             Self::Ru => ru::translate(text),
+             #[cfg(not(target_arch = "wasm32"))]
+@@ -426,6 +427,15 @@ pub fn current(ctx: &egui::Context) -> Language {
+     ctx.data(|d| d.get_temp(lang_key())).unwrap_or_default()
+ }
+ 
++/// `text` in the language of the frame `ui` belongs to. A label padded with spaces for its button's width is looked up
++/// without them, and an untranslated one stays as it is.
++pub(crate) fn t<'a>(ui: &egui::Ui, text: &'a str) -> &'a str {
++    let language = current(ui.ctx());
++    let translated = language.tr(text);
++    let bare = text.trim();
++    if translated == text && bare != text && language.tr(bare) != bare { language.tr(bare) } else { translated }
++}
++
+ /// Sets the language for the current frame; call once per frame before anything is drawn.
+ pub fn set_current(ctx: &egui::Context, language: Language) {
+     ctx.data_mut(|d| d.insert_temp(lang_key(), language));
+diff --git a/crates/ui-egui/src/i18n/ko_more.rs b/crates/ui-egui/src/i18n/ko_more.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9328fffc25ff2937a88b93a61a534b8c4e7ea26f
+--- /dev/null
++++ b/crates/ui-egui/src/i18n/ko_more.rs
+@@ -0,0 +1,1273 @@
++//! More Korean interface strings: the dialogs, menus and panes the match in `ko.rs` leaves in English. Terms follow Korean
++//! Excel. Sorted by the English, which `super::lookup` searches.
++
++pub(super) const MORE: super::HelpTable = &[
++    (" (password)", " (암호 있음)"),
++    (" (password, unlocked)", " (암호 있음, 잠금 해제됨)"),
++    ("$ English (United States)", "$ 영어(미국)"),
++    ("% Total", "총 비율"),
++    ("(No suggestions)", "(추천 단어 없음)"),
++    ("(Select All Search Results)", "(검색 결과 모두 선택)"),
++    ("(Select All)", "(모두 선택)"),
++    ("(copy)", "(사본)"),
++    ("100% Stacked Area", "100% 기준 누적 영역형"),
++    ("100% Stacked Bar", "100% 기준 누적 가로 막대형"),
++    ("100% Stacked Column", "100% 기준 누적 세로 막대형"),
++    ("100% Stacked Line", "100% 기준 누적 꺾은선형"),
++    ("100% Stacked Line with Markers", "표식이 있는 100% 기준 누적 꺾은선형"),
++    ("20% - Accent1", "20% - 강조색1"),
++    ("20% - Accent2", "20% - 강조색2"),
++    ("20% - Accent3", "20% - 강조색3"),
++    ("20% - Accent4", "20% - 강조색4"),
++    ("20% - Accent5", "20% - 강조색5"),
++    ("20% - Accent6", "20% - 강조색6"),
++    ("3 Arrows", "화살표 3개"),
++    ("3 Symbols", "기호 3개"),
++    ("3 Traffic Lights", "신호등 3개"),
++    ("4 Ratings", "평점 4단계"),
++    ("40% - Accent1", "40% - 강조색1"),
++    ("40% - Accent2", "40% - 강조색2"),
++    ("40% - Accent3", "40% - 강조색3"),
++    ("40% - Accent4", "40% - 강조색4"),
++    ("40% - Accent5", "40% - 강조색5"),
++    ("40% - Accent6", "40% - 강조색6"),
++    ("5 Arrows", "화살표 5개"),
++    ("5 Quarters", "원 5단계"),
++    ("60% - Accent1", "60% - 강조색1"),
++    ("60% - Accent2", "60% - 강조색2"),
++    ("60% - Accent3", "60% - 강조색3"),
++    ("60% - Accent4", "60% - 강조색4"),
++    ("60% - Accent5", "60% - 강조색5"),
++    ("60% - Accent6", "60% - 강조색6"),
++    ("A Date Occurring", "발생 날짜"),
++    ("A Date Occurring…", "발생 날짜…"),
++    ("Abs", "절대"),
++    ("Absolute: always these cells", "절대: 항상 이 셀"),
++    ("Accent1", "강조색1"),
++    ("Accent2", "강조색2"),
++    ("Accent3", "강조색3"),
++    ("Accent4", "강조색4"),
++    ("Accent5", "강조색5"),
++    ("Accent6", "강조색6"),
++    ("Accessibility", "접근성"),
++    ("Action", "작업"),
++    ("Action Journal", "작업 기록"),
++    ("Actions", "동작"),
++    ("Activate Sheet", "시트 활성화"),
++    ("Active Field", "활성 필드"),
++    ("Add", "추가"),
++    ("Add Chart Element", "차트 요소 추가"),
++    ("Add Field", "필드 추가"),
++    ("Add Scenario", "시나리오 추가"),
++    ("Add Sparklines", "스파크라인 추가"),
++    ("Add Step", "단계 추가"),
++    ("Add Totals", "요약 추가"),
++    ("Add Watch (active cell)", "조사식 추가(현재 셀)"),
++    ("Add a step", "단계 추가"),
++    ("Add a step after the selected one", "선택한 단계 뒤에 단계를 추가합니다"),
++    ("Add subtotal to (columns, e.g. C,D):", "부분합 계산 항목(열, 예: C,D):"),
++    ("Add to Dictionary", "사전에 추가"),
++    ("Add-in and Automation", "추가 기능 및 자동화"),
++    ("Add-ins", "추가 기능"),
++    ("Advanced", "고급"),
++    ("Advanced Filter", "고급 필터"),
++    ("Advanced…", "고급…"),
++    ("Agents and other programs that run the macro get an error instead of the question.", "매크로를 실행하는 다른 프로그램에는 질문 대신 오류를 돌려줍니다."),
++    ("Aggregate duplicates using", "중복 집계 방법"),
++    ("Align", "맞춤"),
++    ("Align Left", "왼쪽 맞춤"),
++    ("Align Right", "오른쪽 맞춤"),
++    ("Alignment", "맞춤"),
++    ("All", "모두"),
++    ("All Borders", "모든 테두리"),
++    ("All Charts", "모든 차트"),
++    ("All Methods", "모든 방법"),
++    ("All Scripts", "모든 스크립트"),
++    ("All except borders", "테두리만 제외"),
++    ("Allow", "제한 대상"),
++    ("Allow all users of this sheet to:", "워크시트에서 허용할 내용:"),
++    ("Alpha:", "유의 수준:"),
++    ("Always run on this range", "항상 이 범위에서 실행"),
++    ("Always this range:", "항상 이 범위:"),
++    ("Analysis", "분석"),
++    ("Analysis Tools", "분석 도구"),
++    ("And:", "끝 값:"),
++    ("Anova: Single Factor", "분산 분석: 일원 배치법"),
++    ("Anova: Two-Factor With Replication", "분산 분석: 반복 있는 이원 배치법"),
++    ("Anova: Two-Factor Without Replication", "분산 분석: 반복 없는 이원 배치법"),
++    ("Answer", "해답"),
++    ("Any value", "모든 값"),
++    ("Apply", "적용"),
++    ("Area", "영역형"),
++    ("Arrange", "정렬"),
++    ("Arrange\nAll", "모두\n정렬"),
++    ("Arrange All", "모두 정렬"),
++    ("Arrange Windows", "창 정렬"),
++    ("Arrow", "화살표"),
++    ("Ask (overwrite, shift down or shift right)", "묻기(덮어쓰기, 아래로 밀기, 오른쪽으로 밀기)"),
++    ("Assign Action", "동작 지정"),
++    ("At each change in (column letter):", "그룹화할 항목(열 문자):"),
++    ("At most", "최대"),
++    ("AutoFill", "자동 채우기"),
++    ("Available for column, bar, line, area and compatible combo charts.", "세로 막대형, 가로 막대형, 꺾은선형, 영역형과 호환되는 혼합 차트에서 쓸 수 있습니다."),
++    ("Background", "배경"),
++    ("Background Color:", "배경색:"),
++    ("Bad", "나쁨"),
++    ("Banded Columns", "줄무늬 열"),
++    ("Banded Rows", "줄무늬 행"),
++    ("Bar", "가로 막대형"),
++    ("Based on GridCraft, MIT OR Apache-2.0", "GridCraft를 바탕으로 만들었습니다(MIT OR Apache-2.0)"),
++    ("Before sheet (position, 0 = first):", "다음 시트의 앞에(위치, 0 = 맨 앞):"),
++    ("Bernoulli", "베르누이 분포"),
++    ("Between:", "시작 값:"),
++    ("Between…", "다음 값의 사이에 있음…"),
++    ("Bin Range (blank for automatic bins):", "계급 구간(자동이면 비움):"),
++    ("Binomial", "이항 분포"),
++    ("Blanks", "빈 셀"),
++    ("Blue", "파랑"),
++    ("Blue - White - Red", "파랑 - 흰색 - 빨강"),
++    ("Blue-White-Red Scale", "파랑-흰색-빨강 색조"),
++    ("Border", "테두리"),
++    ("Border presets", "테두리 미리 설정"),
++    ("Border preview", "테두리 미리 보기"),
++    ("Bottom", "아래쪽"),
++    ("Bottom Align", "아래쪽 맞춤"),
++    ("Bottom Border", "아래쪽 테두리"),
++    ("Bottom Double Border", "아래쪽 이중 테두리"),
++    ("Bottom margin (in):", "아래쪽 여백(인치):"),
++    ("Box & Whisker", "상자 수염"),
++    ("Brackets that grow", "크기가 맞춰지는 괄호"),
++    ("Breakpoint", "중단점"),
++    ("Breakpoint: the debugger stops before this step", "중단점: 디버거가 이 단계 앞에서 멈춥니다"),
++    ("Bring Forward", "앞으로 가져오기"),
++    ("Bubble", "거품형"),
++    ("By Changing Variable Cells:", "변수 셀 변경:"),
++    ("By Column", "열 기준"),
++    ("By Row", "행 기준"),
++    ("By changing cell:", "값을 바꿀 셀:"),
++    ("CHF German (Switzerland)", "CHF 독일어(스위스)"),
++    ("Calculate Now (F9)", "지금 계산 (F9)"),
++    ("Calculate Sheet (⇧F9)", "시트 계산 (⇧F9)"),
++    ("Calculated Field", "계산 필드"),
++    ("Calculated Field…", "계산 필드…"),
++    ("Calculation", "계산"),
++    ("Calculation Options", "계산 옵션"),
++    ("Calculations", "계산"),
++    ("Can't Undo", "취소할 작업이 없음"),
++    ("Cancel", "취소"),
++    ("Cancel Copy", "복사 취소"),
++    ("Cascade", "계단식"),
++    ("Category:", "범주:"),
++    ("Cell", "셀"),
++    ("Cell Controls", "셀 컨트롤"),
++    ("Cell Styles", "셀 스타일"),
++    ("Cell link:", "셀 연결:"),
++    ("Cells", "셀"),
++    ("Center Across Selection", "선택 영역의 가운데로"),
++    ("Change", "변경"),
++    ("Change All", "모두 변경"),
++    ("Change Chart Type", "차트 종류 변경"),
++    ("Change Chart Type…", "차트 종류 변경…"),
++    ("Change Colors", "색 변경"),
++    ("Change Control Value", "컨트롤 값 변경"),
++    ("Change Data Source", "데이터 원본 변경"),
++    ("Change the command", "명령 바꾸기"),
++    ("Change…", "변경…"),
++    ("Chart", "차트"),
++    ("Chart Layouts", "차트 레이아웃"),
++    ("Chart Properties", "차트 속성"),
++    ("Chart Recommendations", "차트 추천"),
++    ("Chart Styles", "차트 스타일"),
++    ("Chart Title", "차트 제목"),
++    ("Chart Type", "차트 종류"),
++    ("Chart data range:", "차트 데이터 범위:"),
++    ("Charts", "차트"),
++    ("Check", "확인"),
++    ("Check Accessibility", "접근성 검사"),
++    ("Check Cell", "셀 확인"),
++    ("Check Macro", "매크로 확인"),
++    ("Check Value Against Validation", "유효성 검사로 값 확인"),
++    ("Check shows on the grid what the macro reads and writes. Click a step's gutter to set a breakpoint.", "확인을 누르면 매크로가 읽고 쓰는 곳을 시트에 표시합니다. 단계 왼쪽 여백을 누르면 중단점을 설정합니다."),
++    ("Check the inputs and show on the grid what the macro would change", "입력을 확인하고 매크로가 바꿀 내용을 시트에 표시합니다"),
++    ("Choose a PNG or JPEG no larger than 16 MB.", "16MB 이하의 PNG 또는 JPEG를 선택하세요."),
++    ("Choose a command.", "명령을 선택하세요."),
++    ("Choose fields to add to report:", "보고서에 추가할 필드 선택:"),
++    ("Choose the cell to test.", "검사할 셀을 선택하세요."),
++    ("Choose the range to repeat over.", "반복할 범위를 선택하세요."),
++    ("Clear Filter", "필터 해제"),
++    ("Clear Format", "서식 지우기"),
++    ("Clear Rules", "규칙 지우기"),
++    ("Clear Slicer Filter", "슬라이서 필터 지우기"),
++    ("Click to copy", "눌러서 복사"),
++    ("Clipboard", "클립보드"),
++    ("Close Window", "창 닫기"),
++    ("Close the macro step editor first: it keeps its window until it closes itself, so its steps and debug run are not lost.", "매크로 단계 편집기를 먼저 닫으세요. 단계와 디버그 실행을 잃지 않도록 스스로 닫힐 때까지 창을 유지합니다."),
++    ("Clustered Bar", "묶은 가로 막대형"),
++    ("Clustered Column", "묶은 세로 막대형"),
++    ("Collapse formula bar", "수식 입력줄 축소"),
++    ("Collapse the editor to this box", "편집기를 이 상자로 접기"),
++    ("Color Scale", "색조"),
++    ("Color:", "색:"),
++    ("Colors", "색"),
++    ("Colors & Layout", "색 및 레이아웃"),
++    ("Column", "세로 막대형"),
++    ("Column Width", "열 너비"),
++    ("Column chart", "세로 막대형 차트"),
++    ("Column or Bar", "세로/가로 막대형"),
++    ("Column width (characters):", "열 너비(문자 수):"),
++    ("Column widths", "열 너비"),
++    ("Columns", "열"),
++    ("Columns (blank = all, e.g. A,C):", "열(비우면 모두, 예: A,C):"),
++    ("Columns:", "열:"),
++    ("Combo", "혼합"),
++    ("Comma", "쉼표"),
++    ("Comma [0]", "쉼표 [0]"),
++    ("Command:", "명령:"),
++    ("Comment:", "설명:"),
++    ("Comments and notes (C)", "댓글 및 메모(C)"),
++    ("Comments pane", "댓글 창"),
++    ("Compact", "압축 형식"),
++    ("Compatibility", "호환성"),
++    ("Conditional Formatting Rules Manager", "조건부 서식 규칙 관리자"),
++    ("Conditional formats", "조건부 서식"),
++    ("Confidence Level (%):", "신뢰 수준(%):"),
++    ("Confidence Level for Mean (%), blank for none:", "평균에 대한 신뢰 수준(%), 없으면 비움:"),
++    ("Confidence interval", "신뢰 구간"),
++    ("Confidence level (%):", "신뢰 수준(%):"),
++    ("Consolidate…", "통합…"),
++    ("Constant is Zero", "상수에 0을 사용"),
++    ("Constraint Cell Reference", "제한 조건 셀 참조"),
++    ("Constraint Operator", "제한 조건 연산자"),
++    ("Constraint Value", "제한 조건 값"),
++    ("Context", "텍스트 내용대로"),
++    ("Continue", "계속"),
++    ("Control: end the run with a message", "제어: 메시지를 표시하고 실행을 끝냅니다"),
++    ("Control: run steps once per row of a range", "제어: 범위의 행마다 단계를 한 번씩 실행합니다"),
++    ("Control: run steps when a cell meets a condition", "제어: 셀이 조건을 만족하면 단계를 실행합니다"),
++    ("Controls", "컨트롤"),
++    ("Convergence:", "수렴:"),
++    ("Convert", "변환"),
++    ("Convert Text to Columns", "텍스트 나누기"),
++    ("Convert the last ink stroke to a shape", "마지막 잉크 스트로크를 도형으로 변환"),
++    ("Convert to Number", "숫자로 변환"),
++    ("Convert to Range", "범위로 변환"),
++    ("Copy matching rows elsewhere", "다른 장소에 복사"),
++    ("Copy to:", "복사 위치:"),
++    ("Correlation", "상관 분석"),
++    ("Count Numbers", "숫자 개수"),
++    ("CountA", "개수"),
++    ("Covariance", "공분산 분석"),
++    ("Create", "만들기"),
++    ("Create Forecast Worksheet", "예측 워크시트 만들기"),
++    ("Create Sparklines", "스파크라인 만들기"),
++    ("Create a copy", "복사본 만들기"),
++    ("Criteria range (optional):", "조건 범위(선택 사항):"),
++    ("Cube", "큐브"),
++    ("Cumulative Percentage", "누적 백분율"),
++    ("Currency [0]", "통화 [0]"),
++    ("Current Selection", "현재 선택 영역"),
++    ("Current region", "현재 셀이 있는 영역"),
++    ("Current step", "현재 단계"),
++    ("Current value:", "현재값:"),
++    ("Custom Sort", "사용자 지정 정렬"),
++    ("Custom Views…", "사용자 지정 보기…"),
++    ("Customize Status Bar", "상태 표시줄 사용자 지정"),
++    ("Damping factor:", "감쇠 인수:"),
++    ("Data Analysis…", "데이터 분석…"),
++    ("Data Labels", "데이터 레이블"),
++    ("Data Range:", "데이터 범위:"),
++    ("Data Table", "데이터 표"),
++    ("Data Table: No Legend Keys", "데이터 표: 범례 표지 없음"),
++    ("Data Table: None", "데이터 표: 없음"),
++    ("Data Table: With Legend Keys", "데이터 표: 범례 표지 포함"),
++    ("Data Tools", "데이터 도구"),
++    ("Data and Model", "데이터 및 모델"),
++    ("Data rows:", "데이터 행:"),
++    ("Data validation", "데이터 유효성"),
++    ("Database", "데이터베이스"),
++    ("Date unit", "날짜 단위"),
++    ("Date:", "날짜:"),
++    ("Day", "일"),
++    ("Decimal", "소수점"),
++    ("Define Name…", "이름 정의…"),
++    ("Defined Names", "정의된 이름"),
++    ("Delete Chart", "차트 삭제"),
++    ("Delete Comment", "댓글 삭제"),
++    ("Delete Macro", "매크로 삭제"),
++    ("Delete Name", "이름 삭제"),
++    ("Delete Object", "개체 삭제"),
++    ("Delete PivotTable", "피벗 테이블 삭제"),
++    ("Delete Scenario", "시나리오 삭제"),
++    ("Delete Script", "스크립트 삭제"),
++    ("Delete Sheet", "시트 삭제"),
++    ("Delete Slicer", "슬라이서 삭제"),
++    ("Delete chart", "차트 삭제"),
++    ("Delete columns", "열 삭제"),
++    ("Delete rows", "행 삭제"),
++    ("Delete the selected step", "선택한 단계를 삭제합니다"),
++    ("Delete…", "삭제…"),
++    ("Description (optional):", "설명(선택 사항):"),
++    ("Description:", "설명:"),
++    ("Descriptive Statistics", "기술 통계법"),
++    ("Destination:", "대상:"),
++    ("Details", "자세히"),
++    ("Diagonal ↗", "대각선 ↗"),
++    ("Diagonal ↘", "대각선 ↘"),
++    ("Discrete", "이산 분포"),
++    ("Dismiss", "닫기"),
++    ("Display:", "표시할 텍스트:"),
++    ("Distributed", "균등 분할"),
++    ("Distribution:", "분포:"),
++    ("Divide", "나누기"),
++    ("Divided by", "나누기"),
++    ("Do you want to save the changes you made to {title}?", "{title}의 변경 내용을 저장할까요?"),
++    ("Don't Replace", "바꾸지 않음"),
++    ("Don't Save", "저장 안 함"),
++    ("Don't run", "실행 안 함"),
++    ("Double", "이중 실선"),
++    ("Double Accounting", "이중 실선(회계용)"),
++    ("Doughnut", "도넛형"),
++    ("Down, then over", "행 우선"),
++    ("Drag and Drop", "끌어서 놓기"),
++    ("Drag to fill cells. Drag from inside a cell to select a range.", "끌어서 셀을 채웁니다. 셀 안쪽에서 끌면 범위를 선택합니다."),
++    ("Draw Border", "테두리 그리기"),
++    ("Duplicate Values", "중복 값"),
++    ("Duplicate Values…", "중복 값…"),
++    ("Duplicate the selected step", "선택한 단계를 복제합니다"),
++    ("Each column must hold:", "각 열에 있어야 할 값:"),
++    ("Each number is repeated, then the whole sequence; together they set how many values are written.", "각 숫자를 반복한 다음 전체 수열을 반복합니다. 두 값으로 기록할 값의 개수가 정해집니다."),
++    ("Edit Cell", "셀 편집"),
++    ("Edit Equation", "수식 편집"),
++    ("Edit Name", "이름 편집"),
++    ("Edit Text Box", "텍스트 상자 편집"),
++    ("Edit chart title", "차트 제목 편집"),
++    ("Editing", "편집"),
++    ("Edit…", "편집…"),
++    ("Effects", "효과"),
++    ("Elements", "요소"),
++    ("Else", "아니면"),
++    ("Enabled", "사용"),
++    ("Encode Workbook", "통합 문서 변환"),
++    ("End date:", "끝 날짜:"),
++    ("End time:", "종료 시간:"),
++    ("Engineering", "공학"),
++    ("Enter Cell", "셀 입력"),
++    ("Entire column", "열 전체"),
++    ("Entire row", "행 전체"),
++    ("Equal To…", "같음…"),
++    ("Erase ink strokes", "잉크 스트로크 지우기"),
++    ("Error checking options", "오류 검사 옵션"),
++    ("Error message:", "오류 메시지:"),
++    ("Error style", "오류 스타일"),
++    ("Errors", "오류"),
++    ("Evaluate", "계산"),
++    ("Every cell must hold something", "모든 셀에 값이 있어야 함"),
++    ("Every command run in this session (replayable)", "이번 실행에서 실행한 모든 명령(다시 실행 가능)"),
++    ("Evolutionary", "진화"),
++    ("Evolutionary: a genetic search for models that aren't smooth; every variable cell needs bounds.", "진화: 매끄럽지 않은 모델을 유전 탐색으로 풉니다. 모든 변수 셀에 한계값이 필요합니다."),
++    ("Example (what Check, Run and Debug use here):", "예시(확인 · 실행 · 디버그에 사용):"),
++    ("Expand formula bar", "수식 입력줄 확장"),
++    ("Expand the editor", "편집기 펼치기"),
++    ("Expand/Collapse Field", "필드 확장/축소"),
++    ("Explanatory Text", "설명 텍스트"),
++    ("Exponential Smoothing", "지수 평활법"),
++    ("Export as CSV", "CSV로 내보내기"),
++    ("Export as CSV…", "CSV로 내보내기…"),
++    ("Export as PDF", "PDF로 내보내기"),
++    ("Export as PDF…", "PDF로 내보내기…"),
++    ("Export as Web Page (.html)…", "웹 페이지(.html)로 내보내기…"),
++    ("F-Test Two-Sample for Variances", "F-검정: 분산에 대한 두 집단"),
++    ("Field List", "필드 목록"),
++    ("Fill Down", "아래쪽으로 채우기"),
++    ("Fill Left", "왼쪽으로 채우기"),
++    ("Fill Range With Input", "범위를 입력값으로 채우기"),
++    ("Fill Right", "오른쪽으로 채우기"),
++    ("Fill Up", "위쪽으로 채우기"),
++    ("Fill missing points using", "누락된 요소를 채우는 방법"),
++    ("Fill…", "채우기…"),
++    ("Filter Column", "열 필터"),
++    ("Filter Items", "항목 필터"),
++    ("Filter by Selected Cell's Value", "선택한 셀의 값으로 필터"),
++    ("Filters", "필터"),
++    ("Find", "찾기"),
++    ("Find & Select", "찾기 및 선택"),
++    ("Find All", "모두 찾기"),
++    ("Find Next", "다음 찾기"),
++    ("Find and Replace", "찾기 및 바꾸기"),
++    ("Find what:", "찾을 내용:"),
++    ("First Column", "첫째 열"),
++    ("First row holds column names", "첫 행에 열 이름이 있음"),
++    ("Fits inside the selected cell and moves with its content.", "선택한 셀 안에 맞추고 셀 내용과 함께 이동합니다."),
++    ("Font", "글꼴"),
++    ("Fonts", "글꼴"),
++    ("Footer (in):", "바닥글(인치):"),
++    ("Footer:", "바닥글:"),
++    ("For each", "각각에 대해"),
++    ("Forecast", "예측"),
++    ("Forecast Sheet", "예측 시트"),
++    ("Forecast end (date or number; blank: a third of the history):", "예측 종료(날짜나 숫자, 비우면 기록의 1/3):"),
++    ("Forecast start (a date or number in the history; blank: after the last point):", "예측 시작(기록 안의 날짜나 숫자, 비우면 마지막 지점 다음):"),
++    ("Form Control", "양식 컨트롤"),
++    ("Form Controls", "양식 컨트롤"),
++    ("Format Cells", "셀 서식"),
++    ("Format Cells|Fill", "채우기"),
++    ("Format Chart Area", "차트 영역 서식"),
++    ("Format Chart Area…", "차트 영역 서식…"),
++    ("Format Chart pane", "차트 서식 창"),
++    ("Format Control", "컨트롤 서식"),
++    ("Format Painter", "서식 복사"),
++    ("Format Selection", "선택 영역 서식"),
++    ("Format WordArt", "워드아트 서식"),
++    ("Format as Table", "표 서식"),
++    ("Format cells", "셀 서식"),
++    ("Format cells that are (value):", "다음 값인 셀의 서식 지정:"),
++    ("Format cells that contain a date occurring:", "다음 날짜에 해당하는 셀의 서식 지정:"),
++    ("Format cells that contain the text:", "다음 텍스트를 포함하는 셀의 서식 지정:"),
++    ("Format columns", "열 서식"),
++    ("Format rows", "행 서식"),
++    ("Formats (T)", "서식(T)"),
++    ("Formatting", "서식"),
++    ("Formula Auditing", "수식 분석"),
++    ("Formula:", "수식:"),
++    ("Formulas (F)", "수식(F)"),
++    ("Formulas and number formats", "수식 및 숫자 서식"),
++    ("Fourier Analysis", "푸리에 분석"),
++    ("From Table/Range", "테이블/범위에서"),
++    ("From Text/CSV", "텍스트/CSV에서"),
++    ("From:", "시작:"),
++    ("Function Library", "함수 라이브러리"),
++    ("Funnel", "깔때기형"),
++    ("GRG Nonlinear", "GRG 비선형"),
++    ("GRG Nonlinear: a local optimum of a smooth model, from the current values.", "GRG 비선형: 현재 값에서 시작해 매끄러운 모델의 지역 최적해를 찾습니다."),
++    ("Get & Transform Data", "데이터 가져오기 및 변환"),
++    ("Get Cell", "셀 읽기"),
++    ("Get Data", "데이터 가져오기"),
++    ("Get Macro", "매크로 읽기"),
++    ("Gitpervisor keeps this tool up to date.", "이 도구는 Gitpervisor와 함께 업데이트됩니다."),
++    ("Go To", "이동"),
++    ("Go To Special", "이동 옵션"),
++    ("Goal Seek", "목표값 찾기"),
++    ("Good", "좋음"),
++    ("Good, Bad and Neutral", "좋음, 나쁨 및 보통"),
++    ("Gradebook", "성적표"),
++    ("Grand Totals", "총합계"),
++    ("Greater Than", "보다 큼"),
++    ("Greater Than…", "보다 큼…"),
++    ("Greater than or equal to", "크거나 같음"),
++    ("Green", "녹색"),
++    ("Green - White - Red", "녹색 - 흰색 - 빨강"),
++    ("Green - Yellow - Red", "녹색 - 노랑 - 빨강"),
++    ("Green Data Bars", "녹색 데이터 막대"),
++    ("Group Field", "필드 그룹화"),
++    ("Group by Months", "월 단위로 그룹화"),
++    ("Group by Quarters", "분기 단위로 그룹화"),
++    ("Group by Years", "연 단위로 그룹화"),
++    ("Grouped By:", "데이터 방향:"),
++    ("Growth", "급수"),
++    ("Header (&L left, &C center, &R right; &P page, &N pages, &D date, &A sheet):", "머리글(&L 왼쪽, &C 가운데, &R 오른쪽, &P 페이지, &N 전체 페이지, &D 날짜, &A 시트):"),
++    ("Header (in):", "머리글(인치):"),
++    ("Header Row", "머리글 행"),
++    ("Heading 1", "제목 1"),
++    ("Heading 2", "제목 2"),
++    ("Heading 3", "제목 3"),
++    ("Heading 4", "제목 4"),
++    ("Height ", "높이 "),
++    ("Hex", "16진수"),
++    ("Hidden", "숨김"),
++    ("Hide & Unhide", "숨기기 및 숨기기 취소"),
++    ("Hide Sheet", "시트 숨기기"),
++    ("Hierarchy & more", "계층 구조 및 기타"),
++    ("Highlight Cells Rules", "셀 강조 규칙"),
++    ("Highlighter", "형광펜"),
++    ("Histogram", "히스토그램"),
++    ("Horizontal (Category) Axis Labels:", "가로(항목) 축 레이블:"),
++    ("Horizontal Borders", "가로 테두리"),
++    ("Horizontal axis title:", "가로 축 제목:"),
++    ("Household Budget", "가계부"),
++    ("Hyperlink", "하이퍼링크"),
++    ("Hypothesized Mean Difference:", "가설 평균차:"),
++    ("Icon Set", "아이콘 집합"),
++    ("If", "조건"),
++    ("If cell", "셀이"),
++    ("Ignore Once", "한 번 건너뛰기"),
++    ("Ignore blank", "공백 무시"),
++    ("Illustrations", "일러스트레이션"),
++    ("Import a text or CSV file", "텍스트 또는 CSV 파일 가져오기"),
++    ("In steps of:", "단계:"),
++    ("In the last 7 days", "지난 7일"),
++    ("In-cell dropdown", "드롭다운 표시"),
++    ("Include forecast statistics", "예측 통계 포함"),
++    ("Incremental change", "증분 변경"),
++    ("Incremental change:", "증분 변경:"),
++    ("Indent", "들여쓰기"),
++    ("Infinity", "무한대"),
++    ("Information", "정보"),
++    ("Ink Stroke", "잉크 스트로크"),
++    ("Ink to Shape", "잉크를 도형으로"),
++    ("Input", "입력"),
++    ("Input Range:", "입력 범위:"),
++    ("Input X Range:", "X축 입력 범위:"),
++    ("Input Y Range:", "Y축 입력 범위:"),
++    ("Input message:", "설명 메시지:"),
++    ("Inputs", "입력"),
++    ("Insert\nSlicer", "슬라이서\n삽입"),
++    ("Insert Calculated Field", "계산 필드 삽입"),
++    ("Insert Chart", "차트 삽입"),
++    ("Insert Control", "컨트롤 삽입"),
++    ("Insert Equation", "수식 삽입"),
++    ("Insert Function", "함수 삽입"),
++    ("Insert Function (⇧F3)", "함수 삽입 (⇧F3)"),
++    ("Insert Function…", "함수 삽입…"),
++    ("Insert Hyperlink", "하이퍼링크 삽입"),
++    ("Insert Link", "링크 삽입"),
++    ("Insert Slicer", "슬라이서 삽입"),
++    ("Insert a picture", "그림 삽입"),
++    ("Insert a slicer to filter a table", "표를 필터링할 슬라이서 삽입"),
++    ("Insert an equation, or pick one from the gallery", "수식을 삽입하거나 갤러리에서 선택합니다"),
++    ("Insert an icon", "아이콘 삽입"),
++    ("Insert columns", "열 삽입"),
++    ("Insert rows", "행 삽입"),
++    ("Insert…", "삽입…"),
++    ("Inside Borders", "안쪽 테두리"),
++    ("Inside, Row (or Column) stands for the current one, e.g. Row.right.", "안에서는 Row(또는 Column)가 현재 행을 뜻합니다. 예: Row.right"),
++    ("Inspect Workbook", "통합 문서 살펴보기"),
++    ("Integer Optimality (%):", "정수 최적화(%):"),
++    ("Integral", "적분"),
++    ("Interpolation", "보간"),
++    ("Interval:", "구간:"),
++    ("Inverse", "역 변환"),
++    ("Justify", "양쪽 맞춤"),
++    ("Keep", "유지"),
++    ("Keep Changes", "변경 유지"),
++    ("Keep Solver Solution", "해 찾기 해 보존"),
++    ("Keep the changes the macro has made so far? They are one undo step either way.", "지금까지 매크로가 바꾼 내용을 유지할까요? 어느 쪽이든 실행 취소 한 단계로 묶입니다."),
++    ("Kth Largest (blank for none):", "K번째 큰 값(없으면 비움):"),
++    ("Kth Smallest (blank for none):", "K번째 작은 값(없으면 비움):"),
++    ("Labels in first row", "첫째 행 이름표 사용"),
++    ("Labels in first row and first column", "첫째 행과 첫째 열 이름표 사용"),
++    ("Lambda:", "람다:"),
++    ("Lasso Select", "올가미 선택"),
++    ("Last Column", "마지막 열"),
++    ("Last cell", "마지막 데이터 셀"),
++    ("Last month", "지난달"),
++    ("Last week", "지난주"),
++    ("Layout", "레이아웃"),
++    ("Layout {n}", "레이아웃 {n}"),
++    ("Leave it empty when no step uses Output. A token such as Input.right keeps it beside the data.", "Output을 쓰는 단계가 없으면 비워 두세요. Input.right 같은 토큰을 쓰면 데이터 옆에 놓입니다."),
++    ("Left Border", "왼쪽 테두리"),
++    ("Left margin (in):", "왼쪽 여백(인치):"),
++    ("Left to right", "왼쪽에서 오른쪽"),
++    ("Legend", "범례"),
++    ("Legend Entries (Series)", "범례 항목(계열)"),
++    ("Less Than…", "보다 작음…"),
++    ("Less than or equal to", "작거나 같음"),
++    ("Let this workbook's scripts run for the rest of this session", "이번 실행 동안 이 통합 문서의 스크립트를 허용합니다"),
++    ("Light Blue", "연한 파랑"),
++    ("Limit", "극한"),
++    ("Limits", "한계값"),
++    ("Line", "꺾은선형"),
++    ("Line chart", "꺾은선형 차트"),
++    ("Line or Area", "꺾은선형/영역형"),
++    ("Line with Markers", "표식이 있는 꺾은선형"),
++    ("Linear", "선형"),
++    ("Link to (web address, e-mail or Sheet!A1):", "연결 대상(웹 주소, 전자 메일, 시트!A1):"),
++    ("Linked Cell", "연결된 셀"),
++    ("Links", "링크"),
++    ("Link…", "링크…"),
++    ("List", "목록"),
++    ("List Commands", "명령 목록"),
++    ("List Functions", "함수 목록"),
++    ("List Macros", "매크로 목록"),
++    ("List range:", "목록 범위:"),
++    ("Load", "읽기"),
++    ("Load Model", "모델 읽기"),
++    ("Load/Save", "읽기/저장"),
++    ("Location Range:", "위치 범위:"),
++    ("Locked", "잠금"),
++    ("Locked (when the sheet is protected)", "잠금(시트를 보호할 때)"),
++    ("Locking cells or hiding formulas has no effect until you protect the worksheet (Review › Protect Sheet).", "워크시트를 보호해야 셀 잠금과 수식 숨기기가 적용됩니다(검토 › 시트 보호)."),
++    ("Lookup", "찾기/참조"),
++    ("Macro", "매크로"),
++    ("Macro Options", "매크로 옵션"),
++    ("Macro name:", "매크로 이름:"),
++    ("Macro name: {name}", "매크로 이름: {name}"),
++    ("Macros and scripts in this workbook (Alt+F8)", "이 통합 문서의 매크로와 스크립트 (Alt+F8)"),
++    ("Macros preserved (not executed)", "매크로 유지됨(실행 안 함)"),
++    ("Make Unconstrained Variables Non-Negative", "제한되지 않는 변수를 음이 아닌 수로 설정"),
++    ("Manage Rules…", "규칙 관리…"),
++    ("Markers", "표식"),
++    ("Match case", "대/소문자 구분"),
++    ("Match entire cell contents", "전체 셀 내용 일치"),
++    ("Matrix", "행렬"),
++    ("Max", "최대"),
++    ("Max Evaluations:", "최대 계산 횟수:"),
++    ("Maximum Generations without Improvement:", "개선 없는 최대 세대 수:"),
++    ("Maximum value", "최대값"),
++    ("Maximum value:", "최대값:"),
++    ("Maximum:", "최대값:"),
++    ("Mean:", "평균:"),
++    ("Median", "중앙값"),
++    ("Medium", "보통"),
++    ("Message:", "메시지:"),
++    ("Middle Align", "가운데 맞춤(세로)"),
++    ("Min", "최소"),
++    ("Minimum value", "최소값"),
++    ("Minimum value:", "최소값:"),
++    ("Minimum:", "최소값:"),
++    ("Model Range:", "모델 범위:"),
++    ("Modify", "수정"),
++    ("Month", "월"),
++    ("More Borders…", "다른 테두리…"),
++    ("More Colors…", "다른 색…"),
++    ("More Functions…", "기타 함수…"),
++    ("More Table Styles", "표 스타일 더 보기"),
++    ("More commands", "기타 명령"),
++    ("Most Recently Used", "최근에 사용한 함수"),
++    ("Move Chart…", "차트 이동…"),
++    ("Move Columns", "열 이동"),
++    ("Move Field", "필드 이동"),
++    ("Move Object", "개체 이동"),
++    ("Move Selection", "선택 영역 이동"),
++    ("Move or Copy", "이동/복사"),
++    ("Move or Copy Sheet…", "시트 이동/복사…"),
++    ("Move to Column Labels", "열 레이블로 이동"),
++    ("Move to Report Filter", "보고서 필터로 이동"),
++    ("Move to Row Labels", "행 레이블로 이동"),
++    ("Move to Values", "값으로 이동"),
++    ("Moving Average", "이동 평균법"),
++    ("Multiply", "곱하기"),
++    ("Mutation Rate:", "변이율:"),
++    ("My data has headers", "내 데이터에 머리글 표시"),
++    ("Name", "이름"),
++    ("Name Manager", "이름 관리자"),
++    ("Name:", "이름:"),
++    ("Needs Simplex LP or GRG Nonlinear, a Max or Min objective and no integer constraints.", "단순 LP 또는 GRG 비선형, 최대 · 최소 목표가 필요하고 정수 제한 조건이 없어야 합니다."),
++    ("Needs an optimal or converged solution: Solver stopped before reaching one.", "최적해나 수렴한 해가 필요합니다. 해 찾기가 그 전에 멈췄습니다."),
++    ("Neutral", "보통"),
++    ("New\nWindow", "새 창"),
++    ("New Cell Style…", "새 셀 스타일…"),
++    ("New Comment", "새 댓글"),
++    ("New Name", "새 이름"),
++    ("New Rule…", "새 규칙…"),
++    ("New Script", "새 스크립트"),
++    ("New Window", "새 창"),
++    ("New Workbook", "새 통합 문서"),
++    ("New Worksheet Ply:", "새로운 워크시트:"),
++    ("New range for the table:", "표의 새 범위:"),
++    ("New title (Modify):", "새 제목(수정):"),
++    ("New…", "새로 만들기…"),
++    ("Next Cell in Selection", "선택 영역의 다음 셀"),
++    ("Next Corner of Selection", "선택 영역의 다음 모서리"),
++    ("Next Sheet", "다음 시트"),
++    ("Next month", "다음 달"),
++    ("Next week", "다음 주"),
++    ("No Border", "테두리 없음"),
++    ("No Fill", "채우기 없음"),
++    ("No command matches.", "일치하는 명령이 없습니다."),
++    ("No comments on this sheet yet. Select a cell and choose New Comment.", "이 시트에는 아직 댓글이 없습니다. 셀을 선택하고 새 댓글을 누르세요."),
++    ("No functions match.", "일치하는 함수가 없습니다."),
++    ("No inputs: the macro works on fixed cells only.", "입력 없음: 매크로가 고정된 셀에만 작용합니다."),
++    ("No macros in this workbook", "이 통합 문서에 매크로가 없습니다"),
++    ("No names defined", "정의된 이름이 없습니다"),
++    ("No page keeps this workbook.", "이 통합 문서를 저장할 곳이 없습니다."),
++    ("No picture selected", "선택한 그림이 없습니다"),
++    ("No ranges yet.", "아직 범위가 없습니다."),
++    ("No steps yet. Add Step picks a command, or record one with Automate › Record Macro.", "아직 단계가 없습니다. 단계 추가로 명령을 고르거나 자동화 › 매크로 기록으로 기록하세요."),
++    ("None", "없음"),
++    ("Normal Probability", "정규 확률"),
++    ("Not equal to", "같지 않음"),
++    ("Not in Dictionary ({cell}):", "사전에 없음({cell}):"),
++    ("Note", "메모"),
++    ("Note:", "메모:"),
++    ("Number Format", "숫자 서식"),
++    ("Number Stored as Text", "텍스트로 저장된 숫자"),
++    ("Number of Random Numbers:", "난수의 개수:"),
++    ("Number of Samples:", "표본의 개수:"),
++    ("Number of Variables:", "변수의 개수:"),
++    ("Number of trials:", "시행 횟수:"),
++    ("Numbers", "숫자"),
++    ("OK", "확인"),
++    ("Object Properties", "개체 속성"),
++    ("Only this sheet's values were saved: a CSV or text file can't keep formulas, formatting, objects or other sheets.", "이 시트의 값만 저장했습니다. CSV · 텍스트 파일에는 수식, 서식, 개체, 다른 시트를 담을 수 없습니다."),
++    ("Open the macro in the step editor", "단계 편집기에서 매크로 열기"),
++    ("Open the macro in the step editor and stop before its first step", "단계 편집기에서 매크로를 열고 첫 단계 앞에서 멈춥니다"),
++    ("Open…", "열기…"),
++    ("Operation", "연산"),
++    ("Options|Editing", "편집"),
++    ("Options…", "옵션…"),
++    ("Or select a category:", "또는 범주 선택:"),
++    ("Orange", "주황"),
++    ("Orientation (degrees)", "방향(도)"),
++    ("Orientation:", "방향:"),
++    ("Other:", "기타:"),
++    ("Otherwise the macro runs on the selection", "그 밖에는 선택 영역에서 실행합니다"),
++    ("Outline", "윤곽선"),
++    ("Outline Settings", "윤곽 설정"),
++    ("Output", "출력"),
++    ("Output Range:", "출력 범위:"),
++    ("Output anchor (what the Output token stands for):", "출력 기준(Output 토큰이 가리키는 곳):"),
++    ("Output options", "출력 옵션"),
++    ("Output to (optional):", "출력 위치(선택 사항):"),
++    ("Outside Borders", "바깥쪽 테두리"),
++    ("Oval", "타원"),
++    ("Over, then down", "열 우선"),
++    ("Overwrite", "덮어쓰기"),
++    ("Overwrite the data", "데이터 덮어쓰기"),
++    ("Page Break Preview", "페이지 나누기 미리 보기"),
++    ("Page Breaks", "페이지 나누기"),
++    ("Page Setup", "페이지 설정"),
++    ("Page change", "페이지 변경"),
++    ("Page change:", "페이지 변경:"),
++    ("Page order", "페이지 순서"),
++    ("Paper Size", "용지 크기"),
++    ("Parameters (JSON):", "매개 변수(JSON):"),
++    ("Pareto (sorted histogram)", "파레토: 순차적 히스토그램"),
++    ("Password", "암호"),
++    ("Password (optional):", "암호(선택 사항):"),
++    ("Password:", "암호:"),
++    ("Paste List", "목록 붙여넣기"),
++    ("Paste Name", "이름 붙여넣기"),
++    ("Paste Names…", "이름 붙여넣기…"),
++    ("Paste Special", "선택하여 붙여넣기"),
++    ("Paste Special|Add", "더하기"),
++    ("Paste formulas that refer to the copied cells", "복사한 셀을 참조하는 수식을 붙여넣습니다"),
++    ("Paste name", "이름 붙여넣기"),
++    ("Patterned", "패턴"),
++    ("Pen", "펜"),
++    ("Pen\nBlack", "펜\n검정"),
++    ("Pen\nBlue", "펜\n파랑"),
++    ("Pen\nRed", "펜\n빨강"),
++    ("Period:", "주기:"),
++    ("Periodic", "주기적"),
++    ("Pick From Drop-down List…", "드롭다운 목록에서 선택…"),
++    ("Pick From List", "드롭다운 목록에서 선택"),
++    ("Picture", "그림"),
++    ("Picture file path (PNG or JPEG):", "그림 파일 경로(PNG 또는 JPEG):"),
++    ("Pie", "원형"),
++    ("Pie or Doughnut", "원형/도넛형"),
++    ("PivotChart", "피벗 차트"),
++    ("PivotTable Analyze", "피벗 테이블 분석"),
++    ("PivotTable Design", "피벗 테이블 디자인"),
++    ("PivotTable Fields", "피벗 테이블 필드"),
++    ("PivotTable Layout", "피벗 테이블 레이아웃"),
++    ("PivotTable Options", "피벗 테이블 옵션"),
++    ("PivotTable Styles", "피벗 테이블 스타일"),
++    ("PivotTables", "피벗 테이블"),
++    ("Place Picture in Cell", "셀에 그림 배치"),
++    ("Place Picture over Cells", "셀 위에 그림 배치"),
++    ("Place in Cell", "셀에 배치"),
++    ("Place over Cells", "셀 위에 배치"),
++    ("Plus or minus", "플러스 마이너스"),
++    ("Poisson", "포아송 분포"),
++    ("Population Size:", "개체군 크기:"),
++    ("Press Button", "단추 누르기"),
++    ("Preview", "미리 보기"),
++    ("Previous Sheet", "이전 시트"),
++    ("Print Area", "인쇄 영역"),
++    ("Print Gridlines", "눈금선 인쇄"),
++    ("Print Headings", "머리글 인쇄"),
++    ("Print Preview", "인쇄 미리 보기"),
++    ("Print Titles", "인쇄 제목"),
++    ("Print object", "개체 인쇄"),
++    ("Printing is unavailable here; export a PDF instead.", "여기서는 인쇄할 수 없습니다. 대신 PDF로 내보내세요."),
++    ("Print…", "인쇄…"),
++    ("Product", "곱"),
++    ("Proofing", "언어 교정"),
++    ("Protect", "보호"),
++    ("Protect\nSheet", "시트\n보호"),
++    ("Protect Sheet", "시트 보호"),
++    ("Protect Structure and Windows", "구조 및 창 보호"),
++    ("Protect Workbook structure", "통합 문서 구조 보호"),
++    ("Protect workbook for: Structure (sheets can't be added, moved, renamed, hidden or deleted).", "보호 대상: 구조(시트를 추가 · 이동 · 이름 바꾸기 · 숨기기 · 삭제할 수 없음)"),
++    ("Protection", "보호"),
++    ("Purple", "자주"),
++    ("Python Output", "Python 출력"),
++    ("Python mode can't start on this cell: its code is hidden on a protected sheet.", "보호된 시트에서 코드가 숨겨진 셀이라 Python 모드를 시작할 수 없습니다."),
++    ("Python mode doesn't start on a cell inside another cell's spill.", "다른 셀이 분산된 범위 안의 셀에서는 Python 모드를 시작할 수 없습니다."),
++    ("Quarterly Sales Dashboard", "분기별 매출 대시보드"),
++    ("Queries & Connections", "쿼리 및 연결"),
++    ("Quick Analysis (Ctrl+Q)", "빠른 분석 (Ctrl+Q)"),
++    ("Quick Analysis works on one block of cells; select a single contiguous range.", "빠른 분석은 이어진 셀 범위 하나에만 쓸 수 있습니다. 범위 하나를 선택하세요."),
++    ("Quick Layout", "빠른 레이아웃"),
++    ("R$ Portuguese (Brazil)", "R$ 포르투갈어(브라질)"),
++    ("Radar", "방사형"),
++    ("Random", "무작위"),
++    ("Random Number Generation", "난수 생성"),
++    ("Random Seed (blank for a new sequence):", "난수 시드(새 수열이면 비움):"),
++    ("Random Seed:", "난수 시드:"),
++    ("Range password:", "범위 암호:"),
++    ("Range:", "범위:"),
++    ("Rank and Percentile", "순위와 백분율"),
++    ("Read Only", "읽기 전용"),
++    ("Read Range", "범위 읽기"),
++    ("Reading direction", "읽기 방향"),
++    ("Recent Colors", "최근에 사용한 색"),
++    ("Recommended Charts", "추천 차트"),
++    ("Recommended PivotTables", "추천 피벗 테이블"),
++    ("Record Actions", "작업 기록"),
++    ("Record steps relative to the cells selected when recording starts, so the macro works on other data", "기록을 시작할 때 선택한 셀을 기준으로 단계를 기록해, 다른 데이터에도 매크로를 쓸 수 있게 합니다"),
++    ("Record your actions as a macro", "작업을 매크로로 기록합니다"),
++    ("Rectangle", "직사각형"),
++    ("Red", "빨강"),
++    ("Red - Yellow - Green", "빨강 - 노랑 - 녹색"),
++    ("Redo", "다시 실행"),
++    ("Reference:", "참조:"),
++    ("Refers To", "참조 대상"),
++    ("Refers to cells:", "셀 참조:"),
++    ("Refers to:", "참조 대상:"),
++    ("Refresh", "새로 고침"),
++    ("Refresh All", "모두 새로 고침"),
++    ("Regression", "회귀 분석"),
++    ("Rel", "상대"),
++    ("Relative: a token that follows the input the macro runs on", "상대: 매크로를 실행한 입력을 따라가는 토큰"),
++    ("Remove", "제거"),
++    ("Remove Duplicates", "중복된 항목 제거"),
++    ("Remove Field", "필드 제거"),
++    ("Remove the password (Modify)", "암호 제거(수정)"),
++    ("Remove this parameter", "이 매개 변수 제거"),
++    ("Rename Macro", "매크로 이름 바꾸기"),
++    ("Rename Sheet", "시트 이름 바꾸기"),
++    ("Reopen", "다시 열기"),
++    ("Repeat", "반복"),
++    ("Repeat for each row", "행마다 반복"),
++    ("Repeating each number (times):", "각 숫자 반복 횟수:"),
++    ("Repeating each sequence (times):", "수열 반복 횟수:"),
++    ("Replace", "바꾸기"),
++    ("Replace All", "모두 바꾸기"),
++    ("Replace with:", "바꿀 내용:"),
++    ("Reply", "회신"),
++    ("Reply…", "회신…"),
++    ("Report Layout", "보고서 레이아웃"),
++    ("Reports:", "보고서:"),
++    ("Require Bounds on Variables", "변수에 한계값 필요"),
++    ("Reset All", "모두 재설정"),
++    ("Residuals", "잔차"),
++    ("Resize\nTable", "표 크기\n조정"),
++    ("Resize Chart Data", "차트 데이터 범위 조정"),
++    ("Resize Table", "표 크기 조정"),
++    ("Resolve", "해결"),
++    ("Resolve Thread", "스레드 해결"),
++    ("Resolved", "해결됨"),
++    ("Restore Original Values", "원래 값 복원"),
++    ("Return to the original worksheet to insert this picture, or cancel and choose another cell.", "그림을 넣으려면 원래 워크시트로 돌아가거나, 취소하고 다른 셀을 선택하세요."),
++    ("Right Border", "오른쪽 테두리"),
++    ("Right margin (in):", "오른쪽 여백(인치):"),
++    ("Right to left", "오른쪽에서 왼쪽"),
++    ("Rotate", "회전"),
++    ("Rounded Rectangle", "모서리가 둥근 직사각형"),
++    ("Row", "행"),
++    ("Row Height", "행 높이"),
++    ("Row height (pixels):", "행 높이(픽셀):"),
++    ("Row height (points):", "행 높이(포인트):"),
++    ("Rows", "행"),
++    ("Rows per sample:", "표본당 행 수:"),
++    ("Rp Indonesian", "Rp 인도네시아어"),
++    ("Run", "실행"),
++    ("Run Macro", "매크로 실행"),
++    ("Run Script", "스크립트 실행"),
++    ("Run a command", "명령 실행"),
++    ("Run a macro", "매크로 실행"),
++    ("Run a macro on the selection", "선택 영역에 매크로를 실행합니다"),
++    ("Run it on:", "실행 대상:"),
++    ("Run the current step", "현재 단계를 실행합니다"),
++    ("Run the macro as one undo step", "매크로를 실행 취소 한 단계로 실행합니다"),
++    ("Run this step (a disabled step is skipped)", "이 단계 실행(사용 안 함이면 건너뜀)"),
++    ("Run to Here", "여기까지 실행"),
++    ("Run to the next breakpoint or the end", "다음 중단점이나 끝까지 실행합니다"),
++    ("Run until the selected step", "선택한 단계까지 실행합니다"),
++    ("Running Total", "누계"),
++    ("Runs with:", "실행 대상:"),
++    ("Sample", "보기"),
++    ("Sampling", "표본 추출"),
++    ("Sampling Method:", "표본 추출 방법:"),
++    ("Save As…", "다른 이름으로 저장…"),
++    ("Save Changes?", "변경 내용을 저장할까요?"),
++    ("Save Macro", "매크로 저장"),
++    ("Save Model", "모델 저장"),
++    ("Save a Copy", "복사본 저장"),
++    ("Save a Copy as Excel Workbook (.xlsx)…", "Excel 통합 문서(.xlsx)로 복사본 저장…"),
++    ("Save as Excel Workbook…", "Excel 통합 문서로 저장…"),
++    ("Save as Web Page", "웹 페이지로 저장"),
++    ("Save changes to macro “{name}”?", "매크로 “{name}”의 변경 내용을 저장할까요?"),
++    ("Scale to Fit", "크기 조정"),
++    ("Scatter", "분산형"),
++    ("Scatter or Bubble", "분산형/거품형"),
++    ("Scatter with Lines", "선이 있는 분산형"),
++    ("Scenario Summary", "시나리오 요약"),
++    ("Scope", "범위"),
++    ("Scope (Workbook or sheet name):", "범위(통합 문서 또는 시트 이름):"),
++    ("ScreenTip:", "화면 설명:"),
++    ("Scripting Tools", "스크립팅 도구"),
++    ("Scripts in this workbook came from a file and are disabled.", "이 통합 문서의 스크립트는 파일에서 온 것이라 사용할 수 없게 했습니다."),
++    ("Scroll ribbon left", "리본 왼쪽으로 스크롤"),
++    ("Scroll ribbon right", "리본 오른쪽으로 스크롤"),
++    ("Search", "검색"),
++    ("Search Commands", "명령 검색"),
++    ("Search and run any command", "명령을 검색해 실행합니다"),
++    ("Search commands", "명령 검색"),
++    ("Search commands, e.g. bold, sort, set…", "명령 검색. 예: 굵게, 정렬, 설정…"),
++    ("Search:", "함수 검색:"),
++    ("Seasonality (auto, 0 for none, or a season length):", "계절성(자동, 없으면 0, 또는 주기 길이):"),
++    ("Select", "종류"),
++    ("Select All", "모두 선택"),
++    ("Select Current Region", "현재 영역 선택"),
++    ("Select Data", "데이터 선택"),
++    ("Select Data Source", "데이터 원본 선택"),
++    ("Select Data…", "데이터 선택…"),
++    ("Select Dependents", "참조하는 셀 선택"),
++    ("Select Entire Column", "열 전체 선택"),
++    ("Select Entire Row", "행 전체 선택"),
++    ("Select Precedents", "참조되는 셀 선택"),
++    ("Select a Solving Method:", "해법 선택:"),
++    ("Select a chart first.", "먼저 차트를 선택하세요."),
++    ("Select a chart to format it.", "서식을 지정할 차트를 선택하세요."),
++    ("Select a step to see its settings.", "단계를 선택하면 설정이 표시됩니다."),
++    ("Select and move ink and shapes", "잉크와 도형을 선택하고 이동합니다"),
++    ("Select at least two cells to use Quick Analysis.", "빠른 분석을 쓰려면 셀을 두 개 이상 선택하세요."),
++    ("Select locked cells", "잠긴 셀 선택"),
++    ("Select unlocked cells", "잠기지 않은 셀 선택"),
++    ("Selection", "선택"),
++    ("Selection Pane", "선택 창"),
++    ("Selection Statistics", "선택 영역 통계"),
++    ("Semicolon", "세미콜론"),
++    ("Send", "보내기"),
++    ("Send Backward", "뒤로 보내기"),
++    ("Sensitivity", "민감도"),
++    ("Series", "연속 데이터"),
++    ("Series in", "방향"),
++    ("Set Objective:", "목표 설정:"),
++    ("Set Python Code", "Python 코드 설정"),
++    ("Set Values", "값 설정"),
++    ("Set cell:", "수식 셀:"),
++    ("Settings", "설정"),
++    ("Shape Fill", "도형 채우기"),
++    ("Shape Outline", "도형 윤곽선"),
++    ("Shape Styles", "도형 스타일"),
++    ("Shape:", "모양:"),
++    ("Share: export or save a copy", "공유: 내보내기 또는 복사본 저장"),
++    ("Sheet", "시트"),
++    ("Sheet Options", "시트 옵션"),
++    ("Sheet protection now hides the code of the cell being edited, so the entry was discarded.", "시트 보호로 편집하던 셀의 코드가 숨겨져 입력을 버렸습니다."),
++    ("Shift Down", "아래로 밀기"),
++    ("Shift Right", "오른쪽으로 밀기"),
++    ("Shift cells down", "셀을 아래로 밀기"),
++    ("Shift cells left", "셀을 왼쪽으로 밀기"),
++    ("Shift cells right", "셀을 오른쪽으로 밀기"),
++    ("Shift cells up", "셀을 위로 밀기"),
++    ("Shift the data down", "데이터를 아래로 밀기"),
++    ("Shift the data right", "데이터를 오른쪽으로 밀기"),
++    ("Shortcut key:", "바로 가기 키:"),
++    ("Show Comments", "댓글 표시"),
++    ("Show Data Table", "데이터 표 표시"),
++    ("Show Details", "세부 정보 표시"),
++    ("Show Horizontal Scroll Bar", "가로 스크롤 막대 표시"),
++    ("Show Legend Keys", "범례 표지 표시"),
++    ("Show Objects", "개체 표시"),
++    ("Show Outline Levels", "윤곽 수준 표시"),
++    ("Show Outline Symbols", "윤곽 기호 표시"),
++    ("Show Scenario", "시나리오 표시"),
++    ("Show Sheet Tabs", "시트 탭 표시"),
++    ("Show Vertical Scroll Bar", "세로 스크롤 막대 표시"),
++    ("Show Zeros", "0 표시"),
++    ("Show as % of Grand Total", "총합계 비율로 표시"),
++    ("Show as No Calculation", "계산 없음으로 표시"),
++    ("Show as Rank", "순위로 표시"),
++    ("Show as Running Total", "누계로 표시"),
++    ("Show matching rows in place", "현재 위치에 필터"),
++    ("Show password", "암호 표시"),
++    ("Shrink to Fit", "셀에 맞춤"),
++    ("Shrink to fit", "셀에 맞춤"),
++    ("Simplex LP", "단순 LP"),
++    ("Simplex LP: for linear models; integer and binary constraints by branch and bound.", "단순 LP: 선형 모델용. 정수 · 이진 제한 조건은 분기 한정법으로 풉니다."),
++    ("Single", "실선"),
++    ("Single Accounting", "실선(회계용)"),
++    ("Skip blanks", "내용 있는 셀만 붙여넣기"),
++    ("Slicer", "슬라이서"),
++    ("Solve", "해 찾기"),
++    ("Solver Options", "해 찾기 옵션"),
++    ("Solver Parameters", "해 찾기 매개 변수"),
++    ("Solver Reports", "해 찾기 보고서"),
++    ("Solver Results", "해 찾기 결과"),
++    ("Solver…", "해 찾기…"),
++    ("Sort & Filter", "정렬 및 필터"),
++    ("Sort Ascending", "오름차순 정렬"),
++    ("Sort Descending", "내림차순 정렬"),
++    ("Sort Field", "필드 정렬"),
++    ("Sort…", "정렬…"),
++    ("Source:", "원본:"),
++    ("Space", "공백"),
++    ("Special…", "옵션…"),
++    ("Split", "나누기"),
++    ("Split tabs", "시트 탭 영역 조절"),
++    ("Square root", "제곱근"),
++    ("Stacked Area", "누적 영역형"),
++    ("Stacked Bar", "누적 가로 막대형"),
++    ("Stacked Column", "누적 세로 막대형"),
++    ("Stacked Line", "누적 꺾은선형"),
++    ("Standard Colors", "표준 색"),
++    ("Standard Errors", "표준 오차"),
++    ("Standard Width", "표준 너비"),
++    ("Standard column width (pixels):", "표준 열 너비(픽셀):"),
++    ("Standard deviation:", "표준 편차:"),
++    ("Standardized Residuals", "표준 잔차"),
++    ("Start a conversation:", "대화 시작:"),
++    ("Start a new workbook", "새 통합 문서 시작"),
++    ("Start date:", "시작 날짜:"),
++    ("Start debugging: stop before the first step", "디버깅 시작: 첫 단계 앞에서 멈춥니다"),
++    ("Start time:", "시작 시간:"),
++    ("Statistic", "통계"),
++    ("Statistical", "통계"),
++    ("Step", "한 단계"),
++    ("Step Into", "한 단계씩 코드 실행"),
++    ("Step value:", "단계 값:"),
++    ("Stock", "주식형"),
++    ("Stop Action", "작업 중지"),
++    ("Stop debugging", "디버깅 중지"),
++    ("Stop recording and save the macro", "기록을 멈추고 매크로를 저장합니다"),
++    ("Stop value:", "종료 값:"),
++    ("Stop with message", "메시지로 중지"),
++    ("Styles", "스타일"),
++    ("Subject to the Constraints:", "제한 조건에 종속:"),
++    ("Subscript", "아래 첨자"),
++    ("Subtotals", "부분합"),
++    ("Subtract", "빼기"),
++    ("Suggestions:", "추천 단어:"),
++    ("Summarize by Average", "평균으로 요약"),
++    ("Summarize by Count", "개수로 요약"),
++    ("Summarize by Max", "최대값으로 요약"),
++    ("Summarize by Min", "최소값으로 요약"),
++    ("Summarize by Sum", "합계로 요약"),
++    ("Summarize with PivotTable", "피벗 테이블로 요약"),
++    ("Summary columns to right of detail", "요약 열을 세부 정보 오른쪽에 표시"),
++    ("Summary rows below detail", "요약 행을 세부 정보 아래에 표시"),
++    ("Summary statistics", "요약 통계량"),
++    ("Summation", "합"),
++    ("Sunburst", "선버스트"),
++    ("Superscript", "위 첨자"),
++    ("Superscript and subscript", "위 첨자와 아래 첨자"),
++    ("Switch\nWindows", "창\n전환"),
++    ("Switch Row/Column", "행/열 전환"),
++    ("Switch Window", "창 전환"),
++    ("Switch Windows", "창 전환"),
++    ("Symbols", "기호"),
++    ("Tab", "탭"),
++    ("Table Name", "표 이름"),
++    ("Table Name:", "표 이름:"),
++    ("Table Style Options", "표 스타일 옵션"),
++    ("Table Styles", "표 스타일"),
++    ("Tables", "표"),
++    ("Tabular", "테이블 형식"),
++    ("Tends to", "다음으로 수렴"),
++    ("Text Contains", "텍스트 포함"),
++    ("Text length", "텍스트 길이"),
++    ("Text that Contains", "텍스트 포함"),
++    ("Text that Contains…", "텍스트 포함…"),
++    ("Text to Columns", "텍스트 나누기"),
++    ("Text to Columns|Comma", "쉼표"),
++    ("Text:", "텍스트:"),
++    ("The button changed while the question was open, so nothing ran. Press it again to see what it runs now.", "질문하는 동안 단추가 바뀌어 아무것도 실행하지 않았습니다. 지금 무엇을 실행하는지 보려면 다시 누르세요."),
++    ("The button is gone, so nothing ran.", "단추가 없어져 아무것도 실행하지 않았습니다."),
++    ("The cell being edited can't be entered.", "편집 중인 셀을 입력할 수 없습니다."),
++    ("The cell or chart you're trying to change is on a protected sheet.", "바꾸려는 셀이나 차트가 보호된 시트에 있습니다."),
++    ("The chart no longer exists.", "차트가 더 이상 없습니다."),
++    ("The control is gone.", "컨트롤이 없어졌습니다."),
++    ("The input range holds column labels in its first row and sample labels in its first column.", "입력 범위의 첫 행에는 열 이름표, 첫 열에는 표본 이름표가 있습니다."),
++    ("The macro step editor has unsaved steps: save them or close the editor in its window.", "매크로 단계 편집기에 저장하지 않은 단계가 있습니다. 저장하거나 그 창에서 편집기를 닫으세요."),
++    ("The model was loaded.", "모델을 읽었습니다."),
++    ("The output range already holds data. Replace it with the report?", "출력 범위에 이미 데이터가 있습니다. 보고서로 바꿀까요?"),
++    ("The picture on the clipboard can't be read.", "클립보드의 그림을 읽을 수 없습니다."),
++    ("The picture on the clipboard is empty.", "클립보드의 그림이 비어 있습니다."),
++    ("The picture on the clipboard is too large to paste.", "클립보드의 그림이 너무 커서 붙여넣을 수 없습니다."),
++    ("The print command did not produce a PDF.", "인쇄용 PDF를 만들지 못했습니다."),
++    ("The ranges the macro works on. Each is checked before the macro runs.", "매크로가 다루는 범위입니다. 실행하기 전에 하나씩 확인합니다."),
++    ("The scan stopped after 100,000 cell visits; some validated cells were not checked for invalid data.", "셀 100,000개를 확인한 뒤 검사를 멈췄습니다. 유효성 검사가 걸린 셀 일부는 확인하지 않았습니다."),
++    ("The selection when the button is pressed", "단추를 누를 때의 선택 영역"),
++    ("The sheet of the cell being edited was deleted, so the entry was discarded.", "편집하던 셀의 시트가 삭제되어 입력을 버렸습니다."),
++    ("The sheet this dialog was opened on was deleted. Cancel, then open the dialog again on the sheet it should use.", "이 대화 상자를 연 시트가 삭제되었습니다. 취소한 뒤 사용할 시트에서 다시 여세요."),
++    ("The spelling check is complete for the entire sheet.", "시트 전체의 맞춤법 검사를 마쳤습니다."),
++    ("The text box's worksheet is no longer active.", "텍스트 상자가 있는 워크시트가 더 이상 활성 상태가 아닙니다."),
++    ("Theme Colors", "테마 색"),
++    ("Themed Cell Styles", "테마 셀 스타일"),
++    ("Then", "참이면"),
++    ("There are no conditional formatting rules on this sheet.", "이 시트에는 조건부 서식 규칙이 없습니다."),
++    ("There are no shapes, pictures or charts on this sheet.", "이 시트에는 도형, 그림, 차트가 없습니다."),
++    ("Thesaurus", "동의어 사전"),
++    ("Thick Bottom Border", "굵은 아래쪽 테두리"),
++    ("Thick Outside Borders", "굵은 바깥쪽 테두리"),
++    ("This build has no update feed.", "이 빌드는 업데이트를 확인하지 않습니다."),
++    ("This month", "이번 달"),
++    ("This week", "이번 주"),
++    ("This workbook", "이 통합 문서"),
++    ("This workbook also has a VBA project. Sheetvisor keeps it when you save but does not run it.", "이 통합 문서에는 VBA 프로젝트도 있습니다. 저장할 때 그대로 두지만 실행하지는 않습니다."),
++    ("This workbook contains VBA macros. Sheetvisor keeps them when you save as .xlsm, but does not run them.", "이 통합 문서에는 VBA 매크로가 있습니다. .xlsm으로 저장하면 매크로를 그대로 두지만 실행하지는 않습니다."),
++    ("This workbook has no macros yet.", "이 통합 문서에는 아직 매크로가 없습니다."),
++    ("This workbook has no scripts or macros.", "이 통합 문서에는 스크립트나 매크로가 없습니다."),
++    ("This workbook's VBA macros could not be loaded and were dropped, so they will not be in the saved file. Keep the original file.", "이 통합 문서의 VBA 매크로를 불러오지 못해 제외했습니다. 저장한 파일에 매크로가 들어가지 않으니 원본 파일을 보관하세요."),
++    ("Tiled", "바둑판식"),
++    ("Time:", "시간:"),
++    ("Timeline range (blank: first column of the selection):", "시간 표시 막대 범위(비우면 선택 영역의 첫 열):"),
++    ("Times", "곱하기"),
++    ("Title:", "제목:"),
++    ("Titles and Headings", "제목 및 머리글"),
++    ("To value:", "찾는 값:"),
++    ("To:", "끝:"),
++    ("Today", "오늘"),
++    ("Toggle Checkbox", "확인란 전환"),
++    ("Toggle Slicer Value", "슬라이서 값 전환"),
++    ("Tokens", "토큰"),
++    ("Tomorrow", "내일"),
++    ("Tools", "도구"),
++    ("Top", "위쪽"),
++    ("Top Align", "위쪽 맞춤"),
++    ("Top Border", "위쪽 테두리"),
++    ("Top and Bottom Border", "위쪽/아래쪽 테두리"),
++    ("Top and Double Bottom Border", "위쪽/아래쪽 이중 테두리"),
++    ("Top and Thick Bottom Border", "위쪽/굵은 아래쪽 테두리"),
++    ("Top margin (in):", "위쪽 여백(인치):"),
++    ("Top/Bottom Rules", "상위/하위 규칙"),
++    ("Total", "요약"),
++    ("Total Row", "요약 행"),
++    ("Totals", "합계"),
++    ("Totals Function", "요약 함수"),
++    ("Transpose (E)", "행/열 바꿈(E)"),
++    ("Treat consecutive delimiters as one", "연속된 구분 기호를 하나로 처리"),
++    ("Treemap", "트리맵"),
++    ("Triangle", "삼각형"),
++    ("Trust Scripts", "스크립트 신뢰"),
++    ("Type", "유형"),
++    ("Type (custom format code):", "형식(사용자 지정 서식 코드):"),
++    ("Type a command, e.g. freeze, chart, bold…", "명령을 입력하세요. 예: 고정, 차트, 굵게…"),
++    ("Type or choose a macro name.", "매크로 이름을 입력하거나 선택하세요."),
++    ("Type the range the macro always runs on.", "매크로를 항상 실행할 범위를 입력하세요."),
++    ("Type to filter…", "입력해서 필터…"),
++    ("Undo", "실행 취소"),
++    ("Undo Changes", "변경 취소"),
++    ("Undo History", "실행 취소 기록"),
++    ("Undo list", "실행 취소 목록"),
++    ("Undo what the macro did before stopping", "중지하기 전에 매크로가 한 일을 취소"),
++    ("Undo {action}", "{action} 취소"),
++    ("Unhide", "숨기기 취소"),
++    ("Unhide Sheet…", "시트 숨기기 취소…"),
++    ("Unhide sheet:", "시트 숨기기 취소:"),
++    ("Uniform", "일양 분포"),
++    ("Unique rows only", "동일한 레코드는 하나만"),
++    ("Unlock with password", "암호로 잠금 해제"),
++    ("Unprotect Sheet", "시트 보호 해제"),
++    ("Unprotect Workbook", "통합 문서 보호 해제"),
++    ("Use AutoFilter", "자동 필터 사용"),
++    ("Use a field's menu to move it between areas:", "필드 메뉴로 영역 간에 이동하세요:"),
++    ("Use a letter from A to Z for the shortcut.", "바로 가기 키에는 A부터 Z까지의 글자를 사용하세요."),
++    ("Use a letter from A to Z.", "A부터 Z까지의 글자를 사용하세요."),
++    ("Use current selection as example", "현재 선택 영역을 예시로 사용"),
++    ("Use function", "사용할 함수"),
++    ("Validation", "유효성 검사"),
++    ("Validation List Items", "유효성 검사 목록 항목"),
++    ("Value", "값"),
++    ("Value Field Settings", "값 필드 설정"),
++    ("Value Of:", "지정값:"),
++    ("Value and Probability Input Range:", "값과 확률 입력 범위:"),
++    ("Value:", "값:"),
++    ("Values", "값"),
++    ("Values (V)", "값(V)"),
++    ("Values and number formats", "값 및 숫자 서식"),
++    ("Values range (blank: second column of the selection):", "값 범위(비우면 선택 영역의 둘째 열):"),
++    ("Variable 1 Range:", "변수 1 입력 범위:"),
++    ("Variable 1 Variance (known):", "변수 1 분산(기지값):"),
++    ("Variable 2 Range:", "변수 2 입력 범위:"),
++    ("Variable 2 Variance (known):", "변수 2 분산(기지값):"),
++    ("Version and what this tool is based on", "버전과 이 도구의 바탕이 된 프로그램"),
++    ("Vertical", "세로"),
++    ("Vertical Borders", "세로 테두리"),
++    ("Vertical axis title:", "세로 축 제목:"),
++    ("Visible cells only", "화면에 보이는 셀만"),
++    ("Warning", "경고"),
++    ("Warning Text", "경고문"),
++    ("Watch\nWindow", "조사식\n창"),
++    ("Waterfall", "폭포"),
++    ("Web", "웹"),
++    ("Weekday", "평일"),
++    ("What this means", "자세히"),
++    ("What-If Analysis", "가상 분석"),
++    ("When results would land on cells that hold data:", "결과가 데이터가 있는 셀에 놓일 때:"),
++    ("White - Green", "흰색 - 녹색"),
++    ("White - Red", "흰색 - 빨강"),
++    ("White-Green Scale", "흰색-녹색 색조"),
++    ("Whole number", "정수"),
++    ("Width ", "너비 "),
++    ("Win/Loss", "승패"),
++    ("Window", "창"),
++    ("Windows", "창"),
++    ("Windows of active workbook", "현재 통합 문서의 창"),
++    ("Within workbook", "통합 문서 전체에서"),
++    ("WordArt", "워드아트"),
++    ("Workbook", "통합 문서"),
++    ("Workbook\nStatistics", "통합 문서\n통계"),
++    ("Workbook Statistics", "통합 문서 통계"),
++    ("Workbook Views", "통합 문서 보기"),
++    ("Wrap text", "자동 줄 바꿈"),
++    ("Write a macro step by step", "매크로를 단계별로 만듭니다"),
++    ("Write a new macro with this name", "이 이름으로 새 매크로를 만듭니다"),
++    ("Writes", "쓰기"),
++    ("Writes over data", "데이터 덮어쓰기"),
++    ("Year", "년"),
++    ("Zeros", "0"),
++    ("Zoom In", "확대"),
++    ("Zoom Out", "축소"),
++    ("Zoom to 100%", "100%로 확대/축소"),
++    ("Zoom to Selection", "선택 영역 확대/축소"),
++    ("Zoom…", "확대/축소…"),
++    ("accent1", "강조색 1"),
++    ("accent2", "강조색 2"),
++    ("accent3", "강조색 3"),
++    ("accent4", "강조색 4"),
++    ("accent5", "강조색 5"),
++    ("accent6", "강조색 6"),
++    ("applies to", "적용 대상"),
++    ("at least ", "최소 "),
++    ("at most ", "최대 "),
++    ("between", "해당 범위"),
++    ("colorful", "색상형"),
++    ("contains", "포함"),
++    ("dashed", "파선"),
++    ("doesn't equal", "같지 않음"),
++    ("dotted", "점선"),
++    ("double", "이중선"),
++    ("e.g. lookup, average, date", "예: 찾기, 평균, 날짜"),
++    ("equal to", "="),
++    ("equals", "같음"),
++    ("greater than", ">"),
++    ("greater than or equal to", "≥"),
++    ("is at least", "이상"),
++    ("is at most", "이하"),
++    ("is empty", "비어 있음"),
++    ("is greater than", "보다 큼"),
++    ("is less than", "보다 작음"),
++    ("isn't empty", "비어 있지 않음"),
++    ("less than", "<"),
++    ("less than or equal to", "≤"),
++    ("medium", "보통"),
++    ("monochrome", "단색형"),
++    ("none", "없음"),
++    ("not between", "제외 범위"),
++    ("not equal to", "≠"),
++    ("p Value:", "p 값:"),
++    ("single cell", "셀 하나"),
++    ("t-Test: Paired Two Sample for Means", "t-검정: 쌍체 비교"),
++    ("t-Test: Two-Sample Assuming Equal Variances", "t-검정: 등분산 가정 두 집단"),
++    ("t-Test: Two-Sample Assuming Unequal Variances", "t-검정: 이분산 가정 두 집단"),
++    ("thick", "굵게"),
++    ("thin", "가늘게"),
++    ("this workbook", "이 통합 문서"),
++    ("z-Test: Two Sample for Means", "z-검정: 평균에 대한 두 집단"),
++    ("{count} cell(s) found", "셀 {count}개를 찾았습니다"),
++    ("£ English (United Kingdom)", "£ 영어(영국)"),
++    ("¥ Chinese (PRC)", "¥ 중국어(중국)"),
++    ("¥ Japanese", "¥ 일본어"),
++    ("Σ Values", "Σ 값"),
++    ("₩ Korean", "₩ 한국어"),
++    ("€ Euro", "€ 유로"),
++    ("₹ English (India)", "₹ 영어(인도)"),
++    ("₽ Russian", "₽ 러시아어"),
++    ("↑  Sort Ascending", "↑  오름차순 정렬"),
++    ("↓  Sort Descending", "↓  내림차순 정렬"),
++];
+diff --git a/crates/ui-egui/src/macro_editor.rs b/crates/ui-egui/src/macro_editor.rs
+index cb7acafff57c2689ad7b901dd1b489afe4d461f3..dfc4e015ed673454b21587952ec9e0561808ab2a 100644
+--- a/crates/ui-egui/src/macro_editor.rs
++++ b/crates/ui-egui/src/macro_editor.rs
+@@ -1106,17 +1106,17 @@ fn prompts(app: &mut SheetApp, ctx: &egui::Context, ed: &mut Editor, open: &mut
+         let mut answer: Option<Option<bool>> = None;
+         egui::Modal::new(Id::unique("gridcraft.macro_editor.stop")).show(ctx, |ui| {
+             ui.set_width(360.0);
+-            ui.label(egui::RichText::new("Stop debugging").strong());
+-            ui.label("Keep the changes the macro has made so far? They are one undo step either way.");
++            ui.label(egui::RichText::new(crate::i18n::t(ui, "Stop debugging")).strong());
++            ui.label(crate::i18n::t(ui, "Keep the changes the macro has made so far? They are one undo step either way."));
+             ui.add_space(8.0);
+             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-                if ui.button("Cancel").clicked() || crate::framework::escape_pressed(ui.ctx()) {
++                if ui.button(crate::i18n::t(ui, "Cancel")).clicked() || crate::framework::escape_pressed(ui.ctx()) {
+                     answer = Some(None);
+                 }
+-                if ui.button("Undo Changes").clicked() {
++                if ui.button(crate::i18n::t(ui, "Undo Changes")).clicked() {
+                     answer = Some(Some(false));
+                 }
+-                if ui.button("Keep Changes").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
++                if ui.button(crate::i18n::t(ui, "Keep Changes")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                     answer = Some(Some(true));
+                 }
+             });
+@@ -1144,16 +1144,16 @@ fn prompts(app: &mut SheetApp, ctx: &egui::Context, ed: &mut Editor, open: &mut
+         let mut answer: Option<Option<bool>> = None;
+         egui::Modal::new(Id::unique("gridcraft.macro_editor.close")).show(ctx, |ui| {
+             ui.set_width(360.0);
+-            ui.label(egui::RichText::new(format!("Save changes to macro “{}”?", ed.draft.name)).strong());
++            ui.label(egui::RichText::new(crate::i18n::current(ui.ctx()).tr_fill("Save changes to macro “{name}”?", &[("name", &ed.draft.name)])).strong());
+             ui.add_space(8.0);
+             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-                if ui.button("Cancel").clicked() || crate::framework::escape_pressed(ui.ctx()) {
++                if ui.button(crate::i18n::t(ui, "Cancel")).clicked() || crate::framework::escape_pressed(ui.ctx()) {
+                     answer = Some(None);
+                 }
+-                if ui.button("Don't Save").clicked() {
++                if ui.button(crate::i18n::t(ui, "Don't Save")).clicked() {
+                     answer = Some(Some(false));
+                 }
+-                if ui.button("Save").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
++                if ui.button(crate::i18n::t(ui, "Save")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                     answer = Some(Some(true));
+                 }
+             });
+@@ -1189,10 +1189,10 @@ fn body(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+     let debugging = app.session.macro_debug.is_some();
+     // Name, description, Save; they wrap in a narrow window.
+     ui.horizontal_wrapped(|ui| {
+-        let label = ui.label("Name:");
++        let label = ui.label(crate::i18n::t(ui, "Name:"));
+         let name =
+             ui.add_enabled(!debugging, egui::TextEdit::singleline(&mut ed.draft.name).desired_width(180.0).id_salt("me_name")).labelled_by(label.id);
+-        let label = ui.label("Description:");
++        let label = ui.label(crate::i18n::t(ui, "Description:"));
+         let desc = ui
+             .add_enabled(
+                 !debugging,
+@@ -1202,7 +1202,7 @@ fn body(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+         if name.changed() || desc.changed() {
+             ed.dirty = true;
+         }
+-        if ui.add_enabled(ed.dirty && !debugging, egui::Button::new("Save")).clicked() {
++        if ui.add_enabled(ed.dirty && !debugging, egui::Button::new(crate::i18n::t(ui, "Save"))).clicked() {
+             save(app, ed);
+         }
+     });
+@@ -1308,7 +1308,7 @@ fn status_line(app: &SheetApp, ui: &mut Ui, ed: &Editor, t: &Tokens) {
+         let resolved = cur.get("params").or(cur.get("over")).or(cur.get("cell")).map(|p| p.to_string());
+         if let Some(p) = resolved {
+             ui.horizontal(|ui| {
+-                ui.label(egui::RichText::new("Runs with:").color(t.text_dim));
++                ui.label(egui::RichText::new(crate::i18n::t(ui, "Runs with:")).color(t.text_dim));
+                 ui.add(egui::Label::new(egui::RichText::new(p).monospace().color(t.text)).truncate());
+             });
+         } else if let Some(e) = cur["paramsError"].as_str() {
+@@ -1324,7 +1324,7 @@ fn status_line(app: &SheetApp, ui: &mut Ui, ed: &Editor, t: &Tokens) {
+         ui.add(egui::Label::new(egui::RichText::new(text).color(if bad { t.danger } else { t.text })).wrap());
+     } else {
+         ui.label(
+-            egui::RichText::new("Check shows on the grid what the macro reads and writes. Click a step's gutter to set a breakpoint.")
++            egui::RichText::new(crate::i18n::t(ui, "Check shows on the grid what the macro reads and writes. Click a step's gutter to set a breakpoint."))
+                 .color(t.text_dim),
+         );
+     }
+@@ -1361,7 +1361,7 @@ fn step_list(app: &mut SheetApp, ui: &mut Ui, ed: &mut Editor, debugging: bool)
+     rows(&ed.draft.steps, "", 0, &mut list);
+     if list.is_empty() {
+         ui.add_space(8.0);
+-        ui.label(egui::RichText::new("No steps yet. Add Step picks a command, or record one with Automate › Record Macro.").color(t.text_dim));
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "No steps yet. Add Step picks a command, or record one with Automate › Record Macro.")).color(t.text_dim));
+         return;
+     }
+     let current = ed.debug.as_ref().and_then(|s| s["current"]["step"].as_str().map(str::to_string));
+@@ -1408,7 +1408,7 @@ fn step_list(app: &mut SheetApp, ui: &mut Ui, ed: &mut Editor, debugging: bool)
+                 p.add(egui::Shape::convex_polygon(vec![c + vec2(-6.0, -5.0), c + vec2(1.0, 0.0), c + vec2(-6.0, 5.0)], t.accent, Stroke::NONE));
+             }
+             g.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, st.breakpoint, format!("Breakpoint {}", row.key)));
+-            if g.on_hover_text("Breakpoint: the debugger stops before this step").clicked()
++            if g.on_hover_text(crate::i18n::t(ui, "Breakpoint: the debugger stops before this step")).clicked()
+                 && let Some(s) = step_mut(&mut ed.draft.steps, &row.key)
+             {
+                 s.breakpoint = !s.breakpoint;
+@@ -1435,7 +1435,7 @@ fn step_list(app: &mut SheetApp, ui: &mut Ui, ed: &mut Editor, debugging: bool)
+             let mut on = st.enabled;
+             let cb =
+                 ui.put(Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(18.0, 18.0)), egui::Checkbox::without_text(&mut on));
+-            if cb.on_hover_text("Run this step (a disabled step is skipped)").changed()
++            if cb.on_hover_text(crate::i18n::t(ui, "Run this step (a disabled step is skipped)")).changed()
+                 && let Some(s) = step_mut(&mut ed.draft.steps, &row.key)
+             {
+                 s.enabled = on;
+@@ -1582,7 +1582,7 @@ fn picker(ui: &mut Ui, ed: &mut Editor) {
+     let t = Tokens::get(ui.ctx());
+     ui.horizontal(|ui| {
+         ui.label(egui::RichText::new(if pk.replace.is_some() { "Change the command" } else { "Add a step" }).strong());
+-        if ui.small_button("Cancel").clicked() {
++        if ui.small_button(crate::i18n::t(ui, "Cancel")).clicked() {
+             pk.search = "\u{1}".into();
+         }
+     });
+@@ -1592,7 +1592,7 @@ fn picker(ui: &mut Ui, ed: &mut Editor) {
+     }
+     let r = ui.add(
+         egui::TextEdit::singleline(&mut pk.search)
+-            .hint_text("Search commands, e.g. bold, sort, set…")
++            .hint_text(crate::i18n::t(ui, "Search commands, e.g. bold, sort, set…"))
+             .desired_width(f32::INFINITY)
+             .id_salt("me_pick"),
+     );
+@@ -1621,7 +1621,7 @@ fn picker(ui: &mut Ui, ed: &mut Editor) {
+             r.on_hover_text(format!("{id}  {menu}"));
+         }
+         if items.is_empty() {
+-            ui.label(egui::RichText::new("No command matches.").color(t.text_dim));
++            ui.label(egui::RichText::new(crate::i18n::t(ui, "No command matches.")).color(t.text_dim));
+         }
+     });
+     let Some(item) = chosen.and_then(|i| items.get(i)).map(|x| x.0.clone()) else { return };
+@@ -1644,7 +1644,7 @@ fn picker(ui: &mut Ui, ed: &mut Editor) {
+ fn inspector(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor, debugging: bool) {
+     ui.horizontal_wrapped(|ui| {
+         for (tab, label) in [(Tab::Step, "Details"), (Tab::Inputs, "Inputs"), (Tab::Output, "Output")] {
+-            if ui.selectable_label(ed.tab == tab, label).clicked() {
++            if ui.selectable_label(ed.tab == tab, crate::i18n::t(ui, label)).clicked() {
+                 ed.tab = tab;
+             }
+         }
+@@ -1732,7 +1732,7 @@ fn ref_field(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor, (
+         let env = Env { wb: &wb, active_sheet: wb.active_sheet(), inputs: &inputs, output: None, item: None };
+         let relative = !current.trim().is_empty() && resolve::is_token(&current, &env);
+         if path != "@example" {
+-            if ui.selectable_label(relative, "Rel").on_hover_text("Relative: a token that follows the input the macro runs on").clicked() && !relative
++            if ui.selectable_label(relative, crate::i18n::t(ui, "Rel")).on_hover_text(crate::i18n::t(ui, "Relative: a token that follows the input the macro runs on")).clicked() && !relative
+             {
+                 let place = resolve::resolve_ref(&current, &env).ok();
+                 if let (Some(p), Some((name, input, _))) = (place, inputs.first())
+@@ -1744,7 +1744,7 @@ fn ref_field(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor, (
+                     ed.dirty = true;
+                 }
+             }
+-            if ui.selectable_label(!relative && !current.trim().is_empty(), "Abs").on_hover_text("Absolute: always these cells").clicked()
++            if ui.selectable_label(!relative && !current.trim().is_empty(), crate::i18n::t(ui, "Abs")).on_hover_text(crate::i18n::t(ui, "Absolute: always these cells")).clicked()
+                 && relative
+                 && let Ok(p) = resolve::resolve_ref(&current, &env)
+             {
+@@ -1753,7 +1753,7 @@ fn ref_field(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor, (
+                 d.values.insert(key.clone(), json!(a));
+                 ed.dirty = true;
+             }
+-            let menu = ui.button("▾").on_hover_text("Tokens");
++            let menu = ui.button("▾").on_hover_text(crate::i18n::t(ui, "Tokens"));
+             egui::Popup::menu(&menu).show(|ui| {
+                 ui.set_max_height(300.0);
+                 egui::ScrollArea::vertical().show(ui, |ui| {
+@@ -1789,7 +1789,7 @@ fn ref_field(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor, (
+ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+     let t = Tokens::get(ui.ctx());
+     let Some(path) = ed.selected.clone() else {
+-        ui.label(egui::RichText::new("Select a step to see its settings.").color(t.text_dim));
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "Select a step to see its settings.")).color(t.text_dim));
+         return;
+     };
+     let Some(st) = step_at(&ed.draft.steps, &path) else {
+@@ -1816,7 +1816,7 @@ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+         ui.label(egui::RichText::new(format!("Step {path} · {title}")).strong());
+         if let StepKind::Command { id, .. } = &st.kind {
+             ui.label(egui::RichText::new(id).monospace().color(t.text_dim));
+-            if ui.small_button("Change…").clicked() {
++            if ui.small_button(crate::i18n::t(ui, "Change…")).clicked() {
+                 ed.picker = Some(Picker { replace: Some(path.clone()), ..Default::default() });
+             }
+         }
+@@ -1824,8 +1824,8 @@ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+     let mut enabled = st.enabled;
+     let mut bp = st.breakpoint;
+     ui.horizontal(|ui| {
+-        let a = ui.checkbox(&mut enabled, "Enabled").changed();
+-        let b = ui.checkbox(&mut bp, "Breakpoint").changed();
++        let a = ui.checkbox(&mut enabled, crate::i18n::t(ui, "Enabled")).changed();
++        let b = ui.checkbox(&mut bp, crate::i18n::t(ui, "Breakpoint")).changed();
+         if (a || b)
+             && let Some(s) = step_mut(&mut ed.draft.steps, &path)
+         {
+@@ -1841,19 +1841,19 @@ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+     match st.kind.clone() {
+         StepKind::Command { id, params } => command_fields(app, ui, d, ed, &path, &id, &params, in_repeat),
+         StepKind::Repeat { over, of, max, .. } => {
+-            ui.label("For each");
++            ui.label(crate::i18n::t(ui, "For each"));
+             let mut of2 = of;
+             ui.horizontal(|ui| {
+-                ui.radio_value(&mut of2, RepeatOf::Rows, "row");
+-                ui.radio_value(&mut of2, RepeatOf::Columns, "column");
+-                ui.label("of:");
++                ui.radio_value(&mut of2, RepeatOf::Rows, crate::i18n::t(ui, "row"));
++                ui.radio_value(&mut of2, RepeatOf::Columns, crate::i18n::t(ui, "column"));
++                ui.label(crate::i18n::t(ui, "of:"));
+             });
+             ref_field(app, ui, d, ed, (&path, "over"), &over, in_repeat);
+             let mut max2 = max;
+             ui.horizontal(|ui| {
+-                ui.label("At most");
++                ui.label(crate::i18n::t(ui, "At most"));
+                 ui.add(egui::DragValue::new(&mut max2).range(1..=100_000));
+-                ui.label("times");
++                ui.label(crate::i18n::t(ui, "times"));
+             });
+             if (of2 != of || max2 != max)
+                 && let Some(StepKind::Repeat { of, max, .. }) = step_mut(&mut ed.draft.steps, &path).map(|s| &mut s.kind)
+@@ -1862,10 +1862,10 @@ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+                 *max = max2;
+                 ed.dirty = true;
+             }
+-            ui.label(egui::RichText::new("Inside, Row (or Column) stands for the current one, e.g. Row.right.").small().color(t.text_dim));
++            ui.label(egui::RichText::new(crate::i18n::t(ui, "Inside, Row (or Column) stands for the current one, e.g. Row.right.")).small().color(t.text_dim));
+         }
+         StepKind::If { cell, op, value, .. } => {
+-            ui.label("If cell");
++            ui.label(crate::i18n::t(ui, "If cell"));
+             ref_field(app, ui, d, ed, (&path, "cell"), &cell, in_repeat);
+             let mut op2 = op;
+             let ops = [
+@@ -1880,7 +1880,7 @@ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+                 (CompareOp::Contains, "contains"),
+             ];
+             let label = ops.iter().find(|(o, _)| *o == op).map_or("", |x| x.1);
+-            egui::ComboBox::from_id_salt(("me_op", &path)).selected_text(label).show_ui(ui, |ui| {
++            egui::ComboBox::from_id_salt(("me_op", &path)).selected_text(crate::i18n::t(ui, label)).show_ui(ui, |ui| {
+                 for (o, l) in ops {
+                     ui.selectable_value(&mut op2, o, l);
+                 }
+@@ -1893,7 +1893,7 @@ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+             let changed_value = if matches!(op2, CompareOp::Empty | CompareOp::NotEmpty) {
+                 false
+             } else {
+-                ui.add(egui::TextEdit::singleline(&mut text).hint_text("value").id_salt(("me_ifv", &path))).changed()
++                ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::t(ui, "value")).id_salt(("me_ifv", &path))).changed()
+             };
+             if (op2 != op || changed_value)
+                 && let Some(StepKind::If { op, value, .. }) = step_mut(&mut ed.draft.steps, &path).map(|s| &mut s.kind)
+@@ -1907,9 +1907,9 @@ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+         }
+         StepKind::Stop { message, rollback } => {
+             let (mut m, mut rb) = (message.clone(), rollback);
+-            ui.label("Message:");
++            ui.label(crate::i18n::t(ui, "Message:"));
+             let a = ui.add(egui::TextEdit::singleline(&mut m).desired_width(f32::INFINITY).id_salt(("me_stop", &path))).changed();
+-            let b = ui.checkbox(&mut rb, "Undo what the macro did before stopping").changed();
++            let b = ui.checkbox(&mut rb, crate::i18n::t(ui, "Undo what the macro did before stopping")).changed();
+             if (a || b)
+                 && let Some(StepKind::Stop { message, rollback }) = step_mut(&mut ed.draft.steps, &path).map(|s| &mut s.kind)
+             {
+@@ -1920,7 +1920,7 @@ fn step_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+         }
+     }
+     ui.add_space(6.0);
+-    ui.label("Note:");
++    ui.label(crate::i18n::t(ui, "Note:"));
+     let mut note = st.note.clone();
+     if ui.add(egui::TextEdit::multiline(&mut note).desired_rows(2).desired_width(f32::INFINITY).id_salt(("me_note", &path))).changed()
+         && let Some(s) = step_mut(&mut ed.draft.steps, &path)
+@@ -2017,10 +2017,10 @@ fn command_fields(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Edit
+         }
+     }
+     ui.horizontal(|ui| {
+-        ui.add(egui::TextEdit::singleline(&mut ed.new_param.0).hint_text("parameter").desired_width(90.0).id_salt("me_np_k"));
+-        ui.add(egui::TextEdit::singleline(&mut ed.new_param.1).hint_text("value").desired_width(140.0).id_salt("me_np_v"));
++        ui.add(egui::TextEdit::singleline(&mut ed.new_param.0).hint_text(crate::i18n::t(ui, "parameter")).desired_width(90.0).id_salt("me_np_k"));
++        ui.add(egui::TextEdit::singleline(&mut ed.new_param.1).hint_text(crate::i18n::t(ui, "value")).desired_width(140.0).id_salt("me_np_v"));
+         let key = ed.new_param.0.trim().to_string();
+-        if ui.add_enabled(!key.is_empty(), egui::Button::new("Add")).clicked() {
++        if ui.add_enabled(!key.is_empty(), egui::Button::new(crate::i18n::t(ui, "Add"))).clicked() {
+             let raw = ed.new_param.1.clone();
+             let v = serde_json::from_str::<Json>(&raw).unwrap_or(Json::String(raw));
+             if let Some(StepKind::Command { params, .. }) = step_mut(&mut ed.draft.steps, path).map(|s| &mut s.kind)
+@@ -2042,20 +2042,20 @@ fn command_fields(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Edit
+ 
+ fn inputs_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+     let t = Tokens::get(ui.ctx());
+-    ui.label(egui::RichText::new("The ranges the macro works on. Each is checked before the macro runs.").small().color(t.text_dim));
++    ui.label(egui::RichText::new(crate::i18n::t(ui, "The ranges the macro works on. Each is checked before the macro runs.")).small().color(t.text_dim));
+     ui.horizontal_wrapped(|ui| {
+         for (k, i) in ed.draft.inputs.iter().enumerate() {
+             if ui.selectable_label(ed.input == k, i.name.as_str()).clicked() {
+                 ed.input = k;
+             }
+         }
+-        if ui.small_button("Add").clicked() && ed.draft.inputs.len() < 64 {
++        if ui.small_button(crate::i18n::t(ui, "Add")).clicked() && ed.draft.inputs.len() < 64 {
+             let n = (2..).map(|k| format!("Input{k}")).find(|n| !ed.draft.inputs.iter().any(|i| i.name.eq_ignore_ascii_case(n))).unwrap_or_default();
+             ed.draft.inputs.push(NamedInput { name: n, ..Default::default() });
+             ed.input = ed.draft.inputs.len() - 1;
+             ed.dirty = true;
+         }
+-        if ui.add_enabled(!ed.draft.inputs.is_empty(), egui::Button::new("Remove").small()).clicked() && ed.input < ed.draft.inputs.len() {
++        if ui.add_enabled(!ed.draft.inputs.is_empty(), egui::Button::new(crate::i18n::t(ui, "Remove")).small()).clicked() && ed.input < ed.draft.inputs.len() {
+             ed.draft.inputs.remove(ed.input);
+             ed.input = ed.input.saturating_sub(1);
+             ed.dirty = true;
+@@ -2063,23 +2063,23 @@ fn inputs_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor)
+     });
+     let k = ed.input;
+     let Some(mut i) = ed.draft.inputs.get(k).cloned() else {
+-        ui.label(egui::RichText::new("No inputs: the macro works on fixed cells only.").color(t.text_dim));
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "No inputs: the macro works on fixed cells only.")).color(t.text_dim));
+         return;
+     };
+     let before = i.clone();
+     ui.separator();
+     egui::Grid::new("me_input").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+-        ui.label("Name:");
++        ui.label(crate::i18n::t(ui, "Name:"));
+         ui.add(egui::TextEdit::singleline(&mut i.name).desired_width(140.0).id_salt("me_in_name"));
+         ui.end_row();
+-        ui.label("Shape:");
++        ui.label(crate::i18n::t(ui, "Shape:"));
+         ui.horizontal(|ui| {
+-            ui.radio_value(&mut i.kind, InputKind::Range, "range");
+-            ui.radio_value(&mut i.kind, InputKind::Cell, "single cell");
++            ui.radio_value(&mut i.kind, InputKind::Range, crate::i18n::t(ui, "range"));
++            ui.radio_value(&mut i.kind, InputKind::Cell, crate::i18n::t(ui, "single cell"));
+         });
+         ui.end_row();
+         if i.kind == InputKind::Range {
+-            ui.label("Data rows:");
++            ui.label(crate::i18n::t(ui, "Data rows:"));
+             ui.horizontal(|ui| {
+                 ui.add(egui::DragValue::new(&mut i.rows[0]).range(0..=1_048_576).prefix("at least "));
+                 ui.add(
+@@ -2090,7 +2090,7 @@ fn inputs_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor)
+                 );
+             });
+             ui.end_row();
+-            ui.label("Columns:");
++            ui.label(crate::i18n::t(ui, "Columns:"));
+             ui.horizontal(|ui| {
+                 ui.add(egui::DragValue::new(&mut i.cols[0]).range(0..=16_384).prefix("at least "));
+                 ui.add(
+@@ -2102,22 +2102,22 @@ fn inputs_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor)
+             });
+             ui.end_row();
+             ui.label("");
+-            ui.checkbox(&mut i.header, "First row holds column names");
++            ui.checkbox(&mut i.header, crate::i18n::t(ui, "First row holds column names"));
+             ui.end_row();
+         }
+         ui.label("");
+-        ui.checkbox(&mut i.non_empty, "Every cell must hold something");
++        ui.checkbox(&mut i.non_empty, crate::i18n::t(ui, "Every cell must hold something"));
+         ui.end_row();
+     });
+     // Column types, one per column of the example (or of the list so far).
+     let ncols = if k == 0 { parse_refs(&ed.example).first().map_or(0, |(_, r)| r.width() as usize) } else { 0 }.max(i.col_types.len()).min(16);
+     if i.kind == InputKind::Range && ncols > 0 {
+-        ui.label("Each column must hold:");
++        ui.label(crate::i18n::t(ui, "Each column must hold:"));
+         let headers = if k == 0 { example_headers(app, &ed.example, i.header) } else { vec![] };
+         egui::Grid::new("me_types").num_columns(2).show(ui, |ui| {
+             for c in 0..ncols {
+                 let label = headers.get(c).filter(|h| !h.is_empty()).cloned().unwrap_or_else(|| format!("Column {}", c + 1));
+-                ui.label(label);
++                ui.label(crate::i18n::t(ui, &label));
+                 let mut ty = i.col_types.get(c).copied().unwrap_or(ColType::Any);
+                 let before_ty = ty;
+                 egui::ComboBox::from_id_salt(("me_ty", c)).selected_text(type_name(ty)).show_ui(ui, |ui| {
+@@ -2146,15 +2146,15 @@ fn inputs_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor)
+     }
+     if k == 0 {
+         ui.separator();
+-        ui.label("Example (what Check, Run and Debug use here):");
++        ui.label(crate::i18n::t(ui, "Example (what Check, Run and Debug use here):"));
+         let example = ed.example.clone();
+         ref_field(app, ui, d, ed, ("@example", "example"), &example, false);
+         ui.horizontal(|ui| {
+-            if ui.button("Use current selection as example").clicked() {
++            if ui.button(crate::i18n::t(ui, "Use current selection as example")).clicked() {
+                 use_selection_as_example(app, ed);
+             }
+             let mut fixed = ed.draft.inputs.first().is_some_and(|i| i.default_ref.is_some());
+-            if ui.checkbox(&mut fixed, "Always run on this range").on_hover_text("Otherwise the macro runs on the selection").changed()
++            if ui.checkbox(&mut fixed, crate::i18n::t(ui, "Always run on this range")).on_hover_text(crate::i18n::t(ui, "Otherwise the macro runs on the selection")).changed()
+                 && let Some(first) = ed.draft.inputs.first_mut()
+             {
+                 first.default_ref = fixed.then(|| ed.example.clone());
+@@ -2268,16 +2268,16 @@ pub fn infer_input(sh: &gridcraft_engine::model::Sheet, r: RangeRef) -> (bool, V
+ 
+ fn output_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor) {
+     let t = Tokens::get(ui.ctx());
+-    ui.label("Output anchor (what the Output token stands for):");
++    ui.label(crate::i18n::t(ui, "Output anchor (what the Output token stands for):"));
+     let anchor = ed.draft.output.anchor.clone().unwrap_or_default();
+     ref_field(app, ui, d, ed, ("@output", "anchor"), &anchor, false);
+     ui.label(
+-        egui::RichText::new("Leave it empty when no step uses Output. A token such as Input.right keeps it beside the data.")
++        egui::RichText::new(crate::i18n::t(ui, "Leave it empty when no step uses Output. A token such as Input.right keeps it beside the data."))
+             .small()
+             .color(t.text_dim),
+     );
+     ui.add_space(6.0);
+-    ui.label("When results would land on cells that hold data:");
++    ui.label(crate::i18n::t(ui, "When results would land on cells that hold data:"));
+     let mut rule = ed.draft.output.on_conflict;
+     for (r, label) in [
+         (OnConflict::Ask, "Ask (overwrite, shift down or shift right)"),
+@@ -2286,13 +2286,13 @@ fn output_tab(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, ed: &mut Editor)
+         (OnConflict::ShiftDown, "Shift the data down"),
+         (OnConflict::ShiftRight, "Shift the data right"),
+     ] {
+-        ui.radio_value(&mut rule, r, label);
++        ui.radio_value(&mut rule, r, crate::i18n::t(ui, label));
+     }
+     if rule != ed.draft.output.on_conflict {
+         ed.draft.output.on_conflict = rule;
+         ed.dirty = true;
+     }
+-    ui.label(egui::RichText::new("Agents and other programs that run the macro get an error instead of the question.").small().color(t.text_dim));
++    ui.label(egui::RichText::new(crate::i18n::t(ui, "Agents and other programs that run the macro get an error instead of the question.")).small().color(t.text_dim));
+     if !ed.draft.permissions.is_empty() {
+         ui.add_space(6.0);
+         ui.label(format!("May use files through: {}", ed.draft.permissions.join(", ")));
+diff --git a/crates/ui-egui/src/macro_ui.rs b/crates/ui-egui/src/macro_ui.rs
+index 218a97edce6f0ca93e7b51f517e4dd7f04cfd0e1..8717f80c7b56c67b616ba3d05f14a8309f2c177a 100644
+--- a/crates/ui-egui/src/macro_ui.rs
++++ b/crates/ui-egui/src/macro_ui.rs
+@@ -216,7 +216,7 @@ pub fn question_box(app: &mut SheetApp, ctx: &egui::Context) {
+         ui.add(egui::Label::new(&q.text).wrap());
+         ui.add_space(8.0);
+         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-            if ui.button("Cancel").clicked() || crate::framework::escape_pressed(ui.ctx()) {
++            if ui.button(crate::i18n::t(ui, "Cancel")).clicked() || crate::framework::escape_pressed(ui.ctx()) {
+                 answer = Some(None);
+             }
+             // Right to left: list the choices reversed, so the first one ends up next to Cancel
+@@ -264,7 +264,7 @@ pub fn status(app: &mut SheetApp, ui: &mut Ui) {
+         if app.macros.editor.is_none() {
+             let show =
+                 ui.add(egui::Button::new(egui::RichText::new(app.ui.language.tr("Show")).font(theme::ui_font(12.0))).min_size(vec2(40.0, 18.0)));
+-            if show.on_hover_text("Open the macro in the step editor").clicked() {
++            if show.on_hover_text(crate::i18n::t(ui, "Open the macro in the step editor")).clicked() {
+                 app.open_dialog("macroEditor", json!({"macro": name}));
+             }
+         }
+@@ -276,7 +276,7 @@ pub fn status(app: &mut SheetApp, ui: &mut Ui) {
+     let text = format!("{} · {n} step{}", app.ui.language.tr("Recording"), if n == 1 { "" } else { "s" });
+     ui.label(egui::RichText::new(text).font(theme::ui_font(12.5)).color(t.text));
+     let stop = ui.add(egui::Button::new(egui::RichText::new(app.ui.language.tr("Stop")).font(theme::ui_font(12.0))).min_size(vec2(40.0, 18.0)));
+-    if stop.on_hover_text("Stop recording and save the macro").clicked() {
++    if stop.on_hover_text(crate::i18n::t(ui, "Stop recording and save the macro")).clicked() {
+         stop_recording(app);
+     }
+ }
+@@ -403,8 +403,8 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+         .is_some_and(|items| items.iter().any(|it| it.get("trusted").and_then(Json::as_bool) == Some(false)));
+     if untrusted {
+         ui.horizontal(|ui| {
+-            ui.weak("Scripts in this workbook came from a file and are disabled.");
+-            if ui.button("Trust Scripts").on_hover_text("Let this workbook's scripts run for the rest of this session").clicked() {
++            ui.weak(crate::i18n::t(ui, "Scripts in this workbook came from a file and are disabled."));
++            if ui.button(crate::i18n::t(ui, "Trust Scripts")).on_hover_text(crate::i18n::t(ui, "Let this workbook's scripts run for the rest of this session")).clicked() {
+                 let _ = app.run("automate.trustScripts", json!({"trusted": true}));
+                 d.result = app.session.run("view.macros", json!({})).ok();
+             }
+@@ -418,7 +418,7 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+     ui.horizontal_top(|ui| {
+         ui.vertical(|ui| {
+             ui.set_width(330.0);
+-            let label = ui.label("Macro name:");
++            let label = ui.label(crate::i18n::t(ui, "Macro name:"));
+             if ui.add(egui::TextEdit::singleline(&mut name).desired_width(330.0).id_salt("macro_name")).labelled_by(label.id).changed() {
+                 kind = Kind::Macro;
+             }
+@@ -426,7 +426,7 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+                 ui.set_min_size(vec2(326.0, 200.0));
+                 egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                     if list.is_empty() {
+-                        ui.label(egui::RichText::new("This workbook has no scripts or macros.").italics().color(t.text_dim));
++                        ui.label(egui::RichText::new(crate::i18n::t(ui, "This workbook has no scripts or macros.")).italics().color(t.text_dim));
+                     }
+                     for e in &list {
+                         let label = match (e.kind, &e.shortcut) {
+@@ -454,30 +454,30 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+             let target = name.trim().to_string();
+             let found = list.iter().find(|e| e.kind == kind && e.name.eq_ignore_ascii_case(&target)).cloned();
+             let is_macro = found.as_ref().is_some_and(|e| e.kind == Kind::Macro);
+-            if ui.add_enabled(found.is_some(), egui::Button::new("Run").min_size(w)).clicked()
++            if ui.add_enabled(found.is_some(), egui::Button::new(crate::i18n::t(ui, "Run")).min_size(w)).clicked()
+                 && let Some(e) = &found
+             {
+                 *open = false;
+                 run_entry(app, e);
+             }
+             if ui
+-                .add_enabled(is_macro, egui::Button::new("Step Into").min_size(w))
+-                .on_hover_text("Open the macro in the step editor and stop before its first step")
++                .add_enabled(is_macro, egui::Button::new(crate::i18n::t(ui, "Step Into")).min_size(w))
++                .on_hover_text(crate::i18n::t(ui, "Open the macro in the step editor and stop before its first step"))
+                 .clicked()
+             {
+                 *open = false;
+                 app.open_dialog("macroEditor", json!({"macro": target, "debug": true}));
+             }
+-            if ui.add_enabled(is_macro, egui::Button::new("Edit").min_size(w)).clicked() {
++            if ui.add_enabled(is_macro, egui::Button::new(crate::i18n::t(ui, "Edit")).min_size(w)).clicked() {
+                 *open = false;
+                 app.open_dialog("macroEditor", json!({"macro": target}));
+             }
+             let free = !target.is_empty() && !list.iter().any(|e| e.kind == Kind::Macro && e.name.eq_ignore_ascii_case(&target));
+-            if ui.add_enabled(free, egui::Button::new("Create").min_size(w)).on_hover_text("Write a new macro with this name").clicked() {
++            if ui.add_enabled(free, egui::Button::new(crate::i18n::t(ui, "Create")).min_size(w)).on_hover_text(crate::i18n::t(ui, "Write a new macro with this name")).clicked() {
+                 *open = false;
+                 app.open_dialog("macroEditor", json!({"new": target}));
+             }
+-            if ui.add_enabled(found.is_some(), egui::Button::new("Delete").min_size(w)).clicked()
++            if ui.add_enabled(found.is_some(), egui::Button::new(crate::i18n::t(ui, "Delete")).min_size(w)).clicked()
+                 && let Some(e) = &found
+             {
+                 let (title, command, what) = match e.kind {
+@@ -493,7 +493,7 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+                     choices: vec![("Delete".into(), json!({}))],
+                 });
+             }
+-            if ui.add_enabled(is_macro, egui::Button::new("Options…").min_size(w)).clicked()
++            if ui.add_enabled(is_macro, egui::Button::new(crate::i18n::t(ui, "Options…")).min_size(w)).clicked()
+                 && let Some(e) = &found
+             {
+                 let key = e.shortcut.as_deref().and_then(parse_shortcut).map(String::from).unwrap_or_default();
+@@ -502,19 +502,19 @@ pub fn macros_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+                 d.values.insert("description".into(), json!(e.description));
+             }
+             ui.add_space(12.0);
+-            if ui.add(egui::Button::new("Cancel").min_size(w)).clicked() {
++            if ui.add(egui::Button::new(crate::i18n::t(ui, "Cancel")).min_size(w)).clicked() {
+                 *open = false;
+             }
+         });
+     });
+     ui.add_space(6.0);
+-    ui.label("Description");
++    ui.label(crate::i18n::t(ui, "Description"));
+     let desc = list.iter().find(|e| e.kind == kind && e.name.eq_ignore_ascii_case(name.trim())).map(|e| e.description.clone()).unwrap_or_default();
+     ui.label(egui::RichText::new(if desc.is_empty() { " ".to_string() } else { desc }).color(t.text_dim));
+     if vba {
+         ui.add_space(6.0);
+         ui.label(
+-            egui::RichText::new("This workbook also has a VBA project. Sheetvisor keeps it when you save but does not run it.").color(t.text_dim),
++            egui::RichText::new(crate::i18n::t(ui, "This workbook also has a VBA project. Sheetvisor keeps it when you save but does not run it.")).color(t.text_dim),
+         );
+     }
+     d.values.insert("name".into(), json!(name));
+@@ -536,7 +536,7 @@ fn options(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog) {
+     let name = d.values.get("name").and_then(Json::as_str).unwrap_or("").trim().to_string();
+     ui.label(egui::RichText::new(format!("Macro name: {name}")).strong());
+     ui.add_space(4.0);
+-    ui.label("Shortcut key:");
++    ui.label(crate::i18n::t(ui, "Shortcut key:"));
+     let mut key = d.values.get("shortcut").and_then(Json::as_str).unwrap_or("").to_string();
+     shortcut_field(ui, &mut key, "macro_shortcut");
+     let letter = parse_shortcut(&key);
+@@ -550,16 +550,16 @@ fn options(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog) {
+         ui.label(egui::RichText::new(c).color(Tokens::get(ui.ctx()).danger));
+     }
+     ui.add_space(4.0);
+-    let label = ui.label("Description:");
++    let label = ui.label(crate::i18n::t(ui, "Description:"));
+     let mut desc = d.values.get("description").and_then(Json::as_str).unwrap_or("").to_string();
+     ui.add(egui::TextEdit::multiline(&mut desc).desired_rows(3).desired_width(f32::INFINITY).id_salt("macro_description")).labelled_by(label.id);
+     ui.add_space(6.0);
+     let mut done = false;
+     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-        if ui.button("Cancel").clicked() {
++        if ui.button(crate::i18n::t(ui, "Cancel")).clicked() {
+             done = true;
+         }
+-        if ui.add_enabled(conflict.is_none(), egui::Button::new("OK")).clicked() {
++        if ui.add_enabled(conflict.is_none(), egui::Button::new(crate::i18n::t(ui, "OK"))).clicked() {
+             done = save_options(app, &name, letter, &desc);
+         }
+     });
+@@ -642,25 +642,25 @@ pub fn record_dialog(app: &mut SheetApp, ui: &mut Ui, d: &mut Dialog, open: &mut
+     let mut name = get(d, "name");
+     let mut key = get(d, "shortcut");
+     let mut desc = get(d, "description");
+-    let label = ui.label("Macro name:");
++    let label = ui.label(crate::i18n::t(ui, "Macro name:"));
+     ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).id_salt("record_name")).labelled_by(label.id);
+     ui.add_space(4.0);
+-    ui.label("Shortcut key:");
++    ui.label(crate::i18n::t(ui, "Shortcut key:"));
+     shortcut_field(ui, &mut key, "record_shortcut");
+     ui.add_space(4.0);
+-    let label = ui.label("Description:");
++    let label = ui.label(crate::i18n::t(ui, "Description:"));
+     ui.add(egui::TextEdit::multiline(&mut desc).desired_rows(3).desired_width(f32::INFINITY).id_salt("record_description")).labelled_by(label.id);
+-    ui.checkbox(&mut app.macros.relative, "Use Relative References");
++    ui.checkbox(&mut app.macros.relative, crate::i18n::t(ui, "Use Relative References"));
+     let problem = record_problem(app, &name, &key);
+     if let Some(p) = &problem {
+         ui.label(egui::RichText::new(p).color(Tokens::get(ui.ctx()).danger));
+     }
+     ui.add_space(6.0);
+     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-        if ui.button("Cancel").clicked() {
++        if ui.button(crate::i18n::t(ui, "Cancel")).clicked() {
+             *open = false;
+         }
+-        if ui.add_enabled(problem.is_none(), egui::Button::new("OK")).clicked() {
++        if ui.add_enabled(problem.is_none(), egui::Button::new(crate::i18n::t(ui, "OK"))).clicked() {
+             let mut p = json!({"name": name.trim(), "description": desc, "relative": app.macros.relative});
+             if !key.trim().is_empty() {
+                 p["shortcut"] = json!(key.trim());
+diff --git a/crates/ui-egui/src/panes.rs b/crates/ui-egui/src/panes.rs
+index 1e9544da541b30388112a806a4bf8f4c5dd734a7..2127660d895d16a99d6ead2f44a5f9f6f8b36acf 100644
+--- a/crates/ui-egui/src/panes.rs
++++ b/crates/ui-egui/src/panes.rs
+@@ -58,7 +58,7 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
+     let Some(sh) = d.wb.active() else { return };
+     let list: Vec<(String, gridcraft_engine::model::Comment)> = sh.comments.iter().map(|(c, m)| (c.a1(), m.clone())).collect();
+     if list.is_empty() {
+-        ui.label(egui::RichText::new("No comments on this sheet yet. Select a cell and choose New Comment.").italics());
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "No comments on this sheet yet. Select a cell and choose New Comment.")).italics());
+     }
+     let t = crate::theme::Tokens::get(ui.ctx());
+     for (cell, c) in list {
+@@ -76,7 +76,7 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
+                     }
+                     ui.label(egui::RichText::new(&c.author).color(t.text_dim));
+                     if c.resolved {
+-                        ui.label(egui::RichText::new("Resolved").small().color(t.accent));
++                        ui.label(egui::RichText::new(crate::i18n::t(ui, "Resolved")).small().color(t.accent));
+                     }
+                 });
+                 ui.label(&c.text);
+@@ -89,14 +89,14 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
+                 // a field sized by a guess wider than the row pushes the resizable pane wider every frame.
+                 ui.horizontal(|ui| {
+                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-                        if ui.small_button("Delete").clicked() {
++                        if ui.small_button(crate::i18n::t(ui, "Delete")).clicked() {
+                             app.run_or_alert("review.deleteComment", json!({"cell": cell}));
+                         }
+                         if ui.small_button(if c.resolved { "Reopen" } else { "Resolve" }).clicked() {
+                             app.run_or_alert("review.resolveComment", json!({"cell": cell, "resolved": !c.resolved}));
+                         }
+-                        let send = ui.small_button("Send").clicked();
+-                        let r = ui.add(egui::TextEdit::singleline(&mut draft).hint_text("Reply…").desired_width(ui.available_width()));
++                        let send = ui.small_button(crate::i18n::t(ui, "Send")).clicked();
++                        let r = ui.add(egui::TextEdit::singleline(&mut draft).hint_text(crate::i18n::t(ui, "Reply…")).desired_width(ui.available_width()));
+                         if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) || send) && !draft.is_empty() {
+                             app.run_or_alert("review.replyComment", json!({"cell": cell, "text": draft}));
+                             draft.clear();
+@@ -111,7 +111,7 @@ fn comments(app: &mut SheetApp, ui: &mut Ui) {
+ 
+ /// Adds the active cell, lists watch values and formulas, and removes watched entries.
+ fn watch(app: &mut SheetApp, ui: &mut Ui) {
+-    if ui.button("Add Watch (active cell)").clicked()
++    if ui.button(crate::i18n::t(ui, "Add Watch (active cell)")).clicked()
+         && let Some(d) = app.session.active()
+         && let Some(sh) = d.wb.active()
+     {
+@@ -120,9 +120,9 @@ fn watch(app: &mut SheetApp, ui: &mut Ui) {
+     }
+     let list = app.session.run("formulas.watchWindow", json!({})).unwrap_or(Json::Null);
+     egui::Grid::new("watch_grid").striped(true).num_columns(4).show(ui, |ui| {
+-        ui.strong("Cell");
+-        ui.strong("Value");
+-        ui.strong("Formula");
++        ui.strong(crate::i18n::t(ui, "Cell"));
++        ui.strong(crate::i18n::t(ui, "Value"));
++        ui.strong(crate::i18n::t(ui, "Formula"));
+         ui.label("");
+         ui.end_row();
+         for w in list.as_array().cloned().unwrap_or_default() {
+@@ -143,7 +143,7 @@ fn selection(app: &mut SheetApp, ui: &mut Ui) {
+     let list = app.session.run("arrange.selectionPane", json!({})).unwrap_or(Json::Null);
+     let items = list.as_array().cloned().unwrap_or_default();
+     if items.is_empty() {
+-        ui.label(egui::RichText::new("There are no shapes, pictures or charts on this sheet.").italics());
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "There are no shapes, pictures or charts on this sheet.")).italics());
+     }
+     for it in items.iter().rev() {
+         let kind = it["kind"].as_str().unwrap_or("").to_string();
+@@ -154,10 +154,10 @@ fn selection(app: &mut SheetApp, ui: &mut Ui) {
+             if ui.selectable_label(sel, it["name"].as_str().unwrap_or("")).clicked() {
+                 app.selected_object = obj;
+             }
+-            if ui.small_button("▲").on_hover_text("Bring Forward").clicked() {
++            if ui.small_button("▲").on_hover_text(crate::i18n::t(ui, "Bring Forward")).clicked() {
+                 app.run_or_alert("arrange.bringForward", json!({"kind": kind, "id": id}));
+             }
+-            if ui.small_button("▼").on_hover_text("Send Backward").clicked() {
++            if ui.small_button("▼").on_hover_text(crate::i18n::t(ui, "Send Backward")).clicked() {
+                 app.run_or_alert("arrange.sendBackward", json!({"kind": kind, "id": id}));
+             }
+             if crate::widgets::icon_button(ui, crate::icons::Icon::Close, Tokens::get(ui.ctx()).text_dim, "Delete", vec2(18.0, 18.0)).clicked() {
+@@ -170,22 +170,22 @@ fn selection(app: &mut SheetApp, ui: &mut Ui) {
+ /// Draws the chart format pane: title, type, legend, elements/axis titles, series colors, palettes/layouts and size.
+ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
+     let Some(id) = app.selected_chart() else {
+-        ui.label(egui::RichText::new("Select a chart to format it.").italics());
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "Select a chart to format it.")).italics());
+         return;
+     };
+     let Some(chart) = app.session.active().and_then(|d| d.wb.active().and_then(|s| s.charts.iter().find(|c| c.id == id).cloned())) else {
+-        ui.label("The chart no longer exists.");
++        ui.label(crate::i18n::t(ui, "The chart no longer exists."));
+         return;
+     };
+     let theme = app.session.active().map(|d| d.wb.theme.clone()).unwrap_or_default();
+     let lang = crate::i18n::current(ui.ctx());
+-    ui.collapsing("Chart Title", |ui| {
++    ui.collapsing(crate::i18n::t(ui, "Chart Title"), |ui| {
+         let field = egui::Id::unique(("gridcraft.chart_title", id));
+         if let Some(title) = crate::widgets::committed_text(ui, field, chart.title.as_deref().unwrap_or(""), None) {
+             app.run_or_alert("chart.set", json!({"chart": id, "title": title}));
+         }
+     });
+-    ui.collapsing("Chart Type", |ui| {
++    ui.collapsing(crate::i18n::t(ui, "Chart Type"), |ui| {
+         ui.horizontal_wrapped(|ui| {
+             for (l, k, s) in [
+                 ("Column", "column", ""),
+@@ -207,7 +207,7 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
+                 ("Radar", "radar", ""),
+             ] {
+                 let cur = chart.kind == gridcraft_engine::cmd::insert::chart_kind(k, s);
+-                if ui.selectable_label(cur, l).clicked() {
++                if ui.selectable_label(cur, crate::i18n::t(ui, l)).clicked() {
+                     app.run_or_alert("chart.set", json!({"chart": id, "type": k, "subtype": s}));
+                 }
+             }
+@@ -227,48 +227,48 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
+             }
+         }
+     });
+-    ui.collapsing("Legend", |ui| {
++    ui.collapsing(crate::i18n::t(ui, "Legend"), |ui| {
+         ui.horizontal(|ui| {
+             for (l, v) in [("None", "none"), ("Bottom", "bottom"), ("Top", "top"), ("Left", "left"), ("Right", "right")] {
+                 let cur = format!("{:?}", chart.legend).eq_ignore_ascii_case(v);
+-                if ui.selectable_label(cur, l).clicked() {
++                if ui.selectable_label(cur, crate::i18n::t(ui, l)).clicked() {
+                     app.run_or_alert("chart.set", json!({"chart": id, "legend": v}));
+                 }
+             }
+         });
+     });
+-    ui.collapsing("Elements", |ui| {
++    ui.collapsing(crate::i18n::t(ui, "Elements"), |ui| {
+         let mut dl = chart.data_labels;
+-        if ui.checkbox(&mut dl, "Data Labels").changed() {
++        if ui.checkbox(&mut dl, crate::i18n::t(ui, "Data Labels")).changed() {
+             app.run_or_alert("chart.set", json!({"chart": id, "dataLabels": dl}));
+         }
+         let mut gl = chart.gridlines;
+-        if ui.checkbox(&mut gl, "Gridlines").changed() {
++        if ui.checkbox(&mut gl, crate::i18n::t(ui, "Gridlines")).changed() {
+             app.run_or_alert("chart.set", json!({"chart": id, "gridlines": gl}));
+         }
+         ui.horizontal(|ui| {
+-            ui.label("Horizontal axis title:");
++            ui.label(crate::i18n::t(ui, "Horizontal axis title:"));
+             let field = egui::Id::unique(("gridcraft.chart_x_title", id));
+             if let Some(xt) = crate::widgets::committed_text(ui, field, chart.x_title.as_deref().unwrap_or(""), None) {
+                 app.run_or_alert("chart.set", json!({"chart": id, "xTitle": if xt.is_empty() { Json::Null } else { json!(xt) }}));
+             }
+         });
+         ui.horizontal(|ui| {
+-            ui.label("Vertical axis title:");
++            ui.label(crate::i18n::t(ui, "Vertical axis title:"));
+             let field = egui::Id::unique(("gridcraft.chart_y_title", id));
+             if let Some(yt) = crate::widgets::committed_text(ui, field, chart.y_title.as_deref().unwrap_or(""), None) {
+                 app.run_or_alert("chart.set", json!({"chart": id, "yTitle": if yt.is_empty() { Json::Null } else { json!(yt) }}));
+             }
+         });
+     });
+-    ui.collapsing("Data Table", |ui| {
++    ui.collapsing(crate::i18n::t(ui, "Data Table"), |ui| {
+         let supported = chart.supports_data_table();
+         let mut on = chart.data_table.is_some();
+         if ui.add_enabled(supported, egui::Checkbox::new(&mut on, "Show Data Table")).changed() {
+             app.run_or_alert("chart.set", json!({"chart": id, "dataTable": on}));
+         }
+         if !supported {
+-            ui.label("Available for column, bar, line, area and compatible combo charts.");
++            ui.label(crate::i18n::t(ui, "Available for column, bar, line, area and compatible combo charts."));
+         }
+         if let Some(table) = &chart.data_table {
+             for (label, key, mut value) in [
+@@ -277,13 +277,13 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
+                 ("Vertical Borders", "dataTableVerticalBorder", table.vertical_border),
+                 ("Outline", "dataTableOutline", table.outline),
+             ] {
+-                if ui.checkbox(&mut value, label).changed() {
++                if ui.checkbox(&mut value, crate::i18n::t(ui, label)).changed() {
+                     app.run_or_alert("chart.set", json!({"chart": id, key: value}));
+                 }
+             }
+         }
+     });
+-    ui.collapsing("Series", |ui| {
++    ui.collapsing(crate::i18n::t(ui, "Series"), |ui| {
+         let data = app.session.active().map(|d| gridcraft_chart::resolve(&d.wb, d.wb.active_sheet(), &chart));
+         for (i, s) in chart.series.iter().enumerate() {
+             let name = data.as_ref().and_then(|d| d.series.get(i)).map(|x| x.name.clone()).unwrap_or_else(|| format!("Series {}", i + 1));
+@@ -294,7 +294,7 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
+                 ui.painter().rect_filled(r, 2.0, col);
+                 ui.label(&name);
+                 ui.label(egui::RichText::new(&s.values).small().color(crate::theme::Tokens::get(ui.ctx()).text_dim));
+-                ui.menu_button("Fill…", |ui| {
++                ui.menu_button(crate::i18n::t(ui, "Fill…"), |ui| {
+                     if let Some(c) = crate::widgets::color_palette_fixed(ui, &theme.colors, "Automatic") {
+                         app.run_or_alert(
+                             "chart.formatSelection",
+@@ -306,23 +306,23 @@ fn format_chart(app: &mut SheetApp, ui: &mut Ui) {
+             });
+         }
+     });
+-    ui.collapsing("Colors & Layout", |ui| {
++    ui.collapsing(crate::i18n::t(ui, "Colors & Layout"), |ui| {
+         ui.horizontal_wrapped(|ui| {
+             for p in ["colorful", "monochrome", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"] {
+-                if ui.button(p).clicked() {
++                if ui.button(crate::i18n::t(ui, p)).clicked() {
+                     app.run_or_alert("chart.changeColors", json!({"chart": id, "palette": p}));
+                 }
+             }
+         });
+         ui.horizontal(|ui| {
+             for n in 1..=6 {
+-                if ui.button(format!("Layout {n}")).clicked() {
++                if ui.button(crate::i18n::current(ui.ctx()).tr_fill("Layout {n}", &[("n", &n.to_string())])).clicked() {
+                     app.run_or_alert("chart.quickLayout", json!({"chart": id, "layout": n}));
+                 }
+             }
+         });
+     });
+-    ui.collapsing("Size", |ui| {
++    ui.collapsing(crate::i18n::t(ui, "Size"), |ui| {
+         // Keep the value being typed or dragged between frames; reloading it from the chart every frame threw the edit away.
+         let draft = egui::Id::unique(("gridcraft.chart_size_draft", id));
+         let current = (chart.anchor.width, chart.anchor.height);
+diff --git a/crates/ui-egui/src/quick_analysis.rs b/crates/ui-egui/src/quick_analysis.rs
+index 50cd7fcb7a57378988608a98531bc5222b196e9f..d14703b00462c51d1e45b92cb1c8b3fea3593e0a 100644
+--- a/crates/ui-egui/src/quick_analysis.rs
++++ b/crates/ui-egui/src/quick_analysis.rs
+@@ -233,7 +233,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui, geo: &Geo, sh: &Sheet) {
+             let name = lang.tr("Quick Analysis (Ctrl+Q)");
+             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, name));
+             focused = resp.has_focus();
+-            clicked = resp.on_hover_text(name).clicked();
++            clicked = resp.on_hover_text(crate::i18n::t(ui, name)).clicked();
+         });
+         keyboard_in_popup = focused;
+         if clicked {
+diff --git a/crates/ui-egui/src/ribbon/automate.rs b/crates/ui-egui/src/ribbon/automate.rs
+index af1cf8c409e755af8525b041bd750f407fe31f12..0d75b65345f3648d687ce404f0bb611d4a4a1791 100644
+--- a/crates/ui-egui/src/ribbon/automate.rs
++++ b/crates/ui-egui/src/ribbon/automate.rs
+@@ -55,7 +55,7 @@ pub(super) fn automate(app: &mut SheetApp, ui: &mut Ui) {
+             ui.separator();
+         }
+         if macros.is_empty() {
+-            ui.label(egui::RichText::new("No macros in this workbook").italics().color(t.text_dim));
++            ui.label(egui::RichText::new(crate::i18n::t(ui, "No macros in this workbook")).italics().color(t.text_dim));
+         }
+         for (n, desc, _) in macros.iter().take(30) {
+             let r = ui.add(egui::Button::new(n.as_str()).frame(false).min_size(vec2(200.0, 22.0)));
+diff --git a/crates/ui-egui/src/ribbon/contextual.rs b/crates/ui-egui/src/ribbon/contextual.rs
+index 89e3eb39f5fb9afff82f0f12b7362a8e666d186b..b33bf4bff40ac1c056f204f67d33e89ea20c2b0d 100644
+--- a/crates/ui-egui/src/ribbon/contextual.rs
++++ b/crates/ui-egui/src/ribbon/contextual.rs
+@@ -12,7 +12,7 @@ pub(super) fn table_design(app: &mut SheetApp, ui: &mut Ui) {
+         return;
+     };
+     ui.vertical(|ui| {
+-        ui.label(egui::RichText::new("Table Name:").small());
++        ui.label(egui::RichText::new(crate::i18n::t(ui, "Table Name:")).small());
+         let field = egui::Id::unique(("gridcraft.table_name", &tname));
+         if let Some(name) = crate::widgets::committed_text(ui, field, &tname, Some(120.0))
+             && name != tname
+@@ -48,7 +48,7 @@ pub(super) fn table_design(app: &mut SheetApp, ui: &mut Ui) {
+             ("Banded Rows", "table.bandedRows", banded),
+         ] {
+             let mut on = v;
+-            if ui.checkbox(&mut on, label).changed() {
++            if ui.checkbox(&mut on, crate::i18n::t(ui, label)).changed() {
+                 act(app, cmd, json!({"table": tname, "on": on}));
+             }
+         }
+@@ -60,7 +60,7 @@ pub(super) fn table_design(app: &mut SheetApp, ui: &mut Ui) {
+             ("Banded Columns", "table.bandedColumns", banded_c),
+         ] {
+             let mut on = v;
+-            if ui.checkbox(&mut on, label).changed() {
++            if ui.checkbox(&mut on, crate::i18n::t(ui, label)).changed() {
+                 act(app, cmd, json!({"table": tname, "on": on}));
+             }
+         }
+@@ -93,7 +93,7 @@ fn table_style_strip(app: &mut SheetApp, ui: &mut Ui, tname: &str, current: &str
+                 if resp.hovered() {
+                     ui.painter().rect_stroke(r.expand(1.0), 2.0, Stroke::new(2.0, Color32::from_rgb(0xE8, 0x7D, 0x2B)), StrokeKind::Outside);
+                 }
+-                if resp.on_hover_text(name).clicked() {
++                if resp.on_hover_text(crate::i18n::t(ui, name)).clicked() {
+                     clicked = Some(name);
+                 }
+             }
+@@ -164,7 +164,7 @@ pub(super) fn chart_design(app: &mut SheetApp, ui: &mut Ui) {
+             ("Funnel", "funnel", ""),
+             ("Treemap", "treemap", ""),
+         ] {
+-            if ui.button(label).clicked() {
++            if ui.button(crate::i18n::t(ui, label)).clicked() {
+                 act(app, "chart.set", json!({"chart": id, "type": k, "subtype": s}));
+             }
+         }
+diff --git a/crates/ui-egui/src/ribbon/controls.rs b/crates/ui-egui/src/ribbon/controls.rs
+index 3b8e252f4262c84f655aba6ec51078acb0068ddd..cc9c468f4d7dccfa2dd69d0cd9019f40293bd663 100644
+--- a/crates/ui-egui/src/ribbon/controls.rs
++++ b/crates/ui-egui/src/ribbon/controls.rs
+@@ -155,7 +155,7 @@ fn combo_head(ui: &mut Ui, text: Option<(&mut String, egui::Id)>, open_now: bool
+     }
+     let mut lower = String::new();
+     if let Some((text, text_id)) = text {
+-        let te = ui.add(egui::TextEdit::singleline(text).id(text_id).desired_width(220.0).hint_text("Type to filter…"));
++        let te = ui.add(egui::TextEdit::singleline(text).id(text_id).desired_width(220.0).hint_text(crate::i18n::t(ui, "Type to filter…")));
+         if open_now && !te.has_focus() {
+             ui.ctx().memory_mut(|m| m.request_focus(text_id));
+             // Select all once focus lands so typing replaces the filter.
+diff --git a/crates/ui-egui/src/ribbon/galleries.rs b/crates/ui-egui/src/ribbon/galleries.rs
+index 77ea4b85c480bd6733577d397011b64ffbc60b68..3344a6c37fcf6312ea476d4be13f7815282538b4 100644
+--- a/crates/ui-egui/src/ribbon/galleries.rs
++++ b/crates/ui-egui/src/ribbon/galleries.rs
+@@ -15,7 +15,7 @@ pub(super) fn table_gallery(app: &mut SheetApp, ui: &mut Ui, cmd: &str) {
+                 if resp.hovered() {
+                     ui.painter().rect_stroke(r.expand(1.5), 2.0, Stroke::new(2.0, Tokens::get(ui.ctx()).cat(Cat::Orange)), StrokeKind::Outside);
+                 }
+-                if resp.on_hover_text(&name).clicked() {
++                if resp.on_hover_text(crate::i18n::t(ui, &name)).clicked() {
+                     act(app, cmd, json!({"style": name}));
+                     ui.close();
+                 }
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index c9c8a49a6db70bb056069a4bb3f144d0c5d2e594..47e40e1cf55b0ea9d499a103f3975289f2ec8240 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -189,7 +189,7 @@ pub(super) fn home(app: &mut SheetApp, ui: &mut Ui) {
+                     }
+                 }
+                 ui.separator();
+-                let more = ui.button("More Borders…");
++                let more = ui.button(crate::i18n::t(ui, "More Borders…"));
+                 if let Some(sequence) = keytip_table::item_letter(&prefix, "dialog:formatCells") {
+                     keytip(app, ui, sequence, egui::pos2(more.rect.right() - 10.0, more.rect.center().y));
+                 }
+@@ -703,23 +703,23 @@ fn number_combo(app: &mut SheetApp, ui: &mut Ui, st: &Style) {
+ 
+ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
+     let lang = app.ui.language;
+-    ui.menu_button("Highlight Cells Rules", |ui| {
++    ui.menu_button(crate::i18n::t(ui, "Highlight Cells Rules"), |ui| {
+         for (label, op) in [("Greater Than…", "greater"), ("Less Than…", "less"), ("Between…", "between"), ("Equal To…", "equal")] {
+-            if ui.button(label).clicked() {
++            if ui.button(crate::i18n::t(ui, label)).clicked() {
+                 app.open_dialog("cfQuick", json!({"type": "cellIs", "operator": op, "title": label}));
+             }
+         }
+-        if ui.button("Text that Contains…").clicked() {
++        if ui.button(crate::i18n::t(ui, "Text that Contains…")).clicked() {
+             app.open_dialog("cfQuick", json!({"type": "containsText", "title": "Text that Contains"}));
+         }
+-        if ui.button("A Date Occurring…").clicked() {
++        if ui.button(crate::i18n::t(ui, "A Date Occurring…")).clicked() {
+             app.open_dialog("cfQuick", json!({"type": "timePeriod", "title": "A Date Occurring"}));
+         }
+-        if ui.button("Duplicate Values…").clicked() {
++        if ui.button(crate::i18n::t(ui, "Duplicate Values…")).clicked() {
+             act(app, "home.conditionalFormat", json!({"rule": {"type": "duplicate"}}));
+         }
+     });
+-    ui.menu_button("Top/Bottom Rules", |ui| {
++    ui.menu_button(crate::i18n::t(ui, "Top/Bottom Rules"), |ui| {
+         menu_items(
+             app,
+             ui,
+@@ -733,16 +733,16 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
+             ],
+         );
+     });
+-    ui.menu_button("Data Bars", |ui| {
++    ui.menu_button(crate::i18n::t(ui, "Data Bars"), |ui| {
+         for (label, c) in
+             [("Blue", "#638EC6"), ("Green", "#63BE7B"), ("Red", "#F8696B"), ("Orange", "#FFB628"), ("Light Blue", "#008AEF"), ("Purple", "#D6007B")]
+         {
+-            if ui.button(label).clicked() {
++            if ui.button(crate::i18n::t(ui, label)).clicked() {
+                 act(app, "home.conditionalFormat", json!({"rule": {"type": "dataBar", "color": c}}));
+             }
+         }
+     });
+-    ui.menu_button("Color Scales", |ui| {
++    ui.menu_button(crate::i18n::t(ui, "Color Scales"), |ui| {
+         for (label, cols) in [
+             ("Green - Yellow - Red", vec!["#63BE7B", "#FFEB84", "#F8696B"]),
+             ("Red - Yellow - Green", vec!["#F8696B", "#FFEB84", "#63BE7B"]),
+@@ -751,7 +751,7 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
+             ("White - Green", vec!["#FCFCFF", "#63BE7B"]),
+             ("White - Red", vec!["#FCFCFF", "#F8696B"]),
+         ] {
+-            if ui.button(label).clicked() {
++            if ui.button(crate::i18n::t(ui, label)).clicked() {
+                 act(app, "home.conditionalFormat", json!({"rule": {"type": "colorScale", "colors": cols}}));
+             }
+         }
+@@ -760,7 +760,7 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
+             app.open_dialog("newFormattingRule", json!({"style": "3color"}));
+         }
+     });
+-    ui.menu_button("Icon Sets", |ui| {
++    ui.menu_button(crate::i18n::t(ui, "Icon Sets"), |ui| {
+         for (label, set) in [
+             ("3 Arrows", "3Arrows"),
+             ("3 Traffic Lights", "3TrafficLights1"),
+@@ -769,16 +769,16 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
+             ("5 Arrows", "5Arrows"),
+             ("5 Quarters", "5Quarters"),
+         ] {
+-            if ui.button(label).clicked() {
++            if ui.button(crate::i18n::t(ui, label)).clicked() {
+                 act(app, "home.conditionalFormat", json!({"rule": {"type": "iconSet", "set": set}}));
+             }
+         }
+     });
+     ui.separator();
+-    if ui.button("New Rule…").clicked() {
++    if ui.button(crate::i18n::t(ui, "New Rule…")).clicked() {
+         app.open_dialog("newFormattingRule", json!({}));
+     }
+-    ui.menu_button("Clear Rules", |ui| {
++    ui.menu_button(crate::i18n::t(ui, "Clear Rules"), |ui| {
+         menu_items(
+             app,
+             ui,
+@@ -788,7 +788,7 @@ fn cf_menu(app: &mut SheetApp, ui: &mut Ui) {
+             ],
+         );
+     });
+-    if ui.button("Manage Rules…").clicked() {
++    if ui.button(crate::i18n::t(ui, "Manage Rules…")).clicked() {
+         app.open_dialog("manageRules", json!({}));
+     }
+ }
+diff --git a/crates/ui-egui/src/ribbon/insert.rs b/crates/ui-egui/src/ribbon/insert.rs
+index d1f21af778c4ba0a7104479177b1d04f68e79a89..4a8717e981b9b865af0d15269ee5afe7224f85a5 100644
+--- a/crates/ui-egui/src/ribbon/insert.rs
++++ b/crates/ui-egui/src/ribbon/insert.rs
+@@ -21,7 +21,7 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
+     pic.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Pictures"));
+     egui::Popup::menu(&pic).show(|ui| {
+         for (label, placement) in [("Place in Cell", "cell"), ("Place over Cells", "overCells")] {
+-            if ui.button(label).clicked() {
++            if ui.button(crate::i18n::t(ui, label)).clicked() {
+                 app.open_dialog("insertPicture", json!({"placement": placement}));
+                 ui.close();
+             }
+@@ -39,7 +39,7 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
+             ("Arrow", "arrow"),
+             ("Text Box", "textBox"),
+         ] {
+-            if ui.button(label).clicked() {
++            if ui.button(crate::i18n::t(ui, label)).clicked() {
+                 act(app, "insert.shape", json!({"kind": kind}));
+             }
+         }
+@@ -55,7 +55,7 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
+                     ui.painter().rect_filled(r, 4.0, Tokens::get(ui.ctx()).hover);
+                 }
+                 icons::paint(ui.painter(), r.shrink(6.0), *icon, Tokens::get(ui.ctx()).text);
+-                if resp.on_hover_text(*name).clicked() {
++                if resp.on_hover_text(crate::i18n::t(ui, *name)).clicked() {
+                     act(app, "insert.icons", json!({"name": name}));
+                     ui.close();
+                 }
+@@ -110,7 +110,7 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
+                 let forced_c = invoke(app, cid);
+                 egui::Popup::menu(&r).open_memory(popup_command(forced_c, r.clicked())).show(|ui| {
+                     for (label, k, s) in &subs {
+-                        if ui.button(*label).clicked() {
++                        if ui.button(crate::i18n::t(ui, *label)).clicked() {
+                             act(app, "insert.chart", json!({"type": k, "subtype": s}));
+                         }
+                     }
+@@ -146,7 +146,7 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
+                 let forced_c = invoke(app, cid);
+                 egui::Popup::menu(&r).open_memory(popup_command(forced_c, r.clicked())).show(|ui| {
+                     for (label, k, s) in &subs {
+-                        if ui.button(*label).clicked() {
++                        if ui.button(crate::i18n::t(ui, *label)).clicked() {
+                             act(app, "insert.chart", json!({"type": k, "subtype": s}));
+                         }
+                     }
+@@ -163,7 +163,7 @@ pub(super) fn insert(app: &mut SheetApp, ui: &mut Ui) {
+     anchor_keytip(app, ui, &sp, &["dialog:sparkline"]);
+     egui::Popup::menu(&sp).show(|ui| {
+         for (label, kind) in [("Line", "line"), ("Column", "column"), ("Win/Loss", "winLoss")] {
+-            if ui.button(label).clicked() {
++            if ui.button(crate::i18n::t(ui, label)).clicked() {
+                 app.open_dialog("sparkline", json!({"type": kind}));
+             }
+         }
+diff --git a/crates/ui-egui/src/ribbon/title_bar.rs b/crates/ui-egui/src/ribbon/title_bar.rs
+index 94cb6eb3ade79a74a681d46e1a194ea1dade79eb..653193f3c13b724e3684913449897a4fe3fc6bb4 100644
+--- a/crates/ui-egui/src/ribbon/title_bar.rs
++++ b/crates/ui-egui/src/ribbon/title_bar.rs
+@@ -80,10 +80,10 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
+                     Vec::new()
+                 };
+                 if labels.is_empty() {
+-                    ui.label("Can't Undo");
++                    ui.label(crate::i18n::t(ui, "Can't Undo"));
+                 }
+                 for (i, l) in labels.iter().enumerate() {
+-                    if ui.button(format!("Undo {l}")).clicked() {
++                    if ui.button(app.ui.language.tr_fill("Undo {action}", &[("action", app.ui.language.tr(l))])).clicked() {
+                         app.run_or_alert("edit.undo", json!({"steps": i + 1}));
+                     }
+                 }
+@@ -102,12 +102,12 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
+                     ("Sort A to Z", "data.sortAscending"),
+                     ("Calculate Now", "formulas.calculateNow"),
+                 ] {
+-                    if ui.button(label).clicked() {
++                    if ui.button(crate::i18n::t(ui, label)).clicked() {
+                         app.run_or_alert(id, json!({}));
+                     }
+                 }
+-                if ui.button("Print…").clicked() {
+-                    app.print_now(json!({}));
++                if ui.button(crate::i18n::t(ui, "Print…")).clicked() {
++                    if app.hosted() { app.open_backstage(crate::backstage::Page::Print) } else { app.print_now(json!({})) }
+                 }
+             });
+             let left_end = ui.min_rect().right();
+@@ -123,14 +123,14 @@ pub fn title_bar(app: &mut SheetApp, ui: &mut Ui) {
+                 }
+                 let share = small_button(ui, Icon::Share, "Share", "Share: export or save a copy", true);
+                 egui::Popup::menu(&share).show(|ui| {
+-                    if ui.button("Export as PDF…").clicked() {
++                    if ui.button(crate::i18n::t(ui, "Export as PDF…")).clicked() {
+                         app.run_or_alert("file.exportPdf", json!({}));
+                     }
+                     for (label, fmt) in
+                         [("Save a Copy as Excel Workbook (.xlsx)…", "xlsx"), ("Export as CSV…", "csv"), ("Export as Web Page (.html)…", "html")]
+                     {
+-                        if ui.button(label).clicked() {
+-                            app.open_dialog("saveCopy", json!({"format": fmt}));
++                        if ui.button(crate::i18n::t(ui, label)).clicked() {
++                            save_a_copy(app, fmt);
+                         }
+                     }
+                 });
+diff --git a/crates/ui-egui/src/tabs.rs b/crates/ui-egui/src/tabs.rs
+index 2c2572bf27079a768573aaa569197b8e530bee61..ff4ff8c44b27c6a701c532990e5268f8a5f3e4a2 100644
+--- a/crates/ui-egui/src/tabs.rs
++++ b/crates/ui-egui/src/tabs.rs
+@@ -429,7 +429,7 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
+                 if let Some(d) = app.session.active() {
+                     if d.wb.vba_project.is_some() {
+                         ui.add_space(12.0);
+-                        text(ui, egui::RichText::new("Macros preserved (not executed)").font(theme::ui_font(12.5)).color(t.danger));
++                        text(ui, egui::RichText::new(crate::i18n::t(ui, "Macros preserved (not executed)")).font(theme::ui_font(12.5)).color(t.danger));
+                     }
+                     if d.wb.calc.mode == gridcraft_engine::model::CalcMode::Manual {
+                         ui.add_space(12.0);
+@@ -494,7 +494,7 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
+                             ui.painter().rect_filled(r, 3.0, t.hover);
+                         }
+                         icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), icon, t.text_dim);
+-                        if resp.on_hover_text(tip).clicked() {
++                        if resp.on_hover_text(crate::i18n::t(ui, tip)).clicked() {
+                             app.run_or_alert(cmd, json!({}));
+                         }
+                     }
+diff --git a/crates/ui-egui/src/widgets.rs b/crates/ui-egui/src/widgets.rs
+index cc0d5e60d65207fc12aba2c37f453fba0c4d728b..5c5cb970d5cf96ac9b5411c05a0da599a850d032 100644
+--- a/crates/ui-egui/src/widgets.rs
++++ b/crates/ui-egui/src/widgets.rs
+@@ -463,10 +463,10 @@ fn palette(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &str, more_colors:
+         });
+         ui.data_mut(|d| d.remove_temp::<Option<(usize, usize)>>(pal_id));
+     }
+-    if ui.button(none_label).clicked() {
++    if ui.button(i18n::t(ui, none_label)).clicked() {
+         picked = Some("none".to_string());
+     }
+-    ui.label(egui::RichText::new("Theme Colors").small());
++    ui.label(egui::RichText::new(i18n::t(ui, "Theme Colors")).small());
+     let order = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+     let tints = [0.0f64, 0.8, 0.6, 0.4, -0.25, -0.5];
+     egui::Grid::new(ui.scope_id().with("theme_grid")).spacing(vec2(2.0, 2.0)).show(ui, |ui| {
+@@ -489,7 +489,7 @@ fn palette(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &str, more_colors:
+             ui.end_row();
+         }
+     });
+-    ui.label(egui::RichText::new("Standard Colors").small());
++    ui.label(egui::RichText::new(i18n::t(ui, "Standard Colors")).small());
+     ui.horizontal(|ui| {
+         ui.spacing_mut().item_spacing.x = 2.0;
+         for (col, hex) in std_hex.iter().enumerate() {
+@@ -510,7 +510,7 @@ fn palette(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &str, more_colors:
+     // Recent Colors: the custom colours picked below, newest first.
+     let mut recent: Vec<String> = ui.ctx().data(|d| d.get_temp(recent_colors_id())).unwrap_or_default();
+     if !recent.is_empty() {
+-        ui.label(egui::RichText::new("Recent Colors").small());
++        ui.label(egui::RichText::new(i18n::t(ui, "Recent Colors")).small());
+         ui.horizontal(|ui| {
+             ui.spacing_mut().item_spacing.x = 2.0;
+             for hex in &recent {
+@@ -530,7 +530,7 @@ fn palette(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &str, more_colors:
+     if more_colors {
+         ui.separator();
+     }
+-    if more_colors && ui.button("More Colors…").clicked() {
++    if more_colors && ui.button(i18n::t(ui, "More Colors…")).clicked() {
+         let start = recent.first().and_then(|h| parse_hex(h)).unwrap_or([0x44, 0x72, 0xC4]);
+         more = Some(MoreColors::new(start));
+     }
+@@ -542,7 +542,7 @@ fn palette(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &str, more_colors:
+             m.hex = hex_of(m.hsva.to_srgb());
+         }
+         ui.horizontal(|ui| {
+-            let label = ui.label("Hex");
++            let label = ui.label(i18n::t(ui, "Hex"));
+             let r = ui.add(egui::TextEdit::singleline(&mut m.hex).desired_width(72.0).char_limit(7)).labelled_by(label.id);
+             if r.changed()
+                 && let Some(c) = parse_hex(&m.hex)
+@@ -553,10 +553,10 @@ fn palette(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &str, more_colors:
+             let (sw, _) = ui.allocate_exact_size(vec2(36.0, 18.0), Sense::hover());
+             ui.painter().rect_filled(sw, 1.0, Color32::from_rgb(c[0], c[1], c[2]));
+             ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, Color32::from_gray(160)), StrokeKind::Inside);
+-            ui.label(egui::RichText::new("New").small());
++            ui.label(egui::RichText::new(i18n::t(ui, "New")).small());
+         });
+         ui.horizontal(|ui| {
+-            if ui.button("  OK  ").clicked() {
++            if ui.button(i18n::t(ui, "  OK  ")).clicked() {
+                 // A hex still being typed that is not a colour falls back to the picker's.
+                 let c = parse_hex(&m.hex).unwrap_or_else(|| m.hsva.to_srgb());
+                 let hex = hex_of(c);
+@@ -564,7 +564,7 @@ fn palette(ui: &mut Ui, theme_colors: &[u32; 12], none_label: &str, more_colors:
+                 picked = Some(hex);
+                 done = true;
+             }
+-            if ui.button("Cancel").clicked() {
++            if ui.button(i18n::t(ui, "Cancel")).clicked() {
+                 done = true;
+             }
+         });
+@@ -619,7 +619,7 @@ pub fn message_box(app: &mut SheetApp, ctx: &egui::Context) {
+         });
+         ui.add_space(8.0);
+         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+-            if ui.button("  OK  ").clicked() {
++            if ui.button(i18n::t(ui, "  OK  ")).clicked() {
+                 close = true;
+             }
+         });
+@@ -682,13 +682,13 @@ pub fn notice_bar(app: &mut SheetApp, ui: &mut Ui) {
+                 border,
+             );
+             ui.add_space(6.0);
+-            ui.label(egui::RichText::new(&notice.text).font(theme::ui_font(12.5)).color(t.text));
++            ui.label(egui::RichText::new(i18n::t(ui, &notice.text)).font(theme::ui_font(12.5)).color(t.text));
+             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                 if icon_button(ui, Icon::Close, t.text_dim, "Dismiss", vec2(20.0, 20.0)).clicked() {
+                     dismiss = true;
+                 }
+                 if let Some((label, dialog)) = &notice.action
+-                    && ui.button(egui::RichText::new(label).font(theme::ui_font(12.5))).clicked()
++                    && ui.button(egui::RichText::new(i18n::t(ui, label)).font(theme::ui_font(12.5))).clicked()
+                 {
+                     action = Some((label.clone(), dialog.clone()));
+                 }
+diff --git a/crates/ui-egui/src/wordart.rs b/crates/ui-egui/src/wordart.rs
+index e524a8d86fbb61dff5d085b1ff5956c3b4041139..a83eff97099c9fd6825cde912100b0edc43230bd 100644
+--- a/crates/ui-egui/src/wordart.rs
++++ b/crates/ui-egui/src/wordart.rs
+@@ -38,7 +38,7 @@ pub(crate) fn gallery(app: &mut SheetApp, ui: &mut Ui) {
+             ui.painter().rect_filled(r, 4.0, if resp.hovered() { t.hover } else { Color32::WHITE });
+             ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, t.input_border), egui::StrokeKind::Inside);
+             paint_sample(&ui.painter().with_clip_rect(r), r, style, &theme);
+-            if resp.on_hover_text(style.name).clicked() {
++            if resp.on_hover_text(crate::i18n::t(ui, style.name)).clicked() {
+                 app.run_or_alert("insert.wordArt", json!({"style": style.name}));
+                 ui.close();
+             }

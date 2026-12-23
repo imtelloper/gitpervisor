@@ -1,0 +1,907 @@
+Formatting inside a cell's text, gradient fills and pattern fills survive a save.
+
+- `model/rich_text.rs` keeps the runs of a shared or inline string by the address of the string, which moving, sorting, copying and undo pass
+  on and typing doesn't. An edit inside the text keeps the formatting around it, and formatting the whole cell formats every run, as in Excel.
+  The grid still shows the cell's own font.
+- A gradient fill is shown as its first colour and written back as it was (`Fill::gradient`).
+- A pattern fill with an automatic background no longer gets colour 64, the system's text colour, which made the cell black in Excel.
+
+---
+diff --git a/crates/engine/src/cmd/edit/cell.rs b/crates/engine/src/cmd/edit/cell.rs
+index b27955a1c4f71f53f845ad119951422a1f87e045..dfa3bf0deb0f72c5a7183808a3e86a4232608a95 100644
+--- a/crates/engine/src/cmd/edit/cell.rs
++++ b/crates/engine/src/cmd/edit/cell.rs
+@@ -214,6 +214,11 @@ pub(super) fn cell_set(s: &mut Session, p: &Json) -> Result<Json> {
+             return Ok(Json::Null);
+         }
+         let cell = input_to_cell(&input, sheet, at, &mut cx.wb)?;
++        if let (Some(Value::Text(old)), Some(Value::Text(new))) = (cx.wb.sheet(sheet).map(|sh| sh.value(at)), cell.as_ref().map(|c| &c.value))
++            && cx.wb.rich_texts.get(&old).is_some()
++        {
++            std::sync::Arc::make_mut(&mut cx.wb.rich_texts).follow_edit(&old, new);
++        }
+         let sh = cx.sheet_mut(sheet)?;
+         match cell {
+             Some(c) => sh.set_cell(at, c),
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index 16ab4508f74993c23e2112d23ad51f19ebb8b7df..cd7c8b22a7fba242890ea6c8e8a472563b904611 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -5345,7 +5345,7 @@ fn conditional_format_styles_take_hex_colours_and_quoted_values() {
+         json!({"range": "A1", "rule": {"type": "expression", "formula": "=TRUE", "style": {"fill": {"fg": "C6EFCE"}}}}),
+     )
+     .unwrap();
+-    assert_eq!(style(&rule(&s, 0)).fill, Fill { pattern: PatternType::Solid, fg: Color::Rgb(0xC6EFCE), bg: Color::Auto });
++    assert_eq!(style(&rule(&s, 0)).fill, Fill { pattern: PatternType::Solid, fg: Color::Rgb(0xC6EFCE), bg: Color::Auto, gradient: 0 });
+     let internal = json!({"fill": {"pattern": "Solid", "fg": {"Rgb": 16773836}}, "borders": {"left": {"style": "Thin", "color": "#C00000"}}});
+     s.execute("home.conditionalFormat", json!({"range": "A1", "rule": {"type": "expression", "formula": "=TRUE", "style": internal}})).unwrap();
+     let st = style(&rule(&s, 0));
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index 9809af08a73276c7f8635aaf631fabea4858a80d..a0473a61acb47a9f31a6d128ff3090c8b88e2905 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -13,6 +13,7 @@ pub mod paper;
+ pub mod password;
+ pub mod preserved;
+ pub mod python;
++pub mod rich_text;
+ pub mod sheet;
+ pub mod store;
+ pub mod style;
+@@ -25,6 +26,7 @@ pub use macros::*;
+ pub use password::PasswordHash;
+ pub use preserved::{Preserved, PreservedChart, PreservedDrawing, PreservedObject, PreservedPart, PreservedRel, PreservedSheet, PreservedXml, ReadAs};
+ pub use python::{PyCode, PyOutput};
++pub use rich_text::{RichRun, RichText, RichTexts};
+ pub use text_source::{KeepFile, TextSource};
+ pub use sheet::{DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, LineIndex, Sheet, SheetUid, SheetViewMode, Visibility, points_to_chars};
+ pub use store::CellStore;
+diff --git a/crates/model/src/rich_text.rs b/crates/model/src/rich_text.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca44c83b2d239e041c3421d2c87f26de4984013e
+--- /dev/null
++++ b/crates/model/src/rich_text.rs
+@@ -0,0 +1,129 @@
++//! Text with formatting inside a cell (part of it bold, red, superscript…), kept from the file for saving. The sheet shows
++//! and edits the text in the cell's own font.
++//!
++//! An entry belongs to a string by its address: a cell read from the file shares the string's `Arc`, which moving, sorting,
++//! copying and undo pass on, while entering anything makes a new one. So the formatting goes where the text goes, and two
++//! cells that say the same with different formatting stay apart.
++
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use crate::style::Font;
++
++/// One run (`<r>`).
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct RichRun {
++    /// The children of its `<rPr>` by name, as XML; `None`: the run is in the cell's font.
++    pub props: Option<Vec<(String, String)>>,
++    pub text: String,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct RichText {
++    /// Keeps the address taken.
++    text: Arc<str>,
++    pub runs: Vec<RichRun>,
++    /// The fonts of the cells that held it in the file: a cell in another font has been formatted since.
++    pub fonts: Vec<Font>,
++}
++
++#[derive(Clone, Debug, Default, PartialEq)]
++pub struct RichTexts(HashMap<usize, RichText>);
++
++fn address(text: &Arc<str>) -> usize {
++    Arc::as_ptr(text).cast::<u8>() as usize
++}
++
++impl RichTexts {
++    pub fn insert(&mut self, text: &Arc<str>, runs: Vec<RichRun>) {
++        self.0.insert(address(text), RichText { text: text.clone(), runs, fonts: Vec::new() });
++    }
++
++    pub fn get(&self, text: &Arc<str>) -> Option<&RichText> {
++        self.0.get(&address(text))
++    }
++
++    /// Records the font of a cell that holds `text`.
++    pub fn note_font(&mut self, text: &Arc<str>, font: &Font) {
++        if let Some(rich) = self.0.get_mut(&address(text)).filter(|rich| !rich.fonts.contains(font)) {
++            rich.fonts.push(font.clone());
++        }
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.0.is_empty()
++    }
++
++    /// Gives `new`, typed over `old`, the formatting of `old`: the characters both start and end with keep theirs, and what
++    /// was typed between them takes the formatting of what it replaced. Nothing happens when little of `old` is left.
++    pub fn follow_edit(&mut self, old: &Arc<str>, new: &Arc<str>) {
++        let Some(rich) = self.get(old).filter(|_| **old != **new && !new.is_empty()) else { return };
++        let same = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| a.zip(b).take_while(|(a, b)| a == b).count();
++        let (old_len, new_len) = (old.chars().count(), new.chars().count());
++        let head = same(&mut old.chars(), &mut new.chars());
++        let tail = same(&mut old.chars().rev(), &mut new.chars().rev()).min(old_len.min(new_len) - head);
++        // Mostly another text: it was typed over, not edited.
++        if (head + tail) * 2 < new_len {
++            return;
++        }
++        let mut typed = Some(new.chars().skip(head).take(new_len - head - tail).collect::<String>());
++        let mut runs = Vec::with_capacity(rich.runs.len());
++        let (mut at, removed) = (0, head..old_len - tail);
++        for run in &rich.runs {
++            let mut text = String::new();
++            for c in run.text.chars() {
++                // The typed text goes with the first character it replaced, else with the one it follows.
++                if removed.contains(&at) || (removed.is_empty() && head == 0) {
++                    text.extend(typed.take());
++                }
++                if !removed.contains(&at) {
++                    text.push(c);
++                }
++                at += 1;
++                if removed.is_empty() && at == head {
++                    text.extend(typed.take());
++                }
++            }
++            if !text.is_empty() {
++                runs.push(RichRun { props: run.props.clone(), text });
++            }
++        }
++        let fonts = rich.fonts.clone();
++        // A string of the file whose runs don't add up to it would come back different.
++        if runs.iter().map(|r| r.text.as_str()).collect::<String>() == **new {
++            self.0.insert(address(new), RichText { text: new.clone(), runs, fonts });
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn formatting_follows_the_string_and_an_edit_inside_it() {
++        let run = |props: Option<&str>, text: &str| RichRun { props: props.map(|p| vec![(p.into(), String::new())]), text: text.into() };
++        let old: Arc<str> = "빨강과 파랑".into();
++        let mut rich = RichTexts::default();
++        rich.insert(&old, vec![run(Some("red"), "빨강"), run(None, "과 "), run(Some("blue"), "파랑")]);
++        assert!(rich.get(&old.clone()).is_some() && rich.get(&Arc::from("빨강과 파랑")).is_none());
++        for (new, runs) in [
++            ("빨간과 파랑", vec!["빨간", "과 ", "파랑"]),
++            ("빨강과 파랑색", vec!["빨강", "과 ", "파랑색"]),
++            ("새빨강과 파랑", vec!["새빨강", "과 ", "파랑"]),
++            ("빨강, 파랑", vec!["빨강", ", ", "파랑"]),
++            ("빨강", vec!["빨강"]),
++            ("파랑", vec!["파랑"]),
++        ] {
++            let new: Arc<str> = new.into();
++            rich.follow_edit(&old, &new);
++            let got: Vec<&str> = rich.get(&new).map(|r| r.runs.iter().map(|r| r.text.as_str()).collect()).unwrap_or_default();
++            assert_eq!(got, runs, "{new}");
++        }
++        for other in ["초록", "파란 하늘과 빨강"] {
++            let other: Arc<str> = other.into();
++            rich.follow_edit(&old, &other);
++            assert!(rich.get(&other).is_none());
++        }
++    }
++}
+diff --git a/crates/model/src/style.rs b/crates/model/src/style.rs
+index ad7f859590dac9765cfe4ceb08b16643ef12a167..fefb5db0049dbeae140c93eae6ec8a8e9fc5cdcc 100644
+--- a/crates/model/src/style.rs
++++ b/crates/model/src/style.rs
+@@ -266,11 +266,18 @@ pub struct Fill {
+     /// Pattern foreground (the solid colour for `Solid`).
+     pub fg: Color,
+     pub bg: Color,
++    /// A gradient of the file ([`crate::Workbook::gradients`]), shown as its first colour, or 0.
++    #[serde(default, skip_serializing_if = "is_zero")]
++    pub gradient: u64,
++}
++
++fn is_zero(n: &u64) -> bool {
++    *n == 0
+ }
+ 
+ impl Fill {
+     pub fn solid(c: Color) -> Fill {
+-        Fill { pattern: PatternType::Solid, fg: c, bg: Color::Auto }
++        Fill { pattern: PatternType::Solid, fg: c, bg: Color::Auto, gradient: 0 }
+     }
+ }
+ 
+diff --git a/crates/model/src/workbook.rs b/crates/model/src/workbook.rs
+index 84cf952291ed095461179193b92f0cec851ab3cd..3bf3a3360150bbec13c22f0cb9697ec87d3a6c6a 100644
+--- a/crates/model/src/workbook.rs
++++ b/crates/model/src/workbook.rs
+@@ -302,6 +302,12 @@ pub struct Workbook {
+     /// separator back (a `;` file stays a `;` file). `None` = not read from CSV: CSV saves use `,`.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub csv_delimiter: Option<u8>,
++    /// Formatting inside the texts of cells, from an .xlsx file.
++    #[serde(skip)]
++    pub rich_texts: Arc<crate::RichTexts>,
++    /// Gradient fills of an .xlsx file, by [`crate::Fill::gradient`]: the `<gradientFill>` elements.
++    #[serde(skip)]
++    pub gradients: Arc<std::collections::BTreeMap<u64, String>>,
+     /// Set when the file it was read from holds more than the workbook does, so saving must not replace that file.
+     #[serde(skip)]
+     pub keep_file: Option<crate::KeepFile>,
+@@ -640,6 +646,8 @@ impl Workbook {
+             phonetics: vec![],
+             vba_project: None,
+             csv_delimiter: None,
++            rich_texts: Default::default(),
++            gradients: Default::default(),
+             keep_file: None,
+             macros: crate::macros::Macros::default(),
+             macros_read: vec![],
+diff --git a/crates/xlsx/src/drawing.rs b/crates/xlsx/src/drawing.rs
+index 6a402e622575dd70821576fd42b10e71cc5bb239..54906bd06055011746886e32240a719884352a66 100644
+--- a/crates/xlsx/src/drawing.rs
++++ b/crates/xlsx/src/drawing.rs
+@@ -82,7 +82,7 @@ fn placement_to_anchor(p: &CraftPlacement, sheet: &Sheet) -> Anchor {
+     }
+ }
+ 
+-fn from_craft_el(e: &craft_xml::El) -> El {
++pub(crate) fn from_craft_el(e: &craft_xml::El) -> El {
+     let name = e.name.split_once(':').map_or(e.name.as_str(), |(_, local)| local).to_string();
+     let attrs = e.attrs.iter().map(|(k, v)| (k.split_once(':').map_or(k.as_str(), |(_, local)| local).to_string(), v.clone())).collect();
+     let mut children = Vec::new();
+diff --git a/crates/xlsx/src/read.rs b/crates/xlsx/src/read.rs
+index 4453af21810fb279a2660d43b2874b875c1bb838..c66aec45a7e3c2c7ebb80aef88c2479a6d724ed0 100644
+--- a/crates/xlsx/src/read.rs
++++ b/crates/xlsx/src/read.rs
+@@ -5,7 +5,7 @@ use std::sync::Arc;
+ 
+ use gridcraft_core::{DateSystem, RangeRef};
+ use gridcraft_model::{
+-    CalcMode, CellPicture, DefinedName, PhoneticString, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility, Workbook, WorkbookView,
++    CalcMode, CellPicture, DefinedName, PhoneticString, RichTexts, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility, Workbook, WorkbookView,
+ };
+ 
+ use crate::package::{Package, Rel};
+@@ -18,6 +18,8 @@ pub struct Ctx<'a> {
+     pub pkg: Package<'a>,
+     pub report: ReadReport,
+     pub sst: Vec<Arc<str>>,
++    /// The ones with formatting inside, inline strings too.
++    pub rich_texts: RichTexts,
+     /// Phonetic (furigana) data of the shared strings, one entry per base text.
+     pub phonetics: Vec<PhoneticString>,
+     /// Cell format index → model style.
+@@ -183,6 +185,7 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
+             Some(b) => {
+                 let mut sst = Vec::new();
+                 let mut phonetics = Vec::new();
++                let mut rich = RichTexts::default();
+                 let mut dropped = 0usize;
+                 let res = xml::parse_streaming(&b, &["si"], &mut |si| {
+                     if sst.len() >= MAX_STRINGS {
+@@ -195,7 +198,11 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
+                     if !runs.is_empty() || props.is_some() {
+                         phonetics.push(PhoneticString { text: text.clone(), runs, props });
+                     }
+-                    sst.push(Arc::from(text));
++                    let text = Arc::from(text);
++                    if let Some(runs) = xml::rich_runs(&si) {
++                        rich.insert(&text, runs);
++                    }
++                    sst.push(text);
+                     Ok(())
+                 });
+                 match res {
+@@ -207,6 +214,7 @@ fn read_shared_strings(cx: &mut Ctx<'_>, wb_rels: &[Rel]) -> Result<(), IoError>
+                     cx.warn(format!("shared strings: {dropped} phonetic runs were dropped (bad sb/eb or no reading)"));
+                 }
+                 cx.sst = sst;
++                cx.rich_texts = rich;
+                 cx.keep_phonetics(phonetics);
+             }
+             None => cx.warn(format!("missing part {}", r.target)),
+@@ -232,7 +240,7 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
+     }
+     if let Some(r) = find_rel(wb_rels, "styles").cloned() {
+         if let Some(x) = cx.optional_xml(&r.target)? {
+-            let StylesIn { xfs, dxfs, palette, named, num_fmts } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
++            let StylesIn { xfs, dxfs, palette, named, num_fmts, gradients } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
+             cx.num_fmts = num_fmts;
+             // Cell format 0 is the Normal cell format: everything on it (font, number format,
+             // fill, borders, alignment, protection) is what a cell without its own format shows
+@@ -244,6 +252,7 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
+             cx.dxfs = dxfs;
+             cx.palette = palette;
+             wb.cell_styles = named;
++            wb.gradients = Arc::new(gradients);
+         }
+     } else {
+         cx.warn("no styles part");
+@@ -330,6 +339,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
+         pkg,
+         report: ReadReport::default(),
+         sst: vec![],
++        rich_texts: Default::default(),
+         phonetics: vec![],
+         xf_map: vec![],
+         dxfs: vec![],
+@@ -576,6 +586,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
+     crate::array_formula::apply_legacy(&mut wb, legacy_formulas, functions);
+     wb.styles = cx.styles;
+     wb.phonetics = cx.phonetics;
++    wb.rich_texts = Arc::new(cx.rich_texts);
+     Ok((wb, cx.report))
+ }
+ 
+diff --git a/crates/xlsx/src/sheet_read.rs b/crates/xlsx/src/sheet_read.rs
+index 9fda6b52d5613f82bb4b4e482770082c2af1b257..0d8957c1120cece71cfa9ecfb084e46d192a5ee8 100644
+--- a/crates/xlsx/src/sheet_read.rs
++++ b/crates/xlsx/src/sheet_read.rs
+@@ -761,14 +761,24 @@ fn read_craft_cell(cx: &mut Ctx<'_>, sheet: &mut Sheet, st: &mut RowState, c: &c
+     let value = match &c.value {
+         CraftValue::Empty => Value::Empty,
+         CraftValue::Shared(i) => match cx.sst.get(*i as usize) {
+-            Some(s) => Value::Text(s.clone()),
++            Some(s) => {
++                cx.rich_texts.note_font(s, &cx.styles.get(style).font);
++                Value::Text(s.clone())
++            }
+             None => {
+                 cx.warn("some cells refer to missing shared strings");
+                 Value::Empty
+             }
+         },
+         CraftValue::Text(t) => Value::Text(t.as_ref().into()),
+-        CraftValue::Inline(s) => Value::Text(s.text.as_ref().into()),
++        CraftValue::Inline(s) => {
++            let text: Arc<str> = s.text.as_ref().into();
++            if let Some(runs) = s.runs.iter().any(|r| r.font.is_some()).then(|| crate::xml::rich_runs(&from_craft_el(&s.to_el("is")))).flatten() {
++                cx.rich_texts.insert(&text, runs);
++                cx.rich_texts.note_font(&text, &cx.styles.get(style).font);
++            }
++            Value::Text(text)
++        }
+         CraftValue::Bool(b) => Value::Bool(*b),
+         CraftValue::Error(e) => Value::Error(map_craft_error(*e)),
+         CraftValue::Date(d) => match parse_iso_datetime(d, cx.date_system) {
+@@ -1105,6 +1115,7 @@ mod tests {
+             pkg,
+             report: Default::default(),
+             sst: vec![],
++            rich_texts: Default::default(),
+             phonetics: vec![],
+             xf_map: vec![],
+             dxfs: vec![],
+diff --git a/crates/xlsx/src/sheet_write.rs b/crates/xlsx/src/sheet_write.rs
+index 5df5a26c0d47c3b7d982ebcc0ce76ada7c76d030..9b7d2f5b7462b870ba7a749836690bfb05a357f3 100644
+--- a/crates/xlsx/src/sheet_write.rs
++++ b/crates/xlsx/src/sheet_write.rs
+@@ -13,7 +13,7 @@ use craft_xlsx::{
+ use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
+ use gridcraft_model::{
+     Cell, CfOperator, CfRule, CfValueKind, Color, CondFormat, ErrorStyle, FilterCriterion, Formula, LineInfo, NoteBox, NoteCorner, Orientation,
+-    PageOrder, Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
++    PageOrder, RichRun, Sheet, SparklineKind, Style, Table, TotalsFn, Validation, ValidationKind, Workbook, default_icon_thresholds, icon_count,
+ };
+ 
+ use crate::drawing::{Obj, image_content_type, image_ext};
+@@ -339,6 +339,20 @@ struct CellWriteInput<'a> {
+     header_override: Option<&'a String>,
+     spill_value: Option<&'a Value>,
+     dynamic_range: Option<&'a RangeRef>,
++    rich: Option<Vec<RichRun>>,
++}
++
++/// The formatting inside the text of a cell that still holds the string it came from the file with
++/// ([`gridcraft_model::RichTexts`]).
++fn rich_runs_of(wb: &Workbook, cell: &Cell) -> Option<Vec<RichRun>> {
++    let Value::Text(text) = &cell.value else { return None };
++    let rich = wb.rich_texts.get(text).filter(|_| cell.formula.is_none() && cell.py.is_none())?;
++    let now = &wb.styles.get(cell.style).font;
++    match rich.fonts.first() {
++        // The file had it in cells of several fonts: which one this cell was in is not known.
++        Some(was) if !rich.fonts.contains(now) => Some(crate::styles::runs_in_font(&rich.runs, was, now)),
++        _ => Some(rich.runs.clone()),
++    }
+ }
+ 
+ fn write_sheet_extensions(s: &mut String, sheet: &Sheet, x14_cf: &str) {
+@@ -736,6 +750,7 @@ fn build_craft_rows(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Style
+                     header_override: ov,
+                     spill_value: ex,
+                     dynamic_range: array.as_ref(),
++                    rich: cell.and_then(|c| rich_runs_of(workbook, c)),
+                 },
+                 sid,
+                 out,
+@@ -757,7 +772,7 @@ fn build_craft_rows(data: SheetCellData<'_>, sid: &dyn Fn(gridcraft_model::Style
+ }
+ 
+ fn build_craft_cell(input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_model::StyleId) -> u32, out: &mut Out) -> CraftCell {
+-    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range: dynamic } = input;
++    let CellWriteInput { reference: c, cell, picture, header_override: ov, spill_value: extra, dynamic_range: dynamic, rich } = input;
+     let style = cell.map(|x| sid(x.style)).unwrap_or(0);
+     let at = to_craft_cell_ref(c);
+     if let Some(picture) = picture {
+@@ -828,7 +843,10 @@ fn build_craft_cell(input: CellWriteInput<'_>, sid: &dyn Fn(gridcraft_model::Sty
+         Value::Empty | Value::Array(_) => CraftValue::Empty,
+         Value::Number(n) => CraftValue::Number(*n),
+         Value::Text(t) if extra.is_some() => CraftValue::Text(t.as_ref().into()),
+-        Value::Text(t) => CraftValue::Shared(out.sst.index(t)),
++        Value::Text(t) => CraftValue::Shared(match rich {
++            Some(runs) => out.sst.index_rich(runs),
++            None => out.sst.index(t),
++        }),
+         Value::Bool(b) => CraftValue::Bool(*b),
+         Value::Error(e) => CraftValue::Error(to_craft_error(*e)),
+     };
+diff --git a/crates/xlsx/src/sheet_write/rules.rs b/crates/xlsx/src/sheet_write/rules.rs
+index 23b28f75f0b4e7e24085aea971564ccfc5309c5f..5710f717d8c9c81f465ac8f37135eb1f455c3f24 100644
+--- a/crates/xlsx/src/sheet_write/rules.rs
++++ b/crates/xlsx/src/sheet_write/rules.rs
+@@ -232,7 +232,7 @@ pub(super) fn x14_cf_rule_xml(cf: &CondFormat, own: &str, priority: u32, out: &m
+     for f in formulas {
+         let _ = write!(s, "<xm:f>{}</xm:f>", esc(&text_to_file(f)));
+     }
+-    s.push_str(&dxf_xml("x14:dxf", style, &mut out.num_fmts));
++    s.push_str(&dxf_xml("x14:dxf", style, &mut out.num_fmts, &Default::default()));
+     s.push_str("</x14:cfRule>");
+     Some(s)
+ }
+diff --git a/crates/xlsx/src/styles.rs b/crates/xlsx/src/styles.rs
+index ac489f7b3de5825ed1b35b2a53bfe5c320b35b6a..373161600864427460b0b7bb91286eb40e3a64ad 100644
+--- a/crates/xlsx/src/styles.rs
++++ b/crates/xlsx/src/styles.rs
+@@ -6,7 +6,7 @@ use std::fmt::Write as _;
+ 
+ use gridcraft_model::style::{DxfStated, Protection};
+ use gridcraft_model::{
+-    Alignment, BorderLine, BorderStyle, Borders, Color, Fill, Font, HAlign, NumFmt, PatternType, ReadingOrder, Style, Underline, VAlign, VertAlign,
++    Alignment, BorderLine, BorderStyle, Borders, Color, Fill, Font, HAlign, NumFmt, PatternType, ReadingOrder, RichRun, Style, Underline, VAlign, VertAlign,
+     Workbook,
+ };
+ 
+@@ -30,6 +30,8 @@ pub struct StylesIn {
+     pub named: Vec<(String, Style)>,
+     /// Custom number formats (`numFmts`) by id.
+     pub num_fmts: HashMap<u32, String>,
++    /// The gradient fills by [`Fill::gradient`].
++    pub gradients: std::collections::BTreeMap<u64, String>,
+ }
+ 
+ pub fn read_color(e: &El, palette: &[u32]) -> Color {
+@@ -177,6 +179,13 @@ fn pattern_name(p: PatternType) -> &'static str {
+ 
+ /// A `<fill>`. In differential formats a solid fill's colour is the *background* colour and the
+ /// pattern type may be omitted.
++/// What [`Fill::gradient`] names a `<gradientFill>` by: its XML, so equal gradients are one.
++fn gradient_key(g: &El) -> u64 {
++    let mut h = std::hash::DefaultHasher::new();
++    std::hash::Hash::hash(&crate::xml::el_xml(g), &mut h);
++    std::hash::Hasher::finish(&h).max(1)
++}
++
+ pub fn read_fill(e: &El, palette: &[u32], dxf: bool) -> Fill {
+     if let Some(p) = e.child("patternFill") {
+         let fg = opt_color(p.child("fgColor"), palette);
+@@ -193,12 +202,12 @@ pub fn read_fill(e: &El, palette: &[u32], dxf: bool) -> Fill {
+         if pattern == PatternType::None {
+             return Fill::default();
+         }
+-        return Fill { pattern, fg, bg };
++        return Fill { pattern, fg, bg, gradient: 0 };
+     }
+     if let Some(g) = e.child("gradientFill") {
+-        // Approximated by the first stop's colour.
++        // Shown as the first stop's colour.
+         if let Some(c) = g.kids("stop").next().and_then(|s| s.child("color")) {
+-            return Fill::solid(read_color(c, palette));
++            return Fill { gradient: gradient_key(g), ..Fill::solid(read_color(c, palette)) };
+         }
+     }
+     Fill::default()
+@@ -414,7 +423,10 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str) -> StylesIn
+     // Inline dxf format codes are interned: a code repeated by many dxfs is one allocation.
+     let mut inline_fmts = HashMap::new();
+     let dxfs = root.child("dxfs").map(|d| d.kids("dxf").map(|x| read_dxf(x, &palette, &shared_fmts, &mut inline_fmts)).collect()).unwrap_or_default();
+-    StylesIn { xfs, dxfs, palette, named, num_fmts: fmts }
++    let fills = ["fills", "dxfs"].into_iter().filter_map(|k| root.child(k)).flat_map(|k| &k.children);
++    let gradients = fills.filter_map(|f| f.child("gradientFill").or_else(|| f.path(&["fill", "gradientFill"])));
++    let gradients = gradients.map(|g| (gradient_key(g), crate::xml::el_xml(g))).collect();
++    StylesIn { xfs, dxfs, palette, named, num_fmts: fmts, gradients }
+ }
+ 
+ /// One differential format (`dxf`): the style it sets over a cell's own.
+@@ -545,7 +557,49 @@ fn font_xml(f: &Font, dxf: Option<&DxfStated>, minor: bool) -> String {
+     s
+ }
+ 
+-fn fill_xml(f: &Fill, dxf: bool) -> String {
++/// The runs of a text in a cell whose font was `was` in the file and is `now` now: what changed on the cell changes in
++/// every run, as Excel does when a whole cell is formatted. Runs without properties are in the cell's font anyway.
++pub fn runs_in_font(runs: &[RichRun], was: &Font, now: &Font) -> Vec<RichRun> {
++    let font = font_xml(now, None, false);
++    let all = crate::xml::parse(font.as_bytes()).unwrap_or_default();
++    let mut tags: Vec<&str> = Vec::new();
++    for (changed, tag) in [
++        (was.bold != now.bold, "b"),
++        (was.italic != now.italic, "i"),
++        (was.strike != now.strike, "strike"),
++        (was.outline != now.outline, "outline"),
++        (was.underline != now.underline, "u"),
++        (was.vert != now.vert, "vertAlign"),
++        (was.size != now.size, "sz"),
++        (was.color != now.color, "color"),
++        (was.name != now.name, "name"),
++    ] {
++        if changed {
++            tags.push(tag);
++        }
++    }
++    if was.name != now.name {
++        tags.extend(["rFont", "family", "charset", "scheme"]);
++    }
++    let new: Vec<(String, String)> = all
++        .children
++        .into_iter()
++        .filter(|c| tags.contains(&c.name.as_str()) && c.attr("val") != Some("0"))
++        .map(|mut c| {
++            if c.name == "name" {
++                c.name = "rFont".into();
++            }
++            (c.name.clone(), crate::xml::el_xml(&c))
++        })
++        .collect();
++    let restyled = |props: &Vec<(String, String)>| props.iter().filter(|(tag, _)| !tags.contains(&tag.as_str())).chain(&new).cloned().collect();
++    runs.iter().map(|r| RichRun { props: r.props.as_ref().map(restyled), text: r.text.clone() }).collect()
++}
++
++fn fill_xml(f: &Fill, dxf: bool, gradients: &std::collections::BTreeMap<u64, String>) -> String {
++    if let Some(g) = gradients.get(&f.gradient) {
++        return format!("<fill>{g}</fill>");
++    }
+     if f.pattern == PatternType::None {
+         return "<fill><patternFill patternType=\"none\"/></fill>".into();
+     }
+@@ -561,9 +615,10 @@ fn fill_xml(f: &Fill, dxf: bool) -> String {
+     }
+     if f.bg != Color::Auto {
+         let _ = write!(s, "<bgColor {}/>", color_attrs(&f.bg));
+-    } else {
++    } else if f.pattern == PatternType::Solid {
+         s.push_str("<bgColor indexed=\"64\"/>");
+     }
++    // Under any other pattern colour 64, the system's text colour, would be black: an automatic background is not written.
+     s.push_str("</patternFill></fill>");
+     s
+ }
+@@ -702,7 +757,7 @@ impl NumFmts {
+ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf: NumFmts) -> (String, HashMap<String, u32>) {
+     let mut fonts: Vec<Font> = vec![];
+     let mut font_map = HashMap::new();
+-    let mut fills: Vec<Fill> = vec![Fill::default(), Fill { pattern: PatternType::Gray125, fg: Color::Auto, bg: Color::Auto }];
++    let mut fills: Vec<Fill> = vec![Fill::default(), Fill { pattern: PatternType::Gray125, fg: Color::Auto, bg: Color::Auto, gradient: 0 }];
+     let mut fill_map: HashMap<Fill, u32> = fills.iter().enumerate().map(|(i, f)| (*f, i as u32)).collect();
+     let mut borders: Vec<Borders> = vec![Borders::default()];
+     let mut border_map: HashMap<Borders, u32> = HashMap::from([(Borders::default(), 0)]);
+@@ -779,7 +834,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
+ 
+     let mut dx = String::new();
+     for d in dxfs {
+-        dx.push_str(&dxf_xml("dxf", d, &mut nf));
++        dx.push_str(&dxf_xml("dxf", d, &mut nf, &wb.gradients));
+     }
+     for f in extra_fmts {
+         nf.id(f);
+@@ -803,7 +858,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
+     }
+     let _ = write!(s, "</fonts><fills count=\"{}\">", fills.len());
+     for f in &fills {
+-        s.push_str(&fill_xml(f, false));
++        s.push_str(&fill_xml(f, false, &wb.gradients));
+     }
+     let _ = write!(s, "</fills><borders count=\"{}\">", borders.len());
+     for b in &borders {
+@@ -818,7 +873,7 @@ pub fn write_styles(wb: &Workbook, dxfs: &[Style], extra_fmts: &[String], mut nf
+ }
+ 
+ /// A differential format element named `tag` (`dxf`, or `x14:dxf` inline in a worksheet rule).
+-pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts) -> String {
++pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts, gradients: &std::collections::BTreeMap<u64, String>) -> String {
+     let mut dx = format!("<{tag}>");
+     let def = Style::default();
+     if d.font.bold
+@@ -846,7 +901,7 @@ pub fn dxf_xml(tag: &str, d: &Style, nf: &mut NumFmts) -> String {
+         let _ = write!(dx, "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>", esc_attr(d.num_fmt.as_str()));
+     }
+     if d.fill != def.fill {
+-        dx.push_str(&fill_xml(&d.fill, true));
++        dx.push_str(&fill_xml(&d.fill, true, gradients));
+     }
+     if let Some(a) = alignment_xml(&d.align) {
+         dx.push_str(&a);
+diff --git a/crates/xlsx/src/tests.rs b/crates/xlsx/src/tests.rs
+index ee9a97fd97ed1f7669747b5597fb3520f48ea2fa..9abd04f57b3a671c044e3d37d12487fbbe552b84 100644
+--- a/crates/xlsx/src/tests.rs
++++ b/crates/xlsx/src/tests.rs
+@@ -30,6 +30,7 @@ mod passthrough_tests;
+ mod phonetic_tests;
+ mod pivot_tests;
+ mod richdata_tests;
++mod rich_text;
+ mod roundtrip;
+ mod shape_text_rtl;
+ mod shared_media;
+diff --git a/crates/xlsx/src/tests/rich_text.rs b/crates/xlsx/src/tests/rich_text.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e6afe0ce84903cd020dea520c7d3991fa081d15
+--- /dev/null
++++ b/crates/xlsx/src/tests/rich_text.rs
+@@ -0,0 +1,98 @@
++//! Formatting inside a cell's text, gradient fills and pattern fills come back from a save as the file had them.
++
++use std::io::Read as _;
++use std::sync::Arc;
++
++use gridcraft_core::{CellRef, Value};
++use gridcraft_model::{Cell, Color, Fill, Workbook};
++
++use super::minimal;
++use crate::{read_xlsx, write_xlsx};
++
++const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
++const RUNS: &str = r#"<r><t xml:space="preserve">빨강과 </t></r><r><rPr><b/><sz val="14"/><color rgb="FF0000FF"/><rFont val="맑은 고딕"/><family val="3"/><charset val="129"/><scheme val="minor"/></rPr><t>파랑</t></r><r><rPr><vertAlign val="superscript"/><color theme="4" tint="0.5"/></rPr><t>2</t></r>"#;
++const GRADIENT: &str = r#"<gradientFill degree="90"><stop position="0"><color rgb="FFFF0000"/></stop><stop position="1"><color theme="4"/></stop></gradientFill>"#;
++
++fn open(sheet_data: &str) -> Workbook {
++    let styles = format!(
++        r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><sz val="11"/><color rgb="FFFF0000"/><name val="Calibri"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill>{GRADIENT}</fill><fill><patternFill patternType="darkGray"><fgColor rgb="FFFF0000"/></patternFill></fill></fills><borders count="1"><border/></borders><cellXfs count="4"><xf/><xf fontId="1" applyFont="1"/><xf fillId="2" applyFill="1"/><xf fillId="3" applyFill="1"/></cellXfs></styleSheet>"#
++    );
++    let strings = format!(
++        r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si>{RUNS}</si><si><t>빨강과 파랑2</t></si><si><t>x</t></si></sst>"#
++    );
++    let bytes = minimal(
++        &format!("<sheetData>{sheet_data}</sheetData>"),
++        &[("xl/styles.xml", &styles), ("xl/sharedStrings.xml", &strings)],
++        &format!(r#"<Relationship Id="rId8" Type="{OFFICE}/styles" Target="styles.xml"/><Relationship Id="rId9" Type="{OFFICE}/sharedStrings" Target="sharedStrings.xml"/>"#),
++        "",
++    );
++    read_xlsx(&bytes).unwrap().0
++}
++
++fn part(wb: &Workbook, name: &str) -> String {
++    let bytes = write_xlsx(wb).unwrap();
++    let mut text = String::new();
++    zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap().by_name(name).unwrap().read_to_string(&mut text).unwrap();
++    text
++}
++
++#[test]
++fn runs_go_where_the_string_goes() {
++    let mut wb = open(r#"<row r="1"><c r="A1" s="1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>"#);
++    // The same text without runs is another string.
++    let saved = part(&wb, "xl/sharedStrings.xml");
++    assert!(saved.contains(&format!("<si>{RUNS}</si><si><t>빨강과 파랑2</t></si>")), "{saved}");
++    let again = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap().0;
++    assert_eq!(part(&again, "xl/sharedStrings.xml"), saved);
++    // Moved down and copied: still formatted; typed again: not.
++    let sh = Arc::make_mut(&mut wb.sheets[0]);
++    sh.cells.shift_rows(0, 3);
++    let cell = sh.cells.get(CellRef::new(3, 0)).unwrap().clone();
++    sh.cells.set(CellRef::new(9, 9), cell);
++    let saved = part(&wb, "xl/sharedStrings.xml");
++    assert!(saved.contains(RUNS) && saved.contains(r#"count="3" uniqueCount="2""#), "{saved}");
++    let sh = Arc::make_mut(&mut wb.sheets[0]);
++    for at in [CellRef::new(3, 0), CellRef::new(9, 9)] {
++        sh.cells.set(at, Cell::value(Value::text("빨강과 파랑2")));
++    }
++    assert!(!part(&wb, "xl/sharedStrings.xml").contains("<r>"));
++}
++
++#[test]
++fn formatting_the_cell_formats_every_run() {
++    let mut wb = open(r#"<row r="1"><c r="A1" s="1" t="s"><v>0</v></c></row>"#);
++    let at = CellRef::new(0, 0);
++    let style = wb.styles.derive(wb.sheets[0].style_id(at), |s| {
++        s.font.color = Color::Rgb(0x00FF00);
++        s.font.name = "Arial".into();
++    });
++    Arc::make_mut(&mut wb.sheets[0]).cells.get_mut(at).unwrap().style = style;
++    let saved = part(&wb, "xl/sharedStrings.xml");
++    assert!(
++        saved.contains(r#"<r><rPr><b/><sz val="14"/><color rgb="FF00FF00"/><rFont val="Arial"/><family val="2"/></rPr><t>파랑</t></r>"#)
++            && saved.contains(r#"<rPr><vertAlign val="superscript"/><color rgb="FF00FF00"/>"#),
++        "{saved}"
++    );
++}
++
++#[test]
++fn inline_strings_keep_their_runs() {
++    let wb = open(&format!(r#"<row r="1"><c r="A1" t="inlineStr"><is>{RUNS}</is></c></row>"#));
++    let saved = part(&wb, "xl/sharedStrings.xml");
++    assert!(saved.contains("<b/>") && saved.contains("superscript") && saved.contains("파랑"), "{saved}");
++}
++
++#[test]
++fn gradients_stay_and_a_pattern_does_not_get_a_black_background() {
++    let mut wb = open(r#"<row r="1"><c r="A1" s="2"/><c r="B1" s="3"/></row>"#);
++    let fill = |wb: &Workbook, col| wb.styles.get(wb.sheets[0].style_id(CellRef::new(0, col))).fill;
++    assert_eq!(fill(&wb, 0).fg, Color::Rgb(0xFF0000));
++    let saved = part(&wb, "xl/styles.xml");
++    assert!(saved.contains(&format!("<fill>{GRADIENT}</fill>")), "{saved}");
++    assert!(saved.contains(r#"<patternFill patternType="darkGray"><fgColor rgb="FFFF0000"/></patternFill>"#), "{saved}");
++    // Another fill takes its place.
++    let style = wb.styles.derive(wb.sheets[0].style_id(CellRef::new(0, 0)), |s| s.fill = Fill::solid(Color::Rgb(0x00FF00)));
++    Arc::make_mut(&mut wb.sheets[0]).cells.get_mut(CellRef::new(0, 0)).unwrap().style = style;
++    let again = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap().0;
++    assert_eq!(fill(&again, 0), Fill::solid(Color::Rgb(0x00FF00)));
++}
+diff --git a/crates/xlsx/src/tests/roundtrip.rs b/crates/xlsx/src/tests/roundtrip.rs
+index e61bf5e97acbe8f66d58f247c4528cbbfaf4c73a..7cfa75911994abbdb8302751f73e933cff61b7b6 100644
+--- a/crates/xlsx/src/tests/roundtrip.rs
++++ b/crates/xlsx/src/tests/roundtrip.rs
+@@ -69,7 +69,7 @@ fn sample() -> Workbook {
+             vert: VertAlign::Subscript,
+             ..Font::default()
+         };
+-        s.fill = Fill { pattern: PatternType::LightTrellis, fg: Color::Theme(5, -250), bg: Color::Rgb(0x00FF00) };
++        s.fill = Fill { pattern: PatternType::LightTrellis, fg: Color::Theme(5, -250), bg: Color::Rgb(0x00FF00), gradient: 0 };
+     });
+     let red = Style {
+         font: Font { color: Color::Rgb(0x9C0006), bold: true, ..Font::default() },
+diff --git a/crates/xlsx/src/tests/xls_style_tests.rs b/crates/xlsx/src/tests/xls_style_tests.rs
+index 344cf37ed342cd7f2c5cd1b2068743761c225047..1f93ba7372bfe8e2bc8113f83ddfa6307f0a3ffd 100644
+--- a/crates/xlsx/src/tests/xls_style_tests.rs
++++ b/crates/xlsx/src/tests/xls_style_tests.rs
+@@ -242,7 +242,7 @@ fn reads_fallback_styles(wb: &Workbook) {
+     let normal = wb.styles.get(StyleId::DEFAULT);
+     let s = style_at(wb, "A2");
+     assert_eq!(s.font, normal.font, "font index 4 falls back to the default font");
+-    assert_eq!(s.fill, Fill { pattern: PatternType::Gray125, fg: Color::Rgb(0xFF0000), bg: Color::Rgb(0xFFFF00) });
++    assert_eq!(s.fill, Fill { pattern: PatternType::Gray125, fg: Color::Rgb(0xFF0000), bg: Color::Rgb(0xFFFF00), gradient: 0 });
+     assert_eq!((s.align.h, s.align.v, s.align.rotation), (HAlign::Distributed, VAlign::Distributed, 255));
+ 
+     let s = style_at(wb, "A3");
+diff --git a/crates/xlsx/src/write.rs b/crates/xlsx/src/write.rs
+index 7af4494396226fcfc836c11780819760fc73992e..b014363442705124ad9bb272fd3f7a7315d16cc5 100644
+--- a/crates/xlsx/src/write.rs
++++ b/crates/xlsx/src/write.rs
+@@ -5,7 +5,7 @@ use std::fmt::Write as _;
+ 
+ use gridcraft_core::RangeRef;
+ use gridcraft_formula::quote_sheet;
+-use gridcraft_model::{CalcMode, CalcSettings, PhoneticString, ShowObjects, Style, Visibility, Workbook, WorkbookView};
++use gridcraft_model::{CalcMode, CalcSettings, PhoneticString, RichRun, ShowObjects, Style, Visibility, Workbook, WorkbookView};
+ use sha2::Digest as _;
+ 
+ use crate::package::ZipOut;
+@@ -100,6 +100,8 @@ impl Rels {
+ /// Shared string table being built.
+ #[derive(Default)]
+ pub struct Sst {
++    /// The `<si>` contents that aren't just the text at the same place in `list`.
++    rich: HashMap<u32, Vec<RichRun>>,
+     list: Vec<String>,
+     map: HashMap<String, u32>,
+     pub count: u64,
+@@ -116,6 +118,20 @@ impl Sst {
+         self.map.insert(s.to_string(), i);
+         i
+     }
++    /// [`Self::index`] for a text with formatting inside.
++    pub fn index_rich(&mut self, runs: Vec<RichRun>) -> u32 {
++        // Its own items apart from the plain text: no text of a cell holds what separates the runs here.
++        let key = format!("\u{0}{runs:?}");
++        let known = self.map.contains_key(&key);
++        let i = self.index(&key);
++        if !known {
++            if let Some(text) = self.list.get_mut(i as usize) {
++                *text = runs.iter().map(|r| r.text.as_str()).collect();
++            }
++            self.rich.insert(i, runs);
++        }
++        i
++    }
+ }
+ 
+ /// Package being assembled.
+@@ -396,8 +412,10 @@ pub fn write_xlsx_named_with(wb: &Workbook, kind: XlsxKind, book_name: Option<&s
+     // the runs of the entry with that text are written next to it (`Workbook::phonetics`).
+     let phonetics: HashMap<&str, &PhoneticString> = wb.phonetics.iter().map(|p| (p.text.as_str(), p)).collect();
+     let mut sst = format!("{XML_DECL}<sst xmlns=\"{NS_MAIN}\" count=\"{}\" uniqueCount=\"{}\">", out.sst.count, out.sst.list.len());
+-    for t in &out.sst.list {
+-        let _ = write!(sst, "<si>{}</si>", crate::xml::si_body(t, phonetics.get(t.as_str()).copied()));
++    for (t, i) in out.sst.list.iter().zip(0u32..) {
++        let phonetic = phonetics.get(t.as_str()).copied();
++        let body = out.sst.rich.get(&i).map_or_else(|| crate::xml::si_body(t, phonetic), |runs| crate::xml::rich_si_body(runs, phonetic));
++        let _ = write!(sst, "<si>{body}</si>");
+     }
+     sst.push_str("</sst>");
+     out.part("xl/sharedStrings.xml", Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"), sst.into_bytes());
+diff --git a/crates/xlsx/src/xls.rs b/crates/xlsx/src/xls.rs
+index 4c3c162a73a0df5d897fafb42e759e136ccc9b73..55d116f4a1ba653b82999357bb6ddf2f9f2c9982 100644
+--- a/crates/xlsx/src/xls.rs
++++ b/crates/xlsx/src/xls.rs
+@@ -458,7 +458,7 @@ fn style_of(f: &x::CellFormat) -> Style {
+         fill: match pattern(f.fill.pattern) {
+             PatternType::None => Fill::default(),
+             PatternType::Solid => Fill::solid(color(f.fill.fg)),
+-            p => Fill { pattern: p, fg: color(f.fill.fg), bg: color(f.fill.bg) },
++            p => Fill { pattern: p, fg: color(f.fill.fg), bg: color(f.fill.bg), gradient: 0 },
+         },
+         ..Style::default()
+     }
+diff --git a/crates/xlsx/src/xml.rs b/crates/xlsx/src/xml.rs
+index 372ba07e07afdc6eb0f2ef1f6fd8e786468da1ec..d7d49a5a938f288ba0f3defceb62443d15153d9e 100644
+--- a/crates/xlsx/src/xml.rs
++++ b/crates/xlsx/src/xml.rs
+@@ -3,7 +3,7 @@
+ 
+ use std::fmt::Write as _;
+ 
+-use gridcraft_model::{PhoneticProps, PhoneticRun, PhoneticString};
++use gridcraft_model::{PhoneticProps, PhoneticRun, PhoneticString, RichRun};
+ use quick_xml::Reader;
+ use quick_xml::XmlVersion;
+ use quick_xml::events::{BytesStart, Event};
+@@ -415,6 +415,55 @@ pub fn t_el(s: &str) -> String {
+     }
+ }
+ 
++/// An element of the SpreadsheetML namespace, read with local names, as XML.
++pub fn el_xml(e: &El) -> String {
++    let mut s = format!("<{}", e.name);
++    for (name, value) in &e.attrs {
++        let _ = write!(s, " {name}=\"{}\"", esc_attr(value));
++    }
++    if e.children.is_empty() && e.text.is_empty() {
++        s.push_str("/>");
++        return s;
++    }
++    s.push('>');
++    s.push_str(&esc(&e.text));
++    e.children.iter().for_each(|c| s.push_str(&el_xml(c)));
++    let _ = write!(s, "</{}>", e.name);
++    s
++}
++
++/// The runs of a string item with formatting inside its text; `None` for a text that is all in the cell's font.
++pub fn rich_runs(si: &El) -> Option<Vec<RichRun>> {
++    if !si.kids("r").any(|r| r.child("rPr").is_some()) {
++        return None;
++    }
++    let mut runs = Vec::new();
++    for e in &si.children {
++        let (props, text) = match e.name.as_str() {
++            "t" => (None, decode_xstring(&e.text)),
++            "r" => (e.child("rPr"), decode_xstring(&e.kids("t").map(|t| t.text.as_str()).collect::<String>())),
++            _ => continue,
++        };
++        runs.push(RichRun { props: props.map(|p| p.children.iter().map(|c| (c.name.clone(), el_xml(c))).collect()), text });
++    }
++    Some(runs)
++}
++
++/// [`si_body`] with formatting inside the text.
++pub fn rich_si_body(runs: &[RichRun], phonetic: Option<&PhoneticString>) -> String {
++    let mut s = String::new();
++    for run in runs {
++        s.push_str("<r>");
++        if let Some(props) = &run.props {
++            let _ = write!(s, "<rPr>{}</rPr>", props.iter().map(|(_, xml)| xml.as_str()).collect::<String>());
++        }
++        let _ = write!(s, "{}</r>", t_el(&run.text));
++    }
++    let text: String = runs.iter().map(|r| r.text.as_str()).collect();
++    s.push_str(si_body(&text, phonetic).strip_prefix(&t_el(&text)).unwrap_or_default());
++    s
++}
++
+ /// The contents of a shared string item (`<si>`): the base text, then — when the string has
+ /// phonetic (furigana) data — its `<rPh sb="…" eb="…"><t>…</t></rPh>` runs in document order and
+ /// its `<phoneticPr …/>`. Behaviour reference: ISO/IEC 29500-1 §18.4.8 `si` with §18.4.6 `rPh` and

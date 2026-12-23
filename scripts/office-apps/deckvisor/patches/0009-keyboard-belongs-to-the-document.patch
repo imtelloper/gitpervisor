@@ -1,0 +1,1145 @@
+The keyboard is the document's while no text field, dialog or open menu has it.
+
+- One rule in one place (crates/ui-egui/src/app/document_keyboard.rs), an egui plugin that runs after craft-ui's: the end of every pass looks where
+  the focus came to rest and gives it back to the edited text or the slide, in the same frame and with the input method's output. After a click on
+  Bold, a menu closed with Escape or the end of a slide show, Hangul vanished: a browser composes only in the field egui asks for.
+- apps/deckcraft-web/src/ime_keys.rs `drop_passing_focus_loss`: the page hands the focus of a pressed canvas to that field at once, which reached
+  craft-ui as the window losing its focus and cancelled the click.
+- The arrow keys may stay with a control reached by F6, Tab or Alt and with a list beside the slide. Typing goes past them to the document.
+- Escape in a field of the ribbon takes back what was typed and leaves the field, Enter leaves it as well. A second Escape closes a submenu that
+  opens again under the resting pointer.
+- Typing ends a preview of a transition or an animation and goes on in the text.
+- Nothing is typed into a slide that isn't on the screen: letters pressed during a show or in the slide sorter went into the text behind it.
+- Ending a slide show on the slide it began on, and Escape in the list of slides, no longer end the editing of the text.
+- The font size list has the current size too. Without it, Enter after typing a listed size took the list's first row, 8 points.
+
+---
+diff --git a/apps/deckcraft-web/src/ime_keys.rs b/apps/deckcraft-web/src/ime_keys.rs
+index d418788de16ef99f55fd05a22809b233dbb88385..ba5c7158f28f8872eb88e021f99796b0ffd88643 100644
+--- a/apps/deckcraft-web/src/ime_keys.rs
++++ b/apps/deckcraft-web/src/ime_keys.rs
+@@ -56,6 +56,17 @@ fn dropped(event: &Event) -> bool {
+     }
+ }
+ 
++/// Takes a loss of the window's focus out of a frame's `events` when it is over by the frame's end. The page hands the focus of a
++/// pressed canvas on to egui's text input, for the next syllable, and eframe reports that as the window losing its focus and
++/// getting it back. craft-ui cancels the press then: a click into a text selected its shape and never put the caret in.
++pub fn drop_passing_focus_loss(events: &mut Vec<Event>) {
++    let mut changes = events.iter().filter_map(|event| if let Event::WindowFocused(focused) = event { Some(*focused) } else { None });
++    let first = changes.next();
++    if first == Some(false) && changes.last() == Some(true) {
++        events.retain(|event| !matches!(event, Event::WindowFocused(_)));
++    }
++}
++
+ /// Shortcuts pressed during a composition, for the next frame.
+ #[cfg(target_arch = "wasm32")]
+ #[derive(Clone, Default)]
+@@ -178,6 +189,19 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_focus_that_comes_back_in_the_same_frame_was_never_lost() {
++        let after = |mut events: Vec<Event>| {
++            drop_passing_focus_loss(&mut events);
++            events
++        };
++        let (lost, back) = (Event::WindowFocused(false), Event::WindowFocused(true));
++        assert_eq!(after(vec![key(Key::A), lost.clone(), back.clone(), key(Key::B)]), [key(Key::A), key(Key::B)]);
++        for kept in [vec![lost.clone()], vec![back.clone()], vec![back.clone(), lost.clone()], vec![lost.clone(), back, lost]] {
++            assert_eq!(after(kept.clone()), kept);
++        }
++    }
++
+     #[test]
+     fn other_input_is_left_alone() {
+         let frame = vec![key(Key::Enter), Event::Text(" ".into()), commit(), Event::Text(" ".into())];
+diff --git a/apps/deckcraft-web/src/web.rs b/apps/deckcraft-web/src/web.rs
+index 33fb7cccce2a358dc7b15a5c7d50a9e7de6a7762..68ee41140ccb1756ffe5d65c0303a363e13a1982 100644
+--- a/apps/deckcraft-web/src/web.rs
++++ b/apps/deckcraft-web/src/web.rs
+@@ -15,7 +15,7 @@ use deckcraft_ui_egui::page::{self, Page};
+ use deckcraft_ui_egui::{Platform, SlideApp};
+ use wasm_bindgen::{JsCast as _, JsValue};
+ 
+-use crate::ime_keys::{AfterCommit, ComposedKeys};
++use crate::ime_keys::{AfterCommit, ComposedKeys, drop_passing_focus_loss};
+ use crate::{files, fonts, host};
+ 
+ const CANVAS_ID: &str = "deckcraft_canvas";
+@@ -198,6 +198,7 @@ impl eframe::App for WebShell {
+                 drops.dropped(files);
+             });
+         }
++        drop_passing_focus_loss(&mut raw.events);
+         raw.events.extend(self.composed_keys.take());
+         if self.after_commit.frame(&mut raw.events) {
+             ctx.request_repaint();
+diff --git a/crates/ui-egui/i18n/ko.tsv b/crates/ui-egui/i18n/ko.tsv
+index 8ec369112fb9073eff89bd76639324068fee250d..d7d83787e5267c2abd13117374297af13f69da4e 100644
+--- a/crates/ui-egui/i18n/ko.tsv
++++ b/crates/ui-egui/i18n/ko.tsv
+@@ -328,3 +328,5 @@
+ 	Play-Stop Toggle (Space)	재생/정지(스페이스바)
+ 	Values	값
+ 	There are no spelling dictionaries here	여기에는 맞춤법 사전이 없습니다
++	This picture's original is in a format only PowerPoint reads.	이 그림의 원본은 PowerPoint만 읽을 수 있는 형식입니다.
++	Its artistic effect stays.	예술 효과는 그대로 둡니다.
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 2722a8e5c0b09da6f818076949bb56a6e62e2c45..9831a0561306bc9a6325113411036b845ada61fc 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -19,6 +19,7 @@ use craft::ui::shell::{AppShell, PageKind, Slot, SlotSize, embed};
+ pub(crate) mod clipboard;
+ mod commands;
+ mod control;
++pub(crate) mod document_keyboard;
+ pub(crate) mod files;
+ mod frame;
+ mod input;
+@@ -103,6 +104,7 @@ impl SlideApp {
+             craft::ui::fonts::load(ctx, crate::page::font_definitions());
+         }
+         host.clone().install(ctx);
++        document_keyboard::DocumentKeyboard::install(ctx);
+ 
+         let mut options = craft::settings::OpenOptions::<crate::settings::DeckSettings>::new(location);
+         #[cfg(not(target_arch = "wasm32"))]
+@@ -359,6 +361,7 @@ impl SlideApp {
+     }
+ 
+     fn input_pass(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
++        document_keyboard::DocumentKeyboard::note_input(ctx, raw);
+         self.withdraw_if_retargeted(ctx);
+         if !Self::root_viewport_admitted(ctx) {
+             return;
+@@ -494,6 +497,10 @@ impl SlideApp {
+                 |ui, cx, app| {
+                     if app.show.is_some() {
+                         show::ui(app, ui, cx);
++                        if app.previews_transition() {
++                            document_keyboard::DocumentKeyboard::offer_preview(ui.ctx());
++                            crate::canvas::text_host::show_selection_ime(app, ui, None);
++                        }
+                     } else {
+                         backstage::page(app, ui, cx);
+                     }
+@@ -502,6 +509,7 @@ impl SlideApp {
+             )
+             .page_kind(page_kind)
+             .body(|ui, _, app| {
++                document_keyboard::DocumentKeyboard::offer_body(ui.ctx(), ui.max_rect());
+                 if app.session.active().is_some() {
+                     match app.ui.view {
+                         ViewMode::Sorter => sorter::show(app, ui),
+diff --git a/crates/ui-egui/src/app/document_keyboard.rs b/crates/ui-egui/src/app/document_keyboard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2415b94b2f70cbfccb2e6a8aba3cb801f26e35b6
+--- /dev/null
++++ b/crates/ui-egui/src/app/document_keyboard.rs
+@@ -0,0 +1,339 @@
++//! One rule for the keyboard: while no text field, dialog or open menu has it, it is the document's, whatever was clicked,
++//! closed or ended just before. The document is the text being edited, else the slide.
++//!
++//! The framework leaves the focus where a press or a closing layer puts it: on a ribbon button, on a pane, on nothing. That
++//! loses typing in a browser, which composes Hangul only in a field egui asks for. So the end of every pass looks where the
++//! focus came to rest. When that is neither the document nor another keyboard owner, the focus goes back and the pass runs
++//! again, and the frame that shows the click already asks for the input method. New controls need nothing of their own.
++//!
++//! The focus may rest elsewhere for the sake of the arrow keys, and typing goes past it to the document: on a control the user
++//! walked to (F6, Tab, arrows, Alt) until it is used, and on a list beside the slide after a click, as the slides and the
++//! Selection pane need it. Escape brings it back. Escape in a field of the ribbon or a pane also takes back what was typed there, and
++//! Enter in a field of the ribbon ends it.
++
++use craft::behavior::OwnerClass;
++use craft::ui::runtime::focus::{self, FocusTarget, takes_letters};
++use craft::ui::runtime::frame;
++use craft::ui::runtime::overlay::{self, Rank};
++use egui::{Context, Event, Id, Key, Modifiers, Order, RawInput, Rect, Ui, ViewportId};
++
++/// Passes that may run after an input to give the keyboard back. Without a limit, a document that can't take it would repaint
++/// forever.
++const TRIES: u8 = 6;
++
++/// The keys that move the focus from control to control.
++const WALKING: [Key; 13] = [
++    Key::AltLeft,
++    Key::AltRight,
++    Key::Tab,
++    Key::F6,
++    Key::F10,
++    Key::ArrowLeft,
++    Key::ArrowRight,
++    Key::ArrowUp,
++    Key::ArrowDown,
++    Key::Home,
++    Key::End,
++    Key::PageUp,
++    Key::PageDown,
++];
++
++/// Where typing goes, as the running pass drew it.
++#[derive(Clone, Copy)]
++struct Home {
++    /// The stop that has the focus while the keyboard is the document's.
++    stop: Id,
++    /// It is the slide itself, which also has the keyboard while nothing has the focus.
++    slide: bool,
++    /// Text can go in, so the input method must be on.
++    types: bool,
++}
++
++/// What has the keyboard instead of the document.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Owner {
++    /// A menu, a list or a dialog.
++    Layer,
++    /// A text field of the ribbon or a pane.
++    Field,
++}
++
++/// How far a key has brought the user out of a field or a list.
++#[derive(Clone, Copy, Default, PartialEq, Eq)]
++enum Leaving {
++    #[default]
++    Stays,
++    /// The user's Escape, which may only have closed the field's list.
++    Asked,
++    /// Another Escape goes out with the next frame's input, for the field to take back what was typed. It applies that when
++    /// the focus moves on.
++    Again,
++    /// Enter, which applies what is in a field of the ribbon.
++    Entered,
++    /// The field has nothing left to keep the keyboard for.
++    Left,
++}
++
++#[derive(Default)]
++pub(crate) struct DocumentKeyboard {
++    /// None while no slide is on the screen to type on: a slide show, the File page, the slide sorter.
++    home: Option<Home>,
++    /// The editor of the slide's text that was drawn last: a text field, but the document's.
++    editor: Option<Id>,
++    /// The last pass drew a slide to type on. A show or the slide sorter over it would hide what typing does.
++    shown: bool,
++    /// The running pass draws a preview of the slide's transition.
++    preview: bool,
++    /// The framework gives this pass's typed text and input method to a text field or to `editor`.
++    field_types: bool,
++    /// The layers above the window as the last pass left them.
++    layers: Vec<Id>,
++    /// Where the slide and the panes beside it are, without the ribbon and the status bar.
++    body: Option<Rect>,
++    /// The focus moved by keys and the control it is on hasn't been used yet.
++    walking: bool,
++    /// Text was typed in this frame while the focus rested elsewhere.
++    typed: bool,
++    leaving: Leaving,
++    /// The last pass ended with the focus elsewhere than on the document.
++    away: bool,
++    /// The second Escape in a row closes every open menu: a submenu under the resting pointer opens again after the first.
++    close_menus: bool,
++    /// This frame's Escape is for what has the focus, not for the slide.
++    escape_away: bool,
++    /// This frame has a press or a key that closes menus and dialogs.
++    used: bool,
++    tries: u8,
++}
++
++impl DocumentKeyboard {
++    pub(super) fn install(ctx: &Context) {
++        ctx.add_plugin(Self::default());
++    }
++
++    fn with(ctx: &Context, f: impl FnOnce(&mut Self)) {
++        ctx.with_plugin(f);
++    }
++
++    /// Reads a frame's input before the framework takes its keys out.
++    pub(super) fn note_input(ctx: &Context, raw: &mut RawInput) {
++        let alt = ctx.input(|input| input.modifiers.alt);
++        Self::with(ctx, |keyboard| {
++            let again = keyboard.leaving == Leaving::Again;
++            if again {
++                let escape = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
++                raw.events.splice(0..0, [escape(true), escape(false)]);
++            }
++            let pressed = |keys: &[Key]| raw.events.iter().any(|event| matches!(event, Event::Key { key, pressed: true, .. } if keys.contains(key)));
++            let (escape, enter) = (pressed(&[Key::Escape]), pressed(&[Key::Enter]));
++            let typed = raw.events.iter().any(|event| matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Ime(_)));
++            let mouse = raw.events.iter().any(|event| matches!(event, Event::PointerButton { .. }));
++            keyboard.close_menus = escape && !again && keyboard.leaving == Leaving::Asked;
++            keyboard.leaving = match (escape, keyboard.leaving) {
++                _ if again => Leaving::Left,
++                (true, _) => Leaving::Asked,
++                _ if enter => Leaving::Entered,
++                (false, leaving) if !typed && !mouse => leaving,
++                (false, _) => Leaving::Stays,
++            };
++            keyboard.escape_away = escape && keyboard.away;
++            keyboard.typed = false;
++            keyboard.used = mouse || escape || enter || pressed(&[Key::Space]);
++            keyboard.walking = !keyboard.used && (keyboard.walking || alt || pressed(&WALKING));
++            if !raw.events.is_empty() {
++                keyboard.tries = 0;
++            }
++        });
++    }
++
++    /// The window's body, before the slide and the panes are drawn in it.
++    pub(super) fn offer_body(ctx: &Context, body: Rect) {
++        Self::with(ctx, |keyboard| keyboard.body = Some(body));
++    }
++
++    /// The slide is drawn. It has the keyboard while no text on it is edited.
++    pub(crate) fn offer_slide(ctx: &Context, stop: Id) {
++        Self::with(ctx, |keyboard| keyboard.home = Some(Home { stop, slide: true, types: false }));
++    }
++
++    /// The editor of the text being edited is drawn.
++    pub(crate) fn offer_text(ctx: &Context, stop: Id) {
++        Self::with(ctx, |keyboard| {
++            keyboard.home = Some(Home { stop, slide: false, types: true });
++            keyboard.editor = Some(stop);
++        });
++    }
++
++    /// A preview plays in the slide's place, which typing ends.
++    pub(super) fn offer_preview(ctx: &Context) {
++        Self::with(ctx, |keyboard| keyboard.preview = true);
++    }
++
++    /// Typing would go into a shape of the slide.
++    pub(crate) fn offer_shape(ctx: &Context) {
++        Self::with(ctx, |keyboard| {
++            if let Some(home) = &mut keyboard.home {
++                home.types = true;
++            }
++        });
++    }
++
++    /// Whether typed text and the input method are the slide's own in this pass: it is on the screen, no other owner has them,
++    /// and the framework doesn't hand them to the editor of the slide's text.
++    pub(crate) fn types_on_slide(ctx: &Context) -> bool {
++        ctx.with_plugin(|keyboard: &mut Self| keyboard.shown && !keyboard.field_types && keyboard.owner(ctx).is_none()).unwrap_or(true)
++    }
++
++    /// Whether this frame's Escape brings the keyboard back from a control or a field. The slide's own Escape would end the
++    /// editing of its text.
++    pub(crate) fn escape_is_away(ctx: &Context) -> bool {
++        ctx.with_plugin(|keyboard: &mut Self| keyboard.escape_away).unwrap_or(false)
++    }
++
++    /// Whether the last pass ended with the focus elsewhere than on the document.
++    pub(super) fn is_away(ctx: &Context) -> bool {
++        ctx.with_plugin(|keyboard: &mut Self| keyboard.away).unwrap_or(false)
++    }
++
++    /// Typed text goes past the control the focus rests on.
++    pub(super) fn typed(ctx: &Context) {
++        Self::with(ctx, |keyboard| keyboard.typed = true);
++    }
++
++    /// Whether the focus may stay where it is, away from the document.
++    fn rests(&self, ctx: &Context) -> bool {
++        if self.typed {
++            return false;
++        }
++        let in_a_list = || focus::focused_rec(ctx).is_some_and(|record| record.stop.role.moves && self.in_body(ctx, record.stop.root));
++        self.walking || self.leaving == Leaving::Stays && in_a_list()
++    }
++
++    fn in_body(&self, ctx: &Context, widget: Id) -> bool {
++        self.body.zip(ctx.read_response(widget)).is_some_and(|(body, response)| body.contains(response.rect.center()))
++    }
++
++    fn owner(&self, ctx: &Context) -> Option<Owner> {
++        let menu_or_modal = overlay::top(ctx)
++            .and_then(|layer| overlay::entry(ctx, layer))
++            .is_some_and(|layer| matches!(layer.rank, Rank::Popup | Rank::Modal { .. }) && layer.keys != OwnerClass::PassivePopup);
++        if menu_or_modal {
++            return Some(Owner::Layer);
++        }
++        let Some(record) = focus::focused_rec(ctx) else { return ctx.text_edit_focused().then_some(Owner::Field) };
++        let stop = record.stop;
++        if self.editor == Some(stop.id) {
++            return None;
++        }
++        // A dialog that stays open beside the document has the keyboard while the focus is in it.
++        if ctx.read_response(stop.root).is_some_and(|response| response.layer_id.order != Order::Background) {
++            return Some(Owner::Layer);
++        }
++        let field = !stop.press_only && (stop.text || takes_letters(&stop.keys)) || stop.host && ctx.text_edit_focused();
++        let left = match self.leaving {
++            Leaving::Left => true,
++            Leaving::Entered => !popup_open(ctx) && !self.in_body(ctx, stop.root),
++            Leaving::Stays | Leaving::Asked | Leaving::Again => false,
++        };
++        (field && !left).then_some(Owner::Field)
++    }
++
++    /// Whether this pass opened a layer. The framework lists it from the next pass on, and a menu must not lose the focus it is
++    /// about to take.
++    fn opens_a_layer(&mut self, ctx: &Context) -> bool {
++        let layers = ctx.memory(|memory| memory.areas().visible_layer_ids());
++        let layers: Vec<Id> = layers.into_iter().filter(|layer| matches!(layer.order, Order::Middle | Order::Foreground)).map(|layer| layer.id).collect();
++        let opens = layers.iter().any(|layer| !self.layers.contains(layer));
++        self.layers = layers;
++        opens
++    }
++
++    /// Runs this pass again in the same frame, or the next frame at once.
++    fn run_again(ctx: &Context, reason: &'static str) {
++        if frame::discardable(ctx) {
++            frame::discard_pass(ctx, reason);
++        } else {
++            ctx.request_repaint();
++        }
++    }
++}
++
++impl egui::Plugin for DocumentKeyboard {
++    fn debug_name(&self) -> &'static str {
++        "deckcraft.document_keyboard"
++    }
++
++    fn on_begin_pass(&mut self, ui: &mut Ui) {
++        self.field_types = focus::focused_rec(ui.ctx()).is_some_and(|record| record.stop.text);
++        if std::mem::take(&mut self.close_menus) && popup_open(ui.ctx()) {
++            overlay::close_popups(ui.ctx());
++        }
++    }
++
++    /// Runs after the framework's hook, which is installed first: the focus is where this pass leaves it.
++    fn on_end_pass(&mut self, ui: &mut Ui) {
++        let ctx = ui.ctx();
++        if ctx.viewport_id() != ViewportId::ROOT {
++            return;
++        }
++        let opens = self.opens_a_layer(ctx);
++        self.shown = self.home.is_some() || std::mem::take(&mut self.preview);
++        let Some(home) = self.home.take() else {
++            self.away = false;
++            return;
++        };
++        if let Some(owner) = self.owner(ctx).or(opens.then_some(Owner::Layer)) {
++            self.away = true;
++            self.walking = false;
++            // The ribbon's own menu opens without taking the focus. The text would hear Escape first and end its editing.
++            if owner == Owner::Layer
++                && !opens
++                && let Some(record) = focus::focused_rec(ctx).filter(|record| record.stop.id == home.stop)
++            {
++                ctx.memory_mut(|memory| memory.surrender_focus(record.stop.root));
++            }
++            let asked = owner == Owner::Field && self.leaving == Leaving::Asked;
++            if asked && !popup_open(ctx) {
++                self.leaving = Leaving::Again;
++                ctx.request_repaint();
++            } else if (asked || self.leaving == Leaving::Entered || owner == Owner::Layer && (self.used || opens)) && self.tries < TRIES {
++                // What closes now is still listed in this pass, and its last frame would keep the input method off.
++                self.tries += 1;
++                Self::run_again(ctx, "a menu, a list or a dialog may just have closed");
++                ctx.request_repaint();
++            }
++            return;
++        }
++        let at_home = focus::has(ctx, home.stop) || home.slide && !focus::has_any(ctx);
++        self.away = !at_home;
++        // What is pressed keeps the focus until the button is let go: a menu that opens then has it from there.
++        if !at_home && ctx.input(|input| input.pointer.any_down()) {
++            return;
++        }
++        let rests = !at_home && self.rests(ctx);
++        self.walking &= rests;
++        if (at_home || rests) && (!home.types || ctx.output(|output| output.ime.is_some())) {
++            self.tries = 0;
++            return;
++        }
++        if self.tries == TRIES {
++            return;
++        }
++        self.tries += 1;
++        if !at_home && !rests {
++            focus::request(ctx, FocusTarget::Id(home.stop));
++        }
++        Self::run_again(ctx, "the keyboard goes back to the document");
++    }
++}
++
++/// Whether any popup is open, a field's own list included.
++fn popup_open(ctx: &Context) -> bool {
++    overlay::top(ctx).and_then(|layer| overlay::entry(ctx, layer)).is_some_and(|layer| layer.rank == Rank::Popup)
++}
++
++/// Whether a text field, a dialog or an open menu has the keyboard.
++#[cfg(test)]
++pub(crate) fn has_other_owner(ctx: &Context) -> bool {
++    ctx.with_plugin(|keyboard: &mut DocumentKeyboard| keyboard.owner(ctx).is_some()).unwrap_or(false)
++}
+diff --git a/crates/ui-egui/src/app/keys.rs b/crates/ui-egui/src/app/keys.rs
+index cc3f843680ed29d309329b2a8cd87dac1ab9d680..300ff2d0e43c1cd2c8b429b45a8ddb2c1c7dd69f 100644
+--- a/crates/ui-egui/src/app/keys.rs
++++ b/crates/ui-egui/src/app/keys.rs
+@@ -1,4 +1,5 @@
+ use super::SlideApp;
++use super::document_keyboard::DocumentKeyboard;
+ use craft::keymap::{Chord, Key, Mods as KeyMods};
+ use craft::ui::runtime::focus;
+ use craft::ui::runtime::keys::{Intent, with_window_intents};
+@@ -23,6 +24,19 @@ impl SlideApp {
+         !focus::has_any(ctx) || self.slide_canvas.is_some_and(|id| focus::has(ctx, id))
+     }
+ 
++    /// A slide's transition plays once in the place of the editor.
++    pub(super) fn previews_transition(&self) -> bool {
++        self.show.as_ref().is_some_and(|show| show.preview_only)
++    }
++
++    /// Typing ends a preview of the slide's transition or animations and goes on in its text.
++    fn end_previews(&mut self) {
++        self.stop_anim_preview();
++        if self.previews_transition() {
++            let _ = self.run("show.end", serde_json::json!({}));
++        }
++    }
++
+     /// Applies only the raw input this pass receives after the framework has routed owned keys.
+     /// A second pass has no earlier pass's events or queued key state to replay.
+     pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
+@@ -39,9 +53,26 @@ impl SlideApp {
+                 }
+             });
+         }
+-        if self.session.active().is_none() || self.backstage_open() {
++        if self.session.active().is_none() || self.backstage_open() || (self.show.is_some() && !self.previews_transition()) {
+             return;
+         }
++        // The browser ends a composition when a menu or a list takes the keyboard. The letters stay; left open, the next
++        // syllable would replace them.
++        if DocumentKeyboard::is_away(ctx) && self.session.active().is_some_and(|state| state.composition.is_some()) {
++            self.session.settle_composition();
++        }
++        // Typing starts in the text being edited or in the one selected shape, unless that is locked.
++        let takes_text = |session: &deckcraft_engine::Session| {
++            session.active().is_some_and(|state| {
++                let shape = match &state.selection.text {
++                    Some(text) if text.notes => return true,
++                    Some(text) => Some(text.shape),
++                    None if state.selection.shapes.len() == 1 => state.selection.shapes.first().copied(),
++                    None => None,
++                };
++                shape.and_then(|id| state.shape(id)).is_some_and(|shape| !shape.locked)
++            })
++        };
+         for event in ctx.input(|input| input.events.clone()) {
+             if crate::dialogs::modal_open(ctx) || self.palette_open || self.backstage_open() {
+                 break;
+@@ -61,8 +92,11 @@ impl SlideApp {
+                         self.set_status(error);
+                     }
+                 }
+-                egui::Event::Text(text) if self.slide_has_keyboard(ctx) => {
+-                    if self.session.active().is_some_and(|d| d.selection.text.is_some() || d.selection.shapes.len() == 1)
++                // Space belongs to a control the user walked to, everything else typed there is for the slide.
++                egui::Event::Text(text) if DocumentKeyboard::types_on_slide(ctx) && (self.slide_has_keyboard(ctx) || !text.trim().is_empty()) => {
++                    DocumentKeyboard::typed(ctx);
++                    self.end_previews();
++                    if takes_text(&self.session)
+                         && let Err(error) = self.session.type_text(&text)
+                     {
+                         self.set_status(error.to_string());
+@@ -71,13 +105,23 @@ impl SlideApp {
+                 // The canvas composes for a selected shape (`text_host::show_selection_ime`): the first preedit starts
+                 // editing it, and the framework editor takes the composition from there. A commit or deletion with
+                 // nothing edited is a stale one and must not replace the shape's text.
+-                egui::Event::Ime(egui::ImeEvent::Preedit { text, active_range_chars }) if self.slide_has_keyboard(ctx) => {
+-                    if self.session.active().is_some_and(|d| d.selection.text.is_none() && d.selection.shapes.len() == 1)
++                egui::Event::Ime(egui::ImeEvent::Preedit { text, active_range_chars }) if DocumentKeyboard::types_on_slide(ctx) => {
++                    DocumentKeyboard::typed(ctx);
++                    self.end_previews();
++                    crate::canvas::text_host::restart_editor(ctx);
++                    if takes_text(&self.session)
+                         && let Err(error) = self.session.compose_text(&text, active_range_chars.map(|range| (range.start, range.end)))
+                     {
+                         self.set_status(error.to_string());
+                     }
+                 }
++                egui::Event::Ime(egui::ImeEvent::Commit(text)) if DocumentKeyboard::types_on_slide(ctx) => {
++                    if self.session.active().is_some_and(|d| d.composition.is_some())
++                        && let Err(error) = self.session.commit_text(&text)
++                    {
++                        self.set_status(error.to_string());
++                    }
++                }
+                 _ => {}
+             }
+         }
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index c886dcff4b8673e0b65ec221f4e351e7a3712ca4..7b24ebf3e51768ca44e496706ac69b6fbd8fa7fc 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -15,6 +15,7 @@ use deckcraft_engine::Target;
+ use egui::{Rect, Ui};
+ 
+ use crate::SlideApp;
++use crate::app::document_keyboard::DocumentKeyboard;
+ 
+ pub(crate) mod context_menu;
+ mod find;
+@@ -67,6 +68,7 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut Ui) {
+     let strips = (app.ui.ruler && !app.anim_preview_active()).then(|| rulers::rulers(app)).flatten();
+     let canvas_id = ui.scope_id().with("slide_canvas");
+     app.slide_canvas = Some(canvas_id);
++    DocumentKeyboard::offer_slide(ui.ctx(), canvas_id);
+     let strips_clip = ui.clip_rect().intersect(room);
+     let mut canvas = Canvas::new(Word::plain("Slide canvas"))
+         .id(canvas_id)
+@@ -101,13 +103,16 @@ pub(crate) fn show(app: &mut SlideApp, ui: &mut Ui) {
+             find::show(app, ui, &space);
+             handles::show(app, ui, &space);
+             ask = text_host::show_editor(app, ui, &space).and_then(|output| output.context);
+-            text_host::show_selection_ime(app, ui, &space);
++            text_host::show_selection_ime(app, ui, Some(&space));
+             rulers::show_text_ruler(app, ui, &space, room, strips_clip);
+             squiggles::show_marks(app, ui, &space);
+             media::show_controls(app, ui, &space);
+             // PLAN: assumed pub(super) fn slide_gifs(app: &mut SlideApp, now: f64) -> Vec<crate::media::Gif> (canvas-w7)
+             let gifs = picture::slide_gifs(app, ui.input(|input| input.time));
+             media::gif_buttons(app, ui, &space, &gifs);
++        } else {
++            // The text isn't drawn as an editor while a preview plays. Typing ends the preview and goes on in it.
++            text_host::show_selection_ime(app, ui, Some(&space));
+         }
+         if let Some(pass) = tool_pass(&body.env) {
+             let result = if !app.anim_preview_active()
+diff --git a/crates/ui-egui/src/canvas/text_host.rs b/crates/ui-egui/src/canvas/text_host.rs
+index be29425e5c4e89f84263c1ba805d30698943f491..11dd806d96bd0859fdc2c10c32cdde7670b0f274 100644
+--- a/crates/ui-egui/src/canvas/text_host.rs
++++ b/crates/ui-egui/src/canvas/text_host.rs
+@@ -11,6 +11,7 @@ use craft::ui::runtime::{
+     env::with_env,
+     focus::{self, FocusRequest},
+ };
++use crate::app::document_keyboard::DocumentKeyboard;
+ use deckcraft_engine::{Session, TextReplaceKind, TextSel, cmd::text};
+ use deckcraft_geom::Affine;
+ use deckcraft_model::{edit, text::TextBody};
+@@ -384,7 +385,7 @@ fn document_bounds(points: [deckcraft_geom::Point; 4], transform: Affine) -> Rec
+ /// The editor takes keyboard focus in the first pass it is shown, and again after a pass without it, including
+ /// frames in which the canvas was not laid out at all (the File view replaces it).
+ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &CanvasSpace) -> Option<TextEditorOutput> {
+-    let shown = egui::Id::unique("slide-text-editor-shown");
++    let shown = shown_id();
+     let frame = ui.ctx().cumulative_frame_nr();
+     let hosted = ui.data(|data| data.get_temp::<(egui::Id, u64, u64)>(shown)).filter(|(_, at, _)| at + 1 >= frame);
+     let blocked = crate::dialogs::modal_open(ui.ctx()) || app.palette_open || app.backstage_open() || app.opening.is_some();
+@@ -418,6 +419,7 @@ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &Canvas
+         editor = editor.request_focus(FocusRequest::Take);
+     }
+     ui.data_mut(|data| data.insert_temp(shown, (key, frame, since)));
++    DocumentKeyboard::offer_text(ui.ctx(), id);
+     let output = if app.caret_blink == Some(false) {
+         with_env(ui, |env| env.motion = Some(MotionMode::Off), |ui| editor.show_at(ui, bounds))
+     } else {
+@@ -444,14 +446,26 @@ pub(crate) fn show_editor(app: &mut crate::SlideApp, ui: &mut Ui, space: &Canvas
+     Some(output)
+ }
+ 
+-/// Publishes the input method for the one selected shape while the slide has the keyboard and no editor focus owns it:
++/// Where `show_editor` keeps which editor it showed last.
++fn shown_id() -> egui::Id {
++    egui::Id::unique("slide-text-editor-shown")
++}
++
++/// Has the next [`show_editor`] start a new run of the editor, which adopts the composition the canvas began. The run that
++/// is there would take the moved caret for a click and end the composition.
++pub(crate) fn restart_editor(ctx: &egui::Context) {
++    ctx.data_mut(|data| data.remove::<(egui::Id, u64, u64)>(shown_id()));
++}
++
++/// Publishes the input method for the one selected shape while the keyboard is the document's and no editor focus owns it:
+ /// the canvas is then the app's own IME editor, so the platform composes and the first preedit starts editing the shape
+ /// (`Session::compose_text`, from the key stage). It also covers the frame that edit starts in, until the framework
+ /// editor takes the focus and adopts the composition. Keys and typed text stay with the key stage.
+-pub(crate) fn show_selection_ime(app: &mut crate::SlideApp, ui: &Ui, space: &CanvasSpace) {
++/// Without a `space` a preview plays where the slide was.
++pub(crate) fn show_selection_ime(app: &mut crate::SlideApp, ui: &Ui, space: Option<&CanvasSpace>) {
+     let ctx = ui.ctx();
+     let viewport = ctx.viewport_id();
+-    let blocked = crate::dialogs::modal_open(ctx) || app.palette_open || app.backstage_open() || app.opening.is_some() || !app.slide_has_keyboard(ctx);
++    let blocked = crate::dialogs::modal_open(ctx) || app.palette_open || app.backstage_open() || app.opening.is_some() || !DocumentKeyboard::types_on_slide(ctx);
+     let target = app.session.active().filter(|_| !blocked).and_then(|st| {
+         let id = match &st.selection.text {
+             Some(edited) if !edited.notes => edited.shape,
+@@ -459,10 +473,11 @@ pub(crate) fn show_selection_ime(app: &mut crate::SlideApp, ui: &Ui, space: &Can
+             None if st.selection.shapes.len() == 1 => st.selection.shapes[0],
+             None => return None,
+         };
+-        let shape = st.shape(id)?;
++        let shape = st.shape(id).filter(|shape| !shape.locked)?;
+         let x = deckcraft_engine::cmd::xfrm_of(&st.doc, &st.selection, shape);
+         let a = x.affine();
+-        let rect = screen_bounds(quad(deckcraft_geom::Rect::new(0.0, 0.0, x.w, x.h)).map(|p| space.view.to_screen(a * p)));
++        let corners = quad(deckcraft_geom::Rect::new(0.0, 0.0, x.w, x.h));
++        let rect = space.map_or(ui.max_rect(), |space| screen_bounds(corners.map(|p| space.view.to_screen(a * p))));
+         Some((egui::Id::unique(("slide-selection-ime", st.uid, id.0)), st.revision, rect))
+     });
+     let Some((owner, revision, rect)) = target else {
+@@ -476,6 +491,7 @@ pub(crate) fn show_selection_ime(app: &mut crate::SlideApp, ui: &Ui, space: &Can
+     )
+     .purpose(egui::IMEPurpose::Normal)
+     .unavailable_revision(revision);
++    DocumentKeyboard::offer_shape(ctx);
+     let Some(update) = app.selection_ime.observe(viewport, Some(observation)) else { return };
+     ctx.output_mut(|output| {
+         let mut ime = egui::output::IMEOutput::new(update.owner, update.context_generation, update.purpose, rect, rect);
+diff --git a/crates/ui-egui/src/canvas/tool.rs b/crates/ui-egui/src/canvas/tool.rs
+index 4f83909477882fc40ded78417ff595346f3f3251..9196c1dd4144a47934d615dac6e6e8f06e4905c9 100644
+--- a/crates/ui-egui/src/canvas/tool.rs
++++ b/crates/ui-egui/src/canvas/tool.rs
+@@ -16,6 +16,7 @@ use egui::Context;
+ use serde_json::{Value, json};
+ 
+ use crate::SlideApp;
++use crate::app::document_keyboard::DocumentKeyboard;
+ 
+ const FINISH_KEYS: &[Chord] = &[Chord::new(KeyMods::NONE, Key::Enter), Chord::new(KeyMods::NONE, Key::Escape)];
+ const SHAPE_KEYS: &[Chord] = &[
+@@ -293,6 +294,7 @@ impl CanvasTool for EngineTool<'_> {
+         }
+         let (name, mods) = match key {
+             ToolKey::Submit => ("Enter", cx.mods),
++            ToolKey::Cancel if DocumentKeyboard::escape_is_away(self.ctx) => return true,
+             ToolKey::Cancel if claims.keys.contains(&Chord::new(KeyMods::NONE, Key::Escape)) => ("Escape", cx.mods),
+             ToolKey::Delete { forward, .. } if claims.deletes => (if *forward { "Delete" } else { "Backspace" }, cx.mods),
+             ToolKey::Nudge { direction, mods, .. } if !mods.cmd && !mods.ctrl => {
+diff --git a/crates/ui-egui/src/document_keyboard_tests.rs b/crates/ui-egui/src/document_keyboard_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..20ee06cdef42e28442f0498632ba36d71c4a1fef
+--- /dev/null
++++ b/crates/ui-egui/src/document_keyboard_tests.rs
+@@ -0,0 +1,354 @@
++//! Whatever the mouse or Escape did last, typing goes into the text being edited, Latin keys and composed syllables alike
++//! (`app::document_keyboard`).
++#![allow(clippy::unwrap_used, clippy::expect_used)]
++
++use deckcraft_engine::Session;
++use egui::accesskit::Role;
++use egui::{Event, ImeEvent, Key, Modifiers, PointerButton, Pos2};
++use egui_kittest::Harness;
++use egui_kittest::kittest::{NodeT, Queryable};
++use serde_json::json;
++
++use crate::{Services, SlideApp};
++
++type App = Harness<'static, SlideApp>;
++
++/// The title of the first slide is being edited, with the caret behind "Title".
++fn editing() -> App {
++    // The tests' font has no tick for menu rows and no Hangul.
++    let builder = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).allow_missing_glyphs();
++    let mut h = crate::test_harness::harness_with(Session::with_new(), Services::default(), builder, |_| {});
++    let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++    h.state_mut().run("text.edit", json!({"id": title})).unwrap();
++    h.state_mut().run("text.insert", json!({"text": "Title"})).unwrap();
++    h.run_steps(3);
++    h
++}
++
++/// The text being edited, else the title's.
++fn text(h: &App) -> String {
++    let state = h.state().session.active().unwrap();
++    let slide = &state.doc.slides[state.selection.slide];
++    let edited = state.selection.text.as_ref().and_then(|text| slide.shapes.iter().find(|shape| shape.id == text.shape));
++    let shape = edited.unwrap_or(&slide.shapes[0]);
++    shape.text.as_ref().map(|t| t.paragraphs.iter().map(|p| p.text()).collect::<Vec<_>>().join("\n")).unwrap_or_default()
++}
++
++fn frame(h: &mut App, events: impl IntoIterator<Item = Event>) {
++    h.input_mut().events.extend(events);
++    h.run_steps(1);
++}
++
++/// A click. `true`: the frame that lets the button go asked for the input method if the keyboard was the document's then.
++fn press(h: &mut App, pos: Pos2, button: PointerButton) -> bool {
++    frame(h, [Event::PointerMoved(pos)]);
++    for pressed in [true, false] {
++        frame(h, [Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
++    }
++    ready(h)
++}
++
++fn key(h: &mut App, key: Key) {
++    for pressed in [true, false] {
++        frame(h, [Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
++    }
++}
++
++/// Whether the last frame asked for the input method, or had no reason to.
++fn ready(h: &App) -> bool {
++    let edited = h.state().session.active().is_some_and(|state| state.selection.text.is_some());
++    !edited || crate::app::document_keyboard::has_other_owner(&h.ctx) || h.output().platform_output.ime.is_some()
++}
++
++/// One syllable as a browser's input method sends it, in frames that follow each other.
++fn syllable(h: &mut App) {
++    for step in ["ㅎ", "하", "한"] {
++        frame(h, [Event::Ime(ImeEvent::Preedit { text: step.into(), active_range_chars: None })]);
++    }
++    frame(h, [Event::Ime(ImeEvent::Commit("한".into()))]);
++}
++
++/// Composes a syllable and types a letter, and says where they went.
++fn assert_types(h: &mut App, after: &str) {
++    assert!(ready(h), "no input method after {after}");
++    let before = text(h);
++    syllable(h);
++    assert_eq!(text(h), format!("{before}한"), "after {after}");
++    frame(h, [Event::Text("a".into())]);
++    assert_eq!(text(h), format!("{before}한a"), "after {after}");
++}
++
++fn named(h: &App, name: &str) -> Pos2 {
++    let roles = [Role::Button, Role::CheckBox, Role::MenuItem, Role::ComboBox, Role::EditableComboBox, Role::RadioButton, Role::SpinButton];
++    let mut nodes = h.get_all_by_label(name);
++    nodes.find(|node| roles.contains(&node.accesskit_node().role())).unwrap_or_else(|| panic!("no control {name}")).rect().center()
++}
++
++#[test]
++fn typing_goes_on_after_a_click_on_a_control() {
++    let mut h = editing();
++    for name in ["Bold", "Center", "Notes", "Zoom In", "Bold"] {
++        let at = named(&h, name);
++        assert!(press(&mut h, at, PointerButton::Primary), "{name}: the frame of the click");
++        assert_types(&mut h, name);
++    }
++}
++
++#[test]
++fn typing_goes_on_after_escape_closes_a_menu() {
++    let mut h = editing();
++    for name in ["Layout", "Font Color options"] {
++        let at = named(&h, name);
++        press(&mut h, at, PointerButton::Primary);
++        h.run_steps(2);
++        assert!(crate::app::document_keyboard::has_other_owner(&h.ctx), "{name} opened");
++        key(&mut h, Key::Escape);
++        assert_types(&mut h, name);
++    }
++    let at = h.state().slide_rect().unwrap().center();
++    press(&mut h, at, PointerButton::Secondary);
++    h.run_steps(2);
++    key(&mut h, Key::Escape);
++    assert_types(&mut h, "the context menu");
++}
++
++#[test]
++fn typing_goes_on_after_a_slide_show() {
++    let mut h = editing();
++    h.state_mut().disable_presenter_view();
++    h.state_mut().run("show.start", json!({})).unwrap();
++    h.run_steps(3);
++    assert!(h.state().show.is_some());
++    key(&mut h, Key::Escape);
++    assert!(h.state().show.is_none());
++    assert_types(&mut h, "the slide show");
++}
++
++#[test]
++fn a_control_reached_by_keys_keeps_the_focus_until_it_is_used() {
++    let mut h = editing();
++    key(&mut h, Key::F6);
++    h.run_steps(2);
++    let stop = craft::ui::runtime::focus::focused_rec(&h.ctx).unwrap().stop.id;
++    assert_ne!(Some(stop), h.state().slide_canvas, "F6 leaves the slide");
++    key(&mut h, Key::Escape);
++    assert_types(&mut h, "Escape on a control");
++    key(&mut h, Key::F6);
++    assert_types(&mut h, "F6");
++}
++
++/// Name and middle of every enabled control of the ribbon as it is drawn now, left to right.
++fn ribbon_controls(h: &App) -> Vec<(String, Pos2)> {
++    let bottom = h.state().slide_rect().unwrap().top().min(h.state().canvas_rect().unwrap().top());
++    let roles = [Role::Button, Role::CheckBox, Role::ComboBox, Role::EditableComboBox, Role::RadioButton, Role::Switch, Role::SpinButton, Role::MenuItem];
++    let mut found: Vec<(String, Pos2)> = h
++        .root()
++        .children_recursive()
++        .filter(|node| roles.contains(&node.accesskit_node().role()) && !node.accesskit_node().is_disabled())
++        .filter(|node| node.rect().bottom() <= bottom && node.rect().top() > 60.0 && node.rect().is_positive())
++        .map(|node| (node.accesskit_node().label().unwrap_or_default(), node.rect().center()))
++        .collect();
++    found.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)));
++    found
++}
++
++/// Every control of every tab: click it, close what it opened with Escape, compose a syllable.
++#[test]
++fn typing_goes_on_after_every_control_of_the_ribbon() {
++    use crate::app::document_keyboard::has_other_owner;
++    let (mut tried, mut elsewhere, mut late, mut lost) = (0, Vec::new(), Vec::new(), Vec::new());
++    let mut h = editing();
++    let tabs = ["Home", "Insert", "Draw", "Design", "Transitions", "Animations", "Slide Show", "Review", "View", "Shape Format"];
++    for tab in tabs {
++        let show = |h: &mut App| {
++            h.state_mut().ui.tab = tab.into();
++            h.run_steps(3);
++        };
++        show(&mut h);
++        for (name, at) in ribbon_controls(&h) {
++            tried += 1;
++            if !press(&mut h, at, PointerButton::Primary) {
++                late.push(format!("{tab} › {name}"));
++            }
++            h.run_steps(2);
++            for _ in 0..4 {
++                if has_other_owner(&h.ctx) || h.state().show.is_some() {
++                    key(&mut h, Key::Escape);
++                    h.run_steps(2);
++                }
++            }
++            let edited = |h: &App| h.state().session.active().and_then(|state| state.selection.text.as_ref().map(|text| text.shape));
++            // The sorter and the notes page show no slide to type on.
++            let slide_shown = !matches!(h.state().ui.view, crate::ViewMode::Sorter | crate::ViewMode::NotesPage);
++            let kept = slide_shown && edited(&h).is_some() && !has_other_owner(&h.ctx) && h.state().session.active().unwrap().selection.slide == 0;
++            if kept {
++                let before = text(&h).matches('한').count();
++                syllable(&mut h);
++                if text(&h).matches('한').count() != before + 1 {
++                    lost.push(format!("{tab} › {name}"));
++                }
++            } else {
++                elsewhere.push(format!("{tab} › {name}: other {} edited {:?} slide {}", has_other_owner(&h.ctx), edited(&h), h.state().session.active().unwrap().selection.slide));
++            }
++            if !kept || h.state().session.active().unwrap().doc.slides.len() != 1 || lost.last().is_some_and(|last| *last == format!("{tab} › {name}")) {
++                h = editing();
++            }
++            show(&mut h);
++        }
++    }
++    eprintln!("SWEEP tried {tried}\nELSEWHERE {elsewhere:#?}\nLATE {late:#?}\nLOST {lost:#?}");
++    assert!(tried > 200, "{tried} controls");
++    assert!(lost.is_empty(), "typing is lost after {lost:?}");
++}
++
++/// Escape in a ribbon field takes back what was typed there and leaves it, and Enter leaves it too.
++#[test]
++fn typing_goes_on_after_a_field_of_the_ribbon() {
++    let size = |h: &App| {
++        let shape = &h.state().session.active().unwrap().doc.slides[0].shapes[0];
++        shape.text.as_ref().unwrap().paragraphs[0].runs.first().and_then(|run| run.props.size)
++    };
++    let mut h = editing();
++    h.state_mut().run("text.selectAll", json!({})).unwrap();
++    h.run_steps(2);
++    let before = size(&h);
++    let field = named(&h, "Font size");
++    press(&mut h, field, PointerButton::Primary);
++    h.run_steps(2);
++    frame(&mut h, [Event::Text("99".into())]);
++    h.run_steps(2);
++    key(&mut h, Key::Escape);
++    h.run_steps(3);
++    assert_eq!(size(&h), before, "Escape takes the size back");
++    assert!(!crate::app::document_keyboard::has_other_owner(&h.ctx));
++    assert!(ready(&h));
++    press(&mut h, field, PointerButton::Primary);
++    h.run_steps(2);
++    key(&mut h, Key::Enter);
++    h.run_steps(3);
++    key(&mut h, Key::ArrowRight);
++    assert_types(&mut h, "Enter in the size field");
++}
++
++/// A click on a slide in the list leaves the arrow keys to the list; what is typed next goes into the selected shape of the slide.
++#[test]
++fn a_list_beside_the_slide_keeps_the_arrow_keys_and_not_the_typing() {
++    let mut h = editing();
++    h.state_mut().run("slide.new", json!({})).unwrap();
++    h.run_steps(3);
++    let tile = Pos2::new(h.state().ui.thumbs_width / 2.0, 220.0);
++    press(&mut h, tile, PointerButton::Primary);
++    h.run_steps(2);
++    let slide = |h: &App| h.state().session.active().unwrap().selection.slide;
++    let clicked = slide(&h);
++    key(&mut h, if clicked == 0 { Key::ArrowDown } else { Key::ArrowUp });
++    h.run_steps(2);
++    assert_ne!(slide(&h), clicked, "the arrow goes to another slide");
++    h.state_mut().run("slide.go", json!({"index": 0})).unwrap();
++    let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++    h.state_mut().run("selection.select", json!({"ids": [title]})).unwrap();
++    h.run_steps(2);
++    assert!(ready(&h));
++    syllable(&mut h);
++    assert_eq!(text(&h), "한");
++}
++
++/// A submenu opens again under the pointer that rests on its row, so Escape alone never got out of it.
++#[test]
++fn two_escapes_leave_a_submenu_under_the_pointer() {
++    let mut h = editing();
++    for name in ["Shape Effects", "Shadow"] {
++        let at = named(&h, name);
++        press(&mut h, at, PointerButton::Primary);
++        h.run_steps(20);
++    }
++    for _ in 0..2 {
++        key(&mut h, Key::Escape);
++        h.run_steps(15);
++    }
++    assert_types(&mut h, "the submenu");
++}
++
++/// One click into the text of a slide puts the caret there.
++#[test]
++fn a_click_into_the_text_edits_it() {
++    let mut h = editing();
++    let slide = h.state().slide_rect().unwrap();
++    let edited = |h: &App| h.state().session.active().unwrap().selection.text.is_some();
++    // Beside the slide's shapes: nothing is edited.
++    press(&mut h, slide.min + egui::vec2(8.0, 8.0), PointerButton::Primary);
++    h.run_steps(3);
++    assert!(!edited(&h));
++    let title = &h.state().session.active().unwrap().doc.slides[0].shapes[0];
++    let (doc, sel) = (h.state().session.active().unwrap(), &h.state().session.active().unwrap().selection);
++    let at = deckcraft_engine::cmd::xfrm_of(&doc.doc, sel, title);
++    let center = h.state().canvas_view.to_screen(craft::behavior::kurbo::Point::new(at.x + at.w / 2.0, at.y + at.h * 0.8));
++    press(&mut h, Pos2::new(center.x as f32, center.y as f32), PointerButton::Primary);
++    h.run_steps(3);
++    assert!(edited(&h));
++    syllable(&mut h);
++    assert!(text(&h).contains('한'));
++}
++
++/// A menu opened in the middle of a syllable: the browser commits it then, which the menu's frames ignore.
++#[test]
++fn an_open_syllable_stays_when_a_menu_takes_the_keyboard() {
++    let mut h = editing();
++    frame(&mut h, [Event::Ime(ImeEvent::Preedit { text: "글".into(), active_range_chars: None })]);
++    let at = named(&h, "Layout");
++    press(&mut h, at, PointerButton::Primary);
++    frame(&mut h, [Event::Ime(ImeEvent::Commit("글".into()))]);
++    h.run_steps(2);
++    assert_eq!(text(&h), "Title글");
++    assert!(h.state().session.active().unwrap().composition.is_none(), "the next syllable must not replace this one");
++}
++
++/// A preview plays on the slide for a while. What is typed in the meantime ends it and goes into the text.
++#[test]
++fn typing_ends_a_preview() {
++    let mut h = editing();
++    h.state_mut().run("transition.set", json!({"kind": "fade", "duration": 5000})).unwrap();
++    for tab in ["Transitions", "Animations"] {
++        h.state_mut().run("animation.add", json!({"effect": "fade"})).unwrap();
++        let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++        h.state_mut().run("text.edit", json!({"id": title})).unwrap();
++        h.state_mut().ui.tab = tab.into();
++        h.run_steps(3);
++        let at = named(&h, "Preview");
++        press(&mut h, at, PointerButton::Primary);
++        h.run_steps(1);
++        let plays = |h: &App| h.state().show.is_some() || h.state().anim_preview_active();
++        assert!(plays(&h), "{tab}");
++        assert_types(&mut h, tab);
++        assert!(!plays(&h), "{tab}");
++    }
++}
++
++/// The bug this prevents: letters pressed during a show or in the slide sorter went into the text behind it, unseen.
++#[test]
++fn typing_over_a_hidden_slide_changes_nothing() {
++    for (command, params) in [("show.start", json!({})), ("view.reading", json!({})), ("view.sorter", json!({}))] {
++        let mut h = editing();
++        h.state_mut().disable_presenter_view();
++        h.state_mut().run(command, params).unwrap();
++        h.run_steps(3);
++        syllable(&mut h);
++        frame(&mut h, [Event::Text("b".into())]);
++        h.run_steps(2);
++        assert_eq!(text(&h), "Title", "{command}");
++    }
++}
++
++/// The menu of the ribbon's right button opens with the press. Escape belongs to it, not to the text.
++#[test]
++fn escape_closes_the_menu_of_the_ribbon_and_not_the_editing() {
++    let mut h = editing();
++    let tab = h.get_by_role_and_label(Role::Tab, "Home").rect().center();
++    press(&mut h, tab, PointerButton::Secondary);
++    h.run_steps(3);
++    assert!(crate::app::document_keyboard::has_other_owner(&h.ctx));
++    key(&mut h, Key::Escape);
++    h.run_steps(3);
++    assert!(h.state().session.active().unwrap().selection.text.is_some(), "the text is still edited");
++    assert_types(&mut h, "the ribbon's menu");
++}
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 9671ce43f7ffec261daa57363867061237e69307..662867b9df02d356f8bc550743a1111988507e8f 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -306,6 +306,8 @@ mod host_save_tests;
+ #[cfg(test)]
+ mod huge_deck_tests;
+ #[cfg(test)]
++mod document_keyboard_tests;
++#[cfg(test)]
+ mod ime_tests;
+ #[cfg(test)]
+ mod inbox_tests;
+diff --git a/crates/ui-egui/src/panels/thumbs.rs b/crates/ui-egui/src/panels/thumbs.rs
+index aca52f64a39df024ef028ad5c3b1e083313157d7..0bab887412c59ce625bf841b6451b057c40e7a9b 100644
+--- a/crates/ui-egui/src/panels/thumbs.rs
++++ b/crates/ui-egui/src/panels/thumbs.rs
+@@ -134,7 +134,12 @@ pub(crate) fn body(app: &mut SlideApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
+                 let mut ids: Vec<_> =
+                     doc.slides.iter().map(|slide| u64::from(slide.id.0)).filter(|id| selection.contains(id) && Some(*id) != selection.lead).collect();
+                 ids.extend(selection.lead.filter(|id| selection.contains(id)));
+-                let _ = app.run("slide.selectSlides", json!({"ids": ids, "add": false}));
++                // Escape clears a list's selection. Some slide is always the current one, so with one selected there is
++                // nothing to clear, and the command would end the editing of its text.
++                let slides = app.session.active().map_or(0, |state| state.selection.slides.len());
++                if !ids.is_empty() || slides > 1 {
++                    let _ = app.run("slide.selectSlides", json!({"ids": ids, "add": false}));
++                }
+             }
+             CollectionEvent::Picked { key, .. } => {
+                 let _ = app.run("slide.go", json!({"id": key}));
+diff --git a/crates/ui-egui/src/ribbon/home.rs b/crates/ui-egui/src/ribbon/home.rs
+index 4d93d622802d4f77419548a6772a6839b9a59759..f84b0b4ff1d2dfc1e601a4d09217e58e9388f075 100644
+--- a/crates/ui-egui/src/ribbon/home.rs
++++ b/crates/ui-egui/src/ribbon/home.rs
+@@ -165,8 +165,14 @@ fn font(app: &mut SlideApp, ui: &mut Ui, state: &Value) {
+             if picked.action == Some(0) {
+                 let _ = app.run("font.rescan", json!({}));
+             }
+-            let presets: Vec<_> =
+-                deckcraft_engine::cmd::format::SIZES.iter().map(|size| Entry::new(NumberPick::Number(*size), size.to_string())).collect();
++            // With the current size missing from the list, Enter after "44" took the list's first row: 8 points.
++            let mut sizes = deckcraft_engine::cmd::format::SIZES.to_vec();
++            if let Some(size) = state["size"].as_f64()
++                && let Err(at) = sizes.binary_search_by(|other| other.total_cmp(&size))
++            {
++                sizes.insert(at, size);
++            }
++            let presets: Vec<_> = sizes.iter().map(|size| Entry::new(NumberPick::Number(*size), size.to_string())).collect();
+             let size = NumberField::new(Word::plain(tl!("Font size")), Bind::given(state["size"].as_f64()))
+                 .presets(&presets)
+                 .preset_click(PresetClick::OpensList)
+diff --git a/crates/ui-egui/src/show/ui.rs b/crates/ui-egui/src/show/ui.rs
+index 34d646a8938dd3100f90ba65c31926bcf5c9ebed..f45841efce48972b538b2024b91940177383e7d6 100644
+--- a/crates/ui-egui/src/show/ui.rs
++++ b/crates/ui-egui/src/show/ui.rs
+@@ -530,6 +530,9 @@ fn finish(app: &mut SlideApp, mut show: Show, now: f64, keep: bool) {
+             app.set_status("Slide timings recorded.");
+         }
+         let last = show.state.slide;
+-        let _ = app.run("slide.go", json!({"index": last}));
++        // Going to the slide the editor is on would only end the editing of its text.
++        if app.session.active().is_some_and(|state| state.selection.slide != last) {
++            let _ = app.run("slide.go", json!({"index": last}));
++        }
+     }
+ }

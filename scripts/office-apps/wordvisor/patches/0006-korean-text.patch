@@ -1,0 +1,32 @@
+Spelling: leave words with Hangul in them alone.
+
+Korean attaches its particles to a word of another language without a space ("API로", "Python으로"). The English word list knows none of them, so
+every such word was underlined; there is no Korean word list to judge them by.
+
+---
+diff --git a/crates/layout/src/para/proof.rs b/crates/layout/src/para/proof.rs
+index 0b9794193..e694158da 100644
+--- a/crates/layout/src/para/proof.rs
++++ b/crates/layout/src/para/proof.rs
+@@ -47,13 +47,20 @@ pub fn paragraph_issues(
+     let text = proof_text(p);
+     let spans: Vec<(std::ops::Range<usize>, wordcraft_proof::ProofLang)> = runs.iter().map(|r| (r.range.clone(), r.lang)).collect();
+     let skipped = skipped_ranges(runs);
+-    let issues = wordcraft_proof::check_text_with(&text, &spans, spelling, grammar, list_item);
++    let mut issues = wordcraft_proof::check_text_with(&text, &spans, spelling, grammar, list_item);
++    issues.retain(|i| !(i.kind == wordcraft_proof::IssueKind::Spelling && text.get(i.start..i.end).is_some_and(has_hangul)));
+     if skipped.is_empty() {
+         return issues;
+     }
+     issues.into_iter().filter(|i| !overlaps(&skipped, i.start, i.end)).collect()
+ }
+ 
++/// Korean puts its particles right after a word of another language (`API로`, `Python으로`), so such a word is in no
++/// word list, and there is no Korean one: it is left alone rather than underlined in every sentence.
++fn has_hangul(word: &str) -> bool {
++    word.chars().any(|c| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7A3}'))
++}
++
+ /// The byte ranges of the runs left unchecked, in order, those that overlap merged: their
+ /// starts and ends both rise, so [`overlaps`] finds an issue's by binary search instead of
+ /// looking at every run for every issue.

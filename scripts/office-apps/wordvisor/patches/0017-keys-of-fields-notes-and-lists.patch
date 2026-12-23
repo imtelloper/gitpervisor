@@ -1,0 +1,338 @@
+- The chord of a command that acts on the page does nothing while a text field has the keyboard (craft-libs 0010): Ctrl+Enter in a comment only
+  posts it. Saving, printing, the views and finding work from anywhere.
+- F3, Shift+F3 and Ctrl+G are Word's Find Next and Change Case again; the framework's find bar held them with commands this app does not know.
+- A press ends the syllable being composed before the app hears of the press, so it stays where it was typed. It landed where the click put the
+  caret. The input keeps the keyboard, and the browser sends its `compositionend` as always.
+- Escape in a footnote or endnote goes back to its reference, not to the start of the document.
+- A text field's own menu (Cut, Copy, Paste, Undo, Select All) speaks the interface language: the framework names these commands in English.
+- The native tests of the lists that take the keyboard with their arrow (craft-libs 0010).
+
+---
+diff --git a/apps/wordcraft-web/src/host.rs b/apps/wordcraft-web/src/host.rs
+index 8210b80bfb1445ae3a627fb618cf3747dd022b84..62d1c18e02e640287a0f6abd3818bcf9747230c6 100644
+--- a/apps/wordcraft-web/src/host.rs
++++ b/apps/wordcraft-web/src/host.rs
+@@ -116,6 +116,7 @@ impl Bridge {
+         self.listen_answers(UNSAVED, false, ctx.clone());
+         self.listen_save_keys(ctx);
+         self.keep_focus_inside();
++        self.end_composition_before_a_press();
+         BRIDGE.with(|b| *b.borrow_mut() = Some(self.clone()));
+         let tell = |kind: &'static str| {
+             let canvas = self.canvas.clone();
+@@ -249,6 +250,50 @@ impl Bridge {
+         heard.forget();
+     }
+ 
++    /// A press ends the syllable being composed before the app hears of it. The browser ends it only when the press moves
++    /// the focus, after the press went out, and the syllable landed where the press had put the caret, not where it was
++    /// typed. The app hears of nothing but the finished syllable: the input keeps the keyboard.
++    fn end_composition_before_a_press(&self) {
++        let Some(window) = web_sys::window() else { return };
++        let composing: Rc<Cell<bool>> = Rc::default();
++        let settling: Rc<Cell<bool>> = Rc::default();
++        // Every listener is the window's own, before eframe's on the canvas and the input, and lives as long as the page.
++        let hear = |kind: &str, heard: Closure<dyn FnMut(web_sys::Event)>| {
++            if let Err(e) = window.add_event_listener_with_callback_and_bool(kind, heard.as_ref().unchecked_ref(), true) {
++                log::error!("a press can't end a composition: {e:?}");
++            }
++            heard.forget();
++        };
++        for (kind, on) in [("compositionstart", true), ("compositionend", false)] {
++            let composing = composing.clone();
++            hear(kind, Closure::new(move |_| composing.set(on)));
++        }
++        for kind in ["blur", "focus"] {
++            let settling = settling.clone();
++            hear(
++                kind,
++                Closure::new(move |event: web_sys::Event| {
++                    if settling.get() {
++                        event.stop_immediate_propagation();
++                    }
++                }),
++            );
++        }
++        hear(
++            "pointerdown",
++            Closure::new(move |_| {
++                if !composing.get() {
++                    return;
++                }
++                let input = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element());
++                let Some(input) = input.and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
++                settling.set(true);
++                let _ = input.blur().and_then(|()| input.focus());
++                settling.set(false);
++            }),
++        );
++    }
++
+     /// Ctrl+S that came while an input method was composing (`true`: Save As).
+     pub fn take_save_key(&self) -> Option<bool> {
+         self.save_key.take()
+diff --git a/crates/doc/src/document.rs b/crates/doc/src/document.rs
+index 35f31ae822750337bca2ce2486b4855cfa812a6e..2a9e776b6b8dd05a2cc084195dc1ec75f0478dad 100644
+--- a/crates/doc/src/document.rs
++++ b/crates/doc/src/document.rs
+@@ -314,6 +314,22 @@ impl Document {
+         None
+     }
+ 
++    /// The position just after the reference of note `part` (body first, then the other parts), for leaving the note.
++    pub fn note_anchor(&self, part: u32) -> Option<Pos> {
++        let stories = std::iter::once(StoryRef::Body).chain(self.parts.keys().filter(|k| **k != part).map(|k| StoryRef::Part(*k)));
++        for story in stories {
++            for path in self.para_paths(story) {
++                let Some(p) = self.para(story, &path) else { continue };
++                for (off, o) in p.objects_with_offsets() {
++                    if matches!(o, para::InlineObject::NoteRef { id, .. } if *id == part) {
++                        return Some(Pos { story, path, off: off + para::OBJ.len_utf8() });
++                    }
++                }
++            }
++        }
++        None
++    }
++
+     /// The next / previous paragraph path in document order.
+     pub fn next_para(&self, s: StoryRef, path: &Path) -> Option<Path> {
+         let all = self.para_paths(s);
+diff --git a/crates/engine/src/cmd/insert.rs b/crates/engine/src/cmd/insert.rs
+index f375773f4f9eca0e7e89fe8612cd9d08f25da450..45c0749dfb9da55df72652a977956859d77b790a 100644
+--- a/crates/engine/src/cmd/insert.rs
++++ b/crates/engine/src/cmd/insert.rs
+@@ -86,12 +86,17 @@ pub fn specs() -> Vec<CommandSpec> {
+         CommandSpec::new("insert.closeHeader", "Close Header and Footer", "Header & Footer", |s, _| {
+             // Back where the caret was in the body, as Word does, not on page 1.
+             let back = s.hf_return.take().filter(|_| s.in_header_footer());
++            // A note goes back to its reference: the text it is about.
++            let reference = match s.sel.focus.story {
++                StoryRef::Part(id) => s.doc.note_anchor(id).map(Selection::caret),
++                StoryRef::Body => None,
++            };
+             s.hf_section = None;
+             if !new_empty_headers(s).is_empty() {
+                 // Its own undo step; a protected document keeps it, and the caret still leaves.
+                 let _ = s.run("insert.removeEmptyHeaders", &json!({}));
+             }
+-            s.sel = back.unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
++            s.sel = back.or(reference).unwrap_or_else(|| Selection::caret(s.doc.start_of(StoryRef::Body)));
+             sel_result(s)
+         })
+         .pure(),
+diff --git a/crates/engine/src/cmd/insert/tests.rs b/crates/engine/src/cmd/insert/tests.rs
+index 5ca6a87583f3a5c48aaf02413d1ba90e81e7ed29..d32baf2110231226e21763c706e9c8d33412c225 100644
+--- a/crates/engine/src/cmd/insert/tests.rs
++++ b/crates/engine/src/cmd/insert/tests.rs
+@@ -66,6 +66,21 @@ fn close_header_returns_to_the_body_selection() {
+     assert_eq!(s.doc.last_section.footers, Default::default());
+ }
+ 
++/// Leaving a note puts the caret after its reference, wherever in the document that is.
++#[test]
++fn leaving_a_note_returns_to_its_reference() {
++    for (id, off) in [("references.footnote", 3), ("references.endnote", 0)] {
++        let mut s = Session::new(wordcraft_doc::Document::from_text("First.\nSecond."));
++        let at = Pos::new(StoryRef::Body, Path::top(1), off);
++        s.sel = Selection::caret(at.clone());
++        s.run(id, &json!({"text": "note"})).unwrap();
++        let part = *s.doc.parts.keys().next_back().unwrap();
++        s.sel = Selection::caret(s.doc.start_of(StoryRef::Part(part)));
++        s.run("insert.closeHeader", &json!({})).unwrap();
++        assert_eq!(s.sel, Selection::caret(Pos { off: off + wordcraft_doc::para::OBJ.len_utf8(), ..at }), "{id}");
++    }
++}
++
+ /// #960: editing the header of a page that has none creates the one that page shows (first
+ /// page, even page or default); typing goes into it, and closing an unwritten one takes it
+ /// away again so the saved file stays as it was.
+diff --git a/crates/ui-egui/src/app/command_board.rs b/crates/ui-egui/src/app/command_board.rs
+index 940851019c20496f57a7a29e0c7b5fa8f774eafa..9121f540d166579a1b2b1cd780b3d9c9e149ae01 100644
+--- a/crates/ui-egui/src/app/command_board.rs
++++ b/crates/ui-egui/src/app/command_board.rs
+@@ -85,6 +85,15 @@ fn unimplemented_catalog_commands(
+     })
+ }
+ 
++/// Whether `id` acts on the page's text or selection. The chord of such a command does nothing while a text field (the
++/// font name, the find box, a comment) has the keyboard: Ctrl+Enter there posts the comment and breaks no page. Saving,
++/// printing, the views and finding work from anywhere.
++fn acts_on_the_page(id: &str) -> bool {
++    let family = id.split('.').next().unwrap_or_default();
++    let finds = matches!(id, "edit.find" | "edit.advancedFind" | "edit.findNext" | "edit.findPrevious" | "edit.replace" | "edit.findReplace" | "edit.goto");
++    !matches!(family, "file" | "view" | "ui") && !finds
++}
++
+ /// The default chords of an engine command: its `shortcut`, one binding per `" / "` piece.
+ fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
+     shortcut.split(" / ").filter(|piece| !piece.is_empty()).filter_map(|piece| Binding::parse(piece).ok())
+@@ -93,12 +102,16 @@ fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
+ /// The page view's canvas zoom chords (Ctrl+=, Ctrl++, Ctrl+-, Ctrl+0, Ctrl+1) are Word's Subscript,
+ /// Superscript, optional hyphen and paragraph spacing chords; the page zooms with Ctrl+wheel and the
+ /// View tab, as the old app did, so the canvas's defaults are dropped and the app's bindings take the keys.
++/// The framework's find bar has commands of its own on F3, Shift+F3 and Ctrl+G, which this app does not know: Word's
++/// Find Next and Change Case stand there.
+ fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
+     use craft::ui::canvas::ViewCommands;
+     use craft::ui::runtime::commands::CommandSet as _;
+     [ViewCommands::ZoomIn, ViewCommands::ZoomOut, ViewCommands::FitOnScreen, ViewCommands::ActualPixels]
++        .map(|command| command.id())
+         .into_iter()
+-        .fold(catalog, |catalog, command| catalog.replace_defaults(command.id(), Vec::new()))
++        .chain(["find.next", "find.previous"])
++        .fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()))
+ }
+ 
+ /// Precomputed command references, translated hints, and last gate results for
+@@ -265,7 +278,8 @@ impl WordApp {
+             // plain keys type, and every modified chord is offered to the keymap first.
+             match AppCatalog::new(defs, generation) {
+                 Ok(catalog) => {
+-                    let catalog = catalog.typing_rule(TypingRule::PlainKeysWait);
++                    let of_page = registry.all().iter().map(|spec| spec.id).filter(|id| acts_on_the_page(id)).map(str::to_owned);
++                    let catalog = catalog.typing_rule(TypingRule::PlainKeysWait).document_commands(of_page);
+                     let catalog = LINKED_EDIT.iter().fold(catalog, |catalog, command| {
+                         let chords = registry.get(command.id()).map(|spec| default_bindings(spec.shortcut).collect()).unwrap_or_default();
+                         catalog.replace_defaults(command.id(), chords)
+@@ -338,11 +352,21 @@ impl WordApp {
+                     let (_, location, label, _, _) = cache.registered[i];
+                     cache.registered[i].4 = Some((enabled, reason));
+                     let mut state = CommandState::new().enabled(enabled);
++                    // The framework's own commands are named in English; a text field's menu shows them.
++                    if LINKED_EDIT.iter().any(|command| command.id() == cache.registered[i].0) {
++                        state = state.title(tl!(label).to_string());
++                    }
+                     if let Some(hint) = cache.hint_for(i, location, label, reason) {
+                         state = state.hint(hint);
+                     }
+                     kept.set(cache.registered[i].3.clone(), state);
+                 }
++                if fresh_cache {
++                    use craft::ui::runtime::commands::EditCommands::{Delete, SelectAll};
++                    for (command, label) in [(SelectAll, tl!("Select All")), (Delete, tl!("Delete"))] {
++                        kept.set(CommandRef::from(command), CommandState::new().title(label.to_string()));
++                    }
++                }
+                 for (i, enabled) in ui_changes {
+                     cache.ui_commands[i].2 = Some(enabled);
+                     kept.set(cache.ui_commands[i].1.clone(), CommandState::new().enabled(enabled));
+diff --git a/crates/ui-egui/src/app/input/tests.rs b/crates/ui-egui/src/app/input/tests.rs
+index 34242f586871ba5801f0f2c281bbdcb2f631f713..cfb60f81b239225a70ec6d0ee7d3fb8e7b76b54a 100644
+--- a/crates/ui-egui/src/app/input/tests.rs
++++ b/crates/ui-egui/src/app/input/tests.rs
+@@ -136,6 +136,114 @@ fn escape_in_a_field_gives_the_page_the_keyboard() {
+     assert!(page_types(&h), "Escape in a new comment");
+ }
+ 
++fn body(h: &Window) -> String {
++    h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body)
++}
++
++/// A shortcut pressed in a field is the field's, or nobody's: the page behind it stays as it was. The same key works on
++/// the page, and finding works from the field.
++#[test]
++fn a_shortcut_pressed_in_a_field_leaves_the_page_alone() {
++    use egui::{Key, Modifiers};
++    let ctrl = Modifiers::COMMAND;
++    let keys = [
++        (Key::Enter, ctrl),
++        (Key::E, ctrl),
++        (Key::B, ctrl),
++        (Key::Y, ctrl),
++        (Key::Num2, ctrl),
++        (Key::Home, ctrl),
++        (Key::L, ctrl | Modifiers::SHIFT),
++        (Key::F3, Modifiers::SHIFT),
++    ];
++    let mut h = window();
++    // Something to redo: Ctrl+Y in the field must not.
++    h.state_mut().run("text.insert", json!({"text": " more"})).unwrap();
++    h.state_mut().run("edit.undo", json!({})).unwrap();
++    h.state_mut().run("view.navigationPane", json!({"value": true})).unwrap();
++    frames(&mut h, 6);
++    h.get_by_role_and_label(Role::TextInput, "Search document").click();
++    frames(&mut h, 3);
++    let page = |h: &Window| (h.state().session.doc.body.clone(), h.state().session.sel.clone());
++    let before = page(&h);
++    for (key, modifiers) in keys {
++        h.key_press_modifiers(modifiers, key);
++        frames(&mut h, 3);
++        assert!(page(&h) == before, "{key:?} in the search box acted on the page: {}", body(&h));
++        assert!(!page_types(&h), "{key:?} left the search box");
++    }
++    h.key_press(Key::Escape);
++    frames(&mut h, 3);
++    assert!(page_types(&h));
++    h.key_press_modifiers(ctrl, Key::Enter);
++    frames(&mut h, 3);
++    assert_ne!(body(&h), "some text", "the same key breaks the page from the page");
++}
++
++/// The list the arrow of a box opens takes the arrow keys and Enter; the page gets the keyboard back when it closes.
++#[test]
++fn an_opened_list_takes_its_keys_from_the_page() {
++    for at in [0, 1] {
++        let mut h = window();
++        h.state_mut().run("caret.docStart", json!({})).unwrap();
++        let field = h.get_all_by_role(Role::ComboBox).nth(at).expect("the box").rect();
++        let arrow = egui::pos2(field.right() - 6.0, field.center().y);
++        let caret = h.state().session.sel.clone();
++        click(&mut h, arrow);
++        frames(&mut h, 6);
++        assert!(!page_types(&h), "box {at}: the list has the keyboard");
++        for key in [egui::Key::ArrowDown, egui::Key::ArrowDown] {
++            h.key_press(key);
++            frames(&mut h, 2);
++        }
++        assert_eq!(h.state().session.sel, caret, "box {at}: the caret did not move");
++        h.key_press(egui::Key::Enter);
++        frames(&mut h, 6);
++        assert_eq!(body(&h), "some text", "box {at}: Enter picked a row");
++        assert!(page_types(&h), "box {at}: the page has the keyboard after the pick");
++        assert!(syllable_arrives(&mut h), "box {at}");
++        // Opened and closed by its arrow, with nothing picked.
++        for _ in 0..2 {
++            click(&mut h, arrow);
++            frames(&mut h, 30);
++        }
++        assert!(page_types(&h), "box {at}: closed by its arrow");
++        // What is typed in it stays in it, also when nothing matches and the list closes.
++        let before = body(&h);
++        click(&mut h, arrow);
++        frames(&mut h, 6);
++        for letter in ["7", "7", "7"] {
++            h.event(egui::Event::Text(letter.into()));
++            frames(&mut h, 3);
++        }
++        assert_eq!(body(&h), before, "box {at}: letters go into the box");
++        h.key_press(egui::Key::Escape);
++        frames(&mut h, 3);
++        assert!(page_types(&h), "box {at}: Escape");
++    }
++}
++
++/// Escape in a note goes back to the text the note is about.
++#[test]
++fn escape_in_a_note_returns_to_its_reference() {
++    for id in ["references.footnote", "references.endnote"] {
++        let mut h = window();
++        h.state_mut().run("caret.docStart", json!({})).unwrap();
++        for _ in 0..4 {
++            h.state_mut().run("caret.right", json!({})).unwrap();
++        }
++        if h.state_mut().run(id, json!({})).is_err() {
++            panic!("no command {id}");
++        }
++        frames(&mut h, 4);
++        assert!(matches!(h.state().session.sel.focus.story, wordcraft_doc::StoryRef::Part(_)), "{id}: the caret is in the note");
++        h.key_press(egui::Key::Escape);
++        frames(&mut h, 3);
++        let focus = h.state().session.sel.focus.clone();
++        assert_eq!((focus.story, focus.off), (wordcraft_doc::StoryRef::Body, 4 + wordcraft_doc::para::OBJ.len_utf8()), "{id}");
++    }
++}
++
+ /// The File page has no page to type in: Escape leaves its field, the next one the File page.
+ #[test]
+ fn escape_leaves_a_field_of_the_file_page_and_then_the_file_page() {

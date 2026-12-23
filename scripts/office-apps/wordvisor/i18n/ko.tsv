@@ -1,0 +1,698 @@
+# Wordvisor 가 더한 한국어 문구 — 업스트림 카탈로그(craft-i18n locales/ko)에 없는 것만.
+# 칸은 TAB: 문맥 · 영어 원문 · 번역. build.mjs(ensureI18n)가 앱 카탈로그 뒤에 붙인다.
+	Accessibility findings	접근성 검사 결과
+	Error! Bookmark not defined.	오류! 책갈피가 정의되어 있지 않습니다.
+	Error! Reference source not found.	오류! 참조 원본을 찾을 수 없습니다.
+	{name} options	{name} 옵션
+	Text cursor	텍스트 커서
+	Set the colors in the Text Pane to use custom colors.	사용자 지정 색을 쓰려면 텍스트 창에서 색을 정하세요.
+	The spelling dictionary for {language} couldn't be read, so it isn't checked. File: {file}. Reason: {reason}	{language} 맞춤법 사전을 읽지 못해 검사하지 않습니다. 파일: {file}. 이유: {reason}
+	{chars} characters	{chars}자
+	{selected} of {chars} characters	{chars}자 중 {selected}자
+	{chars} characters (no spaces)	{chars}자(공백 제외)
+	{selected} of {chars} characters (no spaces)	{chars}자 중 {selected}자(공백 제외)
+	Save the document under another name to rename it.	이름을 바꾸려면 다른 이름으로 저장하세요.
+	Saved. Edits in the formatted view meant writing the Markdown out again, so its own layout wasn't kept.	저장했습니다. 서식 보기에서 편집한 내용이 있어 Markdown 을 새로 썼으므로 원래 줄 배치는 유지되지 않았습니다.
+	Removed {name} from the recent list	최근 목록에서 {name}을(를) 제거했습니다
+	Removed {count} documents from the recent list	최근 목록에서 문서 {count}개를 제거했습니다
+	Reopen this comment to recover its draft.	초안을 되살리려면 이 메모를 다시 여세요.
+	The comment was removed. Its draft could not be saved.	메모가 삭제되어 초안을 저장하지 못했습니다.
+	This comment is resolved. Reopen it to save the draft.	해결된 메모입니다. 초안을 저장하려면 다시 여세요.
+	Type a size in any unit, such as 3 cm or 300 px.	3 cm, 300 px 처럼 단위와 함께 크기를 입력하세요.
+	{paper}   {width} × {height}	{paper}   {width} × {height}
+	Check box	확인란
+	Choose item	항목 선택
+	Content controls	콘텐츠 컨트롤
+	Choose date	날짜 선택
+	Context Menu	바로 가기 메뉴
+	A word processor.	워드 프로세서입니다.
+	Based on {name} {version}, MIT OR Apache-2.0.	{name} {version} 기반, MIT OR Apache-2.0.
+	This is a modified version. The original's authors neither made nor endorse it.	원본을 고친 판입니다. 원본의 저작자가 만들거나 보증한 것이 아닙니다.
+	Crop on the page works on unturned pictures: set Rotation to 0° first, or use the crop boxes	페이지에서 자르기는 회전하지 않은 그림에만 됩니다. 먼저 회전을 0°로 하거나 자르기 입력란을 쓰세요
+	Picture source	그림 원본
+	Reference type:	참조할 대상:
+	Insert reference to:	삽입할 참조 내용:
+	For which item:	항목 선택:
+	Nothing of this type in the document.	문서에 이 종류의 항목이 없습니다.
+	Contextual Tabs	상황별 탭
+	Use a key combination with Ctrl, Alt or a function key.	Ctrl, Alt 또는 기능 키가 든 조합을 쓰세요.
+	Default format saved.	기본 형식을 저장했습니다.
+	Bullet character	글머리 기호 문자
+	Symbol…	기호…
+	Chart types	차트 종류
+	Chart data	차트 데이터
+	Moved from:	이동 전 위치:
+	Moved to:	이동 후 위치:
+	{status} (not compared: {items})	{status} (비교하지 않음: {items})
+	Automatically add words to list (First Letter)	자동으로 목록에 단어 추가(첫 글자)
+	Automatically add words to list (INitial CAps)	자동으로 목록에 단어 추가(처음 두 글자 대문자)
+	*Bold* and _italic_ as real formatting	*굵게*와 _기울임_을 실제 서식으로
+	Add a period with double-space	공백을 두 번 입력하면 마침표 추가
+	Built-in Heading styles	기본 제공 제목 스타일
+	Automatically as you type	입력할 때 자동으로 처리
+	Set left- and first-indent with tabs and backspaces	탭과 백스페이스로 왼쪽 및 첫 줄 들여쓰기 설정
+	Show {row}	{row} 표시
+	Hide {row}	{row} 숨기기
+	Shape color	도형 색
+	Style Color	스타일 색
+	Pick a template on the desktop app	여기서는 서식 파일을 고를 수 없습니다
+	Template	서식 파일
+	Zoom to	배율
+	Equation options	수식 옵션
+	Equation frame	수식 틀
+	Unicode	유니코드
+	LaTeX	LaTeX
+	Default (field language)	기본값(필드 언어)
+	The document changed while the file dialog was open.	파일 대화상자가 열려 있는 동안 문서가 바뀌었습니다.
+	No new sources in that file	그 파일에 새 원본이 없습니다
+	Imported 1 source	원본 1개를 가져왔습니다
+	Imported {n} sources	원본 {n}개를 가져왔습니다
+	Word template	Word 서식 파일
+	PDF	PDF
+	Couldn't save {name}, so it is still open and nothing was lost: {error}	{name}을(를) 저장하지 못했습니다. 문서는 열려 있고 잃은 내용은 없습니다: {error}
+	Wait for the print job to finish submitting before closing.	인쇄 작업을 다 보낼 때까지 기다린 뒤 닫으세요.
+	This document has no bookmarks.	이 문서에는 책갈피가 없습니다.
+	Type a page number, or +2 / -1.	페이지 번호나 +2 / -1 을 입력하세요.
+	Hidden text is not shown unless you display it.	숨겨진 텍스트는 표시하도록 켜야 보입니다.
+	Select a shape, text box or drawing canvas to format it.	서식을 지정할 도형, 텍스트 상자 또는 그리기 캔버스를 선택하세요.
+	Layout & Properties	레이아웃 및 속성
+	No line	선 없음
+	Solid line	실선
+	Dash type	대시 종류
+	Cap type	끝 모양 종류
+	Vertical alignment	세로 맞춤
+	Text direction	텍스트 방향
+	Stop color	중지점 색
+	Property names are 1–{max} characters.	속성 이름은 1~{max}자입니다.
+	Property values are at most {max} bytes.	속성 값은 최대 {max}바이트입니다.
+	Only text properties can be changed.	텍스트 속성만 바꿀 수 있습니다.
+	Select a property to change.	바꿀 속성을 선택하세요.
+	Custom Properties	사용자 지정 속성
+	This document has no custom properties.	이 문서에는 사용자 지정 속성이 없습니다.
+	Text properties only: Word's number, date and yes-no types aren't offered.	텍스트 속성만 됩니다. 숫자 · 날짜 · 예/아니요 형식은 지원하지 않습니다.
+	Preferred width	기본 설정 너비
+	Indent from left	왼쪽에서 들여쓰기
+	Text wrapping	텍스트 배치
+	Around	둘러싸기
+	Table direction	표 방향
+	Specify height	높이 지정
+	Row height is	행 높이
+	Style Sets	스타일 모음
+	Table gridlines	표 눈금선
+	Define New Bullet…	새 글머리 기호 정의…
+	Change to Level {n}	{n}수준으로 변경
+	Paragraph\nTools	단락\n도구
+	Paragraph Tools	단락 도구
+	Task Panes	작업 창
+	Cross-reference text:	상호 참조 텍스트:
+	Bookmark:	책갈피:
+	Lasso selection	올가미 선택
+	Current Document	현재 문서
+	Old menu keys	이전 메뉴 키
+	{n} MB	{n}MB
+	{n} KB	{n}KB
+	{language} proofing isn't installed.	{language} 교정 도구가 설치되어 있지 않습니다.
+	Languages	언어
+	Fit\nOne Page	한 페이지에\n맞춤
+	Before	앞
+	After	뒤
+	Bookmarks	책갈피
+	<<Selection in document>>	<<문서에서 선택한 부분>>
+	That place is no longer in the document.	그 위치는 더 이상 문서에 없습니다.
+	Stop recording first	먼저 기록을 중지하세요
+	Stop Recording	기록 중지
+	Record…	기록…
+	Macro name:	매크로 이름:
+	There are no macros yet. Record one to add it here.	아직 매크로가 없습니다. 기록하면 여기에 추가됩니다.
+	Recipients	받는 사람
+	{field}, record {n}	{field}, 레코드 {n}
+	Order	순서
+	Record	레코드
+	This document has content Markdown can't hold. Changing the text here removes it; one Undo afterwards brings it back.	이 문서에는 Markdown 으로 담을 수 없는 내용이 있습니다. 여기서 텍스트를 바꾸면 사라지며, 실행 취소 한 번으로 되돌릴 수 있습니다.
+	Markdown Source	Markdown 원본
+	Markdown Source takes up to 2 MB of text	Markdown 원본은 텍스트 2MB까지 됩니다
+	Markdown	Markdown
+	Sheets	시트
+	Records	레코드
+	Address part	주소 항목
+	Address parts	주소 항목
+	Navigation views	탐색 보기
+	Personal templates	개인 서식 파일
+	Turning object	회전 중인 개체
+	Picked objects	선택한 개체
+	Text box frame	텍스트 상자 틀
+	Object frame	개체 틀
+	Connection sites	연결 지점
+	Screen paper color:	화면 용지 색:
+	Screen only. Document backgrounds, printing and exports keep their colours. Dark page and explicit Read Mode colours take precedence.	화면에만 적용됩니다. 문서 배경 · 인쇄 · 내보내기의 색은 그대로입니다. 어두운 페이지와 읽기 모드에서 직접 고른 색이 우선합니다.
+	Screen text smoothing:	화면 글자 다듬기:
+	Screen only. Subpixel smoothing makes the edges of page text finer sideways, with faint colour in them, and takes longer to draw. Printing and exports are unchanged.	화면에만 적용됩니다. 하위 픽셀 다듬기는 글자의 가로 가장자리를 더 곱게 하지만 옅은 색이 비치고 그리는 데 더 걸립니다. 인쇄와 내보내기는 그대로입니다.
+	Status bar	상태 표시줄
+	Status bar count:	상태 표시줄에 셀 것:
+	You can also right-click the count in the status bar to change it.	상태 표시줄의 개수를 마우스 오른쪽 단추로 눌러 바꿀 수도 있습니다.
+	Dictionary file:	사전 파일:
+	A custom-word dictionary file (.dic or plain text) used in conjunction with the main dictionary. Empty uses custom-dictionary.txt.	기본 사전과 함께 쓰는 사용자 단어 파일(.dic 또는 일반 텍스트)입니다. 비워 두면 custom-dictionary.txt 를 씁니다.
+	Default local file location:	기본 로컬 파일 위치:
+	Animation effects are turned off because the window is drawn using software rendering.	창을 소프트웨어로 그리고 있어 애니메이션 효과를 껐습니다.
+	Mouse wheel scroll speed:	마우스 휠 스크롤 속도:
+	Touchpad scroll speed:	터치패드 스크롤 속도:
+	Scrolling	스크롤
+	Not set: the system's choice	설정 안 함: 시스템이 정함
+	{language}: {file} (unreadable: {reason})	{language}: {file} (읽을 수 없음: {reason})
+	Spanish (Latin America)	스페인어(라틴 아메리카)
+	Spanish (Uruguay)	스페인어(우루과이)
+	Gujarati	구자라트어
+	Discard…	버리기…
+	Advanced Properties…	고급 속성…
+	View and edit the document's custom properties.	문서의 사용자 지정 속성을 보고 고칩니다.
+	The picture on the clipboard couldn't be read: {error}	클립보드의 그림을 읽지 못했습니다: {error}
+	Frames and effects	테두리와 효과
+	Picture border	그림 테두리
+	Could not save the preferences: {error}	설정을 저장하지 못했습니다: {error}
+	Sheet {page} of {pages}	{pages}장 중 {page}장
+	The preview could not be drawn	미리 보기를 그리지 못했습니다
+	Previous sheet	이전 장
+	Next sheet	다음 장
+	Cancel printing	인쇄 취소
+	Pages in the range	범위 안의 페이지
+	Pages per sheet	한 면에 인쇄할 페이지 수
+	Booklets: duplex on the short edge. Blank pages are added at the end.	소책자: 짧은 쪽으로 넘기는 양면 인쇄입니다. 끝에 빈 페이지를 더합니다.
+	Scale to paper size	용지 크기에 맞게 조정
+	The document or selection changed. Check again to continue.	문서나 선택 영역이 바뀌었습니다. 계속하려면 다시 검사하세요.
+	Check Again	다시 검사
+	Not in Dictionary	사전에 없음
+	Suggestions	추천 단어
+	Change…	바꾸기…
+	Add to AutoCorrect	자동 고침에 추가
+	AutoCorrect Options…	자동 고침 옵션…
+	More options	추가 옵션
+	Ignore Once	이번만 무시
+	Change to:	바꿀 내용:
+	Reading metrics	가독성 지표
+	Provider	제공자
+	Citation Provider	인용 제공자
+	Delete All Comments in Document	문서의 모든 메모 삭제
+	Delete All Resolved Comments	해결된 메모 모두 삭제
+	Accept and Move to Next	적용하고 다음으로 이동
+	Accept All Changes and Stop Tracking	모든 변경 내용 적용 후 추적 중지
+	Reject and Move to Next	취소하고 다음으로 이동
+	Reject All Changes and Stop Tracking	모든 변경 내용 취소 후 추적 중지
+	Inserted	삽입됨
+	Exit Focus	집중 모드 끝내기
+	Exit Focus (Esc)	집중 모드 끝내기(Esc)
+	Find “{text}” in the document	문서에서 “{text}” 찾기
+	Number of columns	열 개수
+	Number of rows	행 개수
+	Field codes	필드 코드
+	Field Code	필드 코드
+	Put the caret in a table first.	먼저 표 안에 커서를 두세요.
+	Corporate Author	단체 저자
+	Comment edits paused. Reopen the comment with the draft.	메모 편집을 멈췄습니다. 초안이 있는 메모를 다시 여세요.
+	Status count	상태 표시줄 개수
+	{language} (dictionary unreadable)	{language}(사전을 읽을 수 없음)
+	{n} font not installed	설치되지 않은 글꼴 {n}개
+	{n} fonts not installed	설치되지 않은 글꼴 {n}개
+	Shown in substitute fonts. Click for details.	다른 글꼴로 대신 보여 줍니다. 자세히 보려면 누르세요.
+	Missing fonts	없는 글꼴
+	Not installed — shown as	설치되지 않음 — 대신 쓰는 글꼴
+	…and {n} more	…외 {n}개
+	Text Size	텍스트 크기
+	Table styles are edited from Table Design.	표 스타일은 표 디자인 탭에서 고칩니다.
+	The number must be a divisor of {max}.	{max}의 약수여야 합니다.
+	Separate text with	텍스트 구분 기호
+	Sepia	세피아
+	Inverse	반전
+	Page color	페이지 색
+	Mark the whole document as:	문서 전체를 다음 언어로 표시:
+	Apply to the whole document	문서 전체에 적용
+	set your name in File › Options	파일 › 옵션에서 이름을 정하세요
+	Close\nOutline View	개요 보기\n닫기
+	Select Canvas Member	캔버스 안 개체 선택
+	Scale Font Sizes	글꼴 크기 비율 조정
+	Paste as Nested Table	중첩된 표로 붙여넣기
+	Strict Export Report	엄격한 내보내기 보고서
+	Close Document	문서 닫기
+	Missing Fonts	없는 글꼴
+	Emphasis Mark	강조점
+	Fit One Page	한 페이지에 맞춤
+	Convert Line Breaks to Paragraphs	줄 바꿈을 단락으로 변환
+	Insert Blank Paragraphs Between	사이에 빈 단락 삽입
+	Separate Paragraphs	단락 나누기
+	Delete Blank Paragraphs	빈 단락 삭제
+	Remove Leading Spaces	앞쪽 공백 제거
+	Remove Extra Spaces	여분의 공백 제거
+	Convert Spaces to Indentation	공백을 들여쓰기로 변환
+	Convert Indents to Spaces	들여쓰기를 공백으로 변환
+	Remove Line Breaks	줄 바꿈 제거
+	Item Color	항목 색
+	Delete Previous Sentence	이전 문장 삭제
+	Reading Page Color	읽기 페이지 색
+	Screen Paper Color	화면 용지 색
+	Screen Text Smoothing	화면 글자 다듬기
+	Styles Pane Position	스타일 창 위치
+	Backstage	파일 화면
+	Export Image	이미지 내보내기
+	Quick Access	빠른 실행
+	Toolbar	도구 모음
+	Undo List	실행 취소 목록
+	Search (Tell Me)	검색
+	Paste Keep Text Only	텍스트만 붙여넣기
+	Paste Merge Formatting	서식 병합하여 붙여넣기
+	Set As Default (Font dialog)	기본값으로 설정(글꼴)
+	Text Effects Outline	텍스트 효과 윤곽선
+	Text Effects Shadow	텍스트 효과 그림자
+	Restart Numbering	번호 다시 매기기
+	Show/Hide Marks	편집 기호 표시/숨기기
+	Add Space Before	단락 앞 간격 추가
+	Remove Space After	단락 뒤 간격 제거
+	Paragraph Dialog	단락 대화상자
+	Set As Default (Paragraph dialog)	기본값으로 설정(단락)
+	Styles Gallery	스타일 갤러리
+	Update Style to Match	선택 영역과 일치하도록 스타일 업데이트
+	Character Style	문자 스타일
+	Select Similar Formatting	비슷한 서식 선택
+	Excel Spreadsheet	스프레드시트
+	Media	미디어
+	Remove Link	링크 제거
+	Different Odd & Even	홀수와 짝수 페이지 다르게
+	Ink Equation	잉크 수식
+	Ink to Math	잉크를 수식으로
+	Page Setup Dialog	페이지 설정 대화상자
+	Set As Default (Page Setup dialog)	기본값으로 설정(페이지 설정)
+	Section Direction	구역 방향
+	Footnote Options	각주 옵션
+	Update Fields	필드 업데이트
+	Accept All	모두 적용
+	Reject All	모두 취소
+	Block Authors	작성자 차단
+	Column Width	열 너비
+	Table Direction	표 방향
+	Row Height	행 높이
+	Large Operator	대형 연산자
+	Limit and Log	극한 및 로그
+	Change to Inline / Display	텍스트 중간 / 별도 줄로 변경
+	Equation Number (#)	수식 번호(#)
+	Structure Commands	구조 명령
+	Shape Fill Gradient	도형 채우기 그라데이션
+	WordArt Quick Styles	장식 텍스트 빠른 스타일
+	Text Effects Transform	텍스트 효과 변환
+	Go to Header	머리글로 이동
+	Go to Footer	바닥글로 이동
+	Header from Top	위쪽에서 머리글까지
+	Keyboard	키보드
+	Extend Selection (F8)	선택 영역 확장(F8)
+	Show Field Codes	필드 코드 표시
+	Set Proofing Language	교정 언어 설정
+	Protection	보호
+	Hex color	16진수 색
+	Color model: {model}	색 모델: {model}
+	new	새 색
+	current	현재 색
+	New color	새 색
+	Restore current color	현재 색으로 되돌리기
+	{label}:	{label}:
+	Sample color from the screen	화면에서 색 고르기
+	Choose Color…	색 선택…
+	Solid	단색
+	Invalid color	잘못된 색
+	Color Models	색 모델
+	Standard colors	표준 색
+	Shades of gray	회색 음영
+	Saturation and brightness	채도와 밝기
+	Color stop {i} of {n}	색 중지점 {n}개 중 {i}번째
+	Opacity stop {i} of {n}	불투명도 중지점 {n}개 중 {i}번째
+	Delete stop	중지점 삭제
+	Remove stop	중지점 제거
+	Selected stop	선택한 중지점
+	Back	뒤로
+	Previous row	이전 행
+	Next row	다음 행
+	{title} settings	{title} 설정
+	About {app}	{app} 정보
+	Ribbon menu	리본 메뉴
+	(modified)	(수정됨)
+	{menu} Menu	{menu} 메뉴
+	Control	Control
+	Not assigned	할당 안 됨
+	Lock {row}	{row} 잠그기
+	Header Margin	머리글 여백
+	Footer Margin	바닥글 여백
+	Table Row Border	표 행 테두리
+	{name} vertical	{name} 세로
+	{name} margins	{name} 여백
+	Preview unavailable	미리 보기 없음
+	Insert Row	행 삽입
+	Insert Column	열 삽입
+	Delete Row	행 삭제
+	Delete Column	열 삭제
+	Header Rows	머리글 행
+	to	~
+	of {count}	/ {count}
+	Previous Screen	이전 화면
+	Next Screen	다음 화면
+	Gutter	제본용 여백
+	Number of Pages	페이지 수
+	Paper size	용지 크기
+	Section direction	구역 방향
+	Characters per line	줄당 글자 수
+	Lines per page	페이지당 줄 수
+	Executive	Executive
+	B4 (JIS)	B4(JIS)
+	B5 (JIS)	B5(JIS)
+	Statement	Statement
+	{columns}x{rows} Table	{columns}×{rows} 표
+	Thumbnail size	축소판 크기
+	Page {label}	{label}페이지
+	Scroll bars	스크롤 막대
+	Change view	보기 변경
+	Page text	페이지 텍스트
+	Page {page} of {count}	{count}페이지 중 {page}페이지
+	Two-sided	양면
+	Long edge	긴 쪽
+	Short edge	짧은 쪽
+	Comments {n}	메모 {n}
+	Search comments	메모 검색
+	Sort by: {sort}	정렬: {sort}
+	Date	날짜
+	Add a reply	답글 추가
+	Post	게시
+	Set status	상태 설정
+	Copy text	텍스트 복사
+	Unknown author	알 수 없는 작성자
+	No color	색 없음
+	No comments match.	일치하는 메모가 없습니다.
+	Filter comments	메모 필터
+	Show all	모두 표시
+	Accepted	적용됨
+	Rejected	취소됨
+	Cancelled	취소됨
+	Completed	완료됨
+	No comments yet.	아직 메모가 없습니다.
+	Note	메모
+	Text box	텍스트 상자
+	Callout	설명선
+	Attachment	첨부 파일
+	Insert text	텍스트 삽입
+	Replace text	텍스트 바꾸기
+	Drawing	그리기
+	Unit	단위
+	Match	조건
+	all	모두
+	any	하나 이상
+	none	없음
+	and	그리고
+	Filters	필터
+	Values	값
+	Resize Column	열 크기 조정
+	Count	개수
+	Metrics	글꼴 기준
+	Optical	시각적
+	Variable Font	가변 글꼴
+	Number:	개수:
+	Number must be a whole number from {min} to {max}	개수는 {min}에서 {max} 사이의 정수여야 합니다
+	Spacing must be from {min} to {max}	간격은 {min}에서 {max} 사이여야 합니다
+	Col {n}:	{n}단:
+	No matches	일치하는 항목 없음
+	Find text	텍스트 찾기
+	Searching… {s}/{p}	찾는 중… {s}/{p}
+	{c} of {n}{more}	{n}{more}개 중 {c}번째
+	Find options	찾기 옵션
+	Whole words only	단어 단위로
+	Case-sensitive	대/소문자 구분
+	Close (Esc)	닫기(Esc)
+	Show replace	바꾸기 표시
+	Find whole words only	단어 단위로 찾기
+	Replace & Find	바꾸고 다음 찾기
+	Replace…	바꾸기…
+	All done. We made {n} replacements.	완료했습니다. {n}개를 바꿨습니다.
+	{app} can't find “{text}”.	{app}에서 “{text}”을(를) 찾을 수 없습니다.
+	Highlight All	모두 강조 표시
+	Clear Highlighting	강조 표시 지우기
+	Endnote Mark	미주 표시
+	Footnote Mark	각주 표시
+	Any Single Character	아무 글자 1개
+	Any Number of Characters	아무 글자 여러 개
+	The Find what text is longer than {max} characters	찾을 내용이 {max}자보다 깁니다
+	An opening brace needs a closing brace	여는 중괄호에는 닫는 중괄호가 필요합니다
+	An opening bracket needs a closing bracket	여는 대괄호에는 닫는 대괄호가 필요합니다
+	{count} is not a valid count	{count}은(는) 올바른 횟수가 아닙니다
+	Counts go up to {max}	횟수는 {max}까지입니다
+	[ ] needs at least one character	[ ] 안에는 글자가 하나 이상 있어야 합니다
+	[{from}-{to}] is not in ascending order	[{from}-{to}]는 오름차순이 아닙니다
+	This wildcard pattern can't be searched for	이 와일드카드 패턴은 찾을 수 없습니다
+	This is not a valid regular expression	올바른 정규식이 아닙니다
+	Edit Hyperlink	하이퍼링크 편집
+	E-mail Address	전자 메일 주소
+	E-mail address:	전자 메일 주소:
+	Subject:	제목:
+	Select a place in this document:	이 문서에서 위치 선택:
+	Top of the Document	문서의 처음
+	ScreenTip:	화면 설명:
+	Notes	메모
+	Hyphenate	하이픈 넣기
+	Justify low	양쪽 맞춤(좁게)
+	Before text	텍스트 앞
+	After text	텍스트 뒤
+	Hanging	내어쓰기
+	By	값
+	Spacing before	단락 앞 간격
+	Spacing after	단락 뒤 간격
+	1.5 lines	1.5줄
+	Multiple	배수
+	At	값
+	{field} must be from {min} to {max}	{field}은(는) {min}에서 {max} 사이여야 합니다
+	Left Tab	왼쪽 탭
+	Center Tab	가운데 탭
+	Right Tab	오른쪽 탭
+	Decimal Tab	소수점 탭
+	Bar Tab	줄 탭
+	First Line Indent	첫 줄 들여쓰기
+	Left Indent	왼쪽 들여쓰기
+	Right Indent	오른쪽 들여쓰기
+	{kind} at {position}	{position}의 {kind}
+	Tab Selector: {kind}	탭 선택기: {kind}
+	Check Spelling	맞춤법 검사
+	Style name	스타일 이름
+	Style Options…	스타일 옵션…
+	Duplicate Style	스타일 복제
+	Redefine Style	스타일 다시 정의
+	Sharp	선명하게
+	Smooth	부드럽게
+	Move bar	막대 이동
+	Crop frame	자르기 틀
+	Horizontal ruler	가로 눈금자
+	Vertical ruler	세로 눈금자
+	Ruler origin	눈금자 원점
+	Ruler units	눈금자 단위
+	Horizontal scroll bar	가로 스크롤 막대
+	Vertical scroll bar	세로 스크롤 막대
+	Scroll left	왼쪽으로 스크롤
+	Scroll right	오른쪽으로 스크롤
+	Scroll up	위로 스크롤
+	Scroll down	아래로 스크롤
+	Document preview	문서 미리 보기
+	Vertical guide	세로 안내선
+	Horizontal guide	가로 안내선
+	Centre	가운데
+	Don't show again	다시 표시 안 함
+	Reset to default	기본값으로 되돌리기
+	Reset to default: {value}	기본값으로 되돌리기: {value}
+	{caption}:	{caption}:
+	Click to sort.	누르면 정렬합니다.
+	Drag to move the column.	끌면 열을 옮깁니다.
+	Drag its edge to resize it.	가장자리를 끌면 크기를 바꿉니다.
+	Column divider	열 구분선
+	Degrees	도
+	Centimetres	센티미터
+	Millimetres	밀리미터
+	The file is missing	파일이 없습니다
+	The picture could not be read	그림을 읽지 못했습니다
+	The picture could not be made	그림을 만들지 못했습니다
+	Rendering…	그리는 중…
+	Still rendering…	아직 그리는 중…
+	The thumbnail could not be made	축소판을 만들지 못했습니다
+	Delete {name}?	{name}을(를) 삭제할까요?
+	Damaged file	손상된 파일
+	“{name}” has damaged data. Open it anyway?	“{name}”에 손상된 데이터가 있습니다. 그래도 열까요?
+	Open Anyway	그래도 열기
+	File changed	파일이 바뀜
+	Replace file	파일 바꾸기
+	“{name}” already exists. Replace it?	“{name}”이(가) 이미 있습니다. 바꿀까요?
+	Confirm	확인
+	Do you want to save the changes you made to “{name}” before closing?	닫기 전에 “{name}”의 변경 내용을 저장할까요?
+	Do you want to save the changes you made to “{name}” before quitting?	끝내기 전에 “{name}”의 변경 내용을 저장할까요?
+	Apply to All	모두 적용
+	Password-protected	암호로 보호됨
+	Not Now	나중에
+	Panel Menu	창 메뉴
+	Close {name}	{name} 닫기
+	Pane options	창 옵션
+	More actions	추가 작업
+	Float	떼어 놓기
+	Password required	암호 필요
+	“{name}” is protected. Enter a password to open it.	“{name}”은(는) 보호되어 있습니다. 열려면 암호를 입력하세요.
+	Set Password	암호 설정
+	Type Password	암호 입력
+	Re-type Password	암호 다시 입력
+	Show password	암호 표시
+	Hide password	암호 숨기기
+	Password strength	암호 강도
+	Strength: {strength}	강도: {strength}
+	Weak	약함
+	That password is not correct.	암호가 맞지 않습니다.
+	Leave both fields empty to remove the password.	두 칸을 모두 비우면 암호가 제거됩니다.
+	Rendering preview	미리 보기 그리는 중
+	Page {p} of {n}	{n}페이지 중 {p}페이지
+	Sheet {p} of {n}	{n}장 중 {p}장
+	No pages	페이지 없음
+	No sheets	인쇄할 장 없음
+	Success	성공
+	Mixed	여러 값
+	{name} (missing)	{name}(없음)
+	No file picker is available here.	여기서는 파일을 고를 수 없습니다.
+	Compatibility	호환성
+	above	위
+	Encryption	암호화
+	None.	없음.
+	No properties	속성 없음
+	Search commands	명령 검색
+	Search commands, tools and panels…	명령, 도구 및 창 검색…
+	{shown} of {n} results. Keep typing to narrow them.	결과 {n}개 중 {shown}개. 더 입력하면 좁혀집니다.
+	{n} of {total}	{total}개 중 {n}개
+	Search settings	설정 검색
+	Clear search	검색 지우기
+	{n} match	{n}개 일치
+	{n} matches	{n}개 일치
+	No matching settings	일치하는 설정이 없습니다
+	These settings aren't available yet.	아직 쓸 수 없는 설정입니다.
+	Reset Section	구역 초기화
+	Grid View	눈금 보기
+	No presets	미리 설정 없음
+	the file was not found	파일을 찾을 수 없습니다
+	access was denied	접근이 거부되었습니다
+	this is not available here	여기서는 쓸 수 없습니다
+	This name can't be used.	이 이름은 쓸 수 없습니다.
+	Files you open show here.	연 파일이 여기에 표시됩니다.
+	Last Opened	마지막으로 연 시각
+	Created	만든 날짜
+	No files	파일 없음
+	Show more	더 보기
+	Show less	간단히 보기
+	Recent file	최근 파일
+	Opening {name}…	{name} 여는 중…
+	{title} — Edited	{title} — 편집됨
+	Several descriptions	여러 설명
+	Align and distribute	맞춤 및 배분
+	{label} options	{label} 옵션
+	Empty	비어 있음
+	No findings	검사 결과 없음
+	Visibility {row}	{row} 표시 여부
+	Expand {row}	{row} 펼치기
+	Collapse {row}	{row} 접기
+	Menu	메뉴
+	Menu bar	메뉴 모음
+	Search menus	메뉴 검색
+	The app	앱
+	Preferences saved	설정을 저장했습니다
+	Preferences can't be saved	설정을 저장할 수 없습니다
+	Some preferences were reset	일부 설정이 초기화되었습니다
+	Couldn't save preferences: {error}. Retrying…	설정을 저장하지 못했습니다: {error}. 다시 시도합니다…
+	Pick a date	날짜 선택
+	Reset Columns	열 초기화
+	Close {tab}	{tab} 닫기
+	Slider	슬라이더
+	An integer between {low} and {high} is required. Closest value inserted.	{low}에서 {high} 사이의 정수가 필요합니다. 가장 가까운 값을 넣었습니다.
+	A value between {low} and {high} is required. Closest value inserted.	{low}에서 {high} 사이의 값이 필요합니다. 가장 가까운 값을 넣었습니다.
+	A number between {low} and {high} is required. Closest value inserted.	{low}에서 {high} 사이의 숫자가 필요합니다. 가장 가까운 값을 넣었습니다.
+	{label} label	{label} 레이블
+	Preview failed	미리 보기 실패
+	Select {name}	{name} 선택
+	Smaller Thumbnails	축소판 작게
+	Larger Thumbnails	축소판 크게
+	Sample Text	견본 텍스트
+	Search and select fonts	글꼴 검색 및 선택
+	Show favorite fonts	즐겨찾기 글꼴 표시
+	Variable fonts	가변 글꼴
+	Sample	견본
+	Font preview: {family}	글꼴 미리 보기: {family}
+	No matches found.	일치하는 글꼴이 없습니다.
+	Favorite {row}	{row} 즐겨찾기
+	Font information is loading.	글꼴 정보를 읽는 중입니다.
+	The font list is ready.	글꼴 목록이 준비되었습니다.
+	Serif	세리프
+	Sans Serif	산세리프
+	Monospace	고정폭
+	Handwritten	손글씨
+	Decorative	장식
+	Show styles	스타일 표시
+	Hide styles	스타일 숨기기
+	TrueType	TrueType
+	Variable	가변
+	Not installed	설치되지 않음
+	Loading fonts…	글꼴 읽는 중…
+@plural	{n} color stop|{n} color stops	색 중지점 {n}개
+@plural	{n} reply|{n} replies	답글 {n}개
+@plural	{n} result|{n} results	결과 {n}개
+@plural	{n} error|{n} errors	오류 {n}개
+@plural	{n} warning|{n} warnings	경고 {n}개
+@plural	{n} font not installed|{n} fonts not installed	설치되지 않은 글꼴 {n}개
+@plural	…and {n} more|…and {n} more	…외 {n}개
+	{name} was not saved.	{name}을(를) 저장하지 않았습니다.
+	Studio handbook	스튜디오 안내서
+	Page Up	위쪽 페이지
+	Page Down	아래쪽 페이지
+	Markdown Source Text	Markdown 원본 텍스트
+	Collapse the Ribbon	리본 메뉴 축소
+	Reset Interface Size	화면 크기 원래대로
+	Link Text Box	텍스트 상자 연결
+	only for Markdown (.md) files	Markdown(.md) 파일에서만 쓸 수 있습니다
+	only in Markdown Source	Markdown 원본 보기에서만 쓸 수 있습니다
+	Auto orientation	자동 방향
+	Booklet (left binding)	소책자(왼쪽 제본)
+	Booklet (right binding)	소책자(오른쪽 제본)
+	No Scaling	크기 조정 안 함
+	OpenDocument Text (*.odt)	OpenDocument 텍스트 (*.odt)
+	OpenDocument Text Template (*.ott)	OpenDocument 텍스트 서식 파일 (*.ott)
+	Flat OpenDocument Text (*.fodt)	단일 파일 OpenDocument 텍스트 (*.fodt)
+	Update automatically	자동으로 업데이트
+	Symbol pages	기호 페이지
+	Heading	제목
+	Heading text	제목 텍스트
+	Page number	페이지 번호
+	Above/below	위/아래
+	Body Text 2	본문 2
+	Body Text 3	본문 3
+	List 2	목록 2
+	List 3	목록 3
+	List Bullet	글머리 기호
+	List Bullet 2	글머리 기호 2
+	List Bullet 3	글머리 기호 3
+	List Number	번호 매기기
+	List Number 2	번호 매기기 2
+	List Number 3	번호 매기기 3
+	List Continue	목록 계속
+	List Continue 2	목록 계속 2
+	List Continue 3	목록 계속 3
+	macro	매크로
+	Journal article	학술지 논문
+	Borders:	테두리:
+	Table style preview	표 스타일 미리 보기
+	not available: the selection isn't in a content control	콘텐츠 컨트롤 안을 선택해야 쓸 수 있습니다
+	Document background	문서 배경
+	Soft green	연한 녹색
+	Warm cream	따뜻한 크림색
+	Soft gray	연한 회색
+	Subpixel (LCD)	서브픽셀(LCD)
+	About	프로그램 정보
+	{name} was saved.	{name}을(를) 저장했습니다.
+	The file's encoding ({encoding}) can't hold all of this text, so it will be saved as UTF-8.	파일의 인코딩({encoding})으로 쓸 수 없는 글자가 있어 UTF-8로 저장합니다.
+	the file is damaged, wasn't received completely, or isn't a document of the kind its name says.	파일이 손상되었거나 끝까지 받지 못했거나, 실제로는 이름과 다른 종류의 파일입니다.
+	the file is damaged.	파일이 손상되었습니다.
+	it is too large or too complex.	문서가 너무 크거나 복잡합니다.
+	it is encrypted in a way this app can't read.	읽을 수 없는 방식으로 암호화되어 있습니다.
+	{name} was converted from the old Word format.	{name} 문서는 옛 Word 형식(.doc)에서 바꿔 연 것입니다.
+	Old Word format	옛 Word 형식
+	Pictures, comments, bookmarks and some fields may be missing here. The original file stays as it is: saving makes a new Word document.	그림 · 메모 · 책갈피 · 일부 필드가 빠졌을 수 있습니다. 원본 파일은 그대로 두고, 저장하면 새 Word 문서(.docx)를 만듭니다.
+	The clipboard can't be read from here. Press Ctrl+V to paste.	여기서는 클립보드를 읽을 수 없습니다. Ctrl+V를 눌러 붙여넣으세요.
+	nothing on the clipboard can be pasted here (it holds {list})	여기에 붙여넣을 수 있는 내용이 클립보드에 없습니다(들어 있는 형식: {list})
+toc	Contents	목차

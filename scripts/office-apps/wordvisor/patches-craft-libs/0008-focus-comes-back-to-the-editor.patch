@@ -1,0 +1,21 @@
+A page editor asked for the focus while it wasn't shown (the File page is closing) got it on its own id and not on its editor part, for good:
+its keys worked, but no input method output was written. On the web nothing that is typed arrives then.
+
+---
+diff --git a/crates/ui-contract/src/runtime/focus.rs b/crates/ui-contract/src/runtime/focus.rs
+index da2682c5a525ab5263132e2c081325a6e81f5bcd..df8c16e079ecfdb62dddcbb3205ea02bc2c1ce5b 100644
+--- a/crates/ui-contract/src/runtime/focus.rs
++++ b/crates/ui-contract/src/runtime/focus.rs
+@@ -364,7 +364,11 @@ impl State {
+         self.stop_ids.insert(stop.id);
+         self.stop_roots.insert(stop.root);
+         let rec = StopRec { stop, scope, group_position: false };
+-        let acts = if self.awaited == Some(rec.stop.key()) {
++        // A request made while the component was not shown put egui's focus on the component's id, and `awaited` lasts one
++        // pass. A component whose stop has another root (a page editor, whose root is its editor part's widget) then had
++        // the focus for its keys but not for its editor: no input method, and on the web no typed text at all.
++        let on_id = rec.stop.root != rec.stop.id && rec.stop.key() == (rec.stop.id, None) && self.focus_now == Some(rec.stop.id);
++        let acts = if on_id || self.awaited == Some(rec.stop.key()) {
+             self.awaited = None;
+             self.focus_stop(rec.clone())
+         } else {

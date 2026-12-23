@@ -1,0 +1,191 @@
+Text that runs over the empty columns past the last used one is printed, as in Excel: those columns are part of what a sheet prints when it
+has no print area. Text that runs over a page break goes on on the next page.
+
+---
+diff --git a/crates/engine/src/cmd/print/draw.rs b/crates/engine/src/cmd/print/draw.rs
+index 43a5eb07e5e4a9793d517b773a5d765a97a4a2a4..c1789c424e5717d4ac618c3521dcd0af2f4ba31f 100644
+--- a/crates/engine/src/cmd/print/draw.rs
++++ b/crates/engine/src/cmd/print/draw.rs
+@@ -2,7 +2,7 @@ use super::layout::{DENSE_BLOCK, SheetLayout};
+ use super::objects::{PicCache, draw_cell_picture};
+ use super::text::{TextPlacement, draw_text};
+ use super::{
+-    BorderLine, BorderStyle, Borders, CellRef, Color, Font, Page, PatternType, Point, RangeRef, Rgb, Sheet, Style, StyleId, Underline, Value,
++    BorderLine, BorderStyle, Borders, CellRef, Color, Font, MAX_COLS, Page, PatternType, Point, RangeRef, Rgb, Sheet, Style, StyleId, Underline, Value,
+     Workbook, split_sheet,
+ };
+ 
+@@ -318,6 +318,18 @@ impl<'a> Covered<'a> {
+     }
+ }
+ 
++/// The cells left (`true`) and right of `block` whose text runs into its `row`.
++fn cells_running_in(wb: &Workbook, sh: &Sheet, block: RangeRef, row: u32) -> Vec<(CellRef, bool)> {
++    let filled = |from: u32, to: u32| {
++        sh.cells.row(row, from, to).filter(|(_, cell)| !cell.value.is_empty()).map(move |(col, _)| CellRef::new(row, col))
++    };
++    let left = block.start.col.checked_sub(1).and_then(|to| filled(0, to).last());
++    let right = (block.end.col + 1 < MAX_COLS).then(|| filled(block.end.col + 1, MAX_COLS - 1).next()).flatten();
++    let reaches = |c: CellRef| super::text::text_columns(wb, sh, c, &sh.merges);
++    let left = left.filter(|c| reaches(*c).1 >= block.start.col).map(|c| (c, true));
++    left.into_iter().chain(right.filter(|c| reaches(*c).0 <= block.end.col).map(|c| (c, false))).collect()
++}
++
+ /// Draws the cells of a block: fills, gridlines, data bars, borders and text.
+ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut crate::cf::CfCache, pics: &mut PicCache) {
+     let (bx, by) = (b.xs.first().copied().unwrap_or(0.0), b.ys.first().copied().unwrap_or(0.0));
+@@ -441,6 +453,17 @@ pub(super) fn draw_block(pg: &mut Page, b: &Block, gridlines: bool, cf: &mut cra
+             draw_text(pg, b, TextPlacement { cell: *c, look: l, rect: (x, y, w, h), merged, merges: &merges, limits: (bx, bx + bw) });
+         }
+     }
++    // Text of a cell on the page before or after that goes on here.
++    for row in (block.start.row..=block.end.row).filter(|row| sh.row_height(*row) > 0.0) {
++        for (c, beside) in cells_running_in(b.wb, sh, block, row) {
++            let (_, y, _, h) = b.rect(RangeRef::cell(CellRef::new(row, block.start.col)));
++            let between = |from: u32, to: u32| (from..to).map(|col| sh.col_width(col)).sum::<f32>() * b.k;
++            let x = if beside { bx - between(c.col, block.start.col) } else { bx + bw + between(block.end.col + 1, c.col) };
++            let look = cell_look(b.wb, b.si, sh, c, cf);
++            let rect = (x, y, sh.col_width(c.col) * b.k, h);
++            draw_text(pg, b, TextPlacement { cell: c, look: &look, rect, merged: false, merges: &sh.merges, limits: (bx, bx + bw) });
++        }
++    }
+     pg.restore();
+ }
+ 
+diff --git a/crates/engine/src/cmd/print/layout.rs b/crates/engine/src/cmd/print/layout.rs
+index ba8c2d369a39cf4a23e035569fd6f3da5cdc5a48..a2015bfff3180e632151fab1e67d667c5b0042c7 100644
+--- a/crates/engine/src/cmd/print/layout.rs
++++ b/crates/engine/src/cmd/print/layout.rs
+@@ -140,6 +140,25 @@ pub fn print_range(sh: &Sheet) -> Option<RangeRef> {
+     r
+ }
+ 
++/// `r` with the empty columns beside it that the text of its cells runs into, which Excel prints too.
++fn with_running_text(wb: &Workbook, sh: &Sheet, r: RangeRef) -> RangeRef {
++    // Only the first and the last filled cell of a row have nothing between them and the edge.
++    let mut ends: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new();
++    let filled = sh.cells.iter_range(r).filter(|(_, cell)| !cell.value.is_empty()).map(|(c, _)| c);
++    for c in filled.chain(sh.spill.keys().copied()) {
++        let (first, last) = ends.entry(c.row).or_insert((c.col, c.col));
++        (*first, *last) = ((*first).min(c.col), (*last).max(c.col));
++    }
++    let mut out = r;
++    for (row, (first, last)) in ends {
++        for col in [first, last] {
++            let (from, to) = super::text::text_columns(wb, sh, CellRef::new(row, col), &sh.merges);
++            out = out.union(&RangeRef::new(CellRef::new(r.start.row, from), CellRef::new(r.start.row, to)));
++        }
++    }
++    out
++}
++
+ /// Whole rows/columns are trimmed to the used range.
+ fn trim_full(sh: &Sheet, r: RangeRef) -> RangeRef {
+     if !(r.is_full_cols() || r.is_full_rows()) {
+@@ -212,7 +231,10 @@ pub fn layout_sheet(wb: &Workbook, si: usize, opts: &PrintOptions, range_overrid
+     }
+     let area = match range_override {
+         Some(r) => trim_full(sh, r),
+-        None => print_range(sh).unwrap_or(RangeRef::cell(CellRef::new(0, 0))),
++        None => match print_range(sh) {
++            Some(r) if sh.print.print_area.is_none() => with_running_text(wb, sh, r),
++            r => r.unwrap_or(RangeRef::cell(CellRef::new(0, 0))),
++        },
+     };
+     // A print area from a file or JSON can name coordinates past the grid; pagination walks every
+     // line of the area (zero-height rows never fill a band), so it is held to the grid first.
+diff --git a/crates/engine/src/cmd/print/tests.rs b/crates/engine/src/cmd/print/tests.rs
+index e366e1c2dfe8b5132d67bc82ac73b8ccd17b892f..677bc49102fb41e2e32e20adaaad825e35ff1ec8 100644
+--- a/crates/engine/src/cmd/print/tests.rs
++++ b/crates/engine/src/cmd/print/tests.rs
+@@ -1455,3 +1455,34 @@ fn imported_xlsx_b5_envelope_uses_iso_b5_print_dimensions() {
+     assert_eq!(pages, 1);
+     assert!(contains(&pdf, "/MediaBox [0 0 498.9 708.66]"));
+ }
++
++#[test]
++fn text_running_past_the_last_used_column_is_printed() {
++    let mut s = s();
++    s.execute("cell.set", json!({"cell": "B2", "input": "부산시청 매출"})).unwrap();
++    let area = |s: &Session, opts: &PrintOptions| layouts(&s.doc().unwrap().wb, opts)[0].area.a1();
++    let all = PrintOptions::default();
++    assert_eq!(area(&s, &all), "B2:C2");
++    // Not over a filled cell, and not when it is wrapped or a print area says what to print.
++    s.execute("cell.set", json!({"cell": "C2", "input": "1"})).unwrap();
++    assert_eq!(area(&s, &all), "B2:C2");
++    s.execute("cell.set", json!({"cell": "B3", "input": "부산시청 매출"})).unwrap();
++    s.execute("home.wrapText", json!({"range": "B3"})).unwrap();
++    s.execute("cell.set", json!({"cell": "B4", "input": "123456789012345678"})).unwrap();
++    assert_eq!(area(&s, &all), "B2:C4");
++    s.execute("range.setValues", json!({"range": "C5", "values": [["A long piece of text that runs over the next column"]]})).unwrap();
++    assert_ne!(area(&s, &all), "B2:C5");
++    s.execute("pageLayout.pageSetup", json!({"printArea": "B2:C5"})).unwrap();
++    assert_eq!(area(&s, &all), "B2:C5");
++}
++
++#[test]
++fn text_running_over_a_page_break_goes_on_on_the_next_page() {
++    let mut s = s();
++    let long = "x".repeat(150);
++    s.execute("cell.set", json!({"cell": "A1", "input": long})).unwrap();
++    let (pdf, pages) = pdf_of(&mut s, json!({}));
++    assert_eq!(pages, 2);
++    let needle = format!("({long}) Tj");
++    assert_eq!(pdf.windows(needle.len()).filter(|w| *w == needle.as_bytes()).count(), 2);
++}
+diff --git a/crates/engine/src/cmd/print/text.rs b/crates/engine/src/cmd/print/text.rs
+index 3c4c8374d17e573c2bd0c3554d4918475936e75f..63c89818be2310adb936a6a17330cd0ecf097189 100644
+--- a/crates/engine/src/cmd/print/text.rs
++++ b/crates/engine/src/cmd/print/text.rs
+@@ -1,7 +1,7 @@
+ use super::draw::{Block, Look, rgb_of};
+ use super::{
+-    Baseline, CellRef, Color, Font, HAlign, MAX_COLS, Page, Point, RangeRef, ReadingOrder, Sheet, Style, StyleTable, TextDirection, Underline,
+-    VAlign, Value,
++    Baseline, CellRef, Color, Font, HAlign, MAX_COLS, PX_TO_PT, Page, Point, RangeRef, ReadingOrder, Sheet, Style, StyleTable, TextDirection, Underline,
++    VAlign, Value, Workbook,
+ };
+ use unicode_segmentation::UnicodeSegmentation;
+ 
+@@ -213,6 +213,41 @@ fn extend_text_bounds(sh: &Sheet, c: CellRef, merges: &[RangeRef], k: f32, need:
+     (clip_l, clip_r)
+ }
+ 
++/// The columns the text of `c` is shown over: its own, and the empty ones beside it that it runs into.
++pub(super) fn text_columns(wb: &Workbook, sh: &Sheet, c: CellRef, merges: &[RangeRef]) -> (u32, u32) {
++    let own = (c.col, c.col);
++    let v = sh.value(c);
++    let st = wb.styles.get(sh.style_id(c));
++    let in_place = st.align.wrap || st.align.shrink || st.align.rotation != 0 || st.align.h == HAlign::CenterAcross;
++    if v.is_empty() || in_place || (matches!(v, Value::Number(_)) && !sh.show_formulas) {
++        return own;
++    }
++    let text = if sh.show_formulas { crate::display::cell_text(wb, sh, c) } else { crate::display::value_text_as(wb, &v, st.num_fmt.as_str()) };
++    // Excel runs no more than this much of a cell's text over its neighbours.
++    let text: String = text.replace(['\n', '\r'], " ").chars().take(1024).collect();
++    let direction = text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
++    let width = gridcraft_pdf::text_width_with_direction(font_for(&st), st.font.size.clamp(1.0, 409.0), &text, direction);
++    let need = width + 2.0 * PAD_PX * PX_TO_PT + st.align.indent as f32 * 9.0 * PX_TO_PT - sh.col_width(c.col) * PX_TO_PT;
++    if need <= 0.0 || merges.iter().any(|m| m.contains(c)) {
++        return own;
++    }
++    let reach = |step: i64, mut need: f32| {
++        let mut last = c.col;
++        while need > 0.0 {
++            let next = u32::try_from(i64::from(last) + step).ok().filter(|col| *col < MAX_COLS);
++            let Some(col) = next.filter(|col| empty_for_overflow(sh, CellRef::new(c.row, *col), merges)) else { break };
++            need -= sh.col_width(col) * PX_TO_PT;
++            last = col;
++        }
++        last
++    };
++    match text_align(st.align.h, &v, direction, sh.right_to_left) {
++        HAlign::Right => (reach(-1, need), c.col),
++        HAlign::Center => (reach(-1, need / 2.0), reach(1, need / 2.0)),
++        _ => (c.col, reach(1, need)),
++    }
++}
++
+ /// Unscaled width of the empty Center Across Selection cells right of `c`, which its text is centred over too.
+ pub(super) fn center_across_width(styles: &StyleTable, sh: &Sheet, c: CellRef, merges: &[RangeRef]) -> f32 {
+     let mut ext = 0.0;

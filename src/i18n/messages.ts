@@ -41,6 +41,7 @@ import { fileManagerText } from "./text-file-manager";
 import { sshText } from "./text-ssh";
 import { pmText } from "./text-pm";
 import { officeText } from "./text-office";
+import { officeAppText } from "./text-office-app";
 import { codeMapText } from "./text-code-map";
 import { figvisorText } from "./text-figvisor";
 import { filmvisorText } from "./text-filmvisor";
@@ -85,6 +86,7 @@ export function messagesFor(locale: Locale) {
     fileManager: fileManagerText[locale],
     pm: pmText[locale],
     office: officeText[locale],
+    officeApp: officeAppText[locale],
     codeMap: codeMapText[locale],
     figvisor: figvisorText[locale],
     filmvisor: filmvisorText[locale],
