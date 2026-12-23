@@ -4,7 +4,8 @@
 //! 돌리기: `cargo test -p gpv-screen-codec --lib --release screen_codec_speed_probe -- --ignored --nocapture`
 //! 환경 변수(기본값): `GSC_PROBE_SIZE=1920x1080` · `GSC_PROBE_FRAMES=60` · `GSC_PROBE_THREADS=1,<코어 수>` · `GSC_PROBE_REPEAT=3` ·
 //! `GSC_PROBE_QUALITY=40` · `GSC_PROBE_SCENES=video,text_scroll,typing` · `GSC_PROBE_PROFILE=screen`(`video` 면 동영상 프로필 — 줄에
-//! `"profile":"video"` 가 붙는다. 반 해상도 색 잔차 커널은 그 프로필에서만 돈다).
+//! `"profile":"video"` 가 붙는다. 반 해상도 색 잔차 커널은 그 프로필에서만 돈다) · `GSC_PROBE_COLUMNS=<크기로 고른 수>`(1 ~ 4 — 앱의
+//! 동영상 단계는 1080p 를 기둥 넷으로 연다. 크기로 고르면 1080p 는 기둥 하나라 그 길의 스레드 나눔을 재지 못한다).
 //! 스레드 기본값이 4 가 아니라 코어 수인 것은 macOS 러너가 3 vCPU 라서다 — 코어보다 많이 띄우면 스레드끼리 코어를 다투어 값이 흔들린다.
 //!
 //! 출력: 장면 × 스레드마다 `{` 로 시작하는 JSON 한 줄. 시간은 장마다 회차(`GSC_PROBE_REPEAT`) 가운데 가장 짧은 값을 남긴 뒤 장들에 걸쳐
@@ -53,6 +54,7 @@ struct ProbeSettings {
     quality: u8,
     scenes: Vec<ProbeScene>,
     profile: ScreenCodecProfile,
+    columns: usize,
 }
 
 fn probe_env(name: &str, default: &str) -> String {
@@ -81,9 +83,10 @@ fn probe_settings_from_env() -> ProbeSettings {
     let default_threads = if cores > 1 { format!("1,{cores}") } else { "1".to_string() };
     let threads = probe_env("GSC_PROBE_THREADS", &default_threads);
     let scenes = probe_env("GSC_PROBE_SCENES", "video,text_scroll,typing");
+    let (width, height) = (probe_number("GSC_PROBE_SIZE", width), probe_number("GSC_PROBE_SIZE", height));
     ProbeSettings {
-        width: probe_number("GSC_PROBE_SIZE", width),
-        height: probe_number("GSC_PROBE_SIZE", height),
+        width,
+        height,
         frames: probe_number("GSC_PROBE_FRAMES", &probe_env("GSC_PROBE_FRAMES", "60")),
         threads: threads.split(',').map(|count| probe_number("GSC_PROBE_THREADS", count)).collect(),
         repeat: probe_number("GSC_PROBE_REPEAT", &probe_env("GSC_PROBE_REPEAT", "3")),
@@ -94,6 +97,7 @@ fn probe_settings_from_env() -> ProbeSettings {
             "video" => ScreenCodecProfile::Video,
             other => panic!("GSC_PROBE_PROFILE={other:?}: expected screen or video"),
         },
+        columns: probe_number("GSC_PROBE_COLUMNS", &probe_env("GSC_PROBE_COLUMNS", &screen_codec_columns(width, height).to_string())),
     }
 }
 
@@ -180,7 +184,7 @@ fn run_speed_probe(settings: &ProbeSettings) -> Vec<String> {
             let mut stages_ms = vec![[0.0; 5]; pictures.len()];
             let mut stream_hash: Option<(usize, u64)> = None;
             for round in 0..settings.repeat.max(1) {
-                let mut encoder = ScreenEncoder::new_with_profile(width, height, threads, screen_codec_columns(width, height), settings.profile).unwrap();
+                let mut encoder = ScreenEncoder::new_with_profile(width, height, threads, settings.columns, settings.profile).unwrap();
                 encoder.set_quality(settings.quality);
                 let header = encoder.stream_header();
                 let mut decoder = ScreenDecoder::new(&header).unwrap();
@@ -231,7 +235,7 @@ fn run_speed_probe(settings: &ProbeSettings) -> Vec<String> {
                 scene.name(),
                 // 화면 프로필 줄은 이 칸이 생기기 전과 글자까지 같게 둔다(앞 실행들의 줄과 나란히 본다)
                 if settings.profile == ScreenCodecProfile::Video { ",\"profile\":\"video\"" } else { "" },
-                screen_codec_columns(width, height),
+                settings.columns,
                 pictures.len(),
                 settings.repeat.max(1),
                 settings.quality,
@@ -259,7 +263,7 @@ fn screen_codec_speed_probe() {
 
 #[test]
 fn speed_probe_runs_on_a_tiny_picture_and_prints_one_line_per_scene_and_thread_count() {
-    let settings = ProbeSettings { width: 72, height: 40, frames: 4, threads: vec![1, 2], repeat: 2, quality: 40, scenes: ProbeScene::ALL.to_vec(), profile: ScreenCodecProfile::Screen };
+    let settings = ProbeSettings { width: 72, height: 40, frames: 4, threads: vec![1, 2], repeat: 2, quality: 40, scenes: ProbeScene::ALL.to_vec(), profile: ScreenCodecProfile::Screen, columns: 1 };
     let lines = run_speed_probe(&settings);
     assert_eq!(lines.len(), 6);
     for (line, scene) in lines.iter().zip(ProbeScene::ALL.into_iter().flat_map(|scene| [scene, scene])) {
