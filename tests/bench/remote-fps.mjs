@@ -29,7 +29,7 @@
 //                         Windows 소프트웨어 후보와 같은 크기 · fps · 상한 · 단, 시험 무늬면 단 없이 — 하드웨어 MFT 는 못 잰다(가짜 원본은 GPU 텍스처가
 //                         아니다). H.264 길은 H.264 를 걷어낼 때(M7)까지 남는다.
 //   --mode gsc|h264|both  옛 이름: gsc = textFirst, h264 = h264, both = textFirst,h264(기본). --profile 을 주면 무시한다.
-//   --codec-profile video  동영상 단계(videoSharp · videoSmooth)의 gsc 실행을 개발 중인 동영상 프로필(gsc2-draft)로 띄운다 — 가짜 도우미의 측정용
+//   --codec-profile video  글자 우선이 아닌 단계(videoSharp · videoSmooth · slowLink)의 gsc 실행을 개발 중인 동영상 프로필(gsc2-draft)로 띄운다 — 가짜 도우미의 측정용
 //                         스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE, remote/agent/src/capture_corpus.rs). 표 · 결과 줄의 codec 이 실제로 그린 실행의 이름이다.
 //   --seconds 20 --warmup 5
 //
@@ -38,7 +38,8 @@
 // floor = 뷰어가 창을 정한 왕복 바닥(canvas 의 data-rtt-floor — 1초 묶음을 5초마다 본 값). link = 낸 장의 kbps ÷ 회선 상한(--link kbps 일 때만).
 //
 // 열: lat = 장면 원본이 그 그림으로 바뀐 때(장 기록의 chg — 눈금 시작) → 뷰어 canvas 에 그린 때 + 회선 편도. 바뀐 때를 모르는 시험 무늬는
-// 긁기 시작부터 잰다(표에 "긁기 기준 N"). grab = 긁기 비용 — 원본이 바뀌기를 기다린 시간은 뺀다(ts 가 정수 ms 라 ±1ms).
+// 긁기 시작부터 잰다(표에 "긁기 기준 N"). 결과 줄의 chgWaitP50 = 원본이 바뀐 뒤 캡쳐가 긁기 시작할 때까지(lat 에 든다) — 장면과 캡쳐 상한이 같은
+// 속도면 두 시계의 어긋남이 실행 내내 고정이라 회차마다 0 ~ 한 장 간격 사이의 한 값에 붙는다(코덱과 무관). grab = 긁기 비용 — 원본이 바뀌기를 기다린 시간은 뺀다(ts 가 정수 ms 라 ±1ms).
 // 장면 원본은 BGR→BGRA 변환 · 파일 읽기(1080p 6MB · 4K 24MB/장) · (캡쳐 크기가 그림보다 작으면) 박스 축소를 캡쳐 스레드의 CPU 로 한다.
 // 실제 Windows DXGI 는 축소를 GPU 비디오 프로세서로 한다 — 4K(--tile 2) · 하위 단 H.264 칸의 grab · 장 수 · 호스트 CPU 는 비관 쪽이다.
 //
@@ -311,6 +312,7 @@ function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs, linkKbps, 
   const inWindow = done.filter((d) => d.at >= fromAbs && d.at < toAbs).sort((a, b) => a.at - b.at);
   const sortedPaints = [...paints].sort((a, b) => a - b);
   const latency = [];
+  const chgWait = [];
   const enc = [];
   let latDropped = 0;
   let latFromGrab = 0;
@@ -323,6 +325,7 @@ function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs, linkKbps, 
     if (host.refine) continue;
     const painted = sortedPaints.find((p) => p >= d.at - 0.5);
     if (host.chg == null) latFromGrab += 1;
+    else chgWait.push(Math.max(0, grabStartMs(host, encoder) - host.chg));
     const changedAt = run.head.startUnixMs + (host.chg ?? grabStartMs(host, encoder));
     // 디코드 뒤 100ms 안에 그리기가 없으면 다른 장의 그리기와 맞물린다 — 표본에서 빼되 몇 장인지 남긴다(뷰어가 밀리면 늘어난다)
     if (painted != null && painted - d.at < 100) latency.push(painted - changedAt + oneWayMs);
@@ -352,6 +355,7 @@ function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs, linkKbps, 
     decP50: pct(inWindow.map((d) => d.decodeMs).filter((x) => x != null), 50),
     decP95: pct(inWindow.map((d) => d.decodeMs).filter((x) => x != null), 95),
     latP50: pct(latency, 50), latP95: pct(latency, 95),
+    chgWaitP50: pct(chgWait, 50),
     // 인과 검사: 그리기가 긁기보다 먼저면 시계 맞춤이 틀렸다
     latNegative: latency.filter((x) => x < 0).length,
     latDropped,
@@ -509,8 +513,8 @@ async function runCell(a) {
           Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(e, ${J(profile)});
           e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
       }
-      // 동영상 프로필은 동영상 단계에만 걸린다(capture_corpus.rs fake_screen_codec_profile)
-      const videoStep = profile === "videoSharp" || profile === "videoSmooth";
+      // 동영상 프로필은 글자 우선이 아닌 단계에만 걸린다(capture_corpus.rs fake_screen_codec_profile)
+      const videoStep = profile === "videoSharp" || profile === "videoSmooth" || profile === "slowLink";
       const codec = wantH264 ? "H.264" : a.codecProfile === "video" && videoStep ? "gsc2-draft" : "gsc1";
       await poll(() => drain().then((d) => d.canvas?.codec), (c) => c === codec, 120);
       // 단계를 바꿨으면 그 단계의 새 실행이 떠야 한다(호스트의 다시 띄우기 관문 1초) — 옛 실행을 재지 않게 기록의 머리(뜬 시각 · fps)로 기다린다.
@@ -554,7 +558,12 @@ async function runCell(a) {
     spawnSync("taskkill", ["/PID", String(appPid), "/T", "/F"]);
     cmd.kill();
     await sleep(1000);
-    rmSync(dataDir, { recursive: true, force: true });
+    // 방금 내린 앱이 폴더를 조금 더 쥐고 있으면 EPERM 이 난다 — 여기서 던지면 잰 값이 통째로 버려진다(2026-12-22 무효 회차 열에 아홉). 남은 폴더만 알린다
+    try {
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (error) {
+      console.warn(`  ※ 임시 폴더 ${dataDir} 를 못 지웠다(잰 값은 그대로 쓴다): ${error.message}`);
+    }
   }
   return { cell: { scene: a.scene ?? "test-pattern", size: a.size, tile: a.tile, sceneFps: a.sceneFps, host: a.host, hostMask: `0x${hostMask.toString(16)}`, viewer: a.viewer ?? "rest", viewerMask: `0x${viewerMask.toString(16)}`, logical, physical, hostLoad: a.hostLoad, link: a.link, codecProfile: a.codecProfile }, rows };
 }

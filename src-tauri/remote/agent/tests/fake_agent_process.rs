@@ -322,12 +322,13 @@ fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
 }
 
 /// 개발 중인 동영상 프로필(gsc2-draft)은 셋이 다 맞을 때만 실제 캡쳐 자식에서 뜬다 — 측정용 스위치, 뷰어가 알린 개발용 이름
-/// (`CaptureStart.screen_codec_video_draft`), 동영상 단계. 하나라도 빠지면 그 실행은 gsc1 머리 그대로다.
+/// (`CaptureStart.screen_codec_video_draft`), 글자 우선이 아닌 단계. 하나라도 빠지면 그 실행은 gsc1 머리 그대로다.
 fn the_video_profile_switch_opens_a_draft_run_only_when_all_three_agree() {
     use gpv_screen_codec::{screen_stream_codec_name, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_DRAFT_NAME};
     let cases = [
         (Some("video"), true, RemoteScreenProfile::VideoSharp, SCREEN_CODEC_VIDEO_DRAFT_NAME),
         (Some("video"), true, RemoteScreenProfile::VideoSmooth, SCREEN_CODEC_VIDEO_DRAFT_NAME),
+        (Some("video"), true, RemoteScreenProfile::SlowLink, SCREEN_CODEC_VIDEO_DRAFT_NAME),
         (Some("video"), false, RemoteScreenProfile::VideoSharp, SCREEN_CODEC_NAME),
         (None, true, RemoteScreenProfile::VideoSharp, SCREEN_CODEC_NAME),
         (Some("video"), true, RemoteScreenProfile::TextFirst, SCREEN_CODEC_NAME),

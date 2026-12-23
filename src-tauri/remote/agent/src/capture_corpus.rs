@@ -29,10 +29,10 @@ const FAKE_CORPUS_TILE_ENV: &str = "GPV_REMOTE_FAKE_CORPUS_TILE";
 const FAKE_SCREEN_CODEC_PROFILE_ENV: &str = "GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE";
 
 /// 주 화면 gsc 실행의 스트림 프로필. 동영상 프로필은 개발 중이라(얼리기 전에는 단계마다 뜻이 바뀐다) 셋이 다 맞을 때만이다: 측정용 스위치가
-/// `video`, 뷰어가 개발용 이름을 알렸다(`CaptureStart.screen_codec_video_draft`), [화면] 단계가 동영상(선명 · 부드럽게). 이 모듈은 가짜 도우미
+/// `video`, 뷰어가 개발용 이름을 알렸다(`CaptureStart.screen_codec_video_draft`), [화면] 단계가 글자 우선이 아니다(선명 · 부드럽게 · 느린 회선 — 느린 회선은 잇기 전에 재 보려고 연다). 이 모듈은 가짜 도우미
 /// 빌드에만 있다 — 진짜 캡쳐 길은 늘 화면 프로필이다(`native_capture` 의 `only_the_fake_agent_can_open_a_video_profile_run`).
 fn fake_screen_codec_profile(switch: Option<&str>, viewer_accepts_video_draft: bool, profile: RemoteScreenProfile) -> ScreenCodecProfile {
-    let video_step = matches!(profile, RemoteScreenProfile::VideoSharp | RemoteScreenProfile::VideoSmooth);
+    let video_step = matches!(profile, RemoteScreenProfile::VideoSharp | RemoteScreenProfile::VideoSmooth | RemoteScreenProfile::SlowLink);
     if switch == Some("video") && viewer_accepts_video_draft && video_step {
         ScreenCodecProfile::Video
     } else {
@@ -216,14 +216,14 @@ mod tests {
     #[test]
     fn the_video_profile_needs_the_switch_the_viewer_and_a_video_step() {
         use RemoteScreenProfile as P;
-        for profile in [P::VideoSharp, P::VideoSmooth] {
+        for profile in [P::VideoSharp, P::VideoSmooth, P::SlowLink] {
             assert_eq!(fake_screen_codec_profile(Some("video"), true, profile), ScreenCodecProfile::Video, "{profile:?}");
             assert_eq!(fake_screen_codec_profile(Some("video"), false, profile), ScreenCodecProfile::Screen, "{profile:?}: a viewer that does not know the draft name");
             for switch in [None, Some(""), Some("screen"), Some("Video"), Some("video ")] {
                 assert_eq!(fake_screen_codec_profile(switch, true, profile), ScreenCodecProfile::Screen, "{profile:?} {switch:?}");
             }
         }
-        for profile in [P::TextFirst, P::SlowLink, P::Unknown] {
+        for profile in [P::TextFirst, P::Unknown] {
             assert_eq!(fake_screen_codec_profile(Some("video"), true, profile), ScreenCodecProfile::Screen, "{profile:?}");
         }
         // 스위치를 켜면 gsc 후보에만 정규형 자리(`--window-extra` 뒤 · `--no-cursor` 앞)로 실린다
