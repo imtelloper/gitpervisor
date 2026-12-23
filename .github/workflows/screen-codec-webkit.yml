@@ -1,0 +1,103 @@
+# 원격 뷰어의 자체 화면 코덱(gsc1 · gsc2) Worker 가 WebKit 에서 설치본 CSP 아래 WASM 을 올리고 네이티브와 같은 화소를 내는지 잰다.
+# 설치본의 문서 CSP 에는 'wasm-unsafe-eval' 이 없고, Worker 는 "같은 출처 파일로 만든 전용 Worker 는 문서 CSP 를 물려받지 않는다"에 기댄다 —
+# WebView2(Chromium)에서는 e2e 74 prod 로 확인했지만 macOS 의 WKWebView · Linux 의 WebKitGTK 에서는 잰 적이 없다. H.264 안전망을 걷기 전에
+# 러너의 실제 Safari(WKWebView 와 같은 WebKit)와 WebKitGTK(Tauri 가 쓰는 webkit2gtk-4.1)로 확인한다. 무엇을 재고 못 재는지는
+# tests/remote/check-screen-codec-webkit.mjs 머리 주석.
+name: screen-codec-webkit
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - src-tauri/remote/screen-codec/**
+      # 검사가 이 시험으로 고정 벡터 장을 낸다
+      - src-tauri/remote/agent/src/screen_codec_vector_export.rs
+      - src/lib/screen-codec.worker.ts
+      - src/lib/screen-codec-client.ts
+      - scripts/build-screen-codec-wasm.mjs
+      - tests/remote/check-screen-codec-webkit.mjs
+      - tests/remote/check-screen-codec-native-wasm.mjs
+      # 검사가 실행 중에 app.security.csp 를 읽는다
+      - src-tauri/tauri.conf.json
+      - .github/workflows/screen-codec-webkit.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  webkit:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          # 뷰어 디코더(WASM)를 굽는다
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      # 검사가 Worker TS 를 vite 가 끌고 온 esbuild 로 브라우저용 JS 로 바꾼다
+      - name: Install npm packages
+        run: |
+          npm ci
+
+      - name: macOS and Safari versions
+        run: |
+          sw_vers
+          /usr/bin/safaridriver --version
+
+      - name: Allow Safari remote automation
+        run: |
+          sudo safaridriver --enable
+
+      - name: Screen codec Worker under the release CSP (Safari / WebKit)
+        run: |
+          node tests/remote/check-screen-codec-webkit.mjs
+
+  # Linux 뷰어의 웹뷰. 화면이 없는 러너라 xvfb 아래에서 WebKitWebDriver 가 MiniBrowser(같은 webkit2gtk-4.1 라이브러리)를 몬다.
+  webkitgtk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install npm packages
+        run: |
+          npm ci
+
+      - name: WebKitGTK and its WebDriver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 webkitgtk-webdriver xvfb
+          dpkg -s libwebkit2gtk-4.1-0 | grep '^Version'
+          ls /usr/lib/*/webkit2gtk-4.1/
+
+      # 드라이버의 로그는 실패했을 때만 찍는다 — 세션을 못 만든 까닭(MiniBrowser 를 못 찾음 등)이 거기 있다
+      - name: Screen codec Worker under the release CSP (WebKitGTK)
+        run: |
+          xvfb-run -a WebKitWebDriver --host=127.0.0.1 --port=4444 > webdriver.log 2>&1 &
+          for _ in $(seq 1 40); do curl -sf http://127.0.0.1:4444/status > /dev/null && break; sleep 0.5; done
+          node tests/remote/check-screen-codec-webkit.mjs --driver-url http://127.0.0.1:4444 || { cat webdriver.log; exit 1; }

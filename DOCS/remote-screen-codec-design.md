@@ -586,7 +586,7 @@ gsc2(2026-12-23 얼림, §4.7)도 minor 를 올리지 않았다 — 뷰어가 `H
   OS 마다 다른 코덱 코드가 없다. Linux · macOS 는 **실기 필수**(macOS 는 긁기가 인코드보다 느려 장 수를 정할 수 있다).
 - SYSTEM 캡쳐 자식(잠금 · UAC · 로그온 화면)에도 같은 인코더가 돈다. 외부 DLL 이 없다. 새 경계는 **요청 파이프** 하나이고, 13바이트 고정 길이라 해석할
   문자열 · 길이가 없다. 인자 정규형 검사(`relay_capture_args_refusal`)는 gsc 인자도 그대로 지난다.
-- WASM 은 **같은 출처 파일 Worker** 안에서만 올린다 — 릴리스 CSP 에 `'wasm-unsafe-eval'` 이 없다. WebView2 에서 되는 것은 e2e 74 prod 가 본다. WKWebView · WebKitGTK 는 **실기 필수**.
+- WASM 은 **같은 출처 파일 Worker** 안에서만 올린다 — 릴리스 CSP 에 `'wasm-unsafe-eval'` 이 없다. WebView2 에서 되는 것은 e2e 74 prod 가 본다. WebKit 두 웹뷰는 엔진까지만 확인했다(2026-12-23, `screen-codec-webkit.yml` — macOS 러너의 Safari 27.2 · Ubuntu 러너의 WebKitGTK 2.52.6 이 릴리스 CSP 를 건 문서에서 이 Worker 로 gsc1 · gsc2 고정 벡터를 SIMD · 스칼라 두 판 모두 네이티브와 같은 화소로 풀고, Worker 를 금지한 대조 CSP 에서는 막힌다). `tauri://` 주소의 실제 앱(WKWebView · WebKitGTK)은 **실기 필수**로 남는다.
 - SIMD 판과 스칼라 판 둘을 싣고 `WebAssembly.validate` 로 고른다. 스레드 WASM 은 쓰지 않는다.
 - Worker 가 바뀐 사각형과 그 화소를 넘기고(transfer), 메인 스레드는 WebGL2 `texSubImage2D` 로 그 자리만 올린 뒤 기존 그리기를 쓴다. 2D 경로는 `putImageData`.
   화소의 바이트 순서는 화가가 정해 Worker 를 열 때 넘긴다(`RemoteScreenPixelOrder`, 2026-12-21 — §10.9): WebGL 화가는 `"bgrx"` — WASM 은 사각형만 내고
@@ -1588,6 +1588,12 @@ N2 · N3 은 N1 대비 −1 ~ +5% 다 — +5% 는 두 번만 잰 p4 빠른 회�
     보조 창을 닫은 뒤 "살아 있는 캡쳐 자식"은 Windows 에서 그 번호의 실행 파일 이름까지 본다 — PC 가 바쁠 때 끝난 캡쳐 자식의 번호가 남의 셸에 다시 쓰여 두 번 빨갰다.
   - 중계 시험은 PC 부하 100% 에서 여섯 번 중 두 번 `the_gsc2_run_goes_only_to_a_viewer_that_announced_it` 의 둘째 접속 승인 대기(20초)가 시간 초과였다 — 그 대기는 얼리기 전
     판에도 있던 줄이고, 따로 돌리면 늘 통과했다.
+- **2026-12-23 WebKit 에서 릴리스 CSP 아래 디코더 Worker**(`tests/remote/check-screen-codec-webkit.mjs`, CI `screen-codec-webkit.yml`): 릴리스 CSP 에 `'wasm-unsafe-eval'` 이 없어
+  "전용 Worker 는 문서 CSP 를 물려받지 않는다"에 기대는데, WebKit 에서는 잰 적이 없었다. 검사는 `tauri.conf.json` 의 CSP 를 HTML 응답에만 붙인 http 사이트를 띄우고 WebDriver 로
+  브라우저를 몰아, 진짜 Worker 코드(TS 만 벗김)로 고정 벡터 여섯 경우(gsc1 셋 · gsc2 셋)를 SIMD · 스칼라 판으로 풀어 화소 해시를 크레이트 표와 맞춘다. 조건 넷: 릴리스 CSP · CSP 없음 ·
+  `'wasm-unsafe-eval'` 을 더한 CSP(판정 밖) · `worker-src 'none'`(막혀야 한다 — 브라우저가 이 서버의 CSP 를 따르고 검사가 막힌 것을 빨갛게 내는지).
+  macOS 26.7 러너의 Safari 27.2 와 Ubuntu 26.04 러너의 WebKitGTK 2.52.6(MiniBrowser) 둘 다: 앞의 세 조건 전 칸 통과, 대조 조건 전 칸 막힘(`worker-src` 위반 보고).
+  못 잰 것: `tauri://` 사용자 정의 스킴의 실제 앱, 러너에 없는 옛 macOS · WebKitGTK 판, vite 가 WASM 주소를 해시 붙은 자산 경로로 바꾼 번들.
 - **없다**: 장면 묶음을 오래 돌리는 네이티브 = WASM 대조(CI 는 고정 벡터만), 규칙을 지키는 소스 읽기 테스트.
 
 ## 12. 한 것 / 남은 것
@@ -1612,7 +1618,7 @@ v0.29.0(2026-12-19)으로 배포했다(주 화면). 그 뒤 main 에 보조 화�
 | 보조 화면 gsc 의 e2e · 실기 | e2e(가짜 모니터 둘 — 보조 창의 Worker · WASM 이 CSP 아래 실제 창에서 도는지, prod 포함)는 아직 없다. 실물 다중 모니터 · H.264 디코더가 없는 실제 뷰어 · Linux · macOS 호스트의 보조 화면은 **실기 필수**(§6.3) |
 | 보조 화면의 자원 천장 | 조건부 — 잰 값이 문제를 보일 때: 보조 창 Worker 수 상한(지금은 창마다 기둥 수만큼), 보조 창에 왕복 넘기기(지금은 요청 창 2 고정), 보조 화면끼리 스레드 몫 다시 나누기(§13) |
 | 장면 묶음 오래 돌리는 네이티브 = WASM 대조 · 규칙 소스 테스트 | §11 의 "없다". 고정 벡터 대조는 CI 에 있다(2026-12-20). H.264 안전망을 지우기 전에 갖출 증거다(§5.4) |
-| macOS · Linux 호스트, WKWebView · WebKitGTK 뷰어 / SYSTEM 화면(잠금 · UAC · 로그온) — Windows 10 · 11 · Server, **N 판 한 대** | **실기 필수** / VM 실기 |
+| macOS · Linux 호스트, WKWebView · WebKitGTK 뷰어(엔진은 CI 로 확인 — §6.2 의 Worker 줄, 실제 앱은 아직) / SYSTEM 화면(잠금 · UAC · 로그온) — Windows 10 · 11 · Server, **N 판 한 대** | **실기 필수** / VM 실기 |
 | 실제 화면 캡쳐로 하루 써 보기 | Windows ↔ Windows, 실제 배경 화면 · 동영상 섞인 작업 |
 | 화질 상수를 실제 망에서 | §5.3 은 RTT 20ms 모의로 골랐다. 중계 · 무선 · RTT 100ms, 요청 창 · 재전송 간격 |
 | 지는 장면 | 확대되는 보드(확대는 평행 이동으로 맞지 않는다 — 무손실층의 바닥과 거친 눈금의 구조층 명령) · 지도 끌기 · 반투명 창 · 작은 동영상 창. 흐르는 차트는 변환층의 앞 장 참조로 가장 센 상대와 비슷해졌다(색 포함 −15% · 밝기 0%). 지도 · 사진 · 동영상의 나머지 장은 2026-12-18 에 1 ~ 7% 줄였고, 시간 기준(3%)에 걸려 넣지 않은 것 셋이 남았다(§10.6). 재 보고 버린 것은 §10.4 · §10.6, 남은 길은 `DOCS/research/codec/05-remaining-headroom.md` |
