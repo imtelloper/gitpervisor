@@ -15,6 +15,8 @@ mod screen_columns;
 mod structure_hash;
 mod structure_layer;
 mod structure_search;
+#[cfg(feature = "thread-accounting")]
+mod thread_accounting;
 mod transform_coefficients;
 mod transform_kernels;
 mod transform_layer;
@@ -41,6 +43,18 @@ pub fn screen_encoder_last_stages(encoder: &ScreenEncoder) -> ScreenEncoderStage
     }
     total
 }
+
+/// 모든 인코더 스레드의 갈래별 누적 시간(ns) — (일 · W1 · W2 · W3 · W4 · 잠, 기둥마다 몰이 스레드의 회차 밖 시간). 장 앞뒤로 떠 뺀다.
+/// 같은 프로세스의 모든 인코더를 함께 센다. 측정 도구 전용(기능 `thread-accounting`).
+#[cfg(feature = "thread-accounting")]
+#[doc(hidden)]
+pub fn screen_encoder_thread_accounting() -> ([u64; 6], [u64; 8]) {
+    thread_accounting::named(&thread_accounting::snapshot())
+}
+
+#[cfg(feature = "thread-accounting")]
+#[doc(hidden)]
+pub const SCREEN_ENCODER_THREAD_ACCOUNTING_NAMES: [&str; 6] = thread_accounting::NAMES;
 
 /// `Hello.screenCodecs` · 영상 스트림 머리에 실리는 이름. 비트열이 바뀌면 새 이름을 쓴다(gsc2 는 동영상 프로필이 쓴다) — 옛 이름의 뜻은 바꾸지 않는다.
 pub const SCREEN_CODEC_NAME: &str = "gsc1";
@@ -336,6 +350,9 @@ impl ScreenEncoder {
         let cells: Vec<Mutex<(&mut EncoderColumn, EncodedScreenFrame)>> = self.columns.iter_mut().map(|column| Mutex::new((column, EncodedScreenFrame::Unchanged))).collect();
         let order = &self.column_order;
         self.column_threads.run(cells.len(), &|job| {
+            // 기둥을 모는 스레드가 회차 밖에서 혼자 하는 시간 — 회차의 일 · 기다림은 그 안에서 제 갈래로 옮겨 간다
+            #[cfg(feature = "thread-accounting")]
+            let _serial = thread_accounting::enter(thread_accounting::Category::Serial(order[job]));
             let mut cell = cells[order[job]].lock().unwrap_or_else(|e| e.into_inner());
             let (column, kind) = &mut *cell;
             if let Some((bgra, rows)) = bgra {

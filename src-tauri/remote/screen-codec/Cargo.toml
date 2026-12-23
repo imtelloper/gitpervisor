@@ -10,3 +10,7 @@ publish = false
 # 여기에 cdylib 을 적으면 호스트 빌드마다 쓰지 않는 DLL 이 하나씩 생긴다.
 [lib]
 crate-type = ["rlib"]
+
+[features]
+# 측정 전용: 인코더 스레드마다 시간을 일 · 기다림 · 잠 · 기둥 직렬로 나눠 더한다(`thread_accounting`). 끈 빌드에는 그 코드가 없다.
+thread-accounting = []

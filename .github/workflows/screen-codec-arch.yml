@@ -80,6 +80,14 @@ jobs:
         run: |
           cargo test -p gpv-screen-codec --lib --locked --release
 
+      # 스레드 회계(측정 전용 기능 `thread-accounting`, 기본 꺼짐)는 기본 빌드에 없는 코드라 여기서 켜고 돈다 — 없으면 깨져도 모른다.
+      # 회계 시험은 같은 프로세스의 다른 시험 스레드까지 세므로 따로 돈다(ignored).
+      - name: Codec tests (thread-accounting feature)
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p gpv-screen-codec --lib --locked --release --features thread-accounting
+          cargo test -p gpv-screen-codec --lib --locked --release --features thread-accounting accounting_splits -- --ignored
+
       - name: Native = WASM (fixed vectors, SIMD and scalar builds)
         if: ${{ !cancelled() }}
         run: |

@@ -6,6 +6,8 @@
 //! `GSC_PROBE_QUALITY=40` · `GSC_PROBE_SCENES=video,text_scroll,typing` · `GSC_PROBE_PROFILE=screen`(`video` 면 동영상 프로필 — 줄에
 //! `"profile":"video"` 가 붙는다. 반 해상도 색 잔차 커널은 그 프로필에서만 돈다) · `GSC_PROBE_COLUMNS=<크기로 고른 수>`(1 ~ 4 — 앱의
 //! 동영상 단계는 1080p 를 기둥 넷으로 연다. 크기로 고르면 1080p 는 기둥 하나라 그 길의 스레드 나눔을 재지 못한다).
+//! 기능 `thread-accounting` 을 켜고 빌드하면 줄에 `"accounting_ms"` 가 붙는다 — 남긴 장(회차 가운데 가장 짧은 것)들에 걸쳐 모든 스레드의
+//! 갈래별 시간 합(일 · W1 ~ W4 · 잠, 기둥마다 몰이 스레드의 회차 밖 시간)과 그 장들의 인코드 벽시계 합(`wall`). 스레드 수 × `wall` 이 나눌 몫이다.
 //! 스레드 기본값이 4 가 아니라 코어 수인 것은 macOS 러너가 3 vCPU 라서다 — 코어보다 많이 띄우면 스레드끼리 코어를 다투어 값이 흔들린다.
 //!
 //! 출력: 장면 × 스레드마다 `{` 로 시작하는 JSON 한 줄. 시간은 장마다 회차(`GSC_PROBE_REPEAT`) 가운데 가장 짧은 값을 남긴 뒤 장들에 걸쳐
@@ -182,6 +184,8 @@ fn run_speed_probe(settings: &ProbeSettings) -> Vec<String> {
             let mut encode_ms = vec![f64::INFINITY; pictures.len()];
             let mut decode_ms = vec![f64::INFINITY; pictures.len()];
             let mut stages_ms = vec![[0.0; 5]; pictures.len()];
+            #[cfg(feature = "thread-accounting")]
+            let mut accounting_ns = vec![([0u64; 6], [0u64; 8]); pictures.len()];
             let mut stream_hash: Option<(usize, u64)> = None;
             for round in 0..settings.repeat.max(1) {
                 let mut encoder = ScreenEncoder::new_with_profile(width, height, threads, settings.columns, settings.profile).unwrap();
@@ -190,12 +194,22 @@ fn run_speed_probe(settings: &ProbeSettings) -> Vec<String> {
                 let mut decoder = ScreenDecoder::new(&header).unwrap();
                 let (mut frame, mut stream, mut frame_bytes) = (Vec::new(), header, 0);
                 for (index, picture) in pictures.iter().enumerate() {
+                    #[cfg(feature = "thread-accounting")]
+                    let accounting_before = screen_encoder_thread_accounting();
                     let start = Instant::now();
                     let kind = encoder.encode_bgra(picture, &mut frame).unwrap();
                     let elapsed = start.elapsed().as_secs_f64() * 1e3;
+                    #[cfg(feature = "thread-accounting")]
+                    let accounting_after = screen_encoder_thread_accounting();
                     if elapsed < encode_ms[index] {
                         encode_ms[index] = elapsed;
                         stages_ms[index] = screen_encoder_last_stages(&encoder).milliseconds;
+                        #[cfg(feature = "thread-accounting")]
+                        {
+                            let spent = |after: &[u64], before: &[u64], out: &mut [u64]| out.iter_mut().zip(after.iter().zip(before)).for_each(|(o, (a, b))| *o = a.saturating_sub(*b));
+                            spent(&accounting_after.0, &accounting_before.0, &mut accounting_ns[index].0);
+                            spent(&accounting_after.1, &accounting_before.1, &mut accounting_ns[index].1);
+                        }
                     }
                     stream.extend((frame.len() as u32).to_le_bytes());
                     stream.extend_from_slice(&frame);
@@ -227,9 +241,22 @@ fn run_speed_probe(settings: &ProbeSettings) -> Vec<String> {
                 .enumerate()
                 .map(|(stage, name)| format!("\"{name}\":{:.2}", stages_ms.iter().map(|frame| frame[stage]).sum::<f64>()))
                 .collect();
+            #[cfg(not(feature = "thread-accounting"))]
+            let accounting = "";
+            #[cfg(feature = "thread-accounting")]
+            let accounting = {
+                let ms = |ns: u64| ns as f64 / 1e6;
+                let named: Vec<String> = SCREEN_ENCODER_THREAD_ACCOUNTING_NAMES
+                    .iter()
+                    .enumerate()
+                    .map(|(category, name)| format!("\"{name}\":{:.2}", ms(accounting_ns.iter().map(|frame| frame.0[category]).sum())))
+                    .collect();
+                let serial: Vec<String> = (0..settings.columns).map(|column| format!("{:.2}", ms(accounting_ns.iter().map(|frame| frame.1[column]).sum()))).collect();
+                format!(",\"accounting_ms\":{{\"wall\":{:.2},{},\"serial\":[{}]}}", encode_ms.iter().sum::<f64>(), named.join(","), serial.join(","))
+            };
             let line = format!(
                 "{{\"arch\":\"{}\",\"cores\":{},\"scene\":\"{}\"{},\"size\":\"{width}x{height}\",\"columns\":{},\"threads\":{threads},\"frames\":{},\"repeat\":{},\"quality\":{},\
-                 \"encode_ms\":{{\"min\":{:.2},\"p50\":{:.2},\"p95\":{:.2}}},\"stages_ms\":{{{}}},\"decode_ms_p50\":{:.2},\"bytes\":{frame_bytes},\"hash\":\"{hash:016x}\"}}",
+                 \"encode_ms\":{{\"min\":{:.2},\"p50\":{:.2},\"p95\":{:.2}}},\"stages_ms\":{{{}}},\"decode_ms_p50\":{:.2},\"bytes\":{frame_bytes},\"hash\":\"{hash:016x}\"{accounting}}}",
                 std::env::consts::ARCH,
                 probe_cores(),
                 scene.name(),
@@ -270,4 +297,13 @@ fn speed_probe_runs_on_a_tiny_picture_and_prints_one_line_per_scene_and_thread_c
         assert!(line.starts_with('{') && line.ends_with('}') && !line.contains('\n'), "{line}");
         assert!(line.contains(&format!("\"scene\":\"{}\"", scene.name())), "{line}");
     }
+    // 프로필 · 기둥 옵션이 줄의 글자만이 아니라 인코더에 닿는지 — 해시는 스트림 머리(이름 · 기둥 수)부터 덮으므로 달라야 한다
+    let hash_of = |profile, columns| {
+        let settings = ProbeSettings { width: 520, height: 48, frames: 2, threads: vec![1], repeat: 1, quality: 40, scenes: vec![ProbeScene::Video], profile, columns };
+        let line = run_speed_probe(&settings).remove(0);
+        line.split("\"hash\":\"").nth(1).expect("hash")[..16].to_string()
+    };
+    let screen_one_column = hash_of(ScreenCodecProfile::Screen, 1);
+    assert_ne!(hash_of(ScreenCodecProfile::Video, 1), screen_one_column);
+    assert_ne!(hash_of(ScreenCodecProfile::Screen, 2), screen_one_column);
 }

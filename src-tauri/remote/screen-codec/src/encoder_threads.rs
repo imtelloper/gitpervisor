@@ -85,7 +85,11 @@ impl Lane {
             }
             // SAFETY: 이 회차의 일을 집었으므로 `run` 은 이 일이 끝나기(completed)를 기다린다 — 일은 살아 있다
             let work = unsafe { &*work.0 };
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| work(job))) {
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(feature = "thread-accounting")]
+                let _working = crate::thread_accounting::enter(crate::thread_accounting::Category::Work);
+                work(job)
+            })) {
                 if caller {
                     first_panic.get_or_insert(panic);
                 } else {
@@ -251,6 +255,8 @@ impl EncoderThreads {
         let mine = lane.take_jobs(number, pointer, jobs, true);
         if self.lane == 0 && pool.handed.load(Ordering::Acquire) > 1 {
             // 바깥 레인(기둥들을 띄운 회차)을 연 스레드는 기둥들을 기다리는 동안 다른 레인을 돕는다 — 기다리기만 하면 스레드 하나가 논다
+            #[cfg(feature = "thread-accounting")]
+            let _idle = crate::thread_accounting::enter(crate::thread_accounting::Category::OuterIdle);
             let mut spins = 0u32;
             while lane.completed.load(Ordering::Acquire) < jobs {
                 if pool.help() {
@@ -264,6 +270,8 @@ impl EncoderThreads {
                 }
             }
         } else {
+            #[cfg(feature = "thread-accounting")]
+            let _waiting = crate::thread_accounting::enter(crate::thread_accounting::Category::RoundEnd);
             wait_until(&lane.completed, jobs);
         }
         lane.open_jobs.store(0, Ordering::Release);
@@ -289,6 +297,10 @@ impl EncoderThreads {
             let _open_row = OpenRowOnDrop { done: &done[y], columns };
             for x in 0..columns {
                 if y > 0 {
+                    // 기다리지 않는 칸(대부분)에서 시계를 읽지 않게 먼저 본다
+                    #[cfg(feature = "thread-accounting")]
+                    let _waiting = (done[y - 1].load(Ordering::Acquire) < (x + ahead + 1).min(columns))
+                        .then(|| crate::thread_accounting::enter(crate::thread_accounting::Category::Wavefront));
                     wait_until(&done[y - 1], (x + ahead + 1).min(columns));
                 }
                 cell(x, y);
@@ -323,6 +335,8 @@ fn wait_until(progress: &AtomicUsize, wanted: usize) {
 }
 
 fn helper_loop(pool: &Pool) {
+    #[cfg(feature = "thread-accounting")]
+    let _helper = crate::thread_accounting::enter(crate::thread_accounting::Category::HelperIdle);
     loop {
         // 세대를 먼저 읽고 훑는다 — 훑은 뒤에 열린 회차는 세대가 달라져 다시 훑게 한다
         let seen = pool.generation.load(Ordering::Acquire);
@@ -345,10 +359,14 @@ fn helper_loop(pool: &Pool) {
                 std::hint::spin_loop();
             }
         }
+        #[cfg(feature = "thread-accounting")]
+        let sleeping = crate::thread_accounting::enter(crate::thread_accounting::Category::Sleep);
         let mut stop = pool.lock_stop();
         while !*stop && pool.generation.load(Ordering::Acquire) == seen {
             stop = pool.started.wait(stop).unwrap_or_else(|e| e.into_inner());
         }
+        #[cfg(feature = "thread-accounting")]
+        drop(sleeping);
         if *stop {
             return;
         }
