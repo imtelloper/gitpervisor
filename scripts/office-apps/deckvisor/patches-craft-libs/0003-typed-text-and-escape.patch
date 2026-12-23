@@ -1,0 +1,207 @@
+Typed text the app doesn't have yet, Escape in a sheet, and an open syllable in an editor that is left (craft-ui-contract).
+
+- runtime/focus.rs, focus/{press,nav}.rs, contract/{text,steps/apply}.rs: `focus::typed` names the component whose typed text differs from the value the app gave
+  it (`Bind::given`), an open syllable included. A dialog's fields are not named. `focus::commit_typed` has the focused part commit in the next pass, as a press that leaves it would.
+- runtime/keys/intents.rs, contract/items/hooks.rs: a sheet of cells took every Escape, so a dialog around it never closed.
+- contract/editor.rs: an editor that lost the focus dropped the syllable being spelled, as the speaker notes did when Save was clicked. Text parts keep it already.
+
+---
+diff --git a/crates/ui-contract/src/contract/editor.rs b/crates/ui-contract/src/contract/editor.rs
+index cc2e326eba28df23af56fc3e16bfaff6c8d70f52..28582731b5a371d94b2f4b2acecf471faae34d35 100644
+--- a/crates/ui-contract/src/contract/editor.rs
++++ b/crates/ui-contract/src/contract/editor.rs
+@@ -105,6 +105,13 @@ fn run_core(core: &mut CxCore<'_>, ui: &mut Ui, step: &mut super::text::TextStep
+         placed.sort_by_key(|(order, _)| *order);
+         inputs = placed;
+     }
++    // A syllable that was being spelled when the focus left stays in the text, as in a text part. (An editor that holds
++    // drafts edits the document, which has the syllable already.)
++    if !keys.holds_drafts
++        && let Some(open) = ime::take_leaving(&ctx, widget).filter(|open| !open.is_empty())
++    {
++        inputs.splice(0..0, [EditorInput::ImeCommit, EditorInput::Text(open.into())].map(|input| ((0, 0), input)));
++    }
+     if read_only {
+         inputs.retain(|(_, input)| input.is_read_only_safe());
+     } else {
+diff --git a/crates/ui-contract/src/contract/items/hooks.rs b/crates/ui-contract/src/contract/items/hooks.rs
+index d806136aa681fa66a58211b83ca81b07a56b76ed..b886e31af0136d601a45fb2f2f558b1b5a2fcb3a 100644
+--- a/crates/ui-contract/src/contract/items/hooks.rs
++++ b/crates/ui-contract/src/contract/items/hooks.rs
+@@ -338,6 +338,8 @@ impl<C: Collection> ShapeHooks<C> for ItemsHooks<'_, '_, C> {
+             && self.renaming.key.is_none()
+             && cx.core.intents.untaken(&Intent::Cancel)
+             && !self.placed().rows().is_empty()
++            // A sheet always has a cell selected, so in a dialog no Escape would ever be left to close it.
++            && !(matches!(props.select, crate::contract::SelectMode::Cells) && crate::runtime::focus::escape_closes_dialog(&cx.core.ctx))
+             && cx.core.intents.take(Intent::Cancel)
+         {
+             self.change(craft_behavior::SelectionChange::Clear);
+diff --git a/crates/ui-contract/src/contract/steps/apply.rs b/crates/ui-contract/src/contract/steps/apply.rs
+index 58183e4da50133b234c11ff48805baadd6b0c690..87fec1ce7db59945465be6c36b9985c949b11c41 100644
+--- a/crates/ui-contract/src/contract/steps/apply.rs
++++ b/crates/ui-contract/src/contract/steps/apply.rs
+@@ -149,6 +149,9 @@ fn apply_binding<V: Value>(
+             None => watch.disarm(),
+         }
+     }
++    if bind.is_given() && crate::contract::text::ahead(core.memory, core.id) {
++        crate::runtime::focus::note_typing(&core.ctx, core.id);
++    }
+     if let Some(value) = landing {
+         if bind.is_kept() {
+             let id = core.id;
+diff --git a/crates/ui-contract/src/contract/text.rs b/crates/ui-contract/src/contract/text.rs
+index 20ed0f31dc51fa5182664d0495c329a30e0ae552..d9db848cc3e303cd177643bc0d350691afbffc81 100644
+--- a/crates/ui-contract/src/contract/text.rs
++++ b/crates/ui-contract/src/contract/text.rs
+@@ -81,6 +81,12 @@ pub(crate) fn run_open(memory: &MemoryStage, id: egui::Id) -> bool {
+     memory.recall::<TextMemory>(state_id(id)).text.start.is_some()
+ }
+ 
++/// Whether leaving the text part of the component `id` now would write another value, or a syllable is under way in it.
++pub(crate) fn ahead(memory: &MemoryStage, id: egui::Id) -> bool {
++    let state = &memory.recall::<TextMemory>(state_id(id)).text;
++    state.ahead || state.preedit.is_some()
++}
++
+ /// The draft the text part of the component `id` holds while a typing run is open.
+ pub(crate) fn draft(memory: &mut MemoryStage, id: egui::Id) -> Option<String> {
+     memory.shown::<TextMemory>(state_id(id)).text.draft.clone()
+@@ -312,6 +318,8 @@ fn resolver<K: Codec + Clone + 'static>(codec: K, options: &TextOptions, rect: R
+             },
+             None => {}
+         }
++        // (Not every field proposes its draft while it is typed, so the open run says it.)
++        state.ahead = run.is_open() && matches!(typing.commit_tagged(&mut run.clone()), (Ended::Commit(value), _) if value != run.start);
+         state.draft = run.draft.clone();
+         state.start = run.is_open().then(|| Arc::new(run.start.clone()) as Arc<dyn Any + Send + Sync>);
+         state.invalid = run.error.is_some();
+diff --git a/crates/ui-contract/src/primitives/text_adapter.rs b/crates/ui-contract/src/primitives/text_adapter.rs
+index b861a0fb6774f3d4782e7a8a8326c7d68f0c2d7f..2da0639d0a434b38e462590883420f4ddcfd7291 100644
+--- a/crates/ui-contract/src/primitives/text_adapter.rs
++++ b/crates/ui-contract/src/primitives/text_adapter.rs
+@@ -69,6 +69,8 @@ pub(crate) struct TextState {
+     /// The modifiers of the Enter that ended the run with `End::Submit`.
+     pub submit_mods: Mods,
+     pub invalid: bool,
++    /// Ending the run now would write another value than the one it began with.
++    pub ahead: bool,
+     /// The text a commit left, shown for the pass after it.
+     pub normalised: Option<String>,
+     pub preedit: Option<Preedit>,
+diff --git a/crates/ui-contract/src/runtime/focus.rs b/crates/ui-contract/src/runtime/focus.rs
+index 262dcf68ca9de881730ca4f77c81259a4abbb348..115e8741425fd44c2bf8dd5bfd03acb16618563e 100644
+--- a/crates/ui-contract/src/runtime/focus.rs
++++ b/crates/ui-contract/src/runtime/focus.rs
+@@ -1119,6 +1119,32 @@ pub(crate) fn commit_now(ctx: &Context) -> Option<Id> {
+     with(ctx, |state| state.press.commit_now)
+ }
+ 
++/// The component with typed text that the app has not taken yet, as the last pass left it: the value is the app's own
++/// (`Bind::given`), so the text reaches it when the field is left or on Enter, and Escape drops it. A dialog's fields are
++/// not named: their text is the dialog's until it is answered.
++pub fn typed(ctx: &Context) -> Option<Id> {
++    with(ctx, |state| {
++        let id = state.press.typed?;
++        let mut at = state.stops.iter().chain(&state.last_stops).find(|rec| rec.stop.id == id)?.scope;
++        while let Some(scope) = at.and_then(|scope| state.scopes.get(&scope).or_else(|| state.last_scopes.get(&scope))) {
++            if scope.policy.kind == craft_behavior::ScopeKind::Dialog {
++                return None;
++            }
++            at = scope.parent;
++        }
++        Some(id)
++    })
++}
++
++/// Commits what is typed in the focused text part in the next pass, as leaving the part would do. It keeps the focus.
++pub fn commit_typed(ctx: &Context) {
++    with(ctx, |state| state.press.commit_asked = true);
++}
++
++pub(crate) fn note_typing(ctx: &Context, id: Id) {
++    with(ctx, |state| state.press.typing = Some(id));
++}
++
+ /// Whether the component `owner` opened a layer that keeps the focus on it (a dropdown) and the layer is shown: its
+ /// list takes Escape before the component does.
+ pub(crate) fn holds_anchored_layer(ctx: &Context, owner: Id) -> bool {
+@@ -1329,6 +1355,13 @@ pub(crate) fn end(ctx: &Context) {
+     let frame = crate::runtime::egui::pass::frame_nr(ctx, viewport);
+     let acts = with(ctx, |state| nav::end(state, focused, on_app_widget, frame));
+     apply(ctx, acts);
++    // The app reads it between the frames.
++    if with(ctx, |state| {
++        let typing = state.press.typing.take();
++        std::mem::replace(&mut state.press.typed, typing) != typing
++    }) {
++        ctx.request_repaint();
++    }
+     settle_given(ctx, app_widget);
+     // Escape over a captured framework press or drag cancels it (`frame::begin_pass`), whatever egui has focused.
+     let captured = crate::runtime::pointer::press_captured(ctx) || crate::runtime::drag::running(ctx);
+diff --git a/crates/ui-contract/src/runtime/focus/nav.rs b/crates/ui-contract/src/runtime/focus/nav.rs
+index 6cea88b4a283c0adfa47d635985f3dab8c8c87e7..ecd1b302afad9dfb2dd67ae231e6c632794816b9 100644
+--- a/crates/ui-contract/src/runtime/focus/nav.rs
++++ b/crates/ui-contract/src/runtime/focus/nav.rs
+@@ -1007,6 +1007,7 @@ pub(super) fn begin(state: &mut State, input: BeginIn) -> (Vec<Act>, Vec<String>
+     if let Some(at) = &input.press {
+         state.classify_press(at);
+     }
++    state.commit_as_asked();
+     (acts, announcements)
+ }
+ 
+diff --git a/crates/ui-contract/src/runtime/focus/press.rs b/crates/ui-contract/src/runtime/focus/press.rs
+index 5bf9ec8709b7b812a1a67db50518333c5915c881..98b922a8251e97b7cd06bd157ce01793a3a4c012 100644
+--- a/crates/ui-contract/src/runtime/focus/press.rs
++++ b/crates/ui-contract/src/runtime/focus/press.rs
+@@ -59,6 +59,11 @@ struct Plan {
+ pub(crate) struct PressState {
+     plan: Option<Plan>,
+     pub(super) commit_now: Option<Id>,
++    /// The app takes what is typed (`focus::commit_typed`): the focused text part commits its draft in the next pass.
++    pub(super) commit_asked: bool,
++    /// The component with typed text that the app has not taken, as the running pass showed it, and as the last pass left it.
++    pub(super) typing: Option<Id>,
++    pub(super) typed: Option<Id>,
+     /// A Tab (`true`) or Shift+Tab (`false`) moved focus this pass, from nothing as well as from a stop.
+     pub(super) tabbed: Option<bool>,
+     /// The widget a Tab or Shift+Tab moved focus off this pass, and whether the move was forward.
+@@ -135,6 +140,13 @@ impl State {
+         self.press.plan = Some(Plan { kind, owner, root: at.root, part, pane, was_text });
+     }
+ 
++    /// Marks the focused text part to commit its draft when the app asked for it. The part keeps the focus.
++    pub(super) fn commit_as_asked(&mut self) {
++        if std::mem::take(&mut self.press.commit_asked) && self.press.commit_now.is_none() {
++            self.press.commit_now = self.stop_of_focus().filter(|stop| stop.stop.text).map(|stop| stop.stop.id);
++        }
++    }
++
+     /// The stop this pass's press takes focus for, which the end hook moves focus to.
+     pub(super) fn pressed_stop(&self) -> Option<StopKey> {
+         let plan = self.press.plan.as_ref().filter(|plan| plan.kind == PressFocus::Take)?;
+diff --git a/crates/ui-contract/src/runtime/keys/intents.rs b/crates/ui-contract/src/runtime/keys/intents.rs
+index 4b366c70b1b0f3280822e073378be84ffda419e8..e0a0e3e4e3107da1d2f7f7c37c9af12a1420752b 100644
+--- a/crates/ui-contract/src/runtime/keys/intents.rs
++++ b/crates/ui-contract/src/runtime/keys/intents.rs
+@@ -253,7 +253,7 @@ impl Intents {
+ 
+     /// Takes the next intent an editor reads as input: typed text, a move, a delete, an edit command, Enter as a
+     /// newline with its Shift, Tab and Shift+Tab, and Escape as a cancel. An arrow move the editor's `keep` does not
+-    /// keep stays for the component's navigation (18.4), and with `KeepKeys::None` so do Home, End and the page keys:
++    /// keep stays for the component's navigation (18.4), and with `KeepKeys::None` so do Home, End, the page keys and Escape:
+     /// the editor is a part of a grid that navigates until a cell opens. With it, the place among the frame's events of
+     /// the press or text it came from, `None` for an intent of no one event.
+     pub(crate) fn take_editor_input(&mut self, keep: focus::KeepKeys) -> Option<(EditorInput, Option<usize>)> {
+@@ -261,6 +261,8 @@ impl Intents {
+             Intent::Move(NavMove::Up | NavMove::Down, _) => matches!(keep, focus::KeepKeys::BlockArrows | focus::KeepKeys::Tab),
+             Intent::Move(NavMove::Back | NavMove::Forward, _) => keep != focus::KeepKeys::None,
+             Intent::Move(NavMove::Start | NavMove::End | NavMove::PageUp | NavMove::PageDown, _) => keep != focus::KeepKeys::None,
++            // (The grid claims the Escape it has a use for, an open cell's. Any other is its dialog's.)
++            Intent::Cancel => keep != focus::KeepKeys::None,
+             _ => true,
+         };
+         let at = self.items.iter().position(|(item, taken)| !taken && kept(item) && editor_input_of(item, false).is_some())?;

@@ -19,7 +19,7 @@ Deckvisor 는 오픈소스 DeckCraft 의 **웹 판(`apps/deckcraft-web`)** 을 �
 
 ## 패치
 
-번호순으로 `git apply` 한다. 0001→0012 를 다 걸면 트리가 `22456239ac277ebeb08ed4406870aac3d6f82636` 가 된다(build.mjs 가 대조한다). 열두 개를 다 건 상태만 컴파일을 확인했다 —
+번호순으로 `git apply` 한다. 0001→0013 을 다 걸면 트리가 `6c684ff46cea659138175db06ebfccb52197515a` 가 된다(build.mjs 가 대조한다). 열세 개를 다 건 상태만 컴파일을 확인했다 —
 주제별로 나눈 것이라 중간 단계는 컴파일되지 않을 수 있다. 머리 주석에 영어로 무엇 · 왜를 적었다.
 
 | 패치 | 고친 곳 | 내용 |
@@ -36,6 +36,7 @@ Deckvisor 는 오픈소스 DeckCraft 의 **웹 판(`apps/deckcraft-web`)** 을 �
 | `0010-whole-syllables-and-paste.patch` | `crates/ui-egui/src/app/{composition(새),after_click(새),document_keyboard,clipboard,commands}.rs`, `apps/deckcraft-web/src/{clipboard,paste_order}.rs`(새), `crates/engine/src/{lib,cmd/edit}.rs`, `Cargo.{toml,lock}` | 아래 "음절은 잘리지 않는다" · "붙여넣기" |
 | `0011-everyday-use.patch` | `crates/engine/src/{keys,tools/{pointer,click,hit},cmd/{text/{formatting,editing,ime},format,format/font}}.rs`, `crates/model/src/words.rs`, `crates/ui-egui/src/{canvas/cell_drag(새),canvas/{text_host,tool},app/{keys,catalog,commands},ribbon/{home,insert,table,chart},dialogs/{font,hyperlink},panels/thumbs}.rs`, `apps/deckcraft-web/src/{wheel(새),ime_keys}.rs` | 아래 "하루 써 보면 걸리던 것" |
 | `0012-charts-keep-their-part.patch` | `crates/pptx/src/{chart_edit(새),chart_workbook(새),convert}.rs`, `crates/engine/src/{cmd/insert/chart,tools/{hit,pointer}}.rs`, `crates/fonts/src/{page,fontdb}.rs`, `crates/ui-egui/src/app/{picked_font(새),document_keyboard,after_click,commands}.rs`, `apps/deckcraft-web/src/web.rs` | 아래 "다른 프로그램이 만든 차트" 와 0011 이 남긴 셋(한글 없는 글꼴 · 표를 옮기는 테두리 · 노트에서 넣은 새 슬라이드) |
+| `0013-typed-text-is-saved.patch` | `crates/ui-egui/src/{app/{typed_text(새),commands,files/page_saves},backstage/info,dialogs/chart_data,ribbon/title_bar,status}.rs`, `apps/deckcraft-web/src/host.rs` | 아래 "글자칸에 친 것도 저장된다". craft-libs 0003 과 짝이다 |
 
 ### 키보드는 문서의 것 (0009)
 
@@ -117,6 +118,22 @@ eframe 은 붙여넣기 이벤트에서 글자만 넘기고, 리본 · 메뉴 ·
   제목 · 크기 · 색 · 표시 형식 · 값이 같으며 "데이터 편집"을 열어도 고친 숫자가 그대로다. 시험은 `cargo test -p deckcraft-pptx chart_edit`. 완성된 빌드에서 0009 의 스윕을 다시 돌려 454개 중 430개는 친 음절이
   파일에 있었고 24개는 글을 넣을 곳이 없었다. 도형을 고른 채로도 눌렀다. 조합 896번 가운데 끊긴 것은 없었다(실제 OS 입력기와 앱 창에서는 재지 않았다). 네 파일을 세 번씩 저장하는 시험은 0011 때와 같다.
 
+### 글자칸에 친 것도 저장된다 (0013)
+
+리본과 창의 글자칸은 칸을 떠나거나 Enter 를 누를 때 글을 문서에 넘긴다. 차트 제목을 치고 바로 Ctrl+S 나 [저장] 단추를 누르면 제목이 파일에 없었고, 창은 저장하지 않은 것이 없다고 했다. 이제:
+
+- 문서를 쓰는 명령, 문서를 창에서 치우거나 덮는 명령(`file.*` · `show.*` · 다른 이름으로 저장 · 내보내기 · 인쇄 · 파일 화면)은 한 프레임 기다린다. 그 프레임에 초점이 있는 칸이 칸을 떠날 때처럼 글을 넘긴다. 초점은 칸에 남아서
+  Ctrl+S 뒤에 이어 친 글도 그 칸에 들어간다. Escape 는 전처럼 친 글을 버린다.
+- 칸에 문서와 다른 글이 있는 동안(조합 중인 첫 글자 포함. 파일 › 정보의 속성 칸만은 음절이 끝나야 센다)은 "저장 안 됨"이다 — 페이지에 보내는 `deckcraft:dirty`, 제목 줄의 "편집됨", 새로 만들기 · 열기의 물음이 모두 이것을 본다(`has_unsaved_changes`).
+- 칸마다 고치지 않고 한 곳(`app/typed_text.rs`)에서 한다. 어느 칸에 앱이 아직 모르는 글이 있는지는 craft-ui 가 안다(craft-libs 0003 의 `focus::typed`). 확대/축소 칸은 문서의 것이 아니라서 뺐고, 파일 › 정보의 속성 칸은
+  초안을 따로 들고 있어 `backstage/info.rs` 에서 맞춘다. 대화상자(찾기 포함) 안의 칸은 확인을 눌러야 문서에 들어가므로 세지 않는다 — 차트 데이터 창을 고치다가 앱 창을 닫으면 묻지 않는다.
+- 조합 중에 [저장] 단추를 누르면 슬라이드 노트의 마지막 음절이 사라지던 것도 고쳤다(craft-libs 0003).
+- **차트 데이터 창**: Escape 가 취소처럼 창을 닫는다(셀에 치는 중이면 첫 Escape 는 친 것만 되돌린다). Delete 가 Backspace 처럼 고른 칸을 비운다.
+- F12 에는 묶인 명령이 없다(업스트림도 같다). 다른 이름으로 저장은 Ctrl+Shift+S 다.
+- 확인(2026-12-23, 완성된 빌드를 브라우저에서): 차트 제목 · 대체 텍스트 · 도형 높이 · 글꼴 이름 · 글자 크기 · 전환 시간 · 노트 · 작성자(파일 › 정보)에 치고 Enter 없이 Ctrl+S 와 [저장] 단추로 저장해 파일을 읽었다(한글은 마지막 음절을 조합 중인 채로. 차트 제목은
+  Ctrl+Shift+S 와 파일 › 저장으로도). 0009 의 스윕은 454개 중 430개가 파일에 있었고 24개는 글을 넣을 곳이 없었다. 도형을 고른 채로도 돌렸다. 조합 896번 가운데 끊긴 것은 없었다. 붙여넣기 시험과 네 파일을 세 번씩 저장하는 시험은 0012 때와 같다.
+  실제 OS 입력기와 앱 창(창 닫기의 물음)에서는 재지 않았다 — 닫기는 페이지가 받은 `dirty` 까지만 봤다. 시험은 `cargo test -p deckcraft-ui-egui --lib typed_text`(리본과 창의 칸마다 Ctrl+S 와 칸을 떠난 것을 비교한다)와 `chart_data`.
+
 `patches-craft-libs/0001-pptx-keep-what-the-model-lacks.patch`(트리 `f2cf268615d28bac5f610fac601d17946969c47f`) — 모델이 다 담지 못하는 것을 .pptx 에 있던 그대로 다시 쓴다:
 
 - **애니메이션**: 슬라이드의 원래 `p:timing` 을 들고 있다가, 그 슬라이드의 애니메이션 · 클립 설정이 읽었을 때와 같으면 그대로 쓴다. 복제하거나 잘라 붙인 슬라이드, 다른
@@ -135,8 +152,11 @@ eframe 은 붙여넣기 이벤트에서 글자만 넘기고, 리본 · 메뉴 ·
   붙은 자리(도형)는 남지 않고 슬라이드에 붙는다.
 - **확장 요소**: `p:extLst` 에만 선언된 네임스페이스를 함께 옮긴다. 빠지면 XML 이 깨져 PowerPoint 가 파일을 열지 않았다.
 
-`patches-craft-libs/0002-text-fields-and-lists.patch`(둘을 다 건 트리 `d1c9bd6cfa76b34d3af04aaf876bf11b7fe25187`) — craft-ui-contract: 글자칸에서 고른 글을 한글 조합도 바꿔 쓴다(고른 글꼴 이름 위에 친
+`patches-craft-libs/0002-text-fields-and-lists.patch` — craft-ui-contract: 글자칸에서 고른 글을 한글 조합도 바꿔 쓴다(고른 글꼴 이름 위에 친
 "굴림"이 "굴림Calibri" 가 됐다). 화살표로 목록을 열면 그 칸이 초점을 받는다.
+
+`patches-craft-libs/0003-typed-text-and-escape.patch`(셋을 다 건 트리 `84d94b98796373b795a23cd39d68b2abb8c52b62`) — craft-ui-contract: 앱이 아직 모르는 글이 있는 칸을 알려 주고(`focus::typed`) 넘기게
+한다(`focus::commit_typed`). 셀 표가 Escape 를 늘 가져가서 둘레의 대화상자가 닫히지 않던 것, 초점을 잃은 편집기가 조합 중이던 음절을 버리던 것을 고쳤다.
 
 고친 크레이트 셋(craft-pptx · craft-drawingml · craft-ui-contract)의 `Cargo.toml` 은 나머지 craft-libs 크레이트를 폴더가 아니라 git 으로 가리킨다 — 앱이 이 폴더에서 셋만 가져오고
 나머지 그래프는 한 판으로 남는다.
@@ -148,6 +168,8 @@ eframe 은 붙여넣기 이벤트에서 글자만 넘기고, 리본 · 메뉴 ·
 
 하루 써 본 점검(2026-12-23)에서 나왔고 고치지 않은 것이다.
 
+- 선택 창에서 개체 이름을 고치는 칸은 Enter 를 눌러야 저장된다(다른 입력칸은 친 그대로 저장된다). 차트 제목을 치다 띄어쓰기 바로 뒤에서 저장하면 그 띄어쓰기가 빠진다.
+- 입력칸에서 조합 중인 글자를 남긴 채 슬라이드의 빈 곳을 누르면 그 마지막 글자가 빠질 때가 있다.
 - 엑셀에서 복사한 칸은 표가 아니라 탭으로 나뉜 글로 붙고, 표 안에서는 한 칸에 다 들어간다. 차트 데이터 창은 붙여넣기를 받지 않는다. 워드에서 붙인 글은 서식과 번호 매기기를 잃는다.
 - 다른 프로그램이 만든 차트에서 제목 · 이름 · 항목 · 값 말고 다른 것을 바꾸면 모델에서 새로 쓴다(위 "다른 프로그램이 만든 차트"). 여기서 만든 차트에는 통합 문서가 없다. 범례 · 데이터 레이블은 고칠 화면이 없다.
 - 그룹 안 도형은 천천히 두 번 눌러서는 글을 고칠 수 없다(더블 클릭은 된다). 커서에서 Shift+화살표로는 칸이 골라지지 않고, 화살표로 옆 칸에 가지 않는다(Tab 은 된다). 표를 넣은 뒤 첫 칸을
@@ -197,7 +219,7 @@ eframe 은 붙여넣기 이벤트에서 글자만 넘기고, 리본 · 메뉴 ·
 | 옛 문자셋 표 제거 | 24.86MB · 6.06MB |
 | 패치 0001~0006 | wasm-opt 24.33MB · 5.99MB |
 | 패치 0001~0010 + craft-libs 패치 둘, 함수를 이름순으로 놓는 build.mjs | wasm-opt 24.37MB · 5.90MB |
-| **지금**(패치 0012 까지, 2026-12-23) | wasm-opt 24.44MB · brotli **5.92MB** · app.js 96KB |
+| **지금**(패치 0013 까지, 2026-12-23) | wasm-opt 24.45MB · brotli **5.93MB** · app.js 96KB |
 
 남은 것 중 큰 것은 craft-ui 계약 런타임이다(rustc 결과 코드의 약 40%). 목록 · 표 · 타일을 쓰는 형식마다 통째로 다시 컴파일돼서, 화면 코드의 키 형식을 `usize` ·
 `u64` 로 모은 것만으로 0.2MB 쯤 줄었다. Sheetvisor 와 달리 화면 전체가 craft-ui 위에 있어 걷어낼 수 없다.

@@ -1,0 +1,1816 @@
+Numbers and dates that Excel shows in full are shown in full
+
+- Column widths are counted in digits of the font of the Normal style, and every digit was taken for 7 px, Calibri's. In a workbook made by Korean
+  Excel (맑은 고딕 11: 8 px) all columns were an eighth too narrow, and most dates and amounts ####. The digits of the usual default fonts are
+  listed as numbers in `model/src/digit_width.rs`. The .xlsx reader and writer, the .xls and .slk readers, new sheets, the Column Width dialog,
+  the tip while a border is dragged and CELL("width") all count with them.
+- A width the file stated is written back as it was stated (`LineInfo::stated_width`, `defaultColWidth`, `baseColWidth`) while the column still
+  has that width: rounded to px and back, Excel showed the columns a little narrower at another resolution.
+- Excel sets text at whole pixels, where digits come out narrower than their outlines: 1,250,000 was #### in a column that was never resized. A
+  number a little too wide now takes some of the cell's margin and is set closer (`engine/src/number_room.rs`, one rule at 100% for the grid at
+  every zoom and for the PDF). General numbers are rounded to as many characters as Excel counts. A number no longer breaks into lines under
+  Wrap Text, and one turned by 45 degrees or more is measured against its row, as in Excel.
+- In a Korean interface the built-in formats, which a file states by number (14, 22, 37...), look as Korean Excel shows them: 2026-12-24. The
+  stored format stays. 27-36 and 50-58, the dates of the East Asian versions, were read as General and lost on a save.
+
+---
+diff --git a/crates/calc/src/eval/reference_fns.rs b/crates/calc/src/eval/reference_fns.rs
+index 6cec46debccac4d17ded6dbebf5d7fde580b2422..ff718650e664b599fa654298a67a5b015c55b426 100644
+--- a/crates/calc/src/eval/reference_fns.rs
++++ b/crates/calc/src/eval/reference_fns.rs
+@@ -305,7 +305,7 @@ impl<'h> Evaluator<'h> {
+                     _ => "v",
+                 }))
+             }
+-            "width" => Ev::V(Value::number(sheet.map_or(8.43, |s| gridcraft_model::points_to_chars(s.col_width(c.col) as f64)).round())),
++            "width" => Ev::V(Value::number(sheet.map_or(8.43, |s| gridcraft_model::points_to_chars(s.col_width(c.col) as f64, wb.digit_width())).round())),
+             // Excel's `<folder>/[<file>]<sheet>`, which the classic sheet-name formula splits on
+             // the `]`. Empty until the workbook has a file of its own, as in Excel (#1489).
+             "filename" => Ev::V(Value::text(match &wb.source_path {
+diff --git a/crates/chart/src/axis.rs b/crates/chart/src/axis.rs
+index 46fc43f99d16afe38cf4003af24288e44c0d4053..ee5da9a40ecb38f37a30259ce2c8230f9df990a7 100644
+--- a/crates/chart/src/axis.rs
++++ b/crates/chart/src/axis.rs
+@@ -119,7 +119,7 @@ impl Fmt {
+     pub fn new(code: &str) -> Fmt {
+         let t = code.trim();
+         let general = t.is_empty() || t.eq_ignore_ascii_case("general");
+-        Fmt { general, fmt: NumberFormat::parse_cached(if general { "General" } else { t }) }
++        Fmt { general, fmt: NumberFormat::parse_cached(if general { "General" } else { gridcraft_numfmt::system_code(t) }) }
+     }
+     /// Formats `v`; `step` (axis labels) fixes the decimals for General.
+     pub fn format(&self, v: f64, step: Option<f64>) -> String {
+diff --git a/crates/chart/src/resolve.rs b/crates/chart/src/resolve.rs
+index cab667afeca667d55338af66e5ac94a464d0f9fb..10e902b80b5f690f8896a3d520e6bcf8451146c3 100644
+--- a/crates/chart/src/resolve.rs
++++ b/crates/chart/src/resolve.rs
+@@ -363,7 +363,7 @@ fn category_label(wb: &Workbook, src: Option<(&gridcraft_model::Sheet, RangeRef)
+         if let Some(c) = at {
+             let code = &wb.styles.get(s.style_id(c)).num_fmt.0;
+             if !code.eq_ignore_ascii_case("general") {
+-                return clip_label(&format_value(v, &NumberFormat::parse_cached(code), wb.date_system).text, room);
++                return clip_label(&format_value(v, &NumberFormat::parse_cached(gridcraft_numfmt::system_code(code)), wb.date_system).text, room);
+             }
+         }
+     }
+diff --git a/crates/engine/src/cmd.rs b/crates/engine/src/cmd.rs
+index 4cd2a22bb77aa7446d61470adb00de3768ab9e09..d6388bd88adc0df03839bdc6c3e440c02584b49c 100644
+--- a/crates/engine/src/cmd.rs
++++ b/crates/engine/src/cmd.rs
+@@ -877,8 +877,8 @@ pub(crate) fn fit_row_height(wb: &mut Workbook, si: usize, row: u32, sweep: &mut
+         let mut lines = 1.0f32;
+         if !cell.value.is_empty() || cell.formula.is_some() {
+             // Only a wrapping cell is laid out over several lines: each explicit line break
+-            // starts one, and each line folds at the column width.
+-            if st.align.wrap {
++            // starts one, and each line folds at the column width. A number is never one: it doesn't break.
++            if st.align.wrap && !matches!(cell.value, gridcraft_core::Value::Number(_)) {
+                 let text = crate::display::cell_text(wb, sh, CellRef::new(row, c));
+                 let w = sh.col_width(c).max(1.0) - 6.0;
+                 lines = text.lines().map(|l| wrapped_line_count(l, w.max(1.0), size, st.font.bold)).sum::<f32>().max(1.0);
+diff --git a/crates/engine/src/cmd/format.rs b/crates/engine/src/cmd/format.rs
+index 9107116e2cd6ce1e26a2e7e2ef14c43c81f0e857..2ab0b23968965434a7278971297b346c6846ff50 100644
+--- a/crates/engine/src/cmd/format.rs
++++ b/crates/engine/src/cmd/format.rs
+@@ -963,7 +963,7 @@ fn decimals(s: &mut Session, p: &Json, delta: i32) -> Result<Json> {
+     set_fmt(s, p, &new)
+ }
+ 
+-pub use gridcraft_model::points_to_chars;
++pub use gridcraft_model::{chars_to_points, points_to_chars};
+ 
+ mod cell_styles;
+ mod sizes;
+@@ -971,7 +971,7 @@ mod sizes;
+ use cell_styles::cell_style;
+ pub use cell_styles::{CELL_STYLE_NAMES, builtin_cell_style};
+ use sizes::{EXACT_TEXT_WIDTHS, autofit_cols, autofit_rows, col_width, default_width, hide, row_height};
+-pub use sizes::{approx_text_width, chars_to_points};
++pub use sizes::approx_text_width;
+ 
+ #[cfg(test)]
+ mod tests {
+@@ -1231,7 +1231,7 @@ mod tests {
+ 
+     #[test]
+     fn width_units() {
+-        assert_eq!(chars_to_points(8.43), 64.0);
+-        assert!((points_to_chars(64.0) - 8.43).abs() < 0.01);
++        assert_eq!(chars_to_points(8.43, 7.0), 64.0);
++        assert!((points_to_chars(64.0, 7.0) - 8.43).abs() < 0.01);
+     }
+ }
+diff --git a/crates/engine/src/cmd/format/sizes.rs b/crates/engine/src/cmd/format/sizes.rs
+index 446cfd70431469bc2d0da604b4bc9da3a8733d60..9c5aef0ef4e593411abce505d06ca7e44fd1144d 100644
+--- a/crates/engine/src/cmd/format/sizes.rs
++++ b/crates/engine/src/cmd/format/sizes.rs
+@@ -95,7 +95,7 @@ pub(super) fn col_width(s: &mut Session, p: &Json) -> Result<Json> {
+             if !(0.0..=255.0).contains(&c) {
+                 return Err(EngineError::Other("Column width must be between 0 and 255 characters.".into()));
+             }
+-            chars_to_points(c)
++            gridcraft_model::chars_to_points(c, s.doc()?.wb.digit_width())
+         }
+         _ => return Err(bad("home.columnWidth", "missing `width` (pixels) or `chars`")),
+     };
+@@ -114,17 +114,6 @@ pub(super) fn col_width(s: &mut Session, p: &Json) -> Result<Json> {
+     })
+ }
+ 
+-/// Excel column width in characters (of the default font's digit width, 7 px) → pixels.
+-pub fn chars_to_points(c: f64) -> f64 {
+-    if c <= 0.0 {
+-        0.0
+-    } else if c < 1.0 {
+-        (c * 12.0).round()
+-    } else {
+-        (c * 7.0 + 5.0).round()
+-    }
+-}
+-
+ /// Approximate text width in points for autofit (no font metrics in the engine: average glyph
+ /// widths for the default font; a front end with fonts measures instead, see `Session::text_width`).
+ pub fn approx_text_width(text: &str, size: f32, bold: bool) -> f32 {
+diff --git a/crates/engine/src/cmd/print/cell_fonts.rs b/crates/engine/src/cmd/print/cell_fonts.rs
+index afb6baf3023bfeec5a3e0be73eeaecc0fc609f97..5f7fa0f2c106947aca50bd296d05a8c720d39820 100644
+--- a/crates/engine/src/cmd/print/cell_fonts.rs
++++ b/crates/engine/src/cmd/print/cell_fonts.rs
+@@ -6,7 +6,7 @@
+ use super::{Baseline, Font, Page, Rgb, TextDirection};
+ use crate::TextWidth;
+ use gridcraft_model::Font as CellFont;
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::collections::HashMap;
+ use std::rc::Rc;
+ 
+@@ -42,7 +42,7 @@ impl CellFonts {
+             let advances = measured.fonts.borrow_mut().entry(key).or_default().clone();
+             Shown { font, text_width: &measured.text_width, advances }
+         });
+-        CellFace { set, shown }
++        CellFace { set, font: Some(font), shown, widest: Cell::new(f32::INFINITY) }
+     }
+ }
+ 
+@@ -72,12 +72,14 @@ impl Shown<'_> {
+ /// The font of a cell: the standard font its text is set in, and the one the screen shows it in.
+ pub(super) struct CellFace<'a> {
+     pub(super) set: Font,
++    font: Option<&'a CellFont>,
+     shown: Option<Shown<'a>>,
++    widest: Cell<f32>,
+ }
+ 
+ impl From<Font> for CellFace<'_> {
+     fn from(set: Font) -> Self {
+-        CellFace { set, shown: None }
++        CellFace { set, font: None, shown: None, widest: Cell::new(f32::INFINITY) }
+     }
+ }
+ 
+@@ -95,8 +97,17 @@ impl CellFace<'_> {
+         self.shown.as_ref().map_or_else(|| f64::from(self.set.char_width(c)), |shown| f64::from(shown.advance(c)))
+     }
+ 
++    /// From now on a line is drawn no wider than this.
++    pub(super) fn no_wider_than(&self, widest: f32) {
++        self.widest.set(widest);
++    }
++
+     /// Width of one line as it is drawn at `size` points: as on the screen, or less where the font standing in is narrower.
+     pub(super) fn width(&self, size: f32, text: &str, direction: TextDirection) -> f32 {
++        self.natural_width(size, text, direction).min(self.widest.get())
++    }
++
++    fn natural_width(&self, size: f32, text: &str, direction: TextDirection) -> f32 {
+         let set = gridcraft_pdf::text_width_with_direction(self.set, size, text, direction);
+         if self.shown.is_none() || !self.adds_up(text, direction) {
+             return set;
+@@ -105,9 +116,25 @@ impl CellFace<'_> {
+         if shown > 0.0 { shown.min(set) } else { set }
+     }
+ 
+-    /// Whether the screen fits `text` into `room` with the kerning that the sum of its advances leaves out.
+-    pub(super) fn is_shown_within(&self, size: f32, text: &str, room: f32) -> bool {
+-        self.shown.as_ref().is_some_and(|shown| shown.on_paper((shown.text_width)(text, shown.font, true), size) <= room + 0.01)
++    /// [`Self::on_screen`] without the kerning: quicker, and never narrower.
++    pub(super) fn on_screen_at_most(&self, text: &str) -> f32 {
++        match &self.shown {
++            Some(shown) if self.adds_up(text, TextDirection::LeftToRight) => {
++                text.chars().map(|c| shown.advance(c)).sum::<f32>() / 1000.0 * shown.font.size / super::PX_TO_PT
++            }
++            _ => self.on_screen(text),
++        }
++    }
++
++    /// Width in px of one line on the screen at 100%, or of the font standing in where there is no screen.
++    pub(super) fn on_screen(&self, text: &str) -> f32 {
++        match (&self.shown, self.font) {
++            (Some(shown), _) => (shown.text_width)(text, shown.font, true),
++            (None, font) => {
++                let size = font.map_or(gridcraft_model::DEFAULT_FONT_SIZE, |f| f.size);
++                gridcraft_pdf::text_width_with_direction(self.set, size, text, TextDirection::LeftToRight) / super::PX_TO_PT
++            }
++        }
+     }
+ 
+     pub(super) fn draw(&self, pg: &mut Page, baseline: Baseline, size: f32, color: Rgb, text: &str, direction: TextDirection) {
+diff --git a/crates/engine/src/cmd/print/tests.rs b/crates/engine/src/cmd/print/tests.rs
+index caf0428bb283dd8071ecf32229b32b9af66949c5..47a435fc15cfadeee5d1aa3c0969faf15e812e7e 100644
+--- a/crates/engine/src/cmd/print/tests.rs
++++ b/crates/engine/src/cmd/print/tests.rs
+@@ -1566,3 +1566,51 @@ fn text_prints_over_the_columns_and_lines_it_has_on_the_screen() {
+     s.execute("home.columnWidth", json!({"cols": "A:A", "width": 8})).unwrap();
+     assert_eq!(preview(&mut s), "A1:C1");
+ }
++
++/// Columns as Excel fits them, whose digits are 7 px and not the 7.43 of Calibri's outlines.
++#[test]
++fn a_number_excel_shows_prints_in_full() {
++    let mut s = s();
++    s.text_width = Some(on_screen(1.0));
++    let mut check = |input: &str, code: Option<&str>, width: f64, printed: &str| {
++        s.execute("cell.set", json!({"cell": "A1", "input": input})).unwrap();
++        if let Some(code) = code {
++            s.execute("home.formatCells", json!({"range": "A1", "style": {"num_fmt": code}})).unwrap();
++        }
++        for wrap in [false, true] {
++            s.execute("home.wrapText", json!({"range": "A1", "on": wrap})).unwrap();
++            s.execute("home.columnWidth", json!({"cols": "A:A", "width": width})).unwrap();
++            let (pdf, _) = pdf_of(&mut s, json!({}));
++            let ops = String::from_utf8_lossy(&pdf).into_owned();
++            let texts = ops.lines().filter(|l| l.ends_with("Tj")).collect::<Vec<_>>();
++            assert_eq!(texts, [printed], "{input} in {width} px, wrap {wrap}");
++        }
++    };
++    // Fitted by Excel at 150%, a column that was never resized, and one too narrow.
++    check("1250000", Some("#,##0"), 60.0, "(1,250,000) Tj");
++    check("1250000", Some("#,##0"), 64.0, "(1,250,000) Tj");
++    check("1250000", Some("#,##0"), 52.0, "(######) Tj");
++    check("2026-12-24 10:30", Some("yyyy-mm-dd hh:mm"), 104.0, "(2026-12-24 10:30) Tj");
++    check("1234567890", Some("General"), 74.0, "(1234567890) Tj");
++    check("1234567890", Some("General"), 60.0, "(1.23E+09) Tj");
++}
++
++#[test]
++fn the_standard_dates_print_as_the_korean_system_shows_them() {
++    let mut s = s();
++    s.execute("cell.set", json!({"cell": "A1", "input": "46380.4375"})).unwrap();
++    s.execute("cell.set", json!({"cell": "A2", "input": "=TEXT(A1,\"m/d/yyyy\")"})).unwrap();
++    s.execute("home.columnWidth", json!({"cols": "A:A", "width": 200})).unwrap();
++    for (code, korean, english) in
++        [("m/d/yyyy", "2026-12-24", "12/24/2026"), ("m/d/yyyy h:mm", "2026-12-24 10:30", "12/24/2026 10:30"), ("[$-31]yyyy-mm-dd", "2026-12-24", "2026-12-24")]
++    {
++        s.execute("home.formatCells", json!({"range": "A1", "style": {"num_fmt": code}})).unwrap();
++        for (on, shown) in [(true, korean), (false, english)] {
++            gridcraft_core::region::set_korean_interface(on);
++            let (pdf, _) = pdf_of(&mut s, json!({}));
++            assert!(contains(&pdf, &format!("({shown}) Tj")) && contains(&pdf, "(12/24/2026) Tj"), "{code} {on}");
++            assert_eq!(s.execute("cell.get", json!({"cell": "A1"})).unwrap()["text"], *shown);
++        }
++        assert_eq!(s.execute("cell.get", json!({"cell": "A1"})).unwrap()["style"]["num_fmt"], *code, "the stored format stays");
++    }
++}
+diff --git a/crates/engine/src/cmd/print/text.rs b/crates/engine/src/cmd/print/text.rs
+index cff961344c1ce523bd5c03bae63f6f94dab42d88..1d336df684c7343f9fbf2cb5bfae331e0264673a 100644
+--- a/crates/engine/src/cmd/print/text.rs
++++ b/crates/engine/src/cmd/print/text.rs
+@@ -4,6 +4,7 @@ use super::{
+     Baseline, CellRef, Color, HAlign, MAX_COLS, PX_TO_PT, Page, Point, RangeRef, ReadingOrder, Sheet, StyleTable, TextDirection, Underline,
+     VAlign, Value, Workbook,
+ };
++use crate::number_room::{EDGE_PX, NumberRoom, room_along};
+ use unicode_segmentation::UnicodeSegmentation;
+ 
+ const PAD_PX: f32 = 2.0;
+@@ -295,15 +296,19 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+         color = rgb_of(st.font.color, wb).unwrap_or(color);
+     }
+     let is_num = matches!(v, Value::Number(_));
+-    let wrap = st.align.wrap;
++    // A number is `####` before it wraps, as in Excel.
++    let wrap = st.align.wrap && (!is_num || sh.show_formulas);
++    let room = NumberRoom {
++        column: room_along(st.align.rotation, w - indent, h) / b.k,
++        font: &st.font,
++        width: |text: &str| face.on_screen(text),
++    };
+     let mut text = if sh.show_formulas {
+         crate::display::cell_text(wb, sh, c)
+     } else if code == "General"
+         && let Value::Number(n) = v
+     {
+-        let digit = face.width(size, "0", TextDirection::LeftToRight).max(0.1);
+-        let max_chars = (avail / digit).floor().max(1.0) as usize;
+-        gridcraft_numfmt::format_general_fit(n, max_chars.min(11)).unwrap_or_else(|| "#".repeat(max_chars.min(255)))
++        room.general(n)
+     } else {
+         // The look's code, which a conditional format can override (#1163).
+         crate::display::value_text_as(wb, &v, code)
+@@ -316,16 +321,24 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+     }
+     let direction = text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
+     let mut tw = face.width(size, &text, direction);
+-    if st.align.shrink && !wrap && tw > avail && tw > 0.0 {
++    let shrunk = st.align.shrink && !wrap && tw > avail && tw > 0.0;
++    if shrunk {
+         size = (size * avail / tw).max(1.0);
+         tw = face.width(size, &text, direction);
+     }
+-    // A little too wide may be in the kerning the sum leaves out.
+-    let fits = |text: &str| tw <= avail + 0.01 || tw * 0.9 <= avail && face.is_shown_within(size, text, avail);
+-    if is_num && !wrap && !sh.show_formulas && !fits(&text) {
+-        let hash = face.width(size, "#", TextDirection::LeftToRight).max(0.1);
+-        text = "#".repeat(((avail / hash).floor().max(1.0) as usize).min(255));
+-        tw = face.width(size, &text, direction);
++    let mut side = pad;
++    if is_num && !shrunk && !sh.show_formulas && room.column.is_finite() {
++        let avail = room.column * b.k - 2.0 * pad;
++        if face.on_screen_at_most(&text) > room.column - 2.0 * EDGE_PX && !room.holds(&text) {
++            let hash = face.width(size, "#", TextDirection::LeftToRight).max(0.1);
++            text = "#".repeat(((avail / hash).floor().max(1.0) as usize).min(255));
++            tw = face.width(size, &text, direction);
++        } else if tw > avail {
++            // A little too wide: it takes some of the margin and is set closer, as on the screen.
++            face.no_wider_than((room.column - 2.0 * EDGE_PX) * b.k);
++            tw = face.width(size, &text, direction);
++            side = ((room.column * b.k - tw) / 2.0).clamp(0.0, pad);
++        }
+     }
+     let h_align = text_align(st.align.h, &v, direction, sh.right_to_left);
+     let rot = st.align.rotation;
+@@ -412,9 +425,9 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>)
+     for (i, line) in lines.iter().enumerate() {
+         let lw = face.width(size, &line.text, line.direction);
+         let lx = match h_align {
+-            HAlign::Right => x + w - pad - lw - indent,
++            HAlign::Right => x + w - side - lw - indent,
+             HAlign::Center => x + (w + across - lw) / 2.0,
+-            _ => x + pad + indent,
++            _ => x + side + indent,
+         };
+         let ly = first_baseline + i as f32 * line_h;
+         if ly - size > y + h || ly < y - line_h {
+diff --git a/crates/engine/src/cmd/sheet/tabs.rs b/crates/engine/src/cmd/sheet/tabs.rs
+index afedf24d2ff1efd7964d03d7ab1212d5371a667b..164ad2302282487b3dc3341ab9b58bb8eb1044b9 100644
+--- a/crates/engine/src/cmd/sheet/tabs.rs
++++ b/crates/engine/src/cmd/sheet/tabs.rs
+@@ -14,7 +14,9 @@ pub(super) fn insert_sheet(s: &mut Session, p: &Json) -> Result<Json> {
+     let idx = edit_doc(d, |cx| {
+         // Excel inserts before the active sheet; the "+" button appends after it.
+         let at = before.unwrap_or(cx.wb.active_sheet() + 1).min(cx.wb.sheets.len());
+-        cx.wb.sheets.insert(at, Arc::new(Sheet::new(name.clone())));
++        let mut sheet = Sheet::new(name.clone());
++        sheet.default_col_width = cx.wb.default_col_width();
++        cx.wb.sheets.insert(at, Arc::new(sheet));
+         // Names scoped to later sheets shift.
+         for n in cx.wb.names.iter_mut() {
+             if let Some(sc) = n.scope.as_mut()
+diff --git a/crates/engine/src/cmd/solver/tests.rs b/crates/engine/src/cmd/solver/tests.rs
+index 748493da14c53bc4203c6842a572fe0ac59d26ea..f32e368df063b9ec553a1674f2cd576ff928bc88 100644
+--- a/crates/engine/src/cmd/solver/tests.rs
++++ b/crates/engine/src/cmd/solver/tests.rs
+@@ -357,19 +357,19 @@ fn solver_reports_and_optional_solution_and_model_share_one_undo() {
+ #[test]
+ fn solver_reports_keep_row_autofit_on_the_model_sheet() {
+     let mut s = s();
+-    set(&mut s, &[("A1", "1"), ("B1", "=2*A1")]);
+-    s.execute("home.columnWidth", json!({"cols": "A:A", "width": 30})).unwrap();
+-    s.execute("home.wrapText", json!({"range": "A1", "on": true})).unwrap();
++    // (A number doesn't wrap: the text beside it grows with it.)
++    set(&mut s, &[("A1", "1"), ("B1", "=2*A1"), ("C1", "=REPT(\"ab \",A1)")]);
++    s.execute("home.wrapText", json!({"range": "C1", "on": true})).unwrap();
+     let before = s.doc().unwrap().wb.active().unwrap().row_height(0);
+     s.execute(
+         "data.solver",
+-        json!({"objective": "B1", "variables": "A1", "constraints": ["A1 <= 1000000"], "method": "simplex", "reports": ["answer"]}),
++        json!({"objective": "B1", "variables": "A1", "constraints": ["A1 <= 100"], "method": "simplex", "reports": ["answer"]}),
+     )
+     .unwrap();
+     let sh = s.doc().unwrap().wb.active().unwrap();
+     assert_eq!(sh.name, "Sheet1");
+-    assert_eq!(sh.value(CellRef::new(0, 0)), Value::number(1_000_000.0));
+-    assert!(sh.row_height(0) > before, "the solved wrapped number must re-fit its row after the report shifts its sheet");
++    assert_eq!(sh.value(CellRef::new(0, 0)), Value::number(100.0));
++    assert!(sh.row_height(0) > before, "the solved number must re-fit its row after the report shifts its sheet");
+     s.execute("edit.undo", json!({})).unwrap();
+     assert_eq!(s.doc().unwrap().wb.active().unwrap().row_height(0), before);
+ }
+diff --git a/crates/engine/src/display.rs b/crates/engine/src/display.rs
+index 9f578acfc4bdf28c32f1466b9aff086c8c779a79..b9447294bb96432145d6a4f32ccd6b206be10160 100644
+--- a/crates/engine/src/display.rs
++++ b/crates/engine/src/display.rs
+@@ -9,6 +9,7 @@ use gridcraft_numfmt::{Formatted, NumberFormat, format_value, format_value_full}
+ 
+ /// Parsed number formats are cached by code.
+ pub(crate) fn parsed(code: &str) -> NumberFormat {
++    let code = gridcraft_numfmt::system_code(code);
+     static CACHE: std::sync::LazyLock<Mutex<HashMap<String, NumberFormat>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+     // A code of more bytes than 4 × the character limit can't be within it: it shows as General
+     // without being hashed or scanned again for every cell that shares it.
+diff --git a/crates/engine/src/io/sylk.rs b/crates/engine/src/io/sylk.rs
+index 9a9c837c9a4f82ba96fcb68e45e1007c0004f3f4..cd49aafc455229798233b6bd5eb53a7a78fb9232 100644
+--- a/crates/engine/src/io/sylk.rs
++++ b/crates/engine/src/io/sylk.rs
+@@ -47,7 +47,7 @@ pub fn read(name: &str, bytes: &[u8]) -> Result<(Workbook, Vec<String>)> {
+         sheet.set_cell(CellRef::new(row, col), cell);
+     }
+     for w in &file.column_widths {
+-        let size = crate::cmd::format::chars_to_points(w.width) as f32;
++        let size = crate::cmd::format::chars_to_points(w.width, wb.digit_width()) as f32;
+         for c in w.first..=w.last {
+             sheet.cols.entry(c).or_default().size = Some(size);
+         }
+diff --git a/crates/engine/src/io/tests.rs b/crates/engine/src/io/tests.rs
+index eb8a1674667a53d5b9be3b7a23a29f55d32c8646..d8c9d7b3c8e973601ee8fb3fa319107c159d9789 100644
+--- a/crates/engine/src/io/tests.rs
++++ b/crates/engine/src/io/tests.rs
+@@ -959,7 +959,7 @@ fn sylk_files_open_with_values_formulas_formats_and_widths() {
+     assert_eq!(fmt("C3"), "General");
+     assert_eq!(fmt("B5"), "yyyy\\-mm\\-dd");
+     // Widths are in characters, like the Column Width dialog's.
+-    let chars = |c: u32| gridcraft_model::points_to_chars(f64::from(sh.col_width(c)));
++    let chars = |c: u32| gridcraft_model::points_to_chars(f64::from(sh.col_width(c)), 7.0);
+     assert_eq!((chars(0), chars(1), chars(2)), (18.0, 9.0, 9.0));
+     assert_eq!(sh.cols.get(&3).and_then(|i| i.size), None, "column D keeps the default width");
+ }
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 62c8b0fba1139996a8f38feeaedc37513ccfb55b..55e7a95653127014d329c2d064560850caf20518 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -20,6 +20,7 @@ pub mod fill;
+ pub mod io;
+ pub mod links;
+ pub mod macros;
++pub mod number_room;
+ pub mod outline;
+ pub mod paper;
+ pub mod pivot;
+diff --git a/crates/engine/src/number_room.rs b/crates/engine/src/number_room.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..664a0d142b0d3c83ec8995245768acf8243f2349
+--- /dev/null
++++ b/crates/engine/src/number_room.rs
+@@ -0,0 +1,113 @@
++//! Whether a number is shown in its column or as `####`, for the screen and for paper.
++//!
++//! Excel sets text at whole pixels, where the digits of most fonts come out narrower than their outlines (Calibri 11: 7 px, not 7.43),
++//! and measures numbers so; how much narrower depends on the resolution, and the files state column widths fitted to it. Here text is
++//! as wide as its outlines. A number that Excel shows may therefore be a little too wide: it then takes some of the cell's margin and
++//! is set closer, by a few percent.
++
++use gridcraft_model::Font;
++
++/// The margin left on each side of a number set close, in px at 100% (Excel leaves 2).
++pub const EDGE_PX: f32 = 1.0;
++
++/// How much wider than its room a number may be: the widest case over the usual fonts, 8 to 20 points, in columns Excel 16 fits to
++/// them at 96 to 192 dpi.
++const CLOSER: f32 = 1.13;
++
++/// The same for the Korean fonts with bitmaps for small sizes, whose digits are narrower than their outlines by up to a quarter.
++const CLOSER_BITMAPS: [([&str; 2], f32); 4] =
++    [(["굴림", "Gulim"], 1.25), (["돋움", "Dotum"], 1.3), (["바탕", "Batang"], 1.38), (["궁서", "Gungsuh"], 1.38)];
++
++/// The room a cell gives its number: `column` is the width in px at 100%, without the indent. `width` measures a text of the
++/// cell's font in the same px.
++pub struct NumberRoom<'a, W: Fn(&str) -> f32> {
++    pub column: f32,
++    pub font: &'a Font,
++    pub width: W,
++}
++
++impl<W: Fn(&str) -> f32> NumberRoom<'_, W> {
++    /// Whether the number written as `text` is shown; it is then drawn no wider than the column less [`EDGE_PX`] on both sides.
++    pub fn holds(&self, text: &str) -> bool {
++        let bitmaps = CLOSER_BITMAPS.iter().find(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(self.font.name.trim())));
++        let closer = bitmaps.map_or(CLOSER, |(_, closer)| *closer);
++        (self.width)(text) <= (self.column - 2.0 * EDGE_PX) * closer + 0.01
++    }
++
++    /// A General number rounded to the column, as Excel counts: every character takes the width of a digit. What this still
++    /// doesn't hold is `####`.
++    pub fn general(&self, n: f64) -> String {
++        let known = gridcraft_model::digit_width::known_digit_width(&self.font.name, self.font.size, self.font.bold);
++        let digit = known.map_or_else(|| (self.width)("0"), |w| w as f32).max(1.0);
++        // One px less than Excel's margin: a column fitted at 150% is up to a px narrower here.
++        let room = ((self.column - 4.0 + 0.01) / digit).floor().clamp(1.0, 11.0) as usize;
++        let fit = |chars: usize| gridcraft_numfmt::format_general_fit(n, chars);
++        // Rather all its digits set close than an exponent.
++        let whole = n.abs().log10().floor().max(0.0) as usize + 1 + usize::from(n < 0.0);
++        if (room + 1..=11).contains(&whole)
++            && let Some(digits) = fit(whole).filter(|t| self.holds(t))
++        {
++            return digits;
++        }
++        fit(room).or_else(|| fit(11)).unwrap_or_default()
++    }
++}
++
++/// The length in px that a number in a cell of `column` × `row` px may have. Excel looks at a turned number's height, not at the
++/// column, and not at all when it lies flatter than 45° or its characters are stacked (255).
++pub fn room_along(rotation: i16, column: f32, row: f32) -> f32 {
++    match rotation {
++        0 => column,
++        45..=90 | -90..=-45 => row / f32::from(rotation.abs()).to_radians().sin(),
++        _ => f32::INFINITY,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Text of `font` as wide as its outlines: a digit `em` of its size, a comma or point `mark`.
++    fn room<'a>(font: &'a Font, column: f32, em: f32, mark: f32) -> NumberRoom<'a, impl Fn(&str) -> f32> {
++        let px = font.size * 96.0 / 72.0;
++        NumberRoom { column, font, width: move |t: &str| t.chars().map(|c| if ",.".contains(c) { mark } else { em }).sum::<f32>() * px }
++    }
++
++    fn font(name: &str) -> Font {
++        Font { name: name.into(), ..Font::default() }
++    }
++
++    #[test]
++    fn a_number_excel_shows_is_not_hashed() {
++        let calibri = font("Calibri");
++        // A column that was never resized: 59.4 px of outlines in 64 less Excel's margin of 5.
++        assert!(room(&calibri, 64.0, 0.507, 0.25).holds("1,250,000"));
++        // Fitted by Excel at 150%: 61 px here.
++        assert!(room(&calibri, 60.0, 0.507, 0.25).holds("1,250,000"));
++        assert!(!room(&calibri, 54.0, 0.507, 0.25).holds("1,250,000"), "really too narrow");
++        // 바탕 11 at 150% has digits of 6.7 px, its outlines 8.7.
++        let batang = font("바탕");
++        assert!(room(&batang, 72.0, 0.596, 0.33).holds("2026122401"));
++        assert!(!room(&batang, 60.0, 0.596, 0.33).holds("2026122401"));
++    }
++
++    #[test]
++    fn general_numbers_keep_the_digits_excel_shows() {
++        let calibri = font("Calibri");
++        let general = |column: f32, n: f64| room(&calibri, column, 0.507, 0.25).general(n);
++        // 10 digits of 7 px and the margin: 75. The outlines alone take 74.3.
++        assert_eq!(general(75.0, 1234567890.0), "1234567890");
++        assert_eq!(general(74.0, 1234567890.0), "1234567890");
++        assert_eq!(general(64.0, 1234567890.0), "1.23E+09");
++        assert_eq!(general(64.0, 0.123456789), "0.123457");
++        assert_eq!(general(64.0, 1234.5678), "1234.568");
++        assert_eq!(general(68.0, 1234.5678), "1234.5678");
++        assert_eq!(general(64.0, -7.0), "-7");
++        assert!(!room(&calibri, 10.0, 0.507, 0.25).holds(&general(10.0, 1234.0)));
++    }
++
++    #[test]
++    fn a_turned_number_needs_its_row_not_its_column() {
++        assert_eq!([0, 90, -90, 30, 255].map(|turn| room_along(turn, 20.0, 80.0)), [20.0, 80.0, 80.0, f32::INFINITY, f32::INFINITY]);
++    }
++}
+diff --git a/crates/model/src/digit_width.rs b/crates/model/src/digit_width.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..02a2275655c930dfb6376263e54a3c0768dc250a
+--- /dev/null
++++ b/crates/model/src/digit_width.rs
+@@ -0,0 +1,150 @@
++//! Column widths are counted in digits of the workbook's default font.
++//!
++//! A file states a column's width as a number of characters: the widest digit of the Normal style's font at its size, plus
++//! padding (ECMA-376 18.3.1.13). A column of 12 characters is 89 px wide for Calibri 11, whose digits are 7 px, and 101 px for 맑은 고딕 11
++//! with 8 px. The file crates have no fonts, so the digits of the usual default fonts are listed here, as numbers.
++
++/// The digits of a font at 96 dpi, as Windows sets them.
++struct Digits {
++    names: &'static [&'static str],
++    /// Advance of the widest digit in 1/1000 of the font's size, regular and bold.
++    em: (f64, f64),
++    /// The font has bitmaps for small sizes, which are narrower than its outlines: rounding down comes closest.
++    bitmaps: bool,
++    /// Sizes in points at which the font's hints say otherwise.
++    hinted: &'static [(f32, f64)],
++}
++
++const FONTS: &[Digits] = &[
++    Digits { names: &["Calibri", "Calibri Light", "Carlito"], em: (506.8, 506.8), bitmaps: false, hinted: &[(11.0, 7.0)] },
++    Digits { names: &["맑은 고딕", "Malgun Gothic"], em: (550.8, 579.6), bitmaps: false, hinted: &[] },
++    Digits { names: &["Aptos Narrow"], em: (506.8, 506.8), bitmaps: false, hinted: &[(11.0, 7.0)] },
++    Digits { names: &["Aptos"], em: (534.2, 534.2), bitmaps: false, hinted: &[] },
++    Digits { names: &["Arial", "Helvetica", "Liberation Sans"], em: (556.2, 556.2), bitmaps: false, hinted: &[] },
++    Digits { names: &["Arial Narrow"], em: (456.1, 456.1), bitmaps: false, hinted: &[] },
++    Digits { names: &["굴림", "Gulim"], em: (574.2, 574.2), bitmaps: true, hinted: &[] },
++    Digits { names: &["돋움", "Dotum"], em: (583.0, 583.0), bitmaps: true, hinted: &[(11.0, 9.0)] },
++    Digits { names: &["바탕", "Batang"], em: (595.7, 595.7), bitmaps: true, hinted: &[] },
++    Digits { names: &["궁서", "Gungsuh"], em: (583.0, 583.0), bitmaps: true, hinted: &[] },
++    Digits {
++        names: &["굴림체", "GulimChe", "돋움체", "DotumChe", "바탕체", "BatangChe", "궁서체", "GungsuhChe"],
++        em: (500.0, 500.0),
++        bitmaps: false,
++        hinted: &[],
++    },
++    Digits { names: &["나눔고딕", "NanumGothic", "Nanum Gothic"], em: (606.0, 660.0), bitmaps: false, hinted: &[] },
++    Digits {
++        names: &["Times New Roman", "Liberation Serif"],
++        em: (500.0, 500.0),
++        bitmaps: false,
++        hinted: &[(11.0, 7.0), (14.0, 9.0)],
++    },
++    Digits { names: &["Cambria"], em: (553.7, 592.3), bitmaps: false, hinted: &[] },
++    Digits { names: &["Segoe UI"], em: (539.1, 575.2), bitmaps: false, hinted: &[] },
++    Digits { names: &["Tahoma"], em: (545.9, 636.7), bitmaps: false, hinted: &[] },
++    Digits { names: &["Verdana"], em: (635.7, 710.9), bitmaps: false, hinted: &[] },
++    Digits { names: &["Courier New"], em: (600.1, 600.1), bitmaps: false, hinted: &[] },
++];
++
++fn digits(name: &str) -> Option<&'static Digits> {
++    let name = name.trim();
++    FONTS.iter().find(|f| f.names.iter().any(|n| n.eq_ignore_ascii_case(name)))
++}
++
++/// Width in px at 96 dpi of the widest digit of a font, a whole number as Excel uses it, or `None` for a font not listed.
++pub fn known_digit_width(name: &str, size: f32, bold: bool) -> Option<f64> {
++    let f = digits(name)?;
++    if !size.is_finite() || size <= 0.0 {
++        return None;
++    }
++    if let Some((_, w)) = f.hinted.iter().find(|(s, _)| *s == size) {
++        return Some(*w);
++    }
++    let em = if bold { f.em.1 } else { f.em.0 } / 1000.0;
++    let px = f64::from(size.min(409.0)) * 96.0 / 72.0;
++    // Excel sets text at whole pixels.
++    let w = if f.bitmaps { (em * px).floor() } else { (em * px.round()).round() };
++    Some(w.max(1.0))
++}
++
++/// [`known_digit_width`] of a workbook's default font. A font not listed counts as wide as Calibri.
++pub fn digit_width(font: &crate::Font) -> f64 {
++    known_digit_width(&font.name, font.size, false).unwrap_or_else(|| {
++        let size = if font.size.is_finite() && font.size > 0.0 { f64::from(font.size.min(409.0)) } else { 11.0 };
++        (size * 7.0 / 11.0).round().max(1.0)
++    })
++}
++
++/// The part of a column's width that is not digits: a margin on both sides and the gridline.
++pub fn cell_padding(digit: f64) -> f64 {
++    2.0 * (digit / 4.0).ceil() + 1.0
++}
++
++/// Width in px of a column no width is stated for: room for `chars` digits (8 unless the file says otherwise), rounded up to 8 px.
++pub fn default_col_width(chars: u32, digit: f64) -> f32 {
++    (((f64::from(chars.min(255)) * digit + cell_padding(digit)) / 8.0).ceil() * 8.0) as f32
++}
++
++/// Column width in px → characters without the padding: the value the Column Width dialog shows.
++pub fn points_to_chars(px: f64, digit: f64) -> f64 {
++    let one = digit + cell_padding(digit);
++    if px <= one { (px / one * 100.0).round() / 100.0 } else { ((px - cell_padding(digit)) / digit * 100.0 + 0.5).trunc() / 100.0 }
++}
++
++/// Characters as typed in the Column Width dialog → px.
++pub fn chars_to_points(chars: f64, digit: f64) -> f64 {
++    if chars <= 0.0 {
++        0.0
++    } else if chars < 1.0 {
++        (chars * (digit + cell_padding(digit))).round()
++    } else {
++        (chars * digit + cell_padding(digit)).round()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Measured on Windows at 96 dpi for 8, 9, 10, 11, 12 and 14 points; Excel 16 at 144 dpi agrees with the same measure there. In a
++    /// comment where Windows makes the digits a tenth or more narrower than their outlines at 96 dpi only: a file made at another
++    /// resolution counts on more, so the outlines decide.
++    #[test]
++    fn digits_are_as_wide_as_windows_sets_them() {
++        for (font, widths) in [
++            ("Calibri", [6, 6, 7, 7, 8, 10]),
++            ("맑은 고딕", [6, 7, 7, 8, 9, 10]),
++            ("malgun gothic", [6, 7, 7, 8, 9, 10]),
++            ("Arial", [6, 7, 7, 8, 9, 11]),
++            ("Aptos Narrow", [6, 6, 7, 7, 8, 10]),
++            ("굴림", [6, 6, 7, 8, 9, 10]),
++            ("돋움", [6, 6, 7 /* 6 */, 9, 9 /* 8 */, 10]),
++            ("바탕", [6, 7 /* 6 */, 7, 8, 9, 11 /* 10 */]),
++            ("궁서", [6, 6, 7 /* 6 */, 8 /* 7 */, 9, 10]),
++            ("굴림체", [6, 6, 7, 8, 8, 10]),
++            ("나눔고딕", [7, 7, 8, 9, 10, 12]),
++            ("Times New Roman", [6, 6, 7 /* 6 */, 7, 8, 9]),
++            ("Segoe UI", [6, 6, 7, 8, 9, 10]),
++            ("Tahoma", [6, 7, 7, 8, 9, 10]),
++            ("Verdana", [7, 8, 8, 10, 10, 12]),
++            ("Cambria", [6, 7, 7, 8, 9, 11]),
++            ("Courier New", [7, 7, 8, 9, 10, 11]),
++            ("Arial Narrow", [5, 5, 6, 7, 7, 9]),
++        ] {
++            let ours = [8.0, 9.0, 10.0, 11.0, 12.0, 14.0].map(|size| known_digit_width(font, size, false).unwrap() as i32);
++            assert_eq!(ours, widths, "{font}");
++        }
++        assert_eq!(known_digit_width("맑은 고딕", 11.0, true), Some(9.0));
++        assert_eq!(known_digit_width("No Such Font", 11.0, false), None);
++        let other = |size| digit_width(&crate::Font { name: "No Such Font".into(), size, ..Default::default() });
++        assert_eq!([other(11.0), other(22.0), other(f32::NAN)], [7.0, 14.0, 7.0]);
++    }
++
++    /// The widths Excel gives a column it was told nothing about.
++    #[test]
++    fn default_columns_hold_eight_digits() {
++        assert_eq!([6.0, 7.0, 8.0, 9.0, 10.0].map(|digit| default_col_width(8, digit)), [56.0, 64.0, 72.0, 80.0, 88.0]);
++        assert_eq!((points_to_chars(64.0, 7.0), points_to_chars(72.0, 8.0)), (8.43, 8.38));
++        assert_eq!((chars_to_points(8.43, 7.0), chars_to_points(8.38, 8.0), chars_to_points(0.5, 8.0)), (64.0, 72.0, 7.0));
++    }
++}
+diff --git a/crates/model/src/features/print.rs b/crates/model/src/features/print.rs
+index 44e463189bf094c770b1552f6fd986b3423179e7..8e2855047be2917960dcd3770c6794be11bc0811 100644
+--- a/crates/model/src/features/print.rs
++++ b/crates/model/src/features/print.rs
+@@ -265,6 +265,10 @@ pub struct LineInfo {
+     /// without it widen when a number format makes their numbers wider (`home.increaseDecimal`…).
+     #[serde(default)]
+     pub custom: bool,
++    /// A column's width as the file states it, in characters. It is written back while it still means [`Self::size`]: the px are
++    /// whole ones at 96 dpi, and Excel would show the column a little narrower or wider at another resolution.
++    #[serde(skip)]
++    pub stated_width: Option<f64>,
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index 192c3581fe721e8e76916dd5b31a636b03839594..da3af85f587ee6224168df38465162f4b6e9455b 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -6,6 +6,7 @@
+ 
+ pub mod b64;
+ pub mod cell;
++pub mod digit_width;
+ mod cellmap;
+ pub mod features;
+ pub mod macros;
+@@ -21,6 +22,7 @@ mod text_source;
+ pub mod workbook;
+ 
+ pub use cell::{Cell, CellPicture, Formula};
++pub use digit_width::{chars_to_points, points_to_chars};
+ pub use features::*;
+ pub use macros::*;
+ pub use password::PasswordHash;
+@@ -28,7 +30,7 @@ pub use preserved::{Preserved, PreservedChart, PreservedControl, PreservedDrawin
+ pub use python::{PyCode, PyOutput};
+ pub use rich_text::{RichRun, RichText, RichTexts};
+ pub use text_source::{KeepFile, TextSource};
+-pub use sheet::{DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, LineIndex, Sheet, SheetUid, SheetViewMode, Visibility, points_to_chars};
++pub use sheet::{DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, LineIndex, Sheet, SheetUid, SheetViewMode, Visibility};
+ pub use store::CellStore;
+ pub use style::{
+     Alignment, BorderLine, BorderStyle, Borders, Color, Fill, Font, HAlign, NumFmt, PatternType, ReadingOrder, Style, StyleId, StyleTable, Theme,
+diff --git a/crates/model/src/sheet.rs b/crates/model/src/sheet.rs
+index 5b38f1ebef6f48a72df8647517e26ff65c1ea83d..7c79c5f30d94370d899cdd3f1bb1617d44087e45 100644
+--- a/crates/model/src/sheet.rs
++++ b/crates/model/src/sheet.rs
+@@ -180,22 +180,22 @@ pub struct Sheet {
+     /// The CSV or text file the sheet was read from, when it is saved back in place.
+     #[serde(skip)]
+     pub text_source: Option<Arc<crate::TextSource>>,
++    /// `defaultColWidth` and `baseColWidth` as the file states them, see [`crate::LineInfo::stated_width`].
++    #[serde(skip)]
++    pub stated_default_width: Option<f64>,
++    #[serde(skip)]
++    pub stated_base_width: Option<u32>,
+ }
+ 
+ fn yes() -> bool {
+     true
+ }
+ 
+-/// Default width of a column and height of a row (pixels at 96 dpi) for the default font.
++/// Default width of a column and height of a row (pixels at 96 dpi) for the default font (see [`crate::Workbook::default_col_width`]
++/// for another one).
+ pub const DEFAULT_COL_WIDTH: f32 = 64.0;
+ pub const DEFAULT_ROW_HEIGHT: f32 = 20.0;
+ 
+-/// Column width (points) → characters of the default font's digit width (7 px), without the
+-/// cell padding: the value the Column Width dialog shows.
+-pub fn points_to_chars(px: f64) -> f64 {
+-    if px <= 12.0 { (px / 12.0 * 100.0).round() / 100.0 } else { ((px - 5.0) / 7.0 * 100.0 + 0.5).trunc() / 100.0 }
+-}
+-
+ impl Sheet {
+     pub fn new(name: impl Into<String>) -> Sheet {
+         Sheet {
+@@ -246,6 +246,8 @@ impl Sheet {
+             data_bars: vec![],
+             scenarios: None,
+             text_source: None,
++            stated_default_width: None,
++            stated_base_width: None,
+         }
+     }
+ 
+diff --git a/crates/model/src/workbook.rs b/crates/model/src/workbook.rs
+index dbd2d93487cb348ba0e73dc1e8072412174cbb8f..6983d13cc80e8f8b368e6068dd27712d1b4ca645 100644
+--- a/crates/model/src/workbook.rs
++++ b/crates/model/src/workbook.rs
+@@ -482,6 +482,16 @@ fn rewrite_kept(kept: Option<&Preserved>, f: &dyn Fn(Expr) -> Expr, chart: &dyn
+ }
+ 
+ impl Workbook {
++    /// Width in px of the widest digit of the default font: the unit of column widths, see [`crate::digit_width`].
++    pub fn digit_width(&self) -> f64 {
++        crate::digit_width::digit_width(&self.styles.get(crate::StyleId::DEFAULT).font)
++    }
++
++    /// Width in px of a column that no width was given.
++    pub fn default_col_width(&self) -> f32 {
++        crate::digit_width::default_col_width(8, self.digit_width())
++    }
++
+     /// Rewrites every reference the workbook holds with `f`, given where each is held, in one
+     /// place: cell formulas (keeping their array and spill kind), defined names, conditional
+     /// formats and data validation (written for their range's top-left cell, so they move as
+diff --git a/crates/numfmt/src/lib.rs b/crates/numfmt/src/lib.rs
+index 97b426172650a29c7d4b4c97a96e9e29d7967d55..f13d6c6ad1698415410f80f4d999e1f17655a4cb 100644
+--- a/crates/numfmt/src/lib.rs
++++ b/crates/numfmt/src/lib.rs
+@@ -16,6 +16,7 @@ pub use decimal::format_general_fit;
+ 
+ use parse::{DatePart, SecKind, Section, Tok};
+ use render::Out;
++pub use render::system_code;
+ 
+ /// Width (in characters) of General output in a cell.
+ const GENERAL_WIDTH: usize = 11;
+diff --git a/crates/numfmt/src/render.rs b/crates/numfmt/src/render.rs
+index a9c7fdb41c9b7f098dab9bc158bc76be408a55c7..cb94e1f9b58f4d0bb0365d41987edbd5634dc709 100644
+--- a/crates/numfmt/src/render.rs
++++ b/crates/numfmt/src/render.rs
+@@ -96,6 +96,32 @@ pub(crate) fn render_general(sec: &Section, general: &str) -> Out {
+     out
+ }
+ 
++/// The code a cell or chart is shown with: a file states the built-in formats by number, and they look as the system does, whatever their
++/// code says here. Korean Excel 16 shows them so (its abbreviated month is a number). The formats with a currency are left alone: won are
++/// not dollars. TEXT takes its codes literally and doesn't ask here.
++pub fn system_code(code: &str) -> &str {
++    if !gridcraft_core::region::korean_interface() {
++        return code;
++    }
++    match code {
++        "m/d/yyyy" => "yyyy-mm-dd",
++        "m/d/yyyy h:mm" => "yyyy-mm-dd h:mm",
++        "d-mmm-yy" => "dd-mm-yy",
++        "d-mmm" => "dd-mm",
++        "mmm-yy" => "mm-yy",
++        "h:mm AM/PM" => "[$-412]h:mm AM/PM",
++        "h:mm:ss AM/PM" => "[$-412]h:mm:ss AM/PM",
++        // (The second spelling is that of .xls files.)
++        "#,##0 ;(#,##0)" | "#,##0_);(#,##0)" => "#,##0;-#,##0",
++        "#,##0 ;[Red](#,##0)" | "#,##0_);[Red](#,##0)" => "#,##0;[Red]-#,##0",
++        "#,##0.00;(#,##0.00)" | "#,##0.00_);(#,##0.00)" => "#,##0.00;-#,##0.00",
++        "#,##0.00;[Red](#,##0.00)" | "#,##0.00_);[Red](#,##0.00)" => "#,##0.00;[Red]-#,##0.00",
++        "_(* #,##0_);_(* \\(#,##0\\);_(* \"-\"_);_(@_)" => "_-* #,##0_-;-* #,##0_-;_-* \"-\"_-;_-@_-",
++        "_(* #,##0.00_);_(* \\(#,##0.00\\);_(* \"-\"??_);_(@_)" => "_-* #,##0.00_-;-* #,##0.00_-;_-* \"-\"??_-;_-@_-",
++        _ => code,
++    }
++}
++
+ /// What `[$-F800]` and `[$-F400]` show on a Korean system, whatever pattern follows them.
+ fn korean_system_section(names: Names) -> Option<&'static Section> {
+     static LONG_DATE: OnceLock<Section> = OnceLock::new();
+diff --git a/crates/numfmt/src/tests.rs b/crates/numfmt/src/tests.rs
+index f8063d6c3fd7e952b5719279597b822334c7f011..8187166c0d0ae957fc4a847e71b8778afe528604 100644
+--- a/crates/numfmt/src/tests.rs
++++ b/crates/numfmt/src/tests.rs
+@@ -1297,3 +1297,36 @@ fn the_long_date_and_time_of_a_korean_system() {
+     assert_eq!(shown("[$-F400]h:mm:ss AM/PM", 0.75), ["6:00:00 PM", "오후 6:00:00"]);
+     assert_eq!(shown("dddd", 46380.0), ["Thursday", "Thursday"]);
+ }
++
++/// The built-in formats, which a file states by number, as Korean Excel 16 shows them (Range.Text of -1234567.5 and 46380.4375).
++#[test]
++fn built_ins_look_as_the_korean_system_shows_them() {
++    let shown = |code: &str, v: f64| format_value(&Value::Number(v), &NumberFormat::parse(crate::system_code(code)), DateSystem::D1900).text;
++    gridcraft_core::region::set_korean_interface(true);
++    for (code, text) in [
++        ("#,##0 ;(#,##0)", "-1,234,568"),
++        ("#,##0 ;[Red](#,##0)", "-1,234,568"),
++        ("#,##0_);[Red](#,##0)", "-1,234,568"),
++        ("#,##0.00;(#,##0.00)", "-1,234,567.50"),
++        ("#,##0.00;[Red](#,##0.00)", "-1,234,567.50"),
++    ] {
++        assert_eq!(shown(code, -1234567.5), text, "{code}");
++    }
++    for (code, text) in [
++        ("m/d/yyyy", "2026-12-24"),
++        ("d-mmm-yy", "24-12-26"),
++        ("d-mmm", "24-12"),
++        ("mmm-yy", "12-26"),
++        ("h:mm AM/PM", "10:30 오전"),
++        ("h:mm:ss AM/PM", "10:30:00 오전"),
++        ("m/d/yyyy h:mm", "2026-12-24 10:30"),
++        ("[$-31]yyyy-mm-dd", "2026-12-24"),
++        ("[$-34]h:mm:ss", "10:30:00"),
++        // A code of one's own is shown as it says.
++        ("mm/dd/yyyy", "12/24/2026"),
++    ] {
++        assert_eq!(shown(code, 46380.4375), text, "{code}");
++    }
++    gridcraft_core::region::set_korean_interface(false);
++    assert_eq!((shown("m/d/yyyy", 46380.4375), shown("#,##0 ;(#,##0)", -5.0)), ("12/24/2026".to_string(), "(5)".to_string()));
++}
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index f320806c44d429a145cf49ddf0669a603aaceead..72adbc1df64a70ed7d33a18226c1d8dbfac6fad7 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -340,7 +340,7 @@ impl Dialog {
+                 "Column Width",
+                 "home.columnWidth",
+                 vec![Number { key: "chars", label: "Column width (characters):" }],
+-                json!({"chars": app.session.active().and_then(|d| d.wb.active().map(|s| gridcraft_engine::cmd::format::points_to_chars(s.col_width(d.selection.active.col) as f64))).unwrap_or(8.43)}),
++                json!({"chars": app.session.active().and_then(|d| d.wb.active().map(|s| gridcraft_engine::cmd::format::points_to_chars(s.col_width(d.selection.active.col) as f64, d.wb.digit_width()))).unwrap_or(8.43)}),
+             ),
+             "defaultWidth" => Dialog::form(
+                 "defaultWidth",
+diff --git a/crates/ui-egui/src/grid/cell_paint.rs b/crates/ui-egui/src/grid/cell_paint.rs
+index 7f45e8b90ce6b9cd31678f84e7b7b6bc3b43e544..fde0f3115066338d5c87dd6e037c10f71fae8165 100644
+--- a/crates/ui-egui/src/grid/cell_paint.rs
++++ b/crates/ui-egui/src/grid/cell_paint.rs
+@@ -96,15 +96,14 @@ pub(super) fn look(wb: &Workbook, si: usize, sh: &Sheet, c: CellRef, cf: &mut Cf
+     (Look { style, fill, text_color }, cfl)
+ }
+ 
+-/// Text for a value with General narrowing to the available width.
++/// Text for a value; `general` rounds a General number to the available width (see `NumberRoom::general`).
+ pub(super) fn display_text(
+     wb: &Workbook,
+     sh: &Sheet,
+     c: CellRef,
+     v: &Value,
+     st: &Style,
+-    width_px: f32,
+-    char_w: f32,
++    general: impl FnOnce(f64) -> String,
+ ) -> (String, Option<Color32>, bool, Option<(char, usize)>) {
+     if sh.show_formulas
+         && let Some(f) = sh.cell(c).and_then(|x| x.formula.as_ref())
+@@ -122,11 +121,7 @@ pub(super) fn display_text(
+     if code == "General"
+         && let Value::Number(n) = v
+     {
+-        let max_chars = ((width_px - 4.0) / char_w).floor().max(1.0) as usize;
+-        return match gridcraft_engine::numfmt::format_general_fit(*n, max_chars.min(11)) {
+-            Some(t) => (t, None, true, None),
+-            None => ("#".repeat(max_chars.max(1)), None, true, None),
+-        };
++        return (general(*n), None, true, None);
+     }
+     let f = gridcraft_engine::display::format(v, code, wb);
+     (f.text, f.color.map(numfmt_color), f.numeric, f.fill)
+@@ -255,6 +250,15 @@ pub(super) fn paint_cell_galley(p: &Painter, pos: Pos2, galley: std::sync::Arc<e
+     p.galley(pos, galley, color);
+ }
+ 
++/// `job` set closer by the same amount after every character, `excess` in all.
++pub(super) fn set_closer(mut job: egui::text::LayoutJob, excess: f32) -> egui::text::LayoutJob {
++    let gaps = job.text.chars().count().saturating_sub(1).max(1);
++    for section in &mut job.sections {
++        section.format.extra_letter_spacing = -excess / gaps as f32;
++    }
++    job
++}
++
+ /// The smaller font that makes `text` fit in `room` points of width (Shrink to fit), or `None`
+ /// when it already fits at its own size.
+ pub(super) fn shrink_font(p: &Painter, text: &str, font: &FontId, room: f32) -> Option<FontId> {
+diff --git a/crates/ui-egui/src/grid/interact.rs b/crates/ui-egui/src/grid/interact.rs
+index e6a0ea434fa32881938bf6372e6f7593fd3b5216..e762369f3991ef6e95fd99122d8ba341de524599 100644
+--- a/crates/ui-egui/src/grid/interact.rs
++++ b/crates/ui-egui/src/grid/interact.rs
+@@ -785,7 +785,8 @@ fn handle_dragging(app: &mut SheetApp, input: &InteractionInput<'_>) {
+             }
+             Drag::ResizeCol { col, start, orig, to } => {
+                 let w = nan_safe_size(orig + (p.x - start) / geo.z);
+-                app.toast = Some((column_width_tip(app.ui.language, w), crate::now_ms()));
++                let digit = app.session.active().map_or(7.0, |d| d.wb.digit_width());
++                app.toast = Some((column_width_tip(app.ui.language, w, digit), crate::now_ms()));
+                 // Preview on the dragged column only; the release applies it to the selection. A
+                 // rejected size leaves the last shown preview (and `to`) as it was.
+                 let ok = app.session.run("home.columnWidth", json!({"cols": RangeRef::cols(col, col).a1(), "width": w.round()})).is_ok();
+@@ -1128,8 +1129,8 @@ fn scroll_by(app: &mut SheetApp, d: egui::Vec2) {
+ 
+ /// The tip while a column border is dragged to `width` pixels: the width in characters, then in
+ /// pixels (`Width: 8.43 (64 pixels)`).
+-pub(crate) fn column_width_tip(lang: crate::i18n::Language, width: f32) -> String {
+-    let chars = format!("{:.2}", gridcraft_engine::cmd::format::points_to_chars(f64::from(width)));
++pub(crate) fn column_width_tip(lang: crate::i18n::Language, width: f32, digit: f64) -> String {
++    let chars = format!("{:.2}", gridcraft_engine::cmd::format::points_to_chars(f64::from(width), digit));
+     lang.tr_fill("Width: {chars} ({pixels} pixels)", &[("chars", &chars), ("pixels", &width.round().to_string())])
+ }
+ 
+@@ -1514,12 +1515,12 @@ mod tests {
+     #[test]
+     fn resize_tips_follow_the_interface_language() {
+         use crate::i18n::Language;
+-        assert_eq!(column_width_tip(Language::En, 64.0), "Width: 8.43 (64 pixels)");
++        assert_eq!(column_width_tip(Language::En, 64.0, 7.0), "Width: 8.43 (64 pixels)");
+         assert_eq!(row_height_tip(Language::En, 20.0), "Height: 15.00 (20 pixels)");
+         let de = Language::De;
+-        assert_eq!(column_width_tip(de, 64.0), de.tr("Width: {chars} ({pixels} pixels)").replace("{chars}", "8.43").replace("{pixels}", "64"));
++        assert_eq!(column_width_tip(de, 64.0, 7.0), de.tr("Width: {chars} ({pixels} pixels)").replace("{chars}", "8.43").replace("{pixels}", "64"));
+         assert_eq!(row_height_tip(de, 20.0), de.tr("Height: {points} ({pixels} pixels)").replace("{points}", "15.00").replace("{pixels}", "20"));
+-        assert!(!column_width_tip(de, 64.0).starts_with("Width"));
++        assert!(!column_width_tip(de, 64.0, 7.0).starts_with("Width"));
+     }
+ 
+     #[test]
+diff --git a/crates/ui-egui/src/grid/quadrant.rs b/crates/ui-egui/src/grid/quadrant.rs
+index edab702a02f66ebb6ca45112b60ab0005ccfaec6..dae7f9ccd1c617de49e3ce17e172a027119178cb 100644
+--- a/crates/ui-egui/src/grid/quadrant.rs
++++ b/crates/ui-egui/src/grid/quadrant.rs
+@@ -1,7 +1,7 @@
+ use super::active_row::paint_active_row;
+ use super::cell_paint::{
+     Look, MergedArea, cell_job, cell_text_y, center_across_end, col32, display_text, galley_baseline_bounds, look, merged_edges, paint_border,
+-    paint_cell_galley, paint_cf_icon, painted_halign, rotated_text_pos, shrink_font, wrapped_cell_text_y,
++    paint_cell_galley, paint_cf_icon, painted_halign, rotated_text_pos, set_closer, shrink_font, wrapped_cell_text_y,
+ };
+ use super::geo::Geo;
+ use super::tables::{filter_button_rect, paint_filter_button};
+@@ -9,6 +9,7 @@ use super::{
+     CellRef, CfCache, CfLook, Color32, FontId, HAlign, MAX_COLS, Painter, Pos2, RangeRef, Rect, Sheet, Stroke, StrokeKind, Tokens, Underline, VAlign,
+     Value, Workbook, pos2, theme, vec2,
+ };
++use gridcraft_engine::number_room::{EDGE_PX, NumberRoom, room_along};
+ 
+ /// Mirror what the grid painted into `layer` (the shape indices in `range`) for a right-to-left
+ /// sheet. Geometry is reflected; text and meshes (glyphs, pictures) keep their reading direction
+@@ -357,10 +358,16 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
+     // How far the second impression of imitated bold sits from the first, by the size painted.
+     let ppp = p.ctx().pixels_per_point();
+     let bold_dx = |size: f32| if embolden { (size / 36.0).max(1.0 / ppp) } else { 0.0 };
+-    // Digits fit by the cell's own font and size, not the default 11pt (9pt marks in narrow columns).
+-    let char_w = p.layout_no_wrap("0".to_string(), font.clone(), Color32::PLACEHOLDER).size().x.max(1.0);
+-    let avail_w = rect.right() - text_left;
+-    let (mut text, ncolor, numeric, fill_char) = display_text(wb, sh, c, &v, st, avail_w / z.max(0.1) * z, char_w);
++    // Whether a number fits is decided at 100%, as on paper: the text of a zoomed cell is rounded to the screen's pixels.
++    let indent = st.align.indent as f32 * 9.0 * z;
++    let column = if in_merge(c).is_some() { painted.1.width() / z } else { sh.col_width(c.col) };
++    let taken = (painted.1.width() - (rect.right() - text_left) + indent) / z;
++    let room = NumberRoom {
++        column: room_along(st.align.rotation, column - taken, rect.height() / z),
++        font: &st.font,
++        width: |text: &str| theme::cell_text_width(p.ctx(), text, &st.font, true),
++    };
++    let (mut text, ncolor, numeric, fill_char) = display_text(wb, sh, c, &v, st, |n| room.general(n));
+     if sh.show_formulas && sh.cell(c).is_some_and(|cell| cell.formula.is_some()) {
+         text = crate::formula_locale::display(&text, crate::i18n::current(p.ctx()).formula_locale(), wb, si);
+     }
+@@ -379,11 +386,13 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
+         },
+         h => painted_halign(h, geo.rtl),
+     };
+-    let indent = st.align.indent as f32 * 9.0 * z;
+-    let pad = 2.5 * z;
++    let mut pad = 2.5 * z;
+     let rotated = st.align.rotation != 0 && st.align.rotation != 255;
++    let number = numeric || matches!(v, Value::Number(_));
++    // The room for a number, whose lines never break: in Excel it is `####` before it wraps.
++    let avail_w = if number && room.column.is_finite() { room.column * z + indent } else { rect.right() - text_left };
+     // Rotated text wraps along its own direction (below), not across the column width.
+-    if !rotated && (st.align.wrap || st.align.h == HAlign::Justify) {
++    if !rotated && (st.align.wrap || st.align.h == HAlign::Justify) && (!number || sh.show_formulas) {
+         let wrap_w = (rect.width() - 2.0 * pad - indent).max(4.0);
+         let mut job = cell_job(text.clone(), font.clone(), color, wrap_w, slant);
+         job.direction = direction;
+@@ -428,19 +437,30 @@ fn paint_cell(q: &QuadrantPaint<'_>, painted: &(CellRef, Rect, Look, Option<CfLo
+     };
+     let mut galley = layout(first_line.clone());
+     let mut w = galley.size().x;
+-    // Numbers and dates never overflow: they show #### when too narrow.
+-    let hashed = !shrunk && (numeric || matches!(v, Value::Number(_))) && w > avail_w - 2.0 * pad && st.align.h != HAlign::Fill;
++    // Numbers and dates never overflow: they show #### when too narrow. One a little too wide takes some of the margin and is set closer.
++    let tight = !shrunk && number && room.column.is_finite() && w > avail_w - 2.0 * pad - indent && st.align.h != HAlign::Fill;
++    let hashed = tight && !room.holds(&first_line);
+     if hashed {
+         // Measured on `#` itself: it is wider than `0` in some fonts, and #### must fit its cell.
+         let hash_w = p.layout_no_wrap("#".to_string(), font.clone(), color).size().x.max(1.0);
+-        let n = ((avail_w - 2.0 * pad) / hash_w).floor().max(1.0) as usize;
++        let n = ((avail_w - 2.0 * pad - indent) / hash_w).floor().max(1.0) as usize;
+         galley = layout("#".repeat(n));
+         w = galley.size().x;
++    } else if tight {
++        let widest = avail_w - indent - 2.0 * EDGE_PX * z;
++        if w > widest {
++            let mut job = cell_job(first_line.clone(), font.clone(), color, f32::INFINITY, slant);
++            job.direction = direction;
++            job.halign_min_is_start = false;
++            galley = p.layout_job(set_closer(job, w - widest));
++            w = galley.size().x.min(widest);
++        }
++        pad = ((avail_w - indent - w) / 2.0).clamp(0.0, pad);
+     }
+     // Repeat fill (`*` in number formats) / Fill alignment. A number already shown as #### keeps
+     // it: rebuilding it from the text would overflow and clip its leading digits.
+     if let Some((ch, pos)) = fill_char
+-        && !hashed
++        && !tight
+         && pos <= first_line.len()
+     {
+         let base_w = w;
+diff --git a/crates/ui-egui/src/grid/tests.rs b/crates/ui-egui/src/grid/tests.rs
+index b9e28c99138dc1eefd3c2613b068ed5efa7372f3..5e07ed7b1db9dca5e373108a75dfe6981f6bc3ce 100644
+--- a/crates/ui-egui/src/grid/tests.rs
++++ b/crates/ui-egui/src/grid/tests.rs
+@@ -145,7 +145,7 @@ fn conditional_number_format_reaches_the_cell_text() {
+     let text = |row: u32, cf: &mut CfCache| {
+         let c = CellRef::new(row, 0);
+         let (lk, _) = look(&wb, 0, sh, c, cf);
+-        display_text(&wb, sh, c, &sh.value(c), &lk.style, 200.0, 7.0).0
++        display_text(&wb, sh, c, &sh.value(c), &lk.style, |n| n.to_string()).0
+     };
+     assert_eq!(text(0, &mut cf), "1");
+     assert_eq!(text(1, &mut cf), "3.00");
+diff --git a/crates/ui-egui/tests/it/dialog_focus.rs b/crates/ui-egui/tests/it/dialog_focus.rs
+index 4d5c12be82162325d6489965fe5abae2e37ead62..9d749da55a7a56e697cd664e0a8205ac16f1e192 100644
+--- a/crates/ui-egui/tests/it/dialog_focus.rs
++++ b/crates/ui-egui/tests/it/dialog_focus.rs
+@@ -42,7 +42,7 @@ fn column_width_opens_with_the_width_ready_to_type() {
+     let chars = {
+         let d = h.state().session.active().unwrap();
+         let sheet = d.wb.active().unwrap();
+-        gridcraft_engine::cmd::format::points_to_chars(sheet.col_width(CellRef::parse("C3").unwrap().col) as f64)
++        gridcraft_engine::cmd::format::points_to_chars(sheet.col_width(CellRef::parse("C3").unwrap().col) as f64, 7.0)
+     };
+     assert!((chars - 12.0).abs() < 0.2, "column C is 12 characters wide, got {chars}");
+ }
+diff --git a/crates/ui-egui/tests/it/main.rs b/crates/ui-egui/tests/it/main.rs
+index b3d966b14b3c448104da20661ccac583509a3468..5f660e2d54ac0ff99c39142a1e404c640740a8a1 100644
+--- a/crates/ui-egui/tests/it/main.rs
++++ b/crates/ui-egui/tests/it/main.rs
+@@ -7,6 +7,7 @@
+ mod common;
+ 
+ mod accounting_fill;
++mod number_fit;
+ mod active_row_highlight;
+ mod advanced_filter;
+ mod argument_names;
+diff --git a/crates/ui-egui/tests/it/number_fit.rs b/crates/ui-egui/tests/it/number_fit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..df029d874960f03ef6ab95d2c14cc101fa37872c
+--- /dev/null
++++ b/crates/ui-egui/tests/it/number_fit.rs
+@@ -0,0 +1,81 @@
++//! A number a little too wide for its column is drawn, set closer, at every zoom; only a column really too narrow shows ####.
++
++use egui::Shape;
++use gridcraft_engine::Session;
++use gridcraft_engine::core::CellRef;
++use gridcraft_ui_egui::{SheetApp, grid::Geo};
++use serde_json::json;
++
++type Harness = egui_kittest::Harness<'static, SheetApp>;
++
++fn harness() -> Harness {
++    let mut s = Session::new();
++    s.new_workbook();
++    // Column A holds amounts, B dates and C both again with Wrap Text: in Excel a number doesn't break into lines.
++    s.execute("range.setValues", json!({"range": "A1:D1", "values": [[1250000, 46380, 1250000, 1234567890]]})).unwrap();
++    for (range, code) in [("A1", "#,##0"), ("B1", "yyyy-mm-dd"), ("C1", "#,##0")] {
++        s.execute("home.formatCells", json!({"range": range, "style": {"num_fmt": code}})).unwrap();
++    }
++    s.execute("home.wrapText", json!({"range": "C1", "on": true})).unwrap();
++    s.execute("selection.set", json!({"range": "H20"})).unwrap();
++    let mut h = crate::common::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(
++        |ui, app: &mut SheetApp| {
++            app.logic(ui.ctx());
++            app.ui(ui);
++        },
++        crate::common::app(s),
++    );
++    h.run_steps(4);
++    h
++}
++
++/// What A1:D1 show, checked to stay inside their cells.
++fn shown(h: &Harness) -> Vec<String> {
++    let app = h.state();
++    let sheet = app.session.active().unwrap().wb.active().unwrap();
++    let geo = Geo::new(sheet, app.grid.rect.unwrap(), app.view().scroll);
++    let cells = ["A1", "B1", "C1", "D1"].map(|c| geo.cell_rect(sheet, CellRef::parse(c).unwrap()));
++    cells
++        .iter()
++        .map(|cell| {
++            let inside = |t: &egui::epaint::TextShape| cell.expand(1.0).contains(t.pos + t.galley.rect.center().to_vec2());
++            let text = h.output().shapes.iter().find_map(|s| match &s.shape {
++                Shape::Text(t) if inside(t) => Some(t.clone()),
++                _ => None,
++            });
++            let text = text.expect("a number is drawn");
++            let drawn = text.galley.rect.translate(text.pos.to_vec2());
++            assert!(drawn.left() >= cell.left() - 0.5 && drawn.right() <= cell.right() + 1.0, "{:?} in {cell:?}", (drawn, &text.galley.job.text));
++            assert_eq!(text.galley.rows.len(), 1);
++            text.galley.job.text.clone()
++        })
++        .collect()
++}
++
++#[test]
++fn a_number_a_little_too_wide_is_set_closer_at_every_zoom() {
++    let mut h = harness();
++    let want = ["1,250,000", "2026-12-24", "1,250,000", "1234567890"];
++    let widths = {
++        let app = h.state();
++        let font = gridcraft_engine::model::Font::default();
++        want.map(|t| app.session.text_width.as_ref().unwrap()(t, &font, true))
++    };
++    for zoom in [100, 80, 90, 67, 125] {
++        // Room for the text less a few percent, then for three quarters of it.
++        for (narrower, full) in [(1.06, true), (1.35, false)] {
++            let app = h.state_mut();
++            app.session.execute("view.zoom", json!({"percent": zoom})).unwrap();
++            for (col, w) in ["A:A", "B:B", "C:C", "D:D"].iter().zip(widths) {
++                app.session.execute("home.columnWidth", json!({"cols": col, "width": (w / narrower + 2.0).ceil()})).unwrap();
++            }
++            h.run_steps(3);
++            let shown = shown(&h);
++            if full {
++                assert_eq!(shown, want, "zoom {zoom}");
++            } else {
++                assert!(shown[..3].iter().all(|t| t.starts_with('#')) && shown[3].contains('E'), "zoom {zoom}: {shown:?}");
++            }
++        }
++    }
++}
+diff --git a/crates/xlsx/src/read.rs b/crates/xlsx/src/read.rs
+index 80d7ab485425bac313c17c54803b6666f26efa92..078c76060b783fcd7d6f94731a35b3955c037b87 100644
+--- a/crates/xlsx/src/read.rs
++++ b/crates/xlsx/src/read.rs
+@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
+ 
+ use gridcraft_core::{DateSystem, RangeRef};
++use gridcraft_model::digit_width::digit_width;
+ use gridcraft_model::{
+-    CalcMode, CellPicture, DefinedName, PhoneticString, RichTexts, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility, Workbook, WorkbookView,
++    CalcMode, CellPicture, DefinedName, Font, PhoneticString, RichTexts, Sheet, ShowObjects, Style, StyleId, StyleTable, Visibility, Workbook, WorkbookView,
+ };
+ 
+ use crate::package::{Package, Rel};
+@@ -33,6 +34,8 @@ pub struct Ctx<'a> {
+     pub next_id: u32,
+     /// Custom number formats from the styles part, by id.
+     pub num_fmts: std::collections::HashMap<u32, String>,
++    /// Width of the default font's digits, the unit of column widths.
++    pub digit: f64,
+     /// Value metadata blocks, indexed by the worksheet's one-based `vm` attribute.
+     pub cell_pictures: Vec<Option<Arc<CellPicture>>>,
+     /// x14 conditional-format ids of the current sheet's data bars, with the index of the rule in `cond_formats`.
+@@ -245,7 +248,7 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
+     }
+     if let Some(r) = find_rel(wb_rels, "styles").cloned() {
+         if let Some(x) = cx.optional_xml(&r.target)? {
+-            let StylesIn { xfs, dxfs, palette, named, num_fmts, gradients } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
++            let StylesIn { xfs, dxfs, palette, named, normal_font, num_fmts, gradients } = read_styles(&x, &checkboxes, &wb.theme.minor_font);
+             cx.num_fmts = num_fmts;
+             // Cell format 0 is the Normal cell format: everything on it (font, number format,
+             // fill, borders, alignment, protection) is what a cell without its own format shows
+@@ -253,6 +256,7 @@ fn read_workbook_styles(cx: &mut Ctx<'_>, wb: &mut Workbook, wb_rels: &[Rel]) ->
+             if let Some(normal) = xfs.first() {
+                 cx.styles = StyleTable::with_default(normal.clone());
+             }
++            cx.digit = digit_width(&normal_font.unwrap_or_else(|| cx.styles.get(StyleId::DEFAULT).font.clone()));
+             cx.xf_map = xfs.into_iter().enumerate().map(|(i, s)| if i == 0 { StyleId::DEFAULT } else { cx.styles.intern(s) }).collect();
+             cx.dxfs = dxfs;
+             cx.palette = palette;
+@@ -354,6 +358,7 @@ pub fn read_xlsx<'a>(bytes: &'a [u8], opts: crate::ReadOptions<'a>) -> Result<(W
+         persons: Default::default(),
+         next_id: 1,
+         num_fmts: Default::default(),
++        digit: digit_width(&Font::default()),
+         cell_pictures: vec![],
+         cf_ext_ids: vec![],
+         pivot_charts: vec![],
+diff --git a/crates/xlsx/src/sheet_read.rs b/crates/xlsx/src/sheet_read.rs
+index c84e334f41721736aa2c8d573f3089d48f0ff367..f6908230638271c9e7763af533f307cba9087e52 100644
+--- a/crates/xlsx/src/sheet_read.rs
++++ b/crates/xlsx/src/sheet_read.rs
+@@ -22,6 +22,7 @@ use crate::package::{Rel, craft_error};
+ use crate::read::Ctx;
+ use crate::styles::read_color;
+ use crate::tables::{col_width_to_px, paper_name, pt_to_px};
++use gridcraft_model::digit_width::default_col_width;
+ use crate::xml::{self, El};
+ 
+ mod parts;
+@@ -289,14 +290,16 @@ fn apply_craft_sheet_part(
+             }
+         }
+         if let Some(w) = fmt.default_col_width {
+-            let px = col_width_to_px(w);
++            let px = col_width_to_px(w, cx.digit);
+             if px > 0.0 {
+                 sheet.default_col_width = px;
++                sheet.stated_default_width = Some(w);
+             }
+-        } else if let Some(b) = fmt.base_col_width {
+-            let px = ((f64::from(b.min(255)) * 7.0 + 5.0) / 8.0).ceil() * 8.0;
+-            sheet.default_col_width = px as f32;
+         }
++        sheet.stated_base_width = fmt.base_col_width;
++    }
++    if sheet.stated_default_width.is_none() {
++        sheet.default_col_width = default_col_width(sheet.stated_base_width.unwrap_or(8), cx.digit);
+     }
+     let cols_blocks = sp.root.children.iter().filter(|n| matches!(n, craft_xml::Node::El(e) if e.name == "cols")).count();
+     if cols_blocks > 1 {
+@@ -442,7 +445,7 @@ fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut She
+     }
+     let mut info = LineInfo::default();
+     if let Some(w) = c.width {
+-        let px = col_width_to_px(w);
++        let px = col_width_to_px(w, cx.digit);
+         // Excel writes customWidth for every width it stores, and bestFit as well for one that
+         // AutoFit or a number format sized: only customWidth without bestFit was set by hand.
+         info.custom = c.custom_width && !c.best_fit;
+@@ -462,6 +465,7 @@ fn apply_col_entry(cx: &Ctx<'_>, c: RawCol, remaining: &mut u64, sheet: &mut She
+     if info == LineInfo::default() {
+         return Ok(());
+     }
++    info.stated_width = c.width;
+     *remaining = remaining
+         .checked_sub(u64::from(max - min + 1))
+         .ok_or_else(|| IoError::TooLarge(format!("sheet \"{}\": more than {MAX_COLUMN_ASSIGNMENTS} expanded column assignments", sheet.name)))?;
+@@ -1147,6 +1151,7 @@ mod tests {
+             persons: Default::default(),
+             next_id: 1,
+             num_fmts: Default::default(),
++            digit: 7.0,
+             cell_pictures: vec![],
+             cf_ext_ids: vec![],
+             sheet_exts: vec![],
+diff --git a/crates/xlsx/src/sheet_write.rs b/crates/xlsx/src/sheet_write.rs
+index ca79e5ac586ebc5139169f99d066e38f4009a5b2..35dd31f7e46b84218e88afb00966cf3e9210553f 100644
+--- a/crates/xlsx/src/sheet_write.rs
++++ b/crates/xlsx/src/sheet_write.rs
+@@ -20,7 +20,7 @@ use gridcraft_model::{
+ use crate::drawing::{Obj, image_content_type, image_ext};
+ use crate::fmla::text_to_file;
+ use crate::styles::{color_attrs, dxf_id, dxf_xml};
+-use crate::tables::{paper_id, px_to_col_width, px_to_pt};
++use crate::tables::{paper_id, px_to_pt, stated_or_px};
+ use crate::write::{
+     CT_CHART, CT_COMMENTS, CT_DRAWING, CT_TABLE, CT_THREADED_COMMENTS, NS_MAIN, NS_REL, NS_THREADED, Out, REL_THREADED_COMMENT, Rels, XML_DECL,
+     x14_cf_rule_guid,
+@@ -175,9 +175,12 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
+ 
+     let max_row_outline = sheet.rows.values().map(|r| r.outline).max().unwrap_or(0);
+     let max_col_outline = sheet.cols.values().map(|r| r.outline).max().unwrap_or(0);
++    let digit = wb.digit_width();
++    let unstated = gridcraft_model::digit_width::default_col_width(sheet.stated_base_width.unwrap_or(8), digit);
+     part.features.format = Some(CraftSheetFormat {
+-        default_col_width: ((sheet.default_col_width - gridcraft_model::DEFAULT_COL_WIDTH).abs() > 0.01)
+-            .then(|| px_to_col_width(sheet.default_col_width)),
++        base_col_width: sheet.stated_base_width,
++        default_col_width: (sheet.stated_default_width.is_some() || (sheet.default_col_width - unstated).abs() > 0.01)
++            .then(|| stated_or_px(sheet.stated_default_width, sheet.default_col_width, digit)),
+         default_row_height: Some(px_to_pt(sheet.default_row_height)),
+         custom_height: ((sheet.default_row_height - gridcraft_model::DEFAULT_ROW_HEIGHT).abs() > 0.01).then_some(true),
+         outline_level_row: (max_row_outline > 0).then_some(u32::from(max_row_outline)),
+@@ -186,7 +189,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
+     });
+ 
+     part.features.views = vec![build_craft_view(sheet, selected)];
+-    part.columns = build_craft_cols(sheet, &sid);
++    part.columns = build_craft_cols(sheet, digit, &sid);
+     part.merges = sheet.merges.iter().filter(|m| !m.is_single()).copied().map(to_craft_range).collect();
+ 
+     let rows = build_craft_rows(SheetCellData { workbook: wb, index: si, sheet, overrides: &overrides, extra: &extra, dynamic: &dynamic }, &sid, out);
+@@ -234,7 +237,7 @@ pub fn write_sheet(wb: &Workbook, si: usize, selected: bool, out: &mut Out) -> (
+     (xml, rels)
+ }
+ 
+-fn build_craft_cols(sheet: &Sheet, sid: &dyn Fn(gridcraft_model::StyleId) -> u32) -> Vec<CraftColumn> {
++fn build_craft_cols(sheet: &Sheet, digit: f64, sid: &dyn Fn(gridcraft_model::StyleId) -> u32) -> Vec<CraftColumn> {
+     let mut cols = Vec::new();
+     let mut run: Option<(u32, u32, LineInfo)> = None;
+     let push_run = |cols: &mut Vec<CraftColumn>, (a, b, i): (u32, u32, LineInfo)| {
+@@ -242,7 +245,7 @@ fn build_craft_cols(sheet: &Sheet, sid: &dyn Fn(gridcraft_model::StyleId) -> u32
+         cols.push(CraftColumn {
+             first: a,
+             last: b,
+-            width: Some(px_to_col_width(w)),
++            width: Some(stated_or_px(i.stated_width, w, digit)),
+             // As Excel writes them: a width that AutoFit or a number format sized is bestFit too, so
+             // it keeps widening when the file is opened again; one set by hand is customWidth only.
+             custom_width: i.size.is_some(),
+diff --git a/crates/xlsx/src/styles.rs b/crates/xlsx/src/styles.rs
+index ab3462e9b89b25ac0aa127cc11652e49b4a594d7..c82f98c59cd1f777be4e8aa45a76bdc3f7ad20db 100644
+--- a/crates/xlsx/src/styles.rs
++++ b/crates/xlsx/src/styles.rs
+@@ -28,6 +28,8 @@ pub struct StylesIn {
+     pub palette: Vec<u32>,
+     /// Named cell styles (`cellStyles` with their `cellStyleXfs`).
+     pub named: Vec<(String, Style)>,
++    /// The font of the Normal style, which column widths are counted in.
++    pub normal_font: Option<Font>,
+     /// Custom number formats (`numFmts`) by id.
+     pub num_fmts: HashMap<u32, String>,
+     /// The gradient fills by [`Fill::gradient`].
+@@ -412,12 +414,15 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str) -> StylesIn
+         .map(|x| x.kids("xf").map(|xf| read_xf(xf, &fonts, &fills, &borders, &shared_fmts, &[])).collect())
+         .unwrap_or_default();
+     let mut named = Vec::new();
++    let mut normal_font = style_xfs.first().map(|s| s.font.clone());
+     if let Some(cs) = root.child("cellStyles") {
+         for c in cs.kids("cellStyle") {
+             if let (Some(name), Some(s)) = (c.attr("name"), c.attr_u32("xfId").and_then(|i| style_xfs.get(i as usize)))
+             {
+                 let name = c.attr_u32("builtinId").and_then(builtin_style_name).unwrap_or(name);
+-                if name != "Normal" {
++                if name == "Normal" {
++                    normal_font = Some(s.font.clone());
++                } else {
+                     named.push((name.to_string(), s.clone()));
+                 }
+             }
+@@ -429,7 +434,7 @@ pub fn read_styles(root: &El, checkboxes: &[bool], minor_font: &str) -> StylesIn
+     let fills = ["fills", "dxfs"].into_iter().filter_map(|k| root.child(k)).flat_map(|k| &k.children);
+     let gradients = fills.filter_map(|f| f.child("gradientFill").or_else(|| f.path(&["fill", "gradientFill"])));
+     let gradients = gradients.map(|g| (gradient_key(g), crate::xml::el_xml(g))).collect();
+-    StylesIn { xfs, dxfs, palette, named, num_fmts: fmts, gradients }
++    StylesIn { xfs, dxfs, palette, named, normal_font, num_fmts: fmts, gradients }
+ }
+ 
+ /// One differential format (`dxf`): the style it sets over a cell's own.
+diff --git a/crates/xlsx/src/tables.rs b/crates/xlsx/src/tables.rs
+index 3f5be93d6b0b6057d20c9e7f8cff783333a0cbac..f7c502dac174bf3a07eecf69ead525e6db957b8b 100644
+--- a/crates/xlsx/src/tables.rs
++++ b/crates/xlsx/src/tables.rs
+@@ -1,8 +1,9 @@
+ //! Fixed lookup tables: built-in number formats, the legacy indexed colour palette, paper sizes,
+ //! functions that need the `_xlfn.` prefix in files, and unit conversions.
+ 
+-/// Built-in number format codes (en-US) by id. Ids not listed (23–36 are East Asian
+-/// locale formats) read as General.
++use gridcraft_model::digit_width::cell_padding;
++
++/// Built-in number format codes (en-US) by id. Ids not listed read as General.
+ /// The built-in cell styles by `builtinId`, under their English names: a file says the name in the language of the Excel
+ /// that wrote it (`표준`, `Standard`), and Excel shows them in its own.
+ const BUILTIN_STYLES: [(u32, &str); 49] = [
+@@ -65,7 +66,7 @@ pub fn builtin_style_id(name: &str) -> Option<u32> {
+     BUILTIN_STYLES.iter().find(|(_, n)| *n == name).map(|(i, _)| *i)
+ }
+ 
+-const BUILTIN_FORMATS: [(u32, &str); 36] = [
++const BUILTIN_FORMATS: [(u32, &str); 55] = [
+     (0, "General"),
+     (1, "0"),
+     (2, "0.00"),
+@@ -89,6 +90,18 @@ const BUILTIN_FORMATS: [(u32, &str); 36] = [
+     (20, "h:mm"),
+     (21, "h:mm:ss"),
+     (22, "m/d/yyyy h:mm"),
++    // 27-36 and 50-58 are dates and times of the East Asian versions, stated without a code. Korean Excel 16 shows them so. The id in
++    // the brackets, no language's, keeps the ids apart: each is written as it was.
++    (27, "[$-27]yyyy-mm-dd"),
++    (28, "[$-28]yyyy-mm-dd"),
++    (29, "[$-29]yyyy-mm-dd"),
++    (30, "[$-30]yyyy-mm-dd"),
++    (31, "[$-31]yyyy-mm-dd"),
++    (32, "[$-32]h:mm:ss"),
++    (33, "[$-33]h:mm:ss"),
++    (34, "[$-34]h:mm:ss"),
++    (35, "[$-35]h:mm:ss"),
++    (36, "[$-36]yyyy-mm-dd"),
+     (37, "#,##0 ;(#,##0)"),
+     (38, "#,##0 ;[Red](#,##0)"),
+     (39, "#,##0.00;(#,##0.00)"),
+@@ -102,6 +115,15 @@ const BUILTIN_FORMATS: [(u32, &str); 36] = [
+     (47, "mmss.0"),
+     (48, "##0.0E+0"),
+     (49, "@"),
++    (50, "[$-50]yyyy-mm-dd"),
++    (51, "[$-51]yyyy-mm-dd"),
++    (52, "[$-52]yyyy-mm-dd"),
++    (53, "[$-53]yyyy-mm-dd"),
++    (54, "[$-54]yyyy-mm-dd"),
++    (55, "[$-55]yyyy-mm-dd"),
++    (56, "[$-56]yyyy-mm-dd"),
++    (57, "[$-57]yyyy-mm-dd"),
++    (58, "[$-58]yyyy-mm-dd"),
+ ];
+ 
+ pub fn builtin_format(id: u32) -> Option<&'static str> {
+@@ -345,27 +367,25 @@ pub fn file_function_name(name: &str) -> Option<String> {
+ 
+ // ---------------------------------------------------------------- units
+ 
+-/// Column width as stored in a file (characters including padding) → model width (px).
+-pub fn col_width_to_px(w: f64) -> f32 {
++/// Column width as stored in a file (characters including padding) → model width (px). `digit`: width in px of the
++/// default font's digits ([`gridcraft_model::Workbook::digit_width`]).
++pub fn col_width_to_px(w: f64, digit: f64) -> f32 {
+     if !w.is_finite() || w <= 0.0 {
+         return 0.0;
+     }
+-    let w = w.min(255.0);
+-    (((256.0 * w + (128.0f64 / 7.0).trunc()) / 256.0) * 7.0).trunc() as f32
++    let w = w.min(256.0);
++    (((256.0 * w + (128.0 / digit).trunc()) / 256.0) * digit).trunc() as f32
+ }
+ 
+-/// Model width (px) → stored column width.
+-pub fn px_to_col_width(px: f32) -> f64 {
+-    let px = (px.max(0.0) as f64).round().min(1790.0);
+-    let back = |w: f64| col_width_to_px(w) as f64;
+-    let chars = if px > 12.0 { ((px - 5.0) / 7.0 * 100.0 + 0.5).trunc() / 100.0 } else { px / 12.0 };
+-    let w = ((chars * 7.0 + 5.0) / 7.0 * 256.0).trunc() / 256.0;
+-    if back(w) == px {
+-        return w;
+-    }
+-    // Smallest stored width that reads back as `px`.
+-    let s = (px * 256.0 / 7.0 - 18.0).ceil().max(0.0);
+-    s / 256.0
++/// Model width (px) → stored column width, as Excel states it: the px in digits, cut to 1/256.
++pub fn px_to_col_width(px: f32, digit: f64) -> f64 {
++    let px = f64::from(px.max(0.0)).round().min(255.0 * digit + cell_padding(digit));
++    (px / digit * 256.0).trunc() / 256.0
++}
++
++/// The width a file stated, if it still means `px`, or the one that does.
++pub fn stated_or_px(stated: Option<f64>, px: f32, digit: f64) -> f64 {
++    stated.filter(|&w| col_width_to_px(w, digit) == px).unwrap_or_else(|| px_to_col_width(px, digit))
+ }
+ 
+ /// Row height in typographic points → model px.
+@@ -400,11 +420,19 @@ mod tests {
+ 
+     #[test]
+     fn widths() {
+-        assert_eq!(col_width_to_px(9.140625), 64.0);
+-        assert_eq!(px_to_col_width(64.0), 9.140625);
+-        for px in 0..400 {
+-            assert_eq!(col_width_to_px(px_to_col_width(px as f32)), px as f32, "px {px}");
++        assert_eq!(col_width_to_px(9.140625, 7.0), 64.0);
++        assert_eq!(px_to_col_width(64.0, 7.0), 9.140625);
++        // The default columns of 맑은 고딕 11 and 돋움 11, as Excel states them.
++        assert_eq!((col_width_to_px(9.0, 8.0), px_to_col_width(72.0, 8.0)), (72.0, 9.0));
++        assert_eq!((col_width_to_px(8.88671875, 9.0), px_to_col_width(80.0, 9.0)), (80.0, 8.88671875));
++        for digit in 5..=16 {
++            for px in 0..400 {
++                let digit = f64::from(digit);
++                assert_eq!(col_width_to_px(px_to_col_width(px as f32, digit), digit), px as f32, "px {px}, digits of {digit}");
++            }
+         }
++        assert_eq!(stated_or_px(Some(12.0), 84.0, 7.0), 12.0);
++        assert_eq!(stated_or_px(Some(12.0), 90.0, 7.0), px_to_col_width(90.0, 7.0));
+         assert_eq!(pt_to_px(15.0), 20.0);
+         assert_eq!(px_to_pt(20.0), 15.0);
+     }
+@@ -412,13 +440,13 @@ mod tests {
+     #[test]
+     fn builtin_format_ids() {
+         // The one table of built-in formats (gridcraft-numfmt has none: file formats do not depend on it).
+-        assert_eq!((0..=60).filter(|&id| builtin_format(id).is_some()).count(), 36);
++        assert_eq!((0..=60).filter(|&id| builtin_format(id).is_some()).count(), 55);
+         assert_eq!(builtin_format(0), Some("General"));
+         assert_eq!(builtin_format(22), Some("m/d/yyyy h:mm"));
+         assert_eq!(builtin_format(49), Some("@"));
+-        // 23-36 are locale formats, above 49 is custom.
+-        assert_eq!((23..=36).find_map(builtin_format), None);
+-        assert_eq!(builtin_format(50), None);
++        assert_eq!((23..=26).find_map(builtin_format), None);
++        assert_eq!(builtin_format(59), None);
++        assert_eq!((builtin_format(31), builtin_id("[$-31]yyyy-mm-dd"), builtin_id("yyyy-mm-dd")), (Some("[$-31]yyyy-mm-dd"), Some(31), None));
+         // Writing: an exact (case-sensitive) code gives its id, except the locale-dependent currency and accounting formats 5-8, 42 and 44.
+         assert_eq!(builtin_id("General"), Some(0));
+         assert_eq!(builtin_id("GENERAL"), None);
+diff --git a/crates/xlsx/src/tests.rs b/crates/xlsx/src/tests.rs
+index a62fb465bf58ead25fd3203741b673b6a5d76b85..5a053d718dd3d18ed68e4c2f99f3c84022d0c848 100644
+--- a/crates/xlsx/src/tests.rs
++++ b/crates/xlsx/src/tests.rs
+@@ -10,6 +10,7 @@ mod chart_line_percent_stacked;
+ mod chart_read_tests;
+ mod chart_ref_offsets;
+ mod chart_style_roundtrip;
++mod column_widths;
+ mod controls_tests;
+ mod csv_tests;
+ mod encrypted_tests;
+diff --git a/crates/xlsx/src/tests/column_widths.rs b/crates/xlsx/src/tests/column_widths.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5bb43067e81533b11ac2961e1f66b57830c0248
+--- /dev/null
++++ b/crates/xlsx/src/tests/column_widths.rs
+@@ -0,0 +1,63 @@
++//! Column widths are counted in digits of the Normal style's font: 7 px for Calibri 11, 8 for 맑은 고딕 11, 9 for 돋움 11.
++
++use super::minimal;
++use crate::{read_xlsx, write_xlsx};
++
++const STYLES_REL: &str =
++    r#"<Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#;
++
++/// A sheet of a workbook whose Normal style has the font `normal`; the font of the first cell format is `cells`.
++fn book(normal: &str, cells: &str, sheet: &str) -> Vec<u8> {
++    let styles = format!(
++        r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="{cells}"/></font><font><sz val="11"/><name val="{normal}"/></font></fonts><fills count="1"><fill/></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf fontId="1"/></cellStyleXfs><cellXfs count="1"><xf fontId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="표준" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#
++    );
++    minimal(sheet, &[("xl/styles.xml", &styles)], STYLES_REL, "")
++}
++
++const COLS: &str = r#"<sheetFormatPr defaultRowHeight="16.5"/><cols><col min="1" max="1" width="12" customWidth="1"/><col min="2" max="2" width="13.875" bestFit="1" customWidth="1"/><col min="3" max="3" width="8.7265625" customWidth="1"/></cols><sheetData/>"#;
++
++/// `(min, width)` of the columns written, `defaultColWidth` and `baseColWidth`.
++fn written(bytes: &[u8]) -> (Vec<(u32, String)>, Option<String>, Option<String>) {
++    let mut pkg = crate::package::Package::open(bytes).unwrap();
++    let sheet = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
++    let cols = sheet.child("cols").map(|c| c.kids("col").map(|c| (c.attr_u32("min").unwrap(), c.attr("width").unwrap().to_string())).collect());
++    let format = sheet.child("sheetFormatPr").unwrap();
++    (cols.unwrap_or_default(), format.attr("defaultColWidth").map(str::to_string), format.attr("baseColWidth").map(str::to_string))
++}
++
++#[test]
++fn columns_are_as_wide_as_the_normal_font_makes_them() {
++    for (font, default, widths) in
++        [("Calibri", 64.0, [84.0, 97.0, 61.0]), ("맑은 고딕", 72.0, [96.0, 111.0, 70.0]), ("돋움", 80.0, [108.0, 125.0, 79.0]), ("굴림", 72.0, [96.0, 111.0, 70.0])]
++    {
++        let (wb, _) = read_xlsx(&book(font, font, COLS)).unwrap();
++        let sheet = wb.sheet(0).unwrap();
++        assert_eq!(sheet.default_col_width, default, "{font}");
++        assert_eq!([0, 1, 2].map(|c| sheet.col_width(c)), widths, "{font}");
++    }
++    // The Normal style decides, not the first cell format.
++    let (wb, _) = read_xlsx(&book("맑은 고딕", "Calibri", COLS)).unwrap();
++    assert_eq!(wb.sheet(0).unwrap().col_width(0), 96.0);
++    let (wb, _) = read_xlsx(&book("맑은 고딕", "맑은 고딕", r#"<sheetFormatPr baseColWidth="10" defaultRowHeight="16.5"/><sheetData/>"#)).unwrap();
++    assert_eq!(wb.sheet(0).unwrap().default_col_width, 88.0);
++}
++
++#[test]
++fn a_save_gives_back_the_widths_the_file_stated() {
++    for font in ["Calibri", "맑은 고딕", "돋움", "No Such Font"] {
++        for format in ["", r#" defaultColWidth="8.88671875""#, r#" baseColWidth="10""#, r#" baseColWidth="10" defaultColWidth="9""#] {
++            let cols = COLS.replace("<sheetFormatPr", &format!("<sheetFormatPr{format}"));
++            let bytes = book(font, font, &cols);
++            let before = written(&bytes);
++            let (mut wb, _) = read_xlsx(&bytes).unwrap();
++            assert_eq!(written(&write_xlsx(&wb).unwrap()), before, "{font}{format}");
++            // Only the column that was resized is stated anew.
++            wb.sheet_mut(0).unwrap().cols.get_mut(&1).unwrap().size = Some(200.0);
++            let (after, ..) = written(&write_xlsx(&wb).unwrap());
++            assert_eq!((&after[0], &after[2]), (&before.0[0], &before.0[2]));
++            assert_ne!(after[1], before.0[1]);
++            let (back, _) = read_xlsx(&write_xlsx(&wb).unwrap()).unwrap();
++            assert_eq!(back.sheet(0).unwrap().col_width(1), 200.0, "{font}{format}");
++        }
++    }
++}
+diff --git a/crates/xlsx/src/tests/fixtures.rs b/crates/xlsx/src/tests/fixtures.rs
+index 30dbb3d751b6686aacf77d099052a33b10713881..b4f3d39ca72ddbe53c36119ecbb8cb5dcd9bb2ff 100644
+--- a/crates/xlsx/src/tests/fixtures.rs
++++ b/crates/xlsx/src/tests/fixtures.rs
+@@ -157,7 +157,7 @@ fn assert_style_definitions(wb: &gridcraft_model::Workbook, s: &gridcraft_model:
+     assert_eq!(st3.num_fmt.as_str(), "0.00%");
+     assert_eq!(st3.fill.pattern, PatternType::DarkGrid);
+     assert_eq!(st3.fill.fg, Color::Theme(5, 0));
+-    assert_eq!(wb.styles.get(s.cell(at("D1")).unwrap().style).num_fmt.as_str(), "General");
++    assert_eq!(wb.styles.get(s.cell(at("D1")).unwrap().style).num_fmt.as_str(), "[$-30]yyyy-mm-dd");
+ }
+ 
+ fn assert_theme(wb: &gridcraft_model::Workbook) {
+@@ -887,8 +887,10 @@ fn custom_widths_equal_to_the_default_round_trip() {
+     let mut pkg = crate::package::Package::open(&bytes).unwrap();
+     let sheet = pkg.read_xml("xl/worksheets/sheet1.xml").unwrap().unwrap();
+     let cols: Vec<_> =
+-        sheet.child("cols").unwrap().kids("col").map(|c| (c.attr_u32("min"), c.attr_u32("max"), c.flag("customWidth", false))).collect();
+-    assert_eq!(cols, [(Some(4), Some(7), true)]);
++        sheet.child("cols").unwrap().kids("col").map(|c| (c.attr_u32("min"), c.attr_u32("max"), c.attr("width").unwrap_or_default().to_string(), c.flag("customWidth", false))).collect();
++    // All three are 64 px wide, and stay as they were stated.
++    let col = |a, b, width: &str| (Some(a), Some(b), width.to_string(), true);
++    assert_eq!(cols, [col(4, 5, "9.08"), col(6, 6, "9.140625"), col(7, 7, "9.2")]);
+ }
+ 
+ #[test]
+diff --git a/crates/xlsx/src/tests/locale_numfmt.rs b/crates/xlsx/src/tests/locale_numfmt.rs
+index 749d832ada78434c10635409f2fc023243785d6f..ac9f06b664ce0a189e7d3b77431e65848e67a6a3 100644
+--- a/crates/xlsx/src/tests/locale_numfmt.rs
++++ b/crates/xlsx/src/tests/locale_numfmt.rs
+@@ -53,7 +53,8 @@ fn currency_and_accounting_formats_are_written_with_their_code() {
+ 
+ #[test]
+ fn locale_independent_built_ins_keep_their_id() {
+-    for builtin in [3, 4, 10, 14, 41, 43, 49] {
++    // 14-22, 27-36 and 50-58 are the dates and times that look as the reader's system shows them.
++    for builtin in [3, 4, 10, 41, 43, 49].into_iter().chain(14..=22).chain(27..=36).chain(50..=58) {
+         let (id, _, back) = round_trip(builtin_format(builtin).unwrap());
+         assert_eq!(id, builtin);
+         assert_eq!(back, builtin_format(builtin).unwrap());
+diff --git a/crates/xlsx/src/tests/malformed.rs b/crates/xlsx/src/tests/malformed.rs
+index ae4056fbd0af56c5379153bde6368266e1281528..739e0a5ff6e3d7c8853511c1e1f84c6ceca7e9f2 100644
+--- a/crates/xlsx/src/tests/malformed.rs
++++ b/crates/xlsx/src/tests/malformed.rs
+@@ -603,9 +603,9 @@ fn column_work_budget_counts_only_clipped_nondefault_assignments() {
+     let (wb, _) = read_xlsx(&minimal(&body, &[], "", "")).unwrap();
+     let sheet = wb.sheet(0).unwrap();
+     assert_eq!(sheet.cols.len(), 16_384);
+-    assert_eq!(sheet.cols.get(&15_807).unwrap().size, Some(crate::tables::col_width_to_px(10.0)));
+-    assert_eq!(sheet.cols.get(&15_808).unwrap().size, Some(crate::tables::col_width_to_px(20.0)));
+-    assert_eq!(sheet.cols.get(&16_383).unwrap().size, Some(crate::tables::col_width_to_px(20.0)));
++    assert_eq!(sheet.cols.get(&15_807).unwrap().size, Some(crate::tables::col_width_to_px(10.0, 7.0)));
++    assert_eq!(sheet.cols.get(&15_808).unwrap().size, Some(crate::tables::col_width_to_px(20.0, 7.0)));
++    assert_eq!(sheet.cols.get(&16_383).unwrap().size, Some(crate::tables::col_width_to_px(20.0, 7.0)));
+ 
+     let body = format!("<cols>{cols}<col min=\"1\" max=\"1\" hidden=\"1\"/></cols><sheetData/>");
+     assert!(matches!(read_xlsx(&minimal(&body, &[], "", "")), Err(IoError::TooLarge(_))));
+@@ -624,12 +624,12 @@ fn ordinary_overlapping_column_ranges_keep_last_declaration() {
+     let sheet = wb.sheet(0).unwrap();
+     assert_eq!(sheet.cols.len(), 5);
+     let first = sheet.cols.get(&0).unwrap();
+-    assert_eq!(first.size, Some(crate::tables::col_width_to_px(10.0)));
++    assert_eq!(first.size, Some(crate::tables::col_width_to_px(10.0, 7.0)));
+     assert!(first.hidden);
+     assert_eq!(wb.styles.get(first.style.unwrap()).num_fmt.as_str(), "0.00");
+     for col in 1..4 {
+         let info = sheet.cols.get(&col).unwrap();
+-        assert_eq!(info.size, Some(crate::tables::col_width_to_px(20.0)));
++        assert_eq!(info.size, Some(crate::tables::col_width_to_px(20.0, 7.0)));
+         assert!(!info.hidden);
+         assert_eq!(info.style, None);
+     }
+diff --git a/crates/xlsx/src/tests/roundtrip.rs b/crates/xlsx/src/tests/roundtrip.rs
+index ed654c26b4c8e8bfdbca5023a02df0ca1d0a6208..33106cf95dc12603667e37369e4f0354d01f64b5 100644
+--- a/crates/xlsx/src/tests/roundtrip.rs
++++ b/crates/xlsx/src/tests/roundtrip.rs
+@@ -569,7 +569,8 @@ fn assert_sheet_cells_and_settings(wb: &Workbook, back: &Workbook, a: &Sheet, b:
+     }
+     // Spilled cells are written as cached values and dropped again on read.
+     assert!(b.cell(at("H2")).is_none());
+-    assert_eq!(b.cols, a.cols);
++    let unstated = |cols: &std::collections::BTreeMap<u32, LineInfo>| -> Vec<_> { cols.iter().map(|(c, i)| (*c, LineInfo { stated_width: None, ..*i })).collect() };
++    assert_eq!(unstated(&b.cols), unstated(&a.cols));
+     assert_eq!(b.rows, a.rows);
+     assert_eq!(b.default_row_height, a.default_row_height);
+     assert_eq!(b.default_col_width, a.default_col_width);
+diff --git a/crates/xlsx/src/xls.rs b/crates/xlsx/src/xls.rs
+index 55d116f4a1ba653b82999357bb6ddf2f9f2c9982..3142b7f1f30fc8f40ddc3e538704b016ba0c64cc 100644
+--- a/crates/xlsx/src/xls.rs
++++ b/crates/xlsx/src/xls.rs
+@@ -124,7 +124,7 @@ pub(crate) fn read_xls_budgeted(bytes: &[u8], limits: x::Limits, functions: Func
+                 report.warn(warning(&skipped));
+             }
+         }
+-        let sheet = sheet_of(s, &styles, &mut unparsed);
++        let sheet = sheet_of(s, &styles, wb.digit_width(), &mut unparsed);
+         wb.sheets.push(Arc::new(sheet));
+     }
+     if unparsed {
+@@ -197,7 +197,7 @@ fn calc_of(c: &x::Calc) -> CalcSettings {
+ 
+ /// One worksheet. `unparsed` is set when a formula's text is one GridCraft can't parse: the cell
+ /// keeps its saved result.
+-fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
++fn sheet_of(s: &x::Sheet, styles: &[StyleId], digit: f64, unparsed: &mut bool) -> Sheet {
+     let style = |f: Option<u16>| f.and_then(|i| styles.get(usize::from(i)).copied()).unwrap_or(StyleId::DEFAULT);
+     let mut sheet = Sheet::new(&s.name);
+     sheet.visibility = match s.visibility {
+@@ -220,12 +220,14 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
+         sheet.cells.set(cell_ref(*at), Cell { value: value(&c.value), formula, style: style(c.format), py: None });
+     }
+     sheet.merges = s.merges.iter().map(|r| range(*r)).collect();
++    sheet.default_col_width = gridcraft_model::digit_width::default_col_width(8, digit);
+     if let Some(h) = s.default_row_height {
+         sheet.default_row_height = pt_to_px(f64::from(h) / 20.0);
+     }
+     for (&col, c) in &s.columns {
+-        let px = col_width_to_px(f64::from(c.width) / 256.0);
+-        let info = LineInfo {
++        let width = f64::from(c.width) / 256.0;
++        let px = col_width_to_px(width, digit);
++        let mut info = LineInfo {
+             size: (c.custom_width || px != sheet.default_col_width).then_some(px),
+             // fUserSet. craft-xls does not expose fBestFit, so a width AutoFit stored with both
+             // flags also counts as set by hand here (#1077).
+@@ -234,8 +236,10 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
+             outline: c.outline,
+             collapsed: c.collapsed,
+             style: c.format.map(|f| style(Some(f))).filter(|&id| id != StyleId::DEFAULT),
++            stated_width: None,
+         };
+         if info != LineInfo::default() {
++            info.stated_width = Some(width);
+             sheet.cols.insert(u32::from(col), info);
+         }
+     }
+@@ -248,6 +252,7 @@ fn sheet_of(s: &x::Sheet, styles: &[StyleId], unparsed: &mut bool) -> Sheet {
+             outline: row.outline,
+             collapsed: row.collapsed,
+             style: row.format.map(|f| style(Some(f))).filter(|&id| id != StyleId::DEFAULT),
++            stated_width: None,
+         };
+         if info != LineInfo::default() {
+             sheet.rows.insert(r, info);

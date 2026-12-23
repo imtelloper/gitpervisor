@@ -1,0 +1,851 @@
+What is typed in a field of the ribbon or a pane is saved without Enter; keys of the chart data window.
+
+- Typed text (ui app/typed_text.rs, new): these fields hand their text over when they are left or on Enter. A save by key or button came before that: a chart
+  title just typed was not in the file, and the window said that nothing was unsaved. Now a command that writes the presentation, takes it out of the window
+  or covers it (file.*, show.*, Save As, Export, Print, the File page) waits a frame, in which the focused field hands its text over as leaving it would do
+  (craft-libs `focus::commit_typed`). The field keeps the focus. Until then `has_unsaved_changes` is true: for the page (web host.rs), the title bar, New and
+  Open. One place serves all fields, as the framework knows which one holds text its app lacks (`focus::typed`). The zoom level's field is left out, the
+  property fields of the File page have a draft of their own (backstage/info.rs), a dialog's text is the dialog's until it is answered. Escape drops the text as before.
+- Chart data window (ui dialogs/chart_data.rs): Delete empties the selected cells. Escape closes the window as Cancel does (craft-libs 0003); in a cell being
+  typed in, the first one takes the typing back.
+- Tests: ui typed_text_tests.rs (one types in every field of the ribbon and the panes and compares Ctrl+S with leaving the field), dialogs/chart_data/tests.rs.
+
+---
+diff --git a/apps/deckcraft-web/src/host.rs b/apps/deckcraft-web/src/host.rs
+index 1ca5ff579ce1cdae6c885eae34adaff0a2ce5dd7..dc73c65fbe30749b63b4589fefe295f9dcee0b92 100644
+--- a/apps/deckcraft-web/src/host.rs
++++ b/apps/deckcraft-web/src/host.rs
+@@ -78,7 +78,7 @@ impl Bridge {
+         if app.take_replaced() {
+             crate::files::post_replaced();
+         }
+-        self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
++        self.host.post_dirty(app.has_unsaved_changes());
+     }
+ 
+     /// Hear `deckcraft:open`, `gpv:saved` and `gpv:unsaved` and queue them for the next frame.
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index f63213648b2d1b470d623d320ba2a2bb8fa013ae..038b09ac041028a464a2c5b8d306aa926e678053 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -28,6 +28,7 @@ mod input;
+ mod keys;
+ pub(crate) mod picked_font;
+ mod playback;
++pub(crate) mod typed_text;
+ 
+ pub(crate) use commands::GRID_SPACING_RANGE;
+ pub(crate) use control::AgentInput;
+@@ -196,6 +197,7 @@ impl SlideApp {
+             selection_ime: Default::default(),
+             waiting_paste: None,
+             picked_font: None,
++            typed_text: Default::default(),
+             to_new_slide: false,
+             last_fill: json!("accent1"),
+             last_outline: json!("tx1"),
+@@ -253,7 +255,7 @@ impl SlideApp {
+ 
+     /// Holds the close request until dirty presentations have passed the closing guard.
+     pub fn close_decision(&mut self) -> embed::CloseDecision {
+-        let dirty: Vec<_> = self.session.documents().iter().filter(|doc| doc.is_dirty()).map(|doc| doc.uid).collect();
++        let dirty = self.unsaved_documents();
+         if !dirty.is_empty() && !self.quit_allowed() {
+             if self.dialogs.closing.is_none() {
+                 self.show = None;
+@@ -396,6 +398,8 @@ impl SlideApp {
+         }
+         #[cfg(target_arch = "wasm32")]
+         let _ = raw;
++        self.note_typed_text(ctx);
++        self.run_after_typed_text(ctx);
+         embed::before_input(ctx, |output| {
+             for fired in &output.fired {
+                 self.fire(ctx, fired);
+@@ -432,6 +436,7 @@ impl SlideApp {
+     }
+ 
+     fn logic_pass(&mut self, ctx: &egui::Context) {
++        self.note_typed_text(ctx);
+         if !Self::root_viewport_admitted(ctx) {
+             return;
+         }
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 76e1a01f48f3ee2cdb15300c1311f4d5cc4fe1aa..dbfe08b65037f3b21a8b2f1bc8e289c3ca754371 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -415,6 +415,14 @@ impl SlideApp {
+         } else {
+             id
+         };
++        if self.waits_for_typed_text(ctx, id, fired) {
++            return;
++        }
++        self.run_fired(ctx, id, fired);
++    }
++
++    /// Runs a command that [`Self::fire`] let through.
++    pub(super) fn run_fired(&mut self, ctx: &egui::Context, id: &str, fired: &Fired) {
+         match id {
+             "edit.paste" | "edit.pasteText" if !["text", "html"].iter().any(|key| fired.command.params.get(*key).is_some()) => {
+                 let how = if id == "edit.pasteText" { PasteAs::Text } else { PasteAs::Copied };
+diff --git a/crates/ui-egui/src/app/files/page_saves.rs b/crates/ui-egui/src/app/files/page_saves.rs
+index 74a351a9b5784eb38db273326d63594e695d904d..74e85278c16b16a30d6c457cff7bf41bd9afca21 100644
+--- a/crates/ui-egui/src/app/files/page_saves.rs
++++ b/crates/ui-egui/src/app/files/page_saves.rs
+@@ -127,7 +127,8 @@ impl SlideApp {
+     /// the open presentation. A save of just these changes that is on its way is waited for instead.
+     pub(crate) fn replace_presentation(&mut self, next: Replacement) {
+         self.drop_replacement();
+-        let Some((uid, doc)) = self.session.documents().iter().find(|d| d.is_dirty()).map(|d| (d.uid, d.doc.clone())) else {
++        let unsaved = self.unsaved_documents();
++        let Some((uid, doc)) = self.session.documents().iter().find(|d| unsaved.contains(&d.uid)).map(|d| (d.uid, d.doc.clone())) else {
+             self.put_in_place(next);
+             return;
+         };
+@@ -146,7 +147,7 @@ impl SlideApp {
+             return;
+         }
+         let Some(waiting) = &self.page_saves.waiting else { return };
+-        let unsaved = self.session.documents().iter().find(|d| d.is_dirty()).map(|d| d.uid);
++        let unsaved = self.unsaved_documents().first().copied();
+         if waiting.after_save && unsaved.is_some_and(|uid| self.page_saves.on_its_way(uid)) {
+             return;
+         }
+diff --git a/crates/ui-egui/src/app/typed_text.rs b/crates/ui-egui/src/app/typed_text.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff7a8c7ef818328f910821005482f777df7bd9b7
+--- /dev/null
++++ b/crates/ui-egui/src/app/typed_text.rs
+@@ -0,0 +1,82 @@
++//! What is typed in a field of the ribbon or a pane is part of the presentation, also before the field is left.
++//!
++//! These fields hand their text over when they are left or on Enter. A save by key or button came before that: the file was
++//! written without the text and the window said that nothing was unsaved. So every command that writes the presentation, takes
++//! it out of the window or puts a page over it has the field hand its text over first, as leaving it would do, and until then
++//! the presentation counts as unsaved. The field keeps the focus: typing goes on in it after Ctrl+S. Escape still drops the text.
++
++use craft::ui::runtime::commands::Fired;
++use craft::ui::runtime::focus;
++use egui::{Context, Id};
++
++use super::SlideApp;
++
++#[derive(Default)]
++pub(crate) struct TypedText {
++    /// A field holds text the presentation lacks, as the last pass left it.
++    held: bool,
++    /// The zoom level's field. What is typed there is not the presentation's.
++    zoom_field: Option<Id>,
++    /// What waits for the field, which hands its text over in this frame's pass.
++    waiting: Vec<(String, Fired)>,
++}
++
++/// Whether the command writes the presentation, takes it out of the window or hides the field, which would drop its text.
++fn takes_the_presentation(id: &str) -> bool {
++    id.starts_with("file.")
++        || id.starts_with("show.")
++        || matches!(id, "app.saveAsDialog" | "app.exportDialog" | "app.print" | "app.home" | "app.backstage" | "app.openDialog" | "app.closePresentation")
++}
++
++impl TypedText {
++    pub(crate) fn offer_zoom_field(&mut self, field: Id) {
++        self.zoom_field = Some(field);
++    }
++}
++
++impl SlideApp {
++    /// Before each frame's input and its report to the page.
++    pub(super) fn note_typed_text(&mut self, ctx: &Context) {
++        self.typed_text.held = focus::typed(ctx).is_some_and(|field| self.typed_text.zoom_field != Some(field));
++    }
++
++    /// Whether the window holds changes that no file has, what is typed in a field included.
++    pub fn has_unsaved_changes(&self) -> bool {
++        !self.unsaved_documents().is_empty()
++    }
++
++    pub(crate) fn unsaved_documents(&self) -> Vec<u64> {
++        let typed = self.typed_text.held || self.backstage.as_ref().is_some_and(crate::backstage::Backstage::holds_typed_text);
++        let active = self.session.active().filter(|_| typed).map(|doc| doc.uid);
++        self.session.documents().iter().filter(|doc| doc.is_dirty() || Some(doc.uid) == active).map(|doc| doc.uid).collect()
++    }
++
++    /// Whether `fired` waits for a field to hand its text over. What was fired behind it waits too, so the order stays.
++    pub(super) fn waits_for_typed_text(&mut self, ctx: &Context, id: &str, fired: &Fired) -> bool {
++        if takes_the_presentation(id) {
++            crate::backstage::take_typed_text(self);
++        }
++        if self.typed_text.waiting.is_empty() && !(takes_the_presentation(id) && self.typed_text.held) {
++            return false;
++        }
++        focus::commit_typed(ctx);
++        self.typed_text.waiting.push((id.to_owned(), fired.clone()));
++        ctx.request_repaint();
++        true
++    }
++
++    /// Runs what waited, in the frame after the one in which the field handed its text over. A font picked by it applies
++    /// once its file has come.
++    pub(super) fn run_after_typed_text(&mut self, ctx: &Context) {
++        if self.typed_text.waiting.is_empty() {
++            return;
++        }
++        if self.picked_font.is_some() {
++            ctx.request_repaint();
++            return;
++        }
++        for (id, fired) in std::mem::take(&mut self.typed_text.waiting) {
++            self.run_fired(ctx, &id, &fired);
++        }
++    }
++}
+diff --git a/crates/ui-egui/src/backstage.rs b/crates/ui-egui/src/backstage.rs
+index 7d105f47ea0d19ad623c89d098d93a7c2a481180..62550fc0d47b6c0745876f436cc14f5a8924a71a 100644
+--- a/crates/ui-egui/src/backstage.rs
++++ b/crates/ui-egui/src/backstage.rs
+@@ -23,6 +23,7 @@ pub(crate) mod print;
+ pub use files::split_path;
+ use files::{home, new_page, open_page};
+ pub use info::SAVE_TYPES;
++pub(crate) use info::take_typed_text;
+ use info::{PROPERTIES, about, commit_props, info, save_as};
+ use print::{export, print};
+ pub use print::{print_page_size, print_params, print_slides};
+@@ -191,6 +192,8 @@ pub struct Backstage {
+     pub query: String,
+     /// Info: property drafts while a field is being edited.
+     props: Vec<String>,
++    /// Info: one of them differs from the presentation.
++    props_typed: bool,
+     /// Which slides the print preview and output include.
+     pub print_scope: PrintScope,
+     /// A one-based slide range when the scope is custom.
+@@ -232,6 +235,7 @@ impl Backstage {
+             focus_shown: false,
+             query: String::new(),
+             props: vec![String::new(); PROPERTIES.len()],
++            props_typed: false,
+             print_scope: PrintScope::All,
+             print_range: String::new(),
+             print_layout: "slides",
+diff --git a/crates/ui-egui/src/backstage/info.rs b/crates/ui-egui/src/backstage/info.rs
+index af5b5988863ff017bfd9f1c912414b23c8a3e466..c98c6ad67cffd40aefe5bb42b388c391bb252c1d 100644
+--- a/crates/ui-egui/src/backstage/info.rs
++++ b/crates/ui-egui/src/backstage/info.rs
+@@ -125,6 +125,7 @@ pub(super) fn info(app: &mut SlideApp, ui: &mut Ui, _cx: &mut BodyCx<'_>, bs: &m
+                     }
+                     readout(ui, tl!("Slides"), v.get("slides").and_then(Value::as_u64).unwrap_or(0).to_string());
+                     readout(ui, tl!("Hidden slides"), v.get("hiddenSlides").and_then(Value::as_u64).unwrap_or(0).to_string());
++                    let typed_before = std::mem::take(&mut bs.props_typed);
+                     for (i, (key, label, hint)) in PROPERTIES.iter().enumerate() {
+                         let saved = props.get(*key).and_then(Value::as_str).unwrap_or("").to_string();
+                         let Some(draft) = bs.props.get_mut(i) else { continue };
+@@ -138,9 +139,14 @@ pub(super) fn info(app: &mut SlideApp, ui: &mut Ui, _cx: &mut BodyCx<'_>, bs: &m
+                             } else if !focus::is_focused(ui.ctx(), response.response.id) && *draft != saved {
+                                 draft.clone_from(&saved);
+                                 ui.ctx().request_repaint();
++                            } else if *draft != saved {
++                                bs.props_typed = true;
+                             }
+                         });
+                     }
++                    if bs.props_typed != typed_before {
++                        ui.ctx().request_repaint();
++                    }
+                     readout(ui, tl!("Location"), path.clone().unwrap_or_else(|| tl!("Not saved yet").into()));
+                 })
+             });
+@@ -148,6 +154,22 @@ pub(super) fn info(app: &mut SlideApp, ui: &mut Ui, _cx: &mut BodyCx<'_>, bs: &m
+     });
+ }
+ 
++impl Backstage {
++    /// Whether a property field holds text that the presentation lacks.
++    pub(crate) fn holds_typed_text(&self) -> bool {
++        self.page == Page::Info && self.props_typed
++    }
++}
++
++/// Has the open File page hand over what is typed in its fields.
++pub(crate) fn take_typed_text(app: &mut SlideApp) {
++    // (Before the page was drawn its fields are empty.)
++    if let Some(bs) = app.backstage.take_if(|bs| bs.holds_typed_text()) {
++        commit_props(app, &bs);
++        app.backstage = Some(bs);
++    }
++}
++
+ /// Commits what the Info page's property fields hold and the presentation does not: a side-menu
+ /// action such as Save runs before the field that is being left is drawn again (#422).
+ pub(super) fn commit_props(app: &mut SlideApp, bs: &Backstage) {
+diff --git a/crates/ui-egui/src/dialogs/chart_data.rs b/crates/ui-egui/src/dialogs/chart_data.rs
+index 1c5ac6ea0d24a771f7229b4f2575c37e0a354297..912e1be983cdb66d7540f005747e03547ca3afe0 100644
+--- a/crates/ui-egui/src/dialogs/chart_data.rs
++++ b/crates/ui-egui/src/dialogs/chart_data.rs
+@@ -188,6 +188,17 @@ pub(crate) fn open(app: &crate::SlideApp, ctx: &egui::Context, _params: &Value)
+                     changed |= *cell != edit.text;
+                     cell.clone_from(&edit.text);
+                 }
++                if out.edits.iter().any(|edit| matches!(edit, GridEdit::Clear)) {
++                    for range in editor.grid.selection.ranges() {
++                        let (top, bottom) = (range.first.min(range.last) as usize, range.first.max(range.last) as usize);
++                        for row in model.cells.iter_mut().take(bottom + 1).skip(top) {
++                            for cell in row.iter_mut().take(range.columns.end as usize).skip(range.columns.start as usize) {
++                                changed |= !cell.is_empty();
++                                cell.clear();
++                            }
++                        }
++                    }
++                }
+                 if !craft::ui::runtime::measure::active(ui.ctx()) {
+                     editor.stage_draft(lead_before, &out, &model.cells, fields);
+                 }
+diff --git a/crates/ui-egui/src/dialogs/chart_data/tests.rs b/crates/ui-egui/src/dialogs/chart_data/tests.rs
+index b6f6d5b1121b35353fcfb78890f444c3c66dcae0..2304d434f0596c5a182d0b15335f0e4b14fe79a8 100644
+--- a/crates/ui-egui/src/dialogs/chart_data/tests.rs
++++ b/crates/ui-egui/src/dialogs/chart_data/tests.rs
+@@ -233,3 +233,78 @@ fn chart_data_automation_refusal_keeps_the_draft_and_cancel_discards_the_replace
+     press(&mut h, "Cancel");
+     assert_eq!(active_values(&h), ORIGINAL);
+ }
++
++fn is_open(h: &Harness<'_, SlideApp>) -> bool {
++    crate::dialogs::open_keys(&h.ctx).iter().any(|key| key == "chartData")
++}
++
++fn select(h: &mut Harness<'_, SlideApp>, value: &str) {
++    h.get_by_role_and_label(Role::Dialog, "Chart Data").get_by_role_and_label(Role::GridCell, value).click();
++    h.run_steps(2);
++}
++
++fn tap(h: &mut Harness<'_, SlideApp>, key: egui::Key) {
++    h.key_press(key);
++    h.run_steps(3);
++}
++
++/// The bug this prevents: only the buttons closed the window. Escape in a cell being typed in takes the typing back first.
++#[test]
++fn chart_data_escape_closes_the_window_as_cancel_does() {
++    for changed in [false, true] {
++        for selected in [false, true] {
++            let mut h = harness();
++            open(&mut h);
++            if changed {
++                draft(&mut h, "50.5", "7");
++                tap(&mut h, egui::Key::Enter);
++                assert!(is_open(&h));
++            }
++            if selected {
++                select(&mut h, "30.2");
++            }
++            tap(&mut h, egui::Key::Escape);
++            assert!(!is_open(&h), "changed: {changed}, a cell selected: {selected}");
++            assert_eq!(active_values(&h), ORIGINAL);
++        }
++    }
++}
++
++/// The bug this prevents: Delete did nothing in the sheet, only Backspace emptied a cell.
++#[test]
++fn chart_data_delete_empties_the_selected_cell() {
++    let mut h = harness();
++    open(&mut h);
++    select(&mut h, "30.2");
++    tap(&mut h, egui::Key::Delete);
++    press(&mut h, "OK");
++    assert_eq!(active_values(&h), [Some(50.5), None, Some(19.3)]);
++}
++
++/// The press on OK ends the composition: what is being spelled in a cell is in the chart. (These tests
++/// have no font with Hangul.)
++#[test]
++fn chart_data_ok_keeps_the_open_syllable() {
++    let mut h = harness();
++    open(&mut h);
++    select(&mut h, "Juniper");
++    for ime in [egui::ImeEvent::Preedit { text: "o".into(), active_range_chars: None }, egui::ImeEvent::Preedit { text: "or".into(), active_range_chars: None }] {
++        h.input_mut().events.push(egui::Event::Ime(ime));
++        h.run_steps(1);
++    }
++    let pos = h.get_by_role_and_label(Role::Dialog, "Chart Data").get_by_role_and_label(Role::Button, "OK").rect().center();
++    let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
++    h.input_mut().events.push(egui::Event::PointerMoved(pos));
++    h.run_steps(1);
++    h.input_mut().events.extend([press(true), egui::Event::Ime(egui::ImeEvent::Commit("or".into()))]);
++    h.run_steps(1);
++    h.input_mut().events.push(press(false));
++    h.run_steps(3);
++    assert!(!is_open(&h));
++    let doc = h.state().session.active().unwrap().doc.clone();
++    let categories = doc.slides.iter().flat_map(|slide| &slide.shapes).find_map(|shape| match &shape.kind {
++        deckcraft_model::ShapeKind::Chart(chart) => Some(chart.categories.clone()),
++        _ => None,
++    });
++    assert_eq!(categories.unwrap()[0], "or");
++}
+diff --git a/crates/ui-egui/src/everyday_tests.rs b/crates/ui-egui/src/everyday_tests.rs
+index 965bd0c5b94adafd59744e870c1d3a94118d005c..617d1954776bf40e17d036ce011b611cbde8fc91 100644
+--- a/crates/ui-egui/src/everyday_tests.rs
++++ b/crates/ui-egui/src/everyday_tests.rs
+@@ -15,13 +15,13 @@ fn button(h: &mut App, pos: Pos2, pressed: bool) {
+ }
+ 
+ /// The frames in which keys still wait behind a click (`AfterClick`).
+-fn settle(h: &mut App) {
++pub(crate) fn settle(h: &mut App) {
+     for _ in 0..4 {
+         frame(h, []);
+     }
+ }
+ 
+-fn click(h: &mut App, pos: Pos2) {
++pub(crate) fn click(h: &mut App, pos: Pos2) {
+     // Far enough from the last click not to be a double click with it.
+     h.input_mut().time = Some(h.ctx.input(|input| input.time) + 2.0);
+     button(h, pos, true);
+@@ -43,12 +43,12 @@ fn on_screen(h: &App, x: f64, y: f64) -> Pos2 {
+     h.state().canvas_view.to_screen(craft::behavior::kurbo::Point::new(x, y))
+ }
+ 
+-fn field(h: &App, name: &str, roles: &[Role]) -> Pos2 {
++pub(crate) fn field(h: &App, name: &str, roles: &[Role]) -> Pos2 {
+     h.get_all_by_label(name).find(|node| roles.contains(&node.accesskit_node().role())).unwrap_or_else(|| panic!("no field {name}")).rect().center()
+ }
+ 
+ /// The deck as the app saves it, read again.
+-fn saved(h: &App) -> deckcraft_model::Presentation {
++pub(crate) fn saved(h: &App) -> deckcraft_model::Presentation {
+     let bytes = deckcraft_engine::cmd::file::save_bytes(&h.state().session.active().unwrap().doc, "pptx").unwrap();
+     let mut read = deckcraft_engine::Session::default();
+     read.execute("file.openBytes", &json!({"name": "saved.pptx", "data": deckcraft_engine::cmd::base64_encode(&bytes)})).unwrap();
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index f4546fc39086d53a1758737b711254de6198a079..88b619f6f4c2e199bc3c15cd5ee115795f2657be 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -221,6 +221,8 @@ pub struct SlideApp {
+     pub(crate) waiting_paste: Option<app::clipboard::PasteAs>,
+     /// A picked font whose file is still being read (`app::picked_font`).
+     pub(crate) picked_font: Option<app::picked_font::PickedFont>,
++    /// Commands that wait for the text in a field (`app::typed_text`).
++    pub(crate) typed_text: app::typed_text::TypedText,
+     /// A slide was added since the last pass: typing goes to it, also out of the speaker notes.
+     pub(crate) to_new_slide: bool,
+     /// Shape Fill's last command colour, initially Accent 1.
+@@ -320,6 +322,8 @@ mod composition_tests;
+ #[cfg(test)]
+ mod everyday_tests;
+ #[cfg(test)]
++mod typed_text_tests;
++#[cfg(test)]
+ mod document_keyboard_tests;
+ #[cfg(test)]
+ mod ime_tests;
+diff --git a/crates/ui-egui/src/ribbon/title_bar.rs b/crates/ui-egui/src/ribbon/title_bar.rs
+index 34775b9df199e6b4b5a5fd271061e5f6fc53e217..bf821941b10d55219996216649a08e52545999ca 100644
+--- a/crates/ui-egui/src/ribbon/title_bar.rs
++++ b/crates/ui-egui/src/ribbon/title_bar.rs
+@@ -14,7 +14,7 @@ use crate::icons::Icon;
+ /// Shows the document title and command bars using the host's window frame.
+ pub fn title_bar(app: &mut SlideApp, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
+     let text = app.session.active().map(|doc| doc.title().to_string()).unwrap_or_else(|| "Deckvisor".into());
+-    let dirty = app.session.active().is_some_and(|doc| doc.is_dirty());
++    let dirty = app.session.active().is_some_and(|doc| app.unsaved_documents().contains(&doc.uid));
+     let title = if dirty { Title::unsaved(text).mark(UnsavedMark::Edited) } else { Title::new(text) };
+     let dark = app.ui.brightness == crate::state::Brightness::Dark;
+     let mut switch_appearance = false;
+diff --git a/crates/ui-egui/src/status.rs b/crates/ui-egui/src/status.rs
+index abaae542936a40aa31af3b37b9cf746c46ed11d1..4f851644b76d4c6c9e55e23304d3433ef5839a16 100644
+--- a/crates/ui-egui/src/status.rs
++++ b/crates/ui-egui/src/status.rs
+@@ -189,6 +189,7 @@ fn controls(app: &mut SlideApp, ui: &mut Ui, env: &Env, words: &StatusWords, doc
+     }
+     IconButton::command(Icon::ZoomIn.id(), "view.zoomIn").label(words.zoom_in.clone()).show(ui);
+     let field = ZoomField::new(words.zoom_level.clone(), Some(app.canvas_view), document).show(ui);
++    app.typed_text.offer_zoom_field(field.response.id);
+     if let Some(view) = field.view.landed() {
+         app.canvas_view = *view;
+         app.ui.zoom = Some(view.zoom as f32);
+diff --git a/crates/ui-egui/src/typed_text_tests.rs b/crates/ui-egui/src/typed_text_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2da91a8cdb461022bd70d894b0a87ce3b53574ae
+--- /dev/null
++++ b/crates/ui-egui/src/typed_text_tests.rs
+@@ -0,0 +1,377 @@
++//! What is typed in a field of the ribbon or a pane is saved without Enter, and counts as unsaved while it is typed.
++#![allow(clippy::unwrap_used, clippy::expect_used)]
++
++use std::sync::Arc;
++
++use craft::host::ScriptedFiles;
++use deckcraft_model::{Presentation, ShapeKind};
++use egui::accesskit::Role;
++use egui::{Event, ImeEvent, Key, Modifiers, PointerButton, Pos2};
++use egui_kittest::Harness;
++use egui_kittest::kittest::{NodeT, Queryable};
++use serde_json::json;
++
++use crate::composition_tests::{App, frame, key, run};
++use crate::everyday_tests::{click, field, settle};
++use crate::{Services, Session};
++
++const CTRL_SHIFT: Modifiers = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
++
++/// A window whose saves go to the page: the deck in it and the files the page wrote.
++fn page() -> (App, Arc<ScriptedFiles>) {
++    let files = Arc::new(ScriptedFiles::new().in_browser().hosted().saving_suggested());
++    let installed = files.clone();
++    let builder = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).allow_missing_glyphs();
++    let mut h = crate::test_harness::harness_with(Session::with_new(), Services::default(), builder, move |platform| {
++        platform.host = platform.host.with_files(installed)
++    });
++    h.run_steps(3);
++    (h, files)
++}
++
++/// The deck in the file written last, and how many were written.
++fn written(files: &ScriptedFiles) -> (usize, Option<Presentation>) {
++    let paths = files.written();
++    let doc = paths.last().map(|path| {
++        let mut read = Session::default();
++        let data = deckcraft_engine::cmd::base64_encode(&files.file(path).unwrap());
++        read.execute("file.openBytes", &json!({"name": "saved.pptx", "data": data})).unwrap();
++        (*read.active().unwrap().doc).clone()
++    });
++    (paths.len(), doc)
++}
++
++fn save(h: &mut App) {
++    key(h, Key::S, Modifiers::COMMAND);
++    settle(h);
++}
++
++fn tab(h: &mut App, name: &str) {
++    let tab = h.get_by_role_and_label(Role::Tab, name).rect().center();
++    click(h, tab);
++}
++
++/// A window with a chart that has the title "원본", saved, with the Chart Design tab open.
++fn chart() -> (App, Arc<ScriptedFiles>) {
++    let (mut h, files) = page();
++    run(&mut h, "insert.chart", json!({"type": "columnClustered"}));
++    let id = h.state().session.active().unwrap().selection.shapes[0];
++    run(&mut h, "chart.options", json!({"id": id.0, "title": "원본"}));
++    h.run_steps(3);
++    tab(&mut h, "Chart Design");
++    save(&mut h);
++    assert!(!h.state().has_unsaved_changes());
++    (h, files)
++}
++
++fn chart_title(doc: &Presentation) -> Option<String> {
++    doc.slides[0].shapes.iter().find_map(|shape| match &shape.kind {
++        ShapeKind::Chart(chart) => Some(chart.title.clone()),
++        _ => None,
++    })?
++}
++
++/// Types "한글" up to the last syllable, which stays open.
++fn type_open(h: &mut App) {
++    for (text, commit) in [("ㅎ", false), ("하", false), ("한", true), ("ㄱ", false), ("그", false), ("글", false)] {
++        let ime = if commit { ImeEvent::Commit(text.into()) } else { ImeEvent::Preedit { text: text.into(), active_range_chars: None } };
++        frame(h, [Event::Ime(ime)]);
++    }
++}
++
++/// What the browser reports when a key or a press ends the composition, ahead of that key or press.
++fn end_composition(h: &mut App) {
++    frame(h, [Event::Ime(ImeEvent::Commit("글".into()))]);
++}
++
++/// A click that ends the composition: the browser reports the press first, and the syllable behind it.
++fn click_while_composing(h: &mut App, pos: Pos2) {
++    h.input_mut().time = Some(h.ctx.input(|input| input.time) + 2.0);
++    let press = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
++    frame(h, [Event::PointerMoved(pos)]);
++    frame(h, [press(true), Event::Ime(ImeEvent::Commit("글".into()))]);
++    frame(h, [press(false)]);
++    settle(h);
++}
++
++/// Puts "한글" in the place of the text in the field at `at`.
++fn type_over(h: &mut App, at: Pos2) {
++    click(h, at);
++    key(h, Key::A, Modifiers::COMMAND);
++    type_open(h);
++    end_composition(h);
++}
++
++/// The bug this prevents: a chart title typed without Enter was not in the file, and the window said nothing was unsaved.
++#[test]
++fn a_typed_chart_title_is_saved_without_enter() {
++    for how in ["Ctrl+S", "Save button", "Ctrl+Shift+S", "File page"] {
++        let (mut h, files) = chart();
++        let before = written(&files).0;
++        let at = field(&h, "Chart Title", &[Role::TextInput]);
++        click(&mut h, at);
++        assert!(!h.state().has_unsaved_changes(), "the field only has the focus");
++        key(&mut h, Key::A, Modifiers::COMMAND);
++        frame(&mut h, [Event::Ime(ImeEvent::Preedit { text: "ㅎ".into(), active_range_chars: None })]);
++        h.run_steps(1);
++        assert!(h.state().has_unsaved_changes(), "one letter, still composing");
++        type_open(&mut h);
++        end_composition(&mut h);
++        assert_eq!(chart_title(&h.state().session.active().unwrap().doc).as_deref(), Some("원본"), "it waits for the field to be left");
++        match how {
++            "Ctrl+S" => save(&mut h),
++            "Ctrl+Shift+S" => {
++                key(&mut h, Key::S, CTRL_SHIFT);
++                settle(&mut h);
++            }
++            "Save button" => {
++                let button = h.get_by_role_and_label(Role::Button, "Save").rect().center();
++                click(&mut h, button);
++            }
++            _ => {
++                tab(&mut h, "File");
++                let button = h.get_all_by_label("Save").last().unwrap().rect().center();
++                click(&mut h, button);
++            }
++        }
++        h.run_steps(3);
++        let (count, doc) = written(&files);
++        assert_eq!((count, chart_title(&doc.unwrap()).as_deref()), (before + 1, Some("한글")), "{how}");
++        assert!(!h.state().has_unsaved_changes(), "{how}");
++    }
++}
++
++/// The field keeps the focus after Ctrl+S: what is typed on goes on in it, not over the chart.
++#[test]
++fn typing_goes_on_in_the_field_after_a_save() {
++    let (mut h, files) = chart();
++    let at = field(&h, "Chart Title", &[Role::TextInput]);
++    type_over(&mut h, at);
++    save(&mut h);
++    type_open(&mut h);
++    end_composition(&mut h);
++    save(&mut h);
++    let (_, doc) = written(&files);
++    assert_eq!(chart_title(&doc.unwrap()).as_deref(), Some("한글한글"));
++}
++
++#[test]
++fn escape_still_drops_the_typed_text() {
++    let (mut h, files) = chart();
++    let at = field(&h, "Chart Title", &[Role::TextInput]);
++    type_over(&mut h, at);
++    assert!(h.state().has_unsaved_changes());
++    key(&mut h, Key::Escape, Modifiers::NONE);
++    settle(&mut h);
++    assert!(!h.state().has_unsaved_changes(), "nothing is typed any more");
++    save(&mut h);
++    let (_, doc) = written(&files);
++    assert_eq!(chart_title(&doc.unwrap()).as_deref(), Some("원본"));
++}
++
++/// A window with something selected, the ribbon tabs and the pane that belong to it.
++type Scene = (&'static str, fn(&mut App), &'static [&'static str], &'static [&'static str]);
++
++fn text_box(h: &mut App) {
++    run(h, "insert.textBox", json!({"rect": [100, 100, 200, 60], "text": "가나"}));
++    run(h, "shape.fill", json!({"color": "#FF0000"}));
++    run(h, "shape.line", json!({"color": "#0000FF", "width": 3}));
++}
++
++const SCENES: [Scene; 5] = [
++    ("text box", text_box, &["Home", "Shape Format", "Design", "Transitions", "Animations", "Slide Show", "View"], &["format", "size", "background", "animation", "selection", "comments", "notes"]),
++    ("chart", |h| drop(run(h, "insert.chart", json!({"type": "columnClustered", "title": "원본"}))), &["Chart Design"], &["format"]),
++    ("table", |h| drop(run(h, "insert.table", json!({"rows": 2, "cols": 2}))), &["Layout", "Table Design"], &["format"]),
++    ("diagram", |h| drop(run(h, "insert.smartArt", json!({}))), &["Home"], &["smartart"]),
++    ("outline", |h| drop(run(h, "view.outline", json!({}))), &["Review"], &[]),
++];
++
++fn scene(set_up: fn(&mut App), tab: &str, pane: &str) -> (App, Arc<ScriptedFiles>) {
++    let (mut h, files) = page();
++    let title = h.state().session.active().unwrap().doc.slides[0].shapes[0].id.0;
++    run(&mut h, "text.set", json!({"id": title, "text": "제목"}));
++    set_up(&mut h);
++    h.state_mut().ui.tab = tab.to_owned();
++    match pane {
++        "" => {}
++        "notes" => h.state_mut().ui.notes = true,
++        "size" => {
++            h.state_mut().ui.format_tab = "size".into();
++            run(&mut h, "view.pane", json!({"pane": "format"}));
++        }
++        pane => drop(run(&mut h, "view.pane", json!({"pane": pane}))),
++    }
++    h.run_steps(3);
++    save(&mut h);
++    (h, files)
++}
++
++fn text_fields(h: &App) -> Vec<(String, Role, Pos2)> {
++    let roles = [Role::TextInput, Role::MultilineTextInput, Role::SearchInput, Role::SpinButton, Role::EditableComboBox, Role::ComboBox];
++    let mut found: Vec<_> = h
++        .root()
++        .children_recursive()
++        .filter(|node| roles.contains(&node.accesskit_node().role()) && !node.accesskit_node().is_disabled())
++        .filter(|node| node.rect().is_positive() && node.rect().bottom() < 900.0 && node.rect().right() < 1600.0)
++        .map(|node| (node.accesskit_node().label().unwrap_or_default(), node.accesskit_node().role(), node.rect().center()))
++        .collect();
++    found.sort_by(|a, b| a.2.x.total_cmp(&b.2.x).then(a.2.y.total_cmp(&b.2.y)));
++    found
++}
++
++/// Every field of the ribbon and the panes: what leaving it would write is in the file after Ctrl+S, and only that counts as
++/// unsaved while it is typed.
++#[test]
++fn every_field_is_saved_as_leaving_it_would_write_it() {
++    let (mut wrong, mut written_ones, mut others) = (Vec::new(), Vec::new(), Vec::new());
++    for (name, set_up, tabs, panes) in SCENES {
++        let places: Vec<(&str, &str)> = tabs.iter().map(|tab| (*tab, "")).chain(panes.iter().map(|pane| (tabs[0], *pane))).collect();
++        let mut seen = std::collections::BTreeSet::new();
++        for (tab, pane) in places {
++            let fields = text_fields(&scene(set_up, tab, pane).0);
++            for (label, role, at) in fields {
++                if !seen.insert((label.clone(), at.x as i32, at.y as i32)) {
++                    continue;
++                }
++                let what = format!("{name} / {tab} / {pane} / {label} ({role:?})");
++                let typed = if role == Role::SpinButton { "3" } else { "한글" };
++                let mut ends = Vec::new();
++                for leaves in [true, false] {
++                    let (mut h, files) = scene(set_up, tab, pane);
++                    let before = h.state().session.active().unwrap().doc.clone();
++                    click(&mut h, at);
++                    if h.state().session.active().is_none_or(|doc| doc.doc != before) {
++                        break; // a list, or a slide of the outline
++                    }
++                    key(&mut h, Key::A, Modifiers::COMMAND);
++                    frame(&mut h, [Event::Text(typed.into())]);
++                    h.run_steps(2);
++                    let unsaved = h.state().has_unsaved_changes();
++                    if leaves {
++                        h.ctx.memory_mut(|memory| memory.focused().map(|id| memory.surrender_focus(id)));
++                        h.run_steps(3);
++                        let after = h.state().session.active().unwrap().doc.clone();
++                        ends.push((unsaved, after != before, after));
++                    } else {
++                        save(&mut h);
++                        h.run_steps(2);
++                        let after = h.state().session.active().unwrap().doc.clone();
++                        ends.push((unsaved, !h.state().has_unsaved_changes(), after));
++                        assert!(written(&files).0 >= 2, "{what}");
++                    }
++                }
++                let [(unsaved, writes, left), (_, clean, saved)] = &ends[..] else { continue };
++                // (A chart or a table has no line whose transparency could change.)
++                let without_effect = label == "Transparency" && !writes;
++                if unsaved != writes && !without_effect || !clean || left != saved {
++                    wrong.push(format!("{what}: unsaved {unsaved}, writes {writes}, clean {clean}, same {}", left == saved));
++                }
++                if *writes { written_ones.push(what) } else { others.push(what) }
++            }
++        }
++    }
++    eprintln!("WRITES {written_ones:#?}\nOTHERS {others:#?}\nWRONG {wrong:#?}");
++    assert!(wrong.is_empty(), "{wrong:#?}");
++    assert!(written_ones.len() >= 10, "{written_ones:#?}");
++}
++
++#[test]
++fn a_typed_alt_text_is_saved_without_enter() {
++    let (mut h, files) = scene(text_box, "Home", "format");
++    h.state_mut().ui.format_tab = "size".into();
++    // (The field may lie below the window's edge.)
++    h.set_size(egui::vec2(1600.0, 1800.0));
++    h.run_steps(3);
++    let at = field(&h, "Alt text", &[Role::TextInput, Role::MultilineTextInput]);
++    type_over(&mut h, at);
++    assert!(h.state().has_unsaved_changes());
++    save(&mut h);
++    let doc = written(&files).1.unwrap();
++    assert!(doc.slides[0].shapes.iter().any(|shape| shape.descr == "한글"), "{:?}", doc.slides[0].shapes.iter().map(|s| &s.descr).collect::<Vec<_>>());
++    assert!(!h.state().has_unsaved_changes());
++}
++
++/// The document's properties on the File page keep their draft in the page.
++#[test]
++fn a_typed_property_is_saved_without_enter() {
++    let (mut h, files) = chart();
++    run(&mut h, "app.backstage", json!({"page": "info"}));
++    h.run_steps(3);
++    let at = h.get_by_role_and_label(Role::TextInput, "Author").rect().center();
++    type_over(&mut h, at);
++    assert!(h.state().has_unsaved_changes());
++    save(&mut h);
++    assert_eq!(written(&files).1.unwrap().props.author, "한글");
++    assert!(!h.state().has_unsaved_changes());
++}
++
++/// The bug this prevents: New threw away the title just typed without asking.
++#[test]
++fn new_asks_about_typed_text() {
++    let (mut h, _files) = chart();
++    let uid = h.state().session.active().unwrap().uid;
++    let at = field(&h, "Chart Title", &[Role::TextInput]);
++    type_over(&mut h, at);
++    h.state_mut().replace_presentation(crate::page::Replacement::New(json!({})));
++    h.run_steps(3);
++    assert!(h.state().dialogs.closing.is_some());
++    let doc = h.state().session.active().unwrap();
++    assert_eq!((doc.uid, chart_title(&doc.doc).as_deref()), (uid, Some("한글")), "the question took the focus, so the field handed its text over");
++}
++
++/// The bug this prevents: the syllable being spelled in the notes was gone when the Save button ended it.
++#[test]
++fn the_save_button_keeps_the_open_syllable() {
++    for (place, shown) in [("Notes", ""), ("Alt text", "size"), ("Height", "size")] {
++        let (mut h, files) = scene(text_box, "Home", shown);
++        h.set_size(egui::vec2(1600.0, 1800.0));
++        h.run_steps(3);
++        let height = |doc: &Presentation| doc.slides[0].shapes.last().unwrap().xfrm.unwrap().h;
++        let before = height(&h.state().session.active().unwrap().doc);
++        let at = field(&h, place, &[Role::TextInput, Role::MultilineTextInput, Role::SpinButton]);
++        click(&mut h, at);
++        key(&mut h, Key::A, Modifiers::COMMAND);
++        type_open(&mut h);
++        let button = h.get_by_role_and_label(Role::Button, "Save").rect().center();
++        click_while_composing(&mut h, button);
++        let doc = written(&files).1.unwrap();
++        let slide = &doc.slides[0];
++        match place {
++            "Notes" => assert_eq!(slide.notes.paragraphs.iter().map(|p| p.text()).collect::<String>(), "한글"),
++            "Alt text" => assert_eq!(slide.shapes.last().unwrap().descr, "한글"),
++            _ => assert_eq!(height(&doc), before, "no number, so the height stays"),
++        }
++        assert!(!h.state().has_unsaved_changes(), "{place}");
++    }
++}
++
++/// What is typed in a dialog, or in the search of a pane, is the presentation's only when the dialog is answered.
++#[test]
++fn text_in_a_dialog_is_not_unsaved() {
++    let mut tried = Vec::new();
++    for id in crate::dialogs::FORMS.iter().map(|(id, _)| *id).chain(["find", "hyperlink"]) {
++        let set_up: fn(&mut App) = if id.starts_with("chart") { |h| drop(run(h, "insert.chart", json!({"type": "columnClustered"}))) } else { text_box };
++        let (mut h, _files) = scene(set_up, "Home", "");
++        let behind = text_fields(&h).len();
++        if h.state_mut().run("app.dialog", json!({"id": id})).is_err() {
++            continue;
++        }
++        h.run_steps(3);
++        assert!(!h.state().has_unsaved_changes(), "{id}");
++        for (label, role, at) in text_fields(&h).into_iter().filter(|(.., at)| (300.0..1300.0).contains(&at.x) && (170.0..800.0).contains(&at.y)) {
++            if h.get_all_by_role(Role::Dialog).next().is_none() {
++                break;
++            }
++            click(&mut h, at);
++            key(&mut h, Key::A, Modifiers::COMMAND);
++            frame(&mut h, [Event::Text(if role == Role::SpinButton { "3" } else { "한글" }.into())]);
++            h.run_steps(2);
++            if behind > 0 && h.state().has_unsaved_changes() {
++                panic!("{id} / {label} ({role:?})");
++            }
++            tried.push(format!("{id} / {label}"));
++        }
++    }
++    eprintln!("TRIED {tried:#?}");
++    assert!(tried.iter().any(|field| field.starts_with("find")) && tried.len() > 10, "{tried:#?}");
++}

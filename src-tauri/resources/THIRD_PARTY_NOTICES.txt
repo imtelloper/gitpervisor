@@ -118395,6 +118395,7 @@ Changes: scripts/office-apps/<tool>/patches in the Gitpervisor source (https://g
   sheetvisor: patches/0016-paste-what-the-clipboard-holds.patch
   sheetvisor: patches/0017-everyday-work-loses-nothing.patch
   sheetvisor: patches/0018-print-as-wide-as-shown.patch
+  sheetvisor: patches/0019-columns-as-wide-as-excel.patch
   wordvisor: patches/0001-brand.patch
   wordvisor: patches/0002-small-web-build.patch
   wordvisor: patches/0003-system-fonts.patch
@@ -118438,8 +118439,10 @@ Changes: scripts/office-apps/<tool>/patches in the Gitpervisor source (https://g
   deckvisor: patches/0010-whole-syllables-and-paste.patch
   deckvisor: patches/0011-everyday-use.patch
   deckvisor: patches/0012-charts-keep-their-part.patch
+  deckvisor: patches/0013-typed-text-is-saved.patch
   deckvisor: patches-craft-libs/0001-pptx-keep-what-the-model-lacks.patch
   deckvisor: patches-craft-libs/0002-text-fields-and-lists.patch
+  deckvisor: patches-craft-libs/0003-typed-text-and-escape.patch
 
 Rust crates compiled in (all three together): 473. Those whose licence expression is not plain MIT / Apache-2.0 / BSD /
 ISC / Zlib / Unicode / CC0 / BSL-1.0 / MPL-2.0: jpeg-encoder 0.7.1 ((MIT OR Apache-2.0) AND IJG).

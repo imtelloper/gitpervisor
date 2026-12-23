@@ -20,7 +20,7 @@ Sheetvisor 는 오픈소스 GridCraft 의 **웹 판(`apps/gridcraft-web`)** 을 
 
 ## 패치
 
-번호순으로 `git apply` 한다. 0001→0018 을 다 걸면 트리가 `302e7a4ee4965655ec6cb54c19deda9a7bb5c484` 가 된다(build.mjs 가 대조한다). 각 단계마다
+번호순으로 `git apply` 한다. 0001→0019 를 다 걸면 트리가 `a848802a3af2c76999b774067ed9e6992ef4f49c` 가 된다(build.mjs 가 대조한다). 각 단계마다
 `cargo check -p gridcraft-web --target wasm32-unknown-unknown` 이 통과한다. 머리 주석에 영어로 무엇 · 왜를 적었다.
 
 | 패치 | 고친 곳 | 내용 |
@@ -43,6 +43,7 @@ Sheetvisor 는 오픈소스 GridCraft 의 **웹 판(`apps/gridcraft-web`)** 을 
 | `0016-paste-what-the-clipboard-holds.patch` | `apps/gridcraft-web/src/clipboard.rs`(새), `crates/engine/src/{clip_html,cmd/edit/{paste_text(새),clipboard,paste_special},cmd/sheet}.rs`, `crates/ui-egui/src/{services,app/{clipboard,keystrokes},dialogs/show,ribbon/controls,i18n/ko_messages}.rs`, `crates/pdf/src/arabic.rs` | 리본 [붙여넣기] · 그 메뉴 · 우클릭 메뉴 · 선택하여 붙여넣기가 시스템 클립보드의 글 · HTML 표 · 그림을 붙여넣는다(아래 「붙여넣기」). PDF 에 심는 글꼴 이름을 중립으로 |
 | `0017-everyday-work-loses-nothing.patch` | `crates/engine/src/{fill,cmd/{sheet,format,data/sort,insert/table,edit/{fill,cell,paste_special,paste_text}}}.rs`, `crates/{formula/src/adjust,calc/src/recalc,core/src/{date,parse,region},numfmt/src/{calendar,parse,render},chart/src/render}.rs`, `crates/ui-egui/src/{macro_ui,ribbon,panes,fonts,keymap,app/{commands,keystrokes,input},grid/{editor,interact,keyboard},dialogs/{find,sort_dialog,format_cells},ribbon/{controls,home},i18n/*}.rs`, `*/tests/everyday.rs`(새) | 하루치 사무 작업에서 말없이 사라지던 것과 한국어 날짜 · 금액(아래 「일상 작업」) |
 | `0018-print-as-wide-as-shown.patch` | `crates/engine/src/cmd/print/cell_fonts.rs`(새), `crates/engine/src/{cmd/print/{text,draw,layout,objects},cmd/print,paper,fill}.rs`, `crates/pdf/src/lib.rs`, `crates/ui-egui/src/{app/editing,widgets,paper_view}.rs` | 화면에 다 보이는 날짜 · 금액이 PDF 에서 `########` 가 되던 것(아래 「인쇄의 글자 폭」), 다른 시트를 가리키던 수식을 취소하면 시작한 시트로 돌아오기, 빠른 채우기가 빈 머리글 칸에 쓰던 것, 바뀐 것이 없는 실행 취소 단계 |
+| `0019-columns-as-wide-as-excel.patch` | `crates/model/src/digit_width.rs`(새), `crates/engine/src/number_room.rs`(새), `crates/xlsx/src/{tables,sheet_read,sheet_write,styles,read,xls}.rs`, `crates/engine/src/{cmd/print/{text,cell_fonts},cmd/format/sizes,display}.rs`, `crates/ui-egui/src/grid/{quadrant,cell_paint}.rs`, `crates/numfmt/src/render.rs` | Excel 이 다 보여 주는 날짜 · 금액이 `####` 가 되던 것(아래 「열 너비와 ####」), 저장해도 열 너비가 그대로, 한국어 화면의 기본 날짜 서식 |
 
 한국어: v0.20.0 은 리본 문자열(버튼 · 툴팁 · 메뉴 항목) 582개 가운데 279개(48%)가 영어였다. 지금 리본에서 영어로 남는 것은 웹 판이 숨기는 항목뿐이다.
 가져오기 알림 · 열기 오류 · 암호 문구는 0012 의 표(`ko_messages.rs`)로 옮긴다. 함수 설명과 그 밖의 엔진 오류 문구는 아직 영어다.
@@ -127,12 +128,32 @@ PDF 는 영문 · 숫자를 표준 글꼴(Helvetica · Times · Courier)로 적�
 - 글자 모양은 여전히 표준 글꼴이다(한글만 OS 글꼴의 윤곽). 셀의 글꼴이 표준 글꼴보다 넓으면 늘리지 않는다. 정말 좁은 열은 화면처럼 `####` 이다.
 - 확인(2026-12-23, 최종 빌드, 헤드리스 Edge): 날짜 · 거래처 · 금액 목록을 붙여넣고 또 쳐서, 낱개 값 8가지, 글꼴 5가지(보통 · 굵게)의 PDF 에서 글을 뽑아 대조했다. 줄 바꿈은 Calibri · 맑은 고딕 · Arial 의 한영 섞인 글로
   화면과 견주었다. 3만 행 × 10열(1,306쪽)은 9초로 전과 같다. 입력 스크립트 34개를 다시 돌려 끊긴 조합은 1,466번 가운데 0번, Excel 문서에서 사라진 것은 슬라이서뿐이다. PDF 는 MuPDF 로만 읽었다(실제 프린터 · 다른 뷰어로는 재지 않았다).
-- 일반 서식의 긴 소수는 화면보다 한 자리 더 찍힐 수 있다(격자는 80% 크기로 그린다).
+
+### 열 너비와 ####
+
+Excel 의 열 너비는 **표준 스타일 글꼴의 숫자 몇 개**인가로 적혀 있다(ECMA-376 18.3.1.13). 업스트림은 어느 글꼴이든 7px(Calibri 11)로 세어, 한국어 Excel 이 만든 문서(맑은 고딕 11 은 8px)의 모든 열이
+8분의 1 좁았고 날짜 · 금액이 거의 다 `####`, 긴 번호가 `2.03E+09` 였다.
+
+- `digit_width.rs` 의 표가 흔한 기본 글꼴의 숫자 폭을 **수치로만** 갖고 있다(글꼴 데이터는 없다). Windows 의 GDI 로 96 dpi 에서 쟀고, 같은 방법으로 잰 144 dpi 값이 설치된 Excel 16 과 글꼴 17종 × 크기 7가지에서 모두
+  같다. 표에 없는 글꼴은 크기에 비례한 7px 이다. .xlsx · .xls · .slk 읽기, 쓰기, 새 시트, 열 너비 대화상자, CELL("width") 가 함께 쓴다.
+- **파일에 적힌 너비 숫자는 그대로 되돌려 쓴다**(`LineInfo::stated_width`, `defaultColWidth`, `baseColWidth`). 화면에서 너비를 바꾼 열만 새로 센다. 전에는 px 로 반올림한 값을 써서 다른 배율의 Excel 에서 열이 조금씩 달라졌다.
+- `number_room.rs` 가 `####` 을 정한다. 화면(모든 확대 비율)과 PDF 가 100% 크기에서 같은 규칙을 쓴다. Excel 은 글자를 화면 픽셀에 맞춰 놓아 숫자가 윤곽선보다 좁다(Calibri 11: 7px, 윤곽은 7.43px). 그래서 조금 넘치는 수는
+  셀의 여백을 쓰고, 그래도 넘치면 글자 사이를 좁혀 그린다(최대 13%, 작은 크기에 비트맵이 든 굴림 · 돋움 · 바탕 · 궁서는 그만큼 더). 그보다 좁으면 `####` 이다.
+- 일반 서식은 Excel 처럼 글자마다 숫자 폭으로 세어 반올림하고, 정수의 모든 자리가 들어가면 `E+` 로 바꾸지 않는다. 숫자는 "텍스트 줄 바꿈"이 켜져 있어도 줄이 나뉘지 않고, 45° 이상 돌린 숫자는 행 높이로 잰다.
+- **기본 제공 서식**(파일에 번호만 적힌다)은 한국어 화면에서 한국어 Excel 처럼 보인다: 14 → `2026-12-24`, 22 → `2026-12-24 10:30`, 18 → `10:30 오전`, 37~41 · 43 은 괄호 대신 빼기. 저장되는 번호는 그대로다. TEXT 함수는 적힌 대로 한다.
+  27~36 · 50~58(동아시아 날짜)은 일반 서식으로 읽어 숫자로 보이고 저장하면 사라지던 것이다.
+- 확인(2026-12-23, 최종 빌드, 헤드리스 Edge): Excel 16 으로 만든 장부 10개(맑은 고딕 · 돋움 · 굴림 · Arial 의 10 · 11pt, Calibri · 바탕 11pt. 맞춘 열 한 장과 너비를 건드리지 않은 열 한 장, 날짜 · 시각 · ₩ 금액 · 음수 · 백분율 · 긴 번호)를
+  Excel 의 `Range.Text` 와 칸마다 대조했다. Excel 이 보여 주는 칸이 `####` 인 것은 화면(100 · 80 · 90 · 125%)에도 PDF 에도 없고, 맞춘 열은 한 칸(긴 소수의 끝자리) 말고 글자까지 같다. 한 칸을 고쳐 저장한 문서를 Excel 로 열면 열 20개의 ColumnWidth ·
+  표시 글자 · 서식 · 쪽수가 저장 전과 같다. 화면 대조는 같은 코드의 네이티브 시험으로, 브라우저에서는 PDF 의 글과 화면 읽기(OCR)로 했다. 이 PC 의 Excel 은 144 dpi 라 96 dpi 의 Excel 로는 재지 않았다.
+- 같은 날 다시 돌린 것: Aptos Narrow · Times New Roman · Segoe UI 장부 4개의 PDF, 입력 스크립트 34개(끊긴 조합 1,466번 가운데 0번), CSV 27개(바이트까지 같다), Excel 문서 8개(사라진 개체 없음), 3만 행 × 10열의 PDF(1,306쪽, 전과 같은 시간).
+- 남은 차이: 너비를 건드리지 않은 열에서는 Excel 이 `####` 이나 `E+` 로 보이는 수를 여기서는 좁혀서 보여 주기도 한다. Excel 이 사용자 지정 날짜 서식에 적는 `/` 는 "시스템의 날짜 구분 기호"라는 뜻인데(한국어 Excel 에서 친 `yyyy-mm-dd hh:mm` 은
+  `yyyy/mm/dd hh:mm` 으로 저장된다) 여기서는 `/` 그대로 보인다. 번호로만 적힌 통화 서식(5~8 · 42 · 44)은 $ 로 보인다. .xlsb 는 서식을 읽지 않으므로 날짜도 숫자로 보인다.
 
 ### 알려진 한계
 
 2026-12-23 일상 사용 점검에서 나온 것 가운데 고치지 않은 것:
 
+- 쉼표 · 통화 · 회계 서식(`* ` 채움이 든 코드)은 열이 몇 픽셀 모자랄 때 화면에는 좁혀 보이는데 PDF 에는 `####` 로 찍힌다(Excel 은 둘 다 `####`). .xls 의 가로 방향은 읽지 않는다.
 - Ctrl 을 누른 채 테두리를 끌어도 복사가 아니라 이동이다. Ctrl+Shift+V 는 값이 아니라 수식을 붙여넣고, F4 는 마지막 작업을 되풀이하지 않는다.
 - 셀 안에 붙여넣은 글의 줄 바꿈은 공백이 된다. Excel · 웹 페이지의 표를 Ctrl+V 하면 값과 표시 형식만 온다.
 - 표는 아래나 옆에 친 행 · 열로 늘어나지 않고, 표의 열에 친 수식이 아래로 채워지지 않는다. 합계 바로 위에 넣은 행은 합계 범위에 들어가지 않는다.
@@ -185,7 +206,8 @@ PDF 는 영문 · 숫자를 표준 글꼴(Helvetica · Times · Courier)로 적�
 | 패치 0001~0006 | wasm-bindgen 13.32MB · wasm-opt 12.49MB · brotli 3.35MB |
 | 패치 0001~0012 | wasm-opt 12.58MB · brotli 3.38MB |
 | 패치 0001~0016 | wasm-opt 12.61MB · brotli 3.36MB |
-| **지금**(패치 0001~0018) | wasm-bindgen 17.61MB · wasm-opt 12.64MB · brotli **3.37MB** |
+| 패치 0001~0018 | wasm-opt 12.64MB · brotli 3.37MB |
+| **지금**(패치 0001~0019) | wasm-bindgen 17.62MB · wasm-opt 12.65MB · brotli **3.38MB** |
 
 줄인 것은 대략 craft-ui 런타임(코드 약 3MB + 로캘 데이터 · 아이콘 약 0.8MB), egui 내장 글꼴(1.4MB), 번역 표 19개(약 1MB) 순이다. 남은 것 중 큰 것은 엔진 명령
 (1.7MB), epaint 의 글리프 래스터라이저 vello_cpu(1.3MB — egui 포크 안이라 두었다), 화면 코드(1.5MB)다.
