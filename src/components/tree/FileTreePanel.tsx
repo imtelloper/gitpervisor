@@ -10,6 +10,7 @@ import {
   CopyPlus,
   Database,
   ExternalLink,
+  FilePenLine,
   FilePlus,
   FolderPlus,
   Globe,
@@ -62,7 +63,7 @@ import { formatBytes } from "../../lib/format";
 import { errorMessage, ipc, isIpcError } from "../../lib/ipc";
 import { logFatal } from "../../lib/logging";
 import type { ChangeKind, DirEntry, FavoriteFile, FileChange, RepoStatus, TreeKindFile } from "../../lib/ipc";
-import { isHtml, isImage, isVideo } from "../../lib/language-map";
+import { isHtml, isImage, isPdf, isVideo } from "../../lib/language-map";
 import { joinPath, parentDir, validateEntryName } from "../../lib/path";
 import { isSqliteFileName, openSqliteFile } from "../../lib/sqlite-file";
 import { collectDropped, droppedSources, importDropped, type DroppedItem, type ImportResult } from "../../lib/treeImport";
@@ -99,8 +100,8 @@ import { useTreeState } from "../../stores/treeState";
 import { selectActiveDiff, selectBlockingOverlay, useUi } from "../../stores/ui";
 import { CollapsedPanelStrip } from "../common/CollapsedPanelStrip";
 import { DragGhost, type DragGhostHandle } from "../common/DragGhost";
+import { useFigvisorAvailable, useFilmvisorAvailable, usePdfvisorAvailable } from "../launcher/BundledEditorTools";
 import { sameFavoriteFile } from "../launcher/FavoriteFilesTool";
-import { useFigvisorAvailable } from "../launcher/FigvisorTool";
 import { ProjectLogo } from "../common/ProjectLogo";
 import { ResizeHandle } from "../common/ResizeHandle";
 import { PathPropertiesDialog, type PropsTarget, usePathProperties } from "./PathPropertiesDialog";
@@ -870,6 +871,8 @@ export function FileTreePanel({
   );
 
   const figvisorAvailable = useFigvisorAvailable();
+  const filmvisorAvailable = useFilmvisorAvailable();
+  const pdfvisorAvailable = usePdfvisorAvailable();
   // 더블클릭 — 실행 파일이면 즉시 OS로 실행한다.
   // 확인 다이얼로그는 사용자 요청으로 제거했다(2026-08-27) — 매번 묻는 것이 더 큰 마찰이었다.
   // 더블클릭 자체가 의도 표현이고, 실행 여부·결과는 성공/실패 토스트가 알린다.
@@ -879,6 +882,12 @@ export function FileTreePanel({
         void ipc
           .figvisorOpenProjectFile(projectId, path)
           .catch((err: unknown) => pushToast("error", currentMessages().figvisor.launchFailed(errorMessage(err))));
+        return;
+      }
+      if (filmvisorAvailable && name.toLowerCase().endsWith(".fcproj")) {
+        void ipc
+          .filmvisorOpenProjectFile(projectId, path)
+          .catch((err: unknown) => pushToast("error", currentMessages().filmvisor.launchFailed(errorMessage(err))));
         return;
       }
       if (isRunnable(name)) {
@@ -900,7 +909,7 @@ export function FileTreePanel({
     },
     // pushToast는 스토어 액션이라 안정.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [projectId, figvisorAvailable],
+    [projectId, figvisorAvailable, filmvisorAvailable],
   );
 
   // 폴더는 뷰어에 열 것이 없으니 선택만 세운다. 앵커로도 삼는다 — Shift 범위는 파일 행만 세므로 폴더 앵커는 단일 선택으로 떨어진다.
@@ -1798,6 +1807,18 @@ export function FileTreePanel({
                   setMenu(null);
                 }}
               />
+              {pdfvisorAvailable && !menu.isDir && isPdf(menu.name) && (
+                <MenuItem
+                  icon={FilePenLine}
+                  label={msg.pdfvisor.openFile}
+                  onClick={() => {
+                    void ipc
+                      .pdfvisorOpenProjectFile(projectId, menu.path)
+                      .catch((err: unknown) => pushToast("error", currentMessages().pdfvisor.launchFailed(errorMessage(err))));
+                    setMenu(null);
+                  }}
+                />
+              )}
               {!menu.isDir && isSqliteFileName(menu.name) && (
                 <MenuItem
                   icon={Database}

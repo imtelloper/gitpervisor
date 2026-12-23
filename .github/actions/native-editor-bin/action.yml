@@ -1,0 +1,81 @@
+# 함께 싣는 별도 창 편집기의 실행 파일을 Tauri externalBin 자리(src-tauri/binaries/<이름>-<트리플>[.exe])에 놓는다 — 캐시에 있으면
+# 꺼내고, 없으면 scripts/<이름>-native/build.mjs 로 빌드한다(콜드 빌드 수십 분). release.yml 과 native-editors.yml 이 같이 쓴다.
+# Figvisor 는 이 액션이 생기기 전의 figvisor-bin 을 그대로 쓴다(옮기면 캐시 키가 바뀌어 네 러너가 다시 빌드한다).
+#
+# 캐시 키는 빌드 입력(공용 스크립트 둘 · 그 편집기의 build.mjs 와 patches/ · 이 파일 — 최저 macOS · apt 목록 · 인자가 여기 있다)의 해시다.
+# 업스트림 커밋은 build.mjs 안에 고정돼 있어 같이 바뀐다. 고지 파일도 실행 파일과 함께 캐시한다 — 캐시 적중 릴리스가 커밋된 고지(다시
+# 만드는 것을 잊었을 수 있다)가 아니라 그 실행 파일을 만든 빌드의 고지를 싣게.
+# 태그 실행이 저장한 캐시는 다른 태그가 못 읽으므로 태그에서는 저장하지 않는다 — 10GB 저장소 한도 안에서 main 캐시(native-editors.yml 이
+# 데운다)를 밀어내기만 한다.
+name: Bundled editor executable
+description: Restore or build a bundled editor's executable into src-tauri/binaries
+inputs:
+  editor:
+    description: "externalBin name, the <name> of scripts/<name>-native (filmvisor)"
+    required: true
+  universal:
+    description: "macOS: build aarch64 + x86_64 and lipo them into <editor>-universal-apple-darwin"
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Restore ${{ inputs.editor }} cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        # save 의 path 와 글자까지 같아야 한다(캐시 버전이 path 로 갈린다).
+        path: |
+          src-tauri/binaries/${{ inputs.editor }}-*
+          scripts/${{ inputs.editor }}-native/*-NOTICES.txt
+        key: ${{ inputs.editor }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/native-editor-build.mjs', 'scripts/figvisor-native/license-inventory.mjs', format('scripts/{0}-native/build.mjs', inputs.editor), format('scripts/{0}-native/patches/**', inputs.editor), '.github/actions/native-editor-bin/action.yml') }}
+
+    # 업스트림 CI 의 목록(ci.yml)에서 렌더 시험용 mesa 드라이버를 뺀 것.
+    - name: Install build dependencies (Linux)
+      if: steps.restore.outputs.cache-hit != 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+          libxcb1-dev libgl1-mesa-dev libgtk-3-dev libasound2-dev libfontconfig1-dev libfreetype-dev pkg-config build-essential
+
+    # 작업 폴더(업스트림 사본 + target, 수 GB)는 빌드 뒤 지운다 — 뒤의 Tauri 빌드가 러너 디스크를 수십 GB 쓴다.
+    - name: Build ${{ inputs.editor }}
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        EDITOR_NAME: ${{ inputs.editor }}
+      run: |
+        set -euo pipefail
+        # 업스트림 릴리스와 같은 최저 macOS.
+        if [ "$RUNNER_OS" = macOS ]; then export MACOSX_DEPLOYMENT_TARGET=11.0; fi
+        WORK="$RUNNER_TEMP/native-editor-build"
+        node "scripts/$EDITOR_NAME-native/build.mjs" --work "$WORK" ${{ inputs.universal == 'true' && '--universal' || '' }}
+        rm -rf "$WORK"
+        df -h . || true
+
+    - name: Save ${{ inputs.editor }} cache
+      if: steps.restore.outputs.cache-hit != 'true' && github.ref_type != 'tag'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          src-tauri/binaries/${{ inputs.editor }}-*
+          scripts/${{ inputs.editor }}-native/*-NOTICES.txt
+        key: ${{ steps.restore.outputs.cache-primary-key }}
+
+    - name: Check the staged ${{ inputs.editor }} executable
+      shell: bash
+      env:
+        EDITOR_NAME: ${{ inputs.editor }}
+      run: |
+        set -euo pipefail
+        if [ "${{ inputs.universal }}" = true ]; then
+          FILES="$EDITOR_NAME-aarch64-apple-darwin $EDITOR_NAME-x86_64-apple-darwin $EDITOR_NAME-universal-apple-darwin"
+        else
+          HOST="$(rustc -vV | sed -n 's/^host: //p')"
+          FILES="$EDITOR_NAME-$HOST$([ "$RUNNER_OS" = Windows ] && echo .exe || true)"
+        fi
+        for f in $FILES; do
+          test -s "src-tauri/binaries/$f" || { echo "::error title=$EDITOR_NAME::src-tauri/binaries/$f is missing"; exit 1; }
+          ls -la "src-tauri/binaries/$f"
+        done

@@ -1,6 +1,8 @@
 import {
   CalendarDays,
+  Clapperboard,
   Database,
+  FilePenLine,
   FolderOpen,
   Grip,
   History,
@@ -26,11 +28,18 @@ import { useMessages } from "../i18n/ui-language";
 import { isMac } from "../lib/platform";
 import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useOccludesWebview } from "../stores/occlusion";
+import {
+  FigvisorToolButton,
+  FilmvisorToolButton,
+  PdfvisorToolButton,
+  useFigvisorAvailable,
+  useFilmvisorAvailable,
+  usePdfvisorAvailable,
+} from "./launcher/BundledEditorTools";
 import { CodeMapButton } from "./launcher/CodeMapTool";
 import { DbToolButton, ErdToolButton } from "./launcher/DbErdTools";
 import { DisplaySleepButton } from "./launcher/DisplaySleepTool";
 import { FavoriteFilesButton } from "./launcher/FavoriteFilesTool";
-import { FigvisorToolButton, useFigvisorAvailable } from "./launcher/FigvisorTool";
 import { HyperVButton, useHyperVAvailable } from "./launcher/HyperVTool";
 import { NetworkConnectionsButton } from "./launcher/NetworkConnectionsTool";
 import { UrlGroupsButton } from "./launcher/UrlGroupsTool";
@@ -64,6 +73,8 @@ const TITLEBAR_TOOL_IDS = [
   "db",
   "erd",
   "figvisor",
+  "filmvisor",
+  "pdfvisor",
 ] as const;
 export type TitleBarToolId = (typeof TITLEBAR_TOOL_IDS)[number];
 
@@ -89,6 +100,8 @@ const TOOL_ICON: Record<TitleBarToolId, LucideIcon> = {
   db: Database,
   erd: Workflow,
   figvisor: PenTool,
+  filmvisor: Clapperboard,
+  pdfvisor: FilePenLine,
 };
 
 export function normalizeTitleBarPins(raw: unknown): TitleBarToolId[] {
@@ -125,6 +138,8 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   useOccludesWebview(open);
   const hypervAvailable = useHyperVAvailable();
   const figvisorAvailable = useFigvisorAvailable();
+  const filmvisorAvailable = useFilmvisorAvailable();
+  const pdfvisorAvailable = usePdfvisorAvailable();
 
   // 다른 창(메인 ↔ 모아보기)에서 저장하면 따라간다 — storage 이벤트는 저장한 창이 아닌 쪽에만 온다.
   useEffect(() => {
@@ -155,7 +170,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   // 모아보기 창(withAggregate=false)에는 코드 지도가 없다 — 그 창의 selectedProjectId 는 창을 연 순간 localStorage 에서
   // 읽은 값이라 메인 창의 선택을 따라가지 않는다("지금 프로젝트"가 아니다, code-map-design §7).
   const available = TITLEBAR_TOOL_IDS.filter(
-    (id) => (withAggregate || (id !== "aggregate" && id !== "codeMap")) && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (figvisorAvailable || id !== "figvisor") && (isMac || id !== "displaySleep"),
+    (id) => (withAggregate || (id !== "aggregate" && id !== "codeMap")) && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (figvisorAvailable || id !== "figvisor") && (filmvisorAvailable || id !== "filmvisor") && (pdfvisorAvailable || id !== "pdfvisor") && (isMac || id !== "displaySleep"),
   );
   const t = msg.app.titleBar;
   const label: Record<TitleBarToolId, string> = {
@@ -176,6 +191,8 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
     db: msg.app.aggregate.dbTab,
     erd: msg.erd.entry.tab,
     figvisor: msg.figvisor.name,
+    filmvisor: msg.filmvisor.name,
+    pdfvisor: msg.pdfvisor.name,
   };
   const render = (id: TitleBarToolId, className?: string): ReactNode => {
     switch (id) {
@@ -196,6 +213,8 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
       case "db": return <DbToolButton className={className} />;
       case "erd": return <ErdToolButton className={className} />;
       case "figvisor": return <FigvisorToolButton className={className} />;
+      case "filmvisor": return <FilmvisorToolButton className={className} />;
+      case "pdfvisor": return <PdfvisorToolButton className={className} />;
       default: {
         const never: never = id;
         return never;

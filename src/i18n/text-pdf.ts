@@ -174,6 +174,7 @@ const ko = {
     discard: "버리기",
     saveFailed: (e: string) => `저장 안 한 편집을 보관하지 못했습니다: ${e}`,
     readFailed: (e: string) => `보관한 편집을 읽지 못했습니다: ${e}`,
+    outdated: "파일이 밖에서 바뀌어 저장하지 않은 편집을 이어 붙일 수 없습니다. 그 편집은 버렸습니다.",
   },
 };
 
@@ -350,6 +351,7 @@ export const pdfText = defineText(ko, {
       discard: "Discard",
       saveFailed: (e) => `Couldn't keep unsaved edits: ${e}`,
       readFailed: (e) => `Couldn't read kept edits: ${e}`,
+      outdated: "The file changed outside this viewer, so your unsaved edits no longer fit it and were dropped.",
     },
   },
 });

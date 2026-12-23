@@ -57,34 +57,34 @@ Var GpvRemoteLogonServiceExisted
   ${EndIf}
 !macroend
 
-; Figvisor(figvisor.exe)는 앱이 떼어 띄우고 끄지 않는다 — 저장 안 한 디자인이 있을 수 있어 설치 프로그램도 죽이지 않는다.
-; 실행 중인 exe 는 덮어쓰거나 지울 수 없지만 이름은 바꿀 수 있다. 그래서 figvisor.old<N>.exe 로 비켜 두고 새 판을 제자리에 깐다 —
-; 떠 있던 Figvisor 는 비켜 둔 파일로 계속 돌고, 그 파일은 다음 설치나 재부팅 때 지워진다(재부팅을 요구하지는 않는다).
+; 함께 실은 별도 창 편집기(EDITOR = figvisor · filmvisor · pdfvisor)는 앱이 떼어 띄우고 끄지 않는다 — 저장 안 한 작업이 있을 수 있어 설치 프로그램도
+; 죽이지 않는다. 실행 중인 exe 는 덮어쓰거나 지울 수 없지만 이름은 바꿀 수 있다. 그래서 <편집기>.old<N>.exe 로 비켜 두고 새 판을 제자리에
+; 깐다 — 떠 있던 편집기는 비켜 둔 파일로 계속 돌고, 그 파일은 다음 설치나 재부팅 때 지워진다(재부팅을 요구하지는 않는다).
 ; 비킨 뒤 바로 사본을 제자리에 둔다 — PREINSTALL 은 템플릿의 "앱을 끌까요" 확인보다 먼저 돌아서, 거기서 취소하면 설치가 멈춘 채
-; figvisor.exe 가 없는 설치가 남는다. 사본을 못 만들면(디스크 부족 등) 이름을 되돌려 템플릿의 파일 교체 오류 창에 맡긴다.
-!macro GPV_MOVE_RUNNING_FIGVISOR_ASIDE
+; <편집기>.exe 가 없는 설치가 남는다. 사본을 못 만들면(디스크 부족 등) 이름을 되돌려 템플릿의 파일 교체 오류 창에 맡긴다.
+!macro GPV_MOVE_RUNNING_EDITOR_ASIDE EDITOR
   ; 지난번에 비켜 둔 것 — 아직 실행 중이면 조용히 실패한다
-  Delete "$INSTDIR\figvisor.old*.exe"
-  ${If} ${FileExists} "$INSTDIR\figvisor.exe"
+  Delete "$INSTDIR\${EDITOR}.old*.exe"
+  ${If} ${FileExists} "$INSTDIR\${EDITOR}.exe"
     ClearErrors
     ; 실행 중인 exe 는 이미지로 매핑돼 있어 쓰기로 열리지 않는다
-    FileOpen $R8 "$INSTDIR\figvisor.exe" a
+    FileOpen $R8 "$INSTDIR\${EDITOR}.exe" a
     ${IfNot} ${Errors}
       FileClose $R8
     ${Else}
       StrCpy $R9 0
-      gpv_figvisor_aside_name:
+      gpv_${EDITOR}_aside_name:
         IntOp $R9 $R9 + 1
-        StrCpy $R7 "$INSTDIR\figvisor.old$R9.exe"
-        IfFileExists $R7 gpv_figvisor_aside_name
+        StrCpy $R7 "$INSTDIR\${EDITOR}.old$R9.exe"
+        IfFileExists $R7 gpv_${EDITOR}_aside_name
       ClearErrors
-      Rename "$INSTDIR\figvisor.exe" $R7
+      Rename "$INSTDIR\${EDITOR}.exe" $R7
       ${IfNot} ${Errors}
         ; CopyFiles(SHFileOperation)는 셸 복사 엔진 · 변경 알림을 거친다 — 설치 폴더를 셸이 다시 훑게 할 이유가 없어 복사만 하는 CopyFileW 를 쓴다.
-        System::Call 'kernel32::CopyFileW(w "$R7", w "$INSTDIR\figvisor.exe", i 1) i .R6'
+        System::Call 'kernel32::CopyFileW(w "$R7", w "$INSTDIR\${EDITOR}.exe", i 1) i .R6'
         ${If} $R6 = 0
-          Delete "$INSTDIR\figvisor.exe"
-          Rename $R7 "$INSTDIR\figvisor.exe"
+          Delete "$INSTDIR\${EDITOR}.exe"
+          Rename $R7 "$INSTDIR\${EDITOR}.exe"
         ${Else}
           Delete /REBOOTOK $R7
           SetRebootFlag false
@@ -103,7 +103,9 @@ Var GpvRemoteLogonServiceExisted
   !insertmacro GPV_STOP_REMOTE_LOGON_SERVICE
   ; 메인 exe 풀림 대기보다 먼저 한다 — 대기가 끝난 뒤에 130MB 복사가 끼면 "쓸 수 있음"을 본 때와 템플릿이 덮어쓰는 때 사이가
   ; 벌어져, 그 틈에 gitpervisor.exe 가 다시 잡혀 "열 수 없습니다" 창이 뜬 적이 있다(2026-12-19 VM 실기 1회, 잡은 쪽은 못 밝혔다).
-  !insertmacro GPV_MOVE_RUNNING_FIGVISOR_ASIDE
+  !insertmacro GPV_MOVE_RUNNING_EDITOR_ASIDE figvisor
+  !insertmacro GPV_MOVE_RUNNING_EDITOR_ASIDE filmvisor
+  !insertmacro GPV_MOVE_RUNNING_EDITOR_ASIDE pdfvisor
   ${If} $UpdateMode = 1
   ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     StrCpy $R9 0
@@ -160,7 +162,9 @@ Var GpvRemoteLogonServiceExisted
 ; 비어 있을 때만 지우므로 update-staging 이 남으면 폴더째 남는다. 업데이트 모드의 제거 단계에서는 둘 다 다음 판이 쓴다.
 ; schtasks 는 $SYSDIR 절대 경로로 부른다 — 관리자 권한 제거 프로그램이 PATH 로 exe 를 찾지 않게.
 !macro NSIS_HOOK_PREUNINSTALL
-  !insertmacro GPV_MOVE_RUNNING_FIGVISOR_ASIDE
+  !insertmacro GPV_MOVE_RUNNING_EDITOR_ASIDE figvisor
+  !insertmacro GPV_MOVE_RUNNING_EDITOR_ASIDE filmvisor
+  !insertmacro GPV_MOVE_RUNNING_EDITOR_ASIDE pdfvisor
   ${If} $UpdateMode <> 1
     nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "Gitpervisor Update" /F'
     Pop $0
@@ -185,8 +189,10 @@ Var GpvRemoteLogonServiceExisted
   nsExec::Exec `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$$true); $$p=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$d='$INSTDIR'.TrimEnd('\'); $$n=($$p -split ';' | ? { $$_.TrimEnd('\') -ine $$d }) -join ';'; if($$n -ne $$p){ $$k.SetValue('Path',$$n,[Microsoft.Win32.RegistryValueKind]::ExpandString) }"`
   Pop $0
   SendMessage 0xFFFF 0x1A 0 "STR:Environment" /TIMEOUT=5000
-  ; 실행 중이라 비켜 둔 Figvisor 가 남아 템플릿의 RMDir "$INSTDIR" 가 실패했다 — 재부팅 때 그 파일이 지워진 뒤 비어 있으면 폴더도 지운다.
+  ; 실행 중이라 비켜 둔 편집기가 남아 템플릿의 RMDir "$INSTDIR" 가 실패했다 — 재부팅 때 그 파일이 지워진 뒤 비어 있으면 폴더도 지운다.
   ${If} ${FileExists} "$INSTDIR\figvisor.old*.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\filmvisor.old*.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\pdfvisor.old*.exe"
     RMDir /REBOOTOK "$INSTDIR"
     SetRebootFlag false
   ${EndIf}

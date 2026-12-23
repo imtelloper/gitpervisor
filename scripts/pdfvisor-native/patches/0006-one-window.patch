@@ -1,0 +1,215 @@
+Pdfvisor patch 0006 — one window per Gitpervisor
+
+Base: v0.23.2 + 0001-0005. Gitpervisor starts this app as `pdfvisor` or `pdfvisor -- <file>`.
+- `--` ends the options, as it did in nightly builds only.
+- A launch without files brings the running window to the front instead of opening a second one.
+- The single-instance socket is in %LOCALAPPDATA%\Pdfvisor ($XDG_RUNTIME_DIR/pdfvisor) and is named after
+  the settings folder too: an installed PdfCraft, the installed Gitpervisor and a development one never
+  open files in each other's windows. macOS is unchanged (no handoff upstream).
+
+diff --git a/apps/pdfcraft/src/single_instance.rs b/apps/pdfcraft/src/single_instance.rs
+index f6e68e91d1693055ef414d6011cd82437d669ee8..42a3d8f069ebdc514f57b2be91cf857576c066ee 100644
+--- a/apps/pdfcraft/src/single_instance.rs
++++ b/apps/pdfcraft/src/single_instance.rs
+@@ -4,11 +4,10 @@
+ //! Outlook attachments, Explorer double-clicks and Open With all start `pdfcraft.exe "<file>"`, and
+ //! a file manager or `xdg-open` starts `pdfcraft <file>` the same way, so until now every file got
+ //! its own process and window. The first PdfCraft listens on a Unix domain socket. On Windows (10
+-//! 1803 and later) it is in `%LOCALAPPDATA%\PdfCraft` (a portable copy's too, as
+-//! `portable-instance-…` and never in its own folder, #889) and is named after the Windows
++//! 1803 and later) it is in `%LOCALAPPDATA%\Pdfvisor` and is named after the settings folder and the Windows
+ //! session (`instance-s1.sock` for session 1), so two sign-ins of the same
+ //! user never open files in each other's windows. On Linux and the BSDs it is in
+-//! `$XDG_RUNTIME_DIR/pdfcraft` and is named after the display (`instance-wayland-0.sock`), so a
++//! `$XDG_RUNTIME_DIR/pdfvisor` and is named after the settings folder and the display (`instance-wayland-0.sock`), so a
+ //! launch on another display or seat opens its own window there. Either way it lives in a folder
+ //! only the user can reach, so other accounts can't create, replace or reach it: nobody else can
+ //! intercept a launch or open files in this user's window. Inside a Flatpak, `$XDG_RUNTIME_DIR` is
+@@ -19,8 +18,8 @@
+ //! `"combine": true`, and the running app adds them to its Combine files tab instead.
+ //!
+ //! Every failure falls back to the old behaviour: a launch that can't hand its files over within
+-//! a few seconds opens its own window. `--new-window`, any other option, or no files at all also
+-//! starts a window of its own, as before. macOS keeps its current behaviour (it already routes
++//! a few seconds opens its own window. `--new-window` or any other option also starts a window of its
++//! own, as before. macOS keeps its current behaviour (it already routes
+ //! Finder opens to the running app through Apple events).
+ //!
+ //! On Windows the socket comes from `uds_windows`, already in the lockfile through zbus: `std` has
+@@ -96,6 +95,9 @@ impl Server {
+     }
+ }
+ 
++/// What a launch without files asks for: the window in front, and nothing opened.
++const FOCUS_ACTION: &str = "focus";
++
+ /// Queue files from another launch (to open, or to combine) on `sender`, which wakes the UI.
+ /// Several launches arriving apart are several batches, in the order they arrived, so an Open that
+ /// follows a Combine is handled after it and comes to the front instead of opening behind the
+@@ -104,7 +106,10 @@ impl Server {
+ fn deliver(sender: &IntakeSender, paths: Vec<String>, combine: bool) {
+     // `open` and `open_for` make each path absolute and sort the batch.
+     let paths: Vec<std::path::PathBuf> = paths.into_iter().map(std::path::PathBuf::from).collect();
+-    if combine {
++    if paths.is_empty() {
++        // The intake drops a batch without paths: this one only names the action.
++        sender.open_for(vec![FOCUS_ACTION.into()], FOCUS_ACTION);
++    } else if combine {
+         sender.open_for(paths, "combine");
+     } else {
+         sender.open(paths);
+@@ -125,7 +130,7 @@ pub fn request(paths: &[String], combine: bool) -> String {
+ }
+ 
+ /// The paths a request names and whether they are for Combine files, or `None` when it isn't a
+-/// request: anything but one JSON object whose `open` is a non-empty list of non-empty strings
++/// request: anything but one JSON object whose `open` is a list of non-empty strings
+ /// (`combine`, when there, must be a boolean).
+ #[cfg_attr(not(any(windows, all(unix, not(target_os = "macos")))), allow(dead_code))]
+ pub fn parse_request(line: &str) -> Option<(Vec<String>, bool)> {
+@@ -136,7 +141,7 @@ pub fn parse_request(line: &str) -> Option<(Vec<String>, bool)> {
+         None => false,
+         Some(c) => c.as_bool()?,
+     };
+-    (!paths.is_empty()).then_some((paths, combine))
++    Some((paths, combine))
+ }
+ 
+ /// File arguments made absolute against this launch's working folder, which the running app
+@@ -174,7 +179,7 @@ pub fn claim(files: &[String], may_hand_off: bool, combine: bool, profile_root:
+     }
+ }
+ 
+-/// The socket in `%LOCALAPPDATA%\PdfCraft` (beside the crash-recovery folder), or inside the
++/// The socket in `%LOCALAPPDATA%\Pdfvisor`, or inside the
+ /// nightly profile's `single-instance` folder when running isolated; none when `%LOCALAPPDATA%` is unset.
+ #[cfg(windows)]
+ fn socket_path(profile_root: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+@@ -183,14 +188,12 @@ fn socket_path(profile_root: Option<&std::path::Path>) -> Option<std::path::Path
+         return Some(root.join("single-instance").join(name));
+     }
+     // %LOCALAPPDATA% is private to the user's sign-in, so other accounts can't receive this
+-    // user's file paths or send it files to open. A portable copy uses it too (#889), under its
+-    // own name so it never hands files to an installed copy (which keeps its settings elsewhere).
+-    // Never the portable folder itself: it may sit where other accounts can write (`C:\Tools`).
+-    let name = if pdfcraft_ui_egui::settings::portable_dir().is_some() { format!("portable-{name}") } else { name };
+-    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|d| std::path::PathBuf::from(d).join("PdfCraft").join(name))
++    // user's file paths or send it files to open. Never the settings folder itself: a portable one
++    // may sit where other accounts can write (`C:\Tools`).
++    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|d| std::path::PathBuf::from(d).join("Pdfvisor").join(of_this_profile(&name)))
+ }
+ 
+-/// The socket in `$XDG_RUNTIME_DIR/pdfcraft`, or inside the nightly profile's `single-instance`
++/// The socket in `$XDG_RUNTIME_DIR/pdfvisor`, or inside the nightly profile's `single-instance`
+ /// folder when running isolated; none when `$XDG_RUNTIME_DIR` is unset.
+ #[cfg(all(unix, not(target_os = "macos")))]
+ fn socket_path(profile_root: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+@@ -201,7 +204,17 @@ fn socket_path(profile_root: Option<&std::path::Path>) -> Option<std::path::Path
+     }
+     // The XDG base directory spec makes it the user's own (mode 0700), so the folder inside it is
+     // out of other accounts' reach whatever the umask.
+-    var("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("pdfcraft").join(name))
++    var("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("pdfvisor").join(of_this_profile(&name)))
++}
++
++/// `name` for this settings folder alone (Pdfvisor): the installed Gitpervisor and a development one each give their
++/// own, and neither may open its files in the other's window.
++#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
++fn of_this_profile(name: &str) -> String {
++    use std::hash::{Hash, Hasher};
++    let mut hasher = std::hash::DefaultHasher::new();
++    pdfcraft_ui_egui::settings::resolution().dir.hash(&mut hasher);
++    format!("{:016x}-{name}", hasher.finish())
+ }
+ 
+ /// The socket's file name for a display (`WAYLAND_DISPLAY`, else `DISPLAY`): a launch opens its
+@@ -402,7 +415,6 @@ mod tests {
+             "",
+             "ok\n",
+             "{}",
+-            r#"{"open":[]}"#,
+             r#"{"open":[""]}"#,
+             r#"{"open":["a.pdf",3]}"#,
+             r#"{"open":"a.pdf"}"#,
+@@ -507,6 +519,9 @@ mod tests {
+         // A --combine launch hands its file over for the Combine files tab (#585).
+         assert!(matches!(claim_at(&path, &[text("c.pdf")], true, true), Claim::HandedOff));
+         assert_eq!(intake.take(), vec![Intake::OpenFor { paths: vec![file("c.pdf")], action: "combine".to_string() }]);
++        // A launch without files only asks for the window.
++        assert!(matches!(claim_at(&path, &[], true, false), Claim::HandedOff));
++        assert!(matches!(&intake.take()[..], [Intake::OpenFor { action, .. }] if action == FOCUS_ACTION));
+         // A launch with options keeps its own window and doesn't take over the socket.
+         assert!(matches!(claim_at(&path, &[text("b.pdf")], false, false), Claim::Alone));
+         assert!(intake.take().is_empty());
+diff --git a/apps/pdfcraft/src/startup.rs b/apps/pdfcraft/src/startup.rs
+index ebef8ffe250599e0064884f25077eb28b51c0165..b1d31440ec3de32a3c07c4b917707f75c08c9536 100644
+--- a/apps/pdfcraft/src/startup.rs
++++ b/apps/pdfcraft/src/startup.rs
+@@ -22,18 +22,20 @@ pub(super) struct Arguments {
+ }
+ 
+ impl Arguments {
+-    /// Whether the files may go to a running PdfCraft. A launch with a control port keeps its own
++    /// Whether the files may go to a running PdfCraft; a launch without any brings its window to the front (Pdfvisor:
++    /// Gitpervisor's button starts it that way). A launch with a control port keeps its own
+     /// window: the channel it was asked to open belongs to this process.
+     pub fn may_hand_off(&self) -> bool {
+-        !self.new_window && !self.files.is_empty() && self.options.is_empty() && self.control_port.is_none() && !self.create_images && !self.two_paged
++        !self.new_window && self.options.is_empty() && self.control_port.is_none() && !self.create_images && !self.two_paged
+     }
+ 
+-    /// Launcher-provided filenames follow a delimiter, not the ordinary option parser. Direct
+-    /// Nightly launches still accept the normal application options before a delimiter.
+-    pub fn parse_for_profile(args: impl IntoIterator<Item = String>, nightly: bool) -> Self {
+-        if nightly { Self::parse_impl(args, true) } else { Self::parse(args) }
++    /// Launcher-provided filenames follow a delimiter, not the ordinary option parser (Pdfvisor: Gitpervisor
++    /// names its files after one). The normal application options are accepted before a delimiter.
++    pub fn parse_for_profile(args: impl IntoIterator<Item = String>, _nightly: bool) -> Self {
++        Self::parse_impl(args, true)
+     }
+ 
++    #[cfg(test)]
+     pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
+         Self::parse_impl(args, false)
+     }
+@@ -142,7 +144,7 @@ mod tests {
+ 
+     #[test]
+     fn nightly_delimiter_keeps_launcher_file_names_literal() {
+-        let parsed = Arguments::parse_for_profile(["--", "--two-paged", "document.pdf"].map(str::to_owned), true);
++        let parsed = Arguments::parse_for_profile(["--", "--two-paged", "document.pdf"].map(str::to_owned), false);
+         assert_eq!(parsed.files, ["--two-paged", "document.pdf"]);
+         assert!(!parsed.two_paged);
+         assert!(parsed.options.is_empty());
+@@ -164,6 +166,7 @@ mod tests {
+         }
+         let empty = parse(&["--two-paged"]);
+         assert!(empty.two_paged && empty.files.is_empty());
++        assert!(parse(&[]).may_hand_off(), "a launch without files brings the running window to the front");
+         let normal = parse(&["first.pdf", "second.pdf"]);
+         assert!(!normal.two_paged);
+         assert!(normal.may_hand_off());
+diff --git a/crates/ui-egui/src/app/input.rs b/crates/ui-egui/src/app/input.rs
+index 607fddfcd1ef208df00d8909f13fdba577c63e45..50e4e094fbe64e5571a44f1795528d143fa2154e 100644
+--- a/crates/ui-egui/src/app/input.rs
++++ b/crates/ui-egui/src/app/input.rs
+@@ -10,6 +10,10 @@ const DROPPED_NAME: &str = "dropped.pdf";
+ #[cfg(not(target_arch = "wasm32"))]
+ const COMBINE_ACTION: &str = "combine";
+ 
++/// The action a launch without files sends (`single_instance::deliver`): the window comes to the front, no more.
++#[cfg(not(target_arch = "wasm32"))]
++const FOCUS_ACTION: &str = "focus";
++
+ /// Raises the window for an open request from the OS.
+ fn bring_to_front(ctx: &egui::Context) {
+     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+@@ -41,7 +45,7 @@ impl PdfCraftApp {
+                         let paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                         if action == COMBINE_ACTION {
+                             self.combine_paths(ctx, &paths);
+-                        } else {
++                        } else if action != FOCUS_ACTION {
+                             for path in &paths {
+                                 self.open_path(path);
+                             }

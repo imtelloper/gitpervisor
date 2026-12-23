@@ -1,0 +1,2093 @@
+Pdfvisor patch 0001 — upstream redaction and dependency fixes made after v0.23.2
+
+Backported from upstream main (MIT OR Apache-2.0), oldest first:
+  fix(redact): an image too large to count its pixels is removed, not a panic (lowtide-lab)
+  fix(redact): remove primary actions from every annotation and form field (Dylan M. Taylor)
+  address review: clear direct annotation actions and count unlisted widget fields (Dylan M. Taylor)
+  Clear a direct field dictionary's action when sanitizing (Dylan M. Taylor)
+  review: strip field actions through an indirect Kids array (Dylan M. Taylor)
+  review: strip each field once and refuse a form too deep to clean (Dylan M. Taylor)
+  address review: FieldDepth message says to discard the partially modified document (Dylan M. Taylor)
+  Apply Redactions no longer succeeds with ink left under a mark (oracola91)
+  fix(redact): remove XMP thumbnails of the unredacted page on apply (#7921) (acebear17)
+  fix(redact): a partly redacted image keeps no XMP packet of the original (#7981) (acebear17)
+  fix(redact): a rewritten form keeps no XMP packet of the original (#7981) (acebear17)
+  fix(redact): Sanitize removes page thumbnails with private data (#6749) (#6766) (Michael Higgins)
+  fix(redact): a Movie annotation's /A is a play setting, not an action (#9437) (Lcoding15)
+  fix(redact): clear actions of widgets and screens no page or field reaches (#9438) (Lcoding15)
+  fix(redact): sweep unreached widget and screen actions after the catalog is written (#9438) (Lcoding15)
+  All eight parts are made in crates/redact/src/sanitize.rs (field walks end on cyclic and shared /Kids; #4774)
+  M8: Remove Hidden Information cuts a kept reply's link to what it removes (#9489)
+  RUSTSEC-2026-0650: update PDFCraft serde_json lock (FredApps)
+  fix(redact): unlink a removed image under every generation the file reads it by (#10123) (Higgs32584)
+  fix(redact): match a structure element naming the page or form under its other accepted generation (#10168) (Higgs32584)
+  redact: the interpreter's saved graphics states are bounded, and content that goes deeper is refused (Lcoding15)
+  redact: an image whose data is in another file is removed whole when a mark covers it (#10616) (Lcoding15)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 652cc3539fc5011390e9ce260ec446d373c93e97..70708d0c449ec8ad5376d7f57d1679c44cb2c9e3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8199,9 +8199,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.154"
++version = "1.0.157"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+ dependencies = [
+  "itoa",
+  "memchr",
+diff --git a/crates/automation/src/tools.rs b/crates/automation/src/tools.rs
+index b9da1dbed5b3db0550e159530b2320592087af92..d8934d8a11353cc6e814a1a23bd7ebd51f75d24f 100644
+--- a/crates/automation/src/tools.rs
++++ b/crates/automation/src/tools.rs
+@@ -730,7 +730,7 @@ pub fn tools() -> Vec<ToolDef> {
+         t(
+             "redact_apply",
+             "Apply redactions",
+-            "Apply the redaction marks (all, or those on pages): text, images, vectors, comments and form fields under them are removed for good and boxes are drawn in their place. A verification pass fails the operation if anything readable remains. Document metadata (Info entries, the document's and pages' XMP) that repeats the removed text is removed too; when the document XMP goes, identification says what became of its PDF/A and PDF/UA claims (pdfa, pdfua: none, kept when written back in a packet holding only the identification, or lost). still_holding counts the places applying leaves as they are that still hold the removed text: bookmarks (titles), attachments (names, file names, descriptions), comments (text, rich text, subject or author of those that remain) and xmp (XMP on images, fonts, forms, annotations and other objects), with their total; doc_remove_hidden removes them. unsearched: true means the removed text couldn't be searched for, so every such place holding any text is counted. Undoable until saved; the saved file no longer contains the content. The result's save_as is the document's name with _Redacted before the extension (contract.pdf gives contract_Redacted.pdf; a name that already ends in _Redacted is unchanged); pass it to doc_save as path to save under that name.",
++            "Apply the redaction marks (all, or those on pages): text, images, vectors, comments and form fields under them are removed for good and boxes are drawn in their place. A verification pass fails the operation if anything readable remains. Document metadata (Info entries, the document's and pages' XMP) that repeats the removed text is removed too, and so is the document's and pages' XMP that carries a thumbnail (xmp:Thumbnails), a picture of the page as it was; when the document XMP goes, identification says what became of its PDF/A and PDF/UA claims (pdfa, pdfua: none, kept when written back in a packet holding only the identification, or lost). still_holding counts the places applying leaves as they are that still hold the removed text: bookmarks (titles), attachments (names, file names, descriptions), comments (text, rich text, subject or author of those that remain) and xmp (XMP on images, fonts, forms, annotations and other objects), with their total; doc_remove_hidden removes them. unsearched: true means the removed text couldn't be searched for, so every such place holding any text is counted. Undoable until saved; the saved file no longer contains the content. The result's save_as is the document's name with _Redacted before the extension (contract.pdf gives contract_Redacted.pdf; a name that already ends in _Redacted is unchanged); pass it to doc_save as path to save under that name.",
+         )
+         .destructive()
+         .with(schema(json!({ "doc": doc(), "pages": pages("whose marks to apply (default: all)") }), &["doc"])),
+diff --git a/crates/engine/src/document.rs b/crates/engine/src/document.rs
+index cc2df663cbd5257200b1a7dcf96a85a9c57fc6b2..403606dcb9345ffc6eb4cc547fec04073b15eb21 100644
+--- a/crates/engine/src/document.rs
++++ b/crates/engine/src/document.rs
+@@ -990,7 +990,7 @@ pub(crate) fn recovered_render_password(cos: &pdfcraft_cos::Document) -> Option<
+     cos.security().and_then(|s| s.recovered_user_password()).map(|user| renderer_password(&user))
+ }
+ 
+-/// Fails when the renderer still draws text under an applied redaction mark.
++/// Fails when the renderer still draws text, or anything else, under an applied redaction mark.
+ ///
+ /// Redaction decides what lies under a mark from the positions its own interpreter computes, and
+ /// its verify pass reuses them. Where they differ from the renderer's (a standard font without
+@@ -1001,7 +1001,15 @@ pub(crate) fn recovered_render_password(cos: &pdfcraft_cos::Document) -> Option<
+ /// write it, without the marks' own `overlays` (the box and its label are drawn on purpose), its
+ /// text is extracted, and a glyph still mostly inside a mark fails the edit: the caller keeps
+ /// the document as it was.
++///
++/// The text layer places a glyph by its box, as redaction does, but its paint can lie elsewhere
++/// (a Type 3 glyph procedure drawing away from its box, an outline stroked wide). So each marked
++/// page is also drawn on a transparent page, and the inner part of every mark ([`mark_interior`])
++/// must stay empty. The images the apply made from partly covered ones (the object numbers
++/// `before`, the document it ran on, doesn't have) still paint their cleared pixels: they are
++/// drawn as nothing here.
+ pub(crate) fn shown_under_redactions(
++    before: &pdfcraft_cos::Document,
+     after: &pdfcraft_cos::Document,
+     marks: &[(pdfcraft_cos::ObjRef, pdfcraft_redact::Mark)],
+     overlays: &[pdfcraft_cos::ObjRef],
+@@ -1039,6 +1047,17 @@ pub(crate) fn shown_under_redactions(
+         let kept: Vec<Object> = list.into_iter().filter(|o| !o.as_ref().is_some_and(|r| overlays.contains(&r))).collect();
+         shown.update_dict(page.obj, |d| d.set(b"Contents".to_vec(), Object::Array(kept))).map_err(|e| EditError::Write(e.to_string()))?;
+     }
++    let old: std::collections::HashSet<u32> = before.object_numbers().into_iter().collect();
++    for num in after.object_numbers().into_iter().filter(|n| !old.contains(n)) {
++        let r = pdfcraft_cos::ObjRef::new(num, 0);
++        let image = match &*after.get(r) {
++            Object::Stream(s) => s.dict.get(b"Subtype").is_some_and(|t| after.resolve(t).as_name() == Some(b"Image".as_slice())),
++            _ => false,
++        };
++        if image {
++            shown.set(r, Object::Stream(blank_image()));
++        }
++    }
+     let bytes = Arc::new(write_incremental(&shown, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?);
+     // Page geometry comes from the document as it is now written: a page moved earlier in the batch
+     // brings its own size and rotation with it.
+@@ -1050,7 +1069,7 @@ pub(crate) fn shown_under_redactions(
+         return Err(RedactError::AmbiguousPages.into());
+     }
+     let config = RenderConfig { password: password.map(Arc::from), ..Default::default() };
+-    let mut renderer = pdfcraft_render::PageRenderer::new(bytes, config);
++    let mut renderer = pdfcraft_render::PageRenderer::new(bytes.clone(), config);
+     let mut residue = 0;
+     for &pi in &marked {
+         let request = pdfcraft_render::RenderRequest { page: pi, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() };
+@@ -1074,5 +1093,57 @@ pub(crate) fn shown_under_redactions(
+     if residue > 0 {
+         return Err(RedactError::Residue(residue).into());
+     }
++    let config = RenderConfig { password: password.map(Arc::from), transparent: true, ..Default::default() };
++    let mut renderer = pdfcraft_render::PageRenderer::new(bytes, config);
++    for &pi in &marked {
++        let inner: Vec<[f64; 4]> = rects_of.get(&pi).into_iter().flatten().filter_map(|r| mark_interior(*r)).collect();
++        let (Some(info), false) = (pages.get(pi), inner.is_empty()) else { continue };
++        // Two pixels a point, the longer side at most 4096 pixels.
++        let scale = 2.0_f32.min(4096.0 / info.width.max(info.height).max(1.0));
++        let drawn = renderer.render(pdfcraft_render::RenderRequest { page: pi, scale, ..Default::default() });
++        if drawn.error.is_some() || drawn.width == 0 || drawn.height == 0 {
++            return Err(RedactError::Unreadable(pi + 1).into());
++        }
++        let (w, h) = (drawn.width as usize, drawn.height as usize);
++        let (sx, sy) = (drawn.width as f32 / info.width.max(1e-3), drawn.height as f32 / info.height.max(1e-3));
++        for r in inner {
++            let (a, b) = (info.user_to_view(r[0] as f32, r[1] as f32), info.user_to_view(r[2] as f32, r[3] as f32));
++            // The whole pixels inside it (a cast saturates, NaN to 0).
++            let x0 = ((a[0].min(b[0]) * sx).ceil().max(0.0) as usize).min(w);
++            let x1 = ((a[0].max(b[0]) * sx).floor().max(0.0) as usize).min(w);
++            let y0 = ((a[1].min(b[1]) * sy).ceil().max(0.0) as usize).min(h);
++            let y1 = ((a[1].max(b[1]) * sy).floor().max(0.0) as usize).min(h);
++            // Coverage above 16 of 255 counts as drawn.
++            if (y0..y1).any(|y| (x0..x1).any(|x| drawn.rgba.get((y * w + x) * 4 + 3).is_some_and(|alpha| *alpha > 16))) {
++                residue += 1;
++            }
++        }
++    }
++    if residue > 0 {
++        return Err(RedactError::Residue(residue).into());
++    }
+     Ok(())
+ }
++
++/// The inner part of a mark (`r`, normalized user space) that must be drawn empty: a quarter of
++/// its smaller side in from each edge, at least 3 and at most 12 points. Redaction keeps a glyph
++/// that is less than a fifth under a mark, a glyph's paint can pass its box (an accent, an italic
++/// overhang), and anti-aliasing blurs every edge. `None` for a mark too small to have one.
++fn mark_interior(r: [f64; 4]) -> Option<[f64; 4]> {
++    let edge = ((r[2] - r[0]).min(r[3] - r[1]) / 4.0).clamp(3.0, 12.0);
++    let i = [r[0] + edge, r[1] + edge, r[2] - edge, r[3] - edge];
++    (i[2] > i[0] && i[3] > i[1]).then_some(i)
++}
++
++/// A one-pixel stencil mask that paints nothing.
++fn blank_image() -> pdfcraft_cos::Stream {
++    use pdfcraft_cos::Object;
++    let mut d = pdfcraft_cos::Dict::new();
++    d.set(b"Type".to_vec(), Object::name("XObject"));
++    d.set(b"Subtype".to_vec(), Object::name("Image"));
++    d.set(b"Width".to_vec(), Object::Int(1));
++    d.set(b"Height".to_vec(), Object::Int(1));
++    d.set(b"ImageMask".to_vec(), Object::Bool(true));
++    // Under the default /Decode [0 1], a sample of 1 leaves the page as it is.
++    pdfcraft_cos::Stream::flate(d, &[0xFF])
++}
+diff --git a/crates/engine/src/session/editing.rs b/crates/engine/src/session/editing.rs
+index 01d7754ea4b7ba4e0a67a4c57ceae09c8f3c9b16..9e0273d634265cc3288d0080de026d5066d54070 100644
+--- a/crates/engine/src/session/editing.rs
++++ b/crates/engine/src/session/editing.rs
+@@ -212,7 +212,7 @@ impl Session {
+                     "a batch that deletes a page with a redaction mark and adds pages can't be verified; the document was not changed".into(),
+                 ));
+             }
+-            guard(|| shown_under_redactions(&next, &cx.redaction_marks, &cx.redaction_overlays, doc.password.as_deref()))
++            guard(|| shown_under_redactions(&editor.cos, &next, &cx.redaction_marks, &cx.redaction_overlays, doc.password.as_deref()))
+                 .unwrap_or_else(|m| Err(EditError::Invalid(format!("{} failed unexpectedly ({m}); the document was not changed", edit.label()))))
+                 .inspect_err(|_| discard_edit_callbacks(&cx))?;
+         }
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index 20e882d911dce3d19848a4a8cea4b8e405f0070e..c03044648ab4561321e62702972c9e46a39a7de6 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -3800,7 +3800,7 @@ fn the_renderer_check_refuses_text_still_shown_under_a_mark() {
+     let model = pdfcraft_model::pages(&cos);
+     let marks: Vec<_> = pdfcraft_redact::marks(&cos).into_iter().filter_map(|m| model.get(m.page).map(|p| (p.obj, m))).collect();
+     let refused = |cos: &pdfcraft_cos::Document| {
+-        let shown = shown_under_redactions(cos, &marks, &[], None);
++        let shown = shown_under_redactions(cos, cos, &marks, &[], None);
+         matches!(shown, Err(EditError::Redact(pdfcraft_redact::RedactError::Residue(n))) if n > 0)
+     };
+     assert!(refused(&cos));
+@@ -3811,6 +3811,65 @@ fn the_renderer_check_refuses_text_still_shown_under_a_mark() {
+     assert!(refused(&cos), "the labelled input stream was not checked");
+ }
+ 
++/// A page 300 points square drawing `body` with `resources`, objects 6 on from `extra`, and a
++/// redaction mark over `mark` with no fill, so only what the page itself draws can be under it.
++fn page_with_mark(resources: &str, body: &str, extra: &[String], mark: [f64; 4]) -> Vec<u8> {
++    let [x0, y0, x1, y1] = mark;
++    let mut objs = vec![
++        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
++        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>".to_string(),
++        format!("<< /Type /Page /Parent 2 0 R /Resources << {resources} >> /Contents 4 0 R /Annots [5 0 R] >>"),
++        format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()),
++        format!("<< /Type /Annot /Subtype /Redact /Rect [{x0} {y0} {x1} {y1}] >>"),
++    ];
++    objs.extend_from_slice(extra);
++    pdf_of(&objs)
++}
++
++/// Paint redaction and the text layer place away from where the page draws it: a Type 3 glyph
++/// whose procedure paints 100 points above its box, and a letter whose outline is stroked 40
++/// points wide. Neither letter's box is under the mark over that paint, but the page as drawn
++/// still has it there: the apply is refused and the document is left as it was.
++#[test]
++fn ink_left_under_a_mark_refuses_the_apply() {
++    let glyph = "100 0 d0 0 1000 100 100 re f";
++    let type3 = [
++        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << /a 7 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [100] /Resources << >> >>".to_string(),
++        format!("<< /Length {} >>\nstream\n{glyph}\nendstream", glyph.len()),
++    ];
++    let helvetica = ["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()];
++    let pages = [
++        page_with_mark("/Font << /T3 6 0 R >>", "BT /T3 10 Tf 20 100 Td (a) Tj ET", &type3, [10.0, 190.0, 60.0, 220.0]),
++        page_with_mark("/Font << /F1 6 0 R >>", "40 w BT 1 Tr /F1 10 Tf 20 100 Td (I) Tj ET", &helvetica, [10.0, 115.0, 60.0, 145.0]),
++    ];
++    let refused = pages.map(|page| {
++        let mut s = Session::new();
++        let id = s.open("ink.pdf", None, Arc::new(page), None).unwrap();
++        let applied = s.apply(id, Edit::ApplyRedactions { pages: None });
++        matches!(applied, Err(EditError::Redact(pdfcraft_redact::RedactError::Residue(1)))) && !s.get(id).unwrap().dirty
++    });
++    assert_eq!(refused, [true, true], "an apply went through with ink under the mark (Type 3 glyph, stroked outline)");
++}
++
++/// The drawn-page check passes an ordinary apply: an image partly under the mark (its covered
++/// pixels cleared, which draws them black), words under it, and a line just above it whose
++/// descenders reach into it.
++#[test]
++fn an_ordinary_apply_passes_the_drawn_page_check() {
++    let image = format!(
++        "<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 201 >>\nstream\n{}>\nendstream",
++        "80".repeat(100)
++    );
++    let extra = [image, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string()];
++    let body = "q 200 0 0 200 20 20 cm /Im1 Do Q BT /F1 12 Tf 110 150 Td (Hidden words) Tj 0 132 Td (Typography kept) Tj ET";
++    let page = page_with_mark("/XObject << /Im1 6 0 R >> /Font << /F1 7 0 R >>", body, &extra, [100.0, 100.0, 280.0, 280.0]);
++    let mut s = Session::new();
++    let id = s.open("ordinary.pdf", None, Arc::new(page), None).unwrap();
++    s.apply(id, Edit::ApplyRedactions { pages: None }).unwrap();
++    let text = page_texts(&s, id).concat();
++    assert!(!text.contains("Hidden") && text.contains("Typography kept"), "{text}");
++}
++
+ /// Inline image data `7FEI 1 0 0 1 200 0 cm` holds an `EI` the renderer ends the image at, so it
+ /// runs the `cm` and shows SECRET 200 pt to the right. Redaction reads the image the same way, so
+ /// a mark drawn over the word as shown takes it out of the file.
+diff --git a/crates/redact/README.md b/crates/redact/README.md
+index 35dad1bb0f1cb221a7538f4384a59429252d4a94..8a2b47b596f791cc9390a2c75f364a6b877a1ec4 100644
+--- a/crates/redact/README.md
++++ b/crates/redact/README.md
+@@ -200,7 +200,8 @@ sanitize::sanitize(&mut doc)?;                             // all of them
+ Categories: metadata (`/Info`, XMP), file attachments, comments, form fields (flattened so the
+ values stay visible), hidden text (render modes 3 and 7, or wholly off the page), hidden layers
+ (content of off optional-content groups, then the groups), bookmarks, links/actions/JavaScript,
+-and `/PieceInfo` private data. XMP metadata, private data, associated files (`/AF`) and
++and private data (`/PieceInfo`, prepress `/OPI` and `/Alternates`, and pages' thumbnails, `/Thumb`,
++which picture the page as it was). XMP metadata, private data other than thumbnails, associated files (`/AF`) and
+ additional actions (`/AA`) are removed from every object reachable from the catalog that owns
+ them (images, fonts, Forms, annotations and fields as well as the catalog and pages), never from
+ name maps such as resource dictionaries. Content is read strictly: a page whose content can't be
+diff --git a/crates/redact/src/identification.rs b/crates/redact/src/identification.rs
+index 65035afda6507b77303d3be48d5195716c4c1f88..08cd3bece2f1be94e1a717373e217030025dfbde 100644
+--- a/crates/redact/src/identification.rs
++++ b/crates/redact/src/identification.rs
+@@ -1,12 +1,12 @@
+ //! The PDF/A and PDF/UA identification of a document XMP packet the metadata check removes
+ //! (#2539 review).
+ //!
+-//! The scrub removes the catalog's XMP packet whole when it holds the removed text, and the
+-//! packet is where a file says it conforms to PDF/A (ISO 19005, the `pdfaid` schema) or PDF/UA
+-//! (ISO 14289, `pdfuaid`). Rather than drop that claim silently, the scrub writes back a packet
+-//! holding only those identification properties, read by namespace (not by prefix), each
+-//! checked to be the short code it must be (a part number, a conformance letter, a year), and
+-//! none of them holding the removed text. Nothing else of the old packet is copied. What became
++//! The scrub removes the catalog's XMP packet whole when it holds the removed text or a
++//! thumbnail (#7921), and the packet is where a file says it conforms to PDF/A (ISO 19005, the
++//! `pdfaid` schema) or PDF/UA (ISO 14289, `pdfuaid`). Rather than drop that claim silently, the
++//! scrub writes back a packet holding only those identification properties, read by namespace
++//! (not by prefix), each checked to be the short code it must be (a part number, a conformance
++//! letter, a year), and none of them holding the removed text. Nothing else of the old packet is copied. What became
+ //! of each claim is reported ([`Identification`]).
+ 
+ use pdfcraft_cos::{Dict, Document, Object, Stream};
+diff --git a/crates/redact/src/image.rs b/crates/redact/src/image.rs
+index 8578ca32cdf206679841aad184209fb72b2f0e25..63396c7aaaefb6acb298031f915b788ba1516f15 100644
+--- a/crates/redact/src/image.rs
++++ b/crates/redact/src/image.rs
+@@ -88,7 +88,8 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
+         return None;
+     }
+     let (w, h) = (s.dict.int(b"Width")?, s.dict.int(b"Height")?);
+-    if w <= 0 || h <= 0 || (w as u64) * (h as u64) > MAX_PIXELS {
++    // Checked: two dimensions of 2^32 or more would overflow the product.
++    if w <= 0 || h <= 0 || (w as u64).checked_mul(h as u64).is_none_or(|n| n > MAX_PIXELS) {
+         return None;
+     }
+     let (w, h) = (w as usize, h as usize);
+@@ -170,15 +171,22 @@ fn decode_and_clear(doc: &Document, s: &Stream, ctm: &Matrix, rects: &[[f64; 4]]
+     if cleared == 0 {
+         return Some(None);
+     }
++    // A reader that follows `/F` draws the other file's samples, not these cleared ones (ISO
++    // 32000-2 §7.3.8.2), so a covered image whose data is elsewhere is removed whole, as the JPEG
++    // and JBIG2 paths do (#10616). One no mark covers was kept above.
++    if data_elsewhere(doc, s) {
++        return None;
++    }
+     let mut dict = s.dict.clone();
+-    for key in [b"Length".as_slice(), b"DecodeParms", b"DP", b"Alternates"] {
++    // The image's own XMP packet describes the image as it was, and may carry a thumbnail of it
++    // (`xmp:Thumbnails`): the copy doesn't keep it, so a full save leaves it out with the
++    // original, as when the image is removed whole (#7981).
++    for key in [b"Length".as_slice(), b"DecodeParms", b"DP", b"Alternates", b"Metadata"] {
+         dict.remove(key);
+     }
+-    if !data_elsewhere(doc, s) {
+-        // Parameters for data in another file mean nothing without `/F`, but may name a dictionary.
+-        dict.remove(b"FFilter");
+-        dict.remove(b"FDecodeParms");
+-    }
++    // Parameters for data in another file mean nothing without `/F`, but may name a dictionary.
++    dict.remove(b"FFilter");
++    dict.remove(b"FDecodeParms");
+     Some(Some(smallest(dict, &data, w, h, ncomp == 1 && bpc == 1, is_jbig2)))
+ }
+ 
+diff --git a/crates/redact/src/interp.rs b/crates/redact/src/interp.rs
+index 2abf74f8098fa2b2250726105def693b676b05c8..02dca2d1fcb97445acda5b038d76b54eddbcfc82 100644
+--- a/crates/redact/src/interp.rs
++++ b/crates/redact/src/interp.rs
+@@ -509,6 +509,9 @@ struct Walk {
+     /// save and restore them too (ISO 32000-2 §9.4.1 as corrected by the PDF Association's
+     /// errata, issue 368), as the renderer does.
+     stack: Vec<(Gs, Matrix, Matrix)>,
++    /// A `q` went past [`MAX_GS_STACK`](crate::verify::limits::MAX_GS_STACK) (#10335): what the
++    /// content draws after it can't be followed, and it is said once.
++    too_deep: bool,
+     tm: Matrix,
+     tlm: Matrix,
+     fonts_res: Dict,
+@@ -536,6 +539,7 @@ impl Walk {
+         Self {
+             gs,
+             stack: Vec::new(),
++            too_deep: false,
+             tm: Matrix::IDENTITY,
+             tlm: Matrix::IDENTITY,
+             fonts_res: res_dict(doc, resources, b"Font"),
+@@ -714,9 +718,32 @@ impl Walk {
+         // behind clipping (F-008). Refuse partial clip retention and remove the path.
+     }
+ 
++    /// Content that saves the graphics state deeper than the stack is kept: Apply refuses the
++    /// page, and the scans count it, as for a form whose `/Matrix` can't be read.
++    fn stack_too_deep(&mut self, scope: &mut Scope<'_>) {
++        if std::mem::replace(&mut self.too_deep, true) {
++            return;
++        }
++        if scope.mode == Mode::Apply {
++            self.out.error.get_or_insert_with(|| {
++                RedactError::Refused(format!(
++                    "the content saves the graphics state more than {} levels deep, so what it draws can't be followed",
++                    crate::verify::limits::MAX_GS_STACK
++                ))
++            });
++        } else if scope.everywhere() {
++            scope.layer_blocks += 1;
++        } else {
++            self.out.residue += 1;
++        }
++    }
++
+     fn graphics_state(&mut self, doc: &Document, scope: &mut Scope<'_>, op: &Op) {
+         let last = op.nums::<1>().map(|[v]| v);
+         match op.op.as_slice() {
++            // Each saved state is a copy of the whole state: the stack is bounded, as the proof's
++            // and the renderer's are, and content that goes deeper fails closed (#10335).
++            b"q" if self.stack.len() >= crate::verify::limits::MAX_GS_STACK => self.stack_too_deep(scope),
+             b"q" => self.stack.push((self.gs.clone(), self.tm, self.tlm)),
+             b"Q" => {
+                 if let Some((g, m, lm)) = self.stack.pop() {
+@@ -1313,6 +1340,9 @@ fn xobject(
+             }
+             let mut dict = s.dict.clone();
+             dict.remove(b"Length");
++            // The form's own XMP packet describes it as it drew before, and may carry a thumbnail
++            // of it (`xmp:Thumbnails`), as an image's may (#7981).
++            dict.remove(b"Metadata");
+             if new_data.is_some() {
+                 // As for page content streams: the source text of an added item (Edit ▸ Add
+                 // content) would keep what the rewrite removed.
+diff --git a/crates/redact/src/interp/prune.rs b/crates/redact/src/interp/prune.rs
+index 134de8bd2e5cc34ab3e1c9598a9f3c9c00059c3b..07d5847b7a56a231f0ac939863344af7f364d707 100644
+--- a/crates/redact/src/interp/prune.rs
++++ b/crates/redact/src/interp/prune.rs
+@@ -292,12 +292,13 @@ fn drawn_through(doc: &Document, res: &Dict) -> (Vec<ObjRef>, Vec<Dict>) {
+ /// replaced by a private copy on its node, so a dictionary object shared with other nodes is
+ /// left as it is for them. Retired properties are likewise unlinked only when none of the
+ /// holder's pages or inheriting forms names them. Fails closed when use cannot be determined.
++/// A doomed XObject is matched under every generation the document reads it by ([`with_aliases`]).
+ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_properties: &[Object]) -> Result<(), RedactError> {
+     crate::type3::unlink_type3(doc)?;
+     if doomed.is_empty() && retired_properties.is_empty() {
+         return Ok(());
+     }
+-    let doomed: HashSet<ObjRef> = doomed.iter().copied().collect();
++    let doomed = with_aliases(doc, doomed);
+     let (holders, _) = resource_holders(doc);
+     let index: HashMap<ObjRef, usize> = pdfcraft_model::pages(doc).iter().enumerate().map(|(i, p)| (p.obj, i)).collect();
+     let holder_nodes: Vec<ObjRef> = holders.iter().map(|(node, _)| *node).collect();
+@@ -359,6 +360,22 @@ pub(crate) fn unlink_doomed(doc: &mut Document, doomed: &[ObjRef], retired_prope
+     Ok(())
+ }
+ 
++/// `refs`, and every other reference that reads the same object: in a repaired file whose
++/// cross-reference row and object header give different generations, cos reads the object under
++/// either (#1143), so a resource may name it under the one the redaction didn't see. A generation
++/// the document doesn't accept for that number reads as null and names nothing, so it isn't added.
++fn with_aliases(doc: &Document, refs: &[ObjRef]) -> HashSet<ObjRef> {
++    let mut all = HashSet::with_capacity(refs.len());
++    for r in refs {
++        all.insert(*r);
++        let accepted = doc.accepted_generations(r.num);
++        if accepted.contains(&r.generation) {
++            all.extend(accepted.into_iter().map(|generation| ObjRef::new(r.num, generation)));
++        }
++    }
++    all
++}
++
+ /// Retire only properties removed from a rewritten scope, preserving names still used by any
+ /// content sharing this holder. Different pages' streams must never be concatenated together.
+ /// `pages` are the (1-based) pages whose content `contents` are, in order, named when theirs
+diff --git a/crates/redact/src/lib.rs b/crates/redact/src/lib.rs
+index d2cd309a9d07d199d761a0a75dbf4ffa530b0a3c..9ca38f0d7a3106b5804c1519749cdc0439371598 100644
+--- a/crates/redact/src/lib.rs
++++ b/crates/redact/src/lib.rs
+@@ -11,7 +11,8 @@
+ //!
+ //! A verification pass then re-reads every redacted page; if any glyph or inline image is still
+ //! under a region the whole operation fails (callers keep the previous document: fail-closed).
+-//! Finally, document metadata (`/Info` entries, XMP) that repeats the removed text is removed.
++//! Finally, document metadata (`/Info` entries, XMP) that repeats the removed text is removed, and
++//! so is the catalog's and pages' XMP that carries a thumbnail of a page as it was.
+ //! Places it leaves as they are (bookmark titles, attachments, remaining comments, other XMP)
+ //! are only counted when they still hold that text ([`Report::still_holding`]). Last, a shared
+ //! JBIG2 symbol dictionary (`/JBIG2Globals`) that anything gone by then used leaves the file too:
+@@ -64,6 +65,10 @@ pub enum RedactError {
+         "the document's page tree and its rendered pages disagree on how many pages there are, so the redaction could not be verified; nothing was changed"
+     )]
+     AmbiguousPages,
++    /// The form's fields nest deeper than the action walk goes, so an `/A` below could be left in
++    /// the file while the removal reported success. The document may be partially modified.
++    #[error("the form's fields are nested too deeply to remove their actions; discard the partially modified document")]
++    FieldDepth,
+     /// Redact annotations with no readable area (neither usable `/QuadPoints` nor a usable `/Rect`).
+     /// Skipping them would leave the text under them in the file while the others report success.
+     #[error(
+@@ -269,7 +274,9 @@ pub struct Report {
+     /// only streams a check for text left under the marks may skip: an input stream labelled
+     /// like an overlay (`/PCMark /Redaction`) is checked like any other.
+     pub overlays: Vec<ObjRef>,
+-    /// Document information entries and XMP streams removed because they held redacted text.
++    /// Document information entries and XMP streams removed because they held redacted text,
++    /// and the catalog's and pages' XMP streams removed because they carried a thumbnail, a
++    /// picture of a page as it was (#7921).
+     pub metadata: usize,
+     /// What became of the PDF/A and PDF/UA identification when the catalog's XMP packet was
+     /// removed: written back in a packet of its own, or lost (see [`Identification`]).
+diff --git a/crates/redact/src/metadata.rs b/crates/redact/src/metadata.rs
+index a2a1605f25eff8d650015286b34fa3a45d594992..8dab3795cb40c6a919ca882d606b1516891fdfc9 100644
+--- a/crates/redact/src/metadata.rs
++++ b/crates/redact/src/metadata.rs
+@@ -12,6 +12,10 @@
+ //! removed run, is removed whole: editing the XML in place could leave it malformed or keep the
+ //! term in another spelling. A PDF/A identification in that packet goes with it.
+ //!
++//! A catalog or page XMP packet that carries a thumbnail (`xmp:Thumbnails`, an `xmpGImg:image`
++//! in base 64) is removed the same way, whatever text it holds: the picture shows the page as it
++//! was before the marks were applied, and no text search can find what it shows (#7921).
++//!
+ //! Fail-closed: XMP that isn't UTF-8 or UTF-16, or whose filter data is damaged or behind more than
+ //! one filter (it is decoded strictly, so nothing after damage goes unsearched), goes; text too
+ //! large to search against every term counts as matching, and when the removed text itself was cut short (too many runs or terms,
+@@ -470,14 +474,15 @@ impl Search {
+ /// What [`scrub`] did.
+ #[derive(Debug, Default)]
+ pub(crate) struct Scrubbed {
+-    /// `/Info` entries and XMP streams removed.
++    /// `/Info` entries and XMP streams removed (for the removed text or a thumbnail).
+     pub(crate) removed: usize,
+     /// What became of the PDF/A and PDF/UA identification of a removed catalog packet.
+     pub(crate) identification: crate::Identification,
+ }
+ 
+ /// Remove the metadata that still holds `removed` text: matching `/Info` entries, and the
+-/// catalog's and pages' XMP streams that mention it. `complete` is false when the collection of
++/// catalog's and pages' XMP streams that mention it or carry a thumbnail ([`has_thumbnail`],
++/// which goes even when no text was removed). `complete` is false when the collection of
+ /// removed text was cut short; then, as when the terms themselves exceed their limits, every
+ /// `/Info` string and every XMP stream goes. A removed catalog packet's PDF/A and PDF/UA
+ /// identification is written back in a packet of its own ([`crate::identification`]).
+@@ -489,13 +494,11 @@ pub(crate) fn scrub(doc: &mut Document, removed: &[String], complete: bool) -> R
+ pub(crate) fn scrub_within(doc: &mut Document, removed: &[String], complete: bool, limit: usize) -> Result<Scrubbed, pdfcraft_cos::CosError> {
+     let search = Search::new(removed, complete, limit);
+     let mut out = Scrubbed::default();
+-    if search.is_nothing() {
+-        return Ok(out);
+-    }
+     let mut n = 0;
+ 
+-    // The information dictionary, direct in the trailer or an object of its own.
+-    let info_obj = doc.trailer().get(b"Info").cloned();
++    // The information dictionary, direct in the trailer or an object of its own. Only text can
++    // hold the removed text: with none removed, nothing here goes.
++    let info_obj = doc.trailer().get(b"Info").cloned().filter(|_| !search.is_nothing());
+     if let Some(info) = info_obj.as_ref().and_then(|i| doc.resolve(i).as_dict().cloned()) {
+         let doomed: Vec<Vec<u8>> =
+             info.iter().filter(|(_, v)| doc.resolve(v).as_string().is_some_and(|s| search.text(&text_string(s)))).map(|(k, _)| k.to_vec()).collect();
+@@ -512,11 +515,12 @@ pub(crate) fn scrub_within(doc: &mut Document, removed: &[String], complete: boo
+         }
+     }
+ 
+-    // XMP on the catalog and on every page.
++    // XMP on the catalog and on every page: a packet goes when it holds the removed text, or a
++    // thumbnail, which pictures a page as it was before the marks were applied (#7921).
+     let root = doc.root();
+     for holder in catalog_and_pages(doc) {
+         let Some(xmp) = doc.get(holder).as_dict().and_then(|d| d.get(b"Metadata").cloned()) else { continue };
+-        if search.xmp(doc, &xmp) {
++        if search.xmp(doc, &xmp) || has_thumbnail(doc, &xmp) {
+             // The catalog's packet says whether the file conforms to PDF/A or PDF/UA: that much
+             // is written back, in a packet of its own.
+             let replacement = if Some(holder) == root {
+@@ -539,6 +543,22 @@ pub(crate) fn scrub_within(doc: &mut Document, removed: &[String], complete: boo
+     Ok(out)
+ }
+ 
++/// The namespace of the `Thumbnail` structure's fields (`xmpGImg`, XMP Specification Part 2
++/// Table 6, as `pdfcraft_preflight`'s XMP types name it), whose `image` is a picture in base 64.
++const XMP_GIMG: &str = "http://ns.adobe.com/xap/1.0/g/img/";
++
++/// Does the XMP stream `o` carry a thumbnail: an `xmp:Thumbnails` property (by its local name,
++/// under any prefix) or anything in the `xmpGImg` namespace? The packet is searched as written,
++/// entities decoded, so a value that merely says "Thumbnails" counts too, and a packet that can't
++/// be read might hold one, so it does (fail-closed). [`scrub`] runs only once marks were applied,
++/// so every such picture shows a page as it was (#7921).
++fn has_thumbnail(doc: &Document, o: &Object) -> bool {
++    xmp_text(doc, o).is_none_or(|text| {
++        let text = unescape(&text);
++        text.contains(XMP_GIMG) || text.contains("Thumbnails")
++    })
++}
++
+ /// The catalog and the pages: the objects whose XMP [`scrub`] checks.
+ pub(crate) fn catalog_and_pages(doc: &Document) -> Vec<ObjRef> {
+     let mut holders: Vec<ObjRef> = doc.root().into_iter().collect();
+diff --git a/crates/redact/src/sanitize.rs b/crates/redact/src/sanitize.rs
+index 77393932b589b0c29ee77d0981cabfae2698dad7..57fe1901c3f66aa28e17853a423d33ce632b5b18 100644
+--- a/crates/redact/src/sanitize.rs
++++ b/crates/redact/src/sanitize.rs
+@@ -28,8 +28,9 @@ pub enum Hidden {
+     Bookmarks,
+     /// Links, actions (open action, additional actions, what bookmarks run) and document JavaScript.
+     LinksActionsScripts,
+-    /// Private data of other applications (`/PieceInfo`), and prepress data on images and Forms
+-    /// (`/OPI`, `/Alternates`).
++    /// Private data of other applications (`/PieceInfo`), prepress data on images and Forms
++    /// (`/OPI`, `/Alternates`), and page thumbnails (`/Thumb`), which a producer stores as a
++    /// picture of the page as it was.
+     PrivateData,
+ }
+ 
+@@ -419,6 +420,56 @@ fn strip_owned(o: &mut Object, role: Held, keys: &[&[u8]], depth: usize) {
+     }
+ }
+ 
++/// The pages that hold a thumbnail (`/Thumb`), a picture of the page as it was whatever was removed
++/// from it since (#6749). Only a page's own entry is one: elsewhere `/Thumb` can be a name a
++/// producer chose (a collection item's field), so it is not swept like an [`OWNED`] key.
++///
++/// The page tree's leaves come from the page walk, which also finds leaves without `/Type /Page`.
++/// That walk stops at its limits and skips pages outside the tree, and a full save still keeps
++/// such a page when something else names it (a destination), so every object of the file that
++/// says it is a page is looked at as well, and so is every leaf of a page tree node (one with
++/// `/Type /Pages`, or reached from the catalog's `/Pages`) that has no other `/Type`, which keeps
++/// one the walk cut off before reaching (a limit) when it has no `/Type /Page`. A `/Kids` array
++/// elsewhere (a form field's widgets) does not name pages.
++fn page_thumbnails(doc: &Document) -> Vec<ObjRef> {
++    let mut found: std::collections::BTreeSet<ObjRef> = pdfcraft_model::pages(doc)
++        .into_iter()
++        .filter(|p| p.dict.contains(b"Thumb") && matches!(p.dict.name(b"Type"), None | Some(b"Page")))
++        .map(|p| p.obj)
++        .collect();
++    let mut nodes: Vec<ObjRef> = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|d| d.reference(b"Pages"))).into_iter().collect();
++    for num in doc.object_numbers() {
++        let r = ObjRef::new(num, doc.generation(num));
++        let obj = doc.get(r);
++        let Some(d) = obj.as_dict() else { continue };
++        if d.name(b"Type") == Some(b"Page") && d.contains(b"Thumb") {
++            found.insert(r);
++        }
++        if d.name(b"Type") == Some(b"Pages") {
++            nodes.push(r);
++        }
++    }
++    let mut seen = std::collections::HashSet::new();
++    while let Some(node) = nodes.pop() {
++        if !seen.insert(node) {
++            continue;
++        }
++        let obj = doc.get(node);
++        let Some(kids) = obj.as_dict().and_then(|d| d.get(b"Kids")) else { continue };
++        let kids = doc.resolve(kids);
++        for kid in kids.as_array().into_iter().flatten().filter_map(|k| k.as_ref()) {
++            let child = doc.get(kid);
++            let Some(k) = child.as_dict() else { continue };
++            if k.contains(b"Kids") {
++                nodes.push(kid);
++            } else if k.contains(b"Thumb") && matches!(k.name(b"Type"), None | Some(b"Page")) {
++                found.insert(kid);
++            }
++        }
++    }
++    found.into_iter().collect()
++}
++
+ /// Every value of `key` held outside a name map, as [`owners`] finds them: with the indirect
+ /// object that holds it and whether it is that object's own entry (rather than one in a
+ /// dictionary written inside it). Fails as [`owners`] does for a graph nested too deeply.
+@@ -460,6 +511,162 @@ fn collect_owned(o: &Object, role: Held, key: &[u8], depth: usize, found: &mut d
+     }
+ }
+ 
++/// The form-field dictionaries under `/AcroForm /Fields` (through `/Kids`), each once. A field's
++/// own `/A` acts when its widgets are used, so action removal must reach it as well as the
++/// widgets the pages list. A field object, and an indirect `/Kids` array, is entered once
++/// however many parents name it, so a field written in place inside a shared array is listed
++/// once and a cyclic or shared graph ends. The walk stops descending past [`MAX_DIRECT_DEPTH`]
++/// (removal refuses such a nest).
++fn field_dicts(doc: &Document) -> Vec<(Option<ObjRef>, Dict)> {
++    let Some((_, cat)) = catalog(doc) else { return Vec::new() };
++    let mut seen = std::collections::HashSet::new();
++    let mut entries = |o: Option<&Object>, depth: usize| -> Vec<(Option<ObjRef>, Dict, usize)> {
++        let Some(o) = o else { return Vec::new() };
++        if o.as_ref().is_some_and(|r| !seen.insert(r)) {
++            return Vec::new();
++        }
++        doc.resolve(o)
++            .as_array()
++            .cloned()
++            .unwrap_or_default()
++            .into_iter()
++            .filter_map(|e| Some((e.as_ref(), doc.resolve(&e).as_dict().cloned()?, depth)))
++            .collect()
++    };
++    let mut todo = entries(sub(doc, &cat, b"AcroForm").as_ref().and_then(|af| af.get(b"Fields")), 0);
++    let mut listed = std::collections::HashSet::new();
++    let mut fields = Vec::new();
++    while let Some((r, d, depth)) = todo.pop() {
++        if r.is_some_and(|r| !listed.insert(r)) {
++            continue;
++        }
++        if depth < MAX_DIRECT_DEPTH {
++            todo.extend(entries(d.get(b"Kids"), depth + 1));
++        }
++        fields.push((r, d));
++    }
++    fields
++}
++
++/// Widget and Screen annotations that hold an action (`/A`) and that a full save keeps, but that
++/// neither a page's `/Annots` nor the field walk reaches: one only the structure tree names, or a
++/// widget its parent's `/Kids` leaves out (#9438). The owner sweep follows every reference from the
++/// catalog, so it finds them. Each is listed once, in object order.
++fn unreached_actions(doc: &Document) -> Result<Vec<ObjRef>, RedactError> {
++    let (_, holders) = owners(doc, &[b"A"])?;
++    let listed = listed_annotations(doc);
++    let fields: std::collections::HashSet<ObjRef> = field_dicts(doc).into_iter().filter_map(|(r, _)| r).collect();
++    let found: std::collections::BTreeSet<ObjRef> = holders
++        .into_iter()
++        .map(|(r, _)| r)
++        .filter(|r| !listed.contains(r) && !fields.contains(r))
++        .filter(|r| doc.get(*r).as_dict().is_some_and(|d| d.contains(b"A") && matches!(d.name(b"Subtype"), Some(b"Widget" | b"Screen"))))
++        .collect();
++    Ok(found.into_iter().collect())
++}
++
++/// Removes `/A` from every field dictionary, direct ones included: the spec lets a field be
++/// written in place in `/Fields` or `/Kids`, and such a field has no object to update, so the
++/// array that holds it is rewritten instead. Only what changed is written, and an object keeps
++/// its kind (a stream stays a stream). Bounded like the rest of the walk for a malformed nest.
++fn strip_field_actions(doc: &mut Document, cat: &mut Dict) -> Result<(), RedactError> {
++    let acro_ref = cat.get(b"AcroForm").and_then(Object::as_ref);
++    let Some(mut acro) = cat.get(b"AcroForm").map(|o| (*doc.resolve(o)).clone()).filter(|o| o.as_dict().is_some()) else { return Ok(()) };
++    let Some(fields_obj) = acro.as_dict().and_then(|d| d.get(b"Fields")).cloned() else { return Ok(()) };
++    let fields_ref = fields_obj.as_ref();
++    let mut seen = std::collections::HashSet::new();
++    seen.extend(fields_ref);
++    let mut fields = (*doc.resolve(&fields_obj)).clone();
++    if !strip_field_array(doc, &mut fields, 0, &mut seen)? {
++        return Ok(());
++    }
++    match fields_ref {
++        Some(r) => doc.set_existing(r, fields)?,
++        None => {
++            if let Some(d) = acro.as_dict_mut() {
++                d.set(b"Fields".to_vec(), fields);
++            }
++            match acro_ref {
++                Some(r) => doc.set_existing(r, acro)?,
++                None => {
++                    cat.set(b"AcroForm".to_vec(), acro);
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++/// Strips `/A` from the fields listed in `array`, and from their `/Kids` below. Returns whether
++/// `array` itself changed (a field written in place was rewritten); indirect fields and
++/// `/Kids` arrays are written where they are, and only when something in them changed.
++fn strip_field_array(
++    doc: &mut Document,
++    array: &mut Object,
++    depth: usize,
++    seen: &mut std::collections::HashSet<ObjRef>,
++) -> Result<bool, RedactError> {
++    // Past the limit a deeper `/A` would stay in the file while the removal reported success.
++    if depth > MAX_DIRECT_DEPTH {
++        return Err(RedactError::FieldDepth);
++    }
++    let Object::Array(items) = array else { return Ok(false) };
++    let mut changed = false;
++    for item in items.iter_mut() {
++        // A field, or a `/Kids` array, named more than once is stripped once: revisiting its
++        // subtree for every occurrence is exponential in a small, crafted field graph.
++        if let Some(r) = item.as_ref()
++            && !seen.insert(r)
++        {
++            continue;
++        }
++        let mut field = (*doc.resolve(item)).clone();
++        let Some(dict) = field.as_dict_mut() else { continue };
++        let mut edited = dict.remove(b"A").is_some();
++        if let Some(kids) = dict.get(b"Kids").cloned() {
++            // A child list may be an indirect array: it is edited in place, or the actions in it
++            // would stay in the file while the walk reported them removed.
++            let kids_ref = kids.as_ref();
++            if kids_ref.is_none_or(|r| seen.insert(r)) {
++                let mut list = (*doc.resolve(&kids)).clone();
++                if strip_field_array(doc, &mut list, depth + 1, seen)? {
++                    match kids_ref {
++                        Some(r) => doc.set_existing(r, list)?,
++                        None => {
++                            dict.set(b"Kids".to_vec(), list);
++                            edited = true;
++                        }
++                    }
++                }
++            }
++        }
++        if !edited {
++            continue;
++        }
++        match item.as_ref() {
++            Some(r) => doc.set_existing(r, field)?,
++            None => {
++                *item = field;
++                changed = true;
++            }
++        }
++    }
++    Ok(changed)
++}
++
++/// Whether an annotation holds a primary action (`/A`) that only action removal takes out:
++/// links go whole, and one with `/AA` is counted through it.
++fn primary_action_only(d: &Dict) -> bool {
++    has_primary_action(d) && !d.contains(b"AA") && d.name(b"Subtype") != Some(b"Link")
++}
++
++/// Whether an annotation's `/A` is an action. A Movie annotation's is not: it says whether and how
++/// its movie plays, and playing is the default (ISO 32000, movie annotations), so taking out `/A false`
++/// would turn playback on (#9437).
++fn has_primary_action(d: &Dict) -> bool {
++    d.contains(b"A") && d.name(b"Subtype") != Some(b"Movie")
++}
++
+ /// A comment as the comments list sees it, less file attachments (removed with Attachments) and
+ /// redaction marks.
+ fn is_comment(subtype: &[u8]) -> bool {
+@@ -812,14 +1019,24 @@ pub fn scan_only(doc: &Document, which: &[Hidden]) -> Vec<(Hidden, usize)> {
+                 }
+                 Hidden::Bookmarks => sub(doc, &cat, b"Outlines").map_or(0, |o| outline_len(doc, o.get(b"First"), 0)),
+                 Hidden::LinksActionsScripts => {
++                    let listed = listed_annotations(doc);
+                     count_sub(b"Link")
+                         + usize::from(cat.get(b"OpenAction").is_some_and(|a| doc.resolve(a).as_dict().is_some()))
+                         + owned(Hidden::LinksActionsScripts)
+-                        + annots().iter().filter(|a| !a.contains(b"AA") && a.name(b"Subtype") == Some(b"Widget") && a.contains(b"A")).count()
++                        + annots().iter().filter(|a| primary_action_only(a)).count()
++                        // fields no page lists (a listed widget is counted with the annotations above)
++                        + field_dicts(doc)
++                            .into_iter()
++                            .filter(|(r, d)| r.is_none_or(|r| !listed.contains(&r)) && d.contains(b"A") && !d.contains(b"AA"))
++                            .count()
++                        // widgets and screens reached neither way (one with `/AA` is counted through it)
++                        + unreached_actions(doc).map_or(0, |found| {
++                            found.into_iter().filter(|r| doc.get(*r).as_dict().is_some_and(|d| !d.contains(b"AA"))).count()
++                        })
+                         + sub(doc, names(), b"JavaScript").map_or(0, |t| name_tree_len(doc, &t))
+                         + outline_action_count(doc, &cat)
+                 }
+-                Hidden::PrivateData => owned(Hidden::PrivateData),
++                Hidden::PrivateData => owned(Hidden::PrivateData) + page_thumbnails(doc).len(),
+             };
+             (h, n)
+         })
+@@ -882,8 +1099,23 @@ pub fn remove_hidden(doc: &mut Document, which: &[Hidden]) -> Result<Vec<(Hidden
+     remove_counted(doc, which, &counts, false)
+ }
+ 
++/// The reference that holds the object `r` leads to through references to references, followed as
++/// far as `Document::resolve` follows them (32).
++fn last_ref(doc: &Document, mut r: ObjRef) -> ObjRef {
++    for _ in 0..32 {
++        match &*doc.get(r) {
++            Object::Ref(next) => r = *next,
++            _ => break,
++        }
++    }
++    r
++}
++
+ /// Take off every page the annotations the chosen categories remove (with `fields`, the widgets
+-/// flattening kept), and the actions of those that stay when links, actions and scripts go.
++/// flattening kept), and the actions of those that stay when links, actions and scripts go. A
++/// reply that stays to one that goes (`/IRT`, ISO 32000-2 §12.5.6.2) loses its `/IRT` and `/RT`,
++/// which would keep what it answered, and so an attachment's file or a link's address, in a full
++/// save: it stays as an annotation of its own.
+ fn drop_page_annotations(doc: &mut Document, which: &[Hidden], fields: bool) -> Result<(), RedactError> {
+     // Annotations: comments, attachments, links, actions, and the widgets flattening kept (hidden
+     // ones, and ones with nothing to draw), which still hold their field's value and parent.
+@@ -903,25 +1135,63 @@ fn drop_page_annotations(doc: &mut Document, which: &[Hidden], fields: bool) ->
+         .filter_map(|a| a.as_ref())
+         .filter(|&r| doc.get(r).as_dict().is_some_and(drop_annot))
+         .collect();
++    // The annotation a `/Parent` or `/IRT` names, followed through references to references.
++    let named = |doc: &Document, d: &Dict, key: &[u8]| d.get(key).and_then(Object::as_ref).map(|r| last_ref(doc, r));
++    // A pop-up goes with the annotation its `/Parent` names, held by reference or written in place.
++    let popup_of_removed = |doc: &Document, d: &Dict| {
++        crate::subtype(doc, d).as_deref() == Some(b"Popup") && named(doc, d, b"Parent").is_some_and(|x| removed.contains(&x))
++    };
++    // What goes: the annotations removed, and the pop-ups that go with them.
++    let gone: std::collections::HashSet<ObjRef> = pages
++        .iter()
++        .flat_map(|p| annots_of(doc, &p.dict))
++        .filter_map(|a| a.as_ref())
++        .filter(|&r| removed.contains(&r) || doc.get(r).as_dict().is_some_and(|d| popup_of_removed(doc, d)))
++        .collect();
+     for p in pages {
+         let list = annots_of(doc, &p.dict);
+         let mut kept = Vec::new();
+         for a in list {
+             let Some(r) = a.as_ref() else {
+-                if !doc.resolve(&a).as_dict().is_some_and(drop_annot) {
+-                    kept.push(a);
++                let mut a = a;
++                match doc.resolve(&a).as_dict().cloned() {
++                    Some(d) if drop_annot(&d) || popup_of_removed(doc, &d) => continue,
++                    Some(mut d) if named(doc, &d, b"IRT").is_some_and(|x| gone.contains(&x)) => {
++                        d.remove(b"IRT");
++                        d.remove(b"RT");
++                        a = Object::Dict(d);
++                    }
++                    _ => {}
+                 }
++                // a direct annotation holds its own actions: removed from the entry kept in the array
++                if which.contains(&Hidden::LinksActionsScripts)
++                    && let Object::Dict(d) = &mut a
++                {
++                    if has_primary_action(d) {
++                        d.remove(b"A");
++                    }
++                    d.remove(b"AA");
++                }
++                kept.push(a);
+                 continue;
+             };
+-            let d = doc.get(r).as_dict().cloned().unwrap_or_default();
+-            let parent_gone = d.get(b"Parent").and_then(Object::as_ref).is_some_and(|x| removed.contains(&x));
+-            if removed.contains(&r) || (d.name(b"Subtype") == Some(b"Popup") && parent_gone) {
++            if gone.contains(&r) {
+                 continue;
+             }
+-            if which.contains(&Hidden::LinksActionsScripts) && (d.contains(b"AA") || (d.name(b"Subtype") == Some(b"Widget") && d.contains(b"A"))) {
++            let d = doc.get(r).as_dict().cloned().unwrap_or_default();
++            if named(doc, &d, b"IRT").is_some_and(|x| gone.contains(&x)) {
+                 doc.update_dict(r, |d| {
++                    d.remove(b"IRT");
++                    d.remove(b"RT");
++                })?;
++            }
++            // An annotation's `/A` is an action (a Screen's as much as a widget's), but for a Movie's.
++            if which.contains(&Hidden::LinksActionsScripts) && (d.contains(b"AA") || has_primary_action(&d)) {
++                doc.update_dict(r, |d| {
++                    if has_primary_action(d) {
++                        d.remove(b"A");
++                    }
+                     d.remove(b"AA");
+-                    d.remove(b"A");
+                 })?;
+             }
+             kept.push(a);
+@@ -1008,6 +1278,7 @@ pub(crate) fn remove_counted(
+                 if cat.get(b"OpenAction").is_some_and(|a| doc.resolve(a).as_dict().is_some()) {
+                     cat.remove(b"OpenAction");
+                 }
++                strip_field_actions(doc, &mut cat)?;
+                 if let Some(n) = names.as_mut() {
+                     n.remove(b"JavaScript");
+                 }
+@@ -1043,6 +1314,13 @@ pub(crate) fn remove_counted(
+             Hidden::FormFields => {
+                 cat.remove(b"AcroForm");
+             }
++            Hidden::PrivateData => {
++                for page in page_thumbnails(doc) {
++                    doc.update_dict(page, |d| {
++                        d.remove(b"Thumb");
++                    })?;
++                }
++            }
+             _ => {}
+         }
+         let n = if h == Hidden::FormFields && fields { count(h).max(1) } else { count(h) };
+@@ -1054,6 +1332,16 @@ pub(crate) fn remove_counted(
+         cat.set(b"Names".to_vec(), Object::Dict(n));
+     }
+     doc.set(root, Object::Dict(cat));
++    // Widgets and screens that hold an action but that neither a page nor the field walk reaches
++    // (#9438). The sweep follows the catalog as written above, so the open action and scripts
++    // removed there no longer count, and a chain of them nested past a walk's depth can't stop it.
++    if which.contains(&Hidden::LinksActionsScripts) {
++        for r in unreached_actions(doc)? {
++            doc.update_dict(r, |d| {
++                d.remove(b"A");
++            })?;
++        }
++    }
+     // Metadata, private data, associated files and additional actions on every object that
+     // still owns them (the catalog and pages included).
+     let keys: Vec<&[u8]> = OWNED.iter().filter(|o| which.contains(&o.0)).map(|o| o.1).collect();
+diff --git a/crates/redact/src/tags.rs b/crates/redact/src/tags.rs
+index 03573a97432c74010c05ccf94cba87c3abc33bc3..214be7656dec118b66406a5a765ced719fd411dc 100644
+--- a/crates/redact/src/tags.rs
++++ b/crates/redact/src/tags.rs
+@@ -147,13 +147,31 @@ pub(crate) fn touched(doc: &Document, resources: &Dict, before: &[u8], after: &[
+     (changed, empty)
+ }
+ 
++/// Whether `a` and `b` read the same object: they are equal, or they give one number under two
++/// generations the document accepts for it. In a repaired file whose cross-reference row and object
++/// header give different generations, cos reads the object under either (#1143), so the structure
++/// tree may name a page or form under the one the redaction didn't use. A generation the document
++/// doesn't accept reads as null and names nothing.
++fn same_object(doc: &Document, a: ObjRef, b: ObjRef) -> bool {
++    a == b
++        || (a.num == b.num && {
++            let accepted = doc.accepted_generations(a.num);
++            accepted.contains(&a.generation) && accepted.contains(&b.generation)
++        })
++}
++
+ fn mcid_of(doc: &Document, o: &Object, page: Option<ObjRef>, target: ObjRef, stream: Option<(ObjRef, ObjRef)>) -> Option<i64> {
++    let on_target = |pg: Option<ObjRef>| pg.is_some_and(|p| same_object(doc, p, target));
+     match &*doc.resolve(o) {
+-        Object::Int(n) if page == Some(target) && stream.is_none() => Some(*n),
++        Object::Int(n) if on_target(page) && stream.is_none() => Some(*n),
+         Object::Dict(m) if m.name(b"Type") == Some(b"MCR") => {
+             let pg = m.get(b"Pg").and_then(Object::as_ref).or(page);
+-            let stm = m.get(b"Stm").and_then(Object::as_ref);
+-            (pg == Some(target) && stm == stream.map(|s| s.0)).then(|| m.get(b"MCID").and_then(|id| doc.resolve(id).as_int())).flatten()
++            let in_stream = match (m.get(b"Stm").and_then(Object::as_ref), stream) {
++                (None, None) => true,
++                (Some(stm), Some((original, _))) => same_object(doc, stm, original),
++                _ => false,
++            };
++            (on_target(pg) && in_stream).then(|| m.get(b"MCID").and_then(|id| doc.resolve(id).as_int())).flatten()
+         }
+         _ => None,
+     }
+@@ -277,16 +295,20 @@ pub(crate) fn clean_within(
+                 continue;
+             }
+             if let Some((original, replacement)) = stream.filter(|_| mcid.is_some()) {
++                // Whether the MCR's `/StmOwn` names the original form, under either generation.
++                let owned = |doc: &Document, m: &Dict| m.get(b"StmOwn").and_then(Object::as_ref).is_some_and(|o| same_object(doc, o, original));
+                 if let Some(reference) = kid.as_ref() {
++                    let own = doc.get(reference).as_dict().is_some_and(|m| owned(doc, m));
+                     doc.update_dict(reference, |m| {
+                         m.set(b"Stm".to_vec(), Object::Ref(replacement));
+-                        if m.get(b"StmOwn").and_then(Object::as_ref) == Some(original) {
++                        if own {
+                             m.set(b"StmOwn".to_vec(), Object::Ref(replacement));
+                         }
+                     })?;
+                 } else if let Object::Dict(m) = &mut kid {
++                    let own = owned(doc, m);
+                     m.set(b"Stm".to_vec(), Object::Ref(replacement));
+-                    if m.get(b"StmOwn").and_then(Object::as_ref) == Some(original) {
++                    if own {
+                         m.set(b"StmOwn".to_vec(), Object::Ref(replacement));
+                     }
+                 }
+diff --git a/crates/redact/src/tests.rs b/crates/redact/src/tests.rs
+index 47410a8741b7b24a89f1344fa847929153c3fe84..51631baabac11f0eb98496d2bcd05abdc936476f 100644
+--- a/crates/redact/src/tests.rs
++++ b/crates/redact/src/tests.rs
+@@ -3447,6 +3447,35 @@ fn image_and_a_tail(catalog: &str, image: &str, image_dict: &str, tail: &[u8]) -
+     ])
+ }
+ 
++/// #10335: content that saves the graphics state deeper than the stack the redaction keeps is
++/// refused, not followed with ever more memory, and the proof counts it; content within the stack
++/// is redacted as before.
++#[test]
++fn content_saving_the_graphics_state_too_deep_is_refused() {
++    let depth = |levels: usize| {
++        let mut content = b"q ".repeat(levels);
++        content.extend_from_slice(b"BT /F1 12 Tf 100 100 Td (SECRET) Tj ET ");
++        content.extend(b"Q ".repeat(levels));
++        content
++    };
++    let rect = [[90.0, 90.0, 200.0, 120.0]];
++    let mut doc = one_page(&depth(100), "", vec![]);
++    mark(&mut doc, 0, &rect, "");
++    apply(&mut doc, None).expect("within the stack");
++    assert!(!content(&doc, 0).contains("SECRET"));
++
++    let deep = depth(crate::verify::limits::MAX_GS_STACK + 1);
++    let mut doc = one_page(&deep, "", vec![]);
++    mark(&mut doc, 0, &rect, "");
++    let result = apply(&mut doc, None);
++    assert!(
++        matches!(&result, Err(RedactError::PageRefused { page: 1, reason }) if reason.starts_with("the content saves the graphics state more than 4096 levels deep")),
++        "{result:?}"
++    );
++    let mut doc = one_page(&deep, "", vec![]);
++    assert!(under(&mut doc, 0, &rect) >= 1, "the proof counts what it can't follow");
++}
++
+ /// What the page draws can't be told when content the redaction leaves as it was holds bytes the
+ /// parser can't read: the redaction of an image is refused. In a content stream of the page, the
+ /// walk reads past them and refuses the page itself (`Unreadable`). In a form without resources of
+@@ -4848,6 +4877,26 @@ fn hidden_fixture() -> Document {
+     doc
+ }
+ 
++/// A field whose `/Kids` is an indirect array loses its children's actions too: the walk edits
++/// the array the file holds, not a copy, so a full save cannot carry the script forward.
++#[test]
++fn actions_are_removed_from_an_indirect_kids_array() {
++    use crate::sanitize::{Hidden, remove_hidden};
++    let mut doc = pdf(vec![
++        b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".to_vec(),
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>".to_vec(),
++        b"<< /Fields [5 0 R] >>".to_vec(),
++        b"<< /T (parent) /Kids 6 0 R >>".to_vec(),
++        b"[<< /T (inner) /FT /Sig /Rect [0 0 10 10] /A << /S /JavaScript /JS (app.alert(1)) >> >>]".to_vec(),
++    ]);
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    let kids = (*doc.get(pdfcraft_cos::ObjRef::new(6, 0))).clone();
++    let items = kids.as_array().expect("the indirect array").clone();
++    let inner = doc.resolve(&items[0]).as_dict().expect("the child field").clone();
++    assert!(!inner.contains(b"A"), "the action survived: {inner:?}");
++}
++
+ #[test]
+ fn hidden_information_is_counted_and_removed() {
+     use crate::sanitize::{Hidden, remove_hidden, sanitize, scan};
+@@ -4893,6 +4942,145 @@ fn hidden_information_is_counted_and_removed() {
+     assert!(shown, "the field's value stays visible as page content");
+ }
+ 
++/// A page thumbnail (`/Thumb`) is a picture of the page as it was. Remove Hidden Information's
++/// private data takes it, so Sanitize does too, and a full save no longer holds it (#6749).
++#[test]
++fn page_thumbnails_go_with_private_data_and_sanitize() {
++    use crate::sanitize::{Hidden, remove_hidden, sanitize, scan_only};
++    const MARKER: &[u8; 16] = b"F5-THUMB-PREVIEW";
++    let thumbed = || {
++        let thumb = stream("/Width 16 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", MARKER);
++        let mut doc = one_page(b"BT /F1 10 Tf 10 10 Td (Visible) Tj ET", "", vec![thumb]);
++        let page = pdfcraft_model::pages(&doc)[0].obj;
++        doc.update_dict(page, |d| d.set(b"Thumb".to_vec(), Object::Ref(ObjRef::new(7, 0)))).unwrap();
++        // A collection item's field may be named Thumb too: that is the producer's data, not a
++        // page thumbnail, and stays.
++        let names =
++            pdfcraft_cos::Lexer::new(b"<< /EmbeddedFiles << /Names [(a.txt) << /Type /Filespec /F (a.txt) /CI << /Thumb (KEEP) >> >>] >> >>", 0)
++                .object()
++                .unwrap();
++        doc.update_dict(doc.root().unwrap(), |d| d.set(b"Names".to_vec(), names)).unwrap();
++        doc
++    };
++    let item_keeps_its_field = |doc: &Document| {
++        let cat = doc.get(doc.root().unwrap()).as_dict().cloned().unwrap();
++        let files = cat.get(b"Names").and_then(Object::as_dict).and_then(|n| n.get(b"EmbeddedFiles")).and_then(Object::as_dict).cloned().unwrap();
++        let spec = files.get(b"Names").and_then(Object::as_array).and_then(|a| a.get(1)).and_then(Object::as_dict).cloned().unwrap();
++        spec.get(b"CI").and_then(Object::as_dict).is_some_and(|ci| ci.contains(b"Thumb"))
++    };
++    let holds = |doc: &Document| {
++        let bytes = write_full(doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
++        bytes.windows(MARKER.len()).any(|w| w == MARKER)
++    };
++    assert!(holds(&thumbed()), "the control: a full save keeps the thumbnail");
++
++    let mut doc = thumbed();
++    assert_eq!(scan_only(&doc, &[Hidden::PrivateData]), [(Hidden::PrivateData, 1)]);
++    assert_eq!(remove_hidden(&mut doc, &[Hidden::PrivateData]).unwrap(), [(Hidden::PrivateData, 1)]);
++    assert!(!pdfcraft_model::pages(&doc)[0].dict.contains(b"Thumb"));
++    assert!(!holds(&doc), "private data leaves no thumbnail in the saved file");
++    assert!(item_keeps_its_field(&doc), "a collection item's Thumb field is not a page thumbnail");
++
++    let mut doc = thumbed();
++    sanitize(&mut doc).unwrap();
++    assert!(!pdfcraft_model::pages(&doc)[0].dict.contains(b"Thumb"));
++    assert!(!holds(&doc), "Sanitize leaves no thumbnail in the saved file");
++}
++
++/// A page the page walk does not reach (outside the tree, named only by the open action's
++/// destination) is still written by a full save, and so is its thumbnail: private data takes that
++/// one too (#6749).
++#[test]
++fn a_page_outside_the_page_tree_loses_its_thumbnail() {
++    use crate::sanitize::{Hidden, remove_hidden, scan_only};
++    const MARKER: &[u8; 16] = b"F5-ORPHAN-THUMB!";
++    let thumb = stream("/Width 16 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", MARKER);
++    let orphan = b"<< /Type /Page /MediaBox [0 0 300 300] /Thumb 7 0 R >>".to_vec();
++    let mut doc = one_page(b"BT /F1 10 Tf 10 10 Td (Visible) Tj ET", "", vec![thumb, orphan]);
++    doc.update_dict(doc.root().unwrap(), |d| d.set(b"OpenAction".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(8, 0)), Object::name("Fit")])))
++        .unwrap();
++    assert_eq!(pdfcraft_model::pages(&doc).len(), 1, "the walk does not reach the orphan");
++    let holds = |doc: &Document| {
++        let bytes = write_full(doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
++        bytes.windows(MARKER.len()).any(|w| w == MARKER)
++    };
++    assert!(holds(&doc), "the control: a full save keeps the orphan page and its thumbnail");
++    assert_eq!(scan_only(&doc, &[Hidden::PrivateData]), [(Hidden::PrivateData, 1)]);
++    assert_eq!(remove_hidden(&mut doc, &[Hidden::PrivateData]).unwrap(), [(Hidden::PrivateData, 1)]);
++    assert!(!holds(&doc), "private data leaves no thumbnail in the saved file");
++}
++
++/// The page walk stops after a million tree nodes, so a leaf without `/Type` that comes after them
++/// is not one of `pages` and is still named by `/Kids`: a full save keeps it and its thumbnail.
++#[test]
++fn a_typeless_leaf_beyond_the_walk_limit_loses_its_thumbnail() {
++    use crate::sanitize::{Hidden, remove_hidden, scan_only};
++    const MARKER: &[u8; 16] = b"F5-LATE-THUMB!!!";
++    let kids = (0..1_000_001).map(|n| format!("{} 0 R", 10 + n)).chain(["4 0 R".to_string()]).collect::<Vec<_>>().join(" ");
++    let mut doc = pdf(vec![
++        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
++        format!("<< /Type /Pages /Kids [{kids}] /Count 1 >>").into_bytes(),
++        stream("/Width 16 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", MARKER),
++        b"<< /Parent 2 0 R /MediaBox [0 0 300 300] /Thumb 3 0 R >>".to_vec(),
++    ]);
++    assert!(pdfcraft_model::pages(&doc).is_empty(), "the walk gives up before the leaf");
++    let holds = |doc: &Document| {
++        let bytes = write_full(doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
++        bytes.windows(MARKER.len()).any(|w| w == MARKER)
++    };
++    assert!(holds(&doc), "the control: a full save keeps the leaf and its thumbnail");
++    assert_eq!(scan_only(&doc, &[Hidden::PrivateData]), [(Hidden::PrivateData, 1)]);
++    assert_eq!(remove_hidden(&mut doc, &[Hidden::PrivateData]).unwrap(), [(Hidden::PrivateData, 1)]);
++    assert!(!holds(&doc), "private data leaves no thumbnail in the saved file");
++}
++
++/// A form field's `/Kids` names its widgets, not pages: a widget's own `/Thumb` entry is not a page
++/// thumbnail and stays.
++#[test]
++fn a_widget_under_a_field_keeps_its_thumb_entry() {
++    use crate::sanitize::{Hidden, remove_hidden, scan_only};
++    const KEEP: &[u8] = b"KEEP-WIDGET-THUMB";
++    let field = b"<< /FT /Tx /T (f) /Kids [8 0 R] >>".to_vec();
++    let widget = b"<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [0 0 1 1] /Thumb (KEEP-WIDGET-THUMB) >>".to_vec();
++    let mut doc = one_page(b"BT /F1 10 Tf 10 10 Td (Visible) Tj ET", "", vec![field, widget]);
++    doc.update_dict(doc.root().unwrap(), |d| {
++        let mut form = Dict::new();
++        form.set(b"Fields".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(7, 0))]));
++        d.set(b"AcroForm".to_vec(), Object::Dict(form));
++    })
++    .unwrap();
++    let holds = |doc: &Document| {
++        let bytes = write_full(doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
++        bytes.windows(KEEP.len()).any(|w| w == KEEP)
++    };
++    assert!(holds(&doc), "the control: a full save keeps the widget's entry");
++    assert!(scan_only(&doc, &[Hidden::PrivateData]).iter().all(|(_, n)| *n == 0), "it is not counted");
++    assert!(remove_hidden(&mut doc, &[Hidden::PrivateData]).is_err(), "there is nothing to remove");
++    assert!(holds(&doc), "private data leaves the widget's entry alone");
++}
++
++/// A page tree whose `/Kids` names an annotation is malformed, and the annotation's own `/Thumb`
++/// entry is still not a page thumbnail: it stays.
++#[test]
++fn an_annotation_in_a_page_tree_keeps_its_thumb_entry() {
++    use crate::sanitize::{Hidden, remove_hidden, scan_only};
++    const KEEP: &[u8] = b"KEEP-ANNOT-THUMB";
++    let mut doc = pdf(vec![
++        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
++        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>".to_vec(),
++        b"<< /Type /Annot /Subtype /Text /Parent 2 0 R /Rect [0 0 1 1] /Thumb (KEEP-ANNOT-THUMB) >>".to_vec(),
++    ]);
++    let holds = |doc: &Document| {
++        let bytes = write_full(doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
++        bytes.windows(KEEP.len()).any(|w| w == KEEP)
++    };
++    assert!(holds(&doc), "the control: a full save keeps the entry");
++    assert!(scan_only(&doc, &[Hidden::PrivateData]).iter().all(|(_, n)| *n == 0), "it is not counted");
++    assert!(remove_hidden(&mut doc, &[Hidden::PrivateData]).is_err(), "there is nothing to remove");
++    assert!(holds(&doc), "private data leaves the entry alone");
++}
++
+ /// A one-page document whose catalog names an outline root (object 5). `items` are the outline
+ /// items, objects 6 onward.
+ fn outlined_document(items: Vec<Vec<u8>>) -> Document {
+@@ -6193,12 +6381,13 @@ fn an_icc_based_image_is_cleared_in_place_through_any_references() {
+     }
+ }
+ 
+-/// A cleared copy keeps the parameters for data in another file only while it has one: `/FFilter`
+-/// and `/FDecodeParms` mean nothing without a `/F` that isn't null, and may name a JBIG2
+-/// dictionary that would then stay.
++/// A cleared copy never keeps the parameters for data in another file: `/FFilter` and
++/// `/FDecodeParms` mean nothing without a `/F` that isn't null, and may name a JBIG2 dictionary
++/// that would then stay. An image with such a `/F` has no cleared copy at all: it is removed whole
++/// (#10616), since a reader that follows `/F` draws that file's samples.
+ #[test]
+-fn a_cleared_copy_keeps_parameters_for_data_in_another_file_only_with_one() {
+-    for (f, kept) in [("/F (scan.jb2)", true), ("/F 9 0 R", true), ("/F null", false), ("/F 8 0 R", false), ("/F 99 0 R", false), ("", false)] {
++fn a_cleared_copy_keeps_no_parameters_for_data_in_another_file() {
++    for (f, elsewhere) in [("/F (scan.jb2)", true), ("/F 9 0 R", true), ("/F null", false), ("/F 8 0 R", false), ("/F 99 0 R", false), ("", false)] {
+         let dict = format!(
+             "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 {f} /FFilter /JBIG2Decode /FDecodeParms << /JBIG2Globals 10 0 R >>"
+         );
+@@ -6207,8 +6396,12 @@ fn a_cleared_copy_keeps_parameters_for_data_in_another_file_only_with_one() {
+         let Object::Stream(s) = &*doc.get(ObjRef::new(7, 0)) else { panic!("object 7 is the image") };
+         let left = [[0.0, 0.0, 0.4, 1.0]];
+         let copy = crate::image::clear(&doc, s, &pdfcraft_content::Matrix::IDENTITY, &left, &mut pdfcraft_cos::ImageBudget::with_work(u64::MAX));
++        if elsewhere {
++            assert!(copy.is_err(), "{f}: removed whole, not cleared in a copy");
++            continue;
++        }
+         let Ok(Some(copy)) = copy else { panic!("{f}: cleared in a copy") };
+-        assert_eq!((copy.dict.contains(b"FFilter"), copy.dict.contains(b"FDecodeParms")), (kept, kept), "{f}");
++        assert_eq!((copy.dict.contains(b"FFilter"), copy.dict.contains(b"FDecodeParms")), (false, false), "{f}");
+     }
+ }
+ 
+@@ -6400,6 +6593,7 @@ mod elsewhere;
+ mod form_matrix;
+ mod hidden_scope;
+ mod identification;
++mod image_xmp;
+ mod inline_images;
+ mod limits;
+ mod metadata_fail_closed;
+@@ -6410,6 +6604,7 @@ mod refusal_pages;
+ mod surviving_references;
+ mod text_state;
+ mod unparsed;
++mod xmp_thumbnails;
+ 
+ /// `[(FIRSTARR)] [(LASTARR)] TJ` is malformed (a surplus array operand), but the operator still
+ /// draws only the one immediately before it (LASTARR, 7 glyphs, 35 pt wide from x = 10) -- not
+@@ -7070,6 +7265,242 @@ fn a_redacted_form_xobject_drops_the_source_text_of_added_content() {
+     assert!(!bytes.windows(4).any(|w| w == b"1234"), "redacted text left in the saved file");
+ }
+ 
++/// A Screen annotation's `/A` and a push button field's own `/A` (its widget has none) are actions
++/// too: the scan counts them and removing actions takes them out, so the script leaves the file.
++#[test]
++fn screen_and_field_primary_actions_are_removed() {
++    use crate::sanitize::{Hidden, remove_hidden, scan};
++    let mut doc = pdf(vec![
++        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R] >> >>".to_vec(),
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [6 0 R 8 0 R] >>".to_vec(),
++        stream("", b""),
++        b"<< /S /JavaScript /JS (SCRIPT_PAYLOAD) >>".to_vec(),
++        b"<< /Type /Annot /Subtype /Screen /Rect [0 0 10 10] /A 5 0 R >>".to_vec(),
++        b"<< /FT /Btn /Ff 65536 /T (b) /A 5 0 R /Kids [8 0 R] >>".to_vec(),
++        b"<< /Type /Annot /Subtype /Widget /Rect [20 20 40 40] /Parent 7 0 R >>".to_vec(),
++    ]);
++    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
++    assert_eq!(counts[&Hidden::LinksActionsScripts], 2, "the Screen's and the field's actions");
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    for r in [6, 7] {
++        assert!(!doc.get(ObjRef::new(r, 0)).as_dict().unwrap().contains(b"A"), "object {r} keeps its action");
++    }
++    let saved = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(!saved.windows(14).any(|w| w == b"SCRIPT_PAYLOAD"), "the script is still in the file");
++}
++
++/// A Movie annotation's `/A` says whether its movie plays, not what to do: the actions scan doesn't
++/// count it and removing actions keeps it, beside the `/AA` that goes, so `/A false` doesn't turn
++/// playback on (#9437).
++#[test]
++fn a_movie_annotations_play_setting_is_no_action() {
++    use crate::sanitize::{Hidden, remove_hidden, scan};
++    let movies = |a: &str| {
++        pdf(vec![
++            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
++            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++            format!(
++                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [5 0 R 6 0 R << /Type /Annot /Subtype /Movie /Rect [0 0 9 9] {a} /AA << /E << /S /JavaScript /JS (x) >> >> >>] >>"
++            )
++            .into_bytes(),
++            stream("", b""),
++            format!("<< /Type /Annot /Subtype /Movie /Rect [0 0 9 9] {a} >>").into_bytes(),
++            format!("<< /Type /Annot /Subtype /Movie /Rect [0 0 9 9] {a} /AA << /E << /S /JavaScript /JS (x) >> >> >>").into_bytes(),
++        ])
++    };
++    let count = |doc: &Document| scan(doc).into_iter().find(|(h, _)| *h == Hidden::LinksActionsScripts).map_or(0, |(_, n)| n);
++    let mut doc = movies("/A false");
++    assert_eq!(count(&doc), count(&movies("")), "a play setting counts as no action");
++
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    let page = doc.get(ObjRef::new(3, 0)).as_dict().cloned().unwrap();
++    let direct = page.get(b"Annots").and_then(Object::as_array).and_then(|a| a.get(2)).and_then(Object::as_dict).cloned().unwrap();
++    for (what, d) in [
++        ("indirect", doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap()),
++        ("with /AA", doc.get(ObjRef::new(6, 0)).as_dict().cloned().unwrap()),
++        ("direct", direct),
++    ] {
++        assert_eq!(d.get(b"A"), Some(&Object::Bool(false)), "the {what} movie lost its play setting");
++        assert!(!d.contains(b"AA"), "the {what} movie keeps its additional actions");
++    }
++}
++
++/// A field written in place in `/Fields` has no object to update: its `/A` is cleared where it
++/// sits, so the script leaves the file, and it counts like an indirect field.
++#[test]
++fn removing_actions_clears_a_direct_field_action() {
++    use crate::sanitize::{Hidden, remove_hidden, scan};
++    let mut doc = pdf(vec![
++        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [<< /FT /Tx /T (a) /A 5 0 R >>] >> >>".to_vec(),
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec(),
++        stream("", b""),
++        b"<< /S /JavaScript /JS (SCRIPT_PAYLOAD) >>".to_vec(),
++    ]);
++    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
++    assert_eq!(counts[&Hidden::LinksActionsScripts], 1, "the direct field's action");
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    let cat = doc.get(ObjRef::new(1, 0)).as_dict().unwrap().clone();
++    let fields = doc.resolve(cat.get(b"AcroForm").unwrap()).as_dict().unwrap().get(b"Fields").unwrap().clone();
++    let field = doc.resolve(doc.resolve(&fields).as_array().unwrap().first().unwrap()).as_dict().unwrap().clone();
++    assert!(!field.contains(b"A"), "the direct field keeps its action: {field:?}");
++    let saved = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(!saved.windows(14).any(|w| w == b"SCRIPT_PAYLOAD"), "the script is still in the file");
++}
++
++/// Field graphs a file can draw in few objects: a field written in place under a `/Kids` array that
++/// holds it again, and a shared `/Kids` array. The walks end, and each action is counted once.
++#[test]
++fn field_walks_end_on_cyclic_and_shared_kids_arrays() {
++    use crate::sanitize::{Hidden, remove_hidden, scan};
++    let page = |fields: &str| {
++        vec![
++            format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields {fields} >> >>").into_bytes(),
++            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec(),
++            stream("", b""),
++        ]
++    };
++    let mut objs = page("[<< /T (a) /Kids 5 0 R >>]");
++    objs.push(b"[<< /T (b) /Kids 5 0 R /A 6 0 R >>]".to_vec());
++    objs.push(b"<< /S /JavaScript /JS (SCRIPT_PAYLOAD) >>".to_vec());
++    let mut doc = pdf(objs);
++    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
++    assert_eq!(counts[&Hidden::LinksActionsScripts], 1, "the cycle's one action");
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    let saved = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(!saved.windows(14).any(|w| w == b"SCRIPT_PAYLOAD"), "the script is still in the file");
++
++    let mut objs = page("[5 0 R 6 0 R]");
++    objs.push(b"<< /T (p) /Kids 7 0 R >>".to_vec());
++    objs.push(b"<< /T (q) /Kids 7 0 R >>".to_vec());
++    objs.push(b"[<< /T (c) /A 8 0 R >>]".to_vec());
++    objs.push(b"<< /S /JavaScript /JS (SCRIPT_PAYLOAD) >>".to_vec());
++    let mut doc = pdf(objs);
++    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
++    assert_eq!(counts[&Hidden::LinksActionsScripts], 1, "one field in a shared array, one action");
++    let removed: HashMap<Hidden, usize> = remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap().into_iter().collect();
++    assert_eq!(removed[&Hidden::LinksActionsScripts], 1);
++}
++
++/// A field dictionary with `/Subtype /Link` loses its `/A` in removal, so the scan counts it; a
++/// field that is a stream stays a stream with its data.
++#[test]
++fn field_actions_count_a_link_subtype_and_keep_a_stream_field() {
++    use crate::sanitize::{Hidden, remove_hidden, scan};
++    let base = |field: Vec<u8>| {
++        pdf(vec![
++            b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_vec(),
++            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec(),
++            stream("", b""),
++            field,
++            b"<< /S /JavaScript /JS (SCRIPT_PAYLOAD) >>".to_vec(),
++        ])
++    };
++    let mut doc = base(b"<< /Subtype /Link /T (a) /A 6 0 R >>".to_vec());
++    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
++    assert_eq!(counts[&Hidden::LinksActionsScripts], 1, "{counts:?}");
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    assert!(!doc.get(ObjRef::new(5, 0)).as_dict().unwrap().contains(b"A"));
++
++    let mut doc = base(stream("/T (a) /A 6 0 R", b"FIELD_STREAM_DATA"));
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    let field = doc.get(ObjRef::new(5, 0));
++    assert!(matches!(&*field, Object::Stream(_)), "the field stream became {field:?}");
++    assert!(!field.as_dict().unwrap().contains(b"A"));
++}
++
++/// A direct annotation dictionary in `/Annots` holds its own action: removal clears it there, not
++/// only from annotations that are indirect objects.
++#[test]
++fn removing_actions_clears_a_direct_annotation_action() {
++    use crate::sanitize::{Hidden, remove_hidden, scan};
++    let objs: Vec<Vec<u8>> = vec![
++        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [<< /Type /Annot /Subtype /Screen /Rect [10 10 50 50] /A << /S /JavaScript /JS (app.alert\\(1\\)) >> >>] >>"
++            .to_vec(),
++        stream("", b"BT ET"),
++    ];
++    let mut doc = pdf(objs);
++    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
++    assert!(counts[&Hidden::LinksActionsScripts] > 0, "{counts:?}");
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    let bytes = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
++    assert!(!bytes.windows(10).any(|w| w == b"JavaScript"), "the direct annotation's action survived the save");
++}
++
++/// A widget and a Screen that no page lists and that `/AcroForm /Fields` doesn't reach, named only
++/// by the structure tree, are still kept by a full save: their actions are counted and removed,
++/// so the script leaves the file (#9438).
++#[test]
++fn actions_of_annotations_reached_only_another_way_are_removed() {
++    use crate::sanitize::{Hidden, remove_hidden, scan};
++    let doc_with = |a: &str| {
++        pdf(vec![
++            b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /AcroForm << /Fields [] >> >>".to_vec(),
++            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec(),
++            stream("", b""),
++            b"<< /Type /StructTreeRoot /K << /S /Form /K [<< /Type /OBJR /Obj 6 0 R >> << /Type /OBJR /Obj 7 0 R >>] >> >>".to_vec(),
++            format!("<< /Type /Annot /Subtype /Widget /FT /Btn /T (b) /Rect [0 0 10 10] {a} >>").into_bytes(),
++            format!("<< /Type /Annot /Subtype /Screen /Rect [0 0 10 10] {a} >>").into_bytes(),
++        ])
++    };
++    let count = |doc: &Document| scan(doc).into_iter().find(|(h, _)| *h == Hidden::LinksActionsScripts).map_or(0, |(_, n)| n);
++    let mut doc = doc_with("/A << /S /JavaScript /JS (SCRIPT_PAYLOAD) >>");
++    assert_eq!(count(&doc), count(&doc_with("")) + 2, "both actions are counted");
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    for r in [6, 7] {
++        assert!(!doc.get(ObjRef::new(r, 0)).as_dict().unwrap().contains(b"A"), "object {r} keeps its action");
++    }
++    let saved = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(!saved.windows(14).any(|w| w == b"SCRIPT_PAYLOAD"), "the script is still in the file");
++}
++
++/// CodeRabbit on #9494: the sweep for unreached widgets and screens runs on the catalog as it is
++/// written, so an open action nested deeper than a walk follows, which the same removal drops,
++/// doesn't stop the removal.
++#[test]
++fn a_deeply_chained_open_action_does_not_stop_the_unreached_action_sweep() {
++    use crate::sanitize::{Hidden, remove_hidden};
++    let mut chain = String::from("<< /S /JavaScript /JS (last) >>");
++    for _ in 0..70 {
++        chain = format!("<< /S /JavaScript /JS (step) /Next {chain} >>");
++    }
++    let mut doc = pdf(vec![
++        format!("<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R /OpenAction {chain} >>").into_bytes(),
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec(),
++        stream("", b""),
++        b"<< /Type /StructTreeRoot /K << /S /Form /K [<< /Type /OBJR /Obj 6 0 R >>] >> >>".to_vec(),
++        b"<< /Type /Annot /Subtype /Screen /Rect [0 0 10 10] /A << /S /JavaScript /JS (SCRIPT_PAYLOAD) >> >>".to_vec(),
++    ]);
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).expect("the removal finishes");
++    assert!(!doc.get(ObjRef::new(6, 0)).as_dict().unwrap().contains(b"A"), "the unreached Screen keeps its action");
++    let saved = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(!saved.windows(14).any(|w| w == b"SCRIPT_PAYLOAD"), "the script is still in the file");
++}
++
++/// A widget field no page lists, with `/Subtype`, still counts for the actions scan when it holds
++/// an action, as removal clears it.
++#[test]
++fn an_unlisted_widget_field_action_is_counted() {
++    use crate::sanitize::{Hidden, scan};
++    let objs: Vec<Vec<u8>> = vec![
++        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_vec(),
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec(),
++        stream("", b"BT ET"),
++        b"<< /Type /Annot /Subtype /Widget /FT /Btn /T (b) /Rect [0 0 10 10] /A << /S /JavaScript /JS (x) >> >>".to_vec(),
++    ];
++    let doc = pdf(objs);
++    let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
++    assert!(counts[&Hidden::LinksActionsScripts] > 0, "{counts:?}");
++}
++
+ #[test]
+ fn an_inline_widget_takes_its_field_even_with_no_referenced_widget() {
+     // The field's only widget is written in place in `/Annots`, so no referenced widget names it:
+@@ -7363,3 +7794,123 @@ fn a_layer_a_view_rule_turns_off_is_hidden() {
+     let c = content(&doc, 0);
+     assert!(!c.contains("ScreenOff") && c.contains("(PrintOff)"), "{c}");
+ }
++
++/// A reply kept with the comments to an attachment or a link that Remove Hidden Information
++/// removes would keep it, and its file or address, in the saved file through its `/IRT`. The
++/// reply loses its `/IRT` and `/RT` and stays as a comment, held by reference or written in place
++/// in `/Annots`, and naming what it answers directly, through a reference to a reference, through
++/// a chain of 32 references, or as the pop-up that goes with it; a pop-up naming it through a
++/// reference to a reference goes too, and so do pop-ups written in place naming it directly or
++/// through a reference to a reference, and pop-ups whose `/Subtype` is given by reference. A reply
++/// to what stays keeps its `/IRT`, and pop-ups written in place whose `/Parent` names what stays
++/// are kept.
++#[test]
++fn a_reply_kept_to_an_attachment_or_link_removed_no_longer_keeps_it() {
++    use crate::sanitize::{Hidden, remove_hidden};
++    let mut objs = vec![
++        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++        // 3 page: the attachment, the link, their replies, one more reply written in place, and
++        // three pop-ups of the attachment written in place, naming it directly and through 11,
++        // and one whose `/Subtype` is given by reference (49).
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 10 0 R 12 0 R 13 0 R 14 0 R 15 0 R 48 0 R 50 0 R << /Type /Annot /Subtype /Text /Rect [90 90 100 100] /IRT 6 0 R /RT /R /Contents (Reply four) >> << /Type /Annot /Subtype /Popup /Rect [100 130 200 180] /Parent 5 0 R >> << /Type /Annot /Subtype /Popup /Rect [100 190 200 240] /Parent 11 0 R >> << /Type /Annot /Subtype 49 0 R /Rect [100 245 200 295] /Parent 5 0 R >>] >>".to_vec(),
++        stream("", b""),
++        // 5 attachment, 6 link
++        b"<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 20 20] /FS 8 0 R /Popup 13 0 R >>".to_vec(),
++        b"<< /Type /Annot /Subtype /Link /Rect [30 10 40 20] /A << /S /URI /URI (https://secret.example/x) >> >>".to_vec(),
++        // 7 a reply to the attachment
++        b"<< /Type /Annot /Subtype /Text /Rect [50 50 60 60] /IRT 5 0 R /RT /R /Contents (Reply one) >>".to_vec(),
++        b"<< /Type /Filespec /F (a.txt) /EF << /F 9 0 R >> >>".to_vec(),
++        stream("", b"SECRETFILECONTENTS"),
++        // 10 a reply to the link
++        b"<< /Type /Annot /Subtype /Text /Rect [60 60 70 70] /IRT 6 0 R /RT /Group /Contents (Reply two) >>".to_vec(),
++        // 11 a reference to the attachment, and 12 a reply naming it through that
++        b"5 0 R".to_vec(),
++        b"<< /Type /Annot /Subtype /Text /Rect [70 70 80 80] /IRT 11 0 R /Contents (Reply three) >>".to_vec(),
++        // 13 the attachment's pop-up, 14 a reply to that, and 15 a pop-up naming the attachment
++        // through the reference to it
++        b"<< /Type /Annot /Subtype /Popup /Rect [100 10 200 60] /Parent 5 0 R >>".to_vec(),
++        b"<< /Type /Annot /Subtype /Text /Rect [80 80 90 90] /IRT 13 0 R /Contents (Reply five) >>".to_vec(),
++        b"<< /Type /Annot /Subtype /Popup /Rect [100 70 200 120] /Parent 11 0 R >>".to_vec(),
++    ];
++    // 16 to 47 a chain of 32 references to the attachment, as many as `Document::resolve` follows,
++    // and 48 a reply naming it through them
++    objs.extend((16..48).map(|n| if n == 47 { b"5 0 R".to_vec() } else { format!("{} 0 R", n + 1).into_bytes() }));
++    objs.push(b"<< /Type /Annot /Subtype /Text /Rect [20 80 30 90] /IRT 16 0 R /Contents (Reply six) >>".to_vec());
++    // 49 the name `/Popup`, and 50 a pop-up of the attachment whose `/Subtype` is given by it
++    objs.push(b"/Popup".to_vec());
++    objs.push(b"<< /Type /Annot /Subtype 49 0 R /Rect [200 10 290 60] /Parent 5 0 R >>".to_vec());
++    // Whether a full save of `doc` holds `what` in any object it writes, a stream's decoded data
++    // or a string's bytes, object streams included.
++    fn holds(o: &Object, what: &[u8]) -> bool {
++        let has = |b: &[u8]| b.windows(what.len()).any(|w| w == what);
++        match o {
++            Object::String(s) => has(&s.bytes),
++            Object::Array(a) => a.iter().any(|v| holds(v, what)),
++            Object::Dict(d) => d.iter().any(|(_, v)| holds(v, what)),
++            Object::Stream(s) => s.dict.iter().any(|(_, v)| holds(v, what)) || s.decoded().is_ok_and(|d| has(&d)),
++            _ => false,
++        }
++    }
++    let saved = |doc: &Document| Document::open(Arc::new(write_full(doc, &SaveOptions::default()).unwrap())).unwrap();
++    let holds = |doc: &Document, what: &[u8]| doc.object_numbers().into_iter().any(|n| holds(&doc.get(ObjRef::new(n, doc.generation(n))), what));
++    let reply = |doc: &Document, n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
++    // The entries written in place in page 1's `/Annots` whose `/Subtype` is `kind`.
++    let written_in_place = |doc: &Document, kind: &[u8]| -> Vec<Dict> {
++        let p = pdfcraft_model::pages(doc).swap_remove(0);
++        annots_of(doc, &p.dict).into_iter().filter_map(|a| a.as_dict().cloned()).filter(|d| crate::subtype(doc, d).as_deref() == Some(kind)).collect()
++    };
++    let in_place = |doc: &Document| written_in_place(doc, b"Text").swap_remove(0);
++
++    let mut doc = pdf(objs.clone());
++    let chain = doc.resolve(&Object::Ref(ObjRef::new(16, 0)));
++    assert_eq!(chain.as_dict().and_then(|d| d.name(b"Subtype")), Some(&b"FileAttachment"[..]), "the chain reaches the attachment");
++    remove_hidden(&mut doc, &[Hidden::Attachments]).unwrap();
++    let file = saved(&doc);
++    assert!(!holds(&file, b"SECRETFILECONTENTS"), "the attachment's file is gone");
++    for n in [7, 12, 14, 48] {
++        let d = reply(&doc, n);
++        assert!(!d.contains(b"IRT") && !d.contains(b"RT") && d.contains(b"Contents"), "reply {n}: {d:?}");
++    }
++    assert!(reply(&doc, 10).contains(b"IRT") && in_place(&doc).contains(b"IRT"), "replies to the link, which stays, keep theirs");
++    assert!(holds(&file, b"Reply one") && holds(&file, b"Reply three") && holds(&file, b"Reply five"), "the replies stay");
++    let p = pdfcraft_model::pages(&doc).swap_remove(0);
++    let listed: Vec<Option<ObjRef>> = annots_of(&doc, &p.dict).iter().map(Object::as_ref).collect();
++    assert!(![13, 15, 50].iter().any(|&n| listed.contains(&Some(ObjRef::new(n, 0)))), "the pop-ups go with it: {listed:?}");
++    assert!(written_in_place(&doc, b"Popup").is_empty(), "so do the pop-ups written in place");
++
++    let mut doc = pdf(objs);
++    let popups = written_in_place(&doc, b"Popup");
++    assert_eq!(popups.len(), 3, "the attachment's pop-ups written in place");
++    remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
++    let file = saved(&doc);
++    assert!(!holds(&file, b"secret.example"), "the link's address is gone");
++    for d in [reply(&doc, 10), in_place(&doc)] {
++        assert!(!d.contains(b"IRT") && !d.contains(b"RT") && d.contains(b"Contents"), "{d:?}");
++    }
++    assert!(reply(&doc, 7).contains(b"IRT") && reply(&doc, 48).contains(b"IRT"), "the replies to the attachment, which stays, keep theirs");
++    assert!(holds(&file, b"Reply two") && holds(&file, b"Reply four"), "the replies stay");
++    assert_eq!(written_in_place(&doc, b"Popup"), popups, "the attachment's pop-ups written in place stay as they were");
++}
++
++/// #10616: an image whose data is in another file (`/F`) is removed whole when a mark covers it:
++/// a reader that follows `/F` draws that file's samples, not cleared ones here. The JPEG and JBIG2
++/// paths already did so; this is Flate and unfiltered data. One no mark touches is kept as it was.
++#[test]
++fn an_image_on_data_in_another_file_is_removed_whole() {
++    let gray = "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
++    for dict in [format!("{gray} /F (other.bin)"), format!("{gray} /Filter /FlateDecode /F (other.bin) /FFilter /FlateDecode")] {
++        let data = if dict.contains("/Filter") { pdfcraft_filters::encode_flate(&[123, 234]) } else { vec![123, 234] };
++        let mut doc = one_page(b"q 200 0 0 100 0 0 cm /Im Do Q", "/XObject << /Im 7 0 R >>", vec![stream(&dict, data.clone())]);
++        mark(&mut doc, 0, &[[10.0, 10.0, 20.0, 90.0]], "");
++        let report = apply(&mut doc, None).unwrap();
++        assert_eq!((report.images_cleared, report.images_removed), (0, 1), "{dict}");
++        assert!(!content(&doc, 0).contains("Do"), "{dict}: {}", content(&doc, 0));
++        // A mark elsewhere on the page leaves it drawn as it was.
++        let mut doc = one_page(b"q 200 0 0 100 0 0 cm /Im Do Q", "/XObject << /Im 7 0 R >>", vec![stream(&dict, data)]);
++        mark(&mut doc, 0, &[[300.0, 300.0, 320.0, 320.0]], "");
++        let report = apply(&mut doc, None).unwrap();
++        assert_eq!((report.images_cleared, report.images_removed), (0, 0), "{dict}");
++        assert!(content(&doc, 0).contains("/Im Do"), "{dict}: {}", content(&doc, 0));
++    }
++}
+diff --git a/crates/redact/src/tests/descriptions.rs b/crates/redact/src/tests/descriptions.rs
+index 0495dd1f70dc5e453746fd3203141684660a641b..381ee417078626f6df5357e54007acf1ab9211d8 100644
+--- a/crates/redact/src/tests/descriptions.rs
++++ b/crates/redact/src/tests/descriptions.rs
+@@ -120,3 +120,147 @@ fn an_ancestor_title_describing_a_removed_annotation_goes() {
+     remove_hidden(&mut doc, &[Hidden::LinksActionsScripts]).unwrap();
+     assert!(!full_save_holds(&doc, b"LEAK_"), "an ancestor's title describing the removed link survived");
+ }
++
++/// `objs` as a file. When `repaired`, the cross-reference row gives object `num` generation 0 and
++/// its header generation 1, as in a repaired file, and both `num 0 R` and `num 1 R` read it
++/// (#1143); otherwise the two agree and `num 1 R` reads as null.
++fn with_header_generation(objs: Vec<Vec<u8>>, num: u32, repaired: bool) -> Document {
++    let bytes = Pdf::new().objs(objs).build();
++    let bytes = if repaired {
++        let header = format!("\n{num} 0 obj");
++        let at = bytes.windows(header.len()).position(|w| w == header.as_bytes()).unwrap();
++        [&bytes[..at], format!("\n{num} 1 obj").as_bytes(), &bytes[at + header.len()..]].concat()
++    } else {
++        bytes
++    };
++    let doc = Document::open(Arc::new(bytes)).unwrap();
++    assert_eq!(doc.accepted_generations(num).len(), if repaired { 2 } else { 1 });
++    doc
++}
++
++/// A page drawing the form object 7 as `7 {drawn} R`. The form marks "FORMSECRET" (MCID 0) and
++/// "Public" (MCID 1); a paragraph whose /ActualText repeats the secret owns MCID 0, and another
++/// owns MCID 1, each through an MCR naming the form as `7 {named} R` (`/Stm` and `/StmOwn`).
++fn form_tagged_by(drawn: u16, named: u16, repaired: bool) -> Document {
++    let form = "/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> >>";
++    let mcr = |mcid: u8| format!("<< /Type /MCR /Pg 3 0 R /Stm 7 {named} R /StmOwn 7 {named} R /MCID {mcid} >>").into_bytes();
++    with_header_generation(
++        vec![
++            b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 8 0 R /MarkInfo << /Marked true >> >>".to_vec(),
++            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++            format!(
++                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Fm 7 {drawn} R >> >> >>"
++            )
++            .into_bytes(),
++            stream("", b"/Fm Do"),
++            FONT.replace("95 0 R", "6 0 R").into_bytes(),
++            widths(),
++            stream(form, b"/P <</MCID 0>> BDC BT /F1 10 Tf 10 200 Td (FORMSECRET) Tj ET EMC /P <</MCID 1>> BDC BT /F1 10 Tf 10 100 Td (Public) Tj ET EMC"),
++            b"<< /Type /StructTreeRoot /K 9 0 R >>".to_vec(),
++            b"<< /S /Document /P 8 0 R /K [10 0 R 11 0 R] >>".to_vec(),
++            b"<< /S /P /P 9 0 R /Pg 3 0 R /ActualText (LEAK_FORM) /K 12 0 R >>".to_vec(),
++            b"<< /S /P /P 9 0 R /Pg 3 0 R /ActualText (Public) /K 13 0 R >>".to_vec(),
++            mcr(0),
++            mcr(1),
++        ],
++        7,
++        repaired,
++    )
++}
++
++/// In a repaired file one object can be read under two generations. The page draws the form under
++/// one and the structure tree names it under the other: the element owning the redacted text
++/// still loses its description, and the MCR that stays is pointed at the cleaned copy, so a full
++/// save doesn't keep the original form.
++#[test]
++fn a_form_tagged_under_its_other_accepted_generation_is_cleaned_and_repointed() {
++    for (drawn, named) in [(0, 1), (1, 0)] {
++        let mut doc = form_tagged_by(drawn, named, true);
++        mark(&mut doc, 0, &[[5.0, 195.0, 70.0, 212.0]], "");
++        apply(&mut doc, None).unwrap();
++        let at = format!("drawn as 7 {drawn} R, tagged as 7 {named} R");
++        assert!(!full_save_holds(&doc, b"FORMSECRET"), "{at}: the original form is still reachable");
++        assert!(!full_save_holds(&doc, b"LEAK_"), "{at}: the element kept the redacted text's description");
++        let kept = doc.get(ObjRef::new(13, 0)).as_dict().cloned().unwrap();
++        let copy = kept.get(b"Stm").and_then(Object::as_ref).unwrap();
++        assert_ne!(copy.num, 7, "{at}: the MCR still names the original form");
++        assert_eq!(kept.get(b"StmOwn").and_then(Object::as_ref), Some(copy), "{at}");
++        assert!(doc.get(ObjRef::new(11, 0)).as_dict().unwrap().contains(b"ActualText"), "{at}: the public element keeps its own");
++    }
++}
++
++/// A page listed in the page tree as `3 {listed} R` marks "SECRET" (MCID 0) and "Public"
++/// (MCID 1). A span owns MCID 0, under a document element with /Alt repeating it. The span's page
++/// is `span_pg` (its own /Pg) or else the document element's `doc_pg`. The span is reached from
++/// the root's /K, or when `parent_tree_only`, only from the parent tree, so its inherited page is
++/// looked up through /P.
++fn page_tagged_by(listed: u16, span_pg: &str, doc_pg: &str, parent_tree_only: bool, repaired: bool) -> Document {
++    let content = b"/Span <</MCID 0>> BDC BT /F1 10 Tf 10 200 Td (SECRET) Tj ET EMC /P <</MCID 1>> BDC BT /F1 10 Tf 10 100 Td (Public) Tj ET EMC";
++    let root = if parent_tree_only { "/ParentTree << /Nums [0 [9 0 R 10 0 R]] >>" } else { "/K 8 0 R" };
++    with_header_generation(
++        vec![
++            b"<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 7 0 R /MarkInfo << /Marked true >> >>".to_vec(),
++            format!("<< /Type /Pages /Kids [3 {listed} R] /Count 1 >>").into_bytes(),
++            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /StructParents 0 /Resources << /Font << /F1 5 0 R >> >> >>"
++                .to_vec(),
++            stream("", content),
++            FONT.replace("95 0 R", "6 0 R").into_bytes(),
++            widths(),
++            format!("<< /Type /StructTreeRoot {root} >>").into_bytes(),
++            format!("<< /S /Document /P 7 0 R {doc_pg} /Alt (LEAK_ALT) /K [9 0 R 10 0 R] >>").into_bytes(),
++            format!("<< /S /Span /P 8 0 R {span_pg} /ActualText (LEAK_SPAN) /K 0 >>").into_bytes(),
++            format!("<< /S /P /P 8 0 R /Pg 3 {listed} R /ActualText (Public) /K 1 >>").into_bytes(),
++        ],
++        3,
++        repaired,
++    )
++}
++
++/// The page tree lists the page under one generation and the structure tree names it under the
++/// other, on the element itself or on the parent it inherits its page from: the element and its
++/// ancestors still lose the descriptions of the redacted text.
++#[test]
++fn an_element_naming_the_page_under_its_other_accepted_generation_loses_its_descriptions() {
++    for (listed, named) in [(0, 1), (1, 0)] {
++        let pg = format!("/Pg 3 {named} R");
++        for (how, span_pg, doc_pg, parent_tree_only) in [
++            ("its own /Pg", pg.as_str(), "", false),
++            ("its parent's /Pg", "", pg.as_str(), false),
++            ("its parent's /Pg, from the parent tree", "", pg.as_str(), true),
++        ] {
++            let mut doc = page_tagged_by(listed, span_pg, doc_pg, parent_tree_only, true);
++            mark(&mut doc, 0, &[[5.0, 195.0, 60.0, 212.0]], "");
++            apply(&mut doc, None).unwrap();
++            let at = format!("listed as 3 {listed} R, named as 3 {named} R by {how}");
++            assert!(!content(&doc, 0).contains("SECRET"), "{at}");
++            assert!(!full_save_holds(&doc, b"LEAK_"), "{at}: a description of the redacted text survived");
++            assert!(doc.get(ObjRef::new(10, 0)).as_dict().unwrap().contains(b"ActualText"), "{at}: the public element keeps its own");
++        }
++    }
++}
++
++/// In an undamaged file a reference under another generation reads as null and names nothing: an
++/// element whose /Pg or MCR /Stm gives the page's or form's number under it is not theirs, so it
++/// keeps its descriptions and its /Stm. A match by object number alone would change them.
++#[test]
++fn a_generation_the_file_does_not_accept_names_neither_the_page_nor_the_form() {
++    let mut doc = page_tagged_by(0, "/Pg 3 1 R", "", false, false);
++    mark(&mut doc, 0, &[[5.0, 195.0, 60.0, 212.0]], "");
++    apply(&mut doc, None).unwrap();
++    assert!(!content(&doc, 0).contains("SECRET"));
++    let span = doc.get(ObjRef::new(9, 0)).as_dict().cloned().unwrap();
++    assert!(span.contains(b"ActualText") && span.contains(b"K"), "an element on no page was taken for the redacted page's");
++    assert!(doc.get(ObjRef::new(8, 0)).as_dict().unwrap().contains(b"Alt"), "its parent was cleared as though it were");
++
++    let mut doc = form_tagged_by(0, 1, false);
++    mark(&mut doc, 0, &[[5.0, 195.0, 70.0, 212.0]], "");
++    apply(&mut doc, None).unwrap();
++    assert!(!full_save_holds(&doc, b"FORMSECRET"));
++    assert!(doc.get(ObjRef::new(10, 0)).as_dict().unwrap().contains(b"ActualText"), "an element naming no form was taken for the form's");
++    for mcr in [12, 13] {
++        let m = doc.get(ObjRef::new(mcr, 0)).as_dict().cloned().unwrap();
++        for key in [&b"Stm"[..], b"StmOwn"] {
++            assert_eq!(m.get(key).and_then(Object::as_ref), Some(ObjRef::new(7, 1)), "an MCR naming no form was repointed");
++        }
++    }
++}
+diff --git a/crates/redact/src/tests/image_xmp.rs b/crates/redact/src/tests/image_xmp.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bab97813a013f0943c9d18799893dbb8a36ebd31
+--- /dev/null
++++ b/crates/redact/src/tests/image_xmp.rs
+@@ -0,0 +1,72 @@
++//! An image or form Apply rewrites keeps no XMP packet of how it looked before (#7981).
++
++use super::*;
++
++/// A thumbnail payload no other part of the file holds, so finding it in the saved bytes means
++/// the packet survived.
++const THUMB: &str = "UElDVFVSRU9GVEhFSU1BR0VBU0lUV0FT";
++
++/// An XMP packet whose `xmp:Thumbnails` holds [`THUMB`].
++fn thumbnail_packet() -> String {
++    format!(
++        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
++         <rdf:Description xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:xmpGImg=\"http://ns.adobe.com/xap/1.0/g/img/\">\
++         <xmp:Thumbnails><rdf:Alt><rdf:li><xmpGImg:image>{THUMB}</xmpGImg:image></rdf:li></rdf:Alt></xmp:Thumbnails>\
++         </rdf:Description></rdf:RDF></x:xmpmeta>"
++    )
++}
++
++fn image_with_xmp() -> Document {
++    one_page(
++        b"q 200 0 0 100 0 0 cm /Im Do Q",
++        "/XObject << /Im 7 0 R >>",
++        vec![
++            stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Metadata 8 0 R", [123, 234]),
++            stream("/Type /Metadata /Subtype /XML", thumbnail_packet().as_bytes()),
++        ],
++    )
++}
++
++/// A mark over half of an image clears the covered pixel in a copy. The copy carries none of the
++/// original's `/Metadata`, so its thumbnail, a picture of the pixel the mark covers, is not in the
++/// saved file. The image's other half is still drawn.
++#[test]
++fn a_cleared_image_keeps_no_thumbnail_of_itself() {
++    let mut doc = image_with_xmp();
++    let before = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(before.windows(THUMB.len()).any(|w| w == THUMB.as_bytes()), "the fixture's packet is written before Apply");
++
++    mark(&mut doc, 0, &[[10.0, 10.0, 20.0, 90.0]], "");
++    let report = apply(&mut doc, None).unwrap();
++    assert_eq!((report.images_cleared, report.images_removed), (1, 0), "{report:?}");
++
++    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(!bytes.windows(THUMB.len()).any(|w| w == THUMB.as_bytes()), "the image's thumbnail survived Apply");
++    let saved = Document::open(Arc::new(bytes)).unwrap();
++    assert_eq!(named_image(&saved, 0, b"PCRedacted1"), Some(vec![0, 234]));
++}
++
++/// The same for a form whose text a mark covers: its rewritten copy carries none of the
++/// original's `/Metadata`, so the form's thumbnail, which shows that text, is not in the saved file.
++#[test]
++fn a_rewritten_form_keeps_no_thumbnail_of_itself() {
++    let mut doc = one_page(
++        b"/Fm Do",
++        "/XObject << /Fm 7 0 R >>",
++        vec![
++            stream(
++                "/Type /XObject /Subtype /Form /BBox [0 0 300 100] /Metadata 8 0 R /Resources << /Font << /F1 5 0 R >> >>",
++                b"BT /F1 10 Tf 20 60 Td (SECRET) Tj ET",
++            ),
++            stream("/Type /Metadata /Subtype /XML", thumbnail_packet().as_bytes()),
++        ],
++    );
++    let before = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(before.windows(THUMB.len()).any(|w| w == THUMB.as_bytes()), "the fixture's packet is written before Apply");
++
++    mark(&mut doc, 0, &[[0.0, 0.0, 300.0, 100.0]], "");
++    assert_eq!(apply(&mut doc, None).map(|r| r.glyphs), Ok(6));
++
++    let bytes = write_full(&doc, &SaveOptions::default()).unwrap();
++    assert!(!bytes.windows(THUMB.len()).any(|w| w == THUMB.as_bytes()), "the form's thumbnail survived Apply");
++}
+diff --git a/crates/redact/src/tests/limits.rs b/crates/redact/src/tests/limits.rs
+index b241dc4cdc703af99a6a690ca248106385a2fc54..a0bc3701f67f53af914dd5da04dcf7bd19770ff8 100644
+--- a/crates/redact/src/tests/limits.rs
++++ b/crates/redact/src/tests/limits.rs
+@@ -24,6 +24,18 @@ fn an_image_decoding_far_past_its_raster_is_removed_without_decoding_it_all() {
+     assert_eq!((r.images_removed, r.images_cleared), (1, 0), "{r:?}");
+ }
+ 
++#[test]
++fn an_image_whose_pixel_count_overflows_is_removed() {
++    // 2^32 × 2^32 pixels is 2^64, one past the largest `u64`; 2^33 × 2^31 and 2^40 × 2^40 too.
++    for (w, h) in [(1u64 << 32, 1u64 << 32), (1 << 33, 1 << 31), (1 << 40, 1 << 40)] {
++        let dict = format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8");
++        let mut doc = one_page(b"q 40 0 0 10 100 100 cm /Im Do Q", "/XObject << /Im 7 0 R >>", vec![stream(&dict, b"")]);
++        mark(&mut doc, 0, &[[95.0, 95.0, 120.0, 115.0]], "");
++        let r = apply(&mut doc, None).unwrap();
++        assert_eq!((r.images_removed, r.images_cleared), (1, 0), "{w}×{h}: {r:?}");
++    }
++}
++
+ /// Marked content nested `depth` deep, each level with its own MCID, around `depth` drawing
+ /// operators.
+ fn nested_marked_content(depth: usize) -> Vec<u8> {
+diff --git a/crates/redact/src/tests/surviving_references.rs b/crates/redact/src/tests/surviving_references.rs
+index a4f9297ad8ab5a60356993881fd246b36db4a4e3..82c68c24da86164b3efd3dae2c94aa4d8da8e8df 100644
+--- a/crates/redact/src/tests/surviving_references.rs
++++ b/crates/redact/src/tests/surviving_references.rs
+@@ -1040,3 +1040,74 @@ fn many_names_of_a_redacted_image_are_unlinked_reading_inherited_forms_once() {
+     assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+     assert!(!full_save_holds(&doc, b"IMAGESECRET"), "an alias kept the removed image reachable");
+ }
++
++/// One page draws the image object 7 under the mark as `7 {drawn} R`. A /Pages node with no pages
++/// lists it in its own resources as `7 {node} R`, and a form the page draws outside the mark as
++/// `7 {form} R`, each where given. When `repaired`, the cross-reference row gives object 7
++/// generation 0 and its header generation 1, and both read it (#1143); otherwise both give 0.
++fn image_named_by_two_generations(repaired: bool, drawn: u16, node: Option<u16>, form: Option<u16>) -> Document {
++    let im = |g: Option<u16>| g.map(|g| format!("/Im 7 {g} R")).unwrap_or_default();
++    let image = "/Type /XObject /Subtype /Image /Width 15 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
++    let bytes = pdfcraft_testkit::Pdf::new()
++        .objs(vec![
++            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
++            b"<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 1 >>".to_vec(),
++            format!(
++                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /XObject << /Im 7 {drawn} R /Fm 9 0 R >> >> >>"
++            )
++            .into_bytes(),
++            stream("", b"q 100 0 0 100 0 0 cm /Im Do Q q 1 0 0 1 200 200 cm /Fm Do Q"),
++            FONT.replace("95 0 R", "6 0 R").into_bytes(),
++            widths(),
++            stream(image, b"TWOGENERATIONS!"),
++            format!("<< /Type /Pages /Parent 2 0 R /Kids [] /Count 0 /Resources << /XObject << {} >> >> >>", im(node)).into_bytes(),
++            stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << {} >> >>", im(form)), b"0 0 5 5 re f"),
++        ])
++        .build();
++    let bytes = if repaired {
++        let at = bytes.windows(8).position(|w| w == b"\n7 0 obj").unwrap();
++        [&bytes[..at], b"\n7 1 obj", &bytes[at + 8..]].concat()
++    } else {
++        bytes
++    };
++    Document::open(Arc::new(bytes)).unwrap()
++}
++
++/// In a repaired file one object can be read under two generations: the cross-reference row's and
++/// its header's. The page draws the image under one, and a /Pages node with no pages or a form the
++/// page still draws lists it under the other: it loses it, so the image leaves the file.
++#[test]
++fn a_redacted_image_listed_under_its_other_accepted_generation_leaves_the_file() {
++    for (drawn, listed) in [(0, 1), (1, 0)] {
++        for (holder, node, form) in [("a /Pages node", Some(listed), None), ("a form", None, Some(listed))] {
++            let mut doc = image_named_by_two_generations(true, drawn, node, form);
++            assert_eq!(doc.accepted_generations(7), [0, 1], "both generations read the image");
++            mark(&mut doc, 0, &[[0.0, 0.0, 120.0, 120.0]], "");
++            assert_eq!(apply(&mut doc, None).unwrap().images_removed, 1, "drawn as 7 {drawn} R");
++            assert!(content(&doc, 0).contains("/Fm Do"), "the form outside the mark is still drawn");
++            assert!(!full_save_holds(&doc, b"TWOGENERATIONS!"), "drawn as 7 {drawn} R, {holder} lists 7 {listed} R: the image is still reachable");
++        }
++    }
++}
++
++/// In an undamaged file a reference of another generation reads as null, so it doesn't name the
++/// image: the entries that give it are left as they are, while the image leaves the file.
++#[test]
++fn a_reference_of_a_generation_the_file_does_not_accept_is_left_as_it_is() {
++    let mut doc = image_named_by_two_generations(false, 0, Some(1), Some(1));
++    assert_eq!(doc.accepted_generations(7), [0]);
++    mark(&mut doc, 0, &[[0.0, 0.0, 120.0, 120.0]], "");
++    assert_eq!(apply(&mut doc, None).unwrap().images_removed, 1);
++    let listed = |r: ObjRef| {
++        let holder = doc.get(r);
++        let holder = match &*holder {
++            Object::Stream(s) => s.dict.clone(),
++            other => other.as_dict().cloned().unwrap(),
++        };
++        let res = doc.resolve(holder.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
++        doc.resolve(res.get(b"XObject").unwrap()).as_dict().and_then(|xo| xo.get(b"Im").cloned())
++    };
++    assert_eq!(listed(ObjRef::new(8, 0)), Some(Object::Ref(ObjRef::new(7, 1))), "the /Pages node's entry");
++    assert_eq!(listed(ObjRef::new(9, 0)), Some(Object::Ref(ObjRef::new(7, 1))), "the form's entry");
++    assert!(!full_save_holds(&doc, b"TWOGENERATIONS!"));
++}
+diff --git a/crates/redact/src/tests/xmp_thumbnails.rs b/crates/redact/src/tests/xmp_thumbnails.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..76744e286b2db26984821688062c09708c1e2f33
+--- /dev/null
++++ b/crates/redact/src/tests/xmp_thumbnails.rs
+@@ -0,0 +1,94 @@
++//! #7921: an XMP thumbnail (`xmp:Thumbnails`, an `xmpGImg:image` in base 64) pictures the page
++//! as it was before the marks were applied. No text search can find what it shows, so applying
++//! removes the catalog's and pages' packets that carry one, keeping the catalog's PDF/A
++//! identification as for a packet that held the removed text.
++
++use super::*;
++use crate::{Claim, Identification};
++
++const HEAD: &str = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">"#;
++const TAIL: &str = r#"</rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
++/// Base 64 of the bytes 0 to 31: synthetic picture data, not an image of anything.
++const PICTURE: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
++
++/// A packet whose only text is a neutral title, with a thumbnail under the usual prefixes.
++fn with_thumbnail(extra: &str) -> String {
++    format!(
++        r#"{HEAD}{extra}<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpGImg="http://ns.adobe.com/xap/1.0/g/img/"><dc:title>Quarterly sheet</dc:title><xmp:Thumbnails><rdf:Alt><rdf:li rdf:parseType="Resource"><xmpGImg:format>JPEG</xmpGImg:format><xmpGImg:width>8</xmpGImg:width><xmpGImg:height>4</xmpGImg:height><xmpGImg:image>{PICTURE}</xmpGImg:image></rdf:li></rdf:Alt></xmp:Thumbnails></rdf:Description>{TAIL}"#
++    )
++}
++
++/// A packet with no thumbnail and nothing the page shows.
++fn plain() -> String {
++    format!(
++        r#"{HEAD}<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Quarterly sheet</dc:title></rdf:Description>{TAIL}"#
++    )
++}
++
++/// One page showing "Total MARKER-SECRET due", with catalog XMP `catalog` (object 7) and page
++/// XMP `page` (object 8).
++fn document(catalog: &str, page: &str) -> Document {
++    let objs: Vec<Vec<u8>> = vec![
++        b"<< /Type /Catalog /Pages 2 0 R /Metadata 7 0 R >>".to_vec(),
++        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
++        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Metadata 8 0 R >>".to_vec(),
++        stream("", b"BT /F1 10 Tf 10 100 Td (Total MARKER-SECRET due) Tj ET"),
++        FONT.replace("95 0 R", "6 0 R").into_bytes(),
++        widths(),
++        stream("/Type /Metadata /Subtype /XML", catalog.as_bytes()),
++        stream("/Type /Metadata /Subtype /XML", page.as_bytes()),
++    ];
++    Document::open(Arc::new(Pdf::new().objs(objs).build())).unwrap()
++}
++
++/// The XMP text of `holder`'s `/Metadata`, if it has one.
++fn xmp_of(doc: &Document, holder: pdfcraft_cos::ObjRef) -> Option<String> {
++    let xmp = doc.get(holder).as_dict().and_then(|d| d.get(b"Metadata").cloned())?;
++    crate::metadata::xmp_text(doc, &xmp)
++}
++
++fn has(haystack: &[u8], needle: &str) -> bool {
++    haystack.windows(needle.len()).any(|w| w == needle.as_bytes())
++}
++
++/// The issue's case: the marker is only in the page content, the catalog packet's thumbnail
++/// pictures the page. After applying a mark over the marker and saving with a full rewrite, no
++/// packet in the file holds the picture; the catalog's PDF/A identification is written back, and
++/// the removal is counted.
++#[test]
++fn a_catalog_xmp_thumbnail_does_not_survive_apply() {
++    let pdfa = r#"<rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" pdfaid:part="2" pdfaid:conformance="B"/>"#;
++    let mut doc = document(&with_thumbnail(pdfa), &plain());
++    mark(&mut doc, 0, &[[35.0, 95.0, 105.0, 110.0]], "");
++    let r = apply(&mut doc, None).unwrap();
++    assert!(r.glyphs > 0, "{r:?}");
++    assert_eq!(r.metadata, 1, "the catalog packet is counted: {r:?}");
++    assert_eq!(r.identification, Identification { pdfa: Claim::Kept, pdfua: Claim::None }, "{r:?}");
++
++    let saved = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
++    assert!(!has(&saved, PICTURE) && !has(&saved, "xmpGImg"), "the thumbnail is in the saved file");
++    let reopened = Document::open(Arc::new(saved)).unwrap();
++    let catalog = xmp_of(&reopened, reopened.root().unwrap()).expect("the identification is written back");
++    assert!(!catalog.contains("xmpGImg") && !catalog.contains("Thumbnails") && !catalog.contains("Quarterly"), "{catalog}");
++    assert!(catalog.contains("pdfaid"), "{catalog}");
++    // The page's packet carries no thumbnail and nothing the page showed: it stays.
++    let page = pdfcraft_model::pages(&reopened)[0].obj;
++    assert!(xmp_of(&reopened, page).is_some_and(|t| t.contains("Quarterly")), "the plain page packet stays");
++}
++
++/// A page's packet with a thumbnail goes too, found by its namespace under a prefix of its own,
++/// and so it does when the mark removed no text at all (an empty area of the page).
++#[test]
++fn a_page_xmp_thumbnail_goes_even_when_no_text_was_removed() {
++    let renamed = with_thumbnail("").replace("xmpGImg", "gi").replace("xmp:Thumbnails", "xmp:Previews");
++    assert!(!renamed.contains("Thumbnails"), "only the namespace can tell");
++    let mut doc = document(&plain(), &renamed);
++    mark(&mut doc, 0, &[[10.0, 200.0, 100.0, 250.0]], "");
++    let r = apply(&mut doc, None).unwrap();
++    assert_eq!(r.glyphs, 0, "{r:?}");
++    assert_eq!(r.metadata, 1, "{r:?}");
++    assert_eq!(r.identification, Identification::default(), "{r:?}");
++    let page = pdfcraft_model::pages(&doc)[0].obj;
++    assert_eq!(xmp_of(&doc, page), None, "the page packet goes");
++    assert!(xmp_of(&doc, doc.root().unwrap()).is_some_and(|t| t.contains("Quarterly")), "the plain catalog packet stays");
++}

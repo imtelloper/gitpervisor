@@ -1,0 +1,182 @@
+Pdfvisor patch 0002 — two ways to lose work
+
+Base: v0.23.2 + 0001.
+- crates/engine/src/session/save.rs: saving after undoing a saved password change writes the file
+  on its own (upstream issue #3276). Appended to the last saved file, every page came back blank.
+- crates/ui-egui: a comment, reply or comment change being typed counts as unsaved work (upstream
+  issue #3918), so a file changed on disk no longer reloads over it without a question. Close > Save
+  and Quit > Save write the file but keep the tab open while such a comment isn't posted, and say so:
+  a save doesn't post it, so closing would drop the text.
+
+diff --git a/crates/engine/src/session/save.rs b/crates/engine/src/session/save.rs
+index a8770bc0073f8f353c0c4f788b498afaacf417d0..9934becefbe82e4f45c81984d36c7f0cda8d0637 100644
+--- a/crates/engine/src/session/save.rs
++++ b/crates/engine/src/session/save.rs
+@@ -23,7 +23,12 @@ impl Session {
+         // A restored snapshot can be based on an earlier revision. Append to the last saved
+         // file so that revision stays in the chain. A full rewrite (redaction, new encryption,
+         // a reconstructed file) still writes the current graph on its own.
+-        let rewrite = editor.cos.full_save_required() || editor.cos.encryption_changed() || editor.cos.revisions().is_empty();
++        // A snapshot from before a saved password change is written on its own too: the last saved file is
++        // encrypted another way, and appending to it leaves every page unreadable (#3276).
++        let rewrite = editor.cos.full_save_required()
++            || editor.cos.encryption_changed()
++            || editor.cos.revisions().is_empty()
++            || editor.keys != editor.saved_keys;
+         let cos = writable(&editor.cos)?;
+         guard(|| {
+             if on_saved || rewrite {
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index c03044648ab4561321e62702972c9e46a39a7de6..e3c87d5acc3d48879d1294a9ce1e2fd7dfe54696 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -2914,6 +2914,38 @@ fn protect_with_an_open_password_then_save_reopen_and_undo() {
+     assert!(pdfcraft_cos::Document::open(plain).is_ok());
+ }
+ 
++/// Undoing a saved password change and saving again leaves a file that reads as the undone document, both ways
++/// round (#3276): appended to the last saved file, every page came back blank with no error.
++#[test]
++fn undoing_a_saved_password_change_saves_a_readable_file() {
++    let texts = |bytes: Arc<Vec<u8>>, password: Option<&str>| {
++        let mut s = Session::new();
++        let id = s.open("saved.pdf", None, bytes, password).unwrap();
++        page_texts(&s, id)
++    };
++    let save = |s: &mut Session, id: DocId| {
++        let bytes = s.save_bytes(id).unwrap();
++        s.check_save(id, &bytes).unwrap();
++        s.mark_saved(id, bytes.clone(), None).unwrap();
++        bytes
++    };
++    let (mut s, id) = session_with(2);
++    let before = texts(s.get(id).unwrap().bytes.clone(), None);
++    assert!(before.iter().all(|t| !t.is_empty()), "{before:?}");
++    s.apply(id, Edit::Protect(protection(Some("user"), Some("owner")))).unwrap();
++    let protected = save(&mut s, id);
++    assert_eq!(texts(protected.clone(), Some("user")), before);
++    s.undo(id).unwrap();
++    assert_eq!(texts(save(&mut s, id), None), before, "protect, save, undo, save");
++
++    let mut s = Session::new();
++    let id = s.open("protected.pdf", None, protected, Some("owner")).unwrap();
++    s.apply(id, Edit::RemoveProtection).unwrap();
++    assert_eq!(texts(save(&mut s, id), None), before);
++    s.undo(id).unwrap();
++    assert_eq!(texts(save(&mut s, id), Some("user")), before, "remove protection, save, undo, save");
++}
++
+ #[test]
+ fn permissions_password_restricts_others_but_not_this_session() {
+     let (mut s, id) = session_with(1);
+diff --git a/crates/ui-egui/src/editing.rs b/crates/ui-egui/src/editing.rs
+index d4dc91ffc6e51ab8506486c33ed62659689f0112..e8dd54a9b03db31f6158837d2563c62157ff2948 100644
+--- a/crates/ui-egui/src/editing.rs
++++ b/crates/ui-egui/src/editing.rs
+@@ -1164,6 +1164,7 @@ impl PdfCraftApp {
+             || v.session.fill_text.as_ref().is_some_and(|t| !t.text.trim().is_empty())
+             || new_text_typed(v)
+             || v.session.line_editor.as_ref().map_or_else(|| false, |ed| ed.has_unsaved_text())
++            || v.session.comments.has_typing()
+     }
+ }
+ 
+@@ -1626,6 +1627,57 @@ mod revert_draft_tests {
+         assert!(app.has_unsaved_work(0));
+     }
+ 
++    /// A comment being typed is work too (#3918): without it a file changed on disk reloads at once and the text is
++    /// gone.
++    #[test]
++    fn a_comment_being_typed_counts_as_unsaved_work() {
++        let mut app = app();
++        assert!(!app.has_unsaved_work(0));
++        app.views[0].session.comments.panel.new_comment = "  ".into();
++        assert!(!app.has_unsaved_work(0));
++        for typed in ["new_comment", "reply"] {
++            let panel = &mut app.views[0].session.comments.panel;
++            (panel.new_comment, panel.reply) = Default::default();
++            if typed == "reply" { panel.reply = "Typed".into() } else { panel.new_comment = "Typed".into() }
++            assert!(app.has_unsaved_work(0), "{typed}");
++        }
++    }
++
++    /// Close ▸ Save, and Quit ▸ Save, save the file but keep the tab of a comment that isn't posted yet: closing it
++    /// would drop what was typed.
++    #[test]
++    fn saving_on_close_keeps_the_tab_of_a_comment_being_typed() {
++        for quit in [false, true] {
++            let dir = std::env::temp_dir().join(format!("pdfcraft-ui-typed-comment-{}-{quit}", std::process::id()));
++            let _ = std::fs::remove_dir_all(&dir);
++            std::fs::create_dir_all(&dir).unwrap();
++            let path = dir.join("source.pdf").to_string_lossy().into_owned();
++            let bytes = include_bytes!("../tests/data/form.pdf").to_vec();
++            std::fs::write(&path, &bytes).unwrap();
++            let mut app = PdfCraftApp::for_unit_tests();
++            app.open_bytes(&egui::Context::default(), "source.pdf", Some(path), bytes).unwrap();
++            app.views[0].session.comments.panel.reply = "Typed".into();
++            let mut h = shown(app);
++            let ctx = h.ctx.clone();
++            if quit {
++                assert!(!h.state_mut().request_quit(&ctx));
++            } else {
++                h.state_mut().request_close_tab(&ctx, 0);
++            }
++            assert!(h.state().close_guard.is_some(), "the typed comment holds the close");
++            h.run_steps(2);
++            let save = {
++                use craft::i18n::WordSet as _;
++                craft::ui::dialog::DialogWords::english().unsaved_save.as_str().to_string()
++            };
++            press(&mut h, &save);
++            assert_eq!(h.state().views.len(), 1, "quit: {quit}");
++            assert_eq!(h.state().views[0].session.comments.panel.reply, "Typed", "quit: {quit}");
++            assert!(h.state().close_guard.is_none(), "the close is called off, quit: {quit}");
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++    }
++
+     /// Close ▸ Save, and Quit ▸ Save, write the text typed into a new text box before the tab
+     /// closes.
+     #[test]
+diff --git a/crates/ui-egui/src/editing/close.rs b/crates/ui-egui/src/editing/close.rs
+index 828a10d872f880426d9ee398af28aa6dc76cf6ec..1fa1c6a915a02d1f421f97f2233cc5bb74a59aaa 100644
+--- a/crates/ui-egui/src/editing/close.rs
++++ b/crates/ui-egui/src/editing/close.rs
+@@ -325,6 +325,15 @@ impl PdfCraftApp {
+                 }
+                 return;
+             }
++            // Pdfvisor: saving doesn't post a comment still being typed, so its tab stays rather than drop the text.
++            if self.views.get(i).is_some_and(|v| v.session.comments.has_typing()) {
++                self.active = Some(i);
++                if current {
++                    self.end_close_guard(ctx, false);
++                }
++                self.notify_tr("The document is saved, but a comment is still being typed. Post or cancel it, then close.");
++                return;
++            }
+             self.close_tab(i);
+         }
+         if !current {
+diff --git a/crates/ui-egui/src/tools/comments/state.rs b/crates/ui-egui/src/tools/comments/state.rs
+index 980e6aec5801b343c7600ea7400b6ca4e2dc8728..0803f0e2497a512f86b84fe56a82e869a4c6d968 100644
+--- a/crates/ui-egui/src/tools/comments/state.rs
++++ b/crates/ui-egui/src/tools/comments/state.rs
+@@ -185,6 +185,16 @@ pub(crate) struct CommentSlot {
+ }
+ 
+ impl CommentView {
++    /// Whether a comment, a reply or a change to a comment is being typed and isn't in the document yet.
++    pub(crate) fn has_typing(&self) -> bool {
++        let typed = |text: &str| !text.trim().is_empty();
++        self.composer.as_ref().is_some_and(|c| typed(&c.text))
++            || typed(&self.panel.reply)
++            || typed(&self.panel.new_comment)
++            || self.panel.editing.as_ref().is_some_and(|(_, _, text)| typed(text))
++            || self.popup_drafts.values().any(|d| *d != NoteDrafts::default())
++    }
++
+     /// Initial commenting state for `info`, recording its current annotation slots.
+     pub(crate) fn from_info(info: &DocInfo) -> Self {
+         Self { slots: Self::snapshot_slots(info), ..Default::default() }

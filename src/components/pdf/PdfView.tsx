@@ -1274,6 +1274,7 @@ export default function PdfView({ projectId, path, mode, selectionRef }: PdfView
           next = { ...next, pages: rd.pages.map((p) => ({ ...p, objects: withPdfFont(p.objects, font) })), ledger: rd.ledger, markups: rd.markups, infos: ddInfos, pageOps: rd.pageOps };
           restored = true;
         }
+        if (d && !restored) pushToast("error", currentMessages().pdf.draft.outdated); // 밖에서(Pdfvisor 등) 파일이 바뀌었다
         useImageEditorUi.getState().reset(); // 창 싱글턴 편집기 UI 잔재를 한 번 비운다(도구도 select 로)
         const v = c.viewer;
         const first = Math.min(Math.max((v?.currentPageNumber ?? 1) - 1, 0), infos.length - 1);
@@ -1729,7 +1730,10 @@ export default function PdfView({ projectId, path, mode, selectionRef }: PdfView
           // 사이드카를 덮어 강제 종료 전 편집이 영영 사라졌다.
           restoreDraftRef.current = d;
           setDiskDraft(d);
-        } else await draftSaver.clear();
+        } else {
+          await draftSaver.clear();
+          pushToast("error", currentMessages().pdf.draft.outdated);
+        }
       } catch (e) {
         pushToast("error", currentMessages().pdf.draft.readFailed(errorMessage(e)));
         // 모양이 깨진 초안은 다시 읽어도 같다 — 지운다. IPC 실패(일시적일 수 있다)면 남긴다.

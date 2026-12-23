@@ -1,0 +1,246 @@
+Pdfvisor patch 0008 — only the Inter interface font
+
+Base: v0.23.2 + 0001-0007.
+- The code face is egui's own Hack instead of the JetBrains Mono file, and typed signatures are drawn with
+  Inter, slanted, instead of the Dancing Script file. Neither font is compiled into the program any more;
+  the files stay in assets/fonts for upstream's tests.
+
+diff --git a/crates/fonts/src/script.rs b/crates/fonts/src/script.rs
+index 24043ccb4ed0225b19cd4878e113ed23a02fed17..158e034b496a680307b2335cbf36706fcec6f63c 100644
+--- a/crates/fonts/src/script.rs
++++ b/crates/fonts/src/script.rs
+@@ -4,13 +4,14 @@ use skrifa::instance::{LocationRef, Size};
+ use skrifa::outline::{DrawSettings, OutlinePen};
+ use skrifa::{FontRef, GlyphId, MetadataProvider};
+ 
+-static FONT: &[u8] = include_bytes!("../../../assets/fonts/DancingScript.ttf");
++/// Pdfvisor: the interface font, slanted; the upstream script face is not included.
++static FONT: &[u8] = INTER_REGULAR;
+ 
+ /// Inter Regular, the interface font. Typed signatures fall back to it, slanted, for characters
+-/// the script font lacks (Dancing Script is Latin and Vietnamese only: no Cyrillic or Greek).
++/// the script font lacks.
+ pub static INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+ 
+-/// Forward slant of fallback glyphs in a typed signature (about 12°), so they lean like the script.
++/// Forward slant of the glyphs in a typed signature (about 12°), so they lean like the script.
+ const FALLBACK_SLANT: f64 = 0.21;
+ 
+ /// Bound signature work while allowing long personal names.
+@@ -246,7 +247,7 @@ pub fn script_outline(text: &str) -> ScriptOutline {
+     pen.max_points = 262_144;
+     for ch in text.chars() {
+         if let Some(gid) = charmap.map(ch) {
+-            (pen.scale, pen.slant) = (scale, 0.0);
++            (pen.scale, pen.slant) = (scale, FALLBACK_SLANT);
+             if let Some(g) = glyphs.get(gid) {
+                 let _ = g.draw(DrawSettings::unhinted(Size::unscaled(), loc), &mut pen);
+                 pen.close();
+diff --git a/crates/ui-egui/src/fonts.rs b/crates/ui-egui/src/fonts.rs
+index 6fcbe11da5deee4af8b6f2b76556425d8c0ca132..29add8ebeeb44c996b57e82374b0a1916f38f0b9 100644
+--- a/crates/ui-egui/src/fonts.rs
++++ b/crates/ui-egui/src/fonts.rs
+@@ -5,7 +5,7 @@
+ use std::sync::{Arc, LazyLock};
+ 
+ use craft::ui::fonts::{CjkRows, Emoji, Family, FontRef, I18nScripts, NoCandidates, SEMIBOLD, SystemCandidates, UiFonts, noto_emoji};
+-use egui::epaint::text::{FallbackAlign, FontData, FontTweak, HintingTarget, SmoothHinting};
++use egui::epaint::text::{FallbackAlign, FontData};
+ 
+ use crate::i18n::{LANGUAGES, Lang};
+ 
+@@ -15,27 +15,6 @@ const MEDIUM: &str = "medium";
+ /// Maps a language to the scripts it is written in, from craft-i18n's table.
+ static SCRIPTS: I18nScripts = I18nScripts;
+ 
+-/// The platform whose font rules apply; a parameter so a test can compare them.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-enum FontPolicyPlatform {
+-    Windows,
+-    Other,
+-}
+-
+-fn current_platform() -> FontPolicyPlatform {
+-    if cfg!(target_os = "windows") { FontPolicyPlatform::Windows } else { FontPolicyPlatform::Other }
+-}
+-
+-/// The tweak of the app's own face `name`: on Windows JetBrains Mono renders without symmetric
+-/// smoothing, which keeps its vertical stems sharp at low pixel densities.
+-fn primary_tweak(platform: FontPolicyPlatform, name: &str) -> FontTweak {
+-    let mut tweak = FontTweak::default();
+-    if platform == FontPolicyPlatform::Windows && name == "JetBrainsMono" {
+-        tweak.hinting_target = HintingTarget::Smooth(SmoothHinting { symmetric_rendering: false, ..SmoothHinting::default() });
+-    }
+-    tweak
+-}
+-
+ /// `data` with its glyphs placed on the row's baseline (#1676). epaint otherwise centres a
+ /// fallback face's line box on the primary's, so a face with different metrics sits higher or
+ /// lower than the Latin beside it. `FallbackAlign::Baseline` positions every face's glyphs from
+@@ -45,15 +24,16 @@ pub fn on_interface_baseline(mut data: FontData) -> FontData {
+     data
+ }
+ 
+-fn own_face(platform: FontPolicyPlatform, name: &str, bytes: &'static [u8]) -> FontData {
+-    FontData::from_static(bytes).tweak(primary_tweak(platform, name))
++/// The code face, in front of Inter in the monospace family: egui's own (Pdfvisor: the upstream one is not included).
++fn code_face() -> FontData {
++    let hack = egui::FontDefinitions::default().font_data.get("Hack").map(|face| FontData::clone(face));
++    hack.unwrap_or_else(|| FontData::from_static(pdfcraft_fonts::INTER_REGULAR))
+ }
+ 
+-/// The interface font stack for `lang`: Inter and JetBrains Mono first, then the craft-fonts faces
++/// The interface font stack for `lang`: Inter and the code face first, then the craft-fonts faces
+ /// (none without `CRAFT_FONTS_DIR`) and installed system fonts on demand, unless
+ /// `PDFCRAFT_SYSTEM_FONTS=0`. Install it with [`UiFonts::install`] when the language changes.
+ pub fn ui_fonts(lang: Lang) -> UiFonts<'static> {
+-    let platform = current_platform();
+     let proportional = FontRef::proportional();
+     let monospace = FontRef::monospace();
+     let medium = FontRef::named(MEDIUM);
+@@ -63,14 +43,14 @@ pub fn ui_fonts(lang: Lang) -> UiFonts<'static> {
+     let mut emoji = Emoji::default();
+     emoji.monochrome = noto_emoji();
+     let fonts = UiFonts::new(&SCRIPTS)
+-        .app_face("JetBrainsMono", own_face(platform, "JetBrainsMono", JETBRAINS_MONO), std::slice::from_ref(&monospace))
+-        .app_face("Inter", own_face(platform, "Inter", pdfcraft_fonts::INTER_REGULAR), &[proportional.clone(), monospace.clone()])
+-        .app_face("Inter-Medium", own_face(platform, "Inter-Medium", INTER_MEDIUM), std::slice::from_ref(&medium))
+-        .app_face("Inter-SemiBold", own_face(platform, "Inter-SemiBold", INTER_SEMIBOLD), std::slice::from_ref(&semibold))
++        .app_face("CodeFace", code_face(), std::slice::from_ref(&monospace))
++        .app_face("Inter", FontData::from_static(pdfcraft_fonts::INTER_REGULAR), &[proportional.clone(), monospace.clone()])
++        .app_face("Inter-Medium", FontData::from_static(INTER_MEDIUM), std::slice::from_ref(&medium))
++        .app_face("Inter-SemiBold", FontData::from_static(INTER_SEMIBOLD), std::slice::from_ref(&semibold))
+         .family(Family::named(MEDIUM).weight(500))
+         .family(Family::named(SEMIBOLD).weight(600))
+         // As production's default fonts, with no system face: Hack draws the triangles and arrows (▸, ⇧) that
+-        // Inter and JetBrains Mono lack in every family, the weighted ones included, and Noto Emoji the check mark
++        // Inter lacks in every family, the weighted ones included, and Noto Emoji the check mark
+         // and other text symbols.
+         .egui_face("Hack", &[proportional, monospace, medium, semibold])
+         .emoji(emoji)
+@@ -87,7 +67,6 @@ pub fn ui_fonts(lang: Lang) -> UiFonts<'static> {
+ 
+ const INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
+ const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+-const JETBRAINS_MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+ 
+ /// The OS locale tag, which orders the regional Han faces when the interface language has none.
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -125,13 +104,6 @@ mod tests {
+         layout(defs, FontFamily::Proportional, size, 1.0, text).into_iter().map(|(_, _, y)| y).collect()
+     }
+ 
+-    fn mono_fonts(platform: FontPolicyPlatform) -> FontDefinitions {
+-        let mut defs = FontDefinitions::empty();
+-        defs.font_data.insert("JetBrainsMono".to_owned(), Arc::new(own_face(platform, "JetBrainsMono", JETBRAINS_MONO)));
+-        defs.families.insert(FontFamily::Monospace, vec!["JetBrainsMono".to_owned()]);
+-        defs
+-    }
+-
+     #[test]
+     fn fallback_faces_share_the_interface_baseline() {
+         // Dancing Script's metrics differ from Inter's the way a Chinese face's do (by 0.044 em),
+@@ -145,39 +117,4 @@ mod tests {
+         assert!((aligned[1] - aligned[0]).abs() <= 1.0, "{aligned:?}");
+         assert_eq!(on_interface_baseline(FontData::from_static(dancing)).tweak.fallback_align, FallbackAlign::Baseline);
+     }
+-
+-    #[test]
+-    fn windows_hinting_changes_only_the_jetbrains_symmetric_rendering_field() {
+-        for name in ["Inter", "Inter-Medium", "Inter-SemiBold", "JetBrainsMono"] {
+-            assert_eq!(primary_tweak(FontPolicyPlatform::Other, name), FontTweak::default(), "non-Windows {name}");
+-            let windows = primary_tweak(FontPolicyPlatform::Windows, name);
+-            if name == "JetBrainsMono" {
+-                assert_eq!(
+-                    windows,
+-                    FontTweak {
+-                        hinting_target: HintingTarget::Smooth(SmoothHinting { symmetric_rendering: false, ..SmoothHinting::default() }),
+-                        ..FontTweak::default()
+-                    }
+-                );
+-            } else {
+-                assert_eq!(windows, FontTweak::default(), "Windows {name}");
+-            }
+-        }
+-    }
+-
+-    #[test]
+-    #[ignore = "measurement probe against egui's rasteriser; run with --ignored when retuning the hinting"]
+-    fn windows_hinting_improves_low_dpi_mono_raster_without_changing_layout_or_coverage() {
+-        // The raster sharpness itself is a visual measure; what must hold is that the layout the
+-        // hinting leaves alone is identical, whatever the density.
+-        for ppp in [1.0, 1.25, 1.5, 2.0] {
+-            for size in [11.0, 13.0, 16.0] {
+-                for text in ["fn main() { 0Oo1lI }", "Ünïcode ѝ", "0123456789 {}[]()"] {
+-                    let a = layout(mono_fonts(FontPolicyPlatform::Other), FontFamily::Monospace, size, ppp, text);
+-                    let b = layout(mono_fonts(FontPolicyPlatform::Windows), FontFamily::Monospace, size, ppp, text);
+-                    assert_eq!(a, b, "{size} pt, {ppp} ppp, {text:?}");
+-                }
+-            }
+-        }
+-    }
+ }
+diff --git a/crates/ui-egui/tests/it/fonts.rs b/crates/ui-egui/tests/it/fonts.rs
+index 03e9247d8e5e8c703cf186b00877496652c365ff..3720a30dfbdd46754523cb24687341afc9b6ff1f 100644
+--- a/crates/ui-egui/tests/it/fonts.rs
++++ b/crates/ui-egui/tests/it/fonts.rs
+@@ -59,7 +59,7 @@ fn japanese_ui_text_uses_craft_fonts() {
+     for family in [FontFamily::Proportional, FontFamily::Monospace] {
+         let stack = &defs.families[&family];
+         let first_jp = stack.iter().position(|n| n.starts_with("BIZ UDPGothic")).expect("BIZ UDPGothic is a fallback");
+-        let app_name = if family == FontFamily::Proportional { "Inter" } else { "JetBrainsMono" };
++        let app_name = if family == FontFamily::Proportional { "Inter" } else { "CodeFace" };
+         let own = stack.iter().position(|n| n == app_name).expect("the app's own font");
+         assert!(own < first_jp, "{family:?}: {stack:?}");
+         assert!(pdfcraft_fonts::ui_japanese_fonts().iter().any(|face| face.name() == stack[first_jp]), "{stack:?}");
+@@ -94,7 +94,7 @@ fn chinese_ui_text_prefers_the_chinese_face() {
+         let stack = &defs.families[&family];
+         let first_zh = stack.iter().position(|n| hans.iter().any(|h| h == n)).expect("a Hans face is a fallback");
+         let first_ja = stack.iter().position(|n| n.starts_with("BIZ UDPGothic")).expect("BIZ UDPGothic is a fallback");
+-        let own = stack.iter().position(|n| n == "Inter" || n == "JetBrainsMono").expect("the app's own font");
++        let own = stack.iter().position(|n| n == "Inter" || n == "CodeFace").expect("the app's own font");
+         assert!(own < first_zh && first_zh < first_ja, "{family:?}: {stack:?}");
+     }
+     let mut fonts = Fonts::new(TextOptions::default(), defs);
+@@ -112,7 +112,7 @@ fn assert_script_order(defs: &FontDefinitions, script_is_interface_language: boo
+     for family in [FontFamily::Proportional, FontFamily::Monospace] {
+         let stack = &defs.families[&family];
+         let first = stack.iter().position(|name| is_script_face(name)).expect("a craft-fonts script face");
+-        let app_name = if family == FontFamily::Proportional { "Inter" } else { "JetBrainsMono" };
++        let app_name = if family == FontFamily::Proportional { "Inter" } else { "CodeFace" };
+         let app = stack.iter().position(|name| name == app_name).expect("the app's own font");
+         if script_is_interface_language && family == FontFamily::Proportional {
+             assert!(first < app, "{family:?}: {stack:?}");
+@@ -195,7 +195,7 @@ fn ui_fonts_work_without_craft_fonts() {
+ }
+ 
+ /// Latin- and Cyrillic-script catalogs (Czech, Brazilian Portuguese, German, Spanish, French, Russian, Bulgarian, Kazakh, Hungarian, Ukrainian, Italian, Slovene, Lithuanian, Greek, Turkish, Indonesian, Vietnamese, Albanian, Catalan) are drawn entirely by the app's own faces
+-/// (Inter, JetBrains Mono with Inter fallback): no letter falls through to egui's defaults or a CJK fallback. (egui's
++/// (Inter, the code face with Inter fallback): no letter falls through to egui's defaults or a CJK fallback. (egui's
+ /// `has_glyphs` can't answer this: with only the primary face it is also the replacement face.)
+ #[test]
+ fn primary_ui_fonts_cover_latin_and_cyrillic_catalogs() {
+@@ -204,7 +204,7 @@ fn primary_ui_fonts_cover_latin_and_cyrillic_catalogs() {
+     }
+     use skrifa::MetadataProvider as _;
+     let defs = definitions("en");
+-    assert_eq!(&defs.families[&FontFamily::Monospace][..2], ["JetBrainsMono", "Inter"]);
++    assert_eq!(&defs.families[&FontFamily::Monospace][..2], ["CodeFace", "Inter"]);
+     let fallback = &defs.font_data["Inter"];
+     let fallback_font = skrifa::FontRef::from_index(fallback.font.as_ref().as_ref(), fallback.index).unwrap();
+     let fallback_charmap = fallback_font.charmap();
+@@ -246,12 +246,12 @@ fn primary_ui_fonts_cover_latin_and_cyrillic_catalogs() {
+                 text.extend(translation.chars().filter(|c| !c.is_whitespace() && (c.is_alphanumeric() || !source.contains(*c))));
+             }
+         }
+-        for name in ["Inter", "Inter-Medium", "Inter-SemiBold", "JetBrainsMono"] {
++        for name in ["Inter", "Inter-Medium", "Inter-SemiBold", "CodeFace"] {
+             let data = &defs.font_data[name];
+             let font = skrifa::FontRef::from_index(data.font.as_ref().as_ref(), data.index).unwrap();
+             let charmap = font.charmap();
+             let mut missing: Vec<char> =
+-                text.chars().filter(|c| charmap.map(*c).is_none() && (name != "JetBrainsMono" || fallback_charmap.map(*c).is_none())).collect();
++                text.chars().filter(|c| charmap.map(*c).is_none() && (name != "CodeFace" || fallback_charmap.map(*c).is_none())).collect();
+             missing.sort_unstable();
+             missing.dedup();
+             assert!(missing.is_empty(), "{code}: {name} lacks {missing:?}");

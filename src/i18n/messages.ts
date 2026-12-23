@@ -43,6 +43,8 @@ import { pmText } from "./text-pm";
 import { officeText } from "./text-office";
 import { codeMapText } from "./text-code-map";
 import { figvisorText } from "./text-figvisor";
+import { filmvisorText } from "./text-filmvisor";
+import { pdfvisorText } from "./text-pdfvisor";
 
 export function messagesFor(locale: Locale) {
   return {
@@ -85,6 +87,8 @@ export function messagesFor(locale: Locale) {
     office: officeText[locale],
     codeMap: codeMapText[locale],
     figvisor: figvisorText[locale],
+    filmvisor: filmvisorText[locale],
+    pdfvisor: pdfvisorText[locale],
   };
 }
 

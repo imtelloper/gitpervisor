@@ -31,7 +31,7 @@ pub mod text_file_manager;
 pub mod text_pm;
 pub mod text_office;
 pub mod text_update;
-pub mod text_figvisor;
+pub mod text_bundled_editor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {

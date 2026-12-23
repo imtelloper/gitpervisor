@@ -377,6 +377,23 @@ rm -f installers/Gitpervisor_<이전버전>*
 - 업스트림 판 올리기는 `scripts/figvisor-native/PROVENANCE.md`. 패치 · build.mjs 를 바꾸면 **main 을 먼저 밀어**
   `figvisor.yml` 이 캐시를 데우고 세 OS 빌드를 확인하게 한 뒤 태그를 민다(태그 실행은 main 캐시만 읽는다).
 
+## Filmvisor — 함께 싣는 영상 편집기
+
+- 오픈소스 FilmCraft 데스크톱 앱의 **수정판**이고 싣는 방식은 Figvisor 와 같다. 두 편집기의 앱 쪽 공용 코드는 `commands/bundled_editor.rs`,
+  빌드 공용 코드는 `scripts/native-editor-build.mjs`, CI 는 `.github/actions/native-editor-bin` 과 `native-editors.yml` 이다. 편집기를
+  더하려면 이 넷에 얹는다(`figvisor-native/build.mjs` 는 캐시 키라서 아직 옛 모양 그대로다).
+- 빌드는 `node scripts/filmvisor-native/build.mjs [--work <폴더>]`. 패치 · build.mjs 를 바꿨을 때의 순서(main 먼저)도 같다.
+- **영상 · 소리 코덱은 OS 와 그래픽 드라이버 것만 부른다.** 0006 이 뺀 구현(H.264 · HEVC · VP8/9 · AV1 · AAC · ProRes · DNx · MPEG-2 · AC-3 · Opus)과
+  0007 이 뺀 이미지 형식을 되살리지 마라 — build.mjs 의 `leftOut` 검사가 잡는다. `crates/stream-headers` 에는 머리 파서만 둔다(픽셀을 푸는 표 · 코드 금지).
+
+## Pdfvisor — 함께 싣는 PDF 편집기
+
+- 오픈소스 PdfCraft 데스크톱 앱의 **수정판**이다. 싣는 방식 · 빌드 · CI · 고치는 순서(main 먼저)는 Filmvisor 와 같다
+  (`node scripts/pdfvisor-native/build.mjs [--work <폴더>]`). 앱 안 PDF 뷰어는 그대로 있고, Pdfvisor 는 기능 모음 버튼과 파일 우클릭으로 연다.
+- **한글을 PDF 에 쓰지 못한다**(업스트림 #8775 — 내장 글꼴에 한글이 없다). 한글 입력이 필요한 주석 · 글은 앱 안 PDF 뷰어로 안내한다.
+- 되살리지 마라: 0007 이 뺀 OpenEXR · JPEG XL · PRC 3D, 0008 이 뺀 글꼴(JetBrains Mono · Dancing Script), OCR 모델(CC BY-SA).
+  `vendor/craft-image-codecs` 는 craft-libs 사본이라 판을 올릴 때 새 rev 에서 다시 만든다(`PROVENANCE.md`).
+
 ## 문서 위치
 
 | 무엇 | 어디 |
@@ -390,3 +407,5 @@ rm -f installers/Gitpervisor_<이전버전>*
 | 알려진 증상별 해결 | `DOCS/TROUBLESHOOTING.md` |
 | 기능별 설계 | `DOCS/*-design.md` |
 | Figvisor 출처 · 패치 · 판 올리기 | `scripts/figvisor-native/PROVENANCE.md` · `LICENSES.md` |
+| Filmvisor 출처 · 패치 · 판 올리기 | `scripts/filmvisor-native/PROVENANCE.md` · `LICENSES.md` |
+| Pdfvisor 출처 · 패치 · 판 올리기 | `scripts/pdfvisor-native/PROVENANCE.md` · `LICENSES.md` |

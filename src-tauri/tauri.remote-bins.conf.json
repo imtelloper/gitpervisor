@@ -3,7 +3,9 @@
     "externalBin": [
       "binaries/gitpervisor-remote-net",
       "binaries/gitpervisor-remote-agent",
-      "binaries/figvisor"
+      "binaries/figvisor",
+      "binaries/filmvisor",
+      "binaries/pdfvisor"
     ]
   }
 }

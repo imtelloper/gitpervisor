@@ -1,0 +1,620 @@
+Pdfvisor patch 0003 — no upstream brand or community links
+
+Base: v0.23.2 + 0001-0002. The upstream names and logos are not covered by the source license
+(LICENSE-brand.txt), so the app shows none of them.
+- crates/engine: one link is left, the source code on GitHub; the Discord, website, app page and
+  Check for updates commands are gone (the updater itself is patch 0005).
+- crates/ui-egui: no community card on Home, no Discord button in the title bar, no logos in About
+  (which says "Based on PdfCraft"); Preferences > Appearance has a plain System/Light/Dark choice in
+  place of the framework's page, which names and links the suite. brand.rs is deleted.
+- crates/automation, apps/pdfcraft-cli: no website or Discord address in what they print.
+
+diff --git a/apps/pdfcraft-cli/src/main.rs b/apps/pdfcraft-cli/src/main.rs
+index d45aad8ff70ba1e988994633efb6bd517ed7b897..25b3c9fc2cccbfda8205d942fe249393790ab7a9 100644
+--- a/apps/pdfcraft-cli/src/main.rs
++++ b/apps/pdfcraft-cli/src/main.rs
+@@ -94,7 +94,7 @@ pdfcraft-cli run    --script steps.json [--root DIR] [--report]
+     "\
+ pdfcraft-cli ui     --control PORT (--control-token-file FILE | --control-token TOKEN) <method> [key=value …] [--out shot.png]
+                                                            drive a running app started with --control PORT
+-help and feedback: https://discord.gg/artcraft"
++source: https://github.com/storytold/pdfcraft"
+ );
+ 
+ fn main() -> ExitCode {
+@@ -197,8 +197,6 @@ fn stdout_line(line: std::fmt::Arguments<'_>) -> Result<(), CliError> {
+ 
+ fn version() -> Result<(), CliError> {
+     stdout_line(format_args!("pdfcraft-cli {}", pdfcraft_engine::build_info::version()))?;
+-    stdout_line(format_args!("Discord: {}  (help and feedback)", pdfcraft_engine::links::DISCORD))?;
+-    stdout_line(format_args!("Web:     {}", pdfcraft_engine::links::APP_PAGE))?;
+     stdout_line(format_args!("Source:  {}", pdfcraft_engine::links::GITHUB))?;
+     Ok(())
+ }
+diff --git a/crates/automation/src/mcp.rs b/crates/automation/src/mcp.rs
+index 5b248b3a175e15e8f3df72efe65b5d80a6d9858f..f27863f67d2a8fa274b3e15b967dce75264d9fd4 100644
+--- a/crates/automation/src/mcp.rs
++++ b/crates/automation/src/mcp.rs
+@@ -136,7 +136,7 @@ impl McpServer {
+                 Ok(json!({
+                     "protocolVersion": version,
+                     "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false, "subscribe": false } },
+-                    "serverInfo": { "name": "pdfcraft", "title": "PdfCraft", "version": env!("CARGO_PKG_VERSION"), "websiteUrl": pdfcraft_engine::links::APP_PAGE },
++                    "serverInfo": { "name": "pdfcraft", "title": "PdfCraft", "version": env!("CARGO_PKG_VERSION") },
+                     "instructions": if self.compact { format!("{INSTRUCTIONS}{COMPACT_INSTRUCTIONS}") } else { INSTRUCTIONS.to_string() },
+                 }))
+             }
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index f41cbdcdda62f8ff752926da74312c44dfe6702f..8f991304f5287c2eefb757ef35e43cf615881e06 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -465,11 +465,7 @@ pub const COMMANDS: &[CommandSpec] = &[
+     c("prepress.hairlines", "Fix hairlines…", None, None, Modification, "minus"),
+     c("page.properties", "Page properties…", PAGES, None, Modification, "info"),
+     c("help.shortcuts", "Keyboard shortcuts", HELP, None, Nothing, "circle-help"),
+-    c("help.discord", "Join the ArtCraft Discord", HELP, None, Nothing, "messages-square"),
+-    c("help.app_page", "PdfCraft web page", HELP, None, Nothing, "globe"),
+-    c("help.github", "PdfCraft on GitHub", HELP, None, Nothing, "code-xml"),
+-    c("help.website", "ArtCraft website", HELP, None, Nothing, "open"),
+-    c("help.check_updates", "Check for updates…", HELP, None, Nothing, "cloud"),
++    c("help.github", "Source code on GitHub", HELP, None, Nothing, "code-xml"),
+     c("help.about", "About PdfCraft", HELP, None, Nothing, "info"),
+ ];
+ 
+diff --git a/crates/engine/src/links.rs b/crates/engine/src/links.rs
+index d7af230bff6b760c4f32f1c3d8cdd6e4c0e0d16c..c5ef4c87830828b5b45f9c4eb3795d621588b830 100644
+--- a/crates/engine/src/links.rs
++++ b/crates/engine/src/links.rs
+@@ -1,15 +1,8 @@
+-//! Where PdfCraft and the ArtCraft community live on the web. One table, so the Help menu, the
+-//! About dialog, the home screen, the CLI and the README agree.
++//! Where the source this app is built from lives on the web (Pdfvisor: the upstream community links are gone).
+ 
+ use icu_properties::props::Script;
+ use std::path::{Path, PathBuf};
+ 
+-/// The app's name in ArtCraft URLs (`getartcraft.com/apps/{APP}`, `github.com/storytold/{APP}`).
+-pub const APP: &str = "pdfcraft";
+-
+-pub const DISCORD: &str = "https://discord.gg/artcraft";
+-pub const WEBSITE: &str = "https://getartcraft.com";
+-pub const APP_PAGE: &str = "https://getartcraft.com/apps/pdfcraft";
+ pub const GITHUB: &str = "https://github.com/storytold/pdfcraft";
+ 
+ /// A link and the registry command that opens it.
+@@ -22,12 +15,9 @@ pub struct Link {
+     pub icon: &'static str,
+ }
+ 
+-/// In the order they are shown. Discord comes first: it is where people get help fastest.
++/// In the order they are shown.
+ pub const LINKS: &[Link] = &[
+-    Link { command: "help.discord", label: "Join the ArtCraft Discord", url: DISCORD, icon: "messages-square" },
+-    Link { command: "help.app_page", label: "PdfCraft web page", url: APP_PAGE, icon: "globe" },
+-    Link { command: "help.github", label: "PdfCraft on GitHub", url: GITHUB, icon: "code-xml" },
+-    Link { command: "help.website", label: "ArtCraft website", url: WEBSITE, icon: "open" },
++    Link { command: "help.github", label: "Source code on GitHub", url: GITHUB, icon: "code-xml" },
+ ];
+ 
+ pub fn for_command(id: &str) -> Option<&'static Link> {
+diff --git a/crates/engine/src/links/tests.rs b/crates/engine/src/links/tests.rs
+index fbd272d03be4450810f2e8a123673cf239d5c77e..0df960c53b1c99acc4e24719d415c7db9f196e16 100644
+--- a/crates/engine/src/links/tests.rs
++++ b/crates/engine/src/links/tests.rs
+@@ -111,9 +111,7 @@ fn remote_document_paths_to_other_computers_and_devices_are_refused() {
+ }
+ 
+ #[test]
+-fn urls_follow_the_artcraft_scheme() {
+-    assert_eq!(super::APP_PAGE, format!("{}/apps/{}", super::WEBSITE, super::APP));
+-    assert_eq!(super::GITHUB, format!("https://github.com/storytold/{}", super::APP));
++fn links_are_secure_and_registered() {
+     for l in super::LINKS {
+         assert!(l.url.starts_with("https://"), "{}", l.url);
+         assert!(crate::commands::command(l.command).is_some(), "{} is a registered command", l.command);
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index d5ff9dfecc120e688b21c56f4083ae586d5e9142..6235b9e8d98a3c8f54f48741621d0cba4054df66 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -326,7 +326,6 @@ impl PdfCraftApp {
+             hotbar: Default::default(),
+             // A fresh install follows the desktop's appearance (#1248); saved settings override.
+             theme_preference: craft::theme::ModeChoice::System,
+-            suite: craft::theme_store::SuiteClient::memory(),
+             reading_colors: Default::default(),
+             show_page_edge_shadows: true,
+             show_rulers: false,
+@@ -532,7 +531,6 @@ impl PdfCraftApp {
+             pending_urls: Vec::new(),
+             startup_superseded: false,
+             startup_files: Vec::new(),
+-            community_card_closed: false,
+             pending_link: None,
+             pending_window: None,
+             pending_remote_link: None,
+diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
+index 5d20f29453df332f54bfd84ae157ad2b97b51ca8..5e6469adc197e1bd520603efcfb5710e5c6cca65 100644
+--- a/crates/ui-egui/src/app/prefs.rs
++++ b/crates/ui-egui/src/app/prefs.rs
+@@ -78,15 +78,6 @@ impl PdfCraftApp {
+         self.animation_effects = motion;
+     }
+ 
+-    /// The suite as Preferences ▸ Appearance shows it: the app's own mode and motion over the
+-    /// in-memory suite's themes.
+-    pub(crate) fn suite_view(&self) -> craft::theme_store::SuiteView {
+-        let mut view = self.suite.view();
+-        view.shown.mode = Some(self.theme_preference);
+-        view.shown.motion = Some(self.animation_effects);
+-        view
+-    }
+-
+     /// Applies what the Appearance page changed to the app's own settings.
+     pub(crate) fn apply_selection(&mut self, change: craft::theme_store::SelectionChange) {
+         if let Some(mode) = change.mode {
+diff --git a/crates/ui-egui/src/brand.rs b/crates/ui-egui/src/brand.rs
+deleted file mode 100644
+index ff05745afd53c96e80a7942d57fc9e772c6d4375..0000000000000000000000000000000000000000
+--- a/crates/ui-egui/src/brand.rs
++++ /dev/null
+@@ -1,13 +0,0 @@
+-//! The ArtCraft mark and wordmarks, drawn from the SVGs in `docs/brand/` exactly as shipped (AGENTS.md §1.2: the
+-//! logos are used unmodified). The pictures come from the framework's SVG source, which bounds the decode and draws
+-//! nothing for bytes it cannot read.
+-
+-use craft::ui::contract::Show as _;
+-use craft::ui::display::{Picture, PictureSize};
+-
+-const MARK: &[u8] = include_bytes!("../../../docs/brand/artcraft-mark.svg");
+-
+-/// The square ArtCraft mark at `size`.
+-pub(crate) fn mark(ui: &mut egui::Ui, size: PictureSize) {
+-    let _ = Picture::svg("ArtCraft".to_string(), MARK).extent(size).show(ui);
+-}
+diff --git a/crates/ui-egui/src/chrome.rs b/crates/ui-egui/src/chrome.rs
+index babb1ef5d0462de5649f47d774bb2eec584d4abd..e22f4e2e72e82fe56cf9116955338c5969d052dc 100644
+--- a/crates/ui-egui/src/chrome.rs
++++ b/crates/ui-egui/src/chrome.rs
+@@ -4,7 +4,7 @@ use craft::behavior::IconId;
+ use craft::keymap::CommandRef;
+ use craft::menu::ThemeChoice;
+ use craft::theme::ModeChoice;
+-use craft::ui::buttons::{Button, IconButton};
++use craft::ui::buttons::IconButton;
+ use craft::ui::contract::{Bind, Outcome as _, Props as _, Show as _, ShowContainer as _};
+ use craft::ui::menu::{Menu, MenuItem};
+ use craft::ui::popover::DropVeil;
+@@ -86,8 +86,8 @@ fn window_body(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+     }
+ }
+ 
+-/// The title bar: Home, the document tabs and Open, then the community, shortcuts, theme and
+-/// Preferences buttons. The window's caption buttons are the bar's own.
++/// The title bar: Home, the document tabs and Open, then the shortcuts, theme and Preferences
++/// buttons. The window's caption buttons are the bar's own.
+ fn title_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+     let ctx = ui.ctx().clone();
+     let (theme_icon, theme_label) = match app.theme_preference {
+@@ -99,7 +99,6 @@ fn title_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+     let theme_label = format!("{}: {theme_label}", tl!("Display theme"));
+     let out = TitleBar::new()
+         .trailing(|ui, _| {
+-            Button::command("help.discord").label("Discord").icon(IconId::new("messages-square")).tooltip(tl!("Join the ArtCraft Discord")).show(ui);
+             IconButton::command(IconId::new("circle-help"), "help.shortcuts").show(ui);
+             let theme_button = IconButton::command(IconId::new(theme_icon), ThemeChoice::NextMode.command()).label(theme_label.clone()).show(ui);
+             let opener = theme_button.response().clone();
+diff --git a/crates/ui-egui/src/commands.rs b/crates/ui-egui/src/commands.rs
+index 76729bd3087c6d8536402f64c120bbd5c740dd64..91d22261a04be8a482fcc3e39fa311bfa24ba73d 100644
+--- a/crates/ui-egui/src/commands.rs
++++ b/crates/ui-egui/src/commands.rs
+@@ -476,7 +476,6 @@ impl PdfCraftApp {
+             "optimize.reduce" => self.reduce_file_size(ctx),
+             "help.shortcuts" => self.open_shortcuts(ctx),
+             "help.about" => self.open_about(craft::ui::patterns::form_dialogs::AboutTab::default()),
+-            "help.check_updates" => self.check_for_updates(),
+             _ => return None,
+         }
+         Some(true)
+diff --git a/crates/ui-egui/src/dialogs/about.rs b/crates/ui-egui/src/dialogs/about.rs
+index 5299221a626883341fd2c3d7cee77ca9f9b0c213..046a0918128a691d36520c8a690aa66b71065301 100644
+--- a/crates/ui-egui/src/dialogs/about.rs
++++ b/crates/ui-egui/src/dialogs/about.rs
+@@ -1,31 +1,19 @@
+ //! Help ▸ About: the framework's hosted About dialog over the app's info and the baked credits.
+ 
+ use craft::behavior::IconId;
+-use craft::ui::patterns::form_dialogs::{AboutImage, AboutInfo, AboutLink, AboutTab, HostedAbout};
++use craft::ui::patterns::form_dialogs::{AboutInfo, AboutLink, AboutTab, HostedAbout};
+ 
+ use crate::PdfCraftApp;
+ 
+-/// The ArtCraft mark, unmodified (AGENTS.md §1.2); the framework draws it through its SVG picture.
+-const MARK: &[u8] = include_bytes!("../../../../docs/brand/artcraft-mark.svg");
+-/// The ArtCraft wordmark for a light theme.
+-const LOGO: &[u8] = include_bytes!("../../../../docs/brand/artcraft-logo.svg");
+-/// The ArtCraft wordmark for a dark theme, which the light one would not read on.
+-const LOGO_WHITE: &[u8] = include_bytes!("../../../../docs/brand/artcraft-logo-white.svg");
+-
+-/// What the About tab shows: PdfCraft's name, blurb and version, the ArtCraft brand, and the community links.
++/// What the About tab shows: Pdfvisor's name, what it is built from, the version and the source link.
+ fn info() -> AboutInfo {
+     let info = AboutInfo::new(
+-        "PdfCraft",
++        "Pdfvisor",
+         tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."),
+         pdfcraft_engine::build_info::version(),
+     )
+-    .mark(AboutImage::svg("ArtCraft", MARK))
+-    .part_of(AboutImage::svg("ArtCraft", LOGO).dark(LOGO_WHITE))
+-    .built_with("Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)");
+-    info.links(pdfcraft_engine::links::LINKS.iter().enumerate().map(|(i, l)| {
+-        let label = if i == 0 { tl!("Join our Discord") } else { tl!(l.label) };
+-        AboutLink::new(label.to_string(), l.url).icon(IconId::new(l.icon))
+-    }))
++    .built_with("Based on PdfCraft (MIT OR Apache-2.0) · Rendering: hayro · UI: egui · Icons: Lucide (ISC) · Fonts: Inter (OFL)");
++    info.links(pdfcraft_engine::links::LINKS.iter().map(|l| AboutLink::new(tl!(l.label).to_string(), l.url).icon(IconId::new(l.icon))))
+ }
+ 
+ impl PdfCraftApp {
+@@ -46,7 +34,7 @@ impl PdfCraftApp {
+ #[cfg(test)]
+ mod tests {
+     #[test]
+-    fn about_community_links_keep_their_icons_and_destinations() {
++    fn about_links_keep_their_icons_and_destinations() {
+         let info = super::info();
+         assert_eq!(info.links.len(), pdfcraft_engine::links::LINKS.len());
+         for (shown, expected) in info.links.iter().zip(pdfcraft_engine::links::LINKS) {
+diff --git a/crates/ui-egui/src/dialogs/preferences.rs b/crates/ui-egui/src/dialogs/preferences.rs
+index 95448331ce9798bbb58936589f5b2211b3045027..9f9f666672cf0af21341568dc49d944be30f9909 100644
+--- a/crates/ui-egui/src/dialogs/preferences.rs
++++ b/crates/ui-egui/src/dialogs/preferences.rs
+@@ -4,10 +4,9 @@ use std::sync::{Arc, Mutex};
+ 
+ use craft::behavior::DockSide;
+ use craft::theme::color::{Rgba, Srgba};
+-use craft::theme::selection::MotionChoice;
++use craft::theme::selection::{ModeChoice, MotionChoice};
+ use craft::theme::variant::Tone;
+ use craft::theme_store::SelectionChange;
+-use craft::theme_store::ui::AppearancePage;
+ use craft::ui::contract::{Bind, Entry, SaveKey, Show as _};
+ use craft::ui::dialog::DialogHost;
+ use craft::ui::notices::{Notice, NoticeLayout};
+@@ -341,6 +340,15 @@ fn animation_table<'a>() -> Table<'a, MotionChoice> {
+     ]
+ }
+ 
++/// Pdfvisor: the light or dark choice as one row; the framework's own page names and links the suite it is part of.
++fn theme_table<'a>() -> Table<'a, ModeChoice> {
++    vec![
++        (ModeChoice::System, "system", tl!("Use system setting")),
++        (ModeChoice::Light, "light", tl!("Light gray")),
++        (ModeChoice::Dark, "dark", tl!("Dark gray")),
++    ]
++}
++
+ fn mode_table<'a>() -> Table<'a, Mode> {
+     vec![
+         (Mode::AllTools, "all", tl!("All tools")),
+@@ -425,6 +433,7 @@ impl PreferencesModel for Prefs<'_> {
+                 // Previews the language; `cancel` installs the saved one again.
+                 i18n::set_current(Lang::from_pref(&d.language));
+             }
++            ("appearance.theme", PrefValue::Choice(id)) => self.selection.mode = lookup(&theme_table(), &id),
+             ("general.scale", PrefValue::Choice(id)) => d.ui_scale = id.parse::<u16>().ok().map(|p| f32::from(p) / 100.0),
+             ("general.tools_side", PrefValue::Choice(id)) => d.tools_right = lookup(&side_table(), &id).unwrap_or(d.tools_right),
+             ("general.rail_side", PrefValue::Choice(id)) => d.rail_right = lookup(&side_table(), &id).unwrap_or(d.rail_right),
+@@ -523,22 +532,8 @@ impl PreferencesModel for Prefs<'_> {
+         self.draft.date_format != before
+     }
+ 
+-    fn custom_page(&mut self, ui: &mut Ui, page: &str) -> bool {
+-        if page != "appearance" {
+-            return false;
+-        }
+-        let before = self.selection.clone();
+-        // PdfCraft keeps its own appearance and no favourite themes (L-224).
+-        let suite = self.app.suite_view();
+-        let system_dark = craft::ui::runtime::env::system_appearance(self.ctx).appearance.mode == Some(craft::theme::Mode::Dark);
+-        AppearancePage::new(&suite, Bind::bound(&mut *self.selection))
+-            .can_favorite(false)
+-            .size(false)
+-            .text_size(false)
+-            .contrast(false)
+-            .system_dark(system_dark)
+-            .show(ui);
+-        *self.selection != before
++    fn custom_page(&mut self, _: &mut Ui, _: &str) -> bool {
++        false
+     }
+ 
+     fn reset_page(&mut self, page: &str) {
+@@ -561,7 +556,7 @@ impl PreferencesModel for Prefs<'_> {
+                 d.system_title_bar = fresh.system_title_bar;
+             }
+             "appearance" => {
+-                *self.selection = SelectionChange::default();
++                self.selection.mode = Some(ModeChoice::System);
+                 d.show_page_edge_shadows = fresh.show_page_edge_shadows;
+                 d.reading_colors = fresh.reading_colors;
+                 d.custom_reading_colors = fresh.custom_reading_colors;
+@@ -763,11 +758,11 @@ impl Prefs<'_> {
+                 .enabled(custom),
+         ];
+         let display = vec![
++            choice_row("appearance.theme", tl!("Display theme"), self.selection.mode.unwrap_or(self.app.theme_preference), &theme_table()),
+             RowSpec::new("appearance.edge_shadows", tl!("Show Page Edge Shadows"), RowKind::Bool(d.show_page_edge_shadows)),
+             RowSpec::new("appearance.highlight_fields", tl!("Highlight fields"), RowKind::Bool(d.highlight_fields)),
+         ];
+-        PageSpec::custom("appearance", tl_ctx!("theme", "Appearance"))
+-            .group(GroupSpec::new(None, display))
++        PageSpec::new("appearance", tl_ctx!("theme", "Appearance"), display)
+             .group(GroupSpec::new(Some(tl!("Reading colours")), reading))
+             .footnote(tl!("Colours are remapped while rendering; the document itself never changes."))
+     }
+diff --git a/crates/ui-egui/src/home.rs b/crates/ui-egui/src/home.rs
+index 7a97abd0cf16f83af367b0376a4efd7ab8e919ec..0b51847bd719af15bda071ad68c6bfca48ad3bd9 100644
+--- a/crates/ui-egui/src/home.rs
++++ b/crates/ui-egui/src/home.rs
+@@ -8,12 +8,11 @@ use craft::behavior::{DisplayOrder, ItemSource, SizeHint};
+ use craft::keymap::CommandRef;
+ use craft::theme::TypeRole;
+ use craft::theme::variant::{Tone, Variant};
+-use craft::ui::buttons::{Button, IconButton};
++use craft::ui::buttons::Button;
+ use craft::ui::contract::Gap;
+-use craft::ui::contract::{ActivateOn, CollectionEvent, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+-use craft::ui::display::{PictureSize, Text};
+-use craft::ui::layout_components::{Row, Stack};
+-use craft::ui::list::ThumbSize;
++use craft::ui::contract::{ActivateOn, CollectionEvent, Pad, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
++use craft::ui::display::Text;
++use craft::ui::layout_components::Stack;
+ use craft::ui::notices::Notice;
+ use craft::ui::runtime::env::Env;
+ use craft::ui::sections::{HeaderStrength, Section};
+@@ -22,7 +21,7 @@ use craft::ui::style::{DataColor, SurfaceKind};
+ use craft::ui::tile_grid::{CaptionPlace, GridZoom, Tile, TileGrid, TilePartEvent};
+ use pdfcraft_engine::catalog::{self, ToolGroup};
+ 
+-use crate::{PdfCraftApp, brand, panels::human_size};
++use crate::{PdfCraftApp, panels::human_size};
+ 
+ pub mod folders_ui;
+ 
+@@ -34,8 +33,6 @@ enum Asked {
+     Open,
+     Unpin(&'static str),
+     PinTools,
+-    CloseCommunityCard,
+-    Link(&'static str),
+ }
+ 
+ /// Recommended actions use the compact cards, followed by the file picker.
+@@ -123,7 +120,7 @@ fn tool_grid(ui: &mut egui::Ui, name: &str, groups: &[&'static ToolGroup], unpin
+     }
+ }
+ 
+-/// Draw the Home page: the welcome text, community card, tools, recent files and pinned folders.
++/// Draw the Home page: the welcome text, tools, recent files and pinned folders.
+ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+     #[cfg(not(target_arch = "wasm32"))]
+     app.refresh_pinned(ui.input(|i| i.time));
+@@ -141,7 +138,6 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+ 
+     let pinned_tools: Vec<&'static ToolGroup> = app.pinned_tools.iter().filter_map(|id| catalog::group(id)).collect();
+     let recommended: Vec<&'static ToolGroup> = RECOMMENDED.iter().filter(|id| !app.is_tool_pinned(id)).filter_map(|id| catalog::group(id)).collect();
+-    let community_card = !app.community_card_closed;
+     let asked = RefCell::new(Vec::new());
+ 
+     // PLAN: assumed fields `recent_view: RecentView` and `recent_sort: RecentSort` on PdfCraftApp (pdf-hub-w1).
+@@ -160,30 +156,6 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+         .section(StartPlace::BeforeRecent, |ui, _| {
+             let _ = Text::new(tl!("Welcome to PdfCraft").to_string()).role(TypeRole::Display).show(ui);
+             let _ = Text::new(tl!("An open-source PDF workbench — local, private, and scriptable.").to_string()).show(ui);
+-            if community_card {
+-                Stack::new().label(tl!("Join the ArtCraft community")).fill_width().surface(SurfaceKind::Raised).pad(Pad::Regular).show(
+-                    ui,
+-                    |ui, _| {
+-                        Row::new().show(ui, |ui, _| {
+-                            brand::mark(ui, PictureSize::Thumb(ThumbSize::Medium));
+-                            let _ = Text::new(tl!("Join the ArtCraft community").to_string()).role(TypeRole::Heading).show(ui);
+-                            if clicked(&IconButton::new(IconId::new("close")).id_salt("community-close").label(tl!("Close")).show(ui)) {
+-                                asked.borrow_mut().push(Asked::CloseCommunityCard);
+-                            }
+-                        });
+-                        let _ = Text::new(tl!("Get help, share feedback and follow development on Discord.").to_string()).show(ui);
+-                        Row::new().wrap(true).show(ui, |ui, _| {
+-                            for (i, link) in pdfcraft_engine::links::LINKS.iter().enumerate() {
+-                                let label = if i == 0 { tl!("Join our Discord") } else { tl!(link.label) };
+-                                let variant = if i == 0 { craft::theme::Variant::PRIMARY } else { craft::theme::Variant::SECONDARY };
+-                                if clicked(&Button::new(label.to_string()).variant(variant).icon(IconId::new(link.icon)).show(ui)) {
+-                                    asked.borrow_mut().push(Asked::Link(link.command));
+-                                }
+-                            }
+-                        });
+-                    },
+-                );
+-            }
+             Stack::new().label(tl!("Recommended tools")).fill_width().surface(SurfaceKind::Raised).pad(Pad::Regular).show(ui, |ui, _| {
+                 let _ = Text::new(tl!("Recommended tools").to_string()).role(TypeRole::Heading).show(ui);
+                 recommended_grid(ui, &recommended, &asked);
+@@ -254,10 +226,6 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+             Asked::Unpin(id) => app.unpin_tool(id),
+             // PLAN: assumed `PdfCraftApp::open_pin_tools(&mut self)` (pdf-dialogs-w9).
+             Asked::PinTools => app.open_pin_tools(),
+-            Asked::CloseCommunityCard => app.community_card_closed = true,
+-            Asked::Link(id) => {
+-                app.execute(ui.ctx(), id);
+-            }
+         }
+     }
+ }
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 8a35f51cd12d24213b0dd4b7db8c8d00454df1e4..9077409b939cb3770c356427693e5d71af5ba645 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -88,7 +88,6 @@ pub use workflows::js_dialogs::JsDialog;
+ pub use workflows::ocr_verify::{OcrVerify, Phase};
+ 
+ mod app;
+-pub(crate) mod brand;
+ pub(crate) mod colour_picker;
+ pub(crate) mod credits_data;
+ pub mod fonts;
+@@ -328,9 +327,6 @@ pub struct PdfCraftApp {
+     pub(crate) hotbar: hotbar::Hotbar,
+     /// Preferences ▸ Appearance: light, dark, or as the system says.
+     pub theme_preference: craft::theme::ModeChoice,
+-    /// The suite the Appearance page reads its themes from: an in-memory one, as PdfCraft keeps
+-    /// its own appearance in its settings rather than in the suite's shared selection.
+-    pub(crate) suite: craft::theme_store::SuiteClient,
+     /// The reading-colours preference (Preferences ▸ Reading colours): applied to every open
+     /// document, and documents open with it (Acrobat's Replace Document Colors).
+     pub reading_colors: pdfcraft_render::ReadingColors,
+@@ -772,8 +768,6 @@ pub struct PdfCraftApp {
+     /// host's file), held while a prompt, dialog or open is under way so that they don't take its
+     /// place.
+     pub(crate) startup_files: Vec<(String, std::sync::Arc<[u8]>)>,
+-    /// The home screen's community card was closed; it comes back next launch (not remembered).
+-    pub community_card_closed: bool,
+     /// A document asked to open this address; the user hasn't answered yet (#90, #91).
+     pub pending_link: Option<PendingLink>,
+     /// A document just opened asks for its window to fit its first page or to be centred
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 45b2f02e256ca407bf74ea6a3197a04a38db6c18..4992c1be406a5a2a16b1c9ae7a531247d8f83a66 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -218,8 +218,7 @@ const SIGN: &[&str] = &[
+     "sign.panel",
+ ];
+ const WINDOW: &[&str] = &["view.next_tab", "view.previous_tab"];
+-const HELP: &[&str] =
+-    &["help.shortcuts", SEP, "help.app_page", "help.github", "help.website", "help.discord", SEP, "help.check_updates", SEP, "help.about"];
++const HELP: &[&str] = &["help.shortcuts", SEP, "help.github", SEP, "help.about"];
+ 
+ /// Where the menu bar lists command `id`: the English titles of its menu and submenu, top menu first,
+ /// as [`MenuBar`] builds them. The shortcuts window groups its rows by them. `None` for a command
+diff --git a/crates/ui-egui/tests/it/links.rs b/crates/ui-egui/tests/it/links.rs
+index 8d821fdb37fd732bd43df0338456e649d529ba0c..87286a5eddfa4264402ac501bf6732f548e7db17 100644
+--- a/crates/ui-egui/tests/it/links.rs
++++ b/crates/ui-egui/tests/it/links.rs
+@@ -1,5 +1,4 @@
+-//! Community links: the About dialog shows the credits, and the home screen's community card
+-//! closes for the run.
++//! The About dialog shows the credits; neither it nor the home screen shows an upstream community.
+ 
+ use egui_kittest::Harness;
+ use egui_kittest::kittest::Queryable;
+@@ -20,16 +19,12 @@ fn harness(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, P
+ }
+ 
+ #[test]
+-fn home_community_card_closes_for_this_run() {
+-    let mut h = harness(|_| {});
+-    h.get_by_role_and_label(egui::accesskit::Role::Group, "Join the ArtCraft community");
+-    h.get_by_role_and_label(egui::accesskit::Role::Group, "Join the ArtCraft community").get_by_label("Close").click();
+-    h.run_steps(2);
+-    assert!(h.state().community_card_closed);
+-    assert!(h.query_by_label("Join the ArtCraft community").is_none());
+-    assert!(h.query_by_label("Join our Discord").is_none());
+-    // Not remembered: a fresh app shows the card again.
+-    assert!(!crate::control::new_app().community_card_closed);
++fn home_and_about_show_no_upstream_brand() {
++    let mut h = harness(|app| app.set_option(&egui::Context::default(), "dialog", "about").unwrap());
++    settled(&mut h, "Contributors");
++    for gone in ["ArtCraft", "Discord"] {
++        assert_eq!(h.query_all_by_label_contains(gone).count(), 0, "{gone}");
++    }
+ }
+ 
+ /// Runs frames until the node labelled `label` exists and has stopped moving, then returns it. A table row is named by
+diff --git a/crates/ui-egui/tests/it/theme.rs b/crates/ui-egui/tests/it/theme.rs
+index 06e2e0f635104636e0d8423211357d0aa05aa68b..7aa959be316f940c231c2cd294a521fae51fb265 100644
+--- a/crates/ui-egui/tests/it/theme.rs
++++ b/crates/ui-egui/tests/it/theme.rs
+@@ -55,6 +55,7 @@ fn saved_choice(h: &Harness<'static, PdfCraftApp>) -> ModeChoice {
+ 
+ /// The preference the app holds (`System`, `Light` or `Dark`) and the mode its last frame resolved
+ /// (`Light` or `Dark`), as `ui.state` reports them, and the choice the saved settings hold.
++#[track_caller]
+ fn assert_theme(h: &mut Harness<'static, PdfCraftApp>, c: &ControlClient, preference: &str, mode: &str) {
+     let state = ok(h, c, "ui.state", json!({}));
+     assert_eq!(state["theme_preference"], preference);
+@@ -213,19 +214,22 @@ fn restored_system_tracks_native_input_without_rewriting_saved_preference() {
+ }
+ 
+ /// Preferences ▸ Appearance: manual Light/Dark mode choices stay fixed across OS changes,
+-/// Sync with system follows the OS both ways, and the Active badge tracks the active mode row.
++/// "Use system setting" follows the OS both ways, and exactly one mode is chosen (Pdfvisor: one row of three).
+ #[test]
+ fn preferences_theme_cards_and_use_system_setting_stay_in_sync() {
+     use egui::accesskit::Role;
+-    fn mode_shown(h: &Harness<'static, PdfCraftApp>) -> String {
+-        h.get_by_role_and_label(Role::ComboBox, "Appearance Mode").value().unwrap_or_default()
++    use egui_kittest::kittest::NodeT as _;
++    fn mode_shown(h: &Harness<'static, PdfCraftApp>) -> &'static str {
++        let row = h.get_by_role_and_label(Role::RadioGroup, "Display theme");
++        let on = |name| row.get_by_label(name).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
++        let chosen: Vec<_> = ["Use system setting", "Light gray", "Dark gray"].into_iter().filter(|name| on(name)).collect();
++        assert_eq!(chosen.len(), 1, "{chosen:?}");
++        chosen[0]
+     }
+     fn pick_mode(h: &mut Harness<'static, PdfCraftApp>, choice: &str) {
+-        h.get_by_role_and_label(Role::ComboBox, "Appearance Mode").scroll_to_me();
+-        h.run_steps(2);
+-        h.get_by_role_and_label(Role::ComboBox, "Appearance Mode").click();
++        h.get_by_role_and_label(Role::RadioGroup, "Display theme").scroll_to_me();
+         h.run_steps(3);
+-        h.get_all_by_label(choice).last().expect("mode option").click();
++        h.get_by_role_and_label(Role::RadioGroup, "Display theme").get_by_label(choice).click();
+         h.run_steps(3);
+     }
+     let (mut h, c) = harness();
+@@ -235,35 +239,32 @@ fn preferences_theme_cards_and_use_system_setting_stay_in_sync() {
+     h.run_steps(10);
+     // A fresh install follows the OS (#1248), which is dark here.
+     assert_theme(&mut h, &c, "System", "Dark");
+-    assert_eq!(mode_shown(&h), "Sync with system");
+-    assert_eq!(h.query_all_by_label("Active").count(), 1);
++    assert_eq!(mode_shown(&h), "Use system setting");
+ 
+     // Choosing Dark locks Dark even though the OS is already dark.
+-    pick_mode(&mut h, "Dark");
++    pick_mode(&mut h, "Dark gray");
+     assert_theme(&mut h, &c, "Dark", "Dark");
+-    assert_eq!(mode_shown(&h), "Dark");
++    assert_eq!(mode_shown(&h), "Dark gray");
+ 
+     // Choosing Light locks Light, and OS changes leave it alone.
+-    pick_mode(&mut h, "Light");
++    pick_mode(&mut h, "Light gray");
+     os_theme(&mut h, Some(egui::Theme::Light));
+     h.run_steps(2);
+     os_theme(&mut h, Some(egui::Theme::Dark));
+     h.run_steps(2);
+     assert_theme(&mut h, &c, "Light", "Light");
+-    assert_eq!(mode_shown(&h), "Light");
++    assert_eq!(mode_shown(&h), "Light gray");
+ 
+-    // Sync with system follows the OS both ways after a manual choice.
+-    pick_mode(&mut h, "Sync with system");
++    // "Use system setting" follows the OS both ways after a manual choice.
++    pick_mode(&mut h, "Use system setting");
+     assert_theme(&mut h, &c, "System", "Dark");
+-    assert_eq!(mode_shown(&h), "Sync with system");
++    assert_eq!(mode_shown(&h), "Use system setting");
+     os_theme(&mut h, Some(egui::Theme::Light));
+     h.run_steps(3);
+     assert_theme(&mut h, &c, "System", "Light");
+-    // Only the Light row is marked Active while the OS is light.
+-    assert_eq!(h.query_all_by_label("Active").count(), 1);
+ 
+     // Choosing Dark leaves system mode again.
+-    pick_mode(&mut h, "Dark");
++    pick_mode(&mut h, "Dark gray");
+     assert_theme(&mut h, &c, "Dark", "Dark");
+-    assert_eq!(mode_shown(&h), "Dark");
++    assert_eq!(mode_shown(&h), "Dark gray");
+ }

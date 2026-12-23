@@ -188,6 +188,7 @@ curl -s https://gitpervisor.aickyway.com | grep -oE 'https://github.com/[^"]*\.(
   기본 브랜치를 빌드한다. 정식 경로는 태그 push다.
 - **Figvisor 입력(`scripts/figvisor-native/` 의 build.mjs · patches/)이 바뀌었으면 main 을 먼저 밀고 `figvisor.yml` 이 초록인 뒤에
   태그를 민다.** 태그 실행은 main 캐시만 읽으므로, 없으면 릴리스 잡마다 Figvisor 를 콜드 빌드한다(25~70분, 세 OS 첫 실측도 거기서 하게 된다).
+  Filmvisor · Pdfvisor(`scripts/{filmvisor,pdfvisor}-native/` · `scripts/native-editor-build.mjs`)도 같다 — 확인할 워크플로는 `native-editors.yml`.
 - **버전을 되돌리는 릴리스는 하지 말 것.** `/releases/latest`는 시맨틱 최신이 아니라
   **가장 최근 게시된** 릴리스를 준다.
 
