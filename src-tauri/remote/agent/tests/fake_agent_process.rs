@@ -321,15 +321,19 @@ fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
     assert!(log.iter().any(|line| line.contains("capture: screen codec 768x432, at most 20 fps, 2 columns")), "{log:#?}");
 }
 
-/// 동영상 프로필(gsc2)은 [화면] 단계가 정한다 — 스위치 없이 얼린 단계(부드럽게)는 gsc2, 글자 우선은 gsc1 이다. gsc2 를 알리지 않은 뷰어
+/// 동영상 프로필(gsc2)은 [화면] 단계가 정한다 — 스위치 없이 얼린 단계(부드럽게 · 느린 회선)는 gsc2, 글자 우선 · 선명은 gsc1 이다. gsc2 를 알리지 않은 뷰어
 /// (`CaptureStart.screen_codec_video` 꺼짐)에게는 어느 단계 · 스위치에서도 gsc1 머리다. 측정용 강제: `screen` 은 얼린 단계도 gsc1, `video` 는 글자 우선 밖을 gsc2 로.
 fn the_screen_step_picks_the_stream_profile_and_the_switch_only_forces_it() {
     use gpv_screen_codec::{screen_stream_codec_name, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME};
     let cases = [
         (None, true, RemoteScreenProfile::VideoSmooth, SCREEN_CODEC_VIDEO_NAME),
+        (None, true, RemoteScreenProfile::SlowLink, SCREEN_CODEC_VIDEO_NAME),
+        (None, true, RemoteScreenProfile::VideoSharp, SCREEN_CODEC_NAME),
         (None, true, RemoteScreenProfile::TextFirst, SCREEN_CODEC_NAME),
         (None, false, RemoteScreenProfile::VideoSmooth, SCREEN_CODEC_NAME),
+        (None, false, RemoteScreenProfile::SlowLink, SCREEN_CODEC_NAME),
         (Some("screen"), true, RemoteScreenProfile::VideoSmooth, SCREEN_CODEC_NAME),
+        (Some("screen"), true, RemoteScreenProfile::SlowLink, SCREEN_CODEC_NAME),
         (Some("video"), true, RemoteScreenProfile::VideoSharp, SCREEN_CODEC_VIDEO_NAME),
         (Some("video"), true, RemoteScreenProfile::SlowLink, SCREEN_CODEC_VIDEO_NAME),
         (Some("video"), false, RemoteScreenProfile::VideoSharp, SCREEN_CODEC_NAME),

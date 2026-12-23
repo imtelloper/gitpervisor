@@ -309,9 +309,10 @@ pub(crate) fn capture_spec_with_screen_window_extra(spec: crate::capture_supervi
 }
 
 /// 동영상 프로필(gsc2)로 보내는 [화면] 단계 — 얼린 단계 집합은 이 표 하나다. 바꾸면 `screen_codec_profile_for_step` 의 여덟 경우 시험과
-/// 설계서 §7 의 표를 같이 고친다. 부드럽게만 2026-12-22 · 23 앱 측정의 동영상 칸에서 내리거나 나빠진 칸 없이 나아졌다(UI · 글자 장면은
-/// 부하가 낮을 때 다시 잰다 — 설계서 §4.7) — 선명 · 느린 회선은 판정 대기다.
-const SCREEN_CODEC_VIDEO_STEPS: &[RemoteScreenProfile] = &[RemoteScreenProfile::VideoSmooth];
+/// 설계서 §7 의 표를 같이 고친다. 2026-12-23 밤 앱 측정(PC 부하 60% 아래, 설계서 §4.7): 부드럽게 · 느린 회선은 잰 모든 칸에서 장 수가 내리거나
+/// 지연이 나빠지지 않았다. 선명은 내린 칸은 없지만 주 칸(8코어 · 빠른 회선 · 1080p 동영상)의 장 수가 1.01배라 재기 전에 정한 조건(1.03배)에
+/// 못 미쳐 넣지 않았다.
+const SCREEN_CODEC_VIDEO_STEPS: &[RemoteScreenProfile] = &[RemoteScreenProfile::VideoSmooth, RemoteScreenProfile::SlowLink];
 
 /// 주 화면 gsc 실행의 스트림 프로필 — 사용자가 고른 [화면] 단계와 뷰어가 gsc2 를 알렸는가(`CaptureStart.screen_codec_video`)의 함수 하나다.
 /// 망 상태 · 처리 시간 · 화면 내용 · 해상도로 고르지 않는다(단계가 바뀌지 않으면 프로필도 그대로다). gsc2 를 모르는 뷰어(v0.29.0 까지)에게는 늘 gsc1 이다.
@@ -323,7 +324,7 @@ pub(crate) fn screen_codec_profile_for_step(profile: RemoteScreenProfile, viewer
     }
 }
 
-/// gsc 후보에 스트림 프로필(`--codec-profile`)을 싣는다. 화면 프로필이면 후보를 건드리지 않는다 — 글자 우선 · 판정 대기 단계의 인자는 이 길 전과 같다.
+/// gsc 후보에 스트림 프로필(`--codec-profile`)을 싣는다. 화면 프로필이면 후보를 건드리지 않는다 — 글자 우선 · 선명의 인자는 이 길 전과 같다.
 /// H.264 후보 · 읽히지 않는 인자도 그대로 둔다.
 pub(crate) fn capture_spec_with_codec_profile(spec: crate::capture_supervisor::CaptureChildSpec, codec_profile: gpv_screen_codec::ScreenCodecProfile) -> crate::capture_supervisor::CaptureChildSpec {
     use crate::native_capture::{parse_native_capture_args, NativeCaptureEncoder, NATIVE_CAPTURE_ARG};
@@ -608,7 +609,7 @@ mod screen_profile_tests {
             (VideoSharp, false, Screen),
             (VideoSmooth, true, Video),
             (VideoSmooth, false, Screen),
-            (SlowLink, true, Screen),
+            (SlowLink, true, Video),
             (SlowLink, false, Screen),
             (Unknown, true, Screen),
             (Unknown, false, Screen),
