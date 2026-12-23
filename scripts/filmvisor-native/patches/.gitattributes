@@ -1,0 +1,3 @@
+# The patches carry upstream bytes, CRs included. The root "* text=auto eol=lf" would strip them on commit and the patch would no
+# longer apply.
+*.patch -text

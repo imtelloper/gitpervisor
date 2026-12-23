@@ -1,0 +1,707 @@
+Filmvisor patch 0005 — one process per data folder.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: upstream has no such guard, and Gitpervisor starts Filmvisor for every file opened. Two processes on one folder overwrite
+each other's preferences, and the same project open in both is lost to whichever saves last.
+- apps/filmcraft/src/single_instance.rs (new): the first start holds an OS lock on instance.lock and serves a loopback port
+  named, with a random token, in instance.json. A later start hands its files over and ends before any window opens; the first
+  opens them the way macOS open-document events are opened, so unsaved changes are asked about. The answer comes only once a
+  logic pass took the files, so none is lost to a process that hangs or crashes. A process that is closing, or asks about
+  unsaved changes before it closes, takes none: the start opens them itself once the folder is free. A start that cannot
+  hand over within 30 s says so and ends, as its file may be the project the first has open with unsaved changes.
+- main.rs: decided before anything in the folder is read; let go after the session is saved, before a graphics restart and
+  before an error dialog. Starts with a control port or an option about this very start take no part; the start the app
+  makes itself after a graphics failure does.
+- ui-egui lib.rs, app.rs, save_prompts.rs: a hook in App::logic that also tells whether the app is closing. A minimized window
+  runs no egui pass, only logic.
+
+diff --git a/apps/filmcraft/src/main.rs b/apps/filmcraft/src/main.rs
+index 6325c460483e2194cfc50e7f36a7b1c9a98eb29f..0665c6d0e0678d05799ed1c8e47141798091433c 100644
+--- a/apps/filmcraft/src/main.rs
++++ b/apps/filmcraft/src/main.rs
+@@ -42,6 +42,7 @@ mod launch_profile;
+ mod nightly_session;
+ mod process_identity;
+ mod profile_root;
++mod single_instance;
+ 
+ use args::{Cli, Launch};
+ use chrono::TimeZone;
+@@ -202,7 +203,7 @@ fn nightly_cli_override_error(nightly: bool, launch: &Launch) -> Option<&'static
+         return None;
+     }
+     if launch.control.port.is_some() || launch.control_input_only {
+-        return Some("filmcraft: a nightly-v1 start does not start the stable control server; drive FilmCraft Nightly through ArtCraft Launcher");
++        return Some("filmcraft: a nightly-v1 start does not start the stable control server");
+     }
+     if launch.data_dir.is_some() {
+         return Some("filmcraft: nightly-v1 cannot be combined with --data-dir; use --launch-profile nightly-v1 --profile-root <dir>");
+@@ -258,6 +259,33 @@ fn main() -> eframe::Result {
+         std::process::exit(2);
+     }
+     let data_root = launch.data_dir.clone().or_else(default_data_dir);
++    // Filmvisor (patch 0005): one process per data folder, decided before anything of it is read or
++    // written. A start with a control port (automation) takes no part, nor one told how to start.
++    // The start `relaunch_once` makes carries `--graphics` too, but it is the person's own window.
++    let window = Arc::new(OnceLock::<egui::Context>::new());
++    let told_how = launch.control.port.is_some()
++        || launch.startup_flag
++        || launch.recover.is_some()
++        || (launch.graphics.is_some() && std::env::var_os("CRAFT_GRAPHICS_RELAUNCHED").is_none());
++    if let Some(dir) = data_root.as_deref().filter(|_| !nightly && !told_how) {
++        let window = window.clone();
++        let wake = move || {
++            if let Some(ctx) = window.get() {
++                ctx.request_repaint();
++            }
++        };
++        match single_instance::start(dir, &launch.files, wake) {
++            single_instance::Start::Run => {}
++            single_instance::Start::Forwarded => return Ok(()),
++            single_instance::Start::Unreachable => {
++                use filmcraft_ui_egui::i18n::I18N;
++                let text = "Filmvisor is already open, but its window isn't answering right now. Open the file in that window, or close it and try again.";
++                let text = I18N.t(I18N.system_lang(), text);
++                let _ = rfd::MessageDialog::new().set_title("Filmvisor").set_description(text).set_level(rfd::MessageLevel::Warning).show();
++                return Ok(());
++            }
++        }
++    }
+     let log_dir = data_root.as_ref().map(|d| d.join("Logs"));
+     log::info!("{} {} ({} {})", filmcraft_ui_egui::os_window::name(), version_text(), std::env::consts::OS, std::env::consts::ARCH);
+     // The log file lives next to the crash logs; opened after the arguments, so `--help`,
+@@ -286,9 +314,9 @@ fn main() -> eframe::Result {
+     // Panics anywhere go to <data dir>/Logs/crash-<day>.log with a backtrace; the UI pass and
+     // frame workers catch them and keep running.
+     craft::platform::logs::crash::install("filmcraft", version_text(), log_dir);
+-    // OS hardware video decoders (VideoToolbox on macOS) in front of our own; Settings ▸ Playback ▸
+-    // Hardware decoding switches them off. Unsupported streams and failures use our decoders.
+-    register_hardware_decoders();
++    // H.264, HEVC, VP9, AV1 and AAC go through the system's and the graphics driver's codecs only:
++    // this build has none of its own.
++    register_system_codecs();
+     // Which graphics backends and adapter the window starts with: `--graphics`, else the saved
+     // mode, which moves on after starts that died before their window painted (a driver crash),
+     // see graphics.rs.
+@@ -307,6 +335,8 @@ fn main() -> eframe::Result {
+         log::error!("{msg}");
+         craft::platform::logs::crash::record(&msg);
+         graphics.abandon();
++        // A start meanwhile doesn't wait for the dialog to close.
++        single_instance::release();
+         let _ = rfd::MessageDialog::new().set_title("Filmvisor").set_description(&msg).set_level(rfd::MessageLevel::Error).show();
+         std::process::exit(1);
+     }
+@@ -331,6 +361,10 @@ fn main() -> eframe::Result {
+     // Set once a window posted the interruption notice; until then the record must survive.
+     let unclean_notice_shown = Arc::new(AtomicBool::new(false));
+     let nightly_session: nightly_session::Shared = Arc::new(std::sync::Mutex::new(nightly_session));
++    if !launch_profile::current().is_nightly() {
++        // After the session is saved: a start from now on takes the folder (patch 0005).
++        filmcraft_ui_egui::exit_hook::set(Box::new(single_instance::release));
++    }
+     if launch_profile::current().is_nightly() {
+         // The app's exit hook is the controlled return on macOS, where every quit ends the process
+         // inside AppKit's terminate, after `on_exit` and before `run_native` returns.
+@@ -346,7 +380,7 @@ fn main() -> eframe::Result {
+         shown: unclean_notice_shown.clone(),
+     });
+     // Before the event loop starts, so it hears of the files that launched the app too.
+-    let os_requests = OsRequests::new();
++    let os_requests = OsRequests::new(window);
+     #[cfg(target_os = "macos")]
+     let _apple_events = craft::platform::open::apple_events::install(os_requests.intake.sender());
+     // A panic in a FilmCraft started again for it saved the next mode for the next launch.
+@@ -382,7 +416,11 @@ fn main() -> eframe::Result {
+                 let previous_mode = graphics.mode();
+                 // A relaunched process must be able to acquire the nightly profile lease, so it
+                 // is released just before the spawn; a process that does not relaunch keeps it.
+-                if let Some(code) = graphics.relaunch_once(&what, || nightly_session::release(&nightly_session)) {
++                // So is the data folder (patch 0005), or the relaunched one would hand its files back here.
++                if let Some(code) = graphics.relaunch_once(&what, || {
++                    nightly_session::release(&nightly_session);
++                    single_instance::release();
++                }) {
+                     std::process::exit(code);
+                 }
+                 next_saved = graphics.mode() != previous_mode;
+@@ -407,6 +445,7 @@ fn main() -> eframe::Result {
+     // A controlled return (including a handled startup error): finish the record here, once.
+     // On macOS a window that was created already finished it in the exit hook, so this is a no-op.
+     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(Ordering::Relaxed));
++    single_instance::release();
+     // The window could not be created (no usable GPU / graphics driver, no display): say so
+     // instead of exiting silently, and keep the reason in the crash log.
+     if let Err(e) = &started {
+@@ -521,8 +560,7 @@ struct OsRequests {
+ }
+ 
+ impl OsRequests {
+-    fn new() -> Self {
+-        let window = Arc::new(OnceLock::<egui::Context>::new());
++    fn new(window: Arc<OnceLock<egui::Context>>) -> Self {
+         let wake = window.clone();
+         let (intake, _) = FileIntake::new(craft::host::Wake::new(move || {
+             if let Some(ctx) = wake.get() {
+@@ -655,7 +693,9 @@ fn app_creator(
+             }
+         }
+         session.memory_probe = Some(filmcraft_platform::memory::available_physical_memory);
++        let handed_over = os_requests.intake.sender();
+         let mut app = FilmcraftApp::new(session, &cc.egui_ctx).with_file_panels(panels).with_os_requests(os_requests.intake);
++        app.on_logic = Some(Box::new(move |ctx, leaving| single_instance::poll(&handed_over, ctx, leaving)));
+         // a launch from Finder has no terminal to read it in
+         if let Some(e) = open_error {
+             app.status(e);
+@@ -809,13 +849,13 @@ fn register_gpu_frame_renderer() {
+     });
+ }
+ 
+-/// Put the OS hardware video decoders in front of our own. Registered in a statement of its own:
++/// Hand the media crates the codecs of this computer. Registered in a statement of its own:
+ /// a log macro does not evaluate its arguments while no logger takes its level, which left the
+-/// hardware decoders out of every run.
+-fn register_hardware_decoders() -> filmcraft_platform::Availability {
+-    let hardware = filmcraft_platform::register();
+-    log::info!("hardware decoding: {hardware:?}");
+-    hardware
++/// decoders out of every run.
++fn register_system_codecs() -> filmcraft_platform::Availability {
++    let codecs = filmcraft_platform::register();
++    log::info!("system video decoding: {codecs:?}");
++    codecs
+ }
+ 
+ /// Local UTC offset at a unix time (auto-save file names and recovery times use local time).
+@@ -929,7 +969,7 @@ mod tests {
+     #[test]
+     fn the_os_requests_that_come_before_the_window_open_files_and_still_quit() {
+         use craft::platform::open::Intake;
+-        let requests = super::OsRequests::new();
++        let requests = super::OsRequests::new(Default::default());
+         let sender = requests.intake.sender();
+         let cut = std::env::current_dir().unwrap().join("Cut.fcproj");
+         sender.open(vec![cut.clone()]);
+@@ -972,7 +1012,7 @@ mod tests {
+     #[test]
+     fn startup_registers_the_hardware_decoders_without_a_logger() {
+         assert!(!log::log_enabled!(log::Level::Info));
+-        let hardware = super::register_hardware_decoders();
++        let hardware = super::register_system_codecs();
+         // always on macOS and Windows; on Linux when a VA-API driver or NVIDIA's driver (NVDEC) is there
+         let expected = cfg!(any(target_os = "macos", target_os = "windows"))
+             || (cfg!(target_os = "linux") && matches!(hardware, filmcraft_platform::Availability::Available(_)));
+diff --git a/apps/filmcraft/src/single_instance.rs b/apps/filmcraft/src/single_instance.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ac06be094587d4e70bd64ffd4d1bbdb447cf901
+--- /dev/null
++++ b/apps/filmcraft/src/single_instance.rs
+@@ -0,0 +1,417 @@
++//! Filmvisor: one process per data folder (patch 0005).
++//!
++//! Each start used to be a process of its own over the same preferences, recent list and recovery
++//! journal, so the same project ended up open in two processes and the one saved last won. The
++//! first start in a data folder holds an exclusive lock on `instance.lock` there for as long as it
++//! runs (the system lets go when the process ends, however it ends) and serves a loopback port
++//! named, with a random token, in `instance.json`. A later start that can't take the lock sends its
++//! files there (`{"token":…,"files":[…]}`) and ends before any window opens; the first opens them
++//! the way macOS open-document events are opened (asking about unsaved changes) and comes to the
++//! front. `ok` comes only once a logic pass has taken them ([`ACK_WAIT`]): a first process that
++//! never gets to one (it starts again on other graphics, crashes, or hangs) answers nothing, and the
++//! start tries again. So does a first process that is closing or asking whether to save before it
++//! closes: it opens nothing more, and the start opens its files itself once the folder is free. A
++//! start that can't hand them over within [`WAIT`] says so and ends: the file it was given may be
++//! the very project the first has open with unsaved changes, and two processes on one project lose
++//! whichever is saved first.
++//!
++//! Starts with a control port (`--control`, `FILMCRAFT_CONTROL_PORT`: automation and tests) or an
++//! option that means this very start (`--empty`, `--recover`, `--graphics`…) take no part; the start
++//! the app makes itself after a graphics failure does. Only files and "come to the front" travel this way: nothing else of the control channel.
++
++use std::fs::File;
++use std::io::{BufRead as _, BufReader, Read as _, Write as _};
++use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::mpsc;
++use std::time::{Duration, Instant};
++
++use craft::control_protocol::{new_token, tokens_match};
++use craft::platform::open::IntakeSender;
++use serde_json::{Value, json};
++
++const LOCK: &str = "instance.lock";
++const INFO: &str = "instance.json";
++/// How long a start keeps trying to hand its files over (the first may still be starting up, and
++/// answers only from its first frame on; testing the graphics can take 25 s per mode).
++const WAIT: Duration = Duration::from_secs(30);
++/// The largest message read; more is dropped unread.
++const MAX_MESSAGE: usize = 64 * 1024;
++/// How long connecting, sending the message, or reading it whole may take.
++const IO_TIMEOUT: Duration = Duration::from_secs(2);
++/// How long the running process waits for a frame to take handed-over files before answering
++/// nothing (they are taken back, so they never open after the start gave up). A process that starts
++/// again on other graphics or crashes ends the connection at once, so only a hung one costs the
++/// whole wait.
++const ACK_WAIT: Duration = if cfg!(test) { Duration::from_secs(1) } else { WAIT };
++
++/// How this start goes on.
++pub enum Start {
++    /// This process owns the data folder, or takes no part: start as usual.
++    Run,
++    /// The running process took the files: end now.
++    Forwarded,
++    /// The running process has the folder and didn't take the files: say so and end.
++    Unreachable,
++}
++
++/// The lock and the listener's switch while this process owns the folder.
++struct Owner {
++    _lock: File,
++    closed: std::sync::Arc<AtomicBool>,
++}
++
++/// Files handed over and not yet taken by a frame (any, even with no files, also brings the window
++/// forward). A frame signals `taken` once it has opened them.
++struct Handover {
++    id: u64,
++    files: Vec<String>,
++    /// Whether the window came forward for it while the app was closing.
++    shown: bool,
++    taken: mpsc::Sender<()>,
++}
++
++static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
++static INBOX: Mutex<Vec<Handover>> = Mutex::new(Vec::new());
++static NEXT_HANDOVER: AtomicU64 = AtomicU64::new(0);
++
++/// Take the data folder `dir`, or hand `files` to the process that has it. `wake` asks the window
++/// for a logic pass.
++pub fn start(dir: &Path, files: &[String], wake: impl Fn() + Send + 'static) -> Start {
++    let files = absolute(files);
++    let since = Instant::now();
++    loop {
++        match try_lock(dir) {
++            Ok(Some(lock)) => {
++                own(dir, lock, wake);
++                return Start::Run;
++            }
++            Ok(None) => match read_info(dir).ok_or_else(|| "no instance.json yet".to_owned()).and_then(|(port, token, pid)| send(port, &token, pid, &files)) {
++                Ok(()) => {
++                    log::info!("single instance: handed {} file(s) to the running process", files.len());
++                    return Start::Forwarded;
++                }
++                Err(e) if since.elapsed() >= WAIT => {
++                    log::warn!("single instance: couldn't reach the running process in {}: {e}", dir.display());
++                    return Start::Unreachable;
++                }
++                Err(_) => std::thread::sleep(Duration::from_millis(100)),
++            },
++            Err(e) => {
++                log::warn!("single instance: can't lock {}: {e}; starting as before", dir.join(LOCK).display());
++                return Start::Run;
++            }
++        }
++    }
++}
++
++/// Let go of the folder: the app is ending (or starting again on other graphics), and a start from
++/// now on must not hand its files to it.
++pub fn release() {
++    if let Some(owner) = OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
++        owner.closed.store(true, Ordering::SeqCst);
++    }
++    // Not taken by a frame: no `ok`, so those starts try again and find the folder free.
++    inbox().clear();
++}
++
++fn inbox() -> std::sync::MutexGuard<'static, Vec<Handover>> {
++    INBOX.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++/// Queue the files handed over since the last logic pass as an OS open request, which the pass then
++/// acts on, and bring the main window forward. Runs in the app's logic, not in an egui pass callback:
++/// a minimized window has no passes, only logic. While the app is `leaving` the files stay in the
++/// queue: an app that is closing opens none, so taking them would lose them. The window still comes
++/// forward once, to the question it may be asking.
++pub fn poll(sender: &IntakeSender, ctx: &egui::Context, leaving: bool) {
++    if leaving {
++        let mut inbox = inbox();
++        if inbox.is_empty() {
++            return;
++        }
++        // the person may stay after all: the next pass then takes them
++        ctx.request_repaint_after(Duration::from_millis(200));
++        let new = inbox.iter_mut().fold(false, |new, h| !std::mem::replace(&mut h.shown, true) || new);
++        drop(inbox);
++        if new {
++            come_forward(ctx);
++        }
++        return;
++    }
++    let handovers = std::mem::take(&mut *inbox());
++    if handovers.is_empty() {
++        return;
++    }
++    for handover in handovers {
++        sender.open(handover.files.into_iter().map(PathBuf::from).collect());
++        // The connection may have given up already: nothing to tell then.
++        let _ = handover.taken.send(());
++    }
++    // a start without files is no open request, which would do this
++    come_forward(ctx);
++}
++
++/// winit focuses only a window that isn't minimized.
++fn come_forward(ctx: &egui::Context) {
++    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
++    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
++}
++
++/// The lock on `dir`'s `instance.lock`, `None` while another process holds it.
++fn try_lock(dir: &Path) -> std::io::Result<Option<File>> {
++    std::fs::create_dir_all(dir)?;
++    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join(LOCK))?;
++    match file.try_lock() {
++        Ok(()) => Ok(Some(file)),
++        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
++        Err(std::fs::TryLockError::Error(e)) => Err(e),
++    }
++}
++
++/// Keep `lock` and serve the folder's port. Without a port or token the lock is still kept: other
++/// starts then end after [`WAIT`], as when this process doesn't answer.
++fn own(dir: &Path, lock: File, wake: impl Fn() + Send + 'static) {
++    let closed = std::sync::Arc::new(AtomicBool::new(false));
++    *OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Owner { _lock: lock, closed: closed.clone() });
++    let served = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|listener| {
++        let token = new_token().ok_or_else(|| std::io::Error::other("no random token"))?;
++        write_info(dir, listener.local_addr()?.port(), &token)?;
++        std::thread::Builder::new().name("single-instance".into()).spawn(move || serve(&listener, &token, &closed, &wake))
++    });
++    if let Err(e) = served {
++        log::warn!("single instance: other starts can't reach this one: {e}");
++    }
++}
++
++fn serve(listener: &TcpListener, token: &str, closed: &AtomicBool, wake: &dyn Fn()) {
++    for stream in listener.incoming().flatten() {
++        // Closed: the connection ends without `ok`, and the start tries the lock again.
++        if closed.load(Ordering::SeqCst) {
++            continue;
++        }
++        // Read here, one at a time, each within IO_TIMEOUT; the wait for a frame runs apart, so a
++        // slow frame doesn't hold up the next start.
++        let Some(files) = read_line(&stream, Instant::now() + IO_TIMEOUT).and_then(|line| parse(&line, token)) else { continue };
++        let (taken, done) = mpsc::channel();
++        let id = NEXT_HANDOVER.fetch_add(1, Ordering::Relaxed);
++        let answer = std::thread::Builder::new().name("single-instance-answer".into()).spawn(move || {
++            if was_taken(id, &done) {
++                // The start may have given up meanwhile.
++                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
++                let _ = (&stream).write_all(b"ok\n");
++            }
++        });
++        // No thread to answer: the connection ends without `ok`, as when no frame comes.
++        if answer.is_ok() {
++            inbox().push(Handover { id, files, shown: false, taken });
++            wake();
++        }
++    }
++}
++
++/// Whether a frame took handover `id` within [`ACK_WAIT`]; if not, it is taken back.
++fn was_taken(id: u64, done: &mpsc::Receiver<()>) -> bool {
++    if done.recv_timeout(ACK_WAIT).is_ok() {
++        return true;
++    }
++    let mut inbox = inbox();
++    if let Some(at) = inbox.iter().position(|h| h.id == id) {
++        inbox.remove(at);
++        return false;
++    }
++    drop(inbox);
++    // A frame has it now (it signals once its files are open), or it was dropped unopened.
++    done.recv().is_ok()
++}
++
++/// One line (without its newline) read before `deadline`, at most [`MAX_MESSAGE`] long; the
++/// deadline holds for the whole line, not each read, so a slow sender can't hold the port.
++fn read_line(stream: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
++    let mut line = Vec::new();
++    let mut buf = [0u8; 4096];
++    loop {
++        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
++        stream.set_read_timeout(Some(left)).ok()?;
++        let n = (&*stream).read(&mut buf).ok()?;
++        line.extend_from_slice(&buf[..n]);
++        if let Some(end) = line.iter().position(|&b| b == b'\n') {
++            line.truncate(end);
++            return Some(line);
++        }
++        if n == 0 || line.len() > MAX_MESSAGE {
++            return None;
++        }
++    }
++}
++
++/// The files of a message line, when it is `{"token", "files": [string…]}` with `token`.
++pub(crate) fn parse(line: &[u8], token: &str) -> Option<Vec<String>> {
++    let v: Value = serde_json::from_slice(line).ok()?;
++    let given = v.get("token")?.as_str()?;
++    if !tokens_match(given, token) {
++        return None;
++    }
++    v.get("files")?.as_array()?.iter().map(|f| f.as_str().map(str::to_owned)).collect()
++}
++
++/// `instance.json`, replaced whole; owner-only on Unix (on Windows the data folder is already the user's own).
++fn write_info(dir: &Path, port: u16, token: &str) -> std::io::Result<()> {
++    let tmp = dir.join("instance.json.tmp");
++    let mut options = std::fs::OpenOptions::new();
++    options.write(true).create(true).truncate(true);
++    #[cfg(unix)]
++    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
++    options.open(&tmp)?.write_all(json!({"port": port, "token": token, "pid": std::process::id()}).to_string().as_bytes())?;
++    std::fs::rename(&tmp, dir.join(INFO))
++}
++
++fn read_info(dir: &Path) -> Option<(u16, String, u32)> {
++    let v: Value = serde_json::from_slice(&std::fs::read(dir.join(INFO)).ok()?).ok()?;
++    let port = u16::try_from(v.get("port")?.as_u64()?).ok()?;
++    let pid = v.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
++    Some((port, v.get("token")?.as_str()?.to_owned(), pid))
++}
++
++/// Hand `files` to the process serving `port`, answered `ok` once a frame has taken them.
++pub(crate) fn send(port: u16, token: &str, pid: u32, files: &[String]) -> Result<(), String> {
++    let stream = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), IO_TIMEOUT).map_err(|e| e.to_string())?;
++    stream.set_read_timeout(Some(IO_TIMEOUT + ACK_WAIT)).map_err(|e| e.to_string())?;
++    stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(|e| e.to_string())?;
++    // Windows lets only the process the person just started take the foreground: pass that on, so
++    // the running window can come to the front.
++    #[cfg(windows)]
++    if pid != 0 {
++        let _ = winsafe::AllowSetForegroundWindow(Some(pid));
++    }
++    #[cfg(not(windows))]
++    let _ = pid;
++    (&stream).write_all(format!("{}\n", json!({"token": token, "files": files})).as_bytes()).map_err(|e| e.to_string())?;
++    let mut answer = String::new();
++    BufReader::new((&stream).take(16)).read_line(&mut answer).map_err(|e| e.to_string())?;
++    if answer.trim() == "ok" { Ok(()) } else { Err("the running process didn't take the files".into()) }
++}
++
++/// `files` against this process's current folder: the running one has another.
++fn absolute(files: &[String]) -> Vec<String> {
++    files.iter().map(|f| std::path::absolute(f).map_or_else(|_| f.clone(), |p| p.to_string_lossy().into_owned())).collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::PathBuf;
++
++    use super::*;
++
++    fn temp(name: &str) -> PathBuf {
++        let dir = std::env::temp_dir().join(format!("filmvisor-single-instance-{name}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        dir
++    }
++
++    #[test]
++    fn a_message_needs_the_token_and_a_list_of_paths() {
++        let t = "a".repeat(64);
++        assert_eq!(parse(format!(r#"{{"token":"{t}","files":["C:\\a.fcproj","/b"]}}"#).as_bytes(), &t), Some(vec!["C:\\a.fcproj".into(), "/b".into()]));
++        assert_eq!(parse(format!(r#"{{"token":"{t}","files":[]}}"#).as_bytes(), &t), Some(vec![]));
++        assert_eq!(parse(br#"{"token":"wrong","files":["/a"]}"#, &t), None, "a wrong token");
++        assert_eq!(parse(br#"{"files":["/a"]}"#, &t), None, "no token");
++        assert_eq!(parse(format!(r#"{{"token":"{t}","files":[1]}}"#).as_bytes(), &t), None, "a path that isn't text");
++        assert_eq!(parse(format!(r#"{{"token":"{t}"}}"#).as_bytes(), &t), None, "no files");
++        assert_eq!(parse(b"not json", &t), None);
++    }
++
++    #[test]
++    fn the_second_lock_on_a_folder_fails_until_the_first_is_let_go() {
++        let dir = temp("lock");
++        let first = try_lock(&dir).unwrap();
++        assert!(first.is_some());
++        assert!(try_lock(&dir).unwrap().is_none(), "held");
++        drop(first);
++        assert!(try_lock(&dir).unwrap().is_some(), "let go");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    /// The only test that touches the process-wide inbox.
++    #[test]
++    fn files_travel_over_loopback_only_with_the_token_and_ok_waits_for_a_frame() {
++        let dir = temp("loopback");
++        std::fs::create_dir_all(&dir).unwrap();
++        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let token = new_token().unwrap();
++        write_info(&dir, port, &token).unwrap();
++        let (read_port, read_token, pid) = read_info(&dir).unwrap();
++        assert_eq!((read_port, read_token.as_str(), pid), (port, token.as_str(), std::process::id()));
++        let served = token.clone();
++        std::thread::spawn(move || serve(&listener, &served, &AtomicBool::new(false), &|| ()));
++        let files = vec!["/x/A.fcproj".to_owned()];
++
++        assert!(send(port, &"b".repeat(64), 0, &files).is_err(), "a wrong token gets no ok");
++        assert!(inbox().is_empty(), "nor reaches the inbox");
++
++        // No frame takes them (the process starts again on other graphics, or hangs): no ok, and
++        // they are taken back so they never open after the start gave up.
++        let since = Instant::now();
++        assert!(send(port, &token, 0, &files).is_err(), "no frame, no ok");
++        assert!(since.elapsed() >= ACK_WAIT);
++        assert!(inbox().is_empty(), "taken back");
++
++        // A frame takes them: ok.
++        let frame = std::thread::spawn(|| {
++            loop {
++                let handovers = std::mem::take(&mut *inbox());
++                if let Some(h) = handovers.into_iter().next() {
++                    h.taken.send(()).unwrap();
++                    return h.files;
++                }
++                std::thread::sleep(Duration::from_millis(20));
++            }
++        });
++        send(port, &token, 0, &files).unwrap();
++        assert_eq!(frame.join().unwrap(), files);
++
++        // While the app is closing the files stay queued, unanswered; if it stays after all, the next pass takes them.
++        let ctx = egui::Context::default();
++        let (intake, sender) = craft::platform::open::FileIntake::new(craft::host::Wake::none());
++        let (taken, done) = mpsc::channel();
++        inbox().push(Handover { id: u64::MAX, files: files.clone(), shown: false, taken });
++        for _ in 0..2 {
++            poll(&sender, &ctx, true);
++            assert!(intake.take().is_empty() && done.try_recv().is_err() && inbox().iter().all(|h| h.shown));
++        }
++        poll(&sender, &ctx, false);
++        assert_eq!(intake.take().len(), 1);
++        assert!(done.try_recv().is_ok() && inbox().is_empty());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_line_is_read_whole_within_its_deadline() {
++        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
++        let mut slow = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++        let (stream, _) = listener.accept().unwrap();
++        let writer = std::thread::spawn(move || {
++            for _ in 0..10 {
++                if slow.write_all(b" ").is_err() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(100));
++            }
++        });
++        let since = Instant::now();
++        assert_eq!(read_line(&stream, since + Duration::from_millis(300)), None, "a byte at a time doesn't extend it");
++        assert!(since.elapsed() < Duration::from_millis(800));
++        writer.join().unwrap();
++    }
++
++    #[test]
++    fn relative_paths_are_made_absolute_against_the_current_folder() {
++        let here = std::env::current_dir().unwrap();
++        let elsewhere = here.join("b.fcproj").to_string_lossy().into_owned();
++        let want = vec![here.join("a.fcproj").to_string_lossy().into_owned(), elsewhere.clone()];
++        assert_eq!(absolute(&["a.fcproj".into(), elsewhere]), want);
++    }
++}
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 6f3a80224d5d515f00d98d336407a5ff45429b5c..4e2a577b1ab9da3216fef669a1a1e0da66c14f58 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -72,6 +72,7 @@ impl FilmcraftApp {
+             native_menu: None,
+             intake: None,
+             os_requests: None,
++            on_logic: None,
+             os_files: Default::default(),
+             quit_frame: None,
+             color_panel: Default::default(),
+@@ -461,6 +462,10 @@ impl FilmcraftApp {
+         self.handle_shortcuts(ctx);
+         self.logic_background(ctx, now);
+         self.logic_session_events();
++        let leaving = self.quit_confirmed || panels::save_prompts::asks_to_quit(self) || ctx.input(|i| i.viewport().close_requested());
++        if let Some(on_logic) = &mut self.on_logic {
++            on_logic(ctx, leaving);
++        }
+         self.logic_os_requests(ctx);
+         self.advance_playback(ctx);
+         // Help's example plays in its private monitor while that shows in Source.
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 242945c45bedc4210caf140f8edab678d66bda79..a6124d785f4f62da4a68be3820eda01e7be29bd2 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -274,6 +274,10 @@ pub struct FilmcraftApp {
+     /// What the OS asks of the desktop app from outside (macOS: files opened from Finder, the Dock's Quit), read every
+     /// logic pass.
+     pub(crate) os_requests: Option<std::rc::Rc<craft::platform::open::FileIntake>>,
++    /// Called every logic pass, also while the window is minimized, before the OS requests are read
++    /// (Filmvisor patch 0005: files another start handed over). `true` while the app is closing or
++    /// asks whether to save before it closes: it opens no more files then.
++    pub on_logic: Option<Box<dyn FnMut(&egui::Context, bool)>>,
+     /// The files of each request to open some, waiting for the save prompt's answer.
+     pub(crate) os_files: std::collections::VecDeque<Vec<std::path::PathBuf>>,
+     /// The last frame of a Quit the OS asked for: the one its close request arrives in.
+diff --git a/crates/ui-egui/src/panels/save_prompts.rs b/crates/ui-egui/src/panels/save_prompts.rs
+index 2d013d8e81dfd381dffed54345668940f6afe3ab..eb9d4816a545c5515c5efd2535e2ca8159c0905c 100644
+--- a/crates/ui-egui/src/panels/save_prompts.rs
++++ b/crates/ui-egui/src/panels/save_prompts.rs
+@@ -149,12 +149,17 @@ pub(crate) fn waiting_to_create(app: &FilmcraftApp, request: &Arc<new_project::R
+     app.save_prompt.as_ref().is_some_and(|prompt| matches!(&prompt.after, After::Create(held) if Arc::ptr_eq(held, request)))
+ }
+ 
++/// Whether the save prompt on screen decides about closing the app.
++pub(crate) fn asks_to_quit(app: &FilmcraftApp) -> bool {
++    app.save_prompt.as_ref().is_some_and(|p| p.after == After::Quit)
++}
++
+ /// Holds a window close until the save decision is answered.
+ pub(crate) fn intercept_quit(app: &mut FilmcraftApp, ctx: &egui::Context) -> bool {
+     if app.quit_confirmed || !app.session.is_dirty() {
+         return false;
+     }
+-    if !app.save_prompt.as_ref().is_some_and(|p| p.after == After::Quit) {
++    if !asks_to_quit(app) {
+         ask(app, ctx, After::Quit);
+     }
+     true
+diff --git a/crates/ui-egui/tests/it/os_requests_ui.rs b/crates/ui-egui/tests/it/os_requests_ui.rs
+index 3e8facb58b6b8db55c0bc4eee27f27cf594ab242..bf5706139178c8fe3323b79b597fdb0dd6ba5062 100644
+--- a/crates/ui-egui/tests/it/os_requests_ui.rs
++++ b/crates/ui-egui/tests/it/os_requests_ui.rs
+@@ -346,6 +346,26 @@ fn files_from_the_os_wait_for_quit_in_a_frame_laid_out_twice() {
+     }
+ }
+ 
++/// The host's logic hook hears that the app is closing, from the question about unsaved changes on, and that it stays.
++#[test]
++fn the_logic_hook_hears_while_the_app_is_closing() {
++    let mut d = Driver::new(demo_session());
++    d.edit();
++    let leaving = Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let heard = leaving.clone();
++    d.app().on_logic = Some(Box::new(move |_, leaving| heard.store(leaving, Ordering::Relaxed)));
++    d.frames(1);
++    assert!(!leaving.load(Ordering::Relaxed));
++    for (choice, leaves) in [("cancel", false), ("dontSave", true)] {
++        d.harness.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
++        d.frames(3);
++        assert!(d.prompt("quit") && leaving.load(Ordering::Relaxed), "asking");
++        d.choose(choice);
++        d.frames(2);
++        assert_eq!(leaving.load(Ordering::Relaxed), leaves, "{choice}");
++    }
++}
++
+ /// A window that takes control input only takes no files from outside, and still quits.
+ #[test]
+ fn a_control_only_window_ignores_files_from_the_os_but_quits() {

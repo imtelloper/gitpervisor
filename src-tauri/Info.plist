@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Tauri 가 번들의 Info.plist 에 합친다. 마이크 설명은 함께 싣는 Filmvisor 의 내레이션 녹음 몫이다 — macOS 는 앱이 띄운 자식의 마이크
+     요청을 이 앱 것으로 보고, 설명이 없으면 묻지도 않고 막는다. -->
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Filmvisor uses the microphone to record voice-overs. Filmvisor 에서 내레이션을 녹음할 때 마이크를 씁니다.</string>
+</dict>
+</plist>

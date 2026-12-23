@@ -1,0 +1,2778 @@
+Filmvisor patch 0001 — take the upstream brand marks out.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: docs/brand/LICENSE-brand.txt ("Forks and modified versions") — a modified build must not carry the ArtCraft name,
+wordmark or logos.
+- panels/about.rs: About says what it is based on and links the upstream repository; the two wordmark SVGs, the suite
+  sentence, the brand site, Discord and the contributor and model tables are gone (contributors.json is emptied: the table
+  would read as if those people had made Filmvisor; the licences stay in the notices).
+- panels/home.rs, header.rs, menus.rs, links.rs: Home's bottom band, the header's Discord button and the Help menu's
+  community links are gone.
+- app/control.rs, updates_ui.rs: sentences that named the upstream launcher.
+- i18n/*.tsv: the removed strings leave every catalogue, header comments included (they are compiled in).
+
+diff --git a/contributors/contributors.json b/contributors/contributors.json
+index 52531d0ec0ea0a6163c39b068fdd980364e61973..b618c80bc25889181978e918b921194019f78754 100644
+--- a/contributors/contributors.json
++++ b/contributors/contributors.json
+@@ -1,1042 +1 @@
+-{
+-  "schema": 1,
+-  "repo": "storytold/filmcraft",
+-  "branch": "main",
+-  "head": "9efe8f3112194b58a30cf0449b569306077c67d4",
+-  "head_date": "2026-10-10T22:34:28Z",
+-  "commits": 812,
+-  "unattributed_commits": 0,
+-  "contributors": [
+-    {
+-      "login": "echelon",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 49,
+-      "commits": 366,
+-      "lines_added": 313219,
+-      "lines_deleted": 14128,
+-      "binary_added": 74,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-09-30T09:22:00Z",
+-      "last_commit": "2026-10-10T20:08:58Z"
+-    },
+-    {
+-      "login": "storybored379",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 15,
+-      "commits": 17,
+-      "lines_added": 1960,
+-      "lines_deleted": 179,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-03T16:31:42Z",
+-      "last_commit": "2026-10-09T04:35:58Z"
+-    },
+-    {
+-      "login": "justjohn12345",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 15,
+-      "commits": 37,
+-      "lines_added": 9087,
+-      "lines_deleted": 938,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-05T19:57:28Z",
+-      "last_commit": "2026-10-08T17:06:13Z"
+-    },
+-    {
+-      "login": "punkhop",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 26,
+-      "commits": 31,
+-      "lines_added": 4977,
+-      "lines_deleted": 304,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-06T00:15:40Z",
+-      "last_commit": "2026-10-07T07:35:29Z"
+-    },
+-    {
+-      "login": "midasdf",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 4,
+-      "commits": 4,
+-      "lines_added": 618,
+-      "lines_deleted": 32,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-06T12:41:17Z",
+-      "last_commit": "2026-10-08T15:40:01Z"
+-    },
+-    {
+-      "login": "EthanSuquet",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 4,
+-      "commits": 4,
+-      "lines_added": 369,
+-      "lines_deleted": 35,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-06T19:16:37Z",
+-      "last_commit": "2026-10-07T13:41:14Z"
+-    },
+-    {
+-      "login": "dcarnelutti",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 7,
+-      "commits": 7,
+-      "lines_added": 4069,
+-      "lines_deleted": 240,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-06T21:04:48Z",
+-      "last_commit": "2026-10-08T16:17:58Z"
+-    },
+-    {
+-      "login": "mweinbach",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 3230,
+-      "lines_deleted": 21,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-06T21:24:34Z",
+-      "last_commit": "2026-10-06T21:24:34Z"
+-    },
+-    {
+-      "login": "HEOJUNFO",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 122,
+-      "lines_deleted": 8,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T01:44:38Z",
+-      "last_commit": "2026-10-07T01:44:38Z"
+-    },
+-    {
+-      "login": "Luskish",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 255,
+-      "lines_deleted": 32,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T02:32:13Z",
+-      "last_commit": "2026-10-07T02:32:13Z"
+-    },
+-    {
+-      "login": "coygeek",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 4,
+-      "lines_deleted": 0,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T02:33:01Z",
+-      "last_commit": "2026-10-07T02:33:01Z"
+-    },
+-    {
+-      "login": "carlitosteso3",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 16,
+-      "commits": 16,
+-      "lines_added": 2009,
+-      "lines_deleted": 207,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T03:06:02Z",
+-      "last_commit": "2026-10-09T14:21:09Z"
+-    },
+-    {
+-      "login": "SaymonMaster14",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 8,
+-      "commits": 14,
+-      "lines_added": 10039,
+-      "lines_deleted": 651,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T06:59:57Z",
+-      "last_commit": "2026-10-09T07:32:43Z"
+-    },
+-    {
+-      "login": "Luna161",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 3,
+-      "lines_added": 195,
+-      "lines_deleted": 9,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T18:20:23Z",
+-      "last_commit": "2026-10-08T00:35:58Z"
+-    },
+-    {
+-      "login": "RicSchonfelder",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 402,
+-      "lines_deleted": 4,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T18:26:26Z",
+-      "last_commit": "2026-10-07T18:26:26Z"
+-    },
+-    {
+-      "login": "ajsongpilot",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 6,
+-      "lines_deleted": 1,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T20:35:41Z",
+-      "last_commit": "2026-10-07T20:35:41Z"
+-    },
+-    {
+-      "login": "cirocueto2013-wq",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 3,
+-      "lines_added": 1127,
+-      "lines_deleted": 226,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T22:56:58Z",
+-      "last_commit": "2026-10-07T23:50:33Z"
+-    },
+-    {
+-      "login": "DWAA1660",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 3,
+-      "lines_added": 441,
+-      "lines_deleted": 10,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T22:57:38Z",
+-      "last_commit": "2026-10-09T22:01:08Z"
+-    },
+-    {
+-      "login": "txiki739",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 8,
+-      "commits": 11,
+-      "lines_added": 8160,
+-      "lines_deleted": 3347,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-07T23:41:48Z",
+-      "last_commit": "2026-10-09T14:06:49Z"
+-    },
+-    {
+-      "login": "mutombopr",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 4,
+-      "commits": 19,
+-      "lines_added": 10421,
+-      "lines_deleted": 337,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T03:57:26Z",
+-      "last_commit": "2026-10-10T17:46:20Z"
+-    },
+-    {
+-      "login": "ahmedhosnypro",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 2,
+-      "commits": 5,
+-      "lines_added": 473,
+-      "lines_deleted": 80,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T05:32:08Z",
+-      "last_commit": "2026-10-09T22:00:30Z"
+-    },
+-    {
+-      "login": "wstock",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 5,
+-      "commits": 5,
+-      "lines_added": 288,
+-      "lines_deleted": 24,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T07:45:37Z",
+-      "last_commit": "2026-10-08T12:14:46Z"
+-    },
+-    {
+-      "login": "WavJaby",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 6,
+-      "commits": 6,
+-      "lines_added": 1090,
+-      "lines_deleted": 110,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T08:18:07Z",
+-      "last_commit": "2026-10-09T05:47:06Z"
+-    },
+-    {
+-      "login": "MrCloudy2",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 6,
+-      "commits": 7,
+-      "lines_added": 1293,
+-      "lines_deleted": 46,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T08:53:54Z",
+-      "last_commit": "2026-10-10T15:14:34Z"
+-    },
+-    {
+-      "login": "switch87",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 2,
+-      "commits": 3,
+-      "lines_added": 629,
+-      "lines_deleted": 9,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T09:25:54Z",
+-      "last_commit": "2026-10-08T09:37:02Z"
+-    },
+-    {
+-      "login": "h-a-n-a-s-h-i",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 0,
+-      "commits": 2,
+-      "lines_added": 96,
+-      "lines_deleted": 96,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T12:12:49Z",
+-      "last_commit": "2026-10-08T14:01:39Z"
+-    },
+-    {
+-      "login": "XusBadia",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 260,
+-      "lines_deleted": 1,
+-      "binary_added": 2,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T13:12:32Z",
+-      "last_commit": "2026-10-08T13:12:32Z"
+-    },
+-    {
+-      "login": "MarekSpodBiedry",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 29,
+-      "commits": 29,
+-      "lines_added": 1048,
+-      "lines_deleted": 137,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T13:44:56Z",
+-      "last_commit": "2026-10-10T21:22:52Z"
+-    },
+-    {
+-      "login": "Tom1tk",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 3,
+-      "lines_added": 70,
+-      "lines_deleted": 30,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T13:47:40Z",
+-      "last_commit": "2026-10-09T14:19:08Z"
+-    },
+-    {
+-      "login": "Pathos0925",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 68,
+-      "lines_deleted": 8,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T17:09:15Z",
+-      "last_commit": "2026-10-08T17:09:15Z"
+-    },
+-    {
+-      "login": "mjohnson7cd",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 2,
+-      "lines_added": 121,
+-      "lines_deleted": 5,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T20:36:28Z",
+-      "last_commit": "2026-10-10T00:47:33Z"
+-    },
+-    {
+-      "login": "Oldrich333",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 0,
+-      "commits": 1,
+-      "lines_added": 119,
+-      "lines_deleted": 9,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T20:58:16Z",
+-      "last_commit": "2026-10-08T20:58:16Z"
+-    },
+-    {
+-      "login": "cshapiro",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 4,
+-      "commits": 6,
+-      "lines_added": 3165,
+-      "lines_deleted": 116,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-08T23:28:32Z",
+-      "last_commit": "2026-10-09T15:59:56Z"
+-    },
+-    {
+-      "login": "rossaai",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 3,
+-      "lines_added": 112,
+-      "lines_deleted": 10,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T00:57:43Z",
+-      "last_commit": "2026-10-09T00:57:43Z"
+-    },
+-    {
+-      "login": "wisegamesyt-droid",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 2,
+-      "lines_added": 758,
+-      "lines_deleted": 275,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T01:11:12Z",
+-      "last_commit": "2026-10-09T02:33:35Z"
+-    },
+-    {
+-      "login": "JordyUSA",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 6,
+-      "commits": 9,
+-      "lines_added": 4948,
+-      "lines_deleted": 405,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T01:35:57Z",
+-      "last_commit": "2026-10-10T15:06:45Z"
+-    },
+-    {
+-      "login": "jerrykimo",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 117,
+-      "lines_deleted": 6,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T01:50:09Z",
+-      "last_commit": "2026-10-09T01:50:09Z"
+-    },
+-    {
+-      "login": "swillunderscore",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 2,
+-      "commits": 6,
+-      "lines_added": 2407,
+-      "lines_deleted": 63,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T01:58:37Z",
+-      "last_commit": "2026-10-10T00:20:25Z"
+-    },
+-    {
+-      "login": "jnohclee-rgb",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 19,
+-      "lines_deleted": 1,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T02:14:06Z",
+-      "last_commit": "2026-10-09T02:14:06Z"
+-    },
+-    {
+-      "login": "IppSec",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 2,
+-      "lines_added": 486,
+-      "lines_deleted": 54,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T02:29:23Z",
+-      "last_commit": "2026-10-09T02:30:49Z"
+-    },
+-    {
+-      "login": "sanyamsingh001",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 5,
+-      "commits": 5,
+-      "lines_added": 1169,
+-      "lines_deleted": 93,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T04:06:37Z",
+-      "last_commit": "2026-10-09T23:00:34Z"
+-    },
+-    {
+-      "login": "ItzBloxy",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 4,
+-      "lines_added": 887,
+-      "lines_deleted": 167,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T09:27:48Z",
+-      "last_commit": "2026-10-09T10:17:08Z"
+-    },
+-    {
+-      "login": "dmatviichuk",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 464,
+-      "lines_deleted": 6,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T12:18:42Z",
+-      "last_commit": "2026-10-09T12:18:42Z"
+-    },
+-    {
+-      "login": "David-T-Campos",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 7,
+-      "lines_added": 61,
+-      "lines_deleted": 8,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T15:25:06Z",
+-      "last_commit": "2026-10-09T15:27:55Z"
+-    },
+-    {
+-      "login": "lloyd-nich",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 0,
+-      "commits": 3,
+-      "lines_added": 1477,
+-      "lines_deleted": 121,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T15:58:49Z",
+-      "last_commit": "2026-10-10T07:02:57Z"
+-    },
+-    {
+-      "login": "haranishi",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 4,
+-      "commits": 4,
+-      "lines_added": 3700,
+-      "lines_deleted": 92,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T17:14:19Z",
+-      "last_commit": "2026-10-10T08:34:16Z"
+-    },
+-    {
+-      "login": "vbasky",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 10,
+-      "commits": 11,
+-      "lines_added": 1314,
+-      "lines_deleted": 215,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T17:37:44Z",
+-      "last_commit": "2026-10-10T16:41:59Z"
+-    },
+-    {
+-      "login": "ossini",
+-      "people_entry": true,
+-      "github_name": "Oskar Sobania",
+-      "prs": 2,
+-      "commits": 12,
+-      "lines_added": 1381,
+-      "lines_deleted": 149,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T18:43:22Z",
+-      "last_commit": "2026-10-10T17:17:47Z"
+-    },
+-    {
+-      "login": "liangforstudy",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 3,
+-      "lines_added": 575,
+-      "lines_deleted": 20,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T21:22:05Z",
+-      "last_commit": "2026-10-10T09:40:58Z"
+-    },
+-    {
+-      "login": "ReReddo",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 12,
+-      "commits": 14,
+-      "lines_added": 1918,
+-      "lines_deleted": 126,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T21:30:29Z",
+-      "last_commit": "2026-10-10T19:45:20Z"
+-    },
+-    {
+-      "login": "MasakatsuFunaki",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 261,
+-      "lines_deleted": 13,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T21:49:24Z",
+-      "last_commit": "2026-10-09T21:49:24Z"
+-    },
+-    {
+-      "login": "maccagnit",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 4,
+-      "commits": 4,
+-      "lines_added": 221,
+-      "lines_deleted": 30,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T23:00:05Z",
+-      "last_commit": "2026-10-10T15:22:56Z"
+-    },
+-    {
+-      "login": "digitaldecaycreations-lgtm",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 11,
+-      "lines_deleted": 0,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-09T23:20:58Z",
+-      "last_commit": "2026-10-09T23:20:58Z"
+-    },
+-    {
+-      "login": "dylanmtaylor",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 37,
+-      "lines_deleted": 42,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T00:04:17Z",
+-      "last_commit": "2026-10-10T00:04:17Z"
+-    },
+-    {
+-      "login": "sawizzle",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 2,
+-      "lines_added": 23,
+-      "lines_deleted": 6,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T00:06:15Z",
+-      "last_commit": "2026-10-10T04:50:49Z"
+-    },
+-    {
+-      "login": "luniiya",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 697,
+-      "lines_deleted": 6,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T00:14:55Z",
+-      "last_commit": "2026-10-10T00:14:55Z"
+-    },
+-    {
+-      "login": "chuygarcia92",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 38,
+-      "lines_deleted": 33,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T02:20:17Z",
+-      "last_commit": "2026-10-10T02:20:17Z"
+-    },
+-    {
+-      "login": "Hathor875",
+-      "people_entry": true,
+-      "github_name": "Krzysztof Cieślik",
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 109,
+-      "lines_deleted": 4,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T02:21:06Z",
+-      "last_commit": "2026-10-10T02:21:06Z"
+-    },
+-    {
+-      "login": "Guilhermeb-Ferrarezi",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 2,
+-      "lines_added": 161,
+-      "lines_deleted": 1,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T02:43:20Z",
+-      "last_commit": "2026-10-10T02:48:16Z"
+-    },
+-    {
+-      "login": "mitchmckinstry",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 3,
+-      "lines_added": 399,
+-      "lines_deleted": 11,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T03:14:19Z",
+-      "last_commit": "2026-10-10T03:25:58Z"
+-    },
+-    {
+-      "login": "gyroninja",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 2,
+-      "commits": 2,
+-      "lines_added": 178,
+-      "lines_deleted": 12,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T04:32:42Z",
+-      "last_commit": "2026-10-10T10:14:18Z"
+-    },
+-    {
+-      "login": "hadmark",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 4,
+-      "lines_added": 3608,
+-      "lines_deleted": 4,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T06:08:41Z",
+-      "last_commit": "2026-10-10T06:32:49Z"
+-    },
+-    {
+-      "login": "SilentYeti",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 2,
+-      "commits": 3,
+-      "lines_added": 1562,
+-      "lines_deleted": 72,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T06:17:11Z",
+-      "last_commit": "2026-10-10T09:17:16Z"
+-    },
+-    {
+-      "login": "adurr21",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 287,
+-      "lines_deleted": 68,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T07:03:03Z",
+-      "last_commit": "2026-10-10T07:03:03Z"
+-    },
+-    {
+-      "login": "maxm11",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 6,
+-      "lines_added": 487,
+-      "lines_deleted": 38,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T07:19:38Z",
+-      "last_commit": "2026-10-10T14:18:27Z"
+-    },
+-    {
+-      "login": "Ni-zav",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 10,
+-      "commits": 13,
+-      "lines_added": 498,
+-      "lines_deleted": 65,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T08:47:24Z",
+-      "last_commit": "2026-10-10T21:55:59Z"
+-    },
+-    {
+-      "login": "ivandrozdov1505-coder",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 404,
+-      "lines_deleted": 5,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T10:40:22Z",
+-      "last_commit": "2026-10-10T10:40:22Z"
+-    },
+-    {
+-      "login": "KattKnight",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 3,
+-      "lines_added": 335,
+-      "lines_deleted": 9,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T10:56:07Z",
+-      "last_commit": "2026-10-10T13:00:21Z"
+-    },
+-    {
+-      "login": "keller-lukas",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 2,
+-      "lines_added": 480,
+-      "lines_deleted": 15,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T11:06:02Z",
+-      "last_commit": "2026-10-10T11:06:02Z"
+-    },
+-    {
+-      "login": "4papuce",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 39,
+-      "lines_deleted": 0,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T12:43:28Z",
+-      "last_commit": "2026-10-10T12:43:28Z"
+-    },
+-    {
+-      "login": "vangel76",
+-      "people_entry": true,
+-      "github_name": null,
+-      "prs": 49,
+-      "commits": 53,
+-      "lines_added": 11727,
+-      "lines_deleted": 752,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T13:47:11Z",
+-      "last_commit": "2026-10-10T22:34:28Z"
+-    },
+-    {
+-      "login": "abdelkabirouadoukou",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 30,
+-      "lines_deleted": 8,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T15:54:00Z",
+-      "last_commit": "2026-10-10T15:54:00Z"
+-    },
+-    {
+-      "login": "impostazioni",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 3,
+-      "lines_added": 596,
+-      "lines_deleted": 34,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T17:29:09Z",
+-      "last_commit": "2026-10-10T20:52:28Z"
+-    },
+-    {
+-      "login": "alex-brazh",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 1,
+-      "commits": 1,
+-      "lines_added": 159,
+-      "lines_deleted": 4,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": "2026-10-10T19:55:52Z",
+-      "last_commit": "2026-10-10T19:55:52Z"
+-    },
+-    {
+-      "login": "LloydNicholson",
+-      "people_entry": false,
+-      "github_name": null,
+-      "prs": 3,
+-      "commits": 0,
+-      "lines_added": 0,
+-      "lines_deleted": 0,
+-      "binary_added": 0,
+-      "binary_deleted": 0,
+-      "first_commit": null,
+-      "last_commit": null
+-    }
+-  ],
+-  "models": [
+-    {
+-      "id": "anthropic/claude-opus/5.5",
+-      "company": "Anthropic",
+-      "model": "Claude Opus",
+-      "version": "5.5",
+-      "commits": 602,
+-      "lines_added": 374868,
+-      "lines_deleted": 20972
+-    },
+-    {
+-      "id": "anthropic/claude-sonnet/5.5",
+-      "company": "Anthropic",
+-      "model": "Claude Sonnet",
+-      "version": "5.5",
+-      "commits": 25,
+-      "lines_added": 18034,
+-      "lines_deleted": 957
+-    },
+-    {
+-      "id": "openai/codex",
+-      "company": "OpenAI",
+-      "model": "Codex",
+-      "version": "",
+-      "commits": 16,
+-      "lines_added": 3654,
+-      "lines_deleted": 503
+-    },
+-    {
+-      "id": "anthropic/claude-fable/5.1",
+-      "company": "Anthropic",
+-      "model": "Claude Fable",
+-      "version": "5.1",
+-      "commits": 5,
+-      "lines_added": 322,
+-      "lines_deleted": 32
+-    },
+-    {
+-      "id": "anthropic/claude",
+-      "company": "Anthropic",
+-      "model": "Claude",
+-      "version": "",
+-      "commits": 2,
+-      "lines_added": 496,
+-      "lines_deleted": 35
+-    },
+-    {
+-      "id": "anthropic/claude-opus/4.8",
+-      "company": "Anthropic",
+-      "model": "Claude Opus",
+-      "version": "4.8",
+-      "commits": 1,
+-      "lines_added": 1632,
+-      "lines_deleted": 3
+-    }
+-  ]
+-}
++{ "schema": 1, "commits": 0, "contributors": [], "models": [] }
+diff --git a/crates/ui-egui/src/app/control.rs b/crates/ui-egui/src/app/control.rs
+index 46e6e6c31c4dffbba4e010037de4993f6b6db823..78224fb0bdd08c2be69011010b5d26decf45294d 100644
+--- a/crates/ui-egui/src/app/control.rs
++++ b/crates/ui-egui/src/app/control.rs
+@@ -12,7 +12,7 @@ use crate::control;
+ const QUITTING: &str = "the app is quitting";
+ /// The reason the waiting replies of the agent link's channel get when its server stops or restarts.
+ #[cfg(not(target_arch = "wasm32"))]
+-const AGENTS_STOPPED: &str = "the agent connection closed: the ArtCraft Launcher's switch or Settings › AI Integrations changed";
++const AGENTS_STOPPED: &str = "the agent connection closed";
+ 
+ impl FilmcraftApp {
+     // ---------------------------------------------------------------- control channel
+diff --git a/crates/ui-egui/src/header.rs b/crates/ui-egui/src/header.rs
+index 336a8f6fce4b975a2412c883ecdc5f2c1e3c67c2..02475f519b6076167748a8f9e62c6a967102bbdd 100644
+--- a/crates/ui-egui/src/header.rs
++++ b/crates/ui-egui/src/header.rs
+@@ -6,16 +6,13 @@ use std::cell::RefCell;
+ 
+ use craft::behavior::{DisplayOrder, IconId, ItemSource, SelectionChange};
+ use craft::menu::MenuBarUi;
+-use craft::theme::variant::Tone;
+-use craft::theme::{CustomVariant, Emphasis, RadiusStep, Tokens, VariantLook};
+-use craft::ui::buttons::button::ButtonStyleKey;
+-use craft::ui::buttons::{Button, IconButton};
++use craft::ui::buttons::IconButton;
+ use craft::ui::contract::{BodyCx, CollectionEvent, PopupKind, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked};
+ use craft::ui::patterns::dock::{SwitcherActions, SwitcherKind, WorkspaceSwitcher};
+ use craft::ui::runtime::commands::CommandRef;
+ use craft::ui::runtime::env::with_env;
+ use craft::ui::shell::{Title, TitleBar, TitleCentre};
+-use craft::ui::style::{GlyphRole, TypeRole, Variant};
++use craft::ui::style::{GlyphRole, TypeRole};
+ use craft::ui::tabs::{Tab, TabKind, TabStrip, TextTabLook};
+ 
+ use crate::FilmcraftApp;
+@@ -60,19 +57,12 @@ fn mode_key(mode: Mode) -> &'static str {
+     }
+ }
+ 
+-/// Production's Discord button: the solid accent face as a full pill, apart from the app's squarer buttons.
+-const DISCORD_PILL: CustomVariant = CustomVariant::new::<ButtonStyleKey>("filmcraft.discord-pill", discord_pill);
+-
+-fn discord_pill(tokens: &Tokens) -> VariantLook {
+-    VariantLook::of(Emphasis::Solid, Tone::Accent, tokens).radius(RadiusStep::Full)
+-}
+-
+ /// Draws the header in the title slot: Home, the mode tabs and the menus at the start, the
+-/// document title in the gap, then Discord, the workspace switcher with its commands (Reset to
++/// document title in the gap, then the workspace switcher with its commands (Reset to
+ /// Saved Layout, Save Changes to this Workspace, Save as New Workspace…, Edit Workspaces…) and the
+ /// quick actions at the end. A move band and the window's caption buttons are the title bar's.
+ ///
+-/// With no project open (the launch screen) the bar keeps every control, Progress only while a job runs: Discord,
++/// With no project open (the launch screen) the bar keeps every control, Progress only while a job runs:
+ /// switching workspaces (their Reset, Save and Edit commands act on a project's layout), Appearance Mode and Full
+ /// screen work, and the mode tabs, Quick Export, Search and Volume, which act on a project, show disabled with a
+ /// tooltip that says to open or create one. On Home no mode tab is the shown one.
+@@ -152,16 +142,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
+             let mut guard = app.borrow_mut();
+             let app: &mut FilmcraftApp = &mut guard;
+             let ctx = ui.ctx().clone();
+-            // Community: a labelled Discord button, always one click away (Home's footer has it too).
+-            let discord = Button::new("Discord")
+-                .icon(IconId::new("chat"))
+-                .variant(Variant::Custom(DISCORD_PILL))
+-                .tooltip(tl!("Join the ArtCraft Discord (discord.gg/artcraft)").to_string())
+-                .automation_key("header.discord")
+-                .show(ui);
+-            if clicked(&discord) {
+-                crate::links::open(app, &ctx, crate::links::DISCORD);
+-            }
+             let rows: Vec<CommandRef> = WORKSPACE_ACTIONS.iter().map(|action| CommandRef::new(format!("window.workspace.{action}"))).collect();
+             // The workspace lays out the editor's panels; picked on Home, it is the layout the editor opens in.
+             let switched = WorkspaceSwitcher::new(&app.workspaces)
+diff --git a/crates/ui-egui/src/i18n/bs.tsv b/crates/ui-egui/src/i18n/bs.tsv
+index 989ca4031fd9308e9c1e5db1d9ba4612a8956e1b..dc05e09166a229dfe72f359b545ee8af65c00662 100644
+--- a/crates/ui-egui/src/i18n/bs.tsv
++++ b/crates/ui-egui/src/i18n/bs.tsv
+@@ -32,7 +32,6 @@
+ 	Apply Default Transitions to Selection	Primijeni zadane prijelaze na odabir
+ 	Apply Video Transition	Primijeni video prijelaz
+ 	Arrange	Rasporedi
+-	ArtCraft Website	Web stranica ArtCrafta
+ 	Assembly	Sklapanje
+ 	Attach Proxies…	Priloži proksije…
+ 	Audio	Zvuk
+@@ -130,7 +129,6 @@
+ 	Fill frame	Ispuni kadar
+ 	FilmCraft Help…	Pomoć za FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft na GitHubu
+-	FilmCraft on getartcraft.com	FilmCraft na getartcraft.com
+ 	Find Next	Pronađi sljedeće
+ 	Find…	Pronađi…
+ 	Fit	Uklopi
+@@ -173,7 +171,6 @@
+ 	Insert Frame Hold Segment	Umetni segment zadržavanja sličice
+ 	Install Motion Graphics Template…	Instaliraj predložak animirane grafike…
+ 	Interpret Footage…	Interpretiraj snimak…
+-	Join the ArtCraft Discord…	Pridružite se ArtCraft Discordu…
+ 	Keyboard Shortcuts…	Prečice na tastaturi…
+ 	Label	Oznaka
+ 	Labels…	Oznake…
+@@ -264,7 +261,6 @@
+ 	Render Selection	Iscrtaj odabir
+ 	Replace Fonts in Projects…	Zamijeni fontove u projektima…
+ 	Replace With Clip	Zamijeni klipom
+-	Report an Issue…	Prijavi problem…
+ 	Reset All Parameters	Vrati sve parametre na početno
+ 	Reset Duration	Vrati trajanje na početno
+ 	Reset to Saved Layout	Vrati na sačuvani raspored
+@@ -394,7 +390,6 @@
+ 	Master volume: use the Audio Track Mixer	Glavna jačina: koristite mikser audio traka
+ 	Search	Pretraga
+ 	Quick Export	Brzi izvoz
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Pridružite se ArtCraft Discordu (discord.gg/artcraft)
+ 	Cancel	Otkaži
+ 	OK	U redu
+ 	Interpret Footage	Interpretiraj snimak
+@@ -437,10 +432,6 @@
+ 	Delete Caption Track	Izbriši traku titlova
+ 	Delete Empty Caption Tracks	Izbriši prazne trake titlova
+ 	Version {version}	Verzija {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Nelinearni video uređivač u čistom Rustu, napisan od nule. Dio porodice ArtCraft.
+-	Join the ArtCraft Discord	Pridružite se ArtCraft Discordu
+-	Source code on GitHub	Izvorni kod na GitHubu
+-	Report an issue	Prijavi problem
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Fontovi: Inter, Noto Serif i JetBrains Mono (SIL OFL 1.1).
+ 	just now	upravo sada
+ 	{n} s ago	prije {n} s
+@@ -478,8 +469,6 @@
+ 	A cut sequence with transitions, effects and music	Montirana sekvenca s prijelazima, efektima i muzikom
+ 	Bars and Tone	Trake i ton
+ 	SMPTE HD bars with 1 kHz reference tone	SMPTE HD trake s referentnim tonom 1 kHz
+-	Community	Zajednica
+-	Join us on Discord	Pridružite nam se na Discordu
+ 	OMF Export Settings	Postavke izvoza OMF
+ 	AAF Export Settings	Postavke izvoza AAF
+ 	OMF Title:	OMF naslov:
+@@ -3600,7 +3589,6 @@
+ 	Opens in your web browser: {url}	Otvara se u vašem web pregledniku: {url}
+ 	Saves this session's log and shows it in your file manager.	Čuva zapisnik ove sesije i prikazuje ga u upravitelju datoteka.
+ 	Shows a report on this computer.	Prikazuje izvještaj o ovom računaru.
+-	Shows the version, community links and credits in a FilmCraft window.	Prikazuje verziju, veze zajednice i zasluge u FilmCraft prozoru.
+ 	Couldn't open your web browser	Nije moguće otvoriti vaš web preglednik
+ 	Open this address in your browser yourself:	Sami otvorite ovu adresu u svom pregledniku:
+ 	The control server is disabled: FILMCRAFT_CONTROL_TOKEN must contain 64 random hex characters (see docs/control-protocol.md)	Kontrolni server je onemogućen: FILMCRAFT_CONTROL_TOKEN mora sadržavati 64 nasumična heksadecimalna znaka (pogledajte docs/control-protocol.md)
+diff --git a/crates/ui-egui/src/i18n/cs.tsv b/crates/ui-egui/src/i18n/cs.tsv
+index bc837060f2c2f0b69af2f86223d267167046c319..a1fd06e6c9484896632e9895b10c400a4ff44b62 100644
+--- a/crates/ui-egui/src/i18n/cs.tsv
++++ b/crates/ui-egui/src/i18n/cs.tsv
+@@ -41,7 +41,6 @@
+ 	Apply Default Transitions to Selection	Použít výchozí přechody na výběr
+ 	Apply Video Transition	Použít videopřechod
+ 	Arrange	Uspořádat
+-	ArtCraft Website	Web ArtCraft
+ 	Assembly	Sestavení
+ 	Attach Proxies…	Připojit proxy soubory…
+ 	Audio Channels…	Zvukové kanály…
+@@ -136,7 +135,6 @@
+ 	Fill frame	Vyplnit snímek
+ 	FilmCraft Help…	Nápověda k FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft na GitHubu
+-	FilmCraft on getartcraft.com	FilmCraft na getartcraft.com
+ 	Find Next	Najít další
+ 	Find…	Najít…
+ 	Fit	Přizpůsobit
+@@ -181,7 +179,6 @@
+ 	Insert Frame Hold Segment	Vložit segment se zmrazeným snímkem
+ 	Install Motion Graphics Template…	Nainstalovat šablonu pohyblivé grafiky…
+ 	Interpret Footage…	Interpretovat záběry…
+-	Join the ArtCraft Discord…	Připojit se k Discordu ArtCraft…
+ 	Keyboard Shortcuts…	Klávesové zkratky…
+ 	Label	Štítek
+ 	Labels…	Štítky…
+@@ -273,7 +270,6 @@
+ 	Render Selection	Vykreslit výběr
+ 	Replace Fonts in Projects…	Nahradit písma v projektech…
+ 	Replace With Clip	Nahradit klipem
+-	Report an Issue…	Nahlásit problém…
+ 	Reset All Parameters	Obnovit všechny parametry
+ 	Reset Duration	Obnovit dobu trvání
+ 	Reset to Saved Layout	Obnovit uložené rozložení
+@@ -374,7 +370,6 @@
+ 	Master volume: use the Audio Track Mixer	Celkovou hlasitost nastavte v mixážním pultu zvukových stop.
+ 	Search	Hledat
+ 	Quick Export	Rychlý export
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Připojit se k Discordu ArtCraft (discord.gg/artcraft)
+ 	Cancel	Zrušit
+ 	OK	Potvrdit
+ 	Interpret Footage	Interpretovat záběry
+@@ -417,10 +412,6 @@
+ 	Delete Caption Track	Odstranit stopu titulků
+ 	Delete Empty Caption Tracks	Odstranit prázdné stopy titulků
+ 	Version {version}	Verze {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Nelineární videoeditor napsaný čistě v Rustu, vytvořený nezávislou implementací. Součást rodiny ArtCraft.
+-	Join the ArtCraft Discord	Připojit se k Discordu ArtCraft
+-	Source code on GitHub	Zdrojový kód na GitHubu
+-	Report an issue	Nahlásit problém
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Písma: Inter, Noto Serif a JetBrains Mono (SIL OFL 1.1).
+ 	just now	právě teď
+ 	{n} s ago	před {n} s
+@@ -458,8 +449,6 @@
+ 	A cut sequence with transitions, effects and music	Sestříhaná sekvence s přechody, efekty a hudbou
+ 	Bars and Tone	Barevné pruhy a tón
+ 	SMPTE HD bars with 1 kHz reference tone	Pruhy SMPTE HD s referenčním tónem 1 kHz
+-	Community	Komunita
+-	Join us on Discord	Připojit se k nám na Discordu
+ 	OMF Export Settings	Nastavení exportu OMF
+ 	AAF Export Settings	Nastavení exportu AAF
+ 	OMF Title:	Název OMF:
+@@ -3608,7 +3597,6 @@
+ 	Recent	Nedávné
+ 	Saves this session's log and shows it in your file manager.	Uloží protokol této relace a zobrazí jej ve správci souborů.
+ 	Shows a report on this computer.	Zobrazí zprávu o tomto počítači.
+-	Shows the version, community links and credits in a FilmCraft window.	Zobrazí verzi, odkazy na komunitu a poděkování v okně FilmCraft.
+ 	no Korean font is installed on this system; the interface stays in English	v systému není nainstalováno korejské písmo; rozhraní zůstává v angličtině
+ 	Animate zoom, scrolling and menus	Animovat přibližování, posouvání a nabídky
+ 	No matching text.	Žádný odpovídající text.
+diff --git a/crates/ui-egui/src/i18n/de.tsv b/crates/ui-egui/src/i18n/de.tsv
+index 0de4875070424e040e6c7c522f8fcd3f77c5d3cb..f87dabddd509922fcb9202398a6eaa730f2815f3 100644
+--- a/crates/ui-egui/src/i18n/de.tsv
++++ b/crates/ui-egui/src/i18n/de.tsv
+@@ -5,7 +5,7 @@
+ # German video-editing vocabulary. No proprietary localisation resource, string table or product UI
+ # was consulted or copied; add entries the same way. Like the German catalogs of the other Craft
+ # apps, text addresses the user informally ("du") and commands use the infinitive ("Projekt
+-# öffnen…"). Product, format and feature names (FilmCraft, ArtCraft, Essential Graphics,
++# öffnen…"). Product, format and feature names (FilmCraft, Essential Graphics,
+ # EDL, AAF…) keep their spelling. The catalog covers the whole interface: first every menu,
+ # including the native macOS app menu, then the rest of the Spanish catalog (panels, dialogs,
+ # effects and their parameters, presets, settings, status messages). Strings added later show in
+@@ -47,7 +47,6 @@
+ 	Apply Default Transitions to Selection	Standardübergänge auf Auswahl anwenden
+ 	Apply Video Transition	Videoübergang anwenden
+ 	Arrange	Anordnen
+-	ArtCraft Website	ArtCraft-Website
+ 	Assembly	Montage
+ 	Attach Proxies…	Proxys anhängen…
+ 	Audio	Audio
+@@ -153,7 +152,6 @@
+ 	Fill frame	Bild füllen
+ 	FilmCraft Help…	FilmCraft-Hilfe…
+ 	FilmCraft on GitHub	FilmCraft auf GitHub
+-	FilmCraft on getartcraft.com	FilmCraft auf getartcraft.com
+ 	Final Cut Pro XML…	Final Cut Pro XML…
+ 	Find Next	Weitersuchen
+ 	Find…	Suchen…
+@@ -201,7 +199,6 @@
+ 	Install Motion Graphics Template…	Motion-Graphics-Vorlage installieren…
+ 	Interpret Footage…	Material interpretieren…
+ 	Iris	Iris
+-	Join the ArtCraft Discord…	Dem ArtCraft-Discord beitreten…
+ 	Keyboard Shortcuts…	Tastenkürzel…
+ 	Label	Farbmarkierung
+ 	Labels…	Farbmarkierungen…
+@@ -299,7 +296,6 @@
+ 	Render Selection	Auswahl rendern
+ 	Replace Fonts in Projects…	Schriften in Projekten ersetzen…
+ 	Replace With Clip	Durch Clip ersetzen
+-	Report an Issue…	Problem melden…
+ 	Reset All Parameters	Alle Parameter zurücksetzen
+ 	Reset Duration	Dauer zurücksetzen
+ 	Reset to Saved Layout	Auf gespeichertes Layout zurücksetzen
+@@ -412,7 +408,6 @@
+ 	Master volume: use the Audio Track Mixer	Gesamtlautstärke: über das Audiospur-Mischpult
+ 	Search	Suchen
+ 	Quick Export	Schnellexport
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Dem ArtCraft-Discord beitreten (discord.gg/artcraft)
+ 	Cancel	Abbrechen
+ 	OK	OK
+ 	Interpret Footage	Material interpretieren
+@@ -455,10 +450,6 @@
+ 	Delete Caption Track	Untertitelspur löschen
+ 	Delete Empty Caption Tracks	Leere Untertitelspuren löschen
+ 	Version {version}	Version {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Ein nichtlinearer Videoeditor in reinem Rust, im Clean-Room-Verfahren entwickelt. Teil der ArtCraft-Familie.
+-	Join the ArtCraft Discord	Dem ArtCraft-Discord beitreten
+-	Source code on GitHub	Quellcode auf GitHub
+-	Report an issue	Problem melden
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Schriften: Inter, Noto Serif und JetBrains Mono (SIL OFL 1.1).
+ 	just now	gerade eben
+ 	{n} s ago	vor {n} s
+@@ -496,8 +487,6 @@
+ 	A cut sequence with transitions, effects and music	Eine geschnittene Sequenz mit Übergängen, Effekten und Musik
+ 	Bars and Tone	Farbbalken und Ton
+ 	SMPTE HD bars with 1 kHz reference tone	SMPTE-HD-Farbbalken mit 1-kHz-Referenzton
+-	Community	Community
+-	Join us on Discord	Komm zu uns auf Discord
+ 	OMF Export Settings	OMF-Exporteinstellungen
+ 	AAF Export Settings	AAF-Exporteinstellungen
+ 	OMF Title:	OMF-Titel:
+@@ -3619,7 +3608,6 @@
+ 	Opens in your web browser: {url}	Wird in deinem Webbrowser geöffnet: {url}
+ 	Saves this session's log and shows it in your file manager.	Speichert das Protokoll dieser Sitzung und zeigt es in deinem Dateimanager.
+ 	Shows a report on this computer.	Zeigt einen Bericht über diesen Computer.
+-	Shows the version, community links and credits in a FilmCraft window.	Zeigt Version, Community-Links und Credits in einem FilmCraft-Fenster.
+ 	Couldn't open your web browser	Dein Webbrowser konnte nicht geöffnet werden
+ 	Open this address in your browser yourself:	Öffne diese Adresse selbst in deinem Browser:
+ 	Set Playhead	Abspielposition setzen
+diff --git a/crates/ui-egui/src/i18n/es.tsv b/crates/ui-egui/src/i18n/es.tsv
+index 0ae54859ec668d0db2ea1fbca4341bfa6c0d4edf..d86bbff16216fbb5a1cf02c4245b84295986315b 100644
+--- a/crates/ui-egui/src/i18n/es.tsv
++++ b/crates/ui-egui/src/i18n/es.tsv
+@@ -16,7 +16,7 @@
+ # Clean-room: every entry was written from the plain meaning of the English text using ordinary
+ # Spanish video-editing vocabulary (pista, cabezal, secuencia, bandeja, procesar…). No proprietary
+ # localisation resource, string table or product UI was consulted or copied; add entries the same
+-# way. Product and technology names (FilmCraft, ArtCraft, ProRes, LUFS…) keep their
++# way. Product and technology names (FilmCraft, ProRes, LUFS…) keep their
+ # spelling. "video" is written without an accent, as in the rest of this catalog.
+ 
+ 	About FilmCraft	Acerca de FilmCraft
+@@ -45,7 +45,6 @@
+ 	Apply Default Transitions to Selection	Aplicar transiciones predeterminadas a la selección
+ 	Apply Video Transition	Aplicar transición de video
+ 	Arrange	Organizar
+-	ArtCraft Website	Sitio web de ArtCraft
+ 	Assembly	Ensamblaje
+ 	Attach Proxies…	Adjuntar proxies…
+ 	Audio Channels…	Canales de audio…
+@@ -144,7 +143,6 @@
+ 	Fill frame	Rellenar fotograma
+ 	FilmCraft Help…	Ayuda de FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft en GitHub
+-	FilmCraft on getartcraft.com	FilmCraft en getartcraft.com
+ 	Find Next	Buscar siguiente
+ 	Find…	Buscar…
+ 	Fit	Ajustar
+@@ -190,7 +188,6 @@
+ 	Insert Frame Hold Segment	Insertar segmento de fotograma congelado
+ 	Install Motion Graphics Template…	Instalar plantilla de animación…
+ 	Interpret Footage…	Interpretar material…
+-	Join the ArtCraft Discord…	Únete al Discord de ArtCraft…
+ 	Keyboard Shortcuts…	Atajos de teclado…
+ 	Label	Etiqueta
+ 	Labels…	Etiquetas…
+@@ -284,7 +281,6 @@
+ 	Render Selection	Procesar selección
+ 	Replace Fonts in Projects…	Reemplazar fuentes en proyectos…
+ 	Replace With Clip	Reemplazar con clip
+-	Report an Issue…	Informar de un problema…
+ 	Reset All Parameters	Restablecer todos los parámetros
+ 	Reset Duration	Restablecer duración
+ 	Reset to Saved Layout	Restablecer al diseño guardado
+@@ -387,7 +383,6 @@
+ 	Master volume: use the Audio Track Mixer	Volumen maestro: usa el mezclador de pistas de audio
+ 	Search	Buscar
+ 	Quick Export	Exportación rápida
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Únete al Discord de ArtCraft (discord.gg/artcraft)
+ 	Cancel	Cancelar
+ 	OK	Aceptar
+ 	Interpret Footage	Interpretar material
+@@ -430,10 +425,6 @@
+ 	Delete Caption Track	Eliminar pista de subtítulos
+ 	Delete Empty Caption Tracks	Eliminar pistas de subtítulos vacías
+ 	Version {version}	Versión {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Un editor de video no lineal en Rust puro, desarrollado en sala limpia. Parte de la familia ArtCraft.
+-	Join the ArtCraft Discord	Únete al Discord de ArtCraft
+-	Source code on GitHub	Código fuente en GitHub
+-	Report an issue	Informar de un problema
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Fuentes: Inter, Noto Serif y JetBrains Mono (SIL OFL 1.1).
+ 	just now	ahora mismo
+ 	{n} s ago	hace {n} s
+@@ -474,8 +465,6 @@
+ 	A cut sequence with transitions, effects and music	Una secuencia montada con transiciones, efectos y música
+ 	Bars and Tone	Barras y tono
+ 	SMPTE HD bars with 1 kHz reference tone	Barras SMPTE HD con tono de referencia de 1 kHz
+-	Community	Comunidad
+-	Join us on Discord	Únete a nosotros en Discord
+ 	OMF Export Settings	Ajustes de exportación OMF
+ 	AAF Export Settings	Ajustes de exportación AAF
+ 	OMF Title:	Título OMF:
+@@ -3654,7 +3643,6 @@
+ 	Delete this preset	Eliminar este ajuste preestablecido
+ 	Saves this session's log and shows it in your file manager.	Guarda el registro de esta sesión y lo muestra en el explorador de archivos.
+ 	Shows a report on this computer.	Muestra un informe sobre este equipo.
+-	Shows the version, community links and credits in a FilmCraft window.	Muestra la versión, los enlaces de la comunidad y los créditos en una ventana de FilmCraft.
+ 	Couldn't open your web browser	No se pudo abrir el navegador web
+ 	Open this address in your browser yourself:	Abre esta dirección tú mismo en el navegador:
+ # View > Reset Interface Zoom (#2253).
+diff --git a/crates/ui-egui/src/i18n/fr.tsv b/crates/ui-egui/src/i18n/fr.tsv
+index 72e31352022492d2d8e1f66e3769a584459b0d6b..674a66af1f3b96c855f6c500f87659e5ca53940c 100644
+--- a/crates/ui-egui/src/i18n/fr.tsv
++++ b/crates/ui-egui/src/i18n/fr.tsv
+@@ -5,7 +5,7 @@
+ # French video-editing vocabulary. No proprietary localisation resource, string table or product UI
+ # was consulted or copied; add entries the same way. Commands use the infinitive ("Enregistrer
+ # sous…"), messages address the user as "vous", and labels use French sentence case. Product,
+-# format and technology names (FilmCraft, ArtCraft, ProRes, LUFS, EDL, AAF…) keep their
++# format and technology names (FilmCraft, ProRes, LUFS, EDL, AAF…) keep their
+ # spelling. French spacing: a space before ":", ";", "?" and "!". This catalog has the same entries
+ # as `es.tsv` plus the native macOS Settings menu; strings added later show in English until they
+ # are translated. A native-speaker review is welcome.
+@@ -43,7 +43,6 @@
+ 	Apply Default Transitions to Selection	Appliquer les transitions par défaut à la sélection
+ 	Apply Video Transition	Appliquer une transition vidéo
+ 	Arrange	Disposition
+-	ArtCraft Website	Site web d'ArtCraft
+ 	Assembly	Assemblage
+ 	Attach Proxies…	Associer des proxys…
+ 	Audio Channels…	Canaux audio…
+@@ -142,7 +141,6 @@
+ 	Fill frame	Remplir l'image
+ 	FilmCraft Help…	Aide de FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft sur GitHub
+-	FilmCraft on getartcraft.com	FilmCraft sur getartcraft.com
+ 	Find Next	Rechercher le suivant
+ 	Find…	Rechercher…
+ 	Fit	Adapter
+@@ -185,7 +183,6 @@
+ 	Insert Frame Hold Segment	Insérer un segment d'image figée
+ 	Install Motion Graphics Template…	Installer un modèle d'animation graphique…
+ 	Interpret Footage…	Interpréter le métrage…
+-	Join the ArtCraft Discord…	Rejoindre le Discord d'ArtCraft…
+ 	Keyboard Shortcuts…	Raccourcis clavier…
+ 	Label	Étiquette
+ 	Labels…	Étiquettes…
+@@ -279,7 +276,6 @@
+ 	Render Selection	Effectuer le rendu de la sélection
+ 	Replace Fonts in Projects…	Remplacer les polices dans les projets…
+ 	Replace With Clip	Remplacer par le clip
+-	Report an Issue…	Signaler un problème…
+ 	Reset All Parameters	Réinitialiser tous les paramètres
+ 	Reset Duration	Réinitialiser la durée
+ 	Reset to Saved Layout	Réinitialiser la disposition enregistrée
+@@ -381,7 +377,6 @@
+ 	Master volume: use the Audio Track Mixer	Volume principal : utilisez le Mixeur de pistes audio
+ 	Search	Rechercher
+ 	Quick Export	Exportation rapide
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Rejoindre le Discord d'ArtCraft (discord.gg/artcraft)
+ 	Cancel	Annuler
+ 	OK	OK
+ 	Interpret Footage	Interpréter le métrage
+@@ -424,10 +419,6 @@
+ 	Delete Caption Track	Supprimer la piste de sous-titres
+ 	Delete Empty Caption Tracks	Supprimer les pistes de sous-titres vides
+ 	Version {version}	Version {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Un éditeur vidéo non linéaire en pur Rust, conçu en salle blanche. Membre de la famille ArtCraft.
+-	Join the ArtCraft Discord	Rejoindre le Discord d'ArtCraft
+-	Source code on GitHub	Code source sur GitHub
+-	Report an issue	Signaler un problème
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Polices : Inter, Noto Serif et JetBrains Mono (SIL OFL 1.1).
+ 	just now	à l'instant
+ 	{n} s ago	il y a {n} s
+@@ -468,8 +459,6 @@
+ 	A cut sequence with transitions, effects and music	Une séquence montée avec transitions, effets et musique
+ 	Bars and Tone	Barres et tonalité
+ 	SMPTE HD bars with 1 kHz reference tone	Barres SMPTE HD avec tonalité de référence à 1 kHz
+-	Community	Communauté
+-	Join us on Discord	Rejoignez-nous sur Discord
+ 	OMF Export Settings	Paramètres d'exportation OMF
+ 	AAF Export Settings	Paramètres d'exportation AAF
+ 	OMF Title:	Titre OMF :
+@@ -3716,7 +3705,6 @@
+ 	Opens in your web browser: {url}	S'ouvre dans votre navigateur : {url}
+ 	Saves this session's log and shows it in your file manager.	Enregistre le journal de cette session et l'affiche dans votre gestionnaire de fichiers.
+ 	Shows a report on this computer.	Affiche un rapport sur cet ordinateur.
+-	Shows the version, community links and credits in a FilmCraft window.	Affiche la version, les liens de la communauté et les crédits dans une fenêtre FilmCraft.
+ 	Couldn't open your web browser	Impossible d'ouvrir votre navigateur
+ 	Open this address in your browser yourself:	Ouvrez vous-même cette adresse dans votre navigateur :
+ 	Delete Redoable Actions	Supprimer les actions rétablissables
+diff --git a/crates/ui-egui/src/i18n/hi.tsv b/crates/ui-egui/src/i18n/hi.tsv
+index fa9324901b56618ddd7d00724c8dccd1fd3082a8..870efffa4cb0813b0e787d120bb623061ec2bd99 100644
+--- a/crates/ui-egui/src/i18n/hi.tsv
++++ b/crates/ui-egui/src/i18n/hi.tsv
+@@ -70,7 +70,6 @@
+ 	59.94 fps Drop-Frame	59.94 fps बूँद-फ़्रेम
+ 	59.94 fps Non Drop-Frame	59.94 fps नॉन बूँद-फ़्रेम
+ 	A boxed label with a round pointer; move the label and the pointer follows.	गोल पॉइंटर वाला बॉक्स लेबल; लेबल हिलाने पर पॉइंटर साथ चलता है।
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	एक क्लीन-रूम, शुद्ध Rust नॉन-लिनियर वीडियो एडिटर। ArtCraft परिवार का हिस्सा।
+ 	A cut sequence with transitions, effects and music	ट्रांज़िशन, इफ़ेक्ट और संगीत वाली कटी सीक्वेंस
+ 	A file dialog is already open	फ़ाइल डायलॉग है पहले से खोलें
+ 	A news-style line that crawls in from the right and leaves at the left.	समाचार जैसी पंक्ति जो दाईं ओर से आती है और बाईं ओर निकल जाती है।
+@@ -256,7 +255,6 @@
+ 	Apply to Selected Clips	चयनित क्लिप्स पर लागू करें
+ 	Are you sure you want to discard your changes to '{file}'?	क्या आप '{file}' के बदलाव छोड़ना चाहते हैं?
+ 	Arrange	व्यवस्थित करें
+-	ArtCraft Website	ArtCraft वेबसाइट
+ 	As Shot	जैसा शूट हुआ
+ 	As shot: {temperature} K, tint {tint}	जैसा शूट हुआ: {temperature} K, टिंट {tint}
+ 	Aspect	आस्पेक्ट
+@@ -716,7 +714,6 @@
+ 	Comment Marker	टिप्पणी मार्कर
+ 	Comments:	टिप्पणियाँ:
+ 	Commits	कमिट
+-	Community	समुदाय
+ 	Company	कंपनी
+ 	Comparison	तुलना
+ 	Comparison View	तुलना व्यू
+@@ -1254,7 +1251,6 @@
+ 	FilmCraft hit an error	FilmCraft हिट त्रुटि
+ 	FilmCraft keeps the rest of the RAM free for other applications.	FilmCraft बाकी RAM अन्य ऐप्लिकेशन के लिए खाली रखता है।
+ 	FilmCraft on GitHub	FilmCraft चालू GitHub
+-	FilmCraft on getartcraft.com	FilmCraft, getartcraft.com पर
+ 	FilmCraft quit unexpectedly while “{name}” had unsaved changes.	“{name}” में बिना सहेजे बदलाव थे और FilmCraft अचानक बंद हो गया।
+ 	FilmCraft was closed while “{name}” had unsaved changes.	“{name}” में बिना सहेजे बदलाव थे और FilmCraft बंद कर दिया गया।
+ 	FilmCraft {version} is currently the newest version available.	FilmCraft {version} अभी उपलब्ध सबसे नया संस्करण है।
+@@ -1681,10 +1677,6 @@
+ 	Japanese	जापानी
+ 	JetBrains Mono	JetBrains मोनो
+ 	Join Through Edits	जोड़ें आर-पार संपादन
+-	Join the ArtCraft Discord	ArtCraft Discord से जुड़ें
+-	Join the ArtCraft Discord (discord.gg/artcraft)	ArtCraft Discord से जुड़ें (discord.gg/artcraft)
+-	Join the ArtCraft Discord…	जोड़ें ArtCraft Discord…
+-	Join us on Discord	जोड़ें हमें चालू Discord
+ 	Justify	जस्टिफ़ाई
+ 	Kaleidoscope	कैलिडोस्कोप
+ 	Keep Existing Settings	रखें मौजूदा सेटिंग्स
+@@ -2678,8 +2670,6 @@
+ 	Replace:	बदलें:
+ 	Replaced {n} font uses	{n} फ़ॉन्ट उपयोग बदले गए
+ 	Replicate	दोहराएँ
+-	Report an Issue…	रिपोर्ट अंक…
+-	Report an issue	रिपोर्ट अंक
+ 	Reset	रीसेट करें
+ 	Reset All Parameters	रीसेट करें सभी पैरामीटर
+ 	Reset Duration	रीसेट करें अवधि
+@@ -3014,7 +3004,6 @@
+ 	Show/Hide Tracks…	ट्रैक्स दिखाएँ/छिपाएँ…
+ 	Show:	दिखाएँ:
+ 	Shows a report on this computer.	इस कंप्यूटर की रिपोर्ट दिखाता है।
+-	Shows the version, community links and credits in a FilmCraft window.	FilmCraft विंडो में संस्करण, समुदाय लिंक और क्रेडिट दिखाता है।
+ 	Shrink	छोटा करें
+ 	Shutter Angle	शटर कोण
+ 	Shuttle Left	शटल बाएँ
+@@ -3104,7 +3093,6 @@
+ 	Source Text	स्रोत टेक्स्ट
+ 	Source Timecode	स्रोत टाइमकोड
+ 	Source channels the selected audio clips play:	चुनी ऑडियो क्लिप जिन स्रोत चैनलों पर चलती हैं:
+-	Source code on GitHub	स्रोत कोड चालू GitHub
+ 	Source · {name}	स्रोत · {name}
+ 	Source:	स्रोत:
+ 	Source: {name}	स्रोत: {name}
+diff --git a/crates/ui-egui/src/i18n/id.tsv b/crates/ui-egui/src/i18n/id.tsv
+index 04aed2676fbcc428365ac73d759007d77f0b274c..292e29828dd4cf28a5d9376f3ff5656bec400da0 100644
+--- a/crates/ui-egui/src/i18n/id.tsv
++++ b/crates/ui-egui/src/i18n/id.tsv
+@@ -6,7 +6,7 @@
+ # string table or product UI was consulted or copied; add entries the same way. Commands use the
+ # base verb ("Simpan Sebagai…", "Tambah Penanda"), messages address the user as "Anda", and menu
+ # labels keep the title case of the English source. Product, format and technology names
+-# (FilmCraft, ArtCraft, ProRes, LUFS, EDL, AAF…) keep their spelling, and common loanwords
++# (FilmCraft, ProRes, LUFS, EDL, AAF…) keep their spelling, and common loanwords
+ # of the trade (render, preset, mixer, gain, ripple, roll, slip, slide, snap, scrub, offline) stay
+ # as they are. Decimal fractions in descriptions use a comma (29,97 fps). This catalog has the same
+ # entries as `es.tsv` plus the native macOS Settings menu; strings added later show in English until
+@@ -48,7 +48,6 @@
+ 	Apply Default Transitions to Selection	Terapkan Transisi Bawaan ke Pilihan
+ 	Apply Video Transition	Terapkan Transisi Video
+ 	Arrange	Susun
+-	ArtCraft Website	Situs Web ArtCraft
+ 	Assembly	Perakitan
+ 	Attach Proxies…	Lampirkan Proksi…
+ 	Audio Channels…	Kanal Audio…
+@@ -147,7 +146,6 @@
+ 	Fill frame	Isi bingkai
+ 	FilmCraft Help…	Bantuan FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft di GitHub
+-	FilmCraft on getartcraft.com	FilmCraft di getartcraft.com
+ 	Find Next	Cari Berikutnya
+ 	Find…	Cari…
+ 	Fit	Pas
+@@ -190,7 +188,6 @@
+ 	Insert Frame Hold Segment	Sisipkan Segmen Tahan Bingkai
+ 	Install Motion Graphics Template…	Pasang Templat Grafis Gerak…
+ 	Interpret Footage…	Interpretasikan Rekaman…
+-	Join the ArtCraft Discord…	Gabung ke Discord ArtCraft…
+ 	Keyboard Shortcuts…	Pintasan Keyboard…
+ 	Label	Label
+ 	Labels…	Label…
+@@ -284,7 +281,6 @@
+ 	Render Selection	Render Pilihan
+ 	Replace Fonts in Projects…	Ganti Font di Proyek…
+ 	Replace With Clip	Ganti dengan Klip
+-	Report an Issue…	Laporkan Masalah…
+ 	Reset All Parameters	Atur Ulang Semua Parameter
+ 	Reset Duration	Atur Ulang Durasi
+ 	Reset to Saved Layout	Kembalikan ke Tata Letak Tersimpan
+@@ -386,7 +382,6 @@
+ 	Master volume: use the Audio Track Mixer	Volume master: gunakan Mixer Trek Audio
+ 	Search	Cari
+ 	Quick Export	Ekspor Cepat
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Gabung ke Discord ArtCraft (discord.gg/artcraft)
+ 	Cancel	Batal
+ 	OK	OK
+ 	Interpret Footage	Interpretasikan Rekaman
+@@ -429,10 +424,6 @@
+ 	Delete Caption Track	Hapus Trek Takarir
+ 	Delete Empty Caption Tracks	Hapus Trek Takarir Kosong
+ 	Version {version}	Versi {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Editor video non-linear clean-room berbahasa Rust murni. Bagian dari keluarga ArtCraft.
+-	Join the ArtCraft Discord	Gabung ke Discord ArtCraft
+-	Source code on GitHub	Kode sumber di GitHub
+-	Report an issue	Laporkan masalah
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Font: Inter, Noto Serif dan JetBrains Mono (SIL OFL 1.1).
+ 	just now	baru saja
+ 	{n} s ago	{n} dtk lalu
+@@ -473,8 +464,6 @@
+ 	A cut sequence with transitions, effects and music	Sekuens yang sudah dipotong dengan transisi, efek, dan musik
+ 	Bars and Tone	Bar dan Nada
+ 	SMPTE HD bars with 1 kHz reference tone	Bar SMPTE HD dengan nada referensi 1 kHz
+-	Community	Komunitas
+-	Join us on Discord	Bergabunglah dengan kami di Discord
+ 	OMF Export Settings	Pengaturan Ekspor OMF
+ 	AAF Export Settings	Pengaturan Ekspor AAF
+ 	OMF Title:	Judul OMF:
+diff --git a/crates/ui-egui/src/i18n/it.tsv b/crates/ui-egui/src/i18n/it.tsv
+index 856db95b474e559eb0e4268482936414b6fc081b..8816aacd4b87b8a61e14f1b3865ed7f767db634c 100644
+--- a/crates/ui-egui/src/i18n/it.tsv
++++ b/crates/ui-egui/src/i18n/it.tsv
+@@ -11,7 +11,7 @@
+ # Italian video-editing vocabulary (traccia, indicatore di riproduzione, sequenza, raccoglitore,
+ # attacco/stacco, fotogramma chiave, rendering…). No proprietary localisation resource, string
+ # table or product UI was consulted or copied, and no other FilmCraft catalog was translated from;
+-# add entries the same way. Product, technology and format names (FilmCraft, ArtCraft,
++# add entries the same way. Product, technology and format names (FilmCraft,
+ # ProRes, LUFS, H.264…) keep their spelling, as do key-cap names (Shift, Alt, Ctrl, Cmd, Opt, Esc).
+ # Commands are imperatives addressed with "tu"; decimals use a comma (29,97 fps).
+ 
+@@ -41,7 +41,6 @@
+ 	Apply Default Transitions to Selection	Applica transizioni predefinite alla selezione
+ 	Apply Video Transition	Applica transizione video
+ 	Arrange	Disponi
+-	ArtCraft Website	Sito web di ArtCraft
+ 	Assembly	Assemblaggio
+ 	Attach Proxies…	Associa proxy…
+ 	Audio Channels…	Canali audio…
+@@ -140,7 +139,6 @@
+ 	Fill frame	Riempi il fotogramma
+ 	FilmCraft Help…	Guida di FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft su GitHub
+-	FilmCraft on getartcraft.com	FilmCraft su getartcraft.com
+ 	Find Next	Trova successivo
+ 	Find…	Trova…
+ 	Fit	Adatta
+@@ -183,7 +181,6 @@
+ 	Insert Frame Hold Segment	Inserisci segmento di fermo immagine
+ 	Install Motion Graphics Template…	Installa modello di grafica animata…
+ 	Interpret Footage…	Interpreta metraggio…
+-	Join the ArtCraft Discord…	Unisciti al Discord di ArtCraft…
+ 	Keyboard Shortcuts…	Scorciatoie da tastiera…
+ 	Label	Etichetta
+ 	Labels…	Etichette…
+@@ -274,7 +271,6 @@
+ 	Render Selection	Esegui rendering selezione
+ 	Replace Fonts in Projects…	Sostituisci font nei progetti…
+ 	Replace With Clip	Sostituisci con clip
+-	Report an Issue…	Segnala un problema…
+ 	Reset All Parameters	Reimposta tutti i parametri
+ 	Reset Duration	Reimposta durata
+ 	Reset to Saved Layout	Ripristina layout salvato
+@@ -376,7 +372,6 @@
+ 	Master volume: use the Audio Track Mixer	Volume master: usa il Mixer tracce audio
+ 	Search	Cerca
+ 	Quick Export	Esportazione rapida
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Unisciti al Discord di ArtCraft (discord.gg/artcraft)
+ 	Cancel	Annulla
+ 	OK	OK
+ 	Interpret Footage	Interpreta metraggio
+@@ -419,10 +414,6 @@
+ 	Delete Caption Track	Elimina traccia sottotitoli
+ 	Delete Empty Caption Tracks	Elimina tracce sottotitoli vuote
+ 	Version {version}	Versione {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Un editor video non lineare clean-room, interamente in Rust. Parte della famiglia ArtCraft.
+-	Join the ArtCraft Discord	Unisciti al Discord di ArtCraft
+-	Source code on GitHub	Codice sorgente su GitHub
+-	Report an issue	Segnala un problema
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Font: Inter, Noto Serif e JetBrains Mono (SIL OFL 1.1).
+ 	just now	proprio ora
+ 	{n} s ago	{n} s fa
+@@ -463,8 +454,6 @@
+ 	A cut sequence with transitions, effects and music	Una sequenza montata con transizioni, effetti e musica
+ 	Bars and Tone	Barre e tono
+ 	SMPTE HD bars with 1 kHz reference tone	Barre SMPTE HD con tono di riferimento a 1 kHz
+-	Community	Community
+-	Join us on Discord	Unisciti a noi su Discord
+ 	OMF Export Settings	Impostazioni di esportazione OMF
+ 	AAF Export Settings	Impostazioni di esportazione AAF
+ 	OMF Title:	Titolo OMF:
+@@ -3631,7 +3620,6 @@
+ 	MXF export writes integer PCM only	L'esportazione MXF scrive solo PCM intero
+ 	Saves this session's log and shows it in your file manager.	Salva il registro di questa sessione e lo mostra nel gestore file.
+ 	Shows a report on this computer.	Mostra un rapporto su questo computer.
+-	Shows the version, community links and credits in a FilmCraft window.	Mostra la versione, i link della community e i riconoscimenti in una finestra di FilmCraft.
+ 	Couldn't open your web browser	Impossibile aprire il browser web
+ 	Open this address in your browser yourself:	Apri tu questo indirizzo nel browser:
+ # View > Reset Interface Zoom (#2253).
+diff --git a/crates/ui-egui/src/i18n/ja.tsv b/crates/ui-egui/src/i18n/ja.tsv
+index 99bc47129e74e129eec0c3084c437ab0b359e9cc..2445ab149f089b4bd250f25036f73c8d55e0b047 100644
+--- a/crates/ui-egui/src/i18n/ja.tsv
++++ b/crates/ui-egui/src/i18n/ja.tsv
+@@ -5,7 +5,7 @@
+ # Clean-room: every entry was written from the plain meaning of the English text using ordinary
+ # Japanese computing and video-editing vocabulary (クリップ, シーケンス, トラック, 再生ヘッド, ぼかし ...). No
+ # proprietary localisation resource, string table or product UI was consulted or copied; add entries
+-# the same way. Product and technology names (FilmCraft, ArtCraft, ProRes, LUFS ...) keep
++# the same way. Product and technology names (FilmCraft, ProRes, LUFS ...) keep
+ # their spelling.
+ #
+ # House style, so new entries read like the rest:
+@@ -48,7 +48,6 @@
+ 	Apply Default Transitions to Selection	選択範囲に既定のトランジションを適用
+ 	Apply Video Transition	ビデオトランジションを適用
+ 	Arrange	重ね順
+-	ArtCraft Website	ArtCraft の Web サイト
+ 	Assembly	アセンブリ
+ 	Attach Proxies…	プロキシを関連付け…
+ 	Audio Channels…	オーディオチャンネル…
+@@ -147,7 +146,6 @@
+ 	Fill frame	フレームを埋める
+ 	FilmCraft Help…	FilmCraft ヘルプ…
+ 	FilmCraft on GitHub	GitHub の FilmCraft
+-	FilmCraft on getartcraft.com	getartcraft.com の FilmCraft
+ 	Find Next	次を検索
+ 	Find…	検索…
+ 	Fit	合わせる
+@@ -193,7 +191,6 @@
+ 	Insert Frame Hold Segment	フレームホールドセグメントを挿入
+ 	Install Motion Graphics Template…	モーショングラフィックステンプレートをインストール…
+ 	Interpret Footage…	素材を解釈…
+-	Join the ArtCraft Discord…	ArtCraft の Discord に参加…
+ 	Keyboard Shortcuts…	キーボードショートカット…
+ 	Label	ラベル
+ 	Labels…	ラベル…
+@@ -286,7 +283,6 @@
+ 	Render Selection	選択範囲をレンダリング
+ 	Replace Fonts in Projects…	プロジェクト内のフォントを置換…
+ 	Replace With Clip	クリップで置換
+-	Report an Issue…	問題を報告…
+ 	Reset All Parameters	すべてのパラメーターをリセット
+ 	Reset Duration	長さをリセット
+ 	Reset to Saved Layout	保存したレイアウトにリセット
+@@ -389,7 +385,6 @@
+ 	Master volume: use the Audio Track Mixer	マスター音量はオーディオトラックミキサーで調整してください
+ 	Search	検索
+ 	Quick Export	クイック書き出し
+-	Join the ArtCraft Discord (discord.gg/artcraft)	ArtCraft の Discord に参加 (discord.gg/artcraft)
+ 	Cancel	キャンセル
+ 	OK	OK
+ 	Interpret Footage	素材を解釈
+@@ -428,10 +423,6 @@
+ 	Delete Audio Tracks	オーディオトラックを削除する
+ 	All Empty Tracks	すべての空のトラック
+ 	Version {version}	バージョン {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Rust だけで書かれた、クリーンルーム設計のノンリニアビデオ編集ソフトです。ArtCraft ファミリーの一員です。
+-	Join the ArtCraft Discord	ArtCraft の Discord に参加
+-	Source code on GitHub	GitHub のソースコード
+-	Report an issue	問題を報告
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0。フォント: Inter、Noto Serif、JetBrains Mono (SIL OFL 1.1)。
+ 	just now	たった今
+ 	{n} s ago	{n} 秒前
+@@ -472,8 +463,6 @@
+ 	A cut sequence with transitions, effects and music	トランジション、エフェクト、音楽を含む編集済みのシーケンス
+ 	Bars and Tone	カラーバーとトーン
+ 	SMPTE HD bars with 1 kHz reference tone	1 kHz 基準トーン付きの SMPTE HD カラーバー
+-	Community	コミュニティ
+-	Join us on Discord	Discord に参加
+ 	OMF Export Settings	OMF 書き出し設定
+ 	AAF Export Settings	AAF 書き出し設定
+ 	OMF Title:	OMF タイトル:
+@@ -3657,7 +3646,6 @@
+ 	Delete this preset	このプリセットを削除
+ 	Saves this session's log and shows it in your file manager.	このセッションのログを保存し、ファイルマネージャーで表示します。
+ 	Shows a report on this computer.	このコンピューターのレポートを表示します。
+-	Shows the version, community links and credits in a FilmCraft window.	バージョン、コミュニティへのリンク、クレジットを FilmCraft のウィンドウに表示します。
+ 	Looks for a newer FilmCraft release and offers to update.	FilmCraft の新しいリリースを確認し、アップデートを提案します。
+ 	Couldn't open your web browser	ウェブブラウザーを開けませんでした
+ 	Open this address in your browser yourself:	このアドレスをご自身でブラウザーで開いてください：
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 0fd294ee07c94d9ed3413114724513859ea19df6..e9db2ba8bcc7fdef71736d1fd6270f9ff1fd3dab 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5,7 +5,7 @@
+ # Clean-room: every entry was written from the plain meaning of the English text using ordinary
+ # Korean video-editing vocabulary (시퀀스, 타임라인, 트랙, 클립, 재생 헤드, 빈, 렌더, 내보내기…). No
+ # proprietary localisation resource, string table or product UI was consulted or copied; add entries
+-# the same way. Product and technology names (FilmCraft, ArtCraft, ProRes, LUFS…) keep their
++# the same way. Product and technology names (FilmCraft, ProRes, LUFS…) keep their
+ # spelling. Hangul is drawn with an installed system font (Malgun Gothic, Apple SD Gothic Neo, Noto
+ # Sans CJK KR…, see cjk.rs); native-speaker review welcome.
+ 
+@@ -63,7 +63,6 @@
+ 	59.94 fps Drop-Frame	59.94 fps 드롭 프레임
+ 	59.94 fps Non Drop-Frame	59.94 fps 논드롭 프레임
+ 	A boxed label with a round pointer; move the label and the pointer follows.	둥근 포인터가 있는 상자 레이블. 레이블을 옮기면 포인터가 따라갑니다.
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	클린룸 방식의 순수 Rust 비선형 비디오 편집기. ArtCraft 제품군의 일부입니다.
+ 	A cut sequence with transitions, effects and music	전환, 효과, 음악이 포함된 편집 시퀀스
+ 	A file dialog is already open	파일 대화상자가 이미 열려 있습니다
+ 	A news-style line that crawls in from the right and leaves at the left.	오른쪽에서 흘러 들어와 왼쪽으로 사라지는 뉴스형 자막.
+@@ -236,7 +235,6 @@
+ 	“{file}” already exists in “{folder}”. Do you want to replace it?	“{folder}”에 “{file}” 파일이 이미 있습니다. 바꿀까요?
+ 	Replace	바꾸기
+ 	Arrange	배치
+-	ArtCraft Website	ArtCraft 웹사이트
+ 	ASC CDL	ASC CDL
+ 	Aspect	종횡비
+ 	Assembly	어셈블리
+@@ -673,7 +671,6 @@
+ 	Comment	주석
+ 	Comments:	설명:
+ 	Commits	커밋
+-	Community	커뮤니티
+ 	Company	회사
+ 	Comparison	비교
+ 	Comparison View	비교 보기
+@@ -1171,7 +1168,6 @@
+ 	FilmCraft Help…	FilmCraft 도움말…
+ 	FilmCraft hit an error	FilmCraft 오류 발생
+ 	FilmCraft keeps the rest of the RAM free for other applications.	FilmCraft는 나머지 RAM을 다른 앱용으로 비워 둡니다.
+-	FilmCraft on getartcraft.com	getartcraft.com의 FilmCraft
+ 	FilmCraft on GitHub	GitHub의 FilmCraft
+ 	FilmCraft Project	FilmCraft 프로젝트
+ 	FilmCraft quit unexpectedly while “{name}” had unsaved changes.	“{name}”의 변경 사항을 저장하지 않은 채 FilmCraft가 비정상 종료되었습니다.
+@@ -1587,11 +1583,7 @@
+ 	Italian	이탈리아어
+ 	Japanese	일본어
+ 	JetBrains Mono	JetBrains Mono
+-	Join the ArtCraft Discord	ArtCraft Discord 참여
+-	Join the ArtCraft Discord (discord.gg/artcraft)	ArtCraft Discord 참여(discord.gg/artcraft)
+-	Join the ArtCraft Discord…	ArtCraft Discord 참여…
+ 	Join Through Edits	통과 편집 결합
+-	Join us on Discord	Discord 참여하기
+ 	JPEG	JPEG
+ 	JPEG Sequence	JPEG 시퀀스
+ 	just now	방금
+@@ -2547,8 +2539,6 @@
+ 	Replace:	바꾸기:
+ 	Replaced {n} font uses	글꼴 사용 {n}곳 바꿈
+ 	Replicate	복제
+-	Report an issue	문제 신고
+-	Report an Issue…	문제 신고…
+ 	Reset	재설정
+ 	Reset All Parameters	모든 매개변수 재설정
+ 	Reset Duration	지속 시간 재설정
+@@ -2951,7 +2941,6 @@
+ 	Sort Order	정렬 순서
+ 	Source	소스
+ 	Source channels the selected audio clips play:	선택한 오디오 클립이 재생할 소스 채널:
+-	Source code on GitHub	GitHub 소스 코드
+ 	Source In/Out	소스 시작/끝
+ 	Source Play/Stop	소스 재생/정지
+ 	Source Point	소스 지점
+@@ -3609,7 +3598,6 @@
+ 	MXF export writes integer PCM only	MXF 내보내기는 정수 PCM만 기록합니다
+ 	Saves this session's log and shows it in your file manager.	이 세션의 로그를 저장하고 파일 관리자에서 보여 줍니다.
+ 	Shows a report on this computer.	이 컴퓨터에 대한 보고서를 보여 줍니다.
+-	Shows the version, community links and credits in a FilmCraft window.	FilmCraft 창에 버전, 커뮤니티 링크, 제작진을 보여 줍니다.
+ 	Couldn't open your web browser	웹 브라우저를 열 수 없습니다
+ 	Open this address in your browser yourself:	이 주소를 브라우저에서 직접 여세요:
+ # Clip ▸ Source Settings… for camera raw footage (#1065)
+@@ -3752,3 +3740,5 @@
+ 	{added} added to the export queue	{added}개를 내보내기 대기열에 추가함
+ 	{added} added to the export queue, {skipped} skipped: {details}	{added}개를 내보내기 대기열에 추가함, {skipped}개 건너뜀: {details}
+ 	bin must be a Project bin id, not {value}	빈에는 프로젝트 빈 ID를 지정해야 합니다({value}은(는) 사용할 수 없음)
++	A non-linear video editor. Based on FilmCraft, dual-licensed MIT OR Apache-2.0.	비선형 비디오 편집기. FilmCraft(MIT OR Apache-2.0)를 바탕으로 만들었습니다.
++	Shows the version and the project this app is based on.	버전과, 이 앱의 바탕이 된 프로젝트를 표시합니다.
+diff --git a/crates/ui-egui/src/i18n/pl.tsv b/crates/ui-egui/src/i18n/pl.tsv
+index e66cf2766e5632546590bdcbe48cdc5a856f6bcd..f6061f65752dcf021906a9cff4de51749e4d488a 100644
+--- a/crates/ui-egui/src/i18n/pl.tsv
++++ b/crates/ui-egui/src/i18n/pl.tsv
+@@ -5,7 +5,7 @@
+ # Polish video-editing vocabulary. No proprietary localisation resource, string table or product UI
+ # was consulted or copied; add entries the same way. Drafted with AI assistance; not yet reviewed by
+ # a native speaker. Commands use the imperative ("Otwórz projekt…"), menus and panels are nouns.
+-# Product, format and feature names (FilmCraft, ArtCraft, ProRes, EDL, AAF…) keep their
++# Product, format and feature names (FilmCraft, ProRes, EDL, AAF…) keep their
+ # spelling. Counts are written count-neutral ("Klipy: {n}") so every Polish number reads right.
+ #
+ # Terms: track = ścieżka, bin = kosz, marker = znacznik, playhead = głowica, In/Out = punkt
+@@ -39,7 +39,6 @@
+ 	Apply Default Transitions to Selection	Zastosuj domyślne przejścia do zaznaczenia
+ 	Apply Video Transition	Zastosuj przejście wideo
+ 	Arrange	Rozmieść
+-	ArtCraft Website	Strona ArtCraft
+ 	Assembly	Montaż wstępny
+ 	Attach Proxies…	Dołącz proxy…
+ 	Audio Channels…	Kanały audio…
+@@ -134,7 +133,6 @@
+ 	Fill frame	Wypełnij klatkę
+ 	FilmCraft Help…	Pomoc FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft w serwisie GitHub
+-	FilmCraft on getartcraft.com	FilmCraft w getartcraft.com
+ 	Find Next	Znajdź następny
+ 	Find…	Znajdź…
+ 	Fit	Dopasuj
+@@ -177,7 +175,6 @@
+ 	Insert Frame Hold Segment	Wstaw segment stopklatki
+ 	Install Motion Graphics Template…	Zainstaluj szablon grafiki ruchomej…
+ 	Interpret Footage…	Interpretuj materiał…
+-	Join the ArtCraft Discord…	Dołącz do Discorda ArtCraft…
+ 	Keyboard Shortcuts…	Skróty klawiaturowe…
+ 	Label	Etykieta
+ 	Labels…	Etykiety…
+@@ -271,7 +268,6 @@
+ 	Render Selection	Renderuj zaznaczenie
+ 	Replace Fonts in Projects…	Zastąp czcionki w projektach…
+ 	Replace With Clip	Zastąp klipem
+-	Report an Issue…	Zgłoś problem…
+ 	Reset All Parameters	Resetuj wszystkie parametry
+ 	Reset Duration	Resetuj czas trwania
+ 	Reset to Saved Layout	Przywróć zapisany układ
+@@ -372,7 +368,6 @@
+ 	Master volume: use the Audio Track Mixer	Głośność główna: użyj miksera ścieżek audio
+ 	Search	Szukaj
+ 	Quick Export	Szybki eksport
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Dołącz do Discorda ArtCraft (discord.gg/artcraft)
+ 	Cancel	Anuluj
+ 	OK	OK
+ 	Interpret Footage	Interpretuj materiał
+@@ -415,10 +410,6 @@
+ 	Delete Caption Track	Usuń ścieżkę napisów
+ 	Delete Empty Caption Tracks	Usuń puste ścieżki napisów
+ 	Version {version}	Wersja {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Niezależnie stworzony nieliniowy edytor wideo w czystym Ruście. Część rodziny ArtCraft.
+-	Join the ArtCraft Discord	Dołącz do Discorda ArtCraft
+-	Source code on GitHub	Kod źródłowy w serwisie GitHub
+-	Report an issue	Zgłoś problem
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT LUB Apache-2.0. Czcionki: Inter, Noto Serif i JetBrains Mono (SIL OFL 1.1).
+ 	just now	przed chwilą
+ 	{n} s ago	{n} s temu
+@@ -456,8 +447,6 @@
+ 	A cut sequence with transitions, effects and music	Zmontowana sekwencja z przejściami, efektami i muzyką
+ 	Bars and Tone	Pasy i ton
+ 	SMPTE HD bars with 1 kHz reference tone	Pasy SMPTE HD z tonem odniesienia 1 kHz
+-	Community	Społeczność
+-	Join us on Discord	Dołącz do nas na Discordzie
+ 	OMF Export Settings	Ustawienia eksportu OMF
+ 	AAF Export Settings	Ustawienia eksportu AAF
+ 	OMF Title:	Tytuł OMF:
+@@ -3599,7 +3588,6 @@
+ 	Opens in your web browser: {url}	Otwiera w przeglądarce: {url}
+ 	Saves this session's log and shows it in your file manager.	Zapisuje dziennik tej sesji i pokazuje go w menedżerze plików.
+ 	Shows a report on this computer.	Pokazuje raport o tym komputerze.
+-	Shows the version, community links and credits in a FilmCraft window.	Pokazuje wersję, linki społeczności i współtwórców w oknie FilmCraft.
+ 	Couldn't open your web browser	Nie udało się otworzyć przeglądarki
+ 	Open this address in your browser yourself:	Otwórz ten adres w przeglądarce samodzielnie:
+ 	Hardware decoding: Auto uses the system's video decoder (VideoToolbox on macOS, Media Foundation on Windows, VA-API for H.264 and HEVC on Linux) for the streams it supports, and FilmCraft's own decoder for everything else or if the hardware fails. Media that is already open keeps its decoder until it is reopened.	Dekodowanie sprzętowe: Auto używa systemowego dekodera wideo (VideoToolbox w macOS, Media Foundation w Windows, VA-API dla H.264 i HEVC w Linuksie) dla obsługiwanych strumieni, a własnego dekodera FilmCraft dla pozostałych lub gdy sprzęt zawiedzie. Już otwarte multimedia zachowują swój dekoder do ponownego otwarcia.
+diff --git a/crates/ui-egui/src/i18n/pt-br.tsv b/crates/ui-egui/src/i18n/pt-br.tsv
+index 753de43087a7d311a690c2d510d14cf73634481c..471ca6d49358bfe9042a05fe2d5c1ab71ce6f6f2 100644
+--- a/crates/ui-egui/src/i18n/pt-br.tsv
++++ b/crates/ui-egui/src/i18n/pt-br.tsv
+@@ -5,7 +5,7 @@
+ # Brazilian Portuguese video-editing vocabulary. No proprietary localisation resource, string table
+ # or product UI was consulted or copied; add entries the same way. Commands use the infinitive
+ # ("Salvar como…"), instructions use the polite imperative ("Selecione um clipe…"), and labels use
+-# sentence case. Product, format and technology names (FilmCraft, ArtCraft, ProRes, LUFS,
++# sentence case. Product, format and technology names (FilmCraft, ProRes, LUFS,
+ # EDL, AAF…) keep their spelling; decimals in prose use a comma ("29,97 fps"). This catalog has the
+ # same entries as `es.tsv` plus the native macOS Settings menu; strings added later show in English
+ # until they are translated. A native-speaker review is welcome.
+@@ -45,7 +45,6 @@
+ 	Apply Default Transitions to Selection	Aplicar transições padrão à seleção
+ 	Apply Video Transition	Aplicar transição de vídeo
+ 	Arrange	Organizar
+-	ArtCraft Website	Site do ArtCraft
+ 	Assembly	Montagem
+ 	Attach Proxies…	Anexar proxies…
+ 	Audio Channels…	Canais de áudio…
+@@ -144,7 +143,6 @@
+ 	Fill frame	Preencher quadro
+ 	FilmCraft Help…	Ajuda do FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft no GitHub
+-	FilmCraft on getartcraft.com	FilmCraft no getartcraft.com
+ 	Find Next	Localizar próximo
+ 	Find…	Localizar…
+ 	Fit	Ajustar
+@@ -187,7 +185,6 @@
+ 	Insert Frame Hold Segment	Inserir segmento de quadro congelado
+ 	Install Motion Graphics Template…	Instalar modelo de gráficos de movimento…
+ 	Interpret Footage…	Interpretar clipes…
+-	Join the ArtCraft Discord…	Entre no Discord do ArtCraft…
+ 	Keyboard Shortcuts…	Atalhos de teclado…
+ 	Label	Rótulo
+ 	Labels…	Rótulos…
+@@ -281,7 +278,6 @@
+ 	Render Selection	Renderizar seleção
+ 	Replace Fonts in Projects…	Substituir fontes em projetos…
+ 	Replace With Clip	Substituir por clipe
+-	Report an Issue…	Relatar um problema…
+ 	Reset All Parameters	Redefinir todos os parâmetros
+ 	Reset Duration	Redefinir duração
+ 	Reset to Saved Layout	Redefinir para o layout salvo
+@@ -383,7 +379,6 @@
+ 	Master volume: use the Audio Track Mixer	Volume principal: use o misturador de faixas de áudio
+ 	Search	Pesquisar
+ 	Quick Export	Exportação rápida
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Entre no Discord do ArtCraft (discord.gg/artcraft)
+ 	Cancel	Cancelar
+ 	OK	OK
+ 	Interpret Footage	Interpretar clipes
+@@ -426,10 +421,6 @@
+ 	Delete Caption Track	Excluir faixa de legendas
+ 	Delete Empty Caption Tracks	Excluir faixas de legendas vazias
+ 	Version {version}	Versão {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Um editor de vídeo não linear em Rust puro, desenvolvido em sala limpa. Parte da família ArtCraft.
+-	Join the ArtCraft Discord	Entre no Discord do ArtCraft
+-	Source code on GitHub	Código-fonte no GitHub
+-	Report an issue	Relatar um problema
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Fontes: Inter, Noto Serif e JetBrains Mono (SIL OFL 1.1).
+ 	just now	agora mesmo
+ 	{n} s ago	há {n} s
+@@ -470,8 +461,6 @@
+ 	A cut sequence with transitions, effects and music	Uma sequência editada com transições, efeitos e música
+ 	Bars and Tone	Barras e tom
+ 	SMPTE HD bars with 1 kHz reference tone	Barras SMPTE HD com tom de referência de 1 kHz
+-	Community	Comunidade
+-	Join us on Discord	Junte-se a nós no Discord
+ 	OMF Export Settings	Configurações de exportação OMF
+ 	AAF Export Settings	Configurações de exportação AAF
+ 	OMF Title:	Título OMF:
+diff --git a/crates/ui-egui/src/i18n/ru.tsv b/crates/ui-egui/src/i18n/ru.tsv
+index 41c1bcf97ef91bd04d9bc7e9f71633d549e4aae1..e07ccc1c2e4b11f8a40fa4ff4619cb2e8e3afef8 100644
+--- a/crates/ui-egui/src/i18n/ru.tsv
++++ b/crates/ui-egui/src/i18n/ru.tsv
+@@ -30,7 +30,6 @@
+ 	Apply Default Transitions to Selection	Применить переходы по умолчанию к выделению
+ 	Apply Video Transition	Применить видеопереход
+ 	Arrange	Упорядочить
+-	ArtCraft Website	Веб-сайт ArtCraft
+ 	Assembly	Сборка
+ 	Attach Proxies…	Прикрепить прокси…
+ 	Audio Channels…	Аудиоканалы…
+@@ -125,7 +124,6 @@
+ 	Fill frame	Заполнить кадр
+ 	FilmCraft Help…	Справка FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft на GitHub
+-	FilmCraft on getartcraft.com	FilmCraft на getartcraft.com
+ 	Find Next	Найти далее
+ 	Find…	Найти…
+ 	Fit	Вписать
+@@ -168,7 +166,6 @@
+ 	Insert Frame Hold Segment	Вставить сегмент стоп-кадра
+ 	Install Motion Graphics Template…	Установить шаблон анимированной графики…
+ 	Interpret Footage…	Интерпретировать материал…
+-	Join the ArtCraft Discord…	Присоединиться к Discord ArtCraft…
+ 	Keyboard Shortcuts…	Сочетания клавиш…
+ 	Label	Метка
+ 	Labels…	Метки…
+@@ -262,7 +259,6 @@
+ 	Render Selection	Визуализировать выделение
+ 	Replace Fonts in Projects…	Заменить шрифты в проектах…
+ 	Replace With Clip	Заменить клипом
+-	Report an Issue…	Сообщить о проблеме…
+ 	Reset All Parameters	Сбросить все параметры
+ 	Reset Duration	Сбросить длительность
+ 	Reset to Saved Layout	Сбросить к сохранённому макету
+@@ -365,7 +361,6 @@
+ 	Master volume: use the Audio Track Mixer	Громкость мастера задаётся в микшере аудиодорожек
+ 	Search	Поиск
+ 	Quick Export	Быстрый экспорт
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Присоединиться к Discord ArtCraft (discord.gg/artcraft)
+ 	Cancel	Отмена
+ 	OK	ОК
+ 	Interpret Footage	Интерпретировать материал
+@@ -408,10 +403,6 @@
+ 	Delete Caption Track	Удалить дорожку субтитров
+ 	Delete Empty Caption Tracks	Удалить пустые дорожки субтитров
+ 	Version {version}	Версия {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Нелинейный видеоредактор на чистом Rust, созданный по принципу чистой комнаты. Часть семейства ArtCraft.
+-	Join the ArtCraft Discord	Присоединиться к Discord ArtCraft
+-	Source code on GitHub	Исходный код на GitHub
+-	Report an issue	Сообщить о проблеме
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Шрифты: Inter, Noto Serif и JetBrains Mono (SIL OFL 1.1).
+ 	just now	только что
+ 	{n} s ago	{n} с назад
+@@ -449,8 +440,6 @@
+ 	A cut sequence with transitions, effects and music	Смонтированная последовательность с переходами, эффектами и музыкой
+ 	Bars and Tone	Полосы и тон
+ 	SMPTE HD bars with 1 kHz reference tone	Полосы SMPTE HD с опорным тоном 1 кГц
+-	Community	Сообщество
+-	Join us on Discord	Присоединиться к нам в Discord
+ 	OMF Export Settings	Настройки экспорта OMF
+ 	AAF Export Settings	Настройки экспорта AAF
+ 	OMF Title:	Название OMF:
+@@ -3602,7 +3591,6 @@
+ 	Opens in your web browser: {url}	Откроется в браузере: {url}
+ 	Saves this session's log and shows it in your file manager.	Сохраняет журнал этого сеанса и показывает его в файловом менеджере.
+ 	Shows a report on this computer.	Показывает отчёт о компьютере.
+-	Shows the version, community links and credits in a FilmCraft window.	Показывает версию, ссылки сообщества и список участников в окне FilmCraft.
+ 	Couldn't open your web browser	Не удалось открыть браузер
+ 	Open this address in your browser yourself:	Этот адрес нужно открыть в браузере вручную:
+ 	Reset Interface Zoom	Сбросить масштаб интерфейса
+diff --git a/crates/ui-egui/src/i18n/sv.tsv b/crates/ui-egui/src/i18n/sv.tsv
+index 8b80acdd47ade018bb02d1193442148e0515cf27..1ea7a4dcfbae05303959a6d65acf9051af0dd065 100644
+--- a/crates/ui-egui/src/i18n/sv.tsv
++++ b/crates/ui-egui/src/i18n/sv.tsv
+@@ -11,7 +11,7 @@
+ # Swedish video-editing vocabulary (spår, spelmarkör, sekvens, bin, snitt, nyckelbildruta,
+ # undertext, rendera…). No proprietary localisation resource, string table or product UI was
+ # consulted or copied, and no other FilmCraft catalog was translated from; add entries the same
+-# way. Product, technology and format names (FilmCraft, ArtCraft, ProRes, LUFS, H.264…)
++# way. Product, technology and format names (FilmCraft, ProRes, LUFS, H.264…)
+ # keep their spelling, as do key-cap names (Shift, Alt, Ctrl, Cmd, Opt, Esc).
+ # Labels use sentence case; commands are imperatives; Delete = Radera, Remove = Ta bort,
+ # Clear = Rensa; decimals use a comma and frame rates are written bild/s (29,97 bild/s).
+@@ -42,7 +42,6 @@
+ 	Apply Default Transitions to Selection	Använd standardövergångar på markering
+ 	Apply Video Transition	Använd videoövergång
+ 	Arrange	Ordna
+-	ArtCraft Website	ArtCrafts webbplats
+ 	Assembly	Sammanställning
+ 	Attach Proxies…	Koppla proxyer…
+ 	Audio Channels…	Ljudkanaler…
+@@ -137,7 +136,6 @@
+ 	Fill frame	Fyll bildrutan
+ 	FilmCraft Help…	FilmCraft-hjälp…
+ 	FilmCraft on GitHub	FilmCraft på GitHub
+-	FilmCraft on getartcraft.com	FilmCraft på getartcraft.com
+ 	Find Next	Sök nästa
+ 	Find…	Sök…
+ 	Fit	Anpassa
+@@ -180,7 +178,6 @@
+ 	Insert Frame Hold Segment	Infoga frysbildssegment
+ 	Install Motion Graphics Template…	Installera rörlig grafik-mall…
+ 	Interpret Footage…	Tolka material…
+-	Join the ArtCraft Discord…	Gå med i ArtCraft på Discord…
+ 	Keyboard Shortcuts…	Kortkommandon…
+ 	Label	Etikett
+ 	Labels…	Etiketter…
+@@ -274,7 +271,6 @@
+ 	Render Selection	Rendera markering
+ 	Replace Fonts in Projects…	Ersätt typsnitt i projekt…
+ 	Replace With Clip	Ersätt med klipp
+-	Report an Issue…	Rapportera ett problem…
+ 	Reset All Parameters	Återställ alla parametrar
+ 	Reset Duration	Återställ längd
+ 	Reset to Saved Layout	Återställ till sparad layout
+@@ -375,7 +371,6 @@
+ 	Master volume: use the Audio Track Mixer	Huvudvolym: använd ljudspårsmixern
+ 	Search	Sök
+ 	Quick Export	Snabbexport
+-	Join the ArtCraft Discord (discord.gg/artcraft)	Gå med i ArtCraft på Discord (discord.gg/artcraft)
+ 	Cancel	Avbryt
+ 	OK	OK
+ 	Interpret Footage	Tolka material
+@@ -418,10 +413,6 @@
+ 	Delete Caption Track	Radera undertextspåret
+ 	Delete Empty Caption Tracks	Radera tomma undertextspår
+ 	Version {version}	Version {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	En icke-linjär videoredigerare i ren Rust, utvecklad enligt clean room-metoden. En del av ArtCraft-familjen.
+-	Join the ArtCraft Discord	Gå med i ArtCraft på Discord
+-	Source code on GitHub	Källkod på GitHub
+-	Report an issue	Rapportera ett problem
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0. Typsnitt: Inter, Noto Serif och JetBrains Mono (SIL OFL 1.1).
+ 	just now	nyss
+ 	{n} s ago	för {n} s sedan
+@@ -459,8 +450,6 @@
+ 	A cut sequence with transitions, effects and music	En klippt sekvens med övergångar, effekter och musik
+ 	Bars and Tone	Färgstaplar och ton
+ 	SMPTE HD bars with 1 kHz reference tone	SMPTE HD-färgstaplar med 1 kHz referenston
+-	Community	Gemenskap
+-	Join us on Discord	Gå med oss på Discord
+ 	OMF Export Settings	OMF-exportinställningar
+ 	AAF Export Settings	AAF-exportinställningar
+ 	OMF Title:	OMF-titel:
+@@ -3603,7 +3592,6 @@
+ 	Opens in your web browser: {url}	Öppnas i din webbläsare: {url}
+ 	Saves this session's log and shows it in your file manager.	Sparar loggen för den här sessionen och visar den i filhanteraren.
+ 	Shows a report on this computer.	Visar en rapport om den här datorn.
+-	Shows the version, community links and credits in a FilmCraft window.	Visar version, communitylänkar och medverkande i ett FilmCraft-fönster.
+ 	Couldn't open your web browser	Det gick inte att öppna webbläsaren
+ 	Open this address in your browser yourself:	Öppna den här adressen i webbläsaren själv:
+ 	Delete Redoable Actions	Radera åtgärder som kan göras om
+diff --git a/crates/ui-egui/src/i18n/tr.tsv b/crates/ui-egui/src/i18n/tr.tsv
+index 45874336f93284328b4b25525533e71ffd8f2a63..9532ec68274e5fb8c687f359ceccd0706046e001 100644
+--- a/crates/ui-egui/src/i18n/tr.tsv
++++ b/crates/ui-egui/src/i18n/tr.tsv
+@@ -11,7 +11,7 @@
+ # Turkish video-editing vocabulary (iz, oynatma kafası, sekans, klasör, düzenleme/kesim,
+ # anahtar kare, dışa aktarma, işleme…). No proprietary localisation resource, string table or
+ # product UI was consulted or copied; add entries the same way. Product and technology names
+-# (FilmCraft, ArtCraft, ProRes, LUFS, H.264…) keep their spelling.
++# (FilmCraft, ProRes, LUFS, H.264…) keep their spelling.
+ 
+ 	About FilmCraft	FilmCraft Hakkında
+ 	Add Audio Submix Track	Ses Alt Miksaj İzi Ekle
+@@ -39,7 +39,6 @@
+ 	Apply Default Transitions to Selection	Seçime Varsayılan Geçişleri Uygula
+ 	Apply Video Transition	Video Geçişi Uygula
+ 	Arrange	Sırala
+-	ArtCraft Website	ArtCraft Web Sitesi
+ 	Assembly	Birleştirme
+ 	Attach Proxies…	Proxy'leri İliştir…
+ 	Audio Channels…	Ses Kanalları…
+@@ -134,7 +133,6 @@
+ 	Fill frame	Kareyi doldur
+ 	FilmCraft Help…	FilmCraft Yardımı…
+ 	FilmCraft on GitHub	GitHub'da FilmCraft
+-	FilmCraft on getartcraft.com	getartcraft.com'da FilmCraft
+ 	Find Next	Sonrakini Bul
+ 	Find…	Bul…
+ 	Fit	Sığdır
+@@ -177,7 +175,6 @@
+ 	Insert Frame Hold Segment	Kare Dondurma Segmenti Ekle
+ 	Install Motion Graphics Template…	Hareketli Grafik Şablonu Yükle…
+ 	Interpret Footage…	Çekimi Yorumla…
+-	Join the ArtCraft Discord…	ArtCraft Discord'una Katıl…
+ 	Keyboard Shortcuts…	Klavye Kısayolları…
+ 	Label	Etiket
+ 	Labels…	Etiketler…
+@@ -271,7 +268,6 @@
+ 	Render Selection	Seçimi İşle
+ 	Replace Fonts in Projects…	Projelerdeki Yazı Tiplerini Değiştir…
+ 	Replace With Clip	Kliple Değiştir
+-	Report an Issue…	Sorun Bildir…
+ 	Reset All Parameters	Tüm Parametreleri Sıfırla
+ 	Reset Duration	Süreyi Sıfırla
+ 	Reset to Saved Layout	Kayıtlı Düzene Sıfırla
+@@ -372,7 +368,6 @@
+ 	Master volume: use the Audio Track Mixer	Ana ses düzeyi: Ses İzi Karıştırıcısı'nı kullanın
+ 	Search	Ara
+ 	Quick Export	Hızlı Dışa Aktar
+-	Join the ArtCraft Discord (discord.gg/artcraft)	ArtCraft Discord'una Katılın (discord.gg/artcraft)
+ 	Cancel	İptal
+ 	OK	Tamam
+ 	Interpret Footage	Görüntüyü Yorumla
+@@ -415,10 +410,6 @@
+ 	Delete Caption Track	Altyazı İzini Sil
+ 	Delete Empty Caption Tracks	Boş Altyazı İzlerini Sil
+ 	Version {version}	Sürüm {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	Temiz oda prensibiyle geliştirilmiş, saf Rust doğrusal olmayan video düzenleyici. ArtCraft ailesinin bir parçası.
+-	Join the ArtCraft Discord	ArtCraft Discord'una Katılın
+-	Source code on GitHub	GitHub'daki kaynak kodu
+-	Report an issue	Sorun bildir
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT VEYA Apache-2.0. Yazı Tipleri: Inter, Noto Serif ve JetBrains Mono (SIL OFL 1.1).
+ 	just now	az önce
+ 	{n} s ago	{n} sn önce
+@@ -456,8 +447,6 @@
+ 	A cut sequence with transitions, effects and music	Geçişler, efektler ve müzik içeren kurgulanmış bir sekans
+ 	Bars and Tone	Renk Çubukları ve Ton
+ 	SMPTE HD bars with 1 kHz reference tone	1 kHz referans tonlu SMPTE HD renk çubukları
+-	Community	Topluluk
+-	Join us on Discord	Discord'da bize katılın
+ 	OMF Export Settings	OMF Dışa Aktarma Ayarları
+ 	AAF Export Settings	AAF Dışa Aktarma Ayarları
+ 	OMF Title:	OMF Başlığı:
+@@ -3602,7 +3591,6 @@
+ 	Opens in your web browser: {url}	Web tarayıcınızda açılır: {url}
+ 	Saves this session's log and shows it in your file manager.	Bu oturumun günlüğünü kaydeder ve dosya yöneticinizde gösterir.
+ 	Shows a report on this computer.	Bu bilgisayar hakkında bir rapor gösterir.
+-	Shows the version, community links and credits in a FilmCraft window.	Sürümü, topluluk bağlantılarını ve jeneriği bir FilmCraft penceresinde gösterir.
+ 	Couldn't open your web browser	Web tarayıcınız açılamadı
+ 	Open this address in your browser yourself:	Bu adresi tarayıcınızda kendiniz açın:
+ 
+diff --git a/crates/ui-egui/src/i18n/uk.tsv b/crates/ui-egui/src/i18n/uk.tsv
+index 416c2598435fdc985de39537455f2696ceed78fd..3af4a6fc5450a39ffff4d2da049a1819a1c3fbb8 100644
+--- a/crates/ui-egui/src/i18n/uk.tsv
++++ b/crates/ui-egui/src/i18n/uk.tsv
+@@ -31,7 +31,6 @@
+ 	Apply Default Transitions to Selection	Застосувати типові переходи до виділення
+ 	Apply Video Transition	Застосувати відеоперехід
+ 	Arrange	Упорядкувати
+-	ArtCraft Website	Вебсайт ArtCraft
+ 	Assembly	Компонування
+ 	Attach Proxies…	Приєднати проксі…
+ 	Audio	Аудіо
+@@ -129,7 +128,6 @@
+ 	Fill frame	Заповнити кадр
+ 	FilmCraft Help…	Довідка FilmCraft…
+ 	FilmCraft on GitHub	FilmCraft на GitHub
+-	FilmCraft on getartcraft.com	FilmCraft на getartcraft.com
+ 	Find Next	Знайти далі
+ 	Find…	Знайти…
+ 	Fit	Умістити
+@@ -173,7 +171,6 @@
+ 	Insert Frame Hold Segment	Вставити сегмент стоп-кадру
+ 	Install Motion Graphics Template…	Установити шаблон анімаційної графіки…
+ 	Interpret Footage…	Інтерпретувати матеріал…
+-	Join the ArtCraft Discord…	Приєднатися до Discord ArtCraft…
+ 	Keyboard Shortcuts…	Клавіатурні скорочення…
+ 	Label	Мітка
+ 	Labels…	Мітки…
+@@ -265,7 +262,6 @@
+ 	Render Selection	Рендерити виділення
+ 	Replace Fonts in Projects…	Замінити шрифти в проєктах…
+ 	Replace With Clip	Замінити кліпом
+-	Report an Issue…	Повідомити про проблему…
+ 	Reset All Parameters	Скинути всі параметри
+ 	Reset Duration	Скинути тривалість
+ 	Reset to Saved Layout	Відновити збережене компонування
+diff --git a/crates/ui-egui/src/i18n/zh-cn.tsv b/crates/ui-egui/src/i18n/zh-cn.tsv
+index f4c9e068bd91ddaa91937b6d396b5db349c0c2f1..61c428ca55f8d3c1a792a168835f3c38be938df5 100644
+--- a/crates/ui-egui/src/i18n/zh-cn.tsv
++++ b/crates/ui-egui/src/i18n/zh-cn.tsv
+@@ -9,7 +9,7 @@
+ #
+ # 净室实现：每条译文均由英文含义直接译出，使用通用的中文视频剪辑术语（剪辑、时间轴、序列、
+ #   轨道、关键帧……）。未参考或复制任何专有本地化资源、字符串表或产品界面。产品与技术名称
+-#   （FilmCraft、ArtCraft、ProRes、LUFS……）保留原文拼写。
++#   （FilmCraft、ProRes、LUFS……）保留原文拼写。
+ 	About FilmCraft	关于 FilmCraft
+ 	Add Audio Submix Track	添加音频子混音轨道
+ 	Add Caption at Playhead	在播放头处添加字幕
+@@ -36,7 +36,6 @@
+ 	Apply Default Transitions to Selection	对所选对象应用默认过渡
+ 	Apply Video Transition	应用视频过渡
+ 	Arrange	排列
+-	ArtCraft Website	ArtCraft 官网
+ 	Assembly	组装
+ 	Attach Proxies…	附加代理文件…
+ 	Audio Channels…	音频声道…
+@@ -135,7 +134,6 @@
+ 	Fill frame	填满帧
+ 	FilmCraft Help…	FilmCraft 帮助…
+ 	FilmCraft on GitHub	GitHub 上的 FilmCraft
+-	FilmCraft on getartcraft.com	getartcraft.com 上的 FilmCraft
+ 	Find Next	查找下一个
+ 	Find…	查找…
+ 	Fit	适配
+@@ -181,7 +179,6 @@
+ 	Insert Frame Hold Segment	插入帧定格片段
+ 	Install Motion Graphics Template…	安装动态图形模板…
+ 	Interpret Footage…	解释素材…
+-	Join the ArtCraft Discord…	加入 ArtCraft Discord…
+ 	Keyboard Shortcuts…	键盘快捷键…
+ 	Label	标签
+ 	Labels…	标签…
+@@ -275,7 +272,6 @@
+ 	Render Selection	渲染所选对象
+ 	Replace Fonts in Projects…	替换项目中的字体…
+ 	Replace With Clip	替换为剪辑
+-	Report an Issue…	报告问题…
+ 	Reset All Parameters	重置所有参数
+ 	Reset Duration	重置持续时间
+ 	Reset to Saved Layout	重置为已保存的布局
+@@ -378,7 +374,6 @@
+ 	Master volume: use the Audio Track Mixer	主音量：请使用音频轨道混音器调整
+ 	Search	搜索
+ 	Quick Export	快速导出
+-	Join the ArtCraft Discord (discord.gg/artcraft)	加入 ArtCraft Discord（discord.gg/artcraft）
+ 	Cancel	取消
+ 	OK	确定
+ 	Interpret Footage	解释素材
+@@ -417,10 +412,6 @@
+ 	Delete Audio Tracks	删除音频轨道
+ 	All Empty Tracks	所有空轨道
+ 	Version {version}	版本 {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	一款净室实现的纯 Rust 非线性视频编辑器，属于 ArtCraft 家族。
+-	Join the ArtCraft Discord	加入 ArtCraft Discord
+-	Source code on GitHub	GitHub 上的源代码
+-	Report an issue	报告问题
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT 或 Apache-2.0。字体：Inter、Noto Serif 与 JetBrains Mono（SIL OFL 1.1）。
+ 	just now	刚刚
+ 	{n} s ago	{n} 秒前
+@@ -461,8 +452,6 @@
+ 	A cut sequence with transitions, effects and music	一段包含过渡、效果与音乐的剪辑序列
+ 	Bars and Tone	彩条与音调
+ 	SMPTE HD bars with 1 kHz reference tone	带 1 kHz 参考音调的 SMPTE HD 彩条
+-	Community	社区
+-	Join us on Discord	在 Discord 上加入我们
+ 	OMF Export Settings	OMF 导出设置
+ 	AAF Export Settings	AAF 导出设置
+ 	OMF Title:	OMF 标题：
+@@ -3625,7 +3614,6 @@
+ 	Delete this preset	删除此预设
+ 	Saves this session's log and shows it in your file manager.	保存本次会话的日志并在文件管理器中显示。
+ 	Shows a report on this computer.	显示本机的报告。
+-	Shows the version, community links and credits in a FilmCraft window.	在 FilmCraft 窗口中显示版本、社区链接和致谢。
+ 	Couldn't open your web browser	无法打开网页浏览器
+ 	Open this address in your browser yourself:	请自行在浏览器中打开此地址：
+ # View > Reset Interface Zoom (#2253).
+diff --git a/crates/ui-egui/src/i18n/zh-tw.tsv b/crates/ui-egui/src/i18n/zh-tw.tsv
+index b546dc2dc715c98be4a3fff001e1f2ccdb3a154f..b5a149fe47997e9636fb9927299e524f5596121d 100644
+--- a/crates/ui-egui/src/i18n/zh-tw.tsv
++++ b/crates/ui-egui/src/i18n/zh-tw.tsv
+@@ -31,7 +31,6 @@
+ 	Apply Default Transitions to Selection	對所選項目套用預設轉場
+ 	Apply Video Transition	套用視訊轉場
+ 	Arrange	排列
+-	ArtCraft Website	ArtCraft 網站
+ 	Assembly	組接
+ 	Attach Proxies…	附加代理檔…
+ 	Audio Channels…	音訊聲道…
+@@ -126,7 +125,6 @@
+ 	Fill frame	填滿影格
+ 	FilmCraft Help…	FilmCraft 說明…
+ 	FilmCraft on GitHub	GitHub 上的 FilmCraft
+-	FilmCraft on getartcraft.com	getartcraft.com 上的 FilmCraft
+ 	Find Next	尋找下一個
+ 	Find…	尋找…
+ 	Fit	符合視窗
+@@ -169,7 +167,6 @@
+ 	Insert Frame Hold Segment	插入定格畫面片段
+ 	Install Motion Graphics Template…	安裝動畫圖形範本…
+ 	Interpret Footage…	解讀素材…
+-	Join the ArtCraft Discord…	加入 ArtCraft Discord…
+ 	Keyboard Shortcuts…	鍵盤快速鍵…
+ 	Label	標籤
+ 	Labels…	標籤…
+@@ -259,7 +256,6 @@
+ 	Render Selection	算繪選取範圍
+ 	Replace Fonts in Projects…	取代專案中的字型…
+ 	Replace With Clip	以片段取代
+-	Report an Issue…	回報問題…
+ 	Reset All Parameters	重設所有參數
+ 	Reset Duration	重設持續時間
+ 	Reset to Saved Layout	重設為已儲存的版面配置
+@@ -359,7 +355,6 @@
+ 	Master volume: use the Audio Track Mixer	主音量：請使用音訊軌道混音器
+ 	Search	搜尋
+ 	Quick Export	快速匯出
+-	Join the ArtCraft Discord (discord.gg/artcraft)	加入 ArtCraft Discord (discord.gg/artcraft)
+ 	Cancel	取消
+ 	OK	確定
+ 	Interpret Footage	解讀素材
+@@ -398,10 +393,6 @@
+ 	Delete Audio Tracks	刪除音訊軌道
+ 	All Empty Tracks	所有空白軌道
+ 	Version {version}	版本 {version}
+-	A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.	以純 Rust 獨立實作的非線性影片剪輯軟體，ArtCraft 家族的一員。
+-	Join the ArtCraft Discord	加入 ArtCraft Discord
+-	Source code on GitHub	GitHub 上的原始碼
+-	Report an issue	回報問題
+ 	MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).	MIT OR Apache-2.0。字型：Inter、Noto Serif 與 JetBrains Mono（SIL OFL 1.1）。
+ 	just now	剛剛
+ 	{n} s ago	{n} 秒前
+@@ -439,8 +430,6 @@
+ 	A cut sequence with transitions, effects and music	包含轉場、效果與音樂的剪輯序列
+ 	Bars and Tone	色彩條與測試音
+ 	SMPTE HD bars with 1 kHz reference tone	SMPTE HD 色彩條與 1 kHz 參考音
+-	Community	社群
+-	Join us on Discord	在 Discord 上加入我們
+ 	OMF Export Settings	OMF 匯出設定
+ 	AAF Export Settings	AAF 匯出設定
+ 	OMF Title:	OMF 標題：
+@@ -3593,7 +3582,6 @@
+ 	Saves this session's log and shows it in your file manager.	儲存本次工作階段的記錄檔，並在檔案管理器中顯示。
+ 	Settings	設定
+ 	Shows a report on this computer.	顯示此電腦的報告。
+-	Shows the version, community links and credits in a FilmCraft window.	在 FilmCraft 視窗中顯示版本、社群連結與致謝資訊。
+ 	no Korean font is installed on this system; the interface stays in English	此系統未安裝韓文字型；介面維持英文
+ 	List Color Grading Presets	列出色彩分級預設集
+ 	Apply Color Grading Preset	套用色彩分級預設集
+diff --git a/crates/ui-egui/src/links.rs b/crates/ui-egui/src/links.rs
+index 60d6f74aedfad51873532e3d52ce04deebacbf5d..45bdaa7f2d0f856992d1aeddac2a028f9efb292c 100644
+--- a/crates/ui-egui/src/links.rs
++++ b/crates/ui-egui/src/links.rs
+@@ -1,7 +1,4 @@
+-//! Community and project links (Help menu, About dialog, header Discord button, Home screen).
+-//!
+-//! FilmCraft is part of the ArtCraft family: the community lives on the ArtCraft Discord, every
+-//! app has a page on the ArtCraft website and a public GitHub repository.
++//! The upstream project's links (Help menu, About dialog).
+ 
+ use std::sync::Arc;
+ 
+@@ -14,30 +11,13 @@ use craft::ui::runtime::open::{OpenRequest, request_open, run as run_open};
+ use craft::ui::sections::{DialogRole, FooterButton};
+ use craft::ui::text::SelectableText;
+ 
+-/// The app's short name, used in the website and repository URLs.
+-pub const APP: &str = "filmcraft";
+-
+-/// The ArtCraft community Discord.
+-pub const DISCORD: &str = "https://discord.gg/artcraft";
+-/// The ArtCraft website.
+-pub const WEBSITE: &str = "https://getartcraft.com";
+-/// FilmCraft's page on the ArtCraft website.
+-pub const APP_PAGE: &str = "https://getartcraft.com/apps/filmcraft";
+ /// FilmCraft's source repository.
+ pub const GITHUB: &str = "https://github.com/storytold/filmcraft";
+-/// New issue on FilmCraft's repository.
+-pub const ISSUES: &str = "https://github.com/storytold/filmcraft/issues";
+ /// The Lined Script guide, which the Lined Script's help opens.
+ pub const LINED_SCRIPT_HELP: &str = "https://github.com/storytold/filmcraft/blob/main/docs/lined-script.md";
+ 
+ /// (command id, label, url) for every link, in menu order.
+-pub const ALL: [(&str, &str, &str); 5] = [
+-    ("help.discord", "Join the ArtCraft Discord…", DISCORD),
+-    ("help.website", "ArtCraft Website", WEBSITE),
+-    ("help.appPage", "FilmCraft on getartcraft.com", APP_PAGE),
+-    ("help.github", "FilmCraft on GitHub", GITHUB),
+-    ("help.reportIssue", "Report an Issue…", ISSUES),
+-];
++pub const ALL: [(&str, &str, &str); 1] = [("help.github", "FilmCraft on GitHub", GITHUB)];
+ 
+ /// A link the web browser couldn't open (`ui.failedLink`): the address and the reason.
+ #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+@@ -63,7 +43,7 @@ pub fn menu_hint(command: &str) -> Option<String> {
+             "help.revealLogFiles" => tl!("Saves this session's log and shows it in your file manager."),
+             "help.systemCompatibilityReport" => tl!("Shows a report on this computer."),
+             "help.systemInfo" => tl!("Shows this computer's details to copy into a bug report."),
+-            "app.about" => tl!("Shows the version, community links and credits in a FilmCraft window."),
++            "app.about" => tl!("Shows the version and the project this app is based on."),
+             "app.checkForUpdates" => tl!("Looks for a newer FilmCraft release and offers to update."),
+             _ => return None,
+         }
+@@ -164,11 +144,9 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    fn urls_follow_the_artcraft_scheme() {
+-        assert_eq!(APP_PAGE, format!("{WEBSITE}/apps/{APP}"));
+-        assert_eq!(GITHUB, format!("https://github.com/storytold/{APP}"));
++    fn only_the_upstream_repository_is_linked() {
+         assert!(ALL.iter().all(|(id, _, u)| id.starts_with("help.") && u.starts_with("https://")));
+-        assert_eq!(url_for("help.discord"), Some(DISCORD));
++        assert_eq!(url_for("help.github"), Some(GITHUB));
+         assert_eq!(url_for("help.nope"), None);
+     }
+ 
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 5b1d21062cf575f13c2d43eca59d230bb4263d70..9c623b907346453886b4f80fd0accc2543da0299 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -199,11 +199,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
+     uic!("mode.import", "Import", [], None),
+     uic!("mode.edit", "Edit", [], None),
+     uic!("mode.export", "Export", ["File", "Export"], Some("Cmd+M")),
+-    uic!("help.discord", "Join the ArtCraft Discord…", ["Help"], None),
+-    uic!("help.website", "ArtCraft Website", ["Help"], None),
+-    uic!("help.appPage", "FilmCraft on getartcraft.com", ["Help"], None),
+     uic!("help.github", "FilmCraft on GitHub", ["Help"], None),
+-    uic!("help.reportIssue", "Report an Issue…", ["Help"], None),
+     uic!("help.revealLogFiles", "Reveal Log Files…", ["Help"], None),
+     uic!("help.systemInfo", "System Info…", ["Help"], None),
+     uic!("help.systemCompatibilityReport", "System Compatibility Report…", ["Help"], None),
+diff --git a/crates/ui-egui/src/panels/about.rs b/crates/ui-egui/src/panels/about.rs
+index 0170e70020222ffa0b511b3770fe626f83b89393..2acdfc48c1b16d3822e7aa760c59aa771b1fc15a 100644
+--- a/crates/ui-egui/src/panels/about.rs
++++ b/crates/ui-egui/src/panels/about.rs
+@@ -1,12 +1,12 @@
+-//! Help ▸ About FilmCraft: the framework's About dialog over FilmCraft's name, version, ArtCraft
+-//! links and the contributor and model credits baked in at build time (`build.rs`). The dialog
+-//! opens its own links (`Cx::open_url`); its automation ids are `AboutDialog`'s.
++//! Help ▸ About FilmCraft: the framework's About dialog over the app's name, version and the
++//! project it is based on. The dialog opens its own links (`Cx::open_url`); its automation ids are
++//! `AboutDialog`'s.
+ 
+ use std::sync::LazyLock;
+ 
+ use craft::behavior::IconId;
+ use craft::ui::contract::Bind;
+-use craft::ui::patterns::form_dialogs::{AboutColumn, AboutDialog, AboutImage, AboutInfo, AboutLayout, AboutLink, Contributor, Credits, ModelCredit};
++use craft::ui::patterns::form_dialogs::{AboutColumn, AboutDialog, AboutInfo, AboutLayout, AboutLink, Contributor, Credits, ModelCredit};
+ 
+ use crate::FilmcraftApp;
+ use crate::links;
+@@ -77,7 +77,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) -> bool {
+     let credits = if app.holds.credits_empty { &*NO_CREDITS } else { credits() };
+     let mut open = true;
+     let out = AboutDialog::new(&info, credits)
+-        // production's About: a narrow column from the start edge, the Discord button across it, the links one to a line
++        // a narrow column from the start edge, the links one to a line
+         .layout(AboutLayout::Column)
+         .column(AboutColumn::Start)
+         // the dialog opens a link itself (`Cx::open_url`'s route), as production's About did
+@@ -87,31 +87,14 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) -> bool {
+     open && out.closed.is_none()
+ }
+ 
+-/// The ArtCraft wordmark, black on a light interface and white on a dark one: the one source of
+-/// it, for the About dialog and the Import screen.
+-pub(crate) fn wordmark() -> AboutImage {
+-    AboutImage::svg("ArtCraft", include_bytes!("../../../../docs/brand/artcraft-logo.svg"))
+-        .dark(include_bytes!("../../../../docs/brand/artcraft-logo-white.svg"))
+-}
+-
+-/// The name, version and links the dialog shows: the ArtCraft Discord first and accented, then
+-/// the websites and the source links, then the licence line.
++/// The name, version and links the dialog shows: the project this app is based on, then the licence line.
+ pub(crate) fn info() -> AboutInfo {
+-    let globe = || IconId::new("globe");
+-    let code = || IconId::new("code");
+     AboutInfo::new(
+         crate::os_window::name(),
+-        tl!("A clean-room, pure-Rust non-linear video editor. Part of the ArtCraft family.").to_owned(),
++        tl!("A non-linear video editor. Based on FilmCraft, dual-licensed MIT OR Apache-2.0.").to_owned(),
+         crate::os_window::display_version(),
+     )
+-    .mark(wordmark())
+-    .community(AboutLink::new(tl!("Join the ArtCraft Discord").to_owned(), links::DISCORD).icon(IconId::new("chat")))
+-    .links([
+-        AboutLink::new("getartcraft.com", links::WEBSITE).icon(globe()),
+-        AboutLink::new(tl!("FilmCraft on getartcraft.com").to_owned(), links::APP_PAGE).icon(globe()),
+-        AboutLink::new(tl!("Source code on GitHub").to_owned(), links::GITHUB).icon(code()),
+-        AboutLink::new(tl!("Report an issue").to_owned(), links::ISSUES).icon(code()),
+-    ])
++    .links([AboutLink::new(tl!("FilmCraft on GitHub").to_owned(), links::GITHUB).icon(IconId::new("code"))])
+     .built_with(tl!("MIT OR Apache-2.0. Fonts: Inter, Noto Serif and JetBrains Mono (SIL OFL 1.1).").to_owned())
+ }
+ 
+diff --git a/crates/ui-egui/src/panels/home.rs b/crates/ui-egui/src/panels/home.rs
+index 0b03fa787a7fae7ea6e546fd20475a72bcf5636b..c01f7dac017892328b251c7cebba8faaa47a76b3 100644
+--- a/crates/ui-egui/src/panels/home.rs
++++ b/crates/ui-egui/src/panels/home.rs
+@@ -1,5 +1,5 @@
+ //! Home page, behind the header's house: starting a project, opening one from a file (Open Project…, as File ▸ Open
+-//! Project… does), the demo or a recent project, and the community links. With no project open it is the launch screen; the Import tab (`panels::import_mode`) adds media to the open
++//! Project… does), the demo or a recent project. With no project open it is the launch screen; the Import tab (`panels::import_mode`) adds media to the open
+ //! project. With one open, its card (the Demo project card, or its row in Recent Projects) says so: a click goes back
+ //! into it, and the Close box in its top end corner (shown on hover or focus) or its context menu's Close closes
+ //! it as File ▸ Close Project does. The Demo project card's trash can, beside it in that corner, hides the card for
+@@ -11,13 +11,13 @@ mod recent;
+ use craft::behavior::{IconId, keyed};
+ use craft::theme::variant::Tone;
+ use craft::theme::{ControlSize, Variant};
+-use craft::ui::buttons::{Button, IconButton};
++use craft::ui::buttons::IconButton;
+ use craft::ui::contract::{
+-    ActivateOn, Bind, CollectionEvent, Entry as MenuEntry, Gap, Pad, PadEdges, Politeness, Props as _, RowAlign, Show as _, ShowCollection as _,
++    ActivateOn, Bind, CollectionEvent, Entry as MenuEntry, Gap, Politeness, Props as _, Show as _, ShowCollection as _,
+     ShowContainer as _, announce, lead_position,
+ };
+-use craft::ui::display::{Picture, Shade, Text};
+-use craft::ui::layout_components::{Row, Stack};
++use craft::ui::display::{Picture, Text};
++use craft::ui::layout_components::Stack;
+ use craft::ui::list::{ThumbAspect, ThumbSize};
+ use craft::ui::menu::Menu;
+ use craft::ui::primitives::textures::{ThumbnailOptions, Thumbnails};
+@@ -44,45 +44,6 @@ const SOURCE_CARD_ASPECT: f32 = 16.0 / 9.0;
+ /// A glyph card's glyph is this share of its picture's height, so it stands near the Demo project's poster in size.
+ const SOURCE_GLYPH_SHARE: f32 = 0.7;
+ 
+-/// The community footer: the ArtCraft wordmark, the Discord call to action and the other links on one centred line.
+-/// Where the line does not fit at its links' gap it keeps one line at the tight gap rather than wrapping. Returns the
+-/// link clicked.
+-fn footer(ui: &mut egui::Ui, wordmark: &'static [u8], wide_id: egui::Id) -> Option<&'static str> {
+-    let mut clicked = None;
+-    // The line's width at the links' gap, from the last pass that drew it there.
+-    let wide = ui.ctx().data(|d| d.get_temp::<f32>(wide_id));
+-    let tight = wide.is_some_and(|w| ui.available_width() < w);
+-    let gap = if tight { Gap::Tight } else { Gap::PageLink };
+-    Stack::new().fill_width().pad(Pad::Roomy).pad_edges(PadEdges::Block).show(ui, |ui, _| {
+-        Row::new().fill_width().align(RowAlign::Center).show(ui, |ui, _| {
+-            let line = Row::new().gap(gap).show(ui, |ui, _| {
+-                Picture::svg("ArtCraft", wordmark).show(ui);
+-                Text::new(tl!("Community")).shade(Shade::Muted).show(ui);
+-                for (i, (id, label, url)) in crate::links::ALL.iter().take(4).enumerate() {
+-                    let text = if i == 0 { tl!("Join us on Discord") } else { crate::i18n::t(label) };
+-                    let icon = ["chat", "globe", "globe", "code"][i];
+-                    // The Discord call to action filled with the accent, the other links plain text with glyphs.
+-                    let variant = if i == 0 { Variant::PRIMARY } else { Variant::GHOST };
+-                    let button = Button::new(text)
+-                        .icon(IconSpec::svg(IconId::new(icon)))
+-                        .variant(variant)
+-                        .size(ControlSize::Sm)
+-                        .tooltip(*url)
+-                        .automation_key(format!("home.link.{}", id.trim_start_matches("help.")));
+-                    if button.show(ui).clicked() {
+-                        clicked = Some(*url);
+-                    }
+-                }
+-            });
+-            if !tight {
+-                let width = line.rect.width();
+-                ui.ctx().data_mut(|d| d.insert_temp(wide_id, width));
+-            }
+-        });
+-    });
+-    clicked
+-}
+-
+ /// The card that starts the demo project.
+ const DEMO: &str = "file.openDemoProject";
+ 
+@@ -279,27 +240,15 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+     }
+     let thumbnails = Thumbnails::<demo_poster::DemoPoster>::in_context(&ctx, "filmcraft.home.demoPoster", ThumbnailOptions::new());
+     let poster = demo_poster::PosterSource;
+-    let mark = super::about::wordmark();
+-    let svg = if app.ui.dark { mark.dark.unwrap_or(mark.svg) } else { mark.svg };
+     let mut card_action = None;
+     let mut recent_action = None;
+-    let mut link_action = None;
+-    // The community links stand in a footer under the page, centred and quieter than the cards: the page scrolls above
+-    // them, they never cover it, and they come last in Tab order.
+-    let wide_id = egui::Id::unique("filmcraft.home.footerWidth");
+-    // The footer stands on the page's own surround, which the start page paints only behind itself.
++    // The page's own surround, which the start page paints only behind itself.
+     let env = Env::of(ui);
+     let look = SurroundLook::of(&env.tokens).shown(env.canvas_pattern);
+     paint_surround(ui.painter(), CheckerArea::Rect(ui.available_rect_before_wrap(), egui::CornerRadius::ZERO), &look);
+     Stack::new()
+         .fill()
+         .gap(Gap::None)
+-        .footer(|ui, _| {
+-            if let Some(url) = footer(ui, svg, wide_id) {
+-                link_action = Some(url);
+-            }
+-        })
+-        .footer_gap(Gap::None)
+         .show(ui, |ui, _| {
+             // Each section applies only the events in its own pass; a measuring pass does not replay input.
+             let _ = StartScreen::new(Bind::given(RecentView::List), Bind::given(RecentSort::Opened), &[])
+@@ -423,9 +372,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+             Err(e) => app.status(e),
+         }
+     }
+-    if let Some(url) = link_action {
+-        crate::links::open(app, &ctx, url);
+-    }
+     match recent_action {
+         // The open project's row goes back into it, as it stands, not as its file last saved it.
+         Some(RecentAction::Open(path)) if open_path.as_deref() == Some(path.as_str()) => app.ui.mode = crate::state::Mode::Edit,
+diff --git a/crates/ui-egui/src/updates_ui.rs b/crates/ui-egui/src/updates_ui.rs
+index d02ee0859b1bd81456daec78dd355bf444d9c178..3a1684a72bc8d5c853aed78d7acb84e61cfada60 100644
+--- a/crates/ui-egui/src/updates_ui.rs
++++ b/crates/ui-egui/src/updates_ui.rs
+@@ -171,7 +171,7 @@ pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
+     #[cfg(not(target_arch = "wasm32"))]
+     {
+         if app.updates_rt.disabled {
+-            return Err("Updates are managed by ArtCraft Launcher.".into());
++            return Err("Updates come with Gitpervisor.".into());
+         }
+         app.updates_rt.check_requested = true;
+         app.updates_rt.manual_window_open = true;
+@@ -495,6 +495,6 @@ mod nightly_tests {
+         let mut app = crate::FilmcraftApp::new(filmcraft_engine::Session::default(), &egui::Context::default());
+         app.set_startup_update_check(true);
+         app.disable_updates();
+-        assert!(super::check(&mut app).unwrap_err().contains("ArtCraft Launcher"));
++        assert!(super::check(&mut app).unwrap_err().contains("Gitpervisor"));
+     }
+ }

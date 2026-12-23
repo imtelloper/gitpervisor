@@ -1,0 +1,185 @@
+Filmvisor patch 0004 — no updater, no agent server, its own identity and theme folder.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: Filmvisor is installed and updated with Gitpervisor. The upstream updater would replace it with the upstream app.
+- main.rs: updates are off for good, the self-update helper start is gone, and "Check for Updates…" with it (menus.rs,
+  panels/keyboard.rs).
+- main.rs, settings/schema.rs: no agent link. Upstream opens a loopback port without asking when the suite's launcher says so;
+  the "AI Integrations" page goes with it.
+- os_window.rs: the app id is com.greathoon.gitpervisor.filmvisor, so the taskbar and the desktop do not group it with an
+  installed upstream app.
+- appearance.rs, app.rs: themes live in Filmvisor's data folder, not in the folder every app of the upstream suite shares.
+- links.rs: Help opens the documentation of the exact commit this was built from.
+
+diff --git a/apps/filmcraft/src/main.rs b/apps/filmcraft/src/main.rs
+index 884d5be897ee66583df6ef8d88f9a257952e35fd..6325c460483e2194cfc50e7f36a7b1c9a98eb29f 100644
+--- a/apps/filmcraft/src/main.rs
++++ b/apps/filmcraft/src/main.rs
+@@ -220,12 +220,6 @@ fn reject_nightly_cli_overrides(nightly: bool, launch: &Launch) {
+ fn main() -> eframe::Result {
+     let Some(arguments) = prepare_launch() else { return Ok(()) };
+     let nightly = launch_profile::current().is_nightly();
+-    // Windows: the update helper is a copy of this program started with `--finish-update`. A
+-    // Nightly is updated by ArtCraft Launcher, never by the stable updater.
+-    #[cfg(windows)]
+-    if !nightly && let Some(result) = craft::update::self_update::finish(&filmcraft_ui_egui::UPDATE_APP, &arguments) {
+-        std::process::exit(i32::from(result.is_err()));
+-    }
+     // Windows: the graphics test start is this program started with
+     // `--test-graphics-start <mode>`. It creates the device the window would, then exits.
+     let args: Vec<std::ffi::OsString> = arguments.clone();
+@@ -672,10 +666,9 @@ fn app_creator(
+             // A project opened at launch shows in the editor, whatever page the last session left.
+             app.ui.mode = filmcraft_ui_egui::state::Mode::Edit;
+         }
+-        app.set_startup_update_check(session_notice.is_none());
++        // Filmvisor comes with Gitpervisor and is updated with it: it never asks the upstream project for a release.
++        app.disable_updates();
+         if let Some(health) = session_notice {
+-            // Updated by ArtCraft Launcher, never by the stable updater.
+-            app.disable_updates();
+             if health.previous_unclean || health.warning {
+                 let message = if health.previous_unclean {
+                     "The previous FilmCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
+@@ -734,34 +727,10 @@ fn app_creator(
+                 None => {}
+             }
+         }
+-        app.agents = agents(control_port, data_dir.clone().or_else(default_data_dir), &cc.egui_ctx);
+         Ok(Box::new(app))
+     })
+ }
+ 
+-/// Agents in the open window: while agents may use FilmCraft (Settings ▸ AI Integrations; with the
+-/// suite's `AI-MCP` flag the ArtCraft Launcher's switch, Settings › AI agents), the agent link serves the control channel for `filmcraft-cli mcp` and publishes
+-/// `agent-connection.json` in the data folder (`filmcraft_ui_egui::agents`). `--control` manages its
+-/// own server for the whole run instead. A Nightly build is not the app the launcher's switch names,
+-/// so it takes no agents this way.
+-fn agents(control_port: Option<u16>, data_dir: Option<std::path::PathBuf>, ctx: &egui::Context) -> filmcraft_ui_egui::agents::Agents {
+-    use craft::automation::agents::{AgentLink, AgentSwitch, remove_stale_connection};
+-    if launch_profile::current().is_nightly() {
+-        return Default::default();
+-    }
+-    // A file a crashed launch left behind names a port nothing serves.
+-    if let Some(dir) = &data_dir {
+-        remove_stale_connection(dir);
+-    }
+-    let wake = ctx.clone();
+-    // The launcher's app list names FilmCraft by its catalog id, the same as the Nightly profile's.
+-    let switch = AgentSwitch::watch(profile_root::APP_ID, move || wake.request_repaint());
+-    match control_port {
+-        Some(port) => filmcraft_ui_egui::agents::Agents::managed_by_launch(port, switch),
+-        None => filmcraft_ui_egui::agents::Agents::new(AgentLink::new(data_dir, format!("Filmvisor {}", version_text())), switch),
+-    }
+-}
+-
+ /// The GPU export frame renderer (filmcraft-gpu's off-screen compositor behind filmcraft-export's
+ /// frame-renderer hook): exports with GPU rendering Auto composite on the GPU and fall back to the
+ /// CPU reference renderer wherever it cannot.
+diff --git a/crates/engine/src/settings/schema.rs b/crates/engine/src/settings/schema.rs
+index 7c044edce3e1a730901e4d852a52f5aa326e7e60..898acbc7529b4742002170033427482284de3b0d 100644
+--- a/crates/engine/src/settings/schema.rs
++++ b/crates/engine/src/settings/schema.rs
+@@ -636,8 +636,6 @@ pub(super) static CATEGORIES: &[Category] = &[
+             b("trim.dynamicRippleUpdates", "Update timeline dynamically during ripple edits.", false),
+         ],
+     },
+-    // The agent settings (`integrations.*`): drawn whole by the shared Agents page, set only there.
+-    Category { id: "integrations", title: "AI Integrations", rows: &[Row::Custom("agents")], columns: Columns::Stacked },
+ ];
+ 
+ /// Every field of every category (groups flattened), in dialog order.
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index f67ea67f900598d10cec26610a99127c4e363633..6f3a80224d5d515f00d98d336407a5ff45429b5c 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -42,8 +42,8 @@ impl FilmcraftApp {
+         // falls back to English when none cover it, on the first logic pass.
+         let language = i18n::code(i18n::pref_lang(&session.prefs.general.interface_language, &HostHooks::default())).to_owned();
+         // A session whose preferences are not persisted (tests, a run with no data folder) keeps its theme
+-        // selection to itself rather than sharing the suite folder with every suite app on the machine.
+-        let theme = appearance::open_store(&session.prefs.appearance.last_suite, ctx, session.prefs_path.is_none());
++        // selection in memory.
++        let theme = appearance::open_store(&session.prefs.appearance.last_suite, ctx, session.prefs_path.as_deref().and_then(|p| p.parent()));
+         Self {
+             session,
+             script_practice: None,
+diff --git a/crates/ui-egui/src/appearance.rs b/crates/ui-egui/src/appearance.rs
+index 503679c34b1f7eb2fb35f84b23a38255a46ad309..d5abc176bee0d0affeb3ed5f0fd1072247c55a93 100644
+--- a/crates/ui-egui/src/appearance.rs
++++ b/crates/ui-egui/src/appearance.rs
+@@ -477,17 +477,17 @@ fn saved_accepted(saved: &serde_json::Value) -> Accepted {
+     Accepted::deserialize(saved).unwrap_or_default()
+ }
+ 
+-/// Opens the suite theme store over the app's saved copy of its selection (`appearance.lastSuite`),
+-/// which it shows until the suite folder has been read. The store's worker repaints `ctx` when the
+-/// suite's selection changes, so a theme another suite app picks shows in an idle window too.
++/// Opens the theme store over the app's saved copy of its selection (`appearance.lastSuite`), which it shows until
++/// the store's folder has been read.
+ ///
+-/// An `isolated` app (one whose preferences are not persisted, such as a test harness's) keeps its
+-/// selection in memory: it neither follows the suite folder nor writes its own theme picks there,
+-/// where every other suite app on the machine would take them up.
+-pub fn open_store(saved: &serde_json::Value, ctx: &egui::Context, isolated: bool) -> SuiteClient {
++/// Filmvisor keeps its themes in its own data folder (`data_dir`): the upstream suite's shared folder would let other
++/// apps on this computer change this one's theme, and this one theirs. Without a data folder (a test harness) the
++/// selection stays in memory.
++pub fn open_store(saved: &serde_json::Value, ctx: &egui::Context, data_dir: Option<&std::path::Path>) -> SuiteClient {
+     let options = StoreOptions::new(concat!("filmcraft ", env!("CARGO_PKG_VERSION"))).last_accepted(saved_accepted(saved));
+     let ctx = ctx.clone();
+-    SuiteClient::new(SuiteWatch::open(&SuiteDir::resolve(isolated), options, move || ctx.request_repaint()))
++    let dir = data_dir.map_or_else(SuiteDir::memory, |dir| SuiteDir::at(dir.join("Themes")));
++    SuiteClient::new(SuiteWatch::open(&dir, options, move || ctx.request_repaint()))
+ }
+ 
+ /// Takes a change of the `appearanceMode` preference that came after the start (a script's `prefs.set`) to the
+diff --git a/crates/ui-egui/src/links.rs b/crates/ui-egui/src/links.rs
+index 609bbfe3c0a33848a7c1271586afa8ae150dff6e..88fd27e293e1599230644df95312cc89b8087797 100644
+--- a/crates/ui-egui/src/links.rs
++++ b/crates/ui-egui/src/links.rs
+@@ -44,7 +44,6 @@ pub fn menu_hint(command: &str) -> Option<String> {
+             "help.systemCompatibilityReport" => tl!("Shows a report on this computer."),
+             "help.systemInfo" => tl!("Shows this computer's details to copy into a bug report."),
+             "app.about" => tl!("Shows the version and the project this app is based on."),
+-            "app.checkForUpdates" => tl!("Looks for a newer Filmvisor release and offers to update."),
+             _ => return None,
+         }
+         .to_string(),
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 336d39574dc2fb5d89cdb0d5327e0a01718eb393..719f69a8e34e96b325ab53ee6996c806603b3cdf 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -203,7 +203,6 @@ pub const UI_COMMANDS: &[UiCommand] = &[
+     uic!("help.revealLogFiles", "Reveal Log Files…", ["Help"], None),
+     uic!("help.systemInfo", "System Info…", ["Help"], None),
+     uic!("help.systemCompatibilityReport", "System Compatibility Report…", ["Help"], None),
+-    uic!("app.checkForUpdates", "Check for Updates…", ["Help"], None),
+     uic!("app.about", "About Filmvisor", ["Help"], None),
+     uic!("app.keyboardShortcuts", "Keyboard Shortcuts…", ["Edit"], Some("Cmd+Alt+K")),
+     uic!("app.settings.general", "General…", ["Edit", "Preferences"], Some("Cmd+,")),
+diff --git a/crates/ui-egui/src/os_window.rs b/crates/ui-egui/src/os_window.rs
+index 29ad9aaf81ea163f7b586fa85d8c70f1c05a78fc..f25a9ecd83fe9c33ae09b816f6e3086b4736bbf2 100644
+--- a/crates/ui-egui/src/os_window.rs
++++ b/crates/ui-egui/src/os_window.rs
+@@ -6,7 +6,7 @@
+ use std::sync::OnceLock;
+ 
+ /// Matches the `.desktop` file and hicolor icon name, so Wayland docks pick up the icon.
+-pub const APP_ID: &str = "ai.storyteller.filmcraft";
++pub const APP_ID: &str = "com.greathoon.gitpervisor.filmvisor";
+ 
+ /// The nightly channel's window/Wayland app id. The package, bundle and Launcher identity is
+ /// [`NIGHTLY_PACKAGE_ID`] instead: two different strings, both are needed.
+diff --git a/crates/ui-egui/src/panels/keyboard.rs b/crates/ui-egui/src/panels/keyboard.rs
+index 0d120be1eecca8cd1d2ee431eb6ca9d3a9cce5f2..4615c45a7099de1335ee4114f85258132e7d26cf 100644
+--- a/crates/ui-egui/src/panels/keyboard.rs
++++ b/crates/ui-egui/src/panels/keyboard.rs
+@@ -143,7 +143,7 @@ pub const COMMANDS: &[UiCommand] = &[
+ ];
+ 
+ /// FilmCraft's documentation (Help ▸ FilmCraft Help…, F1).
+-pub const HELP_URL: &str = "https://github.com/storytold/filmcraft/tree/main/docs";
++pub const HELP_URL: &str = "https://github.com/storytold/filmcraft/tree/c4e987c11c3b06e9f2d337421b6697ce7bb081d0/docs";
+ 
+ pub(super) const HEIGHT_STEP: f32 = 12.0;
+ pub(crate) const MIN_TRACK_H: f32 = 24.0;
