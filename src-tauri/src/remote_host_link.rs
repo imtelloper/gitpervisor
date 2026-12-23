@@ -480,6 +480,7 @@ fn host_net_command(app: &AppHandle) -> Result<Command, IpcError> {
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        shut_down_before_the_host_net();
     }
     Ok(command)
 }
@@ -1018,7 +1019,8 @@ pub(crate) fn host_status_while_logon_lease_starting(app: &AppHandle) -> Result<
 }
 
 /// 앱 종료 정리의 `remote` 단계(§11.4): stdin 을 닫아 정상 종료를 청하고, 기한까지 기다린 뒤 남으면 kill 한다.
-/// "보낸다"에서 끝내면 업데이터가 이어서 덮어쓸 exe 가 아직 잠겨 있다.
+/// "보낸다"에서 끝내면 업데이터가 이어서 덮어쓸 exe 가 아직 잠겨 있다. 로그오프 · 시스템 종료면 그 앞에 인계를 청할 수 있다
+/// (`host_net_exit_request`).
 pub(crate) fn host_net_shutdown() {
     let child = {
         let mut link = HOST_NET_LINK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1026,15 +1028,64 @@ pub(crate) fn host_net_shutdown() {
         link.pending_logon_lease = None;
         link.child.take()
     };
-    let Some(HostNetChild { mut process, stdin, .. }) = child else {
+    let Some(HostNetChild { mut process, mut stdin, reply_waiters, logon_lease, .. }) = child else {
         return;
     };
+    // 답은 기다리지 않고 받을 자리만 쥔다(놓으면 읽기 스레드가 "늦은 답"으로 적는다) — net 은 요청을 뒤의 EOF 보다 먼저 읽어 인계로 끝난다
+    let _handover_reply = host_net_exit_request(windows_session_is_ending(), logon_lease.state).and_then(|request| {
+        let Some((request_id, reply_rx)) = reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).register() else {
+            log::warn!("[remote-logon] this Windows session is ending, but the host net link is already closed — no handover request");
+            return None;
+        };
+        let sent = encode_local_json_frame(&GuiToHostNetMessage { id: request_id, request })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            .and_then(|frame| stdin.write_all(&frame))
+            .and_then(|()| stdin.flush());
+        match sent {
+            Ok(()) => log::info!("[remote-logon] this Windows session is ending — asked the host net to hand the session over to the logon service"),
+            Err(e) => log::warn!("[remote-logon] this Windows session is ending, but the handover request did not reach the host net: {e}"),
+        }
+        Some(reply_rx)
+    });
     // stdin EOF 가 정상 종료 요청이다 — net 이 세션을 끝내고 도우미 정리를 기다린 뒤 나간다
     drop(stdin);
     match wait_or_kill_remote_child(&mut process, HOST_NET_EXIT_GRACE) {
         Ok(Some(status)) => log::info!("[remote] host net exited on stdin EOF ({status})"),
         Ok(None) => log::warn!("[remote] host net was still running {}ms after stdin EOF — killed", HOST_NET_EXIT_GRACE.as_millis()),
         Err(e) => log::warn!("[remote] could not reap host net (pid {}): {e}", process.id()),
+    }
+    // net 이 끝난 뒤에 임대를 놓는다 — 같은 호스트 키의 net 둘이 한 릴레이에서 겹쳐 받지 않게(`follow_logon_lease_session` 과 같다)
+    drop(logon_lease);
+}
+
+/// 앱이 끝날 때 stdin EOF 앞에 net 에 보낼 요청(remote-logon-screen §4.5 (1) 1). None = EOF 만 → `Bye { hostShutdown }`.
+/// 인계는 로그오프 · 시스템 종료 중이고 로그온 화면 서비스의 임대를 쥐었을 때뿐이다 — 이어받을 서비스가 없는데 `hostHandover` 를 보내면
+/// 뷰어가 2분 동안 헛되이 다시 건다. 사용자가 앱만 끈 것은 세션이 끝나는 것이 아니라 인계가 아니다.
+pub(crate) fn host_net_exit_request(session_ending: bool, lease: RemoteLogonLeaseState) -> Option<HostControlRequest> {
+    (session_ending && lease == RemoteLogonLeaseState::Held).then_some(HostControlRequest::ExitForLogonHandover)
+}
+
+/// 이 Windows 세션이 로그오프 · 시스템 종료 중인가. 앱 종료 정리(tao 가 `WM_ENDSESSION` 을 `RunEvent::Exit` 로 준다)가 사용자의
+/// 종료와 가르는 데 쓴다 — 창 메시지를 따로 받지 않는다.
+pub(crate) fn windows_session_is_ending() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// 로그오프 때 이 앱을 호스트 net 보다 먼저 끝내게 한다(기본 0x280 → 0x300, "응용 중 먼저" 구간의 맨 아래).
+/// net 은 shell32 · ole32 를 통해 user32 를 싣는 창 없는 프로세스라 `CTRL_LOGOFF_EVENT` 를 받지 못하고(SetConsoleCtrlHandler 문서),
+/// 시스템이 차례가 오면 말없이 끝낸다(실기: 종료 코드 0x40010004, Bye 없음 → 뷰어가 33초 뒤에야 끊김을 앎). 이 앱이 먼저 차례를
+/// 받아야 종료 정리가 살아 있는 net 에 인계 · EOF 를 전할 수 있다. 프로세스 전체 값이라 net 을 띄울 때마다 다시 걸어도 같다.
+#[cfg(windows)]
+fn shut_down_before_the_host_net() {
+    use windows_sys::Win32::System::Threading::SetProcessShutdownParameters;
+    if unsafe { SetProcessShutdownParameters(0x300, 0) } == 0 {
+        log::warn!("[remote] shutdown order not raised above the host net: {}", std::io::Error::last_os_error());
     }
 }
 
@@ -1144,6 +1195,29 @@ mod tests {
         let shown = host_net_elevated_token_error();
         assert_eq!(shown.message, text_remote::remote_host_elevated_token_refused());
         assert_ne!(shown.message, text_remote::remote_host_net_exited());
+    }
+
+    /// 로그오프 · 시스템 종료로 앱이 끝날 때만, 그리고 로그온 화면 서비스가 받기를 이어받을 때(임대를 쥐었을 때)만 인계다 — 그 밖은
+    /// stdin EOF 만 보내 net 이 `hostShutdown` 으로 끝난다(뷰어는 다시 걸지 않고 곧바로 끝을 안다).
+    #[test]
+    fn only_a_session_ending_with_a_held_logon_lease_asks_the_host_net_to_hand_over() {
+        assert_eq!(host_net_exit_request(true, RemoteLogonLeaseState::Held), Some(HostControlRequest::ExitForLogonHandover));
+        for lease in [
+            RemoteLogonLeaseState::None,
+            RemoteLogonLeaseState::Starting,
+            RemoteLogonLeaseState::TimedOut,
+            RemoteLogonLeaseState::ServiceMissing,
+            RemoteLogonLeaseState::NotOwner,
+            RemoteLogonLeaseState::ServerMismatch,
+            RemoteLogonLeaseState::Failed,
+        ] {
+            assert_eq!(host_net_exit_request(true, lease), None, "{lease:?}");
+        }
+        // 사용자가 앱만 끈 것은 인계가 아니다 — 임대를 쥐었어도
+        assert_eq!(host_net_exit_request(false, RemoteLogonLeaseState::Held), None);
+        assert_eq!(host_net_exit_request(false, RemoteLogonLeaseState::None), None);
+        // 시험을 도는 이 세션은 끝나는 중이 아니다 — 아니면 위의 앱 종료 정리가 모든 종료를 인계로 볼 것이다
+        assert!(!windows_session_is_ending());
     }
 
     #[test]

@@ -385,7 +385,7 @@ Win10 · 11에서도 그 정책을 켠 PC는 같다). 잡에 `BREAKAWAY_OK`를 �
 
 | # | 무엇 |
 |---|---|
-| 1 | 원격으로 [로그아웃]. GUI는 세션 종료 통지(`WM_QUERYENDSESSION` · `WM_ENDSESSION` — Tauri/tao가 어떤 이벤트로 주는지 `[미확인 — P3 구현 확인]`)에서 **정상 종료 경로**를 탄다(검토 19): 임대를 쥐고 있으면 net에 "인계로 끝내라"를 보내 net이 `Bye { hostHandover }`를 보낸 뒤 끝난다. 통지를 못 받고 죽으면 Bye가 없다 → 뷰어는 idle timeout 30초 뒤 끊김만 보고 자동 재접속하지 않는다([다시 접속]) |
+| 1 | 원격으로 [로그아웃]. 통지를 받는 것은 **GUI**다 — tao가 `WM_ENDSESSION`을 `RunEvent::Exit`로 주고, 앱 종료 정리(`shutdown_children`)가 `GetSystemMetrics(SM_SHUTTINGDOWN)`으로 로그오프 · 시스템 종료임을 알면 터미널 정리보다 먼저 호스트 net을 내린다(검토 19). 임대를 쥐고 있으면(`Held`) stdin에 "인계로 끝내라"(`ExitForLogonHandover`)를 쓰고 곧바로 EOF — net이 `Bye { hostHandover }`를 보낸 뒤 끝난다. 임대가 없으면 EOF만 → `Bye { hostShutdown }`(뷰어는 곧바로 끝을 알고 [다시 접속]). net 자신은 통지를 받지 못한다: shell32 · ole32 가 user32 를 실어 Windows 응용으로 취급돼 `CTRL_LOGOFF_EVENT`가 오지 않고(SetConsoleCtrlHandler 문서), 차례가 오면 말없이 끝난다(2026-12-24 실기: 종료 코드 0x40010004, Bye 없음 → 뷰어가 33초 뒤 끊김). 그래서 GUI가 종료 차례를 net보다 앞에 둔다(`SetProcessShutdownParameters(0x300)`, 기본 0x280). 한계: GUI가 차례를 받기 전에 net이 먼저 끝나거나 GUI 정리가 시스템 기한(약 5초)을 넘기면 Bye가 없다 → 뷰어는 연결 시간 초과(실기 약 33초) 뒤 끊김만 보고 자동 재접속하지 않는다 `[VM 실기 필요]` |
 | 2 | 서비스: 임대 끊김 + `WTS_SESSION_LOGOFF` → 콘솔에 사용자 없음 → **받음**. `revoke-queue\` 적용 → net 기동(같은 키 · 같은 릴레이) |
 | 3 | 뷰어: 직전 세션이 **같은 호스트 주소**이고 사유가 **`hostHandover`**일 때만 자동 재접속(백오프 1→2→4→8초, 2분 뒤 포기). `Denied(Busy)`도 그 2분 안에서는 다시 시도한다. 그 밖의 사유는 지금처럼 [다시 접속] 버튼(검토 H3) |
 | 4 | 서비스 net이 `HelloAck.notices`에 `logonScreen` → 뷰어는 "이 PC에 로그인한 사용자가 없습니다 — 로그인하면 잠시 끊겼다가 다시 이어집니다"를 보이고 파일 · 클립보드 UI를 숨긴다 |

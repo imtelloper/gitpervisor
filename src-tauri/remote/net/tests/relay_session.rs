@@ -3179,6 +3179,20 @@ async fn exit_for_logon_handover_says_host_handover_and_the_net_exits_on_its_own
     assert_eq!(within("the host net to exit by itself", paired.host.net).await.unwrap(), REMOTE_NET_EXIT_OK);
 }
 
+/// 로그오프 때 앱의 종료 정리는 인계 요청을 쓰고 답을 기다리지 않은 채 곧바로 stdin 을 닫는다(`host_net_shutdown`) — 뒤따른 EOF 가
+/// 앞선 요청을 덮어 `hostShutdown` 이 되면 뷰어는 다시 걸지 않는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handover_request_followed_at_once_by_stdin_eof_still_says_host_handover() {
+    let mut paired = PairedHost::start("handover-then-eof", true).await;
+    let (mut viewer, mut agent, _session) = paired.session(RemotePermission::Control, RemoteApprovalDecision::Control).await;
+    let frame = local_json_frame(&GuiToHostNetMessage { id: 1_000, request: HostControlRequest::ExitForLogonHandover }).unwrap();
+    write_frame_bytes(paired.host.to_net.as_mut().unwrap(), &frame).await.unwrap();
+    drop(paired.host.to_net.take());
+    agent.finish_session(RemoteSessionEndReason::HostHandover).await;
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostHandover });
+    assert_eq!(within("the host net to exit", paired.host.net).await.unwrap(), REMOTE_NET_EXIT_OK);
+}
+
 /// GUI 의 "다음 세션 끝나면 잠금"(remote-logon-screen §4.5 (1) 8): 세션이 없을 때 보내면 다음 세션 하나에만, 세션 중이면 그 세션에 걸린다.
 #[tokio::test(flavor = "multi_thread")]
 async fn lock_next_session_on_end_arms_exactly_one_session() {

@@ -1288,6 +1288,12 @@ pub(crate) fn shutdown_children(app: &tauri::AppHandle) {
     let mut n_lsp = None;
     let mut closed = 0usize;
 
+    // 로그오프 · 시스템 종료: 시스템이 이 정리를 기다려 주는 시간은 약 5초다 — 터미널 정리가 그 시간을 다 쓰기 전에 원격 수신 세션의
+    // 뷰어에게 끝(인계면 `hostHandover`)을 알린다(remote-logon-screen §4.5 (1)). 아래 같은 단계는 net 이 없어 곧바로 돌아온다.
+    if remote_host_link::windows_session_is_ending() {
+        shutdown_step("remote", remote_host_link::host_net_shutdown);
+    }
+
     if let Some(state) = app.try_state::<AppState>() {
         let state = state.inner();
         // 규모는 정리 전에 읽어 둔다(로그 전용). try_lock — 여기서 기다리면 종료만 늦어진다.
