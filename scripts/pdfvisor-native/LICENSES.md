@@ -35,6 +35,7 @@ egui-wgpu · vello_* · edit-session · craft-image-codecs)은 모두 MIT 또는
 | craft-i18n 한국어 카탈로그 | MIT OR Apache-2.0 | 통과. 빠진 번역은 우리가 새로 썼다 |
 | **ocrs 텍스트 인식 모델** | CC-BY-SA-4.0 | **싣지 않는다.** 내려받게 하지도 않는다 — 따로 깔린 Tesseract 를 외부 프로그램으로 부른다 |
 | craft-fonts(BIZ UDPGothic 등) | OFL-1.1 | **싣지 않는다** |
+| 한국어 글꼴(0010) | 사용자 컴퓨터에 깔린 것 | **싣지 않는다** — 한글을 쓸 때 그 글꼴에서 쓴 글자만 사용자의 문서에 넣는다. 글꼴이 스스로 밝힌 허락(OS/2 `fsType`)이 편집 가능한 문서에 넣기 · 부분 글꼴을 막으면 쓰지 않고, 윤곽을 다른 형식(Type 3)으로 바꾸는 CFF 글꼴은 OFL 일 때만 쓴다 |
 
 ## 싣지 않는 형식
 

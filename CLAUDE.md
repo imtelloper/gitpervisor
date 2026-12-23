@@ -390,7 +390,8 @@ rm -f installers/Gitpervisor_<이전버전>*
 
 - 오픈소스 PdfCraft 데스크톱 앱의 **수정판**이다. 싣는 방식 · 빌드 · CI · 고치는 순서(main 먼저)는 Filmvisor 와 같다
   (`node scripts/pdfvisor-native/build.mjs [--work <폴더>]`). 앱 안 PDF 뷰어는 그대로 있고, Pdfvisor 는 기능 모음 버튼과 파일 우클릭으로 연다.
-- **한글을 PDF 에 쓰지 못한다**(업스트림 #8775 — 내장 글꼴에 한글이 없다). 한글 입력이 필요한 주석 · 글은 앱 안 PDF 뷰어로 안내한다.
+- **한글은 컴퓨터에 깔린 한국어 글꼴에서 쓴 글자만 문서에 넣어 쓴다**(0010 — 글꼴은 싣지 않는다. 넣기를 막은 글꼴은 `fsType` 으로 거른다).
+  안 되는 자리(필기체 서명 · 가리기 위 글자 · 스탬프 등)와 한계는 `PROVENANCE.md` 「알려진 한계」.
 - 되살리지 마라: 0007 이 뺀 OpenEXR · JPEG XL · PRC 3D, 0008 이 뺀 글꼴(JetBrains Mono · Dancing Script), OCR 모델(CC BY-SA).
   `vendor/craft-image-codecs` 는 craft-libs 사본이라 판을 올릴 때 새 rev 에서 다시 만든다(`PROVENANCE.md`).
 

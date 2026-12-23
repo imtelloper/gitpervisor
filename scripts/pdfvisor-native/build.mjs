@@ -9,7 +9,7 @@ import { buildNativeEditor, craftNoticeSections, readText } from "../native-edit
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-// 번역 카탈로그(0009)의 열쇠는 영어 원문이라, 패치가 원문만 바꾸면 한국어 화면에 그 문장만 영어로 나오는데 오류는 없다. 0009 가 원문을
+// 번역 카탈로그(0009)의 열쇠는 영어 원문이라, 패치가 원문만 바꾸면 한국어 화면에 그 문장만 영어로 나오는데 오류는 없다. 0009 · 0010 이 원문을
 // 바꾼 문장이 카탈로그에도 있는지 보고, 표장이 섞이지 않았는지 본다. "PdfCraft" 는 남는다 — 앱이 그릴 때 이름을 바꾼다(0004).
 function checkTranslations(src) {
   const dir = path.join(src, "i18n", "locales", "ko");
@@ -18,7 +18,9 @@ function checkTranslations(src) {
   const known = new Set(text.split("\n").map((l) => l.split("\t")[1]));
   const changed = ["256-bit AES (PDF 2.0)", "Enable document JavaScript", "Source code on GitHub",
     "The built-in text recognition needs model files that this app doesn't include. Install Tesseract and choose it as the engine.",
-    "The document is saved, but a comment is still being typed. Post or cancel it, then close."];
+    "The document is saved, but a comment is still being typed. Post or cancel it, then close.",
+    "Korean text needs a Korean font that may be embedded, and this computer has none. Install NanumGothic or Noto Sans CJK, then restart the app.",
+    "{chars} can't be written into the PDF yet: Fill & Sign text is Western European or Korean only. Pick a numeric format such as dd.mm.yyyy."];
   const missing = changed.filter((s) => !known.has(s));
   if (missing.length) throw new Error(`no Korean for: ${missing.join(" | ")}`);
 }
@@ -101,7 +103,8 @@ buildNativeEditor({
       .filter((f) => fs.statSync(path.join(src, f)).isFile()).sort();
     return {
       intro: [
-        "Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no text recognition",
+        "Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is",
+        "included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition",
         "models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF, camera raw or PRC 3D.",
         "",
         "Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)",
