@@ -753,7 +753,7 @@ impl HostVideoRelay {
     /// 접속 통계 줄에 붙는 지금 실행의 코덱 — 화면 코덱이면 넘긴 장과 뷰어가 아직 그렸다고 알리지 않은 장.
     fn stats_codec_detail(&self) -> String {
         if !self.run_is_screen {
-            return "codec=h264".into();
+            return host_stats_codec_without_screen_run(self.run_id).into();
         }
         let behind = self.screen_frames_forwarded.saturating_sub(self.screen_request_forwarded.0);
         format!("codec={} frames={} behind={behind} profile={}", self.screen_codec_name, self.screen_frames_forwarded, conn_log_value(&self.sent_screen_profile))
@@ -1607,8 +1607,24 @@ async fn run_host_session(
     (reason, last_path, locked)
 }
 
+/// 화면 코덱 실행이 아닐 때 접속 통계 줄에 적는 코덱. 첫 실행의 머리가 오기 전(실행 번호 0 — 동의 창을 기다리는 동안 등)에는 코덱이 아직 없다.
+/// 그때도 h264 로 적으면 로그를 읽는 사람이 H.264 로 내려간 줄로 본다(2026-12-25 VM 실기 — H.264 인코더가 없는 Linux 호스트의 로그에 찍혔다).
+fn host_stats_codec_without_screen_run(run_id: u32) -> &'static str {
+    if run_id == 0 {
+        "codec=none"
+    } else {
+        "codec=h264"
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_stats_line_names_no_codec_before_the_first_run() {
+        assert_eq!(super::host_stats_codec_without_screen_run(0), "codec=none");
+        assert_eq!(super::host_stats_codec_without_screen_run(1), "codec=h264");
+    }
+
     /// 구조 규칙: 핸드셰이크는 기한 안에서만 기다린다. 멈춘 핸드셰이크를 만들려면 QUIC Initial 을 손으로 짜야 해서 동작으로는
     /// 재지 못한다 — 소스를 읽어 단언한다.
     #[test]
