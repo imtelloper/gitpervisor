@@ -580,13 +580,9 @@ impl StructureSearch {
             self.hash_whole_previous(threads);
             self.previous_hashed = true;
         }
+        self.clear_last_frame_marks();
         self.find_changed_blocks(picture, threads);
-        self.frame.push_tile.fill(false);
-        self.frame.ops.fill(BlockOp::Skip);
-        self.frame.transform_macroblocks.fill(false);
-        self.frame.context_vectors.fill(ContextVector::STILL);
         if self.changed_blocks.is_empty() {
-            self.proposals.fill(BlockProposal::default());
             return false;
         }
         self.frame_number = self.frame_number.wrapping_add(1);
@@ -659,6 +655,25 @@ impl StructureSearch {
             self.table_updates.push(hash, k as u32, false);
         }
         self.table.apply(&self.table_updates, threads);
+    }
+
+    /// 제안 · 장 명령을 비운다(모두 기본값 · "그대로"). 지난 장이 기본값이 아닌 값을 남긴 곳은 그 장의 바뀐 블록과 그 MB 뿐이라
+    /// (`propose_band` 는 바뀐 블록에만 제안을, 방식 결정은 바뀐 블록에만 명령을 · 바뀐 MB 에만 변환 · 문맥 벡터를 쓴다) 거기만 되돌리면
+    /// 배열을 통째로 채운 것과 같다. 초기화 장은 이 상태를 새로 만들어 목록이 빈 채로 시작한다.
+    fn clear_last_frame_marks(&mut self) {
+        let frame = &mut self.frame;
+        frame.push_tile.fill(false);
+        for &k in &self.changed_blocks {
+            let (k, mb) = (k as usize, self.geometry.macroblock_of(k as usize));
+            self.proposals[k] = BlockProposal::default();
+            frame.ops[k] = BlockOp::Skip;
+            frame.transform_macroblocks[mb] = false;
+            frame.context_vectors[mb] = ContextVector::STILL;
+        }
+        debug_assert!(self.proposals.iter().all(|p| *p == BlockProposal::default()), "a proposal outside the last frame's changed blocks");
+        debug_assert!(frame.ops.iter().all(|&op| op == BlockOp::Skip), "a block command outside the last frame's changed blocks");
+        debug_assert!(!frame.transform_macroblocks.contains(&true), "a transform macroblock outside the last frame's changed blocks");
+        debug_assert!(frame.context_vectors.iter().all(|&v| v == ContextVector::STILL), "a context vector outside the last frame's changed blocks");
     }
 
     /// 블록 줄마다: 원본끼리 견줘 바뀐 블록을 찾고, 바뀐 블록의 단색 여부와 해시를 구한다.
@@ -798,22 +813,34 @@ impl StructureSearch {
                 move_to_front(&mut frame_start.vectors, &mut frame_start.count, v);
             }
         }
+        // 바뀐 블록이 없는 띠는 어느 상태로 시작하든 제안을 기본값으로만 쓰고(굴려 찾기 기억은 바뀐 블록 자리만 쓰고 읽는다) 시작 상태를
+        // 그대로 돌려준다. 제안은 `clear_last_frame_marks` 가 이미 기본값으로 비웠으니 그런 띠는 정하지 않고 건너뛰어도 결과가 같다 — 블록 하나
+        // 바뀐 장에서 띠 수백 개를 나눠 주던 것과, 바뀐 띠 하나가 목록을 바꾸면 그 뒤 띠 전부를 몰이 스레드 혼자 다시 쓰던 것을 없앤다
+        // (어긋난 상태는 바뀐 블록 없는 띠를 지나도 그대로라 끝까지 간다). 바뀐 띠는 이 장에 처음 정할 때 늘 기억을 비운다
+        let mut band_has_changes = vec![false; bands.len()];
+        for &k in &self.changed_blocks {
+            band_has_changes[k as usize / band_blocks] = true;
+        }
         let first_band_end = decide(0, frame_start, true);
         if threads.count() == 1 || bands.len() < 3 {
-            (1..bands.len()).fold(first_band_end, |incoming, band| decide(band, incoming, true));
+            (1..bands.len()).fold(first_band_end, |incoming, band| if band_has_changes[band] { decide(band, incoming, true) } else { incoming });
             return;
         }
         // 직전 벡터는 띠를 건너 이어지므로 원래는 띠를 차례로 정해야 한다. 나머지 띠를 "첫 띠의 끝 상태로 시작한다" 고 짐작해 동시에 정하고,
         // 차례로 훑으며 짐작이 실제로 들어올 상태와 다른 띠만 다시 정한다 — 결과는 늘 차례로 정한 것과 같다(스레드 수와 무관).
         // 스크롤 · 영상은 띠 끝 상태가 거의 늘 같아 대부분 그대로 쓴다
+        let busy_bands: Vec<usize> = (1..bands.len()).filter(|&band| band_has_changes[band]).collect();
         let guessed_ends: Vec<Mutex<RecentVectors>> = (0..bands.len()).map(|_| Mutex::new(first_band_end)).collect();
-        threads.run(bands.len() - 1, &|i| {
-            let end = decide(i + 1, first_band_end, true);
-            *guessed_ends[i + 1].lock().unwrap_or_else(|e| e.into_inner()) = end;
+        threads.run(busy_bands.len(), &|i| {
+            let band = busy_bands[i];
+            let end = decide(band, first_band_end, true);
+            *guessed_ends[band].lock().unwrap_or_else(|e| e.into_inner()) = end;
         });
         let mut incoming = first_band_end;
         for band in 1..bands.len() {
-            incoming = if incoming == first_band_end {
+            incoming = if !band_has_changes[band] {
+                incoming
+            } else if incoming == first_band_end {
                 *guessed_ends[band].lock().unwrap_or_else(|e| e.into_inner())
             } else {
                 decide(band, incoming, false)

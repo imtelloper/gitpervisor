@@ -264,8 +264,12 @@ fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], changed
             }
         }
     });
-    out.clear();
-    out.resize(changed.len(), BundleBlockChoice::default());
+    // 장 사이에는 늘 모두 기본값이다(쓴 장이 끝에 바뀐 줄만 되돌린다) — 통째로 다시 채우지 않는다
+    if out.len() != changed.len() {
+        out.clear();
+        out.resize(changed.len(), BundleBlockChoice::default());
+    }
+    debug_assert!(out.iter().all(|choice| choice.op.is_none() && choice.bits == 0 && choice.exact_estimate == 0 && !choice.exact_pending), "a bundle choice left from the last frame");
     let mut classes = vec![0u8; changed.len()];
     let mut live = structure.clone();
     live.tile_pushes += inputs.tile_pushes;
@@ -690,6 +694,10 @@ impl DifferenceEncoder {
                     (true, false) => bundle[k].op.unwrap_or(BlockOp::Code),
                 };
             }
+        }
+        // 묶음 결정은 여기서 다 썼다 — 고른 자리(바뀐 블록 줄)만 기본값으로 되돌려 다음 장이 통째로 채우지 않게 한다
+        for row in geometry.busy_block_rows(changed_rows) {
+            self.bundle[row].fill(BundleBlockChoice::default());
         }
         let transform = &self.transform;
         let context_inputs = ContextVectorInputs {
