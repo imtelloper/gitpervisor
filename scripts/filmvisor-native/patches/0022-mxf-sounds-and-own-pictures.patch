@@ -1,0 +1,316 @@
+Filmvisor patch 0022 — MXF: each sound from its own body, big-endian PCM, and pictures and sounds that can't be read are named.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: some recorders' MXF files played wrong sound, or opened without their picture or sound and without a word. The MXF reader of
+craft-libs goes by element numbers alone, takes all PCM for little-endian, and doesn't report a picture under a key it doesn't know. It
+stays as it is; this app makes up for it.
+- codecs/src/mxf.rs, `own_chunks`: a sound track keeps the elements of its own body only, told by the partition they lie in (SMPTE ST
+  377-1). Files that give each sound a body number their elements all alike, and each track played all of them.
+- `Swapped`: PCM whose descriptor says that the highest byte comes first, as in AIFF, is turned around as it is read.
+- `vendor_picture`: a file that seems to have sound only is searched for picture elements under a key of its maker's own, and is refused
+  with that reason (VENDOR_PICTURE in media/src/lib.rs) instead of opening as sound alone.
+- `compressed_sounds`: in a file with a picture and no PCM, sounds of other codings are streams now, named and silent.
+- Files of both kinds go to the FFmpeg bridge (0009) because of that. ui-egui/src/app/photos.rs, i18n/ko.tsv: the refusal is translated.
+- Tests: files of two sounds from craft-libs' own MXF writer, changed to have each of the four.
+
+diff --git a/crates/codecs/src/mxf.rs b/crates/codecs/src/mxf.rs
+index 0f914f2a563b959bc07ce36a2603c687ba15878a..cfb21049efef2d7b79551e706cf8bb67f2781484 100644
+--- a/crates/codecs/src/mxf.rs
++++ b/crates/codecs/src/mxf.rs
+@@ -7,12 +7,13 @@
+ //!   the B pictures, a file cut short, which has the index of its first parts at most), the picture
+ //!   headers.
+ //! - Audio: every PCM sound track (Broadcast Wave / AES3, ST 382; ST 331 AES3 elements in D-10)
+-//!   is presented as one multichannel stream, sample-exact.
++//!   is presented as one multichannel stream, sample-exact. Sounds of other codings are named, and
++//!   silent, in a file with a picture and no PCM.
+ //! - Start timecode: the material package's timecode track.
+ 
+ use std::sync::Arc;
+ 
+-use craft_media::mxf::{Codec, EssenceTrack, MxfFile, Timecode, TrackKind};
++use craft_media::mxf::{Chunk, Codec, EssenceTrack, MxfFile, SoundFormat, SoundInfo, Timecode, TrackKind};
+ use craft_video::mpeg2;
+ use filmcraft_bitstream::{annexb_nals, unescape_rbsp};
+ use filmcraft_frame::{AudioBuffer, VideoFrame};
+@@ -260,6 +261,84 @@ fn mpeg2_order(heads: &mut dyn Iterator<Item = Vec<u8>>) -> Option<Order> {
+     Some(order)
+ }
+ 
++/// Leave every sound track the elements of its own body. The reader goes by their number alone, which is a track's own only
++/// within one (SMPTE ST 377-1): recorders that give each sound a body number them all alike, and each would play all of them.
++fn own_chunks(file: &mut MxfFile) {
++    let MxfFile { partitions, tracks, .. } = file;
++    for t in tracks.iter_mut().filter(|t| t.kind == TrackKind::Sound && t.body_sid != 0) {
++        let body = t.body_sid;
++        let own = |c: &Chunk| {
++            let behind = partitions.partition_point(|p| p.offset < c.offset);
++            partitions[..behind].last().is_some_and(|p| p.body_sid == body)
++        };
++        if !t.chunks.iter().any(own) {
++            continue;
++        }
++        t.chunks.retain(own);
++        let mut first = 0;
++        for c in &mut t.chunks {
++            c.first_sample = first;
++            first += c.samples;
++        }
++    }
++}
++
++/// Whether the file holds a picture under its maker's own element key, of which the reader, which knows the standard's, says
++/// nothing.
++fn vendor_picture(r: &dyn ByteReader, file: &MxfFile) -> bool {
++    file.partitions.iter().filter(|p| p.body_sid != 0).take(4).any(|p| {
++        let mut at = p.essence_start.unwrap_or(p.offset);
++        // where the reader found the first element it knows, the next picture is a frame away
++        (0..64).any(|_| {
++            // shorter at the file's end
++            let Some(klv) = read_range(r, at, 25).ok().filter(|klv| klv.len() == 25) else { return false };
++            let (key, length) = klv.split_at(16);
++            // the length: in one byte, or behind the count of its bytes
++            let more = if length[0] < 0x80 { 0 } else { usize::from(length[0] & 0x7F).min(8) };
++            let len = if more == 0 { length[0].into() } else { length[1..=more].iter().fold(0, |len, b| len << 8 | u64::from(*b)) };
++            at = at.saturating_add(17 + more as u64).saturating_add(len);
++            let element = key.starts_with(&[0x06, 0x0E, 0x2B, 0x34, 0x01, 0x02]);
++            element && key[8..12] != [0x0D, 0x01, 0x03, 0x01] && matches!(key[12], 0x05 | 0x15)
++        })
++    })
++}
++
++/// The sounds of a file without any PCM, which play silent: each a stream of its own, by the number other readers give it too.
++fn compressed_sounds(file: &MxfFile) -> Vec<AudioStreamInfo> {
++    let sounds = file.tracks.iter().filter(|t| t.kind == TrackKind::Sound && !t.chunks.is_empty());
++    sounds
++        .filter_map(|t| {
++            let sound = t.sound.clone().unwrap_or_default();
++            let rate = if sound.sample_rate.is_valid() { sound.sample_rate.as_f64().round() as u32 } else { 48_000 };
++            let (sample_rate, channels) = filmcraft_media::bounded_audio_dimensions(rate, sound.channels.max(1)).ok()?;
++            Some(AudioStreamInfo { sample_rate, channels, codec: "compressed (unsupported)".into(), bits_per_sample: None })
++        })
++        .collect()
++}
++
++/// Whether the descriptor says that the samples' highest byte comes first, as in AIFF: the reader takes every PCM for WAVE's.
++fn big_endian(sound: &SoundInfo) -> bool {
++    sound.sound_coding.is_some_and(|coding| coding.0[8..13] == [0x04, 0x02, 0x02, 0x01, 0x7E])
++}
++
++/// A file whose reads are whole frames of big-endian samples, as little-endian ones.
++struct Swapped<'a> {
++    src: &'a crate::Src,
++    frame: usize,
++    sample: usize,
++}
++
++impl craft_media::ByteSource for Swapped<'_> {
++    fn len(&self) -> u64 {
++        self.src.len()
++    }
++    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
++        self.src.read_at(offset, buf)?;
++        buf.chunks_exact_mut(self.frame).flat_map(|frame| frame.chunks_exact_mut(self.sample)).for_each(<[u8]>::reverse);
++        Ok(())
++    }
++}
++
+ impl MxfSource {
+     pub fn open(name: &str, bytes: Arc<[u8]>) -> crate::Result<Self> {
+         Self::open_reader(name, Arc::new(filmcraft_media::reader::MemReader(bytes)))
+@@ -275,17 +354,22 @@ impl MxfSource {
+         for w in &file.warnings {
+             log::warn!("{name}: {w}");
+         }
++        own_chunks(&mut file);
+         let vtrack = file.track_of_kind(TrackKind::Picture);
+         let atracks: Vec<usize> = file
+             .tracks
+             .iter()
+             .enumerate()
+-            .filter(|(_, t)| t.kind == TrackKind::Sound && !t.chunks.is_empty() && t.sound_format != craft_media::mxf::SoundFormat::Other)
++            .filter(|(_, t)| t.kind == TrackKind::Sound && !t.chunks.is_empty() && t.sound_format != SoundFormat::Other)
+             .map(|(i, _)| i)
+             .collect();
+         if vtrack.is_none() && atracks.is_empty() {
+             return Err(CodecError::Unsupported("MXF: no playable picture or PCM sound tracks".into()));
+         }
++        // its sound alone would pass for all there is of it
++        if vtrack.is_none() && vendor_picture(&*bytes.0, &file) {
++            return Err(CodecError::Unsupported(format!("{name}: {}", filmcraft_media::VENDOR_PICTURE)));
++        }
+         // Video
+         let mut video = None;
+         let mut picture = None;
+@@ -416,12 +500,16 @@ impl MxfSource {
+             (None, Some(a)) => Tick::from_units(aframes as i64, a.sample_rate as i64),
+             _ => Tick::ZERO,
+         };
++        let mut audio_streams: Vec<_> = audio.into_iter().collect();
++        if atracks.is_empty() {
++            audio_streams = compressed_sounds(&file);
++        }
+         let mut info = MediaInfo {
+             name: name.to_string(),
+             kind: if video.is_some() { MediaKind::Movie } else { MediaKind::AudioOnly },
+             duration,
+             video,
+-            audio_streams: audio.into_iter().collect(),
++            audio_streams,
+             container: format!("MXF {}", file.operational_pattern.name()),
+             start_timecode: None,
+             drop_frame_timecode: false,
+@@ -531,14 +619,23 @@ impl MediaSource for MxfSource {
+         if b > a {
+             let mut c0 = 0;
+             for &(ti, first) in &self.atracks {
+-                let pcm = self.file.read_pcm(&self.bytes, ti, first + a as u64, (b - a) as usize).map_err(|e| MediaError::Decode(e.to_string()))?;
++                let t = &self.file.tracks[ti];
++                let (first, frames) = (first + a as u64, (b - a) as usize);
++                let pcm = match t.sound.as_ref().filter(|sound| t.sound_format == SoundFormat::Pcm && big_endian(sound)) {
++                    Some(sound) => {
++                        let swapped = Swapped { src: &self.bytes, frame: sound.frame_bytes(), sample: (sound.bits as usize).div_ceil(8).max(1) };
++                        self.file.read_pcm(&swapped, ti, first, frames)
++                    }
++                    None => self.file.read_pcm(&self.bytes, ti, first, frames),
++                };
++                let pcm = pcm.map_err(|e| MediaError::Decode(e.to_string()))?;
+                 for (k, p) in pcm.into_iter().enumerate() {
+                     if let Some(dst) = src.get_mut(c0 + k) {
+                         let at = (a - s0) as usize;
+                         dst[at..at + p.len()].copy_from_slice(&p);
+                     }
+                 }
+-                c0 += self.file.tracks[ti].sound.as_ref().map_or(1, |s| s.channels.max(1) as usize);
++                c0 += t.sound.as_ref().map_or(1, |s| s.channels.max(1) as usize);
+             }
+         }
+         if exact {
+@@ -628,6 +725,82 @@ mod tests {
+         }
+     }
+ 
++    /// An MXF file of two frames: two sounds of one channel, and a picture if asked for.
++    fn two_sounds(picture: bool) -> Vec<u8> {
++        use craft_media::mxf::{FrameInfo, MxfWriter, PackageIds, Pattern, PictureCoding, PictureDesc, Rational, SoundDesc, WriterConfig};
++        let mut cfg = WriterConfig::new(Pattern::Op1a, Rational::new(25, 1), PackageIds::from_seed("sounds", "sounds"));
++        cfg.picture = picture.then(|| PictureDesc::new(PictureCoding::ProRes { profile: 3 }, 64, 64));
++        cfg.sound = vec![SoundDesc { sample_rate: 48_000, channels: 1, bits: 16 }; 2];
++        let mut w = MxfWriter::new(std::io::Cursor::new(Vec::new()), cfg).unwrap();
++        for _ in 0..2 {
++            if picture {
++                w.push_picture(&[0; 512], FrameInfo::intra()).unwrap();
++            }
++            w.push_sound(0, &[0x01, 0x40].repeat(1920)).unwrap();
++            w.push_sound(1, &[0x01, 0x20].repeat(1920)).unwrap();
++        }
++        w.finish().unwrap().into_inner()
++    }
++
++    /// Some recorders put each sound into a body of its own and number them all alike.
++    #[test]
++    fn sounds_numbered_alike_are_told_apart_by_their_bodies() {
++        let mut file = craft_media::mxf::open(&two_sounds(true)[..]).unwrap();
++        let sounds: Vec<usize> = (0..file.tracks.len()).filter(|i| file.tracks[*i].kind == TrackKind::Sound).collect();
++        let stored: Vec<Chunk> = sounds.iter().flat_map(|i| file.tracks[*i].chunks.clone()).collect();
++        assert!(stored.iter().all(|c| c.samples == 1920));
++        let part = |offset, body_sid| craft_media::mxf::Partition { offset, body_sid, ..file.partitions[0].clone() };
++        // the bodies as they lie in the file: 7, 8, 7 again
++        file.partitions = vec![part(0, 1), part(1_000, 7), part(2_000, 8), part(3_000, 7)];
++        for (i, body) in sounds.iter().zip([7, 8]) {
++            let t = &mut file.tracks[*i];
++            t.body_sid = body;
++            t.chunks = [1_100, 2_100, 3_100].map(|offset| Chunk { offset, ..stored[0] }).to_vec();
++        }
++        own_chunks(&mut file);
++        let of = |i: usize| file.tracks[sounds[i]].chunks.iter().map(|c| (c.offset, c.first_sample)).collect::<Vec<_>>();
++        assert_eq!((of(0), of(1)), (vec![(1_100, 0), (3_100, 1920)], vec![(2_100, 0)]));
++        // a body no partition has says nothing of the elements
++        file.tracks[sounds[0]].body_sid = 9;
++        own_chunks(&mut file);
++        assert_eq!(file.tracks[sounds[0]].chunks.len(), 2);
++    }
++
++    #[test]
++    fn big_endian_samples_are_read_as_such() {
++        let mut src = MxfSource::open("aiff.mxf", two_sounds(false).into()).unwrap();
++        let first = |src: &MxfSource| src.audio(0, 1, 48_000).unwrap().channels.iter().map(|c| c[0]).collect::<Vec<_>>();
++        assert_eq!(first(&src), [16_385.0 / 32_768.0, 8_193.0 / 32_768.0]);
++        // uncompressed sound as AIFF has it (SMPTE RP 224), for the second alone
++        let aiff = craft_media::mxf::Ul([6, 0x0E, 0x2B, 0x34, 4, 1, 1, 7, 4, 2, 2, 1, 0x7E, 0, 0, 0]);
++        src.file.tracks[1].sound.as_mut().unwrap().sound_coding = Some(aiff);
++        assert_eq!(first(&src), [16_385.0 / 32_768.0, 288.0 / 32_768.0]);
++    }
++
++    /// Its sound alone would pass for all there is of the file.
++    #[test]
++    fn a_picture_under_its_makers_own_key_is_refused() {
++        let mut bytes = two_sounds(true);
++        MxfSource::open("a.mxf", bytes.clone().into()).unwrap();
++        MxfSource::open("sound.mxf", two_sounds(false).into()).unwrap();
++        let standard = [0x0D, 0x01, 0x03, 0x01, 0x15];
++        let elements: Vec<usize> = bytes.windows(5).enumerate().filter(|(_, w)| *w == standard).map(|(i, _)| i).collect();
++        assert!(!elements.is_empty());
++        elements.into_iter().for_each(|i| bytes[i..i + 4].copy_from_slice(&[0x0E, 0x7F, 0x03, 0x01]));
++        let Err(CodecError::Unsupported(why)) = MxfSource::open("a.mxf", bytes.into()) else { panic!("opened") };
++        assert_eq!(why, format!("a.mxf: {}", filmcraft_media::VENDOR_PICTURE));
++    }
++
++    #[test]
++    fn compressed_sounds_are_named_and_silent() {
++        let mut file = craft_media::mxf::open(&two_sounds(true)[..]).unwrap();
++        for t in &mut file.tracks {
++            t.sound_format = SoundFormat::Other;
++        }
++        let sounds = compressed_sounds(&file);
++        assert_eq!(sounds.iter().map(|a| (a.undecodable(), a.sample_rate, a.channels)).collect::<Vec<_>>(), [(Some("compressed"), 48_000, 1); 2]);
++    }
++
+     fn track(codec: Codec, samples: Vec<craft_media::mxf::Sample>) -> EssenceTrack {
+         let mut cfg = craft_media::mxf::WriterConfig::new(
+             craft_media::mxf::Pattern::Op1a,
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 0bb4599ba04b4d2c87d3ef340306309d48f2879f..bcafe089b3c0d951bb3b31f50ec2112e7213c7df 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -412,6 +412,9 @@ pub const NOT_SUPPORTED: &str = "files are not supported in this version";
+ /// What a file no opener knows says. The interface translates it.
+ pub const UNRECOGNISED: &str = "unrecognised format";
+ 
++/// What is said of a file whose picture is in a format of its maker's own. The interface translates it.
++pub const VENDOR_PICTURE: &str = "its picture is in its maker's own format, which this version can't open";
++
+ /// Why the file `name`, which no opener took, does not open.
+ pub(crate) fn unrecognised(name: &str) -> MediaError {
+     MediaError::Unsupported(match unsupported_format(Path::new(name)) {
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 183eccb172ccc3170e6ae46bbca7e718890a0b03..162f795498a992ef99acdaac694893db63c53d5e 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -39,7 +39,14 @@ impl FilmcraftApp {
+ 
+ /// What the engine's messages say of files this app doesn't open.
+ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+-    let others = [filmcraft_media::NOT_SUPPORTED, refused::CONVERT, filmcraft_media::UNRECOGNISED, ffmpeg_bridge::SILENT, ffmpeg_bridge::LINK_LATER];
++    let others = [
++        filmcraft_media::NOT_SUPPORTED,
++        refused::CONVERT,
++        filmcraft_media::UNRECOGNISED,
++        filmcraft_media::VENDOR_PICTURE,
++        ffmpeg_bridge::SILENT,
++        ffmpeg_bridge::LINK_LATER,
++    ];
+     system::TEXTS.into_iter().chain(exr::TEXTS).chain(others)
+ }
+ 
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index d9c4d434b296c4bbd340f5411c0913ee5c29baa7..21a807b43b4318c244ee3e5ffb089b050cc1ed8a 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5049,6 +5049,7 @@
+ 	files are not supported in this version	파일은 이 버전에서 열 수 없습니다
+ 	; convert to PNG, TIFF, JPEG or WebP	. PNG · TIFF · JPEG · WebP 가운데 하나로 변환해 주세요.
+ 	unrecognised format	알 수 없는 형식입니다
++	its picture is in its maker's own format, which this version can't open	그림이 제조사 고유 형식이라 이 버전에서 열 수 없습니다
+ 	sound is not supported in this version, and stays silent	소리는 이 버전에서 재생할 수 없어 무음으로 둡니다
+ 	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+ 	Opening photos	사진 여는 중

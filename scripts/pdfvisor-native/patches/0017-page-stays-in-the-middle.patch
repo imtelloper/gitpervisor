@@ -1,0 +1,246 @@
+Pdfvisor patch 0017 — a page among pages of other sizes stays in the middle of a new room
+
+Base: v0.23.2 + 0001-0016.
+
+0015 puts a page in place when it comes to be shown. The scroll area is still as wide as the document's widest page,
+so three things moved the page off the middle, or cut it off, afterwards:
+
+- a side panel or a narrower window at Fit one full page: the page keeps its size and the page view its offset, so the
+  page stood to the right of the middle and could run under the panel's edge;
+- full screen, entered or left: it was placed with the margins of the display before;
+- an undo, a save or an edit of the whole document put a page that the reader had moved, by a zoom at the pointer, back
+  in the middle.
+
+The page is now placed again when the room's width or the margins change, and an edit places it again only when it
+changes the pages' sizes. Where a new room changes the zoom too (Fit width), the page view already keeps the page in
+the middle and the reader's line at the top, so it is left to do so. Documents whose pages are all one size are laid
+out as before.
+
+- crates/ui-egui/src/canvas/zoom.rs: `RowPlaced`, what the page was placed by; `place_shown_row` compares it.
+- crates/ui-egui/src/canvas.rs: `document_changed` forgets the place only with the sizes.
+- crates/ui-egui/tests/it/view.rs: window widths, full screen with and without a turn, and an edit.
+
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 95cbe9a85..ebb88cf4d 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -10,7 +10,6 @@ use std::sync::Arc;
+ 
+ use craft::behavior::{CanvasView, PointerButton, PressPhase, Selection};
+ use craft::host::queue::{JobQueue, QueueOptions};
+-use craft::pages::LayoutOptions;
+ use craft::pages::ui::{
+     GoToPlace, PageBody, PageView, PageViewOutput, PageViewState, PlacedPage, TextMark, TextMarks, TextSelectState, TextSelection,
+ };
+@@ -184,9 +183,8 @@ pub struct DocView {
+     /// The spacing the last pass laid the pages out with (written by [`document_area_at`]); `None` before the first.
+     // PLAN: `PageSpacing` has no default (it comes from the page view's tokens), so the record is an `Option`.
+     pub spacing: Option<PageSpacing>,
+-    /// The page or spread [`place_shown_row`](Self::place_shown_row) placed last, and how it was shown: the rest of
+-    /// the layout, the fit, the rotation and whether it filled the screen.
+-    row_placed: Option<(Range<usize>, LayoutOptions, Fit, u16, bool)>,
++    /// What [`place_shown_row`](Self::place_shown_row) placed last.
++    row_placed: Option<zoom::RowPlaced>,
+     /// The document area on screen in the last pass (written by [`document_area_at`]).
+     viewport: Rect,
+     /// The canvas view of the last pass (written by [`document_area_at`]), for the zoom field between frames.
+@@ -665,8 +663,12 @@ impl DocView {
+     pub fn document_changed(&mut self, ctx: &egui::Context, info: &DocInfo) {
+         self.invalidate_content();
+         self.page_count = info.pages.len();
+-        self.page_sizes = info.pages.iter().map(|p| (p.width, p.height)).collect();
+-        self.row_placed = None;
++        let sizes: Vec<_> = info.pages.iter().map(|p| (p.width, p.height)).collect();
++        // An edit, an undo or a save that leaves the sizes leaves the page where the reader has it.
++        if sizes != self.page_sizes {
++            self.page_sizes = sizes;
++            self.row_placed = None;
++        }
+         let last = self.page_count.saturating_sub(1);
+         self.view.current = self.view.current.min(last);
+         let gone = |p: &usize| *p > last;
+@@ -1891,8 +1893,8 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
+         focus::request(ui.ctx(), FocusTarget::Id(out.canvas.response.id));
+     }
+     // A zoom at the pointer leaves the fit in the pass itself, and keeps the point under it where it is.
+-    if let Some((_, _, fit, _, _)) = &mut view.row_placed {
+-        *fit = view.view.fit;
++    if let Some(placed) = &mut view.row_placed {
++        placed.fit = view.view.fit;
+     }
+     if view.view.continuous
+         && let Some(page) = body_out.pressed_page
+diff --git a/crates/ui-egui/src/canvas/zoom.rs b/crates/ui-egui/src/canvas/zoom.rs
+index e33cbc316..a3bc2848d 100644
+--- a/crates/ui-egui/src/canvas/zoom.rs
++++ b/crates/ui-egui/src/canvas/zoom.rs
+@@ -1,9 +1,23 @@
++use std::ops::Range;
++
+ use craft::behavior::kurbo::Size;
+ use craft::pages::ui::THUMBNAIL_ZOOM;
+-use craft::pages::{Fit, LayoutOptions, PageDisplay, SCREEN_POINTS_PER_POINT, fit_scale, place_pages, shown_row};
++use craft::pages::{Fit, LayoutOptions, PageDisplay, PageSpacing, SCREEN_POINTS_PER_POINT, fit_scale, place_pages, shown_row};
+ 
+ use super::{DocInfo, DocView, PT, Rect, SavedDisplay, vec2};
+ 
++/// The page or spread [`DocView::place_shown_row`] placed, and what it was placed by.
++#[derive(Clone, Debug, PartialEq)]
++pub(super) struct RowPlaced {
++    row: Range<usize>,
++    options: LayoutOptions,
++    pub(super) fit: Fit,
++    rotation: u16,
++    /// Full screen's differs, and is known a pass after it is entered or left.
++    spacing: PageSpacing,
++    room_width: f32,
++}
++
+ impl DocView {
+     /// Whether Select All of the document applies: it belongs to continuous scrolling, and the flag stays set
+     /// while the view is paged.
+@@ -157,16 +171,15 @@ impl DocView {
+ 
+     /// Showing one page or spread at a time, puts one that comes to be shown in view sideways, before the pass that
+     /// draws it in `viewport`: in the middle when it fits there, else no farther than its edges. From then on the
+-    /// reader's scrolling moves it.
++    /// reader's scrolling moves it, until the room it has changes.
+     ///
+     /// `PageView` makes the scroll area as wide as the document's widest page would be at the zoom of the page shown,
+     /// and a turn (a key, the wheel, the scroll bar, a command) keeps the offset of the page before. Among pages of
+     /// different sizes that is another place: the new page is cut off, or beside the window and not seen at all.
+     pub(super) fn place_shown_row(&mut self, viewport: Rect) {
+         let Some(spacing) = self.spacing else { return };
+-        let filled = self.fills_screen();
+         // Full screen centres a spread itself, in a layout of its own.
+-        if self.view.continuous || (filled && self.view.display == PageDisplay::TwoUp) {
++        if self.view.continuous || (self.fills_screen() && self.view.display == PageDisplay::TwoUp) {
+             self.row_placed = None;
+             return;
+         }
+@@ -178,17 +191,31 @@ impl DocView {
+             ..LayoutOptions::ACROBAT
+         };
+         let row = shown_row(self.page_sizes.len(), self.view.current, &options);
+-        let now = Some((row.clone(), options, self.view.fit, self.view.rotation, filled));
+-        if self.row_placed == now {
++        let now = RowPlaced {
++            row: row.clone(),
++            options,
++            fit: self.view.fit,
++            rotation: self.view.rotation,
++            spacing,
++            room_width: viewport.width(),
++        };
++        let last = self.row_placed.replace(now.clone());
++        if last.as_ref() == Some(&now) {
+             return;
+         }
+-        self.row_placed = now;
+         let turned = self.view.rotation % 180 == 90;
+         let size = |&(w, h): &(f32, f32)| if turned { Size::new(h.into(), w.into()) } else { Size::new(w.into(), h.into()) };
+         let sizes: Vec<Size> = self.page_sizes.iter().map(size).collect();
+         let room = Size::new(viewport.width().into(), viewport.height().into());
+-        let scale = fit_scale(&sizes, room, self.view.fit, &options, &spacing, Some(self.view.current));
+-        let laid = place_pages(&sizes, scale.unwrap_or(self.view.zoom * SCREEN_POINTS_PER_POINT), room, &options, &spacing);
++        let shown_scale = self.view.zoom * SCREEN_POINTS_PER_POINT;
++        let scale = fit_scale(&sizes, room, self.view.fit, &options, &spacing, Some(self.view.current)).unwrap_or(shown_scale);
++        // Where a new room changes the scale, `PageView` keeps the page in the middle, and the reader's line at the
++        // top; an offset changed here would make it give that up.
++        let only_room = last.is_some_and(|last| RowPlaced { room_width: now.room_width, ..last } == now);
++        if only_room && (scale - shown_scale).abs() > 1e-6 * scale {
++            return;
++        }
++        let laid = place_pages(&sizes, scale, room, &options, &spacing);
+         let Some(shown) = laid.rects.get(row).and_then(|row| row.iter().copied().reduce(|a, b| a.union(b))) else { return };
+         // The offsets that put the row's left and right edges at the window's; they cross when the row fits.
+         let (left, right) = (shown.x0 - spacing.side, shown.x1 + spacing.side - room.width);
+diff --git a/crates/ui-egui/tests/it/view.rs b/crates/ui-egui/tests/it/view.rs
+index 64ae5be7c..f706a2af6 100644
+--- a/crates/ui-egui/tests/it/view.rs
++++ b/crates/ui-egui/tests/it/view.rs
+@@ -961,6 +961,84 @@ fn a_turn_among_pages_of_different_sizes_shows_the_page_in_the_window() {
+     }
+ }
+ 
++/// The room beside or around the page changes under the same scroll offset: a panel or the window's edge, full screen.
++/// An edit doesn't change it, so the page stays where the reader has it.
++#[test]
++fn a_page_of_a_document_of_mixed_sizes_stays_in_the_middle_of_a_room_that_changes() {
++    use pdfcraft_ui_egui::canvas::Fit;
++    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|cc| {
++        crate::support::install_runtime(&cc.egui_ctx);
++        let mut app = crate::control::new_app();
++        let sizes = [(300, 400), (12000, 4000), (900, 1600), (600, 600)];
++        app.open_bytes(&egui::Context::default(), "sizes.pdf", None, pages_sized(&sizes)).expect("opens");
++        app.set_option(&egui::Context::default(), "layout", "single").unwrap();
++        app.views[0].view.fit = Fit::Page;
++        app
++    });
++    h.run_steps(4);
++    h.set_option("page", "3").unwrap();
++    h.run_steps(4);
++    let centred = |h: &Harness<'static, PdfCraftApp>, what: &str| {
++        let vp = h.state().views[0].viewport_rect();
++        let page = h.state().views[0].current();
++        let r = rect(h, page).unwrap_or_else(|| panic!("{what}: page {} isn't in the window", page + 1));
++        assert!((r.center().x - vp.center().x).abs() < 1.0, "{what}: {r:?} in the middle of {vp:?}");
++    };
++    let resize = |h: &mut Harness<'static, PdfCraftApp>, width: f32| {
++        h.set_size(egui::vec2(width, 900.0));
++        h.run_steps(4);
++    };
++    centred(&h, "fit page");
++    for width in [1100.0, 800.0, 1400.0] {
++        resize(&mut h, width);
++        centred(&h, &format!("fit page, window {width}"));
++    }
++    for turn in [None, Some("view.next_page")] {
++        assert!(h.execute("view.full_screen"));
++        h.run_steps(6);
++        centred(&h, "full screen");
++        turn.into_iter().for_each(|turn| assert!(h.execute(turn)));
++        h.run_steps(6);
++        centred(&h, "full screen, turned");
++        assert!(h.execute("view.full_screen"));
++        h.run_steps(6);
++        centred(&h, "full screen left");
++    }
++    // Fit width: the reader's line stays at the top too.
++    h.state_mut().views[0].view.fit = Fit::Width;
++    h.set_option("page", "3").unwrap();
++    h.run_steps(4);
++    h.state_mut().views[0].view.offset.1 += 150.0;
++    h.run_steps(4);
++    let top = rect(&h, 2).expect("shown").min.y;
++    resize(&mut h, 1000.0);
++    centred(&h, "fit width, window 1000");
++    assert!((rect(&h, 2).expect("shown").min.y - top).abs() < 1.0, "the top of the view stays");
++    // A page that fits, off the middle after a zoom at the pointer, then an edit that leaves the pages' sizes.
++    h.set_option("zoom", "50").unwrap();
++    resize(&mut h, 1400.0);
++    let pointer = rect(&h, 2).expect("shown").lerp_inside(egui::vec2(0.0, 0.5));
++    h.event(egui::Event::PointerMoved(pointer));
++    h.step();
++    h.event(egui::Event::Zoom(1.1));
++    crate::support::settle(&mut h);
++    let zoomed = rect(&h, 2).expect("shown");
++    let middle = h.state().views[0].viewport_rect().center().x;
++    assert!((zoomed.min.x - pointer.x).abs() < 1.5, "the zoom keeps the page's edge under the pointer: {zoomed:?}");
++    assert!((zoomed.center().x - middle).abs() > 10.0, "off the middle: {zoomed:?}");
++    let info = {
++        let app = h.state();
++        app.session.get(app.views[0].id).expect("the document").info.clone()
++    };
++    let ctx = h.ctx.clone();
++    h.state_mut().views[0].document_changed(&ctx, &info);
++    h.run_steps(4);
++    assert_eq!(rect(&h, 2), Some(zoomed), "an edit leaves the page where it is");
++    // The page fits, so a new room puts it in the middle again.
++    resize(&mut h, 1200.0);
++    centred(&h, "50%, window 1200");
++}
++
+ #[test]
+ fn pages_shorter_than_the_window_sit_in_its_middle() {
+     let centred = |h: &Harness<'static, PdfCraftApp>, r: egui::Rect| {

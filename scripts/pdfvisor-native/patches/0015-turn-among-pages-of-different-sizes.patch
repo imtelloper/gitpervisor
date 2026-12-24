@@ -1,0 +1,242 @@
+Pdfvisor patch 0015 — a turn among pages of different sizes shows the page
+
+Base: v0.23.2 + 0001-0014.
+
+Showing one page at a time, a turn to a page of another size could leave the window empty, or the page cut off at one
+side: at Fit one full page, going back from a large photo to a small one showed nothing. The page view of craft-pages
+makes the scroll area as wide as the document's widest page is at the zoom of the page shown, and a turn keeps the
+horizontal offset of the page before. A small page is zoomed in to fit, so the area grows to several times the
+window, with the page in its middle and the window still at its left.
+
+craft-pages is a git dependency and this build keeps no copy of it, so the document area puts the page in place
+before the pass that draws it: in the middle when it fits the window, else no farther than its edges. That covers
+every way to turn (commands, keys, the wheel, the scroll bar, a page number, full screen), the first page of a
+document that opens, and spreads. Documents whose pages are all one size are laid out as before, and a zoom keeps the
+point it is anchored on.
+
+- crates/ui-egui/src/canvas/zoom.rs: `place_shown_row`.
+- crates/ui-egui/src/canvas.rs: `document_area_at` calls it; `row_placed` is the page or spread it placed last, and how
+  it was shown.
+- crates/ui-egui/tests/it/view.rs: turns through pages of six sizes, one page and two at a time, at the fits and at
+  100%.
+
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 2d06b0317..95cbe9a85 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -10,6 +10,7 @@ use std::sync::Arc;
+ 
+ use craft::behavior::{CanvasView, PointerButton, PressPhase, Selection};
+ use craft::host::queue::{JobQueue, QueueOptions};
++use craft::pages::LayoutOptions;
+ use craft::pages::ui::{
+     GoToPlace, PageBody, PageView, PageViewOutput, PageViewState, PlacedPage, TextMark, TextMarks, TextSelectState, TextSelection,
+ };
+@@ -183,6 +184,9 @@ pub struct DocView {
+     /// The spacing the last pass laid the pages out with (written by [`document_area_at`]); `None` before the first.
+     // PLAN: `PageSpacing` has no default (it comes from the page view's tokens), so the record is an `Option`.
+     pub spacing: Option<PageSpacing>,
++    /// The page or spread [`place_shown_row`](Self::place_shown_row) placed last, and how it was shown: the rest of
++    /// the layout, the fit, the rotation and whether it filled the screen.
++    row_placed: Option<(Range<usize>, LayoutOptions, Fit, u16, bool)>,
+     /// The document area on screen in the last pass (written by [`document_area_at`]).
+     viewport: Rect,
+     /// The canvas view of the last pass (written by [`document_area_at`]), for the zoom field between frames.
+@@ -609,6 +613,7 @@ impl DocView {
+             reports: RenderReports::default(),
+             textures: TextureStatistics::default(),
+             spacing: None,
++            row_placed: None,
+             viewport: Rect::NOTHING,
+             canvas: None,
+             middle_scrolling: false,
+@@ -661,6 +666,7 @@ impl DocView {
+         self.invalidate_content();
+         self.page_count = info.pages.len();
+         self.page_sizes = info.pages.iter().map(|p| (p.width, p.height)).collect();
++        self.row_placed = None;
+         let last = self.page_count.saturating_sub(1);
+         self.view.current = self.view.current.min(last);
+         let gone = |p: &usize| *p > last;
+@@ -1727,6 +1733,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
+     // Full screen shows the pages on black, as production does.
+     let surround = if app.full_screen_document() { PasteboardColor::Black } else { PasteboardColor::Default };
+     let view = &mut app.views[index];
++    view.place_shown_row(rect);
+     // PLAN: assumed `page_tools::seen_tool(&PageSession, QuickTool) -> QuickTool`, the placing rule `page_tool`
+     // applies (copied comments on the pointer make the page see Select), so the parts gate on the same tool.
+     let tool = page_tools::seen_tool(&view.session, chosen);
+@@ -1883,6 +1890,10 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
+     {
+         focus::request(ui.ctx(), FocusTarget::Id(out.canvas.response.id));
+     }
++    // A zoom at the pointer leaves the fit in the pass itself, and keeps the point under it where it is.
++    if let Some((_, _, fit, _, _)) = &mut view.row_placed {
++        *fit = view.view.fit;
++    }
+     if view.view.continuous
+         && let Some(page) = body_out.pressed_page
+     {
+diff --git a/crates/ui-egui/src/canvas/zoom.rs b/crates/ui-egui/src/canvas/zoom.rs
+index 08dee8eb2..e33cbc316 100644
+--- a/crates/ui-egui/src/canvas/zoom.rs
++++ b/crates/ui-egui/src/canvas/zoom.rs
+@@ -1,7 +1,8 @@
++use craft::behavior::kurbo::Size;
+ use craft::pages::ui::THUMBNAIL_ZOOM;
+-use craft::pages::{Fit, LayoutOptions, PageDisplay, shown_row};
++use craft::pages::{Fit, LayoutOptions, PageDisplay, SCREEN_POINTS_PER_POINT, fit_scale, place_pages, shown_row};
+ 
+-use super::{DocInfo, DocView, PT, SavedDisplay, vec2};
++use super::{DocInfo, DocView, PT, Rect, SavedDisplay, vec2};
+ 
+ impl DocView {
+     /// Whether Select All of the document applies: it belongs to continuous scrolling, and the flag stays set
+@@ -154,6 +155,52 @@ impl DocView {
+         })
+     }
+ 
++    /// Showing one page or spread at a time, puts one that comes to be shown in view sideways, before the pass that
++    /// draws it in `viewport`: in the middle when it fits there, else no farther than its edges. From then on the
++    /// reader's scrolling moves it.
++    ///
++    /// `PageView` makes the scroll area as wide as the document's widest page would be at the zoom of the page shown,
++    /// and a turn (a key, the wheel, the scroll bar, a command) keeps the offset of the page before. Among pages of
++    /// different sizes that is another place: the new page is cut off, or beside the window and not seen at all.
++    pub(super) fn place_shown_row(&mut self, viewport: Rect) {
++        let Some(spacing) = self.spacing else { return };
++        let filled = self.fills_screen();
++        // Full screen centres a spread itself, in a layout of its own.
++        if self.view.continuous || (filled && self.view.display == PageDisplay::TwoUp) {
++            self.row_placed = None;
++            return;
++        }
++        let options = LayoutOptions {
++            display: self.view.display,
++            cover: self.view.cover,
++            continuous: false,
++            page_gaps: self.view.page_gaps,
++            ..LayoutOptions::ACROBAT
++        };
++        let row = shown_row(self.page_sizes.len(), self.view.current, &options);
++        let now = Some((row.clone(), options, self.view.fit, self.view.rotation, filled));
++        if self.row_placed == now {
++            return;
++        }
++        self.row_placed = now;
++        let turned = self.view.rotation % 180 == 90;
++        let size = |&(w, h): &(f32, f32)| if turned { Size::new(h.into(), w.into()) } else { Size::new(w.into(), h.into()) };
++        let sizes: Vec<Size> = self.page_sizes.iter().map(size).collect();
++        let room = Size::new(viewport.width().into(), viewport.height().into());
++        let scale = fit_scale(&sizes, room, self.view.fit, &options, &spacing, Some(self.view.current));
++        let laid = place_pages(&sizes, scale.unwrap_or(self.view.zoom * SCREEN_POINTS_PER_POINT), room, &options, &spacing);
++        let Some(shown) = laid.rects.get(row).and_then(|row| row.iter().copied().reduce(|a, b| a.union(b))) else { return };
++        // The offsets that put the row's left and right edges at the window's; they cross when the row fits.
++        let (left, right) = (shown.x0 - spacing.side, shown.x1 + spacing.side - room.width);
++        let x = match self.view.fit {
++            _ if left >= right => (laid.size.width - room.width) / 2.0,
++            // Too wide at the smallest zoom there is.
++            Fit::Page | Fit::Width => left,
++            Fit::Height | Fit::None => self.view.offset.0,
++        };
++        self.view.offset.0 = x.clamp(left.min(right), left.max(right));
++    }
++
+     /// Scale of the thumbnails in the Pages inspector (1.0 is the usual size).
+     pub fn thumbnail_zoom(&self) -> f32 {
+         self.thumbnail_zoom
+diff --git a/crates/ui-egui/tests/it/view.rs b/crates/ui-egui/tests/it/view.rs
+index 25f39081f..64ae5be7c 100644
+--- a/crates/ui-egui/tests/it/view.rs
++++ b/crates/ui-egui/tests/it/view.rs
+@@ -877,6 +877,90 @@ fn single_page_fit_page_fits_the_shown_page() {
+     assert_ne!(h.state().views[0].zoom(), z1, "the wider page refits instead of keeping page 1's zoom");
+ }
+ 
++/// One page per size (points).
++fn pages_sized(sizes: &[(u32, u32)]) -> Vec<u8> {
++    let kids: String = (0..sizes.len()).map(|i| format!("{} 0 R ", i + 3)).collect();
++    let mut pdf = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_string();
++    pdf += &format!("2 0 obj << /Type /Pages /Kids [{kids}] /Count {} >> endobj\n", sizes.len());
++    for (i, (w, h)) in sizes.iter().enumerate() {
++        pdf += &format!("{} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] >> endobj\n", i + 3);
++    }
++    (pdf + "trailer << /Root 1 0 R >>\n%%EOF").into_bytes()
++}
++
++/// One page or spread at a time, a turn in a document of mixed page sizes changes the zoom, or the width everything
++/// is laid out in, under a scroll offset that was right for the page before.
++#[test]
++fn a_turn_among_pages_of_different_sizes_shows_the_page_in_the_window() {
++    let shows = |h: &Harness<'static, PdfCraftApp>, what: &str| {
++        let view = &h.state().views[0];
++        let (vp, current) = (view.viewport_rect(), view.current());
++        let row = view.visible_page_rects().into_iter().map(|(_, r)| r).reduce(|a, b| a.union(b));
++        let row = row.unwrap_or_else(|| panic!("{what}: page {} isn't in the window", current + 1));
++        if row.width() <= vp.width() {
++            assert!((row.center().x - vp.center().x).abs() < 1.0, "{what}: {row:?} in the middle of {vp:?}");
++        } else if matches!(view.view.fit, pdfcraft_ui_egui::canvas::Fit::Page | pdfcraft_ui_egui::canvas::Fit::Width) {
++            assert!(row.min.x >= vp.min.x && row.min.x < vp.center().x, "{what}: {row:?} starts at the left of {vp:?}");
++        } else {
++            assert!(row.min.x <= vp.center().x && row.max.x >= vp.center().x, "{what}: {row:?} covers the middle of {vp:?}");
++        }
++    };
++    let single = ["fit page", "fit width", "fit height", "100"].map(|zoom| ("single", zoom));
++    for (layout, zoom) in single.into_iter().chain([("two-page", "fit page"), ("two-page", "100")]) {
++        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|cc| {
++            crate::support::install_runtime(&cc.egui_ctx);
++            let mut app = crate::control::new_app();
++            let sizes = [(300, 400), (12000, 4000), (1600, 900), (900, 1600), (600, 600), (200, 300)];
++            app.open_bytes(&egui::Context::default(), "sizes.pdf", None, pages_sized(&sizes)).expect("opens");
++            app.set_option(&egui::Context::default(), "layout", layout).unwrap();
++            match zoom {
++                "fit page" => app.views[0].view.fit = pdfcraft_ui_egui::canvas::Fit::Page,
++                "fit width" => app.views[0].view.fit = pdfcraft_ui_egui::canvas::Fit::Width,
++                "fit height" => app.views[0].view.fit = pdfcraft_ui_egui::canvas::Fit::Height,
++                percent => app.set_option(&egui::Context::default(), "zoom", percent).unwrap(),
++            }
++            app
++        });
++        h.run_steps(4);
++        shows(&h, &format!("{layout}, {zoom}, opened"));
++        for command in ["view.next_page"; 5].into_iter().chain(["view.previous_page"; 5]) {
++            let before = h.state().views[0].current();
++            assert!(h.execute(command));
++            h.step();
++            if h.state().views[0].current() == before {
++                continue;
++            }
++            // The first frame that draws the page already has it in place, and it stays there.
++            h.step();
++            let what = format!("{layout}, {zoom}, {command} from page {}", before + 1);
++            shows(&h, &what);
++            h.run_steps(3);
++            shows(&h, &what);
++        }
++        for page in ["1", "2", "4", "1", "6"] {
++            h.set_option("page", page).unwrap();
++            h.run_steps(4);
++            shows(&h, &format!("{layout}, {zoom}, to page {page}"));
++        }
++        if layout != "single" {
++            continue; // The gap between a spread's pages doesn't grow with the zoom, so no point of it keeps exactly still.
++        }
++        // From then on it stays where the reader moves it, and a zoom at the pointer keeps the point under it.
++        h.state_mut().views[0].view.offset.0 += 40.0;
++        h.run_steps(4);
++        let scrolled = rect(&h, 5).expect("shown");
++        let pointer = scrolled.lerp_inside(egui::vec2(0.2, 0.5));
++        h.event(egui::Event::PointerMoved(pointer));
++        h.step();
++        h.event(egui::Event::Zoom(1.2));
++        crate::support::settle(&mut h);
++        let zoomed = rect(&h, 5).expect("shown");
++        assert!((zoomed.width() / scrolled.width() - 1.2).abs() < 0.01, "{layout}, {zoom}: {scrolled:?} zooms to {zoomed:?}");
++        let under = zoomed.lerp_inside(egui::vec2(0.2, 0.5)).x;
++        assert!((under - pointer.x).abs() < 1.5, "{layout}, {zoom}: the point at {pointer:?} went to {under}");
++    }
++}
++
+ #[test]
+ fn pages_shorter_than_the_window_sit_in_its_middle() {
+     let centred = |h: &Harness<'static, PdfCraftApp>, r: egui::Rect| {

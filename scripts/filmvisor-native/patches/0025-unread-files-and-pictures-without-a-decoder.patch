@@ -1,0 +1,290 @@
+Filmvisor patch 0025 — narrower rules for 0022 and 0023: files that can't be read, and HEVC where there is no decoder.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: 0023 took every HEVC file with transparency for one whose picture shows, and any picture that fails in four places for one without a
+decoder, even when the drive had gone away. 0022 dropped sound in partitions that name no body.
+- engine/src/ffmpeg_bridge.rs: whether the picture has a layer of transparency and whether it shows are two questions now. Where no HEVC
+  decoder is installed, an FFmpeg that leaves the transparency out makes an opaque copy; before, there was no picture at all.
+- `no_picture`: a frame whose data can't be read says nothing of the decoder. If none of the four can be read, that is an error of the
+  file, nothing is kept of the look, and it is taken again when the next frame fails.
+- platform/src/annexb.rs: a parameter set of another layer in a sample no longer keeps the base layer's own from being put before it.
+- codecs/src/mxf.rs: a sound track keeps the elements in partitions that name no body, besides those of its own.
+- Tests: a drive that goes away, a stand-in for a system without the decoder, and MXF and HEVC files that are opened as a whole.
+
+diff --git a/crates/codecs/src/mp4/tests.rs b/crates/codecs/src/mp4/tests.rs
+index 8616656d7434f25cc25e5fb5925f95b9ec90db2d..2d5b3e3f4a7550e28734048f64174addb775ca3f 100644
+--- a/crates/codecs/src/mp4/tests.rs
++++ b/crates/codecs/src/mp4/tests.rs
+@@ -496,16 +496,25 @@ fn hevc_pixel_format_prefers_the_sps_over_the_hvcc_fields() {
+     assert_eq!(pixfmt_label(&with_sps(2, 10, 1, 8)), "YUV 4:2:2 10-bit", "the SPS outranks the fields");
+     assert_eq!(pixfmt_label(&with_sps(3, 12, 3, 12)), "YUV 4:4:4 12-bit");
+     // no SPS in the record: its fields
+-    // a layer of transparency is told by its SEI message, not by any other
+-    let with_sei = |kind| {
+-        let arrays = vec![filmcraft_isobmff::HevcNalArray { completeness: false, nal_type: 39, nalus: vec![vec![0x4E, 1, kind, 4, 0x10, 0x07, 0xF9, 0x80]] }];
+-        CodecConfig::Hevc(filmcraft_isobmff::HevcConfig { arrays, ..Default::default() })
+-    };
+-    assert_eq!((hevc_alpha(&with_sei(165)), hevc_alpha(&with_sei(137))), (true, false));
+     let bare = CodecConfig::Hevc(filmcraft_isobmff::HevcConfig { general_profile_idc: 1, chroma_format_idc: 1, bit_depth_luma: 10, ..Default::default() });
+     assert_eq!(pixfmt_label(&bare), "YUV 4:2:0 10-bit");
+ }
+ 
++/// A layer of transparency is told by its SEI message (165), not by any other (137: the mastering display).
++#[test]
++fn hevc_with_a_layer_of_transparency_says_so() {
++    for (kind, has_alpha) in [(165, true), (137, false)] {
++        let set = |nal_type, nal| filmcraft_isobmff::HevcNalArray { completeness: true, nal_type, nalus: vec![nal] };
++        let arrays = vec![set(33, hevc_sps(1, 8)), set(39, vec![0x4E, 1, kind, 4, 0x10, 0x07, 0xF9, 0x80])];
++        let entry = SampleEntry::video(FourCc(*b"hvc1"), CodecConfig::Hevc(filmcraft_isobmff::HevcConfig { arrays, ..Default::default() }), 64, 64);
++        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).expect("writer");
++        let track = mux.add_track(TrackConfig::new(entry, 25)).expect("track");
++        mux.write_sample(track, WriteSample { data: &[0, 0, 0, 3, 0x26, 1, 0], duration: 1, composition_offset: 0, is_sync: true }).expect("sample");
++        let source = Mp4Source::open("hevc.mov", mux.finish().expect("finish").into_inner().into()).expect("open");
++        assert_eq!(source.info().video.as_ref().expect("video").has_alpha, has_alpha, "{kind}");
++    }
++}
++
+ /// Codecs without a decoder of ours are named, in the information and in the refusal alike.
+ #[test]
+ fn a_codec_without_a_decoder_is_named_in_the_refusal() {
+diff --git a/crates/codecs/src/mxf.rs b/crates/codecs/src/mxf.rs
+index cfb21049efef2d7b79551e706cf8bb67f2781484..5b43c62ad9ad4f88bba520c8dae3e1a1c11635c8 100644
+--- a/crates/codecs/src/mxf.rs
++++ b/crates/codecs/src/mxf.rs
+@@ -263,13 +263,14 @@ fn mpeg2_order(heads: &mut dyn Iterator<Item = Vec<u8>>) -> Option<Order> {
+ 
+ /// Leave every sound track the elements of its own body. The reader goes by their number alone, which is a track's own only
+ /// within one (SMPTE ST 377-1): recorders that give each sound a body number them all alike, and each would play all of them.
++/// A partition that names no body may hold any track's.
+ fn own_chunks(file: &mut MxfFile) {
+     let MxfFile { partitions, tracks, .. } = file;
+     for t in tracks.iter_mut().filter(|t| t.kind == TrackKind::Sound && t.body_sid != 0) {
+         let body = t.body_sid;
+         let own = |c: &Chunk| {
+             let behind = partitions.partition_point(|p| p.offset < c.offset);
+-            partitions[..behind].last().is_some_and(|p| p.body_sid == body)
++            partitions[..behind].last().is_some_and(|p| p.body_sid == body || p.body_sid == 0)
+         };
+         if !t.chunks.iter().any(own) {
+             continue;
+@@ -766,6 +767,25 @@ mod tests {
+         assert_eq!(file.tracks[sounds[0]].chunks.len(), 2);
+     }
+ 
++    /// The same as a file opens: sound in another's body is not its own, in a body the file doesn't name it is.
++    #[test]
++    fn sound_in_another_body_is_left_out() {
++        let bytes = two_sounds(false);
++        let file = craft_media::mxf::open(&bytes[..]).unwrap();
++        let (chunks, body) = (&file.tracks[0].chunks, file.partitions.iter().find(|p| p.body_sid != 0).unwrap());
++        // the second frame, behind a partition of its own: its pack is the first one's, by another number
++        let (first, second) = (body.essence_start.unwrap() as usize, chunks[1].offset as usize - (chunks[0].offset - body.essence_start.unwrap()) as usize);
++        let behind = |body_sid: u32| {
++            let mut pack = bytes[body.offset as usize..first].to_vec();
++            let value = 17 + if pack[16] < 0x80 { 0 } else { usize::from(pack[16] & 0x7F) };
++            assert_eq!(pack[value + 60..value + 64], body.body_sid.to_be_bytes());
++            pack[value + 60..value + 64].copy_from_slice(&body_sid.to_be_bytes());
++            let bytes = [&bytes[..second], &pack, &bytes[second..]].concat();
++            MxfSource::open("a.mxf", bytes.into()).unwrap().info().duration.seconds()
++        };
++        assert_eq!([body.body_sid, 0, 9].map(behind), [0.08, 0.08, 0.04]);
++    }
++
+     #[test]
+     fn big_endian_samples_are_read_as_such() {
+         let mut src = MxfSource::open("aiff.mxf", two_sounds(false).into()).unwrap();
+@@ -793,12 +813,19 @@ mod tests {
+ 
+     #[test]
+     fn compressed_sounds_are_named_and_silent() {
+-        let mut file = craft_media::mxf::open(&two_sounds(true)[..]).unwrap();
+-        for t in &mut file.tracks {
+-            t.sound_format = SoundFormat::Other;
++        let mut bytes = two_sounds(true);
++        // their descriptors as generic ones, whose container's label stands for a coding other than PCM
++        let wave = [0x02, 0x53, 0x01, 0x01, 0x0D, 0x01, 0x01, 0x01, 0x01, 0x01, 0x48, 0x00];
++        let descriptors: Vec<usize> = bytes.windows(12).enumerate().filter(|(_, w)| *w == wave).map(|(i, _)| i).collect();
++        for i in descriptors {
++            bytes[i + 10] = 0x42;
++            let container = i + bytes[i..].windows(4).position(|w| w == [0x30, 0x04, 0, 16]).unwrap();
++            bytes[container..container + 2].copy_from_slice(&[0x3D, 0x06]);
+         }
+-        let sounds = compressed_sounds(&file);
+-        assert_eq!(sounds.iter().map(|a| (a.undecodable(), a.sample_rate, a.channels)).collect::<Vec<_>>(), [(Some("compressed"), 48_000, 1); 2]);
++        let src = MxfSource::open("a.mxf", bytes.into()).unwrap();
++        let sounds = src.info().audio_streams.iter().map(|a| (a.undecodable(), a.sample_rate, a.channels));
++        assert_eq!(sounds.collect::<Vec<_>>(), [(Some("compressed"), 48_000, 1); 2]);
++        assert_eq!(src.audio(0, 100, 48_000).unwrap().channels, [[0.0; 100]]);
+     }
+ 
+     fn track(codec: Codec, samples: Vec<craft_media::mxf::Sample>) -> EssenceTrack {
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index f5906bfdb1648392ad61259340dc3a102e542cb7..75b8a7fc603e25315b2aca887552956f432a1583 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -259,7 +259,7 @@ impl Bridge {
+         let (mut picture, sound, left) = match &mut missing {
+             Missing::Nothing => return Err("nothing of this file is left to convert".into()),
+             Missing::Parts { picture: lost, sound } => {
+-                let Lost { has_alpha, shows, .. } = lost.unwrap_or_default();
++                let Lost { has_alpha, layer, shows, .. } = lost.unwrap_or_default();
+                 let mut tried = hear(None, Picture::Copy, 0, &mut heard);
+                 clear = has_alpha;
+                 if clear && let Some(name) = heard.picture.as_deref().and_then(reads_webm_alpha) {
+@@ -270,11 +270,11 @@ impl Bridge {
+                         (heard, decoder) = (anew, Some(name));
+                     }
+                 }
+-                if shows {
++                if layer {
+                     // of transparency in a layer of its own FFmpeg says nothing before it has decoded a picture
+                     let mut anew = Heard::default();
+                     tried = hear(None, Picture::Lossless, 1, &mut anew);
+-                    heard.picture = anew.written;
++                    heard.picture = anew.written.or(heard.picture);
+                 }
+                 if matches!(&tried, Err(e) if e == "cancelled") {
+                     return Err("cancelled".into());
+@@ -545,6 +545,8 @@ enum Missing {
+ struct Lost {
+     color: ColorInfo,
+     has_alpha: bool,
++    /// Its transparency is a layer of its own ([`opaque_here`]).
++    layer: bool,
+     /// It shows, and its transparency alone is missing.
+     shows: bool,
+ }
+@@ -556,9 +558,8 @@ impl Missing {
+             Err(MediaError::Unsupported(_)) => return Ok(Missing::Whole),
+             Err(e) => return Err(e.to_string()),
+         };
+-        let shows = opaque_here(src.info());
+-        let lost = shows || no_picture(&*src).map_err(|e| e.to_string())?.is_some();
+-        let picture = src.info().video.as_ref().filter(|_| lost).map(|v| Lost { color: v.color, has_alpha: v.has_alpha, shows });
++        let (layer, shows) = (opaque_here(src.info()), no_picture(&*src).map_err(|e| e.to_string())?.is_none());
++        let picture = src.info().video.as_ref().filter(|_| layer || !shows).map(|v| Lost { color: v.color, has_alpha: v.has_alpha, layer, shows });
+         let sound = silent(src.info());
+         Ok(if picture.is_none() && sound.is_empty() { Missing::Nothing } else { Missing::Parts { picture, sound } })
+     }
+@@ -577,19 +578,21 @@ impl Missing {
+ 
+ /// Why nothing of `src`'s picture shows here, which a copy may: there is no decoder for it, or the system's fails on the first
+ /// frame of every quarter. Of a file damaged in places the other quarters show, and the error of its frame stays what it is.
+-/// An error is not the picture's: the look was cancelled, or the file can't be read.
++/// An error is not the picture's: the look was cancelled, or none of those frames can be read.
+ pub(crate) fn no_picture(src: &dyn MediaSource) -> filmcraft_media::Result<Option<String>> {
+     let Some(video) = src.info().video.as_ref().filter(|_| src.info().kind == MediaKind::Movie) else { return Ok(None) };
+-    let mut why = String::new();
++    let (mut why, mut unread) = (None, String::new());
+     for quarter in 0..4 {
+         match src.video_frame(FrameRequest::full(Tick(src.info().duration.0 / 4 * quarter))) {
+             Ok(_) => return Ok(None),
+             Err(MediaError::Unsupported(e)) => return Ok(Some(e)),
+-            Err(MediaError::Decode(e)) => why = e,
++            // what the codecs say of data that isn't there to decode ([`filmcraft_codecs::CodecError::Container`])
++            Err(MediaError::Decode(e)) if e.starts_with("container: ") => unread = e,
++            Err(MediaError::Decode(e)) => why = Some(e),
+             Err(e) => return Err(e),
+         }
+     }
+-    Ok(Some(format!("no decoder for this {} video: {why}", video.codec)))
++    why.map_or(Err(MediaError::Io(unread)), |why| Ok(Some(format!("no decoder for this {} video: {why}", video.codec))))
+ }
+ 
+ /// Whether the picture shows here without its transparency: the systems' HEVC decoders give that of the base layer alone.
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 7034c3f2ed048f4346f85e9f91c7c0223d492d39..ccdf6dca9b2da593f91d0900b9108bf74d4c3d91 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -13,7 +13,7 @@ use serde_json::json;
+ 
+ use crate::ffmpeg_bridge::{
+     Bridge, Deep, Heard, NO_DECODER, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, add_error, arguments, duration_ms,
+-    ours, poll, trim,
++    no_picture, ours, poll, trim,
+ };
+ use crate::media_test_util::tmp_dir;
+ use crate::{Event, Session};
+@@ -661,6 +661,31 @@ fn a_picture_that_fails_throughout_is_read_from_a_copy() {
+     assert_eq!((rig.copies().len(), notices(&mut s)), (1, vec![]));
+ }
+ 
++/// A file whose drive goes away reads as a failure of its own, not as one nothing here decodes.
++struct Unplugged(SharedReader, std::sync::atomic::AtomicBool);
++
++impl filmcraft_media::reader::ByteReader for Unplugged {
++    fn len(&self) -> u64 {
++        self.0.len()
++    }
++    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
++        if self.1.load(std::sync::atomic::Ordering::Relaxed) { Err(std::io::Error::other("unplugged")) } else { self.0.read_at(offset, buf) }
++    }
++}
++
++#[test]
++fn a_file_that_cant_be_read_is_not_one_nothing_decodes() {
++    let Some(rig) = Rig::new("ffmpeg-unplugged") else { return };
++    for (name, args) in [("a.mov", &["-c:v", "mjpeg", "-pix_fmt", "yuvj420p"][..]), ("a.mkv", &["-c:v", "mpeg2video"][..])] {
++        let file: SharedReader = Arc::new(filmcraft_media::reader::FileReader::open(Path::new(&rig.make(name, "25", 1, args))).unwrap());
++        let drive = Arc::new(Unplugged(file, false.into()));
++        let src = filmcraft_media::reader::open_reader(name, drive.clone(), &filmcraft_codecs::reader_openers(), &[]).unwrap();
++        drive.1.store(true, std::sync::atomic::Ordering::Relaxed);
++        let look = no_picture(&*src);
++        assert!(matches!(&look, Err(MediaError::Io(e)) if e.contains("unplugged")), "{name}: {look:?}");
++    }
++}
++
+ /// HEVC shows here without its transparency, which is told, or comes from a copy.
+ #[test]
+ fn transparency_the_system_leaves_out_is_read_from_a_copy() {
+@@ -692,6 +717,20 @@ fn transparency_the_system_leaves_out_is_read_from_a_copy() {
+     run_jobs(&mut s);
+     assert_eq!(toasts(&mut s), [format!("stand-in opaque.mov: {OPAQUE_TOO}")]);
+     assert_eq!(source(&s, only_item(&s)).info().video.as_ref().unwrap().codec, "HEVC");
++
++    // where no picture shows here either, an opaque copy is better than none
++    let path = rig.make("stand-in opaque fails.mov", "25", 2, &args("rgb24"));
++    let mut s = rig.session();
++    let item = rig.import(&mut s, &path);
++    let told = s.drain_events().into_iter().filter(|e| matches!(e, Event::Toast { .. } | Event::Ffmpeg(Notice::Ready { .. }))).collect::<Vec<_>>();
++    assert!(matches!(&told[..], [Event::Ffmpeg(Notice::Ready { eight_bit: true, .. })]), "{told:?}");
++    assert_eq!(source(&s, item).info().video.as_ref().unwrap().codec, "HEVC (8-bit copy)");
++    // and with the transparency where FFmpeg gives it
++    let path = rig.make("stand-in opaque fails.mov", "25", 3, &args("argb"));
++    let mut s = rig.session();
++    let item = rig.import(&mut s, &path);
++    let v = source(&s, item).info().video.clone().unwrap();
++    assert_eq!((v.codec.as_str(), v.has_alpha), ("HEVC (10-bit copy)", true));
+ }
+ 
+ /// FFmpeg ending well without having written anything is a failure.
+diff --git a/crates/platform/src/annexb.rs b/crates/platform/src/annexb.rs
+index 9366f95a56e530fbc490da8dc7ba9e3e985fa419..6e0e381ed9da720d400b367501ad9d644ff5eb79 100644
+--- a/crates/platform/src/annexb.rs
++++ b/crates/platform/src/annexb.rs
+@@ -19,6 +19,7 @@ pub fn to_annex_b(info: &NalStreamInfo, sample: &[u8], headers: bool) -> Result<
+     if nals.is_empty() || used != sample.len() || nals.iter().any(|n| n.is_empty()) {
+         return Err("malformed length-prefixed sample".into());
+     }
++    let nals: Vec<&[u8]> = nals.into_iter().filter(|n| base(n)).collect();
+     let in_band = nals.iter().any(|n| n.first().is_some_and(|&h| info.is_parameter_set(info.nal_type(h))));
+     let add_headers = headers && !in_band;
+     let prefix: usize = if add_headers { info.parameter_sets.iter().map(|p| p.len() + START_CODE.len()).sum() } else { 0 };
+@@ -29,7 +30,7 @@ pub fn to_annex_b(info: &NalStreamInfo, sample: &[u8], headers: bool) -> Result<
+             out.extend_from_slice(p);
+         }
+     }
+-    for n in nals.into_iter().filter(|n| base(n)) {
++    for n in nals {
+         out.extend_from_slice(&START_CODE);
+         out.extend_from_slice(n);
+     }
+@@ -84,6 +85,9 @@ mod tests {
+         i.parameter_sets = vec![vec![0x42, 1, 7], vec![0x42, 9, 8]];
+         let sample = [3, 0x26, 1, 5, 3, 0x26, 9, 6];
+         assert_eq!(to_annex_b(&i, &sample, true).unwrap(), [0, 0, 0, 1, 0x42, 1, 7, 0, 0, 0, 1, 0x26, 1, 5]);
++        // a set of another layer in the sample is none of the base layer's
++        let sample = [3, 0x42, 9, 8, 3, 0x26, 1, 5];
++        assert_eq!(to_annex_b(&i, &sample, true).unwrap(), [0, 0, 0, 1, 0x42, 1, 7, 0, 0, 0, 1, 0x26, 1, 5]);
+     }
+ 
+     #[test]

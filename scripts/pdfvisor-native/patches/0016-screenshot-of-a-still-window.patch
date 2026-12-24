@@ -1,0 +1,67 @@
+Pdfvisor patch 0016 — ui.screenshot answers when the window is still
+
+Base: v0.23.2 + 0001-0015.
+
+The control channel's ui.screenshot takes its picture over several passes: the window settles, the capture is issued,
+and a later frame reads the pixels back. Only the first of them was asked for, so in a window that nothing else
+redrew the request waited to its 60-second limit.
+
+- crates/ui-egui/src/control.rs: `control_logic` asks for another pass, in a hidden window too, for as long as a
+  capture is pending.
+- crates/ui-egui/tests/it/control.rs: a still window keeps asking for passes until the capture has ended.
+
+diff --git a/crates/ui-egui/src/control.rs b/crates/ui-egui/src/control.rs
+index b65981fcc..767329ed9 100644
+--- a/crates/ui-egui/src/control.rs
++++ b/crates/ui-egui/src/control.rs
+@@ -85,6 +85,12 @@ impl PdfCraftApp {
+             let settle = settle_ms(ctx.global_style().animation_time);
+             channel.settle(req, reply, document, settle);
+         }
++        if channel.captures.any_pending() {
++            // A capture needs passes, hidden window or not: to settle and issue in, and once issued for the frame
++            // that reads its pixels back. A window nothing else redraws would leave it waiting to its deadline.
++            host.paint_while_hidden();
++            ctx.request_repaint();
++        }
+         self.control = Some(channel);
+     }
+ 
+@@ -140,10 +146,7 @@ impl PdfCraftApp {
+                 found
+             })),
+             "ui.screenshot" => match ScreenshotParams::from_params(params) {
+-                Ok(shot) => {
+-                    ctx.request_repaint();
+-                    Reply::screenshot(NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed), shot, ViewportId::ROOT)
+-                }
++                Ok(shot) => Reply::screenshot(NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed), shot, ViewportId::ROOT),
+                 Err(e) => Reply::from_result(Err(e)),
+             },
+             _ => requests::handle(self, ctx, method, params),
+diff --git a/crates/ui-egui/tests/it/control.rs b/crates/ui-egui/tests/it/control.rs
+index 44be13b88..9a2f17b76 100644
+--- a/crates/ui-egui/tests/it/control.rs
++++ b/crates/ui-egui/tests/it/control.rs
+@@ -364,6 +364,21 @@ fn ui_set_keys_change_what_ui_state_reports() {
+     assert_eq!(reported(&mut h, &c, &["active", "grid_zoom"]), 1.0, "the thumbnail zoom is not the Organize grid's");
+ }
+ 
++/// The picture is taken over several passes, so a window that nothing else redraws is redrawn until the capture ends.
++#[test]
++fn a_screenshot_of_a_still_window_asks_for_the_passes_it_needs() {
++    let (mut h, c) = harness();
++    crate::support::settle(&mut h);
++    let delay = |h: &Harness<'static, PdfCraftApp>| h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
++    assert!(crate::support::step_until(&mut h, |h| delay(h) > std::time::Duration::from_secs(1)), "the window goes still");
++    let shot = send(&c, "ui.screenshot", json!({}));
++    h.step();
++    while shot.try_recv().is_err() {
++        assert_eq!(delay(&h), std::time::Duration::ZERO, "the capture asks for the pass it waits for");
++        h.step();
++    }
++}
++
+ #[test]
+ fn page_shadows_are_an_observable_app_wide_preference() {
+     let (mut h, c) = harness();

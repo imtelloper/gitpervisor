@@ -6,10 +6,13 @@ Cargo.lock but the path crate. The user's FFmpeg (0009) is not asked: that bridg
 - vendor/exr: a cut and modified copy of exr 1.74.3 (BSD-3-Clause, LICENSE.md is its file) as the crate filmvisor-exr. Its Cargo.toml says
   what was taken out (the other compressions' code and tables, writing, deep data) and what was changed. flate2 inflates.
 - media/src/still/exr.rs: upstream's rules for what is shown (main picture, display window, linear floats), rewritten on that crate since
-  craft-exr can't be used. Blocks are found through the offset table and must lie where it says; sizes are bounded before memory is set
-  aside. Upstream's tests for the four compressions, its comparison with ffmpeg, and new ones for refusals, tiles and several parts.
+  craft-exr can't be used. Blocks are found through the offset table. It is written last, so a program that broke off leaves zeros in it:
+  the blocks are then read one after another to make it again, and the file is refused as cut off if one is missing. Either way a block
+  must be the one that belongs in its place, and sizes are bounded before memory is set aside. Upstream's tests for the four compressions,
+  its comparison with ffmpeg, and new ones for refusals, tiles, several parts and lost tables.
 - still.rs, sequence.rs, lib.rs: the openers and the pickers know .exr again. refused.rs: only JPEG XL is left. Export stays without EXR.
-- ui-egui: the refusal is translated where it is shown (app/photos.rs, i18n/ko.tsv).
+- ui-egui: the five refusals of exr.rs (TEXTS: a compression, luminance / chroma, deep data, no channel to show, a file cut off) are
+  translated where they are shown (app/photos.rs, i18n/ko.tsv).
 
 diff --git a/Cargo.lock b/Cargo.lock
 index f4e8cbe1bfa95394c977c0c4bb6a3fcf86c06556..bd8b22fcc3764d41807c6b3e24d1f03dc6d583a0 100644
@@ -229,10 +232,10 @@ index 5934beeb10250446306ddc9ac00570a256858fa9..51abcdefe888e3e4e54debb500764454
              prefix.resize(cap, 0);
 diff --git a/crates/media/src/still/exr.rs b/crates/media/src/still/exr.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef8d33ce9811b531c5a345e7aae655b2c2faab80
+index 0000000000000000000000000000000000000000..28f362a91d7345bbb7988107c93ebeae763e1265
 --- /dev/null
 +++ b/crates/media/src/still/exr.rs
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,347 @@
 +//! OpenEXR stills (and the frames of EXR image sequences): scan-line and tiled parts, single- or
 +//! multi-part files, half, float or uint channels, stored uncompressed or with one of the lossless
 +//! compressions `filmvisor-exr` reads (RLE, ZIPS and ZIP). A file with another compression is refused
@@ -254,13 +257,14 @@ index 0000000000000000000000000000000000000000..ef8d33ce9811b531c5a345e7aae655b2
 +//!   of it the data window does not cover are transparent.
 +//! - Of a part with several resolution levels, the largest is shown.
 +
++use std::borrow::Cow;
 +use std::ops::Range;
 +use std::sync::Arc;
 +
 +use filmcraft_color::{ColorInfo, Transfer};
 +use filmcraft_frame::VideoFrame;
 +use filmcraft_time::FrameRate;
-+use filmvisor_exr::block::chunk::Chunk;
++use filmvisor_exr::block::chunk::{Chunk, CompressedBlock};
 +use filmvisor_exr::block::{BlockIndex, UncompressedBlock};
 +use filmvisor_exr::math::Vec2;
 +use filmvisor_exr::meta::attribute::SampleType;
@@ -279,8 +283,14 @@ index 0000000000000000000000000000000000000000..ef8d33ce9811b531c5a345e7aae655b2
 +/// 256 half or 128 float channels.
 +const MAX_BLOCK_BYTES: usize = 64 << 20;
 +
-+/// What a file in a compression we don't read says after the compression's name. The interface translates it.
++/// Every text of this module that ends up inside a message, for the interface to translate there.
++pub const TEXTS: [&str; 5] = [NO_COMPRESSION, NO_CHROMA, NO_DEEP, NO_PICTURE, CUT_OFF];
++/// What a file in a compression we don't read says after the compression's name.
 +pub const NO_COMPRESSION: &str = "compression in OpenEXR files is not supported in this version; save the file again with ZIP compression or none";
++const NO_CHROMA: &str = "luminance / chroma OpenEXR is not supported yet";
++const NO_DEEP: &str = "deep OpenEXR is not supported yet";
++const NO_PICTURE: &str = "EXR has no R, G, B or Y channel";
++const CUT_OFF: &str = "the EXR file is cut off";
 +
 +/// Whether `b` starts like an OpenEXR file.
 +pub fn sniff(b: &[u8]) -> bool {
@@ -373,14 +383,14 @@ index 0000000000000000000000000000000000000000..ef8d33ce9811b531c5a345e7aae655b2
 +        let rgb = |h: &Header| ["R", "G", "B"].iter().all(|c| has(h, c));
 +        let first = |test: &dyn Fn(&Header) -> bool| meta.headers.iter().position(test);
 +        let Some(part) = first(&rgb).or_else(|| first(&|h| has(h, "Y"))).or_else(|| first(&|h| ["R", "G", "B"].iter().any(|c| has(h, c)))) else {
-+            return Err(MediaError::Unsupported(format!("{name}: EXR has no R, G, B or Y channel")));
++            return Err(MediaError::Unsupported(format!("{name}: {NO_PICTURE}")));
 +        };
 +        let header = &meta.headers[part];
 +        if has(header, "RY") || has(header, "BY") {
-+            return Err(MediaError::Unsupported(format!("{name}: luminance / chroma OpenEXR is not supported yet")));
++            return Err(MediaError::Unsupported(format!("{name}: {NO_CHROMA}")));
 +        }
 +        if header.deep {
-+            return Err(MediaError::Unsupported(format!("{name}: deep OpenEXR is not supported yet")));
++            return Err(MediaError::Unsupported(format!("{name}: {NO_DEEP}")));
 +        }
 +        if !header.compression.is_read() {
 +            return Err(MediaError::Unsupported(format!("{name}: {:?} {NO_COMPRESSION}", header.compression)));
@@ -419,9 +429,39 @@ index 0000000000000000000000000000000000000000..ef8d33ce9811b531c5a345e7aae655b2
 +        &self.meta.headers[self.part]
 +    }
 +
-+    /// The offsets of the largest level's `count` blocks, which its table starts with, line by line.
-+    fn offsets<'a>(&self, b: &'a [u8], count: usize) -> Option<&'a [[u8; 8]]> {
-+        Some(b.get(self.table..)?.get(..count.checked_mul(8)?)?.as_chunks().0)
++    /// The offsets of the largest level's blocks, `across` in each of `down` lines, which its table starts with. The table is
++    /// written last: a program that broke off leaves zeros in it. The blocks are looked for then, as OpenEXR's own library does.
++    /// `None` if one is missing.
++    fn offsets<'a>(&self, b: &'a [u8], across: usize, down: usize) -> Option<Cow<'a, [[u8; 8]]>> {
++        let count = across.checked_mul(down)?;
++        let table: &[[u8; 8]] = b.get(self.table..)?.get(..count.checked_mul(8)?)?.as_chunks().0;
++        if !table.contains(&[0; 8]) {
++            return Some(table.into());
++        }
++        let header = self.header();
++        let blocks = self.meta.headers[self.part..].iter().try_fold(self.table, |at, h| h.chunk_count.checked_mul(8)?.checked_add(at))?;
++        let mut rest = b.get(blocks..)?;
++        let mut found = vec![[0; 8]; count];
++        loop {
++            let at = b.len() - rest.len();
++            let Ok(chunk) = Chunk::read(&mut rest, &self.meta) else { break };
++            // where it says it belongs, which [`Self::block`] checks
++            let place = match chunk.compressed_block {
++                _ if chunk.layer_index != self.part => None,
++                CompressedBlock::ScanLine(lines) => {
++                    let y = i64::from(lines.y_coordinate) - i64::from(header.layer_position.1);
++                    usize::try_from(y).ok().map(|y| y / header.max_block_pixel_size().1)
++                }
++                CompressedBlock::Tile(tile) => {
++                    let Vec2(i, j) = tile.coordinates.tile_index;
++                    (tile.coordinates.level_index == Vec2(0, 0) && i < across && j < down).then(|| j * across + i)
++                }
++            };
++            if let Some(offset) = place.and_then(|n| found.get_mut(n)) {
++                *offset = (at as u64).to_le_bytes();
++            }
++        }
++        (!found.contains(&[0; 8])).then(|| found.into())
 +    }
 +
 +    /// The samples of the block at `offset`, which must be the one whose first pixel is `position` of the data window.
@@ -483,7 +523,7 @@ index 0000000000000000000000000000000000000000..ef8d33ce9811b531c5a345e7aae655b2
 +    let Vec2(step_x, step_y) = header.max_block_pixel_size();
 +    let (across, down) = (compute_block_count(w, step_x), compute_block_count(h, step_y));
 +    // for blocks that aren't there, nothing is set aside
-+    let offsets = picture.offsets(b, across * down).ok_or_else(|| MediaError::Decode(format!("{name}: EXR offset table is cut off")))?;
++    let offsets = picture.offsets(b, across, down).ok_or_else(|| MediaError::Decode(format!("{name}: {CUT_OFF}")))?;
 +    let origin = |data: i32, display: i32| i64::from(data) - i64::from(display);
 +    let (left, top) = (origin(header.layer_position.0, header.display_window.position.0), origin(header.layer_position.1, header.display_window.position.1));
 +    let alpha = picture.channels.iter().any(|c| c.slot == Some(3));
@@ -545,10 +585,10 @@ index 0000000000000000000000000000000000000000..ef8d33ce9811b531c5a345e7aae655b2
 +mod tests;
 diff --git a/crates/media/src/still/exr/tests.rs b/crates/media/src/still/exr/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2d0a5bb34ccd8f2efb95657bac517738137c62cb
+index 0000000000000000000000000000000000000000..3e2115e1dccb46dfe5dc24b31486840124ad6dab
 --- /dev/null
 +++ b/crates/media/src/still/exr/tests.rs
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,536 @@
 +use super::*;
 +
 +/// Channel `(name, pixel type code)`.
@@ -1043,6 +1083,30 @@ index 0000000000000000000000000000000000000000..2d0a5bb34ccd8f2efb95657bac517738
 +    }
 +}
 +
++/// The offset table is written last: a file without it, or without some of it, shows its picture all the same.
++#[test]
++fn blocks_are_found_without_their_offset_table() {
++    for (comp, tiles) in [(0, None), (3, None), (2, Some((16, 16, false))), (3, Some((16, 8, true)))] {
++        let beauty = Part { comp, tiles, ..BEAUTY };
++        for parts in [&[beauty][..], &[DEPTH, beauty], &[beauty, DEPTH]] {
++            let f = parts_file(parts);
++            let what = format!("compression {comp}, tiles {tiles:?}, {} parts", parts.len());
++            let want = decode("t.exr", &f).unwrap();
++            let picture = Picture::find("t.exr", &f).unwrap();
++            let (table, count) = (picture.table, picture.header().chunk_count);
++            for lost in [table..table + count * 8, table + 8..table + 16] {
++                let mut g = f.clone();
++                g[lost].fill(0);
++                let d = decode("t.exr", &g).unwrap_or_else(|e| panic!("{what}: {e}"));
++                assert!(floats(&d) == floats(&want), "{what}");
++                // the block stored last is the first part's first
++                g.pop();
++                assert_eq!(decode("t.exr", &g).is_err(), parts[0].chans == beauty.chans, "{what}");
++            }
++        }
++    }
++}
++
 +/// A tiled data window that hangs over every side of the display window, and one inside it.
 +#[test]
 +fn tiles_are_cut_to_the_display_window() {
@@ -1262,7 +1326,7 @@ index ece9d2990da2fa0fadb77c559f04106d433daf9a..70250e1b0f7831c8a6d26f27b69bacf2
  mod still_limits;
  mod tiff_ycbcr;
 diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
-index 9caa7e008a9184a8a3ae432f540c04c7fae24f36..f49be8ce13e43045c55786823d142236ddc1c796 100644
+index 9caa7e008a9184a8a3ae432f540c04c7fae24f36..32af067028133f40d86962f59aab94da1428a21a 100644
 --- a/crates/ui-egui/src/app/photos.rs
 +++ b/crates/ui-egui/src/app/photos.rs
 @@ -2,7 +2,7 @@
@@ -1270,7 +1334,7 @@ index 9caa7e008a9184a8a3ae432f540c04c7fae24f36..f49be8ce13e43045c55786823d142236
  
  use filmcraft_engine::system_photos::{self, Opening};
 -use filmcraft_media::still::system::TEXTS;
-+use filmcraft_media::still::{exr::NO_COMPRESSION, system::TEXTS};
++use filmcraft_media::still::{exr, system};
  
  use crate::FilmcraftApp;
  
@@ -1282,40 +1346,45 @@ index 9caa7e008a9184a8a3ae432f540c04c7fae24f36..f49be8ce13e43045c55786823d142236
 +/// A message of the engine's, with what it says about the system's photos and OpenEXR files in the interface's language.
  pub(crate) fn translated(message: String) -> String {
 -    TEXTS.iter().fold(message, |message, text| if message.contains(text) { message.replace(text, crate::i18n::t(text)) } else { message })
-+    let texts = TEXTS.iter().chain([&NO_COMPRESSION]);
++    let texts = system::TEXTS.iter().chain(&exr::TEXTS);
 +    texts.fold(message, |message, text| if message.contains(text) { message.replace(text, crate::i18n::t(text)) } else { message })
  }
  
  #[cfg(test)]
-@@ -88,6 +89,8 @@ mod tests {
+@@ -84,7 +85,7 @@ mod tests {
+     fn messages_about_photos_are_translated_inside_the_engines_text() {
+         let ctx = egui::Context::default();
+         set_lang(&ctx, code_lang("ko").unwrap());
+-        for text in TEXTS {
++        for text in system::TEXTS.iter().chain(&exr::TEXTS) {
              let shown = translated(format!("a.dng: {text} (why)"));
              assert!(shown.starts_with("a.dng: ") && !shown.contains(text), "{shown}");
          }
-+        let shown = translated(format!("a.exr: PIZ {NO_COMPRESSION}"));
-+        assert!(shown.starts_with("a.exr: PIZ ") && !shown.contains(NO_COMPRESSION), "{shown}");
-         assert_eq!(translated("a.png: no such file".into()), "a.png: no such file");
-         set_lang(&ctx, code_lang("en").unwrap());
-     }
 diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
-index 1807c067a68f4fc7dbfb8e178f1d91679ecf94a3..bec298e0aa8cea9e4bf5ef8cafa42e68f0edcb34 100644
+index 1807c067a68f4fc7dbfb8e178f1d91679ecf94a3..900c63e0307a5726203512d05bf0a3f1e650acc0 100644
 --- a/crates/ui-egui/src/i18n/ko.tsv
 +++ b/crates/ui-egui/src/i18n/ko.tsv
-@@ -5041,5 +5041,6 @@
+@@ -5041,5 +5041,10 @@
  	the picture is too large to open.	그림이 너무 커서 열 수 없습니다.
  	opened as the preview its camera saved in it, which may be smaller than the photo, because the system can't open the raw photo	운영체제가 이 RAW 사진을 열지 못해, 카메라가 저장해 둔 미리보기로 열었습니다(원본보다 작을 수 있음)
  	(camera preview)	(카메라 미리보기)
 +	compression in OpenEXR files is not supported in this version; save the file again with ZIP compression or none	압축을 쓴 OpenEXR 파일은 이 버전에서 열 수 없습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.
++	luminance / chroma OpenEXR is not supported yet	휘도 · 색차로 저장한 OpenEXR 파일은 아직 열 수 없습니다.
++	deep OpenEXR is not supported yet	픽셀마다 여러 깊이를 담은 딥(deep) OpenEXR 파일은 아직 열 수 없습니다.
++	EXR has no R, G, B or Y channel	이 EXR에는 R · G · B · Y 채널이 없습니다.
++	the EXR file is cut off	EXR 파일이 중간에 끊겨 있습니다.
  	Opening photos	사진 여는 중
  	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.
 diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
-index 79d592bbc6a6995390e6ee33e41a333bd3638207..275c78e89aa73ef7d85696424a9d6307fe7bfb47 100644
+index 79d592bbc6a6995390e6ee33e41a333bd3638207..f3602a633be3a86b92b0e9be8deadd0f74e32e88 100644
 --- a/crates/ui-egui/src/i18n/tests.rs
 +++ b/crates/ui-egui/src/i18n/tests.rs
-@@ -525,6 +525,7 @@ fn settings_rows(list: &[filmcraft_engine::settings::Row], out: &mut Vec<String>
+@@ -524,7 +524,7 @@ fn settings_rows(list: &[filmcraft_engine::settings::Row], out: &mut Vec<String>
+ /// schemas from the engine and the other crates, and the UI's own enums.
  fn dynamic_names() -> Vec<String> {
      let mut out = Vec::new();
-     filmcraft_media::still::system::TEXTS.iter().for_each(|t| push(&mut out, t));
-+    push(&mut out, filmcraft_media::still::exr::NO_COMPRESSION);
+-    filmcraft_media::still::system::TEXTS.iter().for_each(|t| push(&mut out, t));
++    filmcraft_media::still::system::TEXTS.iter().chain(&filmcraft_media::still::exr::TEXTS).for_each(|t| push(&mut out, t));
      push(&mut out, filmcraft_engine::system_photos::JOB_LABEL);
      for c in filmcraft_engine::settings::categories() {
          push(&mut out, c.title);

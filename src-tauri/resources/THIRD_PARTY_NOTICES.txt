@@ -60473,6 +60473,53 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       vendor/exr/src/meta/attribute.rs
       vendor/exr/src/meta/header.rs
       vendor/exr/src/meta/mod.rs
+  0019-bridge-real-recordings.patch — real recordings through FFmpeg: sound that never came, full-range DNxHD, and errors that say why.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/lib.rs
+  0020-plain-refusals.patch — a file that doesn't open says why in one sentence, in the interface's language.
+      crates/codecs/src/lib.rs
+      crates/codecs/src/ogg.rs
+      crates/media/src/lib.rs
+      crates/media/src/still.rs
+      crates/media/src/still/refused.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+  0021-late-and-unread-sounds.patch — sound that starts late comes in, and sound FFmpeg can't read doesn't take the picture with it.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0022-mxf-sounds-and-own-pictures.patch — MXF: each sound from its own body, big-endian PCM, and pictures and sounds that can't be read are named.
+      crates/codecs/src/mxf.rs
+      crates/media/src/lib.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0023-hevc-transparency-and-pictures-nothing-decodes.patch — HEVC with a layer of transparency, and pictures the system's decoder fails on throughout.
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/mp4/tests.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/platform/src/annexb.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0024-sounds-left-out-and-plain-ffmpeg-errors.patch — only the sounds FFmpeg can't read are left out, the interface says so, and FFmpeg's common errors in plain words.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0025-unread-files-and-pictures-without-a-decoder.patch — narrower rules for 0022 and 0023: files that can't be read, and HEVC where there is no decoder.
+      crates/codecs/src/mp4/tests.rs
+      crates/codecs/src/mxf.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/platform/src/annexb.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
@@ -88396,6 +88443,17 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       vendor/craft-theme/themes/soft.json
       vendor/craft-theme/themes/solarized-dark.json
       vendor/craft-theme/themes/studio.json
+  0015-turn-among-pages-of-different-sizes.patch — a turn among pages of different sizes shows the page
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/canvas/zoom.rs
+      crates/ui-egui/tests/it/view.rs
+  0016-screenshot-of-a-still-window.patch — ui.screenshot answers when the window is still
+      crates/ui-egui/src/control.rs
+      crates/ui-egui/tests/it/control.rs
+  0017-page-stays-in-the-middle.patch — a page among pages of other sizes stays in the middle of a new room
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/canvas/zoom.rs
+      crates/ui-egui/tests/it/view.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition

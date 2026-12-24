@@ -1,0 +1,394 @@
+Filmvisor patch 0019 — real recordings through FFmpeg: sound that never came, full-range DNxHD, and errors that say why.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: of a file this app can't open, 0009 asked FFmpeg for every audio stream. Broadcasts announce streams that never come, and FFmpeg has
+no decoder for some others; asked for one of those it writes nothing at all, so the whole file failed.
+- engine/src/ffmpeg_bridge.rs: what FFmpeg prints of the audio streams in its first run (`Heard`) tells which ones it reads: they have a
+  rate, a sample format and channels. Only those are asked for, and the log says how many are left out.
+- The same run tells whether a DNxHD or DNxHR picture is full range. Avid's QuickTime files say so in a box of their own (ACLR), which
+  this app doesn't read; the picture is then converted from full range. Of other codecs FFmpeg's word isn't taken: it has AVC-Intra for
+  full range as well.
+- Errors: the lines after the real error, which only say that FFmpeg stopped or name the copy's path in the media cache, are left out.
+- media/src/lib.rs: .tp and .trp are MPEG transport streams too.
+- Tests: FFmpeg's lines on such streams and its errors; with a real FFmpeg, a broadcast without its first sound, and full-range DNxHR.
+
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 568abbd39cf35764a95f38307d3740af1f0fcf00..72582b76fbe2478932750a462371933ca3371db8 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -18,7 +18,7 @@
+ //! - A file on the way in names no other file to read: its path is absolute, only the `file` protocol
+ //!   and the demuxers of [`DEMUXERS`] are on, and no shell is involved.
+ 
+-use std::collections::HashMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::ffi::OsString;
+ use std::io::{BufRead, BufReader, Read};
+ use std::path::{Path, PathBuf};
+@@ -227,52 +227,58 @@ impl Bridge {
+         let missing = Missing::of(file, &name, openers)?;
+         let input = crate::doc_path::spelled_out(file);
+         // a try whose output is only looked at: what FFmpeg says of the picture, and how it went
+-        let hear = |decoder, sound, seconds, heard: &mut Option<String>| {
+-            self.run(&arguments(&input, &part.0, decoder, Picture::Copy, sound, Some(seconds)), progress, heard, ignored)
++        let hear = |decoder, seconds, heard: &mut Heard| {
++            self.run(&arguments(&input, &part.0, decoder, Picture::Copy, &[], Some(seconds)), progress, heard, ignored)
+         };
+-        let (mut heard, mut decoder, mut clear) = (None, None, false);
+-        let (picture, sound) = match &missing {
++        let (mut heard, mut decoder, mut clear) = (Heard::default(), None, false);
++        let (mut picture, sound) = match &missing {
+             Missing::Nothing => return Err("nothing of this file is left to convert".into()),
+-            Missing::Parts { picture: None, sound } => (Picture::None, Sound::Streams(sound)),
++            Missing::Parts { picture: None, sound } => (Picture::None, sound.clone()),
+             Missing::Parts { picture: Some((color, has_alpha)), sound } => {
+-                let mut tried = hear(None, Sound::Streams(&[]), 0, &mut heard);
++                let mut tried = hear(None, 0, &mut heard);
+                 clear = *has_alpha;
+-                if clear && let Some(name) = heard.as_deref().and_then(reads_webm_alpha) {
+-                    let mut anew = None;
+-                    tried = hear(Some(name), Sound::Streams(&[]), 0, &mut anew);
++                if clear && let Some(name) = heard.picture.as_deref().and_then(reads_webm_alpha) {
++                    let mut anew = Heard::default();
++                    tried = hear(Some(name), 0, &mut anew);
+                     // an FFmpeg built without it goes on with its own, and says nothing of the picture here
+-                    if anew.is_some() {
++                    if anew.picture.is_some() {
+                         (heard, decoder) = (anew, Some(name));
+                     }
+                 }
+                 match tried {
+                     Err(e) if e == "cancelled" => return Err(e),
+-                    _ => (Picture::Encode(Some(*color)), Sound::Streams(sound)),
++                    _ => (Picture::Encode(Some(*color)), sound.clone()),
+                 }
+             }
+             Missing::Whole => {
+-                // The first seconds, copied: whether this app decodes the picture as it is.
+-                let head = hear(None, Sound::All, 10, &mut heard).map(|()| open(&part.0, &name, openers));
+-                match head {
++                // The first seconds of the picture, copied: whether this app decodes it as it is.
++                let head = hear(None, 10, &mut heard).map(|()| open(&part.0, &name, openers));
++                let picture = match head {
+                     Err(e) if e == "cancelled" => return Err(e),
+-                    Ok(Ok(src)) if shows_a_picture(&*src) => (Picture::Copy, Sound::All),
+-                    Ok(Ok(src)) => (Picture::Encode(src.info().video.as_ref().map(|v| v.color)), Sound::All),
+-                    _ => (Picture::Encode(None), Sound::All),
+-                }
++                    Ok(Ok(src)) if shows_a_picture(&*src) => Picture::Copy,
++                    Ok(Ok(src)) => Picture::Encode(src.info().video.as_ref().map(|v| v.color)),
++                    _ => Picture::Encode(None),
++                };
++                (picture, heard.sound(&name))
+             }
+         };
+-        let deep = heard.as_deref().and_then(Deep::of).filter(|_| matches!(picture, Picture::Encode(_)));
++        if let Picture::Encode(Some(color)) = &mut picture
++            && heard.says_full_range()
++        {
++            color.range = Range::Full;
++        }
++        let deep = heard.picture.as_deref().and_then(Deep::of).filter(|_| matches!(picture, Picture::Encode(_)));
+         let done = |ms| progress.done.store(ms, Ordering::Relaxed);
+         if let (Some(deep), Picture::Encode(color)) = (deep.filter(|d| d.fits), picture) {
+             // as the filter has it, see [`arguments`]
+             let color = color.map(|c| if deep.rgb { ColorInfo { matrix: Matrix::Bt709, range: Range::Limited, ..c } } else { c });
+             let file = std::fs::File::create(&part.0).map_err(|e| format!("{}: {e}", part.0.display()))?;
+-            self.run(&arguments(&input, &part.0, decoder, Picture::Raw(deep), sound, None), progress, &mut None, |out| {
++            self.run(&arguments(&input, &part.0, decoder, Picture::Raw(deep), &sound, None), progress, &mut Heard::default(), |out| {
+                 let movie = std::io::BufWriter::new(file);
+                 filmcraft_export::write_raw_movie(out, movie, deep.config, color, done).map(drop).map_err(|e| e.to_string())
+             })?;
+         } else {
+-            self.run(&arguments(&input, &part.0, decoder, picture, sound, None), progress, &mut None, |out| {
++            self.run(&arguments(&input, &part.0, decoder, picture, &sound, None), progress, &mut Heard::default(), |out| {
+                 each_line(out, |line| {
+                     if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<u64>().ok()) {
+                         done(us / 1000);
+@@ -300,12 +306,12 @@ impl Bridge {
+     }
+ 
+     /// Run FFmpeg to its end, with `read` on its standard output. The length it finds is the job's, in
+-    /// milliseconds of media, and `heard` gets the line it says of the picture.
++    /// milliseconds of media, and `heard` gets what it says of the streams.
+     fn run(
+         &self,
+         args: &[OsString],
+         progress: &Progress,
+-        heard: &mut Option<String>,
++        heard: &mut Heard,
+         read: impl FnOnce(ChildStdout) -> Result<(), String> + Send,
+     ) -> Result<(), String> {
+         let mut command = Command::new(&self.ffmpeg);
+@@ -327,16 +333,9 @@ impl Bridge {
+                     if let Some(ms) = duration_ms(line).filter(|_| progress.total.load(Ordering::Relaxed) == 0) {
+                         progress.total.store(ms, Ordering::Relaxed);
+                     }
+-                    // its input's come before its output's
+-                    if heard.is_none() && line.contains("Stream #0:") && line.contains(": Video: ") && !line.contains("(attached pic)") {
+-                        *heard = Some(line.to_string());
+-                    }
++                    heard.line(line);
+                     if let Some((_, error)) = line.split_once("[error] ").or_else(|| line.split_once("[fatal] ")) {
+-                        errors.push(error.chars().take(300).collect());
+-                        // the last ones say why it stopped
+-                        if errors.len() > 2 {
+-                            errors.remove(0);
+-                        }
++                        add_error(&mut errors, error);
+                     }
+                 });
+                 errors
+@@ -385,6 +384,63 @@ impl Bridge {
+     }
+ }
+ 
++/// Keep the last two errors of FFmpeg's, which say why it stopped; the lines after those only say that it did.
++pub(crate) fn add_error(errors: &mut Vec<String>, error: &str) {
++    let trails = ["Error opening output file", "Error opening input file", "Task finished with error code", "Terminating thread with return code", "Conversion failed"];
++    if !errors.is_empty() && trails.iter().any(|t| error.starts_with(t)) {
++        return;
++    }
++    errors.push(error.chars().take(300).collect());
++    if errors.len() > 2 {
++        errors.remove(0);
++    }
++}
++
++/// What FFmpeg says of its input's streams.
++#[derive(Default)]
++pub(crate) struct Heard {
++    /// Its line on the picture.
++    pub(crate) picture: Option<String>,
++    /// The audio streams by their number in the file, and whether it reads them.
++    sounds: BTreeMap<usize, bool>,
++}
++
++impl Heard {
++    /// Take in a line: `Stream #0:1[0x102](eng): Audio: ac3 ([129][0][0][0] / 0x0081), 48000 Hz, 5.1(side), fltp, 384 kb/s`. The
++    /// input's come before the output's, by program and not by number.
++    pub(crate) fn line(&mut self, line: &str) {
++        let Some((_, stream)) = line.split_once("Stream #0:") else { return };
++        if self.picture.is_none() && stream.contains(": Video: ") && !stream.contains("(attached pic)") {
++            self.picture = Some(line.to_string());
++        }
++        if let Some((_, sound)) = stream.split_once(": Audio: ") {
++            let number = stream.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok());
++            let parts: Vec<&str> = sound.split(", ").collect();
++            // One announced that never came, as many a broadcast has, is without a rate or of 0 channels, and one it has no decoder
++            // for is without a sample format. Asked for one of them, FFmpeg writes nothing at all.
++            let format = |part: &str| ["u8", "s16", "s32", "s64", "flt", "dbl"].iter().any(|f| part.starts_with(f));
++            let reads = parts.iter().any(|p| p.ends_with(" Hz")) && !parts.contains(&"0 channels") && parts.iter().any(|p| format(p));
++            self.sounds.extend(number.map(|n: usize| (n, reads)));
++        }
++    }
++
++    /// Whether Avid's own word in a QuickTime file, which this app does not read, is that its DNxHD is full range. Of other
++    /// pictures FFmpeg's word doesn't count: it has AVC-Intra for full range as well.
++    fn says_full_range(&self) -> bool {
++        let picture = self.picture.as_deref().and_then(|line| line.split_once(": Video: "));
++        picture.is_some_and(|(_, p)| p.starts_with("dnxhd ") && (p.contains("(pc,") || p.contains("(pc)")))
++    }
++
++    /// The audio streams it reads, counted among the audio streams.
++    pub(crate) fn sound(&self, name: &str) -> Vec<usize> {
++        let (reads, lost): (Vec<_>, Vec<_>) = self.sounds.iter().enumerate().partition(|(_, (_, reads))| **reads);
++        if !lost.is_empty() {
++            log::warn!("{name}: {} of its {} audio streams can't be read, and are left out", lost.len(), self.sounds.len());
++        }
++        reads.into_iter().map(|(i, _)| i).collect()
++    }
++}
++
+ /// A half-written copy, removed unless it was renamed to the copy.
+ struct Part(PathBuf);
+ 
+@@ -513,16 +569,10 @@ fn reads_webm_alpha(line: &str) -> Option<&'static str> {
+     [("vp8", "libvpx"), ("vp9", "libvpx-vp9")].into_iter().find(|(name, _)| codec.starts_with(name)).map(|(_, decoder)| decoder)
+ }
+ 
+-/// The sound a copy holds, as 24-bit PCM.
+-#[derive(Clone, Copy)]
+-pub(crate) enum Sound<'a> {
+-    All,
+-    Streams(&'a [usize]),
+-}
+-
+-/// FFmpeg's arguments to write what `picture` and `sound` say of `file`, a full path, to `out`, the first `seconds` only if given.
++/// FFmpeg's arguments to write what `picture` says of `file`, a full path, and its audio streams `sound` (as 24-bit PCM) to `out`,
++/// the first `seconds` only if given.
+ /// `decoder`: the one that reads its picture, if not FFmpeg's own choice.
+-pub(crate) fn arguments(file: &str, out: &Path, decoder: Option<&str>, picture: Picture, sound: Sound<'_>, seconds: Option<u32>) -> Vec<OsString> {
++pub(crate) fn arguments(file: &str, out: &Path, decoder: Option<&str>, picture: Picture, sound: &[usize], seconds: Option<u32>) -> Vec<OsString> {
+     // `file:` keeps a name that starts with a dash, or has a colon in it, a name
+     let named = |path: &std::ffi::OsStr| {
+         let mut url = OsString::from("file:");
+@@ -578,10 +628,7 @@ pub(crate) fn arguments(file: &str, out: &Path, decoder: Option<&str>, picture:
+             add(&["-map", "0:V:0?", "-vf", &filter]);
+         }
+     }
+-    match sound {
+-        Sound::All => add(&["-map", "0:a?"]),
+-        Sound::Streams(streams) => streams.iter().for_each(|i| add(&["-map", &format!("0:a:{i}")])),
+-    }
++    sound.iter().for_each(|i| add(&["-map", &format!("0:a:{i}")]));
+     // silence where the sound starts late or breaks off, so that it stays beside the picture
+     add(&["-af", "aresample=async=1:first_pts=0"]);
+     if matches!(picture, Picture::Raw(_)) {
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index ecba588d3828c4ee79b4484f76fa470c3ef15ab3..7745035ce8777231897f224ffc99ec257eca2c85 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -11,7 +11,7 @@ use filmcraft_project::{FileStamp, ItemId, TrackKind};
+ use filmcraft_time::{FrameRate, Tick, TimeRange};
+ use serde_json::json;
+ 
+-use crate::ffmpeg_bridge::{Bridge, Deep, Notice, Picture, Sound, arguments, duration_ms, ours, poll, trim};
++use crate::ffmpeg_bridge::{Bridge, Deep, Heard, Notice, Picture, add_error, arguments, duration_ms, ours, poll, trim};
+ use crate::media_test_util::tmp_dir;
+ use crate::{Event, Session};
+ 
+@@ -27,7 +27,7 @@ fn after<'a>(args: &'a [String], option: &str) -> Vec<&'a str> {
+ #[test]
+ fn arguments_name_one_local_file() {
+     let input = r"C:\영상 모음\-y a'b;c.ts";
+-    let args = strings(&arguments(input, Path::new("out.part"), Some("libvpx"), Picture::Copy, Sound::All, Some(10)));
++    let args = strings(&arguments(input, Path::new("out.part"), Some("libvpx"), Picture::Copy, &[0], Some(10)));
+     let at = args.iter().position(|a| a == "-i").unwrap();
+     assert_eq!(args[at + 1], format!("file:{input}"));
+     assert_eq!(args.last().unwrap(), "file:out.part");
+@@ -45,22 +45,22 @@ fn arguments_name_one_local_file() {
+ 
+ #[test]
+ fn arguments_ask_for_what_is_missing() {
+-    let args = |picture, sound: Sound<'_>| strings(&arguments("/a.mkv", Path::new("/o"), None, picture, sound, None));
+-    let a = args(Picture::None, Sound::Streams(&[1, 3]));
++    let args = |picture, sound: &[usize]| strings(&arguments("/a.mkv", Path::new("/o"), None, picture, sound, None));
++    let a = args(Picture::None, &[1, 3]);
+     assert_eq!(after(&a, "-map"), ["0:a:1", "0:a:3"]);
+     assert!(!a.iter().any(|a| a == "-c:v" || a == "-t"));
+-    let a = args(Picture::Copy, Sound::All);
+-    assert_eq!((after(&a, "-map"), after(&a, "-c:v")), (vec!["0:V:0?", "0:a?"], vec!["copy"]));
+-    let a = args(Picture::Encode(Some(ColorInfo::REC709)), Sound::Streams(&[]));
++    let a = args(Picture::Copy, &[0]);
++    assert_eq!((after(&a, "-map"), after(&a, "-c:v")), (vec!["0:V:0?", "0:a:0"], vec!["copy"]));
++    let a = args(Picture::Encode(Some(ColorInfo::REC709)), &[]);
+     assert_eq!((after(&a, "-map"), after(&a, "-c:v")), (vec!["0:V:0?"], vec!["mjpeg"]));
+     assert!(after(&a, "-vf")[0].starts_with("scale=in_color_matrix=bt709:in_range=limited:out_color_matrix=bt601"), "{a:?}");
+     // raw pictures go to the pipe, which has room for nothing else, and no file is named but the original
+     let deep = |rgb, shallow| Deep { config: Config { chroma: Chroma::C444, bits: 10, alpha: true }, rgb, shallow, fits: true };
+-    let a = args(Picture::Raw(deep(false, false)), Sound::All);
+-    assert_eq!((after(&a, "-map"), after(&a, "-c:v"), after(&a, "-c:a")), (vec!["0:V:0?", "0:a?"], vec!["rawvideo"], vec!["pcm_s24le"]));
++    let a = args(Picture::Raw(deep(false, false)), &[0]);
++    assert_eq!((after(&a, "-map"), after(&a, "-c:v"), after(&a, "-c:a")), (vec!["0:V:0?", "0:a:0"], vec!["rawvideo"], vec!["pcm_s24le"]));
+     assert!(a.last().unwrap() == "pipe:1" && !a.contains(&"-progress".to_string()) && a.iter().filter(|a| a.starts_with("file:")).count() == 1, "{a:?}");
+     assert!(after(&a, "-vf")[0].starts_with("scale=interl=-1,format=yuva444p10le,setpts="), "{a:?}");
+-    let a = args(Picture::Raw(deep(true, true)), Sound::All);
++    let a = args(Picture::Raw(deep(true, true)), &[0]);
+     assert!(after(&a, "-vf")[0].starts_with("format=rgba,scale=out_color_matrix=bt709:out_range=limited:interl=-1,format=yuva444p10le,setparams="), "{a:?}");
+ }
+ 
+@@ -107,6 +107,43 @@ fn a_picture_with_more_than_8_bits_or_transparency_is_told() {
+     assert_eq!(of("[info]   Stream #0:1: Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s"), None);
+ }
+ 
++/// Only the audio streams FFmpeg reads are asked for: with any other one it writes nothing.
++#[test]
++fn audio_streams_that_never_came_are_left_out() {
++    let mut heard = Heard::default();
++    // as FFmpeg 8 prints them, program by program
++    for line in [
++        "[info]   Stream #0:0[0x11]: Video: mpeg2video (Main) ([2][0][0][0] / 0x0002), yuv420p(tv, top first), 704x480 [SAR 10:11 DAR 4:3], 29.97 fps",
++        "[info]   Stream #0:1[0x12](eng): Audio: mp2 ([4][0][0][0] / 0x0004), 48000 Hz, stereo, s16p, 384 kb/s, start 0.728167 (hearing impaired)",
++        "[info]   Stream #0:3[0x15](spa): Audio: ac3 (AC-3 / 0x332D4341), 0 channels, fltp",
++        "[info]   Stream #0:8[0x13]: Audio: ac4 (AC-4 / 0x342D4341), 48000 Hz, stereo",
++        "[info]   Stream #0:10[0x13]: Audio: pcm_bluray (HDMV / 0x564D4448), 48000 Hz, 2 channels, s32 (24 bit), 2304 kb/s",
++        "[info]   Stream #0:2[0x14](eng): Audio: ac3 (AC-3 / 0x332D4341), 48000 Hz, 5.1(side), fltp, 192 kb/s",
++        // in another program too
++        "[info]   Stream #0:1[0x12](eng): Audio: mp2 ([4][0][0][0] / 0x0004), 48000 Hz, stereo, s16p, 384 kb/s",
++        "[info]   Stream #0:0: Video: mpeg2video (Main), yuv420p, 704x480",
++    ] {
++        heard.line(line);
++    }
++    assert!(heard.picture.as_deref().is_some_and(|p| p.contains("[0x11]")));
++    // 1, 2 and 10 of the streams 1, 2, 3, 8 and 10
++    assert_eq!(heard.sound("a.ts"), [0, 1, 4]);
++}
++
++/// What the interface tells is why FFmpeg stopped, not that it did, nor where the copy was to go.
++#[test]
++fn errors_say_why_ffmpeg_stopped() {
++    let told = |lines: &[&str]| {
++        let mut errors = Vec::new();
++        lines.iter().for_each(|l| add_error(&mut errors, l));
++        errors
++    };
++    let trail = ["Error opening output file file:C:/cache/0123456789abcdef.7.part.", "Error opening output files: Invalid argument"];
++    assert_eq!(told(&[&["Output file does not contain any stream"], &trail[..]].concat()), ["Output file does not contain any stream"]);
++    assert_eq!(told(&["a", "b", "c", "Task finished with error code: -22 (Invalid argument)", "Conversion failed!"]), ["b", "c"]);
++    assert_eq!(told(&["Error opening input files: Invalid data found when processing input"]), ["Error opening input files: Invalid data found when processing input"]);
++}
++
+ /// A copy goes by its original's path, size and time, and has a name [`trim`] knows.
+ #[test]
+ fn a_copy_is_named_by_path_size_and_time() {
+@@ -441,6 +478,47 @@ fn a_recording_keeps_its_mpeg_picture() {
+     }
+ }
+ 
++/// Avid's QuickTime files say in a box of their own that a picture is full range, which only FFmpeg reads.
++#[test]
++fn full_range_dnxhd_keeps_its_levels() {
++    let Some(rig) = Rig::new("ffmpeg-full-range") else { return };
++    for (profile, pixels) in [("dnxhr_sq", "yuv422p"), ("dnxhr_hqx", "yuv422p10le")] {
++        // full range by its values, which FFmpeg writes of a picture that says it is limited only
++        let filter = format!("scale=out_color_matrix=bt709:out_range=pc,format={pixels},setparams=range=tv:{TAGS}");
++        let path = rig.make(&format!("{profile}.mov"), "25", 1, &["-vf", &filter, "-c:v", "dnxhd", "-profile:v", profile]);
++        let mut bytes = std::fs::read(&path).unwrap();
++        let limited = b"ACLRACLR0001\0\0\0\x01";
++        let at = bytes.windows(limited.len()).position(|w| w == limited).expect(profile);
++        bytes[at + limited.len() - 1] = 2;
++        std::fs::write(&path, bytes).unwrap();
++        let mut s = rig.session();
++        let item = rig.import(&mut s, &path);
++        assert_red(&source(&s, item));
++    }
++}
++
++/// A broadcast announces sound that isn't always there: what is there comes in.
++#[test]
++fn a_recording_opens_without_the_sound_that_never_came() {
++    let Some(rig) = Rig::new("ffmpeg-no-packets") else { return };
++    let streams = ["-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:v", "mpeg2video", "-c:a", "ac3"];
++    let path = rig.make("broadcast.ts", "25", 3, &streams);
++    // its packets, without those of the first sound: 0x100 is the picture
++    let bytes = std::fs::read(&path).unwrap();
++    let kept: Vec<u8> = bytes.as_chunks::<188>().0.iter().filter(|p| u16::from_be_bytes([p[1] & 0x1F, p[2]]) != 0x101).flatten().copied().collect();
++    assert!(!kept.is_empty() && kept.len() < bytes.len());
++    std::fs::write(&path, kept).unwrap();
++
++    let mut s = rig.session();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    run_jobs(&mut s);
++    let src = source(&s, only_item(&s));
++    // the picture as it is: only the sound was in the way
++    assert_eq!((src.info().video.as_ref().unwrap().codec.as_str(), src.info().audio_streams.len()), ("MPEG-2 Video", 1));
++    assert_red(&src);
++    assert_tone(&src);
++}
++
+ /// FFmpeg ending well without having written anything is a failure.
+ #[test]
+ fn an_empty_result_is_an_error() {
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 365ce7c802a16ab9a53c7173cd78f55d1a8485d7..cce22c89dba239754d111f7107980e439976d1de 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -356,6 +356,8 @@ const CONVERTED: &[(&str, &str)] = &[
+     ("mts", "MPEG transport stream"),
+     ("m2ts", "MPEG transport stream"),
+     ("m2t", "MPEG transport stream"),
++    ("tp", "MPEG transport stream"),
++    ("trp", "MPEG transport stream"),
+     ("mpg", "MPEG program stream"),
+     ("mpeg", "MPEG program stream"),
+     ("vob", "MPEG program stream"),

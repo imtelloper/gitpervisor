@@ -1,0 +1,575 @@
+Filmvisor patch 0023 — HEVC with a layer of transparency, and pictures the system's decoder fails on throughout.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: Microsoft's HEVC decoder fails when the units of a second layer are among those it gets, so files with transparency showed no
+picture. And a picture whose decoder fails on every frame was never handed to FFmpeg, as only one without a decoder was.
+- platform/src/annexb.rs: of HEVC only the base layer's units and parameter sets go to Windows' decoder and NVIDIA's (nvdec.rs). A second
+  eye's view stays out in the same way.
+- codecs/src/mp4.rs: a track with an alpha channel information SEI message (ITU-T H.265 Annex F) in its configuration has transparency.
+- engine/src/ffmpeg_bridge.rs, transparency: such a file shows opaque at once, and is read from a copy of 0017 where FFmpeg gives its
+  transparency. FFmpeg tells that only once it has decoded a picture, so a second of it is written as FFV1 first. If FFmpeg leaves it out,
+  or there is no FFmpeg, the picture stays and the interface says that it is opaque (OPAQUE, OPAQUE_TOO; commands.rs).
+- `no_picture`: when the first frame of every quarter fails, the picture counts as one without a decoder: the item says so, and FFmpeg is
+  asked. If one of the four decodes, the file is taken for a damaged one and stays as it is. media_pool.rs looks once a frame has failed.
+- ui-egui/src/app/photos.rs, i18n/ko.tsv: the two texts on transparency.
+- Tests: a stand-in for the system's decoder that shows, fails throughout or fails at the start, with a real FFmpeg; units of two layers.
+
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index e2eee9d2ec4b99e3260a96c353358fcdf34142f2..c60ae05cb1f51475b3ee5be3584d90fed2f47af8 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -327,7 +327,8 @@ impl Mp4Source {
+                 color,
+                 has_alpha: matches!(&entry.codec, CodecConfig::Apv(a) if a.chroma_format_idc == 4)
+                     || crate::video::raw_mov_layout(entry).is_some_and(craft_video::raw_video::RawLayout::has_alpha)
+-                    || crate::intermediate::config(&entry.codec).flatten().is_some_and(|c| c.alpha),
++                    || crate::intermediate::config(&entry.codec).flatten().is_some_and(|c| c.alpha)
++                    || hevc_alpha(&entry.codec),
+                 bitrate,
+                 hdr: entry.video.as_ref().and_then(|v| hdr_metadata(v.mastering_display.as_ref(), v.content_light)),
+                 color_assumed: Some(assumed),
+@@ -838,6 +839,15 @@ fn hevc_format(h: &filmcraft_isobmff::HevcConfig) -> (u32, u32) {
+     }
+ }
+ 
++/// Whether an HEVC track says that a layer beside its picture is its transparency: by an alpha channel information SEI
++/// message (ITU-T H.265 Annex F). No decoder here gives it.
++fn hevc_alpha(c: &CodecConfig) -> bool {
++    const PREFIX_SEI: u8 = 39;
++    const ALPHA_CHANNEL_INFO: u8 = 165;
++    let CodecConfig::Hevc(h) = c else { return false };
++    h.arrays.iter().filter(|a| a.nal_type == PREFIX_SEI).flat_map(|a| &a.nalus).any(|sei| sei.get(2) == Some(&ALPHA_CHANNEL_INFO))
++}
++
+ pub(crate) fn pixfmt_label(c: &CodecConfig) -> String {
+     match c {
+         CodecConfig::Avc(a) => avc_format(a).map(|(chroma, bits)| yuv_label(chroma, bits)).unwrap_or_default(),
+diff --git a/crates/codecs/src/mp4/tests.rs b/crates/codecs/src/mp4/tests.rs
+index 17c77f68275cc161c21b692d821e4bebac3b3448..8616656d7434f25cc25e5fb5925f95b9ec90db2d 100644
+--- a/crates/codecs/src/mp4/tests.rs
++++ b/crates/codecs/src/mp4/tests.rs
+@@ -496,6 +496,12 @@ fn hevc_pixel_format_prefers_the_sps_over_the_hvcc_fields() {
+     assert_eq!(pixfmt_label(&with_sps(2, 10, 1, 8)), "YUV 4:2:2 10-bit", "the SPS outranks the fields");
+     assert_eq!(pixfmt_label(&with_sps(3, 12, 3, 12)), "YUV 4:4:4 12-bit");
+     // no SPS in the record: its fields
++    // a layer of transparency is told by its SEI message, not by any other
++    let with_sei = |kind| {
++        let arrays = vec![filmcraft_isobmff::HevcNalArray { completeness: false, nal_type: 39, nalus: vec![vec![0x4E, 1, kind, 4, 0x10, 0x07, 0xF9, 0x80]] }];
++        CodecConfig::Hevc(filmcraft_isobmff::HevcConfig { arrays, ..Default::default() })
++    };
++    assert_eq!((hevc_alpha(&with_sei(165)), hevc_alpha(&with_sei(137))), (true, false));
+     let bare = CodecConfig::Hevc(filmcraft_isobmff::HevcConfig { general_profile_idc: 1, chroma_format_idc: 1, bit_depth_luma: 10, ..Default::default() });
+     assert_eq!(pixfmt_label(&bare), "YUV 4:2:0 10-bit");
+ }
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 2f93d46d051fd03a57c4e18432e6e60da03c946a..82cbbf19f5ac7520fd8c8b1da87f90f1df3ff15a 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1200,7 +1200,8 @@ pub(crate) fn import_label(paths: &[String]) -> String {
+     }
+ }
+ 
+-/// Sound without a decoder plays silent: say so instead of importing it without a word, unless FFmpeg is making a copy of it.
++/// Sound without a decoder plays silent, and transparency without one is opaque: say so instead of importing it without a word,
++/// unless FFmpeg is making a copy of it.
+ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+     let mut silent = Vec::new();
+     for item in ids.iter().filter_map(|i| s.project.item(ItemId(*i))) {
+@@ -1210,6 +1211,9 @@ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+         if let (false, MediaRef::File { path }) = (codecs.is_empty(), &m.media) {
+             silent.push((path.clone(), format!("{}: {} {}", item.name, codecs.join(", "), crate::ffmpeg_bridge::SILENT)));
+         }
++        if let (true, MediaRef::File { path }) = (crate::ffmpeg_bridge::opaque_here(&m.info), &m.media) {
++            silent.push((path.clone(), format!("{}: {}", item.name, crate::ffmpeg_bridge::OPAQUE)));
++        }
+     }
+     silent.retain(|(path, why)| !crate::ffmpeg_bridge::on_its_way(s, path, why.clone()));
+     silent.into_iter().map(|(_, why)| why).collect()
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 92f2568dc513ebac13df80f64709aaa772d7b6c0..472cb076741b350c836e7c48372e9f4e02e339af 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -61,6 +61,12 @@ const DEMUXERS: &str = "mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,apv,vc1,mov,
+ /// What is said of a sound without a decoder, after its codec's name. The interface translates it.
+ pub const SILENT: &str = "sound is not supported in this version, and stays silent";
+ 
++/// What is said of a movie whose transparency no decoder here gives. The interface translates it.
++pub const OPAQUE: &str = "transparency in HEVC is not supported in this version, and the picture is opaque";
++
++/// The same where the user's FFmpeg is one that leaves it out as well.
++pub const OPAQUE_TOO: &str = "this FFmpeg doesn't read transparency in HEVC either, and the picture is opaque";
++
+ /// What is said, after why a file can't be linked, while its copy is made. The interface translates it.
+ pub const LINK_LATER: &str = "; FFmpeg is converting it: link it again once that is done";
+ 
+@@ -233,24 +239,31 @@ impl Bridge {
+         let mut missing = Missing::of(file, &name, openers)?;
+         let input = crate::doc_path::spelled_out(file);
+         // a try whose output is only looked at: what FFmpeg says of the picture, and how it went
+-        let hear = |decoder, seconds, heard: &mut Heard| {
+-            self.run(&arguments(&input, &part.0, decoder, Picture::Copy, &[], Some(seconds)), progress, heard, ignored)
++        let hear = |decoder, picture, seconds, heard: &mut Heard| {
++            self.run(&arguments(&input, &part.0, decoder, picture, &[], Some(seconds)), progress, heard, ignored)
+         };
+         let (mut heard, mut decoder, mut clear) = (Heard::default(), None, false);
+         let (mut picture, sound) = match &mut missing {
+             Missing::Nothing => return Err("nothing of this file is left to convert".into()),
+             Missing::Parts { picture: None, sound } => (Picture::None, sound.clone()),
+-            Missing::Parts { picture: Some((color, has_alpha)), sound } => {
+-                let mut tried = hear(None, 0, &mut heard);
+-                clear = *has_alpha;
++            Missing::Parts { picture: lost @ Some(_), sound } => {
++                let Lost { color, has_alpha, shows } = lost.unwrap_or_default();
++                let mut tried = hear(None, Picture::Copy, 0, &mut heard);
++                clear = has_alpha;
+                 if clear && let Some(name) = heard.picture.as_deref().and_then(reads_webm_alpha) {
+                     let mut anew = Heard::default();
+-                    tried = hear(Some(name), 0, &mut anew);
++                    tried = hear(Some(name), Picture::Copy, 0, &mut anew);
+                     // an FFmpeg built without it goes on with its own, and says nothing of the picture here
+                     if anew.picture.is_some() {
+                         (heard, decoder) = (anew, Some(name));
+                     }
+                 }
++                if shows {
++                    // of transparency in a layer of its own FFmpeg says nothing before it has decoded a picture
++                    let mut anew = Heard::default();
++                    tried = hear(None, Picture::Lossless, 1, &mut anew);
++                    heard.picture = anew.written;
++                }
+                 if matches!(&tried, Err(e) if e == "cancelled") {
+                     return Err("cancelled".into());
+                 }
+@@ -259,11 +272,20 @@ impl Bridge {
+                 if !sound.iter().all(|i| reads.contains(i)) {
+                     sound.clear();
+                 }
+-                (Picture::Encode(Some(*color)), sound.clone())
++                if shows && !heard.picture.as_deref().and_then(Deep::of).is_some_and(|d| d.config.alpha) {
++                    // the picture is here already, and an older FFmpeg has no more of it
++                    if sound.is_empty() {
++                        return Err(OPAQUE_TOO.into());
++                    }
++                    (*lost, clear) = (None, false);
++                    (Picture::None, sound.clone())
++                } else {
++                    (Picture::Encode(Some(color)), sound.clone())
++                }
+             }
+             Missing::Whole => {
+                 // The first seconds of the picture, copied: whether this app decodes it as it is.
+-                let head = hear(None, 10, &mut heard).map(|()| open(&part.0, &name, openers));
++                let head = hear(None, Picture::Copy, 10, &mut heard).map(|()| open(&part.0, &name, openers));
+                 let picture = match head {
+                     Err(e) if e == "cancelled" => return Err(e),
+                     Ok(Ok(src)) if shows_a_picture(&*src) => Picture::Copy,
+@@ -407,11 +429,13 @@ pub(crate) fn add_error(errors: &mut Vec<String>, error: &str) {
+     }
+ }
+ 
+-/// What FFmpeg says of its input's streams.
++/// What FFmpeg says of the streams.
+ #[derive(Default)]
+ pub(crate) struct Heard {
+     /// Its line on the picture.
+     pub(crate) picture: Option<String>,
++    /// Its last line on a picture: of the one it writes.
++    pub(crate) written: Option<String>,
+     /// The audio streams by their number in the file, and whether it reads them.
+     sounds: BTreeMap<usize, bool>,
+ }
+@@ -421,8 +445,9 @@ impl Heard {
+     /// input's come before the output's, by program and not by number.
+     pub(crate) fn line(&mut self, line: &str) {
+         let Some((_, stream)) = line.split_once("Stream #0:") else { return };
+-        if self.picture.is_none() && stream.contains(": Video: ") && !stream.contains("(attached pic)") {
+-            self.picture = Some(line.to_string());
++        if stream.contains(": Video: ") && !stream.contains("(attached pic)") {
++            self.picture.get_or_insert_with(|| line.to_string());
++            self.written = Some(line.to_string());
+         }
+         if let Some((_, sound)) = stream.split_once(": Audio: ") {
+             let number = stream.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok());
+@@ -466,9 +491,17 @@ enum Missing {
+     Nothing,
+     /// It doesn't open.
+     Whole,
+-    /// It opens, without its picture (whose color it states, and whether it has transparency) or the
+-    /// sound of these audio streams.
+-    Parts { picture: Option<(ColorInfo, bool)>, sound: Vec<usize> },
++    /// It opens, without its picture or the sound of these audio streams.
++    Parts { picture: Option<Lost>, sound: Vec<usize> },
++}
++
++/// A picture that is missing, as the file states it.
++#[derive(Clone, Copy, Default)]
++struct Lost {
++    color: ColorInfo,
++    has_alpha: bool,
++    /// It shows, and its transparency alone is missing.
++    shows: bool,
+ }
+ 
+ impl Missing {
+@@ -478,8 +511,9 @@ impl Missing {
+             Err(MediaError::Unsupported(_)) => return Ok(Missing::Whole),
+             Err(e) => return Err(e.to_string()),
+         };
+-        let first = src.info().video.as_ref().map(|v| ((v.color, v.has_alpha), src.video_frame(FrameRequest::full(Tick::ZERO))));
+-        let picture = first.and_then(|(stated, frame)| matches!(frame, Err(MediaError::Unsupported(_))).then_some(stated));
++        let shows = opaque_here(src.info());
++        let lost = shows || no_picture(&*src).map_err(|e| e.to_string())?.is_some();
++        let picture = src.info().video.as_ref().filter(|_| lost).map(|v| Lost { color: v.color, has_alpha: v.has_alpha, shows });
+         let sound = silent(src.info());
+         Ok(if picture.is_none() && sound.is_empty() { Missing::Nothing } else { Missing::Parts { picture, sound } })
+     }
+@@ -496,6 +530,28 @@ impl Missing {
+     }
+ }
+ 
++/// Why nothing of `src`'s picture shows here, which a copy may: there is no decoder for it, or the system's fails on the first
++/// frame of every quarter. Of a file damaged in places the other quarters show, and the error of its frame stays what it is.
++/// An error is not the picture's: the look was cancelled, or the file can't be read.
++pub(crate) fn no_picture(src: &dyn MediaSource) -> filmcraft_media::Result<Option<String>> {
++    let Some(video) = src.info().video.as_ref().filter(|_| src.info().kind == MediaKind::Movie) else { return Ok(None) };
++    let mut why = String::new();
++    for quarter in 0..4 {
++        match src.video_frame(FrameRequest::full(Tick(src.info().duration.0 / 4 * quarter))) {
++            Ok(_) => return Ok(None),
++            Err(MediaError::Unsupported(e)) => return Ok(Some(e)),
++            Err(MediaError::Decode(e)) => why = e,
++            Err(e) => return Err(e),
++        }
++    }
++    Ok(Some(format!("no decoder for this {} video: {why}", video.codec)))
++}
++
++/// Whether the picture shows here without its transparency: the systems' HEVC decoders give that of the base layer alone.
++pub(crate) fn opaque_here(info: &MediaInfo) -> bool {
++    info.video.as_ref().is_some_and(|v| v.has_alpha && v.codec == "HEVC")
++}
++
+ /// The audio streams that play silent here.
+ fn silent(info: &MediaInfo) -> Vec<usize> {
+     info.audio_streams.iter().enumerate().filter(|(_, a)| a.undecodable().is_some()).map(|(i, _)| i).collect()
+@@ -527,6 +583,8 @@ fn reader(_: &Path) -> std::io::Result<SharedReader> {
+ pub(crate) enum Picture {
+     None,
+     Copy,
++    /// FFV1, which takes nearly every format as it comes from the decoder: to hear which that is.
++    Lossless,
+     /// Motion JPEG, from the color its original states, where known.
+     Encode(Option<ColorInfo>),
+     /// Raw, for the app's own format, to standard output instead of the file.
+@@ -612,6 +670,7 @@ pub(crate) fn arguments(file: &str, out: &Path, decoder: Option<&str>, picture:
+     match picture {
+         Picture::None => {}
+         Picture::Copy => add(&["-map", "0:V:0?", "-c:v", "copy"]),
++        Picture::Lossless => add(&["-map", "0:V:0?", "-c:v", "ffv1"]),
+         Picture::Encode(color) => {
+             // Motion JPEG is read as full-range BT.601, whatever its original is. FFmpeg takes untagged video for BT.601 too,
+             // where this app goes by its size: what it says is what is converted from.
+@@ -766,7 +825,7 @@ impl Filled {
+             return Err(MediaError::Unsupported("it was made for another version".into()));
+         }
+         // A build that decoded less made a picture too of what this one shows as it is.
+-        let picture = made.has_video() && original.video_frame(FrameRequest::full(Tick::ZERO)).is_err();
++        let picture = made.has_video() && (opaque_here(original.info()) || original.video_frame(FrameRequest::full(Tick::ZERO)).is_err());
+         if !picture && sound.is_empty() {
+             return Err(MediaError::Unsupported("nothing of the file is missing any more".into()));
+         }
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index ba9f7d95720ed857e4f4d81e7df796129ee3fe9f..1cf4ea4e8a266f105a8a9a0c4b2a2416ff23e640 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -5,13 +5,13 @@ use std::time::{Duration, SystemTime};
+ 
+ use filmcraft_color::{ColorInfo, Range, Transfer};
+ use filmcraft_export::intermediate::{Chroma, Config};
+-use filmcraft_frame::PixelData;
+-use filmcraft_media::{FrameRequest, SharedSource};
++use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
++use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, SharedReader, SharedSource};
+ use filmcraft_project::{FileStamp, ItemId, TrackKind};
+ use filmcraft_time::{FrameRate, Tick, TimeRange};
+ use serde_json::json;
+ 
+-use crate::ffmpeg_bridge::{Bridge, Deep, Heard, Notice, Picture, add_error, arguments, duration_ms, ours, poll, trim};
++use crate::ffmpeg_bridge::{Bridge, Deep, Heard, Notice, OPAQUE, OPAQUE_TOO, Picture, add_error, arguments, duration_ms, ours, poll, trim};
+ use crate::media_test_util::tmp_dir;
+ use crate::{Event, Session};
+ 
+@@ -126,6 +126,7 @@ fn audio_streams_that_never_came_are_left_out() {
+         heard.line(line);
+     }
+     assert!(heard.picture.as_deref().is_some_and(|p| p.contains("[0x11]")));
++    assert!(heard.written.as_deref().is_some_and(|p| p.ends_with(" 704x480")));
+     // 1, 2 and 10 of the streams 1, 2, 3, 8 and 10
+     assert_eq!(heard.sound("a.ts"), [0, 1, 4]);
+ }
+@@ -549,6 +550,106 @@ fn a_picture_opens_beside_a_sound_nobody_reads() {
+     assert_eq!(rig.copies().len(), 1, "the copy is kept");
+ }
+ 
++/// A movie whose name tells how the system's decoder does on it, whatever its picture really is.
++struct StandIn(SharedSource, MediaInfo);
++
++impl StandIn {
++    fn open(name: &str, head: &[u8], reader: &SharedReader) -> Option<filmcraft_media::Result<SharedSource>> {
++        if !name.starts_with("stand-in ") {
++            return None;
++        }
++        Some(filmcraft_codecs::mp4::reader_opener(name, head, reader)?.map(|src| {
++            let mut info = src.info().clone();
++            let video = info.video.as_mut().unwrap();
++            if video.codec == filmcraft_export::Format::Intermediate.label() {
++                // the copy, which goes by the same name
++                return src;
++            }
++            (video.codec, video.has_alpha) = ("HEVC".into(), name.contains("opaque"));
++            Arc::new(StandIn(src, info)) as SharedSource
++        }))
++    }
++}
++
++impl MediaSource for StandIn {
++    fn info(&self) -> &MediaInfo {
++        &self.1
++    }
++    fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
++        match self.1.name.as_str() {
++            "stand-in opaque.mov" => Ok(Arc::new(VideoFrame::rgba8(2, 2, vec![255; 16]))),
++            "stand-in damaged.mov" if req.time > Tick::ZERO => self.0.video_frame(req),
++            _ => Err(MediaError::Decode("ProcessInput failed (0xC00D3E8C)".into())),
++        }
++    }
++    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
++        self.0.audio(start, frames, sample_rate)
++    }
++}
++
++/// A picture the system's decoder takes and then fails on throughout is read from a copy; one with a damaged start is not.
++#[test]
++fn a_picture_that_fails_throughout_is_read_from_a_copy() {
++    let Some(rig) = Rig::new("ffmpeg-fails") else { return };
++    filmcraft_codecs::register_reader_opener(StandIn::open);
++    let picture = ["-c:v", "mpeg2video", "-q:v", "2", "-c:a", "pcm_s16le"];
++    let path = rig.make("stand-in fails.mov", "25", 2, &picture);
++    let mut s = Session::default();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    let item = only_item(&s);
++    source(&s, item).video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++    let status = s.media.offline_status(item).unwrap();
++    assert!(crate::ffmpeg_bridge::may_help(&status) && status.error.contains("0xC00D3E8C"), "{status:?}");
++
++    let mut s = rig.session();
++    let item = rig.import(&mut s, &path);
++    assert_eq!(source(&s, item).info().video.as_ref().unwrap().codec, "HEVC (8-bit copy)");
++    assert_red(&source(&s, item));
++    assert_tone(&source(&s, item));
++    assert!(s.media.offline_status(item).is_none());
++
++    let path = rig.make("stand-in damaged.mov", "25", 2, &picture);
++    let mut s = rig.session();
++    let item = rig.import(&mut s, &path);
++    let first = source(&s, item).video_frame(FrameRequest::full(Tick::ZERO));
++    assert!(matches!(first, Err(MediaError::Decode(_))));
++    assert_red(&source(&s, item));
++    assert_eq!((rig.copies().len(), notices(&mut s)), (1, vec![]));
++}
++
++/// HEVC shows here without its transparency, which is told, or comes from a copy.
++#[test]
++fn transparency_the_system_leaves_out_is_read_from_a_copy() {
++    let Some(rig) = Rig::new("ffmpeg-opaque") else { return };
++    filmcraft_codecs::register_reader_opener(StandIn::open);
++    let args = |pixels| ["-vf", "format=yuva444p10le,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a=300", "-c:v", "qtrle", "-pix_fmt", pixels, "-c:a", "pcm_s16le"];
++    let path = rig.make("stand-in opaque.mov", "25", 1, &args("argb"));
++    let mut s = Session::default();
++    let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
++    let told = format!("stand-in opaque.mov: {OPAQUE}");
++    assert_eq!((&r["errors"], notices(&mut s)), (&json!([told]), vec![Notice::Missing { reason: told }]));
++
++    let mut s = rig.session();
++    let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
++    assert_eq!(r["errors"], json!([]));
++    let item = only_item(&s);
++    assert_eq!(source(&s, item).video_frame(FrameRequest::full(Tick::ZERO)).unwrap().width, 2, "shown meanwhile");
++    run_jobs(&mut s);
++    let src = source(&s, item);
++    let frame = src.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++    let PixelData::Yuv16 { alpha: Some(alpha), .. } = &frame.data else { panic!("{:?}", src.info().video) };
++    assert!(alpha[90 * 320 + 160].abs_diff(300) <= 3, "{}", alpha[90 * 320 + 160]);
++    assert_eq!(s.project.item(item).unwrap().as_media().unwrap().info.video.as_ref().unwrap().codec, "HEVC (10-bit copy)");
++
++    // an FFmpeg that says nothing of the transparency makes no copy, and the picture stays
++    let path = rig.make("stand-in opaque.mov", "25", 2, &args("rgb24"));
++    let mut s = rig.session();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    run_jobs(&mut s);
++    assert_eq!(toasts(&mut s), [format!("stand-in opaque.mov: {OPAQUE_TOO}")]);
++    assert_eq!(source(&s, only_item(&s)).info().video.as_ref().unwrap().codec, "HEVC");
++}
++
+ /// FFmpeg ending well without having written anything is a failure.
+ #[test]
+ fn an_empty_result_is_an_error() {
+diff --git a/crates/engine/src/media_pool.rs b/crates/engine/src/media_pool.rs
+index 0920e1cc70fed489ec88224f2353c4a3aa6ec93e..422e881380726ab657008b6ed48b74c4efe70e85 100644
+--- a/crates/engine/src/media_pool.rs
++++ b/crates/engine/src/media_pool.rs
+@@ -48,7 +48,7 @@ use filmcraft_project::{FileRecord, FileStamp, ItemId, MediaClip, MediaRef, Proj
+ use filmcraft_render::offline::OfflineReason;
+ 
+ use crate::Services;
+-use crate::ffmpeg_bridge::Bridge;
++use crate::ffmpeg_bridge::{Bridge, no_picture, opaque_here};
+ 
+ /// Why an item renders the offline slate, as last seen by the pool.
+ #[derive(Clone, Debug, PartialEq)]
+@@ -574,7 +574,8 @@ impl MediaPool {
+     fn unsupported_as_slate(&self, item: ItemId, path: &str, src: SharedSource) -> (SharedSource, Arc<SourceState>, OfflineChange) {
+         let state = Arc::<SourceState>::default();
+         let bridge = self.bridge().zip(self.follow(path).ok());
+-        if let Some((bridge, file)) = bridge.as_ref().filter(|_| src.info().audio_streams.iter().any(|a| a.undecodable().is_some())) {
++        let lacks = opaque_here(src.info()) || src.info().audio_streams.iter().any(|a| a.undecodable().is_some());
++        if let Some((bridge, file)) = bridge.as_ref().filter(|_| lacks) {
+             bridge.want(file);
+         }
+         let mut source = UnsupportedAsSlate::new(src, item, path, self.offline.clone(), Arc::downgrade(&self.sources), state.clone());
+@@ -1270,6 +1271,8 @@ struct UnsupportedAsSlate {
+     state: Arc<SourceState>,
+     /// The user's FFmpeg and the file it is asked to copy once a frame turns out not to decode.
+     bridge: Option<(Arc<Bridge>, String)>,
++    /// Why no frame decodes ([`no_picture`]), looked into once one failed.
++    nothing: OnceLock<Option<String>>,
+ }
+ 
+ /// What a file's source ([`UnsupportedAsSlate`]) may say of its item, and what it shows itself. The
+@@ -1311,7 +1314,7 @@ impl UnsupportedAsSlate {
+     ) -> Self {
+         let slate = SlateSource::new(inner.info().clone(), &file_name(path), OfflineReason::Unreadable);
+         let refused = crate::dolby_vision::refusal(inner.info());
+-        Self { inner, slate, item, path: path.to_string(), refused, offline, sources, state, bridge: None }
++        Self { inner, slate, item, path: path.to_string(), refused, offline, sources, state, bridge: None, nothing: OnceLock::new() }
+     }
+ 
+     /// The item's record for a picture that doesn't show, for the reason `why`.
+@@ -1360,16 +1363,31 @@ impl UnsupportedAsSlate {
+         }
+     }
+ 
++    /// Whether the decoder fails all over the picture, and why, now that it failed on a frame.
++    fn nothing_decodes(&self) -> Option<&String> {
++        if self.nothing.get().is_none() {
++            // a look cut short is taken again at the next frame that fails
++            let _ = self.nothing.set(no_picture(&*self.inner).ok()?);
++        }
++        self.nothing.get()?.as_ref()
++    }
++
+     /// The frame `decode` gives for `req`, or for a picture FilmCraft can't show, why: unsupported,
+-    /// as a frame its decoder can't decode is. A picture that is written out ([`filmcraft_media::cancel::exact`])
+-    /// and fails leaves its layer out of the frame: this source's own word on what it showed
+-    /// ([`SourceState::shown`]) then says so, for the export to report. The item keeps its record,
+-    /// as the next frame may decode.
++    /// as a frame its decoder can't decode is, and every frame of a picture it fails on throughout.
++    /// A picture that is written out ([`filmcraft_media::cancel::exact`]) and fails leaves its layer
++    /// out of the frame: this source's own word on what it showed ([`SourceState::shown`]) then says
++    /// so, for the export to report. The item keeps its record, as the next frame may decode.
+     fn decode<T>(&self, req: FrameRequest, decode: impl FnOnce() -> filmcraft_media::Result<T>) -> filmcraft_media::Result<T> {
+         let r = match &self.refused {
+             Some(why) => Err(MediaError::Unsupported(why.clone())),
+             None => decode(),
+         };
++        let r = match r {
++            Err(MediaError::Decode(e)) if !filmcraft_media::pending::is_set() => {
++                Err(self.nothing_decodes().map_or(MediaError::Decode(e), |why| MediaError::Unsupported(why.clone())))
++            }
++            r => r,
++        };
+         if let Err(e @ (MediaError::Decode(_) | MediaError::Io(_))) = &r
+             && filmcraft_media::cancel::exact()
+             && !filmcraft_media::pending::is_set()
+diff --git a/crates/platform/src/annexb.rs b/crates/platform/src/annexb.rs
+index 14b6d675908d42979edbddd4ec5ea52aec6764c2..9366f95a56e530fbc490da8dc7ba9e3e985fa419 100644
+--- a/crates/platform/src/annexb.rs
++++ b/crates/platform/src/annexb.rs
+@@ -1,16 +1,19 @@
+ //! Length-prefixed (`avcC` / `hvcC`) access units to Annex B byte streams, the input format of
+ //! Windows' H.264 and HEVC decoder MFTs. Safe code, tested on every target.
+ 
+-use filmcraft_codecs::hw::NalStreamInfo;
++use filmcraft_codecs::hw::{NalCodec, NalStreamInfo};
+ 
+ const START_CODE: [u8; 4] = [0, 0, 0, 1];
+ 
+ /// `sample` (NAL units behind `info.length_size`-byte lengths) as an Annex B access unit. With
+ /// `headers` the stream's parameter sets (from the sample entry) go first, unless the sample
+ /// carries parameter sets of its own: a decoder starting (or restarting after a flush) at this
+-/// sample then has what it needs. Errors on a malformed sample: lengths that run past its end,
++/// sample then has what it needs. HEVC NAL units above the base layer (a transparency or a second
++/// eye's view) stay out: a decoder of the plain profiles is to discard them (ITU-T H.265 7.4.2.2), and
++/// Microsoft's fails on them instead. Errors on a malformed sample: lengths that run past its end,
+ /// empty NAL units or bytes after the last unit.
+ pub fn to_annex_b(info: &NalStreamInfo, sample: &[u8], headers: bool) -> Result<Vec<u8>, String> {
++    let base = |n: &[u8]| info.codec != NalCodec::Hevc || matches!(n, [first, second, ..] if first & 1 == 0 && second >> 3 == 0);
+     let nals = info.nals(sample);
+     let used = nals.iter().try_fold(0usize, |a, n| a.checked_add(n.len())?.checked_add(info.length_size)).ok_or("sample size overflows")?;
+     if nals.is_empty() || used != sample.len() || nals.iter().any(|n| n.is_empty()) {
+@@ -21,12 +24,12 @@ pub fn to_annex_b(info: &NalStreamInfo, sample: &[u8], headers: bool) -> Result<
+     let prefix: usize = if add_headers { info.parameter_sets.iter().map(|p| p.len() + START_CODE.len()).sum() } else { 0 };
+     let mut out = Vec::with_capacity(prefix + sample.len() + nals.len() * START_CODE.len());
+     if add_headers {
+-        for p in &info.parameter_sets {
++        for p in info.parameter_sets.iter().filter(|p| base(p)) {
+             out.extend_from_slice(&START_CODE);
+             out.extend_from_slice(p);
+         }
+     }
+-    for n in nals {
++    for n in nals.into_iter().filter(|n| base(n)) {
+         out.extend_from_slice(&START_CODE);
+         out.extend_from_slice(n);
+     }
+@@ -74,6 +77,15 @@ mod tests {
+         assert_eq!(to_annex_b(&info(2, NalCodec::H264), &[0, 2, 0x65, 9], false).unwrap(), [0, 0, 0, 1, 0x65, 9]);
+     }
+ 
++    #[test]
++    fn hevc_layers_above_the_base_stay_out() {
++        let mut i = info(1, NalCodec::Hevc);
++        // a sequence parameter set of each layer, then a slice of each
++        i.parameter_sets = vec![vec![0x42, 1, 7], vec![0x42, 9, 8]];
++        let sample = [3, 0x26, 1, 5, 3, 0x26, 9, 6];
++        assert_eq!(to_annex_b(&i, &sample, true).unwrap(), [0, 0, 0, 1, 0x42, 1, 7, 0, 0, 0, 1, 0x26, 1, 5]);
++    }
++
+     #[test]
+     fn malformed_samples_are_errors() {
+         let i = info(4, NalCodec::H264);
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 162f795498a992ef99acdaac694893db63c53d5e..46bdc005622bc1c03d60c7e10d5d11a7f693af68 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -45,6 +45,8 @@ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+         filmcraft_media::UNRECOGNISED,
+         filmcraft_media::VENDOR_PICTURE,
+         ffmpeg_bridge::SILENT,
++        ffmpeg_bridge::OPAQUE,
++        ffmpeg_bridge::OPAQUE_TOO,
+         ffmpeg_bridge::LINK_LATER,
+     ];
+     system::TEXTS.into_iter().chain(exr::TEXTS).chain(others)
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 21a807b43b4318c244ee3e5ffb089b050cc1ed8a..2d6d30b1d07c12789e013bb315150fdd085dbffd 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5051,6 +5051,8 @@
+ 	unrecognised format	알 수 없는 형식입니다
+ 	its picture is in its maker's own format, which this version can't open	그림이 제조사 고유 형식이라 이 버전에서 열 수 없습니다
+ 	sound is not supported in this version, and stays silent	소리는 이 버전에서 재생할 수 없어 무음으로 둡니다
++	transparency in HEVC is not supported in this version, and the picture is opaque	HEVC의 투명은 이 버전에서 지원하지 않아 불투명하게 보입니다
++	this FFmpeg doesn't read transparency in HEVC either, and the picture is opaque	지금 받아 둔 FFmpeg는 HEVC의 투명을 읽지 못해 불투명하게 보입니다
+ 	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+ 	Opening photos	사진 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.

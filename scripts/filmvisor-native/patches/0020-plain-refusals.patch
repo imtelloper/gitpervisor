@@ -1,0 +1,207 @@
+Filmvisor patch 0020 — a file that doesn't open says why in one sentence, in the interface's language.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: the interface showed such a message with the file's whole path and the names of the layers it came through ("media: unsupported
+media: ") in front, and what it says of formats this build doesn't open was in English only.
+- ui-egui/src/app/photos.rs: `translated` takes out the layers' names, and the path where the reason starts with the file's name; the path
+  stays where it doesn't. Then it translates the texts of `refusals`, which the translation test (i18n/tests.rs) goes by too. The engine's
+  own messages stay as they were.
+- media/src/lib.rs, media/src/still/refused.rs, codecs/src/lib.rs, codecs/src/ogg.rs: those texts are constants now (NOT_SUPPORTED,
+  UNRECOGNISED, CONVERT), with the same words as before.
+- i18n/ko.tsv: the three texts.
+
+diff --git a/crates/codecs/src/lib.rs b/crates/codecs/src/lib.rs
+index 3305e3282341625fccd70345f8e1598105c513a9..68ab9887f9b227bf1acaf16ec00fca6c9970533c 100644
+--- a/crates/codecs/src/lib.rs
++++ b/crates/codecs/src/lib.rs
+@@ -203,7 +203,7 @@ type Opened = filmcraft_media::Result<filmcraft_media::SharedSource>;
+ 
+ fn refusal(name: &str, head: &[u8]) -> Option<Opened> {
+     let format = refused_format(head)?;
+-    Some(Err(filmcraft_media::MediaError::Unsupported(format!("{name}: {format} files are not supported in this version"))))
++    Some(Err(filmcraft_media::MediaError::Unsupported(format!("{name}: {format} {}", filmcraft_media::NOT_SUPPORTED))))
+ }
+ 
+ fn refusing_opener(name: &str, bytes: Arc<[u8]>) -> Option<Opened> {
+diff --git a/crates/codecs/src/ogg.rs b/crates/codecs/src/ogg.rs
+index 650087a4b787e282e2bc3d148735ed938f8367a1..a0a4330d058bc4cb04d76a73709d8827282ac500 100644
+--- a/crates/codecs/src/ogg.rs
++++ b/crates/codecs/src/ogg.rs
+@@ -38,7 +38,7 @@ impl OggSource {
+         }
+         let stream = file.streams.iter().position(|s| matches!(s.codec, Codec::Vorbis) && !s.packets.is_empty()).ok_or_else(|| {
+             CodecError::Unsupported(if file.streams.iter().any(|s| matches!(s.codec, Codec::Opus)) {
+-                format!("{name}: Ogg Opus files are not supported in this version")
++                format!("{name}: Ogg Opus {}", filmcraft_media::NOT_SUPPORTED)
+             } else {
+                 format!("{name}: no Vorbis stream in this Ogg file")
+             })
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index cce22c89dba239754d111f7107980e439976d1de..0bb4599ba04b4d2c87d3ef340306309d48f2879f 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -407,11 +407,16 @@ fn unsupported_format(name: &Path) -> Option<&'static str> {
+     CONVERTED.iter().find(|(e, _)| *e == ext).map(|(_, format)| *format)
+ }
+ 
++/// What refuses a file says after its format's name. The interface translates it.
++pub const NOT_SUPPORTED: &str = "files are not supported in this version";
++/// What a file no opener knows says. The interface translates it.
++pub const UNRECOGNISED: &str = "unrecognised format";
++
+ /// Why the file `name`, which no opener took, does not open.
+ pub(crate) fn unrecognised(name: &str) -> MediaError {
+     MediaError::Unsupported(match unsupported_format(Path::new(name)) {
+-        Some(format) => format!("{name}: {format} files are not supported in this version"),
+-        None => format!("{name}: unrecognised format"),
++        Some(format) => format!("{name}: {format} {NOT_SUPPORTED}"),
++        None => format!("{name}: {UNRECOGNISED}"),
+     })
+ }
+ 
+diff --git a/crates/media/src/still.rs b/crates/media/src/still.rs
+index 51abcdefe888e3e4e54debb50076445413bd3b6d..0d4978d2df8438840acf3730fce9df8f340752c1 100644
+--- a/crates/media/src/still.rs
++++ b/crates/media/src/still.rs
+@@ -21,7 +21,7 @@ pub mod exr;
+ pub mod hdr;
+ mod pcraft;
+ pub mod psd;
+-pub(crate) mod refused;
++pub mod refused;
+ pub mod system;
+ mod ycbcr_tiff;
+ 
+diff --git a/crates/media/src/still/refused.rs b/crates/media/src/still/refused.rs
+index 01158ac648192b0f2d8f7affb462377afe05a070..343702c53d4d8abdbc47fc21d10144ba994ceae8 100644
+--- a/crates/media/src/still/refused.rs
++++ b/crates/media/src/still/refused.rs
+@@ -1,16 +1,19 @@
+ //! Picture formats this build recognises only to refuse them by name: JPEG XL. The check runs before every
+ //! opener.
+ 
+-use crate::{MediaError, Result};
++use crate::{MediaError, NOT_SUPPORTED, Result};
+ 
+ /// The file extensions of these formats, lower case. No picker lists them. A numbered file of one still names an image
+ /// sequence ([`crate::sequence::Numbered`]), so a project saved with one says why it doesn't open.
+ pub const EXTENSIONS: &[&str] = &["jxl"];
+ 
++/// What such a file says after [`NOT_SUPPORTED`]. The interface translates it.
++pub const CONVERT: &str = "; convert to PNG, TIFF, JPEG or WebP";
++
+ /// Refuse `bytes` (the file `name`, or its first part) when they start like one of these formats.
+ pub fn check(name: &str, bytes: &[u8]) -> Result<()> {
+     match format_name(bytes) {
+-        Some(format) => Err(MediaError::Unsupported(format!("{name}: {format} files are not supported in this version; convert to PNG, TIFF, JPEG or WebP"))),
++        Some(format) => Err(MediaError::Unsupported(format!("{name}: {format} {NOT_SUPPORTED}{CONVERT}"))),
+         None => Ok(()),
+     }
+ }
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 32af067028133f40d86962f59aab94da1428a21a..e9908d4b4ad6b1b0cd4fd5ab5914218f4d031ddf 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -2,7 +2,7 @@
+ //! raw file would hold the window for a second or more.
+ 
+ use filmcraft_engine::system_photos::{self, Opening};
+-use filmcraft_media::still::{exr, system};
++use filmcraft_media::still::{exr, refused, system};
+ 
+ use crate::FilmcraftApp;
+ 
+@@ -36,10 +36,35 @@ impl FilmcraftApp {
+     }
+ }
+ 
+-/// A message of the engine's, with what it says about the system's photos and OpenEXR files in the interface's language.
++/// What the engine's messages say of files this app doesn't open.
++pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
++    system::TEXTS.into_iter().chain(exr::TEXTS).chain([filmcraft_media::NOT_SUPPORTED, refused::CONVERT, filmcraft_media::UNRECOGNISED])
++}
++
++/// A message of the engine's as the interface shows it: what it says of a file that doesn't open in the interface's language,
++/// and without what the layers it came through put before that.
+ pub(crate) fn translated(message: String) -> String {
+-    let texts = system::TEXTS.iter().chain(&exr::TEXTS);
+-    texts.fold(message, |message, text| if message.contains(text) { message.replace(text, crate::i18n::t(text)) } else { message })
++    let message = without_layers(&without_layers(&message, "unsupported media: "), "decode error: ");
++    refusals().fold(message, |message, text| if message.contains(text) { message.replace(text, crate::i18n::t(text)) } else { message })
++}
++
++/// `C:\clips\a.exr: media: unsupported media: a.exr: why` is `a.exr: why`, with `kind` = `unsupported media: `. A message can hold
++/// several, with `; ` between them, which a reason or a folder's name can hold too.
++fn without_layers(message: &str, kind: &str) -> String {
++    let (mut out, mut rest) = (String::new(), message);
++    while let Some((before, reason)) = rest.split_once(kind) {
++        let before = before.strip_suffix("media: ").unwrap_or(before);
++        // the path the engine put there, when the reason starts with its file's name
++        let name = reason.split(": ").next().unwrap_or_default();
++        let folder = before.strip_suffix(": ").and_then(|path| path.strip_suffix(name)).filter(|folder| folder.ends_with(['/', '\\']));
++        let start = |folder: &str| {
++            let after = folder.match_indices("; ").map(|(i, _)| i + 2);
++            after.filter(|i| std::path::Path::new(&folder[*i..]).has_root()).last().unwrap_or(0)
++        };
++        out.push_str(folder.map_or(before, |folder| &folder[..start(folder)]));
++        rest = reason;
++    }
++    out + rest
+ }
+ 
+ #[cfg(test)]
+@@ -81,11 +106,28 @@ mod tests {
+         std::fs::remove_dir_all(&dir).unwrap();
+     }
+ 
++    /// One sentence that names the file, whatever layers of the engine it came through.
++    #[test]
++    fn a_refusal_names_its_file_once() {
++        let why = format!("PIZ {}", exr::TEXTS[0]);
++        for (message, shown) in [
++            (format!(r"C:\a; b\한글 1.exr: media: unsupported media: 한글 1.exr: {why}"), format!(r"한글 1.exr: {why}")),
++            (format!("/a/1.exr: media: unsupported media: 1.exr: {why}; /b/2.ts: media: unsupported media: 2.ts: no"), format!("1.exr: {why}; 2.ts: no")),
++            ("unsupported media: 2.ts: no".into(), "2.ts: no".into()),
++            ("media: decode error: a.exr: cut".into(), "a.exr: cut".into()),
++            // the path stays where the reason doesn't name the file
++            ("/a/1.mov: media: decode error: no sample table".into(), "/a/1.mov: no sample table".into()),
++            ("/a/1.mov: media: I/O error: gone".into(), "/a/1.mov: media: I/O error: gone".into()),
++        ] {
++            assert_eq!(translated(message), shown);
++        }
++    }
++
+     #[test]
+     fn messages_about_photos_are_translated_inside_the_engines_text() {
+         let ctx = egui::Context::default();
+         set_lang(&ctx, code_lang("ko").unwrap());
+-        for text in system::TEXTS.iter().chain(&exr::TEXTS) {
++        for text in refusals() {
+             let shown = translated(format!("a.dng: {text} (why)"));
+             assert!(shown.starts_with("a.dng: ") && !shown.contains(text), "{shown}");
+         }
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 900c63e0307a5726203512d05bf0a3f1e650acc0..416ed0b9e3ebece4a6a0102a697e1eccf15b919d 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5046,5 +5046,8 @@
+ 	deep OpenEXR is not supported yet	픽셀마다 여러 깊이를 담은 딥(deep) OpenEXR 파일은 아직 열 수 없습니다.
+ 	EXR has no R, G, B or Y channel	이 EXR에는 R · G · B · Y 채널이 없습니다.
+ 	the EXR file is cut off	EXR 파일이 중간에 끊겨 있습니다.
++	files are not supported in this version	파일은 이 버전에서 열 수 없습니다
++	; convert to PNG, TIFF, JPEG or WebP	. PNG · TIFF · JPEG · WebP 가운데 하나로 변환해 주세요.
++	unrecognised format	알 수 없는 형식입니다
+ 	Opening photos	사진 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index f3602a633be3a86b92b0e9be8deadd0f74e32e88..f5d411f1022de57802f6de515b97b8e03792636d 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -524,7 +524,7 @@ fn settings_rows(list: &[filmcraft_engine::settings::Row], out: &mut Vec<String>
+ /// schemas from the engine and the other crates, and the UI's own enums.
+ fn dynamic_names() -> Vec<String> {
+     let mut out = Vec::new();
+-    filmcraft_media::still::system::TEXTS.iter().chain(&filmcraft_media::still::exr::TEXTS).for_each(|t| push(&mut out, t));
++    crate::app::photos::refusals().for_each(|t| push(&mut out, t));
+     push(&mut out, filmcraft_engine::system_photos::JOB_LABEL);
+     for c in filmcraft_engine::settings::categories() {
+         push(&mut out, c.title);

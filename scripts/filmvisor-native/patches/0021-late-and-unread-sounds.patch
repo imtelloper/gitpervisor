@@ -1,0 +1,220 @@
+Filmvisor patch 0021 — sound that starts late comes in, and sound FFmpeg can't read doesn't take the picture with it.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: 0019 leaves out the audio streams FFmpeg finds nothing of, but FFmpeg looked at 20 seconds only, so sound that starts later was left
+out too. And a file that opens here without its picture still failed as a whole when FFmpeg can't read one of its sounds either, such as a
+phone's spatial sound beside its stereo.
+- engine/src/ffmpeg_bridge.rs: the size alone ends FFmpeg's search now (the first 100 MB), not the time. When FFmpeg can't read one of the
+  sounds this app lacks, the copy holds the picture alone and all of those sounds stay silent (0024 brings back the ones it reads). Sounds
+  this app reads itself are not touched.
+- engine/src/commands.rs: what an import says of sound that stays silent is a text of its own now (SILENT). It and the hint to link a file
+  again once it is converted (LINK_LATER) are translated where they are shown (ui-egui/src/app/photos.rs, i18n/ko.tsv).
+- Tests with a real FFmpeg: a broadcast whose first sound never comes, or comes after 25 of 30 seconds, and a ProRes file with a second
+  sound in a codec FFmpeg doesn't have.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 82abe3d8b47e791928ef942d307f11a755ec1541..2f93d46d051fd03a57c4e18432e6e60da03c946a 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1208,7 +1208,7 @@ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+         let mut codecs: Vec<&str> = m.info.audio_streams.iter().filter_map(|a| a.undecodable()).collect();
+         codecs.dedup();
+         if let (false, MediaRef::File { path }) = (codecs.is_empty(), &m.media) {
+-            silent.push((path.clone(), format!("{}: imported without its {} sound (not supported in this version)", item.name, codecs.join(", "))));
++            silent.push((path.clone(), format!("{}: {} {}", item.name, codecs.join(", "), crate::ffmpeg_bridge::SILENT)));
+         }
+     }
+     silent.retain(|(path, why)| !crate::ffmpeg_bridge::on_its_way(s, path, why.clone()));
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 72582b76fbe2478932750a462371933ca3371db8..92f2568dc513ebac13df80f64709aaa772d7b6c0 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -58,6 +58,12 @@ const ABANDONED: Duration = Duration::from_secs(24 * 3600);
+ const DEMUXERS: &str = "mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,apv,vc1,mov,matroska,avi,mxf,ogg,asf,flv,dv,\
+     ac3,eac3,dts,dtshd,truehd,aac,mp3,flac,wav,w64,aiff,caf";
+ 
++/// What is said of a sound without a decoder, after its codec's name. The interface translates it.
++pub const SILENT: &str = "sound is not supported in this version, and stays silent";
++
++/// What is said, after why a file can't be linked, while its copy is made. The interface translates it.
++pub const LINK_LATER: &str = "; FFmpeg is converting it: link it again once that is done";
++
+ /// What a job reports that wrote Motion JPEG of a picture with more to keep.
+ const EIGHT_BIT: &str = "the picture is read from an 8-bit copy, without transparency";
+ 
+@@ -84,7 +90,7 @@ pub(crate) fn unlinkable(s: &Session, path: &str, e: &MediaError) -> String {
+         && matches!(e, MediaError::Unsupported(_))
+         && s.media.open_file(path, &*s.services).is_err()
+         && s.media.bridge().is_some_and(|b| b.want_again(path));
+-    format!("{e}{}", if converting { "; FFmpeg is converting it: link it again once that is done" } else { "" })
++    format!("{e}{}", if converting { LINK_LATER } else { "" })
+ }
+ 
+ /// The user's FFmpeg and the folder its copies go to.
+@@ -224,14 +230,14 @@ impl Bridge {
+         }
+         let part = Part(copy.with_extension(format!("{}.part", std::process::id())));
+         let name = crate::media_pool::file_name(file);
+-        let missing = Missing::of(file, &name, openers)?;
++        let mut missing = Missing::of(file, &name, openers)?;
+         let input = crate::doc_path::spelled_out(file);
+         // a try whose output is only looked at: what FFmpeg says of the picture, and how it went
+         let hear = |decoder, seconds, heard: &mut Heard| {
+             self.run(&arguments(&input, &part.0, decoder, Picture::Copy, &[], Some(seconds)), progress, heard, ignored)
+         };
+         let (mut heard, mut decoder, mut clear) = (Heard::default(), None, false);
+-        let (mut picture, sound) = match &missing {
++        let (mut picture, sound) = match &mut missing {
+             Missing::Nothing => return Err("nothing of this file is left to convert".into()),
+             Missing::Parts { picture: None, sound } => (Picture::None, sound.clone()),
+             Missing::Parts { picture: Some((color, has_alpha)), sound } => {
+@@ -245,10 +251,15 @@ impl Bridge {
+                         (heard, decoder) = (anew, Some(name));
+                     }
+                 }
+-                match tried {
+-                    Err(e) if e == "cancelled" => return Err(e),
+-                    _ => (Picture::Encode(Some(*color)), sound.clone()),
++                if matches!(&tried, Err(e) if e == "cancelled") {
++                    return Err("cancelled".into());
+                 }
++                // With one FFmpeg can't read there would be no copy at all: the picture comes alone then, see [`Filled::new`].
++                let reads = heard.sound(&name);
++                if !sound.iter().all(|i| reads.contains(i)) {
++                    sound.clear();
++                }
++                (Picture::Encode(Some(*color)), sound.clone())
+             }
+             Missing::Whole => {
+                 // The first seconds of the picture, copied: whether this app decodes it as it is.
+@@ -586,8 +597,9 @@ pub(crate) fn arguments(file: &str, out: &Path, decoder: Option<&str>, picture:
+         add(&["-progress", "pipe:1"]);
+     }
+     add(&["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]);
+-    // a disc's sound can start late in its file
+-    add(&["-probesize", "100M", "-analyzeduration", "20M", "-fflags", "+genpts"]);
++    // A disc's sound, or a broadcast's second one, can start late in its file, and one FFmpeg finds nothing of here is left out:
++    // the size alone ends the search, not the time.
++    add(&["-probesize", "100M", "-analyzeduration", "10000M", "-fflags", "+genpts"]);
+     if let Some(seconds) = seconds {
+         add(&["-t", &seconds.to_string()]);
+     }
+@@ -744,7 +756,11 @@ impl Filled {
+             }
+             return Ok(Self { info, original: None, picture: true, sound: (0..made.audio_streams.len()).collect(), copy });
+         };
+-        let (mut info, sound) = (original.info().clone(), silent(original.info()));
++        let (mut info, mut sound) = (original.info().clone(), silent(original.info()));
++        // FFmpeg couldn't read all of them either: they stay silent beside the picture
++        if made.has_video() && made.audio_streams.is_empty() {
++            sound.clear();
++        }
+         // made by a build that decoded less, or more
+         if made.audio_streams.len() != sound.len() || (made.has_video() && !info.has_video()) {
+             return Err(MediaError::Unsupported("it was made for another version".into()));
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 7745035ce8777231897f224ffc99ec257eca2c85..ba9f7d95720ed857e4f4d81e7df796129ee3fe9f 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -497,26 +497,56 @@ fn full_range_dnxhd_keeps_its_levels() {
+     }
+ }
+ 
+-/// A broadcast announces sound that isn't always there: what is there comes in.
++/// A broadcast announces sound that isn't always there: what is there comes in, however late.
+ #[test]
+ fn a_recording_opens_without_the_sound_that_never_came() {
+     let Some(rig) = Rig::new("ffmpeg-no-packets") else { return };
+     let streams = ["-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:v", "mpeg2video", "-c:a", "ac3"];
+-    let path = rig.make("broadcast.ts", "25", 3, &streams);
+-    // its packets, without those of the first sound: 0x100 is the picture
+-    let bytes = std::fs::read(&path).unwrap();
+-    let kept: Vec<u8> = bytes.as_chunks::<188>().0.iter().filter(|p| u16::from_be_bytes([p[1] & 0x1F, p[2]]) != 0x101).flatten().copied().collect();
+-    assert!(!kept.is_empty() && kept.len() < bytes.len());
+-    std::fs::write(&path, kept).unwrap();
++    let bytes = std::fs::read(rig.make("broadcast.ts", "25", 30, &streams)).unwrap();
++    // its packets, without those of the first sound until there: 0x100 is the picture
++    for (name, until, sounds) in [("never.ts", 30, 1), ("late.ts", 25, 2)] {
++        let packets = bytes.as_chunks::<188>().0;
++        let there = packets.len() * until / 30;
++        let kept = packets.iter().enumerate().filter(|(i, p)| *i >= there || u16::from_be_bytes([p[1] & 0x1F, p[2]]) != 0x101);
++        let kept: Vec<u8> = kept.flat_map(|(_, p)| *p).collect();
++        assert!(!kept.is_empty() && kept.len() < bytes.len());
++        let path = rig.dir.join(name).to_string_lossy().into_owned();
++        std::fs::write(&path, kept).unwrap();
+ 
++        let mut s = rig.session();
++        s.execute("file.import", json!({"paths": [path]})).unwrap();
++        run_jobs(&mut s);
++        let src = source(&s, only_item(&s));
++        // the picture as it is: only the sound was in the way
++        assert_eq!((src.info().video.as_ref().unwrap().codec.as_str(), src.info().audio_streams.len()), ("MPEG-2 Video", sounds), "{name}");
++        assert_red(&src);
++        let peak = |stream, second: i64| {
++            let sound = src.audio_stream(stream, second * 48_000, 4_800, 48_000).unwrap();
++            sound.channels.iter().flatten().fold(0.0_f32, |m, x| m.max(x.abs()))
++        };
++        assert!(peak(sounds - 1, 1) > 0.05 && peak(0, 28) > 0.05, "{name}");
++    }
++}
++
++/// A sound that FFmpeg can't read either stays silent, and doesn't take the picture with it.
++#[test]
++fn a_picture_opens_beside_a_sound_nobody_reads() {
++    let Some(rig) = Rig::new("ffmpeg-unread-sound") else { return };
++    let streams = ["-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:v", "prores_ks", "-c:a:0", "pcm_s16le", "-c:a:1", "alac"];
++    let path = rig.make("two sounds.mov", "25", 3, &streams);
++    let mut bytes = std::fs::read(&path).unwrap();
++    // the second one by the name of a codec FFmpeg doesn't have: a phone's spatial sound, beside its stereo
++    let at = bytes.windows(4).position(|w| w == b"alac").unwrap();
++    bytes[at..at + 4].copy_from_slice(b"apac");
++    std::fs::write(&path, bytes).unwrap();
+     let mut s = rig.session();
+-    s.execute("file.import", json!({"paths": [path]})).unwrap();
+-    run_jobs(&mut s);
+-    let src = source(&s, only_item(&s));
+-    // the picture as it is: only the sound was in the way
+-    assert_eq!((src.info().video.as_ref().unwrap().codec.as_str(), src.info().audio_streams.len()), ("MPEG-2 Video", 1));
++    let item = rig.import(&mut s, &path);
++    let src = source(&s, item);
++    assert!(src.info().video.as_ref().unwrap().codec.ends_with(" (10-bit copy)"), "{:?}", src.info().video);
++    assert_eq!(src.info().audio_streams.iter().map(|a| a.undecodable().is_some()).collect::<Vec<_>>(), [false, true]);
+     assert_red(&src);
+     assert_tone(&src);
++    assert_eq!(rig.copies().len(), 1, "the copy is kept");
+ }
+ 
+ /// FFmpeg ending well without having written anything is a failure.
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index e9908d4b4ad6b1b0cd4fd5ab5914218f4d031ddf..183eccb172ccc3170e6ae46bbca7e718890a0b03 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -1,6 +1,7 @@
+ //! What the window imports waits while a job opens the photos the operating system decodes ([`system_photos`]): a large
+ //! raw file would hold the window for a second or more.
+ 
++use filmcraft_engine::ffmpeg_bridge;
+ use filmcraft_engine::system_photos::{self, Opening};
+ use filmcraft_media::still::{exr, refused, system};
+ 
+@@ -38,7 +39,8 @@ impl FilmcraftApp {
+ 
+ /// What the engine's messages say of files this app doesn't open.
+ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+-    system::TEXTS.into_iter().chain(exr::TEXTS).chain([filmcraft_media::NOT_SUPPORTED, refused::CONVERT, filmcraft_media::UNRECOGNISED])
++    let others = [filmcraft_media::NOT_SUPPORTED, refused::CONVERT, filmcraft_media::UNRECOGNISED, ffmpeg_bridge::SILENT, ffmpeg_bridge::LINK_LATER];
++    system::TEXTS.into_iter().chain(exr::TEXTS).chain(others)
+ }
+ 
+ /// A message of the engine's as the interface shows it: what it says of a file that doesn't open in the interface's language,
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 416ed0b9e3ebece4a6a0102a697e1eccf15b919d..d9c4d434b296c4bbd340f5411c0913ee5c29baa7 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5049,5 +5049,7 @@
+ 	files are not supported in this version	파일은 이 버전에서 열 수 없습니다
+ 	; convert to PNG, TIFF, JPEG or WebP	. PNG · TIFF · JPEG · WebP 가운데 하나로 변환해 주세요.
+ 	unrecognised format	알 수 없는 형식입니다
++	sound is not supported in this version, and stays silent	소리는 이 버전에서 재생할 수 없어 무음으로 둡니다
++	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+ 	Opening photos	사진 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.

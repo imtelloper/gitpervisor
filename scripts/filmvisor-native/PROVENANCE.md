@@ -48,7 +48,14 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 | 0015 | 내장 색 테마 Adwaita · Breeze 를 뺀다(`vendor/craft-theme` 사본과 `[patch]`). 둘을 골라 둔 설정은 앱 기본 테마로 열린다 |
 | 0016 | 10비트 또는 투명 소스의 렌더 미리보기 · 프록시 · 변환본을 자체 형식(`crates/intermediate`, 새로 씀, MOV 의 `fvi1`)으로 만든다. 내보내기 목록에는 없다 |
 | 0017 | 자체 중간 형식에 투명을 잇고, 8비트를 넘거나 투명이 있는 원본은 FFmpeg 가 파이프로 보낸 원시 그림을 자체 형식 MOV 사본으로 만든다(`crates/export/src/raw_movie.rs`, `crates/engine/src/ffmpeg_bridge.rs`) |
-| 0018 | 무압축 · RLE · ZIPS · ZIP 으로 저장한 OpenEXR 그림 · 시퀀스를 읽는다(`vendor/exr` 사본 `filmvisor-exr`, 읽기만). 다른 압축은 이름을 대며 거절하고, EXR 내보내기는 없다 |
+| 0018 | 무압축 · RLE · ZIPS · ZIP 으로 저장한 OpenEXR 그림 · 시퀀스를 읽는다(`vendor/exr` 사본 `filmvisor-exr`, 읽기만). 다른 압축은 이름을 대며 거절하고, EXR 내보내기는 없다. 블록 위치 표에 빈 칸(0)이 있는 파일은 블록을 차례로 읽어 표를 다시 만든다(블록이 실제로 빠진 파일은 끊긴 파일로 거절한다) |
+| 0019 | 실제 녹화 · 방송 파일로 드러난 다리의 결함을 고친다. 알리기만 하고 데이터가 없거나 FFmpeg 가 못 푸는 소리 트랙은 빼고 변환하고(하나라도 있으면 변환 전체가 실패했다), QuickTime 속 DNxHD · DNxHR 의 전체 범위 표시(Avid `ACLR`)를 따르며, 실패 까닭에서 캐시 경로와 뜻 없는 꼬리 줄을 걷는다. `.tp` · `.trp` 도 받는다 |
+| 0020 | 못 여는 파일의 안내에서 앞에 붙던 전체 경로(까닭이 파일 이름으로 시작할 때)와 `media: unsupported media:` · `media: decode error:` 를 화면에서 걷고(엔진의 오류 글은 그대로), 지원하지 않는 형식의 거절 문구를 한국어로 보인다 |
+| 0021 | 0019 의 소리 트랙 고르기를 보탠다. 20초 뒤에야 시작하는 소리 트랙이 "데이터 없음"으로 빠지던 것을 막고(시각이 아니라 앞 100MB 까지 본다), 그림을 못 풀어 변환하는 MOV · MP4 에 FFmpeg 도 못 푸는 소리(휴대전화 공간 음향 등)가 섞여 있으면 변환 전체가 실패하던 것을 그림만 변환하게 한다. 소리 없이 가져왔다는 알림과 다시 연결 안내도 한국어로 보인다 |
+| 0022 | MXF 에서 틀린 소리가 나던 것을 고친다(`crates/codecs/src/mxf.rs`, craft-libs 는 그대로 둔다). 소리 트랙마다 묶음(essence container)이 따로인 파일(OP1b — P2 · AVC-LongG)은 트랙의 조각을 파티션의 묶음 번호로 가르고, 빅엔디언 PCM 은 바이트 순서를 뒤집어 읽는다 — 둘 다 PCM 이라 FFmpeg 없이 옳게 난다. 그림이 표준이 아닌 제조사 고유 키로 들어 있는 파일(EDIUS 의 Canopus HQ · HQX)은 소리만 여는 대신 이름을 대며 거절하고, 조용히 빠지던 압축 소리(A-law 등)는 트랙으로 알려 둘 다 0009 의 다리로 보낸다(그림이 있고 PCM 소리가 하나도 없는 파일일 때 — PCM 과 섞인 압축 소리는 지금도 알림 없이 빠진다) |
+| 0023 | 투명 층이 든 HEVC 를 연다. Windows 의 Media Foundation 과 NVDEC 에는 기본 층만 넘기고(macOS 경로는 그대로다)(층이 섞이면 Microsoft 디코더가 매 장 실패했다), 투명은 그것을 읽는 FFmpeg 이 있으면 0017 의 투명 사본으로 살리며, 없으면 불투명으로 열고 알린다. 디코더가 있는데도 네 군데(처음 · 1/4 · 1/2 · 3/4)의 장면이 모두 풀리지 않는 그림도 "읽을 수 없음"으로 보이고 다리로 보낸다. 한 군데라도 풀리면 손상된 파일로 보고 그대로 둔다 |
+| 0024 | FFmpeg 도 못 푸는 소리가 섞인 파일에서 풀 수 있는 소리까지 무음이 되던 것을 고친다. 뺀 트랙의 번호는 사본 옆의 `.sounds` 파일에 남긴다. 사본에 못 담은 소리 트랙이 있으면 상태 줄에 "소리 트랙 3개 중 2개만 가져왔습니다"처럼 알리고, FFmpeg 의 영어 오류 가운데 흔한 것(허용하지 않은 형식 · 맞는 디코더 없음 · 그림도 소리도 없음)을 한국어 · 영어 한 문장으로 바꾼다. FFmpeg 이 아예 시작하지 못했으면 소리를 못 읽는다고 하지 않고 그 까닭을 그대로 알린다 |
+| 0025 | 0022 · 0023 의 조건을 좁힌다. HEVC 투명 층 파일에서 HEVC 디코더가 없는 PC 는 옛 FFmpeg 으로도 불투명 사본을 만들고(0023 은 불투명하게 보인다고만 하고 그림이 없었다), 네 군데를 모두 읽지 못한 파일(드라이브가 빠진 때 등)은 디코더가 없는 것으로 굳히지 않는다. 표본 속에 투명 층의 매개변수 묶음만 있으면 기본 층의 것을 붙이고, 묶음 이름이 없는 MXF 파티션의 소리 조각은 버리지 않는다 |
 
 ## 코덱을 누가 맡는가
 
@@ -68,7 +75,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 
 ## 알려진 한계
 
-- MPEG-TS(`.ts` · `.mts` · `.m2ts`) · MPEG-PS · ProRes · DNxHD/HR · E-AC-3 · DTS · TrueHD · Opus 와 AVI 속 AC-3 는 스스로 열지 않는다. Gitpervisor 가 FFmpeg 를 넘겨 주면(0009)
+- MPEG-TS(`.ts` · `.mts` · `.m2ts` · `.tp`) · MPEG-PS · ProRes · DNxHD/HR · E-AC-3 · DTS · TrueHD · Opus 와 AVI 속 AC-3 는 스스로 열지 않는다. Gitpervisor 가 FFmpeg 를 넘겨 주면(0009)
   미디어 캐시의 사본으로 읽는다 — 이 앱이 풀 수 있는 그림은 그대로 옮기고, 못 푸는 그림은 8비트 불투명이면 Motion JPEG, 8비트를 넘거나 투명이 있으면 자체 형식(10 · 12비트, 투명 유지) 사본이 된다. 8192x8192 화소를
   넘는 그림과 libvpx 가 없는 FFmpeg 로 연 투명 WebM 은 8비트 Motion JPEG 로 줄고 화면에 그렇게 적힌다.
   FFmpeg 가 없으면 형식 이름과 받는 곳을 알리며 거절한다. 사본은 50GB 까지 두고 오래 안 쓴 것부터 지운다.
@@ -81,12 +88,12 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 - 세로로 돌려 찍은 4:2:2 원본(회전 표시)은 색 해상도가 가로 · 세로 모두 절반이 될 것으로 본다(코드를 읽은 추정, 재지 않았다).
 - AVI 속 10비트(v210 포함)는 8비트로 다룬다. 옛 프로젝트에 저장된 MKV · AV1 은 파일을 다시 읽기 전까지 10비트 구간도 8비트 미리보기다. 다시
   읽으면 8비트 구간의 기존 미리보기도 한 번 무효가 된다.
-- OpenEXR 은 PIZ · PXR24 · B44 · B44A · DWAA · DWAB · HTJ2K 압축과 깊은(deep) 데이터를 거절하고 FFmpeg 다리로도 보내지 않는다. 표시 창이 큰
+- OpenEXR 은 PIZ · PXR24 · B44 · B44A · DWAA · DWAB · HTJ2K 압축, 깊은(deep) 데이터, 휘도 · 색차(RY · BY) 파일을 거절하고 FFmpeg 다리로도 보내지 않는다. 표시 창이 큰
   파일(6,710만 화소까지)은 한 장에 최대 1GiB 를 잡는다.
 - MXF 속 비월 · 10비트 · 4:2:2 H.264 는 직접 풀지 못해 다리로 보낸다(Windows 에서 확인).
 - 2.1 · 3.0 · 4.0 · 5.0 AC-3 는 빈 채널이 있는 5.1 로 보인다(앱이 1 · 2 · 6 채널만 안다).
 - 사진은 모두 8비트 sRGB 로 들어오고 RAW 의 보정 설정(노출 등)은 적용하지 않는다. 업스트림 프로젝트의 RAW 설정은 보존만 한다.
-- Windows 에서는 투명이 있는 AVIF 가 알림 없이 불투명하게 들어온다(Windows 디코더가 알파를 버린다).
+- Windows 에서는 투명이 있는 HEIC · AVIF 가 알림 없이 불투명하게 들어온다(Windows 디코더가 알파를 버린다).
 - Linux 는 HEIC · AVIF 를 열지 못하고 RAW 는 카메라가 넣어 둔 미리보기만 연다. 미리보기로 열었다는 표시는 가져올 때 프로젝트에 저장되므로, 원본으로
   열었던 프로젝트를 다른 PC 에서 열어 미리보기로 바뀌어도 표시가 나오지 않는다.
 - 미디어 다시 연결 · 푸티지 바꾸기 · 바뀐 파일 다시 읽기, 명령줄로 파일을 주고 시작할 때는 창 스레드가 사진을 풀어 큰 RAW 면 잠깐 멈출 수 있다.
@@ -95,10 +102,18 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
   DPX 시퀀스("10-bit RGB")는 여전히 8비트 렌더를 10비트 칸에 담는다(업스트림과 같다).
 - 큰 `.m2v` 를 가져오면 색인이 없어 파일을 끝까지 한 번 읽느라 창이 잠깐 멈출 수 있다(2GB 에 2.4~2.7초). 3:2 풀다운과 일반 프레임이 섞인
   `.m2v` 는 평균 프레임률 하나로 재생한다.
-- 확인하지 못한 것: 실제 카메라 · 방송 MPEG-2 · MXF · AC-3 파일, 필드 그림 · 듀얼 프라임 파일, 실제 카메라 RAW · 휴대전화 HEIC, 이미지 확장이 없는
-  Windows, macOS · Linux 빌드와 실행, 0009~0018 을 넣은 릴리스 빌드, 앱 화면에서의 영상 재생과 AC-3 소리,
-  앱 창에서의 자체 형식 재생과 EXR 끌어 놓기 · 파일 고르기, 실제 PIZ · DWA 파일과 다른 프로그램이 쓴 EXR, FFmpeg 8 이 아닌 판.
-- 소리 트랙을 알리기만 하고 데이터가 없는 TS 는 변환이 실패한다. 읽다가 끊긴 원본은 짧은 사본으로 남을 수 있다.
+- MXF 는 트랙이 시작 전으로 표시한 구간(Origin)을 건너뛰고 읽는다. FFmpeg 은 그 구간까지 내보내므로 소리를 견줄 때 그만큼 어긋난다(빅엔디언 PCM 견본에서 0.36초). 결함이 아니다.
+- 투명 층이 든 HEVC 의 투명은 FFmpeg 8.0 이 있을 때만 보인다(MOV · MP4 에서 확인). 투명 층을 읽지 않는 FFmpeg 이거나 FFmpeg 가 없으면 불투명하게 열리고 상태 줄에 알린다.
+  MKV · TS 속의 것은 알림 없이 불투명하게 열리고, 두 눈 영상(MV-HEVC)의 둘째 눈은 버린다(이 둘은 코드를 읽은 것이고 견본으로 재지 않았다).
+- FFmpeg 도 못 푸는 소리 트랙과 앞 100MB 안에 시작하지 않는 소리 트랙은 빼고 변환한다. 몇 개를 가져왔는지는 변환이 끝날 때 한 번만 알리고, 사본이 이미 있는 파일을 다른 프로젝트에 가져올 때는
+  다시 알리지 않는다.
+- 색 표시가 도중에 예약값으로 바뀌는 ProRes 는 FFmpeg 8 이 변환하지 못한다. 감시 녹화기 전용 형식(`iv8` 등)은 허용한 형식이 아니라 다리가 거절하고, 상태 줄에 변환할 수 없는 형식이라고 알린다.
+- 2026-12-24 에 공개 견본으로 확인한 것(Windows, 디버그 빌드, FFmpeg 8.0): 카메라 · 방송 MXF 58개, 10 · 12비트와 그 밖의 원본 44개, AC-3 29개,
+  MPEG-1/2 · TS · PS · VOB 122개를 FFmpeg 의 같은 장면 · 소리와 견줬고, OpenEXR 은 연 54개 가운데 견줄 수 있는 53개가 FFmpeg 과 같은 값(색), 손상 파일 185개가 모두 거절이었다.
+  앱 창에서는 EXR 끌어 놓기와 거절 문구(한국어 · 영어), MXF · TS · VOB · AC-3 재생을 봤다.
+- 확인하지 못한 것: 듀얼 모노 · 듀얼 프라임 실제 파일, 이미지 확장이 없는
+  Windows, macOS · Linux 빌드와 실행, 0018 의 표 복구와 0019~0025 를 넣은 릴리스 빌드, 앱 창에서의 자체 형식 재생과 파일 고르기, FFmpeg 8 이 아닌 판.
+- 읽다가 끊긴 원본은 짧은 사본으로 남을 수 있다.
 - 내보내기에 2패스 · CRF · 10비트 H.264 · MXF 가 없다.
 - Linux 는 VA-API · NVIDIA 드라이버가 없으면 H.264 를 읽지도 쓰지도 못한다.
 - 한국어 · 일본어 · 중국어 · 힌디어 화면은 컴퓨터에 깔린 글꼴로 그린다(글꼴을 싣지 않는다). 그 글꼴이 없으면 영어로 남고 아래 줄에 까닭이 나온다.
@@ -129,10 +144,21 @@ Windows x64 실행 파일은 191.7MB(2026-12-23, Rust 1.95), 의존성이 이미
    실제 FFmpeg 를 쓰는 시험은 `cargo test -p filmcraft-engine --lib ffmpeg_bridge_tests -- --ignored`. 업스트림이 새로 넣은 문구는
    `cargo test -p filmcraft-ui-egui --lib -- --exact i18n::tests::missing_translations_report --nocapture` 가 알려 준다.
    실제 OS 디코더가 필요한 시험(HEIC · AVIF 등)은 `--ignored` 로 따로 돌린다(`os-still` 의 `real_samples` 는 견본 폴더를 `OS_STILL_SAMPLES` 로 준다).
-   개발 PC 에서 전부터 실패하는 시험은 `filmcraft-codecs` 의 `matroska_audio_is_sample_aligned_with_ffmpeg`(`ref_vorbis_48k.mkv: no CodecDelay`)와
-   `filmcraft-platform` 의 `main10_encodes_hdr_signal_and_repeated_keyframes` 이고, `filmcraft-platform` 의 `media_foundation` · `nvenc_export` 몇 건은
-   함께 돌릴 때만 실패한다(단독으로는 통과). `filmcraft-engine` 전체 시험은 CPU 가 바쁘면 기본 스레드 수에서 1~2건 흔들린다(스레드 6개로는 1483건 통과). `filmcraft-export` 의 결정성
-   시험 둘도 가끔 실패한다(`-- --test-threads 1` 이면 통과).
+   개발 PC 에서 실패하는 시험 넷은 패치 탓이 아니다(2026-12-24, 패치 없는 업스트림 고정 커밋을 빌드해 같은 단언에서 실패하는 것을 확인):
+   - `filmcraft-codecs` 의 `matroska_audio_is_sample_aligned_with_ffmpeg` — FFmpeg 8.0 · 8.0.1 은 Vorbis MKV 에 `CodecDelay` 를 쓰지 않는다. 9.0.1 로는 통과한다.
+   - `filmcraft-platform` 의 `main10_encodes_hdr_signal_and_repeated_keyframes` — 비트열에는 HDR 메타데이터가 있다. libdav1d 가 없는 FFmpeg(essentials 판)의
+     ffprobe 는 libaom 으로 풀어 그 값을 보여 주지 않는다. libdav1d 가 든 9.0.1 full 판으로는 통과한다. 이 둘은 `FILMCRAFT_FFMPEG` · `FILMCRAFT_FFPROBE` 에
+     full 판을, `FILMCRAFT_FIXTURES_DIR` 에 빈 폴더를 주고 돌린다(만든 파일이 `target/fixtures` 에 남아 옛 판의 것을 다시 쓴다).
+   - `filmcraft-gpu` 의 `gpu_effects_match_cpu_exactly_with_fxc` — NVIDIA 드라이버 32.0.15.9613 의 DirectX 12 에서 Transform 의 그림 밖 가장자리 화소에 쓰레기 값이
+     나온다. wgpu 가 디버그 빌드에서만 켜는 FXC 최적화 끄기에서만 그렇고, 릴리스 플래그로는 모든 효과가 CPU 와 같다. Intel · WARP 의 Transform 은 두 경우 다 맞다.
+   - `filmcraft-export` 의 `gpu_hook_scenarios` — 전체를 한 프로세스에서 돌릴 때 가끔. 렌더러 보관함이 프로세스 전역이라, 같은 때 끝난 다른 내보내기 시험이
+     비운다. 업스트림 CI 는 시험마다 프로세스를 나눠(nextest) 돌린다. 혼자 돌리면 통과한다.
+   가끔 실패하는 것 하나 더: `filmcraft-platform` 의 `media_foundation::bit_exact_with_ffmpeg` · `a_mid_stream_failure_leaves_no_trace` 가 VP8 · VP9(드물게 H.264)에서
+   한 장이 빠졌다고 실패한다. 이 PC 에서 0022~0024 를 넣기 전 · 뒤 코드를 번갈아 열 번씩 돌려 7번 · 8번이었다(2026-12-24, 다른 빌드가 도는 중). 까닭은 찾지 않았고, 패치 없는 업스트림으로는 재지 않았다.
+   `filmcraft-platform` 의 `media_foundation` · `nvenc_export` 몇 건은 함께 돌릴 때만 실패한다(단독으로는 통과).
+   `filmcraft-ui-egui` 의 `--test it` 는 기본 스레드 수로 한꺼번에 돌리면 `color_ui::interpret_footage_and_sequence_color_dialogs_and_hdr_scopes` 가 실패하거나 스택 넘침(`0xc00000fd`)으로 중간에 끊긴다.
+   0021 까지의 코드에서도 같다(2026-12-24, 넘침은 두 번 중 한 번). 까닭은 찾지 않았고 패치 없는 업스트림으로는 재지 않았다. `color_ui --test-threads 4` 와 `--skip color_ui --test-threads 12` 로 가르면 947건 모두 통과한다.
+   `filmcraft-engine` 전체 시험은 CPU 가 바쁘면 기본 스레드 수에서 1~2건 흔들린다(스레드 6개로는 1483건 통과). `filmcraft-export` 의 결정성 시험 둘도 가끔 실패한다(`-- --test-threads 1` 이면 통과).
 4. 커밋마다 `patches/000N-*.patch` 를 다시 뽑고(머리글 + `git diff --binary --full-index`), `build.mjs` 의 `sha` · `version` 을 고친 뒤 빌드한다.
    `patches/.gitattributes` 의 `*.patch -text` 는 지우지 않는다(업스트림 바이트를 그대로 담는다).
 5. 표장 검사가 모르는 "artcraft" 를 내놓으면 출처를 확인하고 `knownMarks` 와 `LICENSES.md` 「남은 원본 이름」을 함께 고친다.

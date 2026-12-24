@@ -140,7 +140,7 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 | OS | 동작 |
 |---|---|
-| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). 디코더가 8비트이고 AVIF 의 투명은 버려진다 |
+| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). 디코더가 8비트이고 HEIC · AVIF 의 투명은 버려진다 |
 | macOS | ImageIO |
 | Linux | HEIC · AVIF 는 열리지 않는다. RAW 는 파일 속 카메라 미리보기로만 열린다 |
 

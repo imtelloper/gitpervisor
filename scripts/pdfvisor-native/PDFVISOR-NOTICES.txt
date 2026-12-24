@@ -351,6 +351,17 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       vendor/craft-theme/themes/soft.json
       vendor/craft-theme/themes/solarized-dark.json
       vendor/craft-theme/themes/studio.json
+  0015-turn-among-pages-of-different-sizes.patch — a turn among pages of different sizes shows the page
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/canvas/zoom.rs
+      crates/ui-egui/tests/it/view.rs
+  0016-screenshot-of-a-still-window.patch — ui.screenshot answers when the window is still
+      crates/ui-egui/src/control.rs
+      crates/ui-egui/tests/it/control.rs
+  0017-page-stays-in-the-middle.patch — a page among pages of other sizes stays in the middle of a new room
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/canvas/zoom.rs
+      crates/ui-egui/tests/it/view.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition

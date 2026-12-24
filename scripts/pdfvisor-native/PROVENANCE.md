@@ -40,6 +40,9 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 | 0012 | 한국어 글꼴이 깔린 PC 에서 깨지던 날짜 이름 시험 3건을 고친다. 시험 파일 하나뿐이고 제품 코드는 그대로다 |
 | 0013 | HEIC · AVIF · 카메라 RAW 사진을 운영체제의 디코더로 열어 PDF 에 넣는다(그림→PDF · 합치기 · 쪽 삽입 · 도장 · 워터마크 · 그림 칸 · 서명). 새 크레이트는 `vendor/os-still` 하나이고 디코더를 싣지 않는다. 새 화면 문구 9개 |
 | 0014 | 내장 색 테마 `adwaita` · `breeze` 를 뺀다(`vendor/craft-theme`). 화면에서 고를 수 없던 데이터라 보이는 것은 달라지지 않는다 |
+| 0015 | 쪽 크기가 섞인 PDF 에서 한 쪽 보기 · 두 쪽 보기로 쪽을 넘기면 화면이 비거나 쪽이 잘려 보이던 것을 고친다. 원인은 craft-pages(쪽을 넘길 때 앞 쪽의 가로 위치를 그대로 쓴다)이고, 사본을 두는 대신 `crates/ui-egui` 가 그리기 직전에 쪽의 가로 자리를 잡는다 |
+| 0016 | 자동화 통로의 `ui.screenshot` 이 창이 가만히 있으면 60초를 기다리다 실패하던 것을 고친다. 사용자 화면은 달라지지 않는다 |
+| 0017 | 0015 를 잇는다. 쪽 크기가 섞인 PDF 의 한 쪽 보기에서 옆 패널을 열거나 창 너비를 바꿀 때, 전체 화면에 들어가고 나올 때 쪽이 가운데에서 벗어나거나 잘리던 것을 고치고, 되돌리기 · 저장 뒤에 쪽이 옆으로 튀지 않게 한다 |
 
 `vendor/os-still` 은 `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
 
@@ -62,10 +65,14 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
   - 엔진 상한이 작은 옛 Windows 10 에서 너비까지 나뉘는 쪽(A4 가로 300dpi · A3)은 줄의 좌우 순서가 섞일 수 있다(코드로만 판단).
 - **사진 열기(0013)**: Windows 는 Microsoft Store 의 이미지 확장(HEIF · HEVC · AV1 · Raw)이 있어야 하고, 열지 못하면 무엇을 설치할지 알린다. Linux 는
   HEIC · AVIF 를 열지 못하고, RAW 는 카메라가 파일에 넣어 둔 미리보기만 연다. 시스템이 못 여는 RAW 도 미리보기로 열고 알린다.
-  - Windows 에서 투명한 AVIF 는 불투명하게 들어간다. ICC 없이 색 표시값만 있는 P3 AVIF 는 DeviceRGB 로 들어가 색이 조금 옅을 수 있다.
+  - Windows 에서 투명한 HEIC · AVIF 는 불투명하게 들어간다. ICC 없이 색 표시값만 있는 P3 AVIF 는 DeviceRGB 로 들어가 색이 조금 옅을 수 있다.
   - 서명 그림의 파일 목록에는 RAW 가 없다. XFA 그림 칸과 클립보드 붙여넣기는 HEIC · AVIF · RAW 를 열지 않는다.
   - 창 스레드에서 사진을 풀어 잠깐 멈추는 경우가 남는다: 한 번에 고른 사진이 256 MiB 를 넘을 때, 앱 안 자동화 호출, 앱을 다시 켠 뒤 저장된 HEIC 도장을
     처음 쓸 때, 확장자가 사진이 아닌 HEIC(이름만 `.jpg` 등)를 넣을 때.
+- **쪽 크기가 섞인 PDF(0015 · 0017)**: 스크롤 폭은 여전히 craft-pages 가 문서에서 가장 넓은 쪽으로 잡는다.
+  - 한 쪽 보기에서 쪽이 창에 다 들어가도 가로 스크롤 막대가 보이고, 끌면 빈 곳으로 갈 수 있다. 쪽을 넘기거나 창 너비를 바꾸면 제자리로 돌아온다.
+  - 세로 스크롤 막대를 끌어 넘길 때 가로 자리가 바뀌면 끌기가 그 쪽에서 멈춘다. 놓았다가 다시 끌면 된다.
+  - 두 쪽 보기에서 높이가 크게 다른 두 쪽을 창보다 훨씬 크게 확대해 두고 넘기면, 낮은 쪽의 위쪽 빈 자리만 보일 수 있다(전과 같다).
 - 숨긴 레이어의 글은 가림 검색이 찾지 못한다(업스트림 PR #3667, 아직 병합 전).
 - 저장 중에 강제로 끄면 같은 폴더에 `.craft_tmp` 파일이 남을 수 있다.
 
@@ -79,13 +86,22 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 ## 확인한 것과 못 본 것(0013 · 0014)
 
 - 확인(0013): Windows 실제 디코더로 HEIC · AVIF · DNG 견본을 PDF 로 만들어 MuPDF 와 pdf.js 로 쪽 크기 · 방향 · 색을 봤다. 자르거나 바이트를 바꾼 입력
-  300개에서 패닉 · 멈춤이 없었다. `pdfcraft-create` 는 Linux · macOS 대상으로 컴파일만 확인했다.
-- 못 본 것(0013): macOS · Linux 실제 동작, 그 두 대상의 engine · ui-egui 컴파일, 실물 카메라 RAW 와 휴대폰 사진(RAW 는 합성 DNG 뿐이다. 센서 배열
-  표시가 없는 기종이면 알림 없이 작은 그림이 들어갈 수 있다고 코드로만 짐작한다), 큰 사진에 걸리는 시간, 실제 창의 눈 확인, 이미지 확장이 없는 Windows 의
-  안내 문구, 0013 을 넣은 릴리스 빌드.
+  300개에서 패닉 · 멈춤이 없었다. `pdfcraft-create` 는 Linux · macOS 대상으로 컴파일만 확인했다. 2026-12-24 에 릴리스 실행 파일의 창에서 Canon CR3 ·
+  iPhone 세로 HEIC · 10비트 AVIF · Nikon Z 9 NEF 로 PDF 를 만들어 네 쪽의 방향 · 색을 눈으로 봤다(Z 9 는 카메라 미리보기로 열린다).
+- 못 본 것(0013): macOS · Linux 실제 동작, 그 두 대상의 engine · ui-egui 컴파일, 센서 배열 표시가 없는 RAW 기종(알림 없이 작은 그림이 들어갈 수
+  있다고 코드로만 짐작한다), 이미지 확장이 없는 Windows 의 안내 문구.
 - 확인(0014): 남은 테마 8개의 값이 업스트림 시험 기록과 같다. 디버그 실행 파일에 두 테마의 이름 · id · 색값이 없고, 설정에 두 이름이 남아 있어도 기본
   테마로 열린다.
-- 못 본 것(0014): 릴리스 빌드와 그 표장 검사(크레이트가 경로 크레이트로 바뀌어 `knownMarks` 가 안 맞을 수 있다), macOS · Linux 빌드, 환경설정 화면의 눈 확인.
+- 못 본 것(0014): macOS · Linux 빌드, 환경설정 화면의 눈 확인.
+
+## 확인한 것과 못 본 것(0015 ~ 0017)
+
+- 확인(0015): Windows 디버그 실행 파일로 크기가 다른 사진 4쪽 · 합성 5쪽 · 크기가 같은 4쪽 PDF 를 배치 네 가지 × 맞춤 · 100% · 200% 로 넘기며 고치기 전과 쪽
+  위치를 견줬다. 크기가 같은 PDF 와 연속 보기는 전과 똑같다. 명령 · 키 · 휠 · 스크롤 막대 · 쪽 번호 · 전체 화면으로 넘기는 길과 포인터 확대도 봤다.
+- 확인(0017): Windows 디버그 실행 파일의 한 페이지 맞춤에서 옆 패널 둘을 여닫거나 전체 화면에 들어갔다 나와도, 100% 에서 오른쪽 패널을 여닫아도 쪽이 가운데에
+  있다. 크기가 같은 PDF 와 연속 보기의 쪽 위치는 0015 를 넣기 전과 같다. 되돌리기 · 저장 뒤의 자리는 통합 시험으로만 봤다.
+- 확인(0016): 다른 연결 없이 가만히 둔 창에서 0.6초쯤에 끝난다(고치기 전에는 60초 뒤 실패).
+- 못 본 것: macOS · Linux, 릴리스 빌드.
 
 ## 시험이 실패하는 자리(0010 이후)
 
@@ -94,6 +110,8 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
   (글꼴과 무관. 업스트림 시험에 카탈로그가 없을 때 건너뛰기가 빠져 있다).
 - ui-egui `open_action::a_file_named_with_open_parameters_opens_at_their_destination` 은 한국어 Windows 에서 가끔 실패한다. 혼자 돌리면 통과한다.
 - ui-egui `redact::delivered_redactions_save_in_place` 는 전체를 함께 돌릴 때 가끔 실패한다. 혼자 돌리면 통과한다.
+- ui-egui 단위 시험(`--lib`) `launch_layout_failed_or_cancelled_opens_do_not_target_existing_documents` 는 한국어 Windows 에서 늘 실패한다(운영체제의 한국어
+  오류 문구를 그릴 글꼴이 시험에 없다. 0014 까지의 코드에서도 같다). `non_active_comparison_document_completes_native_script` 는 PC 가 바쁠 때 가끔 실패한다.
 
 ## 업스트림 판 올리기
 
@@ -102,9 +120,10 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 2. 0007 의 `vendor/craft-image-codecs` 는 새 craft-libs rev 의 `crates/image-codecs` 에서 다시 만든다 — 뺄 모듈은 패치 머리에 있다.
    0014 의 `vendor/craft-theme` 도 새 rev 의 `crates/theme` 에서 다시 만든다 — 테마 JSON 둘(adwaita · breeze), `builtins.rs` 의 그 두 줄과 개수, 시험 ·
    README · bin 을 뺀다. 새 rev 에 `licenses/solarized` 가 있으면 그것을 쓴다.
+   새 craft-libs 의 `crates/pages/src/ui/view.rs`(`Pending::finish`)가 쪽을 넘길 때 가로 위치도 새로 정하면 0015 · 0017 의 제품 코드는 뺀다(시험은 남긴다).
 3. 0009 의 `i18n/locales/ko` 는 새 `craft-i18n.rev` 의 두 파일에서 다시 만들고, 우리가 채운 번역(업스트림에 없는 열쇠)을 옮긴다.
 4. `cargo test -p pdfcraft -p pdfcraft-ui-egui -p pdfcraft-engine -p pdfcraft-redact -p pdfcraft-fonts -p pdfcraft-sign` 이 초록인지 본다.
    운영체제 디코더가 필요한 시험(0013)은 기본으로 무시되므로 `cargo test -p pdfcraft-create -p pdfcraft-automation -- --ignored` 로 따로 돌린다.
-5. 커밋마다 `git show --binary --format=%B` 로 `patches/000N-*.patch` 를 다시 뽑고, `build.mjs` 의 `sha` · `version` 을 고친 뒤 빌드한다.
+5. 커밋마다 `patches/000N-*.patch` 를 다시 뽑고(커밋 본문에서 끝의 Co-Authored-By 줄을 뺀 것 + 빈 줄 + `git diff --binary <커밋>^ <커밋>`), `build.mjs` 의 `sha` · `version` 을 고친 뒤 빌드한다.
    `patches/.gitattributes` 의 `*.patch -text` 는 지우지 않는다(업스트림 바이트를 그대로 담는다).
 6. 표장 검사가 모르는 "artcraft" 를 내놓으면 출처를 확인하고 `knownMarks` 와 `LICENSES.md` 「남은 원본 이름」을 함께 고친다.
