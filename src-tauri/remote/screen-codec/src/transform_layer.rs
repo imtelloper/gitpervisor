@@ -38,6 +38,7 @@
 
 use crate::binary_range_coder::{BinaryCoder, RangeDecoder};
 use crate::encoder_threads::EncoderThreads;
+use crate::structure_layer::run_busy_pieces;
 use crate::transform_coefficients::*;
 use crate::transform_kernels::*;
 use crate::try_filled_vec;
@@ -543,18 +544,14 @@ impl TransformLayer {
         let (stride, margin, plane_width, plane_height) = (self.reference[0].stride, PLANE_MARGIN as usize, self.reference[0].width, self.reference[0].height);
         let stale = &self.stale;
         let [a, b, c] = &mut self.reference;
-        let rows: Vec<Mutex<[&mut [i16]; 3]>> = plane_macroblock_rows(&mut a.data, stride, mbs_high)
+        let rows = plane_macroblock_rows(&mut a.data, stride, mbs_high)
             .into_iter()
             .zip(plane_macroblock_rows(&mut b.data, stride, mbs_high))
             .zip(plane_macroblock_rows(&mut c.data, stride, mbs_high))
-            .map(|((a, b), c)| Mutex::new([a, b, c]))
-            .collect();
-        run_jobs(threads, mbs_high, &|mby| {
-            let stale_row = &stale[mby * mbs_wide..(mby + 1) * mbs_wide];
-            if !stale_row.contains(&true) {
-                return;
-            }
-            let mut planes = rows[mby].lock().unwrap_or_else(|e| e.into_inner());
+            .map(|((a, b), c)| [a, b, c]);
+        let stale_row = |mby: usize| &stale[mby * mbs_wide..(mby + 1) * mbs_wide];
+        run_busy_pieces(rows, |mby| stale_row(mby).contains(&true), &|jobs, work| run_jobs(threads, jobs, work), &|mby, planes| {
+            let stale_row = stale_row(mby);
             let mut pixels = EMPTY_MACROBLOCK;
             for mbx in (0..mbs_wide).filter(|&mbx| stale_row[mbx]) {
                 load_macroblock_pixels(rgb, w, h, mbx as i32, mby as i32, &mut pixels);
@@ -574,7 +571,6 @@ impl TransformLayer {
                 }
             }
         });
-        drop(rows);
         for mby in [0, mbs_high - 1] {
             for mbx in 0..mbs_wide {
                 if self.stale[mby * mbs_wide + mbx] && (mby == 0 || (mby as i32 + 1) * 16 == plane_height) {
@@ -597,12 +593,7 @@ impl TransformLayer {
     fn store_rgb(&self, rgb: &mut [u32], mask: &[bool], coded_blocks: &[bool], threads: Option<&EncoderThreads>) {
         let (w, h, r) = (self.width as usize, self.height as usize, &self.reference);
         let (blocks_wide, mbs_wide) = (w / 8, self.mbs_wide as usize);
-        let rows: Vec<Mutex<&mut [u32]>> = rgb.chunks_mut(w * 16).map(Mutex::new).collect();
-        run_jobs(threads, rows.len(), &|mby| {
-            if !mask[mby * mbs_wide..(mby + 1) * mbs_wide].contains(&true) {
-                return;
-            }
-            let mut out = rows[mby].lock().unwrap_or_else(|e| e.into_inner());
+        run_busy_pieces(rgb.chunks_mut(w * 16), |mby| mask[mby * mbs_wide..(mby + 1) * mbs_wide].contains(&true), &|jobs, work| run_jobs(threads, jobs, work), &|mby, out| {
             for y in 0..16.min(h - mby * 16) {
                 let block_row = (mby * 16 + y) / 8 * blocks_wide;
                 let written = |bx: usize| mask[mby * mbs_wide + bx / 2] && coded_blocks[block_row + bx];

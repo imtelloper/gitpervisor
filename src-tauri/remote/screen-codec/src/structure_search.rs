@@ -136,20 +136,10 @@ impl BlockHashTable {
         let entries_per_partition = self.entries.len() / TABLE_PARTITIONS;
         let filter_words_per_partition = self.filter.len() / TABLE_PARTITIONS;
         let (position_bits, tag_bits) = (self.position_bits, self.tag_bits);
-        let partitions: Vec<Mutex<(&mut [u32], &mut [u64])>> = self
-            .entries
-            .chunks_mut(entries_per_partition)
-            .zip(self.filter.chunks_mut(filter_words_per_partition))
-            .map(Mutex::new)
-            .collect();
+        let partitions = self.entries.chunks_mut(entries_per_partition).zip(self.filter.chunks_mut(filter_words_per_partition)).take(TABLE_PARTITIONS);
         let removed = AtomicUsize::new(0);
-        threads.run(TABLE_PARTITIONS, &|partition| {
+        run_busy_pieces(partitions, |partition| !updates.by_partition[partition].is_empty(), &|jobs, work| threads.run(jobs, work), &|partition, (entries, filter)| {
             let list = &updates.by_partition[partition];
-            if list.is_empty() {
-                return;
-            }
-            let mut guard = partitions[partition].lock().unwrap_or_else(|e| e.into_inner());
-            let (entries, filter) = &mut *guard;
             let mut removed_here = 0;
             for update in list {
                 let hash = update.hash;
@@ -988,7 +978,7 @@ mod tests {
             let before = canvas_sequential.clone();
             sequential.apply(&ops, &mut canvas_sequential, &mut coded_sequential).unwrap();
             by_rows.begin_frame(&canvas_by_rows, &|jobs, work| eight.run(jobs, work));
-            by_rows.apply_by_rows(&ops, &mut canvas_by_rows, &mut coded_by_rows, &|jobs, work| eight.run(jobs, work)).unwrap();
+            by_rows.apply_by_rows(&ops, &mut canvas_by_rows, &mut coded_by_rows, None, &|jobs, work| eight.run(jobs, work)).unwrap();
             assert!(canvas_sequential == canvas_by_rows && coded_sequential == coded_by_rows, "frame {frame}: row split changed the result");
             assert!(sequential.previous_canvas() == &before[..], "frame {frame}: the kept previous picture is not the frame start");
             assert_eq!(by_rows.tile_memory_slots(), pushes.min(TILE_MEMORY_SLOTS), "tile memory grows only with pushes");

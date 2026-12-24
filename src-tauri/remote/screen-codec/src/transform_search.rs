@@ -20,6 +20,7 @@
 
 use crate::binary_range_coder::{bit_cost_in_256ths, AdaptiveBit, BinaryCoder, RangeEncoder};
 use crate::encoder_threads::EncoderThreads;
+use crate::structure_layer::run_busy_pieces;
 use crate::transform_coefficients::{WEIGHT_OFFSET_UNIT, ESTIMATED_BLOCK_BITS, ZIGZAG16, ZIGZAG4, ZIGZAG8, ZIGZAG_POSITION16, ZIGZAG_POSITION4, ZIGZAG_POSITION8};
 use crate::transform_kernels::*;
 use crate::transform_layer::*;
@@ -731,14 +732,12 @@ impl TransformLayer {
         let mbs_wide = self.mbs_wide as usize;
         let (stride, mbs_high) = (self.current[0].stride, self.mbs_high as usize);
         let [a, b, c] = &mut self.current;
-        let rows: Vec<Mutex<[&mut [i16]; 3]>> = plane_macroblock_rows(&mut a.data, stride, mbs_high)
+        let rows = plane_macroblock_rows(&mut a.data, stride, mbs_high)
             .into_iter()
             .zip(plane_macroblock_rows(&mut b.data, stride, mbs_high))
             .zip(plane_macroblock_rows(&mut c.data, stride, mbs_high))
-            .map(|((a, b), c)| Mutex::new([a, b, c]))
-            .collect();
-        threads.run(rows.len(), &|mby| {
-            let mut planes = rows[mby].lock().unwrap_or_else(|e| e.into_inner());
+            .map(|((a, b), c)| [a, b, c]);
+        run_busy_pieces(rows, |mby| mask[mby * mbs_wide..(mby + 1) * mbs_wide].contains(&true), &|jobs, work| threads.run(jobs, work), &|mby, planes| {
             for mbx in 0..mbs_wide {
                 let mb = mby * mbs_wide + mbx;
                 let Some(m) = mask[mb].then(|| decided[mb].get()).flatten() else {

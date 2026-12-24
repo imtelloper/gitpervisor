@@ -45,7 +45,7 @@ use crate::encoder_threads::EncoderThreads;
 use crate::exact_layer::{ContextOffset, ExactLayer, ExactTemporalContext};
 use crate::reconstruction_hash::ReconstructionHash;
 use crate::structure_layer::{
-    block_class, block_op_context, BlockOp, ContextVector, StructureDecoder, StructureFrame, StructureGeometry, StructureModel, StructureReconstruction,
+    block_class, block_op_context, run_busy_pieces, BlockOp, ContextVector, StructureDecoder, StructureFrame, StructureGeometry, StructureModel, StructureReconstruction,
     BLOCK_OP_CONTEXTS, HISTORY_AGES, SOURCE_PREVIOUS,
 };
 use crate::structure_search::{frequent_motion_vectors, BlockProposal, StructureSearch};
@@ -125,11 +125,11 @@ impl FrameGeometry {
     }
 
     /// 블록 줄마다 나눠 `pick(블록 번호)` 인 8x8 블록을 `source` 에서 `target` 으로 옮긴다(줄 안에서 이어진 블록은 한 번에).
-    fn copy_picked_blocks(&self, target: &mut [u32], source: &[u32], pick: &(dyn Fn(usize) -> bool + Sync), threads: &EncoderThreads) {
+    /// 고르는 블록은 `rows`(블록 줄마다 참 · 거짓) 가 참인 줄에만 있어야 한다 — 그 줄만 일로 나눈다.
+    fn copy_picked_blocks(&self, target: &mut [u32], source: &[u32], rows: &[bool], pick: &(dyn Fn(usize) -> bool + Sync), threads: &EncoderThreads) {
         let (width, blocks_wide) = (self.width, self.blocks_wide);
-        let rows: Vec<Mutex<&mut [u32]>> = target.chunks_mut(width * 8).map(Mutex::new).collect();
-        threads.run(rows.len(), &|by| {
-            let mut row = rows[by].lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!((0..rows.len()).all(|by| rows[by] || (0..blocks_wide).all(|bx| !pick(by * blocks_wide + bx))), "a picked block outside the named rows");
+        run_busy_pieces(target.chunks_mut(width * 8), |by| rows[by], &|jobs, work| threads.run(jobs, work), &|by, row| {
             let mut bx = 0;
             while bx < blocks_wide {
                 if !pick(by * blocks_wide + bx) {
@@ -198,7 +198,7 @@ struct BundleCostInputs<'a> {
 
 /// 블록마다 묶음 안의 결정. 무손실 추정(비싼 몫)은 블록 줄마다 나눠 하고, 고르기는 구조층이 쓰는 차례(MB 래스터, MB 안 Z)로 한 번에 돈다 —
 /// 명령 문맥 · 적응 확률 · 직전 벡터 · 직전 색이 앞에서 고른 명령으로 정해지므로, 모델 사본을 고른 명령으로 옮겨 가며 센다. 스레드 수와 무관하다.
-fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], out: &mut Vec<BundleBlockChoice>, threads: &EncoderThreads) {
+fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], changed_rows: &[bool], out: &mut Vec<BundleBlockChoice>, threads: &EncoderThreads) {
     let (geometry, structure, ratio) = (inputs.geometry, inputs.structure, inputs.exact_ratio);
     let blocks_wide = geometry.blocks_wide;
     let estimate_exact = |k: usize, limit: f64| {
@@ -217,9 +217,7 @@ fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], out: &m
         copy.into_iter().chain(fill).min()
     };
     let mut estimates = vec![(0u32, 0u32); changed.len()];
-    let rows: Vec<Mutex<&mut [(u32, u32)]>> = estimates.chunks_mut(blocks_wide).map(Mutex::new).collect();
-    threads.run(rows.len(), &|by| {
-        let mut row = rows[by].lock().unwrap_or_else(|e| e.into_inner());
+    run_busy_pieces(estimates.chunks_mut(blocks_wide), |by| changed_rows[by], &|jobs, work| threads.run(jobs, work), &|by, row| {
         for (bx, estimate) in row.iter_mut().enumerate() {
             let k = by * blocks_wide + bx;
             if let Some(bound) = first_limit(&inputs.proposals[k]).filter(|_| changed[k]) {
@@ -228,7 +226,6 @@ fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], out: &m
             }
         }
     });
-    drop(rows);
     out.clear();
     out.resize(changed.len(), BundleBlockChoice::default());
     let mut classes = vec![0u8; changed.len()];
@@ -293,15 +290,15 @@ struct ContextVectorInputs<'a> {
 /// 무손실 화소 블록이 있는 묶음 MB 마다 문맥 벡터를 고른다: {0, 같은 MB 줄에서 바로 앞에 고른 것, 이 장의 묶음이 복사로 많이 쓴 직전 화면 벡터 넷}
 /// 가운데 벡터 비트 + 보정한 무손실 추정이 가장 작은 것. 묶음의 D 는 0 이라 J 는 λR 만 견준다. 후보마다 무손실 추정은 앞선
 /// 후보의 최소 비용을 넘는 순간 그만 센다(쌓이기만 하는 비트의 하한). MB 줄마다 나눠 하고 줄 안에서는 왼쪽부터 — 스레드 수와 무관하다.
-fn choose_context_vectors(inputs: &ContextVectorInputs<'_>, out: &mut Vec<ContextVector>, threads: &EncoderThreads) {
+/// 무손실 화소 블록은 바뀐 블록에만 있으므로 바뀐 블록 줄(`changed_rows`)이 없는 MB 줄은 건너뛴다.
+fn choose_context_vectors(inputs: &ContextVectorInputs<'_>, changed_rows: &[bool], out: &mut Vec<ContextVector>, threads: &EncoderThreads) {
     let geometry = inputs.geometry;
     let (mbs_wide, mbs_high) = (geometry.mbs_wide, geometry.mbs_high);
     out.clear();
     out.resize(mbs_wide * mbs_high, ContextVector::STILL);
     let ratio = inputs.exact_ratio;
-    let rows: Vec<Mutex<&mut [ContextVector]>> = out.chunks_mut(mbs_wide).map(Mutex::new).collect();
-    threads.run(mbs_high, &|my| {
-        let mut row = rows[my].lock().unwrap_or_else(|e| e.into_inner());
+    let busy = |my: usize| changed_rows[2 * my..(2 * my + 2).min(changed_rows.len())].contains(&true);
+    run_busy_pieces(out.chunks_mut(mbs_wide).take(mbs_high), busy, &|jobs, work| threads.run(jobs, work), &|my, row| {
         let mut left = ContextVector::STILL;
         for mx in 0..mbs_wide {
             let mb = my * mbs_wide + mx;
@@ -453,6 +450,8 @@ pub(crate) struct DifferenceEncoder {
     /// 만든 뒤 아직 한 장도 부호화하지 않은 상태 — 첫 초기화 장은 이것을 그대로 쓴다(1080p 에서 버퍼를 다시 잡는 데만 20ms 남짓이다)
     core_is_fresh: bool,
     changed: Vec<bool>,
+    /// 블록 줄마다 바뀐 블록이 있나
+    changed_rows: Vec<bool>,
     bundle: Vec<BundleBlockChoice>,
     coded_blocks: Vec<bool>,
     candidates: Vec<bool>,
@@ -484,6 +483,7 @@ impl DifferenceEncoder {
             core: EncoderCore::new(width, height, profile),
             core_is_fresh: true,
             changed: Vec::new(),
+            changed_rows: Vec::new(),
             bundle: Vec::new(),
             coded_blocks: Vec::new(),
             candidates: Vec::new(),
@@ -536,8 +536,12 @@ impl DifferenceEncoder {
         self.changed.clear();
         self.changed.extend(proposals.iter().map(|p| p.changed));
         let changed = &self.changed;
+        // 이 장에 캔버스 · 목표가 바뀔 수 있는 곳은 바뀐 블록뿐이다(구조층 명령 · 변환 · 무손실 블록 모두 그 안) — 블록 줄마다 나누는 일은 이 줄만 돈다
+        self.changed_rows.clear();
+        self.changed_rows.extend(changed.chunks(geometry.blocks_wide).map(|row| row.contains(&true)));
+        let changed_rows = &self.changed_rows;
         // 부호화 목표: 바뀐 블록은 원본. 나머지 블록은 이미 캔버스와 같다
-        geometry.copy_picked_blocks(&mut core.target, picture, &|k| changed[k], threads);
+        geometry.copy_picked_blocks(&mut core.target, picture, changed_rows, &|k| changed[k], threads);
         let t1 = stage_clock();
         let exact_ratio = if reset { EXACT_FIRST_FRAME_RATIO } else { core.exact_calibration.ratio() };
         let inputs = BundleCostInputs {
@@ -550,7 +554,7 @@ impl DifferenceEncoder {
             exact_ratio,
             tile_pushes: core.structure.frame().push_tile.iter().filter(|&&push| push).count(),
         };
-        choose_bundle_blocks(&inputs, changed, &mut self.bundle, threads);
+        choose_bundle_blocks(&inputs, changed, changed_rows, &mut self.bundle, threads);
         let bundle = &self.bundle;
         // 변환층 탐색 출발점: 묶음 결정이 복사로 고른 블록에 가장 많이 쓴 직전 화면 벡터(스크롤 · 창 끌기 · 지도 이동의 전역 움직임).
         // 변환층은 출발점 둘레만 다듬어서, 출발점이 몇 블록의 우연에 달려 있으면 한 장이 몇 배가 된다(슬라이드 넘김) — 그래서 셋을 뒤에 붙인다
@@ -657,7 +661,7 @@ impl DifferenceEncoder {
             exact_ratio: if reset { EXACT_FIRST_FRAME_RATIO } else { core.exact_calibration.ratio() },
             frequent: &frequent_vectors,
         };
-        choose_context_vectors(&context_inputs, &mut self.context_vectors, threads);
+        choose_context_vectors(&context_inputs, changed_rows, &mut self.context_vectors, threads);
         core.structure.frame_mut().context_vectors.copy_from_slice(&self.context_vectors);
         context_offsets(geometry, &self.context_vectors, &mut self.context_offsets);
         let context_offsets = &self.context_offsets;
@@ -667,7 +671,7 @@ impl DifferenceEncoder {
             core.structure.write(&mut structure_bytes);
         }
         core.reconstruction
-            .apply_by_rows(core.structure.frame(), &mut core.canvas, &mut self.coded_blocks, &run_jobs)
+            .apply_by_rows(core.structure.frame(), &mut core.canvas, &mut self.coded_blocks, Some(changed_rows), &run_jobs)
             .expect("encoder structure frame fits the canvas");
         collect_touched_blocks(&core.structure.frame().ops, &mut self.touched);
         let (touched, coded) = (&self.touched, &self.coded_blocks);
@@ -676,7 +680,7 @@ impl DifferenceEncoder {
         let t2 = stage_clock();
         // 무손실 층은 부호화 블록 밖 이웃을 문맥으로 읽는다: 디코더는 그 시점에 무손실 블록 밖에는 구조층 값만 갖고 있으므로
         // 목표에서도 무손실 블록이 아닌 바뀐 블록을 캔버스(구조층 결과)로 되돌린다(변환층은 decide_frame 에서 원본을 이미 읽고 복원까지 마쳤다)
-        geometry.copy_picked_blocks(&mut core.target, &core.canvas, &|k| touched[k] && !exact_blocks[k], threads);
+        geometry.copy_picked_blocks(&mut core.target, &core.canvas, changed_rows, &|k| touched[k] && !exact_blocks[k], threads);
         let mut exact_bytes = Vec::new();
         let has_exact = exact_blocks.contains(&true);
         // 띠 하나짜리 무손실 부호화는 한 스레드로 돈다 — 변환층 마무리(디블로킹 · 평면 셋)와 같은 회차에 얹어 기다리는 시간을 겹친다.
@@ -701,14 +705,14 @@ impl DifferenceEncoder {
             core.transform.encode(&mut core.canvas, transform, coded, quality, threads, alongside, &mut transform_bytes);
         }
         if has_exact {
-            geometry.copy_picked_blocks(&mut core.canvas, &core.target, &|k| exact_blocks[k], threads);
+            geometry.copy_picked_blocks(&mut core.canvas, &core.target, changed_rows, &|k| exact_blocks[k], threads);
         }
         let t4 = stage_clock();
         core.reconstruction.finish(&mut core.canvas);
         let dirty = geometry.reference_dirty(touched, coded, transform);
         core.transform.mark_stale_reference(&dirty);
         // 다음 장을 위해 목표를 캔버스로 맞추고, 바뀐 블록만 해시를 다시 센다
-        geometry.copy_picked_blocks(&mut core.target, &core.canvas, &|k| touched[k], threads);
+        geometry.copy_picked_blocks(&mut core.target, &core.canvas, changed_rows, &|k| touched[k], threads);
         core.hash.update(&core.canvas, touched, &run_jobs);
         if let (false, Some(estimated)) = (reset, estimated_exact) {
             if !exact_bytes.is_empty() && estimated > 0 {

@@ -751,7 +751,7 @@ impl StructureReconstruction {
     pub(crate) fn apply(&mut self, frame: &StructureFrame, canvas: &mut [u32], coded_blocks: &mut Vec<bool>) -> Result<(), String> {
         let run_jobs: JobRunner<'_> = &|jobs, work| (0..jobs).for_each(work);
         self.begin_frame(canvas, run_jobs);
-        self.apply_by_rows(frame, canvas, coded_blocks, run_jobs)
+        self.apply_by_rows(frame, canvas, coded_blocks, None, run_jobs)
     }
 
     /// 장 시작: 화면 사본들을 한 장씩 밀고, 직전 화면(`previous_canvas`)을 지금 캔버스로 맞춘다. 가장 오래된 사본을 직전 화면으로
@@ -776,7 +776,8 @@ impl StructureReconstruction {
 
     /// `begin_frame` 뒤에 명령을 적용한다. 블록 줄로 나눠 하며(인코더 — `run_jobs` 는 `EncoderThreads::run`) 줄끼리 쓰는 곳이 겹치지 않는다:
     /// 직전 화면 · 타일 기억 복사는 따로 든 사본에서 읽고, 같은 화면 복사는 `finish` 가 래스터 순서로 한다.
-    pub(crate) fn apply_by_rows(&mut self, frame: &StructureFrame, canvas: &mut [u32], coded_blocks: &mut Vec<bool>, run_jobs: JobRunner<'_>) -> Result<(), String> {
+    /// `op_rows` = 블록 줄마다 "그대로" 가 아닌 명령이 있을 수 있나(인코더는 바뀐 블록 줄을 안다). `None` 이면 명령을 훑어 본다.
+    pub(crate) fn apply_by_rows(&mut self, frame: &StructureFrame, canvas: &mut [u32], coded_blocks: &mut Vec<bool>, op_rows: Option<&[bool]>, run_jobs: JobRunner<'_>) -> Result<(), String> {
         let StructureGeometry { width, height, blocks_wide, blocks_high } = self.geometry;
         if canvas.len() != width * height || frame.ops.len() != blocks_wide * blocks_high || frame.push_tile.len() != self.geometry.tiles_wide() * self.geometry.tiles_high() {
             return Err("structure: frame and canvas sizes differ".into());
@@ -791,20 +792,25 @@ impl StructureReconstruction {
         coded_blocks.resize(frame.ops.len(), false);
         let references: [&[u32]; HISTORY_AGES] = std::array::from_fn(|age| if age == 0 { &self.previous[..] } else { &self.older[age - 1][..] });
         let sources = RowSources { geometry: self.geometry, references, tile_memory: &self.tile_memory };
-        let rows: Vec<Mutex<(BlockRowTargets<'_>, Vec<(usize, usize)>, Result<(), String>)>> = canvas
+        // 명령이 모두 "그대로" 이고 지난 장에 건드린 블록도 없는 줄은 쓸 것이 없다(부호화 표시는 위에서 비웠고 건드림 표시는 이미 거짓)
+        let busy: Vec<bool> = (0..blocks_high)
+            .map(|by| {
+                let ops = &frame.ops[by * blocks_wide..(by + 1) * blocks_wide];
+                let has_ops = op_rows.map_or_else(|| ops.iter().any(|&op| op != BlockOp::Skip), |rows| rows[by]);
+                debug_assert!(has_ops || ops.iter().all(|&op| op == BlockOp::Skip), "a structure command outside the rows the encoder named");
+                has_ops || self.blocks_touched_last_frame[by * blocks_wide..(by + 1) * blocks_wide].contains(&true)
+            })
+            .collect();
+        let pieces = canvas
             .chunks_mut(row_pixels)
             .zip(coded_blocks.chunks_mut(blocks_wide))
             .zip(self.blocks_touched_last_frame.chunks_mut(blocks_wide))
-            .map(|((canvas, coded), touched)| Mutex::new((BlockRowTargets { canvas, coded, touched }, Vec::new(), Ok(()))))
-            .collect();
-        run_jobs(blocks_high, &|by| {
-            let mut guard = rows[by].lock().unwrap_or_else(|e| e.into_inner());
-            let (targets, same_frame_copies, result) = &mut *guard;
+            .map(|((canvas, coded), touched)| (BlockRowTargets { canvas, coded, touched }, Vec::new(), Ok(())));
+        let rows = run_busy_pieces(pieces, |by| busy[by], run_jobs, &|by, (targets, same_frame_copies, result)| {
             *result = sources.apply_block_row(&frame.ops[by * blocks_wide..(by + 1) * blocks_wide], by, targets, same_frame_copies);
         });
         self.same_frame_copies.clear();
-        for row in rows {
-            let (_, copies, result) = row.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (_, (_, copies, result)) in rows {
             result?;
             self.same_frame_copies.extend(copies);
         }
@@ -828,6 +834,18 @@ impl StructureReconstruction {
 
 /// 일을 나눠 맡기는 함수: `run_jobs(n, work)` 가 `work(0)..work(n-1)` 을 모두 마치고 돌아온다(어느 순서로 · 몇 스레드로 하든 같은 결과여야 한다).
 pub(crate) type JobRunner<'a> = &'a dyn Fn(usize, &(dyn Fn(usize) + Sync));
+
+/// 조각들(줄 · 조각, 번호 차례) 가운데 `busy` 인 것만 일로 나눠 `work(번호, 조각)` 한다. `busy` 가 거짓인 조각에서 `work` 가 아무것도
+/// 하지 않을 때만 쓴다 — 그러면 결과가 모든 조각을 돈 것과 같다. 블록 하나만 바뀐 장에서 줄 수백 개짜리 회차가 거의 빈 일을 나눠 주고
+/// 줄마다 잠금을 잡던 것을 없앤다: 고른 조각이 하나 이하면 `run_jobs` 가 회차를 열지 않는다. 돌려주는 것은 고른 조각(번호 차례)이다.
+pub(crate) fn run_busy_pieces<T: Send>(pieces: impl Iterator<Item = T>, busy: impl Fn(usize) -> bool, run_jobs: JobRunner<'_>, work: &(dyn Fn(usize, &mut T) + Sync)) -> Vec<(usize, T)> {
+    let picked: Vec<(usize, Mutex<T>)> = pieces.enumerate().filter(|(i, _)| busy(*i)).map(|(i, piece)| (i, Mutex::new(piece))).collect();
+    run_jobs(picked.len(), &|job| {
+        let (i, piece) = &picked[job];
+        work(*i, &mut piece.lock().unwrap_or_else(|e| e.into_inner()));
+    });
+    picked.into_iter().map(|(i, piece)| (i, piece.into_inner().unwrap_or_else(|e| e.into_inner()))).collect()
+}
 
 /// 블록 줄 하나가 쓰는 곳 — 캔버스 8행 · 그 줄의 부호화 표시 · 그 줄의 "그대로 아님" 표시.
 struct BlockRowTargets<'a> {
@@ -923,11 +941,7 @@ pub(crate) fn rotate_history(current: &mut Vec<u32>, older: &mut [Vec<u32>], sta
         older.rotate_right(1);
     }
     let stale_after = last.wrapping_sub(HISTORY_AGES as u32);
-    let rows: Vec<Mutex<&mut [u32]>> = current.chunks_mut(row_pixels).map(Mutex::new).collect();
-    run_jobs(blocks_high, &|by| {
-        if row_stamps[by].wrapping_sub(stale_after) as i32 <= 0 {
-            return;
-        }
+    run_busy_pieces(current.chunks_mut(row_pixels).take(blocks_high), |by| row_stamps[by].wrapping_sub(stale_after) as i32 > 0, run_jobs, &|by, current| {
         // 한 변이 8192 이하라 블록 줄은 1024 칸을 넘지 않는다
         let mut row_changed = [false; 1024];
         let row_changed = &mut row_changed[..blocks_wide];
@@ -937,7 +951,6 @@ pub(crate) fn rotate_history(current: &mut Vec<u32>, older: &mut [Vec<u32>], sta
         if !row_changed.contains(&true) {
             return;
         }
-        let mut current = rows[by].lock().unwrap_or_else(|e| e.into_inner());
         for_each_run(row_changed, |bx, run| {
             for row in 0..8 {
                 let at = row * width + bx * 8;

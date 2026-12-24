@@ -6,9 +6,8 @@
 //! 곱만 쓰는 FNV 는 화소 윗비트의 오류가 해시 윗비트에만 남아 0.33% 를 놓쳤다(독립 검증) — 곱 뒤마다 오른쪽 시프트를 xor 해
 //! 윗비트를 아래로 내린다. 단계마다 전단사라 화소 하나가 바뀌면 블록 값이 반드시 바뀐다.
 
-use crate::structure_layer::JobRunner;
+use crate::structure_layer::{run_busy_pieces, JobRunner};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 const LANE_SEED: u32 = 0x811C_9DC5;
 const LANE_MULTIPLIER: u32 = 0x9E37_79B1;
@@ -126,13 +125,9 @@ impl ReconstructionHash {
     pub(crate) fn update(&mut self, canvas: &[u32], changed: &[bool], run_jobs: JobRunner<'_>) {
         let (width, blocks_wide) = (self.width, self.blocks_wide);
         let delta = AtomicU64::new(0);
-        let rows: Vec<Mutex<&mut [u64]>> = self.block_values.chunks_mut(blocks_wide).map(Mutex::new).collect();
-        run_jobs(rows.len(), &|by| {
-            let row_changed = &changed[by * blocks_wide..(by + 1) * blocks_wide];
-            if !row_changed.contains(&true) {
-                return;
-            }
-            let mut values = rows[by].lock().unwrap_or_else(|e| e.into_inner());
+        let row_changed = |by: usize| &changed[by * blocks_wide..(by + 1) * blocks_wide];
+        run_busy_pieces(self.block_values.chunks_mut(blocks_wide), |by| row_changed(by).contains(&true), run_jobs, &|by, values| {
+            let row_changed = row_changed(by);
             let mut row_delta = 0u64;
             for (bx, value) in values.iter_mut().enumerate().filter(|&(bx, _)| row_changed[bx]) {
                 let block = by * blocks_wide + bx;
