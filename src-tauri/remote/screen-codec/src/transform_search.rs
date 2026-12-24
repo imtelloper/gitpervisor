@@ -628,6 +628,10 @@ impl TransformLayer {
         for band in &choose_transform_bands(candidates, self.mbs_wide as usize, provisional_bands_allowed) {
             band_top[band.start as usize..band.end as usize].fill(band.start);
         }
+        // 후보가 없는 MB 줄은 칸마다 곧바로 돌아가고, 칸이 읽는 이웃(`transform_neighbour` — 왼쪽 · 위 줄)도 후보만 본다. 그래서 후보가 있는
+        // 줄만 파면으로 돌아도 칸마다 읽는 값이 같다: 바로 위 줄이 빠진 줄은 그 줄에서 읽을 것이 없고, 앞에 고른 줄을 기다리는 것은 더 늦게 시작할 뿐이다
+        let mbs_wide = self.mbs_wide as usize;
+        let candidate_rows: Vec<usize> = (0..self.mbs_high as usize).filter(|&y| candidates[y * mbs_wide..(y + 1) * mbs_wide].contains(&true)).collect();
         let step = transform_step(q as i32);
         let mut frame = FrameDecision {
             layer: self,
@@ -648,7 +652,7 @@ impl TransformLayer {
         // (직전 장 것만 쓰면 움직임이 느려지는 지도 이동에서 MB 들이 한 장 늦은 벡터로 끌려가 화질을 잃었다)
         let sampled = if intra_only { Vec::new() } else { frame.sample_frame_motion(threads) };
         frame.frame_vectors = FrameVectorList::from_vectors(sampled.into_iter().chain(frequent));
-        threads.run_wavefront(self.mbs_wide as usize, self.mbs_high as usize, 1, &|x, y| frame.decide_macroblock(x as i32, y as i32, bundle_quote));
+        threads.run_wavefront(mbs_wide, candidate_rows.len(), 1, &|x, row| frame.decide_macroblock(x as i32, candidate_rows[row] as i32, bundle_quote));
         let frame_vectors = frame.frame_vectors;
         drop(frame);
         self.frame_vectors = frame_vectors;
