@@ -119,6 +119,39 @@ impl FrameGeometry {
         self.structure.macroblock_blocks(mb)
     }
 
+    /// 바뀐 블록 줄(`changed_rows`)의 블록 번호 범위, 줄 차례.
+    fn busy_block_rows<'a>(&self, changed_rows: &'a [bool]) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+        let blocks_wide = self.blocks_wide;
+        changed_rows.iter().enumerate().filter(|(_, &busy)| busy).map(move |(by, _)| by * blocks_wide..(by + 1) * blocks_wide)
+    }
+
+    /// 바뀐 블록 줄이 든 MB 줄의 MB 들, 래스터 차례.
+    fn busy_macroblocks<'a>(&self, changed_rows: &'a [bool]) -> impl Iterator<Item = usize> + 'a {
+        let mbs_wide = self.mbs_wide;
+        (0..self.mbs_high).filter(move |&my| macroblock_row_is_busy(changed_rows, my)).flat_map(move |my| my * mbs_wide..(my + 1) * mbs_wide)
+    }
+
+    /// `exact_blocks` 의 인코더 판: 부호화 블록은 바뀐 블록 줄에만 있으므로 그 줄만 센다(나머지는 거짓 — 결과가 같다).
+    fn exact_blocks_in_rows(&self, coded_blocks: &[bool], transform: &[bool], changed_rows: &[bool], out: &mut Vec<bool>) {
+        debug_assert!(coded_blocks.chunks(self.blocks_wide).zip(changed_rows).all(|(row, &busy)| busy || !row.contains(&true)), "a coded block outside the changed rows");
+        out.clear();
+        out.resize(coded_blocks.len(), false);
+        for row in self.busy_block_rows(changed_rows) {
+            for k in row {
+                out[k] = coded_blocks[k] && !transform[self.macroblock_of(k)];
+            }
+        }
+    }
+
+    /// `reference_dirty` 의 인코더 판: 바뀐 블록이 없는 MB 는 변환 MB 도 아니고 건드린 블록도 없어 늘 거짓이다.
+    fn reference_dirty_in_rows(&self, touched_blocks: &[bool], coded_blocks: &[bool], transform: &[bool], changed_rows: &[bool]) -> Vec<bool> {
+        let mut dirty = vec![false; self.mbs_wide * self.mbs_high];
+        for mb in self.busy_macroblocks(changed_rows) {
+            dirty[mb] = if transform[mb] { self.blocks_of(mb).any(|k| !coded_blocks[k]) } else { self.blocks_of(mb).any(|k| touched_blocks[k]) };
+        }
+        dirty
+    }
+
     /// MB 안의 자리(0 왼쪽 위 · 1 오른쪽 위 · 2 왼쪽 아래 · 3 오른쪽 아래).
     fn position_in_macroblock(&self, block: usize) -> usize {
         (block / self.blocks_wide % 2) * 2 + block % self.blocks_wide % 2
@@ -163,6 +196,11 @@ impl FrameGeometry {
         out.clear();
         out.extend(coded_blocks.iter().enumerate().map(|(k, &c)| c && !transform[self.macroblock_of(k)]));
     }
+}
+
+/// MB 줄 `my` 의 블록 줄(둘, 마지막 줄은 하나일 수 있다)에 바뀐 블록이 있나.
+fn macroblock_row_is_busy(changed_rows: &[bool], my: usize) -> bool {
+    changed_rows[2 * my..(2 * my + 2).min(changed_rows.len())].contains(&true)
 }
 
 /// 구조층 명령에서 "그대로" 가 아닌 블록 — 이 장에 캔버스가 바뀌는 곳은 여기뿐이다.
@@ -231,7 +269,8 @@ fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], changed
     let mut classes = vec![0u8; changed.len()];
     let mut live = structure.clone();
     live.tile_pushes += inputs.tile_pushes;
-    for mb in 0..geometry.mbs_wide * geometry.mbs_high {
+    // 바뀐 블록이 없는 MB 줄에는 고를 블록이 없다 — 빼도 고르는 차례가 같다
+    for mb in geometry.busy_macroblocks(changed_rows) {
         for k in geometry.blocks_of(mb).filter(|&k| changed[k]) {
             let proposal = inputs.proposals[k];
             let context = block_op_context(&classes, blocks_wide, k);
@@ -297,8 +336,7 @@ fn choose_context_vectors(inputs: &ContextVectorInputs<'_>, changed_rows: &[bool
     out.clear();
     out.resize(mbs_wide * mbs_high, ContextVector::STILL);
     let ratio = inputs.exact_ratio;
-    let busy = |my: usize| changed_rows[2 * my..(2 * my + 2).min(changed_rows.len())].contains(&true);
-    run_busy_pieces(out.chunks_mut(mbs_wide).take(mbs_high), busy, &|jobs, work| threads.run(jobs, work), &|my, row| {
+    run_busy_pieces(out.chunks_mut(mbs_wide).take(mbs_high), |my| macroblock_row_is_busy(changed_rows, my), &|jobs, work| threads.run(jobs, work), &|my, row| {
         let mut left = ContextVector::STILL;
         for mx in 0..mbs_wide {
             let mb = my * mbs_wide + mx;
@@ -558,7 +596,8 @@ impl DifferenceEncoder {
         let bundle = &self.bundle;
         // 변환층 탐색 출발점: 묶음 결정이 복사로 고른 블록에 가장 많이 쓴 직전 화면 벡터(스크롤 · 창 끌기 · 지도 이동의 전역 움직임).
         // 변환층은 출발점 둘레만 다듬어서, 출발점이 몇 블록의 우연에 달려 있으면 한 장이 몇 배가 된다(슬라이드 넘김) — 그래서 셋을 뒤에 붙인다
-        let copies = || bundle.iter().filter_map(|choice| if let Some(BlockOp::Copy(v)) = choice.op { Some(v) } else { None });
+        // 바뀌지 않은 블록의 묶음 결정은 기본값(명령 없음) · 제안은 기본값(증인 없음)이라 바뀐 블록 줄만 훑어도 나오는 벡터 · 차례가 같다
+        let copies = || geometry.busy_block_rows(changed_rows).flat_map(|row| &bundle[row]).filter_map(|choice| if let Some(BlockOp::Copy(v)) = choice.op { Some(v) } else { None });
         let mut motion_hints: Vec<(i32, i32)> = frequent_motion_vectors(copies(), |age| age == 0).iter().map(|v| (v.dx, v.dy)).collect();
         if let [Some(a), Some(b)] = self.recent_motion {
             // 등가속 외삽(2a - b): 넘김 · 관성 스크롤은 장마다 속도가 고르게 줄어 직전 벡터에서 벗어난다
@@ -575,7 +614,7 @@ impl DifferenceEncoder {
         }
         // 굴려 찾기가 본 직전 화면 복사(다른 목록의 벡터에 가려 고르지 않은 것), 그리고 앞 장 복사의 벡터 — 멈췄다 움직이기 시작한 곳은
         // 두 장 전 벡터가 직전 장 움직임과 같다
-        let witnesses = core.structure.proposals().iter().filter_map(|p| p.witness);
+        let witnesses = geometry.busy_block_rows(changed_rows).flat_map(|row| &core.structure.proposals()[row]).filter_map(|p| p.witness);
         for v in frequent_motion_vectors(witnesses, |_| true).into_iter().chain(frequent_motion_vectors(copies(), |age| age > 0)) {
             if !motion_hints.contains(&(v.dx, v.dy)) {
                 motion_hints.push((v.dx, v.dy));
@@ -588,7 +627,7 @@ impl DifferenceEncoder {
         // 1/7 쯤인 장 15개에서 켜져 앞 장 참조를 고른 MB 가 모두 넷(그 벡터의 복사와 떨어진 곳)이었는데, 그 몇 MB 가 바꾼 복원이 뒤 장으로
         // 번져 눈금 44 · 48 이 +1.6 · +1.3% 였다
         let older_copies = copies().filter(|v| v.source == SOURCE_PREVIOUS && v.age > 0 && (v.dx, v.dy) != (0, 0)).count();
-        let changed_blocks = changed.iter().filter(|&&c| c).count();
+        let changed_blocks: usize = geometry.busy_block_rows(changed_rows).map(|row| changed[row].iter().filter(|&&c| c).count()).sum();
         let older: Vec<(u32, i32, i32)> = if older_copies > 0 && older_copies * 4 >= changed_blocks {
             frequent_motion_vectors(copies(), |age| age > 0).iter().map(|v| (v.age, v.dx, v.dy)).collect()
         } else {
@@ -607,7 +646,7 @@ impl DifferenceEncoder {
             let lambda = lambda(quality);
             let transform_ratio = core.transform_calibration.ratio();
             let structure = core.structure.model();
-            let macroblocks = MacroblockBundleCosts::new(geometry, changed, bundle, structure, transform_ratio);
+            let macroblocks = MacroblockBundleCosts::new(geometry, changed, changed_rows, bundle, structure, transform_ratio);
             // 묶음 비용이 변환의 가장 싼 비용(방식 · 남김 비트 + 변환 1비트, 왜곡 0 으로 친 값)보다 작으면 변환을 따져 보지 않는다
             let candidates = &mut self.candidates;
             candidates.clear();
@@ -639,8 +678,10 @@ impl DifferenceEncoder {
             estimated_exact = Some(decided_exact + converted_exact.div_ceil(256));
         }
         // 정한 방식을 구조층 명령으로: 변환 MB 는 바뀐 블록을 변환층이 그리고 나머지는 남긴다, 묶음 MB 는 블록마다 고른 명령
+        // 바뀐 블록이 없는 MB 는 변환 후보가 아니라 변환일 수 없고, 그 블록 명령 · MB 방식은 `propose` 가 이미 "그대로" 로 비워 두었다
         let frame = core.structure.frame_mut();
-        for mb in 0..transform.len() {
+        debug_assert!((0..geometry.mbs_high).all(|my| macroblock_row_is_busy(changed_rows, my) || !transform[my * geometry.mbs_wide..(my + 1) * geometry.mbs_wide].contains(&true)));
+        for mb in geometry.busy_macroblocks(changed_rows) {
             frame.transform_macroblocks[mb] = transform[mb];
             for k in geometry.blocks_of(mb) {
                 frame.ops[k] = match (changed[k], transform[mb]) {
@@ -673,9 +714,17 @@ impl DifferenceEncoder {
         core.reconstruction
             .apply_by_rows(core.structure.frame(), &mut core.canvas, &mut self.coded_blocks, Some(changed_rows), &run_jobs)
             .expect("encoder structure frame fits the canvas");
-        collect_touched_blocks(&core.structure.frame().ops, &mut self.touched);
+        // "그대로" 가 아닌 명령은 바뀐 블록 줄에만 있다(apply_by_rows 가 디버그 빌드에서 확인한다) — 그 줄만 센다
+        let ops = &core.structure.frame().ops;
+        self.touched.clear();
+        self.touched.resize(ops.len(), false);
+        for row in geometry.busy_block_rows(changed_rows) {
+            for k in row {
+                self.touched[k] = ops[k] != BlockOp::Skip;
+            }
+        }
         let (touched, coded) = (&self.touched, &self.coded_blocks);
-        geometry.exact_blocks(coded, transform, &mut self.exact_blocks);
+        geometry.exact_blocks_in_rows(coded, transform, changed_rows, &mut self.exact_blocks);
         let exact_blocks = &self.exact_blocks;
         let t2 = stage_clock();
         // 무손실 층은 부호화 블록 밖 이웃을 문맥으로 읽는다: 디코더는 그 시점에 무손실 블록 밖에는 구조층 값만 갖고 있으므로
@@ -709,7 +758,7 @@ impl DifferenceEncoder {
         }
         let t4 = stage_clock();
         core.reconstruction.finish(&mut core.canvas);
-        let dirty = geometry.reference_dirty(touched, coded, transform);
+        let dirty = geometry.reference_dirty_in_rows(touched, coded, transform, changed_rows);
         core.transform.mark_stale_reference(&dirty);
         // 다음 장을 위해 목표를 캔버스로 맞추고, 바뀐 블록만 해시를 다시 센다
         geometry.copy_picked_blocks(&mut core.target, &core.canvas, changed_rows, &|k| touched[k], threads);
@@ -776,7 +825,8 @@ struct MacroblockBundleCosts {
 }
 
 impl MacroblockBundleCosts {
-    fn new(geometry: &FrameGeometry, changed: &[bool], bundle: &[BundleBlockChoice], structure: &StructureModel, transform_ratio: f64) -> MacroblockBundleCosts {
+    /// 바뀐 블록이 없는 MB 줄은 0 · 거짓으로 둔다 — 값을 읽는 곳(변환 후보 고르기 · `bundle_quote`)은 바뀐 MB 만 본다.
+    fn new(geometry: &FrameGeometry, changed: &[bool], changed_rows: &[bool], bundle: &[BundleBlockChoice], structure: &StructureModel, transform_ratio: f64) -> MacroblockBundleCosts {
         let macroblocks = geometry.mbs_wide * geometry.mbs_high;
         let mut costs = MacroblockBundleCosts {
             changed: vec![false; macroblocks],
@@ -787,7 +837,7 @@ impl MacroblockBundleCosts {
             transform_ratio,
         };
         let (bundle_mode, transform_mode) = (structure.macroblock_mode_bits(false), structure.macroblock_mode_bits(true));
-        for mb in 0..macroblocks {
+        for mb in geometry.busy_macroblocks(changed_rows) {
             let mut keep = [false; 4];
             let mut blocks = 0;
             let mut bits = bundle_mode;
