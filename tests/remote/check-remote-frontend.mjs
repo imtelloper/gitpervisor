@@ -477,6 +477,21 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
   }
 
   {
+    // 같은 꼴의 버튼판 — 버튼 누름이 날아가 있고 뗌은 대기열에 있는 채로 걷힌다(장부에서는 이미 빠졌다. 걷기 조건의 대기열 쪽이 버튼도 봐야 한다).
+    frames.length = 0;
+    const capture = attach("linux");
+    capture.fire("mousedown", { button: 0 });
+    windowListeners.get("mouseup")({ button: 0, clientX: 50, clientY: 50, preventDefault() {} });
+    capture.detach();
+    check("버튼 누름이 날아가 있으면 걷어도 그 답을 기다린다", capture.calls.length === 1);
+    capture.calls[0].resolve();
+    await settle();
+    check("답이 오면 버튼 뗌 대신 떼기가 나간다", capture.calls.length === 2 && capture.calls[1].command === "release_all", JSON.stringify(capture.calls.map((c) => c.command)));
+    capture.calls[1]?.resolve();
+    await settle();
+  }
+
+  {
     // 보통의 탭 바꾸기 · 세션 끝 — 떼기는 세션 전체라 같은 세션의 다른 창이 누른 것까지 뗀다.
     frames.length = 0;
     timeouts.length = 0;
