@@ -233,6 +233,82 @@ impl<W: Write> ScreenFlvWriter<W> {
     }
 }
 
+/// 인코더에 마지막으로 넘긴 그림 뒤로 받은 그림들에서 바뀌었을 수 있는 8x8 블록 — 원본이 그림마다 주는 "직전 그림 대비" 지도를 OR 로 모은다
+/// (넘기지 않고 덮어쓴 그림의 변화도 빠지지 않게). 지도 모양은 블록 줄마다 ceil(블록 열 / 32) 개의 u32, 블록 열 bx = 단어 bx / 32 의 비트 bx % 32.
+/// 받은 그림마다 넘기기 전에 더하고, 인코더 그림이 가장 최근에 받은 그림으로 바뀌는 순간(화면 전체 · 첫 띠)에 비운다 — 둘째 띠부터와
+/// `encode_last_picture_as_reset` 은 비우지 않는다.
+#[derive(Debug, Default)]
+pub(crate) struct ScreenChangesSinceHanded {
+    /// None = 모름(아직 아무것도 넘기지 않았거나 지도를 모르는 그림을 받았다). 빈 Vec = 넘긴 뒤로 바뀐 블록이 없다(길이를 아직 모른다).
+    words: Option<Vec<u32>>,
+}
+
+impl ScreenChangesSinceHanded {
+    /// 그림을 하나 받았다 — `changed` = 직전에 받은 그림 대비 바뀌었을 수 있는 블록, None 이면 모른다.
+    pub(crate) fn note(&mut self, changed: Option<&[u32]>) {
+        self.words = match (self.words.take(), changed) {
+            (Some(mut words), Some(changed)) if words.is_empty() || words.len() == changed.len() => {
+                words.resize(changed.len(), 0);
+                words.iter_mut().zip(changed).for_each(|(word, changed)| *word |= changed);
+                Some(words)
+            }
+            _ => None,
+        };
+    }
+
+    /// 가장 최근에 받은 그림을 인코더에 넘겼다.
+    fn handed(&mut self) {
+        let mut words = self.words.take().unwrap_or_default();
+        words.clear();
+        self.words = Some(words);
+    }
+
+    /// 넘긴 뒤로 받은 그림이 rgb 로 한 블록도 바뀌지 않았다고 안다.
+    fn nothing_changed(&self) -> bool {
+        self.words.as_ref().is_some_and(|words| words.iter().all(|&word| word == 0))
+    }
+
+    /// 넘긴 뒤로 바뀌었을 수 있는 블록 — `ScreenEncoder::encode_bgra_changed` 의 지도 모양이다. 모르거나 받은 그림이 없으면 None.
+    fn changed_blocks(&self) -> Option<&[u32]> {
+        self.words.as_deref().filter(|words| !words.is_empty())
+    }
+}
+
+/// 원본에서 받은 가장 새 그림 `bgra`(화면 전체)의 위쪽 `rows` 줄을 인코더에 넘긴다. 마지막으로 넘긴 그림 뒤로 바뀐 블록을 원본이 알려
+/// 주었으면(GPU 변화 지도) — 하나도 없으면 인코더를 부르지 않고 "바뀌지 않음"으로 친다. 인코더도 바뀐 블록이 없는 장은 그림 · 표 · 장 번호를
+/// 그대로 두고 `Unchanged` 를 돌려줄 뿐이라 뒤의 비트열 · 루프의 일(통계 · 화질 제어 · 몫)이 같다. 있으면 그 지도를 인코더에 넘겨 지도 밖
+/// 블록 줄을 옮기지도 견주지도 않게 한다(비트열은 같다 — `encode_bgra_changed`). 초기화 장 · 첫 화면 띠는 늘 지도 없이 부른다.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_latest_picture(
+    encoder: &mut ScreenEncoder,
+    rate: &mut ScreenRateControl,
+    out: &mut Vec<u8>,
+    quality: u8,
+    now: Instant,
+    bgra: &[u8],
+    (width, height): (u32, u32),
+    rows: u32,
+    reset: bool,
+    changes: &mut ScreenChangesSinceHanded,
+) -> Result<(EncodedScreenFrame, u8), i32> {
+    let unchanged = !reset && rows == height && changes.nothing_changed();
+    let encoded = encode_screen_frame_within_limit(encoder, rate, out, quality, now, |encoder, out| {
+        if unchanged {
+            out.clear();
+            return Ok(EncodedScreenFrame::Unchanged);
+        }
+        if reset {
+            encoder.request_reset();
+        }
+        match changes.changed_blocks().filter(|_| !reset && rows == height) {
+            Some(changed) => encoder.encode_bgra_changed(bgra, changed, out),
+            None => encoder.encode_bgra_rows(top_rows(bgra, width, rows), rows, out),
+        }
+    });
+    changes.handed();
+    encoded
+}
+
 /// 한 장을 부호화한다. 상한을 넘으면 눈금을 올려 초기화 장으로 다시(마지막으로 넣은 그림) — 넘친 장은 나가지 않았으므로 초기화 장이어야
 /// 뷰어와 어긋나지 않는다. 돌려주는 눈금은 나간 장을 만든 눈금이다. 가장 거친 눈금에서도 넘으면 이 실행을 끝낸다(net 의 FLV 파서가 그 태그에서 스트림을 끊는다).
 fn encode_screen_frame_within_limit(
@@ -321,6 +397,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
     // 실행의 첫 장을 아직 안 냈다 — 그 장만 띠로 나눈다. 뷰어의 [새로 고침] · 디코드 실패로 온 초기화는 나누지 않는다(보던 그림이 검어진다).
     let mut first_screen = true;
     let mut strips: Option<FirstScreenStrips> = None;
+    let mut changes = ScreenChangesSinceHanded::default();
     loop {
         let (reset, has_quota, drawn, drawn_at, in_viewer, viewer_window, request_window) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -363,6 +440,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
         }
         if reset {
             first_screen = false;
+            source.read_whole_next();
             // 띠를 내던 중의 초기화는 나누기를 그만두고 화면 전체로 낸다. 부호기의 그림은 아래가 빈 채라 그것을 다시 내면 안 된다 —
             // 새 그림이 없으면 띠의 그림(그보다 새로 잡아 든 것이 있으면 그것)으로 낸다.
             if let Some(strip) = strips.take() {
@@ -388,7 +466,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
         let encoded = if let Some(strip) = strips.as_mut().filter(|_| has_quota) {
             // 띠 사이에도 원본을 비운다 — 원본마다 꺼내지 않는 동안의 계약이 달라(PipeWire 파이프가 차는 등) 보통 흐름과 똑같이 꺼내 두고,
             // 새 그림은 들고만 있다가 마지막 띠 뒤에 낸다.
-            match source.next_frame(grab_started) {
+            match source.next_frame_noting_changes(grab_started, &mut changes) {
                 Err(code) => return code,
                 Ok(Some(bgra)) => {
                     held.clear();
@@ -403,19 +481,14 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
             let encoded = encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| encoder.encode_bgra_rows(top_rows(&strip.picture, width, rows), rows, out));
             Some((encoded, Duration::ZERO, encode_started.elapsed()))
         } else {
-            match source.next_frame(wait_until) {
+            match source.next_frame_noting_changes(wait_until, &mut changes) {
                 Err(code) => return code,
                 Ok(Some(bgra)) if may_send => {
                     has_held = false;
                     let capture_took = grab_started.elapsed();
                     let encode_started = Instant::now();
                     let rows = first_strip_or_whole(bgra, height, split, &mut strips);
-                    let encoded = encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| {
-                        if reset {
-                            encoder.request_reset();
-                        }
-                        encoder.encode_bgra_rows(top_rows(bgra, width, rows), rows, out)
-                    });
+                    let encoded = encode_latest_picture(&mut encoder, &mut rate, &mut out, quality, now, bgra, (width, height), rows, reset, &mut changes);
                     Some((encoded, capture_took, encode_started.elapsed()))
                 }
                 Ok(Some(bgra)) => {
@@ -428,12 +501,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
                     let encode_started = Instant::now();
                     let encoded = if std::mem::take(&mut has_held) {
                         let rows = first_strip_or_whole(&held, height, split, &mut strips);
-                        encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| {
-                            if reset {
-                                encoder.request_reset();
-                            }
-                            encoder.encode_bgra_rows(top_rows(&held, width, rows), rows, out)
-                        })
+                        encode_latest_picture(&mut encoder, &mut rate, &mut out, quality, now, &held, (width, height), rows, reset, &mut changes)
                     } else {
                         encode_screen_frame_within_limit(&mut encoder, &mut rate, &mut out, quality, now, |encoder, out| Ok(encoder.encode_last_picture_as_reset(out)))
                     };
@@ -841,6 +909,187 @@ mod tests {
         fn take_cursor_shape(&mut self) -> Option<FlvCursorShape> {
             None
         }
+    }
+
+    /// 바뀐 곳만 읽는 원본 흉내: 그림 1 을 한 번 낸 뒤로는 갱신이 없다. 그사이 화면은 그림 2 가 됐지만 거울은 모른다 — `read_whole_next` 를
+    /// 받은 뒤의 첫 호출만 통째로 읽어 그림 2 를 낸다.
+    struct MirrorThatMissedAChange {
+        whole_next: bool,
+        sent_first: bool,
+        current: Vec<u8>,
+    }
+
+    impl CaptureBgraSource for MirrorThatMissedAChange {
+        fn next_frame(&mut self, _wait_until: Instant) -> Result<Option<&[u8]>, i32> {
+            if !std::mem::replace(&mut self.sent_first, true) {
+                self.current = pattern_picture(64, 64, 1);
+            } else if std::mem::take(&mut self.whole_next) {
+                self.current = pattern_picture(64, 64, 2);
+            } else {
+                return Ok(None);
+            }
+            Ok(Some(&self.current))
+        }
+
+        fn read_whole_next(&mut self) {
+            self.whole_next = true;
+        }
+    }
+
+    /// 초기화 요청이 원본에 "다음은 통째로"를 알린다 — 새 갱신 없이 온 초기화가 마지막으로 넣은 그림(틀어진 거울)을 다시 내지 않는다.
+    #[test]
+    fn a_reset_asks_the_source_to_read_the_whole_screen_again() {
+        let (to_child, incoming) = mpsc::channel();
+        let output = SharedOutput::default();
+        let mut source = MirrorThatMissedAChange { whole_next: false, sent_first: false, current: Vec::new() };
+        let looped = {
+            let output = output.clone();
+            std::thread::spawn(move || run_screen_codec_capture(&mut source, &request(64, 64), ChannelReader { incoming, pending: Vec::new() }, output))
+        };
+        wait_for_frames(&output, 1);
+        to_child.send(screen_pull_reset_message().to_vec()).unwrap();
+        wait_for_frames(&output, 2);
+        drop(to_child);
+        assert_eq!(looped.join().unwrap(), CAPTURE_EXIT_OK);
+        let items = items(&output);
+        let frames = frames(&items);
+        assert!(frames[1].0, "the second frame is the reset");
+        let FlvVideoItem::ScreenConfig(stream_header) = &items[0] else { panic!("the first tag is not the stream header: {items:?}") };
+        let mut decoder = ScreenDecoder::new(stream_header).unwrap();
+        decoder.decode(&frames[1].1).unwrap();
+        let (index, error) = nearest_picture(&decoder.picture(), 64, 64, 64);
+        assert!(index == 2 && error < 100.0, "the reset showed picture {index} ({error})");
+    }
+
+    #[test]
+    fn changes_since_handed_add_up_until_the_latest_picture_is_handed_and_unknown_wins() {
+        let mut changes = ScreenChangesSinceHanded::default();
+        assert!(!changes.nothing_changed(), "nothing handed yet is unknown");
+        changes.note(Some(&[0, 0]));
+        assert!(!changes.nothing_changed(), "a map after an unknown start stays unknown");
+        changes.handed();
+        assert!(changes.nothing_changed(), "just handed: nothing since");
+        changes.note(Some(&[0, 0]));
+        assert!(changes.nothing_changed());
+        changes.note(Some(&[0, 4]));
+        changes.note(Some(&[1, 0]));
+        assert_eq!(changes.words.as_deref(), Some(&[1, 4][..]), "a picture skipped in between still counts");
+        changes.note(Some(&[0, 0]));
+        assert!(!changes.nothing_changed(), "a block that changed and came back is kept");
+        changes.handed();
+        changes.note(None);
+        assert!(!changes.nothing_changed(), "a picture without a map makes it unknown");
+        changes.note(Some(&[0, 0]));
+        assert!(!changes.nothing_changed());
+        changes.handed();
+        changes.note(Some(&[0, 0]));
+        changes.note(Some(&[0, 0, 0]));
+        assert!(!changes.nothing_changed(), "a map of another size makes it unknown");
+    }
+
+    /// 바뀐 블록이 없다고 알면 인코더를 부르지 않는다 — 계약을 어긴 그림(실제로는 다른 그림)을 줘도 "바뀌지 않음"이 나오는 것으로 확인한다.
+    /// 초기화 장 · 첫 화면 띠 · 모름은 늘 인코더를 부른다.
+    #[test]
+    fn a_picture_known_to_be_unchanged_never_reaches_the_encoder_but_resets_strips_and_unknowns_do() {
+        let (width, height) = (64u32, 64u32);
+        let mut encoder = ScreenEncoder::new(width, height, 1).unwrap();
+        let mut rate = ScreenRateControl::new(Instant::now());
+        let mut out = Vec::new();
+        let mut changes = ScreenChangesSinceHanded::default();
+        let first = pattern_picture(64, 64, 1);
+        let other = pattern_picture(64, 64, 2);
+        let mut hand = |bgra: &[u8], rows: u32, reset: bool, changes: &mut ScreenChangesSinceHanded, out: &mut Vec<u8>| {
+            encode_latest_picture(&mut encoder, &mut rate, out, 0, Instant::now(), bgra, (width, height), rows, reset, changes).unwrap().0
+        };
+        assert_eq!(hand(&first, height, false, &mut changes, &mut out), EncodedScreenFrame::Reset, "unknown: encoded");
+        changes.note(Some(&[0; 8]));
+        assert_eq!(hand(&other, height, false, &mut changes, &mut out), EncodedScreenFrame::Unchanged);
+        assert!(out.is_empty());
+        changes.note(Some(&[0; 8]));
+        assert_eq!(hand(&other, height, true, &mut changes, &mut out), EncodedScreenFrame::Reset, "a reset is always encoded");
+        changes.note(Some(&[0; 8]));
+        assert_eq!(hand(&first, 32, false, &mut changes, &mut out), EncodedScreenFrame::Difference, "a strip is always encoded");
+        changes.note(None);
+        assert_eq!(hand(&other, height, false, &mut changes, &mut out), EncodedScreenFrame::Difference, "unknown: encoded");
+    }
+
+    /// 바뀐 블록이 있다고 알면 그 지도가 인코더에 간다 — 실제 변화(블록 줄 5)를 빠뜨린 지도(블록 줄 0 만)를 주면 디버그 빌드의 인코더가 잡는다.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "changed outside the changed-block map")]
+    fn a_known_map_reaches_the_encoder() {
+        let (width, height) = (64u32, 64u32);
+        let mut encoder = ScreenEncoder::new(width, height, 1).unwrap();
+        let mut rate = ScreenRateControl::new(Instant::now());
+        let mut out = Vec::new();
+        let mut changes = ScreenChangesSinceHanded::default();
+        let mut picture = pattern_picture(64, 64, 1);
+        encode_latest_picture(&mut encoder, &mut rate, &mut out, 0, Instant::now(), &picture, (width, height), height, false, &mut changes).unwrap();
+        picture[(44 * 64 + 10) * 4] ^= 0x40;
+        changes.note(Some(&[1, 0, 0, 0, 0, 0, 0, 0]));
+        let _ = encode_latest_picture(&mut encoder, &mut rate, &mut out, 0, Instant::now(), &picture, (width, height), height, false, &mut changes);
+    }
+
+    /// 대본대로 그림을 내는 원본. `maps` 면 그림마다 직전 그림 대비 지도를 준다 — 대본이 "바뀜"이면 전부 1(같은 그림이어도 — 바뀌었다
+    /// 되돌아온 블록), 아니면 0.
+    struct NotingScreen {
+        script: Vec<(u8, bool)>,
+        calls: usize,
+        maps: bool,
+        current: Vec<u8>,
+    }
+
+    impl CaptureBgraSource for NotingScreen {
+        fn next_frame(&mut self, _wait_until: Instant) -> Result<Option<&[u8]>, i32> {
+            let Some(&(index, _)) = self.script.get(self.calls) else { return Ok(None) };
+            self.calls += 1;
+            self.current = pattern_picture(64, 64, index);
+            Ok(Some(&self.current))
+        }
+
+        fn next_frame_noting_changes(&mut self, wait_until: Instant, changes: &mut ScreenChangesSinceHanded) -> Result<Option<&[u8]>, i32> {
+            if !self.maps {
+                let frame = self.next_frame(wait_until)?;
+                if frame.is_some() {
+                    changes.note(None);
+                }
+                return Ok(frame);
+            }
+            let Some(&(_, changed)) = self.script.get(self.calls) else { return Ok(None) };
+            // 64x64 = 블록 8x8, 블록 줄마다 단어 하나
+            changes.note(Some(&[if changed { 0xFF } else { 0 }; 8]));
+            self.next_frame(wait_until)
+        }
+    }
+
+    /// 문 G1 의 루프 쪽: 지도를 주는 원본(바뀐 것 없는 장은 인코더를 건너뛰고, 바뀐 장은 지도를 인코더에 넘김)과 지도를 모르는 원본(늘 전부
+    /// 견줌)이 같은 장 열을 낸다.
+    /// 바뀐 장이 요청 없이 낼 수 있는 장 수 안이라 몫 · 시각에 흔들리지 않는다.
+    #[test]
+    fn skipping_the_encoder_for_unchanged_pictures_sends_the_same_frames() {
+        let script = vec![(1, true), (1, false), (1, false), (2, true), (2, false), (2, true), (3, true), (3, false), (1, true), (1, false)];
+        let run = |maps: bool| {
+            let (to_child, incoming) = mpsc::channel::<Vec<u8>>();
+            let output = SharedOutput::default();
+            let mut source = NotingScreen { script: script.clone(), calls: 0, maps, current: Vec::new() };
+            let looped = {
+                let output = output.clone();
+                std::thread::spawn(move || {
+                    let code = run_screen_codec_capture(&mut source, &request(64, 64), ChannelReader { incoming, pending: Vec::new() }, output);
+                    (code, source.calls)
+                })
+            };
+            wait_for_frames(&output, 4);
+            std::thread::sleep(Duration::from_millis(300));
+            drop(to_child);
+            let (code, calls) = looped.join().unwrap();
+            assert_eq!(code, CAPTURE_EXIT_OK);
+            assert_eq!(calls, script.len(), "maps={maps}: the whole script was read");
+            frames(&items(&output))
+        };
+        let with_maps = run(true);
+        assert_eq!(with_maps.len(), 4, "pictures 1, 2, 3, 1");
+        assert_eq!(with_maps, run(false));
     }
 
     fn decode_all(decoder: &mut ScreenDecoder, frames: &[(bool, Vec<u8>)]) {

@@ -16,6 +16,8 @@
 //! 않고 캡쳐 실행마다 주입을 걸고 푼다. 환경은 앱을 띄울 때 정해져 세션 중에 못 바꾼다.
 //!
 //! 인코더 참조를 어긋나게 하는 주입(올바른 비트열인데 복원이 어긋남)은 코덱 크레이트 안을 고쳐야 해서 아직 없다.
+//!
+//! 같은 까닭(출하 판에 없어야 하는 실기용 스위치)으로 Windows GPU 변화 지도의 개발 스위치 둘도 여기 둔다 — 아래 `CHANGE_MAP_*_ENV`.
 
 use std::path::{Path, PathBuf};
 
@@ -156,6 +158,25 @@ pub(crate) fn capture_program_for_fault(program: &Path, encoder_name: &str, faul
         return program.with_file_name("gpv-fault-injection-no-such-capture-child");
     }
     program.to_path_buf()
+}
+
+/// DXGI 캡쳐의 GPU 변화 지도를 소프트웨어 어댑터(WARP — GPU 없는 VM)에서도 켠다(값 1). VM 실기에서 실제 화면 복제 · 커서 · 크기 조정 길을
+/// 지나는 지도를 보려는 것이다 — 출하 판은 소프트웨어 어댑터에서 늘 끈다(capture_dxgi_change_map.rs).
+#[cfg(windows)]
+pub(crate) const CHANGE_MAP_FORCE_ENV: &str = "GPV_REMOTE_CHANGE_MAP_FORCE";
+/// GPU 변화 지도로 읽은 장을 장마다 감사한다(값 1) — 통째 되읽기와 거울이 어긋나면 로그 한 줄이 남고 그 프로세스의 GPU 길이 꺼진다.
+/// 실기에서 실제 화면 복제 길의 어긋남을 센다.
+#[cfg(windows)]
+pub(crate) const CHANGE_MAP_AUDIT_EVERY_FRAME_ENV: &str = "GPV_REMOTE_CHANGE_MAP_AUDIT_EVERY_FRAME";
+
+/// 위 두 스위치 하나가 켜졌는지(값이 정확히 1). 켜졌으면 한 줄 남긴다 — 걸린 줄 모르고 잰 숫자가 헛것이 되지 않게.
+#[cfg(windows)]
+pub(crate) fn change_map_switch_is_on(name: &str) -> bool {
+    let on = std::env::var(name).is_ok_and(|value| value == "1");
+    if on {
+        agent_log!("capture: {name}=1 (development switch)");
+    }
+    on
 }
 
 #[cfg(test)]

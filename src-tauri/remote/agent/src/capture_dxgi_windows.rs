@@ -32,11 +32,13 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
 
+use crate::capture_dxgi_change_map::{dxgi_change_map_refusal, read_frame_through_change_map, DxgiChangeMap};
 use crate::capture_frame_scale::BgraBoxScaler;
 use crate::native_capture::{
     CaptureBgraSource, NativeCaptureArgs, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED,
     CAPTURE_EXIT_SOURCE_OPEN_FAILED,
 };
+use crate::screen_codec_capture::ScreenChangesSinceHanded;
 
 /// `DXGI_ERROR_ACCESS_LOST`(모드 변경 · 전체 화면 앱 · 데스크톱 전환) 뒤 다시 복제해 보는 횟수와 간격. 데스크톱이 보안 데스크톱으로
 /// 넘어간 것이면 계속 거부된다 — 그때는 끝내고 감독 루프가 데스크톱이 돌아오기를 기다린다.
@@ -293,7 +295,7 @@ fn dxgi_cursor_shape(image: &DxgiCursorImage, hot_spot: (i32, i32)) -> Option<gp
 
 // ───────────────────────── Desktop Duplication ─────────────────────────
 
-fn log_dxgi_failure(what: &str, error: &windows::core::Error) {
+pub(crate) fn log_dxgi_failure(what: &str, error: &windows::core::Error) {
     // windows::core::Error 의 Display 가 HRESULT 를 같이 적는다.
     agent_log!("capture: {what} failed: {error}");
 }
@@ -482,6 +484,9 @@ struct DxgiDesktopDuplication {
     surface: (u32, u32),
     rotation: DxgiSurfaceRotation,
     adapter_luid: LUID,
+    /// 벤더 · 장치 번호와 DXGI_ADAPTER_FLAG — GPU 변화 지도를 켤지 정한다(`dxgi_change_map_refusal`).
+    adapter_id: (u32, u32),
+    adapter_flags: u32,
     /// 권한 입력 중계가 띄운 SYSTEM 캡쳐 자식이다 — 보안 데스크톱 · 잠금 화면에서도 미리 끝내지 않는다(부록 D-7).
     runs_as_system: bool,
     /// SYSTEM 캡쳐를 열 때 세션이 잠겨 있었다(`dxgi_idle_end`). 사용자 토큰 캡쳐는 쓰지 않는다.
@@ -498,7 +503,7 @@ struct DxgiDesktopDuplication {
     cursor_region: Vec<u8>,
 }
 
-fn create_dxgi_texture(device: &ID3D11Device, (width, height): (u32, u32), format: DXGI_FORMAT, usage: D3D11_USAGE, bind: D3D11_BIND_FLAG, cpu_read: bool) -> windows::core::Result<ID3D11Texture2D> {
+pub(crate) fn create_dxgi_texture(device: &ID3D11Device, (width, height): (u32, u32), format: DXGI_FORMAT, usage: D3D11_USAGE, bind: D3D11_BIND_FLAG, cpu_read: bool) -> windows::core::Result<ID3D11Texture2D> {
     let description = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
@@ -525,7 +530,7 @@ impl DxgiDesktopDuplication {
         };
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(|error| open_failed("CreateDXGIFactory1", error))?;
         let adapter = unsafe { factory.EnumAdapters1(adapter_index) }.map_err(|error| open_failed(&format!("display adapter {adapter_index}"), error))?;
-        let adapter_luid = unsafe { adapter.GetDesc1() }.map_err(|error| open_failed(&format!("describing display adapter {adapter_index}"), error))?.AdapterLuid;
+        let adapter_description = unsafe { adapter.GetDesc1() }.map_err(|error| open_failed(&format!("describing display adapter {adapter_index}"), error))?;
         let output: IDXGIOutput1 = unsafe { adapter.EnumOutputs(output_index) }
             .and_then(|output| output.cast())
             .map_err(|error| open_failed(&format!("output {output_index} of display adapter {adapter_index}"), error))?;
@@ -596,7 +601,9 @@ impl DxgiDesktopDuplication {
             composed,
             surface,
             rotation,
-            adapter_luid,
+            adapter_luid: adapter_description.AdapterLuid,
+            adapter_id: (adapter_description.VendorId, adapter_description.DeviceId),
+            adapter_flags: adapter_description.Flags,
             runs_as_system,
             system_locked_at_open,
             idle_checked_at: Instant::now(),
@@ -766,6 +773,17 @@ impl DxgiDesktopDuplication {
         Err(dxgi_exit_code_for(error.code(), CAPTURE_EXIT_SOURCE_CHANGED))
     }
 
+    fn composed_texture(&self) -> DxgiComposedTexture {
+        DxgiComposedTexture {
+            device: self.device.clone(),
+            context: self.context.clone(),
+            texture: self.composed.clone(),
+            surface: self.surface,
+            rotation: self.rotation,
+            has_video_processor: self.has_video_processor,
+        }
+    }
+
     /// `composed` = 지금 화면 + 커서. 커서 사각형만 CPU 로 읽어 섞고 되올린다 — 셰이더(HLSL 컴파일 의존)를 쓰지 않는다(§3.1).
     fn compose(&mut self) -> Result<(), i32> {
         unsafe { self.context.CopyResource(&self.composed, &self.screen) };
@@ -785,7 +803,7 @@ impl DxgiDesktopDuplication {
         self.cursor_region.resize(row_bytes * size.1 as usize, 0);
         unsafe {
             self.context.CopySubresourceRegion(staging, 0, 0, 0, 0, &self.screen, 0, Some(&region_box));
-            read_dxgi_staging_rows(&self.context, staging, row_bytes, size.1 as usize, &mut self.cursor_region)?;
+            read_staging_boxes(&self.context, staging, &[dxgi_whole_box(size)], &mut self.cursor_region, row_bytes).map_err(dxgi_staging_read_failed)?;
         }
         blend_dxgi_cursor_into_region(&mut self.cursor_region, rect, self.surface, self.rotation, cursor, self.pointer.at);
         unsafe { self.context.UpdateSubresource(&self.composed, 0, Some(&region_box), self.cursor_region.as_ptr().cast(), row_bytes as u32, 0) };
@@ -793,16 +811,43 @@ impl DxgiDesktopDuplication {
     }
 }
 
-/// 스테이징 텍스처의 왼쪽 위 `rows` 줄 × `row_bytes` 를 `into` 로 빽빽하게 옮긴다(드라이버의 행 간격은 더 넓을 수 있다).
-unsafe fn read_dxgi_staging_rows(context: &ID3D11DeviceContext, staging: &ID3D11Texture2D, row_bytes: usize, rows: usize, into: &mut [u8]) -> Result<(), i32> {
+/// `composed` 와 그것을 만든 장치 — 비디오 프로세서와 CPU 읽기(`DxgiFrameReader`)가 받는다. 시험은 화면을 복제하지 않고 합성 텍스처로 만든다.
+struct DxgiComposedTexture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    surface: (u32, u32),
+    rotation: DxgiSurfaceRotation,
+    has_video_processor: bool,
+}
+
+pub(crate) fn dxgi_whole_box((width, height): (u32, u32)) -> D3D11_BOX {
+    D3D11_BOX { left: 0, top: 0, front: 0, right: width, bottom: height, back: 1 }
+}
+
+/// 32비트 화소 버퍼를 바이트로 — 스테이징 읽기가 이 꼴로 쓴다.
+pub(crate) fn dxgi_pixel_bytes_mut(pixels: &mut [u32]) -> &mut [u8] {
+    // SAFETY: 길이는 화소 수 × 4 이고 u32 은 어느 바이트 배치든 유효하다.
+    unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4) }
+}
+
+fn dxgi_staging_read_failed(error: windows::core::Error) -> i32 {
+    log_dxgi_failure("mapping a staging texture", &error);
+    CAPTURE_EXIT_ENCODE_FAILED
+}
+
+/// 스테이징 텍스처의 상자들을 `into`(행 간격 `into_row_bytes`, BGRA)의 같은 자리로 옮긴다. 드라이버의 행 간격은 더 넓을 수 있고, 상자의
+/// 시작은 줄 첫머리가 아니다(`RowPitch × y + 4 × x`). 상자는 텍스처와 `into` 안에 있어야 한다.
+pub(crate) unsafe fn read_staging_boxes(context: &ID3D11DeviceContext, staging: &ID3D11Texture2D, boxes: &[D3D11_BOX], into: &mut [u8], into_row_bytes: usize) -> windows::core::Result<()> {
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    if let Err(error) = context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
-        log_dxgi_failure("mapping a staging texture", &error);
-        return Err(CAPTURE_EXIT_ENCODE_FAILED);
-    }
-    for row in 0..rows {
-        let source = std::slice::from_raw_parts((mapped.pData as *const u8).add(row * mapped.RowPitch as usize), row_bytes);
-        into[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(source);
+    context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+    for region in boxes {
+        let (left, row_bytes) = (region.left as usize * 4, (region.right - region.left) as usize * 4);
+        for y in region.top as usize..region.bottom as usize {
+            let source = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize + left), row_bytes);
+            let start = y * into_row_bytes + left;
+            into[start..start + row_bytes].copy_from_slice(source);
+        }
     }
     context.Unmap(staging, 0);
     Ok(())
@@ -820,19 +865,19 @@ struct DxgiVideoProcessor {
 }
 
 impl DxgiVideoProcessor {
-    fn open(duplication: &DxgiDesktopDuplication, output_size: (u32, u32), fps: u32, output_format: DXGI_FORMAT) -> Result<Self, i32> {
+    fn open(picture: &DxgiComposedTexture, output_size: (u32, u32), fps: u32, output_format: DXGI_FORMAT) -> Result<Self, i32> {
         let failed = |what: &str, error: windows::core::Error| {
             log_dxgi_failure(what, &error);
             CAPTURE_EXIT_SOURCE_OPEN_FAILED
         };
-        let video_device: ID3D11VideoDevice = duplication.device.cast().map_err(|error| failed("ID3D11VideoDevice", error))?;
-        let video_context: ID3D11VideoContext = duplication.context.cast().map_err(|error| failed("ID3D11VideoContext", error))?;
+        let video_device: ID3D11VideoDevice = picture.device.cast().map_err(|error| failed("ID3D11VideoDevice", error))?;
+        let video_context: ID3D11VideoContext = picture.context.cast().map_err(|error| failed("ID3D11VideoContext", error))?;
         let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
-            InputWidth: duplication.surface.0,
-            InputHeight: duplication.surface.1,
+            InputWidth: picture.surface.0,
+            InputHeight: picture.surface.1,
             OutputFrameRate: rate,
             OutputWidth: output_size.0,
             OutputHeight: output_size.1,
@@ -844,11 +889,11 @@ impl DxgiVideoProcessor {
             agent_log!("capture: the video processor of this adapter cannot turn BGRA into {output_format:?}");
             return Err(CAPTURE_EXIT_SOURCE_OPEN_FAILED);
         }
-        if duplication.rotation != DxgiSurfaceRotation::Identity {
+        if picture.rotation != DxgiSurfaceRotation::Identity {
             let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
             unsafe { enumerator.GetVideoProcessorCaps(&mut caps) }.map_err(|error| failed("GetVideoProcessorCaps", error))?;
             if caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32 == 0 {
-                agent_log!("capture: this output is rotated {:?} and the adapter's video processor cannot rotate", duplication.rotation);
+                agent_log!("capture: this output is rotated {:?} and the adapter's video processor cannot rotate", picture.rotation);
                 return Err(CAPTURE_EXIT_SOURCE_OPEN_FAILED);
             }
         }
@@ -862,8 +907,8 @@ impl DxgiVideoProcessor {
             // 자동 처리(잡음 제거 · 경계 강화 등)가 글자를 뭉갠다.
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             video_context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-            if duplication.rotation != DxgiSurfaceRotation::Identity {
-                video_context.VideoProcessorSetStreamRotation(&processor, 0, true, duplication.rotation.video_processor_rotation());
+            if picture.rotation != DxgiSurfaceRotation::Identity {
+                video_context.VideoProcessorSetStreamRotation(&processor, 0, true, picture.rotation.video_processor_rotation());
             }
         }
         let input_description = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -872,7 +917,7 @@ impl DxgiVideoProcessor {
             Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
         };
         let mut input_view = None;
-        unsafe { video_device.CreateVideoProcessorInputView(&duplication.composed, &enumerator, &input_description, Some(&mut input_view)) }
+        unsafe { video_device.CreateVideoProcessorInputView(&picture.texture, &enumerator, &input_description, Some(&mut input_view)) }
             .map_err(|error| failed("CreateVideoProcessorInputView", error))?;
         let input_view = input_view.ok_or(CAPTURE_EXIT_SOURCE_OPEN_FAILED)?;
         Ok(Self { video_device, video_context, enumerator, processor, input_view })
@@ -958,7 +1003,7 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
         agent_log!("capture: display adapter {adapter_index} has no video processor — no hardware H.264 here");
         return Err(CAPTURE_EXIT_ENCODER_OPEN_FAILED);
     }
-    let processor = DxgiVideoProcessor::open(&duplication, output_size, request.fps, DXGI_FORMAT_NV12)?;
+    let processor = DxgiVideoProcessor::open(&duplication.composed_texture(), output_size, request.fps, DXGI_FORMAT_NV12)?;
     let mut ring = Vec::with_capacity(DXGI_NV12_RING_SLOTS);
     for _ in 0..DXGI_NV12_RING_SLOTS {
         let texture = create_dxgi_texture(&duplication.device, output_size, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, false).map_err(|error| {
@@ -1047,12 +1092,7 @@ fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, reques
 /// 프로세서가 없는 장치(GPU 없는 PC)에서만 CPU 가 한다.
 pub(crate) struct DxgiBgraSource {
     duplication: DxgiDesktopDuplication,
-    scaler: DxgiBgraScaler,
-    /// CPU 축소면 복제 표면 크기, 그 밖은 내보낼 크기.
-    staging: ID3D11Texture2D,
-    staging_size: (u32, u32),
-    /// 스테이징에서 읽은 화소(u32 하나 = 한 점 — CPU 축소기가 그 단위로 받는다).
-    staged: Vec<u32>,
+    reader: DxgiFrameReader,
 }
 
 enum DxgiBgraScaler {
@@ -1063,67 +1103,186 @@ enum DxgiBgraScaler {
     Cpu(BgraBoxScaler, Vec<u32>),
 }
 
-impl DxgiBgraSource {
-    pub(crate) fn open(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs) -> Result<Self, i32> {
-        let output_size = (request.width, request.height);
-        let duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size, !request.no_cursor)?;
+/// `composed` 를 내보낼 크기로 바꿔 CPU 로 읽어 내는 쪽. 복제와 떼어 둔다 — 시험이 합성 텍스처를 `composed` 자리에 먹여 실제 읽기 코드를
+/// 화면 복제 없이 돈다.
+struct DxgiFrameReader {
+    context: ID3D11DeviceContext,
+    composed: ID3D11Texture2D,
+    scaler: DxgiBgraScaler,
+    /// CPU 축소면 복제 표면 크기, 그 밖은 내보낼 크기.
+    staging: ID3D11Texture2D,
+    staging_size: (u32, u32),
+    /// 스테이징에서 읽은 화소(u32 하나 = 한 점 — CPU 축소기가 그 단위로 받는다). GPU 변화 지도가 켜져 있으면 바뀐 띠만 고쳐 쓰는 화면 거울이다.
+    staged: Vec<u32>,
+    /// GPU 변화 지도(화면 코덱일 때만) — None 이면 장마다 통째로 되읽는다. 실행 중 오류가 나면 None 으로 떨어져 이 프로세스 끝까지 그대로다.
+    change_map: Option<DxgiChangeMap>,
+    /// 마지막 `read` 를 GPU 변화 지도로 읽었다 — 그 지도가 직전에 읽은 장 대비 이 장의 변화다.
+    mapped: bool,
+}
+
+impl DxgiFrameReader {
+    /// 돌려주는 둘째 값 = GPU 변화 지도를 켰는지, 못 켰으면 그 까닭(`want_change_map` 이 false 면 늘 Err 가 아니라 무시해도 되는 Ok 다).
+    fn open(picture: DxgiComposedTexture, output_size: (u32, u32), fps: u32, want_change_map: bool) -> Result<(Self, Result<(), String>), i32> {
         let texture = |size, usage, bind, cpu_read, what: &str| {
-            create_dxgi_texture(&duplication.device, size, DXGI_FORMAT_B8G8R8A8_UNORM, usage, bind, cpu_read).map_err(|error| {
+            create_dxgi_texture(&picture.device, size, DXGI_FORMAT_B8G8R8A8_UNORM, usage, bind, cpu_read).map_err(|error| {
                 log_dxgi_failure(what, &error);
                 CAPTURE_EXIT_SOURCE_OPEN_FAILED
             })
         };
-        let unrotated = duplication.rotation == DxgiSurfaceRotation::Identity;
-        let scaler = if output_size == duplication.surface && unrotated {
+        let mut change_map_off = Ok(());
+        let unrotated = picture.rotation == DxgiSurfaceRotation::Identity;
+        let mut scaler = if output_size == picture.surface && unrotated {
             DxgiBgraScaler::None
-        } else if duplication.has_video_processor {
-            let processor = DxgiVideoProcessor::open(&duplication, output_size, request.fps, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-            let scaled = texture(output_size, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, false, "the scaled BGRA texture")?;
-            let view = processor.output_view(&scaled)?;
+        } else if picture.has_video_processor {
+            let processor = DxgiVideoProcessor::open(&picture, output_size, fps, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+            // 셰이더가 읽을 SRV 바인드는 GPU 길일 때만 — 비디오 프로세서 출력 뷰가 그 바인드를 거절하는 드라이버에서 지금 길까지 열기에
+            // 실패하면 안 된다. 거절되면 바인드 없이 다시 만들고 GPU 길을 끈다.
+            let readable = want_change_map.then(|| {
+                let scaled = create_dxgi_texture(&picture.device, output_size, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, false)
+                    .map_err(|error| format!("a shader-readable scaled texture could not be made: {error}"))?;
+                // 실패는 output_view 가 HRESULT 와 함께 로그에 남겼다
+                let view = processor.output_view(&scaled).map_err(|_| "the video processor output cannot be read by a shader".to_string())?;
+                Ok::<_, String>((scaled, view))
+            });
+            let (scaled, view) = match readable {
+                Some(Ok(readable)) => readable,
+                refused => {
+                    if let Some(Err(why)) = refused {
+                        change_map_off = Err(why);
+                    }
+                    let scaled = texture(output_size, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, false, "the scaled BGRA texture")?;
+                    let view = processor.output_view(&scaled)?;
+                    (scaled, view)
+                }
+            };
             DxgiBgraScaler::Gpu(processor, scaled, view)
         } else if unrotated {
-            let (width, height) = duplication.surface;
+            let (width, height) = picture.surface;
             DxgiBgraScaler::Cpu(BgraBoxScaler::new(width, height, output_size.0, output_size.1), vec![0; output_size.0 as usize * output_size.1 as usize])
         } else {
             // ponytail: CPU 경로는 돌리지 않는다 — GPU 없는 PC 에 세로로 돌린 모니터가 나오면 축소 앞에 회전을 넣는다.
-            agent_log!("capture: this output is rotated {:?} and the adapter has no video processor to turn it", duplication.rotation);
+            agent_log!("capture: this output is rotated {:?} and the adapter has no video processor to turn it", picture.rotation);
             return Err(CAPTURE_EXIT_SOURCE_OPEN_FAILED);
         };
-        let staging_size = if matches!(scaler, DxgiBgraScaler::Cpu(..)) { duplication.surface } else { output_size };
+        let staging_size = if matches!(scaler, DxgiBgraScaler::Cpu(..)) { picture.surface } else { output_size };
         let staging = texture(staging_size, D3D11_USAGE_STAGING, D3D11_BIND_FLAG(0), true, "the BGRA staging texture")?;
         let staged = vec![0; staging_size.0 as usize * staging_size.1 as usize];
-        Ok(Self { duplication, scaler, staging, staging_size, staged })
+        let mut change_map = None;
+        if want_change_map && change_map_off.is_ok() {
+            // 견주는 것은 CPU 가 되읽는 바로 그 텍스처다(줄였으면 줄인 것) — 비디오 프로세서의 출력이 흔들려도 지금 길과 같은 화소를 받는다.
+            let current = match &scaler {
+                DxgiBgraScaler::Gpu(_, scaled, _) => scaled,
+                DxgiBgraScaler::None | DxgiBgraScaler::Cpu(..) => &picture.texture,
+            };
+            match DxgiChangeMap::open_checked(&picture.device, &picture.context, current, staging_size) {
+                Ok(map) => change_map = Some(map),
+                Err(why) => {
+                    change_map_off = Err(why);
+                    if let DxgiBgraScaler::Gpu(processor, _, _) = scaler {
+                        let scaled = texture(output_size, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, false, "the scaled BGRA texture")?;
+                        let view = processor.output_view(&scaled)?;
+                        scaler = DxgiBgraScaler::Gpu(processor, scaled, view);
+                    }
+                }
+            }
+        }
+        Ok((Self { context: picture.context, composed: picture.texture, scaler, staging, staging_size, staged, change_map, mapped: false }, change_map_off))
+    }
+
+    /// `composed` 의 지금 그림을 내보낼 크기의 BGRA(행 간격 = 폭 × 4)로. GPU 변화 지도가 켜져 있으면 바뀐 띠만 되읽어 거울을 고친다 — 돌려주는
+    /// rgb 는 통째로 되읽은 것과 화소까지 같다(알파는 띠 밖에서 묵은 값일 수 있다 — 화면 코덱은 알파를 버린다).
+    fn read(&mut self) -> Result<&[u8], i32> {
+        let current = match &self.scaler {
+            DxgiBgraScaler::Gpu(processor, scaled, view) => {
+                processor.convert(view)?;
+                scaled
+            }
+            DxgiBgraScaler::None | DxgiBgraScaler::Cpu(..) => &self.composed,
+        };
+        self.mapped = read_frame_through_change_map(&self.context, &mut self.change_map, current, &self.staging, self.staging_size, &mut self.staged)?;
+        if let DxgiBgraScaler::Cpu(scaler, scaled) = &mut self.scaler {
+            scaler.scale(&self.staged, scaled);
+        }
+        Ok(self.pixels())
+    }
+
+    fn pixels(&self) -> &[u8] {
+        let pixels: &[u32] = match &self.scaler {
+            DxgiBgraScaler::Cpu(_, scaled) => scaled,
+            DxgiBgraScaler::None | DxgiBgraScaler::Gpu(..) => &self.staged,
+        };
+        // SAFETY: u32 화소를 바이트로 읽기만 한다 — 길이는 화소 수 × 4.
+        unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) }
+    }
+
+    /// 마지막으로 읽은 장이 그 앞에 읽은 장 대비 바뀌었을 수 있는 8x8 블록(내보낼 크기 기준) — 지도로 읽은 장만. CPU 축소는 지도가 줄이기 전
+    /// 표면 크기라 내보낼 크기의 블록으로 옮길 수 없다(그 갈래는 GPU 길이 꺼지는 장치에서만 생긴다).
+    fn changed_blocks(&self) -> Option<&[u32]> {
+        if !self.mapped || matches!(self.scaler, DxgiBgraScaler::Cpu(..)) {
+            return None;
+        }
+        self.change_map.as_ref().map(DxgiChangeMap::words)
+    }
+}
+
+impl DxgiBgraSource {
+    /// 새 그림이 있으면 읽어 둔다(true).
+    fn grab(&mut self, wait_until: Instant) -> Result<bool, i32> {
+        // 초기화를 청한 뒤에는 DXGI 갱신이 없어도 통째로 읽어 낸다 — 거울이 틀어졌어도 [새로 고침]이 낫게(첫 그림 전에는 낼 것이 없다)
+        let whole_read = self.reader.change_map.as_ref().is_some_and(DxgiChangeMap::whole_read_pending) && self.duplication.has_picture;
+        if !self.duplication.wait_for_change(wait_until)? && !whole_read {
+            return Ok(false);
+        }
+        self.duplication.compose()?;
+        self.reader.read()?;
+        Ok(true)
+    }
+
+    /// `with_change_map` = 화면 코덱 실행이다(GPU 변화 지도를 써 볼 수 있다). 알파까지 받는 손님(mf-sw · 축소 화면)은 false.
+    pub(crate) fn open(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs, with_change_map: bool) -> Result<Self, i32> {
+        let output_size = (request.width, request.height);
+        let duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size, !request.no_cursor)?;
+        let (vendor, device) = duplication.adapter_id;
+        #[cfg_attr(not(feature = "remote-fault-injection"), allow(unused_mut))]
+        let mut refusal = dxgi_change_map_refusal(with_change_map, vendor, duplication.adapter_flags);
+        #[cfg(feature = "remote-fault-injection")]
+        if with_change_map && crate::capture_fault_injection::change_map_switch_is_on(crate::capture_fault_injection::CHANGE_MAP_FORCE_ENV) {
+            refusal = None;
+        }
+        #[cfg_attr(not(feature = "remote-fault-injection"), allow(unused_mut))]
+        let (mut reader, opened) = DxgiFrameReader::open(duplication.composed_texture(), output_size, request.fps, refusal.is_none())?;
+        #[cfg(feature = "remote-fault-injection")]
+        if let Some(change_map) = reader.change_map.as_mut().filter(|_| crate::capture_fault_injection::change_map_switch_is_on(crate::capture_fault_injection::CHANGE_MAP_AUDIT_EVERY_FRAME_ENV)) {
+            change_map.audit_every_frame();
+        }
+        if with_change_map {
+            match refusal.map(str::to_string).map_or(opened, Err) {
+                Ok(()) => agent_log!("capture: change map on the GPU: on (adapter {vendor:04x}:{device:04x})"),
+                Err(why) => agent_log!("capture: change map on the GPU: off (adapter {vendor:04x}:{device:04x}: {why})"),
+            }
+        }
+        Ok(Self { duplication, reader })
     }
 }
 
 impl CaptureBgraSource for DxgiBgraSource {
     // 부르지 않는 동안의 변화는 잃지 않는다 — DXGI 가 AcquireNextFrame 사이의 갱신을 쌓아 두고 `take_frame` 이 화면 전체를 복사한다(gsc 가 몫을 기다리는 동안).
     fn next_frame(&mut self, wait_until: Instant) -> Result<Option<&[u8]>, i32> {
-        if !self.duplication.wait_for_change(wait_until)? {
+        Ok(self.grab(wait_until)?.then(|| self.reader.pixels()))
+    }
+
+    fn next_frame_noting_changes(&mut self, wait_until: Instant, changes: &mut ScreenChangesSinceHanded) -> Result<Option<&[u8]>, i32> {
+        if !self.grab(wait_until)? {
             return Ok(None);
         }
-        self.duplication.compose()?;
-        let context = &self.duplication.context;
-        match &self.scaler {
-            DxgiBgraScaler::Gpu(processor, scaled, view) => {
-                processor.convert(view)?;
-                unsafe { context.CopyResource(&self.staging, scaled) };
-            }
-            DxgiBgraScaler::None | DxgiBgraScaler::Cpu(..) => unsafe { context.CopyResource(&self.staging, &self.duplication.composed) },
+        changes.note(self.reader.changed_blocks());
+        Ok(Some(self.reader.pixels()))
+    }
+
+    fn read_whole_next(&mut self) {
+        if let Some(change_map) = self.reader.change_map.as_mut() {
+            change_map.read_whole_next();
         }
-        let (row_bytes, rows) = (self.staging_size.0 as usize * 4, self.staging_size.1 as usize);
-        // SAFETY: u32 화소 버퍼를 바이트로 채운다 — 길이는 화소 수 × 4 이고 u32 은 어느 바이트 배치든 유효하다.
-        let staged_bytes = unsafe { std::slice::from_raw_parts_mut(self.staged.as_mut_ptr().cast::<u8>(), self.staged.len() * 4) };
-        unsafe { read_dxgi_staging_rows(context, &self.staging, row_bytes, rows, staged_bytes)? };
-        let pixels: &[u32] = match &mut self.scaler {
-            DxgiBgraScaler::Cpu(scaler, scaled) => {
-                scaler.scale(&self.staged, scaled);
-                scaled
-            }
-            DxgiBgraScaler::None | DxgiBgraScaler::Gpu(..) => &self.staged,
-        };
-        // SAFETY: u32 화소를 바이트로 읽기만 한다 — 길이는 화소 수 × 4.
-        Ok(Some(unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) }))
     }
 
     fn take_cursor_shape(&mut self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
@@ -1132,298 +1291,5 @@ impl CaptureBgraSource for DxgiBgraSource {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ROTATIONS: [DxgiSurfaceRotation; 4] = [DxgiSurfaceRotation::Identity, DxgiSurfaceRotation::Clockwise90, DxgiSurfaceRotation::Clockwise180, DxgiSurfaceRotation::Clockwise270];
-
-    fn bgra_pixels(region: &[u8]) -> Vec<[u8; 3]> {
-        region.chunks(4).map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect()
-    }
-
-    #[test]
-    fn surface_and_desktop_coordinates_map_back_and_forth_for_every_rotation() {
-        let surface = (5, 3);
-        for rotation in ROTATIONS {
-            let (desktop_width, desktop_height) = rotation.desktop_size(surface);
-            let mut seen = std::collections::HashSet::new();
-            for y in 0..surface.1 {
-                for x in 0..surface.0 {
-                    let desktop = dxgi_surface_to_desktop((x, y), surface, rotation);
-                    assert!(desktop.0 < desktop_width && desktop.1 < desktop_height, "{rotation:?} {x},{y} -> {desktop:?}");
-                    assert_eq!(dxgi_desktop_to_surface(desktop, surface, rotation), (x, y), "{rotation:?}");
-                    seen.insert(desktop);
-                }
-            }
-            assert_eq!(seen.len(), 15, "{rotation:?} is not a one-to-one mapping");
-        }
-        // 시계 방향 90도: 표면의 윗줄이 데스크톱의 오른쪽 열이 된다(왼쪽 끝이 위로)
-        assert_eq!(dxgi_surface_to_desktop((0, 0), surface, DxgiSurfaceRotation::Clockwise90), (2, 0));
-        assert_eq!(dxgi_surface_to_desktop((4, 0), surface, DxgiSurfaceRotation::Clockwise90), (2, 4));
-        assert_eq!(dxgi_surface_to_desktop((0, 0), surface, DxgiSurfaceRotation::Clockwise270), (0, 4));
-    }
-
-    #[test]
-    fn an_idle_system_capture_ends_when_its_desktop_or_the_session_lock_changes() {
-        let never = || -> bool { panic!("this probe must not be read") };
-        // Win+L: 데스크톱 이름은 Default 그대로인데 잠겼다 → 다시 띄운다(원본 탓 23 — 감독이 실패로 세지 않는다)
-        let end = dxgi_idle_end(true, false, || false, || true, never);
-        assert_eq!(end, Some(DxgiIdleEnd::LockChanged { locked: true }));
-        assert_eq!(end.unwrap().exit_code(), CAPTURE_EXIT_SOURCE_CHANGED);
-        // 잠긴 채 연 캡쳐(다시 띄운 뒤)는 잠긴 동안 그대로 — 되풀이해 다시 뜨지 않는다. 풀리면 다시 띄운다
-        assert_eq!(dxgi_idle_end(true, true, || false, || true, never), None);
-        assert_eq!(dxgi_idle_end(true, true, || false, || false, never), Some(DxgiIdleEnd::LockChanged { locked: false }));
-        assert_eq!(dxgi_idle_end(true, false, || false, || false, never), None);
-        // 데스크톱 전환이 먼저다(잠김은 재지 않는다)
-        assert_eq!(dxgi_idle_end(true, false, || true, never, never), Some(DxgiIdleEnd::DesktopLeft));
-        assert_eq!(DxgiIdleEnd::DesktopLeft.exit_code(), CAPTURE_EXIT_SOURCE_CHANGED);
-    }
-
-    #[test]
-    fn an_idle_user_capture_ends_only_when_the_screen_is_unavailable() {
-        let never = || -> bool { panic!("this probe must not be read") };
-        assert_eq!(dxgi_idle_end(false, false, never, never, || false), None);
-        let end = dxgi_idle_end(false, false, never, never, || true);
-        assert_eq!(end, Some(DxgiIdleEnd::ScreenUnavailable));
-        assert_eq!(end.unwrap().exit_code(), CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
-    }
-
-    #[test]
-    fn the_idle_check_runs_at_most_every_interval_whatever_the_wait_returned() {
-        let start = Instant::now();
-        assert!(!dxgi_idle_check_is_due(start, start));
-        assert!(!dxgi_idle_check_is_due(start, start + DXGI_IDLE_CHECK_INTERVAL - Duration::from_millis(1)));
-        assert!(dxgi_idle_check_is_due(start, start + DXGI_IDLE_CHECK_INTERVAL));
-        // 시계가 뒤로 읽혀도(다른 스레드의 Instant) 재지 않을 뿐 터지지 않는다
-        assert!(!dxgi_idle_check_is_due(start + DXGI_IDLE_CHECK_INTERVAL, start));
-        // 전환 뒤 2초 안에 다시 띄우려면 간격이 1초를 넘으면 안 된다
-        assert!(DXGI_IDLE_CHECK_INTERVAL <= Duration::from_secs(1));
-    }
-
-    #[test]
-    fn the_idle_diagnosis_reports_once_an_interval_what_came_without_a_picture() {
-        let start = Instant::now();
-        let mut idle = DxgiIdleDiagnosis::new(start);
-        idle.updates_without_picture = 7;
-        idle.pointer_only_updates = 3;
-        idle.timeouts = 2;
-        idle.duplicated_again = 1;
-        assert_eq!(idle.report_if_due(start + DXGI_IDLE_REPORT_INTERVAL - Duration::from_millis(1)), None);
-        let line = idle.report_if_due(start + DXGI_IDLE_REPORT_INTERVAL).unwrap();
-        assert_eq!(line, "no new picture for 60s: 2 waits timed out, 7 updates without a picture (3 only moved the pointer), 1 re-duplications");
-        // 한 간격에 한 줄 — 셈은 마지막 새 그림부터 누적이다
-        assert_eq!(idle.report_if_due(start + DXGI_IDLE_REPORT_INTERVAL * 2 - Duration::from_millis(1)), None);
-        assert!(idle.report_if_due(start + DXGI_IDLE_REPORT_INTERVAL * 2).unwrap().starts_with("no new picture for 120s: 2 waits"));
-    }
-
-    #[test]
-    fn the_output_size_must_come_from_the_current_desktop_size() {
-        // capture_frame_size 가 4K 에서 내는 크기들(단 0 · 1 · 2 · 작은 뷰어 상자)
-        for size in [(3840, 2160), (2560, 1440), (1920, 1080), (1280, 720), (2, 2)] {
-            assert!(dxgi_output_size_fits_desktop(size, (3840, 2160)), "{size:?}");
-        }
-        // 짝수로 내린 크기 · 세로로 세운 4K 의 단 0
-        assert!(dxgi_output_size_fits_desktop((1706, 1066), (2560, 1600)));
-        assert!(dxgi_output_size_fits_desktop((1214, 2160), (2160, 3840)));
-        assert!(dxgi_output_size_fits_desktop((1365, 767), (1366, 768)));
-        // 해상도가 바뀌었다(16:9 → 16:10) · 돌렸다 · 키워야 한다
-        assert!(!dxgi_output_size_fits_desktop((3840, 2160), (2560, 1600)));
-        assert!(!dxgi_output_size_fits_desktop((1920, 1080), (1080, 1920)));
-        assert!(!dxgi_output_size_fits_desktop((3840, 2160), (1920, 1080)));
-    }
-
-    #[test]
-    fn pointer_shapes_of_all_three_types_decode_into_pixel_operations() {
-        // 단색 8×2(위 2줄 AND, 아래 2줄 XOR · 한 줄 1바이트) — 왼쪽부터 (AND, XOR) = (1,0) (0,0) (0,1) (1,1)
-        let mono = [0b1001_0000, 0b1001_0000, 0b0011_0000, 0b0011_0000];
-        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32, 8, 4, 1, &mono).unwrap();
-        assert_eq!((image.width, image.height), (8, 2));
-        assert_eq!(
-            image.pixels[..4],
-            [
-                DxgiCursorPixel::AndXor { and: 0xFF, xor: [0; 3] },
-                DxgiCursorPixel::AndXor { and: 0, xor: [0; 3] },
-                DxgiCursorPixel::AndXor { and: 0, xor: [0xFF; 3] },
-                DxgiCursorPixel::AndXor { and: 0xFF, xor: [0xFF; 3] },
-            ]
-        );
-        // 컬러 2×1(행 간격 12 — 4바이트 남는다)
-        let color = [10, 20, 30, 128, 1, 2, 3, 0, 9, 9, 9, 9];
-        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32, 2, 1, 12, &color).unwrap();
-        assert_eq!(image.pixels, [DxgiCursorPixel::Blend { bgr: [10, 20, 30], alpha: 128 }, DxgiCursorPixel::Blend { bgr: [1, 2, 3], alpha: 0 }]);
-        // 마스크 컬러: 알파 0 = 바꾸기, 0xFF = XOR
-        let masked = [10, 20, 30, 0, 1, 2, 3, 0xFF];
-        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32, 2, 1, 8, &masked).unwrap();
-        assert_eq!(image.pixels, [DxgiCursorPixel::AndXor { and: 0, xor: [10, 20, 30] }, DxgiCursorPixel::AndXor { and: 0xFF, xor: [1, 2, 3] }]);
-        // 버퍼가 모자라거나 모르는 모양이면 풀지 않는다
-        assert_eq!(decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32, 2, 2, 8, &masked), None);
-        assert_eq!(decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32, 16, 4, 1, &mono), None);
-        assert_eq!(decode_dxgi_pointer_shape(8, 2, 1, 8, &masked), None);
-    }
-
-    #[test]
-    fn cursor_pixels_blend_into_the_screen_as_their_type_says() {
-        let cursor = DxgiCursorImage {
-            width: 6,
-            height: 1,
-            pixels: vec![
-                DxgiCursorPixel::Blend { bgr: [255, 255, 255], alpha: 255 },
-                DxgiCursorPixel::Blend { bgr: [200, 0, 100], alpha: 128 },
-                DxgiCursorPixel::AndXor { and: 0xFF, xor: [0; 3] },
-                DxgiCursorPixel::AndXor { and: 0, xor: [0; 3] },
-                DxgiCursorPixel::AndXor { and: 0, xor: [0xFF; 3] },
-                DxgiCursorPixel::AndXor { and: 0xFF, xor: [0xFF; 3] },
-            ],
-        };
-        let surface = (6, 1);
-        let rect = dxgi_cursor_rect_on_surface(surface, DxgiSurfaceRotation::Identity, (6, 1), (0, 0)).unwrap();
-        assert_eq!(rect, DxgiSurfaceRect { left: 0, top: 0, right: 6, bottom: 1 });
-        let mut region = [0, 100, 200, 77].repeat(6);
-        blend_dxgi_cursor_into_region(&mut region, rect, surface, DxgiSurfaceRotation::Identity, &cursor, (0, 0));
-        assert_eq!(
-            bgra_pixels(&region),
-            [[255, 255, 255], [100, 50, 150], [0, 100, 200], [0, 0, 0], [255, 255, 255], [255, 155, 55]],
-            "replace · half blend · keep · black · white · invert"
-        );
-        assert!(region.chunks(4).all(|pixel| pixel[3] == 77), "the alpha byte is left alone");
-    }
-
-    #[test]
-    fn a_cursor_half_off_the_screen_is_clipped_and_lands_where_the_desktop_shows_it() {
-        let marker = |bgr| DxgiCursorPixel::Blend { bgr, alpha: 255 };
-        // 2×2 커서, 데스크톱 방향의 왼쪽 위 (-1, 1): 오른쪽 열만 화면 안이다
-        let cursor = DxgiCursorImage { width: 2, height: 2, pixels: vec![marker([1, 1, 1]), marker([2, 2, 2]), marker([3, 3, 3]), marker([4, 4, 4])] };
-        let surface = (4, 3);
-        for rotation in ROTATIONS {
-            let desktop = rotation.desktop_size(surface);
-            let rect = dxgi_cursor_rect_on_surface(surface, rotation, (2, 2), (-1, 1)).unwrap();
-            let mut region = vec![0u8; (rect.width() * rect.height() * 4) as usize];
-            blend_dxgi_cursor_into_region(&mut region, rect, surface, rotation, &cursor, (-1, 1));
-            // 표면에 섞인 픽셀을 데스크톱 자리로 옮겨 본다: (0,1) 에 2, (0,2) 에 4
-            let mut on_desktop = std::collections::BTreeMap::new();
-            for sy in rect.top..rect.bottom {
-                for sx in rect.left..rect.right {
-                    let at = ((sy - rect.top) * rect.width() + (sx - rect.left)) as usize * 4;
-                    if region[at] != 0 {
-                        on_desktop.insert(dxgi_surface_to_desktop((sx, sy), surface, rotation), region[at]);
-                    }
-                }
-            }
-            assert_eq!(on_desktop.into_iter().collect::<Vec<_>>(), [((0, 1), 2), ((0, 2), 4)], "{rotation:?} on a {desktop:?} desktop");
-            assert_eq!(rect.width() * rect.height(), 2, "{rotation:?}: only the visible column is read back");
-        }
-        // 완전히 화면 밖이면 섞을 것이 없다
-        assert_eq!(dxgi_cursor_rect_on_surface(surface, DxgiSurfaceRotation::Identity, (2, 2), (-2, 0)), None);
-        assert_eq!(dxgi_cursor_rect_on_surface(surface, DxgiSurfaceRotation::Identity, (2, 2), (4, 0)), None);
-    }
-
-    #[test]
-    fn secure_desktop_errors_are_access_denied_and_the_rest_keep_their_code() {
-        assert_eq!(dxgi_exit_code_for(E_ACCESSDENIED, CAPTURE_EXIT_SOURCE_OPEN_FAILED), CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
-        assert_eq!(dxgi_exit_code_for(DXGI_ERROR_SESSION_DISCONNECTED, CAPTURE_EXIT_ENCODE_FAILED), CAPTURE_EXIT_SOURCE_ACCESS_DENIED);
-        assert_eq!(dxgi_exit_code_for(windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED, CAPTURE_EXIT_SOURCE_OPEN_FAILED), CAPTURE_EXIT_SOURCE_OPEN_FAILED);
-    }
-
-    #[test]
-    fn still_refine_frames_follow_only_heavy_real_changes() {
-        // 1080p 60fps 8000k: 평균 6M → 장당 12500B, 문턱 3125B
-        let mut refine = DxgiStillRefine::new(12_500);
-        assert!(!refine.wants_refine(), "nothing before the first frame");
-        // 가벼운 실제 장(깜빡이는 커서)은 채우지 않는다
-        refine.on_submitted(true);
-        refine.on_output(400);
-        assert!(!refine.wants_refine());
-        // 무거운 실제 장(스크롤) → 60장, 마지막 스크롤 장이 가벼워도 남은 수를 그대로 둔다
-        refine.on_submitted(true);
-        refine.on_output(3_125);
-        refine.on_submitted(true);
-        refine.on_output(2_800);
-        let mut sent = 0;
-        while refine.wants_refine() {
-            refine.on_submitted(false);
-            // 보정 장의 출력은 무거워도 다시 채우지 않는다
-            refine.on_output(18_000);
-            sent += 1;
-        }
-        assert_eq!(sent, DXGI_STILL_REFINE_FRAMES);
-        // 출력이 늦게 오는 MFT: 넣은 순서대로 짝을 짓는다 — 보정 장 · 실제 장이 겹쳐 있어도 실제 장의 크기로만 채운다
-        refine.on_submitted(true);
-        refine.on_submitted(false);
-        refine.on_output(20_000);
-        assert!(refine.wants_refine(), "the heavy output belonged to the real change");
-        let left = refine.remaining;
-        refine.on_output(20_000);
-        assert_eq!(refine.remaining, left, "the refine frame's output does not refill");
-        assert_eq!(left, DXGI_STILL_REFINE_FRAMES, "the refine frame put in before the heavy output arrived does not count against the new fill");
-    }
-
-    /// RGBA 를 한 줄에 한 글자씩: `#` 검은 불투명 · `o` 흰 불투명 · `.` 투명 · 그 밖은 `?`.
-    fn rgba_rows(rgba: &[u8], width: usize) -> Vec<String> {
-        let glyph = |pixel: &[u8]| match pixel {
-            [0, 0, 0, 255] => '#',
-            [255, 255, 255, 255] => 'o',
-            [_, _, _, 0] => '.',
-            _ => '?',
-        };
-        rgba.chunks(width * 4).map(|row| row.chunks(4).map(glyph).collect()).collect()
-    }
-
-    #[test]
-    fn an_inverting_i_beam_becomes_black_with_a_white_outline() {
-        // 5×5 단색 커서: AND 는 전부 1(화면 유지), XOR 는 가운데 세로줄과 위 · 아래 가로대 — 화면을 뒤집는 I빔이다.
-        // 버퍼는 위 절반 AND 다섯 줄, 아래 절반 XOR 다섯 줄(줄당 1바이트, 높이는 두 배인 10 으로 온다).
-        let mut mono = vec![0xFF; 5];
-        mono.extend([0x70, 0x20, 0x20, 0x20, 0x70]);
-        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32, 5, 10, 1, &mono).unwrap();
-        let shape = dxgi_cursor_shape(&image, (2, 2)).unwrap();
-        assert_eq!((shape.width, shape.height, shape.hot_x, shape.hot_y), (5, 5, 2, 2));
-        assert_eq!(rgba_rows(&shape.rgba, 5), ["o###o", "oo#oo", ".o#o.", "oo#oo", "o###o"]);
-    }
-
-    #[test]
-    fn plain_colours_and_screen_keeping_pixels_map_without_an_outline() {
-        // 단색 커서의 네 경우: AND 0 · XOR 0 = 검정, AND 0 · XOR 1 = 흰색, AND 1 · XOR 0 = 투명, AND 1 · XOR 1 = 뒤집기(둘레가 흰 테두리)
-        let mono = [0b0011_0000, 0b0101_0000];
-        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32, 4, 2, 1, &mono).unwrap();
-        assert_eq!(rgba_rows(&dxgi_cursor_rgba(&image), 4), ["#oo#"]);
-        // 컬러 커서는 곱하지 않은 알파 그대로 RGBA 로 순서만 바꾼다
-        let color = [10, 20, 30, 128, 0, 0, 0, 0];
-        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32, 2, 1, 8, &color).unwrap();
-        assert_eq!(dxgi_cursor_rgba(&image), [30, 20, 10, 128, 0, 0, 0, 0]);
-        // 마스크 컬러: 알파 0 = 그 색, 0xFF 에 색 0 = 화면 유지(투명)
-        let masked = [10, 20, 30, 0, 0, 0, 0, 0xFF];
-        let image = decode_dxgi_pointer_shape(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32, 2, 1, 8, &masked).unwrap();
-        assert_eq!(dxgi_cursor_rgba(&image), [30, 20, 10, 255, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn shapes_over_128_are_not_sent_and_hotspots_are_pulled_inside() {
-        let image = |side: u32| DxgiCursorImage { width: side, height: side, pixels: vec![DxgiCursorPixel::Blend { bgr: [0; 3], alpha: 255 }; (side * side) as usize] };
-        assert!(dxgi_cursor_shape(&image(128), (0, 0)).is_some_and(|shape| shape.fits()));
-        assert!(dxgi_cursor_shape(&image(129), (0, 0)).is_none());
-        let pulled = dxgi_cursor_shape(&image(4), (-3, 9)).unwrap();
-        assert_eq!((pulled.hot_x, pulled.hot_y), (0, 3));
-    }
-
-    #[test]
-    fn a_hidden_pointer_sends_the_hidden_marker_once_and_its_shape_again_when_it_shows() {
-        use gpv_remote_core::flv::FlvCursorShape;
-        let image = DxgiCursorImage { width: 2, height: 2, pixels: vec![DxgiCursorPixel::Blend { bgr: [0; 3], alpha: 255 }; 4] };
-        let shape = dxgi_cursor_shape(&image, (0, 0));
-        // 위치 정보가 오기 전의 visible = false 는 모르는 것이다 — 숨음으로 알리지 않는다
-        let mut pointer = DxgiPointerState { image: Some(image), shape_unsent: true, ..DxgiPointerState::default() };
-        assert_eq!(pointer.take_cursor_tag(), None);
-        pointer.known = true;
-        pointer.visible = true;
-        assert_eq!(pointer.take_cursor_tag(), shape);
-        assert_eq!(pointer.take_cursor_tag(), None, "already sent");
-        // 숨는다(다른 모니터로 나간 것 포함) — 표지는 한 번만
-        pointer.visible = false;
-        assert_eq!(pointer.take_cursor_tag(), Some(FlvCursorShape::hidden()));
-        assert_eq!(pointer.take_cursor_tag(), None);
-        // 다시 보이면 바뀐 것이 없어도 지금 모양을 다시 싣는다 — 뷰어는 점으로 바꿔 두었다
-        pointer.visible = true;
-        assert_eq!(pointer.take_cursor_tag(), shape);
-        assert_eq!(pointer.take_cursor_tag(), None);
-    }
-}
+#[path = "capture_dxgi_windows_tests.rs"]
+mod tests;

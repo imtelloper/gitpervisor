@@ -327,7 +327,7 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
         }
         #[cfg(windows)]
         (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::ScreenCodec) => {
-            match crate::capture_dxgi_windows::DxgiBgraSource::open(adapter_index, output_index, &request) {
+            match crate::capture_dxgi_windows::DxgiBgraSource::open(adapter_index, output_index, &request, request.encoder == NativeCaptureEncoder::ScreenCodec) {
                 Ok(mut source) => encode(&mut source),
                 Err(code) => code,
             }
@@ -362,11 +362,25 @@ pub(crate) trait CaptureBgraSource {
     /// Err(code) = 그 종료 코드로 캡쳐를 끝낸다.
     fn next_frame(&mut self, wait_until: std::time::Instant) -> Result<Option<&[u8]>, i32>;
 
+    /// `next_frame` 과 같고, 그림을 내면 직전에 낸 그림 대비 바뀌었을 수 있는 8x8 블록을 `changes` 에 더한다(화면 코덱 루프가 부른다).
+    /// 그것을 모르는 원본은 "모름"으로 친다 — 루프는 그 그림을 지금처럼 인코더가 다 견주게 한다.
+    fn next_frame_noting_changes(&mut self, wait_until: std::time::Instant, changes: &mut crate::screen_codec_capture::ScreenChangesSinceHanded) -> Result<Option<&[u8]>, i32> {
+        let frame = self.next_frame(wait_until)?;
+        if frame.is_some() {
+            changes.note(None);
+        }
+        Ok(frame)
+    }
+
     /// 마지막으로 낸 그림이 원본에서 바뀐 시각 — 벤치의 장 기록(`CaptureFrameLog`)만 쓴다. 바뀐 때를 아는 원본(장면 묶음)만 Some.
     /// 긁기 시작한 시각으로 지연을 재면 원본이 바뀌기를 기다린 시간이 지연에 섞인다(30fps 장면이면 최대 33ms).
     fn shown_picture_changed_at(&self) -> Option<std::time::Instant> {
         None
     }
+
+    /// 뷰어가 초기화 장을 청했다 — 다음 `next_frame` 은 원본이 바뀌지 않았어도 화면 전체를 새로 읽어 낸다. 장마다 바뀐 곳만 읽는 원본(DXGI 의
+    /// GPU 변화 지도)의 거울이 어떤 까닭으로 틀어졌어도 [새로 고침]이 낫게 한다. 장마다 통째로 읽는 원본은 할 일이 없다.
+    fn read_whole_next(&mut self) {}
 
     /// 마지막으로 내지 않은 커서 모양(input-1 1단계) — 바뀌었고 보일 때만 Some, 숨었으면 한 번 숨음 표지(`FlvCursorShape::hidden`, §10-P).
     /// 모양을 모르는 원본은 늘 None.
@@ -1263,7 +1277,8 @@ mod tests {
         for entry in std::fs::read_dir(&src).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".rs") || name == "capture_corpus.rs" || name == "screen_codec_vector_export.rs" {
+            // `*_tests.rs` 는 부모 모듈이 #[cfg(test)] 로 싣는 시험만 담은 파일이다
+            if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "capture_corpus.rs" || name == "screen_codec_vector_export.rs" {
                 continue;
             }
             let source = std::fs::read_to_string(&path).unwrap();

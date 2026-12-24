@@ -83,7 +83,7 @@ pub(crate) fn run_capture_snapshot(args: &[String]) -> i32 {
         #[cfg(feature = "fake-agent")]
         NativeCaptureSource::TestPattern => grab(&mut crate::capture_test_pattern::TestPatternSource::new(request.width, request.height)),
         #[cfg(windows)]
-        NativeCaptureSource::Dxgi { adapter_index, output_index } => match crate::capture_dxgi_windows::DxgiBgraSource::open(adapter_index, output_index, &request) {
+        NativeCaptureSource::Dxgi { adapter_index, output_index } => match crate::capture_dxgi_windows::DxgiBgraSource::open(adapter_index, output_index, &request, false) {
             Ok(mut source) => grab(&mut source),
             Err(code) => code,
         },

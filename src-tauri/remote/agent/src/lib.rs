@@ -33,6 +33,8 @@ macro_rules! agent_log {
 #[cfg(any(windows, target_os = "linux", target_os = "macos", feature = "fake-agent"))]
 mod capture_args;
 #[cfg(windows)]
+mod capture_dxgi_change_map;
+#[cfg(windows)]
 mod capture_dxgi_windows;
 // 화면이 내보낼 크기보다 클 때의 CPU 축소 — X11 · macOS 원본이 쓰고, Windows 는 GPU 가 없는 PC 에서만 쓴다.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
