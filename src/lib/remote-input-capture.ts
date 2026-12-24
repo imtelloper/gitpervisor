@@ -235,8 +235,8 @@ export function attachRemoteInputCapture(
 ): () => void {
   const queue: RemoteInputEvent[] = [];
   const heldButtons = new Set<number>();
-  // 이 창이 누름을 보내고 아직 뗌을 보내지 않은 수식키(remoteModifierWrap 이 본다).
-  const heldModifierCodes = new Set<string>();
+  // 이 창이 누름을 보내고 아직 뗌을 보내지 않은 키 — 수식키는 remoteModifierWrap 이, 나머지는 걷을 때 떼기가 필요한지 본다.
+  const heldKeyCodes = new Set<string>();
   let wheelRemainder: RemoteWheelRemainder = { x: 0, y: 0 };
   // 마지막으로 보낸 Lock 켜짐(remoteLockStateBeforeKey). 수집을 다시 걸면(재접속 · 화면 재개) 새 값으로 시작하고, blur · 보내기 실패
   // (dropUnsentAndRelease)에서도 지운다 — 포커스가 없는 동안 원격 사용자가 Lock 키를 눌렀을 수 있다.
@@ -254,7 +254,7 @@ export function attachRemoteInputCapture(
   const dropUnsentAndRelease = () => {
     queue.length = 0;
     heldButtons.clear();
-    heldModifierCodes.clear();
+    heldKeyCodes.clear();
     wheelRemainder = { x: 0, y: 0 };
     // 버린 묶음에 lockState 가 들었을 수 있다 — 다음 키에서 다시 보낸다.
     lastSentLock = null;
@@ -355,10 +355,8 @@ export function attachRemoteInputCapture(
       }
       return;
     }
-    if (remoteKeyCodeIsModifier(e.code)) {
-      if (down) heldModifierCodes.add(e.code);
-      else heldModifierCodes.delete(e.code);
-    }
+    if (down) heldKeyCodes.add(e.code);
+    else heldKeyCodes.delete(e.code);
     if (down && !e.repeat) hooks.onUserInput(performance.now());
     const lock = remoteLockStateBeforeKey(
       e.code,
@@ -382,7 +380,7 @@ export function attachRemoteInputCapture(
     if (!at || !at.inside || e.button < 0 || e.button >= REMOTE_MOUSE_BUTTON_COUNT) return;
     heldButtons.add(e.button);
     hooks.onUserInput(performance.now());
-    enqueueWrapped(remoteModifierWrap(e, heldModifierCodes, ["shift", "ctrl", "alt"]), [
+    enqueueWrapped(remoteModifierWrap(e, heldKeyCodes, ["shift", "ctrl", "alt"]), [
       { t: "move", x: at.x, y: at.y },
       { t: "button", n: e.button, down: true },
     ]);
@@ -415,7 +413,7 @@ export function attachRemoteInputCapture(
     if (wheel.dx === 0 && wheel.dy === 0) return;
     hooks.onUserInput(performance.now());
     // 핀치 줌 · 포커스 전에 누른 Ctrl 만 — Shift+휠은 브라우저가 이미 가로 휠(deltaX)로 바꿔 준 경우가 있어 감싸지 않는다.
-    enqueueWrapped(remoteModifierWrap(e, heldModifierCodes, ["ctrl"]), [{ t: "wheel", dx: wheel.dx, dy: wheel.dy }]);
+    enqueueWrapped(remoteModifierWrap(e, heldKeyCodes, ["ctrl"]), [{ t: "wheel", dx: wheel.dx, dy: wheel.dy }]);
   };
 
   // 포커스가 canvas 를 떠나면(창 blur · 최소화 · 툴바 클릭) 그 뒤의 keyup 은 여기로 오지 않는다 — 호스트에서 전부 뗀다.
@@ -440,6 +438,13 @@ export function attachRemoteInputCapture(
 
   return () => {
     detached = true;
+    // 누른 채 걷히면 그 뒤의 keyup · mouseup 은 오지 않는다 — 탭 바꾸기는 포커스를 옮기지 않아 blur 도 없다. Linux 호스트는 눌린 키를
+    // 끝없이 되풀이한다. 이 수집이 누른 것이 없으면 보내지 않는다: 떼기는 세션 전체라 같은 세션의 다른 창(보조 화면)이 누른 것까지 떼고,
+    // 끝난 세션에는 헛 호출이다. 날아가 있는 묶음의 키는 장부(눌림) · 대기열(뗌)이 이미 안다.
+    if (heldKeyCodes.size > 0 || heldButtons.size > 0 || queue.some((event) => event.t === "key" || event.t === "button")) {
+      dropUnsentAndRelease();
+      sendNext();
+    }
     queue.length = 0;
     if (frameRequest !== 0) cancelAnimationFrame(frameRequest);
     canvas.removeEventListener("keydown", onKey);

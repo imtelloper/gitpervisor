@@ -432,6 +432,79 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     }
   }
 
+  console.log("입력 — 걷을 때 이 수집이 눌러 둔 것이 있으면 뗀다");
+  {
+    // 탭 바꾸기는 포커스를 옮기지 않아 blur 없이 걷힌다 — 그 뒤의 keyup 은 오지 않는다.
+    frames.length = 0;
+    timeouts.length = 0;
+    const capture = attach("linux");
+    capture.key("keydown", "KeyA");
+    capture.calls[0].resolve();
+    await settle();
+    capture.detach();
+    check("키를 누른 채 걷으면 떼기가 나간다", capture.calls.length === 2 && capture.calls[1].command === "release_all", JSON.stringify(capture.calls.map((c) => c.command)));
+    capture.calls[1]?.resolve();
+    await settle();
+    runFrames();
+    fireTimeouts();
+    check("걷은 뒤에는 떼기 말고 나가지 않는다", capture.calls.length === 2);
+
+    const button = attach("linux");
+    button.fire("mousedown", { button: 0 });
+    button.calls[0].resolve();
+    await settle();
+    button.detach();
+    check("버튼을 누른 채 걷어도 떼기가 나간다", button.calls.length === 2 && button.calls[1].command === "release_all", JSON.stringify(button.calls.map((c) => c.command)));
+    button.calls[1]?.resolve();
+    await settle();
+  }
+
+  {
+    // 누름의 답을 기다리는 사이 뗌이 대기열에 있는 채로 걷힌다 — 버린 뗌 대신 답 뒤에 떼기.
+    frames.length = 0;
+    const capture = attach("linux");
+    capture.key("keydown", "KeyK");
+    capture.key("keyup", "KeyK");
+    capture.detach();
+    check("앞 묶음이 날아가 있으면 걷어도 그 답을 기다린다", capture.calls.length === 1);
+    capture.calls[0].resolve();
+    await settle();
+    check("답이 오면 떼기가 나간다", capture.calls.length === 2 && capture.calls[1].command === "release_all", JSON.stringify(capture.calls.map((c) => c.command)));
+    capture.calls[1]?.resolve();
+    await settle();
+    runFrames();
+    check("버린 뗌은 떼기 뒤에 다시 나가지 않는다", capture.calls.length === 2, JSON.stringify(capture.calls.map((c) => c.events)));
+  }
+
+  {
+    // 보통의 탭 바꾸기 · 세션 끝 — 떼기는 세션 전체라 같은 세션의 다른 창이 누른 것까지 뗀다.
+    frames.length = 0;
+    timeouts.length = 0;
+    const capture = attach("linux");
+    capture.key("keydown", "KeyA");
+    capture.calls[0].resolve();
+    await settle();
+    capture.key("keyup", "KeyA");
+    capture.calls[1].resolve();
+    await settle();
+    capture.fire("mousedown", { button: 0 });
+    capture.calls[2].resolve();
+    await settle();
+    windowListeners.get("mouseup")({ button: 0, clientX: 50, clientY: 50, preventDefault() {} });
+    capture.calls[3].resolve();
+    await settle();
+    capture.move(10, 10);
+    runFrames();
+    capture.calls[4]?.resolve();
+    await settle();
+    const before = capture.calls.length;
+    capture.detach();
+    runFrames();
+    fireTimeouts();
+    await settle();
+    check("눌러 둔 것이 없으면 걷어도 아무 호출이 없다", before === 5 && capture.calls.length === before, `${before} → ${capture.calls.length}`);
+  }
+
   console.log("입력 — 포인터 이벤트의 수식키 보정(input-9)");
   {
     const keyEvent = (code, down) => ({ t: "key", code, down, repeat: false });
