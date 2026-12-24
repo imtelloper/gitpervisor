@@ -307,3 +307,162 @@ fn speed_probe_runs_on_a_tiny_picture_and_prints_one_line_per_scene_and_thread_c
     assert_ne!(hash_of(ScreenCodecProfile::Video, 1), screen_one_column);
     assert_ne!(hash_of(ScreenCodecProfile::Screen, 2), screen_one_column);
 }
+
+// ---- 장마다 고정 비용 탐침 — 화면이 조금만 바뀐 장에서 인코더가 화면 넓이에 비례해 하는 일을 앞뒤로 견주려고 ----
+//
+// 돌리기: `cargo test -p gpv-screen-codec --lib --release --offline encoder_fixed_cost_stage_probe -- --ignored --nocapture --test-threads=1`
+// `EFC_CELLS=4k_c4_t8_block,typing_1080p_c1_t8` 처럼 칸 이름을 주면 그 칸만 돈다.
+// 칸마다 `EFC cell=… frames=… total_p50=… total_p90=… store_p50=… stages_p50=<structure,decision,exact,transform,finish> bytes=… hash=…` 한 줄.
+// 재는 구간은 `encode_bgra` 한 번(BGRA 를 넘겨받아 바이트를 낼 때까지)이고, 그림 고치기 · 해시는 구간 밖이다. `store` = 전체 − 단계 합 —
+// 단계 시계가 덮지 않는 store_bgra · 기둥 띄우기 · 잇기 몫이다. 기둥이 여럿이면 단계 값은 기둥 가운데 가장 긴 것이라(`screen_encoder_last_stages`)
+// 이 뺄셈은 어림이다. `hash` 는 잰 장들의 비트열 해시 — 앞뒤 실행 파일이 같은 바이트를 냈는지 이것으로 본다.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixedCostScene {
+    /// (800, 600) 의 8x8 하나가 장마다 바탕 ↔ 단색
+    OneBlock,
+    /// 64x64 타일 1%(자리는 씨앗 고정)가 장마다 바탕 ↔ 단색
+    Tiles1Percent,
+    Typing,
+    Video,
+}
+
+struct FixedCostCell {
+    name: &'static str,
+    width: u32,
+    height: u32,
+    columns: usize,
+    threads: usize,
+    scene: FixedCostScene,
+    frames: usize,
+}
+
+const fn fixed_cost_cell(name: &'static str, (width, height): (u32, u32), columns: usize, threads: usize, scene: FixedCostScene) -> FixedCostCell {
+    let frames = if matches!(scene, FixedCostScene::Video) { 120 } else { 200 };
+    FixedCostCell { name, width, height, columns, threads, scene, frames }
+}
+
+const FIXED_COST_CELLS: [FixedCostCell; 11] = [
+    fixed_cost_cell("4k_c4_t8_block", (3840, 2160), 4, 8, FixedCostScene::OneBlock),
+    fixed_cost_cell("4k_c4_t16_block", (3840, 2160), 4, 16, FixedCostScene::OneBlock),
+    fixed_cost_cell("4k_c4_t8_tiles1", (3840, 2160), 4, 8, FixedCostScene::Tiles1Percent),
+    fixed_cost_cell("4k_c4_t16_tiles1", (3840, 2160), 4, 16, FixedCostScene::Tiles1Percent),
+    fixed_cost_cell("4k_c4_t8_typing", (3840, 2160), 4, 8, FixedCostScene::Typing),
+    fixed_cost_cell("4k_c4_t16_typing", (3840, 2160), 4, 16, FixedCostScene::Typing),
+    fixed_cost_cell("video_1080p_c1_t8", (1920, 1080), 1, 8, FixedCostScene::Video),
+    fixed_cost_cell("video_1080p_c4_t8", (1920, 1080), 4, 8, FixedCostScene::Video),
+    fixed_cost_cell("video_4k_c4_t8", (3840, 2160), 4, 8, FixedCostScene::Video),
+    fixed_cost_cell("typing_1080p_c1_t8", (1920, 1080), 1, 8, FixedCostScene::Typing),
+    fixed_cost_cell("typing_1080p_c4_t3", (1920, 1080), 4, 3, FixedCostScene::Typing),
+];
+
+/// 실제 캡쳐 루프는 장 사이가 16ms 이상이라 돕는 스레드가 잠든 채(`HELPER_SPIN` 300µs 를 넘김) 장을 받는다 — 탐침도 장 사이를 그만큼 띄운다.
+const FIXED_COST_GAP: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// 그림의 사각형들과 그 자리의 다른 내용 — 부를 때마다 맞바꿔 두 그림을 번갈아 낸다(4K 그림 둘을 들지 않으려고). 사각형은 겹치지 않는다.
+struct ProbeSwap {
+    width: usize,
+    rects: Vec<(usize, usize, usize, usize)>,
+    other: Vec<u8>,
+}
+
+impl ProbeSwap {
+    fn new(width: usize, rects: Vec<(usize, usize, usize, usize)>, mut color: impl FnMut() -> [u8; 4]) -> Self {
+        let other = rects.iter().flat_map(|&(_, _, w, h)| color().repeat(w * h)).collect();
+        Self { width, rects, other }
+    }
+
+    fn swap(&mut self, picture: &mut [u8]) {
+        let mut at = 0;
+        for &(x, y, w, h) in &self.rects {
+            for row in y..y + h {
+                let start = (row * self.width + x) * 4;
+                picture[start..start + w * 4].swap_with_slice(&mut self.other[at..at + w * 4]);
+                at += w * 4;
+            }
+        }
+    }
+}
+
+fn run_fixed_cost_cell(cell: &FixedCostCell) -> String {
+    let (width, height) = (cell.width, cell.height);
+    let (w, h) = (width as usize, height as usize);
+    let mut swap = match cell.scene {
+        FixedCostScene::OneBlock => Some(ProbeSwap::new(w, vec![(800, 600, 8, 8)], || [0x56, 0x34, 0x12, 0xff])),
+        FixedCostScene::Tiles1Percent => {
+            let mut random = Noise(u64::from(width) ^ 0xe0);
+            let (tiles_wide, tiles_high) = (w.div_ceil(64), h.div_ceil(64));
+            let mut picked = vec![false; tiles_wide * tiles_high];
+            let mut rects = Vec::new();
+            while rects.len() < picked.len().div_ceil(100) {
+                let tile = (random.next() % picked.len() as u64) as usize;
+                if !std::mem::replace(&mut picked[tile], true) {
+                    let (x, y) = (tile % tiles_wide * 64, tile / tiles_wide * 64);
+                    rects.push((x, y, 64.min(w - x), 64.min(h - y)));
+                }
+            }
+            Some(ProbeSwap::new(w, rects, || {
+                let [b, g, r, _] = (random.next() as u32).to_le_bytes();
+                [b, g, r, 0xff]
+            }))
+        }
+        FixedCostScene::Typing | FixedCostScene::Video => None,
+    };
+    let mut picture = if cell.scene == FixedCostScene::Video { probe_video_frame(width, height, 0) } else { text_like_bgra(width, height, 0) };
+    let mut advance = |picture: &mut Vec<u8>, frame: u32| match (&mut swap, cell.scene) {
+        (Some(swap), _) => swap.swap(picture),
+        (None, FixedCostScene::Typing) => probe_type_one_cell(picture, width, height, frame),
+        (None, _) => *picture = probe_video_frame(width, height, frame),
+    };
+    let mut encoder = ScreenEncoder::new_with_profile(width, height, cell.threads, cell.columns, ScreenCodecProfile::Screen).unwrap();
+    encoder.set_quality(40);
+    let mut out = Vec::new();
+    // 초기화 장과 첫 차이 장은 재지 않는다 — 앞 장 · 기록이 장면에 맞춰진 뒤부터
+    encoder.encode_bgra(&picture, &mut out).unwrap();
+    advance(&mut picture, 1);
+    encoder.encode_bgra(&picture, &mut out).unwrap();
+    let (mut totals, mut stores, mut stages) = (Vec::new(), Vec::new(), vec![Vec::new(); 5]);
+    let (mut bytes, mut hashes) = (0, Vec::new());
+    for frame in 0..cell.frames {
+        advance(&mut picture, frame as u32 + 2);
+        std::thread::sleep(FIXED_COST_GAP);
+        let start = Instant::now();
+        encoder.encode_bgra(&picture, &mut out).unwrap();
+        let total = start.elapsed().as_secs_f64() * 1e3;
+        let spent = screen_encoder_last_stages(&encoder).milliseconds;
+        totals.push(total);
+        stores.push(total - spent.iter().sum::<f64>());
+        stages.iter_mut().zip(spent).for_each(|(stage, ms)| stage.push(ms));
+        bytes += out.len();
+        hashes.extend(fnv1a64(out.iter().copied()).to_le_bytes());
+    }
+    let p50 = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        probe_percentile(values, 0.5)
+    };
+    let total_p50 = p50(&mut totals);
+    let stage_p50: Vec<String> = stages.iter_mut().map(|stage| format!("{:.3}", p50(stage))).collect();
+    format!(
+        "EFC cell={} frames={} total_p50={total_p50:.3} total_p90={:.3} store_p50={:.3} stages_p50={} bytes={bytes} hash={:016x}",
+        cell.name,
+        cell.frames,
+        probe_percentile(&totals, 0.9),
+        p50(&mut stores),
+        stage_p50.join(","),
+        fnv1a64(hashes),
+    )
+}
+
+#[test]
+#[ignore = "timing probe, takes a few minutes — run by hand with --release --ignored"]
+fn encoder_fixed_cost_stage_probe() {
+    let wanted = probe_env("EFC_CELLS", "");
+    let names: Vec<&str> = wanted.split(',').map(str::trim).filter(|name| !name.is_empty()).collect();
+    for name in &names {
+        assert!(FIXED_COST_CELLS.iter().any(|cell| cell.name == *name), "EFC_CELLS: unknown cell {name:?}");
+    }
+    println!();
+    for cell in FIXED_COST_CELLS.iter().filter(|cell| names.is_empty() || names.contains(&cell.name)) {
+        println!("{}", run_fixed_cost_cell(cell));
+    }
+}
