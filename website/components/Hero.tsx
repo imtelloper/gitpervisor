@@ -1,52 +1,53 @@
-import { Sparkles } from "lucide-react";
 import type { ReleaseInfo } from "@/lib/github";
-import { DownloadButtons } from "@/components/DownloadButtons";
-import { AppMockup } from "@/components/AppMockup";
+import { HeroDownload } from "@/components/DownloadButtons";
+import { Shot } from "@/components/Shot";
+import aggregate from "@/shots/aggregate.webp";
+
+const FACTS = [
+  { value: "3 systems", detail: "Windows, macOS and Linux, including ARM64 Macs and Linux PCs" },
+  { value: "11 languages", detail: "completions, diagnostics and go to definition in the editor" },
+  { value: "6 databases", detail: "MongoDB, PostgreSQL, MySQL, SQL Server, SQLite, Redis" },
+  { value: "0 telemetry", detail: "no account, no analytics, no crash reports" },
+];
 
 export function Hero({ release }: { release: ReleaseInfo | null }) {
-  const version = release?.version;
-
   return (
-    <section className="relative overflow-hidden px-6 pb-16 pt-28 sm:pt-32">
-      {/* background: grid + brand glow */}
-      <div className="pointer-events-none absolute inset-0 -z-10">
-        <div className="bg-grid bg-grid-fade absolute inset-0" />
-        <div className="glow-accent absolute left-1/2 top-[-6rem] h-[36rem] w-[36rem] -translate-x-1/2 opacity-60" />
-        <div className="glow-cyan absolute right-[-8rem] top-40 h-[28rem] w-[28rem] opacity-40" />
-      </div>
+    <section className="relative overflow-hidden px-5 pb-4 pt-32 sm:px-6 sm:pt-40">
+      <div className="hero-glow pointer-events-none absolute inset-x-0 top-0 -z-10 h-[52rem]" />
 
       <div className="mx-auto flex max-w-4xl flex-col items-center text-center">
-        {/* badge */}
-        <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-line bg-card/60 px-3.5 py-1.5 text-xs text-muted backdrop-blur">
-          <Sparkles className="h-3.5 w-3.5 text-accent" />
-          <span className="font-mono">
-            {version ? `${version}  ·  ` : ""}Free &amp; Open Source  ·  MIT License
-          </span>
-        </div>
-
-        {/* headline */}
-        <h1 className="font-display text-5xl font-semibold leading-[1.05] tracking-tight sm:text-6xl md:text-7xl">
-          Your AI Coding
-          <br />
-          <span className="text-gradient">Command Center</span>
+        <h1 className="text-balance font-display text-[2.6rem] font-semibold leading-[1.05] tracking-tight sm:text-6xl md:text-7xl">
+          Supervise every repo, terminal and AI agent from one window.
         </h1>
-
-        {/* subtitle */}
-        <p className="mt-6 max-w-2xl text-balance text-lg leading-relaxed text-muted">
-          Manage multiple Git projects, supervise AI agents like Claude in real
-          time, and monitor everything from one open-source desktop app.
+        <p className="mt-7 max-w-2xl text-pretty text-lg leading-relaxed text-muted">
+          See the state of all your Git projects, work in real terminals, and know which Claude Code
+          or Codex session is still running. Free and open source.
         </p>
-
-        {/* downloads */}
         <div className="mt-9">
-          <DownloadButtons release={release} />
+          <HeroDownload release={release} />
         </div>
       </div>
 
-      {/* product mockup */}
-      <div className="mx-auto mt-16 max-w-5xl">
-        <AppMockup />
+      <div className="mx-auto mt-16 max-w-[1200px] sm:mt-20">
+        <Shot
+          src={aggregate}
+          preload
+          alt="Gitpervisor with 17 projects in the sidebar, a file tree, and five terminals from four projects tiled side by side. Four AI sessions are working and one is done."
+          className="h-[340px] w-full max-w-none object-cover object-[61%_0] sm:h-auto"
+          sizes="(min-width: 1248px) 1200px, (min-width: 640px) 100vw, 610px"
+        />
       </div>
+
+      <dl className="mx-auto mt-16 grid max-w-[1200px] grid-cols-2 gap-x-6 gap-y-10 border-y border-line py-10 lg:grid-cols-4">
+        {FACTS.map((f) => (
+          <div key={f.value} className="lg:border-l lg:border-line lg:pl-8 lg:first:border-l-0 lg:first:pl-0">
+            <dt className="font-display text-2xl font-semibold tracking-tight text-ink sm:text-[1.75rem]">
+              {f.value}
+            </dt>
+            <dd className="mt-2 max-w-[16rem] text-sm leading-relaxed text-muted">{f.detail}</dd>
+          </div>
+        ))}
+      </dl>
     </section>
   );
 }

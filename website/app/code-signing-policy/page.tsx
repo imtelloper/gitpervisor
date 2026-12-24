@@ -219,9 +219,11 @@ export default function CodeSigningPolicy() {
             <p>These happen only when you turn them on or click them:</p>
             <ul className="space-y-2 pl-5">
               <li className="list-disc marker:text-faint">
-                <span className="text-ink">Remote desktop.</span> Connects to the
-                relay server you configure, and only after you enable hosting on
-                a machine or start a viewing session.
+                <span className="text-ink">Remote desktop.</span> Connects to a
+                relay server, and only after you enable hosting on a machine or
+                start a viewing session. The default is a public relay,{" "}
+                <Code>use1-1.relay.n0.iroh.link</Code>; you can set your own.
+                Sessions are end-to-end encrypted, so a relay cannot read them.
               </li>
               <li className="list-disc marker:text-faint">
                 <span className="text-ink">Tool and model downloads.</span> Language

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Download } from "lucide-react";
 import { GitHubIcon } from "@/components/icons";
 import {
   assetUrl,
@@ -46,6 +46,8 @@ const PLATFORMS: {
   label: string;
   ext: string;
   Icon: (p: { className?: string }) => React.ReactElement;
+  /** What the file is, for the download cards. */
+  detail: string;
   /** Emphasise this button when client-side detection matches the visitor. */
   matches: (os: DetectedOS, arch: DetectedArch) => boolean;
   /** Hide when the latest release ships no such asset (pre-arm64 releases). */
@@ -55,6 +57,7 @@ const PLATFORMS: {
     platform: "windows",
     label: "Windows",
     ext: ".exe",
+    detail: "Installer for 64-bit Windows 10 and 11",
     Icon: WindowsIcon,
     matches: (os) => os === "windows",
   },
@@ -62,6 +65,7 @@ const PLATFORMS: {
     platform: "macos",
     label: "macOS",
     ext: ".dmg · universal",
+    detail: "Universal app for Apple silicon and Intel",
     Icon: AppleIcon,
     matches: (os) => os === "macos",
   },
@@ -69,6 +73,7 @@ const PLATFORMS: {
     platform: "linux",
     label: "Linux",
     ext: ".deb · x86_64",
+    detail: "Package for Ubuntu and Debian on x86_64",
     Icon: LinuxIcon,
     matches: (os, arch) => os === "linux" && arch !== "arm64",
   },
@@ -76,6 +81,7 @@ const PLATFORMS: {
     platform: "linux-arm64",
     label: "Linux ARM64",
     ext: ".deb · arm64",
+    detail: "Package for Ubuntu and Debian on ARM64",
     Icon: LinuxIcon,
     matches: (os, arch) => os === "linux" && arch === "arm64",
     optional: true,
@@ -128,7 +134,7 @@ function MacInstallCommand() {
   };
 
   return (
-    <div className="flex w-full max-w-2xl flex-col items-center gap-2">
+    <div className="flex w-full max-w-2xl flex-col gap-3">
       <div className="flex w-full items-center gap-2 rounded-xl border border-line bg-panel py-1.5 pl-4 pr-1.5 text-left">
         <code className="w-0 min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[13px] text-ink">
           <span className="select-none text-faint">$ </span>
@@ -148,7 +154,7 @@ function MacInstallCommand() {
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      <p className="text-balance text-xs leading-relaxed text-muted">
+      <p className="text-left text-sm leading-relaxed text-muted">
         Paste into Terminal to install with no Gatekeeper warning. Using the
         .dmg instead? macOS blocks its first launch — open{" "}
         <span className="text-ink">System Settings › Privacy &amp; Security</span>{" "}
@@ -158,92 +164,114 @@ function MacInstallCommand() {
   );
 }
 
-/* ── Hero download buttons (one per platform, detected OS highlighted) ── */
-export function DownloadButtons({ release }: { release: ReleaseInfo | null }) {
+const FOCUS =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-base";
+
+/* ── Hero: one button for the detected OS, the rest as links ───────── */
+export function HeroDownload({ release }: { release: ReleaseInfo | null }) {
   const { visible, primary } = useDownloadTargets(release);
 
   return (
-    <div className="flex flex-col items-center gap-4">
-      <div className="flex flex-wrap items-stretch justify-center gap-3">
-        {visible.map(({ platform, label, ext, Icon }) => {
-          const isPrimary = platform === primary.platform;
-          return (
-            <a
-              key={platform}
-              href={assetUrl(release, platform)}
-              className={[
-                "group inline-flex items-center gap-3 rounded-xl px-5 py-3 text-sm font-medium transition",
-                "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-offset-2 focus-visible:ring-offset-base",
-                isPrimary
-                  ? "bg-accent-strong text-ink-invert shadow-[0_8px_30px_-6px] shadow-accent/50 hover:brightness-110"
-                  : "border border-line bg-card text-ink hover:border-line-2 hover:bg-card-2",
-              ].join(" ")}
-            >
-              <Icon className="h-5 w-5 shrink-0" />
-              <span className="flex flex-col items-start leading-tight">
-                <span>Download for {label}</span>
-                <span
-                  className={[
-                    "font-mono text-[11px]",
-                    isPrimary ? "text-ink-invert/80" : "text-muted",
-                  ].join(" ")}
-                >
-                  {ext}
-                </span>
-              </span>
-            </a>
-          );
-        })}
-
+    <div className="flex flex-col items-center gap-5">
+      <div className="flex flex-wrap items-center justify-center gap-3">
+        <a
+          href={assetUrl(release, primary.platform)}
+          className={`inline-flex min-h-12 items-center gap-3 rounded-xl bg-accent px-6 text-base font-medium text-ink-invert transition hover:brightness-110 ${FOCUS}`}
+        >
+          <primary.Icon className="h-5 w-5 shrink-0" />
+          Download for {primary.label}
+        </a>
         <a
           href={GITHUB_URL}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-medium text-muted transition hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+          className={`inline-flex min-h-12 items-center gap-2.5 rounded-xl border border-line-2 px-6 text-base font-medium text-ink transition hover:bg-card ${FOCUS}`}
         >
           <GitHubIcon className="h-5 w-5" />
-          View Source
+          View source
         </a>
       </div>
 
       {primary.platform === "macos" && <MacInstallCommand />}
 
-      <p className="text-xs text-muted">
-        Free &amp; open source · Universal macOS · Windows 10+ · Linux x86_64
-        &amp; ARM64 ·{" "}
-        <a
-          href={RELEASES_URL}
-          className="text-ink underline decoration-line-2 underline-offset-2 hover:text-accent"
-        >
-          all downloads &amp; checksums
-        </a>
+      <p className="text-sm text-muted">
+        {release ? `${release.version} for ` : "Also for "}
+        {visible
+          .filter((p) => p.platform !== primary.platform)
+          .map(({ platform, label }, i) => (
+            <span key={platform}>
+              {i > 0 && ", "}
+              <a
+                href={assetUrl(release, platform)}
+                className={`rounded text-ink underline decoration-line-2 underline-offset-4 transition hover:decoration-accent ${FOCUS}`}
+              >
+                {label}
+              </a>
+            </span>
+          ))}
       </p>
     </div>
   );
 }
 
-/* ── Compact CTA: single primary download + GitHub (reused in CTA section) ── */
-export function DownloadCta({ release }: { release: ReleaseInfo | null }) {
-  const { primary } = useDownloadTargets(release);
+/* ── Download section: one card per build ──────────────────────────── */
+export function DownloadCards({ release }: { release: ReleaseInfo | null }) {
+  const { visible, primary } = useDownloadTargets(release);
 
   return (
-    <div className="flex flex-wrap items-center justify-center gap-3">
-      <a
-        href={assetUrl(release, primary.platform)}
-        className="inline-flex items-center gap-2 rounded-xl bg-accent-strong px-6 py-3 text-sm font-medium text-ink-invert shadow-[0_8px_30px_-6px] shadow-accent/50 transition hover:brightness-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-      >
-        <primary.Icon className="h-5 w-5" />
-        Download for Free
-      </a>
-      <a
-        href={GITHUB_URL}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="inline-flex items-center gap-2 rounded-xl border border-line bg-card px-6 py-3 text-sm font-medium text-ink transition hover:border-line-2 hover:bg-card-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-      >
-        <GitHubIcon className="h-5 w-5" />
-        View on GitHub
-      </a>
-    </div>
+    <>
+      <ul className={`grid gap-4 sm:grid-cols-2 ${visible.length > 3 ? "lg:grid-cols-4" : "lg:grid-cols-3"}`}>
+        {visible.map(({ platform, label, detail, Icon }) => {
+          const isPrimary = platform === primary.platform;
+          const size = release?.downloads[platform]?.size;
+          return (
+            <li
+              key={platform}
+              className={`flex flex-col rounded-2xl border p-6 ${isPrimary ? "border-accent/60 bg-accent/[0.07]" : "border-line bg-card"}`}
+            >
+              <Icon className="h-7 w-7 text-ink" />
+              <h3 className="mt-5 font-display text-xl font-semibold tracking-tight text-ink">{label}</h3>
+              <p className="mb-6 mt-1.5 text-sm leading-relaxed text-muted">{detail}</p>
+              <a
+                href={assetUrl(release, platform)}
+                aria-label={`Download Gitpervisor for ${label}`}
+                className={`mt-auto inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-4 text-sm font-medium transition ${FOCUS} ${
+                  isPrimary ? "bg-accent text-ink-invert hover:brightness-110" : "bg-line text-ink hover:bg-line-2"
+                }`}
+              >
+                <Download className="h-4 w-4" aria-hidden />
+                Download
+                {size ? <span className="font-normal opacity-75">{Math.round(size / 1e6)} MB</span> : null}
+              </a>
+            </li>
+          );
+        })}
+      </ul>
+
+      <div className="mt-10 grid gap-10 lg:grid-cols-2 lg:gap-16">
+        <div>
+          <h3 className="mb-4 font-medium text-ink">Install on a Mac from Terminal</h3>
+          <MacInstallCommand />
+        </div>
+        <div className="text-[15px] leading-relaxed text-muted">
+          <h3 className="mb-4 font-medium text-ink">Before you install</h3>
+          <p>
+            Gitpervisor uses the git on your system, version 2.35 or newer. The Windows installer
+            isn&apos;t code-signed yet, so SmartScreen may stop it: choose{" "}
+            <span className="text-ink">More info</span>, then <span className="text-ink">Run anyway</span>.
+          </p>
+          <p className="mt-3">
+            AppImage and .rpm builds are on the{" "}
+            <a
+              href={RELEASES_URL}
+              className={`rounded text-ink underline decoration-line-2 underline-offset-4 transition hover:decoration-accent ${FOCUS}`}
+            >
+              releases page
+            </a>
+            .
+          </p>
+        </div>
+      </div>
+    </>
   );
 }

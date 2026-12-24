@@ -1,10 +1,12 @@
-import { getLatestRelease } from "@/lib/github";
-import { Nav } from "@/components/Nav";
-import { Hero } from "@/components/Hero";
-import { Features } from "@/components/Features";
-import { OpenSource } from "@/components/OpenSource";
-import { FinalCta } from "@/components/FinalCta";
+import { Agents } from "@/components/Agents";
+import { DownloadSection } from "@/components/DownloadSection";
 import { Footer } from "@/components/Footer";
+import { GitLoop } from "@/components/GitLoop";
+import { Hero } from "@/components/Hero";
+import { Nav } from "@/components/Nav";
+import { Remote } from "@/components/Remote";
+import { Tools } from "@/components/Tools";
+import { getLatestRelease } from "@/lib/github";
 
 export const revalidate = 3600;
 
@@ -20,11 +22,13 @@ export default async function Home() {
         Skip to content
       </a>
       <Nav />
-      <main id="top" tabIndex={-1}>
+      <main id="top" tabIndex={-1} className="outline-none">
         <Hero release={release} />
-        <Features />
-        <OpenSource />
-        <FinalCta release={release} />
+        <Agents />
+        <GitLoop />
+        <Remote />
+        <Tools />
+        <DownloadSection release={release} />
       </main>
       <Footer />
     </>

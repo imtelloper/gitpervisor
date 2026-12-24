@@ -7,9 +7,9 @@ const geist = Geist({ subsets: ["latin"], variable: "--font-geist", display: "sw
 const geistMono = Geist_Mono({ subsets: ["latin"], variable: "--font-geist-mono", display: "swap" });
 const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
 
-const title = "Gitpervisor — Your AI Coding Command Center";
+const title = "Gitpervisor: every repo, terminal and AI agent in one window";
 const description =
-  "Manage multiple Git projects, supervise AI agents like Claude in real time, and monitor everything from one open-source desktop app. Free & MIT-licensed for Windows, macOS, and Linux.";
+  "See the state of all your Git projects, work in real terminals, and know which Claude Code or Codex session is still running. Free, MIT-licensed desktop app for Windows, macOS and Linux.";
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
@@ -20,7 +20,10 @@ export const metadata: Metadata = {
     "git",
     "terminal multiplexer",
     "AI coding agent",
-    "Claude",
+    "Claude Code",
+    "Codex",
+    "remote desktop",
+    "SSH client",
     "developer tools",
     "open source",
     "Tauri",
