@@ -3473,6 +3473,29 @@ async fn a_logon_mode_session_waiting_for_the_handover_ends_at_once_when_the_vie
     assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
 }
 
+/// 서비스가 끝내러 오지 않으면 기한 뒤 `captureFailed` 로 끝난다 — 보고 없이 사라진 도우미는 실패로 남고(뷰어는 다시 걸지 않는다), 세션이
+/// 15분 상한까지 Busy 로 남지 않는다. 기한을 끝없이 늘리는 변경을 이 시험이 잡는다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_whose_agent_vanished_ends_as_capture_failed_when_no_handover_comes() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonSessionUp { mut service, mut viewer, agent, _relay, _dir, .. } = logon_session_up("logon-agent-vanished-no-handover", true).await;
+    let dropped_at = std::time::Instant::now();
+    drop(agent);
+    let reason = viewer.disconnect_reason().await;
+    let took = dropped_at.elapsed();
+    assert!(reason == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::CaptureFailed }, "{reason:?}");
+    assert!(took >= Duration::from_millis(9_500) && took < Duration::from_millis(13_000), "{took:?}");
+    while !service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { .. })) {
+        service.pump().await.expect("logon net closed its link");
+    }
+    assert!(service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::CaptureFailed, .. })), "{:?}", service.audit);
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostShutdown }).await;
+    let (exit_code, _) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+}
+
 /// 뷰어가 떠나면 서비스는 그 끝을 정리(도우미의 잠금 확인 · 연결 끝맺음) 전에 듣는다 — 정리 뒤에 들으면 그 사이 온 주인 GUI 의 임대를
 /// 인계 성공으로 적는다(0.95.13 실기 2b). 끝 알림은 한 번뿐이고, 정리가 끝난 뒤에도 상태가 세션을 되살리지 않는다. 감사 기록(잠금 확인
 /// 포함)은 정리 뒤에 남는다.

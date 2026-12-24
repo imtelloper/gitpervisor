@@ -51,8 +51,9 @@ const SESSION_PATH_POLL_MS: u64 = 1_000;
 /// 로그온 모드에서 도우미 링크가 끊긴 뒤 서비스의 끝내기(`LogonStopReceiving` → `End`)를 기다리는 상한. 끊긴 주인 세션 복귀에서는 도우미가
 /// 사라지는 옛 로그온 화면 세션과 함께 끝나고 서비스가 그 세션을 `hostHandover` 로 넘기러 온다(remote-logon-screen §4.5 (5)) — 바로
 /// `captureFailed` 로 끝내면 뷰어가 다시 붙지 않는다(0.95.11 실기). 느린 로그오프에서는 도우미가 끝나는 옛 콘솔 세션과 함께 걷힌 뒤
-/// Windows 가 콘솔을 새 로그온 화면 세션으로 넘기기까지 5.6초가 걸려(0.96.6 실기, 2초 기한이 먼저 끝났다) 서비스의 콘솔 모름 상한
-/// (`LOGON_CONSOLE_UNKNOWN_GRACE_MS`, 10초)과 같은 값으로 둔다 — 기다리는 동안에도 `End` 는 곧바로 닿고, 도우미가 보고한 진짜 캡쳐 실패는 이 기한을 타지 않는다.
+/// Windows 가 콘솔을 새 로그온 화면 세션으로 넘기기까지 5.6초가 걸려(0.96.6 실기, 2초 기한이 먼저 끝났다) 관측 최악의 약 1.8배로 둔다 —
+/// 기다리는 동안에도 `End` 는 곧바로 닿는다. 도우미가 보고한 캡쳐 실패는 대개 이 기한을 타지 않지만, 그 보고가 대기열에 남은 채 도우미
+/// 쓰기가 먼저 실패하면 이 기한 뒤에 같은 사유로 끝난다(기다리는 동안 도우미 사건은 읽지 않는다).
 const LOGON_AGENT_LOSS_GRACE_MS: u64 = 10_000;
 const VIEWER_MESSAGE_QUEUE: usize = 64;
 
@@ -1050,7 +1051,8 @@ fn note_agent_pid(ctx: &HostConnectionContext, agent: Option<(u32, &std::path::P
     }
 }
 
-/// 세션 중 도우미 링크를 잃었을 때의 종료 사유. 로그온 모드에서는 서비스가 곧 끝내러 올 수 있어 잠깐 그 사유를 기다린다.
+/// 도우미 링크를 잃었을 때(목록 전 · 첫 캡쳐 시작 쓰기 실패 · 세션 중)의 종료 사유. 로그온 모드에서는 서비스가 곧 끝내러 올 수 있어
+/// `LOGON_AGENT_LOSS_GRACE_MS` 까지 그 사유를 기다린다.
 async fn agent_loss_end_reason(
     commands: &mut mpsc::UnboundedReceiver<HostConnCommand>,
     viewer_messages: &mut mpsc::Receiver<ViewerToHostMessage>,
