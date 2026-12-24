@@ -3288,6 +3288,7 @@ impl LogonService {
 }
 
 /// 로그온 net 에 허용 기기 하나가 들어와 세션이 선 상태(첫 캡쳐 시작까지) — 도우미는 서비스처럼 방향마다 만든 파이프에 붙은 가짜다.
+/// `displays = false` 면 도우미가 `SessionStart` 를 받은 데서 멈춘다(목록 전 — 뷰어는 아직 `HelloAck` 를 받지 않았다).
 #[cfg(windows)]
 struct LogonSessionUp {
     service: LogonService,
@@ -3299,7 +3300,7 @@ struct LogonSessionUp {
 }
 
 #[cfg(windows)]
-async fn logon_session_up(label: &str) -> LogonSessionUp {
+async fn logon_session_up(label: &str, displays: bool) -> LogonSessionUp {
     use gpv_remote_core::host_config_file::HostPeerRecord;
     use gpv_remote_core::host_control_messages::RemoteHostPeer;
     use gpv_remote_core::local_frame::{logon_agent_pipe_names, LogonServiceToNetMessage};
@@ -3348,6 +3349,9 @@ async fn logon_session_up(label: &str) -> LogonSessionUp {
     within("the agent link version exchange", open_local_link(&mut agent.from_net, &mut agent.to_net, APP_VERSION)).await.unwrap();
 
     assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionStart { label: "desk".into(), permission: RemotePermission::Control, unattended: false }));
+    if !displays {
+        return LogonSessionUp { service, viewer, agent, viewer_id, _relay: relay, _dir: dir };
+    }
     let displays = vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
     agent.send(AgentToNetMessage::Displays { displays: displays.clone(), capture_display_id: None }).await;
     let logon_screen = vec![RemoteHostNotice { kind: RemoteHostNoticeKind::LogonScreen, detail: None }];
@@ -3367,7 +3371,7 @@ async fn logon_session_up(label: &str) -> LogonSessionUp {
 async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_its_agent() {
     use gpv_remote_core::local_frame::LogonServiceToNetMessage;
 
-    let LogonSessionUp { mut service, mut viewer, mut agent, viewer_id, _relay, _dir } = logon_session_up("logon-mode").await;
+    let LogonSessionUp { mut service, mut viewer, mut agent, viewer_id, _relay, _dir } = logon_session_up("logon-mode", true).await;
     // 클립보드는 어느 쪽으로도 넘지 않는다: 뷰어 것은 도우미에 가지 않고(다음 것이 곧바로 입력), 도우미 것은 뷰어에 가지 않는다
     viewer.send(GuiToViewerNetMessage::ClipboardText { text: Redacted::new("secret".into()) }).await;
     viewer.send(GuiToViewerNetMessage::Input { events: Redacted::new(vec![RemoteInputEvent::Move { x: 1, y: 1 }]) }).await;
@@ -3399,7 +3403,7 @@ async fn a_logon_mode_host_serves_from_the_bootstrap_and_asks_the_service_for_it
 async fn a_logon_mode_session_whose_agent_vanished_waits_for_the_services_handover() {
     use gpv_remote_core::local_frame::LogonServiceToNetMessage;
 
-    let LogonSessionUp { mut service, mut viewer, agent, _relay, _dir, .. } = logon_session_up("logon-agent-vanished").await;
+    let LogonSessionUp { mut service, mut viewer, agent, _relay, _dir, .. } = logon_session_up("logon-agent-vanished", true).await;
     // 도우미 프로세스가 세션과 함께 사라졌다 — 두 파이프가 닫힌다
     drop(agent);
     // 서비스가 그 소멸을 보고(AgentExited) 인계로 넘기기까지의 지연
@@ -3412,6 +3416,63 @@ async fn a_logon_mode_session_whose_agent_vanished_waits_for_the_services_handov
     assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostHandover, .. })), "{audit:?}");
 }
 
+/// 느린 로그오프(0.96.6 실기): 도우미는 끝나는 옛 콘솔 세션과 함께 걷히고, Windows 가 콘솔을 넘겨 서비스가 `hostHandover` 로 끝내러 오기까지
+/// 5.6초가 걸렸다 — 옛 기한(2초)을 넘긴 늦은 인계도 그 사유로 끝나야 뷰어가 다시 붙는다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_whose_agent_vanished_takes_a_late_handover_from_a_slow_logoff() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonSessionUp { mut service, mut viewer, agent, _relay, _dir, .. } = logon_session_up("logon-agent-vanished-slow", true).await;
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostHandover }).await;
+    let reason = viewer.disconnect_reason().await;
+    assert!(reason == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostHandover }, "{reason:?}");
+    let (exit_code, audit) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+    assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostHandover, .. })), "{audit:?}");
+}
+
+/// 같은 경합에서 뷰어가 더 늦게 닿으면 도우미는 디스플레이 목록을 보내기 전에 걷힌다 — 그 길도 서비스의 인계를 기다린다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_whose_agent_vanished_before_its_display_list_waits_for_the_handover() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonSessionUp { mut service, mut viewer, agent, _relay, _dir, .. } = logon_session_up("logon-agent-vanished-early", false).await;
+    drop(agent);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostHandover }).await;
+    let reason = viewer.disconnect_reason().await;
+    assert!(reason == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostHandover }, "{reason:?}");
+    let (exit_code, audit) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+    assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostHandover, .. })), "{audit:?}");
+}
+
+/// 인계를 기다리는 동안 뷰어가 떠나면 기한을 채우지 않고 곧바로 그 사유로 끝난다 — 기한 내내 세션을 쥐면 그 뷰어의 다음 접속이 Busy 로 거절된다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_waiting_for_the_handover_ends_at_once_when_the_viewer_leaves() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonSessionUp { mut service, mut viewer, agent, _relay, _dir, .. } = logon_session_up("logon-agent-vanished-viewer-left", true).await;
+    drop(agent);
+    // net 이 도우미 링크의 끝을 보고 기다리기 시작한 뒤에 떠난다
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let left_at = std::time::Instant::now();
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    while !service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { .. })) {
+        service.pump().await.expect("logon net closed its link");
+    }
+    assert!(left_at.elapsed() < Duration::from_millis(5_000), "{:?}", left_at.elapsed());
+    assert!(service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::ViewerLeft, .. })), "{:?}", service.audit);
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostShutdown }).await;
+    let (exit_code, _) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+}
+
 /// 뷰어가 떠나면 서비스는 그 끝을 정리(도우미의 잠금 확인 · 연결 끝맺음) 전에 듣는다 — 정리 뒤에 들으면 그 사이 온 주인 GUI 의 임대를
 /// 인계 성공으로 적는다(0.95.13 실기 2b). 끝 알림은 한 번뿐이고, 정리가 끝난 뒤에도 상태가 세션을 되살리지 않는다. 감사 기록(잠금 확인
 /// 포함)은 정리 뒤에 남는다.
@@ -3420,7 +3481,7 @@ async fn a_logon_mode_session_whose_agent_vanished_waits_for_the_services_handov
 async fn a_logon_mode_session_tells_the_service_it_ended_before_its_cleanup() {
     use gpv_remote_core::local_frame::LogonServiceToNetMessage;
 
-    let LogonSessionUp { mut service, mut viewer, mut agent, _relay, _dir, .. } = logon_session_up("logon-viewer-left").await;
+    let LogonSessionUp { mut service, mut viewer, mut agent, _relay, _dir, .. } = logon_session_up("logon-viewer-left", true).await;
     viewer.send(GuiToViewerNetMessage::Stop).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft }));
     // 도우미는 아직 답하지 않았다(정리 중) — 그래도 끝 알림이 온다. 감사 줄은 정리 뒤라 아직 없다
