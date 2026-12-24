@@ -453,3 +453,315 @@ fn random_sequences_keep_their_long_summary() {
     println!("random long: ({}, {:#018x})", summary.0, summary.1);
     assert_eq!(summary, RANDOM_SEQUENCES_LONG_EXPECTED, "bitstream or pixels changed — see the module comment before updating");
 }
+
+// ---- 인코더가 바뀐 블록 · 줄만 보고 건너뛰는 일이 닿는 갈래(띠 건너 벡터, 8 의 배수 아닌 가장자리, 초기화 직후, 한 변이 8 이하인 화면)를 겨눈 열 ----
+//
+// 위의 고정 벡터 · 요약값이 못 잡은 변이(작은 화면에서 그림 견주기)가 있어서 따로 둔다. 실행마다 해시를 찍으니(`--nocapture`) 달라지면 어느 열인지 줄 diff 로 찾는다.
+// 장마다 디코더 화면이 인코더 복원과 같은지도 단언한다 — 다만 그 대조는 같은 빌드 안이라 바이트가 바뀐 것은 못 본다. 그것은 기대값이 본다.
+
+#[derive(Clone, Copy, Debug)]
+enum ReviewOp {
+    Step(SequenceStep),
+    /// 사각형을 검정(0)으로 — 초기화 장의 "직전 원본 0" 과 같은 블록
+    Black(u32, u32, u32, u32),
+    /// 사각형의 알파만 바꾼다(그림은 그대로여야 한다)
+    Alpha(u32, u32, u32, u32),
+}
+
+fn review_apply(op: ReviewOp, picture: &mut Vec<u8>, width: u32, height: u32, frame: u32, shift: &mut u32) {
+    match op {
+        ReviewOp::Step(step) => sequence_apply(step, picture, width, height, frame, shift),
+        ReviewOp::Black(x, y, w, h) => sequence_paint(picture, width, height, (x, y, w, h), |_, _| [0, 0, 0, 0xff]),
+        ReviewOp::Alpha(x, y, w, h) => {
+            for py in y.min(height)..(y + h).min(height) {
+                for px in x.min(width)..(x + w).min(width) {
+                    picture[((py * width + px) * 4 + 3) as usize] = (frame * 53 % 256) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// 장마다 여러 일을 한 뒤 넘긴다. (바이트 합, 비트열 해시, 화면 해시)
+fn review_run(width: u32, height: u32, profile: ScreenCodecProfile, columns: usize, threads: usize, qualities: &[u8], frames: &[Vec<ReviewOp>], label: &str) -> (usize, u64, u64) {
+    let mut encoder = ScreenEncoder::new_with_profile(width, height, threads, columns, profile).unwrap();
+    let mut stream = encoder.stream_header();
+    let mut decoder = ScreenDecoder::new(&stream).unwrap();
+    let mut picture = sequence_text_picture(width, height, 0);
+    let (mut shift, mut total, mut frame, mut shown) = (0, 0, Vec::new(), Vec::new());
+    for (index, ops) in frames.iter().enumerate() {
+        encoder.set_quality(qualities[index % qualities.len()]);
+        for &op in ops {
+            review_apply(op, &mut picture, width, height, index as u32, &mut shift);
+        }
+        let has = |want: fn(&SequenceStep) -> bool| ops.iter().any(|op| matches!(op, ReviewOp::Step(step) if want(step)));
+        let rows = ops.iter().find_map(|op| if let ReviewOp::Step(SequenceStep::Rows(rows)) = op { Some(*rows) } else { None });
+        if has(|s| matches!(s, SequenceStep::Reset)) {
+            encoder.request_reset();
+        }
+        let kind = if has(|s| matches!(s, SequenceStep::LastAsReset)) {
+            encoder.encode_last_picture_as_reset(&mut frame)
+        } else if let Some(rows) = rows {
+            let rows = rows.clamp(1, height);
+            encoder.encode_bgra_rows(&picture[..(width * rows * 4) as usize], rows, &mut frame).unwrap()
+        } else {
+            encoder.encode_bgra(&picture, &mut frame).unwrap()
+        };
+        if kind != EncodedScreenFrame::Unchanged {
+            decoder.decode(&frame).unwrap_or_else(|why| panic!("{label} frame {index}: {why}"));
+        }
+        assert!(decoder.picture() == encoder.reconstructed_picture(), "{label} frame {index}: decoder differs from the encoder");
+        total += frame.len();
+        stream.extend((frame.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&frame);
+        shown.extend(fnv1a64(decoder.picture().into_iter().flat_map(|p| p.to_le_bytes())).to_le_bytes());
+    }
+    (total, fnv1a64(stream), fnv1a64(shown))
+}
+
+fn review_columns(width: u32, profile: ScreenCodecProfile, wanted: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = wanted.iter().copied().filter(|&c| crate::screen_columns::screen_column_edges(crate::padded(width), c, profile).is_some()).collect();
+    out.dedup();
+    out
+}
+
+struct ReviewCase {
+    name: &'static str,
+    width: u32,
+    height: u32,
+    qualities: Vec<u8>,
+    frames: Vec<Vec<ReviewOp>>,
+}
+
+fn review_targeted_cases() -> Vec<ReviewCase> {
+    use ReviewOp::*;
+    use SequenceStep::*;
+    let s = Step;
+    let cycle = |pattern: Vec<Vec<ReviewOp>>, frames: usize| -> Vec<Vec<ReviewOp>> { pattern.iter().cycle().take(frames).cloned().collect() };
+    vec![
+        // 띠를 건너 같은 벡터로 베낀다 — 띠 사이 직전 벡터 상태가 짐작과 어긋나 뒤 띠를 다시 정하는 갈래(바뀐 블록 없는 띠는 건너뛴다)
+        ReviewCase {
+            name: "bands_vectors",
+            width: 1920,
+            height: 1080,
+            qualities: vec![40, 40, 0, 44],
+            frames: cycle(
+                vec![
+                    vec![s(Paste(100, 100, 300, 108, 32)), s(Paste(500, 400, 700, 408, 32)), s(Paste(900, 800, 1100, 808, 24)), s(Block(40, 600)), s(Block(1800, 1000))],
+                    vec![s(Paste(50, 200, 60, 180, 40)), s(Paste(1000, 500, 1010, 480, 40)), s(Block(8, 8))],
+                    vec![s(Typing(100, 1000, 400, 32)), s(Block(0, 0))],
+                    vec![s(Still)],
+                    vec![s(Paste(300, 108, 100, 100, 32)), s(Paste(700, 408, 500, 400, 32)), s(Fill(1600, 40, 64, 64)), s(Fill(1600, 900, 16, 8))],
+                    vec![s(Block(1912, 1072)), s(Block(1912, 0)), s(Block(0, 1072))],
+                    vec![s(Scroll(1))],
+                    vec![s(Block(960, 540)), s(Paste(960, 540, 968, 540, 8)), s(Paste(960, 540, 976, 548, 8))],
+                    vec![s(Fill(0, 520, 1920, 16))],
+                    vec![s(Typing(1700, 100, 200, 32)), s(Typing(20, 700, 200, 32))],
+                ],
+                40,
+            ),
+        },
+        // 높이 · 폭이 8 의 배수가 아니다 — 마지막 줄 · 마지막 열만, 알파만, 검정, 초기화 · 첫 화면 띠
+        ReviewCase {
+            name: "edges",
+            width: 1366,
+            height: 1083,
+            qualities: vec![40, 24, 0],
+            frames: cycle(
+                vec![
+                    vec![s(Fill(0, 1082, 1366, 1))],
+                    vec![s(Fill(1365, 0, 1, 1083))],
+                    vec![s(Fill(1365, 1082, 1, 1))],
+                    vec![Alpha(0, 0, 1366, 1083)],
+                    vec![s(Still)],
+                    vec![Black(0, 0, 400, 300), Black(1000, 1000, 366, 83)],
+                    vec![s(Reset)],
+                    vec![s(Block(200, 200))],
+                    vec![s(Block(1360, 1080)), s(Fill(1364, 1076, 2, 7))],
+                    vec![s(LastAsReset)],
+                    vec![s(Fill(0, 1079, 1366, 1))],
+                    vec![s(Rows(500))],
+                    vec![s(Block(600, 1078)), s(Rows(1083))],
+                    vec![s(Fill(0, 1080, 1366, 3))],
+                    vec![s(Fill(0, 1075, 8, 1))],
+                    vec![Black(0, 1076, 1366, 7)],
+                    vec![s(Reset), Black(800, 0, 566, 1083)],
+                    vec![s(Fill(900, 1082, 20, 1)), s(Fill(1365, 500, 1, 1))],
+                ],
+                45,
+            ),
+        },
+        // 변환 후보가 붙은 MB 줄 · 떨어진 MB 줄 · 맨 아래 줄
+        ReviewCase {
+            name: "transform_rows",
+            width: 1280,
+            height: 720,
+            qualities: vec![40, 44, 36],
+            frames: cycle(
+                vec![
+                    vec![s(Flow(64, 0, 48, 16)), s(Flow(64, 16, 48, 16)), s(Flow(500, 64, 32, 16)), s(Flow(900, 700, 64, 20))],
+                    vec![s(Flow(64, 0, 48, 32)), s(Block(500, 64))],
+                    vec![s(Flow(0, 100, 1280, 16)), s(Flow(600, 132, 48, 16))],
+                    vec![s(Still)],
+                    vec![s(Flow(1232, 0, 48, 720))],
+                    vec![s(Flow(300, 300, 200, 100)), s(Typing(10, 10, 100, 16))],
+                    vec![s(Block(640, 352))],
+                ],
+                35,
+            ),
+        },
+        ReviewCase {
+            name: "after_reset_small",
+            width: 1920,
+            height: 1088,
+            qualities: vec![40],
+            frames: cycle(
+                vec![
+                    vec![s(Reset), s(Block(100, 100))],
+                    vec![s(Block(100, 100))],
+                    vec![s(Block(1000, 900))],
+                    vec![s(LastAsReset)],
+                    vec![s(Block(1000, 900))],
+                    vec![s(Rows(300))],
+                    vec![s(Rows(1088))],
+                    vec![s(Block(1500, 1080))],
+                    vec![s(Still)],
+                    vec![Black(0, 0, 1920, 1088)],
+                    vec![s(Reset)],
+                    vec![s(Block(64, 64))],
+                ],
+                36,
+            ),
+        },
+    ]
+}
+
+/// 한 변이 8 이하이거나 조금 넘는 작은 화면
+fn review_tiny_cases() -> Vec<ReviewCase> {
+    use ReviewOp::*;
+    use SequenceStep::*;
+    let s = Step;
+    let pattern = vec![
+        vec![s(Fill(0, 0, 3, 2))],
+        vec![s(Fill(1, 4, 2, 4))],
+        vec![s(Still)],
+        vec![s(Fill(0, 15, 20, 1))],
+        vec![s(Rows(3))],
+        vec![s(Fill(0, 0, 1, 1)), s(Rows(400))],
+        vec![Alpha(0, 0, 400, 400)],
+        vec![s(Reset)],
+        vec![s(Fill(4, 4, 1, 1))],
+        vec![s(LastAsReset)],
+        vec![Black(0, 0, 4, 400)],
+        vec![s(Fill(0, 8, 400, 1))],
+        vec![s(Fill(8, 0, 1, 400))],
+        vec![s(Scroll(1))],
+    ];
+    [(5, 5), (300, 5), (7, 200), (9, 9), (16, 16), (17, 9), (8, 300), (9, 300), (300, 8), (300, 15)]
+        .into_iter()
+        .map(|(width, height)| ReviewCase { name: "tiny", width, height, qualities: vec![40, 0, 24], frames: pattern.iter().cycle().take(28).cloned().collect() })
+        .collect()
+}
+
+fn review_random_case(noise: &mut crate::tests::Noise, max_width: u32, max_height: u32, frames: usize) -> (ReviewCase, ScreenCodecProfile, usize, usize) {
+    use ReviewOp::*;
+    use SequenceStep::*;
+    let mut below = |limit: u32| (noise.next() % u64::from(limit.max(1))) as u32;
+    let (width, height) = (1 + below(max_width), 1 + below(max_height));
+    let profile = if below(2) == 0 { ScreenCodecProfile::Screen } else { ScreenCodecProfile::Video };
+    let wanted = 1 + below(4) as usize;
+    let columns = (1..=wanted).rev().find(|&columns| crate::screen_columns::screen_column_edges(crate::padded(width), columns, profile).is_some()).unwrap_or(1);
+    let threads = [1, 3, 8, 16][below(4) as usize];
+    let qualities: Vec<u8> = (0..1 + below(4)).map(|_| [0, 8, 24, 28, 36, 40, 44, 63][below(8) as usize]).collect();
+    let frames = (0..frames)
+        .map(|_| {
+            let mut ops = Vec::new();
+            for _ in 0..1 + below(4) {
+                let (x, y) = (below(width), below(height));
+                let (w, h) = (1 + below(64), 1 + below(48));
+                ops.push(match below(40) {
+                    0..=9 => Step(Block(x / 8 * 8, y / 8 * 8)),
+                    10..=13 => Step(Block(x, y)),
+                    14..=18 => Step(Typing(x, y, w.max(8), h.max(16))),
+                    19..=22 => Step(Paste(x, y, below(width), below(height), 4 + below(29))),
+                    23..=24 => Step(Fill(x, y, w, h)),
+                    25 => Step(Fill(0, height - 1, width, 1)),
+                    26 => Step(Fill(width - 1, y, 1, h)),
+                    27..=29 => Step(Still),
+                    30..=31 => Step(Flow(x, y, w, h)),
+                    32 => Step(Flow(0, 0, width, height)),
+                    33 => Step(Scroll(1 + below(9))),
+                    34 => Step(Reset),
+                    35 => Step(LastAsReset),
+                    36 => Step(Rows(1 + below(height))),
+                    37 => Black(x, y, w * 2, h * 2),
+                    38 => Alpha(0, 0, width, height),
+                    _ => Step(Fill(x, y, 1, 1)),
+                });
+            }
+            ops
+        })
+        .collect();
+    (ReviewCase { name: "random", width, height, qualities, frames }, profile, columns, threads)
+}
+
+/// 열마다 프로필 둘 × 기둥 1 · 2 · 4(되는 것만) × 스레드 1 · 3 · 8 · 16 을 돌려 (비트열 해시, 화면 해시) 를 이은 것의 해시
+fn review_cases_summary(cases: Vec<ReviewCase>) -> u64 {
+    use ScreenCodecProfile::{Screen, Video};
+    let mut all = Vec::new();
+    for case in cases {
+        for profile in [Screen, Video] {
+            for columns in review_columns(case.width, profile, &[1, 2, 4]) {
+                for threads in [1, 3, 8, 16] {
+                    let label = format!("{} {}x{} {profile:?} c{columns} t{threads}", case.name, case.width, case.height);
+                    let result = review_run(case.width, case.height, profile, columns, threads, &case.qualities, &case.frames, &label);
+                    println!("RV {label} -> ({}, {:#018x}, {:#018x})", result.0, result.1, result.2);
+                    all.extend(result.1.to_le_bytes());
+                    all.extend(result.2.to_le_bytes());
+                }
+            }
+        }
+    }
+    fnv1a64(all)
+}
+
+// 기대값은 3ec7c67(origin/main 9c81ddc 코드 + 시험) 이 낸 값이다 — 2248273 도 같다.
+// 한 변이 8 이하인 화면에서 그림 견주기를 켜면(아래 채움 줄이 다음 블록 줄에 있다) 이 짧은 시험만 빨개진다 — 위의 고정 벡터 · 요약값은 못 잡았다.
+const REVIEW_TINY_EXPECTED: u64 = 0xbd1e_f4ef_ab05_2625;
+const REVIEW_TARGETED_EXPECTED: u64 = 0x6177_4616_2bf4_232d;
+const REVIEW_RANDOM_EXPECTED: u64 = 0x18f2_a524_4b2c_4885;
+
+#[test]
+fn small_screens_keep_their_review_summary() {
+    let summary = review_cases_summary(review_tiny_cases());
+    println!("RV tiny summary {summary:#018x}");
+    assert_eq!(summary, REVIEW_TINY_EXPECTED, "bitstream or pixels changed — see the module comment before updating");
+}
+
+#[test]
+#[ignore = "minutes — run with --release --ignored before and after reworking encoder internals"]
+fn targeted_sequences_keep_their_review_summary() {
+    let summary = review_cases_summary(review_targeted_cases().into_iter().chain(review_tiny_cases()).collect());
+    println!("RV targeted summary {summary:#018x}");
+    assert_eq!(summary, REVIEW_TARGETED_EXPECTED, "bitstream or pixels changed — see the module comment before updating");
+}
+
+#[test]
+#[ignore = "minutes — run with --release --ignored before and after reworking encoder internals"]
+fn random_small_change_sequences_keep_their_review_summary() {
+    let mut all = Vec::new();
+    for seed in [0x5256_0001u64, 0x5256_0002, 0x5256_0003] {
+        let mut noise = crate::tests::Noise(seed);
+        for stream in 0..12 {
+            let (case, profile, columns, threads) = review_random_case(&mut noise, 1920, 1200, 40);
+            let label = format!("random {seed:#x}/{stream} {}x{} {profile:?} c{columns} t{threads}", case.width, case.height);
+            let result = review_run(case.width, case.height, profile, columns, threads, &case.qualities, &case.frames, &label);
+            println!("RV {label} -> ({}, {:#018x}, {:#018x})", result.0, result.1, result.2);
+            all.extend(result.1.to_le_bytes());
+            all.extend(result.2.to_le_bytes());
+        }
+    }
+    let summary = fnv1a64(all);
+    println!("RV random summary {summary:#018x}");
+    assert_eq!(summary, REVIEW_RANDOM_EXPECTED, "bitstream or pixels changed — see the module comment before updating");
+}
