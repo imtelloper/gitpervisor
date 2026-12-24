@@ -258,7 +258,8 @@ fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], changed
     run_busy_pieces(estimates.chunks_mut(blocks_wide), |by| changed_rows[by], &|jobs, work| threads.run(jobs, work), &|by, row| {
         for (bx, estimate) in row.iter_mut().enumerate() {
             let k = by * blocks_wide + bx;
-            if let Some(bound) = first_limit(&inputs.proposals[k]).filter(|_| changed[k]) {
+            // 바뀐 블록인지를 먼저 본다 — 제안(52바이트)은 바뀐 블록에서만 읽는다
+            if let Some(bound) = changed[k].then(|| first_limit(&inputs.proposals[k])).flatten() {
                 let limit = (bound as f64 / ratio).min(4.0e9) as u32;
                 *estimate = (estimate_exact(k, limit as f64), limit);
             }
@@ -576,7 +577,8 @@ impl DifferenceEncoder {
         }
         core.reconstruction.begin_frame(&core.canvas, &run_jobs);
         self.changed.clear();
-        self.changed.extend(proposals.iter().map(|p| p.changed));
+        self.changed.extend_from_slice(core.structure.changed());
+        debug_assert!(self.changed.iter().zip(proposals).all(|(&c, p)| c == p.changed), "changed flags differ from the proposals");
         let changed = &self.changed;
         // 이 장에 캔버스 · 목표가 바뀔 수 있는 곳은 바뀐 블록뿐이다(구조층 명령 · 변환 · 무손실 블록 모두 그 안) — 블록 줄마다 나누는 일은 이 줄만 돈다
         self.changed_rows.clear();

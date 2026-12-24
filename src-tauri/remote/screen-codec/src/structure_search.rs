@@ -618,6 +618,11 @@ impl StructureSearch {
         &self.proposals
     }
 
+    /// 블록마다 "바뀌었나" — `proposals()[k].changed` 와 같다(제안은 바뀐 블록에만 `changed` 를 세운다). 52바이트 제안을 훑지 않고 읽는다.
+    pub(crate) fn changed(&self) -> &[bool] {
+        &self.changed
+    }
+
     /// 비트 추정은 장 시작 때의 적응 확률로 한다.
     pub(crate) fn model(&self) -> &StructureModel {
         &self.model
