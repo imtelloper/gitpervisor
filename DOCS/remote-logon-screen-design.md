@@ -475,10 +475,18 @@ LOCK 사이 최대 1초는 "주인 · 풀림"으로 보이므로 상태 기계�
   넘김 → 잠금, 다른 사용자 → 끊고 잠금, 로그온 화면 → 다시 받기, 주인이 다시 잠가도 기다림(세션이 있는 인계 대기와 같다), 콘솔 모름에서 돌아오면
   넘기지 않은 것으로 보고 잠근다. 도우미가 끝나기를 기다리지 않는 것은 그사이 뷰어가 스스로 끊기면 그것과 도우미 소멸을 가를 수 없어서다 — 세션이
   살아 있는 인계 대기에서 뷰어가 끊기면 도우미가 어디 있든 지금처럼 곧바로 인계 실패 잠금. net 은 로그온 모드에서 도우미 링크를 잃으면 서비스의
-  끝내기를 2초(`host_session.rs:LOGON_AGENT_LOSS_GRACE_MS`) 기다린 뒤에야 `captureFailed`로 끝낸다(서비스 판정이 도우미 소멸보다 늦을 때의 안전판).
+  끝내기를 10초(`host_session.rs:LOGON_AGENT_LOSS_GRACE_MS`) 기다린 뒤에야 `captureFailed`로 끝낸다(서비스 판정이 도우미 소멸보다 늦을 때의 안전판).
+  세션 중뿐 아니라 디스플레이 목록 전 · 첫 캡쳐 시작 쓰기 실패에서도 같다. 느린 로그오프에서는 도우미가 끝나는 옛 콘솔 세션과 함께 걷힌 뒤 Windows 가
+  콘솔을 새 로그온 화면 세션으로 넘기기까지 5.6초가 걸려(0.96.6 실기) 옛 기한 2초가 먼저 끝났다 — 10초는 관측 최악의 약 1.8배다. 기다리는 동안에도
+  서비스의 `End` 는 곧바로 닿고, 뷰어가 떠나면(`Bye` · 연결 끝) 곧바로 끝낸다. 도우미가 보고한 캡쳐 실패 · 기동 실패는 이 기한을 타지 않는다
+  (예외: 그 보고가 대기열에 남은 채 도우미 쓰기가 먼저 실패하면 기한 뒤 같은 사유).
   판정 표: `a_helper_on_the_vanishing_logon_session_hands_the_viewer_over_and_keeps_the_handover` ·
   `a_released_handover_locks_past_the_deadline_and_follows_console_changes` · `a_viewer_leaving_during_the_handover_still_locks_at_once`, net:
-  `relay_session.rs:a_logon_mode_session_whose_agent_vanished_waits_for_the_services_handover`.
+  `relay_session.rs:a_logon_mode_session_whose_agent_vanished_waits_for_the_services_handover` ·
+  `a_logon_mode_session_whose_agent_vanished_takes_a_late_handover_from_a_slow_logoff` ·
+  `a_logon_mode_session_whose_agent_vanished_before_its_display_list_waits_for_the_handover` ·
+  `a_logon_mode_session_waiting_for_the_handover_ends_at_once_when_the_viewer_leaves` ·
+  `a_logon_mode_session_whose_agent_vanished_ends_as_capture_failed_when_no_handover_comes`(첫 캡쳐 시작 쓰기 실패 자리는 시험이 없다).
   원격 로그온 표시(`Receiving.remote_logon_until_ms`)는 아래 (4)의 규칙 그대로 이 경로도 덮는다 — 풀리기 전 잠김 순간에 뷰어 세션이 끝나도
   이어지는 "주인 · 풀림"을 잠근 뒤 쉬고, 콘솔 모름(관찰 실패 포함)을 거쳐도 표시가 이어진다(`a_remote_logon_that_loses_its_session_before_the_unlock_still_locks`).
   macOS는 콘솔 번호가 고정(0)이라 번호 바뀜 예외는 해당 없고, "콘솔 모름"(이름은 있는데 uid 없음)만 같은 규칙을 탄다.
@@ -880,6 +888,7 @@ root에서 사용자 세션을 잠그는 수단 · 백그라운드 항목 알림
 | 0.95.15 (Server 2022) | 정책 기본값(Ctrl+Alt+Del 요구) 그대로 PASS: 로그온 화면 [Ctrl+Alt+Del] 4/4(도우미 청함 → 서비스 SendSAS, 0.01초 안에 자격 증명 화면) → 원격 암호 → 인계 3회(Bye → 첫 키프레임 4.24 · 5.58 · 5.36초), 1초 안 두 번째 청함은 걸러짐, SoftwareSASGeneration 은 매번 없음으로 되돌아오고 옛 sas-policy.json 은 새 판 첫 시작에 지워짐. 잠금 화면 · 사용자 세션의 [Ctrl+Alt+Del] 은 GUI 가 임대를 쥔 사용자 세션 중계 경로로 PASS(회귀 없음). 뷰어: 인계 재접속을 기다리는 사이 툴바 [끊기]가 남고 누르면 재접속을 멈춘다(끝 카드 stopped, 새 connect 없음) → 원격 PC 는 GUI 120초 규칙으로 잠김(그 120초 동안은 풀린 채 — 설계 규칙). 업데이트 설치는 서비스를 멈추고 새 판으로 다시 띄웠다 |
 | 0.96.4 | 로그오프 때 앱이 net 보다 먼저 종료 차례를 받아 Bye 를 보낸다(§4.5 (1) 1). 임대 없는 로그아웃 → 뷰어가 같은 초에 `hostShutdown`. 임대를 쥔 로그아웃 3회: 뷰어가 같은 초에 `hostHandover`, 로그온 화면 첫 영상 9.3초 · (멈춤) · 6.0초 — 한 회는 다시 건 접속이 끝나는 옛 세션에 붙었다가 `consoleUserChanged`로 멈췄다 → 번호 바뀜 사유 수정(§4.3). 앱만 끄기는 전과 같이 `hostShutdown`. 다시 시작 1회: 멈추는 서비스에 닿아 `unknownToHost`로 멈춤 → 뷰어의 따라가기 수정(§4.5 (1) 3) |
 | 0.96.5 | 번호 바뀜 사유 수정 확인 — 로그오프 6회 모두 스스로 로그온 화면까지 왔다(`consoleUserChanged` 0건), 로그인 뒤 인계 6/6(Bye → 사용자 세션 3 ~ 5초). 보통 로그오프 4회: 로그오프 → 로그온 화면 첫 영상 4.6 · 5.3 · 5.3 · 6.3초. 종료에 5초 걸리는 앱을 띄운 2회: 옛 세션에 붙었다가 `hostHandover`로 넘어와 10.8 · 10.9초 — **목표 10초 미달**(새 로그온 화면 세션이 서기까지 7.8 · 7.9초, 옛 세션에 머문 3.3 · 3.0초, 다시 걸어 첫 영상까지 3.3초). 다시 시작(자동 로그온 끔) 1회: 23.5초 뒤 스스로 로그온 화면(서비스는 14초 뒤 다시 섰고 나머지는 뷰어의 한 시도가 20초 기한까지 버틴 시간). 뷰어의 `unknownToHost` 따라가기는 이 회차 뒤에 넣어 실기로는 재지 못했다 |
+| 0.96.6 | 느린 로그오프(앱 다섯 · WM_ENDSESSION 5초) 2/2 FAIL: 뷰어가 끝나는 옛 세션(1)에 붙은 뒤 도우미가 로그오프 +6.0 · +7.1초에 그 세션과 함께 걷히고, 콘솔 번호 바뀜이 그 5.66 · 5.57초 뒤였다(0.96.5 는 1.18 · 0.76초). net 의 도우미 소멸 유예 2초가 먼저 끝나 `captureFailed`, 뷰어 멈춤. 회귀 아님(끝 사유 길 무변경) → 유예 10초 · 목록 전 소멸 · 첫 캡쳐 시작 실패에도 같은 유예 · 기다리는 중 뷰어가 떠나면 곧바로 끝 · 서비스 로그에 도우미 종료 코드. VM 재확인 전 |
 
 **알려진 한계**: GPU 없는 PC 는 0.95.8~0.95.12 에서 첫 하드웨어 인코더(`h264_mf`)가 exit 21 로 끝나 "깨우고 다시 한 번"을 써 버려 첫 키프레임이 1초쯤 늦었다
 → 영상 프로세서 없는 어댑터는 인코더 실패(24)로 바로 끝내고, 깨우기 재시도는 화면과 무관한 끝(24 · 20 · 2)에는 쓰지 않으며 후보마다 한 번이다(VM 재확인 전).
