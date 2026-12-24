@@ -319,7 +319,7 @@ export function attachRemoteInputCapture(
   const enqueue = (event: RemoteInputEvent) => {
     appendRemoteInputEvent(queue, event);
     // 키 · 버튼은 다음 프레임을 기다리지 않는다 — 이동 · 휠과 달리 브라우저가 프레임에 맞춰 주지 않아 rAF 를 기다리면 0~16.7ms 를 그냥 버린다.
-    // 앞 묶음이 날아가 있으면 sendNext 가 물러나고 그 응답이 곧바로 이어 보낸다(그 앞에 쌓인 이동도 같은 묶음으로 순서대로 나간다).
+    // 앞 묶음이 날아가 있으면 sendNext 가 물러나고 그 응답이(답을 잃었으면 500ms 뒤 rAF 가) 이어 보낸다(그 앞에 쌓인 이동도 같은 묶음으로 순서대로 나간다).
     if (remoteInputEventSkipsFrame(event)) sendNext();
     scheduleSend();
   };

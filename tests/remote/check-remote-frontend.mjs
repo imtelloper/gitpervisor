@@ -403,6 +403,35 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     capture.detach();
   }
 
+  {
+    // 답을 잃은 것으로 보고 넘긴 호출의 늦은 답 — 그 뒤에 보낸 묶음이 아직 날아가 있으면 겹쳐 보내지 않는다. 500ms 넘김은 가짜 시계로만 탄다.
+    const realPerformance = Object.getOwnPropertyDescriptor(globalThis, "performance");
+    let nowMs = 1000;
+    Object.defineProperty(globalThis, "performance", { value: { now: () => nowMs }, configurable: true, writable: true });
+    try {
+      frames.length = 0;
+      const capture = attach("linux");
+      const keys = (call) => JSON.stringify(call?.events.filter((event) => event.t !== "lockState"));
+      capture.key("keydown", "KeyA");
+      nowMs += 600;
+      capture.key("keydown", "KeyB");
+      check("앞 호출이 500ms 넘게 답이 없으면 다음 묶음을 보낸다", capture.calls.length === 2 && keys(capture.calls[1]) === JSON.stringify([{ t: "key", code: "KeyB", down: true, repeat: false }]), keys(capture.calls[1]));
+      capture.key("keyup", "KeyB");
+      nowMs += 10;
+      capture.calls[0].resolve();
+      await settle();
+      check("넘긴 호출의 늦은 답은 날아가 있는 묶음 위에 겹쳐 보내지 않는다", capture.calls.length === 2, JSON.stringify(capture.calls.map((c) => c.events)));
+      capture.calls[1].resolve();
+      await settle();
+      check("날아가 있던 묶음의 답이 오면 rAF 없이 뗌이 나간다", capture.calls.length === 3 && keys(capture.calls[2]) === JSON.stringify([{ t: "key", code: "KeyB", down: false, repeat: false }]), keys(capture.calls[2]));
+      capture.calls[2]?.resolve();
+      await settle();
+      capture.detach();
+    } finally {
+      Object.defineProperty(globalThis, "performance", realPerformance);
+    }
+  }
+
   console.log("입력 — 포인터 이벤트의 수식키 보정(input-9)");
   {
     const keyEvent = (code, down) => ({ t: "key", code, down, repeat: false });
