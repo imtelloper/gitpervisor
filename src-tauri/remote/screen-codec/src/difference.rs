@@ -558,7 +558,10 @@ impl DifferenceEncoder {
         let mut motion_hints: Vec<(i32, i32)> = frequent_motion_vectors(copies(), |age| age == 0).iter().map(|v| (v.dx, v.dy)).collect();
         if let [Some(a), Some(b)] = self.recent_motion {
             // 등가속 외삽(2a - b): 넘김 · 관성 스크롤은 장마다 속도가 고르게 줄어 직전 벡터에서 벗어난다
-            let extrapolated = (2 * a.0 - b.0, 2 * a.1 - b.1);
+            // 복사 벡터가 없는 장이 이어지면 이 값이 recent_motion 으로 되먹여 끝없이 자란다(진짜 벡터가 끼면 폭이 뛴다). 화면 밖 벡터는
+            // vector_in_range 가 버려 비트열에 닿지 않으니, 감아서 릴리스와 같은 값을 디버그에서도 낸다(넘침 검사가 켜진 dev 빌드의 긴 실행이 패닉했다).
+            // ponytail: 되먹임 자체를 끊으면(고른 벡터만 넣기) 힌트 칸이 비어 인코더 출력이 바뀐다 — 장면 묶음으로 잰 뒤에 바꾼다
+            let extrapolated = (a.0.wrapping_mul(2).wrapping_sub(b.0), a.1.wrapping_mul(2).wrapping_sub(b.1));
             if a != b && !motion_hints.contains(&extrapolated) {
                 motion_hints.push(extrapolated);
             }
@@ -1475,5 +1478,16 @@ mod tests {
         let mut unknown_flags = frames[0].0.clone();
         unknown_flags[0] |= 0x80;
         assert!(decoder.decode(&unknown_flags).is_err());
+    }
+
+    #[test]
+    fn a_runaway_motion_extrapolation_does_not_overflow_in_a_debug_build() {
+        // 앞 장 복사 벡터가 없는 장이 이어지면 외삽값이 recent_motion 으로 되먹여 자란다 — 무작위 긴 열에서 실제로 이 크기에 닿았다
+        let (width, height) = (64, 48);
+        let mut encoder = DifferenceEncoder::new(width, height, 1);
+        let mut out = Vec::new();
+        encoder.encode(&mixed_picture(width, height, 0), &mut out);
+        encoder.recent_motion = [Some((0, 1_087_486_487)), Some((0, 0))];
+        assert_ne!(encoder.encode(&mixed_picture(width, height, 1), &mut out), EncodedScreenFrame::Unchanged);
     }
 }
