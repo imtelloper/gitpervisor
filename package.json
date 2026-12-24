@@ -14,10 +14,10 @@
   "bugs": "https://github.com/imtelloper/gitpervisor/issues",
   "scripts": {
     "predev": "node scripts/copy-pdfjs-assets.mjs && node scripts/build-screen-codec-wasm.mjs",
-    "dev": "vite",
+    "dev": "vite --config vite.config.ts",
     "prebuild": "node scripts/copy-pdfjs-assets.mjs && node scripts/build-screen-codec-wasm.mjs",
     "build": "tsc && vite build --config vite.config.ts && node scripts/third-party-notices.mjs",
-    "preview": "vite preview",
+    "preview": "vite preview --config vite.config.ts",
     "tauri": "tauri",
     "predev:app": "node scripts/sweep-cargo-target.mjs && node scripts/build-screen-codec-wasm.mjs",
     "dev:app": "tauri dev --features remote-dev-tools --config src-tauri/tauri.dev.conf.json",

@@ -91,7 +91,7 @@ const PROD_TARGET = join(REPO, "src-tauri", "target", "e2e-prod");
 const PROD_EXE = join(PROD_TARGET, "debug", "gitpervisor.exe");
 const APP_EXE = PROD ? PROD_EXE : DEV_EXE;
 /** prod 모드에서 도는 스위트 — **훅 없이 도는 단언**(prod 블록)이 있는 것만. 나머지는 훅이 없어 통째로 skip 한다. */
-const PROD_SUITES = "61,72,74,75,76,78,83";
+const PROD_SUITES = "61,72,74,75,76,78,83,84";
 /** 원격 데스크톱 스위트(74)가 이 회차에 도는가 — 그럴 때만 원격 실행 파일 둘을 빌드한다(iroh 트리가 딸려 와 몇 분이고,
  *  원격 크레이트가 컴파일되지 않는 순간에도 다른 스위트의 좁힌 회차는 돌아야 한다). */
 const RUNS_REMOTE_SUITE = ((list) => !list.length || list.includes("74"))(
@@ -594,7 +594,8 @@ async function main() {
     console.log("vite 이미 실행 중 — 그대로 씁니다(끝나도 안 끕니다)");
   } else {
     console.log("vite 기동 중…");
-    launch(process.execPath, [VITE_JS, "--port", String(VITE_PORT)], {}, "vite");
+    // 설정 파일을 못 박는다 — 옛 vite.config.js(gitignore)가 남아 있으면 vite 가 그것을 먼저 읽어 옛 설정으로 돈다(CLAUDE.md 「빌드」).
+    launch(process.execPath, [VITE_JS, "--config", "vite.config.ts", "--port", String(VITE_PORT)], {}, "vite");
     if (!(await waitFor(`vite(${VITE_PORT})`, () => alive(VITE_URL), 60, 1000))) {
       cleanup();
       process.exit(2);

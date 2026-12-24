@@ -106,6 +106,8 @@ const SUITES = [
   "./suites/82-side-terminal.mjs",
   // 오피스 도구 창 — 자기 폴더(gpv-office-apps-*)에 문서 셋을 만들고, 백업은 자기 파일 이름 것만 지운다. WASM 을 굽지 않은 기계에서는 건너뛴다.
   "./suites/83-office-apps.mjs",
+  // 코드 편집기 아이콘 글꼴 — 읽기만 한다. 훅 없이 돌아 prod 모드(CSP · 번들 경로)에서도 같은 단언.
+  "./suites/84-editor-icon-font.mjs",
   // 잔디·요약. 자기 전용 레포를 따로 만들어 쓴다(공유 픽스처엔 앞선 스위트의 오늘 커밋이 쌓인다).
   "./suites/48-report.mjs",
   // 번역 본문 단언은 LLM(런타임+모델)이 준비된 경우에만 — 아니면 그 부분만 skip 한다.
