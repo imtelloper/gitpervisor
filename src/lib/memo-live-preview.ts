@@ -6,10 +6,11 @@ import { StateField, type EditorState, type Extension, type Range } from "@codem
 import { Decoration, type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
 
 import { currentMessages } from "../i18n/ui-language";
+import { errorMessage } from "./ipc";
 import {
   addMemoImage,
   memoImageIsEncoding,
-  memoImagePngFallbackUrl,
+  memoImageJpegFallbackUrl,
   memoImageUrl,
 } from "./memo-image-pipeline";
 import {
@@ -123,9 +124,9 @@ class MemoImageWidget extends WidgetType {
     wrap.append(img, status, handle);
     this.applyTo(wrap);
 
-    const fail = () => {
+    const fail = (reason: string) => {
       wrap.dataset.state = "missing";
-      status.textContent = t.imageMissing;
+      status.textContent = reason;
       view.requestMeasure();
     };
     const show = (url: string) => {
@@ -136,15 +137,15 @@ class MemoImageWidget extends WidgetType {
       // 줄 높이가 그림 높이로 바뀐다 — 편집기의 높이 지도를 다시 재게 한다.
       view.requestMeasure();
     });
-    // 받은 바이트를 <img> 가 못 그린다 = AVIF 를 못 푸는 웹뷰(배포판 WebKitGTK). 한 번만 PNG 로 풀어 본다.
-    let triedPng = false;
+    // 받은 바이트를 <img> 가 못 그린다 = 옛 AVIF 를 못 푸는 웹뷰(배포판 WebKitGTK). 한 번만 JPEG 로 바꿔 받는다.
+    let triedJpeg = false;
     img.addEventListener("error", () => {
-      if (triedPng) return fail();
-      triedPng = true;
-      memoImagePngFallbackUrl(id).then(show, fail);
+      if (triedJpeg) return fail(t.imageMissing);
+      triedJpeg = true;
+      memoImageJpegFallbackUrl(id).then(show, (e) => fail(errorMessage(e)));
     });
     memoImageUrl(id).then(show, () => {
-      setTimeout(() => memoImageUrl(id).then(show, fail), IMAGE_RETRY_MS);
+      setTimeout(() => memoImageUrl(id).then(show, () => fail(t.imageMissing)), IMAGE_RETRY_MS);
     });
 
     // 위젯은 기본적으로 이벤트를 편집기에 넘기지 않는다(ignoreEvent) — 클릭으로 고르는 것도 직접 한다.

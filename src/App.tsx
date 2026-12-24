@@ -51,7 +51,7 @@ import { useTerminals } from "./stores/terminals";
 import { useUi } from "./stores/ui";
 import { useUpdater } from "./stores/updater";
 
-// 이미지 편집기는 무겁고(canvas + avif wasm 동적 로드) 자주 안 열리므로 처음 열 때만 로드한다.
+// 이미지 편집기는 무겁고(canvas) 자주 안 열리므로 처음 열 때만 로드한다.
 const ImageEditor = lazy(() => import("./components/image/ImageEditor"));
 
 // 업데이트 재확인 주기 — 릴리스는 주 1회도 안 나오고 요청은 latest.json 1회 fetch라

@@ -1,0 +1,3172 @@
+Filmvisor patch 0016 — the app's own 10-bit intermediate format, for previews and proxies.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: 0006 left Motion JPEG as the only intermediate, so render previews and proxies of 10-bit sources lost two bits, and banded.
+- crates/intermediate (new, our own code, no new dependencies): 10 / 12-bit 4:2:2 / 4:4:4 pictures as JPEG, ITU-T T.81 extended sequential
+  with Huffman coding, in restart-marker bands that decode in parallel; one fixed quantizer step per call; alpha as one Deflate stream, none
+  when opaque. QuickTime sample entry 'fvi1' with a colr box. zune-jpeg and craft-jpeg are there for its tests only.
+- codecs: a fourth built-in decoder, into the frame pool. Matroska sources and AV1 name their bit depth, so they count as above 8 bits.
+- export: Format::Intermediate is written but not offered: not in Format::ALL, and no name or saved setting leads to it.
+- render/engine: segments and clips above 8 bits or with transparency use it for previews (step 16), proxies (40) and full-size transcodes
+  (16 / 6); others stay Motion JPEG, and so do pictures over 8192x8192 pixels. Only the hashes of those segments change, so previews of
+  8-bit sequences stay valid. Transparency itself is still flattened by the render path.
+- ui-egui: Create Proxies, Project Manager and the ingest settings say that only this app opens such files. i18n/ko.tsv: that line.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2a77322c9d2369c62cd6355cb9ad746944c35d6b..f4e8cbe1bfa95394c977c0c4bb6a3fcf86c06556 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4062,6 +4062,7 @@ dependencies = [
+  "filmcraft-bitstream",
+  "filmcraft-color",
+  "filmcraft-frame",
++ "filmcraft-intermediate",
+  "filmcraft-isobmff",
+  "filmcraft-matroska",
+  "filmcraft-media",
+@@ -4163,6 +4164,7 @@ dependencies = [
+  "filmcraft-color",
+  "filmcraft-frame",
+  "filmcraft-geom",
++ "filmcraft-intermediate",
+  "filmcraft-isobmff",
+  "filmcraft-media",
+  "filmcraft-project",
+@@ -4275,6 +4277,18 @@ dependencies = [
+  "thiserror 2.0.21",
+ ]
+ 
++[[package]]
++name = "filmcraft-intermediate"
++version = "0.21.1"
++dependencies = [
++ "craft-jpeg",
++ "filmcraft-testkit",
++ "flate2",
++ "memchr",
++ "rayon",
++ "zune-jpeg",
++]
++
+ [[package]]
+ name = "filmcraft-isobmff"
+ version = "0.21.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index 8ed236ebd822171123ef794d0c8aaaad6fd69fe7..18c99c2ac38e1985e21f3c831947a86814f0daa3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -23,6 +23,7 @@ filmcraft-geom = { path = "crates/geom" }
+ filmcraft-color = { path = "crates/color" }
+ filmcraft-bitstream = { path = "crates/bitstream" }
+ filmcraft-stream-headers = { path = "crates/stream-headers" }
++filmcraft-intermediate = { path = "crates/intermediate" }
+ filmcraft-isobmff = { path = "crates/isobmff" }
+ filmcraft-matroska = { path = "crates/matroska" }
+ filmcraft-cfb = { path = "crates/cfb" }
+@@ -152,6 +153,9 @@ opt-level = 3
+ [profile.dev.package.craft-video]
+ opt-level = 3
+ 
++[profile.dev.package.filmcraft-intermediate]
++opt-level = 3
++
+ # Audio effects: realtime-factor tests and long convolution / spectral runs.
+ [profile.dev.package.filmcraft-audio-dsp]
+ opt-level = 3
+@@ -212,7 +216,7 @@ craft-theme = { path = "vendor/craft-theme" }
+ # cl's app mode (craft-libs docs/development.md, "App workspaces"): every command selects these packages,
+ # so egui, eframe and the craft crates resolve to one feature set and build once per target dir.
+ [workspace.metadata.cl]
+-selection = ["filmcraft", "filmcraft-audio-dsp", "filmcraft-automation", "filmcraft-bitstream", "filmcraft-captions", "filmcraft-cfb", "filmcraft-cli", "filmcraft-codecs", "filmcraft-color", "filmcraft-edit", "filmcraft-engine", "filmcraft-export", "filmcraft-format", "filmcraft-frame", "filmcraft-geom", "filmcraft-golden", "filmcraft-gpu", "filmcraft-interchange", "filmcraft-isobmff", "filmcraft-matroska", "filmcraft-media", "filmcraft-platform", "filmcraft-project", "filmcraft-render", "filmcraft-scopes", "filmcraft-testkit", "filmcraft-text", "filmcraft-time", "filmcraft-tts", "filmcraft-tts-text", "filmcraft-ui-egui", "filmcraft-web"]
++selection = ["filmcraft", "filmcraft-audio-dsp", "filmcraft-automation", "filmcraft-bitstream", "filmcraft-captions", "filmcraft-cfb", "filmcraft-cli", "filmcraft-codecs", "filmcraft-color", "filmcraft-edit", "filmcraft-engine", "filmcraft-export", "filmcraft-format", "filmcraft-frame", "filmcraft-geom", "filmcraft-golden", "filmcraft-gpu", "filmcraft-interchange", "filmcraft-intermediate", "filmcraft-isobmff", "filmcraft-matroska", "filmcraft-media", "filmcraft-platform", "filmcraft-project", "filmcraft-render", "filmcraft-scopes", "filmcraft-testkit", "filmcraft-text", "filmcraft-time", "filmcraft-tts", "filmcraft-tts-text", "filmcraft-ui-egui", "filmcraft-web"]
+ tracked = ["egui", "eframe", "craft-ui", "craft-update", "craft-i18n", "craft-media", "craft-audio", "craft-video", "craft-timeline"]
+ # Build scripts track these (the app's Windows resources, the fonts directory): a value in one command and
+ # not the next rebuilds everything above them.
+diff --git a/crates/codecs/Cargo.toml b/crates/codecs/Cargo.toml
+index 68c8f95e627f0620c7ee1bd307cfb620397b1446..bc8f5e7c70dea625e44f03824409f6de7fcc77e6 100644
+--- a/crates/codecs/Cargo.toml
++++ b/crates/codecs/Cargo.toml
+@@ -14,6 +14,7 @@ craft-y4m = { workspace = true }
+ craft-audio = { workspace = true }
+ craft-video = { workspace = true }
+ filmcraft-stream-headers = { workspace = true }
++filmcraft-intermediate = { workspace = true }
+ filmcraft-audio-dsp = { workspace = true }
+ filmvisor-ac3 = { workspace = true }
+ filmcraft-time = { workspace = true }
+diff --git a/crates/codecs/src/intermediate.rs b/crates/codecs/src/intermediate.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..67f822e1f8e8be9d991327140adb27f16b70bf44
+--- /dev/null
++++ b/crates/codecs/src/intermediate.rs
+@@ -0,0 +1,90 @@
++//! The app's own intermediate format (`filmcraft-intermediate`) in QuickTime: render previews,
++//! proxies and transcodes of pictures that have more than 8 bits per sample or transparency.
++
++use std::sync::Arc;
++
++use filmcraft_color::ColorInfo;
++use filmcraft_frame::pool::take_u16;
++use filmcraft_frame::{Chroma, PixelData, VideoFrame};
++use filmcraft_intermediate as intermediate;
++use filmcraft_isobmff::{CodecConfig, SampleEntry};
++use intermediate::Config;
++
++use crate::video::{DecodedFrame, VideoDecoder};
++use crate::{CodecError, Result};
++
++/// What the sample description says; `None` for another codec.
++pub(crate) fn config(codec: &CodecConfig) -> Option<Option<Config>> {
++    match codec {
++        CodecConfig::Unknown { fourcc, raw } if fourcc.0 == intermediate::FOURCC => Some(Config::from_sample_description(raw)),
++        _ => None,
++    }
++}
++
++/// `YUV 4:2:2 10-bit`, as [`crate::mp4`] names the pixels of other codecs.
++pub(crate) fn pixel_format(c: Config) -> String {
++    let sub = match (c.chroma, c.alpha) {
++        (intermediate::Chroma::C422, false) => "YUV 4:2:2",
++        (intermediate::Chroma::C444, false) => "YUV 4:4:4",
++        (intermediate::Chroma::C422, true) => "YUVA 4:2:2:4",
++        (intermediate::Chroma::C444, true) => "YUVA 4:4:4:4",
++    };
++    format!("{sub} {}-bit", c.bits)
++}
++
++struct IntermediateDecoder {
++    config: Config,
++    width: usize,
++    height: usize,
++}
++
++impl VideoDecoder for IntermediateDecoder {
++    fn decode(&mut self, sample: &[u8], pts: i64) -> Result<Vec<DecodedFrame>> {
++        let Self { config, width, height } = *self;
++        let luma = width * height;
++        let chroma = config.chroma.width(width) * height;
++        let mut frame = intermediate::Frame {
++            planes: [take_u16(luma), take_u16(chroma), take_u16(chroma)],
++            alpha: config.alpha.then(|| take_u16(luma)),
++            ..Default::default()
++        };
++        intermediate::decode_into(sample, config.bits, &mut frame).map_err(|e| CodecError::Decode(e.to_string()))?;
++        if (frame.width, frame.height, frame.chroma) != (width, height, config.chroma) {
++            return Err(CodecError::Decode("the frame differs from what its movie describes".into()));
++        }
++        let data = PixelData::Yuv16 {
++            planes: frame.planes.map(Arc::new),
++            chroma: match frame.chroma {
++                intermediate::Chroma::C422 => Chroma::C422,
++                intermediate::Chroma::C444 => Chroma::C444,
++            },
++            bits: config.bits,
++            alpha: frame.alpha.map(Arc::new),
++        };
++        // The movie's `colr` box says the color; the source puts it on the frame.
++        let frame = VideoFrame { width: width as u32, height: height as u32, data, color: ColorInfo::REC709, par: (1, 1), pts: filmcraft_time::Tick::ZERO };
++        Ok(vec![DecodedFrame { pts, frame, draft: false }])
++    }
++    fn flush(&mut self) -> Vec<DecodedFrame> {
++        Vec::new()
++    }
++    fn reset(&mut self) {}
++    fn name(&self) -> &str {
++        LABEL
++    }
++    fn intra_only(&self) -> bool {
++        true
++    }
++}
++
++pub(crate) const LABEL: &str = "Filmvisor Intermediate";
++
++pub fn factory(e: &SampleEntry) -> Option<Result<Box<dyn VideoDecoder>>> {
++    let config = config(&e.codec)?;
++    let decoder = || {
++        let (config, v) = (config?, e.video.as_ref()?);
++        let (width, height) = (usize::from(v.width), usize::from(v.height));
++        intermediate::fits(width, height).then(|| Box::new(IntermediateDecoder { config, width, height }) as Box<dyn VideoDecoder>)
++    };
++    Some(decoder().ok_or_else(|| CodecError::Unsupported(format!("{LABEL}: a file from a newer version, or a damaged one"))))
++}
+diff --git a/crates/codecs/src/lib.rs b/crates/codecs/src/lib.rs
+index 54d0d68d6c864d29e8b331d09f5ff8043f8599d7..3305e3282341625fccd70345f8e1598105c513a9 100644
+--- a/crates/codecs/src/lib.rs
++++ b/crates/codecs/src/lib.rs
+@@ -1,9 +1,10 @@
+ //! The container + codec hub.
+ //!
+-//! - [`VideoDecoder`]: the trait every video decoder implements. Built in are Motion JPEG, MPEG-1/2
+-//!   and uncompressed video; H.264, HEVC, VP8, VP9 and AV1 are decoded by the operating system's codecs
+-//!   and the graphics driver, which the platform layer registers ([`register_video_decoder`]). The
+-//!   factories are tried in registration order, and one that can't take a stream says why.
++//! - [`VideoDecoder`]: the trait every video decoder implements. Built in are Motion JPEG, MPEG-1/2,
++//!   uncompressed video and the app's own intermediate format; H.264, HEVC, VP8, VP9 and AV1 are
++//!   decoded by the operating system's codecs and the graphics driver, which the platform layer
++//!   registers ([`register_video_decoder`]). The factories are tried in registration order, and one
++//!   that can't take a stream says why.
+ //! - [`AacDecoder`]: the same for AAC, registered with [`register_aac_decoder`].
+ //! - [`Mp4Source`]: a [`MediaSource`](filmcraft_media::MediaSource) over MP4/MOV using
+ //!   `filmcraft-isobmff`: GOP-aware random access (seek to the preceding sync sample and decode
+@@ -33,6 +34,7 @@ pub mod avi;
+ pub mod gop;
+ pub mod hw;
+ mod hw_frame;
++mod intermediate;
+ pub mod mkv;
+ pub mod mp4;
+ pub mod mpeg2_es;
+@@ -97,7 +99,7 @@ impl From<CodecError> for filmcraft_media::MediaError {
+ }
+ 
+ /// The decoders built in, in the order they are tried.
+-const BUILTIN_FACTORIES: [VideoDecoderFactory; 3] = [video::mjpeg_factory, video::mpeg2_factory, video::raw_factory];
++const BUILTIN_FACTORIES: [VideoDecoderFactory; 4] = [video::mjpeg_factory, video::mpeg2_factory, video::raw_factory, intermediate::factory];
+ 
+ /// The decoder factories in the order they are tried, each with whether it was registered with a
+ /// tolerance ([`register_video_decoder_with_tolerance`]).
+diff --git a/crates/codecs/src/mkv.rs b/crates/codecs/src/mkv.rs
+index 1990659faddd827256916a24c7473583594d7a3e..eef7fd94e1e621a9d7b771c8e5c32afa08c306bf 100644
+--- a/crates/codecs/src/mkv.rs
++++ b/crates/codecs/src/mkv.rs
+@@ -577,7 +577,7 @@ impl MkvSource {
+                 frame_rate: rate,
+                 par,
+                 codec: codec_label(&t.codec),
+-                pixel_format: String::new(),
++                pixel_format: ventry.as_ref().map(|e| crate::mp4::pixfmt_label(&e.codec)).unwrap_or_default(),
+                 color,
+                 has_alpha: v.alpha_mode != 0,
+                 bitrate,
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index 5af4c3db1bf067f1160f81e6278992c12f7d6d23..e2eee9d2ec4b99e3260a96c353358fcdf34142f2 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -326,7 +326,8 @@ impl Mp4Source {
+                 pixel_format: pixfmt_label(&entry.codec),
+                 color,
+                 has_alpha: matches!(&entry.codec, CodecConfig::Apv(a) if a.chroma_format_idc == 4)
+-                    || crate::video::raw_mov_layout(entry).is_some_and(craft_video::raw_video::RawLayout::has_alpha),
++                    || crate::video::raw_mov_layout(entry).is_some_and(craft_video::raw_video::RawLayout::has_alpha)
++                    || crate::intermediate::config(&entry.codec).flatten().is_some_and(|c| c.alpha),
+                 bitrate,
+                 hdr: entry.video.as_ref().and_then(|v| hdr_metadata(v.mastering_display.as_ref(), v.content_light)),
+                 color_assumed: Some(assumed),
+@@ -744,6 +745,7 @@ pub(crate) fn codec_label(c: &CodecConfig) -> String {
+             b"raw " => "Uncompressed RGB",
+             b"2vuy" => "Uncompressed YUV 4:2:2",
+             b"v210" => "Uncompressed YUV 4:2:2 10-bit",
++            &filmcraft_intermediate::FOURCC => crate::intermediate::LABEL,
+             // the editing codec of iMovie and Final Cut (#3646)
+             b"icod" => "Apple Intermediate Codec",
+             b"mpg1" | b"m1v " | b"m1v1" => "MPEG-1 Video",
+@@ -836,7 +838,7 @@ fn hevc_format(h: &filmcraft_isobmff::HevcConfig) -> (u32, u32) {
+     }
+ }
+ 
+-fn pixfmt_label(c: &CodecConfig) -> String {
++pub(crate) fn pixfmt_label(c: &CodecConfig) -> String {
+     match c {
+         CodecConfig::Avc(a) => avc_format(a).map(|(chroma, bits)| yuv_label(chroma, bits)).unwrap_or_default(),
+         CodecConfig::Hevc(h) => {
+@@ -856,7 +858,18 @@ fn pixfmt_label(c: &CodecConfig) -> String {
+         CodecConfig::ProRes { fourcc } if fourcc.0[2] == b'4' => "YUV 4:4:4 12-bit".into(),
+         CodecConfig::ProRes { .. } => "YUV 4:2:2 10-bit".into(),
+         CodecConfig::Jpeg { .. } => "YUV 4:2:x 8-bit".into(),
+-        _ => String::new(),
++        CodecConfig::Av1(a) => {
++            let chroma = match (a.monochrome, a.chroma_subsampling_x, a.chroma_subsampling_y) {
++                (true, ..) => 0,
++                (_, true, true) => 1,
++                (_, true, false) => 2,
++                // Profile 0 is 4:2:0 or 4:0:0: this is a file without the record.
++                _ if a.seq_profile == 0 => return String::new(),
++                _ => 3,
++            };
++            yuv_label(chroma, if a.high_bitdepth { if a.twelve_bit { 12 } else { 10 } } else { 8 })
++        }
++        _ => crate::intermediate::config(c).flatten().map(crate::intermediate::pixel_format).unwrap_or_default(),
+     }
+ }
+ 
+diff --git a/crates/codecs/src/mp4/tests.rs b/crates/codecs/src/mp4/tests.rs
+index 73b04bed925071d0f4b56650f68306c007a91f1c..17c77f68275cc161c21b692d821e4bebac3b3448 100644
+--- a/crates/codecs/src/mp4/tests.rs
++++ b/crates/codecs/src/mp4/tests.rs
+@@ -366,6 +366,21 @@ fn hevc_pixel_format_comes_from_hvcc() {
+     }
+ }
+ 
++#[test]
++fn av1_pixel_format_comes_from_av1c() {
++    let av1 = |seq_profile, high_bitdepth, twelve_bit, monochrome, (chroma_subsampling_x, chroma_subsampling_y)| {
++        let c = filmcraft_isobmff::Av1Config { seq_profile, high_bitdepth, twelve_bit, monochrome, chroma_subsampling_x, chroma_subsampling_y, ..Default::default() };
++        pixfmt_label(&CodecConfig::Av1(c))
++    };
++    assert_eq!(av1(0, false, false, false, (true, true)), "YUV 4:2:0 8-bit");
++    assert_eq!(av1(0, true, false, false, (true, true)), "YUV 4:2:0 10-bit");
++    assert_eq!(av1(0, true, false, true, (true, true)), "YUV 4:0:0 10-bit");
++    assert_eq!(av1(1, true, false, false, (false, false)), "YUV 4:4:4 10-bit");
++    assert_eq!(av1(2, true, true, false, (true, false)), "YUV 4:2:2 12-bit");
++    // no av1C: unknown, not a guess
++    assert_eq!(av1(0, false, false, false, (false, false)), "");
++}
++
+ /// A High-profile SPS NAL unit (ITU-T H.264 §7.3.2.1.1) with the given chroma format and bit depth, 16×16.
+ fn high_sps(profile: u8, chroma: u32, bits: u32) -> Vec<u8> {
+     let mut w = filmcraft_bitstream::BitWriter::new();
+diff --git a/crates/engine/src/media_test_util.rs b/crates/engine/src/media_test_util.rs
+index fcc2d17f204160ef0b206bcc02a8d436f2a014c7..f4e9404ff3c35a8270938d86afb9d3fa625cb5e7 100644
+--- a/crates/engine/src/media_test_util.rs
++++ b/crates/engine/src/media_test_util.rs
+@@ -75,6 +75,30 @@ pub fn make_movie_at(path: &Path, scene: DemoScene, w: u32, h: u32, rate: FrameR
+     filmcraft_export::export(&Arc::new(p), seq, &settings, &provider, &Default::default()).unwrap();
+ }
+ 
++/// Write a 24 fps movie whose luma rises from black to white in 10-bit steps (YUV4MPEG2, 4:2:2).
++pub fn make_10_bit_ramp(path: &Path, w: u32, h: u32, frames: usize) {
++    let row = |w: u32, code: &dyn Fn(u32) -> u32| (0..w).flat_map(|x| (code(x) as u16).to_le_bytes()).collect::<Vec<u8>>();
++    let luma = row(w, &|x| 64 + 876 * x / (w - 1)).repeat(h as usize);
++    let chroma = row(w, &|_| 512).repeat(h as usize);
++    let mut movie = format!("YUV4MPEG2 W{w} H{h} F24:1 Ip A1:1 C422p10\n").into_bytes();
++    for _ in 0..frames {
++        movie.extend_from_slice(b"FRAME\n");
++        movie.extend_from_slice(&luma);
++        movie.extend_from_slice(&chroma);
++    }
++    std::fs::write(path, movie).unwrap();
++}
++
++/// The luma row across the middle of a 10-bit picture and how many different codes it has. An 8-bit
++/// stage on the way of [`make_10_bit_ramp`] leaves at most 256.
++pub fn ten_bit_luma(frame: &filmcraft_frame::VideoFrame) -> (Vec<u16>, usize) {
++    let filmcraft_frame::PixelData::Yuv16 { planes, bits: 10, .. } = &frame.data else { panic!("not a 10-bit picture") };
++    let w = frame.width as usize;
++    let row = planes[0][frame.height as usize / 2 * w..][..w].to_vec();
++    let codes = row.iter().collect::<std::collections::BTreeSet<_>>().len();
++    (row, codes)
++}
++
+ /// A session with `files` imported and a sequence (sized like the first file) holding each file
+ /// in turn on V1/A1. Returns (session, item ids, sequence id).
+ pub fn session_with(files: &[&Path]) -> (Session, Vec<ItemId>, ItemId) {
+diff --git a/crates/engine/src/previews.rs b/crates/engine/src/previews.rs
+index 406c87c1551b3cda23d3dcf9a2e5138e74308cab..3f2c41a2e4c0f3be3eb63ee3c43646cfc88ced12 100644
+--- a/crates/engine/src/previews.rs
++++ b/crates/engine/src/previews.rs
+@@ -2,7 +2,8 @@
+ //! Delete Render Files…) and the timeline render bar.
+ //!
+ //! Segments, content hashes and the yellow/red cost estimate come from
+-//! [`filmcraft_render::preview`]. A rendered segment is a Motion JPEG QuickTime file named
++//! [`filmcraft_render::preview`]. A rendered segment is a QuickTime file, Motion JPEG or (for
++//! sources above 8 bits or with transparency) the app's own 10-bit format, named
+ //! `<hash>.mov` in the project's preview cache directory, and a rendered part of a segment (In/Out
+ //! inside it: Render In to Out renders only In to Out, like Premiere) is `<hash>-<off>-<len>.mov`,
+ //! frames `off..off + len` counted from the segment start. Because the offsets are relative to the
+@@ -637,7 +638,7 @@ struct Todo {
+ /// gets a partial preview), and every mode renders only frames that have no preview yet.
+ pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
+     let (seq, range) = in_out(s)?;
+-    let rate = s.project.sequence(seq).ok_or(EngineError::NoSequence)?.settings.frame_rate;
++    let filmcraft_project::SequenceSettings { frame_rate: rate, width, height, .. } = s.project.sequence(seq).ok_or(EngineError::NoSequence)?.settings;
+     let store = s.previews.clone();
+     let dir = store.dir().ok_or_else(|| EngineError::Other("render previews are not available here (no preview folder)".into()))?;
+     let segs = store.segments(&s.project, seq);
+@@ -687,7 +688,7 @@ pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
+             let part = dir.join(format!("{name}.part"));
+             let first = t.seg.first_frame.saturating_add(t.off);
+             let settings = filmcraft_export::ExportSettings {
+-                format: filmcraft_export::Format::Mjpeg,
++                format: filmcraft_export::working_format(t.seg.exceeds_opaque_8_bit, width, height),
+                 path: part.to_string_lossy().to_string(),
+                 range: Some(TimeRange::from_bounds(rate.tick_of(first), rate.tick_of(first.saturating_add(t.len)))),
+                 scale: 1.0,
+diff --git a/crates/engine/src/previews_tests.rs b/crates/engine/src/previews_tests.rs
+index d9b2ecb96a140186c94c6f613c781a28d72fd429..6e169ab0da3406271a95791ff3425461037055cd 100644
+--- a/crates/engine/src/previews_tests.rs
++++ b/crates/engine/src/previews_tests.rs
+@@ -375,6 +375,44 @@ fn bar_state_serializes_lowercase() {
+     assert_eq!(serde_json::to_value(BarState::Green).unwrap(), json!("green"));
+ }
+ 
++/// Sources above 8 bits keep them in their previews: a 10-bit ramp comes back in 10 bits, nested or
++/// not, and what the monitors show is the live picture. Only the segments that need it are written
++/// so: the plain one beside them stays Motion JPEG.
++#[test]
++fn previews_of_a_10_bit_source_have_10_bits() {
++    use crate::media_test_util::{make_10_bit_ramp, session_with, ten_bit_luma};
++    let root = tmp("ten-bit");
++    std::fs::create_dir_all(&root).unwrap();
++    let (ramp, plain) = (root.join("ramp.y4m"), root.join("plain.mov"));
++    make_10_bit_ramp(&ramp, 1024, 64, 6);
++    crate::media_test_util::make_movie(&plain, filmcraft_media::DemoScene::Aurora, 1024, 64, 6);
++    let (mut s, _, inner) = session_with(&[&ramp, &plain]);
++    s.previews.set_dir(Some(root.join("previews")));
++    let mut p = (*s.project).clone();
++    let r = FrameRate::FPS_24;
++    let outer = p.new_sequence("Outer", p.sequence(inner).unwrap().settings.clone(), 1, 0, None);
++    let nest = p.make_track_item(inner, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(6)), r).unwrap();
++    p.sequence_mut(outer).unwrap().video_tracks[0].items = vec![nest];
++    s.project = Arc::new(p);
++    for seq in [inner, outer] {
++        s.state.active_sequence = Some(seq);
++        let v = s.execute("sequence.renderInToOut", json!({"wait": true})).unwrap();
++        job_ok(&s, &v);
++        let f = s.previews.frame(&s.media, &s.project, seq, 3, 1.0).expect("frame 3 has a preview");
++        let (row, codes) = ten_bit_luma(&f);
++        assert!(codes > 600, "{codes} codes");
++        let worst = row.iter().enumerate().map(|(x, y)| y.abs_diff(64 + (876 * x / 1023) as u16)).max().unwrap();
++        assert!(worst <= 3, "off by {worst}");
++        let provider = s.media.provider(s.project.clone(), s.services.clone());
++        let live = filmcraft_render::render_sequence(&s.project, seq, r.tick_of(3), Default::default(), &provider).over_black_rgba8();
++        let diff = live.iter().zip(&f.to_rgba8()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
++        assert!(diff <= 2, "preview differs from live render by {diff}");
++    }
++    let f = s.previews.frame(&s.media, &s.project, inner, 9, 1.0).expect("frame 9 has a preview");
++    assert!(matches!(f.data, filmcraft_frame::PixelData::Rgba8(_)), "an 8-bit source keeps its Motion JPEG previews");
++    let _ = std::fs::remove_dir_all(&root);
++}
++
+ /// #2185: preview files are read in place, never whole. Rendered previews still play from their
+ /// files, and a file only a whole-file reader could open is refused rather than loaded.
+ #[test]
+diff --git a/crates/engine/src/project_manager.rs b/crates/engine/src/project_manager.rs
+index b9f9192596ba04560d71f56c82c859d593a83dda..687465f9999e829cd1d0bbc0edadaaaba8292ba8 100644
+--- a/crates/engine/src/project_manager.rs
++++ b/crates/engine/src/project_manager.rs
+@@ -437,8 +437,9 @@ fn estimate_bytes(m: &filmcraft_project::MediaClip, dur: Tick, pr: &Preset) -> u
+     let Some(v) = &m.info.video else { return audio as u64 };
+     let fps = v.frame_rate.num as f64 / v.frame_rate.den.max(1) as f64;
+     let px = (v.width * v.height) as f64 * (pr.scale * pr.scale) as f64;
+-    let mbps = match pr.format {
++    let mbps = match crate::proxies::output_format(&m.info, pr).0 {
+         filmcraft_export::Format::Mjpeg => filmcraft_export::mjpeg_bits_per_pixel(pr.quality) * px * fps / 1e6,
++        filmcraft_export::Format::Intermediate => filmcraft_export::intermediate_bits_per_pixel(pr.quality) * px * fps / 1e6,
+         _ => (px / 200.0).max(800.0) / 1000.0,
+     };
+     (mbps * 1e6 / 8.0 * secs + audio) as u64
+diff --git a/crates/engine/src/proxies.rs b/crates/engine/src/proxies.rs
+index be3077a104225d9784a7a30e8dbc9067026879a8..67a735422c37899a2b9b5bd890da934bc63a7618 100644
+--- a/crates/engine/src/proxies.rs
++++ b/crates/engine/src/proxies.rs
+@@ -2,7 +2,8 @@
+ //! Project Settings ▸ Ingest Settings).
+ //!
+ //! - **Create.** A background job transcodes each clip (Motion JPEG, or H.264 where this
+-//!   computer has an encoder, at ¼ or ½ size, audio included) and attaches the results when it finishes
++//!   computer has an encoder, at ¼ or ½ size, audio included; the app's own 10-bit format in place of
++//!   Motion JPEG for clips above 8 bits or with transparency) and attaches the results when it finishes
+ //!   ([`poll`] applies finished jobs; the frontend calls it every frame through
+ //!   `Session::poll_persistence`).
+ //! - **Attach.** A proxy must have the original's duration (±1 frame) and frame rate; its frame
+@@ -260,6 +261,10 @@ fn transcode_with_file(
+     let project = Arc::new(p);
+     let provider = move |id: ItemId| (id == item).then(|| src.clone());
+     let mut report = filmcraft_export::export(&project, seq, &settings, &provider, progress).map_err(|e| e.to_string())?;
++    if format == Format::Intermediate && !preset.proxy {
++        // this file takes the original's place, so its user should know
++        report.warnings.push(format!("{name}: written in Filmvisor's own 10-bit format, which only Filmvisor opens"));
++    }
+     if let Some(why) = tc_dropped {
+         report.warnings.push(format!("{name}: no timecode or reel written, {why}"));
+     }
+@@ -522,10 +527,17 @@ fn items_param(s: &Session, p: &Value) -> Vec<ItemId> {
+ }
+ 
+ /// What a transcode of a file described by `info` writes under `preset`, and the extension its
+-/// file takes: the preset's format with video, else WAV. One rule for both, so a file is named for
+-/// what it holds.
++/// file takes: the preset's format with video (Motion JPEG gives way to the app's own 10-bit format
++/// for a file that has more to keep, see [`filmcraft_export::working_format`]), else WAV. One rule
++/// for both, so a file is named for what it holds.
+ pub(crate) fn output_format(info: &filmcraft_media::MediaInfo, preset: &Preset) -> (Format, &'static str) {
+-    if info.video.is_some() { (preset.format, preset.extension) } else { (Format::Wav, "wav") }
++    let Some(v) = &info.video else { return (Format::Wav, "wav") };
++    let format = match preset.format {
++        // no preset enlarges
++        Format::Mjpeg => filmcraft_export::working_format(v.exceeds_opaque_8_bit(), v.width, v.height),
++        other => other,
++    };
++    (format, preset.extension)
+ }
+ 
+ /// Whether the file `item` opens has no video, whatever the project stores of it: a read anew of a
+diff --git a/crates/engine/src/proxies_tests.rs b/crates/engine/src/proxies_tests.rs
+index 878a9770f943a78c7f52f787cb9951c80e511988..9101770c3531905222a47017ba2e4183a978bbf7 100644
+--- a/crates/engine/src/proxies_tests.rs
++++ b/crates/engine/src/proxies_tests.rs
+@@ -577,6 +577,63 @@ fn a_proxy_preset_without_an_encoder_here_is_refused_with_the_reason() {
+     assert!(!root.join("Proxies").exists(), "nothing was started");
+ }
+ 
++/// Proxies and transcodes of a source above 8 bits keep them, in the app's own format, and play. A
++/// transcode, which takes the original's place, says what it is written in; an 8-bit source stays
++/// Motion JPEG.
++#[test]
++fn proxies_of_a_10_bit_source_have_10_bits() {
++    use crate::media_test_util::{make_10_bit_ramp, ten_bit_luma};
++    let root = tmp_dir("proxy-ten-bit");
++    let (ramp, plain) = (root.join("ramp.y4m"), root.join("plain.mov"));
++    make_10_bit_ramp(&ramp, 2048, 128, 6);
++    make_movie(&plain, DemoScene::Aurora, W, H, 6);
++    let (mut s, items, _) = session_with(&[&ramp, &plain]);
++    let codec = |path: &Path| {
++        let v = filmcraft_codecs::open_bytes("x.mov", std::fs::read(path).unwrap().into()).unwrap().info().video.clone().unwrap();
++        (v.codec, v.pixel_format, v.width)
++    };
++    let own = |w: u32| ("Filmvisor Intermediate".to_string(), "YUV 4:2:2 10-bit".to_string(), w);
++    s.execute("media.createProxies", json!({"items": [items[0].0, items[1].0], "preset": "prores_proxy_half", "wait": true})).unwrap();
++    let proxy = |s: &Session, k: usize| match &s.project.item(items[k]).unwrap().as_media().unwrap().proxy {
++        Some(MediaRef::File { path }) => PathBuf::from(path),
++        other => panic!("{other:?}"),
++    };
++    assert_eq!(codec(&proxy(&s, 0)), own(1024));
++    assert_eq!(codec(&proxy(&s, 1)).0, "mjpeg");
++    let job = s.execute("jobs.list", json!({})).unwrap();
++    assert!(!job[0].to_string().contains("only Filmvisor opens"), "a proxy stays beside its original: {job}");
++
++    // the monitors play it
++    s.execute("media.toggleProxies", json!({"enabled": true})).unwrap();
++    let provider = s.media.provider(s.project.clone(), s.services.clone());
++    let src = filmcraft_render::SourceProvider::source(&provider, items[0]).unwrap();
++    let f = src.video_frame(FrameRequest::full(filmcraft_time::FrameRate::FPS_24.tick_of(3))).unwrap();
++    let (row, codes) = ten_bit_luma(&f);
++    assert_eq!(row.len(), 1024);
++    assert!(codes > 400 && row[0] < 70 && row[1023] > 934, "{codes} codes, {} to {}", row[0], row[1023]);
++    let (w, _, px) = frame_rgba(&mut s, 3, 1.0);
++    // but for the last column: the compositor softens the edge of a picture it enlarges
++    let greys: Vec<u8> = px[64 * w * 4..][..(w - 1) * 4].iter().step_by(4).copied().collect();
++    assert!(greys.is_sorted_by(|a, b| b.saturating_add(2) >= *a) && greys[0] < 4 && *greys.last().unwrap() > 251, "{greys:?}");
++    s.execute("media.toggleProxies", json!({"enabled": false})).unwrap();
++
++    // the full-size presets write files that replace media
++    for (preset, most) in [("prores_lt", 3), ("prores_hq", 2)] {
++        let source = s.project.item(items[0]).unwrap().clone();
++        let src = s.media.full_res_source(&s.project, items[0], &*s.services).unwrap();
++        let out = root.join(format!("{preset}.mov"));
++        let report =
++            crate::proxies::transcode(&source, src, None, &out.to_string_lossy(), crate::proxies::preset(preset).unwrap(), &Default::default()).unwrap();
++        assert!(report.warnings.iter().any(|w| w.contains("only Filmvisor opens")), "{:?}", report.warnings);
++        assert_eq!(codec(&out), own(2048));
++        let copy = filmcraft_codecs::open_bytes("x.mov", std::fs::read(&out).unwrap().into()).unwrap();
++        let (row, codes) = ten_bit_luma(&copy.video_frame(FrameRequest::full(Tick::ZERO)).unwrap());
++        let worst = row.iter().enumerate().map(|(x, y)| y.abs_diff(64 + (876 * x / 2047) as u16)).max().unwrap();
++        assert!(codes > 700 && worst <= most, "{preset}: {codes} codes, off by {worst}");
++    }
++    let _ = std::fs::remove_dir_all(&root);
++}
++
+ /// Render previews are cached by content and reused whether proxies are on or off, so they are
+ /// always rendered from full-resolution media (like export).
+ #[test]
+diff --git a/crates/export/Cargo.toml b/crates/export/Cargo.toml
+index 89803d82f8d21ced1f070c1fb614a522d4d8fc1e..fb1c1a509cbe310904c7bc824d16e03af1befb62 100644
+--- a/crates/export/Cargo.toml
++++ b/crates/export/Cargo.toml
+@@ -23,6 +23,7 @@ filmcraft-color = { workspace = true }
+ filmcraft-media = { workspace = true }
+ craft-media = { workspace = true, features = ["matroska"] }
+ filmcraft-codecs = { workspace = true }
++filmcraft-intermediate = { workspace = true }
+ filmcraft-project = { workspace = true }
+ filmcraft-render = { workspace = true }
+ filmcraft-audio-dsp = { workspace = true }
+diff --git a/crates/export/src/encoders.rs b/crates/export/src/encoders.rs
+index a802b5cf89efc6ea1331041092c12da82f172e29..fd32a102790597484729f943b376eba67e616cab 100644
+--- a/crates/export/src/encoders.rs
++++ b/crates/export/src/encoders.rs
+@@ -1,6 +1,7 @@
+ use super::convert::{Matrix, rgba_to_rgb24, rgba_to_yuv422_8, rgbf_to_yuv422_10};
+ use super::format::{ExportSettings, Format};
+ use super::registry::{AudioEncoder, EncodedPacket, EncoderFrame, VideoEncoder};
++use super::settings::intermediate_step;
+ use super::stats::{Stage, timed};
+ use super::{ExportError, FrameRate, Result, SampleEntry, SampleFormat, UncompressedPixelFormat};
+ use craft_video::rawvideo;
+@@ -35,6 +36,92 @@ pub(crate) fn mjpeg_factory(format: Format, w: u32, h: u32, rate: FrameRate, s:
+     (format == Format::Mjpeg).then(|| Ok(Box::new(MjpegEncoder { w: w as u16, h: h as u16, quality: s.quality.clamp(1, 100), rate }) as Box<dyn VideoEncoder>))
+ }
+ 
++/// The fixed fields of a QuickTime video sample description, which its boxes follow.
++fn video_description(version: u16, w: u16, h: u16, depth: u16) -> Vec<u8> {
++    let mut raw = Vec::with_capacity(146);
++    raw.extend_from_slice(&[0; 6]);
++    raw.extend_from_slice(&1u16.to_be_bytes());
++    raw.extend_from_slice(&version.to_be_bytes());
++    // revision level, vendor and the two quality words
++    raw.extend_from_slice(&[0; 14]);
++    raw.extend_from_slice(&w.to_be_bytes());
++    raw.extend_from_slice(&h.to_be_bytes());
++    raw.extend_from_slice(&0x0048_0000u32.to_be_bytes());
++    raw.extend_from_slice(&0x0048_0000u32.to_be_bytes());
++    raw.extend_from_slice(&0u32.to_be_bytes());
++    raw.extend_from_slice(&1u16.to_be_bytes());
++    // compressorname: one length byte and 31 characters
++    raw.extend_from_slice(&[0; 32]);
++    raw.extend_from_slice(&depth.to_be_bytes());
++    raw.extend_from_slice(&0xFFFFu16.to_be_bytes());
++    raw
++}
++
++/// The app's own 10-bit format ([`Format::Intermediate`]), from the R'G'B' floats that
++/// [`ExportSettings::encodes_above_8_bit`] asks for. Like Motion JPEG it gets an HDR sequence
++/// tone-mapped.
++struct IntermediateEncoder {
++    rate: FrameRate,
++    settings: filmcraft_intermediate::Settings,
++    encoder: filmcraft_intermediate::Encoder,
++    /// The picture, reused between frames.
++    frame: filmcraft_intermediate::Frame,
++}
++
++/// The sample description of a movie of [`filmcraft_intermediate`] frames. `color` is primaries,
++/// transfer and matrix as in ITU-T H.273.
++pub(crate) fn intermediate_description(w: u16, h: u16, config: filmcraft_intermediate::Config, color: [u16; 3], full_range: bool) -> SampleEntry {
++    let mut raw = video_description(0, w, h, if config.alpha { 32 } else { 24 });
++    raw.extend_from_slice(&config.to_box());
++    raw.extend_from_slice(b"\0\0\0\x13colrnclx");
++    raw.extend(color.iter().flat_map(|code| code.to_be_bytes()));
++    raw.push(if full_range { 0x80 } else { 0 });
++    let fourcc = filmcraft_isobmff::FourCc(filmcraft_intermediate::FOURCC);
++    let mut e = SampleEntry::video(fourcc, filmcraft_isobmff::CodecConfig::Unknown { fourcc, raw }, w, h);
++    if let Some(v) = e.video.as_mut() {
++        let [primaries, transfer, matrix] = color;
++        v.color = Some(filmcraft_isobmff::ColorInfo::Nclx { primaries, transfer, matrix, full_range });
++    }
++    e
++}
++
++impl VideoEncoder for IntermediateEncoder {
++    fn sample_entry(&self) -> SampleEntry {
++        let filmcraft_intermediate::Frame { width, height, chroma, bits, .. } = self.frame;
++        intermediate_description(width as u16, height as u16, filmcraft_intermediate::Config { chroma, bits, alpha: false }, [1, 1, 1], false)
++    }
++    fn timescale(&self) -> u32 {
++        self.rate.num as u32
++    }
++    fn encode(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
++        let (w, h) = (self.frame.width, self.frame.height);
++        // without the floats there is no 10-bit picture: an error, not 8 bits in a 10-bit file
++        let rgb = f.hdr.filter(|p| (f.width as usize, f.height as usize) == (w, h) && p.len() == w * h * 3);
++        let rgb = rgb.ok_or_else(|| ExportError::Encode("internal: the intermediate format needs a float picture".into()))?;
++        let [y, cb, cr] = &mut self.frame.planes;
++        timed(Stage::Convert, || rgbf_to_yuv422_10(rgb, w, h, Matrix::new(0.2126, 0.0722), y, cb, cr));
++        let data = self.encoder.encode(&self.frame, &self.settings).map_err(|e| ExportError::Encode(e.to_string()))?;
++        Ok(vec![EncodedPacket { data, key: true, duration: self.rate.den as u32, composition_offset: 0 }])
++    }
++    fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
++        Ok(Vec::new())
++    }
++}
++
++pub(crate) fn intermediate_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>> {
++    use filmcraft_intermediate::{Chroma, Frame, Settings, fits};
++    (format == Format::Intermediate).then(|| {
++        let (width, height, chroma) = (w as usize, h as usize, Chroma::C422);
++        if !fits(width, height) {
++            return Err(ExportError::Unsupported(format!("{}: {w}x{h} is too large", format.label())));
++        }
++        let planes = [width, chroma.width(width), chroma.width(width)].map(|w| vec![0; w * height]);
++        let frame = Frame { width, height, chroma, bits: 10, planes, alpha: None };
++        let settings = Settings { step: intermediate_step(s.quality), band_rows: 1 };
++        Ok(Box::new(IntermediateEncoder { rate, settings, encoder: Default::default(), frame }) as Box<dyn VideoEncoder>)
++    })
++}
++
+ /// Uncompressed QuickTime encoder: straight RGBA8 (R'G'B' floats for the 10-bit layout,
+ /// [`ExportSettings::encodes_above_8_bit`]) to the chosen pixel layout, one sample per picture.
+ /// Nothing is compressed, so every sample is a keyframe and the file is as large as the picture and
+@@ -55,22 +142,7 @@ impl VideoEncoder for UncompressedEncoder {
+         // Apple TN2162 uses description version 2 for progressive 4:2:2 with `colr`, `fiel`, and `clap`.
+         let rgb = self.layout == UncompressedPixelFormat::Rgb24;
+         let version = if rgb { 0u16 } else { 2 };
+-        let mut raw = Vec::with_capacity(if rgb { 97 } else { 146 });
+-        raw.extend_from_slice(&[0; 6]);
+-        raw.extend_from_slice(&1u16.to_be_bytes());
+-        raw.extend_from_slice(&version.to_be_bytes());
+-        // revision level, vendor and the two quality words
+-        raw.extend_from_slice(&[0; 14]);
+-        raw.extend_from_slice(&(self.w as u16).to_be_bytes());
+-        raw.extend_from_slice(&(self.h as u16).to_be_bytes());
+-        raw.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+-        raw.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+-        raw.extend_from_slice(&0u32.to_be_bytes());
+-        raw.extend_from_slice(&1u16.to_be_bytes());
+-        // compressorname: one length byte and 31 characters
+-        raw.extend_from_slice(&[0; 32]);
+-        raw.extend_from_slice(&24u16.to_be_bytes());
+-        raw.extend_from_slice(&0xFFFFu16.to_be_bytes());
++        let mut raw = video_description(version, self.w as u16, self.h as u16, 24);
+         let (transfer, matrix) = if rgb { (13u16, 0u16) } else { (1, 1) };
+         let color_box_size = if rgb { 19u32 } else { 18 };
+         raw.extend_from_slice(&color_box_size.to_be_bytes());
+diff --git a/crates/export/src/format.rs b/crates/export/src/format.rs
+index bc7aae0028efcb20cf430a10c709ed6c385589c4..107534e6d0b246b02ee8092bbb8d65e3091680cd 100644
+--- a/crates/export/src/format.rs
++++ b/crates/export/src/format.rs
+@@ -5,7 +5,7 @@ use super::{
+     HardwareEncoding, Multiplexer, Result, SampleEntry, Scaling, Serialize, Tick, TimeRange, UncompressedPixelFormat,
+ };
+ 
+-/// An export format. A variant missing from [`Format::ALL`] is one this version does not write: it
++/// An export format. A variant missing from [`Format::ALL`] is one this version does not offer: it
+ /// is kept so settings and presets saved with it still load, and exporting it is refused by name
+ /// ([`ExportSettings::validate`]).
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+@@ -87,6 +87,11 @@ pub enum Format {
+     /// `v210`, or full-range sRGB for RGB24.
+     #[serde(rename = "uncompressed", alias = "Uncompressed")]
+     Uncompressed,
++    /// QuickTime, the app's own 10-bit intermediate format (`filmcraft-intermediate`) + PCM: render
++    /// previews, proxies and transcodes ([`working_format`](crate::working_format)). Written but
++    /// not offered: no other program opens it, so settings from outside can't name it either.
++    #[serde(rename = "intermediate", skip_deserializing)]
++    Intermediate,
+ }
+ 
+ impl Format {
+@@ -134,6 +139,7 @@ impl Format {
+             Format::Apv => "apv",
+             Format::Mjpeg => "mjpeg",
+             Format::Uncompressed => "uncompressed",
++            Format::Intermediate => "intermediate",
+             Format::PngSequence => "png",
+             Format::TiffSequence => "tiff",
+             Format::BmpSequence => "bmp",
+@@ -154,7 +160,7 @@ impl Format {
+     pub fn extension(self) -> &'static str {
+         match self {
+             Format::H264 | Format::Hevc | Format::Av1 => "mp4",
+-            Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg | Format::Uncompressed => "mov",
++            Format::ProRes | Format::DnxHr | Format::Apv | Format::Mjpeg | Format::Uncompressed | Format::Intermediate => "mov",
+             Format::PngSequence => "png",
+             Format::TiffSequence => "tif",
+             Format::BmpSequence => "bmp",
+@@ -181,6 +187,7 @@ impl Format {
+             Format::Apv => "APV",
+             Format::Mjpeg => "QuickTime (Motion JPEG)",
+             Format::Uncompressed => "QuickTime (Uncompressed)",
++            Format::Intermediate => "Filmvisor Intermediate",
+             Format::PngSequence => "PNG",
+             Format::TiffSequence => "TIFF",
+             Format::BmpSequence => "BMP",
+@@ -218,7 +225,7 @@ impl Format {
+     /// Whether this version writes the format at all (it may still need an encoder this computer lacks,
+     /// see [`available`](crate::available)).
+     pub fn is_supported(self) -> bool {
+-        Format::ALL.contains(&self)
++        Format::ALL.contains(&self) || self == Format::Intermediate
+     }
+     /// Whether the crate carries an encoder for the format; H.264, H.265, AV1 and AAC use this
+     /// computer's, registered at runtime ([`register_format_probe`](crate::register_format_probe)).
+@@ -248,7 +255,7 @@ impl Format {
+         }
+         self == Format::Av1 || (self.is_h26x() && mux == Multiplexer::Mp4)
+     }
+-    /// The formats this version writes, in the order they are listed.
++    /// The formats this version offers, in the order they are listed.
+     pub const ALL: [Format; 17] = [
+         Format::H264,
+         Format::Hevc,
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index 1e4221b2adc599e438c66744798fa162be013bde..5334d4ecf6a9faf48054b20b79721bec6df7d4ff 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -184,7 +184,7 @@ pub struct Exporter {
+ 
+ /// Whether [`Exporter`] handles a format.
+ pub fn stepped(format: Format) -> bool {
+-    format.is_mp4_video() || matches!(format, Format::Mjpeg | Format::Uncompressed)
++    format.is_mp4_video() || matches!(format, Format::Mjpeg | Format::Uncompressed | Format::Intermediate)
+ }
+ 
+ /// The sample description of a timecode track at `rate` (QuickTime File Format `tmcd`: flag 1
+diff --git a/crates/export/src/registry.rs b/crates/export/src/registry.rs
+index fbf2609a13160308c744d7f97a8ceac3c04dfbf6..e93b82c7364bdba4731581931aa8de76780a7abd 100644
+--- a/crates/export/src/registry.rs
++++ b/crates/export/src/registry.rs
+@@ -1,6 +1,6 @@
+ #[cfg(test)]
+ use super::Ordering;
+-use super::encoders::{mjpeg_factory, uncompressed_factory};
++use super::encoders::{intermediate_factory, mjpeg_factory, uncompressed_factory};
+ use super::format::{ExportSettings, Format};
+ #[cfg(test)]
+ use super::stats::{GPU_FALLBACKS, GPU_FRAMES};
+@@ -116,7 +116,7 @@ pub type AudioEncoderFactory = fn(format: Format, sample_rate: u32, channels: u3
+ 
+ pub(crate) fn video_factories() -> &'static RwLock<Vec<EncoderFactory>> {
+     static F: OnceLock<RwLock<Vec<EncoderFactory>>> = OnceLock::new();
+-    F.get_or_init(|| RwLock::new(vec![mjpeg_factory, uncompressed_factory]))
++    F.get_or_init(|| RwLock::new(vec![mjpeg_factory, uncompressed_factory, intermediate_factory]))
+ }
+ 
+ pub(crate) fn audio_factories() -> &'static RwLock<Vec<AudioEncoderFactory>> {
+diff --git a/crates/export/src/settings.rs b/crates/export/src/settings.rs
+index e4e25f50df2ca3efe67fff40e92f4dc7e377c0ff..7ba26d69a500cb3a64ea789d9ae1b45288f13a68 100644
+--- a/crates/export/src/settings.rs
++++ b/crates/export/src/settings.rs
+@@ -524,6 +524,32 @@ pub fn mjpeg_bits_per_pixel(quality: u8) -> f64 {
+     0.4 + f64::from(quality) / 100.0 * 2.0
+ }
+ 
++/// The format for pictures the app keeps for itself (render previews, proxies, transcodes) at
++/// `width`x`height`: Motion JPEG, or [`Format::Intermediate`] where opaque 8-bit pictures would lose
++/// something of what they show and it takes the size.
++pub fn working_format(exceeds_opaque_8_bit: bool, width: u32, height: u32) -> Format {
++    if exceeds_opaque_8_bit && filmcraft_intermediate::fits(width as usize, height as usize) { Format::Intermediate } else { Format::Mjpeg }
++}
++
++/// The quantizer step of [`Format::Intermediate`] at [`ExportSettings::quality`]. Proxies ask for 75,
++/// render previews for 90 and the best transcode for 97.
++pub(crate) fn intermediate_step(quality: u8) -> u16 {
++    match quality {
++        0..=80 => 40,
++        81..=95 => 16,
++        _ => 6,
++    }
++}
++
++/// [`mjpeg_bits_per_pixel`] for [`Format::Intermediate`].
++pub fn intermediate_bits_per_pixel(quality: u8) -> f64 {
++    match intermediate_step(quality) {
++        ..10 => 5.0,
++        10..30 => 2.0,
++        _ => 0.7,
++    }
++}
++
+ impl ExportSettings {
+     /// The container the export uses: the chosen [`Multiplexer`] where it fits the format. A setting
+     /// left over from another format (Matroska on a WAV export, MP4 on Motion JPEG, QuickTime on AV1)
+@@ -553,7 +579,7 @@ impl ExportSettings {
+     /// Whether the video encoder codes more than 8 bits per sample. An SDR export hands these encoded
+     /// floats instead of RGBA8, which would leave 8-bit content in a 10-bit file.
+     pub fn encodes_above_8_bit(&self) -> bool {
+-        self.format == Format::Uncompressed && self.uncompressed_pixel_format == UncompressedPixelFormat::V210
++        self.format == Format::Intermediate || self.format == Format::Uncompressed && self.uncompressed_pixel_format == UncompressedPixelFormat::V210
+     }
+ 
+     /// Whether the output is a numbered image sequence.
+@@ -673,6 +699,7 @@ impl ExportSettings {
+         let video_bps = match self.format {
+             Format::H264 | Format::Hevc | Format::Av1 => r.target_kbps as f64 * 1000.0,
+             Format::Mjpeg | Format::JpegSequence => px * mjpeg_bits_per_pixel(self.quality) * fps,
++            Format::Intermediate => px * intermediate_bits_per_pixel(self.quality) * fps,
+             Format::PngSequence => px * if self.keeps_alpha() { 4.0 } else { 3.0 } * 0.45 * 8.0 * fps,
+             // uncompressed: exactly the picture's samples (row padding included), not an estimate
+             Format::Uncompressed => self.uncompressed_pixel_format.frame_bytes(r.width, r.height) as f64 * fps * 8.0,
+@@ -793,7 +820,7 @@ impl ExportSettings {
+             _ if self.effective_multiplexer() == Multiplexer::Mkv => "Matroska",
+             Format::H264 | Format::Hevc if self.effective_multiplexer() == Multiplexer::Mov => "QuickTime",
+             Format::H264 | Format::Hevc | Format::Av1 => "MP4",
+-            Format::Mjpeg | Format::Uncompressed => "QuickTime",
++            Format::Mjpeg | Format::Uncompressed | Format::Intermediate => "QuickTime",
+             f if f.is_image_sequence() => "Image sequence",
+             _ => "",
+         };
+diff --git a/crates/export/src/ten_bit_tests.rs b/crates/export/src/ten_bit_tests.rs
+index 97ed0f26866ae7942e2c034fd11718359d119504..f6b7f841879766c10d2386bb68b3720e9dc55a7b 100644
+--- a/crates/export/src/ten_bit_tests.rs
++++ b/crates/export/src/ten_bit_tests.rs
+@@ -1,5 +1,6 @@
+-//! SDR exports to an encoder that codes more than 8 bits (`v210`) keep what the compositor holds: a
+-//! 10-bit ramp keeps its codes in the file. Encoders that code 8 bits still get RGBA8.
++//! SDR exports to an encoder that codes more than 8 bits (`v210`, the app's own format) keep what the
++//! compositor holds: a 10-bit ramp keeps its codes in the file. Encoders that code 8 bits still get
++//! RGBA8.
+ 
+ use super::*;
+ use crate::pipeline::{Pipeline, srgb_floats};
+@@ -106,6 +107,7 @@ fn only_encoders_above_8_bit_get_float_frames() {
+     let (p, seq, m) = ramp();
+     let cases = [
+         (v210(), true),
++        (settings(Format::Intermediate, UncompressedPixelFormat::Uyvy8), true),
+         (settings(Format::Uncompressed, UncompressedPixelFormat::Uyvy8), false),
+         (settings(Format::Uncompressed, UncompressedPixelFormat::Rgb24), false),
+         (settings(Format::Mjpeg, UncompressedPixelFormat::V210), false),
+@@ -158,3 +160,151 @@ fn float_frames_stay_in_range_on_values_out_of_range() {
+     assert!(out.iter().all(|v| (0.0..=1.0).contains(v)), "{out:?}");
+     assert!(srgb_floats(&Image::new(0, 0)).is_empty());
+ }
++
++fn open_mov(bytes: Vec<u8>) -> filmcraft_media::SharedSource {
++    filmcraft_codecs::open_bytes("own.mov", bytes.into()).unwrap()
++}
++
++/// The app's own format, read back by the app: as many frames, as long, the same color, and the
++/// 10-bit codes of the source at each of the qualities the app asks for.
++#[test]
++fn a_10_bit_ramp_comes_back_from_the_apps_own_format() {
++    let (p, seq, m) = ramp();
++    let dir = std::env::temp_dir().join(format!("fc-export-own-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let mut sizes = Vec::new();
++    for (quality, most, fewest) in [(97, 2, 800), (90, 3, 600), (75, 6, 400)] {
++        let path = dir.join(format!("ramp{quality}.mov"));
++        let s = ExportSettings { path: path.to_string_lossy().to_string(), quality, ..settings(Format::Intermediate, Default::default()) };
++        assert_eq!(export(&p, seq, &s, &m, &Progress::default()).unwrap().frames, 4);
++        let bytes = std::fs::read(&path).unwrap();
++        sizes.push(bytes.len());
++        let movie = open_mov(bytes);
++        let v = movie.info().video.clone().unwrap();
++        assert_eq!((v.codec.as_str(), v.pixel_format.as_str(), v.has_alpha), ("Filmvisor Intermediate", "YUV 4:2:2 10-bit", false));
++        assert_eq!((v.width, v.height, v.frame_rate, v.color), (W, H, FrameRate::FPS_24, ColorInfo::REC709));
++        assert_eq!(movie.info().duration, FrameRate::FPS_24.tick_of(4));
++        for f in 0..4 {
++            let frame = movie.video_frame(FrameRequest::full(FrameRate::FPS_24.tick_of(f))).unwrap();
++            assert_eq!(frame.color, ColorInfo::REC709);
++            let PixelData::Yuv16 { planes, chroma: Chroma::C422, bits: 10, alpha: None } = &frame.data else { panic!("not 10-bit 4:2:2") };
++            let row = &planes[0][(H / 2 * W) as usize..][..W as usize];
++            let worst = row.iter().enumerate().map(|(x, &y)| y.abs_diff(ramp_luma(x as u32))).max().unwrap();
++            let mut codes = row.to_vec();
++            codes.sort_unstable();
++            codes.dedup();
++            // an 8-bit stage in the path leaves 256 of the ramp's 877 codes
++            assert!(worst <= most && codes.len() > fewest, "quality {quality}: off by {worst}, {} codes", codes.len());
++            assert!(planes[1..].iter().all(|p| p.iter().all(|&c| c.abs_diff(512) <= 2)), "the ramp has no color");
++        }
++    }
++    assert!(sizes.is_sorted_by(|a, b| a > b), "{sizes:?}");
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
++/// Whatever a movie of the app's own format says of its color, depth and alpha comes back with its
++/// frames, and an opaque frame between others does without alpha.
++#[test]
++fn color_depth_and_alpha_come_back_from_the_apps_own_format() {
++    use crate::encoders::intermediate_description;
++    use filmcraft_color::{Matrix, Primaries, Range, Transfer};
++    use filmcraft_intermediate::{Chroma as Sub, Config, Encoder, Frame, Settings};
++    use filmcraft_isobmff::{Brand, Mp4Writer, TrackConfig, WriteSample, WriterOptions};
++    let (w, h) = (48usize, 32usize);
++    let color = |matrix, range, transfer, primaries| ColorInfo { matrix, range, transfer, primaries };
++    let cases = [
++        ([1, 1, 1], false, color(Matrix::Bt709, Range::Limited, Transfer::Bt709, Primaries::Bt709)),
++        ([1, 1, 1], true, color(Matrix::Bt709, Range::Full, Transfer::Bt709, Primaries::Bt709)),
++        ([9, 16, 9], false, color(Matrix::Bt2020Ncl, Range::Limited, Transfer::Pq, Primaries::Bt2020)),
++        ([9, 18, 9], true, color(Matrix::Bt2020Ncl, Range::Full, Transfer::Hlg, Primaries::Bt2020)),
++    ];
++    for (k, (codes, full, want)) in cases.into_iter().enumerate() {
++        let (chroma, bits) = if k % 2 == 0 { (Sub::C444, 12) } else { (Sub::C422, 10) };
++        let top = (1u16 << bits) - 1;
++        let cw = chroma.width(w);
++        let matte: Vec<u16> = (0..w * h).map(|i| (i * 7 % (usize::from(top) + 1)) as u16).collect();
++        let frame = |alpha| Frame { width: w, height: h, chroma, bits, planes: [vec![top / 3; w * h], vec![top / 2; cw * h], vec![top / 4; cw * h]], alpha };
++        let entry = intermediate_description(w as u16, h as u16, Config { chroma, bits, alpha: true }, codes, full);
++        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
++        let track = mux.add_track(TrackConfig::new(entry, 25)).unwrap();
++        for alpha in [matte.clone(), vec![top; w * h]] {
++            let data = Encoder::default().encode(&frame(Some(alpha)), &Settings { step: 6, band_rows: 1 }).unwrap();
++            mux.write_sample(track, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync: true }).unwrap();
++        }
++        let movie = open_mov(mux.finish().unwrap().into_inner());
++        let v = movie.info().video.clone().unwrap();
++        assert_eq!((v.color, v.has_alpha), (want, true), "case {k}");
++        assert_eq!(v.pixel_format, if k % 2 == 0 { "YUVA 4:4:4:4 12-bit" } else { "YUVA 4:2:2:4 10-bit" });
++        for (f, want_alpha) in [(0, Some(&matte)), (1, None)] {
++            let got = movie.video_frame(FrameRequest::full(FrameRate::FPS_25.tick_of(f))).unwrap();
++            assert_eq!(got.color, want, "case {k}");
++            let PixelData::Yuv16 { planes, bits: got_bits, alpha, .. } = &got.data else { panic!("not above 8 bits") };
++            assert_eq!((*got_bits, alpha.as_deref()), (bits, want_alpha), "case {k}, frame {f}");
++            for (plane, level) in planes.iter().zip([top / 3, top / 2, top / 4]) {
++                assert!(plane.iter().all(|s| s.abs_diff(level) <= 4), "case {k}");
++            }
++        }
++    }
++}
++
++/// The app writes the format for itself: nothing lists it, and no settings from outside name it.
++#[test]
++fn the_apps_own_format_is_not_offered() {
++    let f = Format::Intermediate;
++    assert!(available(f) && !Format::ALL.contains(&f));
++    assert_eq!((Format::from_name(f.id()), Format::from_name(f.label())), (None, None));
++    assert!(serde_json::from_str::<Format>("\"intermediate\"").is_err());
++    assert_eq!(serde_json::to_string(&f).unwrap(), "\"intermediate\"");
++    // and only for what 8 bits can't hold, up to the size it takes
++    assert_eq!([(false, 1920), (true, 1920), (true, 16384)].map(|(deep, w)| working_format(deep, w, w)), [Format::Mjpeg, f, Format::Mjpeg]);
++}
++
++/// Decoding a 3840x2160 frame the way monitors ask for it (`cargo test -p filmcraft-export -- --ignored
++/// decode_time --nocapture`). The dev profile optimizes the codec like a release, but not the code
++/// around it.
++#[test]
++#[ignore = "a measurement"]
++fn decode_time_of_the_apps_own_format() {
++    use crate::encoders::intermediate_description;
++    use filmcraft_intermediate::{Chroma as Sub, Config, Encoder, Frame, Settings, fits};
++    use filmcraft_isobmff::{Brand, Mp4Writer, TrackConfig, WriteSample, WriterOptions};
++    let (w, h, chroma) = (3840usize, 2160usize, Sub::C422);
++    assert!(fits(w, h));
++    let mut seed = 1u32;
++    let mut plane = |w: usize, middle: f32, swing: f32| -> Vec<u16> {
++        let shade = |x: usize, y: usize| {
++            let (x, y) = (x as f32 / w as f32, y as f32 / h as f32);
++            (x * 9.0).sin() * (y * 7.0).cos() + 0.3 * (x * 210.0 + y * 90.0).sin() + 0.1 * (x * 1300.0).sin() * (y * 900.0).sin()
++        };
++        (0..w * h)
++            .map(|i| {
++                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                (middle + swing * shade(i % w, i / w) + (seed >> 29) as f32) as u16
++            })
++            .collect()
++    };
++    let planes = [plane(w, 500.0, 280.0), plane(w / 2, 510.0, 90.0), plane(w / 2, 510.0, 90.0)];
++    let matte: Vec<u16> = (0..w * h).map(|i| ((i % w) as f32 - 1200.0 - 300.0 * ((i / w) as f32 / 200.0).sin()).mul_add(0.05, 0.0).clamp(0.0, 1.0)).map(|a| (a * 1023.0) as u16).collect();
++    for alpha in [false, true] {
++        let frame = Frame { width: w, height: h, chroma, bits: 10, planes: planes.clone(), alpha: alpha.then(|| matte.clone()) };
++        let data = Encoder::default().encode(&frame, &Settings { step: 16, band_rows: 1 }).unwrap();
++        let entry = intermediate_description(w as u16, h as u16, Config { chroma, bits: 10, alpha }, [1, 1, 1], false);
++        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
++        let track = mux.add_track(TrackConfig::new(entry, 25)).unwrap();
++        for _ in 0..120 {
++            mux.write_sample(track, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync: true }).unwrap();
++        }
++        let movie = open_mov(mux.finish().unwrap().into_inner());
++        let mut times: Vec<f64> = (0..120)
++            .map(|f| {
++                let t0 = std::time::Instant::now();
++                movie.video_frame(FrameRequest::full(FrameRate::FPS_25.tick_of(f))).unwrap();
++                t0.elapsed().as_secs_f64() * 1e3
++            })
++            .collect();
++        // the first frames fill the frame pool
++        let times = &mut times[60..];
++        times.sort_unstable_by(f64::total_cmp);
++        eprintln!("3840x2160 alpha {alpha}: {} KB a frame, best {:.2} ms, median {:.2} ms", data.len() >> 10, times[0], times[30]);
++    }
++}
+diff --git a/crates/intermediate/Cargo.toml b/crates/intermediate/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..807211a2d12ed190418f898b12584341f8987324
+--- /dev/null
++++ b/crates/intermediate/Cargo.toml
+@@ -0,0 +1,21 @@
++[package]
++name = "filmcraft-intermediate"
++description = "The app's own intermediate frame format: 10-bit Y'CbCr as 12-bit extended sequential JPEG (ITU-T T.81), with an optional lossless alpha plane"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++rust-version.workspace = true
++
++[lints]
++workspace = true
++
++[dependencies]
++flate2 = "1"
++memchr = "2"
++rayon = { workspace = true }
++
++[dev-dependencies]
++filmcraft-testkit = { workspace = true }
++# Independent T.81 decoders, for comparison only.
++craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "52b9746cbc2f5e2952f63bedda247643cd0614fa" }
++zune-jpeg = "0.5"
+diff --git a/crates/intermediate/src/alpha.rs b/crates/intermediate/src/alpha.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c176cad3a8455dc084b8e78688552f505dba019b
+--- /dev/null
++++ b/crates/intermediate/src/alpha.rs
+@@ -0,0 +1,110 @@
++//! The alpha plane: each row as the difference to the row above, all rows in one Deflate stream
++//! (RFC 1951). The stream continues over as many APP11 segments as it needs.
++
++use crate::Error;
++use flate2::{Compression, bufread::DeflateDecoder, write::DeflateEncoder};
++use std::borrow::Cow;
++use std::io::{Read, Write};
++
++/// Segment payload: the name, bits per sample, the next bytes of the stream.
++const NAME: &[u8; 4] = b"ALPH";
++const HEADER: usize = NAME.len() + 1;
++/// T.81 length fields are 16 bits and count themselves.
++const MAX_CHUNK: usize = 0xffff - 2 - HEADER;
++/// What Deflate can grow by: a match gives at most 258 bytes and takes at least two bits.
++const MAX_GROWTH: usize = 258 * 4;
++const WHAT: &str = "the alpha plane";
++
++/// The compressed plane; empty for an opaque one.
++pub fn encode(plane: &[u16], width: usize, bits: u32) -> Result<Vec<u8>, Error> {
++    let opaque = ((1u32 << bits) - 1) as u16;
++    if plane.iter().all(|&sample| sample == opaque) {
++        return Ok(Vec::new());
++    }
++    let mut deflate = DeflateEncoder::new(Vec::new(), Compression::fast());
++    let mut raw = vec![0; width * 2];
++    let mut above: &[u16] = &[];
++    for row in plane.chunks_exact(width) {
++        for (x, (out, &sample)) in raw.as_chunks_mut::<2>().0.iter_mut().zip(row).enumerate() {
++            *out = sample.wrapping_sub(above.get(x).copied().unwrap_or(0)).to_le_bytes();
++        }
++        // Writing to memory does not fail.
++        deflate.write_all(&raw).map_err(|_| Error::Corrupt(WHAT))?;
++        above = row;
++    }
++    deflate.finish().map_err(|_| Error::Corrupt(WHAT))
++}
++
++pub fn write_segments(stream: &[u8], bits: u32, out: &mut Vec<u8>) {
++    for chunk in stream.chunks(MAX_CHUNK) {
++        out.extend_from_slice(&[0xff, 0xeb]);
++        out.extend_from_slice(&((2 + HEADER + chunk.len()) as u16).to_be_bytes());
++        out.extend_from_slice(NAME);
++        out.push(bits as u8);
++        out.extend_from_slice(chunk);
++    }
++}
++
++/// The alpha segments of a frame, collected while its headers are read.
++#[derive(Default)]
++pub struct Segments<'a> {
++    bits: u32,
++    parts: Vec<&'a [u8]>,
++}
++
++impl<'a> Segments<'a> {
++    /// Takes one APP11 payload; those of other programs are left alone.
++    pub fn push(&mut self, payload: &'a [u8]) -> Result<(), Error> {
++        let Some(rest) = payload.strip_prefix(NAME) else { return Ok(()) };
++        let [bits, data @ ..] = rest else { return Err(Error::Truncated(WHAT)) };
++        let bits = u32::from(*bits);
++        if !self.parts.is_empty() && self.bits != bits {
++            return Err(Error::Corrupt("the alpha depth"));
++        }
++        self.bits = bits;
++        self.parts.push(data);
++        Ok(())
++    }
++
++    /// Fills `plane`, or leaves `None` when the frame is opaque.
++    pub fn decode(&self, width: usize, height: usize, bits: u32, plane: &mut Option<Vec<u16>>) -> Result<(), Error> {
++        if self.parts.is_empty() {
++            *plane = None;
++            return Ok(());
++        }
++        if self.bits != bits {
++            return Err(Error::Unsupported("alpha in another depth than the picture"));
++        }
++        let data = match self.parts.as_slice() {
++            [whole] => Cow::Borrowed(*whole),
++            parts => Cow::Owned(parts.concat()),
++        };
++        // Refuse sizes the data cannot fill before allocating them.
++        if width * height * 2 / MAX_GROWTH > data.len() {
++            return Err(Error::Truncated(WHAT));
++        }
++        let plane = plane.get_or_insert_default();
++        plane.resize(width * height, 0);
++        let mut stream = DeflateDecoder::new(&*data);
++        let mut raw = vec![0; width * 2];
++        let mut above: &mut [u16] = &mut [];
++        for row in plane.chunks_exact_mut(width) {
++            stream.read_exact(&mut raw).map_err(|_| Error::Corrupt(WHAT))?;
++            for (sample, &bytes) in row.iter_mut().zip(raw.as_chunks::<2>().0) {
++                *sample = u16::from_le_bytes(bytes);
++            }
++            for (sample, &above) in row.iter_mut().zip(above.iter()) {
++                *sample = sample.wrapping_add(above);
++            }
++            if row.iter().fold(0, |seen, &sample| seen | sample) >> bits != 0 {
++                return Err(Error::Corrupt(WHAT));
++            }
++            above = row;
++        }
++        // The stream ends with the plane, and the segments with the stream.
++        if !matches!(stream.read(&mut [0]), Ok(0)) || stream.total_in() != data.len() as u64 {
++            return Err(Error::Corrupt(WHAT));
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/intermediate/src/decoder.rs b/crates/intermediate/src/decoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a52e2ce295b48d4f1389d073317f5317d5655a4b
+--- /dev/null
++++ b/crates/intermediate/src/decoder.rs
+@@ -0,0 +1,426 @@
++use crate::huffman::{self, Class, END_RUN, LONG, LOOKUP_BITS, MORE, Spec, extend};
++use crate::{Chroma, Error, Frame, ZIGZAG, alpha, check_size, transform};
++use rayon::prelude::*;
++
++/// Decodes one frame to `bits` per sample (8, 10 or 12). The rayon pool it is called in sets the
++/// number of threads.
++pub fn decode(data: &[u8], bits: u32) -> Result<Frame, Error> {
++    let mut frame = Frame::default();
++    decode_into(data, bits, &mut frame)?;
++    Ok(frame)
++}
++
++/// Everything ahead of the entropy-coded data.
++#[derive(Default)]
++struct Headers<'a> {
++    /// Precision, width, height and sampling.
++    frame: Option<(u32, usize, usize, Chroma)>,
++    /// Steps in zigzag order.
++    steps: [Option<[u16; 64]>; 4],
++    tables: [[Option<Spec>; 2]; 2],
++    /// MCUs per restart interval; 0 for none.
++    interval: usize,
++    alpha: alpha::Segments<'a>,
++    /// Quantizer of each component.
++    quantizers: [usize; 3],
++}
++
++/// Component names and the DC and AC table of each, from SOS.
++type Scan = [(usize, usize); 3];
++
++struct Reader<'a>(&'a [u8]);
++
++impl<'a> Reader<'a> {
++    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], Error> {
++        let (head, tail) = self.0.split_at_checked(n).ok_or(Error::Truncated(what))?;
++        self.0 = tail;
++        Ok(head)
++    }
++
++    fn byte(&mut self, what: &'static str) -> Result<u8, Error> {
++        Ok(self.take(1, what)?[0])
++    }
++
++    fn word(&mut self, what: &'static str) -> Result<usize, Error> {
++        let b = self.take(2, what)?;
++        Ok(usize::from(u16::from_be_bytes([b[0], b[1]])))
++    }
++}
++
++impl<'a> Headers<'a> {
++    /// Reads marker segments up to and including SOS; returns the scan and what follows it.
++    fn read(data: &'a [u8]) -> Result<(Headers<'a>, Scan, &'a [u8]), Error> {
++        const WHAT: &str = "the headers";
++        let mut headers = Headers::default();
++        let mut input = Reader(data);
++        if input.take(2, WHAT)? != [0xff, 0xd8] {
++            return Err(Error::Corrupt("the start of the image"));
++        }
++        loop {
++            if input.byte(WHAT)? != 0xff {
++                return Err(Error::Corrupt(WHAT));
++            }
++            let marker = input.byte(WHAT)?;
++            let length = input.word(WHAT)?.checked_sub(2).ok_or(Error::Corrupt(WHAT))?;
++            let mut body = Reader(input.take(length, WHAT)?);
++            match marker {
++                0xdb => headers.quantizer_tables(&mut body)?,
++                0xc4 => headers.huffman_tables(&mut body)?,
++                0xdd => headers.interval = body.word("the restart interval")?,
++                0xc0 | 0xc1 => headers.frame_header(marker, &mut body)?,
++                0xda => {
++                    let scan = headers.scan_header(&mut body)?;
++                    return Ok((headers, scan, input.0));
++                }
++                0xeb => headers.alpha.push(body.0)?,
++                // Other APPn segments and comments.
++                0xe0..=0xef | 0xfe => {}
++                // Among them the arithmetic-coded frames, SOF9 and up.
++                _ => return Err(Error::Unsupported("this kind of JPEG")),
++            }
++        }
++    }
++
++    fn quantizer_tables(&mut self, body: &mut Reader<'_>) -> Result<(), Error> {
++        const WHAT: &str = "a quantization table";
++        while !body.0.is_empty() {
++            let id = body.byte(WHAT)?;
++            let slot = self.steps.get_mut(usize::from(id & 15)).ok_or(Error::Corrupt(WHAT))?;
++            let mut steps = [0; 64];
++            match id >> 4 {
++                0 => steps.iter_mut().zip(body.take(64, WHAT)?).for_each(|(s, &b)| *s = u16::from(b)),
++                1 => steps.iter_mut().zip(body.take(128, WHAT)?.as_chunks::<2>().0).for_each(|(s, &b)| *s = u16::from_be_bytes(b)),
++                _ => return Err(Error::Corrupt(WHAT)),
++            }
++            *slot = Some(steps);
++        }
++        Ok(())
++    }
++
++    fn huffman_tables(&mut self, body: &mut Reader<'_>) -> Result<(), Error> {
++        const WHAT: &str = "a Huffman table";
++        while !body.0.is_empty() {
++            let id = body.byte(WHAT)?;
++            let (class, slot) = (usize::from(id >> 4), usize::from(id & 15));
++            if class > 1 || slot > 1 {
++                return Err(Error::Unsupported("this Huffman table slot"));
++            }
++            let mut counts = [0; 16];
++            counts.copy_from_slice(body.take(16, WHAT)?);
++            let total = counts.iter().map(|&c| usize::from(c)).sum();
++            self.tables[class][slot] = Some(Spec { counts, symbols: body.take(total, WHAT)?.to_vec() });
++        }
++        Ok(())
++    }
++
++    fn frame_header(&mut self, marker: u8, body: &mut Reader<'_>) -> Result<(), Error> {
++        const WHAT: &str = "the frame header";
++        let precision = body.byte(WHAT)?;
++        let (height, width) = (body.word(WHAT)?, body.word(WHAT)?);
++        if self.frame.is_some() {
++            return Err(Error::Corrupt(WHAT));
++        }
++        if !matches!((marker, precision), (0xc0 | 0xc1, 8) | (0xc1, 12)) {
++            return Err(Error::Unsupported("this sample precision"));
++        }
++        if body.byte(WHAT)? != 3 {
++            return Err(Error::Unsupported("this number of components"));
++        }
++        let mut sampling = [0; 3];
++        for (i, sampling) in sampling.iter_mut().enumerate() {
++            let [id, factors, table] = *body.take(3, WHAT)? else { return Err(Error::Truncated(WHAT)) };
++            if usize::from(id) != i + 1 {
++                return Err(Error::Unsupported("these component names"));
++            }
++            *sampling = factors;
++            self.quantizers[i] = usize::from(table);
++        }
++        let chroma = Chroma::from_sampling(sampling).ok_or(Error::Unsupported("this chroma sampling"))?;
++        check_size(width, height)?;
++        self.frame = Some((u32::from(precision), width, height, chroma));
++        Ok(())
++    }
++
++    fn scan_header(&mut self, body: &mut Reader<'_>) -> Result<Scan, Error> {
++        const WHAT: &str = "the scan header";
++        if body.byte(WHAT)? != 3 {
++            return Err(Error::Unsupported("separate scans"));
++        }
++        let mut scan = Scan::default();
++        for (i, tables) in scan.iter_mut().enumerate() {
++            let [id, slots] = *body.take(2, WHAT)? else { return Err(Error::Truncated(WHAT)) };
++            if usize::from(id) != i + 1 || slots & 0xee != 0 {
++                return Err(Error::Unsupported("this component order"));
++            }
++            *tables = (usize::from(slots >> 4), usize::from(slots & 15));
++        }
++        if body.take(3, WHAT)? != [0, 63, 0] {
++            return Err(Error::Unsupported("progressive scans"));
++        }
++        Ok(scan)
++    }
++}
++
++/// Cuts the entropy-coded data at its RSTn markers, found by looking at every 0xff byte (T.81
++/// B.1.1.2: inside the data 0xff is always followed by 0), up to EOI.
++fn restart_bands(data: &[u8], expected: usize) -> Result<Vec<&[u8]>, Error> {
++    let mut bands = Vec::with_capacity(expected);
++    let mut from = 0;
++    for at in memchr::memchr_iter(0xff, data) {
++        match data.get(at + 1).copied() {
++            Some(0) => {}
++            Some(marker @ 0xd0..=0xd7) => {
++                if usize::from(marker & 7) != bands.len() % 8 || bands.len() + 1 >= expected {
++                    return Err(Error::Corrupt("the order of the restart markers"));
++                }
++                bands.push(&data[from..at]);
++                from = at + 2;
++            }
++            Some(0xd9) => {
++                bands.push(&data[from..at]);
++                if bands.len() != expected {
++                    return Err(Error::Corrupt("the number of restart markers"));
++                }
++                return Ok(bands);
++            }
++            Some(_) => return Err(Error::Corrupt("a marker inside the picture")),
++            None => break,
++        }
++    }
++    Err(Error::Truncated("the picture"))
++}
++
++/// The tables one component decodes with.
++struct Component {
++    dc: huffman::Decoder,
++    ac: huffman::Decoder,
++    /// Quantizer steps in zigzag order.
++    steps: [f32; 64],
++}
++
++struct Shared {
++    components: [Component; 3],
++    width: usize,
++    chroma: Chroma,
++    mcus_per_row: usize,
++    /// Mid-gray and white of the output, and the factor from the stream's scale to it.
++    middle: f32,
++    white: f32,
++    gain: f32,
++}
++
++/// Like [`decode`], into the buffers `frame` already has.
++pub fn decode_into(data: &[u8], bits: u32, frame: &mut Frame) -> Result<(), Error> {
++    let (headers, scan, entropy) = Headers::read(data)?;
++    let (precision, width, height, chroma) = headers.frame.ok_or(Error::Corrupt("the order of the headers"))?;
++    if !matches!((precision, bits), (8, 8) | (12, 10 | 12)) {
++        return Err(Error::Unsupported("this output depth"));
++    }
++    let mcus_per_row = width.div_ceil(8 * chroma.luma_blocks());
++    let mcu_rows = height.div_ceil(8);
++    // A block takes at least a bit each for its DC and AC part: refuse sizes the data cannot
++    // fill before allocating them.
++    let blocks = mcu_rows * mcus_per_row * (chroma.luma_blocks() + 2);
++    if entropy.len() * 8 < blocks * 2 {
++        return Err(Error::Truncated("the picture"));
++    }
++    let band_rows = match headers.interval {
++        0 => mcu_rows,
++        n if n % mcus_per_row == 0 => n / mcus_per_row,
++        _ => return Err(Error::Unsupported("restart intervals that end inside a row")),
++    };
++    let bands = restart_bands(entropy, mcu_rows.div_ceil(band_rows))?;
++
++    let max_size = if precision == 8 { (11, 10) } else { (15, 14) };
++    let mut components: Vec<Component> = Vec::with_capacity(3);
++    for (i, (dc, ac)) in scan.into_iter().enumerate() {
++        let table = |class: Class, slot: usize, max_size| {
++            let spec = headers.tables[usize::from(class == Class::Ac)][slot].as_ref();
++            spec.and_then(|s| huffman::Decoder::new(s, class, max_size)).ok_or(Error::Corrupt("a Huffman table"))
++        };
++        let steps = headers.steps.get(headers.quantizers[i]).copied().flatten();
++        components.push(Component {
++            dc: table(Class::Dc, dc, max_size.0)?,
++            ac: table(Class::Ac, ac, max_size.1)?,
++            steps: steps.ok_or(Error::Corrupt("a quantization table"))?.map(f32::from),
++        });
++    }
++    let Ok(components) = components.try_into() else { return Err(Error::Corrupt("the scan header")) };
++    let shared = Shared {
++        components,
++        width,
++        chroma,
++        mcus_per_row,
++        middle: (1u32 << (bits - 1)) as f32,
++        white: ((1u32 << bits) - 1) as f32,
++        gain: 1.0 / (1u32 << (precision - bits)) as f32,
++    };
++
++    (frame.width, frame.height, frame.chroma, frame.bits) = (width, height, chroma, bits);
++    let chroma_width = chroma.width(width);
++    for (plane, width) in frame.planes.iter_mut().zip([width, chroma_width, chroma_width]) {
++        // For buffers that come empty from a pool: one thread alone takes 2 ms at 3840x2160.
++        plane.truncate(width * height);
++        plane.par_extend(rayon::iter::repeat_n(0, width * height - plane.len()));
++    }
++    let [y, cb, cr] = &mut frame.planes;
++    let lines = band_rows * 8;
++    let picture = || {
++        y.par_chunks_mut(width * lines)
++            .zip(cb.par_chunks_mut(chroma_width * lines))
++            .zip(cr.par_chunks_mut(chroma_width * lines))
++            .zip(&bands)
++            .try_for_each_init(Vec::new, |plain, (((y, cb), cr), band)| {
++                remove_stuffing(band, plain);
++                if decode_band(&shared, plain, [y, cb, cr]) { Ok(()) } else { Err(Error::Corrupt("a band of the picture")) }
++            })
++    };
++    let alpha = || headers.alpha.decode(width, height, bits, &mut frame.alpha);
++    let (picture, alpha) = rayon::join(picture, alpha);
++    picture.and(alpha)
++}
++
++/// Zero bytes after the data, so that the bit reader can load eight at a time.
++const TAIL: usize = 8;
++
++/// Drops the zero after each 0xff; the scan for markers has seen that it is there.
++fn remove_stuffing(band: &[u8], plain: &mut Vec<u8>) {
++    plain.clear();
++    let mut from = 0;
++    for at in memchr::memchr_iter(0xff, band) {
++        plain.extend_from_slice(&band[from..=at]);
++        from = at + 2;
++    }
++    plain.extend_from_slice(&band[from..]);
++    plain.extend_from_slice(&[0; TAIL]);
++}
++
++struct Bits<'a> {
++    data: &'a [u8],
++    at: usize,
++    /// The next bits, at the top. `held` of them are counted in `at`.
++    word: u64,
++    held: u32,
++}
++
++impl Bits<'_> {
++    /// At least 56 bits, zeros past the end.
++    #[inline(always)]
++    fn refill(&mut self) {
++        let next = self.data.get(self.at..).and_then(<[u8]>::first_chunk).map_or(0, |bytes| u64::from_be_bytes(*bytes));
++        self.word |= next >> self.held;
++        self.at += ((63 - self.held) >> 3) as usize;
++        self.held |= 56;
++    }
++
++    #[inline(always)]
++    fn skip(&mut self, n: u32) {
++        self.word <<= n;
++        self.held -= n;
++    }
++
++    /// One symbol and its value. Takes at most 31 of the 56 bits a refill leaves.
++    #[inline(always)]
++    fn symbol(&mut self, table: &huffman::Decoder) -> Option<(u32, i32)> {
++        let mut entry = table.lookup[(self.word >> (64 - LOOKUP_BITS)) as usize];
++        if entry & (MORE | LONG) != 0 {
++            if entry & LONG != 0 {
++                entry = table.long((self.word >> 48) as u16)?;
++            }
++            self.skip(entry & 31);
++            // The halved shift keeps a size of zero defined.
++            let size = entry >> 16;
++            let value = extend((self.word >> 1 >> (63 - size)) as u32, size);
++            self.skip(size);
++            return Some((entry >> 8 & 0xff, value));
++        }
++        self.skip(entry & 31);
++        Some((entry >> 8 & 0xff, entry as i32 >> 16))
++    }
++
++    /// Whether the data was used up, to the byte: neither past its end nor with bytes left.
++    fn finished(&self) -> bool {
++        let used = self.at * 8 - self.held as usize;
++        used.div_ceil(8) == self.data.len() - TAIL
++    }
++}
++
++/// Decodes one restart interval into its lines of the planes. `false` when it is damaged.
++fn decode_band(shared: &Shared, plain: &[u8], planes: [&mut [u16]; 3]) -> bool {
++    let [y, cb, cr] = planes;
++    let luma_blocks = shared.chroma.luma_blocks();
++    let chroma_width = shared.chroma.width(shared.width);
++    let mut bits = Bits { data: plain, at: 0, word: 0, held: 0 };
++    let mut dc = [0i32; 3];
++    let rows = y.chunks_mut(shared.width * 8).zip(cb.chunks_mut(chroma_width * 8)).zip(cr.chunks_mut(chroma_width * 8));
++    for ((y, cb), cr) in rows {
++        for mcu in 0..shared.mcus_per_row {
++            for block in 0..luma_blocks {
++                let x = (mcu * luma_blocks + block) * 8;
++                if !decode_block(shared, 0, &mut bits, &mut dc[0], y, shared.width, x) {
++                    return false;
++                }
++            }
++            if !decode_block(shared, 1, &mut bits, &mut dc[1], cb, chroma_width, mcu * 8)
++                || !decode_block(shared, 2, &mut bits, &mut dc[2], cr, chroma_width, mcu * 8)
++            {
++                return false;
++            }
++        }
++    }
++    bits.finished()
++}
++
++#[inline(always)]
++fn decode_block(shared: &Shared, component: usize, bits: &mut Bits<'_>, dc: &mut i32, lines: &mut [u16], width: usize, x: usize) -> bool {
++    let Component { dc: dc_table, ac: ac_table, steps } = &shared.components[component];
++    let mut coefs = [[0f32; 8]; 8];
++    bits.refill();
++    let Some((_, difference)) = bits.symbol(dc_table) else { return false };
++    // Wraps only in damaged data.
++    *dc = dc.wrapping_add(difference);
++    coefs[0][0] = *dc as f32 * steps[0];
++    let mut k = 1usize;
++    let mut flat = true;
++    while k < 64 {
++        bits.refill();
++        let Some((run, value)) = bits.symbol(ac_table) else { return false };
++        k += run as usize;
++        if k > 63 {
++            if run == END_RUN {
++                break;
++            }
++            return false;
++        }
++        let natural = ZIGZAG[k];
++        coefs[usize::from(natural & 7)][usize::from(natural >> 3)] = value as f32 * steps[k];
++        k += 1;
++        flat = false;
++    }
++
++    let convert = |s: f32| transform::nearest((s * shared.gain + shared.middle).clamp(0.0, shared.white)) as u16;
++    let mut samples = [[0u16; 8]; 8];
++    if flat {
++        samples = [[convert(transform::idct_flat(coefs[0][0])); 8]; 8];
++    } else {
++        let exact = transform::idct(&coefs);
++        for y in 0..8 {
++            for x in 0..8 {
++                samples[y][x] = convert(exact[y][x]);
++            }
++        }
++    }
++    if x + 8 <= width && lines.len() == width * 8 {
++        for (line, row) in lines.chunks_exact_mut(width).zip(&samples) {
++            line[x..x + 8].copy_from_slice(row);
++        }
++    } else {
++        for (line, row) in lines.chunks_exact_mut(width).zip(&samples) {
++            let end = width.min(x + 8);
++            if x < end {
++                line[x..end].copy_from_slice(&row[..end - x]);
++            }
++        }
++    }
++    true
++}
+diff --git a/crates/intermediate/src/encoder.rs b/crates/intermediate/src/encoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c8a9eab2e7438998e5c961082188780e16b20d0
+--- /dev/null
++++ b/crates/intermediate/src/encoder.rs
+@@ -0,0 +1,300 @@
++use crate::huffman::Spec;
++use crate::{Error, Frame, ZIGZAG, alpha, check_size, transform};
++use rayon::prelude::*;
++
++#[derive(Clone, Copy, Debug)]
++pub struct Settings {
++    /// The quantizer step of the lowest frequencies, in quarters of a 10-bit code value (an 8-bit
++    /// one is 16). It is what decides the quality, and it stays what the caller set.
++    pub step: u16,
++    /// MCU rows (of eight lines) per restart interval.
++    pub band_rows: usize,
++}
++
++/// Quantizer steps in natural order: the highest frequencies get three times the lowest's.
++pub(crate) fn quantizer(settings: &Settings, precision: u32) -> [u16; 64] {
++    std::array::from_fn(|i| {
++        let slope = 7 + (i / 8 + i % 8) as u32;
++        let step = (u32::from(settings.step) * slope / 7) >> (12 - precision);
++        step.clamp(1, if precision == 8 { 255 } else { 0xffff }) as u16
++    })
++}
++
++/// How often each symbol occurs: DC and AC, luma and chroma.
++type Counts = [[u32; 256]; 4];
++
++fn dc_table(component: usize) -> usize {
++    usize::from(component > 0)
++}
++
++fn ac_table(component: usize) -> usize {
++    2 + usize::from(component > 0)
++}
++
++/// Keeps its coefficient buffer between frames.
++#[derive(Default)]
++pub struct Encoder {
++    coefs: Vec<i16>,
++}
++
++/// What every band of a frame shares.
++struct Shared<'a> {
++    frame: &'a Frame,
++    /// Left shift from the frame's samples to the stream's.
++    shift: u32,
++    precision: u32,
++    /// `1 / step`, in the transform's `[h][v]` order.
++    scale: transform::Block,
++    mcus_per_row: usize,
++}
++
++impl Encoder {
++    pub fn encode(&mut self, frame: &Frame, settings: &Settings) -> Result<Vec<u8>, Error> {
++        let (width, height) = (frame.width, frame.height);
++        check_size(width, height)?;
++        let precision = match frame.bits {
++            8 => 8,
++            10 | 12 => 12,
++            _ => return Err(Error::Unsupported("this bit depth")),
++        };
++        for component in 0..3 {
++            if frame.planes[component].len() != frame.plane_width(component) * height {
++                return Err(Error::Corrupt("the size of a plane"));
++            }
++        }
++        if frame.alpha.as_ref().is_some_and(|a| a.len() != width * height || a.iter().any(|&s| s >> frame.bits != 0)) {
++            return Err(Error::Corrupt("the alpha plane"));
++        }
++
++        let luma_blocks = frame.chroma.luma_blocks();
++        let mcus_per_row = width.div_ceil(8 * luma_blocks);
++        let interval = mcus_per_row * settings.band_rows;
++        if interval == 0 || interval > 0xffff {
++            return Err(Error::Unsupported("this restart interval"));
++        }
++        let steps = quantizer(settings, precision);
++        let shared = Shared {
++            frame,
++            shift: precision - frame.bits,
++            precision,
++            scale: std::array::from_fn(|h| std::array::from_fn(|v| 1.0 / f32::from(steps[v * 8 + h]))),
++            mcus_per_row,
++        };
++
++        let alpha = || frame.alpha.as_ref().map_or(Ok(Vec::new()), |plane| alpha::encode(plane, width, frame.bits));
++        let (picture, alpha) = rayon::join(|| self.picture(&shared, settings.band_rows), alpha);
++        let (specs, bands) = picture?;
++
++        let mut out = Vec::with_capacity(2048 + bands.iter().map(|b| b.len() + 2).sum::<usize>());
++        out.extend_from_slice(&[0xff, 0xd8]);
++        alpha::write_segments(&alpha?, frame.bits, &mut out);
++        write_headers(&mut out, frame, precision, &steps, &specs, interval);
++        for (i, band) in bands.iter().enumerate() {
++            if i > 0 {
++                out.extend_from_slice(&[0xff, 0xd0 + ((i - 1) % 8) as u8]);
++            }
++            out.extend_from_slice(band);
++        }
++        out.extend_from_slice(&[0xff, 0xd9]);
++        Ok(out)
++    }
++
++    /// The Huffman tables and the entropy-coded bands. The first pass makes the coefficients and
++    /// counts the symbols, the second one writes the bits.
++    fn picture(&mut self, shared: &Shared<'_>, band_rows: usize) -> Result<([Spec; 4], Vec<Vec<u8>>), Error> {
++        let (luma_blocks, mcus_per_row) = (shared.frame.chroma.luma_blocks(), shared.mcus_per_row);
++        let interval = mcus_per_row * band_rows;
++        let mcu_rows = shared.frame.height.div_ceil(8);
++        let mcu = (luma_blocks + 2) * 64;
++        self.coefs.resize(mcu_rows * mcus_per_row * mcu, 0);
++        let counts = self
++            .coefs
++            .par_chunks_mut(interval * mcu)
++            .enumerate()
++            .map(|(band, coefs)| {
++                let mut counts: Box<Counts> = Box::new([[0; 256]; 4]);
++                transform_band(shared, band * band_rows, coefs, &mut counts);
++                counts
++            })
++            .reduce_with(|mut a, b| {
++                a.as_flattened_mut().iter_mut().zip(b.as_flattened()).for_each(|(a, b)| *a += b);
++                a
++            })
++            .unwrap_or_else(|| Box::new([[0; 256]; 4]));
++        let specs = counts.each_ref().map(Spec::from_frequencies);
++        let [Some(a), Some(b), Some(c), Some(d)] = specs.each_ref().map(Spec::encoder) else {
++            return Err(Error::Corrupt("a Huffman table"));
++        };
++        let codes = [a, b, c, d];
++        let bands = self.coefs.par_chunks(interval * mcu).map(|coefs| code_band(coefs, luma_blocks, &codes)).collect();
++        Ok((specs, bands))
++    }
++}
++
++/// DQT, SOF, DHT, DRI and SOS (T.81 B.2.2 to B.2.4).
++fn write_headers(out: &mut Vec<u8>, frame: &Frame, precision: u32, steps: &[u16; 64], specs: &[Spec; 4], interval: usize) {
++    let mut segment = |marker: u8, body: &[u8]| {
++        out.extend_from_slice(&[0xff, marker]);
++        out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
++        out.extend_from_slice(body);
++    };
++    let zigzag = ZIGZAG.iter().map(|&i| steps[usize::from(i)]);
++    let mut table: Vec<u8> = Vec::new();
++    if precision == 8 {
++        table.push(0x00);
++        table.extend(zigzag.map(|s| s as u8));
++    } else {
++        table.push(0x10);
++        table.extend(zigzag.flat_map(u16::to_be_bytes));
++    }
++    segment(0xdb, &table);
++
++    let (h, w) = ((frame.height as u16).to_be_bytes(), (frame.width as u16).to_be_bytes());
++    let luma = (frame.chroma.luma_blocks() as u8) << 4 | 1;
++    let sof = if precision == 8 { 0xc0 } else { 0xc1 };
++    segment(sof, &[precision as u8, h[0], h[1], w[0], w[1], 3, 1, luma, 0, 2, 0x11, 0, 3, 0x11, 0]);
++
++    let mut tables = Vec::new();
++    for (id, spec) in [0x00, 0x01, 0x10, 0x11].into_iter().zip(specs) {
++        tables.push(id);
++        tables.extend_from_slice(&spec.counts);
++        tables.extend_from_slice(&spec.symbols);
++    }
++    segment(0xc4, &tables);
++    segment(0xdd, &(interval as u16).to_be_bytes());
++    segment(0xda, &[3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0]);
++}
++
++/// The component of each block of an MCU.
++fn mcu_layout(luma_blocks: usize) -> &'static [usize] {
++    if luma_blocks == 2 { &[0, 0, 1, 2] } else { &[0, 1, 2] }
++}
++
++/// Transforms, quantizes and counts one band. `coefs` receives its blocks in scan order, each
++/// in zigzag order.
++fn transform_band(shared: &Shared<'_>, first_row: usize, coefs: &mut [i16], counts: &mut Counts) {
++    let Shared { frame, shift, precision, scale, mcus_per_row } = shared;
++    let layout = mcu_layout(frame.chroma.luma_blocks());
++    let level = (1u32 << (precision - 1)) as f32;
++    // T.81 table F.1: what the coefficient categories of this precision can hold.
++    let limit = ((8u32 << (precision - 1)) - 1) as f32;
++    let mut previous = [0i32; 3];
++    for (i, block) in coefs.as_chunks_mut::<64>().0.iter_mut().enumerate() {
++        let (mcu, slot) = (i / layout.len(), i % layout.len());
++        let component = layout[slot];
++        let x = if component > 0 || layout.len() == 3 { mcu % mcus_per_row } else { mcu % mcus_per_row * 2 + slot };
++        let samples = load(frame, component, x * 8, (first_row + mcu / mcus_per_row) * 8, *shift, level);
++        let spectrum = transform::fdct(&samples);
++        let mut quantized = [[0i32; 8]; 8];
++        for h in 0..8 {
++            for v in 0..8 {
++                quantized[h][v] = transform::nearest((spectrum[h][v] * scale[h][v]).clamp(-limit, limit));
++            }
++        }
++        for (out, &natural) in block.iter_mut().zip(&ZIGZAG) {
++            *out = quantized[usize::from(natural & 7)][usize::from(natural >> 3)] as i16;
++        }
++        let (dc, ac) = (dc_table(component), ac_table(component));
++        symbols(block, &mut previous[component], |is_dc, symbol, _, _| {
++            counts[if is_dc { dc } else { ac }][usize::from(symbol)] += 1;
++        });
++    }
++}
++
++/// One block of samples around zero; past the edges the last column and row repeat.
++#[inline(always)]
++fn load(frame: &Frame, component: usize, x: usize, y: usize, shift: u32, level: f32) -> transform::Block {
++    let (plane, width) = (&frame.planes[component], frame.plane_width(component));
++    let mut samples = [[0.0; 8]; 8];
++    for (row, out) in samples.iter_mut().enumerate() {
++        let line = &plane[(y + row).min(frame.height - 1) * width..][..width];
++        if let Some(line) = line[x.min(width)..].first_chunk::<8>() {
++            for (o, &s) in out.iter_mut().zip(line) {
++                *o = (i32::from(s) << shift) as f32 - level;
++            }
++        } else {
++            for (column, o) in out.iter_mut().enumerate() {
++                *o = (i32::from(line[(x + column).min(width - 1)]) << shift) as f32 - level;
++            }
++        }
++    }
++    samples
++}
++
++/// The Huffman symbols of a block (T.81 F.1.2): `emit(is_dc, symbol, extra_bits, extra_length)`.
++#[inline(always)]
++fn symbols(block: &[i16; 64], previous_dc: &mut i32, mut emit: impl FnMut(bool, u8, u32, u32)) {
++    let magnitude = |value: i32| {
++        let size = 32 - value.unsigned_abs().leading_zeros();
++        // Negative values are sent less one, in `size` bits (T.81 F.1.2.1).
++        let bits = (value + (value >> 31)) as u32 & ((1 << size) - 1);
++        (bits, size)
++    };
++    let dc = i32::from(block[0]);
++    let (bits, size) = magnitude(dc - *previous_dc);
++    *previous_dc = dc;
++    emit(true, size as u8, bits, size);
++
++    let mut mask = 0u64;
++    for (i, eight) in block.as_chunks::<8>().0.iter().enumerate() {
++        let nonzero = eight.iter().enumerate().fold(0u64, |m, (j, &c)| m | u64::from(c != 0) << j);
++        mask |= nonzero << (i * 8);
++    }
++    mask &= !1;
++    let mut last = 0;
++    while mask != 0 {
++        let k = mask.trailing_zeros();
++        mask &= mask - 1;
++        let mut run = k - last - 1;
++        last = k;
++        while run > 15 {
++            emit(false, 0xf0, 0, 0);
++            run -= 16;
++        }
++        let (bits, size) = magnitude(i32::from(block[k as usize]));
++        emit(false, (run << 4 | size) as u8, bits, size);
++    }
++    if last != 63 {
++        emit(false, 0, 0, 0);
++    }
++}
++
++fn code_band(coefs: &[i16], luma_blocks: usize, codes: &[[(u32, u32); 256]; 4]) -> Vec<u8> {
++    let layout = mcu_layout(luma_blocks);
++    let mut previous = [0i32; 3];
++    let mut plain = Vec::with_capacity(coefs.len() / 4);
++    // The low `held` bits of `pending` are still to be written.
++    let (mut pending, mut held) = (0u64, 0u32);
++    for (i, block) in coefs.as_chunks::<64>().0.iter().enumerate() {
++        let component = layout[i % layout.len()];
++        let (dc, ac) = (&codes[dc_table(component)], &codes[ac_table(component)]);
++        symbols(block, &mut previous[component], |is_dc, symbol, bits, size| {
++            let (code, length) = if is_dc { dc } else { ac }[usize::from(symbol)];
++            pending = pending << (length + size) | u64::from(code << size | bits);
++            held += length + size;
++            if held >= 32 {
++                held -= 32;
++                plain.extend_from_slice(&((pending >> held) as u32).to_be_bytes());
++            }
++        });
++    }
++    // Fill the last byte with ones (T.81 F.1.2.3).
++    let fill = held.wrapping_neg() % 8;
++    pending = pending << fill | ((1 << fill) - 1);
++    held += fill;
++    while held > 0 {
++        held -= 8;
++        plain.push((pending >> held) as u8);
++    }
++
++    // A data byte of 0xff is followed by a zero, so that it is never read as a marker.
++    let mut out = Vec::with_capacity(plain.len() + plain.len() / 64 + 8);
++    let mut from = 0;
++    for at in memchr::memchr_iter(0xff, &plain) {
++        out.extend_from_slice(&plain[from..=at]);
++        out.push(0);
++        from = at + 1;
++    }
++    out.extend_from_slice(&plain[from..]);
++    out
++}
+diff --git a/crates/intermediate/src/huffman.rs b/crates/intermediate/src/huffman.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..335300bc308e34a620480e2e23459276fe871991
+--- /dev/null
++++ b/crates/intermediate/src/huffman.rs
+@@ -0,0 +1,226 @@
++//! Huffman tables: built from one frame's own symbol counts (T.81 K.2), coded by the canonical
++//! rule (T.81 annex C), and looked up while decoding.
++
++/// The code lengths and symbols a DHT segment carries (T.81 B.2.4.2).
++#[derive(Clone, Default)]
++pub struct Spec {
++    /// `counts[i]` codes are `i + 1` bits long.
++    pub counts: [u8; 16],
++    pub symbols: Vec<u8>,
++}
++
++impl Spec {
++    /// The procedure of T.81 K.2, figures K.1 to K.4.
++    pub fn from_frequencies(frequencies: &[u32; 256]) -> Spec {
++        // Entry 256 reserves one code point, so that no real code is all ones.
++        let mut freq = [0u64; 257];
++        for (f, &n) in freq.iter_mut().zip(frequencies) {
++            *f = u64::from(n);
++        }
++        freq[256] = 1;
++        // Figure K.1: merge the two least frequent trees until one is left. `chain` links the
++        // symbols of a tree; `size` is each symbol's depth.
++        let mut size = [0usize; 257];
++        let mut chain = [None::<usize>; 257];
++        loop {
++            let least = |freq: &[u64; 257], skip: Option<usize>| {
++                (0..257).rev().filter(|&v| freq[v] != 0 && Some(v) != skip).min_by_key(|&v| freq[v])
++            };
++            let Some(v1) = least(&freq, None) else { break };
++            let Some(v2) = least(&freq, Some(v1)) else { break };
++            freq[v1] += freq[v2];
++            freq[v2] = 0;
++            let mut at = v1;
++            loop {
++                size[at] += 1;
++                match chain[at] {
++                    Some(next) => at = next,
++                    None => break,
++                }
++            }
++            chain[at] = Some(v2);
++            at = v2;
++            loop {
++                size[at] += 1;
++                match chain[at] {
++                    Some(next) => at = next,
++                    None => break,
++                }
++            }
++        }
++        // Figure K.2: how many codes there are of each length.
++        let mut bits = [0usize; 258];
++        for &s in &size {
++            bits[s] += usize::from(s != 0);
++        }
++        // Figure K.3: move pairs of codes longer than 16 bits up the tree.
++        for i in (17..258).rev() {
++            while bits[i] > 0 {
++                let mut j = i - 2;
++                while bits[j] == 0 {
++                    j -= 1;
++                }
++                bits[i] -= 2;
++                bits[i - 1] += 1;
++                bits[j + 1] += 2;
++                bits[j] -= 1;
++            }
++        }
++        // The reserved code point is one of the longest.
++        let longest = (1..=16).rev().find(|&i| bits[i] > 0).unwrap_or(1);
++        bits[longest] = bits[longest].saturating_sub(1);
++        // Figure K.4: symbols by code size, then by value.
++        let mut symbols: Vec<u8> = (0..=255u8).filter(|&v| size[usize::from(v)] != 0).collect();
++        symbols.sort_by_key(|&v| (size[usize::from(v)], v));
++        Spec { counts: std::array::from_fn(|i| bits[i + 1] as u8), symbols }
++    }
++
++    /// Every symbol with its code, left-aligned in 16 bits, and the code's length (T.81 annex C).
++    /// `None` when the lengths do not form a prefix code.
++    fn codes(&self) -> Option<Vec<(u8, u16, u32)>> {
++        let mut out = Vec::with_capacity(self.symbols.len());
++        let mut symbols = self.symbols.iter();
++        let mut next = 0u32;
++        for (length, &count) in (1..).zip(&self.counts) {
++            for _ in 0..count {
++                if next > 0xffff {
++                    return None;
++                }
++                out.push((*symbols.next()?, next as u16, length));
++                next += 1 << (16 - length);
++            }
++        }
++        (next <= 0x1_0000).then_some(out)
++    }
++
++    /// `(code, length)` of each symbol, right-aligned. `None` as in [`Self::codes`].
++    pub fn encoder(&self) -> Option<[(u32, u32); 256]> {
++        let mut table = [(0, 0); 256];
++        for (symbol, code, length) in self.codes()? {
++            table[usize::from(symbol)] = (u32::from(code) >> (16 - length), length);
++        }
++        Some(table)
++    }
++}
++
++/// Which symbols a table holds.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Class {
++    Dc,
++    Ac,
++}
++
++/// Bits resolved by one look-up.
++pub const LOOKUP_BITS: u32 = 11;
++
++/// One decoded symbol, packed: bits 0..5 how many bits it took, bits 8..15 zero coefficients to
++/// skip, bits 16..31 the coefficient. With [`MORE`] set the value did not fit into the look-up:
++/// bits 16..31 then hold its size and only the code itself has been counted.
++pub type Entry = u32;
++pub const MORE: Entry = 0x20;
++/// Longer than the look-up, or no code at all.
++pub const LONG: Entry = 0x40;
++/// The run of an end-of-block entry: past any coefficient index.
++pub const END_RUN: u32 = 64;
++
++pub struct Decoder {
++    pub lookup: Box<[Entry; 1 << LOOKUP_BITS]>,
++    /// The codes longer than the look-up, in ascending order.
++    long: Vec<(u16, u32, Entry)>,
++}
++
++impl Decoder {
++    /// `None` when the table is not a prefix code or a symbol cannot occur in this class.
++    pub fn new(spec: &Spec, class: Class, max_size: u32) -> Option<Decoder> {
++        let mut lookup = Box::new([LONG; 1 << LOOKUP_BITS]);
++        let mut long = Vec::new();
++        for (symbol, code, length) in spec.codes()? {
++            let (run, size) = match class {
++                Class::Dc => (0, u32::from(symbol)),
++                Class::Ac => (u32::from(symbol >> 4), u32::from(symbol & 15)),
++            };
++            if size > max_size {
++                return None;
++            }
++            let run = match (class, run, size) {
++                (Class::Ac, 0, 0) => END_RUN,
++                (Class::Ac, 1..15, 0) => return None,
++                _ => run,
++            };
++            let more = length | run << 8 | size << 16 | MORE;
++            if length > LOOKUP_BITS {
++                long.push((code, length, more));
++                continue;
++            }
++            let first = usize::from(code) >> (16 - LOOKUP_BITS);
++            let spare = LOOKUP_BITS - length;
++            for tail in 0..1u32 << spare {
++                lookup[first + tail as usize] = if size <= spare {
++                    let value = extend(tail >> (spare - size), size);
++                    (length + size) | run << 8 | (value as u32) << 16
++                } else {
++                    more
++                };
++            }
++        }
++        Some(Decoder { lookup, long })
++    }
++
++    /// The entry for a code longer than the look-up; `peek` is the next 16 bits.
++    #[cold]
++    pub fn long(&self, peek: u16) -> Option<Entry> {
++        self.long.iter().find(|(code, length, _)| (peek ^ code) >> (16 - length) == 0).map(|e| e.2)
++    }
++}
++
++/// EXTEND of T.81 figure F.12: `size` bits to a signed value.
++#[inline(always)]
++pub fn extend(bits: u32, size: u32) -> i32 {
++    if size == 0 {
++        return 0;
++    }
++    let negative = bits >> (size - 1) == 0;
++    bits as i32 - if negative { (1 << size) - 1 } else { 0 }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Fibonacci counts make the deepest tree a given number of symbols can have.
++    #[test]
++    fn deep_trees_are_cut_to_sixteen_bits() {
++        let (mut a, mut b) = (1u32, 1u32);
++        let mut freq = [0; 256];
++        for f in freq.iter_mut().take(40) {
++            *f = a;
++            (a, b) = (b, a + b);
++        }
++        let spec = Spec::from_frequencies(&freq);
++        assert_eq!(spec.counts.iter().map(|&c| usize::from(c)).sum::<usize>(), 40);
++        let codes = spec.codes().unwrap();
++        assert!(codes.iter().all(|&(_, code, length)| length <= 16 && code >> (16 - length) != (1u32 << length).wrapping_sub(1) as u16));
++        let table = spec.encoder().unwrap();
++        assert!(table[39].1 <= table[0].1);
++    }
++
++    #[test]
++    fn one_symbol_and_none() {
++        let mut freq = [0; 256];
++        assert!(Spec::from_frequencies(&freq).symbols.is_empty());
++        freq[7] = 9;
++        let spec = Spec::from_frequencies(&freq);
++        assert_eq!((spec.symbols.as_slice(), spec.encoder().unwrap()[7]), ([7u8].as_slice(), (0, 1)));
++    }
++
++    #[test]
++    fn impossible_tables_are_refused() {
++        let mut counts = [0; 16];
++        counts[0] = 3;
++        assert!(Decoder::new(&Spec { counts, symbols: vec![0, 1, 2] }, Class::Dc, 15).is_none());
++        counts[0] = 1;
++        assert!(Decoder::new(&Spec { counts, symbols: vec![0x20] }, Class::Ac, 14).is_none(), "a run without a value");
++        assert!(Decoder::new(&Spec { counts, symbols: vec![15] }, Class::Ac, 14).is_none(), "a value too large");
++        assert!(Decoder::new(&Spec { counts, symbols: vec![] }, Class::Dc, 15).is_none(), "symbols missing");
++    }
++}
+diff --git a/crates/intermediate/src/lib.rs b/crates/intermediate/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fab2e5cb30f74e2e4bb2a35520fd922b36880d7
+--- /dev/null
++++ b/crates/intermediate/src/lib.rs
+@@ -0,0 +1,162 @@
++//! One frame of 10-bit Y'CbCr, with an optional lossless alpha plane, as a JPEG stream.
++//!
++//! The picture is ITU-T T.81 extended sequential DCT with Huffman coding at 12-bit precision
++//! (SOF1), so 10-bit samples sit two bits up. Restart intervals (DRI) cut it into bands of whole
++//! MCU rows; the decoder finds the bands by scanning the bytes for the RSTn markers and decodes
++//! them in parallel. 8-bit frames are written as baseline (SOF0), which other decoders read.
++//!
++//! The alpha plane is one Deflate stream, in APP11 segments ahead of the frame header. Opaque
++//! frames carry none.
++//!
++//! Quality is one fixed quantizer step per call. Nothing here looks at the size of the result.
++
++#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
++
++mod alpha;
++mod decoder;
++mod encoder;
++mod huffman;
++mod movie;
++mod transform;
++
++pub use decoder::{decode, decode_into};
++pub use encoder::{Encoder, Settings};
++pub use movie::{Config, FOURCC};
++
++/// Largest side and pixel count that are encoded or decoded.
++pub const MAX_SIDE: usize = 16384;
++pub const MAX_PIXELS: usize = 8192 * 8192;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Chroma {
++    C422,
++    C444,
++}
++
++impl Chroma {
++    /// Luma blocks per MCU, side by side.
++    fn luma_blocks(self) -> usize {
++        match self {
++            Chroma::C422 => 2,
++            Chroma::C444 => 1,
++        }
++    }
++
++    /// From the H and V factors of the three components, as SOF packs them.
++    fn from_sampling(sampling: [u8; 3]) -> Option<Chroma> {
++        match sampling {
++            [0x21, 0x11, 0x11] => Some(Chroma::C422),
++            [0x11, 0x11, 0x11] => Some(Chroma::C444),
++            _ => None,
++        }
++    }
++
++    /// Width of the chroma planes under a `width` wide picture.
++    pub fn width(self, width: usize) -> usize {
++        width.div_ceil(self.luma_blocks())
++    }
++}
++
++/// Planar Y'CbCr in `bits` significant bits, tightly packed rows.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Frame {
++    pub width: usize,
++    pub height: usize,
++    pub chroma: Chroma,
++    /// 8, 10 or 12.
++    pub bits: u32,
++    pub planes: [Vec<u16>; 3],
++    /// Full range, 0 transparent. A decoded frame has none when it is opaque.
++    pub alpha: Option<Vec<u16>>,
++}
++
++impl Default for Frame {
++    /// An empty frame for [`decode_into`] to fill.
++    fn default() -> Self {
++        Frame { width: 0, height: 0, chroma: Chroma::C444, bits: 10, planes: Default::default(), alpha: None }
++    }
++}
++
++impl Frame {
++    fn plane_width(&self, component: usize) -> usize {
++        if component == 0 { self.width } else { self.chroma.width(self.width) }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Error {
++    /// The input ends inside the named part.
++    Truncated(&'static str),
++    /// The named part contradicts T.81 or itself.
++    Corrupt(&'static str),
++    /// Valid, but not something this format uses.
++    Unsupported(&'static str),
++    /// Larger than [`MAX_SIDE`] or [`MAX_PIXELS`], or empty.
++    Size(usize, usize),
++}
++
++impl std::fmt::Display for Error {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Error::Truncated(what) => write!(f, "intermediate frame: the data ends inside {what}"),
++            Error::Corrupt(what) => write!(f, "intermediate frame: {what} is damaged"),
++            Error::Unsupported(what) => write!(f, "intermediate frame: {what} is not supported"),
++            Error::Size(w, h) => write!(f, "intermediate frame: {w}x{h} is outside the supported sizes"),
++        }
++    }
++}
++
++impl std::error::Error for Error {}
++
++/// Whether a picture of this size can be encoded.
++pub fn fits(width: usize, height: usize) -> bool {
++    check_size(width, height).is_ok()
++}
++
++fn check_size(width: usize, height: usize) -> Result<(), Error> {
++    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PIXELS {
++        return Err(Error::Size(width, height));
++    }
++    Ok(())
++}
++
++/// T.81 figure A.6: the natural index (`v * 8 + h`) of each coefficient in zigzag order.
++const ZIGZAG: [u8; 64] = {
++    let mut order = [0; 64];
++    let (mut v, mut h, mut i) = (0usize, 0usize, 0);
++    while i < 64 {
++        order[i] = (v * 8 + h) as u8;
++        // Even diagonals run up and to the right, odd ones down and to the left.
++        if (v + h) % 2 == 0 {
++            if h == 7 {
++                v += 1;
++            } else if v == 0 {
++                h += 1;
++            } else {
++                v -= 1;
++                h += 1;
++            }
++        } else if v == 7 {
++            h += 1;
++        } else if h == 0 {
++            v += 1;
++        } else {
++            v += 1;
++            h -= 1;
++        }
++        i += 1;
++    }
++    order
++};
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn zigzag_follows_figure_a6() {
++        assert_eq!(super::ZIGZAG[..10], [0, 1, 8, 16, 9, 2, 3, 10, 17, 24]);
++        assert_eq!(super::ZIGZAG[60..], [47, 55, 62, 63]);
++        let mut sorted = super::ZIGZAG;
++        sorted.sort_unstable();
++        assert!(sorted.iter().enumerate().all(|(i, &z)| i == usize::from(z)));
++    }
++}
+diff --git a/crates/intermediate/src/movie.rs b/crates/intermediate/src/movie.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..af4f977c43e417aac3b6badc5ac44c06858c0ba0
+--- /dev/null
++++ b/crates/intermediate/src/movie.rs
+@@ -0,0 +1,68 @@
++//! What a QuickTime sample description says about the frames of its track.
++
++use crate::Chroma;
++
++/// The type of the sample description. No other program knows it: the files are for this app.
++pub const FOURCC: [u8; 4] = *b"fvi1";
++/// The box that holds a [`Config`], after the fixed fields of a video sample description.
++const BOX: [u8; 4] = *b"fviC";
++const VERSION: u8 = 1;
++const FIXED_FIELDS: usize = 78;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Config {
++    pub chroma: Chroma,
++    /// Bits per sample the frames decode to: 10 or 12.
++    pub bits: u32,
++    /// Whether frames may carry an alpha plane (opaque ones don't).
++    pub alpha: bool,
++}
++
++impl Config {
++    /// The whole box: version, bits, `chroma_format_idc` as in H.264, alpha.
++    pub fn to_box(self) -> [u8; 12] {
++        let [a, b, c, d] = BOX;
++        let chroma = if self.chroma == Chroma::C422 { 2 } else { 3 };
++        [0, 0, 0, 12, a, b, c, d, VERSION, self.bits as u8, chroma, u8::from(self.alpha)]
++    }
++
++    /// From the payload of a [`FOURCC`] sample description. `None` when it says nothing this
++    /// version can decode.
++    pub fn from_sample_description(payload: &[u8]) -> Option<Config> {
++        let mut boxes = payload.get(FIXED_FIELDS..)?;
++        loop {
++            let (header, rest) = boxes.split_first_chunk::<8>()?;
++            let [size, kind] = [&header[..4], &header[4..]];
++            let size = size.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)).checked_sub(8)?;
++            let (body, next) = rest.split_at_checked(size)?;
++            if kind == BOX {
++                let &[VERSION, bits @ (10 | 12), chroma @ (2 | 3), alpha @ (0 | 1)] = body else { return None };
++                return Some(Config { chroma: if chroma == 2 { Chroma::C422 } else { Chroma::C444 }, bits: u32::from(bits), alpha: alpha == 1 });
++            }
++            boxes = next;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_config_reads_back_from_its_sample_description() {
++        let config = Config { chroma: Chroma::C444, bits: 12, alpha: true };
++        let mut payload = vec![0; FIXED_FIELDS];
++        payload.extend_from_slice(b"\0\0\0\x09colr?");
++        payload.extend_from_slice(&config.to_box());
++        assert_eq!(Config::from_sample_description(&payload), Some(config));
++        for end in 0..payload.len() {
++            assert_eq!(Config::from_sample_description(&payload[..end]), None, "cut at {end}");
++        }
++        // a later version, a depth nothing here decodes, and a box smaller than its header
++        for (at, value) in [(8, 2), (9, 8), (10, 1), (3, 7)] {
++            let mut other = payload.clone();
++            other[FIXED_FIELDS + 9 + at] = value;
++            assert_eq!(Config::from_sample_description(&other), None, "{at}");
++        }
++    }
++}
+diff --git a/crates/intermediate/src/transform.rs b/crates/intermediate/src/transform.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..51c8f778e3a7916f034628d05981570239d51ac9
+--- /dev/null
++++ b/crates/intermediate/src/transform.rs
+@@ -0,0 +1,158 @@
++//! 8x8 DCT, written from the definition in T.81 A.3.3: each 1-D pass splits the cosine sum into
++//! its even and odd halves and nothing more, so the constants are plain `cos(k pi / 16) / 2`.
++//!
++//! Plain IEEE arithmetic without fused multiply-add, so every CPU produces the same samples. The
++//! loops are laid out for the compiler to vectorize; hand-written unpacking and a copy compiled for
++//! AVX2 were tried and gave nothing with eight threads (5 to 10% with one).
++
++pub type Block = [[f32; 8]; 8];
++
++const C1: f32 = 0.490_392_64;
++const C2: f32 = 0.461_939_77;
++const C3: f32 = 0.415_734_8;
++const C4: f32 = 0.353_553_4;
++const C5: f32 = 0.277_785_12;
++const C6: f32 = 0.191_341_72;
++const C7: f32 = 0.097_545_16;
++
++/// The nearest integer to `x`, which must be within 2^22 of zero.
++///
++/// Adding 1.5 * 2^23 leaves the integer in the low bits of the sum. `as i32` and `round` handle every
++/// float there is, which costs a third of the whole decoder on x86-64 without SSE 4.1.
++#[inline(always)]
++pub fn nearest(x: f32) -> i32 {
++    const SHIFT: f32 = 12_582_912.0;
++    (x + SHIFT).to_bits() as i32 - SHIFT.to_bits() as i32
++}
++
++/// Frequencies in `x[k]` to samples in `out[n]`, for eight independent columns.
++#[inline(always)]
++fn idct_columns(x: &Block) -> Block {
++    let mut out = [[0.0; 8]; 8];
++    for i in 0..8 {
++        let (a, b) = (C4 * (x[0][i] + x[4][i]), C4 * (x[0][i] - x[4][i]));
++        let (c, d) = (C2 * x[2][i] + C6 * x[6][i], C6 * x[2][i] - C2 * x[6][i]);
++        let even = [a + c, b + d, b - d, a - c];
++        let (p, q, r, s) = (x[1][i], x[3][i], x[5][i], x[7][i]);
++        let odd = [
++            (C1 * p + C3 * q) + (C5 * r + C7 * s),
++            (C3 * p - C7 * q) - (C1 * r + C5 * s),
++            (C5 * p - C1 * q) + (C7 * r + C3 * s),
++            (C7 * p - C5 * q) + (C3 * r - C1 * s),
++        ];
++        out[0][i] = even[0] + odd[0];
++        out[1][i] = even[1] + odd[1];
++        out[2][i] = even[2] + odd[2];
++        out[3][i] = even[3] + odd[3];
++        out[4][i] = even[3] - odd[3];
++        out[5][i] = even[2] - odd[2];
++        out[6][i] = even[1] - odd[1];
++        out[7][i] = even[0] - odd[0];
++    }
++    out
++}
++
++/// Samples in `x[n]` to frequencies in `out[k]`, for eight independent columns.
++#[inline(always)]
++fn fdct_columns(x: &Block) -> Block {
++    let mut out = [[0.0; 8]; 8];
++    for i in 0..8 {
++        let s = [x[0][i] + x[7][i], x[1][i] + x[6][i], x[2][i] + x[5][i], x[3][i] + x[4][i]];
++        let d = [x[0][i] - x[7][i], x[1][i] - x[6][i], x[2][i] - x[5][i], x[3][i] - x[4][i]];
++        let (outer, inner) = (s[0] + s[3], s[1] + s[2]);
++        let (e, f) = (s[0] - s[3], s[1] - s[2]);
++        out[0][i] = C4 * (outer + inner);
++        out[4][i] = C4 * (outer - inner);
++        out[2][i] = C2 * e + C6 * f;
++        out[6][i] = C6 * e - C2 * f;
++        out[1][i] = (C1 * d[0] + C3 * d[1]) + (C5 * d[2] + C7 * d[3]);
++        out[3][i] = (C3 * d[0] - C7 * d[1]) - (C1 * d[2] + C5 * d[3]);
++        out[5][i] = (C5 * d[0] - C1 * d[1]) + (C7 * d[2] + C3 * d[3]);
++        out[7][i] = (C7 * d[0] - C5 * d[1]) + (C3 * d[2] - C1 * d[3]);
++    }
++    out
++}
++
++#[inline(always)]
++fn transpose(x: &Block) -> Block {
++    let mut out = [[0.0; 8]; 8];
++    for r in 0..8 {
++        for c in 0..8 {
++            out[c][r] = x[r][c];
++        }
++    }
++    out
++}
++
++/// `coefs[h][v]` (horizontal frequency first, which saves one transposition) to `samples[y][x]`.
++#[inline(always)]
++pub fn idct(coefs: &Block) -> Block {
++    idct_columns(&transpose(&idct_columns(coefs)))
++}
++
++/// Every sample of a block that has nothing but a DC coefficient: what [`idct`] computes for it.
++#[inline(always)]
++pub fn idct_flat(dc: f32) -> f32 {
++    C4 * (C4 * dc)
++}
++
++/// `samples[y][x]` to `coefs[h][v]`, the layout [`idct`] takes.
++#[inline(always)]
++pub fn fdct(samples: &Block) -> Block {
++    fdct_columns(&transpose(&fdct_columns(samples)))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn nearest_rounds() {
++        for i in -40_000..40_000 {
++            let x = i as f32 / 7.0;
++            assert_eq!(nearest(x), x.round_ties_even() as i32, "{x}");
++        }
++        assert_eq!((nearest(16383.0), nearest(-16383.0), nearest(0.5), nearest(1.5)), (16383, -16383, 0, 2));
++    }
++
++    #[test]
++    fn a_lone_dc_takes_the_same_value_either_way() {
++        for dc in [-16384.0, -37.0, 1.0, 5000.0] {
++            let mut coefs = [[0.0; 8]; 8];
++            coefs[0][0] = dc;
++            assert!(idct(&coefs).as_flattened().iter().all(|&s| s == idct_flat(dc)));
++        }
++    }
++
++    #[test]
++    fn matches_the_cosine_definition() {
++        let mut seed = 1u32;
++        let samples: Block = std::array::from_fn(|_| {
++            std::array::from_fn(|_| {
++                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                (seed >> 20) as f32 - 2048.0
++            })
++        });
++        let coefs = fdct(&samples);
++        let c = |k: usize| if k == 0 { 0.5f64.sqrt() } else { 1.0 };
++        for h in 0..8 {
++            for v in 0..8 {
++                let mut sum = 0.0;
++                for y in 0..8 {
++                    for x in 0..8 {
++                        let cos = |n: usize, k: usize| (((2 * n + 1) * k) as f64 * std::f64::consts::PI / 16.0).cos();
++                        sum += f64::from(samples[y][x]) * cos(x, h) * cos(y, v);
++                    }
++                }
++                let want = 0.25 * c(h) * c(v) * sum;
++                assert!((f64::from(coefs[h][v]) - want).abs() < 0.01, "h{h} v{v}: {} {want}", coefs[h][v]);
++            }
++        }
++        let back = idct(&coefs);
++        for y in 0..8 {
++            for x in 0..8 {
++                assert!((back[y][x] - samples[y][x]).abs() < 0.01);
++            }
++        }
++    }
++}
+diff --git a/crates/intermediate/tests/frame.rs b/crates/intermediate/tests/frame.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc250b258245c1ebb76f84a426058e88d0104801
+--- /dev/null
++++ b/crates/intermediate/tests/frame.rs
+@@ -0,0 +1,379 @@
++//! Round trips, agreement with independent T.81 decoders, and hostile input.
++
++use filmcraft_intermediate::{Chroma, Encoder, Error, Frame, Settings, decode, decode_into};
++
++const SETTINGS: Settings = Settings { step: 16, band_rows: 1 };
++
++fn encode(frame: &Frame, settings: &Settings) -> Vec<u8> {
++    Encoder::default().encode(frame, settings).unwrap()
++}
++
++fn eight_bit(frame: &Frame) -> Frame {
++    Frame { bits: 8, planes: frame.planes.each_ref().map(|p| p.iter().map(|s| ((s + 2) >> 2).min(255)).collect()), alpha: None, ..*frame }
++}
++
++/// Neither the number of threads nor what the target held before changes a bit.
++#[test]
++fn round_trips_are_deterministic() {
++    let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
++    let eight = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
++    for chroma in [Chroma::C422, Chroma::C444] {
++        let mut frame = landscape(640, 360, chroma);
++        frame.alpha = Some(matte(640, 360));
++        let data = one.install(|| encode(&frame, &SETTINGS));
++        let out = one.install(|| decode(&data, 10).unwrap());
++        assert_eq!(data, eight.install(|| encode(&frame, &SETTINGS)));
++        assert_eq!(out, eight.install(|| decode(&data, 10).unwrap()));
++        // A target that held another picture before.
++        let mut reused = ramp(700, 500, Chroma::C444, 1.0);
++        decode_into(&data, 10, &mut reused).unwrap();
++        assert_eq!(out, reused);
++        assert_eq!(out.alpha, frame.alpha);
++        assert!(psnr(&frame.planes[0], &out.planes[0], 10) > 48.0);
++    }
++}
++
++#[test]
++fn every_size_keeps_its_edges() {
++    for chroma in [Chroma::C422, Chroma::C444] {
++        for (width, height) in [(1, 1), (2, 3), (7, 9), (8, 8), (15, 17), (17, 16), (33, 70), (129, 65)] {
++            for band_rows in [1, 3] {
++                let mut frame = ramp(width, height, chroma, 0.0);
++                frame.alpha = Some(matte(width, height));
++                let out = decode(&encode(&frame, &Settings { step: 6, band_rows }), 10).unwrap();
++                assert_eq!((out.width, out.height, &out.alpha), (width, height, &frame.alpha));
++                for (a, b) in frame.planes.iter().zip(&out.planes) {
++                    let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
++                    assert!(worst <= 5, "{width}x{height} {chroma:?}: off by {worst}");
++                }
++            }
++        }
++    }
++}
++
++/// Black next to white in every pattern: the largest coefficients, and clipping on the way out.
++#[test]
++fn extremes_survive_at_the_finest_step() {
++    let mut random = Random(11);
++    let frame = paint(256, 128, Chroma::C444, |_, _, _| if random.draw() >> 63 == 0 { 0.0 } else { 1023.0 });
++    let out = decode(&encode(&frame, &Settings { step: 1, band_rows: 1 }), 10).unwrap();
++    for (a, b) in frame.planes.iter().zip(&out.planes) {
++        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1));
++    }
++}
++
++#[test]
++fn a_clean_ramp_keeps_more_values_than_eight_bits_have() {
++    let frame = ramp(1920, 1080, Chroma::C422, 0.0);
++    let values = |plane: &[u16]| {
++        let mut seen = plane.to_vec();
++        seen.sort_unstable();
++        seen.dedup();
++        seen.len()
++    };
++    let out = decode(&encode(&frame, &SETTINGS), 10).unwrap();
++    assert!(values(&out.planes[0]) > 380, "{} of {}", values(&out.planes[0]), values(&frame.planes[0]));
++    let eight = eight_bit(&frame);
++    assert!(values(&decode(&encode(&eight, &SETTINGS), 8).unwrap().planes[0]) < 110);
++}
++
++#[test]
++fn alpha_is_lossless_for_any_content() {
++    let mut random = Random(3);
++    let mut frame = ramp(5000, 70, Chroma::C444, 0.0);
++    // Noise makes the stream longer than one marker segment can hold.
++    frame.alpha = Some((0..5000 * 70).map(|_| (random.draw() >> 54) as u16).collect());
++    let data = encode(&frame, &SETTINGS);
++    let segments: Vec<usize> = (0..data.len() - 8).filter(|&i| data[i..].starts_with(&[0xff, 0xeb]) && data[i + 4..].starts_with(b"ALPH")).collect();
++    assert!(segments.len() > 4, "{} segments", segments.len());
++    assert_eq!(decode(&data, 10).unwrap().alpha, frame.alpha);
++
++    // The segments are one stream: without its first or its last part nothing is left to read.
++    for &at in [segments.first(), segments.last()].into_iter().flatten() {
++        let mut cut = data.clone();
++        cut.drain(at..at + 2 + usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]])));
++        assert_eq!(decode(&cut, 10), Err(Error::Corrupt("the alpha plane")));
++    }
++}
++
++#[test]
++fn opaque_frames_carry_no_alpha() {
++    let mut frame = ramp(320, 200, Chroma::C422, 0.0);
++    let without = encode(&frame, &SETTINGS);
++    frame.alpha = Some(vec![1023; 320 * 200]);
++    assert_eq!(encode(&frame, &SETTINGS), without);
++    assert_eq!(decode(&without, 10).unwrap().alpha, None);
++    // One sample short of opaque is a matte again.
++    frame.alpha.as_mut().unwrap()[777] = 1022;
++    assert_eq!(decode(&encode(&frame, &SETTINGS), 10).unwrap().alpha, frame.alpha);
++}
++
++/// Bands are marked the way T.81 marks them: RST0 to RST7 in turn, one per interval but the last.
++#[test]
++fn restart_markers_are_those_of_the_standard() {
++    let data = encode(&landscape(320, 200, Chroma::C422), &SETTINGS);
++    let markers: Vec<u8> = data.windows(2).filter(|w| w[0] == 0xff && (0xd0..=0xd7).contains(&w[1])).map(|w| w[1] & 7).collect();
++    assert_eq!(markers, (0..24).map(|i| i % 8).collect::<Vec<u8>>());
++    // Without its marker a band cannot be found by any other means.
++    let at = data.windows(2).position(|w| w == [0xff, 0xd3]).unwrap();
++    let mut joined = data.clone();
++    joined.drain(at..at + 2);
++    assert!(matches!(decode(&joined, 10), Err(Error::Corrupt(_))));
++    // Nor may one stand in for another.
++    let mut swapped = data;
++    swapped[at + 1] = 0xd5;
++    assert!(matches!(decode(&swapped, 10), Err(Error::Corrupt(_))));
++}
++
++/// Our 8-bit form is baseline JPEG: another decoder must see the same picture. The standard
++/// leaves the inverse transform's rounding open, so samples may differ by one.
++#[test]
++fn baseline_agrees_with_zune_jpeg() {
++    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
++    for (width, height) in [(640, 360), (333, 77)] {
++        let frame = eight_bit(&landscape(width, height, Chroma::C444));
++        let data = encode(&frame, &SETTINGS);
++        assert_eq!(data[data.windows(2).position(|w| w == [0xff, 0xc0]).unwrap() + 4], 8);
++        let ours = decode(&data, 8).unwrap();
++        let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr);
++        let theirs = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&data), options).decode().unwrap();
++        compare(&ours, theirs.iter().map(|&s| f32::from(s)), 1.0);
++    }
++}
++
++/// The 12-bit stream, read by the T.81 decoder the editor already ships.
++#[test]
++fn twelve_bits_agree_with_craft_jpeg() {
++    let frame = landscape(640, 360, Chroma::C444);
++    let data = encode(&frame, &SETTINGS);
++    let ours = decode(&data, 12).unwrap();
++    let theirs = craft_jpeg::decode(&data, &Default::default(), Some(0)).unwrap();
++    assert!(!theirs.damaged && (theirs.width, theirs.height, theirs.components) == (640, 360, 3));
++    let craft_jpeg::Samples::U16(samples) = theirs.samples else { panic!("not 12-bit") };
++    compare(&ours, samples.iter().map(|&s| f32::from(s) * 4095.0 / 65535.0), 1.01);
++}
++
++/// 4:2:2 planes, when the reference tool is on this machine.
++#[test]
++fn subsampled_baseline_agrees_with_ffmpeg() {
++    let Some(ffmpeg) = filmcraft_testkit::ffmpeg_or_skip("intermediate 4:2:2") else { return };
++    let ours = eight_bit(&landscape(640, 360, Chroma::C422));
++    let data = encode(&ours, &SETTINGS);
++    let ours = decode(&data, 8).unwrap();
++    let dir = std::env::temp_dir().join(format!("filmcraft-intermediate-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let (jpeg, raw) = (dir.join("a.jpg"), dir.join("a.yuv"));
++    std::fs::write(&jpeg, &data).unwrap();
++    let status = std::process::Command::new(ffmpeg)
++        .args(["-v", "error", "-nostdin", "-y", "-i"])
++        .arg(&jpeg)
++        .args(["-f", "rawvideo", "-pix_fmt", "yuvj422p"])
++        .arg(&raw)
++        .status()
++        .unwrap();
++    assert!(status.success());
++    let theirs = std::fs::read(&raw).unwrap();
++    std::fs::remove_dir_all(&dir).unwrap();
++    let ours: Vec<u16> = ours.planes.concat();
++    assert_eq!(ours.len(), theirs.len());
++    let worst = ours.iter().zip(&theirs).map(|(a, &b)| a.abs_diff(u16::from(b))).max();
++    assert!(worst <= Some(1), "{worst:?}");
++}
++
++/// `theirs` is interleaved Y, Cb, Cr.
++fn compare(ours: &Frame, theirs: impl ExactSizeIterator<Item = f32>, tolerance: f32) {
++    assert_eq!(theirs.len(), ours.width * ours.height * 3);
++    let (mut worst, mut sum) = (0f32, 0f64);
++    let count = theirs.len() as f64;
++    for (i, their) in theirs.enumerate() {
++        let difference = (f32::from(ours.planes[i % 3][i / 3]) - their).abs();
++        worst = worst.max(difference);
++        sum += f64::from(difference);
++    }
++    eprintln!("worst difference {worst}, mean {}", sum / count);
++    assert!(worst <= tolerance, "worst {worst}");
++    assert!(sum / count < 0.3, "mean {}", sum / count);
++}
++
++/// Every cut-off point near the ends, many in between, and thousands of damaged streams: an error
++/// or a picture of the right size, never a panic, and never long.
++#[test]
++fn hostile_input_ends() {
++    let mut frame = landscape(200, 120, Chroma::C422);
++    frame.alpha = Some(matte(200, 120));
++    let good = encode(&frame, &SETTINGS);
++    let start = std::time::Instant::now();
++    for end in (0..good.len()).filter(|&n| n < 700 || n % 13 == 0 || n + 50 > good.len()) {
++        assert!(decode(&good[..end], 10).is_err(), "cut at {end}");
++    }
++    let mut random = Random(0xdead_beef);
++    let mut accepted = 0;
++    for round in 0..20_000 {
++        let mut bad = good.clone();
++        for _ in 0..1 + random.draw() % 4 {
++            // Half of the damage goes to the headers, where it does the most.
++            let span = if round % 2 == 0 { 900.min(bad.len()) } else { bad.len() };
++            let at = random.draw() as usize % span;
++            match random.draw() % 4 {
++                0 => bad[at] = random.draw() as u8,
++                1 => bad[at] ^= 1 << (random.draw() % 8),
++                2 => {
++                    bad.remove(at);
++                }
++                _ => bad.insert(at, 0xff),
++            }
++        }
++        if let Ok(out) = decode(&bad, 10) {
++            accepted += 1;
++            assert_eq!(out.planes[0].len(), out.width * out.height);
++            assert!(out.planes.iter().chain(&out.alpha).flatten().all(|&s| s < 1024));
++        }
++    }
++    for length in 0..2000 {
++        let mut noise = vec![0xff, 0xd8];
++        noise.extend((0..length).map(|_| random.draw() as u8));
++        assert!(decode(&noise, 10).is_err());
++    }
++    eprintln!("{accepted} of 20000 damaged streams still decode; {:?}", start.elapsed());
++    assert!(start.elapsed().as_secs() < 120);
++}
++
++#[test]
++fn sizes_are_bounded_before_memory_is_taken() {
++    let good = encode(&ramp(64, 64, Chroma::C422, 0.0), &SETTINGS);
++    let sof = good.windows(2).position(|w| w == [0xff, 0xc1]).unwrap() + 5;
++    let with = |height: u16, width: u16| {
++        let mut data = good.clone();
++        data[sof..sof + 2].copy_from_slice(&height.to_be_bytes());
++        data[sof + 2..sof + 4].copy_from_slice(&width.to_be_bytes());
++        decode(&data, 10)
++    };
++    assert!(with(64, 64).is_ok());
++    assert_eq!(with(0, 64), Err(Error::Size(64, 0)));
++    assert_eq!(with(64, 16385), Err(Error::Size(16385, 64)));
++    assert_eq!(with(16384, 16384), Err(Error::Size(16384, 16384)));
++    assert_eq!(with(8192, 8192), Err(Error::Truncated("the picture")));
++    // The same for the alpha plane, whose size the picture's data does not vouch for.
++    let mut small = ramp(1024, 1024, Chroma::C422, 0.0);
++    small.alpha = Some(vec![0; 1024 * 1024]);
++    let data = encode(&small, &SETTINGS);
++    let at = data.windows(4).position(|w| w == b"ALPH").unwrap();
++    assert_eq!(data.windows(4).filter(|w| w == b"ALPH").count(), 1, "one segment, so that cutting it cuts the stream");
++    let mut cut = data.clone();
++    let length = usize::from(u16::from_be_bytes([data[at - 2], data[at - 1]]));
++    cut.drain(at + 5 + 100..at - 2 + length);
++    cut[at - 2..at].copy_from_slice(&(2 + 5 + 100u16).to_be_bytes());
++    assert_eq!(decode(&cut, 10), Err(Error::Truncated("the alpha plane")));
++    let huge = Frame { width: 16385, height: 1, chroma: Chroma::C444, bits: 10, planes: [(); 3].map(|()| vec![0; 16385]), alpha: None };
++    assert_eq!(Encoder::default().encode(&huge, &SETTINGS), Err(Error::Size(16385, 1)));
++}
++
++/// Arithmetic coding, progressive and lossless frames are other formats.
++#[test]
++fn other_kinds_of_jpeg_are_refused() {
++    let good = encode(&ramp(64, 64, Chroma::C422, 0.0), &SETTINGS);
++    let sof = good.windows(2).position(|w| w == [0xff, 0xc1]).unwrap() + 1;
++    for marker in [0xc2, 0xc3, 0xc5, 0xc9, 0xca, 0xcb, 0xcd, 0xf7] {
++        let mut data = good.clone();
++        data[sof] = marker;
++        assert_eq!(decode(&data, 10), Err(Error::Unsupported("this kind of JPEG")), "{marker:x}");
++    }
++}
++
++// ---------------------------------------------------------------- pictures
++
++/// A small deterministic generator (xorshift, Marsaglia 2003).
++struct Random(u64);
++
++impl Random {
++    fn draw(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++
++    /// Around zero, bell-shaped enough for camera grain; about `amount` in standard deviation.
++    fn grain(&mut self, amount: f32) -> f32 {
++        let n = self.draw();
++        let sum: u32 = (0..4).map(|i| (n >> (i * 16)) as u32 & 0xffff).sum();
++        (sum as f32 / 65535.0 - 2.0) * 1.732 * amount
++    }
++}
++
++/// A 10-bit frame from `f(component, x, y)` with `x`, `y` running over 0..1.
++fn paint(width: usize, height: usize, chroma: Chroma, mut f: impl FnMut(usize, f32, f32) -> f32) -> Frame {
++    let planes = [width, chroma.width(width), chroma.width(width)];
++    let mut component = 0;
++    let planes = planes.map(|w| {
++        let mut plane = Vec::with_capacity(w * height);
++        for y in 0..height {
++            for x in 0..w {
++                plane.push(f(component, x as f32 / w as f32, y as f32 / height as f32).round().clamp(0.0, 1023.0) as u16);
++            }
++        }
++        component += 1;
++        plane
++    });
++    Frame { width, height, chroma, bits: 10, planes, alpha: None }
++}
++
++/// A smooth ramp over 400 code values, the picture that shows banding. `grain` 0 leaves it clean.
++fn ramp(width: usize, height: usize, chroma: Chroma, grain: f32) -> Frame {
++    let mut random = Random(0x9e37_79b9_7f4a_7c15);
++    paint(width, height, chroma, |c, x, y| match c {
++        0 => 200.0 + 400.0 * x + random.grain(grain),
++        1 => 480.0 + 60.0 * y + random.grain(grain / 2.0),
++        _ => 540.0 - 60.0 * x + random.grain(grain / 2.0),
++    })
++}
++
++/// Value noise whose amplitude falls as its frequency rises, as in photographs, plus grain.
++fn landscape(width: usize, height: usize, chroma: Chroma) -> Frame {
++    let mut random = Random(0x2545_f491_4f6c_dd1d);
++    const SIDE: usize = 256;
++    let lattice: Vec<f32> = (0..SIDE * SIDE).map(|_| (random.draw() >> 40) as f32 / (1u32 << 24) as f32 - 0.5).collect();
++    let at = |x: usize, y: usize| lattice[y % SIDE * SIDE + x % SIDE];
++    let noise = |x: f32, y: f32| {
++        let (ix, iy) = (x as usize, y as usize);
++        let ease = |t: f32| t * t * (3.0 - 2.0 * t);
++        let (fx, fy) = (ease(x.fract()), ease(y.fract()));
++        let top = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * fx;
++        let bottom = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * fx;
++        top + (bottom - top) * fy
++    };
++    let mut random = Random(77);
++    let ratio = width as f32 / height as f32;
++    paint(width, height, chroma, |c, x, y| {
++        let octaves = if c == 0 { 9 } else { 6 };
++        let offset = c as f32 * 31.7;
++        let sum: f32 = (0..octaves)
++            .map(|o| {
++                let frequency = (3 << o) as f32;
++                noise(x * ratio * frequency + offset, y * frequency + offset) / (1 << o) as f32
++            })
++            .sum();
++        if c == 0 { 460.0 + 620.0 * sum + random.grain(3.0) } else { 512.0 + 260.0 * sum + random.grain(1.5) }
++    })
++}
++
++/// A soft-edged disc over nothing, the shape of most mattes.
++fn matte(width: usize, height: usize) -> Vec<u16> {
++    let mut out = Vec::with_capacity(width * height);
++    for y in 0..height {
++        for x in 0..width {
++            let (dx, dy) = (x as f32 - width as f32 / 2.0, y as f32 - height as f32 / 2.0);
++            let edge = (height as f32 * 0.4 - dx.hypot(dy)) / (height as f32 * 0.05);
++            out.push((edge.clamp(0.0, 1.0) * 1023.0) as u16);
++        }
++    }
++    out
++}
++
++/// Peak signal-to-noise ratio in dB; infinite when equal.
++fn psnr(a: &[u16], b: &[u16], bits: u32) -> f64 {
++    assert_eq!(a.len(), b.len());
++    let sum: u64 = a.iter().zip(b).map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum();
++    let peak = f64::from((1u32 << bits) - 1);
++    10.0 * (peak * peak * a.len() as f64 / sum as f64).log10()
++}
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index edc1556577db2ecc5102b6c414c7faf1655e7a21..327d933d4c5dc088a607150d726670a600cfc164 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -184,6 +184,14 @@ pub struct VideoStreamInfo {
+     pub dolby_vision_switches: bool,
+ }
+ 
++impl VideoStreamInfo {
++    /// Whether opaque 8-bit pictures would lose something of the stream: it has more than 8 bits
++    /// per sample ([`Self::pixel_format`] says `10-bit`, ...) or transparency.
++    pub fn exceeds_opaque_8_bit(&self) -> bool {
++        self.has_alpha || self.pixel_format.split(' ').filter_map(|word| word.strip_suffix("-bit")?.parse::<u32>().ok()).any(|bits| bits > 8)
++    }
++}
++
+ /// Most audio streams a source reports (the count comes from the file: never trusted).
+ pub const MAX_AUDIO_STREAMS: usize = 64;
+ 
+@@ -477,6 +485,15 @@ mod importable_tests {
+     use super::*;
+     use std::path::Path;
+ 
++    #[test]
++    fn depth_and_transparency_go_beyond_opaque_8_bit() {
++        let info = generators::GeneratorSource::new(Generator::Demo(DemoScene::Aurora), 16, 16, FrameRate::FPS_24, Tick::ZERO).info().video.clone().unwrap();
++        let exceeds = |pixel_format: &str, has_alpha| VideoStreamInfo { pixel_format: pixel_format.into(), has_alpha, ..info.clone() }.exceeds_opaque_8_bit();
++        let formats = ["", "RGB 8-bit", "YUV 4:2:x 8-bit", "YUV 4:2:0 10-bit", "YUV 4:4:4 12-bit", "RGB 32-bit float (RGBE)"];
++        assert_eq!(formats.map(|f| exceeds(f, false)), [false, false, false, true, true, true]);
++        assert!(exceeds("RGBA 8-bit", true));
++    }
++
+     #[test]
+     fn camera_extensions_match_regardless_of_case() {
+         for name in ["clip.mov", "clip.MOV", "clip.Mov", "shot.MP4", "IMG_0001.JPG", "sound.WAV"] {
+diff --git a/crates/render/src/preview.rs b/crates/render/src/preview.rs
+index b4eff3283ae598f89c8ee0a64b8620881079ea81..c2303e78d0a8f12357375bc7220ed31075dc7341 100644
+--- a/crates/render/src/preview.rs
++++ b/crates/render/src/preview.rs
+@@ -90,6 +90,9 @@ pub struct Segment {
+     pub cost_ms: f64,
+     /// Visible clips (including both sides of transitions), for Render Selection.
+     pub clips: Vec<ClipId>,
++    /// Opaque 8-bit previews would lose something of a source
++    /// ([`filmcraft_media::VideoStreamInfo::exceeds_opaque_8_bit`]).
++    pub exceeds_opaque_8_bit: bool,
+ }
+ 
+ impl Segment {
+@@ -164,12 +167,14 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
+         h.json(&(fb - fa));
+         let mut clips = Vec::new();
+         let mut absolute = false;
++        let mut deep = false;
+         for l in &layers {
+             match l {
+                 Layer::Item(ti, it) => {
+                     h.json(&("item", ti));
+                     hash_item(&mut h, project, it, t, TrackKind::Video, 0);
+                     absolute |= prints_time(it);
++                    deep |= exceeds_opaque_8_bit(project, it.item, 0);
+                     clips.push(it.id);
+                 }
+                 Layer::Transition(ti, x, a, b) => {
+@@ -184,6 +189,7 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
+                             Some(it) => {
+                                 hash_item(&mut h, project, it, t, TrackKind::Video, 0);
+                                 absolute |= prints_time(it);
++                                deep |= exceeds_opaque_8_bit(project, it.item, 0);
+                                 clips.push(it.id);
+                             }
+                             None => h.json(&"none"),
+@@ -195,6 +201,10 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
+         if absolute {
+             h.json(&("absolute", fa));
+         }
++        if deep {
++            // apart from the 8-bit files that earlier versions made of the same content
++            h.json(&"intermediate-1");
++        }
+         let cost_ms = estimate_cost(project, seq, &layers);
+         let budget = rate.frame_duration().seconds() * 1000.0 * REALTIME_BUDGET;
+         let need = if cost_ms > budget {
+@@ -204,7 +214,7 @@ pub fn video_segments(project: &Project, seq_id: ItemId) -> Vec<Segment> {
+         } else {
+             Need::Realtime
+         };
+-        out.push(Segment { first_frame: fa, frames: fb - fa, start: t, end: rate.tick_of(fb), hash: h.hex(), need, cost_ms, clips });
++        out.push(Segment { first_frame: fa, frames: fb - fa, start: t, end: rate.tick_of(fb), hash: h.hex(), need, cost_ms, clips, exceeds_opaque_8_bit: deep });
+     }
+     out
+ }
+@@ -378,6 +388,21 @@ fn hash_source(h: &mut Fnv128, project: &Project, id: ItemId, kind: TrackKind, d
+     }
+ }
+ 
++/// Whether opaque 8-bit pictures would lose something of what `id` shows.
++fn exceeds_opaque_8_bit(project: &Project, id: ItemId, depth: u32) -> bool {
++    if depth > 8 {
++        return false;
++    }
++    match project.item(id).map(|pi| &pi.kind) {
++        Some(ItemKind::Media(m)) => m.info.video.as_ref().is_some_and(filmcraft_media::VideoStreamInfo::exceeds_opaque_8_bit),
++        Some(ItemKind::Subclip { parent, .. }) => exceeds_opaque_8_bit(project, *parent, depth + 1),
++        Some(ItemKind::Sequence(s)) => {
++            s.video_tracks.iter().filter(|t| t.enabled).flat_map(|t| &t.items).any(|it| it.enabled && exceeds_opaque_8_bit(project, it.item, depth + 1))
++        }
++        _ => false,
++    }
++}
++
+ // ---------------------------------------------------------------- cost
+ 
+ /// Estimated cost of one standard video effect on a 1080p frame (CPU reference), in ms.
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index e7df2b4cd3fc23b812c5fbbf13e74ace1321fbb2..1807c067a68f4fc7dbfb8e178f1d91679ecf94a3 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5042,3 +5042,4 @@
+ 	opened as the preview its camera saved in it, which may be smaller than the photo, because the system can't open the raw photo	운영체제가 이 RAW 사진을 열지 못해, 카메라가 저장해 둔 미리보기로 열었습니다(원본보다 작을 수 있음)
+ 	(camera preview)	(카메라 미리보기)
+ 	Opening photos	사진 여는 중
++	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.
+diff --git a/crates/ui-egui/src/panels/media_dialogs.rs b/crates/ui-egui/src/panels/media_dialogs.rs
+index c90f781717c1ae048b068599a564233d00ea6786..23a4d237c15ea35aeb3c538d573524d0543352fc 100644
+--- a/crates/ui-egui/src/panels/media_dialogs.rs
++++ b/crates/ui-egui/src/panels/media_dialogs.rs
+@@ -45,6 +45,12 @@ fn file_clips(app: &FilmcraftApp) -> Vec<u64> {
+     app.session.state.project_selection.iter().filter(|id| file(id)).map(|id| id.0).collect()
+ }
+ 
++/// Where a format is chosen that `filmcraft_engine::proxies` may write in the app's own instead.
++pub(super) fn own_format_note() -> Param {
++    let note = tl!("Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.");
++    Param::read_only_text("ownFormat", "", note).full_width()
++}
++
+ /// Menu / shortcut entry points without params open a dialog. Returns None for other ids.
+ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Result<Value, String>> {
+     let empty = params.as_object().is_none_or(|m| m.is_empty());
+@@ -117,6 +123,7 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
+                             tl!("Proxies are made in the background and attached when done. Export always uses full-resolution media."),
+                         )
+                         .full_width(),
++                        own_format_note(),
+                     ],
+                 )
+                 .values(Bind::bound(fields))
+@@ -221,6 +228,7 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
+                     Param::new("preset", "", ParamKind::radio(presets, Some("prores_lt".into())))
+                         .under_option("consolidate")
+                         .visible_when("mode", "consolidate"),
++                    own_format_note().visible_when("mode", "consolidate"),
+                     Param::separator("optionsRule"),
+                     Param::section(tl!("Options")),
+                     Param::new("excludeUnused", tl!("Exclude Unused Clips"), ParamKind::bool(true)),
+diff --git a/crates/ui-egui/src/panels/project_settings.rs b/crates/ui-egui/src/panels/project_settings.rs
+index 5d26876fc18e530c18f49160f664b7c0da85cd38..479e387cb4a3d0125891a663a543b75ff33875d0 100644
+--- a/crates/ui-egui/src/panels/project_settings.rs
++++ b/crates/ui-egui/src/panels/project_settings.rs
+@@ -158,6 +158,7 @@ pub(crate) fn open(app: &mut FilmcraftApp, ctx: &egui::Context, menu_id: &str) -
+             ),
+             Param::new("ingest.destination", tl!("Destination"), ParamKind::text(ingest["destination"].as_str().unwrap_or_default()))
+                 .hint(tl!("Next to the media")),
++            super::media_dialogs::own_format_note().visible_when_in("ingest.action", ["transcode", "createProxies", "copyAndCreateProxies"]),
+         ];
+         ParamDialog::new(key, title, vec![Param::read_only_text("project", tl!("Project"), project.clone())])
+             .shared_rows(SharedRows::Above)
+diff --git a/docs/architecture.md b/docs/architecture.md
+index bb9a128b07dd09008c22b69ff4acdfd93f27590e..b0d88d8f066239f36e1eb165d529a36c4dd55781 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -29,7 +29,7 @@ Design principles:
+  L2  edit · codecs · interchange · captions · speech · tts · tts-text
+  L1  frame · media · project · audio-dsp · text
+  L0  foundation: time · geom · color · bitstream · testkit (dev-dependency only)
+-     codecs/containers: isobmff · matroska · cfb · dnx · dng · craft-media (avi · mpegts · mxf · ogg) · craft-video (h264 decoder and encoder · hevc · vp9 · av1 · mpeg2 · apv · prores decoder and encoder) · craft-audio (aac · ac3 · mpa · opus · flac · mp3 encoder)
++     codecs/containers: isobmff · matroska · cfb · dnx · dng · intermediate · craft-media (avi · mpegts · mxf · ogg) · craft-video (h264 decoder and encoder · hevc · vp9 · av1 · mpeg2 · apv · prores decoder and encoder) · craft-audio (aac · ac3 · mpa · opus · flac · mp3 encoder)
+ ```
+ 
+ Crates are named `filmcraft-<dir>` (`crates/time` is `filmcraft-time`). The apps are `filmcraft`
+@@ -46,6 +46,7 @@ and `filmcraft-cli`.
+ | `cfb` | L0 | Compatibility facade over shared `craft-cfb`; AAF container parsing/writing lives in craft-libs ([README](../crates/cfb/README.md)) |
+ | `dnx` | L0 | DNxHD / DNxHR (SMPTE ST 2019-1 VC-3) decoder and DNxHR encoder |
+ | `dng` | L0 | DNG / CinemaDNG camera RAW decoder: TIFF container, uncompressed and lossless JPEG raw data, DNG processing to linear Rec. 709 ([README](../crates/dng/README.md)) |
++| `intermediate` | L0 | the app's own format for previews and proxies above 8 bits or with transparency: 10 / 12-bit 4:2:2 / 4:4:4 JPEG (ITU-T T.81 extended sequential) pictures in restart-marker bands, lossless Deflate alpha, and its QuickTime sample entry (`fvi1`). Not an export format |
+ | `craft-audio` | shared | the audio codecs, from [craft-libs](https://github.com/storytold/craft-libs/tree/main/crates/audio): AAC-LC decoder and encoder, AC-3 / E-AC-3 decoder, MPEG-1/2 Audio Layer I and II decoder, Opus decoder, FLAC encoder, MPEG-1/2 Layer III (MP3) encoder. They moved there from this repository; fixes go to craft-libs |
+ | `craft-asr` | shared | speech-to-text, from [craft-libs](https://github.com/storytold/craft-libs/tree/main/crates/asr): the `Transcriber` trait, the Whisper model catalogue and its consent-gated downloader (feature `download`), pure-Rust Whisper inference on candle with word timestamps (feature `candle`), speaker labelling. It moved there from this repository's `speech` crate; the engine converts its transcripts to the project's `Transcript` ([transcripts.md](transcripts.md)) |
+ | `craft-media` | shared | containers from [craft-libs](https://github.com/storytold/craft-libs/tree/main/crates/media): ISO BMFF, Matroska, AVI / OpenDML, MPEG-2 transport and program streams, MXF (OP1a / OP-Atom demux and writer), and the Ogg demuxer with Ogg Opus timing and Vorbis headers |
+diff --git a/docs/codec-parity.md b/docs/codec-parity.md
+index 1baf52c18d8a77e3f10cdb99732023389637e38b..0f9f62581db5bb815826c589541f2d28bff42c57 100644
+--- a/docs/codec-parity.md
++++ b/docs/codec-parity.md
+@@ -25,6 +25,7 @@ contents). Percent is ready-for-real-work for that codec: depth, profiles, speed
+ | APV (RFC 9924) | — (Samsung's pro codec; not in Premiere) | own decode | own encode | spec tests | ahead | — |
+ | MPEG-2 / MPEG-1 | decode incl. 4:2:2 (IMX, XDCAM); encode DVD / Blu-ray / MXF | own decoder (4:2:2, interlaced, field pictures, IEEE 1180 IDCT) | **none** | conformance fixtures | 60% | 20–35 h (encoder) |
+ | Motion JPEG | decode + encode | yes | yes (MOV) | — | 90% | — |
++| Filmvisor Intermediate (`fvi1`; 10 / 12-bit 4:2:2 / 4:4:4, alpha) | — | own decoder | previews, proxies and transcodes of sources above 8 bits or with transparency; not in the export list | round trips, damaged streams | — | — |
+ | JPEG 2000 (MXF, DCP) | decode + encode (Kakadu) | none | none | — | 0% | 40–70 h |
+ | JPEG XS | decode (`libjpegxs`) | none | none | — | 0% | 20–40 h |
+ | DV / DVCPRO / DV100 | decode + encode | none | none | — | 0% | 15–25 h |
+diff --git a/docs/project-files.md b/docs/project-files.md
+index 87e530ca796180bcb77ccf0ceae360e14da601f8..80258a093e01ea48cce3aa8d8020eebc83a42815 100644
+--- a/docs/project-files.md
++++ b/docs/project-files.md
+@@ -700,6 +700,9 @@ The presets (the ids are what projects store):
+   PCM audio;
+ - `h264_quarter`, `h264_half`: H.264 in MP4, where this computer has an encoder for it.
+ 
++In place of Motion JPEG, a clip above 8 bits or with transparency gets the app's own 10-bit 4:2:2
++format, also in MOV, which only this app opens. Transcodes and render previews do the same.
++
+ Proxies go to `<media folder>/Proxies/<name>_Proxy.<ext>`, or to the chosen folder. Job progress is
+ in `jobs.list`. `Session::poll_persistence`, which the app calls every frame, attaches finished
+ proxies.
+diff --git a/xtask/src/main.rs b/xtask/src/main.rs
+index 02635180f4dbc4b9767a6fbba5ecb47138dc118b..7f1ae5f9eb3a4b2acfe4f90328a700cb3cd09f85 100644
+--- a/xtask/src/main.rs
++++ b/xtask/src/main.rs
+@@ -46,6 +46,7 @@ const LAYERS: &[(&str, u8)] = &[
+     ("prores", 0),
+     ("mjpeg", 0),
+     ("dnx", 0),
++    ("intermediate", 0),
+     ("frame", 1),
+     ("media", 1),
+     ("project", 1),

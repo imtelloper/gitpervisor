@@ -113,10 +113,115 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       crates/format/src/raw.rs
       crates/render/Cargo.toml
       crates/render/src/image_profile_tests.rs
+  0008-os-still-pictures.patch — HEIC, AVIF and camera raw photos open through the operating system.
+      Cargo.lock
+      Cargo.toml
+      apps/figcraft/src/control_server.rs
+      crates/engine/src/boards/board/tape.rs
+      crates/engine/src/cmd/create.rs
+      crates/engine/src/cmd/file/open.rs
+      crates/engine/src/cmd/image.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/Cargo.toml
+      crates/format/src/codec_free_tests.rs
+      crates/format/src/lib.rs
+      crates/format/src/raw.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/system_picture_tests.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/app/commands.rs
+      crates/ui-egui/src/canvas/board_bar.rs
+      crates/ui-egui/src/canvas/input.rs
+      crates/ui-egui/src/canvas/place_queue.rs
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/lib.rs
+      crates/ui-egui/src/pending_open.rs
+      crates/ui-egui/src/system_picture_tests.rs
+      crates/ui-egui/src/widgets/colorpicker.rs
+      vendor/os-still/Cargo.toml
+      vendor/os-still/LICENSE
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/no_os_decoder.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad.avif
+      vendor/os-still/testdata/rotated-p3.heic
+  0009-no-adwaita-breeze-themes.patch — no Adwaita or Breeze built-in themes.
+      Cargo.lock
+      Cargo.toml
+      crates/ui-egui/src/theme_startup_tests.rs
+      vendor/craft-theme/Cargo.toml
+      vendor/craft-theme/LICENSE-APACHE
+      vendor/craft-theme/LICENSE-MIT
+      vendor/craft-theme/NOTICE
+      vendor/craft-theme/licenses/gruvbox/LICENSE.txt
+      vendor/craft-theme/licenses/nord/LICENSE.txt
+      vendor/craft-theme/licenses/one-dark/one-dark-syntax-LICENSE.txt
+      vendor/craft-theme/licenses/one-dark/one-dark-ui-LICENSE.txt
+      vendor/craft-theme/licenses/solarized/LICENSE.txt
+      vendor/craft-theme/licenses/tokyo-night/LICENSE.txt
+      vendor/craft-theme/sizes/comfortable.json
+      vendor/craft-theme/sizes/compact.json
+      vendor/craft-theme/src/app_sizes.rs
+      vendor/craft-theme/src/builtins.rs
+      vendor/craft-theme/src/color.rs
+      vendor/craft-theme/src/color_model.rs
+      vendor/craft-theme/src/contrast.rs
+      vendor/craft-theme/src/derive.rs
+      vendor/craft-theme/src/dump.rs
+      vendor/craft-theme/src/edit.rs
+      vendor/craft-theme/src/explain.rs
+      vendor/craft-theme/src/format/app_sizes.rs
+      vendor/craft-theme/src/format/mod.rs
+      vendor/craft-theme/src/format/parse.rs
+      vendor/craft-theme/src/format/sizes.rs
+      vendor/craft-theme/src/format/validate.rs
+      vendor/craft-theme/src/format/write.rs
+      vendor/craft-theme/src/id.rs
+      vendor/craft-theme/src/identify.rs
+      vendor/craft-theme/src/lib.rs
+      vendor/craft-theme/src/palettes.rs
+      vendor/craft-theme/src/parts.rs
+      vendor/craft-theme/src/ramp.rs
+      vendor/craft-theme/src/report.rs
+      vendor/craft-theme/src/resolve.rs
+      vendor/craft-theme/src/scale.rs
+      vendor/craft-theme/src/selection.rs
+      vendor/craft-theme/src/sizes.rs
+      vendor/craft-theme/src/stateful.rs
+      vendor/craft-theme/src/theme.rs
+      vendor/craft-theme/src/token_group.rs
+      vendor/craft-theme/src/tokens.rs
+      vendor/craft-theme/src/tokens/color.rs
+      vendor/craft-theme/src/tokens/size.rs
+      vendor/craft-theme/src/tokens/type_motion.rs
+      vendor/craft-theme/src/values.rs
+      vendor/craft-theme/src/variant.rs
+      vendor/craft-theme/themes/artcraft.json
+      vendor/craft-theme/themes/classic.json
+      vendor/craft-theme/themes/graphite.json
+      vendor/craft-theme/themes/gruvbox.json
+      vendor/craft-theme/themes/nord.json
+      vendor/craft-theme/themes/one-dark.json
+      vendor/craft-theme/themes/pro-light-gray.json
+      vendor/craft-theme/themes/pro.json
+      vendor/craft-theme/themes/soft.json
+      vendor/craft-theme/themes/solarized-dark.json
+      vendor/craft-theme/themes/solarized-light.json
+      vendor/craft-theme/themes/studio.json
+      vendor/craft-theme/themes/tokyo-night.json
+      vendor/craft-theme/themes/vectorcraft-modern-medium.json
+      vendor/craft-theme/themes/vectorcraft-modern.json
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),
 no HEIF / AVIF, OpenEXR, JPEG XL or camera raw decoders. WebP still images are decoded (image-webp).
+HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging
+Component, ImageIO); none is compiled in.
 
 Fonts compiled in: egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons) and Inter
 (SIL Open Font License 1.1). Interface icons: Lucide (ISC), Phosphor (MIT), Tabler (MIT), IBM Carbon
@@ -124,7 +229,7 @@ Fonts compiled in: egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-f
 
 This software is based in part on the work of the Independent JPEG Group (jpeg-encoder crate, IJG licence).
 
-Rust crates compiled in (union of the Windows, Linux and macOS builds): 658. Those whose licence
+Rust crates compiled in (union of the Windows, Linux and macOS builds): 660. Those whose licence
 expression is not plain MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode / CC0 / BSL-1.0 / MPL-2.0: epaint_default_fonts 0.37.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0); imbl 7.0.2 (MPL-2.0+); imbl-sized-chunks 0.2.0 (MPL-2.0+); jpeg-encoder 0.7.1 ((MIT OR Apache-2.0) AND IJG); webpki-root-certs 1.0.11 (CDLA-Permissive-2.0); webpki-roots 1.0.11 (CDLA-Permissive-2.0).
 
 ##############################################################################
@@ -9034,13 +9139,50 @@ craft-tablet 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-
 --- NOTICE: same text as craft-appkit 0.1.0: NOTICE
 
 ==============================================================================
-craft-theme 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
+craft-theme 0.1.0 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as craft-appkit 0.1.0: LICENSE-MIT
 
---- NOTICE: same text as craft-appkit 0.1.0: NOTICE
+--- NOTICE
+craft-libs
+Copyright (c) 2026 ArtCraft Team and the craft-libs contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+Third-party material (from the craft-libs NOTICE: the entries about the theme files in this copy)
+
+crates/theme/themes/solarized-light.json (the craft.solarized-light built-in theme) takes its
+colour values from the Solarized palette, https://github.com/altercation/solarized at
+62f656a02f93c5190a8753159e34b385588d5ff3 (README.md), under the MIT License: Copyright (c) 2011
+Ethan Schoonover. The upstream licence text is retained in licenses/solarized/LICENSE.txt.
+
+crates/theme/themes/tokyo-night.json (the craft.tokyo-night built-in theme) takes its colour
+values from the Tokyo Night theme, https://github.com/enkia/tokyo-night-vscode-theme at
+7c0f11eaef322f293621ca7befe462214b7ea468 (README.md and themes/*.json), under the MIT License:
+Copyright (c) 2018-present Enkia. The upstream licence text is retained in
+licenses/tokyo-night/LICENSE.txt.
+
+crates/theme/themes/nord.json (the craft.nord built-in theme) takes its colour values from
+the Nord palette, https://github.com/nordtheme/nord at 1cef71605416a222e57225b544540ce0fcec18d4
+(src/nord.css), under the MIT License: Copyright (c) 2016-present Sven Greb
+<development@svengreb.de> (https://www.svengreb.de). The upstream licence text is retained
+in licenses/nord/LICENSE.txt.
+
+crates/theme/themes/one-dark.json (the craft.one-dark built-in theme) takes its colour values
+from Atom's One Dark UI and syntax themes, https://github.com/atom/atom at
+1c3bd35ce238dc0491def9e1780d04748d8e18af (packages/one-dark-ui, packages/one-dark-syntax), under
+the MIT License: Copyright (c) 2014 GitHub Inc. (one-dark-ui) and Copyright (c) 2016 GitHub Inc.
+(one-dark-syntax). The upstream licence texts are retained in
+licenses/one-dark/one-dark-ui-LICENSE.txt and licenses/one-dark/one-dark-syntax-LICENSE.txt.
+
+crates/theme/themes/gruvbox.json (the craft.gruvbox built-in theme) takes its colour values from
+the Gruvbox palette by Pavel Pertsev (morhetz), https://github.com/morhetz/gruvbox at
+ef8864bb42bf244f0295d1c5a403b27e3d139695 (colors/gruvbox.vim), under the MIT License: Copyright (c)
+Pavel Pertsev. The upstream repository ships no LICENSE file; its README ("MIT/X11") and package.json
+("license": "MIT") declare the licence, and licenses/gruvbox/LICENSE.txt holds the standard MIT text
+with that author's name and no year, since upstream gives none.
 
 ==============================================================================
 craft-tiff 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@6086036
@@ -17692,6 +17834,11 @@ objc2-foundation 0.3.2 — MIT — crates.io
 (the package carries no licence file; its licence is the SPDX expression above)
 
 ==============================================================================
+objc2-image-io 0.3.2 — Zlib OR Apache-2.0 OR MIT — crates.io
+==============================================================================
+(the package carries no licence file; its licence is the SPDX expression above)
+
+==============================================================================
 objc2-io-kit 0.3.2 — Zlib OR Apache-2.0 OR MIT — crates.io
 ==============================================================================
 (the package carries no licence file; its licence is the SPDX expression above)
@@ -18180,6 +18327,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+==============================================================================
+os-still 0.0.0 — MIT — workspace
+==============================================================================
+--- LICENSE
+MIT License
+
+Copyright (c) 2026 imtelloper
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ==============================================================================
 parking 2.2.1 — Apache-2.0 OR MIT — crates.io

@@ -1,0 +1,3933 @@
+Filmvisor patch 0018 — OpenEXR stills and sequences stored uncompressed or with RLE, ZIPS or ZIP, read only.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: 0007 leaves out all of OpenEXR, because neither upstream's decoder nor the exr crate can be built without the compressions we don't
+ship. Most EXR files use ZIP, so those four are read again; a file with another compression is refused by its name. No package is new to
+Cargo.lock but the path crate. The user's FFmpeg (0009) is not asked: that bridge takes movies and sound.
+- vendor/exr: a cut and modified copy of exr 1.74.3 (BSD-3-Clause, LICENSE.md is its file) as the crate filmvisor-exr. Its Cargo.toml says
+  what was taken out (the other compressions' code and tables, writing, deep data) and what was changed. flate2 inflates.
+- media/src/still/exr.rs: upstream's rules for what is shown (main picture, display window, linear floats), rewritten on that crate since
+  craft-exr can't be used. Blocks are found through the offset table and must lie where it says; sizes are bounded before memory is set
+  aside. Upstream's tests for the four compressions, its comparison with ffmpeg, and new ones for refusals, tiles and several parts.
+- still.rs, sequence.rs, lib.rs: the openers and the pickers know .exr again. refused.rs: only JPEG XL is left. Export stays without EXR.
+- ui-egui: the refusal is translated where it is shown (app/photos.rs, i18n/ko.tsv).
+
+diff --git a/Cargo.lock b/Cargo.lock
+index f4e8cbe1bfa95394c977c0c4bb6a3fcf86c06556..bd8b22fcc3764d41807c6b3e24d1f03dc6d583a0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4329,6 +4329,9 @@ dependencies = [
+  "filmcraft-frame",
+  "filmcraft-testkit",
+  "filmcraft-time",
++ "filmvisor-exr",
++ "flate2",
++ "half",
+  "image",
+  "os-still",
+  "png 0.18.1",
+@@ -4570,6 +4573,14 @@ dependencies = [
+  "thiserror 2.0.21",
+ ]
+ 
++[[package]]
++name = "filmvisor-exr"
++version = "0.1.0"
++dependencies = [
++ "flate2",
++ "smallvec",
++]
++
+ [[package]]
+ name = "find-msvc-tools"
+ version = "0.1.14"
+diff --git a/Cargo.toml b/Cargo.toml
+index 18c99c2ac38e1985e21f3c831947a86814f0daa3..85e332f1dd6e009d7adeb70c4fd87f21b39308ad 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -77,6 +77,7 @@ craft-image-codecs = { version = "0.1.0", git = "https://github.com/storytold/cr
+ # Shared OMF Bento container; its object model stays in FilmCraft.
+ craft-aaf = { path = "vendor/craft-aaf" }
+ filmvisor-ac3 = { path = "vendor/ac3" }
++filmvisor-exr = { path = "vendor/exr" }
+ # HEIC, AVIF and camera raw pictures through the operating system's decoders.
+ os-still = { path = "vendor/os-still" }
+ craft-cfb = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "52b9746cbc2f5e2952f63bedda247643cd0614fa" }
+diff --git a/crates/engine/src/image_sequence_tests.rs b/crates/engine/src/image_sequence_tests.rs
+index 796123e438587d7b09b5379f5acfb64cb18d153d..5d1af48165ee9a234c3bf67e846404d910dac8e3 100644
+--- a/crates/engine/src/image_sequence_tests.rs
++++ b/crates/engine/src/image_sequence_tests.rs
+@@ -234,6 +234,51 @@ fn import_image_sequences_setting_detects_a_numbered_still() {
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+ 
++/// OpenEXR frames of each compression read here, from ffmpeg: one is a still and the folder a sequence, both go on the
++/// timeline, and the program shows their light. A file of another compression is refused by its name.
++#[test]
++fn exr_stills_and_sequences_import_and_play() {
++    use filmcraft_media::still::exr::NO_COMPRESSION;
++    let ff = filmcraft_testkit::require_ffmpeg!();
++    let dir = tempfile::tempdir().unwrap();
++    for (compression, code) in [("none", 0u8), ("rle", 1), ("zip1", 2), ("zip16", 3)] {
++        let frame = |n: u32| dir.path().join(format!("{compression}_{n:04}.exr"));
++        let ok = std::process::Command::new(&ff)
++            .args(["-v", "error", "-f", "lavfi", "-i", "color=white:size=64x36:rate=25", "-frames:v", "3"])
++            .args(["-pix_fmt", "gbrpf32le", "-format", "half", "-compression", compression])
++            .arg(dir.path().join(format!("{compression}_%04d.exr")))
++            .status();
++        assert!(ok.is_ok_and(|s| s.success()), "{compression}");
++        let bytes = std::fs::read(frame(1)).unwrap();
++        // the header's compression attribute: its name, its type, a size of 1 and the code
++        let tag = b"compression\0compression\0\x01\0\0\0";
++        let at = bytes.windows(tag.len()).position(|w| w == tag).unwrap() + tag.len();
++        assert_eq!(bytes[at], code, "{compression}");
++
++        for (sequence, kind) in [(false, MediaKind::Still), (true, MediaKind::ImageSequence)] {
++            let mut s = demo();
++            let id = item_of(&s.execute("file.import", json!({"paths": [frame(1)], "imageSequence": sequence})).unwrap());
++            let info = s.project.item(id).unwrap().as_media().unwrap().info.clone();
++            assert_eq!((info.kind, info.video.unwrap().pixel_format.as_str()), (kind, "RGB 16-bit float"), "{compression}");
++            let end = s.active_sequence().unwrap().duration();
++            let clip = s.execute("timeline.place", json!({"item": id.0, "track": "V1", "time": end.0})).unwrap()["clips"][0].as_u64().unwrap();
++            assert!(s.active_sequence().unwrap().find_item(ClipId(clip)).is_some(), "{compression}");
++            let shown = s.render_program_at(0.125, end).unwrap();
++            let middle = (shown.h / 2 * shown.w + shown.w / 2) * 4;
++            let middle = &shown.to_rgba8()[middle..middle + 4];
++            assert!(middle.iter().all(|&v| v > 250), "{compression}: {middle:?}");
++        }
++
++        let mut other = bytes;
++        other[at] = 4;
++        std::fs::write(frame(1), other).unwrap();
++        for sequence in [false, true] {
++            let e = demo().execute("file.import", json!({"paths": [frame(1)], "imageSequence": sequence})).unwrap_err().to_string();
++            assert!(e.contains(&format!("PIZ {NO_COMPRESSION}")), "{e}");
++        }
++    }
++}
++
+ /// A project saved with a numbered folder of DNG frames and its Source Settings, by a version that
+ /// develops camera raw: one whose frames the system can't open has the slate in the item's place and
+ /// says why, and the project saves again with the settings it came with.
+diff --git a/crates/media/Cargo.toml b/crates/media/Cargo.toml
+index 1f45255d519bbd163119efd6f8acee1155a325e3..d36dbadb34021771bf212320d0842271c34bd6da 100644
+--- a/crates/media/Cargo.toml
++++ b/crates/media/Cargo.toml
+@@ -26,6 +26,8 @@ craft-audio = { workspace = true, features = ["pcm-encode"] }
+ craft-media = { workspace = true, features = ["serde"] }
+ craft-media-source = { workspace = true }
+ craft-dpx = { workspace = true }
++filmvisor-exr = { workspace = true }
++half = "2"
+ os-still = { workspace = true }
+ rayon = { workspace = true }
+ serde = { workspace = true }
+@@ -35,6 +37,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
+ [dev-dependencies]
+ craft-zip = { workspace = true }
+ filmcraft-testkit = { workspace = true }
++# the ZIP blocks of the EXR fixtures
++flate2 = "1"
+ serde_json = { workspace = true }
+ # APNG fixtures for the animated-image tests (the image crate does not encode APNG)
+ png = "0.18"
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 327d933d4c5dc088a607150d726670a600cfc164..365ce7c802a16ab9a53c7173cd78f55d1a8485d7 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -341,7 +341,7 @@ pub type SharedSource = Arc<dyn MediaSource>;
+ /// File extensions we recognise at import (the media browser filters on these).
+ #[rustfmt::skip]
+ pub const STILL_EXTENSIONS: &[&str] = &[
+-    "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "dpx", "hdr", "psd", "pcraft",
++    "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "dpx", "exr", "hdr", "psd", "pcraft",
+     // the operating system's ([`still::system`])
+     "heic", "heif", "avif",
+     "3fr", "arw", "cr2", "cr3", "crw", "dng", "erf", "fff", "mef", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw",
+@@ -429,6 +429,9 @@ pub fn open_bytes(name: &str, bytes: Arc<[u8]>, extra: &[Opener]) -> Result<Shar
+             return r;
+         }
+     }
++    if still::exr::sniff(&bytes) {
++        return Ok(Arc::new(still::exr::still(name, &bytes)?));
++    }
+     if still::hdr::sniff(&bytes) {
+         return Ok(Arc::new(still::hdr::still(name, &bytes)?));
+     }
+diff --git a/crates/media/src/sequence.rs b/crates/media/src/sequence.rs
+index ddeee2668a91eafb337558700bca4715f33a272b..90633a28f51a156f5e1cf53acb61f87af59d8675 100644
+--- a/crates/media/src/sequence.rs
++++ b/crates/media/src/sequence.rs
+@@ -4,9 +4,9 @@
+ //!   frames from the chosen file's number up to the highest number present (gaps are `None`).
+ //! - [`ImageSequenceSource`] decodes frames on demand through a [`FrameLoader`] (the host's file
+ //!   access) with the still decoders (PNG, JPEG, TIFF, BMP, WebP, GIF, Targa, DPX, CinemaDNG through
+-//!   the operating system; Radiance HDR as linear float frames), keeps recently used frames in a
+-//!   byte-budgeted [`FrameCache`], and shows the nearest earlier frame for a missing or undecodable
+-//!   one (the nearest later frame before the first).
++//!   the operating system; OpenEXR and Radiance HDR as linear float frames), keeps recently used
++//!   frames in a byte-budgeted [`FrameCache`], and shows the nearest earlier frame for a missing or
++//!   undecodable one (the nearest later frame before the first).
+ //! - The caller gives the playback rate: an explicit one, or its Indeterminate Media Timebase.
+ 
+ use std::sync::Arc;
+@@ -222,10 +222,14 @@ impl MediaSource for ImageSequenceSource {
+     }
+ }
+ 
+-/// Decode one frame file: Radiance HDR as linear floats, every other format through the still
++/// Decode one frame file: OpenEXR and Radiance HDR as linear floats, every other format through the still
+ /// decoders as RGBA8. Returns the frame, whether it has alpha, its pixel format for the media
+ /// info, and whether it is only a camera's preview.
+ fn decode_frame(name: &str, bytes: &[u8]) -> Result<(VideoFrame, bool, String, bool)> {
++    if crate::still::exr::sniff(bytes) {
++        let d = crate::still::exr::decode(name, bytes)?;
++        return Ok((d.frame, d.has_alpha, d.pixel_format, false));
++    }
+     if crate::still::hdr::sniff(bytes) {
+         let frame = crate::still::hdr::decode(name, bytes)?;
+         return Ok((frame, false, "RGB 32-bit float (RGBE)".to_string(), false));
+diff --git a/crates/media/src/still.rs b/crates/media/src/still.rs
+index 5934beeb10250446306ddc9ac00570a256858fa9..51abcdefe888e3e4e54debb50076445413bd3b6d 100644
+--- a/crates/media/src/still.rs
++++ b/crates/media/src/still.rs
+@@ -1,7 +1,7 @@
+-//! Still images (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, DPX, Radiance HDR, PSD, PhotoCraft) as media
++//! Still images (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, DPX, Radiance HDR, OpenEXR, PSD, PhotoCraft) as media
+ //! sources. Animated PNG and GIF files open as movies instead ([`crate::animated`]); here they would
+ //! show their first frame. HEIC, AVIF and camera raw pictures are opened by the operating system
+-//! ([`system`]); OpenEXR and JPEG XL are refused by name (`refused`).
++//! ([`system`]); JPEG XL is refused by name (`refused`).
+ //!
+ //! JPEG, PNG, WebP and TIFF stills (including the uncompressed / PackBits YCbCr TIFFs read by our
+ //! own decoder) are turned upright by their EXIF Orientation (a phone photo stored sideways
+@@ -17,6 +17,7 @@ use image::metadata::Orientation;
+ 
+ use crate::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Result, VideoStreamInfo};
+ 
++pub mod exr;
+ pub mod hdr;
+ mod pcraft;
+ pub mod psd;
+@@ -139,6 +140,9 @@ pub fn probe_geometry(name: &str, bytes: &[u8]) -> Option<(u32, u32, Orientation
+     if hdr::sniff(bytes) || pcraft::sniff(name, bytes) || refused::format_name(bytes).is_some() || system::sniff(bytes) {
+         return None;
+     }
++    if exr::sniff(bytes) {
++        return exr::geometry(name, bytes);
++    }
+     if crate::dpx::sniff(bytes) {
+         return crate::dpx::geometry(bytes);
+     }
+@@ -230,7 +234,7 @@ pub fn probe_geometry_reader(name: &str, r: &dyn crate::ByteReader) -> Option<(u
+     if hdr::sniff(&prefix) || pcraft::sniff(name, &prefix) || refused::format_name(&prefix).is_some() || system::sniff(&prefix) {
+         return None;
+     }
+-    if crate::dpx::sniff(&prefix) || crate::tga::sniff(name, &prefix) || psd::sniff(&prefix) || ycbcr_tiff::sniff(&prefix) {
++    if exr::sniff(&prefix) || crate::dpx::sniff(&prefix) || crate::tga::sniff(name, &prefix) || psd::sniff(&prefix) || ycbcr_tiff::sniff(&prefix) {
+         let cap = usize::try_from(len.min(HEADER_PREFIX_MAX)).ok()?;
+         if cap > prefix.len() {
+             prefix.resize(cap, 0);
+diff --git a/crates/media/src/still/exr.rs b/crates/media/src/still/exr.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef8d33ce9811b531c5a345e7aae655b2c2faab80
+--- /dev/null
++++ b/crates/media/src/still/exr.rs
+@@ -0,0 +1,310 @@
++//! OpenEXR stills (and the frames of EXR image sequences): scan-line and tiled parts, single- or
++//! multi-part files, half, float or uint channels, stored uncompressed or with one of the lossless
++//! compressions `filmvisor-exr` reads (RLE, ZIPS and ZIP). A file with another compression is refused
++//! by its name ([`NO_COMPRESSION`]).
++//!
++//! What FilmCraft shows, and how, is decided here:
++//!
++//! - The picture is the file's main picture by the OpenEXR convention: the unprefixed R, G, B (and A)
++//!   of the first part that has all three, else the unprefixed Y (and A). Failing both, the first
++//!   part with any unprefixed R, G or B is shown with its missing colour channels at 0. A file of
++//!   named layers only, or of other channels only, is refused with a clear error, and so are deep
++//!   parts, luminance / chroma (RY, BY) files and subsampled channels.
++//! - R, G, B and A become the frame's channels (missing alpha is opaque); a luminance-only
++//!   picture (Y) is shown grey. EXR values are scene-linear with premultiplied alpha, which is
++//!   exactly the compositor's working format, so the frame keeps them as 32-bit floats (values
++//!   above 1.0 survive into effects and colour work). NaN becomes 0, colour is kept within the
++//!   half range and alpha within 0–1.
++//! - The display window is the frame; pixels of the data window outside it are cut, and the parts
++//!   of it the data window does not cover are transparent.
++//! - Of a part with several resolution levels, the largest is shown.
++
++use std::ops::Range;
++use std::sync::Arc;
++
++use filmcraft_color::{ColorInfo, Transfer};
++use filmcraft_frame::VideoFrame;
++use filmcraft_time::FrameRate;
++use filmvisor_exr::block::chunk::Chunk;
++use filmvisor_exr::block::{BlockIndex, UncompressedBlock};
++use filmvisor_exr::math::Vec2;
++use filmvisor_exr::meta::attribute::SampleType;
++use filmvisor_exr::meta::header::Header;
++use filmvisor_exr::meta::{MetaData, compute_block_count, magic_number};
++use image::metadata::Orientation;
++use rayon::prelude::*;
++
++use super::{DEFAULT_STILL_DURATION, StillSource};
++use crate::{MediaError, MediaInfo, MediaKind, Result, VideoStreamInfo};
++
++/// Largest data or display window we decode, in pixels (each takes 16 bytes as RGBA floats).
++const MAX_PIXELS: usize = 1 << 26;
++/// Largest decompressed block (a scan-line group or a tile, every channel of it) we decode. Each
++/// thread decompresses one at a time, so this also bounds that memory: 64 MiB is an 8K ZIP block of
++/// 256 half or 128 float channels.
++const MAX_BLOCK_BYTES: usize = 64 << 20;
++
++/// What a file in a compression we don't read says after the compression's name. The interface translates it.
++pub const NO_COMPRESSION: &str = "compression in OpenEXR files is not supported in this version; save the file again with ZIP compression or none";
++
++/// Whether `b` starts like an OpenEXR file.
++pub fn sniff(b: &[u8]) -> bool {
++    b.starts_with(&magic_number::BYTES)
++}
++
++/// The colour of EXR frames: scene-linear light, Rec.709 primaries.
++const LINEAR_709: ColorInfo = ColorInfo { transfer: Transfer::Linear, ..ColorInfo::SRGB_FULL };
++
++/// A decoded EXR picture.
++pub struct Decoded {
++    /// Premultiplied linear RGBA floats, display-window sized.
++    pub frame: VideoFrame,
++    /// Whether any pixel is not fully opaque.
++    pub has_alpha: bool,
++    /// For the media info, e.g. "RGBA 16-bit float".
++    pub pixel_format: String,
++}
++
++/// The size [`still`] reports for this file, from its headers alone: the shown part's display
++/// window, which is the frame the decoder produces.
++pub fn geometry(name: &str, bytes: &[u8]) -> Option<(u32, u32, Orientation)> {
++    let Vec2(w, h) = Picture::find(name, bytes).ok()?.header().display_window.size;
++    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, Orientation::NoTransforms))
++}
++
++/// Open an EXR file as a still.
++pub fn still(name: &str, bytes: &[u8]) -> Result<StillSource> {
++    let d = decode(name, bytes)?;
++    let info = MediaInfo {
++        name: name.to_string(),
++        kind: MediaKind::Still,
++        duration: DEFAULT_STILL_DURATION,
++        video: Some(VideoStreamInfo {
++            width: d.frame.width,
++            height: d.frame.height,
++            frame_rate: FrameRate::FPS_29_97,
++            par: (1, 1),
++            codec: "EXR".into(),
++            pixel_format: d.pixel_format,
++            color: LINEAR_709,
++            has_alpha: d.has_alpha,
++            bitrate: None,
++            hdr: None,
++            color_assumed: None,
++            dolby_vision: None,
++            dolby_vision_switches: false,
++        }),
++        audio_streams: Vec::new(),
++        container: "Image".into(),
++        start_timecode: None,
++        drop_frame_timecode: false,
++        file_size: Some(bytes.len() as u64),
++    };
++    Ok(StillSource { info, frame: Arc::new(d.frame), orientation: Orientation::NoTransforms })
++}
++
++fn exr_error(name: &str, e: filmvisor_exr::error::Error) -> MediaError {
++    match e {
++        filmvisor_exr::error::Error::NotSupported(m) => MediaError::Unsupported(format!("{name}: OpenEXR {m}")),
++        e => MediaError::Decode(format!("{name}: {e}")),
++    }
++}
++
++/// The part FilmCraft shows (see the module docs).
++struct Picture {
++    meta: MetaData,
++    /// Index of the part in `meta.headers`.
++    part: usize,
++    /// Where the part's offset table starts in the file.
++    table: usize,
++    channels: Vec<Shown>,
++}
++
++/// A channel FilmCraft shows.
++struct Shown {
++    /// Bytes of the channels stored before it, per pixel.
++    before: usize,
++    sample: SampleType,
++    /// Its place in the frame's pixels, 0–3 R, G, B, A; `None` for Y, shown grey.
++    slot: Option<usize>,
++}
++
++impl Picture {
++    /// Read the headers of `b` and pick the part. An error if it isn't one we decode.
++    fn find(name: &str, b: &[u8]) -> Result<Self> {
++        let mut rest = b;
++        let meta = MetaData::read_from_buffered(&mut rest).map_err(|e| exr_error(name, e))?;
++        let has = |h: &Header, channel: &str| h.channels.list.iter().any(|c| c.name.as_slice() == channel.as_bytes());
++        let rgb = |h: &Header| ["R", "G", "B"].iter().all(|c| has(h, c));
++        let first = |test: &dyn Fn(&Header) -> bool| meta.headers.iter().position(test);
++        let Some(part) = first(&rgb).or_else(|| first(&|h| has(h, "Y"))).or_else(|| first(&|h| ["R", "G", "B"].iter().any(|c| has(h, c)))) else {
++            return Err(MediaError::Unsupported(format!("{name}: EXR has no R, G, B or Y channel")));
++        };
++        let header = &meta.headers[part];
++        if has(header, "RY") || has(header, "BY") {
++            return Err(MediaError::Unsupported(format!("{name}: luminance / chroma OpenEXR is not supported yet")));
++        }
++        if header.deep {
++            return Err(MediaError::Unsupported(format!("{name}: deep OpenEXR is not supported yet")));
++        }
++        if !header.compression.is_read() {
++            return Err(MediaError::Unsupported(format!("{name}: {:?} {NO_COMPRESSION}", header.compression)));
++        }
++        header.validate().map_err(|e| exr_error(name, e))?;
++        for Vec2(w, h) in [header.display_window.size, header.layer_size] {
++            if w.checked_mul(h).is_none_or(|pixels| pixels > MAX_PIXELS) {
++                return Err(MediaError::Unsupported(format!("{name}: picture of {w} x {h} pixels is too large")));
++            }
++        }
++
++        // a part's Y is not traded for a lone R beside it
++        let grey = !rgb(header) && has(header, "Y");
++        let mut before = 0;
++        let mut channels = Vec::new();
++        for c in &header.channels.list {
++            let slot = match c.name.as_slice() {
++                b"Y" if grey => Some(None),
++                b"R" if !grey => Some(Some(0)),
++                b"G" if !grey => Some(Some(1)),
++                b"B" if !grey => Some(Some(2)),
++                b"A" => Some(Some(3)),
++                _ => None,
++            };
++            channels.extend(slot.map(|slot| Shown { before, sample: c.sample_type, slot }));
++            before += c.sample_type.bytes_per_sample();
++        }
++
++        // the tables follow the headers, one for each part, 8 bytes for each block
++        let table = meta.headers[..part].iter().try_fold(b.len() - rest.len(), |at, h| h.chunk_count.checked_mul(8)?.checked_add(at));
++        let table = table.ok_or_else(|| MediaError::Decode(format!("{name}: EXR offset table size")))?;
++        Ok(Self { meta, part, table, channels })
++    }
++
++    fn header(&self) -> &Header {
++        &self.meta.headers[self.part]
++    }
++
++    /// The offsets of the largest level's `count` blocks, which its table starts with, line by line.
++    fn offsets<'a>(&self, b: &'a [u8], count: usize) -> Option<&'a [[u8; 8]]> {
++        Some(b.get(self.table..)?.get(..count.checked_mul(8)?)?.as_chunks().0)
++    }
++
++    /// The samples of the block at `offset`, which must be the one whose first pixel is `position` of the data window.
++    fn block(&self, name: &str, b: &[u8], offset: [u8; 8], position: Vec2<usize>) -> Result<UncompressedBlock> {
++        let damaged = || MediaError::Decode(format!("{name}: EXR block offset"));
++        let mut at = usize::try_from(u64::from_le_bytes(offset)).ok().and_then(|at| b.get(at..)).ok_or_else(damaged)?;
++        let chunk = Chunk::read(&mut at, &self.meta).map_err(|e| exr_error(name, e))?;
++        // before decompressing it: another part may hold blocks we don't read
++        if chunk.layer_index != self.part {
++            return Err(damaged());
++        }
++        let block = UncompressedBlock::decompress_chunk(chunk, &self.meta).map_err(|e| exr_error(name, e))?;
++        let BlockIndex { pixel_position, level, .. } = block.index;
++        if (pixel_position, level) != (position, Vec2(0, 0)) {
++            return Err(damaged());
++        }
++        Ok(block)
++    }
++}
++
++/// The rows (or columns) of a frame of `frame` rows that `len` rows from row `start` of the data window
++/// cover, when the data window's row 0 is the frame's row `origin`.
++fn covered(origin: i64, start: usize, len: usize, frame: usize) -> Range<usize> {
++    let clamp = |v: usize| (origin + v as i64).clamp(0, frame as i64) as usize;
++    clamp(start)..clamp(start + len)
++}
++
++/// A sample as a finite float (NaN → 0, infinities → the half range).
++fn finite(v: f32) -> f32 {
++    if v.is_nan() { 0.0 } else { v.clamp(-65504.0, 65504.0) }
++}
++
++/// Put the samples `line` starts with into `pixels`.
++fn put(pixels: &mut [[f32; 4]], channel: &Shown, line: &[u8]) {
++    fn fill(pixels: &mut [[f32; 4]], slot: Option<usize>, samples: impl Iterator<Item = f32>) {
++        for (p, v) in pixels.iter_mut().zip(samples) {
++            match slot {
++                Some(3) => p[3] = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) },
++                Some(k) => p[k] = finite(v),
++                None => p[..3].fill(finite(v)),
++            }
++        }
++    }
++    match channel.sample {
++        SampleType::F16 => fill(pixels, channel.slot, line.as_chunks().0.iter().map(|b| half::f16::from_le_bytes(*b).to_f32())),
++        SampleType::F32 => fill(pixels, channel.slot, line.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b))),
++        SampleType::U32 => fill(pixels, channel.slot, line.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b) as f32)),
++    }
++}
++
++/// Decode an EXR file into premultiplied linear RGBA floats.
++pub fn decode(name: &str, b: &[u8]) -> Result<Decoded> {
++    let picture = Picture::find(name, b)?;
++    let header = picture.header();
++    if header.max_block_byte_size() > MAX_BLOCK_BYTES {
++        return Err(MediaError::Unsupported(format!("{name}: EXR blocks exceed the {MAX_BLOCK_BYTES}-byte limit")));
++    }
++    let (Vec2(w, h), Vec2(fw, fh)) = (header.layer_size, header.display_window.size);
++    let Vec2(step_x, step_y) = header.max_block_pixel_size();
++    let (across, down) = (compute_block_count(w, step_x), compute_block_count(h, step_y));
++    // for blocks that aren't there, nothing is set aside
++    let offsets = picture.offsets(b, across * down).ok_or_else(|| MediaError::Decode(format!("{name}: EXR offset table is cut off")))?;
++    let origin = |data: i32, display: i32| i64::from(data) - i64::from(display);
++    let (left, top) = (origin(header.layer_position.0, header.display_window.position.0), origin(header.layer_position.1, header.display_window.position.1));
++    let alpha = picture.channels.iter().any(|c| c.slot == Some(3));
++
++    // the frame's rows, split among the lines of blocks that cover them
++    let mut px = vec![0f32; fw * fh * 4];
++    let mut rest = &mut px.as_chunks_mut::<4>().0[covered(top, 0, h, fh).start * fw..];
++    let mut bands = Vec::new();
++    for j in 0..down {
++        let rows = covered(top, j * step_y, step_y.min(h - j * step_y), fh);
++        if let Some(band) = rest.split_off_mut(..rows.len() * fw).filter(|band| !band.is_empty()) {
++            bands.push((j, rows.start, band));
++        }
++    }
++    bands.into_par_iter().try_for_each(|(j, row, band)| {
++        for i in 0..across {
++            let position = Vec2(i * step_x, j * step_y);
++            let columns = covered(left, position.0, step_x.min(w - position.0), fw);
++            if columns.is_empty() {
++                continue;
++            }
++            let block = picture.block(name, b, offsets[j * across + i], position)?;
++            // the first pixel of the block that is in the frame
++            let x = (columns.start as i64 - left) as usize - position.0;
++            let y = (row as i64 - top) as usize - position.1;
++            let width = block.index.pixel_size.0;
++            let lines = block.data.chunks_exact(width * header.channels.bytes_per_pixel).skip(y);
++            for (pixels, line) in band.chunks_exact_mut(fw).zip(lines) {
++                let pixels = &mut pixels[columns.clone()];
++                if !alpha {
++                    pixels.iter_mut().for_each(|p| p[3] = 1.0);
++                }
++                for c in &picture.channels {
++                    put(pixels, c, &line[c.before * width + x * c.sample.bytes_per_sample()..]);
++                }
++            }
++        }
++        Ok::<_, MediaError>(())
++    })?;
++
++    let has_alpha = px.par_chunks(4).any(|p| p[3] < 1.0);
++    let any = |t: SampleType| picture.channels.iter().any(|c| c.sample == t);
++    let depth = match (any(SampleType::F32), any(SampleType::U32)) {
++        (true, _) => "32-bit float",
++        (false, true) => "32-bit integer",
++        (false, false) => "16-bit float",
++    };
++    let layout = match (alpha, picture.channels.iter().any(|c| c.slot.is_none())) {
++        (true, _) => "RGBA",
++        (false, false) => "RGB",
++        (false, true) => "Y",
++    };
++    let mut frame = VideoFrame::rgba_f32(fw as u32, fh as u32, px);
++    frame.color = LINEAR_709;
++    Ok(Decoded { frame, has_alpha, pixel_format: format!("{layout} {depth}") })
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/media/src/still/exr/tests.rs b/crates/media/src/still/exr/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d0a5bb34ccd8f2efb95657bac517738137c62cb
+--- /dev/null
++++ b/crates/media/src/still/exr/tests.rs
+@@ -0,0 +1,512 @@
++use super::*;
++
++/// Channel `(name, pixel type code)`.
++type Chan = (&'static str, u32);
++
++fn attr(h: &mut Vec<u8>, name: &str, ty: &str, value: &[u8]) {
++    for s in [name, ty] {
++        h.extend_from_slice(s.as_bytes());
++        h.push(0);
++    }
++    h.extend_from_slice(&(value.len() as u32).to_le_bytes());
++    h.extend_from_slice(value);
++}
++
++fn box2i(w: [i32; 4]) -> Vec<u8> {
++    w.iter().flat_map(|v| v.to_le_bytes()).collect()
++}
++
++/// The test-side preprocessing for RLE / ZIP: interleave even and odd bytes, then byte deltas.
++fn predict(raw: &[u8]) -> Vec<u8> {
++    let mut t: Vec<u8> = raw.iter().step_by(2).chain(raw.iter().skip(1).step_by(2)).copied().collect();
++    for i in (1..t.len()).rev() {
++        t[i] = t[i].wrapping_sub(t[i - 1]).wrapping_add(128);
++    }
++    t
++}
++
++/// OpenEXR RLE: runs of 3+ equal bytes as runs, the rest as literals.
++fn rle(t: &[u8]) -> Vec<u8> {
++    let mut out = Vec::new();
++    let mut i = 0;
++    while i < t.len() {
++        let run = t[i..].iter().take(128).take_while(|&&b| b == t[i]).count();
++        if run >= 3 {
++            out.push((run - 1) as u8);
++            out.push(t[i]);
++            i += run;
++        } else {
++            let mut j = i;
++            while j < t.len() && j - i < 127 && !(j + 2 < t.len() && t[j] == t[j + 1] && t[j] == t[j + 2]) {
++                j += 1;
++            }
++            let j = j.max(i + 1);
++            out.push((-((j - i) as i32)) as u8);
++            out.extend_from_slice(&t[i..j]);
++            i = j;
++        }
++    }
++    out
++}
++
++/// A block of `raw` packed with compression `comp`.
++fn pack(comp: u8, raw: Vec<u8>) -> Vec<u8> {
++    let packed = match comp {
++        1 => rle(&predict(&raw)),
++        2 | 3 => {
++            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
++            std::io::Write::write_all(&mut z, &predict(&raw)).unwrap();
++            z.finish().unwrap()
++        }
++        _ => return raw,
++    };
++    // a block that compression would not shrink is stored as it is, as the format says
++    if packed.len() < raw.len() { packed } else { raw }
++}
++
++/// Encode one sample of type `ty` (0 uint, 1 half, 2 float).
++fn put_sample(out: &mut Vec<u8>, ty: u32, v: f32) {
++    match ty {
++        0 => out.extend_from_slice(&(v as u32).to_le_bytes()),
++        1 => out.extend_from_slice(&f16(v).to_le_bytes()),
++        _ => out.extend_from_slice(&v.to_le_bytes()),
++    }
++}
++
++/// f32 → half for exactly representable test values.
++fn f16(v: f32) -> u16 {
++    let b = v.to_bits();
++    let sign = ((b >> 16) & 0x8000) as u16;
++    if v == 0.0 {
++        return sign;
++    }
++    let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
++    sign | ((exp as u16) << 10) | ((b >> 13) & 0x3FF) as u16
++}
++
++/// The attributes every header has.
++fn header(f: &mut Vec<u8>, chans: &[Chan], data: [i32; 4], display: [i32; 4], comp: u8) {
++    let mut cl = Vec::new();
++    for (n, t) in chans {
++        cl.extend_from_slice(n.as_bytes());
++        cl.push(0);
++        cl.extend_from_slice(&t.to_le_bytes());
++        cl.extend_from_slice(&[0; 4]);
++        cl.extend_from_slice(&1u32.to_le_bytes());
++        cl.extend_from_slice(&1u32.to_le_bytes());
++    }
++    cl.push(0);
++    attr(f, "channels", "chlist", &cl);
++    attr(f, "compression", "compression", &[comp]);
++    attr(f, "dataWindow", "box2i", &box2i(data));
++    attr(f, "displayWindow", "box2i", &box2i(display));
++    attr(f, "lineOrder", "lineOrder", &[0]);
++    attr(f, "pixelAspectRatio", "float", &1f32.to_le_bytes());
++}
++
++/// An EXR file: `chans` (alphabetical, as EXR stores them), data window `data`, display window
++/// `display`, compression `comp`; `value(channel index, x, y)` gives each sample.
++fn exr_file(chans: &[Chan], data: [i32; 4], display: [i32; 4], comp: u8, value: impl Fn(usize, i32, i32) -> f32) -> Vec<u8> {
++    exr_file_with(&[], chans, data, display, comp, value)
++}
++
++/// [`exr_file`] with extra header attributes `(name, type, value)`.
++fn exr_file_with(
++    extra: &[(&str, &str, &[u8])],
++    chans: &[Chan],
++    data: [i32; 4],
++    display: [i32; 4],
++    comp: u8,
++    value: impl Fn(usize, i32, i32) -> f32,
++) -> Vec<u8> {
++    let mut f = magic_number::BYTES.to_vec();
++    f.extend_from_slice(&2u32.to_le_bytes());
++    header(&mut f, chans, data, display, comp);
++    for (name, ty, v) in extra {
++        attr(&mut f, name, ty, v);
++    }
++    f.push(0);
++    let lpc = if comp == 3 { 16 } else { 1 };
++    let ys: Vec<i32> = (data[1]..=data[3]).step_by(lpc).collect();
++    let table = f.len();
++    f.resize(table + ys.len() * 8, 0);
++    for (i, &y0) in ys.iter().enumerate() {
++        let mut raw = Vec::new();
++        for y in y0..=(y0 + lpc as i32 - 1).min(data[3]) {
++            for (c, (_, t)) in chans.iter().enumerate() {
++                for x in data[0]..=data[2] {
++                    put_sample(&mut raw, *t, value(c, x, y));
++                }
++            }
++        }
++        let packed = pack(comp, raw);
++        let off = f.len() as u64;
++        f[table + i * 8..table + i * 8 + 8].copy_from_slice(&off.to_le_bytes());
++        f.extend_from_slice(&y0.to_le_bytes());
++        f.extend_from_slice(&(packed.len() as u32).to_le_bytes());
++        f.extend_from_slice(&packed);
++    }
++    f
++}
++
++fn floats(d: &Decoded) -> &[f32] {
++    match &d.frame.data {
++        filmcraft_frame::PixelData::RgbaF32(p) => p,
++        _ => panic!("EXR frames are float"),
++    }
++}
++
++const RGBA_HALF: &[Chan] = &[("A", 1), ("B", 1), ("G", 1), ("R", 1)];
++
++/// A recognisable half-exact pattern: channel c of pixel (x, y).
++fn pattern(c: usize, x: i32, y: i32) -> f32 {
++    match c {
++        0 => [1.0, 0.5, 0.25, 0.0][((x + y) & 3) as usize],
++        _ => (c as f32) * 0.125 + (x as f32) * 0.0625 + (y as f32) * 2.0,
++    }
++}
++
++/// NaN is 0, colour stays within the half range and alpha within 0–1, whatever the file holds.
++#[test]
++fn non_finite_samples_become_finite() {
++    let v = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0e9, 0.5];
++    let f = exr_file(&[("A", 2), ("B", 2), ("G", 2), ("R", 2)], [0, 0, 4, 0], [0, 0, 4, 0], 0, |c, x, _| {
++        if c == 0 { [f32::NAN, 2.0, -1.0, 0.25, 1.0][x as usize] } else { v[x as usize] }
++    });
++    let d = decode("n.exr", &f).unwrap();
++    let px = floats(&d);
++    assert!(px.iter().all(|v| v.is_finite()));
++    let colour: Vec<f32> = px.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
++    assert_eq!(colour, [0.0, 65504.0, -65504.0, 65504.0, 0.5]);
++    let alpha: Vec<f32> = px.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
++    assert_eq!(alpha, [0.0, 1.0, 0.0, 0.25, 1.0]);
++}
++
++#[test]
++fn rgba_half_every_compression_we_read() {
++    let (w, h) = (7, 21); // two ZIP chunks, the second partial
++    let want = exr_file(RGBA_HALF, [0, 0, w - 1, h - 1], [0, 0, w - 1, h - 1], 0, pattern);
++    let base = decode("a.exr", &want).unwrap();
++    assert_eq!((base.frame.width, base.frame.height), (7, 21));
++    assert!(base.has_alpha);
++    assert_eq!(base.pixel_format, "RGBA 16-bit float");
++    assert_eq!(base.frame.color.transfer, Transfer::Linear);
++    let px = floats(&base);
++    // pixel (3, 2): R G B A
++    let p = &px[(2 * 7 + 3) * 4..][..4];
++    assert_eq!(p, &[pattern(3, 3, 2), pattern(2, 3, 2), pattern(1, 3, 2), pattern(0, 3, 2)]);
++    for comp in [1, 2, 3] {
++        let f = exr_file(RGBA_HALF, [0, 0, w - 1, h - 1], [0, 0, w - 1, h - 1], comp, pattern);
++        assert_ne!(f, want, "compression {comp} packs differently");
++        let d = decode("a.exr", &f).unwrap_or_else(|e| panic!("compression {comp}: {e}"));
++        assert_eq!(floats(&d), px, "compression {comp}");
++    }
++}
++
++#[test]
++fn luminance_only_is_grey_and_opaque() {
++    let f = exr_file(&[("Y", 2)], [0, 0, 3, 1], [0, 0, 3, 1], 2, |_, x, y| x as f32 * 0.25 + y as f32 * 4.0);
++    let d = decode("y.exr", &f).unwrap();
++    assert!(!d.has_alpha);
++    assert_eq!(d.pixel_format, "Y 32-bit float");
++    assert_eq!(&floats(&d)[(4 + 2) * 4..][..4], &[4.5, 4.5, 4.5, 1.0]);
++}
++
++#[test]
++fn rgb_without_alpha_and_extra_channels() {
++    // an unknown channel ("Z", uint) is skipped; missing alpha is opaque
++    let chans: &[Chan] = &[("B", 1), ("G", 1), ("R", 1), ("Z", 0)];
++    let f = exr_file(chans, [0, 0, 1, 0], [0, 0, 1, 0], 1, |c, x, _| [0.25, 0.5, 2.0, 7.0][c] + x as f32);
++    let d = decode("rgb.exr", &f).unwrap();
++    assert!(!d.has_alpha);
++    assert_eq!(d.pixel_format, "RGB 16-bit float");
++    assert_eq!(floats(&d), &[2.0, 0.5, 0.25, 1.0, 3.0, 1.5, 1.25, 1.0]);
++}
++
++#[test]
++fn data_window_is_placed_in_the_display_window() {
++    // data window 2×1 at (1, 1) of a 4×3 display window starting at (-1, -1)... and one column outside
++    let f = exr_file(&[("B", 2), ("G", 2), ("R", 2)], [2, 0, 3, 0], [-1, -1, 2, 1], 0, |_, x, _| x as f32);
++    let d = decode("dw.exr", &f).unwrap();
++    assert_eq!((d.frame.width, d.frame.height), (4, 3));
++    assert!(d.has_alpha, "uncovered pixels are transparent");
++    let px = floats(&d);
++    // display (x, y) = data (x - 1, y - 1): data x 2 lands at display column 3; data x 3 is outside
++    for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
++        let want: &[f32] = if i == 4 + 3 { &[2.0, 2.0, 2.0, 1.0] } else { &[0.0; 4] };
++        assert_eq!(&p[..], want, "pixel {i}");
++    }
++}
++
++#[test]
++fn still_source_reports_exr() {
++    let f = exr_file(RGBA_HALF, [0, 0, 3, 3], [0, 0, 3, 3], 3, pattern);
++    assert!(sniff(&f));
++    let s = crate::open_bytes("shot.0001.exr", f.into(), &[]).unwrap();
++    let v = s.info().video.clone().unwrap();
++    assert_eq!(s.info().kind, MediaKind::Still);
++    assert_eq!((v.width, v.height, v.codec.as_str(), v.has_alpha), (4, 4, "EXR", true));
++    assert_eq!(v.pixel_format, "RGBA 16-bit float");
++    let fr = s.video_frame(crate::FrameRequest::full(filmcraft_time::Tick(0))).unwrap();
++    assert!(matches!(fr.data, filmcraft_frame::PixelData::RgbaF32(_)));
++}
++
++#[test]
++fn unsupported_files_say_why() {
++    let ry = exr_file(&[("BY", 1), ("RY", 1), ("Y", 1)], [0, 0, 1, 1], [0, 0, 1, 1], 0, pattern);
++    assert!(matches!(decode("c.exr", &ry), Err(MediaError::Unsupported(_))));
++    let depth = exr_file(&[("Z", 2)], [0, 0, 1, 1], [0, 0, 1, 1], 0, pattern);
++    assert!(matches!(decode("z.exr", &depth), Err(MediaError::Unsupported(m)) if m.contains("no R, G, B or Y")));
++    // named layers alone are not the main picture
++    let layers = exr_file(&[("diffuse.B", 1), ("diffuse.G", 1), ("diffuse.R", 1)], [0, 0, 1, 1], [0, 0, 1, 1], 0, pattern);
++    assert!(matches!(decode("l.exr", &layers), Err(MediaError::Unsupported(m)) if m.contains("no R, G, B or Y")));
++}
++
++#[test]
++fn hostile_files_are_errors_not_panics() {
++    // windows too large to allocate, or inverted
++    for data in [[0, 0, i32::MAX, i32::MAX], [i32::MIN, 0, i32::MAX, 0], [5, 5, 0, 0], [0, 0, 1 << 14, 1 << 14]] {
++        let f = exr_file(&[("R", 1)], [0, 0, 0, 0], [0, 0, 0, 0], 0, pattern);
++        // patch the data window in the header
++        let at = f.windows(10).position(|w| w == b"dataWindow").unwrap() + 10 + 1 + 6 + 4;
++        let mut g = f.clone();
++        g[at..at + 16].copy_from_slice(&box2i(data));
++        assert!(decode("h.exr", &g).is_err(), "{data:?}");
++    }
++    // every truncation and many corruptions of real files
++    let mut files: Vec<_> = [0, 1, 2, 3].map(|comp| exr_file(RGBA_HALF, [0, 0, 5, 17], [0, 0, 5, 17], comp, pattern)).into();
++    files.push(parts_file(&[Part { size: (9, 7), tiles: Some((4, 4, true)), ..BEAUTY }, DEPTH]));
++    let mut seed = 1u64;
++    for (k, f) in files.iter().enumerate() {
++        for n in 0..f.len() {
++            assert!(decode("h.exr", &f[..n]).is_err(), "file {k}, {n} bytes");
++        }
++        for n in 0..f.len() {
++            for x in [0x01, 0x80, 0xFF] {
++                let mut g = f.clone();
++                g[n] ^= x;
++                let _ = decode("h.exr", &g);
++            }
++        }
++        for _ in 0..2000 {
++            let mut g = f.clone();
++            for _ in 0..4 {
++                seed ^= seed << 13;
++                seed ^= seed >> 7;
++                seed ^= seed << 17;
++                let n = (seed >> 8) as usize % g.len();
++                g[n] = seed as u8;
++            }
++            let _ = decode("h.exr", &g);
++        }
++    }
++}
++
++/// A tiny header naming many channels on a very wide line used to size each chunk buffer at
++/// hundreds of GB (`Vec::with_capacity` aborts the process); it is refused instead.
++#[test]
++fn huge_scan_lines_are_refused_before_allocating() {
++    let names: Vec<String> = (0..1023).map(|i| format!("A{i:04}")).collect();
++    let mut chans: Vec<Chan> = names.iter().map(|n| (&*n.clone().leak(), 2)).collect();
++    chans.push(("R", 2));
++    let f = exr_file(&chans, [0, 0, 0, 0], [0, 0, 0, 0], 3, pattern);
++    let at = f.windows(10).position(|w| w == b"dataWindow").unwrap() + 10 + 1 + 6 + 4;
++    let mut g = f.clone();
++    g[at..at + 16].copy_from_slice(&box2i([0, 0, (1 << 26) - 1, 0]));
++    assert!(decode("h.exr", &g).is_err());
++}
++
++/// The file with its data and display windows set to `window`.
++fn with_window(f: &[u8], window: [i32; 4]) -> Vec<u8> {
++    let mut g = f.to_vec();
++    for name in [&b"dataWindow"[..], b"displayWindow"] {
++        let at = g.windows(name.len()).position(|w| w == name).unwrap() + name.len() + 1 + 6 + 4;
++        g[at..at + 16].copy_from_slice(&box2i(window));
++    }
++    g
++}
++
++/// An 8K plate with 64 channels: its blocks are within the limit, and only its colour channels are kept.
++#[test]
++fn a_large_plate_with_many_channels_is_not_refused_from_its_header() {
++    let names: Vec<String> = (0..61).map(|i| format!("Z{i:02}")).collect();
++    let mut chans: Vec<Chan> = vec![("B", 1), ("G", 1), ("R", 1)];
++    chans.extend(names.iter().map(|n| (&*n.clone().leak(), 1)));
++    let f = exr_file(&chans, [0, 0, 0, 0], [0, 0, 0, 0], 3, pattern);
++    let g = with_window(&f, [0, 0, 8191, 4319]);
++    assert_eq!(geometry("p.exr", &g).map(|(w, h, _)| (w, h)), Some((8192, 4320)));
++}
++
++/// Each block holds every channel, kept or not, and several are decompressed at once: a part whose
++/// blocks are too large is refused before decoding, however small the picture it shows.
++#[test]
++fn oversized_blocks_are_refused_before_decoding() {
++    let names: Vec<String> = (0..255).map(|i| format!("A{i:03}")).collect();
++    let mut chans: Vec<Chan> = names.iter().map(|n| (&*n.clone().leak(), 2)).collect();
++    chans.push(("R", 2));
++    let f = exr_file(&chans, [0, 0, 0, 0], [0, 0, 0, 0], 3, pattern);
++    let g = with_window(&f, [0, 0, 8191, 15]); // one ZIP block of 8192 × 16 × 256 floats
++    assert!(matches!(decode("b.exr", &g), Err(MediaError::Unsupported(m)) if m.contains("block")));
++    // the same channels on a narrow part open
++    let small = exr_file(&chans, [0, 0, 3, 3], [0, 0, 3, 3], 3, pattern);
++    assert!(decode("s.exr", &small).is_ok());
++}
++
++/// A part with Y and a lone R (no G or B) shows its Y grey, as the convention picks, not the R.
++#[test]
++fn luminance_beside_a_lone_red_is_shown_grey() {
++    let f = exr_file(&[("R", 1), ("Y", 1)], [0, 0, 1, 1], [0, 0, 1, 1], 0, |c, _, _| if c == 0 { 0.25 } else { 0.75 });
++    let d = decode("y.exr", &f).unwrap();
++    assert_eq!(&floats(&d)[..4], &[0.75, 0.75, 0.75, 1.0]);
++}
++
++/// An empty part name is no prefix: the file's R, G and B are found.
++#[test]
++fn an_empty_part_name_is_no_prefix() {
++    let f = exr_file_with(&[("name", "string", b"")], RGBA_HALF, [0, 0, 1, 1], [0, 0, 1, 1], 0, pattern);
++    let d = decode("n.exr", &f).unwrap();
++    assert_eq!(&floats(&d)[..4], &[pattern(3, 0, 0), pattern(2, 0, 0), pattern(1, 0, 0), pattern(0, 0, 0)]);
++}
++
++#[test]
++fn uncompressed_chunk_of_the_wrong_size_is_an_error() {
++    let (w, h) = (7, 3);
++    let mut f = exr_file(RGBA_HALF, [0, 0, w - 1, h - 1], [0, 0, w - 1, h - 1], 0, pattern);
++    // the offset table follows the header; shorten chunk 0's stored length by one byte
++    let table = f.len() - (h as usize) * (4 + 4 + 7 * 4 * 2) - (h as usize) * 8;
++    let off = u64::from_le_bytes(f[table..table + 8].try_into().unwrap()) as usize;
++    let size = u32::from_le_bytes(f[off + 4..off + 8].try_into().unwrap());
++    f[off + 4..off + 8].copy_from_slice(&(size - 1).to_le_bytes());
++    assert!(matches!(decode("a.exr", &f), Err(MediaError::Decode(_))), "a wrong-size chunk is damage");
++}
++
++/// Every compression we don't read is named, wherever the file opens, with what to do about it.
++#[test]
++fn other_compressions_are_refused_by_name() {
++    let names = ["PIZ", "PXR24", "B44", "B44A", "DWAA", "DWAB", "HTJ2K256", "HTJ2K32"];
++    for (comp, compression) in (4..).zip(names) {
++        let f = exr_file(RGBA_HALF, [0, 0, 5, 5], [0, 0, 5, 5], comp, pattern);
++        let why = format!("a_0001.exr: {compression} {NO_COMPRESSION}");
++        let e = crate::open_bytes("a_0001.exr", f.clone().into(), &[]).err().expect(compression);
++        assert!(matches!(e, MediaError::Unsupported(m) if m == why));
++        let loader: crate::sequence::FrameLoader = Arc::new(move |_: &str| Ok(f.clone()));
++        let e = crate::sequence::ImageSequenceSource::new("a", vec![Some("a_0001.exr".into())], FrameRate::FPS_24, loader).err().expect(compression);
++        assert!(matches!(e, MediaError::Unsupported(m) if m == why));
++    }
++    let unknown = exr_file(RGBA_HALF, [0, 0, 5, 5], [0, 0, 5, 5], 12, pattern);
++    assert!(decode("u.exr", &unknown).is_err());
++}
++
++/// The offset table says where each block lies; a block found in another's place is damage, not a hole in the picture.
++#[test]
++fn blocks_out_of_place_are_errors() {
++    let f = exr_file(RGBA_HALF, [0, 0, 5, 3], [0, 0, 5, 3], 0, pattern);
++    let table = Picture::find("a.exr", &f).unwrap().table;
++    let mut g = f.clone();
++    g.copy_within(table..table + 8, table + 8);
++    assert!(decode("a.exr", &f).is_ok());
++    assert!(matches!(decode("a.exr", &g), Err(MediaError::Decode(_))));
++}
++
++/// A part of a file [`parts_file`] makes.
++#[derive(Clone, Copy)]
++struct Part {
++    chans: &'static [Chan],
++    size: (i32, i32),
++    comp: u8,
++    /// Tile width and height, and whether smaller levels follow the picture; else scan lines.
++    tiles: Option<(i32, i32, bool)>,
++    value: fn(usize, i32, i32) -> f32,
++}
++
++const DEPTH: Part = Part { chans: &[("Z", 2)], size: (9, 7), comp: 3, tiles: None, value: |_, _, _| 7.0 };
++const BEAUTY: Part = Part { chans: RGBA_HALF, size: (37, 23), comp: 2, tiles: None, value: pattern };
++
++/// An EXR file of `parts`, its blocks stored last to first. The samples of a part's smaller levels are 9.
++fn parts_file(parts: &[Part]) -> Vec<u8> {
++    let multi = parts.len() > 1;
++    let mut f = magic_number::BYTES.to_vec();
++    f.extend_from_slice(&(2u32 | if multi { 1 << 12 } else { u32::from(parts[0].tiles.is_some()) << 9 }).to_le_bytes());
++    let mut blocks = Vec::new();
++    for (n, p) in parts.iter().enumerate() {
++        let (w, h) = p.size;
++        header(&mut f, p.chans, [0, 0, w - 1, h - 1], [0, 0, w - 1, h - 1], p.comp);
++        attr(&mut f, "name", "string", format!("part{n}").as_bytes());
++        attr(&mut f, "type", "string", if p.tiles.is_some() { b"tiledimage" } else { b"scanlineimage" });
++        let (tw, th, levels) = p.tiles.unwrap_or((w, if p.comp == 3 { 16 } else { 1 }, false));
++        if p.tiles.is_some() {
++            attr(&mut f, "tiles", "tiledesc", &[&tw.to_le_bytes()[..], &th.to_le_bytes(), &[u8::from(levels)]].concat());
++        }
++        f.push(0);
++        for level in 0..if levels { w.max(h).ilog2() as i32 + 1 } else { 1 } {
++            let (w, h) = ((w >> level).max(1), (h >> level).max(1));
++            for (ty, tx) in (0..(h + th - 1) / th).flat_map(|ty| (0..(w + tw - 1) / tw).map(move |tx| (ty, tx))) {
++                let mut raw = Vec::new();
++                for y in ty * th..((ty + 1) * th).min(h) {
++                    for (c, (_, t)) in p.chans.iter().enumerate() {
++                        (tx * tw..((tx + 1) * tw).min(w)).for_each(|x| put_sample(&mut raw, *t, if level == 0 { (p.value)(c, x, y) } else { 9.0 }));
++                    }
++                }
++                let mut block = if multi { (n as i32).to_le_bytes().to_vec() } else { Vec::new() };
++                let place = if p.tiles.is_some() { vec![tx, ty, level, level] } else { vec![ty * th] };
++                block.extend(place.iter().flat_map(|v| v.to_le_bytes()));
++                let packed = pack(p.comp, raw);
++                block.extend((packed.len() as u32).to_le_bytes());
++                block.extend(packed);
++                blocks.push(block);
++            }
++        }
++    }
++    if multi {
++        f.push(0);
++    }
++    let table = f.len();
++    f.resize(table + blocks.len() * 8, 0);
++    for (i, block) in blocks.iter().enumerate().rev() {
++        let at = f.len() as u64;
++        f[table + i * 8..][..8].copy_from_slice(&at.to_le_bytes());
++        f.extend_from_slice(block);
++    }
++    f
++}
++
++/// Tiled files, with smaller levels or without, and a file of several parts, which shows the one
++/// holding the main picture.
++#[test]
++fn tiled_and_multi_part_files_show_their_main_picture() {
++    let want = decode("w.exr", &parts_file(&[BEAUTY])).unwrap();
++    let px = floats(&want);
++    assert_eq!(&px[(17 * 37 + 20) * 4..][..4], &[pattern(3, 20, 17), pattern(2, 20, 17), pattern(1, 20, 17), pattern(0, 20, 17)]);
++    for comp in [0, 1, 2, 3] {
++        for tiles in [None, Some((16, 16, false)), Some((5, 64, false)), Some((16, 8, true))] {
++            let beauty = Part { comp, tiles, ..BEAUTY };
++            for parts in [&[beauty][..], &[DEPTH, beauty], &[beauty, DEPTH]] {
++                let f = parts_file(parts);
++                let what = format!("compression {comp}, tiles {tiles:?}, {} parts", parts.len());
++                assert_eq!(geometry("m.exr", &f).map(|(w, h, _)| (w, h)), Some((37, 23)), "{what}");
++                let d = decode("m.exr", &f).unwrap_or_else(|e| panic!("{what}: {e}"));
++                assert_eq!(d.pixel_format, "RGBA 16-bit float", "{what}");
++                assert!(floats(&d) == px, "{what}");
++            }
++        }
++    }
++}
++
++/// A tiled data window that hangs over every side of the display window, and one inside it.
++#[test]
++fn tiles_are_cut_to_the_display_window() {
++    let tiled = parts_file(&[Part { tiles: Some((8, 8, false)), ..BEAUTY }]);
++    let whole = floats(&decode("t.exr", &tiled).unwrap()).to_vec();
++    for (x0, y0, x1, y1) in [(3, 9, 30, 20), (-4, -5, 40, 25), (36, 22, 36, 22), (40, 0, 50, 5)] {
++        let at = tiled.windows(13).position(|w| w == b"displayWindow").unwrap() + 13 + 1 + 6 + 4;
++        let mut f = tiled.clone();
++        f[at..at + 16].copy_from_slice(&box2i([x0, y0, x1, y1]));
++        let d = decode("t.exr", &f).unwrap();
++        for (i, p) in floats(&d).as_chunks::<4>().0.iter().enumerate() {
++            let (x, y) = (x0 + i as i32 % (x1 - x0 + 1), y0 + i as i32 / (x1 - x0 + 1));
++            let inside = (0..37).contains(&x) && (0..23).contains(&y);
++            let want = if inside { &whole[(y * 37 + x) as usize * 4..][..4] } else { &[0.0; 4][..] };
++            assert_eq!(&p[..], want, "({x}, {y}) of {:?}", (x0, y0, x1, y1));
++        }
++    }
++}
+diff --git a/crates/media/src/still/refused.rs b/crates/media/src/still/refused.rs
+index 721c924e74d3a02ae157ae8e2d40068c64972214..01158ac648192b0f2d8f7affb462377afe05a070 100644
+--- a/crates/media/src/still/refused.rs
++++ b/crates/media/src/still/refused.rs
+@@ -1,11 +1,11 @@
+-//! Picture formats this build recognises only to refuse them by name: OpenEXR and JPEG XL. The check runs before every
++//! Picture formats this build recognises only to refuse them by name: JPEG XL. The check runs before every
+ //! opener.
+ 
+ use crate::{MediaError, Result};
+ 
+ /// The file extensions of these formats, lower case. No picker lists them. A numbered file of one still names an image
+ /// sequence ([`crate::sequence::Numbered`]), so a project saved with one says why it doesn't open.
+-pub const EXTENSIONS: &[&str] = &["exr", "jxl"];
++pub const EXTENSIONS: &[&str] = &["jxl"];
+ 
+ /// Refuse `bytes` (the file `name`, or its first part) when they start like one of these formats.
+ pub fn check(name: &str, bytes: &[u8]) -> Result<()> {
+@@ -17,9 +17,6 @@ pub fn check(name: &str, bytes: &[u8]) -> Result<()> {
+ 
+ /// The name of the refused format `bytes` start like.
+ pub(super) fn format_name(bytes: &[u8]) -> Option<&'static str> {
+-    if bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
+-        return Some("OpenEXR");
+-    }
+     // a bare codestream, or one in a box file
+     if bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+         return Some("JPEG XL");
+@@ -35,11 +32,8 @@ mod tests {
+ 
+     #[test]
+     fn refused_formats_are_named_wherever_they_open() {
+-        let cases: [(&str, Vec<u8>, &str); 3] = [
+-            ("a_0001.exr", vec![0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0], "OpenEXR"),
+-            ("a_0001.jxl", vec![0xff, 0x0a, 0, 0], "JPEG XL"),
+-            ("a_0001.jxl", b"\0\0\0\x0cJXL \r\n\x87\n".to_vec(), "JPEG XL"),
+-        ];
++        let cases: [(&str, Vec<u8>, &str); 2] =
++            [("a_0001.jxl", vec![0xff, 0x0a, 0, 0], "JPEG XL"), ("a_0001.jxl", b"\0\0\0\x0cJXL \r\n\x87\n".to_vec(), "JPEG XL")];
+         for (name, bytes, format) in cases {
+             let opened = crate::open_bytes(name, bytes.clone().into(), &[]).err().expect(name).to_string();
+             assert!(opened.contains(&format!("{format} files are not supported")), "{name}: {opened}");
+diff --git a/crates/media/tests/it/exr_oracle.rs b/crates/media/tests/it/exr_oracle.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eebd720faccc293418f4fb04ab9e814d12351690
+--- /dev/null
++++ b/crates/media/tests/it/exr_oracle.rs
+@@ -0,0 +1,143 @@
++//! OpenEXR stills and sequences against ffmpeg (an external test oracle): ffmpeg writes EXR files in
++//! every layout its encoder has (RGB, RGBA, luminance; half and float; no, RLE, ZIPS and ZIP
++//! compression) and our decode must give exactly the floats ffmpeg's decoder gives.
++
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use filmcraft_frame::PixelData;
++use filmcraft_media::sequence::{ImageSequenceSource, Numbered, sequence_frames};
++use filmcraft_media::{FrameRequest, MediaKind, MediaSource};
++use filmcraft_time::{FrameRate, Tick};
++
++const W: usize = 95; // odd, so nothing lines up by accident
++const H: usize = 63;
++
++fn dir() -> PathBuf {
++    filmcraft_testkit::fixtures::fixtures_dir("media/exr")
++}
++
++/// The filter making a 95×63 picture, translucent when `alpha`.
++fn filter(alpha: bool) -> String {
++    let a = if alpha { ",format=gbrapf32le,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='(X*2+Y)/250'" } else { "" };
++    format!("scale={W}:{H}{a}")
++}
++
++/// One EXR still written by ffmpeg (cached across runs).
++fn fixture(ff: &Path, pix_fmt: &str, format: &str, compression: &str) -> Option<PathBuf> {
++    let out = dir().join(format!("{pix_fmt}_{format}_{compression}.exr"));
++    let vf = filter(pix_fmt.starts_with("gbrap"));
++    filmcraft_testkit::fixtures::generate(&out, |tmp| {
++        std::process::Command::new(ff)
++            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64", "-frames:v", "1", "-vf", &vf, "-pix_fmt", pix_fmt])
++            .args(["-compression", compression, "-format", format])
++            .arg(tmp)
++            .status()
++            .is_ok_and(|s| s.success())
++    })
++}
++
++/// A half float's value, computed arithmetically (independent of the decoder's bit manipulation).
++fn f16_value(h: u16) -> f32 {
++    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
++    let (e, m) = (i32::from((h >> 10) & 0x1F), f32::from(h & 0x3FF));
++    sign * if e == 0 { m * 2f32.powi(-24) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
++}
++
++/// ffmpeg's decode of `file` as planar floats in `pix_fmt` (32-bit, or the 16-bit variant ffmpeg
++/// decodes half files to natively when `half`: its conversion to 32 bits is not exact), as
++/// interleaved RGBA.
++fn ffmpeg_rgba(ff: &Path, file: &Path, pix_fmt: &str, half: bool) -> Vec<f32> {
++    let fmt = if half { pix_fmt.replace("f32", "f16") } else { pix_fmt.to_string() };
++    let out = std::process::Command::new(ff).args(["-v", "error", "-i"]).arg(file).args(["-f", "rawvideo", "-pix_fmt", &fmt, "-"]).output().unwrap();
++    assert!(out.status.success(), "ffmpeg decode of {}", file.display());
++    let v: Vec<f32> = if half {
++        out.stdout.as_chunks::<2>().0.iter().map(|b| f16_value(u16::from_le_bytes(*b))).collect()
++    } else {
++        out.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
++    };
++    let n = W * H;
++    let plane = |k: usize| &v[k * n..(k + 1) * n];
++    (0..n)
++        .flat_map(|i| match pix_fmt {
++            "grayf32le" => [plane(0)[i], plane(0)[i], plane(0)[i], 1.0],
++            "gbrpf32le" => [plane(2)[i], plane(0)[i], plane(1)[i], 1.0],
++            _ => [plane(2)[i], plane(0)[i], plane(1)[i], plane(3)[i]],
++        })
++        .collect()
++}
++
++fn floats(f: &filmcraft_frame::VideoFrame) -> Vec<f32> {
++    match &f.data {
++        PixelData::RgbaF32(p) => p.to_vec(),
++        _ => panic!("EXR frames are float"),
++    }
++}
++
++fn max_diff(a: &[f32], b: &[f32]) -> f32 {
++    assert_eq!(a.len(), b.len());
++    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max)
++}
++
++#[test]
++fn exr_stills_match_ffmpeg() {
++    let ff = filmcraft_testkit::require_ffmpeg!();
++    for pix_fmt in ["gbrpf32le", "gbrapf32le", "grayf32le"] {
++        for format in ["float", "half"] {
++            for compression in ["none", "rle", "zip1", "zip16"] {
++                let name = format!("{pix_fmt} {format} {compression}");
++                let Some(f) = fixture(&ff, pix_fmt, format, compression) else {
++                    eprintln!("SKIPPED: ffmpeg cannot write {name}");
++                    continue;
++                };
++                let src = filmcraft_media::open_bytes("still.exr", std::fs::read(&f).unwrap().into(), &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
++                assert_eq!(src.info().kind, MediaKind::Still, "{name}");
++                let v = src.info().video.clone().unwrap();
++                assert_eq!((v.width as usize, v.height as usize), (W, H), "{name}");
++                assert_eq!(v.has_alpha, pix_fmt == "gbrapf32le", "{name}");
++                let ours = floats(&src.video_frame(FrameRequest::full(Tick(0))).unwrap());
++                let d = max_diff(&ours, &ffmpeg_rgba(&ff, &f, pix_fmt, format == "half"));
++                assert_eq!(d, 0.0, "{name}: differs by {d}");
++                eprintln!("{name}: max diff {d}");
++            }
++        }
++    }
++}
++
++#[test]
++fn exr_sequence_plays_linear_float_frames() {
++    let ff = filmcraft_testkit::require_ffmpeg!();
++    let d = dir().join("seq_v1");
++    let last = d.join("img_0003.exr");
++    if !last.exists() {
++        let tmp = filmcraft_testkit::fixtures::temp_path(&d);
++        std::fs::create_dir_all(&tmp).unwrap();
++        let ok = std::process::Command::new(&ff)
++            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25", "-frames:v", "3", "-vf", &filter(true)])
++            .args(["-pix_fmt", "gbrapf32le", "-compression", "zip16", "-format", "half", "-f", "image2"])
++            .arg(tmp.join("img_%04d.exr"))
++            .status()
++            .is_ok_and(|s| s.success());
++        if !ok || std::fs::rename(&tmp, &d).is_err() {
++            let _ = std::fs::remove_dir_all(&tmp);
++        }
++        if !last.exists() {
++            eprintln!("SKIPPED: ffmpeg cannot write an EXR sequence");
++            return;
++        }
++    }
++    let first = d.join("img_0001.exr").to_string_lossy().to_string();
++    let names: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
++    let frames = sequence_frames(&Numbered::parse(&first).unwrap(), &names);
++    let src = ImageSequenceSource::new("img_0001", frames, FrameRate::FPS_25, Arc::new(|p: &str| std::fs::read(p))).unwrap();
++    assert_eq!(src.info().kind, MediaKind::ImageSequence);
++    assert_eq!(src.frame_count(), 3);
++    let v = src.info().video.clone().unwrap();
++    assert_eq!((v.codec.as_str(), v.pixel_format.as_str(), v.has_alpha), ("EXR sequence", "RGBA 16-bit float", true));
++    assert_eq!(v.color.transfer, filmcraft_color::Transfer::Linear);
++    for i in [2, 0, 1] {
++        let ours = floats(&src.video_frame(FrameRequest::full(FrameRate::FPS_25.tick_of(i))).unwrap());
++        let want = ffmpeg_rgba(&ff, &d.join(format!("img_{:04}.exr", i + 1)), "gbrapf32le", true);
++        assert!(max_diff(&ours, &want) == 0.0, "frame {i}");
++    }
++}
+diff --git a/crates/media/tests/it/main.rs b/crates/media/tests/it/main.rs
+index ece9d2990da2fa0fadb77c559f04106d433daf9a..70250e1b0f7831c8a6d26f27b69bacf263dbac8e 100644
+--- a/crates/media/tests/it/main.rs
++++ b/crates/media/tests/it/main.rs
+@@ -1,3 +1,4 @@
++mod exr_oracle;
+ mod hdr_oracle;
+ mod still_limits;
+ mod tiff_ycbcr;
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 9caa7e008a9184a8a3ae432f540c04c7fae24f36..f49be8ce13e43045c55786823d142236ddc1c796 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -2,7 +2,7 @@
+ //! raw file would hold the window for a second or more.
+ 
+ use filmcraft_engine::system_photos::{self, Opening};
+-use filmcraft_media::still::system::TEXTS;
++use filmcraft_media::still::{exr::NO_COMPRESSION, system::TEXTS};
+ 
+ use crate::FilmcraftApp;
+ 
+@@ -36,9 +36,10 @@ impl FilmcraftApp {
+     }
+ }
+ 
+-/// A message of the engine's, with what it says about the system's photos in the interface's language.
++/// A message of the engine's, with what it says about the system's photos and OpenEXR files in the interface's language.
+ pub(crate) fn translated(message: String) -> String {
+-    TEXTS.iter().fold(message, |message, text| if message.contains(text) { message.replace(text, crate::i18n::t(text)) } else { message })
++    let texts = TEXTS.iter().chain([&NO_COMPRESSION]);
++    texts.fold(message, |message, text| if message.contains(text) { message.replace(text, crate::i18n::t(text)) } else { message })
+ }
+ 
+ #[cfg(test)]
+@@ -88,6 +89,8 @@ mod tests {
+             let shown = translated(format!("a.dng: {text} (why)"));
+             assert!(shown.starts_with("a.dng: ") && !shown.contains(text), "{shown}");
+         }
++        let shown = translated(format!("a.exr: PIZ {NO_COMPRESSION}"));
++        assert!(shown.starts_with("a.exr: PIZ ") && !shown.contains(NO_COMPRESSION), "{shown}");
+         assert_eq!(translated("a.png: no such file".into()), "a.png: no such file");
+         set_lang(&ctx, code_lang("en").unwrap());
+     }
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 1807c067a68f4fc7dbfb8e178f1d91679ecf94a3..bec298e0aa8cea9e4bf5ef8cafa42e68f0edcb34 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5041,5 +5041,6 @@
+ 	the picture is too large to open.	그림이 너무 커서 열 수 없습니다.
+ 	opened as the preview its camera saved in it, which may be smaller than the photo, because the system can't open the raw photo	운영체제가 이 RAW 사진을 열지 못해, 카메라가 저장해 둔 미리보기로 열었습니다(원본보다 작을 수 있음)
+ 	(camera preview)	(카메라 미리보기)
++	compression in OpenEXR files is not supported in this version; save the file again with ZIP compression or none	압축을 쓴 OpenEXR 파일은 이 버전에서 열 수 없습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.
+ 	Opening photos	사진 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index 79d592bbc6a6995390e6ee33e41a333bd3638207..275c78e89aa73ef7d85696424a9d6307fe7bfb47 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -525,6 +525,7 @@ fn settings_rows(list: &[filmcraft_engine::settings::Row], out: &mut Vec<String>
+ fn dynamic_names() -> Vec<String> {
+     let mut out = Vec::new();
+     filmcraft_media::still::system::TEXTS.iter().for_each(|t| push(&mut out, t));
++    push(&mut out, filmcraft_media::still::exr::NO_COMPRESSION);
+     push(&mut out, filmcraft_engine::system_photos::JOB_LABEL);
+     for c in filmcraft_engine::settings::categories() {
+         push(&mut out, c.title);
+diff --git a/vendor/exr/Cargo.toml b/vendor/exr/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba080326af6c2b0dcda8698d2d1e78aed3a2a7fb
+--- /dev/null
++++ b/vendor/exr/Cargo.toml
+@@ -0,0 +1,28 @@
++# Filmvisor's copy of the crate exr 1.74.3 (https://github.com/johannesvollmer/exrs, crates.io sha256
++# cb29d0be702adf92c645d9b2f93472906ba83d400e59f98adb3770ce5c18c2f6), BSD-3-Clause (LICENSE.md here is
++# its file: the OpenEXR project's notice and the exrs project's).
++#
++# A copy, because that crate has no features that leave a compression out. It reads headers and the
++# blocks of four lossless compressions: none, RLE, ZIPS and ZIP. Taken out: the code and the tables of
++# PIZ, PXR24, B44, B44A, DWAA and DWAB (only their names and lines per block are left, to refuse such a
++# file by name), all writing, the image module and the block reader, deep blocks, and the attributes
++# that don't lay out a picture. Dependencies: flate2 inflates instead of zune-inflate, the standard
++# library reads the numbers instead of lebe and bit_field.
++#
++# Changed: a scan-line block must start at the first line of a block; a block's largest size is cut to
++# the layer and can't overflow; a chunk that declares more bytes than the file holds no longer sets
++# them all aside; RLE stops at the size it expects; the scratch buffer kept per thread stays small.
++# What it lists in src/ is otherwise the crate's own code (its CRLF line ends are LF here).
++[package]
++name = "filmvisor-exr"
++description = "OpenEXR headers and losslessly compressed blocks (none, RLE, ZIPS, ZIP), read only."
++version = "0.1.0"
++edition = "2018"
++license = "BSD-3-Clause"
++rust-version.workspace = true
++repository = "https://github.com/johannesvollmer/exrs"
++publish = false
++
++[dependencies]
++flate2 = "1"
++smallvec = "1"
+diff --git a/vendor/exr/LICENSE.md b/vendor/exr/LICENSE.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d448702eaa75234c4714c7806e08b3d03cf3351
+--- /dev/null
++++ b/vendor/exr/LICENSE.md
+@@ -0,0 +1,33 @@
++# Licenses
++
++This Rust implementation of the OpenEXR image format
++and the exrs crate are not affiliated with the 
++[OpenEXR project](https://www.openexr.com/) or the 
++[ACADEMY SOFTWARE FOUNDATION](https://www.aswf.io/).
++
++
++## The OpenEXR Image Format: [BSD-3-Clause](https://github.com/AcademySoftwareFoundation/openexr/blob/master/LICENSE.md)
++Copyright (c) Contributors to the OpenEXR Project. All rights reserved.
++
++Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
++
++3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++## The `exrs` Project, and independent Rust implementation of the official OpenEXR Image Format: Also [BSD-3-Clause](https://github.com/AcademySoftwareFoundation/openexr/blob/master/LICENSE.md)
++Copyright (c) Contributors to the exrs Project. All rights reserved.
++
++Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
++
++3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+\ No newline at end of file
+diff --git a/vendor/exr/src/block/chunk.rs b/vendor/exr/src/block/chunk.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..41a1bb931c08ed28ea3e0b90f7081b352ec4ab97
+--- /dev/null
++++ b/vendor/exr/src/block/chunk.rs
+@@ -0,0 +1,211 @@
++//! Read already compressed pixel data blocks.
++//! Does not include the process of decompression.
++
++use crate::{
++    error::{i32_to_usize, usize_to_i32, Error, Result},
++    io::*,
++    math::Vec2,
++    meta::{attribute::IntegerBounds, calculate_block_size, BlockDescription, MetaData},
++};
++
++/// Most bytes of a chunk set aside before they are read, so that a chunk
++/// declaring more than the file holds costs no more than this.
++// Filmvisor: it was the largest size the header allows
++const SOFT_MAX: usize = 1 << 20;
++
++/// A generic block of pixel information.
++///
++/// Contains pixel data and an index to the corresponding header.
++/// All pixel data in a file is split into a list of chunks.
++/// Also contains positioning information that locates this
++/// data block in the referenced layer.
++#[derive(Debug, Clone)]
++pub struct Chunk {
++    /// The index of the layer that the block belongs to.
++    /// This is required as the pixel data can appear in any order in a file.
++    // PDF says u64, but source code seems to be i32
++    pub layer_index: usize,
++
++    /// The compressed pixel contents.
++    /// This data is compressed and in little-endian format.
++    pub compressed_block: CompressedBlock,
++}
++
++/// The raw, possibly compressed pixel data of a file.
++///
++/// Each layer in a file can have a different type.
++/// Also contains positioning information that locates this
++/// data block in the corresponding layer.
++/// Exists inside a `Chunk`.
++#[derive(Debug, Clone)]
++pub enum CompressedBlock {
++    /// Scan line blocks of flat data.
++    ScanLine(CompressedScanLineBlock),
++
++    /// Tiles of flat data.
++    Tile(CompressedTileBlock),
++}
++
++/// A `Block` of possibly compressed flat scan lines.
++/// Corresponds to type attribute `scanlineimage`.
++#[derive(Debug, Clone)]
++pub struct CompressedScanLineBlock {
++    /// The block's y coordinate is the pixel space y coordinate of the top scan
++    /// line in the block. The top scan line block in the image is aligned
++    /// with the top edge of the data window.
++    pub y_coordinate: i32,
++
++    /// One or more scan lines may be stored together as a scan line block.
++    /// The number of scan lines per block depends on how the pixel data are
++    /// compressed. For each line in the tile, for each channel, the row
++    /// values are contiguous. This data is compressed and in little-endian
++    /// format.
++    pub compressed_pixels_le: Vec<u8>,
++}
++
++/// This `Block` is a tile of flat (non-deep) data.
++/// Corresponds to type attribute `tiledimage`.
++#[derive(Debug, Clone)]
++pub struct CompressedTileBlock {
++    /// The tile location.
++    pub coordinates: TileCoordinates,
++
++    /// One or more scan lines may be stored together as a scan line block.
++    /// The number of scan lines per block depends on how the pixel data are
++    /// compressed. For each line in the tile, for each channel, the row
++    /// values are contiguous. This data is compressed and in little-endian
++    /// format.
++    pub compressed_pixels_le: Vec<u8>,
++}
++
++/// Indicates the position and resolution level of a `TileBlock`.
++#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
++pub struct TileCoordinates {
++    /// Index of the tile, not pixel position.
++    pub tile_index: Vec2<usize>,
++
++    /// Index of the Mip/Rip level.
++    pub level_index: Vec2<usize>,
++}
++
++impl TileCoordinates {
++    /// Read the value without validating.
++    pub fn read(read: &mut impl Read) -> Result<Self> {
++        let tile_x = i32::read_le(read)?;
++        let tile_y = i32::read_le(read)?;
++
++        let level_x = i32::read_le(read)?;
++        let level_y = i32::read_le(read)?;
++
++        if level_x > 31 || level_y > 31 {
++            // there can be at most 31 levels, because the largest level would
++            // have a size of 2^31, which exceeds the maximum 32-bit
++            // integer value.
++            return Err(Error::invalid("level index exceeding integer maximum"));
++        }
++
++        Ok(Self {
++            tile_index: Vec2(tile_x, tile_y).to_usize("tile coordinate index")?,
++            level_index: Vec2(level_x, level_y).to_usize("tile coordinate level")?,
++        })
++    }
++
++    /// The indices which can be used to index into the arrays of a data window.
++    /// These coordinates are only valid inside the corresponding one header.
++    /// Will start at 0 and always be positive.
++    pub fn to_data_indices(
++        &self,
++        tile_size: Vec2<usize>,
++        max: Vec2<usize>,
++    ) -> Result<IntegerBounds> {
++        let x = self.tile_index.x() * tile_size.width();
++        let y = self.tile_index.y() * tile_size.height();
++
++        if x >= max.x() || y >= max.y() {
++            Err(Error::invalid("tile index"))
++        } else {
++            Ok(IntegerBounds {
++                position: Vec2(usize_to_i32(x, "tile x")?, usize_to_i32(y, "tile y")?),
++                size: Vec2(
++                    calculate_block_size(max.x(), tile_size.width(), x)?,
++                    calculate_block_size(max.y(), tile_size.height(), y)?,
++                ),
++            })
++        }
++    }
++}
++
++impl CompressedScanLineBlock {
++    /// Read the value without validating.
++    pub fn read(read: &mut impl Read, max_block_byte_size: usize) -> Result<Self> {
++        let y_coordinate = i32::read_le(read)?;
++        let compressed_pixels_le = u8::read_i32_sized_vec_le(
++            read,
++            SOFT_MAX,
++            Some(max_block_byte_size),
++            "scan line block sample count",
++        )?;
++        Ok(Self {
++            y_coordinate,
++            compressed_pixels_le,
++        })
++    }
++}
++
++impl CompressedTileBlock {
++    /// Read the value without validating.
++    pub fn read(read: &mut impl Read, max_block_byte_size: usize) -> Result<Self> {
++        let coordinates = TileCoordinates::read(read)?;
++        let compressed_pixels_le = u8::read_i32_sized_vec_le(
++            read,
++            SOFT_MAX,
++            Some(max_block_byte_size),
++            "tile block sample count",
++        )?;
++        Ok(Self {
++            coordinates,
++            compressed_pixels_le,
++        })
++    }
++}
++
++impl Chunk {
++    /// Read the value without validating.
++    pub fn read(read: &mut impl Read, meta_data: &MetaData) -> Result<Self> {
++        let layer_number = i32_to_usize(
++            if meta_data.requirements.is_multilayer() {
++                i32::read_le(read)?
++            }
++            // documentation says u64, but is i32
++            else {
++                0_i32
++            }, // reference the first header for single-layer images
++            "chunk data part number",
++        )?;
++
++        if layer_number >= meta_data.headers.len() {
++            return Err(Error::invalid("chunk data part number"));
++        }
++
++        let header = &meta_data.headers[layer_number];
++        let max_block_byte_size = header.max_block_byte_size();
++
++        if header.deep {
++            return Err(Error::unsupported("deep data not supported yet"));
++        }
++
++        let chunk = Self {
++            layer_index: layer_number,
++            compressed_block: match header.blocks {
++                BlockDescription::ScanLines => CompressedBlock::ScanLine(
++                    CompressedScanLineBlock::read(read, max_block_byte_size)?,
++                ),
++                BlockDescription::Tiles(_) => {
++                    CompressedBlock::Tile(CompressedTileBlock::read(read, max_block_byte_size)?)
++                }
++            },
++        };
++
++        Ok(chunk)
++    }
++}
+diff --git a/vendor/exr/src/block/mod.rs b/vendor/exr/src/block/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b67eab71d9d48ea372a1231e9e270a285a075e6
+--- /dev/null
++++ b/vendor/exr/src/block/mod.rs
+@@ -0,0 +1,88 @@
++//! Handle compressed and uncompressed pixel byte blocks.
++
++pub mod chunk;
++
++use crate::{
++    block::chunk::{Chunk, CompressedBlock, CompressedScanLineBlock, CompressedTileBlock},
++    compression::ByteVec,
++    error::{Error, Result},
++    math::Vec2,
++    meta::{header::Header, MetaData},
++};
++
++/// Specifies where a block of pixel data should be placed in the actual image.
++/// This is a globally unique identifier which
++/// includes the layer, level index, and pixel location.
++#[derive(Clone, Copy, Eq, Hash, PartialEq, Debug)]
++pub struct BlockIndex {
++    /// Index of the layer.
++    pub layer: usize,
++
++    /// Index of the top left pixel from the block within the data window.
++    pub pixel_position: Vec2<usize>,
++
++    /// Number of pixels in this block, extending to the right and downwards.
++    /// Stays the same across all resolution levels.
++    pub pixel_size: Vec2<usize>,
++
++    /// Index of the mip or rip level in the image.
++    pub level: Vec2<usize>,
++}
++
++/// Contains a block of pixel data and where that data should be placed in the
++/// actual image.
++#[derive(Clone, Eq, PartialEq, Debug)]
++pub struct UncompressedBlock {
++    /// Location of the data inside the image.
++    pub index: BlockIndex,
++
++    /// Uncompressed pixel values of the whole block.
++    /// One or more scan lines may be stored together as a scan line block.
++    /// This byte vector contains all pixel rows, one after another.
++    /// For each line in the tile, for each channel, the row values are
++    /// contiguous. Stores all samples of the first channel, then all
++    /// samples of the second channel, and so on. This data is in
++    /// little-endian format.
++    pub data: ByteVec,
++}
++
++impl UncompressedBlock {
++    /// Decompress the possibly compressed chunk and returns an
++    /// `UncompressedBlock`.
++    // for uncompressed data, the ByteVec in the chunk is moved all the way
++    #[inline]
++    pub fn decompress_chunk(chunk: Chunk, meta_data: &MetaData) -> Result<Self> {
++        let header: &Header = meta_data
++            .headers
++            .get(chunk.layer_index)
++            .ok_or_else(|| Error::invalid("chunk layer index"))?;
++
++        let tile_data_indices = header.get_block_data_indices(&chunk.compressed_block)?;
++        let absolute_indices = header.get_absolute_block_pixel_coordinates(tile_data_indices)?;
++
++        absolute_indices.validate(Some(header.layer_size))?;
++
++        match chunk.compressed_block {
++            CompressedBlock::Tile(CompressedTileBlock {
++                compressed_pixels_le,
++                ..
++            })
++            | CompressedBlock::ScanLine(CompressedScanLineBlock {
++                compressed_pixels_le,
++                ..
++            }) => Ok(Self {
++                data: header.compression.decompress_image_section_from_le(
++                    header,
++                    compressed_pixels_le,
++                    absolute_indices,
++                )?,
++                index: BlockIndex {
++                    layer: chunk.layer_index,
++                    pixel_position: absolute_indices.position.to_usize("data indices start")?,
++                    level: tile_data_indices.level_index,
++                    pixel_size: absolute_indices.size,
++                },
++            }),
++        }
++    }
++}
+diff --git a/vendor/exr/src/compression/mod.rs b/vendor/exr/src/compression/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..acba50cfd9dd03aad4bb883216f16968286f61e6
+--- /dev/null
++++ b/vendor/exr/src/compression/mod.rs
+@@ -0,0 +1,248 @@
++//! Contains the compression attribute definition
++//! and methods to decompress data.
++
++mod rle;
++mod zip;
++
++use crate::{
++    error::{Error, Result},
++    meta::{attribute::IntegerBounds, header::Header},
++};
++
++/// A byte vector.
++pub type ByteVec = Vec<u8>;
++
++/// Specifies which compression method a layer uses.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Compression {
++    /// Uncompressed values.
++    Uncompressed,
++
++    /// Run lengths, line by line.
++    RLE,
++
++    /// A zlib stream for each line.
++    ZIP1,
++
++    /// A zlib stream for each block of 16 lines.
++    ZIP16,
++
++    // Filmvisor: from here on only the name, for a refusal that says it, and
++    // the lines of a block, for the size of the offset table.
++    /// Not read here.
++    PIZ,
++
++    /// Not read here.
++    PXR24,
++
++    /// Not read here.
++    B44,
++
++    /// Not read here.
++    B44A,
++
++    /// Not read here.
++    DWAA,
++
++    /// Not read here.
++    DWAB,
++
++    /// Not read here.
++    HTJ2K32,
++
++    /// Not read here.
++    HTJ2K256,
++}
++
++impl Compression {
++    /// Whether `decompress_image_section_from_le` reads this method.
++    pub const fn is_read(self) -> bool {
++        matches!(self, Self::Uncompressed | Self::RLE | Self::ZIP1 | Self::ZIP16)
++    }
++
++    /// Decompress the image section from bytes of little-endian format,
++    /// returning little-endian format.
++    pub fn decompress_image_section_from_le(
++        self,
++        header: &Header,
++        compressed_le: ByteVec,
++        pixel_section: IntegerBounds,
++    ) -> Result<ByteVec> {
++        let max_tile_size = header.max_block_pixel_size();
++
++        assert!(
++            pixel_section.validate(Some(max_tile_size)).is_ok(),
++            "decompress tile coordinate bug"
++        );
++
++        let expected_byte_size = pixel_section.size.area() * header.channels.bytes_per_pixel; // FIXME this needs to account for subsampling anywhere
++
++        // note: always true where self == Uncompressed
++        if compressed_le.len() == expected_byte_size {
++            // the compressed data was larger than the raw data, so the small
++            // raw data has been written
++            Ok(compressed_le)
++        } else {
++            use self::Compression::*;
++            let bytes_le = match self {
++                Uncompressed => Ok(compressed_le),
++                ZIP16 | ZIP1 => zip::decompress_bytes(&compressed_le, expected_byte_size),
++                RLE => rle::decompress_bytes(&compressed_le, expected_byte_size),
++                _ => {
++                    return Err(Error::unsupported(format!(
++                        "yet unimplemented compression method: {self:?}"
++                    )));
++                }
++            };
++
++            // map all errors to compression errors
++            let bytes_le = bytes_le
++                .map_err(|error| Error::invalid(format!("compressed {self:?} data ({error})")))?;
++
++            if bytes_le.len() == expected_byte_size {
++                Ok(bytes_le)
++            } else {
++                Err(Error::invalid("decompressed data"))
++            }
++        }
++    }
++
++    /// For scan line images and deep scan line images, one or more scan lines
++    /// may be stored together as a scan line block. The number of scan
++    /// lines per block depends on how the pixel data are compressed.
++    pub const fn scan_lines_per_block(self) -> usize {
++        use self::Compression::*;
++        match self {
++            Uncompressed | RLE | ZIP1 => 1,
++            ZIP16 | PXR24 => 16,
++            PIZ | B44 | B44A | DWAA | HTJ2K32 => 32,
++            DWAB | HTJ2K256 => 256,
++        }
++    }
++}
++
++/// A collection of functions that undo the preparation of data for
++/// compression.
++mod optimize_bytes {
++    /// Integrate over all differences to the previous value in order to
++    /// reconstruct sample values.
++    pub fn differences_to_samples(buffer: &mut [u8]) {
++        // The naive implementation is very simple:
++        //
++        // for index in 1..buffer.len() {
++        //    buffer[index] = (buffer[index - 1] as i32 + buffer[index] as i32 -
++        // 128) as u8; }
++        //
++        // But we process elements in pairs to take advantage of
++        // instruction-level parallelism. When computations within a
++        // pair do not depend on each other, they can be processed in
++        // parallel. Since this function is responsible for a very large
++        // chunk of execution time, this tweak alone improves decoding
++        // performance of RLE images by 20%.
++        if let Some(first) = buffer.first() {
++            let mut previous = i16::from(*first);
++            for chunk in &mut buffer[1..].chunks_exact_mut(2) {
++                // no bounds checks here due to indices and chunk size being
++                // constant
++                let diff0 = i16::from(chunk[0]);
++                let diff1 = i16::from(chunk[1]);
++                // these two computations do not depend on each other, unlike in
++                // the naive version, so they can be executed by
++                // the CPU in parallel via instruction-level
++                // parallelism
++                let sample0 = (previous + diff0 - 128) as u8;
++                let sample1 = (previous + diff0 + diff1 - 128 * 2) as u8;
++                chunk[0] = sample0;
++                chunk[1] = sample1;
++                previous = i16::from(sample1);
++            }
++            // handle the remaining element at the end not processed by the loop
++            // over pairs, if present
++            for elem in &mut buffer[1..].chunks_exact_mut(2).into_remainder().iter_mut() {
++                let sample = (previous + i16::from(*elem) - 128) as u8;
++                *elem = sample;
++                previous = i16::from(sample);
++            }
++        }
++    }
++
++    use std::cell::Cell;
++    thread_local! {
++        // A buffer for reusing between invocations of interleaving and deinterleaving.
++        // Allocating memory is cheap, but zeroing or otherwise initializing it is not.
++        // Doing it hundreds of times (once per block) would be expensive.
++        // This optimization brings down the time spent in interleaving from 15% to 5%.
++        static SCRATCH_SPACE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
++    }
++
++    fn with_reused_buffer<F>(length: usize, mut func: F)
++    where
++        F: FnMut(&mut [u8]),
++    {
++        SCRATCH_SPACE.with(|scratch_space| {
++            // reuse a buffer if we've already initialized one
++            let mut buffer = scratch_space.take();
++            if buffer.len() < length {
++                // Efficiently create a zeroed Vec by requesting zeroed memory
++                // from the OS. This is slightly faster than a
++                // `memcpy()` plus `memset()` that would happen
++                // otherwise, but is not a big deal either way since it's not a
++                // hot codepath.
++                buffer = vec![0u8; length];
++            }
++
++            // call the function
++            func(&mut buffer[..length]);
++
++            // save the internal buffer for reuse
++            // Filmvisor: unless it is large, as a thread keeps it for good
++            if buffer.len() <= 1 << 20 {
++                scratch_space.set(buffer);
++            }
++        });
++    }
++
++    /// Interleave the bytes such that the second half of the array is every
++    /// other byte.
++    pub fn interleave_byte_blocks(separated: &mut [u8]) {
++        with_reused_buffer(separated.len(), |interleaved| {
++            // Split the two halves that we are going to interleave.
++            let (first_half, second_half) = separated.split_at((separated.len() + 1) / 2);
++            // The first half can be 1 byte longer than the second if the length
++            // of the input is odd, but the loop below only
++            // processes numbers in pairs. To handle it, preserve
++            // the last element of the first slice, to be handled
++            // after the loop.
++            let first_half_last = first_half.last();
++            // Truncate the first half to match the lenght of the second one;
++            // more optimizer-friendly
++            let first_half_iter = &first_half[..second_half.len()];
++
++            // Main loop that performs the interleaving
++            for ((first, second), interleaved) in
++                first_half_iter.iter().zip(second_half.iter()).zip(interleaved.chunks_exact_mut(2))
++            {
++                // The length of each chunk is known to be 2 at compile time,
++                // and each index is also a constant.
++                // This allows the compiler to remove the bounds checks.
++                interleaved[0] = *first;
++                interleaved[1] = *second;
++            }
++
++            // If the length of the slice was odd, restore the last element of
++            // the first half that we saved
++            if interleaved.len() % 2 == 1 {
++                if let Some(value) = first_half_last {
++                    // we can unwrap() here because we just checked that the
++                    // lenght is non-zero: `% 2 == 1` will
++                    // fail for zero
++                    *interleaved.last_mut().unwrap() = *value;
++                }
++            }
++
++            // write out the results
++            separated.copy_from_slice(interleaved);
++        });
++    }
++}
++
+diff --git a/vendor/exr/src/compression/rle.rs b/vendor/exr/src/compression/rle.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..954e954c161a0ba8be9c8435722e11e041448bb6
+--- /dev/null
++++ b/vendor/exr/src/compression/rle.rs
+@@ -0,0 +1,52 @@
++use super::{optimize_bytes::*, *};
++
++// inspired by  https://github.com/openexr/openexr/blob/master/OpenEXR/IlmImf/ImfRle.cpp
++
++pub fn decompress_bytes(compressed_le: &[u8], expected_byte_size: usize) -> Result<ByteVec> {
++    let mut decompressed_le = unpack_rle_tokens(compressed_le, expected_byte_size)?;
++    differences_to_samples(&mut decompressed_le);
++    interleave_byte_blocks(&mut decompressed_le);
++    Ok(decompressed_le)
++}
++
++fn unpack_rle_tokens(compressed_le: &[u8], expected_byte_size: usize) -> Result<ByteVec> {
++    let mut remaining_le = compressed_le;
++    let mut decompressed_le = Vec::with_capacity(expected_byte_size.min(8 * 2048));
++
++    // Filmvisor: `<`, not `!=`, which a last run past the expected size never met
++    while !remaining_le.is_empty() && decompressed_le.len() < expected_byte_size {
++        let count = take_1(&mut remaining_le)? as i8 as i32;
++
++        if count < 0 {
++            // take the next '-count' bytes as-is
++            let values = take_n(&mut remaining_le, -count as usize)?;
++            decompressed_le.extend_from_slice(values);
++        } else {
++            // repeat the next value 'count + 1' times
++            let value = take_1(&mut remaining_le)?;
++            decompressed_le.resize(decompressed_le.len() + (count as usize) + 1, value);
++        }
++    }
++
++    Ok(decompressed_le)
++}
++
++fn take_1(slice: &mut &[u8]) -> Result<u8> {
++    if !slice.is_empty() {
++        let result = slice[0];
++        *slice = &slice[1..];
++        Ok(result)
++    } else {
++        Err(Error::invalid("compressed data"))
++    }
++}
++
++fn take_n<'s>(slice: &mut &'s [u8], n: usize) -> Result<&'s [u8]> {
++    if n <= slice.len() {
++        let (front, back) = slice.split_at(n);
++        *slice = back;
++        Ok(front)
++    } else {
++        Err(Error::invalid("compressed data"))
++    }
++}
+diff --git a/vendor/exr/src/compression/zip.rs b/vendor/exr/src/compression/zip.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..df6809631da22f806a1949395649e387e749afcb
+--- /dev/null
++++ b/vendor/exr/src/compression/zip.rs
+@@ -0,0 +1,19 @@
++// see https://github.com/openexr/openexr/blob/master/OpenEXR/IlmImf/ImfCompressor.cpp
++
++use flate2::{Decompress, FlushDecompress, Status};
++
++use super::{optimize_bytes::*, *};
++
++// Filmvisor: with the inflater the application has already
++pub fn decompress_bytes(compressed_le: &[u8], expected_byte_size: usize) -> Result<ByteVec> {
++    let mut decompressed_le = vec![0; expected_byte_size];
++    let mut decoder = Decompress::new(true);
++    match decoder.decompress(compressed_le, &mut decompressed_le, FlushDecompress::Finish) {
++        Ok(Status::StreamEnd) if decoder.total_out() == expected_byte_size as u64 => {}
++        _ => return Err(Error::invalid("zlib-compressed data malformed")),
++    }
++
++    differences_to_samples(&mut decompressed_le);
++    interleave_byte_blocks(&mut decompressed_le);
++    Ok(decompressed_le)
++}
+diff --git a/vendor/exr/src/error.rs b/vendor/exr/src/error.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f701996f3dfaba4b3cbcaaad4ddb5720e57e310b
+--- /dev/null
++++ b/vendor/exr/src/error.rs
+@@ -0,0 +1,103 @@
++//! Error type definitions.
++
++pub use std::io::{Error as IoError, Result as IoResult};
++use std::{borrow::Cow, convert::TryFrom, error, fmt, io::ErrorKind, num::TryFromIntError};
++
++// Export types
++
++/// A result that may contain an exr error.
++pub type Result<T> = std::result::Result<T, Error>;
++
++/// A result that, if ok, contains nothing, and otherwise contains an exr error.
++pub type UnitResult = Result<()>;
++
++/// An error that may happen while reading or writing an exr file.
++/// Distinguishes between three types of errors:
++/// unsupported features, invalid data, and file system errors.
++#[derive(Debug)]
++pub enum Error {
++    /// The contents of the file are not supported by
++    /// this specific implementation of open exr,
++    /// even though the data may be valid.
++    NotSupported(Cow<'static, str>),
++
++    /// The contents of the image are contradicting or insufficient.
++    /// Also returned for `ErrorKind::UnexpectedEof` errors.
++    Invalid(Cow<'static, str>),
++
++    /// The underlying byte stream could not be read successfully,
++    /// probably due to file system related errors.
++    Io(IoError),
++}
++
++impl Error {
++    /// Create an error of the variant `Invalid`.
++    pub(crate) fn invalid(message: impl Into<Cow<'static, str>>) -> Self {
++        Error::Invalid(message.into())
++    }
++
++    /// Create an error of the variant `NotSupported`.
++    pub(crate) fn unsupported(message: impl Into<Cow<'static, str>>) -> Self {
++        Error::NotSupported(message.into())
++    }
++}
++
++/// Enable using the `?` operator on `std::io::Result`.
++impl From<IoError> for Error {
++    fn from(error: IoError) -> Self {
++        if error.kind() == ErrorKind::UnexpectedEof {
++            Error::invalid("reference to missing bytes")
++        } else {
++            Error::Io(error)
++        }
++    }
++}
++
++// TODO use `usize::try_from(x)?` everywhere
++// Note: This provides a generic error message for integer conversion failures.
++// For better error messages, prefer using `.map_err(|_|
++// Error::invalid(format!("specific context"))) instead of relying on this From
++// impl.
++impl From<TryFromIntError> for Error {
++    fn from(_: TryFromIntError) -> Self {
++        Error::invalid("integer conversion failed: value out of range")
++    }
++}
++
++impl error::Error for Error {
++    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
++        match *self {
++            Error::Io(ref err) => Some(err),
++            _ => None,
++        }
++    }
++}
++
++impl fmt::Display for Error {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Error::Io(err) => err.fmt(formatter),
++            Error::NotSupported(message) => write!(formatter, "not supported: {}", message),
++            Error::Invalid(message) => write!(formatter, "invalid: {}", message),
++        }
++    }
++}
++
++/// Typically used during decoding. Return error on invalid range.
++#[inline]
++pub(crate) fn i32_to_usize(value: i32, error_message: &'static str) -> Result<usize> {
++    usize::try_from(value).map_err(|_| {
++        if value < 0 {
++            Error::invalid(error_message)
++        } else {
++            Error::unsupported(error_message)
++        }
++    })
++}
++
++/// Typically used during encoding. Return error on invalid range.
++#[inline]
++pub(crate) fn usize_to_i32(value: usize, error_message: &'static str) -> Result<i32> {
++    i32::try_from(value).map_err(|_| Error::invalid(error_message))
++}
++
+diff --git a/vendor/exr/src/io.rs b/vendor/exr/src/io.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..348574d18b337e7fb777bca5d8df2bcbf5916d47
+--- /dev/null
++++ b/vendor/exr/src/io.rs
+@@ -0,0 +1,243 @@
++//! Specialized binary input.
++//! Uses the error handling for this crate.
++
++#![doc(hidden)]
++use std::convert::TryFrom;
++pub use std::io::Read;
++
++use smallvec::{Array, SmallVec};
++
++use crate::error::{Error, IoResult, Result, UnitResult};
++
++fn read_byte(read: &mut impl Read) -> IoResult<u8> {
++    let mut byte = [0; 1];
++    read.read_exact(&mut byte)?;
++    Ok(byte[0])
++}
++
++/// Peek a single byte without consuming it.
++#[derive(Debug)]
++pub struct PeekRead<T> {
++    /// Cannot be exposed as it will not contain peeked values anymore.
++    inner: T,
++
++    peeked: Option<IoResult<u8>>,
++}
++
++impl<T: Read> PeekRead<T> {
++    /// Wrap a reader to make it peekable.
++    #[inline]
++    pub const fn new(inner: T) -> Self {
++        Self {
++            inner,
++            peeked: None,
++        }
++    }
++
++    /// Read a single byte and return that without consuming it.
++    /// The next `read` call will include that byte.
++    #[inline]
++    pub fn peek_u8(&mut self) -> &IoResult<u8> {
++        self.peeked =
++            self.peeked.take().or_else(|| Some(read_byte(&mut self.inner)));
++        self.peeked.as_ref().unwrap() // unwrap cannot fail because we just set
++                                      // it
++    }
++
++    /// Skip a single byte if it equals the specified value.
++    /// Returns whether the value was found.
++    /// Consumes the peeked result if an error occurred.
++    #[inline]
++    pub fn skip_if_eq(&mut self, value: u8) -> IoResult<bool> {
++        match self.peek_u8() {
++            Ok(peeked) if *peeked == value => {
++                self.peeked = None; // consume the byte
++                Ok(true)
++            }
++
++            Ok(_) => Ok(false),
++
++            // return the error otherwise.
++            // unwrap is safe because this branch cannot be reached otherwise.
++            // we need to take() from self because io errors cannot be cloned.
++            Err(_) => Err(self.peeked.take().unwrap().err().unwrap()),
++        }
++    }
++}
++
++impl<T: Read> Read for PeekRead<T> {
++    fn read(&mut self, target_buffer: &mut [u8]) -> IoResult<usize> {
++        if target_buffer.is_empty() {
++            return Ok(0);
++        }
++
++        match self.peeked.take() {
++            None => self.inner.read(target_buffer),
++            Some(peeked) => {
++                target_buffer[0] = peeked?;
++
++                // indexing [1..] is safe because an empty buffer already
++                // returned ok
++                Ok(1 + self.inner.read(&mut target_buffer[1..])?)
++            }
++        }
++    }
++}
++
++/// Generic trait that defines common binary operations such as reading for this
++/// type.
++pub trait Data: Sized + Default + Clone {
++    /// Number of bytes this would consume in an exr file.
++    const BYTE_SIZE: usize = ::std::mem::size_of::<Self>();
++
++    /// Read a value of type `Self` from a little-endian source.
++    fn read_le(read: &mut impl Read) -> Result<Self>;
++
++    /// Read as many values of type `Self` as fit into the specified slice, from
++    /// a little-endian source. If the slice cannot be filled completely,
++    /// returns `Error::Invalid`.
++    fn read_slice_le(read: &mut impl Read, slice: &mut [Self]) -> UnitResult {
++        for value in slice {
++            *value = Self::read_le(read)?;
++        }
++        Ok(())
++    }
++
++    /// Read as many values of type `Self` as specified with `data_size`.
++    ///
++    /// This method will not allocate more memory than `soft_max` at once.
++    /// If `hard_max` is specified, it will never read any more than that.
++    /// Returns `Error::Invalid` if the reader does not contain the desired
++    /// number of elements. Reads from little-endian byte source.
++    #[inline]
++    fn read_vec_le(
++        read: &mut impl Read,
++        data_size: usize,
++        soft_max: usize,
++        hard_max: Option<usize>,
++        purpose: &'static str,
++    ) -> Result<Vec<Self>> {
++        if let Some(max) = hard_max {
++            if data_size > max {
++                return Err(Error::invalid(purpose));
++            }
++        }
++
++        let mut vec = Vec::with_capacity(data_size.min(soft_max));
++        Self::read_into_vec_le(read, &mut vec, data_size, soft_max, hard_max, purpose)?;
++        Ok(vec)
++    }
++
++    /// Read as many values of type `Self` as specified with `data_size` into
++    /// the provided vector.
++    ///
++    /// This method will not allocate more memory than `soft_max` at once.
++    /// If `hard_max` is specified, it will never read any more than that.
++    /// Returns `Error::Invalid` if reader does not contain the desired number
++    /// of elements.
++    #[inline]
++    fn read_into_vec_le(
++        read: &mut impl Read,
++        data: &mut impl ResizableVec<Self>,
++        data_size: usize,
++        soft_max: usize,
++        hard_max: Option<usize>,
++        purpose: &'static str,
++    ) -> UnitResult {
++        if let Some(max) = hard_max {
++            if data_size > max {
++                return Err(Error::invalid(purpose));
++            }
++        }
++
++        let soft_max = hard_max.unwrap_or(soft_max).min(soft_max);
++        let end = data.len() + data_size;
++
++        // do not allocate more than $chunks memory at once
++        // (most of the time, this loop will run only once)
++        while data.len() < end {
++            let chunk_start = data.len();
++            let chunk_end = (chunk_start + soft_max).min(data_size);
++
++            data.resize(chunk_end, Self::default());
++            Self::read_slice_le(read, &mut data.as_mut()[chunk_start..chunk_end])?;
++            // safe because of `min(data_size)`
++        }
++
++        Ok(())
++    }
++
++    /// Read the desired element count and then read that many items into a
++    /// vector.
++    ///
++    /// This method will not allocate more memory than `soft_max` at once.
++    /// If `hard_max` is specified, it will never read any more than that.
++    /// Returns `Error::Invalid` if reader does not contain the desired number
++    /// of elements.
++    #[inline]
++    fn read_i32_sized_vec_le(
++        read: &mut impl Read,
++        soft_max: usize,
++        hard_max: Option<usize>,
++        purpose: &'static str,
++    ) -> Result<Vec<Self>> {
++        let size = usize::try_from(i32::read_le(read)?)?;
++        Self::read_vec_le(read, size, soft_max, hard_max, purpose)
++    }
++}
++
++/// A unifying trait that is implemented for Vec and `SmallVec`,
++/// focused on resizing capabilities.
++pub trait ResizableVec<T>: AsMut<[T]> {
++    fn resize(&mut self, new_len: usize, value: T);
++    fn len(&self) -> usize;
++    fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++}
++
++impl<T: Clone> ResizableVec<T> for Vec<T> {
++    fn resize(&mut self, new_len: usize, value: T) {
++        Self::resize(self, new_len, value);
++    }
++
++    fn len(&self) -> usize {
++        Self::len(self)
++    }
++}
++
++impl<T: Clone, A: Array<Item = T>> ResizableVec<T> for SmallVec<A> {
++    fn resize(&mut self, new_len: usize, value: T) {
++        Self::resize(self, new_len, value);
++    }
++
++    fn len(&self) -> usize {
++        Self::len(self)
++    }
++}
++
++impl Data for u8 {
++    fn read_le(read: &mut impl Read) -> Result<Self> {
++        Ok(read_byte(read)?)
++    }
++
++    fn read_slice_le(read: &mut impl Read, slice: &mut [Self]) -> UnitResult {
++        Ok(read.read_exact(slice)?)
++    }
++}
++
++macro_rules! implement_data_for_primitive {
++    ($kind: ident) => {
++        impl Data for $kind {
++            #[inline]
++            fn read_le(read: &mut impl Read) -> Result<Self> {
++                let mut bytes = [0; ::std::mem::size_of::<Self>()];
++                read.read_exact(&mut bytes)?;
++                Ok(Self::from_le_bytes(bytes))
++            }
++        }
++    };
++}
++
++implement_data_for_primitive!(u32);
++implement_data_for_primitive!(i32);
+diff --git a/vendor/exr/src/lib.rs b/vendor/exr/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..92cf0b4c3574e77f41766ad76165b2d3e34631a7
+--- /dev/null
++++ b/vendor/exr/src/lib.rs
+@@ -0,0 +1,16 @@
++//! Reads the headers of an OpenEXR file, and the pixel blocks it stores uncompressed, as run lengths
++//! or as zlib streams. A cut copy: Cargo.toml says of what, and what was left out.
++
++#![forbid(unsafe_code)]
++// written to its own style, not the workspace's
++#![allow(clippy::all)]
++
++pub mod block;
++pub mod compression;
++pub mod error;
++pub mod io;
++pub mod math;
++pub mod meta;
++
++#[macro_use]
++extern crate smallvec;
+diff --git a/vendor/exr/src/math.rs b/vendor/exr/src/math.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9adaa69dbecb46975a6e361cc2a921deca89242a
+--- /dev/null
++++ b/vendor/exr/src/math.rs
+@@ -0,0 +1,199 @@
++// calculations inspired by
++// https://github.com/AcademySoftwareFoundation/openexr/blob/master/OpenEXR/IlmImf/ImfTiledMisc.cpp
++
++//! Simple math utilities.
++
++use std::{
++    convert::TryFrom,
++    fmt::Debug,
++    ops::{Add, Div, Sub},
++};
++
++use crate::error::{i32_to_usize, Result};
++
++/// Simple two-dimensional vector of any numerical type.
++/// Supports only few mathematical operations
++/// as this is used mainly as data struct.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
++pub struct Vec2<T>(pub T, pub T);
++
++impl<T> Vec2<T> {
++    /// Returns the vector with the maximum of either coordinates.
++    pub fn max(self, other: Self) -> Self
++    where
++        T: Ord,
++    {
++        Self(self.0.max(other.0), self.1.max(other.1))
++    }
++
++    /// Returns the vector with the minimum of either coordinates.
++    pub fn min(self, other: Self) -> Self
++    where
++        T: Ord,
++    {
++        Self(self.0.min(other.0), self.1.min(other.1))
++    }
++
++    /// Try to convert all components of this vector to a new type,
++    /// yielding either a vector of that new type, or an error.
++    pub fn try_from<S>(value: Vec2<S>) -> std::result::Result<Self, T::Error>
++    where
++        T: TryFrom<S>,
++    {
++        let x = T::try_from(value.0)?;
++        let y = T::try_from(value.1)?;
++        Ok(Self(x, y))
++    }
++
++    /// Seeing this vector as a dimension or size (width and height),
++    /// this returns the area that this dimensions contains (`width * height`).
++    #[inline]
++    pub fn area(self) -> T
++    where
++        T: std::ops::Mul<T, Output = T>,
++    {
++        self.0 * self.1
++    }
++
++    /// The first component of this 2D vector.
++    #[inline]
++    pub fn x(self) -> T {
++        self.0
++    }
++
++    /// The second component of this 2D vector.
++    #[inline]
++    pub fn y(self) -> T {
++        self.1
++    }
++
++    /// The first component of this 2D vector.
++    #[inline]
++    pub fn width(self) -> T {
++        self.0
++    }
++
++    /// The second component of this 2D vector.
++    #[inline]
++    pub fn height(self) -> T {
++        self.1
++    }
++}
++
++impl Vec2<i32> {
++    /// Try to convert to [`Vec2<usize>`], returning an error on negative
++    /// numbers.
++    pub fn to_usize(self, error_message: &'static str) -> Result<Vec2<usize>> {
++        let x = i32_to_usize(self.0, error_message)?;
++        let y = i32_to_usize(self.1, error_message)?;
++        Ok(Vec2(x, y))
++    }
++}
++
++impl Vec2<usize> {
++    /// Panics for too large values
++    pub fn to_i32(self) -> Vec2<i32> {
++        let x = i32::try_from(self.0).expect("vector x coordinate too large");
++        let y = i32::try_from(self.1).expect("vector y coordinate too large");
++        Vec2(x, y)
++    }
++}
++
++impl<T: std::ops::Add<T>> std::ops::Add<Self> for Vec2<T> {
++    type Output = Vec2<T::Output>;
++
++    fn add(self, other: Self) -> Self::Output {
++        Vec2(self.0 + other.0, self.1 + other.1)
++    }
++}
++
++impl<T: std::ops::Sub<T>> std::ops::Sub<Self> for Vec2<T> {
++    type Output = Vec2<T::Output>;
++
++    fn sub(self, other: Self) -> Self::Output {
++        Vec2(self.0 - other.0, self.1 - other.1)
++    }
++}
++
++impl<T> From<(T, T)> for Vec2<T> {
++    fn from((x, y): (T, T)) -> Self {
++        Self(x, y)
++    }
++}
++
++/// Computes `floor(log(x)/log(2))`. Returns 0 where argument is 0.
++// TODO does rust std not provide this?
++pub(crate) const fn floor_log_2(mut number: u32) -> u32 {
++    let mut log = 0;
++
++    // TODO check if this unrolls properly?
++    while number > 1 {
++        log += 1;
++        number >>= 1;
++    }
++
++    log
++}
++
++/// Computes `ceil(log(x)/log(2))`. Returns 0 where argument is 0.
++// taken from https://github.com/openexr/openexr/blob/master/OpenEXR/IlmImf/ImfTiledMisc.cpp
++// TODO does rust std not provide this?
++pub(crate) const fn ceil_log_2(mut number: u32) -> u32 {
++    let mut log = 0;
++    let mut round_up = 0;
++
++    // TODO check if this unrolls properly
++    while number > 1 {
++        if number & 1 != 0 {
++            round_up = 1;
++        }
++
++        log += 1;
++        number >>= 1;
++    }
++
++    log + round_up
++}
++
++/// Round up or down in specific calculations.
++#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
++pub enum RoundingMode {
++    /// Round down.
++    Down,
++
++    /// Round up.
++    Up,
++}
++
++impl RoundingMode {
++    pub(crate) const fn log2(self, number: u32) -> u32 {
++        match self {
++            Self::Down => self::floor_log_2(number),
++            Self::Up => self::ceil_log_2(number),
++        }
++    }
++
++    /// Only works for positive numbers.
++    pub(crate) fn divide<T>(self, dividend: T, divisor: T) -> T
++    where
++        T: Copy
++            + Add<Output = T>
++            + Sub<Output = T>
++            + Div<Output = T>
++            + From<u8>
++            + std::cmp::PartialOrd,
++    {
++        assert!(
++            dividend >= T::from(0) && divisor >= T::from(1),
++            "division with rounding up only works for positive numbers"
++        );
++
++        match self {
++            Self::Up => (dividend + divisor - T::from(1_u8)) / divisor, // only works for
++            // positive numbers
++            Self::Down => dividend / divisor,
++        }
++    }
++}
++
++// TODO log2 tests
+diff --git a/vendor/exr/src/meta/attribute.rs b/vendor/exr/src/meta/attribute.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb5c5b6895917cf91c00e95bddf4bc5db1fc28f3
+--- /dev/null
++++ b/vendor/exr/src/meta/attribute.rs
+@@ -0,0 +1,631 @@
++//! Contains the meta data attributes that lay out a picture.
++
++use smallvec::SmallVec;
++
++pub use crate::compression::Compression;
++use crate::{
++    error::*,
++    io::*,
++    math::{RoundingMode, Vec2},
++    meta::sequence_end,
++};
++
++/// Contains one of the attributes read here.
++#[derive(Debug, Clone, PartialEq)]
++pub enum AttributeValue {
++    /// Channel meta data.
++    ChannelList(ChannelList),
++
++    /// Compression method of this layer.
++    Compression(Compression),
++
++    /// How to tile up the image.
++    TileDescription(TileDescription),
++
++    /// A string of byte-chars.
++    Text(Text),
++
++    /// 2D integer rectangle.
++    IntegerBounds(IntegerBounds),
++}
++
++/// A byte array with each byte being a char.
++/// This is not UTF and it must be constructed from a standard string.
++// TODO is this ascii? use a rust ascii crate?
++#[derive(Clone, PartialEq, Eq, Ord, PartialOrd, Default, Hash)]
++pub struct Text {
++    bytes: TextBytes,
++}
++
++/// layer type, specifies block type and deepness.
++#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
++pub enum BlockType {
++    /// Corresponds to the string value `scanlineimage`.
++    ScanLine,
++
++    /// Corresponds to the string value `tiledimage`.
++    Tile,
++
++    /// Corresponds to the string value `deepscanline`.
++    DeepScanLine,
++
++    /// Corresponds to the string value `deeptile`.
++    DeepTile,
++}
++
++/// The string literals used to represent a `BlockType` in a file.
++pub mod block_type_strings {
++    /// Type attribute text value of flat scan lines
++    pub const SCAN_LINE: &[u8] = b"scanlineimage";
++
++    /// Type attribute text value of flat tiles
++    pub const TILE: &[u8] = b"tiledimage";
++
++    /// Type attribute text value of deep scan lines
++    pub const DEEP_SCAN_LINE: &[u8] = b"deepscanline";
++
++    /// Type attribute text value of deep tiles
++    pub const DEEP_TILE: &[u8] = b"deeptile";
++}
++
++/// A rectangular section anywhere in 2D integer space.
++/// Valid from minimum coordinate (including) `-1,073,741,822`
++/// to maximum coordinate (including) `1,073,741,822`, the value of (`i32::MAX/2
++/// -1`).
++#[derive(Clone, Copy, Debug, Eq, PartialEq, Default, Hash)]
++pub struct IntegerBounds {
++    /// The top left corner of this rectangle.
++    /// The `Box2I32` includes this pixel if the size is not zero.
++    pub position: Vec2<i32>,
++
++    /// How many pixels to include in this `Box2I32`.
++    /// Extends to the right and downwards.
++    /// Does not include the actual boundary, just like `Vec::len()`.
++    pub size: Vec2<usize>,
++}
++
++/// A List of channels. Channels must be sorted alphabetically.
++#[derive(Clone, Debug, Eq, PartialEq, Hash)]
++pub struct ChannelList {
++    /// The channels in this list.
++    pub list: SmallVec<[ChannelDescription; 5]>,
++
++    /// The number of bytes that one pixel in this image needs.
++    // FIXME this needs to account for subsampling anywhere?
++    pub bytes_per_pixel: usize, // FIXME only makes sense for flat images!
++}
++
++/// A single channel in an layer.
++/// Does not contain the actual pixel data,
++/// but instead merely describes it.
++#[derive(Clone, Debug, Eq, PartialEq, Hash)]
++pub struct ChannelDescription {
++    /// One of "R", "G", or "B" most of the time.
++    pub name: Text,
++
++    /// U32, F16 or F32.
++    pub sample_type: SampleType,
++
++    /// How many of the samples are skipped compared to the other channels in
++    /// this layer.
++    ///
++    /// Can be used for chroma subsampling for manual lossy data compression.
++    /// Values other than 1 are allowed only in flat, scan-line based images.
++    /// If an image is deep or tiled, x and y sampling rates for all of its
++    /// channels must be 1.
++    pub sampling: Vec2<usize>,
++}
++
++/// The type of samples in this channel.
++#[derive(Clone, Debug, Eq, PartialEq, Copy, Hash)]
++pub enum SampleType {
++    /// This channel contains 32-bit unsigned int values.
++    U32,
++
++    /// This channel contains 16-bit float values.
++    F16,
++
++    /// This channel contains 32-bit float values.
++    F32,
++}
++
++/// Describes how the layer is divided into tiles.
++/// Specifies the size of each tile in the image
++/// and whether this image contains multiple resolution levels.
++#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
++pub struct TileDescription {
++    /// The size of each tile.
++    /// Stays the same number of pixels across all levels.
++    pub tile_size: Vec2<usize>,
++
++    /// Whether to also store smaller versions of the image.
++    pub level_mode: LevelMode,
++
++    /// Whether to round up or down when calculating Mip/Rip levels.
++    pub rounding_mode: RoundingMode,
++}
++
++/// Whether to also store increasingly smaller versions of the original image.
++#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
++pub enum LevelMode {
++    /// Only a single level.
++    Singular,
++
++    /// Levels with a similar aspect ratio.
++    MipMap,
++
++    /// Levels with all possible aspect ratios.
++    RipMap,
++}
++
++/// The raw bytes that make up a string in an exr file.
++/// Each `u8` is a single char.
++// will mostly be "R", "G", "B" or "deepscanlineimage"
++pub type TextBytes = SmallVec<[u8; 24]>;
++
++/// A byte slice, interpreted as text
++pub type TextSlice = [u8];
++
++impl Text {
++    /// Create a `Text` from the specified bytes object,
++    /// without checking any of the bytes.
++    #[must_use]
++    pub const fn from_bytes_unchecked(bytes: TextBytes) -> Self {
++        Self {
++            bytes,
++        }
++    }
++
++    /// The internal ASCII bytes this text is made of.
++    pub fn as_slice(&self) -> &TextSlice {
++        self.bytes.as_slice()
++    }
++
++    /// Read the contents with that length.
++    pub fn read_sized<R: Read>(read: &mut R, size: usize) -> Result<Self> {
++        const SMALL_SIZE: usize = 24;
++
++        // for small strings, read into small vec without heap allocation
++        if size <= SMALL_SIZE {
++            let mut buffer = [0_u8; SMALL_SIZE];
++            let data = &mut buffer[..size];
++
++            read.read_exact(data)?;
++            Ok(Self::from_bytes_unchecked(SmallVec::from_slice(data)))
++        }
++        // for large strings, read a dynamic vec of arbitrary size
++        else {
++            Ok(Self::from_bytes_unchecked(SmallVec::from_vec(u8::read_vec_le(
++                read,
++                size,
++                1024,
++                None,
++                "text attribute length",
++            )?)))
++        }
++    }
++
++    /// Read a string until the null-terminator is found. Then skips the
++    /// null-terminator.
++    pub fn read_null_terminated<R: Read>(read: &mut R, max_len: usize) -> Result<Self> {
++        let mut bytes = smallvec![u8::read_le(read)?]; // null-terminated
++                                                       // strings are always at
++                                                       // least 1 byte
++
++        loop {
++            match u8::read_le(read)? {
++                0 => break,
++                non_terminator => bytes.push(non_terminator),
++            }
++
++            if bytes.len() > max_len {
++                return Err(Error::invalid("text too long"));
++            }
++        }
++
++        Ok(Self {
++            bytes,
++        })
++    }
++}
++
++impl ::std::fmt::Debug for Text {
++    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
++        write!(f, "exr::Text(\"{self}\")")
++    }
++}
++
++// automatically implements to_string for us
++impl ::std::fmt::Display for Text {
++    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
++        use std::fmt::Write;
++
++        for &byte in &self.bytes {
++            f.write_char(byte as char)?;
++        }
++
++        Ok(())
++    }
++}
++
++impl ChannelList {
++    /// Does not validate channel order.
++    #[must_use]
++    pub fn new(channels: SmallVec<[ChannelDescription; 5]>) -> Self {
++        Self {
++            bytes_per_pixel: channels
++                .iter()
++                .map(|channel| channel.sample_type.bytes_per_sample())
++                .sum(),
++            list: channels,
++        }
++    }
++}
++
++impl BlockType {
++    /// Return a `BlockType` object from the specified attribute text value.
++    pub fn parse(text: Text) -> Result<Self> {
++        match text.as_slice() {
++            block_type_strings::SCAN_LINE => Ok(Self::ScanLine),
++            block_type_strings::TILE => Ok(Self::Tile),
++
++            block_type_strings::DEEP_SCAN_LINE => Ok(Self::DeepScanLine),
++            block_type_strings::DEEP_TILE => Ok(Self::DeepTile),
++
++            _ => Err(Error::invalid("block type attribute value")),
++        }
++    }
++}
++
++impl IntegerBounds {
++    /// Create a box with no size located at (0,0).
++    pub fn zero() -> Self {
++        Self::from_dimensions(Vec2(0, 0))
++    }
++
++    /// Create a box with a size starting at zero.
++    pub fn from_dimensions(size: impl Into<Vec2<usize>>) -> Self {
++        Self::new(Vec2(0, 0), size)
++    }
++
++    /// Create a box with a size and an origin point.
++    pub fn new(start: impl Into<Vec2<i32>>, size: impl Into<Vec2<usize>>) -> Self {
++        Self {
++            position: start.into(),
++            size: size.into(),
++        }
++    }
++
++    /// Returns the top-right coordinate of the rectangle.
++    /// The row and column described by this vector are not included in the
++    /// rectangle, just like `Vec::len()`.
++    pub fn end(self) -> Vec2<i32> {
++        self.position + self.size.to_i32() // larger than max int32 is panic
++    }
++
++    /// Returns the maximum coordinate that a value in this rectangle may have.
++    pub fn max(self) -> Vec2<i32> {
++        self.end() - Vec2(1, 1)
++    }
++
++    /// Validate this instance.
++    pub fn validate(&self, max_size: Option<Vec2<usize>>) -> UnitResult {
++        if let Some(max_size) = max_size {
++            if self.size.width() > max_size.width() || self.size.height() > max_size.height() {
++                return Err(Error::invalid("window attribute dimension value"));
++            }
++        }
++
++        let min_i64 = Vec2(i64::from(self.position.x()), i64::from(self.position.y()));
++
++        let max_i64 = Vec2(
++            i64::from(self.position.x()) + self.size.width() as i64,
++            i64::from(self.position.y()) + self.size.height() as i64,
++        );
++
++        Self::validate_min_max_u64(min_i64, max_i64)
++    }
++
++    fn validate_min_max_u64(min: Vec2<i64>, max: Vec2<i64>) -> UnitResult {
++        let max_box_size_as_i64 = i64::from(i32::MAX / 2); // as defined in the
++                                                           // original c++
++                                                           // library
++
++        if max.x() >= max_box_size_as_i64
++            || max.y() >= max_box_size_as_i64
++            || min.x() <= -max_box_size_as_i64
++            || min.y() <= -max_box_size_as_i64
++        {
++            return Err(Error::invalid("window size exceeding integer maximum"));
++        }
++
++        Ok(())
++    }
++
++    /// Read the value without validating.
++    pub fn read<R: Read>(read: &mut R) -> Result<Self> {
++        let x_min = i32::read_le(read)?;
++        let y_min = i32::read_le(read)?;
++        let x_max = i32::read_le(read)?;
++        let y_max = i32::read_le(read)?;
++
++        let min = Vec2(x_min.min(x_max), y_min.min(y_max));
++        let max = Vec2(x_min.max(x_max), y_min.max(y_max));
++
++        // prevent addition overflow
++        Self::validate_min_max_u64(
++            Vec2(i64::from(min.x()), i64::from(min.y())),
++            Vec2(i64::from(max.x()), i64::from(max.y())),
++        )?;
++
++        // add one to max because the max inclusive, but the size is not
++        let size = Vec2(max.x() + 1 - min.x(), max.y() + 1 - min.y());
++        let size = size.to_usize("box coordinates")?;
++
++        Ok(Self {
++            position: min,
++            size,
++        })
++    }
++}
++
++impl SampleType {
++    /// How many bytes a single sample takes up.
++    pub const fn bytes_per_sample(&self) -> usize {
++        match self {
++            Self::F16 => 2,
++            Self::F32 => 4,
++            Self::U32 => 4,
++        }
++    }
++
++    /// Read the value without validating.
++    pub fn read<R: Read>(read: &mut R) -> Result<Self> {
++        // there's definitely going to be more than 255 different pixel types in
++        // the future
++        Ok(match i32::read_le(read)? {
++            0 => Self::U32,
++            1 => Self::F16,
++            2 => Self::F32,
++            _ => return Err(Error::invalid("pixel type attribute value")),
++        })
++    }
++}
++
++impl ChannelDescription {
++    /// Read the value without validating.
++    pub fn read<R: Read>(read: &mut R) -> Result<Self> {
++        let name = Text::read_null_terminated(read, 256)?;
++        let sample_type = SampleType::read(read)?;
++
++        // a hint for lossy compression methods, and three reserved bytes
++        let mut unused = [0_u8; 4];
++        u8::read_slice_le(read, &mut unused)?;
++
++        let x_sampling = i32_to_usize(i32::read_le(read)?, "x channel sampling")?;
++        let y_sampling = i32_to_usize(i32::read_le(read)?, "y channel sampling")?;
++
++        Ok(Self {
++            name,
++            sample_type,
++            sampling: Vec2(x_sampling, y_sampling),
++        })
++    }
++
++    /// Validate this instance.
++    pub fn validate(&self, data_window: IntegerBounds) -> UnitResult {
++        if self.name.as_slice().is_empty() {
++            return Err(Error::invalid("text must not be empty"));
++        }
++
++        if self.sampling.x() == 0 || self.sampling.y() == 0 {
++            return Err(Error::invalid("zero sampling factor"));
++        }
++
++        if data_window.position.x() % self.sampling.x() as i32 != 0
++            || data_window.position.y() % self.sampling.y() as i32 != 0
++        {
++            return Err(Error::invalid(
++                "channel sampling factor not dividing data window position",
++            ));
++        }
++
++        if data_window.size.x() % self.sampling.x() != 0
++            || data_window.size.y() % self.sampling.y() != 0
++        {
++            return Err(Error::invalid("channel sampling factor not dividing data window size"));
++        }
++
++        if self.sampling != Vec2(1, 1) {
++            return Err(Error::unsupported("channel subsampling not supported yet"));
++        }
++
++        Ok(())
++    }
++}
++
++impl ChannelList {
++    /// Read the value without validating.
++    pub fn read(read: &mut PeekRead<impl Read>) -> Result<Self> {
++        let mut channels = SmallVec::new();
++        while !sequence_end::has_come(read)? {
++            channels.push(ChannelDescription::read(read)?);
++        }
++
++        Ok(Self::new(channels))
++    }
++
++    /// Check if channels are valid and sorted.
++    pub fn validate(&self, data_window: IntegerBounds) -> UnitResult {
++        let mut iter = self
++            .list
++            .iter()
++            .map(|chan| chan.validate(data_window).map(|()| &chan.name));
++        let mut previous =
++            iter.next().ok_or_else(|| Error::invalid("at least one channel is required"))??;
++
++        for result in iter {
++            let value = result?;
++            if previous > value {
++                return Err(Error::invalid("channel names are not sorted alphabetically"));
++            } else {
++                previous = value;
++            }
++        }
++
++        Ok(())
++    }
++}
++
++impl Compression {
++    /// Read the value without validating.
++    pub fn read<R: Read>(read: &mut R) -> Result<Self> {
++        use self::Compression::*;
++        Ok(match u8::read_le(read)? {
++            0 => Uncompressed,
++            1 => RLE,
++            2 => ZIP1,
++            3 => ZIP16,
++            4 => PIZ,
++            5 => PXR24,
++            6 => B44,
++            7 => B44A,
++            8 => DWAA,
++            9 => DWAB,
++            10 => HTJ2K256,
++            11 => HTJ2K32,
++            _ => return Err(Error::unsupported("unknown compression method")),
++        })
++    }
++}
++
++impl TileDescription {
++    /// Read the value without validating.
++    pub fn read<R: Read>(read: &mut R) -> Result<Self> {
++        let x_size = u32::read_le(read)? as usize;
++        let y_size = u32::read_le(read)? as usize;
++
++        let mode = u8::read_le(read)?;
++
++        // wow you really saved that one byte here
++        // mode = level_mode + (rounding_mode * 16)
++        let level_mode = mode & 0b00001111; // wow that works
++        let rounding_mode = mode >> 4; // wow that works
++
++        let level_mode = match level_mode {
++            0 => LevelMode::Singular,
++            1 => LevelMode::MipMap,
++            2 => LevelMode::RipMap,
++            _ => return Err(Error::invalid("tile description level mode")),
++        };
++
++        let rounding_mode = match rounding_mode {
++            0 => RoundingMode::Down,
++            1 => RoundingMode::Up,
++            _ => return Err(Error::invalid("tile description rounding mode")),
++        };
++
++        Ok(Self {
++            tile_size: Vec2(x_size, y_size),
++            level_mode,
++            rounding_mode,
++        })
++    }
++
++    /// Validate this instance.
++    pub fn validate(&self) -> UnitResult {
++        let max = i64::from(i32::MAX) / 2;
++
++        if self.tile_size.width() == 0
++            || self.tile_size.height() == 0
++            || self.tile_size.width() as i64 >= max
++            || self.tile_size.height() as i64 >= max
++        {
++            return Err(Error::invalid("tile size"));
++        }
++
++        Ok(())
++    }
++}
++
++/// Read the attribute without validating. The result may be `Ok` even if this
++/// single attribute is invalid.
++pub fn read(
++    read: &mut PeekRead<impl Read>,
++    max_size: usize,
++) -> Result<(Text, Result<AttributeValue>)> {
++    let name = Text::read_null_terminated(read, max_size)?;
++    let kind = Text::read_null_terminated(read, max_size)?;
++    let size = i32_to_usize(i32::read_le(read)?, "attribute size")?;
++    let value = AttributeValue::read(read, kind, size)?;
++    Ok((name, value))
++}
++
++impl AttributeValue {
++    /// Read the value without validating.
++    /// Returns `Ok(Ok(attribute))` for valid attributes.
++    /// Returns `Ok(Err(Error))` for malformed attributes from a valid byte
++    /// source. Returns `Err(Error)` for invalid byte sources, for example
++    /// for invalid files.
++    pub fn read(
++        read: &mut PeekRead<impl Read>,
++        kind: Text,
++        byte_size: usize,
++    ) -> Result<Result<Self>> {
++        use self::{type_names as ty, AttributeValue::*};
++
++        // always read bytes as to leave the read position at the end of the
++        // attribute even if the attribute contents fails to decode
++        let mut attribute_bytes = SmallVec::<[u8; 64]>::new();
++        u8::read_into_vec_le(
++            read,
++            &mut attribute_bytes,
++            byte_size,
++            64,
++            None,
++            "attribute value size",
++        )?;
++        // TODO: don't read into an array at all, just read directly from the
++        // reader and optionally seek afterwards?
++
++        let parse_attribute = move || {
++            let reader = &mut attribute_bytes.as_slice();
++
++            Ok(match kind.bytes.as_slice() {
++                ty::I32BOX2 => IntegerBounds(self::IntegerBounds::read(reader)?),
++                ty::CHANNEL_LIST => ChannelList(self::ChannelList::read(&mut PeekRead::new(
++                    attribute_bytes.as_slice(),
++                ))?),
++                ty::COMPRESSION => Compression(self::Compression::read(reader)?),
++                ty::TEXT => Text(self::Text::read_sized(reader, byte_size)?),
++
++                ty::TILES => TileDescription(self::TileDescription::read(reader)?),
++
++                _ => return Err(Error::unsupported("attribute type")),
++            })
++        };
++
++        Ok(parse_attribute())
++    }
++}
++
++/// Contains string literals identifying the type of an attribute.
++pub mod type_names {
++    macro_rules! define_attribute_type_names {
++        ( $($name: ident : $value: expr),* ) => {
++            $(
++                /// The byte-string name of this attribute type as it appears in an exr file.
++                pub const $name: &'static [u8] = $value;
++            )*
++        };
++    }
++
++    define_attribute_type_names! {
++        I32BOX2:        b"box2i",
++        CHANNEL_LIST:   b"chlist",
++        COMPRESSION:    b"compression",
++        TEXT:           b"string",
++        TILES:          b"tiledesc"
++    }
++}
++
+diff --git a/vendor/exr/src/meta/header.rs b/vendor/exr/src/meta/header.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..88b8fb1739fd1bb6d64c608be65e2e7d75ad3e1d
+--- /dev/null
++++ b/vendor/exr/src/meta/header.rs
+@@ -0,0 +1,271 @@
++//! The header of a layer: where its pixels lie, and how they are stored.
++
++use crate::meta::{attribute::*, *};
++
++/// Describes a single layer in a file.
++/// A file can have any number of layers.
++/// The meta data contains one header per layer.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Header {
++    /// List of channels in this layer.
++    pub channels: ChannelList,
++
++    /// How the pixel data of all channels in this layer is compressed. May be
++    /// `Compression::Uncompressed`.
++    pub compression: Compression,
++
++    /// Describes how the pixels of this layer are divided into smaller blocks.
++    /// A single block can be loaded without processing all bytes of a file.
++    ///
++    /// Also describes whether a file contains multiple resolution levels: mip
++    /// maps or rip maps. This allows loading not the full resolution, but
++    /// the smallest sensible resolution.
++    // Required if file contains deep data or multiple layers.
++    // Note: This value must agree with the version field's tile bit and deep data bit.
++    // In this crate, this attribute will always have a value, for simplicity.
++    pub blocks: BlockDescription,
++
++    /// The top left corner of the rectangle that positions this layer
++    /// within the global infinite 2D space of the whole file.
++    /// This represents the position of the `DataWindow`.
++    pub layer_position: Vec2<i32>,
++
++    /// The resolution of this layer. Equivalent to the size of the
++    /// `DataWindow`.
++    pub layer_size: Vec2<usize>,
++
++    /// The rectangle anywhere in the global infinite 2D space
++    /// that clips all contents of the file.
++    pub display_window: IntegerBounds,
++
++    /// Whether this layer contains deep data.
++    pub deep: bool,
++
++    /// Number of chunks, that is, scan line blocks or tiles, that this image
++    /// has been divided into. This number is calculated once at the
++    /// beginning of the read process.
++    ///
++    /// This value includes all chunks of all resolution levels.
++    pub chunk_count: usize,
++}
++
++impl Header {
++    /// The default pixel resolution of a single block (tile or scan line
++    /// block). Not all blocks have this size, because they may be cutoff at
++    /// the end of the image.
++    pub const fn max_block_pixel_size(&self) -> Vec2<usize> {
++        match self.blocks {
++            BlockDescription::ScanLines => {
++                Vec2(self.layer_size.0, self.compression.scan_lines_per_block())
++            }
++            BlockDescription::Tiles(tiles) => tiles.tile_size,
++        }
++    }
++
++    /// Calculate the pixel index rectangle inside this header. Is not negative.
++    /// Starts at `0`.
++    pub fn get_absolute_block_pixel_coordinates(
++        &self,
++        tile: TileCoordinates,
++    ) -> Result<IntegerBounds> {
++        if let BlockDescription::Tiles(tiles) = self.blocks {
++            let Vec2(data_width, data_height) = self.layer_size;
++
++            let data_width =
++                compute_level_size(tiles.rounding_mode, data_width, tile.level_index.x());
++            let data_height =
++                compute_level_size(tiles.rounding_mode, data_height, tile.level_index.y());
++            let absolute_tile_coordinates =
++                tile.to_data_indices(tiles.tile_size, Vec2(data_width, data_height))?;
++
++            if i64::from(absolute_tile_coordinates.position.x()) >= data_width as i64
++                || i64::from(absolute_tile_coordinates.position.y()) >= data_height as i64
++            {
++                return Err(Error::invalid("data block tile index"));
++            }
++
++            Ok(absolute_tile_coordinates)
++        } else {
++            // this is a scanline image
++            debug_assert_eq!(tile.tile_index.0, 0, "block index calculation bug");
++
++            let (y, height) = calculate_block_position_and_size(
++                self.layer_size.height(),
++                self.compression.scan_lines_per_block(),
++                tile.tile_index.y(),
++            )?;
++
++            Ok(IntegerBounds {
++                position: Vec2(0, usize_to_i32(y, "tile y")?),
++                size: Vec2(self.layer_size.width(), height),
++            })
++        }
++    }
++
++    /// Return the tile index, converting scan line block coordinates to tile
++    /// indices. Starts at `0` and is not negative.
++    pub fn get_block_data_indices(&self, block: &CompressedBlock) -> Result<TileCoordinates> {
++        Ok(match block {
++            CompressedBlock::Tile(ref tile) => tile.coordinates,
++
++            CompressedBlock::ScanLine(ref block) => {
++                let size = self.compression.scan_lines_per_block() as i32;
++
++                let diff = block
++                    .y_coordinate
++                    .checked_sub(self.layer_position.y())
++                    .ok_or_else(|| Error::invalid("invalid header"))?;
++
++                // Filmvisor: a block is named by its first line, not by any of its lines
++                if diff < 0 || diff % size != 0 {
++                    return Err(Error::invalid("scan block y coordinate"));
++                }
++
++                TileCoordinates {
++                    tile_index: Vec2(0, (diff / size) as usize),
++                    level_index: Vec2(0, 0),
++                }
++            }
++        })
++    }
++
++    /// Maximum byte length of an uncompressed or compressed block, used for
++    /// validation.
++    // Filmvisor: of a block cut to the layer; the products saturate
++    pub fn max_block_byte_size(&self) -> usize {
++        let Vec2(width, height) = self.max_block_pixel_size().min(self.layer_size);
++        width.saturating_mul(height).saturating_mul(self.channels.bytes_per_pixel)
++    }
++
++    /// Validate this instance.
++    pub fn validate(&self) -> UnitResult {
++        self.data_window().validate(None)?;
++        self.display_window.validate(None)?;
++        self.channels.validate(self.data_window())
++    }
++
++    /// Read the headers without validating them.
++    pub fn read_all(read: &mut PeekRead<impl Read>, version: &Requirements) -> Result<Headers> {
++        if version.is_multilayer() {
++            let mut headers = SmallVec::new();
++
++            while !sequence_end::has_come(read)? {
++                headers.push(Self::read(read, version)?);
++            }
++
++            Ok(headers)
++        } else {
++            Ok(smallvec![Self::read(read, version)?])
++        }
++    }
++
++    /// Read the value without validating.
++    pub fn read(read: &mut PeekRead<impl Read>, requirements: &Requirements) -> Result<Self> {
++        let max_string_len = if requirements.has_long_names {
++            256
++        } else {
++            32
++        };
++
++        // these attributes will be filled when encountered while parsing
++        let mut tiles = None;
++        let mut block_type = None;
++        let mut channels = None;
++        let mut compression = None;
++        let mut data_window = None;
++        let mut display_window = None;
++
++        // read each attribute in this header
++        while !sequence_end::has_come(read)? {
++            let (attribute_name, value) = attribute::read(read, max_string_len)?;
++
++            // in case the attribute value itself is not ok, but the rest of the
++            // image is, go on: if it was a required one, it is missed below
++            let value = match value {
++                Ok(value) => value,
++                Err(_) => continue,
++            };
++
++            use crate::meta::{attribute::AttributeValue::*, header::standard_names as name};
++
++            // the following attributes will only be set if the type matches the
++            // commonly used type for that attribute
++            match (attribute_name.as_slice(), value) {
++                (name::BLOCK_TYPE, Text(value)) => {
++                    block_type = Some(attribute::BlockType::parse(value)?);
++                }
++                (name::TILES, TileDescription(value)) => tiles = Some(value),
++                (name::CHANNELS, ChannelList(value)) => channels = Some(value),
++                (name::COMPRESSION, Compression(value)) => compression = Some(value),
++                (name::DATA_WINDOW, IntegerBounds(value)) => data_window = Some(value),
++                (name::DISPLAY_WINDOW, IntegerBounds(value)) => display_window = Some(value),
++                _ => {}
++            }
++        }
++
++        let compression = compression.ok_or_else(|| missing_attribute("compression"))?;
++        let display_window = display_window.ok_or_else(|| missing_attribute("display window"))?;
++
++        let data_window = data_window.ok_or_else(|| missing_attribute("data window"))?;
++        data_window.validate(None)?; // validate now to avoid errors when
++                                     // computing the chunk_count
++
++        // validate now to avoid errors when computing the chunk_count
++        if let Some(tiles) = tiles {
++            tiles.validate()?;
++        }
++        let blocks = match block_type {
++            None if requirements.is_single_layer_and_tiled => {
++                BlockDescription::Tiles(tiles.ok_or_else(|| missing_attribute("tiles"))?)
++            }
++            Some(BlockType::Tile | BlockType::DeepTile) => {
++                BlockDescription::Tiles(tiles.ok_or_else(|| missing_attribute("tiles"))?)
++            }
++
++            _ => BlockDescription::ScanLines,
++        };
++
++        Ok(Self {
++            compression,
++
++            // always compute ourselves, because we cannot trust anyone out
++            // there
++            chunk_count: compute_chunk_count(compression, data_window.size, blocks),
++
++            layer_position: data_window.position,
++            layer_size: data_window.size,
++            display_window,
++            channels: channels.ok_or_else(|| missing_attribute("channels"))?,
++            blocks,
++            deep: block_type == Some(BlockType::DeepScanLine)
++                || block_type == Some(BlockType::DeepTile),
++        })
++    }
++
++    /// The rectangle describing the bounding box of this layer
++    /// within the infinite global 2D space of the file.
++    pub fn data_window(&self) -> IntegerBounds {
++        IntegerBounds::new(self.layer_position, self.layer_size)
++    }
++}
++
++/// Collection of required attribute names.
++pub mod standard_names {
++    macro_rules! define_required_attribute_names {
++        ( $($name: ident  :  $value: expr),* ) => {
++            $(
++                /// The byte-string name of this required attribute as it appears in an exr file.
++                pub const $name: &'static [u8] = $value;
++            )*
++        };
++    }
++
++    define_required_attribute_names! {
++        TILES: b"tiles",
++        BLOCK_TYPE: b"type",
++        CHANNELS: b"channels",
++        COMPRESSION: b"compression",
++        DATA_WINDOW: b"dataWindow",
++        DISPLAY_WINDOW: b"displayWindow"
++    }
++}
+diff --git a/vendor/exr/src/meta/mod.rs b/vendor/exr/src/meta/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..394472c07ac8694c6dcea391a74a1d3f8c322fd2
+--- /dev/null
++++ b/vendor/exr/src/meta/mod.rs
+@@ -0,0 +1,385 @@
++//! Describes the meta data that lays out the pictures of an exr file.
++
++pub mod attribute;
++pub mod header;
++
++use std::convert::TryFrom;
++
++use ::smallvec::SmallVec;
++
++use self::attribute::*;
++use crate::{
++    block::chunk::{CompressedBlock, TileCoordinates},
++    error::*,
++    io::*,
++    math::*,
++    meta::header::Header,
++};
++
++/// Contains the complete meta data of an exr image.
++///
++/// Defines how the image is split up in the file,
++/// the number and type of images and channels.
++#[derive(Debug, Clone, PartialEq)]
++pub struct MetaData {
++    /// Some flags summarizing the features that must be supported to decode the
++    /// file.
++    pub requirements: Requirements,
++
++    /// One header to describe each layer in this file.
++    // TODO rename to layer descriptions?
++    pub headers: Headers,
++}
++
++/// List of `Header`s.
++pub type Headers = SmallVec<[Header; 3]>;
++
++/// A summary of requirements that must be met to read this exr file.
++///
++/// Used to determine whether this file can be read by a given reader.
++/// It includes the `OpenEXR` version number. This library aims to support
++/// version `2.0`.
++#[derive(Clone, Copy, Eq, PartialEq, Debug, Hash)]
++pub struct Requirements {
++    /// This library supports reading version 1 and 2, and writing version 2.
++    // TODO write version 1 for simple images
++    pub file_format_version: u8,
++
++    /// If true, this image has tiled blocks and contains only a single layer.
++    /// If false and not deep and not multilayer, this image is a single layer
++    /// image with scan line blocks.
++    pub is_single_layer_and_tiled: bool,
++
++    // in c or bad c++ this might have been relevant (omg is he allowed to say
++    // that)
++    /// Whether this file has strings with a length greater than 31.
++    /// Strings can never be longer than 255.
++    pub has_long_names: bool,
++
++    /// This image contains at least one layer with deep data.
++    pub has_deep_data: bool,
++
++    /// Whether this file contains multiple layers.
++    pub has_multiple_layers: bool,
++}
++
++/// How the image pixels are split up into separate blocks.
++#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
++pub enum BlockDescription {
++    /// The image is divided into scan line blocks.
++    /// The number of scan lines in a block depends on the compression method.
++    ScanLines,
++
++    /// The image is divided into tile blocks.
++    /// Also specifies the size of each tile in the image
++    /// and whether this image contains multiple resolution levels.
++    Tiles(TileDescription),
++}
++
++/// The first four bytes of each exr file.
++/// Used to abort reading non-exr files.
++pub mod magic_number {
++    use super::*;
++
++    /// The first four bytes of each exr file.
++    pub const BYTES: [u8; 4] = [0x76, 0x2f, 0x31, 0x01];
++
++    /// Consumes four bytes from the reader and returns whether the file may be
++    /// an exr file.
++    // TODO check if exr before allocating BufRead
++    pub fn is_exr(read: &mut impl Read) -> Result<bool> {
++        let mut magic_num = [0; 4];
++        u8::read_slice_le(read, &mut magic_num)?;
++        Ok(magic_num == self::BYTES)
++    }
++
++    /// Validate this image. If it is an exr file, return `Ok(())`.
++    pub fn validate_exr(read: &mut impl Read) -> UnitResult {
++        if self::is_exr(read)? {
++            Ok(())
++        } else {
++            Err(Error::invalid("file identifier missing"))
++        }
++    }
++}
++
++/// A `0_u8` at the end of a sequence.
++pub mod sequence_end {
++    use super::*;
++
++    /// Peeks the next byte. If it is zero, consumes the byte and returns true.
++    pub fn has_come(read: &mut PeekRead<impl Read>) -> Result<bool> {
++        Ok(read.skip_if_eq(0)?)
++    }
++}
++
++fn missing_attribute(name: &str) -> Error {
++    Error::invalid(format!("missing or invalid {name} attribute"))
++}
++
++/// Compute the number of tiles required to contain all values.
++pub fn compute_block_count(full_res: usize, tile_size: usize) -> usize {
++    // round up, because if the image is not evenly divisible by the tiles,
++    // we add another tile at the end (which is only partially used)
++    RoundingMode::Up.divide(full_res, tile_size)
++}
++
++/// Compute the start position and size of a block inside a dimension.
++#[inline]
++pub fn calculate_block_position_and_size(
++    total_size: usize,
++    block_size: usize,
++    block_index: usize,
++) -> Result<(usize, usize)> {
++    let block_position = block_size * block_index;
++
++    Ok((block_position, calculate_block_size(total_size, block_size, block_position)?))
++}
++
++/// Calculate the size of a single block. If this is the last block,
++/// this only returns the required size, which is always smaller than the
++/// default block size.
++// TODO use this method everywhere instead of convoluted formulas
++#[inline]
++pub fn calculate_block_size(
++    total_size: usize,
++    block_size: usize,
++    block_position: usize,
++) -> Result<usize> {
++    if block_position >= total_size {
++        return Err(Error::invalid(format!(
++            "block position {block_position} exceeds total size {total_size}"
++        )));
++    }
++
++    if block_position + block_size <= total_size {
++        Ok(block_size)
++    } else {
++        Ok(total_size - block_position)
++    }
++}
++
++/// Calculate number of mip levels in a given resolution.
++// TODO this should be cached? log2 may be very expensive
++pub fn compute_level_count(round: RoundingMode, full_res: usize) -> usize {
++    usize::try_from(round.log2(u32::try_from(full_res).unwrap())).unwrap() + 1
++}
++
++/// Calculate the size of a single mip level by index.
++// TODO this should be cached? log2 may be very expensive
++pub fn compute_level_size(round: RoundingMode, full_res: usize, level_index: usize) -> usize {
++    assert!(
++        level_index < std::mem::size_of::<usize>() * 8,
++        "largest level size exceeds maximum integer value"
++    );
++    round.divide(full_res, 1 << level_index).max(1)
++}
++
++/// Iterates over all rip map level resolutions of a given size, including the
++/// indices of each level. The order of iteration conforms to
++/// `LineOrder::Increasing`.
++// TODO cache these?
++// TODO compute these directly instead of summing up an iterator?
++pub fn rip_map_levels(
++    round: RoundingMode,
++    max_resolution: Vec2<usize>,
++) -> impl Iterator<Item = (Vec2<usize>, Vec2<usize>)> {
++    rip_map_indices(round, max_resolution).map(move |level_indices| {
++        // TODO progressively divide instead??
++        let width = compute_level_size(round, max_resolution.width(), level_indices.x());
++        let height = compute_level_size(round, max_resolution.height(), level_indices.y());
++        (level_indices, Vec2(width, height))
++    })
++}
++
++/// Iterates over all mip map level resolutions of a given size, including the
++/// indices of each level. The order of iteration conforms to
++/// `LineOrder::Increasing`.
++// TODO cache all these level values when computing table offset size??
++// TODO compute these directly instead of summing up an iterator?
++pub fn mip_map_levels(
++    round: RoundingMode,
++    max_resolution: Vec2<usize>,
++) -> impl Iterator<Item = (usize, Vec2<usize>)> {
++    mip_map_indices(round, max_resolution).map(move |level_index| {
++        // TODO progressively divide instead??
++        let width = compute_level_size(round, max_resolution.width(), level_index);
++        let height = compute_level_size(round, max_resolution.height(), level_index);
++        (level_index, Vec2(width, height))
++    })
++}
++
++/// Iterates over all rip map level indices of a given size.
++/// The order of iteration conforms to `LineOrder::Increasing`.
++pub fn rip_map_indices(
++    round: RoundingMode,
++    max_resolution: Vec2<usize>,
++) -> impl Iterator<Item = Vec2<usize>> {
++    let (width, height) = (
++        compute_level_count(round, max_resolution.width()),
++        compute_level_count(round, max_resolution.height()),
++    );
++
++    (0..height).flat_map(move |y_level| (0..width).map(move |x_level| Vec2(x_level, y_level)))
++}
++
++/// Iterates over all mip map level indices of a given size.
++/// The order of iteration conforms to `LineOrder::Increasing`.
++pub fn mip_map_indices(
++    round: RoundingMode,
++    max_resolution: Vec2<usize>,
++) -> impl Iterator<Item = usize> {
++    0..compute_level_count(round, max_resolution.width().max(max_resolution.height()))
++}
++
++/// Compute the number of chunks that an image is divided into. May be an
++/// expensive operation.
++// If not multilayer and chunkCount not present,
++// the number of entries in the chunk table is computed
++// using the dataWindow and tileDesc attributes and the compression format
++pub fn compute_chunk_count(
++    compression: Compression,
++    data_size: Vec2<usize>,
++    blocks: BlockDescription,
++) -> usize {
++    if let BlockDescription::Tiles(tiles) = blocks {
++        let round = tiles.rounding_mode;
++        let Vec2(tile_width, tile_height) = tiles.tile_size;
++
++        // TODO cache all these level values??
++        use crate::meta::attribute::LevelMode::*;
++        match tiles.level_mode {
++            Singular => {
++                let tiles_x = compute_block_count(data_size.width(), tile_width);
++                let tiles_y = compute_block_count(data_size.height(), tile_height);
++                tiles_x * tiles_y
++            }
++
++            MipMap => mip_map_levels(round, data_size)
++                .map(|(_, Vec2(level_width, level_height))| {
++                    compute_block_count(level_width, tile_width)
++                        * compute_block_count(level_height, tile_height)
++                })
++                .sum(),
++
++            RipMap => rip_map_levels(round, data_size)
++                .map(|(_, Vec2(level_width, level_height))| {
++                    compute_block_count(level_width, tile_width)
++                        * compute_block_count(level_height, tile_height)
++                })
++                .sum(),
++        }
++    }
++    // scan line blocks never have mip maps
++    else {
++        compute_block_count(data_size.height(), compression.scan_lines_per_block())
++    }
++}
++
++impl MetaData {
++    /// Read the exr meta data from a reader.
++    /// Reads no further than the end of the headers, where the offset tables
++    /// begin.
++    /// Does not validate the meta data.
++    pub fn read_from_buffered(buffered: impl Read) -> Result<Self> {
++        let read = &mut PeekRead::new(buffered);
++        magic_number::validate_exr(read)?;
++
++        let requirements = Requirements::read(read)?;
++
++        // do this check now in order to fast-fail for newer versions and
++        // features than version 2
++        requirements.validate()?;
++
++        let headers = Header::read_all(read, &requirements)?;
++
++        // TODO check if supporting requirements 2 always implies supporting
++        // requirements 1
++        Ok(Self {
++            requirements,
++            headers,
++        })
++    }
++}
++
++impl Requirements {
++    // this is actually used for control flow, as the number of headers may be 1
++    // in a multilayer file
++    /// Is this file declared to contain multiple layers?
++    pub fn is_multilayer(&self) -> bool {
++        self.has_multiple_layers
++    }
++
++    /// Read the value without validating.
++    pub fn read<R: Read>(read: &mut R) -> Result<Self> {
++        let version_and_flags = u32::read_le(read)?;
++
++        // take the 8 least significant bits, they contain the file format
++        // version number
++        let version = (version_and_flags & 0x000F) as u8;
++
++        // the 24 most significant bits are treated as a set of boolean flags
++        let is_single_tile = version_and_flags & (1 << 9) != 0;
++        let has_long_names = version_and_flags & (1 << 10) != 0;
++        let has_deep_data = version_and_flags & (1 << 11) != 0;
++        let has_multiple_layers = version_and_flags & (1 << 12) != 0;
++
++        // all remaining bits except 9, 10, 11 and 12 are reserved and should be
++        // 0 if a file has any of these bits set to 1, it means this
++        // file contains a feature that we don't support
++        let unknown_flags = version_and_flags >> 13; // all flags excluding the
++                                                     // 12 bits we already
++                                                     // parsed
++
++        if unknown_flags != 0 {
++            // TODO test if this correctly detects unsupported files
++            return Err(Error::unsupported("too new file feature flags"));
++        }
++
++        let version = Self {
++            file_format_version: version,
++            is_single_layer_and_tiled: is_single_tile,
++            has_long_names,
++            has_deep_data,
++            has_multiple_layers,
++        };
++
++        Ok(version)
++    }
++
++    /// Validate this instance.
++    pub fn validate(&self) -> UnitResult {
++        if self.file_format_version == 2 {
++            match (
++                self.is_single_layer_and_tiled,
++                self.has_deep_data,
++                self.has_multiple_layers,
++                self.file_format_version,
++            ) {
++                // Single-part scan line. One normal scan line image.
++                (false, false, false, 1..=2) => Ok(()),
++
++                // Single-part tile. One normal tiled image.
++                (true, false, false, 1..=2) => Ok(()),
++
++                // Multi-part (new in 2.0).
++                // Multiple normal images (scan line and/or tiled).
++                (false, false, true, 2) => Ok(()),
++
++                // Single-part deep data (new in 2.0).
++                // One deep tile or deep scan line part
++                (false, true, false, 2) => Ok(()),
++
++                // Multi-part deep data (new in 2.0).
++                // Multiple parts (any combination of:
++                // tiles, scan lines, deep tiles and/or deep scan lines).
++                (false, true, true, 2) => Ok(()),
++
++                _ => Err(Error::invalid("file feature flags")),
++            }
++        } else {
++            Err(Error::unsupported("file versions other than 2.0 are not supported"))
++        }
++    }
++}
++

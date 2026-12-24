@@ -38,7 +38,7 @@
 | `ImageEditor` 모달 | `src/components/image/ImageEditor.tsx` | 회전·반전·크롭·리사이즈·색보정·포맷·저장. **여기에 주석 팔레트를 얹는다** |
 | `buildOriented()` | `ImageEditor.tsx:43-67` | 회전+반전 적용 원본 해상도 캔버스 — 주석 좌표계의 기준면 |
 | `renderOutput()` | `ImageEditor.tsx:271-292` | 크롭→리사이즈→필터 출력 캔버스. 주석 합성 지점 |
-| `encodeCanvas()` | `src/lib/image-codec.ts:70` | png/jpeg/webp 네이티브, avif wasm 폴백 |
+| `encodeCanvas()` | `src/lib/image-codec.ts:70` | png/jpeg/webp 네이티브, avif는 사용자의 FFmpeg |
 | `useSaveImage()` | `src/queries/index.ts:841-853` | base64 → `write_file_bytes`, 트리·status·diff·`file-image` 캐시 무효화 |
 | `write_file_bytes` | `src-tauri/src/commands/tree.rs:132-169` | `resolve_in_repo` 컨테인먼트 + 심볼릭/디렉토리 거부 + 64MB 상한 |
 | `selectBlockingOverlay` | `src/stores/ui.ts:192-199` | `imageEditorPath` 이미 포함 → 네이티브 자식 webview 점유 처리 완료 |

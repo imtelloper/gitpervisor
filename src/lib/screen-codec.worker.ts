@@ -1,7 +1,9 @@
 // 원격 뷰어 창의 자체 화면 코덱(gsc1) 디코더 Worker — 부르는 쪽은 screen-codec-client.ts.
 //
 // **WASM 은 이 Worker 안에서만 올린다.** 릴리스의 문서 CSP 에는 'wasm-unsafe-eval' 이 없어 메인 스레드 · blob: · inline Worker 의 WASM
-// 컴파일은 거절된다 — 같은 출처 파일로 만든 전용 Worker 만 그 CSP 를 물려받지 않는다(avif-encode.worker.ts 와 같은 이유, 2026-11-25 사고).
+// 컴파일은 거절된다 — 같은 출처 파일로 만든 전용 Worker 만 자기 응답 헤더로 정책을 만들어 그 CSP 를 물려받지 않는다(Tauri 는 CSP 를 HTML
+// 응답에만 붙인다). 어기면 릴리스에서만 조용히 죽는다: dev 창에는 CSP 가 없어 dev · 전체 e2e 로는 안 보인다. 메인 스레드에서 WASM 코덱을
+// 부르던 AVIF 변환이 그렇게 v0.3.1 ~ v0.16.8 내내 설치본에서만 전부 실패했다(2026-11-25). 확인은 프로덕션 번들로 한다.
 // WASM 은 scripts/build-screen-codec-wasm.mjs 가 크레이트(src-tauri/remote/screen-codec)에서 굽는다. C ABI 는 그 크레이트의 src/wasm_abi.rs.
 //
 // 선형 메모리는 자랄 수 있고, 자라면 앞서 얻은 `memory.buffer` 가 떨어져 나간다(길이 0). 그래서 뷰는 WASM 을 부른 **뒤에** 매번 새로 만든다.
@@ -61,7 +63,7 @@ interface ScreenCodecExports {
   gsc_error_len(handle: number): number;
 }
 
-// 이 프로젝트의 tsconfig 는 DOM lib 만 쓴다 — avif-encode.worker.ts 처럼 Window 와 겹치는 모양만 쓴다. 런타임은 DedicatedWorkerGlobalScope 다.
+// 이 프로젝트의 tsconfig 는 DOM lib 만 쓴다 — Worker 전역 타입 대신 Window 와 겹치는 모양만 써서 lib 를 늘리지 않는다. 런타임은 DedicatedWorkerGlobalScope 다.
 const replyToScreenCodecClient = (message: ScreenCodecWorkerResponse, transfer: Transferable[] = []) =>
   self.postMessage(message, { transfer });
 

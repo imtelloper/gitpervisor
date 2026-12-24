@@ -1,6 +1,6 @@
 # Figvisor 네이티브 판 — 라이선스 검토
 
-이 문서는 Figvisor 실행 파일(FigCraft v0.21.0 `apps/figcraft` + `patches/` 0001~0007)에 실제로 컴파일되는 코드와 에셋의
+이 문서는 Figvisor 실행 파일(FigCraft v0.21.0 `apps/figcraft` + `patches/` 0001~0009)에 실제로 컴파일되는 코드와 에셋의
 라이선스를 검토한 결과다. 판정 기준은 `CLAUDE.md` 「라이선스」의 허용 목록이다:
 MIT · Apache-2.0 · BSD · ISC · Zlib · Unicode · CC0 · BSL-1.0 · MPL-2.0(파일을 고치지 않고 쓸 때).
 
@@ -12,17 +12,17 @@ aarch64-apple-darwin · x86_64-apple-darwin) 각각의 `cargo metadata --filter-
 간선으로 따라간 합집합이고, proc-macro 는 뺐다. cargo 는 피처를 워크스페이스 전체로 합쳐 resolve 하므로 이 목록은 **상한**이다.
 각 크레이트의 라이선스 전문은 `FIGVISOR-NOTICES.txt` 에 싣는다(`build.mjs` 가 같은 모듈로 만든다).
 
-## 요약 (2026-12-19, 패치 0001~0007 적용 트리 `b957b7b`)
+## 요약 (2026-12-24, 패치 0001~0009 적용 트리 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3`)
 
 | 구분 | 수 | 판정 |
 |---|---|---|
-| 컴파일되는 크레이트(다섯 타깃 합집합) | 658 | 아래 6개를 뺀 652개가 허용 목록 안 |
+| 컴파일되는 크레이트(다섯 타깃 합집합) | 660 | 아래 6개를 뺀 654개가 허용 목록 안 |
 | 허용 목록 밖 크레이트 | 6 | 아래 표 — 모두 조건부 통과, 글꼴은 사용자 확인(2026-12-19): 싣는다 |
 | 허용 목록 밖 비코드 에셋 | 1 | Inter 글꼴(OFL-1.1, craft-ui-contract 경유) — **사용자 확인(2026-12-19): 싣는다**. 「비코드 에셋」 |
 | GPL · LGPL · AGPL 만 허용하는 크레이트 | 0 | `self_cell` 은 `Apache-2.0 OR GPL-2.0-only` → Apache-2.0 |
 | 특허 코덱 크레이트 | 0 | 0004 이후 craft-video · craft-audio · craft-media · craft-heif · heic-rs 가 다섯 타깃 모두에서 없다. `build.mjs` 가 빌드마다 검사한다 |
 | 0007 로 뺀 이미지 형식의 크레이트 | 0 | 카메라 RAW(craft-raw · craft-crw · craft-develop · craft-develop-model) · JPEG XL(jxl-oxide 와 jxl-* 12개 · zune-jpegxl) · OpenEXR(exr)이 다섯 타깃 모두에서 없고, craft-image-codecs 의 `exr` · `jxl` · `jxl-encode` 피처도 꺼져 있다. `build.mjs` 가 빌드마다 검사한다 |
-| 라이선스 파일이 없는 크레이트 | 51 | SPDX 표현식만 있다(accesskit · objc2 계열 · wasmi 등). 고지 파일에 그 표현식을 싣는다 |
+| 라이선스 파일이 없는 크레이트 | 52 | SPDX 표현식만 있다(accesskit · objc2 계열 · wasmi 등). 고지 파일에 그 표현식을 싣는다 |
 
 0004 로 그래프에서 빠진 것(Windows 기준, 이전 조사 `license-native/win.json` 과 비교): craft-audio · craft-heif · craft-media ·
 craft-video · heic-rs. 모두 MIT OR Apache-2.0 이라 라이선스 판정은 달라지지 않는다 — 뺀 이유는 특허다.
@@ -33,6 +33,10 @@ jxl-coding · jxl-color · jxl-frame · jxl-grid · jxl-image · jxl-jbr · jxl-
 jxl-vardct · zune-jpegxl), OpenEXR(exr · bit_field · lebe · multiversion · target-features · zune-inflate). 라이선스는 모두 허용 목록
 안(MIT · Apache-2.0 · BSD-3-Clause · Zlib)이라 판정은 달라지지 않는다 — 공개된 지 20년이 안 됐거나 제조사 독점 압축이 섞인 형식이라,
 하나씩 확인되지 않은 것은 싣지 않는다는 프로젝트 규칙에 따라 뺐다. WebP(image-webp)는 남는다.
+
+0008 로 더해진 것(658 → 660): `os-still`(MIT, 이 저장소의 자체 크레이트 `scripts/native-editor-shared/os-still` 의 사본 — 운영체제의
+사진 디코더를 부른다)과 `objc2-image-io`(Zlib OR Apache-2.0 OR MIT, macOS 만 — ImageIO 바인딩). 둘 다 허용 목록 안이고, HEIC · AVIF ·
+카메라 RAW 디코더는 여전히 실리지 않는다.
 
 ## 허용 목록 밖 크레이트 — 판정
 
@@ -55,12 +59,12 @@ webpki-roots compiles in".
 | craft-fonts 글꼴(Figtree · Noto CJK · 문서용 글꼴 등) | craft-fonts | OFL-1.1 | **아니오** — `CRAFT_FONTS_DIR` 을 없는 경로로 준다. 빌드 경고 "craft-fonts fonts/manifest.txt skipped" 로 확인 | 해당 없음. 한국어 등 라틴 밖 글자는 시스템 글꼴로 그린다(맑은 고딕 등으로 나오는 것을 화면으로 확인) |
 | **Inter** Regular · SemiBold(라틴 · 그리스 · 키릴 부분 집합) | craft-libs `crates/ui-contract/fonts/inter` | **OFL-1.1** | **예** — craft-ui-contract 의 `build.rs:61-65` 가 `CRAFT_FONTS_DIR` 과 상관없이 OUT_DIR 로 복사하고 데스크톱 판은 `src/fonts/defaults.rs:58-60` 에서 `include_bytes!` 로 싣는다(exe 에서 두 파일의 바이트를 찾아 확인). 영어 UI 의 기본 글꼴이다 | **사용자 확인(2026-12-19): 싣는다**(OFL-1.1 은 허용 목록 밖). 조건(저작권 표기 · 전문 동봉 · 수정 없음 · 단독 판매 없음)은 지킨다 → `FIGVISOR-NOTICES.txt` 「Inter … craft-ui-contract」에 `OFL.txt`("Copyright (c) 2016 The Inter Project Authors") 원문 |
 | 인터페이스 아이콘 SVG: Lucide · Phosphor · Tabler · IBM Carbon | craft-libs `crates/ui-contract/icons/*`(`icons/icons.toml` 이 고른 파일) | ISC · MIT · MIT · Apache-2.0 | **예** — 네 세트의 path 데이터를 exe 에서 찾아 확인 | 통과(허용 목록 안). 저작권 표기 의무 → 각 세트 `LICENSE` 와 `icons/ATTRIBUTION.md` 원문을 `FIGVISOR-NOTICES.txt` 에 싣는다 |
-| 내장 테마 색값(Solarized · Tokyo Night · Nord · One Dark · Gruvbox 등) | craft-libs `crates/theme/themes`, 라이선스 `licenses/` | MIT 등(craft-libs NOTICE) | 예(테마 이름 · 색값) | 통과. craft-libs `ATTRIBUTION.md` 와 `licenses/` 전체를 `FIGVISOR-NOTICES.txt` 에 싣는다 |
+| 내장 테마 색값(Solarized · Tokyo Night · Nord · One Dark · Gruvbox 등) | `vendor/craft-theme/themes`(craft-libs `crates/theme` 사본, 0009), 라이선스 `licenses/` | MIT 등(craft-libs NOTICE) | 예(테마 이름 · 색값) | 통과. craft-libs `ATTRIBUTION.md` 와 `licenses/` 전체를 `FIGVISOR-NOTICES.txt` 에 싣는다. Adwaita · Breeze 는 색값의 출처 · 라이선스 표시가 없어 0009 로 뺐다 |
 | egui 기본 글꼴 5종 | egui 포크 `epaint_default_fonts/fonts` | 위 표 | 예 | 위 표 |
 | 앱 아이콘 `figcraft.ico` · hicolor PNG · `figcraft-256.png` | figcraft 저장소, **0005 가 프레임 도형으로 바꿨다** | MIT OR Apache-2.0(업스트림 `assets/app-icon/LICENSE.txt`) | 예(바뀐 그림) | 통과. 원본 카멜레온 그림은 실행 파일에 들어가지 않는다(exe 에서 뽑은 아이콘을 눈으로 확인) |
 | 기본 UI 키트 `assets/libraries/ui-kit.figcraft` | figcraft | MIT OR Apache-2.0 | 예 | 통과 |
 | UI 번역 카탈로그 | figcraft `crates/ui-egui/locales` | MIT OR Apache-2.0 | 예 | 통과. ArtCraft 가 들어간 번역 줄은 0001 로 뺐다 |
-| craft-libs 기본 테마 `themes/artcraft.json` | craft-libs | MIT OR Apache-2.0 | 예 | 저작권 문제 없음. 이름 문자열이 남는다(아래) |
+| craft-libs 기본 테마 `themes/artcraft.json` | `vendor/craft-theme`(craft-libs 사본) | MIT OR Apache-2.0 | 예 | 저작권 문제 없음. 이름 문자열이 남는다(아래) |
 | ArtCraft 이름 · 로고(`docs/brand/`) | figcraft | 오픈소스 아님 | 로고 파일은 컴파일되지 않는다 | 0001 로 화면 문자열 · 링크를 뺐다 |
 
 ## 남은 원본 이름 — 실행 파일 문자열 검사(Windows x64, 2026-12-18)
@@ -68,7 +72,7 @@ webpki-roots compiles in".
 `build.mjs` 의 표장 검사가 UTF-8 · UTF-16LE 두 가지로 센다. 0001 이 뺀 문자열(`discord.gg` · "ArtCraft Crafting Apps" ·
 "Made by the ArtCraft")과 업스트림 공유 서버 `collab.craftapps.dev` 는 **0건**이다(0001~0003 만 건 지난 빌드에는 서버 주소가
 1건 있었다 — 빈 `FIGCRAFT_DEFAULT_SERVER` 가 먹었다). "artcraft"(대소문자 무시)는 UTF-8 로 25건 남고 UTF-16 은 0건이다. 1건
-(figcraft `apps/figcraft/src/profile_root.rs` 의 Nightly 전용 경로 검사)을 빼면 전부 craft-libs(고치지 않는 git 의존성) 안에 있다:
+(figcraft `apps/figcraft/src/profile_root.rs` 의 Nightly 전용 경로 검사)을 빼면 전부 craft-libs 코드 안에 있다(craft-theme 은 0009 의 vendor 사본, 나머지는 고치지 않는 git 의존성):
 
 검사는 아래 문장을 **바이트 그대로**만 허용하고, 앞에 공백이 있거나 뒤에 공백 · 문장부호가 붙은 맨 "ArtCraft" 는 실패시킨다.
 UI 번역 카탈로그는 Brotli 로 압축돼 실행 파일 검사로는 보이지 않으므로(`crates/ui-egui/build.rs`) 패치를 건 소스의
@@ -80,7 +84,7 @@ UI 번역 카탈로그는 Brotli 로 압축돼 실행 파일 검사로는 보이
 
 | 문자열 | 건수 | 출처(craft-libs @6086036) | 화면에 나오는가 |
 |---|---|---|---|
-| 기본 테마의 `"name": "ArtCraft"` · `craft.artcraft` · 파일 키 · 그 id 를 비교하는 기계어 | 1 · 2 · 1 · 3 | `crates/theme` | 아니오 — FigCraft 에는 테마 고르는 화면이 없다 |
+| 기본 테마의 `"name": "ArtCraft"` · `craft.artcraft` · 파일 키 · 그 id 를 비교하는 기계어 | 1 · 2 · 1 · 3 | `vendor/craft-theme` | 아니오 — FigCraft 에는 테마 고르는 화면이 없다 |
 | "AI apps such as Claude … ArtCraft Launcher › Settings › AI agents …", "Off: turn on AI agents in ArtCraft Launcher …" | 2 | `crates/automation/src/ui/agents/words.rs:11,17` | **조건부.** 환경설정 › AI 에이전트 화면에서 스위트 `AI-MCP` 플래그(`%LOCALAPPDATA%\ArtCraft\flags.toml`)가 켜졌을 때만(`agents/mod.rs:90`). ArtCraft 스위트를 깐 사용자에게만 해당 |
 | "ArtCraft Launcher: agents …", "couldn't watch the ArtCraft Launcher's agents switch …" | 2 | `crates/control/src/agents/switch.rs:76,83` | 로그 문장 |
 | `artcraft-launcher` · `https://getartcraft.com/launcher-catalog.toml` · `ARTCRAFT_LAUNCHER_PRETEND_VERSION` | 2 · 2 · 1 | `crates/update` | 아니오 — 업데이터를 끈 판에서는 불리지 않는다(실행 시험에서 원격 연결 0) |
@@ -99,7 +103,7 @@ UI 번역 카탈로그는 Brotli 로 압축돼 실행 파일 검사로는 보이
 
 ## 크레이트 목록 (license-inventory.mjs 출력)
 
-Crates compiled into the native build (union of 5 targets): 658 (outside the allowlist: 6). Per target: win 497 · linux-x64 563 · linux-arm64 563 · mac-arm64 523 · mac-x64 523.
+Crates compiled into the native build (union of 5 targets): 660 (outside the allowlist: 6). Per target: win 498 · linux-x64 564 · linux-arm64 564 · mac-arm64 525 · mac-x64 525.
 
 ### Outside the allowlist
 
@@ -249,7 +253,7 @@ Crates compiled into the native build (union of 5 targets): 658 (outside the all
 | craft-sketch | 0.1.0 | MIT OR Apache-2.0 | https://github.com/storytold/craft-libs@6086036 | all |
 | craft-svg | 0.1.0 | MIT OR Apache-2.0 | https://github.com/storytold/craft-libs@6086036 | all |
 | craft-tablet | 0.1.0 | MIT OR Apache-2.0 | https://github.com/storytold/craft-libs@6086036 | all |
-| craft-theme | 0.1.0 | MIT OR Apache-2.0 | https://github.com/storytold/craft-libs@6086036 | all |
+| craft-theme | 0.1.0 | MIT OR Apache-2.0 | workspace | all |
 | craft-tiff | 0.1.0 | MIT OR Apache-2.0 | https://github.com/storytold/craft-libs@6086036 | all |
 | craft-tracked | 0.1.0 | MIT OR Apache-2.0 | https://github.com/storytold/craft-libs@6086036 | all |
 | craft-ui | 0.1.0 | MIT OR Apache-2.0 | https://github.com/storytold/craft-libs@6086036 | all |
@@ -500,6 +504,7 @@ Crates compiled into the native build (union of 5 targets): 658 (outside the all
 | objc2-encode | 4.1.0 | MIT | crates.io | mac-arm64, mac-x64 |
 | objc2-foundation | 0.2.2 | MIT | crates.io | mac-arm64, mac-x64 |
 | objc2-foundation | 0.3.2 | MIT | crates.io | mac-arm64, mac-x64 |
+| objc2-image-io | 0.3.2 | Zlib OR Apache-2.0 OR MIT | crates.io | mac-arm64, mac-x64 |
 | objc2-io-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT | crates.io | mac-arm64, mac-x64 |
 | objc2-io-surface | 0.3.2 | Zlib OR Apache-2.0 OR MIT | crates.io | mac-arm64, mac-x64 |
 | objc2-metal | 0.2.2 | MIT | crates.io | mac-arm64, mac-x64 |
@@ -513,6 +518,7 @@ Crates compiled into the native build (union of 5 targets): 658 (outside the all
 | ordered-float | 5.5.1 | MIT | crates.io | all |
 | ordered-stream | 0.2.0 | MIT OR Apache-2.0 | crates.io | linux-x64, linux-arm64 |
 | os_pipe | 1.2.3 | MIT | crates.io | linux-x64, linux-arm64 |
+| os-still | 0.0.0 | MIT | workspace | all |
 | parking | 2.2.1 | Apache-2.0 OR MIT | crates.io | linux-x64, linux-arm64 |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | crates.io | all |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | crates.io | all |

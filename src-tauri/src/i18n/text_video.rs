@@ -20,6 +20,25 @@ pub fn video_ffmpeg_not_found() -> &'static str {
     }
 }
 
+/// AVIF 로 바꾸려는데 찾은 FFmpeg 가 AVIF 를 못 쓴다 — AV1 인코더가 없거나 5.1 전 판이다.
+pub fn avif_encoder_missing(ffmpeg: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!(
+            "이 ffmpeg로는 AVIF를 만들 수 없습니다: {ffmpeg} — 설정 › 코드 도구에서 AV1 인코더(libaom-av1)가 든 ffmpeg 5.1 이상의 경로를 지정하세요"
+        ),
+        Lang::En => format!(
+            "This ffmpeg cannot write AVIF: {ffmpeg} — in Settings › Code tools, set the path of ffmpeg 5.1 or later with the AV1 encoder (libaom-av1)"
+        ),
+    }
+}
+
+pub fn avif_encode_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("AVIF로 바꾸지 못했습니다: {err}"),
+        Lang::En => format!("Failed to convert to AVIF: {err}"),
+    }
+}
+
 pub fn video_run_failed(bin: &dyn Display, err: &dyn Display) -> String {
     match lang() {
         Lang::Ko => format!("실행 실패({bin}): {err}"),

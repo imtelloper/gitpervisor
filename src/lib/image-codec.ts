@@ -1,15 +1,11 @@
 // 이미지 인코딩 코덱 — 변환·편집 저장의 공통 백엔드(프론트 전용).
 //
 // png/jpeg/webp 는 Chromium(WebView2)의 canvas.toBlob 으로 네이티브 인코딩한다(품질 인자 지원).
-// avif 는 Chromium canvas 가 인코딩을 못 하므로 네이티브를 먼저 시도하고, 실패하면
-// @jsquash/avif(WASM)로 폴백한다 — **Worker 에서**(avif-worker-client.ts). 코덱 wasm 은 avif 를 고를 때만 로드된다.
+// avif 는 Chromium canvas 가 인코딩을 못 하므로 네이티브를 먼저 시도하고, 안 되면 PNG 를 백엔드로 보내 **사용자가 받은 FFmpeg** 로
+// 굽는다(commands/still_image.rs). 앱은 AV1 코덱을 싣지 않는다 — WASM 코덱을 다시 들이지 마라(CLAUDE.md 「라이선스」).
 
 import { currentMessages } from "../i18n/ui-language";
-import { encodeAvifInWorker } from "./avif-worker-client";
-
-// "AVIF로 변환"은 사용자가 크기를 줄이려고 고르는 작업이다 — 느려도 작은 쪽(jsquash 기본값)을 쓴다.
-// 메모 이미지(붙여넣는 즉시 보여야 한다)는 다른 값을 쓴다(memo-image-pipeline.ts).
-const AVIF_CONVERT_SPEED = 6;
+import { ipc } from "./ipc";
 
 export type ImgFormat = "png" | "jpeg" | "webp" | "avif";
 
@@ -72,7 +68,7 @@ async function canvasToBytes(
 
 /**
  * 캔버스 픽셀을 지정 포맷 바이트로 인코딩한다. quality 는 0–100(png 무시).
- * avif 는 네이티브 미지원 시 @jsquash/avif(WASM)로 폴백한다.
+ * avif 는 네이티브 미지원 시 사용자의 FFmpeg 로 굽는다 — 없으면 어디서 받는지 담은 IpcError(TOOL_NOT_FOUND)로 실패한다.
  */
 export async function encodeCanvas(
   canvas: HTMLCanvasElement,
@@ -92,24 +88,22 @@ export async function encodeCanvas(
   }
   // ── avif ──
   // 일부 런타임은 네이티브 avif 인코딩을 지원할 수 있다 — 1x1 탐침으로 한 번만 확인해(캐시),
-  // 미지원 런타임에서 전체 해상도 PNG를 헛인코딩하는 낭비를 피한다. 미지원이면 wasm로 폴백.
+  // 미지원 런타임에서 전체 해상도 PNG를 헛인코딩하는 낭비를 피한다.
   if (await supportsNativeAvif()) {
     const native = await canvasToBytes(canvas, "image/avif", q / 100);
     if (native) return native;
   }
+  const alpha = !canvasIsOpaque(canvas);
+  return new Uint8Array(await ipc.imageEncodeAvif(await encodeCanvas(canvas, "png"), q, alpha));
+}
+
+/** 투명한 픽셀이 하나도 없는가 — 메모 그림을 JPEG 로 바꿔도 되는지, AVIF 에 투명 채널을 실어야 하는지를 가른다. */
+export function canvasIsOpaque(canvas: HTMLCanvasElement): boolean {
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error(currentMessages().lib.imageCodec.canvasContextUnavailable);
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  // 메인 스레드에서 jsquash 를 부르지 않는다. 스크린샷 한 장에 6~13초 UI 가 멈추고(실측), 릴리스에서는 문서 CSP 가
-  // 메인 스레드의 WASM 컴파일을 거절해 **아예 실패한다** — dev 는 CSP 가 없어 이게 안 보였다(avif-worker-client.ts).
-  const buf = await encodeAvifInWorker(
-    imageData.data.buffer,
-    canvas.width,
-    canvas.height,
-    q,
-    AVIF_CONVERT_SPEED,
-  );
-  return new Uint8Array(buf);
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  for (let i = 3; i < data.length; i += 4) if (data[i] !== 255) return false;
+  return true;
 }
 
 /** 런타임의 네이티브 AVIF 캔버스 인코딩 지원 여부(1x1 탐침, 1회 캐시). */

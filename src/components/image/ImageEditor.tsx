@@ -1774,7 +1774,7 @@ export default function ImageEditor() {
     const stamp =
       !ignoreStamp && relPath === path ? stampRef.current ?? undefined : undefined;
     setBusy(true);
-    // renderOutput()은 동기지만 encodeCanvas는 avif에서 wasm을 동적 로드하므로 프라미스로 처리.
+    // renderOutput()은 동기지만 encodeCanvas는 비동기다(avif는 백엔드 FFmpeg까지 다녀온다) — 프라미스로 처리.
     // 에셋 디코드를 먼저 끝낸다 — 안 그러면 회색 자리가 저장 파일에 그대로 굳는다(39 §3.6).
     void ensureAssets(docRef.current)
       .then(async () => {

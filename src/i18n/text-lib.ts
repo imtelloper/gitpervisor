@@ -106,7 +106,14 @@ const ko = {
     pasteFailed: (reason: string) => `붙여넣기에 실패했습니다 — ${reason}`,
     clipboardEmpty: "클립보드가 비어 있습니다",
   },
-  themeLabel: { darcula: "다크 (Darcula)", light: "라이트 (IntelliJ)" },
+  // 테마 · 터미널 배합의 화면 이름. 키는 저장된 id 를 따르고(바꾸면 사용자 설정이 깨진다), 이름은 우리 것만 쓴다.
+  themeLabel: {
+    darcula: "다크",
+    light: "라이트",
+    dracula: "보랏빛 밤",
+    monokai: "파랑 밤",
+    monokaiSoft: "따뜻한 밤",
+  },
   translateWaitingForOtherAiJob: "다른 AI 작업이 끝나면 시작합니다…",
   // lib/events.ts — 백엔드 이벤트(op-finished·내보내기·전사 종결)로 뜨는 토스트.
   gitOpLabel: { push: "푸시", pull: "풀", fetch: "페치" },
@@ -253,7 +260,13 @@ export const libText = defineText(ko, {
       pasteFailed: (reason) => `Paste failed — ${reason}`,
       clipboardEmpty: "The clipboard is empty",
     },
-    themeLabel: { darcula: "Dark (Darcula)", light: "Light (IntelliJ)" },
+    themeLabel: {
+      darcula: "Dark",
+      light: "Light",
+      dracula: "Violet Night",
+      monokai: "Blue Night",
+      monokaiSoft: "Warm Night",
+    },
     translateWaitingForOtherAiJob: "Waiting for another AI task to finish…",
     gitOpLabel: EN_GIT_OP,
     gitOpDone: (label) => `${label} complete`,

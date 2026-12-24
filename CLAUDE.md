@@ -148,6 +148,9 @@ New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\com.greathoon.gitpervisor.d
     dev 빌드는 커밋된 파일을 싣는다.
   - react-icons 세트는 세트마다 라이선스가 다르다(Font Awesome · Game Icons는 CC BY). 스크립트의 `REACT_ICON_SETS`에
     없는 세트를 import하면 빌드가 멈춘다 — 라이선스를 보고 추가하라.
+  - 코드 편집기(Monaco)의 아이콘 글꼴은 원래 것(Codicons, CC BY) 대신 Tabler Icons(MIT)로 만든 `src/assets/fonts/editor-icons.ttf` 를 싣는다
+    (`vite.config.ts` 가 바꿔 끼우고, 원래 글꼴이 번들에 들어오면 빌드가 멈춘다). **monaco-editor 를 올리면 `scripts/make-editor-icons.py` 를 다시 돌려라** —
+    새 아이콘이 생기면 스크립트는 멈추지만, 안 돌리면 빌드는 통과하고 그 아이콘만 화면에서 빠진다.
   - 분류 요약만 보려면 `node scripts/third-party-notices.mjs --list`.
 - **특허는 저작권 고지로 해결되지 않는다.** H.264 · HEVC · AAC 같은 코덱을 소스에서 빌드해 배포하면 특허 사용료 문제가 따로 생긴다.
   코덱은 OS 것(Media Foundation · VideoToolbox)만 쓴다 — 순서는 macOS VideoToolbox 하나, Windows 하드웨어 MFT → 소프트웨어 MFT,
@@ -372,8 +375,10 @@ rm -f installers/Gitpervisor_<이전버전>*
 - 빌드는 `node scripts/figvisor-native/build.mjs [--work <폴더>]` — 업스트림을 고정 커밋으로 **저장소 밖** 작업 폴더에 받아
   `patches/` 를 걸고 검사한 뒤 `src-tauri/binaries/` 에 놓는다. CI 는 `.github/actions/figvisor-bin` 이 캐시에서 꺼내거나 빌드한다.
 - 지우지 마라: `patches/.gitattributes` 의 `-text`(0002 에 업스트림 CR 이 있다) · 0004 의 코덱 제거(되살리지 않는다) ·
-  0005 의 업데이터 · 링크 등록 끄기 · 0007 의 이미지 형식 제거(카메라 RAW · JPEG XL · OpenEXR, 되살리지 않는다) ·
-  build.mjs 의 코덱 · 이미지 형식 · 표장 검사.
+  0005 의 업데이터 · 링크 등록 끄기 · 0007 의 이미지 디코더 제거(카메라 RAW · JPEG XL · OpenEXR 의 코드는 되살리지 않는다 —
+  HEIC · AVIF · RAW 는 0008 이 OS 디코더로 연다) · 0009 의 내장 테마 둘(Adwaita · Breeze) 빼기 — `vendor/craft-theme` 사본은 판을 올릴 때
+  다시 만든다(`PROVENANCE.md`) · build.mjs 의 코덱 · 이미지 형식 · 표장 검사.
+- 패치 안의 `vendor/os-still` 은 `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
 - 업스트림 판 올리기는 `scripts/figvisor-native/PROVENANCE.md`. 패치 · build.mjs 를 바꾸면 **main 을 먼저 밀어**
   `figvisor.yml` 이 캐시를 데우고 세 OS 빌드를 확인하게 한 뒤 태그를 민다(태그 실행은 main 캐시만 읽는다).
 
@@ -383,8 +388,18 @@ rm -f installers/Gitpervisor_<이전버전>*
   빌드 공용 코드는 `scripts/native-editor-build.mjs`, CI 는 `.github/actions/native-editor-bin` 과 `native-editors.yml` 이다. 편집기를
   더하려면 이 넷에 얹는다(`figvisor-native/build.mjs` 는 캐시 키라서 아직 옛 모양 그대로다).
 - 빌드는 `node scripts/filmvisor-native/build.mjs [--work <폴더>]`. 패치 · build.mjs 를 바꿨을 때의 순서(main 먼저)도 같다.
-- **영상 · 소리 코덱은 OS 와 그래픽 드라이버 것만 부른다.** 0006 이 뺀 구현(H.264 · HEVC · VP8/9 · AV1 · AAC · ProRes · DNx · MPEG-2 · AC-3 · Opus)과
-  0007 이 뺀 이미지 형식을 되살리지 마라 — build.mjs 의 `leftOut` 검사가 잡는다. `crates/stream-headers` 에는 머리 파서만 둔다(픽셀을 푸는 표 · 코드 금지).
+- Adwaita · Breeze 내장 테마는 `vendor/craft-theme` 사본으로 뺐다(0015). 되살리지 마라 — 판을 올릴 때 사본을 다시 만든다(`PROVENANCE.md`).
+- 10비트 · 투명 중간 파일은 자체 형식이다(0016 · 0017, `crates/intermediate`) — 앱 내부용이라 내보내기 목록에 넣지 않는다. 비트열을 고치기 전에 지킬 것:
+  띠는 표준 재시작 표시(RSTn)로 찾고(위치 표만으로 찾지 않는다), 화질 값은 호출마다 하나로 고정하며, 산술 부호화 · JPEG-LS 를 넣지 않고,
+  남의 코덱 소스에서 표 · 상수를 옮기지 않는다.
+- **영상 · 소리 코덱은 OS 와 그래픽 드라이버 것만 부른다.** 예외는 **디코드만** 둘이다 — 0011 이 되살린 MPEG-1/2 영상(인코더 · TS/PS 분리는 계속 금지)과
+  0013 의 AC-3 소리(`vendor/ac3` 사본 — E-AC-3 · 인코더는 뺐고 craft-audio 의 `ac3-decode` 는 계속 끈다).
+  0006 이 뺀 나머지 구현(H.264 · HEVC · VP8/9 · AV1 · AAC · ProRes · DNx · E-AC-3 · Opus)과 0007 이 뺀 나머지 이미지 형식을 되살리지 마라 —
+  build.mjs 의 `leftOut` 검사가 잡는다. OpenEXR 은 0018 이 무압축 · RLE · ZIPS · ZIP 읽기만 되살렸다(`vendor/exr` 사본 — PIZ · PXR24 · B44 · DWA 구현과
+  쓰기는 되살리지 마라). HEIC · AVIF · RAW 는 0014 가 운영체제 디코더로 연다(`vendor/os-still` 사본 — 원본을 고치면 다시 복사해 패치를
+  다시 뽑는다). `crates/stream-headers` 에는 머리 파서만 둔다(픽셀을 푸는 표 · 코드 금지).
+- 앱이 못 여는 형식(TS/PS · ProRes · DNx · E-AC-3 등)은 사용자가 받은 FFmpeg 로 변환해 연다(0009 의 다리 — 환경변수 `FILMVISOR_FFMPEG` 로 경로를 넘긴다,
+  `commands/filmvisor.rs`). FFmpeg 를 설치 파일에 싣지 않는다.
 
 ## Pdfvisor — 함께 싣는 PDF 편집기
 
@@ -392,6 +407,10 @@ rm -f installers/Gitpervisor_<이전버전>*
   (`node scripts/pdfvisor-native/build.mjs [--work <폴더>]`). 앱 안 PDF 뷰어는 그대로 있고, Pdfvisor 는 기능 모음 버튼과 파일 우클릭으로 연다.
 - **한글은 컴퓨터에 깔린 한국어 글꼴에서 쓴 글자만 문서에 넣어 쓴다**(0010 — 글꼴은 싣지 않는다. 넣기를 막은 글꼴은 `fsType` 으로 거른다).
   안 되는 자리(필기체 서명 · 가리기 위 글자 · 스탬프 등)와 한계는 `PROVENANCE.md` 「알려진 한계」.
+- **텍스트 인식은 Windows · macOS 에서 운영체제의 글자 인식을 쓴다**(0011, `crates/ocr/src/system.rs`). Linux 는 Tesseract 이고, 모델은 싣지 않는다.
+- **HEIC · AVIF · 카메라 RAW 사진은 운영체제의 디코더로 열어 PDF 에 넣는다**(0013 — 디코더는 싣지 않는다). 패치 안의 `vendor/os-still` 은
+  `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
+- Adwaita · Breeze 내장 테마는 `vendor/craft-theme` 사본으로 뺐다(0014). 되살리지 마라 — 판을 올릴 때 사본을 다시 만든다(`PROVENANCE.md`).
 - 되살리지 마라: 0007 이 뺀 OpenEXR · JPEG XL · PRC 3D, 0008 이 뺀 글꼴(JetBrains Mono · Dancing Script), OCR 모델(CC BY-SA).
   `vendor/craft-image-codecs` 는 craft-libs 사본이라 판을 올릴 때 새 rev 에서 다시 만든다(`PROVENANCE.md`).
 

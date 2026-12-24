@@ -9,6 +9,8 @@
 //! 빠르게(태스크 79, `DOCS/task/79-heic-speed.md`): 썸네일 크기는 그리드를 잇지 않고 파일 안 내장 썸네일 스트림만 푼다,
 //! 디코더 스레드 풀을 끈다(`-threads 1`), probe 를 기억한다, 썸네일과 보기(뷰어·글자 인식)가 다른 줄에 선다.
 //! Windows 썸네일은 그보다 먼저 WIC 가 해 본다(`still_image_wic.rs`).
+//!
+//! 거꾸로 **AVIF 로 굽는 것**(`image_encode_avif`)도 여기 있다. 앱은 AV1 코덱을 싣지 않는다 — 사용자가 받은 ffmpeg 만 쓴다.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -16,11 +18,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use serde::Deserialize;
+use tauri::ipc::{Request, Response};
+use tauri::{AppHandle, State};
 use tokio::sync::Semaphore;
 
-use super::video::{run_capture_bytes, FfmpegBin};
+use super::video::{find_ffmpeg, run_capture_bytes, FfmpegBin};
 use crate::error::{ErrorCode, IpcError};
-use crate::i18n::text_files;
+use crate::i18n::{text_files, text_video};
+use crate::state::AppState;
 
 #[derive(Deserialize, Default)]
 struct Probe {
@@ -158,6 +163,79 @@ pub(crate) async fn still_to_jpeg(
         return Err(IpcError::new(ErrorCode::Io, text_files::fav_image_open_failed(line)));
     }
     Ok(out)
+}
+
+/// 캔버스가 준 PNG(본문) → AVIF 바이트. 웹뷰의 캔버스는 AVIF 로 저장하지 못한다.
+/// 헤더: `x-gpv-quality`(0~100) · `x-gpv-alpha`("1" = 투명한 픽셀이 있다).
+#[tauri::command]
+pub async fn image_encode_avif(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<Response, IpcError> {
+    let header = |k: &str| request.headers().get(k).and_then(|v| v.to_str().ok());
+    let bad = |what: &str| IpcError::new(ErrorCode::Io, text_video::avif_encode_failed(&format!("image_encode_avif: {what}")));
+    let quality = header("x-gpv-quality")
+        .and_then(|q| q.parse::<u8>().ok())
+        .filter(|q| *q <= 100)
+        .ok_or_else(|| bad("x-gpv-quality"))?;
+    let alpha = header("x-gpv-alpha") == Some("1");
+    let png = super::raw_file::request_body_bytes(request.body()).ok_or_else(|| bad("raw body"))?;
+    let bin = find_ffmpeg(&app, state.inner())?;
+    png_to_avif(&bin.ffmpeg, &png, quality, alpha).await.map(Response::new)
+}
+
+async fn png_to_avif(ffmpeg: &Path, png: &[u8], quality: u8, alpha: bool) -> Result<Vec<u8>, IpcError> {
+    // 기억해 두지 않는다 — 안내를 보고 다른 ffmpeg 로 바꾼 사용자가 앱을 다시 켜야 하면 안 되고, 변환에 비하면 공짜다.
+    // 인코더가 있어도 5.1 전 판(Ubuntu 22.04 의 4.4)은 AVIF 를 못 쓴다 — avif 먹서와 같은 판에 들어온 `-still-picture` 로 둘을 함께 본다.
+    let (_, help, _) = run_capture_bytes(ffmpeg, &["-hide_banner", "-h", "encoder=libaom-av1"], 10).await?;
+    if !String::from_utf8_lossy(&help).contains("-still-picture") {
+        return Err(IpcError::new(ErrorCode::ToolNotFound, text_video::avif_encoder_missing(&ffmpeg.display())));
+    }
+    // 파이프로는 못 받는다 — avif 먹서는 쓴 자리로 돌아가 고친다("muxer does not support non seekable output", 8.0 실측).
+    let dir = std::env::temp_dir().join(format!("gpv-avif-{}", uuid::Uuid::new_v4().simple()));
+    let made = png_to_avif_in(ffmpeg, &dir, png, quality, alpha).await;
+    if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
+        log::warn!("[image-convert] failed to remove {}: {e}", dir.display());
+    }
+    made
+}
+
+async fn png_to_avif_in(ffmpeg: &Path, dir: &Path, png: &[u8], quality: u8, alpha: bool) -> Result<Vec<u8>, IpcError> {
+    let failed = |e: &dyn std::fmt::Display| IpcError::new(ErrorCode::Io, text_video::avif_encode_failed(e));
+    let (src, dst) = (dir.join("in.png"), dir.join("out.avif"));
+    tokio::fs::create_dir(dir).await.map_err(|e| failed(&e))?;
+    tokio::fs::write(&src, png).await.map_err(|e| failed(&e))?;
+    let args = avif_args(&src.display().to_string(), &dst.display().to_string(), quality, alpha);
+    let (code, _, err) = run_capture_bytes(ffmpeg, &args, 150).await?;
+    if code != 0 {
+        return Err(failed(&err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("")));
+    }
+    tokio::fs::read(&dst).await.map_err(|e| failed(&e))
+}
+
+fn avif_args(src: &str, dst: &str, quality: u8, alpha: bool) -> Vec<String> {
+    // 색 꼬리표를 다 적는다 — 비워 두면 뷰어마다 행렬 · 범위를 다르게 짐작해 색이 달라진다. 행렬은 scale 에 맡기지 않는다: 7.0 전 판
+    // (Ubuntu 24.04 · Debian 12 의 ffmpeg)은 바꾸기만 하고 꼬리표를 안 남긴다(6.1 · 5.1 실측). 4:2:0 은 종전 인코더의 기본값이다.
+    let color = "scale=out_color_matrix=bt601:out_range=pc:flags=accurate_rnd+full_chroma_inp,format=yuv420p,\
+                 setparams=range=pc:colorspace=bt470bg:color_primaries=bt709:color_trc=iec61966-2-1";
+    let mut graph = format!("[0:v]{color}[color]");
+    let mut maps = vec!["-map", "[color]"];
+    if alpha {
+        // 투명은 두 번째 흑백 스트림이다. RGB 꼬리표가 남으면 인코더가 거절한다("Subsampling must be 0 with AOM_CICP_MC_IDENTITY").
+        graph = format!(
+            "[0:v]split[c][a];[c]{color}[color];[a]alphaextract,format=gray,setparams=colorspace=bt470bg:range=pc[alpha]"
+        );
+        maps.extend(["-map", "[alpha]"]);
+    }
+    // 품질 0~100 → AV1 양자화 63~0(종전 인코더와 같은 식). 정지 영상 전용 모드라 12MP 한 장에 1~2초다(24코어 실측).
+    let crf = ((100 - u32::from(quality)) * 63 + 50) / 100;
+    ["-hide_banner", "-nostdin", "-v", "error", "-i", src, "-filter_complex", &graph]
+        .into_iter()
+        .chain(maps)
+        .chain(["-c:v", "libaom-av1", "-still-picture", "1", "-usage", "allintra", "-cpu-used", "6", "-crf", &crf.to_string(), dst])
+        .map(String::from)
+        .collect()
 }
 
 /// (경로, mtime, 크기) — 같은 파일을 썸네일 뒤에 뷰어가 또 probe 하던 ≈90ms 를 던다.
@@ -445,6 +523,61 @@ mod tests {
             assert_eq!(thumb_slot_count(cores), want, "{cores}코어");
         }
         assert_eq!(StillLane::View.slots().available_permits(), 2, "보기 줄은 둘");
+    }
+
+    /// 쓸 인코더가 없으면 바꾸기 전에 이유와 갈 곳을 말한다 — ffmpeg 가 아닌 실행 파일(이 시험 자신)로 확인.
+    #[tokio::test]
+    async fn avif_without_an_av1_encoder_says_where_to_get_one() {
+        let me = std::env::current_exe().unwrap();
+        let e = png_to_avif(&me, b"", 90, false).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::ToolNotFound);
+        assert!(e.message.contains("libaom-av1") && e.message.contains(&me.display().to_string()), "{}", e.message);
+    }
+
+    /// 실제 ffmpeg 로 — `cargo test --lib avif_real -- --ignored --nocapture`. 홀수 크기, 투명 있음/없음, 색이 그대로인지.
+    #[tokio::test]
+    #[ignore = "PATH 의 ffmpeg(libaom-av1) 필요 — 되읽는 쪽이 투명 스트림을 여는 7.0 이상"]
+    async fn avif_real_ffmpeg_keeps_size_color_and_alpha() {
+        let ffmpeg = crate::tools::runner::find_on_path("ffmpeg").expect("ffmpeg");
+        let (w, h) = (641u32, 361u32);
+        // 왼쪽 절반은 불투명한 빨강 계열, 오른쪽 절반은 파랑 계열(투명 시험에서는 반투명).
+        let png = |right_alpha: u8| {
+            let img = image::RgbaImage::from_fn(w, h, |x, _| {
+                image::Rgba(if x < w / 2 { [200, 50, 25, 255] } else { [30, 140, 230, right_alpha] })
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let has = |b: &[u8], tag: &[u8]| b.windows(tag.len()).any(|x| x == tag);
+        for alpha in [false, true] {
+            let avif = png_to_avif(&ffmpeg, &png(if alpha { 128 } else { 255 }), 90, alpha).await.unwrap_or_else(|e| panic!("{}", e.message));
+            eprintln!("alpha={alpha}: {} B", avif.len());
+            assert_eq!(&avif[4..12], b"ftypavif");
+            assert_eq!(has(&avif, b"auxl"), alpha, "투명 채널은 투명이 있을 때만");
+            assert!(has(&avif, b"colrnclx\x00\x01\x00\x0d\x00\x05\x80"), "색 꼬리표: bt709 · sRGB · bt601 행렬 · 전체 범위");
+            let f = std::env::temp_dir().join(format!("gpv-avif-test-{}.avif", uuid::Uuid::new_v4().simple()));
+            std::fs::write(&f, &avif).unwrap();
+            let src = f.display().to_string();
+            let decode = |map: &'static str, fmt: &'static str| {
+                let args = ["-v", "error", "-i", &src, "-map", map, "-f", "rawvideo", "-pix_fmt", fmt, "pipe:1"].map(String::from);
+                let ffmpeg = ffmpeg.clone();
+                async move { run_capture_bytes(&ffmpeg, &args, 30).await.unwrap() }
+            };
+            let (code, rgb, err) = decode("0:0", "rgb24").await;
+            assert_eq!((code, rgb.len()), (0, (w * h * 3) as usize), "{err}");
+            let px = |buf: &[u8], x: u32, n: usize| buf[((h / 2 * w + x) as usize * n)..][..n].to_vec();
+            for (x, want) in [(100, [200u8, 50, 25]), (500, [30, 140, 230])] {
+                let got = px(&rgb, x, 3);
+                assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 4), "x={x}: {got:?} ≠ {want:?}");
+            }
+            if alpha {
+                let (_, gray, err) = decode("0:1", "gray").await;
+                assert_eq!(gray.len(), (w * h) as usize, "{err}");
+                assert!(px(&gray, 100, 1)[0] >= 253 && px(&gray, 500, 1)[0].abs_diff(128) <= 2, "{:?}", (px(&gray, 100, 1), px(&gray, 500, 1)));
+            }
+            std::fs::remove_file(&f).unwrap();
+        }
     }
 
     #[test]

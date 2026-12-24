@@ -23826,6 +23826,19 @@ index c490f3402fd4b16983c231a4e44083f545d3bc63..887c00f754b8280b0079b38e5ca5b623
      }
  
      #[test]
+diff --git a/crates/format/tests/fixtures.rs b/crates/format/tests/fixtures.rs
+index 25e7a42cdecddd1e1565eaddd52ee2544553bc49..ab048dba1ba9f198e23947fd1fee0d2a94f8d549 100644
+--- a/crates/format/tests/fixtures.rs
++++ b/crates/format/tests/fixtures.rs
+@@ -149,7 +149,7 @@ fn future_schema_is_refused_with_a_clear_error() {
+     v["version"] = 99.into();
+     let e = decode(&serde_json::to_vec(&v).unwrap()).unwrap_err();
+     assert!(matches!(e, FormatError::TooNew { found: 99, .. }), "{e}");
+-    assert!(e.to_string().contains("Update Filmvisor"));
++    assert!(e.to_string().contains("Update FilmCraft"));
+ }
+ 
+ /// Build a project with `n` clips (half video, half linked audio) on 4+4 tracks.
 diff --git a/crates/platform/Cargo.toml b/crates/platform/Cargo.toml
 index 4f34afd1eb9627d671d3c429b571857ac8d512e1..b42d453e62fa73bc4518c2a6857a6ff411ef032c 100644
 --- a/crates/platform/Cargo.toml

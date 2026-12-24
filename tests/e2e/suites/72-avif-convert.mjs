@@ -2,16 +2,16 @@
 // **DOM 만으로** 돌리고, 디스크에 진짜 AVIF 가 생겼는지로 판정한다.
 //
 // 왜 이 스위트가 있나(2026-11-25): 설치본에서 AVIF 변환이 **24장 전부** 실패했다. AVIF 는 WebView 가 직접 인코딩하지
-// 못해 WASM 코덱(@jsquash/avif)으로 간다. 릴리스의 문서 CSP 에는 'wasm-unsafe-eval' 이 없어 메인 스레드의 WASM 컴파일이
-// 거절되는데, v0.3.1(CSP 도입)~v0.16.8 은 그 코덱을 메인 스레드에서 불렀다 — dev 창은 devUrl 을 직접 로드해 CSP 가
-// 없으므로 개발·e2e 에서는 늘 됐고, 릴리스에서만 넉 달 동안 조용히 전부 실패했다(일괄 변환은 사유도 버렸다).
-// v0.17.0 이 코덱을 전용 Worker 로 옮겼다(avif-worker-client.ts). 이 스위트는 그게 **릴리스와 같은 조건에서** 도는지 본다.
+// 못해 그때는 WASM 코덱을 메인 스레드에서 불렀는데, 릴리스의 문서 CSP 에는 'wasm-unsafe-eval' 이 없어 거절됐다 — dev 창은
+// devUrl 을 직접 로드해 CSP 가 없으므로 개발·e2e 에서는 늘 됐고, 릴리스에서만 넉 달 동안 조용히 전부 실패했다(일괄 변환은
+// 사유도 버렸다). 2026-12-23 부터 앱은 AV1 코덱을 싣지 않고 **사용자의 ffmpeg** 로 굽는다(image_encode_avif — PNG 를 raw IPC 로
+// 보내고 AVIF 를 raw 로 받는다). 이 스위트는 그 길이 **릴리스와 같은 조건에서** 도는지 본다. ffmpeg 가 없으면 건너뛴다.
 //
 // 창의 DEV 여부로 두 모드를 가른다(61-pdf.mjs 와 같은 구분):
 //   dev 모드  (`__gpv.ui` 있음) — 변환 동선만. CSP 단언은 사유를 달고 skip(dev 창엔 CSP 가 없어 판정할 것이 없다).
 //   prod 모드 (`__gpv` 없음 · `node tests/e2e/shard.mjs prod`) — 프로덕션 번들 + security.csp 가 걸린 실제 Tauri 창.
 //             변환 동선 + "이 창에서 메인 스레드 WASM 은 실제로 거절된다"(양성 대조). 대조가 초록이어야 변환 성공이
-//             "CSP 아래에서도 된다"는 뜻이 된다 — CSP 가 안 걸린 창이면 변환은 무엇을 해도 통과한다.
+//             "CSP 아래에서도 된다"는 뜻이 된다 — CSP 가 안 걸린 창이면 릴리스에서 되는지 알 수 없다.
 //
 // dev 훅을 쓰지 않는 이유: prod 번들에는 훅이 없다. 훅으로 돌리는 단언은 정작 문제가 난 환경에서 못 돈다.
 //
@@ -57,7 +57,7 @@ function pngChunk(type, data) {
   return Buffer.concat([head, body, tail]);
 }
 /** 가로·세로 그라디언트 RGBA PNG — 단색이 아니라야 "인코더가 뭔가 했다"가 크기로 드러난다. */
-function gradientPng(w, h, blue) {
+function gradientPng(w, h, blue, alpha) {
   const stride = w * 4 + 1;
   const raw = Buffer.alloc(stride * h);
   for (let y = 0; y < h; y++) {
@@ -66,7 +66,7 @@ function gradientPng(w, h, blue) {
       raw[o] = Math.floor((x * 255) / w);
       raw[o + 1] = Math.floor((y * 255) / h);
       raw[o + 2] = blue;
-      raw[o + 3] = 255;
+      raw[o + 3] = alpha;
     }
   }
   const ihdr = Buffer.alloc(13);
@@ -95,10 +95,16 @@ export async function run({ cdp, report: r, fix }) {
     if (!r.check("(prod) 훅 없는 창의 origin 이 http://tauri.localhost 다", origin === "http://tauri.localhost", `origin=${origin}`)) return;
   }
 
+  const tool = await cdp.try("video_tool_status", {});
+  if (!tool.ok || !tool.r?.found) {
+    r.skip("AVIF 일괄 변환", "ffmpeg 미발견 — 앱은 AV1 인코더를 싣지 않아 사용자의 ffmpeg 가 있어야 변환된다");
+    return;
+  }
+
   // 회차마다 다른 폴더 — 앞 회차가 남긴 .avif 가 있으면 "이미 있음(충돌)"으로 빠져 변환을 건너뛴다.
   const DIR = `gpv-avif-${randomBytes(3).toString("hex")}`;
   // 마지막 장은 카메라 사진 크기(12MP)다 — 사고가 난 입력이 4032×3024 JPG 25장이었다. 작은 그림만 재면 "큰 사진에서만
-  // 코덱이 죽는다"(WASM 힙)를 못 본다. 행마다 같은 그라디언트라 PNG 는 작고 만드는 데 1초쯤 든다.
+  // 죽는다"(시간 초과·메모리)를 못 본다. 행마다 같은 그라디언트라 PNG 는 작고 만드는 데 1초쯤 든다.
   const SIZES = [
     [96, 64],
     [320, 200],
@@ -124,7 +130,8 @@ export async function run({ cdp, report: r, fix }) {
   const abs = (stem, ext = srcExt[stem]) => join(fix.repo, DIR, `${stem}.${ext}`);
   mkdirSync(join(fix.repo, DIR), { recursive: true });
   if (samples) for (const [stem, ext] of items) copyFileSync(join(from, `${stem}.${ext}`), abs(stem));
-  else SIZES.forEach(([w, h], i) => writeFileSync(abs(stems[i]), gradientPng(w, h, 40 + i * 90)));
+  // 둘째 장만 반투명 — 투명 채널이 실려 가는지 본다.
+  else SIZES.forEach(([w, h], i) => writeFileSync(abs(stems[i]), gradientPng(w, h, 40 + i * 90, i === 1 ? 128 : 255)));
   const origSel = prod ? null : await cdp.eval("window.__gpv.ui.getState().selectedProjectId").catch(() => null);
 
   const ROW = (path, dir = false) => `[data-tree-row][data-tree-path=${J(path)}]${dir ? '[data-tree-isdir="1"]' : ""}`;
@@ -209,8 +216,7 @@ export async function run({ cdp, report: r, fix }) {
     const made = await poll(
       () => stems.map((s) => (existsSync(abs(s, "avif")) ? readFileSync(abs(s, "avif")) : null)),
       (v) => v.every(Boolean),
-      // 첫 변환은 코덱 wasm(3MB)을 받아 컴파일하고, 12MP 한 장은 단일 스레드 WASM 으로 수십 초가 든다. 느린 회차에도 남게
-      // 넉넉히 — 빨리 끝나면 즉시 빠져나온다. 실제 사진(GPV_E2E_AVIF_FROM)은 내용이 복잡해 더 오래 걸린다.
+      // 느린 회차에도 남게 넉넉히 — 빨리 끝나면 즉시 빠져나온다. 실제 사진(GPV_E2E_AVIF_FROM)은 내용이 복잡해 더 오래 걸린다.
       samples ? 4800 : 1200,
       250,
     );
@@ -227,6 +233,12 @@ export async function run({ cdp, report: r, fix }) {
       made.every((b) => b && isAvif(b)) && !isAvif(readFileSync(abs(stems[0]))),
       J(made.map((b) => (b ? b.subarray(4, 12).toString("latin1") : null))),
     );
+    if (!samples)
+      r.check(
+        "투명 채널(auxl)은 반투명한 둘째 장에만 실린다",
+        made.every((b, i) => !!b && b.includes("auxl") === (i === 1)),
+        J(made.map((b) => b?.includes("auxl") ?? null)),
+      );
     const last = stems.length - 1;
     const srcBig = readFileSync(abs(stems[last])).length;
     r.check(
@@ -248,7 +260,7 @@ export async function run({ cdp, report: r, fix }) {
     );
     if (prod) {
       r.check(
-        "(prod 양성 대조) 이 창에서 메인 스레드 WASM 컴파일은 거절된다 — 그런데도 위 변환은 됐다(코덱이 Worker 에 있다)",
+        "(prod 양성 대조) 이 창에는 CSP 가 실제로 걸려 있다(메인 스레드 WASM 컴파일이 거절된다) — 그 아래에서 위 변환이 됐다",
         typeof wasm === "string" && wasm.startsWith("refused"),
         String(wasm).slice(0, 200),
       );

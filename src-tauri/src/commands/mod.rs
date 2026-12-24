@@ -112,6 +112,7 @@ pub use search::*;
 pub use settings::*;
 pub use ssh::*;
 pub use status::*;
+pub use still_image::*;
 pub use sync::*;
 pub use terminal::*;
 pub use thumb_protocol::*;

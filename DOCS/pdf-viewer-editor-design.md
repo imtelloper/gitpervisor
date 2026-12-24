@@ -535,7 +535,7 @@ pub async fn write_file_raw(state, request: tauri::ipc::Request<'_>) -> Result<O
 | `legacy/build/pdf.worker.min.mjs` | 1,317KB | `?url` import → 창당 `PDFWorker` 인스턴스 1개를 `getDocument({ worker })`로 공유하고 **절대 destroy 하지 않는다**(M1 확정). `GlobalWorkerOptions.workerPort`는 쓰지 않는다 — 태스크 `destroy()`가 공유 워커까지 죽여, 동시에 열리던 문서(StrictMode·분할 4칸·Git 모달)가 `the worker is being destroyed`로 실패한다. 분할 창에서도 1개 |
 | `legacy/web/pdf_viewer.mjs` + `.css` | 468KB + 164KB | lazy 청크 |
 | `cmaps/` | 1.5MB | **필수.** 폰트를 임베드하지 않은 한글 PDF가 `Adobe-Korea1-*.bcmap` 없이는 빈칸·깨진 글자로 나온다 |
-| `standard_fonts/` | 820KB | 비임베드 Standard 14 폰트용 |
+| `standard_fonts/` | 202KB | 비임베드 Symbol · ZapfDingbats 용(Foxit, BSD). LiberationSans 넷은 GPLv2 라 복사하지 않는다 — Helvetica · Arial 은 pdf.js 가 시스템 글꼴로 그리고, 없으면 `sans-serif` 다 |
 | `wasm/*_nowasm_fallback.js` 2개 | 597KB | `useWasm:false`라 `.wasm`은 복사하지 않는다 |
 | `@cantoo/pdf-lib` esm min | 614KB | **편집 진입·저장 때만** lazy import |
 | fontkit | 태스크 50과 공유 | — |

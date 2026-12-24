@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Emitter, State};
 
-use super::note_images::NOTE_IMAGES_DIR;
+use super::note_images::{note_image_file_name, NOTE_IMAGES_DIR, NOTE_IMAGE_EXTS};
 use crate::error::{ErrorCode, IpcError};
 use crate::git::types::Memo;
 use crate::i18n::text_git_net;
@@ -29,8 +29,9 @@ fn memo_link_path(root: &Path, memo_id: &str) -> Result<PathBuf, IpcError> {
     Ok(root.join(MEMO_LINKS_DIR).join(format!("{memo_id}.md")))
 }
 
-/// 본문의 `memo-img/<uuid>.avif` 를 이미지 파일의 절대 경로로. 뒤의 표시 폭 조각(`#w=320`)은 버린다 — 붙어 있으면
-/// 더는 파일 경로가 아니다. 토큰 꼴이 아닌 `memo-img/` 는 그대로 둔다.
+/// 본문의 `memo-img/<uuid>.png` 를 이미지 파일의 절대 경로로. 뒤의 표시 폭 조각(`#w=320`)은 버린다 — 붙어 있으면
+/// 더는 파일 경로가 아니다. 토큰 꼴이 아닌 `memo-img/` 는 그대로 둔다. 확장자는 디스크의 파일을 따른다 — 토큰은 `.png` 인데
+/// 파일은 `.jpg` 일 수 있다(note_images.rs 머리 주석). 아직 파일이 없으면 토큰 것을 쓴다.
 fn with_memo_image_paths(text: &str, images_dir: &Path) -> String {
     const PREFIX: &str = "memo-img/";
     let mut out = String::with_capacity(text.len());
@@ -41,13 +42,17 @@ fn with_memo_image_paths(text: &str, images_dir: &Path) -> String {
         let token = after
             .get(..36)
             .filter(|id| is_canonical_memo_id(id))
-            .and_then(|id| after[36..].strip_prefix(".avif").map(|tail| (id, tail)));
-        let Some((id, tail)) = token else {
+            .and_then(|id| {
+                let after_dot = after[36..].strip_prefix('.')?;
+                NOTE_IMAGE_EXTS.iter().find_map(|ext| Some((id, ext, after_dot.strip_prefix(ext)?)))
+            });
+        let Some((id, ext, tail)) = token else {
             out.push_str(PREFIX);
             rest = after;
             continue;
         };
-        out.push_str(&images_dir.join(format!("{id}.avif")).display().to_string());
+        let file = note_image_file_name(images_dir, id).unwrap_or_else(|| format!("{id}.{ext}"));
+        out.push_str(&images_dir.join(file).display().to_string());
         rest = match tail.strip_prefix("#w=") {
             Some(t) => {
                 let digits = t.bytes().take_while(u8::is_ascii_digit).count();
@@ -110,6 +115,22 @@ fn refresh_memo_link(app: &AppHandle, state: &AppState, project_id: &str, memo: 
     }
     if let Err(e) = write_memo_link_file(&root, &memo_scope_label(state, project_id), memo) {
         log::warn!("[memo-link] failed to refresh {}: {}", path.display(), e.message);
+    }
+}
+
+/// 이미지 파일이 생긴 직후에 부른다 — 본문은 그보다 먼저 저장되므로, 그때 쓴 링크에는 파일의 진짜 확장자가 아직 없었을 수 있다.
+pub(super) fn refresh_memo_links_with_image(app: &AppHandle, state: &AppState, image_id: &str) {
+    let using: Vec<(String, Memo)> = state
+        .notes
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flat_map(|(project_id, list)| list.iter().map(move |m| (project_id, m)))
+        .filter(|(_, m)| m.text.contains(image_id))
+        .map(|(project_id, m)| (project_id.clone(), m.clone()))
+        .collect();
+    for (project_id, memo) in &using {
+        refresh_memo_link(app, state, project_id, memo);
     }
 }
 
@@ -455,6 +476,15 @@ mod tests {
         // 토큰 꼴이 아닌 것은 그대로, 6자리 폭 조각은 폭이 아니므로 남긴다.
         assert!(md.contains(&format!("memo-img/not-a-uuid.avif memo-img/{B}.av {a}#w=123456\n")), "{md}");
         assert!(md.ends_with('\n'));
+
+        // 확장자는 파일을 따른다 — 토큰은 `.png` 로 먼저 들어가고 파일은 `.jpg` 로 끝날 수 있다. 파일이 없으면 토큰 그대로.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(format!("{A}.jpg")), b"x").unwrap();
+        m.text = format!("![](memo-img/{A}.png#w=90) ![](memo-img/{B}.png) memo-img/{B}.gif");
+        let md = memo_link_markdown(&m, "Gitpervisor", d.path());
+        let at = |name: String| d.path().join(name).display().to_string();
+        let want = format!("![]({}) ![]({}) memo-img/{B}.gif\n", at(format!("{A}.jpg")), at(format!("{B}.png")));
+        assert!(md.ends_with(&want), "{md}");
 
         let plain = memo_link_markdown(&memo(B, None), "__global__", images);
         assert!(!plain.contains("category:"), "{plain}");

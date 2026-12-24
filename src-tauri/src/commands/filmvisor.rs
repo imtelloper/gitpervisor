@@ -13,6 +13,7 @@ pub(super) const FILMVISOR: BundledEditor = BundledEditor {
     doc_ext: "fcproj",
     debug_exe_env: "GPV_FILMVISOR_EXE",
     data_dir_env: "FILMCRAFT_DATA_DIR",
+    ffmpeg_env: Some("FILMVISOR_FFMPEG"),
     open_file_args: &[],
 };
 

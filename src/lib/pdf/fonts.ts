@@ -2,7 +2,7 @@
 //
 // 임베드 가능 여부는 메타데이터가 아니라 실제 시도로 판정한다(S0-4): 굴림·바탕(EBDT 비트맵)은 fsType 이
 // "editable" 인데도 `Cannot decode glyph 0` 으로 실패했다. 그래서 빈 문서에 서브셋 임베드 + "가A" + save() 까지
-// 돌려 통과한 첫 후보를 쓴다. 후보 목록·가변 폰트 제외는 Rust(fonts.rs)가 한다.
+// 돌려 통과한 첫 후보를 쓴다. 후보 목록·가변 폰트 제외·심기 허락 비트(fsType) 검사는 Rust(fonts.rs)가 한다.
 
 import { ipc } from "../ipc";
 import type { PdfFont } from "./model";

@@ -3263,13 +3263,20 @@ export const ipc = {
   /** 메모 링크 — 메모를 마크다운으로 내보낸 파일(`memo-links/<memoId>.md`)을 쓰고 절대 경로를 돌려준다. */
   writeMemoLink: (projectId: string, memoId: string) =>
     callMutating<string>("write_memo_link", { projectId, memoId }),
-  // 메모 이미지(commands/note_images.rs) — 본문은 raw AVIF 바이트(8MB 상한), id 는 헤더. 재시도 금지(같은 id 두 번 = AlreadyExists).
+  // 메모 이미지(commands/note_images.rs) — 본문은 raw PNG · JPEG 바이트(16MB 상한), id 는 헤더. 재시도 금지(같은 id 두 번 = AlreadyExists).
   noteImagePut: (id: string, bytes: Uint8Array) =>
     callMutating<void>("note_image_put", bytes, 60_000, { headers: { "x-gpv-note-image-id": id } }),
   // 받은 ArrayBuffer 를 transfer 하지 마라 — call 은 같은 인자의 진행 중 호출을 합쳐서, 한쪽이 넘기면 다른 쪽이 빈 버퍼를 받는다.
   // 합치기는 켜 둔다: 같은 이미지가 메모에 여러 번 나오면 한 번만 읽는다.
-  noteImageGet: (id: string) =>
-    call<ArrayBuffer | number[]>("note_image_get", { id }, { timeoutMs: 30_000, attempts: 1 }).then(rawResponseBytes),
+  // avifAsJpeg = 옛 AVIF 를 못 그리는 웹뷰용 — 백엔드가 사용자의 FFmpeg 로 바꿔 준다(다른 형식은 그대로 온다).
+  noteImageGet: (id: string, avifAsJpeg = false) =>
+    call<ArrayBuffer | number[]>("note_image_get", { id, avifAsJpeg }, { timeoutMs: 30_000, attempts: 1 }).then(rawResponseBytes),
+
+  /** PNG 바이트 → AVIF 바이트(commands/still_image.rs). 사용자의 FFmpeg 로 굽는다 — 없거나 AV1 인코더가 없으면 TOOL_NOT_FOUND. */
+  imageEncodeAvif: (png: Uint8Array, quality: number, alpha: boolean) =>
+    callMutating<ArrayBuffer | number[]>("image_encode_avif", png, 180_000, {
+      headers: { "x-gpv-quality": String(quality), "x-gpv-alpha": alpha ? "1" : "0" },
+    }).then(rawResponseBytes),
 
   // ---- 할 일 (commands/todos.rs) ----
   getTodos: () => call<Todo[]>("get_todos"),

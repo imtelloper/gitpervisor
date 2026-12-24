@@ -1,0 +1,1863 @@
+Filmvisor patch 0017 — transparency in the app's own format, and 10-bit and transparent originals through FFmpeg.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: the copies of 0009 were 8-bit Motion JPEG whatever the original (ProRes, DNxHR, 10-bit 4:2:2 H.264), and 0016 left transparency out.
+- export: the float render path of 0010 and 0016 carries straight alpha, weighting shared chroma by it, so previews, proxies and transcodes
+  in the app's own format keep their transparency. Other formats are written as before.
+- export/src/raw_movie.rs: raw pictures and PCM, read from a pipe as a Matroska stream, are encoded as they come into a MOV of the app's own
+  format (step 16, 10 or 12 bits, 4:2:2 or 4:4:4, alpha lossless). Nothing uncompressed is written to disk.
+- engine/src/ffmpeg_bridge.rs: what FFmpeg says of the original's pixel format decides. Above 8 bits or with transparency it hands raw
+  pictures over; opaque 8-bit originals stay Motion JPEG, and so do pictures over 8192x8192 pixels, which the interface still calls
+  reduced. A WebM's transparency is read with FFmpeg's libvpx decoders (its own leave it out); where those are missing the interface says
+  it is lost. RGB and gray become limited-range BT.709. Copies have new names, so an 8-bit copy made before is not taken for a new one.
+- Tests with a real FFmpeg are ignored by default: cargo test -p filmcraft-engine --lib ffmpeg_bridge_tests -- --ignored
+
+diff --git a/crates/codecs/src/intermediate.rs b/crates/codecs/src/intermediate.rs
+index 67f822e1f8e8be9d991327140adb27f16b70bf44..04efdd595608d0b1a5dbce4125cab5d53af75e98 100644
+--- a/crates/codecs/src/intermediate.rs
++++ b/crates/codecs/src/intermediate.rs
+@@ -45,7 +45,8 @@ impl VideoDecoder for IntermediateDecoder {
+         let chroma = config.chroma.width(width) * height;
+         let mut frame = intermediate::Frame {
+             planes: [take_u16(luma), take_u16(chroma), take_u16(chroma)],
+-            alpha: config.alpha.then(|| take_u16(luma)),
++            // an opaque frame has no alpha segment (APP11, ahead of all others), and needs no plane
++            alpha: (config.alpha && sample.get(2..4) == Some(&[0xff, 0xeb])).then(|| take_u16(luma)),
+             ..Default::default()
+         };
+         intermediate::decode_into(sample, config.bits, &mut frame).map_err(|e| CodecError::Decode(e.to_string()))?;
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 9b86ed14eda293fcd7e75a03011ca4d330fedab1..568abbd39cf35764a95f38307d3740af1f0fcf00 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -5,13 +5,16 @@
+ //! - [`MediaPool`](crate::MediaPool) opens each file itself first. What it can't open, or whose picture
+ //!   or sound it can't decode, it asks a copy of ([`Bridge::want`]) as an item needs it; [`poll`] makes
+ //!   the copies one at a time, in the line of the other media jobs.
+-//! - A copy is a Matroska file in the media cache, named by its original's path, size and time
++//! - A copy is a file in the media cache, named by its original's path, size and time
+ //!   ([`Bridge::copy_of`]), and [`Bridge::fill`] stands it in wherever the pool opens the original. Items
+ //!   keep naming the original, so a project saved with one opens without the cache too: the copy is made
+ //!   again.
+ //! - A copy holds only what is missing: everything for a file that doesn't open, else just the picture
+-//!   or the silent audio streams. A picture is copied as it is where this app decodes it, else written
+-//!   as Motion JPEG, which has 8 bits per channel and no transparency; what shows it says so.
++//!   or the silent audio streams. A picture is copied as it is where this app decodes it. Else an opaque
++//!   one of 8 bits per channel becomes Motion JPEG, and one with more to keep the app's own format
++//!   ([`filmcraft_export::write_raw_movie`], at 10 or 12 bits, with its transparency), which FFmpeg can't
++//!   write: it hands the raw pictures over in a pipe. Only one too large for that format, or a WebM's
++//!   whose transparency this FFmpeg can't read, becomes Motion JPEG too; what shows it says so.
+ //! - A file on the way in names no other file to read: its path is absolute, only the `file` protocol
+ //!   and the demuxers of [`DEMUXERS`] are on, and no shell is involved.
+ 
+@@ -19,13 +22,14 @@ use std::collections::HashMap;
+ use std::ffi::OsString;
+ use std::io::{BufRead, BufReader, Read};
+ use std::path::{Path, PathBuf};
+-use std::process::{Command, Stdio};
++use std::process::{ChildStdout, Command, Stdio};
+ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, SystemTime};
+ 
+ use filmcraft_color::{ColorInfo, Matrix, Range};
+-use filmcraft_export::{Progress, Report};
++use filmcraft_export::intermediate::{Chroma, Config, fits};
++use filmcraft_export::{Format, Progress, Report};
+ use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Opener, SharedReader, SharedSource};
+ use filmcraft_project::{BinId, FileStamp};
+@@ -54,7 +58,7 @@ const ABANDONED: Duration = Duration::from_secs(24 * 3600);
+ const DEMUXERS: &str = "mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,apv,vc1,mov,matroska,avi,mxf,ogg,asf,flv,dv,\
+     ac3,eac3,dts,dtshd,truehd,aac,mp3,flac,wav,w64,aiff,caf";
+ 
+-/// What a job that wrote Motion JPEG reports.
++/// What a job reports that wrote Motion JPEG of a picture with more to keep.
+ const EIGHT_BIT: &str = "the picture is read from an 8-bit copy, without transparency";
+ 
+ /// What the interface tells about files that go through FFmpeg ([`Event::Ffmpeg`]).
+@@ -129,9 +133,14 @@ impl Bridge {
+         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+     }
+ 
+-    /// Where the copy of `file` (its full path) goes, for the bytes `stamp` tells.
++    /// Where the copy of `file` (its full path) goes, for the bytes `stamp` tells. The name ends the same
++    /// whichever container it is: it opens by its content.
+     pub(crate) fn copy_of(&self, file: &str, stamp: FileStamp) -> PathBuf {
+-        self.dir.join(format!("{:016x}.mkv", crate::relink::fingerprint(stamp.size, file.as_bytes(), &stamp.modified.to_le_bytes())))
++        // The first copies had 8 bits whatever their originals have: they are not looked for again, and
++        // [`trim`] has them go as they age. Counted up when copies change for the better once more.
++        const GENERATION: u8 = 2;
++        let when = [&stamp.modified.to_le_bytes()[..], &[GENERATION]].concat();
++        self.dir.join(format!("{:016x}.mkv", crate::relink::fingerprint(stamp.size, file.as_bytes(), &when)))
+     }
+ 
+     /// [`Self::copy_of`] the file at `path` as it is now.
+@@ -217,12 +226,33 @@ impl Bridge {
+         let name = crate::media_pool::file_name(file);
+         let missing = Missing::of(file, &name, openers)?;
+         let input = crate::doc_path::spelled_out(file);
++        // a try whose output is only looked at: what FFmpeg says of the picture, and how it went
++        let hear = |decoder, sound, seconds, heard: &mut Option<String>| {
++            self.run(&arguments(&input, &part.0, decoder, Picture::Copy, sound, Some(seconds)), progress, heard, ignored)
++        };
++        let (mut heard, mut decoder, mut clear) = (None, None, false);
+         let (picture, sound) = match &missing {
+             Missing::Nothing => return Err("nothing of this file is left to convert".into()),
+-            Missing::Parts { picture, sound } => (picture.map_or(Picture::None, |color| Picture::Encode(Some(color))), Sound::Streams(sound)),
++            Missing::Parts { picture: None, sound } => (Picture::None, Sound::Streams(sound)),
++            Missing::Parts { picture: Some((color, has_alpha)), sound } => {
++                let mut tried = hear(None, Sound::Streams(&[]), 0, &mut heard);
++                clear = *has_alpha;
++                if clear && let Some(name) = heard.as_deref().and_then(reads_webm_alpha) {
++                    let mut anew = None;
++                    tried = hear(Some(name), Sound::Streams(&[]), 0, &mut anew);
++                    // an FFmpeg built without it goes on with its own, and says nothing of the picture here
++                    if anew.is_some() {
++                        (heard, decoder) = (anew, Some(name));
++                    }
++                }
++                match tried {
++                    Err(e) if e == "cancelled" => return Err(e),
++                    _ => (Picture::Encode(Some(*color)), Sound::Streams(sound)),
++                }
++            }
+             Missing::Whole => {
+                 // The first seconds, copied: whether this app decodes the picture as it is.
+-                let head = self.run(&arguments(&input, &part.0, Picture::Copy, Sound::All, Some(10)), progress, false).map(|()| open(&part.0, &name, openers));
++                let head = hear(None, Sound::All, 10, &mut heard).map(|()| open(&part.0, &name, openers));
+                 match head {
+                     Err(e) if e == "cancelled" => return Err(e),
+                     Ok(Ok(src)) if shows_a_picture(&*src) => (Picture::Copy, Sound::All),
+@@ -231,14 +261,34 @@ impl Bridge {
+                 }
+             }
+         };
+-        self.run(&arguments(&input, &part.0, picture, sound, None), progress, true)?;
++        let deep = heard.as_deref().and_then(Deep::of).filter(|_| matches!(picture, Picture::Encode(_)));
++        let done = |ms| progress.done.store(ms, Ordering::Relaxed);
++        if let (Some(deep), Picture::Encode(color)) = (deep.filter(|d| d.fits), picture) {
++            // as the filter has it, see [`arguments`]
++            let color = color.map(|c| if deep.rgb { ColorInfo { matrix: Matrix::Bt709, range: Range::Limited, ..c } } else { c });
++            let file = std::fs::File::create(&part.0).map_err(|e| format!("{}: {e}", part.0.display()))?;
++            self.run(&arguments(&input, &part.0, decoder, Picture::Raw(deep), sound, None), progress, &mut None, |out| {
++                let movie = std::io::BufWriter::new(file);
++                filmcraft_export::write_raw_movie(out, movie, deep.config, color, done).map(drop).map_err(|e| e.to_string())
++            })?;
++        } else {
++            self.run(&arguments(&input, &part.0, decoder, picture, sound, None), progress, &mut None, |out| {
++                each_line(out, |line| {
++                    if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<u64>().ok()) {
++                        done(us / 1000);
++                    }
++                });
++                Ok(())
++            })?;
++        }
+         let bytes = std::fs::metadata(&part.0).map_or(0, |m| m.len());
+         if bytes == 0 {
+             return Err("FFmpeg wrote nothing".into());
+         }
+         let made = open(&part.0, &name, openers).map_err(|e| format!("the copy can't be read: {e}"))?;
+         missing.met_by(&*made)?;
+-        let warnings = if matches!(picture, Picture::Encode(_)) && made.info().has_video() { vec![EIGHT_BIT.to_string()] } else { Vec::new() };
++        // `clear`: the original says it has transparency, of which FFmpeg says nothing
++        let warnings = if deep.map_or(clear, |d| !d.fits) { vec![EIGHT_BIT.to_string()] } else { Vec::new() };
+         drop(made);
+         if self.copy_now(file).as_deref() != Some(copy) {
+             return Err("the file changed while its copy was made".into());
+@@ -249,8 +299,15 @@ impl Bridge {
+         Ok(Report { seconds: t0.elapsed().as_secs_f64(), bytes, warnings, ..Default::default() })
+     }
+ 
+-    /// Run FFmpeg to its end. `measured`: its reading is the job's progress, in milliseconds of media.
+-    fn run(&self, args: &[OsString], progress: &Progress, measured: bool) -> Result<(), String> {
++    /// Run FFmpeg to its end, with `read` on its standard output. The length it finds is the job's, in
++    /// milliseconds of media, and `heard` gets the line it says of the picture.
++    fn run(
++        &self,
++        args: &[OsString],
++        progress: &Progress,
++        heard: &mut Option<String>,
++        read: impl FnOnce(ChildStdout) -> Result<(), String> + Send,
++    ) -> Result<(), String> {
+         let mut command = Command::new(&self.ffmpeg);
+         command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+         #[cfg(windows)]
+@@ -262,19 +319,18 @@ impl Bridge {
+         let mut child = command.spawn().map_err(|e| format!("FFmpeg did not start: {e}"))?;
+         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+         std::thread::scope(|scope| {
+-            scope.spawn(move || {
+-                each_line(stdout, |line| {
+-                    if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<u64>().ok()).filter(|_| measured) {
+-                        progress.done.store(us / 1000, Ordering::Relaxed);
+-                    }
+-                });
+-            });
++            let read = scope.spawn(move || stdout.map_or(Ok(()), read));
+             let errors = scope.spawn(move || {
+                 let mut errors: Vec<String> = Vec::new();
++                let Some(stderr) = stderr else { return errors };
+                 each_line(stderr, |line| {
+-                    if let Some(ms) = duration_ms(line).filter(|_| measured && progress.total.load(Ordering::Relaxed) == 0) {
++                    if let Some(ms) = duration_ms(line).filter(|_| progress.total.load(Ordering::Relaxed) == 0) {
+                         progress.total.store(ms, Ordering::Relaxed);
+                     }
++                    // its input's come before its output's
++                    if heard.is_none() && line.contains("Stream #0:") && line.contains(": Video: ") && !line.contains("(attached pic)") {
++                        *heard = Some(line.to_string());
++                    }
+                     if let Some((_, error)) = line.split_once("[error] ").or_else(|| line.split_once("[fatal] ")) {
+                         errors.push(error.chars().take(300).collect());
+                         // the last ones say why it stopped
+@@ -301,8 +357,17 @@ impl Bridge {
+                     }
+                 }
+             };
+-            let errors = errors.join().unwrap_or_default();
+-            if status.success() { Ok(()) } else { Err(format!("FFmpeg: {}", if errors.is_empty() { status.to_string() } else { errors.join("; ") })) }
++            let mut errors = errors.join().unwrap_or_default();
++            let read = read.join().unwrap_or_else(|_| Err("reading what FFmpeg wrote failed".into()));
++            if status.success() {
++                return read;
++            }
++            if errors.is_empty() {
++                errors.push(status.to_string());
++            }
++            // what stopped the reading stops FFmpeg as well, which only finds its pipe closed
++            errors.extend(read.err());
++            Err(format!("FFmpeg: {}", errors.join("; ")))
+         })
+     }
+ 
+@@ -334,8 +399,9 @@ enum Missing {
+     Nothing,
+     /// It doesn't open.
+     Whole,
+-    /// It opens, without its picture (whose color it states) or the sound of these audio streams.
+-    Parts { picture: Option<ColorInfo>, sound: Vec<usize> },
++    /// It opens, without its picture (whose color it states, and whether it has transparency) or the
++    /// sound of these audio streams.
++    Parts { picture: Option<(ColorInfo, bool)>, sound: Vec<usize> },
+ }
+ 
+ impl Missing {
+@@ -345,8 +411,8 @@ impl Missing {
+             Err(MediaError::Unsupported(_)) => return Ok(Missing::Whole),
+             Err(e) => return Err(e.to_string()),
+         };
+-        let first = src.info().video.as_ref().map(|v| (v.color, src.video_frame(FrameRequest::full(Tick::ZERO))));
+-        let picture = first.and_then(|(color, frame)| matches!(frame, Err(MediaError::Unsupported(_))).then_some(color));
++        let first = src.info().video.as_ref().map(|v| ((v.color, v.has_alpha), src.video_frame(FrameRequest::full(Tick::ZERO))));
++        let picture = first.and_then(|(stated, frame)| matches!(frame, Err(MediaError::Unsupported(_))).then_some(stated));
+         let sound = silent(src.info());
+         Ok(if picture.is_none() && sound.is_empty() { Missing::Nothing } else { Missing::Parts { picture, sound } })
+     }
+@@ -396,6 +462,55 @@ pub(crate) enum Picture {
+     Copy,
+     /// Motion JPEG, from the color its original states, where known.
+     Encode(Option<ColorInfo>),
++    /// Raw, for the app's own format, to standard output instead of the file.
++    Raw(Deep),
++}
++
++/// A picture that has more than 8 bits per channel or transparency, as the app's own format keeps it.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Deep {
++    pub(crate) config: Config,
++    /// It is of red, green and blue, or gray, and is made into limited-range BT.709: FFmpeg's scaler takes
++    /// those for full range, whatever the file says.
++    pub(crate) rgb: bool,
++    /// It has 8 bits, with transparency.
++    pub(crate) shallow: bool,
++    /// The app's own format takes its size.
++    pub(crate) fits: bool,
++}
++
++impl Deep {
++    /// From FFmpeg's word on its input: `Stream #0:0: Video: prores (HQ) (apch / 0x68637061), yuv422p10le(progressive), 1920x1080 …`.
++    /// `None` for an opaque picture of 8 bits, and one of a kind not known here.
++    pub(crate) fn of(line: &str) -> Option<Deep> {
++        let mut parts = line.split_once(": Video: ")?.1.split(", ").skip(1);
++        let name = parts.next()?.split('(').next()?;
++        let size = |part: &str| part.split(' ').next()?.split_once('x').and_then(|(w, h)| Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?)));
++        let (width, height) = parts.find_map(size)?;
++        let name = name.trim_end_matches("le").trim_end_matches("be");
++        let starts = |with: &[&str]| with.iter().any(|w| name.starts_with(w));
++        let bits = match name.trim_start_matches(|c: char| !c.is_ascii_digit()).rsplit(|c: char| !c.is_ascii_digit()).next()? {
++            // 4:2:0 and its like, of 8 bits whatever the number says
++            _ if starts(&["nv12", "nv16", "nv21"]) => 8,
++            _ if name == "v30x" => 10,
++            "9" | "10" | "010" | "20" | "30" | "210" | "410" => 10,
++            // the numbers left count the bits of a pixel's three or four channels, or are of floats
++            "12" | "14" | "16" | "012" | "016" | "212" | "216" | "412" | "416" | "32" | "36" | "48" | "64" => 12,
++            _ => 8,
++        };
++        let alpha = starts(&["yuva", "gbrap", "ya", "rgba", "bgra", "argb", "abgr", "ayuv", "vuya", "uyva"]);
++        let rgb = starts(&["gbr", "rgb", "bgr", "argb", "abgr", "x2rgb", "x2bgr", "xyz", "bayer", "gray", "ya"]);
++        let halved = starts(&["p0", "p2", "y2", "nv", "gray", "ya"]) || ["420", "422", "411", "410"].iter().any(|sub| name.contains(sub));
++        let config = Config { chroma: if halved { Chroma::C422 } else { Chroma::C444 }, bits: bits.max(10), alpha };
++        (bits > 8 || alpha).then_some(Deep { config, rgb, shallow: bits == 8, fits: fits(width, height) })
++    }
++}
++
++/// The decoder of FFmpeg that reads the transparency of a WebM, a stream of its own beside the picture's:
++/// the ones it takes for VP8 and VP9 leave it out. `line` is FFmpeg's word on its input.
++fn reads_webm_alpha(line: &str) -> Option<&'static str> {
++    let codec = line.split_once(": Video: ")?.1;
++    [("vp8", "libvpx"), ("vp9", "libvpx-vp9")].into_iter().find(|(name, _)| codec.starts_with(name)).map(|(_, decoder)| decoder)
+ }
+ 
+ /// The sound a copy holds, as 24-bit PCM.
+@@ -406,7 +521,8 @@ pub(crate) enum Sound<'a> {
+ }
+ 
+ /// FFmpeg's arguments to write what `picture` and `sound` say of `file`, a full path, to `out`, the first `seconds` only if given.
+-pub(crate) fn arguments(file: &str, out: &Path, picture: Picture, sound: Sound<'_>, seconds: Option<u32>) -> Vec<OsString> {
++/// `decoder`: the one that reads its picture, if not FFmpeg's own choice.
++pub(crate) fn arguments(file: &str, out: &Path, decoder: Option<&str>, picture: Picture, sound: Sound<'_>, seconds: Option<u32>) -> Vec<OsString> {
+     // `file:` keeps a name that starts with a dash, or has a colon in it, a name
+     let named = |path: &std::ffi::OsStr| {
+         let mut url = OsString::from("file:");
+@@ -415,13 +531,19 @@ pub(crate) fn arguments(file: &str, out: &Path, picture: Picture, sound: Sound<'
+     };
+     let mut args: Vec<OsString> = Vec::new();
+     let mut add = |more: &[&str]| args.extend(more.iter().map(OsString::from));
+-    add(&["-hide_banner", "-nostdin", "-nostats", "-loglevel", "level+info", "-progress", "pipe:1", "-y"]);
++    add(&["-hide_banner", "-nostdin", "-nostats", "-loglevel", "level+info", "-y"]);
++    if !matches!(picture, Picture::Raw(_)) {
++        add(&["-progress", "pipe:1"]);
++    }
+     add(&["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]);
+     // a disc's sound can start late in its file
+     add(&["-probesize", "100M", "-analyzeduration", "20M", "-fflags", "+genpts"]);
+     if let Some(seconds) = seconds {
+         add(&["-t", &seconds.to_string()]);
+     }
++    if let Some(decoder) = decoder {
++        add(&["-c:v", decoder]);
++    }
+     add(&["-i"]);
+     args.push(named(file.as_ref()));
+     let mut add = |more: &[&str]| args.extend(more.iter().map(OsString::from));
+@@ -439,25 +561,47 @@ pub(crate) fn arguments(file: &str, out: &Path, picture: Picture, sound: Sound<'
+                 };
+                 format!("in_color_matrix={matrix}:in_range={}:", if c.range == Range::Full { "full" } else { "limited" })
+             });
+-            // The first picture holds from zero: a copy of the picture alone would be read as starting with it, however long after the sound that is.
+-            let filter = format!(
+-                "scale={from}out_color_matrix=bt601:out_range=full:interl=-1,format=yuvj420p|yuvj422p|yuvj444p,setpts='if(N,PTS,min(PTS,0))'"
+-            );
++            let filter = format!("scale={from}out_color_matrix=bt601:out_range=full:interl=-1,format=yuvj420p|yuvj422p|yuvj444p,{FROM_ZERO}");
+             add(&["-map", "0:V:0?", "-c:v", "mjpeg", "-q:v", "2", "-vf", &filter]);
+         }
++        Picture::Raw(Deep { config, rgb, shallow, .. }) => {
++            // FFmpeg's scaler makes 8-bit transparency that is opaque 1020 of 1023, except from these
++            let first = match (shallow, rgb, config.chroma) {
++                (false, ..) => "",
++                (true, true, _) => "format=rgba,",
++                (true, false, Chroma::C422) => "scale=interl=-1,format=yuva422p,",
++                (true, false, Chroma::C444) => "scale=interl=-1,format=yuva444p,",
++            };
++            // one that is Y'CbCr already keeps its matrix and its range, which the copy states
++            let (to, tag) = if rgb { ("out_color_matrix=bt709:out_range=limited:", "setparams=colorspace=bt709:range=limited,") } else { ("", "") };
++            let filter = format!("{first}scale={to}interl=-1,format={},{tag}{FROM_ZERO}", filmcraft_export::raw_pixel_format(config));
++            add(&["-map", "0:V:0?", "-vf", &filter]);
++        }
+     }
+     match sound {
+         Sound::All => add(&["-map", "0:a?"]),
+         Sound::Streams(streams) => streams.iter().for_each(|i| add(&["-map", &format!("0:a:{i}")])),
+     }
+     // silence where the sound starts late or breaks off, so that it stays beside the picture
+-    add(&["-c:a", "pcm_s24le", "-af", "aresample=async=1:first_pts=0", "-f", "matroska"]);
+-    args.push(named(out.as_os_str()));
++    add(&["-af", "aresample=async=1:first_pts=0"]);
++    if matches!(picture, Picture::Raw(_)) {
++        add(filmcraft_export::raw_movie_arguments());
++    } else {
++        add(&["-c:a", "pcm_s24le", "-f", "matroska"]);
++        args.push(named(out.as_os_str()));
++    }
+     args
+ }
+ 
+-fn each_line(from: Option<impl Read>, mut f: impl FnMut(&str)) {
+-    let Some(from) = from else { return };
++/// The first picture holds from zero: a copy of the picture alone would be read as starting with it, however long after the sound that is.
++const FROM_ZERO: &str = "setpts='if(N,PTS,min(PTS,0))'";
++
++fn ignored(out: ChildStdout) -> Result<(), String> {
++    each_line(out, |_| ());
++    Ok(())
++}
++
++fn each_line(from: impl Read, mut f: impl FnMut(&str)) {
+     let mut from = BufReader::new(from);
+     let mut line = Vec::new();
+     // read as bytes: a line that isn't UTF-8 must not stop the reading, which would block FFmpeg on a full pipe
+@@ -532,17 +676,24 @@ struct Filled {
+ impl Filled {
+     fn new(original: Option<&SharedSource>, copy: SharedSource, size: u64) -> filmcraft_media::Result<Self> {
+         let made = copy.info();
+-        let eight_bit = |v: &mut filmcraft_media::VideoStreamInfo| {
+-            v.codec = format!("{} (8-bit copy)", v.codec.trim_end_matches(" (unsupported)"));
+-            v.pixel_format.clone_from(&made.video.as_ref().map(|v| v.pixel_format.clone()).unwrap_or_default());
+-            v.has_alpha = false;
++        let own = |v: &filmcraft_media::VideoStreamInfo| v.codec == Format::Intermediate.label();
++        // the copy's picture as the original's, in the depth it was read in
++        let converted = |v: &mut filmcraft_media::VideoStreamInfo| {
++            let Some(copy) = &made.video else { return };
++            let depth = copy.pixel_format.split(' ').find(|word| word.ends_with("-bit")).unwrap_or("8-bit");
++            v.codec = format!("{} ({depth} copy)", v.codec.trim_end_matches(" (unsupported)"));
++            v.pixel_format.clone_from(&copy.pixel_format);
++            v.has_alpha = copy.has_alpha;
++            if own(copy) {
++                v.color = copy.color;
++            }
+         };
+         let Some(original) = original else {
+             let mut info = made.clone();
+             info.container = "FFmpeg copy".into();
+             info.file_size = Some(size);
+-            if let Some(v) = info.video.as_mut().filter(|v| v.codec == "Motion JPEG") {
+-                eight_bit(v);
++            if let Some(v) = info.video.as_mut().filter(|v| v.codec == "Motion JPEG" || own(v)) {
++                converted(v);
+             }
+             return Ok(Self { info, original: None, picture: true, sound: (0..made.audio_streams.len()).collect(), copy });
+         };
+@@ -557,7 +708,7 @@ impl Filled {
+             return Err(MediaError::Unsupported("nothing of the file is missing any more".into()));
+         }
+         if let Some(v) = info.video.as_mut().filter(|_| picture) {
+-            eight_bit(v);
++            converted(v);
+         }
+         for (i, a) in sound.iter().zip(&made.audio_streams) {
+             if let Some(stream) = info.audio_streams.get_mut(*i) {
+@@ -572,7 +723,8 @@ impl Filled {
+         self.original.as_ref().filter(|_| !self.picture).unwrap_or(&self.copy)
+     }
+ 
+-    /// `frame` in the color space its original states: Motion JPEG frames say none of their own.
++    /// `frame` in the color space its original states: Motion JPEG frames say none of their own, those
++    /// of the app's own format do.
+     fn stated(&self, frame: Arc<VideoFrame>) -> Arc<VideoFrame> {
+         match &self.info.video {
+             Some(v) if self.picture && matches!(frame.data, PixelData::Rgba8(_)) => {
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 3f4dbf78a33a8810ffc283fe9b257b1bdc445909..ecba588d3828c4ee79b4484f76fa470c3ef15ab3 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -4,12 +4,14 @@ use std::sync::atomic::Ordering;
+ use std::time::{Duration, SystemTime};
+ 
+ use filmcraft_color::{ColorInfo, Range, Transfer};
++use filmcraft_export::intermediate::{Chroma, Config};
++use filmcraft_frame::PixelData;
+ use filmcraft_media::{FrameRequest, SharedSource};
+-use filmcraft_project::{FileStamp, ItemId};
+-use filmcraft_time::Tick;
++use filmcraft_project::{FileStamp, ItemId, TrackKind};
++use filmcraft_time::{FrameRate, Tick, TimeRange};
+ use serde_json::json;
+ 
+-use crate::ffmpeg_bridge::{Bridge, Notice, Picture, Sound, arguments, duration_ms, ours, poll, trim};
++use crate::ffmpeg_bridge::{Bridge, Deep, Notice, Picture, Sound, arguments, duration_ms, ours, poll, trim};
+ use crate::media_test_util::tmp_dir;
+ use crate::{Event, Session};
+ 
+@@ -25,12 +27,12 @@ fn after<'a>(args: &'a [String], option: &str) -> Vec<&'a str> {
+ #[test]
+ fn arguments_name_one_local_file() {
+     let input = r"C:\영상 모음\-y a'b;c.ts";
+-    let args = strings(&arguments(input, Path::new("out.part"), Picture::Copy, Sound::All, Some(10)));
++    let args = strings(&arguments(input, Path::new("out.part"), Some("libvpx"), Picture::Copy, Sound::All, Some(10)));
+     let at = args.iter().position(|a| a == "-i").unwrap();
+     assert_eq!(args[at + 1], format!("file:{input}"));
+     assert_eq!(args.last().unwrap(), "file:out.part");
+     // options of the input, so before it
+-    for (option, value) in [("-protocol_whitelist", "file"), ("-t", "10")] {
++    for (option, value) in [("-protocol_whitelist", "file"), ("-t", "10"), ("-c:v", "libvpx")] {
+         let i = args.iter().position(|a| a == option).unwrap();
+         assert!(i < at && args[i + 1] == value, "{args:?}");
+     }
+@@ -43,7 +45,7 @@ fn arguments_name_one_local_file() {
+ 
+ #[test]
+ fn arguments_ask_for_what_is_missing() {
+-    let args = |picture, sound: Sound<'_>| strings(&arguments("/a.mkv", Path::new("/o"), picture, sound, None));
++    let args = |picture, sound: Sound<'_>| strings(&arguments("/a.mkv", Path::new("/o"), None, picture, sound, None));
+     let a = args(Picture::None, Sound::Streams(&[1, 3]));
+     assert_eq!(after(&a, "-map"), ["0:a:1", "0:a:3"]);
+     assert!(!a.iter().any(|a| a == "-c:v" || a == "-t"));
+@@ -52,6 +54,57 @@ fn arguments_ask_for_what_is_missing() {
+     let a = args(Picture::Encode(Some(ColorInfo::REC709)), Sound::Streams(&[]));
+     assert_eq!((after(&a, "-map"), after(&a, "-c:v")), (vec!["0:V:0?"], vec!["mjpeg"]));
+     assert!(after(&a, "-vf")[0].starts_with("scale=in_color_matrix=bt709:in_range=limited:out_color_matrix=bt601"), "{a:?}");
++    // raw pictures go to the pipe, which has room for nothing else, and no file is named but the original
++    let deep = |rgb, shallow| Deep { config: Config { chroma: Chroma::C444, bits: 10, alpha: true }, rgb, shallow, fits: true };
++    let a = args(Picture::Raw(deep(false, false)), Sound::All);
++    assert_eq!((after(&a, "-map"), after(&a, "-c:v"), after(&a, "-c:a")), (vec!["0:V:0?", "0:a?"], vec!["rawvideo"], vec!["pcm_s24le"]));
++    assert!(a.last().unwrap() == "pipe:1" && !a.contains(&"-progress".to_string()) && a.iter().filter(|a| a.starts_with("file:")).count() == 1, "{a:?}");
++    assert!(after(&a, "-vf")[0].starts_with("scale=interl=-1,format=yuva444p10le,setpts="), "{a:?}");
++    let a = args(Picture::Raw(deep(true, true)), Sound::All);
++    assert!(after(&a, "-vf")[0].starts_with("format=rgba,scale=out_color_matrix=bt709:out_range=limited:interl=-1,format=yuva444p10le,setparams="), "{a:?}");
++}
++
++/// The copy's format goes by what FFmpeg says of the picture.
++#[test]
++fn a_picture_with_more_than_8_bits_or_transparency_is_told() {
++    let of = |line: &str| Deep::of(line).map(|d| (d.config.chroma, d.config.bits, d.config.alpha, d.rgb, d.fits));
++    let format = |name: &str| of(&format!("[info]   Stream #0:0: Video: x (y / 0x1), {name}, 320x180"));
++    let (half, full) = (Chroma::C422, Chroma::C444);
++    // as FFmpeg 8 prints them
++    let prores = "[info]   Stream #0:0[0x1]: Video: prores (HQ) (apch / 0x68637061), yuv422p10le(tv, bt709, progressive), 320x180, 1500 kb/s, 25 fps, 25 tbr";
++    assert_eq!(of(prores), Some((half, 10, false, false, true)));
++    let hevc = "[info]   Stream #0:1(und): Video: hevc (Rext) (hvc1 / 0x31637668), gbrp12le(pc, gbr/unknown/unknown), 1920x1080 [SAR 1:1 DAR 16:9], 25 fps";
++    assert_eq!(of(hevc), Some((full, 12, false, true, true)));
++    let large = "[info]   Stream #0:0: Video: prores (4444) (ap4h / 0x68347061), yuva444p12le(progressive), 16400x16400, 25 fps";
++    assert_eq!(of(large), Some((full, 12, true, false, false)));
++    for (name, expected) in [
++        ("yuv420p10le", (half, 10, false, false)),
++        ("yuv440p12be", (full, 12, false, false)),
++        ("p010le", (half, 10, false, false)),
++        ("y210le", (half, 10, false, false)),
++        ("nv20le", (half, 10, false, false)),
++        ("xv30le", (full, 10, false, false)),
++        // v410 and v408, from FFmpeg 7.1 on
++        ("v30xle", (full, 10, false, false)),
++        ("uyva", (full, 10, true, false)),
++        ("gray16le", (half, 12, false, true)),
++        ("ya8", (half, 10, true, true)),
++        ("argb", (full, 10, true, true)),
++        ("bgra", (full, 10, true, true)),
++        ("rgba64be", (full, 12, true, true)),
++        ("rgb48le", (full, 12, false, true)),
++        ("x2rgb10le", (full, 10, false, true)),
++        ("gbrap", (full, 10, true, true)),
++        ("yuva420p", (half, 10, true, false)),
++        ("yuva422p16le", (half, 12, true, false)),
++    ] {
++        let (chroma, bits, alpha, rgb) = expected;
++        assert_eq!(format(name), Some((chroma, bits, alpha, rgb, true)), "{name}");
++    }
++    for name in ["yuv420p(tv)", "yuvj422p(pc, bt470bg/unknown/unknown)", "yuv410p", "yuv411p", "nv12", "nv16", "gray", "rgb24", "bgr0", "pal8", "none"] {
++        assert_eq!(format(name), None, "{name}");
++    }
++    assert_eq!(of("[info]   Stream #0:1: Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s"), None);
+ }
+ 
+ /// A copy goes by its original's path, size and time, and has a name [`trim`] knows.
+@@ -64,6 +117,7 @@ fn a_copy_is_named_by_path_size_and_time() {
+     let others = [b.copy_of("/b/x.ts", stamp(10, 5)), b.copy_of("/a/x.ts", stamp(11, 5)), b.copy_of("/a/x.ts", stamp(10, 6))];
+     assert!(!others.contains(&one));
+     assert_eq!(one.parent(), Some(Path::new("/cache")));
++    assert_ne!(one, first_generation(Path::new("/cache"), "/a/x.ts", stamp(10, 5)), "a copy that has 8 bits of a 10-bit original");
+     assert!(ours(one.file_name().unwrap().to_str().unwrap()));
+     assert!(ours("0123456789abcdef.77.part"));
+     for name in ["movie.mkv", "0123456789abcdef.mkv.bak", "0123456789abcdef", "0123456789abcdeg.mkv", "0123456789abcdef.x.part", ".mkv"] {
+@@ -71,6 +125,11 @@ fn a_copy_is_named_by_path_size_and_time() {
+     }
+ }
+ 
++/// The copy of an earlier version, which had 8 bits of every original it converted.
++fn first_generation(cache: &Path, file: &str, stamp: FileStamp) -> PathBuf {
++    cache.join(format!("{:016x}.mkv", crate::relink::fingerprint(stamp.size, file.as_bytes(), &stamp.modified.to_le_bytes())))
++}
++
+ /// The oldest copies go first, never the one just made, and nothing that isn't this module's.
+ #[test]
+ fn trimming_removes_only_old_copies() {
+@@ -220,19 +279,19 @@ fn assert_tone(src: &SharedSource) {
+ 
+ /// The three ways a copy stands in: for a file with no reader (a transport stream), for a picture and a sound without
+ /// decoders in one that opens (VP9 + Opus), and for the picture alone (ProRes + PCM, in MXF too). Every frame is there, the length is the
+-/// original's, and the project names only the original.
++/// original's, and the project names only the original. Pictures of 10 bits keep them.
+ #[test]
+ fn files_ffmpeg_can_read_come_in() {
+     let Some(rig) = Rig::new("ffmpeg-import") else { return };
+-    let cases: [(&str, &str, i64, &[&str]); 5] = [
+-        ("-한글 이름 1.ts", "30000/1001", 90, &["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]),
+-        ("vp9 opus.mkv", "25", 75, &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-b:v", "500k", "-c:a", "libopus"]),
+-        ("prores.mov", "24", 72, &["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s16le"]),
+-        ("prores.mxf", "25", 75, &["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s24le"]),
++    let cases: [(&str, &str, i64, &str, &[&str]); 5] = [
++        ("-한글 이름 1.ts", "30000/1001", 90, "8-bit", &["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]),
++        ("vp9 opus.mkv", "25", 75, "8-bit", &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-b:v", "500k", "-c:a", "libopus"]),
++        ("prores.mov", "24", 72, "10-bit", &["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s16le"]),
++        ("prores.mxf", "25", 75, "10-bit", &["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s24le"]),
+         // AVC-Intra: the picture is 4:2:2, which the system's decoders turn down
+-        ("avc intra.mxf", "25", 75, &["-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s24le"]),
++        ("avc intra.mxf", "25", 75, "10-bit", &["-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s24le"]),
+     ];
+-    for (name, rate, frames, args) in cases {
++    for (name, rate, frames, depth, args) in cases {
+         let path = rig.make(name, rate, 3, args);
+         let mut s = rig.session();
+         let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
+@@ -245,13 +304,14 @@ fn files_ffmpeg_can_read_come_in() {
+         }
+         run_jobs(&mut s);
+         let told = notices(&mut s);
+-        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: true }), "{name}: {told:?}");
++        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: false }), "{name}: {told:?}");
+ 
+         let item = only_item(&s);
+         let src = source(&s, item);
+         let info = s.project.item(item).unwrap().as_media().unwrap().info.clone();
+         let video = info.video.clone().unwrap();
+-        assert!(video.codec.contains("8-bit copy"), "{name}: {}", video.codec);
++        assert!(video.codec.ends_with(&format!(" ({depth} copy)")), "{name}: {}", video.codec);
++        assert!((video.pixel_format.contains("10-bit"), video.has_alpha) == (depth == "10-bit", false), "{name}: {video:?}");
+         assert_eq!((video.width, video.height), (320, 180), "{name}");
+         let count = info.duration.seconds() * video.frame_rate.as_f64();
+         assert!((count - frames as f64).abs() < 1.5, "{name}: {count} frames");
+@@ -495,3 +555,269 @@ fn cancelling_leaves_nothing_behind() {
+     assert!(toasts(&mut s).is_empty(), "a cancel is no failure");
+     assert!(s.project.items.values().all(|i| i.as_media().is_none()));
+ }
++
++/// The pictures of the tests below, whose values an 8-bit stage would lose: every one is a ramp of its own.
++const DEEP: (usize, usize) = (1024, 256);
++
++impl Rig {
++    /// `frames` ramps of `pixels` at 24 frames a second, and a sound that starts half a second in, encoded with `args`.
++    fn ramps(&self, name: &str, pixels: &str, frames: u32, args: &[&str]) -> String {
++        let path = self.dir.join(name);
++        let (w, h) = DEEP;
++        // one 10-bit code or less from a pixel to the next
++        let geq = "geq=lum='64+abs(mod(X*0.85+8*N,1740)-870)':cb='300+X/4':cr='700-X/4':a='1023*clip((X-100)/(W-200),0,1)'";
++        let tags = match pixels {
++            "argb" => "null",
++            _ if name.ends_with(".ts") => "setparams=range=tv:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
++            _ => &format!("setparams=range=tv:{TAGS}"),
++        };
++        let picture = format!("color=size={w}x{h}:rate=24,format=yuva444p10le,{geq},format=yuva444p10le,format={pixels},{tags}");
++        let run = std::process::Command::new(&self.ffmpeg)
++            .args(["-y", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", &picture])
++            .args(["-f", "lavfi", "-i", "aevalsrc='if(gte(t,0.5),0.4*sin(2*PI*997*t),0)|0.1':s=48000"])
++            .args(["-frames:v", &frames.to_string(), "-t", &format!("{}", f64::from(frames) / 24.0)])
++            .args(args)
++            .arg(&path)
++            .status()
++            .unwrap();
++        assert!(run.success(), "{name}");
++        path.to_string_lossy().into_owned()
++    }
++
++    /// What FFmpeg itself reads from `path`, converted by `args`.
++    fn decoded(&self, path: &str, args: &[&str]) -> Vec<u8> {
++        let run = std::process::Command::new(&self.ffmpeg).args(["-nostdin", "-loglevel", "error", "-i", path]).args(args).arg("pipe:1").output().unwrap();
++        assert!(run.status.success(), "{path}: {}", String::from_utf8_lossy(&run.stderr));
++        run.stdout
++    }
++
++    /// Import `path`, show it, and have its copy made.
++    fn import(&self, s: &mut Session, path: &str) -> ItemId {
++        s.execute("file.import", json!({"paths": [path]})).unwrap();
++        if s.project.items.values().any(|i| i.as_media().is_some()) {
++            let _ = source(s, only_item(s)).video_frame(FrameRequest::full(Tick::ZERO));
++        }
++        run_jobs(s);
++        only_item(s)
++    }
++}
++
++/// Every picture of a deep or transparent original is the one FFmpeg reads from it, in its depth, with its
++/// transparency and its color, for as long, beside its sound; a timeline composites it; and an 8-bit copy of an
++/// earlier version is not taken for one.
++#[test]
++#[ignore = "needs an FFmpeg with ProRes, DNxHD, libx264 and QuickTime Animation encoders"]
++fn deep_pictures_keep_their_depth_and_transparency() {
++    let rig = Rig::new("ffmpeg-deep").expect("an FFmpeg");
++    let rgb = "scale=out_color_matrix=bt709:out_range=limited,";
++    let cases: [(&str, &str, &str, &str, &[&str]); 6] = [
++        ("422.mov", "yuv422p10le", "yuv422p10le", "", &["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s16le"]),
++        ("4444.mov", "yuva444p10le", "yuva444p12le", "", &["-c:v", "prores_ks", "-profile:v", "4", "-alpha_bits", "16", "-c:a", "pcm_s24le"]),
++        ("hqx.mov", "yuv422p10le", "yuv422p10le", "", &["-c:v", "dnxhd", "-profile:v", "dnxhr_hqx", "-c:a", "pcm_s24le"]),
++        ("hqx.mxf", "yuv422p10le", "yuv422p10le", "", &["-c:v", "dnxhd", "-profile:v", "dnxhr_hqx", "-c:a", "pcm_s24le"]),
++        ("hi422.ts", "yuv422p10le", "yuv422p10le", "", &["-c:v", "libx264", "-preset", "ultrafast", "-crf", "4", "-c:a", "s302m", "-strict", "-2"]),
++        ("animation.mov", "argb", "yuva444p10le", rgb, &["-c:v", "qtrle", "-c:a", "pcm_s16le"]),
++    ];
++    let frames = 36;
++    for (name, pixels, kept, filter, args) in cases {
++        let path = rig.ramps(name, pixels, frames, args);
++        let (alpha, bits) = (kept.starts_with("yuva"), if kept.contains("12") { 12 } else { 10 });
++        // the copy of an earlier version is there, and stays out of it
++        let meta = std::fs::metadata(&path).unwrap();
++        let stamp = FileStamp::new(meta.len(), meta.modified().unwrap());
++        std::fs::create_dir_all(rig.cache()).unwrap();
++        let old = first_generation(&rig.cache(), &crate::doc_path::spelled_out(&path), stamp);
++        std::fs::rename(rig.make("old.mkv", "24", 1, &["-c:v", "mjpeg", "-an"]), old).unwrap();
++
++        let mut s = rig.session();
++        let item = rig.import(&mut s, &path);
++        let told = s.drain_events();
++        assert!(told.iter().any(|e| matches!(e, Event::Ffmpeg(Notice::Ready { eight_bit: false, .. }))), "{name}: {told:?}");
++        let src = source(&s, item);
++        let video = src.info().video.clone().unwrap();
++        assert!(video.codec.ends_with(&format!(" ({bits}-bit copy)")) && video.has_alpha == alpha, "{name}: {video:?}");
++        assert_eq!((video.frame_rate, src.info().duration), (FrameRate::FPS_24, FrameRate::FPS_24.tick_of(i64::from(frames))), "{name}");
++
++        let reference = rig.decoded(&path, &["-map", "0:v:0", "-vf", &format!("{filter}format={kept}"), "-fps_mode", "passthrough", "-f", "rawvideo"]);
++        let reference: Vec<u16> = reference.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
++        let (w, h) = DEEP;
++        let c = if kept.contains("422") { w / 2 } else { w };
++        let sizes = [w * h, c * h, c * h, if alpha { w * h } else { 0 }];
++        let one = sizes.iter().sum::<usize>();
++        assert_eq!(reference.len(), one * frames as usize, "{name}");
++        let mut squares = 0.0f64;
++        for (i, reference) in reference.chunks(one).enumerate() {
++            let frame = src.video_frame(FrameRequest::full(video.frame_rate.tick_of(i as i64))).unwrap();
++            if name == "hi422.ts" {
++                assert_eq!((frame.color.transfer, frame.color.range), (Transfer::Hlg, Range::Limited), "{name}");
++            } else {
++                assert_eq!((frame.color.matrix, frame.color.range), (filmcraft_color::Matrix::Bt709, Range::Limited), "{name}");
++            }
++            let PixelData::Yuv16 { planes, alpha: a, bits: b, .. } = &frame.data else { panic!("{name}: 8 bits") };
++            assert_eq!((*b, a.is_some()), (bits, alpha), "{name}");
++            let mut at = 0;
++            for (plane, size) in planes.iter().zip(sizes) {
++                let expected = &reference[at..at + size];
++                at += size;
++                squares += plane.iter().zip(expected).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum::<f64>() / size as f64;
++            }
++            if let Some(a) = a {
++                assert!(a[..] == reference[at..], "{name}: the transparency of picture {i}");
++            }
++        }
++        // in 10-bit codes: rounding to 8 bits alone is off by 1.2
++        let rms = (squares / f64::from(frames * 3)).sqrt() / f64::from(1 << (bits - 10));
++        println!("{name}: {rms:.2} RMS");
++        assert!(rms < 1.0, "{name}: {rms}");
++
++        // the sound: the original's, sample by sample, to its end
++        let sound = rig.decoded(&path, &["-map", "0:a:0", "-f", "f32le", "-af", "pan=mono|c0=c0"]);
++        let sound: Vec<f32> = sound.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
++        let heard = src.audio(0, 72_000, 48_000).unwrap();
++        let off = heard.channels[0].iter().zip(&sound).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
++        assert!(off < 0.001 && sound.len().abs_diff(72_000) < 2_048, "{name}: the sound is off by {off}, {} samples", sound.len());
++        assert!(heard.channels[0][..23_000].iter().all(|v| v.abs() < 0.001) && heard.channels[0][24_100..24_200].iter().any(|v| v.abs() > 0.3), "{name}");
++
++        // on a timeline, what is below shows through as much as the original says
++        if alpha {
++            let (seq, r) = (over_white(&mut s, item), video.frame_rate);
++            let provider = s.media.provider(s.project.clone(), s.services.clone());
++            let img = filmcraft_render::render_sequence(&s.project, seq, r.tick_of(5), Default::default(), &provider);
++            let alone = src.video_frame(FrameRequest::full(r.tick_of(5))).unwrap().to_rgba8();
++            let matte = &reference[one * 5 + sizes[..3].iter().sum::<usize>()..][..w * h];
++            for x in (0..w).step_by(7) {
++                let i = h / 2 * w + x;
++                let a = f32::from(matte[i]) / f32::from((1u16 << bits) - 1);
++                for k in 0..3 {
++                    let own = filmcraft_color::srgb_to_linear(f32::from(alone[i * 4 + k]) / 255.0);
++                    let expected = own * a + (1.0 - a);
++                    assert!((img.px[i * 4 + k] - expected).abs() < 0.02, "{name}: {x} {k}: {} {expected}", img.px[i * 4 + k]);
++                }
++            }
++        }
++    }
++}
++
++/// 8-bit transparency comes whole: what is opaque stays so to the last code, whichever way FFmpeg has it, and that of a
++/// WebM, which FFmpeg's own decoders leave out, is not lost without a word.
++#[test]
++#[ignore = "needs an FFmpeg with FFV1, libvpx and libvpx-vp9"]
++fn transparency_of_8_bits_comes_whole() {
++    let rig = Rig::new("ffmpeg-deep-shallow").expect("an FFmpeg");
++    let ffv1 = |pixels| ["-c:v", "ffv1", "-pix_fmt", pixels, "-c:a", "libopus"];
++    let cases: [(&str, &[&str]); 7] = [
++        ("gbrap.mkv", &ffv1("gbrap")),
++        ("bgra.mkv", &ffv1("bgra")),
++        ("ya8.mkv", &ffv1("ya8")),
++        ("yuva420p.mkv", &ffv1("yuva420p")),
++        ("yuva444p.mkv", &ffv1("yuva444p")),
++        ("vp9.webm", &["-c:v", "libvpx-vp9", "-lossless", "1", "-pix_fmt", "yuva420p", "-c:a", "libopus"]),
++        ("vp8.webm", &["-c:v", "libvpx", "-auto-alt-ref", "0", "-crf", "4", "-b:v", "20M", "-pix_fmt", "yuva420p", "-c:a", "libopus"]),
++    ];
++    for (name, args) in cases {
++        // opaque on the left, half there on the right
++        let half = "format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='if(lt(X,160),255,128)'";
++        let path = rig.make(name, "25", 1, &[&["-vf", half], args].concat());
++        let mut s = rig.session();
++        let item = rig.import(&mut s, &path);
++        let told = notices(&mut s);
++        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: false }), "{name}: {told:?}");
++        let src = source(&s, item);
++        assert!(src.info().video.as_ref().unwrap().has_alpha, "{name}");
++        let frame = src.video_frame(FrameRequest::full(FrameRate::FPS_25.tick_of(12))).unwrap();
++        let PixelData::Yuv16 { alpha: Some(alpha), .. } = &frame.data else { panic!("{name}: {:?}", src.info().video) };
++        let at = |x: usize| alpha[90 * 320 + x];
++        // VP8 has no lossless mode
++        let off = if name == "vp8.webm" { 12 } else { 2 };
++        assert!(at(80) + off / 2 >= 1024 && at(240).abs_diff(514) <= off, "{name}: {} {}", at(80), at(240));
++    }
++}
++
++const PRORES: [&str; 6] = ["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s16le"];
++
++/// A deep copy that breaks off, by a cancel or with FFmpeg gone, leaves nothing behind.
++#[test]
++#[ignore = "needs an FFmpeg with a ProRes encoder, a copy of which it ends"]
++fn half_a_deep_copy_does_not_stay() {
++    let mut rig = Rig::new("ffmpeg-deep-stop").expect("an FFmpeg");
++    let path = rig.make("long.mov", "25", 600, &PRORES);
++    // a name of its own, to end this one only
++    let program = format!("ffmpeg-{}{}", std::process::id(), std::env::consts::EXE_SUFFIX);
++    std::fs::copy(&rig.ffmpeg, rig.dir.join(&program)).unwrap();
++    rig.ffmpeg = rig.dir.join(&program);
++    for cancelled in [true, false] {
++        let mut s = rig.session();
++        s.execute("file.import", json!({"paths": [path]})).unwrap();
++        let _ = source(&s, only_item(&s)).video_frame(FrameRequest::full(Tick::ZERO));
++        poll(&mut s);
++        let progress = s.jobs.last().unwrap().progress.clone();
++        let t0 = std::time::Instant::now();
++        while progress.done.load(Ordering::Relaxed) < 5_000 {
++            assert!(!progress.finished.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(60));
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        assert_eq!(progress.total.load(Ordering::Relaxed), 600_000);
++        assert!(std::fs::metadata(&rig.copies()[0]).unwrap().len() > 0, "half of it is there");
++        if cancelled {
++            crate::ffmpeg_bridge::stop(&s);
++        } else {
++            let (kill, args) = if cfg!(windows) { ("taskkill", ["/F", "/IM"]) } else { ("pkill", ["-9", "-x"]) };
++            assert!(std::process::Command::new(kill).args(args).arg(&program).output().unwrap().status.success());
++        }
++        run_jobs(&mut s);
++        assert!(rig.copies().is_empty(), "{:?}", rig.copies());
++        let told = toasts(&mut s);
++        assert!(if cancelled { told.is_empty() } else { told.len() == 1 && told[0].starts_with("long.mov: FFmpeg: ") }, "{told:?}");
++    }
++}
++
++/// FFmpeg's complaints are read as it goes, more than its pipe holds, and the picture before one it can't read stays for it.
++#[test]
++#[ignore = "needs an FFmpeg with a ProRes encoder"]
++fn damaged_pictures_do_not_hold_up_a_deep_copy() {
++    let rig = Rig::new("ffmpeg-deep-damaged").expect("an FFmpeg");
++    let path = rig.make("damaged.mov", "25", 160, &PRORES);
++    let mut bytes = std::fs::read(&path).unwrap();
++    let pictures: Vec<usize> = bytes.windows(4).enumerate().filter(|(_, w)| w == b"icpf").map(|(i, _)| i).collect();
++    assert_eq!(pictures.len(), 4_000);
++    pictures.iter().skip(1).step_by(2).for_each(|i| bytes[*i..][..4].fill(0));
++    std::fs::write(&path, bytes).unwrap();
++    let mut s = rig.session();
++    let item = rig.import(&mut s, &path);
++    let src = source(&s, item);
++    assert!(src.info().video.as_ref().unwrap().codec.ends_with("(10-bit copy)"), "{:?} {:?}", src.info(), toasts(&mut s));
++    let copy = filmcraft_codecs::open_bytes("copy", std::fs::read(&rig.copies()[0]).unwrap().into()).unwrap();
++    assert!((copy.info().duration.seconds() - 160.0).abs() < 0.1, "{:?}", copy.info());
++    assert_red(&src);
++    assert_tone(&src);
++}
++
++/// A picture too large for the app's own format becomes Motion JPEG, and what is lost is told.
++#[test]
++#[ignore = "needs an FFmpeg with a ProRes encoder"]
++fn a_picture_too_large_to_keep_is_told() {
++    let rig = Rig::new("ffmpeg-deep-large").expect("an FFmpeg");
++    let path = rig.make("wide.mov", "25", 1, &[&["-vf", "scale=16400:64,format=yuv422p10le"], &PRORES[..]].concat());
++    let mut s = rig.session();
++    let item = rig.import(&mut s, &path);
++    assert!(notices(&mut s).contains(&Notice::Ready { name: "wide.mov".into(), eight_bit: true }));
++    assert!(source(&s, item).info().video.as_ref().unwrap().codec.ends_with(" (8-bit copy)"));
++}
++
++/// A sequence with `item` above a white matte.
++fn over_white(s: &mut Session, item: ItemId) -> ItemId {
++    s.execute("file.newColorMatte", json!({"color": "#ffffff"})).unwrap();
++    let mut p = (*s.project).clone();
++    let white = p.items.values().find(|i| i.name == "Color Matte").unwrap().id;
++    let info = p.item(item).unwrap().as_media().unwrap().info.clone();
++    let (v, range) = (info.video.unwrap(), TimeRange::new(Tick::ZERO, info.duration));
++    let settings = filmcraft_project::SequenceSettings { width: v.width, height: v.height, frame_rate: v.frame_rate, ..Default::default() };
++    let seq = p.new_sequence("Seq", settings, 2, 1, None);
++    for (track, item) in [(0, white), (1, item)] {
++        let mut placed = p.make_track_item(item, TrackKind::Video, Tick::ZERO, range, v.frame_rate).unwrap();
++        placed.effects.iter_mut().for_each(|e| filmcraft_project::resolve_auto_points(e, (v.width, v.height), (v.width, v.height)));
++        p.sequence_mut(seq).unwrap().video_tracks[track].items.push(placed);
++    }
++    s.project = Arc::new(p);
++    seq
++}
+diff --git a/crates/engine/src/previews.rs b/crates/engine/src/previews.rs
+index 3f2c41a2e4c0f3be3eb63ee3c43646cfc88ced12..9194ec86a610a101bc5a746b4bdaeedc3c9a6a47 100644
+--- a/crates/engine/src/previews.rs
++++ b/crates/engine/src/previews.rs
+@@ -693,6 +693,7 @@ pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
+                 range: Some(TimeRange::from_bounds(rate.tick_of(first), rate.tick_of(first.saturating_add(t.len)))),
+                 scale: 1.0,
+                 include_audio: false,
++                alpha: true,
+                 quality: 90,
+                 bitrate_kbps: 0,
+                 // Captions stay live over previews and are not part of the preview hash.
+diff --git a/crates/engine/src/previews_tests.rs b/crates/engine/src/previews_tests.rs
+index 6e169ab0da3406271a95791ff3425461037055cd..1408136aaafa33250a4f00ea5100e91814be34c7 100644
+--- a/crates/engine/src/previews_tests.rs
++++ b/crates/engine/src/previews_tests.rs
+@@ -392,6 +392,7 @@ fn previews_of_a_10_bit_source_have_10_bits() {
+     let r = FrameRate::FPS_24;
+     let outer = p.new_sequence("Outer", p.sequence(inner).unwrap().settings.clone(), 1, 0, None);
+     let nest = p.make_track_item(inner, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(6)), r).unwrap();
++    let nest_id = nest.id;
+     p.sequence_mut(outer).unwrap().video_tracks[0].items = vec![nest];
+     s.project = Arc::new(p);
+     for seq in [inner, outer] {
+@@ -410,6 +411,28 @@ fn previews_of_a_10_bit_source_have_10_bits() {
+     }
+     let f = s.previews.frame(&s.media, &s.project, inner, 9, 1.0).expect("frame 9 has a preview");
+     assert!(matches!(f.data, filmcraft_frame::PixelData::Rgba8(_)), "an 8-bit source keeps its Motion JPEG previews");
++
++    // at half opacity over nothing, the preview is as transparent, and so is a proxy of a movie like it
++    let previews = root.join("faded");
++    s.previews.set_dir(Some(previews.clone()));
++    s.execute("effects.setParam", json!({"clip": nest_id.0, "effect": "opacity", "param": "opacity", "value": 50.0})).unwrap();
++    let v = s.execute("sequence.renderInToOut", json!({"wait": true})).unwrap();
++    job_ok(&s, &v);
++    let half = |f: &filmcraft_frame::VideoFrame| {
++        let filmcraft_frame::PixelData::Yuv16 { alpha: Some(a), .. } = &f.data else { return false };
++        let (row, codes) = ten_bit_luma(f);
++        a.iter().all(|a| *a == 512) && codes > 400 && row[row.len() / 2].abs_diff(502) < 4
++    };
++    assert!(half(&s.previews.frame(&s.media, &s.project, outer, 3, 1.0).unwrap()));
++    let movies: Vec<_> = std::fs::read_dir(&previews).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "mov")).collect();
++    assert_eq!(movies.len(), 1);
++    let item = s.execute("file.import", json!({"paths": [movies[0].to_string_lossy()]})).unwrap()["items"][0].as_u64().unwrap();
++    s.execute("media.createProxies", json!({"items": [item], "preset": "prores_proxy_half", "wait": true})).unwrap();
++    s.execute("media.toggleProxies", json!({"enabled": true})).unwrap();
++    let provider = s.media.provider(s.project.clone(), s.services.clone());
++    let proxy = filmcraft_render::SourceProvider::source(&provider, filmcraft_project::ItemId(item)).unwrap();
++    let f = proxy.video_frame(filmcraft_media::FrameRequest::full(r.tick_of(3))).unwrap();
++    assert!(f.width == 512 && half(&f));
+     let _ = std::fs::remove_dir_all(&root);
+ }
+ 
+diff --git a/crates/engine/src/proxies.rs b/crates/engine/src/proxies.rs
+index 67a735422c37899a2b9b5bd890da934bc63a7618..47c7fd04bb1e2c8e9f9d3c08ea303e83e6fba518 100644
+--- a/crates/engine/src/proxies.rs
++++ b/crates/engine/src/proxies.rs
+@@ -198,6 +198,7 @@ fn transcode_with_file(
+     }
+     let has_v = info.video.is_some();
+     let has_a = info.has_audio();
++    let alpha = info.video.as_ref().is_some_and(|v| v.has_alpha);
+     let (format, _) = output_format(info, preset);
+     let bitrate_kbps =
+         ((info.video.as_ref().map_or(1920 * 1080, |v| v.width * v.height) as f64 * (preset.scale * preset.scale) as f64) / 200.0).max(800.0) as u32;
+@@ -248,6 +249,7 @@ fn transcode_with_file(
+         format,
+         path: out.to_string(),
+         scale: preset.scale,
++        alpha,
+         include_audio: has_a,
+         quality: preset.quality,
+         bitrate_kbps,
+diff --git a/crates/export/src/convert.rs b/crates/export/src/convert.rs
+index 026556036441b555d1d3edba9a08e0aeff51bb8b..26c2fe81d7ebcd4e543e8bdb81df2562bcfb5e9a 100644
+--- a/crates/export/src/convert.rs
++++ b/crates/export/src/convert.rs
+@@ -50,18 +50,20 @@ pub fn rgba_to_rgb24(rgba: &[u8], w: usize, h: usize, out: &mut Vec<u8>) {
+ }
+ 
+ /// Limited-range 10-bit 4:2:2 from encoded R'G'B' floats with matrix (Kr, Kb), chroma averaged horizontally.
+-pub fn rgbf_to_yuv422_10(rgb: &[f32], w: usize, h: usize, m: Matrix, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
++/// `N` is 3, or 4 with straight alpha, which weights the average: a transparent pixel has no color to
++/// give the visible one beside it.
++pub fn rgbf_to_yuv422_10<const N: usize>(rgb: &[f32], w: usize, h: usize, m: Matrix, y: &mut [u16], cb: &mut [u16], cr: &mut [u16]) {
+     let Matrix { kr, kb } = m;
+     let cw = w.div_ceil(2);
+-    debug_assert!(rgb.len() >= w * h * 3 && y.len() >= w * h);
++    debug_assert!(rgb.len() >= w * h * N && y.len() >= w * h);
+     let kg = 1.0 - kr - kb;
+     let (sb, sr) = (2.0 * (1.0 - kb), 2.0 * (1.0 - kr));
+     y.par_chunks_mut(w).zip(cb.par_chunks_mut(cw).zip(cr.par_chunks_mut(cw))).enumerate().for_each(|(row, (yr, (cbr, crr)))| {
+-        let src = &rgb[row * w * 3..(row + 1) * w * 3];
++        let src = rgb[row * w * N..(row + 1) * w * N].as_chunks::<N>().0;
+         let mut us = vec![0f32; w];
+         let mut vs = vec![0f32; w];
+-        for x in 0..w {
+-            let (r, g, b) = (src[x * 3], src[x * 3 + 1], src[x * 3 + 2]);
++        for (x, p) in src.iter().enumerate() {
++            let (r, g, b) = (p[0], p[1], p[2]);
+             let yy = kr * r + kg * g + kb * b;
+             yr[x] = (64.0 + 876.0 * yy).round().clamp(4.0, 1019.0) as u16;
+             us[x] = (b - yy) / sb;
+@@ -70,14 +72,27 @@ pub fn rgbf_to_yuv422_10(rgb: &[f32], w: usize, h: usize, m: Matrix, y: &mut [u1
+         for cx in 0..cw {
+             let a = cx * 2;
+             let b2 = (a + 1).min(w - 1);
+-            let u = (us[a] + us[b2]) * 0.5;
+-            let v = (vs[a] + vs[b2]) * 0.5;
++            let [wa, wb] = [a, b2].map(|x| src[x].get(3).copied().unwrap_or(1.0));
++            let wa = if wa + wb > 0.0 { wa / (wa + wb) } else { 0.5 };
++            let u = us[a] * wa + us[b2] * (1.0 - wa);
++            let v = vs[a] * wa + vs[b2] * (1.0 - wa);
+             cbr[cx] = (512.0 + 896.0 * u).round().clamp(4.0, 1019.0) as u16;
+             crr[cx] = (512.0 + 896.0 * v).round().clamp(4.0, 1019.0) as u16;
+         }
+     });
+ }
+ 
++/// The straight alpha of R'G'B'A floats as full-range 10-bit codes.
++pub fn alpha_10(rgba: &[f32], out: &mut [u16]) {
++    const RUN: usize = 4096;
++    let pixels = rgba.as_chunks::<4>().0;
++    out.par_chunks_mut(RUN).enumerate().for_each(|(i, out)| {
++        for (o, p) in out.iter_mut().zip(&pixels[i * RUN..]) {
++            *o = (p[3] * 1023.0).round() as u16;
++        }
++    });
++}
++
+ /// `x.round().clamp(1.0, 254.0) as u8` for the finite values the conversions produce, without
+ /// the `roundf` call. For `0.5 <= x < 2^23` the sum `x + 0.5` is a multiple of the spacing of
+ /// `x` and never rounds up across an integer, so truncating it rounds half away from zero
+diff --git a/crates/export/src/encoders.rs b/crates/export/src/encoders.rs
+index fd32a102790597484729f943b376eba67e616cab..419083763fdff580d856a9bb3401fa9f6ca166e2 100644
+--- a/crates/export/src/encoders.rs
++++ b/crates/export/src/encoders.rs
+@@ -1,4 +1,4 @@
+-use super::convert::{Matrix, rgba_to_rgb24, rgba_to_yuv422_8, rgbf_to_yuv422_10};
++use super::convert::{Matrix, alpha_10, rgba_to_rgb24, rgba_to_yuv422_8, rgbf_to_yuv422_10};
+ use super::format::{ExportSettings, Format};
+ use super::registry::{AudioEncoder, EncodedPacket, EncoderFrame, VideoEncoder};
+ use super::settings::intermediate_step;
+@@ -58,8 +58,8 @@ fn video_description(version: u16, w: u16, h: u16, depth: u16) -> Vec<u8> {
+ }
+ 
+ /// The app's own 10-bit format ([`Format::Intermediate`]), from the R'G'B' floats that
+-/// [`ExportSettings::encodes_above_8_bit`] asks for. Like Motion JPEG it gets an HDR sequence
+-/// tone-mapped.
++/// [`ExportSettings::encodes_above_8_bit`] asks for, with their alpha where the settings keep it.
++/// Like Motion JPEG it gets an HDR sequence tone-mapped.
+ struct IntermediateEncoder {
+     rate: FrameRate,
+     settings: filmcraft_intermediate::Settings,
+@@ -87,8 +87,8 @@ pub(crate) fn intermediate_description(w: u16, h: u16, config: filmcraft_interme
+ 
+ impl VideoEncoder for IntermediateEncoder {
+     fn sample_entry(&self) -> SampleEntry {
+-        let filmcraft_intermediate::Frame { width, height, chroma, bits, .. } = self.frame;
+-        intermediate_description(width as u16, height as u16, filmcraft_intermediate::Config { chroma, bits, alpha: false }, [1, 1, 1], false)
++        let filmcraft_intermediate::Frame { width, height, chroma, bits, ref alpha, .. } = self.frame;
++        intermediate_description(width as u16, height as u16, filmcraft_intermediate::Config { chroma, bits, alpha: alpha.is_some() }, [1, 1, 1], false)
+     }
+     fn timescale(&self) -> u32 {
+         self.rate.num as u32
+@@ -96,10 +96,18 @@ impl VideoEncoder for IntermediateEncoder {
+     fn encode(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
+         let (w, h) = (self.frame.width, self.frame.height);
+         // without the floats there is no 10-bit picture: an error, not 8 bits in a 10-bit file
+-        let rgb = f.hdr.filter(|p| (f.width as usize, f.height as usize) == (w, h) && p.len() == w * h * 3);
++        let values = if self.frame.alpha.is_some() { 4 } else { 3 };
++        let rgb = f.hdr.filter(|p| (f.width as usize, f.height as usize) == (w, h) && p.len() == w * h * values);
+         let rgb = rgb.ok_or_else(|| ExportError::Encode("internal: the intermediate format needs a float picture".into()))?;
+         let [y, cb, cr] = &mut self.frame.planes;
+-        timed(Stage::Convert, || rgbf_to_yuv422_10(rgb, w, h, Matrix::new(0.2126, 0.0722), y, cb, cr));
++        let matrix = Matrix::new(0.2126, 0.0722);
++        timed(Stage::Convert, || match &mut self.frame.alpha {
++            Some(alpha) => {
++                rgbf_to_yuv422_10::<4>(rgb, w, h, matrix, y, cb, cr);
++                alpha_10(rgb, alpha);
++            }
++            None => rgbf_to_yuv422_10::<3>(rgb, w, h, matrix, y, cb, cr),
++        });
+         let data = self.encoder.encode(&self.frame, &self.settings).map_err(|e| ExportError::Encode(e.to_string()))?;
+         Ok(vec![EncodedPacket { data, key: true, duration: self.rate.den as u32, composition_offset: 0 }])
+     }
+@@ -116,7 +124,7 @@ pub(crate) fn intermediate_factory(format: Format, w: u32, h: u32, rate: FrameRa
+             return Err(ExportError::Unsupported(format!("{}: {w}x{h} is too large", format.label())));
+         }
+         let planes = [width, chroma.width(width), chroma.width(width)].map(|w| vec![0; w * height]);
+-        let frame = Frame { width, height, chroma, bits: 10, planes, alpha: None };
++        let frame = Frame { width, height, chroma, bits: 10, planes, alpha: s.keeps_alpha().then(|| vec![0; width * height]) };
+         let settings = Settings { step: intermediate_step(s.quality), band_rows: 1 };
+         Ok(Box::new(IntermediateEncoder { rate, settings, encoder: Default::default(), frame }) as Box<dyn VideoEncoder>)
+     })
+@@ -193,7 +201,7 @@ impl VideoEncoder for UncompressedEncoder {
+                 } else {
+                     // without the floats there is no 10-bit picture: an error, not 8 bits in a 10-bit file
+                     let rgb = f.hdr.filter(|p| p.len() == w * h * 3).ok_or_else(|| ExportError::Encode("internal: v210 needs a float picture".into()))?;
+-                    rgbf_to_yuv422_10(rgb, w, h, Matrix::new(0.2126, 0.0722), y, cb, cr);
++                    rgbf_to_yuv422_10::<3>(rgb, w, h, Matrix::new(0.2126, 0.0722), y, cb, cr);
+                 }
+                 rawvideo::encode(*layout, frame).map_err(|e| ExportError::Encode(e.to_string()))
+             }
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index 5334d4ecf6a9faf48054b20b79721bec6df7d4ff..35fc042470967302f3aab663b4c1b33e17933f5c 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -85,9 +85,15 @@ pub const INTERLEAVE: i64 = 16;
+ /// the one being rendered), see [`overlap_batch`].
+ pub const IN_FLIGHT_BUDGET: u64 = 1 << 29;
+ 
+-/// Bytes of one [`Frame`] of a `w` x `h` export: RGBA8 (4 per pixel), or three f32 per pixel for float frames.
+-pub(crate) fn frame_bytes(w: u32, h: u32, float: bool) -> u64 {
+-    u64::from(w).saturating_mul(u64::from(h)).saturating_mul(if float { 12 } else { 4 })
++/// Bytes of one [`Frame`] of a `w` x `h` export: RGBA8 (4 per pixel), or three f32 per pixel for float
++/// frames, four with `alpha`.
++pub(crate) fn frame_bytes(w: u32, h: u32, float: bool, alpha: bool) -> u64 {
++    let pixel = match (float, alpha) {
++        (false, _) => 4,
++        (true, false) => 12,
++        (true, true) => 16,
++    };
++    u64::from(w).saturating_mul(u64::from(h)).saturating_mul(pixel)
+ }
+ 
+ /// Frames per batch when two batches are in flight: `batch` (what a sequential export would use),
+@@ -403,7 +409,8 @@ impl Exporter {
+     /// Frames in the next batch, bounded before Rayon can steal nested frame tasks.
+     fn batch_len(&self) -> i64 {
+         let batch = self.pipe.render_batch_limit(self.batch);
+-        if self.overlapping() { overlap_batch(batch, frame_bytes(self.pipe.w, self.pipe.h, self.pipe.float_frames), self.budget) } else { batch }
++        let frame = frame_bytes(self.pipe.w, self.pipe.h, self.pipe.float_frames, self.pipe.alpha);
++        if self.overlapping() { overlap_batch(batch, frame, self.budget) } else { batch }
+     }
+ 
+     fn sample_at_frame(&self, f: i64, sr: u32) -> i64 {
+@@ -762,7 +769,7 @@ impl Exporter {
+                     crate::note_gpu_frame();
+                     return Ok(packets);
+                 }
+-                let expected = frame_bytes(self.pipe.w, self.pipe.h, false);
++                let expected = frame_bytes(self.pipe.w, self.pipe.h, false, false);
+                 if let Some(rgba) = frame.read_rgba8().filter(|rgba| rgba.len() as u64 == expected) {
+                     crate::note_gpu_frame();
+                     (rgba, Vec::new())
+@@ -1144,15 +1151,16 @@ mod tests {
+ 
+     #[test]
+     fn frame_bytes_by_format() {
+-        // (what, width, height, HDR, bytes)
+-        let cases: [(&str, u32, u32, bool, u64); 4] = [
+-            ("RGBA8", 1920, 1080, false, 1920 * 1080 * 4),
+-            ("floats", 3840, 2160, true, 3840 * 2160 * 12),
+-            ("saturates", u32::MAX, u32::MAX, true, u64::MAX),
+-            ("empty", 0, 1080, false, 0),
++        // (what, width, height, floats, alpha, bytes)
++        let cases: [(&str, u32, u32, bool, bool, u64); 5] = [
++            ("RGBA8", 1920, 1080, false, true, 1920 * 1080 * 4),
++            ("floats", 3840, 2160, true, false, 3840 * 2160 * 12),
++            ("floats with alpha", 3840, 2160, true, true, 3840 * 2160 * 16),
++            ("saturates", u32::MAX, u32::MAX, true, false, u64::MAX),
++            ("empty", 0, 1080, false, false, 0),
+         ];
+-        for (what, w, h, hdr, bytes) in cases {
+-            assert_eq!(frame_bytes(w, h, hdr), bytes, "{what}");
++        for (what, w, h, float, alpha, bytes) in cases {
++            assert_eq!(frame_bytes(w, h, float, alpha), bytes, "{what}");
+         }
+     }
+ 
+@@ -1160,12 +1168,12 @@ mod tests {
+     fn the_overlap_batch_fits_the_memory_budget() {
+         let budget = IN_FLIGHT_BUDGET;
+         // 1080p keeps the full 16 frames, 4K SDR (33 MB a frame) 8 + 8 in flight (2 x 8 x 33 MB = 512 MiB)
+-        assert_eq!(overlap_batch(16, frame_bytes(1920, 1080, false), budget), 16);
+-        assert_eq!(overlap_batch(16, frame_bytes(3840, 2160, false), budget), 8);
++        assert_eq!(overlap_batch(16, frame_bytes(1920, 1080, false, false), budget), 16);
++        assert_eq!(overlap_batch(16, frame_bytes(3840, 2160, false, false), budget), 8);
+         // 4K HDR (100 MB a frame): 256 MiB per batch is 2 frames, not 16
+-        assert_eq!(overlap_batch(16, frame_bytes(3840, 2160, true), budget), 2);
++        assert_eq!(overlap_batch(16, frame_bytes(3840, 2160, true, false), budget), 2);
+         // 8K HDR: one frame at a time, even though two do not fit (never fewer than one)
+-        assert_eq!(overlap_batch(16, frame_bytes(7680, 4320, true), budget), 1);
++        assert_eq!(overlap_batch(16, frame_bytes(7680, 4320, true, false), budget), 1);
+         // a smaller batch (web: 1) is never raised, a degenerate one is one frame
+         assert_eq!(overlap_batch(1, 4, budget), 1);
+         assert_eq!(overlap_batch(0, 4, budget), 1);
+diff --git a/crates/export/src/lib.rs b/crates/export/src/lib.rs
+index 8a414b819a0aff19f89bda0e54c17021e2e2e275..5c8cce1a289589efe8ed1dd713fab886a0421cce 100644
+--- a/crates/export/src/lib.rs
++++ b/crates/export/src/lib.rs
+@@ -27,6 +27,7 @@ mod pcm;
+ mod pipeline;
+ pub mod presets;
+ mod raster;
++mod raw_movie;
+ pub mod settings;
+ pub mod still;
+ pub use audio_out::LoudnessReport;
+@@ -34,6 +35,7 @@ pub use job::{Exporter, Step, stepped, timecode_track_supported};
+ pub use pcm::{PcmContainer, encode, header, image_sequence_path, write_aiff, write_wav};
+ pub use pipeline::limit_rgba8;
+ pub use presets::{ExportPreset, builtin_presets};
++pub use raw_movie::{raw_movie_arguments, raw_pixel_format, write_raw_movie};
+ pub use settings::*;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+@@ -55,6 +57,7 @@ mod stats;
+ mod still_encode;
+ 
+ pub use convert::{Matrix, rgba_to_yuv420_8, rgbf_to_yuv420_10};
++pub use filmcraft_intermediate as intermediate;
+ pub(crate) use encoders::FlacAudio;
+ pub use format::{ColorSignal, ExportSettings, Format, H264Pass};
+ use output::Out;
+diff --git a/crates/export/src/pipeline.rs b/crates/export/src/pipeline.rs
+index d596187622ca602ef095a3bde5776c714d7a3989..398a497b2ccf125d5e88c5ed35b4fb83e1e16574 100644
+--- a/crates/export/src/pipeline.rs
++++ b/crates/export/src/pipeline.rs
+@@ -157,8 +157,9 @@ pub(crate) struct Pipeline {
+     /// Frames are encoded R'G'B' floats instead of RGBA8: HDR, and SDR for an encoder that codes
+     /// more than 8 bits.
+     pub float_frames: bool,
+-    /// Keep straight alpha in the RGBA8 output instead of flattening over black.
+-    alpha: bool,
++    /// Keep straight alpha in the SDR output, as a fourth value per pixel, instead of flattening
++    /// over black.
++    pub alpha: bool,
+     out_tf: Option<filmcraft_color::OutputTransform>,
+     effects: ExportEffects,
+     overlay: Option<Image>,
+@@ -289,7 +290,8 @@ impl Pipeline {
+     }
+ 
+     /// Output frame `f` as straight sRGB RGBA8 at the output size, or the encoded R'G'B' floats
+-    /// (3 per pixel) for HDR exports and SDR exports to an encoder that codes more than 8 bits.
++    /// (3 per pixel, 4 with straight alpha) for HDR exports and SDR exports to an encoder that codes
++    /// more than 8 bits.
+     pub fn frame(&self, f: i64, sources: &dyn SourceProvider) -> (Vec<u8>, Vec<f32>) {
+         // A decoder registered with a tolerance plays the file, and never supplies a picture of
+         // an export, a proxy or a render preview (#6446).
+@@ -431,16 +433,17 @@ impl Pipeline {
+                 }
+             });
+             if lim.enabled {
+-                limit_f32(&mut out, lim.min_percent, lim.max_percent);
++                limit_f32::<3>(&mut out, lim.min_percent, lim.max_percent);
+             }
+             // the float image is not needed any more: its buffer serves the next frame's layers
+             filmcraft_frame::pool::recycle_f32(img.px);
+             return (Vec::new(), out);
+         }
+         if self.float_frames {
+-            let mut out = srgb_floats(&img);
++            let mut out = if self.alpha { srgb_floats::<4>(&img) } else { srgb_floats::<3>(&img) };
+             if lim.enabled {
+-                limit_f32(&mut out, lim.min_percent, lim.max_percent);
++                let limit = if self.alpha { limit_f32::<4> } else { limit_f32::<3> };
++                limit(&mut out, lim.min_percent, lim.max_percent);
+             }
+             filmcraft_frame::pool::recycle_f32(img.px);
+             return (Vec::new(), out);
+@@ -678,17 +681,21 @@ fn resample_axis(src: &Image, n: usize, horizontal: bool) -> Image {
+     out
+ }
+ 
+-/// The float counterpart of [`Image::over_black_rgba8`]: sRGB-encoded R'G'B' (3 per pixel, 0..1) of a
+-/// premultiplied linear image. NaN counts as 0.
+-pub(crate) fn srgb_floats(img: &Image) -> Vec<f32> {
++/// The float counterpart of [`Image::over_black_rgba8`] (`N` 3) and [`Image::to_rgba8`] (`N` 4, with
++/// straight alpha): sRGB-encoded R'G'B' (0..1) of a premultiplied linear image. NaN counts as 0.
++pub(crate) fn srgb_floats<const N: usize>(img: &Image) -> Vec<f32> {
+     if img.w == 0 || img.h == 0 {
+         return Vec::new();
+     }
+     let encode = |v: f32| if v > 0.0 { filmcraft_color::linear_to_srgb(v.min(1.0)) } else { 0.0 };
+-    let mut out = vec![0f32; img.w * img.h * 3];
+-    out.par_chunks_mut(img.w * 3).zip(img.px.par_chunks(img.w * 4)).for_each(|(o, s)| {
+-        for (o, p) in o.as_chunks_mut::<3>().0.iter_mut().zip(s.as_chunks::<4>().0) {
+-            *o = [encode(p[0]), encode(p[1]), encode(p[2])];
++    let mut out = vec![0f32; img.w * img.h * N];
++    out.par_chunks_mut(img.w * N).zip(img.px.par_chunks(img.w * 4)).for_each(|(o, s)| {
++        for (o, p) in o.as_chunks_mut::<N>().0.iter_mut().zip(s.as_chunks::<4>().0) {
++            let alpha = if p[3] > 0.0 { p[3].min(1.0) } else { 0.0 };
++            let straight = if N == 4 && alpha > 0.0 { 1.0 / alpha } else { 1.0 };
++            for (o, v) in o.iter_mut().zip([encode(p[0] * straight), encode(p[1] * straight), encode(p[2] * straight), alpha]) {
++                *o = v;
++            }
+         }
+     });
+     out
+@@ -709,13 +716,13 @@ pub fn limit_rgba8(rgba: &mut [u8], min_percent: f32, max_percent: f32) {
+     });
+ }
+ 
+-fn limit_f32(rgb: &mut [f32], min_percent: f32, max_percent: f32) {
++fn limit_f32<const N: usize>(rgb: &mut [f32], min_percent: f32, max_percent: f32) {
+     let (lo, hi) = (min_percent.clamp(0.0, 100.0) / 100.0, max_percent.clamp(0.0, 100.0) / 100.0);
+-    rgb.par_chunks_mut(3 * 1024).for_each(|chunk| {
+-        for p in chunk.as_chunks_mut::<3>().0 {
++    rgb.par_chunks_mut(N * 1024).for_each(|chunk| {
++        for p in chunk.as_chunks_mut::<N>().0 {
+             let mut c = [p[0], p[1], p[2]];
+             limit_px(&mut c, lo, hi);
+-            p.copy_from_slice(&c);
++            p[..3].copy_from_slice(&c);
+         }
+     });
+ }
+diff --git a/crates/export/src/raw_movie.rs b/crates/export/src/raw_movie.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a1fcea9bec945c2ab4cd2bb6fced59ce4b4d8e2
+--- /dev/null
++++ b/crates/export/src/raw_movie.rs
+@@ -0,0 +1,344 @@
++//! A movie in the app's own intermediate format, made from raw pictures and PCM that another program
++//! (the user's FFmpeg, which can't write the format) puts into a pipe as a Matroska stream. The stream
++//! is read as it comes, so the raw pictures, gigabytes a minute, are never in a file.
++
++use std::io::{BufReader, Error as IoError, ErrorKind, Read, Seek, Write};
++use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
++
++use craft_media::matroska::ebml::{self, Size};
++use craft_media::matroska::{self, OpenOptions, Track, TrackKind, element_ids as ids};
++use filmcraft_color::{ColorInfo, Range};
++use filmcraft_intermediate::{Chroma, Config, Encoder, Frame, MAX_PIXELS, Settings, fits};
++use filmcraft_isobmff::{Brand, CodecConfig, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
++use filmcraft_time::FrameRate;
++use rayon::prelude::*;
++
++use crate::encoders::intermediate_description;
++use crate::settings::intermediate_step;
++use crate::{ExportError, Result, on_own_threads};
++
++/// FFmpeg's arguments, after those of its filters, for a stream that [`write_raw_movie`] reads: the
++/// pictures of `config`, the sound as 24-bit PCM, to standard output.
++pub fn raw_movie_arguments() -> &'static [&'static str] {
++    // Raw pictures go into Matroska only on request, and its checksums take longer than all the rest. The
++    // writer holds back what comes before the other track's next packet, for up to 10 s: past the end of
++    // the sound that is gigabytes of raw pictures.
++    &["-c:v", "rawvideo", "-c:a", "pcm_s24le", "-allow_raw_vfw", "1", "-write_crc32", "0", "-max_interleave_delta", "200000", "-f", "matroska", "pipe:1"]
++}
++
++/// FFmpeg's name for the pixels of `config`.
++pub fn raw_pixel_format(config: Config) -> String {
++    let sub = match config.chroma {
++        Chroma::C422 => "422",
++        Chroma::C444 => "444",
++    };
++    format!("yuv{}{sub}p{}le", if config.alpha { "a" } else { "" }, config.bits)
++}
++
++/// Write the pictures of `config` and the sound in `from` as a movie to `to`. `color` is the pictures';
++/// `None` takes what the stream says. `at` gets the time of each picture, in milliseconds.
++pub fn write_raw_movie<W: Write + Seek>(from: impl Read + Send, to: W, config: Config, color: Option<ColorInfo>, at: impl Fn(u64)) -> Result<W> {
++    // two pictures ahead: FFmpeg goes on while one is encoded
++    let (pieces, taken) = sync_channel(2);
++    std::thread::scope(|scope| {
++        let reading = scope.spawn(move || read_stream(from, &pieces));
++        // ends the reading as well when it fails: `taken` is gone then
++        let written = write_movie(taken, to, config, color, at);
++        reading.join().map_err(|_| ExportError::Io("reading the raw pictures failed".into()))?.map_err(|e| ExportError::Io(e.to_string()))?;
++        written
++    })
++}
++
++enum Piece {
++    Tracks(Vec<Track>),
++    /// The track's number, the time in milliseconds and the data.
++    Block(u64, i64, Vec<u8>),
++}
++
++fn invalid(what: &str) -> IoError {
++    IoError::new(ErrorKind::InvalidData, format!("the raw stream {what}"))
++}
++
++/// Hand on what `from` holds until it ends, or nobody takes it any more.
++fn read_stream(from: impl Read, to: &SyncSender<Piece>) -> std::io::Result<()> {
++    let mut from = BufReader::new(from);
++    // everything ahead of the first cluster, in which the tracks are described
++    let mut head = Some(Vec::new());
++    let mut cluster = 0;
++    while let Some((id, size, bytes)) = element(&mut from)? {
++        if id == ids::CLUSTER
++            && let Some(head) = head.take()
++        {
++            let file = matroska::open_with(head, &OpenOptions { index: false, ..Default::default() }).map_err(|e| invalid(&e.to_string()))?;
++            if file.info.timestamp_scale != 1_000_000 {
++                return Err(invalid("doesn't count in milliseconds"));
++            }
++            if to.send(Piece::Tracks(file.tracks)).is_err() {
++                return Ok(());
++            }
++        }
++        if let Some(head) = &mut head {
++            head.extend_from_slice(&bytes);
++        }
++        if matches!(id, ids::SEGMENT | ids::CLUSTER | ids::BLOCK_GROUP) {
++            continue;
++        }
++        // a picture of the largest size, in four planes
++        let size = size.known().filter(|n| *n <= 8 * MAX_PIXELS as u64 + 4).ok_or_else(|| invalid("has an element of an impossible size"))?;
++        if matches!(id, ids::SIMPLE_BLOCK | ids::BLOCK) && head.is_none() {
++            let mut start = [0; 4];
++            from.read_exact(&mut start)?;
++            let [track, t0, t1, flags] = start;
++            // a track number of one byte; no lacing
++            if track & 0x80 == 0 || flags & 0x06 != 0 {
++                return Err(invalid("has a block of an unknown kind"));
++            }
++            let data = take(&mut from, size.saturating_sub(4))?;
++            if to.send(Piece::Block(u64::from(track & 0x7f), cluster + i64::from(i16::from_be_bytes([t0, t1])), data)).is_err() {
++                return Ok(());
++            }
++            continue;
++        }
++        let data = take(&mut from, size)?;
++        match (id, &mut head) {
++            (ids::TIMESTAMP, None) => cluster = ebml::uint(&data).and_then(|t| i64::try_from(t).ok()).ok_or_else(|| invalid("has a damaged time"))?,
++            (_, Some(head)) => head.extend_from_slice(&data),
++            _ => {}
++        }
++    }
++    if head.is_some() { Err(invalid("has no pictures")) } else { Ok(()) }
++}
++
++/// The next element's id and size, with the bytes that say so. `None` at the end.
++fn element(from: &mut impl Read) -> std::io::Result<Option<(u32, Size, Vec<u8>)>> {
++    let mut bytes = Vec::with_capacity(12);
++    if from.take(1).read_to_end(&mut bytes)? == 0 {
++        return Ok(None);
++    }
++    number(from, &mut bytes, 0)?;
++    let (id, at) = ebml::read_id(&bytes).ok_or_else(|| invalid("is damaged"))?;
++    from.take(1).read_to_end(&mut bytes)?;
++    number(from, &mut bytes, at)?;
++    let (size, _) = ebml::read_size(&bytes[at..]).ok_or_else(|| invalid("is damaged"))?;
++    Ok(Some((id, size, bytes)))
++}
++
++/// Read the rest of the number whose first byte, at `at`, tells its length.
++fn number(from: &mut impl Read, bytes: &mut Vec<u8>, at: usize) -> std::io::Result<()> {
++    let len = bytes.get(at).and_then(|b| ebml::vint_len(*b)).ok_or_else(|| invalid("is damaged"))?;
++    bytes.resize(at + len, 0);
++    from.read_exact(&mut bytes[at + 1..])
++}
++
++fn take(from: &mut impl Read, size: u64) -> std::io::Result<Vec<u8>> {
++    let mut data = Vec::with_capacity(size as usize);
++    from.take(size).read_to_end(&mut data)?;
++    if data.len() as u64 == size { Ok(data) } else { Err(invalid("ends inside a picture")) }
++}
++
++fn write_movie<W: Write + Seek>(pieces: Receiver<Piece>, to: W, config: Config, color: Option<ColorInfo>, at: impl Fn(u64)) -> Result<W> {
++    let io = |e: filmcraft_isobmff::Error| ExportError::Io(e.to_string());
++    let no_pictures = || ExportError::Io(invalid("has no pictures").to_string());
++    let Ok(Piece::Tracks(tracks)) = pieces.recv() else { return Err(no_pictures()) };
++    let mut mux = Mp4Writer::new(to, WriterOptions::new(Brand::Mov)).map_err(io)?;
++    let mut pictures = None;
++    let mut sound = Vec::new();
++    for track in &tracks {
++        match (track.kind, &track.video, &track.audio) {
++            (TrackKind::Video, Some(video), _) => {
++                let (width, height) = (video.pixel_width as usize, video.pixel_height as usize);
++                if !fits(width, height) {
++                    return Err(ExportError::Unsupported(format!("{width}x{height} is too large")));
++                }
++                let clock = Clock::new(track.default_duration_ns.filter(|ns| *ns > 0).map(|ns| FrameRate::from_f64(1e9 / ns as f64)));
++                let to = mux.add_track(TrackConfig::new(description(video, config, color), clock.scale)).map_err(io)?;
++                let planes = [width, config.chroma.width(width), config.chroma.width(width)].map(|w| vec![0; w * height]);
++                let alpha = config.alpha.then(|| vec![0; width * height]);
++                pictures = Some((track.number, to, clock, Frame { width, height, chroma: config.chroma, bits: config.bits, planes, alpha }));
++            }
++            (TrackKind::Audio, _, Some(audio)) => {
++                let (channels, sample_rate) = (audio.channels as u32, audio.sampling_frequency);
++                let pcm = PcmConfig { bits: 24, float: false, big_endian: false, signed: true, channels, sample_rate };
++                sound.push((track.number, mux.add_track(TrackConfig::new(SampleEntry::pcm(pcm), sample_rate as u32)).map_err(io)?));
++            }
++            _ => {}
++        }
++    }
++    let Some((number, track, clock, mut frame)) = pictures else { return Err(no_pictures()) };
++    // the quality of render previews: its error stays below half an 8-bit code
++    let settings = Settings { step: intermediate_step(90), band_rows: 1 };
++    let mut encoder = Encoder::default();
++    // the last picture, whose duration the next one tells, with its start
++    let mut held: Option<(i64, Vec<u8>)> = None;
++    let mut last = clock.frame;
++    for piece in pieces {
++        let Piece::Block(of, ms, data) = piece else { continue };
++        if of == number {
++            at(ms.max(0) as u64);
++            let picture = on_own_threads(0, || {
++                unpack(&data, &mut frame)?;
++                encoder.encode(&frame, &settings).map_err(|e| ExportError::Encode(e.to_string()))
++            })?;
++            let start = held.as_ref().map_or(0, |(began, _)| clock.ticks(ms).max(began + 1));
++            if let Some((began, data)) = held.replace((start, picture)) {
++                last = start - began;
++                write_picture(&mut mux, track, &data, last)?;
++            }
++        } else if let Some((_, track)) = sound.iter().find(|(number, _)| *number == of) {
++            mux.write_sample(*track, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync: true }).map_err(io)?;
++        }
++    }
++    let (_, data) = held.ok_or_else(no_pictures)?;
++    write_picture(&mut mux, track, &data, if clock.rate.is_some() { clock.frame } else { last })?;
++    mux.finish().map_err(io)
++}
++
++fn write_picture<W: Write + Seek>(mux: &mut Mp4Writer<W>, track: usize, data: &[u8], duration: i64) -> Result<()> {
++    let duration = u32::try_from(duration).map_err(|_| ExportError::Unsupported("a picture is held for too long".into()))?;
++    mux.write_sample(track, WriteSample { data, duration, composition_offset: 0, is_sync: true }).map_err(|e| ExportError::Io(e.to_string()))
++}
++
++fn description(video: &matroska::VideoInfo, config: Config, color: Option<ColorInfo>) -> SampleEntry {
++    // H.273: 2 is unspecified
++    let stated = |code: Option<u64>| code.and_then(|c| u16::try_from(c).ok()).unwrap_or(2);
++    let (codes, full_range) = match (color, &video.color) {
++        (Some(c), _) => ([c.primaries.to_code(), c.transfer.to_code(), c.matrix.to_code()].map(u16::from), c.range == Range::Full),
++        (None, Some(c)) => ([stated(c.primaries), stated(c.transfer_characteristics), stated(c.matrix_coefficients)], c.range == Some(2)),
++        (None, None) => ([2; 3], false),
++    };
++    let mut entry = intermediate_description(video.pixel_width as u16, video.pixel_height as u16, config, codes, full_range);
++    let (h, v) = video.pixel_aspect();
++    if let (true, CodecConfig::Unknown { raw, .. }, Some(params)) = (h != v, &mut entry.codec, &mut entry.video) {
++        raw.extend_from_slice(b"\0\0\0\x10pasp");
++        raw.extend([h, v].iter().flat_map(|n| n.to_be_bytes()));
++        params.pixel_aspect = Some((h, v));
++    }
++    entry
++}
++
++/// The planes of a raw picture: 16-bit little-endian samples, one plane after the other.
++fn unpack(data: &[u8], frame: &mut Frame) -> Result<()> {
++    let top = (1u16 << frame.bits) - 1;
++    let mut rest = data;
++    let mut planes = Vec::with_capacity(4);
++    for plane in frame.planes.iter_mut().chain(&mut frame.alpha) {
++        let (bytes, more) = rest.split_at_checked(plane.len() * 2).ok_or_else(|| ExportError::Io(invalid("has a picture of another size").to_string()))?;
++        rest = more;
++        planes.push((plane, bytes));
++    }
++    if !rest.is_empty() {
++        return Err(ExportError::Io(invalid("has a picture of another size").to_string()));
++    }
++    planes.into_par_iter().for_each(|(plane, bytes)| {
++        for (sample, bytes) in plane.iter_mut().zip(bytes.as_chunks::<2>().0) {
++            *sample = u16::from_le_bytes(*bytes).min(top);
++        }
++    });
++    Ok(())
++}
++
++/// Puts the stream's times, which are in whole milliseconds, back on the frames of its rate.
++struct Clock {
++    rate: Option<FrameRate>,
++    /// Units per second: whole milliseconds and whole frames both come out even.
++    scale: u32,
++    /// One frame, in those units.
++    frame: i64,
++}
++
++impl Clock {
++    fn new(rate: Option<FrameRate>) -> Self {
++        let even = |rate: FrameRate| {
++            let (mut gcd, mut rest) = (rate.num, 1000);
++            while rest != 0 {
++                (gcd, rest) = (rest, gcd % rest);
++            }
++            // an odd rate, from a stream without a steady one, would make long pictures too long to count
++            let scale = u32::try_from(rate.num.checked_mul(1000 / gcd.max(1))?).ok().filter(|s| *s <= 1_000_000)?;
++            Some(Clock { rate: Some(rate), scale, frame: rate.den * (i64::from(scale) / rate.num) })
++        };
++        rate.filter(|r| r.num > 0 && r.den > 0).and_then(even).unwrap_or(Clock { rate: None, scale: 1000, frame: 40 })
++    }
++
++    fn ticks(&self, ms: i64) -> i64 {
++        let exact = ms * i64::from(self.scale) / 1000;
++        let nearest = (exact + self.frame / 2).div_euclid(self.frame) * self.frame;
++        // half a millisecond, which is what the rounding can take away; pictures of no steady rate stay
++        if self.rate.is_some() && (nearest - exact).abs() * 2000 <= i64::from(self.scale) { nearest } else { exact }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn times_go_back_to_the_frames_they_were_rounded_from() {
++        for rate in [FrameRate::FPS_23_976, FrameRate::FPS_24, FrameRate::FPS_25, FrameRate::FPS_29_97, FrameRate::FPS_60, FrameRate::new(120_000, 1001)] {
++            let clock = Clock::new(Some(rate));
++            for frame in (0..500).chain(1_000_000..1_000_300) {
++                let ms = (frame as f64 * 1000.0 * rate.den as f64 / rate.num as f64).round() as i64;
++                assert_eq!(clock.ticks(ms), frame * clock.frame, "{rate:?}: frame {frame}");
++            }
++            assert_eq!(i64::from(clock.scale) * rate.den, clock.frame * rate.num, "{rate:?}");
++        }
++        // pictures between the frames, and those of a stream without a steady rate, stay where they are
++        assert_eq!(Clock::new(Some(FrameRate::FPS_25)).ticks(50), 50);
++        for rate in [None, Some(FrameRate::new(19_001, 999))] {
++            let clock = Clock::new(rate);
++            assert_eq!((clock.scale, clock.ticks(33)), (1000, 33));
++        }
++    }
++
++    /// Pictures at 0, 1 and 3 of 23.976 a second, whose times are whole milliseconds, and a sound: each is
++    /// there from its time to the next one's, with its values, transparency and color, beside the sound.
++    #[test]
++    fn a_stream_becomes_a_movie_of_the_same_pictures() {
++        use craft_media::matroska::{Color, MkvWriter, MuxOptions, TrackSpec};
++        const W: u16 = 64;
++        const H: usize = 16;
++        let hdr = Color { matrix_coefficients: Some(9), primaries: Some(9), transfer_characteristics: Some(16), range: Some(1), ..Default::default() };
++        let video = TrackSpec {
++            video_size: Some((64, 16)),
++            color: Some(hdr),
++            default_duration_ns: Some(41_708_333),
++            ..TrackSpec::new(TrackKind::Video, "V_UNCOMPRESSED")
++        };
++        let audio = TrackSpec { audio: Some((48_000.0, 1, Some(24))), ..TrackSpec::new(TrackKind::Audio, "A_PCM/INT/LIT") };
++        let mut stream = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![video, audio], MuxOptions::default()).unwrap();
++        let luma = |n: u16, x: u16| 200 + 100 * n + x;
++        let row = |of: &dyn Fn(u16) -> u16, w: u16| (0..w).flat_map(|x| of(x).to_le_bytes()).collect::<Vec<u8>>().repeat(H);
++        for (n, ms) in [(0, 0), (1, 42), (3, 125)] {
++            let picture = [row(&|x| luma(n, x), W), row(&|_| 400, W / 2), row(&|_| 600, W / 2), row(&|x| x * 16, W)].concat();
++            stream.write_frame(0, ms * 1_000_000, true, &picture, None).unwrap();
++            stream.write_frame(1, ms * 1_000_000, true, &[0, 0, 0x20].repeat(2_002), None).unwrap();
++        }
++        let stream = stream.finish().unwrap().into_inner();
++        let config = Config { chroma: Chroma::C422, bits: 10, alpha: true };
++        let to = || std::io::Cursor::new(Vec::new());
++        let told = std::cell::RefCell::new(Vec::new());
++        let movie = write_raw_movie(&stream[..], to(), config, None, |ms| told.borrow_mut().push(ms)).unwrap().into_inner();
++        assert_eq!(told.into_inner(), [0, 42, 125]);
++        let movie = filmcraft_codecs::open_bytes("x.mov", movie.into()).unwrap();
++        let (info, rate) = (movie.info(), FrameRate::FPS_23_976);
++        assert_eq!((info.video.as_ref().unwrap().frame_rate, info.duration), (rate, rate.tick_of(4)));
++        for (at, n) in [0, 1, 1, 3].into_iter().enumerate() {
++            let f = movie.video_frame(filmcraft_media::FrameRequest::full(rate.tick_of(at as i64))).unwrap();
++            assert_eq!((f.color.matrix, f.color.transfer, f.color.range), (filmcraft_color::Matrix::Bt2020Ncl, filmcraft_color::Transfer::Pq, Range::Limited));
++            let filmcraft_frame::PixelData::Yuv16 { planes, bits: 10, alpha: Some(alpha), .. } = &f.data else { panic!("not as it was") };
++            for x in 0..W {
++                let i = 5 * usize::from(W) + usize::from(x);
++                assert!(planes[0][i].abs_diff(luma(n, x)) <= 3 && alpha[i] == x * 16, "{at}, {x}: {} {}", planes[0][i], alpha[i]);
++            }
++        }
++        let sound = movie.audio(0, 6_006, 48_000).unwrap();
++        assert!(sound.channels[0].iter().all(|v| (v - 0.25).abs() < 1e-6), "all three pieces");
++
++        // one that breaks off is no movie, and neither is one of another picture size
++        for cut in [0, 5, 60, 700, stream.len() / 2, stream.len() - 1] {
++            assert!(write_raw_movie(&stream[..cut], to(), config, None, |_| ()).is_err(), "{cut}");
++        }
++        assert!(write_raw_movie(&stream[..], to(), Config { alpha: false, ..config }, None, |_| ()).is_err());
++        assert!(write_raw_movie(&b"not a stream"[..], to(), config, None, |_| ()).is_err());
++    }
++}
+diff --git a/crates/export/src/registry.rs b/crates/export/src/registry.rs
+index e93b82c7364bdba4731581931aa8de76780a7abd..ae1d9f68ac9d832d0381bc33c4de23a010896c4f 100644
+--- a/crates/export/src/registry.rs
++++ b/crates/export/src/registry.rs
+@@ -18,7 +18,8 @@ pub struct EncodedPacket {
+ 
+ /// Input picture for encoders: straight sRGB RGBA8 (encoders convert to their own YUV), or the
+ /// encoded R'G'B' (3 floats per pixel, 0..1) in `hdr` (`rgba` is then empty): PQ / HLG BT.2020 for HDR
+-/// exports, the sRGB curve and BT.709 for SDR exports to an encoder that codes more than 8 bits.
++/// exports, the sRGB curve and BT.709 for SDR exports to an encoder that codes more than 8 bits, with
++/// straight alpha as a fourth where the settings keep it.
+ pub struct EncoderFrame<'a> {
+     pub width: u32,
+     pub height: u32,
+diff --git a/crates/export/src/settings.rs b/crates/export/src/settings.rs
+index 7ba26d69a500cb3a64ea789d9ae1b45288f13a68..72c16b19acb467ede2004bbc6f5a687a063792df 100644
+--- a/crates/export/src/settings.rs
++++ b/crates/export/src/settings.rs
+@@ -566,9 +566,9 @@ impl ExportSettings {
+     }
+ 
+     /// Whether the output can carry an alpha channel ([`ExportSettings::alpha`]): PNG, TIFF and
+-    /// Targa sequences, and GIF (binary transparency).
++    /// Targa sequences, GIF (binary transparency), and the app's own format.
+     pub fn supports_alpha(&self) -> bool {
+-        matches!(self.format, Format::PngSequence | Format::TiffSequence | Format::TgaSequence | Format::Gif)
++        matches!(self.format, Format::PngSequence | Format::TiffSequence | Format::TgaSequence | Format::Gif | Format::Intermediate)
+     }
+ 
+     /// Whether the exported frames keep their alpha channel instead of being flattened over black.
+diff --git a/crates/export/src/ten_bit_tests.rs b/crates/export/src/ten_bit_tests.rs
+index f6b7f841879766c10d2386bb68b3720e9dc55a7b..38e3332e6bad81b9240cd44d54df9ecdbb65f9b5 100644
+--- a/crates/export/src/ten_bit_tests.rs
++++ b/crates/export/src/ten_bit_tests.rs
+@@ -10,7 +10,7 @@ use filmcraft_frame::{AudioBuffer, Chroma, PixelData, VideoFrame};
+ use filmcraft_media::generators::GeneratorSource;
+ use filmcraft_media::{FrameRequest, Generator, MediaError, MediaInfo, MediaSource};
+ use filmcraft_project::{ItemKind, Label, MediaClip, MediaRef, SequenceSettings, TrackKind};
+-use filmcraft_render::{Image, SourceMap};
++use filmcraft_render::{Image, RenderOptions, SourceMap, render_sequence};
+ use filmcraft_time::TICKS_PER_SECOND;
+ 
+ const W: u32 = 1024;
+@@ -21,16 +21,32 @@ fn ramp_luma(x: u32) -> u16 {
+ }
+ 
+ /// A 10-bit 4:2:2 picture: luma 64..=940 from left to right, every row alike, neutral chroma.
+-struct Ramp(MediaInfo);
++fn ramp_pixels() -> PixelData {
++    let y: Vec<u16> = (0..H).flat_map(|_| (0..W).map(ramp_luma)).collect();
++    let c = Arc::new(vec![512u16; (W / 2 * H) as usize]);
++    PixelData::Yuv16 { planes: [Arc::new(y), c.clone(), c], chroma: Chroma::C422, bits: 10, alpha: None }
++}
++
++/// A straight orange that is opaque between two columns that share their chroma with a transparent one, and fades in after that.
++fn veil_pixels() -> PixelData {
++    let plane = |v: u16| Arc::new(vec![v; (W * H) as usize]);
++    let matte = |x: u32| match x {
++        ..=100 => 0,
++        101..=300 => 1023,
++        _ => (x - 301) as u16,
++    };
++    let alpha = (0..W * H).map(|i| matte(i % W)).collect();
++    PixelData::Yuv16 { planes: [plane(620), plane(300), plane(700)], chroma: Chroma::C444, bits: 10, alpha: Some(Arc::new(alpha)) }
++}
+ 
+-impl MediaSource for Ramp {
++struct Pixels(MediaInfo, fn() -> PixelData);
++
++impl MediaSource for Pixels {
+     fn info(&self) -> &MediaInfo {
+         &self.0
+     }
+     fn video_frame(&self, _: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+-        let y: Vec<u16> = (0..H).flat_map(|_| (0..W).map(ramp_luma)).collect();
+-        let c = Arc::new(vec![512u16; (W / 2 * H) as usize]);
+-        let data = PixelData::Yuv16 { planes: [Arc::new(y), c.clone(), c], chroma: Chroma::C422, bits: 10, alpha: None };
++        let data = self.1();
+         Ok(Arc::new(VideoFrame { width: W, height: H, data, color: ColorInfo::REC709, par: (1, 1), pts: Tick::ZERO }))
+     }
+     fn audio(&self, _: i64, _: usize, _: u32) -> filmcraft_media::Result<AudioBuffer> {
+@@ -38,8 +54,12 @@ impl MediaSource for Ramp {
+     }
+ }
+ 
+-/// The ramp over a whole sequence, under the info of a generator of the same size.
+ fn ramp() -> (Arc<Project>, ItemId, SourceMap) {
++    sequence_of(ramp_pixels)
++}
++
++/// A picture over a whole sequence, under the info of a generator of the same size.
++fn sequence_of(pixels: fn() -> PixelData) -> (Arc<Project>, ItemId, SourceMap) {
+     let r = FrameRate::FPS_24;
+     let g = GeneratorSource::new(Generator::ColorMatte { color: [0.0; 4] }, W, H, r, Tick(TICKS_PER_SECOND));
+     let info = g.info().clone();
+@@ -62,7 +82,7 @@ fn ramp() -> (Arc<Project>, ItemId, SourceMap) {
+     let ti = p.make_track_item(item, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(4)), r).unwrap();
+     p.sequence_mut(seq).unwrap().video_tracks[0].items.push(ti);
+     let mut m = SourceMap::default();
+-    m.0.insert(item, Arc::new(Ramp(info)));
++    m.0.insert(item, Arc::new(Pixels(info, pixels)));
+     (Arc::new(p), seq, m)
+ }
+ 
+@@ -106,14 +126,14 @@ fn a_10_bit_ramp_keeps_its_codes_in_a_v210_file() {
+ fn only_encoders_above_8_bit_get_float_frames() {
+     let (p, seq, m) = ramp();
+     let cases = [
+-        (v210(), true),
+-        (settings(Format::Intermediate, UncompressedPixelFormat::Uyvy8), true),
+-        (settings(Format::Uncompressed, UncompressedPixelFormat::Uyvy8), false),
+-        (settings(Format::Uncompressed, UncompressedPixelFormat::Rgb24), false),
+-        (settings(Format::Mjpeg, UncompressedPixelFormat::V210), false),
+-        (settings(Format::H264, UncompressedPixelFormat::V210), false),
++        (v210(), true, false),
++        (settings(Format::Intermediate, UncompressedPixelFormat::Uyvy8), true, true),
++        (settings(Format::Uncompressed, UncompressedPixelFormat::Uyvy8), false, false),
++        (settings(Format::Uncompressed, UncompressedPixelFormat::Rgb24), false, false),
++        (settings(Format::Mjpeg, UncompressedPixelFormat::V210), false, false),
++        (settings(Format::H264, UncompressedPixelFormat::V210), false, false),
+     ];
+-    for (s, float) in cases {
++    for (s, float, keeps_alpha) in cases {
+         let name = format!("{} {:?}", s.format.label(), s.uncompressed_pixel_format);
+         assert_eq!(s.encodes_above_8_bit(), float, "{name}");
+         let pipe = Pipeline::new(p.clone(), seq, &s, false).unwrap();
+@@ -121,7 +141,14 @@ fn only_encoders_above_8_bit_get_float_frames() {
+         let px = (W * H) as usize;
+         assert_eq!((rgba.len(), floats.len()), if float { (0, px * 3) } else { (px * 4, 0) }, "{name}");
+         // the in-flight budget counts what a frame holds
+-        assert_eq!(crate::job::frame_bytes(pipe.w, pipe.h, pipe.float_frames), (rgba.len() + floats.len() * 4) as u64, "{name}: estimate");
++        assert_eq!(crate::job::frame_bytes(pipe.w, pipe.h, pipe.float_frames, pipe.alpha), (rgba.len() + floats.len() * 4) as u64, "{name}: estimate");
++        // alpha, asked for, comes as a fourth value, and only where the file can hold it
++        let pipe = Pipeline::new(p.clone(), seq, &ExportSettings { alpha: true, ..s }, false).unwrap();
++        let (rgba, floats) = pipe.frame(0, &m);
++        let values = [0, 3 + usize::from(keeps_alpha)][usize::from(float)];
++        assert_eq!(floats.len(), px * values, "{name} with alpha");
++        let estimate = crate::job::frame_bytes(pipe.w, pipe.h, pipe.float_frames, pipe.alpha);
++        assert_eq!(estimate, (rgba.len() + floats.len() * 4) as u64, "{name} with alpha: estimate");
+     }
+ }
+ 
+@@ -154,11 +181,45 @@ fn the_video_limiter_holds_on_float_frames() {
+ fn float_frames_stay_in_range_on_values_out_of_range() {
+     let mut img = Image::new(3, 1);
+     img.px.copy_from_slice(&[2.0, -1.0, f32::NAN, 1.0, f32::INFINITY, f32::NEG_INFINITY, 0.0, 1.0, 0.1, 0.1, 0.1, f32::NAN]);
+-    let out = srgb_floats(&img);
++    let out = srgb_floats::<3>(&img);
+     let white = filmcraft_color::linear_to_srgb(1.0);
+     assert_eq!(&out[..6], &[white, 0.0, 0.0, white, 0.0, 0.0]);
+     assert!(out.iter().all(|v| (0.0..=1.0).contains(v)), "{out:?}");
+-    assert!(srgb_floats(&Image::new(0, 0)).is_empty());
++    assert!(srgb_floats::<3>(&Image::new(0, 0)).is_empty());
++    let out = srgb_floats::<4>(&img);
++    assert!(out.iter().all(|v| (0.0..=1.0).contains(v)), "{out:?}");
++    assert_eq!([out[3], out[7], out[11]], [1.0, 1.0, 0.0]);
++}
++
++/// What is composited from a file of the app's own format is what was composited from its source:
++/// the transparency, the colors under it, and those beside a hard edge of it.
++#[test]
++fn transparency_comes_back_from_the_apps_own_format() {
++    let (p, seq, mut m) = sequence_of(veil_pixels);
++    let picture = |m: &SourceMap| render_sequence(&p, seq, Tick::ZERO, RenderOptions::default(), m);
++    let source = picture(&m);
++    let dir = std::env::temp_dir().join(format!("fc-export-veil-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let path = dir.join("veil.mov");
++    let mut s = ExportSettings { path: path.to_string_lossy().to_string(), quality: 90, ..settings(Format::Intermediate, Default::default()) };
++    for alpha in [true, false] {
++        s.alpha = alpha;
++        export(&p, seq, &s, &m, &Progress::default()).unwrap();
++        let movie = open_mov(std::fs::read(&path).unwrap());
++        assert_eq!(movie.info().video.as_ref().unwrap().has_alpha, alpha);
++        let item = *m.0.keys().next().unwrap();
++        let original = m.0.insert(item, movie).unwrap();
++        let read = picture(&m);
++        m.0.insert(item, original);
++        let furthest = |i: usize| source.px.iter().zip(&read.px).skip(i).step_by(4).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
++        let off = [0, 1, 2, 3].map(furthest);
++        if alpha {
++            assert!(off[..3].iter().all(|d| *d < 0.01) && off[3] < 0.0006, "{off:?}");
++        } else {
++            assert_eq!(off[3], 1.0, "over black");
++        }
++    }
++    let _ = std::fs::remove_dir_all(&dir);
+ }
+ 
+ fn open_mov(bytes: Vec<u8>) -> filmcraft_media::SharedSource {
+diff --git a/docs/architecture.md b/docs/architecture.md
+index b0d88d8f066239f36e1eb165d529a36c4dd55781..da52614f62da14edc49c88c4e2fcd29efc86fd4e 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -46,7 +46,7 @@ and `filmcraft-cli`.
+ | `cfb` | L0 | Compatibility facade over shared `craft-cfb`; AAF container parsing/writing lives in craft-libs ([README](../crates/cfb/README.md)) |
+ | `dnx` | L0 | DNxHD / DNxHR (SMPTE ST 2019-1 VC-3) decoder and DNxHR encoder |
+ | `dng` | L0 | DNG / CinemaDNG camera RAW decoder: TIFF container, uncompressed and lossless JPEG raw data, DNG processing to linear Rec. 709 ([README](../crates/dng/README.md)) |
+-| `intermediate` | L0 | the app's own format for previews and proxies above 8 bits or with transparency: 10 / 12-bit 4:2:2 / 4:4:4 JPEG (ITU-T T.81 extended sequential) pictures in restart-marker bands, lossless Deflate alpha, and its QuickTime sample entry (`fvi1`). Not an export format |
++| `intermediate` | L0 | the app's own format for previews, proxies and FFmpeg copies above 8 bits or with transparency: 10 / 12-bit 4:2:2 / 4:4:4 JPEG (ITU-T T.81 extended sequential) pictures in restart-marker bands, lossless Deflate alpha, and its QuickTime sample entry (`fvi1`). Not an export format |
+ | `craft-audio` | shared | the audio codecs, from [craft-libs](https://github.com/storytold/craft-libs/tree/main/crates/audio): AAC-LC decoder and encoder, AC-3 / E-AC-3 decoder, MPEG-1/2 Audio Layer I and II decoder, Opus decoder, FLAC encoder, MPEG-1/2 Layer III (MP3) encoder. They moved there from this repository; fixes go to craft-libs |
+ | `craft-asr` | shared | speech-to-text, from [craft-libs](https://github.com/storytold/craft-libs/tree/main/crates/asr): the `Transcriber` trait, the Whisper model catalogue and its consent-gated downloader (feature `download`), pure-Rust Whisper inference on candle with word timestamps (feature `candle`), speaker labelling. It moved there from this repository's `speech` crate; the engine converts its transcripts to the project's `Transcript` ([transcripts.md](transcripts.md)) |
+ | `craft-media` | shared | containers from [craft-libs](https://github.com/storytold/craft-libs/tree/main/crates/media): ISO BMFF, Matroska, AVI / OpenDML, MPEG-2 transport and program streams, MXF (OP1a / OP-Atom demux and writer), and the Ogg demuxer with Ogg Opus timing and Vorbis headers |
+diff --git a/docs/codec-parity.md b/docs/codec-parity.md
+index 0f9f62581db5bb815826c589541f2d28bff42c57..242f2d1079ebdcd36bfadb08fe4e363dbf55d7c4 100644
+--- a/docs/codec-parity.md
++++ b/docs/codec-parity.md
+@@ -25,7 +25,7 @@ contents). Percent is ready-for-real-work for that codec: depth, profiles, speed
+ | APV (RFC 9924) | — (Samsung's pro codec; not in Premiere) | own decode | own encode | spec tests | ahead | — |
+ | MPEG-2 / MPEG-1 | decode incl. 4:2:2 (IMX, XDCAM); encode DVD / Blu-ray / MXF | own decoder (4:2:2, interlaced, field pictures, IEEE 1180 IDCT) | **none** | conformance fixtures | 60% | 20–35 h (encoder) |
+ | Motion JPEG | decode + encode | yes | yes (MOV) | — | 90% | — |
+-| Filmvisor Intermediate (`fvi1`; 10 / 12-bit 4:2:2 / 4:4:4, alpha) | — | own decoder | previews, proxies and transcodes of sources above 8 bits or with transparency; not in the export list | round trips, damaged streams | — | — |
++| Filmvisor Intermediate (`fvi1`; 10 / 12-bit 4:2:2 / 4:4:4, alpha) | — | own decoder | previews, proxies, transcodes and FFmpeg copies of sources above 8 bits or with transparency; not in the export list | round trips, damaged streams | — | — |
+ | JPEG 2000 (MXF, DCP) | decode + encode (Kakadu) | none | none | — | 0% | 40–70 h |
+ | JPEG XS | decode (`libjpegxs`) | none | none | — | 0% | 20–40 h |
+ | DV / DVCPRO / DV100 | decode + encode | none | none | — | 0% | 15–25 h |

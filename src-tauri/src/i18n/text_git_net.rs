@@ -872,17 +872,17 @@ pub fn note_image_body_required() -> &'static str {
     }
 }
 
-pub fn note_image_too_large_8mb() -> &'static str {
+pub fn note_image_too_large_16mb() -> &'static str {
     match lang() {
-        Lang::Ko => "메모 이미지가 너무 큽니다(최대 8MB)",
-        Lang::En => "Note image is too large (max 8 MB)",
+        Lang::Ko => "메모 이미지가 너무 큽니다(최대 16MB)",
+        Lang::En => "Note image is too large (max 16 MB)",
     }
 }
 
-pub fn note_image_not_avif() -> &'static str {
+pub fn note_image_not_png_or_jpeg() -> &'static str {
     match lang() {
-        Lang::Ko => "AVIF 이미지가 아닙니다",
-        Lang::En => "Not an AVIF image",
+        Lang::Ko => "PNG · JPEG 이미지가 아닙니다",
+        Lang::En => "Not a PNG or JPEG image",
     }
 }
 

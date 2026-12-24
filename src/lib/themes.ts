@@ -22,7 +22,7 @@ export type ThemeId = ThemeName | `custom-${string}`;
 
 export interface ThemeMeta {
   id: ThemeId;
-  /** SettingsDialog 버튼 표기 — "다크 (Darcula)" 등 */
+  /** SettingsDialog 버튼 표기 — "다크" 등 */
   label: string;
   kind: "dark" | "light";
   /** monaco-setup.ts defineTheme 이름 "gitpervisor-<계열>" */
@@ -89,24 +89,30 @@ export const THEMES: readonly ThemeMeta[] = [
   },
   {
     id: "monokai",
-    label: "Monokai",
+    get label() {
+      return currentMessages().lib.themeLabel.monokai;
+    },
     kind: "dark",
     monacoTheme: "gitpervisor-monokai",
     swatch: ["#070a11", "#4fb4e6", "#6cd07f", "#f0556a"],
   },
-  // 원조 Monokai 색 배치를 따른 자체 배색(사용자 요청 2026-12-15 — 새 설치의 기본 테마, git/types.rs Settings::default).
-  // 유료 테마 이름(Monokai Pro · Material Theme)과 그 색값은 쓰지 않는다.
-  // 위 "monokai" 는 로고에 맞춘 파랑·검정 변형이라 따로 둔다.
+  // 따뜻한 회갈색 바탕의 자체 배색(사용자 요청 2026-12-15 — 새 설치의 기본 테마, git/types.rs Settings::default).
+  // id 는 저장된 설정 때문에 그대로 두지만 화면 이름과 색값은 우리 것만 쓴다(유료 테마의 이름 · 값 금지).
+  // 위 "monokai" 는 로고에 맞춘 파랑·검정 배색이라 따로 둔다.
   {
     id: "monokai-soft",
-    label: "Monokai Soft",
+    get label() {
+      return currentMessages().lib.themeLabel.monokaiSoft;
+    },
     kind: "dark",
     monacoTheme: "gitpervisor-monokai-soft",
     swatch: ["#2a2826", "#f4cf6a", "#9fd474", "#f2647f"],
   },
   {
     id: "dracula",
-    label: "Dracula",
+    get label() {
+      return currentMessages().lib.themeLabel.dracula;
+    },
     kind: "dark",
     monacoTheme: "gitpervisor-dracula",
     swatch: ["#282a36", "#bd93f9", "#50fa7b", "#ff5555"],

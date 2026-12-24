@@ -528,7 +528,7 @@ export class RemoteScreenCodecWorkers {
 
   private spawnWorker(): Worker {
     // `new URL(..., import.meta.url)` 꼴이어야 Vite 가 Worker 를 같은 출처의 별도 파일로 낸다 — blob: · inline 이면 문서 CSP 를
-    // 물려받아 릴리스에서 WASM 컴파일이 막힌다(avif-worker-client.ts 머리 주석).
+    // 물려받아 릴리스에서 WASM 컴파일이 막힌다(screen-codec.worker.ts 머리 주석).
     const worker = new Worker(new URL("./screen-codec.worker.ts", import.meta.url), { type: "module" });
     worker.onmessage = (e: MessageEvent<ScreenCodecWorkerResponse>) => {
       if (!this.workers.includes(worker)) return;

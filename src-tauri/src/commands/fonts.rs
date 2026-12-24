@@ -15,6 +15,9 @@ use crate::i18n::text_files;
 const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 /// Linux 는 폰트가 `truetype/noto/` 처럼 하위에 흩어져 있다. Windows/macOS 는 평평하다.
 const LINUX_SCAN_DEPTH: u32 = 4;
+/// OS/2 `fsType` 가운데 우리가 심을 수 없는 비트 — 심기 금지(0x0002) · 보기와 인쇄용으로만(0x0004) ·
+/// 부분 집합 금지(0x0100) · 비트맵만(0x0200). 쓴 글자만 뽑아 **편집 가능한** 문서에 심기 때문이다.
+const FS_TYPE_BLOCKED: u16 = 0x0002 | 0x0004 | 0x0100 | 0x0200;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -128,6 +131,30 @@ fn check_font_path(canon: &Path, canon_roots: &[PathBuf]) -> Result<(), IpcError
     Ok(())
 }
 
+fn be_u32(font: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_be_bytes(font.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+/// 얼굴 하나(파일 안 시작 위치 `face`)의 `fsType`. OS/2 표가 없거나 파일이 잘렸으면 None.
+fn fs_type(font: &[u8], face: usize) -> Option<u16> {
+    let word = |at: usize| Some(u16::from_be_bytes(font.get(at..at + 2)?.try_into().ok()?));
+    let tables = usize::from(word(face + 4)?);
+    let os2 = (0..tables).map(|i| face + 12 + i * 16).find(|&r| font.get(r..r + 4) == Some(&b"OS/2"[..]))?;
+    word(be_u32(font, os2 + 8)? + 8)
+}
+
+/// 글꼴 제작사가 문서 심기를 허락했는가. 비트를 읽지 못하면 허락을 확인할 수 없으므로 쓰지 않는다. 묶음(ttc)은 어느
+/// 얼굴을 쓸지 프론트가 고르므로 모든 얼굴이 허락해야 한다.
+fn embedding_allowed(font: &[u8]) -> bool {
+    let collection = font.starts_with(b"ttcf");
+    let faces = if collection { be_u32(font, 8).unwrap_or(0) } else { 1 };
+    faces > 0
+        && (0..faces).all(|i| {
+            let face = if collection { be_u32(font, 12 + i * 4) } else { Some(0) };
+            face.and_then(|f| fs_type(font, f)).is_some_and(|t| t & FS_TYPE_BLOCKED == 0)
+        })
+}
+
 fn read_font_checked(path: &str, roots: &[PathBuf]) -> Result<Vec<u8>, IpcError> {
     let canon = std::fs::canonicalize(path)
         .map_err(|e| IpcError::new(ErrorCode::NotFound, text_files::font_read_failed(path, e)))?;
@@ -142,7 +169,13 @@ fn read_font_checked(path: &str, roots: &[PathBuf]) -> Result<Vec<u8>, IpcError>
     if meta.len() > MAX_FONT_BYTES {
         return Err(IpcError::new(ErrorCode::Io, text_files::font_too_large_64mb(&shown)));
     }
-    std::fs::read(&canon).map_err(|e| IpcError::new(ErrorCode::Io, text_files::font_read_failed(&shown, e)))
+    let font = std::fs::read(&canon)
+        .map_err(|e| IpcError::new(ErrorCode::Io, text_files::font_read_failed(&shown, e)))?;
+    // 여기서 거절하면 프론트(lib/pdf/fonts.ts 의 pick)가 다음 후보로 넘어간다.
+    if !embedding_allowed(&font) {
+        return Err(IpcError::new(ErrorCode::Io, text_files::font_embedding_not_allowed(&shown)));
+    }
+    Ok(font)
 }
 
 #[tauri::command(async)]
@@ -158,6 +191,45 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    /// OS/2 표 하나만 든 가짜 얼굴(38바이트). `at` = 파일 안에서 이 얼굴이 놓일 자리(표 위치는 파일 처음부터 센다).
+    fn fake_face(at: u32, fs_type: u16) -> Vec<u8> {
+        let mut f = vec![0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        f.extend(b"OS/2\0\0\0\0");
+        f.extend((at + 28).to_be_bytes());
+        f.extend(10u32.to_be_bytes());
+        f.extend([0; 8]);
+        f.extend(fs_type.to_be_bytes());
+        f
+    }
+
+    fn fake_collection(first: u16, second: u16) -> Vec<u8> {
+        let mut f = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+        f.extend(20u32.to_be_bytes());
+        f.extend(58u32.to_be_bytes());
+        f.extend(fake_face(20, first));
+        f.extend(fake_face(58, second));
+        f
+    }
+
+    #[test]
+    fn embedding_needs_a_readable_fs_type_without_blocked_bits() {
+        for ok in [0x0000, 0x0008] {
+            assert!(embedding_allowed(&fake_face(0, ok)), "{ok:#06x}");
+        }
+        for blocked in [0x0002, 0x0004, 0x0100, 0x0200, 0x0108] {
+            assert!(!embedding_allowed(&fake_face(0, blocked)), "{blocked:#06x}");
+        }
+        assert!(embedding_allowed(&fake_collection(0, 8)));
+        assert!(!embedding_allowed(&fake_collection(0, 2)));
+        // 어디서 잘려도 패닉 없이 거절한다.
+        for font in [fake_face(0, 0), fake_collection(0, 0)] {
+            for len in 0..font.len() {
+                assert!(!embedding_allowed(&font[..len]), "{len}");
+            }
+        }
+        assert!(!embedding_allowed(b"ttcf\0\x01\0\0\0\0\0\0"), "얼굴 없는 묶음");
     }
 
     #[test]
@@ -189,14 +261,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let ok = root.path().join("a.ttf");
-        fs::write(&ok, b"font").unwrap();
+        fs::write(&ok, fake_face(0, 8)).unwrap();
+        let blocked = root.path().join("blocked.ttf");
+        fs::write(&blocked, fake_face(0, 2)).unwrap();
         let txt = root.path().join("a.txt");
         fs::write(&txt, b"x").unwrap();
         let outside = other.path().join("b.ttf");
-        fs::write(&outside, b"font").unwrap();
+        fs::write(&outside, fake_face(0, 8)).unwrap();
         let roots = vec![root.path().to_path_buf()];
 
-        assert_eq!(read_font_checked(ok.to_str().unwrap(), &roots).unwrap(), b"font");
+        assert_eq!(read_font_checked(ok.to_str().unwrap(), &roots).unwrap(), fake_face(0, 8));
+        assert!(read_font_checked(blocked.to_str().unwrap(), &roots).is_err());
         assert!(read_font_checked(txt.to_str().unwrap(), &roots).is_err());
         assert!(read_font_checked(outside.to_str().unwrap(), &roots).is_err());
         let sneaky = root.path().join("..").join(other.path().file_name().unwrap()).join("b.ttf");
@@ -207,7 +282,8 @@ mod tests {
     #[test]
     fn diagnostic_print_real_candidates() {
         for c in scan_candidates() {
-            println!("font-candidate: {} | {} | ttc={}", c.family, c.path, c.collection);
+            let allowed = fs::read(&c.path).map(|f| embedding_allowed(&f));
+            println!("font-candidate: {} | {} | ttc={} | embed={allowed:?}", c.family, c.path, c.collection);
         }
     }
 }

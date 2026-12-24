@@ -17,7 +17,7 @@ Gitpervisor 는 그것을 `FIGCRAFT_CONFIG_DIR=<Gitpervisor 데이터>/figvisor`
 | 저장소 | 커밋 | 쓰는 방식 |
 |---|---|---|
 | https://github.com/storytold/figcraft | `8484515ecdaaeb1da86e4a452cad52b4d9bd5857` (태그 v0.21.0, 커밋 날짜 2026-12-16) | 소스를 받아 `patches/` 를 차례로 건 뒤 `-p figcraft` 만 빌드한다 |
-| https://github.com/storytold/craft-libs | `6086036ba1adcaca4dc460da2810a870b02a837a` | cargo git 의존성. 고치지 않는다(Cargo.lock 에 고정, 0007 뒤 66개 패키지) |
+| https://github.com/storytold/craft-libs | `6086036ba1adcaca4dc460da2810a870b02a837a` | cargo git 의존성. 고치지 않는다(Cargo.lock 에 고정, 0009 뒤 65개 패키지). `craft-theme` 만 0009 의 `vendor/craft-theme` 사본을 쓴다 |
 | https://github.com/storytold/egui | `c4550042e06a4bb43b2c453464b21e247e295dff` | cargo git 의존성(egui 포크, `[patch]`). 고치지 않는다 |
 | https://github.com/storytold/winit | `3fd7ae64762f82a73b78bd24f453f82c4291067d` | cargo git 의존성(winit 포크). 고치지 않는다 |
 | https://github.com/storytold/craft-ai-integrations | `d94a3593adcff504eaaad9e5aee4c84fd2f07a72` | cargo git 의존성(`craft-ai-agents` 하나). 고치지 않는다 |
@@ -25,13 +25,16 @@ Gitpervisor 는 그것을 `FIGCRAFT_CONFIG_DIR=<Gitpervisor 데이터>/figvisor`
 
 git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"` 줄 그대로다. 패치 0004 가 Cargo.lock 에서 패키지 다섯 개
 (craft-audio · craft-heif · craft-media · craft-video · heic-rs)를, 0007 이 카메라 RAW · JPEG XL · OpenEXR 구현과 그것만 쓰던
-패키지 29개를 뺐을 뿐 rev 는 바꾸지 않는다.
+패키지 29개를 뺐고, 0008 이 `os-still`(`vendor/os-still`) 하나를 더했고, 0009 가 `craft-theme` 을 git 의존성에서
+`vendor/craft-theme` 사본으로 바꿨을 뿐 rev 는 바꾸지 않는다.
 
 ## 패치가 고친 원본 파일
 
-`patches/*.patch` 일곱 개를 번호순으로 `git apply` 한다(0005 는 아이콘 바이너리가 있어 `git diff --binary` 형식). 각 패치 머리에
-영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0007 을 차례로 걸면 트리가 `b957b7b42f7588f194dbe6f1dd36a1792cc8512a` 가 된다
-(2026-12-19 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0006 까지의 트리는
+`patches/*.patch` 아홉 개를 번호순으로 `git apply` 한다(0005 · 0008 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
+영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0009 를 차례로 걸면 트리가 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3` 가 된다
+(2026-12-24 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0008 까지의 트리는
+`15587e0f536a155b034ce9821ce846a034adba43`, 0001→0007 까지는
+`b957b7b42f7588f194dbe6f1dd36a1792cc8512a`, 0001→0006 까지는
 `2d85e89a9c61d30eb2b3024ea11da531eede0d4a`, 0001→0005 까지는 `7dee56f591e8f414a8ed6bf2a47c417159095f38`). `patches/.gitattributes` 의 `*.patch -text` 는
 지우지 마라: 0002 의 `framework.rs` 헝크는 업스트림 파일의 CR 을 담고 있어, 루트의 `* text=auto eol=lf` 가 적용되면 CR 이
 빠져 패치가 걸리지 않는다.
@@ -75,7 +78,7 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 | `crates/render/Cargo.toml` | craft-image-codecs `default` 피처만 |
 | `crates/engine/Cargo.toml` | dev-dep craft-heif 를 뺐다 |
 | `Cargo.lock` | 위 다섯 패키지가 그래프에서 빠졌다(53줄 삭제) |
-| `crates/format/src/lib.rs` | `audio` · `video` 모듈이 모든 타깃에서 `*_web.rs` 를 쓴다. HEIF · AVIF 이미지 · MP4/WebM 파일을 이유와 함께 거절한다. 문서에 이미 든 그런 바이트는 저장 · 열기를 거쳐도 보존된다 |
+| `crates/format/src/lib.rs` | `audio` · `video` 모듈이 모든 타깃에서 `*_web.rs` 를 쓴다. HEIF · AVIF 이미지 · MP4/WebM 파일을 이유와 함께 거절한다(HEIF · AVIF 이미지는 0008 이 OS 디코더로 연다). 문서에 이미 든 그런 바이트는 저장 · 열기를 거쳐도 보존된다 |
 | `crates/format/src/{audio,video}_web.rs` | 거절 문구에서 "desktop app" 을 뺐다 |
 | `crates/engine/src/cmd/animation/video.rs` | `motion.export` MP4/WebM 이 "isn't supported in this version: it has no video encoder" 를 돌려준다. 사운드트랙 인코더를 뺐다 |
 | `crates/ui-egui/src/menus.rs` | `platform_hides` 가 `motion.export`(File ▸ Export animation as MP4…)를 모든 타깃에서 숨긴다 |
@@ -117,7 +120,8 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 근거: CLAUDE.md 「라이선스」(걸릴 수 있으면 피한다). 공개된 지 20년이 안 됐거나 제조사 독점 압축이 섞인 형식이라, 하나씩 확인되지
 않은 것은 싣지 않는다(2026-12-19 사용자 결정: 걸리는 형식만 빼고 싣는다). 업스트림 데스크톱 판은 이것들을 모두 켜고 컴파일한다. 카메라 RAW 는
 형식별 피처 대신 craft-raw 를 통째로 뺐고(남길 형식을 하나씩 확인하지 않아도 된다), exr 크레이트에는 압축 방식 하나만 끄는 피처가
-없어 OpenEXR 도 통째로 뺀다. WebP 는 남긴다(사용자 결정 — 본체 앱도 같은 디코더를 싣는다).
+없어 OpenEXR 도 통째로 뺀다. WebP 는 남긴다(사용자 결정 — 본체 앱도 같은 디코더를 싣는다). 아래 표의 RAW 거절은 0008 이 OS 디코더로
+여는 것으로 바꿨다(JPEG XL · OpenEXR 은 계속 거절).
 
 | 원본 파일 | 변경 |
 |---|---|
@@ -129,29 +133,94 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 | `crates/format/src/codec_free_tests.rs` | 거절(OpenEXR · JPEG XL 두 꼴 · RAW 서명 여섯 · DNG · CFA TIFF), 보통 TIFF 는 여전히 열림, 바이트 보존을 확인한다 |
 | `Cargo.lock` | craft-raw · craft-crw · craft-develop · craft-develop-model · craft-color-transform · craft-crop-geom · craft-cms · md-5 · jxl-oxide 와 jxl-* 12개 · zune-jpegxl · exr · bit_field · lebe · multiversion(-macros) · target-features · zune-inflate 가 빠졌다 |
 
+### 0008-os-still-pictures.patch — HEIC · AVIF · 카메라 RAW 를 운영체제의 디코더로
+
+근거: 0004 · 0007 이 디코더를 빼서 휴대폰 · 카메라 사진이 거절됐다. 운영체제가 직접 열게 하고, 빌드에는 여전히 그 형식의 디코더를
+싣지 않는다.
+
+| OS | 동작 |
+|---|---|
+| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). 디코더가 8비트이고 AVIF 의 투명은 버려진다 |
+| macOS | ImageIO |
+| Linux | HEIC · AVIF 는 열리지 않는다. RAW 는 파일 속 카메라 미리보기로만 열린다 |
+
+가져온 사진은 문서에 JPEG(투명이 있으면 PNG)로 들어간다. JPEG XL · OpenEXR 은 계속 거절한다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `vendor/os-still`(새 폴더) | 이 저장소 `scripts/native-editor-shared/os-still`(MIT)의 사본. 원본을 고치면 다시 복사해 패치를 다시 뽑는다(다른 편집기 패치의 사본도 같다) |
+| `crates/format/src/system_picture.rs`(새 파일), `crates/format/src/{lib,raw}.rs` | 모든 이미지가 지나는 `prepare_image` · `add_image` 가 거절 대신 변환을 부른다. 파일 고르기 창에 RAW 확장자를 되살렸다 |
+| `crates/engine` | 명령 인자에 적힌 사진을 다른 스레드에서 미리 여는 `open_ahead`. 카메라 미리보기만 열렸으면 결과에 `cameraPreview` 를 적는다 |
+| `crates/ui-egui`, `apps/figcraft/src/control_server.rs` | 끌어 놓기 · 고르기 · 경로로 연 사진을 스레드에서 연다. 미리보기만 열리면 알린다. 이유 · 알림 문구는 en · ko |
+| `Cargo.lock` | `os-still` 하나가 더해졌다. 컴파일되는 크레이트는 658 → 660(os-still, 그리고 macOS 의 objc2-image-io) |
+
+패치는 `git -c core.autocrlf=false diff --binary <0007 커밋> <0008 커밋>` 앞에 머리글을 붙여 뽑는다. `vendor/os-still/testdata` 의
+heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src/cmd/file/open.rs` 는 업스트림이 CRLF 라 `patches/.gitattributes` 의
+`-text` 가 꼭 필요하다.
+
+### 0009-no-adwaita-breeze-themes.patch — Adwaita · Breeze 내장 테마 제거
+
+근거: CLAUDE.md 「라이선스」(출처가 불분명한 것은 쓰지 않는다). craft-theme 은 테마 파일 17개를 실행 파일에 컴파일해 넣는데, 다른
+데스크톱 스타일의 이름을 단 이 둘은 craft-libs 의 `NOTICE` · `ATTRIBUTION.md` 에 색값의 출처도 라이선스도 없다. FigCraft 에는 내장
+테마를 고르는 화면이 없고 늘 기본 테마를 쓰므로 화면은 달라지지 않는다. 설정 파일에 모르는 테마 이름이 있으면 밝은 테마로
+열린다(업스트림 동작).
+
+| 원본 파일 | 변경 |
+|---|---|
+| `vendor/craft-theme`(새 폴더) | craft-libs `crates/theme` @6086036(MIT OR Apache-2.0)의 사본에서 `themes/adwaita.json` · `themes/breeze.json` 과 `src/builtins.rs` 의 두 줄을 뺐다. 시험 · README · 테마 검사 실행 파일은 두지 않았다(`src/lib.rs` 에 시험 모듈 없음). 나머지 소스는 `src/theme.rs` 의 주석 하나 말고 업스트림 그대로다. `Cargo.toml` 은 craft-libs 워크스페이스가 주던 값을 풀어 적었다. `LICENSE-MIT` · `LICENSE-APACHE` 는 사본, `NOTICE` 는 남은 테마 항목, `licenses/` 는 그 전문 |
+| `Cargo.toml` | `[patch]` 로 craft-theme 을 쓰는 모든 크레이트에 사본을 끼운다 |
+| `crates/ui-egui/src/theme_startup_tests.rs` | 두 테마가 내장에 없고, 저장된 선택이 둘 중 하나면 기본 테마가 보이는지 확인한다(`[patch]` 가 안 걸리면 Cargo 는 경고만 한다) |
+| `Cargo.lock` | craft-theme 의 git `source` 줄이 빠졌다. 다른 변화는 없다 |
+
+같은 이름의 창 단추 모양(craft-window · craft-ui-shell)은 사용자의 데스크톱을 따르는 코드라 남는다.
+
 빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
 가 컴파일 때 읽는다).
 
 ## 고치지 않고 통째로 컴파일해 쓰는 범위
 
-`apps/figcraft` 에서 normal 의존성을 따라 닿는 패키지의 다섯 타깃 합집합 **658개**(`node license-inventory.mjs <figcraft> --md`,
-proc-macro 제외). 타깃별: Windows x64 497 · Linux x64 563 · Linux ARM64 563 · macOS ARM64 523 · macOS x64 523.
+`apps/figcraft` 에서 normal 의존성을 따라 닿는 패키지의 다섯 타깃 합집합 **660개**(`node license-inventory.mjs <figcraft> --md`,
+proc-macro 제외). 타깃별: Windows x64 498 · Linux x64 564 · Linux ARM64 564 · macOS ARM64 525 · macOS x64 525.
 
 - **figcraft 워크스페이스 19개:** figcraft, figcraft-agent, figcraft-collab, figcraft-collab-net, figcraft-color, figcraft-doc,
   figcraft-engine, figcraft-format, figcraft-geom, figcraft-layout, figcraft-mcp, figcraft-pathops, figcraft-pdf, figcraft-plugin,
   figcraft-render, figcraft-svg, figcraft-text, figcraft-ui-egui, figcraft-vectordrawable. 위 표의 파일만 패치로 바꿨다.
-- **craft-libs @6086036 의 패키지 63개:** craft-appkit, atomic, automation, behavior, cloud-ui, codepage, color,
+- **craft-libs @6086036 의 패키지 62개:** craft-appkit, atomic, automation, behavior, cloud-ui, codepage, color,
   control, control-protocol, dds, docpath, fig, figcraft-format,
   figma-rest, flags, font-catalog, font-os-windows, font-store, fonts-build, geom, gif, host, i18n, image-codecs, jpeg, keymap,
-  kiwi, menu, metadata, nightly, pathops, pdf, penpot, platform, quit, settings, sketch, svg, tablet, theme, tiff, tracked,
+  kiwi, menu, metadata, nightly, pathops, pdf, penpot, platform, quit, settings, sketch, svg, tablet, tiff, tracked,
   ui, ui-canvas, ui-contract, ui-panels, ui-patterns, ui-shell, ui-widgets, update, vectordrawable, wayland, win32, window, xml,
   zip(모두 `craft-` 접두사), 그리고 craft-libs 안의 hayro, hayro-interpret, hayro-jbig2, hayro-syntax, krilla, vello_common 0.0.8,
   vello_cpu 0.0.8.
 - **egui 포크 @c455004 의 10개:** ecolor, eframe, egui, egui_extras, egui_glow, egui-wgpu, egui-winit, emath, epaint,
   epaint_default_fonts.
 - **winit 포크 @3fd7ae6:** winit. **craft-ai-integrations @d94a359:** craft-ai-agents.
-- **crates.io 564개:** 목록과 라이선스는 `LICENSES.md`.
+- **crates.io 565개:** 목록과 라이선스는 `LICENSES.md`. **vendor 2개:** os-still(0008), craft-theme(0009).
 - craft-update(업데이터)는 그래프에 남아 컴파일된다(Cargo.lock 을 그대로 두어 `--locked` 를 지키려고). 0005 로 실행되지 않는다.
+
+## 시험
+
+실제 OS 디코더를 쓰는 0008 의 시험은 `#[ignore]` 라 평소에는 돌지 않는다. 판을 올릴 때 따로 돌린다:
+
+```
+cargo test -p figcraft-format -p figcraft-engine --lib -- --ignored system_picture
+```
+
+Windows 개발 PC 에서 0008 전(2026-12-19 빌드)부터 실패하던 업스트림 시험(원인 미조사 — 다시 조사하지 않는다):
+
+- figcraft-engine: `board_code*` 8건, `dev::codegen` 2건, `board_mindmap_tests` 3건(실행에 따라 붙거나 떨어진다),
+  `templates_tests` 의 시간 제한 1건(부하가 있으면 실패)
+- figcraft-ui-egui: `plugins_browse_tests::a_plugin_that_enables_team_libraries_shows_them_before_it_installs` 1건
+
+못 본 것: macOS · Linux 실행, 실제 카메라 RAW(CR3 · NEF · ARW), 이미지 확장이 없는 Windows, 0008 을 넣은 릴리스 빌드.
+
+0009 에서 못 본 것: 릴리스 빌드와 `build.mjs` 의 실행 파일 검사(craft-theme 이 경로 크레이트가 되어 문자열 배치가 달라질 수 있다 —
+Windows 의 표장 검사는 다음 릴리스 빌드에서 본다), Linux · macOS 빌드 · 실행.
+
+## 판 올리기
+
+- craft-libs rev 가 바뀌면 `vendor/craft-theme` 을 새 rev 의 `crates/theme` 에서 다시 만들고, 사본 `Cargo.toml` 안의 rev 두 곳
+  (`craft-tracked` · `craft-ui-macros`)도 맞춘다.
 
 ## 빌드 도구(빌드에만 쓰고 싣지 않는다)
 

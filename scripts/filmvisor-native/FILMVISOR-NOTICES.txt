@@ -295,6 +295,7 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/export/tests/it/pool_trim.rs
       crates/export/tests/it/renderer_reentrancy.rs
       crates/format/src/lib.rs
+      crates/format/tests/fixtures.rs
       crates/platform/Cargo.toml
       crates/platform/examples/mfprobe.rs
       crates/platform/src/aac_audiotoolbox.rs
@@ -534,10 +535,307 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/ui-egui/tests/it/cinema_ui.rs
       crates/ui-egui/tests/it/keyboard_ui.rs
       crates/ui-egui/tests/it/links_ui.rs
+  0009-ffmpeg-bridge.patch — files this build can't read, through the user's own FFmpeg.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/media_browser.rs
+      crates/engine/src/media_pool.rs
+      crates/engine/src/media_watch.rs
+      crates/engine/src/relink.rs
+      crates/engine/src/settings.rs
+      crates/engine/src/settings/media_cache.rs
+      crates/media/src/lib.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/frame.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/panels/media_dialogs.rs
+      crates/ui-egui/src/panels/project_views.rs
+      crates/ui-egui/tests/it/media_ui.rs
+  0010-true-ten-bit.patch — v210 exports hold ten bits.
+      crates/export/src/convert.rs
+      crates/export/src/encoders.rs
+      crates/export/src/format.rs
+      crates/export/src/job.rs
+      crates/export/src/lib.rs
+      crates/export/src/pipeline.rs
+      crates/export/src/presets.rs
+      crates/export/src/registry.rs
+      crates/export/src/settings.rs
+      crates/export/src/ten_bit_tests.rs
+      crates/export/src/uncompressed_tests.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      docs/gaps.md
+  0011-mpeg2-video.patch — MPEG-1/2 video opens again, decoding only.
+      Cargo.lock
+      Cargo.toml
+      crates/codecs/src/gop.rs
+      crates/codecs/src/gop/tests.rs
+      crates/codecs/src/lib.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4/tests.rs
+      crates/codecs/src/mpeg2_es.rs
+      crates/codecs/src/mpeg2_es/tests.rs
+      crates/codecs/src/tests.rs
+      crates/codecs/src/video.rs
+      crates/codecs/tests/it/main.rs
+      crates/codecs/tests/it/mpeg2_oracle.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/perf.rs
+      crates/engine/src/project_tools.rs
+      crates/engine/src/project_tools/tests.rs
+      crates/media/src/lib.rs
+  0012-mxf-picture.patch — MPEG-2 and H.264 pictures in MXF show again.
+      crates/codecs/src/lib.rs
+      crates/codecs/src/mpeg2_es.rs
+      crates/codecs/src/mxf.rs
+      crates/codecs/tests/it/mpeg2_oracle.rs
+      crates/codecs/tests/it/mxf_oracle.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/platform/tests/media_stack.rs
+  0013-ac3-audio.patch — AC-3 sound plays again (decoding only).
+      Cargo.lock
+      Cargo.toml
+      crates/codecs/Cargo.toml
+      crates/codecs/src/ac3.rs
+      crates/codecs/src/ac3/tests.rs
+      crates/codecs/src/audio.rs
+      crates/codecs/src/lib.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/tests.rs
+      crates/codecs/tests/it/ac3_oracle.rs
+      crates/codecs/tests/it/main.rs
+      crates/codecs/tests/it/matroska_audio_oracle.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_browser.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/lib.rs
+      vendor/ac3/Cargo.toml
+      vendor/ac3/LICENSE-APACHE
+      vendor/ac3/LICENSE-MIT
+      vendor/ac3/src/lib.rs
+      vendor/ac3/src/tables.rs
+      vendor/ac3/src/tests.rs
+  0014-os-still-photos.patch — HEIC, AVIF and camera raw photos through the operating system's decoders.
+      Cargo.lock
+      Cargo.toml
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/image_sequence_tests.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/media_browser.rs
+      crates/engine/src/paste_media.rs
+      crates/engine/src/system_photos.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/Cargo.toml
+      crates/media/src/lib.rs
+      crates/media/src/raw.rs
+      crates/media/src/reader.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/src/still/refused.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      crates/project/src/item.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/frame.rs
+      crates/ui-egui/src/app/input.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/lib.rs
+      crates/ui-egui/src/menus.rs
+      crates/ui-egui/src/panels/info.rs
+      crates/ui-egui/src/panels/media_dialogs.rs
+      crates/ui-egui/src/panels/project_views.rs
+      crates/ui-egui/src/panels/save_prompts.rs
+      crates/ui-egui/src/panels/timeline/drops.rs
+      vendor/os-still/Cargo.toml
+      vendor/os-still/LICENSE
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/no_os_decoder.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad.avif
+      vendor/os-still/testdata/rotated-p3.heic
+  0015-no-adwaita-breeze-themes.patch — no Adwaita or Breeze built-in themes.
+      Cargo.lock
+      Cargo.toml
+      crates/ui-egui/src/appearance.rs
+      vendor/craft-theme/Cargo.toml
+      vendor/craft-theme/LICENSE-APACHE
+      vendor/craft-theme/LICENSE-MIT
+      vendor/craft-theme/NOTICE
+      vendor/craft-theme/licenses/gruvbox/LICENSE.txt
+      vendor/craft-theme/licenses/nord/LICENSE.txt
+      vendor/craft-theme/licenses/one-dark/one-dark-syntax-LICENSE.txt
+      vendor/craft-theme/licenses/one-dark/one-dark-ui-LICENSE.txt
+      vendor/craft-theme/licenses/solarized/LICENSE.txt
+      vendor/craft-theme/licenses/tokyo-night/LICENSE.txt
+      vendor/craft-theme/sizes/comfortable.json
+      vendor/craft-theme/sizes/compact.json
+      vendor/craft-theme/src/app_sizes.rs
+      vendor/craft-theme/src/builtins.rs
+      vendor/craft-theme/src/color.rs
+      vendor/craft-theme/src/color_model.rs
+      vendor/craft-theme/src/contrast.rs
+      vendor/craft-theme/src/derive.rs
+      vendor/craft-theme/src/dump.rs
+      vendor/craft-theme/src/edit.rs
+      vendor/craft-theme/src/explain.rs
+      vendor/craft-theme/src/format/app_sizes.rs
+      vendor/craft-theme/src/format/mod.rs
+      vendor/craft-theme/src/format/parse.rs
+      vendor/craft-theme/src/format/sizes.rs
+      vendor/craft-theme/src/format/validate.rs
+      vendor/craft-theme/src/format/write.rs
+      vendor/craft-theme/src/id.rs
+      vendor/craft-theme/src/identify.rs
+      vendor/craft-theme/src/lib.rs
+      vendor/craft-theme/src/palettes.rs
+      vendor/craft-theme/src/parts.rs
+      vendor/craft-theme/src/ramp.rs
+      vendor/craft-theme/src/report.rs
+      vendor/craft-theme/src/resolve.rs
+      vendor/craft-theme/src/scale.rs
+      vendor/craft-theme/src/selection.rs
+      vendor/craft-theme/src/sizes.rs
+      vendor/craft-theme/src/stateful.rs
+      vendor/craft-theme/src/theme.rs
+      vendor/craft-theme/src/token_group.rs
+      vendor/craft-theme/src/tokens.rs
+      vendor/craft-theme/src/tokens/color.rs
+      vendor/craft-theme/src/tokens/size.rs
+      vendor/craft-theme/src/tokens/type_motion.rs
+      vendor/craft-theme/src/values.rs
+      vendor/craft-theme/src/variant.rs
+      vendor/craft-theme/themes/artcraft.json
+      vendor/craft-theme/themes/classic.json
+      vendor/craft-theme/themes/graphite.json
+      vendor/craft-theme/themes/gruvbox.json
+      vendor/craft-theme/themes/nord.json
+      vendor/craft-theme/themes/one-dark.json
+      vendor/craft-theme/themes/pro-light-gray.json
+      vendor/craft-theme/themes/pro.json
+      vendor/craft-theme/themes/soft.json
+      vendor/craft-theme/themes/solarized-dark.json
+      vendor/craft-theme/themes/solarized-light.json
+      vendor/craft-theme/themes/studio.json
+      vendor/craft-theme/themes/tokyo-night.json
+      vendor/craft-theme/themes/vectorcraft-modern-medium.json
+      vendor/craft-theme/themes/vectorcraft-modern.json
+  0016-own-intermediate-format.patch — the app's own 10-bit intermediate format, for previews and proxies.
+      Cargo.lock
+      Cargo.toml
+      crates/codecs/Cargo.toml
+      crates/codecs/src/intermediate.rs
+      crates/codecs/src/lib.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/mp4/tests.rs
+      crates/engine/src/media_test_util.rs
+      crates/engine/src/previews.rs
+      crates/engine/src/previews_tests.rs
+      crates/engine/src/project_manager.rs
+      crates/engine/src/proxies.rs
+      crates/engine/src/proxies_tests.rs
+      crates/export/Cargo.toml
+      crates/export/src/encoders.rs
+      crates/export/src/format.rs
+      crates/export/src/job.rs
+      crates/export/src/registry.rs
+      crates/export/src/settings.rs
+      crates/export/src/ten_bit_tests.rs
+      crates/intermediate/Cargo.toml
+      crates/intermediate/src/alpha.rs
+      crates/intermediate/src/decoder.rs
+      crates/intermediate/src/encoder.rs
+      crates/intermediate/src/huffman.rs
+      crates/intermediate/src/lib.rs
+      crates/intermediate/src/movie.rs
+      crates/intermediate/src/transform.rs
+      crates/intermediate/tests/frame.rs
+      crates/media/src/lib.rs
+      crates/render/src/preview.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/panels/media_dialogs.rs
+      crates/ui-egui/src/panels/project_settings.rs
+      docs/architecture.md
+      docs/codec-parity.md
+      docs/project-files.md
+      xtask/src/main.rs
+  0017-intermediate-alpha-and-bridge.patch — transparency in the app's own format, and 10-bit and transparent originals through FFmpeg.
+      crates/codecs/src/intermediate.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/previews.rs
+      crates/engine/src/previews_tests.rs
+      crates/engine/src/proxies.rs
+      crates/export/src/convert.rs
+      crates/export/src/encoders.rs
+      crates/export/src/job.rs
+      crates/export/src/lib.rs
+      crates/export/src/pipeline.rs
+      crates/export/src/raw_movie.rs
+      crates/export/src/registry.rs
+      crates/export/src/settings.rs
+      crates/export/src/ten_bit_tests.rs
+      docs/architecture.md
+      docs/codec-parity.md
+  0018-openexr-lossless.patch — OpenEXR stills and sequences stored uncompressed or with RLE, ZIPS or ZIP, read only.
+      Cargo.lock
+      Cargo.toml
+      crates/engine/src/image_sequence_tests.rs
+      crates/media/Cargo.toml
+      crates/media/src/lib.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/tests.rs
+      crates/media/src/still/refused.rs
+      crates/media/tests/it/exr_oracle.rs
+      crates/media/tests/it/main.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+      vendor/exr/Cargo.toml
+      vendor/exr/LICENSE.md
+      vendor/exr/src/block/chunk.rs
+      vendor/exr/src/block/mod.rs
+      vendor/exr/src/compression/mod.rs
+      vendor/exr/src/compression/rle.rs
+      vendor/exr/src/compression/zip.rs
+      vendor/exr/src/error.rs
+      vendor/exr/src/io.rs
+      vendor/exr/src/lib.rs
+      vendor/exr/src/math.rs
+      vendor/exr/src/meta/attribute.rs
+      vendor/exr/src/meta/header.rs
+      vendor/exr/src/meta/mod.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
-H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / MPEG-1/2 video / AC-3 / Opus implementations, no MPEG-TS,
-OpenEXR, JPEG XL, HEIF / AVIF or camera raw. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM and Motion JPEG.
+H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
+encoder, no MPEG-TS, JPEG XL, HEIF / AVIF or camera raw decoders, no OpenEXR compression other than RLE, ZIPS and ZIP
+and no OpenEXR writer. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM, Motion JPEG, Filmvisor's own intermediate format
+(10 / 12-bit JPEG pictures, ITU-T T.81, with lossless alpha), and for decoding only MPEG-1/2 video, AC-3 and OpenEXR
+(uncompressed, RLE, ZIPS, ZIP).
+HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
+ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
+
+Among the crates listed below as "workspace", these come from the patches: filmvisor-ac3 is a modified copy of the
+AC-3 decoder of craft-libs (https://github.com/storytold/craft-libs, rev 52b9746c, MIT OR Apache-2.0) with its E-AC-3
+part, programme assembler and encoder taken out; craft-theme is a copy of the theme crate of the same craft-libs rev
+(MIT OR Apache-2.0) without its Adwaita and Breeze built-in themes; filmvisor-exr is a modified copy of the exr crate
+1.74.3 (https://github.com/johannesvollmer/exrs, BSD-3-Clause) that only reads files stored uncompressed or with RLE,
+ZIPS or ZIP, with the code of its other compressions and its writers taken out; filmcraft-intermediate and os-still
+are Gitpervisor's own crates.
 
 H.264, HEVC, VP9, AV1 and AAC are decoded and encoded only by the operating system (Media Foundation, VideoToolbox,
 AudioToolbox) or the graphics driver (NVENC / NVDEC, AMF, Quick Sync, VA-API) of the computer Filmvisor runs on.
@@ -550,7 +848,7 @@ Carbon (Apache-2.0). Their copyright lines and licence texts are below.
 
 This software is based in part on the work of the Independent JPEG Group (jpeg-encoder crate, IJG licence).
 
-Rust crates compiled in (union of the Windows, Linux and macOS builds): 674. Those whose licence
+Rust crates compiled in (union of the Windows, Linux and macOS builds): 679. Those whose licence
 expression is not plain MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode / CC0 / BSL-1.0 / MPL-2.0: epaint_default_fonts 0.37.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0); jpeg-encoder 0.7.1 ((MIT OR Apache-2.0) AND IJG); webpki-roots 1.0.12 (CDLA-Permissive-2.0).
 
 ##############################################################################
@@ -11137,13 +11435,50 @@ craft-tga 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-lib
 --- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
-craft-theme 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@52b9746
+craft-theme 0.1.0 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as craft 0.1.0: LICENSE-MIT
 
---- NOTICE: same text as craft 0.1.0: NOTICE
+--- NOTICE
+craft-libs
+Copyright (c) 2026 ArtCraft Team and the craft-libs contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+Third-party material (from the craft-libs NOTICE: the entries about the theme files in this copy)
+
+crates/theme/themes/solarized-light.json (the craft.solarized-light built-in theme) takes its
+colour values from the Solarized palette, https://github.com/altercation/solarized at
+62f656a02f93c5190a8753159e34b385588d5ff3 (README.md), under the MIT License: Copyright (c) 2011
+Ethan Schoonover. The upstream licence text is retained in licenses/solarized/LICENSE.txt.
+
+crates/theme/themes/tokyo-night.json (the craft.tokyo-night built-in theme) takes its colour
+values from the Tokyo Night theme, https://github.com/enkia/tokyo-night-vscode-theme at
+7c0f11eaef322f293621ca7befe462214b7ea468 (README.md and themes/*.json), under the MIT License:
+Copyright (c) 2018-present Enkia. The upstream licence text is retained in
+licenses/tokyo-night/LICENSE.txt.
+
+crates/theme/themes/nord.json (the craft.nord built-in theme) takes its colour values from
+the Nord palette, https://github.com/nordtheme/nord at 1cef71605416a222e57225b544540ce0fcec18d4
+(src/nord.css), under the MIT License: Copyright (c) 2016-present Sven Greb
+<development@svengreb.de> (https://www.svengreb.de). The upstream licence text is retained
+in licenses/nord/LICENSE.txt.
+
+crates/theme/themes/one-dark.json (the craft.one-dark built-in theme) takes its colour values
+from Atom's One Dark UI and syntax themes, https://github.com/atom/atom at
+1c3bd35ce238dc0491def9e1780d04748d8e18af (packages/one-dark-ui, packages/one-dark-syntax), under
+the MIT License: Copyright (c) 2014 GitHub Inc. (one-dark-ui) and Copyright (c) 2016 GitHub Inc.
+(one-dark-syntax). The upstream licence texts are retained in
+licenses/one-dark/one-dark-ui-LICENSE.txt and licenses/one-dark/one-dark-syntax-LICENSE.txt.
+
+crates/theme/themes/gruvbox.json (the craft.gruvbox built-in theme) takes its colour values from
+the Gruvbox palette by Pavel Pertsev (morhetz), https://github.com/morhetz/gruvbox at
+ef8864bb42bf244f0295d1c5a403b27e3d139695 (colors/gruvbox.vim), under the MIT License: Copyright (c)
+Pavel Pertsev. The upstream repository ships no LICENSE file; its README ("MIT/X11") and package.json
+("license": "MIT") declare the licence, and licenses/gruvbox/LICENSE.txt holds the standard MIT text
+with that author's name and no year, since upstream gives none.
 
 ==============================================================================
 craft-theme-store 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@52b9746
@@ -14451,6 +14786,15 @@ filmcraft-interchange 0.21.1 — MIT OR Apache-2.0 — workspace
 --- NOTICE: same text as filmcraft 0.21.1: NOTICE
 
 ==============================================================================
+filmcraft-intermediate 0.21.1 — MIT OR Apache-2.0 — workspace
+==============================================================================
+--- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
+
+--- LICENSE-MIT: same text as filmcraft 0.21.1: LICENSE-MIT
+
+--- NOTICE: same text as filmcraft 0.21.1: NOTICE
+
+==============================================================================
 filmcraft-isobmff 0.21.1 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
@@ -14557,6 +14901,51 @@ filmcraft-ui-egui 0.21.1 — MIT OR Apache-2.0 — workspace
 --- LICENSE-MIT: same text as filmcraft 0.21.1: LICENSE-MIT
 
 --- NOTICE: same text as filmcraft 0.21.1: NOTICE
+
+==============================================================================
+filmvisor-ac3 0.1.0 — MIT OR Apache-2.0 — workspace
+==============================================================================
+--- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
+
+--- LICENSE-MIT: same text as craft 0.1.0: LICENSE-MIT
+
+==============================================================================
+filmvisor-exr 0.1.0 — BSD-3-Clause — workspace
+==============================================================================
+--- LICENSE.md
+# Licenses
+
+This Rust implementation of the OpenEXR image format
+and the exrs crate are not affiliated with the 
+[OpenEXR project](https://www.openexr.com/) or the 
+[ACADEMY SOFTWARE FOUNDATION](https://www.aswf.io/).
+
+
+## The OpenEXR Image Format: [BSD-3-Clause](https://github.com/AcademySoftwareFoundation/openexr/blob/master/LICENSE.md)
+Copyright (c) Contributors to the OpenEXR Project. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## The `exrs` Project, and independent Rust implementation of the official OpenEXR Image Format: Also [BSD-3-Clause](https://github.com/AcademySoftwareFoundation/openexr/blob/master/LICENSE.md)
+Copyright (c) Contributors to the exrs Project. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
 fixed_decimal 0.7.3 — Unicode-3.0 — crates.io
@@ -20023,6 +20412,11 @@ objc2-foundation 0.3.2 — MIT — crates.io
 (the package carries no licence file; its licence is the SPDX expression above)
 
 ==============================================================================
+objc2-image-io 0.3.2 — Zlib OR Apache-2.0 OR MIT — crates.io
+==============================================================================
+(the package carries no licence file; its licence is the SPDX expression above)
+
+==============================================================================
 objc2-io-kit 0.3.2 — Zlib OR Apache-2.0 OR MIT — crates.io
 ==============================================================================
 (the package carries no licence file; its licence is the SPDX expression above)
@@ -20494,6 +20888,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+==============================================================================
+os-still 0.0.0 — MIT — workspace
+==============================================================================
+--- LICENSE
+MIT License
+
+Copyright (c) 2026 imtelloper
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ==============================================================================
 parking 2.2.1 — Apache-2.0 OR MIT — crates.io

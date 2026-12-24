@@ -1,0 +1,20 @@
+[package]
+name = "os-still"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Figvisor · Filmvisor · Pdfvisor 가 함께 쓴다. 의존성은 세 편집기의 Cargo.lock 에 이미 있는 판만 — 새 꾸러미가 붙으면 편집기마다 고지와
+# 검사(build.mjs)를 다시 봐야 한다. 시험은 저장소 밖 target 으로 돌린다:
+#   CARGO_TARGET_DIR=<편집기 작업 폴더>/shared-target cargo test [-- --ignored]
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-image-io = { version = "0.3", default-features = false, features = ["std", "CGImageProperties", "CGImageSource", "objc2-core-graphics"] }

@@ -1,5 +1,8 @@
-//! 메모 이미지 — `data_root/note-images/<uuid>.avif` 파일 + 본문 토큰 `memo-img/<uuid>.avif`
-//! (DOCS/memo-todo-category-image-design.md §2.3·§3·§7.4).
+//! 메모 이미지 — `data_root/note-images/<uuid>.{png,jpg}` 파일 + 본문 토큰 `memo-img/<uuid>.png`
+//! (DOCS/memo-todo-category-image-design.md §2.3·§3·§7.4). 2026-12-23 전에 붙인 것은 파일도 토큰도 `.avif` 고, 그대로 읽고 정리한다.
+//!
+//! **파일의 확장자는 토큰이 아니라 바이트가 정한다.** 토큰은 인코딩이 끝나기 전에 `.png` 로 본문에 들어가고 파일은 `.jpg` 로 끝날 수
+//! 있다 — 그래서 어디서든 id 로 파일을 찾고(`note_image_file_name`), 토큰의 확장자를 경로로 믿지 않는다.
 //!
 //! **id 가 곧 경로다.** 소문자 하이픈 정규형 UUID 만 받는다 — 대소문자를 섞어 받으면 NTFS·APFS 에서는 같은 파일인데
 //! 정리(§7.4)의 참조 대조는 다른 문자열로 봐서, 쓰이는 이미지를 보관함으로 옮긴다.
@@ -14,16 +17,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use tauri::ipc::{Request, Response};
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 
-use super::favorites::ftyp_is_avif;
+use super::still_image::{still_to_jpeg, StillLane};
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::{text_files, text_git_net};
-use crate::state;
+use crate::state::{self, AppState};
 
 pub(super) const NOTE_IMAGES_DIR: &str = "note-images";
 const ORPHAN_DIR: &str = "orphan";
-const MAX_NOTE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// 프런트가 받는 원본의 상한(memo-image-pipeline.ts)과 같다 — 투명이 있는 큰 그림은 PNG 로만 남아 원본만큼 클 수 있다.
+const MAX_NOTE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// 우리가 쓰는 확장자 전부. 여기 없는 이름은 찾지도 옮기지도 지우지도 않는다.
+pub(super) const NOTE_IMAGE_EXTS: [&str; 3] = ["png", "jpg", "avif"];
 const ORPHAN_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const ID_HEADER: &str = "x-gpv-note-image-id";
 
@@ -40,6 +46,30 @@ fn checked_id(id: &str) -> Result<(), IpcError> {
     }
 }
 
+/// `<정규형 uuid>.<아는 확장자>` 면 그 id. 정리가 옮기고 지우는 것은 이 이름뿐이다 — 다른 이름은 우리가 만든 파일이 아니다.
+fn note_image_id_of(file_name: &str) -> Option<&str> {
+    let (id, ext) = file_name.rsplit_once('.')?;
+    (NOTE_IMAGE_EXTS.contains(&ext) && is_canonical_note_image_id(id)).then_some(id)
+}
+
+/// 이 id 의 파일 이름 — 본 폴더, 없으면 보관함.
+pub(super) fn note_image_file_name(dir: &Path, id: &str) -> Option<String> {
+    let names = NOTE_IMAGE_EXTS.map(|ext| format!("{id}.{ext}"));
+    [dir.to_path_buf(), dir.join(ORPHAN_DIR)]
+        .iter()
+        .find_map(|d| names.iter().find(|n| d.join(n).is_file()))
+        .cloned()
+}
+
+/// 새로 받는 형식은 둘뿐 — 앞머리 바이트로 가른다. 옛 AVIF 는 읽기만 하고 새로 쓰지 않는다.
+fn new_note_image_ext(body: &[u8]) -> Option<&'static str> {
+    match image::guess_format(body) {
+        Ok(image::ImageFormat::Png) => Some("png"),
+        Ok(image::ImageFormat::Jpeg) => Some("jpg"),
+        _ => None,
+    }
+}
+
 fn images_dir(app: &AppHandle) -> Result<PathBuf, IpcError> {
     state::data_root(app)
         .map(|d| d.join(NOTE_IMAGES_DIR))
@@ -50,9 +80,9 @@ fn save_err(e: impl std::fmt::Display) -> IpcError {
     IpcError::new(ErrorCode::Io, text_git_net::data_save_failed(text_git_net::data_label_note_image(), e))
 }
 
-/// 본문은 AVIF 바이트(`request_body_bytes`), id 는 헤더 — `write_file_raw` 와 같은 방식.
+/// 본문은 PNG · JPEG 바이트(`request_body_bytes`), id 는 헤더 — `write_file_raw` 와 같은 방식.
 #[tauri::command]
-pub async fn note_image_put(app: AppHandle, request: Request<'_>) -> Result<(), IpcError> {
+pub async fn note_image_put(app: AppHandle, state: State<'_, AppState>, request: Request<'_>) -> Result<(), IpcError> {
     let id = request
         .headers()
         .get(ID_HEADER)
@@ -64,27 +94,29 @@ pub async fn note_image_put(app: AppHandle, request: Request<'_>) -> Result<(), 
         return Err(IpcError::new(ErrorCode::Io, text_git_net::note_image_body_required()));
     };
     let dir = images_dir(&app)?;
+    let image_id = id.clone();
     tokio::task::spawn_blocking(move || put_note_image_at(&dir, &id, &body))
         .await
-        .map_err(|e| IpcError::new(ErrorCode::Io, text_files::raw_write_task_failed(e)))?
+        .map_err(|e| IpcError::new(ErrorCode::Io, text_files::raw_write_task_failed(e)))??;
+    super::notes::refresh_memo_links_with_image(&app, state.inner(), &image_id);
+    Ok(())
 }
 
 fn put_note_image_at(dir: &Path, id: &str, body: &[u8]) -> Result<(), IpcError> {
     checked_id(id)?;
     if body.len() > MAX_NOTE_IMAGE_BYTES {
-        return Err(IpcError::new(ErrorCode::Io, text_git_net::note_image_too_large_8mb()));
+        return Err(IpcError::new(ErrorCode::Io, text_git_net::note_image_too_large_16mb()));
     }
-    if body.get(4..8) != Some(&b"ftyp"[..]) || !ftyp_is_avif(body) {
-        return Err(IpcError::new(ErrorCode::Io, text_git_net::note_image_not_avif()));
-    }
-    let name = format!("{id}.avif");
+    let Some(ext) = new_note_image_ext(body) else {
+        return Err(IpcError::new(ErrorCode::Io, text_git_net::note_image_not_png_or_jpeg()));
+    };
     let exists = || IpcError::new(ErrorCode::AlreadyExists, text_git_net::note_image_exists(id));
-    // 보관함에 있는 id 도 재사용이다 — get 이 되돌리면서 이 파일을 덮는다.
-    if dir.join(ORPHAN_DIR).join(&name).exists() {
+    // 확장자가 다르거나 보관함에 있어도 같은 id 는 재사용이다 — 두 벌이 되면 어느 쪽이 보일지 알 수 없다.
+    if note_image_file_name(dir, id).is_some() {
         return Err(exists());
     }
     fs::create_dir_all(dir).map_err(save_err)?;
-    let target = dir.join(&name);
+    let target = dir.join(format!("{id}.{ext}"));
     // tmp+rename 이 아니라 create_new 로 최종 경로에 직접 — rename 은 대상을 덮어 "같은 id 재사용 금지"를 못 지킨다.
     // 쓰다 죽어 잘린 파일은 "이미지 없음"으로 보일 뿐이다.
     let mut f = match OpenOptions::new().write(true).create_new(true).open(&target) {
@@ -105,37 +137,47 @@ fn put_note_image_at(dir: &Path, id: &str, body: &[u8]) -> Result<(), IpcError> 
 }
 
 /// 원시 바이트 응답(`read_file_raw` 방식). 본 폴더에 없으면 보관함에서 되돌린 뒤 돌려준다.
+///
+/// `avif_as_jpeg` = AVIF 를 못 그리는 웹뷰(배포판 WebKitGTK)가 다시 부를 때 — 옛 `.avif` 만 사용자의 FFmpeg 로 JPEG 로 바꿔 준다.
 #[tauri::command]
-pub async fn note_image_get(app: AppHandle, id: String) -> Result<Response, IpcError> {
-    checked_id(&id)?;
+pub async fn note_image_get(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    avif_as_jpeg: Option<bool>,
+) -> Result<Response, IpcError> {
     let dir = images_dir(&app)?;
-    tokio::task::spawn_blocking(move || get_note_image_at(&dir, &id))
+    let read_failed = |e: tokio::task::JoinError| IpcError::new(ErrorCode::Io, text_files::file_read_failed(e));
+    let path = tokio::task::spawn_blocking(move || locate_note_image(&dir, &id)).await.map_err(read_failed)??;
+    if avif_as_jpeg == Some(true) && path.extension().is_some_and(|e| e == "avif") {
+        let find = || super::video::find_ffmpeg(&app, state.inner());
+        return still_to_jpeg(find, &path, 4096, 2, StillLane::View).await.map(Response::new);
+    }
+    tokio::task::spawn_blocking(move || fs::read(&path).map_err(|e| (path, e)))
         .await
-        .map_err(|e| IpcError::new(ErrorCode::Io, text_files::file_read_failed(e)))?
+        .map_err(read_failed)?
         .map(Response::new)
+        .map_err(|(path, e)| IpcError::new(ErrorCode::Io, text_files::file_read_failed(format!("{}: {e}", path.display()))))
 }
 
-fn get_note_image_at(dir: &Path, id: &str) -> Result<Vec<u8>, IpcError> {
+/// 읽을 파일의 경로. 보관함에 있으면 본 폴더로 되돌린다.
+fn locate_note_image(dir: &Path, id: &str) -> Result<PathBuf, IpcError> {
     checked_id(id)?;
-    let name = format!("{id}.avif");
+    let name = note_image_file_name(dir, id)
+        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, text_git_net::note_image_not_found(id)))?;
     let main = dir.join(&name);
+    if main.is_file() {
+        return Ok(main);
+    }
     let orphan = dir.join(ORPHAN_DIR).join(&name);
-    let path = if main.is_file() || !orphan.is_file() {
-        main
-    } else {
-        match fs::rename(&orphan, &main) {
-            Ok(()) => main,
-            Err(e) => {
-                // 되돌리지 못해도 보여 주는 건 된다 — 다음 정리 때까지는 보관함에 남는다.
-                log::warn!("[note-images] failed to restore {} from orphan: {e}", orphan.display());
-                orphan
-            }
+    match fs::rename(&orphan, &main) {
+        Ok(()) => Ok(main),
+        Err(e) => {
+            // 되돌리지 못해도 보여 주는 건 된다 — 다음 정리 때까지는 보관함에 남는다.
+            log::warn!("[note-images] failed to restore {} from orphan: {e}", orphan.display());
+            Ok(orphan)
         }
-    };
-    fs::read(&path).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => IpcError::new(ErrorCode::NotFound, text_git_net::note_image_not_found(id)),
-        _ => IpcError::new(ErrorCode::Io, text_files::file_read_failed(format!("{}: {e}", path.display()))),
-    })
+    }
 }
 
 /// 원문 바이트에서 소문자 정규형 UUID 꼴 문자열 전부. 토큰 정규식이 아니라 UUID 로 본다 — 반쯤 지워진 토큰
@@ -155,14 +197,11 @@ fn uuids_in(bytes: &[u8]) -> HashSet<String> {
         .collect()
 }
 
-/// 본 폴더에서 보관함으로 옮길 파일 이름. `<정규형 uuid>.avif` 가 아닌 이름은 절대 내놓지 않는다.
+/// 본 폴더에서 보관함으로 옮길 파일 이름. `note_image_id_of` 가 모르는 이름은 절대 내놓지 않는다.
 fn orphan_note_images(file_names: &[String], referenced: &HashSet<String>) -> Vec<String> {
     file_names
         .iter()
-        .filter(|n| {
-            n.strip_suffix(".avif")
-                .is_some_and(|id| is_canonical_note_image_id(id) && !referenced.contains(id))
-        })
+        .filter(|n| note_image_id_of(n).is_some_and(|id| !referenced.contains(id)))
         .cloned()
         .collect()
 }
@@ -282,8 +321,7 @@ fn sweep_note_images_at(root: &Path, now: SystemTime) {
     };
     for name in orphans {
         // 방금 옮긴 것은 시각 갱신이 실패했어도 이번 회차에 지우지 않는다.
-        let ours = name.strip_suffix(".avif").is_some_and(is_canonical_note_image_id);
-        if !ours || moved.contains(&name) {
+        if note_image_id_of(&name).is_none() || moved.contains(&name) {
             continue;
         }
         let path = orphan_dir.join(&name);
@@ -313,6 +351,14 @@ mod tests {
         v.extend_from_slice(b"ftypavif\0\0\0\0avifmif1miaf");
         v.extend_from_slice(b"rest-of-file");
         v
+    }
+
+    fn png() -> Vec<u8> {
+        b"\x89PNG\r\n\x1a\nrest-of-file".to_vec()
+    }
+
+    fn jpg() -> Vec<u8> {
+        b"\xff\xd8\xff\xe0rest-of-file".to_vec()
     }
 
     #[test]
@@ -358,13 +404,28 @@ mod tests {
             format!("{A}.avif"),
             format!("{B}.avif"),
             format!("{C}.avif"),
+            format!("{A}.jpg"),
+            format!("{B}.png"),
+            format!("{C}.jpg"),
             format!("{D}.png"),
             format!("{}.avif", D.to_uppercase()),
             "notes.avif".to_string(),
             format!("{D}.avif.tmp"),
+            format!("{D}.jpg.bak"),
             format!("../{D}.avif"),
+            // 우리가 만들지 않는 확장자 · 대문자 확장자 · 확장자 없음
+            format!("{D}.jpeg"),
+            format!("{D}.gif"),
+            format!("{D}.webp"),
+            format!("{D}.PNG"),
+            format!("{D}."),
+            D.to_string(),
         ];
-        assert_eq!(orphan_note_images(&files, &referenced), vec![format!("{C}.avif")]);
+        assert_eq!(
+            orphan_note_images(&files, &referenced),
+            vec![format!("{C}.avif"), format!("{C}.jpg"), format!("{D}.png")],
+            "참조된 id 는 확장자가 토큰과 달라도 남는다"
+        );
     }
 
     #[test]
@@ -377,42 +438,97 @@ mod tests {
     }
 
     #[test]
-    fn note_image_put_validates_and_never_reuses_an_id() {
+    fn note_image_put_names_the_file_by_its_bytes_and_never_reuses_an_id() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join(NOTE_IMAGES_DIR);
-        put_note_image_at(&dir, A, &avif()).unwrap();
-        assert_eq!(fs::read(dir.join(format!("{A}.avif"))).unwrap(), avif());
+        put_note_image_at(&dir, A, &png()).unwrap();
+        put_note_image_at(&dir, B, &jpg()).unwrap();
+        assert_eq!(fs::read(dir.join(format!("{A}.png"))).unwrap(), png());
+        assert_eq!(fs::read(dir.join(format!("{B}.jpg"))).unwrap(), jpg());
         assert_eq!(put_note_image_at(&dir, A, b"other").unwrap_err().code, ErrorCode::Io);
-        assert_eq!(put_note_image_at(&dir, A, &avif()).unwrap_err().code, ErrorCode::AlreadyExists);
-        assert_eq!(fs::read(dir.join(format!("{A}.avif"))).unwrap(), avif(), "existing file untouched");
+        for again in [png(), jpg()] {
+            assert_eq!(put_note_image_at(&dir, A, &again).unwrap_err().code, ErrorCode::AlreadyExists);
+        }
+        assert_eq!(fs::read(dir.join(format!("{A}.png"))).unwrap(), png(), "existing file untouched");
+        assert!(!dir.join(format!("{A}.jpg")).exists(), "no second file for the same id");
 
-        let mut heic = avif();
-        heic[8..12].copy_from_slice(b"heic");
-        heic[16..20].copy_from_slice(b"heic");
-        assert!(put_note_image_at(&dir, B, &heic).is_err());
-        assert!(put_note_image_at(&dir, B, &vec![0u8; MAX_NOTE_IMAGE_BYTES + 1]).is_err());
-        assert!(put_note_image_at(&dir, "../escape", &avif()).is_err());
-        assert!(!dir.join(format!("{B}.avif")).exists());
+        // 아는 형식이 아니면 쓰지 않는다 — 옛 형식(AVIF)도 새로는 받지 않는다.
+        let fakes: [&[u8]; 6] = [b"", b"\x89PNG", b"GIF89a....", b"RIFF\0\0\0\0WEBPVP8 ", b"<svg xmlns=...", &avif()];
+        for fake in fakes {
+            assert!(put_note_image_at(&dir, C, fake).is_err(), "accepted {fake:?}");
+        }
+        let mut huge = png();
+        huge.resize(MAX_NOTE_IMAGE_BYTES + 1, 0);
+        assert!(put_note_image_at(&dir, C, &huge).is_err());
+        assert!(put_note_image_at(&dir, "../escape", &png()).is_err());
+        assert_eq!(note_image_file_name(&dir, C), None);
 
+        // 옛 `.avif` · 보관함에 있는 id 도 재사용이다.
+        fs::write(dir.join(format!("{C}.avif")), avif()).unwrap();
         fs::create_dir_all(dir.join(ORPHAN_DIR)).unwrap();
-        fs::write(dir.join(ORPHAN_DIR).join(format!("{C}.avif")), avif()).unwrap();
-        assert_eq!(put_note_image_at(&dir, C, &avif()).unwrap_err().code, ErrorCode::AlreadyExists);
+        fs::write(dir.join(ORPHAN_DIR).join(format!("{D}.avif")), avif()).unwrap();
+        for id in [C, D] {
+            assert_eq!(put_note_image_at(&dir, id, &png()).unwrap_err().code, ErrorCode::AlreadyExists);
+        }
     }
 
     #[test]
-    fn note_image_get_restores_from_orphan_and_reports_missing() {
+    fn note_image_locate_finds_every_extension_and_restores_from_orphan() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join(NOTE_IMAGES_DIR);
         fs::create_dir_all(dir.join(ORPHAN_DIR)).unwrap();
-        fs::write(dir.join(ORPHAN_DIR).join(format!("{A}.avif")), avif()).unwrap();
-        assert_eq!(get_note_image_at(&dir, A).unwrap(), avif());
-        assert!(dir.join(format!("{A}.avif")).is_file());
-        assert!(!dir.join(ORPHAN_DIR).join(format!("{A}.avif")).exists());
+        for (id, ext, bytes) in [(A, "avif", avif()), (B, "jpg", jpg()), (C, "png", png())] {
+            let name = format!("{id}.{ext}");
+            fs::write(dir.join(ORPHAN_DIR).join(&name), &bytes).unwrap();
+            for _ in 0..2 {
+                assert_eq!(locate_note_image(&dir, id).unwrap(), dir.join(&name), "orphan → main, then main");
+                assert_eq!(fs::read(dir.join(&name)).unwrap(), bytes);
+            }
+            assert!(!dir.join(ORPHAN_DIR).join(&name).exists());
+        }
 
-        let e = get_note_image_at(&dir, B).unwrap_err();
+        // 아는 확장자가 아니면 그 id 의 이미지가 아니다.
+        fs::write(dir.join(format!("{D}.gif")), b"GIF89a").unwrap();
+        let e = locate_note_image(&dir, D).unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
-        assert!(e.message.contains(B), "{}", e.message);
-        assert!(get_note_image_at(&dir, &A.to_uppercase()).is_err());
+        assert!(e.message.contains(D), "{}", e.message);
+        assert!(locate_note_image(&dir, &A.to_uppercase()).is_err());
+        assert!(locate_note_image(&dir, "../notes").is_err());
+    }
+
+    /// 옛 이름과 새 이름이 섞인 폴더 — 토큰의 확장자가 파일과 달라도(`.png` 토큰 + `.jpg` 파일) 쓰이는 그림은 남고,
+    /// 안 쓰이는 것은 확장자와 상관없이 보관함으로 갔다가 30일 뒤에만 지워진다.
+    #[test]
+    fn note_image_sweep_treats_old_and_new_extensions_alike() {
+        const E: &str = "9b2c1d3e-4f5a-4b6c-8d7e-0f1a2b3c4d5e";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let dir = root.join(NOTE_IMAGES_DIR);
+        let orphan = dir.join(ORPHAN_DIR);
+        fs::create_dir_all(&orphan).unwrap();
+        let used = [format!("{A}.avif"), format!("{B}.jpg"), format!("{C}.png")];
+        let unused = [format!("{D}.png"), format!("{E}.jpg")];
+        for n in used.iter().chain(&unused) {
+            fs::write(dir.join(n), b"x").unwrap();
+        }
+        let foreign = [format!("{D}.jpeg"), "photo.png".to_string(), format!("{E}.png.tmp")];
+        for n in &foreign {
+            fs::write(dir.join(n), b"x").unwrap();
+            fs::write(orphan.join(n), b"x").unwrap();
+        }
+        fs::write(root.join(state::NOTES_FILE), format!("memo-img/{A}.avif#w=80 memo-img/{B}.png memo-img/{C}.png")).unwrap();
+
+        let now = SystemTime::now();
+        sweep_note_images_at(root, now);
+        assert!(used.iter().all(|n| dir.join(n).exists()));
+        assert!(unused.iter().all(|n| !dir.join(n).exists() && orphan.join(n).exists()), "moved, not deleted");
+
+        sweep_note_images_at(root, now + Duration::from_secs(29 * 86_400));
+        assert!(unused.iter().all(|n| orphan.join(n).exists()), "kept until the TTL");
+        sweep_note_images_at(root, now + Duration::from_secs(31 * 86_400));
+        assert!(unused.iter().all(|n| !orphan.join(n).exists()), "expired");
+        assert!(used.iter().all(|n| dir.join(n).exists()));
+        assert!(foreign.iter().all(|n| dir.join(n).exists() && orphan.join(n).exists()), "foreign names are never touched");
     }
 
     #[test]

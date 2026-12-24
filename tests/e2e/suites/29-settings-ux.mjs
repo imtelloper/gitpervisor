@@ -76,7 +76,7 @@ export async function run({ cdp, report: r }) {
 
   // ── ③ 테마 프리뷰 + Esc 복원 ──
   const before = await cdp.eval(`document.documentElement.dataset.theme`);
-  const target = before === "dracula" ? "Nord" : "Dracula";
+  const target = before === "dracula" ? "Nord" : "보랏빛 밤";
   await clickCat("모양");
   await sleep(150);
   await cdp.eval(`(() => { const t=[...document.querySelectorAll('button')].find(b=>b.textContent.includes(${JSON.stringify(target)}) && b.querySelector('span[style]')); if(t) t.click(); })()`);

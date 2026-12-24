@@ -1,0 +1,2519 @@
+Filmvisor patch 0014 — HEIC, AVIF and camera raw photos through the operating system's decoders.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: 0007 leaves those decoders out and refuses the files by name. Windows (WIC, with the image extensions of its Store) and macOS (Image
+I/O) can open them, so nothing is shipped for it; no package is new to Cargo.lock but the path crate. OpenEXR and JPEG XL stay refused.
+- vendor/os-still: a copy of scripts/native-editor-shared/os-still in the Gitpervisor source (MIT). Fix it there, copy it again.
+- media/src/still/system.rs: such files are known by their first bytes before any opener is asked, decoded upright, converted to sRGB by
+  their own profile and refused with what the system lacks. Stills, CinemaDNG image sequences and project reopening share this path. A raw
+  file only its camera's preview opens from (always so on Linux) says so when it is imported and in its codec.
+- The user's FFmpeg (0009) is no second try: it gives one 512 x 512 tile of a phone's HEIC as if it were the photo.
+- engine/src/system_photos.rs, ui-egui/src/app/photos.rs: what the window imports, drops or pastes waits while a job (with Cancel) decodes
+  its photos; commands from the CLI and agents stay as they were. A relink still decodes on the window's thread.
+- edit.pasteMedia passes the errors of its import on. i18n/ko.tsv: the new messages, translated where they are shown (TEXTS).
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2ef6c2a7ef249d3751fbed489579b1a8e60e63f9..e6d85db920f6a5d66b62cadb3e1abc243a8e93e7 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4317,6 +4317,7 @@ dependencies = [
+  "filmcraft-testkit",
+  "filmcraft-time",
+  "image",
++ "os-still",
+  "png 0.18.1",
+  "rayon",
+  "serde",
+@@ -7231,6 +7232,17 @@ dependencies = [
+  "pin-project-lite",
+ ]
+ 
++[[package]]
++name = "os-still"
++version = "0.0.0"
++dependencies = [
++ "image",
++ "objc2-core-foundation",
++ "objc2-core-graphics",
++ "objc2-image-io",
++ "windows",
++]
++
+ [[package]]
+ name = "os_pipe"
+ version = "1.2.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index 3f44e69510308c47aaef3305c9ed9d3232ed928e..884fb326399af608abe990a937c04151f1c21be0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -76,6 +76,8 @@ craft-image-codecs = { version = "0.1.0", git = "https://github.com/storytold/cr
+ # Shared OMF Bento container; its object model stays in FilmCraft.
+ craft-aaf = { path = "vendor/craft-aaf" }
+ filmvisor-ac3 = { path = "vendor/ac3" }
++# HEIC, AVIF and camera raw pictures through the operating system's decoders.
++os-still = { path = "vendor/os-still" }
+ craft-cfb = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "52b9746cbc2f5e2952f63bedda247643cd0614fa" }
+ craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "52b9746cbc2f5e2952f63bedda247643cd0614fa" }
+ # Transcript export: Word documents, and the package of Hangul ones.
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index b3804504725f5261592beea5541267d09a37514b..82abe3d8b47e791928ef942d307f11a755ec1541 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1215,6 +1215,16 @@ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+     silent.into_iter().map(|(_, why)| why).collect()
+ }
+ 
++/// The raw photos among `ids` that show only the preview their camera saved in them.
++fn camera_previews(s: &Session, ids: &[u64]) -> Vec<String> {
++    use filmcraft_media::still::system::{CAMERA_PREVIEW, PREVIEW_ONLY};
++    let items = ids.iter().filter_map(|i| s.project.item(ItemId(*i)));
++    items
++        .filter(|item| item.as_media().and_then(|m| m.info.video.as_ref()).is_some_and(|v| v.codec.ends_with(CAMERA_PREVIEW)))
++        .map(|item| format!("{}: {PREVIEW_ONLY}", item.name))
++        .collect()
++}
++
+ /// `file.import` of a file whose FFmpeg copy is there now, one undo step.
+ pub(crate) fn import_converted(s: &mut Session, path: String, bin: Option<filmcraft_project::BinId>) -> Result<Value> {
+     let label = import_label(std::slice::from_ref(&path));
+@@ -1311,6 +1321,7 @@ fn import_paths(
+         return Err(EngineError::Other(errors.join("; ")));
+     }
+     errors.extend(silent_imports(s, &ids));
++    errors.extend(camera_previews(s, &ids));
+     // Project Settings ▸ Ingest: copy / transcode / create proxies
+     // (image sequences are many files: ingest copies and transcodes single files only)
+     let item_ids: Vec<ItemId> = ids.iter().filter(|i| !image_sequences.iter().any(|q| q["item"].as_u64() == Some(**i))).map(|i| ItemId(*i)).collect();
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index bf265791f26ef4ee4cbc59010e623387c36bc4fd..9b86ed14eda293fcd7e75a03011ca4d330fedab1 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -76,7 +76,10 @@ pub fn may_help(status: &OfflineStatus) -> bool {
+ 
+ /// Why `path` can't be linked, which `e` says; its copy, if FFmpeg can make one, is asked for.
+ pub(crate) fn unlinkable(s: &Session, path: &str, e: &MediaError) -> String {
+-    let converting = matches!(e, MediaError::Unsupported(_)) && s.media.open_file(path, &*s.services).is_err() && s.media.bridge().is_some_and(|b| b.want_again(path));
++    let converting = filmcraft_media::is_movie_or_sound(Path::new(path))
++        && matches!(e, MediaError::Unsupported(_))
++        && s.media.open_file(path, &*s.services).is_err()
++        && s.media.bridge().is_some_and(|b| b.want_again(path));
+     format!("{e}{}", if converting { "; FFmpeg is converting it: link it again once that is done" } else { "" })
+ }
+ 
+@@ -633,9 +636,12 @@ pub(crate) fn on_its_way(s: &mut Session, path: &str, reason: String) -> bool {
+ /// Import the file at `path`, which didn't import, into `bin` once its copy is there; false when no copy
+ /// is going to be.
+ pub(crate) fn import_when_ready(s: &mut Session, path: &str, bin: Option<BinId>) -> bool {
++    if !filmcraft_media::is_movie_or_sound(Path::new(path)) {
++        return false;
++    }
+     // a file that opens was refused for what it is, not for want of a reader
+     let Err(MediaError::Unsupported(reason)) = s.media.open_file(path, &*s.services) else { return false };
+-    if !filmcraft_media::is_movie_or_sound(Path::new(path)) || !on_its_way(s, path, reason) {
++    if !on_its_way(s, path, reason) {
+         return false;
+     }
+     let Some(copy) = s.media.bridge().and_then(|b| b.copy_now(path)) else { return false };
+diff --git a/crates/engine/src/image_sequence_tests.rs b/crates/engine/src/image_sequence_tests.rs
+index b9f1533c4f957e610815393e1d74f114b91dea5a..796123e438587d7b09b5379f5acfb64cb18d153d 100644
+--- a/crates/engine/src/image_sequence_tests.rs
++++ b/crates/engine/src/image_sequence_tests.rs
+@@ -235,8 +235,8 @@ fn import_image_sequences_setting_detects_a_numbered_still() {
+ }
+ 
+ /// A project saved with a numbered folder of DNG frames and its Source Settings, by a version that
+-/// develops camera raw: it opens with the slate in the item's place, says which format it is, and
+-/// saves again with the settings it came with.
++/// develops camera raw: one whose frames the system can't open has the slate in the item's place and
++/// says why, and the project saves again with the settings it came with.
+ #[test]
+ fn a_project_with_camera_raw_footage_opens_and_keeps_its_settings() {
+     use filmcraft_media::raw::RawSettings;
+@@ -262,11 +262,12 @@ fn a_project_with_camera_raw_footage_opens_and_keeps_its_settings() {
+     let slate = s.media.source_for(&s.project, id, &*s.services).unwrap();
+     assert!(slate.is_offline_slate());
+     let status = s.media.offline_status(id).expect("the item says why it shows the slate");
+-    assert!(status.error.contains("camera raw files are not supported"), "{}", status.error);
++    let says_why = |e: &str| filmcraft_media::still::system::TEXTS.iter().any(|text| e.contains(text));
++    assert!(says_why(&status.error), "{}", status.error);
+     // importing such a file, on its own or as a sequence, is refused with the same reason
+     for params in [json!({"paths": [dng]}), json!({"paths": [dng], "imageSequence": true})] {
+         let e = s.execute("file.import", params).unwrap_err().to_string();
+-        assert!(e.contains("camera raw files are not supported"), "{e}");
++        assert!(says_why(&e), "{e}");
+     }
+ }
+ 
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 8c5d9bec4722066f1153f117bc4aadcb25910460..ec9bf57ad50324e3bdfa94eacec86b7538581989 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -76,6 +76,7 @@ pub mod speech_models;
+ pub mod stabilizer;
+ pub mod still_migration;
+ pub mod sync;
++pub mod system_photos;
+ pub mod transcript;
+ pub mod transcript_cache;
+ pub mod transcript_export;
+@@ -2019,6 +2020,8 @@ mod still_migration_tests;
+ #[cfg(test)]
+ mod stored_paths_tests;
+ #[cfg(test)]
++mod system_photos_tests;
++#[cfg(test)]
+ mod tests;
+ #[cfg(test)]
+ mod timeline_move_tests;
+diff --git a/crates/engine/src/media_browser.rs b/crates/engine/src/media_browser.rs
+index 91cce69ffe119a027eb170a448838384bbad2443..54c27dc83a248baec875ba99af7e24333f92390c 100644
+--- a/crates/engine/src/media_browser.rs
++++ b/crates/engine/src/media_browser.rs
+@@ -559,7 +559,8 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
+     Ok(serde_json::to_value(&s.prefs.media_browser).unwrap_or_default())
+ }
+ 
+-fn paths_p(s: &Session, p: &Value) -> Vec<String> {
++/// The files a command names, or the browser's selection.
++pub fn paths_p(s: &Session, p: &Value) -> Vec<String> {
+     match p.get("paths").and_then(Value::as_array) {
+         Some(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+         None => str_p(p, "path").map(|x| vec![x.to_string()]).unwrap_or_else(|| s.browser.selection.clone()),
+@@ -629,6 +630,24 @@ fn walk_folder(
+     (!folder.files.is_empty() || !folder.subs.is_empty()).then_some(folder)
+ }
+ 
++/// The files an import of `paths` takes: those of a folder in place of the folder.
++pub(crate) fn files_of(services: &dyn Services, paths: &[String]) -> Vec<String> {
++    let mut budget = FOLDER_IMPORT_MAX_FOLDERS;
++    let mut files = Vec::new();
++    for path in paths {
++        if kind_of(path).is_some() || !matches!(services.list_entries(path), Some(Ok(_))) {
++            files.push(path.clone());
++            continue;
++        }
++        let mut folders = Vec::from_iter(walk_folder(services, path, 0, &mut budget, &mut Vec::new(), &mut 0, false));
++        while let Some(folder) = folders.pop() {
++            files.extend(folder.files);
++            folders.extend(folder.subs);
++        }
++    }
++    files
++}
++
+ /// Add a `file.import` result to the merged one: arrays add up, other values (the Ingest result)
+ /// are listed.
+ fn merge_import(out: &mut serde_json::Map<String, Value>, r: Value) {
+diff --git a/crates/engine/src/paste_media.rs b/crates/engine/src/paste_media.rs
+index 1c59f53bef86ad8ed9b20466b3017e08982550e8..e8888d0519b80274eab06a93b14e9539e133f5d8 100644
+--- a/crates/engine/src/paste_media.rs
++++ b/crates/engine/src/paste_media.rs
+@@ -60,6 +60,7 @@ fn paste_media(s: &mut Session, p: &Value) -> Result<Value> {
+     let label = if insert { "Paste Insert" } else { "Paste" };
+     let mut result = s.one_undo_step(label, |s| import_and_place(s, &paths, u64_p(p, "bin").map(BinId), place, insert))?;
+     if !skipped.is_empty() {
++        skipped.extend(result["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+         result["errors"] = json!(skipped);
+     }
+     Ok(result)
+@@ -72,8 +73,16 @@ fn import_and_place(s: &mut Session, paths: &[String], bin: Option<BinId>, place
+     }
+     let imported = s.execute("file.import", import)?;
+     let items: Vec<ItemId> = imported["items"].as_array().map(|a| a.iter().filter_map(Value::as_u64).map(ItemId).collect()).unwrap_or_default();
++    // what didn't come in, or not whole
++    let result = |clips: &[ClipId]| {
++        let mut r = json!({"items": items.iter().map(|i| i.0).collect::<Vec<_>>(), "clips": clips.iter().map(|c| c.0).collect::<Vec<_>>()});
++        if let Some(errors) = imported["errors"].as_array().filter(|e| !e.is_empty()) {
++            r["errors"] = json!(errors);
++        }
++        r
++    };
+     if !place {
+-        return Ok(json!({"items": items.iter().map(|i| i.0).collect::<Vec<_>>(), "clips": []}));
++        return Ok(result(&[]));
+     }
+     let mut at = s.playhead();
+     let mut clips: Vec<ClipId> = Vec::new();
+@@ -98,7 +107,7 @@ fn import_and_place(s: &mut Session, paths: &[String], bin: Option<BinId>, place
+     // the playhead goes to the end of what was pasted, as after Paste
+     s.set_playhead(at);
+     s.state.selection = clips.clone();
+-    Ok(json!({"items": items.iter().map(|i| i.0).collect::<Vec<_>>(), "clips": clips.iter().map(|c| c.0).collect::<Vec<_>>()}))
++    Ok(result(&clips))
+ }
+ 
+ /// The first unlocked track of `kind` from the targeted one outward with nothing in `start..end`.
+diff --git a/crates/engine/src/system_photos.rs b/crates/engine/src/system_photos.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..98e5cffb0a4818a5b04bd55aa45031660cf16a72
+--- /dev/null
++++ b/crates/engine/src/system_photos.rs
+@@ -0,0 +1,79 @@
++//! Photos the operating system decodes ([`filmcraft_media::still::system`]), opened on a job's thread before the window
++//! runs what imports them: a large raw file takes the system a second or more. Commands themselves stay as they are,
++//! so a script or an agent that imports a photo gets its item back.
++
++use std::sync::atomic::Ordering;
++use std::sync::{Arc, Mutex, PoisonError};
++
++use filmcraft_media::reader::{HEAD_LEN, read_range};
++use filmcraft_media::still::system::{Ahead, MAX_BYTES, may_open};
++
++use crate::{Services, Session};
++
++pub const JOB_LABEL: &str = "Opening photos";
++
++/// Photos under way.
++pub struct Opening {
++    job: u64,
++    epoch: u64,
++    photos: Arc<Mutex<Ahead>>,
++}
++
++/// Start opening the photos among `paths` (files, and folders whose files an import takes), or with `sequence` only the
++/// first, as an image sequence opens no more; None when no file among them is one.
++pub fn open_ahead(s: &mut Session, paths: &[String], sequence: bool) -> Option<Opening> {
++    if cfg!(target_arch = "wasm32") {
++        return None;
++    }
++    let mut files = crate::media_browser::files_of(&*s.services, paths);
++    files.retain(|path| is_photo(&*s.services, path));
++    if sequence {
++        files.truncate(1);
++    }
++    if files.is_empty() {
++        return None;
++    }
++    let id = s.next_job_id();
++    let job = crate::Job::new(id, JOB_LABEL.into(), crate::JobKind::Other);
++    job.progress.total.store(files.len() as u64, Ordering::Relaxed);
++    let photos = Arc::new(Mutex::new(Ahead::default()));
++    let (progress, result, services, opened) = (job.progress.clone(), job.result.clone(), s.services.clone(), photos.clone());
++    let run = crate::export_tools::guard_job(progress.clone(), result.clone(), move || {
++        for path in files.iter().take_while(|_| !progress.cancel.load(Ordering::Relaxed)) {
++            // the import says why a file can't be read
++            if let Ok(bytes) = services.read_file_bounded(path, MAX_BYTES as u64) {
++                opened.lock().unwrap_or_else(PoisonError::into_inner).open(&crate::media_pool::file_name(path), &bytes);
++            }
++            progress.done.fetch_add(1, Ordering::Relaxed);
++        }
++        *result.lock().unwrap_or_else(PoisonError::into_inner) =
++            Some(if progress.cancel.load(Ordering::Relaxed) { Err("cancelled".into()) } else { Ok(Default::default()) });
++        progress.finished.store(true, Ordering::Release);
++    });
++    s.jobs.push(job);
++    // a thread that can't start fails the job, which leaves the photos to the import
++    let _ = crate::export_tools::spawn_job(s, id, "filmcraft-photos", run);
++    Some(Opening { job: id, epoch: s.document_epoch, photos })
++}
++
++/// Whether `path` has an image's name and may be a photo of the system's.
++fn is_photo(services: &dyn Services, path: &str) -> bool {
++    crate::media_browser::kind_of(path) == Some("image")
++        && services.reader(path).and_then(Result::ok).is_some_and(|r| read_range(&*r, 0, HEAD_LEN).is_ok_and(|head| may_open(path, &head)))
++}
++
++impl Opening {
++    fn job<'a>(&self, s: &'a Session) -> Option<&'a crate::Job> {
++        s.jobs.iter().find(|j| j.id == self.job)
++    }
++
++    pub fn is_over(&self, s: &Session) -> bool {
++        self.job(s).is_none_or(|j| j.progress.finished.load(Ordering::Acquire))
++    }
++
++    /// The photos, for what waited for them; None when they were cancelled or another project is open now.
++    pub fn finish(self, s: &Session) -> Option<Ahead> {
++        let cancelled = self.job(s).is_some_and(|j| j.progress.cancel.load(Ordering::Relaxed));
++        (!cancelled && self.epoch == s.document_epoch).then(|| std::mem::take(&mut *self.photos.lock().unwrap_or_else(PoisonError::into_inner)))
++    }
++}
+diff --git a/crates/engine/src/system_photos_tests.rs b/crates/engine/src/system_photos_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2a72c74d6e48723bf45223b1e7f00529ee22c5c
+--- /dev/null
++++ b/crates/engine/src/system_photos_tests.rs
+@@ -0,0 +1,102 @@
++use std::sync::atomic::Ordering;
++use std::time::Duration;
++
++use filmcraft_media::still::system::{CAMERA_PREVIEW, PREVIEW_ONLY};
++use serde_json::json;
++
++use crate::Session;
++use crate::media_test_util::tmp_dir;
++use crate::system_photos::{JOB_LABEL, Opening, open_ahead};
++
++/// A raw file of a camera no system knows, with a JPEG of its preview in it.
++fn raw_file() -> Vec<u8> {
++    let mut raf = b"FUJIFILMCCD-RAW 0201".to_vec();
++    raf.resize(200, 0);
++    let mut jpeg = std::io::Cursor::new(Vec::new());
++    image::RgbImage::from_pixel(96, 64, image::Rgb([0, 200, 0])).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
++    raf.extend(jpeg.into_inner());
++    raf
++}
++
++fn wait(s: &Session, opening: &Opening) {
++    let t0 = std::time::Instant::now();
++    while !opening.is_over(s) {
++        assert!(t0.elapsed() < Duration::from_secs(60), "the photos didn't open");
++        std::thread::sleep(Duration::from_millis(5));
++    }
++}
++
++/// The photos of a chosen folder open on a job's thread, and the import after them takes them as they are.
++#[test]
++fn photos_open_ahead_of_their_import() {
++    let dir = tmp_dir("system-photos");
++    let sub = dir.join("day one");
++    std::fs::create_dir_all(&sub).unwrap();
++    let (photo, deeper, picture) = (dir.join("a.raf"), sub.join("b.RAF"), dir.join("c.png"));
++    std::fs::write(&photo, raw_file()).unwrap();
++    std::fs::write(&deeper, [raw_file(), vec![0]].concat()).unwrap();
++    image::RgbImage::new(4, 4).save(&picture).unwrap();
++    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
++
++    let mut s = Session::default();
++    assert!(open_ahead(&mut s, &[path(&picture), path(&dir.join("gone.raf"))], false).is_none());
++    assert!(s.jobs.is_empty());
++
++    let opening = open_ahead(&mut s, &[path(&dir)], false).expect("two photos");
++    assert_eq!((s.jobs[0].label.as_str(), s.jobs[0].progress.total.load(Ordering::Relaxed)), (JOB_LABEL, 2));
++    wait(&s, &opening);
++    // known by their bytes, so the import finds them opened wherever the file is now
++    let ahead = opening.finish(&s).expect("not cancelled");
++    assert_eq!(ahead.count(), 2);
++    let r = ahead.with(|| s.execute("file.import", json!({"paths": [path(&photo)]}))).unwrap();
++    let codec = |s: &Session, id: &serde_json::Value| {
++        let item = s.project.item(filmcraft_project::ItemId(id.as_u64().unwrap())).unwrap();
++        item.as_media().unwrap().info.video.clone().unwrap().codec
++    };
++    assert_eq!(codec(&s, &r["items"][0]), format!("RAF {CAMERA_PREVIEW}"));
++    assert_eq!(r["errors"], json!([format!("a.raf: {PREVIEW_ONLY}")]));
++
++    // the first frame is all an image sequence opens
++    let one = open_ahead(&mut s, &[path(&dir)], true).expect("a photo");
++    assert_eq!(s.jobs.last().unwrap().progress.total.load(Ordering::Relaxed), 1);
++    wait(&s, &one);
++    // what waited for them belongs to the project that was open
++    s.execute("file.newProject", json!({"force": true})).unwrap();
++    assert!(one.finish(&s).is_none());
++
++    let cancelled = open_ahead(&mut s, &[path(&photo)], false).expect("a photo");
++    s.jobs.last().unwrap().progress.cancel.store(true, Ordering::Relaxed);
++    wait(&s, &cancelled);
++    assert!(cancelled.finish(&s).is_none());
++}
++
++/// HEIC and AVIF on the timeline and out again as a picture, with the system's own decoders: Windows needs its image
++/// extensions, so this runs with `cargo test -- --ignored`.
++#[cfg(any(windows, target_os = "macos"))]
++#[test]
++#[ignore = "needs the system's HEIF, HEVC and AV1 image decoders"]
++fn the_systems_photos_reach_the_timeline() {
++    let dir = tmp_dir("system-photos-timeline");
++    let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/os-still/testdata");
++    let mut s = Session::default();
++    // the quarters of each picture, which the HEIC's file turns
++    let [r, g, b, w] = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
++    for (name, size, corners) in [("rotated-p3.heic", (480, 640), [g, w, r, b]), ("quad.avif", (640, 480), [r, g, b, w])] {
++        let file = dir.join(name);
++        std::fs::copy(samples.join(name), &file).unwrap();
++        let r = s.execute("file.import", json!({"paths": [file.to_string_lossy()]})).unwrap();
++        assert_eq!(r["errors"], json!([]));
++        s.execute("file.newSequence", json!({"fromItem": r["items"][0]})).unwrap();
++        let seq = s.active_sequence().unwrap();
++        assert_eq!((seq.settings.width, seq.settings.height), size, "{name}");
++        assert_eq!(seq.video_tracks[0].items.len(), 1, "{name}");
++        let out = dir.join(format!("{name}.png"));
++        s.execute("file.exportFrame", json!({"path": out.to_string_lossy()})).unwrap();
++        let shown = image::open(&out).unwrap().to_rgb8();
++        assert_eq!(shown.dimensions(), size, "{name}");
++        for ((x, y), want) in [(1, 1), (3, 1), (1, 3), (3, 3)].into_iter().zip(corners) {
++            let got = shown.get_pixel(size.0 * x / 4, size.1 * y / 4).0;
++            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 16), "{name} {x} {y}: {got:?}");
++        }
++    }
++}
+diff --git a/crates/media/Cargo.toml b/crates/media/Cargo.toml
+index aa8d461411dba598e128045f9bc227bb14d17296..1f45255d519bbd163119efd6f8acee1155a325e3 100644
+--- a/crates/media/Cargo.toml
++++ b/crates/media/Cargo.toml
+@@ -26,6 +26,7 @@ craft-audio = { workspace = true, features = ["pcm-encode"] }
+ craft-media = { workspace = true, features = ["serde"] }
+ craft-media-source = { workspace = true }
+ craft-dpx = { workspace = true }
++os-still = { workspace = true }
+ rayon = { workspace = true }
+ serde = { workspace = true }
+ thiserror = { workspace = true }
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index d081d85f9f1bb161e4f2814f8ef29951dafad545..edc1556577db2ecc5102b6c414c7faf1655e7a21 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -331,7 +331,13 @@ pub fn clean_reel(raw: &str) -> Option<String> {
+ pub type SharedSource = Arc<dyn MediaSource>;
+ 
+ /// File extensions we recognise at import (the media browser filters on these).
+-pub const STILL_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "dpx", "hdr", "psd", "pcraft"];
++#[rustfmt::skip]
++pub const STILL_EXTENSIONS: &[&str] = &[
++    "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "dpx", "hdr", "psd", "pcraft",
++    // the operating system's ([`still::system`])
++    "heic", "heif", "avif",
++    "3fr", "arw", "cr2", "cr3", "crw", "dng", "erf", "fff", "mef", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw",
++];
+ pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "wave", "bwf", "aif", "aiff", "mp3", "mp2", "m4a", "aac", "ac3", "flac", "ogg"];
+ pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi", "mxf", "m2v", "m1v", "mpv", "3gp", "y4m"];
+ 
+@@ -403,9 +409,13 @@ pub(crate) fn unrecognised(name: &str) -> MediaError {
+ pub type Opener = fn(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>>;
+ 
+ /// Open media from bytes, trying `extra` openers first, then the built-in ones (WAV, animated
+-/// images, stills). Pictures this build refuses by name never reach an opener.
++/// images, stills). Pictures this build refuses by name, and those the operating system opens,
++/// never reach an opener.
+ pub fn open_bytes(name: &str, bytes: Arc<[u8]>, extra: &[Opener]) -> Result<SharedSource> {
+     still::refused::check(name, &bytes)?;
++    if still::system::sniff(&bytes) {
++        return Ok(Arc::new(still::StillSource::decode(name, &bytes)?));
++    }
+     for o in extra {
+         if let Some(r) = o(name, bytes.clone()) {
+             return r;
+diff --git a/crates/media/src/raw.rs b/crates/media/src/raw.rs
+index 23836ac8bd6f1221bae1600e84d22bd63b580fcd..ea4826ae8029442206bebcecd1bb5f095dbbf1dc 100644
+--- a/crates/media/src/raw.rs
++++ b/crates/media/src/raw.rs
+@@ -1,5 +1,5 @@
+-//! The camera raw settings a project may hold. This build develops no camera raw files
+-//! (`still::refused` refuses them); the settings stay in the item
++//! The camera raw settings a project may hold. This build develops no camera raw files itself: the
++//! operating system does ([`crate::still::system`]), without these settings. They stay in the item
+ //! (`Interpretation::raw`), so a project saved with them opens and saves without losing them.
+ 
+ use serde::{Deserialize, Serialize};
+diff --git a/crates/media/src/reader.rs b/crates/media/src/reader.rs
+index 8999dc2669ed9fc07484dfb960f65fa76df89024..1f85a833008791566ba71c950dc9f1763fed6119 100644
+--- a/crates/media/src/reader.rs
++++ b/crates/media/src/reader.rs
+@@ -339,7 +339,8 @@ pub fn open_reader(name: &str, reader: SharedReader, reader_openers: &[ReaderOpe
+ pub fn open_reader_within(name: &str, reader: SharedReader, reader_openers: &[ReaderOpener], extra: &[Opener], max_whole: u64) -> Result<SharedSource> {
+     let head = read_range(&*reader, 0, HEAD_LEN).map_err(|e| MediaError::Io(format!("{name}: {e}")))?;
+     crate::still::refused::check(name, &head)?;
+-    for o in reader_openers {
++    let of_the_system = crate::still::system::sniff(&head);
++    for o in reader_openers.iter().filter(|_| !of_the_system) {
+         if let Some(r) = o(name, &head, &reader) {
+             return r;
+         }
+@@ -350,6 +351,8 @@ pub fn open_reader_within(name: &str, reader: SharedReader, reader_openers: &[Re
+     if crate::unsupported_format(name.as_ref()).is_some() {
+         return Err(crate::unrecognised(name));
+     }
++    // the system is given no larger picture, so there is no use in reading one
++    let max_whole = if of_the_system { max_whole.min(crate::still::system::MAX_BYTES as u64) } else { max_whole };
+     if reader.len() > max_whole {
+         return Err(MediaError::Unsupported(format!("{name}: no streaming reader for this format, and it is too large to read whole here")));
+     }
+diff --git a/crates/media/src/sequence.rs b/crates/media/src/sequence.rs
+index 5dcdee7dd200c2c09168728b7c78e00f40329f0c..ddeee2668a91eafb337558700bca4715f33a272b 100644
+--- a/crates/media/src/sequence.rs
++++ b/crates/media/src/sequence.rs
+@@ -3,10 +3,10 @@
+ //! - [`Numbered`] splits a file name around its last run of digits; [`sequence_frames`] lists the
+ //!   frames from the chosen file's number up to the highest number present (gaps are `None`).
+ //! - [`ImageSequenceSource`] decodes frames on demand through a [`FrameLoader`] (the host's file
+-//!   access) with the still decoders (PNG, JPEG, TIFF, BMP, WebP, GIF, Targa, DPX; Radiance HDR as
+-//!   linear float frames), keeps recently used frames in a byte-budgeted [`FrameCache`], and shows
+-//!   the nearest earlier frame for a missing or undecodable one (the nearest later frame before the
+-//!   first).
++//!   access) with the still decoders (PNG, JPEG, TIFF, BMP, WebP, GIF, Targa, DPX, CinemaDNG through
++//!   the operating system; Radiance HDR as linear float frames), keeps recently used frames in a
++//!   byte-budgeted [`FrameCache`], and shows the nearest earlier frame for a missing or undecodable
++//!   one (the nearest later frame before the first).
+ //! - The caller gives the playback rate: an explicit one, or its Indeterminate Media Timebase.
+ 
+ use std::sync::Arc;
+@@ -137,7 +137,7 @@ impl ImageSequenceSource {
+         let bytes = loader(&first).map_err(|e| {
+             if e.kind() == std::io::ErrorKind::NotFound { MediaError::Offline(format!("{first}: {e}")) } else { MediaError::Io(format!("{first}: {e}")) }
+         })?;
+-        let (frame, has_alpha, pixel_format) = decode_frame(&first, &bytes)?;
++        let (frame, has_alpha, pixel_format, camera_preview) = decode_frame(&first, &bytes)?;
+         let (w, h) = (frame.width, frame.height);
+         let ext = first.rsplit('.').next().unwrap_or("image").to_ascii_uppercase();
+         let n = frames.len() as i64;
+@@ -150,7 +150,7 @@ impl ImageSequenceSource {
+                 height: h,
+                 frame_rate: rate,
+                 par: (1, 1),
+-                codec: format!("{ext} sequence"),
++                codec: if camera_preview { format!("{ext} sequence {}", crate::still::system::CAMERA_PREVIEW) } else { format!("{ext} sequence") },
+                 pixel_format,
+                 color: frame.color,
+                 has_alpha,
+@@ -223,16 +223,16 @@ impl MediaSource for ImageSequenceSource {
+ }
+ 
+ /// Decode one frame file: Radiance HDR as linear floats, every other format through the still
+-/// decoders as RGBA8. Returns the frame, whether it has alpha, and its pixel format for the media
+-/// info.
+-fn decode_frame(name: &str, bytes: &[u8]) -> Result<(VideoFrame, bool, String)> {
++/// decoders as RGBA8. Returns the frame, whether it has alpha, its pixel format for the media
++/// info, and whether it is only a camera's preview.
++fn decode_frame(name: &str, bytes: &[u8]) -> Result<(VideoFrame, bool, String, bool)> {
+     if crate::still::hdr::sniff(bytes) {
+         let frame = crate::still::hdr::decode(name, bytes)?;
+-        return Ok((frame, false, "RGB 32-bit float (RGBE)".to_string()));
++        return Ok((frame, false, "RGB 32-bit float (RGBE)".to_string(), false));
+     }
+-    let img = crate::still::decode_raster(name, bytes)?;
++    let (img, camera_preview) = crate::still::decode_raster_or_preview(name, bytes)?;
+     let pixel_format = if img.has_alpha { "RGBA 8-bit" } else { "RGB 8-bit" }.to_string();
+-    Ok((VideoFrame::rgba8(img.width, img.height, img.rgba), img.has_alpha, pixel_format))
++    Ok((VideoFrame::rgba8(img.width, img.height, img.rgba), img.has_alpha, pixel_format, camera_preview))
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/media/src/still.rs b/crates/media/src/still.rs
+index 650e5c73ff38dfed2a5ead33ca004c4ad095fe4d..5934beeb10250446306ddc9ac00570a256858fa9 100644
+--- a/crates/media/src/still.rs
++++ b/crates/media/src/still.rs
+@@ -1,7 +1,7 @@
+ //! Still images (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, DPX, Radiance HDR, PSD, PhotoCraft) as media
+ //! sources. Animated PNG and GIF files open as movies instead ([`crate::animated`]); here they would
+-//! show their first frame. OpenEXR, camera raw, AVIF, HEIF and JPEG XL are refused by name
+-//! (`refused`).
++//! show their first frame. HEIC, AVIF and camera raw pictures are opened by the operating system
++//! ([`system`]); OpenEXR and JPEG XL are refused by name (`refused`).
+ //!
+ //! JPEG, PNG, WebP and TIFF stills (including the uncompressed / PackBits YCbCr TIFFs read by our
+ //! own decoder) are turned upright by their EXIF Orientation (a phone photo stored sideways
+@@ -21,6 +21,7 @@ pub mod hdr;
+ mod pcraft;
+ pub mod psd;
+ pub(crate) mod refused;
++pub mod system;
+ mod ycbcr_tiff;
+ 
+ /// Default still duration (Premiere's preference default is 5 seconds).
+@@ -57,7 +58,19 @@ pub struct Raster {
+ 
+ /// Decode a still image file. Targa and PhotoCraft bundles also use the file name.
+ pub fn decode_raster(name: &str, bytes: &[u8]) -> Result<Raster> {
++    decode_raster_or_preview(name, bytes).map(|(raster, _)| raster)
++}
++
++/// [`decode_raster`], and whether the picture is only the preview a camera saved in its raw file ([`system`]).
++pub(crate) fn decode_raster_or_preview(name: &str, bytes: &[u8]) -> Result<(Raster, bool)> {
+     refused::check(name, bytes)?;
++    match system::format(bytes) {
++        Some(format) => system::decode(name, bytes, format),
++        None => decode_own(name, bytes).map(|raster| (raster, false)),
++    }
++}
++
++fn decode_own(name: &str, bytes: &[u8]) -> Result<Raster> {
+     if crate::dpx::sniff(bytes) {
+         return crate::dpx::decode(name, bytes);
+     }
+@@ -120,9 +133,10 @@ fn transposes(orientation: Orientation) -> bool {
+ /// resolution line only its decoder reads. An HDR picture is never turned by its
+ /// decoder, so its stored size is the size an import recorded; skipping it here can
+ /// only miss a file that changed size on disk after it was imported. PhotoCraft's dimensions
+-/// come from its embedded PNG, which requires opening the bundle.
++/// come from its embedded PNG, which requires opening the bundle, and only the operating system
++/// knows the size of the pictures it opens.
+ pub fn probe_geometry(name: &str, bytes: &[u8]) -> Option<(u32, u32, Orientation)> {
+-    if hdr::sniff(bytes) || pcraft::sniff(name, bytes) || refused::format_name(bytes).is_some() {
++    if hdr::sniff(bytes) || pcraft::sniff(name, bytes) || refused::format_name(bytes).is_some() || system::sniff(bytes) {
+         return None;
+     }
+     if crate::dpx::sniff(bytes) {
+@@ -213,7 +227,7 @@ pub fn probe_geometry_reader(name: &str, r: &dyn crate::ByteReader) -> Option<(u
+ 
+     let mut prefix = vec![0u8; SNIFF_MAX as usize];
+     r.read_at(0, &mut prefix).ok()?;
+-    if hdr::sniff(&prefix) || pcraft::sniff(name, &prefix) || refused::format_name(&prefix).is_some() {
++    if hdr::sniff(&prefix) || pcraft::sniff(name, &prefix) || refused::format_name(&prefix).is_some() || system::sniff(&prefix) {
+         return None;
+     }
+     if crate::dpx::sniff(&prefix) || crate::tga::sniff(name, &prefix) || psd::sniff(&prefix) || ycbcr_tiff::sniff(&prefix) {
+@@ -251,8 +265,12 @@ impl StillSource {
+         if hdr::sniff(bytes) {
+             return hdr::still(name, bytes);
+         }
+-        let r = decode_raster(name, bytes)?;
+-        Ok(Self::from_rgba(name, r.width, r.height, r.rgba, r.has_alpha, bytes.len() as u64).with_orientation(r.orientation))
++        let (r, camera_preview) = decode_raster_or_preview(name, bytes)?;
++        let mut still = Self::from_rgba(name, r.width, r.height, r.rgba, r.has_alpha, bytes.len() as u64).with_orientation(r.orientation);
++        if let Some(video) = still.info.video.as_mut().filter(|_| camera_preview) {
++            video.codec = format!("{} {}", video.codec, system::CAMERA_PREVIEW);
++        }
++        Ok(still)
+     }
+ 
+     /// Record the orientation the decoder applied; `from_rgba` pictures are already
+diff --git a/crates/media/src/still/refused.rs b/crates/media/src/still/refused.rs
+index 122582add09f0fd03a5e2ac6c979c5d78c83829f..721c924e74d3a02ae157ae8e2d40068c64972214 100644
+--- a/crates/media/src/still/refused.rs
++++ b/crates/media/src/still/refused.rs
+@@ -1,21 +1,11 @@
+-//! Picture formats this build recognises only to refuse them by name: OpenEXR, camera raw (DNG, CinemaDNG and the
+-//! camera makers' own formats), AVIF, HEIF and JPEG XL.
+-//!
+-//! The check runs before every opener. Most raw files are TIFFs, whose small preview would open in place of the
+-//! picture, and the MP4 opener takes any file that starts with an `ftyp` box, an AVIF or HEIF picture's too.
+-
+-use craft_image_codecs::ftyp_brands;
+-use craft_tiff_ycbcr::{Tiff, tags};
++//! Picture formats this build recognises only to refuse them by name: OpenEXR and JPEG XL. The check runs before every
++//! opener.
+ 
+ use crate::{MediaError, Result};
+ 
+ /// The file extensions of these formats, lower case. No picker lists them. A numbered file of one still names an image
+ /// sequence ([`crate::sequence::Numbered`]), so a project saved with one says why it doesn't open.
+-#[rustfmt::skip]
+-pub const EXTENSIONS: &[&str] = &[
+-    "exr", "avif", "heic", "heif", "jxl",
+-    "3fr", "arw", "cr2", "cr3", "crw", "dng", "erf", "fff", "mef", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw",
+-];
++pub const EXTENSIONS: &[&str] = &["exr", "jxl"];
+ 
+ /// Refuse `bytes` (the file `name`, or its first part) when they start like one of these formats.
+ pub fn check(name: &str, bytes: &[u8]) -> Result<()> {
+@@ -34,91 +24,21 @@ pub(super) fn format_name(bytes: &[u8]) -> Option<&'static str> {
+     if bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+         return Some("JPEG XL");
+     }
+-    if is_camera_raw(bytes) {
+-        return Some("camera raw");
+-    }
+-    iso_picture(&bytes[..bytes.len().min(crate::reader::HEAD_LEN)])
+-}
+-
+-/// AVIF or HEIF, by the brands of a leading `ftyp` box. The major brand decides that the file is a picture: a movie may
+-/// name a picture brand among its compatible ones.
+-fn iso_picture(head: &[u8]) -> Option<&'static str> {
+-    let mut brands = ftyp_brands(head);
+-    if !matches!(brands.clone().next()?, b"avif" | b"avis" | b"mif1" | b"msf1" | b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx") {
+-        return None;
+-    }
+-    Some(if brands.any(|b| matches!(b, b"avif" | b"avis")) { "AVIF" } else { "HEIF" })
+-}
+-
+-/// Whether `bytes` are a camera raw file: a maker's signature, or a TIFF that is a DNG or holds a sensor mosaic.
+-fn is_camera_raw(bytes: &[u8]) -> bool {
+-    let signature = bytes.get(4..12) == Some(b"ftypcrx ")
+-        || [&b"FUJIFILMCCD-RAW"[..], b"IIRO", b"IIRS", b"MMOR", b"IIU\0", b"\0MRM", b"FOVb"].iter().any(|m| bytes.starts_with(m))
+-        || ((bytes.starts_with(b"II") || bytes.starts_with(b"MM")) && bytes.get(6..14) == Some(b"HEAPCCDR"))
+-        // CR2: its first IFD is at 16, after "CR" and the version. An ordinary TIFF may have pixels at 8.
+-        || bytes.starts_with(b"II*\0\x10\0\0\0CR\x02");
+-    signature || (Tiff::sniff(bytes).is_some() && Tiff::parse(bytes).is_ok_and(|t| tiff_is_raw(&t)))
+-}
+-
+-fn tiff_is_raw(t: &Tiff) -> bool {
+-    t.ifds.first().is_some_and(|ifd0| ifd0.contains(tags::DNG_VERSION))
+-        || t.all_ifds().iter().any(|i| {
+-            i.u16(tags::PHOTOMETRIC) == Some(tags::photometric::CFA)
+-                // the makers' own compressions, which no ordinary TIFF uses
+-                || i.u16(tags::COMPRESSION).is_some_and(|c| matches!(c, 34713 | 32767 | 32769 | 32770 | 99 | 65535))
+-                // Sony's tone curve
+-                || i.contains(0x7010)
+-                || i.contains(tags::CFA_PATTERN_EP)
+-                || i.contains(tags::CFA_REPEAT_PATTERN_DIM)
+-        })
++    None
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use std::sync::Arc;
+ 
+-    use super::*;
+     use crate::sequence::{FrameLoader, ImageSequenceSource};
+ 
+-    /// A little-endian TIFF of one 2 × 2 RGB strip with `extra` SHORT or BYTE entries `(tag, type, value)`.
+-    fn tiff(extra: &[(u16, u16, u32)]) -> Vec<u8> {
+-        let mut entries = vec![(256, 3, 2), (257, 3, 2), (258, 3, 8), (259, 3, 1), (262, 3, 2), (273, 4, 0), (277, 3, 3), (278, 3, 2), (279, 4, 12)];
+-        for e in extra {
+-            entries.retain(|known: &(u16, u16, u32)| known.0 != e.0);
+-            entries.push(*e);
+-        }
+-        entries.sort_unstable();
+-        let strip = 8 + 2 + 12 * entries.len() as u32 + 4;
+-        let mut out = b"II*\0\x08\0\0\0".to_vec();
+-        out.extend((entries.len() as u16).to_le_bytes());
+-        for (tag, kind, value) in entries {
+-            out.extend(tag.to_le_bytes());
+-            out.extend(kind.to_le_bytes());
+-            out.extend(1u32.to_le_bytes());
+-            out.extend(if tag == 273 { strip } else { value }.to_le_bytes());
+-        }
+-        out.extend([0; 4]);
+-        out.extend([200; 12]);
+-        out
+-    }
+-
+     #[test]
+     fn refused_formats_are_named_wherever_they_open() {
+-        let cases: [(&str, Vec<u8>, &str); 13] = [
++        let cases: [(&str, Vec<u8>, &str); 3] = [
+             ("a_0001.exr", vec![0x76, 0x2f, 0x31, 0x01, 2, 0, 0, 0], "OpenEXR"),
+             ("a_0001.jxl", vec![0xff, 0x0a, 0, 0], "JPEG XL"),
+             ("a_0001.jxl", b"\0\0\0\x0cJXL \r\n\x87\n".to_vec(), "JPEG XL"),
+-            ("a_0001.avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1miaf".to_vec(), "AVIF"),
+-            ("a_0001.avif", b"\0\0\0\x18ftypmif1\0\0\0\0miafavif".to_vec(), "AVIF"),
+-            ("a_0001.avif", b"\0\0\0\x14ftypavis\0\0\0\0msf1".to_vec(), "AVIF"),
+-            ("a_0001.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1miaf".to_vec(), "HEIF"),
+-            ("a_0001.heic", b"\0\0\0\x14ftypmif1\0\0\0\0heic".to_vec(), "HEIF"),
+-            ("a_0001.cr3", b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom".to_vec(), "camera raw"),
+-            ("a_0001.raf", b"FUJIFILMCCD-RAW 0201".to_vec(), "camera raw"),
+-            // DNGVersion, a sensor mosaic, and a maker's compression under a TIFF's name
+-            ("a_0001.dng", tiff(&[(50706, 1, 0x0401)]), "camera raw"),
+-            ("a_0001.nef", tiff(&[(262, 3, 32803)]), "camera raw"),
+-            ("a_0001.tif", tiff(&[(259, 3, 34713)]), "camera raw"),
+         ];
+         for (name, bytes, format) in cases {
+             let opened = crate::open_bytes(name, bytes.clone().into(), &[]).err().expect(name).to_string();
+@@ -132,35 +52,7 @@ mod tests {
+             let frames = vec![Some(name.to_string()), None];
+             let e = ImageSequenceSource::new(name, frames, filmcraft_time::FrameRate::FPS_24, loader).err().expect(name).to_string();
+             assert_eq!(e, opened);
+-            assert!(!crate::is_importable(std::path::Path::new(name)) || name.ends_with(".tif"), "{name}");
+-        }
+-    }
+-
+-    #[test]
+-    fn a_tiff_whose_first_pixel_spells_a_raw_signature_opens() {
+-        // the strip right after the header, the entries behind it, as ffmpeg writes them
+-        let plain = tiff(&[]);
+-        let (entries, strip) = plain[8..].split_at(plain.len() - 8 - 12);
+-        let mut bytes = b"II*\0\x14\0\0\0CR0".to_vec();
+-        bytes.extend(&strip[3..]);
+-        bytes.extend(entries);
+-        // StripOffsets is the sixth entry
+-        let at = 20 + 2 + 12 * 5 + 8;
+-        bytes[at..at + 4].copy_from_slice(&8u32.to_le_bytes());
+-        let src = crate::open_bytes("solid.tif", bytes.into(), &[]).expect("a plain TIFF");
+-        assert_eq!(src.info().video.as_ref().map(|v| (v.width, v.height)), Some((2, 2)));
+-        let cr2 = b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0\0\0";
+-        assert_eq!(format_name(cr2), Some("camera raw"));
+-    }
+-
+-    #[test]
+-    fn ordinary_tiffs_and_movies_are_left_alone() {
+-        let src = crate::open_bytes("scan.tif", tiff(&[]).into(), &[]).expect("a plain TIFF");
+-        let v = src.info().video.as_ref().expect("picture");
+-        assert_eq!((v.width, v.height), (2, 2));
+-        // a movie with a picture brand among its compatible ones, and one past the end of its brand box
+-        for movie in [&b"\0\0\0\x18ftypmp42\0\0\0\0isommif1"[..], b"\0\0\0\x14ftypisomavifmp42avif"] {
+-            assert!(format_name(movie).is_none());
++            assert!(!crate::is_importable(std::path::Path::new(name)), "{name}");
+         }
+     }
+ }
+diff --git a/crates/media/src/still/system.rs b/crates/media/src/still/system.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d173a3a6e5f4038c8c3ca8eab28c893ff588629
+--- /dev/null
++++ b/crates/media/src/still/system.rs
+@@ -0,0 +1,182 @@
++//! HEIC, AVIF and camera raw pictures (DNG, CinemaDNG and the camera makers' own formats), opened by the operating
++//! system: this build ships no decoder for them. `os-still` hands the file to Windows' imaging component or macOS'
++//! Image I/O; Linux has neither. A raw file the system can't open gives the JPEG preview its camera saved in it, which
++//! the item's codec says ([`CAMERA_PREVIEW`]).
++//!
++//! These files are known by their first bytes, before every opener is asked. Most raw files are TIFFs, whose small
++//! preview would open in place of the picture, and the MP4 opener takes any file that starts with an `ftyp` box.
++//!
++//! The user's FFmpeg is no second try: it gives one 512 × 512 tile of a phone's HEIC as if it were the photo.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::hash::{DefaultHasher, Hasher};
++
++use craft_image_codecs::{ChannelLayout, Image, Limits, ftyp_brands};
++use craft_tiff_ycbcr::{Tiff, tags};
++use image::metadata::Orientation;
++/// The largest file the system is given.
++pub use os_still::MAX_BYTES;
++
++use super::{MAX_PIXELS, Raster};
++use crate::{MediaError, Result};
++
++/// Ends the codec of a picture that is the preview a camera saved in its raw file, not the photo.
++pub const CAMERA_PREVIEW: &str = "(camera preview)";
++/// What the import of such a file says.
++pub const PREVIEW_ONLY: &str =
++    "opened as the preview its camera saved in it, which may be smaller than the photo, because the system can't open the raw photo";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Format {
++    Heif,
++    Avif,
++    Raw,
++}
++
++/// The format of these that `bytes` (a file, or its first part) start like.
++pub(crate) fn format(bytes: &[u8]) -> Option<Format> {
++    if is_camera_raw(bytes) { Some(Format::Raw) } else { iso_picture(&bytes[..bytes.len().min(crate::reader::HEAD_LEN)]) }
++}
++
++/// Whether the system opens the file that starts like `bytes`.
++pub(crate) fn sniff(bytes: &[u8]) -> bool {
++    format(bytes).is_some()
++}
++
++/// Whether the file `name`, which starts like `head`, may be one of these. The tags that tell a raw file from an
++/// ordinary TIFF can lie further on.
++pub fn may_open(name: &str, head: &[u8]) -> bool {
++    let named_tiff = matches!(crate::extension(name.as_ref()).as_str(), "tif" | "tiff");
++    sniff(head) || (!named_tiff && Tiff::sniff(head).is_some())
++}
++
++/// AVIF or HEIF, by the brands of a leading `ftyp` box. The major brand decides that the file is a picture: a movie may
++/// name a picture brand among its compatible ones.
++fn iso_picture(head: &[u8]) -> Option<Format> {
++    let mut brands = ftyp_brands(head);
++    if !matches!(brands.clone().next()?, b"avif" | b"avis" | b"mif1" | b"msf1" | b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx") {
++        return None;
++    }
++    Some(if brands.any(|b| matches!(b, b"avif" | b"avis")) { Format::Avif } else { Format::Heif })
++}
++
++/// Whether `bytes` are a camera raw file: a maker's signature, or a TIFF that is a DNG or holds a sensor mosaic.
++fn is_camera_raw(bytes: &[u8]) -> bool {
++    let signature = bytes.get(4..12) == Some(b"ftypcrx ")
++        || [&b"FUJIFILMCCD-RAW"[..], b"IIRO", b"IIRS", b"MMOR", b"IIU\0", b"\0MRM", b"FOVb"].iter().any(|m| bytes.starts_with(m))
++        || ((bytes.starts_with(b"II") || bytes.starts_with(b"MM")) && bytes.get(6..14) == Some(b"HEAPCCDR"))
++        // CR2: its first IFD is at 16, after "CR" and the version. An ordinary TIFF may have pixels at 8.
++        || bytes.starts_with(b"II*\0\x10\0\0\0CR\x02");
++    signature || (Tiff::sniff(bytes).is_some() && Tiff::parse(bytes).is_ok_and(|t| tiff_is_raw(&t)))
++}
++
++fn tiff_is_raw(t: &Tiff) -> bool {
++    t.ifds.first().is_some_and(|ifd0| ifd0.contains(tags::DNG_VERSION))
++        || t.all_ifds().iter().any(|i| {
++            i.u16(tags::PHOTOMETRIC) == Some(tags::photometric::CFA)
++                // the makers' own compressions, which no ordinary TIFF uses
++                || i.u16(tags::COMPRESSION).is_some_and(|c| matches!(c, 34713 | 32767 | 32769 | 32770 | 99 | 65535))
++                // Sony's tone curve
++                || i.contains(0x7010)
++                || i.contains(tags::CFA_PATTERN_EP)
++                || i.contains(tags::CFA_REPEAT_PATTERN_DIM)
++        })
++}
++
++/// Every text of this module that ends up inside a message, for the interface to translate there.
++pub const TEXTS: [&str; 9] =
++    [NO_HEIF_WINDOWS, NO_AVIF_WINDOWS, NO_RAW_WINDOWS, NO_PICTURE_MACOS, NO_HEIF_OR_AVIF, NO_RAW, TOO_LARGE, PREVIEW_ONLY, CAMERA_PREVIEW];
++const NO_HEIF_WINDOWS: &str =
++    "this HEIC photo can't be opened. It is damaged, or this computer needs HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store.";
++const NO_AVIF_WINDOWS: &str =
++    "this AVIF image can't be opened. It is damaged, or this computer needs HEIF Image Extensions and AV1 Video Extension from the Microsoft Store.";
++const NO_RAW_WINDOWS: &str =
++    "this camera raw photo can't be opened. It is damaged, or this computer needs Raw Image Extension from the Microsoft Store or a newer version of it.";
++const NO_PICTURE_MACOS: &str = "this Mac can't open the photo. It is damaged, or its camera is newer than this macOS.";
++const NO_HEIF_OR_AVIF: &str = "HEIC and AVIF images don't open on this system. Convert the image to PNG or JPEG.";
++const NO_RAW: &str = "on this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.";
++const TOO_LARGE: &str = "the picture is too large to open.";
++
++fn refusal(format: Format) -> &'static str {
++    match format {
++        _ if cfg!(target_os = "macos") => NO_PICTURE_MACOS,
++        Format::Heif if cfg!(windows) => NO_HEIF_WINDOWS,
++        Format::Avif if cfg!(windows) => NO_AVIF_WINDOWS,
++        Format::Raw if cfg!(windows) => NO_RAW_WINDOWS,
++        Format::Heif | Format::Avif => NO_HEIF_OR_AVIF,
++        Format::Raw => NO_RAW,
++    }
++}
++
++/// A decoded picture, and whether it is only its camera's preview.
++type Opened = Result<(Raster, bool)>;
++
++/// Decode the picture file `name`, whose bytes start like `format`.
++pub(crate) fn decode(name: &str, bytes: &[u8], format: Format) -> Opened {
++    if let Some(opened) = AHEAD.with_borrow_mut(|ahead| if ahead.is_empty() { None } else { ahead.remove(&key(bytes)) }) {
++        return opened;
++    }
++    let picture = os_still::decode(bytes, name).map_err(|e| {
++        MediaError::Unsupported(match e {
++            os_still::Error::TooLarge => format!("{name}: {TOO_LARGE}"),
++            os_still::Error::CannotOpen(why) => format!("{name}: {} ({why})", refusal(format)),
++        })
++    })?;
++    let (width, height) = (picture.width, picture.height);
++    let rgba = to_srgb(width, height, picture.rgba, picture.icc).map_err(|e| MediaError::Decode(format!("{name}: {e}")))?;
++    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
++    // upright already
++    Ok((Raster { width, height, rgba, has_alpha, orientation: Orientation::NoTransforms }, picture.camera_preview))
++}
++
++/// `rgba` in sRGB, which stills are shown as, from the color space its `icc` profile describes.
++fn to_srgb(width: u32, height: u32, rgba: Vec<u8>, icc: Option<Vec<u8>>) -> std::result::Result<Vec<u8>, craft_image_codecs::CodecError> {
++    // the pixels are RGB: the profile of a gray or CMYK file does not describe them
++    let Some(icc) = icc.filter(|icc| icc.get(16..20) == Some(b"RGB ")) else { return Ok(rgba) };
++    let image = Image::from_u8(width, height, ChannelLayout::Rgba, rgba)?.with_icc(Some(icc));
++    let limits = Limits::new(u32::MAX, u32::MAX, MAX_PIXELS, MAX_PIXELS * 4);
++    let shown = image.to_display_rgba8(craft_cms::builtin::srgb(), craft_cms::TransformOptions::default(), &limits);
++    // a damaged profile never fails a photo
++    Ok(shown.unwrap_or_else(|_| image.into_data()))
++}
++
++thread_local! {
++    static AHEAD: RefCell<HashMap<u64, Opened>> = RefCell::default();
++}
++
++fn key(bytes: &[u8]) -> u64 {
++    let mut hash = DefaultHasher::new();
++    hash.write(bytes);
++    hash.finish()
++}
++
++/// Pictures decoded ahead of the command that adds them, on another thread than the window's: the system takes a
++/// second or more over a large raw file.
++#[derive(Default)]
++pub struct Ahead(HashMap<u64, Opened>);
++
++impl Ahead {
++    /// Decode the file `name`, unless it is no picture of these.
++    pub fn open(&mut self, name: &str, bytes: &[u8]) {
++        if let Some(format) = format(bytes) {
++            self.0.insert(key(bytes), decode(name, bytes, format));
++        }
++    }
++
++    /// How many files are decoded.
++    pub fn count(&self) -> usize {
++        self.0.len()
++    }
++
++    /// Run `f`, which finds these pictures ready when it opens their files on this thread.
++    pub fn with<T>(self, f: impl FnOnce() -> T) -> T {
++        AHEAD.set(self.0);
++        let out = f();
++        AHEAD.take();
++        out
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/media/src/still/system/tests.rs b/crates/media/src/still/system/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..46742b75a18b09a8c29b91449dde261efdfea92a
+--- /dev/null
++++ b/crates/media/src/still/system/tests.rs
+@@ -0,0 +1,192 @@
++use std::sync::Arc;
++
++use filmcraft_frame::PixelData;
++use filmcraft_time::{FrameRate, Tick};
++
++use super::*;
++use crate::reader::{MemReader, open_reader, open_reader_within};
++use crate::sequence::{FrameLoader, ImageSequenceSource, Numbered};
++use crate::{FrameRequest, MediaKind, MediaSource, SharedSource, is_importable};
++
++/// A little-endian TIFF of one 2 × 2 RGB strip with `extra` SHORT or BYTE entries `(tag, type, value)`.
++fn tiff(extra: &[(u16, u16, u32)]) -> Vec<u8> {
++    let mut entries = vec![(256, 3, 2), (257, 3, 2), (258, 3, 8), (259, 3, 1), (262, 3, 2), (273, 4, 0), (277, 3, 3), (278, 3, 2), (279, 4, 12)];
++    for e in extra {
++        entries.retain(|known: &(u16, u16, u32)| known.0 != e.0);
++        entries.push(*e);
++    }
++    entries.sort_unstable();
++    let strip = 8 + 2 + 12 * entries.len() as u32 + 4;
++    let mut out = b"II*\0\x08\0\0\0".to_vec();
++    out.extend((entries.len() as u16).to_le_bytes());
++    for (tag, kind, value) in entries {
++        out.extend(tag.to_le_bytes());
++        out.extend(kind.to_le_bytes());
++        out.extend(1u32.to_le_bytes());
++        out.extend(if tag == 273 { strip } else { value }.to_le_bytes());
++    }
++    out.extend([0; 4]);
++    out.extend([200; 12]);
++    out
++}
++
++/// A raw file of a camera no system knows, with a green 96 × 64 JPEG in it.
++fn raf_with_a_preview() -> Vec<u8> {
++    let mut raf = b"FUJIFILMCCD-RAW 0201".to_vec();
++    raf.resize(200, 0);
++    let mut jpeg = std::io::Cursor::new(Vec::new());
++    image::RgbImage::from_pixel(96, 64, image::Rgb([0, 200, 0])).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
++    raf.extend(jpeg.into_inner());
++    raf
++}
++
++fn frames_of(name: &str, bytes: Vec<u8>) -> Result<ImageSequenceSource> {
++    let loader: FrameLoader = Arc::new(move |_: &str| Ok(bytes.clone()));
++    ImageSequenceSource::new(name, vec![Some(name.to_string()), None], FrameRate::FPS_24, loader)
++}
++
++/// The pixel at (`x`, `y`), each 0 to 1 across the picture.
++fn pixel(src: &SharedSource, x: f64, y: f64) -> [u8; 4] {
++    let frame = src.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++    let PixelData::Rgba8(rgba) = &frame.data else { panic!("RGBA") };
++    let i = ((f64::from(frame.height) * y) as usize * frame.width as usize + (f64::from(frame.width) * x) as usize) * 4;
++    rgba[i..i + 4].try_into().unwrap()
++}
++
++#[test]
++fn formats_are_known_by_their_first_bytes() {
++    let cases: [(&str, Vec<u8>, Format); 10] = [
++        ("a_0001.avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1miaf".to_vec(), Format::Avif),
++        ("a_0001.avif", b"\0\0\0\x18ftypmif1\0\0\0\0miafavif".to_vec(), Format::Avif),
++        ("a_0001.avif", b"\0\0\0\x14ftypavis\0\0\0\0msf1".to_vec(), Format::Avif),
++        ("a_0001.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1miaf".to_vec(), Format::Heif),
++        ("a_0001.heif", b"\0\0\0\x14ftypmif1\0\0\0\0heic".to_vec(), Format::Heif),
++        ("a_0001.cr3", b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom".to_vec(), Format::Raw),
++        ("a_0001.raf", b"FUJIFILMCCD-RAW 0201".to_vec(), Format::Raw),
++        // DNGVersion, a sensor mosaic, and a maker's compression under a TIFF's name
++        ("a_0001.dng", tiff(&[(50706, 1, 0x0401)]), Format::Raw),
++        ("a_0001.nef", tiff(&[(262, 3, 32803)]), Format::Raw),
++        ("a_0001.tif", tiff(&[(259, 3, 34713)]), Format::Raw),
++    ];
++    for (name, bytes, expected) in cases {
++        assert_eq!(format(&bytes), Some(expected), "{name}");
++        assert!(Numbered::parse(name).is_some() && is_importable(std::path::Path::new(name)), "{name}");
++        assert!(crate::still::probe_geometry(name, &bytes).is_none(), "{name}");
++    }
++}
++
++/// No opener takes a file the system can't open: not the TIFF one its small preview, nor the MP4 one its `ftyp` box.
++#[test]
++fn a_damaged_file_says_why_wherever_it_opens() {
++    let grab: crate::ReaderOpener = |name, _, _| Some(Err(MediaError::Decode(format!("{name}: an opener took it"))));
++    for (name, bytes, format) in [
++        ("a.heic", &b"\0\0\0\x18ftypheic\0\0\0\0mif1miaf"[..], Format::Heif),
++        ("a.avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1miaf", Format::Avif),
++        ("a.cr3", b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom", Format::Raw),
++        ("a.raf", b"FUJIFILMCCD-RAW 0201", Format::Raw),
++    ] {
++        let opened = crate::open_bytes(name, bytes.into(), &[]).err().expect(name);
++        assert!(matches!(opened, MediaError::Unsupported(_)), "{opened}");
++        let opened = opened.to_string();
++        assert!(opened.contains(&format!("{name}: {}", refusal(format))) && TEXTS.contains(&refusal(format)), "{opened}");
++        let reader = Arc::new(MemReader(bytes.into()));
++        assert_eq!(open_reader(name, reader.clone(), &[grab], &[]).err().expect(name).to_string(), opened);
++        assert_eq!(frames_of(name, bytes.to_vec()).err().expect(name).to_string(), opened);
++        // to look at a file, no more of it is read than the caller allows
++        let e = open_reader_within(name, reader, &[grab], &[], 4).err().expect(name).to_string();
++        assert!(e.contains("too large to read whole here"), "{e}");
++    }
++}
++
++#[test]
++fn a_raw_file_the_system_cannot_open_says_it_is_a_preview() {
++    let src = crate::open_bytes("a.RAF", raf_with_a_preview().into(), &[]).unwrap();
++    let video = src.info().video.clone().unwrap();
++    assert_eq!((video.width, video.height, video.codec.as_str(), src.info().kind), (96, 64, "RAF (camera preview)", MediaKind::Still));
++    assert!(pixel(&src, 0.5, 0.5)[1] > 180);
++    assert_eq!(frames_of("a_1.raf", raf_with_a_preview()).unwrap().info().video.as_ref().unwrap().codec, "RAF sequence (camera preview)");
++}
++
++/// Stills are shown as sRGB: a picture in another color space is converted, by its own profile only.
++#[test]
++fn pixels_are_shown_by_their_profile() {
++    let p3 = craft_cms::Builtin::DisplayP3.profile().to_bytes().to_vec();
++    let mut gray = p3.clone();
++    gray[16..20].copy_from_slice(b"GRAY");
++    // sRGB red as Display P3 has it, half transparent
++    let red = vec![234, 51, 35, 128];
++    let shown = |icc: Option<&[u8]>| to_srgb(1, 1, red.clone(), icc.map(<[u8]>::to_vec)).unwrap();
++    let [r, g, b, a] = shown(Some(&p3))[..] else { panic!() };
++    assert!(r > 250 && g < 12 && b < 12 && a == 128, "{:?}", (r, g, b, a));
++    for unusable in [None, Some(&gray[..]), Some(&p3[..60])] {
++        assert_eq!(shown(unusable), red);
++    }
++}
++
++#[test]
++fn a_picture_opened_ahead_is_not_decoded_again() {
++    let raf = raf_with_a_preview();
++    let open = || crate::open_bytes("a.raf", raf.clone().into(), &[]).unwrap().info().video.clone().unwrap().width;
++    let mut ahead = Ahead::default();
++    ahead.open("a.raf", &raf);
++    ahead.open("a.png", b"\x89PNG");
++    assert_eq!(ahead.count(), 1);
++    // told apart from a picture decoded anew
++    if let Some(Ok((raster, _))) = ahead.0.get_mut(&key(&raf)) {
++        raster.width = 1;
++        raster.height = 96 * 64;
++    }
++    assert_eq!(ahead.with(open), 1);
++    assert_eq!(open(), 96);
++    // a raw file whose tags are at its end is one only once it is read
++    let head = &tiff(&[(50706, 1, 0x0401)])[..8];
++    assert!(may_open("a.DNG", head) && !may_open("a.TIF", head) && !may_open("a.png", b"\x89PNG\r\n\x1a\n"));
++}
++
++#[test]
++fn a_tiff_whose_first_pixel_spells_a_raw_signature_opens() {
++    // the strip right after the header, the entries behind it, as ffmpeg writes them
++    let plain = tiff(&[]);
++    let (entries, strip) = plain[8..].split_at(plain.len() - 8 - 12);
++    let mut bytes = b"II*\0\x14\0\0\0CR0".to_vec();
++    bytes.extend(&strip[3..]);
++    bytes.extend(entries);
++    // StripOffsets is the sixth entry
++    let at = 20 + 2 + 12 * 5 + 8;
++    bytes[at..at + 4].copy_from_slice(&8u32.to_le_bytes());
++    let src = crate::open_bytes("solid.tif", bytes.into(), &[]).expect("a plain TIFF");
++    assert_eq!(src.info().video.as_ref().map(|v| (v.width, v.height)), Some((2, 2)));
++    let cr2 = b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0\0\0";
++    assert_eq!(format(cr2), Some(Format::Raw));
++}
++
++#[test]
++fn ordinary_tiffs_and_movies_are_left_alone() {
++    let src = crate::open_bytes("scan.tif", tiff(&[]).into(), &[]).expect("a plain TIFF");
++    let v = src.info().video.as_ref().expect("picture");
++    assert_eq!((v.width, v.height), (2, 2));
++    // a movie with a picture brand among its compatible ones, and one past the end of its brand box
++    for movie in [&b"\0\0\0\x18ftypmp42\0\0\0\0isommif1"[..], b"\0\0\0\x14ftypisomavifmp42avif"] {
++        assert!(format(movie).is_none());
++    }
++}
++
++/// Windows needs its image extensions, so this runs with `cargo test -- --ignored`. The samples are 640 × 480 with red,
++/// green, blue and white quarters; the HEIC is turned a quarter by its file and in Display P3.
++#[cfg(any(windows, target_os = "macos"))]
++#[test]
++#[ignore = "needs the system's HEIF, HEVC and AV1 image decoders"]
++fn heic_and_avif_open_whole_and_upright() {
++    const HEIC: &[u8] = include_bytes!("../../../../../vendor/os-still/testdata/rotated-p3.heic");
++    const AVIF: &[u8] = include_bytes!("../../../../../vendor/os-still/testdata/quad.avif");
++    let [r, g, b, w] = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
++    for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w])] {
++        let src = open_reader(name, Arc::new(MemReader(bytes.into())), &[], &[]).expect(name);
++        let video = src.info().video.clone().unwrap();
++        assert_eq!((video.width, video.height, video.codec), (size.0, size.1, name[2..].to_uppercase()), "{name}");
++        for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
++            let got = pixel(&src, x, y);
++            assert!(got[3] == 255 && got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12), "{name} {x} {y}: {got:?}");
++        }
++    }
++}
+diff --git a/crates/project/src/item.rs b/crates/project/src/item.rs
+index 9874f4814270ef4f8cbe66661df551dbe9ea62cb..99ec6b334ea25a2bb08b3e51c93caa5fb00bd14a 100644
+--- a/crates/project/src/item.rs
++++ b/crates/project/src/item.rs
+@@ -33,8 +33,8 @@ pub struct Interpretation {
+     /// is edited into a sequence. None = one stereo clip of the first two channels.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub audio_channels: Option<AudioChannelMap>,
+-    /// How camera raw footage is developed. This version develops none and only keeps what a
+-    /// project saved elsewhere holds. None = as the file says.
++    /// How camera raw footage is developed. The operating system develops it here, without these
++    /// settings, which are only kept for a project saved elsewhere. None = as the file says.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub raw: Option<filmcraft_media::raw::RawSettings>,
+ }
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index f4031c69664bce3d949491f959fcd118a983c32d..d397f93f29a8f20fa0e3b5ab8bf8f0208a002fe6 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -10,6 +10,7 @@ mod frame;
+ mod gpu;
+ mod input;
+ mod keys;
++pub(crate) mod photos;
+ mod playback;
+ mod prefs;
+ mod textures;
+@@ -58,6 +59,7 @@ impl FilmcraftApp {
+             pending_relink: None,
+             relink_pick: None,
+             pending_import: Vec::new(),
++            photos: Vec::new(),
+             no_project: None,
+             offer_recovery,
+             control: None,
+@@ -383,6 +385,12 @@ impl FilmcraftApp {
+         self.frames.set_context(ctx);
+         self.frames.pump(std::time::Duration::from_millis(if self.playback.playing { 24 } else { 40 }));
+         self.session.poll_persistence();
++        self.poll_photos();
++        if !self.photos.is_empty() {
++            // poll_jobs asks for the next pass only while a job runs: one that ends before it looks
++            // would leave its import waiting for the mouse
++            ctx.request_repaint_after(std::time::Duration::from_millis(100));
++        }
+         panels::trim_monitor::advance_at(self, now);
+         if self.session.trim_play.active() {
+             ctx.request_repaint();
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 4e78f9d3f993dc9be70ab162562019908080d7f1..55b42eea171a19272b84926a5f2eff093126a6de 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -49,6 +49,10 @@ fn import_picked(app: &mut FilmcraftApp, picked: Picked, bin: Option<Value>) {
+         return;
+     }
+     let bin = bin.unwrap_or_else(|| json!(app.import_bin().0));
++    app.with_photos(&paths.clone(), false, move |app| import_into(app, &paths, &bin));
++}
++
++fn import_into(app: &mut FilmcraftApp, paths: &[String], bin: &Value) {
+     let r = app.session.execute("file.import", json!({"paths": paths, "bin": bin})).map_err(|e| e.to_string());
+     if let Ok(v) = &r {
+         if let Some(errs) = v.get("errors").and_then(Value::as_array)
+@@ -68,11 +72,13 @@ fn import_picked(app: &mut FilmcraftApp, picked: Picked, bin: Option<Value>) {
+ }
+ 
+ /// Runs `command` with the first picked path as `path`, sending an error to the status line.
+-fn run_on_first(app: &mut FilmcraftApp, picked: &Picked, command: &str, mut params: Value) {
++fn run_on_first(app: &mut FilmcraftApp, picked: &Picked, command: &'static str, mut params: Value) {
+     let Some(path) = picked_paths(picked).into_iter().next() else { return };
+     params["path"] = json!(path);
+-    let r = app.session.execute(command, params).map_err(|e| e.to_string());
+-    report(app, r);
++    app.with_photos(&[path], false, move |app| {
++        let r = app.session.execute(command, params).map_err(|e| e.to_string());
++        report(app, r);
++    });
+ }
+ 
+ impl FilmcraftApp {
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index cd8fbe385f9bad690815e34b56d8c001c8ef5eac..69c432bbb96c7d9d178e42c7f8f34e373dcf082f 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -106,7 +106,7 @@ impl FilmcraftApp {
+                             let Some(job) = &job else { return };
+                             let fraction = job.progress.fraction().clamp(0.0, 1.0);
+                             let verb = if matches!(job.kind, filmcraft_engine::JobKind::Preview | filmcraft_engine::JobKind::AudioPreview)
+-                                || job.label == filmcraft_engine::ffmpeg_bridge::JOB_LABEL
++                                || [filmcraft_engine::ffmpeg_bridge::JOB_LABEL, filmcraft_engine::system_photos::JOB_LABEL].contains(&job.label.as_str())
+                             {
+                                 I18N.t(lang(), &job.label).to_string()
+                             } else if job.label.starts_with("Downloading ") {
+@@ -209,7 +209,7 @@ impl FilmcraftApp {
+                 }
+             }
+         }
+-        if !self.ui.status.is_empty() { self.ui.status.clone() } else { self.hint_text() }
++        if !self.ui.status.is_empty() { super::photos::translated(self.ui.status.clone()) } else { self.hint_text() }
+     }
+ 
+     /// The running job (export / render previews), if any; plays the rendered range when a preview
+diff --git a/crates/ui-egui/src/app/input.rs b/crates/ui-egui/src/app/input.rs
+index 1e52f2c431d6dfdafa91d5bdf62490f63f52454e..4b33d6dc89b1ff2294f7bb5e2b5de2b5f4d62565 100644
+--- a/crates/ui-egui/src/app/input.rs
++++ b/crates/ui-egui/src/app/input.rs
+@@ -69,10 +69,15 @@ impl FilmcraftApp {
+                 return;
+             }
+         }
+-        let imported = !media.is_empty() && !self.import_paths(ctx, media).is_empty();
+-        if other.is_some() || self.ui.mode == Mode::Home && (!projects.is_empty() || imported) {
++        if other.is_some() || self.ui.mode == Mode::Home && !projects.is_empty() {
+             self.ui.mode = Mode::Edit;
+         }
++        let ctx = ctx.clone();
++        self.with_photos(&media.clone(), false, move |app| {
++            if !media.is_empty() && !app.import_paths(&ctx, media).is_empty() && app.ui.mode == Mode::Home {
++                app.ui.mode = Mode::Edit;
++            }
++        });
+     }
+ 
+     /// Whether the project at `path` is the one open.
+@@ -90,7 +95,8 @@ impl FilmcraftApp {
+             std::mem::take(&mut self.window_files).into_iter().partition(|file| file.path.is_none() && file.bytes.is_none() && file.handle.is_some());
+         let paths: Vec<String> = with_path.into_iter().filter_map(|file| file.path).map(|path| path.to_string_lossy().to_string()).collect();
+         if !paths.is_empty() {
+-            self.import_paths(ctx, paths);
++            let ctx = ctx.clone();
++            self.with_photos(&paths.clone(), false, move |app| app.import_paths(&ctx, paths));
+         }
+         if let Some(intake) = &self.intake {
+             intake.dropped(
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9caa7e008a9184a8a3ae432f540c04c7fae24f36
+--- /dev/null
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -0,0 +1,94 @@
++//! What the window imports waits while a job opens the photos the operating system decodes ([`system_photos`]): a large
++//! raw file would hold the window for a second or more.
++
++use filmcraft_engine::system_photos::{self, Opening};
++use filmcraft_media::still::system::TEXTS;
++
++use crate::FilmcraftApp;
++
++/// What to do once the photos are open.
++pub(crate) type Then = Box<dyn FnOnce(&mut FilmcraftApp) + Send>;
++
++impl FilmcraftApp {
++    /// Run `then`, which imports the files and folders at `paths`: now, or when the photos among them are open. Gives
++    /// what it returned now. With `sequence` it imports them as one image sequence.
++    pub(crate) fn with_photos<T>(&mut self, paths: &[String], sequence: bool, then: impl FnOnce(&mut Self) -> T + Send + 'static) -> Option<T> {
++        match system_photos::open_ahead(&mut self.session, paths, sequence) {
++            Some(opening) => {
++                let then = move |app: &mut Self| {
++                    then(app);
++                };
++                self.photos.push((opening, Box::new(then)));
++                None
++            }
++            None => Some(then(self)),
++        }
++    }
++
++    /// Run what waited for photos that are open now.
++    pub(super) fn poll_photos(&mut self) {
++        while let Some(i) = self.photos.iter().position(|(opening, _): &(Opening, Then)| opening.is_over(&self.session)) {
++            let (opening, then) = self.photos.remove(i);
++            if let Some(ahead) = opening.finish(&self.session) {
++                ahead.with(|| then(self));
++            }
++        }
++    }
++}
++
++/// A message of the engine's, with what it says about the system's photos in the interface's language.
++pub(crate) fn translated(message: String) -> String {
++    TEXTS.iter().fold(message, |message, text| if message.contains(text) { message.replace(text, crate::i18n::t(text)) } else { message })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::i18n::{code_lang, set_lang};
++
++    /// A photo dropped on the window reaches the project once its job is over, and the status says it is a preview.
++    #[test]
++    fn a_dropped_photo_waits_for_its_job() {
++        let dir = std::env::temp_dir().join(format!("filmcraft-ui-photos-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let (photo, picture) = (dir.join("a.raf"), dir.join("b.png"));
++        let mut raw = b"FUJIFILMCCD-RAW 0201".to_vec();
++        raw.resize(200, 0);
++        let mut jpeg = std::io::Cursor::new(Vec::new());
++        image::RgbImage::new(96, 64).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
++        raw.extend(jpeg.into_inner());
++        std::fs::write(&photo, raw).unwrap();
++        image::RgbImage::new(4, 4).save(&picture).unwrap();
++
++        let ctx = egui::Context::default();
++        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default(), &ctx);
++        let import = |app: &mut FilmcraftApp, path: &std::path::Path| {
++            let (path, ctx) = (path.to_string_lossy().into_owned(), ctx.clone());
++            app.with_photos(&[path.clone()], false, move |app| app.import_paths(&ctx, vec![path]).len())
++        };
++        assert_eq!(import(&mut app, &picture), Some(1));
++        assert_eq!(import(&mut app, &photo), None);
++        assert_eq!((app.session.project.items.len(), app.photos.len()), (1, 1));
++        let t0 = std::time::Instant::now();
++        while !app.photos.is_empty() {
++            assert!(t0.elapsed().as_secs() < 60);
++            std::thread::sleep(std::time::Duration::from_millis(5));
++            app.poll_photos();
++        }
++        assert_eq!(app.session.project.items.len(), 2);
++        assert!(app.ui.status.contains("the preview its camera saved"), "{}", app.ui.status);
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn messages_about_photos_are_translated_inside_the_engines_text() {
++        let ctx = egui::Context::default();
++        set_lang(&ctx, code_lang("ko").unwrap());
++        for text in TEXTS {
++            let shown = translated(format!("a.dng: {text} (why)"));
++            assert!(shown.starts_with("a.dng: ") && !shown.contains(text), "{shown}");
++        }
++        assert_eq!(translated("a.png: no such file".into()), "a.png: no such file");
++        set_lang(&ctx, code_lang("en").unwrap());
++    }
++}
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 4624623eb8fe4d2ff6c99c2e263231be2d8afe96..e7df2b4cd3fc23b812c5fbbf13e74ace1321fbb2 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5032,3 +5032,13 @@
+ 	{name}: converting with FFmpeg. It opens once that is done.	{name}: FFmpeg로 변환하는 중입니다. 끝나면 열립니다.
+ 	{name}: read from a copy made with FFmpeg.	{name}: FFmpeg로 만든 사본으로 읽습니다.
+ 	{name}: read from a copy made with FFmpeg. Its picture has 8 bits per channel and no transparency.	{name}: FFmpeg로 만든 사본으로 읽습니다. 그림은 채널당 8비트이고 투명도가 없습니다.
++	this HEIC photo can't be opened. It is damaged, or this computer needs HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store.	이 HEIC 사진을 열 수 없습니다. 파일이 손상되었거나, Microsoft Store에서 HEIF 이미지 확장과 HEVC 비디오 확장을 설치해야 합니다.
++	this AVIF image can't be opened. It is damaged, or this computer needs HEIF Image Extensions and AV1 Video Extension from the Microsoft Store.	이 AVIF 이미지를 열 수 없습니다. 파일이 손상되었거나, Microsoft Store에서 HEIF 이미지 확장과 AV1 비디오 확장을 설치해야 합니다.
++	this camera raw photo can't be opened. It is damaged, or this computer needs Raw Image Extension from the Microsoft Store or a newer version of it.	이 카메라 RAW 사진을 열 수 없습니다. 파일이 손상되었거나, Microsoft Store에서 Raw 이미지 확장을 설치하거나 업데이트해야 합니다.
++	this Mac can't open the photo. It is damaged, or its camera is newer than this macOS.	이 Mac에서 열 수 없는 사진입니다. 파일이 손상되었거나, 카메라가 이 macOS보다 새 기종입니다.
++	HEIC and AVIF images don't open on this system. Convert the image to PNG or JPEG.	이 운영체제에서는 HEIC · AVIF 이미지를 열 수 없습니다. PNG나 JPEG로 변환해 주세요.
++	on this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.	이 운영체제에서는 카메라 RAW 사진을 카메라가 저장해 둔 미리보기로 여는데, 이 파일에는 미리보기가 없습니다. PNG나 JPEG로 변환해 주세요.
++	the picture is too large to open.	그림이 너무 커서 열 수 없습니다.
++	opened as the preview its camera saved in it, which may be smaller than the photo, because the system can't open the raw photo	운영체제가 이 RAW 사진을 열지 못해, 카메라가 저장해 둔 미리보기로 열었습니다(원본보다 작을 수 있음)
++	(camera preview)	(카메라 미리보기)
++	Opening photos	사진 여는 중
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index 80adc7409c3198586f725cfd61b982b7c4e7fc14..79d592bbc6a6995390e6ee33e41a333bd3638207 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -524,6 +524,8 @@ fn settings_rows(list: &[filmcraft_engine::settings::Row], out: &mut Vec<String>
+ /// schemas from the engine and the other crates, and the UI's own enums.
+ fn dynamic_names() -> Vec<String> {
+     let mut out = Vec::new();
++    filmcraft_media::still::system::TEXTS.iter().for_each(|t| push(&mut out, t));
++    push(&mut out, filmcraft_engine::system_photos::JOB_LABEL);
+     for c in filmcraft_engine::settings::categories() {
+         push(&mut out, c.title);
+         settings_rows(c.rows, &mut out);
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index a6124d785f4f62da4a68be3820eda01e7be29bd2..89f994b08e7d1e0d3547fb6af0830f931c40315a 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -331,6 +331,8 @@ pub struct FilmcraftApp {
+     pub dialog: Option<Dialog>,
+     pub(crate) system_info: Option<panels::info_dialogs::SystemInfo>,
+     pub(crate) updates_rt: updates_ui::Runtime,
++    /// Photos opening in a job, with the imports that wait for them ([`Self::with_photos`]).
++    photos: Vec<(filmcraft_engine::system_photos::Opening, app::photos::Then)>,
+     /// The native file dialog the host is showing ([`Self::pick`]).
+     native_dialog: Option<native_dialogs::PendingDialog>,
+     /// Named textures (monitors, thumbnails) with the key they show.
+diff --git a/crates/ui-egui/src/menus.rs b/crates/ui-egui/src/menus.rs
+index 2963d52d2b69946c39bf3ebd20346abc5b73bb73..630c0783d84e4307869a7b81c992b5e181fdb007 100644
+--- a/crates/ui-egui/src/menus.rs
++++ b/crates/ui-egui/src/menus.rs
+@@ -1387,6 +1387,9 @@ fn route_command(
+     if parks_playhead(id) && app.playback.playing {
+         app.stop();
+     }
++    if menu && imports_files(id) {
++        return import_files(app, id, params);
++    }
+     let save_path = params.get("path").and_then(Value::as_str).map(str::to_string);
+     let unlink_from = (menu && id == "clip.link" && params.get("clips").is_none() && params.get("clip").is_none()).then(|| selected_links(app));
+     let r = execute_engine(app, id, params).map_err(|e| e.to_string());
+@@ -1425,6 +1428,36 @@ fn route_command(
+     r
+ }
+ 
++fn imports_files(id: &str) -> bool {
++    matches!(id, "file.import" | "file.importFromMediaBrowser" | "mediaBrowser.import" | "mediaBrowser.openInSource")
++}
++
++/// Run the import `id`, once the photos among its files are open.
++fn import_files(app: &mut FilmcraftApp, id: &str, params: Value) -> Result<Value, String> {
++    use filmcraft_engine::media_browser::{item_for_path, paths_p};
++    let mut paths = paths_p(&app.session, &params);
++    if id == "mediaBrowser.openInSource" {
++        paths.truncate(1);
++        paths.retain(|path| item_for_path(&app.session, path).is_none());
++    }
++    let by_setting = id == "mediaBrowser.import" && app.session.prefs.media_browser.import_as_image_sequence;
++    let sequence = params.get("imageSequence").and_then(Value::as_bool).unwrap_or(by_setting);
++    let id = id.to_string();
++    let import = move |app: &mut FilmcraftApp| {
++        let r = app.session.execute(&id, params).map_err(|e| e.to_string());
++        match &r {
++            Ok(v) => {
++                if let Some(errors) = v["errors"].as_array().filter(|errors| !errors.is_empty()) {
++                    app.ui.status = errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
++                }
++            }
++            Err(e) => app.ui.status = e.clone(),
++        }
++        r
++    };
++    app.with_photos(&paths, sequence, import).unwrap_or(Ok(Value::Null))
++}
++
+ // Keep the write outcome for apply_language, which runs when the in-memory preference takes
+ // effect in the UI. An unrelated status message is not necessarily about this write.
+ fn execute_engine(app: &mut FilmcraftApp, id: &str, params: Value) -> Result<Value, filmcraft_engine::EngineError> {
+@@ -1537,13 +1570,16 @@ fn paste_clipboard_media(
+         },
+     };
+     let params = json!({"paths": paths, "insert": insert, "place": app.ui.focused == PanelKind::Timeline, "bin": app.import_bin().0});
+-    let result = app.session.execute("edit.pasteMedia", params).map_err(|e| e.to_string());
+-    if let Ok(value) = &result
+-        && let Some(errors) = value.get("errors").and_then(Value::as_array)
+-    {
+-        app.status(errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+-    }
+-    Some(result)
++    let paste = move |app: &mut FilmcraftApp| {
++        let result = app.session.execute("edit.pasteMedia", params).map_err(|e| e.to_string());
++        if let Ok(value) = &result
++            && let Some(errors) = value.get("errors").and_then(Value::as_array)
++        {
++            app.status(errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
++        }
++        result
++    };
++    Some(app.with_photos(&paths, false, paste).unwrap_or(Ok(Value::Null)))
+ }
+ 
+ /// Whether the command `id` pastes files or an image from the system clipboard in the focused panel, so its key runs
+diff --git a/crates/ui-egui/src/panels/info.rs b/crates/ui-egui/src/panels/info.rs
+index 31da4d004b7ff412327b4f836ac8970089c584ed..277512198de66a558894666877e7e5f1fd7eb11e 100644
+--- a/crates/ui-egui/src/panels/info.rs
++++ b/crates/ui-egui/src/panels/info.rs
+@@ -60,7 +60,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+                                         video.par.0 as f32 / video.par.1 as f32
+                                     ),
+                                 );
+-                                line(ui, tl!("Codec"), video.codec.clone());
++                                line(ui, tl!("Codec"), crate::app::photos::translated(video.codec.clone()));
+                                 if let Some(dv) = &video.dolby_vision {
+                                     has_dolby = true;
+                                     line(ui, crate::i18n::t(filmcraft_engine::dolby_vision::CAPTION), dv.label(|base| crate::i18n::t(base).to_owned()));
+diff --git a/crates/ui-egui/src/panels/media_dialogs.rs b/crates/ui-egui/src/panels/media_dialogs.rs
+index 670b42763e9e2b02dc4983b9c33daaf3e709b61a..c90f781717c1ae048b068599a564233d00ea6786 100644
+--- a/crates/ui-egui/src/panels/media_dialogs.rs
++++ b/crates/ui-egui/src/panels/media_dialogs.rs
+@@ -826,7 +826,7 @@ fn relink_to(app: &mut FilmcraftApp, mut params: Value, path: String) -> Update
+     match app.session.execute("media.relink", params.clone()) {
+         Ok(v) => relinked(app, &v),
+         Err(e) => {
+-            let message = e.to_string();
++            let message = crate::app::photos::translated(e.to_string());
+             let review = message.contains(filmcraft_engine::relink::SCRIPT_MARKS_RELINK_REVIEW).then_some(params);
+             Update { message: Some(message), review, ..Update::default() }
+         }
+diff --git a/crates/ui-egui/src/panels/project_views.rs b/crates/ui-egui/src/panels/project_views.rs
+index 4ecd0fe17c1187643c193e0ae81418ff4135252d..ca414ff1306a1797c905e594f092c185f9dcd68e 100644
+--- a/crates/ui-egui/src/panels/project_views.rs
++++ b/crates/ui-egui/src/panels/project_views.rs
+@@ -273,7 +273,7 @@ pub fn media_badge(app: &FilmcraftApp, it: &filmcraft_project::ProjectItem) -> B
+             b.unreadable = true;
+             b.offline_text = Some(tl!("Unreadable"));
+             let hint = !app.session.media.converts() && filmcraft_engine::ffmpeg_bridge::may_help(&st);
+-            b.offline_reason = Some(st.error).filter(|e| !e.is_empty());
++            b.offline_reason = Some(crate::app::photos::translated(st.error)).filter(|e| !e.is_empty());
+             if let Some(reason) = b.offline_reason.as_mut().filter(|_| hint) {
+                 *reason = format!("{reason}. {}", tl!("Get FFmpeg in Gitpervisor and restart Filmvisor to open such files."));
+             }
+diff --git a/crates/ui-egui/src/panels/save_prompts.rs b/crates/ui-egui/src/panels/save_prompts.rs
+index eb9d4816a545c5515c5efd2535e2ca8159c0905c..7114dccd2c35f38a8d4c746dcbec3c4ed0291287 100644
+--- a/crates/ui-egui/src/panels/save_prompts.rs
++++ b/crates/ui-egui/src/panels/save_prompts.rs
+@@ -200,7 +200,8 @@ fn finish(app: &mut FilmcraftApp, ctx: &egui::Context, after: After, discard: bo
+             if edit_after_open {
+                 app.ui.mode = Mode::Edit;
+             }
+-            app.import_paths(ctx, media);
++            let ctx = ctx.clone();
++            app.with_photos(&media.clone(), false, move |app| app.import_paths(&ctx, media));
+         }
+         // From Home, the editor shows the project.
+         (Ok(_), After::Start(_)) if app.ui.mode == Mode::Home => app.ui.mode = Mode::Edit,
+diff --git a/crates/ui-egui/src/panels/timeline/drops.rs b/crates/ui-egui/src/panels/timeline/drops.rs
+index a0733a5a4248b6bc58dc966ec5101831dedf1f98..c70d9cc025eb72021da9c71e2e3b8182877254b3 100644
+--- a/crates/ui-egui/src/panels/timeline/drops.rs
++++ b/crates/ui-egui/src/panels/timeline/drops.rs
+@@ -18,6 +18,7 @@ use crate::drag::DragPayload;
+ use crate::panels::source_drag::SourceDrag;
+ 
+ /// Where a drop is, as the hover and the release both report it.
++#[derive(Clone, Copy)]
+ struct Spot {
+     track: Option<LaneId>,
+     new_track: Option<LaneKind>,
+@@ -564,16 +565,26 @@ fn place_files(app: &mut FilmcraftApp, ctx: &egui::Context, spot: &Spot, files:
+     if paths.is_empty() {
+         return;
+     }
+-    let items = app.import_paths(ctx, paths);
+-    place_imported(app, ctx, spot, &items);
++    let (ctx, spot) = (ctx.clone(), *spot);
++    app.with_photos(&paths.clone(), false, move |app| {
++        let items = app.import_paths(&ctx, paths);
++        place_imported(app, &ctx, &spot, &items);
++    });
+ }
+ 
+ /// Places Media Browser files: a file already in the project as its item, the others imported
+ /// first, so a drag imports only what is new (#1360).
+ fn place_browser_files(app: &mut FilmcraftApp, ctx: &egui::Context, spot: &Spot, paths: &[std::path::PathBuf]) {
+     let paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+-    let items = browser_items(app, ctx, &paths);
+-    place_imported(app, ctx, spot, &items);
++    let (ctx, spot) = (ctx.clone(), *spot);
++    app.with_photos(&not_imported(app, &paths), false, move |app| {
++        let items = browser_items(app, &ctx, &paths);
++        place_imported(app, &ctx, &spot, &items);
++    });
++}
++
++fn not_imported(app: &FilmcraftApp, paths: &[String]) -> Vec<String> {
++    paths.iter().filter(|p| filmcraft_engine::media_browser::item_for_path(&app.session, p).is_none()).cloned().collect()
+ }
+ 
+ /// Media Browser files as items, in the order they were dragged: a file already in the project as
+@@ -581,7 +592,7 @@ fn place_browser_files(app: &mut FilmcraftApp, ctx: &egui::Context, spot: &Spot,
+ /// does not lead back to still goes in, after the rest.
+ fn browser_items(app: &mut FilmcraftApp, ctx: &egui::Context, paths: &[String]) -> Vec<ItemId> {
+     let known = |app: &FilmcraftApp, path: &String| filmcraft_engine::media_browser::item_for_path(&app.session, path.as_str());
+-    let fresh: Vec<String> = paths.iter().filter(|p| known(app, p).is_none()).cloned().collect();
++    let fresh = not_imported(app, paths);
+     let imported = if fresh.is_empty() { Vec::new() } else { app.import_paths(ctx, fresh) };
+     let mut items: Vec<ItemId> = paths.iter().filter_map(|p| known(app, p)).collect();
+     for item in imported {
+@@ -673,12 +684,18 @@ pub(crate) fn empty_apply(app: &mut FilmcraftApp, ctx: &egui::Context, drop: Emp
+             }
+         }
+         EmptyDrop::Paths(paths) => {
+-            let items = app.import_paths(ctx, paths);
+-            sequence_from(app, &items);
++            let ctx = ctx.clone();
++            app.with_photos(&paths.clone(), false, move |app| {
++                let items = app.import_paths(&ctx, paths);
++                sequence_from(app, &items);
++            });
+         }
+         EmptyDrop::BrowserFiles(paths) => {
+-            let items = browser_items(app, ctx, &paths);
+-            sequence_from(app, &items);
++            let ctx = ctx.clone();
++            app.with_photos(&not_imported(app, &paths), false, move |app| {
++                let items = browser_items(app, &ctx, &paths);
++                sequence_from(app, &items);
++            });
+         }
+     }
+ }
+diff --git a/vendor/os-still/Cargo.toml b/vendor/os-still/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bac93fb67feb5a5783c3fc88adc8b83ce9dd27c
+--- /dev/null
++++ b/vendor/os-still/Cargo.toml
+@@ -0,0 +1,21 @@
++# A copy of scripts/native-editor-shared/os-still in the Gitpervisor source: fix it there and copy it again.
++[package]
++name = "os-still"
++version = "0.0.0"
++edition = "2024"
++license = "MIT"
++publish = false
++
++# Figvisor · Filmvisor · Pdfvisor 가 함께 쓴다. 의존성은 세 편집기의 Cargo.lock 에 이미 있는 판만 — 새 꾸러미가 붙으면 편집기마다 고지와
++# 검사(build.mjs)를 다시 봐야 한다. 시험은 저장소 밖 target 으로 돌린다:
++#   CARGO_TARGET_DIR=<편집기 작업 폴더>/shared-target cargo test [-- --ignored]
++[dependencies]
++image = { version = "0.25", default-features = false, features = ["jpeg"] }
++
++[target.'cfg(windows)'.dependencies]
++windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
++
++[target.'cfg(target_os = "macos")'.dependencies]
++objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
++objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
++objc2-image-io = { version = "0.3", default-features = false, features = ["std", "CGImageProperties", "CGImageSource", "objc2-core-graphics"] }
+diff --git a/vendor/os-still/LICENSE b/vendor/os-still/LICENSE
+new file mode 100644
+index 0000000000000000000000000000000000000000..4acf955c117228504d3761b766f34421259c0c4d
+--- /dev/null
++++ b/vendor/os-still/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 imtelloper
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/vendor/os-still/src/image_io.rs b/vendor/os-still/src/image_io.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecdc4fbe21d208ddc4c552b15e572528ef0b0ad7
+--- /dev/null
++++ b/vendor/os-still/src/image_io.rs
+@@ -0,0 +1,82 @@
++//! macOS — ImageIO. HEIC · AVIF · RAW 를 시스템이 푼다. RAW 는 macOS 판마다 여는 기종이 다르다.
++//!
++//! 실제 Mac 에서 돌려 보지 못했다(컴파일만 확인) — 회전 · 색 · RAW 크기는 실기로 본다.
++
++use std::ptr::NonNull;
++
++use image::metadata::Orientation;
++use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize};
++use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB};
++use objc2_image_io::{CGImageSource, kCGImagePropertyOrientation, kCGImageSourceTypeIdentifierHint};
++
++use crate::{Error, Picture, check_size};
++
++#[link(name = "CoreServices", kind = "framework")]
++unsafe extern "C" {
++    // 이 함수 하나 때문에 바인딩 꾸러미(UniformTypeIdentifiers)를 새로 들이지 않는다.
++    fn UTTypeCreatePreferredIdentifierForTag(tag_class: &CFString, tag: &CFString, conforming_to: Option<&CFString>) -> Option<NonNull<CFString>>;
++}
++
++pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture, Error> {
++    let cannot = |why: &str| Error::CannotOpen(why.into());
++    let data = CFData::from_bytes(bytes);
++    // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다.
++    // SAFETY: 돌려받은 문자열은 우리 몫이다("Create" 규칙). 옵션 사전은 CFString → CFString 이다.
++    let source = unsafe {
++        let tag_class = CFString::from_static_str("public.filename-extension");
++        let kind = UTTypeCreatePreferredIdentifierForTag(&tag_class, &CFString::from_str(extension), None).map(|k| CFRetained::from_raw(k));
++        let options = kind.map(|k| CFDictionary::from_slices(&[kCGImageSourceTypeIdentifierHint], &[&*k]));
++        CGImageSource::with_data(&data, options.as_ref().map(|o| o.as_opaque()))
++    }
++    .ok_or_else(|| cannot("ImageIO doesn't know the format"))?;
++    // SAFETY: 살아 있는 source 를 읽기만 한다. 속성 사전의 회전값은 CFNumber 다(문서).
++    let (image, orientation) = unsafe {
++        // 모르는 기종의 RAW 는 겉모습대로 TIFF 로 열려 첫 칸의 작은 그림이 본그림처럼 나온다.
++        if raw && source.r#type().is_some_and(|t| t.to_string() == "public.tiff") {
++            return Err(cannot("ImageIO only sees the TIFF container of this raw file"));
++        }
++        let first = source.primary_image_index();
++        let orientation = source.properties_at_index(first, None).and_then(|p| {
++            let value = p.value((kCGImagePropertyOrientation as *const CFString).cast());
++            value.cast::<CFNumber>().as_ref().and_then(CFNumber::as_i32)
++        });
++        (source.image_at_index(first, None).ok_or_else(|| cannot("ImageIO can't decode the picture"))?, orientation)
++    };
++    let (width, height) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
++    let (stored_width, stored_height) = (width.try_into().unwrap_or(u32::MAX), height.try_into().unwrap_or(u32::MAX));
++    check_size(stored_width, stored_height)?;
++
++    // 픽셀은 파일의 색 공간 그대로 받고 ICC 를 함께 준다. 그 공간에 8비트 RGBA 로 그릴 수 없으면(회색조 · CMYK · 확장 범위) sRGB 로 바꿔 받는다.
++    // SAFETY: 프레임워크가 주는 상수다.
++    let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
++    let (rgba, space) = [CGImage::color_space(Some(&image)), srgb]
++        .into_iter()
++        .flatten()
++        .find_map(|space| Some((draw(&image, width, height, &space)?, space)))
++        .ok_or_else(|| cannot("CoreGraphics can't draw the picture"))?;
++    let icc = CGColorSpace::icc_data(Some(&space)).map(|d| d.to_vec());
++
++    // ImageIO 는 저장된 방향 그대로 주고 회전값을 따로 알려 준다.
++    let orientation = orientation.and_then(|o| Orientation::from_exif(o.try_into().ok()?)).unwrap_or(Orientation::NoTransforms);
++    Ok(Picture { width: stored_width, height: stored_height, rgba, icc, camera_preview: false }.upright(orientation))
++}
++
++/// `image` 를 `space` 의 RGBA 8비트로 그린다. CoreGraphics 는 알파를 곱한 형식으로만 그려 주므로 뒤에 되돌린다.
++fn draw(image: &CGImage, width: usize, height: usize, space: &CGColorSpace) -> Option<Vec<u8>> {
++    let mut rgba = vec![0u8; width * height * 4];
++    // SAFETY: 버퍼는 줄 길이 × 줄 수만큼이고, 그림판은 이 블록에서 끝난다.
++    unsafe {
++        let canvas = CGBitmapContextCreate(rgba.as_mut_ptr().cast(), width, height, 8, width * 4, Some(space), CGImageAlphaInfo::PremultipliedLast.0)?;
++        let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as f64, height as f64));
++        CGContext::draw_image(Some(&canvas), whole, Some(image));
++    }
++    for pixel in rgba.chunks_exact_mut(4) {
++        let alpha = u32::from(pixel[3]);
++        if alpha != 0 && alpha != 255 {
++            for c in &mut pixel[..3] {
++                *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
++            }
++        }
++    }
++    Some(rgba)
++}
+diff --git a/vendor/os-still/src/lib.rs b/vendor/os-still/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc87a6b68a91ccca08f37920d3523c9f4975355e
+--- /dev/null
++++ b/vendor/os-still/src/lib.rs
+@@ -0,0 +1,104 @@
++//! OS 로 사진 열기 — HEIC · AVIF · 카메라 RAW 를 우리 코드로 풀지 않고 Windows 는 WIC, macOS 는 ImageIO 에 맡긴다(우리 배포물에 디코더를
++//! 싣지 않는다). 세 편집기가 한 벌을 같이 쓴다.
++//!
++//! 부르는 쪽은 스스로 못 여는 형식만 넘긴다. OS 가 카메라 RAW 를 못 열면(없는 확장 · 모르는 기종 · Linux) 파일 속 JPEG 미리보기를 돌려주고
++//! [`Picture::camera_preview`] 로 밝힌다 — 화면에도 "카메라 미리보기"라고 적어야 한다.
++
++use image::metadata::Orientation;
++use image::{DynamicImage, RgbaImage};
++
++mod preview;
++
++#[cfg_attr(windows, path = "wic.rs")]
++#[cfg_attr(target_os = "macos", path = "image_io.rs")]
++#[cfg_attr(not(any(windows, target_os = "macos")), path = "no_os_decoder.rs")]
++mod os;
++
++/// 이보다 큰 파일은 열지 않는다(RAW 한 장은 수백 MB 까지다).
++pub const MAX_BYTES: usize = 1 << 30;
++/// 가로 · 세로 상한.
++pub const MAX_SIDE: u32 = 65_535;
++/// 픽셀 수 상한 — RGBA 로 1GiB. 작은 파일이 큰 크기를 적어 메모리를 채우는 것을 막는다.
++pub const MAX_PIXELS: u64 = 1 << 28;
++
++/// 바로 세운 그림(회전값을 이미 적용했다 — 다시 돌리지 말 것).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Picture {
++    pub width: u32,
++    pub height: u32,
++    /// 위 줄부터, 알파를 곱하지 않은 RGBA 8비트. 10비트 AVIF 와 RAW 도 Windows 디코더는 8비트로만 준다(실측) — 더 넓은 칸을 둘 까닭이 없다.
++    /// Windows 디코더는 AVIF 의 투명을 버리고 불투명하게 준다(실측).
++    pub rgba: Vec<u8>,
++    /// 픽셀의 ICC 프로필. 없으면 sRGB 로 본다.
++    pub icc: Option<Vec<u8>>,
++    /// 본그림이 아니라 카메라가 파일에 넣어 둔 미리보기다 — 본그림보다 작을 수 있고, 카메라가 색과 노출을 이미 정한 그림이다.
++    pub camera_preview: bool,
++}
++
++impl Picture {
++    /// 저장된 방향의 그림을 세운다.
++    fn upright(mut self, orientation: Orientation) -> Self {
++        if orientation != Orientation::NoTransforms {
++            let stored = RgbaImage::from_raw(self.width, self.height, self.rgba).expect("rgba holds width * height pixels");
++            let mut turned = DynamicImage::ImageRgba8(stored);
++            turned.apply_orientation(orientation);
++            (self.width, self.height) = (turned.width(), turned.height());
++            self.rgba = turned.into_rgba8().into_raw();
++        }
++        self
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Error {
++    /// 상한을 넘었다 — 다른 디코더로 다시 시도하지 말 것.
++    TooLarge,
++    /// 이 컴퓨터로는 못 연다(까닭은 로그용 영어). 다른 길(FFmpeg 등)이 있으면 그리로 넘긴다.
++    CannotOpen(String),
++}
++
++impl std::fmt::Display for Error {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::TooLarge => f.write_str("the picture is too large"),
++            Self::CannotOpen(why) => write!(f, "the operating system can't open the picture: {why}"),
++        }
++    }
++}
++
++impl std::error::Error for Error {}
++
++/// `bytes` 를 연다. `name` 은 확장자만 쓴다 — RAW 는 대부분 TIFF 라 내용만으로는 OS 가 알아보지 못하는 것이 있다.
++/// 2400만 화소 RAW 에 1초 넘게 걸린다(실측) — 창 스레드에서 부르지 말 것.
++pub fn decode(bytes: &[u8], name: &str) -> Result<Picture, Error> {
++    if bytes.len() > MAX_BYTES {
++        return Err(Error::TooLarge);
++    }
++    let extension = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
++    let raw = may_be_camera_raw(bytes);
++    match os::decode(bytes, &extension, raw) {
++        // HEIF · AVIF 에서는 미리보기를 찾지 않는다 — EXIF 에 든 손톱만 한 그림을 사진이라고 돌려주면, 본그림을 열 수 있는 다음 길(FFmpeg)을 막는다.
++        Err(Error::CannotOpen(why)) if raw => preview::decode(bytes).ok_or(Error::CannotOpen(why)),
++        opened => opened,
++    }
++}
++
++/// HEIF · AVIF · JPEG XL · OpenEXR 이 아니면 카메라 RAW 로 본다. RAW 앞머리는 제조사마다 달라 다 적을 수 없고, 어떤 형식인지는 부르는 쪽이 이미 가렸다.
++fn may_be_camera_raw(bytes: &[u8]) -> bool {
++    let iso_picture = bytes.get(4..8) == Some(b"ftyp") && bytes.get(8..12) != Some(b"crx ");
++    !(iso_picture || bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL ") || bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]))
++}
++
++/// 픽셀을 풀기 전에 부른다.
++fn check_size(width: u32, height: u32) -> Result<(), Error> {
++    if width == 0 || height == 0 {
++        return Err(Error::CannotOpen("the picture has no pixels".into()));
++    }
++    if width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
++        return Err(Error::TooLarge);
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/vendor/os-still/src/no_os_decoder.rs b/vendor/os-still/src/no_os_decoder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c65047af91963768dc0f605783e684ae62d9c3f6
+--- /dev/null
++++ b/vendor/os-still/src/no_os_decoder.rs
+@@ -0,0 +1,7 @@
++//! Linux — 어디서나 믿고 부를 OS 디코더가 없다. 부르는 쪽이 FFmpeg 등으로 넘긴다.
++
++use crate::{Error, Picture};
++
++pub(crate) fn decode(_bytes: &[u8], _extension: &str, _raw: bool) -> Result<Picture, Error> {
++    Err(Error::CannotOpen("this system has no picture decoder of its own".into()))
++}
+diff --git a/vendor/os-still/src/preview.rs b/vendor/os-still/src/preview.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c952203b98e54e5a9eaadb8d4635e99956b0c89
+--- /dev/null
++++ b/vendor/os-still/src/preview.rs
+@@ -0,0 +1,75 @@
++//! 카메라가 RAW 안에 넣어 둔 JPEG 미리보기 — OS 가 모르는 기종 · 확장이 없는 Windows · Linux 에서 쓴다.
++//!
++//! 제조사마다 다른 구조(TIFF · ISO 상자 · 독자 형식)를 풀지 않고 JPEG 시작 표시를 훑는다. 어느 그릇이든 같은 코드로 되고, 망가진 구조에 걸릴 일이 없다.
++// ponytail: 손실 압축 DNG 는 센서 조각도 8비트 JPEG 라, 미리보기가 그보다 작으면 조각을 집을 수 있다. 문제가 되면 TIFF 태그로 미리보기 칸만 본다.
++
++use image::codecs::jpeg::JpegDecoder;
++use image::metadata::Orientation;
++use image::{DynamicImage, ImageDecoder};
++
++use crate::{Picture, check_size};
++
++/// 크기 칸(SOF)까지 따라가 볼 JPEG 조각 수. 실제 파일은 스무 개 안쪽이다.
++const MAX_SEGMENTS: usize = 64;
++
++pub(crate) fn decode(bytes: &[u8]) -> Option<Picture> {
++    let (start, ..) = largest_jpeg(bytes)?;
++    let mut jpeg = JpegDecoder::new(std::io::Cursor::new(&bytes[start..])).ok()?;
++    let (width, height) = jpeg.dimensions();
++    check_size(width, height).ok()?;
++    let icc = jpeg.icc_profile().ok()?;
++    // 미리보기는 대개 센서 방향 그대로이고 회전값은 바깥 파일에만 있다. JPEG 스스로 회전값을 들고 있으면(RAF · RW2) 그것이 맞다.
++    let orientation = match jpeg.orientation().ok()? {
++        Orientation::NoTransforms => container_orientation(bytes),
++        own => own,
++    };
++    let rgba = DynamicImage::from_decoder(jpeg).ok()?.into_rgba8().into_raw();
++    Some(Picture { width, height, rgba, icc, camera_preview: true }.upright(orientation))
++}
++
++/// 넓이가 가장 큰 JPEG 의 (시작, 가로, 세로).
++pub(crate) fn largest_jpeg(bytes: &[u8]) -> Option<(usize, u32, u32)> {
++    let starts = bytes.windows(3).enumerate().filter(|(_, w)| *w == [0xff, 0xd8, 0xff]).map(|(at, _)| at);
++    // 상한을 넘는 것은 여기서 거른다 — 센서 데이터가 우연히 JPEG 처럼 보여 진짜 미리보기를 밀어내지 않게.
++    let sized = starts.filter_map(|at| jpeg_size(&bytes[at..]).filter(|&(w, h)| check_size(w, h).is_ok()).map(|(w, h)| (at, w, h)));
++    // 같은 넓이면 앞의 것(`max_by_key` 는 뒤의 것을 준다).
++    sized.reduce(|best, next| if area(next) > area(best) { next } else { best })
++}
++
++fn area((_, width, height): (usize, u32, u32)) -> u64 {
++    u64::from(width) * u64::from(height)
++}
++
++/// `jpeg` 가 사진으로 볼 수 있는 JPEG 면 그 크기. 무손실(SOF3)과 12비트는 센서 원본이라 뺀다.
++fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
++    let be16 = |at: usize| jpeg.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
++    let mut at = 2;
++    for _ in 0..MAX_SEGMENTS {
++        let (marker, length) = (be16(at)?, usize::from(be16(at + 2)?));
++        match marker {
++            0xffc0..=0xffc2 => {
++                let (precision, components) = (*jpeg.get(at + 4)?, *jpeg.get(at + 9)?);
++                let (height, width) = (be16(at + 5)?, be16(at + 7)?);
++                return (precision == 8 && matches!(components, 1 | 3)).then_some((width.into(), height.into()));
++            }
++            // 표 · 앱 정보 · 설명
++            0xffc4 | 0xffdb | 0xffdd | 0xffe0..=0xffef | 0xfffe if length >= 2 => at += 2 + length,
++            _ => return None,
++        }
++    }
++    None
++}
++
++/// 바깥 파일(TIFF 계열 · ORF · CR3)에 적힌 회전값.
++fn container_orientation(bytes: &[u8]) -> Orientation {
++    // CR3 은 ISO 상자라 회전값이 앞쪽 CMT1 상자 속 TIFF 에 있다.
++    let head = &bytes[..bytes.len().min(1 << 16)];
++    let cmt1 = head.windows(4).position(|w| w == b"CMT1").map(|at| &bytes[at + 4..]);
++    // ORF 는 앞 표시만 다른 TIFF 인데 image 크레이트는 표준 표시만 안다 — 첫 칸이 든 앞머리를 떠서 표시를 바꿔 읽는다.
++    let orf_as_tiff = match bytes.get(..4) {
++        Some(b"IIRO" | b"IIRS") => Some([b"II*\0", &head[4..]].concat()),
++        Some(b"MMOR") => Some([b"MM\0*", &head[4..]].concat()),
++        _ => None,
++    };
++    Orientation::from_exif_chunk(orf_as_tiff.as_deref().or(cmt1).unwrap_or(bytes)).unwrap_or(Orientation::NoTransforms)
++}
+diff --git a/vendor/os-still/src/tests.rs b/vendor/os-still/src/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..29b7458d59281024c9a3b7f98a84c73042c26b04
+--- /dev/null
++++ b/vendor/os-still/src/tests.rs
+@@ -0,0 +1,303 @@
++use image::codecs::jpeg::JpegEncoder;
++
++use super::*;
++
++/// `width` × `height` 단색 JPEG.
++fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
++    let mut out = Vec::new();
++    let pixels = rgb.repeat((width * height) as usize);
++    JpegEncoder::new(&mut out).encode(&pixels, width, height, image::ExtendedColorType::Rgb8).expect("jpeg");
++    out
++}
++
++/// TIFF 칸 하나: (태그, 형, 값 바이트). 형 3 = SHORT, 4 = LONG, 5 = RATIONAL, 10 = SRATIONAL.
++type Entry = (u16, u16, Vec<u8>);
++
++fn shorts(tag: u16, values: &[u16]) -> Entry {
++    (tag, 3, values.iter().flat_map(|v| v.to_le_bytes()).collect())
++}
++
++/// `out` 끝에 IFD 하나를 쓰고 그 자리를 돌려준다.
++fn write_ifd(out: &mut Vec<u8>, mut entries: Vec<Entry>) -> usize {
++    entries.sort_by_key(|e| e.0);
++    let at = out.len();
++    let mut spill_at = at + 2 + 12 * entries.len() + 4;
++    let mut spill = Vec::new();
++    out.extend((entries.len() as u16).to_le_bytes());
++    for (tag, kind, mut value) in entries {
++        let size = match kind {
++            1 | 2 => 1,
++            3 => 2,
++            4 => 4,
++            _ => 8,
++        };
++        out.extend(tag.to_le_bytes());
++        out.extend(kind.to_le_bytes());
++        out.extend(((value.len() / size) as u32).to_le_bytes());
++        if value.len() <= 4 {
++            value.resize(4, 0);
++            out.extend(value);
++        } else {
++            out.extend((spill_at as u32).to_le_bytes());
++            value.resize(value.len().next_multiple_of(4), 0);
++            spill_at += value.len();
++            spill.extend(value);
++        }
++    }
++    out.extend([0; 4]);
++    out.extend(spill);
++    at
++}
++
++/// 비율 자리(`x`, `y` = 0 ~ 1)의 픽셀.
++fn at(p: &Picture, x: f64, y: f64) -> [u8; 4] {
++    let i = ((f64::from(p.height) * y) as usize * p.width as usize + (f64::from(p.width) * x) as usize) * 4;
++    p.rgba[i..i + 4].try_into().expect("four bytes")
++}
++
++#[test]
++fn the_largest_embedded_jpeg_is_the_preview_and_stands_upright() {
++    // 회전 6(시계 방향 90도)인 TIFF 겉에 작은 그림 · 큰 그림 · 그보다 큰 무손실 조각(센서 원본)
++    let mut raw = b"II*\0\0\0\0\0".to_vec();
++    let ifd = write_ifd(&mut raw, vec![shorts(274, &[6])]);
++    raw[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
++    raw.extend(jpeg(16, 8, [0, 0, 200]));
++    raw.extend([0xff, 0xd8, 0xff, 0x12, 0xff]);
++    raw.extend(jpeg(96, 64, [0, 200, 0]));
++    let mut lossless = jpeg(200, 200, [0, 0, 0]);
++    let sof = lossless.windows(2).position(|w| w == [0xff, 0xc0]).expect("SOF0");
++    lossless[sof + 1] = 0xc3;
++    raw.extend(lossless);
++
++    let p = preview::decode(&raw).expect("a preview");
++    assert_eq!((p.width, p.height, p.camera_preview), (64, 96, true));
++    let [r, g, b, a] = at(&p, 0.5, 0.5);
++    assert!(r < 20 && g > 180 && b < 20 && a == 255, "{:?}", (r, g, b, a));
++
++    // ORF: 앞 표시만 다른 TIFF 다.
++    raw[..4].copy_from_slice(b"IIRO");
++    assert_eq!(preview::decode(&raw).map(|p| (p.width, p.height)), Some((64, 96)));
++
++    // CR3: 회전값이 CMT1 상자 속 TIFF 에 있다.
++    let mut cr3 = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\0\0\0\x2aCMT1".to_vec();
++    let mut cmt1 = b"II*\0\x08\0\0\0".to_vec();
++    write_ifd(&mut cmt1, vec![shorts(274, &[8])]);
++    cr3.extend(cmt1);
++    cr3.extend(jpeg(96, 64, [0, 200, 0]));
++    assert_eq!(preview::decode(&cr3).map(|p| (p.width, p.height)), Some((64, 96)));
++}
++
++#[test]
++fn a_picture_the_system_cannot_open_says_so() {
++    for (name, bytes) in [("a.nef", &b""[..]), ("a.nef", b"II"), ("a", b"II*\0\xff\xff\xff\xff"), ("a.dng", b"II*\0\x08\0\0\0\0\0"), ("a.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")] {
++        assert!(matches!(decode(bytes, name), Err(Error::CannotOpen(_))), "{name} {bytes:?}");
++    }
++    // HEIF 속 손톱 그림은 사진 대신 내놓지 않는다.
++    let mut heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec();
++    heic.extend(jpeg(96, 64, [0, 200, 0]));
++    assert!(decode(&heic, "a.heic").is_err());
++}
++
++#[test]
++fn sizes_past_the_limits_are_refused_before_any_pixels() {
++    assert_eq!(check_size(MAX_SIDE + 1, 1), Err(Error::TooLarge));
++    assert_eq!(check_size(MAX_SIDE, MAX_SIDE), Err(Error::TooLarge));
++    assert!(matches!(check_size(0, 5), Err(Error::CannotOpen(_))));
++    assert_eq!(check_size(1 << 14, 1 << 14), Ok(()));
++    // 크기 칸만 부풀린 작은 JPEG — 뒤에 있는 진짜 미리보기를 가리지도 않는다.
++    let mut bomb = jpeg(16, 16, [9, 9, 9]);
++    let sof = bomb.windows(2).position(|w| w == [0xff, 0xc0]).expect("SOF0");
++    bomb[sof + 5..sof + 9].fill(0xff);
++    assert!(preview::decode(&bomb).is_none());
++    bomb.extend(jpeg(96, 64, [0, 200, 0]));
++    assert_eq!(preview::decode(&bomb).map(|p| (p.width, p.height)), Some((96, 64)));
++}
++
++/// 고정 씨앗의 난수(xorshift) — 실패한 회차를 그대로 다시 만들 수 있다.
++fn next(seed: &mut u64) -> usize {
++    *seed ^= *seed << 13;
++    *seed ^= *seed >> 7;
++    *seed ^= *seed << 17;
++    (*seed >> 8) as usize
++}
++
++/// `whole` 의 바이트 1 ~ 8개를 바꾸고 넷에 한 번은 뒤를 자른다.
++fn damaged(whole: &[u8], seed: &mut u64) -> Vec<u8> {
++    let mut bytes = whole.to_vec();
++    for _ in 0..=next(seed) % 8 {
++        let i = next(seed) % bytes.len();
++        bytes[i] = next(seed) as u8;
++    }
++    if next(seed).is_multiple_of(4) {
++        bytes.truncate(next(seed) % bytes.len());
++    }
++    bytes
++}
++
++#[test]
++fn damaged_files_never_panic_the_preview_reader() {
++    let mut whole = b"II*\0\0\0\0\0".to_vec();
++    let ifd = write_ifd(&mut whole, vec![shorts(274, &[6])]);
++    whole[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
++    whole.extend(jpeg(16, 8, [0, 0, 200]));
++    whole.extend(jpeg(40, 24, [200, 90, 30]));
++    let mut seed = 0x5eed_0001;
++    for _ in 0..20_000 {
++        let bytes = damaged(&whole, &mut seed);
++        // 크기 칸이 부풀려진 것은 풀기까지 하지 않는다 — 상한 안이라 메모리만 1GiB 씩 잡아 시험이 느려진다.
++        if preview::largest_jpeg(&bytes).is_none_or(|(_, w, h)| u64::from(w) * u64::from(h) < 1 << 16) {
++            let _ = preview::decode(&bytes);
++        }
++    }
++}
++
++/// Windows 는 이미지 확장이 있어야 하고 macOS 는 아직 돌려 본 적이 없어, JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`.
++#[cfg(any(windows, target_os = "macos"))]
++mod system_decoders {
++    use super::*;
++
++    fn long(tag: u16, value: usize) -> Entry {
++        (tag, 4, (value as u32).to_le_bytes().to_vec())
++    }
++
++    fn rationals(tag: u16, kind: u16, values: &[i32]) -> Entry {
++        (tag, kind, values.iter().flat_map(|v| [*v, 10_000]).flat_map(i32::to_le_bytes).collect())
++    }
++
++    const SENSOR: (usize, usize) = (256, 192);
++
++    /// 첫 칸은 48×36 미리보기(빨강), 센서 원본(256×192, 왼쪽만 밝다)은 딸린 칸에 있는 DNG — 카메라가 쓰는 배치 그대로다.
++    fn dng(orientation: u16, sensor_compression: u16) -> Vec<u8> {
++        let (w, h) = SENSOR;
++        let mut out = b"II*\0\0\0\0\0".to_vec();
++        let preview_at = out.len();
++        out.extend([200u8, 0, 0].repeat(48 * 36));
++        let sensor_at = out.len();
++        out.extend((0..h).flat_map(|_| 0..w).flat_map(|x| if x < w / 2 { 50_000u16 } else { 500 }.to_le_bytes()));
++        let sensor = vec![
++            long(254, 0),
++            long(256, w),
++            long(257, h),
++            shorts(258, &[16]),
++            shorts(259, &[sensor_compression]),
++            shorts(262, &[32803]),
++            long(273, sensor_at),
++            shorts(277, &[1]),
++            long(278, h),
++            long(279, w * h * 2),
++            shorts(33421, &[2, 2]),
++            (33422, 1, vec![0, 1, 1, 2]),
++            long(50717, 65535),
++        ];
++        let sensor_ifd = write_ifd(&mut out, sensor);
++        let first = vec![
++            long(254, 1),
++            long(256, 48),
++            long(257, 36),
++            shorts(258, &[8, 8, 8]),
++            shorts(259, &[1]),
++            shorts(262, &[2]),
++            (271, 2, b"Test\0".to_vec()),
++            (272, 2, b"Camera\0".to_vec()),
++            long(273, preview_at),
++            shorts(274, &[orientation]),
++            shorts(277, &[3]),
++            long(278, 36),
++            long(279, 48 * 36 * 3),
++            long(330, sensor_ifd),
++            (50706, 1, vec![1, 4, 0, 0]),
++            (50707, 1, vec![1, 1, 0, 0]),
++            (50708, 2, b"Test Camera\0".to_vec()),
++            // XYZ(D65) → 카메라 = sRGB 행렬
++            rationals(50721, 10, &[32405, -15371, -4985, -9693, 18760, 416, 556, -2040, 10572]),
++            rationals(50728, 5, &[10_000, 10_000, 10_000]),
++            shorts(50778, &[21]),
++        ];
++        let first_ifd = write_ifd(&mut out, first);
++        out[4..8].copy_from_slice(&(first_ifd as u32).to_le_bytes());
++        out
++    }
++
++    /// JPEG 는 확장 없이 열린다. 나머지 시험은 평소에 건너뛰므로, 이것이 없으면 OS 갈래가 통째로 고장 나도 `cargo test` 가 초록이다.
++    #[test]
++    fn the_system_decoder_opens_a_plain_picture() {
++        let p = os::decode(&jpeg(96, 64, [0, 200, 0]), "jpg", false).expect("a JPEG");
++        assert_eq!((p.width, p.height, p.camera_preview), (96, 64, false));
++        let [r, g, b, a] = at(&p, 0.5, 0.5);
++        assert!(r < 20 && g > 180 && b < 20 && a == 255, "{:?}", (r, g, b, a));
++    }
++
++    /// 두 견본의 원본은 왼쪽 위 빨강 · 오른쪽 위 초록 · 왼쪽 아래 파랑 · 오른쪽 아래 흰색인 640×480 이다. HEIC 는 Windows 의 인코더로 만들어 회전 상자(반시계 90도)와
++    /// Display P3 프로필을 넣었고(세워 찍은 전화기 사진과 같은 꼴), AVIF 는 FFmpeg 로 만들었다.
++    const HEIC: &[u8] = include_bytes!("../testdata/rotated-p3.heic");
++    const AVIF: &[u8] = include_bytes!("../testdata/quad.avif");
++
++    #[test]
++    #[ignore = "HEIF · HEVC · AV1 이미지 확장이 있어야 한다"]
++    fn heic_and_avif_open_whole_and_upright() {
++        let [r, g, b, w] = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
++        for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w])] {
++            let p = decode(bytes, name).expect(name);
++            assert_eq!((p.width, p.height, p.camera_preview), (size.0, size.1, false), "{name}");
++            for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
++                let got = at(&p, x, y);
++                assert!(got[3] == 255 && got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12), "{name} {x} {y}: {got:?}");
++            }
++        }
++        // 프로필을 놓치면 전화기 사진이 물빠진 색으로 보인다.
++        assert_eq!(decode(HEIC, "a.heic").expect("heic").icc.map(|i| i.len()), Some(598));
++    }
++
++    /// 기본 호출은 48×36 짜리를 본그림이라고 준다 — RAW 디코더를 콕 집어 불러야 센서 크기가 나온다.
++    #[test]
++    #[ignore = "RAW 이미지 확장이 있어야 한다"]
++    fn a_dng_opens_at_the_sensor_size_and_upright() {
++        let (w, h) = SENSOR;
++        for (orientation, size, bright, dark) in [(1, (w, h), (0.2, 0.5), (0.8, 0.5)), (6, (h, w), (0.5, 0.2), (0.5, 0.8)), (8, (h, w), (0.5, 0.8), (0.5, 0.2))] {
++            for name in ["a.dng", "a.DNG", "a.tif"] {
++                let p = decode(&dng(orientation, 1), name).expect(name);
++                assert_eq!((p.width as usize, p.height as usize, p.camera_preview), (size.0, size.1, false), "{name} {orientation}");
++                let (light, shade) = (at(&p, bright.0, bright.1), at(&p, dark.0, dark.1));
++                assert!(light[1] > shade[1].saturating_add(60), "{name} {orientation}: {light:?} {shade:?}");
++            }
++        }
++    }
++
++    /// RAW 디코더가 못 푸는 압축이면 DNG 만 기본 호출로 내려가고, 그 그림은 미리보기라고 밝힌다.
++    #[cfg(windows)]
++    #[test]
++    #[ignore = "RAW 이미지 확장이 있어야 한다"]
++    fn a_dng_the_raw_decoder_refuses_opens_as_a_preview() {
++        let damaged = dng(6, 34892);
++        let p = decode(&damaged, "a.dng").expect("the preview");
++        assert_eq!((p.width, p.height, p.camera_preview), (36, 48, true));
++        // 다른 RAW 는 TIFF 첫 칸의 작은 그림을 본그림이라고 내놓지 않는다.
++        assert!(matches!(decode(&damaged, "a.nef"), Err(Error::CannotOpen(_))));
++    }
++
++    #[test]
++    #[ignore = "이미지 확장이 있어야 한다"]
++    fn damaged_files_never_panic_the_system_decoders() {
++        let mut seed = 0x5eed_0002;
++        for (name, whole) in [("a.heic", HEIC.to_vec()), ("a.avif", AVIF.to_vec()), ("a.dng", dng(6, 1))] {
++            for _ in 0..300 {
++                let _ = decode(&damaged(&whole, &mut seed), name);
++            }
++        }
++    }
++
++    /// 실물 견본 표 — `OS_STILL_SAMPLES=<사진 폴더> cargo test --release real_samples -- --ignored --nocapture`.
++    #[test]
++    #[ignore = "실물 사진 폴더가 있어야 한다"]
++    fn real_samples() {
++        let folder = std::env::var("OS_STILL_SAMPLES").expect("OS_STILL_SAMPLES");
++        for entry in std::fs::read_dir(&folder).expect("folder").flatten() {
++            let (name, bytes) = (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).expect("file"));
++            let started = std::time::Instant::now();
++            match decode(&bytes, &name) {
++                Ok(p) => println!("{name}: {}x{} preview={} icc={:?} {:?}", p.width, p.height, p.camera_preview, p.icc.map(|i| i.len()), started.elapsed()),
++                Err(e) => println!("{name}: {e} {:?}", started.elapsed()),
++            }
++        }
++    }
++}
+diff --git a/vendor/os-still/src/wic.rs b/vendor/os-still/src/wic.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8bab8e6eb46590a80df5c5c8b7a775d5adda443
+--- /dev/null
++++ b/vendor/os-still/src/wic.rs
+@@ -0,0 +1,130 @@
++//! Windows — WIC. HEIF · AV1 · RAW 디코더는 Windows 의 이미지 확장이 준다(Windows 11 24H2 부터 기본, 그 전 판 · Server 는 없을 수 있다).
++
++use image::metadata::Orientation;
++use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
++use windows::Win32::Graphics::Imaging::{
++    CLSID_WICImagingFactory, GUID_ContainerFormatRaw, GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICImagingFactory, IWICStream,
++    WICColorContextProfile, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
++};
++use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
++use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
++use windows::core::{Result as ComResult, w};
++
++use crate::{Error, Picture, check_size};
++
++impl From<windows::core::Error> for Error {
++    fn from(e: windows::core::Error) -> Self {
++        Self::CannotOpen(e.to_string())
++    }
++}
++
++pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture, Error> {
++    let _com = ComGuard::init()?;
++    // SAFETY: ComGuard 가 이 스레드의 COM 을 초기화했다.
++    let wic: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
++    if !raw {
++        return read_picture(&wic, open_any(&wic, bytes)?, false);
++    }
++    // RAW 는 디코더를 콕 집어 부른다. 고르기를 WIC 에 맡기면 DNG 는 320×240 같은 미리보기가 본그림인 것처럼 나오고(실측), 다른 RAW 도 겉이
++    // TIFF 라 TIFF 디코더가 첫 칸의 작은 그림을 낼 수 있다.
++    match open_raw(&wic, bytes).map_err(Error::from).and_then(|d| read_picture(&wic, d, true)) {
++        // 센서 데이터가 손실 압축인 DNG 등 — 기본 DNG 디코더가 미리보기라도 크게 준다.
++        Err(Error::CannotOpen(_)) if extension == "dng" => Ok(Picture { camera_preview: true, ..read_picture(&wic, open_any(&wic, bytes)?, true)? }),
++        opened => opened,
++    }
++}
++
++fn stream(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICStream> {
++    // SAFETY: 스트림은 `bytes` 를 복사하지 않고 가리킨다 — 이 모듈이 만든 WIC 객체는 모두 `decode` 안에서 끝난다.
++    unsafe {
++        let stream = wic.CreateStream()?;
++        stream.InitializeFromMemory(bytes)?;
++        Ok(stream)
++    }
++}
++
++fn open_any(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICBitmapDecoder> {
++    // SAFETY: 살아 있는 스트림을 넘긴다.
++    unsafe { wic.CreateDecoderFromStream(&stream(wic, bytes)?, std::ptr::null(), WICDecodeMetadataCacheOnDemand) }
++}
++
++fn open_raw(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICBitmapDecoder> {
++    // SAFETY: 살아 있는 스트림을 넘긴다.
++    unsafe {
++        let decoder = wic.CreateDecoder(&GUID_ContainerFormatRaw, std::ptr::null())?;
++        decoder.Initialize(&stream(wic, bytes)?, WICDecodeMetadataCacheOnDemand)?;
++        Ok(decoder)
++    }
++}
++
++/// 첫 장을 읽는다. HEIF 는 디코더가 회전까지 해서 주고, RAW 는 센서 방향 그대로 주며 회전값만 따로 알린다(실측) — `turn` 은 RAW 에만 켠다.
++fn read_picture(wic: &IWICImagingFactory, decoder: IWICBitmapDecoder, turn: bool) -> Result<Picture, Error> {
++    // SAFETY: 살아 있는 객체만 쓰고, 버퍼는 줄 길이 × 줄 수만큼 잡는다. 크기 상한 덕에 u32 를 넘지 않는다.
++    unsafe {
++        let frame = decoder.GetFrame(0)?;
++        let (mut width, mut height) = (0, 0);
++        frame.GetSize(&mut width, &mut height)?;
++        check_size(width, height)?;
++        let pixels = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
++        let mut rgba = vec![0; width as usize * height as usize * 4];
++        pixels.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
++        // 색 정보를 못 읽는다고 그림까지 버리지는 않는다 — sRGB 로 본다.
++        let icc = icc_profile(wic, &frame).unwrap_or(None);
++        let orientation = if turn { orientation(&frame) } else { None };
++        Ok(Picture { width, height, rgba, icc, camera_preview: false }.upright(orientation.unwrap_or(Orientation::NoTransforms)))
++    }
++}
++
++/// 회전값 칸이 없는 파일이 많다 — 없으면 저장된 방향이 곧 바른 방향이다.
++fn orientation(frame: &IWICBitmapFrameDecode) -> Option<Orientation> {
++    let mut value = PROPVARIANT::default();
++    // SAFETY: 살아 있는 프레임에서 값 하나를 읽는다.
++    unsafe { frame.GetMetadataQueryReader().ok()?.GetMetadataByName(w!("System.Photo.Orientation"), &mut value).ok()? };
++    Orientation::from_exif(u16::try_from(&value).ok()?.try_into().ok()?)
++}
++
++fn icc_profile(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> ComResult<Option<Vec<u8>>> {
++    // 개수를 먼저 묻지 않는다 — 바인딩에 빈 조각을 넘기면 널이 아니라서 성공이라며 0 을 준다(실측). 실제 파일은 한둘이다.
++    // SAFETY: 받을 칸은 모두 우리가 잡았고 길이를 함께 넘긴다.
++    unsafe {
++        let mut contexts = (0..4).map(|_| wic.CreateColorContext().map(Some)).collect::<ComResult<Vec<_>>>()?;
++        let mut count = 0;
++        frame.GetColorContexts(&mut contexts, &mut count)?;
++        for context in contexts.iter().flatten().take(count as usize) {
++            if context.GetType()? == WICColorContextProfile {
++                // 길이만 묻는 호출이다. 빈 조각이라 "버퍼가 작다"는 오류와 함께 길이가 온다.
++                let mut length = 0;
++                let _ = context.GetProfileBytes(&mut [], &mut length);
++                let mut profile = vec![0; length as usize];
++                context.GetProfileBytes(&mut profile, &mut length)?;
++                return Ok(Some(profile));
++            }
++        }
++        Ok(None)
++    }
++}
++
++/// 이 스레드의 COM 초기화 짝.
++struct ComGuard(bool);
++
++impl ComGuard {
++    fn init() -> ComResult<Self> {
++        // SAFETY: 같은 스레드에서 Drop 이 짝을 맞춘다.
++        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
++        if result == RPC_E_CHANGED_MODE {
++            // 편집기가 이미 STA 로 초기화한 스레드 — 그대로 쓸 수 있고, 남의 초기화라 풀지 않는다.
++            return Ok(Self(false));
++        }
++        result.ok()?;
++        Ok(Self(true))
++    }
++}
++
++impl Drop for ComGuard {
++    fn drop(&mut self) {
++        if self.0 {
++            // SAFETY: init 이 성공한 같은 스레드.
++            unsafe { CoUninitialize() };
++        }
++    }
++}
+diff --git a/vendor/os-still/testdata/quad.avif b/vendor/os-still/testdata/quad.avif
+new file mode 100644
+index 0000000000000000000000000000000000000000..4aae0eb19cc7ecb021f453fca24f637355037ccb
+GIT binary patch
+literal 452
+zcmZQzU{FXasVqn=%S>Yc0uY^>nP!-qnV9D5Xy^nK`k9+rk_eIm0{x7XoFWL5fuSHX
+zxdg@r(E&hyX;G?2VqQv4Dp(a?L1sxVSP3JLl*`P?PX_T^7#J9V5JWOCDgx=nK&+9O
+znFn?PSVjuSNo4{GgLsK$28Pc0Ir(5SvoZ^c3V`C?nFY!DKw2cTxF8jzkb!}z0jT@|
+zkReczS&<2(8JIaZIDiySVws_HBMT2mNH{q^rzkHurvhj)F9Tx(P)IzpAU6>t2LwQe
+zu`n_<vjCZ^b5jyaxVR+M)c^fXVKHG7Fq*<B_<(_hfl=Ye%mue|e!n&R^k>u7)64C5
+zo2>kCaL12@Ugj+J7Psdv-+6+swfTO)R4GoOjcaFV?%ls$KX-n<_4+6Ix|bS-m6|s^
+zztWI<J%>w2Ct!Q`pDo{G_{?8Bbl!Z^@~nHQ#{2hMGWZW|=ipq?wk2qeh`4mwk>`_c
+hEIzjG@wIk;ucyaVmsI3;&FSiEe65`QT;<J<3;;;sh7kY&
+
+literal 0
+HcmV?d00001
+
+diff --git a/vendor/os-still/testdata/rotated-p3.heic b/vendor/os-still/testdata/rotated-p3.heic
+new file mode 100644
+index 0000000000000000000000000000000000000000..42cb72ce086e432169801cb29c294e4a8b21c296
+GIT binary patch
+literal 1800
+zcmdT_U2GIp6#ni^7rO1X(6~ywHf9JyHx*)`i7`OarYs7LlBQN8keE(qciWrn&oH~C
+zB@x+ZW5R=iQImZHqN2uN8<B+YV6hKkngEU9gC+(Njc62>7D*py$M4RxsSg4%J{V8-
+z-t*mazI*4KbAJ|qk<9P2`xDXvB`uTd6;4Yt`K;X54(Qj?iM*+Nl$HJQl;cCdmR5cN
+zFX(Dp=F{Fluzym@Owt=^>>uPHp#bRX-)pT`aKR`*&(<O7(bvjU)(a;Fn$=2dWt|*2
+zil#<OzNCJN;XN*G$EIE;Z7WM#Smx{mHAO3sdWB$!U)v%?8{r5W5G>)&?97ZnrGA8~
+z)wYR{a9u^v6+>6QV58P{l+MO>;Z6OE=SV;kSDp8MpLp9|e$n8pIyIqAJ4SkWOpNUr
+zKD6c>KeODHLy{VLd3iZiP&(N>gV%bkY|62nY?Al|MJQ`x?K63&>*;pm#hts1rN1JC
+z6<n?c^`@0$g7=c!<7864S#>YgU3`@eKgdF<0K<Jgu2;C%$BYbNtKW>1!~MWor@Lzl
+zv5Lv)^YLMYdwo2j@L=BN*$@|r!<Mwj6+aS(;)$F^Tq16=Y=<1pAbvvSOig+163}wm
+zb=@<IwvMlX(H5ZM^r9`g5vZvE&Q0W!%^Uo=KdlC0&93|H3D<3%hB);hYtF+E{KIvx
+z4?-+`$2J|)<Ld0SB<nwQ9H`m}Jiu5hcK=)dVtmsr-kykuihlk;WtBiWHNgBmQ9Bk&
+zWS)PHI?Ps&7$kDAk%EbRFwlwSyYM3(zY_!KC0oKGJBBRMoGFo^w^rI|KU0<)A|PJX
+zhXb@nq?2IQo>W_L?uNQxDwejSlbF9a^ZtLNw6S#DRQs8Uicc%w-1u%|_eWiqKOXL=
+zX(~iMXq`UMI(PK;OW)0&AOGZ$b$f4Zy?(Ywtnsg!)&VRVL!?I>io8E@W5Au;?Yg61
+z+=ux;UURC!y-<I0rv0tCVsy`M`2kgi!Gm{F;+c~#*BOtlEO!509i|!@u5DYl`IptN
+z^j-aGbdvW(7e6%I90_cgEX50lUpG5h=NV)FfzN(+$B%ES9vS-l`^gn&0)?`oSLa|9
+zXa!_p$>zxH!2_#yoO0ioyik1Xn0*6PJsw59Wj7&qptkfMtfe>Y_oCQz<-YNS&ffB<
+qrGh%7+qXADJzqK^BH$fn^&mVvkNHp_Ds<1T{ymiRu&G18p#KDBF|MNk
+
+literal 0
+HcmV?d00001
+

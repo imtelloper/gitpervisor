@@ -230,10 +230,133 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/tests/it/content.rs
       crates/ui-egui/tests/it/date_format.rs
       i18n/locales/ko/pdfcraft.tsv
+  0011-text-recognition-by-the-system.patch — text recognition by the operating system
+      AGENTS.md
+      Cargo.lock
+      crates/automation/src/tools.rs
+      crates/automation/tests/it/batch.rs
+      crates/engine/src/ocr.rs
+      crates/engine/src/scan_fields.rs
+      crates/engine/src/tests.rs
+      crates/ocr/Cargo.toml
+      crates/ocr/README.md
+      crates/ocr/src/lib.rs
+      crates/ocr/src/preprocess.rs
+      crates/ocr/src/system.rs
+      crates/ocr/src/tesseract.rs
+      crates/ocr/src/tiles.rs
+      crates/ui-egui/src/workflows/ocr_ui.rs
+      crates/ui-egui/src/workflows/ocr_verify.rs
+      crates/ui-egui/src/workflows/ocr_verify/screen.rs
+      crates/ui-egui/tests/it/ocr.rs
+      docs/architecture.md
+      docs/cli-batch.md
+      i18n/locales/ko/pdfcraft.tsv
+  0012-date-name-tests-with-a-korean-font.patch — date name tests that hold with a Korean font installed
+      crates/engine/tests/form_date_language.rs
+  0013-photos-by-the-system.patch — HEIC, AVIF and camera raw photos open through the operating system
+      Cargo.lock
+      Cargo.toml
+      crates/automation/src/assemble.rs
+      crates/automation/src/tools.rs
+      crates/automation/tests/it/automation.rs
+      crates/create/Cargo.toml
+      crates/create/README.md
+      crates/create/src/lib.rs
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/signature_image.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/input.rs
+      crates/ui-egui/src/app/picks.rs
+      crates/ui-egui/src/dialogs/marks_ui.rs
+      crates/ui-egui/src/i18n.rs
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/lib.rs
+      crates/ui-egui/src/platform/open_worker.rs
+      crates/ui-egui/src/platform/open_worker/tests.rs
+      crates/ui-egui/src/tools/content_ui.rs
+      crates/ui-egui/src/tools/fill_sign/scan.rs
+      crates/ui-egui/src/tools/sign_ui.rs
+      crates/ui-egui/src/tools/stamps_ui.rs
+      crates/ui-egui/src/workflows/combine_ui.rs
+      crates/ui-egui/src/workflows/combine_ui/parts.rs
+      crates/ui-egui/src/workflows/combine_ui/session.rs
+      crates/ui-egui/src/workflows/create_ui.rs
+      crates/ui-egui/src/workflows/files.rs
+      docs/file-format-parity.md
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/README.md
+      vendor/os-still/Cargo.toml
+      vendor/os-still/LICENSE
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/no_os_decoder.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad.avif
+      vendor/os-still/testdata/rotated-p3.heic
+  0014-no-adwaita-breeze-themes.patch — no Adwaita or Breeze built-in themes
+      Cargo.lock
+      Cargo.toml
+      crates/ui-egui/tests/it/theme.rs
+      vendor/craft-theme/Cargo.toml
+      vendor/craft-theme/LICENSE-APACHE
+      vendor/craft-theme/LICENSE-MIT
+      vendor/craft-theme/licenses/solarized/LICENSE.txt
+      vendor/craft-theme/sizes/comfortable.json
+      vendor/craft-theme/sizes/compact.json
+      vendor/craft-theme/src/app_sizes.rs
+      vendor/craft-theme/src/builtins.rs
+      vendor/craft-theme/src/color.rs
+      vendor/craft-theme/src/color_model.rs
+      vendor/craft-theme/src/contrast.rs
+      vendor/craft-theme/src/derive.rs
+      vendor/craft-theme/src/dump.rs
+      vendor/craft-theme/src/edit.rs
+      vendor/craft-theme/src/explain.rs
+      vendor/craft-theme/src/format/app_sizes.rs
+      vendor/craft-theme/src/format/mod.rs
+      vendor/craft-theme/src/format/parse.rs
+      vendor/craft-theme/src/format/sizes.rs
+      vendor/craft-theme/src/format/validate.rs
+      vendor/craft-theme/src/format/write.rs
+      vendor/craft-theme/src/id.rs
+      vendor/craft-theme/src/identify.rs
+      vendor/craft-theme/src/lib.rs
+      vendor/craft-theme/src/parts.rs
+      vendor/craft-theme/src/ramp.rs
+      vendor/craft-theme/src/report.rs
+      vendor/craft-theme/src/resolve.rs
+      vendor/craft-theme/src/scale.rs
+      vendor/craft-theme/src/selection.rs
+      vendor/craft-theme/src/sizes.rs
+      vendor/craft-theme/src/stateful.rs
+      vendor/craft-theme/src/theme.rs
+      vendor/craft-theme/src/token_group.rs
+      vendor/craft-theme/src/tokens.rs
+      vendor/craft-theme/src/tokens/color.rs
+      vendor/craft-theme/src/tokens/size.rs
+      vendor/craft-theme/src/tokens/type_motion.rs
+      vendor/craft-theme/src/values.rs
+      vendor/craft-theme/src/variant.rs
+      vendor/craft-theme/themes/artcraft.json
+      vendor/craft-theme/themes/classic.json
+      vendor/craft-theme/themes/graphite.json
+      vendor/craft-theme/themes/pro-light-gray.json
+      vendor/craft-theme/themes/pro.json
+      vendor/craft-theme/themes/soft.json
+      vendor/craft-theme/themes/solarized-dark.json
+      vendor/craft-theme/themes/studio.json
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
-models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF, camera raw or PRC 3D.
+models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF or camera raw decoders, no PRC 3D.
+HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
+ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
 
 Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)
 and egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons). The upstream files below also name
@@ -241,7 +364,7 @@ JetBrains Mono, Dancing Script, craft-fonts and the ocrs models: this build does
 
 This software is based in part on the work of the Independent JPEG Group (jpeg-encoder crate, IJG licence).
 
-Rust crates compiled in (union of the Windows, Linux and macOS builds): 690. Those whose licence
+Rust crates compiled in (union of the Windows, Linux and macOS builds): 693. Those whose licence
 expression is not plain MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode / CC0 / BSL-1.0 / MPL-2.0: epaint_default_fonts 0.37.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0); jpeg-encoder 0.6.1 ((MIT OR Apache-2.0) AND IJG); webpki-roots 1.0.11 (CDLA-Permissive-2.0).
 
 ##############################################################################
@@ -12585,13 +12708,11 @@ craft-text 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-li
 --- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
-craft-theme 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58
+craft-theme 0.1.0 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as craft 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
 craft-theme-store 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58
@@ -21082,12 +21203,22 @@ objc2-foundation 0.3.2 — MIT — crates.io
 (the package carries no licence file; its licence is the SPDX expression above)
 
 ==============================================================================
+objc2-image-io 0.3.2 — Zlib OR Apache-2.0 OR MIT — crates.io
+==============================================================================
+(the package carries no licence file; its licence is the SPDX expression above)
+
+==============================================================================
 objc2-metal 0.3.2 — Zlib OR Apache-2.0 OR MIT — crates.io
 ==============================================================================
 (the package carries no licence file; its licence is the SPDX expression above)
 
 ==============================================================================
 objc2-quartz-core 0.3.2 — Zlib OR Apache-2.0 OR MIT — crates.io
+==============================================================================
+(the package carries no licence file; its licence is the SPDX expression above)
+
+==============================================================================
+objc2-vision 0.3.2 — Zlib OR Apache-2.0 OR MIT — crates.io
 ==============================================================================
 (the package carries no licence file; its licence is the SPDX expression above)
 
@@ -21555,6 +21686,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+==============================================================================
+os-still 0.0.0 — MIT — workspace
+==============================================================================
+--- LICENSE
+MIT License
+
+Copyright (c) 2026 imtelloper
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ==============================================================================
 p256 0.14.0 — Apache-2.0 OR MIT — crates.io

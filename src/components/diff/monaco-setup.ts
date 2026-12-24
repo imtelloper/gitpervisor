@@ -180,30 +180,30 @@ darcula: {
   },
 },
 
-// Monokai — 고전 토큰 색(주석 회색·문자열 노랑·키워드 핑크·타입 시안·함수 초록)
+// 파랑 밤 — 자체 배색. 구문색은 이 테마의 UI 토큰(styles.css)에서 고르고, 토큰에 없는 숫자 · 상수의 보라만 새로 정했다.
+// 예전 구문색은 라이선스를 확인할 수 없는 배합이라 걷어 냈다 — 되살리지 마라. 글자색은 바탕 대비 4.5:1 이상.
 monokai: {
   base: "vs-dark",
   inherit: true,
   rules: [
-    // 주석은 쿨 블루그레이로 — 웜 올리브가 쿨 프레임에서 뜨던 문제 해소(구문색은 Monokai 유지)
-    { token: "comment", foreground: "5C6B80" },
-    { token: "string", foreground: "E6DB74" },
-    { token: "number", foreground: "AE81FF" },
-    { token: "keyword", foreground: "F92672" },
-    { token: "operator", foreground: "F92672" },
-    { token: "type", foreground: "66D9EF", fontStyle: "italic" },
-    { token: "type.identifier", foreground: "66D9EF", fontStyle: "italic" },
-    { token: "function", foreground: "A6E22E" },
-    { token: "constant", foreground: "AE81FF" },
-    { token: "variable", foreground: "F8F8F2" },
-    { token: "variable.predefined", foreground: "FD971F" },
-    { token: "delimiter", foreground: "F8F8F2" },
-    { token: "tag", foreground: "F92672" },
-    { token: "attribute.name", foreground: "A6E22E" },
-    { token: "attribute.value", foreground: "E6DB74" },
+    { token: "comment", foreground: "74849B" },
+    { token: "string", foreground: "E2C15A" },
+    { token: "number", foreground: "9189F4" },
+    { token: "keyword", foreground: "F0556A" },
+    { token: "operator", foreground: "F0556A" },
+    { token: "type", foreground: "4FB4E6", fontStyle: "italic" },
+    { token: "type.identifier", foreground: "4FB4E6", fontStyle: "italic" },
+    { token: "function", foreground: "6CD07F" },
+    { token: "constant", foreground: "9189F4" },
+    { token: "variable", foreground: "E6EDF6" },
+    { token: "variable.predefined", foreground: "E8A447" },
+    { token: "delimiter", foreground: "E6EDF6" },
+    { token: "tag", foreground: "F0556A" },
+    { token: "attribute.name", foreground: "6CD07F" },
+    { token: "attribute.value", foreground: "E2C15A" },
   ],
   colors: {
-    // 바탕은 UI 토큰과 동일한 다크 블루·블랙(로고 조화), 구문색은 위 Monokai 유지
+    // 바탕은 UI 토큰과 동일한 다크 블루·블랙(로고 조화)
     "editor.background": "#070A11",
     "editor.foreground": "#E3EAF3",
     "editor.lineHighlightBackground": "#101926",
@@ -224,7 +224,7 @@ monokai: {
   },
 },
 
-// Monokai Soft — 자체 배색(키워드 #F2647F · 문자열 #F4CF6A · 함수 #9FD474 · 타입 #6FD0DC · 숫자 #A594E8 · 인자 #F39A62)
+// 따뜻한 밤 — 자체 배색(키워드 #F2647F · 문자열 #F4CF6A · 함수 #9FD474 · 타입 #6FD0DC · 숫자 #A594E8 · 인자 #F39A62)
 "monokai-soft": {
   base: "vs-dark",
   inherit: true,
@@ -499,7 +499,7 @@ export function ensureMonacoTheme(id: ThemeId | undefined): string {
 // ── Python 삼중 따옴표 f-string 구문 강조 수정 + PyCharm풍 토큰 분류 ─────────
 // (1) Monaco 기본 Python 문법은 삼중 따옴표 f-string(f"""...""")을 한 줄 문자열로 취급해
 // 첫 줄 끝에서 닫아버린다. 그러면 실제 닫는 """가 "새 도크스트링 시작"으로 오인되고,
-// 도크스트링은 줄 끝에서 안 닫히므로 그 아래 전체가 문자열색(Monokai 노랑)으로 새어나간다.
+// 도크스트링은 줄 끝에서 안 닫히므로 그 아래 전체가 문자열색으로 새어나간다.
 // → 접두사(f/r/b/u…) 삼중 따옴표를 "닫는 삼중 따옴표까지 불투명 처리"하는 상태를 추가한다.
 // (2) 기본 문법은 진짜 키워드와 빌트인(print/len/str…)을 한 keywords 목록에 섞어 전부
 // 키워드색으로 칠하고, 함수 이름은 일반 식별자색이다 — PyCharm처럼 함수 호출/정의명은

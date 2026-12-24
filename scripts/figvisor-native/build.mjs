@@ -9,7 +9,9 @@
 //      FigCraft 로 바꿔 버리고, figcraft:// 링크 등록은 따로 깔린 FigCraft 의 링크를 가로챈다 → 0005 가 끈다.
 //   3. 표장 — 수정판은 ArtCraft 이름 · 로고를 쓸 수 없다(업스트림 docs/brand/LICENSE-brand.txt) → 0001~0003 · 0005.
 //   4. 이미지 형식 — 카메라 RAW · JPEG XL · OpenEXR 은 공개된 지 20년이 안 됐거나 제조사 독점 압축이 섞여 있고, 하나씩 확인되지
-//      않은 것은 싣지 않는다(CLAUDE.md 「라이선스」) → 0007 이 디코더 · 인코더를 빼고 그런 파일을 이유와 함께 거절한다.
+//      않은 것은 싣지 않는다(CLAUDE.md 「라이선스」) → 0007 이 디코더 · 인코더를 뺀다. HEIC · AVIF · 카메라 RAW 는 0008 이 운영체제의
+//      디코더로 열고, JPEG XL · OpenEXR 은 이유와 함께 거절한다.
+//   5. 내장 테마 — Adwaita · Breeze 는 색값의 출처와 라이선스를 알 수 없다 → 0009 가 뺀 craft-theme 사본을 쓴다.
 //
 // 저장소 밖에서 빌드한다: 업스트림 작업 사본과 target 이 수십 GB 이고, 저장소 안 src-tauri/target 에 두면 Gitpervisor 빌드와
 // 잠금 · 캐시가 엉킨다. 작업 폴더는 --work, 없으면 FIGVISOR_BUILD_DIR, 그것도 없으면 저장소 옆 형제 폴더 figvisor-build 다.
@@ -46,9 +48,11 @@ const IMAGE_FORMAT_CRATES = /^(craft-raw|craft-crw|craft-develop.*|craft-jxl|jxl
 const IMAGE_FORMAT_FEATURES = { "craft-image-codecs": ["exr", "jxl", "jxl-encode"] };
 
 // 실행 파일에 있으면 안 되는 문자열(UTF-8 · UTF-16LE 둘 다 본다): 0001 이 About 에서 뺀 링크 · 문장과 업스트림 공유 서버(빈
-// FIGCRAFT_DEFAULT_SERVER 가 먹었는지).
-const FORBIDDEN = ["discord.gg", "collab.craftapps.dev", "ArtCraft Crafting Apps", "Made by the ArtCraft"];
-// 그 밖의 "artcraft" 중 출처를 아는 것 — 전부 craft-libs(고치지 않는 git 의존성) 안에 있다. 빼려면 craft-libs 를 포크해야 한다.
+// FIGCRAFT_DEFAULT_SERVER 가 먹었는지). 그리고 0009 가 뺀 테마의 id — 맨 "Adwaita" · "Breeze" 는 Linux 판의 창 단추 모양 · 데스크톱
+// 감지 코드에 남을 수 있어 넣지 않는다.
+const FORBIDDEN = ["discord.gg", "collab.craftapps.dev", "ArtCraft Crafting Apps", "Made by the ArtCraft", "craft.adwaita", "craft.breeze"];
+// 그 밖의 "artcraft" 중 출처를 아는 것 — 전부 craft-libs 코드 안에 있다(craft-theme 은 0009 의 vendor 사본, 나머지는 고치지 않는
+// git 의존성). 빼려면 craft-libs 를 포크해야 한다.
 // 출처 · 화면에 나오는 조건은 LICENSES.md 「남은 원본 이름」.
 // 문장은 바이트 그대로 적는다(UTF-8 을 latin1 로 읽은 모양 — 아래 checkMarks 가 실행 파일을 그렇게 읽는다). 넓은 패턴으로 두면 같은
 // 구절이 든 새 문장까지 통과한다.
@@ -309,6 +313,8 @@ function writeNotices(src) {
     "Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no",
     "video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),",
     "no HEIF / AVIF, OpenEXR, JPEG XL or camera raw decoders. WebP still images are decoded (image-webp).",
+    "HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging",
+    "Component, ImageIO); none is compiled in.",
     "",
     "Fonts compiled in: egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons) and Inter",
     "(SIL Open Font License 1.1). Interface icons: Lucide (ISC), Phosphor (MIT), Tabler (MIT), IBM Carbon",

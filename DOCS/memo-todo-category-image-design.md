@@ -6,6 +6,17 @@
 (데이터 경쟁 · CodeMirror 실현성 · 이미지/보안)으로 반박 검토해 고친 판이고, 구현하면서 달라진 곳은 그 자리에
 "구현:"으로 적었다.
 
+> **2026-12-23 — 이미지 형식을 바꿨다.** 앱이 AV1 인코더·디코더(WASM)를 싣지 않게 하면서 새로 붙이는 이미지는
+> **PNG**(투명이 없고 JPEG가 세 배 넘게 작으면 = 사진이면 **JPEG**)로 저장한다. Worker 두 파일과 `@jsquash/avif`는 지웠다.
+> - 파일은 `note-images/<uuid>.{png,jpg}`, 토큰은 `memo-img/<uuid>.png`. 토큰은 인코딩 전에 들어가므로 **토큰의 확장자는
+>   파일의 확장자와 다를 수 있다** — 읽기·정리·메모 링크 모두 id로 파일을 찾는다.
+> - 그전에 붙인 `.avif`는 바꾸지 않고 그대로 읽고 정리한다. 못 그리는 웹뷰(배포판 WebKitGTK)는 백엔드가 사용자의 FFmpeg로
+>   JPEG로 바꿔 준다(`note_image_get`의 `avif_as_jpeg`).
+> - "AVIF로 변환"은 `image_encode_avif`(사용자의 FFmpeg 5.1 이상, `libaom-av1`)가 한다.
+>
+> 아래에서 AVIF·Worker를 말하는 §7.1·§7.2·§7.5는 그때의 기록이다. "릴리스 CSP는 전용 Worker에서만 WASM 컴파일을 허락한다"는
+> 사실은 지금도 화면 코덱(`src/lib/screen-codec.worker.ts`)이 기대고 있다.
+
 ## 0. 결정 요약
 
 | 항목 | 결정 | 누가 |
@@ -16,8 +27,8 @@
 | "오늘"의 뜻 | 저장하지 않고 **계산한다**: 미완료 전부 + 오늘 완료한 것. 이월 로직은 없다(안 끝난 건 계속 보인다) | 기본값 |
 | 카테고리 | 메모당 **하나**. 목록은 따로 관리하지 않고 메모에 붙은 이름에서 **도출** | 기본값 |
 | 정렬 | **표시만** 바꾼다. 정본(배열 순서 = 수동 순서)은 건드리지 않는다. 기본값 "수동" | 기본값 |
-| 이미지 저장 | 앱 데이터 `note-images/<uuid>.avif`, 본문에는 토큰 `![](memo-img/<uuid>.avif#w=320)` | 기본값 |
-| AVIF 인코딩 | **Worker**에서 `@jsquash/avif`, speed 8 (실측 §7.2) | 실측 |
+| 이미지 저장 | 앱 데이터 `note-images/<uuid>.{png,jpg}`(옛 것은 `.avif`), 본문에는 토큰 `![](memo-img/<uuid>.png#w=320)` | 기본값 |
+| 이미지 인코딩 | 캔버스로 PNG · JPEG(2026-12-23 전에는 Worker의 AVIF — §7.2) | 라이선스 |
 | 이미지 정리 | 안 쓰는 파일은 바로 지우지 않고 **30일 보관함**을 거친다 | 기본값 |
 | 창 간 동기화 | `notes://changed`·`todos://changed` 신호 + 패널의 "안 고친 본문만 따라간다" 규칙 | 기본값 |
 
@@ -82,9 +93,9 @@ pub struct Todo {
 
 ### 2.3 이미지 — 파일 + 본문 토큰
 
-- 파일: `data_root(app)/note-images/<uuid>.avif`. `app_data_dir()`를 직접 부르지 않는다 — e2e 샤드가
+- 파일: `data_root(app)/note-images/<uuid>.{png,jpg}`(2026-12-23 전에는 `.avif`). `app_data_dir()`를 직접 부르지 않는다 — e2e 샤드가
   `GPV_DATA_DIR`로 갈리는 건 `data_root`뿐이다(`state.rs:160`).
-- 본문 토큰: `![대체텍스트](memo-img/<uuid>.avif#w=320)`. `#w=`는 표시 폭(px), 없으면 원본 폭(편집기 폭 이내).
+- 본문 토큰: `![대체텍스트](memo-img/<uuid>.png#w=320)`(옛 토큰은 `.avif` — 셋 다 읽는다). `#w=`는 표시 폭(px), 없으면 원본 폭(편집기 폭 이내).
   - 상대 URL이라 react-markdown 기본 `urlTransform`을 통과한다(커스텀 스킴은 빈 문자열로 지워진다 —
     `react-markdown/lib/index.js:421-442`).
   - 평문이라 메모 사이에서 잘라 붙여도 따라가고, MCP `read_memos`에도 그냥 글자로 나간다.
@@ -104,8 +115,8 @@ TS는 `src/lib/ipc.ts` 래퍼로만 부른다. Rust 필드를 바꾸는 커밋�
 | `update_todo_text` | `todo_id, text` | `Option<Todo>` | `callMutating` |
 | `set_todo_done` | `todo_id, done: bool` | `Option<Todo>` | `callMutating` |
 | `delete_todo` | `todo_id` | `()` | `callMutating` |
-| `note_image_put` (async) | 원시 본문(AVIF 바이트) + 헤더 `id` — `write_file_raw` 방식(`raw_file.rs:98-142`, `ipc.ts:1707`) | `()` | `callMutating` |
-| `note_image_get` (async) | `id` | `tauri::ipc::Response`(원시 바이트, `read_file_raw` 방식) | `call` |
+| `note_image_put` (async) | 원시 본문(PNG · JPEG 바이트) + 헤더 `id` — `write_file_raw` 방식(`raw_file.rs:98-142`, `ipc.ts:1707`) | `()` | `callMutating` |
+| `note_image_get` (async) | `id, avif_as_jpeg: Option<bool>` | `tauri::ipc::Response`(원시 바이트, `read_file_raw` 방식) | `call` |
 
 - `add_memo`의 `category`는 필터가 걸린 채 "새 메모"를 눌렀을 때 그 카테고리로 만들기 위함이다. Tauri는 빠진
   `Option` 인자를 `None`으로 받으므로 기존 호출(e2e 05)은 그대로 통과한다.
@@ -115,7 +126,8 @@ TS는 `src/lib/ipc.ts` 래퍼로만 부른다. Rust 필드를 바꾸는 커밋�
 - **이미지 id는 경로가 된다 — 보안 경계.**
   - `uuid::Uuid::parse_str`로 파싱하고 **소문자 하이픈 정규형과 같을 때만** 받는다(`uuid` 크레이트는 이미 있다,
     `Cargo.toml:39`). 대소문자를 섞어 받으면 NTFS·APFS에서 같은 파일인데 참조 대조(§7.4)는 다른 문자열로 본다.
-  - 본문 8MB 상한, 앞머리는 기존 `ftyp_is_avif`(`favorites.rs:690`)로 확인.
+  - 본문 16MB 상한, 앞머리 바이트로 PNG · JPEG를 가려 **파일의 확장자를 정한다**(부른 쪽이 말한 이름을 믿지 않는다).
+    같은 id면 확장자가 달라도 거절한다.
   - 쓰기는 `create_new`로 최종 경로에 직접(`write_all` → `sync_all`, 실패하면 그 파일 삭제). tmp+rename은 쓰지 않는다 —
     rename은 대상을 덮어써서 "같은 id 재사용 금지"를 못 지킨다. 쓰다 죽어 잘린 파일은 "이미지 없음"으로 보일 뿐이다.
   - 파일 쓰기는 `spawn_blocking`(메인 스레드에서 디스크를 만지지 않는다 — `write_file_raw` 선례).
@@ -384,14 +396,14 @@ File/바이트 ─ 디코드(메인, loadImage) ─ 긴 변 2560 초과면 축�
      가리키던 이미지를 전부 지운다.
    - 토큰 정규식이 아니라 UUID 문자열로 본다 — 반쯤 지워진 토큰도 참조로 친다(넓게 잡는 쪽이 안전한 방향이다).
    - **`notes.json`이 없으면 아무것도 하지 않는다.**
-2. 참조되지 않은 `note-images/*.avif` → `note-images/orphan/`으로 **옮기고** 수정 시각을 지금으로.
+2. 참조되지 않은 `note-images/<uuid>.{png,jpg,avif}` → `note-images/orphan/`으로 **옮기고** 수정 시각을 지금으로.
 3. `orphan/`에서 30일 넘은 것만 삭제.
 4. `note_image_get`은 본 폴더에 없으면 `orphan/`에서 찾아 되돌린다(§3) — 잘라낸 토큰을 재시작 뒤 붙여 넣는 경우,
    실행 취소, 다른 창의 미저장 본문이 다 이 길로 살아난다.
 
 - 메모 삭제·프로젝트 삭제(`projects.rs:333`) 때 따로 지우지 않는다. 다음 시작의 정리가 거둔다.
 - 판정은 순수 함수로 떼고 `#[cfg(test)]`: `orphan_note_images(파일 이름들, 참조 집합)` — 참조된 것·`.corrupt`에만
-  참조된 것·`.avif`가 아닌 것이 절대 나오지 않는지. 보관함 만료 판정도 같이.
+  참조된 것·우리 확장자가 아닌 것이 절대 나오지 않는지. 보관함 만료 판정도 같이.
 
 ### 7.5 세 OS
 

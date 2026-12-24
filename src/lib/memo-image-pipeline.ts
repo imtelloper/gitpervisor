@@ -1,25 +1,28 @@
 // 메모 이미지의 넣기·불러오기 — 모듈 수준 싱글턴(DOCS/memo-todo-category-image-design.md §7.1).
 //
-// **편집기 컴포넌트가 이걸 갖지 않는다.** 인코딩은 0.5~1초가 걸리는데, 그 사이 메모를 바꾸거나 팝오버를
+// **편집기 컴포넌트가 이걸 갖지 않는다.** 디코드·인코딩·저장이 끝나기 전에 메모를 바꾸거나 팝오버를
 // 닫으면 컴포넌트는 사라진다 — 거기 묶여 있으면 작업이 같이 죽어 토큰만 저장되고 파일은 영영 안 생긴다.
 
 import { currentMessages } from "../i18n/ui-language";
 import { useUi } from "../stores/ui";
-import { decodeAvifInWorker, encodeAvifInWorker } from "./avif-worker-client";
-import { loadImage } from "./image-codec";
+import { canvasIsOpaque, encodeCanvas, loadImage } from "./image-codec";
 import { errorMessage, ipc } from "./ipc";
 
-// 합성 스크린샷 실측(§7.2): speed 6 은 장당 6~13초, speed 8 은 0.5~0.8초(크기 약 1.5배), speed 10 은 PNG 보다 커진다.
-// 실제 스크린샷으로 다시 재서 고칠 수 있게 상수로 둔다.
-export const MEMO_IMAGE_QUALITY = 70;
-export const MEMO_IMAGE_SPEED = 8;
 /** 긴 변이 이보다 크면 줄여서 저장한다(px). */
-export const MEMO_IMAGE_MAX_EDGE = 2560;
-/** 받는 원본의 상한 — 파일 선택 대화상자(asset_pick_file)의 상한과 같다. */
+const MEMO_IMAGE_MAX_EDGE = 2560;
+/** 받는 원본의 상한 — 파일 선택 대화상자(asset_pick_file)·백엔드 저장(note_images.rs)의 상한과 같다. */
 const MEMO_IMAGE_INPUT_MAX_BYTES = 16 * 1024 * 1024;
+/**
+ * PNG 가 JPEG 의 이 배수를 넘을 때만 JPEG 로 저장한다. "더 크면"으로 하면 화면 갈무리까지 전부 JPEG 가 되어 글자가 뭉갠다 —
+ * 실측(품질 90): 글자 위주 갈무리 1.6~2.3배, 사진·그러데이션 4.9~7.3배.
+ */
+const MEMO_IMAGE_JPEG_GAIN = 3;
 
-/** 이미지 바이트 → RGBA(긴 변 MEMO_IMAGE_MAX_EDGE 이하). 디코드·축소는 메인에서 한다 — 수 ms 이고 canvas 가 여기 있다. */
-async function decodeToRgba(source: Blob): Promise<{ rgba: ArrayBuffer; width: number; height: number }> {
+/**
+ * 붙인 그림 → 저장할 바이트. PNG 로 하되, 투명이 없고 JPEG 가 훨씬 작으면(사진) JPEG 로.
+ * WebP 는 쓰지 않는다 — macOS 웹뷰의 캔버스가 WebP 로 저장하지 못해 OS 마다 갈래가 생긴다.
+ */
+async function encodeMemoImage(source: Blob): Promise<Uint8Array> {
   const src = URL.createObjectURL(source);
   try {
     const img = await loadImage(src);
@@ -32,10 +35,19 @@ async function decodeToRgba(source: Blob): Promise<{ rgba: ArrayBuffer; width: n
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error(currentMessages().lib.imageCodec.canvasContextUnavailable);
     ctx.drawImage(img, 0, 0, width, height);
-    return { rgba: ctx.getImageData(0, 0, width, height).data.buffer, width, height };
+    const png = await encodeCanvas(canvas, "png");
+    if (!canvasIsOpaque(canvas)) return png;
+    const jpeg = await encodeCanvas(canvas, "jpeg");
+    return png.length > jpeg.length * MEMO_IMAGE_JPEG_GAIN ? jpeg : png;
   } finally {
     URL.revokeObjectURL(src);
   }
+}
+
+/** 저장돼 있는 형식은 셋이다(PNG · JPEG, 2026-12-23 전에 붙인 AVIF) — 첫 바이트로 가른다. */
+function memoImageBlobUrl(bytes: Uint8Array<ArrayBuffer>): string {
+  const type = bytes[0] === 0x89 ? "image/png" : bytes[0] === 0xff ? "image/jpeg" : "image/avif";
+  return URL.createObjectURL(new Blob([bytes], { type }));
 }
 
 // id → 표시용 blob URL. 파일 내용은 바뀌지 않으므로(id 재사용 금지) 무효화가 없다. **성공만** 남긴다 —
@@ -56,11 +68,10 @@ async function encodeAndStore(id: string, source: Blob): Promise<string> {
     throw new Error(
       currentMessages().notes.memoPanel.imageTooLarge(MEMO_IMAGE_INPUT_MAX_BYTES / 1024 / 1024),
     );
-  const { rgba, width, height } = await decodeToRgba(source);
-  const bytes = await encodeAvifInWorker(rgba, width, height, MEMO_IMAGE_QUALITY, MEMO_IMAGE_SPEED);
+  const bytes = await encodeMemoImage(source);
   // 저장이 끝난 뒤에야 그림을 보인다 — 화면에 보이는데 디스크에는 없는 상태를 만들지 않는다.
-  await ipc.noteImagePut(id, new Uint8Array(bytes));
-  return URL.createObjectURL(new Blob([bytes], { type: "image/avif" }));
+  await ipc.noteImagePut(id, bytes);
+  return memoImageBlobUrl(bytes);
 }
 
 /**
@@ -93,33 +104,17 @@ export function memoImageUrl(id: string): Promise<string> {
     memoImageUrls.get(id) ??
     cacheMemoImageUrl(
       id,
-      ipc
-        .noteImageGet(id)
-        .then((buf) => URL.createObjectURL(new Blob([buf], { type: "image/avif" }))),
+      ipc.noteImageGet(id).then((buf) => memoImageBlobUrl(new Uint8Array(buf))),
     )
   );
 }
 
 /**
- * `<img>` 가 AVIF 를 못 그리는 웹뷰(배포판 WebKitGTK)용 — Worker 로 풀어 PNG blob URL 을 만들고 캐시를 갈아 끼운다.
- * 세 OS 중 Linux 에서만 타는 길이라 **실기 확인 전**이다.
+ * `<img>` 가 옛 AVIF 를 못 그리는 웹뷰(배포판 WebKitGTK)용 — 백엔드가 사용자의 FFmpeg 로 JPEG 로 바꿔 준 것으로 캐시를 갈아
+ * 끼운다. FFmpeg 가 없으면 어디서 받는지 담은 오류로 실패한다. 세 OS 중 Linux 에서만 타는 길이라 **실기 확인 전**이다.
  */
-export function memoImagePngFallbackUrl(id: string): Promise<string> {
-  const job = (async () => {
-    const buf = await ipc.noteImageGet(id);
-    // 받은 버퍼를 그대로 넘기지 않는다 — ipc 가 같은 인자의 호출을 합쳐 주면 다른 소비자가 빈 버퍼를 받는다.
-    const { rgba, width, height } = await decodeAvifInWorker(buf.slice(0));
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error(currentMessages().lib.imageCodec.canvasContextUnavailable);
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
-    const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!png) throw new Error(currentMessages().lib.imageCodec.encodeFailed("PNG"));
-    return URL.createObjectURL(png);
-  })();
-  return cacheMemoImageUrl(id, job);
+export function memoImageJpegFallbackUrl(id: string): Promise<string> {
+  return cacheMemoImageUrl(id, ipc.noteImageGet(id, true).then((buf) => memoImageBlobUrl(new Uint8Array(buf))));
 }
 
 /** 클립보드·드롭에서 이미지 파일만 골라낸다. */

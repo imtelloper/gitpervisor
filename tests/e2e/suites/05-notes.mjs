@@ -71,7 +71,7 @@ const IMAGE_MEMO_ID = "gpv-e2e-memo-image";
 const IMAGE_MEMO_TEXT = "image memo\n";
 
 /**
- * 메모 이미지 — 붙여넣은 그림이 AVIF 로 앱 데이터에 저장되고, 본문에는 토큰만 남으며, 핸들을 끌면 토큰의 표시 폭이
+ * 메모 이미지 — 붙여넣은 그림이 PNG(사진이면 JPEG)로 앱 데이터에 저장되고, 본문에는 토큰만 남으며, 핸들을 끌면 토큰의 표시 폭이
  * 바뀐다(DOCS/memo-todo-category-image-design.md §7). 저장된 파일은 지우는 커맨드가 없다 — 앱 시작 때의 정리가
  * 거두고, e2e 샤드는 데이터 폴더가 회차마다 새 임시 폴더라 쌓이지 않는다.
  */
@@ -98,13 +98,14 @@ async function imageBlock({ cdp, r, fix }) {
     cdp.eval(`window.__gpv.queryClient.invalidateQueries({ queryKey: ["notes"] })`);
   const storedText = async () =>
     ((await cdp.invoke("get_notes"))?.[fix.projectId] || []).find((m) => m.id === IMAGE_MEMO_ID)?.text ?? null;
-  const TOKEN = /!\[\]\(memo-img\/([0-9a-f-]{36})\.avif(?:#w=(\d+))?\)/;
-  // 스크린샷 꼴 PNG 를 페이지 안에서 만들어 붙여넣기 이벤트에 싣는다. withText 면 글자도 같이 싣는다.
-  const pasteImage = (withText) =>
+  const TOKEN = /!\[\]\(memo-img\/([0-9a-f-]{36})\.png(?:#w=(\d+))?\)/;
+  // 스크린샷 꼴 PNG 를 페이지 안에서 만들어 붙여넣기 이벤트에 싣는다. withText 면 글자도 같이 싣는다. noise 면 사진 꼴(잡음).
+  const pasteImage = (withText, noise = false) =>
     cdp.eval(`(async()=>{
       const c=document.createElement('canvas'); c.width=640; c.height=360;
       const x=c.getContext('2d'); x.fillStyle='#1e1f22'; x.fillRect(0,0,640,360);
       x.fillStyle='#3574f0'; x.fillRect(40,40,200,120);
+      if(${noise}){ const d=x.getImageData(0,0,640,360); for(let i=0;i<d.data.length;i++) if(i%4!==3) d.data[i]=Math.random()*256; x.putImageData(d,0,0); }
       const blob=await new Promise(res=>c.toBlob(res,'image/png'));
       const dt=new DataTransfer(); dt.items.add(new File([blob],'shot.png',{type:'image/png'}));
       ${withText ? "dt.setData('text/plain','copied text');" : ""}
@@ -153,13 +154,14 @@ async function imageBlock({ cdp, r, fix }) {
     r.check("이미지 붙여넣기 — 본문에 토큰이 들어감", !!imageId, J(withToken));
     if (!imageId) return;
     const W = `document.querySelector('[data-memo-image=${J(imageId)}]')`;
-    // 인코딩은 Worker 에서 돈다 — 첫 호출은 WASM 로드까지 걸린다.
     const state = await poll(() => cdp.eval(`${W}?.dataset.state ?? null`), (v) => v === "ready" || v === "missing", 150, 200);
     r.check("변환·저장 뒤 위젯이 그림으로 바뀜", state === "ready", String(state));
-    const file = await cdp.eval(
-      `window.__TAURI_INTERNALS__.invoke('note_image_get',{id:${J(imageId)}}).then(b=>{const u=new Uint8Array(b);return {len:u.length,head:String.fromCharCode(...u.slice(4,12))}}, e=>({err:e?.code ?? String(e)}))`,
-    );
-    r.check("저장된 파일이 AVIF", file?.head === "ftypavif" && file?.len > 0, `${J(file)} (원본 PNG ${pngBytes}B)`);
+    const storedFile = (id) =>
+      cdp.eval(
+        `window.__TAURI_INTERNALS__.invoke('note_image_get',{id:${J(id)}}).then(b=>{const u=new Uint8Array(b);return {len:u.length,head:[...u.slice(0,4)].map(v=>v.toString(16)).join(' ')}}, e=>({err:e?.code ?? String(e)}))`,
+      );
+    const file = await storedFile(imageId);
+    r.check("저장된 파일이 PNG", file?.head === "89 50 4e 47" && file?.len > 0, `${J(file)} (원본 PNG ${pngBytes}B)`);
     const saved = await poll(storedText, (v) => TOKEN.exec(v ?? "")?.[1] === imageId, 20, 150);
     r.check("토큰이 든 본문이 저장됨", TOKEN.exec(saved ?? "")?.[1] === imageId, J(saved));
 
@@ -184,12 +186,29 @@ async function imageBlock({ cdp, r, fix }) {
     const savedW = await poll(storedText, (v) => TOKEN.exec(v ?? "")?.[2] === String(width), 20, 150);
     r.check("바뀐 폭이 저장됨", TOKEN.exec(savedW ?? "")?.[2] === String(width), J(savedW));
 
+    // 사진 꼴(불투명 · PNG 가 훨씬 큼)은 JPEG 로 저장된다. 토큰은 인코딩 전에 들어가 `.png` 그대로이고, 그림은 id 로 찾는다.
+    const noisePng = await pasteImage(false, true);
+    const tokenIds = (doc) => [...(doc ?? "").matchAll(new RegExp(TOKEN, "g"))].map((m) => m[1]);
+    const both = await poll(editorDoc, (v) => tokenIds(v).some((id) => id !== imageId), 15);
+    const photoId = tokenIds(both).find((id) => id !== imageId) ?? null;
+    const photoState = await poll(
+      () => cdp.eval(`document.querySelector('[data-memo-image=${J(photoId)}]')?.dataset.state ?? null`),
+      (v) => v === "ready" || v === "missing",
+      50,
+    );
+    const photo = photoId ? await storedFile(photoId) : null;
+    r.check(
+      "사진 꼴 그림은 JPEG 로 저장되고 보인다",
+      photoState === "ready" && !!photo?.head?.startsWith("ff d8 ff") && photo.len < noisePng,
+      `${photoState} ${J(photo)} (원본 PNG ${noisePng}B)`,
+    );
+
     // MD 보기에서도 같은 그림이 같은 폭으로 보인다.
     await cdp.eval(`${MD_BTN}.click()`);
     const md = await poll(
       () =>
         cdp.eval(
-          `(()=>{const i=${IN}?.querySelector('.md-body img'); return i&&i.complete&&i.naturalWidth ? {blob:i.src.startsWith('blob:'), w:Math.round(i.getBoundingClientRect().width)} : null})()`,
+          `(()=>{const i=[...(${IN}?.querySelectorAll('.md-body img') ?? [])].find(e=>e.style.width===${J(`${width}px`)}); return i&&i.complete&&i.naturalWidth ? {blob:i.src.startsWith('blob:'), w:Math.round(i.getBoundingClientRect().width)} : null})()`,
         ),
       (v) => !!v,
       40,

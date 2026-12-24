@@ -1,5 +1,7 @@
 import type { ITheme } from "@xterm/xterm";
 
+import { currentMessages } from "../i18n/ui-language";
+
 // 터미널 세션별 컬러 스킴 — 모아보기 셀 우측 상단 팔레트 버튼이 고른다.
 //
 // 앱 테마(themes.ts)와 별개인 이유: 이 기능의 실사용은 "여러 세션을 그리드에 놓고 색으로
@@ -26,11 +28,14 @@ export interface TermScheme {
 }
 
 // 각 팔레트는 원전 스펙 그대로다(Dracula/Nord/Solarized/Gruvbox 공식 표, One Dark·Tokyo Night는
-// 원 에디터 터미널 값). 커서는 전경색·cursorAccent는 배경색 — readTheme()와 같은 규칙.
+// 원 에디터 터미널 값). "monokai" 만 예외로 자체 배색이다. 커서는 전경색·cursorAccent는 배경색 —
+// readTheme()와 같은 규칙. 번역되는 label 은 themes.ts 와 같은 까닭으로 getter 다.
 export const TERM_SCHEMES: readonly TermScheme[] = [
   {
     id: "dracula",
-    label: "Dracula",
+    get label() {
+      return currentMessages().lib.themeLabel.dracula;
+    },
     swatch: ["#282a36", "#bd93f9", "#50fa7b", "#ff79c6"],
     theme: {
       background: "#282a36",
@@ -56,32 +61,36 @@ export const TERM_SCHEMES: readonly TermScheme[] = [
       brightWhite: "#ffffff",
     },
   },
+  // 자체 배색 — 앱 테마 "monokai" 의 UI 토큰(styles.css)에서 고르고, 토큰에 없는 보라(magenta)와 청록(cyan)만 새로 정했다.
+  // 원래 있던 배합은 색값의 라이선스를 확인할 수 없어 걷어 냈다. 되살리지 마라.
   {
     id: "monokai",
-    label: "Monokai",
-    swatch: ["#272822", "#66d9ef", "#a6e22e", "#f92672"],
+    get label() {
+      return currentMessages().lib.themeLabel.monokai;
+    },
+    swatch: ["#070a11", "#4fb4e6", "#6cd07f", "#f0556a"],
     theme: {
-      background: "#272822",
-      foreground: "#f8f8f2",
-      cursor: "#f8f8f2",
-      cursorAccent: "#272822",
-      selectionBackground: "#49483e",
-      black: "#272822",
-      red: "#f92672",
-      green: "#a6e22e",
-      yellow: "#e6db74",
-      blue: "#66d9ef",
-      magenta: "#ae81ff",
-      cyan: "#a1efe4",
-      white: "#f8f8f2",
-      brightBlack: "#75715e",
-      brightRed: "#f92672",
-      brightGreen: "#a6e22e",
-      brightYellow: "#e6db74",
-      brightBlue: "#66d9ef",
-      brightMagenta: "#ae81ff",
-      brightCyan: "#a1efe4",
-      brightWhite: "#f9f8f5",
+      background: "#070a11",
+      foreground: "#e6edf6",
+      cursor: "#e6edf6",
+      cursorAccent: "#070a11",
+      selectionBackground: "#1c3f68",
+      black: "#161f2c",
+      red: "#f0556a",
+      green: "#6cd07f",
+      yellow: "#e2c15a",
+      blue: "#4fb4e6",
+      magenta: "#9189f4",
+      cyan: "#45c8b8",
+      white: "#e6edf6",
+      brightBlack: "#74849b",
+      brightRed: "#f0556a",
+      brightGreen: "#6cd07f",
+      brightYellow: "#e2c15a",
+      brightBlue: "#4fb4e6",
+      brightMagenta: "#9189f4",
+      brightCyan: "#45c8b8",
+      brightWhite: "#ffffff",
     },
   },
   {

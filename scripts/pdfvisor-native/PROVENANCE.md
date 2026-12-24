@@ -16,7 +16,7 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 | 저장소 | 커밋 | 쓰는 방식 |
 |---|---|---|
 | https://github.com/storytold/pdfcraft | `1955e5635f37405e001a086eb00f06762d3296a7` (태그 v0.23.2) | 소스를 받아 `patches/` 를 차례로 건 뒤 `-p pdfcraft` 만 빌드한다 |
-| https://github.com/storytold/craft-libs | `9888a585552d872ec94734daf064f96a0a25c41e` | cargo git 의존성. 고치지 않는다. `crates/image-codecs` 하나만 0007 이 `vendor/` 에 사본을 두고 모듈을 뺀다 |
+| https://github.com/storytold/craft-libs | `9888a585552d872ec94734daf064f96a0a25c41e` | cargo git 의존성. 고치지 않는다. 둘만 `vendor/` 에 사본을 둔다 — `crates/image-codecs`(0007 이 모듈을 뺀다) · `crates/theme`(0014 가 테마 둘을 뺀다) |
 | https://github.com/storytold/craft-i18n | `866aff71dd63d8369eb100b9c432b5af1400c22a` (업스트림 `craft-i18n.rev`) | `locales/ko` 의 두 파일만 0009 가 `i18n/` 에 옮기고 빠진 번역을 채웠다. 빌드 때 받지 않는다 |
 | https://github.com/storytold/craft-fonts | — | **쓰지 않는다**(`CRAFT_FONTS_DIR` 을 없는 경로로 덮는다). 한글 등은 시스템 글꼴로 그리고, PDF 에 쓸 때도 그 글꼴에서 쓴 글자만 넣는다(0010) |
 
@@ -36,6 +36,12 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 | 0008 | JetBrains Mono · Dancing Script 글꼴 제거. 입력한 서명은 기울인 Inter 로 그린다 |
 | 0009 | 다른 제품 이름이 든 문구, OCR 모델이 없을 때의 안내, 한국어 카탈로그(공용 화면 부품 문구 389개를 새로 채웠다), 이름을 따로 주지 않은 명령 버튼도 번역된 이름을 보이게 |
 | 0010 | 한글을 PDF 에 쓴다(업스트림 #8775) — 컴퓨터에 깔린 한국어 글꼴에서 쓴 글자만 문서에 넣는다. 글꼴을 싣지 않고 새 의존성도 없다 |
+| 0011 | 텍스트 인식(OCR)의 "내장" 엔진 자리에 운영체제의 글자 인식을 쓴다 — Windows 는 Windows.Media.Ocr, macOS 13 이상은 Vision(`crates/ocr/src/system.rs`). 모델은 계속 싣지 않는다. 엔진 이름 "ocrs" 는 그대로라 저장된 설정 · 자동화 도구가 통한다. Linux 는 전과 같이 Tesseract(이제 언어를 골라 넘긴다). 새 의존성은 `objc2-vision` 하나(macOS) |
+| 0012 | 한국어 글꼴이 깔린 PC 에서 깨지던 날짜 이름 시험 3건을 고친다. 시험 파일 하나뿐이고 제품 코드는 그대로다 |
+| 0013 | HEIC · AVIF · 카메라 RAW 사진을 운영체제의 디코더로 열어 PDF 에 넣는다(그림→PDF · 합치기 · 쪽 삽입 · 도장 · 워터마크 · 그림 칸 · 서명). 새 크레이트는 `vendor/os-still` 하나이고 디코더를 싣지 않는다. 새 화면 문구 9개 |
+| 0014 | 내장 색 테마 `adwaita` · `breeze` 를 뺀다(`vendor/craft-theme`). 화면에서 고를 수 없던 데이터라 보이는 것은 달라지지 않는다 |
+
+`vendor/os-still` 은 `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
 
 ## 알려진 한계
 
@@ -45,17 +51,60 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
   - 넣어도 되는 한국어 글꼴이 컴퓨터에 있어야 한다. Windows 는 맑은 고딕을 쓰고, 없으면 나눔고딕 · Noto Sans KR 등을 찾는다. 없으면 설치하라고 안내하며,
     설치한 뒤 앱을 다시 켜야 한다. 가변 글꼴은 쓰지 않는다.
   - 늘 보통 굵기로 쓴다(굵게 · 기울임이 먹지 않는다). 옛한글 · 자모로 풀린 한글(macOS 파일 이름을 붙여 넣은 글) · 이모지는 거절한다.
-- 텍스트 인식(OCR)은 모델을 싣지 않아 Tesseract 를 따로 깔아야 쓴다(모델은 CC BY-SA-4.0).
+- **텍스트 인식(OCR, 0011)**: 모델은 싣지 않는다(CC BY-SA-4.0). Windows · macOS 13 이상은 운영체제의 글자 인식을 쓰고, Linux 는 Tesseract 를 따로 깔아야 쓴다.
+  문서 언어는 12개 중에서 고르며 기본값은 시스템 언어다. 언어 꾸러미가 없으면 어디서 까는지 안내한다(Windows 설정 › 시간 및 언어 › 언어 및 지역 › 그 언어의
+  언어 옵션 › 광학 문자 인식). 큰 쪽은 엔진 상한에 맞춰 조각(겹침은 상한의 1/8)으로 나눠 읽고, 작은 글자는 두 배로 다시 읽는다.
+  - 스캔 쪽의 양식 칸 자동 찾기는 OS 엔진을 쓰지 않는다(창 스레드에서 모든 쪽을 돌려 멈추기 때문).
+  - "편집 가능한 텍스트" 출력에서는 한글이 여전히 `?` 로 나온다(결과에 알린다. 검색용 출력은 정상). 인식된 한글을 편집하려 하면 거절한다 — 0010 의 글꼴
+    길이 기존 글 편집에는 이어지지 않는다.
+  - Windows 한국어 엔진은 영어 I 와 l 을 자주 헷갈리고 € 를 £ 로 읽는다. 기울인 그림은 읽지만 일부를 잘못 읽는다.
+  - 일본어 · 중국어는 글자마다 낱말로 돌아와 다른 뷰어에서 글자 사이에 빈칸이 낄 수 있다(실제 엔진으로는 확인하지 못했다).
+  - 엔진 상한이 작은 옛 Windows 10 에서 너비까지 나뉘는 쪽(A4 가로 300dpi · A3)은 줄의 좌우 순서가 섞일 수 있다(코드로만 판단).
+- **사진 열기(0013)**: Windows 는 Microsoft Store 의 이미지 확장(HEIF · HEVC · AV1 · Raw)이 있어야 하고, 열지 못하면 무엇을 설치할지 알린다. Linux 는
+  HEIC · AVIF 를 열지 못하고, RAW 는 카메라가 파일에 넣어 둔 미리보기만 연다. 시스템이 못 여는 RAW 도 미리보기로 열고 알린다.
+  - Windows 에서 투명한 AVIF 는 불투명하게 들어간다. ICC 없이 색 표시값만 있는 P3 AVIF 는 DeviceRGB 로 들어가 색이 조금 옅을 수 있다.
+  - 서명 그림의 파일 목록에는 RAW 가 없다. XFA 그림 칸과 클립보드 붙여넣기는 HEIC · AVIF · RAW 를 열지 않는다.
+  - 창 스레드에서 사진을 풀어 잠깐 멈추는 경우가 남는다: 한 번에 고른 사진이 256 MiB 를 넘을 때, 앱 안 자동화 호출, 앱을 다시 켠 뒤 저장된 HEIC 도장을
+    처음 쓸 때, 확장자가 사진이 아닌 HEIC(이름만 `.jpg` 등)를 넣을 때.
 - 숨긴 레이어의 글은 가림 검색이 찾지 못한다(업스트림 PR #3667, 아직 병합 전).
 - 저장 중에 강제로 끄면 같은 폴더에 `.craft_tmp` 파일이 남을 수 있다.
+
+## 확인한 것과 못 본 것(0011)
+
+- 확인: 한국어 인식 꾸러미가 있는 Windows 에서 한글 · 영어 그림을 PDF 로 만들어 인식하고 pdf.js 로 뽑아 글자가 제자리인 것을 봤다. 기울인 그림(5° · −8°)과
+  9900×6400 도 된다. 인식 시험은 인식 언어가 없는 PC 에서는 건너뛴다.
+- 못 본 것: macOS 실제 인식(타입 검사까지만), macOS · Linux 의 엔진 · 앱 전체 빌드(CI 로), Windows 10 · Server, 다른 언어 꾸러미가 깔린 PC, 한국어 화면의
+  대화상자, Windows 설정 안내 문구의 메뉴 이름을 실제 설정 화면과 대조하는 것, 0011 을 넣은 릴리스 빌드.
+
+## 확인한 것과 못 본 것(0013 · 0014)
+
+- 확인(0013): Windows 실제 디코더로 HEIC · AVIF · DNG 견본을 PDF 로 만들어 MuPDF 와 pdf.js 로 쪽 크기 · 방향 · 색을 봤다. 자르거나 바이트를 바꾼 입력
+  300개에서 패닉 · 멈춤이 없었다. `pdfcraft-create` 는 Linux · macOS 대상으로 컴파일만 확인했다.
+- 못 본 것(0013): macOS · Linux 실제 동작, 그 두 대상의 engine · ui-egui 컴파일, 실물 카메라 RAW 와 휴대폰 사진(RAW 는 합성 DNG 뿐이다. 센서 배열
+  표시가 없는 기종이면 알림 없이 작은 그림이 들어갈 수 있다고 코드로만 짐작한다), 큰 사진에 걸리는 시간, 실제 창의 눈 확인, 이미지 확장이 없는 Windows 의
+  안내 문구, 0013 을 넣은 릴리스 빌드.
+- 확인(0014): 남은 테마 8개의 값이 업스트림 시험 기록과 같다. 디버그 실행 파일에 두 테마의 이름 · id · 색값이 없고, 설정에 두 이름이 남아 있어도 기본
+  테마로 열린다.
+- 못 본 것(0014): 릴리스 빌드와 그 표장 검사(크레이트가 경로 크레이트로 바뀌어 `knownMarks` 가 안 맞을 수 있다), macOS · Linux 빌드, 환경설정 화면의 눈 확인.
+
+## 시험이 실패하는 자리(0010 이후)
+
+- `crates/engine/tests/form_date_language.rs` 의 3건은 한국어 글꼴이 깔린 PC 에서 실패했다. 0012 로 고쳤다.
+- ui-egui 통합 시험 `stamps::first_custom_stamp_uses_the_current_language_then_keeps_the_saved_category` 1건은 루마니아어 카탈로그가 없는 환경에서 실패한다
+  (글꼴과 무관. 업스트림 시험에 카탈로그가 없을 때 건너뛰기가 빠져 있다).
+- ui-egui `open_action::a_file_named_with_open_parameters_opens_at_their_destination` 은 한국어 Windows 에서 가끔 실패한다. 혼자 돌리면 통과한다.
+- ui-egui `redact::delivered_redactions_save_in_place` 는 전체를 함께 돌릴 때 가끔 실패한다. 혼자 돌리면 통과한다.
 
 ## 업스트림 판 올리기
 
 1. 작업 사본(`<작업 폴더>/pdfcraft`)에서 새 태그를 받아 브랜치를 만들고 패치를 번호순으로 `git apply --3way` 한다. 한 패치에 커밋 하나.
    0001 은 새 판에 이미 들어간 것이 대부분이라 먼저 줄인다.
 2. 0007 의 `vendor/craft-image-codecs` 는 새 craft-libs rev 의 `crates/image-codecs` 에서 다시 만든다 — 뺄 모듈은 패치 머리에 있다.
+   0014 의 `vendor/craft-theme` 도 새 rev 의 `crates/theme` 에서 다시 만든다 — 테마 JSON 둘(adwaita · breeze), `builtins.rs` 의 그 두 줄과 개수, 시험 ·
+   README · bin 을 뺀다. 새 rev 에 `licenses/solarized` 가 있으면 그것을 쓴다.
 3. 0009 의 `i18n/locales/ko` 는 새 `craft-i18n.rev` 의 두 파일에서 다시 만들고, 우리가 채운 번역(업스트림에 없는 열쇠)을 옮긴다.
 4. `cargo test -p pdfcraft -p pdfcraft-ui-egui -p pdfcraft-engine -p pdfcraft-redact -p pdfcraft-fonts -p pdfcraft-sign` 이 초록인지 본다.
+   운영체제 디코더가 필요한 시험(0013)은 기본으로 무시되므로 `cargo test -p pdfcraft-create -p pdfcraft-automation -- --ignored` 로 따로 돌린다.
 5. 커밋마다 `git show --binary --format=%B` 로 `patches/000N-*.patch` 를 다시 뽑고, `build.mjs` 의 `sha` · `version` 을 고친 뒤 빌드한다.
    `patches/.gitattributes` 의 `*.patch -text` 는 지우지 않는다(업스트림 바이트를 그대로 담는다).
 6. 표장 검사가 모르는 "artcraft" 를 내놓으면 출처를 확인하고 `knownMarks` 와 `LICENSES.md` 「남은 원본 이름」을 함께 고친다.

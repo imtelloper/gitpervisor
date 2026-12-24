@@ -897,6 +897,13 @@ pub fn font_too_large_64mb(path: &str) -> String {
     }
 }
 
+pub fn font_embedding_not_allowed(path: &str) -> String {
+    match lang() {
+        Lang::Ko => format!("문서에 심도록 허락되지 않았거나 허락 정보를 읽을 수 없는 폰트입니다: {path}"),
+        Lang::En => format!("This font does not allow embedding in documents, or its permission data cannot be read: {path}"),
+    }
+}
+
 pub fn font_read_failed(path: &str, e: impl Display) -> String {
     match lang() {
         Lang::Ko => format!("폰트 파일을 읽지 못했습니다 ({path}): {e}"),

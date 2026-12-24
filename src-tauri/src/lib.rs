@@ -1807,6 +1807,7 @@ pub fn run() {
             commands::write_memo_link,
             commands::note_image_put,
             commands::note_image_get,
+            commands::image_encode_avif,
             commands::get_todos,
             commands::add_todo,
             commands::update_todo_text,
@@ -2755,8 +2756,9 @@ mod tests {
             ("commands/projects.rs", "list_projects"),
             ("commands/notes.rs", "get_notes"),
             ("commands/todos.rs", "get_todos"),
-            ("commands/note_images.rs", "note_image_put"), // 최대 8MB 디스크 쓰기·fsync
+            ("commands/note_images.rs", "note_image_put"), // 최대 16MB 디스크 쓰기·fsync
             ("commands/note_images.rs", "note_image_get"),
+            ("commands/still_image.rs", "image_encode_avif"), // ffmpeg 를 기다린다(큰 사진은 수 초)
             // 외부 프로세스·큰 파일·클립보드·COM 에 막힐 수 있는 것 — UI 스레드에서 돌면 창이 멈춘다
             // (2026-09-17 설치본 멈춤 조사).
             ("commands/lsp.rs", "lsp_start"),

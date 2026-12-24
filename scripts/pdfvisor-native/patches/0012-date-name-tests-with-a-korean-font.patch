@@ -1,0 +1,122 @@
+Pdfvisor patch 0012 — date name tests that hold with a Korean font installed
+
+Base: v0.23.2 + 0001-0011.
+Three tests of crates/engine/tests/form_date_language.rs took Japanese month names as ones no font of a
+Helvetica field can draw, so that they come out in English. Since 0010 an installed Korean font draws them, and
+the tests failed on every machine that has one. The program does what it should; only tests change.
+- The example is Hindi now. Neither Helvetica, the bundled Inter face nor any Korean font is asked for
+  Devanagari, so the outcome no longer depends on the installed fonts. The greeting in a script is Hindi too,
+  as some Korean fonts have the Chinese one.
+- Japanese stays as the name an installed font keeps: drawn from the Korean font where that has 月, and in
+  English where it does not or PDFCRAFT_SYSTEM_FONTS=0 turns installed fonts off.
+
+diff --git a/crates/engine/tests/form_date_language.rs b/crates/engine/tests/form_date_language.rs
+index 9184f71fc..4c467181f 100644
+--- a/crates/engine/tests/form_date_language.rs
++++ b/crates/engine/tests/form_date_language.rs
+@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ use pdfcraft_cos::{Document, Object};
+ use pdfcraft_engine::dates::use_form_date_language;
+ use pdfcraft_engine::js::JsRunner;
++use pdfcraft_fonts::korean::korean_fallback;
+ use pdfcraft_forms::FieldValue;
+ use pdfcraft_forms::af::{DateTime, Format, format_date, format_value, keystroke, parse_date};
+ use pdfcraft_js::{DocInfo, Event, Limits, run};
+@@ -140,7 +141,7 @@ fn every_date_language_reads_back_what_it_writes() {
+ }
+ 
+ /// A form whose text fields are each `(name, font, format script)`: `/Helv` is Helvetica with
+-/// WinAnsi, `/Song` a Chinese font with a Unicode CMap, which also holds Cyrillic.
++/// WinAnsi, `/Song` a Chinese font with a Unicode CMap, which also holds Cyrillic and Devanagari.
+ fn form(fields: &[(&str, &str, &str)]) -> Document {
+     let n = fields.len();
+     let first = 6;
+@@ -246,25 +247,29 @@ fn fill_with(doc: &mut Document, name: &str, value: &str) {
+ }
+ 
+ /// Month names in the date language that no font of the field can draw are drawn in English,
+-/// never as `?` ("18-??-26" in Japanese); a font that holds them keeps them (#5303). Russian,
++/// never as `?` ("18-??????-26" in Hindi); a font that holds them keeps them (#5303). Russian,
+ /// Czech and Greek names keep theirs in a Helvetica field too: the bundled Inter face draws the
+-/// letters Helvetica lacks (#6822).
++/// letters Helvetica lacks (#6822). So do Japanese ones where a Korean font with 月 is installed.
++/// Hindi is the example of the rest, as no installed font is ever asked for Devanagari.
+ #[test]
+ fn date_names_no_field_font_can_draw_are_drawn_in_english() {
+     let _names = names_lock();
+     let date = "AFDate_FormatEx(\"dd-mmm-yy\");";
+     let fields = [("helv", "Helv", date), ("song", "Song", date)];
+-    for (language, local) in [("ru", "окт."), ("cs", "říj"), ("ja", "10月"), ("el", "Οκτ")] {
++    // Where a Helvetica field keeps the name: what Helvetica draws before it, and the font after that.
++    let inter = Some(("(18-) Tj", "/PCLa"));
++    let korean = korean_fallback('月').then_some(("(18-10) Tj", "/PCTh"));
++    for (language, local, kept) in [("ru", "окт.", inter), ("cs", "říj", inter), ("ja", "10月", korean), ("hi", "अक्तू॰", None), ("el", "Οκτ", inter)] {
+         use_form_date_language(language);
+         let mut doc = form(&fields);
+         fill(&mut doc, "helv");
+         fill(&mut doc, "song");
+         let helv = appearance(&doc, "helv");
+-        if language == "ja" {
+-            assert!(contains(&helv, b"(18-Oct-26) Tj"), "{language}: {}", String::from_utf8_lossy(&helv));
+-        } else {
+-            assert!(contains(&helv, b"(18-) Tj") && contains(&helv, b"/PCLa"), "{language}: {}", String::from_utf8_lossy(&helv));
++        if let Some((before, font)) = kept {
++            assert!(contains(&helv, before.as_bytes()) && contains(&helv, font.as_bytes()), "{language}: {}", String::from_utf8_lossy(&helv));
+             assert!(!contains(&helv, b"Oct"), "{language} keeps its name: {}", String::from_utf8_lossy(&helv));
++        } else {
++            assert!(contains(&helv, b"(18-Oct-26) Tj"), "{language}: {}", String::from_utf8_lossy(&helv));
+         }
+         assert!(!helv.contains(&b'?'), "{language}: {}", String::from_utf8_lossy(&helv));
+         assert!(pdfcraft_forms::undrawn_fields(&doc).is_empty(), "{language}");
+@@ -286,8 +291,9 @@ fn format_scripts_print_dates_in_english_where_the_field_cannot_draw_them() {
+     let _names = names_lock();
+     let script = "event.value = event.value ? util.printd(\"dd-mmm-yy\", util.scand(\"dd-mm-yy\", event.value)) + \" !\" : \"\";";
+     let fields = [("helv", "Helv", script), ("song", "Song", script)];
+-    // Japanese: no font of a Helvetica field draws 月, the bundled Inter face included.
+-    use_form_date_language("ja");
++    // Hindi: nothing draws Devanagari in a Helvetica field, the bundled Inter face and the installed
++    // Korean font included.
++    use_form_date_language("hi");
+     let mut doc = form(&fields);
+     fill(&mut doc, "helv");
+     fill(&mut doc, "song");
+@@ -295,14 +301,14 @@ fn format_scripts_print_dates_in_english_where_the_field_cannot_draw_them() {
+     assert!(contains(&helv, b"(18-Oct-26 !) Tj"), "{}", String::from_utf8_lossy(&helv));
+     assert!(!helv.contains(&b'?'), "{}", String::from_utf8_lossy(&helv));
+     assert!(pdfcraft_forms::undrawn_fields(&doc).is_empty());
+-    assert!(contains(&appearance(&doc, "song"), &ucs2("18-10月-26 !")));
++    assert!(contains(&appearance(&doc, "song"), &ucs2("18-अक्तू॰-26 !")));
+     // A script whose text has no English either keeps it, reported as undrawn.
+-    let greeting = [("hi", "Helv", "event.value = \"你好 \" + util.printd(\"mmm\", new Date(2026, 9, 18));")];
++    let greeting = [("hi", "Helv", "event.value = \"नमस्ते \" + util.printd(\"mmm\", new Date(2026, 9, 18));")];
+     let mut doc = form(&greeting);
+     fill(&mut doc, "hi");
+-    assert_eq!(pdfcraft_forms::undrawn_fields(&doc), [("hi".to_string(), '你')]);
++    assert_eq!(pdfcraft_forms::undrawn_fields(&doc), [("hi".to_string(), 'न')]);
+     // The English run is the appearance's alone: scripts go on printing the date language.
+-    assert_eq!(printd("dd-mmm-yy", "18-10月-26"), "18-10月-26|18-10月-26");
++    assert_eq!(printd("dd-mmm-yy", "18-अक्तू॰-26"), "18-अक्तू॰-26|18-अक्तू॰-26");
+     // Russian names a Helvetica field draws from the bundled face need no English run (#6822).
+     use_form_date_language("ru");
+     let mut doc = form(&fields);
+@@ -320,16 +326,16 @@ fn format_scripts_print_dates_in_english_where_the_field_cannot_draw_them() {
+ fn an_english_run_that_prints_the_stored_value_is_drawn() {
+     let _names = names_lock();
+     let script = "event.value = util.printd(\"dd-mmm-yy\", util.scand(\"dd-mmm-yy\", event.value));";
+-    // Japanese, whose 月 no font of a Helvetica field draws (#6822 draws Russian there).
+-    use_form_date_language("ja");
++    // Hindi, which nothing draws in a Helvetica field (#6822 draws Russian there).
++    use_form_date_language("hi");
+     let mut doc = form(&[("helv", "Helv", script), ("fails", "Helv", "throw new Error(\"no\");")]);
+     fill_with(&mut doc, "helv", "18-Oct-26");
+     let helv = appearance(&doc, "helv");
+     assert!(contains(&helv, b"(18-Oct-26) Tj"), "{}", String::from_utf8_lossy(&helv));
+     assert!(!helv.contains(&b'?'), "{}", String::from_utf8_lossy(&helv));
+     assert!(pdfcraft_forms::undrawn_fields(&doc).is_empty());
+-    fill_with(&mut doc, "fails", "18-10月-26");
+-    assert_eq!(pdfcraft_forms::undrawn_fields(&doc), [("fails".to_string(), '月')]);
++    fill_with(&mut doc, "fails", "18-अक्तू॰-26");
++    assert_eq!(pdfcraft_forms::undrawn_fields(&doc), [("fails".to_string(), 'अ')]);
+     use_form_date_language("en");
+ }
+ 

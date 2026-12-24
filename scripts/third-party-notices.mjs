@@ -9,7 +9,7 @@
 //     만들어도 같은 파일이 나온다).
 //   - npm: `npm run build`(vite) 가 **번들에 실제로 넣은** 패키지(vite.config.ts 의 gpvBundledPackages 가 적는 목록). package.json
 //     의 dependencies 를 그대로 쓰면 esbuild · lightningcss 같은 빌드 도구까지 섞인다.
-//   - 번들 바이너리: ConPTY(Windows, resources/conpty).
+//   - 번들 바이너리 · 글꼴 · 색 배합: 패키지 메타데이터에 안 드러나는 것(ConPTY · WebView2Loader · 편집기 아이콘 글꼴 · 테마 색값)은 손으로 적는다.
 //   - 별도 창 편집기(메인 exe 옆에 싣는 별도 실행 파일 — Figvisor · Filmvisor · Pdfvisor): 각각의 scripts/<이름>-native/build.mjs 가 만든
 //     <이름>-NOTICES.txt 를 파일 끝에 한 절씩 그대로 붙인다. 그 파일은 커밋 대상이라 없으면 멈춘다.
 //   - 오피스 도구(함께 싣는 WASM — GridCraft · WordCraft · DeckCraft 수정판): scripts/office-apps/build.mjs --notices 가 만든
@@ -135,7 +135,8 @@ function npmPackages() {
       license: (typeof pj.license === "string" ? pj.license : pj.license?.type) || "UNKNOWN",
       url: (repo || pj.homepage || `https://www.npmjs.com/package/${pj.name}`).replace(/^git\+/, ""),
       authors: author ? [author] : [],
-      texts: licenseTexts(join(REPO, dir)),
+      // scripts/copy-pdfjs-assets.mjs 가 LiberationSans 를 빼고 복사한다 — 싣지 않는 글꼴의 문구는 고지에 넣지 않는다.
+      texts: licenseTexts(join(REPO, dir)).filter((t) => t.file !== "standard_fonts/LICENSE_LIBERATION"),
     };
   });
 }
@@ -172,7 +173,72 @@ function bundledBinaries() {
       authors: ["Microsoft Corporation"],
       texts: [{ file: "LICENSE.txt", text: normalize(readFileSync(join(REPO, "src-tauri", "resources", "conpty", "LICENSE.txt"), "utf8")) }],
     },
+    {
+      // 정적 링크된다. webview2-com-sys 크레이트는 자기 라이선스(MIT)만 적고 이 lib 의 문구를 싣지 않는다 — 크레이트를 올리면
+      // CHANGELOG 의 SDK 판을 보고 여기도 맞춘다.
+      kind: "binary (Windows)",
+      name: "Microsoft Edge WebView2 SDK (WebView2LoaderStatic.lib)",
+      version: "1.0.3650.58",
+      license: "BSD-3-Clause",
+      url: "https://www.nuget.org/packages/Microsoft.Web.WebView2",
+      authors: ["Microsoft Corporation"],
+      texts: [{ file: "LICENSE.txt", text: WEBVIEW2_LICENSE }],
+    },
+    {
+      // Monaco 가 싣는 codicon.ttf(그림이 CC BY 4.0) 대신 싣는 글꼴이다. 판은 scripts/make-editor-icons.py 의 TABLER_VERSION.
+      kind: "icon font",
+      name: "Tabler Icons (editor-icons.ttf)",
+      version: "3.61.0",
+      license: "MIT",
+      url: "https://github.com/tabler/tabler-icons",
+      authors: ["Paweł Kuna"],
+      texts: [{ file: "LICENSE", text: normalize(readFileSync(join(REPO, "src", "assets", "fonts", "editor-icons.LICENSE.txt"), "utf8")) }],
+    },
   ];
+}
+
+/** 앱 테마 · 터미널 색 배합(src/lib/themes.ts · term-color-schemes.ts · styles.css)이 색값을 가져온 원본. 저작권 줄은 원본 저장소의 것 그대로다. */
+function colorSchemes() {
+  return [
+    ["Dracula", "https://github.com/dracula/dracula-theme", "Copyright (c) 2023 Dracula Theme"],
+    // 원본 저장소에 LICENSE 파일이 없다 — README 가 MIT/X11, package.json 이 MIT 와 만든 사람을 적는다. 연도 표기도 없다.
+    ["Gruvbox", "https://github.com/morhetz/gruvbox", "Copyright (c) Pavel Pertsev"],
+    ["Nord", "https://github.com/nordtheme/nord", "Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)"],
+    ["One Dark", "https://github.com/atom/one-dark-syntax", "Copyright (c) 2016 GitHub Inc."],
+    ["Solarized", "https://github.com/altercation/solarized", "Copyright (c) 2011 Ethan Schoonover"],
+    ["Tokyo Night", "https://github.com/tokyo-night/tokyo-night-vscode-theme", "Copyright (c) 2018-present Enkia"],
+  ].map(([name, url, copyright]) => ({
+    kind: "color scheme",
+    name,
+    version: "palette",
+    license: "MIT",
+    url,
+    authors: [],
+    texts: [{ file: "LICENSE", text: `MIT License\n\n${copyright}\n\n${MIT_BODY}` }],
+  })).concat([
+    {
+      kind: "color scheme",
+      // 다크 · 라이트 테마의 편집기 구문색(src/components/diff/monaco-setup.ts).
+      name: "IntelliJ Platform (editor syntax colors of the Dark and Light themes)",
+      version: "palette",
+      license: "Apache-2.0",
+      url: "https://github.com/JetBrains/intellij-community",
+      authors: [],
+      // 저장소 NOTICE.txt 원문. Apache-2.0 전문은 render 가 표준 문구(spdxText)를 덧붙인다.
+      texts: [{ file: "NOTICE.txt", text: "This software includes code from IntelliJ IDEA\nCopyright (C) JetBrains s.r.o.\nhttps://www.jetbrains.com/idea/" }],
+      spdxText: true,
+    },
+    {
+      kind: "color scheme",
+      // 라이트 테마의 터미널 16색(src/lib/themes.ts LIGHT_ANSI — Light+).
+      name: "Visual Studio Code (16 terminal colors of the Light theme)",
+      version: "palette",
+      license: "MIT",
+      url: "https://github.com/microsoft/vscode",
+      authors: [],
+      texts: [{ file: "LICENSE.txt", text: `MIT License\n\nCopyright (c) 2015 - present Microsoft Corporation\n\n${MIT_BODY}` }],
+    },
+  ]);
 }
 
 function committedNotices(file, madeBy) {
@@ -192,6 +258,34 @@ const BSD_CONDITIONS = [
   "3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.",
 ];
 const BSD_DISCLAIMER = `THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`;
+
+const WEBVIEW2_LICENSE = `Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.`;
 
 /**
  * 라이선스 파일을 싣지 않은 패키지 — SPDX 식별자로 표준 문구를 붙인다. `A OR B` 는 하나를 고른다(MIT → Apache-2.0 → 나머지 순).
@@ -233,6 +327,7 @@ function render(all, editors, officeApps) {
   for (const p of all) {
     p.fallback = !p.texts.length;
     if (p.fallback) p.texts = fallbackText(p, canonical);
+    else if (p.spdxText) p.texts = [...p.texts, ...fallbackText(p, canonical)];
   }
   all.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
   // 같은 문구(예: 수백 개가 같은 Apache-2.0 본문)는 한 번만 싣고 적용 대상을 모아 적는다.
@@ -290,7 +385,7 @@ function summary(all) {
   return [...by.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `${String(v).padStart(4)}  ${k}`).join("\n");
 }
 
-const all = [...rustPackages(), ...npmPackages(), ...reactIconSets(), ...bundledBinaries()];
+const all = [...rustPackages(), ...npmPackages(), ...reactIconSets(), ...bundledBinaries(), ...colorSchemes()];
 const editors = BUNDLED_EDITORS.map((e) => ({ ...e, text: committedNotices(join(REPO, e.notices), `${dirname(e.notices)}/build.mjs`) }));
 const officeApps = committedNotices(OFFICE_APPS_NOTICES, "scripts/office-apps/build.mjs --notices");
 if (process.argv.includes("--list")) {

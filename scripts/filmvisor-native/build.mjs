@@ -51,11 +51,13 @@ buildNativeEditor({
   leftOut: [
     {
       // 영상 · 소리 코덱의 구현(0006). OS · 그래픽 드라이버의 것만 부른다.
+      // MPEG-1/2 영상은 디코드만 0011 이 되살렸다(인코더는 계속 뺀다). MXF 속 MPEG-2 · H.264 는 0012 가 이 디코더와 OS 것에 잇는다.
+      // AC-3 소리는 vendor/ac3 사본(filmvisor-ac3, 0013)이 푼다 — craft-audio 의 ac3-decode 는 E-AC-3 와 한 덩어리라 계속 막는다.
       what: "codec implementations patch 0006 leaves out",
       crates: /^(symphonia-codec-aac|symphonia-format-isomp4|rav1e|ravif|av1-.*|dav1d.*|openh264.*|nasm-rs|opus.*|libopus.*|fdk-aac.*|x26[45].*|craft-heif)$/,
       features: {
         "craft-video": ["h264-decode", "h264-encode", "hevc-decode", "hevc-encode", "vp8-decode", "vp8-encode", "vp9-decode", "vp9-encode", "av1-decode", "av1-encode",
-          "mpeg2", "mpeg2-decode", "mpeg2-encode", "apv", "apv-decode", "apv-encode", "prores", "dnx"],
+          "mpeg2", "mpeg2-encode", "apv", "apv-decode", "apv-encode", "prores", "dnx"],
         "craft-audio": ["aac-decode", "aac-encode", "ac3-decode", "opus-decode", "opus-encode", "decode-native", "symphonia"],
         "craft-media": ["mpegts"],
         symphonia: ["aac", "isomp4"],
@@ -64,6 +66,8 @@ buildNativeEditor({
     {
       // 카메라 RAW · JPEG XL · OpenEXR · HEIF/AVIF(0007). craft-develop 에는 CC BY 데이터 표도 들어 있다. craft-develop-model 은
       // 보정 설정의 자료형뿐이라(푸는 코드 · 표 없음) 남는다 — 색 보정 화면의 craft-imaging 이 쓴다.
+      // HEIC · AVIF · 카메라 RAW 사진은 0014 가 운영체제 디코더로 연다(vendor/os-still).
+      // OpenEXR 은 0018 이 vendor/exr 사본(filmvisor-exr)으로 무압축 · RLE · ZIPS · ZIP 읽기만 되살렸다. exr · craft-exr 는 다른 압축까지 한 덩어리라 계속 막는다.
       what: "image formats patch 0007 leaves out",
       crates: /^(craft-raw|craft-crw|craft-develop|craft-jxl|jxl-.*|zune-jpegxl|exr|craft-exr|filmcraft-dng)$/,
       features: { "craft-image-codecs": ["heif", "avif-decode", "avif-encode", "craft-video", "exr", "jxl", "jxl-encode"] },
@@ -75,8 +79,9 @@ buildNativeEditor({
     // 상용 제품 이름을 단 단축키 묶음(0008)
     "Premiere Pro Compatible", "Final Cut Pro Compatible", "Avid Media Composer Compatible",
     "JetBrainsMono-Regular", "NotoSerif-Regular", // 사용자 확인을 받지 않은 글꼴 — 시험에서만 쓴다(crates/text 의 test-faces 피처)
+    "craft.adwaita", "craft.breeze", // 0015 가 뺀 내장 테마의 id. 맨 이름은 Linux 창 단추 · 데스크톱 이름으로 남을 수 있어 넣지 않는다
   ],
-  // 남은 것은 전부 craft-libs(고치지 않는 git 의존성) 안에 있다. 출처 · 화면에 나오는 조건은 LICENSES.md 「남은 원본 이름」.
+  // 남은 것은 전부 craft-libs(고치지 않는 git 의존성)와 그 crates/theme 의 사본(vendor/craft-theme, 0015) 안에 있다. 출처 · 화면에 나오는 조건은 LICENSES.md 「남은 원본 이름」.
   knownMarks: [
     /"name":\s*"ArtCraft"/g, // 기본 테마 themes/artcraft.json
     /craft\.artcraft/g, // 같은 테마의 id
@@ -98,8 +103,21 @@ buildNativeEditor({
     return {
       intro: [
         "Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no",
-        "H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / MPEG-1/2 video / AC-3 / Opus implementations, no MPEG-TS,",
-        "OpenEXR, JPEG XL, HEIF / AVIF or camera raw. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM and Motion JPEG.",
+        "H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3",
+        "encoder, no MPEG-TS, JPEG XL, HEIF / AVIF or camera raw decoders, no OpenEXR compression other than RLE, ZIPS and ZIP",
+        "and no OpenEXR writer. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM, Motion JPEG, Filmvisor's own intermediate format",
+        "(10 / 12-bit JPEG pictures, ITU-T T.81, with lossless alpha), and for decoding only MPEG-1/2 video, AC-3 and OpenEXR",
+        "(uncompressed, RLE, ZIPS, ZIP).",
+        "HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and",
+        "ImageIO; on Linux only the preview a camera saved inside a raw file is opened).",
+        "",
+        "Among the crates listed below as \"workspace\", these come from the patches: filmvisor-ac3 is a modified copy of the",
+        "AC-3 decoder of craft-libs (https://github.com/storytold/craft-libs, rev 52b9746c, MIT OR Apache-2.0) with its E-AC-3",
+        "part, programme assembler and encoder taken out; craft-theme is a copy of the theme crate of the same craft-libs rev",
+        "(MIT OR Apache-2.0) without its Adwaita and Breeze built-in themes; filmvisor-exr is a modified copy of the exr crate",
+        "1.74.3 (https://github.com/johannesvollmer/exrs, BSD-3-Clause) that only reads files stored uncompressed or with RLE,",
+        "ZIPS or ZIP, with the code of its other compressions and its writers taken out; filmcraft-intermediate and os-still",
+        "are Gitpervisor's own crates.",
         "",
         "H.264, HEVC, VP9, AV1 and AAC are decoded and encoded only by the operating system (Media Foundation, VideoToolbox,",
         "AudioToolbox) or the graphics driver (NVENC / NVDEC, AMF, Quick Sync, VA-API) of the computer Filmvisor runs on.",

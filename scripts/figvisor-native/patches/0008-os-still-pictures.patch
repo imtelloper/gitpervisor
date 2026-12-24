@@ -1,0 +1,2381 @@
+Figvisor patch 0008 — HEIC, AVIF and camera raw photos open through the operating system.
+Base: 8484515 + 0001 + 0002 + 0003 + 0004 + 0005 + 0006 + 0007. Apply with git apply.
+Why: 0004 and 0007 took the decoders of these formats out of the build, so a phone's or a camera's
+photo was refused. Windows (its image extensions) and macOS open them themselves; the build still
+ships no decoder. What comes back goes into the document as a JPEG (quality 95, full chroma) or, with
+transparency, a PNG, upright and with the photo's colour profile, as upstream kept developed raw
+files: no document holds a format another computer can't draw. OpenEXR and JPEG XL stay refused.
+- vendor/os-still: a copy of scripts/native-editor-shared/os-still in the Gitpervisor source (WIC on
+  Windows, ImageIO on macOS, nothing on Linux; a raw file the system can't open gives the JPEG preview
+  its camera saved in it). Fix it there and copy it again. No new outside crates: image, windows and
+  objc2-* are the versions already in Cargo.lock.
+- crates/format/src/system_picture.rs (new): the conversion, the reasons a photo doesn't open (on
+  Windows, which Microsoft Store extensions to get), and the photos opened ahead of the command that
+  adds them. A camera's preview is marked with a JPEG comment, so a saved document still tells it from
+  the photo.
+- crates/format/src/{lib,raw}.rs: prepare_image and add_image, which every image goes through, call it
+  instead of refusing. File pickers offer the camera raw extensions again.
+- crates/engine: open_ahead opens the photos a command's params name, for a caller to run on another
+  thread. Results of file.open, file.import, image.place and image.replace say `cameraPreview` when
+  only the camera's preview could be opened. image.replace and board.setTapePattern give the reason an
+  image can't be used without the command's name, as image.place does.
+- crates/ui-egui: a large raw file takes the system a second or more, so a photo dropped, picked or
+  named by its path is opened on a thread behind the opening card (pending_open), and a click that
+  places a queued one waits for its thumbnail. A toast says when only the camera's preview was opened.
+  Place all brings the queue back when one of its photos doesn't open.
+  The reasons and the toast are in the English and Korean catalogs.
+- apps/figcraft/src/control_server.rs: an agent's command opens its photos on its connection's thread.
+- Tests: system_picture_tests in format, engine and ui-egui. The ones that need the system's decoders
+  are ignored: cargo test -p figcraft-format -p figcraft-engine --lib -- --ignored system_picture.
+  codec_free_tests checks the reasons for files nothing can open.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 22b9045f5..9b2e802a2 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3089,6 +3089,8 @@ dependencies = [
+  "figcraft-pathops",
+  "flate2",
+  "image",
++ "log",
++ "os-still",
+  "ruzstd",
+  "serde",
+  "serde_json",
+@@ -5788,6 +5790,17 @@ dependencies = [
+  "pin-project-lite",
+ ]
+ 
++[[package]]
++name = "os-still"
++version = "0.0.0"
++dependencies = [
++ "image",
++ "objc2-core-foundation",
++ "objc2-core-graphics",
++ "objc2-image-io",
++ "windows",
++]
++
+ [[package]]
+ name = "os_pipe"
+ version = "1.2.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index ce410fe45..cac9cab65 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -97,7 +97,7 @@ craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "6
+ craft-heif = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+ # Camera raw files (craft-libs): the container decoders, and the shared develop stages that turn
+ # sensor data into a picture (demosaic, white balance, colour matrices, tone).
+-# Figvisor: no camera raw decoder (patch 0007); craft-tiff recognises raw files to refuse them.
++# Figvisor: no camera raw decoder (patch 0007); craft-tiff recognises raw files for the system to open (0008).
+ craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+ craft-color-transform = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+ craft-crop-geom = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+@@ -128,6 +128,8 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
+ 
+ # rendering / formats
+ tiny-skia = "0.12"
++# Figvisor (patch 0008): HEIC, AVIF and camera raw pictures through the operating system's decoders.
++os-still = { path = "vendor/os-still" }
+ image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+ # Already built for `image`: embedded ICC profiles (moxcms) and PNG colour chunks (png).
+ moxcms = "0.8"
+diff --git a/apps/figcraft/src/control_server.rs b/apps/figcraft/src/control_server.rs
+index e359b8b07..40244e64f 100644
+--- a/apps/figcraft/src/control_server.rs
++++ b/apps/figcraft/src/control_server.rs
+@@ -492,6 +492,12 @@ impl Ui<'_> {
+     /// Queue one request for the UI, confined to `roots`, and wait up to `waits` for its reply;
+     /// `busy` runs once it is queued.
+     fn run(&self, id: Value, method: String, params: Value, roots: Option<Arc<Roots>>, waits: Duration, busy: &dyn Fn()) -> Ran {
++        if method == "engine.execute" {
++            // Figvisor (patch 0008): the operating system can take a second or more over a photo,
++            // so it is opened here, on the connection's own thread, and not on the window's.
++            use figcraft_engine::file_access::{confined, from_automation};
++            from_automation(|| confined(roots.as_ref(), || figcraft_engine::cmd::create::open_ahead(&params["params"])));
++        }
+         let (tx, rx) = std::sync::mpsc::channel();
+         let gate = RequestGate::new();
+         let mut pending = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+diff --git a/crates/engine/src/boards/board/tape.rs b/crates/engine/src/boards/board/tape.rs
+index d4e054309..3a1d2027a 100644
+--- a/crates/engine/src/boards/board/tape.rs
++++ b/crates/engine/src/boards/board/tape.rs
+@@ -76,7 +76,7 @@ fn pattern_of(cmd: &str, v: &str) -> Result<TapePattern> {
+ /// A picture for tape: its image paint, tiled as tall as the strip is wide.
+ fn picture(cmd: &str, doc: &mut Document, p: &Value) -> Result<Paint> {
+     let bytes = crate::cmd::create::image_bytes(cmd, p)?;
+-    let (hash, _, h) = crate::cmd::create::add_readable_image(doc, bytes).map_err(|e| bad(cmd, e))?;
++    let (hash, _, h) = crate::cmd::create::add_readable_image(doc, bytes).map_err(crate::EngineError::Other)?;
+     let mut paint = Paint::image(hash, ImageScaleMode::Tile);
+     if let PaintKind::Image(img) = &mut paint.kind {
+         img.scale = TAPE_WIDTH / f64::from(h.max(1));
+diff --git a/crates/engine/src/cmd/create.rs b/crates/engine/src/cmd/create.rs
+index 9d5c99870..821641398 100644
+--- a/crates/engine/src/cmd/create.rs
++++ b/crates/engine/src/cmd/create.rs
+@@ -688,6 +688,44 @@ pub fn image_to_place(bytes: Vec<u8>) -> std::result::Result<figcraft_doc::Image
+     Ok(figcraft_doc::ImageData::new(std::sync::Arc::new(bytes), w, h))
+ }
+ 
++/// The files `params` names (`path`, or that of each of `files`) that the operating system opens
++/// for us (Figvisor patch 0008): HEIC, AVIF and camera raw photos.
++fn system_pictures(params: &Value) -> impl Iterator<Item = &str> {
++    let files = params["files"].as_array().into_iter().flatten();
++    std::iter::once(params)
++        .chain(files)
++        .filter_map(|f| f["path"].as_str())
++        .filter(|p| std::path::Path::new(p).extension().and_then(|e| e.to_str()).is_some_and(figcraft_format::system_picture::is_extension))
++}
++
++/// Whether the command `params` are for opens a picture that can take a second or more: a window
++/// calls [`open_ahead`] on another thread first.
++pub fn opens_slowly(params: &Value) -> bool {
++    system_pictures(params).next().is_some()
++}
++
++/// Open the pictures `params` names that [`opens_slowly`] tells of, so the command finds them
++/// ready. Says nothing of one that doesn't open: the command itself does.
++pub fn open_ahead(params: &Value) {
++    // Files dropped together each come on a thread of their own: read in turn, or a folder of raw
++    // photos would be in memory all at once.
++    static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    for path in system_pictures(params) {
++        let _one = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        if let Ok(bytes) = read_path(path) {
++            let _ = figcraft_format::prepare_image(bytes);
++        }
++    }
++}
++
++/// Say in a command's result when the image it added is the preview a camera saved in a raw file,
++/// not the photo.
++pub(crate) fn note_camera_preview(out: &mut Value, doc: &Document, image: &str) {
++    if doc.images.get(image).and_then(figcraft_doc::ImageData::bytes).is_some_and(|b| figcraft_format::system_picture::is_camera_preview(&b)) {
++        out["cameraPreview"] = json!(true);
++    }
++}
++
+ /// Place an image as a rectangle with an image fill (Figma's image layer).
+ pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
+     let cmd = "image.place";
+@@ -712,7 +750,9 @@ pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
+         let profile = figcraft_render::images::profile_name(&hash, doc.images.get(&hash));
+         let node = doc.get_mut(id)?;
+         add_image_fill(node, hash.clone(), mode);
+-        return Ok(json!({"id": id, "image": hash, "width": node.width, "height": node.height, "imageProfile": profile}));
++        let mut out = json!({"id": id, "image": hash, "width": node.width, "height": node.height, "imageProfile": profile});
++        note_camera_preview(&mut out, doc, &hash);
++        return Ok(out);
+     }
+     let page = s.page()?;
+     let parent = crate::params::opt_id(cmd, p, "parent")?.unwrap_or(page);
+@@ -740,7 +780,9 @@ pub fn place_image(s: &mut Session, p: &Value) -> Result<Value> {
+     node.transform = figcraft_geom::Affine::translate((at.x, at.y));
+     node.fills = vec![Paint::image(hash.clone(), mode)];
+     doc.insert(node, parent, None)?;
++    let mut out = json!({"id": nid, "image": hash, "width": w, "height": h, "imageProfile": profile});
++    note_camera_preview(&mut out, doc, &hash);
+     ds.selection = vec![nid];
+     let _ = ok;
+-    Ok(json!({"id": nid, "image": hash, "width": w, "height": h, "imageProfile": profile}))
++    Ok(out)
+ }
+diff --git a/crates/engine/src/cmd/file/open.rs b/crates/engine/src/cmd/file/open.rs
+index 27f3e7dbd..8ce7773c1 100644
+--- a/crates/engine/src/cmd/file/open.rs
++++ b/crates/engine/src/cmd/file/open.rs
+@@ -156,6 +156,8 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
+         });
+     }
+     let summary = import_summary(&loaded.doc);
++    // A picture's own document holds just that image.
++    let picture = loaded.doc.images.keys().next().filter(|_| places_as_image(&path)).cloned();
+     let images_left_out = if native { loaded.images_past_budget } else { 0 };
+     let mut ds = DocState::new(loaded.doc, native.then(|| path.clone()))
+         .with_versions(loaded.versions)
+@@ -167,6 +169,9 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
+     s.restore_view();
+     let mut out = json!({"index": s.active, "summary": summary});
+     out[if warnings { "warnings" } else { "repairs" }] = json!(loaded.issues);
++    if let Some(image) = picture {
++        crate::cmd::create::note_camera_preview(&mut out, s.doc()?, &image);
++    }
+     if retryable {
+         out["retryWithHigherFigLimits"] = json!(true);
+     }
+@@ -401,13 +406,14 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
+     }
+     let center = s.ds().map(|d| (d.view.cx, d.view.cy)).unwrap_or((0.0, 0.0));
+     let (mut x, y) = (num(p, "x").unwrap_or(center.0), num(p, "y").unwrap_or(center.1));
+-    let (mut ids, mut warnings) = (Vec::new(), Vec::new());
++    let (mut ids, mut warnings, mut preview) = (Vec::new(), Vec::new(), false);
+     for f in files {
+         let mut one = f.clone();
+         one["x"] = json!(x);
+         one["y"] = json!(y);
+         let out = import(s, &one)?;
+         warnings.extend(out.get("warnings").and_then(Value::as_array).into_iter().flatten().cloned());
++        preview |= out.get("cameraPreview").is_some();
+         if let Some(id) = out.get("id").and_then(crate::params::id_of) {
+             ids.push(id);
+             x = s.doc()?.world_bounds(id).map_or(x, |b| b.x1 + PLACE_ALL_GAP);
+@@ -418,6 +424,9 @@ fn import_all(s: &mut Session, p: &Value, files: &Value) -> Result<Value> {
+     if !warnings.is_empty() {
+         out["warnings"] = json!(warnings);
+     }
++    if preview {
++        out["cameraPreview"] = json!(true);
++    }
+     Ok(out)
+ }
+ 
+diff --git a/crates/engine/src/cmd/image.rs b/crates/engine/src/cmd/image.rs
+index c59989b81..a0e4d2d8b 100644
+--- a/crates/engine/src/cmd/image.rs
++++ b/crates/engine/src/cmd/image.rs
+@@ -339,7 +339,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
+     let into = ReplaceInto::of(cmd, s, p)?;
+     let bytes = super::create::image_bytes(cmd, p)?;
+     let doc = s.doc_mut()?;
+-    let (image, width, height) = crate::cmd::create::add_readable_image(doc, bytes).map_err(|e| bad(cmd, e))?;
++    let (image, width, height) = crate::cmd::create::add_readable_image(doc, bytes).map_err(crate::EngineError::Other)?;
+     let (changed, at) = match &into {
+         ReplaceInto::Layers { ids, stroke, index } => (put_image(doc, ids, *stroke, *index, &image)?, *index),
+         ReplaceInto::Style { id, index } => (put_style_image(doc, id, *index, &image), *index),
+@@ -361,7 +361,9 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
+             },
+         ));
+     }
+-    Ok(json!({"image": image, "width": width, "height": height, "changed": changed}))
++    let mut out = json!({"image": image, "width": width, "height": height, "changed": changed});
++    crate::cmd::create::note_camera_preview(&mut out, doc, &image);
++    Ok(out)
+ }
+ 
+ /// Puts `image` in `paint`, keeping its fill mode, crop, position and adjustments; a paint that
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index bd371dc31..5c297aa89 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -803,6 +803,8 @@ mod proto_tail_tests;
+ #[cfg(false)]
+ mod raw_tests;
+ #[cfg(test)]
++mod system_picture_tests;
++#[cfg(test)]
+ mod rename_content_tests;
+ #[cfg(test)]
+ mod reopen_tests;
+diff --git a/crates/engine/src/system_picture_tests.rs b/crates/engine/src/system_picture_tests.rs
+new file mode 100644
+index 000000000..1ed7da994
+--- /dev/null
++++ b/crates/engine/src/system_picture_tests.rs
+@@ -0,0 +1,126 @@
++//! Figvisor (patch 0008): HEIC, AVIF and camera raw photos open and import as an image layer the
++//! size of the photo, opened by the operating system, and the result says when only the preview a
++//! camera saved in a raw file could be opened.
++
++use serde_json::{Value, json};
++
++use crate::Session;
++use crate::cmd::create::{open_ahead, opens_slowly};
++
++/// A camera raw file the system can't open, with a `width` × `height` preview in it.
++fn raw_with_preview(width: u32, height: u32) -> Vec<u8> {
++    let mut file = b"IIRO\x08\0\0\0\0\0\0\0".to_vec();
++    let mut jpeg = std::io::Cursor::new(Vec::new());
++    image::RgbImage::from_pixel(width, height, image::Rgb([0, 160, 90])).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
++    file.extend(jpeg.into_inner());
++    file
++}
++
++struct Folder(std::path::PathBuf);
++
++impl Folder {
++    fn new(name: &str) -> Self {
++        let dir = std::env::temp_dir().join(format!("figvisor-system-picture-{name}-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        Self(dir)
++    }
++
++    fn file(&self, name: &str, bytes: &[u8]) -> String {
++        let path = self.0.join(name);
++        std::fs::write(&path, bytes).unwrap();
++        path.to_string_lossy().into_owned()
++    }
++}
++
++impl Drop for Folder {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// The size of the layer placed last.
++fn last_size(s: &Session) -> (f64, f64) {
++    let doc = s.doc().unwrap();
++    let last = *doc.node(s.page().unwrap()).unwrap().children.last().unwrap();
++    let n = doc.node(last).unwrap();
++    (n.width, n.height)
++}
++
++#[test]
++fn every_way_in_says_when_a_raw_photo_is_only_its_cameras_preview() {
++    let dir = Folder::new("preview");
++    let raw = dir.file("Holiday.NEF", &raw_with_preview(60, 40));
++    let mut s = Session::new();
++    let says = |out: &Value| out["cameraPreview"] == json!(true);
++
++    assert!(says(&s.execute("file.import", &json!({"path": raw})).unwrap()));
++    assert_eq!(last_size(&s), (60.0, 40.0));
++    let placed = s.execute("image.place", &json!({"path": raw})).unwrap();
++    assert!(says(&placed));
++    assert!(says(&s.execute("image.replace", &json!({"ids": [placed["id"]], "path": raw})).unwrap()));
++    assert!(says(&s.execute("file.import", &json!({"files": [{"path": raw}, {"path": raw}]})).unwrap()));
++    assert!(says(&s.execute("file.open", &json!({"path": raw})).unwrap()));
++    assert_eq!((s.doc().unwrap().name.as_str(), last_size(&s)), ("Holiday", (60.0, 40.0)));
++
++    let mut png = std::io::Cursor::new(Vec::new());
++    image::RgbImage::new(8, 8).write_to(&mut png, image::ImageFormat::Png).unwrap();
++    let png = dir.file("Plain.png", png.get_ref());
++    for command in ["file.import", "file.open"] {
++        assert!(s.execute(command, &json!({"path": png})).unwrap().get("cameraPreview").is_none());
++    }
++}
++
++#[test]
++fn photos_the_system_opens_are_told_by_their_path_and_open_ahead() {
++    for path in ["a.HEIC", "a.heif", "b/c.avif", "a.Cr3", "a.dng"] {
++        assert!(opens_slowly(&json!({"path": path})) && opens_slowly(&json!({"files": [{"path": "a.png"}, {"path": path}]})), "{path}");
++    }
++    for params in [json!({"path": "a.png"}), json!({"data": "", "name": "a.heic"}), json!({}), json!(null)] {
++        assert!(!opens_slowly(&params), "{params}");
++    }
++    let dir = Folder::new("ahead");
++    let file = raw_with_preview(48, 32);
++    let raw = dir.file("Ahead.arw", &file);
++    let waits = || figcraft_format::system_picture::waits(&figcraft_format::image_hash(&file));
++    open_ahead(&json!({"files": [{"path": raw}, {"path": "no such.dng"}]}));
++    assert!(waits());
++    let mut s = Session::new();
++    s.execute("file.import", &json!({"path": raw})).unwrap();
++    assert_eq!(last_size(&s), (48.0, 32.0));
++    assert!(!waits(), "the command took it");
++}
++
++#[test]
++fn a_photo_nothing_can_open_says_what_to_do_about_it() {
++    let dir = Folder::new("refused");
++    let mut s = Session::new();
++    let placed = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 9, "height": 9})).unwrap()["id"].clone();
++    for (name, bytes) in [("a.heic", &b"\0\0\0\x18ftypheic\0\0\0\0mif1heic"[..]), ("a.avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1avif"), ("a.orf", b"IIRO\x08\0\0\0\0\0\0\0")] {
++        let path = dir.file(name, bytes);
++        for (command, params) in [
++            ("file.open", json!({"path": path})),
++            ("file.import", json!({"path": path})),
++            ("image.replace", json!({"ids": [placed], "path": path})),
++        ] {
++            let why = s.execute(command, &params).unwrap_err().to_string();
++            // Word for word, which the app's catalogs translate it by.
++            assert!(figcraft_format::system_picture::REFUSALS.contains(&why.as_str()), "{command} {name}: {why}");
++        }
++    }
++}
++
++/// `cargo test -p figcraft-engine --lib -- --ignored system_picture`, where the system has the decoders.
++#[test]
++#[ignore = "needs the system's HEIF, HEVC and AV1 decoders"]
++fn heic_and_avif_photos_open_and_import_upright_at_their_own_size() {
++    let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/os-still/testdata/");
++    for (name, size) in [("rotated-p3.heic", (480.0, 640.0)), ("quad.avif", (640.0, 480.0))] {
++        let path = format!("{samples}{name}");
++        let mut s = Session::new();
++        let out = s.execute("file.import", &json!({"path": path})).unwrap();
++        assert_eq!(last_size(&s), size, "{name}");
++        assert_eq!(out["imageProfile"].is_string(), name.ends_with("heic"), "{out}");
++        s.execute("file.open", &json!({"path": path})).unwrap();
++        assert_eq!(last_size(&s), size, "{name}");
++    }
++}
+diff --git a/crates/format/Cargo.toml b/crates/format/Cargo.toml
+index 2d8af2881..6df5347bc 100644
+--- a/crates/format/Cargo.toml
++++ b/crates/format/Cargo.toml
+@@ -36,14 +36,16 @@ craft-figcraft-format = { workspace = true }
+ craft-figma-rest = { workspace = true }
+ craft-jpeg = { workspace = true }
+ craft-image-codecs = { workspace = true }
+-# Figvisor: recognises camera raw files to refuse them; no target develops them (patch 0007, src/raw.rs).
++# Figvisor: recognises camera raw files (src/raw.rs), which the operating system opens (patches 0007, 0008).
+ craft-tiff = { workspace = true }
++os-still = { workspace = true }
++log = { workspace = true }
+ 
+ # Camera raw development (src/raw.rs), video fills (src/video.rs) and timeline audio (src/audio.rs);
+ # the browser build leaves them out (#2720).
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ # Figvisor: no video, sound, HEIF or AVIF codecs here either (patch 0004) — the desktop build
+-# keeps the browser's `video_web.rs` / `audio_web.rs` and refuses HEIF and AVIF. No camera raw
++# keeps the browser's `video_web.rs` / `audio_web.rs`. No camera raw
+ # development, OpenEXR or JPEG XL either (patch 0007): the codec defaults without `exr` and `jxl-encode`.
+ craft-color = { workspace = true }
+ craft-image-codecs = { workspace = true, features = ["dds", "dicom", "dpx", "fits", "iff", "jp2", "jpegls", "pnm", "tga", "tiff", "webp", "xpm"] }
+diff --git a/crates/format/src/codec_free_tests.rs b/crates/format/src/codec_free_tests.rs
+index d47f6ccd8..84674c982 100644
+--- a/crates/format/src/codec_free_tests.rs
++++ b/crates/format/src/codec_free_tests.rs
+@@ -1,6 +1,7 @@
+ //! Figvisor (patches 0004, 0007): the desktop build has no video, sound, HEIF, AVIF, OpenEXR,
+-//! JPEG XL or camera raw codecs. Such files are refused with a reason when added, and a document
+-//! that already holds them keeps their bytes through a load and a save.
++//! JPEG XL or camera raw codecs. Such files are refused with a reason when added (HEIF, AVIF and
++//! camera raw ones once the operating system can't open them either: `system_picture_tests`), and
++//! a document that already holds them keeps their bytes through a load and a save.
+ 
+ use super::*;
+ 
+@@ -12,7 +13,7 @@ const MP3: &[u8] = b"ID3\x04\0\0\0\0\0\0\xff\xfb\x90\x64\0\0\0\0";
+ 
+ #[test]
+ fn codec_files_are_refused_with_a_reason() {
+-    for (bytes, why) in [(MP4, "video fills"), (WEBM, "video fills"), (HEIC, "HEIF"), (AVIF, "AVIF")] {
++    for (bytes, why) in [(MP4, "video fills"), (WEBM, "video fills")] {
+         let mut d = Document::new("File");
+         let err = add_image(&mut d, bytes.to_vec()).unwrap_err().to_string();
+         assert!(err.contains(why) && err.contains("aren't supported in this version"), "{err}");
+@@ -59,18 +60,19 @@ const RAW_SIGNATURES: [&[u8]; 6] = [
+ ];
+ 
+ #[test]
+-fn exr_jxl_and_camera_raw_files_are_refused_with_a_reason() {
++fn exr_and_jxl_files_and_empty_camera_raw_ones_are_refused_with_a_reason() {
+     for (bytes, why) in [(EXR, "OpenEXR"), (JXL, "JPEG XL"), (JXL_BOX, "JPEG XL")] {
+         let err = add_image(&mut Document::new("File"), bytes.to_vec()).unwrap_err().to_string();
+         assert!(err.contains(why) && err.contains("aren't supported in this version"), "{err}");
+     }
+-    for bytes in RAW_SIGNATURES.iter().chain(&[DNG, CFA_TIFF]) {
++    for (bytes, ext) in RAW_SIGNATURES.iter().chain(&[DNG, CFA_TIFF]).zip(["cr3", "raf", "orf", "rw2", "cr2", "crw", "dng", "raw"]) {
+         assert!(raw::is_camera_raw(bytes), "{bytes:?}");
++        assert_eq!(raw::usual_extension(bytes), ext);
++    }
++    for bytes in RAW_SIGNATURES.iter().chain(&[DNG, CFA_TIFF, HEIC, AVIF]) {
+         let err = add_image(&mut Document::new("File"), bytes.to_vec()).unwrap_err().to_string();
+-        assert!(err.contains("camera raw files aren't supported in this version"), "{err}");
++        assert!(system_picture::REFUSALS.contains(&err.as_str()), "{err}");
+     }
+-    const { assert!(!raw::SUPPORTED) };
+-    assert!(raw::openable_extensions().is_empty() && raw::is_extension("CR3") && raw::is_extension("dng"));
+ }
+ 
+ #[test]
+diff --git a/crates/format/src/lib.rs b/crates/format/src/lib.rs
+index 39de48ba8..8fc6e3bf8 100644
+--- a/crates/format/src/lib.rs
++++ b/crates/format/src/lib.rs
+@@ -41,6 +41,7 @@ pub mod sketch;
+ mod sketch_api;
+ #[cfg(not(target_arch = "wasm32"))]
+ mod streaming_save;
++pub mod system_picture;
+ pub mod thumbnail;
+ mod version_store;
+ #[path = "video_web.rs"]
+@@ -213,7 +214,7 @@ fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+     if let Some(size) = video::size(bytes) {
+         return Ok(size);
+     }
+-    // No HEIF or AVIF reader on any target (Figvisor patch 0004): `add_image` refuses them first (`desktop_image_format`).
++    // No HEIF or AVIF reader on any target (Figvisor patch 0004): `add_image` has the system open them first (`system_picture`).
+     match craft_image_codecs::probe_stored_size(bytes, &craft_image_codecs::Limits::default()) {
+         Ok(dims) => Ok(dims),
+         Err(craft_image_codecs::CodecError::Unsupported { .. }) => craft_image_codecs::probe_allocation_size(bytes).map_err(|e| e.to_string()),
+@@ -221,10 +222,10 @@ fn stored_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+     }
+ }
+ 
+-/// Register encoded image bytes with the document; returns the hash and pixel size. Camera raw
+-/// files are refused (see [`raw`]).
++/// Register encoded image bytes with the document; returns the hash and pixel size. HEIC, AVIF and
++/// camera raw files are kept as the operating system opens them ([`system_picture`]).
+ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32), FormatError> {
+-    let (bytes, w, h) = prepare_image(bytes)?;
++    let (bytes, w, h) = as_kept(bytes, true)?;
+     let hash = image_hash(&bytes);
+     doc.images.insert(hash.clone(), ImageData::new(Arc::new(bytes), w, h));
+     Ok((hash, w, h))
+@@ -233,9 +234,14 @@ pub fn add_image(doc: &mut Document, bytes: Vec<u8>) -> Result<(String, u32, u32
+ /// Encoded image `bytes` as [`add_image`] keeps them, with their pixel size, without registering
+ /// them: what a preview of an image still to place shows.
+ pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError> {
+-    // Figvisor (patch 0007): no camera raw decoder; a raw file is refused, not opened as its TIFF preview.
+-    if raw::is_camera_raw(&bytes) {
+-        return Err(raw::unavailable());
++    as_kept(bytes, false)
++}
++
++/// `adding`: for [`add_image`], not ahead of it.
++fn as_kept(bytes: Vec<u8>, adding: bool) -> Result<(Vec<u8>, u32, u32), FormatError> {
++    // Figvisor (patch 0008): the operating system opens what this build has no decoder for.
++    if let Some(kind) = system_picture::kind(&bytes) {
++        return system_picture::open(&bytes, kind, adding).map_err(|why| FormatError::Io(why.into()));
+     }
+     if let Some(format) = desktop_image_format(&bytes) {
+         return Err(FormatError::Corrupt(format!("{} images aren't supported in this version; convert to PNG, JPEG or WebP", format.name())));
+@@ -257,10 +263,8 @@ pub fn prepare_image(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), FormatError>
+ fn desktop_image_format(bytes: &[u8]) -> Option<craft_image_codecs::Format> {
+     use craft_image_codecs::Format;
+     if !cfg!(target_arch = "wasm32") {
+-        // Figvisor: no HEVC or AV1 decoder in the desktop build either (patch 0004), and no OpenEXR
+-        // or JPEG XL codec (patch 0007).
+-        return craft_image_codecs::detect(bytes)
+-            .filter(|format| matches!(format, Format::Heif | Format::Avif | Format::OpenExr | Format::Jxl));
++        // Figvisor: no OpenEXR or JPEG XL codec in the desktop build either (patch 0007).
++        return craft_image_codecs::detect(bytes).filter(|format| matches!(format, Format::OpenExr | Format::Jxl));
+     }
+     craft_image_codecs::detect(bytes).filter(|format| {
+         matches!(
+@@ -1307,6 +1311,8 @@ mod version_tests;
+ mod video_tests;
+ #[cfg(test)]
+ mod codec_free_tests;
++#[cfg(test)]
++mod system_picture_tests;
+ #[cfg(all(test, not(target_arch = "wasm32")))]
+ #[path = "video_web.rs"]
+ mod video_web_stub;
+diff --git a/crates/format/src/raw.rs b/crates/format/src/raw.rs
+index 2d0c73547..951fed9a5 100644
+--- a/crates/format/src/raw.rs
++++ b/crates/format/src/raw.rs
+@@ -4,14 +4,12 @@
+ //! Figvisor (patch 0007): this build has no camera raw decoder. Several of these formats use maker
+ //! compression published less than twenty years ago and the others were never checked one by one,
+ //! so none of them ship. A raw file is recognised (its maker signature, or the raw markers of its
+-//! TIFF structure) and refused with a reason, instead of opening as the small preview its TIFF
+-//! container may carry. Upstream developed raw files into a JPEG on entry, so a document never
+-//! holds raw bytes.
+-
+-use crate::FormatError;
++//! TIFF structure) and handed to the operating system (patch 0008, [`crate::system_picture`]),
++//! instead of opening as the small preview its TIFF container may carry. Upstream developed raw
++//! files into a JPEG on entry, and so does this: a document never holds raw bytes.
+ 
+ /// The file extensions of the camera raw containers, lower case. Opening such a file goes to the
+-/// image import, which refuses it with [`unavailable`].
++/// image import.
+ pub const EXTENSIONS: [&str; 21] = [
+     "3fr", "arw", "cr2", "cr3", "crw", "dng", "erf", "fff", "mef", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw",
+ ];
+@@ -43,15 +41,35 @@ fn tiff_is_raw(t: &craft_tiff::Tiff) -> bool {
+         })
+ }
+ 
+-/// Whether this build develops camera raw files: never (see the module docs).
+-pub const SUPPORTED: bool = false;
+-
+-/// The camera raw extensions this build's file pickers offer: none.
++/// The camera raw extensions this build's file pickers offer: all of them, since what opens is up
++/// to the system (and a file it can't open has a preview more often than not).
+ pub fn openable_extensions() -> &'static [&'static str] {
+-    &[]
++    &EXTENSIONS
+ }
+ 
+-/// Why a camera raw file doesn't open in this build.
+-pub fn unavailable() -> FormatError {
+-    FormatError::Corrupt("camera raw files aren't supported in this version; convert to PNG, JPEG, TIFF or WebP".into())
++/// The extension files like the camera raw `bytes` usually have. The system's decoders go by it:
++/// Windows opens a DNG its own way, and macOS can't tell a maker's TIFF from any other without it.
++pub(crate) fn usual_extension(bytes: &[u8]) -> &'static str {
++    const SIGNATURES: [(&[u8], &str); 6] =
++        [(b"FUJIFILM", "raf"), (b"IIRO", "orf"), (b"IIRS", "orf"), (b"MMOR", "orf"), (b"IIU\0", "rw2"), (b"\0MRM", "mrw")];
++    const MAKERS: [(&str, &str); 6] =
++        [("NIKON", "nef"), ("SONY", "arw"), ("PENTAX", "pef"), ("SAMSUNG", "srw"), ("HASSELBLAD", "3fr"), ("LEICA", "rwl")];
++    if let Some((_, ext)) = SIGNATURES.iter().find(|(mark, _)| bytes.starts_with(mark)) {
++        return ext;
++    }
++    match bytes.get(6..14) {
++        Some(b"HEAPCCDR") => return "crw",
++        Some([b'y', b'p', b'c', b'r', ..]) => return "cr3",
++        _ => {}
++    }
++    if bytes.get(8..10) == Some(b"CR") {
++        return "cr2";
++    }
++    let Ok(tiff) = craft_tiff::Tiff::parse(bytes) else { return "raw" };
++    let Some(ifd0) = tiff.ifds.first() else { return "raw" };
++    if ifd0.contains(craft_tiff::tags::DNG_VERSION) {
++        return "dng";
++    }
++    let make = ifd0.string(craft_tiff::tags::MAKE).unwrap_or_default().to_ascii_uppercase();
++    MAKERS.iter().find(|(maker, _)| make.contains(maker)).map_or("raw", |(_, ext)| ext)
+ }
+diff --git a/crates/format/src/system_picture.rs b/crates/format/src/system_picture.rs
+new file mode 100644
+index 000000000..73929ed04
+--- /dev/null
++++ b/crates/format/src/system_picture.rs
+@@ -0,0 +1,161 @@
++//! HEIC, AVIF and camera raw pictures, opened by the operating system (Figvisor patch 0008).
++//!
++//! This build ships no decoder for them (patches 0004 and 0007): `os-still` hands the file to the
++//! system's own, and the document keeps what comes back as a JPEG, or as a PNG when it has
++//! transparency. So a document holds no format another computer can't draw, as upstream never kept
++//! camera raw bytes. A raw file the system can't open gives the preview its camera saved in it,
++//! marked ([`is_camera_preview`]) so the app can say that it isn't the whole photo.
++//!
++//! A large raw file takes the system a second or more. A caller with a window opens it on another
++//! thread first ([`crate::prepare_image`]): the last results wait here for the command that adds
++//! the picture.
++
++use std::collections::VecDeque;
++use std::sync::{Mutex, MutexGuard, PoisonError};
++
++use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
++
++use crate::raw;
++
++/// Whether `ext` (any case, without the dot) names a file the operating system opens for us.
++pub fn is_extension(ext: &str) -> bool {
++    ["heic", "heif", "avif"].iter().any(|e| e.eq_ignore_ascii_case(ext)) || raw::is_extension(ext)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Kind {
++    Heif,
++    Avif,
++    Raw,
++}
++
++pub(crate) fn kind(bytes: &[u8]) -> Option<Kind> {
++    match craft_image_codecs::detect(bytes) {
++        _ if raw::is_camera_raw(bytes) => Some(Kind::Raw),
++        Some(Format::Heif) => Some(Kind::Heif),
++        Some(Format::Avif) => Some(Kind::Avif),
++        _ => None,
++    }
++}
++
++/// Why a picture doesn't open, on every system: the app's catalogs translate them.
++pub const REFUSALS: [&str; 7] = [NO_HEIF_WINDOWS, NO_AVIF_WINDOWS, NO_RAW_WINDOWS, NO_PICTURE_MACOS, NO_HEIF_OR_AVIF, NO_RAW, TOO_LARGE];
++const NO_HEIF_WINDOWS: &str = "This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or convert the photo to PNG or JPEG.";
++const NO_AVIF_WINDOWS: &str = "This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or convert the image to PNG or JPEG.";
++const NO_RAW_WINDOWS: &str = "This computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG.";
++const NO_PICTURE_MACOS: &str = "This Mac can't open this photo. Convert it to PNG or JPEG.";
++const NO_HEIF_OR_AVIF: &str = "HEIC and AVIF images don't open on this system. Convert the image to PNG or JPEG.";
++const NO_RAW: &str = "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.";
++const TOO_LARGE: &str = "This image is too large to open.";
++
++fn refusal(kind: Kind) -> &'static str {
++    match kind {
++        _ if cfg!(target_os = "macos") => NO_PICTURE_MACOS,
++        Kind::Heif if cfg!(windows) => NO_HEIF_WINDOWS,
++        Kind::Avif if cfg!(windows) => NO_AVIF_WINDOWS,
++        Kind::Raw if cfg!(windows) => NO_RAW_WINDOWS,
++        Kind::Heif | Kind::Avif => NO_HEIF_OR_AVIF,
++        Kind::Raw => NO_RAW,
++    }
++}
++
++/// The encoded picture a document keeps with its pixel size, or one of [`REFUSALS`].
++type Opened = Result<(Vec<u8>, u32, u32), &'static str>;
++
++/// The pictures opened ahead of the command that adds them, oldest first, by their file's hash.
++static AHEAD: Mutex<VecDeque<(String, Opened)>> = Mutex::new(VecDeque::new());
++// ponytail: past this the oldest are opened again on the window's thread; split a drop that large when it matters.
++const AHEAD_BYTES: usize = 512 << 20;
++
++fn ahead() -> MutexGuard<'static, VecDeque<(String, Opened)>> {
++    AHEAD.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// Opens `bytes`. `adding`: the document takes the picture, so it stops waiting in [`AHEAD`].
++pub(crate) fn open(bytes: &[u8], kind: Kind, adding: bool) -> Opened {
++    // One at a time: each holds the whole photo unpacked, several times the file's size.
++    static OPENING: Mutex<()> = Mutex::new(());
++    let key = crate::image_hash(bytes);
++    let waiting = |key: &str| {
++        let mut ahead = ahead();
++        let at = ahead.iter().position(|(k, _)| k == key)?;
++        if adding { ahead.remove(at).map(|(_, opened)| opened) } else { Some(ahead[at].1.clone()) }
++    };
++    if let Some(opened) = waiting(&key) {
++        return opened;
++    }
++    let _one = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
++    // Another thread may have been opening this very file.
++    if let Some(opened) = waiting(&key) {
++        return opened;
++    }
++    let opened = convert(bytes, kind);
++    if !adding {
++        let mut ahead = ahead();
++        ahead.push_back((key, opened.clone()));
++        let size = |o: &Opened| o.as_ref().map_or(0, |(file, ..)| file.len());
++        while ahead.len() > 1 && ahead.iter().map(|(_, o)| size(o)).sum::<usize>() > AHEAD_BYTES {
++            ahead.pop_front();
++        }
++    }
++    opened
++}
++
++fn convert(bytes: &[u8], kind: Kind) -> Opened {
++    let extension = match kind {
++        Kind::Heif => "heic",
++        Kind::Avif => "avif",
++        Kind::Raw => raw::usual_extension(bytes),
++    };
++    let picture = os_still::decode(bytes, &format!("picture.{extension}")).map_err(|e| match e {
++        os_still::Error::TooLarge => TOO_LARGE,
++        os_still::Error::CannotOpen(why) => {
++            log::warn!("{kind:?} picture: {why}");
++            refusal(kind)
++        }
++    })?;
++    let (width, height) = (picture.width, picture.height);
++    // Only a JPEG carries the preview's mark, and a camera's preview has no transparency.
++    let opaque = picture.camera_preview || picture.rgba.chunks_exact(4).all(|p| p[3] == 255);
++    let (layout, pixels, format) = if opaque {
++        (ChannelLayout::Rgb, picture.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(), Format::Jpeg)
++    } else {
++        (ChannelLayout::Rgba, picture.rgba, Format::Png)
++    };
++    let failed = |e: craft_image_codecs::CodecError| {
++        log::warn!("{kind:?} picture, {width} x {height}: {e}");
++        TOO_LARGE
++    };
++    let mut image = Image::from_u8(width, height, layout, pixels).map_err(failed)?;
++    // The pixels are RGB: the profile of a grey or CMYK file would not describe them.
++    image.icc = picture.icc.filter(|icc| icc.get(16..20) == Some(b"RGB "));
++    let options = EncodeOptions { jpeg_quality: 95, jpeg_chroma_subsampling: false, embed_icc: true, embed_metadata: false, ..Default::default() };
++    let mut file = craft_image_codecs::encode(&image, format, &options).map_err(failed)?;
++    if picture.camera_preview {
++        mark_preview(&mut file);
++    }
++    Ok((file, width, height))
++}
++
++/// A JPEG comment, so the mark stays with the picture in a saved document and no reader minds it.
++const PREVIEW_MARK: &[u8] = b"\xff\xfe\x00\x10Camera preview";
++
++fn mark_preview(jpeg: &mut Vec<u8>) {
++    // Behind the JFIF header, whose place is right after the start marker.
++    let at = match jpeg.get(2..6) {
++        Some(&[0xff, 0xe0, hi, lo]) => 4 + usize::from(u16::from_be_bytes([hi, lo])),
++        _ => 2,
++    };
++    jpeg.splice(at..at, PREVIEW_MARK.iter().copied());
++}
++
++/// Whether image `bytes` of a document are the preview a camera saved in a raw file, not the photo.
++pub fn is_camera_preview(bytes: &[u8]) -> bool {
++    bytes.starts_with(&[0xff, 0xd8]) && bytes[..bytes.len().min(64)].windows(PREVIEW_MARK.len()).any(|w| w == PREVIEW_MARK)
++}
++
++/// Whether the file of hash `key` was opened ahead and nothing took it yet (for the tests).
++#[doc(hidden)]
++pub fn waits(key: &str) -> bool {
++    ahead().iter().any(|(k, _)| k == key)
++}
+diff --git a/crates/format/src/system_picture_tests.rs b/crates/format/src/system_picture_tests.rs
+new file mode 100644
+index 000000000..ef61d4843
+--- /dev/null
++++ b/crates/format/src/system_picture_tests.rs
+@@ -0,0 +1,143 @@
++//! Figvisor (patch 0008): pictures the operating system opens come into a document whole, upright
++//! and in their own colours. The samples are os-still's (see its `testdata`): four quarters of
++//! red, green, blue and white, the HEIC stored on its side with a Display P3 profile.
++//!
++//! HEIC, AVIF and the raw photo itself need the system's decoders, which a build machine may not
++//! have: `cargo test -p figcraft-format -- --ignored` where they are. Tests that wait for a picture
++//! or count on it being opened again use one of their own: they share the pictures opened ahead.
++
++use super::*;
++
++const HEIC: &[u8] = include_bytes!("../../../vendor/os-still/testdata/rotated-p3.heic");
++const AVIF: &[u8] = include_bytes!("../../../vendor/os-still/testdata/quad.avif");
++
++const RED: [u8; 3] = [255, 0, 0];
++const GREEN: [u8; 3] = [0, 255, 0];
++const BLUE: [u8; 3] = [0, 0, 255];
++const WHITE: [u8; 3] = [255; 3];
++
++fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
++    let image = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, rgb.repeat((width * height) as usize)).unwrap();
++    craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap()
++}
++
++/// The quarters of the picture `bytes` decode to: top left, top right, bottom left, bottom right.
++fn quarters(bytes: &[u8]) -> [[u8; 3]; 4] {
++    let image = image::load_from_memory(bytes).unwrap().into_rgb8();
++    let (w, h) = image.dimensions();
++    [(1, 1), (3, 1), (1, 3), (3, 3)].map(|(x, y)| image.get_pixel(w * x / 4, h * y / 4).0)
++}
++
++fn close(got: [u8; 3], want: [u8; 3]) -> bool {
++    got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 16)
++}
++
++/// TIFF field `tag` of type `kind` (3 = SHORT, 4 = LONG, 7 = bytes), its value within 4 bytes.
++fn field(tag: u16, kind: u16, count: u32, value: u32) -> [u8; 12] {
++    let mut f = [0; 12];
++    f[..2].copy_from_slice(&tag.to_le_bytes());
++    f[2..4].copy_from_slice(&kind.to_le_bytes());
++    f[4..8].copy_from_slice(&count.to_le_bytes());
++    f[8..].copy_from_slice(&value.to_le_bytes());
++    f
++}
++
++/// A camera raw file on its side (EXIF orientation 6) whose sensor data nothing can read, with
++/// the camera's preview in it.
++fn raw_with_preview(preview: &[u8]) -> Vec<u8> {
++    let fields = [field(262, 3, 1, 32803), field(274, 3, 1, 6)];
++    [&b"II*\0\x08\0\0\0"[..], &(fields.len() as u16).to_le_bytes(), &fields.concat(), &[0; 4], preview].concat()
++}
++
++/// A DNG as a camera lays it out: `width` × `height` sensor pixels, the left half bright.
++fn dng(width: u32, height: u32, orientation: u32) -> Vec<u8> {
++    let rational = |v: i32| [v.to_le_bytes(), 10_000i32.to_le_bytes()].concat();
++    let sensor: Vec<u8> = (0..height).flat_map(|_| 0..width).flat_map(|x| if x < width / 2 { 50_000u16 } else { 500 }.to_le_bytes()).collect();
++    // sRGB's own matrix (XYZ to camera), then the neutral white.
++    let matrix: Vec<u8> = [32405, -15371, -4985, -9693, 18760, 416, 556, -2040, 10572].into_iter().flat_map(rational).collect();
++    let neutral: Vec<u8> = [10_000; 3].into_iter().flat_map(rational).collect();
++    let (sensor_at, matrix_at) = (8, 8 + sensor.len() as u32);
++    let (neutral_at, ifd_at) = (matrix_at + matrix.len() as u32, matrix_at + (matrix.len() + neutral.len()) as u32);
++    let fields = [
++        field(254, 4, 1, 0),
++        field(256, 4, 1, width),
++        field(257, 4, 1, height),
++        field(258, 3, 1, 16),
++        field(259, 3, 1, 1),
++        field(262, 3, 1, 32803),
++        field(271, 2, 4, u32::from_le_bytes(*b"Me\0\0")),
++        field(272, 2, 4, u32::from_le_bytes(*b"One\0")),
++        field(273, 4, 1, sensor_at),
++        field(274, 3, 1, orientation),
++        field(277, 3, 1, 1),
++        field(278, 4, 1, height),
++        field(279, 4, 1, sensor.len() as u32),
++        field(33421, 3, 2, 0x0002_0002),
++        field(33422, 1, 4, u32::from_le_bytes([0, 1, 1, 2])),
++        field(50706, 1, 4, u32::from_le_bytes([1, 4, 0, 0])),
++        field(50707, 1, 4, u32::from_le_bytes([1, 1, 0, 0])),
++        field(50708, 2, 4, u32::from_le_bytes(*b"One\0")),
++        field(50717, 4, 1, 65_535),
++        field(50721, 10, 9, matrix_at),
++        field(50728, 5, 3, neutral_at),
++        field(50778, 3, 1, 21),
++    ];
++    [&b"II*\0"[..], &ifd_at.to_le_bytes(), &sensor, &matrix, &neutral, &(fields.len() as u16).to_le_bytes(), &fields.concat(), &[0; 4]].concat()
++}
++
++/// The picture a document keeps for `bytes`.
++fn kept(bytes: &[u8]) -> (Vec<u8>, u32, u32) {
++    let mut doc = Document::new("File");
++    let (hash, w, h) = add_image(&mut doc, bytes.to_vec()).unwrap();
++    let data = &doc.images[&hash];
++    assert_eq!((data.width, data.height), (w, h));
++    (data.bytes().unwrap().to_vec(), w, h)
++}
++
++#[test]
++fn a_raw_photo_the_system_cannot_open_comes_in_as_its_cameras_preview_and_says_so() {
++    let (file, w, h) = kept(&raw_with_preview(&jpeg(96, 64, GREEN)));
++    assert_eq!((w, h), (64, 96), "upright");
++    assert!(quarters(&file).into_iter().all(|q| close(q, GREEN)));
++    assert!(system_picture::is_camera_preview(&file) && craft_image_codecs::detect(&file) == Some(craft_image_codecs::Format::Jpeg));
++    assert_eq!(&file[2..4], [0xff, 0xe0], "the JFIF header stays first");
++    assert!(!system_picture::is_camera_preview(&jpeg(96, 64, GREEN)));
++}
++
++#[test]
++fn a_picture_opened_ahead_is_not_opened_again_and_stops_waiting_once_added() {
++    let raw = raw_with_preview(&jpeg(40, 24, BLUE));
++    let ahead = prepare_image(raw.clone()).unwrap();
++    let waits = || system_picture::waits(&image_hash(&raw));
++    assert!(waits());
++    assert_eq!(prepare_image(raw.clone()).unwrap(), ahead, "a preview of it leaves it waiting");
++    assert!(waits());
++    assert_eq!(kept(&raw), ahead);
++    assert!(!waits());
++}
++
++#[test]
++#[ignore = "needs the system's HEIF, HEVC and AV1 decoders"]
++fn heic_and_avif_photos_come_in_whole_upright_and_with_their_profile() {
++    for (bytes, size, corners) in [(HEIC, (480, 640), [GREEN, WHITE, RED, BLUE]), (AVIF, (640, 480), [RED, GREEN, BLUE, WHITE])] {
++        let (file, w, h) = kept(bytes);
++        assert_eq!((w, h), size);
++        let got = quarters(&file);
++        assert!(got.into_iter().zip(corners).all(|(g, want)| close(g, want)), "{got:?}");
++        assert!(!system_picture::is_camera_preview(&file));
++    }
++    // Without it a phone's photo looks washed out.
++    let profile = craft_image_codecs::embedded_icc(&kept(HEIC).0).unwrap();
++    assert_eq!(profile.map(|p| p.len()), Some(598));
++}
++
++#[test]
++#[ignore = "needs the system's camera raw decoder"]
++fn a_dng_comes_in_at_the_sensors_size_and_upright() {
++    // On its side, the sensor's bright left half is the top one.
++    let (file, w, h) = kept(&dng(256, 192, 6));
++    assert_eq!((w, h), (192, 256));
++    let [bright, _, dark, _] = quarters(&file);
++    assert!(bright[1] > dark[1].saturating_add(60), "{bright:?} {dark:?}");
++    assert!(!system_picture::is_camera_preview(&file));
++}
+diff --git a/crates/ui-egui/locales/en.toml b/crates/ui-egui/locales/en.toml
+index 87cc9a616..bb7bf6b94 100644
+--- a/crates/ui-egui/locales/en.toml
++++ b/crates/ui-egui/locales/en.toml
+@@ -391,6 +391,7 @@ name = "English"
+ "The shader code is nested too deeply" = "The shader code is nested too deeply"
+ "Thick" = "Thick"
+ "Thin" = "Thin"
++"This Mac can't open this photo. Convert it to PNG or JPEG." = "This Mac can't open this photo. Convert it to PNG or JPEG."
+ "This computer has other versions of these fonts than the file was saved with, so their text may wrap or space differently." = "This computer has other versions of these fonts than the file was saved with, so their text may wrap or space differently."
+ "This shader takes more than {max} steps for every pixel: make it simpler" = "This shader takes more than {max} steps for every pixel: make it simpler"
+ "Those layers are no longer in this file." = "Those layers are no longer in this file."
+@@ -1284,6 +1285,7 @@ name = "English"
+ "Groups" = "Groups"
+ "Guidelines" = "Guidelines"
+ "Gutter" = "Gutter"
++"HEIC and AVIF images don't open on this system. Convert the image to PNG or JPEG." = "HEIC and AVIF images don't open on this system. Convert the image to PNG or JPEG."
+ "Hand tool" = "Hand tool"
+ "Hanging list" = "Hanging list"
+ "Hanging punctuation" = "Hanging punctuation"
+@@ -1737,6 +1739,7 @@ name = "English"
+ "On press" = "On press"
+ "On release" = "On release"
+ "On this page" = "On this page"
++"On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG." = "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG."
+ "One announcement in five common sizes: square, portrait, story, link and banner" = "One announcement in five common sizes: square, portrait, story, link and banner"
+ "Online" = "Online"
+ "Online files" = "Online files"
+@@ -1766,6 +1769,7 @@ name = "English"
+ "Open prototype preview" = "Open prototype preview"
+ "Open variables ({count})" = "Open variables ({count})"
+ "Opened as a new document" = "Opened as a new document"
++"Opened the camera preview saved in the file, not the raw photo itself. It may be smaller than the photo." = "Opened the camera preview saved in the file, not the raw photo itself. It may be smaller than the photo."
+ "Opened “{name}” in a new tab" = "Opened “{name}” in a new tab"
+ "Opening the file…" = "Opening the file…"
+ "Opening {n} files as new files" = { one = "Opening as a new file", other = "Opening {n} files as new files" }
+@@ -2455,6 +2459,9 @@ name = "English"
+ "Thickness" = "Thickness"
+ "This branch can't be reviewed: {e}" = "This branch can't be reviewed: {e}"
+ "This branch was merged or archived." = "This branch was merged or archived."
++"This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or convert the image to PNG or JPEG." = "This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or convert the image to PNG or JPEG."
++"This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or convert the photo to PNG or JPEG." = "This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or convert the photo to PNG or JPEG."
++"This computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG." = "This computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG."
+ "This computer only" = "This computer only"
+ "This computer remembers the owner token, so the file can be managed from the home screen's Online list. Copy it to manage the file from somewhere else: it is a password for this file and won't be shown again." = "This computer remembers the owner token, so the file can be managed from the home screen's Online list. Copy it to manage the file from somewhere else: it is a password for this file and won't be shown again."
+ "This file uses team libraries on servers you haven't used here. They aren't contacted until you check them." = "This file uses team libraries on servers you haven't used here. They aren't contacted until you check them."
+@@ -2467,6 +2474,7 @@ name = "English"
+ "This folder is empty" = "This folder is empty"
+ "This frame is new on the branch." = "This frame is new on the branch."
+ "This frame isn't on the branch." = "This frame isn't on the branch."
++"This image is too large to open." = "This image is too large to open."
+ "This page's animation" = "This page's animation"
+ "This link opens a website outside the prototype:" = "This link opens a website outside the prototype:"
+ "This link opens your mail app to write a message:" = "This link opens your mail app to write a message:"
+diff --git a/crates/ui-egui/locales/ko.toml b/crates/ui-egui/locales/ko.toml
+index 37ada7c17..cb2a171e8 100644
+--- a/crates/ui-egui/locales/ko.toml
++++ b/crates/ui-egui/locales/ko.toml
+@@ -833,6 +833,7 @@ status = "draft — needs native review"
+ "Group selection" = "선택 항목 그룹화"
+ "Groups" = "그룹"
+ "Gutter" = "거터"
++"HEIC and AVIF images don't open on this system. Convert the image to PNG or JPEG." = "이 시스템에서는 HEIC 및 AVIF 이미지를 열 수 없습니다. 이미지를 PNG 또는 JPEG로 변환하세요."
+ "Hand tool" = "손 도구"
+ "Hanging list" = "내어쓰기 목록"
+ "Hanging punctuation" = "문장 부호 내어쓰기"
+@@ -1264,6 +1265,7 @@ status = "draft — needs native review"
+ "The provider refused this key. Check that it is copied whole and still active." = "제공업체가 이 키를 거부함. 키 전체가 복사되었는지, 아직 유효한지 확인하세요."
+ "Thick" = "굵게"
+ "Thin" = "가늘게"
++"This Mac can't open this photo. Convert it to PNG or JPEG." = "이 Mac에서 이 사진을 열 수 없습니다. PNG 또는 JPEG로 변환하세요."
+ "This computer has other versions of these fonts than the file was saved with, so their text may wrap or space differently." = "이 컴퓨터에 있는 이 글꼴들의 버전이 파일을 저장할 때와 달라서 텍스트 줄바꿈이나 간격이 다를 수 있음."
+ "Those layers are no longer in this file." = "그 레이어들은 이제 이 파일에 없음."
+ "Tidy up the spacing and alignment" = "간격과 정렬 정돈"
+@@ -1315,6 +1317,7 @@ status = "draft — needs native review"
+ "On click" = "클릭 시"
+ "On drag" = "드래그 시"
+ "On this page" = "이 페이지"
++"On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG." = "이 시스템에서는 카메라 RAW 사진을 카메라가 넣어 둔 미리보기로 여는데, 이 파일에는 미리보기가 없습니다. PNG 또는 JPEG로 변환하세요."
+ "Online" = "온라인"
+ "Online files" = "온라인 파일"
+ "Online sharing is off: files are shared on the local network only." = "온라인 공유가 꺼져 있음: 파일은 로컬 네트워크에서만 공유됨."
+@@ -1340,6 +1343,7 @@ status = "draft — needs native review"
+ "Open prototype preview" = "프로토타입 미리 보기 열기"
+ "Open variables ({count})" = "변수 열기({count})"
+ "Opened as a new document" = "새 문서로 열림"
++"Opened the camera preview saved in the file, not the raw photo itself. It may be smaller than the photo." = "RAW 원본이 아니라 파일에 들어 있는 카메라 미리보기를 열었습니다. 원본보다 작을 수 있습니다."
+ "Opened “{name}” in a new tab" = "\"{name}\"을(를) 새 탭에서 열었음"
+ "Open|comments" = "미해결"
+ "Options" = "옵션"
+@@ -1884,6 +1888,9 @@ status = "draft — needs native review"
+ "Thickness" = "두께"
+ "This branch can't be reviewed: {e}" = "이 브랜치를 검토할 수 없음: {e}"
+ "This branch was merged or archived." = "이 브랜치는 병합 또는 보관되었음."
++"This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or convert the image to PNG or JPEG." = "이 컴퓨터에서 이 AVIF 이미지를 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 AV1 Video Extension을 설치하거나 이미지를 PNG 또는 JPEG로 변환하세요."
++"This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or convert the photo to PNG or JPEG." = "이 컴퓨터에서 이 HEIC 사진을 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 HEVC Video Extensions를 설치하거나 사진을 PNG 또는 JPEG로 변환하세요."
++"This computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG." = "이 컴퓨터에서 이 카메라 RAW 사진을 열 수 없습니다. Microsoft Store에서 Raw 이미지 확장을 설치하거나 사진을 PNG 또는 JPEG로 변환하세요."
+ "This computer only" = "이 컴퓨터만"
+ "This computer remembers the owner token, so the file can be managed from the home screen's Online list. Copy it to manage the file from somewhere else: it is a password for this file and won't be shown again." = "이 컴퓨터가 소유자 토큰을 기억하므로 홈 화면의 온라인 목록에서 파일을 관리할 수 있음. 다른 곳에서 관리하려면 복사해 두세요: 이 파일의 비밀번호와 같으며 다시 표시되지 않음."
+ "This page keeps the owner token only while it is open. Copy it to manage the file later: it is a password for this file and won't be shown again." = "이 페이지는 열려 있는 동안에만 소유자 토큰을 보관함. 나중에 파일을 관리하려면 복사해 두세요: 이 파일의 비밀번호와 같으며 다시 표시되지 않음."
+@@ -1892,6 +1899,7 @@ status = "draft — needs native review"
+ "This file is on {server}, open only to you. Share it to let others in with a new code." = "이 파일은 {server}에 있으며 나만 열 수 있음. 공유하면 다른 사람들이 새 코드로 참여할 수 있음."
+ "This frame is new on the branch." = "이 프레임은 브랜치에서 새로 만들어졌음."
+ "This frame isn't on the branch." = "이 프레임은 브랜치에 없음."
++"This image is too large to open." = "이미지가 너무 커서 열 수 없습니다."
+ "This link opens a website outside the prototype:" = "이 링크는 프로토타입 밖의 웹사이트를 엶:"
+ "This link opens your mail app to write a message:" = "이 링크는 메일 앱을 열어 메시지를 작성함:"
+ "This server doesn't count detached instances" = "이 서버는 분리된 인스턴스를 집계하지 않음"
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index 86163dd0b..09163c591 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -48,6 +48,10 @@ impl FigApp {
+             self.note_toggle(id, v);
+             self.note_skipped(id, v);
+             self.note_elsewhere(id, v);
++            // Figvisor (patch 0008): the operating system couldn't open the raw photo itself.
++            if v.get("cameraPreview").is_some() {
++                self.note_camera_preview();
++            }
+         }
+         r
+     }
+@@ -71,6 +75,10 @@ impl FigApp {
+         }
+     }
+ 
++    pub(crate) fn note_camera_preview(&mut self) {
++        self.toast(crate::i18n::tr("Opened the camera preview saved in the file, not the raw photo itself. It may be smaller than the photo."));
++    }
++
+     /// Undo and redo take back only the page shown's steps: when it has none, or its step waits
+     /// for a later one on another page, say which page (#3421).
+     fn note_elsewhere(&mut self, id: &str, result: &Value) {
+@@ -106,7 +114,20 @@ impl FigApp {
+ 
+     /// [`run`](Self::run) for something the user did (a dialog, a drop, a paste, a recent file):
+     /// a file it imports shows its import report. Programmatic calls use `run` and never open one.
++    ///
++    /// One that opens a picture the operating system takes its time over ([`pending_open::defer`])
++    /// runs a little later, behind the opening card, and gives `None` here.
++    ///
++    /// [`pending_open::defer`]: crate::pending_open::defer
+     pub fn run_user(&mut self, id: &str, params: Value) -> Option<Value> {
++        if crate::pending_open::defer(self, id, &params) {
++            return None;
++        }
++        self.run_user_now(id, params)
++    }
++
++    /// [`run_user`](Self::run_user) without the wait: for a picture opened ahead already.
++    pub(crate) fn run_user_now(&mut self, id: &str, params: Value) -> Option<Value> {
+         match self.run_command(id, &params) {
+             Ok(result) => {
+                 self.user_ran(id, params, &result);
+@@ -147,7 +168,8 @@ impl FigApp {
+         let msg = e.to_string();
+         // A plugin's failure text may carry CR or terminal controls: log it escaped.
+         log::warn!("{id}: {}", msg.escape_debug());
+-        self.show_error(msg);
++        // The engine speaks English; the catalogs have why a picture doesn't open (patch 0008).
++        self.show_error(crate::i18n::tr(&msg).to_string());
+     }
+ 
+     /// Show an error as a toast, kept as the last error.
+diff --git a/crates/ui-egui/src/canvas/board_bar.rs b/crates/ui-egui/src/canvas/board_bar.rs
+index 13bbba753..ff6d28382 100644
+--- a/crates/ui-egui/src/canvas/board_bar.rs
++++ b/crates/ui-egui/src/canvas/board_bar.rs
+@@ -642,7 +642,7 @@ fn tape_part(app: &mut FigApp, ui: &mut Ui, pattern: TapePattern, ids: &[NodeId]
+                         params[key] = v.clone();
+                     }
+                 }
+-                app.run("board.setTapePattern", params);
++                app.run_user("board.setTapePattern", params);
+             });
+             ui.close();
+         }
+@@ -717,7 +717,7 @@ fn mind_image_items(app: &mut FigApp, ui: &mut Ui) {
+                     params[key] = v.clone();
+                 }
+             }
+-            app.run("board.mindMapImage", params);
++            app.run_user("board.mindMapImage", params);
+         });
+         ui.close();
+     }
+diff --git a/crates/ui-egui/src/canvas/input.rs b/crates/ui-egui/src/canvas/input.rs
+index 70c921b39..972d57012 100644
+--- a/crates/ui-egui/src/canvas/input.rs
++++ b/crates/ui-egui/src/canvas/input.rs
+@@ -155,7 +155,7 @@ fn import_dropped(app: &mut FigApp, ctx: &egui::Context, hover_pos: Option<egui:
+         let read = if path.exists() {
+             params["path"] = json!(path.to_string_lossy());
+             params.as_object_mut().map(|o| o.remove("name"));
+-            None
++            crate::pending_open::opening(&params)
+         } else {
+             Some(crate::dropped_bytes(&f, &name))
+         };
+diff --git a/crates/ui-egui/src/canvas/place_queue.rs b/crates/ui-egui/src/canvas/place_queue.rs
+index eb7ccb594..14bc7bb63 100644
+--- a/crates/ui-egui/src/canvas/place_queue.rs
++++ b/crates/ui-egui/src/canvas/place_queue.rs
+@@ -140,7 +140,14 @@ fn place_next(app: &mut FigApp, from: Pos2, to: Pos2) {
+         file["x"] = json!(at.x);
+         file["y"] = json!(at.y);
+     }
+-    if app.run_user("file.import", file).is_none() {
++    // Figvisor (patch 0008): the thumbnail opens a photo the operating system takes its time over;
++    // the click waits for it instead of holding up the window.
++    let opening = app.canvas.placing.as_ref().is_some_and(|q| !matches!(&q.thumb, Some((placed, Thumb::Made { .. })) if *placed == q.placed));
++    if opening && figcraft_engine::cmd::create::opens_slowly(&file) {
++        app.toast(tr("Opening the file…"));
++        return;
++    }
++    if app.run_user_now("file.import", file).is_none() {
+         return;
+     }
+     if let Some(q) = app.canvas.placing.as_mut() {
+@@ -171,7 +178,18 @@ fn shape_at(app: &FigApp, at: Pos2) -> Option<NodeId> {
+ /// leaves the queue unless all of them are placed.
+ pub(crate) fn place_all(app: &mut FigApp) {
+     let Some(files) = app.canvas.placing.as_ref().map(|q| q.files.iter().cloned().collect::<Vec<_>>()) else { return };
+-    if app.run_user("file.import", json!({"files": files})).is_some() {
++    let params = json!({"files": files});
++    if crate::pending_open::defer(app, "file.import", &params) {
++        // Out of the way while they open (Figvisor patch 0008), and back if they can't be placed.
++        let queue = app.canvas.placing.take();
++        if let Some(pending) = app.ui.pending_opens.last_mut() {
++            pending.opened = Some(Box::new(move |app, placed| {
++                if placed.is_none() && app.canvas.placing.is_none() {
++                    app.canvas.placing = queue;
++                }
++            }));
++        }
++    } else if app.run_user_now("file.import", params).is_some() {
+         app.canvas.placing = None;
+     }
+ }
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index d69c05f83..f05099fbd 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -153,6 +153,8 @@ fn dynamic_labels() -> Vec<&'static str> {
+     v.extend(GESTURES.iter().flat_map(|(_, label, mac, other)| [*label, *mac, *other]));
+     v.extend(DATA_LABELS);
+     v.push(figcraft_engine::live::TOO_LARGE_TO_JOIN);
++    // Figvisor (patch 0008): why a HEIC, AVIF or camera raw photo doesn't open.
++    v.extend(figcraft_format::system_picture::REFUSALS);
+     // The starter templates' names, descriptions and kinds.
+     v.extend(figcraft_engine::templates::TEMPLATES.iter().flat_map(|t| [t.name, t.description, t.kind.label()]));
+     v
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 3a2d999e4..bbb03cc5e 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -479,6 +479,8 @@ mod style_folder_rename_tests;
+ #[cfg(test)]
+ mod style_props_tests;
+ #[cfg(test)]
++mod system_picture_tests;
++#[cfg(test)]
+ mod tab_copy_id_tests;
+ #[cfg(test)]
+ mod tab_groups_tests;
+diff --git a/crates/ui-egui/src/pending_open.rs b/crates/ui-egui/src/pending_open.rs
+index ed0dd842a..dd25c2ed5 100644
+--- a/crates/ui-egui/src/pending_open.rs
++++ b/crates/ui-egui/src/pending_open.rs
+@@ -2,8 +2,11 @@
+ //! is happening: opening a large `.fig` blocks the UI thread for a while, and the card is on screen
+ //! before it does (rather than a window that freezes without a word). A file with no path to read
+ //! (every drop in the browser) waits behind the card until its contents arrive.
++//!
++//! Figvisor (patch 0008): so does a HEIC, AVIF or camera raw photo, which the operating system
++//! opens on a thread of its own ([`opening`]), however it was picked ([`defer`]).
+ 
+-use std::sync::Arc;
++use std::sync::{Arc, mpsc};
+ use std::task::{Context as TaskContext, Poll, Waker};
+ 
+ use figcraft_doc::NodeId;
+@@ -22,10 +25,12 @@ pub struct PendingOpen {
+     pub command: &'static str,
+     /// Canvas imports stay with the document and page that received the drop.
+     pub target: Option<ImportTarget>,
+-    /// The file's contents still on their way; they go into `params` as `data` once read.
++    /// The file's contents still on their way; they go into `params` as `data` once read. A
++    /// picture's ([`opening`]) stay behind: the command finds them itself.
+     pub read: Option<ReadFuture>,
+     /// Told, once a `file.open` ran, the tab (document uid) it opened as, or `None` when it opened
+-    /// none: whoever queued the file learns which tab is that file's.
++    /// none: whoever queued the file learns which tab is that file's. An import's: the document it
++    /// went into, or `None` when it didn't.
+     pub opened: Option<Opened>,
+ }
+ 
+@@ -43,15 +48,64 @@ pub struct ImportTarget {
+ pub(crate) fn open_dropped(app: &mut FigApp, f: &egui::DroppedFileHandle) {
+     let path = f.path();
+     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+-    let (params, read) =
+-        if path.exists() { (json!({"path": path.to_string_lossy()}), None) } else { (json!({"name": name}), Some(crate::dropped_bytes(f, &name))) };
++    let (params, read) = if path.exists() {
++        let params = json!({"path": path.to_string_lossy()});
++        let read = opening(&params);
++        (params, read)
++    } else {
++        (json!({"name": name}), Some(crate::dropped_bytes(f, &name)))
++    };
+     app.ui.pending_opens.push(PendingOpen { label: name, params, command: "file.open", target: None, read, opened: None });
+ }
+ 
++/// Starts opening the pictures `params` names on a thread, when the operating system can take a
++/// second or more over them; ready once they wait for the command.
++pub(crate) fn opening(params: &Value) -> Option<ReadFuture> {
++    use figcraft_engine::cmd::create::{open_ahead, opens_slowly};
++    // An agent's input is confined to its folders in the frame it arrives in, not on a thread.
++    if !opens_slowly(params) || figcraft_engine::file_access::current().is_some() {
++        return None;
++    }
++    let (tx, rx) = mpsc::channel::<()>();
++    let params = params.clone();
++    // Dropping the sender says it's done, however the thread ended. Without a thread the command
++    // opens them itself.
++    std::thread::Builder::new()
++        .name("figvisor-open-picture".into())
++        .spawn(move || {
++            let _done = tx;
++            open_ahead(&params);
++        })
++        .ok()?;
++    // Nothing to wake: the card repaints the window for as long as it shows.
++    Some(Box::pin(std::future::poll_fn(move |_| match rx.try_recv() {
++        Err(mpsc::TryRecvError::Empty) => Poll::Pending,
++        _ => Poll::Ready(Ok(Vec::new())),
++    })))
++}
++
++/// Queues the user's `command` to run once the pictures its `params` name are open ([`opening`]);
++/// false when there is nothing to wait for and it can run now.
++pub(crate) fn defer(app: &mut FigApp, command: &str, params: &Value) -> bool {
++    const COMMANDS: [&str; 6] = ["file.open", "file.openRecent", "file.import", "image.replace", "board.mindMapImage", "board.setTapePattern"];
++    let Some(command) = COMMANDS.into_iter().find(|c| *c == command) else { return false };
++    let target = app.session.ds().ok().map(|doc| ImportTarget { uid: doc.uid, page: doc.page, name: doc.doc.name.clone() });
++    let target = target.filter(|_| !command.starts_with("file.open"));
++    if target.is_none() && !command.starts_with("file.open") {
++        return false;
++    }
++    let Some(read) = opening(params) else { return false };
++    let paths = std::iter::once(params).chain(params["files"].as_array().into_iter().flatten()).filter_map(|f| f["path"].as_str());
++    let names: Vec<_> = paths.map(|p| std::path::Path::new(p).file_name().map_or_else(|| p.into(), |n| n.to_string_lossy())).collect();
++    let label = if names.len() > 3 { format!("{}, …", names[..3].join(", ")) } else { names.join(", ") };
++    app.ui.pending_opens.push(PendingOpen { label, params: params.clone(), command, target, read: Some(read), opened: None });
++    true
++}
++
+ fn run_pending(app: &mut FigApp, pending: PendingOpen) -> Option<Value> {
+     let target = match pending.target {
+         Some(target) => target,
+-        None if pending.command != "file.import" => return app.run_user(pending.command, pending.params),
++        None if pending.command != "file.import" => return app.run_user_now(pending.command, pending.params),
+         None => {
+             cancel(app, tr("The destination document is unavailable. Nothing was imported.").to_string());
+             return None;
+@@ -71,7 +125,7 @@ fn run_pending(app: &mut FigApp, pending: PendingOpen) -> Option<Value> {
+     let previous_selection = app.session.docs[index].selection.clone();
+     app.session.active = index;
+     app.session.docs[index].page = target.page;
+-    let result = app.run_user(pending.command, pending.params);
++    let result = app.run_user_now(pending.command, pending.params);
+     if previous_page != target.page
+         && let Some(doc) = app.session.docs.iter_mut().find(|doc| doc.uid == target.uid)
+         && doc.doc.pages.contains(&previous_page)
+@@ -114,7 +168,9 @@ fn read_contents(app: &mut FigApp, ctx: &egui::Context) -> bool {
+             }
+             Poll::Ready(Ok(bytes)) => {
+                 use base64::Engine as _;
+-                pending.params["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
++                if !figcraft_engine::cmd::create::opens_slowly(&pending.params) {
++                    pending.params["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
++                }
+                 pending.read = None;
+                 true
+             }
+@@ -156,13 +212,13 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
+             let page = pending.target.as_ref().map(|t| (t.uid, t.page));
+             let opened = pending.opened.take();
+             let result = run_pending(app, pending);
+-            if result.is_some() && command == "file.open" {
++            if result.is_some() && command.starts_with("file.open") {
+                 app.ui.home = false;
+             }
+             if let Some(opened) = opened {
+                 let index = result.as_ref().filter(|_| command == "file.open").and_then(|r| r.get("index")?.as_u64());
+                 let uid = index.and_then(|i| app.session.docs.get(usize::try_from(i).ok()?)).map(|d| d.uid);
+-                opened(app, uid);
++                opened(app, uid.or(page.filter(|_| result.is_some()).map(|p| p.0)));
+             }
+             if canvas {
+                 let right = result.as_ref().and_then(|r| r.get("id")?.as_u64()).and_then(|id| {
+@@ -185,7 +241,7 @@ pub fn pending_opens(app: &mut FigApp, ctx: &egui::Context) {
+     }
+     app.ui.pending_open_frames = app.ui.pending_open_frames.saturating_add(1);
+     let title = match app.ui.pending_opens.first().map(|p| p.command) {
+-        Some("file.import" | "image.replace" | "motion.audio") => {
++        Some("file.import" | "image.replace" | "motion.audio" | "board.mindMapImage" | "board.setTapePattern") => {
+             let name = app
+                 .ui
+                 .pending_opens
+diff --git a/crates/ui-egui/src/system_picture_tests.rs b/crates/ui-egui/src/system_picture_tests.rs
+new file mode 100644
+index 000000000..a2dd75bb3
+--- /dev/null
++++ b/crates/ui-egui/src/system_picture_tests.rs
+@@ -0,0 +1,166 @@
++//! Figvisor (patch 0008): a photo the operating system takes its time over is opened on a thread
++//! behind the opening card, however it comes in, and the user is told when only the preview its
++//! camera saved could be opened.
++
++use egui::{Event, Pos2};
++use figcraft_engine::Session;
++use serde_json::json;
++
++use crate::layers_drag_tests::Ui;
++
++/// A camera raw file the system can't open, with a 60 × 40 preview in it.
++fn raw(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
++    let mut jpeg = std::io::Cursor::new(Vec::new());
++    image::RgbImage::from_pixel(60, 40, image::Rgb([0, 160, 90])).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
++    std::fs::create_dir_all(dir).unwrap();
++    let path = dir.join(name);
++    std::fs::write(&path, [&b"IIRO\x08\0\0\0\0\0\0\0"[..], jpeg.get_ref()].concat()).unwrap();
++    path
++}
++
++fn folder(name: &str) -> std::path::PathBuf {
++    std::env::temp_dir().join(format!("figvisor-ui-system-picture-{name}-{}", std::process::id()))
++}
++
++#[derive(Debug)]
++struct Dropped(std::path::PathBuf);
++
++impl egui::DroppedFile for Dropped {
++    fn path(&self) -> &std::path::Path {
++        &self.0
++    }
++
++    fn bytes(&self) -> Result<Vec<u8>, String> {
++        Err("read by its path".into())
++    }
++}
++
++/// Draws frames until nothing waits to open.
++fn wait(u: &mut Ui) {
++    for _ in 0..1000 {
++        u.frame(vec![]);
++        if u.app.ui.pending_opens.is_empty() {
++            return;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(5));
++    }
++    panic!("the photo never opened");
++}
++
++fn layers(u: &Ui) -> usize {
++    let ds = u.app.session.ds().unwrap();
++    ds.doc.node(ds.page).unwrap().children.len()
++}
++
++fn told(u: &Ui) -> String {
++    u.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
++}
++
++const PREVIEW: &str = "Opened the camera preview saved in the file";
++
++#[test]
++fn a_dropped_raw_photo_opens_on_a_thread_and_says_it_is_the_cameras_preview() {
++    let dir = folder("drop");
++    let path = raw(&dir, "Dropped.nef");
++    // A photo of its own: the tests share the ones opened ahead.
++    let photo = [std::fs::read(&path).unwrap(), b"dropped".to_vec()].concat();
++    std::fs::write(&path, &photo).unwrap();
++    let mut u = Ui::new(Session::new());
++    u.frame(vec![]);
++    let pos = u.app.canvas.rect.center();
++    let file: egui::DroppedFileHandle = std::sync::Arc::new(Dropped(path));
++    u.frame_raw(egui::RawInput { events: vec![Event::PointerMoved(pos)], dropped_files: vec![file], ..Default::default() });
++    assert!(u.app.ui.pending_opens[0].read.is_some(), "its thread is waited for, not the window's");
++    // No frame is drawn meanwhile, so only that thread can have opened it.
++    let opened = || figcraft_format::system_picture::waits(&figcraft_format::image_hash(&photo));
++    assert!((0..1000).any(|_| {
++        std::thread::sleep(std::time::Duration::from_millis(5));
++        opened()
++    }));
++    wait(&mut u);
++    assert_eq!((layers(&u), u.app.ui.last_error.clone()), (1, None));
++    assert!(told(&u).starts_with(PREVIEW), "{}", told(&u));
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_raw_photo_picked_or_named_by_its_path_waits_behind_the_card_too() {
++    let dir = folder("picked");
++    let path = raw(&dir, "Picked.arw");
++    let mut u = Ui::new(Session::new());
++    u.app.ui.home = true;
++    assert!(u.app.run_user("file.open", json!({"path": path})).is_none());
++    assert_eq!(u.app.ui.pending_opens.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(), ["Picked.arw"]);
++    wait(&mut u);
++    assert_eq!((u.app.session.docs.len(), u.app.ui.home), (2, false));
++    assert!(told(&u).starts_with(PREVIEW), "{}", told(&u));
++
++    // Into the file it was picked for, though another came to the front meanwhile.
++    let target = u.app.session.ds().unwrap().uid;
++    u.app.run_user("file.import", json!({"files": [{"path": path}, {"path": path}]}));
++    u.app.session.active = 0;
++    wait(&mut u);
++    assert_eq!(layers(&u), 0);
++    u.app.session.active = u.app.session.docs.iter().position(|d| d.uid == target).unwrap();
++    assert_eq!(layers(&u), 3);
++
++    // One that doesn't open says why once.
++    let empty = dir.join("Empty.orf");
++    std::fs::write(&empty, b"IIRO\x08\0\0\0\0\0\0\0").unwrap();
++    u.app.run_user("file.import", json!({"path": empty}));
++    wait(&mut u);
++    let why = u.app.ui.last_error.clone().unwrap();
++    assert!(figcraft_format::system_picture::REFUSALS.contains(&why.as_str()), "{why}");
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_click_on_the_canvas_waits_for_the_thumbnail_that_opens_a_queued_raw_photo() {
++    let dir = folder("queue");
++    let files = ["One.nef", "Two.nef"].map(|n| json!({"path": raw(&dir, n)}));
++    let mut u = Ui::new(Session::new());
++    u.frame(vec![]);
++    crate::place_queue::start(&mut u.app, files.to_vec());
++    let at = u.app.canvas.rect.left_bottom() + egui::vec2(40.0, -160.0);
++    let click = |u: &mut Ui, p: Pos2| {
++        u.button(p, true);
++        u.button(p, false);
++    };
++    let thumbnail = crate::place_queue::hold_thumbnail(&mut u.app);
++    click(&mut u, at);
++    assert_eq!((layers(&u), crate::place_queue::waiting(&u.app)), (0, 2), "nothing is placed yet, and nothing is lost");
++    drop(thumbnail);
++    u.frame(vec![Event::PointerMoved(at)]);
++    click(&mut u, at);
++    assert_eq!((layers(&u), crate::place_queue::waiting(&u.app)), (1, 1));
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn place_all_with_a_photo_that_cannot_be_opened_keeps_the_queue() {
++    let dir = folder("place-all");
++    let empty = dir.join("Empty.orf");
++    let good = json!({"path": raw(&dir, "Good.nef")});
++    std::fs::write(&empty, b"IIRO\x08\0\0\0\0\0\0\0").unwrap();
++    let mut u = Ui::new(Session::new());
++    crate::place_queue::start(&mut u.app, vec![good.clone(), json!({"path": empty})]);
++    crate::place_queue::place_all(&mut u.app);
++    wait(&mut u);
++    assert_eq!((layers(&u), crate::place_queue::waiting(&u.app)), (0, 2), "nothing is placed and the queue keeps both");
++
++    crate::place_queue::start(&mut u.app, vec![good.clone(), good]);
++    crate::place_queue::place_all(&mut u.app);
++    wait(&mut u);
++    assert_eq!((layers(&u), crate::place_queue::waiting(&u.app)), (2, 0));
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn a_raw_photo_picked_for_a_background_says_it_is_the_cameras_preview() {
++    let dir = folder("background");
++    let mut u = Ui::new(Session::new());
++    let file = json!({"path": raw(&dir, "Sky.nef")});
++    crate::colorpicker::take_picked_file(&mut u.app, &crate::colorpicker::PickerTarget::PageBackground, &file);
++    assert!(told(&u).starts_with(PREVIEW), "{}", told(&u));
++    std::fs::remove_dir_all(dir).unwrap();
++}
+diff --git a/crates/ui-egui/src/widgets/colorpicker.rs b/crates/ui-egui/src/widgets/colorpicker.rs
+index 575484629..7366f576f 100644
+--- a/crates/ui-egui/src/widgets/colorpicker.rs
++++ b/crates/ui-egui/src/widgets/colorpicker.rs
+@@ -953,7 +953,7 @@ pub(crate) fn take_picked_file(app: &mut FigApp, target: &PickerTarget, file: &s
+                 params[key] = v.clone();
+             }
+         }
+-        app.run("image.replace", params);
++        app.run_user("image.replace", params);
+         return;
+     }
+     let Some(bytes) = picked_bytes(file) else { return };
+@@ -967,9 +967,15 @@ pub(crate) fn take_picked_file(app: &mut FigApp, target: &PickerTarget, file: &s
+ fn add_picked_image(app: &mut FigApp, bytes: Vec<u8>) -> Option<String> {
+     let added = app.session.doc_mut().ok().map(|d| figcraft_engine::cmd::create::add_readable_image(d, bytes))?;
+     match added {
+-        Ok((hash, _, _)) => Some(hash),
++        Ok((hash, _, _)) => {
++            let kept = app.session.doc().ok().and_then(|d| d.images.get(&hash)?.bytes());
++            if kept.is_some_and(|b| figcraft_format::system_picture::is_camera_preview(&b)) {
++                app.note_camera_preview();
++            }
++            Some(hash)
++        }
+         Err(why) => {
+-            app.toast(why);
++            app.toast(tr(&why));
+             None
+         }
+     }
+diff --git a/vendor/os-still/Cargo.toml b/vendor/os-still/Cargo.toml
+new file mode 100644
+index 000000000..1ad600959
+--- /dev/null
++++ b/vendor/os-still/Cargo.toml
+@@ -0,0 +1,21 @@
++# 원본: gitpervisor 저장소 scripts/native-editor-shared/os-still — 고칠 것은 원본에서 고치고 여기로 다시 복사한다.
++[package]
++name = "os-still"
++version = "0.0.0"
++edition = "2024"
++license = "MIT"
++publish = false
++
++# Figvisor · Filmvisor · Pdfvisor 가 함께 쓴다. 의존성은 세 편집기의 Cargo.lock 에 이미 있는 판만 — 새 꾸러미가 붙으면 편집기마다 고지와
++# 검사(build.mjs)를 다시 봐야 한다. 시험은 저장소 밖 target 으로 돌린다:
++#   CARGO_TARGET_DIR=<편집기 작업 폴더>/shared-target cargo test [-- --ignored]
++[dependencies]
++image = { version = "0.25", default-features = false, features = ["jpeg"] }
++
++[target.'cfg(windows)'.dependencies]
++windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
++
++[target.'cfg(target_os = "macos")'.dependencies]
++objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
++objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
++objc2-image-io = { version = "0.3", default-features = false, features = ["std", "CGImageProperties", "CGImageSource", "objc2-core-graphics"] }
+diff --git a/vendor/os-still/LICENSE b/vendor/os-still/LICENSE
+new file mode 100644
+index 000000000..4acf955c1
+--- /dev/null
++++ b/vendor/os-still/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 imtelloper
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/vendor/os-still/src/image_io.rs b/vendor/os-still/src/image_io.rs
+new file mode 100644
+index 000000000..ecdc4fbe2
+--- /dev/null
++++ b/vendor/os-still/src/image_io.rs
+@@ -0,0 +1,82 @@
++//! macOS — ImageIO. HEIC · AVIF · RAW 를 시스템이 푼다. RAW 는 macOS 판마다 여는 기종이 다르다.
++//!
++//! 실제 Mac 에서 돌려 보지 못했다(컴파일만 확인) — 회전 · 색 · RAW 크기는 실기로 본다.
++
++use std::ptr::NonNull;
++
++use image::metadata::Orientation;
++use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize};
++use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB};
++use objc2_image_io::{CGImageSource, kCGImagePropertyOrientation, kCGImageSourceTypeIdentifierHint};
++
++use crate::{Error, Picture, check_size};
++
++#[link(name = "CoreServices", kind = "framework")]
++unsafe extern "C" {
++    // 이 함수 하나 때문에 바인딩 꾸러미(UniformTypeIdentifiers)를 새로 들이지 않는다.
++    fn UTTypeCreatePreferredIdentifierForTag(tag_class: &CFString, tag: &CFString, conforming_to: Option<&CFString>) -> Option<NonNull<CFString>>;
++}
++
++pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture, Error> {
++    let cannot = |why: &str| Error::CannotOpen(why.into());
++    let data = CFData::from_bytes(bytes);
++    // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다.
++    // SAFETY: 돌려받은 문자열은 우리 몫이다("Create" 규칙). 옵션 사전은 CFString → CFString 이다.
++    let source = unsafe {
++        let tag_class = CFString::from_static_str("public.filename-extension");
++        let kind = UTTypeCreatePreferredIdentifierForTag(&tag_class, &CFString::from_str(extension), None).map(|k| CFRetained::from_raw(k));
++        let options = kind.map(|k| CFDictionary::from_slices(&[kCGImageSourceTypeIdentifierHint], &[&*k]));
++        CGImageSource::with_data(&data, options.as_ref().map(|o| o.as_opaque()))
++    }
++    .ok_or_else(|| cannot("ImageIO doesn't know the format"))?;
++    // SAFETY: 살아 있는 source 를 읽기만 한다. 속성 사전의 회전값은 CFNumber 다(문서).
++    let (image, orientation) = unsafe {
++        // 모르는 기종의 RAW 는 겉모습대로 TIFF 로 열려 첫 칸의 작은 그림이 본그림처럼 나온다.
++        if raw && source.r#type().is_some_and(|t| t.to_string() == "public.tiff") {
++            return Err(cannot("ImageIO only sees the TIFF container of this raw file"));
++        }
++        let first = source.primary_image_index();
++        let orientation = source.properties_at_index(first, None).and_then(|p| {
++            let value = p.value((kCGImagePropertyOrientation as *const CFString).cast());
++            value.cast::<CFNumber>().as_ref().and_then(CFNumber::as_i32)
++        });
++        (source.image_at_index(first, None).ok_or_else(|| cannot("ImageIO can't decode the picture"))?, orientation)
++    };
++    let (width, height) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
++    let (stored_width, stored_height) = (width.try_into().unwrap_or(u32::MAX), height.try_into().unwrap_or(u32::MAX));
++    check_size(stored_width, stored_height)?;
++
++    // 픽셀은 파일의 색 공간 그대로 받고 ICC 를 함께 준다. 그 공간에 8비트 RGBA 로 그릴 수 없으면(회색조 · CMYK · 확장 범위) sRGB 로 바꿔 받는다.
++    // SAFETY: 프레임워크가 주는 상수다.
++    let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
++    let (rgba, space) = [CGImage::color_space(Some(&image)), srgb]
++        .into_iter()
++        .flatten()
++        .find_map(|space| Some((draw(&image, width, height, &space)?, space)))
++        .ok_or_else(|| cannot("CoreGraphics can't draw the picture"))?;
++    let icc = CGColorSpace::icc_data(Some(&space)).map(|d| d.to_vec());
++
++    // ImageIO 는 저장된 방향 그대로 주고 회전값을 따로 알려 준다.
++    let orientation = orientation.and_then(|o| Orientation::from_exif(o.try_into().ok()?)).unwrap_or(Orientation::NoTransforms);
++    Ok(Picture { width: stored_width, height: stored_height, rgba, icc, camera_preview: false }.upright(orientation))
++}
++
++/// `image` 를 `space` 의 RGBA 8비트로 그린다. CoreGraphics 는 알파를 곱한 형식으로만 그려 주므로 뒤에 되돌린다.
++fn draw(image: &CGImage, width: usize, height: usize, space: &CGColorSpace) -> Option<Vec<u8>> {
++    let mut rgba = vec![0u8; width * height * 4];
++    // SAFETY: 버퍼는 줄 길이 × 줄 수만큼이고, 그림판은 이 블록에서 끝난다.
++    unsafe {
++        let canvas = CGBitmapContextCreate(rgba.as_mut_ptr().cast(), width, height, 8, width * 4, Some(space), CGImageAlphaInfo::PremultipliedLast.0)?;
++        let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as f64, height as f64));
++        CGContext::draw_image(Some(&canvas), whole, Some(image));
++    }
++    for pixel in rgba.chunks_exact_mut(4) {
++        let alpha = u32::from(pixel[3]);
++        if alpha != 0 && alpha != 255 {
++            for c in &mut pixel[..3] {
++                *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
++            }
++        }
++    }
++    Some(rgba)
++}
+diff --git a/vendor/os-still/src/lib.rs b/vendor/os-still/src/lib.rs
+new file mode 100644
+index 000000000..fc87a6b68
+--- /dev/null
++++ b/vendor/os-still/src/lib.rs
+@@ -0,0 +1,104 @@
++//! OS 로 사진 열기 — HEIC · AVIF · 카메라 RAW 를 우리 코드로 풀지 않고 Windows 는 WIC, macOS 는 ImageIO 에 맡긴다(우리 배포물에 디코더를
++//! 싣지 않는다). 세 편집기가 한 벌을 같이 쓴다.
++//!
++//! 부르는 쪽은 스스로 못 여는 형식만 넘긴다. OS 가 카메라 RAW 를 못 열면(없는 확장 · 모르는 기종 · Linux) 파일 속 JPEG 미리보기를 돌려주고
++//! [`Picture::camera_preview`] 로 밝힌다 — 화면에도 "카메라 미리보기"라고 적어야 한다.
++
++use image::metadata::Orientation;
++use image::{DynamicImage, RgbaImage};
++
++mod preview;
++
++#[cfg_attr(windows, path = "wic.rs")]
++#[cfg_attr(target_os = "macos", path = "image_io.rs")]
++#[cfg_attr(not(any(windows, target_os = "macos")), path = "no_os_decoder.rs")]
++mod os;
++
++/// 이보다 큰 파일은 열지 않는다(RAW 한 장은 수백 MB 까지다).
++pub const MAX_BYTES: usize = 1 << 30;
++/// 가로 · 세로 상한.
++pub const MAX_SIDE: u32 = 65_535;
++/// 픽셀 수 상한 — RGBA 로 1GiB. 작은 파일이 큰 크기를 적어 메모리를 채우는 것을 막는다.
++pub const MAX_PIXELS: u64 = 1 << 28;
++
++/// 바로 세운 그림(회전값을 이미 적용했다 — 다시 돌리지 말 것).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Picture {
++    pub width: u32,
++    pub height: u32,
++    /// 위 줄부터, 알파를 곱하지 않은 RGBA 8비트. 10비트 AVIF 와 RAW 도 Windows 디코더는 8비트로만 준다(실측) — 더 넓은 칸을 둘 까닭이 없다.
++    /// Windows 디코더는 AVIF 의 투명을 버리고 불투명하게 준다(실측).
++    pub rgba: Vec<u8>,
++    /// 픽셀의 ICC 프로필. 없으면 sRGB 로 본다.
++    pub icc: Option<Vec<u8>>,
++    /// 본그림이 아니라 카메라가 파일에 넣어 둔 미리보기다 — 본그림보다 작을 수 있고, 카메라가 색과 노출을 이미 정한 그림이다.
++    pub camera_preview: bool,
++}
++
++impl Picture {
++    /// 저장된 방향의 그림을 세운다.
++    fn upright(mut self, orientation: Orientation) -> Self {
++        if orientation != Orientation::NoTransforms {
++            let stored = RgbaImage::from_raw(self.width, self.height, self.rgba).expect("rgba holds width * height pixels");
++            let mut turned = DynamicImage::ImageRgba8(stored);
++            turned.apply_orientation(orientation);
++            (self.width, self.height) = (turned.width(), turned.height());
++            self.rgba = turned.into_rgba8().into_raw();
++        }
++        self
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Error {
++    /// 상한을 넘었다 — 다른 디코더로 다시 시도하지 말 것.
++    TooLarge,
++    /// 이 컴퓨터로는 못 연다(까닭은 로그용 영어). 다른 길(FFmpeg 등)이 있으면 그리로 넘긴다.
++    CannotOpen(String),
++}
++
++impl std::fmt::Display for Error {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::TooLarge => f.write_str("the picture is too large"),
++            Self::CannotOpen(why) => write!(f, "the operating system can't open the picture: {why}"),
++        }
++    }
++}
++
++impl std::error::Error for Error {}
++
++/// `bytes` 를 연다. `name` 은 확장자만 쓴다 — RAW 는 대부분 TIFF 라 내용만으로는 OS 가 알아보지 못하는 것이 있다.
++/// 2400만 화소 RAW 에 1초 넘게 걸린다(실측) — 창 스레드에서 부르지 말 것.
++pub fn decode(bytes: &[u8], name: &str) -> Result<Picture, Error> {
++    if bytes.len() > MAX_BYTES {
++        return Err(Error::TooLarge);
++    }
++    let extension = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
++    let raw = may_be_camera_raw(bytes);
++    match os::decode(bytes, &extension, raw) {
++        // HEIF · AVIF 에서는 미리보기를 찾지 않는다 — EXIF 에 든 손톱만 한 그림을 사진이라고 돌려주면, 본그림을 열 수 있는 다음 길(FFmpeg)을 막는다.
++        Err(Error::CannotOpen(why)) if raw => preview::decode(bytes).ok_or(Error::CannotOpen(why)),
++        opened => opened,
++    }
++}
++
++/// HEIF · AVIF · JPEG XL · OpenEXR 이 아니면 카메라 RAW 로 본다. RAW 앞머리는 제조사마다 달라 다 적을 수 없고, 어떤 형식인지는 부르는 쪽이 이미 가렸다.
++fn may_be_camera_raw(bytes: &[u8]) -> bool {
++    let iso_picture = bytes.get(4..8) == Some(b"ftyp") && bytes.get(8..12) != Some(b"crx ");
++    !(iso_picture || bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL ") || bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]))
++}
++
++/// 픽셀을 풀기 전에 부른다.
++fn check_size(width: u32, height: u32) -> Result<(), Error> {
++    if width == 0 || height == 0 {
++        return Err(Error::CannotOpen("the picture has no pixels".into()));
++    }
++    if width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
++        return Err(Error::TooLarge);
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/vendor/os-still/src/no_os_decoder.rs b/vendor/os-still/src/no_os_decoder.rs
+new file mode 100644
+index 000000000..c65047af9
+--- /dev/null
++++ b/vendor/os-still/src/no_os_decoder.rs
+@@ -0,0 +1,7 @@
++//! Linux — 어디서나 믿고 부를 OS 디코더가 없다. 부르는 쪽이 FFmpeg 등으로 넘긴다.
++
++use crate::{Error, Picture};
++
++pub(crate) fn decode(_bytes: &[u8], _extension: &str, _raw: bool) -> Result<Picture, Error> {
++    Err(Error::CannotOpen("this system has no picture decoder of its own".into()))
++}
+diff --git a/vendor/os-still/src/preview.rs b/vendor/os-still/src/preview.rs
+new file mode 100644
+index 000000000..4c952203b
+--- /dev/null
++++ b/vendor/os-still/src/preview.rs
+@@ -0,0 +1,75 @@
++//! 카메라가 RAW 안에 넣어 둔 JPEG 미리보기 — OS 가 모르는 기종 · 확장이 없는 Windows · Linux 에서 쓴다.
++//!
++//! 제조사마다 다른 구조(TIFF · ISO 상자 · 독자 형식)를 풀지 않고 JPEG 시작 표시를 훑는다. 어느 그릇이든 같은 코드로 되고, 망가진 구조에 걸릴 일이 없다.
++// ponytail: 손실 압축 DNG 는 센서 조각도 8비트 JPEG 라, 미리보기가 그보다 작으면 조각을 집을 수 있다. 문제가 되면 TIFF 태그로 미리보기 칸만 본다.
++
++use image::codecs::jpeg::JpegDecoder;
++use image::metadata::Orientation;
++use image::{DynamicImage, ImageDecoder};
++
++use crate::{Picture, check_size};
++
++/// 크기 칸(SOF)까지 따라가 볼 JPEG 조각 수. 실제 파일은 스무 개 안쪽이다.
++const MAX_SEGMENTS: usize = 64;
++
++pub(crate) fn decode(bytes: &[u8]) -> Option<Picture> {
++    let (start, ..) = largest_jpeg(bytes)?;
++    let mut jpeg = JpegDecoder::new(std::io::Cursor::new(&bytes[start..])).ok()?;
++    let (width, height) = jpeg.dimensions();
++    check_size(width, height).ok()?;
++    let icc = jpeg.icc_profile().ok()?;
++    // 미리보기는 대개 센서 방향 그대로이고 회전값은 바깥 파일에만 있다. JPEG 스스로 회전값을 들고 있으면(RAF · RW2) 그것이 맞다.
++    let orientation = match jpeg.orientation().ok()? {
++        Orientation::NoTransforms => container_orientation(bytes),
++        own => own,
++    };
++    let rgba = DynamicImage::from_decoder(jpeg).ok()?.into_rgba8().into_raw();
++    Some(Picture { width, height, rgba, icc, camera_preview: true }.upright(orientation))
++}
++
++/// 넓이가 가장 큰 JPEG 의 (시작, 가로, 세로).
++pub(crate) fn largest_jpeg(bytes: &[u8]) -> Option<(usize, u32, u32)> {
++    let starts = bytes.windows(3).enumerate().filter(|(_, w)| *w == [0xff, 0xd8, 0xff]).map(|(at, _)| at);
++    // 상한을 넘는 것은 여기서 거른다 — 센서 데이터가 우연히 JPEG 처럼 보여 진짜 미리보기를 밀어내지 않게.
++    let sized = starts.filter_map(|at| jpeg_size(&bytes[at..]).filter(|&(w, h)| check_size(w, h).is_ok()).map(|(w, h)| (at, w, h)));
++    // 같은 넓이면 앞의 것(`max_by_key` 는 뒤의 것을 준다).
++    sized.reduce(|best, next| if area(next) > area(best) { next } else { best })
++}
++
++fn area((_, width, height): (usize, u32, u32)) -> u64 {
++    u64::from(width) * u64::from(height)
++}
++
++/// `jpeg` 가 사진으로 볼 수 있는 JPEG 면 그 크기. 무손실(SOF3)과 12비트는 센서 원본이라 뺀다.
++fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
++    let be16 = |at: usize| jpeg.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
++    let mut at = 2;
++    for _ in 0..MAX_SEGMENTS {
++        let (marker, length) = (be16(at)?, usize::from(be16(at + 2)?));
++        match marker {
++            0xffc0..=0xffc2 => {
++                let (precision, components) = (*jpeg.get(at + 4)?, *jpeg.get(at + 9)?);
++                let (height, width) = (be16(at + 5)?, be16(at + 7)?);
++                return (precision == 8 && matches!(components, 1 | 3)).then_some((width.into(), height.into()));
++            }
++            // 표 · 앱 정보 · 설명
++            0xffc4 | 0xffdb | 0xffdd | 0xffe0..=0xffef | 0xfffe if length >= 2 => at += 2 + length,
++            _ => return None,
++        }
++    }
++    None
++}
++
++/// 바깥 파일(TIFF 계열 · ORF · CR3)에 적힌 회전값.
++fn container_orientation(bytes: &[u8]) -> Orientation {
++    // CR3 은 ISO 상자라 회전값이 앞쪽 CMT1 상자 속 TIFF 에 있다.
++    let head = &bytes[..bytes.len().min(1 << 16)];
++    let cmt1 = head.windows(4).position(|w| w == b"CMT1").map(|at| &bytes[at + 4..]);
++    // ORF 는 앞 표시만 다른 TIFF 인데 image 크레이트는 표준 표시만 안다 — 첫 칸이 든 앞머리를 떠서 표시를 바꿔 읽는다.
++    let orf_as_tiff = match bytes.get(..4) {
++        Some(b"IIRO" | b"IIRS") => Some([b"II*\0", &head[4..]].concat()),
++        Some(b"MMOR") => Some([b"MM\0*", &head[4..]].concat()),
++        _ => None,
++    };
++    Orientation::from_exif_chunk(orf_as_tiff.as_deref().or(cmt1).unwrap_or(bytes)).unwrap_or(Orientation::NoTransforms)
++}
+diff --git a/vendor/os-still/src/tests.rs b/vendor/os-still/src/tests.rs
+new file mode 100644
+index 000000000..29b7458d5
+--- /dev/null
++++ b/vendor/os-still/src/tests.rs
+@@ -0,0 +1,303 @@
++use image::codecs::jpeg::JpegEncoder;
++
++use super::*;
++
++/// `width` × `height` 단색 JPEG.
++fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
++    let mut out = Vec::new();
++    let pixels = rgb.repeat((width * height) as usize);
++    JpegEncoder::new(&mut out).encode(&pixels, width, height, image::ExtendedColorType::Rgb8).expect("jpeg");
++    out
++}
++
++/// TIFF 칸 하나: (태그, 형, 값 바이트). 형 3 = SHORT, 4 = LONG, 5 = RATIONAL, 10 = SRATIONAL.
++type Entry = (u16, u16, Vec<u8>);
++
++fn shorts(tag: u16, values: &[u16]) -> Entry {
++    (tag, 3, values.iter().flat_map(|v| v.to_le_bytes()).collect())
++}
++
++/// `out` 끝에 IFD 하나를 쓰고 그 자리를 돌려준다.
++fn write_ifd(out: &mut Vec<u8>, mut entries: Vec<Entry>) -> usize {
++    entries.sort_by_key(|e| e.0);
++    let at = out.len();
++    let mut spill_at = at + 2 + 12 * entries.len() + 4;
++    let mut spill = Vec::new();
++    out.extend((entries.len() as u16).to_le_bytes());
++    for (tag, kind, mut value) in entries {
++        let size = match kind {
++            1 | 2 => 1,
++            3 => 2,
++            4 => 4,
++            _ => 8,
++        };
++        out.extend(tag.to_le_bytes());
++        out.extend(kind.to_le_bytes());
++        out.extend(((value.len() / size) as u32).to_le_bytes());
++        if value.len() <= 4 {
++            value.resize(4, 0);
++            out.extend(value);
++        } else {
++            out.extend((spill_at as u32).to_le_bytes());
++            value.resize(value.len().next_multiple_of(4), 0);
++            spill_at += value.len();
++            spill.extend(value);
++        }
++    }
++    out.extend([0; 4]);
++    out.extend(spill);
++    at
++}
++
++/// 비율 자리(`x`, `y` = 0 ~ 1)의 픽셀.
++fn at(p: &Picture, x: f64, y: f64) -> [u8; 4] {
++    let i = ((f64::from(p.height) * y) as usize * p.width as usize + (f64::from(p.width) * x) as usize) * 4;
++    p.rgba[i..i + 4].try_into().expect("four bytes")
++}
++
++#[test]
++fn the_largest_embedded_jpeg_is_the_preview_and_stands_upright() {
++    // 회전 6(시계 방향 90도)인 TIFF 겉에 작은 그림 · 큰 그림 · 그보다 큰 무손실 조각(센서 원본)
++    let mut raw = b"II*\0\0\0\0\0".to_vec();
++    let ifd = write_ifd(&mut raw, vec![shorts(274, &[6])]);
++    raw[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
++    raw.extend(jpeg(16, 8, [0, 0, 200]));
++    raw.extend([0xff, 0xd8, 0xff, 0x12, 0xff]);
++    raw.extend(jpeg(96, 64, [0, 200, 0]));
++    let mut lossless = jpeg(200, 200, [0, 0, 0]);
++    let sof = lossless.windows(2).position(|w| w == [0xff, 0xc0]).expect("SOF0");
++    lossless[sof + 1] = 0xc3;
++    raw.extend(lossless);
++
++    let p = preview::decode(&raw).expect("a preview");
++    assert_eq!((p.width, p.height, p.camera_preview), (64, 96, true));
++    let [r, g, b, a] = at(&p, 0.5, 0.5);
++    assert!(r < 20 && g > 180 && b < 20 && a == 255, "{:?}", (r, g, b, a));
++
++    // ORF: 앞 표시만 다른 TIFF 다.
++    raw[..4].copy_from_slice(b"IIRO");
++    assert_eq!(preview::decode(&raw).map(|p| (p.width, p.height)), Some((64, 96)));
++
++    // CR3: 회전값이 CMT1 상자 속 TIFF 에 있다.
++    let mut cr3 = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\0\0\0\x2aCMT1".to_vec();
++    let mut cmt1 = b"II*\0\x08\0\0\0".to_vec();
++    write_ifd(&mut cmt1, vec![shorts(274, &[8])]);
++    cr3.extend(cmt1);
++    cr3.extend(jpeg(96, 64, [0, 200, 0]));
++    assert_eq!(preview::decode(&cr3).map(|p| (p.width, p.height)), Some((64, 96)));
++}
++
++#[test]
++fn a_picture_the_system_cannot_open_says_so() {
++    for (name, bytes) in [("a.nef", &b""[..]), ("a.nef", b"II"), ("a", b"II*\0\xff\xff\xff\xff"), ("a.dng", b"II*\0\x08\0\0\0\0\0"), ("a.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")] {
++        assert!(matches!(decode(bytes, name), Err(Error::CannotOpen(_))), "{name} {bytes:?}");
++    }
++    // HEIF 속 손톱 그림은 사진 대신 내놓지 않는다.
++    let mut heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec();
++    heic.extend(jpeg(96, 64, [0, 200, 0]));
++    assert!(decode(&heic, "a.heic").is_err());
++}
++
++#[test]
++fn sizes_past_the_limits_are_refused_before_any_pixels() {
++    assert_eq!(check_size(MAX_SIDE + 1, 1), Err(Error::TooLarge));
++    assert_eq!(check_size(MAX_SIDE, MAX_SIDE), Err(Error::TooLarge));
++    assert!(matches!(check_size(0, 5), Err(Error::CannotOpen(_))));
++    assert_eq!(check_size(1 << 14, 1 << 14), Ok(()));
++    // 크기 칸만 부풀린 작은 JPEG — 뒤에 있는 진짜 미리보기를 가리지도 않는다.
++    let mut bomb = jpeg(16, 16, [9, 9, 9]);
++    let sof = bomb.windows(2).position(|w| w == [0xff, 0xc0]).expect("SOF0");
++    bomb[sof + 5..sof + 9].fill(0xff);
++    assert!(preview::decode(&bomb).is_none());
++    bomb.extend(jpeg(96, 64, [0, 200, 0]));
++    assert_eq!(preview::decode(&bomb).map(|p| (p.width, p.height)), Some((96, 64)));
++}
++
++/// 고정 씨앗의 난수(xorshift) — 실패한 회차를 그대로 다시 만들 수 있다.
++fn next(seed: &mut u64) -> usize {
++    *seed ^= *seed << 13;
++    *seed ^= *seed >> 7;
++    *seed ^= *seed << 17;
++    (*seed >> 8) as usize
++}
++
++/// `whole` 의 바이트 1 ~ 8개를 바꾸고 넷에 한 번은 뒤를 자른다.
++fn damaged(whole: &[u8], seed: &mut u64) -> Vec<u8> {
++    let mut bytes = whole.to_vec();
++    for _ in 0..=next(seed) % 8 {
++        let i = next(seed) % bytes.len();
++        bytes[i] = next(seed) as u8;
++    }
++    if next(seed).is_multiple_of(4) {
++        bytes.truncate(next(seed) % bytes.len());
++    }
++    bytes
++}
++
++#[test]
++fn damaged_files_never_panic_the_preview_reader() {
++    let mut whole = b"II*\0\0\0\0\0".to_vec();
++    let ifd = write_ifd(&mut whole, vec![shorts(274, &[6])]);
++    whole[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
++    whole.extend(jpeg(16, 8, [0, 0, 200]));
++    whole.extend(jpeg(40, 24, [200, 90, 30]));
++    let mut seed = 0x5eed_0001;
++    for _ in 0..20_000 {
++        let bytes = damaged(&whole, &mut seed);
++        // 크기 칸이 부풀려진 것은 풀기까지 하지 않는다 — 상한 안이라 메모리만 1GiB 씩 잡아 시험이 느려진다.
++        if preview::largest_jpeg(&bytes).is_none_or(|(_, w, h)| u64::from(w) * u64::from(h) < 1 << 16) {
++            let _ = preview::decode(&bytes);
++        }
++    }
++}
++
++/// Windows 는 이미지 확장이 있어야 하고 macOS 는 아직 돌려 본 적이 없어, JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`.
++#[cfg(any(windows, target_os = "macos"))]
++mod system_decoders {
++    use super::*;
++
++    fn long(tag: u16, value: usize) -> Entry {
++        (tag, 4, (value as u32).to_le_bytes().to_vec())
++    }
++
++    fn rationals(tag: u16, kind: u16, values: &[i32]) -> Entry {
++        (tag, kind, values.iter().flat_map(|v| [*v, 10_000]).flat_map(i32::to_le_bytes).collect())
++    }
++
++    const SENSOR: (usize, usize) = (256, 192);
++
++    /// 첫 칸은 48×36 미리보기(빨강), 센서 원본(256×192, 왼쪽만 밝다)은 딸린 칸에 있는 DNG — 카메라가 쓰는 배치 그대로다.
++    fn dng(orientation: u16, sensor_compression: u16) -> Vec<u8> {
++        let (w, h) = SENSOR;
++        let mut out = b"II*\0\0\0\0\0".to_vec();
++        let preview_at = out.len();
++        out.extend([200u8, 0, 0].repeat(48 * 36));
++        let sensor_at = out.len();
++        out.extend((0..h).flat_map(|_| 0..w).flat_map(|x| if x < w / 2 { 50_000u16 } else { 500 }.to_le_bytes()));
++        let sensor = vec![
++            long(254, 0),
++            long(256, w),
++            long(257, h),
++            shorts(258, &[16]),
++            shorts(259, &[sensor_compression]),
++            shorts(262, &[32803]),
++            long(273, sensor_at),
++            shorts(277, &[1]),
++            long(278, h),
++            long(279, w * h * 2),
++            shorts(33421, &[2, 2]),
++            (33422, 1, vec![0, 1, 1, 2]),
++            long(50717, 65535),
++        ];
++        let sensor_ifd = write_ifd(&mut out, sensor);
++        let first = vec![
++            long(254, 1),
++            long(256, 48),
++            long(257, 36),
++            shorts(258, &[8, 8, 8]),
++            shorts(259, &[1]),
++            shorts(262, &[2]),
++            (271, 2, b"Test\0".to_vec()),
++            (272, 2, b"Camera\0".to_vec()),
++            long(273, preview_at),
++            shorts(274, &[orientation]),
++            shorts(277, &[3]),
++            long(278, 36),
++            long(279, 48 * 36 * 3),
++            long(330, sensor_ifd),
++            (50706, 1, vec![1, 4, 0, 0]),
++            (50707, 1, vec![1, 1, 0, 0]),
++            (50708, 2, b"Test Camera\0".to_vec()),
++            // XYZ(D65) → 카메라 = sRGB 행렬
++            rationals(50721, 10, &[32405, -15371, -4985, -9693, 18760, 416, 556, -2040, 10572]),
++            rationals(50728, 5, &[10_000, 10_000, 10_000]),
++            shorts(50778, &[21]),
++        ];
++        let first_ifd = write_ifd(&mut out, first);
++        out[4..8].copy_from_slice(&(first_ifd as u32).to_le_bytes());
++        out
++    }
++
++    /// JPEG 는 확장 없이 열린다. 나머지 시험은 평소에 건너뛰므로, 이것이 없으면 OS 갈래가 통째로 고장 나도 `cargo test` 가 초록이다.
++    #[test]
++    fn the_system_decoder_opens_a_plain_picture() {
++        let p = os::decode(&jpeg(96, 64, [0, 200, 0]), "jpg", false).expect("a JPEG");
++        assert_eq!((p.width, p.height, p.camera_preview), (96, 64, false));
++        let [r, g, b, a] = at(&p, 0.5, 0.5);
++        assert!(r < 20 && g > 180 && b < 20 && a == 255, "{:?}", (r, g, b, a));
++    }
++
++    /// 두 견본의 원본은 왼쪽 위 빨강 · 오른쪽 위 초록 · 왼쪽 아래 파랑 · 오른쪽 아래 흰색인 640×480 이다. HEIC 는 Windows 의 인코더로 만들어 회전 상자(반시계 90도)와
++    /// Display P3 프로필을 넣었고(세워 찍은 전화기 사진과 같은 꼴), AVIF 는 FFmpeg 로 만들었다.
++    const HEIC: &[u8] = include_bytes!("../testdata/rotated-p3.heic");
++    const AVIF: &[u8] = include_bytes!("../testdata/quad.avif");
++
++    #[test]
++    #[ignore = "HEIF · HEVC · AV1 이미지 확장이 있어야 한다"]
++    fn heic_and_avif_open_whole_and_upright() {
++        let [r, g, b, w] = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
++        for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w])] {
++            let p = decode(bytes, name).expect(name);
++            assert_eq!((p.width, p.height, p.camera_preview), (size.0, size.1, false), "{name}");
++            for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
++                let got = at(&p, x, y);
++                assert!(got[3] == 255 && got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12), "{name} {x} {y}: {got:?}");
++            }
++        }
++        // 프로필을 놓치면 전화기 사진이 물빠진 색으로 보인다.
++        assert_eq!(decode(HEIC, "a.heic").expect("heic").icc.map(|i| i.len()), Some(598));
++    }
++
++    /// 기본 호출은 48×36 짜리를 본그림이라고 준다 — RAW 디코더를 콕 집어 불러야 센서 크기가 나온다.
++    #[test]
++    #[ignore = "RAW 이미지 확장이 있어야 한다"]
++    fn a_dng_opens_at_the_sensor_size_and_upright() {
++        let (w, h) = SENSOR;
++        for (orientation, size, bright, dark) in [(1, (w, h), (0.2, 0.5), (0.8, 0.5)), (6, (h, w), (0.5, 0.2), (0.5, 0.8)), (8, (h, w), (0.5, 0.8), (0.5, 0.2))] {
++            for name in ["a.dng", "a.DNG", "a.tif"] {
++                let p = decode(&dng(orientation, 1), name).expect(name);
++                assert_eq!((p.width as usize, p.height as usize, p.camera_preview), (size.0, size.1, false), "{name} {orientation}");
++                let (light, shade) = (at(&p, bright.0, bright.1), at(&p, dark.0, dark.1));
++                assert!(light[1] > shade[1].saturating_add(60), "{name} {orientation}: {light:?} {shade:?}");
++            }
++        }
++    }
++
++    /// RAW 디코더가 못 푸는 압축이면 DNG 만 기본 호출로 내려가고, 그 그림은 미리보기라고 밝힌다.
++    #[cfg(windows)]
++    #[test]
++    #[ignore = "RAW 이미지 확장이 있어야 한다"]
++    fn a_dng_the_raw_decoder_refuses_opens_as_a_preview() {
++        let damaged = dng(6, 34892);
++        let p = decode(&damaged, "a.dng").expect("the preview");
++        assert_eq!((p.width, p.height, p.camera_preview), (36, 48, true));
++        // 다른 RAW 는 TIFF 첫 칸의 작은 그림을 본그림이라고 내놓지 않는다.
++        assert!(matches!(decode(&damaged, "a.nef"), Err(Error::CannotOpen(_))));
++    }
++
++    #[test]
++    #[ignore = "이미지 확장이 있어야 한다"]
++    fn damaged_files_never_panic_the_system_decoders() {
++        let mut seed = 0x5eed_0002;
++        for (name, whole) in [("a.heic", HEIC.to_vec()), ("a.avif", AVIF.to_vec()), ("a.dng", dng(6, 1))] {
++            for _ in 0..300 {
++                let _ = decode(&damaged(&whole, &mut seed), name);
++            }
++        }
++    }
++
++    /// 실물 견본 표 — `OS_STILL_SAMPLES=<사진 폴더> cargo test --release real_samples -- --ignored --nocapture`.
++    #[test]
++    #[ignore = "실물 사진 폴더가 있어야 한다"]
++    fn real_samples() {
++        let folder = std::env::var("OS_STILL_SAMPLES").expect("OS_STILL_SAMPLES");
++        for entry in std::fs::read_dir(&folder).expect("folder").flatten() {
++            let (name, bytes) = (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).expect("file"));
++            let started = std::time::Instant::now();
++            match decode(&bytes, &name) {
++                Ok(p) => println!("{name}: {}x{} preview={} icc={:?} {:?}", p.width, p.height, p.camera_preview, p.icc.map(|i| i.len()), started.elapsed()),
++                Err(e) => println!("{name}: {e} {:?}", started.elapsed()),
++            }
++        }
++    }
++}
+diff --git a/vendor/os-still/src/wic.rs b/vendor/os-still/src/wic.rs
+new file mode 100644
+index 000000000..d8bab8e6e
+--- /dev/null
++++ b/vendor/os-still/src/wic.rs
+@@ -0,0 +1,130 @@
++//! Windows — WIC. HEIF · AV1 · RAW 디코더는 Windows 의 이미지 확장이 준다(Windows 11 24H2 부터 기본, 그 전 판 · Server 는 없을 수 있다).
++
++use image::metadata::Orientation;
++use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
++use windows::Win32::Graphics::Imaging::{
++    CLSID_WICImagingFactory, GUID_ContainerFormatRaw, GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICImagingFactory, IWICStream,
++    WICColorContextProfile, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
++};
++use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
++use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
++use windows::core::{Result as ComResult, w};
++
++use crate::{Error, Picture, check_size};
++
++impl From<windows::core::Error> for Error {
++    fn from(e: windows::core::Error) -> Self {
++        Self::CannotOpen(e.to_string())
++    }
++}
++
++pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture, Error> {
++    let _com = ComGuard::init()?;
++    // SAFETY: ComGuard 가 이 스레드의 COM 을 초기화했다.
++    let wic: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
++    if !raw {
++        return read_picture(&wic, open_any(&wic, bytes)?, false);
++    }
++    // RAW 는 디코더를 콕 집어 부른다. 고르기를 WIC 에 맡기면 DNG 는 320×240 같은 미리보기가 본그림인 것처럼 나오고(실측), 다른 RAW 도 겉이
++    // TIFF 라 TIFF 디코더가 첫 칸의 작은 그림을 낼 수 있다.
++    match open_raw(&wic, bytes).map_err(Error::from).and_then(|d| read_picture(&wic, d, true)) {
++        // 센서 데이터가 손실 압축인 DNG 등 — 기본 DNG 디코더가 미리보기라도 크게 준다.
++        Err(Error::CannotOpen(_)) if extension == "dng" => Ok(Picture { camera_preview: true, ..read_picture(&wic, open_any(&wic, bytes)?, true)? }),
++        opened => opened,
++    }
++}
++
++fn stream(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICStream> {
++    // SAFETY: 스트림은 `bytes` 를 복사하지 않고 가리킨다 — 이 모듈이 만든 WIC 객체는 모두 `decode` 안에서 끝난다.
++    unsafe {
++        let stream = wic.CreateStream()?;
++        stream.InitializeFromMemory(bytes)?;
++        Ok(stream)
++    }
++}
++
++fn open_any(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICBitmapDecoder> {
++    // SAFETY: 살아 있는 스트림을 넘긴다.
++    unsafe { wic.CreateDecoderFromStream(&stream(wic, bytes)?, std::ptr::null(), WICDecodeMetadataCacheOnDemand) }
++}
++
++fn open_raw(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICBitmapDecoder> {
++    // SAFETY: 살아 있는 스트림을 넘긴다.
++    unsafe {
++        let decoder = wic.CreateDecoder(&GUID_ContainerFormatRaw, std::ptr::null())?;
++        decoder.Initialize(&stream(wic, bytes)?, WICDecodeMetadataCacheOnDemand)?;
++        Ok(decoder)
++    }
++}
++
++/// 첫 장을 읽는다. HEIF 는 디코더가 회전까지 해서 주고, RAW 는 센서 방향 그대로 주며 회전값만 따로 알린다(실측) — `turn` 은 RAW 에만 켠다.
++fn read_picture(wic: &IWICImagingFactory, decoder: IWICBitmapDecoder, turn: bool) -> Result<Picture, Error> {
++    // SAFETY: 살아 있는 객체만 쓰고, 버퍼는 줄 길이 × 줄 수만큼 잡는다. 크기 상한 덕에 u32 를 넘지 않는다.
++    unsafe {
++        let frame = decoder.GetFrame(0)?;
++        let (mut width, mut height) = (0, 0);
++        frame.GetSize(&mut width, &mut height)?;
++        check_size(width, height)?;
++        let pixels = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
++        let mut rgba = vec![0; width as usize * height as usize * 4];
++        pixels.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
++        // 색 정보를 못 읽는다고 그림까지 버리지는 않는다 — sRGB 로 본다.
++        let icc = icc_profile(wic, &frame).unwrap_or(None);
++        let orientation = if turn { orientation(&frame) } else { None };
++        Ok(Picture { width, height, rgba, icc, camera_preview: false }.upright(orientation.unwrap_or(Orientation::NoTransforms)))
++    }
++}
++
++/// 회전값 칸이 없는 파일이 많다 — 없으면 저장된 방향이 곧 바른 방향이다.
++fn orientation(frame: &IWICBitmapFrameDecode) -> Option<Orientation> {
++    let mut value = PROPVARIANT::default();
++    // SAFETY: 살아 있는 프레임에서 값 하나를 읽는다.
++    unsafe { frame.GetMetadataQueryReader().ok()?.GetMetadataByName(w!("System.Photo.Orientation"), &mut value).ok()? };
++    Orientation::from_exif(u16::try_from(&value).ok()?.try_into().ok()?)
++}
++
++fn icc_profile(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> ComResult<Option<Vec<u8>>> {
++    // 개수를 먼저 묻지 않는다 — 바인딩에 빈 조각을 넘기면 널이 아니라서 성공이라며 0 을 준다(실측). 실제 파일은 한둘이다.
++    // SAFETY: 받을 칸은 모두 우리가 잡았고 길이를 함께 넘긴다.
++    unsafe {
++        let mut contexts = (0..4).map(|_| wic.CreateColorContext().map(Some)).collect::<ComResult<Vec<_>>>()?;
++        let mut count = 0;
++        frame.GetColorContexts(&mut contexts, &mut count)?;
++        for context in contexts.iter().flatten().take(count as usize) {
++            if context.GetType()? == WICColorContextProfile {
++                // 길이만 묻는 호출이다. 빈 조각이라 "버퍼가 작다"는 오류와 함께 길이가 온다.
++                let mut length = 0;
++                let _ = context.GetProfileBytes(&mut [], &mut length);
++                let mut profile = vec![0; length as usize];
++                context.GetProfileBytes(&mut profile, &mut length)?;
++                return Ok(Some(profile));
++            }
++        }
++        Ok(None)
++    }
++}
++
++/// 이 스레드의 COM 초기화 짝.
++struct ComGuard(bool);
++
++impl ComGuard {
++    fn init() -> ComResult<Self> {
++        // SAFETY: 같은 스레드에서 Drop 이 짝을 맞춘다.
++        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
++        if result == RPC_E_CHANGED_MODE {
++            // 편집기가 이미 STA 로 초기화한 스레드 — 그대로 쓸 수 있고, 남의 초기화라 풀지 않는다.
++            return Ok(Self(false));
++        }
++        result.ok()?;
++        Ok(Self(true))
++    }
++}
++
++impl Drop for ComGuard {
++    fn drop(&mut self) {
++        if self.0 {
++            // SAFETY: init 이 성공한 같은 스레드.
++            unsafe { CoUninitialize() };
++        }
++    }
++}
+diff --git a/vendor/os-still/testdata/quad.avif b/vendor/os-still/testdata/quad.avif
+new file mode 100644
+index 0000000000000000000000000000000000000000..4aae0eb19cc7ecb021f453fca24f637355037ccb
+GIT binary patch
+literal 452
+zcmZQzU{FXasVqn=%S>Yc0uY^>nP!-qnV9D5Xy^nK`k9+rk_eIm0{x7XoFWL5fuSHX
+zxdg@r(E&hyX;G?2VqQv4Dp(a?L1sxVSP3JLl*`P?PX_T^7#J9V5JWOCDgx=nK&+9O
+znFn?PSVjuSNo4{GgLsK$28Pc0Ir(5SvoZ^c3V`C?nFY!DKw2cTxF8jzkb!}z0jT@|
+zkReczS&<2(8JIaZIDiySVws_HBMT2mNH{q^rzkHurvhj)F9Tx(P)IzpAU6>t2LwQe
+zu`n_<vjCZ^b5jyaxVR+M)c^fXVKHG7Fq*<B_<(_hfl=Ye%mue|e!n&R^k>u7)64C5
+zo2>kCaL12@Ugj+J7Psdv-+6+swfTO)R4GoOjcaFV?%ls$KX-n<_4+6Ix|bS-m6|s^
+zztWI<J%>w2Ct!Q`pDo{G_{?8Bbl!Z^@~nHQ#{2hMGWZW|=ipq?wk2qeh`4mwk>`_c
+hEIzjG@wIk;ucyaVmsI3;&FSiEe65`QT;<J<3;;;sh7kY&
+
+literal 0
+HcmV?d00001
+
+diff --git a/vendor/os-still/testdata/rotated-p3.heic b/vendor/os-still/testdata/rotated-p3.heic
+new file mode 100644
+index 0000000000000000000000000000000000000000..42cb72ce086e432169801cb29c294e4a8b21c296
+GIT binary patch
+literal 1800
+zcmdT_U2GIp6#ni^7rO1X(6~ywHf9JyHx*)`i7`OarYs7LlBQN8keE(qciWrn&oH~C
+zB@x+ZW5R=iQImZHqN2uN8<B+YV6hKkngEU9gC+(Njc62>7D*py$M4RxsSg4%J{V8-
+z-t*mazI*4KbAJ|qk<9P2`xDXvB`uTd6;4Yt`K;X54(Qj?iM*+Nl$HJQl;cCdmR5cN
+zFX(Dp=F{Fluzym@Owt=^>>uPHp#bRX-)pT`aKR`*&(<O7(bvjU)(a;Fn$=2dWt|*2
+zil#<OzNCJN;XN*G$EIE;Z7WM#Smx{mHAO3sdWB$!U)v%?8{r5W5G>)&?97ZnrGA8~
+z)wYR{a9u^v6+>6QV58P{l+MO>;Z6OE=SV;kSDp8MpLp9|e$n8pIyIqAJ4SkWOpNUr
+zKD6c>KeODHLy{VLd3iZiP&(N>gV%bkY|62nY?Al|MJQ`x?K63&>*;pm#hts1rN1JC
+z6<n?c^`@0$g7=c!<7864S#>YgU3`@eKgdF<0K<Jgu2;C%$BYbNtKW>1!~MWor@Lzl
+zv5Lv)^YLMYdwo2j@L=BN*$@|r!<Mwj6+aS(;)$F^Tq16=Y=<1pAbvvSOig+163}wm
+zb=@<IwvMlX(H5ZM^r9`g5vZvE&Q0W!%^Uo=KdlC0&93|H3D<3%hB);hYtF+E{KIvx
+z4?-+`$2J|)<Ld0SB<nwQ9H`m}Jiu5hcK=)dVtmsr-kykuihlk;WtBiWHNgBmQ9Bk&
+zWS)PHI?Ps&7$kDAk%EbRFwlwSyYM3(zY_!KC0oKGJBBRMoGFo^w^rI|KU0<)A|PJX
+zhXb@nq?2IQo>W_L?uNQxDwejSlbF9a^ZtLNw6S#DRQs8Uicc%w-1u%|_eWiqKOXL=
+zX(~iMXq`UMI(PK;OW)0&AOGZ$b$f4Zy?(Ywtnsg!)&VRVL!?I>io8E@W5Au;?Yg61
+z+=ux;UURC!y-<I0rv0tCVsy`M`2kgi!Gm{F;+c~#*BOtlEO!509i|!@u5DYl`IptN
+z^j-aGbdvW(7e6%I90_cgEX50lUpG5h=NV)FfzN(+$B%ES9vS-l`^gn&0)?`oSLa|9
+zXa!_p$>zxH!2_#yoO0ioyik1Xn0*6PJsw59Wj7&qptkfMtfe>Y_oCQz<-YNS&ffB<
+qrGh%7+qXADJzqK^BH$fn^&mVvkNHp_Ds<1T{ymiRu&G18p#KDBF|MNk
+
+literal 0
+HcmV?d00001
+

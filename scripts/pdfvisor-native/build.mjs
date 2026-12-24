@@ -9,8 +9,8 @@ import { buildNativeEditor, craftNoticeSections, readText } from "../native-edit
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-// 번역 카탈로그(0009)의 열쇠는 영어 원문이라, 패치가 원문만 바꾸면 한국어 화면에 그 문장만 영어로 나오는데 오류는 없다. 0009 · 0010 이 원문을
-// 바꾼 문장이 카탈로그에도 있는지 보고, 표장이 섞이지 않았는지 본다. "PdfCraft" 는 남는다 — 앱이 그릴 때 이름을 바꾼다(0004).
+// 번역 카탈로그(0009)의 열쇠는 영어 원문이라, 패치가 원문만 바꾸면 한국어 화면에 그 문장만 영어로 나오는데 오류는 없다. 0009 · 0010 · 0011 · 0013 이 원문을
+// 바꾸거나 더한 문장이 카탈로그에도 있는지 보고(0012 는 시험만, 0014 는 내장 테마만 — 문구 없음), 표장이 섞이지 않았는지 본다. "PdfCraft" 는 남는다 — 앱이 그릴 때 이름을 바꾼다(0004).
 function checkTranslations(src) {
   const dir = path.join(src, "i18n", "locales", "ko");
   const text = ["pdfcraft.tsv", "common.tsv"].map((f) => readText(path.join(dir, f))).join("\n");
@@ -20,12 +20,25 @@ function checkTranslations(src) {
     "The built-in text recognition needs model files that this app doesn't include. Install Tesseract and choose it as the engine.",
     "The document is saved, but a comment is still being typed. Post or cancel it, then close.",
     "Korean text needs a Korean font that may be embedded, and this computer has none. Install NanumGothic or Noto Sans CJK, then restart the app.",
-    "{chars} can't be written into the PDF yet: Fill & Sign text is Western European or Korean only. Pick a numeric format such as dd.mm.yyyy."];
+    "{chars} can't be written into the PDF yet: Fill & Sign text is Western European or Korean only. Pick a numeric format such as dd.mm.yyyy.",
+    "Windows has no text recognition for this language. In Windows Settings › Time & language › Language & region, open the Language options of the language (for example Korean) and install Optical character recognition.",
+    "This version of macOS has no text recognition for this language. macOS 13 or later is needed for Korean and most others.",
+    "The text recognition that comes with the system",
+    "Opening photos…",
+    "Opened the preview the camera saved in {name}. It may be smaller than the photo.",
+    "This HEIC photo can't be opened. If other HEIC photos don't open either, install HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store.",
+    "This AVIF image can't be opened. If other AVIF images don't open either, install HEIF Image Extensions and AV1 Video Extension from the Microsoft Store.",
+    "This camera raw photo can't be opened, and it has no preview inside. If other raw photos don't open either, install Raw Image Extension from the Microsoft Store.",
+    "This Mac can't open this photo. Convert it to PNG or JPEG.",
+    "HEIC and AVIF images can't be opened on this system. Convert the image to PNG or JPEG.",
+    "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.",
+    "This photo is too large to open."];
   const missing = changed.filter((s) => !known.has(s));
   if (missing.length) throw new Error(`no Korean for: ${missing.join(" | ")}`);
 }
 
 // 이 craft-libs 판은 Solarized 색값을 실으면서 라이선스 전문을 두지 않았다(뒤 판에는 licenses/solarized/ 가 있다).
+// 0014 의 vendor/craft-theme 사본에도 같은 전문을 넣었지만 고지에는 이 상수를 싣는다.
 const SOLARIZED_LICENSE = `Copyright (c) 2011 Ethan Schoonover
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -69,7 +82,7 @@ buildNativeEditor({
       features: {},
     },
     {
-      // 카메라 RAW · JPEG XL · OpenEXR · HEIF/AVIF · PRC 3D(0007).
+      // 카메라 RAW · JPEG XL · OpenEXR · HEIF/AVIF 의 디코더와 PRC 3D(0007). HEIC · AVIF · RAW 사진은 0013 이 운영체제의 디코더로 연다.
       what: "image and 3D formats patch 0007 leaves out",
       crates: /^(craft-raw|craft-crw|craft-develop.*|craft-jxl|jxl-.*|zune-jpegxl|exr|craft-exr|craft-prc|pdfcraft-prc-render)$/,
       features: { "craft-image-codecs": ["heif", "avif", "avif-decode", "craft-video", "exr", "jxl", "jxl-encode"] },
@@ -79,8 +92,9 @@ buildNativeEditor({
     "discord.gg", "Join the ArtCraft", "Part of the ArtCraft", "ArtCraft website",
     "M104.28,49.49L81.55,0h-31.23l-3.17", // ArtCraft 워드마크 SVG 의 path — 이름 검사로는 못 잡는다
     "Dancing Script", "JetBrains Mono", // 0008 이 뺀 글꼴의 이름표
+    "craft.adwaita", "craft.breeze", // 0014 가 뺀 내장 테마의 id. 맨 이름은 Linux 창 단추 · 아이콘 테마 이름으로 남을 수 있어 넣지 않는다
   ],
-  // 남은 것은 전부 craft-libs(고치지 않는 git 의존성) 안에 있다. 출처 · 화면에 나오는 조건은 LICENSES.md 「남은 원본 이름」.
+  // 남은 것은 전부 craft-libs(고치지 않는 git 의존성)와 그 crates/theme 의 사본(vendor/craft-theme, 0014) 안에 있다. 출처 · 화면에 나오는 조건은 LICENSES.md 「남은 원본 이름」.
   knownMarks: [
     /"name":\s*"ArtCraft"/g, // 기본 테마 themes/artcraft.json
     /craft\.artcraft/g, // 같은 테마의 id
@@ -105,7 +119,9 @@ buildNativeEditor({
       intro: [
         "Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is",
         "included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition",
-        "models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF, camera raw or PRC 3D.",
+        "models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF or camera raw decoders, no PRC 3D.",
+        "HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and",
+        "ImageIO; on Linux only the preview a camera saved inside a raw file is opened).",
         "",
         "Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)",
         "and egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons). The upstream files below also name",

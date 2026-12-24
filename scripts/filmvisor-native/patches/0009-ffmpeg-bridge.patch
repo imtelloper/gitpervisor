@@ -1,0 +1,1882 @@
+Filmvisor patch 0009 — files this build can't read, through the user's own FFmpeg.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: 0006 leaves out readers and decoders. Gitpervisor can hand over the FFmpeg its user got (FILMVISOR_FFMPEG, an absolute path); nothing
+of FFmpeg is shipped, linked or downloaded here, and without it such files are refused by name, with a word on where to get it.
+- engine/src/ffmpeg_bridge.rs: a file that doesn't open, a picture or a sound without a decoder is copied to <media cache>/ffmpeg-cache
+  (Matroska, 24-bit PCM; the picture as it is where this app decodes it, else 8-bit Motion JPEG, which the interface says).
+- MediaPool::open_within is the one place a copy stands in. Projects name the original only; a copy is found by its original's path,
+  size and time, made again when it is gone, and the oldest go past 50 GB. Jobs run in the media job line and can be cancelled.
+- FFmpeg gets an argument list (no shell), -nostdin, file: and a full path, only the file protocol and no playlist demuxers. A copy is
+  written under another name and renamed once it opens here with everything it was made for.
+- The import and link pickers and folder imports take these formats too (media/src/lib.rs CONVERTED). i18n/ko.tsv: the new messages.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index d99dd32ae5a128dc702c0aeb57b67964940bc69e..b3804504725f5261592beea5541267d09a37514b 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1200,6 +1200,27 @@ pub(crate) fn import_label(paths: &[String]) -> String {
+     }
+ }
+ 
++/// Sound without a decoder plays silent: say so instead of importing it without a word, unless FFmpeg is making a copy of it.
++fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
++    let mut silent = Vec::new();
++    for item in ids.iter().filter_map(|i| s.project.item(ItemId(*i))) {
++        let ItemKind::Media(m) = &item.kind else { continue };
++        let mut codecs: Vec<&str> = m.info.audio_streams.iter().filter_map(|a| a.undecodable()).collect();
++        codecs.dedup();
++        if let (false, MediaRef::File { path }) = (codecs.is_empty(), &m.media) {
++            silent.push((path.clone(), format!("{}: imported without its {} sound (not supported in this version)", item.name, codecs.join(", "))));
++        }
++    }
++    silent.retain(|(path, why)| !crate::ffmpeg_bridge::on_its_way(s, path, why.clone()));
++    silent.into_iter().map(|(_, why)| why).collect()
++}
++
++/// `file.import` of a file whose FFmpeg copy is there now, one undo step.
++pub(crate) fn import_converted(s: &mut Session, path: String, bin: Option<filmcraft_project::BinId>) -> Result<Value> {
++    let label = import_label(std::slice::from_ref(&path));
++    s.one_undo_step(&label, |s| import_paths(s, &Value::Null, vec![path], bin, None))
++}
++
+ /// `file.import`'s work on `paths`, with the ingest and transcription they start.
+ fn import_paths(
+     s: &mut Session,
+@@ -1214,6 +1235,7 @@ fn import_paths(
+     let mut reports = Vec::new();
+     let mut image_sequences = Vec::new();
+     let mut preset_names = Vec::new();
++    let mut converting = Vec::new();
+     // Image Sequence: each path is the first frame of a numbered still sequence. With
+     // Settings ▸ Media ▸ Import image sequences on, a single numbered still is detected.
+     let as_sequence = p.get("imageSequence").and_then(Value::as_bool).unwrap_or(false);
+@@ -1248,6 +1270,7 @@ fn import_paths(
+         match read {
+             Ok(_) if streamed => match import_streamed(s, &path, bin) {
+                 Ok(id) => ids.push(id.0),
++                Err(_) if crate::ffmpeg_bridge::import_when_ready(s, &path, bin) => converting.push(path),
+                 Err(e) => errors.push(format!("{path}: {e}")),
+             },
+             Ok(b) => {
+@@ -1287,15 +1310,7 @@ fn import_paths(
+     if ids.is_empty() && sequences.is_empty() && reports.is_empty() && !errors.is_empty() {
+         return Err(EngineError::Other(errors.join("; ")));
+     }
+-    // sound without a decoder plays silent: say so instead of importing it without a word
+-    for item in ids.iter().filter_map(|i| s.project.item(ItemId(*i))) {
+-        let ItemKind::Media(m) = &item.kind else { continue };
+-        let mut codecs: Vec<&str> = m.info.audio_streams.iter().filter_map(|a| a.undecodable()).collect();
+-        codecs.dedup();
+-        if !codecs.is_empty() {
+-            errors.push(format!("{}: imported without its {} sound (not supported in this version)", item.name, codecs.join(", ")));
+-        }
+-    }
++    errors.extend(silent_imports(s, &ids));
+     // Project Settings ▸ Ingest: copy / transcode / create proxies
+     // (image sequences are many files: ingest copies and transcodes single files only)
+     let item_ids: Vec<ItemId> = ids.iter().filter(|i| !image_sequences.iter().any(|q| q["item"].as_u64() == Some(**i))).map(|i| ItemId(*i)).collect();
+@@ -1326,6 +1341,9 @@ fn import_paths(
+     } else {
+         json!({"items": ids, "sequences": sequences, "documents": reports, "errors": errors})
+     };
++    if !converting.is_empty() {
++        out["converting"] = json!(converting);
++    }
+     if !image_sequences.is_empty() {
+         out["imageSequences"] = json!(image_sequences);
+     }
+@@ -6000,9 +6018,10 @@ fn install_with_migration(s: &mut Session, mut proj: Project, path: Option<Strin
+     // Stored paths become the files they name at load; what cannot be followed keeps its stored
+     // path and the pool refuses it (#3067).
+     crate::doc_path::absolutize(&mut proj, path.as_deref(), crate::doc_path::FindMedia::of(s));
+-    let proxies = s.media.use_proxies();
++    let (proxies, bridge) = (s.media.use_proxies(), s.media.bridge());
+     s.media = std::sync::Arc::new(crate::MediaPool::default());
+     s.media.set_use_proxies(proxies);
++    s.media.set_bridge(bridge);
+     s.offline = Default::default();
+     let first = proj.sequences().next().map(|i| i.id);
+     s.media.add_stored(&proj, path.as_deref());
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c75e516d36cc44d3bd6e3eeab2ee94731fab4e2
+--- /dev/null
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -0,0 +1,729 @@
++//! Movies and sounds this build has no reader or decoder for, read through a copy that the user's own
++//! FFmpeg makes. Nothing of FFmpeg is shipped or downloaded here: Gitpervisor names the one its user
++//! got in [`FFMPEG_ENV`], and without it such files are refused by name, as before.
++//!
++//! - [`MediaPool`](crate::MediaPool) opens each file itself first. What it can't open, or whose picture
++//!   or sound it can't decode, it asks a copy of ([`Bridge::want`]) as an item needs it; [`poll`] makes
++//!   the copies one at a time, in the line of the other media jobs.
++//! - A copy is a Matroska file in the media cache, named by its original's path, size and time
++//!   ([`Bridge::copy_of`]), and [`Bridge::fill`] stands it in wherever the pool opens the original. Items
++//!   keep naming the original, so a project saved with one opens without the cache too: the copy is made
++//!   again.
++//! - A copy holds only what is missing: everything for a file that doesn't open, else just the picture
++//!   or the silent audio streams. A picture is copied as it is where this app decodes it, else written
++//!   as Motion JPEG, which has 8 bits per channel and no transparency; what shows it says so.
++//! - A file on the way in names no other file to read: its path is absolute, only the `file` protocol
++//!   and the demuxers of [`DEMUXERS`] are on, and no shell is involved.
++
++use std::collections::HashMap;
++use std::ffi::OsString;
++use std::io::{BufRead, BufReader, Read};
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++use std::sync::atomic::Ordering;
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++use std::time::{Duration, SystemTime};
++
++use filmcraft_color::{ColorInfo, Matrix, Range};
++use filmcraft_export::{Progress, Report};
++use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
++use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Opener, SharedReader, SharedSource};
++use filmcraft_project::{BinId, FileStamp};
++use filmcraft_time::Tick;
++
++use crate::media_pool::OfflineStatus;
++use crate::settings::cleanable;
++use crate::{Event, Session};
++
++/// The FFmpeg program to run: an absolute path.
++pub const FFMPEG_ENV: &str = "FILMVISOR_FFMPEG";
++
++/// The label of a job that makes a copy; its status names the file.
++pub const JOB_LABEL: &str = "Convert with FFmpeg";
++
++/// Most bytes the copies may take together; past it the ones not opened for longest go.
++// ponytail: a fixed bound. A project whose copies need more makes some of them again at each opening;
++// a setting beside the media cache's own if that happens to someone.
++const MAX_BYTES: u64 = 50_000_000_000;
++
++/// How old a half-written copy is when no running job can still be writing it.
++const ABANDONED: Duration = Duration::from_secs(24 * 3600);
++
++/// The demuxers FFmpeg may pick for a file. Playlists and scripts, which name other files to read, are
++/// left out: a file called `clip.ts` can be one.
++const DEMUXERS: &str = "mpegts,mpeg,mpegvideo,m4v,h264,hevc,av1,obu,apv,vc1,mov,matroska,avi,mxf,ogg,asf,flv,dv,\
++    ac3,eac3,dts,dtshd,truehd,aac,mp3,flac,wav,w64,aiff,caf";
++
++/// What a job that wrote Motion JPEG reports.
++const EIGHT_BIT: &str = "the picture is read from an 8-bit copy, without transparency";
++
++/// What the interface tells about files that go through FFmpeg ([`Event::Ffmpeg`]).
++#[derive(Clone, Debug, PartialEq, serde::Serialize)]
++pub enum Notice {
++    /// FFmpeg would open the file `reason` names, but there is none.
++    Missing { reason: String },
++    /// A copy of file `name` is being made.
++    Converting { name: String },
++    /// The copy is in use; `eight_bit`: its picture lost depth and transparency.
++    Ready { name: String, eight_bit: bool },
++}
++
++/// Whether a movie or sound shows the slate for want of a reader or a decoder, which FFmpeg may have.
++pub fn may_help(status: &OfflineStatus) -> bool {
++    filmcraft_media::is_movie_or_sound(Path::new(&status.path))
++        && (status.error.contains("no decoder for ") || status.error.starts_with("unsupported media: "))
++}
++
++/// Why `path` can't be linked, which `e` says; its copy, if FFmpeg can make one, is asked for.
++pub(crate) fn unlinkable(s: &Session, path: &str, e: &MediaError) -> String {
++    let converting = matches!(e, MediaError::Unsupported(_)) && s.media.open_file(path, &*s.services).is_err() && s.media.bridge().is_some_and(|b| b.want_again(path));
++    format!("{e}{}", if converting { "; FFmpeg is converting it: link it again once that is done" } else { "" })
++}
++
++/// The user's FFmpeg and the folder its copies go to.
++pub(crate) struct Bridge {
++    ffmpeg: PathBuf,
++    dir: PathBuf,
++    asked: Mutex<Asked>,
++}
++
++#[derive(Default)]
++struct Asked {
++    /// Files (with their copies) whose jobs [`poll`] has still to start.
++    waiting: Vec<(String, PathBuf)>,
++    /// Copies asked for: true while on their way, false once they failed or were cancelled, so that what
++    /// draws the file every frame doesn't start them over.
++    copies: HashMap<PathBuf, bool>,
++}
++
++/// The jobs and imports a session has under way.
++#[derive(Default)]
++pub(crate) struct Work {
++    pub(crate) jobs: Vec<PendingCopy>,
++    imports: Vec<PendingImport>,
++}
++
++pub(crate) struct PendingCopy {
++    job: u64,
++    file: String,
++    copy: PathBuf,
++}
++
++/// A file to import once its copy is there.
++struct PendingImport {
++    path: String,
++    copy: PathBuf,
++    bin: Option<BinId>,
++    epoch: u64,
++}
++
++impl Bridge {
++    pub(crate) fn new(ffmpeg: PathBuf, dir: PathBuf) -> Self {
++        Self { ffmpeg, dir, asked: Mutex::default() }
++    }
++
++    fn asked(&self) -> MutexGuard<'_, Asked> {
++        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Where the copy of `file` (its full path) goes, for the bytes `stamp` tells.
++    pub(crate) fn copy_of(&self, file: &str, stamp: FileStamp) -> PathBuf {
++        self.dir.join(format!("{:016x}.mkv", crate::relink::fingerprint(stamp.size, file.as_bytes(), &stamp.modified.to_le_bytes())))
++    }
++
++    /// [`Self::copy_of`] the file at `path` as it is now.
++    fn copy_now(&self, path: &str) -> Option<PathBuf> {
++        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
++        Some(self.copy_of(&crate::doc_path::spelled_out(path), FileStamp::new(meta.len(), meta.modified().ok()?)))
++    }
++
++    /// Ask for a copy of the file at `path`; whether one is on its way.
++    pub(crate) fn want(&self, path: &str) -> bool {
++        if !filmcraft_media::is_movie_or_sound(Path::new(path)) {
++            return false;
++        }
++        let Some(copy) = self.copy_now(path) else { return false };
++        let mut asked = self.asked();
++        if let Some(on_its_way) = asked.copies.get(&copy) {
++            return *on_its_way;
++        }
++        // made already: what it lacks, making it again won't add
++        if copy.is_file() {
++            return false;
++        }
++        asked.copies.insert(copy.clone(), true);
++        asked.waiting.push((path.to_string(), copy));
++        true
++    }
++
++    /// [`Self::want`] for the user's own request, which tries again what failed before.
++    fn want_again(&self, path: &str) -> bool {
++        if let Some(copy) = self.copy_now(path) {
++            self.asked().copies.retain(|c, on_its_way| *on_its_way || *c != copy);
++        }
++        self.want(path)
++    }
++
++    /// What the pool reads for `file` (called `name`), which opened as `opened`: that, or with its copy, when
++    /// there is one, for what is missing.
++    pub(crate) fn fill(
++        &self,
++        name: &str,
++        file: &str,
++        stamp: Option<FileStamp>,
++        opened: filmcraft_media::Result<SharedSource>,
++        openers: &[Opener],
++    ) -> filmcraft_media::Result<SharedSource> {
++        let whole = match &opened {
++            Ok(src) if matches!(src.info().kind, MediaKind::Movie | MediaKind::AudioOnly) => false,
++            Err(MediaError::Unsupported(_)) => true,
++            _ => return opened,
++        };
++        let Some(stamp) = stamp else { return opened };
++        let path = self.copy_of(&crate::doc_path::spelled_out(file), stamp);
++        if !path.is_file() {
++            return opened;
++        }
++        let filled = open(&path, name, openers).and_then(|copy| Filled::new(opened.as_ref().ok(), copy, stamp.size));
++        match filled {
++            Ok(src) => {
++                // the copies go by when they were last used ([`trim`]); a clock that can't be set only changes that order
++                let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
++                Ok(Arc::new(src))
++            }
++            Err(e) => {
++                log::warn!("{name}: its FFmpeg copy is of no use, and is dropped: {e}");
++                let _ = std::fs::remove_file(&path);
++                if whole { Err(MediaError::Unsupported(format!("{name}: its converted copy can't be read ({e})"))) } else { opened }
++            }
++        }
++    }
++
++    /// Make the copy `copy` of `file`. Err("cancelled") on a cancel, which leaves nothing behind.
++    fn convert(&self, file: &str, copy: &Path, openers: &[Opener], progress: &Progress) -> Result<Report, String> {
++        // cancelled as it waited for its turn
++        if progress.cancel.load(Ordering::Relaxed) {
++            return Err("cancelled".into());
++        }
++        let t0 = web_time::Instant::now();
++        std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
++        if !self.dir.parent().is_some_and(cleanable) || !cleanable(&self.dir) {
++            return Err(format!("{} is a link, not a folder", self.dir.display()));
++        }
++        let part = Part(copy.with_extension(format!("{}.part", std::process::id())));
++        let name = crate::media_pool::file_name(file);
++        let missing = Missing::of(file, &name, openers)?;
++        let input = crate::doc_path::spelled_out(file);
++        let (picture, sound) = match &missing {
++            Missing::Nothing => return Err("nothing of this file is left to convert".into()),
++            Missing::Parts { picture, sound } => (picture.map_or(Picture::None, |color| Picture::Encode(Some(color))), Sound::Streams(sound)),
++            Missing::Whole => {
++                // The first seconds, copied: whether this app decodes the picture as it is.
++                let head = self.run(&arguments(&input, &part.0, Picture::Copy, Sound::All, Some(10)), progress, false).map(|()| open(&part.0, &name, openers));
++                match head {
++                    Err(e) if e == "cancelled" => return Err(e),
++                    Ok(Ok(src)) if shows_a_picture(&*src) => (Picture::Copy, Sound::All),
++                    Ok(Ok(src)) => (Picture::Encode(src.info().video.as_ref().map(|v| v.color)), Sound::All),
++                    _ => (Picture::Encode(None), Sound::All),
++                }
++            }
++        };
++        self.run(&arguments(&input, &part.0, picture, sound, None), progress, true)?;
++        let bytes = std::fs::metadata(&part.0).map_or(0, |m| m.len());
++        if bytes == 0 {
++            return Err("FFmpeg wrote nothing".into());
++        }
++        let made = open(&part.0, &name, openers).map_err(|e| format!("the copy can't be read: {e}"))?;
++        missing.met_by(&*made)?;
++        let warnings = if matches!(picture, Picture::Encode(_)) && made.info().has_video() { vec![EIGHT_BIT.to_string()] } else { Vec::new() };
++        drop(made);
++        if self.copy_now(file).as_deref() != Some(copy) {
++            return Err("the file changed while its copy was made".into());
++        }
++        // another Filmvisor may have made the same copy meanwhile, and be reading it
++        std::fs::rename(&part.0, copy).or_else(|e| if copy.is_file() { Ok(()) } else { Err(format!("{}: {e}", copy.display())) })?;
++        trim(&self.dir, Some(copy), MAX_BYTES, SystemTime::now());
++        Ok(Report { seconds: t0.elapsed().as_secs_f64(), bytes, warnings, ..Default::default() })
++    }
++
++    /// Run FFmpeg to its end. `measured`: its reading is the job's progress, in milliseconds of media.
++    fn run(&self, args: &[OsString], progress: &Progress, measured: bool) -> Result<(), String> {
++        let mut command = Command::new(&self.ffmpeg);
++        command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
++        #[cfg(windows)]
++        {
++            use std::os::windows::process::CommandExt;
++            // no console window, and below the app's own priority
++            command.creation_flags(0x0800_0000 | 0x0000_4000);
++        }
++        let mut child = command.spawn().map_err(|e| format!("FFmpeg did not start: {e}"))?;
++        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
++        std::thread::scope(|scope| {
++            scope.spawn(move || {
++                each_line(stdout, |line| {
++                    if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<u64>().ok()).filter(|_| measured) {
++                        progress.done.store(us / 1000, Ordering::Relaxed);
++                    }
++                });
++            });
++            let errors = scope.spawn(move || {
++                let mut errors: Vec<String> = Vec::new();
++                each_line(stderr, |line| {
++                    if let Some(ms) = duration_ms(line).filter(|_| measured && progress.total.load(Ordering::Relaxed) == 0) {
++                        progress.total.store(ms, Ordering::Relaxed);
++                    }
++                    if let Some((_, error)) = line.split_once("[error] ").or_else(|| line.split_once("[fatal] ")) {
++                        errors.push(error.chars().take(300).collect());
++                        // the last ones say why it stopped
++                        if errors.len() > 2 {
++                            errors.remove(0);
++                        }
++                    }
++                });
++                errors
++            });
++            let status = loop {
++                if progress.cancel.load(Ordering::Relaxed) {
++                    // killed or ended on its own; the wait reaps it either way
++                    let _ = child.kill();
++                    let _ = child.wait();
++                    return Err("cancelled".to_string());
++                }
++                match child.try_wait() {
++                    Ok(Some(status)) => break status,
++                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
++                    Err(e) => {
++                        let _ = child.kill();
++                        return Err(format!("FFmpeg: {e}"));
++                    }
++                }
++            };
++            let errors = errors.join().unwrap_or_default();
++            if status.success() { Ok(()) } else { Err(format!("FFmpeg: {}", if errors.is_empty() { status.to_string() } else { errors.join("; ") })) }
++        })
++    }
++
++    /// The copy of a finished job is there, or it failed.
++    fn settle(&self, copy: &Path) -> bool {
++        let made = copy.is_file();
++        let mut asked = self.asked();
++        if made {
++            // asked for anew if the cache drops it
++            asked.copies.remove(copy);
++        } else {
++            asked.copies.insert(copy.to_path_buf(), false);
++        }
++        made
++    }
++}
++
++/// A half-written copy, removed unless it was renamed to the copy.
++struct Part(PathBuf);
++
++impl Drop for Part {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
++}
++
++/// What a file lacks here.
++enum Missing {
++    Nothing,
++    /// It doesn't open.
++    Whole,
++    /// It opens, without its picture (whose color it states) or the sound of these audio streams.
++    Parts { picture: Option<ColorInfo>, sound: Vec<usize> },
++}
++
++impl Missing {
++    fn of(file: &str, name: &str, openers: &[Opener]) -> Result<Missing, String> {
++        let src = match open(Path::new(file), name, openers) {
++            Ok(src) => src,
++            Err(MediaError::Unsupported(_)) => return Ok(Missing::Whole),
++            Err(e) => return Err(e.to_string()),
++        };
++        let first = src.info().video.as_ref().map(|v| (v.color, src.video_frame(FrameRequest::full(Tick::ZERO))));
++        let picture = first.and_then(|(color, frame)| matches!(frame, Err(MediaError::Unsupported(_))).then_some(color));
++        let sound = silent(src.info());
++        Ok(if picture.is_none() && sound.is_empty() { Missing::Nothing } else { Missing::Parts { picture, sound } })
++    }
++
++    /// Whether `copy` has all of it.
++    fn met_by(&self, copy: &dyn MediaSource) -> Result<(), String> {
++        let info = copy.info();
++        let met = match self {
++            Missing::Nothing => true,
++            Missing::Whole => info.has_video() || info.has_audio(),
++            Missing::Parts { picture, sound } => info.has_video() == picture.is_some() && info.audio_streams.len() == sound.len(),
++        };
++        if met { Ok(()) } else { Err("FFmpeg found another picture or other audio streams in this file".into()) }
++    }
++}
++
++/// The audio streams that play silent here.
++fn silent(info: &MediaInfo) -> Vec<usize> {
++    info.audio_streams.iter().enumerate().filter(|(_, a)| a.undecodable().is_some()).map(|(i, _)| i).collect()
++}
++
++fn shows_a_picture(src: &dyn MediaSource) -> bool {
++    let middle = Tick(src.info().duration.0 / 2);
++    src.info().has_video() && [Tick::ZERO, middle].into_iter().any(|t| src.video_frame(FrameRequest::full(t)).is_ok())
++}
++
++/// Open the file at `path` under the name `name`: as the media pool opens files, without a copy standing in.
++fn open(path: &Path, name: &str, openers: &[Opener]) -> filmcraft_media::Result<SharedSource> {
++    let reader = reader(path).map_err(|e| MediaError::Io(e.to_string()))?;
++    filmcraft_media::reader::open_reader(name, reader, &filmcraft_codecs::reader_openers(), openers)
++}
++
++#[cfg(not(target_arch = "wasm32"))]
++fn reader(path: &Path) -> std::io::Result<SharedReader> {
++    Ok(Arc::new(filmcraft_media::reader::FileReader::open(path)?))
++}
++
++#[cfg(target_arch = "wasm32")]
++fn reader(_: &Path) -> std::io::Result<SharedReader> {
++    Err(std::io::ErrorKind::Unsupported.into())
++}
++
++/// The picture a copy holds.
++#[derive(Clone, Copy)]
++pub(crate) enum Picture {
++    None,
++    Copy,
++    /// Motion JPEG, from the color its original states, where known.
++    Encode(Option<ColorInfo>),
++}
++
++/// The sound a copy holds, as 24-bit PCM.
++#[derive(Clone, Copy)]
++pub(crate) enum Sound<'a> {
++    All,
++    Streams(&'a [usize]),
++}
++
++/// FFmpeg's arguments to write what `picture` and `sound` say of `file`, a full path, to `out`, the first `seconds` only if given.
++pub(crate) fn arguments(file: &str, out: &Path, picture: Picture, sound: Sound<'_>, seconds: Option<u32>) -> Vec<OsString> {
++    // `file:` keeps a name that starts with a dash, or has a colon in it, a name
++    let named = |path: &std::ffi::OsStr| {
++        let mut url = OsString::from("file:");
++        url.push(path);
++        url
++    };
++    let mut args: Vec<OsString> = Vec::new();
++    let mut add = |more: &[&str]| args.extend(more.iter().map(OsString::from));
++    add(&["-hide_banner", "-nostdin", "-nostats", "-loglevel", "level+info", "-progress", "pipe:1", "-y"]);
++    add(&["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]);
++    // a disc's sound can start late in its file
++    add(&["-probesize", "100M", "-analyzeduration", "20M", "-fflags", "+genpts"]);
++    if let Some(seconds) = seconds {
++        add(&["-t", &seconds.to_string()]);
++    }
++    add(&["-i"]);
++    args.push(named(file.as_ref()));
++    let mut add = |more: &[&str]| args.extend(more.iter().map(OsString::from));
++    match picture {
++        Picture::None => {}
++        Picture::Copy => add(&["-map", "0:V:0?", "-c:v", "copy"]),
++        Picture::Encode(color) => {
++            // Motion JPEG is read as full-range BT.601, whatever its original is. FFmpeg takes untagged video for BT.601 too,
++            // where this app goes by its size: what it says is what is converted from.
++            let from = color.map_or_else(String::new, |c| {
++                let matrix = match c.matrix {
++                    Matrix::Bt601 => "bt601",
++                    Matrix::Bt709 => "bt709",
++                    Matrix::Bt2020Ncl => "bt2020",
++                };
++                format!("in_color_matrix={matrix}:in_range={}:", if c.range == Range::Full { "full" } else { "limited" })
++            });
++            // The first picture holds from zero: a copy of the picture alone would be read as starting with it, however long after the sound that is.
++            let filter = format!(
++                "scale={from}out_color_matrix=bt601:out_range=full:interl=-1,format=yuvj420p|yuvj422p|yuvj444p,setpts='if(N,PTS,min(PTS,0))'"
++            );
++            add(&["-map", "0:V:0?", "-c:v", "mjpeg", "-q:v", "2", "-vf", &filter]);
++        }
++    }
++    match sound {
++        Sound::All => add(&["-map", "0:a?"]),
++        Sound::Streams(streams) => streams.iter().for_each(|i| add(&["-map", &format!("0:a:{i}")])),
++    }
++    // silence where the sound starts late or breaks off, so that it stays beside the picture
++    add(&["-c:a", "pcm_s24le", "-af", "aresample=async=1:first_pts=0", "-f", "matroska"]);
++    args.push(named(out.as_os_str()));
++    args
++}
++
++fn each_line(from: Option<impl Read>, mut f: impl FnMut(&str)) {
++    let Some(from) = from else { return };
++    let mut from = BufReader::new(from);
++    let mut line = Vec::new();
++    // read as bytes: a line that isn't UTF-8 must not stop the reading, which would block FFmpeg on a full pipe
++    while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
++        f(String::from_utf8_lossy(&line).trim_end());
++        line.clear();
++    }
++}
++
++/// The length in `  Duration: 00:01:02.50, start: …`, FFmpeg's word on its input.
++pub(crate) fn duration_ms(line: &str) -> Option<u64> {
++    let mut parts = line.split_once("Duration: ")?.1.split(',').next()?.split(':');
++    let (h, m, s) = (parts.next()?.parse::<u64>().ok()?, parts.next()?.parse::<u64>().ok()?, parts.next()?.parse::<f64>().ok()?);
++    Some((h.checked_mul(3600)?.checked_add(m.checked_mul(60)?)?).checked_mul(1000)?.saturating_add((s * 1000.0) as u64))
++}
++
++/// Whether `name` is one this module gives its files: `<16 hex digits>.mkv`, or `<16 hex digits>.<process>.part`.
++pub(crate) fn ours(name: &str) -> bool {
++    let mut parts = name.split('.');
++    let hash = parts.next().is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
++    hash && match (parts.next(), parts.next(), parts.next()) {
++        (Some("mkv"), None, _) => true,
++        (Some(process), Some("part"), None) => !process.is_empty() && process.bytes().all(|b| b.is_ascii_digit()),
++        _ => false,
++    }
++}
++
++/// Bring the copies in `dir` down to `max` bytes, the ones not used for longest first, never `keep`; and
++/// remove what a process that died left half-written. Only this module's own files directly in `dir`, and
++/// none when it, or the media cache it is in, is a link.
++pub(crate) fn trim(dir: &Path, keep: Option<&Path>, max: u64, now: SystemTime) {
++    if !dir.parent().is_some_and(cleanable) || !cleanable(dir) {
++        return;
++    }
++    let Ok(entries) = std::fs::read_dir(dir) else { return };
++    let (mut copies, mut total) = (Vec::new(), 0u64);
++    for entry in entries.flatten() {
++        let Some(meta) = entry.metadata().ok().filter(|m| m.is_file()) else { continue };
++        let (path, name) = (entry.path(), entry.file_name());
++        let Some(name) = name.to_str().filter(|n| ours(n)) else { continue };
++        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
++        if name.ends_with(".mkv") {
++            total = total.saturating_add(meta.len());
++            copies.push((modified, path, meta.len()));
++        } else if now.duration_since(modified).is_ok_and(|age| age > ABANDONED) {
++            let _ = std::fs::remove_file(path);
++        }
++    }
++    copies.sort();
++    for (_, path, len) in copies {
++        if total <= max {
++            break;
++        }
++        if Some(path.as_path()) != keep && std::fs::remove_file(&path).is_ok() {
++            total -= len;
++        }
++    }
++}
++
++/// A file read with the copy of what it lacks here.
++struct Filled {
++    info: MediaInfo,
++    /// None when the file doesn't open at all.
++    original: Option<SharedSource>,
++    copy: SharedSource,
++    /// The picture is the copy's.
++    picture: bool,
++    /// The audio streams that are the copy's, in its order.
++    sound: Vec<usize>,
++}
++
++impl Filled {
++    fn new(original: Option<&SharedSource>, copy: SharedSource, size: u64) -> filmcraft_media::Result<Self> {
++        let made = copy.info();
++        let eight_bit = |v: &mut filmcraft_media::VideoStreamInfo| {
++            v.codec = format!("{} (8-bit copy)", v.codec.trim_end_matches(" (unsupported)"));
++            v.pixel_format.clone_from(&made.video.as_ref().map(|v| v.pixel_format.clone()).unwrap_or_default());
++            v.has_alpha = false;
++        };
++        let Some(original) = original else {
++            let mut info = made.clone();
++            info.container = "FFmpeg copy".into();
++            info.file_size = Some(size);
++            if let Some(v) = info.video.as_mut().filter(|v| v.codec == "Motion JPEG") {
++                eight_bit(v);
++            }
++            return Ok(Self { info, original: None, picture: true, sound: (0..made.audio_streams.len()).collect(), copy });
++        };
++        let (mut info, sound) = (original.info().clone(), silent(original.info()));
++        // made by a build that decoded less, or more
++        if made.audio_streams.len() != sound.len() || (made.has_video() && !info.has_video()) {
++            return Err(MediaError::Unsupported("it was made for another version".into()));
++        }
++        if let Some(v) = info.video.as_mut().filter(|_| made.has_video()) {
++            eight_bit(v);
++        }
++        for (i, a) in sound.iter().zip(&made.audio_streams) {
++            if let Some(stream) = info.audio_streams.get_mut(*i) {
++                let codec = stream.undecodable().unwrap_or_default().to_string();
++                *stream = filmcraft_media::AudioStreamInfo { codec: format!("{codec} (PCM copy)"), ..a.clone() };
++            }
++        }
++        Ok(Self { info, original: Some(original.clone()), picture: made.has_video(), sound, copy })
++    }
++
++    fn pictures(&self) -> &SharedSource {
++        self.original.as_ref().filter(|_| !self.picture).unwrap_or(&self.copy)
++    }
++
++    /// `frame` in the color space its original states: Motion JPEG frames say none of their own.
++    fn stated(&self, frame: Arc<VideoFrame>) -> Arc<VideoFrame> {
++        match &self.info.video {
++            Some(v) if self.picture && matches!(frame.data, PixelData::Rgba8(_)) => {
++                let mut frame = (*frame).clone();
++                frame.color = ColorInfo { range: Range::Full, ..v.color };
++                Arc::new(frame)
++            }
++            _ => frame,
++        }
++    }
++}
++
++impl MediaSource for Filled {
++    fn info(&self) -> &MediaInfo {
++        &self.info
++    }
++    fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
++        self.pictures().video_frame(req).map(|f| self.stated(f))
++    }
++    fn video_frame_unturned(&self, req: FrameRequest) -> filmcraft_media::Result<(Arc<VideoFrame>, u8)> {
++        self.pictures().video_frame_unturned(req).map(|(f, turns)| (self.stated(f), turns))
++    }
++    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
++        self.audio_stream(0, start, frames, sample_rate)
++    }
++    fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
++        match (self.sound.iter().position(|s| *s == stream), &self.original) {
++            (Some(j), _) => self.copy.audio_stream(j, start, frames, sample_rate),
++            (None, Some(original)) => original.audio_stream(stream, start, frames, sample_rate),
++            (None, None) => Err(MediaError::NoStream("audio")),
++        }
++    }
++    fn reel(&self) -> Option<String> {
++        self.original.as_ref().and_then(|o| o.reel())
++    }
++}
++
++/// Take the FFmpeg the environment names, with its copies in the media cache `cache`.
++pub(crate) fn configure(s: &Session, cache: &Path) {
++    let dir = cache.join("ffmpeg-cache");
++    if s.media.bridge().is_some_and(|b| b.dir == dir) {
++        return;
++    }
++    let ffmpeg = std::env::var_os(FFMPEG_ENV).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
++    trim(&dir, None, MAX_BYTES, SystemTime::now());
++    s.media.set_bridge(ffmpeg.map(|ffmpeg| Arc::new(Bridge::new(ffmpeg, dir))));
++}
++
++/// Whether a copy of the file at `path` is on its way, tried again if it failed before. Without an FFmpeg
++/// the interface tells where to get one, after `reason`.
++pub(crate) fn on_its_way(s: &mut Session, path: &str, reason: String) -> bool {
++    match s.media.bridge() {
++        Some(bridge) => bridge.want_again(path),
++        None => {
++            s.events.push(Event::Ffmpeg(Notice::Missing { reason }));
++            false
++        }
++    }
++}
++
++/// Import the file at `path`, which didn't import, into `bin` once its copy is there; false when no copy
++/// is going to be.
++pub(crate) fn import_when_ready(s: &mut Session, path: &str, bin: Option<BinId>) -> bool {
++    // a file that opens was refused for what it is, not for want of a reader
++    let Err(MediaError::Unsupported(reason)) = s.media.open_file(path, &*s.services) else { return false };
++    if !filmcraft_media::is_movie_or_sound(Path::new(path)) || !on_its_way(s, path, reason) {
++        return false;
++    }
++    let Some(copy) = s.media.bridge().and_then(|b| b.copy_now(path)) else { return false };
++    s.copies.imports.push(PendingImport { path: path.to_string(), copy, bin, epoch: s.document_epoch });
++    true
++}
++
++/// Use the copies whose jobs ended, and start the jobs asked for since. Called on every frame.
++pub(crate) fn poll(s: &mut Session) {
++    let Some(bridge) = s.media.bridge() else { return };
++    let finished = |s: &Session, id: u64| s.jobs.iter().find(|j| j.id == id).is_none_or(|j| j.progress.finished.load(Ordering::Acquire));
++    while let Some(i) = s.copies.jobs.iter().position(|p| finished(s, p.job)) {
++        let done = s.copies.jobs.remove(i);
++        land(s, &bridge, &done);
++    }
++    let waiting = std::mem::take(&mut bridge.asked().waiting);
++    for (file, copy) in waiting {
++        start(s, &bridge, file, copy);
++    }
++}
++
++/// A job ended: its copy stands in for the items' file, and the imports waiting for it go on.
++fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
++    let made = bridge.settle(&done.copy);
++    let name = crate::media_pool::file_name(&done.file);
++    let result = s.jobs.iter().find(|j| j.id == done.job).and_then(|j| j.result.lock().unwrap_or_else(PoisonError::into_inner).clone());
++    let (imports, others): (Vec<_>, Vec<_>) = std::mem::take(&mut s.copies.imports).into_iter().partition(|i| i.copy == done.copy);
++    s.copies.imports = others;
++    if !made {
++        match result {
++            Some(Err(e)) if e == "cancelled" => {}
++            Some(Err(e)) => s.error_toast("ffmpeg", format!("{name}: {e}")),
++            _ => s.error_toast("ffmpeg", format!("{name}: the copy was not made")),
++        }
++        return;
++    }
++    // whatever project is open now
++    let files = crate::media_watch::media_files(&s.project, &s.media);
++    let of_this = files.into_iter().filter(|(_, file)| bridge.copy_now(file).as_ref() == Some(&done.copy));
++    s.read_again(of_this.filter_map(|(path, file)| Some((path, s.services.file_stamp(&file).ok()??))).collect());
++    let epoch = s.document_epoch;
++    for import in imports.into_iter().filter(|i| i.epoch == epoch) {
++        let bin = import.bin.filter(|b| s.project.root.find_bin(*b).is_some());
++        if let Err(e) = crate::commands::import_converted(s, import.path, bin) {
++            s.error_toast("file.import", e.to_string());
++        }
++    }
++    let eight_bit = matches!(&result, Some(Ok(r)) if r.warnings.iter().any(|w| w == EIGHT_BIT));
++    s.events.push(Event::Ffmpeg(Notice::Ready { name, eight_bit }));
++}
++
++fn start(s: &mut Session, bridge: &Arc<Bridge>, file: String, copy: PathBuf) {
++    let id = s.next_job_id();
++    let name = crate::media_pool::file_name(&file);
++    let job = crate::Job::new(id, JOB_LABEL.into(), crate::JobKind::Other);
++    *job.progress.status.lock().unwrap_or_else(PoisonError::into_inner) = name.clone();
++    let (progress, result, openers) = (job.progress.clone(), job.result.clone(), s.media.openers.read().unwrap_or_else(PoisonError::into_inner).clone());
++    let (work, waiting) = ((bridge.clone(), file.clone(), copy.clone()), progress.clone());
++    let run = crate::export_tools::guard_job(progress.clone(), result.clone(), move || {
++        let (bridge, file, copy) = work;
++        let made = bridge.convert(&file, &copy, &openers, &progress);
++        *progress.error.lock().unwrap_or_else(PoisonError::into_inner) = made.as_ref().err().cloned();
++        // the result first: whoever sees the job finished finds it
++        *result.lock().unwrap_or_else(PoisonError::into_inner) = Some(made);
++        progress.finished.store(true, Ordering::Release);
++    });
++    #[cfg(not(target_arch = "wasm32"))]
++    let ticket = crate::media_queue::MEDIA_JOBS.ticket();
++    let run = move || {
++        // a job cancelled as it waits goes on to its own look at the cancel
++        #[cfg(not(target_arch = "wasm32"))]
++        ticket.wait(&waiting.cancel);
++        #[cfg(target_arch = "wasm32")]
++        let _ = &waiting;
++        run();
++        #[cfg(not(target_arch = "wasm32"))]
++        drop(ticket);
++    };
++    s.jobs.push(job);
++    s.copies.jobs.push(PendingCopy { job: id, file, copy });
++    // a thread that can't start fails the job, which the next poll reports
++    if crate::export_tools::spawn_job(s, id, "filmcraft-ffmpeg", run).is_ok() {
++        s.events.push(Event::Ffmpeg(Notice::Converting { name }));
++    }
++}
++
++/// End the copies under way with the session: FFmpeg would go on writing after the app is gone.
++pub(crate) fn stop(s: &Session) {
++    let ids: Vec<u64> = s.copies.jobs.iter().map(|p| p.job).collect();
++    let jobs: Vec<&crate::Job> = s.jobs.iter().filter(|j| ids.contains(&j.id)).collect();
++    jobs.iter().for_each(|j| j.progress.cancel.store(true, Ordering::Relaxed));
++    let t0 = web_time::Instant::now();
++    while jobs.iter().any(|j| !j.progress.finished.load(Ordering::Acquire)) && t0.elapsed() < Duration::from_secs(3) {
++        std::thread::sleep(Duration::from_millis(20));
++    }
++}
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2e97150efccca8e45fdd3971f2e26e9ed0a2d6d
+--- /dev/null
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -0,0 +1,420 @@
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::sync::atomic::Ordering;
++use std::time::{Duration, SystemTime};
++
++use filmcraft_color::{ColorInfo, Range, Transfer};
++use filmcraft_media::{FrameRequest, SharedSource};
++use filmcraft_project::{FileStamp, ItemId};
++use filmcraft_time::Tick;
++use serde_json::json;
++
++use crate::ffmpeg_bridge::{Bridge, Notice, Picture, Sound, arguments, duration_ms, ours, poll, trim};
++use crate::media_test_util::tmp_dir;
++use crate::{Event, Session};
++
++fn strings(args: &[std::ffi::OsString]) -> Vec<String> {
++    args.iter().map(|a| a.to_str().unwrap().to_string()).collect()
++}
++
++fn after<'a>(args: &'a [String], option: &str) -> Vec<&'a str> {
++    args.windows(2).filter(|w| w[0] == option).map(|w| w[1].as_str()).collect()
++}
++
++/// A file's name is one argument and never an option, and FFmpeg may read nothing but that file.
++#[test]
++fn arguments_name_one_local_file() {
++    let input = r"C:\영상 모음\-y a'b;c.ts";
++    let args = strings(&arguments(input, Path::new("out.part"), Picture::Copy, Sound::All, Some(10)));
++    let at = args.iter().position(|a| a == "-i").unwrap();
++    assert_eq!(args[at + 1], format!("file:{input}"));
++    assert_eq!(args.last().unwrap(), "file:out.part");
++    // options of the input, so before it
++    for (option, value) in [("-protocol_whitelist", "file"), ("-t", "10")] {
++        let i = args.iter().position(|a| a == option).unwrap();
++        assert!(i < at && args[i + 1] == value, "{args:?}");
++    }
++    assert!(args.contains(&"-nostdin".to_string()));
++    let demuxers: Vec<&str> = after(&args, "-format_whitelist")[0].split(',').collect();
++    for playlist in ["hls", "concat", "dash", "sdp", "image2", "lavfi"] {
++        assert!(!demuxers.contains(&playlist), "{playlist}");
++    }
++}
++
++#[test]
++fn arguments_ask_for_what_is_missing() {
++    let args = |picture, sound: Sound<'_>| strings(&arguments("/a.mkv", Path::new("/o"), picture, sound, None));
++    let a = args(Picture::None, Sound::Streams(&[1, 3]));
++    assert_eq!(after(&a, "-map"), ["0:a:1", "0:a:3"]);
++    assert!(!a.iter().any(|a| a == "-c:v" || a == "-t"));
++    let a = args(Picture::Copy, Sound::All);
++    assert_eq!((after(&a, "-map"), after(&a, "-c:v")), (vec!["0:V:0?", "0:a?"], vec!["copy"]));
++    let a = args(Picture::Encode(Some(ColorInfo::REC709)), Sound::Streams(&[]));
++    assert_eq!((after(&a, "-map"), after(&a, "-c:v")), (vec!["0:V:0?"], vec!["mjpeg"]));
++    assert!(after(&a, "-vf")[0].starts_with("scale=in_color_matrix=bt709:in_range=limited:out_color_matrix=bt601"), "{a:?}");
++}
++
++/// A copy goes by its original's path, size and time, and has a name [`trim`] knows.
++#[test]
++fn a_copy_is_named_by_path_size_and_time() {
++    let b = Bridge::new("ffmpeg".into(), "/cache".into());
++    let stamp = |size, modified| FileStamp { size, modified };
++    let one = b.copy_of("/a/x.ts", stamp(10, 5));
++    assert_eq!(one, b.copy_of("/a/x.ts", stamp(10, 5)));
++    let others = [b.copy_of("/b/x.ts", stamp(10, 5)), b.copy_of("/a/x.ts", stamp(11, 5)), b.copy_of("/a/x.ts", stamp(10, 6))];
++    assert!(!others.contains(&one));
++    assert_eq!(one.parent(), Some(Path::new("/cache")));
++    assert!(ours(one.file_name().unwrap().to_str().unwrap()));
++    assert!(ours("0123456789abcdef.77.part"));
++    for name in ["movie.mkv", "0123456789abcdef.mkv.bak", "0123456789abcdef", "0123456789abcdeg.mkv", "0123456789abcdef.x.part", ".mkv"] {
++        assert!(!ours(name), "{name}");
++    }
++}
++
++/// The oldest copies go first, never the one just made, and nothing that isn't this module's.
++#[test]
++fn trimming_removes_only_old_copies() {
++    let dir = tmp_dir("ffmpeg-trim").join("ffmpeg-cache");
++    std::fs::create_dir_all(dir.join("00000000000000aa.mkv")).unwrap();
++    let now = SystemTime::now();
++    let write = |name: &str, hours: u64| {
++        let path = dir.join(name);
++        std::fs::write(&path, [0; 100]).unwrap();
++        std::fs::File::options().write(true).open(&path).unwrap().set_modified(now - Duration::from_secs(hours * 3600)).unwrap();
++        path
++    };
++    let (oldest, old, new) = (write("0000000000000001.mkv", 90), write("0000000000000002.mkv", 80), write("0000000000000003.mkv", 1));
++    let (dead, writing) = (write("0000000000000004.7.part", 30), write("0000000000000005.7.part", 1));
++    let theirs = [write("my film.mkv", 900), write("0000000000000006.mkv.txt", 900)];
++    let beside = dir.with_file_name("0000000000000007.mkv");
++    std::fs::write(&beside, [0; 100]).unwrap();
++    let left = |paths: &[&PathBuf]| paths.iter().map(|p| p.exists()).collect::<Vec<_>>();
++
++    trim(&dir, None, 300, now);
++    assert_eq!(left(&[&oldest, &old, &new, &dead, &writing]), [true, true, true, false, true]);
++    trim(&dir, Some(&oldest), 200, now);
++    assert_eq!(left(&[&oldest, &old, &new]), [true, false, true]);
++    trim(&dir, None, 0, now);
++    assert_eq!(left(&[&oldest, &new, &writing]), [false, false, true]);
++    assert_eq!(left(&[&theirs[0], &theirs[1], &beside, &dir.join("00000000000000aa.mkv")]), [true; 4]);
++}
++
++#[test]
++fn reads_the_length_ffmpeg_reports() {
++    assert_eq!(duration_ms("[info]   Duration: 01:02:03.50, start: 1.445400, bitrate: 382 kb/s"), Some(3_723_500));
++    assert_eq!(duration_ms("[info]   Duration: N/A, start: 0.0"), None);
++    assert_eq!(duration_ms("out_time_us=5"), None);
++}
++
++/// Without FFmpeg such a file is refused by name, as before, and the interface can say what would open it.
++#[test]
++fn without_ffmpeg_a_file_is_refused_by_name() {
++    let path = tmp_dir("ffmpeg-none").join("clip.ts");
++    std::fs::write(&path, [0x47; 1000]).unwrap();
++    let mut s = Session::default();
++    let e = s.execute("file.import", json!({"paths": [path.to_string_lossy()]})).unwrap_err().to_string();
++    assert!(e.contains("clip.ts") && e.contains("MPEG transport stream"), "{e}");
++    let told = notices(&mut s);
++    assert!(matches!(&told[..], [Notice::Missing { reason }] if e.contains(reason.as_str())), "{told:?}");
++}
++
++const TAGS: &str = "colorspace=bt709:color_primaries=bt709:color_trc=bt709";
++
++struct Rig {
++    ffmpeg: PathBuf,
++    dir: PathBuf,
++}
++
++impl Rig {
++    /// None where there is no FFmpeg, which the test's output says.
++    fn new(name: &str) -> Option<Rig> {
++        let ffmpeg = filmcraft_testkit::oracle::ffmpeg_or_skip("ffmpeg_bridge")?;
++        Some(Rig { ffmpeg, dir: tmp_dir(name) })
++    }
++
++    /// `seconds` of a red picture and a tone, encoded with `args`.
++    fn make(&self, name: &str, rate: &str, seconds: u32, args: &[&str]) -> String {
++        let path = self.dir.join(name);
++        let ok = std::process::Command::new(&self.ffmpeg)
++            .args(["-y", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", &format!("color=c=0xc02040:size=320x180:rate={rate}:duration={seconds},format=gbrp")])
++            .args(["-f", "lavfi", "-i", &format!("sine=440:duration={seconds}:sample_rate=48000")])
++            .args(["-vf", &format!("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:{TAGS}")])
++            .args(args)
++            .arg(&path)
++            .status()
++            .unwrap()
++            .success();
++        assert!(ok, "{name}");
++        path.to_string_lossy().into_owned()
++    }
++
++    fn cache(&self) -> PathBuf {
++        self.dir.join("cache").join("ffmpeg-cache")
++    }
++
++    fn copies(&self) -> Vec<PathBuf> {
++        std::fs::read_dir(self.cache()).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default()
++    }
++
++    fn session(&self) -> Session {
++        let s = Session::default();
++        self.attach(&s);
++        s
++    }
++
++    fn attach(&self, s: &Session) {
++        s.media.set_bridge(Some(Arc::new(Bridge::new(self.ffmpeg.clone(), self.cache()))));
++    }
++}
++
++impl Drop for Rig {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.dir);
++    }
++}
++
++fn run_jobs(s: &mut Session) {
++    let t0 = std::time::Instant::now();
++    loop {
++        poll(s);
++        if s.copies.jobs.is_empty() {
++            return;
++        }
++        assert!(t0.elapsed() < Duration::from_secs(120), "a copy is taking too long");
++        std::thread::sleep(Duration::from_millis(20));
++    }
++}
++
++fn notices(s: &mut Session) -> Vec<Notice> {
++    s.drain_events().into_iter().filter_map(|e| if let Event::Ffmpeg(n) = e { Some(n) } else { None }).collect()
++}
++
++fn toasts(s: &mut Session) -> Vec<String> {
++    s.drain_events().into_iter().filter_map(|e| if let Event::Toast { message, .. } = e { Some(message) } else { None }).collect()
++}
++
++fn only_item(s: &Session) -> ItemId {
++    let items: Vec<ItemId> = s.project.items.values().filter(|i| i.as_media().is_some()).map(|i| i.id).collect();
++    assert_eq!(items.len(), 1);
++    items[0]
++}
++
++fn source(s: &Session, item: ItemId) -> SharedSource {
++    s.media.source_for(&s.project, item, &*s.services).unwrap()
++}
++
++/// The picture halfway in is the red the file was made of, as its color space says.
++fn assert_red(src: &SharedSource) {
++    let f = src.video_frame(FrameRequest::full(Tick(src.info().duration.0 / 2))).unwrap();
++    let px = f.to_rgba8();
++    let mid = (90 * 320 + 160) * 4;
++    for (got, want) in px[mid..mid + 3].iter().zip([0xc0_u8, 0x20, 0x40]) {
++        assert!(got.abs_diff(want) <= 6, "{:?}", &px[mid..mid + 4]);
++    }
++}
++
++fn assert_tone(src: &SharedSource) {
++    let peak = src.audio(48_000, 4_800, 48_000).unwrap().channels.iter().flatten().fold(0.0_f32, |m, x| m.max(x.abs()));
++    assert!((0.05..0.5).contains(&peak), "{peak}");
++}
++
++/// The three ways a copy stands in: for a file with no reader (a transport stream), for a picture and a sound without
++/// decoders in one that opens (VP9 + Opus), and for the picture alone (ProRes + PCM). Every frame is there, the length is the
++/// original's, and the project names only the original.
++#[test]
++fn files_ffmpeg_can_read_come_in() {
++    let Some(rig) = Rig::new("ffmpeg-import") else { return };
++    let cases: [(&str, &str, i64, &[&str]); 3] = [
++        ("-한글 이름 1.ts", "30000/1001", 90, &["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]),
++        ("vp9 opus.mkv", "25", 75, &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-b:v", "500k", "-c:a", "libopus"]),
++        ("prores.mov", "24", 72, &["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s16le"]),
++    ];
++    for (name, rate, frames, args) in cases {
++        let path = rig.make(name, rate, 3, args);
++        let mut s = rig.session();
++        let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
++        assert_eq!(r["errors"], json!([]), "{name}: {r}");
++        if r["items"] == json!([]) {
++            assert_eq!(r["converting"], json!([path]), "{name}");
++        } else {
++            // it opens: the copy is asked for as soon as something shows it
++            let _ = source(&s, only_item(&s)).video_frame(FrameRequest::full(Tick::ZERO));
++        }
++        run_jobs(&mut s);
++        let told = notices(&mut s);
++        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: true }), "{name}: {told:?}");
++
++        let item = only_item(&s);
++        let src = source(&s, item);
++        let info = s.project.item(item).unwrap().as_media().unwrap().info.clone();
++        let video = info.video.clone().unwrap();
++        assert!(video.codec.contains("8-bit copy"), "{name}: {}", video.codec);
++        assert_eq!((video.width, video.height), (320, 180), "{name}");
++        let count = info.duration.seconds() * video.frame_rate.as_f64();
++        assert!((count - frames as f64).abs() < 1.5, "{name}: {count} frames");
++        assert!(info.audio_streams.len() == 1 && info.audio_streams[0].undecodable().is_none(), "{name}: {info:?}");
++        assert!(s.media.offline_status(item).is_none(), "{name}");
++        assert_red(&src);
++        assert_tone(&src);
++
++        // the project names the original only, and its copy is made again when the cache is gone
++        let saved = rig.dir.join("p.fcproj").to_string_lossy().into_owned();
++        s.execute("file.saveAs", json!({"path": saved})).unwrap();
++        let text = String::from_utf8_lossy(&std::fs::read(&saved).unwrap()).into_owned();
++        assert!(text.contains(name) && !text.contains("ffmpeg-cache"), "{name}");
++        drop(src);
++        for copy in rig.copies() {
++            std::fs::remove_file(copy).unwrap();
++        }
++        let mut s = rig.session();
++        s.execute("file.open", json!({"path": saved})).unwrap();
++        assert!(s.media.converts(), "a project opened keeps the bridge");
++        let item = only_item(&s);
++        let _ = source(&s, item).video_frame(FrameRequest::full(Tick::ZERO));
++        run_jobs(&mut s);
++        assert!(!s.is_dirty(), "{name}");
++        assert_red(&source(&s, item));
++        assert_eq!(rig.copies().len(), 1, "{name}");
++        rig.copies().iter().for_each(|c| std::fs::remove_file(c).unwrap());
++    }
++}
++
++/// A picture this app decodes is taken over as it is, and undo takes the import back in one step.
++#[test]
++fn a_picture_that_decodes_is_not_encoded_again() {
++    let Some(rig) = Rig::new("ffmpeg-copy") else { return };
++    let path = rig.make("clip.asf", "25", 2, &["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-c:a", "wmav2"]);
++    let mut s = rig.session();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    run_jobs(&mut s);
++    assert!(notices(&mut s).contains(&Notice::Ready { name: "clip.asf".into(), eight_bit: false }));
++    assert_tone(&source(&s, only_item(&s)));
++    s.execute("edit.undo", json!({})).unwrap();
++    assert!(s.project.items.values().all(|i| i.as_media().is_none()));
++}
++
++/// A picture that starts after the sound stays beside it, also in a copy without the sound.
++#[test]
++fn a_late_picture_stays_late() {
++    let Some(rig) = Rig::new("ffmpeg-late") else { return };
++    // red for a second, then black, all of it a second later than the sound
++    let late = "scale=out_color_matrix=bt709:out_range=tv,format=yuv422p10le,drawbox=t=fill:color=black:enable='gte(t,1)',setpts=PTS+1/TB";
++    let path = rig.make("late.mov", "25", 3, &["-vf", late, "-c:v", "prores_ks", "-c:a", "pcm_s16le"]);
++    let mut s = rig.session();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    let item = only_item(&s);
++    let _ = source(&s, item).video_frame(FrameRequest::full(Tick::ZERO));
++    run_jobs(&mut s);
++    let src = source(&s, item);
++    let red = |ms| src.video_frame(FrameRequest::full(Tick::from_rational(ms, 1, 1000))).unwrap().to_rgba8()[(90 * 320 + 160) * 4];
++    assert!(red(1_500) > 150 && red(2_500) < 50, "{} {}", red(1_500), red(2_500));
++}
++
++/// The HDR of a file that doesn't open is told from its copy.
++#[test]
++fn a_transport_stream_keeps_its_transfer() {
++    let Some(rig) = Rig::new("ffmpeg-hlg") else { return };
++    let hlg = "format=yuv420p,setparams=range=tv:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc";
++    let path = rig.make("hlg.ts", "25", 2, &["-vf", hlg, "-c:v", "mpeg2video", "-c:a", "ac3"]);
++    let mut s = rig.session();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    run_jobs(&mut s);
++    let frame = source(&s, only_item(&s)).video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++    assert_eq!((frame.color.transfer, frame.color.range), (Transfer::Hlg, Range::Full));
++}
++
++/// FFmpeg ending well without having written anything is a failure.
++#[test]
++fn an_empty_result_is_an_error() {
++    let dir = tmp_dir("ffmpeg-empty");
++    let path = dir.join("clip.ts");
++    std::fs::write(&path, [0x47; 1000]).unwrap();
++    // a program that takes any arguments and does nothing
++    let idle = if cfg!(windows) { r"C:\Windows\System32\cmd.exe" } else { "/usr/bin/true" };
++    let mut s = Session::default();
++    s.media.set_bridge(Some(Arc::new(Bridge::new(idle.into(), dir.join("cache").join("ffmpeg-cache")))));
++    s.execute("file.import", json!({"paths": [path.to_string_lossy()]})).unwrap();
++    run_jobs(&mut s);
++    assert_eq!(toasts(&mut s), ["clip.ts: FFmpeg wrote nothing"]);
++    assert_eq!(std::fs::read_dir(dir.join("cache").join("ffmpeg-cache")).unwrap().count(), 0);
++    let _ = std::fs::remove_dir_all(dir);
++}
++
++/// A file whose sound alone has no decoder keeps its own picture, and comes in at once.
++#[test]
++fn a_sound_alone_is_read_from_a_copy() {
++    let Some(rig) = Rig::new("ffmpeg-sound") else { return };
++    let path = rig.make("ac3.mkv", "25", 2, &["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-c:a", "ac3"]);
++    let mut s = rig.session();
++    let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
++    assert!(r["errors"] == json!([]) && r["items"].as_array().unwrap().len() == 1, "{r}");
++    let item = only_item(&s);
++    let info = |s: &Session| s.project.item(item).unwrap().as_media().unwrap().info.clone();
++    assert_eq!(info(&s).audio_streams[0].undecodable(), Some("AC-3"));
++    run_jobs(&mut s);
++    assert_eq!((info(&s).audio_streams[0].codec.as_str(), info(&s).video.unwrap().codec.as_str()), ("AC-3 (PCM copy)", "Motion JPEG"));
++    assert!(notices(&mut s).contains(&Notice::Ready { name: "ac3.mkv".into(), eight_bit: false }));
++    assert_tone(&source(&s, item));
++    let copy = filmcraft_media::reader::FileReader::open(&rig.copies()[0]).unwrap();
++    let copy = filmcraft_media::reader::open_reader("copy", Arc::new(copy), &filmcraft_codecs::reader_openers(), &[]).unwrap();
++    assert!(!copy.info().has_video(), "only what is missing is copied");
++}
++
++/// A file FFmpeg can't read either is said once and left alone; a moved original is converted for its new place.
++#[test]
++fn failures_are_told_once_and_a_moved_file_links_again() {
++    let Some(rig) = Rig::new("ffmpeg-fail") else { return };
++    let junk = rig.dir.join("junk.ts");
++    std::fs::write(&junk, [0x5a; 50_000]).unwrap();
++    // a playlist by another name must not lead FFmpeg to the file it names
++    let list = rig.dir.join("list.ts");
++    let ts = rig.make("a.ts", "25", 2, &["-c:v", "mpeg2video", "-c:a", "ac3"]);
++    std::fs::write(&list, "ffconcat version 1.0\nfile 'a.ts'\n").unwrap();
++    let mut s = rig.session();
++    for path in [&junk, &list] {
++        s.execute("file.import", json!({"paths": [path.to_string_lossy()]})).unwrap();
++        run_jobs(&mut s);
++        let told = toasts(&mut s);
++        assert!(told.len() == 1 && told[0].contains("FFmpeg"), "{told:?}");
++        assert!(rig.copies().is_empty());
++        let bridge = s.media.bridge().unwrap();
++        assert!(!bridge.want(&path.to_string_lossy()), "not again on its own");
++    }
++
++    s.execute("file.import", json!({"paths": [ts]})).unwrap();
++    run_jobs(&mut s);
++    let item = only_item(&s);
++    let moved = rig.dir.join("moved").join("a.ts");
++    std::fs::create_dir(moved.parent().unwrap()).unwrap();
++    std::fs::rename(&ts, &moved).unwrap();
++    let link = json!({"item": item.0, "path": moved.to_string_lossy()});
++    let e = s.execute("media.relink", link.clone()).unwrap_err().to_string();
++    assert!(e.contains("link it again"), "{e}");
++    run_jobs(&mut s);
++    s.execute("media.relink", link).unwrap();
++    assert_red(&source(&s, item));
++}
++
++#[test]
++fn cancelling_leaves_nothing_behind() {
++    let Some(rig) = Rig::new("ffmpeg-cancel") else { return };
++    let path = rig.make("long.mpg", "25", 600, &["-c:v", "mpeg2video", "-c:a", "mp2"]);
++    let mut s = rig.session();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    poll(&mut s);
++    let job = s.jobs.last().unwrap();
++    let (progress, result) = (job.progress.clone(), job.result.clone());
++    let t0 = std::time::Instant::now();
++    while progress.done.load(Ordering::Relaxed) == 0 && !progress.finished.load(Ordering::Acquire) {
++        assert!(t0.elapsed() < Duration::from_secs(60));
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    assert!(progress.total.load(Ordering::Relaxed) > 590_000, "the length FFmpeg reports is the job's");
++    crate::ffmpeg_bridge::stop(&s);
++    assert!(progress.finished.load(Ordering::Acquire), "stopping waits for the job");
++    assert_eq!(result.lock().unwrap().clone().unwrap().unwrap_err(), "cancelled");
++    run_jobs(&mut s);
++    assert!(rig.copies().is_empty(), "{:?}", rig.copies());
++    assert!(toasts(&mut s).is_empty(), "a cancel is no failure");
++    assert!(s.project.items.values().all(|i| i.as_media().is_none()));
++}
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index e972df31c29b0292f97c7f713531ddaeefeeebd8..8c5d9bec4722066f1153f117bc4aadcb25910460 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -21,6 +21,7 @@ pub mod doc_path;
+ pub mod dolby_vision;
+ pub mod essential_sound;
+ pub mod export_tools;
++pub mod ffmpeg_bridge;
+ #[cfg(not(target_arch = "wasm32"))]
+ mod folder_edit;
+ #[cfg(not(target_arch = "wasm32"))]
+@@ -655,6 +656,8 @@ pub enum Event {
+     CueSource(ItemId),
+     /// Show this item in the Project panel (Reveal in Project).
+     RevealInProject(ItemId),
++    /// A file that FFmpeg opens, or would.
++    Ffmpeg(ffmpeg_bridge::Notice),
+ }
+ 
+ pub struct Session {
+@@ -720,6 +723,8 @@ pub struct Session {
+     pub offline: relink::OfflineState,
+     /// Proxy / ingest / project-manager jobs whose results still have to be applied to the project.
+     pub media_jobs: Vec<proxies::PendingJob>,
++    /// Copies the user's FFmpeg is making of files this build can't read.
++    pub(crate) copies: ffmpeg_bridge::Work,
+     /// Mask tracking jobs whose keyframes are still being written.
+     pub mask_jobs: Vec<masks::PendingTrack>,
+     /// Scene Edit Detection jobs whose results are applied when they finish.
+@@ -909,6 +914,7 @@ impl Session {
+             shortcuts: shortcuts::Shortcuts::new(),
+             offline: Default::default(),
+             media_jobs: Vec::new(),
++            copies: Default::default(),
+             mask_jobs: Vec::new(),
+             scene_jobs: Vec::new(),
+             stabilizer_jobs: Vec::new(),
+@@ -986,6 +992,7 @@ impl Session {
+     /// Clean shutdown: flush and stop the worker. Unsaved changes stay in the journal (offered on
+     /// the next launch); otherwise the session's journal directory is removed.
+     pub fn shutdown(&mut self) {
++        ffmpeg_bridge::stop(self);
+         self.sync_persistence();
+         if let Some(p) = self.persistence.take() {
+             p.close();
+@@ -1017,6 +1024,7 @@ impl Session {
+     /// results of finished proxy / ingest jobs, and the reads of files the pool opened anew.
+     pub fn poll_persistence(&mut self) {
+         proxies::poll(self);
++        ffmpeg_bridge::poll(self);
+         masks::poll(self);
+         scene_detect::poll(self);
+         stabilizer::poll(self);
+@@ -1911,6 +1919,8 @@ mod export_routing_tests;
+ #[cfg(test)]
+ mod export_tests;
+ #[cfg(test)]
++mod ffmpeg_bridge_tests;
++#[cfg(test)]
+ mod file_tests;
+ #[cfg(test)]
+ mod gap_selection_tests;
+diff --git a/crates/engine/src/media_browser.rs b/crates/engine/src/media_browser.rs
+index b3510220a889d0787634e3516e6e087873d1208d..da2479aafc40e62054a96f1e3fa8aafd9c58e361 100644
+--- a/crates/engine/src/media_browser.rs
++++ b/crates/engine/src/media_browser.rs
+@@ -266,8 +266,10 @@ pub fn kind_of(name: &str) -> Option<&'static str> {
+     let e = ext_of(name);
+     if filmcraft_media::VIDEO_EXTENSIONS.contains(&e.as_str()) {
+         Some("video")
+-    } else if filmcraft_media::AUDIO_EXTENSIONS.contains(&e.as_str()) {
++    } else if filmcraft_media::AUDIO_EXTENSIONS.contains(&e.as_str()) || matches!(e.as_str(), "opus" | "ac3" | "ec3" | "eac3" | "dts" | "wma") {
+         Some("audio")
++    } else if filmcraft_media::is_movie_or_sound(name.as_ref()) {
++        Some("video")
+     } else if filmcraft_media::STILL_EXTENSIONS.contains(&e.as_str()) {
+         Some("image")
+     } else if PROJECT_EXTENSIONS.contains(&e.as_str()) {
+@@ -303,6 +305,7 @@ pub fn extensions() -> Vec<&'static str> {
+         .chain(&PROJECT_EXTENSIONS)
+         .chain(&CAPTION_EXTENSIONS)
+         .copied()
++        .chain(filmcraft_media::converted_extensions())
+         .collect()
+ }
+ 
+diff --git a/crates/engine/src/media_pool.rs b/crates/engine/src/media_pool.rs
+index fa033fc6e724ea59151036f0502f74fde2e677dd..e338587ded08322c08e58e98e535949cf18e2302 100644
+--- a/crates/engine/src/media_pool.rs
++++ b/crates/engine/src/media_pool.rs
+@@ -48,6 +48,7 @@ use filmcraft_project::{FileRecord, FileStamp, ItemId, MediaClip, MediaRef, Proj
+ use filmcraft_render::offline::OfflineReason;
+ 
+ use crate::Services;
++use crate::ffmpeg_bridge::Bridge;
+ 
+ /// Why an item renders the offline slate, as last seen by the pool.
+ #[derive(Clone, Debug, PartialEq)]
+@@ -267,6 +268,8 @@ pub struct MediaPool {
+     /// [`Self::follow`]).
+     stored: RwLock<HashMap<String, Option<PathBuf>>>,
+     picture_content: Mutex<PictureContent>,
++    /// The user's FFmpeg, whose copies stand in for what this build can't read ([`crate::ffmpeg_bridge`]).
++    bridge: RwLock<Option<Arc<Bridge>>>,
+ }
+ 
+ impl Default for MediaPool {
+@@ -281,6 +284,7 @@ impl Default for MediaPool {
+             openers: RwLock::new(filmcraft_codecs::openers()),
+             stored: RwLock::default(),
+             picture_content: Mutex::default(),
++            bridge: RwLock::default(),
+         }
+     }
+ }
+@@ -395,7 +399,7 @@ pub fn image_sequence_frames(first: &str, services: &dyn Services) -> Result<Vec
+     }
+ }
+ 
+-fn file_name(path: &str) -> String {
++pub(crate) fn file_name(path: &str) -> String {
+     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+ }
+ 
+@@ -569,7 +573,12 @@ impl MediaPool {
+     /// without being taken into the cache binds to the generation its item had before it opened.
+     fn unsupported_as_slate(&self, item: ItemId, path: &str, src: SharedSource) -> (SharedSource, Arc<SourceState>, OfflineChange) {
+         let state = Arc::<SourceState>::default();
+-        let source = UnsupportedAsSlate::new(src, item, path, self.offline.clone(), Arc::downgrade(&self.sources), state.clone());
++        let bridge = self.bridge().zip(self.follow(path).ok());
++        if let Some((bridge, file)) = bridge.as_ref().filter(|_| src.info().audio_streams.iter().any(|a| a.undecodable().is_some())) {
++            bridge.want(file);
++        }
++        let mut source = UnsupportedAsSlate::new(src, item, path, self.offline.clone(), Arc::downgrade(&self.sources), state.clone());
++        source.bridge = bridge;
+         let offline = source.record();
+         (Arc::new(source), state, offline)
+     }
+@@ -734,22 +743,43 @@ impl MediaPool {
+     /// Open `input`, the file `path` as the host gives it.
+     pub(crate) fn open_input(&self, path: &str, input: Input) -> Result<SharedSource, MediaError> {
+         match input.bytes {
+-            Bytes::Reader(r) => {
+-                let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
+-                filmcraft_media::reader::open_reader(&file_name(path), r, &filmcraft_codecs::reader_openers(), &openers)
+-            }
++            Bytes::Reader(r) => self.open_within(path, r, u64::MAX),
+             Bytes::Whole(bytes) => self.open_bytes(&file_name(path), bytes),
+         }
+     }
+ 
++    /// Open the file `path` from its reader, a format without a streaming one read whole up to
++    /// `max_whole` bytes. Every file the pool opens in place opens here, so that the FFmpeg copy of
++    /// one this build can't read stands in for it wherever it is read.
++    fn open_within(&self, path: &str, reader: SharedReader, max_whole: u64) -> Result<SharedSource, MediaError> {
++        let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
++        let (name, stamp) = (file_name(path), reader.modified().map(|t| FileStamp::new(reader.len(), t)));
++        let opened = filmcraft_media::reader::open_reader_within(&name, reader, &filmcraft_codecs::reader_openers(), &openers, max_whole);
++        match self.bridge() {
++            Some(bridge) => bridge.fill(&name, path, stamp, opened, &openers),
++            None => opened,
++        }
++    }
++
++    pub(crate) fn bridge(&self) -> Option<Arc<Bridge>> {
++        self.bridge.read().unwrap_or_else(PoisonError::into_inner).clone()
++    }
++
++    pub(crate) fn set_bridge(&self, bridge: Option<Arc<Bridge>>) {
++        *self.bridge.write().unwrap_or_else(PoisonError::into_inner) = bridge;
++    }
++
++    /// Whether the user's FFmpeg converts what this build can't read.
++    pub fn converts(&self) -> bool {
++        self.bridge().is_some()
++    }
++
+     /// Open a file to look at it (Media Browser properties and thumbnails), not to import it: a
+     /// format without a streaming reader is read whole only up to [`PROBE_WHOLE_FILE_MAX`] bytes
+     /// (#157). Hosts without random-access readers open the file as [`Self::open_file`] does.
+     pub fn probe_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
+         let Some(r) = services.reader(path) else { return self.open_file(path, services) };
+-        let r = r.map_err(io_error)?;
+-        let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
+-        filmcraft_media::reader::open_reader_within(&file_name(path), r, &filmcraft_codecs::reader_openers(), &openers, PROBE_WHOLE_FILE_MAX)
++        self.open_within(path, r.map_err(io_error)?, PROBE_WHOLE_FILE_MAX)
+     }
+ 
+     /// Resolve (and cache) the source for a project item, using proxies when they are enabled.
+@@ -894,6 +924,9 @@ impl MediaPool {
+                     }
+                     Err(e) => {
+                         log::warn!("media offline: {path}: {e}");
++                        if let (MediaError::Unsupported(_), Some(bridge), Ok(file)) = (&e, self.bridge(), self.follow(path)) {
++                            bridge.want(&file);
++                        }
+                         let reason = if matches!(e, MediaError::Offline(_)) { OfflineReason::Missing } else { OfflineReason::Unreadable };
+                         (
+                             Arc::new(SlateSource::new(m.info.clone(), &file_name(path), reason)),
+@@ -996,9 +1029,7 @@ impl MediaPool {
+         // read before the file opens, as [`Self::open_copy`] does
+         let seen = self.generation_as_of(item, as_of);
+         let file = self.follow_media(path).ok()?;
+-        let reader = services.reader(&file)?.ok()?;
+-        let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
+-        let src = filmcraft_media::reader::open_reader_within(&file_name(&file), reader, &filmcraft_codecs::reader_openers(), &openers, 0).ok()?;
++        let src = self.open_within(&file, services.reader(&file)?.ok()?, 0).ok()?;
+         let (source, state, _) = self.unsupported_as_slate(item, path, src);
+         state.bound.store(seen, Ordering::Relaxed);
+         Some(OwnCopy { source, state })
+@@ -1237,6 +1268,8 @@ struct UnsupportedAsSlate {
+     /// there is no item left to record, though the frame still gets its slate.
+     sources: Weak<RwLock<Sources>>,
+     state: Arc<SourceState>,
++    /// The user's FFmpeg and the file it is asked to copy once a frame turns out not to decode.
++    bridge: Option<(Arc<Bridge>, String)>,
+ }
+ 
+ /// What a file's source ([`UnsupportedAsSlate`]) may say of its item, and what it shows itself. The
+@@ -1278,7 +1311,7 @@ impl UnsupportedAsSlate {
+     ) -> Self {
+         let slate = SlateSource::new(inner.info().clone(), &file_name(path), OfflineReason::Unreadable);
+         let refused = crate::dolby_vision::refusal(inner.info());
+-        Self { inner, slate, item, path: path.to_string(), refused, offline, sources, state }
++        Self { inner, slate, item, path: path.to_string(), refused, offline, sources, state, bridge: None }
+     }
+ 
+     /// The item's record for a picture that doesn't show, for the reason `why`.
+@@ -1301,7 +1334,13 @@ impl UnsupportedAsSlate {
+     /// writes nothing: its item belongs to no live pool. The source's own word on what it showed
+     /// ([`SourceState::shown`]) needs neither.
+     fn record_unreadable(&self, why: String) {
+-        self.state.shown.get_or_init(|| self.unreadable(why.clone()));
++        self.state.shown.get_or_init(|| {
++            // a copy of a picture refused for what it is would show it as wrong
++            if let Some((bridge, file)) = self.bridge.as_ref().filter(|_| self.refused.is_none()) {
++                bridge.want(file);
++            }
++            self.unreadable(why.clone())
++        });
+         let Some(sources) = self.sources.upgrade() else { return };
+         let sources = sources.read().unwrap_or_else(PoisonError::into_inner);
+         if sources.generation(self.item) != self.state.bound.load(Ordering::Relaxed) {
+diff --git a/crates/engine/src/media_watch.rs b/crates/engine/src/media_watch.rs
+index 8c573d971e90c8b687967ced4372d50aff716926..da64d961beb71acddc19a53c1f333a74471fd9ab 100644
+--- a/crates/engine/src/media_watch.rs
++++ b/crates/engine/src/media_watch.rs
+@@ -382,8 +382,14 @@ impl Session {
+                 self.media_stamps.insert(path, seen);
+             }
+         }
++        Ok(json!({"refreshed": self.read_again(changed).iter().map(|i| i.0).collect::<Vec<_>>()}))
++    }
++
++    /// Open the files at the paths `changed` again, with the stamps they were seen with, for every item on
++    /// them: what they read there now is something else. Returns the items refreshed.
++    pub(crate) fn read_again(&mut self, changed: BTreeMap<String, Stamp>) -> Vec<ItemId> {
+         if changed.is_empty() {
+-            return Ok(json!({"refreshed": []}));
++            return Vec::new();
+         }
+         let mut fresh = Vec::new();
+         // the read of each changed path: the record of an open that passed as media, or, for a
+@@ -418,7 +424,7 @@ impl Session {
+             }
+         }
+         if reads.is_empty() {
+-            return Ok(json!({"refreshed": []}));
++            return Vec::new();
+         }
+         let p = Arc::make_mut(&mut self.project);
+         let mut refreshed: Vec<ItemId> = Vec::new();
+@@ -442,7 +448,7 @@ impl Session {
+         // project imported or linked.
+         self.give_reads(reads);
+         self.bump_view();
+-        Ok(json!({"refreshed": refreshed.iter().map(|i| i.0).collect::<Vec<_>>()}))
++        refreshed
+     }
+ 
+     /// Read anew, on a background job, the files of `items` whose records a proxy needs read
+diff --git a/crates/engine/src/relink.rs b/crates/engine/src/relink.rs
+index 8ae8fbf0b1b7153c4777855097ce4a4fa829ed87..e6616850ebf3506a30e84c14f8b4ecf4b6807f87 100644
+--- a/crates/engine/src/relink.rs
++++ b/crates/engine/src/relink.rs
+@@ -318,7 +318,7 @@ pub fn check_candidate(s: &Session, item: ItemId, path: &str, o: &MatchOptions)
+                 c.info = Some(info);
+                 c.source = Some(src);
+             }
+-            Err(e) => c.problems.push(format!("can't open {path}: {e}")),
++            Err(e) => c.problems.push(format!("can't open {path}: {}", crate::ffmpeg_bridge::unlinkable(s, path, &e))),
+         }
+     }
+     c.ok = c.problems.is_empty();
+@@ -595,7 +595,7 @@ pub fn relink(s: &mut Session, p: &Value) -> Result<Value> {
+             .media
+             .open_file_recorded(&path, &*s.services, crate::media_pool::Identify::IfReadable)
+             .and_then(|(src, record)| Ok((crate::dolby_vision::showable(src)?, record)))
+-            .map_err(|e| EngineError::Other(format!("{path} can't be opened: {e}")))?;
++            .map_err(|e| EngineError::Other(format!("{path} can't be opened: {}", crate::ffmpeg_bridge::unlinkable(s, &path, &e))))?;
+         c.info = Some(src.info().clone());
+         c.source = Some(src);
+         c.record = Some(record);
+diff --git a/crates/engine/src/settings.rs b/crates/engine/src/settings.rs
+index f830724eaeecd49417f9703fbe3dbbaa46fdb5fb..fee6c96f7131b4f58a339d600264a80942625175 100644
+--- a/crates/engine/src/settings.rs
++++ b/crates/engine/src/settings.rs
+@@ -33,6 +33,7 @@ pub use labels::{
+     DEFAULT_LABEL_PRESET, LABEL_PRESETS_DIR, LabelColor, LabelDefaults, LabelPrefs, LabelPreset, LabelPresetNameError, PresetLabel, hex,
+     is_builtin_label_preset, is_shipped_label_name, label_id, label_preset_name_error, parse_hex,
+ };
++pub(crate) use media_cache::cleanable;
+ pub use media_cache::{CUSTOM_CACHE_FOLDER, cache_usage, clean, enforce_policy, media_cache_dir, previews_root};
+ pub use prefs::{
+     AppearancePrefs, AudioHardwarePrefs, ColorPrefs, DEFAULT_HIGHLIGHT, GeneralPrefs, GraphicsPrefs, LAST_SUITE_KEY, MediaAnalysisPrefs, MediaCachePrefs,
+diff --git a/crates/engine/src/settings/media_cache.rs b/crates/engine/src/settings/media_cache.rs
+index fc7dd9fc657413c51c02ff0327610576a8306588..e861666f8df667219317278735d9a63760378539 100644
+--- a/crates/engine/src/settings/media_cache.rs
++++ b/crates/engine/src/settings/media_cache.rs
+@@ -90,7 +90,7 @@ fn prune_empty_dirs_at(dir: &Path, keep: Option<&Path>, depth: usize) {
+ /// Whether `dir` may be cleaned: a real folder, not a symlink or junction to one. The cache
+ /// folder's name inside a custom location is known, so someone who can write to that location
+ /// could put a link there to a folder of the user's, and cleaning would delete what's in it.
+-fn cleanable(dir: &Path) -> bool {
++pub(crate) fn cleanable(dir: &Path) -> bool {
+     std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir())
+ }
+ 
+@@ -164,6 +164,7 @@ impl Session {
+         }
+         let keep = self.previews.dir();
+         enforce_policy(&dir, &self.prefs.media_cache, keep.as_deref(), std::time::SystemTime::now());
++        crate::ffmpeg_bridge::configure(self, &dir);
+     }
+ 
+     /// Note a project file as the most recent one (General ▸ At Startup ▸ Open Most Recent).
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 8507c1d8e51e4e1dae23bcabd0f24222898c5225..02ad1bfbe34566da8a7c7139a5b36e1638ebaa27 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -335,32 +335,64 @@ pub const STILL_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "ti
+ pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "wave", "bwf", "aif", "aiff", "mp3", "mp2", "m4a", "aac", "flac", "ogg"];
+ pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "avi", "mxf", "3gp", "y4m"];
+ 
++/// Movie and sound formats this build has no reader for, by extension: the user's FFmpeg makes a copy it can
++/// read, and without one they are refused by name.
++const CONVERTED: &[(&str, &str)] = &[
++    ("ts", "MPEG transport stream"),
++    ("mts", "MPEG transport stream"),
++    ("m2ts", "MPEG transport stream"),
++    ("m2t", "MPEG transport stream"),
++    ("mpg", "MPEG program stream"),
++    ("mpeg", "MPEG program stream"),
++    ("vob", "MPEG program stream"),
++    ("mod", "MPEG program stream"),
++    ("tod", "MPEG program stream"),
++    ("m2v", "MPEG video"),
++    ("m1v", "MPEG video"),
++    ("mpv", "MPEG video"),
++    ("apv", "APV"),
++    ("flv", "FLV"),
++    ("wmv", "ASF"),
++    ("asf", "ASF"),
++    ("wma", "ASF"),
++    ("opus", "Opus"),
++    ("ac3", "AC-3"),
++    ("ec3", "E-AC-3"),
++    ("eac3", "E-AC-3"),
++    ("dts", "DTS"),
++];
++
++/// The extensions of [`CONVERTED`], for the pickers.
++pub fn converted_extensions() -> impl Iterator<Item = &'static str> {
++    CONVERTED.iter().map(|(ext, _)| *ext)
++}
++
+ fn extension(name: &Path) -> String {
+     name.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+ }
+ 
+ pub fn is_importable(path: &Path) -> bool {
+     let ext = extension(path);
+-    STILL_EXTENSIONS.contains(&ext.as_str()) || AUDIO_EXTENSIONS.contains(&ext.as_str()) || VIDEO_EXTENSIONS.contains(&ext.as_str())
++    STILL_EXTENSIONS.contains(&ext.as_str()) || is_movie_or_sound(path)
++}
++
++/// Whether `path` names a movie or a sound file by its extension, [`CONVERTED`] included.
++pub fn is_movie_or_sound(path: &Path) -> bool {
++    let ext = extension(path);
++    AUDIO_EXTENSIONS.contains(&ext.as_str()) || VIDEO_EXTENSIONS.contains(&ext.as_str()) || unsupported_format(path).is_some()
+ }
+ 
+ /// Whether `path` names a media file by its extension, one this build opens or one it can only
+ /// name in its refusal. Such a file is read through a reader, never whole just to be refused.
+ pub fn is_media(path: &Path) -> bool {
+-    is_importable(path) || still::refused::EXTENSIONS.contains(&extension(path).as_str()) || unsupported_format(path).is_some()
++    is_importable(path) || still::refused::EXTENSIONS.contains(&extension(path).as_str())
+ }
+ 
+ /// The movie or sound format `name`'s extension says, when it is one this build does not open.
+ /// (Pictures of such formats are known by their first bytes: [`still::refused`].)
+ fn unsupported_format(name: &Path) -> Option<&'static str> {
+-    Some(match extension(name).as_str() {
+-        "ts" | "mts" | "m2ts" | "m2t" => "MPEG transport stream",
+-        "mpg" | "mpeg" | "vob" | "mod" | "tod" => "MPEG program stream",
+-        "m2v" | "m1v" | "mpv" => "MPEG video",
+-        "apv" => "APV",
+-        "opus" => "Opus",
+-        _ => return None,
+-    })
++    let ext = extension(name);
++    CONVERTED.iter().find(|(e, _)| *e == ext).map(|(_, format)| *format)
+ }
+ 
+ /// Why the file `name`, which no opener took, does not open.
+@@ -448,7 +480,7 @@ mod importable_tests {
+     }
+ 
+     /// A file of a format this build dropped is refused by that format's name, without being read
+-    /// whole, and no picker lists it.
++    /// whole. The pickers list it: the user's FFmpeg may make a copy to open.
+     #[test]
+     fn unsupported_extensions_are_named_not_unrecognised() {
+         struct HeadOnly;
+@@ -463,7 +495,7 @@ mod importable_tests {
+             }
+         }
+         for (name, format) in [("take.M2TS", "MPEG transport stream"), ("disc.vob", "MPEG program stream"), ("a.apv", "APV"), ("a.opus", "Opus")] {
+-            assert!(!is_importable(Path::new(name)) && is_media(Path::new(name)), "{name}");
++            assert!(is_importable(Path::new(name)) && is_media(Path::new(name)), "{name}");
+             let want = format!("unsupported media: {name}: {format} files are not supported in this version");
+             assert_eq!(reader::open_reader(name, Arc::new(HeadOnly), &[], &[]).err().expect(name).to_string(), want);
+             assert_eq!(open_bytes(name, Arc::from([0x47; 4]), &[]).err().expect(name).to_string(), want);
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 4e2a577b1ab9da3216fef669a1a1e0da66c14f58..f4031c69664bce3d949491f959fcd118a983c32d 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -431,11 +431,33 @@ impl FilmcraftApp {
+                 }
+                 filmcraft_engine::Event::RevealInProject(item) => self.reveal_in_project(item),
+                 filmcraft_engine::Event::Toast { message, .. } => self.status(message),
++                filmcraft_engine::Event::Ffmpeg(notice) => self.ffmpeg_status(notice),
+                 filmcraft_engine::Event::ProjectChanged { .. } => {}
+             }
+         }
+     }
+ 
++    fn ffmpeg_status(&mut self, notice: filmcraft_engine::ffmpeg_bridge::Notice) {
++        use filmcraft_engine::ffmpeg_bridge::Notice;
++        match notice {
++            // beside the refusals of the same import, once for all of them
++            Notice::Missing { reason } => {
++                if !self.ui.status.contains(&reason) {
++                    self.ui.status = reason;
++                }
++                let hint = tl!("Get FFmpeg in Gitpervisor and restart Filmvisor to open such files.");
++                if !self.ui.status.contains(hint) {
++                    self.ui.status = format!("{}. {hint}", self.ui.status.trim_end_matches('.'));
++                }
++            }
++            Notice::Converting { name } => self.status(tlf!("{name}: converting with FFmpeg. It opens once that is done.", name)),
++            Notice::Ready { name, eight_bit: false } => self.status(tlf!("{name}: read from a copy made with FFmpeg.", name)),
++            Notice::Ready { name, eight_bit: true } => {
++                self.status(tlf!("{name}: read from a copy made with FFmpeg. Its picture has 8 bits per channel and no transparency.", name));
++            }
++        }
++    }
++
+     /// Run one logic pass in order: retain the later UI clock, poll the native dialog, apply the
+     /// logic subsystems (meters and voice-over, the control channel, the commands the framework
+     /// fired), advance playback and poll jobs. Safe on hidden logic-only callbacks.
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 43e8602288fdaa9297b54cf2d0b5288f15664bb5..4e78f9d3f993dc9be70ab162562019908080d7f1 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -126,6 +126,7 @@ impl FilmcraftApp {
+                     .chain(&filmcraft_engine::interchange::EXTENSIONS)
+                     .chain(&["srt", "vtt", "scc", "prfpset", "fcproj"])
+                     .copied()
++                    .chain(filmcraft_media::converted_extensions())
+                     .collect();
+                 let bin = params.get("bin").cloned();
+                 let handle_bin = bin.clone();
+@@ -268,6 +269,23 @@ mod tests {
+         assert_eq!(app.take_pending_import(7), None, "taken once");
+     }
+ 
++    /// Files that would need FFmpeg are refused by name, all of them, and the way to open them is said once after that.
++    #[test]
++    fn a_refusal_for_want_of_ffmpeg_says_where_to_get_it() {
++        let _english = crate::i18n::English::hold();
++        let dir = tempfile::tempdir().unwrap();
++        let paths: Vec<std::path::PathBuf> = ["one.ts", "two.mpg"].iter().map(|n| dir.path().join(n)).collect();
++        paths.iter().for_each(|p| std::fs::write(p, [0x5a; 1000]).unwrap());
++        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default(), &egui::Context::default());
++        super::import_picked(&mut app, craft::host::Picked::Paths(paths), None);
++        app.logic_session_events();
++        let status = app.ui.status.clone();
++        for name in ["one.ts", "two.mpg", "MPEG transport stream", "MPEG program stream"] {
++            assert!(status.contains(name), "{status}");
++        }
++        assert_eq!(status.matches("Get FFmpeg in Gitpervisor").count(), 1, "{status}");
++    }
++
+     /// A Locate pick's relink hint belongs to the file that answers the pick: a file dropped while the pick is open
+     /// imports (its batch leaves the hint alone), and the answer relinks once.
+     #[test]
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index e86133fd54fea183d06dedd50f53f20098bf2960..cd8fbe385f9bad690815e34b56d8c001c8ef5eac 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -105,7 +105,9 @@ impl FilmcraftApp {
+                         .trailing(|ui, _| {
+                             let Some(job) = &job else { return };
+                             let fraction = job.progress.fraction().clamp(0.0, 1.0);
+-                            let verb = if matches!(job.kind, filmcraft_engine::JobKind::Preview | filmcraft_engine::JobKind::AudioPreview) {
++                            let verb = if matches!(job.kind, filmcraft_engine::JobKind::Preview | filmcraft_engine::JobKind::AudioPreview)
++                                || job.label == filmcraft_engine::ffmpeg_bridge::JOB_LABEL
++                            {
+                                 I18N.t(lang(), &job.label).to_string()
+                             } else if job.label.starts_with("Downloading ") {
+                                 // a speech model download (G19): it is not an export
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 52586e61941aeea263d8e2d69609a057a12faa1f..a1fcd5a5969ccb105b859e58934c8fc08f6c297c 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5027,3 +5027,8 @@
+ 	{from} to {to}	{from} ~ {to}
+ 	{name} low	{name} 최솟값
+ 	{name} high	{name} 최댓값
++	Convert with FFmpeg	FFmpeg로 변환
++	Get FFmpeg in Gitpervisor and restart Filmvisor to open such files.	Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하면 이런 파일을 열 수 있습니다.
++	{name}: converting with FFmpeg. It opens once that is done.	{name}: FFmpeg로 변환하는 중입니다. 끝나면 열립니다.
++	{name}: read from a copy made with FFmpeg.	{name}: FFmpeg로 만든 사본으로 읽습니다.
++	{name}: read from a copy made with FFmpeg. Its picture has 8 bits per channel and no transparency.	{name}: FFmpeg로 만든 사본으로 읽습니다. 그림은 채널당 8비트이고 투명도가 없습니다.
+diff --git a/crates/ui-egui/src/panels/media_dialogs.rs b/crates/ui-egui/src/panels/media_dialogs.rs
+index 83cbb364c2033d3db9e0013de1e493918845afa2..670b42763e9e2b02dc4983b9c33daaf3e709b61a 100644
+--- a/crates/ui-egui/src/panels/media_dialogs.rs
++++ b/crates/ui-egui/src/panels/media_dialogs.rs
+@@ -157,7 +157,8 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
+             let Some(item) = item else { return Some(Err("select a clip in the Project panel".into())) };
+             let command = id.to_string();
+             let epoch = app.session.document_epoch;
+-            let request = PickRequest::open("relink").filter(tl!("Media"), filmcraft_media::VIDEO_EXTENSIONS).by_reference();
++            let exts: Vec<&str> = filmcraft_media::VIDEO_EXTENSIONS.iter().copied().chain(filmcraft_media::converted_extensions()).collect();
++            let request = PickRequest::open("relink").filter(tl!("Media"), &exts).by_reference();
+             // The hint is set before `pick`: an answer that comes before it returns clears it, and a refusal (a pick is
+             // already open) puts back the hint of the pick that is open.
+             let previous = app.pending_relink.replace((command.clone(), json!({"item": item.0})));
+@@ -777,8 +778,13 @@ fn search(app: &mut FilmcraftApp, params: Value) -> Update {
+ 
+ /// Asks for the file of `params["item"]`: the answer reaches the dialog's `located` slot and `poll_link_media` relinks it.
+ fn locate(app: &mut FilmcraftApp, params: Value, located: Located) {
+-    let exts: Vec<&str> =
+-        filmcraft_media::VIDEO_EXTENSIONS.iter().chain(filmcraft_media::AUDIO_EXTENSIONS).chain(filmcraft_media::STILL_EXTENSIONS).copied().collect();
++    let exts: Vec<&str> = filmcraft_media::VIDEO_EXTENSIONS
++        .iter()
++        .chain(filmcraft_media::AUDIO_EXTENSIONS)
++        .chain(filmcraft_media::STILL_EXTENSIONS)
++        .copied()
++        .chain(filmcraft_media::converted_extensions())
++        .collect();
+     let request = PickRequest::open("relink").filter(tl!("Media"), &exts).by_reference();
+     let hint = params.clone();
+     // The hint is set before `pick`: an answer that comes before it returns clears it, and a refusal (a pick is already
+diff --git a/crates/ui-egui/src/panels/project_views.rs b/crates/ui-egui/src/panels/project_views.rs
+index db4f3ba6cd20509bdec0c8d3270e8ac02eca01aa..4ecd0fe17c1187643c193e0ae81418ff4135252d 100644
+--- a/crates/ui-egui/src/panels/project_views.rs
++++ b/crates/ui-egui/src/panels/project_views.rs
+@@ -272,7 +272,11 @@ pub fn media_badge(app: &FilmcraftApp, it: &filmcraft_project::ProjectItem) -> B
+         if st.reason == filmcraft_render::offline::OfflineReason::Unreadable {
+             b.unreadable = true;
+             b.offline_text = Some(tl!("Unreadable"));
++            let hint = !app.session.media.converts() && filmcraft_engine::ffmpeg_bridge::may_help(&st);
+             b.offline_reason = Some(st.error).filter(|e| !e.is_empty());
++            if let Some(reason) = b.offline_reason.as_mut().filter(|_| hint) {
++                *reason = format!("{reason}. {}", tl!("Get FFmpeg in Gitpervisor and restart Filmvisor to open such files."));
++            }
+         } else {
+             b.offline_text = Some(tl!("Media missing"));
+         }
+@@ -725,4 +729,24 @@ mod badge_tests {
+             assert_eq!(format!("{:?}", status(id)), format!("{:?}", status(media)), "subclip {id:?}");
+         }
+     }
++
++    /// A picture nothing here decodes says why on hover, and where to get what reads it.
++    #[test]
++    fn an_unreadable_picture_says_what_would_read_it() {
++        let _english = crate::i18n::English::hold();
++        let Some(ffmpeg) = filmcraft_testkit::oracle::ffmpeg_or_skip("media badge") else { return };
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("a.mov");
++        let source = ["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:size=64x64:duration=1", "-c:v", "prores_ks"];
++        assert!(std::process::Command::new(ffmpeg).args(source).arg(&path).status().unwrap().success());
++        let mut session = filmcraft_engine::Session::default();
++        let r = session.execute("file.import", json!({"paths": [path.to_string_lossy()]})).unwrap();
++        let item = ItemId(r["items"][0].as_u64().unwrap());
++        let shown = session.media.source_for(&session.project, item, &*session.services).unwrap();
++        let _ = shown.video_frame(filmcraft_media::FrameRequest::full(Tick::ZERO));
++        let app = FilmcraftApp::new(session, &egui::Context::default());
++        let badge = media_badge(&app, app.session.project.item(item).unwrap());
++        let why = badge.offline_reason.unwrap_or_default();
++        assert!(badge.unreadable && why.contains("ProRes") && why.contains("Get FFmpeg in Gitpervisor"), "{why}");
++    }
+ }
+diff --git a/crates/ui-egui/tests/it/media_ui.rs b/crates/ui-egui/tests/it/media_ui.rs
+index b5a191e37ba2f1e61c49f224842bb54a93571fcc..11be8947c0fcc3bcfa63019668dacb8a540e34f8 100644
+--- a/crates/ui-egui/tests/it/media_ui.rs
++++ b/crates/ui-egui/tests/it/media_ui.rs
+@@ -703,8 +703,8 @@ fn unreadable_badge_says_why_on_hover() {
+             d.frames(1);
+         }
+         assert_eq!(d.app().session.media.offline_status(id).map(|st| st.error).as_deref(), Some(why));
+-        // the tooltip is a node of its own, with the reason as its label
+-        let shown = |d: &Driver| d.harness.query_all_by_label(why).count();
++        // the tooltip is a node of its own, with the reason in its label (and, with no FFmpeg, where to get it)
++        let shown = |d: &Driver| d.harness.query_all_by_label_contains(why).count();
+         let before = shown(&d);
+         d.ok("ui.move", json!({"id": badge, "fx": 0.5, "fy": 0.5}));
+         for _ in 0..60 {
