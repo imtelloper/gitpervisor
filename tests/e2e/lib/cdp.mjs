@@ -166,15 +166,21 @@ class Cdp {
    * 페이로드는 커맨드에 따라 **ArrayBuffer**(`Channel<tauri::ipc::Response>` = Raw — PTY 출력이
    * 그렇다, 태스크 63) 또는 숫자 배열(`Channel<Vec<u8>>`)로 온다. 양쪽을 모두 받는다.
    * `push(...arr)` 는 쓰지 않는다 — 64KB 청크면 인자 65,536개라 스택이 터진다.
+   *
+   * 메시지는 `index` 순으로 쌓는다(`@tauri-apps/api` 의 Channel 과 같다). 큰 메시지는 작은 것과 다른 길로 와서 늦게 도착할 수 있다 —
+   * 도착 순으로 쌓던 동안 부하가 걸리면 12 의 replay 첫 메시지가 뒤 출력에 밀려 앱과 무관하게 빨개졌다(2026-12-24).
    */
   async openChannel() {
     const slot = `__gpvChan_${++this._chanSeq}`;
     const rid = await this.eval(
-      `(()=>{ const k=${JSON.stringify(slot)}; window[k]=[];
+      `(()=>{ const k=${JSON.stringify(slot)}; window[k]=[]; const waiting=new Map(); let next=0;
          return window.__TAURI_INTERNALS__.transformCallback((m)=>{ try{
            const b=m&&m.message; if(b==null) return;
-           const a = b instanceof ArrayBuffer ? new Uint8Array(b) : b;
-           const out = window[k]; for(let i=0;i<a.length;i++) out.push(a[i]);
+           waiting.set(m.index, b instanceof ArrayBuffer ? new Uint8Array(b) : b);
+           for(; waiting.has(next); next++){
+             const a=waiting.get(next); waiting.delete(next);
+             const out = window[k]; for(let i=0;i<a.length;i++) out.push(a[i]);
+           }
          }catch(_){} }); })()`,
     );
     const drainBytes = async () =>

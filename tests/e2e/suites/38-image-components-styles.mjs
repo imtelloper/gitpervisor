@@ -700,12 +700,16 @@ export async function run({ cdp, report: r, fix, port }) {
       `v=${lib0.v} 색=${arr(lib0.colorStyles).length} 텍스트=${arr(lib0.textStyles).length} 효과=${arr(lib0.effectStyles).length} 컴포넌트=${arr(lib0.components).length} seeded=${lib0.seeded} 잔해정리=${cleaned.ok}`,
     );
 
-    if (process.platform === "win32" && process.env.APPDATA) {
-      // dev 빌드는 identifier 가 `.dev` 로 갈린다(CLAUDE.md) — 둘 다 본다.
-      const cands = [
-        join(process.env.APPDATA, "com.greathoon.gitpervisor.dev", "image-library.json"),
-        join(process.env.APPDATA, "com.greathoon.gitpervisor", "image-library.json"),
-      ];
+    const shardDataDir = process.env.GPV_E2E_DATA_DIR;
+    if (shardDataDir || (process.platform === "win32" && process.env.APPDATA)) {
+      // 샤드 앱은 자기 데이터 폴더(`GPV_DATA_DIR`)에 쓴다. 기본 폴더를 함께 보면 dev 앱 · 설치본이 남긴 파일로 초록이 될 수 있다.
+      // 드라이버 밖(떠 있는 dev 앱)에서는 identifier 가 `.dev` 로 갈린다(CLAUDE.md) — 둘 다 본다.
+      const cands = shardDataDir
+        ? [join(shardDataDir, "image-library.json")]
+        : [
+            join(process.env.APPDATA, "com.greathoon.gitpervisor.dev", "image-library.json"),
+            join(process.env.APPDATA, "com.greathoon.gitpervisor", "image-library.json"),
+          ];
       const hit = cands.find((p) => existsSync(p)) || null;
       let keyed = false;
       if (hit) {
