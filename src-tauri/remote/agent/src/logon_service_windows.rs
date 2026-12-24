@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Services::{
     SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
     SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
-use windows_sys::Win32::System::Threading::{ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject, INFINITE};
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject, INFINITE};
 
 use crate::input_relay_windows::{
     create_manual_reset_event, enable_token_privileges, open_this_process_token, raise_secure_attention_sequence, secure_attention_is_due, system32_dir, this_process_runs_as_system, wide_nul,
@@ -488,9 +488,17 @@ impl LogonServiceRuntime {
             }
             LogonServiceEvent::AgentFailed { number, error } => self.log.audit(LogonServiceAuditEvent::AgentLaunchFailed { number, error }),
             LogonServiceEvent::AgentExited { process_id } => {
-                if self.child.as_ref().is_some_and(|child| child.process_id == process_id) {
-                    self.child = None;
-                    self.log.line(&format!("logon-child {process_id} ended"));
+                if let Some(child) = self.child.take_if(|child| child.process_id == process_id) {
+                    // 종료 코드는 진단용이다 — 세션 정리로 걷힌 도우미와 스스로 끝난 도우미를 실기 로그에서 가르려고 싣는다(판정에는 쓰지 않는다)
+                    let mut exit_code = 0u32;
+                    // SAFETY: 끝난 도우미의 살아 있는 프로세스 핸들(CreateProcessAsUserW 가 준 전체 권한).
+                    let exit = if unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut exit_code) } != 0 {
+                        format!("exit code 0x{exit_code:08x}")
+                    } else {
+                        format!("exit code unreadable: {}", io::Error::last_os_error())
+                    };
+                    drop(child);
+                    self.log.line(&format!("logon-child {process_id} ended ({exit})"));
                 }
             }
             LogonServiceEvent::SecureAttentionRequested => self.raise_requested_secure_attention(),
