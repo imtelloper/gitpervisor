@@ -211,26 +211,42 @@ struct EncoderColumn {
 impl EncoderColumn {
     /// 1080p 한 장이 읽기 8MB · 쓰기 8MB 라 한 스레드로는 1ms 남짓이다 — 기둥의 인코더 스레드들로 줄 묶음씩 나눈다.
     /// `rows` 아래 줄은 그림에 있던 그대로 둔다. 아래 채움 줄은 마지막 줄까지 받았을 때만 다시 채운다.
-    fn store_bgra(&mut self, bgra: &[u8], size: ScreenStreamSize, rows: usize) {
+    /// `compare` 면 줄마다 그림에 있는 값과 견줘 처음 다른 곳부터만 쓰고, 그림이 바뀐 블록 줄(`look`)을 돌려준다 — 부호기는 나머지 블록 줄을
+    /// 원본과 견주지 않는다(장 끝마다 원본 = 그림이라 견줘도 바뀐 블록이 없다). 아래 채움 줄은 마지막 줄의 사본이라 앞 장도 화면 전체였고
+    /// 높이가 8 을 넘으면 마지막 블록 줄 안에서 그 줄과 함께 바뀐다 — 부른 쪽은 그때만 켠다.
+    fn store_bgra(&mut self, bgra: &[u8], size: ScreenStreamSize, rows: usize, compare: bool) -> Option<Vec<bool>> {
         let (width, height) = (size.width as usize, size.height as usize);
         let (left, stride) = (self.left, self.width);
         let visible = (left + stride).min(width) - left;
         let padded_height = self.picture.len() / stride;
-        let row_groups: Vec<Mutex<&mut [u32]>> = self.picture[..rows * stride].chunks_mut(BGRA_ROWS_PER_JOB * stride).map(Mutex::new).collect();
+        let mut look = vec![false; padded_height / SCREEN_BLOCK];
+        let row_groups: Vec<Mutex<(&mut [u32], &mut [bool])>> =
+            self.picture[..rows * stride].chunks_mut(BGRA_ROWS_PER_JOB * stride).zip(look.chunks_mut(BGRA_ROWS_PER_JOB / SCREEN_BLOCK)).map(Mutex::new).collect();
         self.codec.threads().run(row_groups.len(), &|group| {
-            let mut rows = row_groups[group].lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = row_groups[group].lock().unwrap_or_else(|e| e.into_inner());
+            let (rows, look) = &mut *guard;
             let first_row = group * BGRA_ROWS_PER_JOB;
             for (offset, target) in rows.chunks_exact_mut(stride).enumerate() {
                 let start = ((first_row + offset) * width + left) * 4;
-                store_bgra_row(target, &bgra[start..start + visible * 4], visible);
+                let source = &bgra[start..start + visible * 4];
+                let from = match compare {
+                    false => 0,
+                    true => match first_differing_pixel(&target[..visible], source) {
+                        Some(from) => from,
+                        None => continue,
+                    },
+                };
+                look[offset / SCREEN_BLOCK] = true;
+                store_bgra_row(&mut target[from..], &source[from * 4..], visible - from);
             }
         });
-        if rows < height {
-            return;
+        drop(row_groups);
+        if rows == height {
+            for row in height..padded_height {
+                self.picture.copy_within((height - 1) * stride..height * stride, row * stride);
+            }
         }
-        for row in height..padded_height {
-            self.picture.copy_within((height - 1) * stride..height * stride, row * stride);
-        }
+        compare.then_some(look)
     }
 }
 
@@ -242,6 +258,8 @@ pub struct ScreenEncoder {
     /// 기둥을 띄우는 차례(`screen_column_order`)
     column_order: Vec<usize>,
     has_picture: bool,
+    /// 마지막으로 받은 그림이 화면 전체(첫 화면 띠 도중이 아님)
+    picture_is_whole: bool,
     profile: ScreenCodecProfile,
 }
 
@@ -288,7 +306,7 @@ impl ScreenEncoder {
                 }
             })
             .collect();
-        Ok(Self { size: ScreenStreamSize { width, height }, column_threads, column_order: screen_columns::screen_column_order(&widths), columns, has_picture: false, profile })
+        Ok(Self { size: ScreenStreamSize { width, height }, column_threads, column_order: screen_columns::screen_column_order(&widths), columns, has_picture: false, picture_is_whole: false, profile })
     }
 
     /// 디코더를 만드는 데 필요한 것 전부. 이 인코더가 사는 동안 바뀌지 않는다.
@@ -330,8 +348,10 @@ impl ScreenEncoder {
         if !(1..=self.size.height).contains(&rows) || bgra.len() != width * rows as usize * 4 {
             return Err(ScreenCodecError::BadSize(format!("{} bytes of BGRA for {rows} of {width}x{height}", bgra.len())));
         }
+        let compare = self.picture_is_whole && rows == self.size.height && width > SCREEN_BLOCK && height > SCREEN_BLOCK;
         self.has_picture = true;
-        Ok(self.encode_columns(Some((bgra, rows as usize)), out))
+        self.picture_is_whole = rows == self.size.height;
+        Ok(self.encode_columns(Some((bgra, rows as usize, compare)), out))
     }
 
     /// 마지막으로 받은 그림을 초기화 장으로 다시 낸다(화면이 멈춰 새 그림이 없을 때의 초기화). 받은 그림이 없으면 `Unchanged`.
@@ -344,8 +364,9 @@ impl ScreenEncoder {
         self.encode_columns(None, out)
     }
 
-    /// 기둥들을 동시에 부호화해 한 장으로 잇는다. `bgra` 가 없으면 기둥마다 들고 있는 그림을 다시 쓴다.
-    fn encode_columns(&mut self, bgra: Option<(&[u8], usize)>, out: &mut Vec<u8>) -> EncodedScreenFrame {
+    /// 기둥들을 동시에 부호화해 한 장으로 잇는다. `bgra` 가 없으면 기둥마다 들고 있는 그림을 다시 쓴다. 셋째 값 = 그림과 견줘 바뀐 블록 줄만
+    /// 부호기가 견주게 해도 되는가(`EncoderColumn::store_bgra`).
+    fn encode_columns(&mut self, bgra: Option<(&[u8], usize, bool)>, out: &mut Vec<u8>) -> EncodedScreenFrame {
         let size = self.size;
         let cells: Vec<Mutex<(&mut EncoderColumn, EncodedScreenFrame)>> = self.columns.iter_mut().map(|column| Mutex::new((column, EncodedScreenFrame::Unchanged))).collect();
         let order = &self.column_order;
@@ -355,10 +376,9 @@ impl ScreenEncoder {
             let _serial = thread_accounting::enter(thread_accounting::Category::Serial(order[job]));
             let mut cell = cells[order[job]].lock().unwrap_or_else(|e| e.into_inner());
             let (column, kind) = &mut *cell;
-            if let Some((bgra, rows)) = bgra {
-                column.store_bgra(bgra, size, rows);
-            }
-            *kind = column.codec.encode(&column.picture, &mut column.frame);
+            // 초기화 장은 직전 원본이 0 이라 그림과 같지 않다
+            let look = bgra.and_then(|(bgra, rows, compare)| column.store_bgra(bgra, size, rows, compare && !column.codec.reset_pending()));
+            *kind = column.codec.encode_looking(&column.picture, &mut column.frame, look.as_deref());
         });
         let kinds: Vec<EncodedScreenFrame> = cells.into_iter().map(|cell| cell.into_inner().unwrap_or_else(|e| e.into_inner()).1).collect();
         out.clear();
@@ -397,6 +417,12 @@ fn store_bgra_row(target: &mut [u32], source: &[u8], width: usize) {
     }
     let edge = target[width - 1];
     target[width..].fill(edge);
+}
+
+/// 그림 줄과 BGRA 줄(알파 빼고)이 처음 다른 화소, 8칸 단위로 내림 — 같으면 None. 8칸은 갈래 없이 모아 견줘 컴파일러가 벡터로 묶는다.
+fn first_differing_pixel(target: &[u32], source: &[u8]) -> Option<usize> {
+    let chunk_differs = |(pixels, bgra): (&[u32], &[u8])| pixels.iter().zip(bgra.chunks_exact(4)).fold(0, |acc, (&p, b)| acc | (p ^ (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x00FF_FFFF))) != 0;
+    target.chunks(8).zip(source.chunks(32)).position(chunk_differs).map(|chunk| chunk * 8)
 }
 
 /// 기둥 캔버스(폭 `column_width`)의 표시 영역을 화면 크기 그림 `out` 의 제자리에 옮긴다. 캔버스가 없으면(할당 실패) 그대로 둔다.

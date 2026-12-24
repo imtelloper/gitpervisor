@@ -575,13 +575,14 @@ impl StructureSearch {
 
     /// `picture` 는 원본(0x00RRGGBB). 직전에 보낸 장의 원본과 견줘 바뀐 블록마다 채우기 · 복사 후보를 낸다. 바뀐 블록이 없으면 `false`.
     /// 이 뒤로 `frame_mut` 의 블록 명령 · MB 방식은 비어 있다(모두 그대로) — 방식 결정이 채운다.
-    pub(crate) fn propose(&mut self, picture: &[u32], threads: &EncoderThreads) -> bool {
+    /// `look` = 블록 줄마다 견줄지 — false 인 줄은 직전 원본과 같다고 믿는다. None 이면 전부 견준다.
+    pub(crate) fn propose(&mut self, picture: &[u32], threads: &EncoderThreads, look: Option<&[bool]>) -> bool {
         if !self.previous_hashed {
             self.hash_whole_previous(threads);
             self.previous_hashed = true;
         }
         self.clear_last_frame_marks();
-        self.find_changed_blocks(picture, threads);
+        self.find_changed_blocks(picture, threads, look);
         if self.changed_blocks.is_empty() {
             return false;
         }
@@ -681,8 +682,9 @@ impl StructureSearch {
         debug_assert!(frame.context_vectors.iter().all(|&v| v == ContextVector::STILL), "a context vector outside the last frame's changed blocks");
     }
 
-    /// 블록 줄마다: 원본끼리 견줘 바뀐 블록을 찾고, 바뀐 블록의 단색 여부와 해시를 구한다.
-    fn find_changed_blocks(&mut self, picture: &[u32], threads: &EncoderThreads) {
+    /// 블록 줄마다: 원본끼리 견줘 바뀐 블록을 찾고, 바뀐 블록의 단색 여부와 해시를 구한다. `look` 이 false 인 줄은 견주지 않는다 — 그 줄은
+    /// 직전 원본과 같아 견줘도 바뀐 블록이 없다(단색 · 해시는 바뀐 블록에만 구하니 손댈 것이 없다).
+    fn find_changed_blocks(&mut self, picture: &[u32], threads: &EncoderThreads, look: Option<&[bool]>) {
         let StructureGeometry { width, blocks_wide, .. } = self.geometry;
         let original = &self.original;
         let rows: Vec<Mutex<(&mut [bool], (&mut [bool], &mut [u32]))>> = self
@@ -695,6 +697,10 @@ impl StructureSearch {
             let mut guard = rows[by].lock().unwrap_or_else(|e| e.into_inner());
             let (changed, (flat, hashes)) = &mut *guard;
             changed.fill(false);
+            if look.is_some_and(|look| !look[by]) {
+                debug_assert!(picture[by * 8 * width..(by + 1) * 8 * width] == original[by * 8 * width..(by + 1) * 8 * width], "block row {by} differs from the original outside look");
+                return;
+            }
             for y in by * 8..by * 8 + 8 {
                 let (now, before) = (&picture[y * width..(y + 1) * width], &original[y * width..(y + 1) * width]);
                 if now == before {
@@ -961,7 +967,7 @@ mod tests {
     /// 제안을 무손실 명령으로(복사 > 채우기 > 화소) 정하고 쓴다 — 방식 결정 없이 구조층만 시험한다.
     fn propose_and_write(search: &mut StructureSearch, picture: &[u32], threads: &EncoderThreads, out: &mut Vec<u8>) -> StructureFrame {
         out.clear();
-        if !search.propose(picture, threads) {
+        if !search.propose(picture, threads, None) {
             return search.frame().clone();
         }
         let ops: Vec<BlockOp> = search

@@ -553,11 +553,21 @@ impl DifferenceEncoder {
         self.pending_reset = true;
     }
 
+    pub(crate) fn reset_pending(&self) -> bool {
+        self.pending_reset
+    }
+
     pub(crate) fn last_stages(&self) -> ScreenEncoderStages {
         self.stages
     }
 
+    #[cfg(test)]
     pub(crate) fn encode(&mut self, picture: &[u32], out: &mut Vec<u8>) -> EncodedScreenFrame {
+        self.encode_looking(picture, out, None)
+    }
+
+    /// `look` = 블록 줄마다 견줄지(false = 직전에 부호화한 원본과 같다고 믿는다), None 이면 전부. 초기화 장은 직전 원본이 0 이라 무시한다.
+    pub(crate) fn encode_looking(&mut self, picture: &[u32], out: &mut Vec<u8>, look: Option<&[bool]>) -> EncodedScreenFrame {
         out.clear();
         self.stages = ScreenEncoderStages::default();
         let reset = std::mem::take(&mut self.pending_reset);
@@ -567,7 +577,7 @@ impl DifferenceEncoder {
         let t0 = stage_clock();
         let (geometry, core, threads) = (&self.geometry, &mut self.core, &self.threads);
         let run_jobs = |jobs: usize, work: &(dyn Fn(usize) + Sync)| threads.run(jobs, work);
-        if !core.structure.propose(picture, threads) && !reset {
+        if !core.structure.propose(picture, threads, look.filter(|_| !reset)) && !reset {
             return EncodedScreenFrame::Unchanged;
         }
         let proposals = core.structure.proposals();
