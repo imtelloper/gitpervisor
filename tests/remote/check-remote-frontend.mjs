@@ -373,6 +373,36 @@ console.log("입력 — 보내기가 실패하면 호스트의 키를 뗀다");
     capture.detach();
   }
 
+  {
+    // 누름이 날아가 있는 동안 뗀 키 — rAF 를 한 번도 돌리지 않는다(창이 가려지거나 컴포지터가 밀린 꼴). Linux 호스트는 뗌이 늦은 만큼 글자를 되풀이한다.
+    frames.length = 0;
+    const capture = attach("linux");
+    const keys = (call) => JSON.stringify(call?.events.filter((event) => event.t !== "lockState"));
+    capture.key("keydown", "KeyK");
+    capture.key("keyup", "KeyK");
+    check("누름이 날아가 있으면 뗌은 그 응답을 기다린다", capture.calls.length === 1 && keys(capture.calls[0]) === JSON.stringify([{ t: "key", code: "KeyK", down: true, repeat: false }]), keys(capture.calls[0]));
+    capture.calls[0].resolve();
+    await settle();
+    check(
+      "누름의 응답이 오면 rAF 없이 뗌이 나간다",
+      capture.calls.length === 2 && capture.calls[1].command === "input" && keys(capture.calls[1]) === JSON.stringify([{ t: "key", code: "KeyK", down: false, repeat: false }]),
+      JSON.stringify(capture.calls.map((c) => c.events)),
+    );
+    capture.calls[1]?.resolve();
+    await settle();
+
+    capture.key("keydown", "KeyA");
+    capture.move(10, 10);
+    capture.calls[2]?.resolve();
+    await settle();
+    check("응답 뒤에 이동만 남았으면 여전히 rAF 를 기다린다", capture.calls.length === 3, String(capture.calls.length));
+    runFrames();
+    check("rAF 가 오면 이동이 나간다", capture.calls.length === 4 && capture.calls[3].events.map((e) => e.t).join() === "move", keys(capture.calls[3]));
+    capture.calls[3]?.resolve();
+    await settle();
+    capture.detach();
+  }
+
   console.log("입력 — 포인터 이벤트의 수식키 보정(input-9)");
   {
     const keyEvent = (code, down) => ({ t: "key", code, down, repeat: false });

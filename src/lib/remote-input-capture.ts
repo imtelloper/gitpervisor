@@ -190,6 +190,10 @@ export function remoteLockStateBeforeKey(
   return now;
 }
 
+function remoteInputEventSkipsFrame(event: RemoteInputEvent): boolean {
+  return event.t === "key" || event.t === "button" || event.t === "hangulToggle";
+}
+
 /** 대기열에 더한다. 연달아 온 이동은 마지막 것만 남긴다 — 버튼·키 사이의 순서는 그대로다. */
 export function appendRemoteInputEvent(queue: RemoteInputEvent[], event: RemoteInputEvent): void {
   if (event.t === "move" && queue.length > 0 && queue[queue.length - 1].t === "move") {
@@ -293,7 +297,12 @@ export function attachRemoteInputCapture(
         if (inFlightSinceMs === startedAtMs) inFlightSinceMs = null;
         // 떼기는 다음 프레임을 기다리지 않는다 — 창이 최소화되면 requestAnimationFrame 이 오지 않는다.
         if (releasePending) sendNext();
-        else scheduleSend();
+        else {
+          // 기다리던 키 · 버튼도 마찬가지다 — 창이 가려지거나 컴포지터가 밀리면 rAF 가 늦거나 오지 않는다. Linux 호스트는 자동 반복을
+          // 호스트가 만들어서, 누름이 나간 뒤 뗌이 rAF 를 기다리는 동안 글자가 되풀이된다(2026-12-24 VM 실기).
+          if (queue.some(remoteInputEventSkipsFrame)) sendNext();
+          scheduleSend();
+        }
       });
   };
 
@@ -310,8 +319,8 @@ export function attachRemoteInputCapture(
   const enqueue = (event: RemoteInputEvent) => {
     appendRemoteInputEvent(queue, event);
     // 키 · 버튼은 다음 프레임을 기다리지 않는다 — 이동 · 휠과 달리 브라우저가 프레임에 맞춰 주지 않아 rAF 를 기다리면 0~16.7ms 를 그냥 버린다.
-    // 앞 묶음이 날아가 있으면 sendNext 가 물러나고 아래 rAF 경로가 이어 보낸다(그 앞에 쌓인 이동도 같은 묶음으로 순서대로 나간다).
-    if (event.t === "key" || event.t === "button" || event.t === "hangulToggle") sendNext();
+    // 앞 묶음이 날아가 있으면 sendNext 가 물러나고 그 응답이 곧바로 이어 보낸다(그 앞에 쌓인 이동도 같은 묶음으로 순서대로 나간다).
+    if (remoteInputEventSkipsFrame(event)) sendNext();
     scheduleSend();
   };
 
