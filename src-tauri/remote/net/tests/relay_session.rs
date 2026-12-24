@@ -3486,7 +3486,8 @@ async fn a_logon_mode_session_whose_agent_vanished_ends_as_capture_failed_when_n
     let reason = viewer.disconnect_reason().await;
     let took = dropped_at.elapsed();
     assert!(reason == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::CaptureFailed }, "{reason:?}");
-    assert!(took >= Duration::from_millis(9_500) && took < Duration::from_millis(13_000), "{took:?}");
+    // 기한은 host_session.rs 의 LOGON_AGENT_LOSS_GRACE_MS(30초)다 — 값을 바꾸면 이 범위도 같이 옮긴다
+    assert!(took >= Duration::from_millis(29_500) && took < Duration::from_millis(33_000), "{took:?}");
     while !service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { .. })) {
         service.pump().await.expect("logon net closed its link");
     }
