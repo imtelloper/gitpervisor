@@ -574,8 +574,8 @@ impl StructureSearch {
     }
 
     /// `picture` 는 원본(0x00RRGGBB). 직전에 보낸 장의 원본과 견줘 바뀐 블록마다 채우기 · 복사 후보를 낸다. 바뀐 블록이 없으면 `false`.
+    /// `look` = 블록 줄마다 견줄지 — false 인 줄은 직전 원본과 같다고 믿는다(`ScreenEncoder::encode_bgra_changed` 의 계약). None 이면 전부 견준다.
     /// 이 뒤로 `frame_mut` 의 블록 명령 · MB 방식은 비어 있다(모두 그대로) — 방식 결정이 채운다.
-    /// `look` = 블록 줄마다 견줄지 — false 인 줄은 직전 원본과 같다고 믿는다. None 이면 전부 견준다.
     pub(crate) fn propose(&mut self, picture: &[u32], threads: &EncoderThreads, look: Option<&[bool]>) -> bool {
         if !self.previous_hashed {
             self.hash_whole_previous(threads);

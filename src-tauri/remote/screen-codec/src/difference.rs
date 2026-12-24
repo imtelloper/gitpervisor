@@ -553,6 +553,7 @@ impl DifferenceEncoder {
         self.pending_reset = true;
     }
 
+    /// 다음 장이 초기화 장이다(청했거나 아직 한 장도 안 냈다).
     pub(crate) fn reset_pending(&self) -> bool {
         self.pending_reset
     }
@@ -564,6 +565,16 @@ impl DifferenceEncoder {
     #[cfg(test)]
     pub(crate) fn encode(&mut self, picture: &[u32], out: &mut Vec<u8>) -> EncodedScreenFrame {
         self.encode_looking(picture, out, None)
+    }
+
+    /// 바뀐 블록 지도가 이 기둥에 바뀐 블록이 없다고 한 장: `encode_looking` 이 모든 줄을 건너뛰어 냈을 것(빈 `out` · 빈 단계 · `Unchanged`)만
+    /// 남긴다. 건너뛴 `propose` 가 했을 일은 지난 장 표시 되돌리기뿐인데, 바뀐 블록 목록이 그대로 남아 다음 `propose` 가 같은 자리를 되돌린다.
+    /// 초기화 장(직전 원본이 0 · 코어를 새로 만듦)은 건너뛸 수 없다.
+    pub(crate) fn unchanged_without_looking(&mut self, out: &mut Vec<u8>) -> EncodedScreenFrame {
+        debug_assert!(!self.pending_reset, "a reset frame cannot be skipped");
+        out.clear();
+        self.stages = ScreenEncoderStages::default();
+        EncodedScreenFrame::Unchanged
     }
 
     /// `look` = 블록 줄마다 견줄지(false = 직전에 부호화한 원본과 같다고 믿는다), None 이면 전부. 초기화 장은 직전 원본이 0 이라 무시한다.

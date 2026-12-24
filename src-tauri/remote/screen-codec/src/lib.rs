@@ -214,7 +214,10 @@ impl EncoderColumn {
     /// `compare` 면 줄마다 그림에 있는 값과 견줘 처음 다른 곳부터만 쓰고, 그림이 바뀐 블록 줄(`look`)을 돌려준다 — 부호기는 나머지 블록 줄을
     /// 원본과 견주지 않는다(장 끝마다 원본 = 그림이라 견줘도 바뀐 블록이 없다). 아래 채움 줄은 마지막 줄의 사본이라 앞 장도 화면 전체였고
     /// 높이가 8 을 넘으면 마지막 블록 줄 안에서 그 줄과 함께 바뀐다 — 부른 쪽은 그때만 켠다.
-    fn store_bgra(&mut self, bgra: &[u8], size: ScreenStreamSize, rows: usize, compare: bool) -> Option<Vec<bool>> {
+    /// `map`(바뀐 블록 지도에서 뽑은 블록 줄, `compare` 일 때만)이 false 인 블록 줄은 읽지도 쓰지도 않는다 — 그 줄은 그림에 있는 것과 같다는
+    /// 것이 부른 쪽의 약속이다(디버그 빌드는 확인한다). 지도는 넓게 줄 수 있으니 지도에 있는 줄도 견줘서 실제로 다른 줄만 `look` 에 넣는다.
+    fn store_bgra(&mut self, bgra: &[u8], size: ScreenStreamSize, rows: usize, compare: bool, map: Option<&[bool]>) -> Option<Vec<bool>> {
+        debug_assert!(compare || map.is_none(), "a changed-block map without comparing against the picture");
         let (width, height) = (size.width as usize, size.height as usize);
         let (left, stride) = (self.left, self.width);
         let visible = (left + stride).min(width) - left;
@@ -227,8 +230,17 @@ impl EncoderColumn {
             let (rows, look) = &mut *guard;
             let first_row = group * BGRA_ROWS_PER_JOB;
             for (offset, target) in rows.chunks_exact_mut(stride).enumerate() {
-                let start = ((first_row + offset) * width + left) * 4;
+                let row = first_row + offset;
+                let start = (row * width + left) * 4;
                 let source = &bgra[start..start + visible * 4];
+                if map.is_some_and(|map| !map[row / SCREEN_BLOCK]) {
+                    debug_assert!(
+                        first_differing_pixel(&target[..visible], source).is_none(),
+                        "row {row} (columns {left}..{}) changed outside the changed-block map",
+                        left + visible
+                    );
+                    continue;
+                }
                 let from = match compare {
                     false => 0,
                     true => match first_differing_pixel(&target[..visible], source) {
@@ -258,7 +270,7 @@ pub struct ScreenEncoder {
     /// 기둥을 띄우는 차례(`screen_column_order`)
     column_order: Vec<usize>,
     has_picture: bool,
-    /// 마지막으로 받은 그림이 화면 전체(첫 화면 띠 도중이 아님)
+    /// 마지막으로 받은 그림이 화면 전체였다(첫 화면 띠 도중 · 새 인코더면 false) — 그림 견주기 · 바뀐 블록 지도는 그때만(`may_compare_with_picture`).
     picture_is_whole: bool,
     profile: ScreenCodecProfile,
 }
@@ -348,10 +360,37 @@ impl ScreenEncoder {
         if !(1..=self.size.height).contains(&rows) || bgra.len() != width * rows as usize * 4 {
             return Err(ScreenCodecError::BadSize(format!("{} bytes of BGRA for {rows} of {width}x{height}", bgra.len())));
         }
-        let compare = self.picture_is_whole && rows == self.size.height && width > SCREEN_BLOCK && height > SCREEN_BLOCK;
+        let compare = self.may_compare_with_picture(rows);
         self.has_picture = true;
         self.picture_is_whole = rows == self.size.height;
-        Ok(self.encode_columns(Some((bgra, rows as usize, compare)), out))
+        Ok(self.encode_columns(Some((bgra, rows as usize, compare)), None, out))
+    }
+
+    /// 그림과 견줘 다른 곳만 옮겨도 되는가 — 바뀐 블록 지도도 이때만 쓴다(초기화를 기다리는 기둥은 `encode_columns` 가 뺀다).
+    /// 앞 그림이 화면 전체가 아니면(새 인코더 · 첫 화면 띠 도중) 그림 아래쪽이 지난 장의 원본이 아니고, 한 변이 8 이하면 채운 줄 · 칸이
+    /// 다음 블록에 있어 지도보다 넓다.
+    fn may_compare_with_picture(&self, rows: u32) -> bool {
+        let (width, height) = (self.size.width as usize, self.size.height as usize);
+        self.picture_is_whole && rows == self.size.height && width > SCREEN_BLOCK && height > SCREEN_BLOCK
+    }
+
+    /// `encode_bgra` 와 같고, `changed` = 마지막으로 넘긴 그림 뒤로 바뀌었을 수 있는 8x8 블록이다 — 블록 줄마다 ceil(ceil(폭 / 8) / 32) 개의
+    /// u32, 블록 열 bx 는 단어 bx / 32 의 비트 bx % 32. 기둥마다 지도에 바뀐 블록이 하나도 없는 블록 줄은 옮기지도 견주지도 않는다 —
+    /// 장 끝마다 원본 = 그림이고 그 줄은 이번 그림도 같으니, 옮겨도 그대로고 견줘도 바뀐 블록이 없다. 그래서 비트열은 `encode_bgra` 와
+    /// 바이트까지 같다(`changed_blocks_tests.rs`).
+    /// 계약: 지도에서 0 인 블록은 마지막으로 넘긴 그림과 rgb 가 같아야 한다. 어기면 틀린 그림이 나간다(디버그 빌드는 옮기지 않는 줄을 견줘
+    /// 패닉한다). 바뀌지 않은 블록까지 넓게 준 것은 괜찮다. 지도를 쓸 수 없는 때는 무시하고 전부 견준다 — 초기화 장, 앞 그림이 화면 전체가
+    /// 아님(새 인코더 · 첫 화면 띠 도중), 한 변이 8 이하(채운 그림이 지도보다 넓다), 길이가 맞지 않는 지도.
+    pub fn encode_bgra_changed(&mut self, bgra: &[u8], changed: &[u32], out: &mut Vec<u8>) -> Result<EncodedScreenFrame, ScreenCodecError> {
+        let (width, height) = (self.size.width as usize, self.size.height as usize);
+        if bgra.len() != width * height * 4 {
+            return Err(ScreenCodecError::BadSize(format!("{} bytes of BGRA for {width}x{height}", bgra.len())));
+        }
+        let compare = self.may_compare_with_picture(self.size.height);
+        let usable = compare && changed.len() == changed_block_words_per_row(width) * height.div_ceil(SCREEN_BLOCK);
+        self.has_picture = true;
+        self.picture_is_whole = true;
+        Ok(self.encode_columns(Some((bgra, height, compare)), usable.then_some(changed), out))
     }
 
     /// 마지막으로 받은 그림을 초기화 장으로 다시 낸다(화면이 멈춰 새 그림이 없을 때의 초기화). 받은 그림이 없으면 `Unchanged`.
@@ -361,13 +400,15 @@ impl ScreenEncoder {
             return EncodedScreenFrame::Unchanged;
         }
         self.request_reset();
-        self.encode_columns(None, out)
+        self.encode_columns(None, None, out)
     }
 
     /// 기둥들을 동시에 부호화해 한 장으로 잇는다. `bgra` 가 없으면 기둥마다 들고 있는 그림을 다시 쓴다. 셋째 값 = 그림과 견줘 바뀐 블록 줄만
-    /// 부호기가 견주게 해도 되는가(`EncoderColumn::store_bgra`).
-    fn encode_columns(&mut self, bgra: Option<(&[u8], usize, bool)>, out: &mut Vec<u8>) -> EncodedScreenFrame {
+    /// 부호기가 견주게 해도 되는가(`may_compare_with_picture`). `changed` = 쓸 수 있다고 확인한 바뀐 블록 지도(`encode_bgra_changed`, 셋째 값이
+    /// 참일 때만).
+    fn encode_columns(&mut self, bgra: Option<(&[u8], usize, bool)>, changed: Option<&[u32]>, out: &mut Vec<u8>) -> EncodedScreenFrame {
         let size = self.size;
+        let words_per_row = changed_block_words_per_row(size.width as usize);
         let cells: Vec<Mutex<(&mut EncoderColumn, EncodedScreenFrame)>> = self.columns.iter_mut().map(|column| Mutex::new((column, EncodedScreenFrame::Unchanged))).collect();
         let order = &self.column_order;
         self.column_threads.run(cells.len(), &|job| {
@@ -376,8 +417,21 @@ impl ScreenEncoder {
             let _serial = thread_accounting::enter(thread_accounting::Category::Serial(order[job]));
             let mut cell = cells[order[job]].lock().unwrap_or_else(|e| e.into_inner());
             let (column, kind) = &mut *cell;
-            // 초기화 장은 직전 원본이 0 이라 그림과 같지 않다
-            let look = bgra.and_then(|(bgra, rows, compare)| column.store_bgra(bgra, size, rows, compare && !column.codec.reset_pending()));
+            // 초기화 장은 직전 원본이 0 이라 그림과 같지 않고 지도도 맞지 않는다
+            let compare = bgra.is_some_and(|(_, _, compare)| compare) && !column.codec.reset_pending();
+            let map = changed.filter(|_| compare).map(|changed| changed_block_rows(changed, words_per_row, column.left / SCREEN_BLOCK..(column.left + column.width) / SCREEN_BLOCK));
+            if map.as_deref().is_some_and(|map| !map.contains(&true)) {
+                // 지도에 이 기둥의 바뀐 블록이 없다 — 그림 옮기기 · 견주기 · 회차 없이 "바뀌지 않음". 디버그 빌드는 그래도 줄마다 그림과 같은지
+                // 견줘 계약 위반(기둥 전체 0 인 틀린 지도가 가장 흔할 꼴)에 패닉한다 — 모든 줄이 지도 밖이라 store_bgra 는 그림을 바꾸지 않고 단언만 한다
+                if cfg!(debug_assertions) {
+                    if let Some((bgra, rows, _)) = bgra {
+                        column.store_bgra(bgra, size, rows, compare, map.as_deref());
+                    }
+                }
+                *kind = column.codec.unchanged_without_looking(&mut column.frame);
+                return;
+            }
+            let look = bgra.and_then(|(bgra, rows, _)| column.store_bgra(bgra, size, rows, compare, map.as_deref()));
             *kind = column.codec.encode_looking(&column.picture, &mut column.frame, look.as_deref());
         });
         let kinds: Vec<EncodedScreenFrame> = cells.into_iter().map(|cell| cell.into_inner().unwrap_or_else(|e| e.into_inner()).1).collect();
@@ -405,6 +459,15 @@ impl ScreenEncoder {
         }
         out
     }
+}
+
+fn changed_block_words_per_row(width: usize) -> usize {
+    width.div_ceil(SCREEN_BLOCK).div_ceil(32)
+}
+
+/// 바뀐 블록 지도에서 블록 열 `blocks` 안에 바뀐 블록이 있는 블록 줄.
+fn changed_block_rows(changed: &[u32], words_per_row: usize, blocks: std::ops::Range<usize>) -> Vec<bool> {
+    changed.chunks_exact(words_per_row).map(|row| blocks.clone().any(|bx| row[bx / 32] >> (bx % 32) & 1 != 0)).collect()
 }
 
 /// BGRA 를 옮길 때 일 하나가 맡는 줄 수(1080p 에서 68개 — 스레드 여덟이 고르게 나눈다).
@@ -572,6 +635,10 @@ impl ScreenDecoder {
 
 #[cfg(test)]
 mod bitstream_fixed_vectors;
+#[cfg(test)]
+mod changed_blocks_tests;
+#[cfg(test)]
+mod changed_blocks_equality_audit;
 #[cfg(test)]
 mod decoder_fuzzing;
 #[cfg(test)]
