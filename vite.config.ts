@@ -22,7 +22,7 @@ function gpvEditorIcons(): Plugin {
 }
 
 // https://vite.dev/config/
-export default defineConfig(async () => ({
+export default defineConfig({
   plugins: [react(), tailwindcss(), gpvBundledPackages(), gpvEditorIcons()],
 
   // pdfjs-dist는 첫 PDF를 열 때 처음 만나는 bare import라 사전번들 재최적화→full reload를 부른다.
@@ -77,4 +77,4 @@ export default defineConfig(async () => ({
       ignored: ["**/src-tauri/**"],
     },
   },
-}));
+});

@@ -275,7 +275,7 @@ function cleanup() {
   // 경고만 남기고, 남은 폴더는 소유자 표식(죽은 드라이버)으로 다음 실행의 sweepStale 이 거둔다.
   for (const d of dataDirs) {
     try {
-      rmSync(d, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+      removeShardDir(d);
     } catch (e) {
       console.error(`  ⚠ 데이터 디렉터리를 아직 못 지웠습니다(다음 실행이 정리): ${d} — ${e.code || e.message}`);
     }
@@ -290,6 +290,14 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) {
     cleanup();
     process.exit(130);
   });
+}
+
+/** 샤드 디렉터리를 지운다 — **소유자 표식은 마지막에.** 통째로 지우면 표식이 먼저 사라진 뒤 `webview` 에서 EPERM 이
+ *  나는데, 표식 없는 폴더는 sweepStale 이 남의 것으로 보고 영영 건너뛴다(2026-12-25 까지 %TEMP% 에 40여 개가 쌓였다). */
+function removeShardDir(dir) {
+  const opts = { recursive: true, force: true, maxRetries: 40, retryDelay: 250 };
+  for (const name of readdirSync(dir)) if (name !== OWNER_FILE) rmSync(join(dir, name), opts);
+  rmSync(dir, opts);
 }
 
 /** 죽은 드라이버가 남긴 샤드 디렉터리와 그 앱을 거둔다.
@@ -319,8 +327,12 @@ function sweepStale() {
       const path = (r.stdout || "").trim().toLowerCase();
       if (path === DEV_EXE.toLowerCase() || path === PROD_EXE.toLowerCase()) killTree(owner.app);
     }
-    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
-    console.log(`죽은 회차의 잔여물 정리: ${name}`);
+    try {
+      removeShardDir(dir);
+      console.log(`죽은 회차의 잔여물 정리: ${name}`);
+    } catch (e) {
+      console.error(`  ⚠ 죽은 회차의 잔여물을 못 지웠습니다(다음 실행이 다시 시도): ${dir} — ${e.code || e.message}`);
+    }
   }
 }
 
@@ -475,12 +487,20 @@ function ensureScreenCodecWasm() {
  *
  *  **첫 무응답 순간 그 프로세스의 미니덤프를 뜬다**(`%TEMP%\gpv-hang-<pid>-<시각>.dmp`, 스레드 스택 포함).
  *  2026-09-17 사고는 덤프가 없어 막힌 호출을 끝내 못 찾았다 — WER LocalDumps 는 크래시만 뜨고 멈춤은
- *  안 뜬다. 두 번째 인자(프로세스 이름)는 검증용이다: 일부러 멈춘 창으로 이 경로를 실측할 때 쓴다. */
+ *  안 뜬다. 두 번째 인자(프로세스 이름)는 검증용이다: 일부러 멈춘 창으로 이 경로를 실측할 때 쓴다.
+ *
+ *  **감시 스레드는 사용자 데스크톱(Default)에 붙인다.** 창 목록과 창 메시지는 자기 데스크톱 안에서만 통해서, 회차를
+ *  `run-on-hidden-desktop.ps1` 로 감싸면 설치본 창이 하나도 안 보여 "감시 대상 0개"로 헛돌았다(2026-12-25).
+ *  SetThreadDesktop 은 STA 에서 실패한다(COM 이 숨은 창을 만든다, 오류 170) — 그래서 `-MTA` 로 띄운다. */
 const WATCH_PS1 = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName Microsoft.VisualBasic
 Add-Type -Namespace Gpv -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, UIntPtr w, IntPtr l, uint f, uint t, out UIntPtr r);'
 Add-Type -Namespace Gpv -Name D -MemberDefinition '[DllImport("dbghelp.dll", SetLastError=true)] public static extern bool MiniDumpWriteDump(IntPtr hProcess, uint pid, Microsoft.Win32.SafeHandles.SafeFileHandle hFile, uint type, IntPtr e, IntPtr u, IntPtr c);'
+Add-Type -Namespace Gpv -Name K -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr OpenDesktopW(string name, uint flags, bool inherit, uint access); [DllImport("user32.dll", SetLastError=true)] public static extern bool SetThreadDesktop(IntPtr desktop);'
+if (-not [Gpv.K]::SetThreadDesktop([Gpv.K]::OpenDesktopW('Default', 0, $false, 0x1C7))) {
+  [Console]::Out.WriteLine('desktop-error=' + [Runtime.InteropServices.Marshal]::GetLastWin32Error())
+}
 $ci = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
 $exclude = $args[0]
 $name = if ($args[1]) { $args[1] } else { 'gitpervisor' }
@@ -526,7 +546,7 @@ function startWatch(onAbort) {
   // 이름을 고정해 매번 덮어쓴다 — PID 를 붙이면 드라이버가 강제 종료될 때마다(exit 훅이 못 돈다) 쌓인다.
   const ps1 = join(tmpdir(), "gpv-shard-watch.ps1");
   writeFileSync(ps1, WATCH_PS1);
-  watcher = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, APP_EXE], {
+  watcher = spawn("powershell.exe", ["-MTA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, APP_EXE], {
     stdio: ["ignore", "pipe", "ignore"],
     windowsHide: true,
   });
@@ -549,6 +569,8 @@ function startWatch(onAbort) {
         }
         continue;
       }
+      const deskErr = /^desktop-error=(\d+)$/.exec(line);
+      if (deskErr) console.error(`  ⚠ 설치본 감시가 사용자 데스크톱에 붙지 못했습니다(win32=${deskErr[1]}) — 설치본 멈춤을 못 볼 수 있습니다`);
       const m = /^avail=([\d.]+) apps=(.*)$/.exec(line);
       if (!m) continue;
       const avail = Number(m[1]);
@@ -609,6 +631,7 @@ async function main() {
     const port = PORT_BASE + i;
     const dataDir = mkdtempSync(join(tmpdir(), `gpv-shard${i}-`));
     dataDirs.push(dataDir);
+    writeFileSync(join(dataDir, OWNER_FILE), JSON.stringify({ driver: process.pid })); // 앱 PID 는 띄운 뒤 채운다
     // UI 언어를 한국어로 못 박는다 — 한국어 문구를 기대하는 단언 249줄이 머신의 OS 언어와 무관해야 한다
     // (DOCS/i18n-design.md §5.4). 빠진 필드는 기본값으로 채워진다(Settings 는 serde(default)).
     writeFileSync(join(dataDir, "settings.json"), JSON.stringify({ settings: { uiLanguage: "ko" } }));

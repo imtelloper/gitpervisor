@@ -195,9 +195,9 @@ npm run tauri build -- --bundles deb    # 로컬 검증은 deb만으로 충분
   같은 폴더의 동시 빌드는 cargo가 잠금으로 줄 세울 뿐 깨지지 않는다. 레포 밖에 만든 빌드 폴더·워크트리는
   만든 세션이 작업 끝에 지운다(워크트리를 지우면 그 안의 target도 같이 사라진다).
 
-- **`vite.config.js`(gitignore)가 남아 있으면 vite가 `vite.config.ts` 대신 그것을 읽는다.** 2026-09-03에 한 번 컴파일된 것이
-  이 개발기에 남아 있었다 — 그 뒤 `.ts`에 더한 설정(`optimizeDeps`의 `pdfjs-dist`, 번들 패키지 기록 플러그인)이 로컬에서만 빠졌다.
-  `npm run build`는 `--config vite.config.ts`로 고정했다. dev(`vite`)가 이상하면 그 파일부터 확인하라.
+- **루트에 `vite.config.js`가 생기면 지워라 — vite가 `vite.config.ts` 대신 그것을 읽는다.** 2026-09-03에 `tsc -b`가 떨군 것이 12월까지
+  남아 그 뒤 `.ts`에 더한 설정이 로컬에서만 빠졌다. 지금은 `tsconfig.node.json`의 `outDir`이 `node_modules/.tmp`로 보내고, npm 스크립트는
+  `--config vite.config.ts`로 고정했으며, `.gitignore`에서도 빼서 다시 생기면 `git status`에 보인다.
 
 - **Linux 빌드는 `openssl-sys`를 vendored로 고정**해 뒀다(`src-tauri/Cargo.toml`).
   native-tls(tiberius/sqlx/lettre/redis)가 시스템 openssl을 요구하는데 `libssl-dev`가 없는
