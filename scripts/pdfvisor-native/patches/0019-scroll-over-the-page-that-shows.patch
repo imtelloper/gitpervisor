@@ -1,0 +1,1119 @@
+Pdfvisor patch 0019 — the page view scrolls over the page that shows, not the document's widest
+
+Base: v0.23.2 + 0001-0018.
+
+Showing one page or spread at a time, craft-pages kept a scroll area as wide as the widest page of the document at the
+zoom of the page that shows, and lined the pages of a spread up on a middle line. In a document of mixed page sizes:
+
+- a page that fits the window had a horizontal scroll bar, now and then a vertical one, that led to empty space;
+- a turn kept the offset of the page before, so it could show nothing (0015 and 0017 moved the page afterwards, from
+  outside the page view, and that ended a drag of the vertical scroll bar at the first page of another width);
+- a spread with a page taller than the window beside a short one opened on the empty room above the short page;
+- the first frame into and out of full screen drew the page with the margins of the display before.
+
+Side by side comparison copied the offset of one document into the other. The two layouts are as wide as each
+document's own widest page, so the same page stood at different places in the two halves.
+
+The scroll area across is now the page or spread that shows. A page that fits is in the middle of the window, where only
+a zoom at the pointer moves it; a turn keeps the reader's place across, but no farther than the page it shows; a page of
+a spread that starts out of sight below the spread's top is gone to at its own top. The vertical scroll bar measures the
+document in one unit, whatever zoom fits each page, and goes on through a page that lands elsewhere across. In a
+comparison the half that follows takes up the page and the place on it. Documents whose pages are all one size, and
+continuous scrolling, are laid out as before.
+
+What 0015 and 0017 added to the document area is gone; their tests stay.
+
+- vendor/craft-pages/src/ui/view.rs: `Placed` (`x_range`, `fits_across`, `arrive_x`, `crossed`), `come_to`, the scroll
+  bar's `bar_shift`, and `Place`, where a view stands for another to follow.
+- vendor/craft-pages/src/ui/sync_views.rs: the follower takes up `Place`.
+- vendor/craft-pages/src/layout.rs: `sane_dim` is seen by the page view.
+- crates/ui-egui/src/canvas.rs, canvas/zoom.rs: without `place_shown_row`.
+- crates/ui-egui/tests/it/view.rs, compare.rs: spreads of a short and a tall page, scroll bars, one drag through the
+  document, every frame around full screen, and the two halves of a comparison.
+
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index ebb88cf4d..2d06b0317 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -183,8 +183,6 @@ pub struct DocView {
+     /// The spacing the last pass laid the pages out with (written by [`document_area_at`]); `None` before the first.
+     // PLAN: `PageSpacing` has no default (it comes from the page view's tokens), so the record is an `Option`.
+     pub spacing: Option<PageSpacing>,
+-    /// What [`place_shown_row`](Self::place_shown_row) placed last.
+-    row_placed: Option<zoom::RowPlaced>,
+     /// The document area on screen in the last pass (written by [`document_area_at`]).
+     viewport: Rect,
+     /// The canvas view of the last pass (written by [`document_area_at`]), for the zoom field between frames.
+@@ -611,7 +609,6 @@ impl DocView {
+             reports: RenderReports::default(),
+             textures: TextureStatistics::default(),
+             spacing: None,
+-            row_placed: None,
+             viewport: Rect::NOTHING,
+             canvas: None,
+             middle_scrolling: false,
+@@ -663,12 +660,7 @@ impl DocView {
+     pub fn document_changed(&mut self, ctx: &egui::Context, info: &DocInfo) {
+         self.invalidate_content();
+         self.page_count = info.pages.len();
+-        let sizes: Vec<_> = info.pages.iter().map(|p| (p.width, p.height)).collect();
+-        // An edit, an undo or a save that leaves the sizes leaves the page where the reader has it.
+-        if sizes != self.page_sizes {
+-            self.page_sizes = sizes;
+-            self.row_placed = None;
+-        }
++        self.page_sizes = info.pages.iter().map(|p| (p.width, p.height)).collect();
+         let last = self.page_count.saturating_sub(1);
+         self.view.current = self.view.current.min(last);
+         let gone = |p: &usize| *p > last;
+@@ -1735,7 +1727,6 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
+     // Full screen shows the pages on black, as production does.
+     let surround = if app.full_screen_document() { PasteboardColor::Black } else { PasteboardColor::Default };
+     let view = &mut app.views[index];
+-    view.place_shown_row(rect);
+     // PLAN: assumed `page_tools::seen_tool(&PageSession, QuickTool) -> QuickTool`, the placing rule `page_tool`
+     // applies (copied comments on the pointer make the page see Select), so the parts gate on the same tool.
+     let tool = page_tools::seen_tool(&view.session, chosen);
+@@ -1892,10 +1883,6 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
+     {
+         focus::request(ui.ctx(), FocusTarget::Id(out.canvas.response.id));
+     }
+-    // A zoom at the pointer leaves the fit in the pass itself, and keeps the point under it where it is.
+-    if let Some(placed) = &mut view.row_placed {
+-        placed.fit = view.view.fit;
+-    }
+     if view.view.continuous
+         && let Some(page) = body_out.pressed_page
+     {
+diff --git a/crates/ui-egui/src/canvas/zoom.rs b/crates/ui-egui/src/canvas/zoom.rs
+index a3bc2848d..08dee8eb2 100644
+--- a/crates/ui-egui/src/canvas/zoom.rs
++++ b/crates/ui-egui/src/canvas/zoom.rs
+@@ -1,22 +1,7 @@
+-use std::ops::Range;
+-
+-use craft::behavior::kurbo::Size;
+ use craft::pages::ui::THUMBNAIL_ZOOM;
+-use craft::pages::{Fit, LayoutOptions, PageDisplay, PageSpacing, SCREEN_POINTS_PER_POINT, fit_scale, place_pages, shown_row};
+-
+-use super::{DocInfo, DocView, PT, Rect, SavedDisplay, vec2};
+-
+-/// The page or spread [`DocView::place_shown_row`] placed, and what it was placed by.
+-#[derive(Clone, Debug, PartialEq)]
+-pub(super) struct RowPlaced {
+-    row: Range<usize>,
+-    options: LayoutOptions,
+-    pub(super) fit: Fit,
+-    rotation: u16,
+-    /// Full screen's differs, and is known a pass after it is entered or left.
+-    spacing: PageSpacing,
+-    room_width: f32,
+-}
++use craft::pages::{Fit, LayoutOptions, PageDisplay, shown_row};
++
++use super::{DocInfo, DocView, PT, SavedDisplay, vec2};
+ 
+ impl DocView {
+     /// Whether Select All of the document applies: it belongs to continuous scrolling, and the flag stays set
+@@ -169,65 +154,6 @@ impl DocView {
+         })
+     }
+ 
+-    /// Showing one page or spread at a time, puts one that comes to be shown in view sideways, before the pass that
+-    /// draws it in `viewport`: in the middle when it fits there, else no farther than its edges. From then on the
+-    /// reader's scrolling moves it, until the room it has changes.
+-    ///
+-    /// `PageView` makes the scroll area as wide as the document's widest page would be at the zoom of the page shown,
+-    /// and a turn (a key, the wheel, the scroll bar, a command) keeps the offset of the page before. Among pages of
+-    /// different sizes that is another place: the new page is cut off, or beside the window and not seen at all.
+-    pub(super) fn place_shown_row(&mut self, viewport: Rect) {
+-        let Some(spacing) = self.spacing else { return };
+-        // Full screen centres a spread itself, in a layout of its own.
+-        if self.view.continuous || (self.fills_screen() && self.view.display == PageDisplay::TwoUp) {
+-            self.row_placed = None;
+-            return;
+-        }
+-        let options = LayoutOptions {
+-            display: self.view.display,
+-            cover: self.view.cover,
+-            continuous: false,
+-            page_gaps: self.view.page_gaps,
+-            ..LayoutOptions::ACROBAT
+-        };
+-        let row = shown_row(self.page_sizes.len(), self.view.current, &options);
+-        let now = RowPlaced {
+-            row: row.clone(),
+-            options,
+-            fit: self.view.fit,
+-            rotation: self.view.rotation,
+-            spacing,
+-            room_width: viewport.width(),
+-        };
+-        let last = self.row_placed.replace(now.clone());
+-        if last.as_ref() == Some(&now) {
+-            return;
+-        }
+-        let turned = self.view.rotation % 180 == 90;
+-        let size = |&(w, h): &(f32, f32)| if turned { Size::new(h.into(), w.into()) } else { Size::new(w.into(), h.into()) };
+-        let sizes: Vec<Size> = self.page_sizes.iter().map(size).collect();
+-        let room = Size::new(viewport.width().into(), viewport.height().into());
+-        let shown_scale = self.view.zoom * SCREEN_POINTS_PER_POINT;
+-        let scale = fit_scale(&sizes, room, self.view.fit, &options, &spacing, Some(self.view.current)).unwrap_or(shown_scale);
+-        // Where a new room changes the scale, `PageView` keeps the page in the middle, and the reader's line at the
+-        // top; an offset changed here would make it give that up.
+-        let only_room = last.is_some_and(|last| RowPlaced { room_width: now.room_width, ..last } == now);
+-        if only_room && (scale - shown_scale).abs() > 1e-6 * scale {
+-            return;
+-        }
+-        let laid = place_pages(&sizes, scale, room, &options, &spacing);
+-        let Some(shown) = laid.rects.get(row).and_then(|row| row.iter().copied().reduce(|a, b| a.union(b))) else { return };
+-        // The offsets that put the row's left and right edges at the window's; they cross when the row fits.
+-        let (left, right) = (shown.x0 - spacing.side, shown.x1 + spacing.side - room.width);
+-        let x = match self.view.fit {
+-            _ if left >= right => (laid.size.width - room.width) / 2.0,
+-            // Too wide at the smallest zoom there is.
+-            Fit::Page | Fit::Width => left,
+-            Fit::Height | Fit::None => self.view.offset.0,
+-        };
+-        self.view.offset.0 = x.clamp(left.min(right), left.max(right));
+-    }
+-
+     /// Scale of the thumbnails in the Pages inspector (1.0 is the usual size).
+     pub fn thumbnail_zoom(&self) -> f32 {
+         self.thumbnail_zoom
+diff --git a/crates/ui-egui/tests/it/compare.rs b/crates/ui-egui/tests/it/compare.rs
+index 038862bab..d8bf06655 100644
+--- a/crates/ui-egui/tests/it/compare.rs
++++ b/crates/ui-egui/tests/it/compare.rs
+@@ -68,6 +68,11 @@ fn side_by_side() -> Harness<'static, PdfCraftApp> {
+     let s = Session::new();
+     let v1 = s.create_from_text("t", "Delivery within five days. Returns accepted.").unwrap().to_vec();
+     let v2 = s.create_from_text("t", "Delivery within three days. Returns accepted for a week.").unwrap().to_vec();
++    side_by_side_of(v1, v2)
++}
++
++/// [`side_by_side`] of these two.
++fn side_by_side_of(v1: Vec<u8>, v2: Vec<u8>) -> Harness<'static, PdfCraftApp> {
+     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+         crate::support::install_runtime(&cc.egui_ctx);
+         {
+@@ -104,6 +109,47 @@ fn closing_either_half_of_a_side_by_side_comparison_keeps_the_app_running() {
+     }
+ }
+ 
++/// The two halves lay their pages out as wide as each document's widest page, so the same page is at another offset in
++/// each: the half that follows shows it at the same place, not at the same offset.
++#[test]
++fn a_page_stands_at_the_same_place_in_both_halves_of_a_comparison() {
++    use crate::view::pages_sized;
++    for (continuous, new_leads) in [("off", true), ("off", false), ("on", true), ("on", false)] {
++        let mut h = side_by_side_of(pages_sized(&[(600, 800), (600, 800), (2400, 800)]), pages_sized(&[(600, 800), (600, 800), (500, 700)]));
++        let compare = h.state().compare.as_ref().unwrap();
++        let ids = if new_leads { [compare.new, compare.old] } else { [compare.old, compare.new] };
++        let [leader, follower] = ids.map(|id| h.state().views.iter().position(|v| v.id == id).unwrap());
++        let press = h.state().views[leader].viewport_rect().center();
++        h.hover_at(press);
++        h.drag_at(press);
++        h.drop_at(press);
++        h.run_steps(4);
++        let view = &mut h.state_mut().views[leader].view;
++        view.display = craft::pages::PageDisplay::Single;
++        view.continuous = continuous == "on";
++        // At 50% the page fits its half, at 200% it is wider and the leader scrolls across it.
++        for (zoom, moves) in [(0.5, [0.0; 3]), (2.0, [0.0, 90.0, 90.0])] {
++            for page in [0, 1] {
++                let view = &mut h.state_mut().views[leader].view;
++                (view.zoom, view.fit) = (zoom, craft::pages::Fit::None);
++                view.go_to(page);
++                h.run_steps(4);
++                for across in moves {
++                    h.state_mut().views[leader].view.offset.0 += across;
++                    h.run_steps(4);
++                    let [led, followed] = [leader, follower].map(|i| {
++                        let v = &h.state().views[i];
++                        let r = v.page_screen_rect(page).unwrap_or_else(|| panic!("page {} shows in both halves", page + 1));
++                        r.translate(-v.viewport_rect().min.to_vec2())
++                    });
++                    let what = format!("continuous {continuous}, new leads {new_leads}, zoom {zoom}, page {}, {across} across", page + 1);
++                    assert!((led.min - followed.min).length() < 1.5, "{what}: {led:?} in one half, {followed:?} in the other");
++                }
++            }
++        }
++    }
++}
++
+ /// Two versions whose differences are of both kinds: a replaced word (text) and a rectangle
+ /// drawn far below the text (visual only, no text change explains it).
+ fn text_and_visual_versions() -> (Vec<u8>, Vec<u8>) {
+diff --git a/crates/ui-egui/tests/it/view.rs b/crates/ui-egui/tests/it/view.rs
+index f706a2af6..0f9b0c853 100644
+--- a/crates/ui-egui/tests/it/view.rs
++++ b/crates/ui-egui/tests/it/view.rs
+@@ -878,7 +878,7 @@ fn single_page_fit_page_fits_the_shown_page() {
+ }
+ 
+ /// One page per size (points).
+-fn pages_sized(sizes: &[(u32, u32)]) -> Vec<u8> {
++pub(crate) fn pages_sized(sizes: &[(u32, u32)]) -> Vec<u8> {
+     let kids: String = (0..sizes.len()).map(|i| format!("{} 0 R ", i + 3)).collect();
+     let mut pdf = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_string();
+     pdf += &format!("2 0 obj << /Type /Pages /Kids [{kids}] /Count {} >> endobj\n", sizes.len());
+@@ -1039,6 +1039,155 @@ fn a_page_of_a_document_of_mixed_sizes_stays_in_the_middle_of_a_room_that_change
+     centred(&h, "50%, window 1200");
+ }
+ 
++/// [`harness`] on a document of pages of `sizes` (points).
++fn sized_harness(sizes: &[(u32, u32)], options: &[(&str, &str)]) -> Harness<'static, PdfCraftApp> {
++    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|cc| {
++        crate::support::install_runtime(&cc.egui_ctx);
++        let ctx = egui::Context::default();
++        let mut app = crate::control::new_app();
++        app.set_option(&ctx, "language", "en").unwrap();
++        app.open_bytes(&ctx, "sizes.pdf", None, pages_sized(sizes)).expect("opens");
++        for (key, value) in [("left", "closed"), ("panel", "none")].iter().chain(options) {
++            app.set_option(&ctx, key, value).unwrap();
++        }
++        app
++    });
++    h.run_steps(4);
++    h
++}
++
++/// How far the document's scroll bar `label` can scroll (screen points); `None` with no such bar.
++fn scroll_room(h: &Harness<'static, PdfCraftApp>, label: &str) -> Option<f64> {
++    let bar = h.query_by_role_and_label(egui::accesskit::Role::ScrollBar, label)?;
++    egui_kittest::kittest::NodeT::accesskit_node(&bar).max_numeric_value()
++}
++
++/// The pages of a spread share a middle line, so beside a page taller than the window a short one has more empty room
++/// above it than the window is tall: a turn shows a page there, never that room.
++#[test]
++fn a_turn_to_a_spread_of_a_short_page_beside_a_tall_one_shows_a_page() {
++    for zoom in ["100", "200"] {
++        let sizes = [(400, 600), (4000, 3000), (300, 200), (3000, 4000), (3000, 4000), (300, 200)];
++        let mut h = sized_harness(&sizes, &[("layout", "two-page"), ("zoom", zoom)]);
++        // The page gone to, or after a turn whichever page the window's middle line crosses, is not cut off at a side.
++        let shows = |h: &Harness<'static, PdfCraftApp>, what: &str, page: Option<usize>| {
++            let view = &h.state().views[0];
++            let (vp, gutter) = (view.viewport_rect(), view.spacing.expect("laid out").side as f32);
++            let on_screen = view.visible_page_rects();
++            let shown = on_screen.iter().find(|(p, r)| page.map_or(r.y_range().contains(vp.center().y), |page| *p == page) && r.intersects(vp));
++            let r = shown.unwrap_or_else(|| panic!("{zoom}%, {what}: no page in {vp:?}: {on_screen:?}")).1;
++            assert!(r.intersect(vp).width() > r.width().min(vp.width()) - gutter - 1.0, "{zoom}%, {what}: {r:?} is cut off by {vp:?}");
++        };
++        shows(&h, "opened", None);
++        for command in ["view.next_page"; 2].into_iter().chain(["view.previous_page"; 2]) {
++            assert!(h.execute(command));
++            h.run_steps(4);
++            shows(&h, command, None);
++        }
++        for page in [2, 1, 4, 3, 6, 5, 1] {
++            h.set_option("page", &page.to_string()).unwrap();
++            h.run_steps(4);
++            shows(&h, &format!("to page {page}"), Some(page - 1));
++        }
++    }
++}
++
++/// Showing one page at a time the reader scrolls over that page, whatever the size of the others.
++#[test]
++fn a_page_that_fits_the_window_has_nowhere_to_scroll() {
++    let mut h = sized_harness(&[(3000, 400), (595, 500), (1600, 900), (300, 400)], &[("layout", "single")]);
++    let across = |h: &Harness<'static, PdfCraftApp>| scroll_room(h, "Horizontal scroll bar").is_some();
++    for fit in ["view.zoom.page_level", "view.zoom.fit_width"] {
++        assert!(h.execute(fit));
++        for page in ["1", "2", "3", "4"] {
++            h.set_option("page", page).unwrap();
++            h.run_steps(4);
++            assert!(!across(&h), "{fit}, page {page}: nothing to scroll to at the sides");
++        }
++    }
++    h.set_option("zoom", "100").unwrap();
++    for (page, bar) in [("1", true), ("2", false), ("3", true), ("4", false)] {
++        h.set_option("page", page).unwrap();
++        h.run_steps(4);
++        assert_eq!(across(&h), bar, "100%, page {page}");
++    }
++    let before = rect(&h, 3).expect("page 4");
++    h.event(egui::Event::PointerMoved(before.center()));
++    h.step();
++    for dx in [-400.0, 900.0] {
++        let delta = egui::vec2(dx, 0.0);
++        let source = egui::MouseWheelSource::Unknown;
++        h.event(egui::Event::MouseWheel { unit: MouseWheelUnit::Point, delta, phase: TouchPhase::Move, modifiers: Modifiers::NONE, source });
++        h.run_steps(6);
++        assert_eq!(rect(&h, 3), Some(before), "a sideways wheel has nowhere to take the page");
++    }
++    // One page that fits the window's height only without the margins around it.
++    let mut h = sized_harness(&[(300, 400)], &[("layout", "single")]);
++    let height = f64::from(h.state().views[0].viewport_rect().height()) - 6.0;
++    h.set_option("zoom", &format!("{}", height / (400.0 * 96.0 / 72.0) * 100.0)).unwrap();
++    h.run_steps(4);
++    assert!(!across(&h), "nothing to scroll to at the sides");
++    let room = scroll_room(&h, "Vertical scroll bar").expect("the bar of the document window");
++    assert!(room < 0.5, "{room} points to scroll: {:?} in {:?}", rect(&h, 0), h.state().views[0].viewport_rect());
++}
++
++/// A drag of the vertical thumb goes through pages of other widths and zooms without letting go of it.
++#[test]
++fn one_drag_of_the_scroll_bar_reaches_the_last_page_of_mixed_sizes() {
++    let sizes = [(3000, 1000), (595, 842), (1600, 900), (300, 400), (842, 595)];
++    for (layout, zoom) in [("single", "100"), ("single", "300"), ("two-page", "100"), ("single", "fit page"), ("single", "fit width")] {
++        let mut h = sized_harness(&sizes, &[("layout", layout)]);
++        match zoom {
++            "fit page" => assert!(h.execute("view.zoom.page_level")),
++            "fit width" => assert!(h.execute("view.zoom.fit_width")),
++            percent => h.set_option("zoom", percent).unwrap(),
++        }
++        h.set_option("page", "1").unwrap();
++        h.run_steps(4);
++        let bar = h.get_by_role_and_label(egui::accesskit::Role::ScrollBar, "Vertical scroll bar").rect();
++        let at = |down: f32| egui::pos2(bar.center().x, bar.top() + 8.0 + down);
++        h.hover_at(at(0.0));
++        h.run_steps(2);
++        h.drag_at(at(0.0));
++        h.run_steps(2);
++        let mut turns = vec![h.state().views[0].current()];
++        for step in 1..=40 {
++            h.hover_at(at(bar.height() * step as f32 / 40.0));
++            h.run_steps(2);
++            let (vp, page) = (h.state().views[0].viewport_rect(), h.state().views[0].current());
++            assert!(rect(&h, page).is_some_and(|r| r.intersects(vp)), "{layout}, {zoom}: page {} shows under the drag", page + 1);
++            turns.push(page);
++        }
++        h.drop_at(at(bar.height()));
++        h.run_steps(2);
++        let last = if layout == "single" { 4 } else { 3 };
++        assert!(turns.is_sorted() && *turns.last().unwrap() >= last, "{layout}, {zoom}: the drag went to {turns:?}");
++        turns.dedup();
++        assert_eq!(turns.len(), if layout == "single" { 5 } else { 3 }, "{layout}, {zoom}: every page or spread on the way: {turns:?}");
++    }
++}
++
++/// Full screen has no margins around the page: the frame that enters or leaves it already has the page in the middle.
++#[test]
++fn every_frame_into_and_out_of_full_screen_has_the_page_in_the_middle() {
++    for page in ["1", "3"] {
++        let mut h = sized_harness(&[(300, 400), (12000, 4000), (1600, 900)], &[("layout", "single")]);
++        assert!(h.execute("view.zoom.page_level"));
++        h.set_option("page", page).unwrap();
++        h.run_steps(4);
++        for frame in 0..24 {
++            if frame % 8 == 0 {
++                assert!(h.execute("view.full_screen"));
++            }
++            h.step();
++            let view = &h.state().views[0];
++            let (vp, r) = (view.viewport_rect(), rect(&h, view.current()).expect("the page shows"));
++            let off = r.center() - vp.center();
++            assert!(off.length() < 1.5, "page {page}, frame {frame}: {r:?} is off the middle of {vp:?}");
++        }
++    }
++}
++
+ #[test]
+ fn pages_shorter_than_the_window_sit_in_its_middle() {
+     let centred = |h: &Harness<'static, PdfCraftApp>, r: egui::Rect| {
+diff --git a/vendor/craft-pages/src/layout.rs b/vendor/craft-pages/src/layout.rs
+index 1189ba99f..e1c174237 100644
+--- a/vendor/craft-pages/src/layout.rs
++++ b/vendor/craft-pages/src/layout.rs
+@@ -35,7 +35,7 @@ const FALLBACK_PAGE: f64 = 72.0;
+ /// The narrowest width a fit works with.
+ const MIN_FIT_WIDTH: f64 = 100.0;
+ 
+-fn sane_dim(v: f64) -> f64 {
++pub(crate) fn sane_dim(v: f64) -> f64 {
+     if v.is_finite() && v >= 1.0 { v } else { FALLBACK_PAGE }
+ }
+ 
+diff --git a/vendor/craft-pages/src/ui/sync_views.rs b/vendor/craft-pages/src/ui/sync_views.rs
+index cf072af3b..90f53c1ee 100644
+--- a/vendor/craft-pages/src/ui/sync_views.rs
++++ b/vendor/craft-pages/src/ui/sync_views.rs
+@@ -7,7 +7,7 @@
+ #[cfg(feature = "suite")]
+ pub(crate) mod stories;
+ 
+-use super::view::{PageViewOutput, PageViewState};
++use super::view::{PageViewOutput, PageViewState, Place};
+ use craft_behavior::Proposal;
+ use craft_ui::canvas::{SplitAt, SplitLayout, SplitViews};
+ use craft_ui::contract::{Bind, EditResponse, Outcome, Pad, Show as _, ShowContainer as _};
+@@ -36,10 +36,8 @@ pub struct SyncedViewsState {
+     pub lead: Lead,
+     /// Where the divider lies.
+     pub at: SplitAt,
+-    /// The leader's offset when the follower last copied it.
+-    last_offset: Option<(f64, f64)>,
+-    /// The leader's current page when the follower last copied it.
+-    last_current: Option<usize>,
++    /// Where the leader stood when the follower last took it up.
++    last: Option<Place>,
+ }
+ 
+ /// What the pair reports.
+@@ -108,7 +106,7 @@ impl<'a> SyncedViews<'a> {
+         let SyncedViews { label, state, captions } = self;
+         let (left, right) = states;
+         let lead = state.lead;
+-        let SyncedViewsState { at, last_offset, last_current, .. } = state;
++        let SyncedViewsState { at, last, .. } = state;
+         let (leader, follower) = match lead {
+             Lead::Left => (left, right),
+             Lead::Right => (right, left),
+@@ -146,10 +144,10 @@ impl<'a> SyncedViews<'a> {
+                     half(ui, rect, leader, this)
+                 } else {
+                     let mut copy = follower.clone();
+-                    let (mut offset, mut current) = (*last_offset, *last_current);
+-                    follow(leader, &mut copy, &mut offset, &mut current);
++                    let mut place = *last;
++                    follow(leader, views[active].as_ref().and_then(|out| out.place), &mut copy, &mut place);
+                     let output = half(ui, rect, &mut copy, this);
+-                    followed = Some((copy, offset, current));
++                    followed = Some((copy, place));
+                     output
+                 };
+             }
+@@ -157,10 +155,9 @@ impl<'a> SyncedViews<'a> {
+         });
+         // Once per pass, after the real run: the follower and what it followed from are stored.
+         split.settle(|_, followed| {
+-            if let Some((copy, offset, current)) = followed.take() {
++            if let Some((copy, place)) = followed.take() {
+                 *follower = copy;
+-                *last_offset = offset;
+-                *last_current = current;
++                *last = place;
+             }
+         });
+         if let Some(pane) = split.output.activated {
+@@ -186,12 +183,11 @@ fn cut_band(rect: Rect, height: f32) -> (Rect, Rect) {
+     (Rect::from_min_max(rect.min, pos2(rect.max.x, edge)), Rect::from_min_max(pos2(rect.min.x, edge), rect.max))
+ }
+ 
+-/// The follower takes the leader's zoom, layout and rotation, its scroll offset once the leader has moved since the
+-/// last copy, and, when one page shows at a time, the leader's current page once it has changed (a continuous view's
+-/// current page follows from the offset). Returns whether anything changed.
++/// The follower takes the leader's zoom, layout and rotation, and once the leader has moved since the last time, where it
++/// stands on its current page (`place`): the offsets themselves count from the edge of a layout as wide as the document's
++/// widest page, and down one page at a time past all the pages before, so they are not the same place in another document.
+ // pdfcraft: crates/ui-egui/src/workflows/compare_ui.rs:362 `compare_area`.
+-fn follow(leader: &PageViewState, follower: &mut PageViewState, last_offset: &mut Option<(f64, f64)>, last_current: &mut Option<usize>) -> bool {
+-    let before = follower.clone();
++fn follow(leader: &PageViewState, place: Option<Place>, follower: &mut PageViewState, last: &mut Option<Place>) {
+     follower.zoom = leader.zoom;
+     follower.fit = leader.fit;
+     follower.display = leader.display;
+@@ -200,15 +196,8 @@ fn follow(leader: &PageViewState, follower: &mut PageViewState, last_offset: &mu
+     follower.page_gaps = leader.page_gaps;
+     follower.hide_white_space = leader.hide_white_space;
+     follower.rotation = leader.rotation;
+-    if *last_offset != Some(leader.offset) {
+-        follower.offset = leader.offset;
+-        *last_offset = Some(leader.offset);
++    if place.is_some() && *last != place {
++        follower.follow = place;
++        *last = place;
+     }
+-    if *last_current != Some(leader.current) {
+-        if !leader.continuous {
+-            follower.go_to(leader.current);
+-        }
+-        *last_current = Some(leader.current);
+-    }
+-    *follower != before
+ }
+diff --git a/vendor/craft-pages/src/ui/view.rs b/vendor/craft-pages/src/ui/view.rs
+index ba06ae39f..56ba6399a 100644
+--- a/vendor/craft-pages/src/ui/view.rs
++++ b/vendor/craft-pages/src/ui/view.rs
+@@ -20,7 +20,8 @@ use self::pager::wheel_turn;
+ use self::pictures::{PageMetrics, PagePictures, page_stores, picture_options};
+ use super::access::AccessDescriber;
+ use crate::layout::{
+-    Fit, LayoutOptions, PageDisplay, PageSpacing, PagedLayout, SCREEN_POINTS_PER_POINT, ViewDefaults, ZOOM_RANGE, fit_scale, place_pages, shown_row,
++    Fit, LayoutOptions, PageDisplay, PageSpacing, PagedLayout, SCREEN_POINTS_PER_POINT, ViewDefaults, ZOOM_RANGE, fit_scale, place_pages, sane_dim,
++    shown_row,
+ };
+ use craft_behavior::geometry::{SnapOptions, SnapTarget, SnapTargets};
+ use craft_behavior::kurbo::{Point, Rect as DocRect, Size};
+@@ -115,6 +116,9 @@ pub struct PageViewState {
+     /// A page or spread the next pass turns to: forward when `true`; that pass clears it.
+     #[serde(skip)]
+     pub turn: Option<bool>,
++    /// Where the view this one follows stands, for the next pass to stand there too; that pass clears it.
++    #[serde(skip)]
++    pub(crate) follow: Option<Place>,
+ }
+ 
+ /// Where the creative set's page view ([`ComponentSet::Creative`](craft_theme::ComponentSet::Creative)) takes its
+@@ -215,6 +219,7 @@ impl PageViewState {
+             rotation: 0,
+             go_to: None,
+             turn: None,
++            follow: None,
+         }
+     }
+ 
+@@ -419,6 +424,8 @@ pub struct PageViewOutput {
+     pub textures: TextureStatistics,
+     /// The spacing the pass laid the pages out with.
+     pub spacing: PageSpacing,
++    /// Where the pass left the view, for one that follows it; `None` with no pages.
++    pub(crate) place: Option<Place>,
+     resident: usize,
+ }
+ 
+@@ -753,12 +760,15 @@ impl<'a> PageView<'a> {
+         let full = rect;
+         let rect = canvas_rect;
+         let viewport = Size::new(f64::from(rect.width()), f64::from(rect.height()));
++        let build = Geometry { sizes: &sizes, viewport, options, spacing, bodies, go_to_place, fill_screen, cache: RefCell::new(None) };
++        if let Some(place) = state.follow.take() {
++            build.follow(state, place);
++        }
+         // The canvas is given the view of the state as the pass will read it.
+         let mut start = state.clone();
+         start.normalise();
+-        let build = Geometry { sizes: &sizes, viewport, options, spacing, bodies, go_to_place, fill_screen, cache: RefCell::new(None) };
+         let geo = build.of(&start);
+-        let frame = Frame::of(&geo);
++        let frame = Frame::of(&geo, start.offset.0, viewport.width);
+         let given = frame.view(rect, start.offset, geo.scale / SCREEN_POINTS_PER_POINT);
+         let mut navigation = navigation;
+         // The canvas keeps the view inside the shown row, as the pass does, so a wheel share that cannot pan a row at its
+@@ -844,6 +854,7 @@ impl<'a> PageView<'a> {
+             pasteboard: seen.pasteboard,
+             textures: seen.textures,
+             spacing,
++            place: seen.place,
+             resident: seen.resident,
+         }
+     }
+@@ -889,6 +900,8 @@ struct Seen {
+     textures: TextureStatistics,
+     /// The page pictures held.
+     resident: usize,
++    /// Where the pass leaves the view.
++    place: Option<Place>,
+     /// What the caller stores after the real run.
+     next: Option<Next>,
+ }
+@@ -911,7 +924,8 @@ impl Seen {
+                 scale: SCREEN_POINTS_PER_POINT,
+                 row: 0..0,
+                 doc: DocRect::ZERO,
+-                pages: DocRect::ZERO,
++                x_range: (0.0, 0.0),
++                fits_across: false,
+                 scroll_rows: Vec::new(),
+             }),
+             frame,
+@@ -923,6 +937,7 @@ impl Seen {
+             pasteboard: None,
+             textures: TextureStatistics::default(),
+             resident: 0,
++            place: None,
+             next: None,
+         }
+     }
+@@ -934,6 +949,12 @@ impl Seen {
+ #[derive(Clone, Debug, Default)]
+ struct Memory {
+     discrete_thumb: Option<ThumbPosition>,
++    /// How far across the scroll bars' view of one row at a time lies from the layout's. A thumb drag goes on only from
++    /// the view it proposed, and a row it turned to can have another place across: that move goes in here.
++    bar_shift: f64,
++    /// While the vertical thumb is dragged, whether it was pressed with no horizontal bar beside it: the bar coming or
++    /// going with the rows would change the track's length under the pointer.
++    vertical_only: Option<bool>,
+     layout: Option<(LayoutKey, Arc<Placed>)>,
+     offset: Option<(f64, f64)>,
+ }
+@@ -949,8 +970,11 @@ struct Frame {
+ }
+ 
+ impl Frame {
+-    fn of(geo: &Placed) -> Frame {
+-        Frame { origin: Point::new(geo.doc.x0, geo.doc.y0), zoom: geo.scale / SCREEN_POINTS_PER_POINT }
++    /// The mapping for a view `vw` wide at the offset `x` across. The canvas keeps a row that fits in its middle, so the
++    /// origin moves with an offset that does not: nothing but a new offset moves the row sideways.
++    fn of(geo: &Placed, x: f64, vw: f64) -> Frame {
++        let left = if geo.fits_across { x.clamp(geo.x_range.0, geo.x_range.1) + (vw - geo.doc.width()) / 2.0 } else { geo.doc.x0 };
++        Frame { origin: Point::new(left, geo.doc.y0), zoom: geo.scale / SCREEN_POINTS_PER_POINT }
+     }
+ 
+     /// The document the view shows.
+@@ -1068,15 +1092,18 @@ fn run_pass(
+     // A display, continuous, cover, fit or rotation other than the layout placed last keeps the current page in
+     // view. Writing a field to the value it has changes nothing, and the first pass has no layout to differ from.
+     let previous = mem.layout.take();
+-    let reposition = state.go_to.is_none() && previous.as_ref().is_some_and(|(key, _)| key.display_differs(&state));
+-    if reposition {
++    let display_differs = previous.as_ref().is_some_and(|(key, _)| key.display_differs(&state));
++    if display_differs && state.go_to.is_none() {
+         state.go_to(state.current);
+     }
+     // The layout the canvas was given its view for: what this pass draws, whatever the pass makes of the state.
+     let drawn = build.of(&state);
+-    let drawn_frame = Frame::of(&drawn);
++    let drawn_frame = Frame::of(&drawn, state.offset.0, vw);
+     let mut geo = Arc::clone(&drawn);
+     let started_on = state.current;
++    // Showing one row at a time: a row this view did not show last, or not so, and another room for the same one.
++    let new_row = !state.continuous && previous.as_ref().is_none_or(|(key, last)| display_differs || last.row != geo.row || key.sizes != build.sizes);
++    let new_room = !state.continuous && previous.as_ref().is_some_and(|(key, _)| key.room_differs(build, &state));
+ 
+     // A scale the fit (a new viewport or pages) or the app changed keeps the document point at the centre of the
+     // view where it was, unless the app moved the view or asked for a go-to in the same breath.
+@@ -1093,10 +1120,17 @@ fn run_pass(
+             state.offset = offset;
+         }
+     }
++    if new_row {
++        state.offset.0 = geo.arrive_x(state.fit, state.offset, (vw, vh), build.spacing.side);
++    } else if new_room && geo.fits_across {
++        state.offset.0 = geo.middle(vw);
++    }
+     // Switching fit or display also places the current page at the top. Use that same
+     // destination for this paint, before the normal go-to processing commits it.
+-    if reposition && let Some(top) = state.go_to {
+-        state.offset = go_to_offset(top, &geo, state.continuous, state.offset, (vw, vh), &build.spacing, build.go_to_place);
++    if (display_differs || new_row)
++        && let Some(top @ GoTo::Top { .. }) = state.go_to
++    {
++        state.offset = come_to(build, &geo, &state, top, state.offset, new_row);
+     }
+     state.zoom = geo.scale / SCREEN_POINTS_PER_POINT;
+ 
+@@ -1118,7 +1152,7 @@ fn run_pass(
+             }
+         };
+         geo = zoom_about(build, &mut state, &geo, rect, pointer, target.zoom / given.zoom);
+-        let (xs, ys) = (offset_range(geo.doc.x0, geo.doc.x1, vw), geo.y_range(vh));
++        let (xs, ys) = (geo.x_range, geo.y_range(vh));
+         state.offset = (state.offset.0.clamp(xs.0, xs.1), state.offset.1.clamp(ys.0, ys.1));
+         want = state.offset;
+     } else {
+@@ -1141,9 +1175,9 @@ fn run_pass(
+     // An animated canvas keeps drawing its easing view until it lands.
+     let anchored = state.offset != started.offset;
+     let (drawn, drawn_frame, mut shown) = if (zooming || anchored) && !space.easing() {
+-        let frame = Frame::of(&geo);
+-        let (xs, ys) = (offset_range(geo.doc.x0, geo.doc.x1, vw), geo.y_range(vh));
++        let (xs, ys) = (geo.x_range, geo.y_range(vh));
+         let offset = (want.0.clamp(xs.0, xs.1), want.1.clamp(ys.0, ys.1));
++        let frame = Frame::of(&geo, offset.0, vw);
+         let mut view = frame.view(rect, offset, geo.scale / SCREEN_POINTS_PER_POINT);
+         // As the canvas places a given view: in its own rect (inside the rulers), about the same centre.
+         view.rect = target.rect;
+@@ -1206,12 +1240,15 @@ fn run_pass(
+     if let Some(view) = tool_view {
+         space.set_view(view);
+         shown = space.view;
++        want = drawn_frame.offset_of(view.center, vw, vh);
+         if (view.zoom - drawn_frame.zoom).abs() > drawn_frame.zoom * 1e-9 {
+             state.fit = Fit::None;
+             state.zoom = view.zoom.clamp(*ZOOM_RANGE.start(), *ZOOM_RANGE.end());
+             geo = build.of(&state);
++            // The margins and gaps do not grow with the zoom: the point of the page in the middle of the tool's view
++            // stays there.
++            want = centred_offset(&drawn, &geo, want, (vw, vh), (vw, vh)).unwrap_or(want);
+         }
+-        want = Frame::of(&geo).offset_of(view.center, vw, vh);
+     }
+ 
+     with_canvas_space(ui, space, |ui| {
+@@ -1271,7 +1308,7 @@ fn run_pass(
+         let slot = PaintSlot::reserve(&ui.painter_at(cx.rect));
+         // The bars edit the view the state keeps, the canvas's settled one: the view on screen is pixel aligned, and a
+         // drag handed it back would differ from the drag's own value and cancel it.
+-        let mut document = drawn_frame.document(&drawn);
++        let mut document = DocRect::from_origin_size(Point::ZERO, drawn_frame.document(&drawn));
+         let mut bar_view = target;
+         let scroll_rows = &drawn.scroll_rows;
+         let discrete = scroll_rows.len() > 1;
+@@ -1279,21 +1316,26 @@ fn run_pass(
+         if discrete {
+             let row = &scroll_rows[row_index];
+             let (lo, hi) = drawn.y_range(vh);
+-            let top = drawn_frame.offset_of(target.center, vw, vh).1.clamp(lo, hi);
++            let (left, top) = drawn_frame.offset_of(target.center, vw, vh);
++            let top = top.clamp(lo, hi);
+             let last = scroll_rows.last().expect("multiple spreads");
+-            document.height = (last.start + last.overflow + vh) / bar_view.zoom;
++            // In screen points, as a turn to a page of another size changes the zoom that fits it.
++            bar_view.zoom = 1.0;
++            let start = drawn_frame.origin.x + mem.bar_shift;
++            document = DocRect::new(start, 0.0, start + drawn.doc.width(), last.start + last.overflow + vh);
++            bar_view.center.x = left + vw / 2.0 + mem.bar_shift;
+             let aligned = row.start + top - lo;
+             // On a fitted page the content stands still between turns; the thumb keeps travelling.
+             // A wheel, command, resize or zoom that relocates the view resets it to that view.
+             let position =
+                 mem.discrete_thumb.filter(|held| held.page == row.page && held.viewport == vh && (held.aligned - aligned).abs() < OFFSET_EPSILON);
+             mem.discrete_thumb = position;
+-            bar_view.center.y = (position.map_or(aligned, |held| held.top) + vh / 2.0) / bar_view.zoom;
++            bar_view.center.y = position.map_or(aligned, |held| held.top) + vh / 2.0;
+         } else {
+             mem.discrete_thumb = None;
+         }
+         let destination = |moved: &CanvasView| {
+-            let top = moved.center.y * moved.zoom - vh / 2.0;
++            let top = moved.center.y - vh / 2.0;
+             // Each spread owns the nearest half of the gap to the next.
+             let next = scroll_rows.partition_point(|r| r.start <= top).saturating_sub(1);
+             let index =
+@@ -1302,7 +1344,7 @@ fn run_pass(
+             let fraction = if row.overflow > 0.0 { ((top - row.start) / row.overflow).clamp(0.0, 1.0) } else { 0.0 };
+             (row, fraction, top)
+         };
+-        let bars = CanvasScrollbars::new(words.scroll_bars.clone(), Bind::given(bar_view), DocRect::from_origin_size(Point::ZERO, document));
++        let bars = CanvasScrollbars::new(words.scroll_bars.clone(), Bind::given(bar_view), document);
+         // The tip names the page at the top of the view the thumb moved to: the bars ask for it once they know the move.
+         let format = env.format();
+         let (top_lo, top_hi) = geo.y_range(vh);
+@@ -1322,26 +1364,27 @@ fn run_pass(
+         let bars = if floating_scrollbars { bars.floating() } else { bars };
+         // Pages that fit the view's width can't scroll sideways, so there is no horizontal bar. The layout drawn
+         // decides, as the bars measure it.
+-        let (x_lo, x_hi) = offset_range(drawn.doc.x0, drawn.doc.x1, vw);
+-        let bars = if x_lo >= x_hi { bars.vertical_only() } else { bars };
++        let vertical_only = mem.vertical_only.unwrap_or(drawn.fits_across || drawn.x_range.0 >= drawn.x_range.1);
++        let bars = if vertical_only { bars.vertical_only() } else { bars };
+         // Full screen's edge-to-edge view (`PageView::fill_screen`) has no scroll bars: nothing is drawn and nothing takes a press
+         // along the window's edges.
+         let bar_moved = if build.fill_screen {
+             drop(bars);
+             None
+         } else {
+-            bars.show_at(ui, cx.rect).view.value().cloned()
++            let out = bars.show_at(ui, cx.rect);
++            mem.vertical_only = (out.dragging == Some(Axis::Y)).then_some(vertical_only);
++            out.view.value().cloned()
+         };
+         let bar_drag = bar_moved.is_some();
+         scrolled |= bar_drag;
+         let bar_want = bar_moved.map(|moved| {
+-            let offset = drawn_frame.offset_of(moved.center, vw, vh);
+-            let page = discrete.then(|| {
+-                let (row, fraction, top) = destination(&moved);
+-                mem.discrete_thumb = Some(ThumbPosition { page: row.page, viewport: vh, aligned: row.start + fraction * row.overflow, top });
+-                (row.page, fraction)
+-            });
+-            BarMove { offset, page }
++            if !discrete {
++                return BarMove { offset: drawn_frame.offset_of(moved.center, vw, vh), page: None };
++            }
++            let (row, fraction, top) = destination(&moved);
++            mem.discrete_thumb = Some(ThumbPosition { page: row.page, viewport: vh, aligned: row.start + fraction * row.overflow, top });
++            BarMove { offset: (moved.center.x - vw / 2.0 - mem.bar_shift, want.1), page: Some((row.page, fraction)) }
+         });
+         let bar_shapes = slot.take_after(&ctx);
+ 
+@@ -1384,6 +1427,7 @@ fn run_pass(
+             pasteboard: Some(pasteboard),
+             textures,
+             resident: textures.entries,
++            place: None,
+             next: None,
+         };
+         let pending =
+@@ -1448,6 +1492,7 @@ impl Pending {
+                     state.zoom = geo.scale / SCREEN_POINTS_PER_POINT;
+                     let (lo, hi) = geo.y_range(vh);
+                     want.1 = if forward { lo } else { hi };
++                    want.0 = geo.arrive_x(state.fit, want, (vw, vh), build.spacing.side);
+                 }
+                 // Past either end there is nowhere to go: the view stays where it was.
+                 None => want.1 = state.offset.1,
+@@ -1460,38 +1505,46 @@ impl Pending {
+         state.go_to = go_to.filter(|_| pointer_zoom);
+         let went = go_to.is_some();
+         if let Some(go_to) = go_to {
+-            geo = place_go_to(build, &mut state, go_to, (vw, vh));
+-            want = go_to_offset(go_to, &geo, state.continuous, want, (vw, vh), &build.spacing, build.go_to_place);
++            let last = std::mem::replace(&mut geo, place_go_to(build, &mut state, go_to, (vw, vh)));
++            want = come_to(build, &geo, &state, go_to, want, !state.continuous && last.row != geo.row);
+         }
+         // Turned by Left or Right at an edge, a row wider than the view starts at the edge the reader comes from, so
+         // the next key scrolls across it rather than turning again.
+         if let Some(forward) = keys.across.filter(|_| state.current != before_turn)
+-            && let Some(row) = row_rect(&geo, state.current, &options)
++            && let Some(row) = if state.continuous { row_rect(&geo, state.current, &options) } else { geo.crossed(want.1, vh) }
+             && row.width() + 2.0 * build.spacing.side > vw
+         {
+             want.0 = if forward { row.x0 - build.spacing.side } else { row.x1 + build.spacing.side - vw };
+         }
+-        if let Some(bar) = bar_want {
++        if let Some(bar) = &bar_want {
+             want = bar.offset;
+             if let Some((page, fraction)) = bar.page {
+-                if !geo.row.contains(&page) {
++                let turned = !geo.row.contains(&page);
++                if turned {
+                     state.current = page;
+                     geo = build.of(&state);
+                     state.zoom = geo.scale / SCREEN_POINTS_PER_POINT;
+                 }
+                 let (lo, hi) = geo.y_range(vh);
+                 want.1 = lo + (hi - lo) * fraction;
++                if turned {
++                    want.0 = geo.arrive_x(state.fit, want, (vw, vh), build.spacing.side);
++                }
+             }
+         }
+ 
+-        let (xs, ys) = (offset_range(geo.doc.x0, geo.doc.x1, vw), geo.y_range(vh));
++        let (xs, ys) = (geo.x_range, geo.y_range(vh));
+         let offset = (want.0.clamp(xs.0, xs.1), want.1.clamp(ys.0, ys.1));
++        if let Some(BarMove { offset: proposed, page: Some(_) }) = &bar_want {
++            mem.bar_shift += proposed.0 - offset.0;
++        }
+         state.offset = offset;
+         if state.continuous && count > 0 && !went && mem.offset.is_some_and(|last| last != offset) {
+             state.current = shown_most(&geo.layout, state.current, offset.1, vh);
+         }
+         mem.offset = Some(offset);
+         mem.layout = build.cache.borrow().clone();
++        seen.place = geo.place(&state);
+         seen.current_changed = state.current != started_on;
+         seen.next = Some(Next { started, state, mem, edit });
+     }
+@@ -1555,10 +1608,24 @@ fn place_go_to(build: &Geometry, state: &mut PageViewState, go_to: GoTo, (vw, vh
+     geo
+ }
+ 
++/// The offset that brings the view from `want` to `go_to` in `geo`, laid out for `state`: [`go_to_offset`], showing one
++/// row at a time from where the view comes to the row ([`Placed::arrive_x`]), a `new_row` or the one it shows.
++fn come_to(build: &Geometry, geo: &Placed, state: &PageViewState, go_to: GoTo, mut want: (f64, f64), new_row: bool) -> (f64, f64) {
++    let view = (build.viewport.width, build.viewport.height);
++    let at = |want| go_to_offset(go_to, geo, state.continuous, want, view, &build.spacing, build.go_to_place);
++    if !state.continuous {
++        let fit = if new_row { state.fit } else { Fit::None };
++        want.0 = geo.arrive_x(fit, (want.0, at(want).1), view, build.spacing.side);
++    }
++    at(want)
++}
++
+ /// The offset that shows `go_to` in `geo`, a view `(vw, vh)` points: `want` on an axis the go-to leaves alone or
+ /// gives as NaN. A page's own top puts the view's top where what shows of the row above ends (the document's start
+ /// for the first row), so the space the layout keeps above the page shows and nothing of the page before it; a point
+-/// inside the page goes to the view's top. Out of a continuous view, a page's own top is the top of its row.
++/// inside the page goes to the view's top. Out of a continuous view, a page's own top is the top of its row, unless a
++/// taller page beside it leaves half the view or more empty above it there; and a row that fits across goes to the
++/// middle.
+ fn go_to_offset(
+     go_to: GoTo,
+     geo: &Placed,
+@@ -1572,16 +1639,20 @@ fn go_to_offset(
+     let Some(&r) = geo.layout.rects.get(page) else { return (want.0, geo.doc.y0) };
+     let scale = geo.scale;
+     let on_page = |p: Point| Point::new(r.x0 + p.x * scale, r.y0 + p.y * scale);
+-    let or_want = |x: f64, y: f64| (if x.is_nan() { want.0 } else { x }, if y.is_nan() { want.1 } else { y });
++    let or_want = |x: f64, y: f64| {
++        let x = if geo.fits_across { geo.middle(vw) } else { x };
++        (if x.is_nan() { want.0 } else { x }, if y.is_nan() { want.1 } else { y })
++    };
+     match go_to {
+         GoTo::Top { fraction, .. } => {
+             let (top, bottom) = geo.layout.bands[page];
+             let start = r.y0 + top;
++            let row_top = if start - geo.doc.y0 > vh / 2.0 { start - spacing.margin } else { geo.doc.y0 };
+             // Production's place: the page gap above the page's top, or above the fraction of it, never above the
+             // document's start; out of a continuous view a page's own top is the top of its row.
+             let gap_above = match place {
+                 GoToPlace::GapAbove if continuous || fraction > 0.0 => Some((start + fraction * (bottom - top) - spacing.gap).max(geo.doc.y0)),
+-                GoToPlace::GapAbove => Some(geo.doc.y0),
++                GoToPlace::GapAbove => Some(row_top),
+                 _ => None,
+             };
+             let y = if let Some(y) = gap_above {
+@@ -1591,7 +1662,7 @@ fn go_to_offset(
+             } else if continuous {
+                 geo.layout.rects.iter().zip(&geo.layout.bands).map(|(r, band)| r.y0 + band.1).filter(|&end| end <= start).fold(geo.doc.y0, f64::max)
+             } else {
+-                geo.doc.y0
++                row_top
+             };
+             let x = if r.width() + 2.0 * spacing.side <= vw {
+                 clamp_between(want.0, r.x1 - vw + spacing.side, r.x0 - spacing.side)
+@@ -1780,7 +1851,7 @@ impl KeyMoves {
+ /// page beside wide ones turns at once.
+ fn side_edge(geo: &Placed, state: &PageViewState, options: &LayoutOptions, rect: Rect, forward: bool) -> bool {
+     let width = f64::from(rect.width());
+-    let (lo, hi) = offset_range(geo.doc.x0, geo.doc.x1, width);
++    let (lo, hi) = geo.x_range;
+     let x = state.offset.0;
+     let row = row_rect(geo, state.current, options);
+     if forward { x >= hi - EDGE || row.is_some_and(|r| r.x1 <= x + width + EDGE) } else { x <= lo + EDGE || row.is_some_and(|r| r.x0 >= x - EDGE) }
+@@ -1799,10 +1870,15 @@ struct Placed {
+     scale: f64,
+     /// The pages that show: all when continuous, else the current page or spread.
+     row: Range<usize>,
+-    /// The scroll area in content coordinates: the pages that show with the margins above and below them.
++    /// The scroll area in content coordinates: the pages that show with the margins above and below them (less of them
++    /// where the pages fit the view's height only without), and across, the whole content when continuous, else the row
++    /// that shows with the gutters beside it.
+     doc: DocRect,
+-    /// The part of the pages that show, without the margins.
+-    pages: DocRect,
++    /// The offsets the view can take across. Showing one row at a time, one that fits has those that show it whole: in
++    /// a document of wider pages a zoom about the pointer can leave it off the middle.
++    x_range: (f64, f64),
++    /// Showing one row at a time, the row fits across the view: only a zoom about a point moves it sideways.
++    fits_across: bool,
+     /// Each discrete spread starts one viewport after the preceding spread's last scroll position.
+     scroll_rows: Vec<ScrollRow>,
+ }
+@@ -1829,8 +1905,8 @@ struct ScrollRow {
+     overflow: f64,
+ }
+ 
+-fn scroll_rows(layout: &PagedLayout, options: &LayoutOptions, viewport: f64, margin: f64) -> Vec<ScrollRow> {
+-    let count = layout.rects.len();
++/// The rows of `count` pages, each `height` of its pages tall.
++fn scroll_rows(count: usize, height: impl Fn(Range<usize>) -> f64, options: &LayoutOptions, viewport: f64, margin: f64) -> Vec<ScrollRow> {
+     let mut rows = Vec::new();
+     if options.continuous || count < 2 || viewport <= 0.0 {
+         return rows;
+@@ -1839,8 +1915,8 @@ fn scroll_rows(layout: &PagedLayout, options: &LayoutOptions, viewport: f64, mar
+     let mut start = 0.0;
+     while page < count {
+         let range = shown_row(count, page, options);
+-        let bounds = range.clone().map(|p| band_rect(layout, p)).reduce(|a, b| a.union(b)).expect("a nonempty spread");
+-        let overflow = if bounds.height() <= viewport { 0.0 } else { bounds.height() + 2.0 * margin - viewport };
++        let tall = height(range.clone());
++        let overflow = if tall <= viewport { 0.0 } else { tall + 2.0 * margin - viewport };
+         rows.push(ScrollRow { page, start, overflow });
+         start += overflow + viewport;
+         page = range.end;
+@@ -1852,15 +1928,57 @@ impl Placed {
+     /// The offsets a view `view_height` tall can take down the shown pages: the pages in the view's middle when they
+     /// fit it without their margins, else anywhere over the scroll area.
+     fn y_range(&self, view_height: f64) -> (f64, f64) {
+-        if self.pages.height() <= view_height {
+-            let middle = self.pages.y0 - (view_height - self.pages.height()) / 2.0;
+-            (middle, middle)
+-        } else {
+-            offset_range(self.doc.y0, self.doc.y1, view_height)
++        offset_range(self.doc.y0, self.doc.y1, view_height)
++    }
++
++    /// The offset that puts a row that fits across in the middle of a view `vw` wide.
++    fn middle(&self, vw: f64) -> f64 {
++        ((self.layout.size.width - vw) / 2.0).clamp(self.x_range.0, self.x_range.1)
++    }
++
++    /// The pages of the row that the middle line of a view `vh` tall crosses at the offset `y`: not a page shorter than
++    /// the one beside it, whose empty room above or below shows there.
++    fn crossed(&self, y: f64, vh: f64) -> Option<DocRect> {
++        let (lo, hi) = self.y_range(vh);
++        let line = y.clamp(lo, hi) + vh / 2.0;
++        self.row.clone().map(|page| band_rect(&self.layout, page)).filter(|band| band.y0 <= line && line <= band.y1).reduce(|a, b| a.union(b))
++    }
++
++    /// Where a view `(vw, vh)` points that comes to this row at the offset `(x, y)` stands across it: a row that fits is
++    /// in the middle; one that a fit leaves wider than the view, at the smallest zoom there is, starts at the left; else
++    /// the view stays at `x`, but no farther than the edges of the pages it has before it there ([`crossed`](Self::crossed)).
++    fn arrive_x(&self, fit: Fit, (x, y): (f64, f64), (vw, vh): (f64, f64), side: f64) -> f64 {
++        if self.fits_across {
++            return self.middle(vw);
+         }
++        let Some(pages) = self.crossed(y, vh) else { return x };
++        let (left, right) = (pages.x0 - side, pages.x1 + side - vw);
++        match fit {
++            Fit::Page | Fit::Width => left,
++            Fit::Height | Fit::None => clamp_between(x, left, right),
++        }
++    }
++
++    /// Where a view at the offset `state` has stands on its current page.
++    fn place(&self, state: &PageViewState) -> Option<Place> {
++        let page = self.layout.rects.get(state.current)?;
++        let (x, y) = state.offset;
++        Some(Place { page: state.current, x: (x - page.center().x) / self.scale, y: if state.continuous { y } else { (y - page.y0) / self.scale } })
+     }
+ }
+ 
++/// Where a pass leaves a view, as another over other pages takes it up ([`SyncedViews`](super::SyncedViews)).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Place {
++    /// The current page.
++    page: usize,
++    /// The view's left edge from the page's middle, in page points: the layouts of two documents, as wide as their
++    /// widest pages, have the same page at other places across.
++    x: f64,
++    /// The view's top from the page's in page points; in a continuous view, the scroll offset.
++    y: f64,
++}
++
+ /// What a layout is made from, so a pass with the same inputs reuses the last layout.
+ #[derive(Clone, Debug, PartialEq)]
+ struct LayoutKey {
+@@ -1889,6 +2007,11 @@ impl LayoutKey {
+             || self.fit != state.fit
+             || self.rotation != state.rotation
+     }
++
++    /// Whether a pass of `build` for `state` has another room for the pages across, or another space between them.
++    fn room_differs(&self, build: &Geometry<'_>, state: &PageViewState) -> bool {
++        self.viewport.width != build.viewport.width || self.spacing != build.spacing || self.options != build.layout_options(state)
++    }
+ }
+ 
+ /// What a layout is made from.
+@@ -1964,9 +2087,48 @@ impl Geometry<'_> {
+         // view sit in its middle.
+         let whole = DocRect::new(0.0, 0.0, layout.size.width, layout.size.height);
+         let pages = row.clone().map(|p| band_rect(&layout, p)).reduce(|a, b| a.union(b));
+-        let doc = pages.map_or(whole, |shown| DocRect::new(0.0, shown.y0 - self.spacing.margin, layout.size.width, shown.y1 + self.spacing.margin));
+-        let scroll_rows = scroll_rows(&layout, &options, self.viewport.height, self.spacing.margin);
+-        Placed { layout, scale, row, doc, pages: pages.unwrap_or(whole), scroll_rows }
++        let Size { width: vw, height: vh } = self.viewport;
++        let doc = pages.map_or(whole, |shown| {
++            let spare = vh - shown.height();
++            let margin = if spare >= 0.0 { self.spacing.margin.min(spare / 2.0) } else { self.spacing.margin };
++            let (x0, x1) = if state.continuous { (0.0, layout.size.width) } else { (shown.x0 - self.spacing.side, shown.x1 + self.spacing.side) };
++            DocRect::new(x0, shown.y0 - margin, x1, shown.y1 + margin)
++        });
++        let fits_across = !state.continuous && doc.width() <= vw + OFFSET_EPSILON;
++        let x_range = if fits_across {
++            let lo = (doc.x1 - vw).max(0.0);
++            (lo, doc.x0.min(layout.size.width - vw).max(lo))
++        } else {
++            offset_range(doc.x0, doc.x1, vw)
++        };
++        let height = |row: Range<usize>| {
++            let page = row.start;
++            let shown = row.map(|p| band_rect(&layout, p)).reduce(|a, b| a.union(b)).expect("a nonempty spread").height();
++            // Fitted one page at a time, each page has a zoom of its own. It is measured at that, whichever page shows
++            // now, so that the rows stay where they are under a scroll bar's thumb that turns the pages.
++            match fit_scale(self.sizes, self.viewport, state.fit, &options, &self.spacing, Some(page)) {
++                Some(own) if own != scale && options.display == PageDisplay::Single => {
++                    let whole = sane_dim(self.sizes[page].height) * own;
++                    shown / layout.rects[page].height() * if options.page_gaps { whole } else { whole.round() }
++                }
++                _ => shown,
++            }
++        };
++        let scroll_rows = scroll_rows(count, height, &options, vh, self.spacing.margin);
++        Placed { layout, scale, row, doc, x_range, fits_across, scroll_rows }
++    }
++
++    /// Puts `state` at `place`, where the view it follows stands, as the app would write it.
++    fn follow(&self, state: &mut PageViewState, place: Place) {
++        let page = place.page.min(self.sizes.len().saturating_sub(1));
++        if !state.continuous {
++            state.current = page;
++        }
++        state.normalise();
++        let geo = self.of(state);
++        if let Some(on) = geo.layout.rects.get(page) {
++            state.offset = (on.center().x + place.x * geo.scale, if state.continuous { place.y } else { on.y0 + place.y * geo.scale });
++        }
+     }
+ }
+ 

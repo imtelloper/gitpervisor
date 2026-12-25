@@ -33028,6 +33028,28 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       vendor/craft-theme/themes/tokyo-night.json
       vendor/craft-theme/themes/vectorcraft-modern-medium.json
       vendor/craft-theme/themes/vectorcraft-modern.json
+  0010-photo-shortfalls.patch — transparent photos stay transparent, and a photo that lacks something says what.
+      crates/engine/src/boards/board/mindmap/image.rs
+      crates/engine/src/boards/board/tape.rs
+      crates/engine/src/cmd/create.rs
+      crates/engine/src/cmd/file/open.rs
+      crates/engine/src/cmd/image.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/system_picture_tests.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/commands.rs
+      crates/ui-egui/src/system_picture_tests.rs
+      crates/ui-egui/src/widgets/colorpicker.rs
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad-alpha.avif
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),
@@ -60520,6 +60542,97 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/engine/src/ffmpeg_bridge.rs
       crates/engine/src/ffmpeg_bridge_tests.rs
       crates/platform/src/annexb.rs
+  0026-mxf-sound-beside-pcm-and-without-a-picture.patch — compressed sound beside PCM in MXF, and the sound of an MXF file whose picture nothing here can read.
+      crates/codecs/src/mxf.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/lib.rs
+  0027-ten-bit-v210-in-movies-and-avi.patch — uncompressed 10-bit video (v210) in QuickTime and AVI keeps its 10 bits.
+      crates/codecs/src/avi.rs
+      crates/codecs/src/avi_tests.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/tests.rs
+      crates/codecs/src/video.rs
+      crates/export/src/ten_bit_tests.rs
+      docs/gaps.md
+  0028-copies-that-end-early-and-damaged-hevc.patch — a copy that ends before its original says so, and a file that can't be decoded is said to be damaged.
+      crates/codecs/src/avi.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/mxf.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/lib.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0029-hevc-layers-in-matroska-and-second-eyes.patch — transparency of HEVC in MKV and TS, and movies with a picture for each eye.
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/mp4/tests.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/stream-headers/src/hevc/params.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0030-prores-whose-color-changes-to-a-reserved-value.patch — a movie whose color tags change to a reserved value on the way is converted.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+  0031-pictures-windows-vp9-decoder-passes-over.patch — pictures that Windows' VP8 and VP9 decoder passes over are found and decoded again.
+      crates/codecs/src/video.rs
+      crates/platform/src/media_foundation.rs
+      crates/platform/src/restarting.rs
+      crates/platform/tests/it/media_foundation.rs
+  0032-ui-tests-that-wait-by-the-clock.patch — two UI tests wait by the clock.
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/ui-egui/tests/it/clip_mismatch_ui.rs
+      crates/ui-egui/tests/it/color_ui.rs
+  0033-photos-cut-short-or-without-their-transparency.patch — transparent HEIC and AVIF photos on Windows, and a word on photos that lack something.
+      crates/engine/src/commands.rs
+      crates/engine/src/image_sequence_tests.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad-alpha.avif
+  0034-transparency-of-photos-from-ffmpeg.patch — the transparency an older Windows leaves out of a photo is read with the user's FFmpeg.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+  0035-what-a-copy-lacks-told-again.patch — what a converted copy lacks is told again when another project takes the copy.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+  0036-messages-that-stayed-english.patch — messages about files that don't open, or not whole, that stayed English in the Korean interface.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
+  0037-trimmed-and-still-movies-are-whole.patch — two kinds of whole movie are no longer said to be cut short.
+      crates/codecs/src/mp4.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/lib.rs
+  0038-video-of-another-kind-is-not-called-damaged.patch — video of a kind no decoder takes is not called damaged.
+      crates/codecs/src/lib.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/platform/src/restarting.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
@@ -88454,12 +88567,128 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/src/canvas.rs
       crates/ui-egui/src/canvas/zoom.rs
       crates/ui-egui/tests/it/view.rs
+  0018-craft-pages-copy.patch — craft-pages as a vendored copy
+      Cargo.lock
+      Cargo.toml
+      vendor/craft-pages/Cargo.toml
+      vendor/craft-pages/LICENSE-APACHE
+      vendor/craft-pages/LICENSE-MIT
+      vendor/craft-pages/README.md
+      vendor/craft-pages/src/layout.rs
+      vendor/craft-pages/src/layout_tests.rs
+      vendor/craft-pages/src/lib.rs
+      vendor/craft-pages/src/numbering.rs
+      vendor/craft-pages/src/range.rs
+      vendor/craft-pages/src/range_tests.rs
+      vendor/craft-pages/src/setup.rs
+      vendor/craft-pages/src/ui/access.rs
+      vendor/craft-pages/src/ui/column_bar.rs
+      vendor/craft-pages/src/ui/column_bar/stories.rs
+      vendor/craft-pages/src/ui/fixtures.rs
+      vendor/craft-pages/src/ui/grid.rs
+      vendor/craft-pages/src/ui/grid/stories.rs
+      vendor/craft-pages/src/ui/header_footer.rs
+      vendor/craft-pages/src/ui/header_footer/stories.rs
+      vendor/craft-pages/src/ui/list.rs
+      vendor/craft-pages/src/ui/list/stories.rs
+      vendor/craft-pages/src/ui/margins.rs
+      vendor/craft-pages/src/ui/margins/stories.rs
+      vendor/craft-pages/src/ui/marks.rs
+      vendor/craft-pages/src/ui/marks/stories.rs
+      vendor/craft-pages/src/ui/mod.rs
+      vendor/craft-pages/src/ui/page_rulers.rs
+      vendor/craft-pages/src/ui/page_rulers/stories.rs
+      vendor/craft-pages/src/ui/preview.rs
+      vendor/craft-pages/src/ui/preview/stories.rs
+      vendor/craft-pages/src/ui/range.rs
+      vendor/craft-pages/src/ui/range/stories.rs
+      vendor/craft-pages/src/ui/reading.rs
+      vendor/craft-pages/src/ui/reading/stories.rs
+      vendor/craft-pages/src/ui/setup.rs
+      vendor/craft-pages/src/ui/setup/stories.rs
+      vendor/craft-pages/src/ui/sync_views.rs
+      vendor/craft-pages/src/ui/sync_views/stories.rs
+      vendor/craft-pages/src/ui/table/edges.rs
+      vendor/craft-pages/src/ui/table/mod.rs
+      vendor/craft-pages/src/ui/table/properties.rs
+      vendor/craft-pages/src/ui/table/selection.rs
+      vendor/craft-pages/src/ui/table/size_picker.rs
+      vendor/craft-pages/src/ui/table/stories.rs
+      vendor/craft-pages/src/ui/text_selection.rs
+      vendor/craft-pages/src/ui/text_selection/stories.rs
+      vendor/craft-pages/src/ui/thumbnails.rs
+      vendor/craft-pages/src/ui/thumbnails/stories.rs
+      vendor/craft-pages/src/ui/view.rs
+      vendor/craft-pages/src/ui/view/pager.rs
+      vendor/craft-pages/src/ui/view/pictures.rs
+      vendor/craft-pages/src/ui/view/stories.rs
+      vendor/craft-pages/tests/it/access.rs
+      vendor/craft-pages/tests/it/main.rs
+      vendor/craft-pages/tests/it/range.rs
+      vendor/craft-pages/tests/it/rulers.rs
+      vendor/craft-pages/tests/it/setup.rs
+      vendor/craft-pages/tests/it/size_picker.rs
+      vendor/craft-pages/tests/it/sync_views.rs
+      vendor/craft-pages/tests/it/text_select.rs
+      vendor/craft-pages/tests/it/text_tables.rs
+      vendor/craft-pages/tests/it/thumbnails.rs
+      vendor/craft-pages/tests/it/views.rs
+  0019-scroll-over-the-page-that-shows.patch — the page view scrolls over the page that shows, not the document's widest
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/canvas/zoom.rs
+      crates/ui-egui/tests/it/compare.rs
+      crates/ui-egui/tests/it/view.rs
+      vendor/craft-pages/src/layout.rs
+      vendor/craft-pages/src/ui/sync_views.rs
+      vendor/craft-pages/src/ui/view.rs
+  0020-screenshot-to-a-file.patch — ui.screenshot writes a picture too large for a reply to a file
+      crates/ui-egui/src/control.rs
+  0021-photos-that-lack-something.patch — a photo that opened with something missing says what
+      crates/automation/src/assemble.rs
+      crates/automation/src/tools.rs
+      crates/automation/tests/it/automation.rs
+      crates/create/README.md
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      crates/engine/src/signature_image.rs
+      crates/engine/src/signature_scan.rs
+      crates/engine/src/signature_scan/tests.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/picks.rs
+      crates/ui-egui/src/i18n.rs
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/platform/open_worker.rs
+      crates/ui-egui/src/platform/open_worker/tests.rs
+      crates/ui-egui/src/tools/fill_sign/scan.rs
+      crates/ui-egui/src/tools/sign_ui.rs
+      crates/ui-egui/tests/it/fill_sign.rs
+      docs/file-format-parity.md
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad-alpha.avif
+  0022-long-documents-two-pages-at-a-time.patch — a long document two pages at a time is as quick as one page at a time
+      crates/ui-egui/tests/it/view.rs
+      vendor/craft-pages/src/ui/view.rs
+  0023-signature-from-a-raw-photo.patch — a signature takes a camera raw photo of the usual sizes
+      crates/create/src/system_picture.rs
+      crates/engine/src/signature_image.rs
+      crates/engine/src/signature_scan.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
 models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF or camera raw decoders, no PRC 3D.
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
 ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
+
+Among the crates listed below as "workspace", these come from the patches: craft-image-codecs, craft-theme and
+craft-pages are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,
+MIT OR Apache-2.0) - the first without modules, the second without its Adwaita and Breeze built-in themes, the third
+with another way of scrolling documents of mixed page sizes. os-still is Gitpervisor's own crate.
 
 Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)
 and egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons). The upstream files below also name
@@ -100678,13 +100907,11 @@ craft-opc 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-lib
 --- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
-craft-pages 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58
+craft-pages 0.1.0 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as craft 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
 craft-pdf 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58

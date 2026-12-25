@@ -1,0 +1,137 @@
+Filmvisor patch 0030 — a movie whose color tags change to a reserved value on the way is converted.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: FFmpeg 8 stops at the first picture tagged with a color it has no conversion for, so no copy was made of such a ProRes file.
+- engine/src/ffmpeg_bridge.rs: when the first conversion failed for that reason, it is run once more with one color matrix for every
+  picture. Files whose first conversion works take the same path as before.
+
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index ebe7fd91444a899c550d5b65acbef635a9c728d7..59a0a349337c40804fd08424c44ee7bb49d20035 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -343,23 +343,34 @@ impl Bridge {
+         }
+         let deep = heard.picture.as_deref().and_then(Deep::of).filter(|_| matches!(picture, Picture::Encode(_)));
+         let done = |ms| progress.done.store(ms, Ordering::Relaxed);
+-        if let (Some(deep), Picture::Encode(color)) = (deep.filter(|d| d.fits), picture) {
+-            // as the filter has it, see [`arguments`]
+-            let color = color.map(|c| if deep.rgb { ColorInfo { matrix: Matrix::Bt709, range: Range::Limited, ..c } } else { c });
+-            let file = std::fs::File::create(&part.0).map_err(|e| format!("{}: {e}", part.0.display()))?;
+-            self.run(&arguments(&input, &part.0, decoder, Picture::Raw(deep), &sound, None), progress, &mut Heard::default(), |out| {
+-                let movie = std::io::BufWriter::new(file);
+-                filmcraft_export::write_raw_movie(out, movie, deep.config, color, done).map(drop).map_err(|e| e.to_string())
+-            })?;
+-        } else {
+-            self.run(&arguments(&input, &part.0, decoder, picture, &sound, None), progress, &mut Heard::default(), |out| {
+-                each_line(out, |line| {
+-                    if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<u64>().ok()) {
+-                        done(us / 1000);
+-                    }
+-                });
+-                Ok(())
+-            })?;
++        let write = |settled: Option<Matrix>| {
++            let args = |picture| {
++                let args = arguments(&input, &part.0, decoder, picture, &sound, None);
++                if let Some(matrix) = settled { with_one_matrix(args, matrix) } else { args }
++            };
++            if let (Some(deep), Picture::Encode(color)) = (deep.filter(|d| d.fits), picture) {
++                // as the filter has it, see [`arguments`]
++                let color = color.map(|c| if deep.rgb { ColorInfo { matrix: Matrix::Bt709, range: Range::Limited, ..c } } else { c });
++                let file = std::fs::File::create(&part.0).map_err(|e| format!("{}: {e}", part.0.display()))?;
++                self.run(&args(Picture::Raw(deep)), progress, &mut Heard::default(), |out| {
++                    let movie = std::io::BufWriter::new(file);
++                    filmcraft_export::write_raw_movie(out, movie, deep.config, color, done).map(drop).map_err(|e| e.to_string())
++                })
++            } else {
++                self.run(&args(picture), progress, &mut Heard::default(), |out| {
++                    each_line(out, |line| {
++                        if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<u64>().ok()) {
++                            done(us / 1000);
++                        }
++                    });
++                    Ok(())
++                })
++            }
++        };
++        match (write(None), picture) {
++            // a picture on the way states no color FFmpeg knows: the file's holds for all of them
++            (Err(e), Picture::Encode(Some(color))) if NO_SUCH_COLOR.iter().any(|why| e.contains(why)) => write(Some(color.matrix))?,
++            (written, _) => written?,
+         }
+         let bytes = std::fs::metadata(&part.0).map_or(0, |m| m.len());
+         if bytes == 0 {
+@@ -770,6 +781,29 @@ fn reads_webm_alpha(line: &str) -> Option<&'static str> {
+     [("vp8", "libvpx"), ("vp9", "libvpx-vp9")].into_iter().find(|(name, _)| codec.starts_with(name)).map(|(_, decoder)| decoder)
+ }
+ 
++/// What stops FFmpeg at a picture whose color it has no conversion for: `Unsupported input (…): fmt:yuv422p10le csp:gbr …`, or
++/// that its filters don't take it.
++const NO_SUCH_COLOR: [&str; 2] = ["fmt:yuv", "Error reinitializing filters!"];
++
++/// `args`, with every picture taken for one of `matrix`, whatever it states itself.
++fn with_one_matrix(mut args: Vec<OsString>, matrix: Matrix) -> Vec<OsString> {
++    let name = match matrix {
++        Matrix::Bt601 => "smpte170m",
++        Matrix::Bt709 => "bt709",
++        Matrix::Bt2020Ncl => "bt2020nc",
++    };
++    if let Some(filter) = args.iter().position(|a| a == "-vf").and_then(|i| args.get_mut(i + 1)) {
++        let mut settled = OsString::from(format!("setparams=colorspace={name}:color_primaries=unknown:color_trc=unknown,"));
++        settled.push(&*filter);
++        *filter = settled;
++    }
++    // or the filters would be made anew for that picture, and refuse it before they get to see it
++    if let Some(input) = args.iter().position(|a| a == "-i") {
++        args.splice(input..input, ["-reinit_filter".into(), "0".into()]);
++    }
++    args
++}
++
+ /// FFmpeg's arguments to write what `picture` says of `file`, a full path, and its audio streams `sound` (as 24-bit PCM) to `out`,
+ /// the first `seconds` only if given.
+ /// `decoder`: the one that reads its picture, if not FFmpeg's own choice.
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index b99f3cac1b88368d7f7a690b95ef49248227f514..24b01e4cec8accfe9ba69360882e6d40fc559e45 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -1104,6 +1104,40 @@ impl Rig {
+     }
+ }
+ 
++/// Pictures that state no color FFmpeg knows are of the color the file states.
++#[test]
++#[ignore = "needs an FFmpeg with a ProRes encoder"]
++fn a_color_that_changes_to_none_is_the_files() {
++    let rig = Rig::new("ffmpeg-colors").expect("an FFmpeg");
++    let (path, frames) = (rig.ramps("p.mov", "yuv422p10le", 10, &PRORES), 10);
++    let filter = ["-map", "0:v:0", "-vf", "format=yuv422p10le", "-fps_mode", "passthrough", "-f", "rawvideo"];
++    let reference: Vec<u16> = rig.decoded(&path, &filter).as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
++    let bytes = std::fs::read(&path).unwrap();
++    let pictures: Vec<usize> = bytes.windows(4).enumerate().filter(|(_, w)| w == b"icpf").map(|(i, _)| i).collect();
++    assert_eq!(pictures.len(), frames);
++    // each stops another part of FFmpeg: its scaler, the filters' source, and what finds the formats for them
++    for none in [0, 3, 200] {
++        let mut bytes = bytes.clone();
++        // the primaries, the transfer and the matrix in the header of a ProRes frame (SMPTE RDD 36, 5.1.1)
++        pictures[frames / 2..].iter().for_each(|i| bytes[i + 18..i + 21].fill(none));
++        let path = rig.dir.join(format!("{none}.mov")).to_string_lossy().into_owned();
++        std::fs::write(&path, bytes).unwrap();
++        let mut s = rig.session();
++        let item = rig.import(&mut s, &path);
++        let told = s.drain_events();
++        assert!(told.iter().any(|e| matches!(e, Event::Ffmpeg(Notice::Ready { eight_bit: false, .. }))), "{none}: {told:?}");
++        let src = source(&s, item);
++        let one = DEEP.0 * DEEP.1 * 2;
++        for i in [0, frames / 2, frames - 1] {
++            let frame = src.video_frame(FrameRequest::full(FrameRate::FPS_24.tick_of(i as i64))).unwrap();
++            assert_eq!((frame.color.matrix, frame.color.range), (filmcraft_color::Matrix::Bt709, Range::Limited));
++            let PixelData::Yuv16 { planes, bits: 10, .. } = &frame.data else { panic!("{none}, picture {i}: not 10 bits") };
++            let off = planes.iter().flat_map(|p| p.iter()).zip(&reference[one * i..]).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / one as f64;
++            assert!(off < 1.0, "{none}, picture {i} is off by {off}");
++        }
++    }
++}
++
+ /// Every picture of a deep or transparent original is the one FFmpeg reads from it, in its depth, with its
+ /// transparency and its color, for as long, beside its sound; a timeline composites it; and an 8-bit copy of an
+ /// earlier version is not taken for one.

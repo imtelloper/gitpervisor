@@ -1,0 +1,382 @@
+Filmvisor patch 0036 — messages about files that don't open, or not whole, that stayed English in the Korean interface.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: the reasons FFmpeg didn't start, that no decoder was found or that a job failed were shown as the engine words them.
+- ui-egui/src/app/photos.rs, app/files.rs, jobs.rs, i18n/ko.tsv: they are translated in the status line, in the details of an unreadable
+  picture and in the job list, also where a name or a number stands in the middle.
+- A test reads the sources that word them and fails when one changes.
+
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 88299919191e4fb62ddabc90c77d6c5f50ba0615..396ea948aa498c8d0ca906bd854c4e6d4cbc1309 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -110,6 +110,32 @@ const CUT_SHORT: &str = "the original could not be read to its end";
+ /// What is said of a movie whose picture has a decoder that fails all the way through. The interface translates it.
+ pub const UNDECODABLE: &str = "none of its picture can be decoded, and the file may be damaged";
+ 
++/// Why a copy isn't made, or isn't of use, where that is not FFmpeg's to say. The interface translates them.
++const NOT_STARTED: &str = "FFmpeg did not start";
++const NO_REASON: &str = "it stopped without saying why";
++const NOTHING_WRITTEN: &str = "FFmpeg wrote nothing";
++const READING_FAILED: &str = "reading what FFmpeg wrote failed";
++const OTHER_STREAMS: &str = "FFmpeg found another picture or other audio streams in this file";
++const NOTHING_LACKS: &str = "nothing of this file is left to convert";
++const FILE_CHANGED: &str = "the file changed while its copy was made";
++const NO_COPY: &str = "the copy was not made";
++const COPY_UNREAD: &str = "the copy can't be read";
++const COPY_UNREADABLE: &str = "its converted copy can't be read";
++const LINKED_FOLDER: &str = "this folder is a link, and no copy is written to it";
++pub const FAILURES: [&str; 11] = [
++    NOT_STARTED,
++    NO_REASON,
++    NOTHING_WRITTEN,
++    READING_FAILED,
++    OTHER_STREAMS,
++    NOTHING_LACKS,
++    FILE_CHANGED,
++    NO_COPY,
++    COPY_UNREAD,
++    COPY_UNREADABLE,
++    LINKED_FOLDER,
++];
++
+ /// What the interface tells about files that go through FFmpeg ([`Event::Ffmpeg`]).
+ #[derive(Clone, Debug, PartialEq, serde::Serialize)]
+ pub enum Notice {
+@@ -258,7 +284,7 @@ impl Bridge {
+             Err(e) => {
+                 log::warn!("{name}: its FFmpeg copy is of no use, and is dropped: {e}");
+                 let _ = std::fs::remove_file(&path);
+-                if whole { Err(MediaError::Unsupported(format!("{name}: its converted copy can't be read ({e})"))) } else { opened }
++                if whole { Err(MediaError::Unsupported(format!("{name}: {COPY_UNREADABLE} ({e})"))) } else { opened }
+             }
+         }
+     }
+@@ -266,7 +292,7 @@ impl Bridge {
+     /// Make the folder of the copies, unless it, or the media cache it is in, is a link.
+     fn make_folder(&self) -> Result<(), String> {
+         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+-        if self.dir.parent().is_some_and(cleanable) && cleanable(&self.dir) { Ok(()) } else { Err(format!("{} is a link, not a folder", self.dir.display())) }
++        if self.dir.parent().is_some_and(cleanable) && cleanable(&self.dir) { Ok(()) } else { Err(format!("{}: {LINKED_FOLDER}", self.dir.display())) }
+     }
+ 
+     /// The alpha of each pixel of a HEIC or AVIF picture, from the bytes of its file, where the system leaves the picture (`rgba`,
+@@ -326,7 +352,7 @@ impl Bridge {
+         };
+         let (mut heard, mut decoder, mut clear) = (Heard::default(), None, false);
+         let (mut picture, sound, left) = match &mut missing {
+-            Missing::Nothing => return Err("nothing of this file is left to convert".into()),
++            Missing::Nothing => return Err(NOTHING_LACKS.into()),
+             Missing::Parts { picture: lost, sound } => {
+                 let Lost { has_alpha, layer, shows, .. } = lost.unwrap_or_default();
+                 let mut tried = hear(None, Picture::Copy, 0, &mut heard);
+@@ -429,9 +455,9 @@ impl Bridge {
+         }
+         let bytes = std::fs::metadata(&part.0).map_or(0, |m| m.len());
+         if bytes == 0 {
+-            return Err("FFmpeg wrote nothing".into());
++            return Err(NOTHING_WRITTEN.into());
+         }
+-        let made = open(&part.0, &name, openers).map_err(|e| format!("the copy can't be read: {e}"))?;
++        let made = open(&part.0, &name, openers).map_err(|e| format!("{COPY_UNREAD}: {e}"))?;
+         missing.met_by(&*made)?;
+         // FFmpeg ends well where a file breaks off, or is damaged too much to read on
+         let all = match &missing {
+@@ -452,7 +478,7 @@ impl Bridge {
+         let warnings = told.into_iter().filter(|(lacks, _)| *lacks).map(|(_, what)| what.to_string()).collect();
+         drop(made);
+         if self.copy_now(file).as_deref() != Some(copy) {
+-            return Err("the file changed while its copy was made".into());
++            return Err(FILE_CHANGED.into());
+         }
+         lacks.note(copy)?;
+         // another Filmvisor may have made the same copy meanwhile, and be reading it
+@@ -478,7 +504,7 @@ impl Bridge {
+             // no console window, and below the app's own priority
+             command.creation_flags(0x0800_0000 | 0x0000_4000);
+         }
+-        let mut child = command.spawn().map_err(|e| format!("FFmpeg did not start: {e}"))?;
++        let mut child = command.spawn().map_err(|e| format!("{NOT_STARTED}: {e}"))?;
+         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+         std::thread::scope(|scope| {
+             let read = scope.spawn(move || stdout.map_or(Ok(()), read));
+@@ -513,12 +539,12 @@ impl Bridge {
+                 }
+             };
+             let mut errors = errors.join().unwrap_or_default();
+-            let read = read.join().unwrap_or_else(|_| Err("reading what FFmpeg wrote failed".into()));
++            let read = read.join().unwrap_or_else(|_| Err(READING_FAILED.into()));
+             if status.success() {
+                 return read;
+             }
+             if errors.is_empty() {
+-                errors.push(status.to_string());
++                errors.push(format!("{NO_REASON} ({status})"));
+             }
+             // what stopped the reading stops FFmpeg as well, which only finds its pipe closed
+             errors.extend(read.err());
+@@ -746,7 +772,7 @@ impl Missing {
+             Missing::Whole => info.has_video() || info.has_audio(),
+             Missing::Parts { picture, sound } => info.has_video() == picture.is_some() && info.audio_streams.len() == sound.len(),
+         };
+-        if met { Ok(()) } else { Err("FFmpeg found another picture or other audio streams in this file".into()) }
++        if met { Ok(()) } else { Err(OTHER_STREAMS.into()) }
+     }
+ }
+ 
+@@ -1231,7 +1257,7 @@ fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+         match result {
+             Some(Err(e)) if e == "cancelled" => {}
+             Some(Err(e)) => s.error_toast("ffmpeg", format!("{name}: {e}")),
+-            _ => s.error_toast("ffmpeg", format!("{name}: the copy was not made")),
++            _ => s.error_toast("ffmpeg", format!("{name}: {NO_COPY}")),
+         }
+         return;
+     }
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index c46e5495a9c1e3b1fc183efda3d43925176fe3ff..7007714f2364fccfadcc498bd1767438da2e8510 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -292,6 +292,40 @@ mod tests {
+         assert_eq!(status.matches("Get FFmpeg in Gitpervisor").count(), 1, "{status}");
+     }
+ 
++    /// A file picked in File ▸ Import says why it doesn't open in the words a dropped one does, translated.
++    #[test]
++    fn a_picked_file_is_refused_as_a_dropped_one() {
++        let _english = crate::i18n::English::hold();
++        let attribute = |name: &str, kind: &str, value: &[u8]| [name.as_bytes(), b"\0", kind.as_bytes(), b"\0", &(value.len() as u32).to_le_bytes(), value].concat();
++        let window: Vec<u8> = [0u32, 0, 3, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
++        let half = |name: &str| [name.as_bytes(), b"\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0"].concat();
++        let exr = [
++            b"\x76\x2f\x31\x01\x02\0\0\0".to_vec(),
++            attribute("channels", "chlist", &[half("B"), half("G"), half("R"), vec![0]].concat()),
++            // PIZ
++            attribute("compression", "compression", &[4]),
++            attribute("dataWindow", "box2i", &window),
++            attribute("displayWindow", "box2i", &window),
++            attribute("lineOrder", "lineOrder", &[0]),
++            attribute("pixelAspectRatio", "float", &1f32.to_le_bytes()),
++            attribute("screenWindowCenter", "v2f", &[0; 8]),
++            attribute("screenWindowWidth", "float", &1f32.to_le_bytes()),
++            vec![0; 200],
++        ];
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("smoke.exr");
++        std::fs::write(&path, exr.concat()).unwrap();
++        let ctx = egui::Context::default();
++        let app = || FilmcraftApp::new(filmcraft_engine::Session::default(), &ctx);
++        let (mut picked, mut dropped) = (app(), app());
++        super::import_picked(&mut picked, craft::host::Picked::Paths(vec![path.clone()]), None);
++        dropped.import_paths(&ctx, vec![path.to_string_lossy().into_owned()]);
++        crate::i18n::set_lang(&ctx, crate::i18n::code_lang("ko").unwrap());
++        let shown = [picked, dropped].map(|app| crate::app::photos::translated(app.ui.status));
++        assert_eq!(shown[0], "smoke.exr: PIZ 압축을 쓴 OpenEXR 파일은 이 버전에서 열 수 없습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.");
++        assert_eq!(shown[0], shown[1]);
++    }
++
+     /// What a copy lacks of its original's sound is told with it.
+     #[test]
+     fn a_copy_without_every_sound_says_so() {
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 0af99be32eee97f105ca969633df75c7f430e8a2..d7456c0dc67493574309ee14ea3d89aba6a87dbd 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -37,9 +37,11 @@ impl FilmcraftApp {
+     }
+ }
+ 
+-/// What the engine's messages say of files this app doesn't open.
++/// What the engine's messages say of files this app doesn't open, or not whole; `{…}` stands for what differs. Of two that begin
++/// alike the longer one is first.
+ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+     let others = [
++        SILENT_IN_MXF,
+         filmcraft_media::NOT_SUPPORTED,
+         refused::CONVERT,
+         filmcraft_media::UNRECOGNISED,
+@@ -56,14 +58,63 @@ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+         ffmpeg_bridge::UNDECODABLE,
+         ffmpeg_bridge::LINK_LATER,
+     ];
+-    system::texts().chain(exr::TEXTS).chain(others)
++    system::texts().chain(exr::TEXTS).chain(others).chain(ffmpeg_bridge::SHORTFALLS).chain(ffmpeg_bridge::FAILURES).chain(UNREAD.map(|(_, text)| text))
+ }
+ 
++/// [`ffmpeg_bridge::SILENT`] of the sound MXF files name no codec of.
++const SILENT_IN_MXF: &str = "compressed sound is not supported in this version, and stays silent";
++
++/// Why the picture or the sound of a file that opens can't be read, as the codecs, the systems' decoders and the engine put it, each
++/// after the source file that does.
++const UNREAD: [(&str, &str); 12] = [
++    ("codecs/src/avi.rs", "no decoder for {codec} video in AVI files"),
++    ("codecs/src/mxf.rs", "no decoder for {codec} video in MXF files"),
++    ("codecs/src/lib.rs", "no decoder for {codec} video"),
++    ("platform/src/media_foundation/stream.rs", "this needs the HEVC Video Extensions from the Microsoft Store"),
++    ("platform/src/media_foundation/stream.rs", "this needs the VP9 Video Extensions from the Microsoft Store"),
++    ("platform/src/media_foundation/stream.rs", "this needs the AV1 Video Extension from the Microsoft Store"),
++    (
++        "platform/src/media_foundation/mft.rs",
++        "Windows' media features are not installed; add the Media Feature Pack (on Windows Server, the Media Foundation feature)",
++    ),
++    ("engine/src/dolby_vision.rs", "Dolby Vision configuration changes between samples, so Filmvisor can't show it"),
++    ("engine/src/dolby_vision.rs", "Dolby Vision profile {profile} has no HDR10, SDR or HLG base layer, so Filmvisor can't show it"),
++    ("engine/src/media_pool.rs", "no sound: {codec} is not supported in this version"),
++    ("engine/src/media_pool.rs", "no picture at {time} s"),
++    ("codecs/src/video.rs", "12-bit Motion JPEG is not supported by Filmvisor frames"),
++];
++
+ /// A message of the engine's as the interface shows it: what it says of a file that doesn't open in the interface's language,
+ /// and without what the layers it came through put before that.
+ pub(crate) fn translated(message: String) -> String {
+     let message = without_layers(&without_layers(&message, "unsupported media: "), "decode error: ");
+-    refusals().fold(message, |message, text| if message.contains(text) { message.replace(text, crate::i18n::t(text)) } else { message })
++    refusals().fold(message, |message, text| retold(&message, text))
++}
++
++/// `message` with what `text` says in it in the interface's language. Each `{…}` of `text` is as long as it takes to the word after it.
++fn retold(message: &str, text: &str) -> String {
++    let mut parts = text.split(['{', '}']);
++    let (first, parts) = (parts.next().unwrap_or_default(), parts.collect::<Vec<_>>());
++    let (mut out, mut rest) = (String::new(), message);
++    while let Some((before, after)) = rest.split_once(first) {
++        let (mut after, mut values) = (after, Vec::new());
++        for part in parts.as_chunks::<2>().0 {
++            // a message can hold several, with `; ` between them
++            let Some((value, more)) = after.split_once(part[1]).filter(|(value, _)| !value.contains("; ")) else { break };
++            values.push((part[0], value));
++            after = more;
++        }
++        if values.len() * 2 < parts.len() {
++            let (start, more) = rest.split_at(before.len() + first.len());
++            out.push_str(start);
++            rest = more;
++            continue;
++        }
++        out.push_str(before);
++        out.push_str(&crate::i18n::fmt(crate::i18n::t(text), &values));
++        rest = after;
++    }
++    out + rest
+ }
+ 
+ /// `C:\clips\a.exr: media: unsupported media: a.exr: why` is `a.exr: why`, with `kind` = `unsupported media: `. A message can hold
+@@ -148,7 +199,31 @@ mod tests {
+         for text in refusals() {
+             let shown = translated(format!("a.dng: {text} (why)"));
+             assert!(shown.starts_with("a.dng: ") && !shown.contains(text), "{shown}");
++            // none of it is left in English behind another's
++            let left = shown.trim_end_matches(" (why)").split(|c: char| !c.is_ascii_alphabetic()).filter(|word| ["the", "is", "can", "of", "its"].contains(word));
++            assert_eq!(left.count(), 0, "{shown}");
+         }
+         assert_eq!(translated("a.png: no such file".into()), "a.png: no such file");
++        for (message, shown) in [
++            ("a.ts: only 1 of its 2 sound tracks can be read; b.ts: only 2 of its 3 sound tracks can be read", "a.ts: 소리 트랙 2개 중 1개만 가져왔습니다; b.ts: 소리 트랙 3개 중 2개만 가져왔습니다"),
++            ("no picture at 1.50 s: damaged slice", "1.50초에 그림이 없습니다: damaged slice"),
++            ("a.ts: FFmpeg did not start: denied", "a.ts: FFmpeg를 실행하지 못했습니다: denied"),
++            // "no decoder for" of one message is not the start of another's
++            ("no decoder for this; no decoder for ProRes video in MXF files", "no decoder for this; MXF 파일의 ProRes 영상을 풀 디코더가 없습니다"),
++        ] {
++            assert_eq!(translated(message.into()), shown);
++        }
++    }
++
++    /// The sources that word these messages still do.
++    #[test]
++    fn the_messages_of_unread_media_are_worded_so() {
++        for (file, text) in UNREAD {
++            let source = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(file)).unwrap();
++            // with whatever stands between `{` and `}`
++            let words: Vec<&str> = text.split(['{', '}']).step_by(2).collect();
++            assert!(source.lines().any(|line| words.iter().all(|w| line.contains(w))), "{file}: {text}");
++        }
++        assert_eq!(SILENT_IN_MXF, format!("compressed {}", ffmpeg_bridge::SILENT));
+     }
+ }
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 628d5470d256a4659e0cfa6b5deea1f19e784e37..4c02e4d81b212f2585fc26e9425aee92d6d8149c 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5067,6 +5067,34 @@
+ 	Only {read} of its {all} seconds could be read, and the file may be damaged.	전체 {all}초 중 {read}초만 읽었습니다. 파일이 손상되었을 수 있습니다.
+ 	none of its picture can be decoded, and the file may be damaged	그림을 한 장도 풀지 못했습니다. 파일이 손상되었을 수 있습니다
+ 	it has a picture for each eye, and only one of the two is shown	두 눈용 영상이라 한쪽 눈의 그림만 보입니다
++	its picture is read from a copy with 8 bits per channel and no transparency	그림을 채널당 8비트이고 투명도가 없는 사본으로 읽습니다
++	none of its sound can be read	소리를 읽지 못했습니다
++	only {read} of its {all} sound tracks can be read	소리 트랙 {all}개 중 {read}개만 가져왔습니다
++	only {read} of its {all} seconds can be read, and the file may be damaged	전체 {all}초 중 {read}초만 읽었습니다. 파일이 손상되었을 수 있습니다
++	FFmpeg did not start	FFmpeg를 실행하지 못했습니다
++	it stopped without saying why	까닭을 알리지 않고 멈췄습니다
++	FFmpeg wrote nothing	FFmpeg가 아무것도 만들지 못했습니다
++	reading what FFmpeg wrote failed	FFmpeg가 만든 것을 읽지 못했습니다
++	FFmpeg found another picture or other audio streams in this file	FFmpeg가 이 파일에서 찾은 그림이나 소리 트랙이 다릅니다
++	nothing of this file is left to convert	이 파일에는 변환할 것이 없습니다
++	the file changed while its copy was made	사본을 만드는 동안 파일이 바뀌었습니다
++	the copy was not made	사본을 만들지 못했습니다
++	the copy can't be read	만든 사본을 읽을 수 없습니다
++	its converted copy can't be read	변환한 사본을 읽을 수 없습니다
++	this folder is a link, and no copy is written to it	이 폴더는 링크라서 사본을 저장하지 않습니다
++	compressed sound is not supported in this version, and stays silent	압축된 소리는 이 버전에서 재생할 수 없어 무음으로 둡니다
++	no decoder for {codec} video in AVI files	AVI 파일의 {codec} 영상을 풀 디코더가 없습니다
++	no decoder for {codec} video in MXF files	MXF 파일의 {codec} 영상을 풀 디코더가 없습니다
++	no decoder for {codec} video	{codec} 영상을 풀 디코더가 없습니다
++	this needs the HEVC Video Extensions from the Microsoft Store	Microsoft Store에서 HEVC 비디오 확장을 설치해야 합니다
++	this needs the VP9 Video Extensions from the Microsoft Store	Microsoft Store에서 VP9 비디오 확장을 설치해야 합니다
++	this needs the AV1 Video Extension from the Microsoft Store	Microsoft Store에서 AV1 비디오 확장을 설치해야 합니다
++	Windows' media features are not installed; add the Media Feature Pack (on Windows Server, the Media Foundation feature)	Windows의 미디어 기능이 설치되어 있지 않습니다. 미디어 기능 팩을 추가해 주세요(Windows Server는 미디어 파운데이션 기능)
++	Dolby Vision configuration changes between samples, so Filmvisor can't show it	Dolby Vision 설정이 중간에 바뀌어 Filmvisor에서 볼 수 없습니다
++	Dolby Vision profile {profile} has no HDR10, SDR or HLG base layer, so Filmvisor can't show it	Dolby Vision 프로필 {profile}에는 HDR10 · SDR · HLG 기본 층이 없어 Filmvisor에서 볼 수 없습니다
++	no sound: {codec} is not supported in this version	소리 없음: {codec} 형식은 이 버전에서 재생할 수 없습니다
++	no picture at {time} s	{time}초에 그림이 없습니다
++	12-bit Motion JPEG is not supported by Filmvisor frames	12비트 Motion JPEG는 Filmvisor에서 볼 수 없습니다
+ 	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+ 	Opening photos	사진 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index 61ca95f28e89ce8f63b495705e0797f3608d5f9b..836876759117e6beda7032f9830598268b66efdf 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -3,6 +3,7 @@
+ use filmcraft_engine::Job;
+ 
+ use crate::FilmcraftApp;
++use crate::app::photos::translated;
+ 
+ /// Where a job stands.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -60,7 +61,7 @@ pub fn job_views(app: &mut FilmcraftApp) -> Vec<JobView> {
+                     Some(names) => JobPhase::Failed(tlf!("The file was saved, but these clips could not be read and are missing from it: {names}", names)),
+                 },
+                 Some(Err(e)) if e == CANCELLED && progress.cancel.load(Relaxed) => JobPhase::Cancelled,
+-                Some(Err(e)) => JobPhase::Failed(e.clone()),
++                Some(Err(e)) => JobPhase::Failed(translated(e.clone())),
+             };
+             let detail = match &phase {
+                 JobPhase::Running => {
+@@ -83,7 +84,7 @@ pub fn job_views(app: &mut FilmcraftApp) -> Vec<JobView> {
+ /// The clips an export could not read, with the reason: the file has a slate or a held picture in their place.
+ fn missing_pictures(session: &filmcraft_engine::Session, job: u64) -> Option<String> {
+     let list = session.export_offline.get(&job)?.lock().unwrap_or_else(|e| e.into_inner());
+-    let names: Vec<String> = list.iter().map(|m| if m.error.is_empty() { m.name.clone() } else { format!("{} ({})", m.name, m.error) }).collect();
++    let names: Vec<String> = list.iter().map(|m| if m.error.is_empty() { m.name.clone() } else { format!("{} ({})", m.name, translated(m.error.clone())) }).collect();
+     (!names.is_empty()).then(|| names.join(", "))
+ }
+ 
+@@ -149,6 +150,18 @@ mod tests {
+         assert!(matches!(&views[5].phase, JobPhase::Failed(_)), "{:?}", views[5].phase);
+     }
+ 
++    /// Why a job failed is in the interface's language where the engine's words are known.
++    #[test]
++    fn a_failed_job_says_why_in_the_interfaces_language() {
++        let _english = crate::i18n::English::hold();
++        let ctx = egui::Context::default();
++        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default(), &ctx);
++        crate::i18n::set_lang(&ctx, crate::i18n::code_lang("ko").unwrap());
++        app.session.jobs.push(Job::new(0, "Job".into(), JobKind::Other));
++        *app.session.jobs[0].result.lock().unwrap() = Some(Err("a.mxf: no decoder for ProRes video in MXF files".into()));
++        assert_eq!(job_views(&mut app)[0].phase, JobPhase::Failed("a.mxf: MXF 파일의 ProRes 영상을 풀 디코더가 없습니다".into()));
++    }
++
+     /// The running text's share and counts are one reading: a worker that moves on in between does not pair one
+     /// reading's share with another's counts.
+     #[test]

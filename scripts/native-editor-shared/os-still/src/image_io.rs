@@ -9,7 +9,7 @@ use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB};
 use objc2_image_io::{CGImageSource, kCGImagePropertyOrientation, kCGImageSourceTypeIdentifierHint};
 
-use crate::{Error, Picture, check_size};
+use crate::{Error, Picture, check_size, names_alpha};
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
@@ -58,7 +58,10 @@ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture
 
     // ImageIO 는 저장된 방향 그대로 주고 회전값을 따로 알려 준다.
     let orientation = orientation.and_then(|o| Orientation::from_exif(o.try_into().ok()?)).unwrap_or(Orientation::NoTransforms);
-    Ok(Picture { width: stored_width, height: stored_height, rgba, icc, camera_preview: false }.upright(orientation))
+    // ImageIO 는 투명 보조 그림을 합쳐 주는 것으로 안다(실제 Mac 에서 확인 못 함). 합치지 않은 그림이 왔을 때만 알린다.
+    let opaque = matches!(CGImage::alpha_info(Some(&image)), CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipFirst | CGImageAlphaInfo::NoneSkipLast);
+    let alpha_lost = !raw && opaque && names_alpha(bytes);
+    Ok(Picture { width: stored_width, height: stored_height, rgba, icc, camera_preview: false, alpha_lost, cut_short: false }.upright(orientation))
 }
 
 /// `image` 를 `space` 의 RGBA 8비트로 그린다. CoreGraphics 는 알파를 곱한 형식으로만 그려 주므로 뒤에 되돌린다.

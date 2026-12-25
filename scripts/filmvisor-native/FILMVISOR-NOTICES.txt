@@ -866,6 +866,97 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/engine/src/ffmpeg_bridge.rs
       crates/engine/src/ffmpeg_bridge_tests.rs
       crates/platform/src/annexb.rs
+  0026-mxf-sound-beside-pcm-and-without-a-picture.patch — compressed sound beside PCM in MXF, and the sound of an MXF file whose picture nothing here can read.
+      crates/codecs/src/mxf.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/lib.rs
+  0027-ten-bit-v210-in-movies-and-avi.patch — uncompressed 10-bit video (v210) in QuickTime and AVI keeps its 10 bits.
+      crates/codecs/src/avi.rs
+      crates/codecs/src/avi_tests.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/tests.rs
+      crates/codecs/src/video.rs
+      crates/export/src/ten_bit_tests.rs
+      docs/gaps.md
+  0028-copies-that-end-early-and-damaged-hevc.patch — a copy that ends before its original says so, and a file that can't be decoded is said to be damaged.
+      crates/codecs/src/avi.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/mxf.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/lib.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0029-hevc-layers-in-matroska-and-second-eyes.patch — transparency of HEVC in MKV and TS, and movies with a picture for each eye.
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/mp4/tests.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/stream-headers/src/hevc/params.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0030-prores-whose-color-changes-to-a-reserved-value.patch — a movie whose color tags change to a reserved value on the way is converted.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+  0031-pictures-windows-vp9-decoder-passes-over.patch — pictures that Windows' VP8 and VP9 decoder passes over are found and decoded again.
+      crates/codecs/src/video.rs
+      crates/platform/src/media_foundation.rs
+      crates/platform/src/restarting.rs
+      crates/platform/tests/it/media_foundation.rs
+  0032-ui-tests-that-wait-by-the-clock.patch — two UI tests wait by the clock.
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/ui-egui/tests/it/clip_mismatch_ui.rs
+      crates/ui-egui/tests/it/color_ui.rs
+  0033-photos-cut-short-or-without-their-transparency.patch — transparent HEIC and AVIF photos on Windows, and a word on photos that lack something.
+      crates/engine/src/commands.rs
+      crates/engine/src/image_sequence_tests.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad-alpha.avif
+  0034-transparency-of-photos-from-ffmpeg.patch — the transparency an older Windows leaves out of a photo is read with the user's FFmpeg.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+  0035-what-a-copy-lacks-told-again.patch — what a converted copy lacks is told again when another project takes the copy.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+  0036-messages-that-stayed-english.patch — messages about files that don't open, or not whole, that stayed English in the Korean interface.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
+  0037-trimmed-and-still-movies-are-whole.patch — two kinds of whole movie are no longer said to be cut short.
+      crates/codecs/src/mp4.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/lib.rs
+  0038-video-of-another-kind-is-not-called-damaged.patch — video of a kind no decoder takes is not called damaged.
+      crates/codecs/src/lib.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/platform/src/restarting.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3

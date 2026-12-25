@@ -1,0 +1,223 @@
+Pdfvisor patch 0023 — a signature takes a camera raw photo of the usual sizes
+
+Base: v0.23.2 + 0001-0022.
+
+Patch 0021 offers raw photos for the picture of a signature, but none of 48 real ones, each from another camera, came
+through "Sign as > Choose image...": the picture is kept as a PNG of at most 4 MiB, and a photo scaled down to 4
+megapixels makes a larger one. It is now scaled down until it fits, and so is a large JPEG, HEIC or AVIF photo, which
+goes the same way.
+
+The limits on a picture's pixels, 32 megapixels and 8192 a side, also refused the photos of common cameras, on the Scan
+tab too, with a sentence on PNG and JPEG files that says 4 MiB. Photos the system opens now have limits of their own: 64
+megapixels (2^26) and 16384 a side, beside the 128 MiB of 0021. One past them is said to be too large to open.
+
+- crates/engine/src/signature_image.rs: `stored`, `MAX_SYSTEM_PHOTO_SIDE`, `MAX_SYSTEM_PHOTO_PIXELS`.
+- crates/engine/src/signature_scan.rs: the comment on the limits.
+- crates/create/src/system_picture.rs: `TOO_LARGE` is public.
+
+diff --git a/crates/create/src/system_picture.rs b/crates/create/src/system_picture.rs
+index da3a4b8e4..a3d0b77e9 100644
+--- a/crates/create/src/system_picture.rs
++++ b/crates/create/src/system_picture.rs
+@@ -36,7 +36,7 @@ const NO_PHOTO_MACOS: &str = "This Mac can't open this photo. Convert it to PNG
+ const NO_HEIF_OR_AVIF: &str = "HEIC and AVIF images can't be opened on this system. Convert the image to PNG or JPEG.";
+ const NO_RAW: &str =
+     "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.";
+-const TOO_LARGE: &str = "This photo is too large to open.";
++pub const TOO_LARGE: &str = "This photo is too large to open.";
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum Kind {
+diff --git a/crates/engine/src/signature_image.rs b/crates/engine/src/signature_image.rs
+index ed48cbca4..3effb27e3 100644
+--- a/crates/engine/src/signature_image.rs
++++ b/crates/engine/src/signature_image.rs
+@@ -92,9 +92,11 @@ pub fn upright_box(rotation: i64, at: [f64; 2], width: f64, height: f64) -> Opti
+ 
+ /// Saved signatures live in settings, so both source and normalized PNG are bounded.
+ pub const MAX_SIGNATURE_IMAGE_BYTES: usize = 4 << 20;
+-/// Largest photo the operating system opens for a signature. A camera raw file is many times the size of the
+-/// picture made from it, which the limits below bound.
++/// Largest photo the operating system opens for a signature, as a file and as the picture in it: a camera raw file is
++/// many times the size of a JPEG, and the picture was already unpacked once to make the file read here.
+ pub(crate) const MAX_SYSTEM_PHOTO_BYTES: usize = 128 << 20;
++const MAX_SYSTEM_PHOTO_SIDE: u32 = 16_384;
++const MAX_SYSTEM_PHOTO_PIXELS: u64 = 64 << 20;
+ const MAX_PIXELS: u64 = 4 << 20;
+ /// Steps of decoding the signature's picture may take: every stage of its filters, for a
+ /// picture of at most [`MAX_PIXELS`] samples, fits in it many times over.
+@@ -133,11 +135,19 @@ pub struct SignatureImage {
+ /// Decode an imported PNG or JPEG within the source limits (file size, 32 megapixels, 8192 pixels
+ /// per side, bounded allocation), upright per its EXIF orientation and scaled down to at most
+ /// 4 megapixels and 4096 pixels per side. Shared by image signatures and scanned photos. A photo
+-/// the operating system opens (HEIC, AVIF, camera raw) is used as the JPEG or PNG made from it.
++/// the operating system opens (HEIC, AVIF, camera raw) is used as the JPEG or PNG made from it, within
++/// larger limits.
+ pub(crate) fn decode_source(bytes: &[u8]) -> Result<DynamicImage, SignatureImageError> {
+-    let limit = if pdfcraft_create::system_picture::is_one(bytes) { MAX_SYSTEM_PHOTO_BYTES } else { MAX_SIGNATURE_IMAGE_BYTES };
+-    if bytes.len() > limit {
+-        return Err(SignatureImageError::Size);
++    let is_photo = pdfcraft_create::system_picture::is_one(bytes);
++    // `Size` gives the limits of a PNG or JPEG.
++    let too_large = || if is_photo { SignatureImageError::Photo(pdfcraft_create::system_picture::TOO_LARGE) } else { SignatureImageError::Size };
++    let (max_bytes, max_side, max_pixels) = if is_photo {
++        (MAX_SYSTEM_PHOTO_BYTES, MAX_SYSTEM_PHOTO_SIDE, MAX_SYSTEM_PHOTO_PIXELS)
++    } else {
++        (MAX_SIGNATURE_IMAGE_BYTES, MAX_SOURCE_SIDE, MAX_SOURCE_PIXELS)
++    };
++    if bytes.len() > max_bytes {
++        return Err(too_large());
+     }
+     let photo = pdfcraft_create::system_picture::open("photo", bytes).transpose().map_err(SignatureImageError::Photo)?;
+     let bytes = photo.as_ref().map_or(bytes, |photo| photo.file.as_slice());
+@@ -148,19 +158,19 @@ pub(crate) fn decode_source(bytes: &[u8]) -> Result<DynamicImage, SignatureImage
+     let opts = craft_image_codecs::DecodeOptions {
+         keep_orientation: false,
+         limits: craft_image_codecs::Limits {
+-            max_width: MAX_SOURCE_SIDE,
+-            max_height: MAX_SOURCE_SIDE,
+-            max_pixels: MAX_SOURCE_PIXELS,
+-            max_alloc: MAX_SOURCE_PIXELS * 4,
++            max_width: max_side,
++            max_height: max_side,
++            max_pixels,
++            max_alloc: max_pixels * 4,
+         },
+     };
+     let decoded = craft_image_codecs::decode_as_with(format, bytes, &opts).map_err(|e| match e {
+-        craft_image_codecs::CodecError::LimitExceeded(_) => SignatureImageError::Size,
++        craft_image_codecs::CodecError::LimitExceeded(_) => too_large(),
+         other => SignatureImageError::Decode(other.to_string()),
+     })?;
+     let (dw, dh) = (decoded.width(), decoded.height());
+-    if dw == 0 || dh == 0 || u64::from(dw) * u64::from(dh) > MAX_SOURCE_PIXELS {
+-        return Err(SignatureImageError::Size);
++    if dw == 0 || dh == 0 || u64::from(dw) * u64::from(dh) > max_pixels {
++        return Err(too_large());
+     }
+     let raw = decoded.to_rgba8();
+     let mut image = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(dw, dh, raw).ok_or(SignatureImageError::Size)?);
+@@ -174,15 +184,22 @@ pub(crate) fn decode_source(bytes: &[u8]) -> Result<DynamicImage, SignatureImage
+     Ok(image)
+ }
+ 
+-fn encode_png(w: u32, h: u32, raw: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), SignatureImageError> {
+-    let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, raw.clone())
+-        .map_err(|e| SignatureImageError::Decode(e.to_string()))?;
+-    let bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+-        .map_err(|e| SignatureImageError::Decode(e.to_string()))?;
+-    if bytes.len() > MAX_SIGNATURE_IMAGE_BYTES {
+-        return Err(SignatureImageError::Size);
++/// `rgba` as a signature keeps it. The grain of a photo packs badly: 4 megapixels of it can make a PNG over the limit,
++/// so it is scaled down until it fits.
++fn stored(mut rgba: image::RgbaImage) -> Result<SignatureImage, SignatureImageError> {
++    loop {
++        let (w, h) = rgba.dimensions();
++        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, rgba.as_raw().clone())
++            .map_err(|e| SignatureImageError::Decode(e.to_string()))?;
++        let bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
++            .map_err(|e| SignatureImageError::Decode(e.to_string()))?;
++        if bytes.len() <= MAX_SIGNATURE_IMAGE_BYTES {
++            return Ok(SignatureImage { bytes: Arc::new(bytes), rgba: Arc::new(rgba.into_raw()), size: [w as usize, h as usize] });
++        }
++        let scale = (MAX_SIGNATURE_IMAGE_BYTES as f64 / bytes.len() as f64).sqrt() * 0.95;
++        let side = |n: u32| ((f64::from(n) * scale) as u32).max(1);
++        rgba = image::imageops::thumbnail(&rgba, side(w), side(h));
+     }
+-    Ok((bytes, raw))
+ }
+ 
+ impl SignatureImage {
+@@ -194,11 +211,7 @@ impl SignatureImage {
+     }
+ 
+     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SignatureImageError> {
+-        let image = decode_source(bytes)?;
+-        let rgba = image.into_rgba8();
+-        let size = [rgba.width() as usize, rgba.height() as usize];
+-        let (bytes, raw) = encode_png(rgba.width(), rgba.height(), rgba.into_raw())?;
+-        Ok(Self { bytes: Arc::new(bytes), rgba: Arc::new(raw), size })
++        stored(decode_source(bytes)?.into_rgba8())
+     }
+ 
+     /// An image from straight RGBA pixels, within the same side and pixel limits as a decoded
+@@ -207,8 +220,7 @@ impl SignatureImage {
+         if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
+             return Err(SignatureImageError::Size);
+         }
+-        let (bytes, raw) = encode_png(width, height, rgba)?;
+-        Ok(Self { bytes: Arc::new(bytes), rgba: Arc::new(raw), size: [width as usize, height as usize] })
++        stored(image::RgbaImage::from_raw(width, height, rgba).ok_or(SignatureImageError::Size)?)
+     }
+ 
+     pub fn bytes(&self) -> &Arc<Vec<u8>> {
+@@ -306,18 +318,45 @@ mod tests {
+         assert!(matches!(SignatureImage::from_bytes(b"GIF89a\x02\0\x02\0"), Err(SignatureImageError::Format)));
+     }
+ 
+-    /// A camera raw file is many times the picture in it.
+-    #[test]
+-    fn a_raw_photo_past_the_size_of_other_files_gives_a_signature() {
+-        let img = craft_image_codecs::Image::from_u8(60, 20, craft_image_codecs::ChannelLayout::Rgb, [20u8; 3].repeat(1200)).unwrap();
++    /// A camera raw file no system develops, with `rgb` as the preview its camera saved.
++    fn raw_photo(w: u32, h: u32, rgb: Vec<u8>) -> Vec<u8> {
++        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgb, rgb).unwrap();
+         let jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+         // One TIFF field: the photometric interpretation of a sensor mosaic.
+-        let mut raw = b"II*\0\x08\0\0\0\x01\0\x06\x01\x03\0\x01\0\0\0\x23\x80\0\0\0\0\0\0".to_vec();
+-        raw.extend(jpeg);
++        [b"II*\0\x08\0\0\0\x01\0\x06\x01\x03\0\x01\0\0\0\x23\x80\0\0\0\0\0\0", &jpeg[..]].concat()
++    }
++
++    /// A camera raw file is many times the picture in it, and the picture larger than a PNG or JPEG may be.
++    #[test]
++    fn a_raw_photo_past_the_limits_of_other_files_gives_a_signature() {
++        let mut raw = raw_photo(60, 20, vec![20; 3600]);
+         raw.resize(MAX_SIGNATURE_IMAGE_BYTES + 1, 0);
+         assert_eq!(SignatureImage::read(&raw[..]).unwrap().size(), [60, 20]);
++        let wide = SignatureImage::from_bytes(&raw_photo(9504, 4000, vec![20; 9504 * 4000 * 3])).unwrap().size();
++        assert!(wide[0] > 3000 && (wide[0] * wide[1]) as u64 <= MAX_PIXELS, "{wide:?}");
++        // What is still too large is not told of the limits of a PNG or JPEG.
+         raw.resize(MAX_SYSTEM_PHOTO_BYTES + 1, 0);
+-        assert!(matches!(SignatureImage::read(&raw[..]), Err(SignatureImageError::Size)));
++        for refused in [SignatureImage::read(&raw[..]), SignatureImage::from_bytes(&raw_photo(MAX_SYSTEM_PHOTO_SIDE + 1, 1, vec![20; 49_155]))] {
++            assert!(matches!(refused, Err(SignatureImageError::Photo(pdfcraft_create::system_picture::TOO_LARGE))), "{refused:?}");
++        }
++    }
++
++    /// Grain doesn't pack: 3 megapixels of it are a PNG well over what a signature keeps.
++    #[test]
++    fn a_grainy_photo_is_scaled_down_until_it_fits() {
++        let mut seed = 1_u32;
++        let grain = std::iter::repeat_with(|| {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (seed >> 24) as u8
++        });
++        let rgb: Vec<u8> = grain.take(2000 * 1500 * 3).collect();
++        let rgba = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
++        for image in [SignatureImage::from_bytes(&raw_photo(2000, 1500, rgb)), SignatureImage::from_rgba(2000, 1500, rgba)] {
++            let image = image.unwrap();
++            let [w, h] = image.size();
++            assert!(image.bytes().len() <= MAX_SIGNATURE_IMAGE_BYTES && w > 900, "{w} x {h}, {} bytes", image.bytes().len());
++            assert!((w as f64 / h as f64 - 4.0 / 3.0).abs() < 0.01, "{w} x {h}");
++        }
+     }
+ 
+     /// #1075: a 6025 x 2506 scan is scaled down to fit 4096 per side and 4 megapixels.
+diff --git a/crates/engine/src/signature_scan.rs b/crates/engine/src/signature_scan.rs
+index ec924041b..8f7966ae7 100644
+--- a/crates/engine/src/signature_scan.rs
++++ b/crates/engine/src/signature_scan.rs
+@@ -8,9 +8,9 @@
+ //! signature.
+ //!
+ //! Everything is local and bounded: the photo is decoded within the same limits as an imported
+-//! image signature (a 4 MiB PNG or JPEG file, 32 megapixels, 8192 pixels per side), downscaled to at most
+-//! 4 megapixels and [`WORKING_MAX_SIDE`] pixels per side, and only that copy is kept. So one
+-//! scan of the whole frame touches at most 4 megapixels.
++//! image signature (a 4 MiB PNG or JPEG file, 32 megapixels, 8192 pixels per side; more for a photo the
++//! operating system opens), downscaled to at most 4 megapixels and [`WORKING_MAX_SIDE`] pixels per side,
++//! and only that copy is kept. So one scan of the whole frame touches at most 4 megapixels.
+ //!
+ //! The ink is separated from the paper in four steps:
+ //! 1. **Paper estimate.** A grayscale morphological closing (a maximum filter, then a minimum

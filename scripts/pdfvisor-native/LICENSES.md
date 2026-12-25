@@ -15,11 +15,11 @@ Pdfvisor 실행 파일(PdfCraft v0.23.2 `apps/pdfcraft` + `patches/`)에 실제�
 | `webpki-roots` | CDLA-Permissive-2.0 | **통과(조건 이행)** — 루트 인증서 목록(데이터). 전문을 고지에 싣는다. Figvisor 와 같다 |
 
 GPL · LGPL · AGPL 만 허용하는 크레이트는 없다(`self_cell` 은 `Apache-2.0 OR GPL-2.0-only` → Apache-2.0). `vendor/` 의 사본(lopdf · winit ·
-egui-wgpu · vello_* · edit-session · craft-image-codecs · os-still(MIT, 이 저장소의 자체 크레이트) · craft-theme(MIT OR Apache-2.0, craft-libs 사본))은
+egui-wgpu · vello_* · edit-session · craft-image-codecs · os-still(MIT, 이 저장소의 자체 크레이트) · craft-theme · craft-pages(MIT OR Apache-2.0, craft-libs 사본))은
 모두 MIT 또는 Apache-2.0 이다.
 
 0011 이 더한 의존성은 `objc2-vision` 0.3.2(Zlib OR Apache-2.0 OR MIT, macOS 전용) 하나이고 허용 목록 안이다. 0013 이 `Cargo.lock` 에 더한 꾸러미는 경로 크레이트 `os-still` 하나이고,
-0014 는 `craft-theme` 의 출처를 git 에서 `vendor/` 로 바꿀 뿐이다.
+0014 는 `craft-theme` 의, 0018 은 `craft-pages` 의 출처를 git 에서 `vendor/` 로 바꿀 뿐이다. 0019 ~ 0023 에 새 의존성은 없다.
 
 ## 비코드 에셋
 

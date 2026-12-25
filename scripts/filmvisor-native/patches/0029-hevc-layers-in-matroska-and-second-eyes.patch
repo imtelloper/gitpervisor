@@ -1,0 +1,607 @@
+Filmvisor patch 0029 — transparency of HEVC in MKV and TS, and movies with a picture for each eye.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: only MOV and MP4 were asked for a layer of transparency, and the second eye's picture was dropped without a word.
+- stream-headers/src/hevc/params.rs: `Layers`, what the layers beside a stream's picture are, by its VPS (ITU-T H.265 Annex F). Headers
+  only; no picture is decoded.
+- engine/src/ffmpeg_bridge.rs: the copy keeps the transparency where FFmpeg reads it without an error. Otherwise the picture is opaque and
+  the import says so. A movie with a picture for each eye is said to show one.
+
+diff --git a/crates/codecs/src/mkv.rs b/crates/codecs/src/mkv.rs
+index 3eca22980c5025d7ee80b024af6c3276380f284f..8c37db901905f1b6f5a54f5884957aed614d4140 100644
+--- a/crates/codecs/src/mkv.rs
++++ b/crates/codecs/src/mkv.rs
+@@ -556,6 +556,7 @@ impl MkvSource {
+                 }
+             };
+             ventry = sample_entry(&t.codec, &t.codec_private, t.video.as_ref(), w as u16, h as u16);
++            let layers = ventry.as_ref().map(|e| crate::mp4::hevc_layers(&e.codec)).unwrap_or_default();
+             // as the decoder gets it: lacing split, stripped headers put back
+             let first_sample_size = t.sample_size(0).unwrap_or(0);
+             let first_sample = || {
+@@ -576,10 +577,10 @@ impl MkvSource {
+                 height: h,
+                 frame_rate: rate,
+                 par,
+-                codec: codec_label(&t.codec),
++                codec: ventry.as_ref().filter(|_| layers.view).map_or_else(|| codec_label(&t.codec), |e| crate::mp4::codec_label(&e.codec)),
+                 pixel_format: ventry.as_ref().map(|e| crate::mp4::pixfmt_label(&e.codec)).unwrap_or_default(),
+                 color,
+-                has_alpha: v.alpha_mode != 0,
++                has_alpha: v.alpha_mode != 0 || layers.alpha,
+                 bitrate,
+                 hdr: v.color.as_ref().and_then(hdr_metadata),
+                 color_assumed: Some(assumed),
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index cbb532ae357778e6a382bf29d80a11bcf066dda0..ce5fe7b3ec5d6702e6a8413f6aa17633d6593432 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -10,6 +10,7 @@ use filmcraft_color::ColorInfo;
+ use filmcraft_frame::{AudioBuffer, Region, VideoFrame};
+ use filmcraft_isobmff::{ByteSource, CleanAperture, CodecConfig, Mp4File, SONY_RTMD_TIMECODE_PREFIX_LEN, Sample, TrackKind, parse_sony_rtmd_timecode};
+ use filmcraft_media::{AudioStreamInfo, FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, SharedSource, VideoStreamInfo};
++use filmcraft_stream_headers::hevc::params::Layers;
+ use filmcraft_time::{FrameRate, Tick};
+ 
+ use crate::audio::{PacketDecoder, decode_pcm};
+@@ -328,7 +329,7 @@ impl Mp4Source {
+                 has_alpha: matches!(&entry.codec, CodecConfig::Apv(a) if a.chroma_format_idc == 4)
+                     || crate::video::raw_mov_layout(entry).is_some_and(craft_video::raw_video::RawLayout::has_alpha)
+                     || crate::intermediate::config(&entry.codec).flatten().is_some_and(|c| c.alpha)
+-                    || hevc_alpha(&entry.codec),
++                    || hevc_layers(&entry.codec).alpha,
+                 bitrate,
+                 hdr: entry.video.as_ref().and_then(|v| hdr_metadata(v.mastering_display.as_ref(), v.content_light)),
+                 color_assumed: Some(assumed),
+@@ -743,6 +744,7 @@ pub(crate) fn codec_label(c: &CodecConfig) -> String {
+                 _ => "AVC",
+             }
+         ),
++        CodecConfig::Hevc(_) if hevc_layers(c).view => MV_HEVC.into(),
+         CodecConfig::Hevc(_) => "HEVC".into(),
+         CodecConfig::Vp9(c) => format!("VP9 (Profile {})", c.profile),
+         CodecConfig::Unknown { fourcc, raw } => match &fourcc.0 {
+@@ -843,13 +845,19 @@ fn hevc_format(h: &filmcraft_isobmff::HevcConfig) -> (u32, u32) {
+     }
+ }
+ 
+-/// Whether an HEVC track says that a layer beside its picture is its transparency: by an alpha channel information SEI
+-/// message (ITU-T H.265 Annex F). No decoder here gives it.
+-fn hevc_alpha(c: &CodecConfig) -> bool {
++/// The codec of an HEVC picture with one for the other eye beside it, which no decoder here gives.
++pub const MV_HEVC: &str = "MV-HEVC";
++
++/// What the layers beside an HEVC track's picture are, by its VPS; that one is its transparency can be told by an alpha
++/// channel information SEI message as well (ITU-T H.265 Annex F). No decoder here gives them.
++pub(crate) fn hevc_layers(c: &CodecConfig) -> Layers {
+     const PREFIX_SEI: u8 = 39;
+     const ALPHA_CHANNEL_INFO: u8 = 165;
+-    let CodecConfig::Hevc(h) = c else { return false };
+-    h.arrays.iter().filter(|a| a.nal_type == PREFIX_SEI).flat_map(|a| &a.nalus).any(|sei| sei.get(2) == Some(&ALPHA_CHANNEL_INFO))
++    let CodecConfig::Hevc(h) = c else { return Layers::default() };
++    let mut nalus = h.arrays.iter().filter(|a| a.nal_type == PREFIX_SEI).flat_map(|a| &a.nalus);
++    let alpha = nalus.any(|sei| sei.get(2) == Some(&ALPHA_CHANNEL_INFO));
++    let vps = h.vps().first().and_then(|n| n.get(2..)).and_then(|rbsp| Layers::parse(&filmcraft_bitstream::unescape_rbsp(rbsp)).ok()).unwrap_or_default();
++    Layers { alpha: alpha || vps.alpha, ..vps }
+ }
+ 
+ pub(crate) const V210_PIXELS: &str = "YUV 4:2:2 10-bit";
+diff --git a/crates/codecs/src/mp4/tests.rs b/crates/codecs/src/mp4/tests.rs
+index 2d5b3e3f4a7550e28734048f64174addb775ca3f..36232df23246dc8de22d20c0ea99e34c79a97376 100644
+--- a/crates/codecs/src/mp4/tests.rs
++++ b/crates/codecs/src/mp4/tests.rs
+@@ -515,6 +515,62 @@ fn hevc_with_a_layer_of_transparency_says_so() {
+     }
+ }
+ 
++/// An HEVC VPS NAL unit of two layers (ITU-T H.265 F.7.3.2.1), the second at `place` along the dimension `kind`.
++fn hevc_vps(kind: u32, place: u32) -> Vec<u8> {
++    let mut w = filmcraft_bitstream::BitWriter::new();
++    w.write_bits(0b11, 6); // vps id, base layer internal and available
++    w.write_bits(1, 6); // max_layers_minus1
++    w.write_bits(1, 4); // max_sub_layers_minus1, temporal_id_nesting
++    w.write_bits(0xFFFF, 16);
++    // profile_tier_level: Main, level 3.1
++    w.write_bits(1, 8);
++    w.write_bits(0x6000_0000, 32);
++    w.write_bits(0b1001, 4);
++    w.write_bits(0, 32);
++    w.write_bits(0, 12);
++    w.write_bits(93, 8);
++    w.write_bits(1, 1); // sub_layer_ordering_info_present
++    (0..3).for_each(|_| w.write_ue(0));
++    w.write_bits(1, 6); // max_layer_id
++    w.write_ue(0); // num_layer_sets_minus1
++    w.write_bits(0b01, 2); // no timing info, an extension
++    while !w.is_byte_aligned() {
++        w.write_bit(true);
++    }
++    w.write_bits(93, 8); // profile_tier_level
++    w.write_bits(0, 1); // splitting
++    w.write_bits(0x8000 >> kind, 16);
++    w.write_bits(1, 3); // two bits for a place
++    w.write_bits(0, 1); // no layer ids
++    w.write_bits(place, 2);
++    w.rbsp_trailing();
++    [vec![32 << 1, 1], filmcraft_bitstream::escape_rbsp(&w.finish())].concat()
++}
++
++/// What no decoder here gives of an HEVC picture is told in either container: the transparency, and the other eye's picture. A
++/// depth map beside it is neither.
++#[test]
++fn hevc_layers_beside_the_picture_are_told() {
++    use filmcraft_matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
++    for (kind, place, codec, has_alpha) in [(3, 1, "HEVC", true), (1, 1, "MV-HEVC", false), (3, 2, "HEVC", false)] {
++        let set = |nal_type, nal| filmcraft_isobmff::HevcNalArray { completeness: true, nal_type, nalus: vec![nal] };
++        let arrays = vec![set(32, hevc_vps(kind, place)), set(33, hevc_sps(1, 8))];
++        let config = filmcraft_isobmff::HevcConfig { arrays, length_size: 4, ..Default::default() };
++        let sample = [0, 0, 0, 3, 0x26, 1, 0];
++        let mut track = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
++        (track.codec_private, track.video_size) = (config.to_bytes(), Some((64, 64)));
++        let mut mkv = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![track], MuxOptions::default()).expect("writer");
++        mkv.write_frame(0, 0, true, &sample, Some(40_000_000)).expect("frame");
++        let mkv = crate::MkvSource::open("a.mkv", mkv.finish().expect("finish").into_inner().into()).expect("open");
++        let entry = SampleEntry::video(FourCc(*b"hvc1"), CodecConfig::Hevc(config), 64, 64);
++        let mov = Mp4Source::open("a.mov", crate::tests::one_sample_mp4(entry, &sample)).expect("open");
++        for source in [&mkv as &dyn MediaSource, &mov] {
++            let video = source.info().video.as_ref().expect("video");
++            assert_eq!((video.codec.as_str(), video.has_alpha), (codec, has_alpha), "{} {kind}/{place}", source.info().name);
++        }
++    }
++}
++
+ /// Codecs without a decoder of ours are named, in the information and in the refusal alike.
+ #[test]
+ fn a_codec_without_a_decoder_is_named_in_the_refusal() {
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 5fec6975c98b65283a4dffdc2906923974a00da5..01f356f6865b220e6bf64a51cb3872ac861bb0ce 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1200,8 +1200,8 @@ pub(crate) fn import_label(paths: &[String]) -> String {
+     }
+ }
+ 
+-/// Sound without a decoder plays silent, transparency without one is opaque, and a picture in its maker's own format is missing:
+-/// say so instead of importing it without a word, unless FFmpeg is making a copy of it.
++/// Sound without a decoder plays silent, transparency without one is opaque, a picture in its maker's own format is missing, and
++/// of two eyes' pictures one is left out: say so instead of importing it without a word, unless FFmpeg is making a copy of it.
+ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+     let mut silent = Vec::new();
+     for item in ids.iter().filter_map(|i| s.project.item(ItemId(*i))) {
+@@ -1219,7 +1219,13 @@ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+         }
+     }
+     silent.retain(|(path, why)| !crate::ffmpeg_bridge::on_its_way(s, path, why.clone()));
+-    silent.into_iter().map(|(_, why)| why).collect()
++    // the second picture nothing shows, FFmpeg or not
++    let two_eyes = |item: &&filmcraft_project::ProjectItem| {
++        let video = item.as_media().and_then(|m| m.info.video.as_ref());
++        video.is_some_and(|v| v.codec.starts_with(filmcraft_codecs::mp4::MV_HEVC))
++    };
++    let one_eye = ids.iter().filter_map(|i| s.project.item(ItemId(*i))).filter(two_eyes).map(|item| format!("{}: {}", item.name, crate::ffmpeg_bridge::ONE_EYE));
++    silent.into_iter().map(|(_, why)| why).chain(one_eye).collect()
+ }
+ 
+ /// The raw photos among `ids` that show only the preview their camera saved in them.
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index c34cce6da49042176135bba0d4abcd16809c2fc2..ebe7fd91444a899c550d5b65acbef635a9c728d7 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -67,8 +67,11 @@ pub const SILENT_TOO: &str = "this FFmpeg can't read its sound either, which sta
+ /// What is said of a movie whose transparency no decoder here gives. The interface translates it.
+ pub const OPAQUE: &str = "transparency in HEVC is not supported in this version, and the picture is opaque";
+ 
+-/// The same where the user's FFmpeg is one that leaves it out as well.
+-pub const OPAQUE_TOO: &str = "this FFmpeg doesn't read transparency in HEVC either, and the picture is opaque";
++/// The same where the user's FFmpeg leaves it out as well, or the file lacks what it takes to read it.
++pub const OPAQUE_TOO: &str = "FFmpeg doesn't read the transparency of this file either, and the picture is opaque";
++
++/// What is said of a movie that has a picture for each eye. The interface translates it.
++pub const ONE_EYE: &str = "it has a picture for each eye, and only one of the two is shown";
+ 
+ /// What is said, after why a file can't be linked, while its copy is made. The interface translates it.
+ pub const LINK_LATER: &str = "; FFmpeg is converting it: link it again once that is done";
+@@ -285,7 +288,7 @@ impl Bridge {
+                     // of transparency in a layer of its own FFmpeg says nothing before it has decoded a picture
+                     let mut anew = Heard::default();
+                     tried = hear(None, Picture::Lossless, 1, &mut anew);
+-                    heard.picture = anew.written.or(heard.picture);
++                    heard.picture = anew.with_its_layer().or(heard.picture);
+                 }
+                 if matches!(&tried, Err(e) if e == "cancelled") {
+                     return Err("cancelled".into());
+@@ -312,8 +315,21 @@ impl Bridge {
+                 let head = hear(None, Picture::Copy, 10, &mut heard).map(|()| open(&part.0, &name, openers));
+                 let picture = match head {
+                     Err(e) if e == "cancelled" => return Err(e),
+-                    Ok(Ok(src)) if shows_a_picture(&*src) => Picture::Copy,
+-                    Ok(Ok(src)) => Picture::Encode(src.info().video.as_ref().map(|v| v.color)),
++                    Ok(Ok(src)) => {
++                        let info = src.info();
++                        let (shows, color, layer) = (shows_a_picture(&*src), info.video.as_ref().map(|v| v.color), opaque_here(info));
++                        // it is written anew
++                        drop(src);
++                        let mut anew = Heard::default();
++                        if layer && matches!(hear(None, Picture::Lossless, 1, &mut anew), Err(e) if e == "cancelled") {
++                            return Err("cancelled".into());
++                        }
++                        // the transparency this app leaves out, where FFmpeg gives it
++                        let clear = anew.with_its_layer().filter(|line| Deep::of(line).is_some_and(|d| d.config.alpha));
++                        let copied = shows && clear.is_none();
++                        heard.picture = clear.or(heard.picture);
++                        if copied { Picture::Copy } else { Picture::Encode(color) }
++                    }
+                     _ => Picture::Encode(None),
+                 };
+                 let (reads, left) = heard.sound();
+@@ -512,13 +528,22 @@ pub(crate) struct Heard {
+     pub(crate) states_length: bool,
+     /// FFmpeg works its length out of the bit rate, as the file doesn't state it after all.
+     guesses_length: bool,
++    /// The HEVC decoder can't read all it gets.
++    hevc_errors: bool,
+ }
+ 
+ impl Heard {
++    /// Its word on the picture decoded, unless there were errors: of a layer of transparency that it can't read, as where the file
++    /// lacks what describes it, FFmpeg makes pictures that are transparent all over.
++    pub(crate) fn with_its_layer(self) -> Option<String> {
++        self.written.filter(|_| !self.hevc_errors)
++    }
++
+     /// Take in a line: `Stream #0:1[0x102](eng): Audio: ac3 ([129][0][0][0] / 0x0081), 48000 Hz, 5.1(side), fltp, 384 kb/s`. The
+     /// input's come before the output's, by program and not by number.
+     pub(crate) fn line(&mut self, line: &str) {
+         self.guesses_length |= line.contains("Estimating duration from bitrate");
++        self.hevc_errors |= line.starts_with("[hevc @ ") && line.contains("[error] ");
+         if let Some((_, format)) = line.split_once("Input #0, ") {
+             self.states_length = ["asf", "avi", "flv", "matroska", "mov", "mxf"].iter().any(|f| format.starts_with(f)) && !self.guesses_length;
+         }
+@@ -1067,16 +1092,23 @@ fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+     let of_this = files.into_iter().filter(|(_, file)| bridge.copy_now(file).as_ref() == Some(&done.copy));
+     s.read_again(of_this.filter_map(|(path, file)| Some((path, s.services.file_stamp(&file).ok()??))).collect());
+     let epoch = s.document_epoch;
++    let mut lacks = Vec::new();
+     for import in imports.into_iter().filter(|i| i.epoch == epoch) {
+         let bin = import.bin.filter(|b| s.project.root.find_bin(*b).is_some());
+-        if let Err(e) = crate::commands::import_converted(s, import.path, bin) {
+-            s.error_toast("file.import", e.to_string());
++        match crate::commands::import_converted(s, import.path, bin) {
++            // what the copy lacks as well
++            Ok(r) => lacks.extend(r["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(str::to_string))),
++            Err(e) => s.error_toast("file.import", e.to_string()),
+         }
+     }
+     let reports = |what: &str| matches!(&result, Some(Ok(r)) if r.warnings.iter().any(|w| w == what));
+     let sounds = left_out(&done.copy).map(|(all, left)| (all.saturating_sub(left.len()), all));
+     let milliseconds = reports(CUT_SHORT).then_some(progress);
+     s.events.push(Event::Ffmpeg(Notice::Ready { name, eight_bit: reports(EIGHT_BIT), sounds, milliseconds }));
++    if !lacks.is_empty() {
++        lacks.dedup();
++        s.error_toast("file.import", lacks.join("; "));
++    }
+ }
+ 
+ fn start(s: &mut Session, bridge: &Arc<Bridge>, file: String, copy: PathBuf) {
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 5e66b51b8083fdf9efcb79be0974f0e3ae94b7a3..b99f3cac1b88368d7f7a690b95ef49248227f514 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -12,7 +12,7 @@ use filmcraft_time::{FrameRate, Tick, TimeRange};
+ use serde_json::json;
+ 
+ use crate::ffmpeg_bridge::{
+-    Bridge, DAMAGED, Deep, Heard, NO_DECODER, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms,
++    Bridge, DAMAGED, Deep, Heard, NO_DECODER, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, ONE_EYE, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms,
+     no_picture, ours, poll, trim,
+ };
+ use crate::media_test_util::tmp_dir;
+@@ -675,15 +675,22 @@ impl StandIn {
+         if !name.starts_with("stand-in ") {
+             return None;
+         }
+-        Some(filmcraft_codecs::mp4::reader_opener(name, head, reader)?.map(|src| {
++        // of one that doesn't open, the start opens, copied: a Matroska file
++        let (refused, copied) = (name.contains("refused"), head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]));
++        let open = if refused && copied { filmcraft_codecs::mkv::reader_opener } else { filmcraft_codecs::mp4::reader_opener };
++        Some(open(name, head, reader)?.and_then(|src| {
+             let mut info = src.info().clone();
+             let video = info.video.as_mut().unwrap();
+             if video.codec == filmcraft_export::Format::Intermediate.label() {
+                 // the copy, which goes by the same name
+-                return src;
++                return Ok(src);
+             }
+-            (video.codec, video.has_alpha) = ("HEVC".into(), name.contains("opaque"));
+-            Arc::new(StandIn(src, info)) as SharedSource
++            if refused && !copied {
++                return Err(MediaError::Unsupported(name.into()));
++            }
++            let codec = if name.contains("two eyes") { filmcraft_codecs::mp4::MV_HEVC } else { "HEVC" };
++            (video.codec, video.has_alpha) = (codec.into(), name.contains("opaque"));
++            Ok(Arc::new(StandIn(src, info)) as SharedSource)
+         }))
+     }
+ }
+@@ -694,7 +701,7 @@ impl MediaSource for StandIn {
+     }
+     fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+         match self.1.name.as_str() {
+-            "stand-in opaque.mov" => Ok(Arc::new(VideoFrame::rgba8(2, 2, vec![255; 16]))),
++            "stand-in opaque.mov" | "stand-in opaque refused.mov" => Ok(Arc::new(VideoFrame::rgba8(2, 2, vec![255; 16]))),
+             "stand-in damaged.mov" if req.time > Tick::ZERO => self.0.video_frame(req),
+             _ => Err(MediaError::Decode("ProcessInput failed (0xC00D3E8C)".into())),
+         }
+@@ -805,6 +812,47 @@ fn transparency_the_system_leaves_out_is_read_from_a_copy() {
+     let item = rig.import(&mut s, &path);
+     let v = source(&s, item).info().video.clone().unwrap();
+     assert_eq!((v.codec.as_str(), v.has_alpha), ("HEVC (10-bit copy)", true));
++
++    // a file that doesn't open here at all has it as well, though its picture would do as it is
++    let path = rig.make("stand-in opaque refused.mov", "25", 1, &args("argb"));
++    let mut s = rig.session();
++    let item = rig.import(&mut s, &path);
++    let src = source(&s, item);
++    let frame = src.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++    let PixelData::Yuv16 { alpha: Some(alpha), .. } = &frame.data else { panic!("{:?}", src.info().video) };
++    assert!(alpha[90 * 320 + 160].abs_diff(300) <= 3, "{}", alpha[90 * 320 + 160]);
++    // and one without says so
++    let path = rig.make("stand-in opaque refused.mov", "25", 2, &args("rgb24"));
++    let mut s = rig.session();
++    rig.import(&mut s, &path);
++    let told = toasts(&mut s);
++    assert!(matches!(&told[..], [said] if said.contains(OPAQUE) || said.contains(OPAQUE_TOO)), "{told:?}");
++}
++
++/// Of a picture for each eye one shows, FFmpeg or not, and that is told.
++#[test]
++fn a_picture_for_each_eye_is_told() {
++    let Some(rig) = Rig::new("ffmpeg-two-eyes") else { return };
++    filmcraft_codecs::register_reader_opener(StandIn::open);
++    let path = rig.make("stand-in two eyes.mov", "25", 1, &["-c:v", "mjpeg", "-c:a", "pcm_s16le"]);
++    for mut s in [Session::default(), rig.session()] {
++        let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
++        assert_eq!((&r["errors"], notices(&mut s)), (&json!([format!("stand-in two eyes.mov: {ONE_EYE}")]), vec![]));
++    }
++}
++
++/// Of a layer it can't read FFmpeg makes a picture that is transparent all over.
++#[test]
++fn transparency_with_errors_is_not_believed() {
++    let layer = |errors: &[&str]| {
++        let mut heard = Heard::default();
++        heard.line("[info] Output #0, matroska, to 'file:a.part':");
++        errors.iter().for_each(|l| heard.line(l));
++        heard.line("[info]   Stream #0:0: Video: ffv1 (FFV1 / 0x31564646), yuva420p(tv, progressive), 480x270, q=2-31, 25 fps");
++        heard.with_its_layer().is_some()
++    };
++    assert!(layer(&[]) && layer(&["[hevc @ 0x1] [warning] something"]));
++    assert!(!layer(&["[hevc @ 000002098b7a18c0] [error] PPS id out of range: 1"]));
+ }
+ 
+ /// FFmpeg ending well without having written anything is a failure.
+diff --git a/crates/stream-headers/src/hevc/params.rs b/crates/stream-headers/src/hevc/params.rs
+index 9d8666bb10b4781d59f4f4bbfc61e96b6b54be79..f443aad81c481f880c2ce234b86c63884792b7bb 100644
+--- a/crates/stream-headers/src/hevc/params.rs
++++ b/crates/stream-headers/src/hevc/params.rs
+@@ -140,6 +140,95 @@ impl Vps {
+     }
+ }
+ 
++/// What the layers beside a stream's picture are, by its VPS (F.7.3.2.1.1): a decoder of one layer gives none of them.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Layers {
++    /// One is the picture's transparency.
++    pub alpha: bool,
++    /// One is the same scene from another place: a picture for the other eye.
++    pub view: bool,
++}
++
++impl Layers {
++    pub fn parse(rbsp: &[u8]) -> Result<Layers> {
++        let mut r = BitReader::new(rbsp);
++        let mut found = Layers::default();
++        r.skip(4)?; // vps_video_parameter_set_id
++        let base_layer_internal = r.read_flag()?;
++        r.skip(1)?; // vps_base_layer_available_flag
++        let max_layers_minus1 = r.read_bits(6)?;
++        if max_layers_minus1 == 0 {
++            return Ok(found);
++        }
++        let max_sub_layers_minus1 = r.read_bits(3)?;
++        r.skip(1 + 16)?; // vps_temporal_id_nesting_flag, vps_reserved_0xffff_16bits
++        parse_ptl(&mut r, true, max_sub_layers_minus1)?;
++        let every_sub_layer = r.read_flag()?;
++        for _ in if every_sub_layer { 0 } else { max_sub_layers_minus1 }..=max_sub_layers_minus1 {
++            r.read_ue()?;
++            r.read_ue()?;
++            r.read_ue()?;
++        }
++        let max_layer_id = r.read_bits(6)?;
++        let layer_sets_minus1 = r.read_ue()?;
++        ensure!(layer_sets_minus1 < 1024, "vps_num_layer_sets_minus1 out of range");
++        for _ in 0..layer_sets_minus1 {
++            r.skip(max_layer_id as usize + 1)?;
++        }
++        if r.read_flag()? {
++            r.skip(32 + 32)?;
++            if r.read_flag()? {
++                r.read_ue()?;
++            }
++            let hrds = r.read_ue()?;
++            ensure!(hrds <= layer_sets_minus1 + 1, "vps_num_hrd_parameters out of range");
++            for i in 0..hrds {
++                r.read_ue()?;
++                let common = i == 0 || r.read_flag()?;
++                skip_hrd(&mut r, common, max_sub_layers_minus1)?;
++            }
++        }
++        if !r.read_flag()? {
++            return Ok(found);
++        }
++        r.byte_align();
++        if base_layer_internal {
++            parse_ptl(&mut r, false, max_sub_layers_minus1)?;
++        }
++        // which kinds of dimension the layers have, and each one's place along them; the last of those may be left out
++        // where they are the bits of the layer's id
++        let splitting = r.read_flag()?;
++        let mask = r.read_bits(16)?;
++        let kinds: Vec<u32> = (0..16).filter(|kind| mask & (0x8000 >> kind) != 0).collect();
++        let mut lengths = Vec::new();
++        for _ in 0..kinds.len() - usize::from(splitting && !kinds.is_empty()) {
++            lengths.push(r.read_bits(3)? + 1);
++        }
++        if splitting && !kinds.is_empty() {
++            let rest = 6u32.checked_sub(lengths.iter().sum());
++            ensure!(rest.is_some_and(|bits| bits > 0), "dimension_id_len_minus1 out of range");
++            lengths.extend(rest);
++        }
++        let ids = r.read_flag()?;
++        for layer in 1..=max_layers_minus1 {
++            let id = if ids { r.read_bits(6)? } else { layer };
++            let mut from = 0;
++            for (kind, bits) in kinds.iter().zip(&lengths) {
++                let place = if splitting { (id >> from) & ((1 << bits) - 1) } else { r.read_bits(*bits)? };
++                from += bits;
++                match (kind, place) {
++                    // ViewOrderIdx
++                    (1, 1..) => found.view = true,
++                    // AuxId of an alpha plane; 2 is a depth map
++                    (3, 1) => found.alpha = true,
++                    _ => {}
++                }
++            }
++        }
++        Ok(found)
++    }
++}
++
+ /// VUI fields relevant for output.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Vui {
+@@ -974,6 +1063,92 @@ mod tests {
+         let err = check_picture_size(8192, 8193).unwrap_err();
+         assert!(err.to_string().contains("decoded-frame budget"));
+     }
++
++    /// A VPS of two layers, the second at a place along each of the dimensions `kinds`, two bits each. With `splitting` those are
++    /// bits of the layer's id.
++    fn two_layers(kinds: &[(u32, u32)], splitting: bool) -> Vec<u8> {
++        let mut w = craft_media::bitstream::BitWriter::new();
++        w.write_bits(0, 4); // id
++        w.write_bits(0b11, 2); // base layer internal, available
++        w.write_bits(1, 6); // max_layers_minus1
++        w.write_bits(1, 3); // max_sub_layers_minus1
++        w.write_bits(1, 1); // temporal id nesting
++        w.write_bits(0xFFFF, 16);
++        // profile_tier_level(1, 1): Main, level 3.1, of the first sub-layer the level alone
++        w.write_bits(1, 8);
++        w.write_bits(0x6000_0000, 32);
++        w.write_bits(0b1001, 4);
++        w.write_bits(0, 32);
++        w.write_bits(0, 12);
++        w.write_bits(93, 8);
++        w.write_bits(0b01, 2);
++        w.write_bits(0, 14);
++        w.write_bits(90, 8);
++        w.write_bit(true); // sub_layer_ordering_info_present
++        for _ in 0..2 {
++            w.write_ue(4);
++            w.write_ue(2);
++            w.write_ue(0);
++        }
++        w.write_bits(1, 6); // max_layer_id
++        w.write_ue(1); // num_layer_sets_minus1
++        w.write_bits(0b11, 2);
++        w.write_bit(true); // timing info
++        w.write_bits(1001, 32);
++        w.write_bits(60_000, 32);
++        w.write_bit(false); // poc proportional
++        w.write_ue(1); // num_hrd_parameters
++        w.write_ue(1); // hrd_layer_set_idx
++        w.write_bits(0, 2); // no NAL, no VCL parameters
++        for _ in 0..2 {
++            w.write_bit(true); // fixed_pic_rate_general
++            w.write_ue(0); // elemental_duration_in_tc_minus1
++            w.write_ue(0); // cpb_cnt_minus1
++        }
++        w.write_bit(true); // extension
++        while !w.is_byte_aligned() {
++            w.write_bit(true);
++        }
++        w.write_bits(93, 8); // profile_tier_level(0, 1)
++        w.write_bits(0, 16);
++        w.write_bit(splitting);
++        w.write_bits(kinds.iter().map(|(kind, _)| 0x8000 >> kind).sum(), 16);
++        for _ in usize::from(splitting)..kinds.len() {
++            w.write_bits(1, 3); // dimension_id_len_minus1
++        }
++        w.write_bit(splitting); // layer ids
++        if splitting {
++            w.write_bits(kinds.iter().rev().fold(0, |id, (_, place)| id << 2 | place), 6);
++        } else {
++            kinds.iter().for_each(|(_, place)| w.write_bits(*place, 2));
++        }
++        w.rbsp_trailing();
++        w.finish()
++    }
++
++    #[test]
++    fn layers_are_told_by_the_dimension_they_lie_along() {
++        let of = |kinds: &[(u32, u32)], splitting| Layers::parse(&two_layers(kinds, splitting)).unwrap();
++        let (alpha, view) = (Layers { alpha: true, view: false }, Layers { alpha: false, view: true });
++        for splitting in [false, true] {
++            assert_eq!(of(&[(3, 1)], splitting), alpha);
++            assert_eq!(of(&[(1, 1)], splitting), view);
++            // a depth map, and the picture in another size
++            assert_eq!(of(&[(3, 2)], splitting), Layers::default());
++            assert_eq!(of(&[(2, 1)], splitting), Layers::default());
++            // a second view, and none of its transparency
++            assert_eq!(of(&[(1, 1), (3, 0)], splitting), view);
++            assert_eq!(of(&[(1, 0), (3, 1)], splitting), alpha);
++        }
++        let mut one = two_layers(&[(3, 1)], false);
++        one[1] &= 0x0F; // max_layers_minus1
++        one[0] &= 0xFC;
++        assert_eq!(Layers::parse(&one).unwrap(), Layers::default());
++        // cut off anywhere it is an error, not a guess
++        let whole = two_layers(&[(3, 1)], false);
++        assert!((0..whole.len() - 1).all(|n| Layers::parse(&whole[..n]).is_err()));
++    }
++
+     fn pps_bits(num_ref_idx: u32, tiles: u32) -> Vec<u8> {
+         pps_bits_qp(num_ref_idx, tiles, 0)
+     }
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index cef7deb827075d6193e69c08d3808ada4c1beb46..82d5518695ec06da7918cd8106c75810b5e903b6 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -52,6 +52,7 @@ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+         ffmpeg_bridge::DAMAGED,
+         ffmpeg_bridge::OPAQUE,
+         ffmpeg_bridge::OPAQUE_TOO,
++        ffmpeg_bridge::ONE_EYE,
+         ffmpeg_bridge::UNDECODABLE,
+         ffmpeg_bridge::LINK_LATER,
+     ];
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 1214f30573cb4ed382f0b96aaeece716b99cd1e1..c103e51acd948d6ee3aeb4fb257d988a680ddc50 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5052,7 +5052,7 @@
+ 	its picture is in its maker's own format, which this version can't open	그림이 제조사 고유 형식이라 이 버전에서 열 수 없습니다
+ 	sound is not supported in this version, and stays silent	소리는 이 버전에서 재생할 수 없어 무음으로 둡니다
+ 	transparency in HEVC is not supported in this version, and the picture is opaque	HEVC의 투명은 이 버전에서 지원하지 않아 불투명하게 보입니다
+-	this FFmpeg doesn't read transparency in HEVC either, and the picture is opaque	지금 받아 둔 FFmpeg는 HEVC의 투명을 읽지 못해 불투명하게 보입니다
++	FFmpeg doesn't read the transparency of this file either, and the picture is opaque	FFmpeg도 이 파일의 투명을 읽지 못해 불투명하게 보입니다
+ 	this FFmpeg can't read its sound either, which stays silent	지금 받아 둔 FFmpeg도 이 소리를 읽지 못해 무음으로 둡니다
+ 	this version doesn't convert files of this format	이 버전에서 변환할 수 없는 형식입니다
+ 	it has no decoder for this file either	이 파일에 맞는 디코더가 없습니다
+@@ -5062,6 +5062,7 @@
+ 	Only {read} of its {all} sound tracks could be read.	소리 트랙 {all}개 중 {read}개만 가져왔습니다.
+ 	Only {read} of its {all} seconds could be read, and the file may be damaged.	전체 {all}초 중 {read}초만 읽었습니다. 파일이 손상되었을 수 있습니다.
+ 	none of its picture can be decoded, and the file may be damaged	그림을 한 장도 풀지 못했습니다. 파일이 손상되었을 수 있습니다
++	it has a picture for each eye, and only one of the two is shown	두 눈용 영상이라 한쪽 눈의 그림만 보입니다
+ 	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+ 	Opening photos	사진 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.

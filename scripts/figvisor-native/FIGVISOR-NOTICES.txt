@@ -216,6 +216,28 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       vendor/craft-theme/themes/tokyo-night.json
       vendor/craft-theme/themes/vectorcraft-modern-medium.json
       vendor/craft-theme/themes/vectorcraft-modern.json
+  0010-photo-shortfalls.patch — transparent photos stay transparent, and a photo that lacks something says what.
+      crates/engine/src/boards/board/mindmap/image.rs
+      crates/engine/src/boards/board/tape.rs
+      crates/engine/src/cmd/create.rs
+      crates/engine/src/cmd/file/open.rs
+      crates/engine/src/cmd/image.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/system_picture_tests.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/commands.rs
+      crates/ui-egui/src/system_picture_tests.rs
+      crates/ui-egui/src/widgets/colorpicker.rs
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad-alpha.avif
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),

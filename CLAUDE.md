@@ -398,6 +398,7 @@ rm -f installers/Gitpervisor_<이전버전>*
   build.mjs 의 `leftOut` 검사가 잡는다. OpenEXR 은 0018 이 무압축 · RLE · ZIPS · ZIP 읽기만 되살렸다(`vendor/exr` 사본 — PIZ · PXR24 · B44 · DWA 구현과
   쓰기는 되살리지 마라). HEIC · AVIF · RAW 는 0014 가 운영체제 디코더로 연다(`vendor/os-still` 사본 — 원본을 고치면 다시 복사해 패치를
   다시 뽑는다). `crates/stream-headers` 에는 머리 파서만 둔다(픽셀을 푸는 표 · 코드 금지).
+- 전체 시험은 `--test-threads 8` 이하로 돌린다. 24스레드면 프로세스 하나가 메모리 38GB 를 잡는다(2026-12-25, `PROVENANCE.md`).
 - 앱이 못 여는 형식(TS/PS · ProRes · DNx · E-AC-3 등)은 사용자가 받은 FFmpeg 로 변환해 연다(0009 의 다리 — 환경변수 `FILMVISOR_FFMPEG` 로 경로를 넘긴다,
   `commands/filmvisor.rs`). FFmpeg 를 설치 파일에 싣지 않는다.
 
@@ -411,6 +412,7 @@ rm -f installers/Gitpervisor_<이전버전>*
 - **HEIC · AVIF · 카메라 RAW 사진은 운영체제의 디코더로 열어 PDF 에 넣는다**(0013 — 디코더는 싣지 않는다). 패치 안의 `vendor/os-still` 은
   `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
 - Adwaita · Breeze 내장 테마는 `vendor/craft-theme` 사본으로 뺐다(0014). 되살리지 마라 — 판을 올릴 때 사본을 다시 만든다(`PROVENANCE.md`).
+- 쪽 보기의 스크롤은 `vendor/craft-pages` 사본에서 고친다(0018 · 0019). 바깥(`crates/ui-egui`)에서 쪽 자리를 보정하는 코드를 다시 넣지 않는다.
 - 되살리지 마라: 0007 이 뺀 OpenEXR · JPEG XL · PRC 3D, 0008 이 뺀 글꼴(JetBrains Mono · Dancing Script), OCR 모델(CC BY-SA).
   `vendor/craft-image-codecs` 는 craft-libs 사본이라 판을 올릴 때 새 rev 에서 다시 만든다(`PROVENANCE.md`).
 

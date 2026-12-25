@@ -1,0 +1,523 @@
+Filmvisor patch 0028 — a copy that ends before its original says so, and a file that can't be decoded is said to be damaged.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: a recording that breaks off gave a short copy without a word, and a mostly damaged file showed FFmpeg's own English error.
+- media/src/lib.rs, codecs/src/{avi,mkv,mp4,mxf}.rs: `MediaSource::pictures`, how many pictures a file holds and when the last one ends.
+- engine/src/ffmpeg_bridge.rs: a copy that is clearly shorter than its original tells how many seconds of how many were read, for formats
+  that state their length. A file of which most, or nothing, can be decoded is said to be maybe damaged.
+- ui-egui: the messages in Korean.
+
+diff --git a/crates/codecs/src/avi.rs b/crates/codecs/src/avi.rs
+index 6dcda2734a06c8e0fce5e2f97e9ed4b3a9338044..6ce79077a4491f783638c7002d11f763fb2d3257 100644
+--- a/crates/codecs/src/avi.rs
++++ b/crates/codecs/src/avi.rs
+@@ -482,6 +482,10 @@ impl MediaSource for AviSource {
+         &self.info
+     }
+ 
++    fn pictures(&self) -> Option<(usize, Tick)> {
++        self.vstream.map(|_| (self.vframes.len(), self.rate.tick_of(self.vslots)))
++    }
++
+     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+         let s = self.vstream.ok_or(MediaError::NoStream("video"))?;
+         if self.vframes.is_empty() {
+diff --git a/crates/codecs/src/mkv.rs b/crates/codecs/src/mkv.rs
+index eef7fd94e1e621a9d7b771c8e5c32afa08c306bf..3eca22980c5025d7ee80b024af6c3276380f284f 100644
+--- a/crates/codecs/src/mkv.rs
++++ b/crates/codecs/src/mkv.rs
+@@ -797,6 +797,11 @@ impl MediaSource for MkvSource {
+         &self.info
+     }
+ 
++    fn pictures(&self) -> Option<(usize, Tick)> {
++        let (end, track) = track_end(&self.file, self.vtrack?)?;
++        Some((track.samples.len(), to_tick(track, end)))
++    }
++
+     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+         let ti = self.vtrack.ok_or(MediaError::NoStream("video"))?;
+         let t = req.time.max(Tick::ZERO);
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index 3088ddad0376af52d42b7634102994883ba14261..cbb532ae357778e6a382bf29d80a11bcf066dda0 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -562,6 +562,10 @@ impl MediaSource for Mp4Source {
+         &self.info
+     }
+ 
++    fn pictures(&self) -> Option<(usize, Tick)> {
++        self.vtrack.map(|_| (self.video_held, self.info.duration))
++    }
++
+     fn reel(&self) -> Option<String> {
+         self.reel.clone()
+     }
+diff --git a/crates/codecs/src/mxf.rs b/crates/codecs/src/mxf.rs
+index cbeffd210114c69065e1540f2bddde97e2d3ace6..0763fe7f917d8bd0e1c602da0c693fdabfe34a40 100644
+--- a/crates/codecs/src/mxf.rs
++++ b/crates/codecs/src/mxf.rs
+@@ -582,6 +582,10 @@ impl MediaSource for MxfSource {
+         &self.info
+     }
+ 
++    fn pictures(&self) -> Option<(usize, Tick)> {
++        self.info.video.as_ref().map(|_| (self.vcount as usize, self.info.duration))
++    }
++
+     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+         let (index, decoder) = self.picture.as_ref().ok_or(MediaError::NoStream("video"))?;
+         if let Decoder::Refused(why) = decoder {
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index ceef5a476b9f4c4858655b6d445819377fec5c98..c34cce6da49042176135bba0d4abcd16809c2fc2 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -82,9 +82,18 @@ pub const NO_DECODER: &str = "it has no decoder for this file either";
+ /// The same of one that has neither, or a header alone.
+ pub const NO_STREAMS: &str = "it found no picture and no sound in this file";
+ 
++/// The same of one it reads and decodes little or nothing of.
++pub const DAMAGED: &str = "it can't decode most of this file, which may be damaged";
++
+ /// What a job reports that wrote Motion JPEG of a picture with more to keep.
+ const EIGHT_BIT: &str = "the picture is read from an 8-bit copy, without transparency";
+ 
++/// What a job reports that wrote clearly less than the original holds: how much, its progress has.
++const CUT_SHORT: &str = "the original could not be read to its end";
++
++/// What is said of a movie whose picture has a decoder that fails all the way through. The interface translates it.
++pub const UNDECODABLE: &str = "none of its picture can be decoded, and the file may be damaged";
++
+ /// What the interface tells about files that go through FFmpeg ([`Event::Ffmpeg`]).
+ #[derive(Clone, Debug, PartialEq, serde::Serialize)]
+ pub enum Notice {
+@@ -93,14 +102,15 @@ pub enum Notice {
+     /// A copy of file `name` is being made.
+     Converting { name: String },
+     /// The copy is in use; `eight_bit`: its picture lost depth and transparency. `sounds`: how many of how many audio
+-    /// streams play, where some could not be read.
+-    Ready { name: String, eight_bit: bool, sounds: Option<(usize, usize)> },
++    /// streams play, where some could not be read. `milliseconds`: how much of how much the copy has, where that is
++    /// clearly less.
++    Ready { name: String, eight_bit: bool, sounds: Option<(usize, usize)>, milliseconds: Option<(u64, u64)> },
+ }
+ 
+ /// Whether a movie or sound shows the slate for want of a reader or a decoder, which FFmpeg may have.
+ pub fn may_help(status: &OfflineStatus) -> bool {
+     filmcraft_media::is_movie_or_sound(Path::new(&status.path))
+-        && (status.error.contains("no decoder for ") || status.error.starts_with("unsupported media: "))
++        && (["no decoder for ", UNDECODABLE].iter().any(|why| status.error.contains(why)) || status.error.starts_with("unsupported media: "))
+ }
+ 
+ /// Why `path` can't be linked, which `e` says; its copy, if FFmpeg can make one, is asked for.
+@@ -342,7 +352,23 @@ impl Bridge {
+         let made = open(&part.0, &name, openers).map_err(|e| format!("the copy can't be read: {e}"))?;
+         missing.met_by(&*made)?;
+         // `clear`: the original says it has transparency, of which FFmpeg says nothing
+-        let warnings = if deep.map_or(clear, |d| !d.fits) { vec![EIGHT_BIT.to_string()] } else { Vec::new() };
++        let mut warnings = if deep.map_or(clear, |d| !d.fits) { vec![EIGHT_BIT.to_string()] } else { Vec::new() };
++        // FFmpeg ends well where a file breaks off, or is damaged too much to read on
++        let all = match &missing {
++            Missing::Parts { picture, .. } => picture.and_then(|lost| lost.pictures).zip(made.pictures()),
++            // of the pictures there is no word, and the length is the longest stream's
++            Missing::Whole if heard.states_length => {
++                let stated = i64::try_from(progress.total.load(Ordering::Relaxed)).unwrap_or(0);
++                Some(((0, Tick::from_rational(stated, 1, 1000)), (0, made.info().duration)))
++            }
++            _ => None,
++        };
++        if let Some((read, all)) = all.and_then(|(all, read)| cut_short(all, read)) {
++            log::warn!("{name}: its copy has {read} of {all} ms");
++            progress.total.store(all, Ordering::Relaxed);
++            progress.done.store(read, Ordering::Relaxed);
++            warnings.push(CUT_SHORT.to_string());
++        }
+         drop(made);
+         if self.copy_now(file).as_deref() != Some(copy) {
+             return Err("the file changed while its copy was made".into());
+@@ -459,6 +485,10 @@ pub(crate) fn add_error(errors: &mut Vec<String>, error: &str) {
+         NO_DECODER
+     } else if error.starts_with("Output file does not contain any stream") || error.starts_with("Output file #0 does not contain any stream") {
+         NO_STREAMS
++    } else if error.starts_with("Decode error rate ") {
++        // what it said of single pictures says no more
++        errors.clear();
++        DAMAGED
+     } else {
+         error
+     };
+@@ -477,12 +507,21 @@ pub(crate) struct Heard {
+     pub(crate) written: Option<String>,
+     /// The audio streams by their number in the file, and whether it reads them.
+     sounds: BTreeMap<usize, bool>,
++    /// The file is of a kind that states its length. Broadcast streams don't: what FFmpeg says of one it takes from time
++    /// stamps, which can start anew on the way.
++    pub(crate) states_length: bool,
++    /// FFmpeg works its length out of the bit rate, as the file doesn't state it after all.
++    guesses_length: bool,
+ }
+ 
+ impl Heard {
+     /// Take in a line: `Stream #0:1[0x102](eng): Audio: ac3 ([129][0][0][0] / 0x0081), 48000 Hz, 5.1(side), fltp, 384 kb/s`. The
+     /// input's come before the output's, by program and not by number.
+     pub(crate) fn line(&mut self, line: &str) {
++        self.guesses_length |= line.contains("Estimating duration from bitrate");
++        if let Some((_, format)) = line.split_once("Input #0, ") {
++            self.states_length = ["asf", "avi", "flv", "matroska", "mov", "mxf"].iter().any(|f| format.starts_with(f)) && !self.guesses_length;
++        }
+         let Some((_, stream)) = line.split_once("Stream #0:") else { return };
+         if stream.contains(": Video: ") && !stream.contains("(attached pic)") {
+             self.picture.get_or_insert_with(|| line.to_string());
+@@ -550,6 +589,8 @@ struct Lost {
+     layer: bool,
+     /// It shows, and its transparency alone is missing.
+     shows: bool,
++    /// [`MediaSource::pictures`].
++    pictures: Option<(usize, Tick)>,
+ }
+ 
+ impl Missing {
+@@ -560,7 +601,8 @@ impl Missing {
+             Err(e) => return Err(e.to_string()),
+         };
+         let (layer, shows) = (opaque_here(src.info()), no_picture(&*src).map_err(|e| e.to_string())?.is_none());
+-        let picture = src.info().video.as_ref().filter(|_| layer || !shows).map(|v| Lost { color: v.color, has_alpha: v.has_alpha, layer, shows });
++        let lost = |v: &filmcraft_media::VideoStreamInfo| Lost { color: v.color, has_alpha: v.has_alpha, layer, shows, pictures: src.pictures() };
++        let picture = src.info().video.as_ref().filter(|_| layer || !shows).map(lost);
+         let sound = silent(src.info()).into_iter().map(|i| src.sound_in_file(i)).collect::<Vec<_>>();
+         Ok(if picture.is_none() && sound.is_empty() { Missing::Nothing } else { Missing::Parts { picture, sound } })
+     }
+@@ -577,6 +619,17 @@ impl Missing {
+     }
+ }
+ 
++/// How much of how much is read, in milliseconds, where of so many pictures until such a time (`all`) clearly fewer are, or
++/// clearly less of the time.
++pub(crate) fn cut_short(all: (usize, Tick), read: (usize, Tick)) -> Option<(u64, u64)> {
++    let (end, until) = (all.1.seconds(), read.1.seconds());
++    let early = end - until > (end / 10.0).max(1.0);
++    // a file can count the two fields of a picture as two, and pictures that are never shown: it may well have half as many
++    let few = read.0 * 5 < all.0 * 2;
++    let share = if few { read.0 as f64 / all.0 as f64 } else { 1.0 };
++    (early || few).then(|| ((until.min(end * share) * 1000.0) as u64, (end * 1000.0) as u64))
++}
++
+ /// Why nothing of `src`'s picture shows here, which a copy may: there is no decoder for it, or the system's fails on the first
+ /// frame of every quarter. Of a file damaged in places the other quarters show, and the error of its frame stays what it is.
+ /// An error is not the picture's: the look was cancelled, or none of those frames can be read.
+@@ -593,7 +646,7 @@ pub(crate) fn no_picture(src: &dyn MediaSource) -> filmcraft_media::Result<Optio
+             Err(e) => return Err(e),
+         }
+     }
+-    why.map_or(Err(MediaError::Io(unread)), |why| Ok(Some(format!("no decoder for this {} video: {why}", video.codec))))
++    why.map_or(Err(MediaError::Io(unread)), |why| Ok(Some(format!("{UNDECODABLE} ({}: {why})", video.codec))))
+ }
+ 
+ /// `src`, unless it is a file's sound beside a picture that nothing here can say more of: a copy may have that too.
+@@ -996,7 +1049,9 @@ pub(crate) fn poll(s: &mut Session) {
+ fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+     let made = bridge.settle(&done.copy);
+     let name = crate::media_pool::file_name(&done.file);
+-    let result = s.jobs.iter().find(|j| j.id == done.job).and_then(|j| j.result.lock().unwrap_or_else(PoisonError::into_inner).clone());
++    let job = s.jobs.iter().find(|j| j.id == done.job);
++    let result = job.and_then(|j| j.result.lock().unwrap_or_else(PoisonError::into_inner).clone());
++    let progress = job.map_or((0, 0), |j| (j.progress.done.load(Ordering::Relaxed), j.progress.total.load(Ordering::Relaxed)));
+     let (imports, others): (Vec<_>, Vec<_>) = std::mem::take(&mut s.copies.imports).into_iter().partition(|i| i.copy == done.copy);
+     s.copies.imports = others;
+     if !made {
+@@ -1018,9 +1073,10 @@ fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+             s.error_toast("file.import", e.to_string());
+         }
+     }
+-    let eight_bit = matches!(&result, Some(Ok(r)) if r.warnings.iter().any(|w| w == EIGHT_BIT));
++    let reports = |what: &str| matches!(&result, Some(Ok(r)) if r.warnings.iter().any(|w| w == what));
+     let sounds = left_out(&done.copy).map(|(all, left)| (all.saturating_sub(left.len()), all));
+-    s.events.push(Event::Ffmpeg(Notice::Ready { name, eight_bit, sounds }));
++    let milliseconds = reports(CUT_SHORT).then_some(progress);
++    s.events.push(Event::Ffmpeg(Notice::Ready { name, eight_bit: reports(EIGHT_BIT), sounds, milliseconds }));
+ }
+ 
+ fn start(s: &mut Session, bridge: &Arc<Bridge>, file: String, copy: PathBuf) {
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index b1653b2acf09f2e8d90423b0c31109da1af44c82..5e66b51b8083fdf9efcb79be0974f0e3ae94b7a3 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -12,7 +12,7 @@ use filmcraft_time::{FrameRate, Tick, TimeRange};
+ use serde_json::json;
+ 
+ use crate::ffmpeg_bridge::{
+-    Bridge, Deep, Heard, NO_DECODER, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, add_error, arguments, duration_ms,
++    Bridge, DAMAGED, Deep, Heard, NO_DECODER, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms,
+     no_picture, ours, poll, trim,
+ };
+ use crate::media_test_util::tmp_dir;
+@@ -150,6 +150,8 @@ fn errors_say_why_ffmpeg_stopped() {
+     // as FFmpeg 8 has it, and 4
+     let unknown = ["Decoding requested, but no decoder found for: none", "Decoder (codec none) not found for input stream #0:0"];
+     unknown.iter().for_each(|line| assert_eq!(told(&[line, trail[0]]), [NO_DECODER]));
++    let damaged = ["Decoding error: Invalid data found when processing input", "Decode error rate 1 exceeds maximum 0.666667"];
++    assert_eq!(told(&[&damaged[..], &["Conversion failed!"]].concat()), [DAMAGED]);
+     assert_eq!(told(&["a", "b", "c", "Task finished with error code: -22 (Invalid argument)", "Conversion failed!"]), ["b", "c"]);
+     assert_eq!(told(&["Error opening input files: Invalid data found when processing input"]), ["Error opening input files: Invalid data found when processing input"]);
+ }
+@@ -207,6 +209,77 @@ fn trimming_removes_only_old_copies() {
+     assert_eq!(left(&[&theirs[0], &theirs[1], &beside, &dir.join("00000000000000aa.mkv")]), [true; 4]);
+ }
+ 
++/// A length counts only where the file itself states it.
++#[test]
++fn stated_lengths_are_told_from_guessed_ones() {
++    let states = |lines: &[&str]| {
++        let mut heard = Heard::default();
++        lines.iter().for_each(|l| heard.line(l));
++        heard.states_length
++    };
++    assert!(states(&["[info] Input #0, asf, from 'file:a.wmv':"]));
++    assert!(states(&["[info] Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'file:a.mov':"]));
++    for format in ["mpegts", "mpeg", "mpegvideo", "hevc", "dv", "ogg"] {
++        assert!(!states(&[&format!("[info] Input #0, {format}, from 'file:a.mov':")]), "{format}");
++    }
++    assert!(!states(&["[asf @ 0x1] [warning] Estimating duration from bitrate, this may be inaccurate", "[info] Input #0, asf, from 'file:a.wmv':"]));
++}
++
++#[test]
++fn a_copy_that_lacks_much_of_its_original_is_told() {
++    let at = |seconds: i64| Tick::from_rational(seconds, 1, 1);
++    let told = |all, read| cut_short(all, read);
++    assert_eq!(told((250, at(10)), (250, at(10))), None);
++    // the last pictures alone, and a length rounded up
++    assert_eq!(told((25_000, at(1000)), (24_000, at(960))), None);
++    assert_eq!(told((25, at(1)), (15, Tick::from_rational(6, 1, 10))), None);
++    assert_eq!(told((250, at(10)), (100, at(4))), Some((4_000, 10_000)));
++    // two fields for a picture, and as few in the same time
++    assert_eq!(told((500, at(10)), (250, at(10))), None);
++    assert_eq!(told((500, at(10)), (50, at(10))), Some((1_000, 10_000)));
++    // no word on the pictures
++    assert_eq!(told((0, at(10)), (0, at(4))), Some((4_000, 10_000)));
++    assert_eq!(told((0, at(0)), (0, at(4))), None);
++    assert_eq!(told((0, at(10)), (0, at(12))), None);
++}
++
++/// A file that breaks off, or can't be read on from somewhere, says how much of it came in. A broadcast stream doesn't state how
++/// long it is.
++#[test]
++fn a_copy_that_ends_early_says_so() {
++    let Some(rig) = Rig::new("ffmpeg-cut") else { return };
++    let mut milliseconds = |name: &str, args: &[&str], damage: fn(&mut Vec<u8>)| {
++        let path = rig.make(name, "25", 10, args);
++        let mut bytes = std::fs::read(&path).unwrap();
++        damage(&mut bytes);
++        std::fs::write(&path, bytes).unwrap();
++        let mut s = rig.session();
++        s.execute("file.import", json!({"paths": [path]})).unwrap();
++        if let Some(item) = s.project.items.keys().next().copied() {
++            let _ = source(&s, item).video_frame(FrameRequest::full(Tick::ZERO));
++        }
++        run_jobs(&mut s);
++        let told = notices(&mut s);
++        let ready = told.iter().find_map(|n| if let Notice::Ready { milliseconds, .. } = n { Some(*milliseconds) } else { None });
++        ready.unwrap_or_else(|| panic!("{name}: {told:?}"))
++    };
++    let half = |bytes: &mut Vec<u8>| bytes.truncate(bytes.len() / 2);
++    let flv = ["-c:v", "flv1", "-c:a", "libmp3lame", "-ar", "44100"];
++    assert_eq!(milliseconds("whole.flv", &flv, |_| ()), None);
++    let cut = milliseconds("cut.flv", &flv, half);
++    assert!(cut.is_some_and(|(read, all)| (3_000..7_000).contains(&read) && (9_900..10_300).contains(&all)), "{cut:?}");
++    assert_eq!(milliseconds("cut.ts", &["-c:v", "mpeg2video", "-c:a", "mp2"], half), None);
++    // every picture of the second half
++    let prores = ["-c:v", "prores_ks", "-c:a", "pcm_s16le"];
++    assert_eq!(milliseconds("whole.mov", &prores, |_| ()), None);
++    let lost = milliseconds("damaged.mov", &prores, |bytes| {
++        let pictures: Vec<usize> = bytes.windows(4).enumerate().filter(|(_, w)| w == b"icpf").map(|(i, _)| i).collect();
++        assert_eq!(pictures.len(), 250);
++        pictures[125..].iter().for_each(|i| bytes[*i..i + 4].fill(0));
++    });
++    assert!(lost.is_some_and(|(read, all)| read.abs_diff(5_000) <= 100 && all == 10_000), "{lost:?}");
++}
++
+ #[test]
+ fn reads_the_length_ffmpeg_reports() {
+     assert_eq!(duration_ms("[info]   Duration: 01:02:03.50, start: 1.445400, bitrate: 382 kb/s"), Some(3_723_500));
+@@ -353,7 +426,7 @@ fn files_ffmpeg_can_read_come_in() {
+         }
+         run_jobs(&mut s);
+         let told = notices(&mut s);
+-        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: false, sounds: None }), "{name}: {told:?}");
++        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: false, sounds: None, milliseconds: None }), "{name}: {told:?}");
+ 
+         let item = only_item(&s);
+         let src = source(&s, item);
+@@ -428,7 +501,7 @@ fn a_picture_that_decodes_is_not_encoded_again() {
+     let mut s = rig.session();
+     s.execute("file.import", json!({"paths": [path]})).unwrap();
+     run_jobs(&mut s);
+-    assert!(notices(&mut s).contains(&Notice::Ready { name: "clip.asf".into(), eight_bit: false, sounds: None }));
++    assert!(notices(&mut s).contains(&Notice::Ready { name: "clip.asf".into(), eight_bit: false, sounds: None, milliseconds: None }));
+     assert_tone(&source(&s, only_item(&s)));
+     s.execute("edit.undo", json!({})).unwrap();
+     assert!(s.project.items.values().all(|i| i.as_media().is_none()));
+@@ -479,7 +552,7 @@ fn a_recording_keeps_its_mpeg_picture() {
+         s.execute("file.import", json!({"paths": [path]})).unwrap();
+         run_jobs(&mut s);
+         let told = notices(&mut s);
+-        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: false, sounds: None }), "{name}: {told:?}");
++        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: false, sounds: None, milliseconds: None }), "{name}: {told:?}");
+         let src = source(&s, only_item(&s));
+         let video = src.info().video.clone().unwrap();
+         assert_eq!(video.codec, codec, "{name}");
+@@ -530,7 +603,7 @@ fn a_recording_opens_without_the_sound_that_never_came() {
+         run_jobs(&mut s);
+         let src = source(&s, only_item(&s));
+         let missing = (sounds == 1).then_some((1, 2));
+-        assert!(notices(&mut s).contains(&Notice::Ready { name: name.into(), eight_bit: false, sounds: missing }), "{name}");
++        assert!(notices(&mut s).contains(&Notice::Ready { name: name.into(), eight_bit: false, sounds: missing, milliseconds: None }), "{name}");
+         // the picture as it is: only the sound was in the way
+         assert_eq!((src.info().video.as_ref().unwrap().codec.as_str(), src.info().audio_streams.len()), ("MPEG-2 Video", sounds), "{name}");
+         assert_red(&src);
+@@ -556,7 +629,7 @@ fn a_file_opens_beside_a_sound_nobody_reads() {
+         path
+     };
+     let silent = |src: &SharedSource| src.info().audio_streams.iter().map(|a| a.undecodable().is_some()).collect::<Vec<_>>();
+-    let ready = |name: &str, sounds| Notice::Ready { name: name.into(), eight_bit: false, sounds: Some(sounds) };
++    let ready = |name: &str, sounds| Notice::Ready { name: name.into(), eight_bit: false, sounds: Some(sounds), milliseconds: None };
+     let mjpeg = ["-c:v", "mjpeg", "-pix_fmt", "yuvj420p"];
+ 
+     let path = make("picture.mov", &["-c:v", "prores_ks"]);
+@@ -644,6 +717,7 @@ fn a_picture_that_fails_throughout_is_read_from_a_copy() {
+     source(&s, item).video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
+     let status = s.media.offline_status(item).unwrap();
+     assert!(crate::ffmpeg_bridge::may_help(&status) && status.error.contains("0xC00D3E8C"), "{status:?}");
++    assert!(status.error.contains(UNDECODABLE), "{status:?}");
+ 
+     let mut s = rig.session();
+     let item = rig.import(&mut s, &path);
+@@ -776,7 +850,7 @@ fn a_sound_alone_is_read_from_a_copy() {
+     assert_eq!(info(&s).audio_streams[0].undecodable(), Some("E-AC-3"));
+     run_jobs(&mut s);
+     assert_eq!((info(&s).audio_streams[0].codec.as_str(), info(&s).video.unwrap().codec.as_str()), ("E-AC-3 (PCM copy)", "Motion JPEG"));
+-    assert!(notices(&mut s).contains(&Notice::Ready { name: "eac3.mkv".into(), eight_bit: false, sounds: None }));
++    assert!(notices(&mut s).contains(&Notice::Ready { name: "eac3.mkv".into(), eight_bit: false, sounds: None, milliseconds: None }));
+     assert_tone(&source(&s, item));
+     let copy = filmcraft_media::reader::FileReader::open(&rig.copies()[0]).unwrap();
+     let copy = filmcraft_media::reader::open_reader("copy", Arc::new(copy), &filmcraft_codecs::reader_openers(), &[]).unwrap();
+@@ -1101,7 +1175,7 @@ fn transparency_of_8_bits_comes_whole() {
+         let mut s = rig.session();
+         let item = rig.import(&mut s, &path);
+         let told = notices(&mut s);
+-        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: false, sounds: None }), "{name}: {told:?}");
++        assert!(told.contains(&Notice::Ready { name: name.into(), eight_bit: false, sounds: None, milliseconds: None }), "{name}: {told:?}");
+         let src = source(&s, item);
+         assert!(src.info().video.as_ref().unwrap().has_alpha, "{name}");
+         let frame = src.video_frame(FrameRequest::full(FrameRate::FPS_25.tick_of(12))).unwrap();
+@@ -1180,7 +1254,7 @@ fn a_picture_too_large_to_keep_is_told() {
+     let path = rig.make("wide.mov", "25", 1, &[&["-vf", "scale=16400:64,format=yuv422p10le"], &PRORES[..]].concat());
+     let mut s = rig.session();
+     let item = rig.import(&mut s, &path);
+-    assert!(notices(&mut s).contains(&Notice::Ready { name: "wide.mov".into(), eight_bit: true, sounds: None }));
++    assert!(notices(&mut s).contains(&Notice::Ready { name: "wide.mov".into(), eight_bit: true, sounds: None, milliseconds: None }));
+     assert!(source(&s, item).info().video.as_ref().unwrap().codec.ends_with(" (8-bit copy)"));
+ }
+ 
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 71a5e5697f031564d9427404096129537e166360..67a4b79b485ab0baadc3658a6f73ff5fbf3a81ff 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -310,6 +310,11 @@ pub trait MediaSource: Send + Sync {
+     fn still_orientation(&self) -> image::metadata::Orientation {
+         image::metadata::Orientation::NoTransforms
+     }
++    /// How many pictures the file holds and when the last of them ends, which its sound can outlast; `None` where the
++    /// source doesn't count them.
++    fn pictures(&self) -> Option<(usize, Tick)> {
++        None
++    }
+     /// The number of audio stream `stream` among the file's own sounds, for a source that reads several of those as one stream.
+     fn sound_in_file(&self, stream: usize) -> usize {
+         stream
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index bf0803922856d5cdf8ce1b09d2d78d3d5b05fcac..ffb964cae8537e21fdcdd1b405b817e2d39bfbcd 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -459,7 +459,7 @@ impl FilmcraftApp {
+                 }
+             }
+             Notice::Converting { name } => self.status(tlf!("{name}: converting with FFmpeg. It opens once that is done.", name)),
+-            Notice::Ready { name, eight_bit, sounds } => {
++            Notice::Ready { name, eight_bit, sounds, milliseconds } => {
+                 let mut told = if eight_bit {
+                     tlf!("{name}: read from a copy made with FFmpeg. Its picture has 8 bits per channel and no transparency.", name)
+                 } else {
+@@ -469,8 +469,12 @@ impl FilmcraftApp {
+                     0 => tl!("Its sound could not be read.").to_string(),
+                     _ => tlf!("Only {read} of its {all} sound tracks could be read.", read, all),
+                 });
+-                if let Some(of_sounds) = of_sounds {
+-                    told = format!("{told} {of_sounds}");
++                let of_time = milliseconds.map(|(read, all)| {
++                    let seconds = |ms: u64| format!("{:.1}", ms as f64 / 1000.0);
++                    tlf!("Only {read} of its {all} seconds could be read, and the file may be damaged.", read = seconds(read), all = seconds(all))
++                });
++                for more in [of_sounds, of_time].into_iter().flatten() {
++                    told = format!("{told} {more}");
+                 }
+                 self.status(told);
+             }
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 9426ff80b86c76a179a09f6d933da0e89b460c17..c46e5495a9c1e3b1fc183efda3d43925176fe3ff 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -298,15 +298,18 @@ mod tests {
+         use filmcraft_engine::ffmpeg_bridge::Notice;
+         let _english = crate::i18n::English::hold();
+         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default(), &egui::Context::default());
+-        let mut told = |sounds| {
+-            app.ffmpeg_status(Notice::Ready { name: "a.ts".into(), eight_bit: false, sounds });
++        let mut told = |sounds, milliseconds| {
++            app.ffmpeg_status(Notice::Ready { name: "a.ts".into(), eight_bit: false, sounds, milliseconds });
+             app.ui.status.clone()
+         };
+-        assert_eq!(told(None), "a.ts: read from a copy made with FFmpeg.");
+-        assert_eq!(told(Some((2, 3))), "a.ts: read from a copy made with FFmpeg. Only 2 of its 3 sound tracks could be read.");
++        assert_eq!(told(None, None), "a.ts: read from a copy made with FFmpeg.");
++        assert_eq!(told(Some((2, 3)), None), "a.ts: read from a copy made with FFmpeg. Only 2 of its 3 sound tracks could be read.");
++        let cut = Some((4_300, 60_000));
++        assert!(told(None, cut).ends_with("with FFmpeg. Only 4.3 of its 60.0 seconds could be read, and the file may be damaged."));
+         crate::i18n::set_lang(&egui::Context::default(), crate::i18n::code_lang("ko").unwrap());
+-        assert_eq!(told(Some((2, 3))), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 소리 트랙 3개 중 2개만 가져왔습니다.");
+-        assert_eq!(told(Some((0, 1))), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 소리는 읽지 못했습니다.");
++        assert_eq!(told(Some((2, 3)), None), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 소리 트랙 3개 중 2개만 가져왔습니다.");
++        assert_eq!(told(Some((0, 1)), None), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 소리는 읽지 못했습니다.");
++        assert_eq!(told(None, cut), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 전체 60.0초 중 4.3초만 읽었습니다. 파일이 손상되었을 수 있습니다.");
+     }
+ 
+     /// A Locate pick's relink hint belongs to the file that answers the pick: a file dropped while the pick is open
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 933e74490cf9bd4a0b1a879e9019a69e97d1cfe5..cef7deb827075d6193e69c08d3808ada4c1beb46 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -49,8 +49,10 @@ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+         ffmpeg_bridge::NOT_ONE_TO_CONVERT,
+         ffmpeg_bridge::NO_DECODER,
+         ffmpeg_bridge::NO_STREAMS,
++        ffmpeg_bridge::DAMAGED,
+         ffmpeg_bridge::OPAQUE,
+         ffmpeg_bridge::OPAQUE_TOO,
++        ffmpeg_bridge::UNDECODABLE,
+         ffmpeg_bridge::LINK_LATER,
+     ];
+     system::TEXTS.into_iter().chain(exr::TEXTS).chain(others)
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 27b73cb5cc07c037083f0a650aac44a854126691..1214f30573cb4ed382f0b96aaeece716b99cd1e1 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5057,8 +5057,11 @@
+ 	this version doesn't convert files of this format	이 버전에서 변환할 수 없는 형식입니다
+ 	it has no decoder for this file either	이 파일에 맞는 디코더가 없습니다
+ 	it found no picture and no sound in this file	이 파일에서 그림도 소리도 찾지 못했습니다
++	it can't decode most of this file, which may be damaged	파일 대부분을 풀지 못했습니다. 파일이 손상되었을 수 있습니다
+ 	Its sound could not be read.	소리는 읽지 못했습니다.
+ 	Only {read} of its {all} sound tracks could be read.	소리 트랙 {all}개 중 {read}개만 가져왔습니다.
++	Only {read} of its {all} seconds could be read, and the file may be damaged.	전체 {all}초 중 {read}초만 읽었습니다. 파일이 손상되었을 수 있습니다.
++	none of its picture can be decoded, and the file may be damaged	그림을 한 장도 풀지 못했습니다. 파일이 손상되었을 수 있습니다
+ 	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+ 	Opening photos	사진 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.

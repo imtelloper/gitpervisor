@@ -1,0 +1,61 @@
+Pdfvisor patch 0022 — a long document two pages at a time is as quick as one page at a time
+
+Base: v0.23.2 + 0001-0021.
+
+Patch 0019 has the page view ask each row for a fit of its own when it measures the rows for the vertical scroll bar,
+at each frame. Two pages side by side share one fit for the whole document, found by reading the size of every page, so
+with a fit a frame took as long as the square of the pages: 390 ms in a document of 20 000 pages, against 15 ms one page
+at a time. The answer was the scale already in hand and went unused. Only a page alone is asked now, and both take 15 ms.
+
+- vendor/craft-pages/src/ui/view.rs: `Geometry::build`.
+- crates/ui-egui/tests/it/view.rs: the test.
+
+diff --git a/crates/ui-egui/tests/it/view.rs b/crates/ui-egui/tests/it/view.rs
+index 0f9b0c853..766504945 100644
+--- a/crates/ui-egui/tests/it/view.rs
++++ b/crates/ui-egui/tests/it/view.rs
+@@ -1167,6 +1167,25 @@ fn one_drag_of_the_scroll_bar_reaches_the_last_page_of_mixed_sizes() {
+     }
+ }
+ 
++/// The fit of spreads is one for the whole document. Worked out again at each spread, a frame would take as long as the
++/// square of the pages.
++#[test]
++fn a_frame_of_a_long_document_is_as_quick_two_pages_at_a_time() {
++    let mut h = sized_harness(&vec![(600, 800); 20_000], &[("layout", "single")]);
++    assert!(h.execute("view.zoom.page_level"));
++    let [single, spread] = ["single", "two-page"].map(|layout| {
++        h.set_option("layout", layout).unwrap();
++        h.run_steps(4);
++        let quickest = (0..5).map(|_| {
++            let start = std::time::Instant::now();
++            h.step();
++            start.elapsed()
++        });
++        quickest.min().unwrap()
++    });
++    assert!(spread < single * 8, "{single:?} a frame one page at a time, {spread:?} two");
++}
++
+ /// Full screen has no margins around the page: the frame that enters or leaves it already has the page in the middle.
+ #[test]
+ fn every_frame_into_and_out_of_full_screen_has_the_page_in_the_middle() {
+diff --git a/vendor/craft-pages/src/ui/view.rs b/vendor/craft-pages/src/ui/view.rs
+index 56ba6399a..ca9150066 100644
+--- a/vendor/craft-pages/src/ui/view.rs
++++ b/vendor/craft-pages/src/ui/view.rs
+@@ -2105,9 +2105,11 @@ impl Geometry<'_> {
+             let page = row.start;
+             let shown = row.map(|p| band_rect(&layout, p)).reduce(|a, b| a.union(b)).expect("a nonempty spread").height();
+             // Fitted one page at a time, each page has a zoom of its own. It is measured at that, whichever page shows
+-            // now, so that the rows stay where they are under a scroll bar's thumb that turns the pages.
+-            match fit_scale(self.sizes, self.viewport, state.fit, &options, &self.spacing, Some(page)) {
+-                Some(own) if own != scale && options.display == PageDisplay::Single => {
++            // now, so that the rows stay where they are under a scroll bar's thumb that turns the pages. Spreads share
++            // one, and asking for it reads every page's size: not here, once for each spread.
++            let single = options.display == PageDisplay::Single;
++            match single.then(|| fit_scale(self.sizes, self.viewport, state.fit, &options, &self.spacing, Some(page))).flatten() {
++                Some(own) if own != scale => {
+                     let whole = sane_dim(self.sizes[page].height) * own;
+                     shown / layout.rects[page].height() * if options.page_gaps { whole } else { whole.round() }
+                 }

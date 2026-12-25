@@ -1,0 +1,258 @@
+Filmvisor patch 0035 — what a converted copy lacks is told again when another project takes the copy.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: it was said once, as the copy was made. The next project to import the file got the copy without a word.
+- engine/src/ffmpeg_bridge.rs: the note beside a copy (`.sounds`) is JSON now and holds the bits, the sound tracks and the time that the
+  copy lacks. A copy with left out sounds and a note of the earlier form is made once more.
+- engine/src/commands.rs: `file.import` tells it.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 38f20b71fea7cc9dbcb04b2c55b9d5ec5dcaa3ff..61445e29f34391e62df25d5c84e6291dc5be2a55 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -2111,6 +2111,11 @@ fn build() -> Vec<CommandSpec> {
+             }
+             let label = import_label(&paths);
+             let mut out = s.one_undo_step(&label, |s| import_paths(s, p, paths, bin, image_sequence_rate))?;
++            let items: Vec<u64> = out["items"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
++            let lacks = crate::ffmpeg_bridge::shortfalls(s, &items);
++            if let Some(errors) = out["errors"].as_array_mut() {
++                errors.extend(lacks.into_iter().map(Value::from));
++            }
+             if !snapshot.is_null() {
+                 out["snapshot"] = snapshot;
+             }
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index df0ead236487c9216ba88394b2cc2e83dd36bf80..88299919191e4fb62ddabc90c77d6c5f50ba0615 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -34,7 +34,7 @@ use filmcraft_export::intermediate::{Chroma, Config, fits};
+ use filmcraft_export::{Format, Progress, Report};
+ use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Opener, SharedReader, SharedSource, VENDOR_PICTURE};
+-use filmcraft_project::{BinId, FileStamp};
++use filmcraft_project::{BinId, FileStamp, ItemId, MediaRef};
+ use filmcraft_time::Tick;
+ 
+ use crate::media_pool::OfflineStatus;
+@@ -93,10 +93,18 @@ pub const NO_STREAMS: &str = "it found no picture and no sound in this file";
+ /// The same of one it reads and decodes little or nothing of.
+ pub const DAMAGED: &str = "it can't decode most of this file, which may be damaged";
+ 
++/// What the import of a file says whose copy, there already, lacks some of it. The interface translates them, with the numbers as
++/// they come.
++const FEWER_BITS: &str = "its picture is read from a copy with 8 bits per channel and no transparency";
++const NO_SOUND: &str = "none of its sound can be read";
++const FEWER_SOUNDS: &str = "only {read} of its {all} sound tracks can be read";
++const LESS_TIME: &str = "only {read} of its {all} seconds can be read, and the file may be damaged";
++pub const SHORTFALLS: [&str; 4] = [FEWER_BITS, NO_SOUND, FEWER_SOUNDS, LESS_TIME];
++
+ /// What a job reports that wrote Motion JPEG of a picture with more to keep.
+ const EIGHT_BIT: &str = "the picture is read from an 8-bit copy, without transparency";
+ 
+-/// What a job reports that wrote clearly less than the original holds: how much, its progress has.
++/// What a job reports that wrote clearly less than the original holds.
+ const CUT_SHORT: &str = "the original could not be read to its end";
+ 
+ /// What is said of a movie whose picture has a decoder that fails all the way through. The interface translates it.
+@@ -425,8 +433,6 @@ impl Bridge {
+         }
+         let made = open(&part.0, &name, openers).map_err(|e| format!("the copy can't be read: {e}"))?;
+         missing.met_by(&*made)?;
+-        // `clear`: the original says it has transparency, of which FFmpeg says nothing
+-        let mut warnings = if deep.map_or(clear, |d| !d.fits) { vec![EIGHT_BIT.to_string()] } else { Vec::new() };
+         // FFmpeg ends well where a file breaks off, or is damaged too much to read on
+         let all = match &missing {
+             Missing::Parts { picture, .. } => picture.and_then(|lost| lost.pictures).zip(made.pictures()),
+@@ -437,24 +443,18 @@ impl Bridge {
+             }
+             _ => None,
+         };
+-        if let Some((read, all)) = all.and_then(|(all, read)| cut_short(all, read)) {
++        let milliseconds = all.and_then(|(all, read)| cut_short(all, read));
++        if let Some((read, all)) = milliseconds {
+             log::warn!("{name}: its copy has {read} of {all} ms");
+-            progress.total.store(all, Ordering::Relaxed);
+-            progress.done.store(read, Ordering::Relaxed);
+-            warnings.push(CUT_SHORT.to_string());
+         }
++        let lacks = Lacks { eight_bit: deep.map_or(clear, |d| !d.fits), streams: heard.sounds.len(), left, milliseconds };
++        let told = [(lacks.eight_bit, EIGHT_BIT), (lacks.milliseconds.is_some(), CUT_SHORT)];
++        let warnings = told.into_iter().filter(|(lacks, _)| *lacks).map(|(_, what)| what.to_string()).collect();
+         drop(made);
+         if self.copy_now(file).as_deref() != Some(copy) {
+             return Err("the file changed while its copy was made".into());
+         }
+-        let note = copy.with_extension(LEFT_OUT);
+-        if left.is_empty() {
+-            // one of an earlier copy, if any
+-            let _ = std::fs::remove_file(note);
+-        } else {
+-            let numbers: Vec<String> = std::iter::once(heard.sounds.len()).chain(left).map(|n| n.to_string()).collect();
+-            std::fs::write(&note, numbers.join(" ")).map_err(|e| format!("{}: {e}", note.display()))?;
+-        }
++        lacks.note(copy)?;
+         // another Filmvisor may have made the same copy meanwhile, and be reading it
+         std::fs::rename(&part.0, copy).or_else(|e| if copy.is_file() { Ok(()) } else { Err(format!("{}: {e}", copy.display())) })?;
+         trim(&self.dir, Some(copy), MAX_BYTES, SystemTime::now());
+@@ -645,14 +645,52 @@ impl Heard {
+     }
+ }
+ 
+-/// The extension of the note beside a copy that lacks audio streams of its original: how many that has, and the numbers of those left out.
++/// The extension of the note beside a copy that has less than its original: [`Lacks`].
+ const LEFT_OUT: &str = "sounds";
+ 
+-/// What the note beside `copy` says, if there is one.
+-fn left_out(copy: &Path) -> Option<(usize, Vec<usize>)> {
+-    let note = std::fs::read_to_string(copy.with_extension(LEFT_OUT)).ok()?;
+-    let numbers: Vec<usize> = note.split(' ').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+-    numbers.split_first().map(|(all, left)| (*all, left.to_vec()))
++/// What a copy has less than its original. Kept beside it, as another project may take the copy later.
++#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
++struct Lacks {
++    /// Its picture has 8 bits per channel and no transparency.
++    eight_bit: bool,
++    /// How many audio streams the original has, and the numbers of those left out.
++    streams: usize,
++    left: Vec<usize>,
++    /// How much of how much was read, where that is clearly less.
++    milliseconds: Option<(u64, u64)>,
++}
++
++impl Lacks {
++    /// Of `copy`, by the note beside it: nothing without one.
++    fn of(copy: &Path) -> Lacks {
++        let note = std::fs::read_to_string(copy.with_extension(LEFT_OUT));
++        // One of an earlier version has other words. The sounds it left out are missed then, and the copy made again.
++        note.ok().and_then(|note| serde_json::from_str(&note).ok()).unwrap_or_default()
++    }
++
++    /// Leave the note beside `copy`, or take away an earlier copy's.
++    fn note(&self, copy: &Path) -> Result<(), String> {
++        let note = copy.with_extension(LEFT_OUT);
++        if self.eight_bit || !self.left.is_empty() || self.milliseconds.is_some() {
++            let words = serde_json::to_string(self).map_err(|e| e.to_string())?;
++            return std::fs::write(&note, words).map_err(|e| format!("{}: {e}", note.display()));
++        }
++        let _ = std::fs::remove_file(note);
++        Ok(())
++    }
++
++    /// How many of how many audio streams it has, where some are left out.
++    fn sounds(&self) -> Option<(usize, usize)> {
++        (!self.left.is_empty()).then(|| (self.streams.saturating_sub(self.left.len()), self.streams))
++    }
++
++    fn told(&self) -> Vec<String> {
++        let with = |text: &str, read: String, all: String| text.replace("{read}", &read).replace("{all}", &all);
++        let seconds = |ms: u64| format!("{:.1}", ms as f64 / 1000.0);
++        let sounds = self.sounds().map(|(read, all)| if read == 0 { NO_SOUND.into() } else { with(FEWER_SOUNDS, read.to_string(), all.to_string()) });
++        let time = self.milliseconds.map(|(read, all)| with(LESS_TIME, seconds(read), seconds(all)));
++        self.eight_bit.then(|| FEWER_BITS.into()).into_iter().chain(sounds).chain(time).collect()
++    }
+ }
+ 
+ /// A half-written copy, removed unless it was renamed to the copy.
+@@ -1041,9 +1079,8 @@ impl Filled {
+         };
+         let (mut info, mut sound) = (original.info().clone(), silent(original.info()));
+         // what FFmpeg couldn't read either stays silent
+-        if let Some((_, left)) = left_out(path) {
+-            sound.retain(|i| !left.contains(&original.sound_in_file(*i)));
+-        }
++        let left = Lacks::of(path).left;
++        sound.retain(|i| !left.contains(&original.sound_in_file(*i)));
+         // made by a build that decoded less, or more
+         if made.audio_streams.len() != sound.len() || (made.has_video() && !info.has_video()) {
+             return Err(MediaError::Unsupported("it was made for another version".into()));
+@@ -1155,6 +1192,19 @@ pub(crate) fn import_when_ready(s: &mut Session, path: &str, bin: Option<BinId>)
+     true
+ }
+ 
++/// What the files just imported as `items` lack that are read from copies made before: [`land`] said it as those were made, maybe in
++/// another project.
++pub(crate) fn shortfalls(s: &Session, items: &[u64]) -> Vec<String> {
++    let Some(bridge) = s.media.bridge() else { return Vec::new() };
++    let mut told = Vec::new();
++    for item in items.iter().filter_map(|i| s.project.item(ItemId(*i))) {
++        let Some(MediaRef::File { path }) = item.as_media().map(|m| &m.media) else { continue };
++        let copy = s.media.follow(path).ok().and_then(|file| bridge.copy_now(&file)).filter(|copy| copy.is_file());
++        told.extend(copy.into_iter().flat_map(|copy| Lacks::of(&copy).told()).map(|what| format!("{}: {what}", item.name)));
++    }
++    told
++}
++
+ /// Use the copies whose jobs ended, and start the jobs asked for since. Called on every frame.
+ pub(crate) fn poll(s: &mut Session) {
+     let Some(bridge) = s.media.bridge() else { return };
+@@ -1175,7 +1225,6 @@ fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+     let name = crate::media_pool::file_name(&done.file);
+     let job = s.jobs.iter().find(|j| j.id == done.job);
+     let result = job.and_then(|j| j.result.lock().unwrap_or_else(PoisonError::into_inner).clone());
+-    let progress = job.map_or((0, 0), |j| (j.progress.done.load(Ordering::Relaxed), j.progress.total.load(Ordering::Relaxed)));
+     let (imports, others): (Vec<_>, Vec<_>) = std::mem::take(&mut s.copies.imports).into_iter().partition(|i| i.copy == done.copy);
+     s.copies.imports = others;
+     if !made {
+@@ -1200,10 +1249,8 @@ fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+             Err(e) => s.error_toast("file.import", e.to_string()),
+         }
+     }
+-    let reports = |what: &str| matches!(&result, Some(Ok(r)) if r.warnings.iter().any(|w| w == what));
+-    let sounds = left_out(&done.copy).map(|(all, left)| (all.saturating_sub(left.len()), all));
+-    let milliseconds = reports(CUT_SHORT).then_some(progress);
+-    s.events.push(Event::Ffmpeg(Notice::Ready { name, eight_bit: reports(EIGHT_BIT), sounds, milliseconds }));
++    let had = Lacks::of(&done.copy);
++    s.events.push(Event::Ffmpeg(Notice::Ready { name, eight_bit: had.eight_bit, sounds: had.sounds(), milliseconds: had.milliseconds }));
+     if !lacks.is_empty() {
+         lacks.dedup();
+         s.error_toast("file.import", lacks.join("; "));
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index f07659f6962d719df177634cf0c5203f8a0dc9f6..ca90972bad0b65ca41d601617ae5dfa573ef1ffa 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -261,7 +261,11 @@ fn a_copy_that_ends_early_says_so() {
+         run_jobs(&mut s);
+         let told = notices(&mut s);
+         let ready = told.iter().find_map(|n| if let Notice::Ready { milliseconds, .. } = n { Some(*milliseconds) } else { None });
+-        ready.unwrap_or_else(|| panic!("{name}: {told:?}"))
++        let ready = ready.unwrap_or_else(|| panic!("{name}: {told:?}"));
++        let seconds = |ms: u64| format!("{:.1}", ms as f64 / 1000.0);
++        let why = |(read, all)| format!("{name}: only {} of its {} seconds can be read, and the file may be damaged", seconds(read), seconds(all));
++        assert_eq!(told_again(&rig, &path), ready.map(why).into_iter().collect::<Vec<_>>());
++        ready
+     };
+     let half = |bytes: &mut Vec<u8>| bytes.truncate(bytes.len() / 2);
+     let flv = ["-c:v", "flv1", "-c:a", "libmp3lame", "-ar", "44100"];
+@@ -374,6 +378,15 @@ fn toasts(s: &mut Session) -> Vec<String> {
+     s.drain_events().into_iter().filter_map(|e| if let Event::Toast { message, .. } = e { Some(message) } else { None }).collect()
+ }
+ 
++/// What the import of the file at `path` into another project says, now that its copy is there.
++fn told_again(rig: &Rig, path: &str) -> Vec<String> {
++    let mut s = rig.session();
++    let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
++    poll(&mut s);
++    assert!(s.jobs.is_empty(), "the copy is used, and not made again");
++    r["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap().to_string()).collect()
++}
++
+ fn only_item(s: &Session) -> ItemId {
+     let items: Vec<ItemId> = s.project.items.values().filter(|i| i.as_media().is_some()).map(|i| i.id).collect();
+     assert_eq!(items.len(), 1);
+@@ -612,6 +625,8 @@ fn a_recording_opens_without_the_sound_that_never_came() {
+             sound.channels.iter().flatten().fold(0.0_f32, |m, x| m.max(x.abs()))
+         };
+         assert!(peak(sounds - 1, 1) > 0.05 && peak(0, 28) > 0.05, "{name}");
++        let why = format!("{name}: only 1 of its 2 sound tracks can be read");
++        assert_eq!(told_again(&rig, &path), if sounds == 1 { vec![why] } else { Vec::new() });
+     }
+ }
+ 
+@@ -1392,6 +1407,7 @@ fn a_picture_too_large_to_keep_is_told() {
+     let item = rig.import(&mut s, &path);
+     assert!(notices(&mut s).contains(&Notice::Ready { name: "wide.mov".into(), eight_bit: true, sounds: None, milliseconds: None }));
+     assert!(source(&s, item).info().video.as_ref().unwrap().codec.ends_with(" (8-bit copy)"));
++    assert_eq!(told_again(&rig, &path), ["wide.mov: its picture is read from a copy with 8 bits per channel and no transparency"]);
+ }
+ 
+ /// A sequence with `item` above a white matte.

@@ -17,6 +17,10 @@ fn shorts(tag: u16, values: &[u16]) -> Entry {
     (tag, 3, values.iter().flat_map(|v| v.to_le_bytes()).collect())
 }
 
+fn longs(tag: u16, values: &[usize]) -> Entry {
+    (tag, 4, values.iter().flat_map(|v| (*v as u32).to_le_bytes()).collect())
+}
+
 /// `out` 끝에 IFD 하나를 쓰고 그 자리를 돌려준다.
 fn write_ifd(out: &mut Vec<u8>, mut entries: Vec<Entry>) -> usize {
     entries.sort_by_key(|e| e.0);
@@ -85,6 +89,161 @@ fn the_largest_embedded_jpeg_is_the_preview_and_stands_upright() {
     cr3.extend(cmt1);
     cr3.extend(jpeg(96, 64, [0, 200, 0]));
     assert_eq!(preview::decode(&cr3).map(|p| (p.width, p.height)), Some((64, 96)));
+
+    // CRW: 회전값(도)이 CIFF 묶음 속 묶음에 있다. 270도로 돌리면 왼쪽 끝이 아래로 간다.
+    let mut half = image::RgbImage::from_pixel(96, 64, image::Rgb([0, 0, 200]));
+    (0..64).for_each(|y| (0..48).for_each(|x| half.put_pixel(x, y, image::Rgb([200, 0, 0]))));
+    let mut picture = Vec::new();
+    JpegEncoder::new(&mut picture).encode_image(&half).expect("jpeg");
+    for (degrees, size, top) in [(0, (96, 64), None), (90, (64, 96), Some(0)), (180, (96, 64), None), (270, (64, 96), Some(2))] {
+        let p = preview::decode(&crw(degrees, &picture)).expect("a preview");
+        assert_eq!((p.width, p.height), size, "{degrees}");
+        if let Some(strong) = top {
+            assert!(at(&p, 0.5, 0.2)[strong] > 150, "{degrees}: {:?}", at(&p, 0.5, 0.2));
+        }
+    }
+    // 끝이 없으면 목록도 없다. 미리보기가 남아 있으면 그것이고, 센서 데이터만 남았으면 그림이 없는 것이다.
+    let whole = crw(0, &picture);
+    assert_eq!(preview::decode(&whole[..whole.len() - 1]).map(|p| (p.width, p.height)), Some((96, 64)));
+    let before_preview = whole.windows(picture.len()).position(|w| w == picture).expect("the preview");
+    assert!(preview::decode(&whole[..before_preview]).is_none());
+}
+
+/// CIFF 묶음 하나: 내용들 뒤에 목록, 맨 끝에 목록의 자리.
+fn ciff_heap(items: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut heap: Vec<u8> = items.iter().flat_map(|(_, content)| content.iter().copied()).collect();
+    let list = heap.len() as u32;
+    heap.extend((items.len() as u16).to_le_bytes());
+    let mut at = 0u32;
+    for (tag, content) in items {
+        heap.extend(tag.to_le_bytes());
+        heap.extend((content.len() as u32).to_le_bytes());
+        heap.extend(at.to_le_bytes());
+        at += content.len() as u32;
+    }
+    heap.extend(list.to_le_bytes());
+    heap
+}
+
+/// `preview` 가 든 Canon CRW — PowerShot 처럼 센서 데이터가 그보다 큰 흑백 JPEG 꼴이다. 그림 정보는 가로 · 세로 · 픽셀 비율 · 회전(도) 순서다.
+fn crw(degrees: u32, preview: &[u8]) -> Vec<u8> {
+    let info = [96, 64, 1f32.to_bits(), degrees].map(u32::to_le_bytes).concat();
+    let properties = ciff_heap(&[(0x0805, b"note"), (0x1810, &info)]);
+    let mut sensor = Vec::new();
+    JpegEncoder::new(&mut sensor).encode_image(&image::GrayImage::from_pixel(200, 100, image::Luma([128]))).expect("jpeg");
+    [&b"II\x1a\0\0\0HEAPCCDR\0\0\0\0\0\0\0\0\0\0\0\0"[..], &ciff_heap(&[(0x2005, &sensor), (0x2007, preview), (0x300a, &properties)])].concat()
+}
+
+/// 첫 목록에는 작은 그림, 딸린 목록에는 센서 조각 둘과 미리보기가 있는 카메라 TIFF.
+fn camera_tiff() -> Vec<u8> {
+    camera_tiff_with_small_picture(8, 300)
+}
+
+/// [`camera_tiff`] 의 작은 그림이 `small` 에 `length` 바이트로 적혀 있다.
+fn camera_tiff_with_small_picture(small: usize, length: usize) -> Vec<u8> {
+    let mut out = b"II*\0\0\0\0\0".to_vec();
+    out.extend([9; 300]);
+    let preview = jpeg(96, 64, [0, 200, 0]);
+    out.extend(&preview);
+    let ifds = out.len();
+    let sensor = ifds + 1000;
+    let sensor_ifd = write_ifd(&mut out, vec![longs(273, &[sensor, sensor + 4000]), longs(279, &[4000, 4000]), shorts(262, &[32803])]);
+    let first_ifd = write_ifd(&mut out, vec![longs(273, &[small]), longs(279, &[length]), longs(330, &[sensor_ifd])]);
+    out[4..8].copy_from_slice(&(first_ifd as u32).to_le_bytes());
+    out.resize(sensor + 8000, 0);
+    out
+}
+
+#[test]
+fn a_raw_file_whose_end_is_missing_says_so_and_a_whole_one_does_not() {
+    use cut_short::is_cut_short;
+    let raf = {
+        let mut out = b"FUJIFILMCCD-RAW 0201".to_vec();
+        out.resize(84, 0);
+        out.extend([148u32, 100, 248, 52, 300, 4000].map(u32::to_be_bytes).concat());
+        out.resize(4300, 0);
+        out
+    };
+    let cr3 = {
+        let mut out = b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom".to_vec();
+        out.extend(b"\0\0\0\x10moov\0\0\0\0\0\0\0\0");
+        // 센서 데이터 상자는 길이를 여덟 바이트로 적는다.
+        out.extend(b"\0\0\0\x01mdat\0\0\0\0\0\0\x10\0");
+        out.resize(24 + 16 + 4096, 0);
+        out
+    };
+    let rw2 = {
+        // 띠 자리는 비어 있고 길이는 틀렸다 — 실제 카메라가 그렇게 쓴다.
+        let entries = |at: usize| {
+            vec![shorts(2, &[140]), shorts(3, &[50]), shorts(0x0a, &[12]), shorts(0x0b, &[34316]), shorts(0x2d, &[4]), longs(273, &[0xffff_ffff]), longs(279, &[9_999_999]), longs(0x118, &[at])]
+        };
+        let mut out = b"IIU\0\x08\0\0\0".to_vec();
+        write_ifd(&mut out, entries(512));
+        out.resize(512 + 8000, 0);
+        out
+    };
+    let mut orf = camera_tiff();
+    orf[..4].copy_from_slice(b"IIRO");
+    for (name, whole) in [("tiff", camera_tiff()), ("orf", orf), ("raf", raf), ("cr3", cr3), ("rw2", rw2)] {
+        assert!(!is_cut_short(&whole), "{name}");
+        assert!(!is_cut_short(&[&whole[..], b"padding"].concat()), "{name} with something behind it");
+        for kept in [whole.len() - 1, whole.len() * 3 / 4] {
+            assert!(is_cut_short(&whole[..kept]), "{name} cut to {kept} of {}", whole.len());
+        }
+    }
+}
+
+#[test]
+fn a_raw_table_that_makes_no_sense_is_not_a_cut_file() {
+    let with = |entries: Vec<Entry>| {
+        let mut out = b"II*\0\x08\0\0\0".to_vec();
+        write_ifd(&mut out, entries);
+        out.resize(4096, 0);
+        out
+    };
+    let odd = [
+        with(vec![longs(273, &[0xffff_ffff]), longs(279, &[500])]),
+        with(vec![longs(273, &[0]), longs(279, &[99_999])]),
+        with(vec![longs(273, &[3000, 9000]), longs(279, &[500])]),
+        with(vec![longs(273, &[99_999]), (279, 2, b"abcd".to_vec())]),
+        with(vec![longs(273, &[99_999])]),
+        // 압축한 조각의 길이 칸에 풀었을 때 크기(200 × 50 × 2)가 적혀 있다.
+        with(vec![shorts(256, &[200]), shorts(257, &[50]), shorts(258, &[16]), shorts(259, &[7]), longs(273, &[512]), longs(279, &[20_000])]),
+        // Panasonic DMC-L10 도 그렇게 적는다 — 크기와 압축은 제 칸에 있다.
+        with(vec![shorts(2, &[200]), shorts(3, &[50]), shorts(0x0a, &[12]), shorts(0x0b, &[34316]), shorts(0x2d, &[3]), longs(273, &[512]), longs(279, &[20_000])]),
+        // 갤럭시 S9 · S10: 센서 데이터는 온전하고, 그 뒤 손톱 그림의 길이만 파일 끝을 넘게 적혀 있다.
+        camera_tiff_with_small_picture(9000, 7000),
+        // 딸린 목록이 엉뚱한 곳을 가리킨다.
+        with(vec![longs(330, &[0xffff_fff0, 2000])]),
+        b"II*\0\xff\xff\xff\xff".to_vec(),
+        b"FUJIFILMCCD-RAW 0201".to_vec(),
+        b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\xff\xff\xff\xff\x01\x02\x03\x04".to_vec(),
+        b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\0\0\0\0mdat".to_vec(),
+        crw(90, &jpeg(16, 8, [9; 3])),
+    ];
+    for (i, bytes) in odd.iter().enumerate() {
+        assert!(!cut_short::is_cut_short(bytes), "{i}");
+    }
+}
+
+/// OS 디코더가 거절하는 파일이라 어느 시스템에서나 미리보기로 열린다.
+#[test]
+fn an_opened_raw_photo_tells_that_its_file_is_cut() {
+    let whole = camera_tiff();
+    let shown = |bytes: &[u8]| decode(bytes, "a.nef").map(|p| (p.width, p.height, p.camera_preview, p.cut_short, p.alpha_lost));
+    assert_eq!(shown(&whole), Ok((96, 64, true, false, false)));
+    assert_eq!(shown(&whole[..whole.len() - 3000]), Ok((96, 64, true, true, false)));
+}
+
+#[test]
+fn only_the_standard_names_tell_of_a_transparency() {
+    for name in ["urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0", "urn:mpeg:hevc:2015:auxid:1\0"] {
+        assert!(names_alpha(format!("ftypmif1 auxC{name}").as_bytes()), "{name}");
+    }
+    // 깊이 그림 · 애플의 밝기 보탬 그림
+    for name in ["urn:mpeg:hevc:2015:auxid:2\0", "urn:mpeg:mpegB:cicp:systems:auxiliary:depth\0", "urn:com:apple:photo:2020:aux:hdrgainmap\0", "urn:mpeg:hevc:2015:auxid:11\0"] {
+        assert!(!names_alpha(format!("ftypmif1 auxC{name}").as_bytes()), "{name}");
+    }
 }
 
 #[test]
@@ -142,11 +301,14 @@ fn damaged_files_never_panic_the_preview_reader() {
     whole.extend(jpeg(16, 8, [0, 0, 200]));
     whole.extend(jpeg(40, 24, [200, 90, 30]));
     let mut seed = 0x5eed_0001;
-    for _ in 0..20_000 {
-        let bytes = damaged(&whole, &mut seed);
-        // 크기 칸이 부풀려진 것은 풀기까지 하지 않는다 — 상한 안이라 메모리만 1GiB 씩 잡아 시험이 느려진다.
-        if preview::largest_jpeg(&bytes).is_none_or(|(_, w, h)| u64::from(w) * u64::from(h) < 1 << 16) {
-            let _ = preview::decode(&bytes);
+    for (whole, times) in [(whole, 20_000), (camera_tiff(), 2000), (crw(90, &jpeg(40, 24, [200, 90, 30])), 2000)] {
+        for _ in 0..times {
+            let bytes = damaged(&whole, &mut seed);
+            let _ = cut_short::is_cut_short(&bytes);
+            // 크기 칸이 부풀려진 것은 풀기까지 하지 않는다 — 상한 안이라 메모리만 1GiB 씩 잡아 시험이 느려진다.
+            if preview::largest_jpeg(&bytes).is_none_or(|(_, w, h)| u64::from(w) * u64::from(h) < 1 << 16) {
+                let _ = preview::decode(&bytes);
+            }
         }
     }
 }
@@ -248,6 +410,33 @@ mod system_decoders {
         assert_eq!(decode(HEIC, "a.heic").expect("heic").icc.map(|i| i.len()), Some(598));
     }
 
+    /// 같은 네 칸에 투명이 차례로 없음 · 절반 · 전부 · 없음인 그림(FFmpeg 로 만들었다).
+    const ALPHA_AVIF: &[u8] = include_bytes!("../testdata/quad-alpha.avif");
+
+    #[test]
+    #[ignore = "HEIF · AV1 이미지 확장이 있어야 한다"]
+    fn a_transparent_picture_keeps_its_transparency() {
+        let p = decode(ALPHA_AVIF, "a.avif").expect("avif");
+        assert_eq!((p.width, p.height, p.alpha_lost), (640, 480, false));
+        for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip([[255u8, 0, 0, 255], [0, 255, 0, 128], [0, 0, 255, 0], [255; 4]]) {
+            let got = at(&p, x, y);
+            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12), "{x} {y}: {got:?}");
+        }
+        for (name, bytes) in [("a.heic", HEIC), ("a.avif", AVIF)] {
+            assert!(!decode(bytes, name).expect(name).alpha_lost, "{name}");
+        }
+    }
+
+    /// 투명을 따로 주지 않는 디코더(JPEG 것)로 "파일에는 투명이 있다는데 불투명하게 나온" 경우를 만든다 — 옛 Windows 의 HEIF 확장이 그렇다.
+    #[cfg(windows)]
+    #[test]
+    fn a_transparency_the_system_does_not_give_is_told() {
+        let mut file = jpeg(16, 8, [9; 3]);
+        assert!(!os::decode(&file, "heic", false).expect("a picture").alpha_lost);
+        file.extend(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0");
+        assert!(os::decode(&file, "heic", false).expect("a picture").alpha_lost);
+    }
+
     /// 기본 호출은 48×36 짜리를 본그림이라고 준다 — RAW 디코더를 콕 집어 불러야 센서 크기가 나온다.
     #[test]
     #[ignore = "RAW 이미지 확장이 있어야 한다"]
@@ -279,7 +468,7 @@ mod system_decoders {
     #[ignore = "이미지 확장이 있어야 한다"]
     fn damaged_files_never_panic_the_system_decoders() {
         let mut seed = 0x5eed_0002;
-        for (name, whole) in [("a.heic", HEIC.to_vec()), ("a.avif", AVIF.to_vec()), ("a.dng", dng(6, 1))] {
+        for (name, whole) in [("a.heic", HEIC.to_vec()), ("a.avif", ALPHA_AVIF.to_vec()), ("a.dng", dng(6, 1))] {
             for _ in 0..300 {
                 let _ = decode(&damaged(&whole, &mut seed), name);
             }
@@ -295,7 +484,19 @@ mod system_decoders {
             let (name, bytes) = (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).expect("file"));
             let started = std::time::Instant::now();
             match decode(&bytes, &name) {
-                Ok(p) => println!("{name}: {}x{} preview={} icc={:?} {:?}", p.width, p.height, p.camera_preview, p.icc.map(|i| i.len()), started.elapsed()),
+                Ok(p) => {
+                    let clear = p.rgba.chunks_exact(4).filter(|c| c[3] < 255).count();
+                    println!(
+                        "{name}: {}x{} preview={} cut={} alpha_lost={} clear={clear} icc={:?} {:?}",
+                        p.width,
+                        p.height,
+                        p.camera_preview,
+                        p.cut_short,
+                        p.alpha_lost,
+                        p.icc.as_ref().map(Vec::len),
+                        started.elapsed()
+                    );
+                }
                 Err(e) => println!("{name}: {e} {:?}", started.elapsed()),
             }
         }

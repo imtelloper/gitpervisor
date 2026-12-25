@@ -1,0 +1,108 @@
+Filmvisor patch 0038 — video of a kind no decoder takes is not called damaged.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: VP9 in 4:2:2 or 4:4:4 whose file doesn't say so before its first picture failed as if its data were damaged (0028).
+- platform/src/restarting.rs, codecs/src/lib.rs: `NOT_TAKEN` marks a failure where no decoder takes the kind the first picture describes.
+- engine/src/ffmpeg_bridge.rs: such a file is said to have no decoder.
+
+diff --git a/crates/codecs/src/lib.rs b/crates/codecs/src/lib.rs
+index 68ab9887f9b227bf1acaf16ec00fca6c9970533c..2302e70168ed8280b58098438baae60583651488 100644
+--- a/crates/codecs/src/lib.rs
++++ b/crates/codecs/src/lib.rs
+@@ -76,6 +76,10 @@ pub enum CodecError {
+ 
+ pub type Result<T> = std::result::Result<T, CodecError>;
+ 
++/// In a [`CodecError::Decode`], before why no decoder is made for the stream as its pictures describe it, where the file didn't say
++/// before them (a VP9 track without a `CodecPrivate`): it is of a kind this machine can't decode, and not damaged.
++pub const NOT_TAKEN: &str = "no decoder takes the stream: ";
++
+ /// What a read that an open can go on without gave: `None` where it failed. A read of bytes still
+ /// being fetched (`WouldBlock`, see [`filmcraft_media::pending`]) fails the open instead, which the
+ /// media pool and the web import retry once the bytes are there, rather than going without what
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 95cc8242c5f7b341afd1bbfe254f869fd1c000b4..fdc05ccbc62c36e5d801cd30cd78caa5fd1f4ca8 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -805,7 +805,11 @@ pub(crate) fn no_picture(src: &dyn MediaSource) -> filmcraft_media::Result<Optio
+             Err(e) => return Err(e),
+         }
+     }
+-    why.map_or(Err(MediaError::Io(unread)), |why| Ok(Some(format!("{UNDECODABLE} ({}: {why})", video.codec))))
++    let why = why.ok_or(MediaError::Io(unread))?;
++    Ok(Some(match why.split_once(filmcraft_codecs::NOT_TAKEN) {
++        Some((_, why)) => format!("no decoder for {} video: {why}", video.codec),
++        None => format!("{UNDECODABLE} ({}: {why})", video.codec),
++    }))
+ }
+ 
+ /// `src`, unless it is a file's sound beside a picture that nothing here can say more of: a copy may have that too.
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index a5ef067a7d7406e63eefe79318006a1412c76cbb..4ab415aee35b0c12c9cd65461edf19349ce475c7 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -731,6 +731,7 @@ impl MediaSource for StandIn {
+         match self.1.name.as_str() {
+             "stand-in opaque.mov" | "stand-in opaque refused.mov" => Ok(Arc::new(VideoFrame::rgba8(2, 2, vec![255; 16]))),
+             "stand-in damaged.mov" if req.time > Tick::ZERO => self.0.video_frame(req),
++            "stand-in not taken.mov" => Err(MediaError::Decode(format!("decode error: {}4:4:4", filmcraft_codecs::NOT_TAKEN))),
+             _ => Err(MediaError::Decode("ProcessInput failed (0xC00D3E8C)".into())),
+         }
+     }
+@@ -753,6 +754,13 @@ fn a_picture_that_fails_throughout_is_read_from_a_copy() {
+     let status = s.media.offline_status(item).unwrap();
+     assert!(crate::ffmpeg_bridge::may_help(&status) && status.error.contains("0xC00D3E8C"), "{status:?}");
+     assert!(status.error.contains(UNDECODABLE), "{status:?}");
++    // one of a kind the system has no decoder for isn't called damaged
++    let mut s = Session::default();
++    s.execute("file.import", json!({"paths": [rig.make("stand-in not taken.mov", "25", 1, &picture)]})).unwrap();
++    let item = only_item(&s);
++    source(&s, item).video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++    let status = s.media.offline_status(item).unwrap();
++    assert!(crate::ffmpeg_bridge::may_help(&status) && status.error == "no decoder for HEVC video: 4:4:4", "{status:?}");
+ 
+     let mut s = rig.session();
+     let item = rig.import(&mut s, &path);
+diff --git a/crates/platform/src/restarting.rs b/crates/platform/src/restarting.rs
+index 939baf9aceb00c8e7be42d8fbb32aa74b68f7b7a..647bdb2ad05bdb54f0812d9558bb655a13974a71 100644
+--- a/crates/platform/src/restarting.rs
++++ b/crates/platform/src/restarting.rs
+@@ -15,7 +15,7 @@
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+ use filmcraft_codecs::hw::{self, StreamInfo};
+-use filmcraft_codecs::{CodecError, DecodedFrame, Result, VideoDecoder};
++use filmcraft_codecs::{CodecError, DecodedFrame, NOT_TAKEN, Result, VideoDecoder};
+ use filmcraft_isobmff::SampleEntry;
+ 
+ use crate::in_band;
+@@ -312,7 +312,8 @@ impl RestartingDecoder {
+         };
+         let mut decoder = match (self.make)(self.info.clone(), again) {
+             Ok(d) => d,
+-            Err(why) => return Err(self.give_up(why)),
++            Err(why) if again => return Err(self.give_up(why)),
++            Err(why) => return Err(self.give_up(format!("{NOT_TAKEN}{why}"))),
+         };
+         hw::note_hw_session();
+         let mut frames = Vec::new();
+@@ -622,6 +623,20 @@ mod tests {
+         assert!(matches!(&err, CodecError::Unsupported(why) if why.contains("the profile is not taken")), "{err}");
+     }
+ 
++    /// A key frame of a kind no decoder is made for is told from a damaged one, in each run.
++    #[test]
++    fn a_stream_its_key_frame_describes_as_one_not_taken_says_so() {
++        let mut d = vp9((32, 32), no_other);
++        for i in 0..2 {
++            let e = d.decode(&vp9_key_frame(64, 64), i).err().unwrap();
++            assert!(matches!(&e, CodecError::Decode(why) if *why == format!("{NOT_TAKEN}no decoder here")), "{e}");
++            d.reset();
++        }
++        let mut d = vp9((64, 64), no_other);
++        d.decode(&vp9_key_frame(64, 64), 0).unwrap();
++        assert!(!d.decode(&LOSES_SESSION, 1).err().unwrap().to_string().contains(NOT_TAKEN));
++    }
++
+     #[test]
+     fn new_parameter_sets_get_a_decoder_made_for_them() {
+         let (entry, info, resized) = in_band::tests::h264_resize((4, 4), (8, 6));

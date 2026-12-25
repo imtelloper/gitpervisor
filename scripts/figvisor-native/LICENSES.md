@@ -1,6 +1,6 @@
 # Figvisor 네이티브 판 — 라이선스 검토
 
-이 문서는 Figvisor 실행 파일(FigCraft v0.21.0 `apps/figcraft` + `patches/` 0001~0009)에 실제로 컴파일되는 코드와 에셋의
+이 문서는 Figvisor 실행 파일(FigCraft v0.21.0 `apps/figcraft` + `patches/` 0001~0010)에 실제로 컴파일되는 코드와 에셋의
 라이선스를 검토한 결과다. 판정 기준은 `CLAUDE.md` 「라이선스」의 허용 목록이다:
 MIT · Apache-2.0 · BSD · ISC · Zlib · Unicode · CC0 · BSL-1.0 · MPL-2.0(파일을 고치지 않고 쓸 때).
 
@@ -12,7 +12,7 @@ aarch64-apple-darwin · x86_64-apple-darwin) 각각의 `cargo metadata --filter-
 간선으로 따라간 합집합이고, proc-macro 는 뺐다. cargo 는 피처를 워크스페이스 전체로 합쳐 resolve 하므로 이 목록은 **상한**이다.
 각 크레이트의 라이선스 전문은 `FIGVISOR-NOTICES.txt` 에 싣는다(`build.mjs` 가 같은 모듈로 만든다).
 
-## 요약 (2026-12-24, 패치 0001~0009 적용 트리 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3`)
+## 요약 (2026-12-25, 패치 0001~0010 적용 트리 `59552fba33d7915d9d09861fe1c558b71e0e9f50` — 0010 은 의존성을 바꾸지 않는다)
 
 | 구분 | 수 | 판정 |
 |---|---|---|

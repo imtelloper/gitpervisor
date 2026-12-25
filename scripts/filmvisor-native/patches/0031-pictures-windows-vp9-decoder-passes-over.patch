@@ -1,0 +1,427 @@
+Filmvisor patch 0031 — pictures that Windows' VP8 and VP9 decoder passes over are found and decoded again.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: while another instance of that decoder in the process works on a damaged stream, it decodes a picture and never hands it out, with no
+error anywhere. The pictures after it are right, so one frame was missing.
+- platform/src/media_foundation.rs: the pictures that will not come out any more are noted (`VideoDecoder::take_missing`).
+- platform/src/restarting.rs: each is taken from a new decoder, tried up to five times. A stream that has samples without a picture is
+  looked through once and not again.
+
+diff --git a/crates/codecs/src/video.rs b/crates/codecs/src/video.rs
+index c8adcb5c42644d4dc81cb6bb122687ddc94779ff..54e24359d19166d2ce8f5e353c71431100af4e2f 100644
+--- a/crates/codecs/src/video.rs
++++ b/crates/codecs/src/video.rs
+@@ -52,6 +52,11 @@ pub trait VideoDecoder: Send {
+     fn awaits_keyframe(&self) -> bool {
+         false
+     }
++    /// The pts of samples it took without an error and whose pictures it passed over, though the ones after them are right.
++    /// Asking forgets them. Empty for decoders that aren't known to do so.
++    fn take_missing(&mut self) -> Vec<i64> {
++        Vec::new()
++    }
+     /// Its pictures may differ from another decoder's by the rounding its format leaves to
+     /// decoders: it was registered with [`crate::register_video_decoder_with_tolerance`]
+     /// (#6446). Requests for exact pictures
+diff --git a/crates/platform/src/media_foundation.rs b/crates/platform/src/media_foundation.rs
+index 2249483ddbd8cea2eb1125e44eb6856e7451a353..91ed9b2b938b2f1e26c1787a9fbc4c8353b486c9 100644
+--- a/crates/platform/src/media_foundation.rs
++++ b/crates/platform/src/media_foundation.rs
+@@ -88,6 +88,11 @@ impl InFlight {
+         }
+     }
+ 
++    /// Await the pictures before `pts`, or all of them, no longer.
++    fn pass_over(&mut self, pts: Option<i64>) -> Vec<i64> {
++        self.0.extract_if(.., |p| pts.is_none_or(|pts| *p < pts)).collect()
++    }
++
+     fn clear(&mut self) {
+         self.0.clear();
+     }
+@@ -163,6 +168,10 @@ pub struct MfDecoder {
+     readback: Readback,
+     /// Submitted access units whose picture has not come out yet.
+     in_flight: InFlight,
++    /// The decoder gave a picture in answer to its own sample: it holds none back.
++    prompt: bool,
++    /// Pictures it passed over ([`VideoDecoder::take_missing`]).
++    missing: Vec<i64>,
+     /// The next sample must carry the parameter sets (first of a run, after a reset or flush).
+     need_headers: bool,
+     /// The run started at a CRA / BLA picture: its RASL pictures are not decodable and are left
+@@ -221,6 +230,8 @@ impl MfDecoder {
+                         mft: Some(mft),
+                         readback: Readback::default(),
+                         in_flight: InFlight::default(),
++                        prompt: false,
++                        missing: Vec::new(),
+                         need_headers: true,
+                         skip_rasl: false,
+                         first: true,
+@@ -305,6 +316,22 @@ impl MfDecoder {
+         Err("the decoder keeps producing output".into())
+     }
+ 
++    /// Note the pictures that will not come out any more, after the sample at `pts` gave `out`.
++    ///
++    /// Microsoft's decoder for VP8 and VP9 (one DLL, on the GPU as on the CPU) decodes a picture and never hands it out, with no
++    /// error anywhere, while another instance of it in the process works on a damaged stream. The pictures after it are right.
++    fn note_missing(&mut self, pts: i64, out: &[DecodedFrame]) {
++        // H.264 and HEVC reorder, and may never output what precedes the picture a run starts at
++        if !matches!(self.stream, Stream::Frame(_)) {
++            return;
++        }
++        let last = out.last().map(|f| f.pts);
++        self.prompt |= last == Some(pts);
++        if last.is_some() || self.prompt {
++            self.missing.extend(self.in_flight.pass_over(last));
++        }
++    }
++
+     fn feed(&mut self, annex_b: &[u8], pts: i64, expects_picture: bool) -> std::result::Result<Vec<DecodedFrame>, String> {
+         let mut out = Vec::new();
+         for attempt in 0..2 {
+@@ -313,6 +340,7 @@ impl MfDecoder {
+                 self.in_flight.submitted(pts, expects_picture)?;
+                 self.need_headers = false;
+                 self.collect(&mut out)?;
++                self.note_missing(pts, &out);
+                 return Ok(out);
+             }
+             // full: take what it has ready, then offer the sample again
+@@ -385,8 +413,10 @@ impl VideoDecoder for MfDecoder {
+             return out;
+         }
+         let drained = self.mft.as_ref().map(Mft::drain).transpose().and_then(|_| self.collect(&mut out));
+-        if let Err(e) = drained {
+-            log::warn!("{}: {e} while flushing", self.name);
++        match drained {
++            Ok(_) if matches!(self.stream, Stream::Frame(_)) => self.missing.extend(self.in_flight.pass_over(None)),
++            Ok(_) => {}
++            Err(e) => log::warn!("{}: {e} while flushing", self.name),
+         }
+         self.in_flight.clear();
+         // what follows a drain starts like a new run: the decoder is given the headers again
+@@ -401,6 +431,7 @@ impl VideoDecoder for MfDecoder {
+             self.mft = None;
+         }
+         self.in_flight.clear();
++        self.missing.clear();
+         self.need_headers = true;
+         self.skip_rasl = false;
+         self.first = true;
+@@ -412,6 +443,10 @@ impl VideoDecoder for MfDecoder {
+         &self.name
+     }
+ 
++    fn take_missing(&mut self) -> Vec<i64> {
++        std::mem::take(&mut self.missing)
++    }
++
+     fn is_random_access(&self, sample: &[u8]) -> Option<bool> {
+         self.info.is_random_access(sample)
+     }
+diff --git a/crates/platform/src/restarting.rs b/crates/platform/src/restarting.rs
+index 66a21e83e341fadb2174e40725af0ab57fed042c..939baf9aceb00c8e7be42d8fbb32aa74b68f7b7a 100644
+--- a/crates/platform/src/restarting.rs
++++ b/crates/platform/src/restarting.rs
+@@ -8,6 +8,9 @@
+ //! once per run (from one [`VideoDecoder::reset`] to the next): when the new decoder fails as well,
+ //! the caller gets an error that says why, and the next run starts with another decoder. The log is
+ //! bounded; past the bound a failure is that error at once.
++//!
++//! A decoder can also take a sample and pass over its picture ([`VideoDecoder::take_missing`]). It goes
++//! on, and that picture is taken from another decoder that is fed the log.
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+@@ -25,6 +28,8 @@ const EMITTED_MAX: usize = 4096;
+ /// Pictures held while the log is replayed. The log is bounded by bytes and samples, but an invalid
+ /// stream can still make one sample produce many decoded pictures.
+ const REPLAY_OUTPUT_MAX: usize = 4096;
++/// Decoders asked for a picture that was passed over: what made the first one do so may still go on.
++const FIND_TRIES: usize = 5;
+ 
+ /// Makes the system's decoder for a stream, or says why there is none. `again`: the decoder before it
+ /// failed on this stream, so another way to decode it, if the system has one, comes first.
+@@ -57,6 +62,8 @@ pub struct RestartingDecoder {
+     retried: bool,
+     /// Why decoding failed for good in this run.
+     failure: Option<String>,
++    /// No decoder gave a picture that had been passed over: this stream has samples without one, and it isn't looked for again.
++    sparse: bool,
+     /// Defer establishing the VP9 format baseline until the first key frame updates `info`
+     /// (only for decoders whose session is built from that key frame, see
+     /// [`RestartingDecoder::defer_vp9_baseline`]).
+@@ -93,6 +100,7 @@ impl RestartingDecoder {
+             replayed: false,
+             retried: false,
+             failure: None,
++            sparse: false,
+             vp9_baseline_pending: false,
+             vp9_baseline_deferred: false,
+         }
+@@ -183,6 +191,38 @@ impl RestartingDecoder {
+         out
+     }
+ 
++    /// `frames`, which the decoder just gave, with the pictures it passed over.
++    fn with_missing(&mut self, mut frames: Vec<DecodedFrame>) -> Vec<DecodedFrame> {
++        let mut missing = self.decoder.as_mut().map(|d| d.take_missing()).unwrap_or_default();
++        let log = self.log.as_deref().unwrap_or_default();
++        missing.retain(|pts| !self.emitted.contains(pts) && log.iter().any(|(_, p)| p == pts));
++        if missing.is_empty() || self.sparse {
++            return frames;
++        }
++        log::warn!("{}: no picture came out at {missing:?}; decoding again from the last key frame for it", self.name());
++        for _ in 0..FIND_TRIES {
++            let Ok(mut decoder) = (self.make)(self.info.clone(), true) else { break };
++            hw::note_hw_session();
++            let mut take = |out: Vec<DecodedFrame>| {
++                for f in out {
++                    if let Some(i) = missing.iter().position(|pts| *pts == f.pts) {
++                        missing.swap_remove(i);
++                        frames.push(f);
++                    }
++                }
++                missing.is_empty()
++            };
++            let found = log.iter().any(|(sample, pts)| decoder.decode(sample, *pts).is_ok_and(&mut take));
++            if found || take(decoder.flush()) {
++                frames.sort_by_key(|f| f.pts);
++                return frames;
++            }
++        }
++        self.sparse = true;
++        frames.sort_by_key(|f| f.pts);
++        frames
++    }
++
+     /// Hold pictures back until the next output.
+     fn hold(&mut self, frames: Vec<DecodedFrame>) {
+         for f in frames {
+@@ -293,6 +333,7 @@ impl RestartingDecoder {
+         match failed {
+             None => {
+                 self.decoder = Some(decoder);
++                let frames = self.with_missing(frames);
+                 Ok(self.output(frames))
+             }
+             Some((i, why)) => {
+@@ -351,13 +392,17 @@ impl VideoDecoder for RestartingDecoder {
+             };
+         };
+         match decoder.decode(sample, pts) {
+-            Ok(out) => Ok(self.output(out)),
++            Ok(out) => {
++                let out = self.with_missing(out);
++                Ok(self.output(out))
++            }
+             Err(e) => self.start_again(e),
+         }
+     }
+ 
+     fn flush(&mut self) -> Vec<DecodedFrame> {
+         let frames = self.decoder.as_mut().map(|d| d.flush()).unwrap_or_default();
++        let frames = self.with_missing(frames);
+         let mut out = self.output(frames);
+         let rest = std::mem::take(&mut self.carry);
+         hw::note_hw_frames(rest.len());
+@@ -414,12 +459,17 @@ mod tests {
+     const LOSES_SESSION: [u8; 2] = [0x86, 1];
+     /// No decoder takes it.
+     const DAMAGED: [u8; 2] = [0x86, 2];
++    /// The first decoder passes over its picture.
++    const PASSED_OVER: [u8; 2] = [0x86, 3];
++    /// It has no picture.
++    const HIDDEN: [u8; 2] = [0x86, 4];
+ 
+     /// A stand-in decoder with one picture of delay, named after the stream it was made for.
+     struct Stub {
+         name: String,
+         again: bool,
+         held: Option<i64>,
++        missing: Vec<i64>,
+         /// It has not made its session yet, and declines the stream at its first key frame.
+         pending: bool,
+     }
+@@ -432,6 +482,14 @@ mod tests {
+             match sample.get(1) {
+                 Some(1) if !self.again => Err(CodecError::Decode("the session is lost".into())),
+                 Some(2) => Err(CodecError::Decode("damaged".into())),
++                Some(4) => {
++                    self.missing.push(pts);
++                    Ok(Vec::new())
++                }
++                Some(3) if !self.again => {
++                    self.missing.push(pts);
++                    Ok(Vec::new())
++                }
+                 _ => Ok(self.held.replace(pts).into_iter().map(frame).collect()),
+             }
+         }
+@@ -447,6 +505,9 @@ mod tests {
+         fn awaits_keyframe(&self) -> bool {
+             self.pending
+         }
++        fn take_missing(&mut self) -> Vec<i64> {
++            std::mem::take(&mut self.missing)
++        }
+     }
+ 
+     fn stub(info: StreamInfo, again: bool) -> std::result::Result<Box<dyn VideoDecoder>, String> {
+@@ -455,7 +516,7 @@ mod tests {
+             StreamInfo::Frame(i) => i.size,
+         };
+         let name = format!("{w}x{h}{}", if again { " again" } else { "" });
+-        Ok(Box::new(Stub { name, again, held: None, pending: false }))
++        Ok(Box::new(Stub { name, again, held: None, missing: Vec::new(), pending: false }))
+     }
+ 
+     fn no_other(_: StreamInfo, _: bool) -> std::result::Result<Box<dyn VideoDecoder>, String> {
+@@ -498,6 +559,35 @@ mod tests {
+         assert_eq!(d.name(), "64x64 again");
+     }
+ 
++    #[test]
++    fn a_picture_the_decoder_passes_over_comes_from_another() {
++        let mut d = vp9((64, 64), stub);
++        let mut out = Vec::new();
++        for (i, s) in [&vp9_key_frame(64, 64)[..], &GOOD, &PASSED_OVER, &GOOD, &PASSED_OVER].into_iter().enumerate() {
++            out.extend(d.decode(s, i as i64).unwrap());
++        }
++        out.extend(d.flush());
++        // the stub holds a picture back, which the decoders that do this don't
++        out.sort_by_key(|f| f.pts);
++        assert_eq!(pts(&out), [0, 1, 2, 3, 4]);
++        assert_eq!(d.name(), "64x64", "the decoder goes on");
++    }
++
++    #[test]
++    fn a_sample_without_a_picture_is_looked_for_once() {
++        thread_local!(static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
++        let mut d = vp9((64, 64), |info, again| {
++            MADE.set(MADE.get() + 1);
++            stub(info, again)
++        });
++        let mut out = Vec::new();
++        for (i, s) in [&vp9_key_frame(64, 64)[..], &HIDDEN, &GOOD, &HIDDEN].into_iter().enumerate() {
++            out.extend(d.decode(s, i as i64).unwrap());
++        }
++        out.extend(d.flush());
++        assert_eq!((pts(&out), MADE.get()), (vec![0, 2], FIND_TRIES));
++    }
++
+     #[test]
+     fn a_sample_no_decoder_takes_is_an_error_and_the_next_run_gets_another_decoder() {
+         let mut d = vp9((64, 64), stub);
+@@ -527,7 +617,7 @@ mod tests {
+     #[test]
+     fn a_stream_declined_at_its_first_key_frame_is_unsupported() {
+         let mut d = vp9((64, 64), stub);
+-        d.decoder = Some(Box::new(Stub { name: "pending".into(), again: false, held: None, pending: true }));
++        d.decoder = Some(Box::new(Stub { name: "pending".into(), again: false, held: None, missing: Vec::new(), pending: true }));
+         let err = d.decode(&vp9_key_frame(64, 64), 0).err().unwrap();
+         assert!(matches!(&err, CodecError::Unsupported(why) if why.contains("the profile is not taken")), "{err}");
+     }
+diff --git a/crates/platform/tests/it/media_foundation.rs b/crates/platform/tests/it/media_foundation.rs
+index 3bd14eb89a072c172e2d1e6a6bd1830b38c7fd85..4cb9ffa7048610294d9753527d1abf96f3e38183 100644
+--- a/crates/platform/tests/it/media_foundation.rs
++++ b/crates/platform/tests/it/media_foundation.rs
+@@ -9,6 +9,8 @@
+ use crate::common;
+ 
+ use std::path::Path;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{PoisonError, RwLock};
+ 
+ use common::*;
+ use filmcraft_codecs::VideoDecoder;
+@@ -16,6 +18,15 @@ use filmcraft_codecs::hw::{NalCodec, StreamInfo};
+ use filmcraft_platform::RestartingDecoder;
+ use filmcraft_platform::media_foundation::MfDecoder;
+ 
++/// Held to feed Windows' decoders damaged streams, and shared by what drives an [`MfDecoder`] bare: its VP8 and VP9 decoder may
++/// then pass over pictures of the others in the process, which only the [`RestartingDecoder`] around it makes up for.
++static DAMAGE: RwLock<()> = RwLock::new(());
++
++/// `mf` as a reader gets it.
++fn restarting(mf: MfDecoder, s: &Stream) -> RestartingDecoder {
++    RestartingDecoder::new(Box::new(mf), s.entry.clone(), s.info(), |info, again| MfDecoder::new(info, again).map(|d| Box::new(d) as Box<dyn VideoDecoder>))
++}
++
+ /// [`parity`] of the decoder a reader gets, and after a mid-stream flush.
+ fn check(ff: &Path, name: &str, s: &Stream) {
+     let Some(mut d) = system_decoder(&s.entry) else { return };
+@@ -33,6 +44,7 @@ fn drained_decoder_restarts_only_at_idr(name: &str, s: &Stream, reference: &[fil
+         StreamInfo::Nal(n) => n.nal_types(&s.samples[i].0).iter().any(|&t| if n.codec == NalCodec::H264 { t == 5 } else { matches!(t, 19 | 20) }),
+         StreamInfo::Frame(f) => f.is_random_access(&s.samples[i].0),
+     };
++    let _undisturbed = DAMAGE.read().unwrap_or_else(PoisonError::into_inner);
+     let mut mf = MfDecoder::new(info.clone(), false).unwrap();
+     let mid = s.samples.len() / 2;
+     let Some(idr) = (mid..s.samples.len()).find(|&i| s.sync[i] && is_idr(i)) else { return };
+@@ -63,7 +75,7 @@ fn bit_exact_with_ffmpeg_on_the_cpu() {
+     let ff = filmcraft_testkit::require_ffmpeg!();
+     for (name, s) in small_streams(&ff) {
+         let mut d = match MfDecoder::new(s.info(), true) {
+-            Ok(d) if d.is_software() => d,
++            Ok(d) if d.is_software() => restarting(d, &s),
+             Ok(d) => {
+                 eprintln!("SKIPPED: {name} decodes only on the GPU ({})", d.mft_name());
+                 continue;
+@@ -205,9 +217,43 @@ fn a_mid_stream_failure_leaves_no_trace() {
+         failures_leave_no_trace(&name, &s, &reference, |fail_at| {
+             let mut mf = MfDecoder::new(info.clone(), false).unwrap();
+             mf.fail_after(fail_at);
+-            RestartingDecoder::new(Box::new(mf), s.entry.clone(), info.clone(), |info, again| {
+-                MfDecoder::new(info, again).map(|d| Box::new(d) as Box<dyn VideoDecoder>)
+-            })
++            restarting(mf, &s)
++        });
++    }
++}
++
++/// Decoders of damaged streams cost the others in the process no picture: Windows' VP8 and VP9 decoder then passes over some of
++/// theirs, without an error.
++#[test]
++fn damaged_streams_cost_the_others_no_picture() {
++    let ff = filmcraft_testkit::require_ffmpeg!();
++    let _damage = DAMAGE.write().unwrap_or_else(PoisonError::into_inner);
++    for (name, s) in small_streams(&ff).into_iter().filter(|(name, _)| name.starts_with("vp")) {
++        let Some(mut d) = system_decoder(&s.entry) else { continue };
++        let reference: Vec<_> = pictures(&ff, &s).collect();
++        let done = AtomicBool::new(false);
++        std::thread::scope(|scope| {
++            for seed in 1..=6u64 {
++                let (s, done) = (&s, &done);
++                scope.spawn(move || {
++                    for round in 0.. {
++                        if done.load(Ordering::Relaxed) {
++                            break;
++                        }
++                        // its own decoder, bare: one failure does not make it a sound one
++                        let Ok(mut d) = MfDecoder::new(s.info(), true) else { break };
++                        feed_damaged(&mut d, &s.samples, seed + 6 * round);
++                    }
++                });
++            }
++            let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                for round in 0..4 {
++                    assert_same(&format!("{name}, round {round}"), &decode_all(d.as_mut(), &s.samples), &reference);
++                    d.reset();
++                }
++            }));
++            done.store(true, Ordering::Relaxed);
++            same.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+         });
+     }
+ }
+@@ -215,6 +261,7 @@ fn a_mid_stream_failure_leaves_no_trace() {
+ #[test]
+ fn damaged_samples_and_parameter_sets_never_crash_or_hang() {
+     let ff = filmcraft_testkit::require_ffmpeg!();
++    let _damage = DAMAGE.write().unwrap_or_else(PoisonError::into_inner);
+     for (name, s) in small_streams(&ff) {
+         if system_decoder(&s.entry).is_none() {
+             continue;

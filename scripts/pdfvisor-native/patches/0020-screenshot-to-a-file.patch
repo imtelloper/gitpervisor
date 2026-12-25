@@ -1,0 +1,151 @@
+Pdfvisor patch 0020 — ui.screenshot writes a picture too large for a reply to a file
+
+Base: v0.23.2 + 0001-0019.
+
+A reply of the control channel holds 8 MiB. The picture of a window over a whole 2560x1440 screen can pass that in
+base64, and the transport then answers only that the response is too large. The framework's `ui.screenshot` has a `path`
+that writes the PNG to a file instead; the app refused it.
+
+The app now takes `path`, absolute and ending in `.png`, so that no document or program is written over. Without it, a
+picture too large for a reply is answered with an error that names `path` and `region`. The limit itself is as it was.
+
+- crates/ui-egui/src/control.rs: `answer_captures`, `write_capture`, and their tests.
+
+diff --git a/crates/ui-egui/src/control.rs b/crates/ui-egui/src/control.rs
+index 767329ed9..6b7cbc816 100644
+--- a/crates/ui-egui/src/control.rs
++++ b/crates/ui-egui/src/control.rs
+@@ -43,14 +43,17 @@
+ //! - `ui.open {path}`: open a file. A file whose tab is already open focuses it
+ //!   (`"focused": true`) instead of adding a tab; native opens report `pending: true` until
+ //!   they complete and are listed in `ui.state.pending_opens`; only a failed open replies `Err`.
+-//! - `ui.screenshot {region?}`: PNG of the window (base64 in `base64`), optionally cropped to a rect.
++//! - `ui.screenshot {region?, path?}`: PNG of the window (base64 in `base64`), optionally cropped to a rect. With an
++//!   absolute `path` ending in `.png` the picture goes to that file instead, however large it is: a reply holds 8 MiB,
++//!   which a window over a whole large screen can pass.
+ 
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use craft::automation::dialogs::dialog_method;
+-use craft::automation::screenshot::{DocumentId, ScreenshotParams, settle_ms};
++use craft::automation::protocol::MAX_RESPONSE_BYTES;
++use craft::automation::screenshot::{DocumentId, Finished, ScreenshotParams, settle_ms};
+ use craft::automation::synthetic::input_method;
+-use craft::automation::{ControlRequest, Reply, access};
++use craft::automation::{ControlChannel, ControlRequest, Reply, access};
+ use craft::ui::runtime::motion;
+ use craft::ui::runtime::windows::WindowHost;
+ use egui::ViewportId;
+@@ -64,6 +67,35 @@ mod requests;
+ /// The token the next `ui.screenshot` is admitted under; each differs from every pending one.
+ static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
+ 
++/// What a reply carries besides a screenshot's base64: its other fields and the request's id.
++const REPLY_FIELDS: usize = 1024;
++
++/// Answers the screenshots that are over. The transport replaces a reply too large for it by one that says only that,
++/// so a picture that would make one is answered with the two ways to get it.
++fn answer_captures(channel: &mut ControlChannel, finished: Vec<Finished>) {
++    for mut capture in finished {
++        let (tx, rx) = std::sync::mpsc::channel();
++        let caller = capture.reply.replace(tx);
++        channel.finish_captures(vec![capture], &mut write_capture);
++        let (Some(caller), Ok(mut reply)) = (caller, rx.try_recv()) else { continue };
++        if reply["result"]["base64"].as_str().is_some_and(|png| png.len() + REPLY_FIELDS > MAX_RESPONSE_BYTES) {
++            let error = format!("the picture is larger than a reply can be ({MAX_RESPONSE_BYTES} bytes); pass path to write it to a file, or region");
++            reply = serde_json::json!({"ok": false, "error": error});
++        }
++        // The caller may have stopped waiting.
++        let _ = caller.send(reply);
++    }
++}
++
++/// Writes a screenshot to the file a request named: a picture's, so that no document or program is written over.
++fn write_capture(path: &str, png: &[u8]) -> Result<(), String> {
++    let file = std::path::Path::new(path);
++    if !file.is_absolute() || !file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
++        return Err("path must be absolute and end in .png".to_string());
++    }
++    std::fs::write(file, png).map_err(|e| format!("{path}: {e}"))
++}
++
+ impl PdfCraftApp {
+     /// The document and dialog identity a screenshot is attributed to.
+     fn capture_document(&self) -> DocumentId {
+@@ -78,7 +110,7 @@ impl PdfCraftApp {
+         let document = Some(self.capture_document());
+         channel.captures.note_windows(&host, document);
+         let finished = channel.captures.drain(motion::now(), document);
+-        channel.finish_captures(finished, &mut |_path, _png| Err("ui.screenshot writes no files; omit path".to_string()));
++        answer_captures(&mut channel, finished);
+         channel.poll_input(&host);
+         while let Some(req) = channel.next_request() {
+             let reply = self.answer(ctx, &req);
+@@ -105,7 +137,7 @@ impl PdfCraftApp {
+         let host = WindowHost::of(ctx);
+         channel.captures.note_pass();
+         let finished = channel.captures.issue(&host, motion::now(), document);
+-        channel.finish_captures(finished, &mut |_path, _png| Err("ui.screenshot writes no files; omit path".to_string()));
++        answer_captures(channel, finished);
+     }
+ 
+     /// Withdraws the queued synthetic input when its document or dialog changed since the last pass. Runs from
+@@ -153,3 +185,58 @@ impl PdfCraftApp {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Arc;
++    use std::sync::mpsc::channel;
++
++    use craft::automation::screenshot::CaptureGeometry;
++    use craft::automation::ControlResponse;
++    use egui::{Color32, ColorImage};
++
++    use super::*;
++
++    /// The answer to a finished capture of `side` by `side` pixels that a PNG can't pack.
++    fn answered(side: usize, path: Option<String>) -> ControlResponse {
++        // The low bits of a linear congruential generator repeat, so only the high ones are drawn.
++        let mut seed = 1_u32;
++        let noise = std::iter::repeat_with(|| {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            Color32::from_rgb((seed >> 24) as u8, (seed >> 16) as u8, (seed >> 20) as u8)
++        });
++        let image = ColorImage::new([side; 2], noise.take(side * side).collect());
++        let (tx, rx) = channel();
++        let geometry = CaptureGeometry::new([side as f32; 2], 8192);
++        answer_captures(&mut ControlChannel::new(channel().1), vec![Finished::new(1, path, None, geometry, Some(tx), Ok(Arc::new(image)))]);
++        rx.try_recv().expect("the capture is answered")
++    }
++
++    /// The transport drops a reply over its limit whole, so the answer has to say how to get the picture.
++    #[test]
++    fn a_picture_too_large_for_a_reply_goes_to_a_file() {
++        assert!(answered(64, None)["result"]["base64"].is_string(), "a small picture is in the reply");
++        let refused = answered(2000, None);
++        assert_eq!(refused["ok"], false);
++        assert!(refused["error"].as_str().is_some_and(|e| e.contains("path")), "{refused}");
++        let file = std::env::temp_dir().join(format!("pdfcraft-window-{}.PNG", std::process::id()));
++        let path = file.to_string_lossy().into_owned();
++        let reply = answered(2000, Some(path.clone()));
++        let png = std::fs::read(&file).expect("the picture's file");
++        std::fs::remove_file(&file).expect("removed");
++        assert_eq!((&reply["ok"], &reply["result"]["path"]), (&true.into(), &path.into()), "{reply}");
++        assert!(png.starts_with(b"\x89PNG") && png.len() > MAX_RESPONSE_BYTES / 4 * 3, "{} bytes", png.len());
++    }
++
++    #[test]
++    fn a_screenshot_writes_over_nothing_but_a_picture() {
++        let document = std::env::temp_dir().join(format!("pdfcraft-window-{}.pdf", std::process::id()));
++        std::fs::write(&document, "kept").expect("written");
++        let refused = [document.to_str().expect("a path"), "window.png", ""].map(|path| answered(8, Some(path.to_string()))["ok"].clone());
++        let left = std::fs::read_to_string(&document);
++        std::fs::remove_file(&document).expect("removed");
++        assert_eq!(refused, [false, false, false]);
++        assert_eq!(left.expect("the document"), "kept");
++        assert!(!std::path::Path::new("window.png").exists());
++    }
++}

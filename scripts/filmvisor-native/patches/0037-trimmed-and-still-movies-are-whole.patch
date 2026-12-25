@@ -1,0 +1,89 @@
+Filmvisor patch 0037 — two kinds of whole movie are no longer said to be cut short.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: 0028 counted the pictures that an edit list leaves out of a movie trimmed without encoding it again, and took a movie whose last
+picture stays for long for one that breaks off.
+- codecs/src/mp4.rs: only the pictures the edit list shows are counted.
+- engine/src/ffmpeg_bridge.rs: a copy with nine of ten pictures is not short.
+
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index ce5fe7b3ec5d6702e6a8413f6aa17633d6593432..61f29ff3a32aef5fea6c77609c8ee8ea48ba1da6 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -564,7 +564,13 @@ impl MediaSource for Mp4Source {
+     }
+ 
+     fn pictures(&self) -> Option<(usize, Tick)> {
+-        self.vtrack.map(|_| (self.video_held, self.info.duration))
++        let t = self.file.tracks.get(self.vtrack?)?;
++        // a trim without a new encode leaves the other pictures in the file, and its edits leave them out
++        let shown = |s: &&Sample| {
++            let at = s.pts.saturating_add(t.edit_offset);
++            at.saturating_add(i64::from(s.duration)) > 0 && Tick::from_rational(at, 1, i64::from(t.timescale)) < self.info.duration
++        };
++        Some((t.samples.iter().take(self.video_held).filter(shown).count(), self.info.duration))
+     }
+ 
+     fn reel(&self) -> Option<String> {
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 396ea948aa498c8d0ca906bd854c4e6d4cbc1309..95cc8242c5f7b341afd1bbfe254f869fd1c000b4 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -780,7 +780,9 @@ impl Missing {
+ /// clearly less of the time.
+ pub(crate) fn cut_short(all: (usize, Tick), read: (usize, Tick)) -> Option<(u64, u64)> {
+     let (end, until) = (all.1.seconds(), read.1.seconds());
+-    let early = end - until > (end / 10.0).max(1.0);
++    // the last picture of a recording that stands still can stay for long, and be all that a copy ends before
++    let counted = all.0 > 0 && read.0 * 10 >= all.0 * 9;
++    let early = !counted && end - until > (end / 10.0).max(1.0);
+     // a file can count the two fields of a picture as two, and pictures that are never shown: it may well have half as many
+     let few = read.0 * 5 < all.0 * 2;
+     let share = if few { read.0 as f64 / all.0 as f64 } else { 1.0 };
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index ca90972bad0b65ca41d601617ae5dfa573ef1ffa..a5ef067a7d7406e63eefe79318006a1412c76cbb 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -237,6 +237,8 @@ fn a_copy_that_lacks_much_of_its_original_is_told() {
+     // two fields for a picture, and as few in the same time
+     assert_eq!(told((500, at(10)), (250, at(10))), None);
+     assert_eq!(told((500, at(10)), (50, at(10))), Some((1_000, 10_000)));
++    // every picture, the last of which stays for nine seconds
++    assert_eq!(told((25, at(10)), (25, at(1))), None);
+     // no word on the pictures
+     assert_eq!(told((0, at(10)), (0, at(4))), Some((4_000, 10_000)));
+     assert_eq!(told((0, at(0)), (0, at(4))), None);
+@@ -273,9 +275,20 @@ fn a_copy_that_ends_early_says_so() {
+     let cut = milliseconds("cut.flv", &flv, half);
+     assert!(cut.is_some_and(|(read, all)| (3_000..7_000).contains(&read) && (9_900..10_300).contains(&all)), "{cut:?}");
+     assert_eq!(milliseconds("cut.ts", &["-c:v", "mpeg2video", "-c:a", "mp2"], half), None);
+-    // every picture of the second half
+     let prores = ["-c:v", "prores_ks", "-c:a", "pcm_s16le"];
+     assert_eq!(milliseconds("whole.mov", &prores, |_| ()), None);
++    // trimmed to three of its ten seconds, as QuickTime Player does: the rest stays in the file
++    let trimmed = milliseconds("trimmed.mov", &prores, |bytes| {
++        let edits: Vec<usize> = bytes.windows(4).enumerate().filter(|(_, w)| w == b"elst").map(|(i, _)| i).collect();
++        assert_eq!(edits.len(), 2);
++        for i in edits {
++            // the length, in the milliseconds of the movie, of its one edit
++            assert_eq!(bytes[i + 8..i + 16], [0, 0, 0, 1, 0, 0, 0x27, 0x10]);
++            bytes[i + 12..i + 16].copy_from_slice(&3_000_u32.to_be_bytes());
++        }
++    });
++    assert_eq!(trimmed, None);
++    // every picture of the second half
+     let lost = milliseconds("damaged.mov", &prores, |bytes| {
+         let pictures: Vec<usize> = bytes.windows(4).enumerate().filter(|(_, w)| w == b"icpf").map(|(i, _)| i).collect();
+         assert_eq!(pictures.len(), 250);
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 67a4b79b485ab0baadc3658a6f73ff5fbf3a81ff..d36fc92d2a87a06ea83618c45903da0381d287fe 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -310,7 +310,7 @@ pub trait MediaSource: Send + Sync {
+     fn still_orientation(&self) -> image::metadata::Orientation {
+         image::metadata::Orientation::NoTransforms
+     }
+-    /// How many pictures the file holds and when the last of them ends, which its sound can outlast; `None` where the
++    /// How many pictures the file shows and when the last of them ends, which its sound can outlast; `None` where the
+     /// source doesn't count them.
+     fn pictures(&self) -> Option<(usize, Tick)> {
+         None

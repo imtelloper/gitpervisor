@@ -1,0 +1,65 @@
+Filmvisor patch 0032 — two UI tests wait by the clock.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: color_ui and clip_mismatch_ui gave up after 400 turns, which pass before a busy computer has drawn anything.
+- ui-egui/tests/it: both use the shared `wait_for`, which waits two minutes. No product code changes.
+
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 24b01e4cec8accfe9ba69360882e6d40fc559e45..81de4c32e4fb6966a3c1509579d13ac9a47e58ab 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -248,7 +248,7 @@ fn a_copy_that_lacks_much_of_its_original_is_told() {
+ #[test]
+ fn a_copy_that_ends_early_says_so() {
+     let Some(rig) = Rig::new("ffmpeg-cut") else { return };
+-    let mut milliseconds = |name: &str, args: &[&str], damage: fn(&mut Vec<u8>)| {
++    let milliseconds = |name: &str, args: &[&str], damage: fn(&mut Vec<u8>)| {
+         let path = rig.make(name, "25", 10, args);
+         let mut bytes = std::fs::read(&path).unwrap();
+         damage(&mut bytes);
+diff --git a/crates/ui-egui/tests/it/clip_mismatch_ui.rs b/crates/ui-egui/tests/it/clip_mismatch_ui.rs
+index a4662d6991e649d0d83df266e9da5fceea1bacf4..422fb560809f94574d106d775158b58f9fd4b085 100644
+--- a/crates/ui-egui/tests/it/clip_mismatch_ui.rs
++++ b/crates/ui-egui/tests/it/clip_mismatch_ui.rs
+@@ -28,17 +28,6 @@ impl Driver {
+         start(Driver { harness, tx })
+     }
+ 
+-    fn wait_for(&mut self, id: &str) {
+-        for _ in 0..400 {
+-            if self.has(id) {
+-                return;
+-            }
+-            std::thread::sleep(std::time::Duration::from_millis(5));
+-            self.frames(1);
+-        }
+-        panic!("{id} never appeared");
+-    }
+-
+     fn dialog(&mut self) -> bool {
+         self.ok("ui.inspect", json!({}))["dialogs"].as_array().unwrap().iter().any(|dialog| dialog["key"] == "clipMismatch")
+     }
+diff --git a/crates/ui-egui/tests/it/color_ui.rs b/crates/ui-egui/tests/it/color_ui.rs
+index 8ce6722f46d1f0f46b2d979f1711b1829f7a6a1a..13e0fb5a7e2a7790e08f85381c30a677387fbca5 100644
+--- a/crates/ui-egui/tests/it/color_ui.rs
++++ b/crates/ui-egui/tests/it/color_ui.rs
+@@ -248,20 +248,6 @@ fn apply_match_from_the_color_wheels_section() {
+     assert!(ui.to_string().contains("reference frame is inside"), "{ui}");
+ }
+ 
+-impl Driver {
+-    /// Run frames until `id` is on screen (work done off the UI pass, such as the scopes).
+-    fn wait_for(&mut self, id: &str) {
+-        for _ in 0..400 {
+-            if self.ids(id).iter().any(|i| i == id) {
+-                return;
+-            }
+-            std::thread::sleep(std::time::Duration::from_millis(5));
+-            self.frames(1);
+-        }
+-        panic!("{id} never appeared: {:?}", self.ids(id.split('.').next().unwrap_or(id)));
+-    }
+-}
+-
+ #[test]
+ fn hdr_lumetri_controls_hsl_refine_and_comparison_view() {
+     let mut d = Driver::demo();

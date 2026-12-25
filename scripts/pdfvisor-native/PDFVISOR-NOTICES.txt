@@ -362,12 +362,128 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/src/canvas.rs
       crates/ui-egui/src/canvas/zoom.rs
       crates/ui-egui/tests/it/view.rs
+  0018-craft-pages-copy.patch — craft-pages as a vendored copy
+      Cargo.lock
+      Cargo.toml
+      vendor/craft-pages/Cargo.toml
+      vendor/craft-pages/LICENSE-APACHE
+      vendor/craft-pages/LICENSE-MIT
+      vendor/craft-pages/README.md
+      vendor/craft-pages/src/layout.rs
+      vendor/craft-pages/src/layout_tests.rs
+      vendor/craft-pages/src/lib.rs
+      vendor/craft-pages/src/numbering.rs
+      vendor/craft-pages/src/range.rs
+      vendor/craft-pages/src/range_tests.rs
+      vendor/craft-pages/src/setup.rs
+      vendor/craft-pages/src/ui/access.rs
+      vendor/craft-pages/src/ui/column_bar.rs
+      vendor/craft-pages/src/ui/column_bar/stories.rs
+      vendor/craft-pages/src/ui/fixtures.rs
+      vendor/craft-pages/src/ui/grid.rs
+      vendor/craft-pages/src/ui/grid/stories.rs
+      vendor/craft-pages/src/ui/header_footer.rs
+      vendor/craft-pages/src/ui/header_footer/stories.rs
+      vendor/craft-pages/src/ui/list.rs
+      vendor/craft-pages/src/ui/list/stories.rs
+      vendor/craft-pages/src/ui/margins.rs
+      vendor/craft-pages/src/ui/margins/stories.rs
+      vendor/craft-pages/src/ui/marks.rs
+      vendor/craft-pages/src/ui/marks/stories.rs
+      vendor/craft-pages/src/ui/mod.rs
+      vendor/craft-pages/src/ui/page_rulers.rs
+      vendor/craft-pages/src/ui/page_rulers/stories.rs
+      vendor/craft-pages/src/ui/preview.rs
+      vendor/craft-pages/src/ui/preview/stories.rs
+      vendor/craft-pages/src/ui/range.rs
+      vendor/craft-pages/src/ui/range/stories.rs
+      vendor/craft-pages/src/ui/reading.rs
+      vendor/craft-pages/src/ui/reading/stories.rs
+      vendor/craft-pages/src/ui/setup.rs
+      vendor/craft-pages/src/ui/setup/stories.rs
+      vendor/craft-pages/src/ui/sync_views.rs
+      vendor/craft-pages/src/ui/sync_views/stories.rs
+      vendor/craft-pages/src/ui/table/edges.rs
+      vendor/craft-pages/src/ui/table/mod.rs
+      vendor/craft-pages/src/ui/table/properties.rs
+      vendor/craft-pages/src/ui/table/selection.rs
+      vendor/craft-pages/src/ui/table/size_picker.rs
+      vendor/craft-pages/src/ui/table/stories.rs
+      vendor/craft-pages/src/ui/text_selection.rs
+      vendor/craft-pages/src/ui/text_selection/stories.rs
+      vendor/craft-pages/src/ui/thumbnails.rs
+      vendor/craft-pages/src/ui/thumbnails/stories.rs
+      vendor/craft-pages/src/ui/view.rs
+      vendor/craft-pages/src/ui/view/pager.rs
+      vendor/craft-pages/src/ui/view/pictures.rs
+      vendor/craft-pages/src/ui/view/stories.rs
+      vendor/craft-pages/tests/it/access.rs
+      vendor/craft-pages/tests/it/main.rs
+      vendor/craft-pages/tests/it/range.rs
+      vendor/craft-pages/tests/it/rulers.rs
+      vendor/craft-pages/tests/it/setup.rs
+      vendor/craft-pages/tests/it/size_picker.rs
+      vendor/craft-pages/tests/it/sync_views.rs
+      vendor/craft-pages/tests/it/text_select.rs
+      vendor/craft-pages/tests/it/text_tables.rs
+      vendor/craft-pages/tests/it/thumbnails.rs
+      vendor/craft-pages/tests/it/views.rs
+  0019-scroll-over-the-page-that-shows.patch — the page view scrolls over the page that shows, not the document's widest
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/canvas/zoom.rs
+      crates/ui-egui/tests/it/compare.rs
+      crates/ui-egui/tests/it/view.rs
+      vendor/craft-pages/src/layout.rs
+      vendor/craft-pages/src/ui/sync_views.rs
+      vendor/craft-pages/src/ui/view.rs
+  0020-screenshot-to-a-file.patch — ui.screenshot writes a picture too large for a reply to a file
+      crates/ui-egui/src/control.rs
+  0021-photos-that-lack-something.patch — a photo that opened with something missing says what
+      crates/automation/src/assemble.rs
+      crates/automation/src/tools.rs
+      crates/automation/tests/it/automation.rs
+      crates/create/README.md
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      crates/engine/src/signature_image.rs
+      crates/engine/src/signature_scan.rs
+      crates/engine/src/signature_scan/tests.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/picks.rs
+      crates/ui-egui/src/i18n.rs
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/platform/open_worker.rs
+      crates/ui-egui/src/platform/open_worker/tests.rs
+      crates/ui-egui/src/tools/fill_sign/scan.rs
+      crates/ui-egui/src/tools/sign_ui.rs
+      crates/ui-egui/tests/it/fill_sign.rs
+      docs/file-format-parity.md
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/quad-alpha.avif
+  0022-long-documents-two-pages-at-a-time.patch — a long document two pages at a time is as quick as one page at a time
+      crates/ui-egui/tests/it/view.rs
+      vendor/craft-pages/src/ui/view.rs
+  0023-signature-from-a-raw-photo.patch — a signature takes a camera raw photo of the usual sizes
+      crates/create/src/system_picture.rs
+      crates/engine/src/signature_image.rs
+      crates/engine/src/signature_scan.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
 models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF or camera raw decoders, no PRC 3D.
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
 ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
+
+Among the crates listed below as "workspace", these come from the patches: craft-image-codecs, craft-theme and
+craft-pages are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,
+MIT OR Apache-2.0) - the first without modules, the second without its Adwaita and Breeze built-in themes, the third
+with another way of scrolling documents of mixed page sizes. os-still is Gitpervisor's own crate.
 
 Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)
 and egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons). The upstream files below also name
@@ -12586,13 +12702,11 @@ craft-opc 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-lib
 --- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
-craft-pages 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58
+craft-pages 0.1.0 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as craft 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
 craft-pdf 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58

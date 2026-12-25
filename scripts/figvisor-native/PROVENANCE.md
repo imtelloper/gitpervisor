@@ -30,9 +30,9 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 ## 패치가 고친 원본 파일
 
-`patches/*.patch` 아홉 개를 번호순으로 `git apply` 한다(0005 · 0008 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
-영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0009 를 차례로 걸면 트리가 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3` 가 된다
-(2026-12-24 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0008 까지의 트리는
+`patches/*.patch` 열 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
+영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0010 을 차례로 걸면 트리가 `59552fba33d7915d9d09861fe1c558b71e0e9f50` 이 된다
+(2026-12-25 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0009 까지의 트리는 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3`, 0001→0008 까지는
 `15587e0f536a155b034ce9821ce846a034adba43`, 0001→0007 까지는
 `b957b7b42f7588f194dbe6f1dd36a1792cc8512a`, 0001→0006 까지는
 `2d85e89a9c61d30eb2b3024ea11da531eede0d4a`, 0001→0005 까지는 `7dee56f591e8f414a8ed6bf2a47c417159095f38`). `patches/.gitattributes` 의 `*.patch -text` 는
@@ -140,7 +140,7 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 | OS | 동작 |
 |---|---|
-| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). 디코더가 8비트이고 HEIC · AVIF 의 투명은 버려진다 |
+| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). 디코더가 8비트다. HEIC · AVIF 의 투명은 Windows 가 주는 대로 살리고, 주지 않으면 불투명하게 열고 알린다(0010) |
 | macOS | ImageIO |
 | Linux | HEIC · AVIF 는 열리지 않는다. RAW 는 파일 속 카메라 미리보기로만 열린다 |
 
@@ -173,6 +173,33 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 | `Cargo.lock` | craft-theme 의 git `source` 줄이 빠졌다. 다른 변화는 없다 |
 
 같은 이름의 창 단추 모양(craft-window · craft-ui-shell)은 사용자의 데스크톱을 따르는 코드라 남는다.
+
+### 0010-photo-shortfalls.patch — 투명을 살리고, 끊긴 RAW 와 못 읽은 투명을 알린다
+
+근거: 0008 로 연 사진이 투명을 잃거나 뒷부분이 깨져도 아무 말이 없었다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `vendor/os-still` | 사본 갱신. Windows 가 주는 투명 그림을 읽고, 투명을 잃었는지(`alpha_lost`)와 RAW 의 뒤가 잘렸는지(`cut_short`)를 알려 준다. 옛 Canon CRW 의 미리보기를 바로 세우고, 센서 데이터를 미리보기로 잘못 고르지 않는다 |
+| `crates/format/src/system_picture.rs` | 문서에 남기는 표시를 셋(`Shortfall`)으로 넓혔다 |
+| `crates/engine` | 명령 결과에 `cameraPreview` · `fileCutShort` · `transparencyLost` 를 적는다. 보드의 마인드맵 그림 · 테이프도 같다 |
+| `crates/ui-egui` | 알림 문구 둘(en · ko) |
+
+끊김은 파일에 적힌 가장 큰 그림(센서 데이터)의 끝이 파일 밖에 있을 때만 알린다. 작은 그림의 자리는 보지 않는다 — 갤럭시 S9 · S10 의 DNG 는
+멀쩡한데도 손톱 그림의 길이가 두 배로 적혀 있다. 2026-12-25 에 공개 RAW 1710개로 재니 온전한 파일에 뜬 알림은 0개였고, 절반을 자른 파일은
+1519개를 알아봤다.
+
+한계:
+
+- 뒤가 잘려도 알리지 못하는 RAW 가 있다 — Canon CRW, Sigma X3F, Minolta MRW, Phase One · Leaf(IIQ · TIF), 옛 Hasselblad 3FR(CF132 · CFV · H3D ·
+  H4D), 새 Panasonic RW2(DC-S1 · GH6 등), Panasonic DMC-L10, Samsung NX10 · NX11 · NX100 · NX5, 목록이 파일 끝에 있는 TIFF · DNG. 끝이 조금만
+  잘렸거나 작은 그림만 잘린 파일도 알리지 않는다.
+- 잘려서 아예 열 수 없는 RAW 에도 이미지 확장을 설치하라는 안내가 뜬다(0008 의 문구).
+- 색만 180도 돌리거나 뒤집고 투명은 그대로 둔 옛 인코더의 HEIC · AVIF 는 투명이 어긋날 수 있고, 투명을 미리 곱해 저장한 파일은 가장자리가
+  어둡게 나올 수 있다. 가려내려면 HEIF 상자를 우리 코드로 풀어야 해서 하지 않는다(견본으로 재지 않았다).
+
+패치는 0008 처럼 `git -c core.autocrlf=false diff --binary <0009 커밋> <0010 커밋>` 으로 뽑는다. `vendor/os-still/testdata/quad-alpha.avif` 가
+바이너리이고 `crates/engine/src/cmd/file/open.rs` 는 업스트림이 CRLF 다.
 
 빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
 가 컴파일 때 읽는다).
@@ -212,10 +239,11 @@ Windows 개발 PC 에서 0008 전(2026-12-19 빌드)부터 실패하던 업스�
   `templates_tests` 의 시간 제한 1건(부하가 있으면 실패)
 - figcraft-ui-egui: `plugins_browse_tests::a_plugin_that_enables_team_libraries_shows_them_before_it_installs` 1건
 
-못 본 것: macOS · Linux 실행, 실제 카메라 RAW(CR3 · NEF · ARW), 이미지 확장이 없는 Windows, 0008 을 넣은 릴리스 빌드.
+못 본 것: macOS · Linux 실행, Windows 10, 이미지 확장이 없는 Windows. 실제 카메라 RAW 는 디버그 앱에서 갤럭시 S9 DNG 와, 뒤를 자른 Sony ARW ·
+Leica RWL · PowerShot G5 CRW 를 열어 봤다.
 
-0009 에서 못 본 것: 릴리스 빌드와 `build.mjs` 의 실행 파일 검사(craft-theme 이 경로 크레이트가 되어 문자열 배치가 달라질 수 있다 —
-Windows 의 표장 검사는 다음 릴리스 빌드에서 본다), Linux · macOS 빌드 · 실행.
+0010 까지 넣은 Windows 릴리스 빌드는 2026-12-25 에 만들어 `build.mjs` 의 검사를 통과했고, 그 창에서 투명한 AVIF 가 비쳐 보이는 것과 투명을 못
+읽은 AVIF 의 한국어 알림을 봤다. macOS · Linux 는 CI 가 빌드만 한다.
 
 ## 판 올리기
 
