@@ -1,70 +1,36 @@
-# 개발기(Windows)에서 못 보는 OS 동작을 실제 러너에서 잰다 — 손으로만 돌린다(Actions › platform-probe › Run workflow).
-# 지금 재는 것: 리소스 모니터 [네트워크] 탭의 Linux(/proc/net · ss -tinH) · macOS(lsof · nettop) 경로 —
-# 테스트가 직접 연 루프백 연결이 내 PID · ESTABLISHED · 보낸 바이트와 함께 나오는가(net_live_own_loopback_has_owner_state_and_bytes).
-# macOS nettop 출력 형식은 개발기에서 본 적이 없어, 실패하면 로그에 찍힌 원문으로 파서(pc_care/net_traffic.rs)를 고친다.
-# 원격 도우미의 인코더(DOCS/remote-native-capture-design.md §3.1) — 화면은 잡지 않는다(시험 무늬 · 합성 그림):
-#   · Linux: 도우미 캡쳐 자식이 Xvfb 화면을 잡아 화면 코덱(gsc)으로 낸 FLV 를 뷰어의 디코더가 푸는가(x11_capture_process).
-#   · 가짜 백엔드 세션 시나리오 + 결함 주입(fake_agent_process) — H.264 후보가 없는 호스트의 포기 알림 갈래는 Windows 밖에서만 돈다.
-#   · macOS VideoToolbox 가 실제로 인코딩하는가 — 넣은 장마다 한 장, 첫 장만 SPS · PPS · IDR, 버려진 장 0, FLV 가 뷰어 검사를 지난다.
 name: platform-probe
-
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.platform }}
+  aac:
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-
-      - uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - run: |
+          sw_vers; uname -m
+          clang -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/p .github/aac_probe.c && /tmp/p
+          clang -arch x86_64 -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/px .github/aac_probe.c && (/tmp/px | head -20 || true)
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { editor: filmvisor, src: filmcraft, pkgs: "-p filmcraft-platform -p os-still" }
+          - { editor: pdfvisor, src: pdfcraft, pkgs: "-p pdfcraft-ocr -p pdfcraft-create -p pdfcraft-print -p pdfcraft-platform" }
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
         with:
-          workspaces: "./src-tauri -> target"
-          key: probe-${{ matrix.platform }}
-
-      - name: Install Ubuntu system dependencies
-        if: startsWith(matrix.platform, 'ubuntu-')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential libxdo-dev xvfb
-
-      - name: Network tab live test
-        working-directory: src-tauri
-        run: cargo test --lib net_live -- --ignored --nocapture
-
-      # 인코더 · 시험 무늬 · 후보 인자 · 코어 세기(host_cpus — sysfs · sysctl 은 그 OS 에서만 돈다) 시험만 — 실제 화면 · X 서버가 필요한 것(capture_macos · desktop_* · x11_capture_process)은 이름으로 뺀다.
-      - name: Remote agent encoders (VideoToolbox, capture arguments)
-        if: ${{ !cancelled() }}
-        working-directory: src-tauri
-        # 한 줄 스칼라로 쓰면 `:: ` 가 YAML 매핑으로 읽혀 워크플로 파일이 통째로 거절된다.
-        run: |
-          cargo test -p gpv-remote-agent --features fake-agent --lib -- --nocapture native_capture:: h264_ capture_args:: capture_test_pattern:: host_cpus:: screen_codec_capture::tests::thread_policy
-
-      # 도우미를 실제 프로세스로 띄워 Xvfb 화면을 잡고 화면 코덱으로 낸다 — Linux 호스트의 유일한 인코더 길이다.
-      - name: X11 capture child with the screen codec (Xvfb)
-        if: ${{ !cancelled() && startsWith(matrix.platform, 'ubuntu-') }}
-        working-directory: src-tauri
-        run: cargo test -p gpv-remote-agent --features fake-agent --test x11_capture_process -- --nocapture
-
-      # 가짜 백엔드의 도우미를 실제 프로세스로 띄운 세션 시나리오 + 결함 주입. H.264 인코더 후보가 없는 호스트 갈래(gsc 하나 — 연속 5번 뒤
-      # captureGaveUp 알림)는 Windows 밖에서만 돈다. Linux 는 클립보드 · 디스플레이 열거가 X 서버를 찾으므로 Xvfb 안에서 돌린다.
-      - name: Fake agent process scenarios with fault injection
-        if: ${{ !cancelled() }}
-        working-directory: src-tauri
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a cargo test -p gpv-remote-agent --features fake-agent,remote-fault-injection --test fake_agent_process
-          else
-            cargo test -p gpv-remote-agent --features fake-agent,remote-fault-injection --test fake_agent_process
-          fi
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - run: |
+          node scripts/${{ matrix.editor }}-native/build.mjs --work "$RUNNER_TEMP/w" --source-only
+          cd "$RUNNER_TEMP/w/${{ matrix.src }}"
+          cargo test --locked --no-fail-fast ${{ matrix.pkgs }} -- --nocapture --test-threads 3
