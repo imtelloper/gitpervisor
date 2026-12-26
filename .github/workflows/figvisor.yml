@@ -14,6 +14,7 @@ on:
     branches: [main]
     paths:
       - scripts/figvisor-native/build.mjs
+      - scripts/native-editor-smoke.mjs
       - scripts/figvisor-native/license-inventory.mjs
       - scripts/figvisor-native/patches/**
       - .github/actions/figvisor-bin/**
@@ -67,4 +68,28 @@ jobs:
         with:
           name: figvisor-${{ matrix.platform }}
           path: src-tauri/binaries/figvisor-*
+          retention-days: 7
+
+      # 띄워서 사진을 열고 화면을 찍는다. 빌드만 되고 뜨지 않는 판을 태그 전에 가려내는 유일한 자리다(개발기는 Windows 뿐이다).
+      # 캐시는 위 액션이 이미 저장했으므로 여기서 실패해도 다시 빌드하지 않는다. 갈무리는 아래에서 산출물로 올린다.
+      - name: Launch
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=src-tauri/binaries
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends xvfb libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0 fonts-noto-cjk
+              xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/native-editor-smoke.mjs figvisor "$(ls -d $BIN/figvisor-*)" smoke ;;
+            macOS) node scripts/native-editor-smoke.mjs figvisor "$BIN/figvisor-universal-apple-darwin" smoke ;;
+            Windows) node scripts/native-editor-smoke.mjs figvisor "$(ls -d $BIN/figvisor-*.exe)" smoke ;;
+          esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: figvisor-screens-${{ matrix.platform }}
+          path: smoke
+          if-no-files-found: ignore
           retention-days: 7
