@@ -33,6 +33,9 @@
 //                         remote/agent/src/capture_corpus.rs). 안 주면 [화면] 단계가 정한 그대로(capture_args.rs screen_codec_profile_for_step), screen = 모든
 //                         단계를 gsc1, video = 글자 우선이 아닌 단계(videoSharp · videoSmooth · slowLink)를 동영상 프로필(gsc2)로 — gsc2 로 얼리지 않은 단계를
 //                         다시 재려고. 표 · 결과 줄의 codec 이 실제로 그린 실행의 이름이다.
+//   --slow-link 1280x720:4:1   느린 회선 단계의 크기 : 기둥 하한 : 요청 창 보정을 바꿔 잰다(가짜 도우미의 측정용 스위치 — capture_corpus.rs).
+//   --coarsest 48         화질 눈금 제어의 가장 거친 값을 바꿔 잰다(〃).
+//   --shot <파일.png>     잰 뒤의 뷰어 창을 그림으로 남긴다(눈으로 볼 때).
 //   --seconds 20 --warmup 5
 //
 // 요청 창 열: win = 호스트 캡쳐 자식이 장을 낼 때 본 창(up_to − drawn, 장 기록의 win — 자식이 더한 [화면] 단계의 보정 포함)의 값별 장 수와 중앙값,
@@ -82,7 +85,7 @@ const HOST_PRESETS = {
 };
 
 function parseArgs(argv) {
-  const a = { scene: null, size: "1920x1080", tile: 1, sceneFps: 30, host: "p8", logical: null, physical: null, viewer: null, hostLoad: 0, link: "fast", mode: "both", profile: null, codecProfile: null, seconds: 20, warmup: 5, build: false, check: false };
+  const a = { scene: null, size: "1920x1080", tile: 1, sceneFps: 30, host: "p8", logical: null, physical: null, viewer: null, hostLoad: 0, link: "fast", mode: "both", profile: null, codecProfile: null, slowLink: null, coarsest: null, shot: null, seconds: 20, warmup: 5, build: false, check: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     const v = () => argv[++i];
@@ -99,6 +102,9 @@ function parseArgs(argv) {
     else if (k === "--mode") a.mode = v();
     else if (k === "--profile") a.profile = v();
     else if (k === "--codec-profile") a.codecProfile = v();
+    else if (k === "--slow-link") a.slowLink = v();
+    else if (k === "--coarsest") a.coarsest = v();
+    else if (k === "--shot") a.shot = v();
     else if (k === "--seconds") a.seconds = Number(v());
     else if (k === "--warmup") a.warmup = Number(v());
     else if (k === "--build") a.build = true;
@@ -446,6 +452,8 @@ async function runCell(a) {
     GPV_REMOTE_FAKE_PHYSICAL_CPUS: String(physical),
     ...(a.link !== "fast" ? { GPV_REMOTE_DEV_LINK: a.link } : {}),
     ...(a.codecProfile ? { GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE: a.codecProfile } : {}),
+    ...(a.slowLink ? { GPV_REMOTE_FAKE_SLOW_LINK: a.slowLink } : {}),
+    ...(a.coarsest ? { GPV_REMOTE_FAKE_COARSEST_QUALITY: a.coarsest } : {}),
     ...(corpus
       ? {
           GPV_REMOTE_FAKE_CORPUS: corpus,
@@ -544,6 +552,7 @@ async function runCell(a) {
       const after = processTree(appPid);
       // 잰 동안 그린 실행의 코덱 — 끝에서 canvas 가 말하는 이름(CPU 를 잰 뒤에 묻는다)
       const drawnCodec = (await drain()).canvas?.codec ?? null;
+      if (a.shot) writeFileSync(a.shot, Buffer.from((await viewer._send("Page.captureScreenshot", { format: "png" })).result.data, "base64"));
       // 가짜의 H.264 후보는 장면이든 시험 무늬든 소프트웨어 MFT 다(capture_args.rs `fake_capture_child_spec`)
       const encoder = wantH264 ? "mf-sw" : "gsc";
       const s = summarize({ logs: readFrameLogs(frameLogDir), viewer: viewerLog, fromAbs, toAbs, encoder, oneWayMs, linkKbps, fallbackFps: PROFILE_FPS[profile] });
@@ -568,7 +577,7 @@ async function runCell(a) {
       console.warn(`  ※ 임시 폴더 ${dataDir} 를 못 지웠다(잰 값은 그대로 쓴다): ${error.message}`);
     }
   }
-  return { cell: { scene: a.scene ?? "test-pattern", size: a.size, tile: a.tile, sceneFps: a.sceneFps, host: a.host, hostMask: `0x${hostMask.toString(16)}`, viewer: a.viewer ?? "rest", viewerMask: `0x${viewerMask.toString(16)}`, logical, physical, hostLoad: a.hostLoad, link: a.link, codecProfile: a.codecProfile }, rows };
+  return { cell: { scene: a.scene ?? "test-pattern", size: a.size, tile: a.tile, sceneFps: a.sceneFps, host: a.host, hostMask: `0x${hostMask.toString(16)}`, viewer: a.viewer ?? "rest", viewerMask: `0x${viewerMask.toString(16)}`, logical, physical, hostLoad: a.hostLoad, link: a.link, codecProfile: a.codecProfile, slowLink: a.slowLink, coarsest: a.coarsest }, rows };
 }
 
 function printCell({ cell, rows }) {

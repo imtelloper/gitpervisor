@@ -61,6 +61,8 @@ struct ScreenFrameInFlight {
 #[derive(Debug)]
 pub(crate) struct ScreenRateControl {
     quality: u8,
+    /// 가장 거친 눈금 — 제품은 늘 `SCREEN_RATE_COARSEST_QUALITY` 다. 측정 틀(가짜 도우미 빌드)만 바꾼다.
+    coarsest: u8,
     /// 보냈는데 아직 그려졌다는 소식이 없는 장. 앞이 가장 오래된 장이다.
     in_flight: VecDeque<ScreenFrameInFlight>,
     /// 지금까지 그려진 장 수(누계). `in_flight` 의 앞 장 번호와 같다.
@@ -75,7 +77,10 @@ pub(crate) struct ScreenRateControl {
 
 impl ScreenRateControl {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { quality: SCREEN_RATE_START_QUALITY, in_flight: VecDeque::new(), drawn: 0, floor: None, stuck: None, last_change: now, last_sent: now }
+        let coarsest = SCREEN_RATE_COARSEST_QUALITY;
+        #[cfg(feature = "fake-agent")]
+        let coarsest = crate::capture_corpus::fake_coarsest_quality().unwrap_or(coarsest);
+        Self { quality: SCREEN_RATE_START_QUALITY, coarsest, in_flight: VecDeque::new(), drawn: 0, floor: None, stuck: None, last_change: now, last_sent: now }
     }
 
     pub(crate) fn quality(&self) -> u8 {
@@ -114,7 +119,7 @@ impl ScreenRateControl {
             // 바닥은 줄어들기만 하므로 그대로 두면 실행이 끝날 때까지 가장 거친 눈금에 붙는다. 그동안 본 가장 작은 밀림을 새 바닥으로 삼는다.
             // ponytail: 왕복이 HIGH 보다 덜 길어지면 두 문턱 사이에 머물러 그때 눈금에 남는다 — 밀림만으로는 대역에 맞춘 자리와 가를 수 없다.
             // 장 크기와 밀림을 함께 보면(크기와 상관없는 몫 = 왕복) 가를 수 있다.
-            if self.quality >= SCREEN_RATE_COARSEST_QUALITY && behind > SCREEN_RATE_BEHIND_HIGH {
+            if self.quality >= self.coarsest && behind > SCREEN_RATE_BEHIND_HIGH {
                 let (since, least) = self.stuck.get_or_insert((now, lag));
                 *least = (*least).min(lag);
                 if now.saturating_duration_since(*since) >= SCREEN_RATE_FLOOR_STALE_AFTER {
@@ -129,8 +134,8 @@ impl ScreenRateControl {
             } else {
                 self.stuck = None;
             }
-            if behind > SCREEN_RATE_BEHIND_HIGH && self.quality < SCREEN_RATE_COARSEST_QUALITY {
-                self.change_to(self.quality.saturating_add(SCREEN_RATE_UP_STEP).min(SCREEN_RATE_COARSEST_QUALITY), now);
+            if behind > SCREEN_RATE_BEHIND_HIGH && self.quality < self.coarsest {
+                self.change_to(self.quality.saturating_add(SCREEN_RATE_UP_STEP).min(self.coarsest), now);
             } else if behind < SCREEN_RATE_BEHIND_LOW && self.quality > SCREEN_RATE_FINEST_QUALITY && now.saturating_duration_since(self.last_change) >= SCREEN_RATE_DOWN_INTERVAL {
                 self.change_to(self.quality - 1, now);
             }
@@ -148,7 +153,7 @@ impl ScreenRateControl {
     /// 한 장이 상한을 넘어 더 거친 눈금으로 다시 부호화했다 — 다음 장도 그 눈금부터다(이 제어의 가장 거친 눈금까지만. 그 장 하나는 코덱의
     /// 가장 거친 눈금까지 갈 수 있다).
     pub(crate) fn raise_to(&mut self, quality: u8, now: Instant) {
-        let quality = quality.min(SCREEN_RATE_COARSEST_QUALITY);
+        let quality = quality.min(self.coarsest);
         if quality > self.quality {
             self.change_to(quality, now);
         }

@@ -245,7 +245,14 @@ fn screen_profile_capture(profile: RemoteScreenProfile) -> ScreenProfileCapture 
         RemoteScreenProfile::TextFirst | RemoteScreenProfile::Unknown => ScreenProfileCapture { pixels_max: None, fps: None, columns_min: 1, window_extra: 0 },
         RemoteScreenProfile::VideoSharp => ScreenProfileCapture { pixels_max: Some(PIXELS_1080P), fps: Some(30), columns_min: VIDEO_COLUMNS_MIN, window_extra: VIDEO_WINDOW_EXTRA },
         RemoteScreenProfile::VideoSmooth => ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(60), columns_min: VIDEO_COLUMNS_MIN, window_extra: VIDEO_WINDOW_EXTRA },
-        RemoteScreenProfile::SlowLink => ScreenProfileCapture { pixels_max: Some(PIXELS_432P), fps: Some(20), columns_min: 2, window_extra: 0 },
+        RemoteScreenProfile::SlowLink => {
+            let shape = ScreenProfileCapture { pixels_max: Some(PIXELS_432P), fps: Some(20), columns_min: 2, window_extra: 0 };
+            // 측정용 — 가짜 도우미 빌드에만 있다(크기 · 기둥 · 창을 바꿔 재려고)
+            #[cfg(feature = "fake-agent")]
+            let shape = crate::capture_corpus::fake_slow_link_shape()
+                .map_or(shape, |(pixels, columns_min, window_extra)| ScreenProfileCapture { pixels_max: Some(pixels), columns_min, window_extra, ..shape });
+            shape
+        }
     }
 }
 

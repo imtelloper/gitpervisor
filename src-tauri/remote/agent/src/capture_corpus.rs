@@ -12,6 +12,9 @@
 //!                                그대로, `screen` 이면 모든 단계를 gsc1 로, `video` 면 뷰어가 gsc2 를 알렸을 때 선명 · 부드럽게 · 느린 회선을
 //!                                gsc2 로 연다(얼리지 않은 단계를 다시 재려고). 그 밖의 값은 없는 것과 같다. 장면 파일과 따로 쓴다.
 //!
+//!   GPV_REMOTE_FAKE_SLOW_LINK    느린 회선 단계의 모양을 바꿔 잰다 — `<폭>x<높이>:<기둥 하한>:<요청 창 보정>`(예: 1280x720:4:1). 없거나 못 읽으면 단계 그대로다.
+//!   GPV_REMOTE_FAKE_COARSEST_QUALITY  화질 눈금 제어의 가장 거친 값(36 ~ 63). 없거나 못 읽으면 제품 값이다.
+//!
 //! 화면 크기(`GPV_REMOTE_FAKE_CAPTURE_SIZE`)는 벤치가 파일 크기 × TILE 로 맞춘다. 캡쳐 자식이 받은 `--size` 가 그보다 작으면
 //! (H.264 소프트웨어 상자 · 품질 단) X11 · macOS 원본과 같은 CPU 축소를 거친다 — 그 시간은 grab 에 들어간다.
 
@@ -42,6 +45,22 @@ fn forced_screen_codec_profile(switch: Option<&str>, chosen: ScreenCodecProfile,
 
 pub(crate) fn fake_forced_screen_codec_profile(chosen: ScreenCodecProfile, profile: RemoteScreenProfile, viewer_accepts_video: bool) -> ScreenCodecProfile {
     forced_screen_codec_profile(std::env::var(FAKE_SCREEN_CODEC_PROFILE_ENV).ok().as_deref(), chosen, profile, viewer_accepts_video)
+}
+
+/// `GPV_REMOTE_FAKE_SLOW_LINK` 의 뜻 — (화소 수 상한, 기둥 수 하한, 요청 창 보정).
+fn slow_link_shape_from(text: &str) -> Option<(u64, usize, u32)> {
+    let mut parts = text.split(':');
+    let (width, height) = crate::native_capture::parse_size(parts.next()?)?;
+    let shape = (u64::from(width) * u64::from(height), parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then_some(shape)
+}
+
+pub(crate) fn fake_slow_link_shape() -> Option<(u64, usize, u32)> {
+    slow_link_shape_from(&std::env::var("GPV_REMOTE_FAKE_SLOW_LINK").ok()?)
+}
+
+pub(crate) fn fake_coarsest_quality() -> Option<u8> {
+    std::env::var("GPV_REMOTE_FAKE_COARSEST_QUALITY").ok()?.parse().ok().filter(|quality| (36..=63).contains(quality))
 }
 
 pub(crate) struct CorpusSource {
@@ -203,6 +222,14 @@ impl CaptureBgraSource for CorpusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_slow_link_switch_reads_a_size_columns_and_window_or_nothing() {
+        assert_eq!(slow_link_shape_from("1280x720:4:1"), Some((921_600, 4, 1)));
+        for broken in ["", "1280x720", "1280x720:4", "1280x720:4:1:0", "x720:4:1", "1280x720:four:1"] {
+            assert_eq!(slow_link_shape_from(broken), None, "{broken:?}");
+        }
+    }
 
     #[test]
     fn the_switch_forces_a_profile_and_otherwise_keeps_the_steps_choice() {
