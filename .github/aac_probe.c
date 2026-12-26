@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #define N 48000
 #define NO_MORE 'more'
 static const char *fcc(OSStatus s) {
@@ -34,7 +36,7 @@ static size_t es(unsigned char *o, const unsigned char *asc, size_t n) {
 }
 static float src[2][N]; static unsigned char unit[256][4096]; static size_t ulen[256]; static int units;
 static float out[2][N * 3]; static int got;
-static void decode(const char *name, const unsigned char *cookie, size_t cl, int method, int info, UInt32 ch, int perunit) {
+static void decode_(const char *name, const unsigned char *cookie, size_t cl, int method, int info, UInt32 ch, int perunit) {
   AudioConverterRef c = 0; AudioStreamBasicDescription f = aac(kAudioFormatMPEG4AAC, 48000, ch, 1024), t = pcm(48000, ch);
   OSStatus s = AudioConverterNew(&f, &t, &c); printf("  [%s] new=%s", name, fcc(s)); if (s) { puts(""); return; }
   if (cl) printf(" cookie=%s", fcc(AudioConverterSetProperty(c, kAudioConverterDecompressionMagicCookie, (UInt32)cl, cookie)));
@@ -61,7 +63,13 @@ static void decode(const char *name, const unsigned char *cookie, size_t cl, int
   printf("\n      첫 출력 유닛=%d 표본=%d(유닛×1024=%d) 오류=%s 늦음=%d 거리=%.4f\n", first, got, units * 1024, fcc(bad), at, best * 3 / e);
   AudioConverterDispose(c);
 }
+// 하나가 죽어도 나머지를 재려고 자식 프로세스에서 돌린다
+static void decode(const char *name, const unsigned char *cookie, size_t cl, int method, int info, UInt32 ch, int perunit) {
+  if (!fork()) { decode_(name, cookie, cl, method, info, ch, perunit); _exit(0); }
+  int st = 0; wait(&st); if (WIFSIGNALED(st)) printf("\n      !! 신호 %d 로 죽음\n", WTERMSIG(st));
+}
 int main(void) {
+  setbuf(stdout, 0);
   for (UInt32 ch = 1; ch <= 2; ch++) {
     unsigned sd = 1; float lv[2] = {0}; for (int i = 0; i < N; i++) for (int q = 0; q < 2; q++) { sd = sd * 1664525 + 1013904223; lv[q] += (((sd >> 16) / 32768.0f - 1) - lv[q]) * 0.25f; src[q][i] = lv[q]; }
     AudioConverterRef c = 0; AudioStreamBasicDescription f = pcm(48000, ch), t = aac(kAudioFormatMPEG4AAC, 48000, ch, 1024);
@@ -82,10 +90,11 @@ int main(void) {
     {"LC 44.1k 2", kAudioFormatMPEG4AAC, 44100, 2, 1024, {0x12, 0x10}, 2}, {"LC 48k 5.1", kAudioFormatMPEG4AAC, 48000, 6, 1024, {0x11, 0xB0}, 2},
     {"HE 48k(24k) 2", kAudioFormatMPEG4AAC_HE, 48000, 2, 2048, {0x2B, 0x11, 0x88, 0x00}, 4}, {"HEv2 48k(24k) 2", kAudioFormatMPEG4AAC_HE_V2, 48000, 2, 2048, {0xEB, 0x09, 0x88, 0x00}, 4}};
   for (int i = 0; i < 4; i++) {
-    AudioConverterRef c = 0; AudioStreamBasicDescription f = aac(v[i].f, v[i].r, v[i].c, v[i].u), t = pcm(v[i].r, v[i].c); OSStatus s = AudioConverterNew(&f, &t, &c); printf("%s new=%s", v[i].n, fcc(s)); if (s) { puts(""); continue; }
+    if (fork()) { int st = 0; wait(&st); if (WIFSIGNALED(st)) printf("\n      !! 신호 %d 로 죽음\n", WTERMSIG(st)); continue; }
+    AudioConverterRef c = 0; AudioStreamBasicDescription f = aac(v[i].f, v[i].r, v[i].c, v[i].u), t = pcm(v[i].r, v[i].c); OSStatus s = AudioConverterNew(&f, &t, &c); printf("%s new=%s", v[i].n, fcc(s)); if (s) { puts(""); _exit(0); }
     unsigned char e[256]; size_t el = es(e, v[i].a, v[i].l); printf(" cookie=%s", fcc(AudioConverterSetProperty(c, kAudioConverterDecompressionMagicCookie, (UInt32)el, e)));
     UInt32 lay[8] = {kAudioChannelLayoutTag_MPEG_5_1_A}, m = 2; if (v[i].c == 6) printf(" 배치=%s", fcc(AudioConverterSetProperty(c, kAudioConverterOutputChannelLayout, 32, lay)));
-    printf(" 방법=%s\n", fcc(AudioConverterSetProperty(c, kAudioConverterPrimeMethod, 4, &m))); AudioConverterDispose(c);
+    printf(" 방법=%s\n", fcc(AudioConverterSetProperty(c, kAudioConverterPrimeMethod, 4, &m))); _exit(0);
   }
   return 0;
 }
