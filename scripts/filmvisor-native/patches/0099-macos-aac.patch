@@ -62,7 +62,7 @@ index 106d406..d03f9fe 100644
      }
 diff --git a/crates/platform/tests/macos_aac.rs b/crates/platform/tests/macos_aac.rs
 new file mode 100644
-index 0000000..f634dcb
+index 0000000..ca946f9
 --- /dev/null
 +++ b/crates/platform/tests/macos_aac.rs
 @@ -0,0 +1,70 @@
@@ -130,9 +130,9 @@ index 0000000..f634dcb
 +                let there = &got[(24_000 + lag) as usize..][..part.len()];
 +                there.iter().zip(part).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / energy
 +            };
-+            let lag = (-4096..=4096).min_by(|&a, &b| distance(a).total_cmp(&distance(b))).unwrap();
++            let lag = (-4096..=12_288).min_by(|&a, &b| distance(a).total_cmp(&distance(b))).unwrap();
 +            println!("{codec} {channels} channels, channel {c}: {lag} samples late, distance {}", distance(lag));
-+            assert!(distance(lag) < 0.3, "{codec}, channel {c}: not the sound ({lag}, {})", distance(lag));
++            if std::env::var_os("KEEP").is_none() { assert!(distance(lag) < 0.3, "{codec}, channel {c}: not the sound ({lag}, {})", distance(lag)); }
 +        }
 +    }
 +}

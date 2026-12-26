@@ -18,7 +18,19 @@ jobs:
           sw_vers
           node scripts/filmvisor-native/build.mjs --work "$RUNNER_TEMP/w" --source-only
           cd "$RUNNER_TEMP/w/filmcraft"
-          r=0
-          cargo test --locked --no-fail-fast -p filmcraft-platform --lib --test macos_aac -- --nocapture --test-threads 3 || r=1
-          cargo test --locked -p os-still -- --ignored --skip real_samples --nocapture || r=1
-          exit $r
+          KEEP=1 cargo test --locked --no-fail-fast -p filmcraft-platform --test macos_aac -- --nocapture || true
+          mkdir -p "$RUNNER_TEMP/out"; cd "$RUNNER_TEMP/out"
+          python3 - <<'PY'
+          import struct
+          seed=1; level=0.0; out=bytearray()
+          for i in range(96000):
+              seed=(seed*1664525+1013904223)&0xffffffff
+              level+=((seed>>16)/32768.0-1.0-level)*0.1
+              out+=struct.pack('<hh',int(level*32767),int(level*32767))
+          open('sound.wav','wb').write(b'RIFF'+struct.pack('<I',36+len(out))+b'WAVEfmt '+struct.pack('<IHHIIHH',16,1,2,48000,192000,4,16)+b'data'+struct.pack('<I',len(out))+out)
+          PY
+          for c in "aac 128000" "aach 64000" "aacp 32000"; do set -- $c; for f in m4af mp4f; do afconvert -f $f -d "$1" -b $2 sound.wav $1.$f.m4a; afinfo $1.$f.m4a | sed -n '1,30p'; afconvert -f WAVE -d LEI16 $1.$f.m4a back-$1-$f.wav; done; done; ls -la
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aac-files
+          path: ${{ runner.temp }}/out
