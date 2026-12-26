@@ -1,0 +1,138 @@
+diff --git a/crates/platform/src/aac_audiotoolbox.rs b/crates/platform/src/aac_audiotoolbox.rs
+index c6d9699..5cdfcee 100644
+--- a/crates/platform/src/aac_audiotoolbox.rs
++++ b/crates/platform/src/aac_audiotoolbox.rs
+@@ -22,8 +22,7 @@ use objc2_audio_toolbox::{
+     AudioConverterDispose, AudioConverterFillComplexBuffer, AudioConverterGetProperty, AudioConverterGetPropertyInfo, AudioConverterNew,
+     AudioConverterPropertyID, AudioConverterRef, AudioConverterReset, AudioConverterSetProperty, kAudioConverterApplicableEncodeBitRates,
+     kAudioConverterCompressionMagicCookie, kAudioConverterDecompressionMagicCookie, kAudioConverterEncodeBitRate, kAudioConverterInputChannelLayout,
+-    kAudioConverterOutputChannelLayout, kAudioConverterPrimeInfo, kAudioConverterPrimeMethod, kAudioConverterPropertyMaximumOutputPacketSize,
+-    kConverterPrimeMethod_None,
++    kAudioConverterOutputChannelLayout, kAudioConverterPrimeInfo, kAudioConverterPropertyMaximumOutputPacketSize,
+ };
+ use objc2_core_audio_types::{
+     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioStreamPacketDescription, kAudioChannelLayoutTag_MPEG_3_0_A,
+@@ -216,9 +215,12 @@ impl Converter {
+             let mut description = AudioStreamPacketDescription { mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: 0 };
+             let buffer = AudioBuffer { mNumberChannels: input.channels, mDataByteSize: size_of_val(room) as u32, mData: room.as_mut_ptr().cast() };
+             let mut list = AudioBufferList { mNumberBuffers: 1, mBuffers: [buffer] };
++            // One description is written per packet of output, those of plain samples too: ask for it
++            // only where the room is for one (a unit of AAC), or macOS writes past it.
++            let described = if packets == 1 { &raw mut description } else { std::ptr::null_mut() };
+             // SAFETY: the converter is live; `supply` gets the `Input` it expects, which outlives the
+-            // call; the buffer is `room`, of the size it says; and only AAC output is described,
+-            // which is asked for one packet at a time.
++            // call; the buffer is `room`, of the size it says; and `described` is null or has room for
++            // the one packet asked for.
+             let status = unsafe {
+                 AudioConverterFillComplexBuffer(
+                     self.0,
+@@ -226,7 +228,7 @@ impl Converter {
+                     (&raw mut input).cast(),
+                     NonNull::from(&mut count),
+                     NonNull::from(&mut list),
+-                    &mut description,
++                    described,
+                 )
+             };
+             if count > 0 {
+@@ -272,8 +274,8 @@ impl Decoder {
+         if let Some(tag) = order {
+             converter.set(kAudioConverterOutputChannelLayout, &layout(tag))?;
+         }
+-        // Every unit gives its samples: the container says how many to leave out at the start.
+-        converter.set(kAudioConverterPrimeMethod, &[kConverterPrimeMethod_None])?;
++        // Every unit gives its samples: the container says how many to leave out at the start. (There is
++        // no priming method to set: macOS 26 answers 'prop' to it for a decoder.)
+         if let Err(e) = converter.set(kAudioConverterPrimeInfo, &[0u32, 0]) {
+             log::warn!("AAC sound may start early: {e}");
+         }
+diff --git a/crates/platform/src/aac_tests.rs b/crates/platform/src/aac_tests.rs
+index 106d406..d03f9fe 100644
+--- a/crates/platform/src/aac_tests.rs
++++ b/crates/platform/src/aac_tests.rs
+@@ -34,6 +34,8 @@ fn block(d: &mut dyn AacDecoder, units: &[Vec<u8>], k: usize, next: bool) -> Vec
+ #[test]
+ fn encoded_sound_comes_back_priming_samples_late_wherever_it_is_read() {
+     if aac_available() != (true, true) {
++        // every macOS has both (Windows N has neither): there it is ours that is broken
++        assert!(!cfg!(target_os = "macos"), "macOS' AAC codec (decoder, encoder): {:?}", aac_available());
+         eprintln!("skipped: this computer lacks an AAC codec (decoder, encoder): {:?}", aac_available());
+         return;
+     }
+diff --git a/crates/platform/tests/macos_aac.rs b/crates/platform/tests/macos_aac.rs
+new file mode 100644
+index 0000000..f634dcb
+--- /dev/null
++++ b/crates/platform/tests/macos_aac.rs
+@@ -0,0 +1,70 @@
++//! AAC files that macOS' own `afconvert` writes open with their sound, in step with it. Its own test
++//! binary: the decoder registry is process-wide.
++#![cfg(target_os = "macos")]
++
++use std::process::Command;
++
++const RATE: u32 = 48_000;
++const FRAMES: usize = 2 * RATE as usize;
++
++/// Noise without high notes, which survives every bit rate, the same in both channels.
++fn sound() -> Vec<f32> {
++    let (mut seed, mut level) = (1u32, 0.0f32);
++    std::iter::repeat_with(|| {
++        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++        level += ((seed >> 16) as f32 / 32_768.0 - 1.0 - level) * 0.1;
++        level
++    })
++    .take(FRAMES)
++    .collect()
++}
++
++fn wav(sound: &[f32], channels: u16) -> Vec<u8> {
++    let data: Vec<u8> = sound.iter().flat_map(|s| std::iter::repeat_n(((s * 32_767.0) as i16).to_le_bytes(), channels.into())).flatten().collect();
++    let block = 2 * channels;
++    [
++        &b"RIFF"[..],
++        &(36 + data.len() as u32).to_le_bytes(),
++        b"WAVEfmt ",
++        &16u32.to_le_bytes(),
++        &1u16.to_le_bytes(),
++        &channels.to_le_bytes(),
++        &RATE.to_le_bytes(),
++        &(RATE * u32::from(block)).to_le_bytes(),
++        &block.to_le_bytes(),
++        &16u16.to_le_bytes(),
++        b"data",
++        &(data.len() as u32).to_le_bytes(),
++        &data,
++    ]
++    .concat()
++}
++
++#[test]
++fn files_of_afconvert_open_with_their_sound() {
++    filmcraft_platform::register();
++    let dir = tempfile::tempdir().unwrap();
++    let want = sound();
++    // AAC-LC, HE-AAC and HE-AAC v2
++    for (codec, bits, channels) in [("aac ", "128000", 2u16), ("aac ", "64000", 1), ("aach", "64000", 2), ("aacp", "32000", 2)] {
++        let (from, to) = (dir.path().join("sound.wav"), dir.path().join(format!("{}{channels}.m4a", codec.trim())));
++        std::fs::write(&from, wav(&want, channels)).unwrap();
++        let made = Command::new("afconvert").args(["-f", "m4af", "-d", codec, "-b", bits]).args([&from, &to]).output().unwrap();
++        assert!(made.status.success(), "{codec}: {}", String::from_utf8_lossy(&made.stderr));
++        let source = filmcraft_codecs::open_bytes("sound.m4a", std::fs::read(&to).unwrap().into()).unwrap();
++        let stream = source.info().audio().unwrap();
++        assert_eq!((stream.undecodable(), stream.sample_rate, stream.channels), (None, RATE, channels.into()), "{codec}");
++        let got = source.audio(0, FRAMES, RATE).unwrap();
++        for (c, got) in got.channels.iter().enumerate() {
++            let part = &want[24_000..][..32_768];
++            let energy: f32 = part.iter().map(|v| v * v).sum();
++            let distance = |lag: i32| {
++                let there = &got[(24_000 + lag) as usize..][..part.len()];
++                there.iter().zip(part).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / energy
++            };
++            let lag = (-4096..=4096).min_by(|&a, &b| distance(a).total_cmp(&distance(b))).unwrap();
++            println!("{codec} {channels} channels, channel {c}: {lag} samples late, distance {}", distance(lag));
++            assert!(distance(lag) < 0.3, "{codec}, channel {c}: not the sound ({lag}, {})", distance(lag));
++        }
++    }
++}

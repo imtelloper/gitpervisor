@@ -10,7 +10,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       - run: |
-          sw_vers; uname -m
-          clang -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -g -fsanitize=address -o /tmp/pa .github/aac_probe.c && (/tmp/pa 2>&1 | head -30 || true); clang -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/p .github/aac_probe.c && /tmp/p
-          clang -arch x86_64 -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/px .github/aac_probe.c && (/tmp/px | head -40 || true)
+          sw_vers
+          node scripts/filmvisor-native/build.mjs --work "$RUNNER_TEMP/w" --source-only
+          cd "$RUNNER_TEMP/w/filmcraft"
+          r=0
+          cargo test --locked --no-fail-fast -p filmcraft-platform --lib --test macos_aac -- --nocapture --test-threads 3 || r=1
+          cargo test --locked -p os-still -- --ignored --skip real_samples --nocapture || r=1
+          exit $r
