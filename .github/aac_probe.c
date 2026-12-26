@@ -49,8 +49,8 @@ static void decode_(const char *name, const unsigned char *cookie, size_t cl, in
   for (int k = 0; k <= units; k++) {
     In in = {k < units ? unit[k] : 0, k < units ? ulen[k] : 0, k < units ? ulen[k] : 1, ch, {0, 0, k < units ? (UInt32)ulen[k] : 0}, k == units};
     for (int guard = 0; guard < 100; guard++) {
-      UInt32 n = 2048; AudioBufferList l = {1, {{ch, (UInt32)(n * 4 * ch), room}}}; AudioStreamPacketDescription d;
-      s = AudioConverterFillComplexBuffer(c, supply, &in, &n, &l, &d);
+      UInt32 n = 2048; AudioBufferList l = {1, {{ch, (UInt32)(n * 4 * ch), room}}};
+      s = AudioConverterFillComplexBuffer(c, supply, &in, &n, &l, 0);
       if (n && first < 0) first = k;
       for (UInt32 i = 0; i < n && got < N * 3; i++, got++) for (UInt32 q = 0; q < ch; q++) out[q][got] = room[i * ch + q];
       if (s == NO_MORE || (!s && !n)) break;

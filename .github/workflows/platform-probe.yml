@@ -12,5 +12,5 @@ jobs:
           persist-credentials: false
       - run: |
           sw_vers; uname -m
-          clang -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -g -fsanitize=address -o /tmp/pa .github/aac_probe.c && (/tmp/pa 2>&1 | head -60 || true); clang -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/p .github/aac_probe.c && /tmp/p
-          clang -arch x86_64 -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/px .github/aac_probe.c && (/tmp/px | head -20 || true)
+          clang -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -g -fsanitize=address -o /tmp/pa .github/aac_probe.c && (/tmp/pa 2>&1 | head -30 || true); clang -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/p .github/aac_probe.c && /tmp/p
+          clang -arch x86_64 -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/px .github/aac_probe.c && (/tmp/px | head -40 || true)
