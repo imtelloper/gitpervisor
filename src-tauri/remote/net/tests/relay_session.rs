@@ -50,7 +50,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const APP_VERSION: &str = "9.9.9-test";
-const STEP_TIMEOUT: Duration = Duration::from_secs(20);
+/// 가장 긴 단계(로그온 모드에서 사라진 도우미를 기다리는 30초 — `LOGON_AGENT_LOSS_GRACE_MS`)보다 길어야 한다. 20초일 때는 그 사이 다른 알림이 와야만 통과했다.
+const STEP_TIMEOUT: Duration = Duration::from_secs(45);
 const PIPE_BYTES: usize = 1024 * 1024;
 /// `remote/core` 의 고정 파일: 320x240@10, avcC 42바이트 + 프레임 8개(기대값은 ffprobe 로 읽은 것 — core/src/flv.rs).
 const FLV_FIXTURE: &[u8] = include_bytes!("../../core/tests/fixtures/testsrc2_x264_8frames.flv");
