@@ -24,6 +24,7 @@ use crate::binary_range_coder::RangeEncoder;
 use crate::encoder_threads::EncoderThreads;
 use crate::structure_hash::{block_hash, prefetch, window_hashes_8x8};
 use crate::structure_layer::*;
+use crate::ScreenCodecProfile;
 
 const EMPTY_ENTRY: u32 = u32::MAX;
 const TILE_ENTRY_BIT: u32 = 1 << 31;
@@ -36,6 +37,10 @@ const TABLE_PARTITIONS: usize = 1 << TABLE_PARTITION_BITS;
 /// 블록 하나만 바뀌어도 넣는다 — 몇 장 걸러 되돌아오는 내용(흐르는 차트 · 깜빡임)은 바뀐 블록이 적어도 다시 쓰인다. 모든 타일을
 /// 그렇게 넣으면 한 번 쓰고 마는 내용(반투명 창의 장마다 다른 화소)이 오래된 배경을 칸에서 밀어낸다(glass_window 무손실 +10%).
 const TILE_PUSH_CHANGED_PERCENT: usize = 50;
+/// 변환층이 그리자마자 또 바뀌는 타일이 이보다 많으면(화면 넓이의 영상) 한 장만 살았던 그 내용은 넣지 않는다: 기억이 64장도 못 가 다 밀려나 되돌아온
+/// 내용을 찾을 일이 없는데, 두 쪽이 장마다 온 화면을 베끼고 오래된 창 내용을 밀어낸다. 이보다 적으면(작은 창의 되풀이되는 그림) 넣는다. 스크롤되는
+/// 글은 복사로 그리므로 늘 넣는다 — 되돌아가면 다시 쓰인다.
+const PASSING_TILES_KEPT: usize = TILE_MEMORY_SLOTS / 64;
 const DECISION_BAND_BLOCK_ROWS: usize = 2;
 /// 띠마다 처음 이만큼은 늘 굴려 찾고, 그 뒤엔 적중률이 1/8 이상일 때만, 아니면 16블록에 하나만 찾는다(1080p 한 장에 약 540번 = 띠로 나누기 전의 512).
 const SCAN_ALWAYS_PER_BAND: u32 = 8;
@@ -518,6 +523,8 @@ pub(crate) struct StructureSearch {
     tile_pushes_this_frame: Vec<(usize, usize)>,
     /// 타일마다 직전 장의 제안에 타일 기억 복사가 있었나
     tile_found_in_memory: Vec<bool>,
+    /// 타일마다 직전 장에 변환층이 절반 이상을 그렸나(큰 블록 프로필만)
+    tile_was_drawn: Option<Vec<bool>>,
     scan_memo: Vec<ScanMemo>,
     scan_order: [u8; 64],
     /// 이번 장 번호(바뀐 블록이 있던 장만 센다 — 그런 장만 디코더에 간다)
@@ -537,14 +544,14 @@ fn history_age(frame_number: u32, generation: usize) -> u32 {
 }
 
 impl StructureSearch {
-    pub(crate) fn new(width: usize, height: usize) -> StructureSearch {
+    pub(crate) fn new(width: usize, height: usize, profile: ScreenCodecProfile) -> StructureSearch {
         let geometry = StructureGeometry::new(width, height);
         let blocks = geometry.blocks_wide * geometry.blocks_high;
         let positions = (blocks * (1 + HISTORY_AGES)).max(TILE_MEMORY_SLOTS * 64);
         let position_bits = (usize::BITS - (positions - 1).leading_zeros()).max(19);
         StructureSearch {
             geometry,
-            model: StructureModel::new(),
+            model: StructureModel::new(profile),
             frame: geometry.empty_frame().expect("encoder structure frame fits in memory"),
             proposals: vec![BlockProposal::default(); blocks],
             original: vec![0; width * height],
@@ -565,6 +572,7 @@ impl StructureSearch {
             tile_block_in_table: Vec::new(),
             tile_pushes_this_frame: Vec::new(),
             tile_found_in_memory: Vec::new(),
+            tile_was_drawn: (profile == ScreenCodecProfile::LargeBlock).then(|| vec![false; geometry.tiles_wide() * geometry.tiles_high()]),
             scan_memo: Vec::new(),
             scan_order: nearest_first_scan_order(),
             // 원본 사본들이 처음엔 모두 0 이라 그 앞 장들도 빈 화면으로 친다(`StructureReconstruction` 과 같다)
@@ -667,6 +675,14 @@ impl StructureSearch {
     /// (`propose_band` 는 바뀐 블록에만 제안을, 방식 결정은 바뀐 블록에만 명령을 · 바뀐 MB 에만 변환 · 문맥 벡터를 쓴다) 거기만 되돌리면
     /// 배열을 통째로 채운 것과 같다. 초기화 장은 이 상태를 새로 만들어 목록이 빈 채로 시작한다.
     fn clear_last_frame_marks(&mut self) {
+        if let Some(was_drawn) = &mut self.tile_was_drawn {
+            let (tiles_wide, macroblocks_wide) = (self.geometry.tiles_wide(), self.geometry.macroblocks_wide());
+            let mut drawn = vec![0; was_drawn.len()];
+            for mb in (0..self.frame.transform_macroblocks.len()).filter(|&mb| self.frame.transform_macroblocks[mb]) {
+                drawn[mb / macroblocks_wide / 4 * tiles_wide + mb % macroblocks_wide / 4] += 1;
+            }
+            was_drawn.iter_mut().zip(drawn).for_each(|(was_drawn, drawn)| *was_drawn = drawn >= 8);
+        }
         let frame = &mut self.frame;
         frame.push_tile.fill(false);
         for &k in &self.changed_blocks {
@@ -729,13 +745,24 @@ impl StructureSearch {
         let tiles_wide = self.geometry.tiles_wide();
         self.table_updates.clear();
         self.tile_pushes_this_frame.clear();
-        for tile in 0..self.frame.push_tile.len() {
+        let changed_of = |tile: usize| {
             let (bx0, by0) = (tile % tiles_wide * 8, tile / tiles_wide * 8);
             let (bx1, by1) = ((bx0 + 8).min(blocks_wide), (by0 + 8).min(blocks_high));
-            let total = (bx1 - bx0) * (by1 - by0);
             let changed: usize = (by0..by1).map(|by| self.changed[by * blocks_wide + bx0..by * blocks_wide + bx1].iter().filter(|&&c| c).count()).sum();
+            (changed > 0, changed * 100 >= (bx1 - bx0) * (by1 - by0) * TILE_PUSH_CHANGED_PERCENT)
+        };
+        let changed: Vec<(bool, bool)> = (0..self.frame.push_tile.len()).map(changed_of).collect();
+        let mut passing = vec![false; changed.len()];
+        if let Some(was_drawn) = &self.tile_was_drawn {
+            passing.iter_mut().zip(was_drawn).zip(&changed).for_each(|((passing, &drawn), &(_, moving))| *passing = drawn && moving);
+            if passing.iter().filter(|&&passing| passing).count() <= PASSING_TILES_KEPT {
+                passing.fill(false);
+            }
+        }
+        for (tile, (changed, moving)) in changed.into_iter().enumerate() {
+            let (bx0, by0) = (tile % tiles_wide * 8, tile / tiles_wide * 8);
             let reused = self.tile_found_in_memory.get(tile).copied().unwrap_or(false);
-            if changed == 0 || (changed * 100 < total * TILE_PUSH_CHANGED_PERCENT && !reused) {
+            if !(changed && reused || moving && !passing[tile]) {
                 continue;
             }
             self.frame.push_tile[tile] = true;
@@ -1001,7 +1028,7 @@ mod tests {
         let (width, height) = (512, 320);
         let one = EncoderThreads::new(1);
         let eight = EncoderThreads::new(8);
-        let (mut search_one, mut search_eight) = (StructureSearch::new(width, height), StructureSearch::new(width, height));
+        let (mut search_one, mut search_eight) = (StructureSearch::new(width, height, ScreenCodecProfile::Screen), StructureSearch::new(width, height, ScreenCodecProfile::Screen));
         let (mut sequential, mut by_rows) = (StructureReconstruction::new(width, height).unwrap(), StructureReconstruction::new(width, height).unwrap());
         let (mut canvas_sequential, mut canvas_by_rows) = (vec![0u32; width * height], vec![0u32; width * height]);
         let (mut coded_sequential, mut coded_by_rows) = (Vec::new(), Vec::new());
@@ -1014,7 +1041,7 @@ mod tests {
             assert!(bytes_one == bytes_eight, "frame {frame}: 1 and 8 threads wrote different structure bytes");
             pushes += ops.push_tile.iter().filter(|&&p| p).count();
             let before = canvas_sequential.clone();
-            sequential.apply(&ops, &mut canvas_sequential, &mut coded_sequential).unwrap();
+            sequential.apply(&ops, &mut canvas_sequential, &mut coded_sequential, false).unwrap();
             by_rows.begin_frame(&canvas_by_rows, &|jobs, work| eight.run(jobs, work));
             by_rows.apply_by_rows(&ops, &mut canvas_by_rows, &mut coded_by_rows, None, &|jobs, work| eight.run(jobs, work)).unwrap();
             assert!(canvas_sequential == canvas_by_rows && coded_sequential == coded_by_rows, "frame {frame}: row split changed the result");
@@ -1029,11 +1056,37 @@ mod tests {
         assert!(pushes > 0, "the scene must exercise the tile memory");
     }
 
+    /// 장마다 다시 그리는 타일이 화면만큼 넓으면 기억에 넣지 않고, 작은 창만큼이면 넣는다. 다른 프로필은 늘 넣는다.
+    #[test]
+    fn tiles_a_wide_video_passes_through_are_not_remembered() {
+        let (width, height) = (640, 640);
+        let threads = EncoderThreads::new(2);
+        let last_pushes = |profile, moving_rows: usize| {
+            let (mut search, mut bytes) = (StructureSearch::new(width, height, profile), Vec::new());
+            for frame in 0..3 {
+                let picture: Vec<u32> = (0..width * height).map(|at| texture(at % width, at / width, if at / width < moving_rows * 64 { frame } else { 99 })).collect();
+                assert!(search.propose(&picture, &threads, None));
+                let changed: Vec<bool> = search.proposals().iter().map(|p| p.changed).collect();
+                let macroblock_of = |k: usize| search.geometry.macroblock_of(k);
+                let drawn: Vec<usize> = (0..changed.len()).filter(|&k| changed[k]).map(macroblock_of).collect();
+                let frame = search.frame_mut();
+                frame.ops.iter_mut().zip(&changed).for_each(|(op, &changed)| *op = if changed { BlockOp::Code } else { BlockOp::Skip });
+                drawn.into_iter().for_each(|mb| frame.transform_macroblocks[mb] = true);
+                bytes.clear();
+                search.write(&mut bytes);
+            }
+            search.frame().push_tile.iter().filter(|&&pushed| pushed).count()
+        };
+        assert_eq!(last_pushes(ScreenCodecProfile::LargeBlock, 10), 0);
+        assert_eq!(last_pushes(ScreenCodecProfile::LargeBlock, 6), 60);
+        assert_eq!(last_pushes(ScreenCodecProfile::Video, 10), 100);
+    }
+
     #[test]
     fn structure_search_frequent_motion_vectors_lead_with_the_scroll() {
         let (width, height) = (256, 192);
         let threads = EncoderThreads::new(2);
-        let mut search = StructureSearch::new(width, height);
+        let mut search = StructureSearch::new(width, height, ScreenCodecProfile::Screen);
         let mut bytes = Vec::new();
         for frame in 0..2 {
             propose_and_write(&mut search, &scene(width, height, frame), &threads, &mut bytes);

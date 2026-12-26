@@ -503,7 +503,7 @@ impl PairedHost {
 
     /// `video_cursor` = 첫 `CaptureStart.cursor` 로 기대하는 값(§10-P — 제어 세션의 뷰어가 숨김을 청했으면 false).
     async fn session_comes_up_capturing(&mut self, viewer: ViewerGui, auto_approved: bool, agent_can_lock: bool, video_cursor: bool) -> (ViewerGui, FakeAgent, RemoteHostSession) {
-        let first_capture = NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: video_cursor, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false };
+        let first_capture = NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: video_cursor, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false };
         self.session_comes_up_starting(viewer, auto_approved, agent_can_lock, first_capture).await
     }
 
@@ -526,8 +526,8 @@ impl PairedHost {
         let request = self.approval_request().await;
         assert_eq!(self.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View, remember: false }).await, Ok(HostControlReply::Done));
         // 보기 전용 세션도 화면 코덱을 받는다 — 단 0 · boost 없이
-        // 제품 뷰어는 동영상 프로필의 이름(gsc2)도 알린다 — 화면 코덱을 먼저 청하는 실행에 실린다
-        let screen_capture = NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: true };
+        // 제품 뷰어는 동영상 · 큰 블록 프로필의 이름(gsc2 · gsc3)도 알린다 — 화면 코덱을 먼저 청하는 실행에 실린다
+        let screen_capture = NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: true, screen_codec_large_block: true };
         let (viewer, agent, _session) = self.session_comes_up_starting(viewer, false, false, screen_capture).await;
         (viewer, agent)
     }
@@ -969,7 +969,7 @@ async fn pause_then_resume_starts_a_new_run_with_its_own_header() {
     viewer.send(GuiToViewerNetMessage::Pause).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
     viewer.send(GuiToViewerNetMessage::Resume).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
     // 새 캡쳐 자식의 출력 = 새 실행: 머리(새 run_id)와 키프레임부터 다시 온다
     agent.send_capture_output(FLV_FIXTURE).await;
     let (second, frames) = viewer.video_run(8).await;
@@ -1072,7 +1072,7 @@ async fn a_screen_codec_run_is_pulled_by_the_viewer_and_video_mode_falls_back_to
     // 다음 번호를 받는다
     viewer.send(GuiToViewerNetMessage::ScreenProfile { profile: RemoteScreenProfile::TextFirst, h264_fallback: true }).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: true, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: true, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
     agent.send_capture_output(FLV_FIXTURE).await;
     let (h264, got) = viewer.video_run(8).await;
     assert_eq!((h264.run_id, h264.width, h264.height, h264.screen.is_none()), (2, 320, 240, true));
@@ -1083,26 +1083,32 @@ async fn a_screen_codec_run_is_pulled_by_the_viewer_and_video_mode_falls_back_to
     // 끄면 다시 화면 코덱으로
     viewer.send(GuiToViewerNetMessage::ScreenProfile { profile: RemoteScreenProfile::TextFirst, h264_fallback: false }).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: true }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: true, screen_codec_large_block: true }));
 
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
-/// 동영상 프로필(gsc2): 그 이름을 알린 제품 뷰어는 그 실행을 받고, 이름이 실행 머리에서 나온다. 그 이름을 모르는 뷰어(gsc1 만 알린 v0.29.0)에게는
-/// 어떤 [화면] 단계에서도 도우미에 청하지 않고(`screenCodecVideo` 없음 — gsc2 로 얼린 단계를 고른 때도), 도우미가 내더라도 호스트가 버린다 —
-/// 뒤이은 gsc1 실행은 그대로 간다.
+/// 동영상 프로필(gsc2) · 큰 블록 프로필(gsc3): 그 이름을 알린 제품 뷰어는 그 실행을 받고, 이름이 실행 머리에서 나온다. 그 이름을 모르는 뷰어(gsc1 만
+/// 알린 v0.29.0, gsc2 까지 알린 v0.30.0)에게는 어떤 [화면] 단계에서도 도우미에 청하지 않고(`screenCodecVideo` · `screenCodecLargeBlock` 없음),
+/// 도우미가 내더라도 호스트가 버린다 — 뒤이은 gsc1 실행은 그대로 간다.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_gsc2_run_goes_only_to_a_viewer_that_announced_it() {
-    use gpv_screen_codec::{ScreenCodecProfile, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME};
-    let mut paired = PairedHost::start("screen-codec-gsc2", false).await;
+async fn a_profile_run_goes_only_to_a_viewer_that_announced_it() {
+    use gpv_screen_codec::{ScreenCodecProfile, SCREEN_CODEC_LARGE_BLOCK_NAME, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME};
+    the_profile_run_goes_only_to_a_viewer_that_announced_it("screen-codec-gsc2", ScreenCodecProfile::Video, SCREEN_CODEC_VIDEO_NAME, &[SCREEN_CODEC_NAME]).await;
+    the_profile_run_goes_only_to_a_viewer_that_announced_it("screen-codec-gsc3", ScreenCodecProfile::LargeBlock, SCREEN_CODEC_LARGE_BLOCK_NAME, &[SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME]).await;
+}
+
+/// `older` = 이 이름을 모르는 뷰어가 알리는 이름들.
+async fn the_profile_run_goes_only_to_a_viewer_that_announced_it(test_name: &str, profile: gpv_screen_codec::ScreenCodecProfile, name: &str, older: &[&str]) {
+    let mut paired = PairedHost::start(test_name, false).await;
     let (mut viewer, mut agent) = paired.screen_codec_session().await;
-    let (output, stream_header, frames) = screen_codec_capture_output_of(ScreenCodecProfile::Video, 320, 240, 2);
+    let (output, stream_header, frames) = screen_codec_capture_output_of(profile, 320, 240, 2);
     agent.send_capture_output(&output).await;
     let (header, got) = viewer.video_run(2).await;
     let screen = header.screen.expect("a screen codec run");
-    assert_eq!((screen.codec.as_str(), screen.stream_header_bytes().unwrap()), (SCREEN_CODEC_VIDEO_NAME, stream_header));
+    assert_eq!((screen.codec.as_str(), screen.stream_header_bytes().unwrap()), (name, stream_header));
     assert_eq!(got, frames);
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
@@ -1115,27 +1121,38 @@ async fn the_gsc2_run_goes_only_to_a_viewer_that_announced_it() {
         max_height: 2160,
         want_files: false,
         hide_video_cursor: false,
-        screen_codecs: vec![SCREEN_CODEC_NAME.to_string()],
+        screen_codecs: older.iter().map(|name| name.to_string()).collect(),
         video_mode: false,
         screen_codec_views: true,
-        // 동영상 부드럽게 — 프로필 Video 로 얼린 단계
-        screen_profile: Some(RemoteScreenProfile::VideoSmooth),
+        screen_profile: Some(RemoteScreenProfile::SlowLink),
     };
-    let gsc1_only = |screen_profile| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile, screen_codec_video: false };
+    let without_the_profile = |screen_profile| NetToAgentMessage::CaptureStart {
+        display_id: FAKE_DISPLAY_ID,
+        rung: 0,
+        max_width: 3840,
+        max_height: 2160,
+        boost: false,
+        cursor: true,
+        screen_codec: true,
+        screen_codec_last: false,
+        screen_profile,
+        screen_codec_video: older.contains(&gpv_screen_codec::SCREEN_CODEC_VIDEO_NAME),
+        screen_codec_large_block: false,
+    };
     let displays = vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
     let (mut raw, first_capture) = RawSession::start_sending(&mut paired, RemoteApprovalDecision::View, &hello, displays).await;
-    assert_eq!(first_capture, Some(gsc1_only(RemoteScreenProfile::VideoSmooth)));
+    assert_eq!(first_capture, Some(without_the_profile(RemoteScreenProfile::SlowLink)));
     raw.agent.send_capture_output(&output).await;
     let dropped = tokio::time::timeout(Duration::from_millis(1_500), raw.conn.accept_uni()).await;
-    assert!(dropped.is_err(), "a gsc2 run reached a viewer that only knows gsc1");
+    assert!(dropped.is_err(), "a {name} run reached a viewer that only knows {older:?}");
     let (gsc1, _, _) = screen_codec_capture_output(320, 240, 2);
     raw.agent.send_capture_output(&gsc1).await;
     within("the gsc1 run to reach the viewer", raw.conn.accept_uni()).await.unwrap();
-    // 나머지 단계에서도 gsc2 를 청하지 않는다
-    for step in [RemoteScreenProfile::TextFirst, RemoteScreenProfile::VideoSharp, RemoteScreenProfile::SlowLink, RemoteScreenProfile::VideoSmooth] {
+    // 나머지 단계에서도 그 프로필을 청하지 않는다
+    for step in [RemoteScreenProfile::TextFirst, RemoteScreenProfile::VideoSharp, RemoteScreenProfile::VideoSmooth, RemoteScreenProfile::SlowLink] {
         write_control_message(&mut raw.control_tx, &ViewerToHostMessage::VideoMode { on: false, screen_profile: Some(step) }).await.unwrap();
         assert_eq!(raw.agent.next().await, Some(NetToAgentMessage::CaptureStop), "{step:?}");
-        assert_eq!(raw.agent.next().await, Some(gsc1_only(step)), "{step:?}");
+        assert_eq!(raw.agent.next().await, Some(without_the_profile(step)), "{step:?}");
     }
     raw.end().await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
@@ -1192,7 +1209,7 @@ async fn a_screen_reset_waits_until_the_reset_frame_on_its_way_is_drawn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_whose_agent_fell_back_to_h264_stops_asking_for_the_screen_codec() {
     let mut paired = PairedHost::start("screen-codec-fallback", false).await;
-    let capture = |screen_codec| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: screen_codec };
+    let capture = |screen_codec| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: screen_codec, screen_codec_large_block: screen_codec };
     let (mut viewer, mut agent) = paired.screen_codec_session().await;
     agent.send_capture_output(FLV_FIXTURE).await;
     let (header, _) = viewer.video_run(8).await;
@@ -1226,7 +1243,7 @@ async fn a_viewer_that_did_not_announce_the_screen_codec_only_ever_gets_h264() {
     viewer.send(GuiToViewerNetMessage::Pause).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
     viewer.send(GuiToViewerNetMessage::Resume).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
@@ -1239,7 +1256,7 @@ async fn a_viewer_that_did_not_announce_the_screen_codec_only_ever_gets_h264() {
 async fn video_mode_on_a_host_without_h264_keeps_the_screen_on_the_screen_codec() {
     use gpv_remote_core::wire::SCREEN_FRAMES_IN_FLIGHT_MAX;
     let mut paired = PairedHost::start("video-mode-no-h264", false).await;
-    let main_start = |screen_codec, screen_codec_last| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: screen_codec };
+    let main_start = |screen_codec, screen_codec_last| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: screen_codec, screen_codec_large_block: screen_codec };
     let view_start = |screen_codec, screen_codec_last| NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 3, rung: 0, max_width: 3840, max_height: 2160, screen_codec, screen_codec_last, screen_profile: RemoteScreenProfile::TextFirst };
     let (mut viewer, mut agent) = paired.screen_codec_session().await;
     let (output, _, frames) = screen_codec_capture_output(320, 240, 2);
@@ -1287,7 +1304,7 @@ async fn video_mode_on_a_host_without_h264_keeps_the_screen_on_the_screen_codec(
     // 안전망(동영상 모드)이 켜진 채라도 [화면] 단계가 바뀌면 두 화면 모두 그 단계로 다시 띄운다 — 어느 쪽이든 화면 코덱이다
     viewer.send(GuiToViewerNetMessage::ScreenProfile { profile: RemoteScreenProfile::VideoSmooth, h264_fallback: true }).await;
     let messages = next_agent_messages(&mut agent, 4).await;
-    let main_smooth = NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSmooth, screen_codec_video: true };
+    let main_smooth = NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSmooth, screen_codec_video: true, screen_codec_large_block: true };
     let view_smooth = NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 3, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSmooth };
     assert!(stops_before_start(&messages, &NetToAgentMessage::CaptureStop, &main_smooth), "{messages:?}");
     assert!(stops_before_start(&messages, &NetToAgentMessage::ViewCaptureStop { view: 1 }, &view_smooth), "{messages:?}");
@@ -1359,7 +1376,7 @@ async fn an_extra_view_gets_the_screen_codec_and_is_pulled_on_its_own() {
     assert!(waited >= Duration::from_millis(HOST_SCREEN_RESET_MIN_INTERVAL_MS - 100), "보조 화면의 두 번째 초기화가 {waited:?} 만에 갔다");
 
     // [동영상 모드]는 세션의 모든 화면에 — 켜면 둘 다 H.264 먼저(화면 코덱은 마지막 후보), 끄면 둘 다 화면 코덱으로 다시 띄운다
-    let main_start = |screen_codec, screen_codec_last| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: screen_codec };
+    let main_start = |screen_codec, screen_codec_last| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: screen_codec, screen_codec_large_block: screen_codec };
     let view_start_video_mode = NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 3, rung: 0, max_width: 3840, max_height: 2160, screen_codec: false, screen_codec_last: true, screen_profile: RemoteScreenProfile::TextFirst };
     for on in [true, false] {
         viewer.send(GuiToViewerNetMessage::ScreenProfile { profile: RemoteScreenProfile::TextFirst, h264_fallback: on }).await;
@@ -1394,7 +1411,7 @@ async fn an_extra_view_gets_the_screen_codec_and_is_pulled_on_its_own() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_screen_profile_restarts_the_screen_codec_run_and_reaches_extra_views() {
     let mut paired = PairedHost::start("screen-profile", false).await;
-    let main_start = |screen_codec, screen_codec_last, screen_profile| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last, screen_profile, screen_codec_video: screen_codec };
+    let main_start = |screen_codec, screen_codec_last, screen_profile| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last, screen_profile, screen_codec_video: screen_codec, screen_codec_large_block: screen_codec };
     let view_start = |screen_codec, screen_codec_last, screen_profile| NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 3, rung: 0, max_width: 3840, max_height: 2160, screen_codec, screen_codec_last, screen_profile };
     let view_stop = NetToAgentMessage::ViewCaptureStop { view: 1 };
     let start = GuiToViewerNetMessage::Start {
@@ -1462,7 +1479,7 @@ async fn a_viewer_without_screen_profiles_keeps_the_old_video_mode_and_unknown_p
         screen_codec_views: true,
         screen_profile: None,
     };
-    let main_start = |screen_codec, screen_codec_last| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false };
+    let main_start = |screen_codec, screen_codec_last| NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false };
     let displays = vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
     let (mut raw, first_capture) = RawSession::start_sending(&mut paired, RemoteApprovalDecision::View, &hello, displays).await;
     assert_eq!(first_capture, Some(main_start(true, false)));
@@ -1499,7 +1516,7 @@ async fn a_viewer_that_did_not_announce_views_gets_h264_on_its_extra_views() {
     };
     let displays = vec![RemoteDisplay { id: 3, width: 1280, height: 1024, primary: false, modes: Vec::new() }, RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
     let (mut raw, first_capture) = RawSession::start_sending(&mut paired, RemoteApprovalDecision::View, &hello, displays).await;
-    assert_eq!(first_capture, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+    assert_eq!(first_capture, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
     write_control_message(&mut raw.control_tx, &ViewerToHostMessage::OpenView { view: 1, display_id: 3 }).await.unwrap();
     assert_eq!(raw.agent.next().await, Some(NetToAgentMessage::ViewCaptureStart { view: 1, display_id: 3, rung: 0, max_width: 3840, max_height: 2160, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst }));
     raw.end().await;
@@ -1529,7 +1546,7 @@ async fn a_v029_or_v028_viewer_connects_and_hears_the_hosts_own_minor_and_app() 
         };
         let (raw, first_capture) = RawSession::start_sending(&mut paired, RemoteApprovalDecision::View, &hello, displays.clone()).await;
         assert_eq!(raw.host_version, (REMOTE_WIRE_MINOR, Some(APP_VERSION.to_string())));
-        assert_eq!(first_capture, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+        assert_eq!(first_capture, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
         raw.end().await;
     }
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
@@ -1607,7 +1624,7 @@ async fn a_monitor_change_reaches_the_viewer_and_the_next_runs_carry_the_new_dis
     viewer.send(GuiToViewerNetMessage::Pause).await;
     assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStop));
     viewer.send(GuiToViewerNetMessage::Resume).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
 
     viewer.send(GuiToViewerNetMessage::Stop).await;
     agent.finish_session(RemoteSessionEndReason::ViewerLeft).await;
@@ -1849,7 +1866,7 @@ async fn a_second_device_is_told_busy_and_a_waiting_viewer_can_leave() {
     agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
     assert!(matches!(laptop.next_state().await, RemoteViewerLinkState::Connected { permission: RemotePermission::View, .. }));
     // 디스플레이 목록이 비어 있으면 0번으로 시작한다
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
 
     // 세션이 있는 동안 온 다른 기기는 busy — 승인 창도 뜨지 않는다
     let mut desk = ViewerGui::connect(&paired.viewer_key_file, &paired.host_address, RemotePermission::View).await;
@@ -2043,7 +2060,7 @@ async fn a_view_only_session_gets_no_cursor_shape_on_the_wire() {
 }
 
 fn capture_start_with_cursor(cursor: bool) -> Option<NetToAgentMessage> {
-    Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false })
+    Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false })
 }
 
 /// 원격 도입 설계서 §10-P: 제어 세션의 "원격 모양" 뷰어는 첫 캡처부터 커서 없는 영상을 받고, 도중에 바꾸면 새 값으로 다시 띄우고,
@@ -2114,7 +2131,7 @@ async fn a_viewer_that_grants_no_video_stream_does_not_jam_the_video_queue() {
     let mut agent = FakeAgent::launched(&mut paired.agents).await;
     assert!(matches!(agent.next().await, Some(NetToAgentMessage::SessionStart { .. })));
     agent.send(AgentToNetMessage::Displays { displays: vec![], capture_display_id: None }).await;
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1280, max_height: 4320, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1280, max_height: 4320, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
 
     // 캡쳐 자식이 죽고 다시 뜨기를 되풀이한다(도우미의 감독 루프). 실행마다 머리 1 + 프레임 8 이 송신 대기에 선다 —
     // 20회면 180개로 대기 120칸을 넘는다
@@ -3361,7 +3378,7 @@ async fn logon_session_up(label: &str, displays: bool) -> LogonSessionUp {
         connected == RemoteViewerLinkState::Connected { minor: REMOTE_WIRE_MINOR, app: Some(APP_VERSION.into()), permission: RemotePermission::Control, host_os: RemoteOs::current(), displays, notices: logon_screen, files: false, auto_approved: true, can_lock: false },
         "{connected:?}"
     );
-    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false }));
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
     LogonSessionUp { service, viewer, agent, viewer_id, _relay: relay, _dir: dir }
 }
 

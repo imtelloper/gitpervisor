@@ -207,6 +207,9 @@ pub enum NetToAgentMessage {
         /// false 면 이 필드 전과 JSON 이 같다.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         screen_codec_video: bool,
+        /// 뷰어가 큰 블록 프로필의 이름(`gpv_screen_codec::SCREEN_CODEC_LARGE_BLOCK_NAME`)도 알렸다 — `screen_codec_video` 와 같은 규칙이다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        screen_codec_large_block: bool,
     },
     CaptureStop,
     /// 뷰어의 `ScreenRequest` · `ViewScreenRequest`(`wire`) — net 이 지금 실행의 것인지와 `SCREEN_FRAMES_IN_FLIGHT_MAX` 를 본 것.
@@ -658,43 +661,48 @@ mod tests {
         assert_eq!(&frame[5..], br#"{"type":"SessionStart","label":"desk","permission":"control","unattended":false}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(start));
 
-        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false };
+        let capture = NetToAgentMessage::CaptureStart { display_id: 1, rung: 2, max_width: 2560, max_height: 1440, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false };
         let frame = encode_local_json_frame(&capture).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":1,"rung":2,"maxWidth":2560,"maxHeight":1440}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(capture));
         // 상자를 싣기 전의 net 이 보낸 모양은 기본 상자로 읽는다(boost 도 없으면 false, cursor 가 없으면 그린다)
         assert_eq!(
             decode_local_json_body::<NetToAgentMessage>(br#"{"type":"CaptureStart","displayId":0,"rung":1}"#),
-            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false })
+            Ok(NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false })
         );
-        let boosted = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: true, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false };
+        let boosted = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: true, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false };
         let frame = encode_local_json_frame(&boosted).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"boost":true}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(boosted));
         // 영상에 커서를 그리지 않는 실행(§10-P)만 싣는다
-        let no_cursor = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: false, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false };
+        let no_cursor = NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: false, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false };
         let frame = encode_local_json_frame(&no_cursor).unwrap();
         assert_eq!(&frame[5..], br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"cursor":false}"#);
         assert_eq!(decode_local_json_body::<NetToAgentMessage>(&frame[5..]), Ok(no_cursor));
         // 화면 코덱은 켜진 실행만 싣는다 — 도우미 쪽 요청 · 초기화는 실행 번호 없이 간다(net 이 지금 실행의 것만 넘긴다)
         let screen_messages = [
             (
-                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false },
+                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true}"#[..],
             ),
             (
-                NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: false, screen_codec_last: true, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false },
+                NetToAgentMessage::CaptureStart { display_id: 0, rung: 1, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: false, screen_codec_last: true, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":1,"maxWidth":1920,"maxHeight":1080,"screenCodecLast":true}"#[..],
             ),
             // [화면] 단계는 글자 우선이 아닐 때만 싣는다 — 글자 우선은 이 필드 전과 JSON 이 같다(위)
             (
-                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::SlowLink, screen_codec_video: false },
+                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::SlowLink, screen_codec_video: false, screen_codec_large_block: false },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true,"screenProfile":"slowLink"}"#[..],
             ),
             // gsc2 를 아는 뷰어 — 켜진 때만 싣는다
             (
-                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSharp, screen_codec_video: true },
+                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSharp, screen_codec_video: true, screen_codec_large_block: false },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true,"screenProfile":"videoSharp","screenCodecVideo":true}"#[..],
+            ),
+            // gsc3 도 아는 뷰어
+            (
+                NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::SlowLink, screen_codec_video: true, screen_codec_large_block: true },
+                &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true,"screenProfile":"slowLink","screenCodecVideo":true,"screenCodecLargeBlock":true}"#[..],
             ),
             (NetToAgentMessage::ScreenRequest { view: 0, drawn: 4, up_to: 7, viewer_ms: 12 }, br#"{"type":"ScreenRequest","drawn":4,"upTo":7,"viewerMs":12}"#),
             (NetToAgentMessage::ScreenReset { view: 0 }, br#"{"type":"ScreenReset"}"#),

@@ -34,8 +34,10 @@ const NATIVE_CAPTURE_COLUMNS_MAX: usize = 4;
 const NATIVE_CAPTURE_WINDOW_EXTRA_ARG: &str = "--window-extra";
 /// `--window-extra` 의 상한 — 단계 표(`capture_args::screen_profile_capture`)의 값보다 넉넉하지만 SYSTEM 캡쳐 자식에 닿는 인자라 묶는다.
 const NATIVE_CAPTURE_WINDOW_EXTRA_MAX: u32 = 3;
-/// gsc 스트림의 프로필(`NativeCaptureArgs::codec_profile`). 값은 `video` 하나다 — 화면 프로필은 싣지 않는 값이라 받으면 정규형이 둘이 된다.
+/// gsc 스트림의 프로필(`NativeCaptureArgs::codec_profile`).
 const NATIVE_CAPTURE_CODEC_PROFILE_ARG: &str = "--codec-profile";
+/// 그 값. 화면 프로필은 싣지 않는 값이라 없다 — 받으면 정규형이 둘이 된다.
+const NATIVE_CAPTURE_CODEC_PROFILES: [(&str, ScreenCodecProfile); 2] = [("video", ScreenCodecProfile::Video), ("large-block", ScreenCodecProfile::LargeBlock)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeCaptureSource {
@@ -104,8 +106,8 @@ pub(crate) struct NativeCaptureArgs {
     /// 정한 그대로다. 0 이면 싣지 않는다(글자 우선의 인자가 이 필드 전과 같다).
     /// `threads` 와 같은 규칙으로 파서 · `to_child_args` 와 같이 고친다.
     pub(crate) window_extra: u32,
-    /// gsc 스트림의 프로필(`--codec-profile video`) — 화면 프로필(gsc1)이면 싣지 않는다(인자가 이 필드 전과 같다). 동영상 프로필은 [화면] 단계가
-    /// 정한다(`capture_args::screen_codec_profile_for_step`). `threads` 와 같은 규칙으로 파서 ·
+    /// gsc 스트림의 프로필(`--codec-profile video|large-block`) — 화면 프로필(gsc1)이면 싣지 않는다(인자가 이 필드 전과 같다). 나머지 둘은 [화면]
+    /// 단계가 정한다(`capture_args::screen_codec_profile_for_step`). `threads` 와 같은 규칙으로 파서 ·
     /// `to_child_args` 와 같이 고친다.
     pub(crate) codec_profile: ScreenCodecProfile,
 }
@@ -144,8 +146,8 @@ impl NativeCaptureArgs {
         if self.window_extra > 0 {
             args.extend([NATIVE_CAPTURE_WINDOW_EXTRA_ARG.to_string(), self.window_extra.to_string()]);
         }
-        if self.codec_profile != ScreenCodecProfile::Screen {
-            args.extend([NATIVE_CAPTURE_CODEC_PROFILE_ARG.to_string(), "video".to_string()]);
+        if let Some((value, _)) = NATIVE_CAPTURE_CODEC_PROFILES.iter().find(|(_, profile)| *profile == self.codec_profile) {
+            args.extend([NATIVE_CAPTURE_CODEC_PROFILE_ARG.to_string(), value.to_string()]);
         }
         // 그리는 실행은 이 필드 전과 인자가 같다
         if self.no_cursor {
@@ -218,7 +220,7 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
             NATIVE_CAPTURE_COLUMNS_ARG => columns.replace(value.parse::<usize>().ok().filter(|n| (1..=NATIVE_CAPTURE_COLUMNS_MAX).contains(n)).ok_or_else(invalid)?).is_some(),
             // 0 은 싣지 않는 값이다 — 받으면 정규형이 둘이 된다
             NATIVE_CAPTURE_WINDOW_EXTRA_ARG => window_extra.replace(value.parse::<u32>().ok().filter(|n| (1..=NATIVE_CAPTURE_WINDOW_EXTRA_MAX).contains(n)).ok_or_else(invalid)?).is_some(),
-            NATIVE_CAPTURE_CODEC_PROFILE_ARG => codec_profile.replace(if value == "video" { ScreenCodecProfile::Video } else { return Err(invalid()) }).is_some(),
+            NATIVE_CAPTURE_CODEC_PROFILE_ARG => codec_profile.replace(NATIVE_CAPTURE_CODEC_PROFILES.iter().find(|(name, _)| name == value).ok_or_else(invalid)?.1).is_some(),
             _ => return Err(format!("unknown argument: {flag}")),
         };
         if already {
@@ -1019,12 +1021,16 @@ mod tests {
         for extra in ["0", "4", "-1", "x"] {
             assert_eq!(refused(&[gsc.clone(), args(&format!("--window-extra {extra}"))].concat()), format!("--window-extra {extra:?} is not valid"));
         }
-        // 스트림 프로필도 gsc 만 · 값은 video 하나(화면 프로필은 싣지 않는 값) · 한 번
+        // 스트림 프로필도 gsc 만 · 값은 둘(화면 프로필은 싣지 않는 값) · 한 번
         assert_eq!(refused(&[line_with("", ""), args("--codec-profile video")].concat()), "--codec-profile is only for the gsc encoder");
-        assert_eq!(parse_native_capture_args(&[gsc.clone(), args("--codec-profile video")].concat()).map(|parsed| parsed.codec_profile), Ok(ScreenCodecProfile::Video));
+        for (value, profile) in [("video", ScreenCodecProfile::Video), ("large-block", ScreenCodecProfile::LargeBlock)] {
+            let line = [gsc.clone(), args(&format!("--codec-profile {value}"))].concat();
+            let parsed = parse_native_capture_args(&line).unwrap();
+            assert_eq!((parsed.codec_profile, &parsed.to_child_args()[1..]), (profile, &line[..]));
+        }
         assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.codec_profile), Ok(ScreenCodecProfile::Screen));
         assert_eq!(refused(&[gsc.clone(), args("--codec-profile video --codec-profile video")].concat()), "--codec-profile was given twice");
-        for profile in ["screen", "Video", "1", "gsc2"] {
+        for profile in ["screen", "Video", "1", "gsc2", "gsc3", "largeBlock"] {
             assert_eq!(refused(&[gsc.clone(), args(&format!("--codec-profile {profile}"))].concat()), format!("--codec-profile {profile:?} is not valid"));
         }
         // 0 · 1 · 2 는 표준 입출력이다 — 그것을 PipeWire 연결로 읽으면 프레임 스트림이 깨진다
@@ -1244,8 +1250,8 @@ mod tests {
 
     /// 얼린 계약: 진짜 캡쳐 길은 스트림 프로필을 [화면] 단계 함수(`capture_args::screen_codec_profile_for_step`) 하나로만 정하고, 측정용 프로필
     /// 강제(환경 변수)는 가짜 도우미 빌드에만 있다. 도우미 소스(시험 모듈 · 시험 전용 파일 밖)에서 `ScreenCodecProfile::Video` 는 그 함수와 캡쳐 자식이
-    /// `--codec-profile video` 를 읽는 자리(SYSTEM 캡쳐 중계가 그 인자를 받아야 하므로 모든 빌드에 있다) 둘뿐이고, 인자 이름 문자열도 이 파일의
-    /// 상수 하나뿐이며(문자열로 인자를 이어 붙이는 길도 막는다), 환경 변수 이름은 가짜 도우미 전용 모듈 밖에 없고, 그 모듈의 강제 함수를 부르는 줄은
+    /// `--codec-profile` 의 값을 읽는 표(SYSTEM 캡쳐 중계가 그 인자를 받아야 하므로 모든 빌드에 있다) 둘뿐이고(큰 블록 프로필은 그 밖에 단계의 모양이
+    /// 읽는다), 인자 이름 문자열도 이 파일의 상수 하나뿐이며(문자열로 인자를 이어 붙이는 길도 막는다), 환경 변수 이름은 가짜 도우미 전용 모듈 밖에 없고, 그 모듈의 강제 함수를 부르는 줄은
     /// 바로 윗줄이 fake-agent 의 cfg 다. 기본 피처에서도 돌도록 이 모듈에 둔다.
     #[test]
     fn the_real_capture_path_takes_its_profile_from_the_screen_step_alone() {
@@ -1256,24 +1262,28 @@ mod tests {
         assert_eq!(gate("capture_corpus"), Some("#[cfg(feature = \"fake-agent\")]"));
         assert_eq!(gate("screen_codec_vector_export"), Some("#[cfg(test)]"));
         // 조각으로 둔다 — 이 시험 모듈은 세지 않지만 이름이 통째로 검색에 걸리지 않게
-        let video = ["ScreenCodecProfile", "Video"].join("::");
+        let [video, large_block] = ["Video", "LargeBlock"].map(|profile| ["ScreenCodecProfile", profile].join("::"));
         let forcer = ["fake_forced_screen_codec_profile", "("].concat();
         let step_function = ["screen_codec_profile_for_step", "("].concat();
         let switch = ["GPV_REMOTE_FAKE_", "SCREEN_CODEC_PROFILE"].concat();
         let argument = ["\"--codec", "-profile\""].concat();
-        // 단계 함수의 둘째 입력(뷰어가 gsc2 를 알렸는가)은 `CaptureStart.screen_codec_video` 그대로만 흐른다 — 다른 이름의 환경 변수 · 값이
-        // 섞이면(`|| …` · 덮어쓰기 · 지역 변수로 갈아 끼우기) 아래 모양 밖이라 빨개진다
-        let field = ["viewer_accepts", "_video"].concat();
-        let field_shapes = [
-            format!("{field}: bool"),
-            format!("{field}: screen_codec_video }}"),
-            format!("{field}: false }}"),
-            format!("{field});"),
-            format!("{field} && SCREEN_CODEC_VIDEO_STEPS.contains(&profile)"),
-        ];
-        let step_call = format!("let codec_profile = {step_function}screen_codec.profile, screen_codec.{field});");
-        let mut field_sites = Vec::new();
-        let (mut video_sites, mut argument_sites, mut switch_sites, mut step_calls, mut forcer_sites) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
+        // 단계 함수의 나머지 입력(뷰어가 gsc2 · gsc3 을 알렸는가)은 `CaptureStart.screen_codec_video` · `screen_codec_large_block` 그대로만 흐른다 — 다른
+        // 이름의 환경 변수 · 값이 섞이면(`|| …` · 덮어쓰기 · 지역 변수로 갈아 끼우기) 아래 모양 밖이라 빨개진다
+        let fields = [("video", "VIDEO"), ("large_block", "LARGE_BLOCK")].map(|(name, steps)| {
+            let field = ["viewer_accepts", "_", name].concat();
+            let shapes = [
+                format!("{field}: bool"),
+                format!("{field}: screen_codec_{name}"),
+                format!("{field}: false"),
+                format!("{field});"),
+                format!("{field}, screen_codec.viewer_accepts_"),
+                format!("{field} && SCREEN_CODEC_{steps}_STEPS.contains(&profile)"),
+            ];
+            (field, shapes)
+        });
+        let step_call = format!("let codec_profile = {step_function}screen_codec.profile, screen_codec.{}, screen_codec.{});", fields[0].0, fields[1].0);
+        let mut field_sites = [Vec::new(), Vec::new()];
+        let (mut video_sites, mut large_block_sites, mut argument_sites, mut switch_sites, mut step_calls, mut forcer_sites) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
         for entry in std::fs::read_dir(&src).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -1292,6 +1302,9 @@ mod tests {
                 if line.contains(&video) {
                     video_sites.push(site.clone());
                 }
+                if line.contains(&large_block) {
+                    large_block_sites.push(site.clone());
+                }
                 if line.contains(&argument) {
                     argument_sites.push(site.clone());
                 }
@@ -1302,9 +1315,11 @@ mod tests {
                     assert_eq!(line.trim(), step_call, "{site} feeds the step function something other than the stored plan");
                     step_calls.push(site.clone());
                 }
-                for (at, _) in line.match_indices(&field) {
-                    assert!(field_shapes.iter().any(|shape| line[at..].starts_with(shape.as_str())), "{site} uses the viewer's gsc2 announcement in an unexpected way: {}", line.trim());
-                    field_sites.push(site.clone());
+                for ((field, shapes), sites) in fields.iter().zip(&mut field_sites) {
+                    for (at, _) in line.match_indices(field) {
+                        assert!(shapes.iter().any(|shape| line[at..].starts_with(shape.as_str())), "{site} uses the viewer's announcement in an unexpected way: {}", line.trim());
+                        sites.push(site.clone());
+                    }
                 }
                 if line.contains(&forcer) {
                     forcer_sites += 1;
@@ -1314,6 +1329,7 @@ mod tests {
         }
         video_sites.sort();
         assert_eq!(video_sites.iter().map(|site| site.split(':').next().unwrap()).collect::<Vec<_>>(), ["capture_args.rs", "native_capture.rs"], "{video_sites:?}");
+        assert!(!large_block_sites.is_empty() && large_block_sites.iter().all(|site| ["capture_args.rs", "native_capture.rs"].contains(&site.split(':').next().unwrap())), "{large_block_sites:?}");
         assert!(switch_sites.is_empty(), "the measurement switch leaked out of the fake-agent module: {switch_sites:?}");
         assert!(include_str!("capture_corpus.rs").contains(&switch), "the switch moved — update this test");
         assert_eq!(step_calls.iter().map(|site| site.split(':').next().unwrap()).collect::<Vec<_>>(), ["session_guard.rs"], "{step_calls:?}");
@@ -1323,6 +1339,6 @@ mod tests {
         let definition = ["const NATIVE_CAPTURE_CODEC_PROFILE_ARG: &str = ", &argument, ";"].concat();
         assert_eq!(include_str!("native_capture.rs").lines().nth(argument_line.parse::<usize>().unwrap() - 1), Some(definition.as_str()));
         assert!(forcer_sites > 0, "nothing calls the measurement switch — update this test");
-        assert!(field_sites.len() >= 5, "the viewer's gsc2 announcement moved — update this test: {field_sites:?}");
+        assert!(field_sites.iter().all(|sites| sites.len() >= 5), "the viewer's announcement moved — update this test: {field_sites:?}");
     }
 }

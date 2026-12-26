@@ -187,7 +187,7 @@ fn transform_lambda(q: u8) -> f32 {
 }
 
 /// 표로 잰 블록 비트(문맥 없음). `kind` = 0 밝기 8x8, 2 16x16.
-fn estimated_block_bits(kind: usize, intra: bool, stats: &QuantizedBlockStats) -> f32 {
+pub(crate) fn estimated_block_bits(kind: usize, intra: bool, stats: &QuantizedBlockStats) -> f32 {
     let e = &ESTIMATED_BLOCK_BITS[kind * 2 + intra as usize];
     if stats.nonzero == 0 {
         e[0]
@@ -526,7 +526,7 @@ pub(crate) struct BundleQuote {
 
 impl BundleQuote {
     /// 변환 결정(비트 추정, x4 영역 SSE)의 비용.
-    fn transform_cost(&self, bits: u32, distortion: i64) -> f64 {
+    pub(crate) fn transform_cost(&self, bits: u32, distortion: i64) -> f64 {
         ((distortion + 8) >> 4) as f64 + self.transform_bit_cost * bits as f64 + self.transform_syntax_cost
     }
 

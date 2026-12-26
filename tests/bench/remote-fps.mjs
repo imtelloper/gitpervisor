@@ -29,9 +29,9 @@
 //                         Windows 소프트웨어 후보와 같은 크기 · fps · 상한 · 단, 시험 무늬면 단 없이 — 하드웨어 MFT 는 못 잰다(가짜 원본은 GPU 텍스처가
 //                         아니다). H.264 길은 H.264 를 걷어낼 때(M7)까지 남는다.
 //   --mode gsc|h264|both  옛 이름: gsc = textFirst, h264 = h264, both = textFirst,h264(기본). --profile 을 주면 무시한다.
-//   --codec-profile screen|video  주 화면 gsc 실행의 프로필 강제 — 가짜 도우미의 측정용 스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE,
+//   --codec-profile screen|video|large-block  주 화면 gsc 실행의 프로필 강제 — 가짜 도우미의 측정용 스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE,
 //                         remote/agent/src/capture_corpus.rs). 안 주면 [화면] 단계가 정한 그대로(capture_args.rs screen_codec_profile_for_step), screen = 모든
-//                         단계를 gsc1, video = 글자 우선이 아닌 단계(videoSharp · videoSmooth · slowLink)를 동영상 프로필(gsc2)로 — gsc2 로 얼리지 않은 단계를
+//                         단계를 gsc1, video · large-block = 글자 우선이 아닌 단계(videoSharp · videoSmooth · slowLink)를 gsc2 · gsc3 으로 — 얼리지 않은 단계를
 //                         다시 재려고. 표 · 결과 줄의 codec 이 실제로 그린 실행의 이름이다.
 //   --slow-link 1280x720:4:1   느린 회선 단계의 크기 : 기둥 하한 : 요청 창 보정을 바꿔 잰다(가짜 도우미의 측정용 스위치 — capture_corpus.rs).
 //   --coarsest 48         화질 눈금 제어의 가장 거친 값을 바꿔 잰다(〃).
@@ -84,6 +84,9 @@ const HOST_PRESETS = {
   p8e8: [...P_CORES, ...E_CORES.slice(0, 8)],
 };
 
+/** `--codec-profile` 의 값 → 그 강제로 뷰어가 그리는 코덱 이름. */
+const FORCED_CODECS = { screen: "gsc1", video: "gsc2", "large-block": "gsc3" };
+
 function parseArgs(argv) {
   const a = { scene: null, size: "1920x1080", tile: 1, sceneFps: 30, host: "p8", logical: null, physical: null, viewer: null, hostLoad: 0, link: "fast", mode: "both", profile: null, codecProfile: null, slowLink: null, coarsest: null, shot: null, seconds: 20, warmup: 5, build: false, check: false };
   for (let i = 0; i < argv.length; i++) {
@@ -111,7 +114,7 @@ function parseArgs(argv) {
     else if (k === "--check") a.check = true;
     else throw new Error(`모르는 인자 ${k}`);
   }
-  if (a.codecProfile !== null && a.codecProfile !== "screen" && a.codecProfile !== "video") throw new Error(`모르는 --codec-profile ${a.codecProfile}`);
+  if (a.codecProfile !== null && !(a.codecProfile in FORCED_CODECS)) throw new Error(`모르는 --codec-profile ${a.codecProfile}`);
   return a;
 }
 
@@ -523,11 +526,11 @@ async function runCell(a) {
           Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(e, ${J(profile)});
           e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
       }
-      // 강제하면 그 이름을 기다린다(capture_corpus.rs forced_screen_codec_profile — video 도 글자 우선에는 걸리지 않는다). 강제하지 않으면 어느 단계가
-      // gsc2 인지는 도우미의 표 한 줄이라 여기서 되풀이하지 않는다 — 화면 코덱이면 기다림을 끝내고, 그린 이름은 결과 줄의 codec 이 말한다
+      // 강제하면 그 이름을 기다린다(capture_corpus.rs forced_screen_codec_profile — 글자 우선에는 걸리지 않는다). 강제하지 않으면 어느 단계가
+      // 어느 코덱인지는 도우미의 표라 여기서 되풀이하지 않는다 — 화면 코덱이면 기다림을 끝내고, 그린 이름은 결과 줄의 codec 이 말한다
       const videoStep = profile === "videoSharp" || profile === "videoSmooth" || profile === "slowLink";
-      const codec = wantH264 ? "H.264" : a.codecProfile === "video" && videoStep ? "gsc2" : a.codecProfile !== null ? "gsc1" : null;
-      await poll(() => drain().then((d) => d.canvas?.codec), (c) => (codec === null ? c === "gsc1" || c === "gsc2" : c === codec), 120);
+      const codec = wantH264 ? "H.264" : a.codecProfile === null ? null : videoStep ? FORCED_CODECS[a.codecProfile] : "gsc1";
+      await poll(() => drain().then((d) => d.canvas?.codec), (c) => (codec === null ? Object.values(FORCED_CODECS).includes(c) : c === codec), 120);
       // 단계를 바꿨으면 그 단계의 새 실행이 떠야 한다(호스트의 다시 띄우기 관문 1초) — 옛 실행을 재지 않게 기록의 머리(뜬 시각 · fps)로 기다린다.
       // 바꾼 뒤에 떴어도 옛 단계일 수 있다(단계 동기화가 BUSY 로 다시 보내는 사이 도우미가 스스로 다시 띄움). 머리에 fps 가 없는 옛 도우미만 시각으로 본다
       if (profile !== applied) {

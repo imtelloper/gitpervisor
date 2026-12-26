@@ -60,7 +60,7 @@ for (const [file, guarded] of [
   writeFileSync(join(devCopy, file), source.replaceAll(DEV_GUARD, "true"));
 }
 mkdirSync(join(devCopy, "screen-codec-wasm"));
-for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) copyFileSync(join(LIB, "screen-codec-wasm", file), join(devCopy, "screen-codec-wasm", file));
+for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) copyFileSync(join(LIB, "screen-codec-wasm", file), join(devCopy, "screen-codec-wasm", file));
 let devImports = 0;
 /** 부를 때마다 새 모듈(모듈 전역 상태가 시험끼리 섞이지 않게). */
 const importDevCopy = (file: string) => import(`${pathToFileURL(join(devCopy, file)).href}?n=${++devImports}`);

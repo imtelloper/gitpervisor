@@ -55,18 +55,22 @@ const SCREEN_PROFILE_EXPECT = {
   videoSmooth: { fps: 60, budget: [1280, 720], columnsMin: 4 },
   slowLink: { fps: 20, budget: [768, 432], columnsMin: 2 },
 };
-// gsc2(동영상 프로필)로 보내는 [화면] 단계 — 도우미의 표 한 줄(capture_args.rs SCREEN_CODEC_VIDEO_STEPS)을 읽는다. 그 표를 바꿔도 이 스위트는
-// 고치지 않는다. 주 화면만이다 — 보조 화면 창은 어느 단계든 gsc1 이다.
-const GSC2_STEPS = (() => {
+// gsc3(큰 블록 프로필) · gsc2(동영상 프로필)로 보내는 [화면] 단계 — 도우미의 표 두 줄(capture_args.rs)을 읽는다. gsc3 표가 먼저다. 그 표를 바꿔도
+// 이 스위트는 고치지 않는다. 주 화면만이다 — 보조 화면 창은 어느 단계든 gsc1 이다.
+const screenCodecSteps = (name) => {
   const src = readFileSync(new URL("../../../src-tauri/remote/agent/src/capture_args.rs", import.meta.url), "utf8");
-  const table = src.match(/const SCREEN_CODEC_VIDEO_STEPS: &\[RemoteScreenProfile\] = &\[([^\]]*)\];/);
-  if (!table) throw new Error("capture_args.rs SCREEN_CODEC_VIDEO_STEPS not found — update this suite");
-  const steps = [...table[1].matchAll(/RemoteScreenProfile::(\w+)/g)].map((m) => m[1][0].toLowerCase() + m[1].slice(1));
-  // 표가 비면 prod 블록이 고를 단계가 없다 — undefined 로 엉뚱한 곳에서 깨지기 전에 까닭을 말한다
-  if (!steps.length) throw new Error("capture_args.rs SCREEN_CODEC_VIDEO_STEPS is empty — the prod block needs a gsc2 step, update this suite");
-  return steps;
-})();
-const mainScreenCodecOf = (profile) => (GSC2_STEPS.includes(profile) ? "gsc2" : "gsc1");
+  const table = src.match(new RegExp(`const ${name}: &\\[RemoteScreenProfile\\] = &\\[([^\\]]*)\\];`));
+  if (!table) throw new Error(`capture_args.rs ${name} not found — update this suite`);
+  return [...table[1].matchAll(/RemoteScreenProfile::(\w+)/g)].map((m) => m[1][0].toLowerCase() + m[1].slice(1));
+};
+// 어느 단계에도 켜지 않은 프로필의 앱 경로(Worker · WASM · CSP)는 측정용 강제를 걸고 돌려 본다: GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE=large-block(가짜 도우미가 동영상 단계를 모두 gsc3 으로 연다)
+const GSC3_FORCED = process.env.GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE === "large-block";
+const GSC3_STEPS = GSC3_FORCED ? ["videoSmooth", "videoSharp", "slowLink"] : screenCodecSteps("SCREEN_CODEC_LARGE_BLOCK_STEPS");
+const GSC2_STEPS = screenCodecSteps("SCREEN_CODEC_VIDEO_STEPS").filter((step) => !GSC3_STEPS.includes(step));
+// prod 블록이 고를 단계 — 프로필마다 하나씩. 하나도 없으면 undefined 로 엉뚱한 곳에서 깨지기 전에 까닭을 말한다
+const PROD_STEPS = [GSC2_STEPS[0], GSC3_STEPS[0]].filter(Boolean);
+if (!PROD_STEPS.length) throw new Error("capture_args.rs has no gsc2 or gsc3 step — the prod block needs one, update this suite");
+const mainScreenCodecOf = (profile) => (GSC3_STEPS.includes(profile) ? "gsc3" : GSC2_STEPS.includes(profile) ? "gsc2" : "gsc1");
 function screenProfileSize(profile) {
   const budget = SCREEN_PROFILE_EXPECT[profile].budget;
   if (!budget || FAKE_W * FAKE_H <= budget[0] * budget[1]) return `${FAKE_W}x${FAKE_H}`;
@@ -379,13 +383,14 @@ export async function run({ cdp: main, report: r, fix, port }) {
     }));
   const canvasVideoSize = (c = viewer, sel = '[data-gpv="remote-viewer-canvas"]') => dom(c, sel).then((d) => d?.data.videoSize ?? null);
   /** 단계를 고르고, 주 화면(+ 보조 창들)의 캡쳐 자식이 그 단계의 인자로 다시 떴는지 · 받은 영상의 크기와 코덱을 잰다 — 주 화면은 그 단계의
-   *  코덱(`mainScreenCodecOf` — gsc2 로 얼린 단계면 gsc2, 아니면 gsc1), 보조 창은 늘 gsc1. 그린 장이 있어야 data-codec 이 서고 화면이 계속 움직인다.
+   *  코덱(`mainScreenCodecOf`), 보조 창은 늘 gsc1. 그린 장이 있어야 data-codec 이 서고 화면이 계속 움직인다.
    *  `sizedColumns` = 원래 크기에서 크기로 고른 기둥 수(글자 우선 실행의 수). 다른 단계는 그 하한이다 — 줄인 크기(1080p 예산 이하)는 크기로
-   *  고르면 기둥 하나라 하한(동영상 4 · 느린 회선 2)이 이긴다(screen-codec screen_column_count). */
+   *  고르면 기둥 하나라 하한(동영상 4 · 느린 회선 2)이 이긴다(screen-codec screen_column_count). gsc3 은 늘 하나다. */
   const checkScreenProfilePick = async (tag, profile, sizedColumns, views = []) => {
     const before = screenCodecRuns().length;
     const picked = await pickProfile(profile);
-    const want = { ...SCREEN_PROFILE_EXPECT[profile], columns: profile === "textFirst" ? sizedColumns : SCREEN_PROFILE_EXPECT[profile].columnsMin, size: screenProfileSize(profile) };
+    const columns = profile === "textFirst" ? sizedColumns : mainScreenCodecOf(profile) === "gsc3" ? 1 : SCREEN_PROFILE_EXPECT[profile].columnsMin;
+    const want = { ...SCREEN_PROFILE_EXPECT[profile], columns, size: screenProfileSize(profile) };
     const matches = (run) => run.fps === want.fps && run.columns === want.columns && (want.size === null || run.size === want.size);
     // 주 화면과 보조 창마다 새 실행 하나씩 — 단계는 세션 단위라 같이 다시 뜬다
     const runs = await poll(() => screenCodecRuns().slice(before), (l) => l.length >= 1 + views.length && l.every(matches), 80, 250);
@@ -1199,10 +1204,10 @@ export async function run({ cdp: main, report: r, fix, port }) {
     await checkViewerWindowBoundary(prod ? "(prod) 뷰어 창 경계 " : "뷰어 창 경계 ");
 
     if (prod) {
-      // [화면] 고르기 — 훅 없이(DOM · 앱 로그) gsc2 로 얼린 단계를 고르고 글자 우선으로 되돌린다: 같은 Worker · WASM 이 CSP 아래에서 gsc2 를
-      // 그리고, 되돌리면 gsc1 이다(H.264 로 가지 않는다)
+      // [화면] 고르기 — 훅 없이(DOM · 앱 로그) gsc1 이 아닌 단계를 프로필마다 하나씩 고르고 글자 우선으로 되돌린다: 같은 Worker · WASM 이 CSP 아래에서
+      // 그것을 그리고, 되돌리면 gsc1 이다(H.264 로 가지 않는다)
       const sizedProd = screenCodecRuns()[0]?.columns ?? 1;
-      await checkScreenProfilePick("(prod · CSP 아래) ", GSC2_STEPS[0], sizedProd);
+      for (const profile of PROD_STEPS) await checkScreenProfilePick("(prod · CSP 아래) ", profile, sizedProd);
       await checkScreenProfilePick("(prod) ", "textFirst", sizedProd);
       // 보조 화면 창도 CSP 아래에서 gsc1 로 그린다 — 창 종류는 같아도 페이지(?remoteView=1)가 달라 Worker · WASM 을 따로 띄운다
       await checkExtraViewWindow("(prod · CSP 아래) ", { screenProfiles: false });
@@ -1444,7 +1449,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
       `버튼=${!!refreshShown} · 눌림=${refreshClicked} · ${J(afterRefresh.hashes)} · data-codec=${J(await canvasCodec())}`,
     );
     // [화면] 고르기 — 처음은 글자 우선이고 원래 크기다. 단계를 고르면 같은 세션의 캡쳐가 그 단계의 인자로 다시 뜨고(호스트가 캡쳐를 다시
-    // 띄운다), 주 화면은 그 단계의 자체 화면 코덱(gsc1 · gsc2)이다. 접속은 끊기지 않는다.
+    // 띄운다), 주 화면은 그 단계의 자체 화면 코덱(gsc1 · gsc2 · gsc3)이다. 접속은 끊기지 않는다.
     const profileStart = await poll(() => dom(viewer, PROFILE_SEL), (v) => !!v, 20, 250);
     const sizeStart = await poll(() => canvasVideoSize(), (v) => !!v, 20, 250);
     const sized = screenCodecRuns()[0]?.columns ?? null;
@@ -1453,11 +1458,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
       profileStart?.value === "textFirst" && profileStart.data.h264Fallback === "false" && sizeStart === `${FAKE_W}x${FAKE_H}` && (await canvasCodec()) === "gsc1" && (await profileAccented()) === false && sized !== null,
       `${J(profileStart && { value: profileStart.value, ...profileStart.data })} · data-video-size=${J(sizeStart)} · 첫 실행 ${J(screenCodecRuns()[0])}`,
     );
-    // gsc2 로 얼린 단계로 시작해 글자 우선으로 끝난다 — 단계마다 주 화면이 그 단계의 코덱(gsc2 · gsc1)으로 그려진다
-    const profileOrder = [...GSC2_STEPS, ...["videoSmooth", "videoSharp", "slowLink"].filter((p) => !GSC2_STEPS.includes(p)), "textFirst"];
+    // gsc1 이 아닌 단계로 시작해 글자 우선으로 끝난다 — 단계마다 주 화면이 그 단계의 코덱으로 그려진다
+    const notGsc1 = [...GSC2_STEPS, ...GSC3_STEPS];
+    const profileOrder = [...notGsc1, ...["videoSmooth", "videoSharp", "slowLink"].filter((p) => !notGsc1.includes(p)), "textFirst"];
     for (const profile of profileOrder) await checkScreenProfilePick("", profile, sized ?? 1);
     const refreshInVideo = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !!v, 20, 250);
-    r.check("동영상 단계를 지나도 [새로 고침]은 남는다(네 단계 모두 자체 화면 코덱 실행이다 — gsc1 · gsc2)", !!refreshInVideo, `[새로 고침]=${!!refreshInVideo}`);
+    r.check("동영상 단계를 지나도 [새로 고침]은 남는다(네 단계 모두 자체 화면 코덱 실행이다)", !!refreshInVideo, `[새로 고침]=${!!refreshInVideo}`);
 
     // H.264 안전망 — 화면 코덱이 거듭 실패했을 때 창이 보내는 커맨드를 직접 부른다(고르기에는 H.264 자리가 없다). 단계를 다시 고르면 gsc1 로 돌아온다.
     const fallbackSent = await callIn(viewer, "remote_viewer_screen_profile", { sessionId: await viewerSessionId(), profile: "textFirst", h264Fallback: true });

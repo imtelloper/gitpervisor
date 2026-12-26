@@ -4,6 +4,7 @@
 //! 시간(그 자리 직전 색, 직전 색 → 새 색 표). 평탄한 문맥에서는 JPEG-LS(ISO 14495-1, 1999; LOCO-I 1996) 식 런 모드로 길이를 보낸다.
 //! 후보가 다 틀리면 지금까지 나온 색을 담은 8갈래 나무(본 색)에서 고르거나, JPEG 2000(2000) RCT 로 바꾼 뒤 MED 예측(LOCO-I) 잔차를 보낸다.
 //! 본 색 나무의 갈림길 확률은 여러 문맥의 확률을 로지스틱 회귀로 섞은 것이다(로그 승산의 가중합, 가중치는 부호화하며 배운다). 정수 연산뿐이다.
+//! 큰 블록 프로필은 섞지 않고 갈림길마다 적응 확률 하나를 쓰고, 장을 띠로 나누지 않는다(띠 머리가 없다).
 //!
 //! 상태는 둘로 나뉜다. 내용 기억(예측 색 표 · 본 색 나무)은 화소 값만으로 정해지고, 적응 확률은 부호화하며 배운다.
 //! 부호화 블록이 많은 장은 가로 띠로 나눠 띠마다 범위 부호기를 따로 쓴다(JPEG(ISO 10918-1, 1992)의 재시작 구간과 같은 꼴).
@@ -15,6 +16,7 @@
 use crate::binary_range_coder::{bit_cost_in_256ths, AdaptiveBit, BinaryCoder, RangeDecoder, RangeEncoder};
 use crate::encoder_threads::EncoderThreads;
 use crate::structure_layer::{ContextVector, HISTORY_AGES};
+use crate::ScreenCodecProfile;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -328,7 +330,7 @@ impl ExactAdaptiveState {
     /// 초기화 장의 시작값: 고정 초기 표.
     fn new() -> ExactAdaptiveState {
         let mut state = ExactAdaptiveState::untrained();
-        crate::initial_probability_table::load_initial_probabilities(EXACT_INITIAL_PROBABILITIES, &mut state.tables_mut());
+        crate::initial_probability_table::load_initial_probabilities(EXACT_INITIAL_PROBABILITIES, crate::initial_probability_table::TRAINED_OBSERVATIONS, &mut state.tables_mut());
         state
     }
 
@@ -404,11 +406,13 @@ impl ExactAdaptiveState {
 struct ExactModel {
     content: ExactContentMemory,
     adaptive: ExactAdaptiveState,
+    /// 본 색 나무의 확률을 섞는다(큰 블록 프로필은 문맥 하나의 확률을 그대로 쓴다)
+    mixes: bool,
 }
 
 impl ExactModel {
-    fn new() -> ExactModel {
-        ExactModel { content: ExactContentMemory::new(), adaptive: ExactAdaptiveState::new() }
+    fn new(mixes: bool) -> ExactModel {
+        ExactModel { content: ExactContentMemory::new(), adaptive: ExactAdaptiveState::new(), mixes }
     }
 }
 
@@ -550,12 +554,23 @@ pub(crate) struct ExactLayer {
     band_models: Vec<ExactModel>,
     /// 부호기 전용: 초기화 장의 비트 추정에 쓰는 학습 전(반반) 확률. 처음 추정할 때 만든다.
     reset_estimate_state: std::sync::OnceLock<ExactAdaptiveState>,
+    /// 부호화 블록이 이만큼 이상인 장이 띠 머리를 싣는다 — 큰 블록 프로필은 늘 띠 하나라 닿지 않는 수다
+    banded_from: usize,
 }
 
 impl ExactLayer {
-    pub(crate) fn new(width: usize, height: usize) -> ExactLayer {
-        let reset_estimate_state = std::sync::OnceLock::new();
-        ExactLayer { width, height, model: ExactModel::new(), content_is_empty: true, band_start: None, band_models: Vec::new(), reset_estimate_state }
+    pub(crate) fn new(width: usize, height: usize, profile: ScreenCodecProfile) -> ExactLayer {
+        let large_block = profile == ScreenCodecProfile::LargeBlock;
+        ExactLayer {
+            width,
+            height,
+            model: ExactModel::new(!large_block),
+            content_is_empty: true,
+            band_start: None,
+            band_models: Vec::new(),
+            reset_estimate_state: std::sync::OnceLock::new(),
+            banded_from: if large_block { usize::MAX } else { EXACT_BANDED_MIN_BLOCKS },
+        }
     }
 
     /// 이 블록 지도로 부호화하면 띠 하나로, 스레드 없이 한 줄로 도는가 — 인코더가 이때만 다른 층과 동시에 돌린다.
@@ -578,7 +593,7 @@ impl ExactLayer {
         assert!(picture.len() == self.width * self.height && previous.fits(picture.len()));
         assert!(coded_blocks.len() == blocks_wide * (self.height / 8));
         let coded_count = coded_blocks.iter().filter(|&&coded| coded).count();
-        let banded = coded_count >= EXACT_BANDED_MIN_BLOCKS;
+        let banded = coded_count >= self.banded_from;
         let bands = if banded {
             choose_exact_bands(picture, coded_blocks, self.width, coded_count, threads)
         } else {
@@ -632,7 +647,7 @@ impl ExactLayer {
         let parts: Vec<Mutex<Vec<Vec<u8>>>> = (0..groups).map(|_| Mutex::new(Vec::new())).collect();
         threads.run(groups, &|group| {
             let mut slot = slots[group].lock().unwrap_or_else(|e| e.into_inner());
-            let model = slot.get_or_insert_with(ExactModel::new);
+            let model = slot.get_or_insert_with(|| ExactModel::new(start_model.mixes));
             if copy_content {
                 model.content.restore_from(&start_model.content);
             }
@@ -663,7 +678,7 @@ impl ExactLayer {
         if coded_blocks.len() != blocks_wide * (self.height / 8) {
             return Err("exact layer: block mask size");
         }
-        let bands = if coded_blocks.iter().filter(|&&coded| coded).count() >= EXACT_BANDED_MIN_BLOCKS {
+        let bands = if coded_blocks.iter().filter(|&&coded| coded).count() >= self.banded_from {
             take_band_header(bytes, self.height / 8)?
         } else {
             vec![(0..self.height / 8, bytes)]
@@ -769,7 +784,7 @@ impl ExactLayer {
 /// 시작 확률 표 학습용: 새 모델로 장 전체를 띠 하나로 부호화하며 적응 비트마다 (0 의 수, 1 의 수)를 센다(차례는 `tables_mut`).
 #[cfg(test)]
 pub(crate) fn count_initial_events(picture: &[u32], previous: &[u32], coded_blocks: &[bool], width: usize) -> Vec<[u64; 2]> {
-    let mut model = ExactModel::new();
+    let mut model = ExactModel::new(true);
     let mut encoder = crate::initial_probability_table::training::CountingEncoder::new();
     let mut pixels = picture;
     for row in 0..picture.len() / width {
@@ -1283,7 +1298,7 @@ fn code_pixel<C: BinaryCoder, P: ExactPixels>(
 ) -> Result<u32, &'static str> {
     let (a, b, c, d) = near;
     let predicted = predicted_candidates(&model.content, pixels, w, y, x, i, near, t0);
-    let adaptive = &mut model.adaptive;
+    let (adaptive, mixes) = (&mut model.adaptive, model.mixes);
     let shape = neighbour_shape(a, b, c, d, t0);
     // 탈출 먼저: 이 문맥에서 후보가 다 틀릴 확률이 높으면 "다 틀린다" 한 비트를 먼저 쓴다 — 후보 플래그들을 건너뛴다
     let escape_context = (shape * 2 + *previous_escaped as usize) * 2 + after_run as usize;
@@ -1329,7 +1344,7 @@ fn code_pixel<C: BinaryCoder, P: ExactPixels>(
                 && residual_rough_bits(ra, rb, rc, reversible_color(v)) * 4 > (bit_length(model.content.seen_colors) + 2) * SEEN_TREE_BIAS;
             if coder.code_adaptive(&mut adaptive.seen_flag[context], use_seen) {
                 let predicted_key = seen_color_key(median_edge_color(a, b, c));
-                walk_seen_colors(&model.content.seen[..], adaptive, coder, key, predicted_key, hash2(a, b))?
+                walk_seen_colors(&model.content.seen[..], adaptive, coder, key, predicted_key, hash2(a, b), mixes)?
             } else {
                 code_residual(adaptive, coder, a, b, c, v)?
             }
@@ -1379,7 +1394,8 @@ fn code_residual<C: BinaryCoder>(adaptive: &mut ExactAdaptiveState, coder: &mut 
     Ok(b as u32 | (g as u32) << 8 | (r as u32) << 16)
 }
 
-/// 이미 본 색 집합 안에서 나무를 내려가며 갈림길에서만 비트를 쓴다. 확률 = 마디 빈도 · 예측 색과의 일치 · 왼쪽 · 위 색 문맥을 섞은 것.
+/// 이미 본 색 집합 안에서 나무를 내려가며 갈림길에서만 비트를 쓴다. 확률 = 마디 빈도 · 예측 색과의 일치 · 왼쪽 · 위 색 문맥을 섞은 것
+/// (`mixes`), 아니면 문맥 하나의 적응 확률.
 fn walk_seen_colors<C: BinaryCoder>(
     seen: &[u8],
     adaptive: &mut ExactAdaptiveState,
@@ -1387,6 +1403,7 @@ fn walk_seen_colors<C: BinaryCoder>(
     key: u32,
     predicted_key: u32,
     neighbour_hash: u32,
+    mixes: bool,
 ) -> Result<u32, &'static str> {
     let mut on_predicted_path = true;
     let mut prefix = 0u32;
@@ -1416,24 +1433,28 @@ fn walk_seen_colors<C: BinaryCoder>(
                 let node_index = hash_index(node ^ 0x2545_F491, 15) << 3 | branch;
                 let neighbour_index = hash_index(hash2(node, neighbour_hash), 15) << 3 | branch;
                 let path_index = (depth * 2 + predicted_bit) * 2 + on_predicted_path as usize;
-                let inputs = [
-                    log_odds(adaptive.seen_node[node_index].probability_of_one()),
-                    log_odds(adaptive.seen_predicted_path[path_index].probability_of_one()),
-                    LOG_ODDS_ONE as i32,
-                    log_odds(adaptive.seen_node[neighbour_index].probability_of_one()),
-                ];
-                let weights = &mut adaptive.seen_mixer_weights[depth * 4..depth * 4 + 4];
-                let dot: i64 = weights.iter().zip(&inputs).map(|(&w, &s)| w as i64 * s as i64).sum();
-                let mixed = probability_from_log_odds((dot >> 16).clamp(-i64::from(LOG_ODDS_LIMIT), i64::from(LOG_ODDS_LIMIT)) as i32);
-                let coded = coder.code(mixed.clamp(64, 65536 - 64), bit);
-                let error = ((coded as i32) << 16) - mixed as i32;
-                for (weight, &input) in weights.iter_mut().zip(&inputs) {
-                    *weight += (SEEN_WEIGHT_RATE * error * input) >> SEEN_WEIGHT_RATE_SHIFT;
+                if mixes {
+                    let inputs = [
+                        log_odds(adaptive.seen_node[node_index].probability_of_one()),
+                        log_odds(adaptive.seen_predicted_path[path_index].probability_of_one()),
+                        LOG_ODDS_ONE as i32,
+                        log_odds(adaptive.seen_node[neighbour_index].probability_of_one()),
+                    ];
+                    let weights = &mut adaptive.seen_mixer_weights[depth * 4..depth * 4 + 4];
+                    let dot: i64 = weights.iter().zip(&inputs).map(|(&w, &s)| w as i64 * s as i64).sum();
+                    let mixed = probability_from_log_odds((dot >> 16).clamp(-i64::from(LOG_ODDS_LIMIT), i64::from(LOG_ODDS_LIMIT)) as i32);
+                    let coded = coder.code(mixed.clamp(64, 65536 - 64), bit);
+                    let error = ((coded as i32) << 16) - mixed as i32;
+                    for (weight, &input) in weights.iter_mut().zip(&inputs) {
+                        *weight += (SEEN_WEIGHT_RATE * error * input) >> SEEN_WEIGHT_RATE_SHIFT;
+                    }
+                    adaptive.seen_node[node_index].learn(coded);
+                    adaptive.seen_predicted_path[path_index].learn(coded);
+                    adaptive.seen_node[neighbour_index].learn(coded);
+                    coded
+                } else {
+                    coder.code_adaptive(&mut adaptive.seen_node[node_index], bit)
                 }
-                adaptive.seen_node[node_index].learn(coded);
-                adaptive.seen_predicted_path[path_index].learn(coded);
-                adaptive.seen_node[neighbour_index].learn(coded);
-                coded
             } else if has_low || has_high {
                 has_high
             } else {
@@ -1495,9 +1516,9 @@ mod tests {
     }
 
     /// 부호화 바이트들 — 장마다 모든 블록 또는 가운데 띠만 부호화한다.
-    fn exact_layer_test_stream(width: usize, height: usize, threads: usize) -> Vec<(Vec<u8>, Vec<bool>, Vec<u32>, Vec<u32>)> {
+    fn exact_layer_test_stream(width: usize, height: usize, threads: usize, profile: ScreenCodecProfile) -> Vec<(Vec<u8>, Vec<bool>, Vec<u32>, Vec<u32>)> {
         let pool = EncoderThreads::new(threads);
-        let mut layer = ExactLayer::new(width, height);
+        let mut layer = ExactLayer::new(width, height, profile);
         let mut previous = vec![0u32; width * height];
         let blocks = (width / 8) * (height / 8);
         (0..4)
@@ -1516,17 +1537,34 @@ mod tests {
     #[test]
     fn exact_layer_bands_are_the_same_for_one_two_and_eight_threads_and_decode_back() {
         let (width, height) = (640, 480);
-        let one = exact_layer_test_stream(width, height, 1);
+        let one = exact_layer_test_stream(width, height, 1, ScreenCodecProfile::Screen);
         // 첫 장은 블록 4800 개라 띠 머리가 붙는다
         assert!((2..=EXACT_BANDS_MAX as u8).contains(&one[0].0[0]), "first frame should be banded");
         for threads in [2, 8] {
-            let other = exact_layer_test_stream(width, height, threads);
+            let other = exact_layer_test_stream(width, height, threads, ScreenCodecProfile::Screen);
             for (frame, (a, b)) in one.iter().zip(&other).enumerate() {
                 assert!(a.0 == b.0, "{threads} threads, frame {frame}");
             }
         }
-        let mut decoder = ExactLayer::new(width, height);
-        for (frame, (bytes, coded, picture, previous)) in one.iter().enumerate() {
+        exact_layer_test_decodes_back(&one, width, height, ScreenCodecProfile::Screen);
+    }
+
+    /// 큰 블록 프로필은 같은 장을 띠 하나(머리 없음)로 싣는다 — 띠 하나를 따로 부호화한 것과 같은 바이트이고, 되돌아온다.
+    #[test]
+    fn exact_layer_of_the_large_block_profile_is_one_band_without_a_header() {
+        let (width, height) = (640, 480);
+        let stream = exact_layer_test_stream(width, height, 8, ScreenCodecProfile::LargeBlock);
+        let (bytes, coded, picture, previous) = &stream[0];
+        assert!(coded.len() >= EXACT_BANDED_MIN_BLOCKS);
+        let whole = encode_band(&mut ExactModel::new(false), picture, ExactTemporalContext::still(previous), coded, width, &(0..height / 8));
+        assert!(*bytes == whole);
+        exact_layer_test_decodes_back(&stream, width, height, ScreenCodecProfile::LargeBlock);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn exact_layer_test_decodes_back(stream: &[(Vec<u8>, Vec<bool>, Vec<u32>, Vec<u32>)], width: usize, height: usize, profile: ScreenCodecProfile) {
+        let mut decoder = ExactLayer::new(width, height, profile);
+        for (frame, (bytes, coded, picture, previous)) in stream.iter().enumerate() {
             let mut canvas = picture.clone();
             for (k, _) in coded.iter().enumerate().filter(|(_, &c)| c) {
                 let (x, y) = (k % (width / 8) * 8, k / (width / 8) * 8);
@@ -1559,7 +1597,7 @@ mod tests {
     #[test]
     fn exact_layer_damaged_band_header_and_bodies_never_panic() {
         let (width, height) = (640, 480);
-        let stream = exact_layer_test_stream(width, height, 2);
+        let stream = exact_layer_test_stream(width, height, 2, ScreenCodecProfile::Screen);
         let (bytes, coded, picture, previous) = &stream[0];
         let mut seed = 0x1234_5678u32;
         let mut next = move || {
@@ -1582,7 +1620,7 @@ mod tests {
                     damaged[at] ^= 1 << (next() % 8);
                 }
             }
-            let mut decoder = ExactLayer::new(width, height);
+            let mut decoder = ExactLayer::new(width, height, ScreenCodecProfile::Screen);
             let mut canvas = picture.clone();
             let _ = decoder.decode(&damaged, &mut canvas, ExactTemporalContext::still(previous), coded);
         }

@@ -31,14 +31,15 @@ pub(crate) fn screen_column_count(padded_width: usize, padded_height: usize) -> 
     (1..=wanted).rev().find(|&columns| screen_column_edges(padded_width, columns, ScreenCodecProfile::Screen).is_some()).unwrap_or(1)
 }
 
-/// 기둥 경계 x(K + 1 개, 0 과 채운 폭 포함). 안쪽 경계는 64의 배수다. 채운 폭이 64·K 보다 좁으면 None — 그 위에서는 어느 기둥도 64 이상이고
+/// 기둥 경계 x(K + 1 개, 0 과 채운 폭 포함). 큰 블록 프로필은 K = 1 뿐이다. 안쪽 경계는 64의 배수다. 채운 폭이 64·K 보다 좁으면 None — 그 위에서는 어느 기둥도 64 이상이고
 /// 채운 폭이 8의 배수라 8의 배수다.
 /// - 화면 프로필(gsc1): 앞 기둥들은 같은 폭 ⌊W/K/64⌋·64, 마지막이 나머지(그래서 가장 넓다 — 1080p 넷이면 448 · 448 · 448 · 576).
 /// - 동영상 프로필: 경계 k = ⌊k·W/(K·64)⌋·64 — 가장 넓은 기둥과 가장 좁은 기둥의 차가 128 미만으로 고르다(448 · 512 · 448 · 512). 뷰어는 기둥마다 Worker 하나로 푸니 가장 넓은 기둥이
 ///   장의 디코드 시간을 정한다(1080p 넷 전체 화면 동영상 WASM −10 ~ −12%, 크기 +0.1% — 2026-12-22 실측). W ≥ 64·K 면 ⌊(k+1)x⌋ − ⌊kx⌋ ≥ ⌊x⌋ ≥ 1
 ///   (x = W/(64K))이고 마지막 기둥은 W/K 이상이라, 쓸 수 있는 (W, K)와 최소 폭이 화면 프로필과 같다.
 pub(crate) fn screen_column_edges(padded_width: usize, columns: usize, profile: ScreenCodecProfile) -> Option<Vec<usize>> {
-    if !(1..=SCREEN_COLUMNS_MAX).contains(&columns) {
+    let most = if profile == ScreenCodecProfile::LargeBlock { 1 } else { SCREEN_COLUMNS_MAX };
+    if !(1..=most).contains(&columns) {
         return None;
     }
     let step = padded_width / columns / SCREEN_COLUMN_ALIGN * SCREEN_COLUMN_ALIGN;
@@ -46,7 +47,7 @@ pub(crate) fn screen_column_edges(padded_width: usize, columns: usize, profile: 
         return None;
     }
     let edge = |column: usize| match profile {
-        ScreenCodecProfile::Screen => column * step,
+        ScreenCodecProfile::Screen | ScreenCodecProfile::LargeBlock => column * step,
         ScreenCodecProfile::Video => column * padded_width / (columns * SCREEN_COLUMN_ALIGN) * SCREEN_COLUMN_ALIGN,
     };
     Some((0..columns).map(edge).chain([padded_width]).collect())

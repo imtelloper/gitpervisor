@@ -5,10 +5,22 @@
 //! 디코더는 어떤 바이트를 받아도 패닉하지 않고 `Err` 로 답한다 — 인코더와 어긋났으면 부른 쪽이 초기화 장(reset)을 청한다.
 
 mod binary_range_coder;
+#[doc(hidden)]
 mod difference;
 mod encoder_threads;
 mod exact_layer;
 mod initial_probability_table;
+mod large_block_coefficients;
+mod large_block_filter;
+mod large_block_kernels;
+mod large_block_lanes;
+mod large_block_layer;
+mod large_block_motion;
+mod large_block_predict;
+mod large_block_search;
+mod large_block_syntax;
+mod large_block_tables;
+mod quick_decision;
 mod reconstruction_hash;
 mod rects;
 mod screen_columns;
@@ -61,6 +73,8 @@ pub const SCREEN_CODEC_NAME: &str = "gsc1";
 /// 동영상 프로필(`ScreenCodecProfile::Video`)의 이름 — 2026-12-23 얼렸다. 뜻을 바꾸려면 이름을 올린다(DOCS/remote-screen-codec-design.md §4.6).
 /// 와이어 minor 는 그대로다 — 호환은 `Hello.screenCodecs` 의 이름 목록이 정한다(§5.1).
 pub const SCREEN_CODEC_VIDEO_NAME: &str = "gsc2";
+/// 큰 블록 프로필(`ScreenCodecProfile::LargeBlock`)의 이름.
+pub const SCREEN_CODEC_LARGE_BLOCK_NAME: &str = "gsc3";
 /// 한 변의 상한(화소).
 pub const SCREEN_EDGE_MAX: u32 = 8192;
 /// 화질 눈금 — 작을수록 좋다. 글자 · 단색은 어느 눈금에서도 대개 무손실이고, 사진 · 영상 조각만 거칠어진다.
@@ -73,6 +87,10 @@ const STREAM_HEADER_MAGIC: &[u8; 4] = b"GSC1";
 /// 프로필 바이트를 싣는 머리. 프로필 0(화면)은 이 머리를 쓰지 않는다 — 그 스트림은 gsc1 머리 · 비트열 그대로다.
 const STREAM_HEADER_MAGIC_PROFILED: &[u8; 4] = b"GSC2";
 const STREAM_PROFILE_VIDEO: u8 = 1;
+/// 큰 블록 프로필의 머리 — 표시 크기뿐이다(기둥은 늘 하나).
+const STREAM_HEADER_MAGIC_LARGE_BLOCK: &[u8; 4] = b"GSC3";
+/// 큰 블록 프로필의 채운 화소 수 상한. 화소마다 약 50바이트를 잡고 기둥이 하나라 4K 스트림이 뷰어 메모리 약 500MB 다 — 줄여 보내는 단계에만 쓰므로 그 위는 받지 않는다.
+const LARGE_BLOCK_PIXELS_MAX: usize = 4096 * 2304;
 const STREAM_HEADER_FIXED_BYTES: usize = 8;
 
 /// 스트림 하나의 부호화 프로필 — 스트림 머리가 정하고 스트림 전체에 하나다(MB · 블록마다 고르지 않는다).
@@ -83,6 +101,9 @@ pub enum ScreenCodecProfile {
     /// 동영상 프로필(머리 `GSC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_NAME`) — 변환층이 색 잔차만 반 해상도로
     /// 보낸다(`transform_layer` 머리 주석). 평면 · 예측 · 무손실층 · 구조층은 `Screen` 과 같다. 기둥 경계는 고르게 나눈다(`screen_column_edges`).
     Video,
+    /// 큰 블록 프로필(머리 `GSC3`, 이름 `SCREEN_CODEC_LARGE_BLOCK_NAME`) — 변환층이 32×32 매크로블록의 새것이고, 구조층 · 무손실층은 위의 것에서 벡터 목록 · 띠 · 확률 섞기를 뺀 꼴이다
+    /// (`large_block_layer` 머리 주석). 기둥은 늘 하나다.
+    LargeBlock,
 }
 
 impl ScreenCodecProfile {
@@ -91,7 +112,8 @@ impl ScreenCodecProfile {
     pub(crate) fn chroma_block(self) -> usize {
         match self {
             ScreenCodecProfile::Screen => 16,
-            ScreenCodecProfile::Video => transform_layer::HALF_RESOLUTION_CHROMA_BLOCK,
+            // 큰 블록 프로필은 이 변환층을 쓰지 않는다
+            ScreenCodecProfile::Video | ScreenCodecProfile::LargeBlock => transform_layer::HALF_RESOLUTION_CHROMA_BLOCK,
         }
     }
 }
@@ -131,7 +153,7 @@ pub struct ScreenStreamSize {
 /// 스트림 머리의 표시 크기 — 뷰어 net 이 선언한 상한과 견준다(디코더를 만들지 않는다).
 pub fn screen_stream_size(stream_header: &[u8]) -> Result<ScreenStreamSize, ScreenCodecError> {
     let fixed = stream_header.get(..STREAM_HEADER_FIXED_BYTES).ok_or_else(|| ScreenCodecError::BadStreamHeader(format!("{} bytes is too short", stream_header.len())))?;
-    if &fixed[..4] != STREAM_HEADER_MAGIC && &fixed[..4] != STREAM_HEADER_MAGIC_PROFILED {
+    if ![STREAM_HEADER_MAGIC, STREAM_HEADER_MAGIC_PROFILED, STREAM_HEADER_MAGIC_LARGE_BLOCK].iter().any(|magic| fixed[..4] == magic[..]) {
         return Err(ScreenCodecError::BadStreamHeader("not a gsc stream".into()));
     }
     let (width, height) = (u32::from(u16::from_le_bytes([fixed[4], fixed[5]])), u32::from(u16::from_le_bytes([fixed[6], fixed[7]])));
@@ -139,10 +161,16 @@ pub fn screen_stream_size(stream_header: &[u8]) -> Result<ScreenStreamSize, Scre
     Ok(ScreenStreamSize { width, height })
 }
 
-/// 스트림 머리를 끝까지 읽는다 — (표시 크기, 기둥 수, 프로필). `GSC1` 은 코덱 인자가 0바이트, `GSC2` 는 프로필 바이트 하나(1)뿐이다.
-/// 남는 바이트 · 모르는 프로필은 거절한다.
+/// 스트림 머리를 끝까지 읽는다 — (표시 크기, 기둥 수, 프로필). `GSC1` 은 코덱 인자가 0바이트, `GSC2` 는 프로필 바이트 하나(1)뿐이다. `GSC3` 은
+/// 표시 크기에서 끝난다. 남는 바이트 · 모르는 프로필은 거절한다.
 fn read_stream_header(stream_header: &[u8]) -> Result<(ScreenStreamSize, usize, ScreenCodecProfile), ScreenCodecError> {
     let size = screen_stream_size(stream_header)?;
+    if &stream_header[..4] == STREAM_HEADER_MAGIC_LARGE_BLOCK {
+        return match stream_header.len() - STREAM_HEADER_FIXED_BYTES {
+            0 => Ok((size, 1, ScreenCodecProfile::LargeBlock)),
+            rest => Err(ScreenCodecError::BadStreamHeader(format!("{rest} unknown parameter bytes"))),
+        };
+    }
     let (&column_count, parameters) =
         stream_header[STREAM_HEADER_FIXED_BYTES..].split_first().ok_or_else(|| ScreenCodecError::BadStreamHeader("missing the column count".into()))?;
     let profile = match (&stream_header[..4] == STREAM_HEADER_MAGIC, parameters) {
@@ -159,6 +187,7 @@ pub fn screen_stream_codec_name(stream_header: &[u8]) -> Result<&'static str, Sc
     Ok(match read_stream_header(stream_header)?.2 {
         ScreenCodecProfile::Screen => SCREEN_CODEC_NAME,
         ScreenCodecProfile::Video => SCREEN_CODEC_VIDEO_NAME,
+        ScreenCodecProfile::LargeBlock => SCREEN_CODEC_LARGE_BLOCK_NAME,
     })
 }
 
@@ -291,6 +320,9 @@ impl ScreenEncoder {
     pub fn new_with_profile(width: u32, height: u32, threads: usize, columns: usize, profile: ScreenCodecProfile) -> Result<Self, ScreenCodecError> {
         check_screen_edges(width, height)?;
         let (padded_width, padded_height) = (padded(width), padded(height));
+        if profile == ScreenCodecProfile::LargeBlock && padded_width * padded_height > LARGE_BLOCK_PIXELS_MAX {
+            return Err(ScreenCodecError::BadSize(format!("{width}x{height} is too large for the large block profile")));
+        }
         let edges = screen_columns::screen_column_edges(padded_width, columns, profile).ok_or_else(|| ScreenCodecError::BadSize(format!("{width}x{height} in {columns} columns")))?;
         let widths: Vec<usize> = edges.windows(2).map(|pair| pair[1] - pair[0]).collect();
         // 기둥들은 풀 하나를 나눠 쓴다: 바깥 레인의 일 하나가 기둥 하나를 끝까지 몰고, 기둥마다 제 레인이 있어 먼저 끝난 기둥의 스레드가 남은
@@ -326,13 +358,15 @@ impl ScreenEncoder {
         let magic = match self.profile {
             ScreenCodecProfile::Screen => STREAM_HEADER_MAGIC,
             ScreenCodecProfile::Video => STREAM_HEADER_MAGIC_PROFILED,
+            ScreenCodecProfile::LargeBlock => STREAM_HEADER_MAGIC_LARGE_BLOCK,
         };
         let mut header = magic.to_vec();
         header.extend((self.size.width as u16).to_le_bytes());
         header.extend((self.size.height as u16).to_le_bytes());
-        header.push(self.columns.len() as u8);
-        if self.profile == ScreenCodecProfile::Video {
-            header.push(STREAM_PROFILE_VIDEO);
+        match self.profile {
+            ScreenCodecProfile::Screen => header.push(self.columns.len() as u8),
+            ScreenCodecProfile::Video => header.extend([self.columns.len() as u8, STREAM_PROFILE_VIDEO]),
+            ScreenCodecProfile::LargeBlock => {}
         }
         header
     }
@@ -535,6 +569,9 @@ impl ScreenDecoder {
     fn open(stream_header: &[u8], only: Option<usize>) -> Result<Self, ScreenCodecError> {
         let (size, column_count, profile) = read_stream_header(stream_header)?;
         let (padded_width, padded_height) = (padded(size.width), padded(size.height));
+        if profile == ScreenCodecProfile::LargeBlock && padded_width * padded_height > LARGE_BLOCK_PIXELS_MAX {
+            return Err(ScreenCodecError::BadStreamHeader(format!("{}x{} is too large for the large block profile", size.width, size.height)));
+        }
         let edges = screen_columns::screen_column_edges(padded_width, column_count, profile)
             .ok_or_else(|| ScreenCodecError::BadStreamHeader(format!("{}x{} cannot be cut into {column_count} columns", size.width, size.height)))?;
         if let Some(column) = only.filter(|&column| column >= column_count) {

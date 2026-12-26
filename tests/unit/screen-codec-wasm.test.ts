@@ -64,7 +64,7 @@ function screenStreamHeader(width: number, height: number, columns = 1): Uint8Ar
   return header;
 }
 
-for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
+for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) {
   test(`${file}: 외부에서 아무것도 들여오지 않고 Worker 가 부르는 함수를 전부 내놓는다`, () => {
     const module = new WebAssembly.Module(readFileSync(new URL(file, WASM_DIR)));
     assert.deepEqual(WebAssembly.Module.imports(module), []);
@@ -88,6 +88,12 @@ for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
     assert.equal(openDecoder(wasm, screenStreamHeader(16, 16, 5)), 0, "기둥 다섯");
     assert.equal(openDecoder(wasm, screenStreamHeader(16, 16, 2)), 0, "폭 16 은 기둥 둘로 못 나눈다");
     assert.equal(openDecoder(wasm, screenStreamHeader(3840, 16, 4), 4), 0, "없는 기둥");
+    const largeBlock = screenStreamHeader(16, 16);
+    largeBlock[3] = 0x33; // GSC3
+    assert.equal(openDecoder(wasm, largeBlock), 0, "큰 블록 프로필 머리에 남는 바이트");
+    const opened = openDecoder(wasm, largeBlock.subarray(0, 8));
+    assert.notEqual(opened, 0, "큰 블록 프로필 머리는 크기까지뿐이다");
+    wasm.gsc_decoder_close(opened);
   });
 
   test(`${file}: 기둥마다 디코더가 열린다 — 크기는 화면 전체다`, async () => {

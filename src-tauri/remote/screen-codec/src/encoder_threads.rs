@@ -108,6 +108,8 @@ struct Pool {
     lanes: [Lane; LANES],
     /// 손잡이를 내준 레인 수(0번부터)
     handed: AtomicUsize,
+    /// 그 가운데 `lane_beside` 로 내준 것
+    handed_beside: AtomicUsize,
     /// 어느 레인이든 회차를 열 때마다 오른다 — 잠들지 않고 기다리는 스레드가 본다
     generation: AtomicU32,
     /// 멈춤 표시. 잠들 때는 이것을 잠그고 `generation` 을 다시 본다
@@ -186,6 +188,7 @@ impl EncoderThreads {
         let pool = Arc::new(Pool {
             lanes: std::array::from_fn(|_| Lane::new()),
             handed: AtomicUsize::new(1),
+            handed_beside: AtomicUsize::new(0),
             generation: AtomicU32::new(0),
             stop: Mutex::new(false),
             started: Condvar::new(),
@@ -206,6 +209,12 @@ impl EncoderThreads {
         EncoderThreads { owner: self.owner.clone(), lane: lane.expect("too many lanes in one encoder pool") }
     }
 
+    /// 기둥 하나가 두 일을 겹칠 때 둘째 일이 쓰는 레인 — 기둥 수에는 넣지 않는다(`share`).
+    pub(crate) fn lane_beside(&self) -> EncoderThreads {
+        self.owner.pool.handed_beside.fetch_add(1, Ordering::AcqRel);
+        self.lane()
+    }
+
     /// 풀의 스레드 수(레인이 여럿이면 레인들이 나눠 쓴다).
     pub(crate) fn count(&self) -> usize {
         self.owner.helpers.len() + 1
@@ -216,7 +225,8 @@ impl EncoderThreads {
     /// 화면 전체가 무손실인 장의 모델이 기둥마다 7 ~ 8개(합 29개)로, 기둥마다 풀을 따로 둔 때(합 10개)의 세 배다. 몫으로 줄이자 매 장
     /// 초기화한 에디터 화면이 장당 −8.6%, 최대 작업 집합 611 → 562MB(2026-12-21 실측). 비트열은 묶음 수와 무관하다.
     pub(crate) fn share(&self) -> usize {
-        let column_lanes = self.owner.pool.handed.load(Ordering::Acquire) - 1;
+        let pool = &self.owner.pool;
+        let column_lanes = pool.handed.load(Ordering::Acquire) - 1 - pool.handed_beside.load(Ordering::Acquire);
         if self.lane == 0 || column_lanes == 0 {
             self.count()
         } else {

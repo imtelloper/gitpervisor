@@ -260,6 +260,31 @@ pub(crate) fn bit_cost_in_256ths(probability_of_one: u32, bit: bool) -> u32 {
     BIT_COST_IN_256THS[((probability >> 4) as usize).min(4095)] as u32
 }
 
+/// 비트만 센다(1/256 비트 단위). 모형은 배우지 않는다.
+#[derive(Default)]
+pub(crate) struct CostCounter(pub(crate) u32);
+
+impl BinaryCoder for CostCounter {
+    const ENCODES: bool = true;
+
+    #[inline(always)]
+    fn code(&mut self, probability_of_one: u32, bit: bool) -> bool {
+        self.0 += bit_cost_in_256ths(probability_of_one, bit);
+        bit
+    }
+
+    #[inline(always)]
+    fn code_bits(&mut self, value: u32, count: u32) -> u32 {
+        self.0 += count << 8;
+        value
+    }
+
+    #[inline(always)]
+    fn code_adaptive(&mut self, model: &mut AdaptiveBit, bit: bool) -> bool {
+        self.code(model.probability_of_one(), bit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

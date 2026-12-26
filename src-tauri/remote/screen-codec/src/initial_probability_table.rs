@@ -10,11 +10,12 @@
 
 use crate::binary_range_coder::AdaptiveBit;
 
-/// 학습된 시작값을 몇 번 본 것으로 치나 — 적응 속도 1/(n + 2) 의 n. 작을수록 그 장의 내용으로 빨리 옮겨 간다.
-const TRAINED_OBSERVATIONS: u16 = 2;
+/// 무손실 화소층과 gsc1 · gsc2 의 변환층이 시작값을 몇 번 본 것으로 치나.
+pub(crate) const TRAINED_OBSERVATIONS: u16 = 2;
 
-/// `bytes` 를 `tables` 에 차례로 채운다. 표가 모자라면 남은 비트는 반반이다.
-pub(crate) fn load_initial_probabilities(bytes: &[u8], tables: &mut [&mut [AdaptiveBit]]) {
+/// `bytes` 를 `tables` 에 차례로 채운다. 표가 모자라면 남은 비트는 반반이다. `observations` = 시작값을 몇 번 본 것으로 치나 —
+/// 적응 속도 1/(n + 2) 의 n. 작을수록 그 장의 내용으로 빨리 옮겨 간다.
+pub(crate) fn load_initial_probabilities(bytes: &[u8], observations: u16, tables: &mut [&mut [AdaptiveBit]]) {
     let mut position = 0;
     let mut untrained_left = 0usize;
     for table in tables.iter_mut() {
@@ -32,7 +33,7 @@ pub(crate) fn load_initial_probabilities(bytes: &[u8], tables: &mut [&mut [Adapt
                 }
                 Some(&probability) => {
                     position += 1;
-                    *bit = AdaptiveBit::with_probability((probability as u16) << 8, TRAINED_OBSERVATIONS);
+                    *bit = AdaptiveBit::with_probability((probability as u16) << 8, observations);
                 }
             }
         }
@@ -117,7 +118,7 @@ pub(crate) mod training {
         let counts: Vec<[u64; 2]> = (0..1000u64).map(|i| if i % 7 < 3 { [0, 0] } else { [i % 13, i % 5] }).collect();
         let bytes = initial_table_bytes(&counts);
         let (mut first, mut second) = (vec![AdaptiveBit::EVEN; 600], vec![AdaptiveBit::EVEN; 400]);
-        super::load_initial_probabilities(&bytes, &mut [&mut first, &mut second]);
+        super::load_initial_probabilities(&bytes, super::TRAINED_OBSERVATIONS, &mut [&mut first, &mut second]);
         for (i, (bit, count)) in first.iter().chain(&second).zip(&counts).enumerate() {
             let expected = if count[0] + count[1] == 0 { 32768 } else { ((2 * count[1] + 1) * 256 / (2 * (count[0] + count[1]) + 2)).clamp(1, 255) as u32 * 256 };
             assert_eq!(bit.probability_of_one(), expected.clamp(48, 65536 - 48), "bit {i}");

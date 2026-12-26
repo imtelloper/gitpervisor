@@ -134,6 +134,7 @@ fn garbage_never_panics_the_decoder() {
     let mut encoder = ScreenEncoder::new(128, 96, 2).unwrap();
     let header = encoder.stream_header();
     let video_header = ScreenEncoder::new_with_profile(128, 96, 2, 1, ScreenCodecProfile::Video).unwrap().stream_header();
+    let large_header = ScreenEncoder::new_with_profile(128, 96, 2, 1, ScreenCodecProfile::LargeBlock).unwrap().stream_header();
     let (mut frame, mut noise) = (Vec::new(), Noise(99));
     encoder.encode_bgra(&text_like_bgra(128, 96, 0), &mut frame).unwrap();
     let reset = frame.clone();
@@ -148,8 +149,8 @@ fn garbage_never_panics_the_decoder() {
         }
         // 풀리든 거절하든 좋다 — 패닉만 아니면 된다
         let _ = decoder.decode(&broken);
-        // 두 머리 모양(`GSC1` · 프로필 바이트가 붙은 `GSC2`)을 번갈아 망가뜨리고, 바이트를 더하거나 잘라 길이도 흔든다
-        let mut broken_header = if round % 2 == 0 { header.clone() } else { video_header.clone() };
+        // 세 머리 모양(`GSC1` · 프로필 바이트가 붙은 `GSC2` · 크기에서 끝나는 `GSC3`)을 번갈아 망가뜨리고, 바이트를 더하거나 잘라 길이도 흔든다
+        let mut broken_header = [&header, &video_header, &large_header][round as usize % 3].clone();
         let at = noise.next() as usize % broken_header.len();
         broken_header[at] ^= noise.next() as u8;
         match noise.next() % 3 {
@@ -464,10 +465,38 @@ fn the_profile_lives_in_the_stream_header_and_video_frames_decode_to_the_encoder
     refused.push([&b"GSC2"[..], fixed].concat());
     refused.push([&b"GSC2"[..], fixed, &[1, 1]].concat());
     refused.push([&b"GSC1"[..], fixed, &[1]].concat());
-    refused.push([&b"GSC3"[..], fixed, &[1]].concat());
+    refused.push([&b"GSC4"[..], fixed, &[1]].concat());
     for header in &refused {
         assert!(ScreenDecoder::new(header).is_err(), "{header:?}");
         assert!(screen_stream_codec_name(header).is_err(), "{header:?}");
+    }
+}
+
+/// 큰 블록 프로필의 머리는 `GSC3` · 폭 · 높이뿐이고 기둥은 하나다. 홀수 크기 · 아주 작은 크기에서 부호기가 쥔 화면 그대로 풀리고 스레드 수와
+/// 무관하게 같은 바이트다. 너무 큰 화면은 부호기 · 복호기 모두 거절한다.
+#[test]
+fn the_large_block_profile_has_a_bare_header_one_column_and_decodes_to_the_encoder_picture() {
+    let large = |width, height, threads, columns| ScreenEncoder::new_with_profile(width, height, threads, columns, ScreenCodecProfile::LargeBlock);
+    let header = large(520, 150, 2, 1).unwrap().stream_header();
+    assert_eq!(header, [&b"GSC3"[..], &520u16.to_le_bytes(), &150u16.to_le_bytes()].concat());
+    assert_eq!(screen_stream_codec_name(&header), Ok(SCREEN_CODEC_LARGE_BLOCK_NAME));
+    assert_eq!(screen_stream_size(&header), Ok(ScreenStreamSize { width: 520, height: 150 }));
+    for refused in [[&header[..], &[1]].concat(), header[..7].to_vec()] {
+        assert!(ScreenDecoder::new(&refused).is_err() && screen_stream_codec_name(&refused).is_err(), "{refused:?}");
+    }
+    assert!(large(520, 150, 2, 2).is_err(), "one column only");
+    assert!(ScreenDecoder::for_column(&header, 1).is_err());
+    assert!(large(8192, 8192, 1, 1).is_err() && ScreenDecoder::new(&[&b"GSC3"[..], &8192u16.to_le_bytes(), &8192u16.to_le_bytes()].concat()).is_err(), "too large");
+    for (width, height) in [(1, 1), (9, 7), (17, 33), (97, 61), (333, 190), (720, 70)] {
+        let streams = [1, 3, 8].map(|threads| test_stream(&mut large(width, height, threads, 1).unwrap(), width, height, &[0, 40, 48, 40, 32, 36]));
+        assert!(streams[1..].iter().all(|stream| stream.iter().map(|f| &f.1).eq(streams[0].iter().map(|f| &f.1))), "{width}x{height}: thread count");
+        let mut decoder = ScreenDecoder::new(&large(width, height, 1, 1).unwrap().stream_header()).unwrap();
+        for (index, (kind, frame, picture)) in streams[0].iter().enumerate() {
+            if *kind != EncodedScreenFrame::Unchanged {
+                decoder.decode(frame).unwrap_or_else(|e| panic!("{width}x{height} frame {index}: {e}"));
+            }
+            assert!(&decoder.picture() == picture, "{width}x{height} frame {index}");
+        }
     }
 }
 

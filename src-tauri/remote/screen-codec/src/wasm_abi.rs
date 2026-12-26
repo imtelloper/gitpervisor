@@ -88,6 +88,7 @@ pub extern "C" fn gsc_kernel_self_check() -> u32 {
     #[cfg(target_feature = "simd128")]
     let mismatch = match crate::transform_kernels::kernel_self_check() {
         0 if !crate::reconstruction_hash::block_lanes_self_check() => 6,
+        0 if !crate::large_block_kernels::decoder_kernels_agree() => 7,
         mismatch => mismatch,
     };
     // 스칼라 판에는 손 커널이 없다 — 견줄 것이 없다

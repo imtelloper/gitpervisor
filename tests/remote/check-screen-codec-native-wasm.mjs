@@ -1,4 +1,4 @@
-// 화면 코덱(gsc1 · gsc2)의 네이티브 = WASM 대조 — 호스트(네이티브 인코더 · 디코더)와 뷰어 창(WASM 디코더, SIMD · 스칼라 두 판)이 같은 장에서 같은
+// 화면 코덱(gsc1 · gsc2 · gsc3)의 네이티브 = WASM 대조 — 호스트(네이티브 인코더 · 디코더)와 뷰어 창(WASM 디코더, relaxed SIMD · SIMD · 스칼라 세 판)이 같은 장에서 같은
 // 화소를 내는지 고정 벡터로 본다. 네이티브 쪽 값은 코덱 크레이트의 bitstream_fixed_vectors.rs 표(비트열 해시 · 복원 화소 해시)다.
 //
 //   node tests/remote/check-screen-codec-native-wasm.mjs        (실패하면 비 0 종료 · cargo 와 wasm32 타깃이 있어야 한다)
@@ -60,6 +60,7 @@ function readFixedVectorTable() {
   };
   const expected = expectedOf("FIXED_VECTOR_EXPECTED");
   const videoExpected = expectedOf("VIDEO_FIXED_VECTOR_EXPECTED");
+  const largeBlockExpected = expectedOf("LARGE_BLOCK_FIXED_VECTOR_EXPECTED");
   // 동영상 프로필 · 기둥 넷 닻 — 도우미 내보내기의 둘째 동영상 경우가 이것과 같아야 WASM 대조가 크레이트가 고정한 경계를 지난다
   const anchor = source.match(/const VIDEO_COLUMNS_FIXED_VECTOR_CASE: [^=]+= \((\d+), (\d+), (\d+), &\[[\d, ]*\]\);/);
   if (!anchor) throw new Error(`${VECTORS_SOURCE}: no VIDEO_COLUMNS_FIXED_VECTOR_CASE — update this check`);
@@ -70,7 +71,7 @@ function readFixedVectorTable() {
     columns: Number(anchor[3]),
     expected: [...anchorExpected.slice(anchorExpected.indexOf("= &[")).matchAll(/\((\d+), (0x[0-9a-f]+), (0x[0-9a-f]+)\)/g)].map(([, len, bits, pixels]) => ({ len: Number(len), bits: BigInt(bits), pixels: BigInt(pixels) })),
   };
-  return { cases, expected, videoExpected, videoColumns };
+  return { cases, expected, videoExpected, largeBlockExpected, videoColumns };
 }
 
 // ── 장 내보내기 ─────────────────────────────────────────────────────────────
@@ -91,7 +92,7 @@ function exportVectors() {
     streamHeader: Buffer.from(c.streamHeader, "hex"),
     frames: c.frames.map((f) => ({ unchanged: f.unchanged, bytes: Buffer.from(f.hex, "hex"), pixels: f.pixels === undefined ? undefined : BigInt(f.pixels) })),
   });
-  return { vectors: exported.cases.map(parse), videoVectors: (exported.videoCases ?? []).map(parse), columnVectors: (exported.columnCases ?? []).map(parse), videoProfileVectors: (exported.videoProfileCases ?? []).map(parse) };
+  return { vectors: exported.cases.map(parse), videoVectors: (exported.videoCases ?? []).map(parse), largeBlockVectors: (exported.largeBlockCases ?? []).map(parse), columnVectors: (exported.columnCases ?? []).map(parse), videoProfileVectors: (exported.videoProfileCases ?? []).map(parse) };
 }
 
 /** FNV-1a 64 — 크레이트 시험의 `fnv1a64` 와 같다. */
@@ -117,12 +118,15 @@ function withBytes(wasm, bytes, use) {
   }
 }
 
+/** 스트림 머리의 기둥 수 — 큰 블록 프로필(`GSC3`)의 머리는 크기까지뿐이고 늘 기둥 하나다. */
+const headerColumns = (streamHeader) => streamHeader[8] ?? 1;
+
 /**
  * Worker 와 같이 기둥마다 디코더 하나를 열고(`gsc_decoder_open`), 장마다 바뀐 사각형의 RGBA 를 화면 전체(0x00RRGGBB — 크레이트의
  * `ScreenDecoder::picture` 모양)에 옮겨 붙인다. 장을 못 풀면 그 사유를 던진다.
  */
 function openWasmScreen(wasm, streamHeader, width, height) {
-  const columns = streamHeader[8];
+  const columns = headerColumns(streamHeader);
   const handles = [];
   for (let column = 0; column < columns; column++) {
     const handle = withBytes(wasm, streamHeader, (p, n) => wasm.gsc_decoder_open(p, n, column));
@@ -157,11 +161,13 @@ function openWasmScreen(wasm, streamHeader, width, height) {
 const table = readFixedVectorTable();
 check("크레이트 표를 읽었다(경우 3 · 장 12)", table.cases.length === 3 && table.expected.flat().length === 12, JSON.stringify(table.cases));
 check("크레이트 동영상 프로필 표를 읽었다(VIDEO_FIXED_VECTOR_EXPECTED — 경우 3 · 장 12)", table.videoExpected.length === 3 && table.videoExpected.flat().length === 12);
-const { vectors, videoVectors, columnVectors, videoProfileVectors } = exportVectors();
-// 같은 세 경우를 두 프로필로 — 화면 프로필은 FIXED_VECTOR_EXPECTED, 동영상 프로필(gsc2)은 VIDEO_FIXED_VECTOR_EXPECTED 에 맞춘다
+check("크레이트 큰 블록 프로필 표를 읽었다(LARGE_BLOCK_FIXED_VECTOR_EXPECTED — 경우 3 · 장 12)", table.largeBlockExpected.length === 3 && table.largeBlockExpected.flat().length === 12);
+const { vectors, videoVectors, largeBlockVectors, columnVectors, videoProfileVectors } = exportVectors();
+// 같은 세 경우를 세 프로필로 — 화면 프로필은 FIXED_VECTOR_EXPECTED, 나머지(gsc2 · gsc3)는 제 이름의 표에 맞춘다
 const fixedSets = [
   { label: "", vectors, expected: table.expected },
   { label: "gsc2 ", vectors: videoVectors, expected: table.videoExpected },
+  { label: "gsc3 ", vectors: largeBlockVectors, expected: table.largeBlockExpected },
 ];
 for (const { label, vectors: set, expected: expectedTable } of fixedSets) {
   check(
@@ -180,7 +186,7 @@ for (const { label, vectors: set, expected: expectedTable } of fixedSets) {
 }
 
 execFileSync(process.execPath, [join(ROOT, "scripts", "build-screen-codec-wasm.mjs")], { stdio: "inherit" });
-for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
+for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) {
   const wasm = await loadWasm(file);
   for (const { label, vectors: set, expected: expectedTable } of fixedSets) {
     for (const [index, vector] of set.entries()) {
@@ -240,7 +246,7 @@ check(
   videoProfileVectors.some((v) => screenColumnEdges(v.width, v.columns, true).join() !== screenColumnEdges(v.width, v.columns, false).join()),
   JSON.stringify(videoProfileVectors.map((v) => screenColumnEdges(v.width, v.columns, true))),
 );
-for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) {
+for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) {
   const wasm = await loadWasm(file);
   for (const vector of videoProfileVectors) {
     const screen = openWasmScreen(wasm, vector.streamHeader, vector.width, vector.height);
@@ -322,7 +328,7 @@ function screenColumnEdges(width, columns, video) {
 async function workerScreenHashes(vector, scalar, pixelOrder) {
   const changed = vector.frames.filter((frame) => !frame.unchanged);
   const perColumn = [];
-  for (let column = 0; column < vector.streamHeader[8]; column++) {
+  for (let column = 0; column < headerColumns(vector.streamHeader); column++) {
     perColumn.push(await decodeWithWorker(vector.streamHeader, column, scalar, pixelOrder, changed.map((frame) => frame.bytes)));
   }
   const [red, blue] = pixelOrder === "bgrx" ? [2, 0] : [0, 2];
@@ -358,7 +364,7 @@ async function workerScreenHashes(vector, scalar, pixelOrder) {
 }
 
 const workerCases = [
-  ...vectors.map((vector, index) => ({ vector, want: table.expected[index].map((frame) => frame.pixels) })),
+  ...[fixedSets[0], fixedSets[2]].flatMap(({ vectors: set, expected }) => set.map((vector, index) => ({ vector, want: expected[index].map((frame) => frame.pixels) }))),
   ...columnVectors.map((vector) => ({ vector, want: vector.frames.map((frame) => frame.pixels) })),
   ...videoProfileVectors.map((vector) => ({ vector, want: vector.frames.map((frame) => frame.pixels) })),
 ];
@@ -370,8 +376,7 @@ check(
 for (const scalar of [false, true]) {
   for (const pixelOrder of ["rgba", "bgrx"]) {
     for (const { vector, want } of workerCases) {
-      const profile = vector.streamHeader.length === 10 ? " 동영상 프로필" : "";
-      const name = `Worker(${scalar ? "스칼라" : "SIMD"}, ${pixelOrder})${profile} ${vector.width}x${vector.height} 기둥 ${vector.streamHeader[8]}`;
+      const name = `Worker(${scalar ? "스칼라" : "SIMD"}, ${pixelOrder}) ${vector.streamHeader.subarray(0, 4).toString("latin1")} ${vector.width}x${vector.height} 기둥 ${headerColumns(vector.streamHeader)}`;
       try {
         const { hashes, seen } = await workerScreenHashes(vector, scalar, pixelOrder);
         check(

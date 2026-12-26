@@ -1,4 +1,4 @@
-// 화면 코덱(gsc1 · gsc2) 뷰어 Worker 가 WebKit 에서 설치본 CSP 아래 WASM 을 올리고 네이티브와 같은 화소를 내는지 잰다.
+// 화면 코덱(gsc1 · gsc2 · gsc3) 뷰어 Worker 가 WebKit 에서 설치본 CSP 아래 WASM 을 올리고 네이티브와 같은 화소를 내는지 잰다.
 //
 //   node tests/remote/check-screen-codec-webkit.mjs                          (macOS: safaridriver 를 띄워 Safari 로)
 //   node tests/remote/check-screen-codec-webkit.mjs --driver-url http://…    (이미 떠 있는 W3C WebDriver 로 — Linux 의 WebKitWebDriver 등)
@@ -14,8 +14,8 @@
 //   csp-wasm-unsafe-eval  prod-csp 의 script-src 에 'wasm-unsafe-eval' 을 더한 것      — 판정에 넣지 않고 찍기만(막힐 때 그 한 낱말로 풀리는지)
 //   csp-worker-none       prod-csp 의 worker-src 를 'none' 으로 바꾼 것                  — 전부 막혀야 한다(브라우저가 이 서버의 CSP 헤더를
 //                         실제로 따르고 이 검사가 막힌 것을 빨갛게 내는지 — 이것이 통과하면 위 세 줄의 "ok" 는 아무것도 말하지 않는다)
-// 조건마다 SIMD 판 · 스칼라 판으로 고정 벡터(gsc1 세 경우 · gsc2 세 경우)를 진짜 Worker 메시지로 열고 풀어, 장마다 화면 전체의 화소 해시를
-// 코덱 크레이트 표(bitstream_fixed_vectors.rs 의 FIXED_VECTOR_EXPECTED · VIDEO_FIXED_VECTOR_EXPECTED)와 견준다.
+// 조건마다 SIMD 판(Worker 가 고른 것 — relaxed SIMD 를 아는 웹뷰면 그 판) · 스칼라 판으로 고정 벡터(gsc1 · gsc2 · gsc3 세 경우씩)를 진짜 Worker 메시지로
+// 열고 풀어, 장마다 화면 전체의 화소 해시를 코덱 크레이트 표(bitstream_fixed_vectors.rs 의 FIXED_VECTOR_EXPECTED · VIDEO_… · LARGE_BLOCK_…)와 견준다.
 //
 // 못 재는 것:
 //   · Safari 는 WKWebView 와 같은 WebKit 이지만 Tauri 의 tauri://localhost 사용자 정의 스킴이 아니라 http://127.0.0.1 로 연다 — 스킴 처리기가
@@ -88,6 +88,7 @@ function exportFixedVectors() {
   const sets = [
     { set: "gsc1", cases: exported.cases, expected: readExpectedTable("FIXED_VECTOR_EXPECTED") },
     { set: "gsc2", cases: exported.videoCases ?? [], expected: readExpectedTable("VIDEO_FIXED_VECTOR_EXPECTED") },
+    { set: "gsc3", cases: exported.largeBlockCases ?? [], expected: readExpectedTable("LARGE_BLOCK_FIXED_VECTOR_EXPECTED") },
   ];
   // 내보낸 장이 표의 장과 다르면 브라우저 탓으로 보이는 어긋남이 난다 — 브라우저 전에 막는다
   for (const { set, cases, expected } of sets) {
@@ -191,7 +192,8 @@ function startWorker(label) {
 
 async function decodeCase(vector, scalar, label) {
   const header = hexBytes(vector.streamHeader);
-  const columns = header[8];
+  // 큰 블록 프로필(GSC3)의 머리는 크기까지뿐이고 늘 기둥 하나다
+  const columns = header[8] ?? 1;
   const out = { width: vector.width, height: vector.height, columns, simd: null, hashes: [], error: null };
   const picture = new Uint32Array(vector.width * vector.height);
   const workers = [];
@@ -258,7 +260,7 @@ async function buildSite(sets) {
   writeFileSync(join(site, "screen-codec.worker.js"), WORKER_PRELUDE + workerJs);
   // Worker 가 `new URL("./screen-codec-wasm/gsc-*.wasm", import.meta.url)` 로 받는다 — 소스(src/lib)에서와 같은 상대 경로
   mkdirSync(join(site, "screen-codec-wasm"));
-  for (const file of ["gsc-simd.wasm", "gsc-scalar.wasm"]) writeFileSync(join(site, "screen-codec-wasm", file), readFileSync(join(WASM_DIR, file)));
+  for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) writeFileSync(join(site, "screen-codec-wasm", file), readFileSync(join(WASM_DIR, file)));
   writeFileSync(join(site, "vectors.json"), JSON.stringify({ sets: sets.map(({ set, cases }) => ({ set, cases })) }));
   return site;
 }
@@ -269,6 +271,7 @@ const SITE_FILES = new Map([
   ["index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
   ["page.js", { file: "page.js", type: "text/javascript; charset=utf-8" }],
   ["screen-codec.worker.js", { file: "screen-codec.worker.js", type: "text/javascript; charset=utf-8" }],
+  ["screen-codec-wasm/gsc-relaxed.wasm", { file: join("screen-codec-wasm", "gsc-relaxed.wasm"), type: "application/wasm" }],
   ["screen-codec-wasm/gsc-simd.wasm", { file: join("screen-codec-wasm", "gsc-simd.wasm"), type: "application/wasm" }],
   ["screen-codec-wasm/gsc-scalar.wasm", { file: join("screen-codec-wasm", "gsc-scalar.wasm"), type: "application/wasm" }],
   ["vectors.json", { file: "vectors.json", type: "application/json" }],
@@ -381,8 +384,10 @@ async function runInBrowser(driverUrl, spawned, origin) {
 const CELLS = [
   ["simd", "gsc1"],
   ["simd", "gsc2"],
+  ["simd", "gsc3"],
   ["scalar", "gsc1"],
   ["scalar", "gsc2"],
+  ["scalar", "gsc3"],
 ];
 
 /** 한 칸(판 · 프로필)의 판정과 어긋난 사유들. */

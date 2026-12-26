@@ -9,8 +9,8 @@
 //!   GPV_REMOTE_FAKE_CORPUS_TILE  2 면 2×2 로 붙여 네 배 크기(1080p → 4K). 칸마다 장 번호를 1/4 바퀴씩 어긋내 네 칸이 서로 다르다.
 //!
 //!   GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE  주 화면 gsc 실행의 프로필 강제(`fake_forced_screen_codec_profile`). 없으면 [화면] 단계가 정한
-//!                                그대로, `screen` 이면 모든 단계를 gsc1 로, `video` 면 뷰어가 gsc2 를 알렸을 때 선명 · 부드럽게 · 느린 회선을
-//!                                gsc2 로 연다(얼리지 않은 단계를 다시 재려고). 그 밖의 값은 없는 것과 같다. 장면 파일과 따로 쓴다.
+//!                                그대로, `screen` 이면 모든 단계를 gsc1 로, `video` · `large-block` 이면 뷰어가 gsc2 · gsc3 을 알렸을 때 선명 ·
+//!                                부드럽게 · 느린 회선을 그 프로필로 연다(얼리지 않은 단계를 다시 재려고). 그 밖의 값은 없는 것과 같다. 장면 파일과 따로 쓴다.
 //!
 //!   GPV_REMOTE_FAKE_SLOW_LINK    느린 회선 단계의 모양을 바꿔 잰다 — `<폭>x<높이>:<기둥 하한>:<요청 창 보정>`(예: 1280x720:4:1). 없거나 못 읽으면 단계 그대로다.
 //!   GPV_REMOTE_FAKE_COARSEST_QUALITY  화질 눈금 제어의 가장 거친 값(36 ~ 63). 없거나 못 읽으면 제품 값이다.
@@ -32,19 +32,20 @@ const FAKE_CORPUS_FPS_ENV: &str = "GPV_REMOTE_FAKE_CORPUS_FPS";
 const FAKE_CORPUS_TILE_ENV: &str = "GPV_REMOTE_FAKE_CORPUS_TILE";
 const FAKE_SCREEN_CODEC_PROFILE_ENV: &str = "GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE";
 
-/// 측정용 프로필 강제 — `chosen` 은 진짜 길이 [화면] 단계로 고른 프로필(`capture_args::screen_codec_profile_for_step`)이다. `video` 도 gsc2 를
-/// 모르는 뷰어 · 글자 우선에는 열지 않는다. 이 모듈은 가짜 도우미 빌드에만 있다(`native_capture` 의 `the_real_capture_path_takes_its_profile_from_the_screen_step_alone`).
-fn forced_screen_codec_profile(switch: Option<&str>, chosen: ScreenCodecProfile, profile: RemoteScreenProfile, viewer_accepts_video: bool) -> ScreenCodecProfile {
+/// 측정용 프로필 강제 — `chosen` 은 진짜 길이 [화면] 단계로 고른 프로필(`capture_args::screen_codec_profile_for_step`)이다. `video` · `large-block` 도
+/// 그 이름을 모르는 뷰어 · 글자 우선에는 열지 않는다. 이 모듈은 가짜 도우미 빌드에만 있다(`native_capture` 의 `the_real_capture_path_takes_its_profile_from_the_screen_step_alone`).
+fn forced_screen_codec_profile(switch: Option<&str>, chosen: ScreenCodecProfile, profile: RemoteScreenProfile, viewer_accepts_video: bool, viewer_accepts_large_block: bool) -> ScreenCodecProfile {
     let video_step = matches!(profile, RemoteScreenProfile::VideoSharp | RemoteScreenProfile::VideoSmooth | RemoteScreenProfile::SlowLink);
     match switch {
         Some("screen") => ScreenCodecProfile::Screen,
         Some("video") if viewer_accepts_video && video_step => ScreenCodecProfile::Video,
+        Some("large-block") if viewer_accepts_large_block && video_step => ScreenCodecProfile::LargeBlock,
         _ => chosen,
     }
 }
 
-pub(crate) fn fake_forced_screen_codec_profile(chosen: ScreenCodecProfile, profile: RemoteScreenProfile, viewer_accepts_video: bool) -> ScreenCodecProfile {
-    forced_screen_codec_profile(std::env::var(FAKE_SCREEN_CODEC_PROFILE_ENV).ok().as_deref(), chosen, profile, viewer_accepts_video)
+pub(crate) fn fake_forced_screen_codec_profile(chosen: ScreenCodecProfile, profile: RemoteScreenProfile, viewer_accepts_video: bool, viewer_accepts_large_block: bool) -> ScreenCodecProfile {
+    forced_screen_codec_profile(std::env::var(FAKE_SCREEN_CODEC_PROFILE_ENV).ok().as_deref(), chosen, profile, viewer_accepts_video, viewer_accepts_large_block)
 }
 
 /// `GPV_REMOTE_FAKE_SLOW_LINK` 의 뜻 — (화소 수 상한, 기둥 수 하한, 요청 창 보정).
@@ -234,19 +235,22 @@ mod tests {
     #[test]
     fn the_switch_forces_a_profile_and_otherwise_keeps_the_steps_choice() {
         use RemoteScreenProfile as P;
-        use ScreenCodecProfile::{Screen, Video};
+        use ScreenCodecProfile::{LargeBlock, Screen, Video};
         let steps = [P::TextFirst, P::VideoSharp, P::VideoSmooth, P::SlowLink, P::Unknown];
         for profile in steps {
-            for viewer in [true, false] {
-                let chosen = crate::capture_args::screen_codec_profile_for_step(profile, viewer);
+            for (video, large_block) in [(false, false), (true, false), (true, true)] {
+                let chosen = crate::capture_args::screen_codec_profile_for_step(profile, video, large_block);
+                let forced = |switch| forced_screen_codec_profile(switch, chosen, profile, video, large_block);
                 // 없거나 모르는 값이면 단계가 고른 그대로
                 for switch in [None, Some(""), Some("Video"), Some("video "), Some("gsc2")] {
-                    assert_eq!(forced_screen_codec_profile(switch, chosen, profile, viewer), chosen, "{profile:?} {viewer} {switch:?}");
+                    assert_eq!(forced(switch), chosen, "{profile:?} {video} {large_block} {switch:?}");
                 }
-                assert_eq!(forced_screen_codec_profile(Some("screen"), chosen, profile, viewer), Screen, "{profile:?} {viewer}");
+                assert_eq!(forced(Some("screen")), Screen, "{profile:?} {video} {large_block}");
                 let video_step = profile != P::TextFirst && profile != P::Unknown;
-                let want = if viewer && video_step { Video } else { chosen };
-                assert_eq!(forced_screen_codec_profile(Some("video"), chosen, profile, viewer), want, "{profile:?} {viewer}: a viewer that did not announce gsc2 never gets it");
+                for (switch, announced, name) in [("video", video, Video), ("large-block", large_block, LargeBlock)] {
+                    let want = if announced && video_step { name } else { chosen };
+                    assert_eq!(forced(Some(switch)), want, "{profile:?} {video} {large_block}: a viewer that did not announce {name:?} never gets it");
+                }
             }
         }
     }

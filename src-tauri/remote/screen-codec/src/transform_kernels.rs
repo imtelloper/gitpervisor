@@ -2204,18 +2204,22 @@ mod ycbcr_simd128 {
     pub(super) fn row_to_rgb(luma: &[i16], cb: &[i16], cr: &[i16], out: &mut [u32]) -> usize {
         let n = out.len().min(luma.len()).min(cb.len()).min(cr.len()) / 8 * 8;
         let rounding = i32x4_splat(8192);
-        let (k_red, k_green_cb, k_green_cr, k_blue) = (i32x4_splat(6451), i32x4_splat(767), i32x4_splat(1917), i32x4_splat(7601));
+        // 이웃한 두 칸에 거는 곱수 (a, b): x · a + y · b 를 한 번에 센다
+        let pair = |a: i16, b: i16| i16x8(a, b, a, b, a, b, a, b);
+        let (k_red, k_green_cb, k_green_cr, k_blue) = (pair(4096, 6451), pair(4096, -767), pair(-1917, 8192), pair(4096, 7601));
+        let ones = i16x8_splat(1);
         for x in (0..n).step_by(8) {
             let (y, b, r) = (load8(&luma[x..]), load8(&cb[x..]), load8(&cr[x..]));
-            let channels = |y: v128, b: v128, r: v128| {
-                let y = i32x4_add(i32x4_shl(y, 12), rounding);
-                let red = i32x4_add(y, i32x4_mul(r, k_red));
-                let green = i32x4_sub(i32x4_sub(y, i32x4_mul(b, k_green_cb)), i32x4_mul(r, k_green_cr));
-                let blue = i32x4_add(y, i32x4_mul(b, k_blue));
+            let channels = |yr: v128, yb: v128, r1: v128| {
+                let red = i32x4_add(i32x4_dot_i16x8(yr, k_red), rounding);
+                let green = i32x4_add(i32x4_dot_i16x8(yb, k_green_cb), i32x4_dot_i16x8(r1, k_green_cr));
+                let blue = i32x4_add(i32x4_dot_i16x8(yb, k_blue), rounding);
                 (red, green, blue)
             };
-            let (red_lo, green_lo, blue_lo) = channels(i32x4_extend_low_i16x8(y), i32x4_extend_low_i16x8(b), i32x4_extend_low_i16x8(r));
-            let (red_hi, green_hi, blue_hi) = channels(i32x4_extend_high_i16x8(y), i32x4_extend_high_i16x8(b), i32x4_extend_high_i16x8(r));
+            let low = |a: v128, b: v128| i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(a, b);
+            let high = |a: v128, b: v128| i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(a, b);
+            let (red_lo, green_lo, blue_lo) = channels(low(y, r), low(y, b), low(r, ones));
+            let (red_hi, green_hi, blue_hi) = channels(high(y, r), high(y, b), high(r, ones));
             let (red, green, blue) = (saturate_to_u8(red_lo, red_hi), saturate_to_u8(green_lo, green_hi), saturate_to_u8(blue_lo, blue_hi));
             // 16비트 칸마다 B | G << 8, 그 옆 칸에 R | 0 << 8 → 32비트 칸 = 0x00RRGGBB
             let blue_green = i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(blue, green);

@@ -85,9 +85,13 @@ async function fetchScreenCodecWasm(url: URL): Promise<ArrayBuffer> {
 // instantiateStreaming 을 쓰지 않는다 — 자산 응답의 MIME 이 application/wasm 이 아닌 웹뷰(서빙 경로)에서 그것만 거절된다.
 async function loadScreenCodec(scalar: boolean): Promise<{ exports: ScreenCodecExports; simd: boolean }> {
   let bytes: ArrayBuffer | null = null;
-  if (!scalar) {
-    const simdBytes = await fetchScreenCodecWasm(new URL("./screen-codec-wasm/gsc-simd.wasm", import.meta.url));
-    if (WebAssembly.validate(simdBytes)) bytes = simdBytes;
+  // 빠른 판부터 — relaxed-simd 는 Chromium(WebView2)에 있고 WebKit 에는 없을 수 있다. gsc3 을 푸는 시간이 그 판에서 4분의 1쯤 짧다.
+  const simdBuilds = scalar ? [] : [new URL("./screen-codec-wasm/gsc-relaxed.wasm", import.meta.url), new URL("./screen-codec-wasm/gsc-simd.wasm", import.meta.url)];
+  for (const url of simdBuilds) {
+    const simdBytes = await fetchScreenCodecWasm(url);
+    if (!WebAssembly.validate(simdBytes)) continue;
+    bytes = simdBytes;
+    break;
   }
   const simd = bytes !== null;
   bytes ??= await fetchScreenCodecWasm(new URL("./screen-codec-wasm/gsc-scalar.wasm", import.meta.url));

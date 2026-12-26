@@ -20,6 +20,9 @@
 //! 스트림 머리(`lib.rs`): `GSC1` · 표시 폭 u16 LE · 높이 u16 LE(1 ~ 8192) · 세로 기둥 수 u8(1 ~ 4) · 코덱 인자(지금은 0바이트 — 남으면 열기 거절).
 //! 동영상 프로필(gsc2)은 머리가 `GSC2` 이고 기둥 수 뒤에 프로필 바이트 1 이 붙는다 — 장 문법은 아래 그대로이고 변환층 안만 다르다(색 잔차가
 //! 반 해상도, `transform_layer` 머리 주석).
+//! 큰 블록 프로필(gsc3)은 머리가 `GSC3` · 폭 · 높이뿐이고 기둥은 늘 하나다. 장 문법에서 다른 곳은 넷이다: q 자리의 바이트가 간격 번호(0 ~ 127,
+//! `large_block_tables`)이고, 구조층에 벡터 목록이 없고(`structure_layer` 머리 주석), 무손실 화소층이 띠 머리 없는 띠 하나이고 확률을 섞지 않으며
+//! (`exact_layer` 머리 주석), 변환층 구간이 큰 블록 변환층(`large_block_syntax` 머리 주석)이다.
 //! 안쪽 그림은 두 변을 8의 배수(최소 16)로 채운 크기다. 정수는 모두 LE, varint 는 7비트씩 아래부터(최대 5바이트).
 //! 채운 그림은 세로 기둥으로 나뉘고 기둥마다 아래 장이 따로 돈다 — 기둥 경계와 기둥 장을 잇는 모양은 `screen_columns` 머리 주석. 기둥이
 //! 하나면 장은 아래 그대로다. 이 아래의 "캔버스 · 장" 은 기둥 하나의 것이다.
@@ -43,6 +46,9 @@
 
 use crate::encoder_threads::EncoderThreads;
 use crate::exact_layer::{ContextOffset, ExactLayer, ExactTemporalContext};
+use crate::large_block_layer::{LargeBlockLayer, Screen};
+use crate::large_block_search::LargeBlockEncoder;
+use crate::quick_decision::{decide_transform_cells, fresh_pixels, QuickInputs};
 use crate::reconstruction_hash::ReconstructionHash;
 use crate::structure_layer::{
     block_class, block_op_context, run_busy_pieces, BlockOp, ContextVector, StructureDecoder, StructureFrame, StructureGeometry, StructureModel, StructureReconstruction,
@@ -52,6 +58,7 @@ use crate::structure_search::{frequent_motion_vectors, BlockProposal, StructureS
 use crate::transform_layer::{TransformLayer, TRANSFORM_STEP};
 use crate::transform_search::BundleQuote;
 use crate::{EncodedScreenFrame, ScreenCodecError, ScreenCodecProfile, SCREEN_BLOCK};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const FRAME_RESET: u8 = 1;
@@ -62,6 +69,15 @@ const LAMBDA_SCALE: f64 = 2.0;
 /// 초기화 장(빈 무손실 모델)의 무손실 실제/추정 비율. 첫 장 측정값은 0.13~0.55(중앙 0.27)지만 120장 시험에서 0.25 가 0.2 보다
 /// video_window +3.1% · slides +0.3% 나빠 0.2 를 둔다(시제품 측정).
 const EXACT_FIRST_FRAME_RATIO: f64 = 0.2;
+/// 큰 블록 변환층이 쓰는 비트 / `quick_decision` 의 어림: 뒤 장, 초기화 장.
+const LARGE_BLOCK_BIT_RATIO: [f64; 2] = [0.45, 1.0];
+/// 큰 블록 변환층은 초기화 장을 눈금 이만큼 더 곱게 그린다 — 뒤 장들이 거기에 기댄다.
+const LARGE_BLOCK_RESET_FINER: u8 = 2;
+/// 묶음은 큰 블록 변환보다 이만큼까지 비싸도 고른다 — 오차 없이 그린 칸은 뒤 장들이 그대로 물려받는다.
+const BUNDLE_WORTH: f64 = 1.1;
+/// 새 화소 하나가 무손실에서 쓰는 비트의 하한: 뒤 장, 초기화 장. 그리고 화면이 통째로 바뀐 장에서 믿는 상한.
+const FRESH_PIXEL_BITS: [f64; 2] = [6.0, 12.0];
+const FRESH_PIXEL_BITS_MOST: f64 = 12.0;
 
 pub(crate) fn frame_is_reset(frame: &[u8]) -> bool {
     frame.first().is_some_and(|flags| flags & FRAME_RESET != 0)
@@ -129,6 +145,15 @@ impl FrameGeometry {
     fn busy_macroblocks<'a>(&self, changed_rows: &'a [bool]) -> impl Iterator<Item = usize> + 'a {
         let mbs_wide = self.mbs_wide;
         (0..self.mbs_high).filter(move |&my| macroblock_row_is_busy(changed_rows, my)).flat_map(move |my| my * mbs_wide..(my + 1) * mbs_wide)
+    }
+
+    /// 바뀐 블록이 든 MB 들.
+    fn changed_macroblocks(&self, changed: &[bool], changed_rows: &[bool]) -> Vec<bool> {
+        let mut out = vec![false; self.mbs_wide * self.mbs_high];
+        for mb in self.busy_macroblocks(changed_rows) {
+            out[mb] = self.blocks_of(mb).any(|k| changed[k]);
+        }
+        out
     }
 
     /// `exact_blocks` 의 인코더 판: 부호화 블록은 바뀐 블록 줄에만 있으므로 그 줄만 센다(나머지는 거짓 — 결과가 같다).
@@ -248,9 +273,10 @@ fn choose_bundle_blocks(inputs: &BundleCostInputs<'_>, changed: &[bool], changed
     // 먼저 장 시작 모델로 센 복사 · 채우기 비트(가장 비싼 문맥 · 목록에 없는 경우)까지만 무손실을 센다. 장 안에서 확률이 옮겨
     // 다른 후보가 그보다 비싸지면 고르는 차례에서 그 비트까지 다시 센다(멈춘 값은 하한이라 그것만으로 무손실을 고르지 않는다)
     let worst_flags = |op: &BlockOp| (0..BLOCK_OP_CONTEXTS).map(|c| structure.op_flag_bits(c, op)).max().unwrap_or(0);
-    let worst_repeat = (0..4).map(|i| structure.repeat_vector_bits(i)).max().unwrap_or(0);
+    let kept = structure.recent_vectors_kept();
+    let worst_repeat = (0..kept).map(|i| structure.repeat_vector_bits(i)).max().unwrap_or(0);
     let first_limit = |proposal: &BlockProposal| -> Option<u32> {
-        let copy = proposal.copy.map(|v| worst_flags(&BlockOp::Copy(v)) + worst_repeat.max(structure.new_vector_bits(v, 4)));
+        let copy = proposal.copy.map(|v| worst_flags(&BlockOp::Copy(v)) + worst_repeat.max(structure.new_vector_bits(v, kept)));
         let fill = proposal.fill.map(|color| worst_flags(&BlockOp::Fill(color)) + structure.color_bits(&[], color));
         copy.into_iter().chain(fill).min()
     };
@@ -449,12 +475,20 @@ fn elapsed_ms(_: StageClock, _: StageClock) -> f64 {
     0.0
 }
 
+/// 변환층 자리에 앉는 것 — 프로필이 정한다.
+enum TransformEncoder {
+    /// gsc1 · gsc2
+    Macroblock(TransformLayer),
+    /// gsc3
+    LargeBlock(Box<LargeBlockEncoder>),
+}
+
 /// 초기화 장마다 통째로 새로 만드는 인코더 상태.
 struct EncoderCore {
     structure: StructureSearch,
     reconstruction: StructureReconstruction,
     exact: ExactLayer,
-    transform: TransformLayer,
+    transform: TransformEncoder,
     canvas: Vec<u32>,
     /// 부호화 목표: 장 사이에는 캔버스와 같고, 장 안에서는 이번 장 바뀐 블록 자리가 원본이다. 바뀐 블록만 고쳐 쓴다.
     target: Vec<u32>,
@@ -468,10 +502,13 @@ impl EncoderCore {
     fn new(width: usize, height: usize, profile: ScreenCodecProfile) -> EncoderCore {
         const FITS: &str = "screen encoder buffers fit in memory";
         EncoderCore {
-            structure: StructureSearch::new(width, height),
+            structure: StructureSearch::new(width, height, profile),
             reconstruction: StructureReconstruction::new(width, height).expect(FITS),
-            exact: ExactLayer::new(width, height),
-            transform: TransformLayer::new(width, height, profile).expect(FITS),
+            exact: ExactLayer::new(width, height, profile),
+            transform: match profile {
+                ScreenCodecProfile::Screen | ScreenCodecProfile::Video => TransformEncoder::Macroblock(TransformLayer::new(width, height, profile).expect(FITS)),
+                ScreenCodecProfile::LargeBlock => TransformEncoder::LargeBlock(Box::new(LargeBlockEncoder::new(width.next_multiple_of(16), height.next_multiple_of(16)).expect(FITS))),
+            },
             canvas: vec![0; width * height],
             target: vec![0; width * height],
             hash: ReconstructionHash::new(width, height).expect(FITS),
@@ -486,6 +523,8 @@ pub(crate) struct DifferenceEncoder {
     geometry: FrameGeometry,
     height: usize,
     threads: EncoderThreads,
+    /// 큰 블록 변환층이 비트열을 싣는 동안 나머지 일을 나누는 레인
+    threads_beside: Option<EncoderThreads>,
     profile: ScreenCodecProfile,
     quality: u8,
     pending_reset: bool,
@@ -519,6 +558,7 @@ impl DifferenceEncoder {
         Self {
             geometry: FrameGeometry::new(width, height),
             height,
+            threads_beside: (profile == ScreenCodecProfile::LargeBlock).then(|| threads.lane_beside()),
             threads,
             profile,
             quality: 0,
@@ -592,9 +632,12 @@ impl DifferenceEncoder {
             return EncodedScreenFrame::Unchanged;
         }
         let proposals = core.structure.proposals();
-        let quality = self.quality;
-        if quality > 0 {
-            core.transform.sync_stale_reference(&core.canvas, Some(threads));
+        let quality = match core.transform {
+            TransformEncoder::LargeBlock(_) if reset && self.quality > 0 => self.quality.saturating_sub(LARGE_BLOCK_RESET_FINER).max(1),
+            _ => self.quality,
+        };
+        if let (true, TransformEncoder::Macroblock(layer)) = (quality > 0, &mut core.transform) {
+            layer.sync_stale_reference(&core.canvas, Some(threads));
         }
         core.reconstruction.begin_frame(&core.canvas, &run_jobs);
         self.changed.clear();
@@ -621,46 +664,49 @@ impl DifferenceEncoder {
         };
         choose_bundle_blocks(&inputs, changed, changed_rows, &mut self.bundle, threads);
         let bundle = &self.bundle;
-        // 변환층 탐색 출발점: 묶음 결정이 복사로 고른 블록에 가장 많이 쓴 직전 화면 벡터(스크롤 · 창 끌기 · 지도 이동의 전역 움직임).
-        // 변환층은 출발점 둘레만 다듬어서, 출발점이 몇 블록의 우연에 달려 있으면 한 장이 몇 배가 된다(슬라이드 넘김) — 그래서 셋을 뒤에 붙인다
         // 바뀌지 않은 블록의 묶음 결정은 기본값(명령 없음) · 제안은 기본값(증인 없음)이라 바뀐 블록 줄만 훑어도 나오는 벡터 · 차례가 같다
         let copies = || geometry.busy_block_rows(changed_rows).flat_map(|row| &bundle[row]).filter_map(|choice| if let Some(BlockOp::Copy(v)) = choice.op { Some(v) } else { None });
-        let mut motion_hints: Vec<(i32, i32)> = frequent_motion_vectors(copies(), |age| age == 0).iter().map(|v| (v.dx, v.dy)).collect();
-        if let [Some(a), Some(b)] = self.recent_motion {
-            // 등가속 외삽(2a - b): 넘김 · 관성 스크롤은 장마다 속도가 고르게 줄어 직전 벡터에서 벗어난다
-            // 복사 벡터가 없는 장이 이어지면 이 값이 recent_motion 으로 되먹여 끝없이 자란다(진짜 벡터가 끼면 폭이 뛴다). 화면 밖 벡터는
-            // vector_in_range 가 버려 비트열에 닿지 않으니, 감아서 릴리스와 같은 값을 디버그에서도 낸다(넘침 검사가 켜진 dev 빌드의 긴 실행이 패닉했다).
-            // ponytail: 되먹임 자체를 끊으면(고른 벡터만 넣기) 힌트 칸이 비어 인코더 출력이 바뀐다 — 장면 묶음으로 잰 뒤에 바꾼다
-            let extrapolated = (a.0.wrapping_mul(2).wrapping_sub(b.0), a.1.wrapping_mul(2).wrapping_sub(b.1));
-            if a != b && !motion_hints.contains(&extrapolated) {
-                motion_hints.push(extrapolated);
+        // 변환층 탐색 출발점: 묶음 결정이 복사로 고른 블록에 가장 많이 쓴 직전 화면 벡터(스크롤 · 창 끌기 · 지도 이동의 전역 움직임).
+        // 변환층은 출발점 둘레만 다듬어서, 출발점이 몇 블록의 우연에 달려 있으면 한 장이 몇 배가 된다(슬라이드 넘김) — 그래서 셋을 뒤에 붙인다
+        // 큰 블록 변환층은 제 벡터를 스스로 찾는다 — 여기 모은 것을 넘기지 않는다
+        if let TransformEncoder::Macroblock(layer) = &mut core.transform {
+            let mut motion_hints: Vec<(i32, i32)> = frequent_motion_vectors(copies(), |age| age == 0).iter().map(|v| (v.dx, v.dy)).collect();
+            if let [Some(a), Some(b)] = self.recent_motion {
+                // 등가속 외삽(2a - b): 넘김 · 관성 스크롤은 장마다 속도가 고르게 줄어 직전 벡터에서 벗어난다
+                // 복사 벡터가 없는 장이 이어지면 이 값이 recent_motion 으로 되먹여 끝없이 자란다(진짜 벡터가 끼면 폭이 뛴다). 화면 밖 벡터는
+                // vector_in_range 가 버려 비트열에 닿지 않으니, 감아서 릴리스와 같은 값을 디버그에서도 낸다(넘침 검사가 켜진 dev 빌드의 긴 실행이 패닉했다).
+                // ponytail: 되먹임 자체를 끊으면(고른 벡터만 넣기) 힌트 칸이 비어 인코더 출력이 바뀐다 — 장면 묶음으로 잰 뒤에 바꾼다
+                let extrapolated = (a.0.wrapping_mul(2).wrapping_sub(b.0), a.1.wrapping_mul(2).wrapping_sub(b.1));
+                if a != b && !motion_hints.contains(&extrapolated) {
+                    motion_hints.push(extrapolated);
+                }
             }
-        }
-        if let Some(&top) = motion_hints.first() {
-            self.recent_motion = [Some(top), self.recent_motion[0]];
-        }
-        // 굴려 찾기가 본 직전 화면 복사(다른 목록의 벡터에 가려 고르지 않은 것), 그리고 앞 장 복사의 벡터 — 멈췄다 움직이기 시작한 곳은
-        // 두 장 전 벡터가 직전 장 움직임과 같다
-        let witnesses = geometry.busy_block_rows(changed_rows).flat_map(|row| &core.structure.proposals()[row]).filter_map(|p| p.witness);
-        for v in frequent_motion_vectors(witnesses, |_| true).into_iter().chain(frequent_motion_vectors(copies(), |age| age > 0)) {
-            if !motion_hints.contains(&(v.dx, v.dy)) {
-                motion_hints.push((v.dx, v.dy));
+            if let Some(&top) = motion_hints.first() {
+                self.recent_motion = [Some(top), self.recent_motion[0]];
             }
+            // 굴려 찾기가 본 직전 화면 복사(다른 목록의 벡터에 가려 고르지 않은 것), 그리고 앞 장 복사의 벡터 — 멈췄다 움직이기 시작한 곳은
+            // 두 장 전 벡터가 직전 장 움직임과 같다
+            let witnesses = geometry.busy_block_rows(changed_rows).flat_map(|row| &core.structure.proposals()[row]).filter_map(|p| p.witness);
+            for v in frequent_motion_vectors(witnesses, |_| true).into_iter().chain(frequent_motion_vectors(copies(), |age| age > 0)) {
+                if !motion_hints.contains(&(v.dx, v.dy)) {
+                    motion_hints.push((v.dx, v.dy));
+                }
+            }
+            layer.set_motion_hints(&motion_hints);
+            // 변환층의 앞 장 참조는 바뀐 블록의 1/4 이상을 구조층이 앞 장(나이 ≥ 1)에서 움직여 복사했을 때만 켠다: 흐르는 차트는 1/3 화소씩
+            // 흘러 직전 화면에는 맞지 않고 몇 장 전 화면에 정수 화소로 맞는다(dashboard 는 장마다 바뀐 블록의 절반쯤). 지도 끌기는 앞 장 복사가
+            // 바뀐 블록의 1% 도 안 되는데 켜면 MB 마다 후보를 더 재고 참조 번호를 써서 +1.2% · 인코드 +15% 였다. 1/8 로 두었을 때 ui_anim 은
+            // 1/7 쯤인 장 15개에서 켜져 앞 장 참조를 고른 MB 가 모두 넷(그 벡터의 복사와 떨어진 곳)이었는데, 그 몇 MB 가 바꾼 복원이 뒤 장으로
+            // 번져 눈금 44 · 48 이 +1.6 · +1.3% 였다
+            let older_copies = copies().filter(|v| v.source == SOURCE_PREVIOUS && v.age > 0 && (v.dx, v.dy) != (0, 0)).count();
+            let changed_blocks: usize = geometry.busy_block_rows(changed_rows).map(|row| changed[row].iter().filter(|&&c| c).count()).sum();
+            let older: Vec<(u32, i32, i32)> = if older_copies > 0 && older_copies * 4 >= changed_blocks {
+                frequent_motion_vectors(copies(), |age| age > 0).iter().map(|v| (v.age, v.dx, v.dy)).collect()
+            } else {
+                Vec::new()
+            };
+            layer.set_older_motion_hints(&older);
         }
-        core.transform.set_motion_hints(&motion_hints);
-        // 변환층의 앞 장 참조는 바뀐 블록의 1/4 이상을 구조층이 앞 장(나이 ≥ 1)에서 움직여 복사했을 때만 켠다: 흐르는 차트는 1/3 화소씩
-        // 흘러 직전 화면에는 맞지 않고 몇 장 전 화면에 정수 화소로 맞는다(dashboard 는 장마다 바뀐 블록의 절반쯤). 지도 끌기는 앞 장 복사가
-        // 바뀐 블록의 1% 도 안 되는데 켜면 MB 마다 후보를 더 재고 참조 번호를 써서 +1.2% · 인코드 +15% 였다. 1/8 로 두었을 때 ui_anim 은
-        // 1/7 쯤인 장 15개에서 켜져 앞 장 참조를 고른 MB 가 모두 넷(그 벡터의 복사와 떨어진 곳)이었는데, 그 몇 MB 가 바꾼 복원이 뒤 장으로
-        // 번져 눈금 44 · 48 이 +1.6 · +1.3% 였다
-        let older_copies = copies().filter(|v| v.source == SOURCE_PREVIOUS && v.age > 0 && (v.dx, v.dy) != (0, 0)).count();
-        let changed_blocks: usize = geometry.busy_block_rows(changed_rows).map(|row| changed[row].iter().filter(|&&c| c).count()).sum();
-        let older: Vec<(u32, i32, i32)> = if older_copies > 0 && older_copies * 4 >= changed_blocks {
-            frequent_motion_vectors(copies(), |age| age > 0).iter().map(|v| (v.age, v.dx, v.dy)).collect()
-        } else {
-            Vec::new()
-        };
-        core.transform.set_older_motion_hints(&older);
         let frequent_vectors: Vec<ContextVector> = frequent_motion_vectors(copies(), |_| true).iter().map(|v| ContextVector { age: v.age, dx: v.dx, dy: v.dy }).collect();
         let transform = &mut self.transform;
         transform.clear();
@@ -669,9 +715,15 @@ impl DifferenceEncoder {
         // 무손실 추정이 무손실로 정한 블록을 모두 덮었을 때만 보정 계수를 배운다(눈금 0 에서는 무손실뿐이라 따로 세지 않는다)
         let mut estimated_exact = None;
         let any_changed = changed.contains(&true);
+        if let TransformEncoder::LargeBlock(encoder) = &mut core.transform {
+            encoder.skip_look(&geometry.changed_macroblocks(changed, changed_rows));
+        }
         if quality > 0 && any_changed {
             let lambda = lambda(quality);
-            let transform_ratio = core.transform_calibration.ratio();
+            let transform_ratio = match core.transform {
+                TransformEncoder::Macroblock(_) => core.transform_calibration.ratio(),
+                TransformEncoder::LargeBlock(_) => LARGE_BLOCK_BIT_RATIO[reset as usize],
+            };
             let structure = core.structure.model();
             let macroblocks = MacroblockBundleCosts::new(geometry, changed, changed_rows, bundle, structure, transform_ratio);
             // 묶음 비용이 변환의 가장 싼 비용(방식 · 남김 비트 + 변환 1비트, 왜곡 0 으로 친 값)보다 작으면 변환을 따져 보지 않는다
@@ -680,6 +732,27 @@ impl DifferenceEncoder {
             candidates.extend((0..transform.len()).map(|mb| macroblocks.changed[mb] && !macroblocks.bundle_is_surely_cheaper(mb)));
             let converted_exact: u64 = (0..transform.len()).filter(|&mb| macroblocks.changed[mb] && !candidates[mb]).map(|mb| macroblocks.exact_estimate[mb] as u64).sum();
             let (exact, target, references) = (&core.exact, &core.target, core.reconstruction.references());
+            let fresh = |mx: usize, my: usize| fresh_pixels(target, references[0], geometry.width, mx, my, macroblocks.exact_pending[my * geometry.mbs_wide + mx]);
+            let mut exact_ratio = exact_ratio;
+            if let (TransformEncoder::LargeBlock(_), false) = (&core.transform, reset) {
+                // 화면이 통째로 바뀐 장에는 앞 장들에서 배운 비율이 맞지 않는다: 다른 글자 화면으로 넘어가면 어림이 실제의 네 배라, 글자가 변환으로
+                // 가 흐려진다. 후보 몇십 칸을 세어, 새 화소 하나에 `FRESH_PIXEL_BITS_MOST`(잰 장들의 위쪽)를 넘게 보는 비율은 거기까지 낮춘다
+                let picked: Vec<usize> = (0..transform.len()).filter(|&mb| candidates[mb]).collect();
+                if picked.len() * 8 >= transform.len() {
+                    let samples: Vec<usize> = picked.iter().copied().step_by(picked.len().div_ceil(64)).collect();
+                    let sums = [const { AtomicU64::new(0) }; 2];
+                    threads.run(samples.len(), &|k| {
+                        let (mx, my) = (samples[k] % geometry.mbs_wide, samples[k] / geometry.mbs_wide);
+                        let bits = exact.estimate_blocks_bits(target, references, mx, my, macroblocks.exact_pending[samples[k]], ContextVector::STILL, u32::MAX);
+                        sums[0].fetch_add(fresh(mx, my) as u64, Ordering::Relaxed);
+                        sums[1].fetch_add(bits as u64, Ordering::Relaxed);
+                    });
+                    let [pixels, bits] = sums.map(AtomicU64::into_inner);
+                    if pixels >= 1000 {
+                        exact_ratio = exact_ratio.min(FRESH_PIXEL_BITS_MOST * 256.0 * pixels as f64 / bits.max(1) as f64);
+                    }
+                }
+            }
             // 변환층이 MB 줄마다 스레드를 나눠 결정하며, MB 마다 이 견적과 견준다. 무손실 추정은 비용이 `cost_limit` 을 넘는 순간 멈춘다
             // (그때의 비용은 하한이라 그 값으로도 견줄 수 있다)
             let bundle_quote = |mx: usize, my: usize, cost_limit: f64| -> BundleQuote {
@@ -699,8 +772,62 @@ impl DifferenceEncoder {
                     transform_bit_cost: lambda * transform_ratio,
                 }
             };
-            let history = core.reconstruction.references();
-            let (decided_transform, decided_exact) = core.transform.decide_frame(target, candidates, reset, quality, threads, &bundle_quote, transform, history);
+            let (decided_transform, decided_exact) = match &mut core.transform {
+                TransformEncoder::Macroblock(layer) => layer.decide_frame(target, candidates, reset, quality, threads, &bundle_quote, transform, references),
+                TransformEncoder::LargeBlock(_) if !candidates.contains(&true) => (0, 0),
+                TransformEncoder::LargeBlock(encoder) => {
+                    if !reset {
+                        encoder.sync(&core.canvas, geometry.width, threads);
+                    }
+                    encoder.look(target, geometry.width, &macroblocks.changed, threads);
+                    encoder.search_nearest(candidates, 2 * quality, threads);
+                    let (source, nearest) = encoder.nearest();
+                    let vector_at = |cx: usize, cy: usize| nearest.and_then(|(_, field)| field.cell(cx, cy)).unwrap_or_default();
+                    let inputs = QuickInputs {
+                        source,
+                        before: nearest.map(|(before, _)| (before, &vector_at as &(dyn Fn(usize, usize) -> [i16; 2] + Sync))),
+                        candidates,
+                        quality,
+                        bit_cost: lambda,
+                        fresh_cost: lambda * exact_ratio * FRESH_PIXEL_BITS[reset as usize],
+                        fresh: &fresh,
+                        bundle_quote: &bundle_quote,
+                    };
+                    let mut exact_bits = decide_transform_cells(&inputs, threads, transform);
+                    if transform.contains(&true) {
+                        // 어림으로 변환에 보낸 칸도 참 비용이 나오면 다시 견준다 — 글자는 어림보다 몇 배 비싸게 실린다
+                        let returned = AtomicU64::new(0);
+                        let blocks = geometry.mbs_wide.div_ceil(2);
+                        let is_kept = |block: usize, cells: u8, bits: f64| {
+                            let cells = || (0..4).filter(|k| cells >> k & 1 == 1).map(|k| (block % blocks * 2 + k % 2, block / blocks * 2 + k / 2));
+                            let (mut bundle_least, mut transform) = (0.0, lambda * bits);
+                            for (mx, my) in cells() {
+                                let quote = bundle_quote(mx, my, -1.0);
+                                bundle_least += quote.cost + fresh(mx, my) as f64 * inputs.fresh_cost;
+                                transform += quote.transform_syntax_cost;
+                            }
+                            // 새 화소 수로 센 하한이 이미 비싸면 무손실 견적은 세지 않는다
+                            if bundle_least >= transform * BUNDLE_WORTH {
+                                return true;
+                            }
+                            let (mut bundle, mut exact_bits) = (0.0, 0);
+                            for (mx, my) in cells() {
+                                let quote = bundle_quote(mx, my, f64::INFINITY);
+                                bundle += quote.cost;
+                                exact_bits += quote.exact_bits as u64;
+                            }
+                            let is_kept = bundle >= transform * BUNDLE_WORTH;
+                            if !is_kept {
+                                returned.fetch_add(exact_bits, Ordering::Relaxed);
+                            }
+                            is_kept
+                        };
+                        encoder.decide(2 * quality, transform, &is_kept, threads);
+                        exact_bits += returned.into_inner();
+                    }
+                    (0, exact_bits)
+                }
+            };
             estimated_transform = decided_transform;
             estimated_exact = Some(decided_exact + converted_exact.div_ceil(256));
         }
@@ -765,14 +892,15 @@ impl DifferenceEncoder {
         let has_exact = exact_blocks.contains(&true);
         // 띠 하나짜리 무손실 부호화는 한 스레드로 돈다 — 변환층 마무리(디블로킹 · 평면 셋)와 같은 회차에 얹어 기다리는 시간을 겹친다.
         // 띠가 여럿이면 무손실 층이 스레드를 다 쓰므로 차례로 한다
-        let exact_alongside_transform = has_exact && has_transform && threads.count() > 1 && ExactLayer::encodes_in_one_band(exact_blocks);
+        // 큰 블록 변환층은 무손실 화소까지 그려 둔 화면에 그리므로 늘 그 뒤다
+        let exact_alongside_transform = matches!(core.transform, TransformEncoder::Macroblock(_)) && has_exact && has_transform && threads.count() > 1 && ExactLayer::encodes_in_one_band(exact_blocks);
         if has_exact && !exact_alongside_transform {
             let previous = ExactTemporalContext { references: core.reconstruction.references(), offsets: context_offsets, macroblocks_wide: geometry.mbs_wide };
             core.exact.encode(&core.target, previous, exact_blocks, threads, &mut exact_bytes);
         }
         let t3 = stage_clock();
         let mut transform_bytes = Vec::new();
-        if has_transform {
+        if let (true, TransformEncoder::Macroblock(layer)) = (has_transform, &mut core.transform) {
             let previous = ExactTemporalContext { references: core.reconstruction.references(), offsets: context_offsets, macroblocks_wide: geometry.mbs_wide };
             let (exact, target) = (Mutex::new((&mut core.exact, &mut exact_bytes)), &core.target);
             let in_place = EncoderThreads::new(1);
@@ -782,15 +910,23 @@ impl DifferenceEncoder {
                 layer.encode(target, previous, exact_blocks, &in_place, out);
             };
             let alongside: Option<&(dyn Fn() + Sync)> = if exact_alongside_transform { Some(&exact_job) } else { None };
-            core.transform.encode(&mut core.canvas, transform, coded, quality, threads, alongside, &mut transform_bytes);
+            layer.encode(&mut core.canvas, transform, coded, quality, threads, alongside, &mut transform_bytes);
         }
         if has_exact {
             geometry.copy_picked_blocks(&mut core.canvas, &core.target, changed_rows, &|k| exact_blocks[k], threads);
         }
+        if let (true, TransformEncoder::LargeBlock(encoder)) = (has_transform, &mut core.transform) {
+            // 복호기도 이 층을 풀 때 구조층 · 무손실 화소까지 그린 화면을 갖고 있다
+            let beside = self.threads_beside.as_ref().unwrap_or(threads);
+            transform_bytes = encoder.encode(2 * quality, transform, Some(Screen { pixels: &mut core.canvas, width: geometry.width, coded }), threads, beside);
+        }
         let t4 = stage_clock();
         core.reconstruction.finish(&mut core.canvas);
         let dirty = geometry.reference_dirty_in_rows(touched, coded, transform, changed_rows);
-        core.transform.mark_stale_reference(&dirty);
+        match &mut core.transform {
+            TransformEncoder::Macroblock(layer) => layer.mark_stale_reference(&dirty),
+            TransformEncoder::LargeBlock(encoder) => encoder.layer.mark_stale(&dirty),
+        }
         // 다음 장을 위해 목표를 캔버스로 맞추고, 바뀐 블록만 해시를 다시 센다
         geometry.copy_picked_blocks(&mut core.target, &core.canvas, changed_rows, &|k| touched[k], threads);
         core.hash.update(&core.canvas, touched, &run_jobs);
@@ -809,7 +945,10 @@ impl DifferenceEncoder {
         out.push(if reset { FRAME_RESET } else { 0 } | if has_transform { FRAME_HAS_TRANSFORM } else { 0 });
         put_varint(out, sequence);
         if has_transform {
-            out.push(quality);
+            out.push(match core.transform {
+                TransformEncoder::Macroblock(_) => quality,
+                TransformEncoder::LargeBlock(_) => 2 * quality,
+            });
         }
         let mut sections = vec![&structure_bytes, &exact_bytes];
         if has_transform {
@@ -898,10 +1037,18 @@ impl MacroblockBundleCosts {
     }
 }
 
+/// 변환층 자리에 앉는 것 — 프로필이 정한다.
+enum TransformDecoder {
+    /// gsc1 · gsc2
+    Macroblock(TransformLayer),
+    /// gsc3
+    LargeBlock(Box<LargeBlockLayer>),
+}
+
 struct DecoderCore {
     structure: StructureDecoder,
     exact: ExactLayer,
-    transform: TransformLayer,
+    transform: TransformDecoder,
     canvas: Vec<u32>,
     hash: ReconstructionHash,
     sequence: u32,
@@ -912,9 +1059,12 @@ impl DecoderCore {
         // 가장 큰 것부터 잡는다 — 못 잡을 크기면 첫 할당에서 거절된다
         let canvas = crate::try_filled_vec(width * height, 0, "decoder canvas")?;
         Ok(DecoderCore {
-            structure: StructureDecoder::new(width, height)?,
-            exact: ExactLayer::new(width, height),
-            transform: TransformLayer::new(width, height, profile)?,
+            structure: StructureDecoder::new(width, height, profile)?,
+            exact: ExactLayer::new(width, height, profile),
+            transform: match profile {
+                ScreenCodecProfile::Screen | ScreenCodecProfile::Video => TransformDecoder::Macroblock(TransformLayer::new(width, height, profile)?),
+                ScreenCodecProfile::LargeBlock => TransformDecoder::LargeBlock(Box::new(LargeBlockLayer::new(width.next_multiple_of(16), height.next_multiple_of(16))?)),
+            },
             canvas,
             hash: ReconstructionHash::new(width, height)?,
             sequence: 0,
@@ -969,14 +1119,18 @@ impl DifferenceDecoder {
         let (body, hash) = frame.split_at(body);
         let hash = u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]);
         let reset = flags & FRAME_RESET != 0;
+        let mut position = 1;
+        let sequence = get_varint(body, &mut position)?;
+        // 망가진 초기화 장은 상태를 새로 잡기 전에 거른다 — 몇 바이트로 큰 버퍼를 잡았다 놓게 하지 않는다
+        if reset && sequence != 0 {
+            return Err(format!("sequence gap: got {sequence} in a reset frame"));
+        }
         if reset && !std::mem::take(&mut self.core_is_fresh) {
             self.core = None;
             self.core = Some(DecoderCore::new(self.geometry.width, self.height, self.profile)?);
         }
         self.core_is_fresh = false;
         let core = self.core.as_mut().ok_or("no decoder state: the last reset frame could not allocate it")?;
-        let mut position = 1;
-        let sequence = get_varint(body, &mut position)?;
         if sequence != core.sequence {
             return Err(format!("sequence gap: got {sequence}, want {}", core.sequence));
         }
@@ -991,10 +1145,17 @@ impl DifferenceDecoder {
         let structure_bytes = take_section(body, &mut position)?;
         let (exact_bytes, transform_bytes) = if has_transform { (take_section(body, &mut position)?, &body[position..]) } else { (&body[position..], &[][..]) };
         let geometry = &self.geometry;
-        if has_transform {
-            core.transform.sync_stale_reference(&core.canvas, None);
+        let run_jobs = |jobs: usize, work: &(dyn Fn(usize) + Sync)| (0..jobs).for_each(work);
+        match &mut core.transform {
+            _ if !has_transform => {}
+            TransformDecoder::Macroblock(layer) => layer.sync_stale_reference(&core.canvas, None),
+            TransformDecoder::LargeBlock(_) if reset => {}
+            TransformDecoder::LargeBlock(layer) => {
+                layer.sync(&core.canvas, geometry.width, &run_jobs)?;
+            }
         }
-        let frame = core.structure.decode_apply(structure_bytes, &mut core.canvas, &mut self.coded_blocks)?;
+        let draws_unseen = matches!(core.transform, TransformDecoder::LargeBlock(_));
+        let frame = core.structure.decode_apply(structure_bytes, &mut core.canvas, &mut self.coded_blocks, draws_unseen)?;
         collect_touched_blocks(&frame.ops, &mut self.touched);
         for (changed, &touched) in self.changed.iter_mut().zip(&self.touched) {
             *changed = reset || touched;
@@ -1017,18 +1178,35 @@ impl DifferenceDecoder {
         } else if !exact_bytes.is_empty() {
             return Err("exact bytes without exact blocks".into());
         }
-        if has_transform {
-            core.transform.decode(transform_bytes, quality, &mut core.canvas, transform, coded, core.structure.reconstruction.references())?;
+        match &mut core.transform {
+            _ if !has_transform => {}
+            TransformDecoder::Macroblock(layer) => layer.decode(transform_bytes, quality, &mut core.canvas, transform, coded, core.structure.reconstruction.references())?,
+            TransformDecoder::LargeBlock(layer) => {
+                let screen = Screen { pixels: &mut core.canvas, width: geometry.width, coded };
+                layer.decode(transform_bytes, quality, transform, Some(screen)).map_err(|corrupt| corrupt.0.to_string())?;
+            }
         }
         core.structure.reconstruction.finish(&mut core.canvas);
         let dirty = geometry.reference_dirty(&self.touched, coded, transform);
-        core.transform.mark_stale_reference(&dirty);
+        match &mut core.transform {
+            TransformDecoder::Macroblock(layer) => layer.mark_stale_reference(&dirty),
+            TransformDecoder::LargeBlock(layer) => layer.mark_stale(&dirty),
+        }
         core.sequence = core.sequence.wrapping_add(1);
-        core.hash.update(&core.canvas, &self.touched, &|jobs, work| (0..jobs).for_each(work));
+        core.hash.update(&core.canvas, &self.touched, &run_jobs);
         if core.hash.value() != hash {
             return Err(format!("reconstruction hash mismatch at sequence {sequence}"));
         }
         Ok(&self.changed)
+    }
+
+    /// 큰 블록 변환층의 지금 확률.
+    #[cfg(test)]
+    pub(crate) fn large_block_model(&mut self) -> &mut crate::large_block_syntax::LargeBlockModel {
+        match self.core.as_mut().map(|core| &mut core.transform) {
+            Some(TransformDecoder::LargeBlock(layer)) => &mut layer.model,
+            _ => panic!("no large block layer"),
+        }
     }
 
     /// 초기화 장을 만들지 못한 디코더(할당 실패)는 빈 화면을 내놓는다 — 부른 쪽은 이미 `Err` 를 받아 초기화 장을 기다린다.
@@ -1036,6 +1214,9 @@ impl DifferenceDecoder {
         self.core.as_ref().map_or(&[], |core| &core.canvas)
     }
 }
+
+#[cfg(test)]
+mod large_block_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1062,8 +1243,19 @@ mod tests {
         out
     }
 
-    fn encode_stream(width: usize, height: usize, threads: usize, qualities: &[u8]) -> Vec<(Vec<u8>, Vec<u32>)> {
-        let mut encoder = DifferenceEncoder::new(width, height, threads);
+    /// 변환층이 다른 두 프로필.
+    const LAYERS: [ScreenCodecProfile; 2] = [ScreenCodecProfile::Screen, ScreenCodecProfile::LargeBlock];
+
+    /// gsc1 · gsc2 의 변환층.
+    fn macroblock_layer(encoder: &mut DifferenceEncoder) -> &mut TransformLayer {
+        match &mut encoder.core.transform {
+            TransformEncoder::Macroblock(layer) => layer,
+            TransformEncoder::LargeBlock(_) => panic!("the large block profile has no macroblock layer"),
+        }
+    }
+
+    fn encode_stream(profile: ScreenCodecProfile, width: usize, height: usize, threads: usize, qualities: &[u8]) -> Vec<(Vec<u8>, Vec<u32>)> {
+        let mut encoder = DifferenceEncoder::with_threads(width, height, EncoderThreads::new(threads), profile);
         let mut frames = Vec::new();
         for (i, &q) in qualities.iter().enumerate() {
             encoder.set_quality(q);
@@ -1083,11 +1275,11 @@ mod tests {
         // 6번째 장이 초기화 장이다(encode_stream). 바뀌지 않은 곳은 다시 보내지 않으므로, 손실 장 뒤의 눈금 0 장은 바뀐 곳만 원본과 같다 —
         // 원본과 통째로 같아야 하는 것은 초기화 뒤 눈금 0 만 이어진 장(0번 · 6번)이다
         let qualities = [0, 22, 22, 34, 0, 63, 0, 22, 0, 1];
-        for (width, height) in [(16, 16), (24, 40), (136, 88), (256, 144)] {
-            let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Screen).unwrap();
-            for (i, (frame, canvas)) in encode_stream(width, height, 2, &qualities).iter().enumerate() {
-                decoder.decode(frame).unwrap_or_else(|e| panic!("{width}x{height} frame {i}: {e}"));
-                assert!(decoder.canvas() == &canvas[..], "{width}x{height} frame {i}");
+        for (width, height, profile) in [(16, 16), (24, 40), (136, 88), (256, 144)].into_iter().flat_map(|(width, height)| LAYERS.map(|profile| (width, height, profile))) {
+            let mut decoder = DifferenceDecoder::new(width, height, profile).unwrap();
+            for (i, (frame, canvas)) in encode_stream(profile, width, height, 2, &qualities).iter().enumerate() {
+                decoder.decode(frame).unwrap_or_else(|e| panic!("{profile:?} {width}x{height} frame {i}: {e}"));
+                assert!(decoder.canvas() == &canvas[..], "{profile:?} {width}x{height} frame {i}");
                 if i == 0 || i == 6 {
                     assert!(decoder.canvas() == &mixed_picture(width, height, i as u32)[..], "quality 0 is lossless");
                 }
@@ -1100,22 +1292,24 @@ mod tests {
     #[test]
     fn a_coarser_quality_never_costs_more_than_two_percent_extra() {
         let (width, height) = (320, 192);
-        let totals: Vec<(u8, usize)> = [0u8, 8, 16, 24, 32, 40, 48, 56, 63]
-            .iter()
-            .map(|&q| {
-                let mut encoder = DifferenceEncoder::new(width, height, 2);
-                encoder.set_quality(q);
-                let bytes = (0..6u32).map(|frame| {
-                    let mut out = Vec::new();
-                    encoder.encode(&mixed_picture(width, height, frame), &mut out);
-                    out.len()
-                });
-                (q, bytes.sum())
-            })
-            .collect();
-        for pair in totals.windows(2) {
-            let ((finer, finer_bytes), (coarser, coarser_bytes)) = (pair[0], pair[1]);
-            assert!(coarser_bytes * 100 <= finer_bytes * 102, "q{coarser} {coarser_bytes} bytes > q{finer} {finer_bytes} bytes + 2%: {totals:?}");
+        for profile in LAYERS {
+            let totals: Vec<(u8, usize)> = [0u8, 8, 16, 24, 32, 40, 48, 56, 63]
+                .iter()
+                .map(|&q| {
+                    let mut encoder = DifferenceEncoder::with_threads(width, height, EncoderThreads::new(2), profile);
+                    encoder.set_quality(q);
+                    let bytes = (0..6u32).map(|frame| {
+                        let mut out = Vec::new();
+                        encoder.encode(&mixed_picture(width, height, frame), &mut out);
+                        out.len()
+                    });
+                    (q, bytes.sum())
+                })
+                .collect();
+            for pair in totals.windows(2) {
+                let ((finer, finer_bytes), (coarser, coarser_bytes)) = (pair[0], pair[1]);
+                assert!(coarser_bytes * 100 <= finer_bytes * 102, "{profile:?}: q{coarser} {coarser_bytes} bytes > q{finer} {finer_bytes} bytes + 2%: {totals:?}");
+            }
         }
     }
 
@@ -1148,25 +1342,25 @@ mod tests {
     #[test]
     fn a_video_like_stream_with_intra_and_skip_macroblocks_decodes_to_the_encoder_canvas() {
         // 2048x544 는 장의 변환이 커서 변환층이 가로 띠 여럿으로 나뉜다 — 띠 수가 스레드 수와 무관한지도 본다
-        for (width, height, grain) in [(320, 192, 0), (2048, 544, 24)] {
+        for (width, height, grain, profile) in [(320, 192, 0), (2048, 544, 24)].into_iter().flat_map(|(width, height, grain)| LAYERS.map(|profile| (width, height, grain, profile))) {
             let mut streams = Vec::new();
             for threads in [1, 8] {
-                let mut encoder = DifferenceEncoder::new(width, height, threads);
-                let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Screen).unwrap();
+                let mut encoder = DifferenceEncoder::with_threads(width, height, EncoderThreads::new(threads), profile);
+                let mut decoder = DifferenceDecoder::new(width, height, profile).unwrap();
                 let mut stream = Vec::new();
                 for q in [24, 40] {
                     encoder.set_quality(q);
                     for i in 0..5 {
                         let mut out = Vec::new();
                         encoder.encode(&video_like_picture(width, height, i, grain), &mut out);
-                        decoder.decode(&out).unwrap_or_else(|e| panic!("{width}x{height} q {q} frame {i}: {e}"));
-                        assert!(decoder.canvas() == encoder.canvas(), "{width}x{height} q {q} frame {i}");
+                        decoder.decode(&out).unwrap_or_else(|e| panic!("{profile:?} {width}x{height} q {q} frame {i}: {e}"));
+                        assert!(decoder.canvas() == encoder.canvas(), "{profile:?} {width}x{height} q {q} frame {i}");
                         stream.push(out);
                     }
                 }
                 streams.push(stream);
             }
-            assert!(streams[0] == streams[1], "{width}x{height}: 1 and 8 threads");
+            assert!(streams[0] == streams[1], "{profile:?} {width}x{height}: 1 and 8 threads");
         }
     }
 
@@ -1271,7 +1465,7 @@ mod tests {
                 encoder.encode(&panning_picture(width, height, -9 * i, -5 * i), &mut out);
                 decoder.decode(&out).unwrap_or_else(|e| panic!("{threads} threads frame {i}: {e}"));
                 assert!(decoder.canvas() == encoder.canvas(), "{threads} threads frame {i}");
-                let transform = &encoder.core.transform;
+                let transform = macroblock_layer(&mut encoder);
                 listed_macroblocks += transform.mb_info.iter().filter(|e| e.stamp == transform.stamp && e.list_index.is_some()).count();
                 stream.push(out);
             }
@@ -1310,7 +1504,7 @@ mod tests {
                 encoder.encode(&dragged_window_picture(width, height, i), &mut out);
                 decoder.decode(&out).unwrap_or_else(|e| panic!("{threads} threads frame {i}: {e}"));
                 assert!(decoder.canvas() == encoder.canvas(), "{threads} threads frame {i}");
-                let transform = &encoder.core.transform;
+                let transform = macroblock_layer(&mut encoder);
                 split_macroblocks += transform.mb_info.iter().filter(|e| e.stamp == transform.stamp && e.four_vectors).count();
                 stream.push(out);
             }
@@ -1343,7 +1537,7 @@ mod tests {
     /// 동영상 프로필(변환층 색 잔차 반 해상도): 화면내 · 칸 벡터 넷 · 밝기 보상 · 앞 장 참조가 실제로 나오는 장면들이 인코더가 쥔 캔버스 그대로 풀리고(복원 해시도
     /// 맞는다), 스레드 수(1 · 3 · 8 · 16)와 무관하게 같은 바이트다. 초기화 장 · 무손실 장 뒤의 변환 장, MB 격자가 16 의 배수가 아닌 크기도 지난다.
     #[test]
-    fn video_profile_streams_use_every_transform_tool_and_decode_to_the_encoder_canvas() {
+    fn video_and_large_block_streams_use_every_transform_tool_and_decode_to_the_encoder_canvas() {
         type Scene = fn(usize, usize, usize) -> Vec<u32>;
         let scenes: [(&str, usize, usize, Scene, &[u8], Option<usize>); 4] = [
             ("video", 200, 120, |w, h, i| video_like_picture(w, h, i as u32, 24), &[0, 24, 40, 40, 0, 24, 24], Some(4)),
@@ -1353,11 +1547,12 @@ mod tests {
         ];
         // 화면내 · 칸 벡터 넷 · 밝기 보상 · 앞 장 참조를 고른 MB 수(스레드 하나에서)
         let mut tools = [0usize; 4];
-        for (name, width, height, picture, qualities, reset_at) in scenes {
+        let profiles = [ScreenCodecProfile::Video, ScreenCodecProfile::LargeBlock];
+        for ((name, width, height, picture, qualities, reset_at), profile) in scenes.into_iter().flat_map(|scene| profiles.map(|profile| (scene, profile))) {
             let mut streams = Vec::new();
             for threads in [1, 3, 8, 16] {
-                let mut encoder = DifferenceEncoder::with_threads(width, height, EncoderThreads::new(threads), ScreenCodecProfile::Video);
-                let mut decoder = DifferenceDecoder::new(width, height, ScreenCodecProfile::Video).unwrap();
+                let mut encoder = DifferenceEncoder::with_threads(width, height, EncoderThreads::new(threads), profile);
+                let mut decoder = DifferenceDecoder::new(width, height, profile).unwrap();
                 let mut stream = Vec::new();
                 for (i, &q) in qualities.iter().enumerate() {
                     encoder.set_quality(q);
@@ -1368,8 +1563,8 @@ mod tests {
                     encoder.encode(&picture(width, height, i), &mut out);
                     decoder.decode(&out).unwrap_or_else(|e| panic!("{name} {threads} threads frame {i}: {e}"));
                     assert!(decoder.canvas() == encoder.canvas(), "{name} {threads} threads frame {i}");
-                    if threads == 1 && q > 0 {
-                        for (intra, weighted, four_vectors, reference) in encoder.core.transform.decided_tools() {
+                    if threads == 1 && q > 0 && profile == ScreenCodecProfile::Video {
+                        for (intra, weighted, four_vectors, reference) in macroblock_layer(&mut encoder).decided_tools() {
                             for (count, used) in tools.iter_mut().zip([intra, four_vectors, weighted, reference > 0]) {
                                 *count += used as usize;
                             }
@@ -1379,7 +1574,7 @@ mod tests {
                 }
                 streams.push(stream);
             }
-            assert!(streams[1..].iter().all(|s| *s == streams[0]), "{name}: the thread count changed the bitstream");
+            assert!(streams[1..].iter().all(|s| *s == streams[0]), "{profile:?} {name}: the thread count changed the bitstream");
         }
         assert!(tools.iter().all(|&n| n > 0), "intra, four vectors, weighted prediction, older reference: {tools:?}");
     }
@@ -1387,10 +1582,11 @@ mod tests {
     #[test]
     fn the_bitstream_is_the_same_for_one_two_and_eight_threads() {
         let qualities = [22, 22, 0, 34, 22];
-        for (width, height) in [(256, 144)] {
-            let one = encode_stream(width, height, 1, &qualities);
+        let (width, height) = (256, 144);
+        for profile in LAYERS {
+            let one = encode_stream(profile, width, height, 1, &qualities);
             for threads in [2, 8] {
-                assert!(encode_stream(width, height, threads, &qualities) == one, "{width}x{height} {threads} threads");
+                assert!(encode_stream(profile, width, height, threads, &qualities) == one, "{profile:?} {width}x{height} {threads} threads");
             }
         }
     }
@@ -1450,7 +1646,7 @@ mod tests {
                 let mut encoder = DifferenceEncoder::with_threads(width, height, EncoderThreads::new(8), profile);
                 encoder.set_quality(quality);
                 encoder.encode(&picture, &mut Vec::new());
-                let counts = crate::transform_search::count_initial_transform_events(&mut encoder.core.transform, &encoder.transform);
+                let counts = crate::transform_search::count_initial_transform_events(match &mut encoder.core.transform { TransformEncoder::Macroblock(layer) => layer, TransformEncoder::LargeBlock(_) => panic!("{profile:?}") }, &encoder.transform);
                 totals.resize(counts.len(), [0, 0]);
                 for (total, count) in totals.iter_mut().zip(counts) {
                     total[0] += count[0];
@@ -1490,48 +1686,52 @@ mod tests {
 
     #[test]
     fn a_byte_added_after_any_layer_section_is_refused() {
-        let frames = encode_stream(136, 88, 1, &[0, 22, 34, 22, 0]);
-        let mut checked_sections = 0;
-        for (index, (frame, _)) in frames.iter().enumerate() {
-            let (head, sections, hash) = split_frame(frame);
-            assert!(join_frame(&head, &sections, &hash) == *frame);
-            for section in 0..sections.len() {
-                for extra in [0x00, 0xA5] {
-                    let mut longer = sections.clone();
-                    longer[section].push(extra);
-                    let mut decoder = DifferenceDecoder::new(136, 88, ScreenCodecProfile::Screen).unwrap();
-                    for (earlier, _) in &frames[..index] {
-                        decoder.decode(earlier).unwrap();
+        for profile in LAYERS {
+            let frames = encode_stream(profile, 136, 88, 1, &[0, 22, 34, 22, 0]);
+            let mut checked_sections = 0;
+            for (index, (frame, _)) in frames.iter().enumerate() {
+                let (head, sections, hash) = split_frame(frame);
+                assert!(join_frame(&head, &sections, &hash) == *frame);
+                for section in 0..sections.len() {
+                    for extra in [0x00, 0xA5] {
+                        let mut longer = sections.clone();
+                        longer[section].push(extra);
+                        let mut decoder = DifferenceDecoder::new(136, 88, profile).unwrap();
+                        for (earlier, _) in &frames[..index] {
+                            decoder.decode(earlier).unwrap();
+                        }
+                        let result = decoder.decode(&join_frame(&head, &longer, &hash));
+                        assert!(result.is_err(), "{profile:?} frame {index} section {section} + {extra:#x} was accepted");
                     }
-                    let result = decoder.decode(&join_frame(&head, &longer, &hash));
-                    assert!(result.is_err(), "frame {index} section {section} + {extra:#x} was accepted");
+                    checked_sections += !sections[section].is_empty() as usize;
                 }
-                checked_sections += !sections[section].is_empty() as usize;
             }
+            assert!(checked_sections >= 9, "{profile:?}: the stream must exercise structure, exact and transform sections");
         }
-        assert!(checked_sections >= 9, "the stream must exercise structure, exact and transform sections");
     }
 
     #[test]
     fn a_reset_frame_after_a_damaged_first_frame_rebuilds_the_decoder_state() {
-        let frames = encode_stream(136, 88, 1, &[0, 22]);
-        let (reset, canvas) = &frames[0];
-        // 새 디코더의 첫 초기화 장은 만든 상태를 그대로 쓴다 — 망가진 첫 장이 그 상태를 더럽혔다면 다음 초기화 장은 새로 만들어야 한다
-        for cut in [reset.len() / 3, reset.len() / 2, reset.len() - 5] {
-            let mut damaged = reset.clone();
-            damaged[cut] ^= 0x5A;
-            let mut decoder = DifferenceDecoder::new(136, 88, ScreenCodecProfile::Screen).unwrap();
-            let _ = decoder.decode(&damaged);
-            decoder.decode(reset).unwrap_or_else(|e| panic!("byte {cut} damaged first: {e}"));
-            assert!(decoder.canvas() == &canvas[..], "byte {cut} damaged first");
-            decoder.decode(&frames[1].0).unwrap_or_else(|e| panic!("byte {cut} damaged first, then the next frame: {e}"));
-            assert!(decoder.canvas() == &frames[1].1[..]);
+        for (profile, qualities) in LAYERS.into_iter().flat_map(|profile| [(profile, [0, 22]), (profile, [22, 30])]) {
+            let frames = encode_stream(profile, 136, 88, 1, &qualities);
+            let (reset, canvas) = &frames[0];
+            // 새 디코더의 첫 초기화 장은 만든 상태를 그대로 쓴다 — 망가진 첫 장이 그 상태를 더럽혔다면 다음 초기화 장은 새로 만들어야 한다
+            for cut in [reset.len() / 3, reset.len() / 2, reset.len() - 5] {
+                let mut damaged = reset.clone();
+                damaged[cut] ^= 0x5A;
+                let mut decoder = DifferenceDecoder::new(136, 88, profile).unwrap();
+                let _ = decoder.decode(&damaged);
+                decoder.decode(reset).unwrap_or_else(|e| panic!("{profile:?} byte {cut} damaged first: {e}"));
+                assert!(decoder.canvas() == &canvas[..], "{profile:?} byte {cut} damaged first");
+                decoder.decode(&frames[1].0).unwrap_or_else(|e| panic!("{profile:?} byte {cut} damaged first, then the next frame: {e}"));
+                assert!(decoder.canvas() == &frames[1].1[..]);
+            }
         }
     }
 
     #[test]
     fn corrupted_frames_are_refused_or_decoded_without_panicking() {
-        let frames = encode_stream(136, 88, 1, &[22, 22, 34]);
+        let streams = LAYERS.map(|profile| (profile, encode_stream(profile, 136, 88, 1, &[22, 22, 34])));
         let mut noise = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || {
             noise ^= noise << 13;
@@ -1539,8 +1739,9 @@ mod tests {
             noise ^= noise << 17;
             noise
         };
-        for round in 0..2000 {
-            let mut decoder = DifferenceDecoder::new(136, 88, ScreenCodecProfile::Screen).unwrap();
+        for round in 0..4000 {
+            let (profile, frames) = &streams[round / 4 % 2];
+            let mut decoder = DifferenceDecoder::new(136, 88, *profile).unwrap();
             let target = round % 2;
             if target == 1 {
                 decoder.decode(&frames[0].0).unwrap();
@@ -1560,7 +1761,7 @@ mod tests {
         }
         assert!(DifferenceDecoder::new(usize::MAX / 64, 8, ScreenCodecProfile::Screen).is_err(), "a size that cannot be allocated is refused, not aborted");
         let mut decoder = DifferenceDecoder::new(136, 88, ScreenCodecProfile::Screen).unwrap();
-        let mut unknown_flags = frames[0].0.clone();
+        let mut unknown_flags = streams[0].1[0].0.clone();
         unknown_flags[0] |= 0x80;
         assert!(decoder.decode(&unknown_flags).is_err());
     }

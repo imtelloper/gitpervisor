@@ -229,7 +229,7 @@ impl TransformModel {
     /// 초기화 장의 시작값: 코드에 박은 고정 초기 표(프로필마다 하나).
     pub(crate) fn new(profile: crate::ScreenCodecProfile) -> TransformModel {
         let mut model = TransformModel::untrained();
-        crate::initial_probability_table::load_initial_probabilities(initial_probabilities(profile), &mut model.tables_mut());
+        crate::initial_probability_table::load_initial_probabilities(initial_probabilities(profile), crate::initial_probability_table::TRAINED_OBSERVATIONS, &mut model.tables_mut());
         model
     }
 
@@ -294,7 +294,8 @@ impl TransformModel {
 fn initial_probabilities(profile: crate::ScreenCodecProfile) -> &'static [u8] {
     match profile {
         crate::ScreenCodecProfile::Screen => TRANSFORM_INITIAL_PROBABILITIES,
-        crate::ScreenCodecProfile::Video => TRANSFORM_INITIAL_PROBABILITIES_VIDEO,
+        // 큰 블록 프로필은 이 변환층을 쓰지 않는다
+        crate::ScreenCodecProfile::Video | crate::ScreenCodecProfile::LargeBlock => TRANSFORM_INITIAL_PROBABILITIES_VIDEO,
     }
 }
 

@@ -3,6 +3,7 @@
 //! 이 파일은 비트열 문법 · 복원 · 복호기 · 문법의 비트 값 추정이다. 제안(탐색)은 `structure_search`, 방식 결정은 `difference` 가 한다.
 //!
 //! - 벡터는 LZMA 식 직전 벡터 넷(rep, MTF) 재사용 아니면 명시 오프셋이다. 이웃 블록 벡터를 물려받지 않는다.
+//!   큰 블록 프로필은 목록 없이 바로 앞에 실은 벡터와 같은지만 묻고, 부호 있는 수는 크기를 실은 뒤 부호를 따로 싣는다(`plain_vectors`).
 //! - 직전 화면 복사와 문맥 벡터는 앞선 장도 가리킨다(나이 0 = 직전 화면 ~ `HISTORY_AGES` - 1). 나이는 벡터마다 명시한다 — 장기 기억
 //!   움직임 보상 예측(T. Wiegand · X. Zhang · B. Girod, "Long-term memory motion-compensated prediction", IEEE TCSVT 1999)과 같은 뜻이다.
 //!   몇 장 걸러 같은 그림이 되돌아오는 곳(소수 화소씩 흐르는 차트는 세 장마다 정수 화소로 맞는다 · 깜빡임)이 직전 화면에는 없다.
@@ -13,6 +14,7 @@
 use std::sync::Mutex;
 
 use crate::binary_range_coder::{bit_cost_in_256ths, AdaptiveBit, BinaryCoder, RangeDecoder};
+use crate::ScreenCodecProfile;
 
 pub(crate) const TILE_EDGE: usize = 64;
 pub(crate) const TILE_PIXELS: usize = TILE_EDGE * TILE_EDGE;
@@ -139,7 +141,11 @@ const MACROBLOCK_CLASS_UNCHANGED: usize = 0;
 const MACROBLOCK_CLASS_BUNDLE: usize = 1;
 const MACROBLOCK_CLASS_TRANSFORM: usize = 2;
 const MACROBLOCK_CLASS_OUTSIDE: usize = 3;
+const GAMMA_GROUPS: usize = 9;
 const GAMMA_GROUP: usize = 64;
+/// 큰 블록 프로필이 묶음마다 더 두는 나무의 칸: 길이가 `GAMMA_TREE_LENGTH_MOST` 이하인 수의 아래 비트는 앞 비트마다 확률이 따로다.
+const GAMMA_TREE_LENGTH_MOST: u32 = 11;
+const GAMMA_TREE: usize = 1 << GAMMA_TREE_LENGTH_MOST;
 const GAMMA_PREFIX_LIMIT: u32 = 24;
 
 /// 문법의 적응 상태. 장이 넘어가도 이어진다.
@@ -172,11 +178,14 @@ pub(crate) struct StructureModel {
     recent_color_count: usize,
     pub(crate) last_tile_slot: u32,
     pub(crate) tile_pushes: usize,
+    /// 큰 블록 프로필: 벡터는 바로 앞에 실은 하나만 기억하고, 부호 있는 수는 크기와 부호를 따로 싣는다
+    plain_vectors: bool,
 }
 
 impl StructureModel {
-    pub(crate) fn new() -> StructureModel {
+    pub(crate) fn new(profile: ScreenCodecProfile) -> StructureModel {
         StructureModel {
+            plain_vectors: profile == ScreenCodecProfile::LargeBlock,
             superblock_skip: [AdaptiveBit::EVEN; 4],
             macroblock_transform: [AdaptiveBit::EVEN; MACROBLOCK_CLASSES * MACROBLOCK_CLASSES],
             keep_block: [AdaptiveBit::EVEN; 8],
@@ -189,7 +198,7 @@ impl StructureModel {
             source_kind: [AdaptiveBit::EVEN; 2],
             copy_age: [AdaptiveBit::EVEN; HISTORY_AGES - 1],
             context_age: [AdaptiveBit::EVEN; HISTORY_AGES - 1],
-            gamma: vec![AdaptiveBit::EVEN; 9 * GAMMA_GROUP],
+            gamma: vec![AdaptiveBit::EVEN; GAMMA_GROUPS * if profile == ScreenCodecProfile::LargeBlock { GAMMA_GROUP + GAMMA_TREE } else { GAMMA_GROUP }],
             push_tile: AdaptiveBit::EVEN,
             context_vector_moved: AdaptiveBit::EVEN,
             repeat_context_vector: [AdaptiveBit::EVEN; 4],
@@ -204,8 +213,32 @@ impl StructureModel {
         }
     }
 
+    fn gamma_group_at(&self, group: usize) -> std::ops::Range<usize> {
+        let kept = self.gamma.len() / GAMMA_GROUPS;
+        group * kept..(group + 1) * kept
+    }
+
     pub(crate) fn filled_tile_slots(&self) -> usize {
         self.tile_pushes.min(TILE_MEMORY_SLOTS)
+    }
+
+    /// 다시 쓸 수 있는 직전 벡터의 상한.
+    pub(crate) fn recent_vectors_kept(&self) -> usize {
+        if self.plain_vectors { 1 } else { self.recent_vectors.len() }
+    }
+
+    fn keep_vector(&mut self, v: CopyVector) {
+        if self.plain_vectors {
+            self.recent_vector_count = 0;
+        }
+        move_to_front(&mut self.recent_vectors, &mut self.recent_vector_count, v);
+    }
+
+    fn keep_context_vector(&mut self, v: ContextVector) {
+        if self.plain_vectors {
+            self.recent_context_vector_count = 0;
+        }
+        move_to_front(&mut self.recent_context_vectors, &mut self.recent_context_vector_count, v);
     }
 }
 
@@ -233,6 +266,13 @@ fn unzigzag(z: u32) -> i32 {
     (z >> 1) as i32 ^ -((z & 1) as i32)
 }
 
+/// 지수 골롬에서 길이가 `length` 인 수의 아래 비트 `i` 를 싣는 문맥 칸. 나무가 있는 묶음은 지금까지 실은 앞 비트(`prefix`, 맨 앞 1 포함)마다 칸이 다르다 —
+/// 자주 나오는 거리는 몇 비트면 된다(정수마다 앞서 푼 비트를 문맥으로 쓰는 것은 ITU-T T.88, 2000, 부속서 A).
+#[inline(always)]
+fn low_bit_slot(group_len: usize, length: u32, prefix: u32, i: u32) -> usize {
+    if group_len > GAMMA_GROUP && length <= GAMMA_TREE_LENGTH_MOST { GAMMA_GROUP + (1 << (length - 1)) + prefix as usize } else { 32 + i as usize }
+}
+
 /// 부호기 쪽 실패(표현 못 하는 값)는 버그다. 복호기 쪽 실패는 손상된 입력이다.
 struct StructureCoder<'a, C: BinaryCoder> {
     coder: &'a mut C,
@@ -250,7 +290,7 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
         self.corrupt = true;
     }
 
-    /// 지수 골롬(Elias γ, 1975): 길이를 단항(문맥 [1..24)), 길이 아래 비트를 문맥 [32..55] 로.
+    /// 지수 골롬(Elias γ, 1975): 길이를 단항(문맥 [1..24)), 길이 아래 비트를 `low_bit_slot` 의 문맥으로.
     fn gamma(&mut self, group: &mut [AdaptiveBit], v: u32) -> u32 {
         let length = 32 - v.wrapping_add(1).leading_zeros();
         let mut m = 1u32;
@@ -266,10 +306,23 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
         }
         let mut x = 1u32;
         for i in (0..m - 1).rev() {
-            let bit = self.bit(&mut group[32 + i as usize], (v.wrapping_add(1) >> i) & 1 == 1);
+            let slot = low_bit_slot(group.len(), m, x, i);
+            let bit = self.bit(&mut group[slot], (v.wrapping_add(1) >> i) & 1 == 1);
             x = x << 1 | bit as u32;
         }
         x - 1
+    }
+
+    /// 부호 있는 수: 크기와 부호를 한 수로 엮거나(`zigzag`), 크기를 실은 뒤 0 이 아니면 부호 한 비트(묶음의 0 번 칸)를 따로 싣는다.
+    fn signed(&mut self, model: &mut StructureModel, group: usize, v: i32) -> i32 {
+        let group = model.gamma_group_at(group);
+        let models = &mut model.gamma[group];
+        if !model.plain_vectors {
+            return unzigzag(self.gamma(models, zigzag(v)));
+        }
+        // 묶음이 싣는 크기는 2^23 보다 작다
+        let size = self.gamma(models, v.unsigned_abs()) as i32;
+        if size != 0 && self.bit(&mut models[0], v < 0) { -size } else { size }
     }
 
     /// 나이: 절단 단항(0 이 가장 흔하다). 디코더가 읽는 값은 늘 `HISTORY_AGES` 보다 작다.
@@ -285,7 +338,7 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
         for i in 0..model.recent_vector_count {
             if self.bit(&mut model.repeat_vector[i], want == model.recent_vectors[i]) {
                 let v = model.recent_vectors[i];
-                move_to_front(&mut model.recent_vectors, &mut model.recent_vector_count, v);
+                model.keep_vector(v);
                 return v;
             }
         }
@@ -295,8 +348,7 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
             SOURCE_SAME_FRAME
         } else {
             let delta = want.source.wrapping_sub(SOURCE_TILE_MEMORY) as i32 - model.last_tile_slot as i32;
-            let coded = self.gamma(&mut model.gamma[..GAMMA_GROUP], zigzag(delta));
-            let slot = model.last_tile_slot as i64 + unzigzag(coded) as i64;
+            let slot = model.last_tile_slot as i64 + self.signed(model, 0, delta) as i64;
             if slot < 0 || slot as usize >= model.filled_tile_slots() {
                 self.fail();
                 return CopyVector::default();
@@ -310,10 +362,10 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
             SOURCE_SAME_FRAME => 3,
             _ => 5,
         };
-        let dx = unzigzag(self.gamma(&mut model.gamma[group * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.dx)));
-        let dy = unzigzag(self.gamma(&mut model.gamma[(group + 1) * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.dy)));
+        let dx = self.signed(model, group, want.dx);
+        let dy = self.signed(model, group + 1, want.dy);
         let v = CopyVector { source, age, dx, dy };
-        move_to_front(&mut model.recent_vectors, &mut model.recent_vector_count, v);
+        model.keep_vector(v);
         v
     }
 
@@ -325,16 +377,16 @@ impl<C: BinaryCoder> StructureCoder<'_, C> {
         for i in 0..model.recent_context_vector_count {
             if self.bit(&mut model.repeat_context_vector[i], want == model.recent_context_vectors[i]) {
                 let v = model.recent_context_vectors[i];
-                move_to_front(&mut model.recent_context_vectors, &mut model.recent_context_vector_count, v);
+                model.keep_context_vector(v);
                 return v;
             }
         }
         let age = self.age(&mut model.context_age, want.age);
-        let dx = unzigzag(self.gamma(&mut model.gamma[7 * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.dx)));
-        let dy = unzigzag(self.gamma(&mut model.gamma[8 * GAMMA_GROUP..][..GAMMA_GROUP], zigzag(want.dy)));
+        let dx = self.signed(model, 7, want.dx);
+        let dy = self.signed(model, 8, want.dy);
         let v = ContextVector { age, dx, dy };
         if v != ContextVector::STILL {
-            move_to_front(&mut model.recent_context_vectors, &mut model.recent_context_vector_count, v);
+            model.keep_context_vector(v);
         }
         v
     }
@@ -557,27 +609,36 @@ impl StructureModel {
                 3
             } else {
                 let delta = v.source.wrapping_sub(SOURCE_TILE_MEMORY) as i32 - self.last_tile_slot as i32;
-                bits += self.gamma_bits(0, zigzag(delta));
+                bits += self.signed_bits(0, delta);
                 5
             }
         };
-        bits + self.gamma_bits(group, zigzag(v.dx)) + self.gamma_bits(group + 1, zigzag(v.dy))
+        bits + self.signed_bits(group, v.dx) + self.signed_bits(group + 1, v.dy)
     }
 
     fn age_bits(models: &[AdaptiveBit; HISTORY_AGES - 1], age: u32) -> u32 {
         (0..(age as usize + 1).min(HISTORY_AGES - 1)).map(|i| bit_cost_in_256ths(models[i].probability_of_one(), age as usize > i)).sum()
     }
 
+    fn signed_bits(&self, group: usize, v: i32) -> u32 {
+        if !self.plain_vectors {
+            return self.gamma_bits(group, zigzag(v));
+        }
+        let sign = if v == 0 { 0 } else { bit_cost_in_256ths(self.gamma[self.gamma_group_at(group)][0].probability_of_one(), v < 0) };
+        self.gamma_bits(group, v.unsigned_abs()) + sign
+    }
+
     fn gamma_bits(&self, group: usize, v: u32) -> u32 {
-        let models = &self.gamma[group * GAMMA_GROUP..][..GAMMA_GROUP];
-        let length = 32 - v.saturating_add(1).leading_zeros();
+        let models = &self.gamma[self.gamma_group_at(group)];
+        let value = v.saturating_add(1);
+        let length = 32 - value.leading_zeros();
         let mut bits = 0;
         for m in 1..length.min(GAMMA_PREFIX_LIMIT) {
             bits += bit_cost_in_256ths(models[m as usize].probability_of_one(), false);
         }
         bits += bit_cost_in_256ths(models[length.min(GAMMA_PREFIX_LIMIT - 1) as usize].probability_of_one(), true);
         for i in 0..length.saturating_sub(1) {
-            bits += bit_cost_in_256ths(models[32 + i as usize].probability_of_one(), (v.saturating_add(1) >> i) & 1 == 1);
+            bits += bit_cost_in_256ths(models[low_bit_slot(models.len(), length, value >> (i + 1), i)].probability_of_one(), (value >> i) & 1 == 1);
         }
         bits
     }
@@ -595,7 +656,7 @@ impl StructureModel {
                 return bits;
             }
         }
-        bits + Self::age_bits(&self.context_age, v.age) + self.gamma_bits(7, zigzag(v.dx)) + self.gamma_bits(8, zigzag(v.dy))
+        bits + Self::age_bits(&self.context_age, v.age) + self.signed_bits(7, v.dx) + self.signed_bits(8, v.dy)
     }
 
     /// 직전 색 넷(MTF).
@@ -747,17 +808,42 @@ impl StructureReconstruction {
         std::array::from_fn(|age| if age == 0 { &self.previous[..] } else { &self.older[age - 1][..] })
     }
 
-    /// 명령을 캔버스에 적용한다(복호기 — 차례로). `coded_blocks` = 화소층이 채울 8x8 블록(`Code`).
-    pub(crate) fn apply(&mut self, frame: &StructureFrame, canvas: &mut [u32], coded_blocks: &mut Vec<bool>) -> Result<(), String> {
-        let run_jobs: JobRunner<'_> = &|jobs, work| (0..jobs).for_each(work);
-        self.begin_frame(canvas, run_jobs);
-        self.apply_by_rows(frame, canvas, coded_blocks, None, run_jobs)
+    /// 명령을 캔버스에 적용한다(복호기 — 차례로). `coded_blocks` = 화소층이 채울 8x8 블록(`Code`). `code_is_drawn_unseen` = 화소층이 `Code` 블록의
+    /// 앞 모습을 읽지 않고 덮어쓴다.
+    ///
+    /// 장 시작에 캔버스를 직전 화면으로 베끼는 대신(`begin_frame`) 버퍼째 넘기고, 가장 오래된 사본의 버퍼를 새 캔버스로 받는다. 받은 버퍼에서 낡은 블록 가운데
+    /// 이번 장이 곧바로 덮어쓰지 않는 것만 옮긴다 — 온 화면이 바뀌는 영상 장에서는 옮길 것이 거의 없다.
+    pub(crate) fn apply(&mut self, frame: &StructureFrame, canvas: &mut Vec<u32>, coded_blocks: &mut Vec<bool>, code_is_drawn_unseen: bool) -> Result<(), String> {
+        let last_frame = self.stamp_touched_blocks();
+        std::mem::swap(canvas, &mut self.previous);
+        if let Some(oldest) = self.older.last_mut() {
+            std::mem::swap(canvas, oldest);
+            self.older.rotate_right(1);
+        }
+        let (width, blocks_wide) = (self.geometry.width, self.geometry.blocks_wide);
+        let stale_after = last_frame.wrapping_sub(HISTORY_AGES as u32);
+        let is_stale = |stamp: u32| stamp.wrapping_sub(stale_after) as i32 > 0;
+        for by in (0..frame.ops.len() / blocks_wide).filter(|&by| is_stale(self.row_touched_at[by])) {
+            let row = by * blocks_wide..(by + 1) * blocks_wide;
+            let kept: Vec<bool> = self.block_touched_at[row.clone()].iter().zip(&frame.ops[row]).map(|(&stamp, op)| {
+                is_stale(stamp) && match op {
+                    BlockOp::Fill(_) => false,
+                    BlockOp::Copy(v) => v.source == SOURCE_SAME_FRAME,
+                    BlockOp::Code => !code_is_drawn_unseen,
+                    BlockOp::Skip => true,
+                }
+            }).collect();
+            for_each_run(&kept, |bx, run| {
+                for at in (0..8).map(|row| (by * 8 + row) * width + bx * 8) {
+                    canvas[at..at + run * 8].copy_from_slice(&self.previous[at..][..run * 8]);
+                }
+            });
+        }
+        self.apply_by_rows(frame, canvas, coded_blocks, None, &|jobs, work| (0..jobs).for_each(work))
     }
 
-    /// 장 시작: 화면 사본들을 한 장씩 밀고, 직전 화면(`previous_canvas`)을 지금 캔버스로 맞춘다. 가장 오래된 사본을 직전 화면으로
-    /// 다시 쓰므로 그 사본 뒤로 바뀐 블록(최근 `HISTORY_AGES` 장에 "그대로" 가 아니었던 블록)만 옮긴다. 인코더는 방식 결정 전에 부른다
-    /// (결정이 직전 화면을 문맥으로 읽는다).
-    pub(crate) fn begin_frame(&mut self, canvas: &[u32], run_jobs: JobRunner<'_>) {
+    /// 지난 장이 건드린 블록에 그 장 번호를 적고 장을 하나 넘긴다. 돌려주는 것은 지난 장의 번호다.
+    fn stamp_touched_blocks(&mut self) -> u32 {
         let last_frame = self.frame_number;
         self.frame_number = self.frame_number.wrapping_add(1);
         let blocks_wide = self.geometry.blocks_wide;
@@ -770,6 +856,14 @@ impl StructureReconstruction {
                 *stamp = last_frame;
             }
         }
+        last_frame
+    }
+
+    /// 장 시작: 화면 사본들을 한 장씩 밀고, 직전 화면(`previous_canvas`)을 지금 캔버스로 맞춘다. 가장 오래된 사본을 직전 화면으로
+    /// 다시 쓰므로 그 사본 뒤로 바뀐 블록(최근 `HISTORY_AGES` 장에 "그대로" 가 아니었던 블록)만 옮긴다. 인코더는 방식 결정 전에 부른다
+    /// (결정이 직전 화면을 문맥으로 읽는다).
+    pub(crate) fn begin_frame(&mut self, canvas: &[u32], run_jobs: JobRunner<'_>) {
+        let last_frame = self.stamp_touched_blocks();
         rotate_history(&mut self.previous, &mut self.older, &self.block_touched_at, &self.row_touched_at, last_frame, canvas, &self.geometry, run_jobs);
         debug_assert!(self.previous == canvas, "a layer changed the canvas outside the blocks the structure layer touched");
     }
@@ -1013,13 +1107,13 @@ pub(crate) struct StructureDecoder {
 }
 
 impl StructureDecoder {
-    pub(crate) fn new(width: usize, height: usize) -> Result<StructureDecoder, String> {
+    pub(crate) fn new(width: usize, height: usize, profile: ScreenCodecProfile) -> Result<StructureDecoder, String> {
         let geometry = StructureGeometry::new(width, height);
-        Ok(StructureDecoder { geometry, model: StructureModel::new(), frame: geometry.empty_frame()?, reconstruction: StructureReconstruction::new(width, height)? })
+        Ok(StructureDecoder { geometry, model: StructureModel::new(profile), frame: geometry.empty_frame()?, reconstruction: StructureReconstruction::new(width, height)? })
     }
 
     /// 바이트를 풀어 캔버스에 적용한다. 그다음 화소층이 `coded_blocks` 를 채우고 `reconstruction.finish` 를 부른다.
-    pub(crate) fn decode_apply(&mut self, bytes: &[u8], canvas: &mut [u32], coded_blocks: &mut Vec<bool>) -> Result<&StructureFrame, String> {
+    pub(crate) fn decode_apply(&mut self, bytes: &[u8], canvas: &mut Vec<u32>, coded_blocks: &mut Vec<bool>, transform_draws_unseen: bool) -> Result<&StructureFrame, String> {
         self.frame.push_tile.fill(false);
         self.frame.ops.fill(BlockOp::Skip);
         self.frame.transform_macroblocks.fill(false);
@@ -1033,7 +1127,10 @@ impl StructureDecoder {
                 return Err(format!("structure: {} bytes after the last block", bytes.len()));
             }
         }
-        self.reconstruction.apply(&self.frame, canvas, coded_blocks)?;
+        // 무손실층은 둘레 블록의 앞 모습까지 문맥으로 읽는다 — 그 층이 그리는 블록이 하나라도 있으면 모두 옮긴다
+        let is_exact = |(k, op): (usize, &BlockOp)| *op == BlockOp::Code && !self.frame.transform_macroblocks[self.geometry.macroblock_of(k)];
+        let code_is_drawn_unseen = transform_draws_unseen && !self.frame.ops.iter().enumerate().any(is_exact);
+        self.reconstruction.apply(&self.frame, canvas, coded_blocks, code_is_drawn_unseen)?;
         Ok(&self.frame)
     }
 }
@@ -1042,6 +1139,53 @@ impl StructureDecoder {
 mod tests {
     use super::*;
     use crate::binary_range_coder::RangeEncoder;
+
+    /// 나무의 칸이 겹치면 오류가 아니라 압축만 조용히 나빠진다.
+    #[test]
+    fn low_bits_of_short_numbers_have_a_slot_for_every_prefix() {
+        let mut taken = std::collections::HashSet::new();
+        for length in 2..=GAMMA_TREE_LENGTH_MOST {
+            for prefix in 1..1u32 << (length - 1) {
+                let i = length - 2 - prefix.ilog2();
+                let slot = low_bit_slot(GAMMA_GROUP + GAMMA_TREE, length, prefix, i);
+                assert!((GAMMA_GROUP..GAMMA_GROUP + GAMMA_TREE).contains(&slot) && taken.insert(slot), "length {length}, prefix {prefix:b}: slot {slot}");
+            }
+        }
+        // 나무가 없는 묶음(gsc1 · gsc2)과 긴 수는 비트 자리마다 한 칸이다
+        assert_eq!(low_bit_slot(GAMMA_GROUP, 5, 2, 2), 34);
+        assert_eq!(low_bit_slot(GAMMA_GROUP + GAMMA_TREE, GAMMA_TREE_LENGTH_MOST + 1, 1, 10), 42);
+    }
+
+    /// 방식 결정이 읽는 비트 값이 실제로 싣는 값과 같다.
+    #[test]
+    fn quoted_vector_bits_match_what_the_coder_spends() {
+        struct Spent(u32);
+        impl BinaryCoder for Spent {
+            const ENCODES: bool = true;
+            fn code(&mut self, probability_of_one: u32, bit: bool) -> bool {
+                self.0 += bit_cost_in_256ths(probability_of_one, bit);
+                bit
+            }
+            fn code_bits(&mut self, value: u32, count: u32) -> u32 {
+                self.0 += count * 256;
+                value
+            }
+        }
+        for profile in [ScreenCodecProfile::Screen, ScreenCodecProfile::LargeBlock] {
+            let mut model = StructureModel::new(profile);
+            let mut seed = 7u32;
+            for k in 0..400 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let near = |n: i32| (seed >> 16) as i32 % n - n / 2;
+                let v = CopyVector { source: k % 2, age: 0, dx: near(3) * 8, dy: [near(40) * 22, near(4001)][k as usize % 7 / 6] };
+                let quoted = model.new_vector_bits(v, 0);
+                model.recent_vector_count = 0;
+                let mut spent = Spent(0);
+                StructureCoder { coder: &mut spent, corrupt: false }.vector(&mut model, v);
+                assert_eq!(quoted, spent.0, "{profile:?} vector {k}: {v:?}");
+            }
+        }
+    }
 
     /// 64x64 에서는 그림 안인 문맥 벡터 (40, 40)을, 같은 바이트를 48x48 로 풀면 MB 를 그림 밖으로 옮긴다 — 복호기는 손상으로 거절한다
     /// (무손실 층이 그림 밖을 읽지 않는다). 앞의 문법(64x64 묶음 하나 · 타일 하나 · 첫 MB)은 두 크기에서 같다.
@@ -1053,17 +1197,17 @@ mod tests {
         frame.context_vectors[0] = ContextVector { age: 0, dx: 40, dy: 40 };
         assert!(wide.context_vector_fits(0, ContextVector { age: 0, dx: 40, dy: 40 }));
         let mut encoder = RangeEncoder::new(Vec::new());
-        assert!(!code_structure_frame(&mut encoder, &mut StructureModel::new(), &wide, &mut frame));
+        assert!(!code_structure_frame(&mut encoder, &mut StructureModel::new(ScreenCodecProfile::Screen), &wide, &mut frame));
         let bytes = encoder.finish();
 
         let mut same = wide.empty_frame().unwrap();
-        assert!(!code_structure_frame(&mut RangeDecoder::new(&bytes), &mut StructureModel::new(), &wide, &mut same));
+        assert!(!code_structure_frame(&mut RangeDecoder::new(&bytes), &mut StructureModel::new(ScreenCodecProfile::Screen), &wide, &mut same));
         assert_eq!(same.context_vectors[0], ContextVector { age: 0, dx: 40, dy: 40 });
 
         let narrow = StructureGeometry::new(48, 48);
         assert!(!narrow.context_vector_fits(0, ContextVector { age: 0, dx: 40, dy: 40 }));
         let mut refused = narrow.empty_frame().unwrap();
-        assert!(code_structure_frame(&mut RangeDecoder::new(&bytes), &mut StructureModel::new(), &narrow, &mut refused));
+        assert!(code_structure_frame(&mut RangeDecoder::new(&bytes), &mut StructureModel::new(ScreenCodecProfile::Screen), &narrow, &mut refused));
         // 윗줄도 그림 안이어야 한다 — 맨 윗줄 MB 가 아닌 MB 를 맨 위로 올리는 벡터는 런 문맥이 -1 줄을 읽는다
         assert!(!narrow.context_vector_fits(narrow.macroblocks_wide(), ContextVector { age: 0, dx: 0, dy: -16 }));
         assert!(narrow.context_vector_fits(narrow.macroblocks_wide(), ContextVector { age: 0, dx: 0, dy: -15 }));

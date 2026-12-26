@@ -10,11 +10,14 @@ import type { RemoteScreenPixelOrder, ScreenCodecWorkerRequest, ScreenCodecWorke
 export const REMOTE_SCREEN_CODEC_NAME = "gsc1";
 /** 동영상 프로필의 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_VIDEO_NAME`. 디코더는 같다(스트림 머리가 프로필을 말한다). */
 export const REMOTE_SCREEN_CODEC_VIDEO_NAME = "gsc2";
-export type RemoteScreenCodecName = typeof REMOTE_SCREEN_CODEC_NAME | typeof REMOTE_SCREEN_CODEC_VIDEO_NAME;
+/** 큰 블록 프로필의 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_LARGE_BLOCK_NAME`. */
+export const REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME = "gsc3";
+const REMOTE_SCREEN_CODEC_NAMES = [REMOTE_SCREEN_CODEC_NAME, REMOTE_SCREEN_CODEC_VIDEO_NAME, REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME] as const;
+export type RemoteScreenCodecName = (typeof REMOTE_SCREEN_CODEC_NAMES)[number];
 
-/** 이 창의 디코더가 푸는 화면 코덱 이름인가 — 뷰어 net 이 받은 이름과 같은 둘이다. */
+/** 이 창의 디코더가 푸는 화면 코덱 이름인가 — 뷰어 net 이 알리는 이름(viewer.rs `VIEWER_SCREEN_CODECS` — 출하 빌드는 gsc3 을 뺀다)은 이 안에 있다. */
 export function isRemoteScreenCodecName(name: string | null | undefined): name is RemoteScreenCodecName {
-  return name === REMOTE_SCREEN_CODEC_NAME || name === REMOTE_SCREEN_CODEC_VIDEO_NAME;
+  return REMOTE_SCREEN_CODEC_NAMES.some((known) => known === name);
 }
 
 // 요청 창(아직 그리지 않았는데 청해 둔 장 수) — 왕복이 긴 길에서 장 수가 1/RTT 로 묶이지 않게 한다. [가정 — 실측으로 고친다]
@@ -367,12 +370,15 @@ export function remoteScreenRectUploads(rects: Uint32Array, rgba: ArrayBuffer, w
   return byteOffset === rgba.byteLength ? uploads : null;
 }
 
-// 크레이트 screen_columns.rs 의 SCREEN_COLUMNS_MAX 와 스트림 머리 모양(`GSC1` · 폭 u16 · 높이 u16 · 기둥 수 u8, `GSC2` 는 그 뒤에 프로필 바이트).
+// 크레이트 screen_columns.rs 의 SCREEN_COLUMNS_MAX 와 스트림 머리 모양(`GSC1` · 폭 u16 · 높이 u16 · 기둥 수 u8, `GSC2` 는 그 뒤에 프로필 바이트,
+// `GSC3` 은 높이에서 끝난다 — 늘 기둥 하나다).
 const REMOTE_SCREEN_COLUMNS_MAX = 4;
 const REMOTE_SCREEN_HEADER_COLUMNS_AT = 8;
+const REMOTE_SCREEN_ONE_COLUMN_MAGIC = "GSC3";
 
 /** 스트림 머리의 기둥 수(1 ~ 4) — 그만큼 Worker 를 띄운다. 읽을 수 없으면 null(Worker 하나가 열기를 거절해 실패로 이어진다). */
 export function remoteScreenColumnCount(streamHeader: Uint8Array): number | null {
+  if (String.fromCharCode(...streamHeader.subarray(0, 4)) === REMOTE_SCREEN_ONE_COLUMN_MAGIC) return 1;
   const columns = streamHeader[REMOTE_SCREEN_HEADER_COLUMNS_AT];
   return columns !== undefined && columns >= 1 && columns <= REMOTE_SCREEN_COLUMNS_MAX ? columns : null;
 }

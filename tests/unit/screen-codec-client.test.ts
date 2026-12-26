@@ -10,6 +10,7 @@ import {
   REMOTE_SCREEN_CLEAN_RESET_MS,
   REMOTE_SCREEN_CODEC_NAME,
   REMOTE_SCREEN_CODEC_VIDEO_NAME,
+  REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME,
   REMOTE_SCREEN_FIRST_SCREEN_GATHER_MS,
   REMOTE_SCREEN_FIRST_SCREEN_STRIPS,
   RemoteScreenColumnGather,
@@ -159,16 +160,18 @@ test("스트림 머리의 기둥 수 — 아홉째 바이트, 1 ~ 4 밖이거나
   assert.equal(remoteScreenColumnCount(header([5])), null);
   // 동영상 프로필 머리(`GSC2` · … · 기둥 수 · 프로필 1)도 기둥 수는 같은 자리다
   assert.equal(remoteScreenColumnCount(new Uint8Array([0x47, 0x53, 0x43, 0x32, 0, 15, 112, 8, 4, 1])), 4);
+  // 큰 블록 프로필 머리(`GSC3` · 폭 · 높이)에는 기둥 수가 없다 — 늘 하나다
+  assert.equal(remoteScreenColumnCount(new Uint8Array([0x47, 0x53, 0x43, 0x33, 0, 5, 208, 2])), 1);
 });
 
-test("창이 푸는 화면 코덱 이름은 gsc1 과 gsc2(동영상 프로필) 둘이다 — 뷰어 net 이 Hello 로 알리는 이름", () => {
-  assert.ok(isRemoteScreenCodecName(REMOTE_SCREEN_CODEC_NAME));
-  assert.ok(isRemoteScreenCodecName(REMOTE_SCREEN_CODEC_VIDEO_NAME));
-  for (const name of ["gsc2 ", "gsc3", "H.264", "", null, undefined]) assert.equal(isRemoteScreenCodecName(name), false, String(name));
+test("창이 푸는 화면 코덱 이름은 gsc1 · gsc2(동영상 프로필) · gsc3(큰 블록 프로필) 셋이다", () => {
+  for (const name of [REMOTE_SCREEN_CODEC_NAME, REMOTE_SCREEN_CODEC_VIDEO_NAME, REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME]) assert.ok(isRemoteScreenCodecName(name), name);
+  for (const name of ["gsc2 ", "gsc4", "H.264", "", null, undefined]) assert.equal(isRemoteScreenCodecName(name), false, String(name));
   // Rust 쪽 이름과 같다(공유 상수가 없어 소스를 읽는다)
   const rust = readFileSync(new URL("../../src-tauri/remote/screen-codec/src/lib.rs", import.meta.url), "utf8");
   assert.ok(rust.includes(`pub const SCREEN_CODEC_NAME: &str = "${REMOTE_SCREEN_CODEC_NAME}";`));
   assert.ok(rust.includes(`pub const SCREEN_CODEC_VIDEO_NAME: &str = "${REMOTE_SCREEN_CODEC_VIDEO_NAME}";`));
+  assert.ok(rust.includes(`pub const SCREEN_CODEC_LARGE_BLOCK_NAME: &str = "${REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME}";`));
 });
 
 /** 기둥 하나의 답 — 사각형 하나(rect)나 없음(그대로인 기둥). */

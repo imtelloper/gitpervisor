@@ -8,14 +8,29 @@
 
 use gpv_screen_codec::{EncodedScreenFrame, ScreenCodecProfile, ScreenDecoder, ScreenEncoder};
 
+/// `bitstream_fixed_vectors.rs` 의 `drifting_pixel` 과 같아야 한다.
+fn drifting_pixel(x: u32, y: u32, frame: u32) -> [u8; 3] {
+    let (u, v) = (4 * x + 5 * frame, 4 * y + 3 * frame);
+    let knot = |seed: u32, i: u32, j: u32| (i.wrapping_mul(0x9E37_79B1) ^ j.wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D)).wrapping_mul(0x27D4_EB2F) >> 24;
+    let smooth = |seed: u32, cell: u32| {
+        let (i, j, a, b) = (u / cell, v / cell, u % cell, v % cell);
+        let row = |j: u32| knot(seed, i, j) * (cell - a) + knot(seed, i + 1, j) * a;
+        (row(j) * (cell - b) + row(j + 1) * b) / (cell * cell)
+    };
+    let (light, base) = (64 + 2 * (frame % 20), smooth(1, 96) + smooth(2, 28) / 3);
+    [3, 4, 5].map(|seed| ((base + smooth(seed, 160) / 2) * light / 208).min(255) as u8)
+}
+
 /// `bitstream_fixed_vectors.rs` 의 `fixed_vector_picture` 와 같아야 한다.
-fn fixed_vector_picture(width: u32, height: u32, frame: u32) -> Vec<u8> {
+fn fixed_vector_picture(width: u32, height: u32, frame: u32, profile: ScreenCodecProfile) -> Vec<u8> {
     let mut out = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
             let in_photo = x >= width / 2 && y >= height / 3;
             let in_window = (x + 160 - frame * 5) % 160 < 40 && y / 8 % 5 != 0 && y < height / 3;
-            let pixel = if in_photo {
+            let pixel = if in_photo && profile == ScreenCodecProfile::LargeBlock {
+                drifting_pixel(x, y, frame)
+            } else if in_photo {
                 let (u, v) = (x + frame * 3, y + frame);
                 let wave = (u * 7 + v * 5 + (u * v) / 13) % 256;
                 [wave as u8, ((u * 3 + wave) % 256) as u8, ((v * 11 + u) % 256) as u8]
@@ -74,7 +89,7 @@ fn export_screen_codec_fixed_vectors() {
                     .enumerate()
                     .map(|(index, &quality)| {
                         encoder.set_quality(quality);
-                        let kind = encoder.encode_bgra(&fixed_vector_picture(width, height, index as u32), &mut frame).unwrap();
+                        let kind = encoder.encode_bgra(&fixed_vector_picture(width, height, index as u32, profile), &mut frame).unwrap();
                         serde_json::json!({ "unchanged": kind == EncodedScreenFrame::Unchanged, "hex": hex(&frame) })
                     })
                     .collect();
@@ -95,7 +110,7 @@ fn export_screen_codec_fixed_vectors() {
                     .enumerate()
                     .map(|(index, &quality)| {
                         encoder.set_quality(quality);
-                        let kind = encoder.encode_bgra(&fixed_vector_picture(width, height, index as u32), &mut frame).unwrap();
+                        let kind = encoder.encode_bgra(&fixed_vector_picture(width, height, index as u32, profile), &mut frame).unwrap();
                         if kind != EncodedScreenFrame::Unchanged {
                             decoder.decode(&frame).unwrap();
                         }
@@ -112,6 +127,7 @@ fn export_screen_codec_fixed_vectors() {
     let exported = serde_json::json!({
         "cases": fixed_cases(ScreenCodecProfile::Screen),
         "videoCases": fixed_cases(ScreenCodecProfile::Video),
+        "largeBlockCases": fixed_cases(ScreenCodecProfile::LargeBlock),
         "columnCases": column_cases,
         "videoProfileCases": video_profile_cases
     });

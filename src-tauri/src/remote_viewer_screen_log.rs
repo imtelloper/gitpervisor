@@ -161,6 +161,8 @@ pub enum RemoteViewerStatsCodec {
     /// 동영상 프로필(`gpv_screen_codec::SCREEN_CODEC_VIDEO_NAME`).
     #[serde(rename = "gsc2")]
     Gsc2,
+    #[serde(rename = "gsc3")]
+    Gsc3,
 }
 
 /// 통계 줄의 코덱 칸 — 실패 · 멎음은 그 접속의 누계라 마지막 통계 줄 하나로 세션 전체를 센다(사건 줄이 상한에 걸려 버려져도).
@@ -174,6 +176,9 @@ pub(crate) fn remote_viewer_stats_codec_text(codec: Option<RemoteViewerStatsCode
         (Some(RemoteViewerStatsCodec::Gsc2), Some(true)) => "gsc2 simd",
         (Some(RemoteViewerStatsCodec::Gsc2), Some(false)) => "gsc2 scalar",
         (Some(RemoteViewerStatsCodec::Gsc2), None) => "gsc2",
+        (Some(RemoteViewerStatsCodec::Gsc3), Some(true)) => "gsc3 simd",
+        (Some(RemoteViewerStatsCodec::Gsc3), Some(false)) => "gsc3 scalar",
+        (Some(RemoteViewerStatsCodec::Gsc3), None) => "gsc3",
     };
     format!("codec {codec}, screen codec failures {screen_failures} worker stalls {screen_stalls}")
 }
@@ -291,6 +296,7 @@ mod tests {
         assert_eq!(remote_viewer_stats_codec_text(codec(r#""gsc1""#), Some(true), 2, 1), "codec gsc1 simd, screen codec failures 2 worker stalls 1");
         assert_eq!(remote_viewer_stats_codec_text(codec(r#""gsc1""#), Some(false), 0, 0), "codec gsc1 scalar, screen codec failures 0 worker stalls 0");
         assert_eq!(remote_viewer_stats_codec_text(codec(r#""gsc2""#), Some(true), 0, 0), "codec gsc2 simd, screen codec failures 0 worker stalls 0");
+        assert_eq!(remote_viewer_stats_codec_text(codec(r#""gsc3""#), Some(false), 0, 0), "codec gsc3 scalar, screen codec failures 0 worker stalls 0");
         assert_eq!(remote_viewer_stats_codec_text(codec(r#""H.264""#), None, 3, 0), "codec H.264, screen codec failures 3 worker stalls 0");
         assert_eq!(remote_viewer_stats_codec_text(codec("null"), None, 0, 0), "codec -, screen codec failures 0 worker stalls 0");
     }

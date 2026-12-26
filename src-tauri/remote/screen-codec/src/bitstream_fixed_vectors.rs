@@ -1,6 +1,6 @@
 //! 고정 벡터 — 작은 그림 몇 장의 비트열과 복원 화소를 해시로 박아 둔다. 비트열(또는 복원 화소)이 바뀌면 이 시험이 빨개진다.
 //!
-//! **값을 고치기 전에**: 비트열이 바뀌는 변경이면 그 프로필의 이름(`SCREEN_CODEC_NAME` · `SCREEN_CODEC_VIDEO_NAME`)을 새 이름으로 올려야 한다(gsc2 는 이미 동영상 프로필의 것이다). 배포된 뷰어는 이름으로 디코더를 고르므로,
+//! **값을 고치기 전에**: 비트열이 바뀌는 변경이면 그 프로필의 이름(`SCREEN_CODEC_NAME` · `SCREEN_CODEC_VIDEO_NAME` · `SCREEN_CODEC_LARGE_BLOCK_NAME`)을 새 이름으로 올려야 한다(gsc2 · gsc3 은 이미 다른 프로필의 것이다). 배포된 뷰어는 이름으로 디코더를 고르므로,
 //! 이름은 그대로 두고 값만 고치면 옛 뷰어가 새 스트림을 틀리게 푼다. 같은 벡터가 x86_64(AVX2 · 스칼라) · aarch64 · wasm32 에서
 //! 같은 해시를 내야 한다 — 세 아키텍처가 같은 화소를 낸다는 근거가 이 표다.
 
@@ -11,14 +11,31 @@ pub(crate) fn fnv1a64(bytes: impl IntoIterator<Item = u8>) -> u64 {
     bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
+/// 장마다 가로 5/4 · 세로 3/4 화소씩 흐르며 천천히 밝아지는 매끈한 그림의 화소. 큰 블록 프로필의 열은 이것을 쓴다 — 아래의 흐르는 무늬는 잡음에 가까워
+/// 큰 블록 변환층이 거의 고르지 않는다.
+fn drifting_pixel(x: u32, y: u32, frame: u32) -> [u8; 3] {
+    // 1/4 화소 단위
+    let (u, v) = (4 * x + 5 * frame, 4 * y + 3 * frame);
+    let knot = |seed: u32, i: u32, j: u32| (i.wrapping_mul(0x9E37_79B1) ^ j.wrapping_mul(0x85EB_CA77) ^ seed.wrapping_mul(0xC2B2_AE3D)).wrapping_mul(0x27D4_EB2F) >> 24;
+    let smooth = |seed: u32, cell: u32| {
+        let (i, j, a, b) = (u / cell, v / cell, u % cell, v % cell);
+        let row = |j: u32| knot(seed, i, j) * (cell - a) + knot(seed, i + 1, j) * a;
+        (row(j) * (cell - b) + row(j + 1) * b) / (cell * cell)
+    };
+    let (light, base) = (64 + 2 * (frame % 20), smooth(1, 96) + smooth(2, 28) / 3);
+    [3, 4, 5].map(|seed| ((base + smooth(seed, 160) / 2) * light / 208).min(255) as u8)
+}
+
 /// 결정적 그림: 글자 무늬 + 부드러운 사진 조각(변환층이 고르게) + 장마다 움직이는 창.
-fn fixed_vector_picture(width: u32, height: u32, frame: u32) -> Vec<u8> {
+fn fixed_vector_picture(width: u32, height: u32, frame: u32, profile: ScreenCodecProfile) -> Vec<u8> {
     let mut out = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
             let in_photo = x >= width / 2 && y >= height / 3;
             let in_window = (x + 160 - frame * 5) % 160 < 40 && y / 8 % 5 != 0 && y < height / 3;
-            let pixel = if in_photo {
+            let pixel = if in_photo && profile == ScreenCodecProfile::LargeBlock {
+                drifting_pixel(x, y, frame)
+            } else if in_photo {
                 let (u, v) = (x + frame * 3, y + frame);
                 let wave = (u * 7 + v * 5 + (u * v) / 13) % 256;
                 [wave as u8, ((u * 3 + wave) % 256) as u8, ((v * 11 + u) % 256) as u8]
@@ -42,7 +59,7 @@ fn fixed_vector_run(width: u32, height: u32, qualities: &[u8], threads: usize, p
     let mut results = Vec::new();
     for (index, &quality) in qualities.iter().enumerate() {
         encoder.set_quality(quality);
-        let kind = encoder.encode_bgra(&fixed_vector_picture(width, height, index as u32), &mut frame).unwrap();
+        let kind = encoder.encode_bgra(&fixed_vector_picture(width, height, index as u32, profile), &mut frame).unwrap();
         if kind != EncodedScreenFrame::Unchanged {
             decoder.decode(&frame).unwrap();
         }
@@ -101,6 +118,33 @@ fn video_profile_fixed_vectors_keep_their_bitstream_and_pixels_on_every_architec
     assert_fixed_vectors(ScreenCodecProfile::Video, &VIDEO_FIXED_VECTOR_EXPECTED);
 }
 
+/// 큰 블록 프로필(gsc3)의 같은 세 경우 — gsc3 비트열의 닻이다. 값이 바뀌면 gsc3 비트열이 바뀐 것이다(위와 같은 규칙).
+const LARGE_BLOCK_FIXED_VECTOR_EXPECTED: [&[(usize, u64, u64)]; 3] = [
+    &[
+        (783, 0xd61c0ea56f0ee51d, 0x2124d4eddb816087),
+        (729, 0xb607e629e0a60b1d, 0xe1a5aa5b8e6c7390),
+        (715, 0x713c66eef04d6ca2, 0xbd8ac699c48f8efb),
+    ],
+    &[
+        (1383, 0x78bdafe5292c1022, 0x3da9549d4e6f262b),
+        (331, 0x5c3dfd9574afa6d0, 0x554b15ebe4a70a78),
+        (170, 0xbd7c4f53ff9683ff, 0xdff02cb4031bf51a),
+        (1567, 0x4c2bbd2981224655, 0x0fec7ebfc53692d6),
+    ],
+    &[
+        (14298, 0xde4706a3e056ebfe, 0xc934de5f3094d1aa),
+        (564, 0xdc61baeb56ec0d1f, 0x6da8892f7c5fb9b7),
+        (1710, 0xd350aa66e50f8b4e, 0x06900de02dbdac1a),
+        (89, 0x5a76ef122e272371, 0xe839e152e6dad55c),
+        (1537, 0x1d6b77d5c4e794d9, 0x8d61d52564f652ee),
+    ],
+];
+
+#[test]
+fn large_block_profile_fixed_vectors_keep_their_bitstream_and_pixels_on_every_architecture() {
+    assert_fixed_vectors(ScreenCodecProfile::LargeBlock, &LARGE_BLOCK_FIXED_VECTOR_EXPECTED);
+}
+
 /// 동영상 프로필 · 기둥 넷 · 고르지 않은 폭 — 위 표는 모두 기둥 하나라 동영상 프로필의 기둥 경계 식을 보지 못한다. 720 폭이면 경계가
 /// 128 · 192 · 192 · 208 이다(화면 프로필은 128 · 128 · 128 · 336). 경계 식을 바꾸면 값이 바뀐다 — gsc2 비트열의 일부라(2026-12-23 얼림) 값이 바뀌면 §4.6 대로 이름을 올린다.
 const VIDEO_COLUMNS_FIXED_VECTOR_CASE: (u32, u32, usize, &[u8]) = (720, 64, 4, &[0, 20, 40, 8]);
@@ -154,6 +198,8 @@ enum SequenceStep {
     Paste(u32, u32, u32, u32, u32),
     /// 사각형에 장마다 흐르는 무늬(모든 화소가 바뀐다 — 변환층)
     Flow(u32, u32, u32, u32),
+    /// 사각형에 장마다 흐르는 매끈한 그림(`drifting_pixel`)
+    Drift(u32, u32, u32, u32),
     /// 글자 바탕 전체를 n 줄 더 굴린다(사각형으로 그린 것은 지워진다)
     Scroll(u32),
     /// 초기화를 청한 뒤 그대로 넘긴다
@@ -228,6 +274,10 @@ fn sequence_apply(step: SequenceStep, picture: &mut Vec<u8>, width: u32, height:
             let wave = (u * 7 + v * 5 + u * v / 13) % 256;
             [wave as u8, ((u * 3 + wave) % 256) as u8, ((v * 11 + u) % 256) as u8, 0xff]
         }),
+        SequenceStep::Drift(x, y, w, h) => sequence_paint(picture, width, height, (x, y, w, h), |px, py| {
+            let [b, g, r] = drifting_pixel(px, py, frame);
+            [b, g, r, 0xff]
+        }),
         SequenceStep::Scroll(rows) => {
             *shift += rows;
             *picture = sequence_text_picture(width, height, *shift);
@@ -237,6 +287,11 @@ fn sequence_apply(step: SequenceStep, picture: &mut Vec<u8>, width: u32, height:
 
 /// 열 하나를 끝까지 부호화하고 풀어 (바이트 합, 장마다 [길이 u32 LE][바이트] 를 이은 것의 해시, 장마다 디코더 화면 해시를 이은 것의 해시).
 fn sequence_run(case: &SequenceCase, threads: usize) -> (usize, u64, u64) {
+    sequence_run_watched(case, threads, &mut |_| {})
+}
+
+/// `watch` 는 장을 하나 풀 때마다 디코더를 본다.
+fn sequence_run_watched(case: &SequenceCase, threads: usize, watch: &mut dyn FnMut(&mut ScreenDecoder)) -> (usize, u64, u64) {
     let (width, height) = (case.width, case.height);
     let mut encoder = ScreenEncoder::new_with_profile(width, height, threads, case.columns, case.profile).unwrap();
     let mut stream = encoder.stream_header();
@@ -260,6 +315,7 @@ fn sequence_run(case: &SequenceCase, threads: usize) -> (usize, u64, u64) {
         };
         if kind != EncodedScreenFrame::Unchanged {
             decoder.decode(&frame).unwrap_or_else(|why| panic!("{} {threads} threads frame {index} ({step:?}): {why}", case.name));
+            watch(&mut decoder);
         }
         total += frame.len();
         stream.extend((frame.len() as u32).to_le_bytes());
@@ -278,7 +334,7 @@ const SEQUENCE_FRAMES: usize = 40;
 /// 기둥 경계 — 화면 프로필: 1366x768 넷 0 · 320 · 640 · 960 · 1368, 1000x600 넷 0 · 192 · 384 · 576 · 1000, 263x71 넷 0 · 64 · 128 · 192 · 264.
 /// 동영상 프로필: 720x400 넷 0 · 128 · 320 · 512 · 720, 640x360 둘 0 · 320 · 640.
 fn fixed_sequence_cases() -> Vec<SequenceCase> {
-    use ScreenCodecProfile::{Screen, Video};
+    use ScreenCodecProfile::{LargeBlock, Screen, Video};
     use SequenceStep::*;
     vec![
         // 블록 하나만 바뀌는 장이 이어진다. (64,16) · (16,64) · (64,64) 는 그대로인 64x64 묶음 바로 오른쪽 · 아래 · 대각의 MB 다
@@ -354,11 +410,20 @@ fn fixed_sequence_cases() -> Vec<SequenceCase> {
             &[Flow(0, 0, 720, 400), Flow(200, 100, 300, 200), Block(600, 300), Typing(0, 0, 720, 64), LastAsReset, Still, Scroll(3), Rows(200)],
         ),
         sequence_case("video_small_four_columns", (263, 71), Video, 4, &[40, 63, 0], &[Rows(40), Flow(0, 0, 263, 71), Typing(0, 0, 263, 71), Block(192, 0), Still, Reset, Scroll(2)]),
+        sequence_case(
+            "large_block",
+            (640, 360),
+            LargeBlock,
+            1,
+            &[40, 44, 36],
+            &[Drift(0, 0, 640, 360), Drift(0, 0, 640, 360), Typing(20, 300, 600, 48), Drift(0, 0, 640, 360), Still, Drift(100, 50, 300, 200), Flow(300, 90, 200, 100), Scroll(8), Drift(40, 0, 500, 330), Reset, Block(400, 200)],
+        ),
+        sequence_case("large_block_small", (263, 71), LargeBlock, 1, &[40, 63, 30, 0], &[Rows(40), Drift(0, 0, 263, 71), Drift(0, 0, 263, 71), Typing(0, 0, 263, 71), Block(192, 0), Still, LastAsReset, Drift(16, 0, 200, 71), Scroll(2)]),
     ]
 }
 
 /// 아래 표는 `cargo test fixed_sequences -- --nocapture` 가 찍는 값을 옮긴 것이다(머리 주석의 규칙을 먼저 읽을 것). (바이트 합, 비트열 해시, 화면 해시)
-const SEQUENCE_EXPECTED: [(usize, u64, u64); 8] = [
+const SEQUENCE_EXPECTED: [(usize, u64, u64); 10] = [
     (30817, 0x3210559924f28052, 0x081ec901b3c84ff4),
     (109010, 0xc8c0ee904faa7d5e, 0x75fd702e013f6c23),
     (965546, 0xb5f754504524b2f9, 0xb0317eaec4d8ea6c),
@@ -367,6 +432,8 @@ const SEQUENCE_EXPECTED: [(usize, u64, u64); 8] = [
     (1365997, 0xc02673ed7669376e, 0x03aac9b27ce6e114),
     (1793269, 0xd34bc02356d31d52, 0xd6a21a1616cc2b65),
     (80350, 0x6eba9489998dcb82, 0xccd9d240458dc7e8),
+    (184344, 0x02bd43bfcb41aecf, 0xa404f6f0f8ecfc64),
+    (62254, 0x1cfa60d8af11b9a6, 0x742212c35f10ea4f),
 ];
 
 #[test]
@@ -387,6 +454,25 @@ fn fixed_sequences_keep_their_bitstream_and_pixels_at_any_thread_count() {
     for ((case, actual), expected) in cases.iter().zip(&actual).zip(&SEQUENCE_EXPECTED) {
         assert_eq!(actual, expected, "{}: bitstream or pixels changed — see the module comment before updating", case.name);
     }
+}
+
+/// 위의 gsc3 열들이 큰 블록 문법의 표를 모두 지나는가 — 지나지 않는 표는 어느 아키텍처에서 어긋나도 위 시험이 모른다.
+#[test]
+fn large_block_sequences_reach_every_table_of_the_grammar() {
+    use crate::large_block_syntax::LargeBlockModel;
+    let mut start = LargeBlockModel::initial();
+    let mut learned: Vec<Vec<bool>> = start.tables_mut().iter().map(|table| vec![false; table.len()]).collect();
+    for case in fixed_sequence_cases().iter().filter(|case| case.profile == ScreenCodecProfile::LargeBlock) {
+        sequence_run_watched(case, 3, &mut |decoder| {
+            let model = decoder.columns[0].codec.large_block_model();
+            for ((learned, now), start) in learned.iter_mut().zip(model.tables_mut()).zip(start.tables_mut()) {
+                learned.iter_mut().zip(now.iter().zip(start.iter())).for_each(|(learned, (now, start))| *learned |= now.probability_of_one() != start.probability_of_one());
+            }
+        });
+    }
+    let counts: Vec<String> = learned.iter().map(|table| format!("{}/{}", table.iter().filter(|&&learned| learned).count(), table.len())).collect();
+    println!("learned bits of each table: {}", counts.join(" "));
+    assert!(learned.iter().all(|table| table.contains(&true)), "a table of the grammar is never used: {}", counts.join(" "));
 }
 
 // ---- 무작위 열 요약값 — 크기 · 기둥 수 · 프로필 · 스레드 수 · 장면 꼴 · 초기화 · 눈금 · 띠를 씨앗 하나로 섞는다 ----
