@@ -1657,7 +1657,7 @@ impl FrameDecision<'_> {
         sad as f32 + lambda_sad * pricing.bits(mv)
     }
 
-    /// 장 벡터 목록(1/4 화소 그대로)과 후보(정수 화소로 내림) → 큰 단계(8) 다이아몬드 → 정수 화소 다이아몬드 → 반 → 1/4 화소.
+    /// 장 벡터 목록(1/4 화소 그대로)과 후보(정수 화소로 내림) → 큰 단계(8) 다이아몬드 → 정수 화소 다이아몬드 → 1/4 화소 걸음.
     /// 반환 = (벡터, 그 SAD, 목록에서 SAD + 벡터 비용이 가장 싼 벡터).
     fn search_vector(&self, source: &MacroblockPlane, x0: i32, y0: i32, starts: &[[i32; 2]], pricing: &InterMacroblockPricing, lambda_sad: f32) -> ([i32; 2], u32, Option<[i32; 2]>) {
         let mut best = ([0, 0], f32::MAX);
@@ -1696,15 +1696,18 @@ impl FrameDecision<'_> {
                 }
             }
         }
-        let ring = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
-        for step in [2, 1] {
+        // 화소 아래는 1/4 화소 걸음으로만 따라간다 — 반화소에서 하나를 고른 뒤 그 둘레의 1/4 을 보는 두 단계로 나누지 않는다. 세 걸음이면 두 단계로 찾던 것과 크기가 같다
+        for _ in 0..3 {
             let centre = best.0;
-            for (dx, dy) in ring {
-                let c = [centre[0] + dx * step, centre[1] + dy * step];
+            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let c = [centre[0] + dx, centre[1] + dy];
                 let v = self.vector_cost(source, x0, y0, c, pricing, lambda_sad);
                 if v < best.1 {
                     best = (c, v);
                 }
+            }
+            if best.0 == centre {
+                break;
             }
         }
         let sad = best.1 - lambda_sad * pricing.bits(best.0);

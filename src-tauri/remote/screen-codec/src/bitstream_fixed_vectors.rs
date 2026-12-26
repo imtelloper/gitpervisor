@@ -425,13 +425,13 @@ fn fixed_sequence_cases() -> Vec<SequenceCase> {
 /// 아래 표는 `cargo test fixed_sequences -- --nocapture` 가 찍는 값을 옮긴 것이다(머리 주석의 규칙을 먼저 읽을 것). (바이트 합, 비트열 해시, 화면 해시)
 const SEQUENCE_EXPECTED: [(usize, u64, u64); 10] = [
     (30817, 0x3210559924f28052, 0x081ec901b3c84ff4),
-    (109010, 0xc8c0ee904faa7d5e, 0x75fd702e013f6c23),
-    (965546, 0xb5f754504524b2f9, 0xb0317eaec4d8ea6c),
+    (108994, 0x185744671eb5f3a6, 0xff19b6a6236d7547),
+    (966115, 0xa09b7de563a933ff, 0x22af46a1f659eb90),
     (37235, 0xca983e690441e2f8, 0x850a5335660b5dd2),
-    (183467, 0xd940590f4380555b, 0xbc182499a767d928),
-    (1365997, 0xc02673ed7669376e, 0x03aac9b27ce6e114),
+    (183109, 0xf0a9d0ec5a8f4d3a, 0x080cfab861e5af65),
+    (1366263, 0x5558cf3915da8692, 0x03aac9b27ce6e114),
     (1793269, 0xd34bc02356d31d52, 0xd6a21a1616cc2b65),
-    (80350, 0x6eba9489998dcb82, 0xccd9d240458dc7e8),
+    (80345, 0xbf4dd6980126014a, 0x6c1b72307973401d),
     (184344, 0x02bd43bfcb41aecf, 0xa404f6f0f8ecfc64),
     (62254, 0x1cfa60d8af11b9a6, 0x742212c35f10ea4f),
 ];
@@ -522,8 +522,8 @@ fn random_sequences_summary(seed: u64, streams: usize, max_width: u32, max_heigh
     (total, fnv1a64(hashes))
 }
 
-const RANDOM_SEQUENCES_SHORT_EXPECTED: (usize, u64) = (750575, 0x4fac4b22a4a71b7c);
-const RANDOM_SEQUENCES_LONG_EXPECTED: (usize, u64) = (266887447, 0xd0065fc2ecb939dd);
+const RANDOM_SEQUENCES_SHORT_EXPECTED: (usize, u64) = (750232, 0xdcf20704b99ceb45);
+const RANDOM_SEQUENCES_LONG_EXPECTED: (usize, u64) = (266868447, 0x6b2ae381917836c6);
 
 #[test]
 fn random_sequences_keep_their_summary() {
