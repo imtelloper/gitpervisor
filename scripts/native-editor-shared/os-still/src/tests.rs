@@ -591,10 +591,11 @@ const ALPHA_AVIF: &[u8] = include_bytes!("../testdata/quad-alpha.avif");
 fn opens_the_samples(open: impl Fn(&[u8], &str) -> Result<Picture, Error>) {
     let [r, g, b, w] = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]];
     let clear = [r, [0, 255, 0, 128], [0, 0, 255, 0], w];
-    // ImageIO 는 행렬을 적지 않은 HEIC 를 BT.601 로 읽어 초록이 [21, 255, 8] 이고, CoreGraphics 는 다 투명한 자리의 색을 남기지 않는다.
-    let near = if cfg!(target_os = "macos") { 24 } else { 12 };
-    let same = |got: [u8; 4], want: [u8; 4]| (got[3], want[3]) == (0, 0) || got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < near);
-    for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w]), ("b.avif", ALPHA_AVIF, (640, 480), clear)] {
+    // ImageIO 는 행렬을 적지 않은 HEIC 를 BT.601 로 읽는다 — BT.709 로 부호화한 순색을 그렇게 되돌린 값이다.
+    let heic = if cfg!(target_os = "macos") { [[20, 255, 9, 255], w, [233, 0, 2, 255], [3, 0, 245, 255]] } else { [g, w, r, b] };
+    // CoreGraphics 는 다 투명한 자리의 색을 남기지 않는다.
+    let same = |got: [u8; 4], want: [u8; 4]| (got[3], want[3]) == (0, 0) || got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12);
+    for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), heic), ("a.avif", AVIF, (640, 480), [r, g, b, w]), ("b.avif", ALPHA_AVIF, (640, 480), clear)] {
         let p = open(bytes, name).expect(name);
         assert_eq!((p.width, p.height, p.camera_preview, p.alpha_lost), (size.0, size.1, false, false), "{name}");
         for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {

@@ -138,4 +138,5 @@ jobs:
           cd "$RUNNER_TEMP/w/$SOURCE"
           # os-still 의 ignored 시험은 OS 디코더가 있어야 도는 것이다 — macOS 에는 늘 있다. real_samples 는 실물 사진 폴더가, ffmpeg_ 는 FFmpeg 8 이 있어야 한다.
           cargo test --locked --no-fail-fast $PACKAGES -- --test-threads 3
+          cargo test --locked --no-fail-fast $PACKAGES -- --ignored system_decoders
           cargo test --locked -p os-still -- --include-ignored --skip real_samples --skip ffmpeg_

@@ -16,6 +16,74 @@ A camera raw photo named .tif is no longer opened as a plain TIFF on macOS (the 
   workflows/combine_ui/session.rs, workflows/ocr_verify.rs
 - vendor/os-still
 
+diff --git a/crates/create/src/system_picture/tests.rs b/crates/create/src/system_picture/tests.rs
+index 772285478..078cb73a5 100644
+--- a/crates/create/src/system_picture/tests.rs
++++ b/crates/create/src/system_picture/tests.rs
+@@ -263,7 +263,9 @@ mod system_decoders {
+     #[ignore = "needs the system's HEIF, HEVC and AV1 decoders"]
+     fn heic_and_avif_photos_embed_upright() {
+         let [r, g, b, w] = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
+-        for (name, bytes, size, corners) in [("a.heic", HEIC, (480.0, 640.0), [g, w, r, b]), ("a.avif", AVIF, (640.0, 480.0), [r, g, b, w])] {
++        // The file names no colour matrix, and ImageIO takes BT.601 where the others take BT.709.
++        let heic = if cfg!(target_os = "macos") { [[20, 255, 9], w, [233, 0, 2], [3, 0, 245]] } else { [g, w, r, b] };
++        for (name, bytes, size, corners) in [("a.heic", HEIC, (480.0, 640.0), heic), ("a.avif", AVIF, (640.0, 480.0), [r, g, b, w])] {
+             let (natural, image) = embedded(name, bytes);
+             assert_eq!(natural, size, "{name}");
+             for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
+@@ -272,7 +274,8 @@ mod system_decoders {
+             }
+             // The phone's Display P3 profile goes along; without it the photo looks pale.
+             let profiled = matches!(image.dict.get(b"ColorSpace"), Some(Object::Array(space)) if space[0] == Object::name("ICCBased"));
+-            assert_eq!(profiled, name == "a.heic", "{name}");
++            // (ImageIO gives the profile of plain sRGB too.)
++            assert_eq!(profiled, name == "a.heic" || cfg!(target_os = "macos"), "{name}");
+         }
+     }
+ 
+diff --git a/crates/ocr/src/system.rs b/crates/ocr/src/system.rs
+index 63ea5659b..8f5c5ef42 100644
+--- a/crates/ocr/src/system.rs
++++ b/crates/ocr/src/system.rs
+@@ -401,3 +401,38 @@ mod tests {
+         assert!((x - 20.0).abs() < 1e-4 && (y - 30.0).abs() < 1e-4, "{x}, {y}");
+     }
+ }
++
++#[cfg(target_os = "macos")]
++#[cfg(test)]
++mod macos_tests {
++    use super::*;
++
++    /// Vision reads Korean, and finds each word where it is on the page, small letters and tiles included.
++    #[test]
++    fn words_come_back_to_their_place_on_the_page() {
++        assert!(SystemRecognizer::reads("ko") && SystemRecognizer::reads("en") && !SystemRecognizer::reads("xx"));
++        let at = [(100, 100), (700, 500), (1000, 1000)];
++        let page = |dot: u32| OcrImage::new(1600, 1200, crate::tests::test_image::hello_on(1600, 1200, dot, &at)).unwrap();
++        let small = SystemRecognizer.recognize(&page(2), &RecognizeOptions { language: "ko".into() }).unwrap();
++        let tiled = read_in_tiles(&page(4), "en", 700).unwrap();
++        for (dot, lines) in [(2.0, small), (4.0, tiled)] {
++            let words: Vec<&Word> = lines.iter().flat_map(|l| &l.words).collect();
++            // It does not spell letters made of dots alike each time.
++            assert!(words.iter().any(|w| w.text == "HELLO"), "{lines:?}");
++            for (x, y) in at.map(|(x, y)| (x as f32, y as f32)) {
++                let want = [x, y, x + 29.0 * dot, y + 7.0 * dot];
++                // Its boxes reach up to half the space after a word (six dots of an empty letter and one of a gap).
++                let there = |w: &&&Word| w.rect.iter().zip(want).all(|(a, b)| (a - b).abs() < 7.0 * dot);
++                assert_eq!(words.iter().filter(there).count(), 1, "no first word at {want:?}: {lines:?}");
++            }
++        }
++    }
++
++    #[test]
++    fn a_blank_page_reads_as_nothing() {
++        for (w, h) in [(40, 40), (1000, 60)] {
++            let page = OcrImage::new(w, h, vec![255; w as usize * h as usize * 4]).unwrap();
++            assert_eq!(SystemRecognizer.recognize(&page, &RecognizeOptions { language: "ko".into() }).unwrap(), [], "{w}x{h}");
++        }
++    }
++}
 diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
 index 5e6469adc..6511a05c3 100644
 --- a/crates/ui-egui/src/app/prefs.rs
@@ -2868,7 +2936,7 @@ index 26720328c..912aca8fb 100644
  	{} annotations aren't allowed	{} 주석은 허용되지 않습니다
  	· not fixable here	· 여기서 수정할 수 없음
 diff --git a/vendor/os-still/src/image_io.rs b/vendor/os-still/src/image_io.rs
-index 989160fc1..5f0bd01df 100644
+index 989160fc1..e150b6678 100644
 --- a/vendor/os-still/src/image_io.rs
 +++ b/vendor/os-still/src/image_io.rs
 @@ -1,6 +1,6 @@
@@ -2889,18 +2957,29 @@ index 989160fc1..5f0bd01df 100644
      // SAFETY: 돌려받은 문자열은 우리 몫이다("Create" 규칙). 옵션 사전은 CFString → CFString 이다.
      let source = unsafe {
          let tag_class = CFString::from_static_str("public.filename-extension");
+@@ -58,7 +59,7 @@ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture
+ 
+     // ImageIO 는 저장된 방향 그대로 주고 회전값을 따로 알려 준다.
+     let orientation = orientation.and_then(|o| Orientation::from_exif(o.try_into().ok()?)).unwrap_or(Orientation::NoTransforms);
+-    // ImageIO 는 투명 보조 그림을 합쳐 주는 것으로 안다(실제 Mac 에서 확인 못 함). 합치지 않은 그림이 왔을 때만 알린다.
++    // ImageIO 는 AVIF 의 투명 보조 그림을 합쳐 준다(macOS 26 에서 시험이 본다). 합치지 않은 그림이 왔을 때만 알린다.
+     let opaque = matches!(CGImage::alpha_info(Some(&image)), CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipFirst | CGImageAlphaInfo::NoneSkipLast);
+     let alpha_lost = !raw && opaque && names_alpha(bytes);
+     Ok(Picture { width: stored_width, height: stored_height, rgba, icc, camera_preview: false, alpha_lost, cut_short: false }.upright(orientation))
 diff --git a/vendor/os-still/src/tests.rs b/vendor/os-still/src/tests.rs
-index e036994fa..3b556b6d6 100644
+index e036994fa..71c0d4b17 100644
 --- a/vendor/os-still/src/tests.rs
 +++ b/vendor/os-still/src/tests.rs
-@@ -591,12 +591,15 @@ const ALPHA_AVIF: &[u8] = include_bytes!("../testdata/quad-alpha.avif");
+@@ -591,12 +591,16 @@ const ALPHA_AVIF: &[u8] = include_bytes!("../testdata/quad-alpha.avif");
  fn opens_the_samples(open: impl Fn(&[u8], &str) -> Result<Picture, Error>) {
      let [r, g, b, w] = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]];
      let clear = [r, [0, 255, 0, 128], [0, 0, 255, 0], w];
-+    // ImageIO 는 행렬을 적지 않은 HEIC 를 BT.601 로 읽어 초록이 [21, 255, 8] 이고, CoreGraphics 는 다 투명한 자리의 색을 남기지 않는다.
-+    let near = if cfg!(target_os = "macos") { 24 } else { 12 };
-+    let same = |got: [u8; 4], want: [u8; 4]| (got[3], want[3]) == (0, 0) || got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < near);
-     for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w]), ("b.avif", ALPHA_AVIF, (640, 480), clear)] {
+-    for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w]), ("b.avif", ALPHA_AVIF, (640, 480), clear)] {
++    // ImageIO 는 행렬을 적지 않은 HEIC 를 BT.601 로 읽는다 — BT.709 로 부호화한 순색을 그렇게 되돌린 값이다.
++    let heic = if cfg!(target_os = "macos") { [[20, 255, 9, 255], w, [233, 0, 2, 255], [3, 0, 245, 255]] } else { [g, w, r, b] };
++    // CoreGraphics 는 다 투명한 자리의 색을 남기지 않는다.
++    let same = |got: [u8; 4], want: [u8; 4]| (got[3], want[3]) == (0, 0) || got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12);
++    for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), heic), ("a.avif", AVIF, (640, 480), [r, g, b, w]), ("b.avif", ALPHA_AVIF, (640, 480), clear)] {
          let p = open(bytes, name).expect(name);
          assert_eq!((p.width, p.height, p.camera_preview, p.alpha_lost), (size.0, size.1, false, false), "{name}");
          for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
@@ -2910,7 +2989,7 @@ index e036994fa..3b556b6d6 100644
          }
      }
      // 프로필을 놓치면 전화기 사진이 물빠진 색으로 보인다.
-@@ -614,7 +617,7 @@ fn ffmpeg_opens_them_as_the_system_does() {
+@@ -614,7 +618,7 @@ fn ffmpeg_opens_them_as_the_system_does() {
      assert!(ffmpeg::decode(&ffmpeg, &HEIC[..HEIC.len() * 9 / 10]).is_err());
  }
  
