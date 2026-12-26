@@ -14,23 +14,3 @@ jobs:
           sw_vers; uname -m
           clang -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/p .github/aac_probe.c && /tmp/p
           clang -arch x86_64 -O1 -Wno-multichar -Wno-four-char-constants -framework AudioToolbox -framework CoreAudio -o /tmp/px .github/aac_probe.c && (/tmp/px | head -20 || true)
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { editor: filmvisor, src: filmcraft, pkgs: "-p filmcraft-platform -p os-still" }
-          - { editor: pdfvisor, src: pdfcraft, pkgs: "-p pdfcraft-ocr -p pdfcraft-create -p pdfcraft-print -p pdfcraft-platform" }
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 20
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-      - run: |
-          node scripts/${{ matrix.editor }}-native/build.mjs --work "$RUNNER_TEMP/w" --source-only
-          cd "$RUNNER_TEMP/w/${{ matrix.src }}"
-          cargo test --locked --no-fail-fast ${{ matrix.pkgs }} -- --nocapture --test-threads 3
