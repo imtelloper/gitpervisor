@@ -29,7 +29,7 @@ const SCREEN_RATE_BEHIND_LOW: Duration = Duration::from_millis(30);
 const SCREEN_RATE_UP_STEP: u8 = 4;
 /// 내린 뒤 다음으로 내리기까지 [가정].
 const SCREEN_RATE_DOWN_INTERVAL: Duration = Duration::from_millis(500);
-/// 이만큼 장을 내지 않았으면 쉬는 중이다 [가정].
+/// 보낸 장이 모두 그려진 뒤 이만큼 장을 내지 않았으면 쉬는 중이다 [가정].
 const SCREEN_RATE_IDLE_AFTER: Duration = Duration::from_secs(1);
 /// 쉬는 동안 한 눈금씩 내리는 간격 [가정] — 다음 변화가 고운 눈금으로 나가게.
 const SCREEN_RATE_IDLE_DOWN_INTERVAL: Duration = Duration::from_millis(250);
@@ -72,7 +72,9 @@ pub(crate) struct ScreenRateControl {
     /// 가장 거친 눈금에서 HIGH 넘게 밀리기 시작한 시각과 그 뒤 본 가장 작은 밀림.
     stuck: Option<(Instant, Duration)>,
     last_change: Instant,
-    last_sent: Instant,
+    /// 길이 빈(보낸 장이 모두 그려진) 시각 — 쉬는 시간은 여기부터 센다. 보낸 때부터 세면 느린 길에서 소식을 기다린 시간이 쉰 시간이 되어,
+    /// 밀렸다는 소식이 온 바로 그때 눈금이 고와졌다.
+    link_empty_since: Instant,
 }
 
 impl ScreenRateControl {
@@ -80,7 +82,7 @@ impl ScreenRateControl {
         let coarsest = SCREEN_RATE_COARSEST_QUALITY;
         #[cfg(feature = "fake-agent")]
         let coarsest = crate::capture_corpus::fake_coarsest_quality().unwrap_or(coarsest);
-        Self { quality: SCREEN_RATE_START_QUALITY, coarsest, in_flight: VecDeque::new(), drawn: 0, floor: None, stuck: None, last_change: now, last_sent: now }
+        Self { quality: SCREEN_RATE_START_QUALITY, coarsest, in_flight: VecDeque::new(), drawn: 0, floor: None, stuck: None, last_change: now, link_empty_since: now }
     }
 
     pub(crate) fn quality(&self) -> u8 {
@@ -96,7 +98,6 @@ impl ScreenRateControl {
     pub(crate) fn on_frame_sent(&mut self, quality: u8, is_reset: bool, now: Instant) {
         let waits_for_a_reset = is_reset || self.in_flight.iter().any(|frame| frame.is_reset);
         self.in_flight.push_back(ScreenFrameInFlight { sent_at: now, quality, is_reset, waits_for_a_reset });
-        self.last_sent = now;
     }
 
     /// `drawn` = 뷰어가 그렸거나 버린 장 수(누계 — 줄어든 값 · 보낸 것보다 큰 값은 무시하고 자른다), `request_window` = 같은 요청의 창,
@@ -106,6 +107,9 @@ impl ScreenRateControl {
         while drawn > self.drawn {
             let Some(ScreenFrameInFlight { sent_at, quality, waits_for_a_reset, .. }) = self.in_flight.pop_front() else { break };
             self.drawn += 1;
+            if self.in_flight.is_empty() {
+                self.link_empty_since = now;
+            }
             let lag = now.saturating_duration_since(sent_at).saturating_sub(in_viewer);
             let seen = self.floor.map_or(lag, |floor| floor.min(lag));
             self.floor = Some(seen);
@@ -144,7 +148,7 @@ impl ScreenRateControl {
 
     /// 장을 내지 않는 동안 주기적으로 부른다(부르는 간격은 상관없다).
     pub(crate) fn on_idle_tick(&mut self, now: Instant) {
-        let idle = self.in_flight.is_empty() && now.saturating_duration_since(self.last_sent) >= SCREEN_RATE_IDLE_AFTER;
+        let idle = self.in_flight.is_empty() && now.saturating_duration_since(self.link_empty_since) >= SCREEN_RATE_IDLE_AFTER;
         if idle && self.quality > SCREEN_RATE_FINEST_QUALITY && now.saturating_duration_since(self.last_change) >= SCREEN_RATE_IDLE_DOWN_INTERVAL {
             self.change_to(self.quality - 1, now);
         }
@@ -310,6 +314,23 @@ mod tests {
         assert!(steps.windows(2).all(|pair| pair[1] - pair[0] >= SCREEN_RATE_IDLE_DOWN_INTERVAL.as_millis() as usize), "{steps:?}");
         assert_eq!(steps.len(), usize::from(busy - SCREEN_RATE_FINEST_QUALITY));
         assert_eq!(*qualities.last().unwrap(), SCREEN_RATE_FINEST_QUALITY);
+    }
+
+    #[test]
+    fn waiting_for_the_viewer_is_not_idle_time() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut control = ScreenRateControl::new(start);
+        control.raise_to(SCREEN_RATE_COARSEST_QUALITY, start);
+        control.on_frame_sent(control.quality(), false, start);
+        // 보낸 지 3초 만에 그려졌다는 소식 — 그 3초는 길이 막혀 기다린 것이지 쉰 것이 아니다
+        control.on_drawn(1, 2, Duration::ZERO, at(3_000));
+        for ms in [3_000, 3_999] {
+            control.on_idle_tick(at(ms));
+            assert_eq!(control.quality(), SCREEN_RATE_COARSEST_QUALITY, "at {ms} ms");
+        }
+        control.on_idle_tick(at(4_000));
+        assert_eq!(control.quality(), SCREEN_RATE_COARSEST_QUALITY - 1);
     }
 
     #[test]
