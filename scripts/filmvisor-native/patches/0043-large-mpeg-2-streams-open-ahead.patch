@@ -1,0 +1,367 @@
+Filmvisor patch 0043 — a large MPEG-1/2 stream opens on another thread, and mixed pulldown keeps its time.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: a stream has no index, so the window stood still while a file of gigabytes was read.
+- ui-egui: streams over 64 MB open ahead, as photos do. codecs/src/mpeg2_es.rs: each picture lasts as long as its flags say.
+
+diff --git a/crates/codecs/src/mpeg2_es.rs b/crates/codecs/src/mpeg2_es.rs
+index 9667413f549101cd82110a4c5f65e901c0f78442..cf1ffb976c8a0ce6b97e77a91cfcf97018bec4bd 100644
+--- a/crates/codecs/src/mpeg2_es.rs
++++ b/crates/codecs/src/mpeg2_es.rs
+@@ -6,13 +6,15 @@
+ //! display order from the first I picture on, without the B pictures at the start whose earlier
+ //! reference is missing.
+ 
++use std::cell::RefCell;
+ use std::sync::Arc;
++use std::time::SystemTime;
+ 
+ use craft_video::mpeg2::{AccessUnitInfo, FieldOrder, SequenceInfo, access_units, probe, scan_access_unit};
+ use filmcraft_frame::{AudioBuffer, VideoFrame};
+ use filmcraft_media::reader::{HEAD_LEN, MemReader, read_range};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, SharedReader, SharedSource, VideoStreamInfo};
+-use filmcraft_time::FrameRate;
++use filmcraft_time::{FrameRate, Tick};
+ 
+ use crate::gop::{GopCache, VideoSamples};
+ use crate::video::{Mpeg2Decoder, VideoDecoder, mpeg2_color, mpeg2_sequence_header};
+@@ -113,6 +115,8 @@ pub struct Mpeg2EsSource {
+     frames: Vec<Frame>,
+     /// Indices into `frames`, in display order.
+     order: Vec<usize>,
++    /// The field each of those is shown from, where plain frames and film with pulldown take turns; else empty.
++    fields: Vec<i64>,
+     /// The first sequence header, for I pictures without one of their own.
+     header: Vec<u8>,
+     gop: GopCache,
+@@ -160,12 +164,22 @@ impl Mpeg2EsSource {
+ 
+         let coded = sequence.frame_rate.map_or(FrameRate::FPS_25, |(n, d)| FrameRate::new(n.into(), d.into()));
+         // Film with 3:2 pulldown has 24 frames a second and says that it is shown at 30.
+-        // ponytail: one average rate for the whole stream; one that mixes pulldown with plain frames would
+-        // need a time per frame
+         let plain = 2 * order.len() as i64;
+-        let shown: i64 = order.iter().map(|i| fields_shown(&found[*i].2, &sequence)).sum();
+-        let rate = if shown == plain { coded } else { FrameRate::from_f64_within(coded.as_f64() * plain as f64 / shown as f64, 0.005) };
+-        let duration = rate.tick_of(order.len() as i64);
++        let mut shown = 0;
++        let mut fields = Vec::with_capacity(order.len());
++        for i in &order {
++            fields.push(shown);
++            shown += fields_shown(&found[*i].2, &sequence);
++        }
++        let film = if shown == plain { coded } else { FrameRate::from_f64_within(coded.as_f64() * plain as f64 / shown as f64, 0.005) };
++        // One with plain frames in between keeps to no rate of its own: it goes at the one it is shown at, each frame for its fields.
++        let per_field = coded.as_f64() / film.as_f64() * 2.0;
++        let mixed = fields.iter().enumerate().any(|(n, at)| (n as f64 * per_field - *at as f64).abs() > 4.0);
++        let (rate, count) = if mixed { (coded, (shown + 1) / 2) } else { (film, order.len() as i64) };
++        if !mixed {
++            fields = Vec::new();
++        }
++        let duration = rate.tick_of(count);
+         let stored: u64 = frames.iter().map(|f| f.len as u64).sum();
+         // The time code is that of the picture with temporal reference 0 (6.3.8), which may be left out.
+         let shown_first = order.first().and_then(|i| found[*i].2.pictures.first()).map_or(0, |(p, _)| p.temporal_reference);
+@@ -199,7 +213,13 @@ impl Mpeg2EsSource {
+             drop_frame_timecode: start.is_some_and(|s| s.1),
+             file_size: Some(bytes.0.len()),
+         };
+-        Ok(Self { info, bytes, frames, order, header, gop: GopCache::new(None) })
++        Ok(Self { info, bytes, frames, order, fields, header, gop: GopCache::new(None) })
++    }
++
++    /// The frame, by its place in display order, shown at `time`.
++    fn shown_at(&self, time: Tick) -> i64 {
++        let n = self.info.frame_rate().frame_at(time);
++        if self.fields.is_empty() { n } else { self.fields.partition_point(|at| *at <= 2 * n) as i64 - 1 }
+     }
+ }
+ 
+@@ -234,10 +254,9 @@ impl MediaSource for Mpeg2EsSource {
+     }
+ 
+     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+-        let rate = self.info.frame_rate();
+         let last = (self.order.len() as i64 - 1).max(0);
+-        let late = filmcraft_media::cancel::catch_up().map(|m| rate.frame_at(req.time - m));
+-        Ok(self.gop.frame_late(self, rate.frame_at(req.time).clamp(0, last), late)?)
++        let late = filmcraft_media::cancel::catch_up().map(|m| self.shown_at(req.time - m));
++        Ok(self.gop.frame_late(self, self.shown_at(req.time).clamp(0, last), late)?)
+     }
+ 
+     fn audio(&self, _start: i64, _frames: usize, _sample_rate: u32) -> Result<AudioBuffer, MediaError> {
+@@ -254,7 +273,42 @@ pub fn reader_opener(name: &str, head: &[u8], reader: &SharedReader) -> Option<R
+     sniff(head).then(|| open(name, reader.clone()))
+ }
+ 
++/// A stream opened before what imports it opens its file: reading through a large one takes seconds.
++pub struct Ahead {
++    file: (String, u64, SystemTime),
++    source: SharedSource,
++}
++
++thread_local! {
++    static AHEAD: RefCell<Vec<Ahead>> = const { RefCell::new(Vec::new()) };
++}
++
++/// Which file `reader` reads, as far as it tells: by its name, its size and when it was written.
++fn file_of(name: &str, reader: &SharedReader) -> Option<(String, u64, SystemTime)> {
++    Some((name.to_string(), reader.len(), reader.modified()?))
++}
++
++pub fn open_ahead(name: &str, reader: &SharedReader) -> Option<Ahead> {
++    // what is wrong with a file is told as it is opened again
++    Some(Ahead { file: file_of(name, reader)?, source: open(name, reader.clone()).ok()? })
++}
++
++/// Run `f`, which finds these streams open when it opens their files on this thread.
++pub fn with_ahead<T>(ahead: Vec<Ahead>, f: impl FnOnce() -> T) -> T {
++    AHEAD.set(ahead);
++    let out = f();
++    AHEAD.take();
++    out
++}
++
+ fn open(name: &str, reader: SharedReader) -> Result<SharedSource, MediaError> {
++    let is_open = AHEAD.with_borrow(|ahead| {
++        let file = if ahead.is_empty() { None } else { file_of(name, &reader) }?;
++        ahead.iter().find(|a| a.file == file).map(|a| a.source.clone())
++    });
++    if let Some(source) = is_open {
++        return Ok(source);
++    }
+     Ok(Arc::new(Mpeg2EsSource::open_reader(name, reader)?))
+ }
+ 
+diff --git a/crates/codecs/src/mpeg2_es/tests.rs b/crates/codecs/src/mpeg2_es/tests.rs
+index 8c48046d0ae9508e1700cd70e30fbf0f3d2a0cdf..906b8ae8e799289b73b1df2ef564ceacfa9a3ba2 100644
+--- a/crates/codecs/src/mpeg2_es/tests.rs
++++ b/crates/codecs/src/mpeg2_es/tests.rs
+@@ -87,6 +87,38 @@ fn film_with_pulldown_runs_at_its_own_rate() {
+     assert_eq!(src.info.duration, FrameRate::FPS_23_976.tick_of(120));
+ }
+ 
++/// What was opened ahead is what the import opens, unless the file was written since.
++#[test]
++fn a_stream_opened_ahead_is_not_read_again() {
++    let path = std::env::temp_dir().join(format!("filmvisor-ahead-{}.m2v", std::process::id()));
++    std::fs::write(&path, stream("(IPPP")).unwrap();
++    let reader = || -> SharedReader { Arc::new(filmcraft_media::reader::FileReader::open(&path).unwrap()) };
++    let ahead = open_ahead("a.m2v", &reader()).unwrap();
++    let source = ahead.source.clone();
++    let opened = with_ahead(vec![ahead], || ["a.m2v", "b.m2v"].map(|name| super::open(name, reader()).unwrap()));
++    assert_eq!(opened.map(|o| Arc::ptr_eq(&o, &source)), [true, false]);
++    assert!(!Arc::ptr_eq(&super::open("a.m2v", reader()).unwrap(), &source), "only then");
++    let _ = std::fs::remove_file(&path);
++}
++
++/// Where plain frames come between, each frame is shown for its fields, and what goes with the pictures stays with them.
++#[test]
++fn film_between_plain_frames_keeps_its_time() {
++    let rate = FrameRate::FPS_29_97;
++    // two seconds of film, one of plain frames, and two of film
++    let (film, plain) = ("(IrPPrP".repeat(12), "(IPPPP".repeat(6));
++    let src = open(&stream(&[&film[..], &plain, &film].concat()), WINDOW);
++    assert_eq!((src.info.frame_rate(), src.info.duration), (rate, rate.tick_of(150)));
++    let shown = |n: i64| src.shown_at(rate.tick_of(n));
++    // 3, 2, 3 and 2 fields: the third of the four stands for two frames
++    assert_eq!([0, 1, 2, 3, 4, 5].map(shown), [0, 0, 1, 2, 3, 4]);
++    assert_eq!([59, 60, 61, 89, 90].map(shown), [47, 48, 49, 77, 78]);
++    assert_eq!([149, 150, 900].map(shown), [125; 3]);
++    // a stream of plain frames with one that is repeated somewhere is still that
++    let src = open(&stream(&["(IPPPP".repeat(9), "(IrPrPPP".into()].concat()), WINDOW);
++    assert!(src.fields.is_empty());
++}
++
+ #[test]
+ fn the_first_gop_header_gives_the_start_timecode() {
+     let info = open(&stream("(IP"), WINDOW).info;
+diff --git a/crates/engine/src/system_photos.rs b/crates/engine/src/system_photos.rs
+index 98e5cffb0a4818a5b04bd55aa45031660cf16a72..0ef88fc2345f548f92b23703ab93b8255285c1f6 100644
+--- a/crates/engine/src/system_photos.rs
++++ b/crates/engine/src/system_photos.rs
+@@ -1,32 +1,55 @@
+ //! Photos the operating system decodes ([`filmcraft_media::still::system`]), opened on a job's thread before the window
+-//! runs what imports them: a large raw file takes the system a second or more. Commands themselves stay as they are,
+-//! so a script or an agent that imports a photo gets its item back.
++//! runs what imports them: a large raw file takes the system a second or more. So does a large movie without an index
++//! ([`mpeg2_es`]). Commands themselves stay as they are, so a script or an agent that imports one gets its item back.
+ 
+ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
++use filmcraft_codecs::mpeg2_es;
++use filmcraft_media::SharedReader;
+ use filmcraft_media::reader::{HEAD_LEN, read_range};
+-use filmcraft_media::still::system::{Ahead, MAX_BYTES, may_open};
++use filmcraft_media::still::system::{self, MAX_BYTES, may_open};
+ 
+ use crate::{Services, Session};
+ 
+-pub const JOB_LABEL: &str = "Opening photos";
++pub const JOB_LABEL: &str = "Opening files";
++/// A movie without an index opens in a tenth of a second up to this size.
++const SHORT_MOVIE: u64 = if cfg!(test) { 1 << 10 } else { 64 << 20 };
+ 
+-/// Photos under way.
++/// What is open ahead of its import.
++#[derive(Default)]
++pub struct Ahead {
++    photos: system::Ahead,
++    movies: Vec<mpeg2_es::Ahead>,
++}
++
++impl Ahead {
++    pub fn count(&self) -> usize {
++        self.photos.count() + self.movies.len()
++    }
++
++    /// Run `f`, which finds these open when it opens their files on this thread.
++    pub fn with<T>(self, f: impl FnOnce() -> T) -> T {
++        self.photos.with(|| mpeg2_es::with_ahead(self.movies, f))
++    }
++}
++
++/// Files under way.
+ pub struct Opening {
+     job: u64,
+     epoch: u64,
+-    photos: Arc<Mutex<Ahead>>,
++    opened: Arc<Mutex<Ahead>>,
+ }
+ 
+-/// Start opening the photos among `paths` (files, and folders whose files an import takes), or with `sequence` only the
+-/// first, as an image sequence opens no more; None when no file among them is one.
++/// Start opening the photos and the large movies without an index among `paths` (files, and folders whose files an
++/// import takes), or with `sequence` only the first, as an image sequence opens no more; None when no file among them
++/// is one.
+ pub fn open_ahead(s: &mut Session, paths: &[String], sequence: bool) -> Option<Opening> {
+     if cfg!(target_arch = "wasm32") {
+         return None;
+     }
+     let mut files = crate::media_browser::files_of(&*s.services, paths);
+-    files.retain(|path| is_photo(&*s.services, path));
++    files.retain(|path| is_photo(&*s.services, path) || movie(&*s.services, path, SHORT_MOVIE).is_some());
+     if sequence {
+         files.truncate(1);
+     }
+@@ -36,13 +59,17 @@ pub fn open_ahead(s: &mut Session, paths: &[String], sequence: bool) -> Option<O
+     let id = s.next_job_id();
+     let job = crate::Job::new(id, JOB_LABEL.into(), crate::JobKind::Other);
+     job.progress.total.store(files.len() as u64, Ordering::Relaxed);
+-    let photos = Arc::new(Mutex::new(Ahead::default()));
+-    let (progress, result, services, opened) = (job.progress.clone(), job.result.clone(), s.services.clone(), photos.clone());
++    let all = Arc::new(Mutex::new(Ahead::default()));
++    let (progress, result, services, opened) = (job.progress.clone(), job.result.clone(), s.services.clone(), all.clone());
+     let run = crate::export_tools::guard_job(progress.clone(), result.clone(), move || {
+         for path in files.iter().take_while(|_| !progress.cancel.load(Ordering::Relaxed)) {
+             // the import says why a file can't be read
+-            if let Ok(bytes) = services.read_file_bounded(path, MAX_BYTES as u64) {
+-                opened.lock().unwrap_or_else(PoisonError::into_inner).open(&crate::media_pool::file_name(path), &bytes);
++            let name = crate::media_pool::file_name(path);
++            if let Some(reader) = movie(&*services, path, 0) {
++                let movie = mpeg2_es::open_ahead(&name, &reader);
++                opened.lock().unwrap_or_else(PoisonError::into_inner).movies.extend(movie);
++            } else if let Ok(bytes) = services.read_file_bounded(path, MAX_BYTES as u64) {
++                opened.lock().unwrap_or_else(PoisonError::into_inner).photos.open(&name, &bytes);
+             }
+             progress.done.fetch_add(1, Ordering::Relaxed);
+         }
+@@ -53,7 +80,7 @@ pub fn open_ahead(s: &mut Session, paths: &[String], sequence: bool) -> Option<O
+     s.jobs.push(job);
+     // a thread that can't start fails the job, which leaves the photos to the import
+     let _ = crate::export_tools::spawn_job(s, id, "filmcraft-photos", run);
+-    Some(Opening { job: id, epoch: s.document_epoch, photos })
++    Some(Opening { job: id, epoch: s.document_epoch, opened: all })
+ }
+ 
+ /// Whether `path` has an image's name and may be a photo of the system's.
+@@ -62,6 +89,12 @@ fn is_photo(services: &dyn Services, path: &str) -> bool {
+         && services.reader(path).and_then(Result::ok).is_some_and(|r| read_range(&*r, 0, HEAD_LEN).is_ok_and(|head| may_open(path, &head)))
+ }
+ 
++/// The file at `path`, if it is a movie without an index of more than `size` bytes.
++fn movie(services: &dyn Services, path: &str, size: u64) -> Option<SharedReader> {
++    let reader = services.reader(path)?.ok().filter(|r| r.len() > size)?;
++    mpeg2_es::sniff(&read_range(&*reader, 0, HEAD_LEN).ok()?).then_some(reader)
++}
++
+ impl Opening {
+     fn job<'a>(&self, s: &'a Session) -> Option<&'a crate::Job> {
+         s.jobs.iter().find(|j| j.id == self.job)
+@@ -71,9 +104,9 @@ impl Opening {
+         self.job(s).is_none_or(|j| j.progress.finished.load(Ordering::Acquire))
+     }
+ 
+-    /// The photos, for what waited for them; None when they were cancelled or another project is open now.
++    /// The files, for what waited for them; None when they were cancelled or another project is open now.
+     pub fn finish(self, s: &Session) -> Option<Ahead> {
+         let cancelled = self.job(s).is_some_and(|j| j.progress.cancel.load(Ordering::Relaxed));
+-        (!cancelled && self.epoch == s.document_epoch).then(|| std::mem::take(&mut *self.photos.lock().unwrap_or_else(PoisonError::into_inner)))
++        (!cancelled && self.epoch == s.document_epoch).then(|| std::mem::take(&mut *self.opened.lock().unwrap_or_else(PoisonError::into_inner)))
+     }
+ }
+diff --git a/crates/engine/src/system_photos_tests.rs b/crates/engine/src/system_photos_tests.rs
+index c10dc35f1552aea3721956793c1e922f7a4c2e23..13560adcc028280d921e1c6c66f6dbe921b48e49 100644
+--- a/crates/engine/src/system_photos_tests.rs
++++ b/crates/engine/src/system_photos_tests.rs
+@@ -18,10 +18,17 @@ fn raw_file() -> Vec<u8> {
+     raf
+ }
+ 
++/// An MPEG-2 stream of `frames` 32×32 frames that begin where they stand, without an index.
++fn bare_movie(frames: usize) -> Vec<u8> {
++    let head = b"\0\0\x01\xB3\x02\0 \x14\0\xFA!\x90\0\0\x01\xB5\x14\x82\0\x01\0\0";
++    let frame = b"\0\0\x01\xB8\x84(b@\0\0\x01\0\0\x0F\xFF\xF8\0\0\0\x01\xB5\x8F\xFF\xF3\x81\x80\0\0\x01\x01\x124V\0\0\x01\x02x\x9A";
++    [&head[..], &frame.repeat(frames)].concat()
++}
++
+ fn wait(s: &Session, opening: &Opening) {
+     let t0 = std::time::Instant::now();
+     while !opening.is_over(s) {
+-        assert!(t0.elapsed() < Duration::from_secs(60), "the photos didn't open");
++        assert!(t0.elapsed() < Duration::from_secs(60), "the files didn't open");
+         std::thread::sleep(Duration::from_millis(5));
+     }
+ }
+@@ -70,6 +77,30 @@ fn photos_open_ahead_of_their_import() {
+     assert!(cancelled.finish(&s).is_none());
+ }
+ 
++/// So does a movie that takes reading through to find its frames, if it is a large one.
++#[test]
++fn a_large_movie_without_an_index_opens_ahead_too() {
++    let dir = tmp_dir("system-movies");
++    let (long, short) = (dir.join("long.m2v"), dir.join("short.m2v"));
++    std::fs::write(&long, bare_movie(100)).unwrap();
++    std::fs::write(&short, bare_movie(2)).unwrap();
++    let paths = [&long, &short].map(|p| p.to_string_lossy().into_owned());
++    let mut s = Session::default();
++    assert!(open_ahead(&mut s, &paths[1..], false).is_none(), "a short one doesn't take long");
++    let opening = open_ahead(&mut s, &paths, false).expect("a movie");
++    assert_eq!(s.jobs[0].progress.total.load(Ordering::Relaxed), 1);
++    wait(&s, &opening);
++    let ahead = opening.finish(&s).expect("not cancelled");
++    assert_eq!(ahead.count(), 1);
++    let r = ahead.with(|| s.execute("file.import", json!({"paths": paths}))).unwrap();
++    let frames = |k: usize| {
++        let item = s.project.item(filmcraft_project::ItemId(r["items"][k].as_u64().unwrap())).unwrap();
++        let info = &item.as_media().unwrap().info;
++        info.frame_rate().frame_at(info.duration)
++    };
++    assert_eq!((frames(0), frames(1)), (100, 2), "{r}");
++}
++
+ /// Each thing a photo lacks is told by itself.
+ #[test]
+ fn a_photo_whose_file_breaks_off_says_so() {
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index ece3d02359e7a321487d041235e61eb352c7adc0..4e05e982d70202f3fa6055be3dbcdd6a275514c3 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5102,5 +5102,5 @@
+ 	no picture at {time} s	{time}초에 그림이 없습니다
+ 	12-bit Motion JPEG is not supported by Filmvisor frames	12비트 Motion JPEG는 Filmvisor에서 볼 수 없습니다
+ 	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+-	Opening photos	사진 여는 중
++	Opening files	파일 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.

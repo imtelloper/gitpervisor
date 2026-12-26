@@ -14,7 +14,7 @@ pub(super) const PDFVISOR: BundledEditor = BundledEditor {
     doc_ext: "pdf",
     debug_exe_env: "GPV_PDFVISOR_EXE",
     data_dir_env: "PDFCRAFT_CONFIG_DIR",
-    ffmpeg_env: None,
+    ffmpeg_env: "PDFVISOR_FFMPEG",
     // 옵션을 하나라도 붙이면 떠 있는 창에 파일을 넘기지 않고 파일마다 새 프로세스가 뜬다(업스트림 startup.rs 의 may_hand_off).
     open_file_args: &[],
 };

@@ -202,6 +202,13 @@ if (process.platform === "darwin") {
   pictures.push(heic);
 }
 
+/** 가져오기는 못 읽은 것이 있어도 성공하고 까닭만 errors 에 담는다(「AAC sound is not supported …」). 여기서는 그것도 실패다. */
+async function importIntoFilmvisor(paths) {
+  const result = await run("file.import", { paths });
+  say("imported", JSON.stringify(result));
+  if (result.errors.length) throw new Error(`import: ${result.errors.join(" / ")}`);
+}
+
 const scenarios = {
   async figvisor() {
     await run("file.new");
@@ -214,7 +221,7 @@ const scenarios = {
   },
   async filmvisor() {
     await run("prefs.set", { key: "general.interfaceLanguage", value: "ko" });
-    say("imported", JSON.stringify(await run("file.import", { paths: pictures })));
+    await importIntoFilmvisor(pictures);
     await sleep(2000);
     await screenshot("pictures");
     await run("file.openDemoProject");
@@ -237,7 +244,7 @@ const scenarios = {
     }
     say("exported", JSON.stringify(state));
     if (!existsSync(path) || statSync(path).size < 10_000) throw new Error(`the H.264 export left no movie: ${JSON.stringify(state)}`);
-    say("imported", JSON.stringify(await run("file.import", { paths: [path] })));
+    await importIntoFilmvisor([path]); // 제 손으로 쓴 그림과 소리를 다시 읽지 못하면 이 컴퓨터의 코덱 연결이 고장난 것이다
     await sleep(2000);
     await screenshot("reimported");
   },

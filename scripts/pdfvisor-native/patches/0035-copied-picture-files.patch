@@ -1,0 +1,520 @@
+Pdfvisor patch 0035 — picture files are pasted, and an XFA image field takes photos
+
+Base: v0.23.2 + 0001-0034.
+
+Paste took pixels alone: picture files copied in a file manager gave nothing, or their names. They are pasted now,
+those the operating system opens too: on the page, at the point of the context menu's Paste, several stepped so that
+each shows. Create › Clipboard opens each as a document. egui says nothing of Ctrl+V when files are all the clipboard
+holds on Windows, so the app looks for the keys itself then.
+
+An XFA form keeps a picture of its image field in its data as PNG, JPEG, GIF, BMP or TIFF, and refused HEIC, AVIF and
+raw photos. It keeps the JPEG or PNG they were opened as, the JPEG packed tighter when it is over the 8 MiB the data
+takes.
+
+- crates/ui-egui/src/app/clipboard.rs: `copied_pictures`, `paste_picture_files`, `paste_copied_files`;
+  tools/content_ui.rs: `place_image`; canvas.rs, commands.rs, workflows/create_ui.rs.
+- crates/engine/src/xfa_form.rs: `data_picture`; edit/run.rs. crates/xfa: `MAX_DATA_IMAGE` is public.
+
+diff --git a/crates/engine/src/edit.rs b/crates/engine/src/edit.rs
+index bd65f1fa5..5311d6f39 100644
+--- a/crates/engine/src/edit.rs
++++ b/crates/engine/src/edit.rs
+@@ -6,7 +6,7 @@ use crate::{
+     AddedContent, AddedText, Background, BorderShape, BoxSpec, EditError, FieldProps, FieldValue, FillMark, Hairlines, HeaderFooter, Hidden,
+     ImageEdit, InitialView, Label, LineEnding, LinkAction, LinkStyle, MarkFile, MarkKind, Markup, NewAnnotation, NewField, NoteIcon, ObjectTarget,
+     PageBox, PrinterMarks, Protection, ReviewState, Rgb, Shape, Standard, Style, TabOrder, TransitionSpec, Watermark, a11y, copy_image,
+-    decode_data_file, embed_image, field_table, fit_picture, image_content_type, is_xfa_data_file, js, mark_source, measure, model_poster, strip_xfa,
++    data_picture, decode_data_file, embed_image, field_table, fit_picture, image_content_type, is_xfa_data_file, js, mark_source, measure, model_poster, strip_xfa,
+     unrestricted, xfa, xfa_after_data_change,
+ };
+ 
+diff --git a/crates/engine/src/edit/run.rs b/crates/engine/src/edit/run.rs
+index 8397e3965..ff028a9e5 100644
+--- a/crates/engine/src/edit/run.rs
++++ b/crates/engine/src/edit/run.rs
+@@ -1,6 +1,6 @@
+ use super::{
+-    AddedContent, Arc, Edit, EditError, FieldValue, ImageEdit, NewAnnotation, Shape, a11y, copy_image, decode_data_file, embed_image, fit_picture,
+-    image_content_type, is_xfa_data_file, js, mark_source, measure, model_poster, strip_xfa, unrestricted, xfa, xfa_after_data_change,
++    AddedContent, Arc, Edit, EditError, FieldValue, ImageEdit, NewAnnotation, Shape, a11y, copy_image, data_picture, decode_data_file, embed_image,
++    fit_picture, image_content_type, is_xfa_data_file, js, mark_source, measure, model_poster, strip_xfa, unrestricted, xfa, xfa_after_data_change,
+ };
+ use crate::SourceProblem;
+ use crate::sources::{comment_source, import_pdf_comments};
+@@ -833,6 +833,7 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
+             let image_field = is_xfa
+                 && pdfcraft_forms::fields(doc).iter().any(|f| f.name == *name && f.button == Some(pdfcraft_forms::af::ButtonAction::ImportIcon));
+             if image_field {
++                let image = &data_picture(name, image);
+                 let Some(content_type) = image_content_type(image) else {
+                     return Err(EditError::Invalid(format!("{name}: an XFA form keeps a PNG, JPEG, GIF, BMP or TIFF picture; choose one of those")));
+                 };
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 5820204ae..c5a2927c5 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -182,7 +182,7 @@ use test_hooks::{
+     secondary_scan_counts, take_full_refreshes,
+ };
+ use xfa_form::{
+-    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, decode_data_file, image_content_type, is_xfa_data_file, note_warnings, strip_xfa, sync_xfa_state,
++    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, data_picture, decode_data_file, image_content_type, is_xfa_data_file, note_warnings, strip_xfa, sync_xfa_state,
+     undrawn_field_warnings, xfa_after_data_change, xfa_layout, xfa_redraw, xfa_sync_datasets, xfa_values_from_datasets,
+ };
+ 
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index 54f2a1ca3..7e013af3b 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -9266,6 +9266,33 @@ fn xfa_choice_lists_signature_and_picture_fields_open_fill_script_and_save() {
+     assert!(taken[0].contains("langs") && !taken[0].contains("country"), "{}", taken[0]);
+ }
+ 
++/// An XFA image field keeps a photo the operating system opens as the JPEG it was opened as, one too large for the form's
++/// data packed tighter.
++#[test]
++fn an_xfa_image_field_takes_a_photo_the_system_opens() {
++    let template = pdfcraft_xfa::fixtures::fields_template("<form><page1/></form>");
++    let mut s = Session::new().with_clock(|| 1_700_000_000);
++    let id = s.open("fields.pdf", None, Arc::new(pdfcraft_xfa::fixtures::shell(&template)), None).expect("opens");
++    for side in [40u32, 2200] {
++        let mut seed = 1u32;
++        let noise = std::iter::repeat_with(|| {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (seed >> 24) as u8
++        });
++        let pixels = noise.take((side * side * 3) as usize).collect();
++        let picture = craft_image_codecs::Image::from_u8(side, side, craft_image_codecs::ChannelLayout::Rgb, pixels).unwrap();
++        // One TIFF field, the photometric interpretation of a sensor mosaic, and the preview the camera saved.
++        let mut raw = b"II*\0\x08\0\0\0\x01\0\x06\x01\x03\0\x01\0\0\0\x23\x80\0\0\0\0\0\0".to_vec();
++        raw.extend(craft_image_codecs::encode(&picture, craft_image_codecs::Format::Jpeg, &Default::default()).unwrap());
++        let opened = pdfcraft_create::system_picture::open("photo", &raw).expect("a photo").expect("its preview").file;
++        assert_eq!(opened.len() > pdfcraft_xfa::MAX_DATA_IMAGE, side == 2200, "{}", opened.len());
++        s.apply(id, Edit::SetFieldImage { name: "photo".into(), image: Arc::new(raw) }).unwrap();
++        let cos = pdfcraft_cos::Document::open(s.save_bytes(id).unwrap()).unwrap();
++        assert!(pdfcraft_xfa::data_of(&cos).unwrap().text_at(&pdfcraft_xfa::som_to_path("form[0].page1[0].photo[0]")).unwrap().starts_with("/9j/"));
++        assert!(pdfcraft_xfa::read_packets(&cos).unwrap().unwrap().xdp.contains("xfa:contentType=\"image/jpeg\""));
++    }
++}
++
+ /// A form's data exports, imports and takes pictures through the session, and what it holds
+ /// comes back the same.
+ #[test]
+diff --git a/crates/engine/src/xfa_form.rs b/crates/engine/src/xfa_form.rs
+index a0348b12b..94d8f7341 100644
+--- a/crates/engine/src/xfa_form.rs
++++ b/crates/engine/src/xfa_form.rs
+@@ -1,5 +1,7 @@
+ //! A document's XFA form: laying it out, keeping its datasets and fields in step, and taking it out.
+ 
++use std::sync::Arc;
++
+ use crate::edit::EditCtx;
+ use crate::{Document, EditError, FieldValue, XfaLayout, guard, xfa};
+ 
+@@ -230,6 +232,24 @@ pub(crate) fn image_content_type(bytes: &[u8]) -> Option<&'static str> {
+     }
+ }
+ 
++/// The picture the image field `name` keeps in the form's data for the chosen `image`: a photo the operating system
++/// opens is kept as the JPEG or PNG it was opened as, the JPEG packed tighter when it is larger than the data takes.
++pub(crate) fn data_picture(name: &str, image: &Arc<Vec<u8>>) -> Arc<Vec<u8>> {
++    use craft_image_codecs::{EncodeOptions, Format, decode, encode};
++    let Some(Ok(photo)) = pdfcraft_create::system_picture::open(name, image) else { return image.clone() };
++    let fits = |file: &Vec<u8>| file.len() <= pdfcraft_xfa::MAX_DATA_IMAGE;
++    if fits(&photo.file) || image_content_type(&photo.file) != Some("image/jpeg") {
++        return photo.file;
++    }
++    let tighter = decode(&photo.file).ok().and_then(|picture| {
++        [85, 70, 50].into_iter().find_map(|jpeg_quality| {
++            let options = EncodeOptions { jpeg_quality, jpeg_chroma_subsampling: true, embed_metadata: false, ..Default::default() };
++            encode(&picture, Format::Jpeg, &options).ok().filter(fits)
++        })
++    });
++    tighter.map_or(photo.file, Arc::new)
++}
++
+ /// After the XFA data changed outside the fields (an import, a picture): a laid-out form is
+ /// laid out again from the data (then, when `calculate`, its calculations run), and the
+ /// fields take the data's values.
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 6805f5ba1..73d2ea4c1 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -470,6 +470,8 @@ impl PdfCraftApp {
+             organize_zoom: 1.0,
+             image_import: None,
+             custom_stamps: Vec::new(),
++            #[cfg(windows)]
++            paste_keys_down: false,
+             stamp_dialog: None,
+             optimize_run: None,
+             scan_clean_draft: scan_clean_ui::ScanCleanDraft::default(),
+diff --git a/crates/ui-egui/src/app/clipboard.rs b/crates/ui-egui/src/app/clipboard.rs
+index 3e0904f13..c1ccc0801 100644
+--- a/crates/ui-egui/src/app/clipboard.rs
++++ b/crates/ui-egui/src/app/clipboard.rs
+@@ -1,6 +1,8 @@
+ use craft::host::queue::Priority;
+ // PLAN: needs the `platform-clipboard` feature on the `craft` dependency in crates/ui-egui/Cargo.toml (owner: pdf-hub-w1); `craft::platform::clipboard` exists only with it
+ use craft::platform::clipboard::{ClipboardImage, Flavor, HTML, RGBA8, TEXT};
++#[cfg(not(target_arch = "wasm32"))]
++use craft::platform::clipboard::{BITMAP, URI_LIST};
+ 
+ #[cfg(target_os = "linux")]
+ mod wayland;
+@@ -62,6 +64,14 @@ fn color_image(image: &ClipboardImage) -> Option<egui::ColorImage> {
+     (bytes == image.rgba.len()).then(|| egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba))
+ }
+ 
++/// Whether Ctrl+V is down, as of the last message this thread took.
++#[cfg(windows)]
++pub(super) fn paste_keys_held() -> bool {
++    use winsafe::{GetKeyState, co::VK};
++    let down = |key| GetKeyState(key).0;
++    down(VK::CONTROL) && down(VK::CHAR_V) && !down(VK::SHIFT) && !down(VK::MENU)
++}
++
+ impl PdfCraftApp {
+     /// Use the window's selection seat for regular clipboard transfers under Wayland.
+     #[cfg(target_os = "linux")]
+@@ -177,8 +187,63 @@ impl PdfCraftApp {
+         false
+     }
+ 
++    /// The picture files the clipboard holds, copied in a file manager.
++    #[cfg(not(target_arch = "wasm32"))]
++    pub(crate) fn copied_pictures(&mut self) -> Vec<std::path::PathBuf> {
++        let picture = |path: &std::path::PathBuf| {
++            let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
++            pdfcraft_engine::IMAGE_EXTENSIONS.contains(&extension.as_str()) && path.is_file()
++        };
++        if self.clipboard.has(&[BITMAP]) {
++            return Vec::new();
++        }
++        self.clipboard.read_files().ok().flatten().unwrap_or_default().into_iter().filter(picture).collect()
++    }
++
++    /// Pastes the picture files at `paths` onto `page`, at the user-space point `at` or in its middle, once those the
++    /// operating system opens are open. Several step down and to the right, so that each one shows.
++    #[cfg(not(target_arch = "wasm32"))]
++    fn paste_picture_files(&mut self, ctx: &egui::Context, page: usize, paths: Vec<std::path::PathBuf>, at: Option<[f64; 2]>) {
++        let id = self.active_ids().map(|(_, id)| id);
++        let target = self.pick_target(id);
++        let middle = || {
++            let page = self.session.get(id?)?.info.pages.get(page)?;
++            Some(page.view_to_user_f64(f64::from(page.width) / 2.0, f64::from(page.height) / 2.0))
++        };
++        let at = at.or_else(|| if paths.len() > 1 { middle() } else { None });
++        self.with_photos_opened(ctx, &paths.clone(), move |app, ctx| {
++            if !app.still_pick_target(target) {
++                return;
++            }
++            for (path, step) in paths.iter().zip((0..).step_by(18).map(f64::from)) {
++                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
++                match std::fs::read(path) {
++                    Ok(bytes) => {
++                        app.place_image(ctx, page, None, at.map(|[x, y]| [x + step, y - step]), None, (name, bytes));
++                    }
++                    Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
++                }
++            }
++        });
++    }
++
++    /// Windows: egui turns Ctrl+V into a paste of the clipboard's text or picture, and says nothing when files are all
++    /// it holds. The paste of picture files is then an empty one, which a text field ignores. `held` says whether the
++    /// keys are down.
++    #[cfg(windows)]
++    pub(super) fn paste_copied_files(&mut self, raw: &mut egui::RawInput, held: bool) {
++        let held = raw.focused && held;
++        if std::mem::replace(&mut self.paste_keys_down, held) || !held {
++            return;
++        }
++        let pasted = raw.events.iter().any(|event| matches!(event, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
++        if !pasted && self.clipboard.has(&[URI_LIST]) && !self.copied_pictures().is_empty() {
++            raw.events.push(egui::Event::Paste(String::new()));
++        }
++    }
++
+     /// Paste on the canvas, in this order: the objects copied in Edit a PDF while the clipboard
+-    /// still holds their copy; a picture the clipboard holds; its text (XFDF is pasted as
++    /// still holds their copy; a picture the clipboard holds; the picture files it holds; its text (XFDF is pasted as
+     /// comments, and text beats an image the app only remembers); else the remembered image.
+     pub(crate) fn paste_from_clipboard(&mut self, ctx: &egui::Context, i: usize) {
+         self.paste_from_clipboard_with(ctx, i, None);
+@@ -232,6 +297,14 @@ impl PdfCraftApp {
+             }
+             return;
+         }
++        // Before the text: some file managers put the files' names there too.
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let pictures = self.copied_pictures();
++            if !pictures.is_empty() {
++                return self.paste_picture_files(ctx, page, pictures, target.map(|(_, at)| at));
++            }
++        }
+         // An explicit empty paste can fall back to the app's copied comments, after object and
+         // image precedence has been resolved using the actual clipboard contents.
+         let text = pasted.and_then(|c| c.text.as_deref()).filter(|t| t.is_empty()).map(str::to_owned).or(text);
+@@ -542,6 +615,70 @@ mod review_tests {
+         assert_eq!(app.last_copied_image.unwrap().2, vec![0, 255, 0, 255]);
+     }
+ 
++    /// Files copied in a file manager: the pictures among them are pasted, a photo the operating system opens too, and
++    /// not the names that come with them as text.
++    #[test]
++    fn copied_picture_files_are_pasted_as_pictures() {
++        let folder = std::env::temp_dir().join(format!("pdfcraft-paste-files-{}", std::process::id()));
++        std::fs::create_dir_all(&folder).unwrap();
++        let picture = |width: u32, height: u32, format| {
++            let pixels = vec![90; (width * height * 3) as usize];
++            let picture = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgb, pixels).unwrap();
++            craft_image_codecs::encode(&picture, format, &Default::default()).unwrap()
++        };
++        // One TIFF field, the photometric interpretation of a sensor mosaic, and the preview the camera saved.
++        let mut raw = b"II*\0\x08\0\0\0\x01\0\x06\x01\x03\0\x01\0\0\0\x23\x80\0\0\0\0\0\0".to_vec();
++        raw.extend(picture(120, 60, craft_image_codecs::Format::Jpeg));
++        let files = [("scan.png", picture(40, 20, craft_image_codecs::Format::Png)), ("photo.nef", raw), ("notes.pdf", b"%PDF-1.7".to_vec())];
++        let paths: Vec<_> = files.iter().map(|(name, bytes)| (folder.join(name), bytes)).collect();
++        paths.iter().for_each(|(path, bytes)| std::fs::write(path, bytes).unwrap());
++        let paths: Vec<_> = paths.into_iter().map(|(path, _)| path).collect();
++
++        let (mut app, _) = app_with_clipboard();
++        let jobs = Arc::new(ManualJobs::new());
++        let host = craft::host::Host::builder(craft::host::AppInfo { id: "pdfcraft", name: "PdfCraft", version: "0" }).jobs(jobs.clone()).build();
++        app.photos = crate::app::picks::Photos::new(&host, Wake::none());
++        let ctx = egui::Context::default();
++        app.clipboard.offer_paste(vec![Flavor::files(&paths), Flavor::text("scan.png photo.nef notes.pdf")]);
++        app.paste_from_clipboard_at(&ctx, 0, None, None);
++        let sizes = |app: &PdfCraftApp| -> Vec<_> {
++            let images = app.session.get(app.views[0].id).unwrap().page_images(0);
++            images.iter().map(|image| [image.rect[2] - image.rect[0], image.rect[3] - image.rect[1]].map(|side| side.round() as i32)).collect()
++        };
++        assert!(sizes(&app).is_empty(), "the raw photo opens away from the frame first");
++        jobs.run_all();
++        app.process_picks(&ctx);
++        std::fs::remove_dir_all(&folder).unwrap();
++        assert_eq!(sizes(&app), [[40, 20], [120, 60]]);
++        let images = app.session.get(app.views[0].id).unwrap().page_images(0);
++        assert_ne!(images[0].rect[0] + 20.0, images[1].rect[0] + 60.0, "they do not lie on one another");
++    }
++
++    /// Ctrl+V with picture files alone on the clipboard is one paste however long the keys are down, and none beside the
++    /// paste egui makes of a text.
++    #[cfg(windows)]
++    #[test]
++    fn paste_keys_with_copied_picture_files_are_one_paste() {
++        let file = std::env::temp_dir().join(format!("pdfcraft-paste-keys-{}.png", std::process::id()));
++        std::fs::write(&file, b"\x89PNG").unwrap();
++        let (mut app, _) = app_with_clipboard();
++        app.clipboard.offer_paste(vec![Flavor::files(std::slice::from_ref(&file))]);
++        let mut pastes = |held, focused, events: Vec<egui::Event>| {
++            let mut raw = egui::RawInput { focused, events, ..Default::default() };
++            app.paste_copied_files(&mut raw, held);
++            raw.events
++        };
++        let paste = |text: &str| egui::Event::Paste(text.to_owned());
++        assert_eq!(pastes(true, false, Vec::new()), [], "another window has the keys");
++        assert_eq!(pastes(true, true, Vec::new()), [paste("")]);
++        assert_eq!(pastes(true, true, Vec::new()), [], "still down");
++        assert_eq!(pastes(false, true, Vec::new()), []);
++        assert_eq!(pastes(true, true, vec![paste("a.png")]), [paste("a.png")], "egui made one");
++        std::fs::remove_file(&file).unwrap();
++        assert_eq!(pastes(false, true, Vec::new()), []);
++        assert_eq!(pastes(true, true, Vec::new()), [], "no picture files");
++    }
++
+     #[test]
+     fn separate_delivered_images_in_one_batch_each_paste_once() {
+         let (mut app, _) = app_with_clipboard();
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index f72b2573a..119f8e283 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -9,6 +9,8 @@ impl PdfCraftApp {
+     /// command states and host. eframe calls the hook once per frame, before the first pass, so
+     /// a second pass of the same frame runs on what this call set and fires nothing twice.
+     pub(super) fn prepare_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
++        #[cfg(windows)]
++        self.paste_copied_files(raw, super::clipboard::paste_keys_held());
+         // A file name copied on macOS has its Korean syllables as separate letters, which no field shows
+         // or searches for as the word it is.
+         for event in &mut raw.events {
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index 2d06b0317..bca40ba0c 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -1218,12 +1218,18 @@ fn route_press(
+ }
+ 
+ /// Request the clipboard at a page-space menu point.
+-fn request_paste_at_page(app: &PdfCraftApp, ctx: &egui::Context, index: usize, page: usize, at: [f64; 2]) {
++fn request_paste_at_page(app: &mut PdfCraftApp, ctx: &egui::Context, index: usize, page: usize, at: [f64; 2]) {
+     let Some(view) = app.views.get(index) else { return };
+     let Some(info) = app.session.get(view.id).and_then(|doc| doc.info.pages.get(page)) else { return };
+     let Some(xf) = view.page_xform(page) else { return };
+     let point = info.user_to_view(at[0] as f32, at[1] as f32);
+-    craft::ui::runtime::commands::request_paste_at(ctx, xf.norm_to_screen(point[0] / xf.pw, point[1] / xf.ph));
++    let at = xf.norm_to_screen(point[0] / xf.pw, point[1] / xf.ph);
++    // Files alone answer no paste request.
++    #[cfg(not(target_arch = "wasm32"))]
++    if !app.copied_pictures().is_empty() {
++        return app.paste_from_clipboard_at(ctx, index, None, Some(at));
++    }
++    craft::ui::runtime::commands::request_paste_at(ctx, at);
+ }
+ 
+ /// A right-click no part took, or the Menu key, at `at`. The page's menu is anchored on the page under it, the first
+diff --git a/crates/ui-egui/src/commands.rs b/crates/ui-egui/src/commands.rs
+index 91d22261a..4d4d6db4d 100644
+--- a/crates/ui-egui/src/commands.rs
++++ b/crates/ui-egui/src/commands.rs
+@@ -104,6 +104,13 @@ impl PdfCraftApp {
+             && fired.source == craft::ui::runtime::commands::FireSource::Menu
+         {
+             craft::ui::runtime::overlay::close_popups(ctx);
++            // Files alone answer no paste request.
++            #[cfg(not(target_arch = "wasm32"))]
++            if let Some(i) = self.active.filter(|&i| i < self.views.len())
++                && !self.copied_pictures().is_empty()
++            {
++                return self.paste_from_clipboard_at(ctx, i, None, fired.paste_at);
++            }
+             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+             return;
+         }
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 7522ee3de..22f291aa1 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -643,6 +643,9 @@ pub struct PdfCraftApp {
+     pub image_import: Option<create_ui::ImageImport>,
+     /// The custom stamp library.
+     pub custom_stamps: Vec<stamps_ui::CustomStamp>,
++    /// Whether Ctrl+V was down at the last frame.
++    #[cfg(windows)]
++    pub(crate) paste_keys_down: bool,
+     /// Create custom stamp, while it is open.
+     pub(crate) stamp_dialog: Option<stamps_ui::CreateStampDialog>,
+     /// The running optimization (Optimize PDF ▸ Advanced optimization).
+diff --git a/crates/ui-egui/src/tools/content_ui.rs b/crates/ui-egui/src/tools/content_ui.rs
+index 8c7e1e5d0..377542ce5 100644
+--- a/crates/ui-egui/src/tools/content_ui.rs
++++ b/crates/ui-egui/src/tools/content_ui.rs
+@@ -1555,7 +1555,7 @@ impl crate::PdfCraftApp {
+         system_authoritative: bool,
+         clipboard: Option<crate::create_ui::Clip>,
+     ) -> bool {
+-        let Some((i, id)) = self.active_ids() else {
++        let Some((_, id)) = self.active_ids() else {
+             return false;
+         };
+         if let Some(doc) = self.session.get(id)
+@@ -1615,22 +1615,35 @@ impl crate::PdfCraftApp {
+             }
+         };
+ 
+-        let Some((name, bytes)) = image_data else {
++        let Some(image) = image_data else {
+             self.notify_tr("No image on clipboard to paste");
+             return false;
+         };
++        let size = self.last_copied_image.as_ref().map(|(w, h, _)| (*w, *h));
++        self.place_image(ctx, page, rect, at, size, image)
++    }
+ 
++    /// Adds the `(name, bytes)` of an image to `page`, in `rect`, else centered at the user-space point `at`, else in
++    /// the middle, and selects it. `size` is its size in pixels when the caller has it.
++    pub(crate) fn place_image(
++        &mut self,
++        ctx: &egui::Context,
++        page: usize,
++        rect: Option<[f64; 4]>,
++        at: Option<[f64; 2]>,
++        size: Option<(u32, u32)>,
++        (name, bytes): (String, Vec<u8>),
++    ) -> bool {
++        let Some((i, id)) = self.active_ids() else { return false };
+         let target_rect = if let Some(r) = rect {
+             Some(r)
+         } else if let Some(at) = at {
+-            let (raw_w, raw_h) = self
+-                .last_copied_image
+-                .as_ref()
+-                .map(|(w, h, _)| (*w as f64, *h as f64))
+-                .or_else(|| {
+-                    (bytes.len() <= 64_000_000 * 4).then(|| pdfcraft_engine::image_dimensions(&bytes)).flatten().map(|(w, h)| (w as f64, h as f64))
+-                })
+-                .unwrap_or((100.0, 100.0));
++            let measured = || {
++                let opened = pdfcraft_engine::system_picture::open(&name, &bytes).and_then(Result::ok);
++                let file = opened.as_ref().map_or(&bytes, |photo| photo.file.as_ref());
++                (file.len() <= 64_000_000 * 4).then(|| pdfcraft_engine::image_dimensions(file)).flatten()
++            };
++            let (raw_w, raw_h) = size.or_else(measured).map_or((100.0, 100.0), |(w, h)| (f64::from(w), f64::from(h)));
+             let (pw, ph) =
+                 self.session.get(id).and_then(|d| d.info.pages.get(page)).map(|p| (p.width as f64, p.height as f64)).unwrap_or((612.0, 792.0));
+             let k = ((pw * 0.8) / raw_w.max(1.0)).min((ph * 0.8) / raw_h.max(1.0)).min(1.0);
+diff --git a/crates/ui-egui/src/workflows/create_ui.rs b/crates/ui-egui/src/workflows/create_ui.rs
+index bea09eee5..c2ee46899 100644
+--- a/crates/ui-egui/src/workflows/create_ui.rs
++++ b/crates/ui-egui/src/workflows/create_ui.rs
+@@ -140,6 +140,17 @@ impl PdfCraftApp {
+     /// Create ▸ Clipboard: a new document from the image (one page, its size) or the text on
+     /// the clipboard, as Acrobat does.
+     pub(crate) fn create_from_clipboard(&mut self) {
++        // Picture files copied in a file manager open as File ▸ Open opens them, each as a document.
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let pictures = self.copied_pictures();
++            for path in &pictures {
++                self.open_path(&path.to_string_lossy());
++            }
++            if !pictures.is_empty() {
++                return;
++            }
++        }
+         match self.read_clipboard() {
+             Some(c) => {
+                 if let Err(e) = self.create_from_clip(c) {
+diff --git a/crates/xfa/src/data.rs b/crates/xfa/src/data.rs
+index 4e7de4af7..b0f074dee 100644
+--- a/crates/xfa/src/data.rs
++++ b/crates/xfa/src/data.rs
+@@ -32,7 +32,7 @@ pub(crate) use dates::{data_date_letters, data_to_iso, date_letters, date_tokens
+ pub use dates::{iso_to_pattern, pattern_to_iso};
+ #[cfg(test)]
+ pub(crate) use import::MAX_IMPORT_BYTES;
+-pub use import::{DataImport, ImportNode, export_data, import_data, parse_data_file, write_data_image};
++pub use import::{DataImport, ImportNode, MAX_DATA_IMAGE, export_data, import_data, parse_data_file, write_data_image};
+ pub use passwords::{clear_password_values, has_password_values};
+ pub use path::{data_path, parse_datasets, som_to_path};
+ pub(crate) use path::{fields_with_ids, template_field, template_object};
+diff --git a/crates/xfa/src/data/import.rs b/crates/xfa/src/data/import.rs
+index 4738b56fa..3ec7bdcaa 100644
+--- a/crates/xfa/src/data/import.rs
++++ b/crates/xfa/src/data/import.rs
+@@ -141,7 +141,7 @@ fn serialize_node(n: &ImportNode, xfa: &str, out: &mut String, depth: usize) {
+ 
+ /// Largest picture written into the data (its bytes, before base64): with the 64 MB cap on
+ /// all packets together, several pictures still fit.
+-const MAX_DATA_IMAGE: usize = 8 << 20;
++pub const MAX_DATA_IMAGE: usize = 8 << 20;
+ 
+ /// Longest data file imported.
+ const MAX_IMPORT: usize = 16 << 20;
+diff --git a/crates/xfa/src/lib.rs b/crates/xfa/src/lib.rs
+index 68e94474d..0cfd72da3 100644
+--- a/crates/xfa/src/lib.rs
++++ b/crates/xfa/src/lib.rs
+@@ -95,7 +95,7 @@ pub(crate) fn xml_nesting_depth(text: &str) -> usize {
+     max
+ }
+ 
+-pub use data::{DataImport, ImportNode, export_data, import_data, parse_data_file, write_data_image};
++pub use data::{DataImport, ImportNode, MAX_DATA_IMAGE, export_data, import_data, parse_data_file, write_data_image};
+ pub use data::{
+     DataNode, DataOp, DataPath, DatasetsWrite, FieldData, FieldDatum, add_data_instances, build_data, clear_password_values, data_path,
+     has_password_values, iso_to_pattern, parse_datasets, pattern_to_iso, radio_dataset_value, radio_state_for_item, read_values, read_values_with,

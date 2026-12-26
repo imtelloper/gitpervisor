@@ -1,0 +1,3947 @@
+Figvisor patch 0014 — the words that stayed English in the Korean interface.
+Base: 8484515 + 0001-0013. Apply with git apply.
+Why: the shared widgets (the menus of text boxes, the color picker, dialogs) take their words from the host, which
+was given none, and 667 of the app's own had no Korean.
+- crates/ui-egui/src/framework.rs, framework_ko.tsv: the host's catalog, which follows the interface's language.
+- crates/ui-egui/locales/ko.toml.
+- vendor/os-still: a raw photo named .tif is not opened as a plain TIFF on macOS.
+
+diff --git a/crates/ui-egui/locales/ko.toml b/crates/ui-egui/locales/ko.toml
+index 4abac2015..112cbc08b 100644
+--- a/crates/ui-egui/locales/ko.toml
++++ b/crates/ui-egui/locales/ko.toml
+@@ -10,39 +10,70 @@ name = "한국어"
+ status = "draft — needs native review"
+ 
+ [ui]
++"# Heading, - list item, ``` code" = "# 제목, - 목록 항목, ``` 코드"
+ "% of all commits" = "전체 커밋 중 %"
+ "(no longer published)" = "(게시 중단됨)"
+ "({n} warnings: some entries were skipped)" = { other = "(경고 {n}개: 일부 항목을 건너뜀)" }
+ "+ Create variable" = "+ 변수 만들기"
+ "+{count} more" = "+{count}개 더"
+-", changed" = ", changed"
++", changed" = ", 변경됨"
+ ".fig (experimental)" = ".fig(실험적)"
++".fig file" = ".fig 파일"
++".jam (experimental)" = ".jam(실험적)"
++"1 day" = "1일"
+ "1 step" = "1단계"
+ "1 year" = "1년"
+ "1…9, 0" = "1…9, 0"
+ "30 days" = "30일"
++"7 days" = "7일"
+ "90 days" = "90일"
+ "@{login}: {prs} PRs, {commits} commits, +{added} / −{deleted} lines (Δ {delta}), +{bin_added} / −{bin_deleted} binary assets, {first} – {last}" = "@{login}: PR {prs}개, 커밋 {commits}개, +{added} / −{deleted}줄 (Δ {delta}), 바이너리 에셋 +{bin_added} / −{bin_deleted}, {first} – {last}"
++"`{name}` can't name a parameter: use letters, digits and _" = "`{name}`은(는) 매개변수 이름으로 쓸 수 없음: 영문자, 숫자, _만 사용하세요"
++"`{name}` is already a name in shader code: rename the parameter" = "`{name}`은(는) 셰이더 코드에서 이미 쓰는 이름임: 매개변수 이름을 바꾸세요"
++"`{name}` is already a name: choose another" = "이미 쓰는 이름임: `{name}`. 다른 이름을 고르세요"
++"`{name}` takes 1 value, not {n}" = "`{name}`에는 값이 {n}개가 아니라 1개 필요함"
++"`{name}` takes {want} values, not {n}" = "`{name}`에는 값이 {n}개가 아니라 {want}개 필요함"
++"`{text}` isn't a number" = "`{text}`은(는) 숫자가 아님"
++"A 466 x 466 round smartwatch face: fumé dial, applied indices, hands at the 10:08:36 preview time, complications row, plus a dim AOD twin" = "466 x 466 원형 스마트워치 화면: 그러데이션 다이얼, 입체 인덱스, 10:08:36에 맞춘 시곗바늘, 정보 표시 줄, 어두운 상시 표시 화면 포함"
+ "A built-in skill. Make a copy to change it; your copy replaces it." = "기본 제공 스킬. 변경하려면 사본을 만드세요. 사본이 이 스킬을 대신함."
+ "A collection of this file with these modes and variables: override their values per mode and add variables of its own" = "이 파일의 컬렉션과 그 모드 및 변수: 모드별로 값을 재정의하고 자체 변수를 추가할 수 있음"
++"A design paste is still loading images." = "붙여넣은 디자인의 이미지를 아직 불러오는 중입니다."
++"A folder needs a name." = "폴더 이름이 필요합니다."
++"A GIF is already being exported" = "이미 GIF를 내보내는 중임"
++"A GIF plays at most {max} frames a second, so it can't keep every frame of this {fps} fps timeline. Export it at a lower rate; the frames in between are left out." = "GIF는 초당 최대 {max}프레임까지 재생되므로 이 {fps}fps 타임라인의 프레임을 모두 담을 수 없음. 더 낮은 프레임 속도로 내보내세요. 사이의 프레임은 제외됩니다."
++"a hidden object" = "숨겨진 개체"
+ "A .figcraft file with this name already exists. Choose its full name to confirm replacement." = "이 이름의 .figcraft 파일이 이미 있습니다. 바꾸려면 확장자까지 포함한 전체 이름을 선택하세요."
+ "A later vote" = "이후 투표"
+ "A layer in an auto layout frame is placed by its frame" = "자동 레이아웃 프레임 안의 레이어는 프레임이 배치함"
+ "A layer on its own aligns to its frame: select more layers, or one in a frame" = "레이어 하나는 프레임에 맞춰 정렬됩니다: 레이어를 더 선택하거나 프레임 안의 레이어를 선택하세요"
++"A paste adds at most {count} topics: the rest wasn't pasted" = "한 번에 주제를 최대 {count}개까지 붙여넣을 수 있음. 나머지는 붙여넣지 않음"
++"a point" = "한 점"
++"A server address alone lets it enable any library on that server. FigCraft connects to the server for it, and the library's components, styles and variables can reach your document. Import only plugins you trust." = "서버 주소만 적혀 있으면 그 서버의 모든 라이브러리를 활성화할 수 있음. Figvisor가 대신 서버에 연결하며, 라이브러리의 컴포넌트, 스타일, 변수는 문서에 반영될 수 있음. 신뢰하는 플러그인만 가져오세요."
++"A source SVG is already being matched." = "이미 원본 SVG를 맞추는 중입니다."
+ "A spring plays until it settles: its mass, stiffness and damping set how long" = "스프링은 멈출 때까지 재생됨. 길이는 질량, 강성, 감쇠로 결정됨"
+ "A table takes at most {rows} rows and {columns} columns: the rest wasn't pasted" = "표는 최대 {rows}행 {columns}열입니다. 나머지는 붙여넣지 않았습니다"
++"A vector is already being generated." = "이미 벡터를 생성하는 중입니다."
++"A video is already being exported" = "이미 동영상을 내보내는 중임"
+ "About" = "정보"
++"about as long as it is now" = "지금과 비슷한 길이로"
+ "About FigCraft" = "Figvisor 정보"
+ "About this server" = "이 서버 정보"
++"Accent color" = "강조 색상"
++"Accent color (hex)" = "강조 색상(Hex)"
++"Access token instructions" = "액세스 토큰 안내"
+ "Action" = "액션"
+ "Actions" = "액션"
+ "Actions for {name}" = "{name} 작업"
+ "Actions…" = "액션…"
+ "Active" = "활성"
+ "Actual size (100%)" = "실제 크기(100%)"
++"Add `=` after `let {name}`" = "`let {name}` 뒤에 `=`를 추가하세요"
+ "Add a category" = "카테고리 추가"
++"Add a closing )" = "닫는 괄호 )를 추가하세요"
++"Add a closing ) or a , between values" = "닫는 괄호 )를 추가하거나 값 사이에 ,를 넣으세요"
+ "Add a comment" = "댓글 추가"
+ "Add a connected shape" = "연결된 도형 추가"
++"Add a copy beside" = "옆에 사본 추가"
+ "Add a description" = "설명 추가"
+ "Add a frame (F) or a shape (R) to get started" = "프레임(F) 또는 도형(R)을 추가해 시작하세요"
+ "Add a layer or component to tile first" = "먼저 바둑판식으로 배열할 레이어나 컴포넌트를 추가하세요"
+@@ -53,6 +84,8 @@ status = "draft — needs native review"
+ "Add action" = "액션 추가"
+ "Add actions for when no condition holds" = "조건에 맞지 않을 때의 액션 추가"
+ "Add an annotation for developers" = "개발자용 주석 추가"
++"Add an empty frame beside" = "옆에 빈 프레임 추가"
++"Add an operator, or `;` after a `let` line" = "연산자를 추가하거나 `let` 줄 끝에 `;`를 넣으세요"
+ "Add another condition" = "조건 추가"
+ "Add keyframe" = "키프레임 추가"
+ "Add auto layout" = "자동 레이아웃 추가"
+@@ -62,7 +95,11 @@ status = "draft — needs native review"
+ "Add dev resource" = "개발 리소스 추가"
+ "Add effect" = "효과 추가"
+ "Add export setting" = "내보내기 설정 추가"
++"Add file" = "파일 추가"
++"Add file…" = "파일 추가…"
+ "Add fill" = "채우기 추가"
++"Add folders and files here from their menus" = "폴더와 파일의 메뉴에서 여기에 추가할 수 있음"
++"Add folders and files here from their menus." = "폴더와 파일의 메뉴에서 여기에 추가할 수 있습니다."
+ "Add hover, pressed and disabled variants" = "마우스 오버, 누름, 비활성 배리언트 추가"
+ "Add interaction" = "인터랙션 추가"
+ "Add layout grid" = "레이아웃 그리드 추가"
+@@ -82,6 +119,10 @@ status = "draft — needs native review"
+ "Add rule" = "규칙 추가"
+ "Add starting point" = "시작점 추가"
+ "Add stroke" = "선 추가"
++"Add tab to new group" = "탭을 새 그룹에 추가"
++"Add tabs to new group" = "탭을 새 그룹에 추가"
++"Add to favorites" = "즐겨찾기에 추가"
++"Add to group" = "그룹에 추가"
+ "Add variant" = "배리언트 추가"
+ "Add variant with a new value" = "새 값으로 배리언트 추가"
+ "AI agents" = "AI 에이전트"
+@@ -141,6 +182,7 @@ status = "draft — needs native review"
+ "Advanced stroke" = "고급 선"
+ "After delay" = "지연 후"
+ "After delay {ms}ms" = "{ms}ms 지연 후"
++"After pasting design layers, choose their exported SVG to match adjusted image pixels. Matching appearances are also used on future pastes." = "디자인 레이어를 붙여넣은 뒤 그 레이어를 내보낸 SVG를 선택하면 조정된 이미지 픽셀을 맞춥니다. 맞춘 모양은 이후 붙여넣을 때도 사용됩니다."
+ "Agent" = "에이전트"
+ "Align" = "정렬"
+ "Align bottom" = "아래쪽 정렬"
+@@ -157,10 +199,15 @@ status = "draft — needs native review"
+ "All categories" = "모든 카테고리"
+ "All comments" = "모든 댓글"
+ "All components" = "모든 컴포넌트"
++"All folders" = "모든 폴더"
+ "All fonts" = "모든 글꼴"
+ "All libraries" = "모든 라이브러리"
+ "All objects" = "모든 개체"
++"All pages" = "모든 페이지"
++"All projects" = "모든 프로젝트"
++"All small caps" = "모두 작은 대문자"
+ "All supported properties" = "지원되는 모든 속성"
++"All types" = "모든 유형"
+ "All variables" = "모든 변수"
+ "Allow and download" = "허용하고 다운로드"
+ "Allow downloading fonts?" = "글꼴 다운로드를 허용할까요?"
+@@ -169,6 +216,7 @@ status = "draft — needs native review"
+ "Along the right" = "오른쪽 가장자리를 따라"
+ "Along the top" = "위쪽 가장자리를 따라"
+ "Alpha" = "알파"
++"Alt text" = "대체 텍스트"
+ "Alt+drag" = "Alt+드래그"
+ "An earlier vote" = "이전 투표"
+ "An invite link that opens FigCraft and joins" = "FigCraft를 열고 참여하는 초대 링크"
+@@ -177,35 +225,55 @@ status = "draft — needs native review"
+ "Android Vector Drawable" = "Android Vector Drawable"
+ "Angle" = "각도"
+ "Angular" = "각도"
++"Animate the selected frame's layers to the frame:" = "선택한 프레임의 레이어를 다음 프레임으로 애니메이션:"
+ "Animation" = "애니메이션"
+ "Annotation" = "주석"
+ "Annotations" = "주석"
+ "Annotations shown on the canvas" = "캔버스에 표시되는 주석"
++"another FigCraft window changed them after this one read them" = "이 창에서 읽은 뒤 다른 Figvisor 창에서 변경함"
++"Another FigCraft window saved your folders and favorites after this window read them." = "이 창에서 폴더와 즐겨찾기를 읽은 뒤 다른 Figvisor 창에서 저장했습니다."
++"Another file is in front now: the layers were not renamed." = "지금은 다른 파일이 앞에 있어 레이어 이름을 바꾸지 않았습니다."
++"Another file is in front now: the vector was not placed." = "지금은 다른 파일이 앞에 있어 벡터를 배치하지 않았습니다."
++"Another folder has this name." = "같은 이름의 폴더가 있습니다."
++"Another folder has this name: the new one gets a number." = "같은 이름의 폴더가 있어 새 폴더 이름에 번호가 붙습니다."
+ "Another server, or one that needs its key. The usual server is set in Preferences." = "다른 서버 또는 키가 필요한 서버. 평소 쓰는 서버는 환경설정에서 지정."
++"any library on {server}" = "{server}의 모든 라이브러리"
+ "Any status" = "모든 상태"
+ "Anyone on your network with this code can edit the file, while this app stays open." = "이 앱이 열려 있는 동안, 같은 네트워크에서 이 코드를 가진 사람은 누구나 파일을 편집할 수 있음."
++"Anyone on your network with this code can look at the file and comment on it, not change it, while this app stays open." = "이 앱이 열려 있는 동안, 같은 네트워크에서 이 코드를 가진 사람은 누구나 파일을 보고 댓글을 달 수 있음. 변경은 할 수 없음."
+ "Anyone on your network with this code can look at the file, not change it, while this app stays open." = "이 앱이 열려 있는 동안, 같은 네트워크에서 이 코드를 가진 사람은 누구나 파일을 볼 수 있지만 변경할 수는 없음."
+ "Anyone with the edit link can change the file; the view link only lets people look. The links carry their secrets: share them like passwords. `figcraft-server links` makes more and revokes them." = "편집 링크가 있으면 파일을 변경할 수 있고, 보기 링크로는 보기만 가능. 링크에는 비밀 정보가 담겨 있으므로 비밀번호처럼 공유하세요. 링크 추가와 취소는 `figcraft-server links`로 가능."
+ "Anyone with this code can edit the file." = "이 코드를 가진 사람은 누구나 파일을 편집할 수 있음."
+ "Anyone with this code can look at the file, not change it." = "이 코드를 가진 사람은 누구나 파일을 볼 수 있지만 변경할 수는 없음."
+ "Anyone with this code can look at the file and comment on it, not change it." = "이 코드를 가진 사람은 누구나 파일을 보고 댓글을 달 수 있지만 변경할 수는 없음."
+ "Appearance" = "모양"
++"Apply" = "적용"
+ "Apply a component property" = "컴포넌트 속성 적용"
++"Apply suggestions" = "제안 적용"
++"Apply to all" = "모두에 적용"
++"Apply to all binds this layer's variables and leaves this style, which would drop them." = "모두에 적용은 이 레이어의 변수만 연결하고 이 스타일은 건너뜀. 스타일을 적용하면 변수 연결이 사라지기 때문임."
+ "Apply variable" = "변수 적용"
+ "Apply variable to text" = "텍스트에 변수 적용"
+ "Apply variable to visibility" = "표시 여부에 변수 적용"
++"Apply {match} to {property} of {layer}" = "{layer}의 {property}에 {match} 적용"
+ "Arc" = "호"
+ "Arc ratio" = "호 비율"
+ "Arc start" = "호 시작"
+ "Arc sweep" = "호 범위"
++"Architecture and network" = "아키텍처 및 네트워크"
+ "Archive" = "보관"
+ "Archive branch" = "브랜치 보관"
++"archive image contrast exceeds its supported slider range" = "보관 파일의 이미지 대비가 지원되는 슬라이더 범위를 벗어남"
+ "Archived" = "보관됨"
+ "Arrange" = "배치"
+ "Arrow" = "화살표"
+ "As typed" = "입력한 대로"
+ "Ascending" = "오름차순"
++"Ask about the selection, its code or what changed." = "선택 항목이나 그 코드, 변경된 내용에 대해 물어보세요."
++"Asking the model to draw it…" = "모델에 그리기를 요청하는 중…"
++"Asking the model to name the layers ({n})…" = "모델에 레이어 이름을 요청하는 중({n})…"
+ "Asking the server…" = "서버에 확인하는 중…"
++"Aspect ratio" = "가로세로 비율"
+ "Assets" = "에셋"
+ "Auto" = "자동"
+ "Auto (space around)" = "자동(주변 간격)"
+@@ -219,6 +287,7 @@ status = "draft — needs native review"
+ "Auto layout" = "자동 레이아웃"
+ "Auto rows" = "자동 행"
+ "Auto width" = "자동 너비"
++"Automatic" = "자동"
+ "Available to download" = "다운로드 가능"
+ "Back to the FigCraft server" = "FigCraft 서버로 되돌리기"
+ "Back to the font's value" = "글꼴 값으로 되돌리기"
+@@ -226,6 +295,8 @@ status = "draft — needs native review"
+ "Back to Ready for dev" = "개발 준비 완료로 되돌리기"
+ "Back to Ready for dev: the next change compares with how it is now" = "개발 준비 완료로 되돌리기: 다음 변경은 현재 상태와 비교됨"
+ "Back to assets" = "에셋으로 돌아가기"
++"Back to Completed" = "완료됨으로 되돌리기"
++"Back to Completed: the next change compares with how it is now" = "완료됨으로 되돌리기: 다음 변경은 현재 상태와 비교됨"
+ "Back to current" = "현재로 돌아가기"
+ "Back to styles" = "스타일로 돌아가기"
+ "Back to the canvas from a focused region" = "포커스된 영역에서 캔버스로 돌아가기"
+@@ -235,6 +306,7 @@ status = "draft — needs native review"
+ "Background blur" = "배경 흐림"
+ "Bash" = "Bash"
+ "Basic" = "기본"
++"Basic shapes" = "기본 도형"
+ "Basics" = "기본"
+ "Before" = "변경 전"
+ "Bend" = "구부리기"
+@@ -252,7 +324,9 @@ status = "draft — needs native review"
+ "Blend mode" = "혼합 모드"
+ "Blue" = "파랑"
+ "Blur" = "흐림"
++"Board" = "보드"
+ "Board grid" = "보드 그리드"
++"Boards" = "보드"
+ "Boolean" = "불리언"
+ "Boolean groups" = "불리언 그룹"
+ "Both directions" = "양방향"
+@@ -276,15 +350,20 @@ status = "draft — needs native review"
+ "Bring to front" = "맨 앞으로 가져오기"
+ "Bristle" = "강모"
+ "Browse" = "찾아보기"
++"Browser window" = "브라우저 창"
+ "Brush" = "브러시"
+ "Brush rotation jitter" = "브러시 회전 지터"
+ "Brush scatter" = "브러시 분산"
+ "Brush size jitter" = "브러시 크기 지터"
+ "Brush spacing" = "브러시 간격"
++"Built-in libraries" = "기본 제공 라이브러리"
+ "Bulleted list" = "글머리 기호 목록"
++"by {name}" = "{name} 작성"
+ "C or Shift+C" = "C 또는 Shift+C"
+ "C or ⇧C" = "C 또는 ⇧C"
+ "C++" = "C++"
++"Call `{name}` with its values in brackets" = "`{name}` 뒤 괄호 안에 값을 넣어 호출하세요"
++"Calm" = "차분함"
+ "Changed {date}" = "{date}에 변경됨"
+ "CMYK colour" = "CMYK 색상"
+ "CMYK with its profile" = "CMYK(프로필 포함)"
+@@ -301,13 +380,20 @@ status = "draft — needs native review"
+ "Color profile: {name}" = "색상 프로필: {name}"
+ "CSS custom properties…" = "CSS 사용자 정의 속성…"
+ "Can edit" = "편집 가능"
++"can enable team libraries: {libraries}" = "팀 라이브러리를 활성화할 수 있음: {libraries}"
++"Can't be played" = "재생할 수 없음"
++"Can't generate the vector: {error}" = "벡터를 생성할 수 없음: {error}"
+ "Can't read this library: {e}" = "이 라이브러리를 읽을 수 없음: {e}"
++"Can't rename the layers: {error}" = "레이어 이름을 바꿀 수 없음: {error}"
+ "Cancel" = "취소"
+ "Canvas" = "캔버스"
+ "Canvas stacking" = "캔버스 쌓기 순서"
+ "Cap height to baseline" = "대문자 높이에서 기준선까지"
++"Capital spacing" = "대문자 간격"
+ "Case" = "대소문자"
+ "Case-sensitive forms" = "대문자용 글리프"
++"Casual" = "편하게"
++"casual" = "편안한"
+ "Categories" = "카테고리"
+ "Center" = "가운데"
+ "Change alias" = "별칭 변경"
+@@ -321,21 +407,33 @@ status = "draft — needs native review"
+ "Changes on main" = "메인의 변경 사항"
+ "Changes on the branch" = "브랜치의 변경 사항"
+ "Changes unknown" = "변경 내용 알 수 없음"
++"Character variant {n}" = "문자 변형 {n}"
++"Check designs" = "디자인 점검"
+ "Choose React, Leptos, Vue, SwiftUI, Compose, ArkUI or Flutter above to connect this component to its code." = "위에서 React, Leptos, Vue, SwiftUI, Compose, ArkUI 또는 Flutter를 선택해 이 컴포넌트를 코드에 연결하세요."
+ "Choose another profile to change it." = "변경하려면 다른 프로필을 선택하세요."
+ "Choose collection" = "컬렉션 선택"
+ "Choose image" = "이미지 선택"
+ "Choose mode" = "모드 선택"
++"Choose source SVG appearances" = "원본 SVG 모양 선택"
+ "Choose variable" = "변수 선택"
+ "Circle" = "원"
++"Clear drawing" = "그림 지우기"
++"Clear filters" = "필터 지우기"
+ "Clear recent" = "최근 항목 지우기"
++"Clear the change indicator" = "변경 표시 지우기"
+ "Click + to replace mixed content" = "+를 클릭해 혼합된 내용 바꾸기"
+ "Click anywhere on the canvas to leave one." = "캔버스의 아무 곳이나 클릭해 남길 수 있음."
++"Click on the prototype to leave one." = "프로토타입을 클릭하면 댓글을 남길 수 있습니다."
+ "Click or drag to merge · {alt} removes" = "클릭하거나 드래그해 병합 · {alt}로 제거"
++"Click or drag to place each image, or click a shape to fill it. Escape cancels." = "클릭하거나 드래그해 이미지를 하나씩 배치하세요. 도형을 클릭하면 도형을 채웁니다. Esc를 누르면 취소됩니다."
+ "Click or drag to remove · {alt} merges" = "클릭하거나 드래그해 제거 · {alt}로 병합"
+ "Click to record a key" = "클릭해 키 기록"
++"Click to use the nearest color that passes" = "클릭하면 기준을 통과하는 가장 가까운 색상을 사용함"
+ "Clip content" = "콘텐츠 자르기"
+ "Clip to shape" = "도형으로 클리핑"
++"Clipboard image access removed." = "클립보드 이미지 액세스 권한이 제거되었습니다."
++"Clipboard image access saved." = "클립보드 이미지 액세스 권한이 저장되었습니다."
++"Clipboard images" = "클립보드 이미지"
+ "Close" = "닫기"
+ "Close overlay" = "오버레이 닫기"
+ "Close preview" = "미리 보기 닫기"
+@@ -343,9 +441,13 @@ status = "draft — needs native review"
+ "Close version history" = "버전 기록 닫기"
+ "Close when clicking outside" = "바깥쪽을 클릭하면 닫기"
+ "Close {name}" = "{name} 닫기"
++"Cloud" = "클라우드"
+ "Code" = "코드"
+ "Code block" = "코드 블록"
++"Code generator stopped" = "코드 생성기가 중단됨"
++"Code generators run in the desktop app" = "코드 생성기는 데스크톱 앱에서 실행됨"
+ "Code syntax" = "코드 구문"
++"Coffee sticker" = "커피 스티커"
+ "Collapse" = "접기"
+ "Collapse layers" = "레이어 접기"
+ "Collection" = "컬렉션"
+@@ -358,6 +460,7 @@ status = "draft — needs native review"
+ "Color styles" = "색상 스타일"
+ "Color values in this file are in this color space." = "이 파일의 색상 값은 이 색 공간 기준임."
+ "Color variables" = "색상 변수"
++"Colors to pick from" = "고를 색상"
+ "Colour" = "색상"
+ "Column" = "열"
+ "Column gap" = "열 간격"
+@@ -370,29 +473,43 @@ status = "draft — needs native review"
+ "Commits" = "커밋"
+ "Company" = "회사"
+ "Compare changes" = "변경 사항 비교"
++"Compare versions" = "버전 비교"
+ "Compare with" = "비교 대상"
++"Compare with current version" = "현재 버전과 비교"
++"Compare with previous version" = "이전 버전과 비교"
+ "Compatibility notes" = "호환성 참고 사항"
+ "Completed" = "완료됨"
++"Completed, changed" = "완료됨, 변경 있음"
+ "Component" = "컴포넌트"
++"Component documentation" = "컴포넌트 문서"
+ "Component name" = "컴포넌트 이름"
+ "Component property" = "컴포넌트 속성"
+ "Component set" = "컴포넌트 세트"
+ "Component sets" = "컴포넌트 세트"
+ "Components" = "컴포넌트"
++"Concise" = "간결하게"
++"concise" = "간결한"
++"Concise to expanded" = "간결하게 ↔ 자세하게"
+ "Conditional" = "조건부"
+ "Confetti" = "색종이"
+ "Conflicts" = "충돌"
++"Connect a model…" = "모델 연결…"
++"Connect an AI model in the Agent tab to generate vectors." = "벡터를 생성하려면 에이전트 탭에서 AI 모델을 연결하세요."
++"Connect an AI model in the Agent tab to rename layers from their content." = "콘텐츠에 맞게 레이어 이름을 바꾸려면 에이전트 탭에서 AI 모델을 연결하세요."
+ "Connect to code" = "코드에 연결"
+ "Connected" = "연결됨"
+ "Connected to code: {from}" = "코드에 연결됨: {from}"
+ "Connection lost, reconnecting (attempt {attempt})…" = "연결이 끊어짐. 다시 연결하는 중({attempt}번째 시도)…"
+ "Connector" = "커넥터"
++"connectors between mind map nodes stay connectors of their own beside the branches" = "마인드맵 노드 사이의 커넥터는 가지와 별도의 커넥터로 유지됨"
+ "Constrain proportions" = "비율 고정"
+ "Constraints" = "제약"
+ "Content" = "콘텐츠"
+ "Contents hidden" = "콘텐츠 숨김"
++"contents hidden" = "콘텐츠 숨김"
+ "Contextual alternates" = "문맥 대체 글자"
+ "Contrast" = "대비"
++"Contrast category" = "대비 분류"
+ "Contrast: no solid color behind" = "대비: 뒤에 단색 없음"
+ "Contrast {ratio}:1, fails {level}" = "대비 {ratio}:1, {level} 미달"
+ "Contrast {ratio}:1, passes {level}" = "대비 {ratio}:1, {level} 통과"
+@@ -400,19 +517,24 @@ status = "draft — needs native review"
+ "Contributors: {people} · Commits: {commits}" = "기여자: {people} · 커밋: {commits}"
+ "Controller" = "게임패드"
+ "Cool" = "차갑게"
++"Copied as Compose" = "Compose로 복사됨"
+ "Copied as CSS" = "CSS로 복사됨"
+ "Copied as PNG" = "PNG로 복사됨"
+ "Copied as SVG" = "SVG로 복사됨"
++"Copied as SwiftUI" = "SwiftUI로 복사됨"
+ "Copied as text" = "텍스트로 복사됨"
+ "Copied comments for AI" = "AI용 댓글 복사됨"
+ "Copied {value}" = "{value} 복사됨"
+ "Copy" = "복사"
+ "Copy as" = "다른 형식으로 복사"
++"Copy as Compose" = "Compose로 복사"
+ "Copy as CSS" = "CSS로 복사"
+ "Copy as PNG" = "PNG로 복사"
+ "Copy as SVG" = "SVG로 복사"
++"Copy as SwiftUI" = "SwiftUI로 복사"
+ "Copy code" = "코드 복사"
+ "Copy effect" = "효과 복사"
++"Copy embed code" = "임베드 코드 복사"
+ "Copy file ID" = "파일 ID 복사"
+ "Copy fill" = "채우기 복사"
+ "Copy for AI" = "AI용으로 복사"
+@@ -428,8 +550,10 @@ status = "draft — needs native review"
+ "Concave|corner" = "오목"
+ "Notched|corner" = "노치"
+ "Corner smoothing" = "모서리 스무딩"
+-"Couldn't download {name}: {why}" = "Couldn't download {name}: {why}"
+-"Couldn't open {name}." = "Couldn't open {name}."
++"Couldn't download {name}: {why}" = "{name} 다운로드 실패: {why}"
++"Couldn't open the embedded file." = "포함된 파일을 열 수 없습니다."
++"Couldn't open {name}." = "{name} 파일을 열 수 없습니다."
++"Couldn't reach {name}: {reason}. Try again once its server is up." = "{name}에 연결할 수 없음: {reason}. 서버가 켜지면 다시 시도하세요."
+ "Default model" = "기본 모델"
+ "Delete this chat" = "이 채팅 삭제"
+ "Deny" = "거부"
+@@ -452,9 +576,11 @@ status = "draft — needs native review"
+ "Flutter: 1x, 2x and 3x" = "Flutter: 1x, 2x, 3x"
+ "Couldn't reach {server}: showing what this computer remembers." = "{server}에 연결할 수 없음: 이 컴퓨터가 기억하는 내용을 표시함."
+ "Couldn't read the clipboard, so nothing was replaced." = "클립보드를 읽을 수 없어 아무것도 바꾸지 않음."
++"Couldn't read the folders and favorites another window saved: {error}" = "다른 창에서 저장한 폴더와 즐겨찾기를 읽을 수 없음: {error}"
+ "Couldn't read {name}." = "{name}을(를) 읽을 수 없습니다."
+ "Couldn't save automatically: {error}" = "자동으로 저장할 수 없음: {error}"
+ "Couldn't save the file" = "파일을 저장할 수 없음"
++"Couldn't save your folders and favorites: {error}" = "폴더와 즐겨찾기를 저장할 수 없음: {error}"
+ "Count" = "개수"
+ "Create" = "만들기"
+ "Create a variable collection first" = "먼저 변수 컬렉션을 만드세요"
+@@ -476,6 +602,7 @@ status = "draft — needs native review"
+ "Create style" = "스타일 만들기"
+ "Create style from the selected text" = "선택한 텍스트로 스타일 만들기"
+ "Create variable" = "변수 만들기"
++"Created {when}" = "{when} 만듦"
+ "Crop" = "자르기"
+ "Crop image" = "이미지 자르기"
+ "Crop marks" = "재단선 표시"
+@@ -503,6 +630,7 @@ status = "draft — needs native review"
+ "Custom" = "사용자 지정"
+ "Custom size" = "사용자 지정 크기"
+ "Cut" = "잘라내기"
++"Cut to FigCraft’s clipboard. This selection could not be exported as SVG." = "Figvisor 클립보드로 잘라냈습니다. 이 선택 항목은 SVG로 내보낼 수 없었습니다."
+ "Dark" = "다크"
+ "Darken" = "어둡게 하기"
+ "Dash" = "대시"
+@@ -558,27 +686,35 @@ status = "draft — needs native review"
+ "Delete" = "삭제"
+ "Delete category (its annotations stay)" = "카테고리 삭제(주석은 유지됨)"
+ "Delete collection" = "컬렉션 삭제"
++"Delete folder" = "폴더 삭제"
++"Delete folder…" = "폴더 삭제…"
+ "Delete group" = "그룹 삭제"
+ "Delete mode" = "모드 삭제"
+ "Delete page" = "페이지 삭제"
+ "Delete preset" = "프리셋 삭제"
+ "Delete property" = "속성 삭제"
+ "Delete results" = "결과 삭제"
++"Delete the folder {name}?" = "{name} 폴더를 삭제할까요?"
+ "Delete the style (layers keep their values)" = "스타일 삭제(레이어는 값을 유지함)"
+ "Delete thread" = "스레드 삭제"
+ "Delete variable" = "변수 삭제"
+ "Delete “{name}”? This can't be undone." = "\"{name}\"을(를) 삭제할까요? 되돌릴 수 없음."
+ "Density" = "밀도"
++"Dependencies" = "종속 관계"
+ "Depth" = "깊이"
+ "Descending" = "내림차순"
+ "Describe how and when to use this component" = "이 컴포넌트를 언제 어떻게 쓰는지 설명"
++"Describe the icon or vector, then choose Make an editable icon." = "아이콘이나 벡터를 설명한 다음 편집 가능한 아이콘 만들기를 선택하세요."
+ "Describe what changed" = "변경 내용 설명"
+ "Description" = "설명"
+ "Description (optional)" = "설명(선택 사항)"
+ "Design" = "디자인"
++"Design file" = "디자인 파일"
++"Design files" = "디자인 파일"
+ "Design tokens (DTCG)…" = "디자인 토큰(DTCG)…"
+ "Design it's a version of" = "이 디자인의 원본 디자인"
+ "Design panel" = "디자인 패널"
++"Design system map" = "디자인 시스템 맵"
+ "Desktop" = "데스크톱"
+ "Destination" = "대상"
+ "Detach alias" = "별칭 분리"
+@@ -592,6 +728,9 @@ status = "draft — needs native review"
+ "Dev resources" = "개발 리소스"
+ "Developer Mode" = "개발자 모드"
+ "Developer Mode only inspects: switch to Design (Shift+D) to edit" = "개발자 모드는 검사 전용입니다. 편집하려면 디자인(Shift+D)으로 전환하세요"
++"Developer Mode only inspects: the layers were not renamed." = "개발자 모드는 검사 전용이라 레이어 이름을 바꾸지 않았습니다."
++"Developer Mode only inspects: the vector was not placed." = "개발자 모드는 검사 전용이라 벡터를 배치하지 않았습니다."
++"Developer Mode: the agent reads the design and gives code, but doesn't change it." = "개발자 모드: 에이전트가 디자인을 읽고 코드를 알려 주지만 변경하지는 않습니다."
+ "Development" = "개발"
+ "Device" = "기기"
+ "Device at 100%" = "기기 100%"
+@@ -600,6 +739,7 @@ status = "draft — needs native review"
+ "Dimensions" = "치수"
+ "Direction" = "방향"
+ "Disconnect from code" = "코드 연결 해제"
++"Discretionary ligatures" = "임의 합자"
+ "Dispersion" = "분산"
+ "Display name" = "표시 이름"
+ "Dissolve" = "디졸브"
+@@ -608,6 +748,7 @@ status = "draft — needs native review"
+ "Distribute horizontal spacing" = "수평 간격 균등 분포"
+ "Distribute vertical spacing" = "수직 간격 균등 분포"
+ "Divider" = "구분선"
++"Documentation link" = "문서 링크"
+ "Don't Save" = "저장 안 함"
+ "Don't show this again" = "다시 표시 안 함"
+ "Don't truncate" = "자르지 않음"
+@@ -619,11 +760,18 @@ status = "draft — needs native review"
+ "Down" = "아래"
+ "Download" = "다운로드"
+ "Downloading… {percent}%" = "다운로드 중… {percent}%"
++"Drag files here, or choose Move to folder in a file's menu." = "파일을 여기로 드래그하거나 파일 메뉴에서 폴더로 이동을 선택하세요."
+ "Drag the stroke to add a width point" = "선을 드래그해 너비 점 추가"
+ "Drag to move" = "드래그해 이동"
+ "Draw" = "그리기"
++"Draw a settings gear icon with rounded strokes" = "둥근 선으로 설정 톱니바퀴 아이콘 그리기"
++"Draw an icon here" = "여기에 아이콘을 그리세요"
++"Draw an icon's shape to find icons like it." = "아이콘 모양을 그리면 비슷한 아이콘을 찾습니다."
++"Draw the description as an icon whose points and strokes stay editable, without sending it to the agent" = "에이전트에 보내지 않고, 설명한 내용을 점과 선을 편집할 수 있는 아이콘으로 그림"
++"Drawing area" = "그리기 영역"
+ "Drawing tools" = "그리기 도구"
+ "Drop shadow" = "드롭 섀도"
++"Drop to add audio" = "놓아서 오디오 추가"
+ "Drop to use this image" = "놓아서 이 이미지 사용"
+ "Based on FigCraft, dual-licensed MIT OR Apache-2.0." = "FigCraft 기반, MIT 또는 Apache-2.0 이중 라이선스."
+ "Duo" = "2색"
+@@ -633,6 +781,10 @@ status = "draft — needs native review"
+ "Duplicate group" = "그룹 복제"
+ "Duplicate mode" = "모드 복제"
+ "Duplicate page" = "페이지 복제"
++"Dynamic stroke frequency" = "다이내믹 선 빈도"
++"Dynamic stroke smoothing" = "다이내믹 선 매끄러움"
++"Dynamic stroke wiggle" = "다이내믹 선 흔들림"
++"Dynamic|stroke" = "다이내믹"
+ "Easing" = "이징"
+ "Edit" = "편집"
+ "Edit as an expression" = "수식으로 편집"
+@@ -649,6 +801,8 @@ status = "draft — needs native review"
+ "Scope" = "범위"
+ "No scope is shared by all the selected variables" = "선택한 모든 변수에 공통인 범위가 없음"
+ "Edit with the builder" = "빌더로 편집"
++"Editing matching layers in all variants" = "모든 배리언트에서 일치하는 레이어를 편집하는 중"
++"Editing one variant at a time" = "한 번에 배리언트 하나씩 편집하는 중"
+ "Effect settings" = "효과 설정"
+ "Effect styles" = "효과 스타일"
+ "Effects" = "효과"
+@@ -660,11 +814,15 @@ status = "draft — needs native review"
+ "Else" = "그 외"
+ "Else if" = "그 외 조건"
+ "Embed CMYK profile" = "CMYK 프로필 포함"
++"Embed code copied" = "임베드 코드 복사됨"
+ "Embedded profile" = "포함된 프로필"
+ "Empty" = "비어 있음"
++"Empty. Drag in it to draw an icon's shape; the icons most like it come first." = "비어 있음. 안에서 드래그해 아이콘 모양을 그리면 가장 비슷한 아이콘부터 표시됩니다."
+ "End" = "끝"
+ "End point" = "끝점"
++"End the `let` line with `;`" = "`let` 줄 끝에 `;`를 넣으세요"
+ "End vote" = "투표 종료"
++"End with the value to draw" = "마지막에 그릴 값을 적으세요"
+ "Ends the session; everyone keeps their copy" = "세션을 종료함. 각자의 사본은 그대로 유지됨"
+ "Enter" = "Enter"
+ "Enter the address of a figcraft-server and press Browse to see the plugins it offers." = "figcraft-server 주소를 입력하고 찾아보기를 눌러 제공되는 플러그인을 확인하세요."
+@@ -672,7 +830,10 @@ status = "draft — needs native review"
+ "Eraser" = "지우개"
+ "Esc" = "Esc"
+ "Essential" = "기본"
++"Every animated layer's keyframes, easing and clips, for developers" = "애니메이션된 모든 레이어의 키프레임, 이징, 클립(개발자용)"
++"Every component has a description and a documentation link." = "모든 컴포넌트에 설명과 문서 링크가 있습니다."
+ "Every conflict has a choice." = "모든 충돌에 선택 사항이 있음."
++"Every frame of the timeline at its frame rate, as a WebM video" = "타임라인의 모든 프레임을 원래 프레임 속도로 담은 WebM 동영상"
+ "Every top-level frame already starts a flow" = "모든 최상위 프레임이 이미 플로우를 시작함"
+ "Everyone who reaches this server can open these files while they are shared." = "이 서버에 연결하는 사람은 누구나 공유 중인 이 파일들을 열 수 있음."
+ "Exact envelope" = "정확한 외곽"
+@@ -686,21 +847,37 @@ status = "draft — needs native review"
+ "Exit focus view (Esc)" = "포커스 보기 종료(Esc)"
+ "Expand" = "펼치기"
+ "Expand the interface" = "인터페이스 펼치기"
++"Expanded" = "자세하게"
++"expanded" = "자세한"
++"Explain the spacing, colours and type of the selection" = "선택 항목의 간격, 색상, 글꼴 설명해 줘"
+ "Export" = "내보내기"
+ "Export all" = "모두 내보내기"
++"Export as GIF" = "GIF로 내보내기"
++"Export as MP4 video" = "MP4 동영상으로 내보내기"
++"Export as WebM video" = "WebM 동영상으로 내보내기"
++"Export at {fps} fps" = "{fps}fps로 내보내기"
++"Export GIF" = "GIF 내보내기"
+ "Export page as PNG" = "페이지를 PNG로 내보내기"
++"Export report" = "내보내기 보고서"
+ "Export settings" = "내보내기 설정"
+ "Export to folder…" = "폴더로 내보내기…"
+ "Export variables" = "변수 내보내기"
++"Export video" = "동영상 내보내기"
+ "Export {name}" = "{name} 내보내기"
+ "Export {n} layers" = { other = "레이어 {n}개 내보내기" }
++"Exported as a copy; this document is unchanged" = "사본으로 내보냄. 이 문서는 변경되지 않음"
+ "Exported {file}" = "{file} 내보냄"
+ "Exported {file} with {n} warnings, first: {warning}" = { other = "{file} 내보냄, 경고 {n}개, 첫 번째: {warning}" }
+ "Exported {name}" = "{name} 내보냄"
++"Exported {name}. The CSV import can't read all of it back: see the export report." = "{name} 내보냄. CSV로 다시 가져올 때 일부 내용은 읽을 수 없습니다. 내보내기 보고서를 확인하세요."
+ "Exported {name}; {n} kinds of content were changed or left out" = { other = "{name} 내보냄. 콘텐츠 {n}종은 변경되거나 제외됨" }
+ "Exported {name}; {n} kinds of content were left out" = { other = "{name} 내보냄. 콘텐츠 {n}종은 제외됨" }
+ "Exported {n} files" = { other = "파일 {n}개 내보냄" }
+ "Exported {n} files; some content was changed or left out" = { other = "파일 {n}개 내보냄. 일부 콘텐츠는 변경되거나 제외됨" }
++"Exporting GIF: frame {drawn} of {all}" = "GIF 내보내는 중: {all}프레임 중 {drawn}"
++"Exporting GIF…" = "GIF 내보내는 중…"
++"Exporting video: frame {drawn} of {all}" = "동영상 내보내는 중: {all}프레임 중 {drawn}"
++"Exporting video…" = "동영상 내보내는 중…"
+ "Export…" = "내보내기…"
+ "Expose properties to instances" = "인스턴스에 속성 노출"
+ "Exposure" = "노출"
+@@ -712,17 +889,24 @@ status = "draft — needs native review"
+ "FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later, and HDR images don't open. Convert the image to PNG or JPEG." = "FFmpeg로 이 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요하고, HDR 이미지는 열리지 않습니다. 이미지를 PNG 또는 JPEG로 변환하세요."
+ "Fade" = "페이드"
+ "False" = "거짓"
++"Fan out" = "펼쳐 놓기"
++"Favorites" = "즐겨찾기"
+ "Fetching from the server…" = "서버에서 가져오는 중…"
++"FigCraft connects to these servers for it, and the libraries' components, styles and variables can reach your document. Install only plugins you trust." = "Figvisor가 대신 이 서버들에 연결하며, 라이브러리의 컴포넌트, 스타일, 변수는 문서에 반영될 수 있음. 신뢰하는 플러그인만 설치하세요."
+ "FigCraft couldn't open its window: {error}" = "Figvisor 창을 열 수 없음: {error}"
+ "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "Figvisor는 아직 이 파일의 모든 기능을 지원하지 않습니다. 참고 사항에는 가져온 사본에서 빠지거나 바뀐 내용이 나와 있으며, 원본 파일은 바뀌지 않습니다."
++"FigCraft makes each request for it ({methods}), without your cookies or sign-ins, and follows no redirects. It can send what is in your document to these hosts, and what it reads can reach your document. Import only plugins you trust." = "Figvisor가 쿠키나 로그인 정보 없이 요청({methods})을 대신 보내며 리디렉션을 따르지 않음. 문서 내용을 이 호스트로 보낼 수 있고, 읽어 온 내용은 문서에 반영될 수 있음. 신뢰하는 플러그인만 가져오세요."
++"FigCraft makes each request for it, without your cookies or sign-ins, and follows no redirects. What it reads can reach your document. Install only plugins you trust." = "Figvisor가 쿠키나 로그인 정보 없이 요청을 대신 보내며 리디렉션을 따르지 않음. 읽어 온 내용은 문서에 반영될 수 있음. 신뢰하는 플러그인만 설치하세요."
+ "Figvisor is already open, but its window isn't answering right now. Open the file in that window, or close it and try again." = "Figvisor가 이미 열려 있지만 그 창이 지금은 응답하지 않습니다. 그 창에서 파일을 열거나, 창을 닫고 다시 시도하세요."
+ "FigCraft stopped because of an internal error." = "내부 오류로 Figvisor가 중지됨."
+ "File" = "파일"
+ "File ID copied" = "파일 ID 복사됨"
++"File located: it keeps its folder and favorite" = "파일을 찾음: 폴더와 즐겨찾기가 유지됨"
+ "File name" = "파일 이름"
+ "File published" = "파일 게시됨"
+ "Files aren't end-to-end encrypted: the server's operator can read them." = "파일은 종단 간 암호화되지 않음: 서버 운영자가 읽을 수 있음."
+ "Files nobody opens for {n} days are deleted." = { other = "{n}일 동안 아무도 열지 않은 파일은 삭제됨." }
++"Files you open or save show up here, and stay here when they leave Recents." = "열거나 저장한 파일이 여기에 표시되며, 최근 항목에서 사라져도 여기에는 남습니다."
+ "Fill" = "채우기"
+ "Fill (fr)" = "채우기(fr)"
+ "Fill container" = "컨테이너에 맞춤"
+@@ -730,15 +914,22 @@ status = "draft — needs native review"
+ "Fills" = "채우기"
+ "Fill|sizing" = "채우기"
+ "Filter and sort" = "필터 및 정렬"
++"Filter fonts" = "글꼴 필터"
++"Filter this page" = "이 페이지 필터"
++"Final node" = "종료 노드"
+ "Find" = "찾기"
+ "Find and replace" = "찾기 및 바꾸기"
++"Find by drawing" = "그려서 찾기"
++"Find hard-coded values" = "직접 입력한 값 찾기"
+ "Find layers" = "레이어 찾기"
++"Firewall" = "방화벽"
+ "First" = "처음"
+ "First commit" = "첫 커밋"
+ "First on top" = "처음 항목을 위에"
+ "Fit" = "맞춤"
+ "Fit device to window" = "기기를 창에 맞춤"
+ "Fit to contents" = "콘텐츠에 맞춤"
++"Fit to text" = "텍스트에 맞추기"
+ "Fit to window" = "창에 맞춤"
+ "Fit width" = "너비에 맞춤"
+ "Fixed" = "고정"
+@@ -753,23 +944,41 @@ status = "draft — needs native review"
+ "Flow chart" = "순서도"
+ "Flow starting point" = "플로우 시작점"
+ "Flow starting points" = "플로우 시작점"
++"Flowchart" = "플로차트"
+ "Flows" = "플로우"
++"Focus" = "집중"
+ "Focus view" = "포커스 보기"
+ "Fold autosaves" = "자동 저장 접기"
++"Fold branches" = "가지 접기"
++"Fold group" = "그룹 접기"
++"Folder deleted; its {n} files are kept" = { other = "폴더 삭제됨. 파일 {n}개는 유지됨" }
++"Folder name" = "폴더 이름"
+ "Folder: click to collapse" = "폴더: 클릭해 접기"
+ "Folder: click to expand" = "폴더: 클릭해 펼치기"
++"Folders" = "폴더"
++"Folders changed in another window" = "다른 창에서 폴더가 변경됨"
++"Folders not saved" = "폴더가 저장되지 않음"
+ "Follow" = "따라가기"
++"Follow agent" = "에이전트 따라가기"
++"Follow when someone spotlights" = "누군가 스포트라이트하면 따라가기"
+ "Follow {name}" = "{name} 따라가기"
+ "Following" = "따라가는 중"
++"Following spotlights off: your view stays when someone spotlights" = "스포트라이트 따라가기 끔: 누군가 스포트라이트해도 내 보기는 그대로임"
++"Following spotlights on" = "스포트라이트 따라가기 켬"
+ "Following {name} · {key} to stop" = "{name} 따라가는 중 · {key}로 중지"
+ "Font" = "글꼴"
+ "Font not installed" = "글꼴이 설치되지 않음"
+ "Font size" = "글꼴 크기"
+ "Font style" = "글꼴 스타일"
++"Fonts from this computer show here once text uses them" = "이 컴퓨터의 글꼴은 텍스트에 사용하면 여기에 표시됨"
+ "Forget on this computer" = "이 컴퓨터에서 기록 지우기"
++"Formal" = "격식 있게"
++"formal" = "격식 있는"
++"Formal to casual" = "격식 있게 ↔ 편하게"
+ "Format" = "형식"
++"Format description" = "설명 서식"
+ "Fractions" = "분수"
+-"Frame {start} isn't in this file: presenting from the start." = "Frame {start} isn't in this file: presenting from the start."
++"Frame {start} isn't in this file: presenting from the start." = "이 파일에 {start} 프레임이 없어 처음부터 프레젠테이션합니다."
+ "Get a key" = "키 받기"
+ "How many versions of the design to build" = "만들 디자인 버전 수"
+ "Icons" = "아이콘"
+@@ -802,12 +1011,20 @@ status = "draft — needs native review"
+ "Not installed. Install it with:" = "설치되지 않음. 다음으로 설치:"
+ "Nothing answered at this address. Is the local model server running?" = "이 주소에서 응답이 없음. 로컬 모델 서버가 실행 중인가요?"
+ "Frame" = "프레임"
++"Frame outlines off" = "프레임 윤곽선 끔"
++"Frame outlines on" = "프레임 윤곽선 켬"
+ "Frame selection" = "선택 항목을 프레임으로 감싸기"
++"Frame to export: {name}" = "내보낼 프레임: {name}"
+ "Frame tools" = "프레임 도구"
+ "Frames" = "프레임"
++"Frames per second" = "초당 프레임 수"
++"Frames with animation on this page:" = "이 페이지에서 애니메이션이 있는 프레임:"
++"Free" = "자유"
+ "Free fonts come from Google Fonts and Noto, through jsDelivr and GitHub. Each file is checked against the font index before it is installed into the font folder the Craft apps share. Nothing is downloaded until you allow it." = "무료 글꼴은 jsDelivr와 GitHub를 통해 Google Fonts와 Noto에서 가져옴. 각 파일은 Craft 앱이 함께 쓰는 글꼴 폴더에 설치되기 전에 글꼴 색인과 대조됨. 허용하기 전에는 아무것도 다운로드하지 않음."
++"Frequency" = "빈도"
+ "From" = "시작"
+ "From the library \"{name}\": read-only" = "라이브러리 \"{name}\"에서 가져옴: 읽기 전용"
++"from {from} to {to}" = "{from}에서 {to}까지"
+ "From {name}" = "{name}에서"
+ "From {server}" = "{server}에서"
+ "Frost" = "서리"
+@@ -815,6 +1032,9 @@ status = "draft — needs native review"
+ "Gap between columns" = "열 사이 간격"
+ "Gap between items" = "항목 사이 간격"
+ "Gap between rows" = "행 사이 간격"
++"Generating code…" = "코드 생성 중…"
++"Getting the icons ready to compare with your drawing…" = "그림과 비교할 아이콘을 준비하는 중…"
++"Give me the React code for the selection" = "선택 항목의 React 코드 알려 줘"
+ "Give the address of a server open to the public, or a server's address with its key (`figcraft-server key` prints it)." = "공개 서버의 주소나 키가 포함된 서버 주소를 입력하세요(`figcraft-server key`로 확인)."
+ "Glass" = "유리"
+ "Go" = "Go"
+@@ -824,6 +1044,7 @@ status = "draft — needs native review"
+ "Gradient" = "그라디언트"
+ "GraphQL" = "GraphQL"
+ "Graph paper" = "모눈종이"
++"Graphics" = "그래픽"
+ "Gray" = "회색"
+ "Green" = "초록"
+ "Grid" = "그리드"
+@@ -832,14 +1053,17 @@ status = "draft — needs native review"
+ "Grid {size}" = "그리드 {size}"
+ "Grid tape" = "그리드 테이프"
+ "Group" = "그룹"
++"Group name" = "그룹 이름"
+ "Group selection" = "선택 항목 그룹화"
+ "Groups" = "그룹"
++"Guidelines" = "가이드라인"
+ "Gutter" = "거터"
+ "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG." = "이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받고 Figvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요."
+ "Hand tool" = "손 도구"
+ "Hanging list" = "내어쓰기 목록"
+ "Hanging punctuation" = "문장 부호 내어쓰기"
+ "Hard light" = "하드 라이트"
++"Hard-coded values that match a variable or style: {n}" = "변수나 스타일과 일치하는 직접 입력한 값: {n}개"
+ "Heart" = "하트"
+ "Height" = "높이"
+ "Help" = "도움말"
+@@ -847,13 +1071,17 @@ status = "draft — needs native review"
+ "Help page" = "도움말 페이지"
+ "Here: {names}" = "참여 중: {names}"
+ "Hidden" = "숨김"
++"Hidden layers left out of outline mode" = "윤곽선 모드에서 숨겨진 레이어 제외"
++"Hidden layers shown in outline mode" = "윤곽선 모드에 숨겨진 레이어 표시"
+ "Hide UI" = "UI 숨기기"
+ "Hide contents" = "콘텐츠 숨기기"
++"Hide from exports" = "내보내기에서 숨기기"
+ "Hide from publishing" = "게시에서 숨기기"
+ "Hide section contents" = "섹션 콘텐츠 숨기기"
+ "Highlight layers on hover" = "마우스를 올리면 레이어 강조"
+ "Highlighter" = "형광펜"
+ "Highlights" = "밝은 영역"
++"Hold" = "길게 누르기"
+ "Hold Alt" = "Alt 누른 채로"
+ "Hold Alt+Z" = "Alt+Z 누른 채로"
+ "Hold Ctrl" = "Ctrl 누른 채로"
+@@ -866,6 +1094,7 @@ status = "draft — needs native review"
+ "Home" = "홈"
+ "Horizontal" = "가로"
+ "Horizontal align" = "가로 정렬"
++"Horizontal center" = "가로 가운데"
+ "Horizontal hex" = "가로 육각형"
+ "Horizontal padding" = "가로 패딩"
+ "Horizontal spacing" = "가로 간격"
+@@ -875,6 +1104,7 @@ status = "draft — needs native review"
+ "Hue" = "색조"
+ "Hug" = "맞춤"
+ "Hug contents" = "내용에 맞춤"
++"Idea sticker" = "아이디어 스티커"
+ "HTML" = "HTML"
+ "If it keeps happening, please report it at {link} with this message." = "계속 발생하면 이 메시지와 함께 {link}에 알려 주세요."
+ "If" = "조건"
+@@ -886,11 +1116,13 @@ status = "draft — needs native review"
+ "Image tape" = "이미지 테이프"
+ "Image…" = "이미지…"
+ "Images" = "이미지"
++"Images to place: {n}" = "배치할 이미지: {n}개"
+ "Import" = "가져오기"
+ "Import path" = "가져오기 경로"
+ "Import plugin from manifest" = "매니페스트에서 플러그인 가져오기"
+ "Import plugin from manifest…" = "매니페스트에서 플러그인 가져오기…"
+ "Import report" = "가져오기 보고서"
++"Import source SVG appearances…" = "원본 SVG 모양 가져오기…"
+ "Import variables" = "변수 가져오기"
+ "Imported document" = "가져온 문서"
+ "Imported {name}" = "{name} 가져옴"
+@@ -898,6 +1130,7 @@ status = "draft — needs native review"
+ "Import…" = "가져오기…"
+ "In an instance, this comes from the main component" = "인스턴스에서는 메인 컴포넌트의 값을 사용함"
+ "In the browser you can join sessions the desktop app hosts and files on a FigCraft server. A page opened over https reaches other computers only through wss:// links (a server behind TLS)." = "브라우저에서는 데스크톱 앱이 호스팅하는 세션과 FigCraft 서버의 파일에 참여할 수 있음. https로 연 페이지는 wss:// 링크(TLS 뒤의 서버)를 통해서만 다른 컴퓨터에 연결됨."
++"In this file" = "이 파일에서"
+ "Include bounding box" = "경계 상자 포함"
+ "Include id attribute" = "id 속성 포함"
+ "Included" = "포함됨"
+@@ -912,6 +1145,7 @@ status = "draft — needs native review"
+ "Install" = "설치"
+ "Install plugin" = "플러그인 설치"
+ "Installed" = "설치됨"
++"Installed fonts" = "설치된 글꼴"
+ "Installed {name}" = "{name} 설치됨"
+ "Installing…" = "설치 중…"
+ "Instance" = "인스턴스"
+@@ -929,7 +1163,11 @@ status = "draft — needs native review"
+ "Invalid color" = "잘못된 색상"
+ "Invite link" = "초대 링크"
+ "Invite link copied" = "초대 링크 복사됨"
++"It asks permission to enable team libraries from:" = "다음 서버의 팀 라이브러리를 활성화할 권한을 요청함:"
++"It asks permission to send data to and read from the web:" = "웹에 데이터를 보내고 읽어 올 권한을 요청함:"
+ "It asks permission to:" = "다음 권한을 요청함:"
++"Its folder and favorite are forgotten; the file stays on your disk, and opening it again brings it back." = "폴더와 즐겨찾기 정보만 지워집니다. 파일은 디스크에 남으며, 다시 열면 여기에 다시 나타납니다."
++"Its {n} files stay in All projects, in no folder." = { other = "파일 {n}개는 폴더 없이 모든 프로젝트에 남습니다." }
+ "Join" = "참여"
+ "JavaScript" = "JavaScript"
+ "JSON" = "JSON"
+@@ -942,6 +1180,7 @@ status = "draft — needs native review"
+ "Joining live session…" = "라이브 세션에 참여하는 중…"
+ "Joining…" = "참여하는 중…"
+ "Join|stroke" = "선 연결"
++"Journey and site map" = "여정 및 사이트맵"
+ "Just now" = "방금"
+ "Justify" = "양쪽 정렬"
+ "Kanban board" = "칸반 보드"
+@@ -949,17 +1188,24 @@ status = "draft — needs native review"
+ "Keep appearance" = "모양 유지"
+ "Keep appearance converts every color value to {profile} so colors look the same. Keep values leaves the numbers as they are, so colors shift." = "\"모양 유지\"는 모든 색상 값을 {profile}(으)로 변환해 색이 똑같아 보이게 함. \"값 유지\"는 숫자를 그대로 두므로 색이 달라짐."
+ "Keep moved layers out of the frame under the pointer" = "이동한 레이어를 포인터 아래 프레임에 넣지 않기"
++"Keep shader code under {max} characters" = "셰이더 코드는 {max}자를 넘을 수 없음"
++"Keep this window's" = "이 창의 내용 유지"
++"Keep this window's, replacing the other window's changes, or use the other window's, giving up this window's." = "이 창의 내용을 유지하면 다른 창의 변경 사항을 덮어쓰고, 다른 창의 내용을 사용하면 이 창의 변경 사항을 버립니다."
+ "Keep tool selected after use" = "사용 후에도 도구 선택 유지"
+ "Keep unsaved files when quitting" = "종료할 때 저장하지 않은 파일 유지"
+ "Keep values" = "값 유지"
+ "Keep words whole (Korean)" = "단어 단위로 줄바꿈(한국어)"
++"Kerning" = "커닝"
+ "Kotlin" = "Kotlin"
+ "Key/Gamepad" = "키/게임패드"
++"Key/Gamepad release" = "키/게임패드에서 손 떼기"
++"Key/Gamepad release {key}" = "키/게임패드 {key} 떼기"
+ "Key/Gamepad {key}" = "키/게임패드 {key}"
+ "Keyboard shortcuts" = "키보드 단축키"
+ "Language" = "언어"
++"Large text" = "큰 텍스트"
+ "Lasso" = "올가미"
+-"Lasso select" = "Lasso select"
++"Lasso select" = "올가미 선택"
+ "Only the last answer can be undone here, while nothing else changed since. Use Edit > Undo for single steps." = "여기서는 마지막 답변만, 그 뒤로 다른 변경이 없을 때에만 실행 취소할 수 있음. 단계별로 되돌리려면 편집 > 실행 취소를 사용하세요."
+ "Other versions installed" = "설치된 다른 버전"
+ "Out $/1M" = "출력 $/1M"
+@@ -977,12 +1223,20 @@ status = "draft — needs native review"
+ "Last on top" = "마지막 항목을 위에"
+ "Layer blur" = "레이어 흐림"
+ "Layer name" = "레이어 이름"
++"Layer names" = "레이어 이름"
++"Layer type" = "레이어 유형"
+ "Layers" = "레이어"
++"Layers are already being renamed." = "이미 레이어 이름을 바꾸는 중입니다."
+ "Layers in an instance take their position from the main component" = "인스턴스 안의 레이어는 메인 컴포넌트의 위치를 따름"
++"Layers keyed: {count}" = "키프레임을 넣은 레이어: {count}개"
++"Layers put in fill the slot" = "넣은 레이어로 슬롯 채우기"
++"Layers renamed: {n}" = "이름을 바꾼 레이어: {n}개"
+ "Layout" = "레이아웃"
+ "Layout grid" = "레이아웃 그리드"
+ "Layout grid settings" = "레이아웃 그리드 설정"
+ "Layout grids" = "레이아웃 그리드"
++"Layout grids off" = "레이아웃 그리드 끔"
++"Layout grids on" = "레이아웃 그리드 켬"
+ "Leave session" = "세션 나가기"
+ "Leaves" = "잎"
+ "Leaving the prototype" = "프로토타입에서 나가기"
+@@ -1005,27 +1259,36 @@ status = "draft — needs native review"
+ "Line arrow" = "선 화살표"
+ "Line delta" = "줄 증감"
+ "Line height" = "줄 높이"
++"Line {line}: {message}" = "{line}번째 줄: {message}"
+ "Linear" = "선형"
+ "Lines" = "선"
+ "Lines +/−" = "줄 +/−"
+ "Lines added" = "추가된 줄"
+ "Lines deleted" = "삭제된 줄"
++"Lining figures" = "라이닝 숫자"
+ "Link" = "링크"
+ "Link copied" = "링크 복사됨"
+ "Link copied: it opens the file in FigCraft" = "링크 복사됨: FigCraft에서 파일을 엶"
+ "Link copied: it opens the file in the browser" = "링크 복사됨: 브라우저에서 파일을 엶"
++"Link dash and gap" = "대시와 간격 연결"
+ "Link docs, code or tickets for developers." = "개발자를 위해 문서, 코드, 티켓을 연결하세요."
+ "Link this component to its code component: instances then show your real snippet with their values." = "이 컴포넌트를 코드 컴포넌트에 연결하면 인스턴스에 실제 스니펫이 해당 값과 함께 표시됨."
++"Links and codes stop working after" = "링크와 코드 유효 기간"
+ "List spacing" = "목록 간격"
+ "List style" = "목록 스타일"
+ "Live session" = "라이브 세션"
++"Live session: emote wheel (let go over one; a tap keeps it open)" = "라이브 세션: 이모트 휠(원하는 항목 위에서 놓기, 탭하면 열린 상태 유지)"
+ "Live · {people}" = "라이브 · {people}"
++"Loading images for pasted layers…" = "붙여넣은 레이어의 이미지를 불러오는 중…"
+ "Local components" = "로컬 컴포넌트"
+ "Local network" = "로컬 네트워크"
+ "Local styles" = "로컬 스타일"
+ "Local variables" = "로컬 변수"
++"Locate file" = "파일 찾기"
++"Locate file…" = "파일 찾기…"
+ "Lock/Unlock" = "잠금/잠금 해제"
+ "Locked" = "잠김"
++"longer than it is now" = "지금보다 길게"
+ "Loop" = "반복"
+ "Lowercase" = "소문자"
+ "Luminance" = "휘도"
+@@ -1034,23 +1297,25 @@ status = "draft — needs native review"
+ "Main · {n}" = "메인 · {n}"
+ "Main component deleted" = "메인 컴포넌트가 삭제됨"
+ "Main menu" = "메인 메뉴"
++"Make a folder for each client, then drag files onto it." = "클라이언트마다 폴더를 만든 다음 파일을 폴더로 드래그하세요."
++"Make an editable icon" = "편집 가능한 아이콘 만들기"
+ "Make slot" = "슬롯으로 만들기"
+ "New collection" = "새 컬렉션"
+ "Nobody shares a file there now." = "현재 그곳에서 공유 중인 파일이 없음."
+ "Past 30 days" = "지난 30일"
+ "Past 90 days" = "지난 90일"
+ "Past year" = "지난 1년"
+-"Nothing to present." = "Nothing to present."
+-"Nothing to present: {why}" = "Nothing to present: {why}"
++"Nothing to present." = "프레젠테이션할 항목이 없습니다."
++"Nothing to present: {why}" = "프레젠테이션할 항목 없음: {why}"
+ "Notifications" = "알림"
+ "Notifications, {n} unread" = "알림, 읽지 않음 {n}개"
+ "On: after every answer that changed the canvas, the agent takes a screenshot, compares it with the request and fixes what is off (one more request). Off: it takes one only when it decides to." = "켜기: 캔버스를 변경한 답변마다 에이전트가 스크린샷을 찍어 요청과 비교하고 어긋난 부분을 수정함(요청 1회 추가). 끄기: 에이전트가 필요하다고 판단할 때만 찍음."
+ "One line: the agent reads it to decide" = "한 줄: 에이전트가 읽고 판단함"
+-"Only a file on this site can be presented: {file}" = "Only a file on this site can be presented: {file}"
++"Only a file on this site can be presented: {file}" = "이 사이트에 있는 파일만 프레젠테이션할 수 있음: {file}"
+ "Open preview in a new window" = "새 창에서 미리보기 열기"
+ "Pasted design layers" = "붙여넣은 디자인 레이어"
+ "Pasted design layers; the clipboard didn't carry the images of: {layers}" = "디자인 레이어를 붙여넣었습니다. 클립보드에 다음 이미지가 없었습니다: {layers}"
+-"Point eraser" = "Point eraser"
++"Point eraser" = "점 지우개"
+ "Preferred components" = "선호 컴포넌트"
+ "Price per million tokens (for the cost estimate)" = "100만 토큰당 가격(비용 추정용)"
+ "Put this request back in the box to change it" = "변경하려면 이 요청을 입력란으로 되돌리기"
+@@ -1130,28 +1395,43 @@ status = "draft — needs native review"
+ "Mark as unresolved" = "미해결로 표시"
+ "Marker" = "마커"
+ "Mask" = "마스크"
++"Mask outlines off" = "마스크 윤곽선 끔"
++"Mask outlines on" = "마스크 윤곽선 켬"
+ "Mass · Stiffness · Damping" = "질량 · 강성 · 감쇠"
+ "Match (empty: the whole name)" = "일치(비우면 이름 전체)"
++"Matched {n} appearances across {applied} paints. Saved {saved} for future pastes. Unmatched SVG images: {skipped}." = "페인트 {applied}개에 모양 {n}개를 맞췄습니다. 이후 붙여넣기용으로 {saved}개를 저장했습니다. 맞추지 못한 SVG 이미지: {skipped}개."
++"Matching source image appearances…" = "원본 이미지 모양을 맞추는 중…"
+ "Max H" = "최대 H"
+ "Max W" = "최대 W"
+ "Max lines" = "최대 줄 수"
+ "Maximize" = "최대화"
++"Maximum layers" = "최대 레이어 수"
+ "Measure to the selection" = "선택 항목까지 측정"
+ "Measurements" = "측정"
++"media hit triggers without a valid mediaHitTime were skipped" = "유효한 mediaHitTime이 없는 미디어 도달 트리거를 건너뜀"
+ "Merge into main" = "메인에 병합"
+ "Merge regions" = "영역 병합"
+ "Merge the branch into the main file (one undo step) and archive it" = "브랜치를 메인 파일에 병합(실행 취소 한 번)하고 보관"
+ "Merged" = "병합됨"
+ "Merged PRs" = "병합된 PR"
++"Milestone" = "마일스톤"
+ "Min H" = "최소 H"
+ "Min W" = "최소 W"
+ "Mind map" = "마인드맵"
++"mind map nodes whose tree is broken import as frames with their text" = "트리가 깨진 마인드맵 노드는 텍스트와 함께 프레임으로 가져옴"
++"mind maps past the file's layer limit import as frames with their layers" = "파일의 레이어 한도를 넘는 마인드맵은 레이어와 함께 프레임으로 가져옴"
++"mind maps take FigCraft's node text sizes and branch lines" = "마인드맵은 Figvisor의 노드 텍스트 크기와 가지 선을 사용함"
++"mind maps too large or too deep to lay out import as frames with their text" = "너무 크거나 깊어 배치할 수 없는 마인드맵은 텍스트와 함께 프레임으로 가져옴"
++"mind maps whose layers are damaged or in different frames import as frames with their text" = "레이어가 손상되었거나 서로 다른 프레임에 있는 마인드맵은 텍스트와 함께 프레임으로 가져옴"
++"mind maps whose nodes hold more than their text import as frames with their layers" = "노드에 텍스트 외의 내용이 있는 마인드맵은 레이어와 함께 프레임으로 가져옴"
+ "Minimize" = "최소화"
++"Minimum layers" = "최소 레이어 수"
+ "Minutes" = "분"
+ "Mirror angle" = "각도 대칭"
+ "Mirror angle and length" = "각도와 길이 대칭"
+ "Mirroring" = "대칭"
+ "Missing" = "없음"
++"Missing documentation" = "문서 없음"
+ "Missing layer" = "레이어 없음"
+ "Missing style" = "스타일 없음"
+ "Missing variable" = "변수 없음"
+@@ -1161,12 +1441,17 @@ status = "draft — needs native review"
+ "Mixed fonts" = "혼합 글꼴"
+ "Mixed interactions: click + to replace them" = "혼합된 인터랙션: +를 클릭해 바꾸기"
+ "Mobile" = "모바일"
++"Mobile device" = "모바일 기기"
+ "Mode" = "모드"
+ "Model" = "모델"
+ "Models" = "모델"
+ "Mono" = "단색"
+ "More" = "더 보기"
+ "More instance actions" = "기타 인스턴스 작업"
++"More shapes" = "더 많은 도형"
++"Most like your drawing first." = "그림과 가장 비슷한 순서입니다."
++"Motion timeline as JSON" = "모션 타임라인(JSON)"
++"Motion timeline as WebM video" = "모션 타임라인(WebM 동영상)"
+ "Mouse down" = "마우스 누름"
+ "Mouse enter" = "마우스 진입"
+ "Mouse leave" = "마우스 벗어남"
+@@ -1178,21 +1463,37 @@ status = "draft — needs native review"
+ "Move down" = "아래로 이동"
+ "Move in" = "안으로 이동"
+ "Move out" = "밖으로 이동"
++"Move to" = "이동"
++"Move to folder" = "폴더로 이동"
++"Move to new group" = "새 그룹으로 이동"
+ "Move tools" = "이동 도구"
+ "Move up" = "위로 이동"
++"Moved to {folder}" = "{folder} 폴더로 이동됨"
+ "Moved to {name}" = "{name}(으)로 이동함"
++"much longer than it is now" = "지금보다 훨씬 길게"
++"much shorter than it is now" = "지금보다 훨씬 짧게"
+ "Multi" = "다색"
+ "Multiply" = "곱하기"
++"Music" = "음악"
++"Music volume" = "음악 볼륨"
++"Mute music" = "음악 음소거"
+ "Muted" = "차분하게"
+ "Name" = "이름"
+ "Name (A–Z)" = "이름(A–Z)"
++"Name the value after `let`" = "`let` 뒤에 값의 이름을 적으세요"
+ "Named instance" = "명명된 인스턴스"
+ "Navigate to" = "이동 대상"
+ "Nested instance" = "중첩된 인스턴스"
++"neutral" = "중립적인"
++"Never" = "제한 없음"
+ "New board" = "새 보드"
+ "New design file" = "새 디자인 파일"
++"New folder" = "새 폴더"
++"New folder…" = "새 폴더…"
+ "New from selection" = "선택 항목으로 새로 만들기"
++"New shapes use the selected layer's color" = "새 도형에 선택한 레이어의 색상 사용"
+ "Next frame" = "다음 프레임"
++"Next match" = "다음 일치 항목"
+ "Next or previous control" = "다음 또는 이전 컨트롤"
+ "Next ready for dev" = "다음 개발 준비 완료"
+ "Next size option" = "다음 크기 옵션"
+@@ -1202,20 +1503,33 @@ status = "draft — needs native review"
+ "No branches. A branch is a copy of the file to try changes in, then review and merge." = "브랜치 없음. 브랜치는 변경을 시험해 본 뒤 검토하고 병합하는 파일 사본임."
+ "No category" = "카테고리 없음"
+ "No changes" = "변경 사항 없음"
++"No color of this hue and opacity reaches the contrast needed" = "이 색조와 불투명도로는 필요한 대비에 이르는 색상이 없음"
+ "No colour variables fit here." = "여기에 맞는 색상 변수가 없음."
+ "No colour variables yet. Create them in Local variables." = "아직 색상 변수가 없음. 로컬 변수에서 만드세요."
+ "No comments to copy" = "복사할 댓글 없음"
+ "No comments yet" = "아직 댓글 없음"
+ "No compatibility warnings reported" = "보고된 호환성 경고 없음"
++"No components in this file yet." = "이 파일에는 아직 컴포넌트가 없습니다."
+ "No components yet. Select layers and press {keys}." = "아직 컴포넌트가 없음. 레이어를 선택하고 {keys}를 누르세요."
+ "No conflicts." = "충돌 없음."
+ "No contributor data was built into this copy." = "이 사본에는 기여자 데이터가 포함되지 않음."
++"No description" = "설명 없음"
++"No description or documentation link" = "설명과 문서 링크 없음"
+ "No device" = "기기 없음"
++"No documentation link" = "문서 링크 없음"
++"No easing variables fit here." = "여기에 맞는 이징 변수가 없습니다."
++"No easing variables yet. Create them in Local variables." = "아직 이징 변수가 없습니다. 로컬 변수에서 만드세요."
++"No favorites yet" = "아직 즐겨찾기 없음"
++"No file is deleted from your disk." = "디스크에서 삭제되는 파일은 없습니다."
++"No folders yet" = "아직 폴더 없음"
+ "No fonts match" = "일치하는 글꼴 없음"
++"No function named `{name}`" = "`{name}` 함수가 없음"
++"No input, parameter or value named `{name}`" = "`{name}`(이)라는 입력, 매개변수, 값이 없음"
+ "No join code here (the server is older than join codes, or this address can't be put in one): share the link instead." = "참여 코드 없음(서버가 참여 코드 이전 버전이거나 이 주소를 코드에 담을 수 없음): 대신 링크를 공유하세요."
+ "No layer changes to show." = "표시할 레이어 변경 사항 없음."
+ "No libraries yet. Add a .figcraft file that was published as a library, or paste a team library's link." = "아직 라이브러리가 없음. 라이브러리로 게시된 .figcraft 파일을 추가하거나 팀 라이브러리 링크를 붙여 넣으세요."
+ "No list" = "목록 없음"
++"No matching adjusted image fills were found. Paste the original design layers first, then choose their source SVG." = "일치하는 조정된 이미지 채우기가 없습니다. 원본 디자인 레이어를 먼저 붙여넣은 다음 해당 원본 SVG를 선택하세요."
+ "No matching comments" = "일치하는 댓글 없음"
+ "No matching components" = "일치하는 컴포넌트 없음"
+ "No matching layers" = "일치하는 레이어 없음"
+@@ -1225,15 +1539,21 @@ status = "draft — needs native review"
+ "No model credits were built into this copy." = "이 사본에는 모델 크레디트가 포함되지 않음."
+ "No number variables fit here." = "여기에 맞는 숫자 변수가 없음."
+ "No number variables yet. Create them in Local variables." = "아직 숫자 변수가 없음. 로컬 변수에서 만드세요."
++"No other frames on this page" = "이 페이지에 다른 프레임이 없음"
+ "No paints" = "페인트 없음"
+ "No plugins on {server}." = "{server}에 플러그인이 없음."
+ "No plugins yet. Import a development plugin from its figcraft-plugin.json." = "아직 플러그인이 없음. figcraft-plugin.json에서 개발용 플러그인을 가져오세요."
+ "No preferred components" = "선호 컴포넌트 없음"
+ "No preset" = "프리셋 없음"
++"No projects yet" = "아직 프로젝트 없음"
++"No ratings yet" = "아직 평가 없음"
+ "No saved versions yet. Save a version to mark a point in your work you can come back to." = "아직 저장된 버전이 없음. 버전을 저장해 나중에 돌아올 수 있는 작업 지점을 표시하세요."
+ "No scrolling" = "스크롤 없음"
++"No shapes match the search." = "검색과 일치하는 도형이 없습니다."
+ "No shortcuts match" = "일치하는 단축키 없음"
++"No solid color behind" = "뒤에 단색 없음"
+ "No status" = "상태 없음"
++"No stickers match" = "일치하는 스티커 없음"
+ "No string variables fit here." = "여기에 맞는 문자열 변수가 없음."
+ "No string variables yet. Create them in Local variables." = "아직 문자열 변수가 없음. 로컬 변수에서 만드세요."
+ "No styles yet." = "아직 스타일 없음."
+@@ -1245,11 +1565,15 @@ status = "draft — needs native review"
+ "Nobody else is here yet" = "아직 다른 사람이 없음"
+ "Noise" = "노이즈"
+ "None" = "없음"
++"None of these icons could be compared with a drawing. Search them by name instead." = "이 아이콘들은 그림과 비교할 수 없습니다. 이름으로 검색하세요."
+ "None." = "없음."
+ "Normal" = "표준"
++"Normal text" = "일반 텍스트"
++"Not available in a widget's field" = "위젯의 입력란에서는 사용할 수 없음"
+ "Not bound" = "연결 안 됨"
+ "Not in a live session" = "라이브 세션에 참여하지 않음"
+ "Not in this font" = "이 글꼴에 없음"
++"Not in “{name}”" = "\"{name}\"에 없음"
+ "Not now" = "나중에"
+ "Not properties, kept as written: {names}" = "속성이 아니므로 작성된 대로 유지: {names}"
+ "Not read yet" = "아직 읽지 않음"
+@@ -1257,7 +1581,7 @@ status = "draft — needs native review"
+ "Check for updates…" = "업데이트 확인…"
+ "Not checked yet" = "아직 확인 안 함"
+ "Someone who left" = "나간 사람"
+-"Stroke eraser" = "Stroke eraser"
++"Stroke eraser" = "획 지우개"
+ "The agent is working on the canvas" = "에이전트가 캔버스에서 작업 중"
+ "The agent stopped unexpectedly." = "에이전트가 예기치 않게 중지됨."
+ "The agent wants to: {reason}" = "에이전트가 하려는 작업: {reason}"
+@@ -1288,6 +1612,7 @@ status = "draft — needs native review"
+ "This file uses team libraries on servers you haven't used here. They aren't contacted until you check them." = "이 파일은 여기서 사용한 적 없는 서버의 팀 라이브러리를 사용합니다. 확인하기 전까지는 해당 서버에 연결하지 않습니다."
+ "Not shared" = "공유 안 함"
+ "Note {n}" = "메모 {n}"
++"Nothing can go in until one is picked" = "하나를 고르기 전까지는 아무것도 넣을 수 없음"
+ "Nothing counted yet" = "아직 집계된 것 없음"
+ "No insertions or detachments in this period" = "이 기간에 삽입이나 분리 없음"
+ "Inserted" = "삽입됨"
+@@ -1297,10 +1622,16 @@ status = "draft — needs native review"
+ "Show fewer" = "적게 표시"
+ "{name}: insertions and detachments by week" = "{name}: 주별 삽입과 분리"
+ "Nothing changed since this version." = "이 버전 이후 변경된 내용 없음."
++"Nothing changed since this was marked completed." = "완료됨으로 표시한 뒤 변경된 내용이 없습니다."
+ "Nothing changed since this was marked ready for dev." = "개발 준비 완료로 표시된 뒤 변경된 내용 없음."
++"Nothing found: no hard-coded value on this page matches a variable or style." = "찾은 항목 없음: 이 페이지에는 변수나 스타일과 일치하는 직접 입력한 값이 없습니다."
++"Nothing here matches" = "일치하는 항목 없음"
+ "Nothing here yet. Set a frame's status to list it." = "아직 아무것도 없음. 프레임의 상태를 설정하면 목록에 표시됨."
++"Nothing is written until you export." = "내보내기 전까지는 아무것도 저장되지 않습니다."
+ "Nothing online yet. Use Share on a file to put it online and it is listed here." = "아직 온라인에 올린 파일이 없음. 파일에서 공유를 사용해 온라인에 올리면 여기에 표시됨."
+ "Nothing to export" = "내보낼 항목 없음"
++"Nothing to redo on this page. The next change was made on {page}." = "이 페이지에는 다시 실행할 항목이 없습니다. 다음 변경은 {page} 페이지에서 했습니다."
++"Nothing to undo on this page. The last change was made on {page}." = "이 페이지에는 실행 취소할 항목이 없습니다. 마지막 변경은 {page} 페이지에서 했습니다."
+ "Now" = "현재"
+ "Nudge (Shift: big nudge)" = "미세 이동(Shift: 크게 이동)"
+ "Rotate a degree (Shift: 15)" = "1도 회전(Shift: 15도)"
+@@ -1312,19 +1643,30 @@ status = "draft — needs native review"
+ "Number ↓" = "번호 ↓"
+ "Numbered list" = "번호 매기기 목록"
+ "Object" = "개체"
++"Object bounds left out of outline mode" = "윤곽선 모드에서 개체 경계 제외"
++"Object bounds shown in outline mode" = "윤곽선 모드에 개체 경계 표시"
+ "Off" = "끔"
++"Offer as board stickers" = "보드 스티커로 제공"
++"Offer every component as a board sticker" = "모든 컴포넌트를 보드 스티커로 제공"
+ "Offered first when filling the slot (any content is allowed)" = "슬롯을 채울 때 먼저 제안됨(모든 콘텐츠 허용)"
+ "Offered first when swapping the instance (any component is allowed)" = "인스턴스를 교체할 때 먼저 제안됨(모든 컴포넌트 허용)"
+ "Offset" = "오프셋"
++"Old-style figures" = "올드스타일 숫자"
+ "On click" = "클릭 시"
+ "On drag" = "드래그 시"
++"On press" = "누를 때"
++"On release" = "뗄 때"
+ "On this page" = "이 페이지"
+ "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG." = "이 시스템에서는 카메라 RAW 사진을 카메라가 넣어 둔 미리보기로 여는데, 이 파일에는 미리보기가 없습니다. PNG 또는 JPEG로 변환하세요."
+ "Online" = "온라인"
+ "Online files" = "온라인 파일"
+ "Online sharing is off: files are shared on the local network only." = "온라인 공유가 꺼져 있음: 파일은 로컬 네트워크에서만 공유됨."
++"Only a view link can be embedded: this link could change the file." = "보기 링크만 임베드할 수 있음. 이 링크로는 파일을 변경할 수 있습니다."
++"Only preferred components" = "선호 컴포넌트만"
+ "Only the first changed layers are listed." = "변경된 레이어는 처음 일부만 표시됨."
+ "Only the first {n} changed layers are listed." = "변경된 레이어는 처음 {n}개만 표시됨."
++"Only the first {rows} rows and {columns} columns were imported." = "처음 {rows}행 {columns}열만 가져왔습니다."
++"Only these components can go into the slot" = "이 컴포넌트만 슬롯에 넣을 수 있음"
+ "Only your threads" = "내 스레드만"
+ "Opacity" = "불투명도"
+ "Opacity & blend" = "불투명도 및 혼합"
+@@ -1343,6 +1685,7 @@ status = "draft — needs native review"
+ "Open link {url}" = "링크 {url} 열기"
+ "Open overlay" = "오버레이 열기"
+ "Open prototype preview" = "프로토타입 미리 보기 열기"
++"Open the file this list came from to export it." = "내보내려면 이 목록을 만든 파일을 여세요."
+ "Open variables ({count})" = "변수 열기({count})"
+ "Opened as a new document" = "새 문서로 열림"
+ "Opened the camera preview saved in the file, not the raw photo itself. It may be smaller than the photo." = "RAW 원본이 아니라 파일에 들어 있는 카메라 미리보기를 열었습니다. 원본보다 작을 수 있습니다."
+@@ -1350,7 +1693,9 @@ status = "draft — needs native review"
+ "Open|comments" = "미해결"
+ "Options" = "옵션"
+ "Orange" = "주황"
++"Ordinals" = "서수"
+ "Org chart" = "조직도"
++"Original" = "원본"
+ "Outline" = "개요"
+ "Add a subtopic" = "하위 주제 추가"
+ "Add a subtopic on the right" = "오른쪽에 하위 주제 추가"
+@@ -1360,8 +1705,10 @@ status = "draft — needs native review"
+ "All changes saved to the server {when}" = "{when} 모든 변경 사항이 서버에 저장됨"
+ "All changes saved to the server" = "모든 변경 사항이 서버에 저장됨"
+ "Other apps may not open every .fig file exported here." = "여기서 내보낸 .fig 파일을 다른 앱에서 모두 열 수 있는 것은 아님."
++"Other apps may not open every .jam file exported here." = "여기서 내보낸 .jam 파일을 다른 앱에서 모두 열 수 있는 것은 아닙니다."
+ "Others lose access and keep their copy; the file stays on the server for you" = "다른 사람들은 접근 권한을 잃고 각자의 사본을 유지함. 파일은 나를 위해 서버에 남음"
+ "Others type this under Share ▸ Join with a code" = "다른 사람들이 공유 ▸ 코드로 참여에서 이 코드를 입력"
++"Outline empty slots in instances" = "인스턴스에서 빈 슬롯의 윤곽선 표시"
+ "Outline stroke" = "선 윤곽선 만들기"
+ "Outline text" = "텍스트 윤곽선 만들기"
+ "Outlines" = "윤곽선"
+@@ -1378,6 +1725,7 @@ status = "draft — needs native review"
+ "Padding" = "패딩"
+ "Page" = "페이지"
+ "Page deleted" = "페이지가 삭제됨"
++"Page group" = "페이지 그룹"
+ "Pages" = "페이지"
+ "Pages added to the document" = "문서에 페이지 추가됨"
+ "Pause" = "일시 정지"
+@@ -1405,6 +1753,7 @@ status = "draft — needs native review"
+ "Paste stroke" = "선 붙여넣기"
+ "Paste to replace" = "붙여 넣어 바꾸기"
+ "Pasted design layers; {n} kinds of content were left out" = { other = "디자인 레이어를 붙여 넣음. 콘텐츠 {n}종은 제외됨" }
++"Pasted layers normally include links to their images. A Figma personal access token with file_content:read permission can recover expired links and fetch source-rendered appearances for adjusted image fills. FigCraft stores the token in your private settings folder." = "붙여넣은 레이어에는 보통 이미지 링크가 들어 있습니다. file_content:read 권한이 있는 Figma 개인 액세스 토큰이 있으면 만료된 링크를 복구하고, 조정된 이미지 채우기의 원본 렌더링 모양을 가져올 수 있습니다. 토큰은 Figvisor의 개인 설정 폴더에 저장됩니다."
+ "Pattern" = "패턴"
+ "Pattern alignment" = "패턴 정렬"
+ "Pattern scale" = "패턴 배율"
+@@ -1419,14 +1768,22 @@ status = "draft — needs native review"
+ "Pick color" = "색상 추출"
+ "Pick color (I)" = "색상 추출(I)"
+ "Pick one font family first" = "먼저 글꼴 패밀리를 하나 선택하세요"
++"Pick the frame to export" = "내보낼 프레임 선택"
++"Picked for grouping" = "그룹으로 묶을 항목으로 선택됨"
++"Piled" = "쌓아 놓기"
+ "Pin a property" = "속성 고정"
+ "Pinch" = "오므리기"
+ "Pixel grid" = "픽셀 그리드"
++"Pixel grid off" = "픽셀 그리드 끔"
++"Pixel grid on" = "픽셀 그리드 켬"
+ "Pixel preview 1x" = "픽셀 미리 보기 1x"
+ "Pixel preview 2x" = "픽셀 미리 보기 2x"
+ "Place a shape or frame (its tool chosen)" = "도형이나 프레임 배치(도구 선택 시)"
++"Place all" = "모두 배치"
+ "Place automatically" = "자동 배치"
+ "Place image" = "이미지 배치"
++"Plasma" = "플라스마"
++"Plays on this computer while the timer runs; others choose their own." = "타이머가 실행되는 동안 이 컴퓨터에서만 재생됩니다. 음악은 각자 고릅니다."
+ "Plugins" = "플러그인"
+ "Plugins run in FigCraft's sandbox, without files, network or clock. Install only plugins you trust." = "플러그인은 Figvisor 샌드박스에서 파일, 네트워크, 시계 없이 실행됨. 신뢰할 수 있는 플러그인만 설치하세요."
+ "Plus darker" = "더 어둡게"
+@@ -1458,10 +1815,13 @@ status = "draft — needs native review"
+ "Preview this flow" = "이 플로우 미리 보기"
+ "Preview this frame" = "이 프레임 미리 보기"
+ "Previous frame" = "이전 프레임"
++"Previous match" = "이전 일치 항목"
+ "Previous ready for dev" = "이전 개발 준비 완료"
+ "Progressive" = "점진적"
++"Projects" = "프로젝트"
+ "Properties" = "속성"
+ "Properties copied" = "속성 복사됨"
++"Proportional figures" = "비례폭 숫자"
+ "Prototype" = "프로토타입"
+ "Prototype preview" = "프로토타입 미리 보기"
+ "Prototype settings" = "프로토타입 설정"
+@@ -1472,29 +1832,45 @@ status = "draft — needs native review"
+ "Published version {v}" = "버전 {v} 게시됨"
+ "Published version {v} to the server" = "버전 {v}을(를) 서버에 게시함"
+ "Published version {v}: save the file so other files can use it" = "버전 {v} 게시됨: 다른 파일에서 사용할 수 있도록 파일을 저장하세요"
++"Published with the library, for agents in files that use it: {names}. A document whose name starts with . or _ stays out." = "라이브러리와 함께 게시되어 이 라이브러리를 사용하는 파일의 에이전트가 볼 수 있음: {names}. 이름이 .이나 _로 시작하는 문서는 제외됩니다."
+ "Published · {people}" = "게시됨 · {people}"
+ "Publishing with the server's key." = "서버 키로 게시함."
+ "Publishing…" = "게시하는 중…"
++"Purple" = "보라"
+ "Python" = "Python"
+ "Push" = "밀어내기"
+ "Push changes to main component" = "변경 사항을 메인 컴포넌트에 푸시"
+ "Put text on path" = "텍스트를 패스에 배치"
+ "Quality" = "품질"
+ "Question" = "질문"
++"Quit anyway" = "그래도 종료"
++"Quitting now loses the changes made to them since they were last saved." = "지금 종료하면 마지막으로 저장한 뒤 바뀐 폴더와 즐겨찾기 내용을 잃습니다."
+ "R" = "R"
+ "Radial" = "방사형"
+ "Radius" = "반경"
++"Rainbow sticker" = "무지개 스티커"
++"Rate" = "평가"
++"Rate {n} stars" = { other = "별점 {n}점 주기" }
++"Rated {average} out of 5" = "5점 만점에 {average}점"
++"Rated {name} {n} stars" = { other = "{name}에 별점 {n}점을 줌" }
++"Ratings aren't available: this server is older than this app." = "평점을 사용할 수 없음: 이 앱보다 오래된 서버입니다."
+ "Ratio" = "비율"
++"Reaching {name}…" = "{name}에 연결하는 중…"
++"Read-only access token" = "읽기 전용 액세스 토큰"
+ "Reading the library…" = "라이브러리를 읽는 중…"
+ "Ready for dev" = "개발 준비 완료"
++"Ready to export" = "내보낼 준비 완료"
+ "Real name" = "실명"
++"Receive signal" = "신호 받기"
+ "Recent" = "최근"
++"Recent colors" = "최근 색상"
+ "Recent files" = "최근 파일"
+ "Recents" = "최근 항목"
+ "Reopened {n} unsaved files from the app's last run: save them to keep them" = { other = "앱의 지난 실행에서 저장하지 않은 파일 {n}개를 다시 열었음: 유지하려면 저장하세요" }
+ "Rectangle" = "사각형"
+ "Rectangles" = "사각형"
+ "Red" = "빨강"
++"Redo the change on {page} first: this page's change can't come back before it." = "{page} 페이지의 변경부터 다시 실행하세요. 이 페이지의 변경을 먼저 되살릴 수 없습니다."
+ "Redraw layers while dragging" = "드래그하는 동안 레이어 다시 그리기"
+ "Redraw layers while dragging off: only the outline moves" = "드래그하는 동안 레이어 다시 그리기 끔: 윤곽선만 이동"
+ "Redraw layers while dragging on" = "드래그하는 동안 레이어 다시 그리기 켬"
+@@ -1510,9 +1886,15 @@ status = "draft — needs native review"
+ "Remove column" = "열 제거"
+ "Remove dev resource" = "개발 리소스 제거"
+ "Remove export setting" = "내보내기 설정 제거"
++"Remove from favorites" = "즐겨찾기에서 제거"
++"Remove from folder" = "폴더에서 제거"
++"Remove from group" = "그룹에서 제거"
++"Remove from projects" = "프로젝트에서 제거"
++"Remove from projects…" = "프로젝트에서 제거…"
+ "Remove from server" = "서버에서 제거"
+ "Remove from server…" = "서버에서 제거…"
+ "Remove guide" = "안내선 제거"
++"Remove image" = "이미지 제거"
+ "Remove interaction" = "인터랙션 제거"
+ "Remove keyframe" = "키프레임 제거"
+ "Remove library from this file" = "이 파일에서 라이브러리 제거"
+@@ -1529,8 +1911,11 @@ status = "draft — needs native review"
+ "Remove the else and its actions" = "\"그 외\"와 해당 액션 제거"
+ "Remove this condition and its actions" = "이 조건과 해당 액션 제거"
+ "Remove this file from the server? It can't be shared or opened from there again. Your copy stays open here." = "이 파일을 서버에서 제거할까요? 서버에서 다시 공유하거나 열 수 없게 됨. 내 사본은 여기 열린 채로 유지됨."
++"Remove token" = "토큰 제거"
+ "Remove {name} from session" = "{name} 님을 세션에서 제거"
++"Remove {name} from your projects?" = "프로젝트에서 {name} 항목을 제거할까요?"
+ "Remove {name} from {server}?" = "{name}을(를) {server}에서 제거할까요?"
++"Remove {n} files from your projects?" = { other = "프로젝트에서 파일 {n}개를 제거할까요?" }
+ "Removed" = "제거됨"
+ "Removed from the server" = "서버에서 제거됨"
+ "Removed since it was marked" = "표시된 뒤 제거됨"
+@@ -1544,11 +1929,16 @@ status = "draft — needs native review"
+ "Rename on the server" = "서버에서 이름 바꾸기"
+ "Rename on the server…" = "서버에서 이름 바꾸기…"
+ "Rename page" = "페이지 이름 바꾸기"
++"Rename slot" = "슬롯 이름 바꾸기"
++"Rename the layers from their content" = "콘텐츠에 맞게 레이어 이름 바꾸기"
+ "Rename to" = "새 이름"
++"Rename…" = "이름 바꾸기…"
+ "Replace all" = "모두 바꾸기"
++"Replace font" = "글꼴 바꾸기"
+ "Replace mixed export settings" = "혼합된 내보내기 설정 바꾸기"
+ "Replace with" = "바꿀 내용"
+ "Replace with a new interaction" = "새 인터랙션으로 바꾸기"
++"Replace…" = "바꾸기…"
+ "Reply" = "답글"
+ "Report" = "신고"
+ "Report this file…" = "이 파일 신고…"
+@@ -1578,13 +1968,19 @@ status = "draft — needs native review"
+ "Retrospective" = "회고"
+ "Results" = "결과"
+ "Resume" = "재개"
++"Return to instance" = "인스턴스로 돌아가기"
++"Reverse brush direction" = "브러시 방향 반전"
+ "Reverse the order" = "순서 뒤집기"
+ "Reversed triangle" = "역삼각형"
+ "Review and merge" = "검토 및 병합"
++"Rewrite in this tone" = "이 말투로 다시 쓰기"
++"Rewrite the selected copy in a {formality} tone and make it {length}. Keep what it says, and edit the text layers in place." = "선택한 문구를 {formality} 말투로, {length} 다시 써 주세요. 내용은 그대로 두고 텍스트 레이어를 제자리에서 편집하세요."
+ "Ribbon" = "리본"
+ "Right" = "오른쪽"
+ "Right side" = "오른쪽"
+ "Right side width" = "오른쪽 너비"
++"Rings" = "고리"
++"Rocket sticker" = "로켓 스티커"
+ "Rotate 90°" = "90° 회전"
+ "Rotate 90° right" = "오른쪽으로 90° 회전"
+ "Rotate to landscape" = "가로로 회전"
+@@ -1601,6 +1997,7 @@ status = "draft — needs native review"
+ "Rows" = "행"
+ "Rows {count}" = "행 {count}"
+ "Ruby" = "Ruby"
++"ruler guides past 10000 on one layer were skipped" = "한 레이어에서 10000개를 넘는 눈금자 안내선을 건너뜀"
+ "Rulers" = "눈금자"
+ "Rules appear under Annotations, in the Responsive category." = "규칙은 주석의 반응형 카테고리 아래에 표시됨."
+ "Run" = "실행"
+@@ -1609,6 +2006,7 @@ status = "draft — needs native review"
+ "SHA-256: {sha}…" = "SHA-256: {sha}…"
+ "Same as file ({profile})" = "파일과 동일({profile})"
+ "Same as layer" = "레이어와 동일"
++"same length" = "같은 길이"
+ "Saturation" = "채도"
+ "Save" = "저장"
+ "Save as" = "다른 이름으로 저장"
+@@ -1616,6 +2014,7 @@ status = "draft — needs native review"
+ "Save to version history…" = "버전 기록에 저장…"
+ "Save file" = "파일 저장"
+ "Save files automatically" = "파일 자동 저장"
++"Save token" = "토큰 저장"
+ "Save version  {key}" = "버전 저장  {key}"
+ "Saved" = "저장됨"
+ "Saved {name}" = "{name} 저장됨"
+@@ -1640,28 +2039,43 @@ status = "draft — needs native review"
+ "Use fonts installed on this computer…" = "이 컴퓨터에 설치된 글꼴 사용…"
+ "Search layers" = "레이어 검색"
+ "Search plugins" = "플러그인 검색"
++"Search shapes" = "도형 검색"
+ "Search shortcuts" = "단축키 검색"
++"Search stickers" = "스티커 검색"
+ "Section" = "섹션"
+ "Section color" = "섹션 색상"
+ "Sections" = "섹션"
++"See all {n} colors" = { other = "색상 {n}개 모두 보기" }
++"Select a document to export it as Markdown" = "Markdown으로 내보낼 문서를 선택하세요"
+ "Select a frame and add a starting point to present it as a flow." = "프레임을 선택하고 시작점을 추가하면 플로우로 프레젠테이션할 수 있음."
+ "Select a frame to preview it" = "프레임을 선택하면 미리 볼 수 있음"
+ "Select a layer to see its properties and code" = "레이어를 선택하면 속성과 코드가 표시됨"
+ "Select all" = "모두 선택"
+ "Select all with same" = "같은 항목 모두 선택"
++"Select conflicting variants" = "충돌하는 배리언트 선택"
+ "Select layer" = "레이어 선택"
+ "Select layers to apply the style to" = "스타일을 적용할 레이어를 선택하세요"
+ "Select layers with this color" = "이 색상의 레이어 선택"
++"Select one table, or stickies, to export as CSV" = "CSV로 내보낼 표 하나나 스티커 메모를 선택하세요"
+ "Select overlapping shapes" = "겹친 도형 선택"
+ "Select points to edit their position, radius and mirroring" = "점을 선택해 위치, 반경, 대칭 편집"
+ "Select slot" = "슬롯 선택"
++"Select the frame to animate from" = "애니메이션을 시작할 프레임을 선택하세요"
++"Select this component" = "이 컴포넌트 선택"
++"selected" = "선택됨"
++"Selected frame" = "선택한 프레임"
++"Selected frame as MP4 video" = "선택한 프레임(MP4 동영상)"
++"Selected frame as WebM video" = "선택한 프레임(WebM 동영상)"
+ "Selection" = "선택 항목"
+ "Selection box, {w} by {h} at {x}, {y}: arrows move it, Shift+arrows or {cmd}+arrows size it, Enter selects, Escape cancels" = "선택 상자, {w} × {h}, 위치 {x}, {y}: 화살표로 이동, Shift+화살표 또는 {cmd}+화살표로 크기 조정, Enter로 선택, Escape로 취소"
+ "Selection box: arrows move it, Shift+arrows or {cmd}+arrows size it, Enter selects, Escape cancels" = "선택 상자: 화살표로 이동, Shift+화살표 또는 {cmd}+화살표로 크기 조정, Enter로 선택, Escape로 취소"
+ "Selection colors" = "선택 항목 색상"
+ "Send backward" = "뒤로 보내기"
+ "Send report" = "신고 보내기"
++"Send signal" = "신호 보내기"
+ "Send to back" = "맨 뒤로 보내기"
++"sends to and reads from the web ({methods}): {hosts}" = "웹에 보내고 읽음({methods}): {hosts}"
++"Server" = "서버"
+ "Server address" = "서버 주소"
+ "Server address (ws://host:47900/)" = "서버 주소(ws://host:47900/)"
+ "Server for online sharing" = "온라인 공유용 서버"
+@@ -1673,11 +2087,13 @@ status = "draft — needs native review"
+ "Set variable mode" = "변수 모드 설정"
+ "Set variable {name}" = "변수 {name} 설정"
+ "Set {name} to {value}" = "{name}을(를) {value}(으)로 설정"
++"Shader" = "셰이더"
+ "Shadows" = "어두운 영역"
+ "Shape" = "도형"
+ "Shape builder" = "도형 빌더"
+ "Shape tools" = "도형 도구"
+ "Shapes" = "도형"
++"Shapes with text go on boards. Open a board to place them." = "텍스트가 있는 도형은 보드에 놓을 수 있습니다. 배치하려면 보드를 여세요."
+ "Share" = "공유"
+ "Share this file" = "이 파일 공유"
+ "Share: live session, export" = "공유: 라이브 세션, 내보내기"
+@@ -1688,6 +2104,7 @@ status = "draft — needs native review"
+ "Sharing on your network · {people}" = "내 네트워크에서 공유 중 · {people}"
+ "Sharing online · {people}" = "온라인으로 공유 중 · {people}"
+ "Sharing stopped: the file stays on the server, open only to you" = "공유 중지됨: 파일은 서버에 남으며 나만 열 수 있음"
++"shorter than it is now" = "지금보다 짧게"
+ "Show" = "표시"
+ "Show as grid" = "그리드로 보기"
+ "Show as list" = "목록으로 보기"
+@@ -1697,23 +2114,33 @@ status = "draft — needs native review"
+ "Show device frame" = "기기 프레임 표시"
+ "Show dimensions on objects" = "개체에 치수 표시"
+ "Show hotspot hints" = "핫스팟 힌트 표시"
++"Show in its library" = "라이브러리에서 보기"
++"Show mask" = "마스크 표시"
+ "The bars are hidden. {shortcut} shows them again" = "막대가 숨겨짐. {shortcut}을(를) 누르면 다시 표시됨"
+ "The prototype is presented in a tab: this app can't open another window here" = "프로토타입이 탭에서 표시됨: 여기서는 이 앱이 다른 창을 열 수 없음"
+ "The presentation ended: this app can't open another window here" = "프레젠테이션이 끝남: 여기서는 이 앱이 다른 창을 열 수 없음"
+ "Show only this on the canvas" = "캔버스에 이것만 표시"
+ "Show open" = "미해결 표시"
+ "Show section contents" = "섹션 콘텐츠 표시"
++"Show the level's choice and where colors pass on the color area" = "등급 선택과 기준을 통과하는 색상 영역 표시"
++"Show this file read-only in another page; it follows every edit" = "이 파일을 다른 페이지에 읽기 전용으로 표시함. 편집한 내용이 바로 반영됨"
+ "Show this layer" = "이 레이어 표시"
+ "Show usage" = "사용 현황 표시"
+ "Show version history" = "버전 기록 보기"
+ "Show/Hide" = "표시/숨기기"
+ "Show/Hide UI" = "UI 표시/숨기기"
++"Shown in {family}" = "{family} 글꼴로 표시됨"
+ "Side by side" = "나란히 보기"
+ "Sidebar" = "사이드바"
+ "Sidebar becomes a drawer below 768 px" = "768px 미만에서 사이드바가 서랍으로 바뀜"
++"Silent in the browser" = "브라우저에서는 소리가 나지 않음"
++"Silent in this build" = "이 빌드에서는 소리가 나지 않음"
++"Silent: no sound output" = "소리가 나지 않음: 소리 출력 장치 없음"
++"Simplify" = "단순화"
+ "Simplify stroke" = "선 단순화"
+ "Size" = "크기"
+ "Size jitter" = "크기 지터"
++"Sketch file" = "Sketch 파일"
+ "Skip ink" = "디센더 건너뛰기"
+ "Slashed zero" = "사선 있는 0"
+ "Slice" = "슬라이스"
+@@ -1725,13 +2152,21 @@ status = "draft — needs native review"
+ "Small capitals" = "작은 대문자"
+ "Small caps" = "작은 대문자"
+ "Smart animate" = "스마트 애니메이트"
++"Smile sticker" = "미소 스티커"
++"Smoothing" = "매끄러움"
++"Snap to geometry off" = "지오메트리에 맞추기 끔"
++"Snap to geometry on" = "지오메트리에 맞추기 켬"
++"Snap to objects off" = "개체에 맞추기 끔"
++"Snap to objects on" = "개체에 맞추기 켬"
+ "Snap to pixel grid" = "픽셀 그리드에 맞춤"
+ "Snap to pixel grid off" = "픽셀 그리드에 맞추기 끔"
+ "Snap to pixel grid on" = "픽셀 그리드에 맞추기 켬"
+ "Social media" = "소셜 미디어"
+ "Soft light" = "소프트 라이트"
+ "Solid" = "실선"
++"Some text keeps its style: {why}" = "일부 텍스트의 스타일은 그대로임: {why}"
+ "Some variants have the same property values: give each one a unique combination" = "일부 배리언트의 속성 값이 같음: 각각 고유한 조합을 지정하세요"
++"Something is missing at the end" = "끝에 빠진 것이 있음"
+ "Sort" = "정렬"
+ "Sort A to Z" = "A→Z 정렬"
+ "Sort Z to A" = "Z→A 정렬"
+@@ -1769,10 +2204,13 @@ status = "draft — needs native review"
+ "Summing junction" = "합산 접점"
+ "Or" = "또는"
+ "Splay" = "펼침"
++"Split vector" = "벡터 나누기"
+ "Spotlight me" = "나를 스포트라이트"
+ "Spread" = "확산"
++"Spread into a grid" = "격자로 펼치기"
+ "Square" = "정사각형"
+ "SQL" = "SQL"
++"Stack" = "스택"
+ "Stamp" = "스탬프"
+ "Stamps" = "스탬프"
+ "Board: stamp and emote wheel (let go over one; a tap keeps it open)" = "보드: 스탬프와 이모트 휠(원하는 항목 위에서 놓기, 탭하면 열린 상태 유지)"
+@@ -1800,13 +2238,16 @@ status = "draft — needs native review"
+ "Start sharing" = "공유 시작"
+ "Start vote" = "투표 시작"
+ "Starting to share…" = "공유를 시작하는 중…"
++"State" = "상태"
+ "Status" = "상태"
++"Stickies or table as CSV" = "스티커 메모나 표를 CSV로"
+ "Sticky" = "고정"
+ "Sticky note" = "스티커 메모"
+ "Sticky note colors" = "스티커 메모 색상"
+ "Sticky notes" = "스티커 메모"
+ "Sticky notes, shapes and connectors" = "스티커 메모, 도형, 커넥터"
+ "Stop" = "중지"
++"Stop following" = "따라가기 중지"
+ "Stop following {name}" = "{name} 따라가기 중지"
+ "Stop session" = "세션 중지"
+ "Stop sharing" = "공유 중지"
+@@ -1830,12 +2271,15 @@ status = "draft — needs native review"
+ "Stylistic set 3" = "스타일 세트 3"
+ "Stylistic set 4" = "스타일 세트 4"
+ "Stylistic set 5" = "스타일 세트 5"
++"Stylistic set {n}" = "스타일 세트 {n}"
+ "Subscript" = "아래 첨자"
+ "Subtract" = "빼기"
+ "Subtracts" = "빼기"
+ "Suffix" = "접미사"
++"Sun sticker" = "해 스티커"
+ "Superscript" = "위 첨자"
+ "Suspend snapping while dragging" = "드래그하는 동안 맞춤 일시 중지"
++"SVG exceeds the {bytes}-byte import limit" = "SVG가 가져오기 한도 {bytes}바이트를 넘음"
+ "Swap instance" = "인스턴스 교체"
+ "Swap library: use another library's assets of the same names" = "라이브러리 교체: 다른 라이브러리의 같은 이름 에셋 사용"
+ "Swap orientation" = "방향 바꾸기"
+@@ -1845,8 +2289,10 @@ status = "draft — needs native review"
+ "Swapped instance" = "교체된 인스턴스"
+ "Swapped {n} assets" = { other = "에셋 {n}개 교체함" }
+ "Swapped {n} assets; {missed} had no match and still use the old library" = { other = "에셋 {n}개 교체함. {missed}개는 일치 항목이 없어 이전 라이브러리를 계속 사용함" }
++"Swashes" = "스와시"
+ "Sweep" = "범위"
+ "Swift" = "Swift"
++"Swirl" = "소용돌이"
+ "System" = "시스템"
+ "Tab / Shift+Tab" = "Tab / Shift+Tab"
+ "Table" = "표"
+@@ -1875,19 +2321,49 @@ status = "draft — needs native review"
+ "Text tools" = "텍스트 도구"
+ "Texts" = "텍스트"
+ "Texture" = "텍스처"
++"That's a single dot. Draw the icon's shape to find icons like it." = "점 하나뿐입니다. 비슷한 아이콘을 찾으려면 아이콘 모양을 그리세요."
++"The access token contains invalid characters." = "액세스 토큰에 잘못된 문자가 있습니다."
++"The access token could not be saved in the settings folder." = "액세스 토큰을 설정 폴더에 저장할 수 없습니다."
++"The assets changed since this list was made: check it and click Export again." = "이 목록을 만든 뒤 에셋이 변경되었습니다. 확인한 다음 내보내기를 다시 클릭하세요."
+ "The canvas previews colors in sRGB; PNG, JPG and WebP exports that use the file's profile are tagged Display P3." = "캔버스는 sRGB로 색상을 미리 보여 줌. 파일의 프로필로 내보낸 PNG, JPG, WebP 파일에는 Display P3 태그가 붙음."
++"the connected model's context window is too small to rename these layers" = "연결된 모델의 컨텍스트 창이 너무 작아 이 레이어들의 이름을 바꿀 수 없음"
++"The destination changed. Saved {n} appearances for subsequent pastes." = "붙여넣을 위치가 바뀌었습니다. 이후 붙여넣기용으로 모양 {n}개를 저장했습니다."
++"The drawing can't be read. Clear it and draw again." = "그림을 읽을 수 없습니다. 지우고 다시 그리세요."
++"The drawing has too many points. Clear it and draw again." = "그림에 점이 너무 많습니다. 지우고 다시 그리세요."
++"The embedded file isn't open any more." = "포함된 파일이 더 이상 열려 있지 않습니다."
++"The exported file can't hold everything in this document yet. The notes list what was left out or changed in it; this document is unchanged." = "내보낸 파일에 이 문서의 모든 내용을 담을 수는 없습니다. 제외되거나 변경된 내용은 참고 사항에 나와 있습니다. 이 문서는 변경되지 않습니다."
+ "The file is deleted from the server: nobody can open or join it from there again, and this can't be undone. Copies that are open stay with whoever has them." = "파일이 서버에서 삭제됨: 누구도 서버에서 다시 열거나 참여할 수 없으며 되돌릴 수 없음. 열려 있는 사본은 각자에게 남음."
+ "The file now holds another library" = "이 파일은 이제 다른 라이브러리를 담고 있음"
+ "The file now holds another library (\"{name}\")" = "이 파일은 이제 다른 라이브러리(\"{name}\")를 담고 있음"
++"The file to export was closed" = "내보낼 파일이 닫힘"
+ "The files you shared or published online from this computer. They stay on their server until you remove them." = "이 컴퓨터에서 온라인으로 공유하거나 게시한 파일. 제거할 때까지 서버에 남음."
++"The GIF export stopped before it finished" = "GIF 내보내기가 끝나기 전에 중단됨"
+ "The link carries the session's secret: share it only with people you invite." = "링크에는 세션의 비밀 정보가 담겨 있음: 초대할 사람과만 공유하세요."
++"The model gave no names for these layers." = "모델이 이 레이어들의 이름을 정하지 못했습니다."
++"the model's answer held no SVG drawing" = "모델의 답변에 SVG 그림이 없음"
++"the model's answer left out some of the layers; nothing was renamed" = "모델의 답변에 일부 레이어가 빠져 있어 이름을 하나도 바꾸지 않음"
+ "The name in your online files and on the server. The document inside keeps its own name." = "온라인 파일 목록과 서버에 표시되는 이름. 안에 있는 문서의 이름은 그대로 유지됨."
++"The paste destination changed while loading images. Paste again in the intended file." = "이미지를 불러오는 동안 붙여넣을 위치가 바뀌었습니다. 원하는 파일에서 다시 붙여넣으세요."
++"the request stopped unexpectedly" = "요청이 예기치 않게 중단됨"
++"The saved token could not be removed." = "저장된 토큰을 제거할 수 없습니다."
++"The selected characters have no fill" = "선택한 문자에 채우기가 없음"
++"The selected frame alone, at its own size, every frame of the timeline at its frame rate" = "선택한 프레임만 원래 크기로, 타임라인의 모든 프레임을 원래 프레임 속도로 내보냄"
++"The selected frame's animation" = "선택한 프레임의 애니메이션"
++"The selected table's cells, or a row per selected sticky with its text, colour, author and stamps" = "선택한 표의 셀, 또는 선택한 스티커 메모마다 한 행씩 텍스트, 색상, 작성자, 스탬프"
+ "The selection uses several text styles: click to apply one" = "선택 항목에 여러 텍스트 스타일이 사용됨: 클릭해 하나를 적용"
++"The selection's data" = "선택 항목의 데이터"
+ "The server deletes this file if nobody opens it before {date}." = "{date} 전에 아무도 열지 않으면 서버가 이 파일을 삭제함."
++"The shader code is nested too deeply" = "셰이더 코드의 중첩이 너무 깊음"
++"The source SVG matcher could not start." = "원본 SVG를 맞추는 작업을 시작할 수 없습니다."
++"The track keeps its place and timing here, and plays with the preview in the desktop app on Windows and macOS." = "이 트랙의 위치와 타이밍은 여기서 유지되며, Windows와 macOS 데스크톱 앱에서 미리 볼 때 재생됩니다."
++"The video export stopped before it finished" = "동영상 내보내기가 끝나기 전에 중단됨"
+ "The whole file" = "파일 전체"
+ "Theme" = "테마"
++"There is no sound output here: the timer runs without music." = "이 컴퓨터에 소리 출력 장치가 없어 타이머가 음악 없이 실행됩니다."
+ "There's no destination for that action" = "해당 액션의 대상이 없음"
++"These codes and links stop working on {date}." = "이 코드와 링크는 {date}에 만료됩니다."
+ "Thickness" = "두께"
++"This address names no file to show." = "이 주소에는 표시할 파일이 지정되어 있지 않습니다."
+ "This branch can't be reviewed: {e}" = "이 브랜치를 검토할 수 없음: {e}"
+ "This branch was merged or archived." = "이 브랜치는 병합 또는 보관되었음."
+ "This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the image to PNG or JPEG." = "이 컴퓨터에서 이 AVIF 이미지를 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 AV1 Video Extension을 설치하거나, Gitpervisor에서 FFmpeg를 받고 Figvisor를 다시 시작하세요. 이미지를 PNG 또는 JPEG로 변환해도 됩니다."
+@@ -1900,23 +2376,29 @@ status = "draft — needs native review"
+ "This condition is edited as an expression" = "이 조건은 수식으로 편집됨"
+ "This file" = "이 파일"
+ "This file is on {server}, open only to you. Share it to let others in with a new code." = "이 파일은 {server}에 있으며 나만 열 수 있음. 공유하면 다른 사람들이 새 코드로 참여할 수 있음."
++"This folder is empty" = "빈 폴더임"
+ "This frame is new on the branch." = "이 프레임은 브랜치에서 새로 만들어졌음."
+ "This frame isn't on the branch." = "이 프레임은 브랜치에 없음."
+ "This image is too large to open." = "이미지가 너무 커서 열 수 없습니다."
+ "This link opens a website outside the prototype:" = "이 링크는 프로토타입 밖의 웹사이트를 엶:"
+ "This link opens your mail app to write a message:" = "이 링크는 메일 앱을 열어 메시지를 작성함:"
++"This list is from an earlier session: ask again to export these assets." = "이전 세션에서 만든 목록입니다. 이 에셋을 내보내려면 다시 요청하세요."
++"This page's animation" = "이 페이지의 애니메이션"
+ "This server doesn't count detached instances" = "이 서버는 분리된 인스턴스를 집계하지 않음"
+ "This server is open to the public: no key needed." = "이 서버는 누구에게나 열려 있음: 키가 필요 없음."
+ "This server needs its key: add ?key=… to the address (`figcraft-server key` prints it on the server's machine)." = "이 서버는 키가 필요함: 주소에 ?key=…를 추가하세요(서버 컴퓨터에서 `figcraft-server key`로 확인)."
+ "This server takes files only with its key: see Advanced." = "이 서버는 키가 있어야만 파일을 받음: 고급을 참고하세요."
++"This shader takes more than {max} steps for every pixel: make it simpler" = "이 셰이더는 픽셀마다 {max}단계 넘게 계산함: 더 단순하게 만드세요"
+ "Thumbs up" = "좋아요"
+ "This version can't be read." = "이 버전을 읽을 수 없습니다."
+ "This version doesn't have it: all of it is new." = "이 버전에는 없습니다. 모두 새 항목입니다."
++"This version enables other team libraries than the one installed." = "이 버전은 설치된 버전과 다른 팀 라이브러리를 활성화합니다."
+ "Tidy up" = "정돈"
+ "Select a row, a column or a full grid of three or more layers, outside an auto layout flow" = "자동 레이아웃 흐름 밖에 있는 레이어 3개 이상으로 이루어진 행, 열 또는 전체 그리드를 선택하세요"
+ "Tile" = "타일"
+ "Tile type" = "타일 유형"
+ "Timer" = "타이머"
++"Timer music" = "타이머 음악"
+ "Tint" = "색조 보정"
+ "Title" = "제목"
+ "Title case" = "제목 대소문자"
+@@ -1925,6 +2407,7 @@ status = "draft — needs native review"
+ "Toggle" = "전환"
+ "Toggle light/dark theme" = "라이트/다크 테마 전환"
+ "Toggle visibility" = "표시 여부 전환"
++"Tone: {formality}, {length}" = "말투: {formality}, {length}"
+ "Tools" = "도구"
+ "Top" = "위쪽"
+ "Top & bottom" = "위쪽 및 아래쪽"
+@@ -1939,21 +2422,31 @@ status = "draft — needs native review"
+ "Truncate text" = "텍스트 자르기"
+ "Truncate with an ellipsis" = "줄임표로 자르기"
+ "Try again" = "다시 시도"
++"Try another filter, or show all types." = "다른 필터를 사용하거나 모든 유형을 표시해 보세요."
+ "Try another search or filter." = "다른 검색어나 필터를 사용해 보세요."
+ "Two digits" = "두 자리"
++"Two parameters are named `{name}`" = "`{name}`(이)라는 매개변수가 두 개임"
+ "Type" = "유형"
+ "Type settings" = "문자 설정"
++"Type shader code" = "셰이더 코드를 입력하세요"
+ "TypeScript" = "TypeScript"
+ "Type the join code you were given, or paste an invite link." = "받은 참여 코드를 입력하거나 초대 링크를 붙여 넣으세요."
+ "Typography" = "타이포그래피"
++"UML activity and state" = "UML 활동 및 상태"
+ "Underline" = "밑줄"
+ "Undo takes back only your own changes; what others changed since stays." = "실행 취소는 내 변경 사항만 되돌림. 그 뒤 다른 사람이 변경한 내용은 유지됨."
++"Undo the later change on {page} first: this page's change can't go before it." = "{page} 페이지의 나중 변경부터 실행 취소하세요. 이 페이지의 변경을 먼저 취소할 수 없습니다."
++"Unexpected ): there's no ( to close" = "예상치 못한 ): 짝이 되는 (가 없음"
++"Unexpected {char}" = "예상치 못한 {char}"
++"Unfold group" = "그룹 펼치기"
++"Unfold {n} topics" = { other = "주제 {n}개 펼치기" }
+ "Ungroup" = "그룹 해제"
+ "Uniform" = "균일"
+ "Union" = "합치기"
+ "Unions" = "합치기"
+ "Unknown — treated as sRGB" = "알 수 없음 — sRGB로 처리"
+ "Unlock all" = "모두 잠금 해제"
++"Unmute music" = "음악 음소거 해제"
+ "Unread" = "읽지 않음"
+ "Unresolve" = "미해결로 되돌리기"
+ "Unsaved changes" = "저장되지 않은 변경 사항"
+@@ -1961,6 +2454,7 @@ status = "draft — needs native review"
+ "Unsaved changes were not kept. Reload the page to start again." = "저장하지 않은 변경 사항이 유지되지 않음. 다시 시작하려면 페이지를 새로 고침하세요."
+ "Unsaved files can't be kept on this computer right now: quitting asks to save them." = "지금은 저장하지 않은 파일을 이 컴퓨터에 유지할 수 없음: 종료할 때 저장 여부를 물음."
+ "Up" = "위"
++"Upbeat" = "경쾌함"
+ "Update check is not supported in the web browser." = "웹 브라우저에서는 업데이트 확인을 지원하지 않음."
+ "Update" = "업데이트"
+ "Update from main" = "메인에서 업데이트"
+@@ -1973,18 +2467,29 @@ status = "draft — needs native review"
+ "FigCraft tried {apis}, then again with lower requirements on the power-saving GPU. Updating the graphics driver often helps." = "Figvisor에서 {apis}을(를) 시도한 뒤 저전력 GPU에서 요구 사항을 낮춰 다시 시도했습니다. 그래픽 드라이버를 업데이트하면 해결되는 경우가 많습니다."
+ "Uploads this file to a FigCraft server and keeps this tab in sync with it. You get a link to edit and a link to view." = "이 파일을 FigCraft 서버에 업로드하고 이 탭을 동기화된 상태로 유지함. 편집 링크와 보기 링크가 생성됨."
+ "Uppercase" = "대문자"
++"Use **bold**, *italics*, 1. numbered lists and [links](https://…)" = "**굵게**, *기울임*, 1. 번호 목록, [링크](https://…)를 사용할 수 있음"
+ "Use a fixed value" = "고정 값 사용"
+ "Use an expression, e.g. count + 1" = "수식 사용(예: count + 1)"
+ "Use as mask" = "마스크로 사용"
++"Use at most {max} `let` names" = "`let` 이름은 최대 {max}개까지 사용할 수 있음"
++"Use at most {max} parameters" = "매개변수는 최대 {max}개까지 사용할 수 있음"
+ "Use auto layout" = "자동 레이아웃 사용"
+ "Use number keys for opacity" = "숫자 키로 불투명도 변경"
+ "Use the .figcraft or .fig extension." = ".figcraft 또는 .fig 확장자를 사용하세요."
+ "Use the layer's fill" = "레이어의 채우기 사용"
++"Use the other window's" = "다른 창의 내용 사용"
++"Used by {names}" = "사용되는 곳: {names}"
+ "Used in {files} · {instances}" = "{files}에서 사용 · {instances}"
++"User" = "사용자"
+ "Username" = "사용자 이름"
++"Uses no components, and none use it" = "서로 사용하는 컴포넌트가 없음"
++"Uses {names}" = "사용하는 항목: {names}"
+ "Value" = "값"
++"Values bound to a variable or style: {n}" = "변수나 스타일에 연결한 값: {n}개"
+ "Variable" = "변수"
+ "Variable collections" = "변수 컬렉션"
++"Variable fonts" = "가변 글꼴"
++"Variable in {collection}" = "{collection}의 변수"
+ "Variable modes" = "변수 모드"
+ "Variable width" = "가변 너비"
+ "Variables" = "변수"
+@@ -1993,20 +2498,34 @@ status = "draft — needs native review"
+ "Variant" = "배리언트"
+ "Variant (creates a component set)" = "배리언트(컴포넌트 세트 생성)"
+ "Vector" = "벡터"
++"Vector placed, but not all of the drawing came in: {notes}" = "벡터가 배치되었지만 그림의 일부를 가져오지 못함: {notes}"
++"Vector placed: select a shape inside it and press Enter to edit its points." = "벡터 배치됨: 안의 도형을 선택하고 Enter를 누르면 점을 편집할 수 있습니다."
+ "Vectors" = "벡터"
+ "Version" = "버전"
+ "Version history" = "버전 기록"
+ "Version {version}" = "버전 {version}"
+ "Version {version} is available." = "버전 {version}을(를) 사용할 수 있음."
+ "Version {version} is available. It asks for other permissions." = "버전 {version}을(를) 사용할 수 있음. 다른 권한을 요청함."
++"Version {version} is available. It enables other team libraries." = "버전 {version} 사용 가능. 다른 팀 라이브러리를 활성화합니다."
+ "Version {v} · {components} · {styles} · {variables}" = "버전 {v} · {components} · {styles} · {variables}"
+ "Vertical" = "세로"
+ "Vertical align" = "세로 정렬"
++"Vertical center" = "세로 가운데"
+ "Vertical hex" = "세로 육각형"
+ "Vertical padding" = "세로 패딩"
+ "Vertical spacing" = "세로 간격"
+ "Vertical trim" = "세로 여백 자르기"
++"very casual" = "매우 편안한"
++"very concise" = "매우 간결한"
++"very expanded" = "매우 자세한"
++"very formal" = "매우 격식 있는"
++"video actions with an unknown mediaAction were skipped" = "알 수 없는 mediaAction이 있는 동영상 액션을 건너뜀"
++"Video position" = "동영상 위치"
++"video skip actions without a valid amountToSkip were skipped" = "유효한 amountToSkip이 없는 동영상 건너뛰기 액션을 건너뜀"
++"video skip-to actions without a valid newTimestamp were skipped" = "유효한 newTimestamp가 없는 동영상 시점 이동 액션을 건너뜀"
++"video triggers and actions on layers without a video fill were imported, but play nothing until the layer has one" = "동영상 채우기가 없는 레이어의 동영상 트리거와 액션을 가져왔지만, 레이어에 동영상 채우기를 추가하기 전에는 아무것도 재생되지 않음"
+ "View" = "보기"
++"View documentation" = "문서 보기"
+ "View link" = "보기 링크"
+ "View link copied" = "보기 링크 복사됨"
+ "View only" = "보기 전용"
+@@ -2019,36 +2538,48 @@ status = "draft — needs native review"
+ "Vivid" = "선명하게"
+ "Votes per person" = "1인당 투표 수"
+ "Voting session" = "투표 세션"
++"Waiting for the edit to finish…" = "편집이 끝나기를 기다리는 중…"
+ "WGPU_BACKEND is set and names the graphics API to use; unsetting it lets FigCraft choose." = "WGPU_BACKEND가 설정되어 사용할 그래픽 API를 지정하고 있습니다. 설정을 해제하면 Figvisor가 선택합니다."
+ "Warm" = "따뜻하게"
+ "Washi tape" = "와시 테이프"
+ "Washi tape patterns" = "와시 테이프 패턴"
+ "Watch" = "시계"
++"Watch face" = "워치 페이스"
++"Waves" = "물결"
+ "Wavy" = "물결선"
+ "Web" = "웹"
++"Web page" = "웹 페이지"
+ "WebSocket URL" = "WebSocket URL"
+ "WebSocket URL copied" = "WebSocket URL 복사됨"
+ "Wedge" = "쐐기"
+ "Weekly planner" = "주간 계획표"
+ "Weight" = "굵기"
+ "What changed since a saved version" = "저장된 버전 이후 변경된 내용"
++"What changed since it was marked completed" = "완료됨으로 표시된 뒤 변경된 내용"
+ "What changed since it was marked ready for dev" = "개발 준비 완료로 표시된 뒤 변경된 내용"
++"What changed since the last saved version?" = "마지막으로 저장한 버전 이후 무엇이 바뀌었어?"
++"What do you want to know?" = "무엇을 알고 싶으세요?"
+ "What is wrong with this file? The server's operator gets your report." = "이 파일에 어떤 문제가 있나요? 신고는 서버 운영자에게 전달됨."
+ "What it's for" = "용도"
+ "What this changed from isn't known: it changed before FigCraft kept a copy of ready-for-dev frames. Resolve the change (or mark it ready again) to compare from now on." = "무엇에서 바뀌었는지 알 수 없음: Figvisor가 개발 준비 완료 프레임의 사본을 보관하기 전에 변경됨. 변경을 해결(또는 다시 준비 완료로 표시)하면 이후부터 비교함."
++"When marked completed" = "완료됨으로 표시한 시점"
+ "When marked ready" = "준비 완료로 표시한 시점"
++"Which icons and images in the selection can I export?" = "선택 항목에서 내보낼 수 있는 아이콘과 이미지는 뭐야?"
+ "While editing text: next or previous text layer" = "텍스트 편집 중: 다음 또는 이전 텍스트 레이어"
+ "While hovering" = "마우스를 올린 동안"
+ "While pressing" = "누르는 동안"
+ "White" = "흰색"
+ "Who runs it, its terms and how long it keeps files" = "운영자, 약관, 파일 보관 기간"
++"Whole file" = "전체 파일"
+ "Whole screen" = "전체 화면"
+ "Why it changed" = "변경 이유"
+ "Widgets" = "위젯"
+ "Width" = "너비"
+ "Width point" = "너비 점"
+ "Width profile" = "너비 프로필"
++"Wiggle" = "흔들림"
+ "With the layers' export settings" = "레이어의 내보내기 설정으로"
++"Without a match: {count}" = "일치하는 레이어 없음: {count}개"
+ "Wrap" = "줄 바꿈"
+ "Wrap in new section" = "새 섹션으로 감싸기"
+ "Yellow" = "노랑"
+@@ -2056,9 +2587,18 @@ status = "draft — needs native review"
+ "You" = "나"
+ "You edited the file while the agent worked, so Undo answer is off for this turn; use Edit › Undo." = "에이전트가 작업하는 동안 파일을 편집해서 이번 턴에는 답변 실행 취소를 쓸 수 없음. 편집 › 실행 취소를 사용하세요."
+ "You'll get the shared file as a new tab and edit it together." = "공유된 파일이 새 탭으로 열리고 함께 편집하게 됨."
++"You're spotlighting: others are asked to follow your view" = "스포트라이트 중: 다른 사람에게 내 보기를 따라오도록 요청함"
+ "Your copy of the file stays open" = "내 파일 사본은 열린 상태로 유지됨"
+ "Your copy stays open; the file stays on the server" = "내 사본은 열린 채로 유지됨. 파일은 서버에 남음"
++"Your folders and favorites are saved again" = "폴더와 즐겨찾기가 다시 저장됩니다"
++"Your folders and favorites couldn't be read and start empty; no file was deleted (the damaged file is kept at {path})" = "폴더와 즐겨찾기를 읽을 수 없어 빈 상태로 시작합니다. 삭제된 파일은 없습니다(손상된 파일은 {path}에 보관됨)"
++"Your folders and favorites couldn't be read, so changes to them won't be saved: {error}" = "폴더와 즐겨찾기를 읽을 수 없어 변경 사항이 저장되지 않음: {error}"
++"Your folders and favorites couldn't be saved: {error}" = "폴더와 즐겨찾기를 저장할 수 없음: {error}"
++"Your folders and favorites were restored from their last good copy (the damaged file is kept at {path})" = "폴더와 즐겨찾기를 마지막 정상 사본에서 복원했습니다(손상된 파일은 {path}에 보관됨)"
++"Your folders had {n} broken references: they were repaired (the original file is kept at {path})" = { other = "폴더에 깨진 참조 {n}개가 있어 복구했습니다(원본 파일은 {path}에 보관됨)" }
++"Your folders had {n} broken references: they were repaired, but the original file couldn't be kept aside, so changes won't be saved: {error}" = { other = "폴더에 깨진 참조 {n}개가 있어 복구했지만, 원본 파일을 따로 보관할 수 없어 변경 사항이 저장되지 않음: {error}" }
+ "Your name" = "내 이름"
++"Your rating:" = "내 평가:"
+ "Your system asks for reduced motion: animations stay off." = "시스템에서 동작 줄이기를 요청하므로 애니메이션이 꺼져 있음."
+ "Your unsaved files were too large for the browser to keep." = "저장하지 않은 파일이 너무 커서 브라우저에 보관할 수 없었음."
+ "Z" = "Z"
+@@ -2074,6 +2614,9 @@ status = "draft — needs native review"
+ "Zoom to selection" = "선택 항목으로 확대/축소"
+ "Zoom tool: click to zoom in, drag an area" = "확대/축소 도구: 클릭해 확대, 영역을 드래그"
+ "Zoom tool: zoom out" = "확대/축소 도구: 축소"
++"{average} ({n} ratings)" = { other = "{average}(평가 {n}개)" }
++"{category} (automatic)" = "{category}(자동)"
++"{family} stays in {why}" = "{family} 글꼴이 다음에 남아 있음: {why}"
+ "and {n} more" = { other = "외 {n}개" }
+ "an unknown version" = "알 수 없는 버전"
+ "bleed marks" = "도련 표시"
+@@ -2220,10 +2763,14 @@ status = "draft — needs native review"
+ "very long text was cut to 1,048,576 characters" = "매우 긴 텍스트를 1,048,576자로 잘랐음"
+ "very long vector paths were skipped" = "매우 긴 벡터 경로를 건너뜀"
+ "{instances} in {files}" = "{files}의 {instances}"
++"{key} release" = "{key} 떼기"
++"{kind} · {duration} ms · delay {delay} ms · {easing}" = "{kind} · {duration}ms · 지연 {delay}ms · {easing}"
+ "{label}, branches and version history" = "{label}, 브랜치와 버전 기록"
+ "{language}: draft translation, waiting for a native speaker's review." = "{language}: 초안 번역, 원어민 검토 대기 중."
+ "{length} bleed" = "도련 {length}"
++"{level} needs {needed}:1" = "{level}에는 {needed}:1이 필요함"
+ "{name}\nClick to apply to the selection" = "{name}\n클릭해 선택 항목에 적용"
++"{name}\nClick to place it in the middle of the view, or drag it onto the board." = "{name}\n클릭하면 보기 가운데에 배치됩니다. 보드로 드래그해도 됩니다."
+ "{name}\nDrag onto the canvas, or click to place in the middle of the view.\nHold Alt (Option) while dropping onto an instance to swap it." = "{name}\n캔버스로 드래그하거나 클릭해 보기 가운데에 배치하세요.\n인스턴스 위에 놓을 때 Alt(Option)를 누르고 있으면 교체됨."
+ "{name} (from {library})" = "{name}({library}에서)"
+ "{name} (you)" = "{name}(나)"
+@@ -2232,8 +2779,11 @@ status = "draft — needs native review"
+ "{name} cleared from the list" = "{name}을(를) 목록에서 지움"
+ "{name} from {path}" = "{path}의 {name}"
+ "{name} is forgotten on this computer; the file stays on {server}" = "{name}의 기록을 이 컴퓨터에서 지움. 파일은 {server}에 남음"
++"{name} is not a variables JSON or design tokens file." = "{name} 파일은 변수 JSON이나 디자인 토큰 파일이 아닙니다."
+ "{name} is on the server." = "{name}이(가) 서버에 있음."
+ "{name} is spotlighting" = "{name} 님이 스포트라이트 중"
++"{name} is too large to be a variables file (over 256 MB)." = "{name} 파일은 너무 커서 변수 파일로 볼 수 없습니다(256 MB 초과)."
++"{name} is too large to import as a table (over {mb} MB)." = "{name} 파일은 너무 커서 표로 가져올 수 없습니다({mb} MB 초과)."
+ "{name} is too large to open in the browser (over 512 MB)." = "{name}은(는) 너무 커서 브라우저에서 열 수 없습니다(512MB 초과)."
+ "{name} was removed from the server" = "{name}을(를) 서버에서 제거함"
+ "{name} wasn't saved: {why}" = "{name}이(가) 저장되지 않음: {why}"
+@@ -2247,7 +2797,10 @@ status = "draft — needs native review"
+ "{name} ×{n}" = "{name} ×{n}"
+ "{name}, branch of {file}" = "{name}, {file}의 브랜치"
+ "{name}, in a live session" = "{name}, 라이브 세션 중"
++"{name}, in group {group}" = "{name}, {group} 그룹"
+ "{name}, online, open only to you" = "{name}, 온라인, 나만 열 수 있음"
++"{name}, tab group" = "{name}, 탭 그룹"
++"{name}, tab group, folded" = "{name}, 탭 그룹, 접힘"
+ "{name}, {kind}, {w} by {h}, selected" = "{name}, {kind}, {w} × {h}, 선택됨"
+ "{n} added" = { other = "{n}개 추가됨" }
+ "{n} assets couldn't be exported" = { other = "에셋 {n}개를 내보낼 수 없음" }
+@@ -2260,6 +2813,8 @@ status = "draft — needs native review"
+ "{n} days ago" = { other = "{n}일 전" }
+ "{n} detached" = { other = "{n}개 분리됨" }
+ "{n} files" = { other = "파일 {n}개" }
++"{n} files go in it" = { other = "파일 {n}개가 여기에 들어감" }
++"{n} folders" = { other = "폴더 {n}개" }
+ "{n} hours ago" = { other = "{n}시간 전" }
+ "{n} inserted" = { other = "{n}개 삽입됨" }
+ "{n} instances" = { other = "인스턴스 {n}개" }
+@@ -2279,6 +2834,7 @@ status = "draft — needs native review"
+ "{n} removed" = { other = "{n}개 제거됨" }
+ "{n} replies" = { other = "답글 {n}개" }
+ "{n} rows" = { other = "{n}행" }
++"{n} strokes drawn" = { other = "획 {n}개 그림" }
+ "{n} styles" = { other = "스타일 {n}개" }
+ "{n} text layers aren't math and stayed as they were" = { other = "텍스트 레이어 {n}개는 수식이 아니어서 그대로 둠" }
+ "{n} variables" = { other = "변수 {n}개" }
+@@ -2296,6 +2852,8 @@ status = "draft — needs native review"
+ "{server} can't say what became of your files (it is older than this app)." = "{server}에서 파일 상태를 알려 줄 수 없음(이 앱보다 오래된 서버)."
+ "{server} · No longer on the server" = "{server} · 더 이상 서버에 없음"
+ "{server} · {shared} · Opened {date}" = "{server} · {shared} · {date}에 열림"
++"{server}, file {file}" = "{server}, {file} 파일"
++"{tone}. Connect a model to rewrite the text in this tone." = "{tone}. 이 말투로 텍스트를 다시 쓰려면 모델을 연결하세요."
+ "{tool}  hold {key}" = "{tool}  {key} 길게 누르기"
+ "{used} · {detached}" = "{used} · {detached}"
+ "{used} · {inserted}" = "{used} · {inserted}"
+@@ -2340,8 +2898,8 @@ status = "draft — needs native review"
+ "Bottom padding" = "아래쪽 안쪽 여백"
+ "Bound to {name}. Click to detach the variable." = "{name}에 연결되어 있습니다. 클릭하면 변수 연결을 해제합니다."
+ "Checking the fonts installed on this computer…" = "이 컴퓨터에 설치된 글꼴 확인 중…"
+-"Click a command to change its shortcut." = "Click a command to change its shortcut."
+-"Click, then press the new shortcut" = "Click, then press the new shortcut"
++"Click a command to change its shortcut." = "단축키를 변경하려면 명령을 클릭하세요."
++"Click, then press the new shortcut" = "클릭한 다음 새 단축키를 누르세요"
+ "Colour and text styles, Light and Dark variables, buttons, inputs and cards" = "색상 및 텍스트 스타일, 밝게·어둡게 변수, 버튼, 입력란, 카드"
+ "Compatibility" = "호환성"
+ "Convert to frame" = "프레임으로 변환"
+@@ -2388,7 +2946,7 @@ status = "draft — needs native review"
+ "Newest first" = "최신순"
+ "No files or templates match your search" = "검색 조건에 맞는 파일이나 템플릿이 없습니다."
+ "No other pages" = "다른 페이지 없음"
+-"No shortcut" = "No shortcut"
++"No shortcut" = "단축키 없음"
+ "No templates match your search" = "검색 조건에 맞는 템플릿이 없습니다."
+ "Nov" = "11월"
+ "Oct" = "10월"
+@@ -2403,22 +2961,22 @@ status = "draft — needs native review"
+ "Plugins & widgets" = "플러그인 및 위젯"
+ "Presentation slides" = "프레젠테이션 슬라이드"
+ "Playground" = "실험 공간"
+-"Press Enter, then the new shortcut" = "Press Enter, then the new shortcut"
+-"Press keys…" = "Press keys…"
+-"Press the new shortcut for {command}. Esc stops." = "Press the new shortcut for {command}. Esc stops."
++"Press Enter, then the new shortcut" = "Enter를 누른 다음 새 단축키를 누르세요"
++"Press keys…" = "키를 누르세요…"
++"Press the new shortcut for {command}. Esc stops." = "{command} 명령의 새 단축키를 누르세요. Esc를 누르면 중지됩니다."
+ "Relative to your system's display scaling (100% is the system's own size). Document zoom is separate." = "시스템 디스플레이 배율을 기준으로 합니다(100%는 시스템 기본 크기). 문서 확대/축소는 별도입니다."
+ "Reload the page to get back the unsaved files the browser had room for." = "브라우저에 저장 공간이 있었던 저장하지 않은 파일을 되찾으려면 페이지를 새로 고침하세요."
+ "Reload the page to get your unsaved files back." = "저장하지 않은 파일을 되찾으려면 페이지를 새로 고침하세요."
+ "Reload the page to start again." = "다시 시작하려면 페이지를 새로 고침하세요."
+ "Remove from recents" = "최근 목록에서 제거"
+-"Remove shortcut" = "Remove shortcut"
++"Remove shortcut" = "단축키 제거"
+ "Reorder selection" = "선택 항목 순서 변경"
+-"Replace" = "Replace"
+-"Reset all" = "Reset all"
+-"Reset to default" = "Reset to default"
++"Replace" = "바꾸기"
++"Reset all" = "모두 재설정"
++"Reset to default" = "기본값으로 재설정"
+ "Retry with higher limits" = "더 높은 한도로 다시 시도"
+ "Right padding" = "오른쪽 안쪽 여백"
+-"Scroll wheel changes number fields" = "Scroll wheel changes number fields"
++"Scroll wheel changes number fields" = "스크롤 휠로 숫자 입력란 값 변경"
+ "Search templates" = "템플릿 검색"
+ "See all templates" = "모든 템플릿 보기"
+ "Select layers and they space themselves as their content changes" = "레이어를 선택하면 내용 변경에 맞춰 간격이 자동으로 조정됩니다."
+@@ -2427,8 +2985,8 @@ status = "draft — needs native review"
+ "Search pages" = "페이지 검색"
+ "Sep" = "9월"
+ "Share with a code" = "코드로 공유"
+-"Shortcut changed" = "Shortcut changed"
+-"Shortcuts reset to their defaults" = "Shortcuts reset to their defaults"
++"Shortcut changed" = "단축키 변경됨"
++"Shortcuts reset to their defaults" = "단축키가 기본값으로 재설정됨"
+ "Load…" = "불러오기…"
+ "Save…" = "저장…"
+ "Load shortcuts" = "단축키 불러오기"
+@@ -2449,7 +3007,7 @@ status = "draft — needs native review"
+ "Sort by {column}" = "{column} 기준 정렬"
+ "Start from a template" = "템플릿으로 시작"
+ "Start sharing with the Share button, then pass on the code it gives" = "공유 버튼으로 공유를 시작한 뒤 표시되는 코드를 전달하세요."
+-"That key can't be a shortcut." = "That key can't be a shortcut."
++"That key can't be a shortcut." = "이 키는 단축키로 쓸 수 없습니다."
+ "The destination document is unavailable. Nothing was imported." = "대상 문서를 사용할 수 없습니다. 아무것도 가져오지 않았습니다."
+ "The destination document was closed. Nothing was imported." = "대상 문서가 닫혔습니다. 아무것도 가져오지 않았습니다."
+ "The destination page was removed. Nothing was imported." = "대상 페이지가 삭제되었습니다. 아무것도 가져오지 않았습니다."
+@@ -2468,7 +3026,7 @@ status = "draft — needs native review"
+ "What you try here changes this preview and the code below, not the file" = "여기서 변경한 내용은 미리 보기와 아래 코드에만 적용되며 파일은 바뀌지 않습니다."
+ "Widget" = "위젯"
+ "Wireframe kit" = "와이어프레임 키트"
+-"Without Cmd, Ctrl or Alt that key stays with the canvas." = "Without Cmd, Ctrl or Alt that key stays with the canvas."
++"Without Cmd, Ctrl or Alt that key stays with the canvas." = "Cmd, Ctrl, Alt 없이 누르는 이 키는 캔버스에서 사용됩니다."
+ "Z to A" = "이름 내림차순"
+ "just now" = "방금"
+ "only in a text style or variable" = "텍스트 스타일 또는 변수에서만 사용"
+@@ -2477,7 +3035,7 @@ status = "draft — needs native review"
+ "{collection} · {mode}" = "{collection} · {mode}"
+ "{count} in it now · Changed {date}" = "현재 {count}개 · {date}에 변경됨"
+ "{insertions} · {detachments}" = "{insertions} · {detachments}"
+-"{key} is the shortcut of {commands}." = "{key} is the shortcut of {commands}."
++"{key} is the shortcut of {commands}." = "{key}: 이미 {commands}의 단축키입니다."
+ "Assign shortcut…" = "단축키 지정…"
+ "Reset shortcut" = "단축키 재설정"
+ "Shortcut removed" = "단축키 제거됨"
+@@ -2510,6 +3068,7 @@ status = "draft — needs native review"
+ 
+ [commands]
+ "file.refresh" = "저장된 파일 다시 불러오기"
++"agent.follow" = "에이전트 따라가기"
+ "align.bottom" = "아래쪽 정렬"
+ "align.hcenter" = "수평 가운데 정렬"
+ "align.left" = "왼쪽 정렬"
+@@ -2537,27 +3096,46 @@ status = "draft — needs native review"
+ "arrange.tidy" = "정돈"
+ "board.addConnected" = "연결된 도형 추가"
+ "board.connector" = "커넥터"
++"board.fitShape" = "텍스트에 맞추기"
+ "board.ink" = "마커 획"
+ "board.label" = "커넥터 레이블"
++"board.mention" = "사람 멘션"
++"board.mentions" = "멘션 목록"
++"board.mermaid" = "Mermaid 플로차트로 보드 만들기"
++"board.mindMapFold" = "마인드맵 가지 접기"
++"board.mindMapImage" = "마인드맵 노드에 이미지 추가"
++"board.mindMapPaste" = "주제 붙여넣기"
++"board.mindMapRemoveImage" = "마인드맵 노드에서 이미지 제거"
++"board.moreShapes" = "더 많은 도형"
+ "board.nextSticky" = "다음 스티커 메모"
++"board.people" = "멘션할 수 있는 사람"
+ "board.reattach" = "커넥터 다시 연결"
+ "board.setColor" = "보드 색상"
+ "board.setStyle" = "보드 스타일"
+ "board.shape" = "텍스트가 있는 도형"
++"board.shapes" = "도형 목록"
++"board.spreadStack" = "스택 펼치기"
++"board.stack" = "스티커 메모 쌓기"
++"board.stackLayout" = "스택 레이아웃"
+ "board.stamp" = "스탬프"
++"board.sticker" = "스티커"
++"board.stickers" = "스티커 목록"
+ "board.sticky" = "스티커 메모"
+ "board.table" = "표"
+ "board.tableEdit" = "표 편집"
+ "board.template" = "보드 템플릿"
+ "board.templates" = "보드 템플릿 목록"
+ "board.timer" = "타이머"
++"board.timerMusic" = "타이머 음악"
+ "board.timerState" = "타이머 상태"
+ "board.vote" = "투표 세션"
+ "board.voteResults" = "투표 결과"
+ "bool.exclude" = "선택 항목 제외"
+ "bool.flatten" = "불리언 평면화"
+ "bool.intersect" = "선택 항목 교차"
++"bool.intersectEach" = "각각 맨 위 레이어와 교차"
+ "bool.subtract" = "선택 항목 빼기"
++"bool.subtractEach" = "각각에서 맨 위 레이어 빼기"
+ "bool.union" = "선택 항목 합치기"
+ "branch.archive" = "브랜치 보관"
+ "branch.create" = "브랜치 만들기"
+@@ -2573,9 +3151,12 @@ status = "draft — needs native review"
+ "collab.cursor" = "커서 위치 표시"
+ "collab.cursorChat" = "커서 채팅"
+ "collab.diff" = "동기화된 변경 사항 표시"
++"collab.embedCode" = "임베드 코드 복사"
++"collab.emote" = "이모트"
+ "collab.files" = "내 온라인 파일"
+ "collab.follow" = "따라가기"
+ "collab.forgetFile" = "온라인 파일 기록 지우기"
++"collab.highFive" = "하이파이브"
+ "collab.host" = "라이브 세션 시작"
+ "collab.join" = "라이브 세션 참여"
+ "collab.leave" = "라이브 세션 나가기"
+@@ -2620,12 +3201,16 @@ status = "draft — needs native review"
+ "component.goToMain" = "메인 컴포넌트로 이동"
+ "component.list" = "컴포넌트 목록"
+ "component.makeSlot" = "슬롯으로 만들기"
++"component.map" = "컴포넌트 종속 관계 목록"
++"component.multiEditVariants" = "모든 배리언트에서 일치하는 레이어 편집"
+ "component.properties" = "컴포넌트 속성"
+ "component.pushChanges" = "변경 사항을 메인 컴포넌트에 푸시"
+ "component.removeSlot" = "슬롯 제거"
+ "component.resetInstance" = "모든 변경 사항 재설정"
+ "component.resetOverride" = "재정의 재설정"
+ "component.restoreMain" = "메인 컴포넌트 복원"
++"component.returnToInstance" = "인스턴스로 돌아가기"
++"designSystem.open" = "디자인 시스템 맵"
+ "dev.compare" = "변경 사항 비교"
+ "dev.focus" = "포커스 보기"
+ "dev.resolveChange" = "변경 사항 해결"
+@@ -2644,6 +3229,9 @@ status = "draft — needs native review"
+ "doc.nextTab" = "다음 탭"
+ "doc.previousTab" = "이전 탭"
+ "doc.switch" = "문서 전환"
++"document.followLink" = "링크 따라가기"
++"document.pluginData" = "문서 플러그인 데이터 읽기"
++"document.setPluginData" = "문서 플러그인 데이터 설정"
+ "edit.copy" = "복사"
+ "edit.copyAsCss" = "CSS로 복사"
+ "edit.copyAsPng" = "PNG로 복사"
+@@ -2657,6 +3245,7 @@ status = "draft — needs native review"
+ "edit.duplicateAsInstances" = "인스턴스로 복제"
+ "edit.findReplace" = "찾기 및 바꾸기"
+ "edit.paste" = "붙여 넣기"
++"edit.pasteCss" = "CSS 레이어 붙여넣기"
+ "edit.pasteDesignLayers" = "디자인 레이어 붙여 넣기"
+ "edit.pasteOver" = "선택 항목 위에 붙여 넣기"
+ "edit.pasteProperties" = "속성 붙여 넣기"
+@@ -2679,6 +3268,7 @@ status = "draft — needs native review"
+ "file.export" = "내보내기"
+ "file.exportFramesPdf" = "프레임을 PDF로 내보내기"
+ "file.exportLayers" = "레이어 내보내기"
++"file.exportMarkdown" = "문서를 Markdown으로 내보내기"
+ "file.exportSvg" = "선택 항목을 SVG로 내보내기"
+ "file.import" = "가져오기"
+ "file.moveTab" = "탭 이동"
+@@ -2689,6 +3279,7 @@ status = "draft — needs native review"
+ "file.placeImage" = "이미지 배치"
+ "file.recover" = "파일 복구"
+ "file.rename" = "파일 이름 바꾸기"
++"file.reopenClosed" = "닫은 탭 다시 열기"
+ "file.revert" = "저장된 상태로 되돌리기"
+ "file.save" = "저장"
+ "file.saveAs" = "다른 이름으로 저장"
+@@ -2699,6 +3290,8 @@ status = "draft — needs native review"
+ "fill.pattern" = "패턴 채우기"
+ "fill.remove" = "채우기 제거"
+ "fill.set" = "채우기 설정"
++"font.replace" = "글꼴 바꾸기"
++"frame.addBeside" = "옆에 프레임 추가"
+ "frame.create" = "프레임 만들기"
+ "frame.presets" = "프레임 프리셋 목록"
+ "frame.swapOrientation" = "방향 바꾸기"
+@@ -2713,10 +3306,17 @@ status = "draft — needs native review"
+ "help.about" = "Figvisor 정보"
+ "help.page" = "도움말 페이지"
+ "help.shortcuts" = "키보드 단축키"
++"icons.sketch" = "그려서 아이콘 찾기"
+ "image.adjust" = "이미지 조정"
++"image.altText" = "이미지 대체 텍스트"
++"image.applySourceRenditions" = "원본 이미지 모양 적용"
++"image.cropRatio" = "가로세로 비율로 자르기"
++"image.cropZoom" = "자르기에서 이미지 확대/축소"
+ "image.deletePreset" = "이미지 프리셋 삭제"
++"image.matchSourceRenditions" = "원본 이미지 모양 가져오기"
+ "image.place" = "이미지 배치"
+ "image.presets" = "이미지 프리셋"
++"image.resizeToFit" = "이미지에 맞게 크기 조정"
+ "image.savePreset" = "이미지 프리셋 저장"
+ "inspect.assets" = "에셋 검사"
+ "inspect.code" = "레이어 코드"
+@@ -2753,6 +3353,7 @@ status = "draft — needs native review"
+ "library.publish" = "라이브러리 게시"
+ "library.publishToServer" = "라이브러리를 서버에 게시"
+ "library.remove" = "라이브러리 제거"
++"library.setStickers" = "보드 스티커로 제공"
+ "library.setVariableMode" = "라이브러리 변수 모드 설정"
+ "library.swap" = "라이브러리 교체"
+ "library.swapAt" = "인스턴스를 라이브러리 컴포넌트로 교체"
+@@ -2760,9 +3361,15 @@ status = "draft — needs native review"
+ "library.usage" = "라이브러리 사용 현황"
+ "measure.distances" = "거리 측정"
+ "measure.padding" = "자동 레이아웃 패딩 측정"
++"motion.audio" = "오디오 추가"
++"motion.audioDelete" = "오디오 트랙 삭제"
++"motion.audioUpdate" = "오디오 트랙 편집"
+ "motion.clip" = "애니메이션 추가"
+ "motion.clipDelete" = "애니메이션 클립 삭제"
+ "motion.clipUpdate" = "애니메이션 클립 편집"
++"motion.export" = "애니메이션 내보내기"
++"motion.exportGif" = "애니메이션을 GIF로 내보내기"
++"motion.fromStates" = "두 상태로 키프레임 만들기"
+ "motion.keyframe" = "키프레임"
+ "motion.keyframeDelete" = "키프레임 삭제"
+ "motion.keyframeEase" = "키프레임 이징"
+@@ -2776,6 +3383,7 @@ status = "draft — needs native review"
+ "node.reorder" = "레이어 순서 변경"
+ "node.reparent" = "레이어를 안으로 이동"
+ "node.set" = "속성 설정"
++"object.applyRepeat" = "반복 적용"
+ "object.batchRename" = "일괄 이름 바꾸기"
+ "object.flipH" = "가로로 뒤집기"
+ "object.flipV" = "세로로 뒤집기"
+@@ -2791,6 +3399,7 @@ status = "draft — needs native review"
+ "object.removeFrame" = "프레임 제거"
+ "object.removeStroke" = "선 제거"
+ "object.rename" = "이름 바꾸기"
++"object.renameFromContent" = "레이어 이름 바꾸기"
+ "object.resizeToFit" = "크기 맞춤"
+ "object.rotate180" = "180° 회전"
+ "object.rotateLeft" = "왼쪽으로 90° 회전"
+@@ -2814,6 +3423,7 @@ status = "draft — needs native review"
+ "plugin.directory.install" = "디렉터리에서 플러그인 설치"
+ "plugin.directory.list" = "플러그인 디렉터리 찾아보기"
+ "plugin.directory.publish" = "플러그인을 디렉터리에 게시"
++"plugin.directory.rate" = "디렉터리에서 플러그인 평가"
+ "plugin.directory.unpublish" = "디렉터리에서 플러그인 내리기"
+ "plugin.event" = "플러그인 패널 컨트롤 사용"
+ "plugin.import" = "매니페스트에서 플러그인 가져오기…"
+@@ -2823,7 +3433,9 @@ status = "draft — needs native review"
+ "plugin.ui" = "플러그인 패널"
+ "plugins.manage" = "플러그인 관리…"
+ "plugins.runLast" = "마지막 플러그인 실행"
++"pref.accentColor" = "강조 색상"
+ "pref.autoSave" = "파일 자동 저장"
++"pref.followSpotlight" = "누군가 스포트라이트하면 따라가기"
+ "pref.highlightHover" = "마우스를 올리면 레이어 강조"
+ "pref.keepTool" = "사용 후에도 도구 선택 유지"
+ "pref.language" = "인터페이스 언어"
+@@ -2833,9 +3445,18 @@ status = "draft — needs native review"
+ "pref.publishServer" = "온라인 공유용 서버"
+ "pref.reduceMotion" = "동작 줄이기"
+ "pref.renameDuplicates" = "복제한 레이어 이름 바꾸기"
++"pref.shapeColorFromSelection" = "새 도형에 선택한 레이어의 색상 사용"
+ "pref.showDimensions" = "개체에 치수 표시"
+ "pref.startOnHome" = "홈에서 시작"
+ "pref.userName" = "내 이름"
++"projects.createFolder" = "새 폴더"
++"projects.deleteFolder" = "폴더 삭제"
++"projects.favorite" = "즐겨찾기에 추가"
++"projects.list" = "프로젝트 목록"
++"projects.moveFiles" = "폴더로 이동"
++"projects.relink" = "파일 찾기"
++"projects.removeFiles" = "프로젝트에서 제거"
++"projects.renameFolder" = "폴더 이름 바꾸기"
+ "proto.action.add" = "프로토타입 액션 추가"
+ "proto.action.move" = "프로토타입 액션 순서 변경"
+ "proto.action.remove" = "프로토타입 액션 제거"
+@@ -2849,6 +3470,7 @@ status = "draft — needs native review"
+ "proto.flow.remove" = "플로우 제거"
+ "proto.flow.rename" = "플로우 이름 바꾸기"
+ "proto.interaction.add" = "인터랙션 추가"
++"proto.interaction.bind" = "인터랙션 타이밍에 변수 연결"
+ "proto.interaction.clear" = "모든 인터랙션 제거"
+ "proto.interaction.remove" = "인터랙션 제거"
+ "proto.interaction.set" = "인터랙션 편집"
+@@ -2865,6 +3487,7 @@ status = "draft — needs native review"
+ "select.inverse" = "선택 반전"
+ "select.layersAt" = "위치의 레이어"
+ "select.matching" = "일치하는 레이어 선택"
++"select.matchingVariants" = "모든 배리언트에서 일치하는 레이어 선택"
+ "select.next" = "다음 형제 선택"
+ "select.none" = "선택 해제"
+ "select.parent" = "부모 선택"
+@@ -2884,6 +3507,7 @@ status = "draft — needs native review"
+ "selection.detachColor" = "선택 항목 색상 분리"
+ "selection.selectColor" = "이 색상의 레이어 선택"
+ "selection.setPaint" = "선택 항목 색상 변경"
++"session.retry" = "다시 시도"
+ "shape.arrow" = "화살표"
+ "shape.ellipse" = "타원"
+ "shape.line" = "선"
+@@ -2909,6 +3533,12 @@ status = "draft — needs native review"
+ "style.move" = "스타일 이동"
+ "style.renameFolder" = "스타일 폴더 이름 바꾸기"
+ "style.update" = "스타일 편집"
++"tabGroup.add" = "그룹에 탭 추가"
++"tabGroup.create" = "새 그룹에 탭 추가"
++"tabGroup.list" = "탭 그룹 목록"
++"tabGroup.remove" = "그룹에서 탭 제거"
++"tabGroup.set" = "탭 그룹 편집"
++"tabGroup.ungroup" = "탭 그룹 해제"
+ "text.alignCenter" = "가운데 정렬"
+ "text.alignJustify" = "양쪽 정렬"
+ "text.alignLeft" = "왼쪽 정렬"
+@@ -2921,6 +3551,7 @@ status = "draft — needs native review"
+ "text.caseSmallCaps" = "작은 대문자"
+ "text.caseTitle" = "제목 대소문자"
+ "text.caseUpper" = "대문자"
++"text.clearStandIn" = "대체 글꼴 지우기"
+ "text.create" = "텍스트"
+ "text.decoration" = "장식"
+ "text.edit.begin" = "텍스트 편집"
+@@ -2954,6 +3585,8 @@ status = "draft — needs native review"
+ "text.setVariations" = "가변 글꼴 축"
+ "text.sizeDown" = "글꼴 크기 줄이기"
+ "text.sizeUp" = "글꼴 크기 늘리기"
++"text.standIn" = "대체 글꼴 설정"
++"text.standIns" = "대체 글꼴 목록"
+ "text.strikethrough" = "취소선"
+ "text.style" = "텍스트 범위 스타일 지정"
+ "text.trackingDown" = "자간 줄이기"
+@@ -2964,12 +3597,13 @@ status = "draft — needs native review"
+ "tool.arrow" = "화살표"
+ "tool.comment" = "댓글"
+ "tool.connector" = "커넥터"
++"tool.document" = "문서"
+ "tool.ellipse" = "타원"
+ "tool.eraser" = "지우개"
+ "tool.frame" = "프레임"
+ "tool.hand" = "손"
+ "tool.highlighter" = "형광펜"
+-"tool.inkLasso" = "Lasso select"
++"tool.inkLasso" = "올가미 선택"
+ "tool.line" = "선"
+ "tool.marker" = "마커"
+ "tool.move" = "이동"
+@@ -3016,6 +3650,7 @@ status = "draft — needs native review"
+ "variable.resetOverride" = "변수 재정의 재설정"
+ "variable.set" = "변수 값 설정"
+ "variable.setMode" = "변수 모드 설정"
++"variable.suggest" = "변수 제안"
+ "variable.update" = "변수 편집"
+ "vector.create" = "벡터"
+ "vector.deleteHeal" = "선택 항목 삭제 후 복구"
+@@ -3052,6 +3687,7 @@ status = "draft — needs native review"
+ "vector.edit.widthPoint" = "너비 점"
+ "vector.fillRule" = "칠 규칙 설정"
+ "vector.flatten" = "평면화"
++"vector.generate" = "벡터 생성"
+ "vector.join" = "선택 항목 연결"
+ "vector.offset" = "패스 오프셋"
+ "vector.outlineStroke" = "선 윤곽선 만들기"
+@@ -3059,7 +3695,9 @@ status = "draft — needs native review"
+ "vector.reverseLoop" = "루프 반전"
+ "vector.simplify" = "벡터 단순화"
+ "vector.smoothJoin" = "선택 항목 부드럽게 연결"
++"vector.split" = "벡터 나누기"
+ "version.autosave" = "자동 저장 버전"
++"version.compare" = "버전 비교"
+ "version.delete" = "버전 삭제"
+ "version.duplicate" = "버전 복제"
+ "version.exitPreview" = "현재 버전으로 돌아가기"
+@@ -3113,6 +3751,7 @@ status = "draft — needs native review"
+ "view.zoomOut" = "축소"
+ "view.zoomSelection" = "선택 항목으로 확대/축소"
+ "widget.click" = "위젯 클릭"
++"widget.fireTimers" = "위젯 타이머 실행"
+ "widget.insert" = "위젯 삽입"
+ "widget.list" = "위젯 목록"
+ "widget.menu" = "위젯 메뉴"
+@@ -3255,6 +3894,7 @@ status = "draft — needs native review"
+ "file.import" = "파일에서 가져오기…"
+ "file.rename" = "이름 바꾸기"
+ "libraries.open" = "라이브러리 열기"
++"motion.export" = "애니메이션을 MP4로 내보내기"
+ "select.sameEffect" = "효과"
+ "select.sameFill" = "채우기"
+ "select.sameFont" = "글꼴"
+diff --git a/crates/ui-egui/src/framework.rs b/crates/ui-egui/src/framework.rs
+index 692270be3..de612a062 100644
+--- a/crates/ui-egui/src/framework.rs
++++ b/crates/ui-egui/src/framework.rs
+@@ -78,9 +78,31 @@ pub fn headless_context() -> egui::Context {
+     ctx
+ }
+ 
++/// The framework's own words (the menus of its text boxes, its colour picker and dialogs), which the app's catalogs
++/// don't hold. A language that isn't here shows them in English.
++fn framework_words() -> Arc<craft_i18n::I18n> {
++    static WORDS: OnceLock<Arc<craft_i18n::I18n>> = OnceLock::new();
++    let made = || {
++        let (words, problems) = craft_i18n::I18n::new(&[("ko", "", include_str!("framework_ko.tsv"))], &["ko"]);
++        for problem in problems {
++            log::warn!("the framework's words: {problem}");
++        }
++        Arc::new(words)
++    };
++    WORDS.get_or_init(made).clone()
++}
++
++/// `host` in the language the interface is drawn in: itself while that is so already.
++fn in_interface_language(host: &Arc<Host>) -> Arc<Host> {
++    let lang = host.i18n().and_then(|words| words.from_code(crate::i18n::current_code())).unwrap_or(craft_i18n::Lang::EN);
++    if host.lang() == lang { Arc::clone(host) } else { Arc::new(host.with_lang(lang)) }
++}
++
+ /// Who FigCraft is to the framework's dialogs (the update dialogs show its name and icon).
+ pub(crate) fn host() -> Arc<Host> {
+-    let builder = Host::builder(AppInfo { id: "figcraft", name: "Figvisor", version: env!("CARGO_PKG_VERSION") });
++    let builder = Host::builder(AppInfo { id: "figcraft", name: "Figvisor", version: env!("CARGO_PKG_VERSION") })
++        .i18n(framework_words())
++        .lang(craft_i18n::Lang::EN);
+     #[cfg(not(target_arch = "wasm32"))]
+     let builder = builder.icon_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.figcraft.png"));
+     Arc::new(builder.build())
+@@ -165,6 +187,7 @@ impl FigApp {
+     fn frame_input(&mut self, _output: FrameOutput) -> FrameInput {
+         let mode = if self.ui.dark { craft_theme::Mode::Dark } else { craft_theme::Mode::Light };
+         let direction = if self.ui.mirrored { craft_i18n::Direction::Rtl } else { craft_i18n::Direction::Ltr };
++        self.framework_host = in_interface_language(&self.framework_host);
+         let root = base_root().mode(mode).scale(Scale::new(self.ui.ui_scale.zoom)).direction(direction).ctrl_wheel_pinch(false);
+         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host))
+     }
+@@ -215,3 +238,23 @@ pub(crate) fn return_window_escape(ctx: &egui::Context) {
+         });
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use craft_i18n::WordSet as _;
++
++    /// Every row of the framework's Korean words is one craft-i18n reads, and they are what a Korean interface shows.
++    #[test]
++    fn the_framework_speaks_korean() {
++        let words = super::framework_words();
++        assert_eq!(words.check_all(), Vec::<String>::new());
++        let ko = words.from_code("ko").expect("Korean");
++        assert_eq!((words.t(ko, "Cancel"), words.t(ko, "Select All")), ("취소", "모두 선택"));
++        assert_eq!(super::host().with_lang(ko).language_code(), "ko");
++        // Preferences › AI agents… is the framework's page too, from a crate of its own. The two that send people to the
++        // ArtCraft Launcher show only when it started the app, which never happens here.
++        for word in craft_automation::ui::agents::AgentsWords::WORDS.iter().filter(|word| !word.english.contains("Launcher")) {
++            assert_ne!(words.t(ko, word.english), word.english);
++        }
++    }
++}
+diff --git a/crates/ui-egui/src/framework_ko.tsv b/crates/ui-egui/src/framework_ko.tsv
+new file mode 100644
+index 000000000..0c13932f1
+--- /dev/null
++++ b/crates/ui-egui/src/framework_ko.tsv
+@@ -0,0 +1,1469 @@
++# The words of the framework's own widgets and dialogs in Korean (craft-i18n's format: context, English, translation).
++	 and 	 및 
++	% of all commits	전체 커밋 중 %
++	(cycles)	(번갈아 전환)
++	(empty)	(비어 있음)
++	(modified)	(수정됨)
++	+Bin	+바이너리
++	+LOC	+코드 줄
++	1 page	페이지 1개
++	12 Columns	12열
++	16 bit	16비트
++	24 bits/pixel	24비트/픽셀
++	32 bit	32비트
++	32 bits/pixel	32비트/픽셀
++	5 Columns, 3 Rows	5열 3행
++	8 bit	8비트
++	8 Columns	8열
++	@{login}: {prs}, {commits}, +{added} / −{deleted} lines (Δ {delta}), +{binAdded} / −{binDeleted} binary assets, {first} – {last}	@{login}: {prs}, {commits}, +{added} / −{deleted}줄(Δ {delta}), 바이너리 자산 +{binAdded} / −{binDeleted}, {first} – {last}
++	[Custom]	[사용자 지정]
++	A built-in workspace has this name.	기본 제공 작업 영역에 이 이름이 있습니다.
++	A command can have at most {n} shortcuts	명령 하나에 단축키를 {n}개까지 지정할 수 있습니다
++	A number between {low} and {high} is required. Closest value inserted.	{low}에서 {high} 사이의 숫자가 필요합니다. 가장 가까운 값을 넣었습니다.
++	A preset with this name already exists.	이 이름의 사전 설정이 이미 있습니다.
++	A saved workspace has this name. OK replaces it.	저장한 작업 영역에 이 이름이 있습니다. 확인을 누르면 바뀝니다.
++	A set with this name exists	이 이름의 세트가 이미 있습니다
++	A value between {low} and {high} is required. Closest value inserted.	{low}에서 {high} 사이의 값이 필요합니다. 가장 가까운 값을 넣었습니다.
++	About	정보
++	About {app}	{app} 정보
++	Accept	수락
++	Accept and Go to Conflict	수락하고 충돌로 이동
++	access was denied	접근이 거부되었습니다
++	Accurate	정확
++	Actions	액션
++	Actual size	실제 크기
++	Adaptive	적응형
++	Add	추가
++	Add a hold shortcut to {label}	{label}에 길게 누르기 단축키 추가
++	Add a shortcut to {label}	{label}에 단축키 추가
++	Add captions	자막 추가
++	Add Open Files	열린 파일 추가
++	Add the files to load	불러올 파일을 추가하세요
++	Add to Swatches	견본에 추가
++	Adjustments	조정
++	Advanced	고급
++	Advanced Options	고급 옵션
++	Align	맞춤
++	Align and distribute	정렬 및 분포
++	Align to Selection	선택 영역에 정렬
++	Alignment	정렬
++	All	모두
++	All Cameras	모든 카메라
++	All Commands	모든 명령
++	All Events	모든 이벤트
++	All releases are listed at	모든 릴리스는 여기에서 볼 수 있습니다:
++	All Slices	모든 분할 영역
++	All Tools	모든 도구
++	Also used by {label}	{label}에서도 사용
++	Alt text	대체 텍스트
++	Alt-click to edit the template	Alt+클릭으로 템플릿 편집
++	Amber	호박색
++	Amount	양
++	An integer between {low} and {high} is required. Closest value inserted.	{low}에서 {high} 사이의 정수가 필요합니다. 가장 가까운 값을 넣었습니다.
++	Anchor	기준
++	Angle	각도
++	Angle:	각도:
++	Any except extracting pages	페이지 추출을 제외한 모든 변경
++	Appearance	모양새
++	Appearance Settings…	모양 설정…
++	Application	응용 프로그램
++	Applies at next launch.	다음에 시작할 때 적용됩니다.
++	Apply	적용
++	Apply the mask to the layer before removing it?	마스크를 제거하기 전에 레이어에 적용할까요?
++	Apply to All	모두 적용
++	Approximated	비슷하게 맞춤
++	Arrange	정렬 순서
++	Artboard	아트보드
++	artboard, canvas	아트보드, 대지, 캔버스
++	Artboards	아트보드
++	Assign	지정
++	Assign to Selected	선택한 명령에 지정
++	Assign {chord} to {label}	{label}에 {chord} 지정
++	Audio	오디오
++	audio	오디오
++	Audio only	오디오만
++	Auto	자동
++	Auto-Collapse Iconic Panels	아이콘 패널 자동 접기
++	Automatic	자동
++	Average	평균
++	average	평균
++	Back	뒤로
++	Background	배경
++	background	배경
++	Background Color	배경 색상
++	Background Contents	배경 내용
++	background, bg	배경, 바탕
++	Band 1	밴드 1
++	Band 2	밴드 2
++	Band 3	밴드 3
++	Band 4	밴드 4
++	Bar	세로줄
++	Based on:	기준 세트:
++	Behind	뒤
++	Bicubic	쌍입방
++	Bin	빈
++	Binary assets added	추가된 바이너리 에셋
++	Binary assets removed	삭제된 바이너리 에셋
++	Bitmap	비트맵
++	Bits per Sample:	샘플당 비트:
++	Black	검정
++	Black and white	흑백
++	Blend	혼합
++	Block	블록
++	Blue	파랑
++	Blur	흐림
++	Bold	굵게
++	bold	굵게
++	Bookmarks	책갈피
++	Both	양쪽
++	Bottom	아래쪽
++	Bottom left	왼쪽 아래
++	Bottom right	오른쪽 아래
++	Brightness	밝기
++	Bring All to Front	모두 앞으로 가져오기
++	Browse	찾아보기
++	Browse files…	파일 찾아보기…
++	Browse…	찾아보기…
++	Brushes	브러시
++	Built-in	내장
++	Built-in sets cannot be changed	기본 제공 세트는 바꿀 수 없습니다
++	Button	단추
++	by {developer}	제작: {developer}
++	Bypass	바이패스
++	Calculate	계산
++	Callout	설명선
++	Camera	카메라
++	Camera 1	카메라 1
++	Cancel	취소
++	Cancel Import	가져오기 취소
++	Cannot auto-update this installation type. Please download manually.	이 설치 방식은 자동으로 업데이트할 수 없습니다. 직접 다운로드하세요.
++	Canvas	캔버스
++	Caption	캡션
++	Capture	캡처
++	Cascade	계단식 배열
++	Categories:	범주:
++	Center	중앙
++	Center Columns	열 가운데 맞춤
++	center, centre	가운데, 중앙, 중심
++	Centimetres	센티미터
++	Centre	가운데 정렬
++	Changed	변경됨
++	Changes allowed	변경 허용됨
++	Channel	채널
++	Channels	채널
++	Chapter	챕터
++	Character	문자
++	character read as the key that types it on a French keyboard	프랑스어 키보드에서 그 문자를 입력하는 키로 읽음
++	Check Again	다시 검사
++	Check for Updates	업데이트 확인
++	Check for Updates…	업데이트 확인…
++	Check Now	지금 확인
++	Checked	선택됨
++	Checking for updates…	업데이트 확인 중…
++	Checking pages…	페이지 확인 중…
++	Choose a command…	명령 선택…
++	Choose a folder to load	불러올 폴더를 선택하세요
++	Choose a workspace	작업 공간 선택
++	Choose File…	파일 선택…
++	Choose…	선택…
++	Chorus	코러스
++	Chroma	채도
++	Circle	원
++	Clear	지우기
++	Clear All	모두 지우기
++	Clear Existing Guides	기존 안내선 지우기
++	Clear Guides	안내선 지우기
++	Clear Recent Files	최근 파일 목록 지우기
++	Clear search	검색 지우기
++	Click a key to see its shortcuts	키를 클릭하면 단축키가 표시됩니다
++	Click and drag left to zoom out or right to zoom in continuously.	클릭한 채 왼쪽으로 끌면 계속 축소되고 오른쪽으로 끌면 계속 확대됩니다.
++	Click to sort.	클릭하면 정렬합니다.
++	Clipboard	클립보드
++	Clipped to the layer below	아래 레이어에 맞춰 잘림
++	Clockwise	시계 방향
++	Close	닫기
++	Close Panel	패널 닫기
++	Close Panel Group	패널 그룹 닫기
++	Close panel window	패널 창 닫기
++	Close Tab	탭 닫기
++	Close Tab Group	탭 그룹 닫기
++	Close Window	윈도우 닫기
++	Close {name}	{name} 닫기
++	Close {tab}	{tab} 닫기
++	Cloud	구름
++	CMYK Color	CMYK 색상
++	Collapse	축소
++	Collapse (Alt-click: all groups)	접기(Alt+클릭: 모든 그룹)
++	Collapse column to icons	열을 아이콘으로 접기
++	Collapse to Icons	아이콘으로 접기
++	Collapse {row}	{row} 접기
++	Color	색
++	Color Burn	색상 번
++	Color Dodge	색상 닷지
++	Color Mode	색상 모드
++	Color Picker (Guides)	색상 피커(안내선)
++	Color Space	색상 공간
++	Color Table	색상 표
++	color, colour	색상, 색, 컬러
++	Colors	색상
++	Color…	색상…
++	Colour	색상
++	Column	열
++	Column divider	열 구분선
++	Columns	열
++	Command	명령
++	Command for {item}	{item}에 쓸 명령
++	Commands	명령
++	Comments	댓글
++	comments	주석
++	Commits	커밋
++	Community	커뮤니티
++	Company	회사
++	Compatibility	호환성
++	Compression	압축
++	Compressor	컴프레서
++	Confirm	확인
++	Conflicts	충돌
++	Console	콘솔
++	Context:	적용 위치:
++	Continue	계속
++	Continue in Background	백그라운드에서 계속
++	Contributors	기여자
++	Convert to sRGB	sRGB로 변환
++	Copy	복사
++	Copy Report	보고서 복사
++	Copyright	저작권
++	Corner radius	모서리 반경
++	Could not read {file}: {reason}	{file} 파일을 읽을 수 없습니다: {reason}
++	Could not save {file}: {reason}	{file} 파일을 저장할 수 없습니다: {reason}
++	Couldn't save preferences: {error}. Retrying…	환경설정을 저장하지 못했습니다: {error}. 다시 시도하는 중…
++	Couldn't start the update ({error})	업데이트를 시작하지 못했습니다({error})
++	Count	개수
++	Create	만들기
++	Create a caption track or import a caption file.	자막 트랙을 만들거나 자막 파일을 가져옵니다.
++	Create new caption track	새 자막 트랙 만들기
++	Create New Document from Current State	현재 상태로 새 문서 만들기
++	Create new graphic	새 그래픽 만들기
++	Create New Snapshot	새 스냅샷 만들기
++	Created	만든 날짜
++	Creator	작성 프로그램
++	Crop	자르기
++	Crop corner, bottom left	자르기 모서리, 왼쪽 아래
++	Crop corner, bottom right	자르기 모서리, 오른쪽 아래
++	Crop corner, top left	자르기 모서리, 왼쪽 위
++	Crop corner, top right	자르기 모서리, 오른쪽 위
++	Crop edge, bottom	자르기 가장자리, 아래쪽
++	Crop edge, left	자르기 가장자리, 왼쪽
++	Crop edge, right	자르기 가장자리, 오른쪽
++	Crop edge, top	자르기 가장자리, 위쪽
++	Crop frame	자르기 틀
++	Crossovers	크로스오버
++	current	현재 색
++	Current shortcuts	현재 단축키
++	Current shortcuts:	현재 단축키:
++	Current Tool	현재 도구
++	Currently assigned to:	현재 지정된 명령:
++	Curves…	곡선…
++	Custom	사용자 지정
++	Custom…	사용자 지정…
++	Cut	잘라내기
++	Cyan	시안
++	Damaged file	손상된 파일
++	Dark	어둡게
++	Darken	어둡게 하기
++	Day	일
++	days	일
++	Default	기본값
++	Default: {chord}	기본값: {chord}
++	Defaults	기본값
++	Degrees	도
++	Delay	지연
++	Delete	삭제
++	Delete Current State	현재 상태 삭제
++	Delete Group	그룹 삭제
++	Delete mask	마스크 삭제
++	Delete the set “{set}”?	“{set}” 세트를 삭제할까요?
++	Delete the vector mask?	벡터 마스크를 삭제할까요?
++	Delete vector mask	벡터 마스크 삭제
++	Delete Workspace	작업 영역 삭제
++	Delete {name}?	{name}을(를) 삭제할까요?
++	Delete {things}? {names}	{things}을(를) 삭제할까요? {names}
++	Density:	밀도:
++	Depth	깊이
++	Description	설명
++	Deselect	선택 해제
++	Destination	대상 위치
++	Detail pane size	세부 정보 창 크기
++	Details	세부 정보
++	Diameter:	지름:
++	Difference	차이
++	Diffusion	확산
++	Dimensions	치수
++	Disabled	사용 안 함
++	Discard	삭제
++	Dismiss	닫기
++	Display name	표시 이름
++	Dissolve	디졸브
++	Distance	거리
++	Distribute Horizontally	가로 분포
++	Distribute Vertically	세로 분포
++	Do you want to save the changes you made to “{name}” before closing?	닫기 전에 “{name}”의 변경 내용을 저장할까요?
++	Do you want to save the changes you made to “{name}” before quitting?	종료하기 전에 “{name}”의 변경 내용을 저장할까요?
++	Doc: {flat}/{layered}	문서: {flat}/{layered}
++	Dock Panel	패널 도킹
++	Document	문서
++	Document Dimensions	문서 치수
++	Document preview	문서 미리보기
++	Document Profile	문서 프로필
++	Document Sizes	문서 크기
++	Document Tabs	문서 탭
++	Documents	문서
++	Don't ask again	다시 묻지 않음
++	Don't Save	저장 안 함
++	Don't show again	다시 표시 안 함
++	Done	완료
++	Down	아래로
++	Download	다운로드
++	Draft	초안
++	Drag its edge to resize it.	가장자리를 드래그하면 크기가 바뀝니다.
++	Drag to move the column.	드래그하면 열이 옮겨집니다.
++	Drag tools to or from the toolbar.	도구를 도구 모음으로 끌어 넣거나 빼세요.
++	Drawer Menu	서랍 메뉴
++	Drawing	그리기
++	Duplicate	복제
++	duplicate, clone	복제, 복사
++	Edge	가장자리
++	Edit	편집
++	Edit Columns…	열 편집…
++	Edit Selected Guides	선택한 안내선 편집
++	Edit Toolbar	도구 막대 편집
++	Edit Workspaces	작업 영역 편집
++	Edit Workspaces…	작업 영역 편집…
++	Editing	편집
++	Effects	효과
++	Efficiency	효율
++	Efficiency: {value}	효율: {value}
++	Ellipse	타원
++	Empty	비어 있음
++	empty shortcut	빈 단축키
++	Enable	사용
++	Encryption	암호화
++	End	끝
++	Engine	엔진
++	English	영어
++	English (United States)	영어(미국)
++	Entry	항목
++	Eraser	지우개
++	Error	오류
++	Errors Only	오류만
++	Events	이벤트
++	Exact	정확하게
++	Exclusion	제외
++	Exit	나가기
++	Expand	확장
++	Expand (Alt-click: all groups)	펼치기(Alt+클릭: 모든 그룹)
++	Expand column	열 펼치기
++	Expand Panels	패널 펼치기
++	Expand {row}	{row} 펼치기
++	Export	내보내기
++	Export As	다른 형식으로 내보내기
++	Export presets	내보내기 사전 설정
++	Exporting	내보내는 중
++	Export…	내보내기…
++	Exposure	노출
++	Eyedropper	스포이드
++	eyedropper, dropper	스포이드, 스포이트
++	Failed	실패
++	Fast	빠름
++	Feet	피트
++	Feet & Inches	피트 및 인치
++	Field	필드
++	File	파일
++	File changed	파일이 변경됨
++	File Handling	파일 처리
++	File Name	파일 이름
++	File size	파일 크기
++	File type: {type}	파일 형식: {type}
++	Files	파일
++	Files you open show here.	연 파일이 여기에 표시됩니다.
++	Fill	칠
++	Fill Screen	화면 채우기
++	Filter	필터
++	Filter fields	필드 거르기
++	Filter:	필터:
++	Find	찾기
++	Find:	찾기:
++	First	첫 번째
++	First commit	첫 번째 커밋
++	First line	첫 줄
++	Fit	맞춤
++	Fit in View	화면에 맞추기
++	Fit Screen	화면에 맞추기
++	Fixed	고정
++	Fixed Keys	고정 키
++	Fixed Ratio	고정 비율
++	Fixed Size	고정 크기
++	Flip	뒤집기
++	Float	떼어 내기
++	Folder	폴더
++	Folder agents can open from	에이전트가 파일을 열 수 있는 폴더
++	Folder unavailable	폴더를 사용할 수 없음
++	Folders	폴더
++	Font	글꼴
++	Font family	글꼴 패밀리
++	Font size	글꼴 크기
++	font, typeface	글꼴, 폰트, 서체
++	Fonts	글꼴
++	Format	서식
++	Format:	서식:
++	Frames	프레임
++	frames	프레임
++	French	프랑스어
++	From	시작
++	Fuchsia	푸시아
++	Full	전체
++	Full Screen Mode	전체 화면 모드
++	Gain	게인
++	Gap	간격
++	Gaussian Blur	가우시안 흐림
++	Gaussian Blur…	가우시안 흐림…
++	General	일반
++	Generate	생성
++	GitHub's request limit was reached. Try again later.	GitHub 요청 한도에 도달했습니다. 나중에 다시 시도하세요.
++	Give this command the shortcut you pressed	방금 누른 단축키를 이 명령에 지정합니다
++	Go To	이동
++	Go to Conflict	충돌로 이동
++	Good	좋음
++	Grab bag	기타
++	Gradient	그레이디언트
++	Gradients	그레이디언트
++	Graphic	그래픽
++	Gray	회색
++	gray, grey	회색, 그레이
++	Grayscale	회색조
++	grayscale, greyscale	회색조, 흑백
++	Green	초록
++	Grid	격자
++	Grid View	격자 보기
++	Group	그룹
++	Guides	안내선
++	Gutter	간격
++	Hand	손 도구
++	Handle Frames:	핸들 프레임:
++	Hard	강하게
++	Hard Light	하드 라이트
++	Hard Mix	하드 혼합
++	Hardness:	경도:
++	Has animations	애니메이션 있음
++	Heading	머리글
++	Hear this voice	이 음성 들어 보기
++	Height	높이
++	Height:	높이:
++	Help	도움말
++	Hex color	16진수 색상
++	Hexagon	육각형
++	Hidden	숨김
++	Hide	숨기기
++	Hide bar	막대 숨기기
++	Hide Grid	격자 숨기기
++	Hide Others	다른 항목 숨기기
++	Hide password	암호 숨기기
++	Hide {app}	{app} 가리기
++	High	높음
++	High Resolution	고해상도
++	High resolution	고해상도
++	Highlight	형광펜
++	Highlights	밝은 영역
++	Histogram	히스토그램
++	History	작업 내역
++	History Brush Source	작업 내역 브러시 소스
++	Hold	홀드
++	Hold delay (seconds):	길게 누르기 지연 시간(초):
++	Hold Filters	필터 고정
++	Hold On	고정 위치
++	Hold Shortcuts	길게 누르기 단축키
++	Hold {chord}	{chord} 누르고 있기
++	Home	홈
++	Horizontal	가로
++	horizontal	가로
++	Horizontal guide	가로 안내선
++	Horizontal ruler	가로 눈금자
++	Horizontal scroll bar	가로 스크롤 막대
++	Hue	색조
++	Hue/Saturation…	색조/채도…
++	Hyphens	하이픈
++	Ignore Hours	시간 무시
++	Image	이미지
++	Image Size	이미지 크기
++	image, picture, photo, img, bitmap	이미지, 그림, 사진, 비트맵
++	Images	이미지
++	Import	가져오기
++	Import as New Set	새 세트로 가져오기
++	Import “{set}”	“{set}” 가져오기
++	Imported	가져옴
++	Imported as “{set}”	“{set}” 이름으로 가져옴
++	Import…	가져오기…
++	in	시작
++	in a context that is not imported	가져오지 않는 적용 위치에 있음
++	In Points	시작 표시
++	Inches	인치
++	Include	포함
++	Indent	들여쓰기
++	Index	색인
++	Indigo	인디고
++	Info	정보
++	Inks	잉크
++	Input	입력
++	Insert	삽입
++	Inside	안쪽
++	Install Plug-in…	플러그인 설치…
++	Installing…	설치 중…
++	Interface	인터페이스
++	Interlaced	인터레이스
++	Intersect	교차
++	Invalid guide layout	안내선 레이아웃이 올바르지 않습니다
++	Iris	아이리스
++	Italic	기울임꼴
++	italic	기울임꼴
++	Japanese	일본어
++	Just now	방금 전
++	Keep	유지
++	Keep Both	둘 다 유지
++	Keep editable	편집 가능하게 유지
++	key code {n} is not known	알 수 없는 키 코드 {n}
++	key sequences are not supported	키를 차례로 누르는 단축키는 지원하지 않습니다
++	Key: {key}	키: {key}
++	Keyboard	키보드
++	Keyboard Shortcuts	키보드 단축키
++	Keyboard Shortcuts (JSON)	키보드 단축키(JSON)
++	Keyboard Shortcuts…	키보드 단축키…
++	Keyboard: US	키보드: 미국
++	Keyboard: US (macOS)	키보드: 미국(macOS)
++	Keys	키
++	Keywords	키워드
++	Kind	종류
++	Label	레이블
++	Labels	레이블
++	Landscape	가로
++	Language	언어
++	Large	크게
++	Larger Thumbnails	축소판 크게
++	Lasso	올가미
++	Last	마지막
++	Last commit	최근 커밋
++	Last Opened	마지막으로 연 날짜
++	Latch	래치
++	Later	나중에
++	Layer	레이어
++	Layer Count	레이어 수
++	Layers	레이어
++	Layout	레이아웃
++	Leading	행간
++	Leave both fields empty to remove the password.	암호를 없애려면 두 칸을 모두 비워 두세요.
++	Leave empty for automatic size	자동 크기로 하려면 비워 두세요
++	Left	왼쪽
++	Legal	리걸
++	Length	길이
++	Letter	레터
++	Letters	글자
++	Level	레벨
++	Levels	레벨
++	Levels…	레벨…
++	Library	라이브러리
++	Light	밝게
++	Light Blue	연한 파랑
++	Light Gray	밝은 회색
++	Light Red	연한 빨강
++	Lighten	밝게 하기
++	Lightness	명도
++	Limiter	리미터
++	Line	줄
++	Line delta	줄 증감
++	line {n}	{n}번째 줄
++	Linear Burn	선형 번
++	Linear Light	선형 라이트
++	Lines	선
++	Lines +/−	줄 +/−
++	Lines added	추가된 줄
++	Lines deleted	삭제된 줄
++	Lines/Centimetre	선/센티미터
++	Lines/Inch	선/인치
++	Links	링크
++	List	목록
++	List View	목록 보기
++	Lists	목록
++	Loaded {file}	{file} 파일을 불러왔습니다
++	Location	위치
++	Lock	잠금
++	Lock Guides	안내선 잠금
++	Lock {row}	{row} 잠금
++	Locked	잠김
++	Logo	로고
++	Looking for files…	파일을 찾는 중…
++	Loop	순환
++	Low	낮음
++	Lower Third – Slab	하단 자막 – 판
++	Lower Thirds	하단 자막
++	lowercase	소문자
++	Luminosity	광도
++	Magenta	마젠타
++	Main menu	기본 메뉴
++	Maintain aspect ratio	가로세로 비율 유지
++	Make all settings the same	모든 설정을 같게
++	Manage presets	사전 설정 관리
++	Margin	여백
++	Margins	여백
++	Mark	시작/끝 표시
++	Mark as decorative	장식용으로 표시
++	Marker	마커
++	Marks	표시
++	Mask	마스크
++	Masks	마스크
++	Match Case	대/소문자 구분
++	Matched without change	변경 없이 일치
++	Matte	매트
++	Maximize	최대화
++	Maximize Frame	프레임 최대화
++	Maximum	최대
++	maximum	최댓값
++	Measurement Scale	측정 축척
++	Medium	보통
++	Medium Blue	중간 파랑
++	Menu	메뉴
++	Menu bar	메뉴 막대
++	Merged PRs	병합된 PR
++	Metadata	메타데이터
++	metadata	메타데이터
++	Method	방법
++	Metres	미터
++	Mid	중간
++	Middle	가운데
++	Millimetres	밀리미터
++	Milliseconds	밀리초
++	Minimize	최소화
++	Minimum	최소
++	minimum	최솟값
++	Minutes	분
++	Mix	믹스
++	Mixdown video	비디오 믹스다운
++	Mixed	혼합
++	Mobile	모바일
++	Mode	모드
++	Model	모델
++	Models	모델
++	Modified	수정됨
++	modifier code {n} is not known	알 수 없는 보조키 코드 {n}
++	Modifier on	보조키 켜짐
++	modifier {key} given twice	보조키 {key} 중복
++	Monitor controls	모니터 컨트롤
++	Mono	모노
++	Month	월
++	More	더 보기
++	More ({row})	더 보기({row})
++	More actions	추가 작업
++	More options	추가 옵션
++	More presets…	사전 설정 더 보기…
++	More tabs	탭 더 보기
++	more than one command fits	맞는 명령이 둘 이상 있음
++	Motion	모션
++	Mouse	마우스
++	Move	이동
++	Move bar	막대 이동
++	Move down	아래로 이동
++	Move panel column	패널 열 이동
++	Move Panel To	패널 이동 위치
++	Move panel window	패널 창 이동
++	Move tab group	탭 그룹 이동
++	Move to	이동 위치
++	Move up	위로 이동
++	Movies, audio and stills from disk	디스크의 동영상, 오디오, 스틸 이미지
++	Multiply	곱하기
++	Name	이름
++	Name (A–Z)	이름순(A–Z)
++	Name:	이름:
++	Narrow	좁게
++	Navigator	내비게이터
++	New	새로 만들기
++	new	새 색
++	New Bin	새 빈
++	New Document	새 문서
++	New Group	새 그룹
++	New Guide	새 안내선
++	New Guide Layout	새 안내선 레이아웃
++	New Layer	새 레이어
++	New Sequence	새 시퀀스
++	New Set…	새 세트…
++	New shortcut:	새 단축키:
++	New shortcut: {chord}	새 단축키: {chord}
++	New Window	새 창
++	New Workspace	새 작업 영역
++	New Workspace…	새 작업 영역…
++	New…	새로 만들기…
++	Next	다음
++	Next Mode	다음 모드
++	No	아니요
++	No colour	색상 없음
++	no command has this name	이 이름의 명령이 없음
++	No contributor data was built into this copy.	이 사본에는 기여자 데이터가 포함되어 있지 않습니다.
++	No Dither	디더링 없음
++	No document	문서 없음
++	No effects	효과 없음
++	No equivalent	해당 항목 없음
++	No errors	오류 없음
++	No events.	이벤트 없음
++	No fields match	일치하는 필드 없음
++	No file chosen	선택한 파일 없음
++	No file picker is available here.	여기서는 파일을 고를 수 없습니다.
++	No files	파일 없음
++	No findings	발견된 항목 없음
++	No history	기록 없음
++	No icons match your search.	검색에 맞는 아이콘이 없습니다.
++	No matches	일치 항목 없음
++	No matching commands	일치하는 명령 없음
++	No matching settings	맞는 설정이 없습니다
++	No metadata found	메타데이터가 없습니다
++	No model credits were built into this copy.	이 사본에는 모델 크레딧이 포함되어 있지 않습니다.
++	No modifier	보조키 없음
++	No pages	페이지 없음
++	No presets	사전 설정 없음
++	No presets match	일치하는 사전 설정 없음
++	No presets of this type.	이 종류의 사전 설정이 없습니다.
++	No properties	속성 없음
++	No recent files	최근 파일이 없습니다
++	No sheets	용지 없음
++	No templates match.	일치하는 템플릿 없음.
++	Noise	노이즈
++	None	없음
++	none	없음
++	Normal	표준
++	Not a hex color	16진수 색상이 아닙니다
++	Not assigned	지정 안 됨
++	Not available	사용할 수 없음
++	Not changed	변경 안 됨
++	Not matched	일치하지 않음
++	Not Now	나중에
++	Not read	읽지 않음
++	Not used by any command	어떤 명령에서도 쓰지 않음
++	Note	메모
++	Notes	메모
++	Nothing uses this key	이 키를 쓰는 명령이 없습니다
++	Now used by {command}	지금은 {command}에서 사용
++	Now used by {label}	지금은 {label}에서 사용
++	Number	개수
++	numeric keypad key read as main key	숫자 키패드 키를 기본 키로 읽음
++	Object	개체
++	Off	끄기
++	Offline	오프라인
++	Offset	오프셋
++	OK	확인
++	On	켜기
++	On toolbar	도구 모음에 있음
++	only a command of the other kind fits (tool or menu command)	다른 종류의 명령만 맞음(도구 또는 메뉴 명령)
++	Opacity	불투명도
++	opacity, transparency	불투명도, 투명도
++	Opacity:	불투명도:
++	Open	열기
++	Open a document first	먼저 문서를 열어 주세요
++	Open Anyway	그래도 열기
++	Open Link	링크 열기
++	Open path	열린 경로
++	Open Recent	최근 항목 열기
++	Opening {name}…	{name} 여는 중…
++	Open…	열기…
++	Optimized	최적화됨
++	Options	옵션
++	Options…	옵션…
++	Orange	주황
++	Orientation	방향
++	Original	원본
++	Other	기타
++	Other colour…	다른 색상…
++	out	끝
++	Outline edges	윤곽선
++	Output	출력
++	Output To	출력 위치
++	Outside	바깥쪽
++	Overlay	오버레이
++	Override media colour space:	미디어 색 공간 재정의:
++	Page	페이지
++	Page information	페이지 정보
++	Page {p} of {n}	페이지 {p} / {n}
++	Pages	페이지
++	pages	페이지
++	Painting	페인팅
++	Pan	팬
++	Pane options	창 옵션
++	Panel	패널
++	Panel locations are always saved in the workspace.	패널 위치는 항상 작업 영역에 저장됩니다.
++	Panel Menu	패널 메뉴
++	Panel menu	패널 메뉴
++	Panel Options…	패널 옵션…
++	Panel or context	패널 또는 적용 위치
++	Panels	패널
++	Paper	용지
++	Paragraph	단락
++	Part of	소속
++	Password	암호
++	Password required	암호 필요
++	Password strength	암호 강도
++	Password-protected	암호로 보호됨
++	Paste	붙여넣기
++	Pasteboard	작업 영역 바깥
++	Path	패스
++	Paths	패스
++	Pattern	패턴
++	Patterns	패턴
++	Pause	일시 정지
++	Pen	펜
++	Pencil	연필
++	Per Inch	인치당
++	Percent	백분율
++	Performance	성능
++	Permissions password	권한 암호
++	Photo	사진
++	Picas	파이카
++	Pick a date	날짜 선택
++	Pick by	선택 기준
++	picked	선택됨
++	Picture	그림
++	Picture part	그림 영역
++	Pictures	그림
++	Pin bar position	막대 위치 고정
++	Pin Folder…	폴더 고정…
++	Pin Light	핀 라이트
++	Pin the folders you open often.	자주 여는 폴더를 고정하세요.
++	Pink	분홍
++	Pinned folder	고정한 폴더
++	Pinned Folders	고정한 폴더
++	Pixel Aspect Ratio	픽셀 종횡비
++	Pixels	픽셀
++	Pixels/Centimetre	픽셀/센티미터
++	Pixels/Inch	픽셀/인치
++	Play	재생
++	Plug-ins	플러그인
++	Points	포인트
++	Polygon	다각형
++	Portrait	세로
++	Position	위치
++	Post-roll	포스트롤
++	Postcard	엽서
++	Poster	포스터
++	Preferences	환경 설정
++	Preferences can't be saved	환경설정을 저장할 수 없습니다
++	Preferences saved	환경설정을 저장했습니다
++	Preferences were reset; the unreadable file was kept as {path}.	환경설정을 초기화했습니다. 읽을 수 없는 파일은 {path}(으)로 보관했습니다.
++	Preferences won't be saved: {reason}	환경설정이 저장되지 않습니다: {reason}
++	preferences, settings, prefs	환경설정, 설정
++	Preferences…	환경 설정…
++	Preserve	유지
++	Preset	사전 설정
++	Preset actions	사전 설정 동작
++	Preset Manager	사전 설정 관리자
++	Preset menu	사전 설정 메뉴
++	Preset name	사전 설정 이름
++	Preset Type	사전 설정 종류
++	Presets	사전 설정
++	Press a key without modifiers	보조키 없이 키를 누르세요
++	press keys	키를 누르세요
++	Preview	미리 보기
++	Preview failed	미리보기 실패
++	Preview failed: {error}	미리보기 실패: {error}
++	Preview unavailable	미리보기를 사용할 수 없음
++	Preview: page {p} of {n}	미리 보기: {n} 페이지 중 {p} 페이지
++	Preview: sheet {p} of {n}	미리보기: {n}장 중 {p}장
++	Previous	이전
++	Print	인쇄
++	Print production	인쇄 제작
++	Printing allowed	인쇄 허용됨
++	Producer	변환 프로그램
++	Profile	프로필
++	Progress	진행 상황
++	Progressive	프로그레시브
++	Proof Setup	교정 설정
++	Properties	속성
++	Proxy	프록시
++	Purple	보라
++	Quality	품질
++	Quit {app}	{app} 종료
++	Radial Blur	방사형 흐림
++	Radius	반지름
++	Random	무작위
++	Range	범위
++	Rating of {name}	{name}의 별점
++	Ratio	비율
++	Rays	광선
++	Re-type Password	암호 재입력
++	Read	읽기
++	Real name	실명
++	Recent	최근 항목
++	Recent file	최근 파일
++	Recent Files	최근 파일
++	Recognize Text	텍스트 인식
++	Record	녹화
++	Record a key	키 녹화
++	Recover	복구
++	Recover Unsaved Work	저장하지 않은 작업 복구
++	Rectangle	직사각형
++	Red	빨강
++	Redo	다시 실행
++	Reduce Noise	노이즈 감소
++	Reduce Rumble	럼블 감소
++	Reference point	기준점
++	reflect, flip	반사, 뒤집기, 반전
++	Registration marks	등록 표시
++	Regular	보통
++	rejected	제외됨
++	Relative	상대
++	Release Notes	릴리스 정보
++	Remove	제거
++	Remove from Recent	최근 항목에서 제거
++	Remove {chord} from {label}	{label}에서 {chord} 제거
++	Remove {name} from Recent	최근 항목에서 {name} 제거
++	remove, delete, erase, clear	제거, 삭제, 지우기, 없애기
++	Rename	이름 바꾸기
++	Rename Group…	그룹 이름 바꾸기…
++	Rename…	이름 바꾸기…
++	Rendering preview	미리보기 렌더링 중
++	Rendering:	렌더링:
++	Rendering…	렌더링 중…
++	Reopen Closed Tab	닫은 탭 다시 열기
++	Replace	바꾸기
++	Replace file	파일 바꾸기
++	Replace it with this document, or cancel and use Save As to keep both.	이 문서로 바꾸거나, 취소한 뒤 다른 이름으로 저장해 둘 다 보관하세요.
++	Replace {chord} for {label}	{label}의 {chord} 바꾸기
++	Replace {old} for {command} with {chord}, which is used by {label}	{command}: {old} 대신 {label}에서 쓰는 {chord} 지정
++	Replace…	바꾸기…
++	Reply	답글
++	Report	보고서
++	Report an Issue…	문제 신고…
++	Require a password to open the document	문서를 열 때 암호 요구
++	reserved by the system	시스템에서 쓰는 키
++	Reset	재설정
++	Reset All	모두 초기화
++	Reset All…	모두 초기화…
++	Reset bar position	막대 위치 초기화
++	Reset Columns	열 초기화
++	Reset Section	이 항목 초기화
++	Reset to default	기본값으로 되돌리기
++	Reset to default: {value}	기본값으로 되돌리기: {value}
++	Reset View	보기 초기화
++	Reset Zero Point	원점 초기화
++	Reset…	재설정…
++	Resize panel window	패널 창 크기 조절
++	Resize panels	패널 크기 조절
++	Resize views	보기 크기 조정
++	Resize Windows to Fit	창 크기를 맞춤
++	Resolution	해상도
++	Restart to Update	다시 시작하여 업데이트
++	Restore	복원
++	Restore Defaults	기본값 복원
++	Restore every default shortcut in this set?	이 세트의 모든 기본 단축키를 복원할까요?
++	Restore Frame	프레임 복원
++	Restore Original	원래대로 복원
++	Restore the default for {label}	{label} 기본값 복원
++	Reverb	잔향
++	Reverse the order	순서 뒤집기
++	Revert	되돌리기
++	Revert Set	세트 되돌리기
++	Revert “{name}” to the last saved version? Your changes will be lost.	“{name}”을(를) 마지막으로 저장한 상태로 되돌릴까요? 변경 내용이 사라집니다.
++	Review	검토
++	RGB Color	RGB 색상
++	Right	오른쪽
++	Right to left	오른쪽에서 왼쪽
++	Rotate	회전
++	rotate, turn, spin	회전, 돌리기
++	Rotation	회전
++	Rotation Angle	회전 각도
++	Rotation compass	회전 나침반
++	Rows	행
++	Ruler origin	눈금자 원점
++	Ruler units	눈금자 단위
++	Rulers	눈금자
++	Rules	규칙
++	Run	실행
++	Sample	미리보기
++	Sample Rate:	샘플 레이트:
++	Saturation	채도
++	Save	저장
++	Save a Copy	사본 저장
++	Save and Update	저장하고 업데이트
++	Save anyway	그래도 저장
++	Save as New Preset…	새 사전 설정으로 저장…
++	Save As…	다른 이름으로 저장…
++	Save as…	다른 이름으로 저장…
++	Save changes to “{set}”?	“{set}”의 변경 사항을 저장할까요?
++	Save or close your open work first; the update restarts the app.	열어 둔 작업을 먼저 저장하거나 닫으세요. 업데이트하면 앱이 다시 시작됩니다.
++	Save Preset	사전 설정 저장
++	Save Project	프로젝트 저장
++	Saved	저장됨
++	Saved {file}	{file} 파일을 저장했습니다
++	Save…	저장…
++	Saving	저장
++	Saving your work…	작업 저장 중…
++	Scale	크기 조절
++	Scale Attribute Times	속성 시간 비율 조정
++	Scale Height	비율 높이
++	Scale Width	비율 너비
++	scale, resize	크기, 비율, 배율
++	Scratch Disks	스크래치 디스크
++	Scratch Sizes	스크래치 크기
++	Scratch: {used}/{available}	스크래치: {used}/{available}
++	Screen	스크린
++	Screen Mode	화면 모드
++	Scroll all open document windows when using the hand tool	손 도구를 쓸 때 열려 있는 모든 문서 창을 함께 스크롤합니다
++	Scroll All Windows	모든 창 스크롤
++	Scroll bars	스크롤 막대
++	Scroll down	아래로 스크롤
++	Scroll left	왼쪽으로 스크롤
++	Scroll right	오른쪽으로 스크롤
++	Scroll up	위로 스크롤
++	Scrubby Zoom	끌어서 확대/축소
++	Seafoam	씨폼
++	Search	검색
++	Search by key	키로 검색
++	Search commands	명령 검색
++	Search commands, tools and panels…	명령, 도구, 패널 검색…
++	Search entries	항목 검색
++	Search icons	아이콘 검색
++	Search menus	메뉴 검색
++	Search results	검색 결과
++	Search settings	설정 검색
++	Search templates	템플릿 검색
++	Search Tools	도구 검색
++	Search:	검색:
++	Seconds	초
++	seconds	초
++	Security	보안
++	Select	선택
++	Select a command first	먼저 명령을 선택하세요
++	Select a command to see and change its shortcuts	단축키를 보고 바꾸려면 명령을 선택하세요
++	Select All	모두 선택
++	Select an artboard or a layer inside one.	아트보드나 아트보드 안의 레이어를 선택하세요.
++	Select {name}	{name} 선택
++	Selected Artboards	선택한 아트보드
++	Selection	선택 영역
++	Selective	선택적
++	Sensitivity	감도
++	Sequence	시퀀스
++	Sequences	시퀀스
++	Services	서비스
++	Set name:	세트 이름:
++	Set Password	암호 설정
++	Set {row} as History Brush Source	{row} 상태를 작업 내역 브러시 소스로 설정
++	Set:	세트:
++	Settings	설정
++	Settings…	설정…
++	Several descriptions	설명이 여러 개임
++	Shadow	그림자
++	Shadows	어두운 영역
++	Shape	모양
++	Shapes	모양
++	Share	공유
++	Shares a shortcut with another command	다른 명령과 단축키를 함께 씁니다
++	Sharpen	선명하게
++	Sheet {p} of {n}	{n}장 중 {p}장
++	Shortcut	단축키
++	Show	표시
++	Show All	모두 표시
++	Show Grid	격자 표시
++	Show in Folder	폴더에서 보기
++	Show in one column	한 열로 표시
++	Show in two columns	두 열로 표시
++	Show less	간략히 보기
++	Show more	더 보기
++	Show password	암호 표시
++	Show Rulers	눈금자 표시
++	Show rulers	눈금자 표시
++	Show the whole path	전체 경로 표시
++	Show {row}	{row} 표시
++	Show:	표시:
++	Signature	서명
++	signature	서명
++	Size	크기
++	Sketch	스케치
++	Skip Tour	둘러보기 건너뛰기
++	Skipped	건너뜀
++	Slices	분할 영역
++	Slider	슬라이더
++	Small	작게
++	Smaller Thumbnails	축소판 작게
++	Smooth	부드럽게
++	Snap to Grid	격자에 스냅
++	Snap to grid	격자에 스냅
++	Soft	부드럽게
++	Soft Light	소프트 라이트
++	Softness	부드러움
++	Solid	실선
++	Solo	솔로
++	Some preferences were reset	일부 환경설정이 초기화되었습니다
++	Sort	정렬
++	Sort by	정렬 기준
++	Sort By Name	이름순 정렬
++	Sound	사운드
++	Source	소스
++	Source and sequence	소스와 시퀀스
++	Spacing	간격
++	Spin	회전
++	Square	정사각형
++	Stack	쌓기
++	Stacked	누적
++	Stamp	도장
++	Standard	표준
++	Star	별
++	Start	시작
++	Status	상태
++	Still rendering…	아직 렌더링 중…
++	Stop	중지
++	Strength	강도
++	Strength: {strength}	강도: {strength}
++	Stroke	선
++	Strong	강함
++	Studio	스튜디오
++	Style	스타일
++	Style:	스타일:
++	Styles	스타일
++	Subtract	빼기
++	Success	성공
++	Suggestions ({n})	제안({n})
++	Summarize…	요약…
++	Summary	요약
++	Swaps height and width	높이와 너비를 바꿉니다
++	swatch, palette	견본, 팔레트, 스와치
++	Swatches	견본
++	Symbol	기호
++	Symbols	심볼
++	Sync with System	시스템과 동기화
++	Synchronize Point	동기화 지점
++	System	시스템
++	System Info…	시스템 정보…
++	Tab	탭
++	Table	표
++	Tables	표
++	Tabloid	타블로이드
++	Tabs	탭
++	Take It	가져와서 지정
++	taken by a later entry	뒤에 나온 항목이 가져감
++	taken by {label}	{label}에서 가져감
++	Taken from other commands	다른 명령에서 가져옴
++	Target	대상
++	Teal	청록
++	Tear Off Group	그룹 떼어내기
++	Template	템플릿
++	Templates	템플릿
++	Text	텍스트
++	text, type	텍스트, 글자, 문자
++	That password is not correct.	암호가 올바르지 않습니다.
++	The app	앱
++	The columns or rows, their size and gutter must fit inside the margins.	열이나 행의 크기와 간격은 여백 안에 들어가야 합니다.
++	The current workspace can't be deleted.	현재 작업 영역은 삭제할 수 없습니다.
++	The file is larger than a keyboard shortcut set can be.	키보드 단축키 세트로 쓰기에는 파일이 너무 큽니다.
++	The file is missing	파일이 없습니다
++	The file is too large	파일이 너무 큽니다
++	the file system reported an error	파일 시스템에서 오류를 보고했습니다
++	the file was not found	파일을 찾을 수 없습니다
++	The layout would make too many guides.	이 레이아웃은 안내선을 너무 많이 만듭니다.
++	The margins must leave space inside the target.	여백을 뺀 안쪽 공간이 남아야 합니다.
++	The name in the save dialog was “{answered}”.	저장 대화상자에서 입력한 이름은 “{answered}”입니다.
++	The name is empty, too long or has control characters	이름이 비어 있거나 너무 길거나 제어 문자가 들어 있습니다
++	The newest {shown} of {total}	전체 {total}개 중 최신 {shown}개
++	The passwords don't match.	암호가 일치하지 않습니다.
++	The picture could not be made	그림을 만들 수 없습니다
++	The picture could not be read	그림을 읽을 수 없습니다
++	The preferences file held values {app} can't read for {paths}. Those settings are back to their defaults; the rest of your preferences loaded.	환경설정 파일에 {app}에서 읽을 수 없는 값이 있습니다({paths}). 해당 설정은 기본값으로 되돌리고 나머지 환경설정은 불러왔습니다.
++	the scope is unknown	알 수 없는 적용 범위
++	the scope name is not valid	적용 범위 이름이 올바르지 않습니다
++	The scope {scope} is unknown	{scope}: 알 수 없는 적용 범위입니다
++	The set was not found	세트를 찾을 수 없습니다
++	the set's shortcuts could not be added	세트의 단축키를 추가할 수 없음
++	the shortcut has no key	단축키에 키가 없습니다
++	the shortcut is too long	단축키가 너무 깁니다
++	The shortcuts changed. Try the replacement again.	단축키가 바뀌었습니다. 다시 바꿔 보세요.
++	the shortcuts could not be removed	단축키를 제거할 수 없음
++	The thumbnail could not be made	축소판을 만들 수 없습니다
++	The update check failed.	업데이트를 확인하지 못했습니다.
++	The update could not be installed: {reason}	업데이트를 설치할 수 없습니다: {reason}
++	The update is installed. Close {app} to finish; it restarts by itself.	업데이트를 설치했습니다. {app} 앱을 닫으면 마무리되고 자동으로 다시 시작됩니다.
++	Theme	테마
++	There are too many sets	세트가 너무 많습니다
++	These settings aren't available yet.	아직 사용할 수 없는 설정입니다.
++	These settings can't be applied yet.	아직 이 설정을 적용할 수 없습니다.
++	These settings can't be applied: {error}	이 설정을 적용할 수 없습니다: {error}
++	Thick	굵게
++	This command is unknown	알 수 없는 명령입니다
++	This file is from a newer version (format {n})	더 새로운 버전에서 만든 파일입니다(형식 {n})
++	This is not a craft-keymap file	craft-keymap 파일이 아닙니다
++	This is not a shortcut set file	단축키 세트 파일이 아닙니다
++	this is not available here	여기서는 사용할 수 없습니다
++	This name can't be used.	이 이름은 쓸 수 없습니다.
++	This saved text is not a shortcut and is not used.	저장된 이 텍스트는 단축키가 아니어서 쓰지 않습니다.
++	This tool is already on the toolbar, grouped with other tools. To remove it, close this drawer, pick the tool from its group on the toolbar, then reopen the drawer and drag the tool's button into this list.	이 도구는 이미 도구 모음에 다른 도구와 함께 묶여 있습니다. 제거하려면 이 서랍을 닫고 도구 모음의 묶음에서 이 도구를 고른 다음, 서랍을 다시 열고 도구 단추를 이 목록으로 끌어 놓으세요.
++	This tool is already on the toolbar. To remove it, drag it from the toolbar into this list.	이 도구는 이미 도구 모음에 있습니다. 제거하려면 도구 모음에서 이 목록으로 끌어 놓으세요.
++	Threshold	한계값
++	Thumbnail Size	썸네일 크기
++	Thumbnail size	축소판 크기
++	Tile	바둑판식 배열
++	Timecode	타임코드
++	Timeline	타임라인
++	Times	시간
++	Timing	소요 시간
++	Timing: {value}	소요 시간: {value}
++	Tint	색조
++	Title	제목
++	Title Bar	제목 표시줄
++	Today	오늘
++	Too many shortcuts are assigned	지정된 단축키가 너무 많습니다
++	Tool	도구
++	Toolbar	도구 모음
++	Tools	도구
++	Top	위쪽
++	Top left	왼쪽 위
++	Top right	오른쪽 위
++	Touch	터치
++	trace, vectorize	추적, 벡터화
++	Tracking	자간
++	Transform	변형
++	Transparency	투명도
++	Transparent	투명
++	Triangle	삼각형
++	Trim audio files	오디오 파일 트림
++	Trim marks	재단 표시
++	Turn on Columns, Rows or Margin.	열, 행, 여백 중 하나를 켜세요.
++	Type	종류
++	Type Password	암호 입력
++	Type…	유형…
++	Unchecked	선택 안 됨
++	Underline	밑줄
++	Undo	실행 취소
++	Undo Changes	변경 취소
++	Undock Panel	패널 도킹 해제
++	Undock Panel Group	패널 그룹 분리
++	Ungroup	그룹 해제
++	Unit	단위
++	unite, combine	합치기, 결합, 병합
++	Units	단위
++	unknown key {key}	알 수 없는 키 {key}
++	unknown modifier {key}	알 수 없는 보조키 {key}
++	Unlock	잠금 해제
++	Unpin	고정 해제
++	Unpin {name}	{name} 고정 해제
++	Unrated	등급 없음
++	Unreadable	읽을 수 없음
++	Unsaved changes	저장하지 않은 변경 사항
++	unsupported modifier {key}	지원하지 않는 보조키 {key}
++	Untitled	제목 없음
++	Up	위쪽
++	Update	업데이트
++	Update and Restart	업데이트하고 다시 시작
++	Update available	업데이트가 있습니다
++	Update checks are turned off in {app}.	{app}에서는 업데이트 확인이 꺼져 있습니다.
++	Update ready. Close {app} to install it.	업데이트가 준비되었습니다. {app} 앱을 닫으면 설치됩니다.
++	Updates have not been checked yet.	아직 업데이트를 확인하지 않았습니다.
++	Updating preview	미리보기 업데이트 중
++	Use Default	기본값 사용
++	Use Default Graphics	기본 그래픽 사용
++	Use now	지금 사용
++	Use system title bar	시스템 제목 표시줄 사용
++	Use:	사용:
++	User	사용자
++	Username	사용자 이름
++	Value	값
++	Version	버전
++	Version {version}	버전 {version}
++	Vertical	세로
++	vertical	세로
++	Vertical guide	세로 안내선
++	Vertical ruler	세로 눈금자
++	Vertical scroll bar	세로 스크롤 막대
++	Video	비디오
++	Video Attributes	비디오 속성
++	View	보기
++	View {n}	보기 {n}
++	Violet	보라
++	Visibility {row}	{row} 표시 여부
++	Visible area horizontal position	보이는 영역의 가로 위치
++	Visible area vertical position	보이는 영역의 세로 위치
++	Vivid Light	선명한 라이트
++	W:	너비:
++	Warning	경고
++	Warnings	경고
++	Warnings and Errors	경고 및 오류
++	Watermark	워터마크
++	watermark	워터마크
++	Weak	약함
++	Web	웹
++	Website	웹 사이트
++	What's New	새로운 기능
++	White	흰색
++	Whole frame	틀 전체
++	Width	너비
++	Width:	너비:
++	Will change	변경 예정
++	Window	창
++	With Shortcut	단축키 있음
++	Working	작업 중
++	Workspace	작업 영역
++	Write	쓰기
++	Yards	야드
++	Year	연
++	Yellow	노랑
++	Yes	예
++	Yesterday	어제
++	ZIP	ZIP 형식
++	Zoom	확대/축소
++	Zoom all open document windows when using the Zoom Tool	확대/축소 도구를 쓸 때 열려 있는 모든 문서 창을 함께 확대/축소합니다
++	Zoom All Windows	모든 창 확대/축소
++	Zoom direction	확대/축소 방향
++	Zoom In	확대
++	Zoom in	확대
++	Zoom Out	축소
++	Zoom out	축소
++	zoom, magnify	확대, 축소, 줌
++	{app} keeps retrying; until a save succeeds, preference changes are lost when it closes.	{app}에서 계속 다시 시도합니다. 저장에 성공하기 전에 닫으면 환경설정 변경 내용이 사라집니다.
++	{app} updated to {version}.	{app} 앱이 {version} 버전으로 업데이트되었습니다.
++	{app} {running} follows the version chosen in the launcher, so it does not update itself.	{app} {running}은 런처에서 고른 버전을 따르므로 스스로 업데이트하지 않습니다.
++	{app} {running} is the newest version.	{app} {running}이 최신 버전입니다.
++	{app} {version} is available with the latest features and bug fixes.	최신 기능과 수정이 담긴 {app} {version}이(가) 나왔습니다.
++	{chord} (Default)	{chord}(기본값)
++	{chord} (press again for a double press)	{chord}(두 번 누르기로 지정하려면 다시 누르세요)
++	{chord} for {command} cannot be saved in its current scope	{command}의 {chord} 단축키는 현재 적용 범위에 저장할 수 없습니다
++	{chord} is reserved by the system	{chord} 키는 시스템에서 씁니다
++	{chord} is used by {label}	{chord}: {label}에서 사용 중
++	{chord} is used by {label}. Accept keeps both.	{chord}: {label}에서 사용 중입니다. 수락하면 둘 다 유지됩니다.
++	{chord} is used by {label}. Accept takes it from there.	{chord}: {label}에서 사용 중입니다. 수락하면 이 명령으로 옮겨집니다.
++	{chord} was removed from {label}	{label}에서 {chord} 단축키를 제거했습니다
++	{distance} above centre	가운데에서 위로 {distance}
++	{distance} below centre	가운데에서 아래로 {distance}
++	{distance} left of centre	가운데에서 왼쪽으로 {distance}
++	{distance} right of centre	가운데에서 오른쪽으로 {distance}
++	{key}: listed more than once	{key}: 두 번 이상 나옵니다
++	{key}: no command has this name	{key}: 이 이름의 명령이 없습니다
++	{key}: part of the entry was dropped	{key}: 항목의 일부를 뺐습니다
++	{key}: the scope in “{text}” is unknown	{key}: “{text}”의 적용 범위를 알 수 없습니다
++	{key}: {text} is reserved by the system	{key}: {text} 키는 시스템에서 씁니다
++	{key}: “{text}” is not a shortcut ({error})	{key}: 단축키가 아닙니다 - “{text}”({error})
++	{label} (Changed)	{label}(변경됨)
++	{label} (cycles)	{label}(번갈아 전환)
++	{label} ({scope}, both work)	{label}({scope}, 둘 다 작동)
++	{label} keeps its shortcuts (matched by a panel menu name)	{label}: 기존 단축키 유지(패널 메뉴 이름으로 일치)
++	{label} label	{label} 레이블
++	{label}: press keys	{label}: 키를 누르세요
++	{label}: {chord} (Now used by {holder})	{label}: {chord}(지금은 {holder}에서 사용)
++	{menu} Menu	{menu} 메뉴
++	{name} (built-in)	{name}(기본 제공)
++	{name} (missing)	{name}(없음)
++	{name} end	{name} 끝
++	{name} high	{name} 최댓값
++	{name} in degrees	{name}(도)
++	{name} low	{name} 최솟값
++	{name} opacity	{name} 불투명도
++	{name} {row}, {column}	{name} {row}행 {column}열
++	{n} hyphens	{n}하이픈
++	{n} items	항목 {n}개
++	{n} letters	{n}글자
++	{n} match	{n}개 일치
++	{n} matches	{n}개 일치
++	{n} min	{n}분
++	{n} of {total}	{total}개 중 {n}번째
++	{n} s	{n}초
++	{n} sessions have unsaved changes:	세션 {n}개에 저장 안 된 변경 사항이 있습니다:
++	{panel} Panel	{panel} 패널
++	{shown} of {n} results. Keep typing to narrow them.	결과 {n}개 중 {shown}개입니다. 더 입력하면 범위가 좁혀집니다.
++	{tab}, modified	{tab}, 수정됨
++	{time} left	{time} 남음
++	{title} moved to position {position} of {count}	{title}을(를) {count}개 중 {position}번째로 옮겼습니다
++	{title} — Edited	{title} — 편집됨
++	{width} × {height} at {x}, {y}	{x}, {y} 위치에 {width} × {height}
++	ΔLOC	Δ코드 줄
++	“{name}” already exists. Replace it?	“{name}”이(가) 이미 있습니다. 바꿀까요?
++	“{name}” has damaged data. Open it anyway?	“{name}”에 손상된 데이터가 있습니다. 그래도 열까요?
++	“{name}” has unsaved changes from an earlier run, autosaved {age}.	이전 실행에서 저장하지 않은 “{name}”의 변경 내용이 있습니다. 자동 저장: {age}.
++	“{name}” was changed by another app after it was opened or saved here.	“{name}”을(를) 여기서 열거나 저장한 뒤 다른 앱이 변경했습니다.
++	−Bin	−구간
++	−LOC	−코드 줄
++	● Recording	● 녹화 중
++@id	aboutDialog.headFirst	처음
++@id	aboutDialog.headLast	마지막
++@id	aboutDialog.license	라이선스
++@id	aboutDialog.licenses	라이선스
++@id	bars.barTool	도구 모음
++@id	bars.itemsActions	동작
++@id	bars.itemsMore	더 보기
++@id	captionButton.maximize	최대화
++@id	captionButton.minimize	최소화
++@id	choice.ratingUnrated	등급 없음
++@id	choice.swatchEmpty	비어 있음
++@id	choice.swatchMixed	혼합
++@id	common.recording	녹음 중
++@id	deleteWorkspaceDialog.workspace	작업 영역
++@id	guideColor.custom	사용자 지정…
++@id	guideColor.cyan	청록
++@id	guides.atCentre	가운데
++@id	kbd.down	아래로
++@id	kbd.space	색 공간
++@id	kbd.up	위로
++@id	keyboardShortcuts.more	더 보기
++@id	keyboardShortcuts.theFileIsNotAPhotoshop	키보드 단축키 세트 파일이 아닙니다: {message}
++@id	keyboardShortcuts.typeMore	직접 입력…
++@id	list.labelFuchsia	자홍
++@id	list.labelGray	회색
++@id	list.labelIndigo	남색
++@id	list.labelOrange	주황
++@id	list.labelSeafoam	바다색
++@id	listManager.options	옵션…
++@id	listManager.run	실행
++@id	menu.barAll	메뉴
++@id	menu.panelExpand	펼치기
++@id	menu.panelMinimize	최소화
++@id	newWorkspaceDialog.menus	메뉴
++@id	newWorkspaceDialog.toolbar	도구 모음
++@id	param.chooseColor	선택…
++@id	param.eyedropper	스포이드
++@id	param.unit	단위
++@id	preferences.pagesLabel	페이지
++@id	preferences.prev	이전
++@id	presetPicker.mixed	혼합
++@id	prompt.customTitle	확인
++@id	recovery.protected	암호로 보호됨
++@id	sections.footerBarActions	동작
++@id	select.mixed	혼합
++@id	textField.mixed	혼합
++@id	textField.slider	슬라이더
++@id	thumbnails.rendering	렌더링 중…
++@id	thumbSize.large	크게
++@id	thumbSize.small	작게
++@id	tileGrid.tilePicked	선택됨
++@id	tileGrid.tileRejected	제외됨
++@id	treePicker.placeholder	선택…
++@id	units.decibelsName	데시벨
++@id	units.degreesName	도
++@id	units.framesPerSecondName	초당 프레임
++@id	units.percentName	퍼센트
++@id	units.timesName	배
++@id	workspaceSwitcher.menu	작업 영역
++@msg	cancelled	취소했습니다
++action wizard	Start	시작
++animation effects	Off	끄기
++animation effects	On	켜기
++certificate	Version	버전
++comment menu	Edit	편집
++key	Space	스페이스
++scroll speed	Fast	빠르게
++scroll speed	Normal	보통
++signature pad	Type	입력
++theme	Appearance	외관
++	Managed by the launch options (--control).	실행 옵션(--control)으로 관리됩니다.
++	Agents can connect on 127.0.0.1:{port}.	에이전트가 127.0.0.1:{port}에 연결할 수 있습니다.
++	Control Port	제어 포트
++	0 picks a free port; AI apps find it by themselves	0이면 비어 있는 포트를 고릅니다. AI 앱은 포트를 알아서 찾습니다
++	Folder agents can save to	에이전트가 파일을 저장할 수 있는 폴더
++	When {app} is closed	{app} 앱이 닫혀 있을 때
++	Open {app}	{app} 열기
++	Work without a window	창 없이 작업
++	Ask to open {app}	{app} 열지 물어보기
++	Allow Agent Control	에이전트 제어 허용
++	Agents can't connect: Allow Agent Control is off in the preferences file.	에이전트가 연결할 수 없습니다. 환경 설정 파일에서 에이전트 제어 허용이 꺼져 있습니다.
++	Agents can't connect: {app} has no settings folder (no home folder).	에이전트가 연결할 수 없습니다. {app} 앱의 설정 폴더가 없습니다(홈 폴더 없음).
++	Agents can't connect: the token file could not be written: {error}	에이전트가 연결할 수 없습니다. 토큰 파일을 쓸 수 없습니다: {error}
++	Couldn't listen on 127.0.0.1:{port}: {error}	127.0.0.1:{port}에서 연결을 받을 수 없습니다: {error}
++	Agents can't connect: the control port {port} is outside 0 to 65535.	에이전트가 연결할 수 없습니다. 제어 포트({port})가 0~65535 범위를 벗어났습니다.
++	Couldn't publish the agent connection: {error}	에이전트 연결 정보를 알릴 수 없습니다: {error}
+diff --git a/vendor/os-still/src/image_io.rs b/vendor/os-still/src/image_io.rs
+index 989160fc1..5f0bd01df 100644
+--- a/vendor/os-still/src/image_io.rs
++++ b/vendor/os-still/src/image_io.rs
+@@ -1,6 +1,6 @@
+ //! macOS — ImageIO. HEIC · AVIF · RAW 를 시스템이 푼다. RAW 는 macOS 판마다 여는 기종이 다르다.
+ //!
+-//! 실제 Mac 에서 돌려 보지 못했다(컴파일만 확인) — 회전 · 색 · RAW 크기는 실기로 본다.
++//! 회전 · 색 · 투명 · DNG 크기는 CI 의 macOS 실행기에서 시험이 본다. 실물 카메라 RAW 는 Mac 에서 열어 보지 못했다.
+ 
+ use std::ptr::NonNull;
+ 
+@@ -20,7 +20,8 @@ unsafe extern "C" {
+ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture, Error> {
+     let cannot = |why: &str| Error::CannotOpen(why.into());
+     let data = CFData::from_bytes(bytes);
+-    // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다.
++    // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다. 이름이 `.tif` 인 RAW 는 그 귀띔 때문에 보통 TIFF 로 열린다.
++    let extension = if raw && matches!(extension, "tif" | "tiff") { "dng" } else { extension };
+     // SAFETY: 돌려받은 문자열은 우리 몫이다("Create" 규칙). 옵션 사전은 CFString → CFString 이다.
+     let source = unsafe {
+         let tag_class = CFString::from_static_str("public.filename-extension");
+diff --git a/vendor/os-still/src/tests.rs b/vendor/os-still/src/tests.rs
+index e036994fa..3b556b6d6 100644
+--- a/vendor/os-still/src/tests.rs
++++ b/vendor/os-still/src/tests.rs
+@@ -591,12 +591,15 @@ const ALPHA_AVIF: &[u8] = include_bytes!("../testdata/quad-alpha.avif");
+ fn opens_the_samples(open: impl Fn(&[u8], &str) -> Result<Picture, Error>) {
+     let [r, g, b, w] = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]];
+     let clear = [r, [0, 255, 0, 128], [0, 0, 255, 0], w];
++    // ImageIO 는 행렬을 적지 않은 HEIC 를 BT.601 로 읽어 초록이 [21, 255, 8] 이고, CoreGraphics 는 다 투명한 자리의 색을 남기지 않는다.
++    let near = if cfg!(target_os = "macos") { 24 } else { 12 };
++    let same = |got: [u8; 4], want: [u8; 4]| (got[3], want[3]) == (0, 0) || got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < near);
+     for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w]), ("b.avif", ALPHA_AVIF, (640, 480), clear)] {
+         let p = open(bytes, name).expect(name);
+         assert_eq!((p.width, p.height, p.camera_preview, p.alpha_lost), (size.0, size.1, false, false), "{name}");
+         for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
+             let got = at(&p, x, y);
+-            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12), "{name} {x} {y}: {got:?}");
++            assert!(same(got, want), "{name} {x} {y}: {got:?}");
+         }
+     }
+     // 프로필을 놓치면 전화기 사진이 물빠진 색으로 보인다.
+@@ -614,7 +617,7 @@ fn ffmpeg_opens_them_as_the_system_does() {
+     assert!(ffmpeg::decode(&ffmpeg, &HEIC[..HEIC.len() * 9 / 10]).is_err());
+ }
+ 
+-/// Windows 는 이미지 확장이 있어야 하고 macOS 는 아직 돌려 본 적이 없어, JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`.
++/// Windows 는 이미지 확장이 있어야 해서 JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`. macOS 는 CI 가 전부 돌린다.
+ #[cfg(any(windows, target_os = "macos"))]
+ mod system_decoders {
+     use super::*;

@@ -1,0 +1,68 @@
+Filmvisor patch 0045 — a download that stopped and is filled with zeros is said to be cut short.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+- codecs/src/mp4.rs: H.264 and HEVC samples at the end whose length fields are zero count as missing.
+
+diff --git a/crates/codecs/src/cut_off_tests.rs b/crates/codecs/src/cut_off_tests.rs
+index 0c13e3fd7914b7c2b6b3be2c45814718ff245eea..9218f6b3531fecc0bc8343c21acc4564ccae8708 100644
+--- a/crates/codecs/src/cut_off_tests.rs
++++ b/crates/codecs/src/cut_off_tests.rs
+@@ -104,6 +104,26 @@ fn a_file_cut_short_tells_how_much_is_left() {
+     assert!(whole.is_none() && matches!(cut, Some((read, None)) if (1.5..3.0).contains(&read)), "{whole:?} {cut:?}");
+ }
+ 
++/// A download may make its file as long as it will be and stop before it is there.
++#[test]
++fn zeros_in_place_of_the_last_pictures_are_none() {
++    use filmcraft_isobmff::{Brand, CodecConfig, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
++    let mut mux = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
++    let entry = SampleEntry::video(FourCc(*b"hvc1"), CodecConfig::Hevc(Default::default()), 64, 32);
++    let track = mux.add_track(TrackConfig::new(entry, 25)).unwrap();
++    // a unit of the length it begins with, and of zeros but for its header
++    let data: Vec<u8> = [&[0, 0, 0, 100, 0x26, 1][..], &[0; 98]].concat();
++    (0..FRAMES).for_each(|_| mux.write_sample(track, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync: true }).unwrap());
++    let mut bytes = mux.finish_faststart().unwrap().into_inner();
++    assert_eq!(told(&bytes, 100), None);
++    let first = at(&bytes, &data);
++    bytes[first + 60 * data.len() + 50..].fill(0);
++    let Some((read, Some(all))) = told(&bytes, 100) else { panic!("{:?}", told(&bytes, 100)) };
++    assert!((read - 61.0 / 25.0).abs() < 0.01 && (all - 4.0).abs() < 0.01, "{read} of {all}");
++    bytes[first..].fill(0);
++    assert_eq!(open(&bytes).pictures().map(|(n, _)| n), Some(1), "what is left to say that it can't be decoded");
++}
++
+ /// As they are while they are recorded, or when that was broken off: nothing of such a file is missing.
+ #[test]
+ fn a_file_that_never_knew_its_end_tells_nothing() {
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index 6a49ffa993470653d761e7da4941569710b47f04..97bc99f3674ba193b8021ba5ecdd0b97fd7729b1 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -111,8 +111,17 @@ pub fn sniff(b: &[u8]) -> bool {
+ /// does, as ffmpeg plays them, instead of failing at the first lost sample and losing the pictures
+ /// a decoder holds back until it is flushed (#5711). A damaged table that puts one sample past the
+ /// end and later ones inside the file is not a cut: that sample fails to read, as before.
+-fn samples_held(t: &filmcraft_isobmff::Track, len: u64) -> usize {
+-    t.samples.iter().rposition(|s| s.offset.checked_add(u64::from(s.size)).is_some_and(|end| end <= len)).map_or(0, |i| i + 1)
++///
++/// A download can also give its file the full size first, and leave zeros where it stops. H.264 and HEVC samples begin with a
++/// length, so the ones at the end where that is zero are lost as well. The first is not looked at: with none of them the file
++/// would seem to have no picture.
++fn samples_held(t: &filmcraft_isobmff::Track, bytes: &crate::Src) -> usize {
++    let len = bytes.0.len();
++    let held = t.samples.iter().rposition(|s| s.offset.checked_add(u64::from(s.size)).is_some_and(|end| end <= len)).map_or(0, |i| i + 1);
++    let is_zero = |s: &&Sample| s.size >= 4 && filmcraft_media::reader::read_range(&*bytes.0, s.offset, 4).is_ok_and(|b| b == [0; 4]);
++    let has_lengths = t.decoded_entry().is_some_and(|e| matches!(e.codec, CodecConfig::Avc(_) | CodecConfig::Hevc(_)));
++    let lost = if has_lengths { t.samples[held.min(1)..held].iter().rev().take_while(is_zero).count() } else { 0 };
++    held - lost
+ }
+ 
+ /// Whether the last fragment of a file goes on behind the file's end. The tracks have nothing of what is missing then.
+@@ -262,7 +271,7 @@ impl Mp4Source {
+         let bytes = crate::Src(reader);
+         let mut file = filmcraft_isobmff::open(&bytes).map_err(|e| CodecError::Container(e.to_string()))?;
+         // per track: the samples the file holds (all of them unless it was cut short)
+-        let held: Vec<usize> = file.tracks.iter().map(|t| samples_held(t, bytes.0.len())).collect();
++        let held: Vec<usize> = file.tracks.iter().map(|t| samples_held(t, &bytes)).collect();
+         for (t, &n) in file.tracks.iter().zip(&held).filter(|(t, n)| **n < t.samples.len()) {
+             log::warn!("{name}: the file ends before track {} does: {n} of its {} samples are in it", t.id, t.samples.len());
+         }

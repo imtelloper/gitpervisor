@@ -1,0 +1,127 @@
+Filmvisor patch 0066 — raw photos named .tif on macOS, and those of Sony's DSC-F828 and DSLR-A100.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+- vendor/os-still: a raw photo named .tif is not opened as a plain TIFF on macOS.
+- media/src/still/system.rs: a TIFF whose first list names a camera and tells the place of no picture is a raw photo. The extension dcr.
+- apps/filmcraft/src/main.rs: on macOS the box of 0005 for a window that doesn't answer ends by itself after a minute.
+
+diff --git a/apps/filmcraft/src/main.rs b/apps/filmcraft/src/main.rs
+index 7fde5ff00f8eb20e1d319c6445f75933afd1a9c0..65e70410325f7b676eebff601dc5c395fc0f4283 100644
+--- a/apps/filmcraft/src/main.rs
++++ b/apps/filmcraft/src/main.rs
+@@ -281,6 +281,12 @@ fn main() -> eframe::Result {
+                 use filmcraft_ui_egui::i18n::I18N;
+                 let text = "Filmvisor is already open, but its window isn't answering right now. Open the file in that window, or close it and try again.";
+                 let text = I18N.t(I18N.system_lang(), text);
++                // The box may never show before macOS's event loop, and this process would wait for its answer for good.
++                #[cfg(target_os = "macos")]
++                std::thread::spawn(|| {
++                    std::thread::sleep(std::time::Duration::from_secs(60));
++                    std::process::exit(0);
++                });
+                 let _ = rfd::MessageDialog::new().set_title("Filmvisor").set_description(text).set_level(rfd::MessageLevel::Warning).show();
+                 return Ok(());
+             }
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 0dbe19807969d7a7f931ae9743c33fbbe93f381f..6797e954f6d263696a493070e690b4f337efa062 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -363,7 +363,7 @@ pub const STILL_EXTENSIONS: &[&str] = &[
+     "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "dpx", "exr", "hdr", "psd", "pcraft",
+     // the operating system's ([`still::system`])
+     "heic", "heif", "avif",
+-    "3fr", "arw", "cr2", "cr3", "crw", "dng", "erf", "fff", "iiq", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl",
++    "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl",
+     "sr2", "srf", "srw", "x3f",
+ ];
+ pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "wave", "bwf", "aif", "aiff", "mp3", "mp2", "m4a", "aac", "ac3", "flac", "ogg"];
+diff --git a/crates/media/src/still/system.rs b/crates/media/src/still/system.rs
+index 1d5f91f4381684d7762283900853c5c513ec42d4..470d172f5c9b0a2116663a0d54b358e9a684f8e2 100644
+--- a/crates/media/src/still/system.rs
++++ b/crates/media/src/still/system.rs
+@@ -83,7 +83,10 @@ fn is_camera_raw(bytes: &[u8]) -> bool {
+ }
+ 
+ fn tiff_is_raw(t: &Tiff) -> bool {
+-    t.ifds.first().is_some_and(|ifd0| ifd0.contains(tags::DNG_VERSION))
++    // Sony's oldest (DSC-F828, DSLR-A100) start with a list that names the camera and tells the place of no picture, which
++    // nothing else opens either.
++    let no_picture = |i: &craft_tiff_ycbcr::Ifd| i.contains(tags::MAKE) && !i.contains(tags::STRIP_OFFSETS) && !i.contains(tags::TILE_OFFSETS);
++    t.ifds.first().is_some_and(|ifd0| ifd0.contains(tags::DNG_VERSION) || no_picture(ifd0))
+         || t.all_ifds().iter().any(|i| {
+             i.u16(tags::PHOTOMETRIC) == Some(tags::photometric::CFA)
+                 // the makers' own compressions, which no ordinary TIFF uses
+diff --git a/crates/media/src/still/system/tests.rs b/crates/media/src/still/system/tests.rs
+index d67245d5b64e4290b012fc969f41237bf9f73305..6eb6e6d82aeace414d6f93ff580ae6c0b13ae46a 100644
+--- a/crates/media/src/still/system/tests.rs
++++ b/crates/media/src/still/system/tests.rs
+@@ -61,7 +61,7 @@ fn pixel(src: &SharedSource, x: f64, y: f64) -> [u8; 4] {
+ 
+ #[test]
+ fn formats_are_known_by_their_first_bytes() {
+-    let cases: [(&str, Vec<u8>, Format); 13] = [
++    let cases: [(&str, Vec<u8>, Format); 15] = [
+         ("a_0001.avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1miaf".to_vec(), Format::Avif),
+         ("a_0001.avif", b"\0\0\0\x18ftypmif1\0\0\0\0miafavif".to_vec(), Format::Avif),
+         ("a_0001.avif", b"\0\0\0\x14ftypavis\0\0\0\0msf1".to_vec(), Format::Avif),
+@@ -77,6 +77,9 @@ fn formats_are_known_by_their_first_bytes() {
+         ("a_0001.iiq", b"II*\0\x20\0\0\0IIIICwaR".to_vec(), Format::Raw),
+         ("a_0001.tif", b"II*\0\x20\0\0\0\xba\xb0\xac\xbb\0\0\0\0".to_vec(), Format::Raw),
+         ("a_0001.x3f", b"FOVb\0\0\x02\0".to_vec(), Format::Raw),
++        // a list that names the camera (Make) and no place of a picture: Sony's DSC-F828 and DSLR-A100
++        ("a_0001.srf", b"II*\0\x08\0\0\0\x01\0\x0f\x01\x02\0\x05\0\0\0\x1a\0\0\0\0\0\0\0SONY\0".to_vec(), Format::Raw),
++        ("a_0001.dcr", tiff(&[(262, 3, 32803)]), Format::Raw),
+     ];
+     for (name, bytes, expected) in cases {
+         assert_eq!(format(&bytes), Some(expected), "{name}");
+diff --git a/vendor/os-still/src/image_io.rs b/vendor/os-still/src/image_io.rs
+index 989160fc19011a261c1515bd4ebd48c05bab8d11..5f0bd01df78727eb3df4aab1020c2c1f531b97d4 100644
+--- a/vendor/os-still/src/image_io.rs
++++ b/vendor/os-still/src/image_io.rs
+@@ -1,6 +1,6 @@
+ //! macOS — ImageIO. HEIC · AVIF · RAW 를 시스템이 푼다. RAW 는 macOS 판마다 여는 기종이 다르다.
+ //!
+-//! 실제 Mac 에서 돌려 보지 못했다(컴파일만 확인) — 회전 · 색 · RAW 크기는 실기로 본다.
++//! 회전 · 색 · 투명 · DNG 크기는 CI 의 macOS 실행기에서 시험이 본다. 실물 카메라 RAW 는 Mac 에서 열어 보지 못했다.
+ 
+ use std::ptr::NonNull;
+ 
+@@ -20,7 +20,8 @@ unsafe extern "C" {
+ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture, Error> {
+     let cannot = |why: &str| Error::CannotOpen(why.into());
+     let data = CFData::from_bytes(bytes);
+-    // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다.
++    // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다. 이름이 `.tif` 인 RAW 는 그 귀띔 때문에 보통 TIFF 로 열린다.
++    let extension = if raw && matches!(extension, "tif" | "tiff") { "dng" } else { extension };
+     // SAFETY: 돌려받은 문자열은 우리 몫이다("Create" 규칙). 옵션 사전은 CFString → CFString 이다.
+     let source = unsafe {
+         let tag_class = CFString::from_static_str("public.filename-extension");
+diff --git a/vendor/os-still/src/tests.rs b/vendor/os-still/src/tests.rs
+index e036994fa2528474f753ef754d62cd68269cb5ad..3b556b6d672df1e51d85df65b7bb725b2bc61fae 100644
+--- a/vendor/os-still/src/tests.rs
++++ b/vendor/os-still/src/tests.rs
+@@ -591,12 +591,15 @@ const ALPHA_AVIF: &[u8] = include_bytes!("../testdata/quad-alpha.avif");
+ fn opens_the_samples(open: impl Fn(&[u8], &str) -> Result<Picture, Error>) {
+     let [r, g, b, w] = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]];
+     let clear = [r, [0, 255, 0, 128], [0, 0, 255, 0], w];
++    // ImageIO 는 행렬을 적지 않은 HEIC 를 BT.601 로 읽어 초록이 [21, 255, 8] 이고, CoreGraphics 는 다 투명한 자리의 색을 남기지 않는다.
++    let near = if cfg!(target_os = "macos") { 24 } else { 12 };
++    let same = |got: [u8; 4], want: [u8; 4]| (got[3], want[3]) == (0, 0) || got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < near);
+     for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w]), ("b.avif", ALPHA_AVIF, (640, 480), clear)] {
+         let p = open(bytes, name).expect(name);
+         assert_eq!((p.width, p.height, p.camera_preview, p.alpha_lost), (size.0, size.1, false, false), "{name}");
+         for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
+             let got = at(&p, x, y);
+-            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12), "{name} {x} {y}: {got:?}");
++            assert!(same(got, want), "{name} {x} {y}: {got:?}");
+         }
+     }
+     // 프로필을 놓치면 전화기 사진이 물빠진 색으로 보인다.
+@@ -614,7 +617,7 @@ fn ffmpeg_opens_them_as_the_system_does() {
+     assert!(ffmpeg::decode(&ffmpeg, &HEIC[..HEIC.len() * 9 / 10]).is_err());
+ }
+ 
+-/// Windows 는 이미지 확장이 있어야 하고 macOS 는 아직 돌려 본 적이 없어, JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`.
++/// Windows 는 이미지 확장이 있어야 해서 JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`. macOS 는 CI 가 전부 돌린다.
+ #[cfg(any(windows, target_os = "macos"))]
+ mod system_decoders {
+     use super::*;

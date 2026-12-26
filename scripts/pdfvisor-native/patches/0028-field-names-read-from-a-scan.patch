@@ -1,0 +1,611 @@
+Pdfvisor patch 0028 — the fields of a scanned form get their labels as names, and recognized lines stay whole
+
+Base: v0.23.2 + 0001-0027.
+
+Detect form fields names a field after the label beside it. On a scan that needs text recognition, which patch 0011 left
+out here because the fields are detected on the frame thread, all pages at once. The labels are now read first, on the job
+queue with the progress and the cancel button of Recognize Text, in its language, and the fields are added when they are
+there; without an engine they are added at once under the default names, as before. A document that changed meanwhile, or
+a cancelled run, adds nothing. Windows reads short labels better at 150 dpi than at 300 (8 of ten Korean ones against 5 to
+7), so labels are read at that. It also reads an empty box as "-" now and then, which counted as text in the box and lost
+its field: a single character wider than any letter is dropped.
+
+Two limits of the recognition itself:
+
+- Windows returns each Japanese or Chinese letter as a word, so copying put a space between any two. Letters of one line
+  that stand next to each other are one word.
+- On an old Windows 10, whose engine takes smaller pictures, a page is also cut from side to side, and the lines came back
+  half by half. The halves of a line are joined; columns stay columns.
+
+- crates/engine/src/scan_fields.rs, js.rs, actions.rs: `scan_labels_job`, `auto_detect_fields_with`.
+- crates/ui-egui/src/workflows/js_ui.rs, ocr_ui.rs; crates/automation/src/a11y/form_tools.rs.
+- crates/ocr/src/system.rs: `without_letter_gaps`, `continues`.
+
+diff --git a/crates/automation/src/a11y/form_tools.rs b/crates/automation/src/a11y/form_tools.rs
+index 10cc9d207..320613de4 100644
+--- a/crates/automation/src/a11y/form_tools.rs
++++ b/crates/automation/src/a11y/form_tools.rs
+@@ -276,7 +276,8 @@ impl Automation {
+     pub(crate) fn form_detect_fields(&mut self, a: &Args) -> Result<Value> {
+         let pages = if a.opt_ints("pages")?.is_some() { self.pages(a, "pages")? } else { Vec::new() };
+         let id = self.doc(a)?.id;
+-        let found = self.session.detect_fields(id, &pages);
++        let read = self.session.read_scan_labels(id, &pages);
++        let found = self.session.detect_fields_with(id, &pages, &read);
+         let list: Vec<Value> = found
+             .iter()
+             .map(|(p, c)| {
+@@ -294,7 +295,7 @@ impl Automation {
+             .collect();
+         let mut warnings = Vec::new();
+         if a.opt_bool("add")?.unwrap_or(true) && !found.is_empty() {
+-            let (_, out) = self.session.with_own_js_output(id, |s| s.auto_detect_fields(id, &pages)).map_err(failed)?;
++            let (_, out) = self.session.with_own_js_output(id, |s| s.auto_detect_fields_with(id, &pages, &read)).map_err(failed)?;
+             warnings = out.errors;
+         }
+         Ok(with_warnings(json!({ "fields": list }), warnings))
+diff --git a/crates/engine/src/actions.rs b/crates/engine/src/actions.rs
+index 6608cb329..fb90faa0e 100644
+--- a/crates/engine/src/actions.rs
++++ b/crates/engine/src/actions.rs
+@@ -186,7 +186,8 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
+         }
+         Step::SetTitle(t) => Edit::SetInfo { key: "Title".into(), value: t.clone() },
+         Step::DetectFormFields => {
+-            let n = s.auto_detect_fields(id, &[])?.len();
++            let read = s.read_scan_labels(id, &[]);
++            let n = s.auto_detect_fields_with(id, &[], &read)?.len();
+             log.push(format!("Detect form fields: {n}"));
+             return Ok(None);
+         }
+diff --git a/crates/engine/src/js.rs b/crates/engine/src/js.rs
+index 2b20290f6..ce3dadfe8 100644
+--- a/crates/engine/src/js.rs
++++ b/crates/engine/src/js.rs
+@@ -1435,11 +1435,27 @@ impl Session {
+     /// seem to ask for, named from their labels, as (page, candidate). Scanned pages (a picture
+     /// and no drawn shapes) are read from their pixels, see [`crate::scan_fields`].
+     pub fn detect_fields(&self, id: DocId, pages: &[usize]) -> Vec<(usize, pdfcraft_forms::detect::Candidate)> {
+-        self.detect_fields_turned(id, pages).into_iter().map(|(page, c, _)| (page, c)).collect()
++        self.detect_fields_with(id, pages, &[])
+     }
+ 
+-    /// [`Self::detect_fields`], with how far each field turns (`/MK /R`) to read upright.
+-    fn detect_fields_turned(&self, id: DocId, pages: &[usize]) -> Vec<(usize, pdfcraft_forms::detect::Candidate, i64)> {
++    /// [`Self::detect_fields`] with the labels text recognition has `read` on scanned pages
++    /// ([`Self::scan_labels_job`]).
++    pub fn detect_fields_with(
++        &self,
++        id: DocId,
++        pages: &[usize],
++        read: &[crate::ocr::OcrPage],
++    ) -> Vec<(usize, pdfcraft_forms::detect::Candidate)> {
++        self.detect_fields_turned(id, pages, read).into_iter().map(|(page, c, _)| (page, c)).collect()
++    }
++
++    /// [`Self::detect_fields_with`], with how far each field turns (`/MK /R`) to read upright.
++    fn detect_fields_turned(
++        &self,
++        id: DocId,
++        pages: &[usize],
++        read: &[crate::ocr::OcrPage],
++    ) -> Vec<(usize, pdfcraft_forms::detect::Candidate, i64)> {
+         let Some(doc) = self.get(id) else { return Vec::new() };
+         let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return Vec::new() };
+         let config = pdfcraft_render::RenderConfig { password: doc.password.as_deref().map(std::sync::Arc::from), ..Default::default() };
+@@ -1456,7 +1472,7 @@ impl Session {
+                 // Labels come from the page's own text. Words that only /ActualText names (a stamp
+                 // drawn as outlines) are no labels, and leave the scan to be read.
+                 let own = crate::ocr::own_text(&mut r, page).ok();
+-                self.detect_on_scan(id, &mut r, page, own.as_ref(), &existing, &taken)
++                self.detect_on_scan(id, &mut r, page, own.as_ref(), read, &existing, &taken)
+             } else {
+                 let res =
+                     r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
+@@ -1473,7 +1489,12 @@ impl Session {
+ 
+     /// Detect fields and add them, as one undoable step. Returns the new fields' names.
+     pub fn auto_detect_fields(&mut self, id: DocId, pages: &[usize]) -> Result<Vec<String>, EditError> {
+-        let found = self.detect_fields_turned(id, pages);
++        self.auto_detect_fields_with(id, pages, &[])
++    }
++
++    /// [`Self::auto_detect_fields`] with the labels of [`Self::detect_fields_with`].
++    pub fn auto_detect_fields_with(&mut self, id: DocId, pages: &[usize], read: &[crate::ocr::OcrPage]) -> Result<Vec<String>, EditError> {
++        let found = self.detect_fields_turned(id, pages, read);
+         if found.is_empty() {
+             return Ok(Vec::new());
+         }
+diff --git a/crates/engine/src/scan_fields.rs b/crates/engine/src/scan_fields.rs
+index c8e243380..a0974513c 100644
+--- a/crates/engine/src/scan_fields.rs
++++ b/crates/engine/src/scan_fields.rs
+@@ -1,8 +1,9 @@
+ //! Prepare a form ▸ field detection on scanned pages. A page that is a picture has no text and
+ //! no drawn shapes to read, so it is rendered and its lines and boxes are read from the pixels
+ //! ([`pdfcraft_forms::detect::raster`]). The labels come from the page's text layer (an earlier
+-//! Recognize text), else from text recognition when its models are installed. Without either,
+-//! the fields are still found and get the default names (Text1, Check Box1, …).
++//! Recognize text), else from text recognition: read beforehand ([`Session::scan_labels_job`]), or
++//! on the spot when the ocrs models are installed. Without either, the fields are still found and
++//! get the default names (Text1, Check Box1, …).
+ //!
+ //! Detection works in the page as displayed (after `/Rotate`), in points with y up, so a scan
+ //! stored sideways and turned upright by `/Rotate` reads like any other page. The fields are
+@@ -25,6 +26,13 @@ const MIN_FORM_DPI: f64 = 36.0;
+ /// Recognised "words" less tall than this (points) are specks read as letters, and would make
+ /// the box they sit on look filled in.
+ const MIN_WORD_HEIGHT: f64 = 4.0;
++/// Text recognition reads an empty box or a long line as a character now and then ("-", "口"), which
++/// would pass for text in the field. No letter is this wide, in points; no text field is narrower.
++const MAX_LETTER_WIDTH: f64 = 40.0;
++/// The resolution labels are read at. Windows' engine misses more short words standing alone, as
++/// labels do, the larger they are: of ten Korean labels it read 8 at 150 dpi and 5 to 7 at 300 (six
++/// layouts of a form). Running text it reads as well or better at the usual resolution.
++const LABEL_DPI: f32 = if cfg!(windows) { 150.0 } else { 300.0 };
+ 
+ /// Whether `page` is a picture of a page: images cover most of it.
+ pub(crate) fn is_scan(doc: &Document, page: usize, info: &PageInfo) -> bool {
+@@ -143,14 +151,43 @@ fn corners(r: [f64; 4]) -> [[f64; 2]; 4] {
+ }
+ 
+ impl Session {
++    /// What reads the labels of the scanned pages among `pages` (0-based; empty = all) in
++    /// `language`, for [`Self::auto_detect_fields_with`]. `None` when there is no such page, or
++    /// nothing to read it with. Reading takes a good part of a second a page: not for the interface
++    /// thread.
++    pub fn scan_labels_job(&self, id: DocId, pages: &[usize], language: &str) -> Option<ocr::OcrJob> {
++        let doc = self.get(id)?;
++        let cos = &doc.editor.as_ref()?.cos;
++        let settings = ocr::OcrSettings { language: language.into(), native_text_only: true, dpi: LABEL_DPI, ..Default::default() };
++        if ocr::engine_unavailable_reason(settings.engine, language).is_some() {
++            return None;
++        }
++        let undrawn = |page| {
++            let shapes = pdfcraft_forms::detect::page_shapes(cos, page);
++            shapes.boxes.is_empty() && shapes.rules.is_empty()
++        };
++        let scans = doc.info.pages.iter().enumerate().filter(|(p, _)| pages.is_empty() || pages.contains(p));
++        let scans: Vec<usize> = scans.filter(|(p, info)| undrawn(*p) && is_scan(doc, *p, info)).map(|(p, _)| p).collect();
++        if scans.is_empty() { None } else { self.ocr_job(id, &scans, settings) }
++    }
++
++    /// Those labels, read here and now, in the user's own language.
++    pub fn read_scan_labels(&self, id: DocId, pages: &[usize]) -> Vec<ocr::OcrPage> {
++        let Some(job) = self.scan_labels_job(id, pages, ocr::default_language()) else { return Vec::new() };
++        ocr::recognizers(&job.settings).map(|r| job.run(&r, |_, _| true)).unwrap_or_default()
++    }
++
+     /// The fields on scanned `page` of `id`, in user space, and how far the page turns them
+-    /// (its `/Rotate`). `text` is the page's text layer, `existing` its widget rectangles.
++    /// (its `/Rotate`). `text` is the page's text layer, `read` what recognition has read already,
++    /// `existing` the page's widget rectangles.
++    #[allow(clippy::too_many_arguments)]
+     pub(crate) fn detect_on_scan(
+         &self,
+         id: DocId,
+         r: &mut PageRenderer,
+         page: usize,
+         text: Option<&PageText>,
++        read: &[ocr::OcrPage],
+         existing: &[[f64; 4]],
+         taken: &[String],
+     ) -> (Vec<Candidate>, i64) {
+@@ -173,7 +210,7 @@ impl Session {
+             .filter_map(|(text, v)| Some(Word { text, rect: frame.view_box([[v[0], v[1]], [v[2], v[3]]])? }))
+             .collect();
+         if words.is_empty() {
+-            words = self.recognized_words(id, page, &frame);
++            words = self.recognized_words(id, page, read, &frame);
+         }
+         let existing: Vec<[f64; 4]> = existing.iter().filter_map(|r| frame.user_box(corners(*r))).collect();
+         let found = detect(&words, &shapes, &existing, taken);
+@@ -181,21 +218,26 @@ impl Session {
+         (found.into_iter().map(|c| Candidate { rect: frame.user_rect(c.rect), ..c }).collect(), turn)
+     }
+ 
+-    /// The words text recognition reads on `page`, in the frame; none without the ocrs models. The
+-    /// system's engine is left alone: fields are detected on the interface thread, all pages at
+-    /// once, which it would hold up for a good part of a second a page.
+-    fn recognized_words(&self, id: DocId, page: usize, frame: &Frame) -> Vec<Word> {
+-        if !ocr::ocrs_available() {
+-            return Vec::new();
+-        }
+-        let settings = ocr::OcrSettings { language: "en".into(), ..Default::default() };
+-        let Some(job) = self.ocr_job(id, &[page], settings.clone()) else {
+-            return Vec::new();
+-        };
+-        let Ok(recognizers) = ocr::recognizers(&settings) else {
+-            return Vec::new();
++    /// The words text recognition reads on `page`, in the frame: those `read` has, else what the
++    /// ocrs models read now. The system's engine is left to [`Self::scan_labels_job`]: fields may be
++    /// detected on the interface thread, all pages at once, which it would hold up for a good part of
++    /// a second a page.
++    fn recognized_words(&self, id: DocId, page: usize, read: &[ocr::OcrPage], frame: &Frame) -> Vec<Word> {
++        let pages = match read.iter().find(|p| p.page == page) {
++            Some(p) => vec![p.clone()],
++            None if !ocr::ocrs_available() => return Vec::new(),
++            None => {
++                let settings = ocr::OcrSettings { language: "en".into(), ..Default::default() };
++                let Some(job) = self.ocr_job(id, &[page], settings.clone()) else {
++                    return Vec::new();
++                };
++                let Ok(recognizers) = ocr::recognizers(&settings) else {
++                    return Vec::new();
++                };
++                job.run(&recognizers, |_, _| true)
++            }
+         };
+-        job.run(&recognizers, |_, _| true)
++        pages
+             .into_iter()
+             .flat_map(|p| p.words)
+             .filter_map(|w| {
+@@ -209,6 +251,7 @@ impl Session {
+                 Some(Word { rect: frame.user_box(points)?, text: w.text })
+             })
+             .filter(|w| w.rect[3] - w.rect[1] >= MIN_WORD_HEIGHT)
++            .filter(|w| w.rect[2] - w.rect[0] < MAX_LETTER_WIDTH || w.text.chars().count() > 1)
+             .collect()
+     }
+ }
+diff --git a/crates/engine/src/tests.rs b/crates/engine/src/tests.rs
+index b761784d6..54f2a1ca3 100644
+--- a/crates/engine/src/tests.rs
++++ b/crates/engine/src/tests.rs
+@@ -8080,6 +8080,43 @@ fn detecting_fields_on_a_scanned_form() {
+     }
+ }
+ 
++/// Pdfvisor: labels read beforehand name the fields of a scan without the ocrs models, in any
++/// language, and are not added to the page; the system's engine reads them where there is one.
++#[test]
++fn labels_read_beforehand_name_the_fields_of_a_scan() {
++    let mut s = Session::new().with_clock(|| 1_700_000_000);
++    let id = s.open("scan.pdf", None, scanned_form(Scan::Straight), None).unwrap();
++    let word = |text: &str, y: f64, w: f64, h: f64| ocr::PlacedWord {
++        text: text.into(),
++        origin: [30.0, y],
++        across: [w, 0.0],
++        up: [0.0, h],
++        confidence: None,
++        source: "system".into(),
++    };
++    let mut words = vec![word("성명:", 229.0, 24.0, 9.0), word("주소", 190.0, 14.0, 7.0), word("전화번호", 123.0, 32.0, 8.0)];
++    // An empty box read as a character is no text in it.
++    words.push(word("-", 90.0, 350.0, 30.0));
++    let read = [ocr::OcrPage { page: 0, words, already_on_page: 0, skipped: None, notes: Vec::new() }];
++    let names = s.auto_detect_fields_with(id, &[], &read).unwrap();
++    assert!(["성명", "주소", "전화번호"].iter().all(|n| names.iter().any(|name| name == n)), "{names:?}");
++    assert_eq!(s.get(id).unwrap().can_undo(), Some("Detect form fields"));
++    assert_eq!(page_texts(&s, id), [""], "the labels are not added to the page");
++
++    // Only scans are read, and only the pages asked for.
++    let id = s.open("scan.pdf", None, scanned_form(Scan::Straight), None).unwrap();
++    let printed = s.open("paper.pdf", None, Arc::new(paper_form()), None).unwrap();
++    let language = ocr::default_language();
++    assert!(s.scan_labels_job(printed, &[], language).is_none() && s.scan_labels_job(id, &[7], language).is_none());
++    if ocr::engine_unavailable_reason(ocr::EngineChoice::Auto, language).is_some() {
++        eprintln!("skipped: no text recognition language installed");
++        return;
++    }
++    let read = s.read_scan_labels(id, &[]);
++    let names: Vec<String> = s.detect_fields_with(id, &[], &read).into_iter().map(|(_, c)| c.name).collect();
++    assert!(names.iter().any(|n| n == "Name" || n == "Telefon"), "{names:?}");
++}
++
+ #[test]
+ fn detecting_comb_boxes_adds_one_comb_field_per_row() {
+     // The rows from #1887: five 18 x 22 cells and ten 16 x 20 cells, each a stroked `re`.
+diff --git a/crates/ocr/src/system.rs b/crates/ocr/src/system.rs
+index 3fab1b27c..0ca5570d0 100644
+--- a/crates/ocr/src/system.rs
++++ b/crates/ocr/src/system.rs
+@@ -86,14 +86,52 @@ fn read_in_tiles(image: &OcrImage, language: &str, limit: u32) -> Result<Vec<Lin
+                 w.rect = [l + left, t + top, r + left, b + top];
+                 tile.owns((l + r) / 2.0 + left, (t + b) / 2.0 + top)
+             });
+-            if !line.words.is_empty() {
+-                lines.push(line);
++            if line.words.is_empty() {
++                continue;
++            }
++            // What the cut between two tiles side by side divides is one line.
++            match lines.iter_mut().find(|l| left > 0.0 && continues(l, &line)) {
++                Some(begun) => begun.words.extend(line.words),
++                None => lines.push(line),
+             }
+         }
+     }
+     Ok(lines)
+ }
+ 
++/// Whether `next` goes on where `line` ends: on the same height, and no further away than a wide
++/// space (the gutter between two columns is wider).
++fn continues(line: &Line, next: &Line) -> bool {
++    let (Some(a), Some(b)) = (line.words.last().map(|w| w.rect), next.words.first().map(|w| w.rect)) else { return false };
++    let height = (a[3] - a[1]).max(b[3] - b[1]);
++    let (level, gap) = ((a[1] + a[3] - b[1] - b[3]).abs() / 2.0, b[0] - a[2]);
++    level < height / 2.0 && (-height / 2.0..height * 1.5).contains(&gap)
++}
++
++/// `words` of one line with the letters of scripts written without spaces put together: Windows
++/// gives each Japanese or Chinese letter as a word of its own, and whoever copies or searches the
++/// text would find a space between any two. Letters with a full-width space between them stay apart.
++#[cfg(windows)]
++fn without_letter_gaps(words: Vec<Word>) -> Vec<Word> {
++    // Kana, ideographs and the marks beside them.
++    let unspaced = |c: Option<char>| c.is_some_and(|c| matches!(u32::from(c), 0x3001..=0x30FF | 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0xFF01..=0xFF65 | 0x20000..=0x3FFFF));
++    let tallest = words.iter().map(|w| w.rect[3] - w.rect[1]).fold(0.0, f32::max);
++    let mut out: Vec<Word> = Vec::new();
++    for word in words {
++        match out.last_mut() {
++            Some(last)
++                if unspaced(last.text.chars().last()) && unspaced(word.text.chars().next()) && word.rect[0] - last.rect[2] < tallest * 0.9 =>
++            {
++                last.text.push_str(&word.text);
++                let ([l, t, r, b], [l2, t2, r2, b2]) = (last.rect, word.rect);
++                last.rect = [l.min(l2), t.min(t2), r.max(r2), b.max(b2)];
++            }
++            _ => out.push(word),
++        }
++    }
++    out
++}
++
+ #[cfg(windows)]
+ mod platform {
+     use windows::Globalization::Language;
+@@ -157,7 +195,8 @@ mod platform {
+                 let (w, h) = (r.Width / 2.0, r.Height / 2.0);
+                 words.push(Word::new(text.to_string(), [x - w, y - h, x + w, y + h], ID));
+             }
+-            lines.push(Line { words });
++            // (Korean is written with spaces, which its Hanja keep.)
++            lines.push(Line { words: if matches!(language, "ja" | "zh") { super::without_letter_gaps(words) } else { words } });
+         }
+         Ok(lines)
+     }
+@@ -319,6 +358,42 @@ mod tests {
+         }
+     }
+ 
++    /// Japanese and Chinese come back a letter a word: those side by side are one word, a full-width
++    /// space and other scripts keep them apart, whatever the size of the marks between.
++    #[test]
++    fn letters_without_spaces_between_are_one_word() {
++        let word = |text: &str, x: f32, w: f32| Word::new(text, [x, 100.0, x + w, 130.0], ID);
++        let mark = Word::new("、", [66.0, 120.0, 74.0, 130.0], ID);
++        let words = vec![word("東", 0.0, 30.0), word("京", 33.0, 30.0), mark, word("カ", 100.0, 28.0), word("2026", 130.0, 60.0), word("年", 193.0, 30.0)];
++        let joined = without_letter_gaps(words);
++        assert_eq!(joined.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["東京、カ", "2026", "年"]);
++        assert_eq!(joined[0].rect, [0.0, 100.0, 128.0, 130.0]);
++        let apart = without_letter_gaps(vec![word("山", 0.0, 30.0), word("川", 63.0, 30.0), word("한국", 95.0, 60.0), word("말", 157.0, 30.0)]);
++        assert_eq!(apart.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["山", "川", "한국", "말"]);
++    }
++
++    /// A page wider than the engine takes is read in tiles side by side: its lines still come one
++    /// after the other, each from left to right, and columns stay columns.
++    #[test]
++    fn lines_across_the_cut_between_tiles_stay_whole() {
++        let line = |x: f32, y: f32| Line { words: vec![Word::new("a", [x, y, x + 100.0, y + 20.0], ID)] };
++        assert!(continues(&line(0.0, 0.0), &line(110.0, 4.0)));
++        assert!(!continues(&line(0.0, 0.0), &line(110.0, 24.0)), "the next line");
++        assert!(!continues(&line(0.0, 0.0), &line(140.0, 0.0)), "the next column");
++        assert!(!continues(&line(200.0, 0.0), &line(0.0, 0.0)), "to the left");
++        if !SystemRecognizer::reads("en") {
++            eprintln!("skipped: no text recognition language installed");
++            return;
++        }
++        // Two lines of "HELLO WORLD" five times, 24 pixels between words, over a cut or more.
++        let at: Vec<(u32, u32)> = [200, 600].into_iter().flat_map(|y| (0..5).map(move |i| (60 + i * 288, y))).collect();
++        let page = OcrImage::new(1600, 900, crate::tests::test_image::hello_on(1600, 900, 4, &at)).unwrap();
++        let lines = read_in_tiles(&page, "en", 700).unwrap();
++        let places: Vec<(bool, f32)> = lines.iter().flat_map(|l| &l.words).map(|w| (w.rect[1] > 400.0, w.rect[0])).collect();
++        assert_eq!(places.len(), 20, "{lines:?}");
++        assert!(places.is_sorted(), "{places:?}");
++    }
++
+     #[test]
+     fn a_positive_angle_turns_clockwise_on_the_page() {
+         let [x, y] = turn([30.0, 20.0], [20.0, 20.0], std::f32::consts::FRAC_PI_2);
+diff --git a/crates/ui-egui/src/workflows/js_ui.rs b/crates/ui-egui/src/workflows/js_ui.rs
+index f210427a2..31f0b8c44 100644
+--- a/crates/ui-egui/src/workflows/js_ui.rs
++++ b/crates/ui-egui/src/workflows/js_ui.rs
+@@ -409,14 +409,24 @@ impl PdfCraftApp {
+         }
+     }
+ 
+-    /// Prepare a form ▸ detect fields from the page's blanks, lines and boxes.
++    /// Prepare a form ▸ detect fields from the page's blanks, lines and boxes. The labels of scanned
++    /// pages are read first, in the background, and the fields added when they are.
+     pub fn detect_fields(&mut self, ctx: &egui::Context) {
+-        let Some((i, id)) = self.active_ids() else { return };
+-        match self.session.auto_detect_fields(id, &[]) {
++        let Some((_, id)) = self.active_ids() else { return };
++        if !self.read_scan_labels(ctx, id) {
++            self.add_detected_fields(ctx, id, &[]);
++        }
++    }
++
++    /// Add the fields found on document `id`, named with what recognition `read` on scanned pages.
++    pub(crate) fn add_detected_fields(&mut self, ctx: &egui::Context, id: DocId, read: &[pdfcraft_engine::ocr::OcrPage]) {
++        match self.session.auto_detect_fields_with(id, &[], read) {
+             Ok(names) if names.is_empty() => self.notify_tr("No form fields were detected"),
+             Ok(names) => {
+-                if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
+-                    self.views[i].document_changed(ctx, &info);
++                if let Some(info) = self.session.get(id).map(|d| d.info.clone())
++                    && let Some(view) = self.views.iter_mut().find(|v| v.id == id)
++                {
++                    view.document_changed(ctx, &info);
+                 }
+                 if names.len() == 1 {
+                     self.notify_tr("Detected 1 form field");
+diff --git a/crates/ui-egui/src/workflows/ocr_ui.rs b/crates/ui-egui/src/workflows/ocr_ui.rs
+index 6da4baf70..85fe353e7 100644
+--- a/crates/ui-egui/src/workflows/ocr_ui.rs
++++ b/crates/ui-egui/src/workflows/ocr_ui.rs
+@@ -209,6 +209,8 @@ pub struct OcrRun {
+     /// The dialog promised an editable document: the result goes to the OCR Verify screen
+     /// (whose Accept produces the editable document), not to an invisible layer.
+     pub editable: bool,
++    /// The words read are the labels of the form fields to add next, not text for the page.
++    pub fields: bool,
+     /// The web build reads the pages in Web Workers, pumped by [`PdfCraftApp::poll_ocr`].
+     #[cfg(target_arch = "wasm32")]
+     pub web: Option<crate::ocr_web::Pages>,
+@@ -661,7 +663,24 @@ impl PdfCraftApp {
+         } else {
+             None
+         };
+-        let Some(job) = self.session.ocr_job(id, pages, settings.clone()) else { return };
++        let Some(job) = self.session.ocr_job(id, pages, settings) else { return };
++        self.start_ocr_job(ctx, id, job, auto, false);
++    }
++
++    /// Prepare a form ▸ detect fields: read the labels of document `id`'s scanned pages in the
++    /// background, in the language Recognize Text is set to. `false` when there are none to read.
++    pub(crate) fn read_scan_labels(&mut self, ctx: &egui::Context, id: DocId) -> bool {
++        let language = self.ocr_draft.settings().language;
++        let Some(job) = self.session.scan_labels_job(id, &[], &language) else { return false };
++        match self.ocr_start_refusal(id) {
++            Some(why) => self.notify(why),
++            None => self.start_ocr_job(ctx, id, job, None, true),
++        }
++        true
++    }
++
++    fn start_ocr_job(&mut self, ctx: &egui::Context, id: DocId, job: pdfcraft_engine::ocr::OcrJob, auto: Option<AutoOcr>, fields: bool) {
++        let settings = job.settings.clone();
+         let guard = job.guard.clone();
+         let editable = settings.output_mode == OutputMode::EditableText;
+         let count = Arc::new(JobCount::default());
+@@ -669,11 +688,11 @@ impl PdfCraftApp {
+         #[cfg(target_arch = "wasm32")]
+         {
+             let web = Some(crate::ocr_web::Pages::new(job.steps()));
+-            self.ocr_run = Some(OcrRun { doc: id, count, guard, automatic: auto, editable, web, web_result: None });
++            self.ocr_run = Some(OcrRun { doc: id, count, guard, automatic: auto, editable, fields, web, web_result: None });
+             self.poll_ocr(ctx);
+         }
+         #[cfg(not(target_arch = "wasm32"))]
+-        self.run_ocr_job(ctx, id, job, settings, count, guard, auto, editable);
++        self.run_ocr_job(ctx, id, job, settings, count, guard, auto, editable, fields);
+     }
+ 
+     /// Reads the pages on the host's job queue. A cancel keeps the pages read so far, so the
+@@ -690,6 +709,7 @@ impl PdfCraftApp {
+         guard: OcrGuard,
+         auto: Option<AutoOcr>,
+         editable: bool,
++        fields: bool,
+     ) {
+         let reading = count.clone();
+         let wake = self.wake.clone();
+@@ -707,7 +727,7 @@ impl PdfCraftApp {
+                 })
+             })
+         });
+-        self.ocr_run = Some(OcrRun { doc: id, count, guard, automatic: auto, editable });
++        self.ocr_run = Some(OcrRun { doc: id, count, guard, automatic: auto, editable, fields });
+         self.poll_ocr(ctx);
+     }
+ 
+@@ -981,6 +1001,7 @@ impl PdfCraftApp {
+     fn poll_ocr_run(&mut self, ctx: &egui::Context) {
+         let Some(run) = self.ocr_run.as_ref() else { return };
+         let (doc, count, auto, guard, editable) = (run.doc, run.count.clone(), run.automatic, run.guard.clone(), run.editable);
++        let fields = run.fields;
+         let automatic = auto.is_some();
+         // The result of a run Edit started waits while Read mode or a dialog is up: nothing may change
+         // the document beneath them, and the run may have been started before they appeared. It stays
+@@ -1006,7 +1027,28 @@ impl PdfCraftApp {
+             notices::end_progress(self, ProgressKey::Ocr);
+         }
+         self.ocr_run = None;
+-        self.land_ocr(ctx, doc, guard, auto, editable, result);
++        if fields {
++            self.land_scan_labels(ctx, doc, &guard, count.cancelled(), result);
++        } else {
++            self.land_ocr(ctx, doc, guard, auto, editable, result);
++        }
++    }
++
++    /// Adds the form fields whose labels a run has read. Without them the fields are added under the
++    /// default names; not at all when the run was cancelled, or the document changed meanwhile.
++    fn land_scan_labels(&mut self, ctx: &egui::Context, doc: DocId, guard: &OcrGuard, cancelled: bool, result: Result<Vec<OcrPage>, String>) {
++        if cancelled {
++            return;
++        }
++        if let Some(why) = self.session.stale_reason(guard) {
++            self.notify_error(why);
++            return;
++        }
++        let read = result.unwrap_or_else(|e| {
++            self.notify_error(e);
++            Vec::new()
++        });
++        self.add_detected_fields(ctx, doc, &read);
+     }
+ 
+     /// Applies a finished run's `result` to document `doc`: dropped for an automatic run whose
+@@ -1265,6 +1307,7 @@ mod tests {
+             guard: app.session.ocr_guard(doc).unwrap(),
+             automatic: automatic.then_some(AutoOcr { page: 0, generation }),
+             editable,
++            fields: false,
+         }
+     }
+ 
+@@ -1394,6 +1437,49 @@ mod tests {
+         assert!(!app.views[0].auto_ocr_tried.contains(&0), "the page may be judged again");
+     }
+ 
++    /// Pdfvisor: the labels of a scanned form are read in the background, and its fields added with
++    /// them once they are; a cancelled reading, or one of a document changed meanwhile, adds none.
++    #[test]
++    fn a_scanned_forms_labels_are_read_before_its_fields_are_added() {
++        // A box to write in, 700 pixels wide, on an empty page.
++        let (w, h) = (840u32, 600u32);
++        let ink = |x: u32, y: u32| (60..=760).contains(&x) && (200..=260).contains(&y) && (x < 63 || x > 757 || y < 203 || y > 257);
++        let pixels = (0..h).flat_map(|y| (0..w).flat_map(move |x| if ink(x, y) { [0, 0, 0, 255] } else { [255; 4] })).collect();
++        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, pixels).unwrap();
++        let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
++        let form = Session::new().create_from_images(&[("scan.png".into(), png)]).unwrap().to_vec();
++        let ctx = egui::Context::default();
++        for (cancelled, changed) in [(false, false), (true, false), (false, true)] {
++            let (mut app, jobs) = app_on_manual_jobs();
++            app.quick_tool = QuickTool::Select;
++            app.open_bytes(&ctx, "form.pdf", None, form.clone()).unwrap();
++            let id = app.active_ids().unwrap().1;
++            let info = app.session.get(id).unwrap().info.pages[0].clone();
++            let scale = f64::from(info.width) / f64::from(w);
++            let mut page = one_word_page(None, Vec::new());
++            page.words[0].text = "성명".into();
++            page.words[0].origin = [60.0 * scale, f64::from(info.height) - 192.0 * scale];
++            page.words[0].across = [80.0 * scale, 0.0];
++            page.words[0].up = [0.0, 30.0 * scale];
++            app.ocr_run = Some(OcrRun { fields: true, ..run_of(&app, false, false) });
++            deliver(&app, &jobs, id, Ok(vec![page]));
++            if cancelled {
++                app.cancel_ocr();
++            }
++            if changed {
++                app.session.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
++            }
++            app.poll_ocr(&ctx);
++            assert!(app.ocr_run.is_none());
++            let document = app.session.get(id).unwrap();
++            let names: Vec<&str> = document.form.iter().map(|f| f.name.as_str()).collect();
++            assert_eq!(names, if cancelled || changed { vec![] } else { vec!["성명"] }, "{cancelled} {changed}");
++            if !cancelled && !changed {
++                assert_eq!(document.can_undo(), Some("Detect form fields"), "the words are not added to the page");
++            }
++        }
++    }
++
+     #[test]
+     fn a_panicking_recognizer_ends_the_run_with_an_error() {
+         let error = recognize_guarded(|| -> Result<(), String> { panic!("the model file is damaged") }).unwrap_err();

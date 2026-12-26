@@ -16,7 +16,7 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 | 저장소 | 커밋 | 쓰는 방식 |
 |---|---|---|
 | https://github.com/storytold/pdfcraft | `1955e5635f37405e001a086eb00f06762d3296a7` (태그 v0.23.2) | 소스를 받아 `patches/` 를 차례로 건 뒤 `-p pdfcraft` 만 빌드한다 |
-| https://github.com/storytold/craft-libs | `9888a585552d872ec94734daf064f96a0a25c41e` | cargo git 의존성. 고치지 않는다. 셋만 `vendor/` 에 사본을 둔다 — `crates/image-codecs`(0007 이 모듈을 뺀다) · `crates/theme`(0014 가 테마 둘을 뺀다) · `crates/pages`(0018 이 사본을 두고 0019 · 0022 가 고친다) |
+| https://github.com/storytold/craft-libs | `9888a585552d872ec94734daf064f96a0a25c41e` | cargo git 의존성. 고치지 않는다. 넷만 `vendor/` 에 사본을 둔다 — `crates/image-codecs`(0007 이 모듈을 뺀다) · `crates/theme`(0014 가 테마 둘을 뺀다) · `crates/pages`(0018 이 사본을 두고 0019 · 0022 가 고친다) · `crates/review`(0032 가 사본을 두고 0033 이 고친다) |
 | https://github.com/storytold/craft-i18n | `866aff71dd63d8369eb100b9c432b5af1400c22a` (업스트림 `craft-i18n.rev`) | `locales/ko` 의 두 파일만 0009 가 `i18n/` 에 옮기고 빠진 번역을 채웠다. 빌드 때 받지 않는다 |
 | https://github.com/storytold/craft-fonts | — | **쓰지 않는다**(`CRAFT_FONTS_DIR` 을 없는 경로로 덮는다). 한글 등은 시스템 글꼴로 그리고, PDF 에 쓸 때도 그 글꼴에서 쓴 글자만 넣는다(0010) |
 
@@ -49,47 +49,59 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 | 0021 | 온전하지 않게 열린 사진을 까닭별로 알린다. 새 `vendor/os-still` 사본으로 Windows 에서도 투명한 HEIC · AVIF 가 투명하게 들어가고, 시스템이 투명을 주지 않았거나 RAW 파일의 뒤가 잘렸으면 카메라 미리보기와 같은 알림을 띄운다(자동화 `doc_create` 는 `transparency_lost` · `files_cut_short`). 서명 그림의 파일 목록에 RAW 를 더하고(시스템이 여는 사진만 128 MiB 까지), 이름만 `.jpg` 인 HEIC 도 창을 멈추지 않고 연다. 새 화면 문구 2개 |
 | 0022 | 0019 를 잇는다. 쪽이 아주 많은 PDF 를 두 쪽 보기 · 맞춤 배율로 볼 때 프레임이 쪽 수의 제곱으로 느려지던 것을 고친다(20,000쪽에서 390ms → 15ms) |
 | 0023 | 0021 을 잇는다. 서명 그림으로 고른 카메라 사진이 저장 상한 4 MiB 에 걸려 거절되던 것을, 들 때까지 줄여서 쓰게 한다. 시스템이 여는 사진의 화소 상한을 약 6700만 화소(2^26) · 한 변 16384 로 따로 둔다 |
+| 0024 | 가림 검색이 숨긴 레이어의 글도 찾아 표시하고, 숨긴 레이어에 몇 건이 있는지 알린다. 적용하면 내용 스트림에서 함께 지워진다 |
+| 0025 | 한글에 굵게 · 기울임이 먹고, 자모로 풀린 한글(macOS 파일 이름 등)을 음절로 합쳐 쓴다 |
+| 0026 | 가리기 위 글자 · 스탬프 By 줄 · 선 설명 · 측정값 · 타자로 만드는 필기체 서명 · 인쇄 표시의 파일 이름 · XFA 양식 · 글에서 만드는 새 PDF 에 한글을 쓴다. CP949 텍스트 파일도 읽는다 |
+| 0027 | 페이지에 원래 있던 글을 한글로 고칠 수 있고, OCR "편집 가능한 텍스트" 출력에 한글이 나온다 |
+| 0028 | 스캔 양식의 칸 이름을 운영체제 글자 인식으로 뒤에서 읽어 붙인다. 일본어 · 중국어 글자를 낱말로 합치고, 좌우로 나뉜 쪽의 줄을 잇는다 |
+| 0029 | 저장이 끝나면 중단된 저장이 같은 폴더에 남긴 `.craft_tmp` 를 지운다(같은 파일 것, 24시간이 지났고 쓴 프로세스가 죽은 것만) |
+| 0030 | 0028 의 시험 하나가 고친 것을 잡지 못하던 것을 바로잡고 clippy 지적을 정리한다. 동작은 그대로다 |
+| 0031 | 0021 을 잇는다. 새 `vendor/os-still` 사본 — 시스템이 못 여는 HEIC · AVIF(확장 없음 · 일부 격자 AVIF · Linux)를 사용자가 받은 FFmpeg(8.0 이상)에 파일째 넘긴다. 경로는 Gitpervisor 가 환경변수 `PDFVISOR_FFMPEG` 로 주고, 다른 데서 찾지 않으며 싣지도 않는다. 겉이 보통 TIFF 인 RAW(EOS-1D · 1Ds, Phase One · Leaf, Kodak, 옛 Sony)와 Sigma X3F 를 알아보고, 잘린 RAW 를 더 많이 알린다 |
+| 0032 | `craft-review`(댓글 · 서명 창)를 `vendor/craft-review` 사본으로 둔다. 동작은 달라지지 않는다 |
+| 0033 | 서명 창의 이미지 탭이 HEIC · AVIF · 카메라 RAW 를 받는다. PNG 로 4 MiB 를 넘는 서명 사진이 다음 실행에서 사라지던 것과, 타자 서명 미리보기에서 한글 아래쪽이 잘리던 것을 고친다. 새 화면 문구 1개 |
+| 0034 | 창 스레드에서 사진을 풀어 멈추던 세 자리(한 번에 256 MiB 넘게 고른 사진, 다시 켠 뒤 처음 쓰는 사진 도장, 확장자가 사진이 아니고 그림 목록이 앞 64 KiB 밖인 RAW)를 뒤 스레드로 옮긴다. 다시 고른 사진도 매번 알린다 |
+| 0035 | 탐색기에서 복사한 그림 파일을 쪽에 붙이고(HEIC · AVIF · RAW 포함), PDF 만들기 › 클립보드는 파일마다 문서로 연다. XFA 그림 칸도 이 사진들을 받아 JPEG/PNG 로 담는다 |
+| 0036 | 자동화의 모든 명령이 온전하지 않은 사진을 알려 준다(`camera_previews` · `files_cut_short` · `transparency_lost`) |
+| 0037 | 두 쪽 보기를 크게 확대하고 쪽 번호로 가면 그 쪽이 창을 채운다 |
+| 0038 | 0026 을 잇는다. `«` · `°` 옆에 줄 안 띄어쓰기(NBSP)가 붙은 서양 글(코드 페이지 1252 텍스트 파일)이 CP949 한글로 읽히던 것을 고친다 |
+| 0039 | 공용 대화 상자와 드물게 쓰는 화면의 한국어 문구 660개를 더하고, 코드에서 번역을 거치지 않던 자리(글꼴 속성 · 양식 스크립트 알림 · 서명된 버전 탭 등)를 잇는다. 첫 화면을 그리기 전에 나오는 알림(그래픽 카드 없음, 지난 파일이 사라짐)이 늘 영어이던 것을 고친다. macOS 에서 이름이 `.tif` 인 RAW 가 보통 TIFF 로 열리던 것을 막는다(사진 다리 새 사본) |
 
 `vendor/os-still` 은 `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
 
 ## 알려진 한계
 
-- **한글 쓰기(0010)가 되는 자리**: 글 추가 · 텍스트 상자 · 양식 칸 · 단추 글자 · 머리글과 바닥글 · 워터마크 · Fill & Sign 의 글과 날짜 · 전자 서명 표시.
-  - 안 되는 자리(거절하거나 `?` 로 표시하고 알린다): 타자로 만드는 필기체 서명, 가리기 위 글자, 선 설명 · 측정값, 스탬프의 By 줄, 글에서 새 PDF 만들기,
-    XFA 양식, 페이지에 원래 있던 글 고치기.
+- **한글 쓰기(0010 · 0025 ~ 0027)가 되는 자리**: 글 추가 · 텍스트 상자 · 양식 칸 · 단추 글자 · 머리글과 바닥글 · 워터마크 · Fill & Sign 의 글과 날짜 · 전자 서명 표시 · 가리기 위 글자 · 선 설명 · 측정값 ·
+  스탬프의 By 줄 · 타자로 만드는 필기체 서명 · 인쇄 표시의 파일 이름 · XFA 양식 · 글에서 만드는 새 PDF · 페이지에 원래 있던 글 고치기.
   - 넣어도 되는 한국어 글꼴이 컴퓨터에 있어야 한다. Windows 는 맑은 고딕을 쓰고, 없으면 나눔고딕 · Noto Sans KR 등을 찾는다. 없으면 설치하라고 안내하며,
     설치한 뒤 앱을 다시 켜야 한다. 가변 글꼴은 쓰지 않는다.
-  - 늘 보통 굵기로 쓴다(굵게 · 기울임이 먹지 않는다). 옛한글 · 자모로 풀린 한글(macOS 파일 이름을 붙여 넣은 글) · 이모지는 거절한다.
+  - 옛한글 · 이모지는 거절한다.
 - **텍스트 인식(OCR, 0011)**: 모델은 싣지 않는다(CC BY-SA-4.0). Windows · macOS 13 이상은 운영체제의 글자 인식을 쓰고, Linux 는 Tesseract 를 따로 깔아야 쓴다.
   문서 언어는 12개 중에서 고르며 기본값은 시스템 언어다. 언어 꾸러미가 없으면 어디서 까는지 안내한다(Windows 설정 › 시간 및 언어 › 언어 및 지역 › 그 언어의
   언어 옵션 › 광학 문자 인식). 큰 쪽은 엔진 상한에 맞춰 조각(겹침은 상한의 1/8)으로 나눠 읽고, 작은 글자는 두 배로 다시 읽는다.
-  - 스캔 쪽의 양식 칸 자동 찾기는 OS 엔진을 쓰지 않는다(창 스레드에서 모든 쪽을 돌려 멈추기 때문).
-  - "편집 가능한 텍스트" 출력에서는 한글이 여전히 `?` 로 나온다(결과에 알린다. 검색용 출력은 정상). 인식된 한글을 편집하려 하면 거절한다 — 0010 의 글꼴
-    길이 기존 글 편집에는 이어지지 않는다.
+  - 스캔 쪽의 양식 칸 이름은 OS 엔진으로 뒤에서 읽어 붙인다(0028). Windows 엔진은 짧은 한글 이름표("주소" · "소속" 등)를 자주 놓치거나 잘못 읽는다 — 못 읽은 칸은 Text1 같은 기본 이름이 된다.
   - Windows 한국어 엔진은 영어 I 와 l 을 자주 헷갈리고 € 를 £ 로 읽는다. 기울인 그림은 읽지만 일부를 잘못 읽는다.
-  - 일본어 · 중국어는 글자마다 낱말로 돌아와 다른 뷰어에서 글자 사이에 빈칸이 낄 수 있다(실제 엔진으로는 확인하지 못했다).
-  - 엔진 상한이 작은 옛 Windows 10 에서 너비까지 나뉘는 쪽(A4 가로 300dpi · A3)은 줄의 좌우 순서가 섞일 수 있다(코드로만 판단).
-- **사진 열기(0013)**: Windows 는 Microsoft Store 의 이미지 확장(HEIF · HEVC · AV1 · Raw)이 있어야 하고, 열지 못하면 무엇을 설치할지 알린다. Linux 는
-  HEIC · AVIF 를 열지 못하고, RAW 는 카메라가 파일에 넣어 둔 미리보기만 연다. 시스템이 못 여는 RAW 도 미리보기로 열고 알린다.
+  - 일본어 · 중국어는 붙어 있는 글자를 한 낱말로 합친다(0028. 합성 입력으로만 시험했고 실제 엔진으로는 확인하지 못했다).
+  - 너비까지 나뉘는 쪽은 좌우 조각의 줄을 이어 붙인다(0028. 조각을 억지로 작게 해서 시험했고 옛 Windows 10 에서는 보지 못했다).
+- **사진 열기(0013)**: Windows 는 Microsoft Store 의 이미지 확장(HEIF · HEVC · AV1 · Raw)이 있어야 하고, 열지 못하면 무엇을 설치할지 알린다. Linux 는 HEIC · AVIF 에 FFmpeg 8.0 이상이
+  필요하고(Gitpervisor 에서 받는다), RAW 는 카메라가 파일에 넣어 둔 미리보기만 연다. 시스템이 못 여는 RAW 도 미리보기로 열고 알린다.
   - 투명한 HEIC · AVIF 는 투명하게 들어간다(0021). 운영체제가 투명을 주지 않으면 불투명하게 들어가고 그렇다고 알린다. 색만 180도 돌려 저장한 옛 인코더의
-    파일은 투명이 어긋날 수 있고, 색에 투명을 미리 곱해 저장한 파일은 가장자리가 어둡게 나올 수 있다(견본으로 재지 않았다). 일부 격자 AVIF 는 Windows 가
-    열지 못한다. ICC 없이 색 표시값만 있는 P3 AVIF 는 DeviceRGB 로 들어가 색이 조금 옅을 수 있다.
+    파일은 투명이 어긋날 수 있고, 색에 투명을 미리 곱해 저장한 파일은 가장자리가 어둡게 나올 수 있다(견본으로 재지 않았다). 일부 격자 AVIF 는 Windows 가 열지 못해 FFmpeg 가 있어야 열린다.
   - 서명 그림에 쓰는 HEIC · AVIF · RAW 는 파일 128 MiB · 약 6700만 화소 · 한 변 16384 화소까지다(0023. PNG · JPEG 는 4 MiB · 약 3300만 화소 · 한 변 8192 그대로).
-    서명 창의 이미지 탭은 PNG · JPEG 만 받으므로 다른 사진은 스캔 탭으로 넣는다. macOS 에서는 서명에 쓰는 RAW 가 카메라 미리보기로 열릴 수 있다(코드로만
+     macOS 에서는 서명에 쓰는 RAW 가 카메라 미리보기로 열릴 수 있다(코드로만
     판단, 알림은 뜬다).
-  - 뒤가 잘린 RAW 를 알아보지 못하는 경우가 있다. 옛 Hasselblad 3FR 은 알림 없이 열리고, Canon CRW 는 미리보기로 열렸다는 알림만 뜬다(실물로 확인. 다른
-    기종은 Figvisor `PROVENANCE.md` 의 0010). 잘린 RAW 가 카메라 미리보기로 열리거나 사진 뒤의 정보만 잘렸으면, 그림이 멀쩡해 보여도 알림이 뜬다.
-  - 사진으로 알아보지 못하는 RAW 가 있다. Canon EOS-1D · 1Ds 의 `.TIF` 와 Phase One · Leaf 의 IIQ 는 보통 TIFF 로 읽혀 파일 안의 작은 미리보기가 알림 없이
-    들어간다. Kodak EasyShare 의 KDC, Minolta RD-175 의 MDC, 머리 정보가 없는 액션캠 RAW 는 열리지 않는다(실물로 확인).
-  - 같은 사진을 다시 고르면 앱이 앞서 연 것을 기억하는 동안에는 알림이 다시 뜨지 않는다(서명 스캔 탭은 고를 때마다 알린다). 자동화에서 사진이 온전하지
-    않다고 알려 주는 것은 `doc_create` 뿐이다.
-  - XFA 그림 칸과 클립보드 붙여넣기는 HEIC · AVIF · RAW 를 열지 않는다.
-  - 창 스레드에서 사진을 풀어 잠깐 멈추는 경우가 남는다: 한 번에 고른 사진이 256 MiB 를 넘을 때, 앱 안 자동화 호출, 앱을 다시 켠 뒤 저장된 HEIC 도장을
-    처음 쓸 때, 확장자가 사진이 아닌 RAW 중 그림 목록이 파일 앞 64 KiB 밖에 있는 것을 넣을 때.
-- **두 쪽 보기를 크게 확대했을 때**: 쪽 번호로 가면, 그 쪽이 가로로 조금이라도 보일 때는 가로 자리를 지키므로 일부만 보일 수 있다(쪽 크기가 같은 PDF 도
-  같다. 업스트림 규칙). 표지나 홀수 마지막 쪽처럼 혼자 서는 쪽에서는 가로 스크롤 폭이 그 한 쪽으로 줄어든다(0019).
-- 숨긴 레이어의 글은 가림 검색이 찾지 못한다(업스트림 PR #3667, 아직 병합 전).
-- 저장 중에 강제로 끄면 같은 폴더에 `.craft_tmp` 파일이 남을 수 있다.
+  - 뒤가 잘린 것을 알아보지 못하는 RAW 가 남는다. 옛 Hasselblad 3FR 과 Kodak EasyShare 의 KDC 는 알림 없이 열리고, Canon EOS-1D · 1Ds 의 TIF 와 라즈베리파이 카메라의 `.raw` 는 미리보기로 열렸다는
+    알림만 뜬다(실물을 90% 로 잘라 확인. 3FR 은 앞 단계의 확인). 천 바이트쯤만 잘린 파일도 놓칠 수 있다. 잘린 RAW 가 카메라 미리보기로 열리거나 사진 뒤의 정보만 잘렸으면, 그림이 멀쩡해 보여도 알림이 뜬다.
+  - 열리지 않는 RAW 가 남는다: Minolta RD-175 의 MDC, 머리 정보가 없는 액션캠 RAW, 미리보기가 없는 GoPro HERO10 의 GPR, Windows 가 풀지 못하는 옛 Sigma X3F(SD9 · SD10).
+  - 앱 안 자동화 호출은 창 스레드에서 사진을 풀어 잠깐 멈출 수 있다.
+- **두 쪽 보기를 크게 확대했을 때**: 표지나 홀수 마지막 쪽처럼 혼자 서는 쪽에서는 가로 스크롤 폭이 그 한 쪽으로 줄어든다(0019).
+- 저장 중에 강제로 끄면 같은 폴더에 `.craft_tmp` 파일이 남을 수 있다. 24시간이 지난 뒤 같은 파일을 다시 저장하면 지운다(0029).
+- 페이지에 원래 있던 글을 고칠 때 넣는 한글은 글꼴이 아니라 글자 윤곽(Type 3)으로 들어가고, 필기체 서명의 한글은 그림이라 글자로 뽑히지 않는다.
+- 찾아 바꾸기는 문단의 글꼴이 그리지 못하는 글자가 든 바꾸기를 여전히 건너뛴다.
+- 한글이 든 XFA 양식은 쪽마다 글꼴 조각을 따로 넣어 파일이 조금 커진다.
+- OCR "편집 가능한 텍스트"는 낱말 상자 높이로 글자 크기를 정해 짧은 낱말이 납작해 보일 수 있다(업스트림 동작).
+- 표의 이름표 칸에 빈 자리가 넓으면(약 40pt 이상) 그 자리에도 양식 칸이 하나 더 생긴다(업스트림 규칙).
+- 파일로 복사한 그림의 Ctrl+V(Windows)는 화면을 그리는 순간에 키가 눌려 있어야 알아본다. 화면이 밀린 동안 아주 짧게 누르면 놓칠 수 있고, 그때는 메뉴의 붙여넣기를 쓴다. 클립보드에 그림 픽셀이 함께 있으면 파일 대신 그 픽셀을 붙인다.
+- HDR HEIC · AVIF 는 FFmpeg 길로 열지 않는다. FFmpeg 는 RAW 를 여는 데 쓰지 않는다.
 
 ## 확인한 것과 못 본 것(0011)
 
@@ -129,16 +141,28 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 - 못 본 것: macOS · Linux 실제 동작(`pdfcraft-create` 만 0021 까지 타입 검사했다), Windows 10 · Server, 투명 HEIC 를 앱에서 연 화면, 서명 스캔 탭의 알림
   화면(시험으로만 확인), Sign as › Choose image… 로 RAW 를 고르는 화면(함수로만 확인).
 
+## 확인한 것과 못 본 것(0024 ~ 0030)
+
+- 확인: Windows 디버그 실행 파일(한국어 화면)에서 숨긴 레이어 가림 검색 · 적용, 스탬프 · 서명 · 측정값 · 굵고 기운 텍스트 상자 · 가리기 글자 · 글에서 PDF · 고친 문단 · OCR 편집 가능 출력, 글자 뽑기는 pdf.js · MuPDF.
+- 못 본 것: macOS · Linux 실제 동작, 옛 Windows 10, 일본어 · 중국어 실제 엔진, 릴리스 실행 파일, 사람이 창에서 문단을 눌러 한글로 고치는 것(UI 시험만).
+
+## 확인한 것과 못 본 것(0031 ~ 0039)
+
+- 0039 까지 넣은 Windows 릴리스 실행 파일(2026-12-26)에서 투명한 PNG · AVIF, 투명을 못 읽은 AVIF 의 한국어 알림, 섞인 크기의 쪽 이동, 두 쪽 보기 100% 를 봤다. 그래픽 카드가 없는 Windows 10(22H2 가상 컴퓨터)에서는 사진 하나로 PDF 를 만드는 것과 느릴 수 있다는 한국어 알림을 봤다. 아래 나머지는 디버그 실행 파일과 시험으로 본 것이다.
+- 확인: 서명 창 이미지 탭(RAW · 투명 AVIF)과 한글 타자 서명, 시스템 디코더를 끄고 FFmpeg 로만 연 HEIC · P3 AVIF, 두 쪽 보기 200% 번호 이동, 공개 RAW 37개에서 온전한 파일을 잘렸다고 한 것 0, CP949 한국어 · 코드 페이지 1252 프랑스어 텍스트 파일 열기. platform · fonts · ocr · os-still · create · edit · annot · redact · xfa 는 Linux(x86_64) · macOS(ARM64) 타입 검사 통과.
+- 못 본 것: 실제 클립보드 파일 붙여넣기(메뉴 · Ctrl+V), XFA 그림 칸 화면, 사진 도장을 다시 켠 뒤 쓰는 화면, macOS · Linux 실제 동작(engine 이상은 aws-lc-sys 때문에 CI 가 처음 빌드한다).
+
 ## 시험이 실패하는 자리(0010 이후)
 
 - `crates/engine/tests/form_date_language.rs` 의 3건은 한국어 글꼴이 깔린 PC 에서 실패했다. 0012 로 고쳤다.
 - ui-egui 통합 시험 `stamps::first_custom_stamp_uses_the_current_language_then_keeps_the_saved_category` 1건은 루마니아어 카탈로그가 없는 환경에서 실패한다
   (글꼴과 무관. 업스트림 시험에 카탈로그가 없을 때 건너뛰기가 빠져 있다).
-- ui-egui `open_action::a_file_named_with_open_parameters_opens_at_their_destination` 은 한국어 Windows 에서 가끔 실패한다. 혼자 돌리면 통과한다.
 - ui-egui `redact::delivered_redactions_save_in_place` 는 전체를 함께 돌릴 때 가끔 실패한다. 혼자 돌리면 통과한다.
 - ui-egui 단위 시험(`--lib`) `launch_layout_failed_or_cancelled_opens_do_not_target_existing_documents` 는 한국어 Windows 에서 늘 실패한다(운영체제의 한국어
   오류 문구를 그릴 글꼴이 시험에 없다. 0014 까지의 코드에서도 같다). `non_active_comparison_document_completes_native_script` 는 PC 가 바쁠 때 가끔 실패한다.
-- ui-egui 의 `print::` 시험 3건은 한국어 Windows 에서 실패한다(같은 까닭 — 운영체제가 준 한글을 그릴 글꼴이 시험에 없다).
+- ui-egui 통합 시험 `open_action::a_file_named_with_open_parameters_opens_at_their_destination` 은 한국어 Windows 에서 통과와 실패를 오간다(081968a2a 에서도 12번 중 6번). 시험 환경에 한글 글꼴이 없는데 운영체제의 한국어 오류 문구를 그리다 멈춘다 — `launch_layout_…` 과 같은 까닭이다.
+- ui-egui 의 `print::` 시험 3건은 한국어 Windows 에서 실패한다(같은 까닭 — 운영체제가 준 한글을 그릴 글꼴이 시험에 없다). `viewer::a_snapshot_area_prints_alone_or_saves_as_an_image` 도
+  인쇄 창에 프린터의 한국어 상태가 나오면 실패한다.
 - 스레드 수를 줄여(`RUST_TEST_THREADS=8`) 돌린다. 기본값으로 함께 돌리면 PC 가 바쁠 때 `viewer::the_picture_menu_opens_link_properties_and_recognize_text_for_the_picture` ·
   `viewer::optimizer_audits_space_usage` · `commands::a_tool_chosen_with_an_already_open_file_focuses_its_tab_and_still_runs` ·
   `editing::quitting_with_unsaved_changes_still_remembers_every_file` · `redact::reverting_after_apply_redactions_saves_in_place_again` ·
@@ -154,6 +178,7 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
    0018 의 `vendor/craft-pages` 도 새 rev 의 `crates/pages` 에서 다시 만들고(Cargo.toml 의 작업공간 값을 풀어 적는다) 0019 · 0022 를 다시 건다. 업스트림이
    스크롤 폭을 보이는 쪽으로 잡게 되면 0018 · 0019 · 0022 의 제품 코드를 빼고 시험은 남긴다. 사본의 시험은 이 작업공간에서 컴파일되지 않으므로, 같은
    `[patch]` 표와 Cargo.lock 을 가진 별도 작업공간에 사본을 두고 `cargo test -p craft-pages --features suite` 로 돌린다(221건).
+   0032 의 `vendor/craft-review` 도 새 rev 의 `crates/review` 에서 다시 만들고(Cargo.toml 의 작업공간 값을 풀어 적는다) 0033 을 다시 건다.
 3. 0009 의 `i18n/locales/ko` 는 새 `craft-i18n.rev` 의 두 파일에서 다시 만들고, 우리가 채운 번역(업스트림에 없는 열쇠)을 옮긴다.
 4. `cargo test -p pdfcraft -p pdfcraft-ui-egui -p pdfcraft-engine -p pdfcraft-redact -p pdfcraft-fonts -p pdfcraft-sign` 이 초록인지 본다.
    운영체제 디코더가 필요한 시험(0013)은 기본으로 무시되므로 `cargo test -p pdfcraft-create -p pdfcraft-automation -- --ignored` 로 따로 돌린다.

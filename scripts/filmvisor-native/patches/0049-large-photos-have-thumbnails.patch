@@ -1,0 +1,115 @@
+Filmvisor patch 0049 — raw, HEIC and AVIF photos over 64 MB have thumbnails in the media browser.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+- media, engine: the limit is the one of the photo bridge (1 GiB).
+
+diff --git a/crates/engine/src/media_browser_tests.rs b/crates/engine/src/media_browser_tests.rs
+index d6d4576238484693b1071799126604d54ad3687e..1b8a5ce69924a1fcf50d80f906c09b261ecf82f5 100644
+--- a/crates/engine/src/media_browser_tests.rs
++++ b/crates/engine/src/media_browser_tests.rs
+@@ -757,12 +757,20 @@ fn probing_large_unstreamable_files_does_not_read_them_whole() {
+     head[8..12].copy_from_slice(b"AVI ");
+     std::fs::write(&avi, &head).unwrap();
+     std::fs::OpenOptions::new().write(true).open(&avi).unwrap().set_len(crate::media_pool::PROBE_WHOLE_FILE_MAX + 36 * 1024 * 1024).unwrap();
++    // but a camera raw file, which is known only whole, is looked at whatever its size
++    let raw = dir.join("photo.raf");
++    let mut jpeg = std::io::Cursor::new([&b"FUJIFILMCCD-RAW 0201"[..], &[0; 180]].concat());
++    jpeg.set_position(200);
++    image::RgbImage::new(96, 64).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
++    std::fs::write(&raw, jpeg.into_inner()).unwrap();
++    std::fs::OpenOptions::new().write(true).open(&raw).unwrap().set_len(crate::media_pool::PROBE_WHOLE_FILE_MAX + 1).unwrap();
+     let wav = dir.join("voice.wav");
+     std::fs::write(&wav, filmcraft_media::wav::write_wav16(&[0.1; 9_600], 2, 48_000)).unwrap();
+     let mov = dir.join("clip.mov");
+     crate::media_test_util::make_movie(&mov, filmcraft_media::DemoScene::OceanSunset, 64, 36, 24);
+     let mut s = Session::default();
+     assert!(media_browser::probe(&mut s, &avi.to_string_lossy()).is_none());
++    assert_eq!(media_browser::probe(&mut s, &raw.to_string_lossy()).unwrap().video.map(|v| (v.width, v.height)), Some((96, 64)));
+     assert_eq!(media_browser::probe(&mut s, &wav.to_string_lossy()).unwrap().audio().unwrap().channels, 2);
+     assert!(media_browser::probe(&mut s, &mov.to_string_lossy()).unwrap().video.is_some());
+     // importing is unchanged: it still opens files through the full path
+diff --git a/crates/engine/src/media_pool.rs b/crates/engine/src/media_pool.rs
+index 3f98ec7e67cec649489b7848a01571257aba9c97..c58684289a4f641fb26b27eaf6430be8d31eb436 100644
+--- a/crates/engine/src/media_pool.rs
++++ b/crates/engine/src/media_pool.rs
+@@ -293,7 +293,7 @@ impl Default for MediaPool {
+ const WHOLE_READ_MAX: u64 = 256 << 20;
+ 
+ /// Largest file [`MediaPool::probe_file`] reads whole when no streaming reader takes it (WAV,
+-/// MP3 and other byte-opened formats, or an unsupported container).
++/// MP3 and other byte-opened formats, or an unsupported container), except a photo the system decodes.
+ pub const PROBE_WHOLE_FILE_MAX: u64 = 64 * 1024 * 1024;
+ 
+ /// Cache key of a media clip's full-resolution reference ("" matches anything: sources inserted
+diff --git a/crates/media/src/reader.rs b/crates/media/src/reader.rs
+index c60fb52ab354f2021b81d33dfaedd4b8104ae6e7..375c292797af00b5eac4f4295a035ab63e51197d 100644
+--- a/crates/media/src/reader.rs
++++ b/crates/media/src/reader.rs
+@@ -381,7 +381,8 @@ pub fn open_reader(name: &str, reader: SharedReader, reader_openers: &[ReaderOpe
+ /// Like [`open_reader`], but a file no reader opener takes is read whole only up to `max_whole`
+ /// bytes; a larger one is refused instead. For looking at files rather than importing them (the
+ /// Media Browser's properties and thumbnails, #157): reading a multi-gigabyte AVI into
+-/// memory to show its duration, or to find out it isn't supported, thrashes the disk.
++/// memory to show its duration, or to find out it isn't supported, thrashes the disk. A photo the
++/// system decodes ([`crate::still::system`]) has only that limit: a camera raw file is often larger than what is asked for here.
+ pub fn open_reader_within(name: &str, reader: SharedReader, reader_openers: &[ReaderOpener], extra: &[Opener], max_whole: u64) -> Result<SharedSource> {
+     let head = read_range(&*reader, 0, HEAD_LEN).map_err(|e| MediaError::Io(format!("{name}: {e}")))?;
+     crate::still::refused::check(name, &head)?;
+@@ -400,8 +401,9 @@ pub fn open_reader_within(name: &str, reader: SharedReader, reader_openers: &[Re
+     if crate::unsupported_format(name.as_ref()).is_some() {
+         return Err(crate::unrecognised(name));
+     }
+-    // the system is given no larger picture, so there is no use in reading one
+-    let max_whole = if of_the_system { max_whole.min(crate::still::system::MAX_BYTES as u64) } else { max_whole };
++    // a photo is known only whole; the system is given none above its own limit
++    let photo = crate::still::system::MAX_BYTES as u64;
++    let max_whole = if of_the_system { photo } else if crate::still::system::may_open(name, &head) { max_whole.max(photo) } else { max_whole };
+     if reader.len() > max_whole {
+         return Err(MediaError::Unsupported(format!("{name}: no streaming reader for this format, and it is too large to read whole here")));
+     }
+diff --git a/crates/media/src/still/system/tests.rs b/crates/media/src/still/system/tests.rs
+index efa0af617bd75bbc46676bc42189ca56569e2cd7..54b2c291d4de79409fde872a46b3ea22934ee935 100644
+--- a/crates/media/src/still/system/tests.rs
++++ b/crates/media/src/still/system/tests.rs
+@@ -4,7 +4,7 @@ use filmcraft_frame::PixelData;
+ use filmcraft_time::{FrameRate, Tick};
+ 
+ use super::*;
+-use crate::reader::{MemReader, open_reader, open_reader_within};
++use crate::reader::{HEAD_LEN, MemReader, open_reader, open_reader_within};
+ use crate::sequence::{FrameLoader, ImageSequenceSource, Numbered};
+ use crate::{ByteReader, FrameRequest, MediaKind, MediaSource, SharedSource, is_importable};
+ 
+@@ -85,6 +85,18 @@ fn formats_are_known_by_their_first_bytes() {
+     }
+ }
+ 
++/// A file longer than the system is given.
++struct Long(MemReader);
++
++impl ByteReader for Long {
++    fn len(&self) -> u64 {
++        MAX_BYTES as u64 + 1
++    }
++    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
++        self.0.read_at(offset, buf)
++    }
++}
++
+ /// No opener takes a file the system can't open: not the TIFF one its small preview, nor the MP4 one its `ftyp` box.
+ #[test]
+ fn a_damaged_file_says_why_wherever_it_opens() {
+@@ -100,10 +112,12 @@ fn a_damaged_file_says_why_wherever_it_opens() {
+         let opened = opened.to_string();
+         assert!(opened.contains(&format!("{name}: {}", refusal(format))) && texts().any(|text| text == refusal(format)), "{opened}");
+         let reader = Arc::new(MemReader(bytes.into()));
++        let over = Arc::new(Long(MemReader([bytes, &[0; HEAD_LEN]].concat().into())));
+         assert_eq!(open_reader(name, reader.clone(), &[grab], &[]).err().expect(name).to_string(), opened);
+         assert_eq!(frames_of(name, bytes.to_vec()).err().expect(name).to_string(), opened);
+-        // to look at a file, no more of it is read than the caller allows
+-        let e = open_reader_within(name, reader, &[grab], &[], 4).err().expect(name).to_string();
++        // it is known only whole, so a file is read whole to look at it, but for one the system isn't given
++        assert_eq!(open_reader_within(name, reader, &[grab], &[], 4).err().expect(name).to_string(), opened);
++        let e = open_reader_within(name, over, &[grab], &[], u64::MAX).err().expect(name).to_string();
+         assert!(e.contains("too large to read whole here"), "{e}");
+     }
+     // one that breaks off before any picture in it says so

@@ -1,0 +1,522 @@
+Pdfvisor patch 0033 — the signature pad's Image tab takes HEIC, AVIF and camera raw photos
+
+Base: v0.23.2 + 0001-0032.
+
+The tab took PNG and JPEG alone, so another photo of a signature had to go through the Scan tab. Browse… and a drop now
+take the photos the Scan tab takes, opened on the same job as before; the tab says what one is short of, or why it
+doesn't open, and keeps the picture before it.
+
+Two faults beside it:
+
+- A signature whose PNG was larger than 4 MiB, as the grain of a photo makes one, was saved in a form the next start
+  refused, so it was gone. It is scaled down until it fits.
+- The preview of a typed signature was centred by the size of its font, not by the height of its line, and sat low
+  enough to lose the bottom of Korean letters.
+
+- vendor/craft-review/src/ui/signature.rs: `SignaturePadDialog::photos`, `paint_typed`; src/signature.rs.
+- crates/ui-egui/src/dialogs/signature.rs, tools/fill_sign/scan.rs: `pad_photo`; i18n/locales/ko/pdfcraft.tsv.
+
+diff --git a/crates/ui-egui/src/dialogs/signature.rs b/crates/ui-egui/src/dialogs/signature.rs
+index b58f22cd5..9c046db3d 100644
+--- a/crates/ui-egui/src/dialogs/signature.rs
++++ b/crates/ui-egui/src/dialogs/signature.rs
+@@ -3,6 +3,7 @@
+ use craft::review::ui::signature::{SignaturePadDialog, SignaturePadResult};
+ use craft::review::{SavedSignature, SignatureDraft, SignatureTab};
+ use craft::ui::dialog::{DialogResult, PromptAnswer, PromptChoice, StandardPrompt};
++use pdfcraft_engine::system_picture;
+ 
+ use crate::PdfCraftApp;
+ use crate::editing::PendingLock;
+@@ -33,7 +34,9 @@ pub(crate) fn open(app: &mut PdfCraftApp, initials: bool, editing: bool) {
+     draft.editing = editing;
+     let tab = scan::tab(app.host.clone(), app.wake.clone());
+     // PLAN: assumed `dialogs::host::open<D: StackDialog>(app: &mut PdfCraftApp, dialog: D) -> DialogId` (pdf-hub-w2).
+-    crate::dialogs::host::open(app, SignaturePadDialog::new(draft).scan(tab));
++    let hint = tl!("Choose a PNG, JPEG, HEIC, AVIF or camera raw image. A PNG or JPEG can be up to 4 MiB. Transparency is preserved.");
++    let pad = SignaturePadDialog::new(draft).scan(tab).photos(hint.to_string(), system_picture::EXTENSIONS.to_vec(), scan::pad_photo);
++    crate::dialogs::host::open(app, pad);
+ }
+ 
+ /// The pad's answer: Apply stores the slot and selects its Fill & Sign tool; Cancel changes nothing.
+diff --git a/crates/ui-egui/src/tools/fill_sign/scan.rs b/crates/ui-egui/src/tools/fill_sign/scan.rs
+index 8739414a9..f82835a31 100644
+--- a/crates/ui-egui/src/tools/fill_sign/scan.rs
++++ b/crates/ui-egui/src/tools/fill_sign/scan.rs
+@@ -5,7 +5,8 @@ use craft::behavior::kurbo::{Point, Rect as DocRect, Size};
+ use craft::behavior::{CanvasView, EditEvent, PixelSize};
+ use craft::host::queue::{JobQueue, Priority, QueueOptions};
+ use craft::host::{Host, PickId, PickRequest, Picked, Wake};
+-use craft::review::ui::signature::DrawPad;
++use craft::review::signature::{PAPER_CUTOFF, PAPER_FEATHER};
++use craft::review::ui::signature::{AppPhoto, DrawPad};
+ use craft::review::{SignatureDraft, SignatureImage as PadImage};
+ use craft::theme::variant::Tone;
+ use craft::ui::buttons::{Button, IconButton};
+@@ -168,9 +169,36 @@ type ReadPhoto = Result<(SignaturePhoto, Vec<Shortfall>), String>;
+ 
+ fn read_photo(bytes: &[u8]) -> ReadPhoto {
+     let photo = SignaturePhoto::from_bytes(bytes).map_err(|e| e.to_string())?;
+-    // Kept from the line above.
+-    let short = system_picture::open("photo", bytes).and_then(Result::ok).map_or_else(Vec::new, |opened| opened.shortfalls);
+-    Ok((photo, short))
++    Ok((photo, shortfalls(bytes)))
++}
++
++/// What the photo in `bytes`, opened just now, is short of.
++fn shortfalls(bytes: &[u8]) -> Vec<Shortfall> {
++    system_picture::open("photo", bytes).and_then(Result::ok).map_or_else(Vec::new, |opened| opened.shortfalls)
++}
++
++/// The file called `name` as a signature on the pad's Image tab, when it is a photo the operating system opens: its
++/// paper made transparent, as the tab does with a PNG or JPEG.
++pub(crate) fn pad_photo(name: &str, bytes: &[u8]) -> Option<AppPhoto> {
++    if !system_picture::is_one(bytes) {
++        return None;
++    }
++    let name = name.to_string();
++    // A panic in opening it is said as one in the scan is.
++    let read = pdfcraft_engine::guard(|| SignatureImage::from_bytes(bytes).map_err(|e| e.to_string())).and_then(|read| read);
++    Some(match read {
++        Ok(image) => {
++            let short = shortfalls(bytes);
++            let image = pad_image(&image).map(|image| image.remove_white_background(PAPER_CUTOFF, PAPER_FEATHER));
++            (image, Box::new(move || short.into_iter().map(|what| crate::i18n::shortfall(what, &name)).collect()))
++        }
++        Err(e) => (None, Box::new(move || vec![unused_photo(&e)])),
++    })
++}
++
++/// Why the photo last given to a tab is not the one shown.
++fn unused_photo(why: &str) -> String {
++    crate::i18n::photo_refusal(crate::i18n::fmt(tl!("Couldn't use the photo: {e}"), &[("e", why)]))
+ }
+ 
+ /// What the Scan tab keeps between passes.
+@@ -228,7 +256,7 @@ impl ScanTabState {
+                 self.view = unfitted();
+                 self.submit(draft, true);
+             }
+-            Err(e) => self.notes = vec![crate::i18n::photo_refusal(crate::i18n::fmt(tl!("Couldn't use the photo: {e}"), &[("e", &e)]))],
++            Err(e) => self.notes = vec![unused_photo(&e)],
+         }
+     }
+ 
+diff --git a/crates/ui-egui/tests/it/fill_sign.rs b/crates/ui-egui/tests/it/fill_sign.rs
+index 89dbec4cf..945f9aa47 100644
+--- a/crates/ui-egui/tests/it/fill_sign.rs
++++ b/crates/ui-egui/tests/it/fill_sign.rs
+@@ -2127,9 +2127,9 @@ fn scanned_signatures_are_framed_cleaned_adjusted_placed_and_remembered() {
+     std::fs::remove_file(path).unwrap();
+ }
+ 
+-#[test]
+-fn a_raw_photo_of_a_signature_is_scanned_and_says_what_it_is_short_of() {
+-    let path = signature_photo("scan-raw");
++/// [`signature_photo`] as a camera raw file that holds it as its preview.
++fn raw_signature_photo(test: &str) -> Vec<u8> {
++    let path = signature_photo(test);
+     let mut jpeg = std::io::Cursor::new(Vec::new());
+     image::open(&path).unwrap().into_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+     std::fs::remove_file(path).unwrap();
+@@ -2138,6 +2138,12 @@ fn a_raw_photo_of_a_signature_is_scanned_and_says_what_it_is_short_of() {
+     raw.extend(jpeg.into_inner());
+     // Larger than a PNG or JPEG may be, as raw files are.
+     raw.resize((4 << 20) + 1, 0);
++    raw
++}
++
++#[test]
++fn a_raw_photo_of_a_signature_is_scanned_and_says_what_it_is_short_of() {
++    let raw = raw_signature_photo("scan-raw");
+     let files = Arc::new(ScriptedFiles::new());
+     let mut h = harness_with_files(&files);
+     h.execute("sign.fill.signature");
+@@ -2153,6 +2159,72 @@ fn a_raw_photo_of_a_signature_is_scanned_and_says_what_it_is_short_of() {
+     assert!(picked.filters.iter().flat_map(|f| &f.extensions).any(|e| e == "nef"), "raw photos are offered");
+ }
+ 
++/// The pad's Image tab takes the photos the Scan tab takes.
++#[test]
++fn a_raw_photo_becomes_an_image_signature_and_says_what_it_is_short_of() {
++    let files = Arc::new(ScriptedFiles::new());
++    let mut h = harness_with_files(&files);
++    h.execute("sign.fill.signature");
++    h.run_steps(2);
++    h.get_by_label("Image").click();
++    h.run_steps(2);
++    files.queue(Picked::Contents(vec![("signed.nef".into(), raw_signature_photo("image-raw"))]));
++    h.get_by_label("Browse…").click();
++    settle_decode(&mut h);
++    assert!(can_apply(&h), "the camera's preview is ready");
++    h.get_by_label_contains("Opened the preview the camera saved in signed.nef.");
++    let picked = files.requests().pop().expect("a pick");
++    let offered: Vec<_> = picked.filters.iter().flat_map(|f| &f.extensions).map(String::as_str).collect();
++    assert!(["png", "jpg", "heic", "avif", "nef"].iter().all(|e| offered.contains(e)), "{offered:?}");
++    // One that doesn't open says why and leaves the picture before it.
++    files.queue(Picked::Contents(vec![("damaged.heic".into(), b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec())]));
++    h.get_by_label("Browse…").click();
++    settle_decode(&mut h);
++    h.get_by_label_contains("Couldn't use the photo: ");
++    assert!(h.query_by_label_contains("Opened the preview the camera saved").is_none());
++    assert!(can_apply(&h));
++    h.get_by_label("Apply").click();
++    h.run_steps(3);
++    let Some(SavedSig::Image(image)) = &h.state().signature else { panic!("an image signature") };
++    // Its paper is transparent, as that of a PNG or JPEG is.
++    assert!(image.rgba().as_chunks::<4>().0.iter().any(|p| p[3] == 0));
++}
++
++/// The grain of a photo makes a PNG larger than a saved signature may be: it is saved smaller, not lost.
++#[test]
++fn a_photo_signature_of_any_grain_is_remembered() {
++    let (width, height) = (2048u32, 2048u32);
++    let mut seed = 1u32;
++    let mut noise = || {
++        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++        (seed >> 24) as u8
++    };
++    let rgba = (0..width * height).flat_map(|_| [noise(), noise(), noise(), 255]).collect();
++    let stored = serde_json::to_string(&craft::review::SignatureImage::new(width, height, rgba)).unwrap();
++    let kept: craft::review::SignatureImage = serde_json::from_str(&stored).expect("the next start reads it");
++    assert!(kept.width() == kept.height() && kept.width() > width / 3, "{} x {}", kept.width(), kept.height());
++}
++
++/// A line of the signature face is taller than its font's size, so the preview has to centre the line.
++#[test]
++fn a_typed_signature_shows_in_the_middle_of_the_pad() {
++    fn line(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
++        match shape {
++            egui::Shape::Text(t) if t.galley.text() == text && t.galley.size().y > 40.0 => Some(t.galley.rect.translate(t.pos.to_vec2())),
++            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| line(shape, text)),
++            _ => None,
++        }
++    }
++    let mut h = harness();
++    h.state_mut().signature = Some(SavedSig::Typed("Ada Lovelace".into()));
++    h.execute("sign.fill.signature.change");
++    h.run_steps(3);
++    let pad = h.get_by_role_and_label(egui::accesskit::Role::Image, "Ada Lovelace").rect();
++    let shown = h.output().shapes.iter().find_map(|clipped| line(&clipped.shape, "Ada Lovelace")).expect("the typed name is painted");
++    let off = shown.center() - pad.center();
++    assert!(off.length() < 2.0, "{shown:?} in {pad:?}");
++}
++
+ #[test]
+ fn scan_cancel_errors_and_stale_answers_preserve_saved_signatures() {
+     let path = signature_photo("scan-cancel");
+diff --git a/i18n/locales/ko/pdfcraft.tsv b/i18n/locales/ko/pdfcraft.tsv
+index 5cea37076..26720328c 100644
+--- a/i18n/locales/ko/pdfcraft.tsv
++++ b/i18n/locales/ko/pdfcraft.tsv
+@@ -3770,3 +3770,4 @@ calendar weekday	We	수
+ 	The end of this camera raw file is missing, so it can't be opened. Copy it from the camera or memory card again.	이 카메라 RAW 파일은 뒷부분이 없어 열 수 없습니다. 카메라나 메모리 카드에서 다시 복사하세요.
+ 	On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.	이 시스템에서는 카메라 RAW 사진을 카메라가 넣어 둔 미리보기로 여는데, 이 사진에는 미리보기가 없습니다. PNG나 JPEG로 바꾸세요.
+ 	This photo is too large to open.	이 사진은 너무 커서 열 수 없습니다.
++	Choose a PNG, JPEG, HEIC, AVIF or camera raw image. A PNG or JPEG can be up to 4 MiB. Transparency is preserved.	PNG, JPEG, HEIC, AVIF 또는 카메라 RAW 이미지를 고르세요. PNG와 JPEG는 4MiB까지 됩니다. 투명도는 유지됩니다.
+diff --git a/vendor/craft-review/src/signature.rs b/vendor/craft-review/src/signature.rs
+index 8bd5de9e4..2da49156d 100644
+--- a/vendor/craft-review/src/signature.rs
++++ b/vendor/craft-review/src/signature.rs
+@@ -76,13 +76,27 @@ impl TryFrom<RawSignatureImage> for SignatureImage {
+ 
+ /// Encodes the image as PNG. An image whose buffer doesn't fit its size can't be encoded (and paints nothing): it is
+ /// stored as empty text, which the reader refuses, so its slot reads back as `None` instead of failing the whole
+-/// settings section.
++/// settings section. The grain of a photo packs badly: one whose PNG the reader would refuse for its length is scaled
++/// down until it fits.
+ impl From<SignatureImage> for RawSignatureImage {
+     fn from(image: SignatureImage) -> Self {
+-        let mut png = Vec::new();
+-        let encoded =
+-            image::codecs::png::PngEncoder::new(&mut png).write_image(&image.rgba, image.width, image.height, image::ExtendedColorType::Rgba8);
+-        Self { png: if encoded.is_ok() { STANDARD.encode(&png) } else { String::new() } }
++        let length = u64::from(image.width) * u64::from(image.height) * 4;
++        let pixels = image::RgbaImage::from_raw(image.width, image.height, image.rgba);
++        let Some(mut pixels) = pixels.filter(|pixels| pixels.as_raw().len() as u64 == length) else { return Self { png: String::new() } };
++        loop {
++            let (width, height) = pixels.dimensions();
++            let mut png = Vec::new();
++            let encoded = image::codecs::png::PngEncoder::new(&mut png).write_image(&pixels, width, height, image::ExtendedColorType::Rgba8);
++            if encoded.is_err() {
++                return Self { png: String::new() };
++            }
++            if png.len() <= MAX_IMAGE_BYTES {
++                return Self { png: STANDARD.encode(&png) };
++            }
++            let scale = (MAX_IMAGE_BYTES as f64 / png.len() as f64).sqrt() * 0.95;
++            let side = |n: u32| ((f64::from(n) * scale) as u32).max(1);
++            pixels = image::imageops::thumbnail(&pixels, side(width), side(height));
++        }
+     }
+ }
+ 
+diff --git a/vendor/craft-review/src/ui/signature.rs b/vendor/craft-review/src/ui/signature.rs
+index 5127d333a..719217972 100644
+--- a/vendor/craft-review/src/ui/signature.rs
++++ b/vendor/craft-review/src/ui/signature.rs
+@@ -1,6 +1,7 @@
+ //! The signature pad dialog and saved signatures.
+ 
+ use std::path::PathBuf;
++use std::sync::Arc;
+ use std::sync::mpsc::{Receiver, TryRecvError, channel};
+ 
+ use craft_behavior::{EditCommand, Input, Metrics, PartKey, PointerButton, PressPhase, Sense};
+@@ -20,7 +21,7 @@ use craft_ui::notices::{Notice, NoticeLayout};
+ use craft_ui::popover::DropVeil;
+ use craft_ui::primitives::{DocRun, DocText, Draw, HAlign, PaintShape, StrokeWidth, TextureCache};
+ use craft_ui::runtime::drag::OsFile;
+-use craft_ui::runtime::env::Env;
++use craft_ui::runtime::env::{Env, Label};
+ use craft_ui::runtime::focus::{ActivateKeys, EditSet, KeyUse};
+ use craft_ui::sections::{DialogRole, FooterButton};
+ use craft_ui::style::{ComponentStyle, DataColor, FocusLook, StyleColor, StyleCx, SurfaceKind};
+@@ -157,7 +158,8 @@ fn paint_strokes(rect: Rect, strokes: &[Vec<[f32; 2]>], fit: bool, dot: impl Fn(
+     }
+ }
+ 
+-/// `label` in the signature face, as large as fits `rect`, centred.
++/// `label` in the signature face, as large as fits `rect`, its line centred: a line is taller than the size of its
++/// font, and Korean letters reach further down than Latin ones.
+ fn paint_typed(ctx: &egui::Context, draw: &Draw<'_>, rect: Rect, label: &str, color: DataColor) {
+     if label.trim().is_empty() {
+         return;
+@@ -165,12 +167,12 @@ fn paint_typed(ctx: &egui::Context, draw: &Draw<'_>, rect: Rect, label: &str, co
+     let tall = rect.height() * TYPED_HEIGHT_SHARE;
+     let width = rect.width() * TYPED_WIDTH_SHARE;
+     // A name too wide at the height's size shrinks to the width, so it stays on one line.
+-    let wide = DocText::new(&[DocRun::new(label.to_owned(), FontRef::signature(), tall, color)])
++    let at_tall = DocText::new(&[DocRun::new(label.to_owned(), FontRef::signature(), tall, color)])
+         .layout(ctx, &Env::of_root(ctx).tokens, craft_i18n::Direction::Ltr)
+-        .size()
+-        .x;
+-    let size = if wide > width { tall * width / wide } else { tall };
+-    let room = Vec2::new(width, size);
++        .size();
++    let shrink = (width / at_tall.x).min(1.0);
++    let size = tall * shrink;
++    let room = Vec2::new(width, at_tall.y * shrink);
+     let run = [DocRun::new(label.to_owned(), FontRef::signature(), size, color)];
+     let mut text = DocText::new(&run);
+     text.align = HAlign::Center;
+@@ -191,12 +193,44 @@ fn paint_image(ctx: &egui::Context, draw: &Draw<'_>, rect: Rect, image: &Signatu
+ 
+ type Decoded = Result<SignatureImage, PickError>;
+ 
+-/// Where a decode job gets its bytes.
++/// A photo the app opened for the Image tab: its picture, when it opened, and what to say of it. The words are made on
++/// the pass that takes them: a job has no interface language.
++pub type AppPhoto = (Option<SignatureImage>, Box<dyn FnOnce() -> Vec<String> + Send>);
++
++/// Opens a file called by its first argument when it is one of the app's photos; `None` for any other file.
++type PhotoReader = Arc<dyn Fn(&str, &[u8]) -> Option<AppPhoto> + Send + Sync>;
++
++/// The files the Image tab takes besides PNG and JPEG ([`SignaturePadDialog::photos`]).
++struct Photos {
++    hint: String,
++    extensions: Vec<&'static str>,
++    read: PhotoReader,
++}
++
++/// What the decode job of a pick answers with.
++enum Answer {
++    Pad(Decoded),
++    App(AppPhoto),
++}
++
++/// Where a decode job gets its bytes, with the file's name.
+ enum Source {
+-    Bytes(Vec<u8>),
++    Bytes(String, Vec<u8>),
+     Path(PathBuf),
+ }
+ 
++impl Source {
++    fn read(self, host: &Host) -> Result<(String, Vec<u8>), PickError> {
++        match self {
++            Self::Bytes(name, bytes) => Ok((name, bytes)),
++            Self::Path(path) => {
++                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
++                host.files().read(&path).map(|bytes| (name, bytes)).map_err(|_| PickError::Unreadable)
++            }
++        }
++    }
++}
++
+ /// Decodes a picked or dropped PNG or JPEG ([`decode_fitted`]: the size caps, the EXIF orientation, the saved size),
+ /// then makes its paper transparent, so a photo of a signature on white paper keeps only the ink.
+ fn decode_image(bytes: &[u8]) -> Decoded {
+@@ -420,18 +454,21 @@ pub type ScanTab = Box<dyn FnMut(&mut egui::Ui, &mut SignatureDraft, ScanEvent)
+ /// fitted to the same pad) and Scan (shown when the app gives a scan hook, which is handed a dropped photo); Clear;
+ /// Apply (enabled when [`SignatureDraft::ready`]) and Cancel. Browse… and a drop read and decode the file on
+ /// `host.jobs()`, and the paper of the image goes transparent; a file that fails or is too large shows an error under
+-/// the button.
++/// the button. An app that opens more kinds of photos gives them to the Image tab with [`photos`](Self::photos).
+ #[derive(craft_ui::contract::Pattern)]
+ pub struct SignaturePadDialog {
+     draft: SignatureDraft,
+     scan: Option<ScanTab>,
++    photos: Option<Photos>,
+     open: bool,
+     /// The Browse… pick waiting for its answer.
+     pick: Option<PickId>,
+     /// The decode job of a pick, until its result arrives.
+-    decoding: Option<Receiver<Decoded>>,
++    decoding: Option<Receiver<Answer>>,
+     /// The last pick's failure, until a pick succeeds or Clear.
+     error: Option<PickError>,
++    /// What the app said of the last pick, until the next one or Clear.
++    said: Vec<String>,
+ }
+ 
+ /// What [`SignaturePadDialog`] answers with.
+@@ -447,7 +484,20 @@ pub struct SignaturePadResult {
+ impl SignaturePadDialog {
+     /// A pad that starts from `draft`.
+     pub fn new(draft: SignatureDraft) -> Self {
+-        Self { draft, scan: None, open: true, pick: None, decoding: None, error: None }
++        Self { draft, scan: None, photos: None, open: true, pick: None, decoding: None, error: None, said: Vec::new() }
++    }
++
++    /// Photos of the app's own for the Image tab: Browse… offers files of `extensions` too, `read` opens them (on
++    /// `host.jobs()`, given a file's name and bytes), and the tab says `hint` instead of its own.
++    #[must_use]
++    pub fn photos(
++        mut self,
++        hint: String,
++        extensions: Vec<&'static str>,
++        read: impl Fn(&str, &[u8]) -> Option<AppPhoto> + Send + Sync + 'static,
++    ) -> Self {
++        self.photos = Some(Photos { hint, extensions, read: Arc::new(read) });
++        self
+     }
+ 
+     /// The Scan tab's content: it fills `draft.image` and handles [`ScanEvent::Clear`].
+@@ -465,7 +515,7 @@ impl SignaturePadDialog {
+             self.pick = None;
+             let source = match picked {
+                 Picked::Cancelled | Picked::Unavailable(_) | Picked::Failed(_) | Picked::Downloaded(_) => None,
+-                Picked::Contents(files) => files.into_iter().next().map(|(_, bytes)| Source::Bytes(bytes)),
++                Picked::Contents(files) => files.into_iter().next().map(|(name, bytes)| Source::Bytes(name, bytes)),
+                 Picked::Paths(paths) => paths.into_iter().next().map(Source::Path),
+             };
+             if let Some(source) = source {
+@@ -473,21 +523,21 @@ impl SignaturePadDialog {
+             }
+         }
+         let Some(receive) = &self.decoding else { return };
+-        match receive.try_recv() {
+-            Ok(Ok(image)) => {
+-                self.draft.image = Some(image);
+-                self.error = None;
+-                self.decoding = None;
+-            }
+-            Ok(Err(error)) => {
+-                self.error = Some(error);
+-                self.decoding = None;
+-            }
+-            Err(TryRecvError::Empty) => {}
+-            Err(TryRecvError::Disconnected) => {
+-                self.error = Some(PickError::Unreadable);
+-                self.decoding = None;
+-            }
++        let answer = match receive.try_recv() {
++            Ok(answer) => answer,
++            Err(TryRecvError::Empty) => return,
++            Err(TryRecvError::Disconnected) => Answer::Pad(Err(PickError::Unreadable)),
++        };
++        self.decoding = None;
++        let (image, error, said) = match answer {
++            Answer::Pad(Ok(image)) => (Some(image), None, Vec::new()),
++            Answer::Pad(Err(error)) => (None, Some(error), Vec::new()),
++            Answer::App((image, say)) => (image, None, say()),
++        };
++        (self.error, self.said) = (error, said);
++        // A file that gives no picture leaves the one before.
++        if image.is_some() {
++            self.draft.image = image;
+         }
+     }
+ 
+@@ -495,15 +545,18 @@ impl SignaturePadDialog {
+     fn decode(&mut self, host: &Host, source: Source) {
+         let (send, receive) = channel();
+         let files = host.clone();
++        let read = self.photos.as_ref().map(|photos| photos.read.clone());
+         host.jobs().spawn(
+             "signature-image",
+             Box::new(move || {
+-                let decoded = match source {
+-                    Source::Bytes(bytes) => decode_image(&bytes),
+-                    Source::Path(path) => files.files().read(&path).map_err(|_| PickError::Unreadable).and_then(|bytes| decode_image(&bytes)),
++                let answer = match source.read(&files) {
++                    Ok((name, bytes)) => {
++                        read.and_then(|read| read(&name, &bytes)).map_or_else(|| Answer::Pad(decode_image(&bytes)), Answer::App)
++                    }
++                    Err(error) => Answer::Pad(Err(error)),
+                 };
+                 // The dialog may have closed; then nobody reads the answer.
+-                let _ = send.send(decoded);
++                let _ = send.send(answer);
+             }),
+         );
+         self.decoding = Some(receive);
+@@ -513,7 +566,7 @@ impl SignaturePadDialog {
+     /// path (a web drop still being read) is left alone.
+     fn take_dropped(&mut self, host: &Host, file: OsFile) {
+         let source = match (file.bytes, file.path) {
+-            (Some(bytes), _) => Source::Bytes(bytes.to_vec()),
++            (Some(bytes), _) => Source::Bytes(file.name, bytes.to_vec()),
+             (None, Some(path)) => Source::Path(path),
+             (None, None) => return,
+         };
+@@ -553,7 +606,7 @@ impl StackDialog for SignaturePadDialog {
+         let mut browse = false;
+         // A file dropped on the Image tab this pass.
+         let mut dropped: Option<OsFile> = None;
+-        let SignaturePadDialog { draft, scan, open, decoding, error, .. } = self;
++        let SignaturePadDialog { draft, scan, photos, open, decoding, error, said, .. } = self;
+         let decoding = decoding.is_some();
+         let shown = Dialog::new(title.clone()).opened(Bind::bound(open)).buttons(buttons).show(ui, |ui, _| {
+             let mut tabs = vec![
+@@ -578,7 +631,8 @@ impl StackDialog for SignaturePadDialog {
+                 }
+                 SignatureTab::Image => {
+                     let veil = DropVeil::new(words.drop_image.clone()).show_with_files(ui, |ui, _| {
+-                        Text::new(words.image_hint.clone()).shade(Shade::Muted).show(ui);
++                        let hint: Label = photos.as_ref().map_or_else(|| words.image_hint.clone().into(), |photos| photos.hint.clone().into());
++                        Text::new(hint).shade(Shade::Muted).show(ui);
+                         if clicked(&Button::new(words.browse.clone()).icon(craft_behavior::IconId::new("folder")).loading(decoding).show(ui)) {
+                             browse = true;
+                         }
+@@ -589,6 +643,9 @@ impl StackDialog for SignaturePadDialog {
+                             };
+                             Notice::new(Tone::Bad, word.clone()).layout(NoticeLayout::Inline).show(ui);
+                         }
++                        for line in said.iter() {
++                            Notice::new(Tone::Warn, line.clone()).layout(NoticeLayout::Inline).show(ui);
++                        }
+                         DrawPad::image(words.image_tab.clone(), draft.image.as_ref()).show(ui);
+                     });
+                     dropped = first_file(veil.output.dropped.as_ref());
+@@ -606,6 +663,7 @@ impl StackDialog for SignaturePadDialog {
+                 if clicked(&Button::new(words.clear.clone()).show(ui)) {
+                     draft.clear();
+                     *error = None;
++                    said.clear();
+                     if let Some(tab) = scan.as_mut() {
+                         tab(ui, draft, ScanEvent::Clear);
+                     }
+@@ -614,8 +672,9 @@ impl StackDialog for SignaturePadDialog {
+         });
+         if browse && let Some(host) = &host {
+             self.forget_pick(Some(host));
+-            let request =
+-                PickRequest::open("signature-image").title(words.browse_title.as_str()).filter(words.image_filter.as_str(), &["png", "jpg", "jpeg"]);
++            let own = self.photos.iter().flat_map(|photos| &photos.extensions).copied();
++            let extensions: Vec<&str> = ["png", "jpg", "jpeg"].into_iter().chain(own).collect();
++            let request = PickRequest::open("signature-image").title(words.browse_title.as_str()).filter(words.image_filter.as_str(), &extensions);
+             self.pick = Some(host.files().pick(request));
+         }
+         if let (Some(file), Some(host)) = (dropped, &host) {

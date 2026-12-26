@@ -1,0 +1,94 @@
+Filmvisor patch 0057 — Quick Sync exports with the bitrate that was asked for.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: with VBR, the default, they came out at about 2 Mbps: setting the mode and the maximum resets the average, which is set last now.
+- platform/src/qsv/session.rs.
+
+diff --git a/crates/platform/src/qsv/session.rs b/crates/platform/src/qsv/session.rs
+index 029393183a24ad8ea216487675d05879d8d1ae41..e807976ebccecc173a8b0871a47266323f5e8973 100644
+--- a/crates/platform/src/qsv/session.rs
++++ b/crates/platform/src/qsv/session.rs
+@@ -554,6 +554,10 @@ impl QsvSession {
+         self.set_codec_value(codec_api, &CODECAPI_AVEncCommonMaxBitRate, max_bps, "maximum bitrate")
+     }
+ 
++    fn configure_mean_bitrate(&self, codec_api: &ICodecAPI) -> Result<(), String> {
++        self.set_codec_value(codec_api, &CODECAPI_AVEncCommonMeanBitRate, self.config.bitrate_kbps.saturating_mul(1000), "average bitrate")
++    }
++
+     /// The Intel encoder's settings, applied once its media types are set. A rate control request
+     /// it cannot honour fails the session (another encoder may take the export) instead of
+     /// silently encoding with its defaults.
+@@ -561,6 +565,9 @@ impl QsvSession {
+         self.configure_gop_size(codec_api)?;
+         self.configure_rate_control(codec_api)?;
+         self.configure_max_bitrate(codec_api)?;
++        // The average is set last: the mode and the peak each put this encoder back to one of its own, some
++        // 2 Mbit/s whatever the output media type says.
++        self.configure_mean_bitrate(codec_api)?;
+         // Packets are muxed with no decode delay, so B-frames are turned off. Not every encoder
+         // has the setting; one that reorders anyway fails the export at its first such packet.
+         if let Err(why) = self.set_codec_value(codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32, "B-frame count") {
+@@ -578,7 +585,7 @@ impl QsvSession {
+         [
+             self.configure_rate_control(codec_api),
+             self.configure_max_bitrate(codec_api),
+-            self.set_codec_value(codec_api, &CODECAPI_AVEncCommonMeanBitRate, self.config.bitrate_kbps.saturating_mul(1000), "average bitrate"),
++            self.configure_mean_bitrate(codec_api),
+             self.set_codec_value(codec_api, &CODECAPI_AVEncCommonBufferSize, software_buffer_bits(max_kbps), "rate control buffer"),
+             self.set_codec_value(codec_api, &CODECAPI_AVEncCommonQualityVsSpeed, SOFTWARE_QUALITY_VS_SPEED, "quality against speed"),
+             self.set_codec_value(codec_api, &CODECAPI_AVEncH264CABACEnable, self.config.profile != Profile::H264Baseline, "CABAC setting"),
+diff --git a/crates/platform/tests/it/qsv_export.rs b/crates/platform/tests/it/qsv_export.rs
+index 69c37696484f6ebc124876e3b95f0796207ab629..1188b5e9dff3935e9202938cd1f4457aee2a13af 100644
+--- a/crates/platform/tests/it/qsv_export.rs
++++ b/crates/platform/tests/it/qsv_export.rs
+@@ -66,6 +66,50 @@ fn encoders_open_on_several_threads_at_once() {
+     assert!(opened.is_multiple_of(12), "{opened} sessions opened, of 12 of each codec");
+ }
+ 
++/// Bytes a second of 640x360 pictures of noise at 30 fps takes in each of `settings`, with the Intel encoder;
++/// None where this computer has none.
++#[cfg(target_os = "windows")]
++fn sizes<const N: usize>(format: Format, settings: [ExportSettings; N]) -> Option<[usize; N]> {
++    let noise = |index: u64| {
++        let mut x = index + 1;
++        let mut next = || {
++            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
++            (x >> 56) as u8
++        };
++        (0..640 * 360).flat_map(|_| [next(), next(), next(), 255]).collect::<Vec<u8>>()
++    };
++    let mut out = [0; N];
++    for (size, s) in out.iter_mut().zip(settings) {
++        let mut encoder = factory(format, 640, 360, FrameRate::new(30, 1), &s)?.expect("the encoder opens");
++        let mut packets = Vec::new();
++        for index in 0..30 {
++            let frame = filmcraft_export::EncoderFrame { width: 640, height: 360, rgba: &noise(index), hdr: None, index };
++            packets.extend(encoder.encode(&frame).expect("encode"));
++        }
++        packets.extend(encoder.flush().expect("flush"));
++        *size = packets.iter().map(|p| p.data.len()).sum();
++    }
++    Some(out)
++}
++
++/// Intel's encoder keeps to the bitrate it is asked for: it kept to some 2 Mbit/s of its own in the VBR mode,
++/// the default one.
++#[cfg(target_os = "windows")]
++#[test]
++fn intel_encoders_keep_to_the_bitrate() {
++    use filmcraft_export::BitrateMode::{Cbr, Vbr1Pass};
++    for format in [Format::H264, Format::Hevc] {
++        let at = |bitrate_mode, bitrate_kbps| ExportSettings { format, bitrate_mode, bitrate_kbps, ..Default::default() };
++        let Some([vbr, more, cbr]) = sizes(format, [at(Vbr1Pass, 8000), at(Vbr1Pass, 24_000), at(Cbr, 8000)]) else {
++            eprintln!("SKIPPED: no such encoder for {format:?} here");
++            continue;
++        };
++        for (size, mbps) in [(vbr, 8), (more, 24), (cbr, 8)] {
++            assert!((mbps * 60_000..mbps * 200_000).contains(&size), "{format:?}: {size} bytes for a second at {mbps} Mbit/s");
++        }
++    }
++}
++
+ #[cfg(target_os = "windows")]
+ #[test]
+ fn qsv_h264_emits_all_submitted_frames() {

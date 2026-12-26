@@ -1,0 +1,105 @@
+Filmvisor patch 0060 — AC-3 in 2.1, 3.0, 4.0 and 5.0 says so beside the 5.1 it opens in.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+
+
+diff --git a/crates/codecs/src/ac3.rs b/crates/codecs/src/ac3.rs
+index 9fabdee9aa8df06072a401c09fc4e80f2a37b8ce..8ace463d0bdc208ecf9265dd7603c8a406d443a3 100644
+--- a/crates/codecs/src/ac3.rs
++++ b/crates/codecs/src/ac3.rs
+@@ -40,12 +40,16 @@ pub(crate) fn stream_format(head: &[u8]) -> Option<(u32, u32)> {
+     Some((h.sample_rate, channels(&h) as u32))
+ }
+ 
+-/// The label of a track whose container calls it AC-3 when its first syncframe says it is something this
+-/// decoder refuses: E-AC-3 has the same sync word, and muxers have mixed the two up.
+-pub(crate) fn refused(head: &[u8]) -> Option<String> {
++/// The codec name of the stream whose first syncframe starts `head`. A layout that plays as 5.1 with silent
++/// channels is named, so its still meters and empty waveforms are not taken for a fault. A container may
++/// call AC-3 what this decoder refuses: E-AC-3 has the same sync word, and muxers have mixed the two up.
++pub(crate) fn label(head: &[u8]) -> String {
+     match parse_header(head) {
+-        Err(Error::Unsupported(what)) => Some(format!("{what} (unsupported)")),
+-        _ => None,
++        Err(Error::Unsupported(what)) => format!("{what} (unsupported)"),
++        Ok(h) if channels(&h) == 6 && !(h.acmod == 7 && h.lfeon) => {
++            format!("AC-3 ({}.{} in 5.1)", SLOTS[usize::from(h.acmod & 7)].len(), u8::from(h.lfeon))
++        }
++        _ => "AC-3".into(),
+     }
+ }
+ 
+@@ -176,7 +180,7 @@ impl Ac3Source {
+             kind: MediaKind::AudioOnly,
+             duration: Tick::from_units((frames.len() * FRAME_SAMPLES) as i64, sample_rate.into()),
+             video: None,
+-            audio_streams: vec![AudioStreamInfo { sample_rate, channels, codec: "AC-3".into(), bits_per_sample: None }],
++            audio_streams: vec![AudioStreamInfo { sample_rate, channels, codec: label(&head), bits_per_sample: None }],
+             container: "AC-3".into(),
+             start_timecode: None,
+             drop_frame_timecode: false,
+diff --git a/crates/codecs/src/ac3/tests.rs b/crates/codecs/src/ac3/tests.rs
+index c6c82598036f94bab06cd161a11ec4427ee096d8..8fd45c350d1947d174a602d75f0a26bfab2d8cb0 100644
+--- a/crates/codecs/src/ac3/tests.rs
++++ b/crates/codecs/src/ac3/tests.rs
+@@ -32,6 +32,23 @@ fn every_coding_mode_plays_as_mono_stereo_or_surround() {
+     }
+ }
+ 
++/// A layout with silent channels in the 5.1 it plays as is named, and those that play as they are aren't.
++#[test]
++fn a_layout_with_silent_channels_is_named() {
++    // the seventh byte: acmod, the mix levels its channels have, lfeon
++    for (mode, name) in [
++        (0b0100_0000, "AC-3"),
++        (0b0010_0000, "AC-3"),
++        (0b1110_0001, "AC-3"),
++        (0b0100_0100, "AC-3 (2.1 in 5.1)"),
++        (0b0110_0000, "AC-3 (3.0 in 5.1)"),
++        (0b1100_0000, "AC-3 (4.0 in 5.1)"),
++        (0b1110_0000, "AC-3 (5.0 in 5.1)"),
++    ] {
++        assert_eq!(label(&[0x0B, 0x77, 0, 0, 0x14, 0x40, mode]), name, "{mode:#010b}");
++    }
++}
++
+ /// Where a recording changes from stereo to 5.1 or back, the sound goes on in the first layout, with
+ /// the coefficients of ITU-R BS.775.
+ #[test]
+diff --git a/crates/codecs/src/mkv.rs b/crates/codecs/src/mkv.rs
+index 40e989d399c95cddfc9c2c29dfd12615a095263a..a880dedb8442ca8e1124fb18985181a6f0c0a554 100644
+--- a/crates/codecs/src/mkv.rs
++++ b/crates/codecs/src/mkv.rs
+@@ -250,17 +250,17 @@ fn audio_info(file: &MkvFile, bytes: &crate::Src, i: usize) -> Option<AudioStrea
+         }
+     }
+     // the layout it plays in is that of its first syncframe
+-    let mut refused = None;
++    let mut ac3 = None;
+     if let Codec::Ac3 = &t.codec
+         && let Some(head) = sample_head(file, bytes, i, 0, 7).ok().flatten()
+     {
+         (rate, channels) = crate::ac3::stream_format(&head).unwrap_or((rate, channels));
+-        refused = crate::ac3::refused(&head);
++        ac3 = Some(crate::ac3::label(&head));
+     }
+     let (rate, channels) = filmcraft_media::bounded_audio_dimensions(rate, channels).ok()?;
+     // an audio codec without a decoder plays silent: say so in the media info, as MPEG / MXF do (#1422)
+     let label = || if audio_decodable(&t.codec) { codec_label(&t.codec) } else { format!("{} (unsupported)", codec_label(&t.codec)) };
+-    let codec = refused.unwrap_or_else(label);
++    let codec = ac3.unwrap_or_else(label);
+     Some(AudioStreamInfo { sample_rate: rate, channels, codec, bits_per_sample: a.bit_depth.map(|b| b as u32) })
+ }
+ 
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index 97bc99f3674ba193b8021ba5ecdd0b97fd7729b1..9c7a18891259d40f994cd748d181ef7cb6e137ae 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -771,7 +771,7 @@ fn audio_stream_info(t: &filmcraft_isobmff::Track, bytes: &crate::Src) -> Option
+         }
+         c @ CodecConfig::Ac3 { .. } => {
+             let head = t.samples.first().and_then(|s| sample_head(bytes, s, 7).ok());
+-            head.as_deref().and_then(crate::ac3::refused).unwrap_or_else(|| codec_label(c))
++            head.as_deref().map_or_else(|| codec_label(c), crate::ac3::label)
+         }
+         c if audio_decodable(c) => codec_label(c),
+         c => format!("{} (unsupported)", codec_label(c)),

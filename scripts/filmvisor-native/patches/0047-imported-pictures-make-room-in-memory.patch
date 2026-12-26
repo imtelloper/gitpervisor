@@ -1,0 +1,1178 @@
+Filmvisor patch 0047 — decoded still pictures share one limit in memory.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: each stayed decoded for as long as its project was open.
+- media/src/still/kept.rs: the ones not seen for longest are let go (1 to 2.5 GiB by the computer's memory) and read again when needed. A
+  file that changed meanwhile is not read, and that is said.
+
+diff --git a/crates/codecs/src/gop.rs b/crates/codecs/src/gop.rs
+index f8e90710c6ed03c863551e9d6c6a3eac1b36eeb6..e1f170d18c35083ef1987159d2734b99887d37b1 100644
+--- a/crates/codecs/src/gop.rs
++++ b/crates/codecs/src/gop.rs
+@@ -421,7 +421,7 @@ pub fn clamp_frame_budgets(bytes: usize) -> (usize, usize) {
+     (pool, per_cache)
+ }
+ 
+-/// Set the process-wide decoded frame budget (bytes) for GOP caching.
++/// Set the process-wide decoded frame budget (bytes) for GOP caching, and as much again for the pictures of stills.
+ /// Automatically adjusts pool budget for higher-RAM systems (e.g. 32 GB+); note that
+ /// [`clamp_frame_budgets`] caps the per-cache limit at 384 MiB for any pool budget `>= 1 GiB`,
+ /// so `CACHE_BUDGET` / `cache_budget_val` only diverges from 384 MiB when called with `< 1 GiB`.
+@@ -430,6 +430,7 @@ pub fn set_frame_budget(bytes: usize) {
+     let _guard = BUDGET_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+     GLOBAL_BUDGET.store(pool, Ordering::Relaxed);
+     CACHE_BUDGET.store(per_cache, Ordering::Relaxed);
++    filmcraft_media::still::kept::set_budget(pool);
+     let global = Pool::global();
+     global.budget_val.store(pool, Ordering::Relaxed);
+     global.cache_budget_val.store(per_cache, Ordering::Relaxed);
+diff --git a/crates/codecs/src/mpeg2_es.rs b/crates/codecs/src/mpeg2_es.rs
+index cf1ffb976c8a0ce6b97e77a91cfcf97018bec4bd..b7ea62a0b814bd5726bded32c901551736c4dd9d 100644
+--- a/crates/codecs/src/mpeg2_es.rs
++++ b/crates/codecs/src/mpeg2_es.rs
+@@ -6,9 +6,7 @@
+ //! display order from the first I picture on, without the B pictures at the start whose earlier
+ //! reference is missing.
+ 
+-use std::cell::RefCell;
+ use std::sync::Arc;
+-use std::time::SystemTime;
+ 
+ use craft_video::mpeg2::{AccessUnitInfo, FieldOrder, SequenceInfo, access_units, probe, scan_access_unit};
+ use filmcraft_frame::{AudioBuffer, VideoFrame};
+@@ -273,42 +271,7 @@ pub fn reader_opener(name: &str, head: &[u8], reader: &SharedReader) -> Option<R
+     sniff(head).then(|| open(name, reader.clone()))
+ }
+ 
+-/// A stream opened before what imports it opens its file: reading through a large one takes seconds.
+-pub struct Ahead {
+-    file: (String, u64, SystemTime),
+-    source: SharedSource,
+-}
+-
+-thread_local! {
+-    static AHEAD: RefCell<Vec<Ahead>> = const { RefCell::new(Vec::new()) };
+-}
+-
+-/// Which file `reader` reads, as far as it tells: by its name, its size and when it was written.
+-fn file_of(name: &str, reader: &SharedReader) -> Option<(String, u64, SystemTime)> {
+-    Some((name.to_string(), reader.len(), reader.modified()?))
+-}
+-
+-pub fn open_ahead(name: &str, reader: &SharedReader) -> Option<Ahead> {
+-    // what is wrong with a file is told as it is opened again
+-    Some(Ahead { file: file_of(name, reader)?, source: open(name, reader.clone()).ok()? })
+-}
+-
+-/// Run `f`, which finds these streams open when it opens their files on this thread.
+-pub fn with_ahead<T>(ahead: Vec<Ahead>, f: impl FnOnce() -> T) -> T {
+-    AHEAD.set(ahead);
+-    let out = f();
+-    AHEAD.take();
+-    out
+-}
+-
+ fn open(name: &str, reader: SharedReader) -> Result<SharedSource, MediaError> {
+-    let is_open = AHEAD.with_borrow(|ahead| {
+-        let file = if ahead.is_empty() { None } else { file_of(name, &reader) }?;
+-        ahead.iter().find(|a| a.file == file).map(|a| a.source.clone())
+-    });
+-    if let Some(source) = is_open {
+-        return Ok(source);
+-    }
+     Ok(Arc::new(Mpeg2EsSource::open_reader(name, reader)?))
+ }
+ 
+diff --git a/crates/codecs/src/mpeg2_es/tests.rs b/crates/codecs/src/mpeg2_es/tests.rs
+index 906b8ae8e799289b73b1df2ef564ceacfa9a3ba2..18d0488638f0da3976a2c288a390e0aee08b27f4 100644
+--- a/crates/codecs/src/mpeg2_es/tests.rs
++++ b/crates/codecs/src/mpeg2_es/tests.rs
+@@ -87,20 +87,6 @@ fn film_with_pulldown_runs_at_its_own_rate() {
+     assert_eq!(src.info.duration, FrameRate::FPS_23_976.tick_of(120));
+ }
+ 
+-/// What was opened ahead is what the import opens, unless the file was written since.
+-#[test]
+-fn a_stream_opened_ahead_is_not_read_again() {
+-    let path = std::env::temp_dir().join(format!("filmvisor-ahead-{}.m2v", std::process::id()));
+-    std::fs::write(&path, stream("(IPPP")).unwrap();
+-    let reader = || -> SharedReader { Arc::new(filmcraft_media::reader::FileReader::open(&path).unwrap()) };
+-    let ahead = open_ahead("a.m2v", &reader()).unwrap();
+-    let source = ahead.source.clone();
+-    let opened = with_ahead(vec![ahead], || ["a.m2v", "b.m2v"].map(|name| super::open(name, reader()).unwrap()));
+-    assert_eq!(opened.map(|o| Arc::ptr_eq(&o, &source)), [true, false]);
+-    assert!(!Arc::ptr_eq(&super::open("a.m2v", reader()).unwrap(), &source), "only then");
+-    let _ = std::fs::remove_file(&path);
+-}
+-
+ /// Where plain frames come between, each frame is shown for its fields, and what goes with the pictures stays with them.
+ #[test]
+ fn film_between_plain_frames_keeps_its_time() {
+diff --git a/crates/engine/src/perf.rs b/crates/engine/src/perf.rs
+index cc59c7e95c1c531b65ddd7ced863b5804f89e041..e6344f75210828d636b84228306cd42004c53b11 100644
+--- a/crates/engine/src/perf.rs
++++ b/crates/engine/src/perf.rs
+@@ -28,6 +28,9 @@ pub fn decode_json() -> Value {
+         // decoded animated GIF / APNG frames all sources hold, and the budget they are evicted down to
+         "animatedCacheMB": filmcraft_media::animated::cached_bytes() as f64 / 1e6,
+         "animatedBudgetMB": filmcraft_media::animated::ANIMATED_BUDGET as f64 / 1e6,
++        // pictures all open stills hold, and the budget those not shown now are evicted down to
++        "stillCacheMB": filmcraft_media::still::kept::stats().0 as f64 / 1e6,
++        "stillBudgetMB": filmcraft_media::still::kept::stats().1 as f64 / 1e6,
+         // plane buffers of evicted frames waiting for the next decoded pictures, and how many
+         // planes were decoded into a recycled buffer
+         "planePoolMB": filmcraft_frame::pool::stats().idle_bytes as f64 / 1e6,
+diff --git a/crates/engine/src/system_photos.rs b/crates/engine/src/system_photos.rs
+index 0ef88fc2345f548f92b23703ab93b8255285c1f6..54958473140229bf9cd3ce2cb3a4e0fc9a302046 100644
+--- a/crates/engine/src/system_photos.rs
++++ b/crates/engine/src/system_photos.rs
+@@ -1,38 +1,22 @@
+-//! Photos the operating system decodes ([`filmcraft_media::still::system`]), opened on a job's thread before the window
+-//! runs what imports them: a large raw file takes the system a second or more. So does a large movie without an index
+-//! ([`mpeg2_es`]). Commands themselves stay as they are, so a script or an agent that imports one gets its item back.
++//! Files opened on a job's thread before the window runs what opens them: a large raw photo takes the operating system
++//! ([`filmcraft_media::still::system`]) a second or more, a large movie without an index ([`mpeg2_es`]) is read through, and a
++//! folder of pictures adds up. Commands themselves stay as they are, so a script or an agent that imports a file gets its item back.
+ 
+ use std::sync::atomic::Ordering;
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
+ use filmcraft_codecs::mpeg2_es;
+-use filmcraft_media::SharedReader;
++use filmcraft_media::ahead::Ahead;
+ use filmcraft_media::reader::{HEAD_LEN, read_range};
+-use filmcraft_media::still::system::{self, MAX_BYTES, may_open};
++use filmcraft_media::still::system::may_open;
+ 
+-use crate::{Services, Session};
++use crate::{MediaPool, Services, Session};
+ 
+ pub const JOB_LABEL: &str = "Opening files";
+ /// A movie without an index opens in a tenth of a second up to this size.
+ const SHORT_MOVIE: u64 = if cfg!(test) { 1 << 10 } else { 64 << 20 };
+-
+-/// What is open ahead of its import.
+-#[derive(Default)]
+-pub struct Ahead {
+-    photos: system::Ahead,
+-    movies: Vec<mpeg2_es::Ahead>,
+-}
+-
+-impl Ahead {
+-    pub fn count(&self) -> usize {
+-        self.photos.count() + self.movies.len()
+-    }
+-
+-    /// Run `f`, which finds these open when it opens their files on this thread.
+-    pub fn with<T>(self, f: impl FnOnce() -> T) -> T {
+-        self.photos.with(|| mpeg2_es::with_ahead(self.movies, f))
+-    }
+-}
++/// Pictures the app decodes itself open in a tenth of a second up to this size, all of them together.
++const FEW_PICTURES: u64 = if cfg!(test) { 1 << 10 } else { 2 << 20 };
+ 
+ /// Files under way.
+ pub struct Opening {
+@@ -41,15 +25,14 @@ pub struct Opening {
+     opened: Arc<Mutex<Ahead>>,
+ }
+ 
+-/// Start opening the photos and the large movies without an index among `paths` (files, and folders whose files an
+-/// import takes), or with `sequence` only the first, as an image sequence opens no more; None when no file among them
+-/// is one.
++/// Start opening those of `paths` (files, and folders whose files an import takes) that would hold the window, or with
++/// `sequence` only the first, as an image sequence opens no more; None when no file among them would.
+ pub fn open_ahead(s: &mut Session, paths: &[String], sequence: bool) -> Option<Opening> {
+     if cfg!(target_arch = "wasm32") {
+         return None;
+     }
+     let mut files = crate::media_browser::files_of(&*s.services, paths);
+-    files.retain(|path| is_photo(&*s.services, path) || movie(&*s.services, path, SHORT_MOVIE).is_some());
++    keep_slow(&mut files, &*s.services);
+     if sequence {
+         files.truncate(1);
+     }
+@@ -60,17 +43,10 @@ pub fn open_ahead(s: &mut Session, paths: &[String], sequence: bool) -> Option<O
+     let job = crate::Job::new(id, JOB_LABEL.into(), crate::JobKind::Other);
+     job.progress.total.store(files.len() as u64, Ordering::Relaxed);
+     let all = Arc::new(Mutex::new(Ahead::default()));
+-    let (progress, result, services, opened) = (job.progress.clone(), job.result.clone(), s.services.clone(), all.clone());
++    let (progress, result, media, services, opened) = (job.progress.clone(), job.result.clone(), s.media.clone(), s.services.clone(), all.clone());
+     let run = crate::export_tools::guard_job(progress.clone(), result.clone(), move || {
+         for path in files.iter().take_while(|_| !progress.cancel.load(Ordering::Relaxed)) {
+-            // the import says why a file can't be read
+-            let name = crate::media_pool::file_name(path);
+-            if let Some(reader) = movie(&*services, path, 0) {
+-                let movie = mpeg2_es::open_ahead(&name, &reader);
+-                opened.lock().unwrap_or_else(PoisonError::into_inner).movies.extend(movie);
+-            } else if let Ok(bytes) = services.read_file_bounded(path, MAX_BYTES as u64) {
+-                opened.lock().unwrap_or_else(PoisonError::into_inner).photos.open(&name, &bytes);
+-            }
++            open(path, &media, &*services, &mut opened.lock().unwrap_or_else(PoisonError::into_inner));
+             progress.done.fetch_add(1, Ordering::Relaxed);
+         }
+         *result.lock().unwrap_or_else(PoisonError::into_inner) =
+@@ -78,21 +54,36 @@ pub fn open_ahead(s: &mut Session, paths: &[String], sequence: bool) -> Option<O
+         progress.finished.store(true, Ordering::Release);
+     });
+     s.jobs.push(job);
+-    // a thread that can't start fails the job, which leaves the photos to the import
++    // a thread that can't start fails the job, which leaves the files to the import
+     let _ = crate::export_tools::spawn_job(s, id, "filmcraft-photos", run);
+     Some(Opening { job: id, epoch: s.document_epoch, opened: all })
+ }
+ 
+-/// Whether `path` has an image's name and may be a photo of the system's.
+-fn is_photo(services: &dyn Services, path: &str) -> bool {
+-    crate::media_browser::kind_of(path) == Some("image")
+-        && services.reader(path).and_then(Result::ok).is_some_and(|r| read_range(&*r, 0, HEAD_LEN).is_ok_and(|head| may_open(path, &head)))
++/// Leave those of `files` that take long to open: each by itself, or the pictures all together.
++fn keep_slow(files: &mut Vec<String>, services: &dyn Services) {
++    let look = |path: &String| {
++        let Some(Ok(reader)) = services.reader(path) else { return (false, 0) };
++        let head = || read_range(&*reader, 0, HEAD_LEN).unwrap_or_default();
++        match crate::media_browser::kind_of(path) {
++            Some("image") if may_open(path, &head()) => (true, 0),
++            Some("image") => (false, reader.len()),
++            _ => (reader.len() > SHORT_MOVIE && mpeg2_es::sniff(&head()), 0),
++        }
++    };
++    let looked: Vec<(bool, u64)> = files.iter().map(look).collect();
++    let many = looked.iter().map(|(_, picture)| picture).sum::<u64>() > FEW_PICTURES;
++    let mut looked = looked.into_iter();
++    files.retain(|_| looked.next().is_some_and(|(slow, picture)| slow || many && picture > 0));
+ }
+ 
+-/// The file at `path`, if it is a movie without an index of more than `size` bytes.
+-fn movie(services: &dyn Services, path: &str, size: u64) -> Option<SharedReader> {
+-    let reader = services.reader(path)?.ok().filter(|r| r.len() > size)?;
+-    mpeg2_es::sniff(&read_range(&*reader, 0, HEAD_LEN).ok()?).then_some(reader)
++/// Open the file at `path` into `ahead`. What opens it later says why it can't be read.
++fn open(path: &str, media: &MediaPool, services: &dyn Services, ahead: &mut Ahead) {
++    if let Some(Ok(reader)) = services.reader(path)
++        && let Ok(head) = read_range(&*reader, 0, HEAD_LEN)
++    {
++        let openers = media.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
++        ahead.open(&crate::media_pool::file_name(path), &head, reader, &filmcraft_codecs::reader_openers(), &openers);
++    }
+ }
+ 
+ impl Opening {
+diff --git a/crates/engine/src/system_photos_tests.rs b/crates/engine/src/system_photos_tests.rs
+index 1c09887315f93643709c0300d793aaebb1f68cae..a966694d7afd96e18d35218cfbed251d78a9efd6 100644
+--- a/crates/engine/src/system_photos_tests.rs
++++ b/crates/engine/src/system_photos_tests.rs
+@@ -52,7 +52,6 @@ fn photos_open_ahead_of_their_import() {
+     let opening = open_ahead(&mut s, &[path(&dir)], false).expect("two photos");
+     assert_eq!((s.jobs[0].label.as_str(), s.jobs[0].progress.total.load(Ordering::Relaxed)), (JOB_LABEL, 2));
+     wait(&s, &opening);
+-    // known by their bytes, so the import finds them opened wherever the file is now
+     let ahead = opening.finish(&s).expect("not cancelled");
+     assert_eq!(ahead.count(), 2);
+     let r = ahead.with(|| s.execute("file.import", json!({"paths": [path(&photo)]}))).unwrap();
+@@ -77,6 +76,52 @@ fn photos_open_ahead_of_their_import() {
+     assert!(cancelled.finish(&s).is_none());
+ }
+ 
++/// A project made where the system reads this camera's files says so, and still tells that only the preview shows here.
++#[test]
++fn an_items_codec_is_the_one_it_opened_with_here() {
++    let dir = tmp_dir("system-photos-elsewhere");
++    let (photo, project) = (dir.join("a.raf"), dir.join("p.fcproj"));
++    std::fs::write(&photo, raw_file()).unwrap();
++    let mut s = Session::default();
++    let item = s.execute("file.import", json!({"paths": [photo.to_string_lossy()]})).unwrap()["items"][0].clone();
++    let id = filmcraft_project::ItemId(item.as_u64().unwrap());
++    let project_item = std::sync::Arc::make_mut(&mut s.project).item_mut(id).unwrap();
++    project_item.as_media_mut().unwrap().info.video.as_mut().unwrap().codec = "RAF".into();
++    s.execute("file.saveAs", json!({"path": project.to_string_lossy()})).unwrap();
++
++    let mut s = Session::default();
++    s.execute("file.open", json!({"path": project.to_string_lossy()})).unwrap();
++    s.execute("project.select", json!({"items": [item]})).unwrap();
++    let shown = |s: &mut Session| {
++        let fields = s.execute("metadata.get", json!({"item": item})).unwrap()["fields"].clone();
++        let field = fields.as_array().unwrap().iter().find(|f| f["id"] == "Video Codec").unwrap()["value"].clone();
++        let properties = s.execute("file.mediaProperties", json!({"items": [item]})).unwrap()[0]["video"]["codec"].clone();
++        assert_eq!(field, properties);
++        field
++    };
++    assert_eq!(shown(&mut s), "RAF", "not opened yet");
++    assert!(s.media.source_for(&s.project, id, &*s.services).is_some());
++    assert_eq!(shown(&mut s), format!("RAF {CAMERA_PREVIEW}"));
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++/// Pictures the app decodes itself hold the window only when there are many.
++#[test]
++fn a_folder_of_pictures_opens_ahead_as_a_whole() {
++    let dir = tmp_dir("system-photos-many");
++    let paths: Vec<String> = (0..4).map(|i| dir.join(format!("{i}.bmp")).to_string_lossy().into_owned()).collect();
++    paths.iter().for_each(|path| image::RgbImage::new(12, 12).save(path).unwrap());
++    let mut s = Session::default();
++    assert!(open_ahead(&mut s, &paths[..1], false).is_none());
++    let opening = open_ahead(&mut s, &paths, false).expect("many pictures");
++    wait(&s, &opening);
++    let ahead = opening.finish(&s).expect("not cancelled");
++    assert_eq!(ahead.count(), 4);
++    let r = ahead.with(|| s.execute("file.import", json!({"paths": paths}))).unwrap();
++    assert_eq!(r["items"].as_array().unwrap().len(), 4);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
+ /// So does a movie that takes reading through to find its frames, if it is a large one.
+ #[test]
+ fn a_large_movie_without_an_index_opens_ahead_too() {
+diff --git a/crates/media/src/ahead.rs b/crates/media/src/ahead.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe75ad85ae83c0241238f055c9d0877a5818f961
+--- /dev/null
++++ b/crates/media/src/ahead.rs
+@@ -0,0 +1,113 @@
++//! Files opened before the command that adds them opens them, on another thread than the window's: the system takes a second or
++//! more over a large raw photo, and a movie without an index is read through first.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::hash::{DefaultHasher, Hasher};
++use std::sync::Arc;
++use std::time::SystemTime;
++
++use filmcraft_frame::VideoFrame;
++use filmcraft_time::Tick;
++
++use crate::reader::{HEAD_LEN, open_reader};
++use crate::{ByteReader, FrameRequest, MediaInfo, Opener, ReaderOpener, Result, SharedReader, SharedSource};
++
++/// Which file it is, as far as its reader tells: its name, its size, when it was written, and what it starts like.
++#[derive(PartialEq, Eq, Hash)]
++struct File {
++    name: String,
++    size: u64,
++    written: SystemTime,
++    head: u64,
++}
++
++fn hash(head: &[u8]) -> u64 {
++    let mut hash = DefaultHasher::new();
++    hash.write(head);
++    hash.finish()
++}
++
++impl File {
++    fn new(name: &str, head: &[u8], reader: &dyn ByteReader) -> Option<Self> {
++        Some(Self { name: name.to_string(), size: reader.len(), written: reader.modified()?, head: hash(head) })
++    }
++}
++
++type Files = HashMap<File, Result<SharedSource>>;
++
++thread_local! {
++    static AHEAD: RefCell<Files> = RefCell::default();
++}
++
++/// The files opened ahead, or what is wrong with them.
++#[derive(Default)]
++pub struct Ahead(Files);
++
++impl Ahead {
++    /// Open the file `name`, which starts like `head`.
++    pub fn open(&mut self, name: &str, head: &[u8], reader: SharedReader, reader_openers: &[ReaderOpener], extra: &[Opener]) {
++        if let Some(file) = File::new(name, head, &*reader) {
++            self.0.insert(file, open_reader(name, reader, reader_openers, extra));
++        }
++    }
++
++    pub fn count(&self) -> usize {
++        self.0.len()
++    }
++
++    /// Run `f`, which finds these files open when it opens them on this thread.
++    pub fn with<T>(self, f: impl FnOnce() -> T) -> T {
++        AHEAD.set(self.0);
++        let out = f();
++        AHEAD.take();
++        out
++    }
++}
++
++/// The file `name`, if it is open.
++pub(crate) fn opened(name: &str, head: &[u8], reader: &dyn ByteReader) -> Option<Result<SharedSource>> {
++    AHEAD.with_borrow(|ahead| if ahead.is_empty() { None } else { ahead.get(&File::new(name, head, reader)?).cloned() })
++}
++
++/// The picture of the file `name`, given as its bytes, if it is open.
++pub(crate) fn picture(name: &str, bytes: &[u8]) -> Option<Result<(Arc<VideoFrame>, MediaInfo)>> {
++    let source = AHEAD.with_borrow(|ahead| {
++        let head = if ahead.is_empty() { None } else { Some(hash(&bytes[..bytes.len().min(HEAD_LEN)])) }?;
++        ahead.iter().find(|(file, _)| (file.name.as_str(), file.size, file.head) == (name, bytes.len() as u64, head)).map(|(_, source)| source.clone())
++    })?;
++    Some(source.and_then(|source| Ok((source.video_frame(FrameRequest::full(Tick::ZERO))?, source.info().clone()))))
++}
++
++#[cfg(all(test, not(target_arch = "wasm32")))]
++mod tests {
++    use super::*;
++    use crate::reader::{FileReader, read_range};
++
++    /// What was opened ahead is what the import opens, unless the file was written since.
++    #[test]
++    fn a_file_opened_ahead_is_not_opened_again() {
++        let path = std::env::temp_dir().join(format!("filmvisor-ahead-{}.png", std::process::id()));
++        let save = |side| image::RgbImage::new(side, 4).save(&path).unwrap();
++        let read = || {
++            let reader: SharedReader = Arc::new(FileReader::open(&path).unwrap());
++            (read_range(&*reader, 0, HEAD_LEN).unwrap(), reader)
++        };
++        let open = |name: &str| open_reader(name, read().1, &[], &[]);
++        save(4);
++        let mut ahead = Ahead::default();
++        let (head, reader) = read();
++        ahead.open("a.png", &head, reader.clone(), &[], &[]);
++        ahead.open("a.heic", b"\0\0\0\x18ftypheic", reader, &[|name, _, _| Some(Err(crate::MediaError::Decode(name.into())))], &[]);
++        assert_eq!(ahead.count(), 2);
++        let source = ahead.0.values().find_map(|opened| opened.as_ref().ok()).unwrap().clone();
++        let same = ahead.with(|| {
++            let found = ["a.png", "b.png"].map(|name| Arc::ptr_eq(&open(name).unwrap(), &source));
++            save(5);
++            (found, Arc::ptr_eq(&open("a.png").unwrap(), &source), picture("a.png", &head).is_some())
++        });
++        assert_eq!(same, ([true, false], false, true));
++        assert!(!Arc::ptr_eq(&open("a.png").unwrap(), &source), "only then");
++        let _ = std::fs::remove_file(&path);
++    }
++}
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 563bfffbf55c9461263d0ddc9b67a1939a7206e5..0dbe19807969d7a7f931ae9743c33fbbe93f381f 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -9,6 +9,7 @@
+ 
+ #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
+ 
++pub mod ahead;
+ pub mod animated;
+ pub mod cache;
+ pub mod cancel;
+@@ -37,7 +38,7 @@ pub use exact::exact_source;
+ pub use generators::{DemoScene, Generator};
+ pub use reader::{ByteReader, ReaderOpener, SharedReader};
+ 
+-#[derive(Debug, thiserror::Error)]
++#[derive(Clone, Debug, thiserror::Error)]
+ pub enum MediaError {
+     #[error("unsupported media: {0}")]
+     Unsupported(String),
+@@ -452,9 +453,15 @@ pub type Opener = fn(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource
+ /// images, stills). Pictures this build refuses by name, and those the operating system opens,
+ /// never reach an opener.
+ pub fn open_bytes(name: &str, bytes: Arc<[u8]>, extra: &[Opener]) -> Result<SharedSource> {
++    open_read(name, bytes, extra, None)
++}
++
++/// [`open_bytes`] of all of `file`, which a still reads its picture from again.
++pub(crate) fn open_read(name: &str, bytes: Arc<[u8]>, extra: &[Opener], file: Option<SharedReader>) -> Result<SharedSource> {
++    let still = |opened: Result<still::StillSource>| opened.map(|still| Arc::new(still.kept_in(file)) as SharedSource);
+     still::refused::check(name, &bytes)?;
+     if still::system::sniff(&bytes) {
+-        return Ok(Arc::new(still::StillSource::decode(name, &bytes)?));
++        return still(still::StillSource::decode(name, &bytes));
+     }
+     for o in extra {
+         if let Some(r) = o(name, bytes.clone()) {
+@@ -462,10 +469,10 @@ pub fn open_bytes(name: &str, bytes: Arc<[u8]>, extra: &[Opener]) -> Result<Shar
+         }
+     }
+     if still::exr::sniff(&bytes) {
+-        return Ok(Arc::new(still::exr::still(name, &bytes)?));
++        return still(still::exr::still(name, &bytes));
+     }
+     if still::hdr::sniff(&bytes) {
+-        return Ok(Arc::new(still::hdr::still(name, &bytes)?));
++        return still(still::hdr::still(name, &bytes));
+     }
+     if wav::sniff(&bytes) {
+         return Ok(Arc::new(wav::WavSource::parse(name, bytes)?));
+@@ -475,7 +482,7 @@ pub fn open_bytes(name: &str, bytes: Arc<[u8]>, extra: &[Opener]) -> Result<Shar
+         return Ok(Arc::new(r?));
+     }
+     if still::sniff(name, &bytes) {
+-        return Ok(Arc::new(still::StillSource::decode(name, &bytes)?));
++        return still(still::StillSource::decode(name, &bytes));
+     }
+     Err(unrecognised(name))
+ }
+diff --git a/crates/media/src/reader.rs b/crates/media/src/reader.rs
+index 1f85a833008791566ba71c950dc9f1763fed6119..c60fb52ab354f2021b81d33dfaedd4b8104ae6e7 100644
+--- a/crates/media/src/reader.rs
++++ b/crates/media/src/reader.rs
+@@ -26,6 +26,11 @@ pub trait ByteReader: Send + Sync {
+     fn modified(&self) -> Option<std::time::SystemTime> {
+         None
+     }
++    /// Another reader of this file, which has it open only as it reads, and reads it only while it is as it was. None where
++    /// it is no file on a disk.
++    fn unheld(&self) -> Option<SharedReader> {
++        None
++    }
+ }
+ 
+ pub type SharedReader = Arc<dyn ByteReader>;
+@@ -285,32 +290,73 @@ impl ByteReader for FileReader {
+     fn modified(&self) -> Option<std::time::SystemTime> {
+         self.modified
+     }
+-    /// Positional reads: threads decoding different parts of the file do not share a cursor.
++    fn unheld(&self) -> Option<SharedReader> {
++        Some(Arc::new(UnheldFile { path: self.path.clone(), len: self.len, modified: self.modified }))
++    }
+     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+-        let file = self.file()?;
+-        #[cfg(unix)]
+-        {
+-            std::os::unix::fs::FileExt::read_exact_at(&*file, buf, offset)
+-        }
+-        #[cfg(windows)]
+-        {
+-            let (mut done, mut at) = (0usize, offset);
+-            while let Some(rest) = buf.get_mut(done..).filter(|r| !r.is_empty()) {
+-                match std::os::windows::fs::FileExt::seek_read(&*file, rest, at) {
+-                    Ok(0) => return Err(eof()),
+-                    Ok(n) => {
+-                        done = done.saturating_add(n);
+-                        at = at.saturating_add(n as u64);
+-                    }
+-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+-                    Err(e) => return Err(e),
++        read_exact_at(&*self.file()?, offset, buf)
++    }
++}
++
++/// Positional reads: threads decoding different parts of the file do not share a cursor.
++#[cfg(any(unix, windows))]
++fn read_exact_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
++    #[cfg(unix)]
++    {
++        std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
++    }
++    #[cfg(windows)]
++    {
++        let (mut done, mut at) = (0usize, offset);
++        while let Some(rest) = buf.get_mut(done..).filter(|r| !r.is_empty()) {
++            match std::os::windows::fs::FileExt::seek_read(file, rest, at) {
++                Ok(0) => return Err(eof()),
++                Ok(n) => {
++                    done = done.saturating_add(n);
++                    at = at.saturating_add(n as u64);
+                 }
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                Err(e) => return Err(e),
+             }
+-            Ok(())
+         }
++        Ok(())
++    }
++}
++
++/// [`ByteReader::unheld`] of a [`FileReader`]. A file that is held open can't be saved over by some programs, and on Windows its
++/// folder can't be renamed.
++#[cfg(any(unix, windows))]
++struct UnheldFile {
++    path: std::path::PathBuf,
++    len: u64,
++    modified: Option<std::time::SystemTime>,
++}
++
++#[cfg(any(unix, windows))]
++impl ByteReader for UnheldFile {
++    fn len(&self) -> u64 {
++        self.len
++    }
++    fn modified(&self) -> Option<std::time::SystemTime> {
++        self.modified
++    }
++    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
++        let file = open_nonblocking(&self.path)?;
++        let check = || match file.metadata()? {
++            m if m.is_file() && m.len() == self.len && m.modified().ok() == self.modified => Ok(()),
++            _ => Err(io::Error::other(CHANGED)),
++        };
++        check()?;
++        read_exact_at(&file, offset, buf)?;
++        // nor may it change as it is read
++        check()
+     }
+ }
+ 
++/// What is said of a file that can't be read as it was. The interface translates it.
++#[cfg(any(unix, windows))]
++pub const CHANGED: &str = "the file has changed since it was opened";
++
+ /// Read `len` bytes at `offset` (fewer at the end of the reader).
+ pub fn read_range(r: &dyn ByteReader, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+     let n = (r.len().saturating_sub(offset)).min(len as u64) as usize;
+@@ -339,6 +385,9 @@ pub fn open_reader(name: &str, reader: SharedReader, reader_openers: &[ReaderOpe
+ pub fn open_reader_within(name: &str, reader: SharedReader, reader_openers: &[ReaderOpener], extra: &[Opener], max_whole: u64) -> Result<SharedSource> {
+     let head = read_range(&*reader, 0, HEAD_LEN).map_err(|e| MediaError::Io(format!("{name}: {e}")))?;
+     crate::still::refused::check(name, &head)?;
++    if let Some(opened) = crate::ahead::opened(name, &head, &*reader) {
++        return opened;
++    }
+     let of_the_system = crate::still::system::sniff(&head);
+     for o in reader_openers.iter().filter(|_| !of_the_system) {
+         if let Some(r) = o(name, &head, &reader) {
+@@ -357,7 +406,7 @@ pub fn open_reader_within(name: &str, reader: SharedReader, reader_openers: &[Re
+         return Err(MediaError::Unsupported(format!("{name}: no streaming reader for this format, and it is too large to read whole here")));
+     }
+     let all = read_range(&*reader, 0, usize::try_from(reader.len()).unwrap_or(usize::MAX)).map_err(|e| MediaError::Io(format!("{name}: {e}")))?;
+-    crate::open_bytes(name, all.into(), extra)
++    crate::open_read(name, all.into(), extra, reader.unheld())
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/media/src/sequence.rs b/crates/media/src/sequence.rs
+index c538bec8163504b9c13d726946174596a8fb2590..abc171fd07670729632864fa21c7b7a74f3f931e 100644
+--- a/crates/media/src/sequence.rs
++++ b/crates/media/src/sequence.rs
+@@ -137,7 +137,11 @@ impl ImageSequenceSource {
+         let bytes = loader(&first).map_err(|e| {
+             if e.kind() == std::io::ErrorKind::NotFound { MediaError::Offline(format!("{first}: {e}")) } else { MediaError::Io(format!("{first}: {e}")) }
+         })?;
+-        let (frame, has_alpha, pixel_format, noted) = decode_frame(&first, &bytes)?;
++        let ahead = crate::ahead::picture(first.rsplit(['/', '\\']).next().unwrap_or(&first), &bytes).transpose()?;
++        let (frame, has_alpha, pixel_format, noted) = match ahead.and_then(|(frame, info)| Some((frame, info.video?))) {
++            Some((frame, still)) => (frame, still.has_alpha, still.pixel_format, still.codec.find(" (").map_or(String::new(), |at| still.codec[at..].to_string())),
++            None => decode_frame(&first, &bytes).map(|(frame, has_alpha, pixel_format, noted)| (Arc::new(frame), has_alpha, pixel_format, noted))?,
++        };
+         let (w, h) = (frame.width, frame.height);
+         let ext = first.rsplit('.').next().unwrap_or("image").to_ascii_uppercase();
+         let n = frames.len() as i64;
+@@ -167,7 +171,7 @@ impl ImageSequenceSource {
+             file_size: None,
+         };
+         let cache = FrameCache::new(256 << 20);
+-        cache.insert(frames.iter().position(Option::is_some).unwrap_or(0), Arc::new(frame));
++        cache.insert(frames.iter().position(Option::is_some).unwrap_or(0), frame);
+         Ok(Self { info, frames, loader, cache })
+     }
+ 
+@@ -225,7 +229,7 @@ impl MediaSource for ImageSequenceSource {
+ /// Decode one frame file: OpenEXR and Radiance HDR as linear floats, every other format through the still
+ /// decoders as RGBA8. Returns the frame, whether it has alpha, its pixel format for the media
+ /// info, and what its codec says it lacks of the photo ([`crate::still::system::SHORTFALLS`]).
+-fn decode_frame(name: &str, bytes: &[u8]) -> Result<(VideoFrame, bool, String, String)> {
++pub(crate) fn decode_frame(name: &str, bytes: &[u8]) -> Result<(VideoFrame, bool, String, String)> {
+     if crate::still::exr::sniff(bytes) {
+         let d = crate::still::exr::decode(name, bytes)?;
+         return Ok((d.frame, d.has_alpha, d.pixel_format, String::new()));
+diff --git a/crates/media/src/still.rs b/crates/media/src/still.rs
+index 9ae22ebb3edb4e26b1a3740e2921853a555ac331..9528f08aed9faf3823461a0a7515335cdf877ec9 100644
+--- a/crates/media/src/still.rs
++++ b/crates/media/src/still.rs
+@@ -15,10 +15,11 @@ use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
+ use image::ImageDecoder;
+ use image::metadata::Orientation;
+ 
+-use crate::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Result, VideoStreamInfo};
++use crate::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Result, SharedReader, VideoStreamInfo};
+ 
+ pub mod exr;
+ pub mod hdr;
++pub mod kept;
+ mod pcraft;
+ pub mod psd;
+ pub mod refused;
+@@ -257,9 +258,14 @@ pub fn probe_geometry_reader(name: &str, r: &dyn crate::ByteReader) -> Option<(u
+     Some((w, h, orientation))
+ }
+ 
++enum Picture {
++    Held(Arc<VideoFrame>),
++    InFile(kept::InFile),
++}
++
+ pub struct StillSource {
+     info: MediaInfo,
+-    frame: Arc<VideoFrame>,
++    picture: Picture,
+     /// The EXIF Orientation the decoder applied to this picture (see [`Raster::orientation`]).
+     orientation: Orientation,
+ }
+@@ -277,6 +283,15 @@ impl StillSource {
+         Ok(still)
+     }
+ 
++    /// Keep the picture only while there is room for it ([`kept`]), as long as `file` has it, if one does.
++    pub(crate) fn kept_in(self, file: Option<SharedReader>) -> Self {
++        let picture = match (self.picture, file) {
++            (Picture::Held(frame), Some(file)) => Picture::InFile(kept::InFile::new(file, frame)),
++            (picture, _) => picture,
++        };
++        Self { picture, ..self }
++    }
++
+     /// Record the orientation the decoder applied; `from_rgba` pictures are already
+     /// upright, so they keep `NoTransforms`.
+     fn with_orientation(mut self, orientation: Orientation) -> Self {
+@@ -311,7 +326,7 @@ impl StillSource {
+             drop_frame_timecode: false,
+             file_size: Some(file_size),
+         };
+-        Self { info, frame: Arc::new(VideoFrame::rgba8(w, h, rgba)), orientation: Orientation::NoTransforms }
++        Self { info, picture: Picture::Held(Arc::new(VideoFrame::rgba8(w, h, rgba))), orientation: Orientation::NoTransforms }
+     }
+ }
+ 
+@@ -323,7 +338,10 @@ impl MediaSource for StillSource {
+         self.orientation
+     }
+     fn video_frame(&self, _req: FrameRequest) -> Result<Arc<VideoFrame>> {
+-        Ok(self.frame.clone())
++        match &self.picture {
++            Picture::Held(frame) => Ok(frame.clone()),
++            Picture::InFile(file) => file.frame(&self.info),
++        }
+     }
+     fn audio(&self, _start: i64, _frames: usize, _sample_rate: u32) -> Result<filmcraft_frame::AudioBuffer> {
+         Err(MediaError::NoStream("audio"))
+diff --git a/crates/media/src/still/exr.rs b/crates/media/src/still/exr.rs
+index bafb0f2f9752999b373dd41bfd11375141607b11..c4c471a57e7553fb203228ec75b5fc8025802db0 100644
+--- a/crates/media/src/still/exr.rs
++++ b/crates/media/src/still/exr.rs
+@@ -20,8 +20,6 @@
+ //! - Of a part with several resolution levels, the largest is shown.
+ 
+ use std::borrow::Cow;
+-use std::cell::RefCell;
+-use std::collections::HashMap;
+ use std::ops::Range;
+ use std::sync::{Arc, PoisonError, RwLock};
+ 
+@@ -77,11 +75,6 @@ fn reader() -> Option<Arc<Reader>> {
+     READER.read().unwrap_or_else(PoisonError::into_inner).clone()
+ }
+ 
+-thread_local! {
+-    /// Files a [`Reader`] has decoded, by their bytes ([`super::system::Ahead`]).
+-    pub(super) static AHEAD: RefCell<HashMap<u64, Samples>> = RefCell::default();
+-}
+-
+ /// Whether the file that starts like `head` takes a [`Reader`], where there is one.
+ pub(super) fn takes_a_reader(head: &[u8]) -> bool {
+     let tag = b"compression\0compression\0\x01\0\0\0";
+@@ -89,12 +82,6 @@ pub(super) fn takes_a_reader(head: &[u8]) -> bool {
+     sniff(head) && code().is_some_and(|code| *code > 3) && reader().is_some()
+ }
+ 
+-/// What the [`Reader`] makes of the file `b`, unless that is not for it.
+-pub(super) fn ahead(name: &str, b: &[u8]) -> Option<Samples> {
+-    let picture = Picture::find(name, b).ok()?;
+-    if picture.header().compression.is_read() { None } else { picture.elsewhere(b) }
+-}
+-
+ /// The colour of EXR frames: scene-linear light, Rec.709 primaries.
+ const LINEAR_709: ColorInfo = ColorInfo { transfer: Transfer::Linear, ..ColorInfo::SRGB_FULL };
+ 
+@@ -143,7 +130,7 @@ pub fn still(name: &str, bytes: &[u8]) -> Result<StillSource> {
+         drop_frame_timecode: false,
+         file_size: Some(bytes.len() as u64),
+     };
+-    Ok(StillSource { info, frame: Arc::new(d.frame), orientation: Orientation::NoTransforms })
++    Ok(StillSource { info, picture: super::Picture::Held(Arc::new(d.frame)), orientation: Orientation::NoTransforms })
+ }
+ 
+ fn exr_error(name: &str, e: filmvisor_exr::error::Error) -> MediaError {
+@@ -433,8 +420,7 @@ pub fn decode(name: &str, b: &[u8]) -> Result<Decoded> {
+     let planes = if header.compression.is_read() {
+         None
+     } else {
+-        let samples = AHEAD.with_borrow_mut(|ahead| if ahead.is_empty() { None } else { ahead.remove(&super::system::key(b)) });
+-        let planes = samples.or_else(|| picture.elsewhere(b)).and_then(|samples| Planes::new(samples, &picture.channels, header.layer_size));
++        let planes = picture.elsewhere(b).and_then(|samples| Planes::new(samples, &picture.channels, header.layer_size));
+         Some(planes.ok_or_else(|| MediaError::Unsupported(format!("{name}: {:?} {NO_COMPRESSION}", header.compression)))?)
+     };
+     if planes.is_none() && header.max_block_byte_size() > MAX_BLOCK_BYTES {
+diff --git a/crates/media/src/still/exr/tests.rs b/crates/media/src/still/exr/tests.rs
+index 4b48fccaf271dea6685ec6639f39492d17c74726..aa105287855bd6399abb9321884ca60969287b96 100644
+--- a/crates/media/src/still/exr/tests.rs
++++ b/crates/media/src/still/exr/tests.rs
+@@ -409,15 +409,7 @@ fn another_compression_is_decoded_by_the_reader() {
+         assert_eq!((got.has_alpha, &got.pixel_format), (want.has_alpha, &want.pixel_format));
+         assert_eq!(geometry("a.exr", &other), geometry("a.exr", &zip));
+ 
+-        // decoded once, for the import that waits for it
+-        let mut ahead = crate::still::system::Ahead::default();
+         assert!(crate::still::system::may_open("a.exr", &other) && !crate::still::system::may_open("a.exr", &zip));
+-        [&zip, &other].iter().for_each(|file| ahead.open("a.exr", file));
+-        assert_eq!(ahead.count(), 1);
+-        ahead.with(|| {
+-            assert_eq!(floats(&decode("a.exr", &other).unwrap()), floats(&want));
+-            assert!(AHEAD.with_borrow(HashMap::is_empty), "it was taken");
+-        });
+ 
+         // FFmpeg would show what is missing as black
+         for n in 0..other.len() {
+diff --git a/crates/media/src/still/hdr.rs b/crates/media/src/still/hdr.rs
+index 9a4ea14e081d7cec146e495cbef615d2b4d3dc20..b5a9f4c1b3b38602fff105005a18e605dd2b4b4c 100644
+--- a/crates/media/src/still/hdr.rs
++++ b/crates/media/src/still/hdr.rs
+@@ -65,7 +65,7 @@ pub fn still(name: &str, bytes: &[u8]) -> Result<StillSource> {
+         drop_frame_timecode: false,
+         file_size: Some(bytes.len() as u64),
+     };
+-    Ok(StillSource { info, frame: Arc::new(frame), orientation: Orientation::NoTransforms })
++    Ok(StillSource { info, picture: super::Picture::Held(Arc::new(frame)), orientation: Orientation::NoTransforms })
+ }
+ 
+ /// Decode through the shared codec, retaining FilmCraft's image and scratch limits.
+diff --git a/crates/media/src/still/kept.rs b/crates/media/src/still/kept.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e76e41f4c22b250a1c338650d349d51bb3390412
+--- /dev/null
++++ b/crates/media/src/still/kept.rs
+@@ -0,0 +1,202 @@
++//! The pictures of the open stills, together within a budget: a 24 megapixel photo takes 96 MB, and a project has hundreds. Those
++//! shown longest ago go first, and are decoded again from their files when they are wanted.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
++use std::time::{Duration, Instant};
++
++use filmcraft_frame::VideoFrame;
++
++use crate::reader::read_range;
++use crate::{MediaError, MediaInfo, Result, SharedReader, cancel};
++
++/// A picture shown this lately stays, budget or not: one frame can take more pictures than it holds.
++const SHOWN: Duration = Duration::from_secs(3);
++
++struct Picture {
++    frame: Arc<VideoFrame>,
++    used: u64,
++    /// When a monitor, playback or an export last took it.
++    shown: Option<Instant>,
++}
++
++struct Kept {
++    pictures: HashMap<u64, Picture>,
++    bytes: usize,
++    budget: usize,
++    clock: u64,
++}
++
++impl Kept {
++    fn with_budget(budget: usize) -> Self {
++        Self { pictures: HashMap::new(), bytes: 0, budget, clock: 0 }
++    }
++
++    fn put(&mut self, id: u64, frame: Arc<VideoFrame>, shown: Option<Instant>, now: Instant) {
++        self.remove(id);
++        self.clock += 1;
++        self.bytes += frame.byte_size();
++        self.pictures.insert(id, Picture { frame, used: self.clock, shown });
++        self.trim(now);
++    }
++
++    fn get(&mut self, id: u64, shown: Option<Instant>, now: Instant) -> Option<Arc<VideoFrame>> {
++        let picture = self.pictures.get_mut(&id)?;
++        self.clock += 1;
++        picture.used = self.clock;
++        picture.shown = shown.or(picture.shown);
++        let frame = picture.frame.clone();
++        self.trim(now);
++        Some(frame)
++    }
++
++    fn remove(&mut self, id: u64) {
++        if let Some(gone) = self.pictures.remove(&id) {
++            self.bytes -= gone.frame.byte_size();
++        }
++    }
++
++    /// Down to the budget, without the picture used last.
++    fn trim(&mut self, now: Instant) {
++        while self.bytes > self.budget {
++            let idle = |p: &Picture| p.used != self.clock && p.shown.is_none_or(|at| now.duration_since(at) > SHOWN);
++            let Some(id) = self.pictures.iter().filter(|(_, p)| idle(p)).min_by_key(|(_, p)| p.used).map(|(id, _)| *id) else { return };
++            self.remove(id);
++        }
++    }
++}
++
++static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(|| Mutex::new(Kept::with_budget(1 << 30)));
++
++fn kept() -> MutexGuard<'static, Kept> {
++    KEPT.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// How many bytes of pictures the open stills keep together.
++pub fn set_budget(bytes: usize) {
++    kept().budget = bytes;
++}
++
++/// The bytes of pictures kept now, and the budget (`perf.stats`).
++pub fn stats() -> (usize, usize) {
++    let kept = kept();
++    (kept.bytes, kept.budget)
++}
++
++/// A still's picture, and the file it is decoded from again.
++pub(super) struct InFile {
++    id: u64,
++    reader: SharedReader,
++    /// Held while the picture is decoded again: frames are made on several threads, which want the same one.
++    turn: Mutex<()>,
++}
++
++impl InFile {
++    pub(super) fn new(reader: SharedReader, frame: Arc<VideoFrame>) -> Self {
++        static NEXT: AtomicU64 = AtomicU64::new(0);
++        let id = NEXT.fetch_add(1, Ordering::Relaxed);
++        kept().put(id, frame, None, Instant::now());
++        Self { id, reader, turn: Mutex::new(()) }
++    }
++
++    pub(super) fn frame(&self, info: &MediaInfo) -> Result<Arc<VideoFrame>> {
++        let get = || {
++            let now = Instant::now();
++            kept().get(self.id, (!cancel::background()).then_some(now), now)
++        };
++        if let Some(frame) = get() {
++            return Ok(frame);
++        }
++        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
++        if let Some(frame) = get() {
++            return Ok(frame);
++        }
++        if cancel::cancelled() {
++            return Err(MediaError::Cancelled);
++        }
++        let frame = Arc::new(apart(|| self.decode(info))?);
++        let now = Instant::now();
++        kept().put(self.id, frame.clone(), (!cancel::background()).then_some(now), now);
++        Ok(frame)
++    }
++
++    fn decode(&self, info: &MediaInfo) -> Result<VideoFrame> {
++        let name = &info.name;
++        // a file that has changed can't be read here, only opened anew
++        let bytes = read_range(&*self.reader, 0, usize::try_from(self.reader.len()).unwrap_or(usize::MAX));
++        Ok(crate::sequence::decode_frame(name, &bytes.map_err(|e| MediaError::Io(format!("{name}: {e}")))?)?.0)
++    }
++
++    #[cfg(test)]
++    pub(super) fn drop_picture(&self) -> bool {
++        let mut kept = kept();
++        let had = kept.pictures.contains_key(&self.id);
++        kept.remove(self.id);
++        had
++    }
++}
++
++impl Drop for InFile {
++    fn drop(&mut self) {
++        kept().remove(self.id);
++    }
++}
++
++/// Run `f`, which may start rayon work, while its caller holds a lock that the rayon workers which make frames may wait for: on
++/// workers of its own, with the caller waiting without doing other rayon work meanwhile (see `isolated` in filmcraft-codecs).
++fn apart<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
++    static WORKERS: LazyLock<Option<rayon::ThreadPool>> =
++        LazyLock::new(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("still-{i}")).build().ok());
++    let run = move || match &*WORKERS {
++        Some(workers) => workers.install(f),
++        None => f(),
++    };
++    std::thread::scope(|scope| scope.spawn(run).join()).unwrap_or_else(|_| Err(MediaError::Decode("internal error while decoding".into())))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn picture(bytes: usize) -> Arc<VideoFrame> {
++        Arc::new(VideoFrame::rgba8(bytes as u32 / 4, 1, vec![0; bytes]))
++    }
++
++    #[test]
++    fn the_pictures_shown_longest_ago_go_first() {
++        let start = Instant::now();
++        let at = |seconds| start + Duration::from_secs(seconds);
++        let mut kept = Kept::with_budget(1000);
++        // imported one after another, not shown
++        for id in 0..5 {
++            kept.put(id, picture(400), None, at(0));
++        }
++        let ids = |kept: &Kept| {
++            let mut ids: Vec<u64> = kept.pictures.keys().copied().collect();
++            ids.sort_unstable();
++            ids
++        };
++        assert_eq!((ids(&kept), kept.bytes), (vec![3, 4], 800));
++        assert!(kept.get(0, None, at(0)).is_none());
++        // one that was looked at again outlives a newer one
++        assert!(kept.get(3, None, at(0)).is_some());
++        kept.put(5, picture(400), None, at(0));
++        assert_eq!(ids(&kept), [3, 5]);
++        // a frame made of more pictures than fit keeps all of them, for as long as it is shown
++        for id in 10..14 {
++            kept.put(id, picture(400), Some(at(1)), at(1));
++        }
++        assert_eq!((ids(&kept), kept.bytes), (vec![10, 11, 12, 13], 1600));
++        for id in 10..14 {
++            assert!(kept.get(id, Some(at(3)), at(3)).is_some());
++        }
++        assert!(kept.get(13, None, at(10)).is_some(), "a thumbnail");
++        assert_eq!((ids(&kept), kept.bytes), (vec![12, 13], 800));
++        // one alone may be larger
++        kept.put(20, picture(4000), None, at(20));
++        assert_eq!((ids(&kept), kept.bytes), (vec![20], 4000));
++        kept.remove(20);
++        assert_eq!((ids(&kept), kept.bytes), (vec![], 0));
++    }
++}
+diff --git a/crates/media/src/still/system.rs b/crates/media/src/still/system.rs
+index b9a8e7e3cb61c0e76d9a2b71d7e0e915756b4e92..1d5f91f4381684d7762283900853c5c513ec42d4 100644
+--- a/crates/media/src/still/system.rs
++++ b/crates/media/src/still/system.rs
+@@ -7,9 +7,6 @@
+ //! These files are known by their first bytes, before every opener is asked. Most raw files are TIFFs, whose small
+ //! preview would open in place of the picture, and the MP4 opener takes any file that starts with an `ftyp` box.
+ 
+-use std::cell::RefCell;
+-use std::collections::HashMap;
+-use std::hash::{DefaultHasher, Hasher};
+ use std::path::PathBuf;
+ use std::sync::{PoisonError, RwLock};
+ 
+@@ -139,14 +136,9 @@ fn ffmpeg() -> Option<PathBuf> {
+     FFMPEG.read().unwrap_or_else(PoisonError::into_inner).clone()
+ }
+ 
+-/// A decoded picture, and what its codec says it lacks: a space before each of [`SHORTFALLS`].
+-type Opened = Result<(Raster, String)>;
+-
+-/// Decode the picture file `name`, whose bytes start like `format`.
+-pub(crate) fn decode(name: &str, bytes: &[u8], format: Format) -> Opened {
+-    if let Some(opened) = AHEAD.with_borrow_mut(|ahead| if ahead.is_empty() { None } else { ahead.remove(&key(bytes)) }) {
+-        return opened;
+-    }
++/// Decode the picture file `name`, whose bytes start like `format`. With what its codec says it lacks: a space before each of
++/// [`SHORTFALLS`].
++pub(crate) fn decode(name: &str, bytes: &[u8], format: Format) -> Result<(Raster, String)> {
+     // the system knows such a raw file by its extension alone
+     let plain = os_still::raw_in_plain_tiff(bytes).map(|usual| format!("raw.{usual}"));
+     let picture = os_still::decode(bytes, plain.as_deref().unwrap_or(name), ffmpeg().as_deref()).map_err(|e| {
+@@ -176,46 +168,5 @@ fn to_srgb(width: u32, height: u32, rgba: Vec<u8>, icc: Option<Vec<u8>>) -> std:
+     Ok(shown.unwrap_or_else(|_| image.into_data()))
+ }
+ 
+-thread_local! {
+-    static AHEAD: RefCell<HashMap<u64, Opened>> = RefCell::default();
+-}
+-
+-pub(super) fn key(bytes: &[u8]) -> u64 {
+-    let mut hash = DefaultHasher::new();
+-    hash.write(bytes);
+-    hash.finish()
+-}
+-
+-/// Pictures decoded ahead of the command that adds them, on another thread than the window's: the system takes a
+-/// second or more over a large raw file. And what FFmpeg makes of an OpenEXR file.
+-#[derive(Default)]
+-pub struct Ahead(HashMap<u64, Opened>, HashMap<u64, (String, Vec<u8>)>);
+-
+-impl Ahead {
+-    /// Decode the file `name`, unless it is no picture of these.
+-    pub fn open(&mut self, name: &str, bytes: &[u8]) {
+-        if let Some(format) = format(bytes) {
+-            self.0.insert(key(bytes), decode(name, bytes, format));
+-        } else if exr::takes_a_reader(bytes) {
+-            self.1.extend(exr::ahead(name, bytes).map(|samples| (key(bytes), samples)));
+-        }
+-    }
+-
+-    /// How many files are decoded.
+-    pub fn count(&self) -> usize {
+-        self.0.len() + self.1.len()
+-    }
+-
+-    /// Run `f`, which finds these pictures ready when it opens their files on this thread.
+-    pub fn with<T>(self, f: impl FnOnce() -> T) -> T {
+-        AHEAD.set(self.0);
+-        exr::AHEAD.set(self.1);
+-        let out = f();
+-        AHEAD.take();
+-        exr::AHEAD.take();
+-        out
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/media/src/still/system/tests.rs b/crates/media/src/still/system/tests.rs
+index 0152c5e9fb1b7cb3332d30e2f85df402c626a42b..efa0af617bd75bbc46676bc42189ca56569e2cd7 100644
+--- a/crates/media/src/still/system/tests.rs
++++ b/crates/media/src/still/system/tests.rs
+@@ -6,7 +6,7 @@ use filmcraft_time::{FrameRate, Tick};
+ use super::*;
+ use crate::reader::{MemReader, open_reader, open_reader_within};
+ use crate::sequence::{FrameLoader, ImageSequenceSource, Numbered};
+-use crate::{FrameRequest, MediaKind, MediaSource, SharedSource, is_importable};
++use crate::{ByteReader, FrameRequest, MediaKind, MediaSource, SharedSource, is_importable};
+ 
+ /// A little-endian TIFF of one 2 × 2 RGB strip with `extra` SHORT or BYTE entries `(tag, type, value)`.
+ fn tiff(extra: &[(u16, u16, u32)]) -> Vec<u8> {
+@@ -141,21 +141,38 @@ fn pixels_are_shown_by_their_profile() {
+     }
+ }
+ 
++/// The file's own picture comes back once it had to make room, unless the file isn't the same any more.
++#[cfg(not(target_arch = "wasm32"))]
+ #[test]
+-fn a_picture_opened_ahead_is_not_decoded_again() {
+-    let raf = raf_with_a_preview();
+-    let open = || crate::open_bytes("a.raf", raf.clone().into(), &[]).unwrap().info().video.clone().unwrap().width;
+-    let mut ahead = Ahead::default();
+-    ahead.open("a.raf", &raf);
+-    ahead.open("a.png", b"\x89PNG");
+-    assert_eq!(ahead.count(), 1);
+-    // told apart from a picture decoded anew
+-    if let Some(Ok((raster, _))) = ahead.0.get_mut(&key(&raf)) {
+-        raster.width = 1;
+-        raster.height = 96 * 64;
++fn a_picture_that_made_room_is_read_from_its_file_again() {
++    let dir = std::env::temp_dir().join(format!("filmvisor-kept-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let mut png = std::io::Cursor::new(Vec::new());
++    image::RgbaImage::from_fn(40, 30, |x, y| image::Rgba([x as u8, y as u8, 7, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
++    for (name, bytes) in [("a.png", png.into_inner()), ("a.raf", raf_with_a_preview()), ("a.tif", tiff(&[]))] {
++        let path = dir.join(name);
++        std::fs::write(&path, &bytes).unwrap();
++        let src = crate::still::StillSource::decode(name, &bytes).unwrap().kept_in(crate::reader::FileReader::open(&path).unwrap().unheld());
++        let shown = || src.video_frame(FrameRequest::full(Tick::ZERO));
++        let first = shown().unwrap();
++        let crate::still::Picture::InFile(file) = &src.picture else { panic!("{name} is held") };
++        assert!(Arc::ptr_eq(&first, &shown().unwrap()) && file.drop_picture(), "{name}");
++        // threads that make frames of it at once decode it once
++        let again = std::thread::scope(|scope| [(); 4].map(|()| scope.spawn(shown)).map(|thread| thread.join().unwrap().unwrap()));
++        assert!(again.iter().all(|frame| Arc::ptr_eq(frame, &again[0]) && !Arc::ptr_eq(frame, &first)), "{name}");
++        assert_eq!((again[0].to_rgba8(), again[0].color), (first.to_rgba8(), first.color), "{name}");
++        // no longer there, and there again as another file
++        file.drop_picture();
++        std::fs::remove_file(&path).unwrap();
++        assert!(matches!(shown(), Err(MediaError::Io(_))), "{name}");
++        std::fs::write(&path, [&bytes[..], b"more"].concat()).unwrap();
++        assert_eq!(shown().err().unwrap().to_string(), format!("I/O error: {name}: {}", crate::reader::CHANGED));
+     }
+-    assert_eq!(ahead.with(open), 1);
+-    assert_eq!(open(), 96);
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn files_that_may_take_long_are_known_before_they_are_read() {
+     // a raw file whose tags are at its end is one only once it is read
+     let head = &tiff(&[(50706, 1, 0x0401)])[..8];
+     assert!(may_open("a.DNG", head) && !may_open("a.TIF", head) && !may_open("a.png", b"\x89PNG\r\n\x1a\n"));

@@ -1,0 +1,560 @@
+Filmvisor patch 0055 — DPX sequences have the ten bits their name says, and v210 takes a third of the memory.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: DPX held an 8-bit render in ten-bit fields, and v210 kept three copies of a picture.
+- export: rows of the float render are packed straight into the file's form.
+
+diff --git a/crates/export/src/convert.rs b/crates/export/src/convert.rs
+index 26c2fe81d7ebcd4e543e8bdb81df2562bcfb5e9a..9cd3ba3e148110498b4127e795d4aeed0ddd86a7 100644
+--- a/crates/export/src/convert.rs
++++ b/crates/export/src/convert.rs
+@@ -1,4 +1,5 @@
+-use super::{ExportError, IndexedParallelIterator, ParallelIterator, ParallelSliceMut, Result};
++use super::{ExportError, ExportSettings, Format, IndexedParallelIterator, ParallelIterator, ParallelSliceMut, Result, UncompressedPixelFormat};
++use craft_video::rawvideo;
+ 
+ /// A YUV matrix's luma coefficients: `kr` for red and `kb` for blue (green is the remainder).
+ #[derive(Clone, Copy, Debug)]
+@@ -82,6 +83,42 @@ pub fn rgbf_to_yuv422_10<const N: usize>(rgb: &[f32], w: usize, h: usize, m: Mat
+     });
+ }
+ 
++/// Packs one row of encoded R'G'B' floats (3 per pixel, 0..1) the way its file stores it.
++pub(crate) type PackRow = fn(&[f32], &mut [u8]);
++
++/// The bytes of a row and its packer, for the formats that store 10-bit pixels as they are. Their
++/// rows are packed as they are rendered: a frame waits for the encoder in the 2.7 (`v210`) or 4 bytes
++/// (DPX) a pixel takes in the file instead of the 12 of its floats.
++pub(crate) fn row_packer(s: &ExportSettings, w: u32) -> Option<(usize, PackRow)> {
++    match s.format {
++        Format::DpxSequence => Some((w as usize * 4, dpx_row)),
++        Format::Uncompressed if s.uncompressed_pixel_format == UncompressedPixelFormat::V210 => Some((UncompressedPixelFormat::V210.row_bytes(w), v210_row)),
++        _ => None,
++    }
++}
++
++/// A row of `v210`: limited-range 10-bit 4:2:2 with the BT.709 matrix.
++fn v210_row(rgb: &[f32], out: &mut [u8]) {
++    let w = rgb.len() / 3;
++    let packed = rawvideo::Frame::new(w as u32, 1, rawvideo::Kind::Yuv422, 10).and_then(|mut row| {
++        let [y, cb, cr] = &mut row.planes;
++        rgbf_to_yuv422_10::<3>(rgb, w, 1, Matrix::new(0.2126, 0.0722), y, cb, cr);
++        rawvideo::encode(rawvideo::Layout::V210, &row)
++    });
++    // it fails on an odd or a huge width only, which `uncompressed_factory` refuses before a frame is drawn
++    if let Ok(packed) = packed {
++        out.copy_from_slice(&packed);
++    }
++}
++
++/// A row of DPX: full-range 10-bit R, G and B in a big-endian word, two padding bits at the bottom.
++fn dpx_row(rgb: &[f32], out: &mut [u8]) {
++    let ten = |v: f32| (v * 1023.0).round() as u32;
++    for (word, &[r, g, b]) in out.as_chunks_mut::<4>().0.iter_mut().zip(rgb.as_chunks::<3>().0) {
++        *word = ((ten(r) << 22) | (ten(g) << 12) | (ten(b) << 2)).to_be_bytes();
++    }
++}
++
+ /// The straight alpha of R'G'B'A floats as full-range 10-bit codes.
+ pub fn alpha_10(rgba: &[f32], out: &mut [u16]) {
+     const RUN: usize = 4096;
+diff --git a/crates/export/src/encoders.rs b/crates/export/src/encoders.rs
+index 61de78ac703761abd676652c271cce1fa5c42f3f..b2f3f98fd3de75ac03ae27e2e96cb7078b1bc085 100644
+--- a/crates/export/src/encoders.rs
++++ b/crates/export/src/encoders.rs
+@@ -142,8 +142,8 @@ struct UncompressedEncoder {
+     w: u32,
+     h: u32,
+     rate: FrameRate,
+-    /// Planar scratch space for the shared 4:2:2 packer, reused between frames.
+-    yuv: Option<(rawvideo::Layout, rawvideo::Frame)>,
++    /// Planar scratch space for the shared 4:2:2 packer of the 8-bit layout, reused between frames.
++    yuv: Option<rawvideo::Frame>,
+ }
+ 
+ impl VideoEncoder for UncompressedEncoder {
+@@ -196,16 +196,17 @@ impl VideoEncoder for UncompressedEncoder {
+         }
+         let (w, h) = (f.width as usize, f.height as usize);
+         let data = timed(Stage::Convert, || match &mut self.yuv {
+-            Some((layout, frame)) => {
++            Some(frame) => {
+                 let [y, cb, cr] = &mut frame.planes;
+-                if *layout == rawvideo::Layout::Uyvy {
+-                    rgba_to_yuv422_8(f.rgba, w, h, y, cb, cr);
+-                } else {
+-                    // without the floats there is no 10-bit picture: an error, not 8 bits in a 10-bit file
+-                    let rgb = f.hdr.filter(|p| p.len() == w * h * 3).ok_or_else(|| ExportError::Encode("internal: v210 needs a float picture".into()))?;
+-                    rgbf_to_yuv422_10::<3>(rgb, w, h, Matrix::new(0.2126, 0.0722), y, cb, cr);
++                rgba_to_yuv422_8(f.rgba, w, h, y, cb, cr);
++                rawvideo::encode(rawvideo::Layout::Uyvy, frame).map_err(|e| ExportError::Encode(e.to_string()))
++            }
++            None if self.layout == UncompressedPixelFormat::V210 => {
++                // the pipeline packed the rows; anything else would be 8 bits in a 10-bit file
++                if f.rgba.len() != self.layout.frame_bytes(f.width, f.height) {
++                    return Err(ExportError::Encode("internal: v210 needs packed rows".into()));
+                 }
+-                rawvideo::encode(*layout, frame).map_err(|e| ExportError::Encode(e.to_string()))
++                Ok(f.rgba.to_vec())
+             }
+             None => {
+                 let mut rgb = Vec::with_capacity(self.layout.frame_bytes(f.width, f.height));
+@@ -228,10 +229,12 @@ pub(crate) fn uncompressed_factory(format: Format, w: u32, h: u32, rate: FrameRa
+             UncompressedPixelFormat::V210 => Some(rawvideo::Layout::V210),
+             UncompressedPixelFormat::Rgb24 => None,
+         };
++        // made for `v210` too, only to refuse the sizes it cannot store: the pipeline packs its rows
+         let yuv = packing
+-            .map(|packing| rawvideo::Frame::new(w, h, packing.kind(), packing.bit_depth()).map(|frame| (packing, frame)))
++            .map(|packing| rawvideo::Frame::new(w, h, packing.kind(), packing.bit_depth()))
+             .transpose()
+-            .map_err(|e| ExportError::Encode(e.to_string()))?;
++            .map_err(|e| ExportError::Encode(e.to_string()))?
++            .filter(|frame| frame.bit_depth == 8);
+         Ok(Box::new(UncompressedEncoder { layout, w, h, rate, yuv }) as Box<dyn VideoEncoder>)
+     })
+ }
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index a51b37c597bca7ff08a30e36af8b814c04c12384..1d88e7ba102eda639f6caf9ca9615cb5ccd8f458 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -410,7 +410,7 @@ impl Exporter {
+     /// Frames in the next batch, bounded before Rayon can steal nested frame tasks.
+     fn batch_len(&self) -> i64 {
+         let batch = self.pipe.render_batch_limit(self.batch);
+-        let frame = frame_bytes(self.pipe.w, self.pipe.h, self.pipe.float_frames, self.pipe.alpha);
++        let frame = self.pipe.frame_bytes();
+         if self.overlapping() { overlap_batch(batch, frame, self.budget) } else { batch }
+     }
+ 
+diff --git a/crates/export/src/pipeline.rs b/crates/export/src/pipeline.rs
+index 398a497b2ccf125d5e88c5ed35b4fb83e1e16574..fd7c0f9bc236323b673310497d80fec1146ecec4 100644
+--- a/crates/export/src/pipeline.rs
++++ b/crates/export/src/pipeline.rs
+@@ -1,8 +1,8 @@
+ //! The per-frame picture pipeline shared by every export format: render the sequence at the
+ //! output frame rate, fit it into the output frame (scale to fit / fill / stretch, pixel aspect),
+ //! apply the Export effects (image, name and timecode overlays, video limiter) and convert to the
+-//! encoder's input (straight sRGB RGBA8, or encoded R'G'B' floats for HDR and for SDR encoders that
+-//! code more than 8 bits).
++//! encoder's input (straight sRGB RGBA8, the packed rows of a 10-bit file, or encoded R'G'B' floats
++//! for HDR and for SDR encoders that code more than 8 bits).
+ 
+ use std::io::Cursor;
+ use std::sync::Arc;
+@@ -15,13 +15,14 @@ use image::ImageDecoder;
+ use image::metadata::Orientation;
+ use rayon::prelude::*;
+ 
++use crate::convert::{PackRow, row_packer};
+ use crate::settings::{ExportEffects, Placement, Scaling, TextOverlay};
+ use crate::{
+     ExportError, ExportSettings, FrameRenderer, GpuRendering, GpuRgba8Frame, GpuRgba8Render, Result, keep_idle_renderers, note_gpu_fallback, note_gpu_frame,
+     take_frame_renderer,
+ };
+ 
+-/// A finished encoder input. Host pixels are straight RGBA8 or encoded HDR R'G'B' floats.
++/// A finished encoder input. Host pixels are what [`Pipeline::frame`] returns.
+ pub(crate) enum Frame {
+     Pixels(Vec<u8>, Vec<f32>),
+     Resident(Box<dyn GpuRgba8Frame>),
+@@ -157,6 +158,8 @@ pub(crate) struct Pipeline {
+     /// Frames are encoded R'G'B' floats instead of RGBA8: HDR, and SDR for an encoder that codes
+     /// more than 8 bits.
+     pub float_frames: bool,
++    /// Frames are the rows of a 10-bit file instead of RGBA8 ([`row_packer`]).
++    packed: Option<(usize, PackRow)>,
+     /// Keep straight alpha in the SDR output, as a fourth value per pixel, instead of flattening
+     /// over black.
+     pub alpha: bool,
+@@ -256,9 +259,10 @@ impl Pipeline {
+         };
+         // what `finish` would do to a rendered frame besides encoding it to 8-bit over black: nothing
+         // (an encoder that codes more than 8 bits needs the float picture, not the renderer's RGBA8)
+-        let float_frames = hdr_out || settings.encodes_above_8_bit();
++        let deep = hdr_out || settings.encodes_above_8_bit();
++        let packed = row_packer(settings, r.width).filter(|_| !hdr_out);
+         let name_overlay = effects.name_overlay.enabled && !effects.name_overlay.text.trim().is_empty();
+-        let rgba8_direct = !float_frames
++        let rgba8_direct = !deep
+             && !settings.keeps_alpha()
+             && overlay.is_none()
+             && !name_overlay
+@@ -280,7 +284,8 @@ impl Pipeline {
+             geom,
+             opts,
+             hdr_out,
+-            float_frames,
++            float_frames: deep && packed.is_none(),
++            packed,
+             alpha: settings.keeps_alpha(),
+             out_tf,
+             effects,
+@@ -289,9 +294,17 @@ impl Pipeline {
+         })
+     }
+ 
++    /// Bytes of one frame ([`Self::frame`]).
++    pub(crate) fn frame_bytes(&self) -> u64 {
++        match self.packed {
++            Some((row, _)) => (row as u64).saturating_mul(u64::from(self.h)),
++            None => crate::job::frame_bytes(self.w, self.h, self.float_frames, self.alpha),
++        }
++    }
++
+     /// Output frame `f` as straight sRGB RGBA8 at the output size, or the encoded R'G'B' floats
+     /// (3 per pixel, 4 with straight alpha) for HDR exports and SDR exports to an encoder that codes
+-    /// more than 8 bits.
++    /// more than 8 bits. The formats that store 10-bit pixels as they are get their rows for RGBA8.
+     pub fn frame(&self, f: i64, sources: &dyn SourceProvider) -> (Vec<u8>, Vec<f32>) {
+         // A decoder registered with a tolerance plays the file, and never supplies a picture of
+         // an export, a proxy or a render preview (#6446).
+@@ -439,6 +452,21 @@ impl Pipeline {
+             filmcraft_frame::pool::recycle_f32(img.px);
+             return (Vec::new(), out);
+         }
++        if let Some((bytes, pack)) = self.packed {
++            let mut out = vec![0u8; bytes * img.h];
++            out.par_chunks_mut(bytes).zip(img.px.par_chunks(img.w * 4)).for_each_init(
++                || vec![0f32; img.w * 3],
++                |rgb, (out, px)| {
++                    srgb_row::<3>(px, rgb);
++                    if lim.enabled {
++                        limit_f32::<3>(rgb, lim.min_percent, lim.max_percent);
++                    }
++                    pack(rgb, out);
++                },
++            );
++            filmcraft_frame::pool::recycle_f32(img.px);
++            return (out, Vec::new());
++        }
+         if self.float_frames {
+             let mut out = if self.alpha { srgb_floats::<4>(&img) } else { srgb_floats::<3>(&img) };
+             if lim.enabled {
+@@ -687,20 +715,22 @@ pub(crate) fn srgb_floats<const N: usize>(img: &Image) -> Vec<f32> {
+     if img.w == 0 || img.h == 0 {
+         return Vec::new();
+     }
+-    let encode = |v: f32| if v > 0.0 { filmcraft_color::linear_to_srgb(v.min(1.0)) } else { 0.0 };
+     let mut out = vec![0f32; img.w * img.h * N];
+-    out.par_chunks_mut(img.w * N).zip(img.px.par_chunks(img.w * 4)).for_each(|(o, s)| {
+-        for (o, p) in o.as_chunks_mut::<N>().0.iter_mut().zip(s.as_chunks::<4>().0) {
+-            let alpha = if p[3] > 0.0 { p[3].min(1.0) } else { 0.0 };
+-            let straight = if N == 4 && alpha > 0.0 { 1.0 / alpha } else { 1.0 };
+-            for (o, v) in o.iter_mut().zip([encode(p[0] * straight), encode(p[1] * straight), encode(p[2] * straight), alpha]) {
+-                *o = v;
+-            }
+-        }
+-    });
++    out.par_chunks_mut(img.w * N).zip(img.px.par_chunks(img.w * 4)).for_each(|(o, s)| srgb_row::<N>(s, o));
+     out
+ }
+ 
++fn srgb_row<const N: usize>(px: &[f32], out: &mut [f32]) {
++    let encode = |v: f32| if v > 0.0 { filmcraft_color::linear_to_srgb(v.min(1.0)) } else { 0.0 };
++    for (o, p) in out.as_chunks_mut::<N>().0.iter_mut().zip(px.as_chunks::<4>().0) {
++        let alpha = if p[3] > 0.0 { p[3].min(1.0) } else { 0.0 };
++        let straight = if N == 4 && alpha > 0.0 { 1.0 / alpha } else { 1.0 };
++        for (o, v) in o.iter_mut().zip([encode(p[0] * straight), encode(p[1] * straight), encode(p[2] * straight), alpha]) {
++            *o = v;
++        }
++    }
++}
++
+ /// Keep BT.709 luma of display-encoded RGBA8 inside [min, max] percent: above the ceiling the
+ /// pixel is scaled down, below the floor it is lifted (hue kept), then channels are clipped.
+ pub fn limit_rgba8(rgba: &mut [u8], min_percent: f32, max_percent: f32) {
+diff --git a/crates/export/src/raster.rs b/crates/export/src/raster.rs
+index c8ffa707c2fd1670ef623c660f6bfc3803081304..36225d7d6faf37c07ac63d4326f0847bb14c9241 100644
+--- a/crates/export/src/raster.rs
++++ b/crates/export/src/raster.rs
+@@ -1,4 +1,4 @@
+-//! Uncompressed still formats written directly from RGBA8 frames: Targa and DPX.
++//! Uncompressed still formats: Targa from RGBA8 frames, DPX from 10-bit rows.
+ //!
+ //! Targa follows the Truevision TGA File Format Specification 2.0 (image type 2, uncompressed
+ //! true-colour, bottom-left origin, the layout every reader accepts). DPX follows SMPTE ST 268
+@@ -30,13 +30,18 @@ pub(crate) fn tga(rgba: &[u8], w: u32, h: u32, alpha: bool) -> Result<Vec<u8>> {
+     })
+ }
+ 
+-/// A 10-bit RGB DPX file.
+-pub(crate) fn dpx(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+-    craft_dpx::rgba8_dpx10::encode_rgba8_dpx10(rgba, w, h, "Filmvisor").map_err(|e| match e {
++/// A 10-bit RGB DPX file of rows packed by [`crate::convert::row_packer`].
++pub(crate) fn dpx(rows: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
++    // The writer takes RGBA8, as many bytes as the packed pixels: it makes the header, and its
++    // pixels (8-bit values widened to 10) give way to the ones the renderer had more of.
++    let mut file = craft_dpx::rgba8_dpx10::encode_rgba8_dpx10(rows, w, h, "Filmvisor").map_err(|e| match e {
+         craft_dpx::rgba8_dpx10::Rgba8EncodeError::FrameSize => ExportError::Encode("frame size".into()),
+         craft_dpx::rgba8_dpx10::Rgba8EncodeError::TooLarge => ExportError::Unsupported(format!("a {w}×{h} DPX frame exceeds 4 GB")),
+         craft_dpx::rgba8_dpx10::Rgba8EncodeError::OutOfMemory => ExportError::Encode(format!("out of memory for a {w}×{h} DPX frame")),
+-    })
++    })?;
++    let pixels = file.len() - rows.len();
++    file[pixels..].copy_from_slice(rows);
++    Ok(file)
+ }
+ 
+ #[cfg(test)]
+@@ -49,9 +54,12 @@ mod tests {
+ 
+     #[test]
+     fn dpx_header_and_packing() {
+-        // 2×1: pure red, then (1, 128, 255)
+-        let px = [255, 0, 0, 255, 1, 128, 255, 7];
+-        let f = dpx(&px, 2, 1).unwrap();
++        // 2×1: pure red, then the 8-bit codes 1, 128 and 255
++        let s = crate::ExportSettings { format: crate::Format::DpxSequence, ..Default::default() };
++        let (bytes, pack) = crate::convert::row_packer(&s, 2).unwrap();
++        let mut row = vec![0; bytes];
++        pack(&[1.0, 0.0, 0.0, 1.0 / 255.0, 128.0 / 255.0, 1.0], &mut row);
++        let f = dpx(&row, 2, 1).unwrap();
+         assert_eq!(&f[0..4], b"SDPX");
+         assert_eq!(f.len(), 2048 + 8);
+         assert_eq!(be32(&f, 4), 2048);
+diff --git a/crates/export/src/registry.rs b/crates/export/src/registry.rs
+index ae1d9f68ac9d832d0381bc33c4de23a010896c4f..93b9d6e2e120fe2319b4bbab438611c386877c3f 100644
+--- a/crates/export/src/registry.rs
++++ b/crates/export/src/registry.rs
+@@ -19,7 +19,7 @@ pub struct EncodedPacket {
+ /// Input picture for encoders: straight sRGB RGBA8 (encoders convert to their own YUV), or the
+ /// encoded R'G'B' (3 floats per pixel, 0..1) in `hdr` (`rgba` is then empty): PQ / HLG BT.2020 for HDR
+ /// exports, the sRGB curve and BT.709 for SDR exports to an encoder that codes more than 8 bits, with
+-/// straight alpha as a fourth where the settings keep it.
++/// straight alpha as a fourth where the settings keep it. For `v210`, `rgba` holds the file's own rows.
+ pub struct EncoderFrame<'a> {
+     pub width: u32,
+     pub height: u32,
+diff --git a/crates/export/src/run.rs b/crates/export/src/run.rs
+index f0985d1c935c8b336620115adc4f51e5d928ba0e..da9a4d4beb7d16349de8da0c682de6a40cf16f02 100644
+--- a/crates/export/src/run.rs
++++ b/crates/export/src/run.rs
+@@ -3,7 +3,7 @@ use super::output::{AudioWriter, Out, SharedBuf, write_output};
+ use super::still_encode::encode_still_with_quality;
+ use super::{
+     Arc, ExportError, Exporter, FrameRate, IntoParallelIterator, ItemId, Ordering, ParallelIterator, PoisonError, Progress, Project, Report, Result,
+-    SourceProvider, Step, Tick, TimeRange, Write, aac_out, audio_out, mp3_out, pcm, pipeline, stepped,
++    SourceProvider, Step, Tick, TimeRange, Write, aac_out, audio_out, mp3_out, pcm, pipeline, raster, stepped,
+ };
+ use filmcraft_project::marked_end;
+ 
+@@ -259,7 +259,11 @@ fn export_here(project: &Arc<Project>, seq: ItemId, settings: &ExportSettings, s
+                     let written: Vec<Result<u64>> = (f..end)
+                         .into_par_iter()
+                         .map(|fi| {
+-                            let data = encode_still_with_quality(settings.format, pipe.frame(fi, sources).0, w, h, settings.alpha, settings.quality)?;
++                            let pixels = pipe.frame(fi, sources).0;
++                            let data = match settings.format {
++                                Format::DpxSequence => raster::dpx(&pixels, w, h)?,
++                                f => encode_still_with_quality(f, pixels, w, h, settings.alpha, settings.quality)?,
++                            };
+                             write_output(settings, &pcm::image_sequence_path(&settings.path, (fi - f0) as u64, count), data)
+                         })
+                         .collect();
+diff --git a/crates/export/src/settings.rs b/crates/export/src/settings.rs
+index 72c16b19acb467ede2004bbc6f5a687a063792df..d93f40c39425454d158c96a60ae47be346911862 100644
+--- a/crates/export/src/settings.rs
++++ b/crates/export/src/settings.rs
+@@ -576,10 +576,11 @@ impl ExportSettings {
+         self.alpha && self.supports_alpha()
+     }
+ 
+-    /// Whether the video encoder codes more than 8 bits per sample. An SDR export hands these encoded
+-    /// floats instead of RGBA8, which would leave 8-bit content in a 10-bit file.
++    /// Whether the file holds more than 8 bits per sample. An SDR export takes these from the float
++    /// picture instead of RGBA8, which would leave 8-bit content in a 10-bit file.
+     pub fn encodes_above_8_bit(&self) -> bool {
+-        self.format == Format::Intermediate || self.format == Format::Uncompressed && self.uncompressed_pixel_format == UncompressedPixelFormat::V210
++        matches!(self.format, Format::Intermediate | Format::DpxSequence)
++            || self.format == Format::Uncompressed && self.uncompressed_pixel_format == UncompressedPixelFormat::V210
+     }
+ 
+     /// Whether the output is a numbered image sequence.
+diff --git a/crates/export/src/still_encode.rs b/crates/export/src/still_encode.rs
+index ac6614874f97b23d3defaa8821da6f08bff4efcf..77a5bb4e02c99fd100b5c304a753f4ad3c30666d 100644
+--- a/crates/export/src/still_encode.rs
++++ b/crates/export/src/still_encode.rs
+@@ -8,7 +8,8 @@ pub fn encode_png(rgba: Vec<u8>, w: u32, h: u32) -> Result<Vec<u8>> {
+ 
+ /// Encode one still of an image sequence (also Export Frame). `alpha` keeps the alpha channel in
+ /// PNG, TIFF and Targa, which are otherwise written as RGB.
+-/// JPEG uses the default export quality ([`encode_still_with_quality`] picks another).
++/// JPEG uses the default export quality ([`encode_still_with_quality`] picks another). DPX is not
++/// written here: its 10 bits are taken from the float picture ([`crate::convert::row_packer`]).
+ pub fn encode_still(format: Format, rgba: Vec<u8>, w: u32, h: u32, alpha: bool) -> Result<Vec<u8>> {
+     encode_still_with_quality(format, rgba, w, h, alpha, ExportSettings::default().quality)
+ }
+@@ -30,7 +31,6 @@ pub fn encode_still_with_quality(format: Format, rgba: Vec<u8>, w: u32, h: u32,
+             .map_err(enc)?
+         }
+         Format::TgaSequence => return raster::tga(&rgba, w, h, alpha),
+-        Format::DpxSequence => return raster::dpx(&rgba, w, h),
+         Format::PngSequence => {
+             let (layout, samples) = if alpha { (craft_png::Layout::Rgba, rgba) } else { (craft_png::Layout::Rgb, raster::rgb(&rgba, w, h)?) };
+             craft_png::write_8bit(&mut out, w, h, layout, &samples).map_err(|e| ExportError::Encode(e.to_string()))?
+@@ -44,7 +44,7 @@ pub fn encode_still_with_quality(format: Format, rgba: Vec<u8>, w: u32, h: u32,
+                 image::DynamicImage::ImageRgba8(img).to_rgb8().write_to(&mut out, f).map_err(enc)?
+             }
+         }
+-        _ => return Err(ExportError::Unsupported(format!("{} is not an image sequence", format.label()))),
++        _ => return Err(ExportError::Unsupported(format!("{} is not written from 8-bit pixels", format.label()))),
+     }
+     Ok(out.into_inner())
+ }
+diff --git a/crates/export/src/ten_bit_tests.rs b/crates/export/src/ten_bit_tests.rs
+index 43f5043de62c8aaa0f01402333325ce3b55bd58b..d8cf40795ca8dffa89ebae0f29d9cf246c8aa877 100644
+--- a/crates/export/src/ten_bit_tests.rs
++++ b/crates/export/src/ten_bit_tests.rs
+@@ -1,4 +1,4 @@
+-//! SDR exports to an encoder that codes more than 8 bits (`v210`, the app's own format) keep what the
++//! SDR exports to a file of more than 8 bits (`v210`, DPX, the app's own format) keep what the
+ //! compositor holds: a 10-bit ramp keeps its codes in the file. Encoders that code 8 bits still get
+ //! RGBA8.
+ 
+@@ -124,34 +124,79 @@ fn a_10_bit_ramp_keeps_its_codes_in_a_v210_file() {
+     assert!(planes.iter().zip(&frame.planes).all(|(ours, written)| **ours == *written), "read back other samples than were written");
+ }
+ 
+-/// The 8-bit formats' frames stay the RGBA8 they were, also with `v210` left over in the settings.
++/// A DPX file says it holds 10 bits per channel: the ramp keeps its codes in it too.
++#[test]
++fn a_10_bit_ramp_keeps_its_codes_in_a_dpx_sequence() {
++    let (p, seq, m) = ramp();
++    let dir = std::env::temp_dir().join(format!("fc-export-dpx10-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let s = ExportSettings { path: dir.join("ramp.dpx").to_string_lossy().to_string(), ..settings(Format::DpxSequence, Default::default()) };
++    let report = export(&p, seq, &s, &m, &Progress::default()).unwrap();
++    let file = std::fs::read(&report.path).unwrap();
++    let _ = std::fs::remove_dir_all(&dir);
++    let read = craft_dpx::decode(&file, &craft_dpx::Limits::default()).unwrap();
++    assert_eq!((read.info.width, read.info.height, read.info.bits, read.info.layout), (W, H, 10, craft_dpx::Layout::Rgb));
++    let row = &read.codes[(H / 2 * W * 3) as usize..][..(W * 3) as usize];
++    for (x, rgb) in row.as_chunks::<3>().0.iter().enumerate() {
++        // the video range of the source, 64..=940, over the full range of the file
++        let want = f32::from(ramp_luma(x as u32) - 64) / 876.0 * 1023.0;
++        assert!(rgb.iter().all(|&c| (f32::from(c) - want).abs() <= 1.0), "{rgb:?} at {x}, the source has {want}");
++    }
++    let mut codes = row.to_vec();
++    codes.sort_unstable();
++    codes.dedup();
++    // 8-bit values widened to 10 are at most 256 different ones
++    assert!(codes.len() > 850, "{} of 877 codes", codes.len());
++}
++
++/// What a frame leaves the pipeline as, by format: its bytes and its floats. The 8-bit formats'
++/// frames stay the RGBA8 they were, also with `v210` left over in the settings.
+ #[test]
+ fn only_encoders_above_8_bit_get_float_frames() {
+     let (p, seq, m) = ramp();
++    let px = (W * H) as usize;
++    let v210_bytes = UncompressedPixelFormat::V210.frame_bytes(W, H);
++    assert!(v210_bytes < px * 3, "the rows as the file holds them, not 12 bytes of floats a pixel");
+     let cases = [
+-        (v210(), true, false),
+-        (settings(Format::Intermediate, UncompressedPixelFormat::Uyvy8), true, true),
+-        (settings(Format::Uncompressed, UncompressedPixelFormat::Uyvy8), false, false),
+-        (settings(Format::Uncompressed, UncompressedPixelFormat::Rgb24), false, false),
+-        (settings(Format::Mjpeg, UncompressedPixelFormat::V210), false, false),
+-        (settings(Format::H264, UncompressedPixelFormat::V210), false, false),
++        (v210(), true, (v210_bytes, 0), 0),
++        (settings(Format::DpxSequence, UncompressedPixelFormat::Uyvy8), true, (px * 4, 0), 0),
++        (settings(Format::Intermediate, UncompressedPixelFormat::Uyvy8), true, (0, px * 3), px),
++        (settings(Format::Uncompressed, UncompressedPixelFormat::Uyvy8), false, (px * 4, 0), 0),
++        (settings(Format::Uncompressed, UncompressedPixelFormat::Rgb24), false, (px * 4, 0), 0),
++        (settings(Format::Mjpeg, UncompressedPixelFormat::V210), false, (px * 4, 0), 0),
++        (settings(Format::H264, UncompressedPixelFormat::V210), false, (px * 4, 0), 0),
+     ];
+-    for (s, float, keeps_alpha) in cases {
++    for (s, deep, holds, alpha_values) in cases {
+         let name = format!("{} {:?}", s.format.label(), s.uncompressed_pixel_format);
+-        assert_eq!(s.encodes_above_8_bit(), float, "{name}");
+-        let pipe = Pipeline::new(p.clone(), seq, &s, false).unwrap();
+-        let (rgba, floats) = pipe.frame(0, &m);
+-        let px = (W * H) as usize;
+-        assert_eq!((rgba.len(), floats.len()), if float { (0, px * 3) } else { (px * 4, 0) }, "{name}");
+-        // the in-flight budget counts what a frame holds
+-        assert_eq!(crate::job::frame_bytes(pipe.w, pipe.h, pipe.float_frames, pipe.alpha), (rgba.len() + floats.len() * 4) as u64, "{name}: estimate");
++        assert_eq!(s.encodes_above_8_bit(), deep, "{name}");
+         // alpha, asked for, comes as a fourth value, and only where the file can hold it
+-        let pipe = Pipeline::new(p.clone(), seq, &ExportSettings { alpha: true, ..s }, false).unwrap();
+-        let (rgba, floats) = pipe.frame(0, &m);
+-        let values = [0, 3 + usize::from(keeps_alpha)][usize::from(float)];
+-        assert_eq!(floats.len(), px * values, "{name} with alpha");
+-        let estimate = crate::job::frame_bytes(pipe.w, pipe.h, pipe.float_frames, pipe.alpha);
+-        assert_eq!(estimate, (rgba.len() + floats.len() * 4) as u64, "{name} with alpha: estimate");
++        for (alpha, values) in [(false, 0), (true, alpha_values)] {
++            let pipe = Pipeline::new(p.clone(), seq, &ExportSettings { alpha, ..s.clone() }, false).unwrap();
++            let (bytes, floats) = pipe.frame(0, &m);
++            assert_eq!((bytes.len(), floats.len()), (holds.0, holds.1 + values), "{name}, alpha {alpha}");
++            // the in-flight budget counts what a frame holds
++            assert_eq!(pipe.frame_bytes(), (bytes.len() + floats.len() * 4) as u64, "{name}, alpha {alpha}: estimate");
++        }
++    }
++}
++
++/// The rows the pipeline packs are the ones a whole float picture packs to, to the bit: a colored
++/// picture that fades over black, with and without the video limiter.
++#[test]
++fn v210_rows_are_those_of_the_whole_float_picture() {
++    let (p, seq, m) = sequence_of(veil_pixels);
++    for limited in [false, true] {
++        let frame = |mut s: ExportSettings| {
++            s.effects.video_limiter.enabled = limited;
++            s.effects.video_limiter.max_percent = 40.0;
++            Pipeline::new(p.clone(), seq, &s, false).unwrap().frame(0, &m)
++        };
++        let rgb = frame(settings(Format::Intermediate, Default::default())).1;
++        let mut picture = rawvideo::Frame::new(W, H, rawvideo::Kind::Yuv422, 10).unwrap();
++        let [y, cb, cr] = &mut picture.planes;
++        crate::convert::rgbf_to_yuv422_10::<3>(&rgb, W as usize, H as usize, crate::Matrix::new(0.2126, 0.0722), y, cb, cr);
++        assert!(cb.iter().any(|c| c.abs_diff(512) > 50), "a colored picture");
++        assert!(frame(v210()).0 == rawvideo::encode(rawvideo::Layout::V210, &picture).unwrap(), "limited: {limited}");
+     }
+ }
+ 
+@@ -160,7 +205,7 @@ fn only_encoders_above_8_bit_get_float_frames() {
+ fn float_frames_are_the_rgba8_picture_with_more_precision() {
+     let (p, seq, m) = ramp();
+     let rgba = Pipeline::new(p.clone(), seq, &settings(Format::Mjpeg, UncompressedPixelFormat::Uyvy8), false).unwrap().frame(0, &m).0;
+-    let floats = Pipeline::new(p, seq, &v210(), false).unwrap().frame(0, &m).1;
++    let floats = Pipeline::new(p, seq, &settings(Format::Intermediate, Default::default()), false).unwrap().frame(0, &m).1;
+     assert_eq!(floats.len() / 3, rgba.len() / 4);
+     for (f, c) in floats.as_chunks::<3>().0.iter().zip(rgba.as_chunks::<4>().0) {
+         for k in 0..3 {
+@@ -172,7 +217,7 @@ fn float_frames_are_the_rgba8_picture_with_more_precision() {
+ #[test]
+ fn the_video_limiter_holds_on_float_frames() {
+     let (p, seq, m) = ramp();
+-    let mut s = v210();
++    let mut s = settings(Format::Intermediate, Default::default());
+     s.effects.video_limiter.enabled = true;
+     s.effects.video_limiter.max_percent = 50.0;
+     let (_, floats) = Pipeline::new(p, seq, &s, false).unwrap().frame(0, &m);
+diff --git a/crates/export/src/uncompressed_tests.rs b/crates/export/src/uncompressed_tests.rs
+index 5ab831d8c8d7b4073d0e9289bd63f9833c12a910..416466599e4d030a491d6ddcc5246124fa33e8d9 100644
+--- a/crates/export/src/uncompressed_tests.rs
++++ b/crates/export/src/uncompressed_tests.rs
+@@ -72,12 +72,19 @@ fn settings(layout: UncompressedPixelFormat, path: &str, size: (u32, u32)) -> Ex
+ /// Encode a red row and a blue row through the actual v210 writer.
+ fn encode_v210_rows(w: u32) -> Vec<u8> {
+     let h = 2;
+-    let mut rgb = [1.0f32, 0.0, 0.0].repeat(w as usize);
+-    rgb.extend([0.0, 0.0, 1.0].repeat(w as usize));
+     let s = settings(UncompressedPixelFormat::V210, "", (w, h));
++    let (bytes, pack) = super::convert::row_packer(&s, w).unwrap();
++    let mut rows = vec![0; bytes * 2];
++    for (row, color) in rows.chunks_mut(bytes).zip([[1.0f32, 0.0, 0.0], [0.0, 0.0, 1.0]]) {
++        pack(&color.repeat(w as usize), row);
++    }
+     let mut encoder = super::encoders::uncompressed_factory(s.format, w, h, FrameRate::FPS_24, &s).unwrap().unwrap();
+-    let frame = super::registry::EncoderFrame { width: w, height: h, rgba: &[], hdr: Some(&rgb), index: 0 };
+-    encoder.encode(&frame).unwrap().remove(0).data
++    let mut frame = super::registry::EncoderFrame { width: w, height: h, rgba: &rows, hdr: None, index: 0 };
++    let out = encoder.encode(&frame).unwrap().remove(0).data;
++    let rgba8 = vec![255; w as usize * 2 * 4];
++    frame.rgba = &rgba8;
++    assert!(encoder.encode(&frame).is_err(), "8-bit pixels are not packed rows");
++    out
+ }
+ 
+ #[test]

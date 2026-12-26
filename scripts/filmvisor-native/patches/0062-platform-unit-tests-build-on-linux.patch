@@ -1,0 +1,19 @@
+Filmvisor patch 0062 — tests only: the platform crate's unit tests build on Linux again (broken by 0006).
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+
+
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index c9af43d6072613197e14304e5d229f29e61c1d9f..1929bd9a6631c83d91456f9f16f74de82988ec7f 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -23,6 +23,10 @@
+ 
+ #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
+ 
++// `nvdec/cuvid/vulkan_probe.rs` takes the helpers of the integration tests, which name this crate from outside
++#[cfg(all(test, target_os = "linux"))]
++extern crate self as filmcraft_platform;
++
+ #[cfg(target_os = "macos")]
+ #[allow(unsafe_code)]
+ mod aac_audiotoolbox;

@@ -1,0 +1,33 @@
+Filmvisor patch 0054 — tests only: raw tags at the end of a file, and when 0051's font test can run.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+
+
+diff --git a/crates/media/src/still/system/tests.rs b/crates/media/src/still/system/tests.rs
+index 54b2c291d4de79409fde872a46b3ea22934ee935..d67245d5b64e4290b012fc969f41237bf9f73305 100644
+--- a/crates/media/src/still/system/tests.rs
++++ b/crates/media/src/still/system/tests.rs
+@@ -191,6 +191,13 @@ fn files_that_may_take_long_are_known_before_they_are_read() {
+     let head = &tiff(&[(50706, 1, 0x0401)])[..8];
+     assert!(may_open("a.DNG", head) && !may_open("a.TIF", head) && !may_open("a.png", b"\x89PNG\r\n\x1a\n"));
+     assert!(may_open("a.TIF", b"II*\0\x20\0\0\0\xba\xb0\xac\xbb\0\0\0\0"));
++    // so it is read whole to look at it, as those known by their head are
++    let far = [&b"II*\0"[..], &(HEAD_LEN as u32 + 8).to_le_bytes(), &[0; HEAD_LEN], &tiff(&[(50706, 1, 0x0401)])[8..]].concat();
++    let too_large = |name| {
++        let opened = open_reader_within(name, Arc::new(MemReader(far.clone().into())), &[], &[], 4);
++        opened.is_err_and(|e| e.to_string().contains("too large to read whole here"))
++    };
++    assert!(!sniff(&far[..HEAD_LEN]) && !too_large("a.DNG") && too_large("a.TIF"));
+ }
+ 
+ #[test]
+diff --git a/crates/text/tests/missing_char_font.rs b/crates/text/tests/missing_char_font.rs
+index d386fc4d5d986f320df2325d60e87ac92cb92b49..3e73a268746787c2fa3090ff77962a84f390f00e 100644
+--- a/crates/text/tests/missing_char_font.rs
++++ b/crates/text/tests/missing_char_font.rs
+@@ -1,4 +1,6 @@
+ //! Its own test binary: the hook and the font database are process-global.
++//! The font it reads is bundled in the builds for the other crates' tests, so this runs with `-p filmcraft-text` alone.
++#![cfg(not(feature = "test-faces"))]
+ 
+ use filmcraft_text::fonts::{add_font_data, set_missing_char_hook};
+ use filmcraft_text::{ParagraphStyle, TextStyle, layout};

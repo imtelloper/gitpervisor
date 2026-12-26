@@ -1,0 +1,315 @@
+Figvisor patch 0012 — when the open window doesn't answer, this one ends instead of opening the file twice.
+Base: 8484515 + 0001-0011. Apply with git apply.
+Why: 0006 opened a second window after ten seconds, and the later save of the same file covered the earlier edits.
+- apps/figcraft/src/{single_instance,main,startup,services}.rs: a box after 30 seconds. Only the language is read
+  from the settings, which belong to the other window. On macOS the process ends by itself after a minute.
+  Invitation links go to the open window too.
+- crates/ui-egui: the text, in English and Korean.
+
+diff --git a/apps/figcraft/src/main.rs b/apps/figcraft/src/main.rs
+index d92994842..147775bca 100644
+--- a/apps/figcraft/src/main.rs
++++ b/apps/figcraft/src/main.rs
+@@ -458,14 +458,16 @@ fn main() -> eframe::Result {
+     // Figvisor (patch 0006): one process per settings folder, decided before anything loads. A start
+     // for automation (a control port, confining roots) takes no part: files handed to it would open
+     // confined.
+-    let fresh = match services::config_dir().filter(|_| port.is_none() && roots.is_none()) {
+-        Some(dir) => match single_instance::start(&dir, &args.files, args.join.is_none(), wake(&ctx_slot)) {
+-            single_instance::Start::Run => fresh,
++    if let Some(dir) = services::config_dir().filter(|_| port.is_none() && roots.is_none()) {
++        match single_instance::start(&dir, &args.files, args.join.as_deref(), wake(&ctx_slot)) {
++            single_instance::Start::Run => {}
+             single_instance::Start::Forwarded => return Ok(()),
+-            single_instance::Start::Alone => true,
+-        },
+-        None => fresh,
+-    };
++            single_instance::Start::Unreachable => {
++                startup::not_answering(&dir);
++                return Ok(());
++            }
++        }
++    }
+     let fonts_wake = wake(&ctx_slot);
+     std::thread::spawn(move || {
+         figcraft_text::scan_system_fonts();
+diff --git a/apps/figcraft/src/services.rs b/apps/figcraft/src/services.rs
+index edf5854c4..e2800df0b 100644
+--- a/apps/figcraft/src/services.rs
++++ b/apps/figcraft/src/services.rs
+@@ -178,6 +178,13 @@ impl Desktop {
+     }
+ }
+ 
++/// The interface language the preferences in `dir` name (empty: none) and the system's, with nothing
++/// else of the folder read or put right: another process's window has it.
++pub fn languages(dir: &Path) -> (String, Option<String>) {
++    let kept = read_state(dir).pointer("/prefs/language").and_then(Value::as_str).unwrap_or_default().to_owned();
++    (kept, system_language())
++}
++
+ /// The system's preferred interface languages, most preferred first, comma-separated
+ /// ("nl-NL,de-DE,en-US"): Windows' language list, macOS's AppleLanguages, `LANGUAGE` and the
+ /// locale variables elsewhere. The UI shows the first language in the list that has a catalog.
+diff --git a/apps/figcraft/src/services_tests.rs b/apps/figcraft/src/services_tests.rs
+index a93b7f51c..8d5b5c058 100644
+--- a/apps/figcraft/src/services_tests.rs
++++ b/apps/figcraft/src/services_tests.rs
+@@ -320,3 +320,16 @@ fn links_in_the_interface_open_in_the_browser() {
+     assert!(!eframe.is_empty(), "the app depends on eframe");
+     assert!(eframe.iter().any(|l| l.contains("\"links\"")), "eframe is built with `links`: {eframe:?}");
+ }
++
++/// A start that ends because another window has the folder says so in the kept language, and leaves
++/// that window's library as it is (`Desktop::load_from` puts a damaged one aside).
++#[test]
++fn the_kept_language_is_read_without_touching_the_library() {
++    let dir = root("languages");
++    std::fs::write(dir.join("state.json"), json!({"prefs": {"language": "ko"}}).to_string()).unwrap();
++    std::fs::write(dir.join("projects.json"), "{ half a sav").unwrap();
++    assert_eq!(crate::services::languages(&dir).0, "ko");
++    assert_eq!(std::fs::read_to_string(dir.join("projects.json")).unwrap(), "{ half a sav");
++    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
++    let _ = std::fs::remove_dir_all(&dir);
++}
+diff --git a/apps/figcraft/src/single_instance.rs b/apps/figcraft/src/single_instance.rs
+index 7114abc5b..1a3c6fe07 100644
+--- a/apps/figcraft/src/single_instance.rs
++++ b/apps/figcraft/src/single_instance.rs
+@@ -1,4 +1,4 @@
+-//! Figvisor: one process per settings folder (patch 0006).
++//! Figvisor: one process per settings folder (patches 0006, 0012).
+ //!
+ //! Each start used to be a process of its own (some 850 MB), and a start without files restored the
+ //! last session again, so the same file ended up open in two processes and the one saved last won.
+@@ -9,12 +9,12 @@
+ //! them as files named on its command line and comes to the front. `ok` comes only once a frame has
+ //! taken them ([`ACK_WAIT`]): a first process that never gets to a frame (it starts again on other
+ //! graphics, crashes, or hangs) answers nothing, and the start tries again. A start that can't hand
+-//! them over within [`WAIT`] runs on its own without the last session, so it never reopens the files
+-//! the running one has open, and the files it was given still open.
++//! them over within [`WAIT`] says so and ends: the file it was given may be the very one the first
++//! has open with unsaved changes, and two processes on one file lose whichever is saved first.
+ //!
+ //! Starts with a control port (`--control`, `FIGCRAFT_CONTROL_PORT`) or confining roots (automation
+-//! and tests) take no part. Only files and "come to the front" travel this way: nothing else of the
+-//! control channel.
++//! and tests) take no part. Only files, an invite link and "come to the front" travel this way:
++//! nothing else of the control channel.
+ 
+ use std::fs::File;
+ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+@@ -32,16 +32,16 @@ const LOCK: &str = "instance.lock";
+ const INFO: &str = "instance.json";
+ /// How long a start keeps trying to hand its files over (the first may still be starting up, and
+ /// answers only from its first frame on).
+-const WAIT: Duration = Duration::from_secs(10);
++const WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+ /// The largest message read; more is dropped unread.
+ const MAX_MESSAGE: usize = 64 * 1024;
+ /// How long connecting, sending the message, or reading it whole may take.
+ const IO_TIMEOUT: Duration = Duration::from_secs(2);
+ /// How long the running process waits for a frame to take handed-over files before answering
+-/// nothing (they are taken back, so they never open after the start gave up). Long enough for a
+-/// cold first frame (measured 5 to 7 s on Windows); a process that starts again on other graphics or
+-/// crashes ends the connection at once, so only a hung one costs the whole wait.
+-const ACK_WAIT: Duration = Duration::from_secs(8);
++/// nothing (they are taken back, so they never open after the start gave up). A process that starts
++/// again on other graphics or crashes ends the connection at once, so only a hung one costs the
++/// whole wait.
++const ACK_WAIT: Duration = WAIT;
+ 
+ /// How this start goes on.
+ pub enum Start {
+@@ -49,8 +49,8 @@ pub enum Start {
+     Run,
+     /// The running process took the files: end now.
+     Forwarded,
+-    /// The running process couldn't be reached: start without the last session.
+-    Alone,
++    /// The running process has the folder and didn't take the files: say so and end.
++    Unreachable,
+ }
+ 
+ /// The lock and the listener's switch while this process owns the folder.
+@@ -59,8 +59,8 @@ struct Owner {
+     closed: std::sync::Arc<AtomicBool>,
+ }
+ 
+-/// Files handed over and not yet taken by a frame (any, even with no files, also brings the window
+-/// forward). A frame signals `taken` once it has opened them.
++/// Files (or an invite link) handed over and not yet taken by a frame (any, even with no files,
++/// also brings the window forward). A frame signals `taken` once it has opened them.
+ struct Handover {
+     id: u64,
+     files: Vec<String>,
+@@ -71,11 +71,11 @@ static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
+ static INBOX: Mutex<Vec<Handover>> = Mutex::new(Vec::new());
+ static NEXT_HANDOVER: AtomicU64 = AtomicU64::new(0);
+ 
+-/// Take the settings folder `dir`, or hand `files` to the process that has it. `forward`: whether
+-/// this start's arguments can be handed over at all (an invite link or confining roots can't, so
+-/// such a start runs on its own when another has the folder). `wake` asks the window for a frame.
+-pub fn start(dir: &Path, files: &[String], forward: bool, wake: impl Fn() + Send + 'static) -> Start {
+-    let files = absolute(files);
++/// Take the settings folder `dir`, or hand `files` and the `invite` link to the process that has it.
++/// `wake` asks the window for a frame.
++pub fn start(dir: &Path, files: &[String], invite: Option<&str>, wake: impl Fn() + Send + 'static) -> Start {
++    let mut files = absolute(files);
++    files.extend(invite.map(str::to_owned));
+     let since = Instant::now();
+     loop {
+         match try_lock(dir) {
+@@ -83,15 +83,14 @@ pub fn start(dir: &Path, files: &[String], forward: bool, wake: impl Fn() + Send
+                 own(dir, lock, wake);
+                 return Start::Run;
+             }
+-            Ok(None) if !forward => return Start::Alone,
+             Ok(None) => match read_info(dir).ok_or_else(|| "no instance.json yet".to_owned()).and_then(|(port, token, pid)| send(port, &token, pid, &files)) {
+                 Ok(()) => {
+                     log::info!("single instance: handed {} file(s) to the running process", files.len());
+                     return Start::Forwarded;
+                 }
+                 Err(e) if since.elapsed() >= WAIT => {
+-                    log::warn!("single instance: couldn't reach the running process in {}: {e}; starting on its own", dir.display());
+-                    return Start::Alone;
++                    log::warn!("single instance: couldn't reach the running process in {}: {e}", dir.display());
++                    return Start::Unreachable;
+                 }
+                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
+             },
+@@ -117,8 +116,8 @@ fn inbox() -> std::sync::MutexGuard<'static, Vec<Handover>> {
+     INBOX.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+ }
+ 
+-/// Open the files handed over since the last frame, as files named on the command line open, and
+-/// bring the main window forward.
++/// Open the files handed over since the last frame, as files named on the command line open (an
++/// invite link opens the Join dialog), and bring the main window forward.
+ pub fn poll(fig: &mut FigApp, ctx: &egui::Context) {
+     let handovers = std::mem::take(&mut *inbox());
+     if handovers.is_empty() {
+@@ -126,7 +125,9 @@ pub fn poll(fig: &mut FigApp, ctx: &egui::Context) {
+     }
+     for handover in handovers {
+         for path in handover.files {
+-            if fig.run_user("file.open", json!({"path": path})).is_some() {
++            if crate::args::is_invite(&path) {
++                figcraft_ui_egui::live::open_invite(fig, &path);
++            } else if fig.run_user("file.open", json!({"path": path})).is_some() {
+                 fig.ui.home = false;
+             }
+         }
+@@ -150,7 +151,7 @@ fn try_lock(dir: &Path) -> std::io::Result<Option<File>> {
+ }
+ 
+ /// Keep `lock` and serve the folder's port. Without a port or token the lock is still kept: other
+-/// starts then run on their own after [`WAIT`], as when this process can't be reached.
++/// starts then end after [`WAIT`], as when this process doesn't answer.
+ fn own(dir: &Path, lock: File, wake: impl Fn() + Send + 'static) {
+     let closed = std::sync::Arc::new(AtomicBool::new(false));
+     *OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Owner { _lock: lock, closed: closed.clone() });
+@@ -177,7 +178,7 @@ fn serve(listener: &TcpListener, token: &str, closed: &AtomicBool, wake: &dyn Fn
+         let id = NEXT_HANDOVER.fetch_add(1, Ordering::Relaxed);
+         let answer = std::thread::Builder::new().name("single-instance-answer".into()).spawn(move || {
+             if was_taken(id, &done) {
+-                // The start gave up meanwhile: it tries again, or runs on its own.
++                // The start may have given up meanwhile.
+                 let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                 let _ = (&stream).write_all(b"ok\n");
+             }
+@@ -308,6 +309,18 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ 
++    #[test]
++    fn a_start_that_cannot_reach_the_running_one_ends_instead_of_opening_the_file_twice() {
++        let dir = temp("unreachable");
++        // It holds the folder and answers nothing.
++        let running = try_lock(&dir).unwrap();
++        for invite in [None, Some("figcraft://join?x")] {
++            assert!(matches!(start(&dir, &["/x/A.figcraft".into()], invite, || ()), Start::Unreachable), "{invite:?}");
++        }
++        drop(running);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+     /// The only test that touches the process-wide inbox.
+     #[test]
+     fn files_travel_over_loopback_only_with_the_token_and_ok_waits_for_a_frame() {
+diff --git a/apps/figcraft/src/startup.rs b/apps/figcraft/src/startup.rs
+index bfe3168cb..c45844d6e 100644
+--- a/apps/figcraft/src/startup.rs
++++ b/apps/figcraft/src/startup.rs
+@@ -1,4 +1,4 @@
+-//! When the window can't open.
++//! When the window can't open, or another process's window should have taken the files.
+ //!
+ //! Release builds on Windows have no console, so an error from `eframe::run_native` (no usable
+ //! graphics adapter, a surface or device the driver refuses) went to a standard error nobody sees
+@@ -26,3 +26,24 @@ pub fn failed(error: &eframe::Error, quiet: bool, tried: Option<&str>) {
+         .set_buttons(rfd::MessageButtons::Ok)
+         .show();
+ }
++
++/// Figvisor (patch 0012): the window that is already open didn't take this start's files
++/// ([`crate::single_instance`]). Said in the language the preferences in `dir` (or the system) name,
++/// as none is set this early.
++pub fn not_answering(dir: &std::path::Path) {
++    let (kept, system) = crate::services::languages(dir);
++    figcraft_ui_egui::i18n::set(&kept, system.as_deref());
++    // A box before the event loop may never show on macOS (`refusal_dialog` in main.rs): it is given
++    // a minute, so no process stays behind waiting for an answer nobody can give.
++    #[cfg(target_os = "macos")]
++    std::thread::spawn(|| {
++        std::thread::sleep(std::time::Duration::from_secs(60));
++        std::process::exit(0);
++    });
++    let _ = rfd::MessageDialog::new()
++        .set_level(rfd::MessageLevel::Warning)
++        .set_title(figcraft_ui_egui::channel::name())
++        .set_description(figcraft_ui_egui::dialogs::not_answering())
++        .set_buttons(rfd::MessageButtons::Ok)
++        .show();
++}
+diff --git a/crates/ui-egui/locales/en.toml b/crates/ui-egui/locales/en.toml
+index 72d947bf1..d24fc7ae1 100644
+--- a/crates/ui-egui/locales/en.toml
++++ b/crates/ui-egui/locales/en.toml
+@@ -1173,6 +1173,7 @@ name = "English"
+ "Your rating:" = "Your rating:"
+ "FigCraft couldn't open its window: {error}" = "Figvisor couldn't open its window: {error}"
+ "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "Figvisor doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged."
++"Figvisor is already open, but its window isn't answering right now. Open the file in that window, or close it and try again." = "Figvisor is already open, but its window isn't answering right now. Open the file in that window, or close it and try again."
+ "FigCraft stopped because of an internal error." = "Figvisor stopped because of an internal error."
+ "File located: it keeps its folder and favorite" = "File located: it keeps its folder and favorite"
+ "File" = "File"
+diff --git a/crates/ui-egui/locales/ko.toml b/crates/ui-egui/locales/ko.toml
+index 68dd044ae..4abac2015 100644
+--- a/crates/ui-egui/locales/ko.toml
++++ b/crates/ui-egui/locales/ko.toml
+@@ -715,6 +715,7 @@ status = "draft — needs native review"
+ "Fetching from the server…" = "서버에서 가져오는 중…"
+ "FigCraft couldn't open its window: {error}" = "Figvisor 창을 열 수 없음: {error}"
+ "FigCraft doesn't support every feature of these files yet. The notes list what was left out or changed in the imported copy; the original file is unchanged." = "Figvisor는 아직 이 파일의 모든 기능을 지원하지 않습니다. 참고 사항에는 가져온 사본에서 빠지거나 바뀐 내용이 나와 있으며, 원본 파일은 바뀌지 않습니다."
++"Figvisor is already open, but its window isn't answering right now. Open the file in that window, or close it and try again." = "Figvisor가 이미 열려 있지만 그 창이 지금은 응답하지 않습니다. 그 창에서 파일을 열거나, 창을 닫고 다시 시도하세요."
+ "FigCraft stopped because of an internal error." = "내부 오류로 Figvisor가 중지됨."
+ "File" = "파일"
+ "File ID copied" = "파일 ID 복사됨"
+diff --git a/crates/ui-egui/src/dialogs.rs b/crates/ui-egui/src/dialogs.rs
+index 59ac2a554..b22ece9b6 100644
+--- a/crates/ui-egui/src/dialogs.rs
++++ b/crates/ui-egui/src/dialogs.rs
+@@ -86,6 +86,11 @@ figvisor.exe",
+     )
+ }
+ 
++/// What a second start says when the window already open didn't take its files.
++pub fn not_answering() -> String {
++    tr("Figvisor is already open, but its window isn't answering right now. Open the file in that window, or close it and try again.").to_string()
++}
++
+ /// A dialog window, centred.
+ pub(crate) fn window<'a>(title: &'a str, ctx: &Context) -> egui::Window<'a> {
+     floating(title, ctx).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))

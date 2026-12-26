@@ -1,0 +1,261 @@
+Filmvisor patch 0061 — DPX pictures deeper than 8 bits are not cut to 8.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+- media: they take 0053's path.
+
+diff --git a/crates/codecs/tests/it/media_oracle.rs b/crates/codecs/tests/it/media_oracle.rs
+index cad6a44067649f3ed2292f128fef2ad5f7eeae0c..b5f69ac293fd6ec30ca6ebce092d50d145abae8e 100644
+--- a/crates/codecs/tests/it/media_oracle.rs
++++ b/crates/codecs/tests/it/media_oracle.rs
+@@ -55,11 +55,9 @@ fn open_sequence(d: &Path, ext: &str) -> ImageSequenceSource {
+     ImageSequenceSource::new("img_0001", sequence_frames(&n, &names), FrameRate::FPS_25, loader()).unwrap()
+ }
+ 
++/// The picture as shown: stills of more than 8 bits a channel are Y'CbCr frames of 16.
+ fn rgba(f: &filmcraft_frame::VideoFrame) -> Vec<u8> {
+-    match &f.data {
+-        filmcraft_frame::PixelData::Rgba8(p) => p.to_vec(),
+-        _ => panic!("still frames are RGBA"),
+-    }
++    f.to_rgba8()
+ }
+ 
+ fn check(ff: &Path, ext: &str, codec_args: &[&str], tol: u8) {
+@@ -143,12 +141,14 @@ fn still_matches(ff: &Path, ext: &str, pix_fmt: &str, extra: &[&str], tol: u8) {
+     let v = src.info().video.as_ref().unwrap();
+     assert_eq!((v.width, v.height), (95, 63), "{name}");
+     let ours = rgba(&src.video_frame(FrameRequest::full(filmcraft_time::Tick(0))).unwrap());
+-    // deeper than 8 bits: ffmpeg's 16-bit decode, rounded to 8 bits (its own 8-bit conversion dithers)
++    // deeper than 8 bits: ffmpeg's 16-bit decode, rounded to 8 bits (its own 8-bit conversion dithers);
++    // what a transparent pixel hides is not shown
+     let want: Vec<u8> = if tol == 0 {
+         ffmpeg_out(ff, &["-i", f.to_str().unwrap(), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+     } else {
+         let wide = ffmpeg_out(ff, &["-i", f.to_str().unwrap(), "-f", "rawvideo", "-pix_fmt", "rgba64le", "-"]);
+-        wide.as_chunks::<2>().0.iter().map(|c| ((u32::from(u16::from_le_bytes(*c)) * 255 + 32767) / 65535) as u8).collect()
++        let to8 = |c: &[u8; 2]| ((u32::from(u16::from_le_bytes(*c)) * 255 + 32767) / 65535) as u8;
++        wide.as_chunks::<8>().0.iter().flat_map(|p| if p[6..] == [0, 0] { [0; 4] } else { [0, 2, 4, 6].map(|i| to8(&[p[i], p[i + 1]])) }).collect()
+     };
+     // ffmpeg widens a 5-bit channel by repeating its top bits; craft-tga scales it as c * 255 / 31,
+     // as Pillow does, so the expected colour is ffmpeg's 5-bit value scaled that way.
+diff --git a/crates/media/src/dpx.rs b/crates/media/src/dpx.rs
+index 50c69565409e8554939cd3899457b511223e71ea..81e6ef02eaac5f77ec63fb8713614b0a62dbf123 100644
+--- a/crates/media/src/dpx.rs
++++ b/crates/media/src/dpx.rs
+@@ -1,11 +1,11 @@
+ //! DPX (`.dpx`) stills: craft-dpx (SMPTE ST 268) reads the header and the code values; FilmCraft
+-//! turns them into RGBA8 for the still pipeline.
++//! turns them into RGBA for the still pipeline, 16 bits a channel ([`deep`]) where the file has more than 8.
+ //!
+ //! The first image element is decoded: luma, RGB, RGBA, ABGR, or Y'CbCr (CbYCrY 4:2:2, CbYACrYA
+ //! 4:2:2:4, CbYCr 4:4:4, CbYCrA 4:4:4:4), 8, 10, 12 or 16 bits per component, big-endian (`SDPX`) or
+ //! little-endian (`XPDS`) files, every packing craft-dpx reads. Orientations 0–3 (either scan
+-//! direction, either line order) are honoured. RGB and luma code values map linearly onto 8 bits
+-//! (full range); a logarithmic (printing density) transfer is shown as stored, without a film-log
++//! direction, either line order) are honoured. RGB and luma code values map linearly onto the full
++//! range; a logarithmic (printing density) transfer is shown as stored, without a film-log
+ //! conversion. Y'CbCr is converted with the matrix the colorimetric field names (BT.709, or BT.601
+ //! for the 601 and composite video codes; by picture size when unspecified), in video range unless
+ //! the reference low / high data codes span the whole code range; 4:2:2 chroma is shared by the two
+@@ -16,9 +16,11 @@
+ 
+ use craft_dpx::{Error, Layout, Limits};
+ use filmcraft_color::{Matrix, Range, normalize_c, normalize_y, ycbcr_to_rgb};
++use filmcraft_frame::VideoFrame;
+ use image::metadata::Orientation;
+ 
+-use crate::{MediaError, Result, still::Raster};
++use crate::still::{self, Raster};
++use crate::{MediaError, Result};
+ 
+ fn err(name: &str, what: &str) -> MediaError {
+     MediaError::Decode(format!("{name}: DPX: {what}"))
+@@ -61,15 +63,16 @@ impl Components {
+         }
+     }
+ 
+-    /// RGBA8 of pixel `x` from the component values of its scan line (`bits` per value).
+-    fn pixel(self, line: &[u16], x: usize, bits: u32) -> [u8; 4] {
++    /// RGBA of pixel `x`, with full scale at `white`, from the component values of its scan line (`bits`
++    /// per value).
++    fn pixel(self, line: &[u16], x: usize, bits: u32, white: u16) -> [u16; 4] {
+         let max = (1u32 << bits) - 1;
+-        let to8 = |v: u32| ((v.min(max) * 255 + max / 2) / max) as u8;
++        let scaled = |v: u32| ((v.min(max) * u32::from(white) + max / 2) / max) as u16;
+         let get = |i: usize| line.get(i).map(|&v| u32::from(v));
+         match self {
+             Components::Rgb { n, map } => map.map(|slot| match slot {
+-                Some(i) => get(x * n + i).map_or(0, to8),
+-                None => 255,
++                Some(i) => get(x * n + i).map_or(0, scaled),
++                None => white,
+             }),
+             Components::YCbCr { n, sub, alpha, matrix, range } => {
+                 let base = x * n;
+@@ -83,8 +86,8 @@ impl Components {
+                 let mid = 1u32 << (bits - 1);
+                 let y = normalize_y(get(base + 1).unwrap_or(0), bits, range);
+                 let rgb = ycbcr_to_rgb(y, normalize_c(cb.unwrap_or(mid), bits, range), normalize_c(cr.unwrap_or(mid), bits, range), matrix);
+-                let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+-                let a = if alpha { get(base + n - 1).map_or(0, to8) } else { 255 };
++                let c = |v: f32| (v.clamp(0.0, 1.0) * f32::from(white)).round() as u16;
++                let a = if alpha { get(base + n - 1).map_or(0, scaled) } else { white };
+                 [c(rgb[0]), c(rgb[1]), c(rgb[2]), a]
+             }
+         }
+@@ -101,6 +104,22 @@ pub fn geometry(bytes: &[u8]) -> Option<(u32, u32, Orientation)> {
+ 
+ /// Decode the first image element of a DPX file to straight-alpha RGBA8, top row first.
+ pub fn decode(name: &str, bytes: &[u8]) -> Result<Raster> {
++    let (width, height, pixels, has_alpha) = read(name, bytes, 255)?;
++    let rgba = pixels.as_flattened().iter().map(|&v| v as u8).collect();
++    Ok(Raster { width, height, rgba, has_alpha, orientation: Orientation::NoTransforms })
++}
++
++/// A DPX file of more than 8 bits a component with all of them; None of any other file.
++pub(crate) fn deep(name: &str, bytes: &[u8]) -> Option<Result<(VideoFrame, bool, Orientation)>> {
++    if craft_dpx::probe(bytes, &Limits::default()).ok()?.bits <= 8 {
++        return None;
++    }
++    Some(read(name, bytes, u16::MAX).map(|(w, h, pixels, alpha)| (still::deep_frame(w, h, &pixels, alpha), alpha, Orientation::NoTransforms)))
++}
++
++/// The size, the straight-alpha RGBA pixels with full scale at `white`, top row first, and whether any is
++/// transparent.
++fn read(name: &str, bytes: &[u8], white: u16) -> Result<(u32, u32, Vec<[u16; 4]>, bool)> {
+     if !sniff(bytes) {
+         return Err(err(name, "not a DPX file"));
+     }
+@@ -130,24 +149,24 @@ pub fn decode(name: &str, bytes: &[u8]) -> Result<Raster> {
+     let per_line = w * info.layout.components();
+     let bits = u32::from(info.bits);
+     let pixels = w.checked_mul(h).ok_or_else(|| err(name, "picture too large"))?;
+-    let mut rgba = vec![0u8; pixels * 4];
++    let mut rgba = vec![[0u16; 4]; pixels];
+     for (y, line) in frame.codes.chunks_exact(per_line.max(1)).take(h).enumerate() {
+         let dy = if flip_y { h - 1 - y } else { y };
+         for x in 0..w {
+             let dx = if flip_x { w - 1 - x } else { x };
+-            let o = (dy * w + dx) * 4;
+-            if let Some(px) = rgba.get_mut(o..o + 4) {
+-                px.copy_from_slice(&components.pixel(line, x, bits));
++            if let Some(px) = rgba.get_mut(dy * w + dx) {
++                *px = components.pixel(line, x, bits, white);
+             }
+         }
+     }
+-    let has_alpha = components.has_alpha() && rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+-    Ok(Raster { width: info.width, height: info.height, rgba, has_alpha, orientation: Orientation::NoTransforms })
++    let has_alpha = components.has_alpha() && rgba.iter().any(|p| p[3] != white);
++    Ok((info.width, info.height, rgba, has_alpha))
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::MediaSource;
+ 
+     /// First image element of the image information header.
+     const ELEMENT: usize = 780;
+@@ -198,6 +217,23 @@ mod tests {
+         assert_eq!(r.rgba, [255, 0, 128, 255, 1, 254, 0, 255]);
+     }
+ 
++    /// Every code of a 10-bit file is still one of its own in the still and in the sequence, and an 8-bit
++    /// file goes on as before.
++    #[test]
++    fn ten_bit_codes_stay_apart() {
++        let data: Vec<u8> = (0..1024u32).flat_map(|v| ((v << 22) | (v << 12) | (v << 2)).to_be_bytes()).collect();
++        let f = file(true, 1024, 1, Element { descriptor: 50, bits: 10, packing: 1 }, 0, &data);
++        let still = still::StillSource::decode("a.dpx", &f).unwrap();
++        let shown = still.video_frame(crate::FrameRequest::full(filmcraft_time::Tick::ZERO)).unwrap();
++        let (played, _, format, _) = crate::sequence::decode_frame("a.dpx", &f).unwrap();
++        for (frame, format) in [(&*shown, &still.info().video.as_ref().unwrap().pixel_format), (&played, &format)] {
++            let filmcraft_frame::PixelData::Yuv16 { planes, bits: 16, .. } = &frame.data else { panic!("{}", frame.format_label()) };
++            assert!(planes[0].windows(2).all(|p| p[0] < p[1]), "each code brighter than the one before");
++            assert_eq!((planes[0][0], planes[0][1023], format.as_str()), (0, u16::MAX, "RGB 16-bit"));
++        }
++        assert!(deep("a.dpx", &file(true, 1, 1, Element { descriptor: 50, bits: 8, packing: 0 }, 0, &[0; 4])).is_none());
++    }
++
+     #[test]
+     fn rgba_components_roll_across_ten_bit_words() {
+         // 2 RGBA pixels = 8 components = 3 words; the last word is half empty
+diff --git a/crates/media/src/still.rs b/crates/media/src/still.rs
+index 85bc5c0adfe69d1eb10e6bef3a298d34f594eb64..5b076c988e1bf84a75add3e3d4cd521a21e8a983 100644
+--- a/crates/media/src/still.rs
++++ b/crates/media/src/still.rs
+@@ -99,12 +99,14 @@ fn decode_own(name: &str, bytes: &[u8]) -> Result<Raster> {
+     Ok(Raster { width, height, rgba: rgba.into_raw(), has_alpha, orientation })
+ }
+ 
+-/// The picture of a PNG or TIFF with 16 bits a channel, upright and with straight alpha, with whether it has any and how it was
+-/// turned; None of any other file. Its planes are Y'CbCr, as those of the movies above 8 bits are, which every stage that draws,
+-/// colours and exports takes; at 16 bits no RGB code moves by more than two.
++/// The picture of a PNG or TIFF with 16 bits a channel, or of a DPX with more than 8, upright and with straight alpha, with whether
++/// it has any and how it was turned; None of any other file.
+ pub(crate) fn deep(name: &str, bytes: &[u8]) -> Option<Result<(VideoFrame, bool, Orientation)>> {
+     use image::ColorType::{L16, La16, Rgb16, Rgba16};
+     let ours = bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
++    if crate::dpx::sniff(bytes) {
++        return crate::dpx::deep(name, bytes);
++    }
+     if !ours || pcraft::sniff(name, bytes) || ycbcr_tiff::sniff(bytes) || system::sniff(bytes) {
+         return None;
+     }
+@@ -119,23 +121,29 @@ pub(crate) fn deep(name: &str, bytes: &[u8]) -> Option<Result<(VideoFrame, bool,
+         let has_alpha = img.color().has_alpha();
+         img.apply_orientation(orientation);
+         let rgba = img.into_rgba16();
+-        let ((w, h), color) = (rgba.dimensions(), filmcraft_color::ColorInfo::SRGB_FULL);
+-        let code = |v: f32| (v * 65535.0).round().clamp(0.0, 65535.0) as u16;
+-        let ycbcr = |p: &[u16; 4]| {
+-            let [r, g, b] = [p[0], p[1], p[2]].map(|v| f32::from(v) / 65535.0);
+-            let [y, cb, cr] = filmcraft_color::rgb_to_ycbcr(r, g, b, color.matrix);
+-            [code(y), code(cb + 32768.0 / 65535.0), code(cr + 32768.0 / 65535.0)]
+-        };
+-        let pixels = rgba.as_raw().as_chunks::<4>().0;
+-        let mut planes = [(); 3].map(|()| vec![0u16; pixels.len()]);
+-        let [y, cb, cr] = &mut planes;
+-        y.par_iter_mut().zip(cb.par_iter_mut()).zip(cr).zip(pixels).for_each(|(((y, cb), cr), p)| [*y, *cb, *cr] = ycbcr(p));
+-        let alpha = has_alpha.then(|| Arc::new(pixels.par_iter().map(|p| p[3]).collect()));
+-        let data = PixelData::Yuv16 { planes: planes.map(Arc::new), chroma: Chroma::C444, bits: 16, alpha };
+-        Ok((VideoFrame { width: w, height: h, data, color, par: (1, 1), pts: Tick::ZERO }, has_alpha, orientation))
++        let (w, h) = rgba.dimensions();
++        Ok((deep_frame(w, h, rgba.as_raw().as_chunks::<4>().0, has_alpha), has_alpha, orientation))
+     }))
+ }
+ 
++/// A frame of 16-bit R'G'B'A pixels. Its planes are Y'CbCr, as those of the movies above 8 bits are, which every stage that draws,
++/// colours and exports takes; at 16 bits no RGB code moves by more than two.
++pub(crate) fn deep_frame(width: u32, height: u32, pixels: &[[u16; 4]], has_alpha: bool) -> VideoFrame {
++    let color = filmcraft_color::ColorInfo::SRGB_FULL;
++    let code = |v: f32| (v * 65535.0).round().clamp(0.0, 65535.0) as u16;
++    let ycbcr = |p: &[u16; 4]| {
++        let [r, g, b] = [p[0], p[1], p[2]].map(|v| f32::from(v) / 65535.0);
++        let [y, cb, cr] = filmcraft_color::rgb_to_ycbcr(r, g, b, color.matrix);
++        [code(y), code(cb + 32768.0 / 65535.0), code(cr + 32768.0 / 65535.0)]
++    };
++    let mut planes = [(); 3].map(|()| vec![0u16; pixels.len()]);
++    let [y, cb, cr] = &mut planes;
++    y.par_iter_mut().zip(cb.par_iter_mut()).zip(cr).zip(pixels).for_each(|(((y, cb), cr), p)| [*y, *cb, *cr] = ycbcr(p));
++    let alpha = has_alpha.then(|| Arc::new(pixels.par_iter().map(|p| p[3]).collect()));
++    let data = PixelData::Yuv16 { planes: planes.map(Arc::new), chroma: Chroma::C444, bits: 16, alpha };
++    VideoFrame { width, height, data, color, par: (1, 1), pts: Tick::ZERO }
++}
++
+ /// Most pixels a decoded still may have: 1 GiB of RGBA, as the other raster decoders allow. The
+ /// image crate's own allocation limit covers the native decode only, not the RGBA copy made after it.
+ const MAX_PIXELS: u64 = 1 << 28;
+diff --git a/docs/gaps.md b/docs/gaps.md
+index 2faab16742ee3e5014e1c177af107701f1d592e0..0be56392aa137e36b345adb288be38a6859b9079 100644
+--- a/docs/gaps.md
++++ b/docs/gaps.md
+@@ -235,7 +235,7 @@ platforms** G4, G9, G17; **performance** G16; **ecosystem** G11; **measurement**
+   #1065); stills: PSD layers (Merged Layers, Individual Layers, layers as a sequence) and PSB / CMYK / Lab / indexed / 32-bit / ZIP-compressed documents, EXR beyond scan-line RLE / ZIP / PXR24 (PIZ, B44, DWA,
+   tiled, multi-part, deep), HEIF / HEIC,
+   AI / EPS, and the rarer DPX layout, run-length encoding (Targa and DPX stills and sequences import
+-  since #821, packed 10/12-bit and Y'CbCr DPX since #841, deeper than 8 bits kept at 8); transparent
++  since #821, packed 10/12-bit and Y'CbCr DPX since #841); transparent
+   video (#402); Sony start timecode in `rtmd` (#460); stereo 3D flag (#500); MKV multi-audio (#601);
+   EXIF Orientation on DNG stills (the export image overlay, which may be a PNG, JPEG, WebP, TIFF,
+   GIF or BMP, applies the one a PNG, JPEG, WebP or TIFF carries, except a WebP or PNG whose EXIF

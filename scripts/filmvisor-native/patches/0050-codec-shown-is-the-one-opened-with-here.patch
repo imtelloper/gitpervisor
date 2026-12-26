@@ -1,0 +1,126 @@
+Filmvisor patch 0050 — what a photo lacks is told as this computer opened it, not as the project says.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: a project from another computer said the wrong thing.
+
+diff --git a/crates/engine/src/panels.rs b/crates/engine/src/panels.rs
+index 4a4067d21bf0b46cec77e3c16e28f82fa8c55568..d07ef19f13055335fdf86a1f4c78eac03a16222b 100644
+--- a/crates/engine/src/panels.rs
++++ b/crates/engine/src/panels.rs
+@@ -288,10 +288,30 @@ fn format_bytes(b: u64) -> String {
+     }
+ }
+ 
++/// [`metadata_fields`] of an item of the open project, with the codec it has here ([`Session::video_codec`]).
++pub fn metadata_of(s: &Session, id: ItemId, translate: impl Fn(&'static str) -> String) -> Vec<Field> {
++    let mut fields = metadata_fields(&s.project, id, translate);
++    if let (Some(codec), Some(field)) = (s.video_codec(id), fields.iter_mut().find(|f| f.id == "Video Codec")) {
++        field.value = codec;
++    }
++    fields
++}
++
++impl Session {
++    /// The codec of an item's picture as its file opened here, once it has. The project records how it opened where it was
++    /// imported: a raw photo that opened whole there can show only its camera's preview here, or the other way round.
++    pub fn video_codec(&self, id: ItemId) -> Option<String> {
++        let (item, media, _) = self.project.resolve_media(id)?;
++        let recorded = media.info.video.as_ref()?;
++        let opened = self.media.cached(item);
++        Some(opened.as_ref().and_then(|src| src.info().video.as_ref()).unwrap_or(recorded).codec.clone())
++    }
++}
++
+ fn metadata_get(s: &mut Session, p: &Value) -> Result<Value> {
+     let id = metadata_target(s, p).ok_or_else(|| bad("metadata.get", "no item: pass `item` or `clip`, or select one"))?;
+     let it = s.project.item(id).ok_or_else(|| bad("metadata.get", "no such item"))?;
+-    let fields = metadata_fields(&s.project, id, String::from);
++    let fields = metadata_of(s, id, String::from);
+     Ok(json!({"item": id.0, "name": it.name, "fields": fields, "metadata": it.metadata}))
+ }
+ 
+diff --git a/crates/engine/src/project_tools.rs b/crates/engine/src/project_tools.rs
+index deecfd2fd2f2d66f59a03b5c21359a02c3e22e45..c9cd0013d2893be30dbdefbbd05694830c46f84f 100644
+--- a/crates/engine/src/project_tools.rs
++++ b/crates/engine/src/project_tools.rs
+@@ -933,6 +933,9 @@ fn media_properties(s: &mut Session, p: &Value) -> Result<Value> {
+         let mut v = info_json(&name, file_path(m), &m.info);
+         v["item"] = json!(id.0);
+         v["offline"] = json!(m.offline || s.media.offline_status(mid).is_some());
++        if let Some(codec) = s.video_codec(id) {
++            v["video"]["codec"] = json!(codec);
++        }
+         out.push(v);
+     }
+     if out.is_empty() {
+diff --git a/crates/ui-egui/src/panels/info.rs b/crates/ui-egui/src/panels/info.rs
+index 277512198de66a558894666877e7e5f1fd7eb11e..17bb14c7622f01441a811b7d696154bf925265a4 100644
+--- a/crates/ui-egui/src/panels/info.rs
++++ b/crates/ui-egui/src/panels/info.rs
+@@ -60,7 +60,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+                                         video.par.0 as f32 / video.par.1 as f32
+                                     ),
+                                 );
+-                                line(ui, tl!("Codec"), crate::app::photos::translated(video.codec.clone()));
++                                let codec = app.session.video_codec(item.id).unwrap_or_default();
++                                line(ui, tl!("Codec"), crate::app::photos::translated(codec));
+                                 if let Some(dv) = &video.dolby_vision {
+                                     has_dolby = true;
+                                     line(ui, crate::i18n::t(filmcraft_engine::dolby_vision::CAPTION), dv.label(|base| crate::i18n::t(base).to_owned()));
+diff --git a/crates/ui-egui/src/panels/info_dialogs.rs b/crates/ui-egui/src/panels/info_dialogs.rs
+index 8be77ef9effc9092954da369794f44334f26cbc5..d2d6d2f6fe1e536db053732b61290669e572f2c8 100644
+--- a/crates/ui-egui/src/panels/info_dialogs.rs
++++ b/crates/ui-egui/src/panels/info_dialogs.rs
+@@ -104,7 +104,7 @@ pub(crate) fn open_properties(app: &mut FilmcraftApp, ctx: &egui::Context, info:
+                 "video",
+                 format!(
+                     "{} · {} x {} ({}) · {} fps · {}",
+-                    string(&video["codec"]),
++                    crate::app::photos::translated(string(&video["codec"])),
+                     video["width"],
+                     video["height"],
+                     string(&video["pixelAspectRatio"]),
+diff --git a/crates/ui-egui/src/panels/metadata.rs b/crates/ui-egui/src/panels/metadata.rs
+index e44da23b904a05bebfa418e6a0594fef41e5423e..248a0089503149025b47139616371253bbebaf7d 100644
+--- a/crates/ui-egui/src/panels/metadata.rs
++++ b/crates/ui-egui/src/panels/metadata.rs
+@@ -14,7 +14,7 @@ use craft::ui::patterns::panels::Inspector;
+ use craft::ui::pickers::Select;
+ use craft::ui::sections::Section;
+ use craft::ui::text::{SelectableText, TextField};
+-use filmcraft_engine::panels::metadata_fields;
++use filmcraft_engine::panels::metadata_of;
+ use filmcraft_project::{ItemId, Label};
+ use serde_json::json;
+ 
+@@ -62,7 +62,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect)
+         let name = app.session.project.item(item).map(|i| i.name.clone()).unwrap_or_default();
+         inspector = inspector.target(item.0).header(tlf!("Clip: {name}", name));
+     }
+-    let fields = item.map(|item| metadata_fields(&app.session.project, item, |name| crate::i18n::t(name).to_owned())).unwrap_or_default();
++    let fields = item.map(|item| metadata_of(&app.session, item, |name| crate::i18n::t(name).to_owned())).unwrap_or_default();
+     let prefs = &app.session.prefs.labels;
+     let mut commit = None;
+     inspector.show(ui, |ui, _| {
+@@ -110,7 +110,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: egui::Rect)
+                                     }
+                                 }
+                             } else {
+-                                SelectableText::new(label.clone(), &f.value).elide(Elide::End).field_inset().show(ui);
++                                SelectableText::new(label.clone(), &crate::app::photos::translated(f.value.clone())).elide(Elide::End).field_inset().show(ui);
+                             }
+                         });
+                     }
+diff --git a/crates/ui-egui/src/panels/project_views.rs b/crates/ui-egui/src/panels/project_views.rs
+index a5ed65cac98ee08d1b5d35693a60e955e536a6ba..13bbb43c612f99e1a91e1abce87e325369a0c3f9 100644
+--- a/crates/ui-egui/src/panels/project_views.rs
++++ b/crates/ui-egui/src/panels/project_views.rs
+@@ -161,6 +161,9 @@ impl BinModel<ProjectKey> for FilmBins<'_> {
+         if name == "Label" {
+             return super::labels::name(&self.app.session.prefs.labels, item.label, item.custom_label_color).as_str().to_owned();
+         }
++        if name == "Video Codec" {
++            return self.app.session.video_codec(item.id).map(crate::app::photos::translated).unwrap_or_default();
++        }
+         let value = pp::cell(&self.app.session.project, item, name).0;
+         if matches!(name, "Media Type" | "Proxy") { I18N.t(lang(), &value).to_owned() } else { value }
+     }

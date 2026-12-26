@@ -45,7 +45,8 @@ craft-libs(MIT OR Apache-2.0)에서 옮긴 것이다. 0013 의 `vendor/ac3`(`fil
 - H.264 · HEVC · VP8 · VP9 · AV1 · AAC 를 푸는 코드 · 만드는 코드(0006). OS 와 드라이버에 넘기려고 머리 정보(해상도 · 화면 순서 · 참조 목록)만
   읽는다.
 - ProRes · DNxHD/HR · APV · MPEG-1/2 비디오 인코더 · AC-3 인코더 · E-AC-3 · Opus · MPEG-TS/PS(0006, 0013).
-- 무압축 · RLE · ZIPS · ZIP 이 아닌 OpenEXR 압축과 EXR 쓰기, 카메라 RAW · AVIF · HEIF · JPEG XL(0007). HEIC · AVIF · 카메라 RAW 사진은 운영체제의 디코더가 연다(0014, 디코더는
+- 무압축 · RLE · ZIPS · ZIP 이 아닌 OpenEXR 압축과 EXR 쓰기, 카메라 RAW · AVIF · HEIF · JPEG XL(0007). 운영체제가 열지 못하는 HEIC · AVIF(0046)와 OpenEXR 의 다른 압축(0041)은 사용자가 따로 받은 FFmpeg 가 연다. FFmpeg 는 싣지 않는다.
+  HEIC · AVIF · 카메라 RAW 사진은 운영체제의 디코더가 연다(0014, 디코더는
   싣지 않는다). `craft-develop-model` 은 이름과 달리 보정 설정의 자료형뿐이라(푸는
   코드 · CC BY 표 없음, MIT OR Apache-2.0) 남는다.
 

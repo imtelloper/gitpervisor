@@ -1,0 +1,265 @@
+Filmvisor patch 0040 — an MXF file whose picture nothing can read is imported as its sound.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: with FFmpeg present it was refused, and a project made without FFmpeg showed it offline.
+- engine/src/{ffmpeg_bridge,commands,media_pool}.rs.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 11e5bd586b528c6f94338510e5c81262f391f661..ddfe8b494a6f381478e85a8cc7595ac74d6ef968 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1103,10 +1103,12 @@ pub fn import_bytes(s: &mut Session, path: &str, bytes: std::sync::Arc<[u8]>, bi
+ }
+ 
+ /// Import a media file through the host's random-access reader ([`crate::Services::reader`]):
+-/// only the container index is read now (web `Blob`s are never copied whole for containers).
+-pub fn import_streamed(s: &mut Session, path: &str, bin: Option<filmcraft_project::BinId>) -> Result<ItemId> {
++/// only the container index is read now (web `Blob`s are never copied whole for containers). With `whole`, a file of which the
++/// sound alone opens, beside a picture, is refused.
++pub fn import_streamed(s: &mut Session, path: &str, bin: Option<filmcraft_project::BinId>, whole: bool) -> Result<ItemId> {
+     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+     let (src, record) = s.media.open_file_recorded(path, &*s.services, crate::media_pool::Identify::Required)?;
++    let src = if whole { crate::ffmpeg_bridge::with_its_picture(src)? } else { src };
+     import_source(s, path, name, src, record, bin)
+ }
+ 
+@@ -1203,7 +1205,7 @@ pub(crate) fn import_label(paths: &[String]) -> String {
+ /// Sound without a decoder plays silent, transparency without one is opaque, a picture in its maker's own format is missing, and
+ /// of two eyes' pictures one is left out: say so instead of importing it without a word, unless FFmpeg is making a copy of it.
+ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+-    let mut silent = Vec::new();
++    let (mut silent, mut told) = (Vec::new(), Vec::new());
+     for item in ids.iter().filter_map(|i| s.project.item(ItemId(*i))) {
+         let ItemKind::Media(m) = &item.kind else { continue };
+         let mut codecs: Vec<&str> = m.info.audio_streams.iter().filter_map(|a| a.undecodable()).collect();
+@@ -1215,7 +1217,9 @@ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+             silent.push((path.clone(), format!("{}: {}", item.name, crate::ffmpeg_bridge::OPAQUE)));
+         }
+         if let (true, MediaRef::File { path }) = (m.info.sound_alone(), &m.media) {
+-            silent.push((path.clone(), format!("{}: {}", item.name, filmcraft_media::VENDOR_PICTURE)));
++            // with FFmpeg the sound comes in alone once that has failed on the picture
++            let to = if s.media.converts() { &mut told } else { &mut silent };
++            to.push((path.clone(), format!("{}: {}", item.name, filmcraft_media::VENDOR_PICTURE)));
+         }
+     }
+     silent.retain(|(path, why)| !crate::ffmpeg_bridge::on_its_way(s, path, why.clone()));
+@@ -1225,7 +1229,7 @@ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+         video.is_some_and(|v| v.codec.starts_with(filmcraft_codecs::mp4::MV_HEVC))
+     };
+     let one_eye = ids.iter().filter_map(|i| s.project.item(ItemId(*i))).filter(two_eyes).map(|item| format!("{}: {}", item.name, crate::ffmpeg_bridge::ONE_EYE));
+-    silent.into_iter().map(|(_, why)| why).chain(one_eye).collect()
++    silent.into_iter().chain(told).map(|(_, why)| why).chain(one_eye).collect()
+ }
+ 
+ /// What the photos among `ids` that the system decoded lack: only a camera's preview shows, say.
+@@ -1247,7 +1251,7 @@ fn cut_off(s: &Session, ids: &[u64]) -> Vec<String> {
+     items.filter_map(|item| Some(format!("{}: {}", item.name, told(of(item)?)))).collect()
+ }
+ 
+-/// `file.import` of a file whose FFmpeg copy is there now, one undo step.
++/// `file.import` of a file whose FFmpeg copy is there now, or isn't going to be, one undo step.
+ pub(crate) fn import_converted(s: &mut Session, path: String, bin: Option<filmcraft_project::BinId>) -> Result<Value> {
+     let label = import_label(std::slice::from_ref(&path));
+     s.one_undo_step(&label, |s| import_paths(s, &Value::Null, vec![path], bin, None))
+@@ -1272,6 +1276,8 @@ fn import_paths(
+     // Settings ▸ Media ▸ Import image sequences on, a single numbered still is detected.
+     let as_sequence = p.get("imageSequence").and_then(Value::as_bool).unwrap_or(false);
+     let detect = !as_sequence && s.prefs.media.import_image_sequences && paths.len() == 1;
++    // FFmpeg may read a picture that nothing here does: what it leaves comes in by [`import_converted`]
++    let whole = s.media.converts() && !p.is_null();
+     for path in paths {
+         // A project file merges natively, even when the Media Browser asks for image sequences.
+         if crate::project_import::is_project_file(&path) {
+@@ -1300,7 +1306,7 @@ fn import_paths(
+         let streamed = filmcraft_media::is_media(std::path::Path::new(&path)) && s.services.reader(&path).is_some();
+         let read = if streamed { Ok(Vec::new()) } else { s.services.read_file(&path) };
+         match read {
+-            Ok(_) if streamed => match import_streamed(s, &path, bin) {
++            Ok(_) if streamed => match import_streamed(s, &path, bin, whole) {
+                 Ok(id) => ids.push(id.0),
+                 Err(_) if crate::ffmpeg_bridge::import_when_ready(s, &path, bin) => converting.push(path),
+                 Err(e) => errors.push(format!("{path}: {e}")),
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index de6c55370ce9bb7a22841d99f89f93f6c1ea5368..1442530ad49000e5a975f13362017bf75b4a2bd7 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -165,7 +165,7 @@ pub fn may_help(status: &OfflineStatus) -> bool {
+ pub(crate) fn unlinkable(s: &Session, path: &str, e: &MediaError) -> String {
+     let converting = filmcraft_media::is_movie_or_sound(Path::new(path))
+         && matches!(e, MediaError::Unsupported(_))
+-        && s.media.open_file(path, &*s.services).is_err()
++        && s.media.open_file(path, &*s.services).and_then(with_its_picture).is_err()
+         && s.media.bridge().is_some_and(|b| b.want_again(path));
+     format!("{e}{}", if converting { LINK_LATER } else { "" })
+ }
+@@ -269,8 +269,9 @@ impl Bridge {
+         opened: filmcraft_media::Result<SharedSource>,
+         openers: &[Opener],
+     ) -> filmcraft_media::Result<SharedSource> {
+-        let opened = opened.and_then(with_its_picture);
+         let whole = match &opened {
++            // its sound shows where there is no copy with the picture
++            Ok(src) if src.info().sound_alone() => true,
+             Ok(src) if matches!(src.info().kind, MediaKind::Movie | MediaKind::AudioOnly) => false,
+             Err(MediaError::Unsupported(_)) => true,
+             _ => return opened,
+@@ -280,7 +281,8 @@ impl Bridge {
+         if !path.is_file() {
+             return opened;
+         }
+-        let filled = open(&path, name, openers).and_then(|copy| Filled::new(opened.as_ref().ok(), copy, stamp.size, &path));
++        let own = opened.as_ref().ok().filter(|_| !whole);
++        let filled = open(&path, name, openers).and_then(|copy| Filled::new(own, copy, stamp.size, &path));
+         match filled {
+             Ok(src) => {
+                 // the copies go by when they were last used ([`trim`]); a clock that can't be set only changes that order
+@@ -290,7 +292,7 @@ impl Bridge {
+             Err(e) => {
+                 log::warn!("{name}: its FFmpeg copy is of no use, and is dropped: {e}");
+                 let _ = std::fs::remove_file(&path);
+-                if whole { Err(MediaError::Unsupported(format!("{name}: {COPY_UNREADABLE} ({e})"))) } else { opened }
++                opened.map_err(|_| MediaError::Unsupported(format!("{name}: {COPY_UNREADABLE} ({e})")))
+             }
+         }
+     }
+@@ -841,7 +843,7 @@ pub(crate) fn no_picture(src: &dyn MediaSource) -> filmcraft_media::Result<Optio
+     }))
+ }
+ 
+-/// `src`, unless it is a file's sound beside a picture that nothing here can say more of: a copy may have that too.
++/// `src`, unless it is a file's sound beside a picture that nothing here can say more of, which a copy may have: for what asks for one.
+ pub(crate) fn with_its_picture(src: SharedSource) -> filmcraft_media::Result<SharedSource> {
+     if src.info().sound_alone() { Err(MediaError::Unsupported(format!("{}: {VENDOR_PICTURE}", src.info().name))) } else { Ok(src) }
+ }
+@@ -1247,7 +1249,7 @@ pub(crate) fn import_when_ready(s: &mut Session, path: &str, bin: Option<BinId>)
+         return false;
+     }
+     // a file that opens was refused for what it is, not for want of a reader
+-    let Err(MediaError::Unsupported(reason)) = s.media.open_file(path, &*s.services) else { return false };
++    let Err(MediaError::Unsupported(reason)) = s.media.open_file(path, &*s.services).and_then(with_its_picture) else { return false };
+     if !on_its_way(s, path, reason) {
+         return false;
+     }
+@@ -1293,28 +1295,41 @@ fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+     s.copies.imports = others;
+     if !made {
+         match result {
+-            Some(Err(e)) if e == "cancelled" => {}
++            Some(Err(e)) if e == "cancelled" => return,
+             Some(Err(e)) => s.error_toast("ffmpeg", format!("{name}: {e}")),
+             _ => s.error_toast("ffmpeg", format!("{name}: {NO_COPY}")),
+         }
++        // of a file whose picture nothing reads the sound comes in alone
++        let imports = imports.into_iter().filter(|i| s.media.open_file(&i.path, &*s.services).is_ok()).collect();
++        let lacks = import(s, imports);
++        tell(s, lacks);
+         return;
+     }
+     // whatever project is open now
+     let files = crate::media_watch::media_files(&s.project, &s.media);
+     let of_this = files.into_iter().filter(|(_, file)| bridge.copy_now(file).as_ref() == Some(&done.copy));
+     s.read_again(of_this.filter_map(|(path, file)| Some((path, s.services.file_stamp(&file).ok()??))).collect());
++    let lacks = import(s, imports);
++    let had = Lacks::of(&done.copy);
++    s.events.push(Event::Ffmpeg(Notice::Ready { name, eight_bit: had.eight_bit, sounds: had.sounds(), milliseconds: had.milliseconds }));
++    tell(s, lacks);
++}
++
++/// Go on with `imports`, whose copies are there, or are not going to be. Gives what they lack still.
++fn import(s: &mut Session, imports: Vec<PendingImport>) -> Vec<String> {
+     let epoch = s.document_epoch;
+     let mut lacks = Vec::new();
+     for import in imports.into_iter().filter(|i| i.epoch == epoch) {
+         let bin = import.bin.filter(|b| s.project.root.find_bin(*b).is_some());
+         match crate::commands::import_converted(s, import.path, bin) {
+-            // what the copy lacks as well
+             Ok(r) => lacks.extend(r["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(str::to_string))),
+             Err(e) => s.error_toast("file.import", e.to_string()),
+         }
+     }
+-    let had = Lacks::of(&done.copy);
+-    s.events.push(Event::Ffmpeg(Notice::Ready { name, eight_bit: had.eight_bit, sounds: had.sounds(), milliseconds: had.milliseconds }));
++    lacks
++}
++
++fn tell(s: &mut Session, mut lacks: Vec<String>) {
+     if !lacks.is_empty() {
+         lacks.dedup();
+         s.error_toast("file.import", lacks.join("; "));
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 0f078dbfcb26428c86154c340286ac8e504e0a00..077668e146f18a65c150dc8f6aa8ed8850ce54cd 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -978,16 +978,19 @@ fn the_transparency_of_a_photo_is_read_for_the_systems_picture() {
+     assert!(rig.copies().is_empty(), "{:?}", rig.copies());
+ }
+ 
++/// A program that takes any arguments and does nothing.
++fn idle() -> &'static str {
++    if cfg!(windows) { r"C:\Windows\System32\cmd.exe" } else { "/usr/bin/true" }
++}
++
+ /// FFmpeg ending well without having written anything is a failure.
+ #[test]
+ fn an_empty_result_is_an_error() {
+     let dir = tmp_dir("ffmpeg-empty");
+     let path = dir.join("clip.ts");
+     std::fs::write(&path, [0x47; 1000]).unwrap();
+-    // a program that takes any arguments and does nothing
+-    let idle = if cfg!(windows) { r"C:\Windows\System32\cmd.exe" } else { "/usr/bin/true" };
+     let mut s = Session::default();
+-    s.media.set_bridge(Some(Arc::new(Bridge::new(idle.into(), dir.join("cache").join("ffmpeg-cache")))));
++    s.media.set_bridge(Some(Arc::new(Bridge::new(idle().into(), dir.join("cache").join("ffmpeg-cache")))));
+     s.execute("file.import", json!({"paths": [path.to_string_lossy()]})).unwrap();
+     run_jobs(&mut s);
+     assert_eq!(toasts(&mut s), ["clip.ts: FFmpeg wrote nothing"]);
+@@ -1074,7 +1077,7 @@ fn a_compressed_sound_beside_pcm_is_read_from_a_copy() {
+ #[test]
+ fn a_makers_own_picture_leaves_its_sound() {
+     use filmcraft_media::VENDOR_PICTURE;
+-    let Some(rig) = Rig::new("ffmpeg-own-key") else { return };
++    let Some(mut rig) = Rig::new("ffmpeg-own-key") else { return };
+     let path = rig.make("hq.mxf", "25", 2, &["-c:v", "mpeg2video", "-c:a", "pcm_s16le"]);
+     let mut bytes = std::fs::read(&path).unwrap();
+     // the picture elements' key as Canopus has it
+@@ -1101,6 +1104,28 @@ fn a_makers_own_picture_leaves_its_sound() {
+     s.media.remove(item);
+     assert!(source(&s, item).is_offline_slate());
+     assert!(s.media.offline_status(item).unwrap().error.contains(VENDOR_PICTURE));
++
++    // FFmpeg may not read the picture either: the sound comes in once it has tried, and stays in a project that has it alone
++    rig.copies().iter().for_each(|c| std::fs::remove_file(c).unwrap());
++    rig.ffmpeg = idle().into();
++    let mut s = rig.session();
++    let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
++    assert_eq!((&r["items"], &r["errors"]), (&json!([]), &json!([])));
++    run_jobs(&mut s);
++    assert_eq!(toasts(&mut s), ["hq.mxf: FFmpeg wrote nothing".into(), format!("hq.mxf: {VENDOR_PICTURE}")]);
++    let saved = rig.dir.join("p.fcproj").to_string_lossy().into_owned();
++    s.execute("file.saveAs", json!({"path": saved})).unwrap();
++    let mut opened = rig.session();
++    opened.execute("file.open", json!({"path": saved})).unwrap();
++    for mut s in [s, opened] {
++        let item = only_item(&s);
++        for _ in 0..2 {
++            let src = source(&s, item);
++            assert!(!src.info().has_video() && s.media.offline_status(item).is_none());
++            assert_tone(&src);
++            run_jobs(&mut s);
++        }
++    }
+ }
+ 
+ /// AC-3 sound plays without FFmpeg, and nothing asks for one.
+diff --git a/crates/engine/src/media_pool.rs b/crates/engine/src/media_pool.rs
+index a288592e07304a7d72566ca0e1c4f71e7830c1b4..1ef2d2ad7090fca6859ad0c314d58f8e13017164 100644
+--- a/crates/engine/src/media_pool.rs
++++ b/crates/engine/src/media_pool.rs
+@@ -579,7 +579,7 @@ impl MediaPool {
+     fn unsupported_as_slate(&self, item: ItemId, path: &str, src: SharedSource) -> (SharedSource, Arc<SourceState>, OfflineChange) {
+         let state = Arc::<SourceState>::default();
+         let bridge = self.bridge().zip(self.follow(path).ok());
+-        let lacks = opaque_here(src.info()) || src.info().audio_streams.iter().any(|a| a.undecodable().is_some());
++        let lacks = opaque_here(src.info()) || src.info().sound_alone() || src.info().audio_streams.iter().any(|a| a.undecodable().is_some());
+         if let Some((bridge, file)) = bridge.as_ref().filter(|_| lacks) {
+             bridge.want(file);
+         }

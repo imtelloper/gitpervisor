@@ -1,0 +1,1069 @@
+Filmvisor patch 0059 — an export can keep a quality (CRF) instead of a bitrate.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: a bitrate has to be guessed for each movie.
+- export, platform, ui-egui: the constant quality modes of NVENC, Quick Sync, Media Foundation, AMF and VideoToolbox. No encoder is added.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 18be79e81be6fe92faaac5601d1702dcbd314fc0..04f95317d6eb061099cfd511af0057b3293bbd2f 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -2321,7 +2321,7 @@ fn build() -> Vec<CommandSpec> {
+             "Media…",
+             ["File", "Export"],
+             None,
+-            r#"{"path":str,"preset":str?,"settings":ExportSettings?,"format":"h264|hevc|av1|mjpeg|uncompressed|png|tiff|bmp|jpg|tga|dpx|gif|wav|aiff|aac|mp3|flac"?,"audioCodec":"auto|aac|pcm|flac"?,"flacLevel":0..8=5,"width":u32?,"height":u32?,"fps":f64?,"bitrateKbps":u32?,"bitrateMode":"cbr|vbr1Pass|cqp"?,"qp":0..51?,"multipass":bool?,"spatialAq":bool?,"lookahead":u32?,"scale":f32=1,"audio":bool=true,"quality":0..100,"burnCaptions":bool=false,"alpha":bool=false,"captionSidecar":"srt|vtt|scc|mcc|stl|ttml|dfxp"?,"captionSidecarEveryFrame":bool=false,"loudnessLufs":f64?,"uncompressedPixelFormat":"uyvy8|v210|rgb24"?,"h264Profile":"baseline|main|high"?,"sequence":id?,"range":"entire|inOut|workArea|custom"?,"startSeconds":f64?,"endSeconds":f64?,"wait":bool=false}"#,
++            r#"{"path":str,"preset":str?,"settings":ExportSettings?,"format":"h264|hevc|av1|mjpeg|uncompressed|png|tiff|bmp|jpg|tga|dpx|gif|wav|aiff|aac|mp3|flac"?,"audioCodec":"auto|aac|pcm|flac"?,"flacLevel":0..8=5,"width":u32?,"height":u32?,"fps":f64?,"bitrateKbps":u32?,"bitrateMode":"cbr|vbr1Pass|crf|cqp"?,"crf":0..51?,"qp":0..51?,"multipass":bool?,"spatialAq":bool?,"lookahead":u32?,"scale":f32=1,"audio":bool=true,"quality":0..100,"burnCaptions":bool=false,"alpha":bool=false,"captionSidecar":"srt|vtt|scc|mcc|stl|ttml|dfxp"?,"captionSidecarEveryFrame":bool=false,"loudnessLufs":f64?,"uncompressedPixelFormat":"uyvy8|v210|rgb24"?,"h264Profile":"baseline|main|high"?,"sequence":id?,"range":"entire|inOut|workArea|custom"?,"startSeconds":f64?,"endSeconds":f64?,"wait":bool=false}"#,
+             has_seq,
+             crate::export_tools::export_media
+         ),
+diff --git a/crates/engine/src/export_tests.rs b/crates/engine/src/export_tests.rs
+index 99135640ed8291d555c00c6fbfcfcfa6f3d59f04..32365198e2d53c98272bfc167f70c379d12e15eb 100644
+--- a/crates/engine/src/export_tests.rs
++++ b/crates/engine/src/export_tests.rs
+@@ -1425,24 +1425,26 @@ fn settings_bitrate_replaces_a_presets_adaptive_bitrate() {
+     assert_eq!(target(&settings(&p)), 1036);
+ }
+ 
+-/// No encoder here has a CRF mode: asking for one is refused with the modes there are, not turned
+-/// into a bitrate.
++/// A CRF asks for constant quality, by its number, by the mode's name or both; a mode asked for by
++/// name goes before the number.
+ #[test]
+-fn a_crf_is_refused() {
+-    use filmcraft_export::BitrateMode::{Cbr, Vbr1Pass};
++fn a_crf_is_constant_quality() {
++    use filmcraft_export::BitrateMode::{Cbr, Crf, Vbr1Pass};
+     let s = demo();
+     let mode = |p: Value| {
+         let mut q = json!({"path": "x.mp4", "format": "h264"});
+         q.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+-        crate::export_tools::settings_from_params(&s, &q, "file.exportMedia").map(|(_, st)| st.bitrate_mode).map_err(|e| e.to_string())
++        crate::export_tools::settings_from_params(&s, &q, "file.exportMedia")
++            .map(|(_, st)| (st.bitrate_mode, st.constant_quality()))
++            .map_err(|e| e.to_string())
+     };
+-    assert_eq!(mode(json!({})), Ok(Vbr1Pass));
+-    assert_eq!(mode(json!({"bitrateMode": "cbr", "crf": 18})), Ok(Cbr), "the mode asked for by name");
+-    for p in [json!({"crf": 18}), json!({"bitrateMode": "crf"}), json!({"settings": {"bitrateMode": "crf"}})] {
+-        let e = mode(p.clone()).unwrap_err();
+-        assert!(e.contains("no CRF mode"), "{p}: {e}");
+-    }
+-    assert!(mode(json!({"bitrateMode": "abr"})).unwrap_err().contains("cqp"));
++    assert_eq!(mode(json!({})), Ok((Vbr1Pass, None)));
++    assert_eq!(mode(json!({"bitrateMode": "cbr", "crf": 18})), Ok((Cbr, None)), "the mode asked for by name");
++    assert_eq!(mode(json!({"crf": 18})), Ok((Crf, Some(18))));
++    assert_eq!(mode(json!({"bitrateMode": "crf", "qp": 30})), Ok((Crf, Some(30))));
++    assert_eq!(mode(json!({"settings": {"bitrateMode": "crf"}})), Ok((Crf, Some(23))), "the default quality");
++    assert!(mode(json!({"crf": 52})).unwrap_err().contains("between 0 and 51"));
++    assert!(mode(json!({"bitrateMode": "abr"})).unwrap_err().contains("crf | cqp"));
+ }
+ 
+ #[test]
+diff --git a/crates/engine/src/export_tools.rs b/crates/engine/src/export_tools.rs
+index ee4a289e2959cef11c206a9fac73ada6d25e5d57..3884576c40d121cc2be48e287f510cb3d0c38e79 100644
+--- a/crates/engine/src/export_tools.rs
++++ b/crates/engine/src/export_tools.rs
+@@ -251,16 +251,15 @@ fn apply_rate_control_overrides(settings: &mut ExportSettings, p: &Value, cmd: &
+         settings.max_bitrate_kbps = Some(v);
+     }
+     if let Some(v) = str_p(p, "bitrateMode") {
+-        settings.bitrate_mode = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "bitrateMode: cbr | vbr1Pass | cqp"))?;
+-    }
+-    // no encoder here has a CRF mode: asking for one is refused, not turned into a bitrate
+-    if p.get("crf").is_some_and(|v| !v.is_null()) && p.get("bitrateMode").is_none() {
+-        settings.bitrate_mode = BitrateMode::Crf;
+-    }
+-    if let Some(v) = crate::commands::checked_u32_p(p, "qp", cmd)? {
+-        settings.qp = Some(v);
+-        if p.get("bitrateMode").is_none() {
+-            settings.bitrate_mode = BitrateMode::Cqp;
++        settings.bitrate_mode = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "bitrateMode: cbr | vbr1Pass | crf | cqp"))?;
++    }
++    // either number names its mode, unless one is asked for by name
++    for (key, mode) in [("crf", BitrateMode::Crf), ("qp", BitrateMode::Cqp)] {
++        if let Some(v) = crate::commands::checked_u32_p(p, key, cmd)? {
++            settings.qp = Some(v);
++            if p.get("bitrateMode").is_none() {
++                settings.bitrate_mode = mode;
++            }
+         }
+     }
+     if let Some(v) = bool_p(p, "multipass") {
+diff --git a/crates/export/src/format.rs b/crates/export/src/format.rs
+index 40c62b016db08e446ce3f3d34f00c40cdbc31fa1..88774937ae4bd0f78b702afded8a6d06296f3a5b 100644
+--- a/crates/export/src/format.rs
++++ b/crates/export/src/format.rs
+@@ -344,7 +344,7 @@ pub struct ExportSettings {
+     /// stream needs is raised.
+     pub h264_level: Option<u8>,
+     pub bitrate_mode: BitrateMode,
+-    /// Constant QP parameter of [`BitrateMode::Cqp`], 0 (best) to 51 (smallest); None = default (23).
++    /// The quality of [`BitrateMode::Crf`] and the QP of [`BitrateMode::Cqp`], 0 (best) to 51 (smallest); None = default (23).
+     #[serde(default)]
+     pub qp: Option<u32>,
+     /// Lookahead frames for rate control (hardware encoders).
+@@ -562,25 +562,24 @@ impl ExportSettings {
+         if self.format == Format::H264 && (self.h264_profile == H264Profile::High10 || self.h264_intra_only) {
+             return Err(ExportError::Unsupported("H.264 High 10 and all-intra export are not supported in this version: choose the High profile".into()));
+         }
+-        if self.format.is_mp4_video() && self.bitrate_mode == BitrateMode::Crf {
+-            return Err(ExportError::Unsupported(format!("{} export has no CRF mode: choose CBR, VBR or CQP", self.format.label())));
++        if self.bitrate_mode == BitrateMode::Cqp && !crate::cqp_available(self.format) {
++            return Err(ExportError::Unsupported(format!(
++                "{} export does not support CQP (constant quantizer) without an active hardware encoder: choose CBR or VBR",
++                self.format.label()
++            )));
+         }
+-        if self.bitrate_mode == BitrateMode::Cqp {
+-            if !crate::cqp_available(self.format) {
+-                return Err(ExportError::Unsupported(format!(
+-                    "{} export does not support CQP (constant quantizer) without an active hardware encoder: choose CBR or VBR",
+-                    self.format.label()
+-                )));
+-            }
+-            if let Some(qp) = self.qp
+-                && qp > 51
+-            {
+-                return Err(ExportError::Unsupported("QP must be between 0 and 51".into()));
+-            }
++        let takes_qp = self.bitrate_mode == BitrateMode::Cqp || self.format.is_mp4_video() && self.bitrate_mode == BitrateMode::Crf;
++        if takes_qp && self.qp.is_some_and(|qp| qp > 51) {
++            return Err(ExportError::Unsupported("QP must be between 0 and 51".into()));
+         }
+         Ok(())
+     }
+ 
++    /// The quality [`BitrateMode::Crf`] asks an encoder to hold, 0 (best) to 51 (smallest); None in the other modes.
++    pub fn constant_quality(&self) -> Option<u32> {
++        (self.bitrate_mode == BitrateMode::Crf).then(|| self.qp.unwrap_or(23).min(51))
++    }
++
+     /// Reject settings the encoders cannot honour.
+     pub fn validate(&self) -> Result<()> {
+         if !self.format.is_supported() {
+diff --git a/crates/export/src/settings.rs b/crates/export/src/settings.rs
+index d93f40c39425454d158c96a60ae47be346911862..c5b36fca6517100a8bfcbbf46bfcba8aa7f95e63 100644
+--- a/crates/export/src/settings.rs
++++ b/crates/export/src/settings.rs
+@@ -107,7 +107,8 @@ pub enum BitrateMode {
+     Vbr1Pass,
+     /// Kept so older settings load: exports encode in one pass, so this runs as [`Self::Vbr1Pass`].
+     Vbr2Pass,
+-    /// Constant quality. No encoder here has the mode: kept so older settings load, and refused.
++    /// Constant quality ([`ExportSettings::qp`]): the computer's encoder spends what each picture needs
++    /// and holds no bitrate.
+     Crf,
+     /// Constant quantizer parameter (QP): fixed quantization for the encoders that support it.
+     #[serde(rename = "cqp")]
+@@ -524,6 +525,12 @@ pub fn mjpeg_bits_per_pixel(quality: u8) -> f64 {
+     0.4 + f64::from(quality) / 100.0 * 2.0
+ }
+ 
++/// [`mjpeg_bits_per_pixel`] for H.264, HEVC and AV1 at a constant quality or quantizer, 0 (best) to 51
++/// (smallest): measured on detailed 1080p film with NVENC, half the size every six steps.
++pub fn constant_quality_bits_per_pixel(qp: u32) -> f64 {
++    0.18 * ((23.0 - f64::from(qp.min(51))) / 6.0).exp2()
++}
++
+ /// The format for pictures the app keeps for itself (render previews, proxies, transcodes) at
+ /// `width`x`height`: Motion JPEG, or [`Format::Intermediate`] where opaque 8-bit pictures would lose
+ /// something of what they show and it takes the size.
+@@ -600,13 +607,22 @@ impl ExportSettings {
+         }
+         let rate = self.frame_rate.filter(|r| r.num > 0 && r.den > 0).unwrap_or(seq_rate);
+         let fps = rate.num as f64 / rate.den as f64;
+-        let target = match self.adaptive_bitrate {
++        // a quality has no bitrate of its own: what pictures usually take at it, and room for four times that
++        let by_quality = self.format.is_mp4_video() && matches!(self.bitrate_mode, BitrateMode::Crf | BitrateMode::Cqp);
++        let adaptive = if by_quality { Some(constant_quality_bits_per_pixel(self.qp.unwrap_or(23)) as f32) } else { self.adaptive_bitrate };
++        let target = match adaptive {
+             Some(bpp) if bpp > 0.0 => ((w as f64 * h as f64 * fps * bpp as f64) / 1000.0).round() as u32,
+             _ => self.bitrate_kbps,
+         }
+         .max(100);
+         let max = match self.bitrate_mode {
+             BitrateMode::Cbr => target,
++            _ if by_quality => {
++                let room = target.saturating_mul(4);
++                // the peaks of H.265 levels 5.1, which televisions and phones play, and 5.2
++                let level = [40_000, 60_000].into_iter().find(|&peak| self.format == Format::Hevc && target <= peak);
++                level.map_or(room, |peak| room.min(peak))
++            }
+             _ => self.max_bitrate_kbps.filter(|m| *m >= target).unwrap_or_else(|| (u64::from(target) * 3 / 2).min(u64::from(u32::MAX)) as u32),
+         };
+         let keyint = self.keyframe_distance.filter(|k| *k > 0).unwrap_or_else(|| (fps * 2.0).round().max(1.0) as u32);
+@@ -762,6 +778,7 @@ impl ExportSettings {
+                     v += &match self.bitrate_mode {
+                         BitrateMode::Cbr => format!(", {}", mbps(r.target_kbps)),
+                         BitrateMode::Cqp => format!(", QP {}", self.qp.unwrap_or(23)),
++                        BitrateMode::Crf => format!(", quality {}", self.qp.unwrap_or(23)),
+                         _ => format!(", Target {}, Max {}", mbps(r.target_kbps), mbps(r.max_kbps)),
+                     };
+                     v += &format!(", keyframe every {} frames", r.keyint);
+@@ -773,6 +790,7 @@ impl ExportSettings {
+                     v += &match self.bitrate_mode {
+                         BitrateMode::Cbr => format!(", {}", mbps(r.target_kbps)),
+                         BitrateMode::Cqp => format!(", QP {}", self.qp.unwrap_or(23)),
++                        BitrateMode::Crf => format!(", quality {}", self.qp.unwrap_or(23)),
+                         _ => format!(", Target {}, Max {}", mbps(r.target_kbps), mbps(r.max_kbps)),
+                     };
+                     v += &format!(", keyframe every {} frames", r.keyint);
+@@ -783,6 +801,7 @@ impl ExportSettings {
+                     v += &match self.bitrate_mode {
+                         BitrateMode::Cbr => format!(", {}", mbps(r.target_kbps)),
+                         BitrateMode::Cqp => format!(", QP {}", self.qp.unwrap_or(23)),
++                        BitrateMode::Crf => format!(", quality {}", self.qp.unwrap_or(23)),
+                         _ => format!(", Target {}, Max {}", mbps(r.target_kbps), mbps(r.max_kbps)),
+                     };
+                     v += &format!(", keyframe every {} frames", r.keyint);
+diff --git a/crates/export/src/settings_tests.rs b/crates/export/src/settings_tests.rs
+index 318a23e0f7d109beaee0e5c4d7ce33f6d4be22e4..53563a3d1125b2890d15e4d52981348eee8f7d07 100644
+--- a/crates/export/src/settings_tests.rs
++++ b/crates/export/src/settings_tests.rs
+@@ -951,8 +951,38 @@ fn h264_settings_no_encoder_here_takes_are_refused() {
+     assert!(e.contains("High 10"), "{e}");
+     let e = refused(ExportSettings { h264_intra_only: true, ..Default::default() });
+     assert!(e.contains("all-intra"), "{e}");
+-    let e = refused(ExportSettings { bitrate_mode: BitrateMode::Crf, ..Default::default() });
+-    assert!(e.contains("no CRF mode"), "{e}");
++}
++
++/// CRF is a quality every one of the formats takes, which has no bitrate of its own: what is shown,
++/// estimated and given to the encoder is what pictures usually take at it, not the bitrate left over
++/// from another mode.
++#[test]
++fn constant_quality_goes_by_its_number() {
++    let at = |format, mode, qp| ExportSettings { format, bitrate_mode: mode, qp, bitrate_kbps: 123, include_audio: false, ..Default::default() };
++    let estimate = |s: &ExportSettings| s.estimate_bytes(1920, 1080, FrameRate::FPS_25, 48_000, Tick(10 * TICKS_PER_SECOND));
++    for format in [Format::H264, Format::Hevc, Format::Av1] {
++        let crf = |qp| at(format, BitrateMode::Crf, qp);
++        assert!(crf(Some(0)).validate().is_ok() && crf(Some(51)).validate().is_ok());
++        assert!(crf(Some(52)).validate().unwrap_err().to_string().contains("between 0 and 51"));
++        assert_eq!((crf(None).constant_quality(), at(format, BitrateMode::Cqp, Some(18)).constant_quality()), (Some(23), None));
++        // half the size every six steps, and four times the usual bitrate for the pictures that take more
++        let (best, default, small) = (estimate(&crf(Some(17))), estimate(&crf(None)), estimate(&crf(Some(29))));
++        // within the 1250 bytes that a kbit/s makes in 10 s
++        assert!(best.abs_diff(2 * default) < 2500 && default.abs_diff(2 * small) < 2500, "{best} {default} {small}");
++        assert!((8_000_000..16_000_000).contains(&default), "{default} bytes for 10 s of 1080p");
++        let r = crf(Some(29)).resolve(1920, 1080, FrameRate::FPS_25, 48_000);
++        assert_eq!((u64::from(r.target_kbps) * 1250, r.max_kbps), (small, 4 * r.target_kbps));
++        // H.265 at a peak its players take
++        let peak = |qp, w, h| crf(Some(qp)).resolve(w, h, FrameRate::new(30, 1), 48_000).max_kbps;
++        let hevc = format == Format::Hevc;
++        assert_eq!((peak(18, 1920, 1080) == 40_000, peak(23, 3840, 2160) == 60_000), (hevc, hevc));
++        assert!(peak(0, 1920, 1080) > 600_000);
++        let video = crf(Some(18)).summary(1920, 1080, FrameRate::FPS_25, 48_000, Tick(10 * TICKS_PER_SECOND)).video;
++        assert!(video.contains("CRF (constant quality), quality 18") && !video.contains("Mbps"), "{video}");
++        // a constant QP takes as much as the quality does
++        assert_eq!(estimate(&at(format, BitrateMode::Cqp, Some(23))), default);
++        assert_eq!(estimate(&at(format, BitrateMode::Cbr, None)), 153_750);
++    }
+ }
+ 
+ /// On a computer without an H.264 or AAC encoder (none is registered in this binary) a new export
+@@ -1044,8 +1074,6 @@ fn av1_is_an_mp4_format_that_needs_a_registered_encoder() {
+     let summary = a.summary(1920, 1088, FrameRate::FPS_25, 48_000, Tick(10 * TICKS_PER_SECOND));
+     assert_eq!(summary.format, "AV1 (MP4)");
+     assert!(summary.video.contains("AV1 Main"), "{}", summary.video);
+-    let e = ExportSettings { bitrate_mode: BitrateMode::Crf, ..a.clone() }.validate().unwrap_err();
+-    assert!(e.to_string().contains("no CRF mode"), "{e}");
+     assert!(!Format::Av1.has_builtin_encoder());
+     assert!(!available(Format::Av1), "nothing registered an encoder for it");
+     let (p, seq, m) = matte([0.0, 0.0, 1.0, 1.0], 160, 96, None);
+@@ -1079,11 +1107,9 @@ fn h265_is_a_format_that_needs_a_registered_encoder() {
+     assert_eq!(summary.format, "H.265 (HEVC) (MP4)");
+     assert!(summary.video.contains("HEVC Main") && summary.video.contains("Target 20.00 Mbps"), "{}", summary.video);
+ 
+-    // two passes are encoded in one; a constant rate factor has no counterpart
++    // two passes are encoded in one
+     assert!(ExportSettings { bitrate_mode: BitrateMode::Vbr2Pass, ..h.clone() }.validate().is_ok());
+     assert!(ExportSettings { bitrate_mode: BitrateMode::Cbr, ..h.clone() }.validate().is_ok());
+-    let e = ExportSettings { bitrate_mode: BitrateMode::Crf, ..h.clone() }.validate().unwrap_err();
+-    assert!(e.to_string().contains("CRF"), "{e}");
+ 
+     // formats with a built-in encoder are always available; this one only when a registered probe says so
+     assert!(Format::ALL.iter().filter(|f| f.has_builtin_encoder()).all(|f| available(*f)));
+diff --git a/crates/platform/examples/nvenc-probe-recovery.rs b/crates/platform/examples/nvenc-probe-recovery.rs
+index efde3879af1a8fb703df8bb9c32e3cc217de11e3..5257131b94135e7f7010ff6a6e23cf556ce02a49 100644
+--- a/crates/platform/examples/nvenc-probe-recovery.rs
++++ b/crates/platform/examples/nvenc-probe-recovery.rs
+@@ -28,6 +28,7 @@ fn hevc_config() -> Config {
+         bitrate_kbps: 2000,
+         max_bitrate_kbps: 3000,
+         cbr: false,
++        quality: None,
+         cqp: false,
+         qp: 23,
+         multipass: false,
+diff --git a/crates/platform/src/amf/export.rs b/crates/platform/src/amf/export.rs
+index 459d2265592b6a3eae8f354eaaaf5bc60f23dc92..aa65dbb022c34fe5cfa744db9a0f241c7918b429 100644
+--- a/crates/platform/src/amf/export.rs
++++ b/crates/platform/src/amf/export.rs
+@@ -84,10 +84,7 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
+     if hdr && (s.signal.primaries != 9 || s.signal.matrix != 9) || !hdr && s.signal != ColorSignal::default() {
+         return Err(format!("the colour signal {:?} (AMF here writes BT.709, or BT.2020 with PQ / HLG)", s.signal));
+     }
+-    if s.bitrate_mode == BitrateMode::Crf {
+-        return Err("CRF (constant quality)".into());
+-    }
+-    // the session has no constant quantizer mode: it would encode at the bitrate instead
++    // offered with NVENC only; the constant quantizer of an AMD encoder is how it does constant quality
+     if s.bitrate_mode == BitrateMode::Cqp {
+         return Err("CQP (constant quantizer)".into());
+     }
+@@ -136,6 +133,7 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
+         bitrate_kbps: kbps,
+         max_bitrate_kbps: max_kbps,
+         cbr: s.bitrate_mode == BitrateMode::Cbr,
++        quality: s.constant_quality(),
+         keyint,
+         profile,
+         signal: s.signal,
+@@ -474,8 +472,6 @@ mod factory_tests {
+     #[test]
+     fn exports_amf_would_encode_differently_are_declined_before_a_session_opens() {
+         for (what, format, s) in [
+-            ("H.264 CRF", Format::H264, ExportSettings { bitrate_mode: BitrateMode::Crf, ..ExportSettings::default() }),
+-            ("H.265 CRF", Format::Hevc, ExportSettings { bitrate_mode: BitrateMode::Crf, ..ExportSettings::default() }),
+             ("all-intra H.264", Format::H264, ExportSettings { h264_intra_only: true, ..ExportSettings::default() }),
+             ("CQP", Format::H264, ExportSettings { bitrate_mode: BitrateMode::Cqp, ..ExportSettings::default() }),
+             ("non-square pixels, H.265", Format::Hevc, ExportSettings { pixel_aspect: Some((4, 3)), ..ExportSettings::default() }),
+diff --git a/crates/platform/src/amf/mod.rs b/crates/platform/src/amf/mod.rs
+index 8f216c847f63736d47c1309e77c6663d69179262..1301d05695924027041928b8d749c7293e79ecc7 100644
+--- a/crates/platform/src/amf/mod.rs
++++ b/crates/platform/src/amf/mod.rs
+@@ -37,6 +37,7 @@ fn opens(profile: Profile) -> bool {
+         bitrate_kbps: 2000,
+         max_bitrate_kbps: 3000,
+         cbr: false,
++        quality: None,
+         keyint: 30,
+         profile,
+         signal: if matches!(profile, Profile::HevcMain10 | Profile::Av1Main10) { ColorSignal::PQ } else { ColorSignal::default() },
+diff --git a/crates/platform/src/amf/session.rs b/crates/platform/src/amf/session.rs
+index 4a734fbaaaaef64b6de3d05d2bd85d82519f2bb9..44cfe2ef64883405075b734becd6e47664067730 100644
+--- a/crates/platform/src/amf/session.rs
++++ b/crates/platform/src/amf/session.rs
+@@ -53,6 +53,8 @@ pub struct Config {
+     pub bitrate_kbps: u32,
+     pub max_bitrate_kbps: u32,
+     pub cbr: bool,
++    /// A constant quantizer (0 best, 51 smallest) instead of a bitrate; H.264 and HEVC.
++    pub quality: Option<u32>,
+     pub keyint: u32,
+     pub profile: Profile,
+     /// The colour the stream says it is (BT.709 SDR, or BT.2020 with PQ / HLG for Main 10).
+@@ -93,6 +95,10 @@ impl Session {
+         if cfg.fps.0 == 0 || cfg.fps.1 == 0 {
+             return Err("AMF needs a nonzero frame rate".into());
+         }
++        let codec = cfg.profile.codec();
++        if codec == Codec::Av1 && cfg.quality.is_some() {
++            return Err("AMF AV1 here takes a bitrate only".into());
++        }
+         let rt = runtime()?;
+         let factory = rt.factory();
+ 
+@@ -113,7 +119,6 @@ impl Session {
+             return Err(format!("AMF InitDX11 failed ({res})"));
+         }
+ 
+-        let codec = cfg.profile.codec();
+         let component_id = match codec {
+             Codec::H264 => AMF_VIDEO_ENCODER_VCE_AVC,
+             Codec::Hevc => AMF_VIDEO_ENCODER_HW_HEVC,
+@@ -137,6 +142,8 @@ impl Session {
+         let target_bps = i64::from(cfg.bitrate_kbps.max(100)).saturating_mul(1000);
+         let peak_bps = i64::from(cfg.max_bitrate_kbps.max(cfg.bitrate_kbps)).saturating_mul(1000);
+         let rate_control = match (codec, cfg.cbr) {
++            // a constant quantizer, the quality mode every AMF encoder has
++            _ if cfg.quality.is_some() => 0,
+             (Codec::H264, true) => 1,
+             (Codec::H264, false) => 2,
+             (Codec::Hevc | Codec::Av1, true) => 3,
+@@ -203,6 +210,16 @@ impl Session {
+             }
+         }
+ 
++        if let Some(qp) = cfg.quality {
++            let names = match codec {
++                Codec::H264 => [windows::core::w!("QPI"), windows::core::w!("QPP")],
++                _ => [windows::core::w!("HevcQP_I"), windows::core::w!("HevcQP_P")],
++            };
++            for name in names {
++                set(name.as_ptr(), AmfVariant::int64(i64::from(qp.min(51))));
++            }
++        }
++
+         // The colour description the stream carries (VUI / sequence header). Left unset, AMF writes
+         // BT.709 even into a PQ stream, so for HDR a runtime that refuses it fails the session; for
+         // SDR the request only restates AMF's default.
+diff --git a/crates/platform/src/hardware_encode.rs b/crates/platform/src/hardware_encode.rs
+index ef6ff28ffc066b2549d2fcd133e92ee63195086e..b1699d56d87527076cacf31780b83fbb237b6a46 100644
+--- a/crates/platform/src/hardware_encode.rs
++++ b/crates/platform/src/hardware_encode.rs
+@@ -19,9 +19,6 @@ use crate::videotoolbox_encode::{ParamSets, VtCodec, VtConfig, VtEncoder, VtInpu
+ /// The hardware encoder's configuration for an export, or why it is not used for it.
+ pub fn config_for(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Result<VtConfig, String> {
+     let hevc = s.format == Format::Hevc;
+-    if s.bitrate_mode == BitrateMode::Crf {
+-        return Err("CRF (constant quality)".into());
+-    }
+     if s.bitrate_mode == BitrateMode::Cqp {
+         return Err("CQP (constant quantizer)".into());
+     }
+@@ -55,8 +52,9 @@ pub fn config_for(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Result
+             (false, H264Profile::High) => VtProfile::High,
+             (false, H264Profile::High10) => return Err("High 10".into()),
+         },
+-        rate: match s.bitrate_mode {
+-            BitrateMode::Cbr => VtRate::Cbr { kbps },
++        rate: match (s.constant_quality(), s.bitrate_mode) {
++            (Some(qp), _) => VtRate::Quality { qp },
++            (_, BitrateMode::Cbr) => VtRate::Cbr { kbps },
+             _ => VtRate::Vbr { target_kbps: kbps, max_kbps },
+         },
+     })
+diff --git a/crates/platform/src/nvenc.rs b/crates/platform/src/nvenc.rs
+index 6838de68a738ab6c61c32fba9c61f885cd8e465f..e9a5032cd5333379a3bf73acd92e9e2581b173de 100644
+--- a/crates/platform/src/nvenc.rs
++++ b/crates/platform/src/nvenc.rs
+@@ -86,6 +86,8 @@ pub struct Config {
+     pub bitrate_kbps: u32,
+     pub max_bitrate_kbps: u32,
+     pub cbr: bool,
++    /// Variable bitrate for this quality (0 best, 51 smallest), whatever bitrate that takes.
++    pub quality: Option<u32>,
+     pub cqp: bool,
+     pub qp: u32,
+     pub multipass: bool,
+@@ -94,7 +96,7 @@ pub struct Config {
+     /// Frames between IDR pictures.
+     pub keyint: u32,
+     pub profile: Profile,
+-    /// Level × 10 (41 = 4.1), for either codec; `None` lets the encoder pick.
++    /// Level × 10 (41 = 4.1) for H.264 and HEVC, `seq_level_idx` for AV1; `None` lets the encoder pick.
+     pub level: Option<u8>,
+     /// Sample aspect ratio.
+     pub sar: Option<(u32, u32)>,
+@@ -111,6 +113,7 @@ impl Default for Config {
+             bitrate_kbps: 8000,
+             max_bitrate_kbps: 12000,
+             cbr: false,
++            quality: None,
+             cqp: false,
+             qp: 23,
+             multipass: false,
+@@ -243,6 +246,7 @@ pub fn hevc_available() -> bool {
+             bitrate_kbps: 2000,
+             max_bitrate_kbps: 3000,
+             cbr: false,
++            quality: None,
+             keyint: 30,
+             profile: Profile::HevcMain,
+             level: None,
+@@ -301,6 +305,7 @@ pub fn hevc_hdr_available() -> bool {
+             bitrate_kbps: 2000,
+             max_bitrate_kbps: 3000,
+             cbr: false,
++            quality: None,
+             keyint: 30,
+             profile: Profile::HevcMain10,
+             level: None,
+@@ -344,6 +349,7 @@ pub fn av1_available() -> bool {
+             bitrate_kbps: 2000,
+             max_bitrate_kbps: 3000,
+             cbr: false,
++            quality: None,
+             keyint: 30,
+             profile: Profile::Av1Main,
+             level: None,
+@@ -400,6 +406,7 @@ pub fn av1_hdr_available() -> bool {
+             bitrate_kbps: 2000,
+             max_bitrate_kbps: 3000,
+             cbr: false,
++            quality: None,
+             keyint: 30,
+             profile: Profile::Av1Main10,
+             level: None,
+@@ -477,7 +484,6 @@ impl Nvenc {
+                 let max_kbps = if cfg.cbr { cfg.bitrate_kbps } else { cfg.max_bitrate_kbps.max(cfg.bitrate_kbps) };
+                 hevc::main_tier_level(w, h, cfg.fps, max_kbps).and_then(hevc::level_code)
+             }
+-            (Codec::Av1, _) => None,
+             (_, l) => l,
+         };
+         let mut session = Session::open()?;
+@@ -510,6 +516,7 @@ impl Nvenc {
+             max_bitrate: cfg.max_bitrate_kbps,
+             cbr: cfg.cbr,
+             cqp: cfg.cqp,
++            quality: cfg.quality,
+             qp: cfg.qp,
+             multipass: cfg.multipass,
+             spatial_aq: cfg.spatial_aq,
+@@ -552,6 +559,12 @@ impl Nvenc {
+             }
+             Codec::Av1 => {
+                 let record = av1::av1_config(&params, ten_bit)?;
++                // for a fine quality NVENC names level 7.3, which the specification has not defined and
++                // decoders refuse, and takes no lower one: 31 says that the stream keeps to no level
++                if cfg.level.is_none() && matches!(record.seq_level_idx_0, 20..=23) {
++                    drop(session);
++                    return Self::open(&Config { level: Some(31), ..cfg.clone() }, signal, rgba_input);
++                }
+                 (Vec::new(), Vec::new(), Vec::new(), None, Some(record))
+             }
+         };
+diff --git a/crates/platform/src/nvenc/export.rs b/crates/platform/src/nvenc/export.rs
+index 7fcee1bf68bca60eb6f11d37bc73323ef83c769e..642afaca2ea3057cf6078734d6a20eddb33afaf1 100644
+--- a/crates/platform/src/nvenc/export.rs
++++ b/crates/platform/src/nvenc/export.rs
+@@ -210,9 +210,6 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
+     if wide && (hdr && (s.signal.primaries != 9 || s.signal.matrix != 9) || !hdr && s.signal != ColorSignal::default()) {
+         return Err(format!("the colour signal {:?} (H.265 and AV1 here are BT.709, or BT.2020 with PQ / HLG)", s.signal));
+     }
+-    if s.bitrate_mode == BitrateMode::Crf {
+-        return Err("CRF (constant quality)".into());
+-    }
+     if !hevc && s.h264_intra_only {
+         return Err("all-intra H.264".into());
+     }
+@@ -246,6 +243,7 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
+         bitrate_kbps: kbps,
+         max_bitrate_kbps: s.max_bitrate_kbps.filter(|m| *m >= kbps).unwrap_or_else(|| kbps.saturating_add(kbps / 2)),
+         cbr: s.bitrate_mode == BitrateMode::Cbr,
++        quality: s.constant_quality(),
+         cqp,
+         qp,
+         multipass: s.multipass,
+@@ -446,7 +444,6 @@ mod tests {
+                 "HDR with BT.709 primaries",
+                 ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 9, ..ColorSignal::default() }, ..ok.clone() },
+             ),
+-            ("CRF", ExportSettings { bitrate_mode: BitrateMode::Crf, ..ok.clone() }),
+             ("interlaced", ExportSettings { field_order: FieldOrder::UpperFirst, ..ok.clone() }),
+             ("non-square pixels", ExportSettings { pixel_aspect: Some((4, 3)), ..ok.clone() }),
+         ] {
+diff --git a/crates/platform/src/nvenc/session.rs b/crates/platform/src/nvenc/session.rs
+index d13c81eb8c115c4e410a681f0e3445ede827f780..1e3449c075a7b81d32bfc7d083e03fdd80b9a778 100644
+--- a/crates/platform/src/nvenc/session.rs
++++ b/crates/platform/src/nvenc/session.rs
+@@ -172,6 +172,8 @@ pub struct Params {
+     pub max_bitrate: u32,
+     pub cbr: bool,
+     pub cqp: bool,
++    /// A target quality (0 best, 51 smallest) instead of a bitrate.
++    pub quality: Option<u32>,
+     pub qp: u32,
+     pub multipass: bool,
+     pub spatial_aq: bool,
+@@ -185,7 +187,7 @@ pub struct Params {
+     pub rgba_input: bool,
+     /// HEVC: the VUI colour description and the SEI messages of every IDR picture (H.264 keeps BT.709).
+     pub signal: Signal,
+-    /// The codec's own level code: `level × 10` for H.264, `level × 30` for HEVC.
++    /// The codec's own level code: `level × 10` for H.264, `level × 30` for HEVC, `seq_level_idx` for AV1.
+     pub level: Option<u8>,
+     pub sar: Option<(u32, u32)>,
+     /// B-frames between references (0 or 1).
+@@ -407,6 +409,17 @@ impl Session {
+                 rc.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+                 let qp = p.qp.min(51);
+                 rc.constQP = NV_ENC_QP { qpInterP: qp, qpInterB: qp, qpIntra: qp };
++            } else if let Some(q) = p.quality {
++                // VBR to a target quality instead of a bitrate: 1 (best) to 51, and to 63 for AV1. 0 would
++                // leave the quality to the driver, and so would a peak of 0 the level: 4.0 for 1080p H.264,
++                // whose 25 Mbit/s it then holds.
++                let worst = if p.codec == Codec::Av1 { 63 } else { 51 };
++                rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
++                rc.averageBitRate = 0;
++                rc.maxBitRate = p.max_bitrate.saturating_mul(1000);
++                rc.vbvBufferSize = rc.maxBitRate;
++                rc.vbvInitialDelay = rc.vbvBufferSize;
++                rc.targetQuality = (q.min(51) * worst / 51).max(1) as u8;
+             } else {
+                 rc.rateControlMode = if p.cbr { NV_ENC_PARAMS_RC_CBR } else { NV_ENC_PARAMS_RC_VBR };
+                 rc.averageBitRate = p.bitrate.saturating_mul(1000);
+@@ -491,6 +504,9 @@ impl Session {
+                     if p.ten_bit {
+                         a.flags |= (2 << AV1_INPUT_DEPTH_SHIFT) | (2 << AV1_OUTPUT_DEPTH_SHIFT);
+                     }
++                    if let Some(level) = p.level {
++                        a.level = u32::from(level);
++                    }
+                     a.idrPeriod = p.gop.max(1);
+                     a.colorPrimaries = u32::from(p.signal.primaries);
+                     a.transferCharacteristics = u32::from(p.signal.transfer);
+diff --git a/crates/platform/src/qsv/export.rs b/crates/platform/src/qsv/export.rs
+index f6b45ddc9a17df63e5f538afef43f28ea2c382d6..06293475859188cb381c68d941d43232d80a1eec 100644
+--- a/crates/platform/src/qsv/export.rs
++++ b/crates/platform/src/qsv/export.rs
+@@ -321,9 +321,6 @@ fn config(source: MfSource, format: Format, w: u32, h: u32, rate: FrameRate, s:
+     {
+         return Err(format!("the colour signal {:?} ({} here is BT.709, or BT.2020 with PQ / HLG)", s.signal, format.label()));
+     }
+-    if s.bitrate_mode == BitrateMode::Crf {
+-        return Err("CRF (constant quality)".into());
+-    }
+     if s.bitrate_mode == BitrateMode::Cqp {
+         return Err("CQP (constant quantizer)".into());
+     }
+@@ -365,6 +362,7 @@ fn config(source: MfSource, format: Format, w: u32, h: u32, rate: FrameRate, s:
+         // Without a peak the encoder still gets a bound: 1.5x the average, as for NVENC / AMF.
+         max_bitrate_kbps: s.max_bitrate_kbps.filter(|m| *m >= kbps).unwrap_or_else(|| kbps.saturating_add(kbps / 2)),
+         cbr: s.bitrate_mode == BitrateMode::Cbr,
++        quality: s.constant_quality(),
+         keyint,
+         ten_bit: hdr,
+         signal: s.signal,
+@@ -580,7 +578,6 @@ mod tests {
+ 
+         let s = ExportSettings { format: Format::H264, ..Default::default() };
+         declined(Format::Mjpeg, 1280, 720, FrameRate::FPS_24, &s);
+-        declined(Format::H264, 1280, 720, FrameRate::FPS_24, &ExportSettings { bitrate_mode: BitrateMode::Crf, ..s.clone() });
+         declined(Format::H264, 1280, 720, FrameRate::FPS_24, &ExportSettings { h264_intra_only: true, ..s.clone() });
+         declined(Format::H264, 1280, 720, FrameRate::FPS_24, &ExportSettings { h264_profile: H264Profile::High10, ..s.clone() });
+         declined(Format::H264, 1280, 720, FrameRate::FPS_24, &ExportSettings { signal: ColorSignal::PQ, ..s.clone() });
+@@ -626,7 +623,7 @@ mod tests {
+             for bad in [
+                 ExportSettings { signal: ColorSignal { primaries: 9, transfer: 1, matrix: 1, ..ColorSignal::default() }, ..sdr.clone() },
+                 ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 9, ..ColorSignal::default() }, ..sdr.clone() },
+-                ExportSettings { bitrate_mode: BitrateMode::Crf, ..sdr.clone() },
++                ExportSettings { bitrate_mode: BitrateMode::Cqp, ..sdr.clone() },
+                 ExportSettings { pixel_aspect: Some((4, 3)), ..sdr.clone() },
+                 ExportSettings { field_order: FieldOrder::LowerFirst, ..sdr.clone() },
+             ] {
+@@ -656,7 +653,7 @@ mod tests {
+     #[test]
+     fn hevc_and_av1_declined_paths_respect_device_and_codec_availability() {
+         for fmt in [Format::Hevc, Format::Av1] {
+-            let bad = ExportSettings { format: fmt, bitrate_mode: BitrateMode::Crf, ..Default::default() };
++            let bad = ExportSettings { format: fmt, bitrate_mode: BitrateMode::Cqp, ..Default::default() };
+             // No Intel device -> silently returns None so another encoder can handle the request.
+             assert!(
+                 factory_with(
+diff --git a/crates/platform/src/qsv/mod.rs b/crates/platform/src/qsv/mod.rs
+index 7b12fa3faa8d3a52dbc2ff6fd04f163d46c97538..a3483a1837d58efa54967fad45e4e7d5ca18e627 100644
+--- a/crates/platform/src/qsv/mod.rs
++++ b/crates/platform/src/qsv/mod.rs
+@@ -148,6 +148,7 @@ fn probe_codec_session(source: MfSource, codec: Codec, profile: Profile, ten_bit
+         bitrate_kbps: 2000,
+         max_bitrate_kbps: 3000,
+         cbr: false,
++        quality: None,
+         keyint: 60,
+         ten_bit,
+         signal: if ten_bit { filmcraft_export::ColorSignal::PQ } else { filmcraft_export::ColorSignal::default() },
+diff --git a/crates/platform/src/qsv/session.rs b/crates/platform/src/qsv/session.rs
+index e807976ebccecc173a8b0871a47266323f5e8973..06b8b07d5f9c0d407c62f9b0feca14b5983ab838 100644
+--- a/crates/platform/src/qsv/session.rs
++++ b/crates/platform/src/qsv/session.rs
+@@ -18,9 +18,9 @@ use std::sync::{Arc, Mutex, PoisonError};
+ use windows::Win32::Foundation::E_UNEXPECTED;
+ #[cfg(target_os = "windows")]
+ use windows::Win32::Media::MediaFoundation::{
+-    CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+-    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+-    CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
++    CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
++    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
++    CODECAPI_AVEncVideoEncodeQP, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+     MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+@@ -35,8 +35,8 @@ use windows::Win32::Media::MediaFoundation::{
+     MFVideoTransFunc_22, MFVideoTransFunc_28, MFVideoTransFunc_240M, MFVideoTransFunc_709, MFVideoTransFunc_2020, MFVideoTransFunc_2084, MFVideoTransFunc_HLG,
+     MFVideoTransFunc_Log_100, MFVideoTransFunc_Log_316, MFVideoTransFunc_sRGB, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+     MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_SMPTE240M, eAVEncAV1VProfile_Main_420_8, eAVEncAV1VProfile_Main_420_10,
+-    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+-    eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
++    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base,
++    eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8, eAVEncH265VProfile_Main_420_10,
+ };
+ #[cfg(target_os = "windows")]
+ use windows::Win32::System::Com::CoTaskMemFree;
+@@ -139,6 +139,8 @@ pub struct Config {
+     pub max_bitrate_kbps: u32,
+     /// Constant bitrate rate control instead of peak-constrained VBR.
+     pub cbr: bool,
++    /// Constant quality (0 best, 51 smallest) instead of a bitrate.
++    pub quality: Option<u32>,
+     pub keyint: u32,
+     pub ten_bit: bool,
+     /// The colour the stream says it is (BT.709 SDR, or BT.2020 with PQ / HLG for Main 10).
+@@ -543,10 +545,17 @@ impl QsvSession {
+         self.set_codec_value(codec_api, &CODECAPI_AVEncMPVGOPSize, self.config.keyint.max(1), "GOP size")
+     }
+ 
+-    /// The export's rate control: CBR or peak-constrained VBR.
++    /// The export's rate control: constant quality, CBR or peak-constrained VBR.
+     fn configure_rate_control(&self, codec_api: &ICodecAPI) -> Result<(), String> {
+-        let mode = if self.config.cbr { eAVEncCommonRateControlMode_CBR } else { eAVEncCommonRateControlMode_PeakConstrainedVBR };
+-        self.set_codec_value(codec_api, &CODECAPI_AVEncCommonRateControlMode, mode.0 as u32, "rate control mode")
++        let mode = match self.config.quality {
++            Some(_) => eAVEncCommonRateControlMode_Quality,
++            None if self.config.cbr => eAVEncCommonRateControlMode_CBR,
++            None => eAVEncCommonRateControlMode_PeakConstrainedVBR,
++        };
++        self.set_codec_value(codec_api, &CODECAPI_AVEncCommonRateControlMode, mode.0 as u32, "rate control mode")?;
++        let Some(q) = self.config.quality else { return Ok(()) };
++        // the quantizer around which the encoder holds the quality, on the scale the setting has; Intel's takes no 0
++        self.set_codec_value(codec_api, &CODECAPI_AVEncVideoEncodeQP, u64::from(q.max(1)), "quality")
+     }
+ 
+     fn configure_max_bitrate(&self, codec_api: &ICodecAPI) -> Result<(), String> {
+@@ -567,7 +576,9 @@ impl QsvSession {
+         self.configure_max_bitrate(codec_api)?;
+         // The average is set last: the mode and the peak each put this encoder back to one of its own, some
+         // 2 Mbit/s whatever the output media type says.
+-        self.configure_mean_bitrate(codec_api)?;
++        if self.config.quality.is_none() {
++            self.configure_mean_bitrate(codec_api)?;
++        }
+         // Packets are muxed with no decode delay, so B-frames are turned off. Not every encoder
+         // has the setting; one that reorders anyway fails the export at its first such packet.
+         if let Err(why) = self.set_codec_value(codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32, "B-frame count") {
+@@ -630,6 +641,10 @@ impl QsvSession {
+                 for why in self.configure_software(&codec_api) {
+                     log::warn!("{why}");
+                 }
++                // a default quality is not the one asked for
++                if self.config.quality.is_some() {
++                    self.configure_rate_control(&codec_api)?;
++                }
+             }
+         }
+ 
+@@ -934,10 +949,10 @@ pub struct QsvSession;
+ impl QsvSession {
+     /// Media Foundation encoders exist only on Windows.
+     pub fn new(config: Config) -> Result<Self, String> {
+-        let Config { source, codec, profile, size, rate, bitrate_kbps, max_bitrate_kbps, cbr, keyint, ten_bit, signal, level } = config;
++        let Config { source, codec, profile, size, rate, bitrate_kbps, max_bitrate_kbps, cbr, quality, keyint, ten_bit, signal, level } = config;
+         Err(format!(
+             "{} ({}) via Media Foundation is Windows-only (requested {}x{} at {}/{} fps, {:?} profile, \
+-             {} kbps (max {}, CBR: {}), keyframe every {}, 10-bit: {}, signal {:?}, level {:?})",
++             {} kbps (max {}, CBR: {}), quality {:?}, keyframe every {}, 10-bit: {}, signal {:?}, level {:?})",
+             source.name(),
+             codec.name(),
+             size.0,
+@@ -948,6 +963,7 @@ impl QsvSession {
+             bitrate_kbps,
+             max_bitrate_kbps,
+             cbr,
++            quality,
+             keyint,
+             ten_bit,
+             signal,
+diff --git a/crates/platform/src/videotoolbox_encode.rs b/crates/platform/src/videotoolbox_encode.rs
+index 6c5452fdf3402a3c101ee2756d3559963aaeb45b..813694b75845ba17a64795bb5e9d0c830213b5c8 100644
+--- a/crates/platform/src/videotoolbox_encode.rs
++++ b/crates/platform/src/videotoolbox_encode.rs
+@@ -47,7 +47,7 @@ use objc2_video_toolbox::{
+     VTCompressionSession, VTEncodeInfoFlags, VTSessionCopyProperty, VTSessionSetProperty, kVTCompressionPropertyKey_AllowFrameReordering,
+     kVTCompressionPropertyKey_AllowOpenGOP, kVTCompressionPropertyKey_AverageBitRate, kVTCompressionPropertyKey_ColorPrimaries,
+     kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+-    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
++    kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
+     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kVTCompressionPropertyKey_YCbCrMatrix, kVTProfileLevel_H264_Baseline_AutoLevel,
+     kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_H264_Main_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
+     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+@@ -88,13 +88,15 @@ impl VtProfile {
+     }
+ }
+ 
+-/// How the bitrate is controlled (kilobits per second).
++/// How the bitrate (kilobits per second) or the quality is controlled.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum VtRate {
+     /// Constant bitrate.
+     Cbr { kbps: u32 },
+     /// Average bitrate with a ceiling over one second.
+     Vbr { target_kbps: u32, max_kbps: u32 },
++    /// Constant quality, 0 (best) to 51 (smallest). Encoders of Intel Macs don't have it, and say so.
++    Quality { qp: u32 },
+ }
+ 
+ /// The pixel format a session takes its pictures in.
+@@ -635,6 +637,13 @@ impl VtEncoder {
+                     CFArray::<CFType>::from_objects(&[CFNumber::new_i32(bps(max_kbps.max(target_kbps)) / 8).as_ref(), CFNumber::new_f64(1.0).as_ref()]);
+                 let _ = set_value(session, limits_key, limits.as_ref());
+             }
++            VtRate::Quality { qp } => {
++                // SAFETY: reading an immutable framework constant.
++                let quality_key = unsafe { kVTCompressionPropertyKey_Quality };
++                // the framework counts from 0 (smallest) to 1 (best)
++                let quality = 1.0 - f64::from(qp.min(51)) / 51.0;
++                require(set_value(session, quality_key, CFNumber::new_f64(quality).as_ref()), "constant quality")?;
++            }
+         }
+ 
+         // BT.709, like the pictures we convert: written to the stream's VUI
+diff --git a/crates/platform/tests/amf_export.rs b/crates/platform/tests/amf_export.rs
+index 5a515894c4d10f91bcde6a47d6971d366be8b9fb..b7c4549c232a1391d23bbcbcade9dd2dcd5c4578 100644
+--- a/crates/platform/tests/amf_export.rs
++++ b/crates/platform/tests/amf_export.rs
+@@ -171,6 +171,7 @@ fn test_amf_h264_export_and_decode() {
+         bitrate_kbps: 1000,
+         max_bitrate_kbps: 1500,
+         cbr: false,
++        quality: None,
+         keyint: 24,
+         profile: filmcraft_platform::amf::Profile::H264High,
+         signal: Default::default(),
+diff --git a/crates/platform/tests/amf_probe.rs b/crates/platform/tests/amf_probe.rs
+index cc9a3b32648b223157776276876960912ee261f0..1a4a75a13058b4563b5de0727758e5d2529a8e3d 100644
+--- a/crates/platform/tests/amf_probe.rs
++++ b/crates/platform/tests/amf_probe.rs
+@@ -12,6 +12,7 @@ fn test_amf_safe_session_h264() {
+         bitrate_kbps: 1000,
+         max_bitrate_kbps: 1500,
+         cbr: false,
++        quality: None,
+         keyint: 30,
+         profile: Profile::H264High,
+         signal: Default::default(),
+@@ -51,6 +52,7 @@ fn test_amf_safe_session_hevc() {
+         bitrate_kbps: 1000,
+         max_bitrate_kbps: 1500,
+         cbr: false,
++        quality: None,
+         keyint: 30,
+         profile: Profile::HevcMain,
+         signal: Default::default(),
+diff --git a/crates/platform/tests/it/hardware_encode.rs b/crates/platform/tests/it/hardware_encode.rs
+index 4ea2c7b4e7d4fa086cba8385c14735f444955594..72ab85cd18e612f93e7f3d52a33be18e4adbf78b 100644
+--- a/crates/platform/tests/it/hardware_encode.rs
++++ b/crates/platform/tests/it/hardware_encode.rs
+@@ -174,7 +174,6 @@ fn declines_what_the_hardware_path_does_not_take() {
+     let ok = hardware_settings();
+     assert!(config_for(W, H, FPS, &ok).is_ok());
+     let declined = |s: &ExportSettings, what: &str| assert!(config_for(W, H, FPS, s).is_err(), "{what} must not use the hardware encoder");
+-    declined(&ExportSettings { bitrate_mode: BitrateMode::Crf, ..ok.clone() }, "CRF");
+     declined(&ExportSettings { signal: filmcraft_export::ColorSignal::PQ, ..ok.clone() }, "HDR");
+     declined(&ExportSettings { pixel_aspect: Some((4, 3)), ..ok.clone() }, "non-square pixels");
+     assert!(config_for(W, H, FrameRate { num: 0, den: 1 }, &ok).is_err());
+@@ -182,6 +181,9 @@ fn declines_what_the_hardware_path_does_not_take() {
+     assert!(config_for(W, H, FrameRate { num: -30, den: 1 }, &ok).is_err());
+     // square pixels, explicit or implied, are fine
+     assert!(config_for(W, H, FPS, &ExportSettings { pixel_aspect: Some((1, 1)), ..ok.clone() }).is_ok());
++    // constant quality is the framework's, whatever bitrate is set
++    let c = config_for(W, H, FPS, &ExportSettings { bitrate_mode: BitrateMode::Crf, qp: Some(30), ..ok.clone() }).unwrap();
++    assert_eq!(c.rate, VtRate::Quality { qp: 30 });
+     // the configuration follows the settings
+     let c =
+         config_for(W, H, FPS, &ExportSettings { h264_profile: H264Profile::Main, bitrate_mode: BitrateMode::Cbr, bitrate_kbps: 5000, ..ok.clone() }).unwrap();
+diff --git a/crates/platform/tests/it/nvenc_export.rs b/crates/platform/tests/it/nvenc_export.rs
+index df0f8b0cfe4c1c21d90385c3124c44db6994a5c3..d28f0b2173e740b78e0aa74cd316bca5c293a44e 100644
+--- a/crates/platform/tests/it/nvenc_export.rs
++++ b/crates/platform/tests/it/nvenc_export.rs
+@@ -186,6 +186,53 @@ fn cqp_multipass_lookahead_and_spatial_aq_encode_for_h264_and_hevc() {
+     }
+ }
+ 
++/// Constant quality takes the bitrate its pictures need, whatever bitrate is set, and the stream names a
++/// level decoders know: left to itself NVENC held 1080p H.264 to the 25 Mbit/s of level 4.0, and names
++/// level 7.3 for fine AV1, which libaom refuses.
++#[test]
++fn constant_quality_follows_its_number_at_a_level_that_plays() {
++    use filmcraft_isobmff::{CodecConfig, TrackKind};
++    let _one = crate::common::NVENC_SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    filmcraft_platform::register();
++    if !filmcraft_platform::nvenc::available() {
++        eprintln!("SKIPPED: no NVENC here");
++        return;
++    }
++    let (p, seq, m) = project(1920, 1080, 24);
++    let dir = tmp_dir();
++    let run = |format, mode, kbps, qp| {
++        let path = tmp(&dir, "quality.mp4");
++        let s = ExportSettings { format, bitrate_mode: mode, bitrate_kbps: kbps, qp, max_bitrate_kbps: None, ..settings(path.clone()) };
++        let report = export(&p, seq, &s, &m, &Progress::default()).unwrap();
++        assert_eq!((report.encoder_id.as_str(), report.warnings.len()), ("nvenc", 0), "{format:?}: {:?}", report.warnings);
++        let bytes = std::fs::read(&path).unwrap();
++        let file = filmcraft_isobmff::open(&bytes[..]).unwrap();
++        let level = match &file.tracks[file.track_of_kind(TrackKind::Video).unwrap()].entries[0].codec {
++            CodecConfig::Avc(a) => a.level,
++            CodecConfig::Hevc(h) => h.general_level_idc,
++            CodecConfig::Av1(a) => a.seq_level_idx_0,
++            other => panic!("{format:?}: {other:?}"),
++        };
++        (bytes.len(), level)
++    };
++    use filmcraft_platform::nvenc::{av1_available, hevc_available};
++    for (format, here) in [(Format::H264, true), (Format::Hevc, hevc_available()), (Format::Av1, av1_available())] {
++        if !here {
++            continue;
++        }
++        let [fine, coarse] = [18, 36].map(|qp| run(format, BitrateMode::Crf, 100, Some(qp)));
++        eprintln!("{format:?}: quality 18 {fine:?}, 36 {coarse:?} (bytes, level)");
++        // 24 pictures at the 100 kbit/s of the bitrate setting would be 12 KB
++        assert!(fine.0 > 2 * coarse.0 && fine.0 > 60_000, "{format:?}: {fine:?} {coarse:?}");
++        let plays = |level: u8| match format {
++            Format::H264 => (41..=51).contains(&level),
++            Format::Hevc => level <= 153,
++            _ => level < 20 || level == 31,
++        };
++        assert!(plays(fine.1), "{format:?}: level {}", fine.1);
++    }
++}
++
+ #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+ #[test]
+ fn vulkan_rgba_and_host_rgba_match_after_nvenc_reorders_pictures() {
+diff --git a/crates/platform/tests/it/qsv_export.rs b/crates/platform/tests/it/qsv_export.rs
+index 1188b5e9dff3935e9202938cd1f4457aee2a13af..107ae7070f5b8f7a8b7ffbd72fbaac9ee9d4814e 100644
+--- a/crates/platform/tests/it/qsv_export.rs
++++ b/crates/platform/tests/it/qsv_export.rs
+@@ -66,10 +66,10 @@ fn encoders_open_on_several_threads_at_once() {
+     assert!(opened.is_multiple_of(12), "{opened} sessions opened, of 12 of each codec");
+ }
+ 
+-/// Bytes a second of 640x360 pictures of noise at 30 fps takes in each of `settings`, with the Intel encoder;
+-/// None where this computer has none.
++/// Bytes a second of 640x360 pictures of noise at 30 fps takes in each of `settings`, with the encoder of
++/// `factory`; None where this computer has none.
+ #[cfg(target_os = "windows")]
+-fn sizes<const N: usize>(format: Format, settings: [ExportSettings; N]) -> Option<[usize; N]> {
++fn sizes<const N: usize>(factory: filmcraft_export::EncoderFactory, format: Format, settings: [ExportSettings; N]) -> Option<[usize; N]> {
+     let noise = |index: u64| {
+         let mut x = index + 1;
+         let mut next = || {
+@@ -92,21 +92,30 @@ fn sizes<const N: usize>(format: Format, settings: [ExportSettings; N]) -> Optio
+     Some(out)
+ }
+ 
+-/// Intel's encoder keeps to the bitrate it is asked for: it kept to some 2 Mbit/s of its own in the VBR mode,
+-/// the default one.
++/// Intel's encoder keeps to the bitrate it is asked for (it kept to some 2 Mbit/s of its own in the VBR mode,
++/// the default one), and every Media Foundation encoder to the quality it is asked for whatever the bitrate.
+ #[cfg(target_os = "windows")]
+ #[test]
+-fn intel_encoders_keep_to_the_bitrate() {
+-    use filmcraft_export::BitrateMode::{Cbr, Vbr1Pass};
+-    for format in [Format::H264, Format::Hevc] {
+-        let at = |bitrate_mode, bitrate_kbps| ExportSettings { format, bitrate_mode, bitrate_kbps, ..Default::default() };
+-        let Some([vbr, more, cbr]) = sizes(format, [at(Vbr1Pass, 8000), at(Vbr1Pass, 24_000), at(Cbr, 8000)]) else {
++fn media_foundation_encoders_keep_to_the_bitrate_or_the_quality() {
++    use filmcraft_export::BitrateMode::{Cbr, Crf, Vbr1Pass};
++    let encoders = [
++        (true, factory as filmcraft_export::EncoderFactory, Format::H264),
++        (true, factory, Format::Hevc),
++        (false, filmcraft_platform::qsv::export::mf_software_factory, Format::H264),
++    ];
++    for (intel, factory, format) in encoders {
++        let at = |bitrate_mode, bitrate_kbps, qp| ExportSettings { format, bitrate_mode, bitrate_kbps, qp, ..Default::default() };
++        let asked = [at(Vbr1Pass, 8000, None), at(Vbr1Pass, 24_000, None), at(Cbr, 8000, None), at(Crf, 100, Some(18)), at(Crf, 100, Some(36))];
++        let Some([vbr, more, cbr, fine, coarse]) = sizes(factory, format, asked) else {
+             eprintln!("SKIPPED: no such encoder for {format:?} here");
+             continue;
+         };
++        eprintln!("{format:?}: VBR 8 Mbit/s {vbr}, 24 {more}, CBR 8 {cbr}; quality 18 {fine}, 36 {coarse} bytes");
+         for (size, mbps) in [(vbr, 8), (more, 24), (cbr, 8)] {
+-            assert!((mbps * 60_000..mbps * 200_000).contains(&size), "{format:?}: {size} bytes for a second at {mbps} Mbit/s");
++            // the software encoder's own rate control cannot hold noise
++            assert!(!intel || (mbps * 60_000..mbps * 200_000).contains(&size), "{format:?}: {size} bytes for a second at {mbps} Mbit/s");
+         }
++        assert!(coarse > 100_000 && fine > 2 * coarse, "{format:?}: {fine} and {coarse} bytes");
+     }
+ }
+ 
+diff --git a/crates/platform/tests/nvenc_av1.rs b/crates/platform/tests/nvenc_av1.rs
+index 5772fa21db62fe4ed89d0c5633fa4108918cce30..689600b4c7c2178994984131feb729ec0a877324 100644
+--- a/crates/platform/tests/nvenc_av1.rs
++++ b/crates/platform/tests/nvenc_av1.rs
+@@ -204,6 +204,7 @@ fn main10_encodes_hdr_signal_and_repeated_keyframes() {
+         bitrate_kbps: 8000,
+         max_bitrate_kbps: 12000,
+         cbr: false,
++        quality: None,
+         keyint: 4,
+         profile: Profile::Av1Main10,
+         level: None,
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 2f44aee4bc567558307b8ca39c769deeaed07501..68f202c730802597dfd1afbc6e218333b5eca1ff 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -41,6 +41,7 @@
+ 	(RGB) Output White Level	(RGB) 출력 흰색 레벨
+ 	+ Cmd	+ Cmd
+ 	+ Opt	+ Opt
++	0 best, 51 smallest	0 가장 좋음, 51 가장 작음
+ 	0 fastest, 8 smallest	0 가장 빠름, 8 가장 작음
+ 	1 file	파일 1개
+ 	10 Bit Black Point	10비트 검정 점
+@@ -742,7 +743,7 @@
+ 	Creative	크리에이티브
+ 	Creator	작성자
+ 	Credits	크레딧
+-	CRF (constant quality)	CRF (고정 품질)
++	CRF (constant quality)	CRF (화질 기준)
+ 	Crop	자르기
+ 	Crop Less <-> Smooth More	덜 자르기 <-> 더 부드럽게
+ 	Cross Displacement	교차 변위
+@@ -2387,7 +2388,7 @@
+ 	Push (Legacy)	밀기(레거시)
+ 	Q	Q
+ 	Quality	품질
+-	Quality (CRF)	품질(CRF)
++	Quality (CRF)	화질(CRF)
+ 	Queue ({n})	대기열({n})
+ 	Quick Export	빠른 내보내기
+ 	Quick Export: open a sequence first	빠른 내보내기: 먼저 시퀀스를 여세요
+@@ -5469,7 +5470,6 @@
+ @msg	{codec} cannot be written in Matroska: choose H.264, H.265, AV1 or Motion JPEG	Matroska에 {codec} 영상을 담을 수 없습니다. H.264 · H.265 · AV1 · Motion JPEG 중에서 고르세요
+ @msg	{codec} encoder not available: {why}	{codec} 인코더를 쓸 수 없습니다: {why}
+ @msg	{codec} encoder not available	{codec} 인코더를 쓸 수 없습니다
+-@msg	{codec} export has no CRF mode: choose CBR, VBR or CQP	{codec} 내보내기에는 CRF 방식이 없습니다. CBR · VBR · CQP 중에서 고르세요
+ @msg	{format} export is not supported in this version: choose another format or preset	{format} 내보내기는 이 버전에서 지원하지 않습니다. 다른 형식이나 프리셋을 고르세요
+ @msg	{order} field order: Filmvisor's encoders write progressive frames	{order} 필드 순서로는 내보낼 수 없습니다. Filmvisor의 인코더는 프로그레시브로만 씁니다
+ @msg	{a}; {b}	{a}; {b}
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index b995638597024c66d793de9c309e24070ac217ab..c2acf788a562fb382e7d05e9dbadf862bd4abc3b 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -648,7 +648,7 @@ fn dynamic_names() -> Vec<String> {
+     filmcraft_engine::proxies::presets().for_each(|p| push(&mut out, p.label));
+     ex::Placement::ALL.iter().for_each(|p| push(&mut out, p.label()));
+     [ex::FieldOrder::Progressive, ex::FieldOrder::UpperFirst, ex::FieldOrder::LowerFirst].iter().for_each(|f| push(&mut out, f.label()));
+-    [ex::BitrateMode::Cbr, ex::BitrateMode::Vbr1Pass, ex::BitrateMode::Cqp].iter().for_each(|m| push(&mut out, m.label()));
++    [ex::BitrateMode::Cbr, ex::BitrateMode::Vbr1Pass, ex::BitrateMode::Crf, ex::BitrateMode::Cqp].iter().for_each(|m| push(&mut out, m.label()));
+     [ex::H264Profile::Baseline, ex::H264Profile::Main, ex::H264Profile::High].iter().for_each(|p| push(&mut out, p.label()));
+     crate::panels::export_mode::RANGES.iter().for_each(|(_, l)| push(&mut out, l));
+     crate::panels::export_mode::PARS.iter().for_each(|(l, _)| push(&mut out, l));
+diff --git a/crates/ui-egui/src/panels/export_mode/settings.rs b/crates/ui-egui/src/panels/export_mode/settings.rs
+index a41aaf5df0a8bd2aa6cd9d9a09f33e9ec74912f5..b151034aa20a0d19d24450a88e51c2823569e91a 100644
+--- a/crates/ui-egui/src/panels/export_mode/settings.rs
++++ b/crates/ui-egui/src/panels/export_mode/settings.rs
+@@ -521,7 +521,7 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
+             // constant QP and the rate controls below need an encoder that takes them
+             let hw_rate_control = filmcraft_engine::export::cqp_available(f);
+             Field::new(tl!("Bitrate Encoding")).show(ui, |ui, _| {
+-                let o = [BitrateMode::Cbr, BitrateMode::Vbr1Pass, BitrateMode::Cqp];
++                let o = [BitrateMode::Cbr, BitrateMode::Vbr1Pass, BitrateMode::Crf, BitrateMode::Cqp];
+                 let no_cqp = (!hw_rate_control).then(|| tl!("Constant QP needs a hardware encoder that takes these settings"));
+                 let labels: Vec<(String, Option<&str>)> =
+                     o.iter().map(|m| (m.label().to_string(), if *m == BitrateMode::Cqp { no_cqp } else { None })).collect();
+@@ -531,9 +531,10 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
+                     s.bitrate_mode = o[i];
+                 }
+             });
+-            if s.bitrate_mode == BitrateMode::Cqp {
+-                Field::new(tl!("Quantizer (QP)")).show(ui, |ui, _| {
+-                    let field = NumberField::new(tl!("Quantizer"), Bind::given(Some(f64::from(s.qp.unwrap_or(23)))))
++            if matches!(s.bitrate_mode, BitrateMode::Crf | BitrateMode::Cqp) {
++                let label = if s.bitrate_mode == BitrateMode::Crf { tl!("Quality (CRF)") } else { tl!("Quantizer (QP)") };
++                Field::new(label).show(ui, |ui, _| {
++                    let field = NumberField::new(label, Bind::given(Some(f64::from(s.constant_quality().or(s.qp).unwrap_or(23)))))
+                         .range(0.0..=51.0)
+                         .scrub_step(1.0)
+                         .unit("")
+@@ -542,6 +543,7 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
+                     if let Some(qp) = edited(ui, field) {
+                         s.qp = Some(qp.round() as u32);
+                     }
++                    Text::new(tl!("0 best, 51 smallest")).role(TypeRole::Caption).show(ui);
+                 });
+             } else if let Some(bpp) = s.adaptive_bitrate {
+                 // the adaptive rate and its Set button share the row, as production's

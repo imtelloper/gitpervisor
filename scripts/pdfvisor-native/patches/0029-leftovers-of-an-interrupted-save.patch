@@ -1,0 +1,270 @@
+Pdfvisor patch 0029 — a save clears what an interrupted one left beside the file
+
+Base: v0.23.2 + 0001-0028.
+
+A save writes `.name.pdf.<process>-<n>.craft_tmp` beside the file and renames it into place. An app that was killed in
+between left that file there for good. The next save of the same document now removes it, and only what is surely ours:
+the name must be exactly the one a save of this file writes, the file at least a day old, and nobody writing it any more
+(on Windows it can be opened alone, elsewhere the process in its name is gone). It happens after the document was written,
+never on opening: until then the leftover may be the only copy of what was being saved.
+
+- crates/platform/src/leftovers.rs.
+- crates/ui-egui/src/editing/save.rs: on a thread of its own, after a save.
+- crates/automation/src/paths.rs: after a write.
+
+diff --git a/crates/automation/src/paths.rs b/crates/automation/src/paths.rs
+index 71c2503dc..60bf57f90 100644
+--- a/crates/automation/src/paths.rs
++++ b/crates/automation/src/paths.rs
+@@ -167,5 +167,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+     // staging file is written, flushed (delayed writeback failures surface before the
+     // destination is replaced or a document marked clean), closed and renamed; a failure at any
+     // step removes it and leaves the destination as it was.
+-    craft::atomic::atomic_write(path, bytes).map_err(|e| failed(format!("{}: {e}", path.display())))
++    craft::atomic::atomic_write(path, bytes).map_err(|e| failed(format!("{}: {e}", path.display())))?;
++    pdfcraft_platform::leftovers::clear(path);
++    Ok(())
+ }
+diff --git a/crates/automation/tests/it/automation.rs b/crates/automation/tests/it/automation.rs
+index cbc51fc04..e28c746b6 100644
+--- a/crates/automation/tests/it/automation.rs
++++ b/crates/automation/tests/it/automation.rs
+@@ -5706,6 +5706,23 @@ fn creating_from_text_refuses_what_the_font_cannot_draw() {
+     assert!(refusal.contains("U+1F600"), "{refusal}");
+ }
+ 
++/// Pdfvisor: writing a file removes what an interrupted write of it left beside it days ago.
++#[test]
++fn a_save_clears_what_an_interrupted_one_left() {
++    let dir = workdir("leftover");
++    let days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
++    let (left, other) = (dir.join(".a.pdf.2147483647-0.craft_tmp"), dir.join(".b.pdf.2147483647-0.craft_tmp"));
++    for path in [&left, &other] {
++        std::fs::File::create(path).unwrap().set_modified(days_ago).unwrap();
++    }
++    let mut a = auto(&dir);
++    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
++    ok(&mut a, "page_rotate", json!({ "doc": doc, "pages": [1], "degrees": 90 }));
++    assert!(left.exists());
++    ok(&mut a, "doc_save", json!({ "doc": doc }));
++    assert!(!left.exists() && other.exists(), "only the saved file's");
++}
++
+ #[test]
+ fn creating_from_multiple_files_through_tools() {
+     let dir = workdir("create-multiple");
+diff --git a/crates/platform/Cargo.toml b/crates/platform/Cargo.toml
+index 4342565a0..61cd98b41 100644
+--- a/crates/platform/Cargo.toml
++++ b/crates/platform/Cargo.toml
+@@ -15,6 +15,10 @@ log = { workspace = true }
+ # Atomic saves use explicit xattr size queries and fall back to plain fsync if F_FULLFSYNC is refused.
+ rustix = { version = "1.1.6", features = ["fs"] }
+ 
++[target.'cfg(unix)'.dependencies]
++# Whether the process that left a temporary file still runs.
++rustix = { version = "1.1.6", features = ["process"] }
++
+ [target.'cfg(target_os = "linux")'.dependencies]
+ # Already in the dependency graph through the accessibility integration. The portal watcher
+ # uses the async API so dropping it can cancel an idle subscription without polling.
+diff --git a/crates/platform/src/leftovers.rs b/crates/platform/src/leftovers.rs
+new file mode 100644
+index 000000000..b5c606d28
+--- /dev/null
++++ b/crates/platform/src/leftovers.rs
+@@ -0,0 +1,127 @@
++//! What an interrupted save leaves behind. A save writes `.{file}.{pid}-{n}.craft_tmp` beside the
++//! file and renames it into place (`craft::atomic`); an app that is killed in between never comes
++//! back for it, and the next save takes another name.
++
++use std::path::Path;
++use std::time::Duration;
++
++/// How long such a file must have been left: as long as the framework waits with those in its own
++/// recovery folder, far longer than any save takes.
++const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
++
++/// Remove what interrupted saves of `file` left beside it. For a `file` that has just been written:
++/// a leftover may be whole, and until then be the only copy of what was being saved.
++pub fn clear(file: &Path) {
++    clear_older(file, ABANDONED);
++}
++
++/// [`clear`] on a thread of its own, as the folder may be large, or on a slow network drive.
++pub fn clear_in_background(file: &Path) {
++    let file = file.to_path_buf();
++    if let Err(e) = std::thread::Builder::new().name("leftover-saves".into()).spawn(move || clear(&file)) {
++        log::debug!("leftovers of interrupted saves were not looked for: {e}");
++    }
++}
++
++fn clear_older(file: &Path, age: Duration) {
++    // A save through a link writes beside the file the link names.
++    let Ok(file) = std::fs::canonicalize(file) else { return };
++    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else { return };
++    let Ok(entries) = std::fs::read_dir(dir) else { return };
++    for entry in entries.flatten() {
++        let Some(writer) = entry.file_name().to_str().and_then(|temp| writer_of(temp, name)) else { continue };
++        let plain = entry.metadata().ok().filter(std::fs::Metadata::is_file);
++        let left = plain.and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
++        if left.is_some_and(|left| left >= age) && abandoned(&entry.path(), writer) {
++            match std::fs::remove_file(entry.path()) {
++                Ok(()) => log::info!("removed what an interrupted save left: {}", entry.path().display()),
++                Err(e) => log::debug!("{}: {e}", entry.path().display()),
++            }
++        }
++    }
++}
++
++/// The process that wrote `temp` to save a file called `name`; `None` for any other file. The names
++/// are those of `craft::atomic::temp_name`, which keeps the first 128 bytes of `name`.
++fn writer_of(temp: &str, name: &str) -> Option<u32> {
++    let (stem, number) = temp.strip_prefix('.')?.strip_suffix(".craft_tmp")?.rsplit_once('.')?;
++    let (pid, n) = number.split_once('-')?;
++    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
++    (name.get(..name.floor_char_boundary(128)) == Some(stem) && digits(pid) && digits(n)).then(|| pid.parse().ok())?
++}
++
++/// Whether nobody is writing `path` any more: a writer keeps it open.
++#[cfg(windows)]
++fn abandoned(path: &Path, _writer: u32) -> bool {
++    use std::os::windows::fs::OpenOptionsExt;
++    std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_ok()
++}
++
++/// Whether the process that was writing `path` is gone.
++#[cfg(unix)]
++fn abandoned(_path: &Path, writer: u32) -> bool {
++    let pid = i32::try_from(writer).ok().and_then(rustix::process::Pid::from_raw);
++    pid.is_some_and(|pid| rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
++}
++
++#[cfg(not(any(windows, unix)))]
++fn abandoned(_path: &Path, _writer: u32) -> bool {
++    false
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_the_leftovers_of_this_file_are_known() {
++        assert_eq!(writer_of(".보고서.pdf.4120-7.craft_tmp", "보고서.pdf"), Some(4120));
++        for other in [
++            "보고서.pdf.4120-7.craft_tmp",
++            ".보고서.pdf.4120-7.tmp",
++            ".보고서.pdf.craft_tmp",
++            ".보고서.pdf.4120.craft_tmp",
++            ".보고서.pdf.+412-7.craft_tmp",
++            ".보고서.pdf.-7.craft_tmp",
++            ".보고서.pdf.bak.4120-7.craft_tmp",
++            ".old보고서.pdf.4120-7.craft_tmp",
++        ] {
++            assert_eq!(writer_of(other, "보고서.pdf"), None, "{other}");
++        }
++        // 43 letters of three bytes: the name is cut after the 42nd.
++        let long = "가".repeat(43);
++        assert_eq!(writer_of(&format!(".{}.1-0.craft_tmp", "가".repeat(42)), &long), Some(1));
++        assert_eq!(writer_of(&format!(".{long}.1-0.craft_tmp"), &long), None);
++    }
++
++    /// A day-old leftover of the file goes; a fresh one, one still open and other files stay.
++    #[test]
++    fn leftovers_go_once_they_are_old_and_nobody_writes_them() {
++        let dir = std::env::temp_dir().join(format!("pdfcraft-leftovers-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        // No system gives out this process number.
++        let temp = |name: &str| dir.join(format!(".{name}.2147483647-0.craft_tmp"));
++        let days = |n: u64| std::time::SystemTime::now() - Duration::from_secs(n * 25 * 60 * 60);
++        let make = |path: &Path, at| {
++            let file = std::fs::File::create(path).unwrap();
++            file.set_modified(at).unwrap();
++            file
++        };
++        let document = dir.join("a.pdf");
++        std::fs::write(&document, b"saved").unwrap();
++        make(&temp("a.pdf"), days(0));
++        make(&temp("b.pdf"), days(2));
++        make(&dir.join(".a.pdf.craft_tmp"), days(2));
++        let open = make(&temp("a.pdf").with_file_name(format!(".a.pdf.{}-1.craft_tmp", std::process::id())), days(2));
++        clear(&document);
++        let count = || std::fs::read_dir(&dir).unwrap().count();
++        assert_eq!(count(), 5, "nothing here is a leftover to remove");
++        drop(open);
++        make(&temp("a.pdf"), days(2));
++        clear(&document);
++        assert!(!temp("a.pdf").exists() && temp("b.pdf").exists() && document.exists());
++        // On Windows a file nobody has open is enough; elsewhere its process, this one, runs.
++        assert_eq!(count(), if cfg!(windows) { 3 } else { 4 });
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++}
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index ce49e91dd..87a0661d7 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -6,4 +6,5 @@
+ 
+ pub mod crypto_env;
+ pub mod desktop_theme;
++pub mod leftovers;
+ pub mod zone;
+diff --git a/crates/ui-egui/src/editing/save.rs b/crates/ui-egui/src/editing/save.rs
+index ccf5d4073..5796cbde2 100644
+--- a/crates/ui-egui/src/editing/save.rs
++++ b/crates/ui-egui/src/editing/save.rs
+@@ -487,7 +487,7 @@ impl PdfCraftApp {
+     /// the document's own file kept as it is, make `dest` the document's file. Returns `true` if
+     /// written. The service writes atomically on the desktop and hands the bytes to the page or
+     /// the browser's downloads on the web.
+-    fn save_doc_to(&mut self, ctx: &egui::Context, id: DocId, dest: &Path, target: SaveTarget) -> bool {
++    pub(super) fn save_doc_to(&mut self, ctx: &egui::Context, id: DocId, dest: &Path, target: SaveTarget) -> bool {
+         let dest_text = dest.to_string_lossy().into_owned();
+         let Some((_, bytes)) = self.document_bytes(ctx, id, target, Some(&dest_text)) else { return false };
+         let intent = if target == SaveTarget::InPlace { WriteIntent::Save } else { WriteIntent::SaveAs };
+@@ -501,6 +501,8 @@ impl PdfCraftApp {
+         // Our own write is not a change on disk to reload (#431), and the flow is free again.
+         #[cfg(not(target_arch = "wasm32"))]
+         self.save_flow.written(&mut self.watch, id, dest);
++        #[cfg(not(target_arch = "wasm32"))]
++        pdfcraft_platform::leftovers::clear_in_background(dest);
+         if !self.finish_save(ctx, id, bytes, Some(dest_text)) {
+             return false;
+         }
+diff --git a/crates/ui-egui/src/editing/tests.rs b/crates/ui-egui/src/editing/tests.rs
+index 97446c245..a883c6e76 100644
+--- a/crates/ui-egui/src/editing/tests.rs
++++ b/crates/ui-egui/src/editing/tests.rs
+@@ -112,6 +112,30 @@ fn host_save_delivers_pathless_document_and_preserves_failures() {
+     assert_eq!(reopened.get(opened).unwrap().info.pages[0].rotation, 90);
+ }
+ 
++/// Pdfvisor: a save removes what one of the same file that was interrupted days ago left beside it.
++#[test]
++fn a_save_clears_what_an_interrupted_one_left() {
++    let dir = staging_dir("leftover");
++    let (path, left) = (dir.join("a.pdf"), dir.join(".a.pdf.2147483647-0.craft_tmp"));
++    std::fs::write(&path, one_page_pdf()).unwrap();
++    let days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
++    std::fs::File::create(&left).unwrap().set_modified(days_ago).unwrap();
++    let mut app = crate::PdfCraftApp::for_unit_tests();
++    let ctx = egui::Context::default();
++    app.open_bytes(&ctx, "a.pdf", Some(path.to_string_lossy().into_owned()), one_page_pdf()).unwrap();
++    let id = app.views[0].id;
++    app.apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
++    assert!(left.exists(), "opening leaves it: it may be the only copy of what was being saved");
++    assert!(app.save_doc_to(&ctx, id, &path, SaveTarget::InPlace));
++    // It is looked for on a thread of its own.
++    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
++    while left.exists() && std::time::Instant::now() < until {
++        std::thread::sleep(std::time::Duration::from_millis(5));
++    }
++    assert!(!left.exists() && path.exists());
++    std::fs::remove_dir_all(&dir).unwrap();
++}
++
+ /// `one_page_pdf`, opening without a password, whose permissions refuse changes.
+ fn no_changes_pdf() -> Vec<u8> {
+     let mut doc = pdfcraft_cos::Document::open(std::sync::Arc::new(one_page_pdf())).unwrap();

@@ -30,7 +30,7 @@ fn write_ifd(out: &mut Vec<u8>, mut entries: Vec<Entry>) -> usize {
     out.extend((entries.len() as u16).to_le_bytes());
     for (tag, kind, mut value) in entries {
         let size = match kind {
-            1 | 2 => 1,
+            1 | 2 | 7 => 1,
             3 => 2,
             4 => 4,
             _ => 8,
@@ -184,7 +184,60 @@ fn a_raw_file_whose_end_is_missing_says_so_and_a_whole_one_does_not() {
     };
     let mut orf = camera_tiff();
     orf[..4].copy_from_slice(b"IIRO");
-    for (name, whole) in [("tiff", camera_tiff()), ("orf", orf), ("raf", raf), ("cr3", cr3), ("rw2", rw2)] {
+    // 화소가 두 벌인 Fujifilm — 둘째 벌의 (자리, 길이)는 떨어진 칸에 있다.
+    let mut raf_two = raf.clone();
+    raf_two[128..136].copy_from_slice(&[4300u32, 2000].map(u32::to_be_bytes).concat());
+    raf_two.resize(6300, 0);
+    // `tiff` 의 첫 목록 뒤, `length` 바이트까지가 센서 데이터다.
+    let table = |mark: &[u8; 4], entries: Vec<Entry>, length: usize| {
+        let mut out = [&mark[..], &8u32.to_le_bytes()].concat();
+        write_ifd(&mut out, entries);
+        out.resize(length, 0);
+        out
+    };
+    // 옛 Panasonic: 자리는 띠 칸에 있고, 길이 칸에는 풀었을 때 크기가 적혀 있다.
+    let l10 = table(b"II*\0", vec![shorts(2, &[140]), shorts(3, &[50]), shorts(0x0a, &[12]), shorts(0x0b, &[34316]), shorts(0x2d, &[3]), longs(273, &[512]), longs(279, &[14_000])], 512 + 8000);
+    // 새 Panasonic: 세로로 자른 조각마다 (자리)와 (비트로 센 길이)가 있다.
+    let columns = |values: [u32; 2]| [&[2, 0][..], &values.map(u32::to_le_bytes).concat(), &[0; 40]].concat();
+    let gh6 = table(b"IIU\0", vec![shorts(0x0a, &[14]), shorts(0x2d, &[8]), (0x44, 7, columns([512, 1536])), (0x46, 7, columns([8000, 24_001])), longs(0x118, &[512])], 1536 + 3001);
+    // Samsung NX10: 압축 번호는 있지만 정말 압축하지 않은 크기로 담는다.
+    let nx10 = table(b"II*\0", vec![shorts(256, &[100]), shorts(257, &[50]), shorts(258, &[16]), shorts(259, &[32770]), longs(273, &[512]), longs(279, &[10_000])], 512 + 10_000);
+    // Phase One: 센서 데이터가 앞, 목록이 파일 끝에 있다.
+    let list_at_the_end = {
+        let mut out = b"II*\0\0\0\0\0IIIICwaR".to_vec();
+        out.resize(5000, 0);
+        let ifd = write_ifd(&mut out, vec![shorts(256, &[100])]);
+        out[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
+        out
+    };
+    let mrw = {
+        let mut out = [&b"\0MRM"[..], &100u32.to_be_bytes(), b"\0PRD\0\0\0\x18\0\0\0\0\0\0\0\0", &[0, 40, 0, 50, 0, 0, 0, 0, 12]].concat();
+        out.resize(8 + 100 + 40 * 50 * 12 / 8, 0);
+        out
+    };
+    let x3f = {
+        let mut out = b"FOVb".to_vec();
+        out.resize(3000, 0);
+        out.extend([&b"SECd\0\0\x02\0"[..], &1u32.to_le_bytes(), &[0; 12], &3000u32.to_le_bytes()].concat());
+        out
+    };
+    let wholes = [
+        ("tiff", camera_tiff()),
+        ("orf", orf),
+        ("raf", raf),
+        ("raf_two", raf_two),
+        ("cr3", cr3),
+        ("rw2", rw2),
+        ("l10", l10),
+        ("gh6", gh6),
+        ("nx10", nx10),
+        ("mrw", mrw),
+        ("x3f", x3f),
+        ("crw", crw(90, &jpeg(16, 8, [9; 3]))),
+    ];
+    // 목록이 시작이라도 남아 있으면 그 안의 값만 모를 뿐이라 잘렸다고 하지 않는다.
+    assert!(!is_cut_short(&list_at_the_end) && is_cut_short(&list_at_the_end[..5000]) && is_cut_short(&list_at_the_end[..3000]));
+    for (name, whole) in wholes {
         assert!(!is_cut_short(&whole), "{name}");
         assert!(!is_cut_short(&[&whole[..], b"padding"].concat()), "{name} with something behind it");
         for kept in [whole.len() - 1, whole.len() * 3 / 4] {
@@ -209,8 +262,8 @@ fn a_raw_table_that_makes_no_sense_is_not_a_cut_file() {
         with(vec![longs(273, &[99_999])]),
         // 압축한 조각의 길이 칸에 풀었을 때 크기(200 × 50 × 2)가 적혀 있다.
         with(vec![shorts(256, &[200]), shorts(257, &[50]), shorts(258, &[16]), shorts(259, &[7]), longs(273, &[512]), longs(279, &[20_000])]),
-        // Panasonic DMC-L10 도 그렇게 적는다 — 크기와 압축은 제 칸에 있다.
-        with(vec![shorts(2, &[200]), shorts(3, &[50]), shorts(0x0a, &[12]), shorts(0x0b, &[34316]), shorts(0x2d, &[3]), longs(273, &[512]), longs(279, &[20_000])]),
+        // Panasonic 도 그렇게 적고, 모르는 압축 판이면 정말 길이를 셀 수 없다.
+        with(vec![shorts(2, &[200]), shorts(3, &[50]), shorts(0x0a, &[12]), shorts(0x0b, &[34316]), shorts(0x2d, &[99]), longs(273, &[512]), longs(279, &[20_000])]),
         // 갤럭시 S9 · S10: 센서 데이터는 온전하고, 그 뒤 손톱 그림의 길이만 파일 끝을 넘게 적혀 있다.
         camera_tiff_with_small_picture(9000, 7000),
         // 딸린 목록이 엉뚱한 곳을 가리킨다.
@@ -230,9 +283,223 @@ fn a_raw_table_that_makes_no_sense_is_not_a_cut_file() {
 #[test]
 fn an_opened_raw_photo_tells_that_its_file_is_cut() {
     let whole = camera_tiff();
-    let shown = |bytes: &[u8]| decode(bytes, "a.nef").map(|p| (p.width, p.height, p.camera_preview, p.cut_short, p.alpha_lost));
+    let shown = |bytes: &[u8]| decode(bytes, "a.nef", None).map(|p| (p.width, p.height, p.camera_preview, p.cut_short, p.alpha_lost));
     assert_eq!(shown(&whole), Ok((96, 64, true, false, false)));
     assert_eq!(shown(&whole[..whole.len() - 3000]), Ok((96, 64, true, true, false)));
+    // 미리보기까지 잘려 나갔으면 까닭이 확장이 아니라 파일이라고 말한다.
+    let mut no_preview = b"II*\0\0\0\0\0".to_vec();
+    let ifd = write_ifd(&mut no_preview, vec![longs(273, &[1000]), longs(279, &[5000])]);
+    no_preview[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
+    no_preview.resize(6000, 0);
+    assert!(matches!(decode(&no_preview, "a.nef", None), Err(Error::CannotOpen(_))));
+    assert_eq!(decode(&no_preview[..4000], "a.nef", None), Err(Error::CutShort));
+}
+
+/// 첫 목록에 `width` × `height` 단색 그림을 압축 없이 띠 둘로 담은 TIFF.
+fn plain_tiff((width, height): (u16, u16), rgb: [u8; 3], mut more: Vec<Entry>) -> Vec<u8> {
+    let mut out = b"II*\0\0\0\0\0".to_vec();
+    out.resize(32, 0);
+    let size = usize::from(width) * usize::from(height) * 3;
+    out.extend(rgb.repeat(size / 3));
+    more.extend([shorts(256, &[width]), shorts(257, &[height]), shorts(258, &[8; 3]), shorts(259, &[1]), shorts(262, &[2]), shorts(277, &[3])]);
+    more.extend([longs(273, &[32, 32 + 30]), longs(279, &[30, size - 30])]);
+    let ifd = write_ifd(&mut out, more);
+    out[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
+    out
+}
+
+#[test]
+fn a_raw_without_a_jpeg_shows_the_plain_picture_of_its_first_list() {
+    let p = preview::decode(&plain_tiff((40, 20), [200, 90, 30], vec![shorts(274, &[6])])).expect("a preview");
+    assert_eq!((p.width, p.height, p.camera_preview, at(&p, 0.9, 0.9)), (20, 40, true, [200, 90, 30, 255]));
+    // JPEG 이 있으면 그것이다.
+    let with_jpeg = [plain_tiff((40, 20), [200, 90, 30], Vec::new()), jpeg(16, 8, [0; 3])].concat();
+    assert_eq!(preview::decode(&with_jpeg).map(|p| p.width), Some(16));
+    // 크기와 맞지 않거나 파일 밖에 있는 띠는 그림이 아니다.
+    let whole = plain_tiff((40, 20), [9; 3], Vec::new());
+    let mut wide = whole.clone();
+    let width = wide.windows(12).position(|w| w == [0, 1, 3, 0, 1, 0, 0, 0, 40, 0, 0, 0]).expect("the width") + 8;
+    wide[width] = 41;
+    assert!(preview::decode(&wide).is_none());
+    let mut far = whole;
+    let strip = far.windows(4).rposition(|w| w == 62u32.to_le_bytes()).expect("the second strip");
+    far[strip..strip + 4].copy_from_slice(&9000u32.to_le_bytes());
+    assert!(preview::decode(&far).is_none());
+}
+
+#[test]
+fn a_camera_raw_that_looks_like_a_plain_tiff_is_told_from_an_exported_one() {
+    let text = |tag, text: &str| (tag, 2, format!("{text}\0").into_bytes());
+    let marked = |mark: &[u8]| {
+        let mut out = plain_tiff((40, 20), [9; 3], Vec::new());
+        out[8..8 + mark.len()].copy_from_slice(mark);
+        out
+    };
+    let kdc = |kind: u16| {
+        let mut out = plain_tiff((40, 20), [9; 3], Vec::new());
+        let inner = write_ifd(&mut out, vec![shorts(0xfd03, &[kind])]);
+        let first = write_ifd(&mut out, vec![text(271, "EASTMAN KODAK COMPANY"), longs(330, &[inner])]);
+        out[4..8].copy_from_slice(&(first as u32).to_le_bytes());
+        out
+    };
+    let with = |more| plain_tiff((40, 20), [9; 3], more);
+    let mos = {
+        let mut out = b"II*\0\x08\0\0\0".to_vec();
+        write_ifd(&mut out, vec![shorts(277, &[1]), text(34310, "PKTS")]);
+        out
+    };
+    for (bytes, extension) in [
+        (marked(b"IIIICwaR"), Some("iiq")),
+        (marked(&[0xba, 0xb0, 0xac, 0xbb]), Some("tif")),
+        (mos, Some("mos")),
+        (kdc(32803), Some("kdc")),
+        (with(vec![text(271, "KODAK           "), text(272, "DCS460D         FILE VERSION 3  ")]), Some("tif")),
+        // 같은 카메라로 찍어 내보낸 TIFF, 센서 배열이 아닌 Kodak 칸, 표준 칸으로 알아보는 RAW, 그 밖의 파일
+        (with(vec![text(34310, "PKTS")]), None),
+        (with(vec![text(271, "Canon"), text(272, "Canon EOS-1D")]), None),
+        (with(vec![text(271, "EASTMAN KODAK COMPANY"), text(272, "KODAK EasyShare Z990 Digital Camera")]), None),
+        (with(vec![text(271, "Phase One"), text(272, "P 25")]), None),
+        (kdc(2), None),
+        (camera_tiff(), None),
+        (jpeg(16, 8, [9; 3]), None),
+        (b"IIIICwaRIIIICwaR".to_vec(), None),
+        (Vec::new(), None),
+    ] {
+        assert_eq!(raw_in_plain_tiff(&bytes), extension, "{:?}", &bytes[..bytes.len().min(16)]);
+    }
+}
+
+/// FFmpeg 가 스스로 적는 말(9.0.1 에서 옮겨 줄였다).
+mod ffmpeg_words {
+    use super::*;
+    use crate::ffmpeg::{decode, pam, plan, to_srgb};
+
+    const VERSION: &str = "  libavutil      60.  8.100 / 60.  8.100\n  libavformat    62.  3.100 / 62.  3.100\n";
+    const ALPHA: &[u8] = b"urn:mpeg:hevc:2015:auxid:1\0";
+    /// 두 줄 · 두 칸으로 나뉜 100x70 과, 밝기 보탬 그림 · 손톱 그림.
+    const TILES: &str = "\
+  Stream group #0:0[0x2e]: Tile Grid: hevc (Main), yuvj420p(pc, smpte170m/smpte432/bt709, left), 100x70 (128x128) (default)
+    Side data:
+      Display Matrix: rotation of -90.00 degrees
+    Stream #0:0[0x1]: Video: hevc (Main) (hvc1 / 0x31637668), yuvj420p(pc, smpte170m/smpte432/bt709, left), 64x64, 1 fps, 1 tbr, 1 tbn (dependent)
+    Stream #0:1[0x2]: Video: hevc (Main) (hvc1 / 0x31637668), yuvj420p(pc, smpte170m/smpte432/bt709, left), 64x64, 1 fps, 1 tbr, 1 tbn (dependent)
+    Stream #0:2[0x3]: Video: hevc (Main) (hvc1 / 0x31637668), yuvj420p(pc, smpte170m/smpte432/bt709, left), 64x64, 1 fps, 1 tbr, 1 tbn (dependent)
+    Stream #0:3[0x4]: Video: hevc (Main) (hvc1 / 0x31637668), yuvj420p(pc, smpte170m/smpte432/bt709, left), 64x64, 1 fps, 1 tbr, 1 tbn (dependent)
+  Stream #0:4[0x31]: Video: hevc (Main) (hvc1 / 0x31637668), gray(pc), 50x35, 1 fps, 1 tbr, 1 tbn
+      Side data:
+        Display Matrix: rotation of -90.00 degrees
+";
+    const STILL: &str = "  Stream #0:0[0x1]: Video: av1 (libdav1d) (Main) (av01 / 0x31307661), yuv420p(tv, bt709/bt709/iec61966-2-1), 64x48 [SAR 1:1 DAR 4:3], 1 fps, 1 tbr, 1 tbn (default)\n";
+
+    fn color(said: &str, bytes: &[u8]) -> Result<String, String> {
+        plan(&format!("{VERSION}{said}"), bytes).map(|p| p.color).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn tiles_are_put_in_their_places_cropped_and_turned() {
+        let whole = "[0:0][0:1][0:2][0:3]xstack=inputs=4:layout=0_0|64_0|0_64|64_64,format=rgba,crop=100:70:0:0,transpose=clock";
+        assert_eq!(color(TILES, b"irot").as_deref(), Ok(whole));
+        // 뒤집기는 말에서 돌리기와 구별되지 않아, 묶음째 불러 FFmpeg 가 세우게 한다.
+        assert_eq!(color(TILES, b"imir").as_deref(), Ok("[0:g:0]format=rgba"));
+        // 타일 하나가 모자라거나 크기가 다르면 어디에 놓을지 모른다.
+        let missing: String = TILES.lines().filter(|l| !l.contains("#0:3[")).map(|l| format!("{l}\n")).collect();
+        for odd in [missing, TILES.replacen("left), 64x64", "left), 64x32", 1)] {
+            assert!(color(&odd, b"").is_err_and(|e| e.contains("tiles")));
+        }
+    }
+
+    #[test]
+    fn a_picture_that_would_come_out_wrong_is_refused() {
+        assert_eq!(color(STILL, b"").as_deref(), Ok("[0:0]format=rgba"));
+        // 7.x 는 회전 · 뒤집기 · 자르기를 말없이 빼먹고, 그림이 여럿이면 서로 바꿔 주기도 한다.
+        for old in [VERSION.replace("62.", "61."), String::new()] {
+            assert!(plan(&format!("{old}{STILL}"), b"").is_err_and(|e| e.to_string().contains("older than 8.0")));
+        }
+        // 행렬을 적지 않은 HEVC 는 BT.709 로, AVIF 는 FFmpeg 가 읽는 대로 BT.601 로 푼다.
+        let unnamed = STILL.replace("bt709/bt709", "unknown/bt709");
+        assert_eq!(color(&unnamed, b"").as_deref(), Ok("[0:0]format=rgba"));
+        assert_eq!(color(&unnamed.replace("av1 (libdav1d)", "hevc"), b"").as_deref(), Ok("[0:0]scale=in_color_matrix=bt709,format=rgba"));
+        for hdr in ["smpte2084", "arib-std-b67", "linear"] {
+            assert!(color(&STILL.replace("iec61966-2-1", hdr), b"").is_err_and(|e| e.contains(hdr)));
+        }
+        let mastered = STILL.replace("bt709/bt709/iec61966-2-1", "left") + "    Side data:\n      Mastering Display Metadata, has_primaries:1 has_luminance:1\n";
+        assert!(color(&mastered, b"").is_err_and(|e| e.contains("HDR")));
+        // 본그림이 없거나 둘이다.
+        assert!(color(&STILL.replace(" (default)", ""), b"").is_err());
+        assert!(color(&STILL.repeat(2), b"").is_err());
+        assert!(color("", b"").is_err());
+        assert_eq!(plan(&format!("{VERSION}{}", STILL.replace("64x48", "70000x48")), b"").err(), Some(Error::TooLarge));
+        // 움직이는 사진 — 같이 든 동영상도 "(default)" 다.
+        let movie = STILL.replace("#0:0", "#0:1").replace("1 fps, 1 tbr, 1 tbn", "2 kb/s, 25 fps, 25 tbr, 25k tbn");
+        assert_eq!(color(&format!("{movie}{STILL}"), b"").as_deref(), Ok("[0:0]format=rgba"));
+    }
+
+    #[test]
+    fn only_a_single_picture_of_the_same_size_is_taken_for_the_transparency() {
+        let other = |size: &str| STILL.replace("#0:0", "#0:1").replace("64x48", size).replace(" (default)", "");
+        let alpha = |said: String, bytes: &[u8]| plan(&format!("{VERSION}{STILL}{said}"), bytes).expect("a plan").alpha;
+        assert_eq!(alpha(other("64x48"), ALPHA).as_deref(), Some("[0:1]scale=out_range=full,format=gray"));
+        assert_eq!(alpha(other("64x48") + &other("32x24"), ALPHA).as_deref(), Some("[0:1]scale=out_range=full,format=gray"));
+        for (said, bytes) in [(other("64x48"), &b"no names"[..]), (other("64x48").repeat(2), ALPHA), (other("32x24"), ALPHA), (String::new(), ALPHA)] {
+            assert_eq!(alpha(said, bytes), None);
+        }
+    }
+
+    #[test]
+    fn a_transparency_given_tile_by_tile_is_put_together_like_the_picture() {
+        let grays = |count: usize| (5..5 + count).map(|n| format!("  Stream #0:{n}[0x9]: Video: hevc (Main), gray(pc), 64x64, 1 fps, 1 tbr, 1 tbn\n")).collect::<String>();
+        let alpha = |count: usize, bytes: &[u8]| plan(&format!("{VERSION}{TILES}{}", grays(count)), bytes).expect("a plan").alpha;
+        let whole = "[0:5][0:6][0:7][0:8]xstack=inputs=4:layout=0_0|64_0|0_64|64_64,scale=out_range=full,format=gray,crop=100:70:0:0,transpose=clock";
+        assert_eq!(alpha(4, ALPHA).as_deref(), Some(whole));
+        assert_eq!((alpha(3, ALPHA), alpha(4, b"no names"), alpha(4, &[ALPHA, b"imir"].concat())), (None, None, None));
+    }
+
+    #[test]
+    fn the_name_of_the_wide_colors_is_read_and_brought_to_srgb() {
+        let primaries = |said: &str| plan(&format!("{VERSION}{said}"), b"").expect("a plan").main.primaries;
+        assert_eq!(primaries(TILES), "smpte432");
+        for (written, read) in [("tv, bt709/bt709/iec61966-2-1", "bt709"), ("tv, bt709, progressive", "bt709"), ("pc", ""), ("tv, left", ""), ("pc, unknown/bt2020/unknown", "bt2020")] {
+            assert_eq!(primaries(&STILL.replace("tv, bt709/bt709/iec61966-2-1", written)), read, "{written}");
+        }
+        // P3 로 적은 sRGB 의 빨강 · 초록, 회색, sRGB 밖의 초록. 투명은 그대로다.
+        for (from, to) in [([234, 51, 35, 7], [255, 0, 0, 7]), ([117, 251, 76, 255], [0, 255, 0, 255]), ([90, 90, 90, 0], [90, 90, 90, 0]), ([0, 255, 0, 255], [0, 255, 0, 255])] {
+            let mut pixel = from;
+            to_srgb(&mut pixel, "smpte432");
+            assert!(pixel.iter().zip(to).all(|(got, want)| got.abs_diff(want) <= 4), "{from:?}: {pixel:?}");
+            let mut kept = from;
+            to_srgb(&mut kept, "bt709");
+            assert_eq!(kept, from);
+        }
+    }
+
+    #[test]
+    fn only_a_whole_picture_is_taken_from_the_pipe() {
+        let file = [&b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"[..], &[1, 2, 3, 4, 5, 6, 7, 8]].concat();
+        assert_eq!(pam(file.clone()), Some((2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8])));
+        assert_eq!(pam(file[..file.len() - 1].to_vec()), None);
+        assert_eq!(pam([&file[..], b"x"].concat()), None);
+        assert_eq!(pam(Vec::new()), None);
+    }
+
+    #[test]
+    fn a_program_named_without_its_whole_path_is_never_started() {
+        for path in ["ffmpeg", "./ffmpeg", ""] {
+            assert!(decode(path.as_ref(), b"").is_err_and(|e| e.to_string().contains("absolute")), "{path}");
+        }
+        assert!(decode(&std::env::temp_dir().join("no such ffmpeg"), b"").is_err_and(|e| e.to_string().contains("didn't start")));
+    }
+}
+
+#[test]
+fn a_lost_transparency_is_taken_only_from_the_same_picture() {
+    let picture = |rgba: [u8; 4], alpha_lost| Picture { width: 40, height: 40, rgba: rgba.repeat(1600), icc: Some(vec![1]), camera_preview: false, alpha_lost, cut_short: false };
+    let opaque = picture([200, 90, 30, 255], true);
+    let mended = opaque.clone().with_alpha_of(&picture([190, 95, 40, 100], false));
+    assert_eq!((at(&mended, 0.5, 0.5), mended.alpha_lost, mended.icc.is_some()), ([200, 90, 30, 100], false, true));
+    let turned = Picture { width: 80, height: 20, ..picture([200, 90, 30, 100], false) };
+    for other in [picture([30, 200, 200, 100], false), picture([200, 90, 30, 255], true), turned] {
+        assert_eq!(opaque.clone().with_alpha_of(&other), opaque);
+    }
 }
 
 #[test]
@@ -249,12 +516,12 @@ fn only_the_standard_names_tell_of_a_transparency() {
 #[test]
 fn a_picture_the_system_cannot_open_says_so() {
     for (name, bytes) in [("a.nef", &b""[..]), ("a.nef", b"II"), ("a", b"II*\0\xff\xff\xff\xff"), ("a.dng", b"II*\0\x08\0\0\0\0\0"), ("a.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")] {
-        assert!(matches!(decode(bytes, name), Err(Error::CannotOpen(_))), "{name} {bytes:?}");
+        assert!(matches!(decode(bytes, name, None), Err(Error::CannotOpen(_))), "{name} {bytes:?}");
     }
     // HEIF 속 손톱 그림은 사진 대신 내놓지 않는다.
     let mut heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec();
     heic.extend(jpeg(96, 64, [0, 200, 0]));
-    assert!(decode(&heic, "a.heic").is_err());
+    assert!(decode(&heic, "a.heic", None).is_err());
 }
 
 #[test]
@@ -301,10 +568,11 @@ fn damaged_files_never_panic_the_preview_reader() {
     whole.extend(jpeg(16, 8, [0, 0, 200]));
     whole.extend(jpeg(40, 24, [200, 90, 30]));
     let mut seed = 0x5eed_0001;
-    for (whole, times) in [(whole, 20_000), (camera_tiff(), 2000), (crw(90, &jpeg(40, 24, [200, 90, 30])), 2000)] {
+    let plain = plain_tiff((40, 20), [9; 3], vec![(271, 2, b"KODAK\0".to_vec()), shorts(0x2d, &[8]), (0x44, 7, vec![1; 50]), (0x46, 7, vec![1; 50])]);
+    for (whole, times) in [(whole, 20_000), (camera_tiff(), 2000), (crw(90, &jpeg(40, 24, [200, 90, 30])), 2000), (plain, 20_000)] {
         for _ in 0..times {
             let bytes = damaged(&whole, &mut seed);
-            let _ = cut_short::is_cut_short(&bytes);
+            let _ = (cut_short::is_cut_short(&bytes), raw_in_plain_tiff(&bytes));
             // 크기 칸이 부풀려진 것은 풀기까지 하지 않는다 — 상한 안이라 메모리만 1GiB 씩 잡아 시험이 느려진다.
             if preview::largest_jpeg(&bytes).is_none_or(|(_, w, h)| u64::from(w) * u64::from(h) < 1 << 16) {
                 let _ = preview::decode(&bytes);
@@ -313,7 +581,43 @@ fn damaged_files_never_panic_the_preview_reader() {
     }
 }
 
-/// Windows 는 이미지 확장이 있어야 하고 macOS 는 아직 돌려 본 적이 없어, JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`.
+/// 견본의 원본은 왼쪽 위 빨강 · 오른쪽 위 초록 · 왼쪽 아래 파랑 · 오른쪽 아래 흰색인 640×480 이다. HEIC 는 Windows 의 인코더로 만들어 회전 상자(반시계 90도)와
+/// Display P3 프로필을 넣었고(세워 찍은 전화기 사진과 같은 꼴), AVIF 는 FFmpeg 로 만들었다. 끝의 것은 투명이 차례로 없음 · 절반 · 전부 · 없음이다.
+const HEIC: &[u8] = include_bytes!("../testdata/rotated-p3.heic");
+const AVIF: &[u8] = include_bytes!("../testdata/quad.avif");
+const ALPHA_AVIF: &[u8] = include_bytes!("../testdata/quad-alpha.avif");
+
+/// 세 견본을 `open` 으로 열어 크기 · 방향 · 색 · 투명을 본다.
+fn opens_the_samples(open: impl Fn(&[u8], &str) -> Result<Picture, Error>) {
+    let [r, g, b, w] = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]];
+    let clear = [r, [0, 255, 0, 128], [0, 0, 255, 0], w];
+    // ImageIO 는 행렬을 적지 않은 HEIC 를 BT.601 로 읽어 초록이 [21, 255, 8] 이고, CoreGraphics 는 다 투명한 자리의 색을 남기지 않는다.
+    let near = if cfg!(target_os = "macos") { 24 } else { 12 };
+    let same = |got: [u8; 4], want: [u8; 4]| (got[3], want[3]) == (0, 0) || got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < near);
+    for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w]), ("b.avif", ALPHA_AVIF, (640, 480), clear)] {
+        let p = open(bytes, name).expect(name);
+        assert_eq!((p.width, p.height, p.camera_preview, p.alpha_lost), (size.0, size.1, false, false), "{name}");
+        for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
+            let got = at(&p, x, y);
+            assert!(same(got, want), "{name} {x} {y}: {got:?}");
+        }
+    }
+    // 프로필을 놓치면 전화기 사진이 물빠진 색으로 보인다.
+    assert_eq!(open(HEIC, "a.heic").expect("heic").icc.map(|i| i.len()), Some(598));
+}
+
+/// OS 디코더 없이 FFmpeg 만으로도 같게 열린다 — `OS_STILL_FFMPEG=<8.0 이상> cargo test -- --ignored`.
+#[test]
+#[ignore = "FFmpeg 8.0 이상이 있어야 한다"]
+fn ffmpeg_opens_them_as_the_system_does() {
+    let ffmpeg = std::path::PathBuf::from(std::env::var_os("OS_STILL_FFMPEG").expect("OS_STILL_FFMPEG"));
+    opens_the_samples(|bytes, _| ffmpeg::decode(&ffmpeg, bytes));
+    // 뒤가 없는 파일은 읽힌 데까지 그린 그림을 온전한 것처럼 주지 않는다.
+    assert!(ffmpeg::decode(&ffmpeg, &AVIF[..AVIF.len() * 9 / 10]).is_err());
+    assert!(ffmpeg::decode(&ffmpeg, &HEIC[..HEIC.len() * 9 / 10]).is_err());
+}
+
+/// Windows 는 이미지 확장이 있어야 해서 JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`. macOS 는 CI 가 전부 돌린다.
 #[cfg(any(windows, target_os = "macos"))]
 mod system_decoders {
     use super::*;
@@ -389,42 +693,10 @@ mod system_decoders {
         assert!(r < 20 && g > 180 && b < 20 && a == 255, "{:?}", (r, g, b, a));
     }
 
-    /// 두 견본의 원본은 왼쪽 위 빨강 · 오른쪽 위 초록 · 왼쪽 아래 파랑 · 오른쪽 아래 흰색인 640×480 이다. HEIC 는 Windows 의 인코더로 만들어 회전 상자(반시계 90도)와
-    /// Display P3 프로필을 넣었고(세워 찍은 전화기 사진과 같은 꼴), AVIF 는 FFmpeg 로 만들었다.
-    const HEIC: &[u8] = include_bytes!("../testdata/rotated-p3.heic");
-    const AVIF: &[u8] = include_bytes!("../testdata/quad.avif");
-
     #[test]
     #[ignore = "HEIF · HEVC · AV1 이미지 확장이 있어야 한다"]
     fn heic_and_avif_open_whole_and_upright() {
-        let [r, g, b, w] = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255; 3]];
-        for (name, bytes, size, corners) in [("a.heic", HEIC, (480, 640), [g, w, r, b]), ("a.avif", AVIF, (640, 480), [r, g, b, w])] {
-            let p = decode(bytes, name).expect(name);
-            assert_eq!((p.width, p.height, p.camera_preview), (size.0, size.1, false), "{name}");
-            for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip(corners) {
-                let got = at(&p, x, y);
-                assert!(got[3] == 255 && got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12), "{name} {x} {y}: {got:?}");
-            }
-        }
-        // 프로필을 놓치면 전화기 사진이 물빠진 색으로 보인다.
-        assert_eq!(decode(HEIC, "a.heic").expect("heic").icc.map(|i| i.len()), Some(598));
-    }
-
-    /// 같은 네 칸에 투명이 차례로 없음 · 절반 · 전부 · 없음인 그림(FFmpeg 로 만들었다).
-    const ALPHA_AVIF: &[u8] = include_bytes!("../testdata/quad-alpha.avif");
-
-    #[test]
-    #[ignore = "HEIF · AV1 이미지 확장이 있어야 한다"]
-    fn a_transparent_picture_keeps_its_transparency() {
-        let p = decode(ALPHA_AVIF, "a.avif").expect("avif");
-        assert_eq!((p.width, p.height, p.alpha_lost), (640, 480, false));
-        for ((x, y), want) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().zip([[255u8, 0, 0, 255], [0, 255, 0, 128], [0, 0, 255, 0], [255; 4]]) {
-            let got = at(&p, x, y);
-            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) < 12), "{x} {y}: {got:?}");
-        }
-        for (name, bytes) in [("a.heic", HEIC), ("a.avif", AVIF)] {
-            assert!(!decode(bytes, name).expect(name).alpha_lost, "{name}");
-        }
+        opens_the_samples(|bytes, name| decode(bytes, name, None));
     }
 
     /// 투명을 따로 주지 않는 디코더(JPEG 것)로 "파일에는 투명이 있다는데 불투명하게 나온" 경우를 만든다 — 옛 Windows 의 HEIF 확장이 그렇다.
@@ -444,7 +716,7 @@ mod system_decoders {
         let (w, h) = SENSOR;
         for (orientation, size, bright, dark) in [(1, (w, h), (0.2, 0.5), (0.8, 0.5)), (6, (h, w), (0.5, 0.2), (0.5, 0.8)), (8, (h, w), (0.5, 0.8), (0.5, 0.2))] {
             for name in ["a.dng", "a.DNG", "a.tif"] {
-                let p = decode(&dng(orientation, 1), name).expect(name);
+                let p = decode(&dng(orientation, 1), name, None).expect(name);
                 assert_eq!((p.width as usize, p.height as usize, p.camera_preview), (size.0, size.1, false), "{name} {orientation}");
                 let (light, shade) = (at(&p, bright.0, bright.1), at(&p, dark.0, dark.1));
                 assert!(light[1] > shade[1].saturating_add(60), "{name} {orientation}: {light:?} {shade:?}");
@@ -458,10 +730,10 @@ mod system_decoders {
     #[ignore = "RAW 이미지 확장이 있어야 한다"]
     fn a_dng_the_raw_decoder_refuses_opens_as_a_preview() {
         let damaged = dng(6, 34892);
-        let p = decode(&damaged, "a.dng").expect("the preview");
+        let p = decode(&damaged, "a.dng", None).expect("the preview");
         assert_eq!((p.width, p.height, p.camera_preview), (36, 48, true));
         // 다른 RAW 는 TIFF 첫 칸의 작은 그림을 본그림이라고 내놓지 않는다.
-        assert!(matches!(decode(&damaged, "a.nef"), Err(Error::CannotOpen(_))));
+        assert!(matches!(os::decode(&damaged, "nef", true), Err(Error::CannotOpen(_))));
     }
 
     #[test]
@@ -470,35 +742,51 @@ mod system_decoders {
         let mut seed = 0x5eed_0002;
         for (name, whole) in [("a.heic", HEIC.to_vec()), ("a.avif", ALPHA_AVIF.to_vec()), ("a.dng", dng(6, 1))] {
             for _ in 0..300 {
-                let _ = decode(&damaged(&whole, &mut seed), name);
+                let _ = decode(&damaged(&whole, &mut seed), name, None);
             }
         }
     }
 
-    /// 실물 견본 표 — `OS_STILL_SAMPLES=<사진 폴더> cargo test --release real_samples -- --ignored --nocapture`.
+    /// 실물 견본 표 — `OS_STILL_SAMPLES=<사진 폴더> [OS_STILL_FFMPEG=<FFmpeg>] cargo test --release real_samples -- --ignored --nocapture`.
+    /// FFmpeg 를 주면 OS 없이 그것만으로도 열어, 크기와 색이 OS 가 준 것과 얼마나 다른지 적는다.
     #[test]
     #[ignore = "실물 사진 폴더가 있어야 한다"]
     fn real_samples() {
         let folder = std::env::var("OS_STILL_SAMPLES").expect("OS_STILL_SAMPLES");
-        for entry in std::fs::read_dir(&folder).expect("folder").flatten() {
-            let (name, bytes) = (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).expect("file"));
-            let started = std::time::Instant::now();
-            match decode(&bytes, &name) {
+        let ffmpeg = std::env::var_os("OS_STILL_FFMPEG").map(std::path::PathBuf::from);
+        let mut files: Vec<_> = std::fs::read_dir(&folder).expect("folder").flatten().map(|entry| entry.path()).collect();
+        files.sort();
+        for path in files {
+            let (name, bytes) = (path.file_name().expect("name").to_string_lossy().into_owned(), std::fs::read(&path).expect("file"));
+            let shown = |opened: Result<Picture, Error>, took: std::time::Duration| match &opened {
                 Ok(p) => {
                     let clear = p.rgba.chunks_exact(4).filter(|c| c[3] < 255).count();
-                    println!(
-                        "{name}: {}x{} preview={} cut={} alpha_lost={} clear={clear} icc={:?} {:?}",
-                        p.width,
-                        p.height,
-                        p.camera_preview,
-                        p.cut_short,
-                        p.alpha_lost,
-                        p.icc.as_ref().map(Vec::len),
-                        started.elapsed()
-                    );
+                    let icc = p.icc.as_ref().map(Vec::len);
+                    format!("{}x{} preview={} cut={} alpha_lost={} clear={clear} icc={icc:?} {}ms", p.width, p.height, p.camera_preview, p.cut_short, p.alpha_lost, took.as_millis())
                 }
-                Err(e) => println!("{name}: {e} {:?}", started.elapsed()),
+                Err(e) => format!("{e} {}ms", took.as_millis()),
+            };
+            let started = std::time::Instant::now();
+            let by_os = decode(&bytes, &name, None);
+            println!("{name}: {}", shown(by_os.clone(), started.elapsed()));
+            if may_be_camera_raw(&bytes) {
+                println!("    겉이 TIFF: {:?}, 미리보기 {:?}", raw_in_plain_tiff(&bytes), preview::decode(&bytes).map(|p| (p.width, p.height)));
             }
+            let Some(ffmpeg) = &ffmpeg else { continue };
+            let started = std::time::Instant::now();
+            let by_ffmpeg = ffmpeg::decode(ffmpeg, &bytes);
+            println!("    FFmpeg {}", shown(by_ffmpeg.clone(), started.elapsed()));
+            let (Ok(a), Ok(b)) = (by_os, by_ffmpeg) else { continue };
+            if (a.width, a.height) != (b.width, b.height) {
+                println!("    !! 크기가 다르다");
+                continue;
+            }
+            // 칸(빨강 · 초록 · 파랑 · 투명)마다 차이의 평균과, 32×32 로 줄였을 때의 가장 큰 차이
+            let mean = |c: usize| a.rgba.iter().zip(&b.rgba).skip(c).step_by(4).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>() as f64 / (a.rgba.len() / 4) as f64;
+            let small = |p: &Picture| image::imageops::thumbnail(&RgbaImage::from_raw(p.width, p.height, p.rgba.clone()).expect("rgba"), 32, 32);
+            let most = small(&a).iter().zip(small(&b).iter()).map(|(a, b)| a.abs_diff(*b)).max();
+            let icc = if a.icc == b.icc { "" } else { " !! ICC 가 다르다" };
+            println!("    차이 {:.2} {:.2} {:.2} 투명 {:.2} 줄여서 {} {}{icc}", mean(0), mean(1), mean(2), mean(3), most.unwrap_or(0), if same_picture((a.width, a.height), &a.rgba, &b.rgba) { "같음" } else { "!! 다름" });
         }
     }
 }

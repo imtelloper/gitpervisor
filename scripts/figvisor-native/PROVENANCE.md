@@ -30,9 +30,11 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 ## 패치가 고친 원본 파일
 
-`patches/*.patch` 열 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
-영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0010 을 차례로 걸면 트리가 `59552fba33d7915d9d09861fe1c558b71e0e9f50` 이 된다
-(2026-12-25 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0009 까지의 트리는 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3`, 0001→0008 까지는
+`patches/*.patch` 열네 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
+영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0014 를 차례로 걸면 트리가 `27e75978f3043e9c227d9daf8b04ed81d5caecc1` 이 된다
+(2026-12-26 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0013 까지의 트리는 `e4d25a2e9467904e9d45bec9e6c28be1b57968f0`,
+0001→0012 까지는 `78a98cc43c74a2f242daf8b4f62296a7b83ed6d6`, 0001→0011 까지는 `7fafba8e9759c69014be69a82ab8f785ce3a7f1a`,
+0001→0010 까지는 `59552fba33d7915d9d09861fe1c558b71e0e9f50`, 0001→0009 까지의 트리는 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3`, 0001→0008 까지는
 `15587e0f536a155b034ce9821ce846a034adba43`, 0001→0007 까지는
 `b957b7b42f7588f194dbe6f1dd36a1792cc8512a`, 0001→0006 까지는
 `2d85e89a9c61d30eb2b3024ea11da531eede0d4a`, 0001→0005 까지는 `7dee56f591e8f414a8ed6bf2a47c417159095f38`). `patches/.gitattributes` 의 `*.patch -text` 는
@@ -112,8 +114,8 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 | 원본 파일 | 변경 |
 |---|---|
-| `apps/figcraft/src/single_instance.rs`(새 파일) | 첫 실행이 `<설정 폴더>/instance.lock` 에 OS 배타 잠금(`File::try_lock`)을 수명 내내 쥐고, 127.0.0.1 임시 포트와 토큰(craft-control `new_token`)을 `instance.json` 에 원자적으로 쓴다(Unix 0600). 잠금을 못 얻은 실행은 창을 만들기 전에 파일 절대경로를 한 줄 JSON 으로 넘기고 `ok` 를 받으면 exit 0. `ok` 는 받는 쪽의 프레임이 파일을 실제로 연 뒤에만 온다(최대 8초 — 첫 프레임이 5~7초 걸린 실측) — 못 열면 파일을 도로 빼고 답 없이 끊으므로, 첫 프레임 전에 그래픽 재시작 · 크래시 · 멈춤이 난 프로세스에 넘긴 파일이 사라지지 않는다. 10초 동안 잠금 → 전달을 되풀이하고(낡은 instance.json 은 잠금이 풀려 있어 믿지 않는다), 끝내 실패하면 지난 세션 없이(`--fresh` 처럼) 따로 뜬다. 받는 쪽은 토큰이 맞을 때만 `file.open`(run_user, CLI 파일 인자와 같은 길)으로 열고 주 창을 최소화 해제 · 포커스한다. 메시지 64KiB · 한 줄 전체 2초 제한. Windows 는 보내는 쪽이 `AllowSetForegroundWindow(pid)`(winsafe, 기존 의존성) |
-| `apps/figcraft/src/main.rs` | 인자 해석 직후 · 글꼴 · 설정 로드 전에 결정. `--control` / `FIGCRAFT_CONTROL_PORT` · 자동화 루트(`--automation-*-root`) 실행과 설정 폴더 없는 실행은 건너뛴다(루트 실행이 주인이 되면 넘겨받은 파일이 루트 밖이라 거절된다). 초대 링크가 있는 실행은 넘길 수 없어 따로 뜬다. `on_exit` 끝(세션 저장 뒤)과 `graphics.finish` 직전에 잠금을 내려놓는다 — 그래픽 재시작으로 뜬 자식이 죽어 가는 부모에게 파일을 넘기지 않고 스스로 첫 인스턴스가 된다 |
+| `apps/figcraft/src/single_instance.rs`(새 파일) | 첫 실행이 `<설정 폴더>/instance.lock` 에 OS 배타 잠금(`File::try_lock`)을 수명 내내 쥐고, 127.0.0.1 임시 포트와 토큰(craft-control `new_token`)을 `instance.json` 에 원자적으로 쓴다(Unix 0600). 잠금을 못 얻은 실행은 창을 만들기 전에 파일 절대경로를 한 줄 JSON 으로 넘기고 `ok` 를 받으면 exit 0. `ok` 는 받는 쪽의 프레임이 파일을 실제로 연 뒤에만 온다(최대 30초, 0012) — 못 열면 파일을 도로 빼고 답 없이 끊으므로, 첫 프레임 전에 그래픽 재시작 · 크래시 · 멈춤이 난 프로세스에 넘긴 파일이 사라지지 않는다. 30초 동안 잠금 → 전달을 되풀이하고(낡은 instance.json 은 잠금이 풀려 있어 믿지 않는다), 끝내 실패하면 알리고 끝난다(0012). 받는 쪽은 토큰이 맞을 때만 `file.open`(run_user, CLI 파일 인자와 같은 길)으로 열고 주 창을 최소화 해제 · 포커스한다. 메시지 64KiB · 한 줄 전체 2초 제한. Windows 는 보내는 쪽이 `AllowSetForegroundWindow(pid)`(winsafe, 기존 의존성) |
+| `apps/figcraft/src/main.rs` | 인자 해석 직후 · 글꼴 · 설정 로드 전에 결정. `--control` / `FIGCRAFT_CONTROL_PORT` · 자동화 루트(`--automation-*-root`) 실행과 설정 폴더 없는 실행은 건너뛴다(루트 실행이 주인이 되면 넘겨받은 파일이 루트 밖이라 거절된다). 초대 링크도 넘긴다(0012). `on_exit` 끝(세션 저장 뒤)과 `graphics.finish` 직전에 잠금을 내려놓는다 — 그래픽 재시작으로 뜬 자식이 죽어 가는 부모에게 파일을 넘기지 않고 스스로 첫 인스턴스가 된다 |
 
 ### 0007-no-raw-jxl-exr.patch — 카메라 RAW · JPEG XL · OpenEXR 제거
 
@@ -140,9 +142,9 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 | OS | 동작 |
 |---|---|
-| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). 디코더가 8비트다. HEIC · AVIF 의 투명은 Windows 가 주는 대로 살리고, 주지 않으면 불투명하게 열고 알린다(0010) |
+| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). 디코더가 8비트다. HEIC · AVIF 의 투명은 Windows 가 주는 대로 살리고, 주지 않으면 불투명하게 열고 알린다(0010). 이미지 확장이 없어도 FFmpeg 8.0 이상이 있으면 HEIC · AVIF 는 열린다(0011) |
 | macOS | ImageIO |
-| Linux | HEIC · AVIF 는 열리지 않는다. RAW 는 파일 속 카메라 미리보기로만 열린다 |
+| Linux | HEIC · AVIF 는 Gitpervisor 에서 받은 FFmpeg 가 8.0 이상일 때 열린다(0011). RAW 는 파일 속 카메라 미리보기로만 열린다 |
 
 가져온 사진은 문서에 JPEG(투명이 있으면 PNG)로 들어간다. JPEG XL · OpenEXR 은 계속 거절한다.
 
@@ -191,15 +193,68 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 
 한계:
 
-- 뒤가 잘려도 알리지 못하는 RAW 가 있다 — Canon CRW, Sigma X3F, Minolta MRW, Phase One · Leaf(IIQ · TIF), 옛 Hasselblad 3FR(CF132 · CFV · H3D ·
-  H4D), 새 Panasonic RW2(DC-S1 · GH6 등), Panasonic DMC-L10, Samsung NX10 · NX11 · NX100 · NX5, 목록이 파일 끝에 있는 TIFF · DNG. 끝이 조금만
-  잘렸거나 작은 그림만 잘린 파일도 알리지 않는다.
-- 잘려서 아예 열 수 없는 RAW 에도 이미지 확장을 설치하라는 안내가 뜬다(0008 의 문구).
+- 뒤가 잘려도 알리지 못하는 RAW 가 있다 — 옛 Hasselblad 3FR(거의 다 잘렸을 때만 안다), Kodak EasyShare KDC, Canon EOS-1D · 1Ds 의 `.TIF`,
+  Sony DSC-F828 · DSLR-A100, Minolta RD-175 MDC. 끝이 조금만 잘렸거나 작은 그림만 잘린 파일도 알리지 않는다.
 - 색만 180도 돌리거나 뒤집고 투명은 그대로 둔 옛 인코더의 HEIC · AVIF 는 투명이 어긋날 수 있고, 투명을 미리 곱해 저장한 파일은 가장자리가
   어둡게 나올 수 있다. 가려내려면 HEIF 상자를 우리 코드로 풀어야 해서 하지 않는다(견본으로 재지 않았다).
 
 패치는 0008 처럼 `git -c core.autocrlf=false diff --binary <0009 커밋> <0010 커밋>` 으로 뽑는다. `vendor/os-still/testdata/quad-alpha.avif` 가
 바이너리이고 `crates/engine/src/cmd/file/open.rs` 는 업스트림이 CRLF 다.
+
+### 0011-pictures-through-ffmpeg.patch — 운영체제가 못 여는 HEIC · AVIF 를 사용자가 받은 FFmpeg 로
+
+근거: Linux 와 이미지 확장이 없는 Windows 에서 HEIC · AVIF 가 열리지 않았고, 잘린 RAW 와 겉이 보통 TIFF 인 RAW 를 알아보지 못했다. FFmpeg 는
+싣지 않는다. Gitpervisor 가 `FIGVISOR_FFMPEG` 로 넘긴 절대 경로의 것만 쓴다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `vendor/os-still` | 사본 갱신. 운영체제가 못 연 HEIC · AVIF 를 FFmpeg 8.0 이상에 파일째 넘겨 받아 열고(인자는 배열로만, file 프로토콜 · mov 그릇만, 한 번에 60초), 운영체제가 주지 않은 투명을 거기서 살린다. 뒷부분이 없어 못 여는 RAW 를 따로 알리고(`CutShort`), 겉이 보통 TIFF 인 RAW(Phase One · Leaf, Canon EOS-1D · 1Ds, Kodak KDC · DCS)를 알아본다 |
+| `crates/format/src/{raw,system_picture}.rs` | FFmpeg 경로를 넘긴다. RAW 확장자 iiq · kdc · mos · x3f |
+| `crates/ui-egui/locales/{en,ko}.toml` | 안내 문구 |
+
+2026-12-26 에 공개 HEIC · AVIF 418개를 FFmpeg 8.0 과 Windows 디코더로 열어 비교했다. 둘 다 연 230개 중 224개가 같고, 다섯은 색이 조금 다르며
+하나는 홀수로 자른 크기가 1픽셀 다르다. Windows 가 못 연 10개를 더 열었고 Windows 만 연 70개는 거절했다(HDR 49, 본그림 불분명 18, 그 밖 3).
+공개 RAW 2012개(앞 512KB · 뒤 64KB 로 재구성, 끝 조각을 받지 못한 X3F 18개는 뺐다)와 통째로 받은 75개에서 온전한 파일에 뜬 잘림 알림은 0개다.
+
+한계:
+
+- HDR(PQ · HLG · linear) HEIC · AVIF 는 FFmpeg 로 열지 않는다. 밝기가 틀리게 나온다. 여러 장을 합쳐 만든 그림이거나 본그림이 어느 것인지
+  FFmpeg 가 말하지 않는 파일도 거절한다 — 가려내려면 HEIF 상자를 우리 코드로 풀어야 한다.
+- FFmpeg 7.x 이하는 쓰지 않는다. 회전 · 자르기를 말없이 빼먹고, 투명 있는 HEIC 견본에서 본그림과 투명을 서로 바꿔 줬다.
+- 본그림과 투명의 방향이 다른 파일은 불투명하게 열고 알린다.
+- 초기 Sigma X3F(SD9 · SD10)와 GoPro GPR 은 Windows 도 열지 못하고 파일 안에 JPEG 미리보기도 없어 열리지 않는다. 이때도 이미지 확장을
+  설치하라는 안내가 뜬다. 머리 정보가 없는 RAW(CHDK 의 `.crw`, Kodak C330 의 `.raw`)와 Minolta MDC 는 사진으로 알아보지 못한다.
+
+### 0012-one-window-only.patch — 응답 없는 창이 있으면 따로 열지 않는다
+
+근거: 0006 은 첫 창에 파일을 넘기지 못하면 따로 떴다. 그러면 같은 파일이 두 프로세스에 열려 나중 저장이 앞 편집을 덮는다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `apps/figcraft/src/single_instance.rs`, `apps/figcraft/src/main.rs` | 30초 동안 넘기지 못하면 뜨지 않고 알림 상자만 띄운 뒤 끝난다. 초대 링크도 첫 창으로 넘긴다 |
+| `apps/figcraft/src/{startup,services}.rs` | 알림 상자. 설정 폴더에서는 언어만 읽는다(그 폴더는 다른 창이 쓰는 중이다). macOS 에서는 60초 뒤 스스로 끝난다 |
+| `crates/ui-egui/src/dialogs.rs`, `crates/ui-egui/locales/{en,ko}.toml` | 알림 문구 |
+
+### 0013-pictures-under-other-names.patch — 다른 이름을 단 사진
+
+근거: 이름이 `.jpg` 인 HEIC 와 `.tif` 인 RAW 는 창 스레드에서 풀려 창이 잠깐 멈췄고, Sony DSC-F828 · DSLR-A100 의 RAW 는 형식 오류로 거절됐다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `crates/engine/src/cmd/create.rs` | jpg · png · webp · tif 이름의 파일은 앞 64바이트를 보고 HEIC · RAW 면 다른 스레드에서 먼저 연다 |
+| `crates/format/src/{raw,system_picture}.rs` | 첫 목록에 카메라 이름만 있고 그림 자리가 없는 TIFF 를 RAW 로 본다(F828 · A100). 확장자 dcr, X3F 에 맞는 확장자 |
+| `vendor/os-still` | 사본 갱신. Leaf 정보가 남은 컬러 TIFF 를 RAW 로 보지 않는다 |
+
+### 0014-more-korean.patch — 한국어 화면에 남아 있던 영어
+
+근거: 공용 부품(craft-libs 의 글 상자 메뉴 · 색 고르기 · 대화 상자)은 문구를 앱에서 받는데 FigCraft 가 주지 않아 어느 언어에서나 영어였고, 앱의 문구
+667개에 한국어가 없거나 어색했다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `crates/ui-egui/src/framework.rs`, `crates/ui-egui/src/framework_ko.tsv`(새 파일) | 공용 부품에 한국어 카탈로그를 주고, 화면 언어를 바꾸면 따라 바뀐다. 다른 언어는 업스트림처럼 영어다 |
+| `crates/ui-egui/locales/ko.toml` | 640개를 더하고 27개를 고쳤다 |
+| `vendor/os-still` | 사본 갱신. macOS 에서 이름이 `.tif` 인 RAW 가 보통 TIFF 로 열리지 않게 한다 |
 
 빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
 가 컴파일 때 읽는다).
@@ -233,17 +288,23 @@ proc-macro 제외). 타깃별: Windows x64 498 · Linux x64 564 · Linux ARM64 5
 cargo test -p figcraft-format -p figcraft-engine --lib -- --ignored system_picture
 ```
 
+FFmpeg 길은 `OS_STILL_NO_SYSTEM=1 FIGVISOR_FFMPEG=<8.0 이상의 절대 경로>` 를 주고 `cargo test -p figcraft-format -- --ignored system_picture` 로 잰다
+(디버그 빌드에서만 듣는 스위치). RAW 는 FFmpeg 로 보내지 않으므로 DNG 시험 하나는 이때 실패하는 것이 맞다.
+
 Windows 개발 PC 에서 0008 전(2026-12-19 빌드)부터 실패하던 업스트림 시험(원인 미조사 — 다시 조사하지 않는다):
 
 - figcraft-engine: `board_code*` 8건, `dev::codegen` 2건, `board_mindmap_tests` 3건(실행에 따라 붙거나 떨어진다),
-  `templates_tests` 의 시간 제한 1건(부하가 있으면 실패)
+  `templates_tests` 의 시간 제한 1건(부하가 있으면 실패),
+  `board_table_size_tests::every_cell_of_a_row_is_as_tall_as_the_row` 1건(2026-12-26, 0010 커밋에서도 같은 실패를 확인)
 - figcraft-ui-egui: `plugins_browse_tests::a_plugin_that_enables_team_libraries_shows_them_before_it_installs` 1건
 
-못 본 것: macOS · Linux 실행, Windows 10, 이미지 확장이 없는 Windows. 실제 카메라 RAW 는 디버그 앱에서 갤럭시 S9 DNG 와, 뒤를 자른 Sony ARW ·
-Leica RWL · PowerShot G5 CRW 를 열어 봤다.
+못 본 것: 이미지 확장이 없는 Windows, macOS · Linux 에서 사람이 쓰는 것. 실제 카메라 RAW 는 디버그 앱에서 갤럭시 S9 DNG 와, 뒤를 자른 Sony ARW ·
+Leica RWL · PowerShot G5 CRW 를 열어 봤다. 이미지 확장이 없는 상태는 디버그 스위치 `OS_STILL_NO_SYSTEM=1` 로만 봤다. macOS 에서 0012 의 알림
+상자가 실제로 보이는지는 확인하지 못했다.
 
 0010 까지 넣은 Windows 릴리스 빌드는 2026-12-25 에 만들어 `build.mjs` 의 검사를 통과했고, 그 창에서 투명한 AVIF 가 비쳐 보이는 것과 투명을 못
-읽은 AVIF 의 한국어 알림을 봤다. macOS · Linux 는 CI 가 빌드만 한다.
+읽은 AVIF 의 한국어 알림을 봤다. 0014 까지 넣은 것(2026-12-26)에서는 투명한 PNG 와, 환경설정 · AI 에이전트 창이 한국어인 것을 봤고, 그래픽 카드가 없는 Windows 10(22H2 가상 컴퓨터)에서 사진 하나를 열었다.
+macOS · Linux 는 CI 가 빌드하고 창을 띄워 사진 하나를 여는 데까지 본다.
 
 ## 판 올리기
 

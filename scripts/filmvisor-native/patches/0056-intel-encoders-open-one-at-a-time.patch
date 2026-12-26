@@ -1,0 +1,58 @@
+Filmvisor patch 0056 — opening two Intel encoders at once no longer ends the app.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: the driver crashes when two threads open one, as the probe at the start and an export could.
+- platform/src/qsv/session.rs: a lock around opening only.
+
+diff --git a/crates/platform/src/qsv/session.rs b/crates/platform/src/qsv/session.rs
+index 6e5c43c5bc65ab2899a9c962dbe40062e0ab1caa..029393183a24ad8ea216487675d05879d8d1ae41 100644
+--- a/crates/platform/src/qsv/session.rs
++++ b/crates/platform/src/qsv/session.rs
+@@ -12,7 +12,7 @@ use std::ffi::c_void;
+ #[cfg(target_os = "windows")]
+ use std::mem::ManuallyDrop;
+ #[cfg(target_os = "windows")]
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex, PoisonError};
+ 
+ #[cfg(target_os = "windows")]
+ use windows::Win32::Foundation::E_UNEXPECTED;
+@@ -448,6 +448,11 @@ fn read_sequence_header(media_type: &IMFMediaType) -> Vec<u8> {
+ impl QsvSession {
+     /// Open the encoder of `config.source`.
+     pub fn new(config: Config) -> Result<Self, String> {
++        // Creating an Intel encoder changes state its driver keeps for the whole process: two threads that
++        // do it at once, the probes of a starting app or one of them and an export, crash inside
++        // `mfx_media_merit_64.dll`.
++        static CREATING: Mutex<()> = Mutex::new(());
++        let _one = (config.source == MfSource::IntelHardware).then(|| CREATING.lock().unwrap_or_else(PoisonError::into_inner));
+         ensure_com()?;
+         let gpu = match config.source {
+             MfSource::IntelHardware => Some(IntelGpu::shared()?),
+diff --git a/crates/platform/tests/it/qsv_export.rs b/crates/platform/tests/it/qsv_export.rs
+index 485894945dc5c282cb6bb4dee11eb784bab2dc0a..69c37696484f6ebc124876e3b95f0796207ab629 100644
+--- a/crates/platform/tests/it/qsv_export.rs
++++ b/crates/platform/tests/it/qsv_export.rs
+@@ -49,6 +49,23 @@ fn qsv_probes_do_not_panic() {
+     filmcraft_platform::qsv::warm_av1_probe();
+ }
+ 
++/// Exports and probes open encoders on threads of their own, at once: Intel's driver used to crash the app.
++#[cfg(target_os = "windows")]
++#[test]
++fn encoders_open_on_several_threads_at_once() {
++    let opened: usize = std::thread::scope(|scope| {
++        let open = |format| {
++            move || {
++                let s = ExportSettings { format, ..Default::default() };
++                (0..6).filter(|_| factory(format, 640, 360, FrameRate::new(30, 1), &s).is_some_and(|e| e.is_ok())).count()
++            }
++        };
++        let threads = [Format::H264, Format::Hevc, Format::H264, Format::Hevc].map(|format| scope.spawn(open(format)));
++        threads.into_iter().map(|t| t.join().unwrap()).sum()
++    });
++    assert!(opened.is_multiple_of(12), "{opened} sessions opened, of 12 of each codec");
++}
++
+ #[cfg(target_os = "windows")]
+ #[test]
+ fn qsv_h264_emits_all_submitted_frames() {

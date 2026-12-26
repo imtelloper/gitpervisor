@@ -1,0 +1,191 @@
+Pdfvisor patch 0036 — every tool names the photos it used that are short of something
+
+Base: v0.23.2 + 0001-0035.
+
+Only doc_create said which photos were opened as their camera's preview, had their end missing or lost their
+transparency. The answer of every tool that used one now does, a combined or batch-converted file, an added image and a
+stamp among them, in the same `camera_previews`, `files_cut_short` and `transparency_lost`.
+
+- crates/create/src/system_picture.rs: `noting_shortfalls`.
+- crates/automation/src/dispatch.rs: `call`; assemble.rs: what doc_create did itself is gone; mcp.rs: the instructions.
+
+diff --git a/crates/automation/src/assemble.rs b/crates/automation/src/assemble.rs
+index e4f7332a7..a1dc7792b 100644
+--- a/crates/automation/src/assemble.rs
++++ b/crates/automation/src/assemble.rs
+@@ -2,12 +2,9 @@ use super::error::{Result, ToolError, failed};
+ use super::json::{Args, one_based, summary};
+ use super::paths::{child, read_input, read_input_bytes, unused, write_atomic};
+ use super::{Arc, Automation, CombineSource, Edit, Path, PathBuf, Value, json};
+-use pdfcraft_engine::system_picture::Shortfall;
+ 
+ impl Automation {
+     pub(crate) fn doc_create(&mut self, a: &Args) -> Result<Value> {
+-        // The names of the photos short of something, under what they are short of.
+-        let mut short: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+         let (name, bytes) = match a.str("from")? {
+             "blank" => {
+                 let n = a.opt_int("pages")?.unwrap_or(1).clamp(1, 10_000) as usize;
+@@ -28,17 +25,6 @@ impl Automation {
+                     "Images.pdf".into()
+                 };
+                 let bytes = self.session.create_from_images_with_resolution(&images, resolution).map_err(failed)?;
+-                for (name, bytes) in &images {
+-                    let Some(Ok(photo)) = pdfcraft_engine::system_picture::open(name, bytes) else { continue };
+-                    for what in photo.shortfalls {
+-                        let key = match what {
+-                            Shortfall::CameraPreview => "camera_previews",
+-                            Shortfall::CutShort => "files_cut_short",
+-                            Shortfall::TransparencyLost => "transparency_lost",
+-                        };
+-                        short.entry(key).or_default().push(name.clone());
+-                    }
+-                }
+                 (name, bytes)
+             }
+             "text" => {
+@@ -64,11 +50,7 @@ impl Automation {
+         };
+         let name = a.opt_str("name")?.map(str::to_owned).unwrap_or(name);
+         let id = self.session.open_new(name, bytes).map_err(failed)?;
+-        let mut made = summary(self.session.get(id).ok_or_else(|| failed("the document vanished"))?);
+-        for (what, names) in short {
+-            made[what] = json!(names);
+-        }
+-        Ok(made)
++        Ok(summary(self.session.get(id).ok_or_else(|| failed("the document vanished"))?))
+     }
+ 
+     pub(crate) fn page_transition_set(&mut self, a: &Args) -> Result<Value> {
+diff --git a/crates/automation/src/dispatch.rs b/crates/automation/src/dispatch.rs
+index 683adf77b..f4346cec4 100644
+--- a/crates/automation/src/dispatch.rs
++++ b/crates/automation/src/dispatch.rs
+@@ -42,8 +42,34 @@ fn view_transform_to_user(info: &pdfcraft_render::PageInfo, m: [f64; 6]) -> Resu
+ }
+ 
+ impl Automation {
+-    /// Run the tool `name` with JSON `args` (an object; `null` means no arguments).
++    /// Run the tool `name` with JSON `args` (an object; `null` means no arguments). Its answer names the photos the tool
++    /// used that are short of something.
+     pub fn call(&mut self, name: &str, args: &Value) -> Result<Vec<Content>> {
++        use pdfcraft_engine::system_picture::{Shortfall, noting_shortfalls};
++        let (answer, short) = noting_shortfalls(|| self.run(name, args));
++        let mut answer = answer?;
++        if !short.is_empty() && !answer.iter().any(|content| matches!(content, Content::Json(Value::Object(_)))) {
++            answer.push(Content::Json(json!({})));
++        }
++        let object = answer.iter_mut().find_map(|content| if let Content::Json(Value::Object(object)) = content { Some(object) } else { None });
++        if let Some(object) = object {
++            for (photo, what) in short {
++                let key = match what {
++                    Shortfall::CameraPreview => "camera_previews",
++                    Shortfall::CutShort => "files_cut_short",
++                    Shortfall::TransparencyLost => "transparency_lost",
++                };
++                if let Some(photos) = object.entry(key).or_insert_with(|| json!([])).as_array_mut()
++                    && !photos.iter().any(|named| *named == photo)
++                {
++                    photos.push(photo.into());
++                }
++            }
++        }
++        Ok(answer)
++    }
++
++    fn run(&mut self, name: &str, args: &Value) -> Result<Vec<Content>> {
+         let empty = json!({});
+         let args = if args.is_null() { &empty } else { args };
+         if !args.is_object() {
+diff --git a/crates/automation/src/mcp.rs b/crates/automation/src/mcp.rs
+index f27863f67..35333455b 100644
+--- a/crates/automation/src/mcp.rs
++++ b/crates/automation/src/mcp.rs
+@@ -36,7 +36,9 @@ const INSTRUCTIONS: &str = "PdfCraft edits PDFs. Open a file with doc_open to ge
+ (edit_undo) and stay in memory until doc_save. Page numbers are 1-based. Open documents are also \
+ resources: pdfcraft://doc/{doc}/info, /text, /page/{page}/text and /page/{page}/image. \
+ command_list discovers command ids and tool schemas; command_run executes one, command_batch runs several. \
+-doc_inspect returns open document state; render_preview returns a bounded PNG.";
++doc_inspect returns open document state; render_preview returns a bounded PNG. \
++The result of a tool that used HEIC, AVIF or camera raw photos names those that are not whole: camera_previews, \
++files_cut_short and transparency_lost, as doc_create explains.";
+ 
+ /// Appended to the instructions in compact mode.
+ const COMPACT_INSTRUCTIONS: &str = " Only a core set of tools is listed. Every other tool is still available: find it with \
+diff --git a/crates/automation/tests/it/automation.rs b/crates/automation/tests/it/automation.rs
+index e28c746b6..78b38970f 100644
+--- a/crates/automation/tests/it/automation.rs
++++ b/crates/automation/tests/it/automation.rs
+@@ -15503,6 +15503,18 @@ fn a_raw_photo_that_opens_as_its_cameras_preview_is_named() {
+     assert!(ok(&mut a, "doc_create", json!({ "from": "images", "paths": ["flat.png"] })).get("camera_previews").is_none());
+     let both = ok(&mut a, "doc_create", json!({ "from": "images", "paths": ["photo.nef", "cut.nef"] }));
+     assert_eq!((&both["camera_previews"], &both["files_cut_short"]), (&json!(["photo.nef", "cut.nef"]), &json!(["cut.nef"])));
++    // Every other tool says it too, each time it uses the photo.
++    let doc = &made["doc"];
++    for (tool, args) in [
++        ("page_add_image", json!({ "doc": doc, "page": 1, "path": "cut.nef" })),
++        ("stamp_custom", json!({ "doc": doc, "page": 1, "rect": [10, 10, 60, 50], "path": "cut.nef" })),
++        ("doc_combine", json!({ "paths": ["flat.png", "cut.nef"], "out": "combined.pdf" })),
++        ("doc_batch", json!({ "paths": ["cut.nef"], "steps": ["convert"], "out_dir": "batch" })),
++    ] {
++        let said = ok(&mut a, tool, args);
++        assert_eq!((&said["camera_previews"], &said["files_cut_short"]), (&json!(["cut.nef"]), &json!(["cut.nef"])), "{tool}: {said}");
++    }
++    assert!(ok(&mut a, "doc_info", json!({ "doc": doc })).get("camera_previews").is_none());
+     let refused = a.call("doc_create", &json!({ "from": "images", "paths": ["damaged.heic"] })).unwrap_err().to_string();
+     assert!(pdfcraft_engine::system_picture::REFUSALS.iter().any(|why| refused.contains(why)), "{refused}");
+ }
+diff --git a/crates/create/src/system_picture.rs b/crates/create/src/system_picture.rs
+index 321b25515..f5e50aa2e 100644
+--- a/crates/create/src/system_picture.rs
++++ b/crates/create/src/system_picture.rs
+@@ -10,6 +10,7 @@
+ //! A large raw photo takes the system a second or more, so a caller with a window calls [`open_ahead`] on
+ //! another thread first; [`open`] then finds the photo here.
+ 
++use std::cell::RefCell;
+ use std::collections::VecDeque;
+ use std::hash::{DefaultHasher, Hash, Hasher};
+ use std::path::{Path, PathBuf};
+@@ -144,6 +145,33 @@ pub struct Opened {
+     pub shortfalls: Vec<Shortfall>,
+ }
+ 
++/// Photos that opened short of something: each one's name and what it is short of.
++pub type Noted = Vec<(String, Shortfall)>;
++
++thread_local! {
++    /// What [`open`] notes on this thread while [`noting_shortfalls`] runs.
++    static NOTED: RefCell<Option<Noted>> = const { RefCell::new(None) };
++}
++
++/// Runs `work` and gives, with what it returns, the photos it opened on this thread that are short of something.
++pub fn noting_shortfalls<T>(work: impl FnOnce() -> T) -> (T, Noted) {
++    let outer = NOTED.replace(Some(Noted::new()));
++    let made = work();
++    let noted = NOTED.replace(outer).unwrap_or_default();
++    noted.iter().for_each(|(name, what)| note(name, *what));
++    (made, noted)
++}
++
++fn note(name: &str, what: Shortfall) {
++    NOTED.with_borrow_mut(|noted| {
++        if let Some(noted) = noted
++            && !noted.iter().any(|(n, w)| (n.as_str(), *w) == (name, what))
++        {
++            noted.push((name.to_string(), what));
++        }
++    });
++}
++
+ /// What [`open`] says of a photo: the photo, or one of [`REFUSALS`].
+ pub type Outcome = Result<Opened, &'static str>;
+ 
+@@ -173,6 +201,7 @@ pub fn open(name: &str, bytes: &[u8]) -> Option<Outcome> {
+     let found = take(&mut kept(), key);
+     let outcome = found.unwrap_or_else(|| convert(kind, name, bytes));
+     keep(&mut kept(), Kept { key, outcome: outcome.clone(), waiting: false }, KEPT_BYTES);
++    outcome.iter().flat_map(|opened| &opened.shortfalls).for_each(|what| note(name, *what));
+     Some(outcome)
+ }
+ 

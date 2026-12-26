@@ -1,0 +1,1436 @@
+Pdfvisor patch 0026 — Korean on redactions, stamps, captions, measurements, signatures, forms and new documents
+
+Base: v0.23.2 + 0001-0025.
+
+Patch 0010 draws Korean in comments, form fields and added text. These places still refused it, or drew `?`:
+
+- the text on a redaction box, once or repeated;
+- a line's caption, a measurement's label and the "By ..." line of a stamp;
+- a signature typed in the handwriting face, whose Korean comes from the installed font, slanted like the rest;
+- a PDF made from text or a .txt file, also one Korean Notepad saved as "ANSI" (code page 949), and the summaries PdfCraft
+  writes, which quoted Korean as [U+XXXX];
+- XFA forms, their labels and values;
+- the file name in printer's marks, which was left out.
+
+They use the drawing of 0010: only the glyphs used are embedded, fonts that forbid it are passed over, and a character no
+face has is refused before anything changes, as before.
+
+- crates/redact/src/overlay.rs, lib.rs: the fonts of a page's boxes.
+- crates/annot/src/appearance.rs, appearance/symbols.rs: `text_line`.
+- crates/fonts/src/script.rs: `script_outline`.
+- crates/create/src/lib.rs, text_font.rs: `TextFont::with_korean`, `korean_code_page`.
+- crates/xfa/src/pdf.rs, text.rs: drawing and measuring.
+- crates/edit/src/printer_marks.rs, place.rs.
+- crates/automation/src/tools.rs: the description of `doc_create`.
+
+diff --git a/crates/annot/src/appearance.rs b/crates/annot/src/appearance.rs
+index 70d1c685a..556687709 100644
+--- a/crates/annot/src/appearance.rs
++++ b/crates/annot/src/appearance.rs
+@@ -16,7 +16,7 @@
+ 
+ use pdfcraft_cos::{Dict, Object, PdfString, Stream};
+ use pdfcraft_fonts::shaped_text;
+-use pdfcraft_fonts::{first_undrawable, literal, win_ansi, wrap_with};
++use pdfcraft_fonts::{literal, win_ansi, wrap_with};
+ 
+ /// The width of `text` at `size` as appearances draw it: Helvetica, with Thai and Korean shaped in
+ /// the faces that text boxes draw them with.
+@@ -542,27 +542,48 @@ pub(crate) fn inset(d: &Dict) -> Option<[f64; 4]> {
+     rd.iter().all(|x| x.is_finite() && *x > -0.001).then(|| rd.map(|x| x.max(0.0)))
+ }
+ 
+-/// The first text [`build`] would draw in the standard fonts (Helvetica, WinAnsiEncoding) that
+-/// they can't, which would come out as `?`: what it is (for the message) and the character. The
+-/// text of a text box, callout or Fill & Sign text (whose Thai the Thai face draws, where this
+-/// build has one, and whose Korean the installed Korean font does), a line's caption, a
+-/// measurement's label, a dynamic stamp's "By …" line, and a redaction mark's overlay text (drawn
+-/// when it is applied). `None` when all of it can be drawn.
++/// The first text [`build`] would draw that it can't, which would come out as `?`: what it is (for
++/// the message) and the character. The standard fonts (Helvetica, WinAnsiEncoding) draw it, its
++/// Thai the Thai face, where this build has one, and its Korean the installed Korean font: the
++/// text of a text box, callout or Fill & Sign text, a line's caption, a measurement's label, a
++/// dynamic stamp's "By …" line, and a redaction mark's overlay text (drawn when it is applied).
++/// `None` when all of it can be drawn.
+ pub fn undrawable_text(d: &Dict) -> Option<(&'static str, char)> {
+     let text = |key: &[u8]| d.get(key).and_then(Object::as_string).map(PdfString::to_text);
+     let (what, text) = match d.name(b"Subtype")? {
+-        // A text box draws Thai and Korean too.
+-        b"FreeText" => return Some(("the comment's text", shaped_text::first_undrawable(&text(b"Contents")?)?)),
++        b"FreeText" => ("the comment's text", text(b"Contents")?),
+         b"Line" if !d.contains(b"PCMeasureValue") => ("the line's caption", line_caption(d)?),
+         b"Line" | b"PolyLine" | b"Polygon" => ("the measurement label", text(b"PCMeasureValue")?),
+         b"Stamp" if matches!(d.get(b"PCStamp"), Some(Object::Bool(true))) || d.contains(b"PCPicture") => {
+             ("the stamp's \"By\" line", text(b"PCByLine")?)
+         }
+-        // Drawn in Helvetica when the redaction is applied: refused when it is marked.
++        // Drawn when the redaction is applied: refused when it is marked.
+         b"Redact" => ("the redaction's overlay text", text(b"OverlayText")?),
+         _ => return None,
+     };
+-    Some((what, first_undrawable(&text)?))
++    Some((what, shaped_text::first_undrawable(&text)?))
++}
++
++/// One line of `text` at `size` from the origin of the text matrix `m`, in the fill colour `color`
++/// sets: in Helvetica, its Thai and Korean from their faces. With it, the `/Font` resources it needs.
++fn text_line(text: &str, size: f64, color: &str, m: [f64; 6]) -> (Vec<u8>, Object) {
++    let mut fonts = font_resources(pdfcraft_fonts::Std14::Helvetica);
++    let (lines, shaped) = shaped_text::appearance_lines(&[text.to_owned()], false, &mut fonts);
++    let pieces = lines.first().map(Vec::as_slice).unwrap_or_default();
++    let m = m.map(n).join(" ");
++    let out = if let [shaped_text::Piece::Latin(s)] = pieces {
++        let mut out = format!("q {color}BT /Helv {} Tf {m} Tm ", n(size)).into_bytes();
++        out.extend(literal(&win_ansi(s)));
++        out.extend_from_slice(b" Tj ET Q\n");
++        out
++    } else {
++        // Shaped pieces are placed upright: the line is turned as a whole.
++        let mut out = format!("q {m} cm {color}BT /Helv {} Tf ", n(size)).into_bytes();
++        shaped.show_line(&mut out, pieces, 0.0, 0.0, size, "Helv", win_ansi, |s| text_width(s, size), &mut None);
++        out.extend_from_slice(b"ET Q\n");
++        out
++    };
++    (out, Object::Dict(fonts))
+ }
+ 
+ /// `/Font` resources naming `/Helv`: standard Helvetica with WinAnsiEncoding.
+@@ -906,11 +927,9 @@ fn finish_appearance(context: &AppearanceContext<'_>, mut drawing: AppearanceDra
+             let x = (context.rect[0] + context.rect[2] - text_width(&value, size)) * 0.5;
+             let y = context.rect[3] - 12.0;
+             let col = context.stroke.unwrap_or([0.0, 0.47, 0.84]);
+-            out.extend(format!("{}BT /Helv {} Tf {} {} Td ", rg(col), n(size), n(x), n(y)).bytes());
+-            // WinAnsi bytes (e.g. 0xB2 for "²") go into the stream as-is, not through UTF-8.
+-            out.extend(literal(&win_ansi(&value)));
+-            out.extend_from_slice(b" Tj ET\n");
+-            drawing.resources.set(b"Font".to_vec(), helvetica_resource());
++            let (line, fonts) = text_line(&value, size, &rg(col), [1.0, 0.0, 0.0, 1.0, x, y]);
++            out.extend(line);
++            drawing.resources.set(b"Font".to_vec(), fonts);
+         }
+     }
+     Some(form(context.rect, &out, drawing.resources))
+@@ -1103,14 +1122,10 @@ fn draw_line(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing) -
+         }
+     }
+     if let Some((text, m)) = layout.caption {
+-        // The caption is black, in the standard font the measurement label uses.
+-        tail.extend(
+-            format!("q 0 g BT /Helv {} Tf {} {} {} {} {} {} Tm ", n(CAPTION_SIZE), n(m[0]), n(m[1]), n(m[2]), n(m[3]), n(m[4]), n(m[5])).bytes(),
+-        );
+-        // WinAnsi bytes go into the stream as-is, not through UTF-8.
+-        tail.extend(literal(&win_ansi(&text)));
+-        tail.extend_from_slice(b" Tj ET Q\n");
+-        res.set(b"Font".to_vec(), helvetica_resource());
++        // The caption is black, in the fonts the measurement label uses.
++        let (line, fonts) = text_line(&text, CAPTION_SIZE, "0 g ", m);
++        tail.extend(line);
++        res.set(b"Font".to_vec(), fonts);
+     }
+     Some(())
+ }
+@@ -1313,17 +1328,9 @@ fn draw_stamp(context: &AppearanceContext<'_>, mut drawing: AppearanceDrawing) -
+             }
+             let tw = text_width(l, size);
+             let ty = y0 + (band - size * 0.72) / 2.0;
+-            content.extend(format!("BT\n0.2 0.2 0.2 rg\n/Helv {} Tf\n1 0 0 1 {} {} Tm ", n(size), n(x0 + (w - tw) / 2.0), n(ty)).bytes());
+-            content.extend(literal(&win_ansi(l)));
+-            content.extend_from_slice(b" Tj\nET\n");
+-            let mut f = Dict::new();
+-            f.set(b"Type".to_vec(), Object::name("Font"));
+-            f.set(b"Subtype".to_vec(), Object::name("Type1"));
+-            f.set(b"BaseFont".to_vec(), Object::name("Helvetica"));
+-            f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
+-            let mut fonts = Dict::new();
+-            fonts.set(b"Helv".to_vec(), Object::Dict(f));
+-            res.set(b"Font".to_vec(), Object::Dict(fonts));
++            let (line, fonts) = text_line(l, size, "0.2 0.2 0.2 rg\n", [1.0, 0.0, 0.0, 1.0, x0 + (w - tw) / 2.0, ty]);
++            content.extend(line);
++            res.set(b"Font".to_vec(), fonts);
+         }
+         let mut xo = Dict::new();
+         xo.set(b"Pic".to_vec(), Object::Ref(pic));
+diff --git a/crates/annot/src/appearance/symbols.rs b/crates/annot/src/appearance/symbols.rs
+index 3178f78e9..7de295716 100644
+--- a/crates/annot/src/appearance/symbols.rs
++++ b/crates/annot/src/appearance/symbols.rs
+@@ -1,4 +1,6 @@
+-use super::{Dict, Object, PartOpacity, PdfString, Rgb, Stream, color, ext_gstate, form, literal, n, nums, rg, rg_stroke, text_width, win_ansi};
++use super::{
++    Dict, Object, PartOpacity, PdfString, Rgb, Stream, color, ext_gstate, form, literal, n, nums, rg, rg_stroke, shaped_text, text_width, win_ansi,
++};
+ 
+ /// The label and colour of a standard rubber stamp name (ISO 32000-2 Table 184), for a stamp
+ /// another program wrote without an appearance. Names are matched byte for byte, as PDF names
+@@ -364,18 +366,19 @@ pub(super) fn stamp(label: &str, sign_here: bool, rect: [f64; 4], col: Rgb, by:
+     );
+     out.extend(literal(&win_ansi(label)));
+     out.extend_from_slice(b" Tj\n");
++    let mut fonts = Dict::new();
+     if let Some(b) = by {
+         let mut s = by_h;
+         let bw = text_width(b, s);
+         if bw > text_area.1 - text_area.0 - 4.0 {
+             s *= (text_area.1 - text_area.0 - 4.0) / bw;
+         }
+-        let bw = text_width(b, s);
+-        out.extend(
+-            format!("/Helv {} Tf\n1 0 0 1 {} {} Tm ", n(s), n(text_area.0 + (text_area.1 - text_area.0 - bw) / 2.0), n(y0 + h * 0.18)).bytes(),
+-        );
+-        out.extend(literal(&win_ansi(b)));
+-        out.extend_from_slice(b" Tj\n");
++        let x = text_area.0 + (text_area.1 - text_area.0 - text_width(b, s)) / 2.0;
++        // A name in it can be Korean or Thai.
++        let (lines, shaped) = shaped_text::appearance_lines(&[b.to_owned()], false, &mut fonts);
++        out.extend(format!("/Helv {} Tf\n", n(s)).bytes());
++        let pieces = lines.first().map(Vec::as_slice).unwrap_or_default();
++        shaped.show_line(&mut out, pieces, x, y0 + h * 0.18, s, "Helv", win_ansi, |t| text_width(t, s), &mut None);
+     }
+     out.extend_from_slice(b"ET\n");
+     let font = |base: &str| {
+@@ -386,7 +389,6 @@ pub(super) fn stamp(label: &str, sign_here: bool, rect: [f64; 4], col: Rgb, by:
+         f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
+         Object::Dict(f)
+     };
+-    let mut fonts = Dict::new();
+     fonts.set(b"HelvB".to_vec(), font("Helvetica-Bold"));
+     fonts.set(b"Helv".to_vec(), font("Helvetica"));
+     res.set(b"Font".to_vec(), Object::Dict(fonts));
+diff --git a/crates/annot/src/tests.rs b/crates/annot/src/tests.rs
+index 1038d2671..88f151fd9 100644
+--- a/crates/annot/src/tests.rs
++++ b/crates/annot/src/tests.rs
+@@ -3363,8 +3363,8 @@ fn a_caption_from_rich_text_and_one_the_font_cant_draw() {
+     let d = table_178_line([0.0, 0.0, 100.0, 0.0], &[("Cap", Object::Bool(true)), ("RC", Object::String(PdfString::text(rc)))]);
+     let s = crate::appearance::build(&bare_doc(), &d).unwrap().decoded().unwrap();
+     assert!(s.windows(17).any(|w| w == b"(Dim & 50 mm <x>)"), "{}", String::from_utf8_lossy(&s));
+-    let cjk = table_178_line([0.0, 0.0, 100.0, 0.0], &[("Cap", Object::Bool(true)), ("Contents", Object::String(PdfString::text("長さ")))]);
+-    assert_eq!(crate::appearance::undrawable_text(&cjk), Some(("the line's caption", '長')));
++    let cjk = table_178_line([0.0, 0.0, 100.0, 0.0], &[("Cap", Object::Bool(true)), ("Contents", Object::String(PdfString::text("😀 5")))]);
++    assert_eq!(crate::appearance::undrawable_text(&cjk), Some(("the line's caption", '😀')));
+     // A PdfCraft measurement's label is its caption: the comment text isn't drawn a second time.
+     let mut measured = cjk.clone();
+     measured.set(b"PCMeasureValue".to_vec(), Object::String(PdfString::text("5 mm")));
+@@ -3399,6 +3399,47 @@ fn a_bold_italic_text_box_draws_korean_bold_and_slanted() {
+     assert!(!upright.contains("1 0 0.21 1 ") && slanted.contains("1 0 0.21 1 "), "{slanted}");
+ }
+ 
++/// Pdfvisor: a line's caption, a measurement's label and a stamp's "By …" line draw Korean from the
++/// installed font, as a text box does.
++#[test]
++fn captions_labels_and_stamp_lines_draw_korean() {
++    if pdfcraft_fonts::korean::korean_font().is_none() {
++        eprintln!("skipping the Korean checks: no Korean font is installed");
++        return;
++    }
++    let text = |s: &str| Object::String(PdfString::text(s));
++    let caption = table_178_line([100.0, 100.0, 300.0, 200.0], &[("Cap", Object::Bool(true)), ("Contents", text("길이 5 mm"))]);
++    let measured = table_178_line([0.0, 0.0, 100.0, 0.0], &[("PCMeasureValue", text("높이 5 mm"))]);
++    let mut stamp = Dict::new();
++    for (key, value) in [
++        ("Subtype", Object::name("Stamp")),
++        ("Name", Object::name(StampKind::DynApproved.name())),
++        ("Rect", Object::Array([100.0, 100.0, 260.0, 142.0].map(Object::Real).to_vec())),
++        ("PCStamp", Object::Bool(true)),
++        ("PCByLine", text("By 홍길동 at 2:14 pm")),
++    ] {
++        stamp.set(key.as_bytes().to_vec(), value);
++    }
++    for (d, korean, rest) in [(&caption, "길이", "( 5 mm) Tj"), (&measured, "높이", "( 5 mm) Tj"), (&stamp, "홍길동", "( at 2:14 pm) Tj")] {
++        assert_eq!(crate::appearance::undrawable_text(d), None);
++        let mut stream = crate::appearance::build(&bare_doc(), d).expect(korean);
++        let content = String::from_utf8_lossy(&stream.decoded().unwrap()).into_owned();
++        assert!(content.contains(rest) && content.contains("/PCTh1 ") && !content.contains('?'), "{content}");
++        let mut doc = bare_doc();
++        pdfcraft_fonts::shaped_text::store_streams(&mut doc, &mut stream.dict);
++        let fonts = doc.dict(doc.dict(stream.dict.get(b"Resources").unwrap()).unwrap().get(b"Font").unwrap()).unwrap();
++        let metrics = pdfcraft_fonts::pdf::Metrics::from_dict(&doc, &doc.dict(fonts.get(b"PCTh1").unwrap()).unwrap());
++        assert!(metrics.encode(korean).is_some(), "{korean}");
++    }
++    // The caption still turns with its line, and the line breaks around its real width.
++    let content = line_drawing(&caption);
++    let turned = content.lines().find(|l| l.contains(" cm ")).unwrap();
++    let m: Vec<f64> = turned.split_whitespace().skip(1).take(6).map(|x| x.parse().unwrap()).collect();
++    assert!((m[0] - 0.894).abs() < 1e-3 && (m[1] - 0.447).abs() < 1e-3, "{turned}");
++    let width = crate::appearance::text_width("길이 5 mm", 10.0);
++    assert!((m[4] + m[0] * width / 2.0 + m[2] * 3.5 - 200.0).abs() < 0.1, "centred on the line: {m:?}, {width}");
++}
++
+ #[test]
+ fn degenerate_and_absurd_leader_and_caption_values_do_not_panic() {
+     let cap = ("Cap", Object::Bool(true));
+diff --git a/crates/automation/src/tools.rs b/crates/automation/src/tools.rs
+index 246f837e8..490bcc568 100644
+--- a/crates/automation/src/tools.rs
++++ b/crates/automation/src/tools.rs
+@@ -1651,7 +1651,7 @@ pub fn tools() -> Vec<ToolDef> {
+         t(
+             "doc_create",
+             "Create a PDF",
+-            "Create a new, unsaved document and return it like doc_open: `blank` (pages, width, height in points; default 1 US Letter page), `images` (paths of PNG, JPEG, TIFF (every page), GIF or BMP files, or of HEIC, AVIF or camera raw photos the operating system opens, one page each at the image's resolution; camera_previews lists the raw photos it couldn't open, which show the preview their camera saved instead, perhaps smaller, files_cut_short the raw photos whose file is missing its end, so part of the picture may be empty or broken, and transparency_lost the photos the system opened without their transparency, now opaque) or `text` (a .txt path, or `text` directly; set in Helvetica, or in the bundled Inter face when it has Latin, Greek or Cyrillic letters outside Western European (WinAnsi); other characters are refused). Save it with doc_save and a path.",
++            "Create a new, unsaved document and return it like doc_open: `blank` (pages, width, height in points; default 1 US Letter page), `images` (paths of PNG, JPEG, TIFF (every page), GIF or BMP files, or of HEIC, AVIF or camera raw photos the operating system opens, one page each at the image's resolution; camera_previews lists the raw photos it couldn't open, which show the preview their camera saved instead, perhaps smaller, files_cut_short the raw photos whose file is missing its end, so part of the picture may be empty or broken, and transparency_lost the photos the system opened without their transparency, now opaque) or `text` (a .txt path, or `text` directly; set in Helvetica, or in the bundled Inter face when it has Latin, Greek or Cyrillic letters outside Western European (WinAnsi), Korean in a Korean font installed on this machine; other characters are refused). Save it with doc_save and a path.",
+         )
+         .with(schema(
+             json!({
+diff --git a/crates/automation/tests/it/automation.rs b/crates/automation/tests/it/automation.rs
+index 40e55126a..cbc51fc04 100644
+--- a/crates/automation/tests/it/automation.rs
++++ b/crates/automation/tests/it/automation.rs
+@@ -5676,15 +5676,27 @@ fn creating_and_reducing_through_tools() {
+ #[test]
+ fn creating_from_text_refuses_what_the_font_cannot_draw() {
+     let dir = workdir("create-undrawable");
+-    std::fs::write(dir.join("kr.txt"), "ABC 제안서 시험").unwrap();
++    std::fs::write(dir.join("emoji.txt"), "ABC 😀 test").unwrap();
+     let mut a = auto(&dir);
+     let refused = |r: Result<Vec<Content>, ToolError>| match r {
+-        Err(ToolError::InvalidArgs(m) | ToolError::Failed(m)) => assert!(m.contains("U+C81C"), "{m}"),
++        Err(ToolError::InvalidArgs(m) | ToolError::Failed(m)) => assert!(m.contains("U+1F600"), "{m}"),
+         other => panic!("expected a refusal, got {other:?}"),
+     };
+-    assert!(matches!(a.call("doc_create", &json!({ "from": "text", "text": "ABC 제안서 시험" })), Err(ToolError::InvalidArgs(_))));
+-    refused(a.call("doc_create", &json!({ "from": "text", "text": "ABC 제안서 시험" })));
+-    refused(a.call("doc_create", &json!({ "from": "text", "path": "kr.txt" })));
++    assert!(matches!(a.call("doc_create", &json!({ "from": "text", "text": "ABC 😀 test" })), Err(ToolError::InvalidArgs(_))));
++    refused(a.call("doc_create", &json!({ "from": "text", "text": "ABC 😀 test" })));
++    refused(a.call("doc_create", &json!({ "from": "text", "path": "emoji.txt" })));
++    // Korean is drawn from the installed font; without one the refusal says what to install. A file
++    // in the Korean Windows code page reads as Korean.
++    std::fs::write(dir.join("kr.txt"), b"ABC \xC1\xA6\xBE\xC8\xBC\xAD \xBD\xC3\xC7\xE8").unwrap();
++    for from in [json!({ "from": "text", "text": "ABC 제안서 시험" }), json!({ "from": "text", "path": "kr.txt" })] {
++        match pdfcraft_fonts::korean::korean_font() {
++            Some(_) => {
++                let d = ok(&mut a, "doc_create", from)["doc"].as_u64().unwrap();
++                assert_eq!(page_text(&mut a, d), ["ABC 제안서 시험"]);
++            }
++            None => assert!(a.call("doc_create", &from).unwrap_err().to_string().contains(pdfcraft_fonts::korean::NO_KOREAN_FONT)),
++        }
++    }
+     // WinAnsi characters, line breaks and tabs are still fine.
+     let d = ok(&mut a, "doc_create", json!({ "from": "text", "text": "Price: 5 € at café\r\n\tnext\u{c}page two" }))["doc"].as_u64().unwrap();
+     assert_eq!(page_text(&mut a, d).len(), 2);
+@@ -8250,20 +8262,20 @@ fn text_the_standard_fonts_cannot_draw_is_never_silent_through_tools() {
+     let out = ok(&mut a, "fill_sign_add", json!({ "doc": doc, "page": 1, "type": "text", "at": [20, 300], "text": "😀" }));
+     warned(&out, &["U+1F600"]);
+     // A sticky note draws an icon, not its text: nothing to say.
+-    let out = ok(&mut a, "comment_add", json!({ "doc": doc, "page": 1, "type": "note", "at": [40, 40], "contents": "签名 OK", "author": "Ada" }));
++    let out = ok(&mut a, "comment_add", json!({ "doc": doc, "page": 1, "type": "note", "at": [40, 40], "contents": "😀😁 OK", "author": "Ada" }));
+     assert!(out.get("warnings").is_none(), "{out}");
+     // Permanent `?`: refused.
+-    refused(&mut a, "fill_sign_add", json!({ "doc": doc, "page": 1, "type": "signature", "at": [20, 340], "text": "张三" }), "pass `path`");
++    refused(&mut a, "fill_sign_add", json!({ "doc": doc, "page": 1, "type": "signature", "at": [20, 340], "text": "😀" }), "pass `path`");
+     // Cyrillic comes from the script font's Inter fallback (#963), so it isn't refused.
+     ok(&mut a, "fill_sign_add", json!({ "doc": doc, "page": 1, "type": "signature", "at": [20, 380], "text": "Саша" }));
+-    refused(&mut a, "redact_mark", json!({ "doc": doc, "page": 1, "rect": [10, 400, 190, 420], "overlay": "机密" }), "\"机\" (U+673A)");
++    refused(&mut a, "redact_mark", json!({ "doc": doc, "page": 1, "rect": [10, 400, 190, 420], "overlay": "😀 (5)" }), "\"😀\" (U+1F600)");
+     refused(&mut a, "doc_flatten", json!({ "doc": doc }), "nothing was flattened");
+-    refused(&mut a, "doc_create", json!({ "from": "text", "text": "Notes\n第二行" }), "(line 2)");
++    refused(&mut a, "doc_create", json!({ "from": "text", "text": "Notes\n😀" }), "(line 2)");
+     // A summary quotes the note: escaped, not refused, not `?`.
+     ok(&mut a, "comments_summarize", json!({ "doc": doc, "out": "summary.pdf" }));
+     let summary = ok(&mut a, "doc_open", json!({ "path": "summary.pdf" }))["doc"].as_u64().unwrap();
+     let text = page_text(&mut a, summary).join("\n");
+-    assert!(text.contains("[U+7B7E][U+540D] OK") && text.contains("[U+XXXX]"), "{text}");
++    assert!(text.contains("[U+1F600][U+1F601] OK") && text.contains("[U+XXXX]"), "{text}");
+     assert!(!text.contains("?? OK"), "{text}");
+ }
+ 
+diff --git a/crates/create/src/lib.rs b/crates/create/src/lib.rs
+index 418f0e395..6bd88d1bb 100644
+--- a/crates/create/src/lib.rs
++++ b/crates/create/src/lib.rs
+@@ -754,7 +754,8 @@ pub fn from_images_with_resolution(images: &[(String, Vec<u8>)], resolution: Ima
+ 
+ /// The text of a plain-text file. A byte order mark picks UTF-8 or UTF-16 (little or big
+ /// endian) and is dropped; without one the bytes are UTF-8 when they are valid UTF-8, and
+-/// otherwise the Windows code page they most likely are: 1254 (Turkish) or 1252 (Western).
++/// otherwise the Windows code page they most likely are: 949 (Korean), 1254 (Turkish) or 1252
++/// (Western).
+ pub fn decode_text(bytes: &[u8]) -> String {
+     if let Some((encoding, bom)) = encoding_rs::Encoding::for_bom(bytes) {
+         return encoding.decode_without_bom_handling(bytes.get(bom..).unwrap_or_default()).0.into_owned();
+@@ -762,10 +763,24 @@ pub fn decode_text(bytes: &[u8]) -> String {
+     if let Ok(text) = std::str::from_utf8(bytes) {
+         return text.to_string();
+     }
++    if let Some(text) = korean_code_page(bytes) {
++        return text;
++    }
+     let encoding = if turkish_code_page(bytes) { encoding_rs::WINDOWS_1254 } else { encoding_rs::WINDOWS_1252 };
+     encoding.decode_without_bom_handling(bytes).0.into_owned()
+ }
+ 
++/// `bytes` read in Windows code page 949, when they are Korean text: all of it decodes, mostly to
++/// Hangul, and with more of that than letters written as one byte between two of ASCII, as the
++/// accented ones of Western text are (`Änderung` decodes too).
++fn korean_code_page(bytes: &[u8]) -> Option<String> {
++    let text = encoding_rs::EUC_KR.decode_without_bom_handling_and_without_replacement(bytes)?;
++    let hangul = text.chars().filter(|c| matches!(c, '가'..='힣')).count();
++    let ascii = |i: Option<usize>| i.and_then(|i| bytes.get(i)).is_none_or(u8::is_ascii);
++    let alone = bytes.iter().enumerate().filter(|(i, b)| !b.is_ascii() && ascii(i.checked_sub(1)) && ascii(i.checked_add(1))).count();
++    (hangul > alone && hangul.saturating_mul(2) > text.chars().filter(|c| !c.is_ascii()).count()).then(|| text.into_owned())
++}
++
+ /// Windows-1254 and 1252 differ only in six bytes: Ğ İ Ş ğ ı ş in 1254 are Ð Ý Þ ð ý þ in 1252.
+ /// Of the Western languages only Icelandic and Faroese use those, and both also write á í ó ú,
+ /// which Turkish never does.
+@@ -776,19 +791,32 @@ fn turkish_code_page(bytes: &[u8]) -> bool {
+ 
+ /// Plain text set in Helvetica on pages of `page` size with 1-inch margins. Text Helvetica can't
+ /// draw (outside Western European) is set in the bundled Inter face instead, whole, when Inter
+-/// draws all of it (Latin, Greek and Cyrillic letters); anything else is refused with
+-/// [`CreateError::Invalid`] naming the line and the first character neither face draws. Text
++/// draws all of it (Latin, Greek and Cyrillic letters); with Korean in it, the Korean comes from the
++/// font installed on this machine. Anything else is refused with
++/// [`CreateError::Invalid`] naming the line and the first character no face draws. Text
+ /// PdfCraft generates goes through [`from_text_escaped`] instead.
+ pub fn from_text(title: &str, text: &str, page: (f64, f64), font_size: f64) -> Result<Document, CreateError> {
+     // Helvetica in WinAnsiEncoding draws it: set as it always was.
+     if first_undrawable_line(text).is_none() {
+-        return set_text(title, text, page, font_size, false);
++        return set_text(title, text, page, font_size, Face::Helvetica);
++    }
++    // Otherwise the bundled face, or the installed Korean font beside Helvetica, or a refusal with
++    // where it is, never `?`.
++    if text_font::first_missing(text).is_none() {
++        return set_text(title, &text.chars().map(text_font::drawn_as).collect::<String>(), page, font_size, Face::Inter);
+     }
+-    // Otherwise the bundled face, or a refusal with where it is, never `?`.
+-    if let Some((line, c)) = text_font::first_missing(text) {
++    if let Some((line, c)) = text_font::first_missing_beside_korean(text) {
+         return Err(CreateError::Invalid(text_font::undrawable_message(line, c)));
+     }
+-    set_text(title, &text.chars().map(text_font::drawn_as).collect::<String>(), page, font_size, true)
++    set_text(title, text, page, font_size, Face::Korean)
++}
++
++/// What [`set_text`] sets a document in ([`text_font`]).
++#[derive(Clone, Copy, PartialEq)]
++enum Face {
++    Helvetica,
++    Inter,
++    Korean,
+ }
+ 
+ /// The line (1-based) and character of the first one Helvetica can't draw. Line breaks, tabs and
+@@ -803,18 +831,23 @@ pub const ESCAPED_NOTE: &str = "Characters Helvetica can't draw are written as [
+ 
+ /// [`from_text`] for text PdfCraft generates from documents (a comment summary, a compare
+ /// report), which may quote any language. Text the bundled Inter face draws all of is set as
+-/// [`from_text`] sets it, nothing escaped. Otherwise each character Helvetica can't draw is
+-/// written as `[U+XXXX]` instead of being refused or set as `?`, so nothing is lost, and the first
+-/// line says so ([`ESCAPED_NOTE`]). Returns the document and how many characters were written
+-/// that way.
++/// [`from_text`] sets it, nothing escaped, and Korean is drawn from the installed font. Otherwise
++/// each character Helvetica can't draw is written as `[U+XXXX]` instead of being refused or set as
++/// `?`, so nothing is lost, and the first line says so ([`ESCAPED_NOTE`]). Returns the document and
++/// how many characters were written that way.
+ pub fn from_text_escaped(title: &str, text: &str, page: (f64, f64), font_size: f64) -> Result<(Document, usize), CreateError> {
+     if first_undrawable_line(text).is_some() && text_font::first_missing(text).is_none() {
+-        return Ok((set_text(title, &text.chars().map(text_font::drawn_as).collect::<String>(), page, font_size, true)?, 0));
++        return Ok((set_text(title, &text.chars().map(text_font::drawn_as).collect::<String>(), page, font_size, Face::Inter)?, 0));
+     }
++    // With an installed Korean font its Korean is drawn, and only what is left written as escapes.
++    let korean = text.chars().any(pdfcraft_fonts::korean::korean_fallback);
+     let mut escaped = 0usize;
+     let mut out = String::with_capacity(text.len());
+     for c in text.chars() {
+-        if matches!(c, '\n' | '\r' | '\u{c}') || pdfcraft_fonts::first_undrawable(c.encode_utf8(&mut [0; 4])).is_none() {
++        if matches!(c, '\n' | '\r' | '\u{c}')
++            || pdfcraft_fonts::first_undrawable(c.encode_utf8(&mut [0; 4])).is_none()
++            || (korean && text_font::drawn_beside_korean(c))
++        {
+             out.push(c);
+         } else {
+             escaped = escaped.saturating_add(1);
+@@ -825,24 +858,28 @@ pub fn from_text_escaped(title: &str, text: &str, page: (f64, f64), font_size: f
+         out = format!("{ESCAPED_NOTE}\n\n{out}");
+     }
+     // The title is a text string in /Info, which holds any character.
+-    Ok((set_text(title, &out, page, font_size, false)?, escaped))
++    Ok((set_text(title, &out, page, font_size, if korean { Face::Korean } else { Face::Helvetica })?, escaped))
+ }
+ 
+-/// `text` set on pages of `page` size, in Helvetica or, with `inter`, the bundled Inter face.
+-fn set_text(title: &str, text: &str, page: (f64, f64), font_size: f64, inter: bool) -> Result<Document, CreateError> {
++/// `text` set on pages of `page` size in `face`.
++fn set_text(title: &str, text: &str, page: (f64, f64), font_size: f64, face: Face) -> Result<Document, CreateError> {
+     let size = if font_size.is_finite() && font_size > 0.0 { font_size.clamp(4.0, 72.0) } else { 11.0 };
+     let (w, h) = page;
+     let margin = 72.0;
+     let line_h = size * 1.25;
+     let width = (w - 2.0 * margin).max(36.0);
+     let mut doc = Document::new_empty();
+-    let font = if inter { TextFont::inter(&mut doc)? } else { TextFont::helvetica(&mut doc) };
++    let mut font = if face == Face::Inter { TextFont::inter(&mut doc)? } else { TextFont::helvetica(&mut doc) };
++    let measure = |s: &str, size: f64| if face == Face::Korean { TextFont::width_beside_korean(s, size) } else { font.width(s, size) };
+     let lines: Vec<String> = text
+         .replace("\r\n", "\n")
+         .replace('\t', "    ")
+         .split('\u{c}')
+-        .flat_map(|p| wrap_with(p, size, width, |s, size| font.width(s, size)).into_iter().chain(std::iter::once("\u{c}".to_string())))
++        .flat_map(|p| wrap_with(p, size, width, measure).into_iter().chain(std::iter::once("\u{c}".to_string())))
+         .collect();
++    if face == Face::Korean {
++        font = font.with_korean(&mut doc, &lines)?;
++    }
+     let per_page = (((h - 2.0 * margin) / line_h).floor() as usize).max(1);
+     let mut tree = Pages::of(&doc)?;
+     let mut page_lines: Vec<Vec<String>> = vec![Vec::new()];
+@@ -859,15 +896,12 @@ fn set_text(title: &str, text: &str, page: (f64, f64), font_size: f64, inter: bo
+     }
+     for lines in page_lines {
+         let mut c = format!("BT /F1 {size} Tf {line_h:.3} TL {margin} {:.3} Td\n", h - margin - size).into_bytes();
+-        for l in lines {
+-            c.extend(font.show(&l)?);
+-            c.extend_from_slice(b" Tj T*\n");
++        for (i, l) in lines.iter().enumerate() {
++            font.show_at(&mut c, l, [margin, h - margin - size - i as f64 * line_h], size)?;
+         }
+         c.extend_from_slice(b"ET\n");
+-        let mut fonts = Dict::new();
+-        fonts.set(b"F1".to_vec(), Object::Ref(font.font()));
+         let mut res = Dict::new();
+-        res.set(b"Font".to_vec(), Object::Dict(fonts));
++        res.set(b"Font".to_vec(), Object::Dict(font.resources()));
+         tree.add(&mut doc, w, h, res, Some(c));
+     }
+     tree.finish(&mut doc)?;
+diff --git a/crates/create/src/tests.rs b/crates/create/src/tests.rs
+index d69eb99a2..ae49384d2 100644
+--- a/crates/create/src/tests.rs
++++ b/crates/create/src/tests.rs
+@@ -155,19 +155,19 @@ fn text_keeps_leading_spaces_and_tabs() {
+ /// PdfCraft generates writes such characters as [U+XXXX] and says so.
+ #[test]
+ fn text_helvetica_cannot_draw_is_refused_or_escaped() {
+-    let err = from_text("notes", "Café —\tok\r\n\u{c}第二页 notes", LETTER, 11.0).unwrap_err();
++    let err = from_text("notes", "Café —\tok\r\n\u{c}😀二页 notes", LETTER, 11.0).unwrap_err();
+     let CreateError::Invalid(msg) = &err else { panic!("{err:?}") };
+-    assert!(msg.contains("(line 2)") && msg.contains("\"第\" (U+7B2C)") && msg.contains("Cyrillic letters"), "{msg}");
++    assert!(msg.contains("(line 2)") && msg.contains("\"😀\" (U+1F600)") && msg.contains("Cyrillic"), "{msg}");
+     // Western European text, tabs, CRLF and form feeds included, still converts.
+     from_text("notes", "Café —\tok\r\n\u{c}Seite zwei: Grüße", LETTER, 11.0).unwrap();
+-    let (doc, escaped) = from_text_escaped("Summary of Comments on 报告.pdf", "Comment: 签名 ok\nPage 2", LETTER, 11.0).unwrap();
++    let (doc, escaped) = from_text_escaped("Summary of Comments on 报告.pdf", "Comment: 😀😁 ok\nPage 2", LETTER, 11.0).unwrap();
+     assert_eq!(escaped, 2);
+     let doc = reopen(&doc);
+     let p = pages(&doc);
+     let c = doc.resolve(p[0].get(b"Contents").unwrap());
+     let Object::Stream(s) = &*c else { panic!() };
+     let shown = String::from_utf8_lossy(&s.decoded().unwrap()).into_owned();
+-    assert!(shown.contains("(Comment: [U+7B7E][U+540D] ok) Tj") && shown.contains(&format!("({ESCAPED_NOTE}) Tj")), "{shown}");
++    assert!(shown.contains("(Comment: [U+1F600][U+1F601] ok) Tj") && shown.contains(&format!("({ESCAPED_NOTE}) Tj")), "{shown}");
+     assert!(!shown.contains('?'), "{shown}");
+     // Nothing to escape: no note.
+     let (doc, escaped) = from_text_escaped("r", "Plain report", LETTER, 11.0).unwrap();
+@@ -248,10 +248,10 @@ fn text_with_cyrillic_is_set_in_the_bundled_face() {
+ /// all of is set in it with nothing escaped, and Western European text stays in Helvetica.
+ #[test]
+ fn text_the_bundled_face_cannot_draw_is_refused_or_escaped_as_before() {
+-    let err = from_text("t", "Бележка\nПодпис: 签名", LETTER, 11.0).unwrap_err();
++    let err = from_text("t", "Бележка\nПодпис: 😀", LETTER, 11.0).unwrap_err();
+     let CreateError::Invalid(msg) = &err else { panic!("{err:?}") };
+-    assert!(msg.contains("(line 2)") && msg.contains("\"签\" (U+7B7E)"), "{msg}");
+-    let (doc, escaped) = from_text_escaped("r", "Бележка: 签名", LETTER, 11.0).unwrap();
++    assert!(msg.contains("(line 2)") && msg.contains("\"😀\" (U+1F600)"), "{msg}");
++    let (doc, escaped) = from_text_escaped("r", "Бележка: 😀😁", LETTER, 11.0).unwrap();
+     assert_eq!(escaped, 9, "every character Helvetica can't draw, as before");
+     let shown = page_contents(&reopen(&doc)).join("\n");
+     assert!(shown.contains(&format!("({ESCAPED_NOTE}) Tj")) && shown.contains("([U+0411][U+0435]"), "{shown}");
+@@ -270,6 +270,50 @@ fn text_the_bundled_face_cannot_draw_is_refused_or_escaped_as_before() {
+     assert_eq!(fonts, [b"Helvetica".to_vec()]);
+ }
+ 
++/// Pdfvisor: Korean text is set in Helvetica with its Korean from the installed font, wrapped
++/// between the margins, and what PdfCraft writes itself (a comment summary) quotes Korean as it is.
++#[test]
++fn korean_text_is_drawn_from_the_installed_font() {
++    use pdfcraft_fonts::korean::{NO_KOREAN_FONT, korean_font};
++    let text = format!("제목: 한글 문서 Abc\n{}\n\tПривет, 안녕\u{c}둘째 쪽", "가나다라마바사 ".repeat(40));
++    if korean_font().is_none() {
++        eprintln!("skipping the Korean checks: no Korean font is installed");
++        let err = from_text("t", &text, LETTER, 11.0).unwrap_err().to_string();
++        assert!(err.contains(NO_KOREAN_FONT) && err.contains("line 1"), "{err}");
++        return;
++    }
++    let doc = reopen(&from_text("한글", &text, LETTER, 11.0).unwrap());
++    let (p, contents) = (pages(&doc), page_contents(&doc));
++    assert_eq!(p.len(), 2, "a form feed starts a page");
++    assert!(contents[0].contains("( Abc) Tj") && !contents.join("").contains('?') && !contents.join("").contains("[U+"), "{contents:?}");
++    // One font has all of the document's Korean, on both pages, and Inter draws the Cyrillic.
++    let fonts = |page: &Dict| doc.dict(doc.dict(page.get(b"Resources").unwrap()).unwrap().get(b"Font").unwrap()).unwrap();
++    assert_eq!(fonts(&p[0]), fonts(&p[1]));
++    let reads = |s: &str| {
++        let fonts = fonts(&p[0]);
++        let fonts = fonts.iter().filter_map(|(_, f)| doc.dict(f));
++        fonts.filter(|f| pdfcraft_fonts::pdf::Metrics::from_dict(&doc, f).encode(s).is_some()).count()
++    };
++    assert_eq!((reads("제목한글문서가나다라마바사안녕둘째쪽"), reads("Привет")), (1, 1));
++    // Every line begins at the left margin, a line and a quarter below the last, and none is wider
++    // than the page leaves.
++    let mut placed: Vec<[f64; 2]> = Vec::new();
++    for at in contents[0].split(" Tm").filter(|at| at.contains(" 0 0 1 ")) {
++        let at: Vec<f64> = at.split_whitespace().rev().take(2).map(|x| x.parse().unwrap()).collect();
++        placed.push([at[1], at[0]]);
++    }
++    let far = placed.iter().map(|at| at[0]).fold(0.0, f64::max);
++    assert!(far > 400.0 && far < 540.0, "the last character of a line starts at {far}");
++    placed.dedup_by_key(|at| at[1]);
++    assert!(placed.len() > 6 && placed.iter().all(|at| at[0] == 72.0), "{placed:?}");
++    assert!(placed.windows(2).all(|l| (l[0][1] - l[1][1] - 13.75).abs() < 0.01), "{placed:?}");
++    // Only what no font has is escaped.
++    let (doc, escaped) = from_text_escaped("r", "메모: 확인 😀", LETTER, 11.0).unwrap();
++    assert_eq!(escaped, 1);
++    let shown = page_contents(&doc).join("\n");
++    assert!(shown.contains("( [U+1F600]) Tj") && shown.contains(&format!("({ESCAPED_NOTE}) Tj")), "{shown}");
++}
++
+ fn image_of(doc: &Document, page: usize) -> Dict {
+     let p = &pages(doc)[page];
+     let res = doc.resolve(p.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+@@ -570,6 +614,12 @@ fn text_files_are_decoded_by_byte_order_mark_then_utf8_then_code_page() {
+     assert_eq!(decode_text(b"K\xFD\xFE \xDDstanbul \xF0\xFC\xE7"), "Kış İstanbul ğüç");
+     assert_eq!(decode_text(b"\xDE\xF3r\xF0ur \xE1 \xEDslandi"), "Þórður á íslandi");
+     assert_eq!(decode_text(b"caf\xE9 \x80 5"), "café € 5");
++    // Korean Notepad's "ANSI", with a syllable (뷁) only the Windows extension has; German and
++    // French whose bytes read as Hangul too stay Western.
++    assert_eq!(decode_text(b"\xB0\xA1\xB3\xAA \x94\xEE \xB4\xD9 (1)\r\n"), "가나 뷁 다 (1)\r\n");
++    assert_eq!(decode_text(b"\xC4nderung f\xFCr \xC4rzte"), "Änderung für Ärzte");
++    assert_eq!(decode_text(b"\xC4nderung"), "Änderung");
++    assert_eq!(decode_text(b"cr\xE9\xE9e"), "créée");
+     // Odd and broken input never fails.
+     assert_eq!(decode_text(&[0xFF, 0xFE, b'A']), "\u{FFFD}");
+     assert_eq!(decode_text(b""), "");
+diff --git a/crates/create/src/text_font.rs b/crates/create/src/text_font.rs
+index dc6b98ccc..49b362fe1 100644
+--- a/crates/create/src/text_font.rs
++++ b/crates/create/src/text_font.rs
+@@ -1,10 +1,13 @@
+ //! The font a text document is set in: standard Helvetica, or, for text Helvetica can't draw, the
+ //! bundled Inter face (`pdfcraft_fonts::document_latin_fonts`), which every build has and which
+ //! carries the Latin, Greek and Cyrillic letters WinAnsiEncoding lacks. Text Helvetica draws is
+-//! set in Helvetica exactly as before.
++//! set in Helvetica exactly as before. Korean text is set in Helvetica too, its Korean from the
++//! installed font (`pdfcraft_fonts::korean`) and letters Helvetica lacks from Inter.
+ 
+ use pdfcraft_cos::{Dict, Document, ObjRef, Object};
++use pdfcraft_fonts::korean::{NO_KOREAN_FONT, korean_fallback, needs_korean_font};
+ use pdfcraft_fonts::pdf::Metrics;
++use pdfcraft_fonts::shaped_text::{Piece, ShapedFonts, distinct_clusters, fallback_pieces, fallback_width, latin_fallback, store_object};
+ use pdfcraft_fonts::{helvetica_width, literal, win_ansi};
+ 
+ use crate::CreateError;
+@@ -41,10 +44,23 @@ pub(crate) fn first_missing(text: &str) -> Option<(usize, char)> {
+     })
+ }
+ 
+-/// The refusal for text with `c` on `line`, which neither Helvetica nor the bundled face can draw.
++/// Whether a Korean document ([`TextFont::with_korean`]) draws `c`, or lays it out.
++pub(crate) fn drawn_beside_korean(c: char) -> bool {
++    layout(c) || pdfcraft_fonts::win_ansi_encodable(c) || latin_fallback(c) || korean_fallback(c)
++}
++
++/// [`first_missing`] for a document with Korean in it.
++pub(crate) fn first_missing_beside_korean(text: &str) -> Option<(usize, char)> {
++    text.split('\n').enumerate().find_map(|(i, line)| line.chars().find(|c| !drawn_beside_korean(*c)).map(|c| (i + 1, c)))
++}
++
++/// The refusal for text with `c` on `line`, which none of the faces can draw.
+ pub(crate) fn undrawable_message(line: usize, c: char) -> String {
++    if needs_korean_font(c) {
++        return format!("{NO_KOREAN_FONT} (\"{c}\" on line {line} of the text)");
++    }
+     format!(
+-        "neither Helvetica nor the bundled Inter face can draw \"{}\" (U+{:04X}) in the text (line {line}); only Latin, Greek and Cyrillic letters can be written there for now",
++        "neither Helvetica nor the bundled Inter face can draw \"{}\" (U+{:04X}) in the text (line {line}); only Latin, Greek, Cyrillic and Korean letters can be written there for now",
+         c.escape_debug(),
+         u32::from(c)
+     )
+@@ -55,6 +71,9 @@ pub(crate) struct TextFont {
+     font: ObjRef,
+     /// The bundled face's metrics; `None` for Helvetica.
+     inter: Option<Metrics>,
++    /// The fonts beside Helvetica in a document with Korean in it, for `lines`, with the resource
++    /// names every page gives them.
++    beside: Option<(ShapedFonts, Dict)>,
+ }
+ 
+ impl TextFont {
+@@ -65,7 +84,24 @@ impl TextFont {
+         font.set(b"Subtype".to_vec(), Object::name("Type1"));
+         font.set(b"BaseFont".to_vec(), Object::name("Helvetica"));
+         font.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
+-        Self { font: doc.add(font), inter: None }
++        Self { font: doc.add(font), inter: None, beside: None }
++    }
++
++    /// This font with those that draw what it lacks in `lines`: the installed Korean font, and the
++    /// bundled face.
++    pub(crate) fn with_korean(mut self, doc: &mut Document, lines: &[String]) -> Result<Self, CreateError> {
++        let clusters = distinct_clusters(lines.iter().map(|l| fallback_pieces(l, true, true).unwrap_or_default()));
++        let mut fonts = Dict::new();
++        let shaped =
++            ShapedFonts::new(&clusters, pdfcraft_fonts::shaped_glyph, &Dict::new(), &mut fonts, "F", &mut |o| store_object(doc, o))
++                .map_err(|(e, c)| CreateError::Invalid(pdfcraft_fonts::shaped_text::shaped_message(c.script, e, &c.text)))?;
++        self.beside = Some((shaped, fonts));
++        Ok(self)
++    }
++
++    /// The advance of `s` at `size` of text shown with [`Self::with_korean`].
++    pub(crate) fn width_beside_korean(s: &str, size: f64) -> f64 {
++        fallback_width(s, size, true, true, helvetica_width)
+     }
+ 
+     /// The bundled face, embedded in `doc` once for every page.
+@@ -75,12 +111,14 @@ impl TextFont {
+         let name = pdfcraft_fonts::embedding::embed(doc, &mut fonts, face.bytes, face.family).map_err(CreateError::Invalid)?;
+         let font = fonts.reference(name.as_bytes()).ok_or_else(|| CreateError::Invalid("the bundled face could not be added".into()))?;
+         let dict = doc.dict(&Object::Ref(font)).ok_or_else(|| CreateError::Invalid("the bundled face could not be read".into()))?;
+-        Ok(Self { font, inter: Some(Metrics::from_dict(doc, &dict)) })
++        Ok(Self { font, inter: Some(Metrics::from_dict(doc, &dict)), beside: None })
+     }
+ 
+-    /// The font object every page names.
+-    pub(crate) fn font(&self) -> ObjRef {
+-        self.font
++    /// The font resources of every page: the text's font as `/F1`, and those beside it.
++    pub(crate) fn resources(&self) -> Dict {
++        let mut fonts = self.beside.as_ref().map(|(_, fonts)| fonts.clone()).unwrap_or_default();
++        fonts.set(b"F1".to_vec(), Object::Ref(self.font));
++        fonts
+     }
+ 
+     /// The advance of `s` at `size`; characters the face lacks count as nothing ([`Self::show`]
+@@ -92,9 +130,22 @@ impl TextFont {
+         }
+     }
+ 
++    /// Show `line` from `x` on baseline `y`, where the text line is with `/F1` selected at `size`.
++    pub(crate) fn show_at(&self, out: &mut Vec<u8>, line: &str, [x, y]: [f64; 2], size: f64) -> Result<(), CreateError> {
++        let Some((shaped, _)) = &self.beside else {
++            out.extend(self.show(line)?);
++            out.extend_from_slice(b" Tj T*\n");
++            return Ok(());
++        };
++        let pieces = fallback_pieces(line, true, true).unwrap_or_else(|_| vec![Piece::Latin(line.into())]);
++        out.extend(format!("/F1 {size} Tf ").bytes());
++        shaped.show_line(out, &pieces, x, y, size, "F1", win_ansi, |s| helvetica_width(s, size), &mut None);
++        Ok(())
++    }
++
+     /// The string operand that shows `line`. Helvetica writes what WinAnsiEncoding can't hold as
+     /// `?`, so its callers check first; the bundled face refuses a character it lacks.
+-    pub(crate) fn show(&self, line: &str) -> Result<Vec<u8>, CreateError> {
++    fn show(&self, line: &str) -> Result<Vec<u8>, CreateError> {
+         let Some(m) = &self.inter else { return Ok(literal(&win_ansi(line))) };
+         let codes = m.encode(line).ok_or_else(|| CreateError::Invalid(format!("the bundled Inter face can't draw \"{}\"", line.escape_debug())))?;
+         let mut out = Vec::with_capacity(codes.len().saturating_mul(2).saturating_add(2));
+diff --git a/crates/edit/src/lib.rs b/crates/edit/src/lib.rs
+index 886bfc352..1aea6c05a 100644
+--- a/crates/edit/src/lib.rs
++++ b/crates/edit/src/lib.rs
+@@ -90,9 +90,9 @@ pub use marks::{Background, Context, HeaderFooter, MarkKind, MarkSource, Waterma
+ use marks::{matrix_number, n};
+ pub(crate) use place::undrawable;
+ #[cfg(test)]
+-use place::{ISOLATION_MAX_DEPTH, OLD_WRAP_CLOSE, WRAP_CLOSE, WRAP_OPEN, is_wrap_close, page_fonts, stream_bytes, stream_tag, tagged, wrapper_role};
++use place::{ISOLATION_MAX_DEPTH, OLD_WRAP_CLOSE, WRAP_CLOSE, WRAP_OPEN, is_wrap_close, stream_bytes, stream_tag, tagged, wrapper_role};
+ use place::{Reach, check, check_on_top, contents, draw_on_top, lift_on_top, page_list, place_tagged, revealed_under_paint};
+-pub use place::{add_type3_fonts, stamp, stamp_with_fonts, undrawable_message};
++pub use place::{add_page_fonts, add_type3_fonts, page_fonts, stamp, stamp_with_fonts, undrawable_message};
+ 
+ #[cfg(test)]
+ mod find_replace_rows_tests;
+diff --git a/crates/edit/src/place.rs b/crates/edit/src/place.rs
+index a0526b238..9874615c7 100644
+--- a/crates/edit/src/place.rs
++++ b/crates/edit/src/place.rs
+@@ -41,7 +41,7 @@ pub(crate) fn add_resources(doc: &mut Document, page: &pdfcraft_model::Page, opa
+ }
+ 
+ /// The fonts a page draws with: its own resources' or the ones it inherits.
+-pub(crate) fn page_fonts(doc: &Document, page: &pdfcraft_model::Page) -> Dict {
++pub fn page_fonts(doc: &Document, page: &pdfcraft_model::Page) -> Dict {
+     let res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+     res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default()
+ }
+@@ -69,7 +69,7 @@ pub(crate) fn free_font_name(doc: &Document, fonts: &Dict, preferred: &str, base
+ }
+ 
+ /// Add `fonts` (resource name, font) to the page's own resources.
+-pub(crate) fn add_page_fonts(doc: &mut Document, page: &pdfcraft_model::Page, fonts: &Dict) -> Result<(), EditError> {
++pub fn add_page_fonts(doc: &mut Document, page: &pdfcraft_model::Page, fonts: &Dict) -> Result<(), EditError> {
+     let mut res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+     let mut all = res.get(b"Font").map(|f| doc.resolve(f)).and_then(|f| f.as_dict().cloned()).unwrap_or_default();
+     for (name, font) in fonts.iter() {
+diff --git a/crates/edit/src/printer_marks.rs b/crates/edit/src/printer_marks.rs
+index a247f65d3..77c033288 100644
+--- a/crates/edit/src/printer_marks.rs
++++ b/crates/edit/src/printer_marks.rs
+@@ -11,7 +11,7 @@ use pdfcraft_cos::{Dict, Document, Object};
+ use pdfcraft_fonts::{literal, win_ansi};
+ 
+ use crate::marks::{MarkKind, n};
+-use crate::place::{END, add_resources, begin, check, page_list, place};
++use crate::place::{END, add_page_fonts, add_resources, begin, check, page_fonts, page_list, place};
+ use crate::{EditError, remove_marks};
+ 
+ /// Which marks, and how heavy.
+@@ -191,18 +191,9 @@ impl PrinterMarks {
+             c.push_str(&format!("/{REGISTRATION} cs 1 scn\n"));
+         }
+         if self.page_info {
+-            let mut info = String::new();
+-            if !self.label.trim().is_empty() {
+-                info.push_str(self.label.trim());
+-                info.push_str("  ");
+-            }
+-            info.push_str(&format!("{page} of {count}"));
+-            if !self.date.trim().is_empty() {
+-                info.push_str("  ");
+-                info.push_str(self.date.trim());
+-            }
+-            let info: String = info.chars().filter(|ch| pdfcraft_fonts::win_ansi_encodable(*ch)).collect();
+-            c.push_str(&format!("BT /PCHelv {} Tf 1 0 0 1 {} {} Tm ", n(INFO_SIZE), n(x0 + LENGTH + GAP + 12.0), n(y0 - GAP - BAR)));
++            let info: String = self.info(page, count).chars().filter(|ch| pdfcraft_fonts::win_ansi_encodable(*ch)).collect();
++            let [x, y] = info_origin(trim);
++            c.push_str(&format!("BT /PCHelv {} Tf 1 0 0 1 {} {} Tm ", n(INFO_SIZE), n(x), n(y)));
+             c.push_str(&ascii_literal(&literal(&win_ansi(&info))));
+             c.push_str(" Tj ET\n");
+         }
+@@ -210,6 +201,41 @@ impl PrinterMarks {
+     }
+ }
+ 
++impl PrinterMarks {
++    /// The page information: the document's name, the page and the date.
++    fn info(&self, page: usize, count: usize) -> String {
++        let of = format!("{page} of {count}");
++        [self.label.trim(), of.as_str(), self.date.trim()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("  ")
++    }
++
++    /// The marks of `page` as page content, and the fonts it needs beside Helvetica, by names the
++    /// page has free: [`Self::content`], with a Korean or Thai name in the page information drawn too.
++    fn drawn(&self, doc: &mut Document, taken: &Dict, trim: [f64; 4], bleed: [f64; 4], page: usize, count: usize) -> (Vec<u8>, Dict) {
++        use pdfcraft_fonts::shaped_text::{self, ShapedFonts};
++        let drawable = |c: &char| pdfcraft_fonts::win_ansi_encodable(*c) || shaped_text::is_shaped(*c);
++        let info: String = self.info(page, count).chars().filter(drawable).collect();
++        let mut fonts = Dict::new();
++        let shaped = (self.page_info && info.chars().any(shaped_text::is_shaped)).then(|| shaped_text::thai_pieces(&info).ok()).flatten().and_then(|pieces| {
++            let clusters = shaped_text::clusters([pieces.as_slice()]);
++            let store = &mut |o| shaped_text::store_object(doc, o);
++            let made = ShapedFonts::new(clusters, pdfcraft_fonts::shaped_glyph, taken, &mut fonts, "PCTh", store).ok()?;
++            Some((pieces, made))
++        });
++        let Some((pieces, shaped)) = shaped else { return (self.content(trim, bleed, page, count).into_bytes(), Dict::new()) };
++        let mut content = PrinterMarks { page_info: false, ..self.clone() }.content(trim, bleed, page, count).into_bytes();
++        let ([x, y], width) = (info_origin(trim), |s: &str| pdfcraft_fonts::Std14::Helvetica.text_width(s, INFO_SIZE));
++        content.extend(format!("BT /PCHelv {} Tf ", n(INFO_SIZE)).bytes());
++        shaped.show_line(&mut content, &pieces, x, y, INFO_SIZE, "PCHelv", win_ansi, width, &mut None);
++        content.extend_from_slice(b"ET\n");
++        (content, fonts)
++    }
++}
++
++/// Where the page information begins: under the trim box, clear of the corner's marks.
++fn info_origin([x0, y0, ..]: [f64; 4]) -> [f64; 2] {
++    [x0 + LENGTH + GAP + 12.0, y0 - GAP - BAR]
++}
++
+ /// A PDF literal string made of WinAnsi bytes, as ASCII text: bytes from 0x80 up are written as
+ /// octal escapes, so they reach the content stream unchanged instead of being replaced when the
+ /// bytes are turned into a `String`.
+@@ -307,9 +333,12 @@ pub fn add_printer_marks(doc: &mut Document, pages: &[usize], marks: &PrinterMar
+             widened.push(i);
+         }
+         let page = page_list(doc)[i].clone();
+-        let content = marks.content(trim, bleed, i + 1, count);
+-        let body = format!("{}{}{}", begin(MarkKind::PrinterMarks, "PrinterMarks", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), content, END);
+-        add_resources(doc, &page, None, Some(body.as_bytes()))?;
++        let taken = page_fonts(doc, &page);
++        let (content, fonts) = marks.drawn(doc, &taken, trim, bleed, i + 1, count);
++        let begin = begin(MarkKind::PrinterMarks, "PrinterMarks", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
++        let body = [begin.as_bytes(), &content, END.as_bytes()].concat();
++        add_resources(doc, &page, None, Some(&body))?;
++        add_page_fonts(doc, &page_list(doc)[i].clone(), &fonts)?;
+         let page = page_list(doc)[i].clone();
+         // add_resources gave the page resources of its own.
+         let mut res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+@@ -318,7 +347,7 @@ pub fn add_printer_marks(doc: &mut Document, pages: &[usize], marks: &PrinterMar
+         res.set(b"ColorSpace".to_vec(), Object::Dict(spaces));
+         doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
+         let page = page_list(doc)[i].clone();
+-        place(doc, &page, MarkKind::PrinterMarks, body.into_bytes(), false)?;
++        place(doc, &page, MarkKind::PrinterMarks, body, false)?;
+     }
+     Ok(widened)
+ }
+diff --git a/crates/edit/src/tests.rs b/crates/edit/src/tests.rs
+index 98eb6d370..d7faecdac 100644
+--- a/crates/edit/src/tests.rs
++++ b/crates/edit/src/tests.rs
+@@ -11154,6 +11154,25 @@ fn printer_marks_are_drawn_outside_the_trim_box_and_removable() {
+     assert!(add_printer_marks(&mut doc, &[0], &PrinterMarks { line_weight: 0.0, ..PrinterMarks::default() }, false).is_err());
+ }
+ 
++/// Pdfvisor: the page information of printer marks shows a file's Korean name, and leaves out only
++/// what no font here has.
++#[test]
++fn printer_marks_show_a_korean_file_name() {
++    use crate::printer_marks::PrinterMarks;
++    if pdfcraft_fonts::korean::korean_font().is_none() {
++        eprintln!("skipped: no Korean font installed");
++        return;
++    }
++    let mut doc = fixture();
++    let marks = PrinterMarks { label: "견적서 \u{1F600}1042.pdf".into(), date: "2026-10-13".into(), make_room: Some(36.0), ..PrinterMarks::default() };
++    add_printer_marks(&mut doc, &[0], &marks, false).unwrap();
++    let doc = reopen(&doc);
++    let lines: Vec<String> = text::text_lines(&doc, 0).unwrap().into_iter().map(|l| l.text).collect();
++    assert!(lines.concat().ends_with("견적서 1042.pdf  1 of 3  2026-10-13"), "{lines:?}");
++    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
++    assert_eq!(content.matches(" of 3").count(), 1, "written once: {content}");
++}
++
+ /// Convert colours: device, ICC-based and separation colours in page content
+ /// and forms become the target's operators; black is preserved; patterns stay; a second run
+ /// finds nothing.
+diff --git a/crates/fonts/src/script.rs b/crates/fonts/src/script.rs
+index b86f2e72b..e4a31c10f 100644
+--- a/crates/fonts/src/script.rs
++++ b/crates/fonts/src/script.rs
+@@ -205,18 +205,21 @@ pub(crate) fn bounded_outline(font: &FontRef, gid: GlyphId, width: f64) -> Resul
+ }
+ 
+ /// The first character of `text` (other than white space) that neither the script font of typed
+-/// signatures nor its Inter fallback has a glyph for: [`script_outline`] would leave it out.
++/// signatures, its Inter fallback nor the installed Korean font has a glyph for: [`script_outline`]
++/// would leave it out.
+ /// `None` when they can draw all of them.
+ pub fn script_missing(text: &str) -> Option<char> {
+     let font = FontRef::new(FONT).ok()?;
+     let charmap = font.charmap();
+     let fallback = FontRef::new(INTER_REGULAR).ok();
+     let fallback_map = fallback.as_ref().map(|f| f.charmap());
+-    text.chars().find(|c| !c.is_whitespace() && charmap.map(*c).is_none() && fallback_map.as_ref().and_then(|m| m.map(*c)).is_none())
++    let bundled = |c: char| charmap.map(c).is_some() || fallback_map.as_ref().and_then(|m| m.map(c)).is_some();
++    text.chars().find(|c| !c.is_whitespace() && !bundled(*c) && !crate::korean::korean_fallback(*c))
+ }
+ 
+ /// The outlines of `text` in the script font. Characters it lacks (Cyrillic, Greek, …) are drawn
+-/// from Inter, slanted and scaled to the script's capital height; characters neither font has are
++/// from Inter, and Korean from the installed font ([`crate::korean`]), slanted and scaled to the
++/// script's capital height; characters none of them has are
+ /// skipped (check [`script_missing`] first where nobody sees a preview). Over-limit input returns
+ /// an empty outline instead of a silently truncated signature.
+ pub fn script_outline(text: &str) -> ScriptOutline {
+@@ -230,8 +233,10 @@ pub fn script_outline(text: &str) -> ScriptOutline {
+     let charmap = font.charmap();
+     let glyphs = font.outline_glyphs();
+     let advances = font.glyph_metrics(Size::unscaled(), loc);
+-    // The fallback face, scaled so its capitals are as tall as the script's.
+-    let fallback = FontRef::new(INTER_REGULAR).ok().map(|f| {
++    // The fallback faces, scaled so their capitals are as tall as the script's.
++    let korean = crate::korean::korean_font().and_then(|f| FontRef::from_index(f.bytes, f.index).ok());
++    let fallback = [FontRef::new(INTER_REGULAR).ok(), korean].map(|font| {
++        let f = font?;
+         let m = f.metrics(Size::unscaled(), loc);
+         let em = 1.0 / m.units_per_em.max(1) as f64;
+         let ratio = match (metrics.cap_height, m.cap_height) {
+@@ -239,13 +244,13 @@ pub fn script_outline(text: &str) -> ScriptOutline {
+             _ => 1.0,
+         };
+         let ratio = if ratio.is_finite() { ratio.clamp(0.5, 2.0) } else { 1.0 };
+-        (f.charmap(), f.outline_glyphs(), f.glyph_metrics(Size::unscaled(), loc), em * ratio)
++        Some((f.charmap(), f.outline_glyphs(), f.glyph_metrics(Size::unscaled(), loc), em * ratio))
+     });
+     let mut pen = Flatten::new(scale);
+     // The 4096-point budget is for one untrusted document glyph (japanese_glyph), not a
+     // whole signature in our bundled font. Keep a separate bounded budget for the line.
+     pen.max_points = 262_144;
+-    for ch in text.chars() {
++    for ch in crate::shaping::composed(text) {
+         if let Some(gid) = charmap.map(ch) {
+             (pen.scale, pen.slant) = (scale, FALLBACK_SLANT);
+             if let Some(g) = glyphs.get(gid) {
+@@ -253,9 +258,7 @@ pub fn script_outline(text: &str) -> ScriptOutline {
+                 pen.close();
+             }
+             pen.dx += advances.advance_width(gid).unwrap_or(0.0) as f64 * scale;
+-        } else if let Some((map, outlines, adv, em)) = &fallback
+-            && let Some(gid) = map.map(ch)
+-        {
++        } else if let Some((gid, (_, outlines, adv, em))) = fallback.iter().flatten().find_map(|face| Some((face.0.map(ch)?, face))) {
+             (pen.scale, pen.slant) = (*em, FALLBACK_SLANT);
+             if let Some(g) = outlines.get(gid) {
+                 let _ = g.draw(DrawSettings::unhinted(Size::unscaled(), loc), &mut pen);
+@@ -309,14 +312,41 @@ mod tests {
+         assert!(mixed.width > latin_only.width + 0.5, "{} vs {}", mixed.width, latin_only.width);
+     }
+ 
++    /// Pdfvisor: a Korean name is drawn from the installed Korean font, slanted like the rest, also
++    /// when its syllables come as letters.
++    #[test]
++    fn korean_names_are_drawn_from_the_installed_font() {
++        if crate::korean::korean_font().is_none() {
++            assert_eq!(super::script_missing("홍길동"), Some('홍'));
++            return;
++        }
++        assert_eq!(super::script_missing("홍길동 Hong"), None);
++        let o = super::script_outline("홍길동");
++        for ch in ["홍", "길", "동"] {
++            let one = super::script_outline(ch);
++            assert!(!one.contours.is_empty() && one.width > 0.5 && one.width < 1.5, "{ch}: {}", one.width);
++        }
++        assert_eq!(super::script_outline("\u{1112}\u{1169}\u{11BC}\u{1100}\u{1175}\u{11AF}\u{1103}\u{1169}\u{11BC}"), o);
++        // The vertical stroke of ㅣ leans to the right.
++        let i = super::script_outline("ㅣ");
++        let at = |top: bool| {
++            let points = i.contours.iter().flatten().copied();
++            points.reduce(|a, b| if (b[1] > a[1]) == top { b } else { a }).unwrap()
++        };
++        assert!(at(true)[0] > at(false)[0] + 0.05, "{:?} {:?}", at(true), at(false));
++    }
++
+     #[test]
+     fn missing_script_glyphs_are_named() {
+         assert_eq!(super::script_missing("Ada Lovelace-King"), None);
+         assert_eq!(super::script_missing("Zoë Ñúñez"), None);
+-        assert_eq!(super::script_missing("Ada 张三"), Some('张'));
++        // Drawn only where a Korean font with Hanja is installed.
++        let name = |c| if crate::korean::korean_fallback(c) { None } else { Some(c) };
++        assert_eq!(super::script_missing("Ada 张三"), name('张').or_else(|| name('三')));
+         // Cyrillic and Greek come from the Inter fallback (#963), so they aren't missing.
+         assert_eq!(super::script_missing("Саша Дермановић Νίκος"), None);
+-        assert_eq!(super::script_missing("Саша 张"), Some('张'));
++        assert_eq!(super::script_missing("Саша 张"), name('张'));
++        assert_eq!(super::script_missing("Саша 😀"), Some('😀'));
+         assert_eq!(super::script_missing(" \t"), None);
+     }
+ 
+diff --git a/crates/redact/src/lib.rs b/crates/redact/src/lib.rs
+index 9ca38f0d7..2ba09762a 100644
+--- a/crates/redact/src/lib.rs
++++ b/crates/redact/src/lib.rs
+@@ -623,9 +623,10 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
+     if chosen.is_empty() {
+         return Err(RedactError::NothingToApply);
+     }
+-    // Overlay text is drawn in Helvetica; applying can't be undone in the file, so text it can't
+-    // draw (a mark another program made) is refused before anything changes, never burnt in as `?`.
+-    if let Some((m, c)) = chosen.iter().find_map(|m| pdfcraft_fonts::first_undrawable(&m.overlay).map(|c| (m, c))) {
++    // Overlay text is drawn in Helvetica, its Korean in the installed font; applying can't be undone
++    // in the file, so text they can't draw (a mark another program made) is refused before anything
++    // changes, never burnt in as `?`.
++    if let Some((m, c)) = chosen.iter().find_map(|m| pdfcraft_fonts::shaped_text::first_undrawable(&m.overlay).map(|c| (m, c))) {
+         return Err(RedactError::Undrawable(format!(
+             "{}; change or clear that mark's overlay text, then apply again (nothing was redacted)",
+             pdfcraft_fonts::undrawable_message(&format!("the overlay text of a redaction mark on page {}", m.page + 1), c)
+@@ -651,7 +652,10 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
+     let mut remaining = overlay::MAX_BYTES;
+     let overlays = groups
+         .iter()
+-        .map(|&(pi, page_marks)| overlay::content(page_marks, &mut remaining).map(|content| (pi, content)))
++        .map(|&(pi, page_marks)| {
++            let taken = source_pages.get(pi).map(|page| pdfcraft_edit::page_fonts(doc, page)).unwrap_or_default();
++            overlay::content(page_marks, &taken, &mut remaining).map(|content| (pi, content))
++        })
+         .collect::<Result<Vec<_>, _>>()?;
+     report.pages = by_page.len();
+     localize_resources(doc, &by_page)?;
+@@ -829,8 +833,13 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
+     }
+ 
+     // 4. The boxes.
+-    for (pi, content) in overlays {
++    for (pi, (content, mut fonts)) in overlays {
+         if !content.is_empty() {
++            if !fonts.is_empty() {
++                pdfcraft_fonts::shaped_text::store_streams(doc, &mut fonts);
++                let page = pdfcraft_model::pages(doc).swap_remove(pi);
++                pdfcraft_edit::add_page_fonts(doc, &page, &fonts)?;
++            }
+             report.overlays.push(pdfcraft_edit::stamp(doc, pi, "Redaction", content)?);
+         }
+     }
+diff --git a/crates/redact/src/overlay.rs b/crates/redact/src/overlay.rs
+index fc8fd1599..d9070e213 100644
+--- a/crates/redact/src/overlay.rs
++++ b/crates/redact/src/overlay.rs
+@@ -2,6 +2,9 @@
+ 
+ use std::borrow::Cow;
+ 
++use pdfcraft_cos::Dict;
++use pdfcraft_fonts::shaped_text::{self, Piece, ShapedFonts};
++
+ use super::{Mark, RedactError};
+ 
+ /// Shared by every selected page, including fills, text and PDF operators.
+@@ -42,7 +45,22 @@ fn repeat_line(text: &str, across: f64, down: f64, remaining: usize) -> Result<(
+     Ok((line, down))
+ }
+ 
+-pub(super) fn content(marks: &[&Mark], remaining: &mut usize) -> Result<Vec<u8>, RedactError> {
++/// Fewest bytes a character drawn from a shaped font takes in the content (its own `Tm` and `Tj`)
++/// for each byte of its text.
++const SHAPED_BYTES: usize = 8;
++
++/// The boxes of a page's `marks` and the text on them, with the fonts of the text's Thai and Korean:
++/// their names are none of `taken`, the page's fonts, and their streams aren't in a document yet
++/// ([`shaped_text::store_streams`]).
++pub(super) fn content(marks: &[&Mark], taken: &Dict, remaining: &mut usize) -> Result<(Vec<u8>, Dict), RedactError> {
++    let mut fonts = Dict::new();
++    let shaped_marks = marks.iter().filter(|m| m.fill.is_some() && m.overlay.chars().any(shaped_text::is_shaped));
++    let pieces = shaped_marks
++        .map(|m| shaped_text::thai_pieces(&m.overlay).map_err(|e| RedactError::Undrawable(shaped_text::thai_message(e, &m.overlay))))
++        .collect::<Result<Vec<_>, _>>()?;
++    let clusters = shaped_text::clusters(pieces.iter().map(Vec::as_slice));
++    let shaped = ShapedFonts::new(clusters, pdfcraft_fonts::shaped_glyph, taken, &mut fonts, "PCTh", &mut |o| o)
++        .map_err(|(e, c)| RedactError::Undrawable(shaped_text::shaped_message(c.script, e, &c.text)))?;
+     let n = |v: f64| {
+         let s = format!("{:.3}", v);
+         s.trim_end_matches('0').trim_end_matches('.').to_string()
+@@ -78,7 +96,7 @@ pub(super) fn content(marks: &[&Mark], remaining: &mut usize) -> Result<Vec<u8>,
+             pdfcraft_annot::OverlayFont::Times => ("PCTimes", pdfcraft_fonts::Std14::TimesRoman),
+             pdfcraft_annot::OverlayFont::Courier => ("PCCour", pdfcraft_fonts::Std14::Courier),
+         };
+-        let width = move |s: &str, size: f64| face.text_width(s, size);
++        let width = move |s: &str, size: f64| shaped_text::thai_width(s, size, |s, size| face.text_width(s, size));
+         let [cr, cg, cb] = look.color.map(|v| v.clamp(0.0, 1.0));
+         for r in &m.rects {
+             let (w, h) = (r[2] - r[0], r[3] - r[1]);
+@@ -100,10 +118,14 @@ pub(super) fn content(marks: &[&Mark], remaining: &mut usize) -> Result<Vec<u8>,
+                 (Cow::Borrowed(m.overlay.as_str()), 1)
+             };
+             // Every row is identical: measure and encode it once, without a Vec of copies.
+-            let encoded = pdfcraft_fonts::literal(&pdfcraft_fonts::win_ansi(&line));
+-            if encoded.len().checked_add(4).and_then(|n| n.checked_mul(count)).is_none_or(|n| n > *c.remaining) {
++            let shaped_line = line.chars().any(shaped_text::is_shaped);
++            let encoded = if shaped_line { Vec::new() } else { pdfcraft_fonts::literal(&pdfcraft_fonts::win_ansi(&line)) };
++            let row = if shaped_line { line.len().saturating_mul(SHAPED_BYTES) } else { encoded.len() };
++            if row.checked_add(4).and_then(|n| n.checked_mul(count)).is_none_or(|n| n > *c.remaining) {
+                 return Err(RedactError::OverlayLimit);
+             }
++            // Shaped after the check: it bounds the work too.
++            let pieces = if shaped_line { shaped_text::thai_pieces(&line).unwrap_or_else(|_| vec![Piece::Latin(line.to_string())]) } else { Vec::new() };
+             let lw = width(&line, size);
+             let x = match look.align {
+                 0 => r[0] + 1.0,
+@@ -116,14 +138,21 @@ pub(super) fn content(marks: &[&Mark], remaining: &mut usize) -> Result<Vec<u8>,
+                 return Err(RedactError::OverlayLimit);
+             }
+             c.push(format!("q {} {} {} {} re W n BT {} {} {} rg /{res} {} Tf ", n(r[0]), n(r[1]), n(w), n(h), n(cr), n(cg), n(cb), n(size)))?;
++            let mut current = None;
+             for _ in 0..count {
+-                c.push(format!("1 0 0 1 {} {} Tm ", n(x), n(y)))?;
+-                c.push(&encoded)?;
+-                c.push(b" Tj ")?;
++                if shaped_line {
++                    let mut row = Vec::new();
++                    shaped.show_line(&mut row, &pieces, x, y, size, res, pdfcraft_fonts::win_ansi, |s| face.text_width(s, size), &mut current);
++                    c.push(row)?;
++                } else {
++                    c.push(format!("1 0 0 1 {} {} Tm ", n(x), n(y)))?;
++                    c.push(&encoded)?;
++                    c.push(b" Tj ")?;
++                }
+                 y -= size * 1.2;
+             }
+             c.push(b"ET Q\n")?;
+         }
+     }
+-    Ok(c.bytes)
++    Ok((c.bytes, fonts))
+ }
+diff --git a/crates/redact/src/tests.rs b/crates/redact/src/tests.rs
+index 51631baab..f928d560c 100644
+--- a/crates/redact/src/tests.rs
++++ b/crates/redact/src/tests.rs
+@@ -5921,7 +5921,7 @@ fn overlay_extreme_counts_and_invalid_geometry_are_refused_without_large_allocat
+         let mut mark = original.clone();
+         mark.rects = vec![rect];
+         let mut remaining = overlay::MAX_BYTES;
+-        assert_eq!(overlay::content(&[&mark], &mut remaining), Err(RedactError::OverlayLimit));
++        assert_eq!(overlay::content(&[&mark], &Dict::new(), &mut remaining), Err(RedactError::OverlayLimit));
+     }
+ }
+ 
+@@ -5931,16 +5931,16 @@ fn repeated_overlay_keeps_its_exact_appearance_and_counts_escaped_bytes() {
+     let mut mark = marks(&doc).remove(0);
+     let expected = b"q 0 0 0 rg\n0 0 20 10 re f\nQ\nq 0 0 20 10 re W n BT 1 0 0 rg /PCHelv 2 Tf 1 0 0 1 1.773 7.9 Tm (X X X X X X X X X) Tj 1 0 0 1 1.773 5.5 Tm (X X X X X X X X X) Tj 1 0 0 1 1.773 3.1 Tm (X X X X X X X X X) Tj 1 0 0 1 1.773 0.7 Tm (X X X X X X X X X) Tj ET Q\n";
+     let mut remaining = expected.len();
+-    assert_eq!(overlay::content(&[&mark], &mut remaining).unwrap(), expected);
++    assert_eq!(overlay::content(&[&mark], &Dict::new(), &mut remaining).unwrap().0, expected);
+     assert_eq!(remaining, 0);
+     mark.overlay = "é(\\)".into();
+     let mut remaining = overlay::MAX_BYTES;
+-    let encoded = overlay::content(&[&mark], &mut remaining).unwrap();
++    let encoded = overlay::content(&[&mark], &Dict::new(), &mut remaining).unwrap().0;
+     let escaped = b"\xe9\\(\\\\\\)";
+     assert!(encoded.windows(escaped.len()).any(|w| w == escaped));
+     assert_eq!(overlay::MAX_BYTES - remaining, encoded.len());
+     let mut too_small = encoded.len() - 1;
+-    assert_eq!(overlay::content(&[&mark], &mut too_small), Err(RedactError::OverlayLimit));
++    assert_eq!(overlay::content(&[&mark], &Dict::new(), &mut too_small), Err(RedactError::OverlayLimit));
+ }
+ 
+ #[test]
+@@ -5955,7 +5955,7 @@ fn repeated_overlay_timing_probe() {
+         let mut bytes = Vec::new();
+         for _ in 0..20 {
+             let mut remaining = overlay::MAX_BYTES;
+-            bytes = std::hint::black_box(overlay::content(std::hint::black_box(&refs), &mut remaining).unwrap());
++            bytes = std::hint::black_box(overlay::content(std::hint::black_box(&refs), &Dict::new(), &mut remaining).unwrap().0);
+         }
+         let elapsed = start.elapsed().as_secs_f64() * 1000.0 / 20.0;
+         let mut hash = std::collections::hash_map::DefaultHasher::new();
+@@ -5976,17 +5976,17 @@ fn overlay_text_the_standard_fonts_cannot_draw_is_refused() {
+         let style = Style::default_for(&shape);
+         add_annotation(doc, &NewAnnotation { page: 0, shape, style, contents: String::new(), author: "T".into() }, &Meta::default())
+     };
+-    let err = add(&mut doc, mark("机密")).unwrap_err().to_string();
+-    assert!(err.contains("\"机\" (U+673A)") && err.contains("overlay text"), "{err}");
++    let err = add(&mut doc, mark("😀密")).unwrap_err().to_string();
++    assert!(err.contains("\"😀\" (U+1F600)") && err.contains("overlay text"), "{err}");
+     assert!(marks(&doc).is_empty());
+     // A mark whose overlay text was written by another program.
+     add(&mut doc, mark("REDACTED")).unwrap();
+     let obj = marks(&doc)[0].obj;
+-    doc.update_dict(obj, |d| d.set(b"OverlayText".to_vec(), pdfcraft_cos::PdfString::text("机密"))).unwrap();
++    doc.update_dict(obj, |d| d.set(b"OverlayText".to_vec(), pdfcraft_cos::PdfString::text("😀密"))).unwrap();
+     let before = content(&doc, 0);
+     let err = apply(&mut doc, None).unwrap_err();
+     assert!(
+-        matches!(&err, RedactError::Undrawable(m) if m.contains("page 1") && m.contains("U+673A") && m.contains("nothing was redacted")),
++        matches!(&err, RedactError::Undrawable(m) if m.contains("page 1") && m.contains("U+1F600") && m.contains("nothing was redacted")),
+         "{err:?}"
+     );
+     assert_eq!(content(&doc, 0), before, "nothing was redacted");
+@@ -5997,6 +5997,36 @@ fn overlay_text_the_standard_fonts_cannot_draw_is_refused() {
+     assert!(!content(&reopen(&doc), 0).contains("Secret"));
+ }
+ 
++/// Pdfvisor: Korean overlay text is drawn from the installed font, once or repeated, and a page
++/// redacted twice keeps both texts' fonts.
++#[test]
++fn korean_overlay_text_is_drawn_from_the_installed_font() {
++    if pdfcraft_fonts::korean::korean_font().is_none() {
++        eprintln!("skipping the Korean checks: no Korean font is installed");
++        return;
++    }
++    let mut doc = one_page(b"BT /F1 12 Tf 20 250 Td (Secret salary figures) Tj ET", "", Vec::new());
++    for (rect, overlay, repeat) in [([10.0, 240.0, 290.0, 270.0], "비공개 (5)", false), ([10.0, 40.0, 290.0, 100.0], "삭제됨", true)] {
++        let look = pdfcraft_annot::OverlayLook { size: 10.0, repeat, ..Default::default() };
++        let shape = Shape::Redact { quads: vec![rect_quad(rect)], overlay: overlay.into(), look };
++        let style = Style::default_for(&shape);
++        add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: String::new(), author: "T".into() }, &Meta::default()).unwrap();
++        apply(&mut doc, None).unwrap();
++    }
++    let bytes = write_incremental(&doc, &SaveOptions::default()).unwrap();
++    assert!(!content(&reopen(&doc), 0).contains("Secret"));
++    let mut renderer = pdfcraft_render::PageRenderer::new(Arc::new(bytes), pdfcraft_render::RenderConfig::default());
++    let text = renderer.filtered_text(0, Default::default()).unwrap().plain_text();
++    assert_eq!((text.matches("비공개 (5)").count(), text.contains('?')), (1, false), "{text}");
++    // 30 points a copy with its space: at least seven across and four or five rows.
++    assert!(text.matches("삭제됨").count() >= 28, "{text}");
++    // Work past the allowance is refused before the text is shaped.
++    let mut mark = marks(&repeated_overlay_document(16000.0, 1600.0, true)).remove(0);
++    mark.overlay = "가".into();
++    let mut remaining = overlay::MAX_BYTES;
++    assert_eq!(overlay::content(&[&mark], &Dict::new(), &mut remaining), Err(RedactError::OverlayLimit));
++}
++
+ #[test]
+ fn redaction_codes_join_in_set_order_and_reject_strangers() {
+     use crate::codes::{CODE_SETS, CodeSet};
+diff --git a/crates/xfa/src/pdf.rs b/crates/xfa/src/pdf.rs
+index 9e082a5d3..02a9c1b3f 100644
+--- a/crates/xfa/src/pdf.rs
++++ b/crates/xfa/src/pdf.rs
+@@ -5,6 +5,7 @@
+ use std::collections::{BTreeMap, HashMap, HashSet};
+ 
+ use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream};
++use pdfcraft_fonts::shaped_text::{self, Piece, ShapedFonts};
+ use pdfcraft_fonts::{literal, win_ansi};
+ 
+ use crate::XfaError;
+@@ -724,6 +725,25 @@ impl Emitter<'_> {
+         // The link the text before ended in, which a next piece of it on the line widens.
+         let mut last_link: Option<LinkPiece> = None;
+         let steps = steps(&page.items);
++        // The texts with Korean or Thai, in the pieces they are drawn in, and the page's fonts for them.
++        let mut font_dict = Dict::new();
++        let mut pieces: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
++        for (i, step) in steps.iter().enumerate() {
++            if let Some(Item::Text(s)) = step.item().map(bare)
++                && s.text.chars().any(shaped_text::is_shaped)
++                && let Ok(split) = shaped_text::thai_pieces(&s.text)
++            {
++                pieces.insert(i, if s.face.bold { shaped_text::bold_korean(split) } else { split });
++            }
++        }
++        let clusters = shaped_text::clusters(pieces.values().map(Vec::as_slice));
++        let store = &mut |o| shaped_text::store_object(self.doc, o);
++        let made = ShapedFonts::new(clusters, pdfcraft_fonts::shaped_glyph, &Dict::new(), &mut font_dict, "PCXf", store).map_err(drop);
++        let mut shaped = made.unwrap_or_else(|()| {
++            // A glyph that can't be read leaves the page to the standard fonts.
++            pieces.clear();
++            ShapedFonts::default()
++        });
+         let mut turn = None;
+         for (i, step) in steps.iter().enumerate() {
+             let item = match step {
+@@ -801,9 +821,10 @@ impl Emitter<'_> {
+                     );
+                 }
+                 Item::Text(s) => {
+-                    // The form's own text, set in the standard fonts: what they can't draw is
+-                    // shown as `?` and reported once (the layout goes on), never silently.
+-                    if let Some(c) = pdfcraft_fonts::first_undrawable(&s.text) {
++                    // The form's own text, set in the standard fonts, its Korean and Thai in their
++                    // own: what they can't draw is shown as `?` and reported once (the layout goes
++                    // on), never silently.
++                    if let Some(c) = shaped_text::first_undrawable(&s.text) {
+                         const PREFIX: &str = "some of the form's text has characters the standard fonts can't draw";
+                         if !self.warnings.iter().any(|w| w.starts_with(PREFIX)) {
+                             self.warnings.push(format!(
+@@ -815,17 +836,26 @@ impl Emitter<'_> {
+                     }
+                     let name = s.face.resource_name();
+                     fonts.insert(name, s.face.family.base_font(s.face.bold, s.face.italic));
+-                    // Horizontal scaling is text state, which outlives the text object: a
+-                    // condensed span gets a graphics state of its own, so the next isn't.
+-                    let scaled = (s.face.h_scale - 1.0).abs() > 1e-6;
+-                    let (open, tz, close) =
+-                        if scaled { ("q BT", format!(" {} Tz", n(s.face.h_scale * 100.0)), " ET Q") } else { ("BT", String::new(), " ET") };
+-                    content.extend(
+-                        format!("{open} /{name} {} Tf {} rg{tz} 1 0 0 1 {} {} Tm ", n(s.face.size), rgb(s.face.color), n(s.x), n(h - s.baseline))
+-                            .bytes(),
+-                    );
+-                    content.extend(literal(&win_ansi(&s.text)));
+-                    content.extend_from_slice(format!(" Tj{close}\n").as_bytes());
++                    if let Some(pieces) = pieces.get(&i) {
++                        // Each piece is placed by itself: a condensed span is narrowed as a whole.
++                        let (at, face) = (format!("{} 0 0 1 {} {}", n(s.face.h_scale), n(s.x), n(h - s.baseline)), s.face.clone().unscaled());
++                        content.extend(format!("q {at} cm BT /{name} {} Tf {} rg ", n(face.size), rgb(face.color)).bytes());
++                        shaped = shaped.italic(face.italic);
++                        shaped.show_line(&mut content, pieces, 0.0, 0.0, face.size, name, win_ansi, |t| face.width(t), &mut None);
++                        content.extend_from_slice(b"ET Q\n");
++                    } else {
++                        // Horizontal scaling is text state, which outlives the text object: a
++                        // condensed span gets a graphics state of its own, so the next isn't.
++                        let scaled = (s.face.h_scale - 1.0).abs() > 1e-6;
++                        let (open, tz, close) =
++                            if scaled { ("q BT", format!(" {} Tz", n(s.face.h_scale * 100.0)), " ET Q") } else { ("BT", String::new(), " ET") };
++                        content.extend(
++                            format!("{open} /{name} {} Tf {} rg{tz} 1 0 0 1 {} {} Tm ", n(s.face.size), rgb(s.face.color), n(s.x), n(h - s.baseline))
++                                .bytes(),
++                        );
++                        content.extend(literal(&win_ansi(&s.text)));
++                        content.extend_from_slice(format!(" Tj{close}\n").as_bytes());
++                    }
+                     if let Some(r) = self.text_link(s, h, page_ref, &mut last_link, turn)? {
+                         // A link works only where its text shows: one in print-only text is
+                         // NoView (32), so it can't be clicked on screen, and one in screen-only
+@@ -856,7 +886,6 @@ impl Emitter<'_> {
+         if open.is_some() {
+             content.extend_from_slice(b"EMC\n");
+         }
+-        let mut font_dict = Dict::new();
+         for (name, base) in fonts {
+             font_dict.set(name.as_bytes().to_vec(), standard_font(base));
+         }
+diff --git a/crates/xfa/src/tests.rs b/crates/xfa/src/tests.rs
+index aa9893dad..11749a049 100644
+--- a/crates/xfa/src/tests.rs
++++ b/crates/xfa/src/tests.rs
+@@ -762,19 +762,53 @@ fn fields_that_must_be_filled_in_are_required() {
+ fn form_text_the_standard_fonts_cannot_draw_is_reported() {
+     let xdp = r##"<?xml version="1.0" encoding="UTF-8"?>
+ <xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form" layout="tb">
+-<draw w="3in" h="0.3in"><value><text>申请表</text></value></draw><draw w="3in" h="0.3in"><value><text>签名</text></value></draw><draw w="3in" h="0.3in"><value><text>Name</text></value></draw>
++<draw w="3in" h="0.3in"><value><text>😀 form</text></value></draw><draw w="3in" h="0.3in"><value><text>😁</text></value></draw><draw w="3in" h="0.3in"><value><text>Name</text></value></draw>
+ </subform></template></xdp:xdp>"##;
+     let mut doc = Document::open(Arc::new(shell(xdp))).unwrap();
+     let report = render_into(&mut doc).unwrap();
+     let hits: Vec<&String> = report.warnings.iter().filter(|w| w.contains("standard fonts can't draw")).collect();
+     assert_eq!(hits.len(), 1, "reported once: {:?}", report.warnings);
+-    assert!(hits[0].contains("\"申\" (U+7533)"), "{hits:?}");
++    assert!(hits[0].contains("(U+1F600)"), "{hits:?}");
+     // Latin text alone reports nothing.
+-    let latin = xdp.replace("申请表", "Application").replace("签名", "Signature");
++    let latin = xdp.replace("😀 form", "Application").replace("😁", "Signature");
+     let mut doc = Document::open(Arc::new(shell(&latin))).unwrap();
+     assert!(!render_into(&mut doc).unwrap().warnings.iter().any(|w| w.contains("standard fonts")));
+ }
+ 
++/// Pdfvisor: a dynamic form's own Korean text is drawn from the installed font, wrapped at its real
++/// width, bold and condensed as the form asks, beside its Latin text; the page has one set of fonts.
++#[test]
++fn korean_form_text_is_drawn_from_the_installed_font() {
++    let draw = |font: &str, text: &str| format!(r#"<draw w="1.5in" h="1in">{font}<value><text>{text}</text></value></draw>"#);
++    let xdp = format!(
++        r#"<?xml version="1.0" encoding="UTF-8"?>
++<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form" layout="tb">{}{}</subform></template></xdp:xdp>"#,
++        draw(r#"<font size="12pt" typeface="Arial" weight="bold" fontHorizontalScale="80%"/>"#, "신청서 Form 7"),
++        draw(r#"<font size="12pt" typeface="Arial"/>"#, "이름과 주소를 빠짐없이 적어 주십시오"),
++    );
++    let mut doc = Document::open(Arc::new(shell(&xdp))).unwrap();
++    let report = render_into(&mut doc).unwrap();
++    let warned = report.warnings.iter().any(|w| w.contains("standard fonts can't draw"));
++    if pdfcraft_fonts::korean::korean_font().is_none() {
++        assert!(warned, "{:?}", report.warnings);
++        return;
++    }
++    assert!(!warned, "{:?}", report.warnings);
++    let (doc, page) = written(&xdp);
++    let content = page_content(&doc, &page);
++    assert!(content.contains("( Form 7) Tj") && !content.contains('?'), "{content}");
++    assert!(content.contains("q 0.8 0 0 1 "), "condensed as a whole: {content}");
++    let fonts = doc.dict(doc.dict(page.get(b"Resources").unwrap()).unwrap().get(b"Font").unwrap()).unwrap();
++    let shown: Vec<_> = fonts.iter().filter(|(name, _)| name.starts_with(b"PCXf")).map(|(_, f)| pdfcraft_fonts::pdf::Metrics::from_dict(&doc, &doc.dict(f).unwrap())).collect();
++    assert_eq!(shown.iter().filter(|m| m.encode("신청서").is_some()).count(), 1);
++    assert_eq!(shown.iter().filter(|m| m.encode("이름과주소를").is_some()).count(), 1);
++    assert_eq!(shown.len(), if pdfcraft_fonts::korean::korean_bold_font().is_some() { 2 } else { 1 });
++    // The long text is on lines of its own, each no wider than its box.
++    let face = crate::text::Face::of(&crate::model::Font { size: 12.0, typeface: "Arial".into(), ..Default::default() });
++    assert!(face.width("이름과 주소를 빠짐없이 적어 주십시오") > 108.0 && face.width("이름") > 20.0);
++    assert!(content.matches("q 1 0 0 1 ").count() >= 2, "wrapped: {content}");
++}
++
+ /// A template whose page shows objects only on screen (`relevant="-print"`), only in print
+ /// (`presence="invisible" relevant="+print"`) and everywhere, as fields and as draws, some of
+ /// them inside a screen-only subform. `others` is put in the catalog (its own layers).
+diff --git a/crates/xfa/src/text.rs b/crates/xfa/src/text.rs
+index 52601cc0d..43d7ef629 100644
+--- a/crates/xfa/src/text.rs
++++ b/crates/xfa/src/text.rs
+@@ -3,7 +3,7 @@
+ //! bundled here).
+ 
+ use crate::model::{Font, HAlign, Para, Rect, RichText, Run};
+-use pdfcraft_fonts::Std14;
++use pdfcraft_fonts::{Std14, shaped_text};
+ 
+ /// The standard-14 family a typeface maps to.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -128,11 +128,14 @@ impl Face {
+     }
+ 
+     /// Advance of `s` at this face's size: the standard-14 font it is drawn in, at that font's
+-    /// own widths (ISO 32000-2 Annex D) and encoded as it is written, then the horizontal scale.
++    /// own widths (ISO 32000-2 Annex D) and encoded as it is written, its Thai and Korean as the
++    /// faces that draw them have it, then the horizontal scale.
+     pub fn width(&self, s: &str) -> f64 {
+         #[cfg(test)]
+         MEASURED.with(|m| m.set(m.get().saturating_add(s.len() as u64)));
+-        self.family.std14(self.bold, self.italic).text_width(s, self.size) * self.h_scale
++        let standard = |s: &str, size: f64| self.family.std14(self.bold, self.italic).text_width(s, size);
++        let width = if self.bold { shaped_text::thai_width_bold } else { shaped_text::thai_width };
++        self.h_scale * if s.chars().any(shaped_text::is_shaped) { width(s, self.size, standard) } else { standard(s, self.size) }
+     }
+ }
+ 

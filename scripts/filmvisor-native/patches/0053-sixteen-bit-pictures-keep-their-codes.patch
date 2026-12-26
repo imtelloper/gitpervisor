@@ -1,0 +1,209 @@
+Filmvisor patch 0053 — PNG and TIFF with 16 bits per channel are not cut to 8.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+- media, codecs: they take the path that high-bit video has.
+
+diff --git a/crates/engine/src/frame_export_tests.rs b/crates/engine/src/frame_export_tests.rs
+index 41ea8c2619e2f99c9e94dbea252679c8f0ea55b4..d8cac010b7a0ae381c3226b00a64e84cb035a8f5 100644
+--- a/crates/engine/src/frame_export_tests.rs
++++ b/crates/engine/src/frame_export_tests.rs
+@@ -189,3 +189,30 @@ fn an_earlier_deferred_read_does_not_fail_the_export() {
+     assert!(!filmcraft_media::pending::is_set());
+     std::fs::remove_file(path).unwrap();
+ }
++
++/// A 16-bit picture keeps its depth from its import to a frame exported from it, whose codes 8 bits would put up to 128 off.
++#[test]
++fn sixteen_bit_pictures_are_exported_with_their_own_codes() {
++    let dir = std::env::temp_dir().join(format!("fc-frame-sixteen-bit-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let picture = image::ImageBuffer::from_fn(64, 36, |x, y| {
++        let i = (y * 64 + x) as u16;
++        image::Rgb([20_000 + i, 60_000 - 3 * i, 9_000 + 7 * i])
++    });
++    for name in ["ramp.png", "ramp.tif"] {
++        let (file, out) = (dir.join(name), dir.join("out.png"));
++        picture.save(&file).unwrap();
++        let mut s = Session::default();
++        let item = s.execute("file.import", json!({"paths": [file]})).unwrap()["items"][0].clone();
++        s.execute("file.newSequence", json!({"fromItem": item})).unwrap();
++        for target in ["source", "program"] {
++            s.execute("file.exportFrame", json!({"target": target, "item": item, "path": out, "depth": 16})).unwrap();
++            let shown = image::open(&out).unwrap().into_rgb16();
++            assert_eq!(shown.dimensions(), picture.dimensions());
++            let off = shown.as_raw().iter().zip(picture.as_raw()).map(|(got, want)| got.abs_diff(*want)).max().unwrap();
++            // linear light and back in f32 is off by 9
++            assert!(off <= 32, "{name} in the {target}: off by {off}");
++        }
++    }
++    std::fs::remove_dir_all(dir).unwrap();
++}
+diff --git a/crates/media/src/sequence.rs b/crates/media/src/sequence.rs
+index abc171fd07670729632864fa21c7b7a74f3f931e..d15197f9267758871bdbff35262a8f58d67fe9c2 100644
+--- a/crates/media/src/sequence.rs
++++ b/crates/media/src/sequence.rs
+@@ -238,6 +238,10 @@ pub(crate) fn decode_frame(name: &str, bytes: &[u8]) -> Result<(VideoFrame, bool
+         let frame = crate::still::hdr::decode(name, bytes)?;
+         return Ok((frame, false, "RGB 32-bit float (RGBE)".to_string(), String::new()));
+     }
++    if let Some(deep) = crate::still::deep(name, bytes) {
++        let (frame, has_alpha, _) = deep?;
++        return Ok((frame, has_alpha, if has_alpha { "RGBA 16-bit" } else { "RGB 16-bit" }.to_string(), String::new()));
++    }
+     let (img, noted) = crate::still::decode_raster_noted(name, bytes)?;
+     let pixel_format = if img.has_alpha { "RGBA 8-bit" } else { "RGB 8-bit" }.to_string();
+     Ok((VideoFrame::rgba8(img.width, img.height, img.rgba), img.has_alpha, pixel_format, noted))
+diff --git a/crates/media/src/still.rs b/crates/media/src/still.rs
+index 9528f08aed9faf3823461a0a7515335cdf877ec9..85bc5c0adfe69d1eb10e6bef3a298d34f594eb64 100644
+--- a/crates/media/src/still.rs
++++ b/crates/media/src/still.rs
+@@ -10,10 +10,11 @@
+ 
+ use std::sync::Arc;
+ 
+-use filmcraft_frame::VideoFrame;
++use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+ use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
+ use image::ImageDecoder;
+ use image::metadata::Orientation;
++use rayon::prelude::*;
+ 
+ use crate::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Result, SharedReader, VideoStreamInfo};
+ 
+@@ -98,6 +99,43 @@ fn decode_own(name: &str, bytes: &[u8]) -> Result<Raster> {
+     Ok(Raster { width, height, rgba: rgba.into_raw(), has_alpha, orientation })
+ }
+ 
++/// The picture of a PNG or TIFF with 16 bits a channel, upright and with straight alpha, with whether it has any and how it was
++/// turned; None of any other file. Its planes are Y'CbCr, as those of the movies above 8 bits are, which every stage that draws,
++/// colours and exports takes; at 16 bits no RGB code moves by more than two.
++pub(crate) fn deep(name: &str, bytes: &[u8]) -> Option<Result<(VideoFrame, bool, Orientation)>> {
++    use image::ColorType::{L16, La16, Rgb16, Rgba16};
++    let ours = bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
++    if !ours || pcraft::sniff(name, bytes) || ycbcr_tiff::sniff(bytes) || system::sniff(bytes) {
++        return None;
++    }
++    let decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
++    if !matches!(decoder.color_type(), L16 | La16 | Rgb16 | Rgba16) {
++        return None;
++    }
++    drop(decoder);
++    Some(check_pixel_count(name, bytes).and_then(|()| {
++        let orientation = exif_orientation(bytes);
++        let mut img = image::load_from_memory(bytes).map_err(|e| MediaError::Decode(format!("{name}: {e}")))?;
++        let has_alpha = img.color().has_alpha();
++        img.apply_orientation(orientation);
++        let rgba = img.into_rgba16();
++        let ((w, h), color) = (rgba.dimensions(), filmcraft_color::ColorInfo::SRGB_FULL);
++        let code = |v: f32| (v * 65535.0).round().clamp(0.0, 65535.0) as u16;
++        let ycbcr = |p: &[u16; 4]| {
++            let [r, g, b] = [p[0], p[1], p[2]].map(|v| f32::from(v) / 65535.0);
++            let [y, cb, cr] = filmcraft_color::rgb_to_ycbcr(r, g, b, color.matrix);
++            [code(y), code(cb + 32768.0 / 65535.0), code(cr + 32768.0 / 65535.0)]
++        };
++        let pixels = rgba.as_raw().as_chunks::<4>().0;
++        let mut planes = [(); 3].map(|()| vec![0u16; pixels.len()]);
++        let [y, cb, cr] = &mut planes;
++        y.par_iter_mut().zip(cb.par_iter_mut()).zip(cr).zip(pixels).for_each(|(((y, cb), cr), p)| [*y, *cb, *cr] = ycbcr(p));
++        let alpha = has_alpha.then(|| Arc::new(pixels.par_iter().map(|p| p[3]).collect()));
++        let data = PixelData::Yuv16 { planes: planes.map(Arc::new), chroma: Chroma::C444, bits: 16, alpha };
++        Ok((VideoFrame { width: w, height: h, data, color, par: (1, 1), pts: Tick::ZERO }, has_alpha, orientation))
++    }))
++}
++
+ /// Most pixels a decoded still may have: 1 GiB of RGBA, as the other raster decoders allow. The
+ /// image crate's own allocation limit covers the native decode only, not the RGBA copy made after it.
+ const MAX_PIXELS: u64 = 1 << 28;
+@@ -275,6 +313,10 @@ impl StillSource {
+         if hdr::sniff(bytes) {
+             return hdr::still(name, bytes);
+         }
++        if let Some(deep) = deep(name, bytes) {
++            let (frame, has_alpha, orientation) = deep?;
++            return Ok(Self::from_frame(name, frame, has_alpha, 16, bytes.len() as u64).with_orientation(orientation));
++        }
+         let (r, noted) = decode_raster_noted(name, bytes)?;
+         let mut still = Self::from_rgba(name, r.width, r.height, r.rgba, r.has_alpha, bytes.len() as u64).with_orientation(r.orientation);
+         if let Some(video) = still.info.video.as_mut() {
+@@ -300,18 +342,22 @@ impl StillSource {
+     }
+ 
+     pub fn from_rgba(name: &str, w: u32, h: u32, rgba: Vec<u8>, has_alpha: bool, file_size: u64) -> Self {
++        Self::from_frame(name, VideoFrame::rgba8(w, h, rgba), has_alpha, 8, file_size)
++    }
++
++    fn from_frame(name: &str, frame: VideoFrame, has_alpha: bool, bits: u32, file_size: u64) -> Self {
+         let codec = name.rsplit('.').next().unwrap_or("image").to_ascii_uppercase();
+         let info = MediaInfo {
+             name: name.to_string(),
+             kind: MediaKind::Still,
+             duration: DEFAULT_STILL_DURATION,
+             video: Some(VideoStreamInfo {
+-                width: w,
+-                height: h,
++                width: frame.width,
++                height: frame.height,
+                 frame_rate: FrameRate::FPS_29_97,
+                 par: (1, 1),
+                 codec,
+-                pixel_format: if has_alpha { "RGBA 8-bit".into() } else { "RGB 8-bit".into() },
++                pixel_format: format!("{} {bits}-bit", if has_alpha { "RGBA" } else { "RGB" }),
+                 color: filmcraft_color::ColorInfo::SRGB_FULL,
+                 has_alpha,
+                 bitrate: None,
+@@ -326,7 +372,7 @@ impl StillSource {
+             drop_frame_timecode: false,
+             file_size: Some(file_size),
+         };
+-        Self { info, picture: Picture::Held(Arc::new(VideoFrame::rgba8(w, h, rgba))), orientation: Orientation::NoTransforms }
++        Self { info, picture: Picture::Held(Arc::new(frame)), orientation: Orientation::NoTransforms }
+     }
+ }
+ 
+diff --git a/crates/media/tests/still_orientation.rs b/crates/media/tests/still_orientation.rs
+index c2643c7de7472f4673c56ec3346412928c9f7e85..03589de6efc8be9b7fa6e9286040c860d3f558e1 100644
+--- a/crates/media/tests/still_orientation.rs
++++ b/crates/media/tests/still_orientation.rs
+@@ -386,3 +386,43 @@ fn probe_geometry_agrees_with_the_decode() {
+         }
+     }
+ }
++
++/// The pictures of 16-bit PNGs and TIFFs keep their codes, upright too: 8 bits would tell one in 257 of these apart.
++#[test]
++fn sixteen_bit_stills_keep_their_codes() {
++    use filmcraft_color::{Matrix, Range, normalize_c, normalize_y, ycbcr_to_rgb};
++    use filmcraft_frame::PixelData;
++    use filmcraft_media::still::StillSource;
++    let (w, h) = (4u32, 3u32);
++    let codes = |x: u32, y: u32| {
++        let i = (y * w + x) as u16;
++        [20_000 + i, 65_535 - 300 * i, i, 65_535 - 5000 * i]
++    };
++    let picture = image::ImageBuffer::from_fn(w, h, |x, y| image::Rgba(codes(x, y)));
++    let native: Vec<u8> = picture.as_raw().iter().flat_map(|v| v.to_ne_bytes()).collect();
++    let mut turned_png = Vec::new();
++    let mut encoder = image::codecs::png::PngEncoder::new(&mut turned_png);
++    encoder.set_exif_metadata(orientation_exif(6)).unwrap();
++    encoder.write_image(&native, w, h, image::ExtendedColorType::Rgba16).unwrap();
++    let mut tiff = std::io::Cursor::new(Vec::new());
++    picture.write_to(&mut tiff, image::ImageFormat::Tiff).unwrap();
++    // Orientation 6 puts stored (x, y) at (h - 1 - y, x)
++    for (name, bytes, turned) in [("a.png", turned_png, true), ("a.tif", tiff.into_inner(), false)] {
++        let still = StillSource::decode(name, &bytes).unwrap();
++        let video = still.info().video.as_ref().unwrap();
++        assert_eq!((video.width, video.height, video.pixel_format.as_str()), if turned { (h, w, "RGBA 16-bit") } else { (w, h, "RGBA 16-bit") }, "{name}");
++        let frame = still.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++        let PixelData::Yuv16 { planes, bits: 16, alpha: Some(alpha), .. } = &frame.data else { panic!("{name}: {}", frame.format_label()) };
++        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
++            let at = if turned { x * h + (h - 1 - y) } else { y * w + x } as usize;
++            let [r, g, b, a] = codes(x, y);
++            let [luma, cb, cr] = planes.each_ref().map(|plane| u32::from(plane[at]));
++            let rgb = ycbcr_to_rgb(normalize_y(luma, 16, Range::Full), normalize_c(cb, 16, Range::Full), normalize_c(cr, 16, Range::Full), Matrix::Bt709);
++            let off = rgb.into_iter().zip([r, g, b]).map(|(got, want)| (got * 65_535.0 - f32::from(want)).abs()).fold(0.0, f32::max);
++            assert!(off <= 2.0 && alpha[at] == a, "{name} ({x}, {y}): off by {off}, alpha {}", alpha[at]);
++        }
++        assert_eq!(still.still_orientation(), if turned { Orientation::Rotate90 } else { Orientation::NoTransforms }, "{name}");
++    }
++    // 8 bits stay as they were
++    assert!(matches!(StillSource::decode("b.png", &png(1)).unwrap().video_frame(FrameRequest::full(Tick::ZERO)).unwrap().data, PixelData::Rgba8(_)));
++}

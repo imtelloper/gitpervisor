@@ -1,0 +1,91 @@
+Filmvisor patch 0063 — an item of 0042 can be linked again, and to a movie without a second eye.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: its size was compared with the whole picture's, so the same file was refused.
+
+diff --git a/crates/engine/src/color.rs b/crates/engine/src/color.rs
+index 814fcfd640b6467d1a80ef4f1d89fb15432a5fbb..6075de8583337c45d93b7638e4efc0c1e0ebc93a 100644
+--- a/crates/engine/src/color.rs
++++ b/crates/engine/src/color.rs
+@@ -413,7 +413,12 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
+ 
+ /// Whether the item is a movie with a picture for each eye, of which it shows the one it opens with.
+ pub fn shows_one_eye(m: &filmcraft_project::MediaClip) -> bool {
+-    m.interpret.eyes.is_none() && m.info.video.as_ref().is_some_and(|v| v.codec.starts_with(filmcraft_codecs::mp4::MV_HEVC))
++    m.interpret.eyes.is_none() && for_two_eyes(&m.info)
++}
++
++/// Whether the file has a picture for each eye.
++pub(crate) fn for_two_eyes(info: &filmcraft_media::MediaInfo) -> bool {
++    info.video.as_ref().is_some_and(|v| v.codec.starts_with(filmcraft_codecs::mp4::MV_HEVC))
+ }
+ 
+ fn two_eyed(s: &Session, p: &Value) -> Vec<ItemId> {
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 1e393514a7c2c4adf17af3b21fbf2a52a2da4750..1dc829109577cb6391f1c6aa54ed3bf1f168ed6a 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -975,6 +975,25 @@ fn the_other_eye_is_an_item_of_its_own() {
+     let mut s = rig.session();
+     s.execute("file.open", json!({"path": project})).unwrap();
+     assert_eq!(all(&s), want);
++
++    // linked to the movie where it was moved to, each shows what it did there
++    let moved = rig.dir.join("moved");
++    std::fs::create_dir(&moved).unwrap();
++    let two = moved.join("stand-in two eyes, shown.mov").to_string_lossy().into_owned();
++    let made = [Eyes::Other, Eyes::SideBySide].map(|eyes| (place(eyes), eyes));
++    std::fs::rename(rig.dir.join("stand-in two eyes, shown.mov"), &two).unwrap();
++    for (from, eyes) in made {
++        std::fs::rename(from, copies.copy_for(&two, Some(eyes)).unwrap()).unwrap();
++    }
++    let linked = s.execute("media.relink", json!({"item": both.0, "path": two})).unwrap();
++    assert_eq!(linked["relinked"].as_array().unwrap().len(), 3, "{linked}");
++    assert_eq!(all(&s), want);
++    // a movie of one picture has no other eye to show
++    let one = rig.make("one.mov", "25", 1, &["-c:v", "mjpeg", "-c:a", "pcm_s16le"]);
++    s.execute("media.replaceFootage", json!({"item": both.0, "path": one})).unwrap();
++    assert_eq!(s.project.item(both).unwrap().as_media().unwrap().interpret.eyes, None);
++    let _ = source(&s, both);
++    assert!(s.media.offline_status(both).is_none());
+ }
+ 
+ /// FFmpeg is asked for the views in its filters, which a picture's other filters go on from.
+diff --git a/crates/engine/src/relink.rs b/crates/engine/src/relink.rs
+index 33c20b37ea6f2c7c3972218797dea748cb994393..0b519855eeac590edc7ed60451fdd3e70c2bf058 100644
+--- a/crates/engine/src/relink.rs
++++ b/crates/engine/src/relink.rs
+@@ -293,7 +293,8 @@ pub fn check_candidate(s: &Session, item: ItemId, path: &str, o: &MatchOptions)
+                     c.problems.push(format!("media start differs ({:?} vs {:?})", info.start_timecode, m.info.start_timecode));
+                 }
+                 if o.metadata {
+-                    if let (Some(a), Some(b)) = (&info.video, &m.info.video)
++                    // both eyes side by side are wider than the file says
++                    if let (Some(a), Some(b)) = (&m.interpret.shown(info.clone()).video, &m.info.video)
+                         && ((a.width, a.height) != (b.width, b.height) || a.frame_rate != b.frame_rate)
+                     {
+                         c.problems.push(format!(
+@@ -484,6 +485,10 @@ fn apply(s: &mut Session, plans: Vec<Plan>, align_timecode: bool, confirmed_item
+                     // timecode in its own file's frames (an EDL item's are at the list's rate)
+                     shift = info.frame_rate().tick_of(b) - rate.tick_of(a);
+                 }
++                // another movie may have one picture only
++                if !crate::color::for_two_eyes(info) {
++                    m.interpret.eyes = None;
++                }
+                 m.info = m.interpret.shown(info.clone());
+             }
+             proj.shift_media_time(p.item, shift);
+@@ -528,7 +533,12 @@ fn apply(s: &mut Session, plans: Vec<Plan>, align_timecode: bool, confirmed_item
+     }
+     s.note_reads(&plans.iter().map(|p| p.item).collect::<Vec<_>>());
+     for (item, path, src) in sources {
+-        s.media.insert_file(item, &path, src);
++        if s.project.item(item).and_then(|i| i.as_media()).is_some_and(|m| m.interpret.eyes.is_some()) {
++            // the check read the eye the file opens with: the pool opens what the item shows
++            s.media.remove(item);
++        } else {
++            s.media.insert_file(item, &path, src);
++        }
+     }
+     let gone: Vec<ItemId> = plans.iter().map(|p| p.item).collect();
+     s.offline.missing.retain(|i| !gone.contains(i));
