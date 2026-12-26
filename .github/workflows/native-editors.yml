@@ -92,7 +92,9 @@ jobs:
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends xvfb libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0 fonts-noto-cjk
               xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$(ls -d $BIN/$EDITOR_NAME-*)" smoke ;;
-            macOS) node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$BIN/$EDITOR_NAME-universal-apple-darwin" smoke ;;
+            macOS)
+              defaults write -g AppleLanguages -array ko; defaults write -g AppleLocale ko_KR
+              node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$BIN/$EDITOR_NAME-universal-apple-darwin" smoke ;;
             Windows) node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$(ls -d $BIN/$EDITOR_NAME-*.exe)" smoke ;;
           esac
 

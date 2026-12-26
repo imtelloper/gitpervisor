@@ -109,6 +109,8 @@ const app = spawn(exe, args, {
   env: {
     ...process.env,
     RUST_BACKTRACE: "1",
+    // 한국어 화면도 같이 본다 — 글꼴을 싣지 않아 그 컴퓨터의 한국어 글꼴로 그린다. macOS 는 이 값을 읽지 않으므로 워크플로가 시스템 언어를 바꾼다.
+    LC_ALL: "ko_KR.UTF-8",
     [`${UPSTREAM}_CONTROL_TOKEN`]: token,
     [`${UPSTREAM}_DATA_DIR`]: data,
     [`${UPSTREAM}_CONFIG_DIR`]: data,
@@ -122,22 +124,51 @@ let ended = null;
 app.on("error", (error) => (ended = `${error}`));
 app.on("exit", (code, signal) => (ended = signal ?? `code ${code}`));
 
-async function connect() {
-  for (let tries = 0; tries < 240; tries += 1) {
-    if (ended !== null) throw new Error(`the app ended before its window answered (${ended})`);
-    const socket = await new Promise((done) => {
-      const s = createConnection({ host: "127.0.0.1", port }, () => done(s));
-      s.once("error", () => done(null));
-    });
-    if (socket) return socket;
-    await sleep(500);
-  }
-  throw new Error("the control port never opened (120 s)");
-}
+const connectOnce = () =>
+  new Promise((done) => {
+    const s = createConnection({ host: "127.0.0.1", port }, () => done(s));
+    s.once("error", () => done(null));
+  });
 
 let socket;
 let nextId = 0;
 const waiting = new Map();
+
+/** 답하는 창이 나올 때까지 붙는다. GPU 가 없는 컴퓨터에서는 앱이 다른 그래픽으로 자신을 다시 띄우므로(새 프로세스, 같은 포트) 한 번 붙은
+ *  연결이 답 없이 끊길 수 있다. */
+async function connect() {
+  let why = "the control port never opened";
+  for (const until = Date.now() + 180_000; Date.now() < until; await sleep(500)) {
+    if (ended !== null && ended !== "code 0") throw new Error(`the app ended before its window answered (${ended})`);
+    socket = await connectOnce();
+    if (!socket) continue;
+    let buffered = "";
+    socket.setEncoding("utf8").on("data", (text) => {
+      const lines = (buffered + text).split("\n");
+      buffered = lines.pop();
+      for (const line of lines.filter(Boolean)) {
+        const reply = JSON.parse(line);
+        waiting.get(reply.id)?.(reply);
+        waiting.delete(reply.id);
+      }
+    });
+    socket.on("error", () => {}); // 바로 뒤에 close 가 온다
+    socket.on("close", () => {
+      for (const answer of waiting.values()) answer({ error: "the connection closed" });
+      waiting.clear();
+    });
+    try {
+      if (editor !== "figvisor") await call("auth", { token }, 60);
+      await call(editor === "pdfvisor" ? "ui.state" : "ui.inspect", {}, 60); // auth 는 창이 없어도 답한다
+      return;
+    } catch (error) {
+      why = error.message;
+      socket.destroy();
+    }
+  }
+  throw new Error(`no window answered in 180 s: ${why}`);
+}
+
 /** 요청 하나를 보내고 result 를 돌려준다. 앱이 거절하면 던진다. */
 function call(method, params = {}, seconds = 90) {
   const id = (nextId += 1);
@@ -182,6 +213,7 @@ const scenarios = {
     await screenshot("pictures");
   },
   async filmvisor() {
+    await run("prefs.set", { key: "general.interfaceLanguage", value: "ko" });
     say("imported", JSON.stringify(await run("file.import", { paths: pictures })));
     await sleep(2000);
     await screenshot("pictures");
@@ -228,26 +260,18 @@ function panics() {
 
 let failure = null;
 try {
-  socket = await connect();
-  let buffered = "";
-  socket.setEncoding("utf8").on("data", (text) => {
-    const lines = (buffered + text).split("\n");
-    buffered = lines.pop();
-    for (const line of lines.filter(Boolean)) {
-      const reply = JSON.parse(line);
-      waiting.get(reply.id)?.(reply);
-      waiting.delete(reply.id);
-    }
-  });
-  socket.on("error", () => {}); // 앱이 끝나면 끊긴다. 답을 기다리던 호출은 시간 초과로 실패한다.
-  if (editor !== "figvisor") await call("auth", { token });
+  await connect();
   await sleep(2000);
   await scenarios[editor]();
   // 저장하지 않은 문서가 있으면 되묻고 떠 있는 것이 맞다(Pdfvisor). 그때는 아래에서 내린다.
   const asked = await call(editor === "pdfvisor" ? "ui.quit" : "app.quit").catch((error) => `${error}`);
   say("quit", JSON.stringify(asked));
-  for (let tries = 0; ended === null && !asked?.needs_confirmation && tries < 40; tries += 1) await sleep(500);
-  if (ended === null && !asked?.needs_confirmation) throw new Error("the app was still running 20 s after quit");
+  if (!asked?.needs_confirmation) {
+    // 자신을 다시 띄운 앱은 내 자식이 아니라서 포트로 본다.
+    for (let tries = 0; tries < 40 && (await connectOnce().then((s) => s?.destroy())); tries += 1) await sleep(500);
+    if (await connectOnce()) throw new Error("the app was still running 20 s after quit");
+  }
+  for (let tries = 0; ended === null && !asked?.needs_confirmation && tries < 20; tries += 1) await sleep(500);
   if (ended !== null && ended !== "code 0") throw new Error(`the app ended with ${ended}`);
 } catch (error) {
   failure = error;
