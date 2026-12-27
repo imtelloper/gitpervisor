@@ -110,6 +110,8 @@ buildNativeEditor({
         "(uncompressed, RLE, ZIPS, ZIP).",
         "HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and",
         "ImageIO; on Linux only the preview a camera saved inside a raw file is opened).",
+        "HEIC and AVIF photos the system can't open, and OpenEXR files with other compressions, are read by the user's own",
+        "FFmpeg, which is not included.",
         "",
         "Among the crates listed below as \"workspace\", these come from the patches: filmvisor-ac3 is a modified copy of the",
         "AC-3 decoder of craft-libs (https://github.com/storytold/craft-libs, rev 52b9746c, MIT OR Apache-2.0) with its E-AC-3",

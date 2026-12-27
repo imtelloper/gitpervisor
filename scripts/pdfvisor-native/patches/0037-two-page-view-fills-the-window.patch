@@ -1,0 +1,88 @@
+Pdfvisor patch 0037 — going to a page beside another shows that page
+
+Base: v0.23.2 + 0001-0036.
+
+Two pages at a time and zoomed in so far that a page is wider than the window, going to a page by its number left the
+view where it was across when any of that page showed already, which could be a sliver at its edge. The view now moves
+until the page fills it. A turn, by a key or the wheel, still keeps the column the reader is in.
+
+- vendor/craft-pages/src/ui/view.rs: `filled_x`.
+
+diff --git a/crates/ui-egui/tests/it/view.rs b/crates/ui-egui/tests/it/view.rs
+index 766504945..737f63342 100644
+--- a/crates/ui-egui/tests/it/view.rs
++++ b/crates/ui-egui/tests/it/view.rs
+@@ -373,6 +373,27 @@ fn two_up_layout_places_pages_side_by_side() {
+     assert!(c.min.y > a.max.y);
+ }
+ 
++/// Zoomed in on two pages side by side, the view shows the inner half of each: going to one of them fills it with that one.
++#[test]
++fn a_page_wider_than_the_window_fills_it_when_gone_to_beside_another() {
++    for layout in ["two-up", "two-page"] {
++        let mut h = harness(&[]);
++        for page in [1, 0] {
++            for (option, value) in [("layout", layout), ("zoom", "50"), ("zoom", "400")] {
++                let ctx = h.ctx.clone();
++                h.state_mut().set_option(&ctx, option, value).unwrap();
++                h.run_steps(4);
++            }
++            let inner = rect(&h, page).expect("both pages are on screen");
++            assert!(inner.max.x < 1200.0 || inner.min.x > 200.0, "{layout}: page {} at {inner:?} already", page + 1);
++            h.state_mut().views[0].go_to_page(page);
++            h.run_steps(6);
++            let shown = rect(&h, page).expect("the page is on screen");
++            assert!(shown.min.x < 80.0 && shown.max.x > 1250.0, "{layout}: page {} at {shown:?}", page + 1);
++        }
++    }
++}
++
+ #[test]
+ fn two_page_view_shows_one_spread_at_a_time_until_continuous() {
+     use pdfcraft_ui_egui::canvas::PageDisplay;
+diff --git a/vendor/craft-pages/src/ui/view.rs b/vendor/craft-pages/src/ui/view.rs
+index ca9150066..bb0b54145 100644
+--- a/vendor/craft-pages/src/ui/view.rs
++++ b/vendor/craft-pages/src/ui/view.rs
+@@ -1131,6 +1131,7 @@ fn run_pass(
+         && let Some(top @ GoTo::Top { .. }) = state.go_to
+     {
+         state.offset = come_to(build, &geo, &state, top, state.offset, new_row);
++        state.offset.0 = filled_x(&geo, top, state.offset.0, vw, build.spacing.side);
+     }
+     state.zoom = geo.scale / SCREEN_POINTS_PER_POINT;
+ 
+@@ -1501,12 +1502,17 @@ impl Pending {
+ 
+         // A key's or the step's go-to replaces a pending one. While a pointer zoom runs, the go-to is placed at the
+         // zoom's new scale and kept, so the zoom anchors on it; the first pass without one lets it go.
++        let keyed = go_to.is_some();
+         let go_to = go_to.or(state.go_to);
+         state.go_to = go_to.filter(|_| pointer_zoom);
+         let went = go_to.is_some();
+         if let Some(go_to) = go_to {
+             let last = std::mem::replace(&mut geo, place_go_to(build, &mut state, go_to, (vw, vh)));
+             want = come_to(build, &geo, &state, go_to, want, !state.continuous && last.row != geo.row);
++            // A turn keeps the column the reader is in.
++            if !keyed {
++                want.0 = filled_x(&geo, go_to, want.0, vw, build.spacing.side);
++            }
+         }
+         // Turned by Left or Right at an edge, a row wider than the view starts at the edge the reader comes from, so
+         // the next key scrolls across it rather than turning again.
+@@ -1620,6 +1626,15 @@ fn come_to(build: &Geometry, geo: &Placed, state: &PageViewState, go_to: GoTo, m
+     at(want)
+ }
+ 
++/// The view's left edge `x`, moved so that a page the app goes to by its number fills a view `vw` wide when it is wider
++/// than that: nothing of the page beside it in the row shows then.
++fn filled_x(geo: &Placed, go_to: GoTo, x: f64, vw: f64, side: f64) -> f64 {
++    match (go_to, geo.layout.rects.get(go_to.page())) {
++        (GoTo::Top { .. }, Some(r)) if r.width() + 2.0 * side > vw => clamp_between(x, r.x0 - side, r.x1 - vw + side),
++        _ => x,
++    }
++}
++
+ /// The offset that shows `go_to` in `geo`, a view `(vw, vh)` points: `want` on an axis the go-to leaves alone or
+ /// gives as NaN. A page's own top puts the view's top where what shows of the row above ends (the document's start
+ /// for the first row), so the space the layout keeps above the page shows and nothing of the page before it; a point

@@ -36,7 +36,7 @@ jxl-vardct · zune-jpegxl), OpenEXR(exr · bit_field · lebe · multiversion · 
 
 0008 로 더해진 것(658 → 660): `os-still`(MIT, 이 저장소의 자체 크레이트 `scripts/native-editor-shared/os-still` 의 사본 — 운영체제의
 사진 디코더를 부른다)과 `objc2-image-io`(Zlib OR Apache-2.0 OR MIT, macOS 만 — ImageIO 바인딩). 둘 다 허용 목록 안이고, HEIC · AVIF ·
-카메라 RAW 디코더는 여전히 실리지 않는다.
+카메라 RAW 디코더는 여전히 실리지 않는다. 운영체제가 열지 못하는 HEIC · AVIF 는 사용자가 따로 받은 FFmpeg 가 연다(0011, FFmpeg 는 싣지 않는다).
 
 ## 허용 목록 밖 크레이트 — 판정
 

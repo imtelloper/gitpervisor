@@ -1,0 +1,199 @@
+Filmvisor patch 0051 — Korean, Japanese, Chinese and Devanagari in titles are drawn with an installed font.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: the fonts that come with the app lack them, so they were exported as boxes. No font is added.
+- text/src: the fallback; engine and ui-egui start it.
+
+diff --git a/crates/text/src/fonts.rs b/crates/text/src/fonts.rs
+index a61b9f598131cc6ec6fb104a029ed41cbb9eb442..4af3ee21ccb398588b62043659cc5ebb3f0980d9 100644
+--- a/crates/text/src/fonts.rs
++++ b/crates/text/src/fonts.rs
+@@ -477,8 +477,9 @@ fn missing_char_hook() -> &'static OnceLock<MissingCharHook> {
+     &HOOK
+ }
+ 
+-/// Register a callback invoked when [`fallback_for`] finds no registered face covering a character
+-/// (used by the web build to trigger on-demand downloads of served fallback fonts).
++/// Register a callback invoked when [`fallback_for`] finds no registered face covering a character.
++/// A font it adds before it returns draws the character at once (the desktop reads an installed
++/// one); the web build only starts the download of a served fallback font.
+ pub fn set_missing_char_hook(hook: impl Fn(char) + Send + Sync + 'static) {
+     let _ = missing_char_hook().set(Box::new(hook));
+ }
+@@ -755,13 +756,17 @@ pub fn fallback_for(c: char, prefer: FaceId) -> FaceId {
+             return f.id;
+         }
+     }
+-    for f in faces.iter().filter(|f| f.info.origin != "bundled" && f.bytes.get().is_some()) {
+-        if f.has_char(c) {
+-            return f.id;
+-        }
++    // a file is not read for this, one a face was drawn with or given from memory is there already
++    let covers = |f: &&Arc<Face>| (f.bytes.get().is_some() || matches!(f.info.data, FaceData::Shared(_))) && f.has_char(c);
++    if let Some(f) = faces.iter().filter(|f| f.info.origin != "bundled").find(covers) {
++        return f.id;
+     }
+     if let Some(hook) = missing_char_hook().get() {
+         hook(c);
++        // what it added, or another thread meanwhile
++        if let Some(f) = all_faces().iter().skip(faces.len()).find(covers) {
++            return f.id;
++        }
+     }
+     prefer
+ }
+diff --git a/crates/text/tests/missing_char_font.rs b/crates/text/tests/missing_char_font.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d386fc4d5d986f320df2325d60e87ac92cb92b49
+--- /dev/null
++++ b/crates/text/tests/missing_char_font.rs
+@@ -0,0 +1,19 @@
++//! Its own test binary: the hook and the font database are process-global.
++
++use filmcraft_text::fonts::{add_font_data, set_missing_char_hook};
++use filmcraft_text::{ParagraphStyle, TextStyle, layout};
++
++/// The font the hook adds draws the character the first time it is laid out, not only once
++/// something else asks for a new layout.
++#[test]
++fn a_font_the_hook_reads_draws_the_character_at_once() {
++    let missing = || layout("\u{256c}", &TextStyle::default(), &ParagraphStyle::default()).glyphs.iter().any(|g| g.id == 0);
++    assert!(missing(), "the premise: no bundled face has it");
++    set_missing_char_hook(|_| {
++        add_font_data(include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec());
++    });
++    // another size: the layout above is kept
++    let l = layout("\u{256c}", &TextStyle { size: 31.0, ..Default::default() }, &ParagraphStyle::default());
++    assert!(l.glyphs.iter().all(|g| g.id != 0));
++    assert!(!missing());
++}
+diff --git a/crates/ui-egui/src/appearance.rs b/crates/ui-egui/src/appearance.rs
+index b02ad280f7716f6f7fcd318044657a60bd0a6874..20438b6ddf2b3c5b141d87fbdaac3f551c848da6 100644
+--- a/crates/ui-egui/src/appearance.rs
++++ b/crates/ui-egui/src/appearance.rs
+@@ -359,6 +359,25 @@ impl Default for FontSource {
+     }
+ }
+ 
++/// The first installed font for `script` that draws all of `text`.
++fn installed_font(script: &str, han: Option<craft::i18n::Han>, text: &str) -> Option<Vec<u8>> {
++    use craft::ui::fonts::{FontCandidates as _, MAX_SCRIPT_READS, SystemCandidates};
++    let draws = |font: &Vec<u8>| text.chars().all(|c| SystemCandidates.covers(font, c).is_some());
++    let find = || SystemCandidates.files(script, han).iter().take(MAX_SCRIPT_READS).filter_map(|path| std::fs::read(path).ok()).find(draws);
++    find().or_else(|| {
++        // Linux: a font outside the usual folders is known only once fontconfig has answered.
++        if !SystemCandidates.pending() {
++            return None;
++        }
++        let (ready, answered) = std::sync::mpsc::channel();
++        SystemCandidates.wake_when_ready(craft::host::Wake::new(move || {
++            let _ = ready.send(()); // nobody waits any more
++        }));
++        let _ = answered.recv_timeout(std::time::Duration::from_secs(2));
++        find()
++    })
++}
++
+ impl FontSource {
+     /// A source of the craft faces `craft` whose system fallback faces come from `system`: a
+     /// machine with other fonts installed.
+@@ -375,7 +394,6 @@ impl FontSource {
+ 
+     /// Whether the default source finds an installed font that draws the name of the language `code`.
+     pub(crate) fn reads_installed(&self, code: &str) -> bool {
+-        use craft::ui::fonts::{FontCandidates as _, MAX_SCRIPT_READS, SystemCandidates};
+         let script = match code {
+             "ko" => "Hang",
+             "ja" => "Kana",
+@@ -384,21 +402,38 @@ impl FontSource {
+             _ => return false,
+         };
+         let Some((_, name)) = crate::i18n::LANGUAGES.iter().find(|(c, _)| *c == code) else { return false };
+-        let draws = |path: &std::path::PathBuf| std::fs::read(path).is_ok_and(|font| name.chars().all(|c| SystemCandidates.covers(&font, c).is_some()));
+-        let found = || SystemCandidates.files(script, craft::i18n::han(code)).iter().take(MAX_SCRIPT_READS).any(draws);
+-        if self.system.is_some() || found() {
+-            return self.system.is_none();
+-        }
+-        // Linux: a font outside the usual folders is known only once fontconfig has answered.
+-        if SystemCandidates.pending() {
+-            let (ready, answered) = std::sync::mpsc::channel();
+-            SystemCandidates.wake_when_ready(craft::host::Wake::new(move || {
+-                let _ = ready.send(()); // nobody waits any more
+-            }));
+-            let _ = answered.recv_timeout(std::time::Duration::from_secs(2));
+-            return found();
++        self.system.is_none() && installed_font(script, craft::i18n::han(code), name).is_some()
++    }
++
++    /// Have titles, captions and the offline slates read an installed font for a character no loaded font has, as the
++    /// interface does for its own words: it was drawn as a box until a layer was given a font that has it. Han characters
++    /// take the forms of the interface language `code`.
++    #[cfg(not(target_arch = "wasm32"))]
++    pub(crate) fn read_for_documents(&self, code: &str) {
++        use std::sync::{Mutex, PoisonError};
++        static HAN: Mutex<Option<craft::i18n::Han>> = Mutex::new(None);
++        static TRIED: Mutex<std::collections::BTreeSet<char>> = Mutex::new(std::collections::BTreeSet::new());
++        if self.system.is_some() {
++            return;
+         }
+-        false
++        *HAN.lock().unwrap_or_else(PoisonError::into_inner) = craft::i18n::han(code);
++        filmcraft_text::fonts::set_missing_char_hook(|c| {
++            let script = match c {
++                '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7ff}' => "Hang",
++                '\u{3040}'..='\u{30ff}' | '\u{ff61}'..='\u{ff9f}' => "Kana",
++                '\u{2e80}'..='\u{303f}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}' => "Hani",
++                '\u{900}'..='\u{97f}' => "Deva",
++                _ => return,
++            };
++            // Held while a font is read: a thread that needs the same one waits for it instead of drawing a box.
++            let mut tried = TRIED.lock().unwrap_or_else(PoisonError::into_inner);
++            let han = *HAN.lock().unwrap_or_else(PoisonError::into_inner);
++            if tried.insert(c)
++                && let Some(font) = installed_font(script, han, c.encode_utf8(&mut [0; 4]))
++            {
++                filmcraft_text::fonts::add_font_data(font);
++            }
++        });
+     }
+ 
+     /// Whether a fetched Simplified Chinese face is installed.
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index f247f143bf041bbaf8a2c522d9b683eccac43eee..962c9e8d039418ba626638c31bfda812b63204a2 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -337,6 +337,8 @@ pub fn apply_language(app: &mut crate::FilmcraftApp, ctx: &egui::Context, code:
+     let (selected, shown) = if covered { (wanted_code, wanted) } else { ("en", Lang::EN) };
+     app.ui.language = selected.to_owned();
+     set_lang(ctx, shown);
++    #[cfg(not(target_arch = "wasm32"))]
++    app.font_source.read_for_documents(selected);
+     crate::dock::retitle(&mut app.workspaces);
+     crate::graphics_notice::retranslate(app, ctx);
+ }
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index f5d411f1022de57802f6de515b97b8e03792636d..f5588c0431ed59c305bd1b25974ac09223bb4439 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -300,6 +300,22 @@ fn traditional_chinese_switches_and_persists_when_the_fonts_can_draw_it() {
+     switch(&mut app, &ctx, "app.language.english");
+ }
+ 
++/// So does a title in the default font, which the bundled face has no glyphs for.
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn documents_draw_korean_with_an_installed_font() {
++    let source = crate::appearance::FontSource::default();
++    if !source.reads_installed("ko") {
++        eprintln!("skipped: no installed Korean font");
++        return;
++    }
++    source.read_for_documents("ko");
++    for text in ["제목", "자막"] {
++        let laid_out = filmcraft_text::layout(text, &Default::default(), &Default::default());
++        assert!(!text.is_ascii() && laid_out.glyphs.iter().all(|g| g.id != 0), "{text}");
++    }
++}
++
+ /// Records the font requests the app makes through its host hook, as (language code, id).
+ fn record_font_requests(app: &mut App) -> std::rc::Rc<std::cell::RefCell<Vec<(String, u64)>>> {
+     let requested = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));

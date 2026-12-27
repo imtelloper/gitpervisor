@@ -473,17 +473,233 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/create/src/system_picture.rs
       crates/engine/src/signature_image.rs
       crates/engine/src/signature_scan.rs
+  0024-redaction-search-in-hidden-layers.patch — the redaction search marks text on hidden layers
+      crates/automation/src/pages.rs
+      crates/automation/src/redact.rs
+      crates/automation/src/tools.rs
+      crates/automation/tests/it/main.rs
+      crates/automation/tests/it/redact_hidden_layers.rs
+      crates/engine/src/layers.rs
+      crates/ui-egui/src/tools/redact_ui.rs
+      crates/ui-egui/src/tools/redact_ui/dialogs.rs
+      crates/ui-egui/tests/it/redact.rs
+      i18n/locales/ko/pdfcraft.tsv
+  0025-bold-italic-and-decomposed-hangul.patch — Korean is bold and slanted where the text is, and its letters make syllables
+      Cargo.lock
+      crates/annot/src/appearance.rs
+      crates/annot/src/tests.rs
+      crates/annot/src/text_style.rs
+      crates/automation/tests/it/automation.rs
+      crates/edit/src/added/draw.rs
+      crates/edit/src/added/layout.rs
+      crates/edit/src/tests.rs
+      crates/edit/src/text/rewrite.rs
+      crates/edit/src/text_session.rs
+      crates/fonts/Cargo.toml
+      crates/fonts/src/korean.rs
+      crates/fonts/src/lib.rs
+      crates/fonts/src/script.rs
+      crates/fonts/src/shaped_text.rs
+      crates/fonts/src/shaping.rs
+      crates/ui-egui/src/app/frame.rs
+  0026-korean-in-the-remaining-places.patch — Korean on redactions, stamps, captions, measurements, signatures, forms and new documents
+      crates/annot/src/appearance.rs
+      crates/annot/src/appearance/symbols.rs
+      crates/annot/src/tests.rs
+      crates/automation/src/tools.rs
+      crates/automation/tests/it/automation.rs
+      crates/create/src/lib.rs
+      crates/create/src/tests.rs
+      crates/create/src/text_font.rs
+      crates/edit/src/lib.rs
+      crates/edit/src/place.rs
+      crates/edit/src/printer_marks.rs
+      crates/edit/src/tests.rs
+      crates/fonts/src/script.rs
+      crates/redact/src/lib.rs
+      crates/redact/src/overlay.rs
+      crates/redact/src/tests.rs
+      crates/xfa/src/pdf.rs
+      crates/xfa/src/tests.rs
+      crates/xfa/src/text.rs
+  0027-korean-in-the-text-a-page-already-has.patch — text that is on the page can be edited to Korean, and recognized Korean comes out editable
+      crates/automation/src/tools.rs
+      crates/edit/src/tests.rs
+      crates/edit/src/text/fallback.rs
+      crates/engine/src/ocr.rs
+      crates/fonts/src/plan.rs
+      crates/fonts/src/script.rs
+      crates/ocr/src/lib.rs
+      crates/ui-egui/tests/it/editor_taps.rs
+  0028-field-names-read-from-a-scan.patch — the fields of a scanned form get their labels as names, and recognized lines stay whole
+      crates/automation/src/a11y/form_tools.rs
+      crates/engine/src/actions.rs
+      crates/engine/src/js.rs
+      crates/engine/src/scan_fields.rs
+      crates/engine/src/tests.rs
+      crates/ocr/src/system.rs
+      crates/ui-egui/src/workflows/js_ui.rs
+      crates/ui-egui/src/workflows/ocr_ui.rs
+  0029-leftovers-of-an-interrupted-save.patch — a save clears what an interrupted one left beside the file
+      crates/automation/src/paths.rs
+      crates/automation/tests/it/automation.rs
+      crates/platform/Cargo.toml
+      crates/platform/src/leftovers.rs
+      crates/platform/src/lib.rs
+      crates/ui-egui/src/editing/save.rs
+      crates/ui-egui/src/editing/tests.rs
+  0030-a-test-that-catches-its-fix.patch — a test that failed to catch its fix, and lint, after 0024-0028
+      crates/engine/src/layers.rs
+      crates/ocr/src/system.rs
+      crates/ui-egui/src/workflows/ocr_ui.rs
+      crates/xfa/src/pdf.rs
+  0031-pictures-through-ffmpeg.patch — photos the system can't open go to the user's FFmpeg, and more raw files are known
+      crates/create/README.md
+      crates/create/src/lib.rs
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      docs/file-format-parity.md
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/README.md
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/tiff.rs
+  0032-craft-review-copy.patch — craft-review as a copy
+      Cargo.lock
+      Cargo.toml
+      vendor/craft-review/Cargo.toml
+      vendor/craft-review/LICENSE-APACHE
+      vendor/craft-review/LICENSE-MIT
+      vendor/craft-review/README.md
+      vendor/craft-review/src/annotate.rs
+      vendor/craft-review/src/annotate_tests.rs
+      vendor/craft-review/src/collab/chat.rs
+      vendor/craft-review/src/collab/join.rs
+      vendor/craft-review/src/collab/mod.rs
+      vendor/craft-review/src/collab/presence.rs
+      vendor/craft-review/src/collab/vote.rs
+      vendor/craft-review/src/comments.rs
+      vendor/craft-review/src/lib.rs
+      vendor/craft-review/src/revisions.rs
+      vendor/craft-review/src/signature.rs
+      vendor/craft-review/src/ui/annotate.rs
+      vendor/craft-review/src/ui/annotate/overlay.rs
+      vendor/craft-review/src/ui/annotate/stories.rs
+      vendor/craft-review/src/ui/annotate/tool.rs
+      vendor/craft-review/src/ui/annotate/toolbar.rs
+      vendor/craft-review/src/ui/annotate/words.rs
+      vendor/craft-review/src/ui/avatar.rs
+      vendor/craft-review/src/ui/avatar/stories.rs
+      vendor/craft-review/src/ui/balloons.rs
+      vendor/craft-review/src/ui/balloons/stories.rs
+      vendor/craft-review/src/ui/chat.rs
+      vendor/craft-review/src/ui/chat/stories.rs
+      vendor/craft-review/src/ui/comments.rs
+      vendor/craft-review/src/ui/comments/list.rs
+      vendor/craft-review/src/ui/comments/menus.rs
+      vendor/craft-review/src/ui/comments/row.rs
+      vendor/craft-review/src/ui/comments/stories.rs
+      vendor/craft-review/src/ui/join.rs
+      vendor/craft-review/src/ui/join/stories.rs
+      vendor/craft-review/src/ui/mod.rs
+      vendor/craft-review/src/ui/presence.rs
+      vendor/craft-review/src/ui/presence/stories.rs
+      vendor/craft-review/src/ui/revisions.rs
+      vendor/craft-review/src/ui/revisions/stories.rs
+      vendor/craft-review/src/ui/signature.rs
+      vendor/craft-review/src/ui/signature/stories.rs
+      vendor/craft-review/src/ui/thread.rs
+      vendor/craft-review/src/ui/thread/mention.rs
+      vendor/craft-review/src/ui/thread/note_popup.rs
+      vendor/craft-review/src/ui/thread/pins.rs
+      vendor/craft-review/src/ui/thread/popover.rs
+      vendor/craft-review/src/ui/thread/stories.rs
+      vendor/craft-review/src/ui/versions.rs
+      vendor/craft-review/src/ui/versions/stories.rs
+      vendor/craft-review/src/ui/vote.rs
+      vendor/craft-review/src/ui/vote/stories.rs
+      vendor/craft-review/src/versions.rs
+      vendor/craft-review/src/versions_tests.rs
+      vendor/craft-review/tests/it/annotate.rs
+      vendor/craft-review/tests/it/balloons.rs
+      vendor/craft-review/tests/it/collab.rs
+      vendor/craft-review/tests/it/comments.rs
+      vendor/craft-review/tests/it/main.rs
+      vendor/craft-review/tests/it/note_popup.rs
+      vendor/craft-review/tests/it/signature.rs
+  0033-more-photos-as-a-signature.patch — the signature pad's Image tab takes HEIC, AVIF and camera raw photos
+      crates/ui-egui/src/dialogs/signature.rs
+      crates/ui-egui/src/tools/fill_sign/scan.rs
+      crates/ui-egui/tests/it/fill_sign.rs
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/craft-review/src/signature.rs
+      vendor/craft-review/src/ui/signature.rs
+  0034-photos-off-the-window-thread.patch — photos no longer open on the window's thread, and one chosen again is named again
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/picks.rs
+      crates/ui-egui/src/editing.rs
+      crates/ui-egui/src/platform/open_worker/tests.rs
+      crates/ui-egui/src/workflows/create_ui.rs
+  0035-copied-picture-files.patch — picture files are pasted, and an XFA image field takes photos
+      crates/engine/src/edit.rs
+      crates/engine/src/edit/run.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/tests.rs
+      crates/engine/src/xfa_form.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/clipboard.rs
+      crates/ui-egui/src/app/frame.rs
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/commands.rs
+      crates/ui-egui/src/lib.rs
+      crates/ui-egui/src/tools/content_ui.rs
+      crates/ui-egui/src/workflows/create_ui.rs
+      crates/xfa/src/data.rs
+      crates/xfa/src/data/import.rs
+      crates/xfa/src/lib.rs
+  0036-automation-tells-what-photos-lack.patch — every tool names the photos it used that are short of something
+      crates/automation/src/assemble.rs
+      crates/automation/src/dispatch.rs
+      crates/automation/src/mcp.rs
+      crates/automation/tests/it/automation.rs
+      crates/create/src/system_picture.rs
+  0037-two-page-view-fills-the-window.patch — going to a page beside another shows that page
+      crates/ui-egui/tests/it/view.rs
+      vendor/craft-pages/src/ui/view.rs
+  0038-western-text-is-not-korean.patch — a Western text file with « or ° beside a no-break space isn't read as Korean
+      crates/create/src/lib.rs
+      crates/create/src/tests.rs
+  0039-more-korean.patch — the words that stayed English in the Korean interface
+      crates/ui-egui/src/app/prefs.rs
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/dialogs/properties.rs
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/script_dialog.rs
+      crates/ui-egui/src/tools/content_ui.rs
+      crates/ui-egui/src/workflows/combine_ui/session.rs
+      crates/ui-egui/src/workflows/ocr_verify.rs
+      i18n/locales/ko/common.tsv
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/tests.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
 models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF or camera raw decoders, no PRC 3D.
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
 ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
+HEIC and AVIF photos the system can't open are read by the user's own FFmpeg, which is not included.
 
-Among the crates listed below as "workspace", these come from the patches: craft-image-codecs, craft-theme and
-craft-pages are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,
+Among the crates listed below as "workspace", these come from the patches: craft-image-codecs, craft-theme,
+craft-pages and craft-review are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,
 MIT OR Apache-2.0) - the first without modules, the second without its Adwaita and Breeze built-in themes, the third
-with another way of scrolling documents of mixed page sizes. os-still is Gitpervisor's own crate.
+with another way of scrolling documents of mixed page sizes, the fourth with more kinds of photos in its signature
+window. os-still is Gitpervisor's own crate.
 
 Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)
 and egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons). The upstream files below also name
@@ -12779,13 +12995,11 @@ craft-quit 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-li
 --- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
-craft-review 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58
+craft-review 0.1.0 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as craft 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
 craft-rtf 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58

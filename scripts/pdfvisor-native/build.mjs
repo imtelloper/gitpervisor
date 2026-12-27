@@ -9,7 +9,7 @@ import { buildNativeEditor, craftNoticeSections, readText } from "../native-edit
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-// 번역 카탈로그(0009)의 열쇠는 영어 원문이라, 패치가 원문만 바꾸면 한국어 화면에 그 문장만 영어로 나오는데 오류는 없다. 0009 · 0010 · 0011 · 0013 이 원문을
+// 번역 카탈로그(0009)의 열쇠는 영어 원문이라, 패치가 원문만 바꾸면 한국어 화면에 그 문장만 영어로 나오는데 오류는 없다. 0009 · 0010 · 0011 · 0013 · 0031 · 0033 이 원문을
 // 바꾸거나 더한 문장이 카탈로그에도 있는지 보고(0012 는 시험만, 0014 는 내장 테마만 — 문구 없음), 표장이 섞이지 않았는지 본다. "PdfCraft" 는 남는다 — 앱이 그릴 때 이름을 바꾼다(0004).
 function checkTranslations(src) {
   const dir = path.join(src, "i18n", "locales", "ko");
@@ -26,11 +26,13 @@ function checkTranslations(src) {
     "The text recognition that comes with the system",
     "Opening photos…",
     "Opened the preview the camera saved in {name}. It may be smaller than the photo.",
-    "This HEIC photo can't be opened. If other HEIC photos don't open either, install HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store.",
-    "This AVIF image can't be opened. If other AVIF images don't open either, install HEIF Image Extensions and AV1 Video Extension from the Microsoft Store.",
+    "This HEIC photo can't be opened. If other HEIC photos don't open either, install HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Pdfvisor. You can also convert the photo to PNG or JPEG.",
+    "This AVIF image can't be opened. If other AVIF images don't open either, install HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Pdfvisor. You can also convert the image to PNG or JPEG.",
     "This camera raw photo can't be opened, and it has no preview inside. If other raw photos don't open either, install Raw Image Extension from the Microsoft Store.",
     "This Mac can't open this photo. Convert it to PNG or JPEG.",
-    "HEIC and AVIF images can't be opened on this system. Convert the image to PNG or JPEG.",
+    "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.",
+    "The end of this camera raw file is missing, so it can't be opened. Copy it from the camera or memory card again.",
+    "Choose a PNG, JPEG, HEIC, AVIF or camera raw image. A PNG or JPEG can be up to 4 MiB. Transparency is preserved.",
     "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.",
     "This photo is too large to open."];
   const missing = changed.filter((s) => !known.has(s));
@@ -122,11 +124,13 @@ buildNativeEditor({
         "models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF or camera raw decoders, no PRC 3D.",
         "HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and",
         "ImageIO; on Linux only the preview a camera saved inside a raw file is opened).",
+        "HEIC and AVIF photos the system can't open are read by the user's own FFmpeg, which is not included.",
         "",
-        "Among the crates listed below as \"workspace\", these come from the patches: craft-image-codecs, craft-theme and",
-        "craft-pages are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,",
+        "Among the crates listed below as \"workspace\", these come from the patches: craft-image-codecs, craft-theme,",
+        "craft-pages and craft-review are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,",
         "MIT OR Apache-2.0) - the first without modules, the second without its Adwaita and Breeze built-in themes, the third",
-        "with another way of scrolling documents of mixed page sizes. os-still is Gitpervisor's own crate.",
+        "with another way of scrolling documents of mixed page sizes, the fourth with more kinds of photos in its signature",
+        "window. os-still is Gitpervisor's own crate.",
         "",
         "Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)",
         "and egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons). The upstream files below also name",

@@ -1,0 +1,661 @@
+Filmvisor patch 0041 — OpenEXR in PIZ, PXR24, B44, B44A and part of DWAA/DWAB is read by the user's FFmpeg.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: those files were refused. No code that undoes these compressions is added; FFmpeg gets the whole file and gives float values.
+- media/src/still/exr.rs, engine/src/ffmpeg_bridge.rs. The windows and the transparency follow the header this app reads. Kinds of DWA that
+  FFmpeg 8 and 9 show wrong, deep data and files cut short are refused.
+
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 1442530ad49000e5a975f13362017bf75b4a2bd7..77a26fc56af1c49caa107112f1c3960929cc2800 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -56,6 +56,8 @@ const MAX_BYTES: u64 = 50_000_000_000;
+ const ABANDONED: Duration = Duration::from_secs(24 * 3600);
+ 
+ /// How long FFmpeg may take over the transparency of one picture.
++/// The most that is read of a still picture: the largest OpenEXR one in floats.
++const MAX_SAMPLES: usize = 1 << 30;
+ const PHOTO_LIMIT: Duration = Duration::from_secs(20);
+ 
+ /// The demuxers FFmpeg may pick for a file. Playlists and scripts, which name other files to read, are
+@@ -307,18 +309,41 @@ impl Bridge {
+     /// of `size`) opaque. FFmpeg gives the transparency as a second picture without saying what it is, so a file with more
+     /// pictures than that is left alone, and one whose first picture isn't the system's: before 8.0 it turns none as the file says.
+     pub(crate) fn photo_alpha(&self, bytes: &[u8], size: (u32, u32), rgba: &[u8]) -> Result<Vec<u8>, String> {
+-        static PHOTOS: AtomicU64 = AtomicU64::new(0);
+-        self.make_folder()?;
+-        let photo = Part(self.dir.join(format!("{:016x}.{}.part", PHOTOS.fetch_add(1, Ordering::Relaxed), std::process::id())));
+-        std::fs::write(&photo.0, bytes).map_err(|e| format!("{}: {e}", photo.0.display()))?;
+-        let mut file = OsString::from("file:");
+-        file.push(&photo.0);
+         // two pictures of different sizes, or turned differently, don't merge
+         let filter = "[0:V:0]format=rgba[p];[0:V:1]scale=out_range=full,format=gray[a];[p][a]alphamerge,format=rgba";
+-        let args = ["-hide_banner", "-nostdin", "-nostats", "-loglevel", "level+info", "-protocol_whitelist", "file", "-format_whitelist", "mov", "-i"];
+-        let mut args: Vec<OsString> = args.iter().map(OsString::from).collect();
++        let (heard, read) = self.still(bytes, &["-format_whitelist", "mov"], &["-filter_complex", filter], rgba.len())?;
++        // its two and the merged one
++        let two = heard.pictures == 3;
++        let sized = heard.with_its_layer().is_some_and(|line| line.contains(&format!(", {}x{}", size.0, size.1)));
++        if !two || !sized || read.len() != rgba.len() || !same_picture(size, rgba, &read) {
++            return Err("its pictures aren't the photo and its transparency".into());
++        }
++        Ok(read.chunks_exact(4).map(|pixel| pixel[3]).collect())
++    }
++
++    /// The samples of part `part` of an OpenEXR file, given as its bytes, and FFmpeg's name for how they lie: as its decoder has
++    /// them, since any other format of its own loses some of a half's range.
++    pub(crate) fn exr(&self, bytes: &[u8], part: usize) -> Result<(String, Vec<u8>), String> {
++        let input = ["-format_whitelist", "exr_pipe", "-f", "exr_pipe", "-part", &part.to_string()];
++        let (heard, read) = self.still(bytes, &input, &["-map", "0:v:0"], MAX_SAMPLES)?;
++        // of a damaged block it says so, and goes on with a black one
++        let line = heard.with_its_layer().ok_or("it can't decode all of the picture")?;
++        let format = line.split_once(": Video: rawvideo").and_then(|(_, rest)| rest.split(", ").nth(1)?.split('(').next());
++        Ok((format.ok_or("it says nothing of its picture")?.to_string(), read))
++    }
++
++    /// What FFmpeg says and writes, as raw video of up to `max` bytes, of the first picture that `output` has of the file `bytes`.
++    fn still(&self, bytes: &[u8], input: &[&str], output: &[&str], max: usize) -> Result<(Heard, Vec<u8>), String> {
++        static STILLS: AtomicU64 = AtomicU64::new(0);
++        self.make_folder()?;
++        let still = Part(self.dir.join(format!("{:016x}.{}.part", STILLS.fetch_add(1, Ordering::Relaxed), std::process::id())));
++        std::fs::write(&still.0, bytes).map_err(|e| format!("{}: {e}", still.0.display()))?;
++        let mut file = OsString::from("file:");
++        file.push(&still.0);
++        let args = ["-hide_banner", "-nostdin", "-nostats", "-loglevel", "level+info", "-protocol_whitelist", "file"];
++        let mut args: Vec<OsString> = args.iter().chain(input).chain(&["-i"]).map(OsString::from).collect();
+         args.push(file);
+-        args.extend(["-filter_complex", filter, "-frames:v", "1", "-f", "rawvideo", "pipe:1"].iter().map(OsString::from));
++        args.extend(output.iter().chain(&["-frames:v", "1", "-f", "rawvideo", "pipe:1"]).map(OsString::from));
+ 
+         let (progress, mut heard, mut read) = (Progress::default(), Heard::default(), Vec::new());
+         let (ended, waits) = channel::<()>();
+@@ -329,17 +354,11 @@ impl Bridge {
+                     progress.cancel.store(true, Ordering::Relaxed);
+                 }
+             });
+-            let ran = self.run(&args, progress, &mut heard, |out| out.take(rgba.len() as u64 + 1).read_to_end(&mut read).map(drop).map_err(|e| e.to_string()));
++            let ran = self.run(&args, progress, &mut heard, |out| out.take(max as u64 + 1).read_to_end(&mut read).map(drop).map_err(|e| e.to_string()));
+             drop(ended);
+             ran
+         })?;
+-        // its two and the merged one
+-        let two = heard.pictures == 3;
+-        let sized = heard.with_its_layer().is_some_and(|line| line.contains(&format!(", {}x{}", size.0, size.1)));
+-        if !two || !sized || read.len() != rgba.len() || !same_picture(size, rgba, &read) {
+-            return Err("its pictures aren't the photo and its transparency".into());
+-        }
+-        Ok(read.chunks_exact(4).map(|pixel| pixel[3]).collect())
++        Ok((heard, read))
+     }
+ 
+     /// Make the copy `copy` of `file`. Err("cancelled") on a cancel, which leaves nothing behind.
+@@ -629,22 +648,22 @@ pub(crate) struct Heard {
+     pub(crate) states_length: bool,
+     /// FFmpeg works its length out of the bit rate, as the file doesn't state it after all.
+     guesses_length: bool,
+-    /// The HEVC decoder can't read all it gets.
+-    hevc_errors: bool,
++    /// The HEVC or OpenEXR decoder can't read all it gets.
++    decoder_errors: bool,
+ }
+ 
+ impl Heard {
+     /// Its word on the picture decoded, unless there were errors: of a layer of transparency that it can't read, as where the file
+     /// lacks what describes it, FFmpeg makes pictures that are transparent all over.
+     pub(crate) fn with_its_layer(self) -> Option<String> {
+-        self.written.filter(|_| !self.hevc_errors)
++        self.written.filter(|_| !self.decoder_errors)
+     }
+ 
+     /// Take in a line: `Stream #0:1[0x102](eng): Audio: ac3 ([129][0][0][0] / 0x0081), 48000 Hz, 5.1(side), fltp, 384 kb/s`. The
+     /// input's come before the output's, by program and not by number.
+     pub(crate) fn line(&mut self, line: &str) {
+         self.guesses_length |= line.contains("Estimating duration from bitrate");
+-        self.hevc_errors |= line.starts_with("[hevc @ ") && line.contains("[error] ");
++        self.decoder_errors |= (line.starts_with("[hevc @ ") || line.starts_with("[exr @ ")) && line.contains("[error] ");
+         if let Some((_, format)) = line.split_once("Input #0, ") {
+             self.states_length = ["asf", "avi", "flv", "matroska", "mov", "mxf"].iter().any(|f| format.starts_with(f)) && !self.guesses_length;
+         }
+@@ -1221,7 +1240,8 @@ pub(crate) fn configure(s: &Session, cache: &Path) {
+     trim(&dir, None, MAX_BYTES, SystemTime::now());
+     let bridge = ffmpeg.map(|ffmpeg| Arc::new(Bridge::new(ffmpeg, dir)));
+     if let Some(bridge) = bridge.clone() {
+-        filmcraft_media::still::system::set_alpha_reader(alpha_reader(bridge));
++        filmcraft_media::still::system::set_alpha_reader(alpha_reader(bridge.clone()));
++        filmcraft_media::still::exr::set_reader(Some(exr_reader(bridge)));
+     }
+     s.media.set_bridge(bridge);
+ }
+@@ -1230,6 +1250,10 @@ fn alpha_reader(bridge: Arc<Bridge>) -> Arc<filmcraft_media::still::system::Alph
+     Arc::new(move |bytes, size, rgba| bridge.photo_alpha(bytes, size, rgba).map_err(|e| log::info!("a photo stays opaque: {e}")).ok())
+ }
+ 
++pub(crate) fn exr_reader(bridge: Arc<Bridge>) -> Arc<filmcraft_media::still::exr::Reader> {
++    Arc::new(move |bytes, part| bridge.exr(bytes, part).map_err(|e| log::warn!("an OpenEXR file stays closed: {e}")).ok())
++}
++
+ /// Whether a copy of the file at `path` is on its way, tried again if it failed before. Without an FFmpeg
+ /// the interface tells where to get one, after `reason`.
+ pub(crate) fn on_its_way(s: &mut Session, path: &str, reason: String) -> bool {
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 077668e146f18a65c150dc8f6aa8ed8850ce54cd..fd8fe745f45d78e60619b072ad8010344c33c5be 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -12,7 +12,7 @@ use filmcraft_time::{FrameRate, Tick, TimeRange};
+ use serde_json::json;
+ 
+ use crate::ffmpeg_bridge::{
+-    Bridge, DAMAGED, Deep, Heard, NO_DECODER, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, ONE_EYE, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms,
++    Bridge, DAMAGED, Deep, Heard, NO_DECODER, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, ONE_EYE, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms, exr_reader,
+     no_picture, ours, poll, same_picture, trim,
+ };
+ use crate::media_test_util::tmp_dir;
+@@ -1128,6 +1128,50 @@ fn a_makers_own_picture_leaves_its_sound() {
+     }
+ }
+ 
++/// FFmpeg decodes the OpenEXR compressions that this app doesn't: every half comes as it is in the file, above 1 as well, as a
++/// still and in a sequence.
++#[test]
++fn an_exr_in_another_compression_is_read_by_ffmpeg() {
++    let Some(rig) = Rig::new("ffmpeg-exr") else { return };
++    let attribute = |name: &str, kind: &str, value: &[u8]| [name.as_bytes(), b"\0", kind.as_bytes(), b"\0", &(value.len() as u32).to_le_bytes(), value].concat();
++    let window = |w: [i32; 4]| w.map(i32::to_le_bytes).concat();
++    let half = |name: &str| [name.as_bytes(), b"\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0"].concat();
++    let mut exr = [
++        b"\x76\x2f\x31\x01\x02\0\0\0".to_vec(),
++        attribute("channels", "chlist", &[half("A"), half("B"), half("G"), half("R"), vec![0]].concat()),
++        // PIZ
++        attribute("compression", "compression", &[4]),
++        attribute("dataWindow", "box2i", &window([20, 10, 23, 11])),
++        attribute("displayWindow", "box2i", &window([19, 10, 24, 12])),
++        attribute("lineOrder", "lineOrder", &[0]),
++        attribute("pixelAspectRatio", "float", &1f32.to_le_bytes()),
++        attribute("screenWindowCenter", "v2f", &[0; 8]),
++        attribute("screenWindowWidth", "float", &1f32.to_le_bytes()),
++        vec![0],
++    ]
++    .concat();
++    // one block of two lines, as it is where that isn't longer: 1, 0.5, -2 and 100 in every pixel
++    let line: Vec<u8> = [0x3C00u16, 0x3800, 0xC000, 0x5640].iter().flat_map(|v| [v.to_le_bytes(); 4]).flatten().collect();
++    exr.extend((exr.len() as u64 + 8).to_le_bytes());
++    exr.extend([&10i32.to_le_bytes()[..], &64u32.to_le_bytes(), &line, &line].concat());
++    let paths = [1, 2].map(|n| rig.dir.join(format!("a_{n:04}.exr")).to_string_lossy().into_owned());
++    paths.iter().for_each(|path| std::fs::write(path, &exr).unwrap());
++
++    filmcraft_media::still::exr::set_reader(Some(exr_reader(Arc::new(Bridge::new(rig.ffmpeg.clone(), rig.cache())))));
++    for sequence in [false, true] {
++        let mut s = Session::default();
++        let r = s.execute("file.import", json!({"paths": [paths[0]], "imageSequence": sequence})).unwrap();
++        assert_eq!(r["errors"], json!([]));
++        let src = source(&s, only_item(&s));
++        let frame = src.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++        let PixelData::RgbaF32(px) = &frame.data else { panic!("{frame:?}") };
++        let (inside, outside) = ([100.0, -2.0, 0.5, 1.0], [0.0; 4]);
++        let row = [outside, inside, inside, inside, inside, outside];
++        assert_eq!((frame.width, frame.height, &px[..]), (6, 3, &[row, row, [outside; 6]].concat().concat()[..]));
++    }
++    assert!(rig.copies().is_empty(), "it leaves nothing behind");
++}
++
+ /// AC-3 sound plays without FFmpeg, and nothing asks for one.
+ #[test]
+ fn ac3_needs_no_copy() {
+diff --git a/crates/media/src/still/exr.rs b/crates/media/src/still/exr.rs
+index 28f362a91d7345bbb7988107c93ebeae763e1265..bafb0f2f9752999b373dd41bfd11375141607b11 100644
+--- a/crates/media/src/still/exr.rs
++++ b/crates/media/src/still/exr.rs
+@@ -1,7 +1,7 @@
+ //! OpenEXR stills (and the frames of EXR image sequences): scan-line and tiled parts, single- or
+ //! multi-part files, half, float or uint channels, stored uncompressed or with one of the lossless
+-//! compressions `filmvisor-exr` reads (RLE, ZIPS and ZIP). A file with another compression is refused
+-//! by its name ([`NO_COMPRESSION`]).
++//! compressions `filmvisor-exr` reads (RLE, ZIPS and ZIP). A file with another compression is decoded by
++//! the user's FFmpeg ([`Reader`]), or refused by its name ([`NO_COMPRESSION`]).
+ //!
+ //! What FilmCraft shows, and how, is decided here:
+ //!
+@@ -20,18 +20,21 @@
+ //! - Of a part with several resolution levels, the largest is shown.
+ 
+ use std::borrow::Cow;
++use std::cell::RefCell;
++use std::collections::HashMap;
+ use std::ops::Range;
+-use std::sync::Arc;
++use std::sync::{Arc, PoisonError, RwLock};
+ 
+ use filmcraft_color::{ColorInfo, Transfer};
+ use filmcraft_frame::VideoFrame;
+ use filmcraft_time::FrameRate;
+ use filmvisor_exr::block::chunk::{Chunk, CompressedBlock};
+ use filmvisor_exr::block::{BlockIndex, UncompressedBlock};
++use filmvisor_exr::compression::Compression;
+ use filmvisor_exr::math::Vec2;
+ use filmvisor_exr::meta::attribute::SampleType;
+ use filmvisor_exr::meta::header::Header;
+-use filmvisor_exr::meta::{MetaData, compute_block_count, magic_number};
++use filmvisor_exr::meta::{BlockDescription, MetaData, compute_block_count, magic_number};
+ use image::metadata::Orientation;
+ use rayon::prelude::*;
+ 
+@@ -48,7 +51,8 @@ const MAX_BLOCK_BYTES: usize = 64 << 20;
+ /// Every text of this module that ends up inside a message, for the interface to translate there.
+ pub const TEXTS: [&str; 5] = [NO_COMPRESSION, NO_CHROMA, NO_DEEP, NO_PICTURE, CUT_OFF];
+ /// What a file in a compression we don't read says after the compression's name.
+-pub const NO_COMPRESSION: &str = "compression in OpenEXR files is not supported in this version; save the file again with ZIP compression or none";
++pub const NO_COMPRESSION: &str =
++    "compression in OpenEXR files is read with FFmpeg, which is missing or can't read this file; save the file again with ZIP compression or none";
+ const NO_CHROMA: &str = "luminance / chroma OpenEXR is not supported yet";
+ const NO_DEEP: &str = "deep OpenEXR is not supported yet";
+ const NO_PICTURE: &str = "EXR has no R, G, B or Y channel";
+@@ -59,6 +63,38 @@ pub fn sniff(b: &[u8]) -> bool {
+     b.starts_with(&magic_number::BYTES)
+ }
+ 
++/// Decodes the picture of a part, by its number, of a file in a compression that isn't read here: gives FFmpeg's name for how
++/// the samples lie, and the samples, or None.
++pub type Reader = dyn Fn(&[u8], usize) -> Option<Samples> + Send + Sync;
++type Samples = (String, Vec<u8>);
++static READER: RwLock<Option<Arc<Reader>>> = RwLock::new(None);
++
++pub fn set_reader(reader: Option<Arc<Reader>>) {
++    *READER.write().unwrap_or_else(PoisonError::into_inner) = reader;
++}
++
++fn reader() -> Option<Arc<Reader>> {
++    READER.read().unwrap_or_else(PoisonError::into_inner).clone()
++}
++
++thread_local! {
++    /// Files a [`Reader`] has decoded, by their bytes ([`super::system::Ahead`]).
++    pub(super) static AHEAD: RefCell<HashMap<u64, Samples>> = RefCell::default();
++}
++
++/// Whether the file that starts like `head` takes a [`Reader`], where there is one.
++pub(super) fn takes_a_reader(head: &[u8]) -> bool {
++    let tag = b"compression\0compression\0\x01\0\0\0";
++    let code = || head.windows(tag.len() + 1).find(|w| w.starts_with(tag))?.last();
++    sniff(head) && code().is_some_and(|code| *code > 3) && reader().is_some()
++}
++
++/// What the [`Reader`] makes of the file `b`, unless that is not for it.
++pub(super) fn ahead(name: &str, b: &[u8]) -> Option<Samples> {
++    let picture = Picture::find(name, b).ok()?;
++    if picture.header().compression.is_read() { None } else { picture.elsewhere(b) }
++}
++
+ /// The colour of EXR frames: scene-linear light, Rec.709 primaries.
+ const LINEAR_709: ColorInfo = ColorInfo { transfer: Transfer::Linear, ..ColorInfo::SRGB_FULL };
+ 
+@@ -154,9 +190,6 @@ impl Picture {
+         if header.deep {
+             return Err(MediaError::Unsupported(format!("{name}: {NO_DEEP}")));
+         }
+-        if !header.compression.is_read() {
+-            return Err(MediaError::Unsupported(format!("{name}: {:?} {NO_COMPRESSION}", header.compression)));
+-        }
+         header.validate().map_err(|e| exr_error(name, e))?;
+         for Vec2(w, h) in [header.display_window.size, header.layer_size] {
+             if w.checked_mul(h).is_none_or(|pixels| pixels > MAX_PIXELS) {
+@@ -226,6 +259,34 @@ impl Picture {
+         (!found.contains(&[0; 8])).then(|| found.into())
+     }
+ 
++    /// What the [`Reader`] makes of the part. It gets the part with its data window as all there is to show, from 0, 0: FFmpeg goes by
++    /// the numbers of that window alone, wherever the display window starts.
++    fn elsewhere(&self, b: &[u8]) -> Option<Samples> {
++        let header = self.header();
++        if !read_by_ffmpeg(header) {
++            return None;
++        }
++        let reader = reader()?;
++        let (Vec2(w, h), Vec2(step_x, step_y)) = (header.layer_size, header.max_block_pixel_size());
++        let offsets = self.offsets(b, compute_block_count(w, step_x), compute_block_count(h, step_y))?;
++        let mut moved = b.to_vec();
++        let window = [0, 0, i32::try_from(w).ok()? - 1, i32::try_from(h).ok()? - 1].map(i32::to_le_bytes);
++        for at in windows(b, self.part)? {
++            moved.get_mut(at..at + 16)?.copy_from_slice(window.as_flattened());
++        }
++        moved.get_mut(self.table..)?.get_mut(..offsets.len() * 8)?.copy_from_slice(offsets.as_flattened());
++        for offset in offsets.iter() {
++            let at = usize::try_from(u64::from_le_bytes(*offset)).ok()?;
++            // one that breaks off, FFmpeg shows as black
++            Chunk::read(&mut b.get(at..)?, &self.meta).ok()?;
++            if header.blocks == BlockDescription::ScanLines {
++                let line = moved.get_mut(at + if self.meta.requirements.has_multiple_layers { 4 } else { 0 }..)?.first_chunk_mut()?;
++                *line = i32::from_le_bytes(*line).checked_sub(header.layer_position.1)?.to_le_bytes();
++            }
++        }
++        reader(&moved, self.part)
++    }
++
+     /// The samples of the block at `offset`, which must be the one whose first pixel is `position` of the data window.
+     fn block(&self, name: &str, b: &[u8], offset: [u8; 8], position: Vec2<usize>) -> Result<UncompressedBlock> {
+         let damaged = || MediaError::Decode(format!("{name}: EXR block offset"));
+@@ -244,6 +305,96 @@ impl Picture {
+     }
+ }
+ 
++/// Whether FFmpeg makes of a part what OpenEXR's own library does. Its DWA is right for whole lines of R, G and B alone, and with an
++/// A for halves; of anything else it makes another picture, without a word (8.0 and 9.0).
++fn read_by_ffmpeg(header: &Header) -> bool {
++    let channels = &header.channels.list;
++    let only = |names: &[&[u8]], t| channels.iter().map(|c| (c.name.as_slice(), c.sample_type)).eq(names.iter().map(|n| (*n, t)));
++    match header.compression {
++        Compression::PIZ | Compression::PXR24 | Compression::B44 | Compression::B44A => true,
++        Compression::DWAA | Compression::DWAB => {
++            let colour = [&b"B"[..], b"G", b"R"];
++            header.blocks == BlockDescription::ScanLines
++                && (only(&colour, SampleType::F16) || only(&colour, SampleType::F32) || only(&[b"A", b"B", b"G", b"R"], SampleType::F16))
++        }
++        _ => false,
++    }
++}
++
++/// Where the data and the display window of part `part` stand in the file `b`.
++fn windows(b: &[u8], part: usize) -> Option<[usize; 2]> {
++    let behind_text = |at: usize| Some(at + b.get(at..)?.iter().position(|c| *c == 0)? + 1);
++    // behind the magic number and the version
++    let (mut at, mut seen, mut data, mut display) = (8, 0, None, None);
++    loop {
++        let rest = b.get(at..)?;
++        if rest.first()? == &0 {
++            if seen == part {
++                return Some([data?, display?]);
++            }
++            (at, seen) = (at + 1, seen + 1);
++            continue;
++        }
++        // its name, its type, its size and its value
++        let size = behind_text(behind_text(at)?)?;
++        if seen == part && rest.starts_with(b"dataWindow\0") {
++            data = Some(size + 4);
++        }
++        if seen == part && rest.starts_with(b"displayWindow\0") {
++            display = Some(size + 4);
++        }
++        at = (size + 4).checked_add(u32::from_le_bytes(*b.get(size..)?.first_chunk()?) as usize)?;
++    }
++}
++
++/// The picture a [`Reader`] decoded: every sample of one channel, then of the next.
++struct Planes {
++    channels: Vec<Shown>,
++    bytes: Vec<u8>,
++    count: usize,
++    bytes_per_sample: usize,
++}
++
++impl Planes {
++    /// `None` if they aren't the samples of `shown`, or not of as many pixels as `size`.
++    fn new((format, bytes): Samples, shown: &[Shown], Vec2(w, h): Vec2<usize>) -> Option<Self> {
++        let format = format.strip_suffix("le")?;
++        let (order, sample) = format.split_at_checked(format.len().checked_sub(3)?)?;
++        let sample = match sample {
++            "f16" => SampleType::F16,
++            "f32" => SampleType::F32,
++            _ => return None,
++        };
++        let order: &[Option<usize>] = match order {
++            "gbrap" => &[Some(1), Some(2), Some(0), Some(3)],
++            "gbrp" => &[Some(1), Some(2), Some(0)],
++            "gray" => &[None],
++            "ya" => &[None, Some(3)],
++            _ => return None,
++        };
++        let (count, bytes_per_sample) = (order.len(), sample.bytes_per_sample());
++        if bytes.len() != w * h * count * bytes_per_sample {
++            return None;
++        }
++        let place = |c: &Shown| Some(Shown { before: order.iter().position(|slot| *slot == c.slot)? * bytes_per_sample, sample, slot: c.slot });
++        let channels = shown.iter().map(place).collect::<Option<_>>()?;
++        // of these two, FFmpeg has each pixel's side by side
++        let each = |k| bytes.chunks_exact(bytes_per_sample).skip(k).step_by(count).flatten().copied();
++        let bytes = if count == 2 { each(0).chain(each(1)).collect() } else { bytes };
++        Some(Self { channels, bytes, count, bytes_per_sample })
++    }
++
++    /// `rows` of the picture, `width` pixels wide, as an [`UncompressedBlock`] has them.
++    fn lines(&self, width: usize, rows: Range<usize>) -> Vec<u8> {
++        let (plane, line) = (self.bytes.len() / self.count, width * self.bytes_per_sample);
++        let mut lines = Vec::with_capacity(rows.len() * line * self.count);
++        for y in rows {
++            (0..self.count).for_each(|k| lines.extend_from_slice(&self.bytes[k * plane + y * line..][..line]));
++        }
++        lines
++    }
++}
++
+ /// The rows (or columns) of a frame of `frame` rows that `len` rows from row `start` of the data window
+ /// cover, when the data window's row 0 is the frame's row `origin`.
+ fn covered(origin: i64, start: usize, len: usize, frame: usize) -> Range<usize> {
+@@ -278,14 +429,22 @@ fn put(pixels: &mut [[f32; 4]], channel: &Shown, line: &[u8]) {
+ pub fn decode(name: &str, b: &[u8]) -> Result<Decoded> {
+     let picture = Picture::find(name, b)?;
+     let header = picture.header();
+-    if header.max_block_byte_size() > MAX_BLOCK_BYTES {
++    let (Vec2(w, h), Vec2(fw, fh)) = (header.layer_size, header.display_window.size);
++    let planes = if header.compression.is_read() {
++        None
++    } else {
++        let samples = AHEAD.with_borrow_mut(|ahead| if ahead.is_empty() { None } else { ahead.remove(&super::system::key(b)) });
++        let planes = samples.or_else(|| picture.elsewhere(b)).and_then(|samples| Planes::new(samples, &picture.channels, header.layer_size));
++        Some(planes.ok_or_else(|| MediaError::Unsupported(format!("{name}: {:?} {NO_COMPRESSION}", header.compression)))?)
++    };
++    if planes.is_none() && header.max_block_byte_size() > MAX_BLOCK_BYTES {
+         return Err(MediaError::Unsupported(format!("{name}: EXR blocks exceed the {MAX_BLOCK_BYTES}-byte limit")));
+     }
+-    let (Vec2(w, h), Vec2(fw, fh)) = (header.layer_size, header.display_window.size);
+-    let Vec2(step_x, step_y) = header.max_block_pixel_size();
++    let Vec2(step_x, step_y) = if planes.is_some() { Vec2(w, 16) } else { header.max_block_pixel_size() };
+     let (across, down) = (compute_block_count(w, step_x), compute_block_count(h, step_y));
+     // for blocks that aren't there, nothing is set aside
+-    let offsets = picture.offsets(b, across, down).ok_or_else(|| MediaError::Decode(format!("{name}: {CUT_OFF}")))?;
++    let offsets = if planes.is_some() { Some(Cow::default()) } else { picture.offsets(b, across, down) };
++    let offsets = offsets.ok_or_else(|| MediaError::Decode(format!("{name}: {CUT_OFF}")))?;
+     let origin = |data: i32, display: i32| i64::from(data) - i64::from(display);
+     let (left, top) = (origin(header.layer_position.0, header.display_window.position.0), origin(header.layer_position.1, header.display_window.position.1));
+     let alpha = picture.channels.iter().any(|c| c.slot == Some(3));
+@@ -307,18 +466,26 @@ pub fn decode(name: &str, b: &[u8]) -> Result<Decoded> {
+             if columns.is_empty() {
+                 continue;
+             }
+-            let block = picture.block(name, b, offsets[j * across + i], position)?;
++            let (channels, block, width, bytes_per_pixel) = match &planes {
++                Some(planes) => {
++                    let lines = planes.lines(w, position.1..(position.1 + step_y).min(h));
++                    (&planes.channels, lines, w, planes.count * planes.bytes_per_sample)
++                }
++                None => {
++                    let block = picture.block(name, b, offsets[j * across + i], position)?;
++                    (&picture.channels, block.data, block.index.pixel_size.0, header.channels.bytes_per_pixel)
++                }
++            };
+             // the first pixel of the block that is in the frame
+             let x = (columns.start as i64 - left) as usize - position.0;
+             let y = (row as i64 - top) as usize - position.1;
+-            let width = block.index.pixel_size.0;
+-            let lines = block.data.chunks_exact(width * header.channels.bytes_per_pixel).skip(y);
++            let lines = block.chunks_exact(width * bytes_per_pixel).skip(y);
+             for (pixels, line) in band.chunks_exact_mut(fw).zip(lines) {
+                 let pixels = &mut pixels[columns.clone()];
+                 if !alpha {
+                     pixels.iter_mut().for_each(|p| p[3] = 1.0);
+                 }
+-                for c in &picture.channels {
++                for c in channels {
+                     put(pixels, c, &line[c.before * width + x * c.sample.bytes_per_sample()..]);
+                 }
+             }
+diff --git a/crates/media/src/still/exr/tests.rs b/crates/media/src/still/exr/tests.rs
+index 3e2115e1dccb46dfe5dc24b31486840124ad6dab..4b48fccaf271dea6685ec6639f39492d17c74726 100644
+--- a/crates/media/src/still/exr/tests.rs
++++ b/crates/media/src/still/exr/tests.rs
+@@ -126,7 +126,12 @@ fn exr_file_with(
+         attr(&mut f, name, ty, v);
+     }
+     f.push(0);
+-    let lpc = if comp == 3 { 16 } else { 1 };
++    let lpc = match comp {
++        3 | 5 => 16,
++        4 | 6..=8 => 32,
++        9 => 256,
++        _ => 1,
++    };
+     let ys: Vec<i32> = (data[1]..=data[3]).step_by(lpc).collect();
+     let table = f.len();
+     f.resize(table + ys.len() * 8, 0);
+@@ -380,6 +385,55 @@ fn uncompressed_chunk_of_the_wrong_size_is_an_error() {
+     assert!(matches!(decode("a.exr", &f), Err(MediaError::Decode(_))), "a wrong-size chunk is damage");
+ }
+ 
++/// What a [`Reader`] decodes looks as the same picture in ZIP does, wherever its windows are.
++#[test]
++fn another_compression_is_decoded_by_the_reader() {
++    // stands in for FFmpeg: a block of PXR24 that didn't shrink is one of ZIP
++    set_reader(Some(Arc::new(|file, part| {
++        // of the other tests' files it knows nothing
++        file.windows(7).find(|w| w == b"standIn")?;
++        let tag = b"compression\0compression\0\x01\0\0\0";
++        let code = file.windows(tag.len()).position(|w| w == tag)? + tag.len();
++        let mut zip = file.to_vec();
++        assert_eq!((std::mem::replace(&mut zip[code], 3), part), (5, 0));
++        let d = decode("", &zip).unwrap();
++        assert_eq!((d.frame.width, d.frame.height), (7, 21), "the data window is all of the picture");
++        let plane = |c: usize| floats(&d).iter().skip(c).step_by(4).flat_map(|v| f16(*v).to_le_bytes()).collect::<Vec<_>>();
++        Some(("gbrapf16le".into(), [1, 2, 0, 3].map(plane).concat()))
++    })));
++    let make = |data, display, comp| exr_file_with(&[("standIn", "string", b"")], RGBA_HALF, data, display, comp, pattern);
++    for (data, display) in [([0, 0, 6, 20], [0, 0, 6, 20]), ([10, 8, 16, 28], [8, 3, 15, 40]), ([-3, -9, 3, 11], [-1, -1, 9, 5])] {
++        let (zip, other) = (make(data, display, 3), make(data, display, 5));
++        let (want, got) = (decode("a.exr", &zip).unwrap(), decode("a.exr", &other).unwrap());
++        assert_eq!(floats(&got), floats(&want), "{data:?} of {display:?}");
++        assert_eq!((got.has_alpha, &got.pixel_format), (want.has_alpha, &want.pixel_format));
++        assert_eq!(geometry("a.exr", &other), geometry("a.exr", &zip));
++
++        // decoded once, for the import that waits for it
++        let mut ahead = crate::still::system::Ahead::default();
++        assert!(crate::still::system::may_open("a.exr", &other) && !crate::still::system::may_open("a.exr", &zip));
++        [&zip, &other].iter().for_each(|file| ahead.open("a.exr", file));
++        assert_eq!(ahead.count(), 1);
++        ahead.with(|| {
++            assert_eq!(floats(&decode("a.exr", &other).unwrap()), floats(&want));
++            assert!(AHEAD.with_borrow(HashMap::is_empty), "it was taken");
++        });
++
++        // FFmpeg would show what is missing as black
++        for n in 0..other.len() {
++            assert!(decode("a.exr", &other[..n]).is_err(), "{n} bytes");
++        }
++    }
++    // FFmpeg gives a wrong picture of these
++    let whole = [0, 0, 5, 5];
++    for chans in [&[("B", 1), ("G", 1), ("R", 1), ("Z", 1)][..], &[("Y", 1)], &[("A", 2), ("B", 2), ("G", 2), ("R", 2)], &[("B", 2), ("G", 1), ("R", 1)]] {
++        let header = |f: &[u8]| Picture::find("d.exr", f).unwrap().header().clone();
++        assert!(!read_by_ffmpeg(&header(&exr_file(chans, whole, whole, 8, pattern))), "{chans:?}");
++        assert!(read_by_ffmpeg(&header(&exr_file(chans, whole, whole, 4, pattern))), "{chans:?}");
++    }
++    assert!(read_by_ffmpeg(Picture::find("d.exr", &exr_file(RGBA_HALF, whole, whole, 8, pattern)).unwrap().header()));
++}
++
+ /// Every compression we don't read is named, wherever the file opens, with what to do about it.
+ #[test]
+ fn other_compressions_are_refused_by_name() {
+diff --git a/crates/media/src/still/system.rs b/crates/media/src/still/system.rs
+index eaba2819c8509cb24b559003ac380fae0672efea..51b5321052f7ce8cd9801712a83b8f6aa235462c 100644
+--- a/crates/media/src/still/system.rs
++++ b/crates/media/src/still/system.rs
+@@ -20,7 +20,7 @@ use image::metadata::Orientation;
+ /// The largest file the system is given.
+ pub use os_still::MAX_BYTES;
+ 
+-use super::{MAX_PIXELS, Raster};
++use super::{MAX_PIXELS, Raster, exr};
+ use crate::{MediaError, Result};
+ 
+ /// In the codec of a picture that is the preview a camera saved in its raw file, not the photo.
+@@ -57,11 +57,11 @@ pub(crate) fn sniff(bytes: &[u8]) -> bool {
+     format(bytes).is_some()
+ }
+ 
+-/// Whether the file `name`, which starts like `head`, may be one of these. The tags that tell a raw file from an
+-/// ordinary TIFF can lie further on.
++/// Whether the file `name`, which starts like `head`, may be one of these, or an OpenEXR file that takes FFmpeg. The tags that tell
++/// a raw file from an ordinary TIFF can lie further on.
+ pub fn may_open(name: &str, head: &[u8]) -> bool {
+     let named_tiff = matches!(crate::extension(name.as_ref()).as_str(), "tif" | "tiff");
+-    sniff(head) || (!named_tiff && Tiff::sniff(head).is_some())
++    sniff(head) || exr::takes_a_reader(head) || (!named_tiff && Tiff::sniff(head).is_some())
+ }
+ 
+ /// AVIF or HEIF, by the brands of a leading `ftyp` box. The major brand decides that the file is a picture: a movie may
+@@ -179,35 +179,39 @@ thread_local! {
+     static AHEAD: RefCell<HashMap<u64, Opened>> = RefCell::default();
+ }
+ 
+-fn key(bytes: &[u8]) -> u64 {
++pub(super) fn key(bytes: &[u8]) -> u64 {
+     let mut hash = DefaultHasher::new();
+     hash.write(bytes);
+     hash.finish()
+ }
+ 
+ /// Pictures decoded ahead of the command that adds them, on another thread than the window's: the system takes a
+-/// second or more over a large raw file.
++/// second or more over a large raw file. And what FFmpeg makes of an OpenEXR file.
+ #[derive(Default)]
+-pub struct Ahead(HashMap<u64, Opened>);
++pub struct Ahead(HashMap<u64, Opened>, HashMap<u64, (String, Vec<u8>)>);
+ 
+ impl Ahead {
+     /// Decode the file `name`, unless it is no picture of these.
+     pub fn open(&mut self, name: &str, bytes: &[u8]) {
+         if let Some(format) = format(bytes) {
+             self.0.insert(key(bytes), decode(name, bytes, format));
++        } else if exr::takes_a_reader(bytes) {
++            self.1.extend(exr::ahead(name, bytes).map(|samples| (key(bytes), samples)));
+         }
+     }
+ 
+     /// How many files are decoded.
+     pub fn count(&self) -> usize {
+-        self.0.len()
++        self.0.len() + self.1.len()
+     }
+ 
+     /// Run `f`, which finds these pictures ready when it opens their files on this thread.
+     pub fn with<T>(self, f: impl FnOnce() -> T) -> T {
+         AHEAD.set(self.0);
++        exr::AHEAD.set(self.1);
+         let out = f();
+         AHEAD.take();
++        exr::AHEAD.take();
+         out
+     }
+ }
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 7007714f2364fccfadcc498bd1767438da2e8510..3f761452bb2f492e8e7327fd2e313744cd21a4f7 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -322,7 +322,7 @@ mod tests {
+         dropped.import_paths(&ctx, vec![path.to_string_lossy().into_owned()]);
+         crate::i18n::set_lang(&ctx, crate::i18n::code_lang("ko").unwrap());
+         let shown = [picked, dropped].map(|app| crate::app::photos::translated(app.ui.status));
+-        assert_eq!(shown[0], "smoke.exr: PIZ 압축을 쓴 OpenEXR 파일은 이 버전에서 열 수 없습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.");
++        assert_eq!(shown[0], "smoke.exr: PIZ 압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. FFmpeg가 없거나 이 파일을 읽지 못했습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.");
+         assert_eq!(shown[0], shown[1]);
+     }
+ 
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 570ce0f2164630e27b44b4c563acef12cd81a9ce..688d12e09abbe82dfd2c9d20f811783c2be8c470 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5045,7 +5045,7 @@
+ 	the end of the file is missing, so part of the photo may be empty or broken	파일 뒷부분이 잘려 있어 사진 일부가 비거나 깨져 보일 수 있습니다
+ 	(transparency lost)	(투명 빠짐)
+ 	this computer can't read the picture's transparency, so its transparent parts are now opaque	이 컴퓨터에서 투명 정보를 읽을 수 없어 사진의 투명한 부분이 불투명하게 열렸습니다
+-	compression in OpenEXR files is not supported in this version; save the file again with ZIP compression or none	압축을 쓴 OpenEXR 파일은 이 버전에서 열 수 없습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.
++	compression in OpenEXR files is read with FFmpeg, which is missing or can't read this file; save the file again with ZIP compression or none	압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. FFmpeg가 없거나 이 파일을 읽지 못했습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.
+ 	luminance / chroma OpenEXR is not supported yet	휘도 · 색차로 저장한 OpenEXR 파일은 아직 열 수 없습니다.
+ 	deep OpenEXR is not supported yet	픽셀마다 여러 깊이를 담은 딥(deep) OpenEXR 파일은 아직 열 수 없습니다.
+ 	EXR has no R, G, B or Y channel	이 EXR에는 R · G · B · Y 채널이 없습니다.

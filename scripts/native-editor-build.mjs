@@ -6,6 +6,7 @@
 //
 //   node scripts/<이름>-native/build.mjs [--work <폴더>]              # 이 머신의 기본 타깃
 //   node scripts/<이름>-native/build.mjs [--work <폴더>] --universal    # macOS: aarch64 + x86_64 를 lipo 로 합친다
+//   node scripts/<이름>-native/build.mjs [--work <폴더>] --source-only  # 업스트림 + 패치를 작업 폴더에 놓기만 한다(시험용)
 //
 // 저장소 밖에서 빌드한다: 업스트림 작업 사본과 target 이 수십 GB 이고, src-tauri/target 에 두면 Gitpervisor 빌드와 잠금 · 캐시가 엉킨다.
 // 작업 폴더는 --work, 없으면 FIGVISOR_BUILD_DIR, 그것도 없으면 저장소 옆 형제 폴더 figvisor-build 다(편집기마다 그 아래 업스트림 이름 폴더).
@@ -56,7 +57,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--work") opts.work = path.resolve(argv[++i] ?? "");
     else if (argv[i] === "--universal") opts.universal = true;
-    else throw new Error(`unknown argument ${argv[i]} (usage: build.mjs [--work <dir>] [--universal])`);
+    else if (argv[i] === "--source-only") opts.sourceOnly = true;
+    else throw new Error(`unknown argument ${argv[i]} (usage: build.mjs [--work <dir>] [--universal | --source-only])`);
   }
   return opts;
 }
@@ -327,6 +329,7 @@ class NativeEditorBuild {
     this.log(`work ${opts.work}`);
     this.ensureSource(src);
     checkSource?.(src);
+    if (opts.sourceOnly) return;
     fs.mkdirSync(OUT_DIR, { recursive: true });
     if (opts.universal) {
       const triples = ["aarch64-apple-darwin", "x86_64-apple-darwin"];

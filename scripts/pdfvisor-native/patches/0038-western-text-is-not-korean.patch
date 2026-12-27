@@ -1,0 +1,50 @@
+Pdfvisor patch 0038 — a Western text file with « or ° beside a no-break space isn't read as Korean
+
+Base: v0.23.2 + 0001-0037.
+
+Patch 0026 reads a text file that isn't UTF-8 as code page 949 when most of it decodes to Hangul. The Windows extension
+of that code page gives a syllable to nearly any two bytes, `«` or `°` and the no-break space beside it among them, so a
+short French file whose only letters outside ASCII are those (`« Bonjour »`, `n° 5`) came out in Korean. Only the
+syllables of KS X 1001, which nearly all Korean text is written with, count as Hangul now.
+
+- crates/create/src/lib.rs: `korean_code_page`; tests.rs.
+
+diff --git a/crates/create/src/lib.rs b/crates/create/src/lib.rs
+index 7854fcd1c..2fafec02e 100644
+--- a/crates/create/src/lib.rs
++++ b/crates/create/src/lib.rs
+@@ -772,10 +772,17 @@ pub fn decode_text(bytes: &[u8]) -> String {
+ 
+ /// `bytes` read in Windows code page 949, when they are Korean text: all of it decodes, mostly to
+ /// Hangul, and with more of that than letters written as one byte between two of ASCII, as the
+-/// accented ones of Western text are (`Änderung` decodes too).
++/// accented ones of Western text are (`Änderung` decodes too). Only the common syllables count, those
++/// of KS X 1001: the Windows extension's rare ones are also the bytes of `«` or `°` beside a no-break
++/// space.
+ fn korean_code_page(bytes: &[u8]) -> Option<String> {
+     let text = encoding_rs::EUC_KR.decode_without_bom_handling_and_without_replacement(bytes)?;
+-    let hangul = text.chars().filter(|c| matches!(c, '가'..='힣')).count();
++    let (mut hangul, mut rest) = (0usize, bytes.iter());
++    while let Some(lead) = rest.next() {
++        if !lead.is_ascii() && matches!((lead, rest.next()), (0xB0..=0xC8, Some(0xA1..=0xFE))) {
++            hangul = hangul.saturating_add(1);
++        }
++    }
+     let ascii = |i: Option<usize>| i.and_then(|i| bytes.get(i)).is_none_or(u8::is_ascii);
+     let alone = bytes.iter().enumerate().filter(|(i, b)| !b.is_ascii() && ascii(i.checked_sub(1)) && ascii(i.checked_add(1))).count();
+     (hangul > alone && hangul.saturating_mul(2) > text.chars().filter(|c| !c.is_ascii()).count()).then(|| text.into_owned())
+diff --git a/crates/create/src/tests.rs b/crates/create/src/tests.rs
+index ae49384d2..e0cbbb5be 100644
+--- a/crates/create/src/tests.rs
++++ b/crates/create/src/tests.rs
+@@ -620,6 +620,10 @@ fn text_files_are_decoded_by_byte_order_mark_then_utf8_then_code_page() {
+     assert_eq!(decode_text(b"\xC4nderung f\xFCr \xC4rzte"), "Änderung für Ärzte");
+     assert_eq!(decode_text(b"\xC4nderung"), "Änderung");
+     assert_eq!(decode_text(b"cr\xE9\xE9e"), "créée");
++    // So do marks beside a no-break space, which are syllables of the Windows extension.
++    assert_eq!(decode_text(b"\xAB\xA0Bonjour\xA0\xBB, dit-il"), "«\u{a0}Bonjour\u{a0}», dit-il");
++    assert_eq!(decode_text(b"\xAB\xA0Bonjour\xA0\xBB"), "«\u{a0}Bonjour\u{a0}»");
++    assert_eq!(decode_text(b"n\xB0\xA05"), "n°\u{a0}5");
+     // Odd and broken input never fails.
+     assert_eq!(decode_text(&[0xFF, 0xFE, b'A']), "\u{FFFD}");
+     assert_eq!(decode_text(b""), "");

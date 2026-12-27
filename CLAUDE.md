@@ -376,7 +376,7 @@ rm -f installers/Gitpervisor_<이전버전>*
   `patches/` 를 걸고 검사한 뒤 `src-tauri/binaries/` 에 놓는다. CI 는 `.github/actions/figvisor-bin` 이 캐시에서 꺼내거나 빌드한다.
 - 지우지 마라: `patches/.gitattributes` 의 `-text`(0002 에 업스트림 CR 이 있다) · 0004 의 코덱 제거(되살리지 않는다) ·
   0005 의 업데이터 · 링크 등록 끄기 · 0007 의 이미지 디코더 제거(카메라 RAW · JPEG XL · OpenEXR 의 코드는 되살리지 않는다 —
-  HEIC · AVIF · RAW 는 0008 이 OS 디코더로 연다) · 0009 의 내장 테마 둘(Adwaita · Breeze) 빼기 — `vendor/craft-theme` 사본은 판을 올릴 때
+  HEIC · AVIF · RAW 는 0008 이 OS 디코더로 열고, 못 여는 HEIC · AVIF 는 0011 이 사용자의 FFmpeg 로 연다) · 0009 의 내장 테마 둘(Adwaita · Breeze) 빼기 — `vendor/craft-theme` 사본은 판을 올릴 때
   다시 만든다(`PROVENANCE.md`) · build.mjs 의 코덱 · 이미지 형식 · 표장 검사.
 - 패치 안의 `vendor/os-still` 은 `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
 - 업스트림 판 올리기는 `scripts/figvisor-native/PROVENANCE.md`. 패치 · build.mjs 를 바꾸면 **main 을 먼저 밀어**
@@ -396,7 +396,8 @@ rm -f installers/Gitpervisor_<이전버전>*
   0013 의 AC-3 소리(`vendor/ac3` 사본 — E-AC-3 · 인코더는 뺐고 craft-audio 의 `ac3-decode` 는 계속 끈다).
   0006 이 뺀 나머지 구현(H.264 · HEVC · VP8/9 · AV1 · AAC · ProRes · DNx · E-AC-3 · Opus)과 0007 이 뺀 나머지 이미지 형식을 되살리지 마라 —
   build.mjs 의 `leftOut` 검사가 잡는다. OpenEXR 은 0018 이 무압축 · RLE · ZIPS · ZIP 읽기만 되살렸다(`vendor/exr` 사본 — PIZ · PXR24 · B44 · DWA 구현과
-  쓰기는 되살리지 마라). HEIC · AVIF · RAW 는 0014 가 운영체제 디코더로 연다(`vendor/os-still` 사본 — 원본을 고치면 다시 복사해 패치를
+  쓰기는 되살리지 마라). 다른 압축은 사용자의 FFmpeg 가 파일째 푼다(0041). HEIC · AVIF · RAW 는 0014 가 운영체제 디코더로 열고, 운영체제가 못 여는
+  HEIC · AVIF 는 사용자의 FFmpeg 로 연다(0046) — HEIF 그릇을 우리 코드로 풀지 않는다(`vendor/os-still` 사본 — 원본을 고치면 다시 복사해 패치를
   다시 뽑는다). `crates/stream-headers` 에는 머리 파서만 둔다(픽셀을 푸는 표 · 코드 금지).
 - 전체 시험은 `--test-threads 8` 이하로 돌린다. 24스레드면 프로세스 하나가 메모리 38GB 를 잡는다(2026-12-25, `PROVENANCE.md`).
 - 앱이 못 여는 형식(TS/PS · ProRes · DNx · E-AC-3 등)은 사용자가 받은 FFmpeg 로 변환해 연다(0009 의 다리 — 환경변수 `FILMVISOR_FFMPEG` 로 경로를 넘긴다,
@@ -407,9 +408,9 @@ rm -f installers/Gitpervisor_<이전버전>*
 - 오픈소스 PdfCraft 데스크톱 앱의 **수정판**이다. 싣는 방식 · 빌드 · CI · 고치는 순서(main 먼저)는 Filmvisor 와 같다
   (`node scripts/pdfvisor-native/build.mjs [--work <폴더>]`). 앱 안 PDF 뷰어는 그대로 있고, Pdfvisor 는 기능 모음 버튼과 파일 우클릭으로 연다.
 - **한글은 컴퓨터에 깔린 한국어 글꼴에서 쓴 글자만 문서에 넣어 쓴다**(0010 — 글꼴은 싣지 않는다. 넣기를 막은 글꼴은 `fsType` 으로 거른다).
-  안 되는 자리(필기체 서명 · 가리기 위 글자 · 스탬프 등)와 한계는 `PROVENANCE.md` 「알려진 한계」.
+  안 되는 것(옛한글 · 이모지 등)과 한계는 `PROVENANCE.md` 「알려진 한계」.
 - **텍스트 인식은 Windows · macOS 에서 운영체제의 글자 인식을 쓴다**(0011, `crates/ocr/src/system.rs`). Linux 는 Tesseract 이고, 모델은 싣지 않는다.
-- **HEIC · AVIF · 카메라 RAW 사진은 운영체제의 디코더로 열어 PDF 에 넣는다**(0013 — 디코더는 싣지 않는다). 패치 안의 `vendor/os-still` 은
+- **HEIC · AVIF · 카메라 RAW 사진은 운영체제의 디코더로 열어 PDF 에 넣는다**(0013 — 디코더는 싣지 않는다. 못 여는 HEIC · AVIF 는 사용자의 FFmpeg 로, 0031). 패치 안의 `vendor/os-still` 은
   `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
 - Adwaita · Breeze 내장 테마는 `vendor/craft-theme` 사본으로 뺐다(0014). 되살리지 마라 — 판을 올릴 때 사본을 다시 만든다(`PROVENANCE.md`).
 - 쪽 보기의 스크롤은 `vendor/craft-pages` 사본에서 고친다(0018 · 0019). 바깥(`crates/ui-egui`)에서 쪽 자리를 보정하는 코드를 다시 넣지 않는다.

@@ -1,0 +1,749 @@
+Filmvisor patch 0042 — the other eye of an MV-HEVC movie, or both side by side, as an item of its own.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: only the first eye could be seen.
+- engine: `clip.addOtherEye`, kept in the project as `interpret.eyes`. The user's FFmpeg (7.1 or later) makes the copy it reads.
+- ui-egui: two entries in the project panel's context menu.
+
+diff --git a/crates/engine/src/color.rs b/crates/engine/src/color.rs
+index 5a72d41da01de6d83595a672b464acba155f4d88..814fcfd640b6467d1a80ef4f1d89fb15432a5fbb 100644
+--- a/crates/engine/src/color.rs
++++ b/crates/engine/src/color.rs
+@@ -10,7 +10,7 @@
+ //! renders a folder's thumbnail grid (our Color Grading on the procedural preview picture) to a PNG.
+ 
+ use filmcraft_color::{ColorSpace, Lut, LutFormat, WorkingSpace};
+-use filmcraft_project::{ClipId, ItemId, ItemKind, ParamValue, ProjectLut, TrackKind};
++use filmcraft_project::{ClipId, Eyes, ItemId, ItemKind, ParamValue, ProjectLut, TrackKind};
+ use serde_json::{Value, json};
+ 
+ use crate::commands::{CommandSpec, always, bad, bool_p, clip_p, has_seq, item_p, str_p, time_p};
+@@ -44,6 +44,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
+             has_footage,
+             interpret,
+         ),
++        spec("clip.addOtherEye", "Add Other Eye", &[], r#"{"items":[id]?,"sideBySide":bool=false}"#, has_two_eyes, add_other_eye),
+         query("color.spaces", "List Colour Spaces", "{}", spaces),
+         query("lumetri.presets", "List Color Grading Presets", r#"{"folder":str?}"#, list_presets),
+         spec("lumetri.applyPreset", "Apply Color Grading Preset", &[], r#"{"name":str,"clips":[id]?}"#, has_seq, apply_preset),
+@@ -410,6 +411,50 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
+     }))
+ }
+ 
++/// Whether the item is a movie with a picture for each eye, of which it shows the one it opens with.
++pub fn shows_one_eye(m: &filmcraft_project::MediaClip) -> bool {
++    m.interpret.eyes.is_none() && m.info.video.as_ref().is_some_and(|v| v.codec.starts_with(filmcraft_codecs::mp4::MV_HEVC))
++}
++
++fn two_eyed(s: &Session, p: &Value) -> Vec<ItemId> {
++    footage_targets(s, p).into_iter().filter(|i| s.project.item(*i).and_then(|i| i.as_media()).is_some_and(shows_one_eye)).collect()
++}
++
++fn has_two_eyes(s: &Session) -> std::result::Result<(), String> {
++    if two_eyed(s, &Value::Null).is_empty() { Err("select a movie with a picture for each eye".into()) } else { Ok(()) }
++}
++
++/// `clip.addOtherEye`: beside each movie with a picture for each eye an item that shows the other eye, or both side by side. The
++/// picture comes from a copy, which the media pool asks for as it opens the item.
++fn add_other_eye(s: &mut Session, p: &Value) -> Result<Value> {
++    const CMD: &str = "clip.addOtherEye";
++    let items = two_eyed(s, p);
++    if items.is_empty() {
++        return Err(bad(CMD, "no movie with a picture for each eye selected"));
++    }
++    if !s.media.converts() {
++        return Err(bad(CMD, crate::ffmpeg_bridge::NO_OTHER_EYE));
++    }
++    let both = p.get("sideBySide").and_then(Value::as_bool).unwrap_or(false);
++    let ids = s.edit(if both { "Add Both Eyes" } else { "Add Other Eye" }, |pr, st| {
++        let mut ids = Vec::new();
++        for item in items {
++            let Some(copy) = pr.duplicate_item(item) else { continue };
++            copy.name.push_str(if both { " (side by side)" } else { " (other eye)" });
++            copy.metadata.retain(|k, _| !crate::project_panel::is_freeform_key(k));
++            if let ItemKind::Media(m) = &mut copy.kind {
++                m.interpret.eyes = Some(if both { Eyes::SideBySide } else { Eyes::Other });
++                m.detach_proxy();
++                m.info = m.interpret.shown(m.info.clone());
++            }
++            ids.push(copy.id);
++        }
++        st.project_selection = ids.clone();
++        Ok(ids)
++    })?;
++    Ok(json!({"items": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
++}
++
+ /// `[num, den]` as a pixel aspect ratio FilmCraft can use ([`filmcraft_project::checked_par`]).
+ fn pixel_aspect_p(v: &Value) -> Option<(u32, u32)> {
+     let [n, d] = v.as_array()?.as_slice() else { return None };
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index ddfe8b494a6f381478e85a8cc7595ac74d6ef968..823e71dd9c77a97561c1783e47c7faeb25bc46a5 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1205,7 +1205,7 @@ pub(crate) fn import_label(paths: &[String]) -> String {
+ /// Sound without a decoder plays silent, transparency without one is opaque, a picture in its maker's own format is missing, and
+ /// of two eyes' pictures one is left out: say so instead of importing it without a word, unless FFmpeg is making a copy of it.
+ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+-    let (mut silent, mut told) = (Vec::new(), Vec::new());
++    let (mut silent, mut told, mut eyes) = (Vec::new(), Vec::new(), Vec::new());
+     for item in ids.iter().filter_map(|i| s.project.item(ItemId(*i))) {
+         let ItemKind::Media(m) = &item.kind else { continue };
+         let mut codecs: Vec<&str> = m.info.audio_streams.iter().filter_map(|a| a.undecodable()).collect();
+@@ -1221,15 +1221,14 @@ fn silent_imports(s: &mut Session, ids: &[u64]) -> Vec<String> {
+             let to = if s.media.converts() { &mut told } else { &mut silent };
+             to.push((path.clone(), format!("{}: {}", item.name, filmcraft_media::VENDOR_PICTURE)));
+         }
++        if crate::color::shows_one_eye(m) {
++            // FFmpeg or not: it gives one of the two, and never the transparency with it
++            let opaque = m.info.video.as_ref().filter(|v| v.has_alpha).map(|_| crate::ffmpeg_bridge::OPAQUE);
++            eyes.extend([crate::ffmpeg_bridge::ONE_EYE].into_iter().chain(opaque).map(|why| format!("{}: {why}", item.name)));
++        }
+     }
+     silent.retain(|(path, why)| !crate::ffmpeg_bridge::on_its_way(s, path, why.clone()));
+-    // the second picture nothing shows, FFmpeg or not
+-    let two_eyes = |item: &&filmcraft_project::ProjectItem| {
+-        let video = item.as_media().and_then(|m| m.info.video.as_ref());
+-        video.is_some_and(|v| v.codec.starts_with(filmcraft_codecs::mp4::MV_HEVC))
+-    };
+-    let one_eye = ids.iter().filter_map(|i| s.project.item(ItemId(*i))).filter(two_eyes).map(|item| format!("{}: {}", item.name, crate::ffmpeg_bridge::ONE_EYE));
+-    silent.into_iter().chain(told).map(|(_, why)| why).chain(one_eye).collect()
++    silent.into_iter().chain(told).map(|(_, why)| why).chain(eyes).collect()
+ }
+ 
+ /// What the photos among `ids` that the system decoded lack: only a camera's preview shows, say.
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 77a26fc56af1c49caa107112f1c3960929cc2800..2470bbaee49776da13b045e4c1ae5019d3ed2195 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -34,7 +34,7 @@ use filmcraft_export::intermediate::{Chroma, Config, fits};
+ use filmcraft_export::{Format, Progress, Report};
+ use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Opener, SharedReader, SharedSource, VENDOR_PICTURE};
+-use filmcraft_project::{BinId, FileStamp, ItemId, MediaRef};
++use filmcraft_project::{BinId, Eyes, FileStamp, ItemId, MediaRef};
+ use filmcraft_time::Tick;
+ 
+ use crate::media_pool::OfflineStatus;
+@@ -78,7 +78,10 @@ pub const OPAQUE: &str = "transparency in HEVC is not supported in this version,
+ pub const OPAQUE_TOO: &str = "FFmpeg doesn't read the transparency of this file either, and the picture is opaque";
+ 
+ /// What is said of a movie that has a picture for each eye. The interface translates it.
+-pub const ONE_EYE: &str = "it has a picture for each eye, and only one of the two is shown";
++pub const ONE_EYE: &str = "it has a picture for each eye, and only one of the two is shown; its menu in the Project panel adds the other";
++
++/// Why an item doesn't show the other eye, which only a copy does. The interface translates it.
++pub const NO_OTHER_EYE: &str = "FFmpeg makes the picture of the other eye, and is missing or not done yet";
+ 
+ /// What is said, after why a file can't be linked, while its copy is made. The interface translates it.
+ pub const LINK_LATER: &str = "; FFmpeg is converting it: link it again once that is done";
+@@ -130,7 +133,8 @@ const NO_COPY: &str = "the copy was not made";
+ const COPY_UNREAD: &str = "the copy can't be read";
+ const COPY_UNREADABLE: &str = "its converted copy can't be read";
+ const LINKED_FOLDER: &str = "this folder is a link, and no copy is written to it";
+-pub const FAILURES: [&str; 11] = [
++pub(crate) const EYE_UNREAD: &str = "FFmpeg can't read the other eye of this file, which takes version 7.1 or later";
++pub const FAILURES: [&str; 12] = [
+     NOT_STARTED,
+     NO_REASON,
+     NOTHING_WRITTEN,
+@@ -142,6 +146,7 @@ pub const FAILURES: [&str; 11] = [
+     COPY_UNREAD,
+     COPY_UNREADABLE,
+     LINKED_FOLDER,
++    EYE_UNREAD,
+ ];
+ 
+ /// What the interface tells about files that go through FFmpeg ([`Event::Ffmpeg`]).
+@@ -230,16 +235,33 @@ impl Bridge {
+ 
+     /// [`Self::copy_of`] the file at `path` as it is now.
+     fn copy_now(&self, path: &str) -> Option<PathBuf> {
++        self.copy_for(path, None)
++    }
++
++    /// The same for `eyes` of it.
++    pub(crate) fn copy_for(&self, path: &str, eyes: Option<Eyes>) -> Option<PathBuf> {
+         let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+-        Some(self.copy_of(&crate::doc_path::spelled_out(path), FileStamp::new(meta.len(), meta.modified().ok()?)))
++        let file = crate::doc_path::spelled_out(path);
++        let file = eyes.map_or_else(|| file.to_string(), |eyes| format!("{file}|{eyes:?}"));
++        Some(self.copy_of(&file, FileStamp::new(meta.len(), meta.modified().ok()?)))
++    }
++
++    /// What `copy` shows of the file at `path`; `None` when it isn't one of the file as it is now.
++    fn eyes_of(&self, path: &str, copy: &Path) -> Option<Option<Eyes>> {
++        [None, Some(Eyes::Other), Some(Eyes::SideBySide)].into_iter().find(|eyes| self.copy_for(path, *eyes).as_deref() == Some(copy))
+     }
+ 
+     /// Ask for a copy of the file at `path`; whether one is on its way.
+     pub(crate) fn want(&self, path: &str) -> bool {
++        self.want_eyes(path, None)
++    }
++
++    /// The same for `eyes` of it.
++    pub(crate) fn want_eyes(&self, path: &str, eyes: Option<Eyes>) -> bool {
+         if !filmcraft_media::is_movie_or_sound(Path::new(path)) {
+             return false;
+         }
+-        let Some(copy) = self.copy_now(path) else { return false };
++        let Some(copy) = self.copy_for(path, eyes) else { return false };
+         let mut asked = self.asked();
+         if let Some(on_its_way) = asked.copies.get(&copy) {
+             return *on_its_way;
+@@ -284,19 +306,14 @@ impl Bridge {
+             return opened;
+         }
+         let own = opened.as_ref().ok().filter(|_| !whole);
+-        let filled = open(&path, name, openers).and_then(|copy| Filled::new(own, copy, stamp.size, &path));
+-        match filled {
+-            Ok(src) => {
+-                // the copies go by when they were last used ([`trim`]); a clock that can't be set only changes that order
+-                let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
+-                Ok(Arc::new(src))
+-            }
+-            Err(e) => {
+-                log::warn!("{name}: its FFmpeg copy is of no use, and is dropped: {e}");
+-                let _ = std::fs::remove_file(&path);
+-                opened.map_err(|_| MediaError::Unsupported(format!("{name}: {COPY_UNREADABLE} ({e})")))
+-            }
+-        }
++        read_copy(name, &path, openers, |copy| Filled::new(own, copy, stamp.size, &path)).or_else(|e| opened.map_err(|_| e))
++    }
++
++    /// `src`, the file at `path` called `name`, with the picture of `eyes` instead of its own.
++    pub(crate) fn with_eyes(&self, name: &str, path: &str, eyes: Eyes, src: &SharedSource, openers: &[Opener]) -> filmcraft_media::Result<SharedSource> {
++        let copy = self.copy_for(path, Some(eyes)).filter(|copy| copy.is_file());
++        let copy = copy.ok_or_else(|| MediaError::Unsupported(format!("{name}: {NO_OTHER_EYE}")))?;
++        read_copy(name, &copy, openers, |made| Ok(Filled::other_eye(src, made)))
+     }
+ 
+     /// Make the folder of the copies, unless it, or the media cache it is in, is a link.
+@@ -371,15 +388,32 @@ impl Bridge {
+         self.make_folder()?;
+         let part = Part(copy.with_extension(format!("{}.part", std::process::id())));
+         let name = crate::media_pool::file_name(file);
+-        let mut missing = Missing::of(file, &name, openers)?;
++        let eyes = self.eyes_of(file, copy).ok_or(FILE_CHANGED)?;
++        let mut missing = Missing::of(file, &name, eyes.is_some(), openers)?;
+         let input = crate::doc_path::spelled_out(file);
+         // a try whose output is only looked at: what FFmpeg says of the picture, and how it went
+         let hear = |decoder, picture, seconds, heard: &mut Heard| {
+             self.run(&arguments(&input, &part.0, decoder, picture, &[], Some(seconds)), progress, heard, ignored)
+         };
+-        let (mut heard, mut decoder, mut clear) = (Heard::default(), None, false);
++        let (mut heard, mut decoder, mut clear, mut views) = (Heard::default(), None, false, None);
+         let (mut picture, sound, left) = match &mut missing {
+             Missing::Nothing => return Err(NOTHING_LACKS.into()),
++            Missing::Parts { picture, .. } if let Some(eyes) = eyes => {
++                for of in views_of(eyes) {
++                    let mut anew = Heard::default();
++                    let args = with_views(arguments(&input, &part.0, None, Picture::Lossless, &[], Some(1)), of);
++                    match self.run(&args, progress, &mut anew, ignored) {
++                        Ok(()) => (heard.picture, views) = (anew.written, Some(*of)),
++                        Err(e) if e == "cancelled" => return Err(e),
++                        Err(e) => log::info!("{name}: {of}: {e}"),
++                    }
++                    if views.is_some() {
++                        break;
++                    }
++                }
++                views.ok_or(EYE_UNREAD)?;
++                (Picture::Encode(picture.map(|lost| lost.color)), Vec::new(), Vec::new())
++            }
+             Missing::Parts { picture: lost, sound } => {
+                 let Lost { has_alpha, layer, shows, .. } = lost.unwrap_or_default();
+                 let mut tried = hear(None, Picture::Copy, 0, &mut heard);
+@@ -454,6 +488,7 @@ impl Bridge {
+         let write = |settled: Option<Matrix>| {
+             let args = |picture| {
+                 let args = arguments(&input, &part.0, decoder, picture, &sound, None);
++                let args = if let Some(views) = views { with_views(args, views) } else { args };
+                 if let Some(matrix) = settled { with_one_matrix(args, matrix) } else { args }
+             };
+             if let (Some(deep), Picture::Encode(color)) = (deep.filter(|d| d.fits), picture) {
+@@ -504,7 +539,7 @@ impl Bridge {
+         let told = [(lacks.eight_bit, EIGHT_BIT), (lacks.milliseconds.is_some(), CUT_SHORT)];
+         let warnings = told.into_iter().filter(|(lacks, _)| *lacks).map(|(_, what)| what.to_string()).collect();
+         drop(made);
+-        if self.copy_now(file).as_deref() != Some(copy) {
++        if self.eyes_of(file, copy).is_none() {
+             return Err(FILE_CHANGED.into());
+         }
+         lacks.note(copy)?;
+@@ -778,7 +813,8 @@ struct Lost {
+ }
+ 
+ impl Missing {
+-    fn of(file: &str, name: &str, openers: &[Opener]) -> Result<Missing, String> {
++    /// `eyes`: a picture that is there is not all of it.
++    fn of(file: &str, name: &str, eyes: bool, openers: &[Opener]) -> Result<Missing, String> {
+         let src = match open(Path::new(file), name, openers).and_then(with_its_picture) {
+             Ok(src) => src,
+             Err(MediaError::Unsupported(_)) => return Ok(Missing::Whole),
+@@ -786,8 +822,8 @@ impl Missing {
+         };
+         let (layer, shows) = (opaque_here(src.info()), no_picture(&*src).map_err(|e| e.to_string())?.is_none());
+         let lost = |v: &filmcraft_media::VideoStreamInfo| Lost { color: v.color, has_alpha: v.has_alpha, layer, shows, pictures: src.pictures() };
+-        let picture = src.info().video.as_ref().filter(|_| layer || !shows).map(lost);
+-        let sound = silent(src.info()).into_iter().map(|i| src.sound_in_file(i)).collect::<Vec<_>>();
++        let picture = src.info().video.as_ref().filter(|_| eyes || layer || !shows).map(lost);
++        let sound = silent(src.info()).into_iter().filter(|_| !eyes).map(|i| src.sound_in_file(i)).collect::<Vec<_>>();
+         Ok(if picture.is_none() && sound.is_empty() { Missing::Nothing } else { Missing::Parts { picture, sound } })
+     }
+ 
+@@ -882,6 +918,27 @@ fn shows_a_picture(src: &dyn MediaSource) -> bool {
+     src.info().has_video() && [Tick::ZERO, middle].into_iter().any(|t| src.video_frame(FrameRequest::full(t)).is_ok())
+ }
+ 
++/// What `filled` makes of the copy at `path`, for the file called `name`. One of no use is dropped.
++fn read_copy(
++    name: &str,
++    path: &Path,
++    openers: &[Opener],
++    filled: impl FnOnce(SharedSource) -> filmcraft_media::Result<Filled>,
++) -> filmcraft_media::Result<SharedSource> {
++    match open(path, name, openers).and_then(filled) {
++        Ok(src) => {
++            // the copies go by when they were last used ([`trim`]); a clock that can't be set only changes that order
++            let _ = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(SystemTime::now()));
++            Ok(Arc::new(src))
++        }
++        Err(e) => {
++            log::warn!("{name}: its FFmpeg copy is of no use, and is dropped: {e}");
++            let _ = std::fs::remove_file(path);
++            Err(MediaError::Unsupported(format!("{name}: {COPY_UNREADABLE} ({e})")))
++        }
++    }
++}
++
+ /// Open the file at `path` under the name `name`: as the media pool opens files, without a copy standing in.
+ fn open(path: &Path, name: &str, openers: &[Opener]) -> filmcraft_media::Result<SharedSource> {
+     let reader = reader(path).map_err(|e| MediaError::Io(e.to_string()))?;
+@@ -981,6 +1038,28 @@ fn with_one_matrix(mut args: Vec<OsString>, matrix: Matrix) -> Vec<OsString> {
+     args
+ }
+ 
++/// The filters of FFmpeg that give `eyes`, in the order to try them: not every file says which of its pictures is the left one's.
++/// The first is the one that opens here.
++fn views_of(eyes: Eyes) -> &'static [&'static str] {
++    match eyes {
++        Eyes::Other => &["[0:v:0:vidx:1]null"],
++        Eyes::SideBySide => &["[0:v:0:vpos:left][0:v:0:vpos:right]hstack", "[0:v:0:vidx:0][0:v:0:vidx:1]hstack"],
++    }
++}
++
++/// `args`, with the picture `views` give instead of the file's first.
++pub(crate) fn with_views(mut args: Vec<OsString>, views: &str) -> Vec<OsString> {
++    let mut graph = OsString::from(views);
++    if let Some(at) = args.iter().position(|a| a == "-vf") {
++        graph.push(",");
++        graph.push(args.drain(at..at + 2).next_back().unwrap_or_default());
++    }
++    if let Some(at) = args.iter().position(|a| a == "0:V:0?") {
++        args.splice(at - 1..=at, ["-filter_complex".into(), graph]);
++    }
++    args
++}
++
+ /// FFmpeg's arguments to write what `picture` says of `file`, a full path, and its audio streams `sound` (as 24-bit PCM) to `out`,
+ /// the first `seconds` only if given.
+ /// `decoder`: the one that reads its picture, if not FFmpeg's own choice.
+@@ -1134,22 +1213,23 @@ struct Filled {
+     sound: Vec<usize>,
+ }
+ 
++/// `v`, the picture of an original, as `copy` has it, in the depth it was read in.
++fn as_copied(v: &mut filmcraft_media::VideoStreamInfo, copy: &filmcraft_media::VideoStreamInfo) {
++    let depth = copy.pixel_format.split(' ').find(|word| word.ends_with("-bit")).unwrap_or("8-bit");
++    v.codec = format!("{} ({depth} copy)", v.codec.trim_end_matches(" (unsupported)"));
++    v.pixel_format.clone_from(&copy.pixel_format);
++    v.has_alpha = copy.has_alpha;
++    if copy.codec == Format::Intermediate.label() {
++        v.color = copy.color;
++    }
++}
++
+ impl Filled {
+     /// `copy` is the file at `path`, for an original of `size` bytes.
+     fn new(original: Option<&SharedSource>, copy: SharedSource, size: u64, path: &Path) -> filmcraft_media::Result<Self> {
+         let made = copy.info();
+         let own = |v: &filmcraft_media::VideoStreamInfo| v.codec == Format::Intermediate.label();
+-        // the copy's picture as the original's, in the depth it was read in
+-        let converted = |v: &mut filmcraft_media::VideoStreamInfo| {
+-            let Some(copy) = &made.video else { return };
+-            let depth = copy.pixel_format.split(' ').find(|word| word.ends_with("-bit")).unwrap_or("8-bit");
+-            v.codec = format!("{} ({depth} copy)", v.codec.trim_end_matches(" (unsupported)"));
+-            v.pixel_format.clone_from(&copy.pixel_format);
+-            v.has_alpha = copy.has_alpha;
+-            if own(copy) {
+-                v.color = copy.color;
+-            }
+-        };
++        let converted = |v: &mut filmcraft_media::VideoStreamInfo| made.video.iter().for_each(|copy| as_copied(v, copy));
+         let Some(original) = original else {
+             let mut info = made.clone();
+             info.container = "FFmpeg copy".into();
+@@ -1184,6 +1264,16 @@ impl Filled {
+         Ok(Self { info, original: Some(original.clone()), picture, sound, copy })
+     }
+ 
++    /// `src` with the picture of another eye, or of both, which is `copy`.
++    fn other_eye(src: &SharedSource, copy: SharedSource) -> Self {
++        let mut info = src.info().clone();
++        if let Some((v, made)) = info.video.as_mut().zip(copy.info().video.as_ref()) {
++            as_copied(v, made);
++            (v.width, v.height) = (made.width, made.height);
++        }
++        Self { info, original: Some(src.clone()), picture: true, sound: Vec::new(), copy }
++    }
++
+     fn pictures(&self) -> &SharedSource {
+         self.original.as_ref().filter(|_| !self.picture).unwrap_or(&self.copy)
+     }
+@@ -1331,7 +1421,7 @@ fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+     }
+     // whatever project is open now
+     let files = crate::media_watch::media_files(&s.project, &s.media);
+-    let of_this = files.into_iter().filter(|(_, file)| bridge.copy_now(file).as_ref() == Some(&done.copy));
++    let of_this = files.into_iter().filter(|(_, file)| bridge.eyes_of(file, &done.copy).is_some());
+     s.read_again(of_this.filter_map(|(path, file)| Some((path, s.services.file_stamp(&file).ok()??))).collect());
+     let lacks = import(s, imports);
+     let had = Lacks::of(&done.copy);
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index fd8fe745f45d78e60619b072ad8010344c33c5be..aadceed47add2d2c5d6fc4a1ebc70a1ef839059a 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -7,13 +7,13 @@ use filmcraft_color::{ColorInfo, Range, Transfer};
+ use filmcraft_export::intermediate::{Chroma, Config};
+ use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource, SharedReader, SharedSource};
+-use filmcraft_project::{FileStamp, ItemId, TrackKind};
++use filmcraft_project::{Eyes, FileStamp, ItemId, TrackKind};
+ use filmcraft_time::{FrameRate, Tick, TimeRange};
+ use serde_json::json;
+ 
+ use crate::ffmpeg_bridge::{
+-    Bridge, DAMAGED, Deep, Heard, NO_DECODER, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, ONE_EYE, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms, exr_reader,
+-    no_picture, ours, poll, same_picture, trim,
++    Bridge, DAMAGED, Deep, EYE_UNREAD, Heard, NO_DECODER, NO_OTHER_EYE, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, ONE_EYE, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms, exr_reader,
++    no_picture, ours, poll, same_picture, trim, with_views,
+ };
+ use crate::media_test_util::tmp_dir;
+ use crate::{Event, Session};
+@@ -762,7 +762,7 @@ impl MediaSource for StandIn {
+     }
+     fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
+         match self.1.name.as_str() {
+-            "stand-in opaque.mov" | "stand-in opaque refused.mov" => Ok(Arc::new(VideoFrame::rgba8(2, 2, vec![255; 16]))),
++            "stand-in opaque.mov" | "stand-in opaque refused.mov" | "stand-in two eyes, shown.mov" => Ok(Arc::new(VideoFrame::rgba8(2, 2, vec![255; 16]))),
+             "stand-in damaged.mov" if req.time > Tick::ZERO => self.0.video_frame(req),
+             "stand-in not taken.mov" => Err(MediaError::Decode(format!("decode error: {}4:4:4", filmcraft_codecs::NOT_TAKEN))),
+             _ => Err(MediaError::Decode("ProcessInput failed (0xC00D3E8C)".into())),
+@@ -903,13 +903,92 @@ fn transparency_the_system_leaves_out_is_read_from_a_copy() {
+ fn a_picture_for_each_eye_is_told() {
+     let Some(rig) = Rig::new("ffmpeg-two-eyes") else { return };
+     filmcraft_codecs::register_reader_opener(StandIn::open);
+-    let path = rig.make("stand-in two eyes.mov", "25", 1, &["-c:v", "mjpeg", "-c:a", "pcm_s16le"]);
++    let [path, clear] = ["stand-in two eyes.mov", "stand-in two eyes, opaque.mov"].map(|name| rig.make(name, "25", 1, &["-c:v", "mjpeg", "-c:a", "pcm_s16le"]));
+     for mut s in [Session::default(), rig.session()] {
+         let r = s.execute("file.import", json!({"paths": [path]})).unwrap();
+         assert_eq!((&r["errors"], notices(&mut s)), (&json!([format!("stand-in two eyes.mov: {ONE_EYE}")]), vec![]));
++        // one that is transparent as well shows without that
++        let r = s.execute("file.import", json!({"paths": [clear]})).unwrap();
++        let name = "stand-in two eyes, opaque.mov";
++        assert_eq!((&r["errors"], notices(&mut s)), (&json!([format!("{name}: {ONE_EYE}"), format!("{name}: {OPAQUE}")]), vec![]));
+     }
+ }
+ 
++/// The other eye, and both side by side, are items of their own that show copies: kept in the project, made anew when they are gone,
++/// and nothing to the item they came from.
++#[test]
++fn the_other_eye_is_an_item_of_its_own() {
++    let Some(rig) = Rig::new("ffmpeg-other-eye") else { return };
++    filmcraft_codecs::register_reader_opener(StandIn::open);
++    let path = rig.make("stand-in opaque.mov", "25", 1, &["-c:v", "mjpeg", "-c:a", "pcm_s16le"]);
++    let two = rig.dir.join("stand-in two eyes, shown.mov").to_string_lossy().into_owned();
++    std::fs::rename(path, &two).unwrap();
++    // of a picture that isn't for two eyes this FFmpeg gives none: these stand in for what it makes of one
++    let copies = Bridge::new(rig.ffmpeg.clone(), rig.cache());
++    let place = |eyes| copies.copy_for(&two, Some(eyes)).unwrap();
++    let make = |eyes, size: &str| {
++        let made = rig.make("made.mkv", "25", 1, &["-map", "0:v", "-s", size, "-c:v", "mjpeg"]);
++        std::fs::create_dir_all(rig.cache()).unwrap();
++        std::fs::rename(made, place(eyes)).unwrap();
++    };
++    make(Eyes::Other, "320x180");
++    make(Eyes::SideBySide, "640x180");
++
++    let mut s = Session::default();
++    s.execute("file.import", json!({"paths": [two]})).unwrap();
++    let without = s.execute("clip.addOtherEye", json!({"items": [only_item(&s).0]})).unwrap_err().to_string();
++    assert!(without.contains(NO_OTHER_EYE), "{without}");
++    let mut s = rig.session();
++    s.execute("file.import", json!({"paths": [two]})).unwrap();
++    let first = only_item(&s);
++    let mut add = |both: bool| ItemId(s.execute("clip.addOtherEye", json!({"items": [first.0], "sideBySide": both})).unwrap()["items"][0].as_u64().unwrap());
++    let (other, both) = (add(false), add(true));
++    assert!(s.execute("clip.addOtherEye", json!({"items": [other.0]})).is_err(), "it shows the other already");
++    let shows = |s: &Session, item| {
++        let src = source(s, item);
++        let frame = src.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++        let info = &s.project.item(item).unwrap().as_media().unwrap().info;
++        assert!(src.info().has_audio() && info.duration == src.info().duration);
++        assert_eq!(info.video.as_ref().unwrap().width, src.info().video.as_ref().unwrap().width);
++        (frame.width, src.info().video.as_ref().unwrap().codec.clone())
++    };
++    let all = |s: &Session| [first, other, both].map(|item| shows(s, item));
++    let want = [(2, "MV-HEVC".to_string()), (320, "MV-HEVC (8-bit copy)".into()), (640, "MV-HEVC (8-bit copy)".into())];
++    assert_eq!(all(&s), want);
++    let project = rig.dir.join("eyes.fcproj").to_string_lossy().into_owned();
++    s.execute("file.saveAs", json!({"path": project})).unwrap();
++    let mut s = rig.session();
++    s.execute("file.open", json!({"path": project})).unwrap();
++    assert_eq!(all(&s), want);
++
++    // a copy that is gone is made anew, and it says why where FFmpeg can't
++    std::fs::remove_file(place(Eyes::Other)).unwrap();
++    let mut s = rig.session();
++    s.execute("file.open", json!({"path": project})).unwrap();
++    let _ = source(&s, other);
++    assert!(s.media.offline_status(other).unwrap().error.contains(NO_OTHER_EYE));
++    run_jobs(&mut s);
++    assert_eq!(toasts(&mut s), [format!("stand-in two eyes, shown.mov: {EYE_UNREAD}")]);
++    assert_eq!([first, both].map(|item| shows(&s, item).0), [2, 640]);
++    // one that lands meanwhile shows
++    make(Eyes::Other, "320x180");
++    let mut s = rig.session();
++    s.execute("file.open", json!({"path": project})).unwrap();
++    assert_eq!(all(&s), want);
++}
++
++/// FFmpeg is asked for the views in its filters, which a picture's other filters go on from.
++#[test]
++fn arguments_for_the_eyes() {
++    let of = |picture, sound: &[usize]| strings(&with_views(arguments("/a.mov", Path::new("out"), None, picture, sound, None), "[0:v:0:vidx:1]null"));
++    let plain = |picture| strings(&arguments("/a.mov", Path::new("out"), None, picture, &[], None));
++    assert_eq!(after(&of(Picture::Lossless, &[]), "-filter_complex"), ["[0:v:0:vidx:1]null"]);
++    let (args, before) = (of(Picture::Encode(None), &[]), plain(Picture::Encode(None)));
++    assert_eq!(after(&args, "-filter_complex"), [format!("[0:v:0:vidx:1]null,{}", after(&before, "-vf")[0])]);
++    assert!(after(&args, "-vf").is_empty() && after(&args, "-map").is_empty(), "{args:?}");
++    assert_eq!(after(&args, "-c:v"), after(&before, "-c:v"));
++}
++
+ /// Of a layer it can't read FFmpeg makes a picture that is transparent all over.
+ #[test]
+ fn transparency_with_errors_is_not_believed() {
+diff --git a/crates/engine/src/media_pool.rs b/crates/engine/src/media_pool.rs
+index 1ef2d2ad7090fca6859ad0c314d58f8e13017164..3f98ec7e67cec649489b7848a01571257aba9c97 100644
+--- a/crates/engine/src/media_pool.rs
++++ b/crates/engine/src/media_pool.rs
+@@ -48,7 +48,7 @@ use filmcraft_project::{FileRecord, FileStamp, ItemId, MediaClip, MediaRef, Proj
+ use filmcraft_render::offline::OfflineReason;
+ 
+ use crate::Services;
+-use crate::ffmpeg_bridge::{Bridge, no_picture, opaque_here, with_its_picture};
++use crate::ffmpeg_bridge::{Bridge, NO_OTHER_EYE, no_picture, opaque_here, with_its_picture};
+ 
+ /// Why an item renders the offline slate, as last seen by the pool.
+ #[derive(Clone, Debug, PartialEq)]
+@@ -399,11 +399,6 @@ pub fn image_sequence_frames(first: &str, services: &dyn Services) -> Result<Vec
+     }
+ }
+ 
+-/// `src` for media `m`: a sound alone doesn't stand in for a picture that a copy showed, made where there was an FFmpeg.
+-fn of_media(m: &MediaClip, src: SharedSource) -> Result<SharedSource, MediaError> {
+-    if m.info.has_video() { with_its_picture(src) } else { Ok(src) }
+-}
+-
+ pub(crate) fn file_name(path: &str) -> String {
+     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+ }
+@@ -931,7 +926,7 @@ impl MediaPool {
+                     Err(e) => {
+                         log::warn!("media offline: {path}: {e}");
+                         if let (MediaError::Unsupported(_), Some(bridge), Ok(file)) = (&e, self.bridge(), self.follow(path)) {
+-                            bridge.want(&file);
++                            bridge.want_eyes(&file, m.interpret.eyes);
+                         }
+                         let reason = if matches!(e, MediaError::Offline(_)) { OfflineReason::Missing } else { OfflineReason::Unreadable };
+                         (
+@@ -952,10 +947,20 @@ impl MediaPool {
+         if m.info.kind == filmcraft_media::MediaKind::ImageSequence {
+             open_image_sequence(file, services, sequence_rate(m), name)
+         } else {
+-            self.open_file(file, services).and_then(|src| of_media(m, src))
++            self.open_file(file, services).and_then(|src| self.of_media(m, file, src))
+         }
+     }
+ 
++    /// `src`, the file at `file`, for media `m`: a sound alone doesn't stand in for a picture that a copy showed, made where there
++    /// was an FFmpeg, and one eye not for another.
++    fn of_media(&self, m: &MediaClip, file: &str, src: SharedSource) -> Result<SharedSource, MediaError> {
++        let src = if m.info.has_video() { with_its_picture(src)? } else { src };
++        let Some(eyes) = m.interpret.eyes else { return Ok(src) };
++        let name = file_name(file);
++        let bridge = self.bridge().ok_or_else(|| MediaError::Unsupported(format!("{name}: {NO_OTHER_EYE}")))?;
++        bridge.with_eyes(&name, file, eyes, &src, &self.openers.read().unwrap_or_else(PoisonError::into_inner))
++    }
++
+     /// [`Self::open_media_file`], and what the opened source reads ([`Input::record`]): the file
+     /// opened by the opener its kind needs, as the pool opens it, so a sequence stays a sequence
+     /// at its rate. An image sequence reads each frame's file as it is shown, so what it reads is a
+@@ -979,7 +984,7 @@ impl MediaPool {
+             return Ok((image_sequence_source(file, services, sequence_rate(m), name, Some(first))?, record));
+         }
+         let (src, record) = self.open_file_recorded(file, services, identify)?;
+-        Ok((of_media(m, src)?, record))
++        Ok((self.of_media(m, file, src)?, record))
+     }
+ 
+     /// The last change any item's source saw. A job takes it with its copy of the project: what the
+@@ -1036,7 +1041,7 @@ impl MediaPool {
+         // read before the file opens, as [`Self::open_copy`] does
+         let seen = self.generation_as_of(item, as_of);
+         let file = self.follow_media(path).ok()?;
+-        let src = self.open_within(&file, services.reader(&file)?.ok()?, 0).and_then(|src| of_media(m, src)).ok()?;
++        let src = self.open_within(&file, services.reader(&file)?.ok()?, 0).and_then(|src| self.of_media(m, &file, src)).ok()?;
+         let (source, state, _) = self.unsupported_as_slate(item, path, src);
+         state.bound.store(seen, Ordering::Relaxed);
+         Some(OwnCopy { source, state })
+diff --git a/crates/engine/src/media_watch.rs b/crates/engine/src/media_watch.rs
+index da64d961beb71acddc19a53c1f333a74471fd9ab..345cb5be76cbf2666b38912d2cf7979954b77c52 100644
+--- a/crates/engine/src/media_watch.rs
++++ b/crates/engine/src/media_watch.rs
+@@ -400,7 +400,7 @@ impl Session {
+             let Some(m) = it.as_media().filter(|m| !m.offline) else { continue };
+             let MediaRef::File { path } = &m.media else { continue };
+             let Some(stamp) = changed.get(path) else { continue };
+-            if failed.contains(path) {
++            if failed.contains(&(path, m.interpret.eyes)) {
+                 continue;
+             }
+             let Ok(file) = self.media.follow(path) else { continue };
+@@ -418,7 +418,7 @@ impl Session {
+                     fresh.push((*id, path.clone(), info, record, src));
+                 }
+                 Err(_) => {
+-                    failed.insert(path.clone());
++                    failed.insert((path, m.interpret.eyes));
+                     reads.insert(path.clone(), FileRecord { file: crate::doc_path::spelled_out(&file), stamp: Some(*stamp), identity: None });
+                 }
+             }
+diff --git a/crates/engine/src/project_manager.rs b/crates/engine/src/project_manager.rs
+index 687465f9999e829cd1d0bbc0edadaaaba8292ba8..34294910b5b617ebd116c53d43e262ba7c55cccc 100644
+--- a/crates/engine/src/project_manager.rs
++++ b/crates/engine/src/project_manager.rs
+@@ -379,6 +379,8 @@ fn execute(
+                 let info = filmcraft_media::open_bytes(&fname, b.into(), &openers).map_err(|e| format!("{}: {e}", w.out))?.info().clone();
+                 if let Some(mm) = proj.item_mut(w.item).and_then(|i| i.as_media_mut()) {
+                     mm.info = info;
++                    // the new file has the eyes the item shows, and no others
++                    mm.interpret.eyes = None;
+                     mm.detach_proxy();
+                 }
+             }
+diff --git a/crates/engine/src/relink.rs b/crates/engine/src/relink.rs
+index e6616850ebf3506a30e84c14f8b4ecf4b6807f87..73ae57316011b325f87f0327fd7a9671fbafdfab 100644
+--- a/crates/engine/src/relink.rs
++++ b/crates/engine/src/relink.rs
+@@ -484,7 +484,7 @@ fn apply(s: &mut Session, plans: Vec<Plan>, align_timecode: bool, confirmed_item
+                     // timecode in its own file's frames (an EDL item's are at the list's rate)
+                     shift = info.frame_rate().tick_of(b) - rate.tick_of(a);
+                 }
+-                m.info = info.clone();
++                m.info = m.interpret.shown(info.clone());
+             }
+             proj.shift_media_time(p.item, shift);
+             for item in proj.items.values_mut() {
+diff --git a/crates/project/src/item.rs b/crates/project/src/item.rs
+index 99ec6b334ea25a2bb08b3e51c93caa5fb00bd14a..2731cd091c979cd1bea549f789a9817b1b357e42 100644
+--- a/crates/project/src/item.rs
++++ b/crates/project/src/item.rs
+@@ -37,6 +37,28 @@ pub struct Interpretation {
+     /// settings, which are only kept for a project saved elsewhere. None = as the file says.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub raw: Option<filmcraft_media::raw::RawSettings>,
++    /// Of a movie with a picture for each eye, what is shown instead of the eye it opens with, which is what None shows.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub eyes: Option<Eyes>,
++}
++
++impl Interpretation {
++    /// `info`, a file's own, for what is shown of it.
++    pub fn shown(&self, mut info: MediaInfo) -> MediaInfo {
++        if let (Some(Eyes::SideBySide), Some(v)) = (self.eyes, info.video.as_mut()) {
++            v.width *= 2;
++        }
++        info
++    }
++}
++
++/// See [`Interpretation::eyes`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++pub enum Eyes {
++    /// The other eye.
++    Other,
++    /// Both, the left one at the left.
++    SideBySide,
+ }
+ 
+ /// Modify ▸ Audio Channels: the clip channel format and, per audio clip, the source channels it
+diff --git a/crates/project/src/lib.rs b/crates/project/src/lib.rs
+index 5b32a2e67a572b4374b1f2e3660851252923a3a3..4950a2c6d34e8a37c0ca6565901f8060abe53dda 100644
+--- a/crates/project/src/lib.rs
++++ b/crates/project/src/lib.rs
+@@ -69,7 +69,7 @@ mod track;
+ mod view;
+ 
+ pub use item::{
+-    AudioChannelMap, Bin, BinEntry, FREEFORM_STACK, FileRecord, FileStamp, Interpretation, ItemKind, MediaClip, MediaContent, MediaIdentity, MediaRef,
++    AudioChannelMap, Bin, BinEntry, Eyes, FREEFORM_STACK, FileRecord, FileStamp, Interpretation, ItemKind, MediaClip, MediaContent, MediaIdentity, MediaRef,
+     ProjectItem,
+ };
+ pub use label::Label;
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index d7456c0dc67493574309ee14ea3d89aba6a87dbd..7c8da3c5b38dcfac7fccfda54bdd35bd768488b2 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -55,6 +55,7 @@ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+         ffmpeg_bridge::OPAQUE,
+         ffmpeg_bridge::OPAQUE_TOO,
+         ffmpeg_bridge::ONE_EYE,
++        ffmpeg_bridge::NO_OTHER_EYE,
+         ffmpeg_bridge::UNDECODABLE,
+         ffmpeg_bridge::LINK_LATER,
+     ];
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 688d12e09abbe82dfd2c9d20f811783c2be8c470..ece3d02359e7a321487d041235e61eb352c7adc0 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5066,7 +5066,12 @@
+ 	Only {read} of its {all} sound tracks could be read.	소리 트랙 {all}개 중 {read}개만 가져왔습니다.
+ 	Only {read} of its {all} seconds could be read, and the file may be damaged.	전체 {all}초 중 {read}초만 읽었습니다. 파일이 손상되었을 수 있습니다.
+ 	none of its picture can be decoded, and the file may be damaged	그림을 한 장도 풀지 못했습니다. 파일이 손상되었을 수 있습니다
+-	it has a picture for each eye, and only one of the two is shown	두 눈용 영상이라 한쪽 눈의 그림만 보입니다
++	it has a picture for each eye, and only one of the two is shown; its menu in the Project panel adds the other	두 눈용 영상이라 한쪽 눈의 그림만 보입니다. 다른 쪽 눈은 프로젝트 패널에서 이 항목을 오른쪽 클릭해 더할 수 있습니다
++	FFmpeg makes the picture of the other eye, and is missing or not done yet	다른 쪽 눈의 그림은 FFmpeg로 만드는데, FFmpeg가 없거나 아직 만드는 중입니다
++	FFmpeg can't read the other eye of this file, which takes version 7.1 or later	FFmpeg가 이 파일의 다른 쪽 눈을 읽지 못했습니다. FFmpeg 7.1 이상이 필요합니다
++	Add Other Eye	다른 쪽 눈을 새 항목으로 추가
++	Add Both Eyes Side by Side	두 눈을 나란히 새 항목으로 추가
++	Add Both Eyes	두 눈을 나란히 새 항목으로 추가
+ 	its picture is read from a copy with 8 bits per channel and no transparency	그림을 채널당 8비트이고 투명도가 없는 사본으로 읽습니다
+ 	none of its sound can be read	소리를 읽지 못했습니다
+ 	only {read} of its {all} sound tracks can be read	소리 트랙 {all}개 중 {read}개만 가져왔습니다
+diff --git a/crates/ui-egui/src/panels/project_views.rs b/crates/ui-egui/src/panels/project_views.rs
+index ca414ff1306a1797c905e594f092c185f9dcd68e..a5ed65cac98ee08d1b5d35693a60e955e536a6ba 100644
+--- a/crates/ui-egui/src/panels/project_views.rs
++++ b/crates/ui-egui/src/panels/project_views.rs
+@@ -493,6 +493,11 @@ pub(crate) fn item_nodes(app: &FilmcraftApp, id: ItemId, targets: &[u64]) -> Vec
+         // The menu acts on what it was opened on, selected or not (a subclip stands for its master clip).
+         nodes.push(on_items(targets, "clip.interpretFootage", json!({"items": targets}), "Interpret Footage…", k("interpretFootage")));
+     }
++    if matches!(&kind, ItemKind::Media(m) if filmcraft_engine::color::shows_one_eye(m)) {
++        let eyes = |both| json!({"items": targets, "sideBySide": both});
++        nodes.push(on_items(targets, "clip.addOtherEye", eyes(false), "Add Other Eye", k("addOtherEye")));
++        nodes.push(on_items(targets, "clip.addOtherEye", eyes(true), "Add Both Eyes Side by Side", k("addBothEyes")));
++    }
+     match kind {
+         ItemKind::Media(_) => nodes.push(on_items(&one, "clip.makeSubclip", json!({}), "Make Subclip…", k("makeSubclip"))),
+         ItemKind::Subclip { .. } => {

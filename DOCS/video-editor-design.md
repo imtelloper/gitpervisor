@@ -141,7 +141,7 @@ Ctrl+W(탭 닫기) 등 전역 단축키와 충돌하지 않고, 맨 키(Space/�
 | 플랫폼 | 공급원 (릴리스 태그·sha256 고정) | 형식 | 비고 |
 |---|---|---|---|
 | Windows x64 | gyan.dev essentials (ffmpeg+ffprobe 포함, ~40MB) | zip | sha256 공표됨 |
-| Linux x64/arm64 | BtbN FFmpeg-Builds 또는 johnvansickle static | tar.xz | TarXz는 시스템 tar 경유(acquire.rs:817 기존 경로) |
+| Linux x64/arm64 | martin-riedl.de (macOS 와 같음) | zip | 2026-12-26 johnvansickle 7.0.2(tar.xz)에서 바꿈 — 까닭은 `video.rs` 의 `ffmpeg_spec` 주석 |
 | macOS x64/arm64 | martin-riedl.de (ffmpeg·ffprobe 분리 zip) | zip | **공급망 최약체 — sha256 핀 필수** |
 | Windows arm64 | 관리 설치 미지원 — PATH/명시 경로만 | — | 공식 빌드가 사실상 없음 |
 

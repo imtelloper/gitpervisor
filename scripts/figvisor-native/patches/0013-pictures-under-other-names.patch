@@ -1,0 +1,222 @@
+Figvisor patch 0013 — photos under another format's name open off the window's thread.
+Base: 8484515 + 0001-0012. Apply with git apply.
+Why: a HEIC photo named .jpg or a raw one named .tif stopped the window while it opened, and raw photos of Sony's
+DSC-F828 and DSLR-A100 were refused.
+- crates/engine/src/cmd/create.rs: the first 64 bytes decide, not the name.
+- crates/format/src/{raw,system_picture}.rs: a TIFF whose first list names a camera and tells the place of no
+  picture is a raw photo. The extension dcr.
+- vendor/os-still: a color TIFF that kept Leaf's information is not taken for a raw photo.
+
+diff --git a/crates/engine/src/cmd/create.rs b/crates/engine/src/cmd/create.rs
+index 5cdc1ed06..5881f0194 100644
+--- a/crates/engine/src/cmd/create.rs
++++ b/crates/engine/src/cmd/create.rs
+@@ -690,13 +690,30 @@ pub fn image_to_place(bytes: Vec<u8>) -> std::result::Result<figcraft_doc::Image
+ }
+ 
+ /// The files `params` names (`path`, or that of each of `files`) that the operating system opens
+-/// for us (Figvisor patch 0008): HEIC, AVIF and camera raw photos.
++/// for us (Figvisor patch 0008): HEIC, AVIF and camera raw photos, also under the name of another
++/// picture.
+ fn system_pictures(params: &Value) -> impl Iterator<Item = &str> {
+     let files = params["files"].as_array().into_iter().flatten();
+-    std::iter::once(params)
+-        .chain(files)
+-        .filter_map(|f| f["path"].as_str())
+-        .filter(|p| std::path::Path::new(p).extension().and_then(|e| e.to_str()).is_some_and(figcraft_format::system_picture::is_extension))
++    std::iter::once(params).chain(files).filter_map(|f| f["path"].as_str()).filter(|p| {
++        let named = |test: fn(&str) -> bool| std::path::Path::new(p).extension().and_then(|e| e.to_str()).is_some_and(test);
++        named(figcraft_format::system_picture::is_extension) || (named(is_other_picture) && starts_as_system_picture(p))
++    })
++}
++
++/// The extensions a HEIC photo (`.jpg`, as some phones and chat apps hand it over) or a camera raw
++/// file (`.tif`) also comes under.
++fn is_other_picture(ext: &str) -> bool {
++    ["jpg", "jpeg", "png", "webp", "tif", "tiff"].iter().any(|e| e.eq_ignore_ascii_case(ext))
++}
++
++fn starts_as_system_picture(path: &str) -> bool {
++    use crate::file_access::{metadata, open};
++    use std::io::Read as _;
++    let mut start = Vec::new();
++    // Opening a pipe waits for whoever writes it.
++    metadata(path).is_ok_and(|m| m.is_file())
++        && open(path).is_ok_and(|file| file.take(64).read_to_end(&mut start).is_ok())
++        && figcraft_format::system_picture::is_start(&start)
+ }
+ 
+ /// Whether the command `params` are for opens a picture that can take a second or more: a window
+diff --git a/crates/engine/src/system_picture_tests.rs b/crates/engine/src/system_picture_tests.rs
+index f41c61353..517e4b9af 100644
+--- a/crates/engine/src/system_picture_tests.rs
++++ b/crates/engine/src/system_picture_tests.rs
+@@ -112,6 +112,17 @@ fn photos_the_system_opens_are_told_by_their_path_and_open_ahead() {
+         assert!(!opens_slowly(&params), "{params}");
+     }
+     let dir = Folder::new("ahead");
++    // Told by its first bytes under the name of another picture, and only there.
++    let heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".as_slice();
++    for (name, bytes, slow) in [
++        ("a.JPG", heic, true),
++        ("a.tif", b"II*\0\x08\0\0\0IIIICwaR", true),
++        ("b.tif", b"II*\0\x08\0\0\0\0\0\0\0\0\0\0\0", false),
++        ("b.jpg", b"\xff\xd8\xff\xe0", false),
++        ("a.figcraft", heic, false),
++    ] {
++        assert_eq!(opens_slowly(&json!({"path": dir.file(name, bytes)})), slow, "{name}");
++    }
+     let file = raw_with_preview(48, 32);
+     let raw = dir.file("Ahead.arw", &file);
+     let waits = || figcraft_format::system_picture::waits(&figcraft_format::image_hash(&file));
+diff --git a/crates/format/src/codec_free_tests.rs b/crates/format/src/codec_free_tests.rs
+index 84674c982..859dead66 100644
+--- a/crates/format/src/codec_free_tests.rs
++++ b/crates/format/src/codec_free_tests.rs
+@@ -50,13 +50,16 @@ const JXL_BOX: &[u8] = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl "
+ const DNG: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\xc6\x01\0\x04\0\0\0\x01\x04\0\0\0\0\0\0";
+ /// A sensor mosaic in an otherwise plain TIFF: IFD0 with `PhotometricInterpretation` CFA.
+ const CFA_TIFF: &[u8] = b"MM\0*\0\0\0\x08\0\x01\x01\x06\0\x03\0\0\0\x01\x80\x23\0\0\0\0\0\0";
+-const RAW_SIGNATURES: [&[u8]; 6] = [
++/// The first list of a Sony DSC-F828 file: the camera's name, and no place of a picture.
++const NO_PICTURE_TIFF: &[u8] = b"II*\0\x08\0\0\0\x01\0\x0f\x01\x02\0\x05\0\0\0\x1a\0\0\0\0\0\0\0SONY\0";
++const RAW_SIGNATURES: [&[u8]; 7] = [
+     b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\0\0\0\x08free",
+     b"FUJIFILMCCD-RAW 0201FF383501",
+     b"IIRO\x08\0\0\0\0\0\0\0",
+     b"IIU\0\x18\0\0\0\x88\xe7\x74\xd8",
+     b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0",
+     b"II\x1a\0\0\0HEAPCCDR\0\0\0\0",
++    b"FOVb\0\0\x02\0\0\0\0\0",
+ ];
+ 
+ #[test]
+@@ -65,7 +68,8 @@ fn exr_and_jxl_files_and_empty_camera_raw_ones_are_refused_with_a_reason() {
+         let err = add_image(&mut Document::new("File"), bytes.to_vec()).unwrap_err().to_string();
+         assert!(err.contains(why) && err.contains("aren't supported in this version"), "{err}");
+     }
+-    for (bytes, ext) in RAW_SIGNATURES.iter().chain(&[DNG, CFA_TIFF]).zip(["cr3", "raf", "orf", "rw2", "cr2", "crw", "dng", "raw"]) {
++    let usual = ["cr3", "raf", "orf", "rw2", "cr2", "crw", "x3f", "arw", "dng", "raw"];
++    for (bytes, ext) in RAW_SIGNATURES.iter().chain(&[NO_PICTURE_TIFF, DNG, CFA_TIFF]).zip(usual) {
+         assert!(raw::is_camera_raw(bytes), "{bytes:?}");
+         assert_eq!(raw::usual_extension(bytes), ext);
+     }
+diff --git a/crates/format/src/raw.rs b/crates/format/src/raw.rs
+index be8a21cdb..c1eab32e4 100644
+--- a/crates/format/src/raw.rs
++++ b/crates/format/src/raw.rs
+@@ -10,9 +10,9 @@
+ 
+ /// The file extensions of the camera raw containers, lower case. Opening such a file goes to the
+ /// image import.
+-pub const EXTENSIONS: [&str; 25] = [
+-    "3fr", "arw", "cr2", "cr3", "crw", "dng", "erf", "fff", "iiq", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl",
+-    "sr2", "srf", "srw", "x3f",
++pub const EXTENSIONS: [&str; 26] = [
++    "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2",
++    "rwl", "sr2", "srf", "srw", "x3f",
+ ];
+ 
+ /// Whether `ext` (any case, without the dot) is one of [`EXTENSIONS`].
+@@ -28,12 +28,17 @@ pub fn is_camera_raw(bytes: &[u8]) -> bool {
+         || [&b"FUJIFILMCCD-RAW"[..], b"IIRO", b"IIRS", b"MMOR", b"IIU\0", b"\0MRM", b"FOVb"].iter().any(|m| bytes.starts_with(m))
+         || (bytes.len() >= 14 && (bytes.starts_with(b"II") || bytes.starts_with(b"MM")) && &bytes[6..14] == b"HEAPCCDR")
+         || (bytes.len() >= 10 && bytes.starts_with(b"II*\0") && &bytes[8..10] == b"CR");
+-    signature || os_still::raw_in_plain_tiff(bytes).is_some() || (craft_tiff::Tiff::sniff(bytes).is_some() && craft_tiff::Tiff::parse(bytes).is_ok_and(|t| tiff_is_raw(&t)))
++    signature
++        || os_still::raw_in_plain_tiff(bytes).is_some()
++        || (craft_tiff::Tiff::sniff(bytes).is_some() && craft_tiff::Tiff::parse(bytes).is_ok_and(|t| tiff_is_raw(&t)))
+ }
+ 
+ fn tiff_is_raw(t: &craft_tiff::Tiff) -> bool {
+     use craft_tiff::tags;
+-    t.ifds.first().is_some_and(|ifd0| ifd0.contains(tags::DNG_VERSION))
++    // Sony's oldest (DSC-F828, DSLR-A100) start with a list that names the camera and tells the
++    // place of no picture, which nothing else opens either.
++    let no_picture = |i: &craft_tiff::Ifd| i.contains(tags::MAKE) && !i.contains(tags::STRIP_OFFSETS) && !i.contains(tags::TILE_OFFSETS);
++    t.ifds.first().is_some_and(|ifd0| ifd0.contains(tags::DNG_VERSION) || no_picture(ifd0))
+         || t.all_ifds().iter().any(|i| {
+             i.u16(tags::PHOTOMETRIC) == Some(tags::photometric::CFA)
+                 || i.u16(tags::COMPRESSION).is_some_and(|c| matches!(c, 34713 | 32767 | 32769 | 32770 | 99 | 65535))
+@@ -52,8 +57,8 @@ pub fn openable_extensions() -> &'static [&'static str] {
+ /// The extension files like the camera raw `bytes` usually have. The system's decoders go by it:
+ /// Windows opens a DNG its own way, and macOS can't tell a maker's TIFF from any other without it.
+ pub(crate) fn usual_extension(bytes: &[u8]) -> &'static str {
+-    const SIGNATURES: [(&[u8], &str); 6] =
+-        [(b"FUJIFILM", "raf"), (b"IIRO", "orf"), (b"IIRS", "orf"), (b"MMOR", "orf"), (b"IIU\0", "rw2"), (b"\0MRM", "mrw")];
++    const SIGNATURES: [(&[u8], &str); 7] =
++        [(b"FUJIFILM", "raf"), (b"IIRO", "orf"), (b"IIRS", "orf"), (b"MMOR", "orf"), (b"IIU\0", "rw2"), (b"\0MRM", "mrw"), (b"FOVb", "x3f")];
+     const MAKERS: [(&str, &str); 6] =
+         [("NIKON", "nef"), ("SONY", "arw"), ("PENTAX", "pef"), ("SAMSUNG", "srw"), ("HASSELBLAD", "3fr"), ("LEICA", "rwl")];
+     if let Some((_, ext)) = SIGNATURES.iter().find(|(mark, _)| bytes.starts_with(mark)) {
+diff --git a/crates/format/src/system_picture.rs b/crates/format/src/system_picture.rs
+index d939582bf..e3b024dc6 100644
+--- a/crates/format/src/system_picture.rs
++++ b/crates/format/src/system_picture.rs
+@@ -3,10 +3,10 @@
+ //! This build ships no decoder for them (patches 0004 and 0007): `os-still` hands the file to the
+ //! system's own, and the document keeps what comes back as a JPEG, or as a PNG when it has
+ //! transparency. A HEIC or AVIF picture the system can't open goes to the FFmpeg the user got, if
+-//! the app that starts this one names it ([`ffmpeg`], patch 0011). So a document holds no format another computer can't draw, as upstream never kept
+-//! camera raw bytes. What isn't the whole photo is marked ([`Shortfall`]) so the app can say so: the
+-//! preview its camera saved in a raw file the system can't open, a raw file that was cut short, a
+-//! transparency the system didn't give.
++//! the app that starts this one names it ([`ffmpeg`], patch 0011). So a document holds no format
++//! another computer can't draw, as upstream never kept camera raw bytes. What isn't the whole photo
++//! is marked ([`Shortfall`]) so the app can say so: the preview its camera saved in a raw file the
++//! system can't open, a raw file that was cut short, a transparency the system didn't give.
+ //!
+ //! A large raw file takes the system a second or more. A caller with a window opens it on another
+ //! thread first ([`crate::prepare_image`]): the last results wait here for the command that adds
+@@ -41,6 +41,12 @@ pub(crate) fn kind(bytes: &[u8]) -> Option<Kind> {
+     }
+ }
+ 
++/// Whether a file that starts with `start` (64 bytes of it) is one the operating system opens for
++/// us. Some camera raw files look like any other TIFF this early: false.
++pub fn is_start(start: &[u8]) -> bool {
++    kind(start).is_some()
++}
++
+ /// Why a picture doesn't open, on every system: the app's catalogs translate them.
+ pub const REFUSALS: [&str; 9] =
+     [NO_HEIF_WINDOWS, NO_AVIF_WINDOWS, NO_RAW_WINDOWS, NO_PICTURE_MACOS, NO_HEIF_OR_AVIF, NOT_WITH_FFMPEG, NO_RAW, RAW_CUT_SHORT, TOO_LARGE];
+diff --git a/vendor/os-still/src/tests.rs b/vendor/os-still/src/tests.rs
+index 03be3629a..e036994fa 100644
+--- a/vendor/os-still/src/tests.rs
++++ b/vendor/os-still/src/tests.rs
+@@ -343,13 +343,19 @@ fn a_camera_raw_that_looks_like_a_plain_tiff_is_told_from_an_exported_one() {
+         out
+     };
+     let with = |more| plain_tiff((40, 20), [9; 3], more);
++    let mos = {
++        let mut out = b"II*\0\x08\0\0\0".to_vec();
++        write_ifd(&mut out, vec![shorts(277, &[1]), text(34310, "PKTS")]);
++        out
++    };
+     for (bytes, extension) in [
+         (marked(b"IIIICwaR"), Some("iiq")),
+         (marked(&[0xba, 0xb0, 0xac, 0xbb]), Some("tif")),
+-        (with(vec![text(34310, "PKTS")]), Some("mos")),
++        (mos, Some("mos")),
+         (kdc(32803), Some("kdc")),
+         (with(vec![text(271, "KODAK           "), text(272, "DCS460D         FILE VERSION 3  ")]), Some("tif")),
+         // 같은 카메라로 찍어 내보낸 TIFF, 센서 배열이 아닌 Kodak 칸, 표준 칸으로 알아보는 RAW, 그 밖의 파일
++        (with(vec![text(34310, "PKTS")]), None),
+         (with(vec![text(271, "Canon"), text(272, "Canon EOS-1D")]), None),
+         (with(vec![text(271, "EASTMAN KODAK COMPANY"), text(272, "KODAK EasyShare Z990 Digital Camera")]), None),
+         (with(vec![text(271, "Phase One"), text(272, "P 25")]), None),
+diff --git a/vendor/os-still/src/tiff.rs b/vendor/os-still/src/tiff.rs
+index fb4862a71..60f4416f2 100644
+--- a/vendor/os-still/src/tiff.rs
++++ b/vendor/os-still/src/tiff.rs
+@@ -75,7 +75,8 @@ pub fn raw_in_plain_tiff(bytes: &[u8]) -> Option<&'static str> {
+     }
+     let first = usize::try_from(tiff.first()?).ok()?;
+     let text = |tag| tiff.value(first, tag).map_or(&b""[..], |(_, at)| &bytes[at]);
+-    if !text(34310).is_empty() {
++    // Leaf 가 제 정보를 담는 칸이다. 내보낸 사진에 남아 있어도 그것은 색이 셋이고, 센서 데이터는 하나다.
++    if !text(34310).is_empty() && tiff.one(first, 277) == Some(1) {
+         return Some("mos");
+     }
+     // Kodak 만 쓰는 칸에 센서 배열(32803)이라고 적혀 있다.

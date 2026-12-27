@@ -957,6 +957,250 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/engine/src/ffmpeg_bridge.rs
       crates/engine/src/ffmpeg_bridge_tests.rs
       crates/platform/src/restarting.rs
+  0039-files-cut-short-say-so.patch — a movie whose end is missing says how much of it there is.
+      crates/codecs/src/avi.rs
+      crates/codecs/src/cut_off_tests.rs
+      crates/codecs/src/lib.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/mxf.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/lib.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0040-the-sound-of-a-picture-nothing-reads.patch — an MXF file whose picture nothing can read is imported as its sound.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+  0041-openexr-in-other-compressions.patch — OpenEXR in PIZ, PXR24, B44, B44A and part of DWAA/DWAB is read by the user's FFmpeg.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/tests.rs
+      crates/media/src/still/system.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0042-the-other-eye-of-a-stereo-movie.patch — the other eye of an MV-HEVC movie, or both side by side, as an item of its own.
+      crates/engine/src/color.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/engine/src/media_watch.rs
+      crates/engine/src/project_manager.rs
+      crates/engine/src/relink.rs
+      crates/project/src/item.rs
+      crates/project/src/lib.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/panels/project_views.rs
+  0043-large-mpeg-2-streams-open-ahead.patch — a large MPEG-1/2 stream opens on another thread, and mixed pulldown keeps its time.
+      crates/codecs/src/mpeg2_es.rs
+      crates/codecs/src/mpeg2_es/tests.rs
+      crates/engine/src/system_photos.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0044-copies-keep-the-colors-of-their-original.patch — proxies and converted copies of HDR originals stay HDR.
+      crates/engine/src/proxies.rs
+      crates/engine/src/proxies_tests.rs
+      crates/export/src/encoders.rs
+      crates/export/src/hdr_tests.rs
+      crates/export/src/job.rs
+  0045-zeros-in-place-of-pictures-are-none.patch — a download that stopped and is filled with zeros is said to be cut short.
+      crates/codecs/src/cut_off_tests.rs
+      crates/codecs/src/mp4.rs
+  0046-heic-and-avif-photos-open-with-ffmpeg-too.patch — HEIC and AVIF photos the system can't open are read by the user's FFmpeg.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/src/lib.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/tiff.rs
+  0047-imported-pictures-make-room-in-memory.patch — decoded still pictures share one limit in memory.
+      crates/codecs/src/gop.rs
+      crates/codecs/src/mpeg2_es.rs
+      crates/codecs/src/mpeg2_es/tests.rs
+      crates/engine/src/perf.rs
+      crates/engine/src/system_photos.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/src/ahead.rs
+      crates/media/src/lib.rs
+      crates/media/src/reader.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/tests.rs
+      crates/media/src/still/hdr.rs
+      crates/media/src/still/kept.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+  0048-files-that-take-long-open-off-the-window-thread.patch — relinking, searching, reloading and files named at the start open ahead.
+      apps/filmcraft/src/main.rs
+      crates/engine/src/media_watch.rs
+      crates/engine/src/relink.rs
+      crates/engine/src/system_photos.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/panels/media_dialogs.rs
+      crates/ui-egui/tests/it/media_ui.rs
+  0049-large-photos-have-thumbnails.patch — raw, HEIC and AVIF photos over 64 MB have thumbnails in the media browser.
+      crates/engine/src/media_browser_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/reader.rs
+      crates/media/src/still/system/tests.rs
+  0050-codec-shown-is-the-one-opened-with-here.patch — what a photo lacks is told as this computer opened it, not as the project says.
+      crates/engine/src/panels.rs
+      crates/engine/src/project_tools.rs
+      crates/ui-egui/src/panels/info.rs
+      crates/ui-egui/src/panels/info_dialogs.rs
+      crates/ui-egui/src/panels/metadata.rs
+      crates/ui-egui/src/panels/project_views.rs
+  0051-titles-read-an-installed-font.patch — Korean, Japanese, Chinese and Devanagari in titles are drawn with an installed font.
+      crates/text/src/fonts.rs
+      crates/text/tests/missing_char_font.rs
+      crates/ui-egui/src/appearance.rs
+      crates/ui-egui/src/i18n.rs
+      crates/ui-egui/src/i18n/tests.rs
+  0052-remaining-english-in-korean.patch — events, jobs, reasons and the pictures of unreadable media in Korean.
+      crates/engine/src/commands.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/media_pool.rs
+      crates/engine/src/relink_tests.rs
+      crates/render/src/offline.rs
+      crates/render/src/tests.rs
+      crates/ui-egui/src/app/frame.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/app/prefs.rs
+      crates/ui-egui/src/app/window.rs
+      crates/ui-egui/src/i18n.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/jobs.rs
+      crates/ui-egui/src/panels/caption_export.rs
+      crates/ui-egui/src/panels/command_forms.rs
+      crates/ui-egui/src/panels/events.rs
+      crates/ui-egui/src/panels/export_mode/queue.rs
+      crates/ui-egui/src/panels/folder_recovery.rs
+      crates/ui-egui/src/panels/frame_export.rs
+      crates/ui-egui/src/panels/interchange_export.rs
+      crates/ui-egui/src/panels/media_dialogs.rs
+      crates/ui-egui/src/panels/monitor_view.rs
+      crates/ui-egui/src/panels/project_forms.rs
+      crates/ui-egui/src/panels/tts.rs
+      crates/ui-egui/src/panels/voiceover.rs
+      crates/ui-egui/src/panels/workspaces.rs
+      crates/ui-egui/src/source_playback.rs
+  0053-sixteen-bit-pictures-keep-their-codes.patch — PNG and TIFF with 16 bits per channel are not cut to 8.
+      crates/engine/src/frame_export_tests.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/tests/still_orientation.rs
+  0054-tests-of-raw-tags-at-the-end-and-of-fonts-read-late.patch — tests only: raw tags at the end of a file, and when 0051's font test can run.
+      crates/media/src/still/system/tests.rs
+      crates/text/tests/missing_char_font.rs
+  0055-ten-bit-files-are-packed-from-the-float-picture-as-it-is-rendered.patch — DPX sequences have the ten bits their name says, and v210 takes a third of the memory.
+      crates/export/src/convert.rs
+      crates/export/src/encoders.rs
+      crates/export/src/job.rs
+      crates/export/src/pipeline.rs
+      crates/export/src/raster.rs
+      crates/export/src/registry.rs
+      crates/export/src/run.rs
+      crates/export/src/settings.rs
+      crates/export/src/still_encode.rs
+      crates/export/src/ten_bit_tests.rs
+      crates/export/src/uncompressed_tests.rs
+  0056-intel-encoders-open-one-at-a-time.patch — opening two Intel encoders at once no longer ends the app.
+      crates/platform/src/qsv/session.rs
+      crates/platform/tests/it/qsv_export.rs
+  0057-intel-encoders-keep-to-the-bitrate-they-are-asked-for.patch — Quick Sync exports with the bitrate that was asked for.
+      crates/platform/src/qsv/session.rs
+      crates/platform/tests/it/qsv_export.rs
+  0058-an-hdr-export-names-the-display-its-media-were-mastered-on.patch — an HDR (PQ) export names the brightness of the display its media were mastered on.
+      crates/export/src/format.rs
+      crates/export/src/hdr_tests.rs
+      crates/export/src/job.rs
+      crates/export/src/mkv_out.rs
+      crates/platform/src/amf/export.rs
+      crates/platform/src/nvenc/export.rs
+      crates/platform/src/qsv/export.rs
+      crates/platform/tests/it/nvenc_hevc_export.rs
+      crates/platform/tests/nvenc_hevc_hdr_export.rs
+  0059-exports-can-hold-a-quality-instead-of-a-bitrate.patch — an export can keep a quality (CRF) instead of a bitrate.
+      crates/engine/src/commands.rs
+      crates/engine/src/export_tests.rs
+      crates/engine/src/export_tools.rs
+      crates/export/src/format.rs
+      crates/export/src/settings.rs
+      crates/export/src/settings_tests.rs
+      crates/platform/examples/nvenc-probe-recovery.rs
+      crates/platform/src/amf/export.rs
+      crates/platform/src/amf/mod.rs
+      crates/platform/src/amf/session.rs
+      crates/platform/src/hardware_encode.rs
+      crates/platform/src/nvenc.rs
+      crates/platform/src/nvenc/export.rs
+      crates/platform/src/nvenc/session.rs
+      crates/platform/src/qsv/export.rs
+      crates/platform/src/qsv/mod.rs
+      crates/platform/src/qsv/session.rs
+      crates/platform/src/videotoolbox_encode.rs
+      crates/platform/tests/amf_export.rs
+      crates/platform/tests/amf_probe.rs
+      crates/platform/tests/it/hardware_encode.rs
+      crates/platform/tests/it/nvenc_export.rs
+      crates/platform/tests/it/qsv_export.rs
+      crates/platform/tests/nvenc_av1.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/panels/export_mode/settings.rs
+  0060-ac-3-names-the-layout-it-was-made-in.patch — AC-3 in 2.1, 3.0, 4.0 and 5.0 says so beside the 5.1 it opens in.
+      crates/codecs/src/ac3.rs
+      crates/codecs/src/ac3/tests.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+  0061-ten-bit-dpx-stills-keep-their-depth.patch — DPX pictures deeper than 8 bits are not cut to 8.
+      crates/codecs/tests/it/media_oracle.rs
+      crates/media/src/dpx.rs
+      crates/media/src/still.rs
+      docs/gaps.md
+  0062-platform-unit-tests-build-on-linux.patch — tests only: the platform crate's unit tests build on Linux again (broken by 0006).
+      crates/platform/src/lib.rs
+  0063-the-other-eye-can-be-linked-again.patch — an item of 0042 can be linked again, and to a movie without a second eye.
+      crates/engine/src/color.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/relink.rs
+  0064-messages-shown-in-every-frame-are-translated-once.patch — the events panel no longer translates its records in every frame.
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
+      crates/ui-egui/src/panels/media_dialogs.rs
+  0065-aac-sound-on-macos-and-the-silence-itunes-files-start-with.patch — AAC sound plays on macOS, and the silence at the start of iTunes files is left out.
+      crates/codecs/src/mp4.rs
+      crates/platform/src/aac_audiotoolbox.rs
+      crates/platform/src/aac_tests.rs
+      crates/platform/tests/macos_aac.rs
+  0066-photos-of-macos-and-of-sonys-oldest-cameras.patch — raw photos named .tif on macOS, and those of Sony's DSC-F828 and DSLR-A100.
+      apps/filmcraft/src/main.rs
+      crates/media/src/lib.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/tests.rs
+  0067-more-korean.patch — the words of the shared dialogs and rarer panels in Korean.
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
@@ -966,6 +1210,8 @@ and no OpenEXR writer. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM, Motion JPEG, F
 (uncompressed, RLE, ZIPS, ZIP).
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
 ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
+HEIC and AVIF photos the system can't open, and OpenEXR files with other compressions, are read by the user's own
+FFmpeg, which is not included.
 
 Among the crates listed below as "workspace", these come from the patches: filmvisor-ac3 is a modified copy of the
 AC-3 decoder of craft-libs (https://github.com/storytold/craft-libs, rev 52b9746c, MIT OR Apache-2.0) with its E-AC-3

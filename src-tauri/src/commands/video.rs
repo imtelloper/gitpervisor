@@ -128,10 +128,9 @@ fn managed_root(app: &AppHandle) -> Option<PathBuf> {
 
 fn managed_ffmpeg(app: &AppHandle) -> Option<PathBuf> {
     let spec = ffmpeg_spec()?;
-    let p = managed_root(app)?
-        .join(format!("ffmpeg-{}", spec.version))
-        .join(spec.exe_rel);
-    p.is_file().then_some(p)
+    let root = managed_root(app)?;
+    // Linux 는 7.0.2 를 받아 둔 사용자가 있다 — 새 판을 받기 전까지 그것을 계속 쓴다(파일 배치가 같다).
+    [spec.version, "7.0.2"].iter().map(|v| root.join(format!("ffmpeg-{v}")).join(spec.exe_rel)).find(|p| p.is_file())
 }
 
 pub(crate) fn find_ffmpeg(app: &AppHandle, state: &AppState) -> Result<FfmpegBin, IpcError> {
@@ -2576,23 +2575,15 @@ pub async fn audio_cover_art(
 //
 // lsp/acquire.rs ensure_native의 파이프라인(다운로드→sha256→해제→.tmp+rename 원자 설치)에
 // 두 가지만 다르다: ① 대용량(40~111MB)이라 메모리 버퍼 대신 디스크 스트리밍 + 바이트 진행률,
-// ② 릴리스 교체로 URL이 이동할 수 있는 공급원(johnvansickle)은 후보 URL을 여러 개 둔다(sha 동일).
+// ② 릴리스 교체로 URL이 사라질 수 있는 공급원(gyan.dev)은 후보 URL을 여러 개 둔다(sha 동일).
 //
-// sha256은 2026-08-27 다운로드 시점 채록. **전 플랫폼 핀 필수** — 실행 파일을 받아 실행하는
+// sha256은 다운로드 시점 채록(2026-08-27, Linux 는 2026-12-26 배포처의 .sha256 과 대조). **전 플랫폼 핀 필수** — 실행 파일을 받아 실행하는
 // 경로라 핀 없는 다운로드는 두지 않는다(acquire.rs의 None-생략 약점을 여기선 허용 안 함).
-// 플랫폼별 버전이 다른 것은 의도다(공급원별 최신 안정 릴리스): win/mac 9.0.1, linux 7.0.2.
-
-#[derive(Clone, Copy)]
-enum FfArchive {
-    Zip,
-    TarXz, // 시스템 tar로 해제(in-process xz 디코더 없음) — linux 전용 경로
-}
 
 struct FfArtifact {
-    /// 순서대로 시도 — 앞이 죽으면 다음(공급원이 릴리스 교체 시 old-releases로 옮기는 경우).
+    /// zip. 순서대로 시도 — 앞이 죽으면 다음(공급원이 릴리스를 갈며 옛 판을 지우는 경우).
     urls: &'static [&'static str],
     sha256: &'static str,
-    kind: FfArchive,
 }
 
 struct FfmpegSpec {
@@ -2617,40 +2608,44 @@ fn ffmpeg_spec() -> Option<FfmpegSpec> {
                     "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.1-essentials_build.zip",
                 ],
                 sha256: "fec81ae03971d9dd4be3ebe02e263bd2ec1d789483f931bdba5f5715e65da2e9",
-                kind: FfArchive::Zip,
             }],
             inner_dir: Some("ffmpeg-9.0.1-essentials_build"),
             exe_rel: "bin/ffmpeg.exe",
             probe_rel: "bin/ffprobe.exe",
         })
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        // johnvansickle static — 릴리스 교체 시 releases/ → old-releases/로 이동(sha 동일).
+        // martin-riedl.de — macOS 와 같은 배포처. 2026-12-26 까지는 johnvansickle 7.0.2 였는데, 그 판은 조각으로 나뉜 HEIC · AVIF 에서 조각
+        // 하나만 꺼내고(6400×2880 → 1280×720) 돌려 찍은 HEIC 를 돌리지 않는다(실측). glibc 2.35 이상이 필요하다(앱의 deb 와 같은 기준). fontconfig 설정 위치를 스스로 못 찾아 `lib.rs` 가 알려 준다.
         Some(FfmpegSpec {
-            version: "7.0.2",
-            artifacts: &[FfArtifact {
-                urls: &[
-                    "https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-amd64-static.tar.xz",
-                    "https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-7.0.2-amd64-static.tar.xz",
-                ],
-                sha256: "abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67",
-                kind: FfArchive::TarXz,
-            }],
-            inner_dir: Some("ffmpeg-7.0.2-amd64-static"),
+            version: "9.0.1",
+            artifacts: &[
+                FfArtifact {
+                    urls: &["https://ffmpeg.martin-riedl.de/download/linux/amd64/1787074600_9.0.1/ffmpeg.zip"],
+                    sha256: "18bec7d5c2ab3b24d277466b758394e109b0479133b98d155c5540ed3013fa74",
+                },
+                FfArtifact {
+                    urls: &["https://ffmpeg.martin-riedl.de/download/linux/amd64/1787074600_9.0.1/ffprobe.zip"],
+                    sha256: "227c122cabb36444d7dee7f5c9c9db9e36e15ab7a9b43eb2196936fb177f9ad3",
+                },
+            ],
+            inner_dir: None,
             exe_rel: "ffmpeg",
             probe_rel: "ffprobe",
         })
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some(FfmpegSpec {
-            version: "7.0.2",
-            artifacts: &[FfArtifact {
-                urls: &[
-                    "https://johnvansickle.com/ffmpeg/releases/ffmpeg-7.0.2-arm64-static.tar.xz",
-                    "https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-7.0.2-arm64-static.tar.xz",
-                ],
-                sha256: "f4149bb2b0784e30e99bdda85471c9b5930d3402014e934a5098b41d0f7201b1",
-                kind: FfArchive::TarXz,
-            }],
-            inner_dir: Some("ffmpeg-7.0.2-arm64-static"),
+            version: "9.0.1",
+            artifacts: &[
+                FfArtifact {
+                    urls: &["https://ffmpeg.martin-riedl.de/download/linux/arm64/1787072884_9.0.1/ffmpeg.zip"],
+                    sha256: "92cff3dec20d996bb5b8a918b156b64301338e7c28046053c82d0935cf7c6eb2",
+                },
+                FfArtifact {
+                    urls: &["https://ffmpeg.martin-riedl.de/download/linux/arm64/1787072884_9.0.1/ffprobe.zip"],
+                    sha256: "208379f31219f52333ed769e9159ca2964355b7c7c4420233bcca769b5edef62",
+                },
+            ],
+            inner_dir: None,
             exe_rel: "ffmpeg",
             probe_rel: "ffprobe",
         })
@@ -2662,12 +2657,10 @@ fn ffmpeg_spec() -> Option<FfmpegSpec> {
                 FfArtifact {
                     urls: &["https://ffmpeg.martin-riedl.de/download/macos/arm64/1787073674_9.0.1/ffmpeg.zip"],
                     sha256: "8287a1b2229e05eb41859f073e18e6c52c60a778f2f5e6881070fe51b79407fe",
-                    kind: FfArchive::Zip,
                 },
                 FfArtifact {
                     urls: &["https://ffmpeg.martin-riedl.de/download/macos/arm64/1787073674_9.0.1/ffprobe.zip"],
                     sha256: "102a26b8940a053298d9929bfaae71e4b6ef65ba5f19a99a88c433108560741a",
-                    kind: FfArchive::Zip,
                 },
             ],
             inner_dir: None,
@@ -2681,12 +2674,10 @@ fn ffmpeg_spec() -> Option<FfmpegSpec> {
                 FfArtifact {
                     urls: &["https://ffmpeg.martin-riedl.de/download/macos/amd64/1787081194_9.0.1/ffmpeg.zip"],
                     sha256: "5bdead62ff504ab9b447cc72b212c4fb481e3f7de5877d427a51bee8136dda40",
-                    kind: FfArchive::Zip,
                 },
                 FfArtifact {
                     urls: &["https://ffmpeg.martin-riedl.de/download/macos/amd64/1787081194_9.0.1/ffprobe.zip"],
                     sha256: "34511bbcf1988ad2886023bf5ace4f44cf62e6defeb3d194d6f7619e5b061f7f",
-                    kind: FfArchive::Zip,
                 },
             ],
             inner_dir: None,
@@ -2758,34 +2749,13 @@ async fn download_verified(
     Err(last_err)
 }
 
-fn extract_archive(kind: FfArchive, archive: &Path, temp: &Path) -> Result<(), IpcError> {
+fn extract_ffmpeg_zip(archive: &Path, temp: &Path) -> Result<(), IpcError> {
     let io = |e: String| IpcError::new(ErrorCode::Io, e);
-    match kind {
-        FfArchive::Zip => {
-            let file = std::fs::File::open(archive).map_err(|e| io(text_video::video_archive_open_failed(&e)))?;
-            zip::ZipArchive::new(file)
-                .map_err(|e| io(text_video::video_zip_open_failed(&e)))?
-                .extract(temp)
-                .map_err(|e| io(text_video::video_zip_extract_failed(&e)))?;
-            Ok(())
-        }
-        FfArchive::TarXz => {
-            // 유닉스 tar는 .tar.xz를 투명 처리한다(acquire.rs TarXz와 동일 — xz-utils 필요).
-            let ok = std::process::Command::new("tar")
-                .arg("-xf")
-                .arg(archive)
-                .arg("-C")
-                .arg(temp)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                Ok(())
-            } else {
-                Err(io(text_video::video_tar_xz_extract_failed().into()))
-            }
-        }
-    }
+    let file = std::fs::File::open(archive).map_err(|e| io(text_video::video_archive_open_failed(&e)))?;
+    zip::ZipArchive::new(file)
+        .map_err(|e| io(text_video::video_zip_open_failed(&e)))?
+        .extract(temp)
+        .map_err(|e| io(text_video::video_zip_extract_failed(&e)))
 }
 
 async fn ensure_ffmpeg(app: &AppHandle, ch: &Channel<String>) -> Result<(), IpcError> {
@@ -2818,7 +2788,7 @@ async fn ensure_ffmpeg(app: &AppHandle, ch: &Channel<String>) -> Result<(), IpcE
         let archive = temp.join(format!("archive-{i}"));
         download_verified(&client, art, &archive, ch).await?;
         send_progress(ch, "extract", None, None);
-        extract_archive(art.kind, &archive, &temp)?;
+        extract_ffmpeg_zip(&archive, &temp)?;
         std::fs::remove_file(&archive).ok();
     }
 

@@ -238,12 +238,48 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       vendor/os-still/src/tests.rs
       vendor/os-still/src/wic.rs
       vendor/os-still/testdata/quad-alpha.avif
+  0011-pictures-through-ffmpeg.patch — HEIC and AVIF photos the system can't open are read by the user's FFmpeg.
+      crates/format/src/raw.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/system_picture_tests.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/tiff.rs
+  0012-one-window-only.patch — when the open window doesn't answer, this one ends instead of opening the file twice.
+      apps/figcraft/src/main.rs
+      apps/figcraft/src/services.rs
+      apps/figcraft/src/services_tests.rs
+      apps/figcraft/src/single_instance.rs
+      apps/figcraft/src/startup.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/dialogs.rs
+  0013-pictures-under-other-names.patch — photos under another format's name open off the window's thread.
+      crates/engine/src/cmd/create.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/src/codec_free_tests.rs
+      crates/format/src/raw.rs
+      crates/format/src/system_picture.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/tiff.rs
+  0014-more-korean.patch — the words that stayed English in the Korean interface.
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/framework.rs
+      crates/ui-egui/src/framework_ko.tsv
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/tests.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),
 no HEIF / AVIF, OpenEXR, JPEG XL or camera raw decoders. WebP still images are decoded (image-webp).
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging
-Component, ImageIO); none is compiled in.
+Component, ImageIO), and HEIC and AVIF photos those can't open by the user's own FFmpeg, which is not
+included; none is compiled in.
 
 Fonts compiled in: egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons) and Inter
 (SIL Open Font License 1.1). Interface icons: Lucide (ISC), Phosphor (MIT), Tabler (MIT), IBM Carbon

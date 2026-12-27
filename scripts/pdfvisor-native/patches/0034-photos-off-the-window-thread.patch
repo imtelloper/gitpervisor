@@ -1,0 +1,534 @@
+Pdfvisor patch 0034 — photos no longer open on the window's thread, and one chosen again is named again
+
+Base: v0.23.2 + 0001-0033.
+
+Photos are opened on a queue before the window's thread uses them, but three got past it and froze the window for a
+second or more each:
+
+- Of a selection larger than 256 MiB when opened, the first ones were dropped before their use and opened again. A
+  photo now waits for its use whatever the size of the selection; the limit is on what is kept after that. What a
+  cancelled dialog leaves unused goes with it.
+- The first time a custom stamp made from a photo was placed after a start. The stamp now comes a moment later, unless
+  the document changed meanwhile.
+- A raw photo called .tif or .jpg that lists its pictures after the first 64 KiB, which is all that is read to tell
+  one.
+
+A photo chosen again while the app still had it open gave no notice of what it is short of. It does each time now. File
+› Open, which has a thread of its own, no longer opens a photo on the queue first, so its notice comes once.
+
+- crates/create/src/system_picture.rs: `open_ahead`, `forget_unused`, `is_ready`, `lists_past`.
+- crates/ui-egui/src/app/picks.rs: `open_photos_then`; editing.rs, app/files.rs, workflows/create_ui.rs.
+
+diff --git a/crates/create/src/system_picture.rs b/crates/create/src/system_picture.rs
+index a61d4e32d..321b25515 100644
+--- a/crates/create/src/system_picture.rs
++++ b/crates/create/src/system_picture.rs
+@@ -72,11 +72,17 @@ fn ffmpeg() -> Option<&'static Path> {
+ }
+ 
+ /// Whether `bytes`, or the file they are the start of, are a photo [`open`] hands to the operating system. The
+-/// start of a raw photo that lists its pictures at its end doesn't show one.
++/// start of a raw photo that lists its pictures at its end doesn't show one ([`lists_past`]).
+ pub fn is_one(bytes: &[u8]) -> bool {
+     kind(bytes).is_some()
+ }
+ 
++/// Whether the file that starts with `start` is a TIFF that lists its pictures, or says something of them, past it: it
++/// may be a raw photo, and only the rest of the file tells.
++pub fn lists_past(start: &[u8]) -> bool {
++    crate::is_tiff(start) && !craft_tiff::Tiff::parse_with_status(start, &Default::default()).is_ok_and(|(_, complete)| complete)
++}
++
+ /// Which of these photos `bytes` are, if any.
+ pub(crate) fn kind(bytes: &[u8]) -> Option<Kind> {
+     match craft_image_codecs::detect(bytes) {
+@@ -138,34 +144,62 @@ pub struct Opened {
+     pub shortfalls: Vec<Shortfall>,
+ }
+ 
+-/// The photos opened last, oldest first, by their file's hash: [`open`] finds what [`open_ahead`] opened,
+-/// and a stamp or watermark drawn again isn't opened again.
+-static KEPT: Mutex<VecDeque<(u64, Opened)>> = Mutex::new(VecDeque::new());
+-// ponytail: some forty 12-megapixel photos. What a larger selection pushes out opens again on the window's
+-// thread; hand the opened files over with the selection if that matters.
++/// What [`open`] says of a photo: the photo, or one of [`REFUSALS`].
++pub type Outcome = Result<Opened, &'static str>;
++
++struct Kept {
++    /// The hash of the photo's file.
++    key: u64,
++    outcome: Outcome,
++    /// Opened ahead ([`open_ahead`]) and not used yet.
++    waiting: bool,
++}
++
++/// The photos opened last, oldest first: [`open`] finds what [`open_ahead`] opened, and a stamp or watermark drawn
++/// again isn't opened again.
++static KEPT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
++/// Some forty 12-megapixel photos. The photos of a selection wait past it until they are used: what was opened ahead
++/// would else open again on the window's thread.
+ const KEPT_BYTES: usize = 256 << 20;
+ 
+-fn kept() -> MutexGuard<'static, VecDeque<(u64, Opened)>> {
++fn kept() -> MutexGuard<'static, VecDeque<Kept>> {
+     KEPT.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
+ /// Opens `bytes`, a file called `name`, when they are a photo the operating system opens (`None`
+ /// otherwise), or says why it can't (one of [`REFUSALS`]).
+-pub fn open(name: &str, bytes: &[u8]) -> Option<Result<Opened, &'static str>> {
++pub fn open(name: &str, bytes: &[u8]) -> Option<Outcome> {
+     let (kind, key) = (kind(bytes)?, key(bytes));
+-    Some(recall(key).map_or_else(|| open_new(kind, name, bytes, key, false), Ok))
++    let found = take(&mut kept(), key);
++    let outcome = found.unwrap_or_else(|| convert(kind, name, bytes));
++    keep(&mut kept(), Kept { key, outcome: outcome.clone(), waiting: false }, KEPT_BYTES);
++    Some(outcome)
+ }
+ 
+-/// [`open`] on another thread, before the window's thread asks for the photo. Returns what the photo this
+-/// call opened is short of: a photo still kept from before was reported then. A photo that doesn't open says
+-/// so when it is used.
++/// [`open`] on another thread, before the window's thread asks for the photo. Returns what the photo is short of. A
++/// photo that doesn't open says so when it is used.
+ pub fn open_ahead(name: &str, bytes: &[u8]) -> Vec<Shortfall> {
+     let Some(kind) = kind(bytes) else { return Vec::new() };
+     let key = key(bytes);
+-    if recall(key).is_some() {
+-        return Vec::new();
+-    }
+-    open_new(kind, name, bytes, key, true).map_or_else(|_| Vec::new(), |opened| opened.shortfalls)
++    // One that didn't open is tried again: the user may have got what it takes since.
++    let opened = take(&mut kept(), key).filter(Result::is_ok);
++    let outcome = opened.unwrap_or_else(|| convert(kind, name, bytes));
++    keep(&mut kept(), Kept { key, outcome: outcome.clone(), waiting: true }, KEPT_BYTES);
++    outcome.map_or_else(|_| Vec::new(), |opened| opened.shortfalls)
++}
++
++/// Whether the photo in `bytes` is open already, so that [`open`] takes no time.
++pub fn is_ready(bytes: &[u8]) -> bool {
++    let key = key(bytes);
++    kept().iter().any(|photo| photo.key == key)
++}
++
++/// Lets go of what earlier selections opened ahead and nothing used, before another one is opened.
++pub fn forget_unused() {
++    let mut kept = kept();
++    kept.retain(|photo| photo.outcome.is_ok());
++    kept.iter_mut().for_each(|photo| photo.waiting = false);
++    trim(&mut kept, KEPT_BYTES);
+ }
+ 
+ fn key(bytes: &[u8]) -> u64 {
+@@ -174,34 +208,31 @@ fn key(bytes: &[u8]) -> u64 {
+     hasher.finish()
+ }
+ 
+-fn recall(key: u64) -> Option<Opened> {
+-    let mut kept = kept();
+-    let at = kept.iter().position(|(k, _)| *k == key)?;
+-    let found = kept.remove(at)?;
+-    let opened = found.1.clone();
+-    kept.push_back(found);
+-    Some(opened)
++fn take(kept: &mut VecDeque<Kept>, key: u64) -> Option<Outcome> {
++    let at = kept.iter().position(|photo| photo.key == key)?;
++    kept.remove(at).map(|photo| photo.outcome)
+ }
+ 
+-fn open_new(kind: Kind, name: &str, bytes: &[u8], key: u64, ahead: bool) -> Result<Opened, &'static str> {
+-    let opened = convert(kind, name, bytes)?;
+-    keep(&mut kept(), key, &opened, ahead, KEPT_BYTES);
+-    Ok(opened)
++/// Keeps `photo` in place of an older opening of its file. Why one doesn't open is kept only for the use it was opened
++/// ahead of.
++fn keep(kept: &mut VecDeque<Kept>, photo: Kept, limit: usize) {
++    take(kept, photo.key);
++    if photo.waiting || photo.outcome.is_ok() {
++        kept.push_back(photo);
++    }
++    trim(kept, limit);
+ }
+ 
+-/// Keeps `opened` when it fits in `limit` bytes. Only a photo opened ahead pushes others out: when a
+-/// selection is larger than what fits, the photos of it still kept must be there when their turn comes.
+-fn keep(kept: &mut VecDeque<(u64, Opened)>, key: u64, opened: &Opened, ahead: bool, limit: usize) {
+-    let full = |kept: &VecDeque<(u64, Opened)>| kept.iter().map(|(_, o)| o.file.len()).sum::<usize>() + opened.file.len() > limit;
+-    while ahead && !kept.is_empty() && full(kept) {
+-        kept.pop_front();
+-    }
+-    if !full(kept) {
+-        kept.push_back((key, opened.clone()));
++/// Drops the photos that wait for no use, oldest first, until the rest fit in `limit` bytes.
++fn trim(kept: &mut VecDeque<Kept>, limit: usize) {
++    let bytes = |photo: &Kept| photo.outcome.as_ref().map_or(0, |opened| opened.file.len());
++    while kept.iter().map(bytes).sum::<usize>() > limit {
++        let Some(oldest) = kept.iter().position(|photo| !photo.waiting) else { break };
++        kept.remove(oldest);
+     }
+ }
+ 
+-fn convert(kind: Kind, name: &str, bytes: &[u8]) -> Result<Opened, &'static str> {
++fn convert(kind: Kind, name: &str, bytes: &[u8]) -> Outcome {
+     // The system goes by the extension of a raw file, and Windows opens a DNG its own way.
+     let extension = os_still::raw_in_plain_tiff(bytes)
+         .or_else(|| (kind == Kind::Raw && crate::is_tiff(bytes) && craft_tiff::Tiff::parse(bytes).is_ok_and(|t| is_dng(&t))).then_some("dng"));
+diff --git a/crates/create/src/system_picture/tests.rs b/crates/create/src/system_picture/tests.rs
+index 1e6920bcd..772285478 100644
+--- a/crates/create/src/system_picture/tests.rs
++++ b/crates/create/src/system_picture/tests.rs
+@@ -152,8 +152,9 @@ fn only_photos_the_system_opens_are_taken_for_one() {
+ #[test]
+ fn a_raw_photo_the_system_cannot_open_embeds_its_cameras_preview_upright() {
+     let raw = raw_with(&picture(96, 64, [0, 200, 0], Format::Jpeg));
+-    assert_eq!(open_ahead("a.nef", &raw), [Shortfall::CameraPreview]);
+-    assert!(open_ahead("a.nef", &raw).is_empty(), "once");
++    for _ in 0..2 {
++        assert_eq!(open_ahead("a.nef", &raw), [Shortfall::CameraPreview], "each time it is chosen");
++    }
+     assert_eq!(open("a.nef", &raw).unwrap().unwrap().shortfalls, [Shortfall::CameraPreview]);
+     let (size, image) = embedded("a.nef", &raw);
+     assert_eq!(size, (64.0, 96.0));
+@@ -198,22 +199,47 @@ fn a_photo_that_does_not_open_says_why() {
+ }
+ 
+ #[test]
+-fn photos_opened_ahead_push_out_the_oldest_and_others_wait_for_room() {
+-    let opened = |bytes: usize| Opened { file: Arc::new(vec![0; bytes]), shortfalls: Vec::new() };
+-    let keys = |kept: &VecDeque<(u64, Opened)>| kept.iter().map(|(k, _)| *k).collect::<Vec<_>>();
++fn a_selection_waits_for_its_use_whatever_its_size() {
++    let photo = |key, bytes, waiting| Kept { key, outcome: Ok(Opened { file: Arc::new(vec![0; bytes]), shortfalls: Vec::new() }), waiting };
++    let keys = |kept: &VecDeque<Kept>| kept.iter().map(|photo| photo.key).collect::<Vec<_>>();
+     let mut kept = VecDeque::new();
+     for key in 1..=3 {
+-        keep(&mut kept, key, &opened(4), true, 10);
++        keep(&mut kept, photo(key, 4, true), 10);
++    }
++    assert_eq!(keys(&kept), [1, 2, 3], "larger than what is kept for later");
++    // Used in their turn, they go.
++    for key in 1..=3 {
++        assert!(take(&mut kept, key).is_some_and(|outcome| outcome.is_ok()));
++        keep(&mut kept, photo(key, 4, false), 10);
+     }
+     assert_eq!(keys(&kept), [2, 3]);
+-    keep(&mut kept, 4, &opened(4), false, 10);
+-    assert_eq!(keys(&kept), [2, 3], "the rest of the selection stays");
+-    keep(&mut kept, 5, &opened(2), false, 10);
+-    assert_eq!(keys(&kept), [2, 3, 5]);
+-    keep(&mut kept, 6, &opened(11), true, 10);
++    keep(&mut kept, photo(4, 11, false), 10);
+     assert!(kept.is_empty(), "larger than the limit isn't kept");
+ }
+ 
++#[test]
++fn a_photo_that_does_not_open_is_opened_once_for_its_use() {
++    let refused = |waiting| Kept { key: 1, outcome: Err(NO_RAW), waiting };
++    let mut kept = VecDeque::new();
++    keep(&mut kept, refused(true), 10);
++    assert_eq!(take(&mut kept, 1).map(|outcome| outcome.is_err()), Some(true), "its use finds why");
++    keep(&mut kept, refused(false), 10);
++    assert!(kept.is_empty(), "and the next one tries again");
++}
++
++#[test]
++fn a_raw_photo_that_lists_its_pictures_at_its_end_may_be_one() {
++    // The first list 100 000 bytes in: what is read of the file first doesn't hold it.
++    let mut late = b"II*\0".to_vec();
++    late.extend(100_000u32.to_le_bytes());
++    late.resize(100_000, 0);
++    directory(&mut late, &[shorts(262, &[32803])]);
++    let start = &late[..64 << 10];
++    assert!(is_one(&late) && !is_one(start) && lists_past(start));
++    let scan = picture(4, 4, [1, 2, 3], Format::Tiff);
++    assert!(!lists_past(&scan) && !lists_past(b"\xff\xd8\xff\xe0"));
++}
++
+ /// Windows needs its image extensions, so these run with `--ignored`. The HEIC and AVIF ones hold for an FFmpeg in
+ /// their place too: `OS_STILL_NO_SYSTEM=1 PDFVISOR_FFMPEG=<its path>`.
+ #[cfg(any(windows, target_os = "macos"))]
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index c6f7ef7ea..7a888a664 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -1052,7 +1052,7 @@ impl PdfCraftApp {
+ 
+     /// The File ▸ Open request: [`Self::open_filters`], one `filter` per type.
+     fn open_request() -> PickRequest {
+-        Self::open_filters().iter().fold(PickRequest::open_many("document"), |request, filter| {
++        Self::open_filters().iter().fold(PickRequest::open_many(super::picks::OPEN_DOCUMENT), |request, filter| {
+             let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+             request.filter(&filter.name, &extensions)
+         })
+diff --git a/crates/ui-egui/src/app/picks.rs b/crates/ui-egui/src/app/picks.rs
+index 0f2ade154..bc70d8834 100644
+--- a/crates/ui-egui/src/app/picks.rs
++++ b/crates/ui-egui/src/app/picks.rs
+@@ -9,6 +9,7 @@
+ use std::collections::BTreeMap;
+ use std::io::Read as _;
+ use std::path::{Path, PathBuf};
++use std::sync::Arc;
+ 
+ use craft::host::queue::{JobQueue, Priority, QueueOptions, QueueOrder};
+ use craft::host::{Host, PickId, PickRequest, Picked, Wake};
+@@ -39,6 +40,21 @@ type Use = Box<dyn FnOnce(&mut PdfCraftApp, &egui::Context)>;
+ /// Photos that opened, each named, with what each is short of.
+ type OpenedPhotos = Vec<(String, Vec<Shortfall>)>;
+ 
++/// Where a photo's file is.
++pub(crate) enum PhotoFile {
++    Path(PathBuf),
++    Bytes(Arc<Vec<u8>>),
++}
++
++impl PhotoFile {
++    fn read(self) -> std::io::Result<Arc<Vec<u8>>> {
++        match self {
++            Self::Path(path) => std::fs::read(path).map(Arc::new),
++            Self::Bytes(bytes) => Ok(bytes),
++        }
++    }
++}
++
+ /// HEIC, AVIF and camera raw photos being opened away from the frame thread, which a large raw photo would
+ /// hold for a second or more.
+ pub(crate) struct Photos {
+@@ -55,16 +71,19 @@ impl Photos {
+     }
+ }
+ 
++/// The purpose of File ▸ Open's request.
++pub(crate) const OPEN_DOCUMENT: &str = "document";
++
+ /// How much of a file is read to see whether it is a photo: most raw files list their pictures within it.
+ const PHOTO_HEAD_BYTES: u64 = 64 << 10;
+ 
+-/// Whether the file at `path` is a photo the operating system opens, by its extension or else by how it starts:
+-/// a HEIC photo is at times called .jpg.
++/// Whether the file at `path` is, or may be, a photo the operating system opens, by its extension or else by how it
++/// starts: a HEIC photo is at times called .jpg.
+ fn is_photo(path: &Path) -> bool {
+     let starts_as_one = || {
+         let mut head = Vec::new();
+         std::fs::File::open(path)?.take(PHOTO_HEAD_BYTES).read_to_end(&mut head)?;
+-        std::io::Result::Ok(system_picture::is_one(&head))
++        std::io::Result::Ok(system_picture::is_one(&head) || system_picture::lists_past(&head))
+     };
+     // A file that can't be read is reported by what uses it.
+     system_picture::named(&path.to_string_lossy()) || starts_as_one().unwrap_or(false)
+@@ -74,19 +93,33 @@ impl PdfCraftApp {
+     /// Runs `then`, which uses the files at `paths`, once the photos among them that the operating system
+     /// opens have been opened: the engine finds them ready. Runs it at once when there are none.
+     pub(crate) fn with_photos_opened(&mut self, ctx: &egui::Context, paths: &[PathBuf], then: impl FnOnce(&mut Self, &egui::Context) + 'static) {
+-        let photos: Vec<PathBuf> = paths.iter().filter(|path| is_photo(path)).cloned().collect();
++        let named = |path: &PathBuf| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
++        let photos = paths.iter().filter(|path| is_photo(path)).map(|path| (named(path), PhotoFile::Path(path.clone()))).collect();
++        self.open_photos_then(ctx, photos, then);
++    }
++
++    /// Runs `then`, which uses the named `photos`, once they are open; at once when there are none.
++    pub(crate) fn open_photos_then(
++        &mut self,
++        ctx: &egui::Context,
++        photos: Vec<(String, PhotoFile)>,
++        then: impl FnOnce(&mut Self, &egui::Context) + 'static,
++    ) {
+         if photos.is_empty() {
+             return then(self, ctx);
+         }
++        // What an earlier selection left unused (its dialog was cancelled) makes room.
++        if self.photos.waiting.is_empty() {
++            system_picture::forget_unused();
++        }
+         self.photos.asked += 1;
+         self.photos.waiting.insert(self.photos.asked, Box::new(then));
+         self.notify_tr("Opening photos…");
+         self.photos.queue.submit(self.photos.asked, Priority::VISIBLE, move |_| {
+             let mut opened = Vec::new();
+-            for path in photos {
+-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
++            for (name, file) in photos {
+                 // A file that can't be read, or a panic in opening it, is reported when `then` uses the file.
+-                let Ok(bytes) = std::fs::read(&path) else { continue };
++                let Ok(bytes) = file.read() else { continue };
+                 let short = pdfcraft_engine::guard(|| system_picture::open_ahead(&name, &bytes)).unwrap_or_default();
+                 opened.push((name, short));
+             }
+@@ -128,8 +161,9 @@ impl PdfCraftApp {
+         target: Option<PickTarget>,
+         then: impl FnOnce(&mut PdfCraftApp, &egui::Context, Picked) + 'static,
+     ) -> PickId {
+-        // Only a picker that offers photos has them opened: a file to attach goes in as it is.
+-        let photos = request.filters.iter().flat_map(|f| &f.extensions).any(|e| system_picture::named(&format!(".{e}")));
++        // Only a picker that offers photos has them opened: a file to attach goes in as it is. For File ▸ Open the open
++        // worker opens them, and says what they are short of.
++        let photos = request.purpose != OPEN_DOCUMENT && request.filters.iter().flat_map(|f| &f.extensions).any(|e| system_picture::named(&format!(".{e}")));
+         let id = self.host.files().pick(request);
+         self.picks.waiting.insert(id, (target, photos, Box::new(then)));
+         id
+diff --git a/crates/ui-egui/src/editing.rs b/crates/ui-egui/src/editing.rs
+index 9bda64c7e..a2c86b296 100644
+--- a/crates/ui-egui/src/editing.rs
++++ b/crates/ui-egui/src/editing.rs
+@@ -5,6 +5,7 @@ use craft::behavior::edit_history::Step;
+ use pdfcraft_engine::Edit;
+ 
+ use crate::PdfCraftApp;
++use crate::app::picks::PhotoFile;
+ 
+ mod close;
+ pub(crate) mod save;
+@@ -163,6 +164,17 @@ fn form_edit_pages(
+     (changed_pages, unbaked)
+ }
+ 
++/// The file of the custom stamp `edit` places, when it is a photo that has to be opened first.
++fn unopened_photo(edit: &Edit) -> Option<(String, PhotoFile)> {
++    use pdfcraft_engine::system_picture;
++    match edit {
++        Edit::AddCustomStamp { file, .. } if system_picture::is_one(&file.bytes) && !system_picture::is_ready(&file.bytes) => {
++            Some((file.name.clone(), PhotoFile::Bytes(file.bytes.clone())))
++        }
++        _ => None,
++    }
++}
++
+ impl PdfCraftApp {
+     /// Apply an edit to the active document. Returns `true` on success; failures are shown.
+     pub fn apply_edit(&mut self, ctx: &egui::Context, edit: Edit) -> bool {
+@@ -943,6 +955,17 @@ impl PdfCraftApp {
+     /// user has been told why, so the typing isn't lost and the caller can stop.
+     fn apply_queued_edit(&mut self, ctx: &egui::Context, i: usize) -> bool {
+         let Some(view) = self.views.get_mut(i) else { return true };
++        // The library keeps a stamp's own file: the first use of a photo's since the app started opens it.
++        if let Some(edit) = view.session.pending_edit.take_if(|edit| unopened_photo(edit).is_some()) {
++            let photo = unopened_photo(&edit).into_iter().collect();
++            let target = self.pick_target(self.active_ids().map(|(_, id)| id));
++            self.open_photos_then(ctx, photo, move |app, ctx| {
++                if app.still_pick_target(target) {
++                    app.apply_edit(ctx, edit);
++                }
++            });
++            return true;
++        }
+         let queued_text = view.session.content.queued.take();
+         let Some(edit) = view.session.pending_edit.take() else {
+             if let Some(queued) = queued_text {
+diff --git a/crates/ui-egui/src/platform/open_worker/tests.rs b/crates/ui-egui/src/platform/open_worker/tests.rs
+index f79429723..c465f3ab4 100644
+--- a/crates/ui-egui/src/platform/open_worker/tests.rs
++++ b/crates/ui-egui/src/platform/open_worker/tests.rs
+@@ -185,6 +185,13 @@ impl Rig {
+         })
+     }
+ 
++    /// Answers Insert from File's picker with `file`.
++    fn insert(&mut self, file: &TempFile) {
++        self.h.state_mut().insert_from_file_dialog();
++        assert!(self.files.answer(Picked::Paths(vec![file.0.clone()])).is_some(), "the picker is open");
++        self.h.run_steps(3);
++    }
++
+     fn password_dialog(&self) -> bool {
+         self.h.query_all_by_label("Password").next().is_some()
+     }
+@@ -758,6 +765,86 @@ fn a_photo_called_like_another_picture_opens_away_from_the_frame_too() {
+     assert!(rig.notice_says(PREVIEW_OPENED));
+ }
+ 
++#[test]
++fn a_raw_photo_that_lists_its_pictures_at_its_end_opens_away_from_the_frame_too() {
++    let mut rig = Rig::new();
++    // The list comes after the part of the file that is read to tell a photo.
++    let mut raw = b"II*\0".to_vec();
++    raw.extend(80_000u32.to_le_bytes());
++    raw.resize(80_000, 0);
++    raw.extend(&raw_photo(90, 48)[8..]);
++    let file = TempFile::new("list-at-end", "tif", &raw);
++    rig.insert(&file);
++    assert!(rig.jobs.waiting() > 0 && rig.h.state().picks_pending(), "the photo waits for its job");
++    rig.jobs.run_all();
++    rig.h.run_steps(2);
++    assert_eq!(rig.h.state().session.docs()[0].info.pages.len(), 4);
++    assert!(rig.notice_says(PREVIEW_OPENED));
++}
++
++#[test]
++fn a_photo_picked_again_is_named_again() {
++    let mut rig = Rig::new();
++    let photo = raw_photo(90, 49);
++    // One photo under two names, so that its two notices tell apart.
++    for case in ["first", "again"] {
++        let file = TempFile::new(case, "nef", &photo);
++        rig.insert(&file);
++        rig.jobs.run_all();
++        rig.h.run_steps(2);
++        assert!(rig.notice_says(&format!("{PREVIEW_OPENED} {}.", file.name())));
++    }
++    assert_eq!(rig.h.state().session.docs()[0].info.pages.len(), 5);
++}
++
++#[test]
++fn a_photo_opened_as_a_document_is_opened_by_the_open_worker_alone() {
++    let mut rig = Rig::empty();
++    let file = TempFile::new("open-dialog", "nef", &raw_photo(90, 50));
++    rig.h.state_mut().open_dialog();
++    assert!(rig.files.answer(Picked::Paths(vec![file.0.clone()])).is_some(), "the picker is open");
++    rig.h.run_steps(3);
++    assert!(!rig.notice_says("Opening photos…"));
++    rig.release();
++    assert_eq!(rig.tabs(), 1);
++    assert!(rig.notice_says(PREVIEW_OPENED));
++}
++
++/// A stamp saved from a photo keeps the photo's own file: the first one placed since the app started opens it.
++#[test]
++fn a_saved_stamp_of_a_photo_opens_away_from_the_frame() {
++    let mut rig = Rig::new();
++    let stamp = crate::stamps_ui::CustomStamp {
++        category: "Company".into(),
++        name: "seal".into(),
++        file: "seal.nef".into(),
++        page: 0,
++        data: Arc::new(raw_photo(90, 51)),
++        line: None,
++    };
++    rig.h.state_mut().custom_stamps.push(stamp);
++    let stamps = |rig: &Rig| rig.h.state().session.docs()[0].info.annotations.iter().filter(|a| a.subtype == "Stamp").count();
++    for placed in [1, 2] {
++        rig.h.state_mut().quick_tool = crate::QuickTool::CustomStamp(0);
++        rig.h.run_steps(2);
++        let page = rig.h.state().views[0].page_screen_rect(0).expect("the page is on screen");
++        let at = page.min + page.size() * 0.5;
++        rig.h.hover_at(at);
++        rig.h.run_steps(1);
++        rig.h.drag_at(at);
++        rig.h.run_steps(1);
++        rig.h.drop_at(at);
++        rig.h.run_steps(3);
++        if placed == 1 {
++            assert_eq!(stamps(&rig), 0);
++            assert!(rig.jobs.waiting() > 0 && rig.h.state().picks_pending(), "the photo waits for its job");
++            rig.jobs.run_all();
++            rig.h.run_steps(2);
++        }
++        assert_eq!(stamps(&rig), placed);
++    }
++}
++
+ #[test]
+ fn a_raw_photo_whose_file_was_cut_short_is_named() {
+     let mut rig = Rig::new();
+diff --git a/crates/ui-egui/src/workflows/create_ui.rs b/crates/ui-egui/src/workflows/create_ui.rs
+index bc25bda1b..bea09eee5 100644
+--- a/crates/ui-egui/src/workflows/create_ui.rs
++++ b/crates/ui-egui/src/workflows/create_ui.rs
+@@ -79,7 +79,7 @@ fn image_import_dialog(ctx: &egui::Context, count: usize) -> HostedParamDialog {
+ pub(crate) fn pass(app: &mut PdfCraftApp) {
+     let Some(result) = app.dialogs.take_by_id::<HostedParamDialog>(dialog_id(IMAGES_DIALOG)) else { return };
+     let Some(draft) = app.image_import.take() else { return };
+-    let DialogResult::Ok(answer) = result else { return };
++    let DialogResult::Ok(answer) = result else { return pdfcraft_engine::system_picture::forget_unused() };
+     let resolution = match answer.fields.text("resolution") {
+         Some("72") => pdfcraft_engine::ImageResolution::Dpi(72.0),
+         Some("custom") => pdfcraft_engine::ImageResolution::Dpi(answer.fields.int("dpi").unwrap_or(300) as f64),

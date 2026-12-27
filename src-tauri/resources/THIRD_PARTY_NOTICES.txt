@@ -33050,12 +33050,48 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       vendor/os-still/src/tests.rs
       vendor/os-still/src/wic.rs
       vendor/os-still/testdata/quad-alpha.avif
+  0011-pictures-through-ffmpeg.patch — HEIC and AVIF photos the system can't open are read by the user's FFmpeg.
+      crates/format/src/raw.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/system_picture_tests.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/tiff.rs
+  0012-one-window-only.patch — when the open window doesn't answer, this one ends instead of opening the file twice.
+      apps/figcraft/src/main.rs
+      apps/figcraft/src/services.rs
+      apps/figcraft/src/services_tests.rs
+      apps/figcraft/src/single_instance.rs
+      apps/figcraft/src/startup.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/dialogs.rs
+  0013-pictures-under-other-names.patch — photos under another format's name open off the window's thread.
+      crates/engine/src/cmd/create.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/src/codec_free_tests.rs
+      crates/format/src/raw.rs
+      crates/format/src/system_picture.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/tiff.rs
+  0014-more-korean.patch — the words that stayed English in the Korean interface.
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/framework.rs
+      crates/ui-egui/src/framework_ko.tsv
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/tests.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),
 no HEIF / AVIF, OpenEXR, JPEG XL or camera raw decoders. WebP still images are decoded (image-webp).
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging
-Component, ImageIO); none is compiled in.
+Component, ImageIO), and HEIC and AVIF photos those can't open by the user's own FFmpeg, which is not
+included; none is compiled in.
 
 Fonts compiled in: egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons) and Inter
 (SIL Open Font License 1.1). Interface icons: Lucide (ISC), Phosphor (MIT), Tabler (MIT), IBM Carbon
@@ -60633,6 +60669,250 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/engine/src/ffmpeg_bridge.rs
       crates/engine/src/ffmpeg_bridge_tests.rs
       crates/platform/src/restarting.rs
+  0039-files-cut-short-say-so.patch — a movie whose end is missing says how much of it there is.
+      crates/codecs/src/avi.rs
+      crates/codecs/src/cut_off_tests.rs
+      crates/codecs/src/lib.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/codecs/src/mxf.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/lib.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0040-the-sound-of-a-picture-nothing-reads.patch — an MXF file whose picture nothing can read is imported as its sound.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+  0041-openexr-in-other-compressions.patch — OpenEXR in PIZ, PXR24, B44, B44A and part of DWAA/DWAB is read by the user's FFmpeg.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/tests.rs
+      crates/media/src/still/system.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0042-the-other-eye-of-a-stereo-movie.patch — the other eye of an MV-HEVC movie, or both side by side, as an item of its own.
+      crates/engine/src/color.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/engine/src/media_watch.rs
+      crates/engine/src/project_manager.rs
+      crates/engine/src/relink.rs
+      crates/project/src/item.rs
+      crates/project/src/lib.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/panels/project_views.rs
+  0043-large-mpeg-2-streams-open-ahead.patch — a large MPEG-1/2 stream opens on another thread, and mixed pulldown keeps its time.
+      crates/codecs/src/mpeg2_es.rs
+      crates/codecs/src/mpeg2_es/tests.rs
+      crates/engine/src/system_photos.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0044-copies-keep-the-colors-of-their-original.patch — proxies and converted copies of HDR originals stay HDR.
+      crates/engine/src/proxies.rs
+      crates/engine/src/proxies_tests.rs
+      crates/export/src/encoders.rs
+      crates/export/src/hdr_tests.rs
+      crates/export/src/job.rs
+  0045-zeros-in-place-of-pictures-are-none.patch — a download that stopped and is filled with zeros is said to be cut short.
+      crates/codecs/src/cut_off_tests.rs
+      crates/codecs/src/mp4.rs
+  0046-heic-and-avif-photos-open-with-ffmpeg-too.patch — HEIC and AVIF photos the system can't open are read by the user's FFmpeg.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/src/lib.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/tiff.rs
+  0047-imported-pictures-make-room-in-memory.patch — decoded still pictures share one limit in memory.
+      crates/codecs/src/gop.rs
+      crates/codecs/src/mpeg2_es.rs
+      crates/codecs/src/mpeg2_es/tests.rs
+      crates/engine/src/perf.rs
+      crates/engine/src/system_photos.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/src/ahead.rs
+      crates/media/src/lib.rs
+      crates/media/src/reader.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/tests.rs
+      crates/media/src/still/hdr.rs
+      crates/media/src/still/kept.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+  0048-files-that-take-long-open-off-the-window-thread.patch — relinking, searching, reloading and files named at the start open ahead.
+      apps/filmcraft/src/main.rs
+      crates/engine/src/media_watch.rs
+      crates/engine/src/relink.rs
+      crates/engine/src/system_photos.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/panels/media_dialogs.rs
+      crates/ui-egui/tests/it/media_ui.rs
+  0049-large-photos-have-thumbnails.patch — raw, HEIC and AVIF photos over 64 MB have thumbnails in the media browser.
+      crates/engine/src/media_browser_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/reader.rs
+      crates/media/src/still/system/tests.rs
+  0050-codec-shown-is-the-one-opened-with-here.patch — what a photo lacks is told as this computer opened it, not as the project says.
+      crates/engine/src/panels.rs
+      crates/engine/src/project_tools.rs
+      crates/ui-egui/src/panels/info.rs
+      crates/ui-egui/src/panels/info_dialogs.rs
+      crates/ui-egui/src/panels/metadata.rs
+      crates/ui-egui/src/panels/project_views.rs
+  0051-titles-read-an-installed-font.patch — Korean, Japanese, Chinese and Devanagari in titles are drawn with an installed font.
+      crates/text/src/fonts.rs
+      crates/text/tests/missing_char_font.rs
+      crates/ui-egui/src/appearance.rs
+      crates/ui-egui/src/i18n.rs
+      crates/ui-egui/src/i18n/tests.rs
+  0052-remaining-english-in-korean.patch — events, jobs, reasons and the pictures of unreadable media in Korean.
+      crates/engine/src/commands.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/media_pool.rs
+      crates/engine/src/relink_tests.rs
+      crates/render/src/offline.rs
+      crates/render/src/tests.rs
+      crates/ui-egui/src/app/frame.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/app/prefs.rs
+      crates/ui-egui/src/app/window.rs
+      crates/ui-egui/src/i18n.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/jobs.rs
+      crates/ui-egui/src/panels/caption_export.rs
+      crates/ui-egui/src/panels/command_forms.rs
+      crates/ui-egui/src/panels/events.rs
+      crates/ui-egui/src/panels/export_mode/queue.rs
+      crates/ui-egui/src/panels/folder_recovery.rs
+      crates/ui-egui/src/panels/frame_export.rs
+      crates/ui-egui/src/panels/interchange_export.rs
+      crates/ui-egui/src/panels/media_dialogs.rs
+      crates/ui-egui/src/panels/monitor_view.rs
+      crates/ui-egui/src/panels/project_forms.rs
+      crates/ui-egui/src/panels/tts.rs
+      crates/ui-egui/src/panels/voiceover.rs
+      crates/ui-egui/src/panels/workspaces.rs
+      crates/ui-egui/src/source_playback.rs
+  0053-sixteen-bit-pictures-keep-their-codes.patch — PNG and TIFF with 16 bits per channel are not cut to 8.
+      crates/engine/src/frame_export_tests.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/tests/still_orientation.rs
+  0054-tests-of-raw-tags-at-the-end-and-of-fonts-read-late.patch — tests only: raw tags at the end of a file, and when 0051's font test can run.
+      crates/media/src/still/system/tests.rs
+      crates/text/tests/missing_char_font.rs
+  0055-ten-bit-files-are-packed-from-the-float-picture-as-it-is-rendered.patch — DPX sequences have the ten bits their name says, and v210 takes a third of the memory.
+      crates/export/src/convert.rs
+      crates/export/src/encoders.rs
+      crates/export/src/job.rs
+      crates/export/src/pipeline.rs
+      crates/export/src/raster.rs
+      crates/export/src/registry.rs
+      crates/export/src/run.rs
+      crates/export/src/settings.rs
+      crates/export/src/still_encode.rs
+      crates/export/src/ten_bit_tests.rs
+      crates/export/src/uncompressed_tests.rs
+  0056-intel-encoders-open-one-at-a-time.patch — opening two Intel encoders at once no longer ends the app.
+      crates/platform/src/qsv/session.rs
+      crates/platform/tests/it/qsv_export.rs
+  0057-intel-encoders-keep-to-the-bitrate-they-are-asked-for.patch — Quick Sync exports with the bitrate that was asked for.
+      crates/platform/src/qsv/session.rs
+      crates/platform/tests/it/qsv_export.rs
+  0058-an-hdr-export-names-the-display-its-media-were-mastered-on.patch — an HDR (PQ) export names the brightness of the display its media were mastered on.
+      crates/export/src/format.rs
+      crates/export/src/hdr_tests.rs
+      crates/export/src/job.rs
+      crates/export/src/mkv_out.rs
+      crates/platform/src/amf/export.rs
+      crates/platform/src/nvenc/export.rs
+      crates/platform/src/qsv/export.rs
+      crates/platform/tests/it/nvenc_hevc_export.rs
+      crates/platform/tests/nvenc_hevc_hdr_export.rs
+  0059-exports-can-hold-a-quality-instead-of-a-bitrate.patch — an export can keep a quality (CRF) instead of a bitrate.
+      crates/engine/src/commands.rs
+      crates/engine/src/export_tests.rs
+      crates/engine/src/export_tools.rs
+      crates/export/src/format.rs
+      crates/export/src/settings.rs
+      crates/export/src/settings_tests.rs
+      crates/platform/examples/nvenc-probe-recovery.rs
+      crates/platform/src/amf/export.rs
+      crates/platform/src/amf/mod.rs
+      crates/platform/src/amf/session.rs
+      crates/platform/src/hardware_encode.rs
+      crates/platform/src/nvenc.rs
+      crates/platform/src/nvenc/export.rs
+      crates/platform/src/nvenc/session.rs
+      crates/platform/src/qsv/export.rs
+      crates/platform/src/qsv/mod.rs
+      crates/platform/src/qsv/session.rs
+      crates/platform/src/videotoolbox_encode.rs
+      crates/platform/tests/amf_export.rs
+      crates/platform/tests/amf_probe.rs
+      crates/platform/tests/it/hardware_encode.rs
+      crates/platform/tests/it/nvenc_export.rs
+      crates/platform/tests/it/qsv_export.rs
+      crates/platform/tests/nvenc_av1.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/panels/export_mode/settings.rs
+  0060-ac-3-names-the-layout-it-was-made-in.patch — AC-3 in 2.1, 3.0, 4.0 and 5.0 says so beside the 5.1 it opens in.
+      crates/codecs/src/ac3.rs
+      crates/codecs/src/ac3/tests.rs
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+  0061-ten-bit-dpx-stills-keep-their-depth.patch — DPX pictures deeper than 8 bits are not cut to 8.
+      crates/codecs/tests/it/media_oracle.rs
+      crates/media/src/dpx.rs
+      crates/media/src/still.rs
+      docs/gaps.md
+  0062-platform-unit-tests-build-on-linux.patch — tests only: the platform crate's unit tests build on Linux again (broken by 0006).
+      crates/platform/src/lib.rs
+  0063-the-other-eye-can-be-linked-again.patch — an item of 0042 can be linked again, and to a movie without a second eye.
+      crates/engine/src/color.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/relink.rs
+  0064-messages-shown-in-every-frame-are-translated-once.patch — the events panel no longer translates its records in every frame.
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
+      crates/ui-egui/src/panels/media_dialogs.rs
+  0065-aac-sound-on-macos-and-the-silence-itunes-files-start-with.patch — AAC sound plays on macOS, and the silence at the start of iTunes files is left out.
+      crates/codecs/src/mp4.rs
+      crates/platform/src/aac_audiotoolbox.rs
+      crates/platform/src/aac_tests.rs
+      crates/platform/tests/macos_aac.rs
+  0066-photos-of-macos-and-of-sonys-oldest-cameras.patch — raw photos named .tif on macOS, and those of Sony's DSC-F828 and DSLR-A100.
+      apps/filmcraft/src/main.rs
+      crates/media/src/lib.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/tests.rs
+  0067-more-korean.patch — the words of the shared dialogs and rarer panels in Korean.
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
@@ -60642,6 +60922,8 @@ and no OpenEXR writer. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM, Motion JPEG, F
 (uncompressed, RLE, ZIPS, ZIP).
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
 ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
+HEIC and AVIF photos the system can't open, and OpenEXR files with other compressions, are read by the user's own
+FFmpeg, which is not included.
 
 Among the crates listed below as "workspace", these come from the patches: filmvisor-ac3 is a modified copy of the
 AC-3 decoder of craft-libs (https://github.com/storytold/craft-libs, rev 52b9746c, MIT OR Apache-2.0) with its E-AC-3
@@ -88678,17 +88960,233 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/create/src/system_picture.rs
       crates/engine/src/signature_image.rs
       crates/engine/src/signature_scan.rs
+  0024-redaction-search-in-hidden-layers.patch — the redaction search marks text on hidden layers
+      crates/automation/src/pages.rs
+      crates/automation/src/redact.rs
+      crates/automation/src/tools.rs
+      crates/automation/tests/it/main.rs
+      crates/automation/tests/it/redact_hidden_layers.rs
+      crates/engine/src/layers.rs
+      crates/ui-egui/src/tools/redact_ui.rs
+      crates/ui-egui/src/tools/redact_ui/dialogs.rs
+      crates/ui-egui/tests/it/redact.rs
+      i18n/locales/ko/pdfcraft.tsv
+  0025-bold-italic-and-decomposed-hangul.patch — Korean is bold and slanted where the text is, and its letters make syllables
+      Cargo.lock
+      crates/annot/src/appearance.rs
+      crates/annot/src/tests.rs
+      crates/annot/src/text_style.rs
+      crates/automation/tests/it/automation.rs
+      crates/edit/src/added/draw.rs
+      crates/edit/src/added/layout.rs
+      crates/edit/src/tests.rs
+      crates/edit/src/text/rewrite.rs
+      crates/edit/src/text_session.rs
+      crates/fonts/Cargo.toml
+      crates/fonts/src/korean.rs
+      crates/fonts/src/lib.rs
+      crates/fonts/src/script.rs
+      crates/fonts/src/shaped_text.rs
+      crates/fonts/src/shaping.rs
+      crates/ui-egui/src/app/frame.rs
+  0026-korean-in-the-remaining-places.patch — Korean on redactions, stamps, captions, measurements, signatures, forms and new documents
+      crates/annot/src/appearance.rs
+      crates/annot/src/appearance/symbols.rs
+      crates/annot/src/tests.rs
+      crates/automation/src/tools.rs
+      crates/automation/tests/it/automation.rs
+      crates/create/src/lib.rs
+      crates/create/src/tests.rs
+      crates/create/src/text_font.rs
+      crates/edit/src/lib.rs
+      crates/edit/src/place.rs
+      crates/edit/src/printer_marks.rs
+      crates/edit/src/tests.rs
+      crates/fonts/src/script.rs
+      crates/redact/src/lib.rs
+      crates/redact/src/overlay.rs
+      crates/redact/src/tests.rs
+      crates/xfa/src/pdf.rs
+      crates/xfa/src/tests.rs
+      crates/xfa/src/text.rs
+  0027-korean-in-the-text-a-page-already-has.patch — text that is on the page can be edited to Korean, and recognized Korean comes out editable
+      crates/automation/src/tools.rs
+      crates/edit/src/tests.rs
+      crates/edit/src/text/fallback.rs
+      crates/engine/src/ocr.rs
+      crates/fonts/src/plan.rs
+      crates/fonts/src/script.rs
+      crates/ocr/src/lib.rs
+      crates/ui-egui/tests/it/editor_taps.rs
+  0028-field-names-read-from-a-scan.patch — the fields of a scanned form get their labels as names, and recognized lines stay whole
+      crates/automation/src/a11y/form_tools.rs
+      crates/engine/src/actions.rs
+      crates/engine/src/js.rs
+      crates/engine/src/scan_fields.rs
+      crates/engine/src/tests.rs
+      crates/ocr/src/system.rs
+      crates/ui-egui/src/workflows/js_ui.rs
+      crates/ui-egui/src/workflows/ocr_ui.rs
+  0029-leftovers-of-an-interrupted-save.patch — a save clears what an interrupted one left beside the file
+      crates/automation/src/paths.rs
+      crates/automation/tests/it/automation.rs
+      crates/platform/Cargo.toml
+      crates/platform/src/leftovers.rs
+      crates/platform/src/lib.rs
+      crates/ui-egui/src/editing/save.rs
+      crates/ui-egui/src/editing/tests.rs
+  0030-a-test-that-catches-its-fix.patch — a test that failed to catch its fix, and lint, after 0024-0028
+      crates/engine/src/layers.rs
+      crates/ocr/src/system.rs
+      crates/ui-egui/src/workflows/ocr_ui.rs
+      crates/xfa/src/pdf.rs
+  0031-pictures-through-ffmpeg.patch — photos the system can't open go to the user's FFmpeg, and more raw files are known
+      crates/create/README.md
+      crates/create/src/lib.rs
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      docs/file-format-parity.md
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/README.md
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/tiff.rs
+  0032-craft-review-copy.patch — craft-review as a copy
+      Cargo.lock
+      Cargo.toml
+      vendor/craft-review/Cargo.toml
+      vendor/craft-review/LICENSE-APACHE
+      vendor/craft-review/LICENSE-MIT
+      vendor/craft-review/README.md
+      vendor/craft-review/src/annotate.rs
+      vendor/craft-review/src/annotate_tests.rs
+      vendor/craft-review/src/collab/chat.rs
+      vendor/craft-review/src/collab/join.rs
+      vendor/craft-review/src/collab/mod.rs
+      vendor/craft-review/src/collab/presence.rs
+      vendor/craft-review/src/collab/vote.rs
+      vendor/craft-review/src/comments.rs
+      vendor/craft-review/src/lib.rs
+      vendor/craft-review/src/revisions.rs
+      vendor/craft-review/src/signature.rs
+      vendor/craft-review/src/ui/annotate.rs
+      vendor/craft-review/src/ui/annotate/overlay.rs
+      vendor/craft-review/src/ui/annotate/stories.rs
+      vendor/craft-review/src/ui/annotate/tool.rs
+      vendor/craft-review/src/ui/annotate/toolbar.rs
+      vendor/craft-review/src/ui/annotate/words.rs
+      vendor/craft-review/src/ui/avatar.rs
+      vendor/craft-review/src/ui/avatar/stories.rs
+      vendor/craft-review/src/ui/balloons.rs
+      vendor/craft-review/src/ui/balloons/stories.rs
+      vendor/craft-review/src/ui/chat.rs
+      vendor/craft-review/src/ui/chat/stories.rs
+      vendor/craft-review/src/ui/comments.rs
+      vendor/craft-review/src/ui/comments/list.rs
+      vendor/craft-review/src/ui/comments/menus.rs
+      vendor/craft-review/src/ui/comments/row.rs
+      vendor/craft-review/src/ui/comments/stories.rs
+      vendor/craft-review/src/ui/join.rs
+      vendor/craft-review/src/ui/join/stories.rs
+      vendor/craft-review/src/ui/mod.rs
+      vendor/craft-review/src/ui/presence.rs
+      vendor/craft-review/src/ui/presence/stories.rs
+      vendor/craft-review/src/ui/revisions.rs
+      vendor/craft-review/src/ui/revisions/stories.rs
+      vendor/craft-review/src/ui/signature.rs
+      vendor/craft-review/src/ui/signature/stories.rs
+      vendor/craft-review/src/ui/thread.rs
+      vendor/craft-review/src/ui/thread/mention.rs
+      vendor/craft-review/src/ui/thread/note_popup.rs
+      vendor/craft-review/src/ui/thread/pins.rs
+      vendor/craft-review/src/ui/thread/popover.rs
+      vendor/craft-review/src/ui/thread/stories.rs
+      vendor/craft-review/src/ui/versions.rs
+      vendor/craft-review/src/ui/versions/stories.rs
+      vendor/craft-review/src/ui/vote.rs
+      vendor/craft-review/src/ui/vote/stories.rs
+      vendor/craft-review/src/versions.rs
+      vendor/craft-review/src/versions_tests.rs
+      vendor/craft-review/tests/it/annotate.rs
+      vendor/craft-review/tests/it/balloons.rs
+      vendor/craft-review/tests/it/collab.rs
+      vendor/craft-review/tests/it/comments.rs
+      vendor/craft-review/tests/it/main.rs
+      vendor/craft-review/tests/it/note_popup.rs
+      vendor/craft-review/tests/it/signature.rs
+  0033-more-photos-as-a-signature.patch — the signature pad's Image tab takes HEIC, AVIF and camera raw photos
+      crates/ui-egui/src/dialogs/signature.rs
+      crates/ui-egui/src/tools/fill_sign/scan.rs
+      crates/ui-egui/tests/it/fill_sign.rs
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/craft-review/src/signature.rs
+      vendor/craft-review/src/ui/signature.rs
+  0034-photos-off-the-window-thread.patch — photos no longer open on the window's thread, and one chosen again is named again
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/picks.rs
+      crates/ui-egui/src/editing.rs
+      crates/ui-egui/src/platform/open_worker/tests.rs
+      crates/ui-egui/src/workflows/create_ui.rs
+  0035-copied-picture-files.patch — picture files are pasted, and an XFA image field takes photos
+      crates/engine/src/edit.rs
+      crates/engine/src/edit/run.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/tests.rs
+      crates/engine/src/xfa_form.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/clipboard.rs
+      crates/ui-egui/src/app/frame.rs
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/commands.rs
+      crates/ui-egui/src/lib.rs
+      crates/ui-egui/src/tools/content_ui.rs
+      crates/ui-egui/src/workflows/create_ui.rs
+      crates/xfa/src/data.rs
+      crates/xfa/src/data/import.rs
+      crates/xfa/src/lib.rs
+  0036-automation-tells-what-photos-lack.patch — every tool names the photos it used that are short of something
+      crates/automation/src/assemble.rs
+      crates/automation/src/dispatch.rs
+      crates/automation/src/mcp.rs
+      crates/automation/tests/it/automation.rs
+      crates/create/src/system_picture.rs
+  0037-two-page-view-fills-the-window.patch — going to a page beside another shows that page
+      crates/ui-egui/tests/it/view.rs
+      vendor/craft-pages/src/ui/view.rs
+  0038-western-text-is-not-korean.patch — a Western text file with « or ° beside a no-break space isn't read as Korean
+      crates/create/src/lib.rs
+      crates/create/src/tests.rs
+  0039-more-korean.patch — the words that stayed English in the Korean interface
+      crates/ui-egui/src/app/prefs.rs
+      crates/ui-egui/src/canvas.rs
+      crates/ui-egui/src/dialogs/properties.rs
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/script_dialog.rs
+      crates/ui-egui/src/tools/content_ui.rs
+      crates/ui-egui/src/workflows/combine_ui/session.rs
+      crates/ui-egui/src/workflows/ocr_verify.rs
+      i18n/locales/ko/common.tsv
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/tests.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
 models, no updater, no video or audio codecs, no OpenEXR, JPEG XL, HEIF / AVIF or camera raw decoders, no PRC 3D.
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
 ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
+HEIC and AVIF photos the system can't open are read by the user's own FFmpeg, which is not included.
 
-Among the crates listed below as "workspace", these come from the patches: craft-image-codecs, craft-theme and
-craft-pages are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,
+Among the crates listed below as "workspace", these come from the patches: craft-image-codecs, craft-theme,
+craft-pages and craft-review are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,
 MIT OR Apache-2.0) - the first without modules, the second without its Adwaita and Breeze built-in themes, the third
-with another way of scrolling documents of mixed page sizes. os-still is Gitpervisor's own crate.
+with another way of scrolling documents of mixed page sizes, the fourth with more kinds of photos in its signature
+window. os-still is Gitpervisor's own crate.
 
 Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)
 and egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons). The upstream files below also name
@@ -100984,13 +101482,11 @@ craft-quit 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-li
 --- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
-craft-review 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58
+craft-review 0.1.0 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as allocator-api2 0.2.21: LICENSE-APACHE
 
 --- LICENSE-MIT: same text as craft 0.1.0: LICENSE-MIT
-
---- NOTICE: same text as craft 0.1.0: NOTICE
 
 ==============================================================================
 craft-rtf 0.1.0 — MIT OR Apache-2.0 — https://github.com/storytold/craft-libs@9888a58

@@ -1,0 +1,497 @@
+Pdfvisor patch 0027 — text that is on the page can be edited to Korean, and recognized Korean comes out editable
+
+Base: v0.23.2 + 0001-0026.
+
+Edit text refused Korean in a paragraph whose own font lacks it, which is every paragraph of a document in another
+language. The installed Korean font is now the last of the faces the editor falls back to, behind the bundled ones, bold
+where the paragraph is; the character no face has is still named and nothing changes. Like the other fallback faces it is
+written as outlines with the text beside them (Type 3), so the result can be searched, copied and edited again.
+
+The "Editable text" output of Recognize Text wrote Korean as `?`. A word the bundled faces don't cover is now drawn from
+the installed font inside the box it was read from, turned ones too.
+
+- crates/edit/src/text/fallback.rs: `type3_faces`.
+- crates/fonts/src/plan.rs: `TextPlan::beside`, `add_shaped_fonts`; script.rs: faces inside font collections.
+- crates/ocr/src/lib.rs, crates/engine/src/ocr.rs: the visible text layer.
+- crates/automation/src/tools.rs: the description of `text_edit`.
+
+diff --git a/crates/automation/src/tools.rs b/crates/automation/src/tools.rs
+index 490bcc568..6df9537fc 100644
+--- a/crates/automation/src/tools.rs
++++ b/crates/automation/src/tools.rs
+@@ -1745,7 +1745,7 @@ pub fn tools() -> Vec<ToolDef> {
+             .ro()
+             .cmd("edit.edit_text")
+             .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "paragraph": { "type": "integer", "minimum": 1 }, "text": { "type": "string" }, "size": { "type": "number" }, "width": { "type": "number" }, "font_resource":{"type":"string"}, "ranges":{"type":"array","maxItems":1024,"items":{"type":"object"}} }), &["doc", "page", "paragraph"])),
+-        t("text_edit", "Edit text", "Replace the text of one paragraph (paragraph, from text_paragraphs: rewrapped to the paragraph's width with its line spacing) or one line (line, from text_lines) in place, keeping position, size and colour. For a mixed-style region, editor_text supplies visual row breaks; surviving text keeps its source-run styles and inserted text inherits the surrounding run. For a paragraph, also change its formatting: font (helvetica, times, courier) with bold/italic, size (points), color (#rrggbb), align (left, center, right, justify), underline, line_spacing (× size), char_spacing (points) and scale (horizontal, percent), or move it (dx, dy in points; up is +dy) and rewrap it to a new width (points); text may then be omitted. Its own font is reused when it can show every character and no font/weight change is requested; otherwise it uses a standard font matching the source style or, for text no standard font can show, real fallback outlines from PdfCraft's own faces, from the one that has every character: the craft-fonts Japanese faces (Mincho/Gothic matching the requested/source family and available weight) or, behind them, the bundled Inter face, which carries the Latin, Greek and Cyrillic letters they lack (Uzbek қ, Kazakh ә). The result shows the font used, and for a paragraph its text unless the document's security doesn't allow copying. Missing Japanese weights use Regular, not synthetic bold; the small web build has only Gothic Regular. Paragraph bold may be set without font to keep the source family. Text that no available font can show is refused. A paragraph number is refused when an earlier edit merged that paragraph into a neighbour (list the page again); the result's stale_paragraphs names the numbers gone. Undoable.")
++        t("text_edit", "Edit text", "Replace the text of one paragraph (paragraph, from text_paragraphs: rewrapped to the paragraph's width with its line spacing) or one line (line, from text_lines) in place, keeping position, size and colour. For a mixed-style region, editor_text supplies visual row breaks; surviving text keeps its source-run styles and inserted text inherits the surrounding run. For a paragraph, also change its formatting: font (helvetica, times, courier) with bold/italic, size (points), color (#rrggbb), align (left, center, right, justify), underline, line_spacing (× size), char_spacing (points) and scale (horizontal, percent), or move it (dx, dy in points; up is +dy) and rewrap it to a new width (points); text may then be omitted. Its own font is reused when it can show every character and no font/weight change is requested; otherwise it uses a standard font matching the source style or, for text no standard font can show, real fallback outlines from PdfCraft's own faces, from the one that has every character: the craft-fonts Japanese faces (Mincho/Gothic matching the requested/source family and available weight) or, behind them, the bundled Inter face, which carries the Latin, Greek and Cyrillic letters they lack (Uzbek қ, Kazakh ә); Hangul comes from the Korean font installed on this machine. The result shows the font used, and for a paragraph its text unless the document's security doesn't allow copying. Missing Japanese weights use Regular, not synthetic bold; the small web build has only Gothic Regular. Paragraph bold may be set without font to keep the source family. Text that no available font can show is refused. A paragraph number is refused when an earlier edit merged that paragraph into a neighbour (list the page again); the result's stale_paragraphs names the numbers gone. Undoable.")
+             .cmd("edit.edit_text")
+             .with(schema(
+                 json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "line": { "type": "integer", "minimum": 1 },
+diff --git a/crates/edit/src/tests.rs b/crates/edit/src/tests.rs
+index d7faecdac..ddda62f18 100644
+--- a/crates/edit/src/tests.rs
++++ b/crates/edit/src/tests.rs
+@@ -3163,16 +3163,17 @@ fn japanese_paragraph_keeps_ideographic_spaces() {
+     assert_eq!(text::text_lines(&reopen(&doc), 0).unwrap()[0].text, replacement);
+ }
+ 
+-/// Without craft-fonts there is no Japanese face: editing in Japanese is a clear error that
+-/// leaves the page untouched, never a panic; Latin edits work as before.
++/// Without craft-fonts there is no Japanese face, and where no Korean font that has the characters
++/// is installed either, editing in Japanese is a clear error that leaves the page untouched, never a
++/// panic; Latin edits work as before.
+ #[test]
+ fn japanese_edit_without_craft_fonts_is_a_clear_error() {
+     let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
+     let before = page_content_bytes(&doc, 0);
+     let line = text::replace_line(&mut doc, 0, 0, "日本語の文字");
+     let block = text::replace_block(&mut doc, 0, 0, "日本語の文字");
+-    if pdfcraft_fonts::document_japanese_font().is_some() {
+-        eprintln!("built with craft-fonts: the Japanese edits succeed (checked by the tests above)");
++    if pdfcraft_fonts::document_japanese_font().is_some() || pdfcraft_fonts::korean::korean_font().is_some() {
++        eprintln!("built with craft-fonts, or a Korean font is installed: the Japanese edits succeed");
+         assert!(line.is_ok() && block.is_ok());
+         return;
+     }
+@@ -8761,6 +8762,63 @@ fn added_korean_text_is_bold_slanted_and_put_together() {
+     assert!(lines.iter().any(|l| l == "한글.pdf"), "{lines:?}");
+ }
+ 
++/// Pdfvisor: text that is already on a page is replaced with Korean, in a line and in a paragraph,
++/// bold where it was bold; it reads back as typed, is replaced again, and an unknown character is
++/// refused with nothing changed.
++#[test]
++fn text_on_the_page_is_replaced_with_korean() {
++    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Original) Tj ET");
++    if pdfcraft_fonts::korean::korean_font().is_none() {
++        let err = text::replace_line(&mut doc, 0, 0, "안녕").unwrap_err().to_string();
++        assert!(err.contains(pdfcraft_fonts::korean::NO_KOREAN_FONT), "{err}");
++        return;
++    }
++    let base_fonts = |doc: &Document| -> Vec<String> {
++        fallback_fonts(doc).iter().map(|(_, f)| pdfcraft_fonts::pdf::Metrics::from_dict(doc, f).base_font).collect()
++    };
++    let whole = "안녕하세요, 世界! Hello 123";
++    text::replace_line(&mut doc, 0, 0, whole).unwrap();
++    let mut doc = reopen(&doc);
++    assert_eq!(text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), [whole]);
++    text::replace_line(&mut doc, 0, 0, "다시 고친 글").unwrap();
++    assert_eq!(text::text_lines(&reopen(&doc), 0).unwrap()[0].text, "다시 고친 글");
++    // A paragraph, bold.
++    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Original) Tj ET");
++    let bold = text::BlockStyle { family: Some((added::Family::Helvetica, true, false)), width: Some(90.0), ..Default::default() };
++    let paragraph = "제목은 굵게 쓰고 줄을 바꾼다";
++    text::rewrite_block(&mut doc, 0, 0, Some(paragraph), &bold).unwrap();
++    let mut doc = reopen(&doc);
++    let blocks = text::text_blocks(&doc, 0).unwrap();
++    assert_eq!((blocks.len(), blocks[0].text.as_str()), (1, paragraph));
++    assert!(blocks[0].lines.len() > 1, "wrapped");
++    if pdfcraft_fonts::korean::korean_bold_font().is_some() {
++        assert!(base_fonts(&doc).iter().all(|n| n.ends_with("-Bold")), "{:?}", base_fonts(&doc));
++    }
++    // Typed as the letters of its syllables, as macOS names files: 한글 파일, with 파일 in red.
++    let apart = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} \u{1111}\u{1161}\u{110B}\u{1175}\u{11AF}";
++    let red = text::RangeStyle {
++        range: 19..apart.len(),
++        family: None,
++        resource: None,
++        size: None,
++        color: Some([1.0, 0.0, 0.0]),
++        underline: None,
++        char_spacing: None,
++        scale: None,
++    };
++    let styled = text::BlockStyle { ranges: vec![red], ..Default::default() };
++    text::rewrite_block(&mut doc, 0, 0, Some(apart), &styled).unwrap();
++    let read = reopen(&doc);
++    assert_eq!(text::text_blocks(&read, 0).unwrap()[0].text, "한글 파일");
++    let runs = text::text_lines(&read, 0).unwrap();
++    let coloured: Vec<(&str, bool)> = runs.iter().map(|run| (run.text.trim(), run.color == [1.0, 0.0, 0.0])).collect();
++    assert_eq!(coloured, [("한글", false), ("파일", true)]);
++    let before = write_incremental(&doc, &SaveOptions::default()).unwrap();
++    let err = text::rewrite_block(&mut doc, 0, 0, Some("한글 \u{1F600}"), &text::BlockStyle::default()).unwrap_err().to_string();
++    assert!(err.contains("U+1F600"), "{err}");
++    assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), before);
++}
++
+ #[test]
+ fn added_thai_text_wraps_between_dictionary_words() {
+     if pdfcraft_fonts::document_thai_font().is_none() {
+diff --git a/crates/edit/src/text/fallback.rs b/crates/edit/src/text/fallback.rs
+index 15de2206f..3a2f2f87d 100644
+--- a/crates/edit/src/text/fallback.rs
++++ b/crates/edit/src/text/fallback.rs
+@@ -1,6 +1,8 @@
+ use super::HashSet;
+ use super::interp::{Shown, Ts};
+ use super::lines::page_dict;
++use pdfcraft_fonts::korean::{NO_KOREAN_FONT, korean_bold_font, korean_fallback, korean_font, needs_korean_font};
++
+ use super::{
+     Dict, Document, EditError, EmbeddedFace, GlyphError, HashMap, Metrics, Object, Op, PdfString, Stream, TextLine, japanese_glyph_from, parse,
+ };
+@@ -55,7 +57,7 @@ pub(super) fn is_type3_fallback(font: &Dict) -> bool {
+ }
+ 
+ /// The generated font's `/Name` and its resource prefix: the bundled Latin face, Hebrew, or the
+-/// Japanese ones.
++/// Japanese ones, whose name the installed Korean font's outlines go by too.
+ fn fallback_names(face: &EmbeddedFace, hebrew: bool) -> (&'static str, &'static str) {
+     if hebrew {
+         (HEBREW_FONT_NAME, "PCHe")
+@@ -319,6 +321,9 @@ pub(crate) fn no_fallback_font(text: &str) -> EditError {
+         return no_japanese_font();
+     }
+     let Some(ch) = text.chars().find(|c| !c.is_whitespace() && !is_win_ansi_char(*c)) else { return no_japanese_font() };
++    if needs_korean_font(ch) {
++        return EditError::Invalid(NO_KOREAN_FONT.into());
++    }
+     EditError::Invalid(format!(
+         "the paragraph's font has no glyph for {ch} (U+{:04X}) and this build has no fallback font for it; \
+          choose a font that has it (Load font… or Installed fonts…), or use an official release, which includes \
+@@ -340,6 +345,9 @@ pub(crate) fn no_glyph_for(face: &EmbeddedFace, ch: char) -> EditError {
+     if needs_japanese(ch) && pdfcraft_fonts::document_japanese_font().is_none() {
+         return no_japanese_font();
+     }
++    if needs_korean_font(ch) {
++        return EditError::Invalid(NO_KOREAN_FONT.into());
++    }
+     EditError::Invalid(format!(
+         "the {} fallback font has no glyph for {ch} (U+{:04X}), and no fallback face covers the text; \
+          choose a font that has it (Load font… or Installed fonts…), or use an official release, which includes \
+@@ -380,10 +388,12 @@ fn no_hebrew_font() -> EditError {
+ /// Hebrew face first (its Latin and digits too, so a line keeps one look), then the Japanese faces
+ /// and the bundled Latin one for anything it lacks; other text takes the Japanese faces, and the
+ /// bundled Latin face behind them, which covers the Latin, Greek and Cyrillic letters they lack
+-/// (#2593: the Japanese faces have no қ, ғ, ҳ, ә, ө, ү, ұ or һ).
++/// (#2593: the Japanese faces have no қ, ғ, ҳ, ә, ө, ү, ұ or һ). The Korean font installed on this
++/// machine comes last: no build has a face for Hangul.
+ pub(crate) fn type3_faces(text: &str, family: crate::added::Family, bold: bool) -> Result<(Vec<&'static EmbeddedFace>, bool), EditError> {
+     let japanese = pdfcraft_fonts::document_japanese_fonts_for_style(family == crate::added::Family::Times, bold);
+-    let latin = pdfcraft_fonts::document_latin_fonts(bold);
++    let korean = if bold { korean_bold_font() } else { None }.or_else(korean_font).filter(|_| text.chars().any(korean_fallback));
++    let latin = pdfcraft_fonts::document_latin_fonts(bold).into_iter().chain(korean);
+     if !text.chars().any(crate::bidi::is_hebrew) {
+         return Ok((japanese.into_iter().chain(latin).collect(), false));
+     }
+@@ -427,7 +437,8 @@ pub(super) fn type3_font(
+     }
+     let face = if hebrew { faces.first().copied() } else { fallback_face(&faces, &named, |face, ch| japanese_glyph_from(face, ch).is_ok()) }
+         .ok_or_else(|| no_fallback_font(text))?;
+-    let others: &[&EmbeddedFace] = if hebrew { faces.get(1..).unwrap_or_default() } else { &[] };
++    // Korean text does so too when no face has it all.
++    let others: &[&EmbeddedFace] = if hebrew || text.chars().any(korean_fallback) { &faces } else { &[] };
+     // Every outline is read before the document is touched, so a character that fails leaves it
+     // as it was. Each font takes the next `per_font` characters; codes restart at 1 in each.
+     let per_font = max_glyphs.clamp(1, MAX_TYPE3_GLYPHS);
+@@ -437,8 +448,8 @@ pub(super) fn type3_font(
+             Some((SELECTOR_GLYPH_PROC.to_vec(), 0.0))
+         } else {
+             // The chosen face first, then the faces after it (Hebrew text takes a character the
+-            // Hebrew face lacks from the next face that has it); a character no face draws is
+-            // reported once.
++            // Hebrew face lacks from the next face that has it, as Korean text does); a character no
++            // face draws is reported once.
+             let mut drawn = type3_glyph(face, ch)?;
+             for f in others.iter().copied() {
+                 if drawn.is_some() {
+diff --git a/crates/engine/src/ocr.rs b/crates/engine/src/ocr.rs
+index 27498bdb1..5f7463cd6 100644
+--- a/crates/engine/src/ocr.rs
++++ b/crates/engine/src/ocr.rs
+@@ -1134,6 +1134,7 @@ impl Session {
+         font.set(b"BaseFont".to_vec(), pdfcraft_cos::Object::name("Helvetica"));
+         font.set(b"Encoding".to_vec(), pdfcraft_cos::Object::name("WinAnsiEncoding"));
+         let fr = created.add(font);
++        let beside = plan.add_shaped_fonts(&mut created)?;
+         // The page tree's kids, direct array or indirect reference (a fresh create document
+         // keeps /Kids inline) — the output's pages are linked through them.
+         let kids = created
+@@ -1152,6 +1153,7 @@ impl Session {
+                 let mut res = d.get(b"Resources").and_then(|o| o.as_dict().cloned()).unwrap_or_default();
+                 let mut fonts = res.get(b"Font").and_then(|o| o.as_dict().cloned()).unwrap_or_default();
+                 fonts.set(b"PCHelv".to_vec(), pdfcraft_cos::Object::Ref(fr));
++                beside.iter().for_each(|(name, font)| fonts.set(name.clone(), font.clone()));
+                 res.set(b"Font".to_vec(), pdfcraft_cos::Object::Dict(fonts));
+                 d.set(b"Resources".to_vec(), pdfcraft_cos::Object::Dict(res));
+             });
+@@ -2173,11 +2175,43 @@ mod tests {
+         let mut out = Session::new();
+         let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
+         let text = crate::tests::page_texts(&out, oid)[0].clone();
+-        if pdfcraft_fonts::CRAFT_FONTS.is_empty() {
+-            assert!(text.contains("??????"), "{text}");
+-        } else {
+-            assert!(text.contains("Привет"), "{text}");
++        assert!(text.contains("Привет"), "{text}");
++    }
++
++    /// Pdfvisor: Korean words are drawn from the installed font in the editable output, inside
++    /// their boxes, turned ones too, and nothing is reported as `?`.
++    #[test]
++    fn editable_output_draws_korean() {
++        if pdfcraft_fonts::korean::korean_font().is_none() {
++            eprintln!("skipping the Korean checks: no Korean font is installed");
++            return;
+         }
++        let mut s = Session::new().with_clock(|| 1_700_000_000);
++        let id = s.open("src.pdf", None, Arc::new(fixture(2)), None).unwrap();
++        let word = |text: &str, origin, across, up| PlacedWord { text: text.into(), origin, across, up, confidence: None, source: "system".into() };
++        let page = |page, words| OcrPage { already_on_page: 0, page, words, skipped: None, notes: Vec::new() };
++        let first = vec![
++            word("안녕하세요", [10.0, 250.0], [60.0, 0.0], [0.0, 12.0]),
++            word("PDF(문서)", [80.0, 250.0], [60.0, 0.0], [0.0, 12.0]),
++            word("plain", [150.0, 250.0], [40.0, 0.0], [0.0, 12.0]),
++            word("기둥", [150.0, 100.0], [0.0, 60.0], [-12.0, 0.0]),
++        ];
++        let boxes = first.clone();
++        let bytes = s.editable_ocr_bytes(id, &[page(0, first), page(1, vec![word("둘째", [20.0, 250.0], [40.0, 0.0], [0.0, 12.0])])]).unwrap();
++        let mut r = PageRenderer::new(bytes, pdfcraft_render::RenderConfig::default());
++        let text = own_text(&mut r, 0).unwrap();
++        for w in &boxes {
++            assert!(text.plain_text().contains(&w.text), "{} in {}", w.text, text.plain_text());
++        }
++        assert!(!text.plain_text().contains('?'));
++        // The turned word stands in its box: view space of a 200 by 300 point page, y down.
++        let (l, t, r2, b) = text
++            .glyphs
++            .iter()
++            .filter(|g| !g.text.is_empty() && "기둥".contains(g.text.as_str()))
++            .fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |(l, t, r, b), g| (l.min(g.rect[0]), t.min(g.rect[1]), r.max(g.rect[2]), b.max(g.rect[3])));
++        assert!(l > 130.0 && r2 < 156.0 && t > 130.0 && b < 205.0 && b - t > 50.0, "{:?}", (l, t, r2, b));
++        assert!(own_text(&mut r, 1).unwrap().plain_text().contains("둘째"));
+     }
+ 
+     /// The editable output's VISIBLE layer — a Type3 run for the Cyrillic word, Helvetica for
+diff --git a/crates/fonts/src/plan.rs b/crates/fonts/src/plan.rs
+index c44454812..b1093535a 100644
+--- a/crates/fonts/src/plan.rs
++++ b/crates/fonts/src/plan.rs
+@@ -6,14 +6,17 @@
+ //! (`pdfcraft_ocr::text_layer` / `visible_text_layer`) read the per-character codes and
+ //! advances from it, and whoever registers the fonts (`pdfcraft_edit::add_type3_fonts`) fills
+ //! in each face's resource name and object. The build must work without craft-fonts too: there
+-//! [`CRAFT_FONTS`] is empty, nothing can be planned, and every non-WinAnsi character is
+-//! reported as a substitution instead.
++//! [`CRAFT_FONTS`] is empty, nothing can be planned, and words are drawn as a generated
++//! appearance's text is ([`crate::shaped_text`]): their Korean from the installed font, the
++//! Latin, Greek and Cyrillic Helvetica lacks from the bundled face. Only what those lack too is
++//! reported as a substitution.
+ 
+ use std::collections::HashMap;
+ 
+-use pdfcraft_cos::ObjRef;
++use pdfcraft_cos::{Dict, Document, ObjRef};
+ 
+-use crate::{EmbeddedFace, GlyphOutline, craft_glyph, document_japanese_font, face_has, fits_win_ansi, win_ansi_char};
++use crate::shaped_text::{Piece, ShapedFonts, distinct_clusters, fallback_draws, fallback_pieces, shaped_message, store_object};
++use crate::{EmbeddedFace, GlyphOutline, ShapedCluster, craft_glyph, document_japanese_font, face_has, fits_win_ansi, shaped_glyph, win_ansi_char};
+ 
+ /// Unique characters per Type3 font: the same bound the text-editing fallback uses, so one
+ /// hostile word cannot balloon into thousands of glyph streams. A face with more characters
+@@ -62,6 +65,10 @@ pub struct TextPlan {
+     words: Vec<Vec<(usize, u8)>>,
+     /// character → where its glyph lives, across all fonts (codes are font-local).
+     index: HashMap<char, (usize, u8)>,
++    /// What the words without a craft-fonts face show from the installed Korean font and the
++    /// bundled Latin one, and the fonts made of it ([`Self::add_shaped_fonts`]).
++    clusters: Vec<ShapedCluster>,
++    shaped: Option<ShapedFonts>,
+     /// Characters with no code in their word's font: they appear as `?` (or, when not even a
+     /// `?` glyph exists, are left out) and are reported, never silently lost.
+     missing: usize,
+@@ -78,6 +85,7 @@ impl TextPlan {
+         let faces = document_faces();
+         let mut coverage = Coverage::default();
+         let mut plan = TextPlan::default();
++        let mut shaped = Vec::new();
+         for word in words {
+             if fits_win_ansi(word) {
+                 // The WinAnsi path substitutes '?' behind the caller's back; count it.
+@@ -86,10 +94,11 @@ impl TextPlan {
+                 continue;
+             }
+             let Some(face) = choose_face(&faces, word, &mut coverage) else {
+-                // No face for this word's script: the WinAnsi path writes '?' for what it
+-                // can't encode.
+-                plan.missing += word.chars().filter(|&c| win_ansi_char(c).is_none()).count();
++                // No face for this word's script: it is drawn beside Helvetica, whose encoder
++                // writes '?' for what the fonts there lack too.
++                plan.missing += word.chars().filter(|&c| !fallback_draws(c)).count();
+                 plan.words.push(Vec::new());
++                shaped.push(word);
+                 continue;
+             };
+             let mut enc: Vec<(usize, u8)> = Vec::with_capacity(word.len());
+@@ -119,9 +128,26 @@ impl TextPlan {
+             }
+             plan.words.push(enc);
+         }
++        plan.clusters = distinct_clusters(shaped.into_iter().map(|w| fallback_pieces(w, true, true).unwrap_or_default()));
+         plan
+     }
+ 
++    /// Build the fonts [`Self::beside`] draws with in `doc`, and return them under the resource
++    /// names that every page showing the plan's words must give them.
++    pub fn add_shaped_fonts(&mut self, doc: &mut Document) -> Result<Dict, String> {
++        let mut fonts = Dict::new();
++        let made = ShapedFonts::new(&self.clusters, shaped_glyph, &Dict::new(), &mut fonts, "PCOcrS", &mut |o| store_object(doc, o));
++        self.shaped = Some(made.map_err(|(e, c)| shaped_message(c.script, e, &c.text))?);
++        Ok(fonts)
++    }
++
++    /// How a word without an encoding is drawn with Helvetica and the fonts beside it; `None` when
++    /// Helvetica draws all of it, or those fonts were not added.
++    pub fn beside(&self, word: &str) -> Option<(&ShapedFonts, Vec<Piece>)> {
++        let pieces = if fits_win_ansi(word) { return None } else { fallback_pieces(word, true, true).ok()? };
++        Some((self.shaped.as_ref()?, pieces))
++    }
++
+     /// The encoding of word `i` (parallel to the slice [`Self::for_words`] planned): a list of
+     /// `(font, code)` per character, or an empty slice for a word the WinAnsi fonts write.
+     /// Out-of-range indexes degrade to the empty slice rather than panicking — callers pass the
+@@ -283,15 +309,23 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn without_craft_fonts_every_non_win_ansi_character_is_reported() {
++    fn without_craft_fonts_words_are_drawn_beside_helvetica() {
+         if !crate::CRAFT_FONTS.is_empty() {
+             eprintln!("built with craft-fonts: the planning tests with faces cover this instead");
+             return;
+         }
+-        let plan = TextPlan::for_words(["Привет", "日本", "abc"]);
++        let mut plan = TextPlan::for_words(["Привет", "हिन्दी", "abc"]);
+         assert!(plan.words.iter().all(Vec::is_empty));
+         assert!(plan.fonts.is_empty());
+-        assert_eq!(plan.missing(), 8, "six Cyrillic + two CJK characters, each reported");
++        assert_eq!(plan.missing(), 6, "the six Devanagari characters, each reported");
++        assert!(plan.beside("Привет").is_none(), "not before the fonts are in a document");
++        let fonts = plan.add_shaped_fonts(&mut Document::new_empty()).unwrap();
++        assert_eq!(fonts.len(), 1, "the bundled face's Cyrillic");
++        assert!(plan.beside("Привет").is_some_and(|(_, p)| matches!(p.as_slice(), [Piece::Shaped(c)] if c.len() == 6)));
++        assert!(plan.beside("abc").is_none());
++        // Korean comes from the installed font, where there is one.
++        let missing = if crate::korean::korean_font().is_some() { 0 } else { 2 };
++        assert_eq!(TextPlan::for_words(["한글"]).missing(), missing);
+     }
+ 
+     #[test]
+diff --git a/crates/fonts/src/script.rs b/crates/fonts/src/script.rs
+index e4a31c10f..c61a4a865 100644
+--- a/crates/fonts/src/script.rs
++++ b/crates/fonts/src/script.rs
+@@ -143,7 +143,7 @@ pub fn face_has(bytes: &[u8], ch: char) -> bool {
+ /// Return one glyph of `face` (a craft-fonts face), bounded so hostile replacement text cannot
+ /// allocate unbounded outline data.
+ pub fn craft_glyph(face: &crate::EmbeddedFace, ch: char) -> Result<GlyphOutline, GlyphError> {
+-    glyph_in_face(face.bytes, ch)
++    glyph_in_face(face, ch)
+ }
+ 
+ /// Return one glyph of the Japanese document face ([`crate::document_japanese_font`], Shippori
+@@ -157,11 +157,11 @@ pub fn japanese_glyph(ch: char) -> Result<GlyphOutline, GlyphError> {
+ /// The bounded outline and advance from the explicitly selected craft-fonts face.
+ /// Uses the same complexity and missing-glyph checks as [`japanese_glyph`].
+ pub fn japanese_glyph_from(face: &crate::EmbeddedFace, ch: char) -> Result<GlyphOutline, GlyphError> {
+-    glyph_in_face(face.bytes, ch)
++    glyph_in_face(face, ch)
+ }
+ 
+-fn glyph_in_face(bytes: &[u8], ch: char) -> Result<GlyphOutline, GlyphError> {
+-    let Ok(font) = FontRef::new(bytes) else { return Err(GlyphError::Missing) };
++fn glyph_in_face(face: &crate::EmbeddedFace, ch: char) -> Result<GlyphOutline, GlyphError> {
++    let Ok(font) = FontRef::from_index(face.bytes, face.index) else { return Err(GlyphError::Missing) };
+     let loc = LocationRef::default();
+     let metrics = font.metrics(Size::unscaled(), loc);
+     let scale = 1.0 / metrics.units_per_em.max(1) as f64;
+diff --git a/crates/ocr/src/lib.rs b/crates/ocr/src/lib.rs
+index 070d16def..fbecb0557 100644
+--- a/crates/ocr/src/lib.rs
++++ b/crates/ocr/src/lib.rs
+@@ -321,8 +321,10 @@ fn planned_runs(plan: &pdfcraft_fonts::TextPlan, word: usize) -> Option<(Vec<Pla
+ /// per font. Each word fills its box — the font size comes from the box height and the
+ /// horizontal scaling is computed from the real advances of the font that draws the word
+ /// (Helvetica's approximated, the Type3 faces' exact) and emitted as an explicit `Tz`
+-/// percentage. Words whose box is empty (or whose text has no measurable width) are skipped; a
+-/// page that ends up with nothing simply shows nothing.
++/// percentage. A word no Type3 face covers is drawn as [`pdfcraft_fonts::TextPlan::beside`] splits
++/// it, in a coordinate system of its own that fills its box the same way. Words whose box is empty
++/// (or whose text has no measurable width) are skipped; a page that ends up with nothing simply
++/// shows nothing.
+ pub fn visible_text_layer(words: &[PlacedWord], plan: &pdfcraft_fonts::TextPlan) -> Vec<u8> {
+     visible_text_layer_at(words, plan, 0)
+ }
+@@ -352,7 +354,22 @@ pub fn visible_text_layer_at(words: &[PlacedWord], plan: &pdfcraft_fonts::TextPl
+             continue;
+         }
+         let size = height / BOX_EM;
++        // The baseline sits above the box's bottom edge by the descender depth.
++        let o = [w.origin[0] + vx * DESCENT * size, w.origin[1] + vy * DESCENT * size];
+         let runs = planned_runs(plan, word_offset.saturating_add(i));
++        if runs.is_none()
++            && let Some((fonts, pieces)) = plan.beside(&w.text)
++        {
++            let stretch = across / pdfcraft_fonts::shaped_text::pieces_width(&pieces, size, 0.0, helvetica_width);
++            if stretch.is_finite() && stretch > 0.0 {
++                let m = [ux * stretch, uy * stretch, vx, vy, o[0], o[1]].map(num).join(" ");
++                out.extend_from_slice(format!("ET\nq\n{m} cm\nBT\n100 Tz /PCHelv {} Tf ", num(size)).as_bytes());
++                let width = |s: &str| helvetica_width(s, size);
++                fonts.show_line(&mut out, &pieces, 0.0, 0.0, size, "PCHelv", pdfcraft_fonts::win_ansi, width, &mut None);
++                out.extend_from_slice(b"ET\nQ\nBT\n");
++            }
++            continue;
++        }
+         // The word's natural advance at this size: Helvetica's approximation, or the exact sum
+         // of the planned glyphs' widths.
+         let natural = runs.as_ref().map_or_else(|| helvetica_width(&w.text, size), |(_, total)| total * size);
+@@ -362,8 +379,6 @@ pub fn visible_text_layer_at(words: &[PlacedWord], plan: &pdfcraft_fonts::TextPl
+         // Horizontal scaling as a percentage of the natural advance at this size, so the word
+         // lands exactly on its box (100 = no scaling; a long box on a short word stretches it).
+         let tz = (across / natural * 100.0).max(1.0);
+-        // The baseline sits above the box's bottom edge by the descender depth.
+-        let o = [w.origin[0] + vx * DESCENT * size, w.origin[1] + vy * DESCENT * size];
+         out.extend_from_slice(format!("{} Tz ", num(tz)).as_bytes());
+         match &runs {
+             None => {
+diff --git a/crates/ui-egui/tests/it/editor_taps.rs b/crates/ui-egui/tests/it/editor_taps.rs
+index adab8bedb..418572ea0 100644
+--- a/crates/ui-egui/tests/it/editor_taps.rs
++++ b/crates/ui-egui/tests/it/editor_taps.rs
+@@ -356,6 +356,35 @@ fn clicking_blank_page_space_commits_the_edited_paragraph() {
+     assert_eq!(h.state().session.get(id).unwrap().text_lines(0)[0].text, "Signed and approved by the committee.");
+ }
+ 
++/// Korean typed over a paragraph the page already had, in a font without it. The pointer rests on the text first, as a
++/// person's does.
++#[test]
++fn korean_typed_over_a_paragraph_replaces_it() {
++    let mut h = open(text_pdf());
++    // The test's interface fonts have no Hangul: the editor may draw boxes, the page's text is what counts.
++    h.ctx.set_missing_glyph_policy(egui::epaint::text::MissingGlyphPolicy::Tofu);
++    assert!(h.execute("edit.edit_text"));
++    let r = h.state().views[0].page_screen_rect(0).expect("page on screen");
++    let k = r.width() / 300.0;
++    h.hover_at(r.min + egui::vec2(60.0 * k, (400.0 - 304.0) * k));
++    h.run_steps(8);
++    edit_paragraph(&mut h);
++    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
++    h.run_steps(2);
++    h.event(egui::Event::Text("승인된 문서".into()));
++    h.run_steps(2);
++    let view = &h.state().views[0];
++    let id = view.id;
++    let blank = view.page_screen_rect(0).unwrap().center();
++    mouse_click(&mut h, blank);
++    let lines = h.state().session.get(id).unwrap().text_lines(0);
++    if pdfcraft_fonts::korean::korean_font().is_some() {
++        assert_eq!(lines[0].text, "승인된 문서");
++    } else {
++        assert_eq!(lines[0].text, "Signed and approved by the committee.");
++    }
++}
++
+ /// The open paragraph's line spacing, if a paragraph is open.
+ fn line_spacing(h: &Harness<'_, PdfCraftApp>) -> Option<f64> {
+     h.state().views[0].session.line_editor.as_ref().map(|e| e.extras.line_spacing)

@@ -1,18 +1,49 @@
 //! 카메라가 RAW 안에 넣어 둔 JPEG 미리보기 — OS 가 모르는 기종 · 확장이 없는 Windows · Linux 에서 쓴다.
 //!
 //! 제조사마다 다른 구조(TIFF · ISO 상자 · 독자 형식)를 풀지 않고 JPEG 시작 표시를 훑는다. 어느 그릇이든 같은 코드로 되고, 망가진 구조에 걸릴 일이 없다.
+//! JPEG 이 하나도 없으면(Phase One · Leaf 의 IIQ, Canon EOS-1D) TIFF 첫 목록의 압축하지 않은 그림을 쓴다.
 // ponytail: 손실 압축 DNG 는 센서 조각도 8비트 JPEG 라, 미리보기가 그보다 작으면 조각을 집을 수 있다. 문제가 되면 TIFF 태그로 미리보기 칸만 본다.
 
 use image::codecs::jpeg::JpegDecoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder};
 
+use crate::tiff::Tiff;
 use crate::{Picture, check_size};
 
 /// 크기 칸(SOF)까지 따라가 볼 JPEG 조각 수. 실제 파일은 스무 개 안쪽이다.
 const MAX_SEGMENTS: usize = 64;
 
 pub(crate) fn decode(bytes: &[u8]) -> Option<Picture> {
+    jpeg(bytes).or_else(|| plain(bytes))
+}
+
+/// TIFF 첫 목록의 압축하지 않은 8비트 RGB 그림.
+fn plain(bytes: &[u8]) -> Option<Picture> {
+    let tiff = Tiff::new(bytes)?;
+    let first = usize::try_from(tiff.first()?).ok()?;
+    let one = |tag| tiff.one(first, tag);
+    // 차례로 압축 없음 · RGB · 색 셋
+    if [one(259)?, one(262)?, one(277)?] != [1, 2, 3] || tiff.field(first, 258)? != [8, 8, 8] {
+        return None;
+    }
+    let (width, height) = (one(256)?.try_into().ok()?, one(257)?.try_into().ok()?);
+    check_size(width, height).ok()?;
+    let (offsets, lengths) = (tiff.field(first, 273)?, tiff.field(first, 279)?);
+    // 같은 자리를 여러 번 적은 표가 크기보다 많은 메모리를 잡게 하지 않는다.
+    if offsets.len() != lengths.len() || lengths.iter().sum::<u64>() != u64::from(width) * u64::from(height) * 3 {
+        return None;
+    }
+    let mut rgb = Vec::new();
+    for (at, length) in offsets.into_iter().zip(lengths) {
+        let at = usize::try_from(at).ok()?;
+        rgb.extend_from_slice(bytes.get(at..at.checked_add(usize::try_from(length).ok()?)?)?);
+    }
+    let rgba = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+    Some(Picture { width, height, rgba, icc: None, camera_preview: true, alpha_lost: false, cut_short: false }.upright(container_orientation(bytes)))
+}
+
+fn jpeg(bytes: &[u8]) -> Option<Picture> {
     let (start, ..) = largest_jpeg(bytes)?;
     let mut jpeg = JpegDecoder::new(std::io::Cursor::new(&bytes[start..])).ok()?;
     let (width, height) = jpeg.dimensions();
@@ -80,7 +111,7 @@ fn container_orientation(bytes: &[u8]) -> Orientation {
 }
 
 /// 옛 Canon CRW(CIFF)의 맨 바깥 묶음.
-fn ciff(bytes: &[u8]) -> Option<&[u8]> {
+pub(crate) fn ciff(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.starts_with(b"II") && bytes.get(6..14) == Some(b"HEAPCCDR") { bytes.get(le32(bytes, 2)?..) } else { None }
 }
 
@@ -104,6 +135,6 @@ fn ciff_item(heap: &[u8], tag: u16) -> Option<&[u8]> {
     heap.get(at..at.checked_add(length)?)
 }
 
-fn le32(bytes: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn le32(bytes: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?)).ok()
 }

@@ -15,6 +15,7 @@ on:
     branches: [main]
     paths:
       - scripts/native-editor-build.mjs
+      - scripts/native-editor-smoke.mjs
       - scripts/figvisor-native/license-inventory.mjs
       - scripts/filmvisor-native/build.mjs
       - scripts/filmvisor-native/patches/**
@@ -76,3 +77,66 @@ jobs:
           name: ${{ matrix.editor }}-${{ matrix.platform }}
           path: src-tauri/binaries/${{ matrix.editor }}-*
           retention-days: 7
+
+      # 띄워서 사진을 열고 화면을 찍는다. 빌드만 되고 뜨지 않는 판을 태그 전에 가려내는 유일한 자리다(개발기는 Windows 뿐이다).
+      # 캐시는 위 액션이 이미 저장했으므로 여기서 실패해도 다시 빌드하지 않는다. 갈무리는 아래에서 산출물로 올린다.
+      - name: Launch
+        shell: bash
+        env:
+          EDITOR_NAME: ${{ matrix.editor }}
+        run: |
+          set -euo pipefail
+          BIN=src-tauri/binaries
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends xvfb libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0 fonts-noto-cjk
+              xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$(ls -d $BIN/$EDITOR_NAME-*)" smoke ;;
+            macOS)
+              defaults write -g AppleLanguages -array ko; defaults write -g AppleLocale ko_KR
+              node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$BIN/$EDITOR_NAME-universal-apple-darwin" smoke ;;
+            Windows) node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$(ls -d $BIN/$EDITOR_NAME-*.exe)" smoke ;;
+          esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.editor }}-screens-${{ matrix.platform }}
+          path: smoke
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # macOS 의 코덱 · 사진 · 글자 인식 · 인쇄를 부르는 코드의 시험. 개발기(Windows)에서는 컴파일도 되지 않는 코드라 여기서만 돈다 —
+  # 2026-12-26 까지 아무도 안 돌려서, macOS 에서 AAC 소리가 하나도 안 풀리는 판이 나갈 뻔했다.
+  macos-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { editor: filmvisor, source: filmcraft, packages: "-p filmcraft-platform" }
+          - { editor: pdfvisor, source: pdfcraft, packages: "-p pdfcraft-ocr -p pdfcraft-create -p pdfcraft-print -p pdfcraft-platform" }
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+
+      - name: Test
+        env:
+          EDITOR_NAME: ${{ matrix.editor }}
+          SOURCE: ${{ matrix.source }}
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          set -euo pipefail
+          node "scripts/$EDITOR_NAME-native/build.mjs" --work "$RUNNER_TEMP/w" --source-only
+          cd "$RUNNER_TEMP/w/$SOURCE"
+          # os-still 의 ignored 시험은 OS 디코더가 있어야 도는 것이다 — macOS 에는 늘 있다. real_samples 는 실물 사진 폴더가, ffmpeg_ 는 FFmpeg 8 이 있어야 한다.
+          cargo test --locked --no-fail-fast $PACKAGES -- --test-threads 3
+          cargo test --locked --no-fail-fast $PACKAGES -- --ignored system_decoders
+          cargo test --locked -p os-still -- --include-ignored --skip real_samples --skip ffmpeg_

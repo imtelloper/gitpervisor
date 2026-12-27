@@ -1,0 +1,641 @@
+Filmvisor patch 0039 — a movie whose end is missing says how much of it there is.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: only a few formats told; the others opened short without a word.
+- codecs/src/{mp4,avi,mkv,mxf}.rs: `MediaSource::cut_off`, by what the container itself wrote down (sample places, RIFF and Segment sizes,
+  the footer's place). A file that states no size is not judged, nor one that lacks less than 0.1 seconds.
+- engine/src/ffmpeg_bridge.rs: WMV by the size and length in its header.
+
+diff --git a/crates/codecs/src/avi.rs b/crates/codecs/src/avi.rs
+index 6ce79077a4491f783638c7002d11f763fb2d3257..ea9490638d420d8f3b74a627a5b7d62141788697 100644
+--- a/crates/codecs/src/avi.rs
++++ b/crates/codecs/src/avi.rs
+@@ -16,6 +16,7 @@ use craft_audio::mpa;
+ use craft_media::avi::{AviFile, BitmapInfo, StreamKind, WaveFormat};
+ use filmcraft_frame::{AudioBuffer, VideoFrame};
+ use filmcraft_isobmff::{PcmConfig, SampleEntry};
++use filmcraft_media::reader::read_range;
+ use filmcraft_media::{AudioStreamInfo, FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, SharedSource, VideoStreamInfo};
+ use filmcraft_time::{FrameRate, Tick};
+ 
+@@ -135,6 +136,7 @@ pub struct AviSource {
+     bottom_up: bool,
+     video: GopCache,
+     audios: Vec<AviAudio>,
++    cut_off: Option<(Tick, Option<Tick>)>,
+ }
+ 
+ const MAX_FRAMED_AUDIO_SCAN_BYTES: u64 = 256 << 20;
+@@ -205,6 +207,21 @@ fn split_frames(file: &AviFile, bytes: &crate::Src, s: usize) -> (Vec<Piece>, Ve
+     (pieces, first, samples, info)
+ }
+ 
++/// Whether the file ends before a RIFF chunk of it does. One whose recording was stopped has no size there, or one of all ones.
++fn ends_early(bytes: &crate::Src) -> crate::Result<bool> {
++    let (mut at, len) = (0, bytes.0.len());
++    while at < len {
++        let head = read_range(&*bytes.0, at, 8).map_err(|e| CodecError::Container(format!("AVI: {e}")))?;
++        let Some((b"RIFF", size)) = head.split_first_chunk::<4>().map(|(id, size)| (id, size.try_into().map_or(0, u32::from_le_bytes))) else { break };
++        if matches!(size, 0 | u32::MAX) {
++            return Ok(false);
++        }
++        at += 8 + u64::from(size);
++    }
++    // some writers count the chunk's own header in, or padding they leave out
++    Ok(at > len + 16)
++}
++
+ impl AviSource {
+     pub fn open(name: &str, bytes: Arc<[u8]>) -> crate::Result<Self> {
+         Self::open_reader(name, Arc::new(filmcraft_media::reader::MemReader(bytes)))
+@@ -353,6 +370,11 @@ impl AviSource {
+             })
+             .max()
+             .unwrap_or_default();
++        // as long as the header says; it can count what is in the first of several RIFF chunks alone
++        let stated = vstream.or(audios.first().map(|a| a.stream)).and_then(|i| file.streams.get(i));
++        let stated = stated.map(|s| Tick::from_rational((i64::from(s.start) + i64::from(s.length)).saturating_mul(s.scale.into()), 1, s.rate.max(1).into()));
++        let read = if vslots > 0 { vdur } else { adur };
++        let cut_off = if ends_early(&bytes)? { crate::cut_off(read, stated.filter(|all| *all >= read)) } else { None };
+         let info = MediaInfo {
+             name: name.to_string(),
+             kind: if video.is_some() { MediaKind::Movie } else { MediaKind::AudioOnly },
+@@ -364,7 +386,7 @@ impl AviSource {
+             drop_frame_timecode: false,
+             file_size: Some(bytes.0.len()),
+         };
+-        Ok(Self { info, bytes, file, vstream, vcodec, vframes, vslots, rate, bottom_up, video: GopCache::new(None), audios })
++        Ok(Self { info, bytes, file, vstream, vcodec, vframes, vslots, rate, bottom_up, video: GopCache::new(None), audios, cut_off })
+     }
+ 
+     fn read(&self, stream: usize, chunk: usize) -> crate::Result<Vec<u8>> {
+@@ -486,6 +508,10 @@ impl MediaSource for AviSource {
+         self.vstream.map(|_| (self.vframes.len(), self.rate.tick_of(self.vslots)))
+     }
+ 
++    fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
++        self.cut_off
++    }
++
+     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+         let s = self.vstream.ok_or(MediaError::NoStream("video"))?;
+         if self.vframes.is_empty() {
+diff --git a/crates/codecs/src/cut_off_tests.rs b/crates/codecs/src/cut_off_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c13e3fd7914b7c2b6b3be2c45814718ff245eea
+--- /dev/null
++++ b/crates/codecs/src/cut_off_tests.rs
+@@ -0,0 +1,126 @@
++//! Files that end before they say they do, made here: each tells how much of it is left, and none does that is whole, or that
++//! was written without knowing where it would end.
++
++use std::io::Cursor;
++use std::sync::Arc;
++
++use filmcraft_media::SharedSource;
++use filmcraft_time::Tick;
++
++const FRAMES: usize = 100;
++
++fn picture() -> Vec<u8> {
++    craft_jpeg::encode_baseline(&[128; 64 * 32], 64, 32, 1, 95, craft_jpeg::ChromaSubsampling::S444, &[]).unwrap()
++}
++
++/// Four seconds of pictures at 25 a second, and half as many of a sound behind them.
++fn mov(sound: bool) -> Vec<u8> {
++    use filmcraft_isobmff::{Brand, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
++    let mut mux = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
++    let video = mux.add_track(TrackConfig::new(SampleEntry::jpeg(64, 32), 25)).unwrap();
++    let pcm = PcmConfig { bits: 16, float: false, big_endian: false, signed: true, channels: 1, sample_rate: 48_000.0 };
++    let audio = sound.then(|| mux.add_track(TrackConfig::new(SampleEntry::pcm(pcm), 48_000)).unwrap());
++    let mut write = |track, data: &[u8]| mux.write_sample(track, WriteSample { data, duration: 1, composition_offset: 0, is_sync: true }).unwrap();
++    (0..FRAMES).for_each(|_| write(video, &picture()));
++    if let Some(audio) = audio {
++        (0..48_000 * 4).for_each(|_| write(audio, &[0, 1]));
++    }
++    mux.finish_faststart().unwrap().into_inner()
++}
++
++fn fragmented() -> Vec<u8> {
++    use filmcraft_isobmff::{Brand, FragmentedWriter, SampleEntry, TrackConfig, WriteSample, WriterOptions};
++    let mut mux = FragmentedWriter::new(Vec::new(), WriterOptions::new(Brand::Mp4));
++    mux.add_track(TrackConfig::new(SampleEntry::jpeg(64, 32), 25)).unwrap();
++    for i in 0..FRAMES {
++        mux.write_sample(0, WriteSample { data: &picture(), duration: 1, composition_offset: 0, is_sync: true }).unwrap();
++        if i % 25 == 24 {
++            mux.flush_fragment().unwrap();
++        }
++    }
++    mux.finish().unwrap()
++}
++
++/// In one RIFF, or in several.
++fn avi(riff_limit: u64) -> Vec<u8> {
++    use craft_media::avi::{AviWriter, MuxOptions, StreamSpec, VideoSpec};
++    let video = StreamSpec::Video(VideoSpec::new(*b"MJPG", 64, 32, 25, 1));
++    let mut w = AviWriter::new(Cursor::new(Vec::new()), vec![video], MuxOptions { riff_limit, max_riffs: 16 }).unwrap();
++    (0..FRAMES).for_each(|_| w.write_chunk(0, &picture(), true).unwrap());
++    w.finish().unwrap().into_inner()
++}
++
++fn mkv() -> Vec<u8> {
++    use filmcraft_matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
++    let mut t = TrackSpec::new(TrackKind::Video, "V_MJPEG");
++    t.video_size = Some((64, 32));
++    t.default_duration_ns = Some(40_000_000);
++    let mut w = MkvWriter::new(Cursor::new(Vec::new()), vec![t], MuxOptions::default()).unwrap();
++    (0..FRAMES).for_each(|i| w.write_frame(0, i as i64 * 40_000_000, true, &picture(), None).unwrap());
++    w.finish().unwrap().into_inner()
++}
++
++fn mxf() -> Vec<u8> {
++    use craft_media::mxf::{FrameInfo, MxfWriter, PackageIds, Pattern, PictureCoding, PictureDesc, Rational, WriterConfig};
++    let mut cfg = WriterConfig::new(Pattern::Op1a, Rational::new(25, 1), PackageIds::from_seed("cut", "cut"));
++    cfg.picture = Some(PictureDesc::new(PictureCoding::ProRes { profile: 3 }, 64, 64));
++    let mut w = MxfWriter::new(Cursor::new(Vec::new()), cfg).unwrap();
++    (0..FRAMES).for_each(|_| w.push_picture(&[7; 512], FrameInfo::intra()).unwrap());
++    w.finish().unwrap().into_inner()
++}
++
++fn open(bytes: &[u8]) -> SharedSource {
++    crate::open_bytes("clip", Arc::from(bytes)).unwrap()
++}
++
++/// What the first `part` of a hundred of `bytes` tells, in seconds.
++fn told(bytes: &[u8], part: usize) -> Option<(f64, Option<f64>)> {
++    let src = open(&bytes[..bytes.len() * part / 100]);
++    let told = src.cut_off();
++    if let Some((read, _)) = told {
++        assert!((src.info().duration - read).seconds().abs() < 0.01, "it is as long as what is there: {:?}", src.info());
++    }
++    told.map(|(read, all)| (read.seconds(), all.map(Tick::seconds)))
++}
++
++fn at(bytes: &[u8], what: &[u8]) -> usize {
++    bytes.windows(what.len()).position(|w| w == what).unwrap()
++}
++
++#[test]
++fn a_file_cut_short_tells_how_much_is_left() {
++    let files = [("mov", mov(false)), ("avi", avi(1 << 30)), ("avi of several parts", avi(16 << 10)), ("mkv", mkv()), ("mxf", mxf())];
++    for (name, bytes) in &files {
++        assert_eq!(told(bytes, 100), None, "{name}");
++        let Some((read, Some(all))) = told(bytes, 60) else { panic!("{name}: {:?}", told(bytes, 60)) };
++        assert!((1.5..3.0).contains(&read) && (all - 4.0).abs() < 0.01, "{name}: {read} of {all}");
++        // of no more than the last bytes, which hold an index if anything; the last part of several has no other
++        let nearly = open(&bytes[..bytes.len() - 20]).cut_off().map(|(read, _)| read.seconds());
++        assert!(nearly.is_none_or(|read| *name == "avi of several parts" && read > 3.5), "{name}: {nearly:?}");
++    }
++    // a sound stored behind the pictures, and a file in fragments, of which nothing tells how long all of it is
++    assert_eq!((told(&mov(true), 100), told(&mov(true), 70)), (None, Some((4.0, None))));
++    let (whole, cut) = (told(&fragmented(), 100), told(&fragmented(), 60));
++    assert!(whole.is_none() && matches!(cut, Some((read, None)) if (1.5..3.0).contains(&read)), "{whole:?} {cut:?}");
++}
++
++/// As they are while they are recorded, or when that was broken off: nothing of such a file is missing.
++#[test]
++fn a_file_that_never_knew_its_end_tells_nothing() {
++    let mut bytes = avi(1 << 30);
++    bytes[4..8].fill(0xFF);
++    assert_eq!(told(&bytes, 60), None);
++
++    let mut bytes = mkv();
++    let segment = at(&bytes, &[0x18, 0x53, 0x80, 0x67]) + 4;
++    assert_eq!(bytes[segment], 0x01, "a size of eight bytes");
++    bytes[segment + 1..segment + 8].fill(0xFF);
++    assert_eq!(told(&bytes, 60), None);
++
++    let mut bytes = mxf();
++    let footer = craft_media::mxf::open(&bytes[..]).unwrap().partitions[0].footer_partition.to_be_bytes();
++    while let Some(i) = bytes.windows(8).position(|w| w == footer) {
++        bytes[i..i + 8].fill(0);
++    }
++    assert_eq!(told(&bytes, 60), None);
++}
+diff --git a/crates/codecs/src/lib.rs b/crates/codecs/src/lib.rs
+index 2302e70168ed8280b58098438baae60583651488..a67c618cd731aa20450658a4646532964486a2a9 100644
+--- a/crates/codecs/src/lib.rs
++++ b/crates/codecs/src/lib.rs
+@@ -47,6 +47,8 @@ pub mod y4m;
+ 
+ use std::sync::{Arc, RwLock};
+ 
++use filmcraft_time::Tick;
++
+ pub use aac::{AacDecoder, AacDecoderFactory, aac_decoder_available, register_aac_decoder};
+ pub use ac3::Ac3Source;
+ pub use audio::AudioFileSource;
+@@ -275,6 +277,12 @@ pub fn open_bytes(name: &str, bytes: Arc<[u8]>) -> std::result::Result<filmcraft
+     filmcraft_media::open_bytes(name, bytes, &openers())
+ }
+ 
++/// [`filmcraft_media::MediaSource::cut_off`] of a file whose end is missing: nothing where that held no more than the last few pictures,
++/// or an index.
++pub(crate) fn cut_off(read: Tick, all: Option<Tick>) -> Option<(Tick, Option<Tick>)> {
++    all.is_none_or(|all| (all - read).seconds() >= 0.1).then_some((read, all))
++}
++
+ #[cfg(test)]
+ mod aac_pce_tests;
+ #[cfg(test)]
+@@ -282,6 +290,8 @@ mod audio_timing_tests;
+ #[cfg(test)]
+ mod avi_tests;
+ #[cfg(test)]
++mod cut_off_tests;
++#[cfg(test)]
+ mod mjpeg_tests;
+ #[cfg(test)]
+ mod rounded_pts_tests;
+diff --git a/crates/codecs/src/mkv.rs b/crates/codecs/src/mkv.rs
+index 8c37db901905f1b6f5a54f5884957aed614d4140..40e989d399c95cddfc9c2c29dfd12615a095263a 100644
+--- a/crates/codecs/src/mkv.rs
++++ b/crates/codecs/src/mkv.rs
+@@ -65,6 +65,7 @@ pub struct MkvSource {
+     alpha: Option<Arc<crate::webm_alpha::AlphaLayer>>,
+     /// The playable audio tracks in file order: `info.audio_streams[k]` describes `audios[k]`.
+     audios: Vec<MkvAudio>,
++    cut_off: Option<(Tick, Option<Tick>)>,
+ }
+ 
+ /// Audio packet start positions in source sample frames.
+@@ -491,6 +492,9 @@ fn audio_decodable(c: &Codec) -> bool {
+     }
+ }
+ 
++/// What the reader notes of a file that ends before its segment does.
++const ENDS_EARLY: &str = "Segment extends past end of file (truncated)";
++
+ impl MkvSource {
+     pub fn open(name: &str, bytes: Arc<[u8]>) -> crate::Result<Self> {
+         Self::open_reader(name, Arc::new(filmcraft_media::reader::MemReader(bytes)))
+@@ -533,6 +537,11 @@ impl MkvSource {
+             }
+             _ => segment_end,
+         };
++        // A file cut short ends where what it holds does, as an MP4 does. One written as a stream has no size to be cut short of.
++        let ends_early = file.warnings.iter().any(|w| w == ENDS_EARLY);
++        let read = vtrack.iter().chain(&atracks).filter_map(|i| track_end(&file, *i)).map(|(end, t)| to_tick(t, end)).max().unwrap_or_default();
++        let cut_off = if ends_early { crate::cut_off(read, file.duration_ns().map(|_| duration)) } else { None };
++        let duration = if ends_early { duration.min(read) } else { duration };
+         let mut explicit_color = None;
+         let mut ventry = None;
+         // display rotation from the track's Projection (portrait phone video is stored landscape)
+@@ -623,7 +632,7 @@ impl MkvSource {
+             let (n, d) = tb(t);
+             crate::gop::snap_coarse_units(t.samples.iter().map(|s| s.pts), n, d, v.frame_rate)
+         });
+-        Ok(Self { info, bytes, file, vtrack, ventry, video: GopCache::new(explicit_color).with_rotation(rotation), snap, alpha, audios })
++        Ok(Self { info, bytes, file, vtrack, ventry, video: GopCache::new(explicit_color).with_rotation(rotation), snap, alpha, audios, cut_off })
+     }
+ 
+     fn read(&self, track: usize, i: usize) -> crate::Result<Vec<u8>> {
+@@ -803,6 +812,10 @@ impl MediaSource for MkvSource {
+         Some((track.samples.len(), to_tick(track, end)))
+     }
+ 
++    fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
++        self.cut_off
++    }
++
+     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+         let ti = self.vtrack.ok_or(MediaError::NoStream("video"))?;
+         let t = req.time.max(Tick::ZERO);
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index 61f29ff3a32aef5fea6c77609c8ee8ea48ba1da6..6a49ffa993470653d761e7da4941569710b47f04 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -97,6 +97,7 @@ pub struct Mp4Source {
+     /// When the file lost video samples: the ones it holds in presentation order, which the frame
+     /// lookup goes by instead of the track's own order (that one lists the lost samples too).
+     video_cut_order: Option<Vec<usize>>,
++    cut_off: Option<(Tick, Option<Tick>)>,
+ }
+ 
+ pub fn sniff(b: &[u8]) -> bool {
+@@ -114,6 +115,27 @@ fn samples_held(t: &filmcraft_isobmff::Track, len: u64) -> usize {
+     t.samples.iter().rposition(|s| s.offset.checked_add(u64::from(s.size)).is_some_and(|end| end <= len)).map_or(0, |i| i + 1)
+ }
+ 
++/// Whether the last fragment of a file goes on behind the file's end. The tracks have nothing of what is missing then.
++fn breaks_off(bytes: &crate::Src) -> bool {
++    let mut at = 0u64;
++    loop {
++        let head = filmcraft_media::reader::read_range(&*bytes.0, at, 16).unwrap_or_default();
++        let (Some(size), Some(kind)) = (head.first_chunk(), head.get(4..8)) else { return false };
++        let size = match (u32::from_be_bytes(*size), head.last_chunk()) {
++            (1, Some(size)) => u64::from_be_bytes(*size),
++            (size, _) => size.into(),
++        };
++        // one to the file's end has none
++        if size < 8 {
++            return false;
++        }
++        at = at.saturating_add(size);
++        if at > bytes.0.len() {
++            return matches!(kind, b"moof" | b"mdat");
++        }
++    }
++}
++
+ /// When a track was cut short (`held` of its samples are in the file): where the last of them ends
+ /// on the presentation timeline, with the track's presentation `offset` (track timescale) applied.
+ fn held_end(t: &filmcraft_isobmff::Track, held: usize, offset: i64) -> Option<Tick> {
+@@ -406,6 +428,7 @@ impl Mp4Source {
+             Some(t) => Some((t, video_held, t.edit_offset)),
+             None => audios.first().and_then(|a| Some((file.tracks.get(a.track)?, a.held, a.offset))),
+         };
++        let whole = info.duration;
+         if let Some((t, held, offset)) = timing
+             && let Some(end) = held_end(t, held, offset)
+         {
+@@ -418,6 +441,16 @@ impl Mp4Source {
+             }
+             info.duration = info.duration.min(end);
+         }
++        // a sound stored behind the pictures can break off alone
++        let ends = |(t, &n): (&filmcraft_isobmff::Track, &usize)| held_end(t, n, t.edit_offset).unwrap_or(if n < t.samples.len() { Tick::ZERO } else { whole });
++        let shown = file.tracks.iter().zip(&held).filter(|(t, _)| matches!(t.kind, TrackKind::Video | TrackKind::Audio));
++        let cut_off = if file.fragmented {
++            // how long all of it is, is in the fragments that are missing
++            breaks_off(&bytes).then_some((info.duration, None))
++        } else {
++            let some_ends_early = || shown.map(ends).min().filter(|end| (whole - *end).seconds() >= 0.1);
++            crate::cut_off(info.duration, Some(whole)).or_else(|| some_ends_early().map(|_| (info.duration, None)))
++        };
+         let video_cut_order = vtrack.and_then(|i| file.tracks.get(i)).filter(|t| video_held < t.samples.len()).map(|t| {
+             let mut order: Vec<usize> = (0..video_held).collect();
+             order.sort_by_key(|&k| (t.samples.get(k).map_or(i64::MAX, |s| s.pts), k));
+@@ -434,6 +467,7 @@ impl Mp4Source {
+             audios,
+             video_held,
+             video_cut_order,
++            cut_off,
+             reel,
+         })
+     }
+@@ -573,6 +607,10 @@ impl MediaSource for Mp4Source {
+         Some((t.samples.iter().take(self.video_held).filter(shown).count(), self.info.duration))
+     }
+ 
++    fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
++        self.cut_off
++    }
++
+     fn reel(&self) -> Option<String> {
+         self.reel.clone()
+     }
+diff --git a/crates/codecs/src/mxf.rs b/crates/codecs/src/mxf.rs
+index 0763fe7f917d8bd0e1c602da0c693fdabfe34a40..9f47aa8285ad4567c061a71a37cfe01c4e75a31f 100644
+--- a/crates/codecs/src/mxf.rs
++++ b/crates/codecs/src/mxf.rs
+@@ -48,6 +48,7 @@ pub struct MxfSource {
+     aframes: u64,
+     /// The number of each audio stream among the file's sound tracks: of the first of them for the PCM ones.
+     sounds: Vec<usize>,
++    cut_off: Option<(Tick, Option<Tick>)>,
+ }
+ 
+ enum Decoder {
+@@ -501,6 +502,11 @@ impl MxfSource {
+         if audio.is_none() {
+             combined.clear();
+         }
++        // The partitions name the footer's place once the file is finished: one behind the file's end went with it.
++        let ends_early = file.partitions.iter().any(|p| p.footer_partition > 0 && file.run_in.saturating_add(p.footer_partition) >= bytes.0.len());
++        let main = vtrack.or(atracks.first().copied()).and_then(|i| file.tracks.get(i));
++        let stated = main.filter(|t| t.edit_rate.is_valid()).and_then(|t| Some(FrameRate::new(t.edit_rate.num.into(), t.edit_rate.den.into()).tick_of(t.duration?)));
++        let cut_off = if ends_early { crate::cut_off(duration, stated) } else { None };
+         let pcm = audio.into_iter().zip(sound_tracks(&file).position(|(i, _)| Some(&i) == atracks.first())).map(|(a, number)| (number, a));
+         let (sounds, audio_streams) = pcm.chain(compressed_sounds(&file)).take(filmcraft_media::MAX_AUDIO_STREAMS).unzip();
+         let mut info = MediaInfo {
+@@ -516,7 +522,7 @@ impl MxfSource {
+         };
+         info.start_timecode = file.timecode.as_ref().map(|tc| start_frames(tc, info.frame_rate()));
+         info.drop_frame_timecode = file.timecode.as_ref().is_some_and(|tc| tc.drop_frame) && info.frame_rate().supports_drop_frame();
+-        Ok(Self { info, bytes, picture, vfirst, vcount, video: GopCache::new(explicit_color), atracks: combined, aframes, sounds, file })
++        Ok(Self { info, bytes, picture, vfirst, vcount, video: GopCache::new(explicit_color), atracks: combined, aframes, sounds, cut_off, file })
+     }
+ 
+     /// The demuxed file (tracks, partitions, index, timecode).
+@@ -586,6 +592,10 @@ impl MediaSource for MxfSource {
+         self.info.video.as_ref().map(|_| (self.vcount as usize, self.info.duration))
+     }
+ 
++    fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
++        self.cut_off
++    }
++
+     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+         let (index, decoder) = self.picture.as_ref().ok_or(MediaError::NoStream("video"))?;
+         if let Decoder::Refused(why) = decoder {
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 61445e29f34391e62df25d5c84e6291dc5be2a55..11e5bd586b528c6f94338510e5c81262f391f661 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1239,6 +1239,14 @@ fn photo_shortfalls(s: &Session, ids: &[u64]) -> Vec<String> {
+     told
+ }
+ 
++/// Which of the files just imported as `ids` end before they say they do.
++fn cut_off(s: &Session, ids: &[u64]) -> Vec<String> {
++    let of = |item: &filmcraft_project::ProjectItem| s.media.cached(item.id)?.cut_off();
++    let items = ids.iter().filter_map(|i| s.project.item(ItemId(*i)));
++    let told = |(read, all): (Tick, Option<Tick>)| crate::ffmpeg_bridge::less_time(read.seconds(), all.map(Tick::seconds));
++    items.filter_map(|item| Some(format!("{}: {}", item.name, told(of(item)?)))).collect()
++}
++
+ /// `file.import` of a file whose FFmpeg copy is there now, one undo step.
+ pub(crate) fn import_converted(s: &mut Session, path: String, bin: Option<filmcraft_project::BinId>) -> Result<Value> {
+     let label = import_label(std::slice::from_ref(&path));
+@@ -1335,6 +1343,7 @@ fn import_paths(
+         return Err(EngineError::Other(errors.join("; ")));
+     }
+     errors.extend(silent_imports(s, &ids));
++    errors.extend(cut_off(s, &ids));
+     errors.extend(photo_shortfalls(s, &ids));
+     // Project Settings ▸ Ingest: copy / transcode / create proxies
+     // (image sequences are many files: ingest copies and transcodes single files only)
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index fdc05ccbc62c36e5d801cd30cd78caa5fd1f4ca8..de6c55370ce9bb7a22841d99f89f93f6c1ea5368 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -93,13 +93,19 @@ pub const NO_STREAMS: &str = "it found no picture and no sound in this file";
+ /// The same of one it reads and decodes little or nothing of.
+ pub const DAMAGED: &str = "it can't decode most of this file, which may be damaged";
+ 
+-/// What the import of a file says whose copy, there already, lacks some of it. The interface translates them, with the numbers as
++/// What the import of a file says that breaks off, or whose copy, there already, lacks some of it. The interface translates them, with the numbers as
+ /// they come.
+ const FEWER_BITS: &str = "its picture is read from a copy with 8 bits per channel and no transparency";
+ const NO_SOUND: &str = "none of its sound can be read";
+ const FEWER_SOUNDS: &str = "only {read} of its {all} sound tracks can be read";
+ const LESS_TIME: &str = "only {read} of its {all} seconds can be read, and the file may be damaged";
+-pub const SHORTFALLS: [&str; 4] = [FEWER_BITS, NO_SOUND, FEWER_SOUNDS, LESS_TIME];
++const BREAKS_OFF: &str = "it breaks off before its end, and the file may be damaged";
++pub const SHORTFALLS: [&str; 5] = [FEWER_BITS, NO_SOUND, FEWER_SOUNDS, LESS_TIME, BREAKS_OFF];
++
++/// What is said of a file of `all` seconds, where it tells, that `read` of can be read.
++pub(crate) fn less_time(read: f64, all: Option<f64>) -> String {
++    all.map_or_else(|| BREAKS_OFF.into(), |all| LESS_TIME.replace("{read}", &format!("{read:.1}")).replace("{all}", &format!("{all:.1}")))
++}
+ 
+ /// What a job reports that wrote Motion JPEG of a picture with more to keep.
+ const EIGHT_BIT: &str = "the picture is read from an 8-bit copy, without transparency";
+@@ -463,9 +469,9 @@ impl Bridge {
+         let all = match &missing {
+             Missing::Parts { picture, .. } => picture.and_then(|lost| lost.pictures).zip(made.pictures()),
+             // of the pictures there is no word, and the length is the longest stream's
+-            Missing::Whole if heard.states_length => {
+-                let stated = i64::try_from(progress.total.load(Ordering::Relaxed)).unwrap_or(0);
+-                Some(((0, Tick::from_rational(stated, 1, 1000)), (0, made.info().duration)))
++            Missing::Whole => {
++                let stated = asf_length(Path::new(file)).or_else(|| heard.states_length.then(|| progress.total.load(Ordering::Relaxed)));
++                stated.and_then(|ms| i64::try_from(ms).ok()).map(|ms| ((0, Tick::from_rational(ms, 1, 1000)), (0, made.info().duration)))
+             }
+             _ => None,
+         };
+@@ -712,9 +718,9 @@ impl Lacks {
+ 
+     fn told(&self) -> Vec<String> {
+         let with = |text: &str, read: String, all: String| text.replace("{read}", &read).replace("{all}", &all);
+-        let seconds = |ms: u64| format!("{:.1}", ms as f64 / 1000.0);
++        let seconds = |ms: u64| ms as f64 / 1000.0;
+         let sounds = self.sounds().map(|(read, all)| if read == 0 { NO_SOUND.into() } else { with(FEWER_SOUNDS, read.to_string(), all.to_string()) });
+-        let time = self.milliseconds.map(|(read, all)| with(LESS_TIME, seconds(read), seconds(all)));
++        let time = self.milliseconds.map(|(read, all)| less_time(seconds(read), Some(seconds(all))));
+         self.eight_bit.then(|| FEWER_BITS.into()).into_iter().chain(sounds).chain(time).collect()
+     }
+ }
+@@ -776,6 +782,29 @@ impl Missing {
+     }
+ }
+ 
++/// How long an ASF file (WMV, WMA) says it plays, in milliseconds, of one that is shorter than it says: FFmpeg guesses its length then.
++fn asf_length(path: &Path) -> Option<u64> {
++    const HEADER: [u8; 16] = [0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C];
++    const FILE_PROPERTIES: [u8; 16] = [0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11, 0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65];
++    let file = reader(path).ok()?;
++    let number = |bytes: &[u8], at: usize| Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
++    // an object is its name, its size with both of them, and what it says; the header's holds others, behind their count
++    let object = |at: u64| filmcraft_media::reader::read_range(&*file, at, 92).ok();
++    let head = object(0).filter(|head| head.starts_with(&HEADER))?;
++    let (mut at, end) = (30, number(&head, 16)?);
++    while at < end {
++        let object = object(at)?;
++        if object.starts_with(&FILE_PROPERTIES) {
++            // a live stream's say nothing
++            let live = object.get(88)? & 1 == 1;
++            let (size, plays, ahead) = (number(&object, 40)?, number(&object, 64)? / 10_000, number(&object, 80)?);
++            return (!live && size > file.len()).then(|| plays.saturating_sub(ahead));
++        }
++        at = at.checked_add(number(&object, 16)?.max(24))?;
++    }
++    None
++}
++
+ /// How much of how much is read, in milliseconds, where of so many pictures until such a time (`all`) clearly fewer are, or
+ /// clearly less of the time.
+ pub(crate) fn cut_short(all: (usize, Tick), read: (usize, Tick)) -> Option<(u64, u64)> {
+@@ -1175,6 +1204,9 @@ impl MediaSource for Filled {
+     fn reel(&self) -> Option<String> {
+         self.original.as_ref().and_then(|o| o.reel())
+     }
++    fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
++        self.original.as_ref().and_then(|o| o.cut_off())
++    }
+ }
+ 
+ /// Take the FFmpeg the environment names, with its copies in the media cache `cache`.
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 4ab415aee35b0c12c9cd65461edf19349ce475c7..0f078dbfcb26428c86154c340286ac8e504e0a00 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -275,6 +275,11 @@ fn a_copy_that_ends_early_says_so() {
+     let cut = milliseconds("cut.flv", &flv, half);
+     assert!(cut.is_some_and(|(read, all)| (3_000..7_000).contains(&read) && (9_900..10_300).contains(&all)), "{cut:?}");
+     assert_eq!(milliseconds("cut.ts", &["-c:v", "mpeg2video", "-c:a", "mp2"], half), None);
++    // of one that is shorter than it says FFmpeg keeps the length to itself
++    let wmv = ["-c:v", "wmv2", "-c:a", "wmav2"];
++    assert_eq!(milliseconds("whole.wmv", &wmv, |_| ()), None);
++    let cut = milliseconds("cut.wmv", &wmv, half);
++    assert!(cut.is_some_and(|(read, all)| (3_000..7_000).contains(&read) && (9_900..10_200).contains(&all)), "{cut:?}");
+     let prores = ["-c:v", "prores_ks", "-c:a", "pcm_s16le"];
+     assert_eq!(milliseconds("whole.mov", &prores, |_| ()), None);
+     // trimmed to three of its ten seconds, as QuickTime Player does: the rest stays in the file
+@@ -297,6 +302,34 @@ fn a_copy_that_ends_early_says_so() {
+     assert!(lost.is_some_and(|(read, all)| read.abs_diff(5_000) <= 100 && all == 10_000), "{lost:?}");
+ }
+ 
++/// One that opens here says so as it comes in, FFmpeg or not, and is as long as what is there.
++#[test]
++fn a_file_cut_short_says_so_as_it_comes_in() {
++    let Some(rig) = Rig::new("ffmpeg-cut-here") else { return };
++    let (jpeg, prores) = (["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-c:a", "pcm_s16le"], ["-c:v", "prores_ks", "-c:a", "pcm_s16le", "-movflags", "+faststart"]);
++    let mpeg = ["-c:v", "mpeg2video", "-q:v", "2", "-c:a", "pcm_s16le"];
++    for (name, args) in [("a.mkv", &jpeg[..]), ("a.avi", &jpeg), ("a.mxf", &mpeg), ("a.mov", &prores)] {
++        let whole = rig.make(name, "25", 10, args);
++        let bytes = std::fs::read(&whole).unwrap();
++        let cut = rig.dir.join(format!("cut-{name}")).to_string_lossy().into_owned();
++        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
++        for mut s in [Session::default(), rig.session()] {
++            assert_eq!(s.execute("file.import", json!({"paths": [whole]})).unwrap()["errors"], json!([]), "{name}");
++            let r = s.execute("file.import", json!({"paths": [cut]})).unwrap();
++            let item = ItemId(r["items"][0].as_u64().unwrap());
++            let seconds = s.project.item(item).unwrap().as_media().unwrap().info.duration.seconds();
++            assert!((4.0..6.0).contains(&seconds), "{name}: {seconds}");
++            let why = format!("cut-{name}: only {seconds:.1} of its 10.0 seconds can be read, and the file may be damaged");
++            assert_eq!(r["errors"], json!([why]), "{name}");
++            // its copy has all that is there, and says nothing more
++            let _ = source(&s, item).video_frame(FrameRequest::full(Tick::ZERO));
++            run_jobs(&mut s);
++            let told = notices(&mut s);
++            assert!(told.iter().all(|n| !matches!(n, Notice::Ready { milliseconds: Some(_), .. })), "{name}: {told:?}");
++        }
++    }
++}
++
+ #[test]
+ fn reads_the_length_ffmpeg_reports() {
+     assert_eq!(duration_ms("[info]   Duration: 01:02:03.50, start: 1.445400, bitrate: 382 kb/s"), Some(3_723_500));
+diff --git a/crates/engine/src/media_pool.rs b/crates/engine/src/media_pool.rs
+index 236049df56d34f655bc7970b11b67808d287e5fc..a288592e07304a7d72566ca0e1c4f71e7830c1b4 100644
+--- a/crates/engine/src/media_pool.rs
++++ b/crates/engine/src/media_pool.rs
+@@ -1437,6 +1437,9 @@ impl MediaSource for UnsupportedAsSlate {
+     fn still_orientation(&self) -> image::metadata::Orientation {
+         self.inner.still_orientation()
+     }
++    fn cut_off(&self) -> Option<(filmcraft_time::Tick, Option<filmcraft_time::Tick>)> {
++        self.inner.cut_off()
++    }
+     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+         self.note_silent(stream);
+         self.inner.audio_stream(stream, start, frames, sample_rate)
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index d36fc92d2a87a06ea83618c45903da0381d287fe..076405705be77f44504a2d959fdbeec105cea123 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -315,6 +315,11 @@ pub trait MediaSource: Send + Sync {
+     fn pictures(&self) -> Option<(usize, Tick)> {
+         None
+     }
++    /// Of a file that ends before it says it does: how long what it holds lasts, and how long it says that all of it does, where
++    /// it says so. `None` for a whole file, and for one that doesn't tell.
++    fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
++        None
++    }
+     /// The number of audio stream `stream` among the file's own sounds, for a source that reads several of those as one stream.
+     fn sound_in_file(&self, stream: usize) -> usize {
+         stream
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 4c02e4d81b212f2585fc26e9425aee92d6d8149c..570ce0f2164630e27b44b4c563acef12cd81a9ce 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5071,6 +5071,7 @@
+ 	none of its sound can be read	소리를 읽지 못했습니다
+ 	only {read} of its {all} sound tracks can be read	소리 트랙 {all}개 중 {read}개만 가져왔습니다
+ 	only {read} of its {all} seconds can be read, and the file may be damaged	전체 {all}초 중 {read}초만 읽었습니다. 파일이 손상되었을 수 있습니다
++	it breaks off before its end, and the file may be damaged	파일이 끝까지 들어 있지 않습니다. 파일이 손상되었을 수 있습니다
+ 	FFmpeg did not start	FFmpeg를 실행하지 못했습니다
+ 	it stopped without saying why	까닭을 알리지 않고 멈췄습니다
+ 	FFmpeg wrote nothing	FFmpeg가 아무것도 만들지 못했습니다

@@ -1,6 +1,6 @@
 //! macOS — ImageIO. HEIC · AVIF · RAW 를 시스템이 푼다. RAW 는 macOS 판마다 여는 기종이 다르다.
 //!
-//! 실제 Mac 에서 돌려 보지 못했다(컴파일만 확인) — 회전 · 색 · RAW 크기는 실기로 본다.
+//! 회전 · 색 · 투명 · DNG 크기는 CI 의 macOS 실행기에서 시험이 본다. 실물 카메라 RAW 는 Mac 에서 열어 보지 못했다.
 
 use std::ptr::NonNull;
 
@@ -20,7 +20,8 @@ unsafe extern "C" {
 pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture, Error> {
     let cannot = |why: &str| Error::CannotOpen(why.into());
     let data = CFData::from_bytes(bytes);
-    // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다.
+    // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다. 이름이 `.tif` 인 RAW 는 그 귀띔 때문에 보통 TIFF 로 열린다.
+    let extension = if raw && matches!(extension, "tif" | "tiff") { "dng" } else { extension };
     // SAFETY: 돌려받은 문자열은 우리 몫이다("Create" 규칙). 옵션 사전은 CFString → CFString 이다.
     let source = unsafe {
         let tag_class = CFString::from_static_str("public.filename-extension");
@@ -58,7 +59,7 @@ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture
 
     // ImageIO 는 저장된 방향 그대로 주고 회전값을 따로 알려 준다.
     let orientation = orientation.and_then(|o| Orientation::from_exif(o.try_into().ok()?)).unwrap_or(Orientation::NoTransforms);
-    // ImageIO 는 투명 보조 그림을 합쳐 주는 것으로 안다(실제 Mac 에서 확인 못 함). 합치지 않은 그림이 왔을 때만 알린다.
+    // ImageIO 는 AVIF 의 투명 보조 그림을 합쳐 준다(macOS 26 에서 시험이 본다). 합치지 않은 그림이 왔을 때만 알린다.
     let opaque = matches!(CGImage::alpha_info(Some(&image)), CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipFirst | CGImageAlphaInfo::NoneSkipLast);
     let alpha_lost = !raw && opaque && names_alpha(bytes);
     Ok(Picture { width: stored_width, height: stored_height, rgba, icc, camera_preview: false, alpha_lost, cut_short: false }.upright(orientation))

@@ -1,0 +1,316 @@
+Filmvisor patch 0058 — an HDR (PQ) export names the brightness of the display its media were mastered on.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+- engine, export, platform: the brightest of the media in the sequence, and 1000 cd/m2 where none says.
+
+diff --git a/crates/export/src/format.rs b/crates/export/src/format.rs
+index 107534e6d0b246b02ee8092bbb8d65e3091680cd..40c62b016db08e446ce3f3d34f00c40cdbc31fa1 100644
+--- a/crates/export/src/format.rs
++++ b/crates/export/src/format.rs
+@@ -416,17 +416,19 @@ pub struct ColorSignal {
+     pub primaries: u8,
+     pub transfer: u8,
+     pub matrix: u8,
++    /// The display a PQ picture was mastered on: its peak in cd/m² and its black in 0.0001 cd/m².
++    pub mastering: (u32, u32),
+ }
+ 
+ impl Default for ColorSignal {
+     fn default() -> Self {
+-        ColorSignal { primaries: 1, transfer: 1, matrix: 1 }
++        ColorSignal { primaries: 1, transfer: 1, matrix: 1, mastering: (1000, 1) }
+     }
+ }
+ 
+ impl ColorSignal {
+-    pub const PQ: ColorSignal = ColorSignal { primaries: 9, transfer: 16, matrix: 9 };
+-    pub const HLG: ColorSignal = ColorSignal { primaries: 9, transfer: 18, matrix: 9 };
++    pub const PQ: ColorSignal = ColorSignal { primaries: 9, transfer: 16, matrix: 9, mastering: (1000, 1) };
++    pub const HLG: ColorSignal = ColorSignal { transfer: 18, ..ColorSignal::PQ };
+     pub fn is_hdr(&self) -> bool {
+         matches!(self.transfer, 16 | 18)
+     }
+@@ -435,7 +437,7 @@ impl ColorSignal {
+         if self.matrix == 9 { (0.2627, 0.0593) } else { (0.2126, 0.0722) }
+     }
+     /// Sample-entry boxes: `colr` (nclx for MP4, nclc for MOV) plus `mdcv`/`clli` for PQ
+-    /// (mastering display BT.2020/D65, 1000/0.0001 cd/m²; MaxCLL/MaxFALL 0 = unknown). SDR gets
++    /// ([`Self::static_metadata`]). SDR gets
+     /// its `colr` too: Apple's media stack (QuickTime Player, Final Cut Pro) reads the colour of some
+     /// codecs only from this box, not from their frame headers (#2142).
+     pub fn apply_to(&self, e: &mut SampleEntry, mov: bool) {
+@@ -452,11 +454,13 @@ impl ColorSignal {
+             }
+         }
+     }
+-    /// HDR10 static metadata of a PQ signal: the mastering display (BT.2020/D65, 1000 / 0.0001 cd/m²)
+-    /// and (MaxCLL, MaxFALL) = (0, 0), unknown. `None` for HLG and SDR. The one definition of these
+-    /// values: the `mdcv` / `clli` boxes and the SEI messages of every encoder come from here.
++    /// HDR10 static metadata of a PQ signal: the mastering display (BT.2020/D65, [`Self::mastering`])
++    /// and (MaxCLL, MaxFALL) = (0, 0), unknown: the levels a source states are not those of the edited
++    /// pictures. `None` for HLG and SDR. The one definition of these values: the `mdcv` / `clli` boxes
++    /// and the SEI messages of every encoder come from here.
+     pub fn static_metadata(&self) -> Option<(filmcraft_isobmff::MasteringDisplay, (u16, u16))> {
+-        (self.transfer == 16).then(|| (filmcraft_isobmff::MasteringDisplay::bt2020(1000.0, 0.0001), (0, 0)))
++        let (peak, black) = (f64::from(self.mastering.0), f64::from(self.mastering.1) / 10_000.0);
++        (self.transfer == 16).then(|| (filmcraft_isobmff::MasteringDisplay::bt2020(peak, black), (0, 0)))
+     }
+ }
+ 
+diff --git a/crates/export/src/hdr_tests.rs b/crates/export/src/hdr_tests.rs
+index 5cf45c97b01233f628ce742e0cff43b58db5b546..898931d14397cdb4653dbe2e33ad025db6b4eb3f 100644
+--- a/crates/export/src/hdr_tests.rs
++++ b/crates/export/src/hdr_tests.rs
+@@ -160,6 +160,45 @@ fn only_pq_has_static_metadata() {
+     assert!(v.color.is_some() && v.mastering_display.is_none() && v.content_light.is_none());
+ }
+ 
++/// The mastering display of an HDR export is the brightest its media name, wherever in nested sequences
++/// and subclips they are.
++#[test]
++fn the_mastering_display_is_that_of_the_media() {
++    use crate::job::mastering_display;
++    use filmcraft_project::{ItemKind, TrackKind};
++    let (p, seq, _) = tests::project();
++    let mut p = Arc::unwrap_or_clone(p);
++    let clip = p.sequence(seq).unwrap().video_tracks[0].items[0].item;
++    let rate = FrameRate::FPS_24;
++    let name = |p: &mut Project, item, peak, black| {
++        let hdr = filmcraft_color::HdrMetadata { mastering_max_nits: peak, mastering_min_nits: black, max_cll: Some(700.0), max_fall: None };
++        p.item_mut(item).unwrap().as_media_mut().unwrap().info.video.as_mut().unwrap().hdr = Some(hdr);
++    };
++    assert_eq!(mastering_display(&p, seq), (1000, 1), "none named");
++    // a level without a display, and peaks no display has
++    for peak in [None, Some(0.0), Some(f32::NAN), Some(20_000.0)] {
++        name(&mut p, clip, peak, Some(0.005));
++        assert_eq!(mastering_display(&p, seq), (1000, 1), "{peak:?}");
++    }
++    name(&mut p, clip, Some(600.0), None);
++    assert_eq!(mastering_display(&p, seq), (600, 1));
++    // a brighter one in a subclip of a sequence nested in this one
++    let kind = p.item(clip).unwrap().kind.clone();
++    let bright = p.add_item("bright", filmcraft_project::Label::Iris, kind, None);
++    name(&mut p, bright, Some(4000.0), Some(0.005));
++    assert_eq!(mastering_display(&p, seq), (600, 1), "not used in the sequence");
++    let range = TimeRange::new(Tick::ZERO, rate.tick_of(2));
++    let part = p.add_item("part", filmcraft_project::Label::Iris, ItemKind::Subclip { parent: bright, range, restrict_trims: false }, None);
++    let nested = p.new_sequence("nested", Default::default(), 1, 1, None);
++    for (outer, item) in [(nested, part), (seq, nested), (nested, seq)] {
++        let used = p.make_track_item(item, TrackKind::Video, Tick::ZERO, range, rate).unwrap();
++        p.sequence_mut(outer).unwrap().video_tracks[0].items.push(used);
++    }
++    assert_eq!(mastering_display(&p, seq), (4000, 50));
++    let signal = ColorSignal { mastering: (4000, 50), ..ColorSignal::PQ };
++    assert_eq!(signal.static_metadata(), Some((filmcraft_isobmff::MasteringDisplay::bt2020(4000.0, 0.005), (0, 0))));
++}
++
+ /// #2142: SDR gets its `colr` box as well (nclc in MOV, nclx in MP4), and no HDR metadata.
+ #[test]
+ fn sdr_gets_a_colr_box_and_no_hdr_metadata() {
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index 1d88e7ba102eda639f6caf9ca9615cb5ccd8f458..c92b8f5b9e45025f3e504b971e799352d0860d68 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -56,6 +56,7 @@
+ //!   their sum may exceed the export's wall time; `Wait` is the time the encoding side then spent
+ //!   waiting for the render (large: render-bound; near zero: encode-bound).
+ 
++use std::collections::HashSet;
+ use std::panic::{AssertUnwindSafe, catch_unwind};
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+@@ -221,6 +222,28 @@ pub(crate) fn hdr_output(working_hdr: bool, sdr: bool, format: Format, hdr_avail
+     working_hdr && !sdr && (format == Format::Intermediate || format.is_mp4_video() && hdr_available(format))
+ }
+ 
++/// [`ColorSignal::mastering`] of an HDR export: the brightest of the displays the sequence's media say
++/// they were mastered on, through nested sequences and subclips. A display named darker than the one the
++/// pictures were made for has its viewers' screens clip their highlights. Without one, or with a peak no
++/// PQ display has, the 1000 cd/m² HDR sequences are graded for.
++pub(crate) fn mastering_display(project: &Project, seq: ItemId) -> (u32, u32) {
++    let (mut seen, mut pending) = (HashSet::from([seq]), vec![seq]);
++    let mut brightest = None;
++    while let Some(item) = pending.pop().and_then(|id| project.item(id)) {
++        let hdr = item.as_media().and_then(|m| m.info.video.as_ref()?.hdr);
++        if let Some(peak) = hdr.and_then(|h| h.mastering_max_nits).filter(|n| (1.0..=10_000.0).contains(n)) {
++            let black = hdr.and_then(|h| h.mastering_min_nits).filter(|n| (0.0..peak).contains(n)).map_or(1, |n| (n * 10_000.0).round() as u32);
++            brightest = brightest.max(Some((peak.round() as u32, black)));
++        }
++        item.visit_source_items(|source| {
++            if seen.insert(source) {
++                pending.push(source);
++            }
++        });
++    }
++    brightest.unwrap_or(ColorSignal::PQ.mastering)
++}
++
+ fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> Result<(Box<dyn VideoEncoder>, Option<String>)> {
+     pick_encoder(&video_factories().read().unwrap_or_else(|e| e.into_inner()).clone(), settings.format, w, h, rate, settings)
+ }
+@@ -299,7 +322,7 @@ impl Exporter {
+             settings.bitrate_mode = BitrateMode::Vbr1Pass;
+         }
+         settings.signal = match (hdr_out, pipe.working) {
+-            (true, filmcraft_color::WorkingSpace::Rec2100Pq) => ColorSignal::PQ,
++            (true, filmcraft_color::WorkingSpace::Rec2100Pq) => ColorSignal { mastering: mastering_display(&project, seq), ..ColorSignal::PQ },
+             (true, _) => ColorSignal::HLG,
+             _ => ColorSignal::default(),
+         };
+diff --git a/crates/export/src/mkv_out.rs b/crates/export/src/mkv_out.rs
+index f3f1f7afe2da17fb77b04fb2b55934f2ea0f6ccf..f03bb1cf837cc39aac39b415979fedd838dee541 100644
+--- a/crates/export/src/mkv_out.rs
++++ b/crates/export/src/mkv_out.rs
+@@ -8,7 +8,7 @@
+ //! [`PCM_BLOCK`] samples with exact timestamps). Encoded access units come from the export's audio
+ //! encoder; each block's timestamp is its first sample.
+ 
+-use craft_media::matroska::{Color, LacingMode, MkvWriter, MuxOptions, TrackKind, TrackSpec};
++use craft_media::matroska::{Color, LacingMode, MasteringMetadata, MkvWriter, MuxOptions, TrackKind, TrackSpec};
+ use filmcraft_isobmff::{CodecConfig, SampleEntry};
+ use filmcraft_time::FrameRate;
+ 
+@@ -196,6 +196,16 @@ impl MkvMux {
+             primaries: Some(u64::from(settings.signal.primaries)),
+             transfer_characteristics: Some(u64::from(settings.signal.transfer)),
+             matrix_coefficients: Some(u64::from(settings.signal.matrix)),
++            mastering: settings.signal.static_metadata().map(|(md, _)| {
++                let xy = |(x, y): (u16, u16)| (f64::from(x) * 0.00002, f64::from(y) * 0.00002);
++                let [green, blue, red] = md.primaries.map(xy);
++                MasteringMetadata {
++                    primaries: [red, green, blue],
++                    white_point: xy(md.white_point),
++                    luminance_max: md.max_nits(),
++                    luminance_min: f64::from(md.min_luminance) / 10_000.0,
++                }
++            }),
+             ..Color::default()
+         });
+         if !name.is_empty() {
+diff --git a/crates/platform/src/amf/export.rs b/crates/platform/src/amf/export.rs
+index 4b9e058b807b01dcab4d74a85f7b7f66eae427e4..459d2265592b6a3eae8f354eaaaf5bc60f23dc92 100644
+--- a/crates/platform/src/amf/export.rs
++++ b/crates/platform/src/amf/export.rs
+@@ -480,11 +480,15 @@ mod factory_tests {
+             ("CQP", Format::H264, ExportSettings { bitrate_mode: BitrateMode::Cqp, ..ExportSettings::default() }),
+             ("non-square pixels, H.265", Format::Hevc, ExportSettings { pixel_aspect: Some((4, 3)), ..ExportSettings::default() }),
+             ("interlaced", Format::Hevc, ExportSettings { field_order: FieldOrder::UpperFirst, ..ExportSettings::default() }),
+-            ("BT.601 SDR", Format::Hevc, ExportSettings { signal: ColorSignal { primaries: 6, transfer: 6, matrix: 6 }, ..ExportSettings::default() }),
++            (
++                "BT.601 SDR",
++                Format::Hevc,
++                ExportSettings { signal: ColorSignal { primaries: 6, transfer: 6, matrix: 6, ..ColorSignal::default() }, ..ExportSettings::default() },
++            ),
+             (
+                 "PQ with BT.709 primaries",
+                 Format::Hevc,
+-                ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 1 }, ..ExportSettings::default() },
++                ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 1, ..ColorSignal::default() }, ..ExportSettings::default() },
+             ),
+             ("AV1 deferred to follow-up", Format::Av1, ExportSettings::default()),
+         ] {
+diff --git a/crates/platform/src/nvenc/export.rs b/crates/platform/src/nvenc/export.rs
+index 44fa7d58443360fab82a5f7fcf59d739f344fd19..7fcee1bf68bca60eb6f11d37bc73323ef83c769e 100644
+--- a/crates/platform/src/nvenc/export.rs
++++ b/crates/platform/src/nvenc/export.rs
+@@ -438,8 +438,14 @@ mod tests {
+             assert!(config(Format::H264, 1280, 720, FrameRate::FPS_24, &ExportSettings { format: Format::H264, ..hdr }).is_err());
+         }
+         for (what, s) in [
+-            ("an unwritable colour signal", ExportSettings { signal: ColorSignal { primaries: 9, transfer: 1, matrix: 1 }, ..ok.clone() }),
+-            ("HDR with BT.709 primaries", ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 9 }, ..ok.clone() }),
++            (
++                "an unwritable colour signal",
++                ExportSettings { signal: ColorSignal { primaries: 9, transfer: 1, matrix: 1, ..ColorSignal::default() }, ..ok.clone() },
++            ),
++            (
++                "HDR with BT.709 primaries",
++                ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 9, ..ColorSignal::default() }, ..ok.clone() },
++            ),
+             ("CRF", ExportSettings { bitrate_mode: BitrateMode::Crf, ..ok.clone() }),
+             ("interlaced", ExportSettings { field_order: FieldOrder::UpperFirst, ..ok.clone() }),
+             ("non-square pixels", ExportSettings { pixel_aspect: Some((4, 3)), ..ok.clone() }),
+diff --git a/crates/platform/src/qsv/export.rs b/crates/platform/src/qsv/export.rs
+index 80f203dce141ef2a4f059cd82e3bc281a00d7ed0..f6b45ddc9a17df63e5f538afef43f28ea2c382d6 100644
+--- a/crates/platform/src/qsv/export.rs
++++ b/crates/platform/src/qsv/export.rs
+@@ -624,8 +624,8 @@ mod tests {
+             }
+ 
+             for bad in [
+-                ExportSettings { signal: ColorSignal { primaries: 9, transfer: 1, matrix: 1 }, ..sdr.clone() },
+-                ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 9 }, ..sdr.clone() },
++                ExportSettings { signal: ColorSignal { primaries: 9, transfer: 1, matrix: 1, ..ColorSignal::default() }, ..sdr.clone() },
++                ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 9, ..ColorSignal::default() }, ..sdr.clone() },
+                 ExportSettings { bitrate_mode: BitrateMode::Crf, ..sdr.clone() },
+                 ExportSettings { pixel_aspect: Some((4, 3)), ..sdr.clone() },
+                 ExportSettings { field_order: FieldOrder::LowerFirst, ..sdr.clone() },
+diff --git a/crates/platform/tests/it/nvenc_hevc_export.rs b/crates/platform/tests/it/nvenc_hevc_export.rs
+index 87ec0b682cb8d7548b967c4be66bdebb5cf4d6f0..a6ceddc011d951157bf9e67699c184729c5cefa2 100644
+--- a/crates/platform/tests/it/nvenc_hevc_export.rs
++++ b/crates/platform/tests/it/nvenc_hevc_export.rs
+@@ -212,8 +212,16 @@ fn what_nvenc_cannot_do_is_an_error_that_says_why() {
+     let cases: Vec<(&str, ExportSettings, (u32, u32))> = vec![
+         // HDR is Main 10 since the HDR round (see nvenc_hevc_hdr_export.rs); what stays declined is a colour description
+         // this backend does not write
+-        ("an unwritable colour signal", ExportSettings { signal: ColorSignal { primaries: 9, transfer: 1, matrix: 1 }, ..base.clone() }, (1280, 720)),
+-        ("HDR with BT.709 primaries", ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 9 }, ..base.clone() }, (1280, 720)),
++        (
++            "an unwritable colour signal",
++            ExportSettings { signal: ColorSignal { primaries: 9, transfer: 1, matrix: 1, ..ColorSignal::default() }, ..base.clone() },
++            (1280, 720),
++        ),
++        (
++            "HDR with BT.709 primaries",
++            ExportSettings { signal: ColorSignal { primaries: 1, transfer: 16, matrix: 9, ..ColorSignal::default() }, ..base.clone() },
++            (1280, 720),
++        ),
+         ("non-square pixels", ExportSettings { pixel_aspect: Some((4, 3)), ..base.clone() }, (1280, 720)),
+         ("interlaced output", ExportSettings { field_order: FieldOrder::UpperFirst, ..base.clone() }, (1280, 720)),
+         ("wider than an MP4 sample entry", base.clone(), (70_000, 64)),
+diff --git a/crates/platform/tests/nvenc_hevc_hdr_export.rs b/crates/platform/tests/nvenc_hevc_hdr_export.rs
+index 1fbefd7dc59e376f53dfff38866371f8da0373f3..a0e124a2110d634717f7dd8c514da946e36d0253 100644
+--- a/crates/platform/tests/nvenc_hevc_hdr_export.rs
++++ b/crates/platform/tests/nvenc_hevc_hdr_export.rs
+@@ -16,7 +16,7 @@ use std::sync::Arc;
+ 
+ use common::decode_export;
+ use filmcraft_color::{ColorPipeline, WorkingSpace};
+-use filmcraft_export::{BitrateMode, ColorSignal, EncoderFrame, ExportSettings, Format, Progress, export, hw_encode_stats};
++use filmcraft_export::{BitrateMode, ColorSignal, EncoderFrame, ExportSettings, Format, Multiplexer, Progress, export, hw_encode_stats};
+ use filmcraft_media::generators::GeneratorSource;
+ use filmcraft_media::{DemoScene, Generator, MediaSource};
+ use filmcraft_platform::nvenc::export::factory;
+@@ -245,6 +245,33 @@ fn hdr_sequences_export_as_main_10() {
+     }
+ }
+ 
++/// A PQ export says what display its source was mastered on, in the container and in the stream.
++#[test]
++fn the_mastering_display_of_the_source_is_kept() {
++    let _one = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    filmcraft_platform::register();
++    if !hevc_hdr_available() {
++        eprintln!("SKIPPED: no NVENC HEVC Main 10 here");
++        return;
++    }
++    let (mut p, seq, m) = project(WorkingSpace::Rec2100Pq);
++    let clip = *m.0.keys().next().unwrap();
++    let hdr = filmcraft_color::HdrMetadata { mastering_max_nits: Some(4000.0), mastering_min_nits: Some(0.005), max_cll: Some(900.0), max_fall: None };
++    Arc::make_mut(&mut p).item_mut(clip).unwrap().as_media_mut().unwrap().info.video.as_mut().unwrap().hdr = Some(hdr);
++    for multiplexer in [Multiplexer::Mp4, Multiplexer::Mkv] {
++        let path = tmp(&format!("mastered-{multiplexer:?}"));
++        export(&p, seq, &ExportSettings { multiplexer, ..hevc(path.clone()) }, &m, &Progress::default()).unwrap();
++        let src = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
++        // the light levels of the source are not those of the edited pictures
++        let want = filmcraft_color::HdrMetadata { max_cll: None, ..hdr };
++        assert_eq!(src.info().video.as_ref().unwrap().hdr, Some(want), "{multiplexer:?}");
++        if let Some(ffprobe) = filmcraft_testkit::ffprobe() {
++            let side = first_frame_side_data(&ffprobe, &path);
++            assert!(side.contains("max_luminance=40000000/10000") && side.contains("min_luminance=50/10000"), "{multiplexer:?}: {side}");
++        }
++    }
++}
++
+ #[test]
+ fn sdr_stays_main_8_bit_and_the_sdr_setting_tone_maps_hdr_sequences() {
+     let _one = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

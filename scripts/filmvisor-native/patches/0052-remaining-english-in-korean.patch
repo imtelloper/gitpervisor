@@ -1,0 +1,1337 @@
+Filmvisor patch 0052 — events, jobs, reasons and the pictures of unreadable media in Korean.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+- ui-egui/src/i18n: a test reads the sources that word them and fails when one changes. File names are never translated.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 823e71dd9c77a97561c1783e47c7faeb25bc46a5..18be79e81be6fe92faaac5601d1702dcbd314fc0 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -6062,10 +6062,11 @@ fn install_with_migration(s: &mut Session, mut proj: Project, path: Option<Strin
+     // Stored paths become the files they name at load; what cannot be followed keeps its stored
+     // path and the pool refuses it (#3067).
+     crate::doc_path::absolutize(&mut proj, path.as_deref(), crate::doc_path::FindMedia::of(s));
+-    let (proxies, bridge) = (s.media.use_proxies(), s.media.bridge());
++    let (proxies, bridge, words) = (s.media.use_proxies(), s.media.bridge(), s.media.slate_words());
+     s.media = std::sync::Arc::new(crate::MediaPool::default());
+     s.media.set_use_proxies(proxies);
+     s.media.set_bridge(bridge);
++    s.media.set_slate_words(words);
+     s.offline = Default::default();
+     let first = proj.sequences().next().map(|i| i.id);
+     s.media.add_stored(&proj, path.as_deref());
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index ec9bf57ad50324e3bdfa94eacec86b7538581989..97bbe760a92d01ac3d4182320c2d1d9a32de221d 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -1108,6 +1108,14 @@ impl Session {
+         }
+     }
+ 
++    /// Have the slate shown for media that isn't there say these ([`MediaPool::set_slate_words`]).
++    pub fn set_slate_words(&mut self, words: Vec<(&'static str, String)>) {
++        if self.media.slate_words() != words {
++            self.media.set_slate_words(words);
++            self.bump_view();
++        }
++    }
++
+     /// The open project is the demo project, saved nowhere yet: no other document was installed since
+     /// `file.openDemoProject`, and Save As has not given it a file (from then on it is that file's project).
+     pub fn demo_open(&self) -> bool {
+diff --git a/crates/engine/src/media_pool.rs b/crates/engine/src/media_pool.rs
+index c58684289a4f641fb26b27eaf6430be8d31eb436..64fb83329943d1e2557dfcc4310121e851af92c6 100644
+--- a/crates/engine/src/media_pool.rs
++++ b/crates/engine/src/media_pool.rs
+@@ -270,6 +270,7 @@ pub struct MediaPool {
+     picture_content: Mutex<PictureContent>,
+     /// The user's FFmpeg, whose copies stand in for what this build can't read ([`crate::ffmpeg_bridge`]).
+     bridge: RwLock<Option<Arc<Bridge>>>,
++    slate_words: SlateWords,
+ }
+ 
+ impl Default for MediaPool {
+@@ -285,6 +286,7 @@ impl Default for MediaPool {
+             stored: RwLock::default(),
+             picture_content: Mutex::default(),
+             bridge: RwLock::default(),
++            slate_words: Arc::default(),
+         }
+     }
+ }
+@@ -449,6 +451,7 @@ impl MediaPool {
+     ///   the pictures (the pixel aspect, which the monitors apply as they draw; the audio
+     ///   channels): a change of it decodes them again once, for one definition shared with Render
+     ///   Previews, which it does reach;
++    /// - what the slate says that is shown in place of a picture;
+     /// - the proxy the pool reads instead while proxies are on ([`proxy_in_use`]). A stale proxy
+     ///   is not read, so it is left out, and its going stale moves the key even when no source
+     ///   changes (an undo that brings back a record of the proxy the file no longer matches).
+@@ -459,6 +462,7 @@ impl MediaPool {
+         self.generation(owner).hash(&mut h);
+         self.content_hash(p, owner, m).hash(&mut h);
+         proxy_in_use(m, self.use_proxies()).hash(&mut h);
++        self.slate_words().hash(&mut h);
+         Some(h.finish())
+     }
+ 
+@@ -578,7 +582,7 @@ impl MediaPool {
+         if let Some((bridge, file)) = bridge.as_ref().filter(|_| lacks) {
+             bridge.want(file);
+         }
+-        let mut source = UnsupportedAsSlate::new(src, item, path, self.offline.clone(), Arc::downgrade(&self.sources), state.clone());
++        let mut source = UnsupportedAsSlate::new(src, item, path, self.offline.clone(), Arc::downgrade(&self.sources), state.clone(), &self.slate_words);
+         source.bridge = bridge;
+         let offline = source.record();
+         (Arc::new(source), state, offline)
+@@ -701,13 +705,23 @@ impl MediaPool {
+         self.use_proxies.store(on, Ordering::Relaxed);
+     }
+ 
++    pub fn slate_words(&self) -> Vec<(&'static str, String)> {
++        self.slate_words.read().unwrap_or_else(PoisonError::into_inner).clone()
++    }
++
++    /// Have the slates say these in place of the English of [`filmcraft_render::offline::TEXTS`]. Pictures made before keep what
++    /// they say ([`Session::set_slate_words`](crate::Session::set_slate_words)).
++    pub fn set_slate_words(&self, words: Vec<(&'static str, String)>) {
++        *self.slate_words.write().unwrap_or_else(PoisonError::into_inner) = words;
++    }
++
+     /// `src` (item `item`) as the monitors show it: once [`DAMAGED_AFTER`] of its video frames in a
+     /// row fail to decode or read (a damaged file), its failing frames show the unreadable slate
+     /// instead of nothing, until a frame decodes again (#626, follow-up to #762). Only for preview:
+     /// exports and other renders use the pool's sources directly, so they never contain the slate.
+     pub fn monitor_source(&self, item: ItemId, src: SharedSource) -> SharedSource {
+         Arc::new(DamagedAsSlate {
+-            slate: SlateSource::new(src.info().clone(), &src.info().name, OfflineReason::Unreadable),
++            slate: SlateSource::new(src.info().clone(), &src.info().name, OfflineReason::Unreadable, &self.slate_words),
+             inner: src,
+             item,
+             failures: self.failures.clone(),
+@@ -896,7 +910,7 @@ impl MediaPool {
+                     (Arc::new(GeneratorSource::new(g.clone(), w, h, r, m.info.duration).with_name(&it.name)), OfflineChange::Keep)
+                 }
+                 MediaRef::File { path } if m.offline => {
+-                    let slate: SharedSource = Arc::new(SlateSource::new(m.info.clone(), &file_name(path), OfflineReason::MadeOffline));
++                    let slate: SharedSource = Arc::new(SlateSource::new(m.info.clone(), &file_name(path), OfflineReason::MadeOffline, &self.slate_words));
+                     let made_offline = OfflineStatus { reason: OfflineReason::MadeOffline, path: path.clone(), error: "made offline".to_string() };
+                     // The clip going offline is a change no open can see, and making it offline
+                     // already let go of the source and moved the generation ([`Self::let_go`]).
+@@ -921,7 +935,7 @@ impl MediaPool {
+                     }
+                     Err(_) if filmcraft_media::pending::is_set() => {
+                         // the host is still fetching the file's bytes: show the slate for now, retry later
+-                        return Some(Arc::new(SlateSource::new(m.info.clone(), &file_name(path), OfflineReason::Missing)));
++                        return Some(Arc::new(SlateSource::new(m.info.clone(), &file_name(path), OfflineReason::Missing, &self.slate_words)));
+                     }
+                     Err(e) => {
+                         log::warn!("media offline: {path}: {e}");
+@@ -930,7 +944,7 @@ impl MediaPool {
+                         }
+                         let reason = if matches!(e, MediaError::Offline(_)) { OfflineReason::Missing } else { OfflineReason::Unreadable };
+                         (
+-                            Arc::new(SlateSource::new(m.info.clone(), &file_name(path), reason)),
++                            Arc::new(SlateSource::new(m.info.clone(), &file_name(path), reason, &self.slate_words)),
+                             OfflineChange::Set(OfflineStatus { reason, path: path.clone(), error: e.to_string() }),
+                         )
+                     }
+@@ -1212,12 +1226,17 @@ pub struct SlateSource {
+     info: MediaInfo,
+     name: String,
+     reason: OfflineReason,
+-    last: Mutex<Option<Arc<VideoFrame>>>,
++    words: SlateWords,
++    /// The slate drawn last, and what it says.
++    last: Mutex<Option<([String; 2], Arc<VideoFrame>)>>,
+ }
+ 
++/// What the slates say in the interface's language, by the English of it ([`MediaPool::set_slate_words`]).
++type SlateWords = Arc<RwLock<Vec<(&'static str, String)>>>;
++
+ impl SlateSource {
+-    pub fn new(info: MediaInfo, name: &str, reason: OfflineReason) -> Self {
+-        Self { info, name: name.to_string(), reason, last: Mutex::new(None) }
++    fn new(info: MediaInfo, name: &str, reason: OfflineReason, words: &SlateWords) -> Self {
++        Self { info, name: name.to_string(), reason, words: words.clone(), last: Mutex::new(None) }
+     }
+     pub fn reason(&self) -> OfflineReason {
+         self.reason
+@@ -1235,16 +1254,21 @@ impl MediaSource for SlateSource {
+         let v = self.info.video.as_ref().ok_or(MediaError::NoStream("video"))?;
+         let s = req.scale.clamp(1.0 / 64.0, 1.0);
+         let (w, h) = (((v.width as f32 * s).round() as u32).max(2), ((v.height as f32 * s).round() as u32).max(2));
++        let says = {
++            let words = self.words.read().unwrap_or_else(PoisonError::into_inner);
++            [self.reason.headline(), self.reason.hint()].map(|text| words.iter().find(|(english, _)| *english == text).map_or(text, |(_, told)| told).to_string())
++        };
+         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+-        if let Some(f) = last.as_ref()
++        if let Some((said, f)) = last.as_ref()
++            && *said == says
+             && f.width == w
+             && f.height == h
+         {
+             return Ok(Arc::new((**f).clone().with_pts(req.time)));
+         }
+-        let px = filmcraft_render::offline::slate_rgba8(w as usize, h as usize, &self.name, self.reason);
++        let px = filmcraft_render::offline::slate_saying(w as usize, h as usize, &self.name, says.each_ref().map(String::as_str)).to_rgba8();
+         let f = Arc::new(VideoFrame::rgba8(w, h, px));
+-        *last = Some(f.clone());
++        *last = Some((says, f.clone()));
+         Ok(Arc::new((*f).clone().with_pts(req.time)))
+     }
+     fn audio(&self, _start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+@@ -1322,8 +1346,9 @@ impl UnsupportedAsSlate {
+         offline: Arc<RwLock<HashMap<ItemId, Option<OfflineStatus>>>>,
+         sources: Weak<RwLock<Sources>>,
+         state: Arc<SourceState>,
++        words: &SlateWords,
+     ) -> Self {
+-        let slate = SlateSource::new(inner.info().clone(), &file_name(path), OfflineReason::Unreadable);
++        let slate = SlateSource::new(inner.info().clone(), &file_name(path), OfflineReason::Unreadable, words);
+         let refused = crate::dolby_vision::refusal(inner.info());
+         Self { inner, slate, item, path: path.to_string(), refused, offline, sources, state, bridge: None, nothing: OnceLock::new() }
+     }
+diff --git a/crates/engine/src/relink_tests.rs b/crates/engine/src/relink_tests.rs
+index 7c72076369b2c5ee9e82d34fbda2e947e7281bca..70463feb28e5cb63619f8b7c3143c4c7f58c2f0e 100644
+--- a/crates/engine/src/relink_tests.rs
++++ b/crates/engine/src/relink_tests.rs
+@@ -442,6 +442,18 @@ fn make_offline_shows_the_slate_until_relinked() {
+     s.execute("media.makeOffline", json!({})).unwrap();
+     let (w, h, px) = frame_rgba(&mut s, 3, 1.0);
+     assert!(psnr(&px, &slate_rgba8(w, h, "a.mov", OfflineReason::MadeOffline)) > 40.0);
++    // which the interface words in its language: the pictures made before are made again, and the project is as unsaved as before
++    s.execute("file.save", json!({})).unwrap();
++    let keys = |s: &Session| (s.render_revision(), s.media.picture_key(&s.project, items[0]));
++    let before = keys(&s);
++    s.set_slate_words(vec![(OfflineReason::MadeOffline.headline(), "없음".into())]);
++    let after = keys(&s);
++    assert!(before.0 != after.0 && before.1 != after.1 && !s.is_dirty());
++    s.set_slate_words(s.media.slate_words());
++    assert_eq!(keys(&s), after);
++    let told = filmcraft_render::offline::slate_saying(w, h, "a.mov", ["없음", OfflineReason::MadeOffline.hint()]).to_rgba8();
++    let shown = frame_rgba(&mut s, 3, 1.0).2;
++    assert!(psnr(&shown, &told) > 40.0 && psnr(&shown, &px) < 40.0);
+     let st = s.execute("media.status", json!({"item": items[0].0})).unwrap();
+     assert_eq!(st[0]["status"], json!("offline"));
+     assert!(root.join("Media/a.mov").exists(), "media stays on disk by default");
+diff --git a/crates/render/src/offline.rs b/crates/render/src/offline.rs
+index 40abec3d0a00aa033c1be0bfdd334f199ee7f375..bc95db89172a296884d996c9fb072f4101fd774c 100644
+--- a/crates/render/src/offline.rs
++++ b/crates/render/src/offline.rs
+@@ -36,14 +36,31 @@ impl OfflineReason {
+             OfflineReason::Unreadable => "MEDIA UNREADABLE",
+         }
+     }
++
++    /// How to fix it.
++    pub fn hint(self) -> &'static str {
++        match self {
++            OfflineReason::MadeOffline => "Link Media… brings it back",
++            _ => "File > Link Media… reconnects it",
++        }
++    }
+ }
+ 
++/// What the slates say. The interface translates it.
++pub const TEXTS: [&str; 5] =
++    ["MEDIA NOT FOUND", "MEDIA SET OFFLINE", "MEDIA UNREADABLE", "Link Media… brings it back", "File > Link Media… reconnects it"];
++
+ fn srgb(c: [u8; 3]) -> [f32; 4] {
+     premul_linear([c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0])
+ }
+ 
+ /// Draw the slate at `w`×`h` (premultiplied linear-light, opaque).
+ pub fn slate(w: usize, h: usize, file_name: &str, reason: OfflineReason) -> Image {
++    slate_saying(w, h, file_name, [reason.headline(), reason.hint()])
++}
++
++/// [`slate`] with its headline and its hint in another language.
++pub fn slate_saying(w: usize, h: usize, file_name: &str, [headline, hint]: [&str; 2]) -> Image {
+     let (w, h) = (w.max(1), h.max(1));
+     let field = srgb(FIELD);
+     let stripe = srgb(STRIPE);
+@@ -81,19 +98,15 @@ pub fn slate(w: usize, h: usize, file_name: &str, reason: OfflineReason) -> Imag
+     fill_path(&mut img, &filmcraft_text::Path::rect(tcx - bar_w / 2.0, ty0 + tri_h * 0.76, tcx + bar_w / 2.0, ty0 + tri_h * 0.76 + bar_w), AMBER);
+     // text
+     let cx = w as f32 / 2.0;
+-    text(&mut img, reason.headline(), "Bold", Vec2::new(cx as f64, (ty0 + tri_h + s * 0.085) as f64), s * 0.062, [1.0, 1.0, 1.0, 1.0], pw * 0.94);
++    text(&mut img, headline, "Bold", Vec2::new(cx as f64, (ty0 + tri_h + s * 0.085) as f64), s * 0.062, [1.0, 1.0, 1.0, 1.0], pw * 0.94);
+     if !file_name.is_empty() {
+         text(&mut img, file_name, "Regular", Vec2::new(cx as f64, (ty0 + tri_h + s * 0.15) as f64), s * 0.036, [1.0, 0.80, 0.80, 1.0], pw * 0.94);
+     }
+-    let hint = match reason {
+-        OfflineReason::MadeOffline => "Link Media… brings it back",
+-        _ => "File > Link Media… reconnects it",
+-    };
+     text(&mut img, hint, "Regular", Vec2::new(cx as f64, (ty0 + tri_h + s * 0.205) as f64), s * 0.028, [0.85, 0.72, 0.72, 1.0], pw * 0.94);
+     img
+ }
+ 
+-/// The slate as straight sRGB RGBA8 (what offline sources hand to the compositor).
++/// The slate as straight sRGB RGBA8 (what offline sources hand to the compositor, in the interface's language).
+ pub fn slate_rgba8(w: usize, h: usize, file_name: &str, reason: OfflineReason) -> Vec<u8> {
+     slate(w, h, file_name, reason).to_rgba8()
+ }
+diff --git a/crates/render/src/tests.rs b/crates/render/src/tests.rs
+index eba963e7801f4e8f874678caba3cff595ea8f99e..00350c4d3e740bff2e1f83b716072b2de98ee246 100644
+--- a/crates/render/src/tests.rs
++++ b/crates/render/src/tests.rs
+@@ -430,6 +430,9 @@ fn offline_slate_is_deterministic_and_marked() {
+     let a = slate_rgba8(640, 360, "A001_C002.mov", OfflineReason::Missing);
+     assert_eq!(a, slate_rgba8(640, 360, "A001_C002.mov", OfflineReason::Missing));
+     assert_ne!(a, slate_rgba8(640, 360, "A001_C002.mov", OfflineReason::MadeOffline), "the headline names the reason");
++    for reason in [OfflineReason::Missing, OfflineReason::MadeOffline, OfflineReason::Unreadable] {
++        assert!([reason.headline(), reason.hint()].iter().all(|text| crate::offline::TEXTS.contains(text)));
++    }
+     // corners are the red field / stripes, opaque
+     let px = |x: usize, y: usize| &a[(y * 640 + x) * 4..(y * 640 + x) * 4 + 4];
+     assert_eq!(px(0, 359)[3], 255);
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index 69c432bbb96c7d9d178e42c7f8f34e373dcf082f..9c5cb40b7b726d0bd7afb1d7aa0c298089840440 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -8,7 +8,6 @@ use craft::ui::sections::{DialogRole, FooterButton};
+ use craft::ui::shell::{AppShell, ScreenMode};
+ 
+ use super::{FilmcraftApp, Tick, header, panels, state, updates_ui};
+-use crate::i18n::{I18N, lang};
+ 
+ impl FilmcraftApp {
+     // ---------------------------------------------------------------- frame
+@@ -23,7 +22,7 @@ impl FilmcraftApp {
+             match r {
+                 Ok(r) => {
+                     if let Some(n) = r["refreshed"].as_array().map(Vec::len).filter(|n| *n > 0) {
+-                        self.status(format!("Refreshed {n} media item(s) changed on disk"));
++                        self.status(tlf!("Refreshed {n} media item(s) changed on disk", n));
+                     }
+                 }
+                 Err(e) => self.status(e.to_string()),
+@@ -108,7 +107,7 @@ impl FilmcraftApp {
+                             let verb = if matches!(job.kind, filmcraft_engine::JobKind::Preview | filmcraft_engine::JobKind::AudioPreview)
+                                 || [filmcraft_engine::ffmpeg_bridge::JOB_LABEL, filmcraft_engine::system_photos::JOB_LABEL].contains(&job.label.as_str())
+                             {
+-                                I18N.t(lang(), &job.label).to_string()
++                                crate::jobs::shown(&job.label)
+                             } else if job.label.starts_with("Downloading ") {
+                                 // a speech model download (G19): it is not an export
+                                 tl!("Downloading").to_string()
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 84819d8d67864078351fa004fa8b079eed5c5005..90300656d541e517399b86e9e9df6ea87ebe2b28 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -6,6 +6,7 @@ use filmcraft_engine::system_photos::{self, Opening};
+ use filmcraft_media::still::{exr, refused, system};
+ 
+ use crate::FilmcraftApp;
++use crate::i18n::{I18N, lang};
+ 
+ /// What to do once the photos are open.
+ pub(crate) type Then = Box<dyn FnOnce(&mut FilmcraftApp) + Send>;
+@@ -93,6 +94,8 @@ const UNREAD: [(&str, &str); 12] = [
+ /// and without what the layers it came through put before that.
+ pub(crate) fn translated(message: String) -> String {
+     let message = without_layers(&without_layers(&message, "unsupported media: "), "decode error: ");
++    // the sentences of the engine that are whole messages, or the values of one, have rows of their own (`@msg`)
++    let message = I18N.message(lang(), &message);
+     refusals().fold(message, |message, text| retold(&message, text))
+ }
+ 
+@@ -211,10 +214,18 @@ mod tests {
+         assert_eq!(translated("a.png: no such file".into()), "a.png: no such file");
+         for (message, shown) in [
+             ("a.ts: only 1 of its 2 sound tracks can be read; b.ts: only 2 of its 3 sound tracks can be read", "a.ts: 소리 트랙 2개 중 1개만 가져왔습니다; b.ts: 소리 트랙 3개 중 2개만 가져왔습니다"),
+-            ("no picture at 1.50 s: damaged slice", "1.50초에 그림이 없습니다: damaged slice"),
++            ("no picture at 1.50 s: damaged slice", "1.50초에 그림이 없습니다: 영상 데이터가 손상되었습니다"),
+             ("a.ts: FFmpeg did not start: denied", "a.ts: FFmpeg를 실행하지 못했습니다: denied"),
+             // "no decoder for" of one message is not the start of another's
+             ("no decoder for this; no decoder for ProRes video in MXF files", "no decoder for this; MXF 파일의 ProRes 영상을 풀 디코더가 없습니다"),
++            // the engine's own sentences, inside each other, with a name that reads like one left alone
++            (
++                "Take 2.raf doesn't match a.raf: file name differs (Take 2.raf vs a.raf); duration differs (3.0s vs 5.0s)",
++                "Take 2.raf 파일은 원래 파일(a.raf)과 맞지 않습니다: 파일 이름이 다릅니다(Take 2.raf, 원래 a.raf); 길이가 다릅니다(3.0초, 원래 5.0초)",
++            ),
++            ("edit failed: track is locked", "편집하지 못했습니다: 트랙이 잠겨 있습니다"),
++            ("Deleted 1 render file", "렌더 파일 1개를 삭제했습니다"),
++            ("Exported frame to C:\\a\\Export nothing to do.png", "프레임을 내보냈습니다: C:\\a\\Export nothing to do.png"),
+         ] {
+             assert_eq!(translated(message.into()), shown);
+         }
+@@ -231,4 +242,39 @@ mod tests {
+         }
+         assert_eq!(SILENT_IN_MXF, format!("compressed {}", ffmpeg_bridge::SILENT));
+     }
++
++    /// So do those of the sentences with rows of their own.
++    #[test]
++    fn the_engines_sentences_are_worded_as_their_rows_have_them() {
++        let mut dirs = ["codecs", "edit", "engine", "export", "media", "platform"].map(|name| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(name).join("src")).to_vec();
++        let mut lines = Vec::new();
++        while let Some(dir) = dirs.pop() {
++            for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
++                if path.is_dir() {
++                    dirs.push(path);
++                } else if path.extension().is_some_and(|e| e == "rs") {
++                    let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
++                    let text = text.replace("\\u{201c}", "“").replace("\\u{201d}", "”").replace("\\\"", "\"");
++                    // a sentence that goes on in the next line
++                    let parts: Vec<&str> = text.split("\\\n").collect();
++                    lines.extend(parts.iter().enumerate().map(|(i, part)| if i == 0 { part } else { part.trim_start() }).collect::<String>().lines().map(str::to_owned));
++                }
++            }
++        }
++        let rows = include_str!("../i18n/ko.tsv").lines().filter_map(|row| row.strip_prefix("@msgplural\t").or(row.strip_prefix("@msg\t")));
++        let mut gone = Vec::new();
++        for english in rows.map(|row| row.split(['\t', '|']).next().unwrap()) {
++            // with whatever stands between `{` and `}`
++            let words: Vec<&str> = english.trim_start_matches("job: ").trim_end_matches("; {rest}").split(['{', '}']).step_by(2).filter(|w| w.contains(char::is_alphabetic)).collect();
++            // "clip{}" is the code's "clip" and "clips"
++            let words: Vec<&str> = words.iter().map(|w| w.strip_suffix(" clip)").unwrap_or(w)).collect();
++            if !lines.iter().any(|line| words.iter().all(|w| line.contains(w))) {
++                gone.push(english);
++            }
++        }
++        // but for those the code puts together from parts
++        let parts = ["no audio stream", "{codec} encoder not available: {why}", "job: Track {mask} (backward)", "job: Track {mask} (forward)"];
++        gone.retain(|english| !parts.contains(english) && !english.contains(" for these settings"));
++        assert_eq!(gone, [""; 0]);
++    }
+ }
+diff --git a/crates/ui-egui/src/app/prefs.rs b/crates/ui-egui/src/app/prefs.rs
+index 8984f0d1d7ac68a02b1ce0aa3c64c1b9199db329..e3b9313b1122241d125c8accd47916d6ce4e93e9 100644
+--- a/crates/ui-egui/src/app/prefs.rs
++++ b/crates/ui-egui/src/app/prefs.rs
+@@ -158,7 +158,7 @@ impl FilmcraftApp {
+         let saved = now.save(&path);
+         self.timeline_setup_unsaved = saved.is_err();
+         if let Err(e) = saved {
+-            self.ui.status = format!("saving the Timeline's setup: {e}");
++            self.ui.status = tlf!("saving the Timeline's setup: {e}", e);
+         }
+         self.timeline_setup = Some(now);
+     }
+diff --git a/crates/ui-egui/src/app/window.rs b/crates/ui-egui/src/app/window.rs
+index 44679fa6196acb2ef4f6fed6a83e3ad59ebeaa0e..4f0883c773ae236653df8eca64af878790be60e8 100644
+--- a/crates/ui-egui/src/app/window.rs
++++ b/crates/ui-egui/src/app/window.rs
+@@ -96,7 +96,7 @@ impl FilmcraftApp {
+ 
+     pub fn set_workspace(&mut self, name: &str) {
+         let Some(id) = dock::workspace_id(&self.workspaces, name) else {
+-            self.ui.status = format!("unknown workspace `{name}`");
++            self.ui.status = tlf!("unknown workspace `{name}`", name);
+             return;
+         };
+         let switched = self.workspaces.current != id;
+@@ -107,7 +107,7 @@ impl FilmcraftApp {
+         self.sync_live();
+         let live = std::sync::Arc::make_mut(&mut self.dock_live);
+         if self.workspaces.select(&id, live).is_err() {
+-            self.ui.status = format!("unknown workspace `{name}`");
++            self.ui.status = tlf!("unknown workspace `{name}`", name);
+             return;
+         }
+         self.show_current_workspace();
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index 962c9e8d039418ba626638c31bfda812b63204a2..6ebbcb8836cb7a92e5e4b749cc724dfa38881c9b 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -133,6 +133,11 @@ pub fn t(text: &str) -> &str {
+     I18N.t(lang(), text)
+ }
+ 
++/// The words of a shared dialog the app changes some of, in the language shown; one that is given none takes them from the host.
++pub fn words<W: craft::i18n::WordSet>() -> W {
++    W::english().localized_in(&craft::i18n::Words::from_i18n(I18N.clone(), lang()))
++}
++
+ /// Like [`t`], for an English string that needs a disambiguating `context`.
+ // Kept for the readers of i18n::tr_ctx; remove when they migrate to `I18N.tc(lang(), ..)`
+ pub fn tr_ctx<'a>(context: &str, text: &'a str) -> &'a str {
+@@ -339,6 +344,7 @@ pub fn apply_language(app: &mut crate::FilmcraftApp, ctx: &egui::Context, code:
+     set_lang(ctx, shown);
+     #[cfg(not(target_arch = "wasm32"))]
+     app.font_source.read_for_documents(selected);
++    app.session.set_slate_words(filmcraft_render::offline::TEXTS.map(|text| (text, t(text).to_owned())).to_vec());
+     crate::dock::retitle(&mut app.workspaces);
+     crate::graphics_notice::retranslate(app, ctx);
+ }
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 0a634537f91225964f6d92ce8a02f9d6da37341a..2f44aee4bc567558307b8ca39c769deeaed07501 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -4483,6 +4483,41 @@
+ 	“{name}” already exists in this folder	이 폴더에 “{name}”이(가) 이미 있습니다
+ 
+ # Words of the shared craft-ui panels, shown through the host (framework.rs).
++@plural	{n} minute ago|{n} minutes ago	{n}분 전
++@plural	{n} hour ago|{n} hours ago	{n}시간 전
++@plural	{n} day ago|{n} days ago	{n}일 전
++@plural	{n} month ago|{n} months ago	{n}개월 전
++@plural	{n} year ago|{n} years ago	{n}년 전
++@plural	{n} min ago|{n} min ago	{n}분 전
++@plural	{n} h ago|{n} h ago	{n}시간 전
++@plural	{n} PR|{n} PRs	PR {n}개
++	Just now	방금
++	Yesterday	어제
++	Dismiss	닫기
++	These settings can't be applied: {error}	이 설정을 적용할 수 없습니다: {error}
++	Applies at next launch.	다음에 시작할 때 적용됩니다.
++	{title} moved to position {position} of {count}	{title}을(를) {count}개 중 {position}번째로 옮겼습니다
++	Color {n}	색 {n}
++	Hue {hue} degrees, saturation {saturation} %	색조 {hue}도, 채도 {saturation}%
++	Hue {hue} degrees, brightness {brightness} %	색조 {hue}도, 밝기 {brightness}%
++	Saturation and brightness	채도와 밝기
++	Select Custom Color…	사용자 지정 색 선택…
++	Not a hex color	16진수 색이 아닙니다
++	Point Sample	한 점
++	{n} by {n} Average	{n}×{n} 평균
++	Sample:	샘플:
++	Sample Size:	샘플 크기:
++	Show Sampling Ring	샘플링 고리 표시
++	Maintain aspect ratio	가로세로 비율 유지
++	Make all settings the same	모든 설정을 같게
++	Choose File…	파일 선택…
++	Output To	출력 위치
++	Template	템플릿
++	Alt-click to edit the template	Alt+클릭으로 템플릿 편집
++	Tear Off Group	그룹 떼어내기
++	Document preview	문서 미리보기
++	Visible area horizontal position	보이는 영역의 가로 위치
++	Visible area vertical position	보이는 영역의 세로 위치
+ 	Bin path	빈 경로
+ 	{selected} of {total} items selected	{total}개 중 {selected}개 선택
+ @plural	{n} item|{n} items	항목 {n}개
+@@ -5106,3 +5141,440 @@
+ 	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+ 	Opening files	파일 여는 중
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.
++@msg	In point is after Out point	시작 표시가 끝 표시보다 뒤에 있습니다
++@msg	Marker owner no longer exists	마커가 붙어 있던 항목이 없습니다
++@msg	Open the project folder before saving it	프로젝트 폴더를 먼저 열어야 저장할 수 있습니다
++@msg	Opening a project folder requires --experimental-project-folders	프로젝트 폴더를 열려면 --experimental-project-folders 옵션으로 실행해야 합니다
++@msg	Save a standard copy as .fcproj, outside the project folder	일반 사본은 프로젝트 폴더 밖에 .fcproj 로 저장하세요
++@msg	Scene Edit Detection is already running on this sequence	이 시퀀스에서 장면 편집 감지가 이미 진행 중입니다
++@msg	Source item is unavailable	소스 항목을 쓸 수 없습니다
++@msg	Source marker editing requires media or a sequence	소스 마커는 미디어나 시퀀스에서만 편집할 수 있습니다
++@msg	The marker is outside the part of the clip used in the sequence	마커가 시퀀스에서 쓰는 클립 구간 밖에 있습니다
++@msg	This item cannot own markers	이 항목에는 마커를 붙일 수 없습니다
++@msg	a split point is outside the Source clip	나눌 지점이 소스 클립 밖에 있습니다
++@msg	a transcription is already running: wait for it, or cancel it in the Text panel	전사가 이미 진행 중입니다. 끝날 때까지 기다리거나 텍스트 패널에서 취소하세요
++@msg	adjustment layers have no poster frame	조정 레이어에는 포스터 프레임이 없습니다
++@msg	audio export buffer size overflow	내보낼 소리가 너무 깁니다
++@msg	audio render produced no WAVE data	소리를 렌더했지만 WAVE 데이터가 나오지 않았습니다
++@msg	auto-save is not running in this session	이번 실행에서는 자동 저장이 돌고 있지 않습니다
++@msg	cannot place the nested sequence	중첩 시퀀스를 놓을 수 없습니다
++@msg	clip not found	클립을 찾을 수 없습니다
++@msg	clip not in the active sequence	활성 시퀀스에 없는 클립입니다
++@msg	could not add an audio track	오디오 트랙을 추가하지 못했습니다
++@msg	could not snapshot the unsaved project: its copy kept being removed by the auto-save rotation	저장하지 않은 프로젝트의 사본을 남기지 못했습니다. 자동 저장이 오래된 사본을 정리하면서 계속 지웠습니다
++@msg	dynamic trimming is not active	동적 트리밍이 켜져 있지 않습니다
++@msg	internal error during automatic transcription (see the crash log); the clips were placed	자동 전사 중 내부 오류가 났습니다(충돌 기록 참고). 클립은 놓았습니다
++@msg	intrinsic effects cannot be removed	기본 효과는 제거할 수 없습니다
++@msg	invalid Source range or frame rate	소스 구간이나 프레임 속도가 올바르지 않습니다
++@msg	linked AAF media cannot select container audio streams; choose embedded or separate audio	연결된 AAF 미디어에서는 파일 안의 오디오 스트림을 고를 수 없습니다. 포함 오디오나 별도 오디오를 고르세요
++@msg	mark an In and an Out point first	시작 표시와 끝 표시를 먼저 하세요
++@msg	no clip at the playhead	재생 헤드 위치에 클립이 없습니다
++@msg	no clip in the Source monitor	소스 모니터에 클립이 없습니다
++@msg	no clip under the playhead on the targeted tracks	대상 트랙의 재생 헤드 위치에 클립이 없습니다
++@msg	no clip under the playhead	재생 헤드 위치에 클립이 없습니다
++@msg	no clips selected	선택한 클립이 없습니다
++@msg	no data directory for speech models	음성 모델을 둘 데이터 폴더가 없습니다
++@msg	no destination track (check source patching, or don't ignore both audio and video)	놓을 트랙이 없습니다. 소스 패치를 확인하거나, 영상과 소리를 모두 빼지는 마세요
++@msg	no destination track for this media (check source patching)	이 미디어를 놓을 트랙이 없습니다. 소스 패치를 확인하세요
++@msg	no destination track for this sequence's clips (check source patching)	이 시퀀스의 클립을 놓을 트랙이 없습니다. 소스 패치를 확인하세요
++@msg	no edit point at the playhead on targeted tracks	대상 트랙의 재생 헤드 위치에 편집점이 없습니다
++@msg	no edit point on the targeted tracks	대상 트랙에 편집점이 없습니다
++@msg	no edit point	편집점이 없습니다
++@msg	no edit points selected	선택한 편집점이 없습니다
++@msg	no empty space on that side of the playhead to close	재생 헤드의 그쪽에는 닫을 빈 공간이 없습니다
++@msg	no more captions	자막이 더 없습니다
++@msg	no multi-camera clip at the playhead	재생 헤드 위치에 멀티 카메라 클립이 없습니다
++@msg	no source clip	소스 클립이 없습니다
++@msg	no such clip	그런 클립이 없습니다
++@msg	no such item	그런 항목이 없습니다
++@msg	no such speaker	그런 화자가 없습니다
++@msg	no such strip	그런 채널 스트립이 없습니다
++@msg	no such track	그런 트랙이 없습니다
++@msg	no targeted tracks	대상 트랙이 없습니다
++@msg	no track at the edit point	편집점에 트랙이 없습니다
++@msg	no track was added	추가한 트랙이 없습니다
++@msg	no tracks to delete	삭제할 트랙이 없습니다
++@msg	no transcript to delete	삭제할 대본이 없습니다
++@msg	no transition could be applied at the selected edit points	선택한 편집점에 전환을 적용하지 못했습니다
++@msg	none of the items is a clip that can be logged	기록 정보를 적을 수 있는 클립이 없습니다
++@msg	none of the selected clips is a video clip with media to analyse	선택한 클립 가운데 분석할 미디어가 있는 비디오 클립이 없습니다
++@msg	not enough media before the Source monitor playhead to match the frame	소스 모니터의 재생 헤드 앞에 프레임을 맞출 만큼의 미디어가 없습니다
++@msg	nothing selected	선택한 것이 없습니다
++@msg	nothing to synchronize	동기화할 것이 없습니다
++@msg	only one project is open	열린 프로젝트가 하나뿐입니다
++@msg	open a clip in the Source monitor or select one in the Project panel	소스 모니터에서 클립을 열거나 프로젝트 패널에서 클립을 고르세요
++@msg	place the playhead over a selected video clip	재생 헤드를 선택한 비디오 클립 위에 놓으세요
++@msg	place the playhead over a video clip	재생 헤드를 비디오 클립 위에 놓으세요
++@msg	recording not importable	녹음한 파일을 가져올 수 없습니다
++@msg	recovery is not running	복구가 켜져 있지 않습니다
++@msg	render previews are not available here (no preview folder)	미리보기 폴더가 없어 렌더 미리보기를 쓸 수 없습니다
++@msg	save the project first: extracted audio is written next to it	추출한 소리는 프로젝트 옆에 저장합니다. 프로젝트를 먼저 저장하세요
++@msg	select a clip to reveal	위치를 표시할 클립을 고르세요
++@msg	select a clip with a media file	미디어 파일이 있는 클립을 고르세요
++@msg	select a clip with audio	소리가 있는 클립을 고르세요
++@msg	select a clip	클립을 고르세요
++@msg	select a graphic clip	그래픽 클립을 고르세요
++@msg	select a nested sequence clip	중첩 시퀀스 클립을 고르세요
++@msg	select a video clip or a graphic	비디오 클립이나 그래픽을 고르세요
++@msg	select an offline clip	오프라인 클립을 고르세요
++@msg	select audio clips	오디오 클립을 고르세요
++@msg	select clips in the Project panel	프로젝트 패널에서 클립을 고르세요
++@msg	select clips or mark In and Out first	클립을 고르거나 시작 표시와 끝 표시를 먼저 하세요
++@msg	select clips or project items	클립이나 프로젝트 항목을 고르세요
++@msg	select multi-camera clips to flatten	펼칠 멀티 카메라 클립을 고르세요
++@msg	select nested sequence or multi-camera clips	중첩 시퀀스나 멀티 카메라 클립을 고르세요
++@msg	stopped: nothing was changed	멈췄습니다. 바뀐 것은 없습니다
++@msg	that clip's source is not in the project	그 클립의 소스가 프로젝트에 없습니다
++@msg	that cut is not a through edit	그 컷은 연속 편집점이 아닙니다
++@msg	the OMF file would exceed 2 GB; use separate audio files or trim the audio	OMF 파일이 2GB를 넘습니다. 별도 오디오 파일을 쓰거나 소리를 잘라 내세요
++@msg	the Source monitor frame is not used in this sequence	소스 모니터의 프레임을 이 시퀀스에서 쓰지 않습니다
++@msg	the clip has no media to track	추적할 미디어가 없는 클립입니다
++@msg	the clip has no proxy attached	프록시가 연결되지 않은 클립입니다
++@msg	the clip's media is offline	클립의 미디어가 오프라인입니다
++@msg	the edit point has no clip to transition on	편집점에 전환을 적용할 클립이 없습니다
++@msg	the frame is still loading; export it again in a moment	프레임을 아직 불러오는 중입니다. 잠시 뒤 다시 내보내세요
++@msg	the graphic has no layers	그래픽에 레이어가 없습니다
++@msg	the mix is silent: nothing to normalize	믹스가 무음이라 정규화할 것이 없습니다
++@msg	the narration is not importable	내레이션 파일을 가져올 수 없습니다
++@msg	the playhead is at or before the clip's in point	재생 헤드가 클립의 시작 위치이거나 그보다 앞에 있습니다
++@msg	the proxy has no video	프록시에 영상이 없습니다
++@msg	the replacement has no video or audio for the selected clips	바꿀 항목에 선택한 클립에 쓸 영상이나 소리가 없습니다
++@msg	the requested render frame exceeds the image size limits	요청한 렌더 프레임이 이미지 크기 한도를 넘습니다
++@msg	the selected gap is no longer there	선택한 빈 공간이 이제 없습니다
++@msg	the sequence has no unnumbered markers	시퀀스에 번호 없는 마커가 없습니다
++@msg	the targets are already at the edge	대상이 이미 끝까지 가 있습니다
++@msg	there are no audio clips to transcribe	전사할 오디오 클립이 없습니다
++@msg	there are no clips between In and Out on the targeted tracks	대상 트랙의 시작 표시와 끝 표시 사이에 클립이 없습니다
++@msg	there are no through edits to join	결합할 연속 편집점이 없습니다
++@msg	there is no media cache folder in this session	이번 실행에는 미디어 캐시 폴더가 없습니다
++@msg	use Find… first	찾기…를 먼저 쓰세요
++@msg	clipboard is empty	클립보드가 비어 있습니다
++@msg	mark an In or Out point first	시작 표시나 끝 표시를 먼저 하세요
++@msg	no clips or captions selected	선택한 클립이나 자막이 없습니다
++@msg	nothing to redo	다시 실행할 것이 없습니다
++@msg	nothing to undo	실행 취소할 것이 없습니다
++@msg	select an item in the Project panel	프로젝트 패널에서 항목을 고르세요
++@msg	the history is empty	작업 내역이 비어 있습니다
++@msg	the project has not been saved yet	프로젝트를 아직 저장하지 않았습니다
++@msg	there are no render files	렌더 파일이 없습니다
++@msg	there are no unsaved changes to recover	복구할 저장하지 않은 변경 내용이 없습니다
++@msg	no active sequence	활성 시퀀스가 없습니다
++@msg	track is locked	트랙이 잠겨 있습니다
++@msg	not enough media (handles) for this trim	이 트리밍에 쓸 여분의 미디어가 모자랍니다
++@msg	edit would make a clip shorter than one frame	이 편집을 하면 클립이 한 프레임보다 짧아집니다
++@msg	nothing to do	할 일이 없습니다
++@msg	a caption already covers this time	이 시각에 이미 자막이 있습니다
++@msg	a transition can't extend past the clips it joins	전환은 이어 주는 두 클립 밖으로 늘릴 수 없습니다
++@msg	a transition lasts at least one frame	전환은 한 프레임보다 짧을 수 없습니다
++@msg	can't flatten a clip with a speed change, reverse or frame hold	속도 변경 · 역방향 · 프레임 고정가 걸린 클립은 펼칠 수 없습니다
++@msg	captions cannot start before the sequence	자막은 시퀀스 시작보다 앞에 놓을 수 없습니다
++@msg	captions overlap	자막이 겹칩니다
++@msg	captions to merge must be next to each other	합칠 자막은 서로 붙어 있어야 합니다
++@msg	captions to merge must be on one track	합칠 자막은 한 트랙에 있어야 합니다
++@msg	captions would overlap	자막이 겹치게 됩니다
++@msg	clips on one track change speed one at a time	한 트랙의 클립은 속도를 하나씩 바꿔야 합니다
++@msg	items are not adjacent	서로 붙어 있지 않은 항목입니다
++@msg	no gap can close: other clips on these tracks cover the deleted time	이 트랙의 다른 클립이 지운 구간을 덮고 있어 빈 공간을 닫을 수 없습니다
++@msg	speed must be positive	속도는 0보다 커야 합니다
++@msg	the speed change would move later clips past the end of the timeline	속도를 바꾸면 뒤의 클립이 타임라인 끝을 넘어갑니다
++@msg	the transition's clips are gone	전환이 이어 주던 클립이 없습니다
++@msg	transition out of range	전환이 범위를 벗어났습니다
++@msg	Audio during scrubbing on	스크러빙 중 오디오를 켰습니다
++@msg	Audio during scrubbing off	스크러빙 중 오디오를 껐습니다
++@msg	Nothing to render: no red segments without previews between In and Out	렌더할 것이 없습니다. 시작 표시와 끝 표시 사이에 미리보기 없는 빨간 구간이 없습니다
++@msg	Nothing to render: previews are up to date	렌더할 것이 없습니다. 미리보기가 모두 최신입니다
++@msg	Nothing to render: audio previews are up to date	렌더할 것이 없습니다. 오디오 미리보기가 모두 최신입니다
++@msg	Ingest: ignoring an untrusted project destination; choose it locally in Ingest Settings to enable copying.	수집: 프로젝트에 적힌 저장 위치를 이 컴퓨터에서 고른 적이 없어 쓰지 않습니다. 복사하려면 수집 설정에서 직접 고르세요.
++@msg	Scene Edit Detection found no cut points	장면 편집 감지: 컷 지점을 찾지 못했습니다
++@msg	Scene Edit Detection: the project was replaced; nothing was changed	장면 편집 감지: 그사이 다른 프로젝트를 열어 아무것도 바꾸지 않았습니다
++@msg	Transcribe: another project was opened meanwhile; nothing was changed	전사: 그사이 다른 프로젝트를 열어 아무것도 바꾸지 않았습니다
++@msg	media is offline	미디어가 오프라인입니다
++@msg	written in Filmvisor's own 10-bit format, which only Filmvisor opens	Filmvisor 전용 10비트 형식으로 저장했습니다. 다른 프로그램에서는 열리지 않습니다
++@msg	Export queue finished	내보내기 대기열이 끝났습니다
++@msg	no video decoder	영상 디코더가 없습니다
++@msg	no audio decoder	소리 디코더가 없습니다
++@msg	no video stream	영상 스트림이 없습니다
++@msg	no audio stream	소리 스트림이 없습니다
++@msg	no audio track	소리 트랙이 없습니다
++@msg	no playable tracks	재생할 수 있는 트랙이 없습니다
++@msg	no playable streams	재생할 수 있는 스트림이 없습니다
++@msg	damaged slice	영상 데이터가 손상되었습니다
++@msg	frame not produced	프레임이 나오지 않았습니다
++@msg	no random-access picture found before the requested frame	그 프레임보다 앞에 풀기를 시작할 수 있는 그림이 없습니다
++@msg	the video stream's frames are missing (a damaged file)	영상의 프레임이 빠져 있습니다(손상된 파일)
++@msg	internal error while decoding	푸는 중 내부 오류가 났습니다
++@msg	Upgraded project from schema v{from} to v{to}; the original is kept as a backup when you save	프로젝트를 스키마 v{from}에서 v{to}로 올렸습니다. 저장할 때 원본은 백업으로 남깁니다
++@msg	Recovered unsaved changes to {project} from {time}	저장하지 않은 변경 내용을 복구했습니다: {project}, {time}
++@msg	Kept the unsaved changes to “{project}” as an auto-save version: {path}	“{project}”에서 저장하지 않은 변경 내용을 자동 저장 판으로 남겼습니다: {path}
++@msg	Installed graphics template "{name}"	그래픽 템플릿을 설치했습니다: "{name}"
++@msg	Scratch Disks: not using {folders} (outside the project folder and not chosen on this computer). Auto-saves, previews and captured media go to the default location; choose the folder in Project Settings > Scratch Disks to use it.	스크래치 디스크: 프로젝트 폴더 밖이고 이 컴퓨터에서 고른 적이 없어 쓰지 않습니다({folders}). 자동 저장 · 미리보기 · 캡처한 미디어는 기본 위치에 저장합니다. 이 폴더를 쓰려면 프로젝트 설정 > 스크래치 디스크에서 고르세요.
++@msg	Not opening {n} media file(s) the project names on another computer or device; File > Link Media… reconnects them	프로젝트가 다른 컴퓨터나 장치에 있다고 적은 미디어 파일 {n}개는 열지 않습니다. 파일 > 미디어 연결…에서 다시 연결할 수 있습니다
++@msg	{missing} media file(s) are missing; File > Link Media… reconnects them	미디어 파일 {missing}개를 찾을 수 없습니다. 파일 > 미디어 연결…에서 다시 연결할 수 있습니다
++@msg	Scene Edit Detection: {n} cut point(s)	장면 편집 감지: 컷 지점 {n}곳
++@msg	The tail of {names} was not analysed (longer than {max} frames); its last scene extends to the clip end	{names}: {max}프레임을 넘는 뒷부분은 분석하지 않아, 마지막 장면이 클립 끝까지 이어집니다
++@msg	Scene Edit Detection: {why}	장면 편집 감지: {why}
++@msg	Transcribe: {n} clip(s) were deleted or changed meanwhile (new footage or another transcript) and were left as they are	전사: 그사이 삭제했거나 미디어 · 대본이 바뀐 클립 {n}개는 그대로 두었습니다
++@msg	Transcribe: {why}	전사: {why}
++@msg	Automatic transcription: {why}	자동 전사: {why}
++@msg	command `{id}` is not available right now: {why}	지금은 `{id}` 명령을 쓸 수 없습니다: {why}
++@msg	invalid parameters for `{id}`: {why}	`{id}` 명령의 값이 올바르지 않습니다: {why}
++@msg	edit failed: {why}	편집하지 못했습니다: {why}
++@msg	Export queue finished ({n} failed)	내보내기 대기열이 끝났습니다({n}개 실패)
++@msg	file name differs ({new} vs {old})	파일 이름이 다릅니다({new}, 원래 {old})
++@msg	extension differs (.{new} vs .{old})	확장자가 다릅니다(.{new}, 원래 .{old})
++@msg	duration differs ({new}s vs {old}s)	길이가 다릅니다({new}초, 원래 {old}초)
++@msg	media start differs ({new} vs {old})	미디어 시작 시간이 다릅니다({new}, 원래 {old})
++@msg	video differs ({new} vs {old})	영상이 다릅니다({new}, 원래 {old})
++@msg	video stream presence differs	둘 중 하나에만 영상이 있습니다
++@msg	audio channels differ ({new} vs {old})	소리 채널 수가 다릅니다({new}, 원래 {old})
++@msg	not the same file: the content fingerprint differs	다른 파일입니다. 내용이 다릅니다
++@msg	not the same file: {new} bytes, the original had {old}	다른 파일입니다. {new}바이트이고, 원래 크기는 {old}
++@msg	can't read {path}: {why}	읽을 수 없습니다({path}): {why}
++@msg	can't open {path}: {why}	열 수 없습니다({path}): {why}
++@msg	{new} doesn't match {old}: {why}	{new} 파일은 원래 파일({old})과 맞지 않습니다: {why}
++@msg	{path} can't be opened: {why}	{path} 파일을 열 수 없습니다: {why}
++@msg	this edit would break sync: {track} is sync-locked and has a clip in the way (turn off its sync lock, or lock the track, to make this edit)	이 편집을 하면 동기화가 깨집니다. 동기화 잠금이 걸린 {track} 트랙의 클립이 그 자리에 있습니다(편집하려면 동기화 잠금을 끄거나 트랙을 잠그세요)
++@msg	media offline: {path}	미디어가 오프라인입니다: {path}
++@msg	no streaming reader for this format, and it is too large to read whole here	통째로 읽어야 하는 형식인데, 여기서 읽기에는 파일이 너무 큽니다
++@msg	the hardware decoder does not take {what}	하드웨어 디코더가 받지 않는 영상입니다: {what}
++@msg	picture of {w} x {h} pixels is too large	그림이 너무 큽니다({w} x {h}픽셀)
++@msg	AAC: this computer has no AAC decoder	이 컴퓨터에는 AAC 디코더가 없습니다
++@msg	audio too long to decode into memory (over 4 GiB decoded): shorten or transcode it	소리가 너무 길어 풀 수 없습니다(푼 크기 4GiB 초과). 길이를 줄이거나 변환하세요
++@msg	{codec} audio (Filmvisor has no decoder for it)	{codec} 소리(Filmvisor에 디코더가 없습니다)
++@msg	the file has changed since it was opened	연 뒤에 파일이 바뀌었습니다
++@msg	Exported frame to {path}	프레임을 내보냈습니다: {path}
++@msg	a sequence cannot be nested inside itself (“{name}”)	시퀀스 “{name}”을(를) 자기 안에 중첩할 수 없습니다
++@msg	audio export buffer size {n} samples exceeds maximum allowed ({max})	내보낼 소리가 너무 깁니다({n}샘플, 한도 {max})
++@msg	cannot remix: audio is longer than {minutes} minutes	리믹스할 수 없습니다. 소리가 {minutes}분보다 깁니다
++@msg	cannot remix: {why}	리믹스할 수 없습니다: {why}
++@msg	cannot render a {w}x{h} frame: {why}	{w}x{h} 프레임을 렌더할 수 없습니다: {why}
++@msg	copying {path}: {why}	복사하지 못했습니다({path}): {why}
++@msg	could not discard recovery session {name}: {why}	복구용 기록 {name}을(를) 지우지 못했습니다: {why}
++@msg	could not remove {path}: {why}	지우지 못했습니다({path}): {why}
++@msg	could not snapshot the unsaved project before replacing it: {why}	프로젝트를 바꾸기 전에 저장하지 않은 내용의 사본을 남기지 못했습니다: {why}
++@msg	export failed: {why}	내보내지 못했습니다: {why}
++@msg	internal error in `{id}` (see the crash log); the command did not complete	`{id}` 명령에서 내부 오류가 나 끝내지 못했습니다(충돌 기록 참고)
++@msg	internal error (see the crash log); the job was stopped	내부 오류가 나 작업을 멈췄습니다(충돌 기록 참고)
++@msg	media {name} is offline	미디어 {name}이(가) 오프라인입니다
++@msg	no private temporary folder: {why}	임시 폴더를 만들지 못했습니다: {why}
++@msg	not enough room: the remixed clip ({secs} s) would overlap the next clip on {track}	자리가 모자랍니다. 리믹스한 클립({secs}초)이 {track} 트랙의 다음 클립과 겹칩니다
++@msg	nothing to proxy: {why}	프록시를 만들 것이 없습니다: {why}
++@msg	preview folder {path}: {why}	미리보기 폴더({path}): {why}
++@msg	reading the clip's audio: {why}	클립의 소리를 읽지 못했습니다: {why}
++@msg	saving preferences: {why}	환경설정을 저장하지 못했습니다: {why}
++@msg	the clip has no {effect} effect	클립에 {effect} 효과가 없습니다
++@msg	the copy of {name} doesn't match the original	{name}의 사본이 원본과 다릅니다
++@msg	the proxy runs at {fps} fps but {name} at {old} fps	프록시는 {fps}fps인데 {name}은(는) {old}fps입니다
++@msg	there is no track {track}	{track} 트랙이 없습니다
++@msg	there is no {what} point	{what} 지점이 없습니다
++@msg	voice-over input: {why}	보이스오버 입력: {why}
++@msg	{dir}: no free file name for "{name}"	{dir}: "{name}"에 쓸 빈 파일 이름이 없습니다
++@msg	{name} is offline; link it first	{name}이(가) 오프라인입니다. 먼저 미디어를 연결하세요
++@msg	{name} is offline; link it before consolidating	{name}이(가) 오프라인입니다. 통합하기 전에 미디어를 연결하세요
++@msg	{path} already exists	{path} 파일이 이미 있습니다
++@msg	{path} already exists; choose another name	{path} 파일이 이미 있습니다. 다른 이름을 고르세요
++@msg	{path} is not opened: {why}	{path} 파일을 열지 않았습니다: {why}
++@msg	a file with this name already exists	같은 이름의 파일이 이미 있습니다
++@msg	changed while read	읽는 동안 파일이 바뀌었습니다
++@msg	invalid imported sequence settings: {why}	가져온 시퀀스의 설정이 올바르지 않습니다: {why}
++@msg	missing audio file name	오디오 파일 이름이 없습니다
++@msg	not a caption file	자막 파일이 아닙니다
++@msg	{a} and {b} have no common audio	{a}와(과) {b}에 공통된 소리가 없습니다
++@msg	{kind} export is not available: {why}	{kind} 내보내기를 쓸 수 없습니다: {why}
++@msg	{kind} export requires picture	{kind} 내보내기에는 영상이 있어야 합니다
++@msg	{kind} export requires sound	{kind} 내보내기에는 소리가 있어야 합니다
++@msg	{name} has no audio to synchronize by	{name}에 동기화에 쓸 소리가 없습니다
++@msg	{path} is not a folder	{path}은(는) 폴더가 아닙니다
++@msg	there is no folder here	폴더가 없습니다
++@msg	no source	소스가 없습니다
++@msg	Edit Original opens media files only; “{name}” is not one	원본 편집은 미디어 파일만 엽니다. “{name}”은(는) 미디어 파일이 아닙니다
++@msg	`{name}` is a built-in preset; choose another name	`{name}`은(는) 기본 프리셋입니다. 다른 이름을 고르세요
++@msg	caption style preset limit ({max}) reached	자막 스타일 프리셋을 {max}개까지만 저장할 수 있습니다
++@msg	more than one selected file matches {name}	{name}에 맞는 파일을 둘 이상 골랐습니다
++@msg	not a caption style preset file (format `{format}`)	자막 스타일 프리셋 파일이 아닙니다(형식 `{format}`)
++@msg	not an effect preset file (format `{format}`)	효과 프리셋 파일이 아닙니다(형식 `{format}`)
++@msg	not an export preset file (format `{format}`)	내보내기 프리셋 파일이 아닙니다(형식 `{format}`)
++@msg	preset `{name}` uses an effect this build doesn't have	프리셋 `{name}`에 이 버전에 없는 효과가 있습니다
++@msg	preset file is too large ({size} MB; the limit is {max} MB)	프리셋 파일이 너무 큽니다({size}MB, 한도 {max}MB)
++@msg	preset file version {version} is newer than this build reads (1)	프리셋 파일이 이 버전보다 새 판에서 만든 것입니다(판 {version})
++@msg	export preset file version {version} is newer than this build reads (1)	내보내기 프리셋 파일이 이 버전보다 새 판에서 만든 것입니다(판 {version})
++@msg	preset name must be 1–{max} printable characters	프리셋 이름은 1~{max}자로 적으세요
++@msg	the preset needs a name of 1 to {max} characters	프리셋 이름을 1~{max}자로 적으세요
++@msg	select one proxy file for each clip: {n} clips, {files} files	클립마다 프록시 파일을 하나씩 고르세요. 클립 {n}개, 파일 {files}개입니다
++@msg	two clips are named {name}; attach their proxies one at a time	이름이 {name}인 클립이 둘입니다. 프록시를 하나씩 연결하세요
++@msg	unknown command `{id}`	`{id}`은(는) 없는 명령입니다
++@msg	longer than {hours} hours, too long to transcribe in one go	{hours}시간이 넘어 한 번에 전사할 수 없습니다
++@msg	media is still loading	미디어를 아직 불러오는 중입니다
++@msg	no supported effects in this preset file	이 프리셋 파일에 쓸 수 있는 효과가 없습니다
++@msg	{path} could not be read ({why}) and is left as it is; the change applies to this session only	{path} 파일을 읽지 못해({why}) 그대로 두었습니다. 바꾼 내용은 이번 실행에만 적용됩니다
++@msg	too large for a keyboard shortcuts file	단축키 파일로 보기에는 너무 큽니다
++@msg	“{name}” is not a file	“{name}”은(는) 파일이 아닙니다
++@msg	another queued export writes to this file; numbered to keep both	대기열의 다른 내보내기도 이 파일에 씁니다. 둘 다 남도록 번호를 붙였습니다
++@msg	its file has no video	파일에 영상이 없습니다
++@msg	effects not supported by Filmvisor: {names}	Filmvisor에 없는 효과입니다: {names}
++@msg	parameters not supported by Filmvisor: {names}	Filmvisor에 없는 값입니다: {names}
++@msg	the file's time codes start before the sequence's start timecode {start}, so they count from 00:00:00:00	파일의 타임코드가 시퀀스 시작 타임코드({start})보다 앞서서 00:00:00:00부터 셉니다
++@msg	no timecode or reel written, {why}	타임코드와 릴은 적지 못했습니다. {why}
++@msg	the document changed while its analysis ran	분석하는 동안 문서가 바뀌었습니다
++@msg	Stabilizer: could not save the analysis: {why}	안정화: 분석 결과를 저장하지 못했습니다: {why}
++@msg	Stabilizer: {why}	안정화: {why}
++@msg	no such sequence	그런 시퀀스가 없습니다
++@msg	unsupported: {why}	지원하지 않습니다: {why}
++@msg	I/O: {why}	파일을 읽거나 쓰지 못했습니다: {why}
++@msg	I/O error: {why}	파일을 읽거나 쓰지 못했습니다: {why}
++@msg	encode: {why}	인코딩하지 못했습니다: {why}
++@msg	cancelled	취소했습니다
++@msg	media: {why}	미디어: {why}
++@msg	unsupported codec: {codec}	지원하지 않는 코덱입니다: {codec}
++@msg	container: {why}	파일 구조를 읽지 못했습니다: {why}
++@msg	driver submit failed	그래픽 드라이버가 작업을 받지 않았습니다
++@msg	internal error while rendering a frame (the panic was logged by the panic hook)	프레임을 렌더하는 중 내부 오류가 났습니다(충돌 기록 참고)
++@msg	source not ready after GPU readback failed	그래픽 카드에서 결과를 읽지 못했고, 소스도 준비되지 않았습니다
++@msg	out of memory for a {w}×{h} DPX frame	{w}×{h} DPX 프레임을 만들 메모리가 모자랍니다
++@msg	out of memory for a {w}×{h} Targa frame	{w}×{h} Targa 프레임을 만들 메모리가 모자랍니다
++@msg	media data is still loading; run the export as a stepped job	미디어를 아직 불러오는 중입니다. 잠시 뒤 다시 내보내세요
++@msg	{path} was replaced while the export was written	내보내는 동안 {path} 파일이 다른 파일로 바뀌었습니다
++@msg	image overlay {path}: {why}	이미지 오버레이({path}): {why}
++@msg	image overlay: no image file chosen	이미지 오버레이에 쓸 이미지 파일을 고르지 않았습니다
++@msg	image overlay exceeds the pixel budget	이미지 오버레이가 너무 큽니다
++@msg	image overlay width is invalid	이미지 오버레이의 너비가 올바르지 않습니다
++@msg	16-bit still format	16비트로 저장할 수 없는 형식입니다
++@msg	16-bit stills require PNG or TIFF; JPEG and BMP support 8 bits per channel	16비트 사진은 PNG나 TIFF로만 저장할 수 있습니다. JPEG와 BMP는 채널마다 8비트입니다
++@msg	AAC encoder not available	AAC 인코더를 쓸 수 없습니다
++@msg	FLAC: too many audio channels	FLAC에 담기에는 소리 채널이 너무 많습니다
++@msg	H.264 High 10 and all-intra export are not supported in this version: choose the High profile	H.264 High 10과 올인트라 내보내기는 이 버전에서 지원하지 않습니다. High 프로필을 고르세요
++@msg	MP3 audio cannot be written in Matroska: choose AAC, FLAC or PCM	Matroska에는 MP3 소리를 담을 수 없습니다. AAC · FLAC · PCM 중에서 고르세요
++@msg	Matroska: the output frame rate must be positive	출력 프레임 속도는 0보다 커야 합니다
++@msg	QP must be between 0 and 51	QP는 0에서 51 사이여야 합니다
++@msg	export In point overflows the time range	내보낼 구간의 시작이 시간 범위를 넘습니다
++@msg	export range duration overflows	내보낼 구간이 너무 깁니다
++@msg	export range must start at or after zero, have positive duration and end within supported time bounds	내보낼 구간이 올바르지 않습니다. 0 이후에서 시작하고 길이가 있어야 합니다
++@msg	floating-point audio is 32-bit: set the sample size to 32	부동 소수점 소리는 32비트입니다. 샘플 크기를 32로 바꾸세요
++@msg	output frame rate must be positive and at most 1000 fps	출력 프레임 속도는 0보다 크고 1000fps를 넘지 않아야 합니다
++@msg	output sample rate must be between 1 and 384000 Hz	출력 샘플 속도는 1~384000Hz여야 합니다
++@msg	output scale must be finite and positive	출력 배율은 0보다 커야 합니다
++@msg	rendered picture height is too large	렌더할 그림의 높이가 너무 큽니다
++@msg	rendered picture width is too large	렌더할 그림의 너비가 너무 큽니다
++@msg	scaled picture height is too large	배율을 적용한 그림의 높이가 너무 큽니다
++@msg	scaled picture width is too large	배율을 적용한 그림의 너비가 너무 큽니다
++@msg	still format must be png, jpeg, tiff or bmp	사진 형식은 PNG · JPEG · TIFF · BMP 중 하나여야 합니다
++@msg	this computer's AAC encoder does not take these settings: choose FLAC audio	이 컴퓨터의 AAC 인코더가 받지 않는 설정입니다. 소리를 FLAC으로 바꾸세요
++@msg	Matroska cannot carry {what}	Matroska에 담을 수 없습니다: {what}
++@msg	Targa frames are at most 65535×65535 (got {w}×{h})	Targa 프레임은 65535×65535까지입니다(지금 {w}×{h})
++@msg	a timecode track can't describe {num}/{den} fps	타임코드 트랙이 나타낼 수 없는 프레임 속도입니다({num}/{den}fps)
++@msg	a {w}×{h} DPX frame exceeds 4 GB	{w}×{h} DPX 프레임이 4GB를 넘습니다
++@msg	start timecode frame {start} doesn't fit a timecode track	시작 타임코드({start}프레임)를 타임코드 트랙에 적을 수 없습니다
++@msg	{codec} audio has no {bits} samples: choose 16, 24 or 32 bit	{codec} 소리에는 {bits} 샘플이 없습니다. 16 · 24 · 32비트 중에서 고르세요
++@msg	{size} is too large	{size}은(는) 너무 큽니다
++@msg	{codec} cannot be written in Matroska: choose H.264, H.265, AV1 or Motion JPEG	Matroska에 {codec} 영상을 담을 수 없습니다. H.264 · H.265 · AV1 · Motion JPEG 중에서 고르세요
++@msg	{codec} encoder not available: {why}	{codec} 인코더를 쓸 수 없습니다: {why}
++@msg	{codec} encoder not available	{codec} 인코더를 쓸 수 없습니다
++@msg	{codec} export has no CRF mode: choose CBR, VBR or CQP	{codec} 내보내기에는 CRF 방식이 없습니다. CBR · VBR · CQP 중에서 고르세요
++@msg	{format} export is not supported in this version: choose another format or preset	{format} 내보내기는 이 버전에서 지원하지 않습니다. 다른 형식이나 프리셋을 고르세요
++@msg	{order} field order: Filmvisor's encoders write progressive frames	{order} 필드 순서로는 내보낼 수 없습니다. Filmvisor의 인코더는 프로그레시브로만 씁니다
++@msg	{a}; {b}	{a}; {b}
++@msg	{what}: {why}	{what}: {why}
++@msgplural	Deleted {n} render file|Deleted {n} render files	렌더 파일 {n}개를 삭제했습니다
++@msg	job: Export {file}	job: {file} 내보내기
++@msg	job: Queue: {seq} → {file}	job: 대기열: {seq} → {file}
++@msg	job: Stabilizing {name}	job: {name} 안정화
++@msg	job: Track {mask} (backward)	job: {mask} 뒤로 추적
++@msg	job: Track {mask} (forward)	job: {mask} 앞으로 추적
++@msg	job: Project Manager: {name}	job: 프로젝트 관리자: {name}
++@msg	job: Downloading {name}	job: {name} 내려받기
++@msg	job: Ingest: transcode {n} clip(s)	job: 수집: 클립 {n}개 변환
++@msg	job: Done in {secs}s	job: {secs}초 만에 끝남
++@msg	job: Done in {secs}s ({encoder} - {why})	job: {secs}초 만에 끝남({encoder} - {why})
++@msg	job: Done in {secs}s ({encoder})	job: {secs}초 만에 끝남({encoder})
++@msg	job: Exporting {n} frames ({format})	job: {n}프레임 내보내는 중({format})
++@msg	job: Exporting audio ({format})	job: 소리 내보내는 중({format})
++@msg	job: Measuring loudness	job: 라우드니스 측정 중
++@msg	job: Loading the speech model	job: 음성 모델 불러오는 중
++@msg	job: Reading the audio of {name}	job: {name}의 소리 읽는 중
++@msg	job: Synthesizing…	job: 합성 중…
++@msg	job: Render stopped	job: 렌더를 멈췄습니다
++@msg	job: Stopped	job: 멈춤
++@msg	job: Analysing frame {k} ({done} of {frames})	job: 프레임 {k} 분석 중({frames}개 중 {done}개)
++@msg	job: Analysed {n} frame(s) in {secs}s	job: {n}프레임을 {secs}초에 분석함
++@msg	job: {name}: frame {k} of {n}	job: {name}: {n}프레임 중 {k}번째
++@msg	job: Frame {k} of {n} · {points} features	job: {n}프레임 중 {k}번째 · 특징점 {points}개
++@msg	job: Tracked {n} frame(s) in {secs}s	job: {n}프레임을 {secs}초에 추적함
++@msg	job: Rendering segment {k} of {n}	job: {n}개 구간 중 {k}번째 렌더 중
++@msg	job: {name} ({k} of {n})	job: {name}({n}개 중 {k}번째)
++@msg	job: Transcribed {n} word(s)	job: 단어 {n}개를 전사함
++@msgplural	job: Waiting for {n} earlier job|job: Waiting for {n} earlier jobs	job: 먼저 시작한 작업 {n}개를 기다리는 중
++@msgplural	job: Rendering {n} preview segment|job: Rendering {n} preview segments	job: 미리보기 구간 {n}개 렌더
++@msgplural	job: Create Proxies ({n} clip)|job: Create Proxies ({n} clips)	job: 프록시 만들기(클립 {n}개)
++@msgplural	job: Scene Edit Detection ({n} clip)|job: Scene Edit Detection ({n} clips)	job: 장면 편집 감지(클립 {n}개)
++@msgplural	job: Transcribe ({n} clip)|job: Transcribe ({n} clips)	job: 전사(클립 {n}개)
++	Checking proxies are up to date	프록시가 최신인지 확인
++	Synthesizing narration	내레이션 합성
++	Rendering audio previews	오디오 미리보기 렌더
++	Clean up bin backups	빈 백업 정리
++	Started	시작
++	Finished	완료
++	Failed	실패
++	Refreshed {n} media item(s) changed on disk	디스크에서 바뀐 미디어 {n}개를 다시 읽었습니다
++	saving the Timeline's setup: {e}	타임라인 구성을 저장하지 못했습니다: {e}
++	unknown workspace `{name}`	`{name}`은(는) 없는 작업 영역입니다
++	no save dialog available: run the command with a `path`	저장 대화 상자를 쓸 수 없습니다. 명령에 `path`를 적어 실행하세요
++	Exported frame to {path}	프레임을 내보냈습니다: {path}
++	no bin {bin}	{bin}번 빈이 없습니다
++	Synthesizing narration…	내레이션을 합성하는 중…
++	Text to Speech: {e}	텍스트 음성 변환: {e}
++	a workspace named `{name}` was saved meanwhile; OK again replaces it	그사이 `{name}` 작업 영역이 저장되었습니다. 확인을 다시 누르면 바꿉니다
++	Source audio output has an invalid sample rate or channel count	소스 오디오 출력의 샘플 속도나 채널 수가 올바르지 않습니다
++	Source audio is unavailable: check Link Media	소스 오디오를 쓸 수 없습니다. 미디어 연결을 확인하세요
++	Source audio output failed: {e}	소스 오디오를 내보내지 못했습니다: {e}
++	Source audio output stopped responding: playing without sound (check Settings > Audio Hardware)	소스 오디오 출력이 응답하지 않아 소리 없이 재생합니다(설정 > 오디오 하드웨어를 확인하세요)
++	MEDIA NOT FOUND	미디어를 찾을 수 없음
++	MEDIA SET OFFLINE	오프라인으로 바꾼 미디어
++	MEDIA UNREADABLE	읽을 수 없는 미디어
++	Link Media… brings it back	미디어 연결…에서 다시 연결할 수 있습니다
++	File > Link Media… reconnects it	파일 > 미디어 연결…에서 다시 연결할 수 있습니다
++	This file already exists: {path}	이미 있는 파일입니다: {path}
++@msg	Script marks require review	스크립트 표시를 확인해야 합니다
++@msg	the file is not identity-confirmed as the same footage; retry with `confirmScriptSameFootage:true` only after review, or rebind the Script take	같은 촬영본인지 확인할 수 없는 파일입니다. 확인한 뒤 `confirmScriptSameFootage:true`로 다시 실행하거나 라인드 스크립트에서 테이크를 바꾸세요
++@msg	file name differs ({new} vs {old}); {rest}	파일 이름이 다릅니다({new}, 원래 {old}); {rest}
++@msg	extension differs (.{new} vs .{old}); {rest}	확장자가 다릅니다(.{new}, 원래 .{old}); {rest}
++@msg	duration differs ({new}s vs {old}s); {rest}	길이가 다릅니다({new}초, 원래 {old}초); {rest}
++@msg	media start differs ({new} vs {old}); {rest}	미디어 시작 시간이 다릅니다({new}, 원래 {old}); {rest}
++@msg	video differs ({new} vs {old}); {rest}	영상이 다릅니다({new}, 원래 {old}); {rest}
++@msg	{codec} encoder not available for these settings	이 설정으로는 {codec} 인코더를 쓸 수 없습니다
++@msg	{codec} encoder not available for these settings ({why})	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why})
++	AI apps on this computer can then open, edit and save projects in this window through plain filmcraft-cli mcp, which finds the window by itself.	켜면 이 컴퓨터의 AI 앱이 이 창에서 프로젝트를 열고 고치고 저장할 수 있습니다. filmcraft-cli mcp를 인자 없이 실행하면 이 창을 스스로 찾습니다.
++	AI apps work with the desktop app; the web version has no connection for them.	AI 앱은 데스크톱 앱과 함께 씁니다. 웹 버전에는 연결할 곳이 없습니다.
++	All releases are listed at	모든 릴리스 목록:
++	Cannot auto-update this installation type. Please download manually.	이 방식으로 설치한 앱은 자동으로 업데이트할 수 없습니다. 직접 다운로드하세요.
++	Check Again	다시 확인
++	Check Now	지금 확인
++	Check for Updates…	업데이트 확인…
++	Checking for updates…	업데이트를 확인하는 중…
++	Couldn't start the update ({error})	업데이트를 시작하지 못했습니다({error})
++	Filmvisor Updates	Filmvisor 업데이트
++	Filmvisor {version} is currently the newest version available.	Filmvisor {version}이(가) 최신 버전입니다.
++	GitHub's request limit was reached. Try again later.	GitHub 요청 한도에 이르렀습니다. 나중에 다시 시도하세요.
++	Installing…	설치하는 중…
++	Let AI agents use this window	AI 에이전트가 이 창을 쓰게 허용
++	Only you can change AI Integrations: control input can't set its values.	AI 연동은 사용자만 바꿀 수 있습니다. 제어 입력으로는 값을 정할 수 없습니다.
++	Only you can change AI Integrations: these values were changed by an agent or a script, so they were put back. Set them yourself and click OK.	AI 연동은 사용자만 바꿀 수 있습니다. 에이전트나 스크립트가 바꾼 값이라 되돌렸습니다. 직접 정한 뒤 확인을 누르세요.
++	Release Notes	릴리스 노트
++	Restart to Update	다시 시작하여 업데이트
++	Save and Update	저장하고 업데이트
++	Save or close your open work first; the update restarts the app.	열어 둔 작업을 먼저 저장하거나 닫으세요. 업데이트하면 앱이 다시 시작됩니다.
++	The control server can't listen on 127.0.0.1:{port}: {error}	제어 서버가 127.0.0.1:{port}에서 연결을 받을 수 없습니다: {error}
++	The update check failed.	업데이트를 확인하지 못했습니다.
++	The update could not be installed: {reason}	업데이트를 설치하지 못했습니다: {reason}
++	The update is installed. Close {app} to finish; it restarts by itself.	업데이트를 설치했습니다. {app}을(를) 닫으면 마무리하고 스스로 다시 시작합니다.
++	This Nightly window can't take AI agents. Use the stable Filmvisor for them, or plain filmcraft-cli mcp --headless, which works without a window.	이 나이틀리 창은 AI 에이전트를 받을 수 없습니다. 정식 Filmvisor를 쓰거나, 창 없이 도는 filmcraft-cli mcp --headless를 쓰세요.
++	Update	업데이트
++	Update and Restart	업데이트하고 다시 시작
++	Update available	새 업데이트
++	Update check is not supported in the web browser.	웹 브라우저에서는 업데이트를 확인할 수 없습니다.
++	Update checks are turned off in {app}.	{app}에서는 업데이트 확인이 꺼져 있습니다.
++	Update ready. Close {app} to install it.	업데이트가 준비되었습니다. {app}을(를) 닫으면 설치합니다.
++	Updates have not been checked yet.	아직 업데이트를 확인하지 않았습니다.
++	What's New	새로운 기능
++	{app} updated to {version}.	{app}을(를) {version}(으)로 업데이트했습니다.
++	{app} {running} follows the version chosen in the launcher, so it does not update itself.	{app} {running}은(는) 실행기에서 고른 버전을 따르므로 스스로 업데이트하지 않습니다.
++	{app} {version} is available with the latest features and bug fixes.	최신 기능과 수정이 담긴 {app} {version}이(가) 나왔습니다.
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index f5588c0431ed59c305bd1b25974ac09223bb4439..b995638597024c66d793de9c309e24070ac217ab 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -163,6 +163,9 @@ fn the_shared_panels_follow_the_interface_language() {
+     assert_eq!(empty(), "This bin is empty");
+     set_lang(&ctx, code_lang("ko").expect("Korean is offered"));
+     assert_eq!(empty(), "이 빈은 비어 있습니다");
++    // so do the dialogs whose words the app changes
++    let link = crate::panels::media_dialogs::link_words(2);
++    assert_eq!([&link.title, &link.search_in, &link.offline].map(|label| label.as_str()), ["미디어 연결", "검색 위치:", "오프라인"]);
+ }
+ 
+ /// A font provider that has no face for any character: a machine without CJK fonts.
+@@ -300,7 +303,7 @@ fn traditional_chinese_switches_and_persists_when_the_fonts_can_draw_it() {
+     switch(&mut app, &ctx, "app.language.english");
+ }
+ 
+-/// So does a title in the default font, which the bundled face has no glyphs for.
++/// So do a title in the default font and the slates' words, which the bundled face has no glyphs for.
+ #[cfg(not(target_arch = "wasm32"))]
+ #[test]
+ fn documents_draw_korean_with_an_installed_font() {
+@@ -310,7 +313,7 @@ fn documents_draw_korean_with_an_installed_font() {
+         return;
+     }
+     source.read_for_documents("ko");
+-    for text in ["제목", "자막"] {
++    for text in filmcraft_render::offline::TEXTS.map(|text| I18N.t(code_lang("ko").unwrap(), text)) {
+         let laid_out = filmcraft_text::layout(text, &Default::default(), &Default::default());
+         assert!(!text.is_ascii() && laid_out.glyphs.iter().all(|g| g.id != 0), "{text}");
+     }
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index 836876759117e6beda7032f9830598268b66efdf..6ef31558c127b9dd9f109d42d1b8e45923bb34f1 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -4,6 +4,7 @@ use filmcraft_engine::Job;
+ 
+ use crate::FilmcraftApp;
+ use crate::app::photos::translated;
++use crate::i18n::{I18N, lang};
+ 
+ /// Where a job stands.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -65,7 +66,7 @@ pub fn job_views(app: &mut FilmcraftApp) -> Vec<JobView> {
+             };
+             let detail = match &phase {
+                 JobPhase::Running => {
+-                    let status = progress.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
++                    let status = shown(&progress.status.lock().unwrap_or_else(|e| e.into_inner()));
+                     // from the counts read above, so the share and the counts are one reading
+                     let pct = if total == 0 { 0.0 } else { done as f64 / total as f64 * 100.0 };
+                     let left = eta.map(crate::panels::left_text).unwrap_or_default();
+@@ -76,11 +77,29 @@ pub fn job_views(app: &mut FilmcraftApp) -> Vec<JobView> {
+                 JobPhase::Cancelled => tl!("Cancelled").to_string(),
+                 JobPhase::Failed(e) => tlf!("Failed: {e}", e),
+             };
+-            JobView { id: job.id, label: crate::i18n::t(&job.label).to_owned(), fraction, detail, phase }
++            JobView { id: job.id, label: shown(&job.label), fraction, detail, phase }
+         })
+         .collect()
+ }
+ 
++/// A job's label or status text in the interface's language.
++pub fn shown(text: &str) -> String {
++    // The rows of these say `job: `, so that no file named like one of them is translated inside a message.
++    let told = I18N.message(lang(), &format!("job: {text}"));
++    I18N.t(lang(), told.strip_prefix("job: ").unwrap_or(&told)).to_owned()
++}
++
++/// A record of the event log about a job (`Failed: {label}: {why}`, `{label}: {warning}`) in the interface's language.
++pub fn shown_event(jobs: &[Job], message: &str) -> String {
++    let (outcome, rest) = ["Started", "Finished", "Cancelled", "Failed"]
++        .into_iter()
++        .find_map(|outcome| Some((format!("{}: ", crate::i18n::t(outcome)), message.strip_prefix(outcome)?.strip_prefix(": ")?)))
++        .unwrap_or((String::new(), message));
++    let label = jobs.iter().map(|job| job.label.as_str()).filter(|label| rest.starts_with(label)).max_by_key(|label| label.len()).unwrap_or(rest);
++    let why = rest[label.len()..].strip_prefix(": ").map(|why| format!(": {}", translated(why.to_owned())));
++    format!("{outcome}{}{}", shown(label), why.unwrap_or_default())
++}
++
+ /// The clips an export could not read, with the reason: the file has a slate or a held picture in their place.
+ fn missing_pictures(session: &filmcraft_engine::Session, job: u64) -> Option<String> {
+     let list = session.export_offline.get(&job)?.lock().unwrap_or_else(|e| e.into_inner());
+@@ -126,6 +145,25 @@ mod tests {
+     use filmcraft_engine::JobKind;
+     use std::sync::atomic::Ordering::Relaxed;
+ 
++    /// What the event log says of jobs, in Korean: each part by itself, with the names in it as they are.
++    #[test]
++    fn a_jobs_records_are_translated_around_its_label() {
++        let _english = crate::i18n::English::hold();
++        crate::i18n::set_lang(&egui::Context::default(), crate::i18n::code_lang("ko").unwrap());
++        let jobs = ["Export a.mp4", "Queue: 1: b → c.mov", "Create Proxies (2 clips)", "Opening files", "Export"].map(|label| Job::new(0, label.into(), JobKind::Other));
++        for (message, told) in [
++            ("Started: Export a.mp4", "시작: a.mp4 내보내기"),
++            ("Failed: Queue: 1: b → c.mov: unsupported: QP must be between 0 and 51", "실패: 대기열: 1: b → c.mov: 지원하지 않습니다: QP는 0에서 51 사이여야 합니다"),
++            ("Finished: Create Proxies (2 clips)", "완료: 프록시 만들기(클립 2개)"),
++            ("Create Proxies (2 clips): Export.mov: its file has no video", "프록시 만들기(클립 2개): Export.mov: 파일에 영상이 없습니다"),
++            ("Cancelled: Opening files", "취소됨: 파일 여는 중"),
++        ] {
++            assert_eq!(shown_event(&jobs, message), told);
++        }
++        assert_eq!(shown("Rendering segment 2 of 7"), "7개 구간 중 2번째 렌더 중");
++        assert_eq!(shown("clip.mov (1 of 3)"), "clip.mov(3개 중 1번째)");
++    }
++
+     #[test]
+     fn a_finished_job_is_cancelled_only_when_it_stopped_on_a_cancel_request() {
+         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default(), &egui::Context::default());
+diff --git a/crates/ui-egui/src/panels/caption_export.rs b/crates/ui-egui/src/panels/caption_export.rs
+index 5bcb11446efcba6c5abfef73acfb97864e891f13..1d0d4b9e3f1afdadcc4028ae64d899d19cf412b9 100644
+--- a/crates/ui-egui/src/panels/caption_export.rs
++++ b/crates/ui-egui/src/panels/caption_export.rs
+@@ -69,7 +69,7 @@ impl FormOwner for Owner {
+         let ext = chosen.extension();
+         app.ui.caption_export_format = Some(ext.to_string());
+         if !self.available {
+-            app.ui.status = "no save dialog available: run the command with a `path`".into();
++            app.ui.status = tl!("no save dialog available: run the command with a `path`").into();
+             return Accepted::Close;
+         }
+         let name = app.session.state.active_sequence.and_then(|s| app.session.project.item(s)).map(|i| i.name.clone()).unwrap_or_default();
+@@ -117,7 +117,7 @@ fn export(app: &mut FilmcraftApp, answered: &str, chosen: Format, mut params: Ma
+                 return;
+             }
+             Err(e) => {
+-                app.ui.status = format!("Cannot check export destination: {e}");
++                app.ui.status = tlf!("Cannot check export destination: {e}", e);
+                 return;
+             }
+         }
+diff --git a/crates/ui-egui/src/panels/command_forms.rs b/crates/ui-egui/src/panels/command_forms.rs
+index 0bc71580a391b9fff28148714dab625b3dada86f..7e5b113c4c8dedbc9daf30309b051dde658b97ce 100644
+--- a/crates/ui-egui/src/panels/command_forms.rs
++++ b/crates/ui-egui/src/panels/command_forms.rs
+@@ -6,6 +6,7 @@ use craft::ui::patterns::form_dialogs::{HostedParamDialog, ParamResult};
+ use serde_json::{Value, json};
+ 
+ use crate::FilmcraftApp;
++use crate::app::photos::translated;
+ use crate::widgets::color_picker::{self, ColorEditorEvent, HostedColorEditor};
+ 
+ /// The content width of production's Edit, Clip and File menu dialogs (Paste Attributes, Make Subclip, Clip Speed /
+@@ -231,9 +232,9 @@ pub(crate) fn pump(app: &mut FilmcraftApp, ctx: &egui::Context) {
+                             Accepted::Close => form.answer_ok(Ok(())),
+                             Accepted::KeepOpen(note) => {
+                                 form.withdraw_ok();
+-                                form.set_notes(vec![note.into()]);
++                                form.set_notes(vec![translated(note).into()]);
+                             }
+-                            Accepted::Refused(message) => form.answer_ok(Err(message.into())),
++                            Accepted::Refused(message) => form.answer_ok(Err(translated(message).into())),
+                             Accepted::Confirm(_) | Accepted::Later => {}
+                         }
+                     }
+diff --git a/crates/ui-egui/src/panels/events.rs b/crates/ui-egui/src/panels/events.rs
+index fea9b6837956fc148acc7d544acf2105153f0f8c..9c12187081f22163e9fd0b264708b18fdcdae693 100644
+--- a/crates/ui-egui/src/panels/events.rs
++++ b/crates/ui-egui/src/panels/events.rs
+@@ -10,6 +10,7 @@ use egui::Rect;
+ use serde_json::json;
+ 
+ use crate::FilmcraftApp;
++use crate::app::photos::translated;
+ 
+ /// Shows the session log and its filter.
+ pub fn events(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
+@@ -19,7 +20,8 @@ pub fn events(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
+         .entries
+         .iter()
+         .map(|entry| {
+-            LogEvent::new(entry.id, super::panel_state::list_level(entry.level), entry.source.clone(), entry.message.clone(), entry.time_ms).count(entry.count)
++            let message = if entry.source == "job" { crate::jobs::shown_event(&app.session.jobs, &entry.message) } else { translated(entry.message.clone()) };
++            LogEvent::new(entry.id, super::panel_state::list_level(entry.level), entry.source.clone(), message, entry.time_ms).count(entry.count)
+         })
+         .collect();
+     let mut state = EventLogState::default();
+diff --git a/crates/ui-egui/src/panels/export_mode/queue.rs b/crates/ui-egui/src/panels/export_mode/queue.rs
+index 5cd0c968733c7d3413ca355dbd629a8fb8d23d41..536e09faafb7e4a1e81b3788677c69c4ed64f419 100644
+--- a/crates/ui-egui/src/panels/export_mode/queue.rs
++++ b/crates/ui-egui/src/panels/export_mode/queue.rs
+@@ -1,4 +1,5 @@
+ use super::{CUSTOM, FilmcraftApp, Value, json};
++use crate::app::photos::translated;
+ use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Mixed, Selection};
+ use craft::theme::TypeRole;
+ use craft::timeline::ui::{RenderItemId, RenderQueueEvent, RenderQueueItem, RenderQueueList, RenderStatus};
+@@ -44,7 +45,7 @@ pub(super) fn queue_column(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
+                 }
+                 "done" => RenderStatus::Done,
+                 // An item that ran keeps the share it reached; one cancelled before it ran has none.
+-                "failed" => RenderStatus::failed(it["error"].as_str().unwrap_or(""), reached),
++                "failed" => RenderStatus::failed(translated(it["error"].as_str().unwrap_or_default().to_owned()), reached),
+                 _ => RenderStatus::cancelled(reached),
+             };
+             let file = std::path::Path::new(it["path"].as_str().unwrap_or("")).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+diff --git a/crates/ui-egui/src/panels/folder_recovery.rs b/crates/ui-egui/src/panels/folder_recovery.rs
+index 192b3777d98d63d612fac7c5839a0dcd58cd1faa..1bbb9d821a6be099cb3501c460a661a252000143 100644
+--- a/crates/ui-egui/src/panels/folder_recovery.rs
++++ b/crates/ui-egui/src/panels/folder_recovery.rs
+@@ -150,7 +150,7 @@ impl FormOwner for Owner {
+                             tl!("No cleanup is due. Check Bin Backup Limits to change the policy.").into()
+                         }
+                     }
+-                    Ok(Err(e)) => e,
++                    Ok(Err(e)) => crate::app::photos::translated(e),
+                     Err(_) => tl!("Could not preview backup cleanup.").into(),
+                 };
+                 form.set_notes(vec![message.into()]);
+diff --git a/crates/ui-egui/src/panels/frame_export.rs b/crates/ui-egui/src/panels/frame_export.rs
+index 4769d7c9c34d0eb46c73645b608ce143aa50d59d..e08bf299b49356729d90f9e20ed7d03a7c07d49b 100644
+--- a/crates/ui-egui/src/panels/frame_export.rs
++++ b/crates/ui-egui/src/panels/frame_export.rs
+@@ -138,7 +138,7 @@ impl Owner {
+         params[if self.target.source { "item" } else { "sequence" }] = json!(self.target.item.0);
+         match app.session.execute("file.exportFrame", params) {
+             Ok(exported) => {
+-                app.ui.status = format!("Exported frame to {}", exported["path"].as_str().unwrap_or_default());
++                app.ui.status = tlf!("Exported frame to {path}", path = exported["path"].as_str().unwrap_or_default());
+                 result.remember(ctx);
+                 // Only a folder the user chose is reused; the default follows the preference.
+                 let folder = result.fields.text("path").unwrap_or_default();
+@@ -168,14 +168,14 @@ impl FormOwner for Owner {
+                 Accepted::Confirm(Box::new(StandardPrompt::replace_file(name, None).automation_key("exportFrame.replace")))
+             }
+             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.export(app, ctx, result),
+-            Err(e) => Accepted::Refused(format!("Cannot check export destination: {e}")),
++            Err(e) => Accepted::Refused(tlf!("Cannot check export destination: {e}", e)),
+         }
+     }
+     fn confirmed(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, result: &ParamResult, choice: PromptChoice) -> Accepted {
+         if choice == PromptChoice::Proceed {
+             self.export(app, ctx, result)
+         } else {
+-            Accepted::KeepOpen(format!("This file already exists: {}", Self::path(&result.fields).0))
++            Accepted::KeepOpen(tlf!("This file already exists: {path}", path = Self::path(&result.fields).0))
+         }
+     }
+ }
+diff --git a/crates/ui-egui/src/panels/interchange_export.rs b/crates/ui-egui/src/panels/interchange_export.rs
+index c0cfe3d145d608cfd77f09b483bb29e8d4afaac0..bc01a1715b81601d065548cd2a3dddd42be9afa1 100644
+--- a/crates/ui-egui/src/panels/interchange_export.rs
++++ b/crates/ui-egui/src/panels/interchange_export.rs
+@@ -98,7 +98,7 @@ impl FormOwner for Owner {
+     fn accept(&mut self, app: &mut FilmcraftApp, ctx: &egui::Context, result: &ParamResult) -> Accepted {
+         let fields = &result.fields;
+         if !self.available {
+-            app.ui.status = "no save dialog available: run the command with a `path`".into();
++            app.ui.status = tl!("no save dialog available: run the command with a `path`").into();
+             return Accepted::Close;
+         }
+         let title = fields.text("title").unwrap_or(&self.title).to_owned();
+diff --git a/crates/ui-egui/src/panels/media_dialogs.rs b/crates/ui-egui/src/panels/media_dialogs.rs
+index 89493c02f0f31015905ce610732bfa83c2697a00..c72fee41a590d1ca5e8bfbdde8f1d1fc9560c33c 100644
+--- a/crates/ui-egui/src/panels/media_dialogs.rs
++++ b/crates/ui-egui/src/panels/media_dialogs.rs
+@@ -334,7 +334,7 @@ impl super::command_forms::FormOwner for ProjectManagerForm {
+                     let n = v["files"].as_array().map_or(0, Vec::len);
+                     form.set_param_text("sizes", tlf!("Disk space: original {original} · resulting {result} ({n} files)", original, result, n));
+                 }
+-                Err(e) => form.refuse(Some(e.to_string().into())),
++                Err(e) => form.refuse(Some(crate::app::photos::translated(e.to_string()).into())),
+             }
+         }
+         super::command_forms::ActionDone::Stay
+@@ -420,8 +420,8 @@ impl ThumbDecoder for FramePreview {
+ }
+ 
+ /// FilmCraft's words for the dialog: its message counts the clips left.
+-fn link_words(rows: usize) -> RelinkWords {
+-    let mut words = RelinkWords::default();
++pub(crate) fn link_words(rows: usize) -> RelinkWords {
++    let mut words: RelinkWords = crate::i18n::words();
+     words.message = Label::from(tlf!("{n} clip(s) can't find their media. Locate them, search a folder, or leave them offline.", n = rows));
+     words.match_heading = Label::from(tl!("Match file properties:"));
+     words.no_candidates = Label::from(tl!("No candidates yet — Search a folder or Locate the file."));
+diff --git a/crates/ui-egui/src/panels/monitor_view.rs b/crates/ui-egui/src/panels/monitor_view.rs
+index 26e1540c2d331cc2042fa6d9d2d160a78c9003c4..00b0b3d5bed68b0bf3c167bf6178ebc8692ce9aa 100644
+--- a/crates/ui-egui/src/panels/monitor_view.rs
++++ b/crates/ui-egui/src/panels/monitor_view.rs
+@@ -402,7 +402,7 @@ fn guide_entries(app: &FilmcraftApp) -> Vec<craft::ui::patterns::form_dialogs::L
+ 
+ fn open_manage_guides(app: &mut FilmcraftApp, ctx: &egui::Context, which: Which) {
+     use craft::ui::patterns::form_dialogs::{HostedListManager, ListManagerAction, ListManagerLayout, ListManagerWords};
+-    let words = ListManagerWords::default();
++    let words: ListManagerWords = crate::i18n::words();
+     let mut apply = ListManagerAction::run(&words).keeps_open();
+     apply.id = "apply".into();
+     apply.label = tl!("Apply").into();
+diff --git a/crates/ui-egui/src/panels/project_forms.rs b/crates/ui-egui/src/panels/project_forms.rs
+index 0d93be30fb6c6fbcfd401b571665ead46ab3ae01..e8695d97eb07ff1361c0bc160fa4009e531a1aee 100644
+--- a/crates/ui-egui/src/panels/project_forms.rs
++++ b/crates/ui-egui/src/panels/project_forms.rs
+@@ -102,7 +102,7 @@ impl FormOwner for SaveArrangement {
+     fn accept(&mut self, app: &mut FilmcraftApp, _: &egui::Context, result: &ParamResult) -> Accepted {
+         let fields = &result.fields;
+         if app.session.project.root.find_bin(filmcraft_project::BinId(self.bin)).is_none() {
+-            app.ui.status = format!("no bin {}", self.bin);
++            app.ui.status = tlf!("no bin {bin}", bin = self.bin);
+             return Accepted::Close;
+         }
+         let mut params = json!({"name": fields.text("name").unwrap_or_default(), "bin": self.bin});
+diff --git a/crates/ui-egui/src/panels/tts.rs b/crates/ui-egui/src/panels/tts.rs
+index a6ba3cb322ac85f8a75d576780b1f7e425f26c1f..22feb14fab814708ae475f4f66e0a4593efd495c 100644
+--- a/crates/ui-egui/src/panels/tts.rs
++++ b/crates/ui-egui/src/panels/tts.rs
+@@ -127,7 +127,7 @@ fn start(app: &mut FilmcraftApp, cmd: &str, params: serde_json::Value, play: boo
+         Ok(r) => match r["job"].as_u64() {
+             Some(job) => {
+                 app.ui.tts.pending = Some(Pending { cmd: cmd.to_string(), params, play, job });
+-                app.ui.status = "Synthesizing narration…".into();
++                app.ui.status = tl!("Synthesizing narration…").into();
+             }
+             None => run_now(app, cmd, params, play),
+         },
+@@ -164,7 +164,7 @@ fn poll(app: &mut FilmcraftApp) {
+             }
+             Some(Err(e)) => {
+                 app.ui.tts.pending = None;
+-                app.ui.status = format!("Text to Speech: {e}");
++                app.ui.status = tlf!("Text to Speech: {e}", e);
+             }
+         }
+     }
+diff --git a/crates/ui-egui/src/panels/voiceover.rs b/crates/ui-egui/src/panels/voiceover.rs
+index 198fb872968e1f4874f3b0e137cd0f53bba2d995..8546a5cf79f5556106366ced0c453ceb14586793 100644
+--- a/crates/ui-egui/src/panels/voiceover.rs
++++ b/crates/ui-egui/src/panels/voiceover.rs
+@@ -176,7 +176,7 @@ impl FormOwner for SettingsOwner {
+             Err(e) => {
+                 let message = e.to_string();
+                 app.ui.status = message.clone();
+-                form.refuse(Some(message.into()));
++                form.refuse(Some(crate::app::photos::translated(message).into()));
+                 ActionDone::Stay
+             }
+         }
+diff --git a/crates/ui-egui/src/panels/workspaces.rs b/crates/ui-egui/src/panels/workspaces.rs
+index 59a1509d866af50963196f7d9fd8fb3d41fb001c..cad0589c06e6e52b2973a3ce592d74d6734d5c45 100644
+--- a/crates/ui-egui/src/panels/workspaces.rs
++++ b/crates/ui-egui/src/panels/workspaces.rs
+@@ -237,7 +237,7 @@ pub fn dialogs(app: &mut FilmcraftApp, ctx: &egui::Context) {
+     if let Some(DialogResult::Ok(value)) = named {
+         if replaces_unseen(app, ctx, &value.name) {
+             // asked again over the workspaces as they are now, where the dialog says OK replaces it
+-            app.ui.status = format!("a workspace named `{}` was saved meanwhile; OK again replaces it", value.name.trim());
++            app.ui.status = tlf!("a workspace named `{name}` was saved meanwhile; OK again replaces it", name = value.name.trim());
+             open_new_with(app, ctx, value);
+         } else if let Err(e) = save_new(app, &value.name, value.keeps, true) {
+             // an error after OK goes to the status line: the answer is given and the dialog is closed
+diff --git a/crates/ui-egui/src/source_playback.rs b/crates/ui-egui/src/source_playback.rs
+index 0734c25cdb83408aeb9003c5f071d5494e4b3e3e..526ec692ba2f33af1d51a6ebe12a02fa2980aa0c 100644
+--- a/crates/ui-egui/src/source_playback.rs
++++ b/crates/ui-egui/src/source_playback.rs
+@@ -200,7 +200,7 @@ impl FilmcraftApp {
+ 
+         let sr = audio.sample_rate();
+         if sr == 0 || audio.channels() == 0 {
+-            self.ui.status = "Source audio output has an invalid sample rate or channel count".into();
++            self.ui.status = tl!("Source audio output has an invalid sample rate or channel count").into();
+             return;
+         }
+         let Some(pi) = self.session.project.item(view.media) else { return };
+@@ -224,7 +224,7 @@ impl FilmcraftApp {
+                     *failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("Source audio decoding failed: {e}"));
+                 };
+                 let Some(mix) = media_mix(&self.session, view.media, media, end, sr, failed) else {
+-                    self.ui.status = "Source audio is unavailable: check Link Media".into();
++                    self.ui.status = tl!("Source audio is unavailable: check Link Media").into();
+                     return;
+                 };
+ 
+@@ -277,7 +277,7 @@ impl FilmcraftApp {
+                 self.source_playback.clock.audio_retry_at = 0.0;
+             }
+             Err(e) => {
+-                self.ui.status = format!("Source audio output failed: {e}");
++                self.ui.status = tlf!("Source audio output failed: {e}", e);
+                 self.source_playback.clock.audio_retry_at = now + AUDIO_RETRY_S;
+             }
+         }
+@@ -344,7 +344,7 @@ impl FilmcraftApp {
+             if let Some(audio) = self.audio.as_mut() {
+                 audio.stop();
+             }
+-            self.ui.status = "Source audio output stopped responding: playing without sound (check Settings > Audio Hardware)".into();
++            self.ui.status = tl!("Source audio output stopped responding: playing without sound (check Settings > Audio Hardware)").into();
+         }
+         let elapsed = match reading {
+             Some((frames, sr)) if clock.audio_clock && sr > 0 => frames as f64 / f64::from(sr),

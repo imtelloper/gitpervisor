@@ -1,0 +1,180 @@
+Filmvisor patch 0064 — the events panel no longer translates its records in every frame.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: 0052 made that take tens of milliseconds with a thousand records.
+- ui-egui/src/i18n.rs: what was translated is remembered for the language shown.
+
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 90300656d541e517399b86e9e9df6ea87ebe2b28..5af70d5220e4f4ade5b77b5a95a16d9d951dd22b 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -1,6 +1,10 @@
+ //! What the window imports waits while a job opens the photos the operating system decodes ([`system_photos`]): a large
+ //! raw file would hold the window for a second or more.
+ 
++use std::cell::RefCell;
++use std::collections::HashMap;
++
++use craft::i18n::Lang;
+ use filmcraft_engine::ffmpeg_bridge;
+ use filmcraft_engine::system_photos::{self, Opening};
+ use filmcraft_media::still::{exr, refused, system};
+@@ -93,10 +97,34 @@ const UNREAD: [(&str, &str); 12] = [
+ /// A message of the engine's as the interface shows it: what it says of a file that doesn't open in the interface's language,
+ /// and without what the layers it came through put before that.
+ pub(crate) fn translated(message: String) -> String {
+-    let message = without_layers(&without_layers(&message, "unsupported media: "), "decode error: ");
+-    // the sentences of the engine that are whole messages, or the values of one, have rows of their own (`@msg`)
+-    let message = I18N.message(lang(), &message);
+-    refusals().fold(message, |message, text| retold(&message, text))
++    kept(false, message, |message| {
++        let message = without_layers(&without_layers(message, "unsupported media: "), "decode error: ");
++        // the sentences of the engine that are whole messages, or the values of one, have rows of their own (`@msg`)
++        let message = I18N.message(lang(), &message);
++        refusals().fold(message, |message, text| retold(&message, text))
++    })
++}
++
++thread_local! {
++    static KEPT: RefCell<HashMap<(Lang, bool, String), String>> = RefCell::default();
++}
++
++/// What `tell` makes of `text`, a job's or another, in the interface's language. It is kept: panels show their messages again in
++/// every frame, and matching one with the rows of the catalog takes some 30 µs.
++pub(crate) fn kept(job: bool, text: String, tell: impl FnOnce(&str) -> String) -> String {
++    let key = (lang(), job, text);
++    if let Some(told) = KEPT.with_borrow(|kept| kept.get(&key).cloned()) {
++        return told;
++    }
++    let told = tell(&key.2);
++    KEPT.with_borrow_mut(|kept| {
++        // a status that counts is another text each time
++        if kept.len() >= 4096 {
++            kept.clear();
++        }
++        kept.insert(key, told.clone());
++    });
++    told
+ }
+ 
+ /// `message` with what `text` says in it in the interface's language. Each `{…}` of `text` is as long as it takes to the word after it.
+@@ -200,6 +228,21 @@ mod tests {
+         }
+     }
+ 
++    /// A panel shows its messages in every frame, a log of a thousand among them.
++    #[test]
++    fn a_message_shown_again_is_not_translated_again() {
++        let _english = crate::i18n::English::hold();
++        let message = || "a.mov: it breaks off before its end, and the file may be damaged".to_owned();
++        assert_eq!(translated(message()), message());
++        assert_eq!(crate::jobs::shown("Opening files"), "Opening files");
++        set_lang(&egui::Context::default(), code_lang("ko").unwrap());
++        let told = translated(message());
++        assert_eq!(told, "a.mov: 파일이 끝까지 들어 있지 않습니다. 파일이 손상되었을 수 있습니다");
++        assert_eq!(kept(false, message(), |_| unreachable!()), told);
++        assert_eq!(crate::jobs::shown("Opening files"), "파일 열기");
++        assert_eq!(kept(true, "Opening files".into(), |_| unreachable!()), "파일 열기");
++    }
++
+     #[test]
+     fn messages_about_photos_are_translated_inside_the_engines_text() {
+         let _english = crate::i18n::English::hold();
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 68f202c730802597dfd1afbc6e218333b5eca1ff..75aa967a3cc77553ebb59143b2b22eebac72399b 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -2558,12 +2558,12 @@
+ 	Result	결과
+ 	Resulting Project	결과 프로젝트
+ 	Retro	레트로
+-	Reveal in Finder	Finder에서 보기
++	Reveal in Finder	파일 위치 열기
+ 	Reveal in Project	프로젝트에서 표시
+ 	Reveal Log Files…	로그 파일 표시…
+ 	Reveal Nested Sequence	중첩 시퀀스 표시
+ 	Reveal Original Image	원본 이미지 표시
+-	Reveal Project in Finder…	Finder에서 프로젝트 보기…
++	Reveal Project in Finder…	프로젝트 파일 위치 열기…
+ 	Reveal Sequence in Project	프로젝트에서 시퀀스 표시
+ 	Reverb	잔향
+ 	Reverb Amount	리버브 양
+@@ -5140,7 +5140,8 @@
+ 	no picture at {time} s	{time}초에 그림이 없습니다
+ 	12-bit Motion JPEG is not supported by Filmvisor frames	12비트 Motion JPEG는 Filmvisor에서 볼 수 없습니다
+ 	; FFmpeg is converting it: link it again once that is done	. FFmpeg로 변환하는 중이니 끝나면 다시 연결해 주세요.
+-	Opening files	파일 여는 중
++	Opening files	파일 열기
++	Opening files…	파일을 여는 중입니다…
+ 	Clips above 8 bits or with transparency are written in Filmvisor's own 10-bit format in place of Motion JPEG. Only Filmvisor opens it.	8비트를 넘거나 투명이 있는 클립은 Motion JPEG 대신 Filmvisor 전용 10비트 형식으로 만듭니다. 이 형식은 Filmvisor에서만 열립니다.
+ @msg	In point is after Out point	시작 표시가 끝 표시보다 뒤에 있습니다
+ @msg	Marker owner no longer exists	마커가 붙어 있던 항목이 없습니다
+@@ -5237,6 +5238,8 @@
+ @msg	the graphic has no layers	그래픽에 레이어가 없습니다
+ @msg	the mix is silent: nothing to normalize	믹스가 무음이라 정규화할 것이 없습니다
+ @msg	the narration is not importable	내레이션 파일을 가져올 수 없습니다
++@msg	the original could not be read to its end	원본을 끝까지 읽지 못했습니다
++@msg	the picture is read from an 8-bit copy, without transparency	그림을 투명도가 없는 8비트 사본으로 읽습니다
+ @msg	the playhead is at or before the clip's in point	재생 헤드가 클립의 시작 위치이거나 그보다 앞에 있습니다
+ @msg	the proxy has no video	프록시에 영상이 없습니다
+ @msg	the replacement has no video or audio for the selected clips	바꿀 항목에 선택한 클립에 쓸 영상이나 소리가 없습니다
+@@ -5267,7 +5270,7 @@
+ @msg	a caption already covers this time	이 시각에 이미 자막이 있습니다
+ @msg	a transition can't extend past the clips it joins	전환은 이어 주는 두 클립 밖으로 늘릴 수 없습니다
+ @msg	a transition lasts at least one frame	전환은 한 프레임보다 짧을 수 없습니다
+-@msg	can't flatten a clip with a speed change, reverse or frame hold	속도 변경 · 역방향 · 프레임 고정가 걸린 클립은 펼칠 수 없습니다
++@msg	can't flatten a clip with a speed change, reverse or frame hold	속도 변경 · 역방향 · 프레임 고정이 걸린 클립은 펼칠 수 없습니다
+ @msg	captions cannot start before the sequence	자막은 시퀀스 시작보다 앞에 놓을 수 없습니다
+ @msg	captions overlap	자막이 겹칩니다
+ @msg	captions to merge must be next to each other	합칠 자막은 서로 붙어 있어야 합니다
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index 6ef31558c127b9dd9f109d42d1b8e45923bb34f1..18ac6bf83f94a1f93837b7264b46ea764c896da8 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -85,8 +85,10 @@ pub fn job_views(app: &mut FilmcraftApp) -> Vec<JobView> {
+ /// A job's label or status text in the interface's language.
+ pub fn shown(text: &str) -> String {
+     // The rows of these say `job: `, so that no file named like one of them is translated inside a message.
+-    let told = I18N.message(lang(), &format!("job: {text}"));
+-    I18N.t(lang(), told.strip_prefix("job: ").unwrap_or(&told)).to_owned()
++    crate::app::photos::kept(true, text.to_owned(), |text| {
++        let told = I18N.message(lang(), &format!("job: {text}"));
++        I18N.t(lang(), told.strip_prefix("job: ").unwrap_or(&told)).to_owned()
++    })
+ }
+ 
+ /// A record of the event log about a job (`Failed: {label}: {why}`, `{label}: {warning}`) in the interface's language.
+@@ -150,13 +152,19 @@ mod tests {
+     fn a_jobs_records_are_translated_around_its_label() {
+         let _english = crate::i18n::English::hold();
+         crate::i18n::set_lang(&egui::Context::default(), crate::i18n::code_lang("ko").unwrap());
+-        let jobs = ["Export a.mp4", "Queue: 1: b → c.mov", "Create Proxies (2 clips)", "Opening files", "Export"].map(|label| Job::new(0, label.into(), JobKind::Other));
++        let jobs = ["Export a.mp4", "Queue: 1: b → c.mov", "Create Proxies (2 clips)", "Opening files", "Convert with FFmpeg", "Export"]
++            .map(|label| Job::new(0, label.into(), JobKind::Other));
+         for (message, told) in [
+             ("Started: Export a.mp4", "시작: a.mp4 내보내기"),
+             ("Failed: Queue: 1: b → c.mov: unsupported: QP must be between 0 and 51", "실패: 대기열: 1: b → c.mov: 지원하지 않습니다: QP는 0에서 51 사이여야 합니다"),
+             ("Finished: Create Proxies (2 clips)", "완료: 프록시 만들기(클립 2개)"),
+             ("Create Proxies (2 clips): Export.mov: its file has no video", "프록시 만들기(클립 2개): Export.mov: 파일에 영상이 없습니다"),
+-            ("Cancelled: Opening files", "취소됨: 파일 여는 중"),
++            ("Cancelled: Opening files", "취소됨: 파일 열기"),
++            ("Convert with FFmpeg: the original could not be read to its end", "FFmpeg로 변환: 원본을 끝까지 읽지 못했습니다"),
++            (
++                "Convert with FFmpeg: the picture is read from an 8-bit copy, without transparency",
++                "FFmpeg로 변환: 그림을 투명도가 없는 8비트 사본으로 읽습니다",
++            ),
+         ] {
+             assert_eq!(shown_event(&jobs, message), told);
+         }
+diff --git a/crates/ui-egui/src/panels/media_dialogs.rs b/crates/ui-egui/src/panels/media_dialogs.rs
+index c72fee41a590d1ca5e8bfbdde8f1d1fc9560c33c..c2fd6bf322dcb4edc78d9aa647f301f7d1fed4e6 100644
+--- a/crates/ui-egui/src/panels/media_dialogs.rs
++++ b/crates/ui-egui/src/panels/media_dialogs.rs
+@@ -773,7 +773,7 @@ fn look_into(
+         finish(&super::dialogs::host(&ctx), update);
+     };
+     let waits = app.with_photos(&files, false, run).is_none();
+-    Update { message: waits.then(|| tl!("Opening files").into()), ..Update::default() }
++    Update { message: waits.then(|| tl!("Opening files…").into()), ..Update::default() }
+ }
+ 
+ /// The candidates a search found.

@@ -15,11 +15,11 @@ Pdfvisor 실행 파일(PdfCraft v0.23.2 `apps/pdfcraft` + `patches/`)에 실제�
 | `webpki-roots` | CDLA-Permissive-2.0 | **통과(조건 이행)** — 루트 인증서 목록(데이터). 전문을 고지에 싣는다. Figvisor 와 같다 |
 
 GPL · LGPL · AGPL 만 허용하는 크레이트는 없다(`self_cell` 은 `Apache-2.0 OR GPL-2.0-only` → Apache-2.0). `vendor/` 의 사본(lopdf · winit ·
-egui-wgpu · vello_* · edit-session · craft-image-codecs · os-still(MIT, 이 저장소의 자체 크레이트) · craft-theme · craft-pages(MIT OR Apache-2.0, craft-libs 사본))은
+egui-wgpu · vello_* · edit-session · craft-image-codecs · os-still(MIT, 이 저장소의 자체 크레이트) · craft-theme · craft-pages · craft-review(MIT OR Apache-2.0, craft-libs 사본))은
 모두 MIT 또는 Apache-2.0 이다.
 
 0011 이 더한 의존성은 `objc2-vision` 0.3.2(Zlib OR Apache-2.0 OR MIT, macOS 전용) 하나이고 허용 목록 안이다. 0013 이 `Cargo.lock` 에 더한 꾸러미는 경로 크레이트 `os-still` 하나이고,
-0014 는 `craft-theme` 의, 0018 은 `craft-pages` 의 출처를 git 에서 `vendor/` 로 바꿀 뿐이다. 0019 ~ 0023 에 새 의존성은 없다.
+0014 는 `craft-theme` 의, 0018 은 `craft-pages` 의, 0032 는 `craft-review` 의 출처를 git 에서 `vendor/` 로 바꿀 뿐이다. 0019 ~ 0031 과 0033 ~ 0039 에 새 외부 의존성은 없다.
 
 ## 비코드 에셋
 
@@ -45,6 +45,7 @@ egui-wgpu · vello_* · edit-session · craft-image-codecs · os-still(MIT, 이 
 
 영상 · 소리 코덱, OpenEXR · JPEG XL · PRC 3D(0007), HEIF · AVIF · 카메라 RAW 는 컴파일되지 않는다. `build.mjs` 의 `leftOut` 이 빌드마다 검사한다.
 HEIC · AVIF · 카메라 RAW 사진은 운영체제의 디코더가 연다(0013, `vendor/os-still`). Linux 는 RAW 안의 카메라 미리보기만 연다.
+운영체제가 열지 못하는 HEIC · AVIF 는 사용자가 따로 받은 FFmpeg 가 연다(0031). FFmpeg 는 싣지 않는다.
 
 ## 남은 원본 이름 — 실행 파일 문자열 검사(Windows x64)
 

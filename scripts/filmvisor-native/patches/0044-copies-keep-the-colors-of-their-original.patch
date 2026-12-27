@@ -1,0 +1,198 @@
+Filmvisor patch 0044 — proxies and converted copies of HDR originals stay HDR.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Why: they became BT.709, and an item whose color space was set by hand was converted twice.
+- engine/src/{proxies,ffmpeg_bridge}.rs, export/src/encoders.rs: copies in the app's own ten-bit form keep PQ and HLG.
+
+diff --git a/crates/engine/src/proxies.rs b/crates/engine/src/proxies.rs
+index 47c7fd04bb1e2c8e9f9d3c08ea303e83e6fba518..ceb2538b70b8637b58a2dc0d1bf60d58a5b10dc6 100644
+--- a/crates/engine/src/proxies.rs
++++ b/crates/engine/src/proxies.rs
+@@ -16,6 +16,7 @@
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex};
+ 
++use filmcraft_color::{ColorSpace, WorkingSpace};
+ use filmcraft_export::{AudioSettings, ExportSettings, Format, Progress, Report};
+ use filmcraft_media::{MediaKind, SharedSource};
+ use filmcraft_project::{AudioChannels, FileRecord, IngestAction, ItemId, ItemKind, MediaClip, MediaRef, Project, ProjectItem, SequenceSettings, TrackKind};
+@@ -200,6 +201,21 @@ fn transcode_with_file(
+     let has_a = info.has_audio();
+     let alpha = info.video.as_ref().is_some_and(|v| v.has_alpha);
+     let (format, _) = output_format(info, preset);
++    st.color.working = match (c.interpret.color_space.as_mut(), &info.video) {
++        // the copy is interpreted as its original is, so it has the original's numbers: colours converted here would
++        // be converted twice
++        (Some(space), _) => {
++            *space = ColorSpace::Rec709;
++            WorkingSpace::Rec709
++        }
++        // HDR stays HDR in the format that takes it
++        (None, Some(v)) if format == Format::Intermediate && !alpha => match ColorSpace::from_info(&v.color) {
++            ColorSpace::Rec2100Pq => WorkingSpace::Rec2100Pq,
++            ColorSpace::Rec2100Hlg => WorkingSpace::Rec2100Hlg,
++            _ => WorkingSpace::Rec709,
++        },
++        _ => WorkingSpace::Rec709,
++    };
+     let bitrate_kbps =
+         ((info.video.as_ref().map_or(1920 * 1080, |v| v.width * v.height) as f64 * (preset.scale * preset.scale) as f64) / 200.0).max(800.0) as u32;
+     let mut p = Project::new("transcode");
+diff --git a/crates/engine/src/proxies_tests.rs b/crates/engine/src/proxies_tests.rs
+index 9101770c3531905222a47017ba2e4183a978bbf7..0ca917010757452e20b77c27ab9b0ba16cf9c579 100644
+--- a/crates/engine/src/proxies_tests.rs
++++ b/crates/engine/src/proxies_tests.rs
+@@ -5,6 +5,7 @@
+ //! open as media, after an undo, and in a project opened again.
+ 
+ use std::path::{Path, PathBuf};
++use std::sync::Arc;
+ 
+ use filmcraft_media::{DemoScene, FrameRequest, SharedSource};
+ use filmcraft_project::{FileRecord, ItemId, MediaRef, ParamValue, find_effect};
+@@ -634,6 +635,58 @@ fn proxies_of_a_10_bit_source_have_10_bits() {
+     let _ = std::fs::remove_dir_all(&root);
+ }
+ 
++/// Pictures of one color, a ramp in 10 bits, whose stream says that it is `info`'s.
++struct Ramp {
++    info: filmcraft_media::MediaInfo,
++    frame: Arc<filmcraft_frame::VideoFrame>,
++}
++
++impl filmcraft_media::MediaSource for Ramp {
++    fn info(&self) -> &filmcraft_media::MediaInfo {
++        &self.info
++    }
++    fn video_frame(&self, _req: FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
++        Ok(self.frame.clone())
++    }
++    fn audio(&self, _start: i64, _frames: usize, _sample_rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
++        Err(filmcraft_media::MediaError::NoStream("audio"))
++    }
++}
++
++/// A copy has its original's numbers and says of their color what that says: HDR stays HDR, and what Interpret Footage
++/// says of the original, which goes for the copy too, isn't applied to it twice.
++#[test]
++fn a_copy_has_the_colors_of_its_original() {
++    use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
++    use filmcraft_frame::{Chroma, PixelData, VideoFrame};
++    let root = tmp_dir("proxy-colors");
++    let file = root.join("a.y4m");
++    let (w, h) = (256usize, 64usize);
++    crate::media_test_util::make_10_bit_ramp(&file, w as u32, h as u32, 2);
++    let planes = [(0..w * h).map(|i| 300 + (i % w) as u16).collect(), vec![540u16; w / 2 * h], vec![480u16; w / 2 * h]];
++    let wide = |transfer| ColorInfo { matrix: Matrix::Bt2020Ncl, transfer, primaries: Primaries::Bt2020, range: Range::Limited };
++    let plain = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709, primaries: Primaries::Bt709, range: Range::Limited };
++    for (color, interpreted) in [(wide(Transfer::Pq), "auto"), (wide(Transfer::Hlg), "auto"), (plain, "slog3-sgamut3cine"), (plain, "rec2100-pq")] {
++        let (mut s, items, _) = session_with(&[&file]);
++        s.execute("clip.interpretFootage", json!({"items": [items[0].0], "colorSpace": interpreted})).unwrap();
++        let mut info = s.project.item(items[0]).unwrap().as_media().unwrap().info.clone();
++        info.video.as_mut().unwrap().color = color;
++        let data = PixelData::Yuv16 { planes: planes.clone().map(Arc::new), bits: 10, chroma: Chroma::C422, alpha: None };
++        let frame = VideoFrame { width: w as u32, height: h as u32, data, color, par: (1, 1), pts: Tick::ZERO };
++        let src = Arc::new(Ramp { info, frame: Arc::new(frame) });
++        let out = root.join(format!("{interpreted}-{:?}.mov", color.transfer));
++        let source = s.project.item(items[0]).unwrap().clone();
++        crate::proxies::transcode(&source, src, None, &out.to_string_lossy(), crate::proxies::preset("prores_hq").unwrap(), &Default::default()).unwrap();
++        let copy = filmcraft_codecs::open_bytes("x.mov", std::fs::read(&out).unwrap().into()).unwrap();
++        assert_eq!(copy.info().video.as_ref().unwrap().color, color, "{interpreted}");
++        let got = copy.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++        let PixelData::Yuv16 { planes: read, bits: 10, .. } = &got.data else { panic!("not 10 bits") };
++        let worst = [0, 1, 2].map(|p| read[p].iter().zip(&planes[p]).map(|(a, b)| a.abs_diff(*b)).max().unwrap());
++        assert!(worst.iter().all(|off| *off <= 4), "{color:?} as {interpreted}: off by {worst:?}");
++    }
++    let _ = std::fs::remove_dir_all(&root);
++}
++
+ /// Render previews are cached by content and reused whether proxies are on or off, so they are
+ /// always rendered from full-resolution media (like export).
+ #[test]
+diff --git a/crates/export/src/encoders.rs b/crates/export/src/encoders.rs
+index 419083763fdff580d856a9bb3401fa9f6ca166e2..61de78ac703761abd676652c271cce1fa5c42f3f 100644
+--- a/crates/export/src/encoders.rs
++++ b/crates/export/src/encoders.rs
+@@ -59,9 +59,9 @@ fn video_description(version: u16, w: u16, h: u16, depth: u16) -> Vec<u8> {
+ 
+ /// The app's own 10-bit format ([`Format::Intermediate`]), from the R'G'B' floats that
+ /// [`ExportSettings::encodes_above_8_bit`] asks for, with their alpha where the settings keep it.
+-/// Like Motion JPEG it gets an HDR sequence tone-mapped.
+ struct IntermediateEncoder {
+     rate: FrameRate,
++    signal: crate::ColorSignal,
+     settings: filmcraft_intermediate::Settings,
+     encoder: filmcraft_intermediate::Encoder,
+     /// The picture, reused between frames.
+@@ -88,7 +88,8 @@ pub(crate) fn intermediate_description(w: u16, h: u16, config: filmcraft_interme
+ impl VideoEncoder for IntermediateEncoder {
+     fn sample_entry(&self) -> SampleEntry {
+         let filmcraft_intermediate::Frame { width, height, chroma, bits, ref alpha, .. } = self.frame;
+-        intermediate_description(width as u16, height as u16, filmcraft_intermediate::Config { chroma, bits, alpha: alpha.is_some() }, [1, 1, 1], false)
++        let color = [self.signal.primaries, self.signal.transfer, self.signal.matrix].map(u16::from);
++        intermediate_description(width as u16, height as u16, filmcraft_intermediate::Config { chroma, bits, alpha: alpha.is_some() }, color, false)
+     }
+     fn timescale(&self) -> u32 {
+         self.rate.num as u32
+@@ -100,7 +101,8 @@ impl VideoEncoder for IntermediateEncoder {
+         let rgb = f.hdr.filter(|p| (f.width as usize, f.height as usize) == (w, h) && p.len() == w * h * values);
+         let rgb = rgb.ok_or_else(|| ExportError::Encode("internal: the intermediate format needs a float picture".into()))?;
+         let [y, cb, cr] = &mut self.frame.planes;
+-        let matrix = Matrix::new(0.2126, 0.0722);
++        let (kr, kb) = self.signal.kr_kb();
++        let matrix = Matrix::new(kr, kb);
+         timed(Stage::Convert, || match &mut self.frame.alpha {
+             Some(alpha) => {
+                 rgbf_to_yuv422_10::<4>(rgb, w, h, matrix, y, cb, cr);
+@@ -126,7 +128,7 @@ pub(crate) fn intermediate_factory(format: Format, w: u32, h: u32, rate: FrameRa
+         let planes = [width, chroma.width(width), chroma.width(width)].map(|w| vec![0; w * height]);
+         let frame = Frame { width, height, chroma, bits: 10, planes, alpha: s.keeps_alpha().then(|| vec![0; width * height]) };
+         let settings = Settings { step: intermediate_step(s.quality), band_rows: 1 };
+-        Ok(Box::new(IntermediateEncoder { rate, settings, encoder: Default::default(), frame }) as Box<dyn VideoEncoder>)
++        Ok(Box::new(IntermediateEncoder { rate, signal: s.signal, settings, encoder: Default::default(), frame }) as Box<dyn VideoEncoder>)
+     })
+ }
+ 
+diff --git a/crates/export/src/hdr_tests.rs b/crates/export/src/hdr_tests.rs
+index 76d906320eb8a0c389d26ba82ecced3cf095f099..5cf45c97b01233f628ce742e0cff43b58db5b546 100644
+--- a/crates/export/src/hdr_tests.rs
++++ b/crates/export/src/hdr_tests.rs
+@@ -137,6 +137,8 @@ fn which_exports_are_hdr() {
+     assert!(!hdr_output(false, false, Format::Av1, av1_only));
+     // formats without HDR output
+     assert!(!hdr_output(true, false, Format::Mjpeg, |_| true));
++    // the app's own, of proxies and transcodes, has it everywhere
++    assert!(hdr_output(true, false, Format::Intermediate, never) && !hdr_output(true, true, Format::Intermediate, never));
+ }
+ 
+ #[test]
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index 35fc042470967302f3aab663b4c1b33e17933f5c..a51b37c597bca7ff08a30e36af8b814c04c12384 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -215,9 +215,10 @@ fn timecode_config(rate: FrameRate, drop_frame: bool, reel: &str) -> Option<film
+ }
+ 
+ /// Whether an export is HDR: an HDR working space, SDR not asked for, and a format whose encoder
+-/// writes HDR on this computer (`hdr_available`). Every other export of an HDR sequence is tone mapped.
++/// writes HDR on this computer (`hdr_available`), as that of the app's own format always does.
++/// Every other export of an HDR sequence is tone mapped.
+ pub(crate) fn hdr_output(working_hdr: bool, sdr: bool, format: Format, hdr_available: impl Fn(Format) -> bool) -> bool {
+-    working_hdr && !sdr && format.is_mp4_video() && hdr_available(format)
++    working_hdr && !sdr && (format == Format::Intermediate || format.is_mp4_video() && hdr_available(format))
+ }
+ 
+ fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> Result<(Box<dyn VideoEncoder>, Option<String>)> {
+@@ -287,10 +288,10 @@ impl Exporter {
+         }
+         settings.validate()?;
+         let q = project.sequence(seq).ok_or(ExportError::NoSequence)?;
+-        // HDR sequences export HDR where a registered encoder writes it, unless SDR is asked for;
+-        // elsewhere the export is tone-mapped 8-bit SDR
++        // HDR sequences export HDR where a registered encoder writes it, unless SDR is asked for or
++        // transparency, which HDR frames come without; elsewhere the export is tone-mapped 8-bit SDR
+         let pipe = q.settings.color;
+-        let hdr_out = hdr_output(pipe.working.is_hdr(), settings.sdr, settings.format, crate::hdr_available);
++        let hdr_out = hdr_output(pipe.working.is_hdr(), settings.sdr || settings.keeps_alpha(), settings.format, crate::hdr_available);
+         let mut settings = settings.clone();
+         // older settings: the computer's encoder is the only one there is, and it encodes in one pass
+         settings.hardware_encoding = HardwareEncoding::Auto;

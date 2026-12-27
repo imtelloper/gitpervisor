@@ -1,0 +1,121 @@
+Pdfvisor patch 0030 — a test that failed to catch its fix, and lint, after 0024-0028
+
+Base: v0.23.2 + 0001-0029.
+
+The test patch 0028 added for lines divided by a cut stayed green with the joining taken out: its two lines were in two
+rows of tiles, where reading tile by tile gives the right order anyway. Both lines are now in one row, and the number of
+lines is checked too (8 instead of 2 without the joining).
+
+What clippy said of the patches before it: writing an XFA page had grown too complex, so choosing its Korean and Thai
+fonts is a method of its own; two expressions are written its way. Nothing works differently.
+
+- crates/ocr/src/system.rs: `lines_across_the_cut_between_tiles_stay_whole`.
+- crates/xfa/src/pdf.rs: `shaped`. crates/engine/src/layers.rs, crates/ui-egui/src/workflows/ocr_ui.rs (a test).
+
+diff --git a/crates/engine/src/layers.rs b/crates/engine/src/layers.rs
+index aa54c3e80..3ec0774fe 100644
+--- a/crates/engine/src/layers.rs
++++ b/crates/engine/src/layers.rs
+@@ -201,7 +201,7 @@ fn show_in_every_state(o: &mut Object) -> bool {
+     let dict = match o {
+         Object::Dict(d) => d,
+         Object::Stream(s) => &mut s.dict,
+-        Object::Array(a) => return a.iter_mut().fold(false, |changed, o| show_in_every_state(o) || changed),
++        Object::Array(a) => return a.iter_mut().map(show_in_every_state).fold(false, std::ops::BitOr::bitor),
+         _ => return false,
+     };
+     let mut changed = dict.remove(b"OCProperties").is_some();
+diff --git a/crates/ocr/src/system.rs b/crates/ocr/src/system.rs
+index 0ca5570d0..63ea5659b 100644
+--- a/crates/ocr/src/system.rs
++++ b/crates/ocr/src/system.rs
+@@ -385,12 +385,13 @@ mod tests {
+             eprintln!("skipped: no text recognition language installed");
+             return;
+         }
+-        // Two lines of "HELLO WORLD" five times, 24 pixels between words, over a cut or more.
+-        let at: Vec<(u32, u32)> = [200, 600].into_iter().flat_map(|y| (0..5).map(move |i| (60 + i * 288, y))).collect();
++        // Two lines of "HELLO WORLD" five times, 24 pixels between words, in one row of tiles: read tile
++        // by tile, the second line would begin before the first one ends.
++        let at: Vec<(u32, u32)> = [100, 250].into_iter().flat_map(|y| (0..5).map(move |i| (60 + i * 288, y))).collect();
+         let page = OcrImage::new(1600, 900, crate::tests::test_image::hello_on(1600, 900, 4, &at)).unwrap();
+         let lines = read_in_tiles(&page, "en", 700).unwrap();
+-        let places: Vec<(bool, f32)> = lines.iter().flat_map(|l| &l.words).map(|w| (w.rect[1] > 400.0, w.rect[0])).collect();
+-        assert_eq!(places.len(), 20, "{lines:?}");
++        let places: Vec<(bool, f32)> = lines.iter().flat_map(|l| &l.words).map(|w| (w.rect[1] > 200.0, w.rect[0])).collect();
++        assert_eq!((lines.len(), places.len()), (2, 20), "{lines:?}");
+         assert!(places.is_sorted(), "{places:?}");
+     }
+ 
+diff --git a/crates/ui-egui/src/workflows/ocr_ui.rs b/crates/ui-egui/src/workflows/ocr_ui.rs
+index 85fe353e7..d1e357d17 100644
+--- a/crates/ui-egui/src/workflows/ocr_ui.rs
++++ b/crates/ui-egui/src/workflows/ocr_ui.rs
+@@ -1443,7 +1443,7 @@ mod tests {
+     fn a_scanned_forms_labels_are_read_before_its_fields_are_added() {
+         // A box to write in, 700 pixels wide, on an empty page.
+         let (w, h) = (840u32, 600u32);
+-        let ink = |x: u32, y: u32| (60..=760).contains(&x) && (200..=260).contains(&y) && (x < 63 || x > 757 || y < 203 || y > 257);
++        let ink = |x: u32, y: u32| (60..=760).contains(&x) && (200..=260).contains(&y) && !((63..=757).contains(&x) && (203..=257).contains(&y));
+         let pixels = (0..h).flat_map(|y| (0..w).flat_map(move |x| if ink(x, y) { [0, 0, 0, 255] } else { [255; 4] })).collect();
+         let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, pixels).unwrap();
+         let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+diff --git a/crates/xfa/src/pdf.rs b/crates/xfa/src/pdf.rs
+index 02a9c1b3f..16b81e7a2 100644
+--- a/crates/xfa/src/pdf.rs
++++ b/crates/xfa/src/pdf.rs
+@@ -709,6 +709,27 @@ impl Emitter<'_> {
+         r
+     }
+ 
++    /// The texts of `steps` with Korean or Thai, by step, in the pieces they are drawn in, and the
++    /// fonts for them, which go into `font_dict`.
++    fn shaped(&mut self, steps: &[Step], font_dict: &mut Dict) -> (BTreeMap<usize, Vec<Piece>>, ShapedFonts) {
++        let mut pieces = BTreeMap::new();
++        for (i, step) in steps.iter().enumerate() {
++            if let Some(Item::Text(s)) = step.item().map(bare)
++                && s.text.chars().any(shaped_text::is_shaped)
++                && let Ok(split) = shaped_text::thai_pieces(&s.text)
++            {
++                pieces.insert(i, if s.face.bold { shaped_text::bold_korean(split) } else { split });
++            }
++        }
++        let clusters = shaped_text::clusters(pieces.values().map(Vec::as_slice));
++        let store = &mut |o| shaped_text::store_object(self.doc, o);
++        match ShapedFonts::new(clusters, pdfcraft_fonts::shaped_glyph, &Dict::new(), font_dict, "PCXf", store) {
++            Ok(fonts) => (pieces, fonts),
++            // A glyph that can't be read leaves the page to the standard fonts.
++            Err(_) => Default::default(),
++        }
++    }
++
+     /// Write one laid-out page under `pages_ref`: its fills, lines, text and pictures in a
+     /// content stream, the fonts and images it uses as resources, and its widgets and the links
+     /// in its text as annotations. Returns the page object.
+@@ -725,25 +746,8 @@ impl Emitter<'_> {
+         // The link the text before ended in, which a next piece of it on the line widens.
+         let mut last_link: Option<LinkPiece> = None;
+         let steps = steps(&page.items);
+-        // The texts with Korean or Thai, in the pieces they are drawn in, and the page's fonts for them.
+         let mut font_dict = Dict::new();
+-        let mut pieces: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
+-        for (i, step) in steps.iter().enumerate() {
+-            if let Some(Item::Text(s)) = step.item().map(bare)
+-                && s.text.chars().any(shaped_text::is_shaped)
+-                && let Ok(split) = shaped_text::thai_pieces(&s.text)
+-            {
+-                pieces.insert(i, if s.face.bold { shaped_text::bold_korean(split) } else { split });
+-            }
+-        }
+-        let clusters = shaped_text::clusters(pieces.values().map(Vec::as_slice));
+-        let store = &mut |o| shaped_text::store_object(self.doc, o);
+-        let made = ShapedFonts::new(clusters, pdfcraft_fonts::shaped_glyph, &Dict::new(), &mut font_dict, "PCXf", store).map_err(drop);
+-        let mut shaped = made.unwrap_or_else(|()| {
+-            // A glyph that can't be read leaves the page to the standard fonts.
+-            pieces.clear();
+-            ShapedFonts::default()
+-        });
++        let (pieces, mut shaped) = self.shaped(&steps, &mut font_dict);
+         let mut turn = None;
+         for (i, step) in steps.iter().enumerate() {
+             let item = match step {

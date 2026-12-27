@@ -1,0 +1,2592 @@
+Filmvisor patch 0067 — the words of the shared dialogs and rarer panels in Korean.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+- ui-egui/src/i18n/ko.tsv: 640 more, among them why an export was made without a hardware encoder.
+- ui-egui/src/jobs.rs, app/photos.rs: their tests.
+
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 5af70d5220e4f4ade5b77b5a95a16d9d951dd22b..9b02c33ebdf0d104a8fa97fc6ed669c7490cd1ba 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -316,7 +316,7 @@ mod tests {
+             }
+         }
+         // but for those the code puts together from parts
+-        let parts = ["no audio stream", "{codec} encoder not available: {why}", "job: Track {mask} (backward)", "job: Track {mask} (forward)"];
++        let parts = ["no audio stream", "{codec} encoder not available: {why}", "job: Track {mask} (backward)", "job: Track {mask} (forward)", "job: Done in {secs}s (software {format} - {why})", "job: Done in {secs}s (software {format})"];
+         gone.retain(|english| !parts.contains(english) && !english.contains(" for these settings"));
+         assert_eq!(gone, [""; 0]);
+     }
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 75aa967a3cc77553ebb59143b2b22eebac72399b..566af4ffb3ab941a2049a3f00d391bd79482cf3c 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -26,9 +26,11 @@
+ 	 · {time} left	 · {time} 남음
+ 	% of all commits	전체 커밋 중 %
+ 	(Custom)	(사용자 정의)
++	(cycles)	(번갈아 전환)
+ 	(Default)	(기본값)
+ 	(empty)	(비어 있음)
+ 	(gap)	(간격)
++	(modified)	(수정됨)
+ 	(no audio)	(오디오 없음)
+ 	(no clip selected)	(선택된 클립 없음)
+ 	(no clips)	(클립 없음)
+@@ -41,12 +43,16 @@
+ 	(RGB) Output White Level	(RGB) 출력 흰색 레벨
+ 	+ Cmd	+ Cmd
+ 	+ Opt	+ Opt
++	+Bin	+바이너리
++	+LOC	+코드 줄
+ 	0 best, 51 smallest	0 가장 좋음, 51 가장 작음
+ 	0 fastest, 8 smallest	0 가장 빠름, 8 가장 작음
++	0 picks a free port; AI apps find it by themselves	0이면 비어 있는 포트를 고릅니다. AI 앱은 포트를 알아서 찾습니다
+ 	1 file	파일 1개
+ 	10 Bit Black Point	10비트 검정 점
+ 	10 Bit White Point	10비트 흰색 점
+ 	105mm Prime	105mm 단초점
++	12 Columns	12열
+ 	16 bit	16비트
+ 	24 bit	24비트
+ 	29.97 fps Drop-Frame	29.97 fps 드롭 프레임
+@@ -57,17 +63,22 @@
+ 	3D Spin	3D 스핀
+ 	3D Spinback	3D 역스핀
+ 	4-Color Gradient	4색 그라디언트
++	5 Columns, 3 Rows	5열 3행
+ 	5.1 Media	5.1 미디어
+ 	5.1 Mixdown Type	5.1 믹스다운 유형
+ 	5.1 panner (drag the puck; double-click: front centre)	5.1 패너(퍽 드래그, 더블클릭: 전면 중앙)
+ 	50-300mm Zoom	50-300mm 줌
+ 	59.94 fps Drop-Frame	59.94 fps 드롭 프레임
+ 	59.94 fps Non Drop-Frame	59.94 fps 논드롭 프레임
++	8 Columns	8열
++	@{login}: {prs}, {commits}, +{added} / −{deleted} lines (Δ {delta}), +{binAdded} / −{binDeleted} binary assets, {first} – {last}	@{login}: {prs}, {commits}, +{added} / −{deleted}줄(Δ {delta}), 바이너리 자산 +{binAdded} / −{binDeleted}, {first} – {last}
+ 	A boxed label with a round pointer; move the label and the pointer follows.	둥근 포인터가 있는 상자 레이블. 레이블을 옮기면 포인터가 따라갑니다.
++	A command can have at most {n} shortcuts	명령 하나에 단축키를 {n}개까지 지정할 수 있습니다
+ 	A cut sequence with transitions, effects and music	전환, 효과, 음악이 포함된 편집 시퀀스
+ 	A file dialog is already open	파일 대화상자가 이미 열려 있습니다
+ 	A news-style line that crawls in from the right and leaves at the left.	오른쪽에서 흘러 들어와 왼쪽으로 사라지는 뉴스형 자막.
+ 	A rounded tag that fits its text, with a status dot.	텍스트에 맞는 둥근 태그와 상태 점.
++	A set with this name exists	이 이름의 세트가 이미 있습니다
+ 	A title on a rounded card with a soft shadow.	부드러운 그림자가 있는 둥근 카드 위 제목.
+ 	AAC Audio	AAC 오디오
+ 	AAC Audio 48 kHz 320 kbps	AAC 오디오 48 kHz 320 kbps
+@@ -75,7 +86,10 @@
+ 	AAF…	AAF…
+ 	About	정보
+ 	About Filmvisor	Filmvisor 정보
++	Accelerated	가속됨
+ 	Accent Color	강조 색상
++	Accept	수락
++	Accept and Go to Conflict	수락하고 충돌로 이동
+ 	Accessible color contrast	접근성 색상 대비
+ 	Animate zoom, scrolling and menus	확대/축소, 스크롤 및 메뉴 애니메이션
+ 	Action and Title Safe Areas	액션 및 제목 안전 영역
+@@ -87,32 +101,51 @@
+ 	Adaptive	적응형
+ 	Adaptive ({bpp} bits per pixel)	적응형(픽셀당 {bpp}비트)
+ 	Add	추가
++	Add a hold shortcut to {label}	{label}에 길게 누르기 단축키 추가
++	Add a mouse shortcut to {label}	{label}에 마우스 단축키 추가
++	Add a shortcut to {label}	{label}에 단축키 추가
+ 	Add a timecode row	타임코드 행 추가
+ 	Add another shortcut	단축키 추가
+ 	Add Audio Submix Track	오디오 서브믹스 트랙 추가
+ 	Add audio submix tracks	오디오 서브믹스 트랙 추가
+ 	Add audio tracks	오디오 트랙 추가
++	Add Caption	자막 추가
+ 	Add Caption at Playhead	재생 헤드 위치에 자막 추가
+ 	Add caption at playhead	재생 헤드에 자막 추가
++	Add Caption Track	자막 트랙 추가
+ 	Add captions	자막 추가
++	Add Chapter Marker	챕터 마커 추가
+ 	Add Chapter Marker…	챕터 마커 추가…
+ 	Add Edit	편집점 추가
+ 	Add Edit to All Tracks	모든 트랙에 편집점 추가
++	Add Flash Cue Marker	플래시 큐 마커 추가
+ 	Add Flash Cue Marker…	플래시 큐 마커 추가…
+ 	Add Frame Hold	프레임 고정 추가
++	Add Graphic Layer	그래픽 레이어 추가
+ 	Add Guide	안내선 추가
+ 	Add Guide…	안내선 추가…
++	Add Keyframe	키프레임 추가
+ 	Add keyframe	키프레임 추가
+ 	Add Color Grading to clip	클립에 색 보정 추가
+ 	Add Marker	마커 추가
+ 	Add Marker (M)	마커 추가(M)
++	Add Mask Vertex	마스크 점 추가
+ 	Add media to your project. Drop files or folders anywhere in the window, or choose a source below.	프로젝트에 미디어를 추가합니다. 창 아무 곳에나 파일이나 폴더를 놓거나 아래에서 소스를 선택하세요.
+ 	Add New Caption Track…	새 자막 트랙 추가…
++	Add Open Files	열린 파일 추가
+ 	Add Property…	속성 추가…
+ 	Add Range Marker	범위 마커 추가
+ 	Add Range Marker to In and Out	시작/끝에 범위 마커 추가
++	Add Script Slate	스크립트 슬레이트 추가
++	Add Script Take	스크립트 테이크 추가
++	Add Send	전송 추가
++	Add Source Marker	소스 마커 추가
++	Add Submix Track	서브믹스 트랙 추가
++	Add the files to load	불러올 파일을 추가하세요
+ 	Add to Favorites	즐겨찾기에 추가
+ 	Add to favorites	즐겨찾기에 추가
++	Add Track Effect	트랙 효과 추가
++	Add Track Keyframe	트랙 키프레임 추가
+ 	Add Tracks	트랙 추가
+ 	Add tracks automatically when editing source clips onto the Timeline	소스 클립을 타임라인에 편집할 때 트랙 자동 추가
+ 	Add Tracks…	트랙 추가…
+@@ -124,10 +157,16 @@
+ 	Additive Dissolve (Legacy)	더하기 디졸브(레거시)
+ 	Adjust	조정
+ 	Adjust Gain by:	게인 조정:
++	Adjustment Layer	조정 레이어
+ 	Adjustment Layer…	조정 레이어…
+ 	Adjustments	조정
+ 	Advanced	고급
+ 	After {name}	{name} 뒤
++	Agents can connect on 127.0.0.1:{port}.	에이전트가 127.0.0.1:{port}에 연결할 수 있습니다.
++	Agents can't connect: Allow Agent Control is off in the preferences file.	에이전트가 연결할 수 없습니다. 환경 설정 파일에서 에이전트 제어 허용이 꺼져 있습니다.
++	Agents can't connect: the control port {port} is outside 0 to 65535.	에이전트가 연결할 수 없습니다. 제어 포트({port})가 0~65535 범위를 벗어났습니다.
++	Agents can't connect: the token file could not be written: {error}	에이전트가 연결할 수 없습니다. 토큰 파일을 쓸 수 없습니다: {error}
++	Agents can't connect: {app} has no settings folder (no home folder).	에이전트가 연결할 수 없습니다. {app} 앱의 설정 폴더가 없습니다(홈 폴더 없음).
+ 	Aggressive	강하게
+ 	AIFF	AIFF
+ 	AIFF 48 kHz 16-bit	AIFF 48 kHz 16비트
+@@ -138,6 +177,7 @@
+ 	Align center	가운데 정렬
+ 	Align Center Horizontally	가로 가운데 정렬
+ 	Align Center Vertically	세로 가운데 정렬
++	Align Clips	클립 정렬
+ 	Align Left	왼쪽 정렬
+ 	Align left	왼쪽 정렬
+ 	Align Right	오른쪽 정렬
+@@ -153,12 +193,16 @@
+ 	All Cameras	모든 카메라
+ 	All Caps	모두 대문자
+ 	All Categories	모든 범주
++	All Commands	모든 명령
+ 	All Empty Tracks	모든 빈 트랙
+ 	All Events	모든 이벤트
+ 	All lines	모든 줄
+ 	All markers are hidden by the colour filter.	색상 필터로 모든 마커가 숨겨졌습니다.
+ 	All media is online.	모든 미디어가 온라인입니다.
+ 	All Panels	모든 패널
++	All Supported Files	지원하는 모든 파일
++	All Tools	모든 도구
++	Allow Agent Control	에이전트 제어 허용
+ 	Allow current tool to change trim type of previously selected edit point	현재 도구로 이전 선택 편집점의 트림 유형 변경 허용
+ 	Allow Duplicate Media During Project Import	프로젝트 가져오기 시 중복 미디어 허용
+ 	Allow duplicate media during project import	프로젝트 가져오기 시 중복 미디어 허용
+@@ -168,9 +212,11 @@
+ 	Alpha Blurriness	알파 흐림
+ 	Alpha Channel	알파 채널
+ 	Alpha Glow	알파 광선
++	Also used by {label}	{label}에서도 사용
+ 	Always Deinterlace	항상 디인터레이스
+ 	Always import embedded CEA-708 closed captions with wide aspect.	내장 CEA-708 자막을 항상 와이드 비율로 가져오기
+ 	Always override audio tags	항상 오디오 태그 재정의
++	Amber	호박색
+ 	Ambience	앰비언스
+ 	Ambience Intensity	앰비언스 강도
+ 	Ambience Light Color	앰비언스 조명 색상
+@@ -195,6 +241,7 @@
+ 	Anchor to In Point	시작 표시(In)에 고정
+ 	Anchor to Out Point	끝 표시(Out)에 고정
+ 	Angle	각도
++	Angle:	각도:
+ 	Animated GIF	애니메이션 GIF
+ 	Animated GIF 640×360	애니메이션 GIF 640×360
+ 	Animation	애니메이션
+@@ -219,15 +266,19 @@
+ 	Apply	적용
+ 	Apply a cut at each detected cut point	감지된 각 컷 지점에서 자르기
+ 	Apply Audio Transition	오디오 전환 적용
++	Apply Caption Style Preset	자막 스타일 사전 설정 적용
+ 	Apply Default Audio Transition	기본 오디오 전환 적용
+ 	Apply Default Transitions	기본 전환 적용
+ 	Apply Default Transitions to Selection	선택 항목에 기본 전환 적용
+ 	Apply Default Transitions to Selection (Shift+D)	선택 항목에 기본 전환 적용(Shift+D)
+ 	Apply Default Video Transition	기본 비디오 전환 적용
++	Apply Graphics Template	그래픽 템플릿 적용
+ 	Apply Guide Template	안내선 템플릿 적용
+ 	Apply Match	일치 적용
++	Apply the mask to the layer before removing it?	마스크를 제거하기 전에 레이어에 적용할까요?
+ 	Apply to Selected Clips	선택한 클립에 적용
+ 	Apply Video Transition	비디오 전환 적용
++	Approximated	비슷하게 맞춤
+ 	APV	APV
+ 	APV 422-10	APV 422-10
+ 	APV 422-12	APV 422-12
+@@ -236,10 +287,16 @@
+ 	“{file}” already exists in “{folder}”. Do you want to replace it?	“{folder}”에 “{file}” 파일이 이미 있습니다. 바꿀까요?
+ 	Replace	바꾸기
+ 	Arrange	배치
++	Arrange Graphic Layer	그래픽 레이어 순서 변경
++	artboard, canvas	아트보드, 대지, 캔버스
+ 	ASC CDL	ASC CDL
++	Ask to open {app}	{app} 열지 물어보기
+ 	Aspect	종횡비
+ 	Assembly	어셈블리
++	Assign	지정
+ 	Assign an audio type to the selection:	선택 항목에 오디오 유형 지정:
++	Assign to Selected	선택한 명령에 지정
++	Assign {chord} to {label}	{label}에 {chord} 지정
+ 	Assign {key} to {command}	{key}을(를) {command}에 할당
+ 	Asymmetry	비대칭
+ 	At playback end, return to beginning when restarting playback	재생 끝에서 다시 재생 시 처음으로 돌아가기
+@@ -255,11 +312,14 @@
+ 	Audio Bitrate	오디오 비트 전송률
+ 	Audio Channels…	오디오 채널…
+ 	Audio Clip Mixer	오디오 클립 믹서
++	Audio Clip Mixer Adjust	오디오 클립 믹서 조정
++	Audio Clip Mixer Automation Mode	오디오 클립 믹서 자동화 모드
+ 	Audio Codec	오디오 코덱
+ 	Audio Duration	오디오 길이
+ 	Audio Effects	오디오 효과
+ 	Audio effects	오디오 효과
+ 	Audio File Format:	오디오 파일 형식:
++	Audio Files	오디오 파일
+ 	Audio Format	오디오 형식
+ 	Audio Gain	오디오 게인
+ 	Audio Gain…	오디오 게인…
+@@ -335,12 +395,15 @@
+ 	Avid Log Exchange	Avid Log Exchange
+ 	Avid Log Exchange…	Avid Log Exchange…
+ 	Avid-style OP-Atom: DNxHR HQ picture file plus one 24-bit 48 kHz PCM file per channel (_A1, _A2…)	Avid 방식 OP-Atom: DNxHR HQ 영상 파일 + 채널별 24비트 48 kHz PCM 파일(_A1, _A2…)
++	B-Roll	B롤
++	Back	뒤로
+ 	Background	배경
+ 	Background Color	배경 색상
+ 	Background Corner Radius	배경 모서리 반경
+ 	Background fill	배경 채우기
+ 	Background Opacity	배경 불투명도
+ 	Background Size	배경 크기
++	background, bg	배경, 바탕
+ 	Balance	밸런스
+ 	Balanced Voice	균형 잡힌 음성
+ 	Band 1	밴드 1
+@@ -357,12 +420,16 @@
+ 	Barn Doors	반도어
+ 	Bars and Tone	컬러 바 및 톤
+ 	Bars and Tone…	컬러 바 및 톤…
++	Based on:	기준 세트:
+ 	Baseline	Baseline
+ 	Baseline Shift	기준선 이동
+ 	Basic	기본
+ 	Basic 3D	기본 3D
+ 	Basic Correction	기본 보정
++	Basic Female	기본 여성
++	Basic Male	기본 남성
+ 	Bass	저음
++	Before	이전
+ 	Before First Track	첫 트랙 앞
+ 	Begin Text Editing for a Graphic Layer	그래픽 레이어 텍스트 편집 시작
+ 	Begins With	다음으로 시작
+@@ -385,6 +452,7 @@
+ 	Black and white	흑백
+ 	Black and white with crushed blacks and strong contrast	검정을 뭉갠 강한 대비의 흑백
+ 	Black Input Level	검정 입력 레벨
++	Black Video	블랙 비디오
+ 	Black Video…	블랙 비디오…
+ 	Blacks	검정
+ 	Bleach Bypass	블리치 바이패스
+@@ -429,10 +497,14 @@
+ 	Border Color	테두리 색상
+ 	Border Width	테두리 너비
+ 	Borders	테두리
++	Both	둘 다
+ 	Bottom	아래쪽
+ 	Bottom Center	하단 중앙
++	Bottom edge	아래쪽 가장자리
+ 	Bottom Left	왼쪽 하단
++	Bottom left corner	왼쪽 아래 모서리
+ 	Bottom Right	오른쪽 하단
++	Bottom right corner	오른쪽 아래 모서리
+ 	Bounce	바운스
+ 	Box	상자
+ 	Box Color	상자 색상
+@@ -461,6 +533,7 @@
+ 	Brush Spacing (secs)	브러시 간격(초)
+ 	Brush Strokes	브러시 획
+ 	Bubbles	거품
++	Built-in sets cannot be changed	기본 제공 세트는 바꿀 수 없습니다
+ 	Bulge	돌출
+ 	Bulge Smoother	돌출 부드럽게
+ 	Bump Height	돌출 높이
+@@ -487,11 +560,15 @@
+ 	Cameras shown in the Multi-Camera view (uncheck to hide).	멀티 카메라 보기에 표시할 카메라(숨기려면 선택 해제).
+ 	Cancel	취소
+ 	Cancel Dynamic Trim	동적 트림 취소
++	Cancel Import	가져오기 취소
+ 	Cancel Queued Export	대기 중인 내보내기 취소
+ 	Cancelled	취소됨
+ 	Cannot open {dir}: {e}	{dir}을(를) 열 수 없음: {e}
+ 	Capitalisation	대소문자
++	Caption Style	자막 스타일
++	Caption Timing	자막 시간 조정
+ 	Caption track options	자막 트랙 옵션
++	Caption Track Settings	자막 트랙 설정
+ 	Caption Tracks	자막 트랙
+ 	Captions	자막
+ 	Captions and Graphics	자막 및 그래픽
+@@ -502,6 +579,7 @@
+ 	Captured View:	캡처 화각:
+ 	Caribbean	캐리비안
+ 	Case Sensitive	대소문자 구분
++	Categories:	범주:
+ 	Category:	범주:
+ 	Cathedral	대성당
+ 	CBR	CBR
+@@ -512,6 +590,7 @@
+ 	Center Align Text	텍스트 가운데 정렬
+ 	Center align text	텍스트 가운데 정렬
+ 	Center Channel Pan	센터 채널 팬
++	Center Columns	열 가운데 맞춤
+ 	Center Gradient	중앙 그레이디언트
+ 	Center at Cut	컷 중앙
+ 	Start at Cut	컷 시작
+@@ -527,12 +606,18 @@
+ 	Center Right	중앙 오른쪽
+ 	Center Split	중앙 분할
+ 	Center Vertically	세로 중앙
++	center, centre	가운데, 중앙, 중심
++	Centimetres	센티미터
+ 	Centred credits that roll up from below the frame and leave at the top.	프레임 아래에서 올라와 위로 사라지는 가운데 크레딧.
+ 	Cents	센트
+ 	Cerulean	세룰리안
+ 	Ch. {n}	채널 {n}
++	Change Effect Parameter	효과 매개변수 변경
++	Change Graphic Property	그래픽 속성 변경
+ 	Change Mask	마스크 변경
++	Change Template Property	템플릿 속성 변경
+ 	Change to Color	색상 변경
++	Changed	변경됨
+ 	Changes are copied in the background a moment after each edit. If Filmvisor quits unexpectedly, they are offered the next time it starts.	변경 사항은 편집 직후 백그라운드에서 복사됩니다. Filmvisor가 비정상 종료되면 다음 실행 시 복구할 수 있습니다.
+ 	Channel	채널
+ 	Channel Blur	채널 흐림
+@@ -543,11 +628,18 @@
+ 	Channel {n}	채널 {n}
+ 	Channels	채널
+ 	Chaos	혼돈
++	character read as the key that types it on a French keyboard	프랑스어 키보드에서 그 문자를 입력하는 키로 읽음
++	Character Style	문자 스타일
+ 	Chebyshev	체비셰프
++	Check for Updates	업데이트 확인
+ 	Checker Wipe	체커 와이프
+ 	Checkerboard	체커보드
+ 	Chinese	중국어
+ 	Choke	초크
++	Choose	선택
++	Choose a command…	명령 선택…
++	Choose a Folder	폴더 선택
++	Choose a folder to load	불러올 폴더를 선택하세요
+ 	Chorus	코러스
+ 	Chorus/Flanger	코러스/플랜저
+ 	Chroma	채도
+@@ -566,23 +658,30 @@
+ 	Clear (Delete)	지우기(삭제)
+ 	Clear All	모두 지우기
+ 	Clear All Events	모든 이벤트 지우기
++	Clear All Markers	모든 마커 지우기
+ 	Clear Audio Type	오디오 유형 지우기
+ 	Clear Edit Point Selection	편집 지점 선택 해제
++	Clear Existing Guides	기존 안내선 지우기
+ 	Clear Finished	완료 항목 지우기
+ 	Clear Finished Exports	완료된 내보내기 지우기
+ 	Clear Guides	안내선 지우기
+ 	Clear In	시작 표시 지우기
+ 	Clear In and Out	시작/끝 지우기
++	Clear Marker	마커 지우기
+ 	Clear Markers	마커 지우기
+ 	Clear Muddiness	탁한 소리 제거
+ 	Clear Out	끝 표시 지우기
+ 	Clear Poster Frame	포스터 프레임 지우기
+ 	Clear Recent Directories	최근 디렉터리 지우기
+ 	Clear Selected Marker	선택한 마커 지우기
++	Clear Source Markers	소스 마커 지우기
++	Clear Track Keyframes	트랙 키프레임 지우기
+ 	Clear Transition	전환 지우기
+ 	Cleared {n} shortcut(s) of {command}	{command}의 단축키 {n}개 지움
+ 	Click a command's Shortcut cell and press keys to assign it; + adds another shortcut.	명령의 단축키 셀을 클릭하고 키를 눌러 할당합니다. +는 단축키를 추가합니다.
+ 	Click a key on the keyboard to see its shortcuts	키보드에서 키를 클릭하면 단축키 표시
++	Click a key to see its shortcuts	키를 클릭하면 단축키가 표시됩니다
++	Click and drag left to zoom out or right to zoom in continuously.	클릭한 채 왼쪽으로 끌면 계속 축소되고 오른쪽으로 끌면 계속 확대됩니다.
+ 	Click in the Program monitor to place mask points (drag for curves); click the first point or press Enter to close	프로그램 모니터를 클릭해 마스크 점 배치(드래그 시 곡선), 첫 점 클릭 또는 Enter로 닫기
+ 	Click to select all clips to the left in all tracks. Shift-click for a single track.	클릭하면 모든 트랙에서 왼쪽 클립 모두 선택. Shift-클릭은 단일 트랙.
+ 	Click to select all clips to the right in all tracks. Shift-click for a single track.	클릭하면 모든 트랙에서 오른쪽 클립 모두 선택. Shift-클릭은 단일 트랙.
+@@ -609,6 +708,7 @@
+ 	Clip Volume	클립 볼륨
+ 	Clip {n}	클립 {n}
+ 	Clip: {name}	클립: {name}
++	Clipped to the layer below	아래 레이어에 맞춰 잘림
+ 	Clipping	클리핑
+ 	Clips	클립
+ 	Clock Wipe	시계 방향 와이프
+@@ -642,12 +742,14 @@
+ 	Color Distortion	색상 왜곡
+ 	Color Dodge	색상 닷지
+ 	Color Emboss	색상 엠보스
++	Color Grade	컬러 그레이딩
+ 	Color Key	색상 키
+ 	Color Management	색상 관리
+ 	Color Management · {n} item	색상 관리 · {n}개 항목
+ 	Color Management · {n} items	색상 관리 · {n}개 항목
+ 	Color Management…	색상 관리…
+ 	Color Match	색상 일치
++	Color Matte	색상 매트
+ 	Color Matte Color	색상 매트 색상
+ 	Color Matte…	색상 매트…
+ 	Color Pass	색상 패스
+@@ -657,6 +759,7 @@
+ 	Color To Leave	유지할 색상
+ 	Color Tolerance	색상 허용치
+ 	Color Wheels & Match	색상 휠 및 일치
++	color, colour	색상, 색, 컬러
+ 	Color/Black	색상/검정
+ 	Color/Gray	색상/회색
+ 	Color:	색상:
+@@ -667,6 +770,8 @@
+ 	Column order	열 순서
+ 	Columns	열
+ 	Command	명령
++	Command for {item}	{item}에 쓸 명령
++	Commands	명령
+ 	Commands:	명령:
+ 	Comment	주석
+ 	Comments:	설명:
+@@ -690,6 +795,7 @@
+ 	Compressor	컴프레서
+ 	Configure…	구성…
+ 	Conflict: {key} is assigned to {commands} ({ctx})	충돌: {key}이(가) {commands}에 할당됨({ctx})
++	Conflicts	충돌
+ 	Consolidate and Transcode	통합 및 트랜스코딩
+ 	Consolidate Duplicates	중복 항목 통합
+ 	Constant Gain	일정 게인
+@@ -697,25 +803,34 @@
+ 	Containers	컨테이너
+ 	Contains	포함
+ 	Contains:	포함:
++	Context:	적용 위치:
+ 	Continue	계속
+ 	Continuous	연속
+ 	Continuous Bezier	연속 베지어
+ 	Contrast	대비
+ 	Contributors	기여자
++	Control Port	제어 포트
+ 	Conversion Type	변환 유형
++	Convert Mask Vertex	마스크 점 변환
+ 	Convert to Master Clip	마스터 클립으로 변환
+ 	Convolution Reverb	컨볼루션 리버브
+ 	Cool Blue	차가운 파랑
+ 	Cool, desaturated and punchy	차갑고 저채도이며 강렬함
+ 	Copy	복사
++	Copy (Insert)	복사(삽입)
+ 	Copy and Create Proxies	복사 후 프록시 만들기
++	Copy Keyframes	키프레임 복사
+ 	Copy Paste Includes Sequence Markers	복사/붙여넣기 시 시퀀스 마커 포함
++	Copy Report	보고서 복사
+ 	Copyright	저작권
+ 	Core Width	코어 너비
+ 	Corner	모서리
+ 	Corner Pin	모서리 고정
+ 	Corner Radius	모서리 반경
++	Corner {i} of {n}	모서리 {i}/{n}
+ 	Correction	보정
++	Couldn't listen on 127.0.0.1:{port}: {error}	127.0.0.1:{port}에서 연결을 받을 수 없습니다: {error}
++	Couldn't publish the agent connection: {error}	에이전트 연결 정보를 알릴 수 없습니다: {error}
+ 	Count	개수
+ 	Countdown Sound Cues	카운트다운 사운드 신호
+ 	Counter-clockwise	시계 반대 방향
+@@ -726,21 +841,29 @@
+ 	Create a bin of subclips from each detected cut point	감지된 각 컷 지점으로 하위 클립 빈 만들기
+ 	Create a caption track or import a caption file.	자막 트랙을 만들거나 자막 파일을 가져옵니다.
+ 	Create a clip marker at each detected cut point	감지된 각 컷 지점에 클립 마커 만들기
++	Create Captions	자막 만들기
+ 	Create captions	자막 만들기
+ 	Create Captions from Transcript…	대본에서 자막 만들기…
+ 	Create ellipse mask	타원 마스크 만들기
+ 	Create Folder For Imported Projects	가져온 프로젝트용 폴더 만들기
+ 	Create folder for imported projects	가져온 프로젝트용 폴더 만들기
++	Create Mask	마스크 만들기
+ 	Create Multi-Camera Source Sequence	멀티 카메라 소스 시퀀스 만들기
+ 	Create Multi-Camera Source Sequence…	멀티 카메라 소스 시퀀스 만들기…
+ 	Create new caption track	새 자막 트랙 만들기
++	Create new channel	새 채널 만들기
++	Create New Document from Current State	현재 상태로 새 문서 만들기
+ 	Create new graphic	새 그래픽 만들기
++	Create New Snapshot	새 스냅샷 만들기
++	Create new style (from the selected type)	새 스타일 만들기(선택한 텍스트 기준)
+ 	Create Proxies	프록시 만들기
+ 	Create Proxies…	프록시 만들기…
+ 	Create Search Bin	검색 빈 만들기
+ 	Create Sidecar File	사이드카 파일 만들기
++	Created	만든 날짜
+ 	Creating {n} proxy file(s)…	프록시 파일 {n}개 만드는 중…
+ 	Creative	크리에이티브
++	Creative Look	크리에이티브 룩
+ 	Creator	작성자
+ 	Credits	크레딧
+ 	CRF (constant quality)	CRF (화질 기준)
+@@ -759,7 +882,11 @@
+ 	Cube Spin	큐브 회전
+ 	Curl Radius	말림 반경
+ 	Current duration {seconds} s	현재 길이 {seconds} s
++	Current shortcuts	현재 단축키
++	Current shortcuts:	현재 단축키:
+ 	Current Time	현재 시간
++	Current Tool	현재 도구
++	Currently assigned to:	현재 지정된 명령:
+ 	Currently: {loc} — {files} file(s), {size}	현재: {loc} — 파일 {files}개, {size}
+ 	Cursor	커서
+ 	Curvature	곡률
+@@ -770,7 +897,9 @@
+ 	Custom ({ratio})	사용자 지정 ({ratio})
+ 	Custom Color	사용자 정의 색상
+ 	Custom Setup	사용자 정의 설정
++	Custom Shape	사용자 정의 도형
+ 	Cut	잘라내기
++	Cut to Camera	카메라 전환
+ 	Cut to Camera 1	카메라 1로 전환
+ 	Cut to Camera 2	카메라 2로 전환
+ 	Cut to Camera 3	카메라 3으로 전환
+@@ -781,6 +910,7 @@
+ 	Cut to Camera 8	카메라 8로 전환
+ 	Cut to Camera 9	카메라 9로 전환
+ 	Cutoff	차단
++	Cyan	시안
+ 	Cyan-teal shadows and warm highlights with a little more contrast	청록 그림자와 따뜻한 하이라이트, 대비 약간 증가
+ 	Cycle (in Revolutions)	주기(회전 수)
+ 	Cycle Evolution	주기적 진화
+@@ -797,6 +927,7 @@
+ 	Darkest	가장 어둡게
+ 	Date Created	만든 날짜
+ 	Date Modified	수정한 날짜
++	Day	일
+ 	Day for night: darker, cooler and less saturated	주간 야경: 더 어둡고 차갑고 저채도
+ 	days	일
+ 	Decay	감쇠
+@@ -818,6 +949,7 @@
+ 	Default clip size:	기본 클립 크기:
+ 	Default closed caption font	기본 폐쇄 자막 글꼴
+ 	Default Emoji font	기본 이모지 글꼴
++	Default font	기본 글꼴
+ 	Default Input	기본 입력
+ 	Default language	기본 언어
+ 	Default location	기본 위치
+@@ -825,6 +957,8 @@
+ 	Default Output	기본 출력
+ 	Default paragraph direction	기본 단락 방향
+ 	Default subtitle and text font	기본 자막 및 텍스트 글꼴
++	Default: {chord}	기본값: {chord}
++	Defaults	기본값
+ 	DeHum	험 제거
+ 	DeHummer	험 제거
+ 	Delay	지연
+@@ -839,23 +973,37 @@
+ 	Delete Caption Track	자막 트랙 삭제
+ 	Delete Caption Tracks	자막 트랙 삭제
+ 	Delete Captions	자막 삭제
++	Delete current channel	현재 채널 삭제
+ 	Delete Empty Caption Tracks	빈 자막 트랙 삭제
+ 	Delete files older than	다음보다 오래된 파일 삭제
+ 	Delete Graphic Layer	그래픽 레이어 삭제
+ 	Delete Guide Template	안내선 템플릿 삭제
+ 	Delete Layer	레이어 삭제
+ 	Delete Mask	마스크 삭제
++	Delete mask	마스크 삭제
++	Delete Mask Vertex	마스크 점 삭제
+ 	Delete Media Cache Files	미디어 캐시 파일 삭제
+ 	Delete oldest files when the cache exceeds	캐시가 다음을 초과하면 오래된 파일 삭제
+ 	Delete Preset	사전 설정 삭제
+ 	Delete Render Files	렌더 파일 삭제
+ 	Delete Render Files In to Out	시작~끝 렌더 파일 삭제
++	Delete Script Line	스크립트 줄 삭제
++	Delete Script Mark	스크립트 표시 삭제
++	Delete Script Setup	스크립트 셋업 삭제
++	Delete Script Take	스크립트 테이크 삭제
+ 	Delete Search Bin	검색 빈 삭제
+ 	Delete selected captions	선택한 자막 삭제
++	Delete style	스타일 삭제
++	Delete Submix Track	서브믹스 트랙 삭제
++	Delete the set “{set}”?	“{set}” 세트를 삭제할까요?
++	Delete the vector mask?	벡터 마스크를 삭제할까요?
+ 	Delete this preset	이 사전 설정 삭제
++	Delete Track	트랙 삭제
++	Delete Track Keyframe	트랙 키프레임 삭제
+ 	Delete Tracks	트랙 삭제
+ 	Delete Tracks…	트랙 삭제…
+ 	Delete Transcript	대본 삭제
++	Delete vector mask	벡터 마스크 삭제
+ 	Delete Video Tracks	비디오 트랙 삭제
+ 	Deleted preset “{active}”	사전 설정 “{active}” 삭제됨
+ 	Deleted {n} file(s), {size}.	파일 {n}개 삭제됨, {size}.
+@@ -866,6 +1014,7 @@
+ 	Demo project	데모 프로젝트
+ 	DeNoise	노이즈 제거
+ 	Denoise	노이즈 제거
++	Density:	밀도:
+ 	Depth	깊이
+ 	DeReverb	리버브 제거
+ 	Desaturate	채도 감소
+@@ -881,10 +1030,12 @@
+ 	Detach Proxies	프록시 분리
+ 	Detail Amplitude	세부 진폭
+ 	Detail Level	세부 수준
++	Detail pane size	세부 정보 창 크기
+ 	Detailed Analysis	상세 분석
+ 	Details: {path}	세부 정보: {path}
+ 	Device Class	장치 클래스
+ 	Dialogue	대화
++	Diameter:	지름:
+ 	Diamond	다이아몬드
+ 	Difference	차이
+ 	Dimensions	크기
+@@ -899,6 +1050,7 @@
+ 	Directional Blur	방향 흐림
+ 	Directional Blur (Legacy)	방향 흐림(레거시)
+ 	DirectX 12 only	DirectX 12 전용
++	Disable Multi-Camera	멀티 카메라 끄기
+ 	Disable video output when in the background	백그라운드에서 비디오 출력 끄기
+ 	Disabled clips	비활성 클립
+ 	Discard	버리기
+@@ -930,15 +1082,23 @@
+ 	Distribute Vertically	세로 분포
+ 	Divide	나누기
+ 	Do not delete cache files automatically	캐시 파일 자동 삭제 안 함
++	Doc: {flat}/{layered}	문서: {flat}/{layered}
+ 	Dock Panel	패널 도킹
+ 	Docking Action	도킹 동작
++	Document	문서
++	Document Dimensions	문서 치수
++	Document Fonts	문서 글꼴
++	Document Profile	문서 프로필
++	Document Sizes	문서 크기
+ 	Does Not Contain	포함 안 함
+ 	Don't label speakers	화자 레이블 안 함
++	Don't Replace	바꾸지 않음
+ 	Don't Save	저장 안 함
+ 	Done	완료
+ 	Dot Color	점 색상
+ 	Double-click	더블클릭
+ 	Double-click a sequence in the Project panel to open it here.	프로젝트 패널에서 시퀀스를 더블클릭해 여기에 여세요.
++	Download Natural Voices	자연스러운 음성 다운로드
+ 	Download Speech Model	음성 모델 다운로드
+ 	DPX	DPX
+ 	DPX Sequence	DPX 시퀀스
+@@ -951,8 +1111,11 @@
+ 	Drag inward to round the corners	안쪽으로 드래그하여 모서리를 둥글게
+ 	Drag the edge of a music clip to remix it to the new duration at musically matching beats.	음악 클립 가장자리를 드래그해 박자에 맞춰 새 길이로 리믹스.
+ 	Drag to scroll the timeline.	드래그하여 타임라인 스크롤.
++	Drag tools to or from the toolbar.	도구를 도구 모음으로 끌어 넣거나 빼세요.
+ 	Drag: move · Alt-click: smooth/corner · Cmd-click: delete	드래그: 이동 · Alt-클릭: 부드럽게/모서리 · Cmd-클릭: 삭제
+ 	Drag: move · Alt-click: smooth/corner · Ctrl-click: delete	드래그: 이동 · Alt-클릭: 부드럽게/모서리 · Ctrl-클릭: 삭제
++	Draw shape	도형 그리기
++	Drawer Menu	서랍 메뉴
+ 	Drive	드라이브
+ 	Drop media here to create sequence.	미디어를 여기에 놓아 시퀀스를 만드세요.
+ 	Drop Shadow	그림자 효과
+@@ -965,11 +1128,17 @@
+ 	Duck Under Voice and Effects	음성 및 효과 아래로 더킹
+ 	Ducking	더킹
+ 	Duplicate	복제
++	Duplicate Captions	자막 복제
++	Duplicate style	스타일 복제
++	duplicate, clone	복제, 복사
+ 	Duration	길이
+ 	Duration:	길이:
+ 	Dutch	더치
+ 	DVCPRO HD (1.5)	DVCPRO HD(1.5)
+ 	Dynamic Audio Waveforms	동적 오디오 파형
++	Dynamic Ripple Trim	동적 리플 트림
++	Dynamic Rolling Edit	동적 롤 편집
++	Dynamic Trim	동적 트림
+ 	Linked Composition	연결된 컴포지션
+ 	Dynamic Trim Stop	동적 트림 중지
+ 	Dynamics	다이내믹
+@@ -998,16 +1167,21 @@
+ 	Edit	편집
+ 	Edit Cameras	카메라 편집
+ 	Edit Cameras…	카메라 편집…
++	Edit Caption	자막 편집
+ 	Edit Caption Text	자막 텍스트 편집
+ 	Edit Columns	열 편집
+ 	Edit Columns…	열 편집…
+ 	Edit Narration	내레이션 편집
++	Edit Offline	오프라인 편집
+ 	Edit Offline File	오프라인 파일 편집
+ 	Edit Offline…	오프라인 편집…
+ 	Edit Original	원본 편집
+ 	Edit Project Notes	프로젝트 메모 편집
++	Edit Script Line	스크립트 줄 편집
++	Edit Search Bin	검색 빈 편집
+ 	Edit Subclip	하위 클립 편집
+ 	Edit Subclip…	하위 클립 편집…
++	Edit Toolbar	도구 모음 편집
+ 	Edit Workspaces	작업 영역 편집
+ 	Edit Workspaces…	작업 영역 편집…
+ 	Editable properties:	편집 가능 속성:
+@@ -1019,11 +1193,14 @@
+ 	Effect Controls	효과 컨트롤
+ 	Effect presets	효과 사전 설정
+ 	Effects	효과
++	Efficiency	효율
++	Efficiency: {value}	효율: {value}
+ 	Ellipse	타원
+ 	Ellipse Tool	타원 도구
+ 	Elliptical	타원형
+ 	Embed	포함
+ 	Emboss	엠보스
++	empty shortcut	빈 단축키
+ 	Empty tracks	빈 트랙
+ 	Enable	사용
+ 	Enable clip and XMP metadata linking	클립 및 XMP 메타데이터 연결 사용
+@@ -1031,6 +1208,7 @@
+ 	Enable hardware accelerated decoding (requires restart)	하드웨어 가속 디코딩 사용(재시작 필요)
+ 	Enable HSL Secondary	HSL 보조 사용
+ 	Enable language auto-detection	언어 자동 감지 사용
++	Enable Multi-Camera	멀티 카메라 켜기
+ 	Enable External Video Output	외부 비디오 출력 사용
+ 	Enable ProRes hardware accelerated encoding, if available	가능한 경우 ProRes 하드웨어 가속 인코딩 사용
+ 	Enable proxies	프록시 사용
+@@ -1047,6 +1225,7 @@
+ 	End Point	끝점
+ 	End:	끝:
+ 	Ends With	다음으로 끝남
++	English (United States)	영어(미국)
+ 	Enhance Speech	음성 향상
+ 	Entire Source	전체 소스
+ 	Enumerate Cameras	카메라 번호 매기기
+@@ -1076,6 +1255,7 @@
+ 	Export Frame	프레임 내보내기
+ 	Export Frame (Shift+E)	프레임 내보내기(Shift+E)
+ 	Export Frame: use Export mode (M6)	프레임 내보내기: 내보내기 모드 사용(M6)
++	Export Graphics Template	그래픽 템플릿 내보내기
+ 	Export Markers as CSV…	마커를 CSV로 내보내기…
+ 	Export Options	내보내기 옵션
+ 	Export presets	내보내기 사전 설정
+@@ -1090,6 +1270,7 @@
+ 	Exporting {path}	내보내는 중: {path}
+ 	Export…	내보내기…
+ 	Exposure	노출
++	Extend Edit to Playhead	편집점을 재생 헤드까지 확장
+ 	Extend Next Edit To Playhead	다음 편집을 재생 헤드까지 확장
+ 	Extend Previous Edit To Playhead	이전 편집을 재생 헤드까지 확장
+ 	Extend Selected Edit to Playhead	선택한 편집을 재생 헤드까지 확장
+@@ -1098,11 +1279,16 @@
+ 	Extend Selection Right	선택 영역 오른쪽으로 확장
+ 	Extend Selection Up	선택 영역 위로 확장
+ 	Extended Dynamic Range Monitoring	확장 다이내믹 레인지 모니터링
++	Extra high	매우 높음
++	Extra Large	아주 크게
++	Extra low	매우 낮음
+ 	Extract	구간 삭제 (간격 닫기)
+ 	Extract (')	구간 삭제 (간격 닫기) (')
+ 	Extract Audio	오디오 추출
+ 	Extract selected text	선택한 텍스트 구간 삭제 (간격 닫기)
++	Extract Text	텍스트 구간 삭제 (간격 닫기)
+ 	Eyedropper (pick a color from the Program monitor)	스포이드(프로그램 모니터에서 색상 선택)
++	eyedropper, dropper	스포이드, 스포이트
+ 	Eyedropper: no picture to sample	스포이드: 샘플링할 화면 없음
+ 	Face Detection (protect skin tones)	얼굴 감지(피부 톤 보호)
+ 	Fade	페이드
+@@ -1128,6 +1314,8 @@
+ 	Feedback 2	피드백 2
+ 	Feedback 3	피드백 3
+ 	Feedback 4	피드백 4
++	Feet	피트
++	Feet & Inches	피트 및 인치
+ 	Feet + Frames 16mm	피트 + 프레임 16mm
+ 	Feet + Frames 35mm	피트 + 프레임 35mm
+ 	Female	여성
+@@ -1141,19 +1329,26 @@
+ 	File Extension	파일 확장자
+ 	File Format	파일 형식
+ 	File Name	파일 이름
++	File name	파일 이름
+ 	File Name & Location	파일 이름 및 위치
+ 	File Name:	파일 이름:
+ 	File Path	파일 경로
+ 	File Size	파일 크기
++	File type	파일 형식
++	File type: {type}	파일 형식: {type}
+ 	File Types Displayed	표시할 파일 형식
++	Files and folders	파일 및 폴더
++	Files you open show here.	연 파일이 여기에 표시됩니다.
+ 	File…	파일…
+ 	Fill	칠
+ 	Fill Background	배경 채우기
+ 	Fill Color	채우기 색상
++	Fill Frame	프레임 채우기
+ 	Fill frame	프레임 채우기
+ 	Fill Left with Right	왼쪽을 오른쪽으로 채우기
+ 	Fill Point	채우기 지점
+ 	Fill Right with Left	오른쪽을 왼쪽으로 채우기
++	Fill Screen	화면 채우기
+ 	Fill Selector	채우기 선택
+ 	Fill the slots above first	위 슬롯을 먼저 채우세요
+ 	Fill Type	채우기 유형
+@@ -1174,18 +1369,23 @@
+ 	Filter and EQ	필터 및 EQ
+ 	Filter Frequency	필터 주파수
+ 	Filter Resonance	필터 공진
++	Filter:	필터:
+ 	Final Cut Pro XML…	Final Cut Pro XML…
+ 	Final Delay	최종 지연
+ 	Find	찾기
+ 	Find Edges	가장자리 찾기
+ 	Find in:	찾을 위치:
++	Find Missing Media	누락된 미디어 찾기
+ 	Find Next	다음 찾기
+ 	Find:	찾기:
+ 	Find…	찾기…
+ 	First commit	첫 커밋
+ 	first marker	첫 마커
+ 	Fit	맞춤
++	Fit Screen	화면에 맞추기
++	Fit to Frame	프레임에 맞춤
+ 	Fit to frame	프레임에 맞춤
++	Fixed Keys	고정 키
+ 	FLAC	FLAC
+ 	FLAC (lossless)	FLAC(무손실)
+ 	FLAC 48 kHz 24-bit	FLAC 48 kHz 24비트
+@@ -1198,12 +1398,14 @@
+ 	Flash	플래시
+ 	Flash Cue Marker	Flash 큐 마커
+ 	Flatten	멀티카메라 클립 펼치기
++	Flatten Multi-Camera	멀티 카메라 클립 펼치기
+ 	Flicker	깜박임
+ 	Flicker Removal	깜박임 제거
+ 	Flickers	깜박임
+ 	Flip Motion	뒤집기 모션
+ 	Flip Over	뒤집기
+ 	Float	부동
++	Flow:	플로우:
+ 	Focus	초점
+ 	Focus Blur	초점 흐림
+ 	Focus Point	초점
+@@ -1212,11 +1414,18 @@
+ 	Fold Motion	접기 모션
+ 	Foldback	폴드백
+ 	Folder	폴더
++	Folder agents can open from	에이전트가 파일을 열 수 있는 폴더
++	Folder agents can save to	에이전트가 파일을 저장할 수 있는 폴더
++	Folder path	폴더 경로
++	Folder unavailable	폴더를 사용할 수 없음
+ 	Font	글꼴
++	font '{family}' is not installed; text may render using a fallback face	'{family}' 글꼴이 설치되어 있지 않아 텍스트가 대체 글꼴로 표시될 수 있습니다
+ 	Font family	글꼴 패밀리
+ 	Font Size	글꼴 크기
+ 	Font Style	글꼴 스타일
++	font, typeface	글꼴, 폰트, 서체
+ 	Fonts used in the project:	프로젝트에 사용된 글꼴:
++	Footage	푸티지
+ 	For color management parameters, go to the Settings tab in the Color Grading panel.	색 관리 매개변수는 색 보정 패널의 설정 탭에서 변경할 수 있습니다.
+ 	Forest	포레스트
+ 	Format	형식
+@@ -1245,6 +1454,7 @@
+ 	Frames per Still:	스틸당 프레임:
+ 	Framing	프레이밍
+ 	Free draw bezier	자유 그리기 베지어
++	Free Transform	자유 변형
+ 	Freeform	자유형
+ 	Freeform View	자유형 보기
+ 	Freeform View Options	자유형 보기 옵션
+@@ -1297,6 +1507,7 @@
+ 	Get Media File Properties for	미디어 파일 속성 가져오기:
+ 	Get Project Notes	프로젝트 메모 가져오기
+ 	Ghosts	고스트
++	Give this command the shortcut you pressed	방금 누른 단축키를 이 명령에 지정합니다
+ 	Glass	유리
+ 	Glint	반짝임
+ 	Glitch	글리치
+@@ -1309,6 +1520,7 @@
+ 	Glow Width	광선 너비
+ 	Go Back	뒤로
+ 	Go Forward	앞으로
++	Go to Conflict	충돌로 이동
+ 	Go to Gap	빈 구간으로 이동
+ 	Go to In	시작 표시로 이동
+ 	Go to In (Shift+I)	시작으로 이동(Shift+I)
+@@ -1348,6 +1560,7 @@
+ 	Gradient Wipe	그레이디언트 와이프
+ 	Gradient Wipe (Legacy)	그레이디언트 와이프(레거시)
+ 	Grain Size	그레인 크기
++	Graphic	그래픽
+ 	Graphic Equalizer (10 Bands)	그래픽 이퀄라이저(10밴드)
+ 	Graphic Equalizer (20 Bands)	그래픽 이퀄라이저(20밴드)
+ 	Graphic Equalizer (30 Bands)	그래픽 이퀄라이저(30밴드)
+@@ -1355,6 +1568,9 @@
+ 	Graphics problem: switched to software compositing	그래픽 문제: 소프트웨어 합성으로 전환됨
+ 	Graphics text search arrives with M10.1–M10.2	그래픽 텍스트 검색은 M10.1–M10.2에서 제공
+ 	Graphics…	그래픽…
++	Gray	회색
++	gray, grey	회색, 그레이
++	grayscale, greyscale	회색조, 흑백
+ 	Green	초록
+ 	Green Blurriness	녹색 흐림
+ 	Green Curve	녹색 커브
+@@ -1375,7 +1591,9 @@
+ 	Guide Templates	안내선 템플릿
+ 	Guides	안내선
+ 	GuitarSuite	GuitarSuite
++	Gutter	간격
+ 	H.264	H.264
++	H.264 (full size)	H.264(전체 크기)
+ 	H.264 1920×1080 for video sharing sites, VBR 1 pass, 16 Mbps	H.264 1920×1080 동영상 공유 사이트용, VBR 1패스, 16 Mbps
+ 	H.264 1920×1080, VBR 1 pass, 20 Mbps target, AAC 320 kbps	H.264 1920×1080, VBR 1패스, 목표 20 Mbps, AAC 320 kbps
+ 	H.264 1920×1080, VBR 2 pass, 18 Mbps	H.264 1920×1080, VBR 2패스, 18 Mbps
+@@ -1386,6 +1604,8 @@
+ 	H.264 at the sequence's frame size and rate; 0.05 bits per pixel	H.264, 시퀀스 프레임 크기·속도, 픽셀당 0.05비트
+ 	H.264 at the sequence's frame size and rate; 0.1 bits per pixel	H.264, 시퀀스 프레임 크기·속도, 픽셀당 0.1비트
+ 	H.264 at the sequence's frame size and rate; bitrate adapts to the frame size (0.2 bits per pixel)	H.264, 시퀀스 프레임 크기·속도, 비트 전송률은 프레임 크기에 맞춤(픽셀당 0.2비트)
++	H.264, ¼ size	H.264, ¼ 크기
++	H.264, ½ size	H.264, ½ 크기
+ 	H.265 (HEVC)	H.265 (HEVC)
+ 	Half Saturation	채도 절반
+ 	Hand Tool	손 도구
+@@ -1397,6 +1617,7 @@
+ 	Hard Mix	하드 혼합
+ 	Hard Mono	강한 흑백
+ 	Hard Sun	강한 햇빛
++	Hardness:	경도:
+ 	Hardware (AV1 has no software encoder)	하드웨어 (AV1은 소프트웨어 인코더 없음)
+ 	Hardware (H.265 has no software encoder)	하드웨어 (H.265는 소프트웨어 인코더 없음)
+ 	Hardware decoding	하드웨어 디코딩
+@@ -1418,6 +1639,7 @@
+ 	Hexagon	육각형
+ 	Hide All Caption Tracks	모든 자막 트랙 숨기기
+ 	Hide Back Face	뒷면 숨기기
++	Hide bar	막대 숨기기
+ 	High	높음
+ 	High contrast with held highlights and deep shadows	밝은 영역은 유지하고 그림자는 깊은 고대비
+ 	High Cutoff	고역 차단
+@@ -1446,10 +1668,13 @@
+ 	Hindi digits	힌디어 숫자
+ 	Histogram	히스토그램
+ 	History	작업 내역
++	History Brush Source	작업 내역 브러시 소스
+ 	HLS Vectorscope + Histogram	HLS 벡터스코프 + 히스토그램
+ 	Hold	홀드
++	Hold delay (seconds):	길게 누르기 지연 시간(초):
+ 	Hold Filters	필터 고정
+ 	Hold On	고정 위치
++	Hold Shortcuts	길게 누르기 단축키
+ 	Home	홈
+ 	Horizontal	가로
+ 	horizontal	가로
+@@ -1472,9 +1697,11 @@
+ 	Hue vs Hue	색조 대 색조
+ 	Hue vs Luma	색조 대 휘도
+ 	Hue vs Sat	색조 대 채도
++	Hyphens	하이픈
+ 	I/O Buffer Size	I/O 버퍼 크기
+ 	Icon	아이콘
+ 	Icon View	아이콘 보기
++	If you have the font file, add it with Add Font… at the end of this list.	글꼴 파일이 있으면 이 목록 끝의 글꼴 추가…로 추가하세요.
+ 	Ignore Alpha	알파 무시
+ 	Ignore Audio	오디오 무시
+ 	Ignore Hours	시간 무시
+@@ -1484,24 +1711,32 @@
+ 	Image Control	이미지 컨트롤
+ 	Image Overlay	이미지 오버레이
+ 	Image Sequence	이미지 시퀀스
++	image, picture, photo, img, bitmap	이미지, 그림, 사진, 비트맵
+ 	Immersive Video	몰입형 비디오
+ 	Import	가져오기
+ 	Import a preset file…	사전 설정 파일 가져오기…
+ 	Import as Image Sequence	이미지 시퀀스로 가져오기
++	Import as New Set	새 세트로 가져오기
+ 	Import captions file…	자막 파일 가져오기…
+ 	Import Captions…	자막 파일 가져오기…
++	Import Demo Footage	데모 푸티지 가져오기
+ 	Import From	가져오기 위치
+ 	Import from Media Browser	미디어 브라우저에서 가져오기
+ 	Import Image Sequence…	이미지 시퀀스 가져오기…
++	Import LUT	LUT 가져오기
+ 	Import numbered stills as image sequences	번호가 매겨진 스틸을 이미지 시퀀스로 가져오기
+ 	Import Presets…	사전 설정 가져오기…
++	Import “{set}”	“{set}” 가져오기
+ 	Import: no file chosen (agents: export.presets.import {path})	가져오기: 선택한 파일 없음(에이전트: export.presets.import {path})
+ 	Import: no file chosen (agents: shortcuts.import {path})	가져오기: 선택한 파일 없음(에이전트: shortcuts.import {path})
++	Imported	가져옴
++	Imported as “{set}”	“{set}” 이름으로 가져옴
+ 	Imported “{name}”	“{name}” 가져옴
+ 	Import…	가져오기…
+ 	Impulse	임펄스
+ 	In	시작
+ 	in	시작
++	in a context that is not imported	가져오지 않는 적용 위치에 있음
+ 	In a Room	방 안
+ 	In Point	시작 표시(In)
+ 	In Points	시작 표시
+@@ -1509,6 +1744,8 @@
+ 	In the project	프로젝트에
+ 	In/Out Duration	시작/끝 지속 시간
+ 	In: {name}	시작: {name}
++	Inches	인치
++	Include	포함
+ 	Previous: {name}	이전: {name}
+ 	Next: {name}	다음: {name}
+ 	Slip: {offset} frame	슬립: {offset}프레임
+@@ -1529,6 +1766,7 @@
+ 	Increase Leading by One Unit	행간 1단위 늘리기
+ 	Increase Video Tracks Height	비디오 트랙 높이 늘리기
+ 	Indeterminate Media Timebase	불확정 미디어 타임베이스
++	Indigo	남색
+ 	Info	정보
+ 	Ingest	수집
+ 	Ingest Settings	수집 설정
+@@ -1544,12 +1782,15 @@
+ 	Insert and overwrite sequences as nests or individual clips	시퀀스를 중첩 또는 개별 클립으로 삽입 및 덮어쓰기
+ 	Insert Edit	삽입 편집
+ 	Insert Frame Hold Segment	프레임 고정 세그먼트 삽입
++	Insert Script Line	스크립트 줄 삽입
+ 	Inset	인셋
+ 	Inside	내부
+ 	Inside Color	내부 색상
+ 	Install Motion Graphics Template (.fcgt)	모션 그래픽 템플릿 설치(.fcgt)
+ 	Install Motion Graphics Template…	모션 그래픽 템플릿 설치…
++	Installed	설치됨
+ 	Install…	설치…
++	INT. CUTTING ROOM - DAY	실내. 편집실 - 낮
+ 	Intensity	강도
+ 	Inter	Inter
+ 	Interface Language	인터페이스 언어
+@@ -1560,7 +1801,9 @@
+ 	Interpret Footage	푸티지 해석
+ 	Interpret Footage…	푸티지 해석…
+ 	Intersect	교차
++	Interview	인터뷰
+ 	Intro Duration	인트로 길이
++	Invalid guide layout	안내선 레이아웃이 올바르지 않습니다
+ 	Inverse Falloff	역 감쇠
+ 	Invert	반전
+ 	Invert Alpha	알파 반전
+@@ -1580,6 +1823,7 @@
+ 	Iris Shape	아이리스 모양
+ 	Italian	이탈리아어
+ 	Japanese	일본어
++	Join Script Lines	스크립트 줄 합치기
+ 	Monospace	고정폭
+ 	Join Through Edits	통과 편집 결합
+ 	JPEG	JPEG
+@@ -1588,17 +1832,25 @@
+ 	Justify	양쪽 정렬
+ 	Kaleidoscope	만화경
+ 	Keep a recovery copy of unsaved changes	저장 안 된 변경 사항의 복구본 유지
++	Keep Both	둘 다 유지
+ 	Keep:	유지:
+ 	Kerning	커닝
+ 	Key	키
++	key code {n} is not known	알 수 없는 키 코드 {n}
+ 	Key Color	키 색상
+ 	Key Frame Distance	키프레임 간격
++	key sequences are not supported	키를 차례로 누르는 단축키는 지원하지 않습니다
+ 	Key:	키:
++	Key: {key}	키: {key}
++	Keyboard	키보드
+ 	Keyboard Shortcuts	키보드 단축키
++	Keyboard Shortcuts (JSON)	키보드 단축키(JSON)
+ 	Keyboard Shortcuts…	키보드 단축키…
+ 	Keyboard: US	키보드: 미국
+ 	Keyboard: US (macOS)	키보드: 미국(macOS)
++	Keyframe Interpolation	키프레임 보간
+ 	Keying	키잉
++	Keys	키
+ 	Korean	한국어
+ 	Label	레이블
+ 	Label Color Presets	레이블 색상 사전 설정
+@@ -1609,6 +1861,7 @@
+ 	Labels…	레이블…
+ 	Language	언어
+ 	Language:	언어:
++	Large	크게
+ 	Large blocks resolving to the picture over the first second	처음 1초 동안 큰 블록이 화면으로 선명해짐
+ 	Large centred title, accent rule and subtitle.	큰 가운데 제목, 강조선, 부제목.
+ 	Large Hall	대형 홀
+@@ -1618,21 +1871,25 @@
+ 	Last auto-save {a}	마지막 자동 저장 {a}
+ 	Last auto-save {a} · last recovery copy {j}	마지막 자동 저장 {a} · 마지막 복구 사본 {j}
+ 	Last commit	마지막 커밋
++	Last Opened	마지막으로 연 날짜
+ 	Last recovery copy {j}	마지막 복구 사본 {j}
+ 	Latch	래치
+ 	Lavender	라벤더
++	Layer Count	레이어 수
+ 	Layer Name	레이어 이름
+ 	Layers	레이어
+ 	Layout:	레이아웃:
+ 	Leading	행간
+ 	Learning	학습
+ 	Leave Color	색상 유지
++	Leave empty for automatic size	자동 크기로 하려면 비워 두세요
+ 	Left	왼쪽
+ 	Left - Left	왼쪽 - 왼쪽
+ 	Left - Right	왼쪽 - 오른쪽
+ 	Left Align Text	텍스트 왼쪽 정렬
+ 	Left align text	텍스트 왼쪽 정렬
+ 	Left channel to device output	왼쪽 채널을 장치 출력으로
++	Left edge	왼쪽 가장자리
+ 	Left to Right	왼쪽에서 오른쪽
+ 	Left to right	왼쪽에서 오른쪽
+ 	Legacy	레거시
+@@ -1642,6 +1899,7 @@
+ 	Lens Distortion	렌즈 왜곡
+ 	Lens Flare	렌즈 플레어
+ 	Lens Type	렌즈 유형
++	Letters	글자
+ 	Level	레벨
+ 	Level 1	레벨 1
+ 	Level 2	레벨 2
+@@ -1653,6 +1911,7 @@
+ 	Lift (;)	구간 삭제 (간격 유지) (;)
+ 	Lift selected text	선택한 텍스트 구간 삭제 (간격 유지)
+ 	Lift Shadows	섀도 올리기
++	Lift Text	텍스트 구간 삭제 (간격 유지)
+ 	Lifted blacks, softer contrast, muted colour	검정 레벨을 높이고 대비를 부드럽게, 색은 차분하게
+ 	Ligatures	합자
+ 	Light	밝게
+@@ -1675,11 +1934,14 @@
+ 	Lightning	번개
+ 	Lights & Blurs	조명 및 흐림
+ 	Lights & Glows	조명 및 글로우
++	Lime	라임
+ 	Limiter	리미터
+ 	Limiter Release	리미터 릴리스
+ 	Limiter Threshold	리미터 임계값
++	Line	선
+ 	Line delta	줄 변화량
+ 	Line Thickness	선 두께
++	line {n}	{n}번째 줄
+ 	Linear	선형
+ 	Linear Burn	선형 번
+ 	Linear Dodge (Add)	선형 닷지(추가)
+@@ -1693,6 +1955,8 @@
+ 	Lines +/−	줄 +/−
+ 	Lines added	추가된 줄
+ 	Lines deleted	삭제된 줄
++	Lines/Centimetre	선/센티미터
++	Lines/Inch	선/인치
+ 	Link	연결
+ 	Link Channels	채널 연결
+ 	Link Media	미디어 연결
+@@ -1700,6 +1964,7 @@
+ 	Link to Media	미디어에 연결
+ 	Linked Selection	연결된 선택
+ 	Linked {n} clip(s)	클립 {n}개 연결됨
++	Links	링크
+ 	Liquid Distortion	액체 왜곡
+ 	List	목록
+ 	List View	목록 보기
+@@ -1718,6 +1983,7 @@
+ 	Look	룩
+ 	Look LUT	룩 LUT
+ 	Look-Ahead Time	예측 시간
++	Looking for files…	파일을 찾는 중…
+ 	Loop	반복
+ 	Loop marked range	표시 범위 반복
+ 	Looping GIF, 640×360 at 15 fps	반복 GIF, 640×360, 15 fps
+@@ -1778,10 +2044,13 @@
+ 	Manage Guides	안내선 관리
+ 	Manage Guides…	안내선 관리…
+ 	Manage Saved View Presets	저장된 보기 사전 설정 관리
++	Managed by the launch options (--control).	실행 옵션(--control)으로 관리됩니다.
+ 	Mango	망고
+ 	Map Black To	검정 매핑 대상
+ 	Map White To	흰색 매핑 대상
+ 	Maps full-range levels into 16–235 (video range) with a luma curve	전체 범위 레벨을 루마 커브로 16–235(비디오 범위)에 매핑
++	Margin	여백
++	Mark	시작/끝 표시
+ 	Mark Clip	클립 표시
+ 	Mark In	시작 표시
+ 	Mark In (Hover Scrub)	시작 표시(호버 스크럽)
+@@ -1791,6 +2060,7 @@
+ 	Mark Out (O)	끝 표시(O)
+ 	Mark Selection	선택 영역 표시
+ 	Mark Split	분할 표시
++	Mark Transcript Selection	대본 선택 영역 표시
+ 	Marker	마커
+ 	Markers	마커
+ 	Mask Only	마스크만
+@@ -1800,6 +2070,7 @@
+ 	Master volume: use the Audio Track Mixer	마스터 볼륨: 오디오 트랙 믹서 사용
+ 	Master · {name}	마스터 · {name}
+ 	Mastering	마스터링
++	Match Case	대/소문자 구분
+ 	Match file properties:	일치시킬 파일 속성:
+ 	Match Frame	프레임 일치
+ 	Match frame sets in point	프레임 일치 시 시작 표시 설정
+@@ -1811,6 +2082,7 @@
+ 	Match Source – Adaptive Medium Bitrate	소스와 일치 – 적응형 중간 비트 전송률
+ 	Match {n} of {total}	{total}개 중 {n}번째 일치
+ 	Match:	일치:
++	Matched without change	변경 없이 일치
+ 	Matches	일치
+ 	Matches each of the {n} clips on its own.	클립 {n}개를 각각 개별 일치시킵니다.
+ 	Matte	매트
+@@ -1832,6 +2104,8 @@
+ 	Maximum Render Quality	최대 렌더 품질
+ 	Maximum Scale	최대 비율
+ 	MB	MB
++	Measurement Scale	측정 축척
++	Measuring loudness	라우드니스 측정 중
+ 	Media	미디어
+ 	Media Analysis	미디어 분석
+ 	Media Analysis & Transcription	미디어 분석 및 전사
+@@ -1863,6 +2137,7 @@
+ 	Median	중앙값
+ 	Media…	미디어…
+ 	Medium	중간
++	Medium (default)	중간(기본값)
+ 	Medium Room	중형 룸
+ 	Memory	메모리
+ 	Memory…	메모리…
+@@ -1870,6 +2145,7 @@
+ 	Merge Clips	클립 병합
+ 	Merge Clips…	클립 병합…
+ 	Merge selected captions	선택한 자막 병합
++	Merged Clip	병합 클립
+ 	Merged clip created	병합 클립 생성됨
+ 	Merged PRs	병합된 PR
+ 	Metadata	메타데이터
+@@ -1879,6 +2155,7 @@
+ 	Meter Input(s) Only	입력만 미터 표시
+ 	Method	방법
+ 	Method:	방법:
++	Metres	미터
+ 	Metrics Kerning	메트릭 커닝
+ 	Mid	중간
+ 	Mid Point	중간점
+@@ -1888,6 +2165,7 @@
+ 	Midtone Red Balance	중간 톤 빨강 균형
+ 	Midtones	중간 톤
+ 	Midtones Lightness	중간 톤 밝기
++	Millimetres	밀리미터
+ 	Milliseconds	밀리초
+ 	milliseconds	밀리초
+ 	Minimize All Tracks	모든 트랙 최소화
+@@ -1895,11 +2173,14 @@
+ 	Minimum time	최소 시간
+ 	Minimum time interval thinning	최소 시간 간격 줄이기
+ 	Minor Radius	단반경
++	Mint	민트
+ 	minute(s)	분
++	Minutes	분
+ 	Mirror	미러
+ 	Mirror Alternate	교대 미러
+ 	Missing	없음
+ 	Missing font replacement	누락된 글꼴 대체
++	Missing Fonts	없는 글꼴
+ 	MIT OR Apache-2.0. Font: Inter (SIL OFL 1.1).	MIT 또는 Apache-2.0. 글꼴: Inter(SIL OFL 1.1).
+ 	Miter join	마이터 연결
+ 	Miter limit	마이터 한계
+@@ -1911,11 +2192,16 @@
+ 	Model	모델
+ 	Models	모델
+ 	Modern High Gain	모던 하이 게인
++	modifier code {n} is not known	알 수 없는 보조키 코드 {n}
+ 	Modifier held / selected	보조키 누름/선택됨
++	Modifier on	보조키 켜짐
++	modifier {key} given twice	보조키 {key} 중복
+ 	Modifiers	보조키
+ 	Modify	수정
++	Modify Audio Channels	오디오 채널 수정
+ 	Modify Clip: Audio Channels	클립 수정: 오디오 채널
+ 	Modify Clip: Timecode	클립 수정: 타임코드
++	Modify Timecode	타임코드 수정
+ 	Modulation	변조
+ 	Modulation Rate	변조 속도
+ 	Mono	모노
+@@ -1925,8 +2211,10 @@
+ 	Monochrome toned warm brown	따뜻한 갈색 톤 단색
+ 	Monoscopic	모노스코픽
+ 	Monospace only	고정폭만
++	Month	월
+ 	More colour in the less saturated areas	채도 낮은 영역에 색상 추가
+ 	More presets…	사전 설정 더 보기…
++	more than one command fits	맞는 명령이 둘 이상 있음
+ 	More transport controls	전송 컨트롤 더 보기
+ 	Face Morph	얼굴 모프
+ 	Mosaic	모자이크
+@@ -1938,12 +2226,21 @@
+ 	Motion Graphics Template…	모션 그래픽 템플릿…
+ 	Motion Preset	모션 사전 설정
+ 	Motion Tween	모션 트윈
++	Mouse	마우스
+ 	Move	이동
++	Move (Insert)	이동(삽입)
+ 	Move All Audio Targets Down	모든 오디오 대상 아래로 이동
+ 	Move All Audio Targets Up	모든 오디오 대상 위로 이동
+ 	Move All Video Targets Down	모든 비디오 대상 아래로 이동
+ 	Move All Video Targets Up	모든 비디오 대상 위로 이동
++	Move Captions	자막 이동
++	Move Clip Cards	클립 카드 이동
+ 	Move clips to the lowest track possible	클립을 가능한 가장 낮은 트랙으로 이동
++	Move Mask	마스크 이동
++	Move Mask Vertex	마스크 점 이동
++	Move Script Mark	스크립트 표시 이동
++	Move Script Setup	스크립트 셋업 이동
++	Move Script Thumbnail	스크립트 썸네일 이동
+ 	Move Selection Down	선택 영역 아래로 이동
+ 	Move Selection End	선택 영역 끝으로 이동
+ 	Move Selection Home	선택 영역 처음으로 이동
+@@ -1953,6 +2250,8 @@
+ 	Move Selection Right	선택 영역 오른쪽으로 이동
+ 	Move Selection Up	선택 영역 위로 이동
+ 	Move source clips to Processed Clips bin	소스 클립을 처리된 클립 빈으로 이동
++	Move to Bin	빈으로 이동
++	Move Track Keyframe	트랙 키프레임 이동
+ 	Movie	동영상
+ 	Movie (audio and video)	동영상(오디오 및 비디오)
+ 	Movies, audio and stills from disk	디스크의 동영상, 오디오, 스틸 이미지
+@@ -1966,6 +2265,7 @@
+ 	Multi-Camera Record On/Off (0)	멀티 카메라 녹화 켬/끔(0)
+ 	Multi-Camera Record On/Off Toggle	멀티 카메라 녹화 켜기/끄기
+ 	Multi-Camera Selection Top Down	멀티 카메라 위에서 아래로 선택
++	Multi-Camera Source Sequence	멀티 카메라 소스 시퀀스
+ 	Multi-camera source sequence with {n} camera(s)	카메라 {n}대 멀티 카메라 소스 시퀀스
+ 	Multi-Camera View	멀티 카메라 보기
+ 	Multiband Compressor	멀티밴드 컴프레서
+@@ -1999,6 +2299,10 @@
+ 	Name Size	이름 크기
+ 	Name:	이름:
+ 	Narrow	좁게
++	Natural voice (grade C+).	자연스러운 음성(등급 C+).
++	Natural voice, deep (grade C+).	자연스럽고 깊은 음성(등급 C+).
++	Natural voice, lively (grade C+).	자연스럽고 활기찬 음성(등급 C+).
++	Natural voice, warm (model card grade A).	자연스럽고 따뜻한 음성(모델 카드 등급 A).
+ 	Navigate to End of Segment	세그먼트 끝으로 이동
+ 	Navigate to Next Line	다음 줄로 이동
+ 	Navigate to Next Word	다음 단어로 이동
+@@ -2008,18 +2312,24 @@
+ 	Navigation	탐색
+ 	Neon Color	네온 색상
+ 	Neon Wipe	네온 닦아내기
++	Nest	중첩
+ 	Nested Sequence Name	중첩 시퀀스 이름
+ 	Nest…	중첩…
+ 	Network	네트워크
+ 	Neutral Mono	중립 흑백
+ 	New	새로 만들기
++	New Adjustment Layer	새 조정 레이어
+ 	New Bin	새 빈
+ 	New Bin From Selection	선택 항목으로 새 빈
+ 	New Color Matte	새 색상 매트
+ 	New Ellipse	새 타원
++	New Graphic	새 그래픽
++	New Guide Layout	새 안내선 레이아웃
+ 	New Item	새 항목
+ 	New Layer	새 레이어
++	New Layer from File	파일에서 새 레이어 만들기
+ 	New Media Browser Panel	새 미디어 브라우저 패널
++	New Narration	새 내레이션
+ 	New Offline File	새 오프라인 파일
+ 	New Project Panel	새 프로젝트 패널
+ 	New Project Shortcut	새 프로젝트 바로 가기
+@@ -2027,11 +2337,15 @@
+ 	New Search Bin	새 검색 빈
+ 	New Sequence	새 시퀀스
+ 	New Sequence From Clip	클립에서 새 시퀀스
++	New Set…	새 세트…
++	New shortcut:	새 단축키:
++	New shortcut: {chord}	새 단축키: {chord}
+ 	New Submix	새 서브믹스
+ 	New Text	새 텍스트
+ 	New Text Layer	새 텍스트 레이어
+ 	New Workspace	새 작업 영역
+ 	New {format} track	새 {format} 트랙
++	New…	새로 만들기…
+ 	Next Appearance Mode	다음 모양 모드
+ 	Next in Sequence	시퀀스의 다음 항목
+ 	Next in Track	트랙의 다음 항목
+@@ -2046,23 +2360,34 @@
+ 	No candidates yet — Search a folder or Locate the file.	후보 없음 — 폴더를 검색하거나 파일을 찾으세요.
+ 	No captions on this track. Press + to add one at the playhead.	이 트랙에 자막 없음. +를 눌러 재생 헤드에 추가합니다.
+ 	no Chinese font is installed on this system; the interface stays in English	중국어 글꼴이 설치되어 있지 않아 인터페이스가 영어로 유지됩니다
++	no command has this name	이 이름의 명령이 없음
++	No commands in this category yet	이 범주에는 아직 명령이 없습니다
+ 	no Korean font is installed on this system; the interface stays in English	한국어 글꼴이 설치되어 있지 않아 인터페이스가 영어로 유지됩니다
+ 	No contributor data was built into this copy.	이 사본에 기여자 데이터가 포함되지 않았습니다.
+ 	No effects	효과 없음
++	No equivalent	해당 항목 없음
+ 	No events.	이벤트 없음
+ 	No export preset named `{name}`	`{name}` 내보내기 사전 설정 없음
+ 	No Fields (Progressive Scan)	필드 없음 (프로그레시브 스캔)
++	No file dialog can open: {cause}. Install xdg-desktop-portal with a backend (xdg-desktop-portal-gtk, -kde or -gnome) and libdbus, or zenity. Meanwhile, drop a file onto the window or paste a copied image.	파일 대화상자를 열 수 없습니다: {cause}. xdg-desktop-portal과 백엔드(xdg-desktop-portal-gtk, -kde, -gnome 중 하나), libdbus를 설치하거나 zenity를 설치하세요. 그전에는 파일을 창에 끌어다 놓거나 복사한 이미지를 붙여넣으세요.
++	No files	파일 없음
++	No findings	발견된 항목 없음
+ 	no GPU adapter: the CPU compositor is used	GPU 어댑터 없음: CPU 합성기 사용
++	No Indic preset	인도계 문자 사전 설정 없음
++	No items to show.	표시할 항목이 없습니다.
+ 	no Japanese font is installed on this system; the interface stays in English	일본어 글꼴이 설치되어 있지 않아 인터페이스가 영어로 유지됩니다
+ 	No markers. Press M to add one.	마커 없음. M을 눌러 추가합니다.
+ 	No matching captions.	일치하는 자막 없음.
+ 	No matching commands	일치하는 명령 없음
+ 	No model credits were built into this copy.	이 사본에 모델 크레딧이 포함되지 않았습니다.
++	No modifier	보조키 없음
+ 	No Motion	모션 없음
+ 	No multi-camera clip at the playhead	재생 헤드에 멀티 카메라 클립 없음
++	No pages	페이지 없음
+ 	No plugins are installed. Changes will take effect the next time you start Filmvisor.	설치된 플러그인이 없습니다. 변경 사항은 Filmvisor를 다음에 시작할 때 적용됩니다.
+ 	No saved guide templates.	저장된 안내선 템플릿 없음.
+ 	No Scroll	스크롤 없음
++	No sheets	용지 없음
+ 	No templates match.	일치하는 템플릿 없음.
+ 	Noise	노이즈
+ 	Noise & Grain	노이즈 및 그레인
+@@ -2078,11 +2403,17 @@
+ 	Normalize Mix Track	믹스 트랙 노멀라이즈
+ 	Normalize Mix Track to:	믹스 트랙 노멀라이즈 기준:
+ 	Normalize Mix Track…	믹스 트랙 정규화…
++	Not assigned	지정 안 됨
+ 	not available in this session	이 세션에서 사용할 수 없음
++	Not changed	변경 안 됨
++	Not matched	일치하지 않음
+ 	Not matched yet	아직 일치 안 됨
+ 	Not Now	나중에
++	Not read	읽지 않음
+ 	Not supported by Filmvisor's encoders yet	Filmvisor 인코더에서 아직 지원 안 됨
+ 	Not supported in Filmvisor yet	Filmvisor에서 아직 지원되지 않음
++	Not supported in this version: choose another format.	이 버전에서는 지원하지 않습니다. 다른 형식을 선택하세요.
++	Not used by any command	어떤 명령에서도 쓰지 않음
+ 	Notch 1	노치 1
+ 	Notch 2	노치 2
+ 	Notch 3	노치 3
+@@ -2094,6 +2425,10 @@
+ 	Notes for this project: to-dos, instructions, frame numbers… Saved with the project.	이 프로젝트의 메모: 할 일, 지침, 프레임 번호… 프로젝트와 함께 저장됩니다.
+ 	Nothing found with that name.	해당 이름을 찾을 수 없습니다.
+ 	Nothing is assigned to this key	이 키에 할당된 항목 없음
++	Nothing uses this key	이 키를 쓰는 명령이 없습니다
++	Now used by {command}	지금은 {command}에서 사용
++	Now used by {label}	지금은 {label}에서 사용
++	Nudge	조금 이동
+ 	Nudge Clip Selection Down	클립 선택 아래로 조금 이동
+ 	Nudge Clip Selection Left Five Frames	클립 선택 왼쪽으로 5프레임 이동
+ 	Nudge Clip Selection Left One Frame	클립 선택 왼쪽으로 1프레임 이동
+@@ -2112,6 +2447,7 @@
+ 	Nudge Volume +3dB	볼륨 +3dB
+ 	Nudge Volume -1dB	볼륨 -1dB
+ 	Nudge Volume -3dB	볼륨 -3dB
++	Number	숫자
+ 	Number of Audio Clips:	오디오 클립 수:
+ 	Number of Channels:	채널 수:
+ 	Number Of Echoes	에코 수
+@@ -2123,6 +2459,7 @@
+ 	Numbered PNG stills at the sequence's frame size	시퀀스 프레임 크기의 번호 매긴 PNG 스틸
+ 	Numbered Targa stills (24-bit, uncompressed)	번호 매긴 Targa 스틸 (24비트, 무압축)
+ 	Numbered TIFF stills (RGB, 8-bit)	번호 매긴 TIFF 스틸 (RGB, 8비트)
++	numeric keypad key read as main key	숫자 키패드 키를 기본 키로 읽음
+ 	Obsolete	사용 안 함
+ 	Octagon	팔각형
+ 	Off	끔
+@@ -2142,10 +2479,15 @@
+ 	Omni	무지향
+ 	On	켬
+ 	On Original Image	원본 이미지에
++	On toolbar	도구 모음에 있음
+ 	On Transparent	투명 위에
++	Online	온라인
++	only a command of the other kind fits (tool or menu command)	다른 종류의 명령만 맞음(도구 또는 메뉴 명령)
+ 	Opacity	불투명도
+ 	Opacity 0 → 100 % over the first second	첫 1초 동안 불투명도 0 → 100 %
+ 	Opacity 100 → 0 % over the last second	마지막 1초 동안 불투명도 100 → 0 %
++	opacity, transparency	불투명도, 투명도
++	Opacity:	불투명도:
+ 	Open	열기
+ 	Open a sequence to export	내보낼 시퀀스를 여세요
+ 	Open a sequence to see its transcript	기록을 보려면 시퀀스를 여세요
+@@ -2166,18 +2508,22 @@
+ 	Open new tab	새 탭 열기
+ 	Open Project…	프로젝트 열기…
+ 	Open Search	검색 열기
++	Open {app}	{app} 열기
+ 	Opened {url}	{url} 열림
+ 	OpenEXR	OpenEXR
+ 	OpenEXR Sequence	OpenEXR 시퀀스
+ 	Opens up the shadows	그림자를 밝힙니다
+ 	OpenTimelineIO…	OpenTimelineIO…
+ 	OpenType	OpenType
++	Open…	열기…
+ 	Optical Flow	광학 흐름
+ 	Options	옵션
++	Orange	주황
+ 	Order	순서
+ 	Ordering:	정렬:
+ 	Orientation	방향
+ 	Orientation:	방향:
++	Other	기타
+ 	Out	끝
+ 	out	끝
+ 	Out Point	끝 표시(Out)
+@@ -2185,6 +2531,7 @@
+ 	Out: {name}	끝: {name}
+ 	Outer	바깥쪽
+ 	Outgoing	나가는
++	Outline edges	윤곽선
+ 	Output	출력
+ 	Output Gain	출력 게인
+ 	Output Mapping	출력 매핑
+@@ -2203,6 +2550,7 @@
+ 	Page Scroll	페이지 스크롤
+ 	Page Turn	페이지 넘기기
+ 	Page {page} of {pages}	{page}/{pages} 페이지
++	Page {p} of {n}	{n}페이지 중 {p}페이지
+ 	Paint Bucket	페인트 버킷
+ 	Paint On Black	검정 위에 페인트
+ 	Paint On Original Image	원본 이미지에 페인트
+@@ -2214,6 +2562,7 @@
+ 	Pan (Y Axis)	팬(Y축)
+ 	Pan / balance (drag; double-click: centre)	팬/밸런스(드래그, 더블클릭: 중앙)
+ 	Panel	패널
++	Panel or context	패널 또는 적용 위치
+ 	Panel shortcuts override application shortcuts while that panel has focus	패널 단축키는 해당 패널 포커스 시 응용 프로그램 단축키보다 우선
+ 	Panel Wipe	패널 닦아내기
+ 	Panels	패널
+@@ -2229,7 +2578,12 @@
+ 	Paste	붙여넣기
+ 	Paste Attributes	속성 붙여넣기
+ 	Paste Attributes…	특성 붙여넣기…
++	Paste Captions	자막 붙여넣기
+ 	Paste Insert	삽입 붙여넣기
++	Paste Insert Captions	자막 삽입 붙여넣기
++	Paste Media	미디어 붙여넣기
++	Paste Script Section	스크립트 구간 붙여넣기
++	Paste Script Text	스크립트 텍스트 붙여넣기
+ 	Path	패스
+ 	Path Points	패스 점
+ 	Path: {path}	경로: {path}
+@@ -2241,6 +2595,7 @@
+ 	Pedestal	페데스탈
+ 	Pen Tool	펜 도구
+ 	Pentagon	오각형
++	Per Inch	인치당
+ 	Per line	줄마다
+ 	Percent Blur	흐림 비율
+ 	Perspective	원근
+@@ -2251,18 +2606,32 @@
+ 	Phosphor Color	형광체 색상
+ 	Photocopy	복사본
+ 	Photocopy Color	복사본 색상
++	Picas	파이카
++	Pick a date	날짜 선택
++	Pick by	선택 기준
++	Picture part	그림 영역
+ 	Picture-in-picture: 35 % scale in the upper right	화면 속 화면: 오른쪽 위에 35 % 비율
+ 	Pillow	필로우
+ 	Pin All	모두 고정
++	Pin bar position	막대 위치 고정
++	Pin Folder…	폴더 고정…
+ 	Pin Horizontal	가로 고정
+ 	Pin Light	핀 라이트
++	Pin the folders you open often.	자주 여는 폴더를 고정하세요.
+ 	Pin To	고정 대상
+ 	Pin Vertical	세로 고정
++	Pink	분홍
+ 	Pinned Edges	고정된 가장자리
++	Pinned folder	고정한 폴더
++	Pinned Folders	고정한 폴더
+ 	Pinning	고정
+ 	PiP 35% Upper Right	PiP 35% 오른쪽 위
+ 	Pitch Shifter	피치 시프터
+ 	Pixel Aspect Ratio:	픽셀 종횡비:
++	Pixels/Centimetre	픽셀/센티미터
++	Pixels/Inch	픽셀/인치
++	Place Clip	클립 배치
++	Place Clips	클립 배치
+ 	Place files dropped onto the Timeline directly on the Timeline	타임라인에 놓은 파일을 타임라인에 바로 배치
+ 	Placement	배치
+ 	Placement:	배치:
+@@ -2338,6 +2707,7 @@
+ 	Pre-Fader	페이더 전
+ 	Pre-roll:	프리롤:
+ 	Preferences	설정
++	preferences, settings, prefs	환경설정, 설정
+ 	Prefix	접두사
+ 	Preroll	프리롤
+ 	Presence Lift	프레즌스 리프트
+@@ -2348,9 +2718,15 @@
+ 	Preset name	사전 설정 이름
+ 	Preset:	사전 설정:
+ 	Presets	사전 설정
++	Press a button…	단추를 누르세요…
++	Press a key without modifiers	보조키 없이 키를 누르세요
++	Press a shortcut briefly to run its regular assignment. Hold the shortcut to run its Hold assignment.	단축키를 짧게 누르면 원래 지정된 명령을 실행하고, 길게 누르면 길게 누르기에 지정된 명령을 실행합니다.
++	press keys	키를 누르세요
+ 	Preview	미리보기
+ 	Preview Area	미리 보기 영역
+ 	Preview File Format:	미리 보기 파일 형식:
++	Preview: page {p} of {n}	미리 보기: {n}페이지 중 {p}페이지
++	Preview: sheet {p} of {n}	미리 보기: {n}장 중 {p}장
+ 	Previous in Sequence	시퀀스의 이전 항목
+ 	Previous in Track	트랙의 이전 항목
+ 	Previous Multi-Camera Page	이전 멀티 카메라 페이지
+@@ -2364,6 +2740,7 @@
+ 	Progressive	프로그레시브
+ 	Project	프로젝트
+ 	Project Auto Save:	프로젝트 자동 저장:
++	Project item is missing	프로젝트 항목이 없습니다
+ 	Project Manager	프로젝트 관리자
+ 	Project Manager: writing {path}	프로젝트 관리자: {path} 쓰는 중
+ 	Project Manager…	프로젝트 관리자…
+@@ -2376,6 +2753,7 @@
+ 	Projection:	투영:
+ 	ProjectPanel	프로젝트 패널
+ 	Projects	프로젝트
++	Projects and Interchange	프로젝트 및 교환 파일
+ 	Project…	프로젝트…
+ 	Properties	속성
+ 	Protect Highlights	하이라이트 보호
+@@ -2415,31 +2793,42 @@
+ 	Radio Announcer	라디오 아나운서
+ 	Radio Voice	라디오 음성
+ 	Radius	반경
++	radius {radius}	반지름 {radius}
+ 	RAM reserved for other applications	다른 응용 프로그램용 예약 RAM
+ 	Ramp	램프
+ 	Ramp Shape	램프 모양
+ 	Random	무작위
+ 	Random Seed	무작위 시드
+ 	Range	범위
++	Rate Stretch	속도 조정
+ 	Rate Stretch Tool	속도 조정 도구
+ 	Ratio	비율
++	Raw files	RAW 파일
+ 	Ray	광선
+ 	Ray Color	광선 색상
+ 	Ray Length	광선 길이
+ 	Rays	광선
+ 	Rays Only	광선만
++	Razor	자르기
+ 	Razor Tool	자르기 도구
+ 	Read	읽기
++	Reading the folder…	폴더를 읽는 중…
+ 	Ready	준비됨
+ 	Real name	실명
++	Rebind Script Take	스크립트 테이크 다시 연결
+ 	Rec. 2100	Rec. 2100
+ 	Rec. 601	Rec. 601
+ 	Rec. 709	Rec. 709
+ 	Recent Directories	최근 디렉터리
++	Recent file	최근 파일
+ 	Recognize when different speakers are talking	화자 구분
+ 	Reconnect Full Resolution Media…	전체 해상도 미디어 다시 연결…
++	Reconstruct	재구성
+ 	Record	녹화
+ 	Record (voice-over on the record-enabled track)	녹음(녹음 활성 트랙에 내레이션)
++	Record a key	키 녹화
++	Record Multi-Camera	멀티 카메라 녹화
++	Record Voice-over	보이스오버 녹음
+ 	Recorded {n} multi-camera cut(s)	멀티 카메라 컷 {n}개 녹화됨
+ 	Recording voice-over…	보이스오버 녹음 중…
+ 	Recover	복구
+@@ -2459,6 +2848,7 @@
+ 	Red-Const	빨강-상수
+ 	Red-Green	빨강-초록
+ 	Red-Red	빨강-빨강
++	Redefine style by current selection	현재 선택 항목으로 스타일 재정의
+ 	Redo	다시 실행
+ 	Reduce Axis	축 줄이기
+ 	Reduce By	감소량
+@@ -2469,10 +2859,12 @@
+ 	Reference	참조
+ 	Reference  {tc}	참조  {tc}
+ 	Reference Monitor	참조 모니터
++	Reference point	기준점
+ 	Reference track:	기준 트랙:
+ 	Reference: next frame	참조: 다음 프레임
+ 	Reference: previous frame	참조: 이전 프레임
+ 	Refine	다듬기
++	reflect, flip	반사, 뒤집기, 반전
+ 	Reflected	반사
+ 	Reflection Angle	반사 각도
+ 	Reflection Center	반사 중심
+@@ -2489,6 +2881,8 @@
+ 	Release	릴리스
+ 	Release Time	해제 시간
+ 	Relief	부조
++	Relink Media	미디어 다시 연결
++	Relink Moved Media	옮겨진 미디어 다시 연결
+ 	Relink others automatically	나머지 자동 재연결
+ 	Remaining	남음
+ 	Remix	리믹스
+@@ -2508,12 +2902,20 @@
+ 	Remove from Favorites	즐겨찾기에서 제거
+ 	Remove from favorites	즐겨찾기에서 제거
+ 	Remove keyframe	키프레임 제거
++	Remove LUT	LUT 제거
+ 	Remove Media Cache Files	미디어 캐시 파일 제거
+ 	Remove Pauses	일시 정지 구간 제거
+ 	Remove Row	행 제거
+ 	Remove Send	전송 제거
++	Remove Speech Model	음성 모델 제거
++	Remove Track Effect	트랙 효과 제거
+ 	Remove Unused	사용하지 않는 항목 제거
++	Remove {chord} from {label}	{label}에서 {chord} 제거
++	Remove {name} from Recent	최근 항목에서 {name} 제거
++	remove, delete, erase, clear	제거, 삭제, 지우기, 없애기
+ 	Rename	이름 바꾸기
++	Rename Bin	빈 이름 바꾸기
++	Rename Speaker	화자 이름 바꾸기
+ 	Rename…	이름 바꾸기…
+ 	Render at Maximum Depth	최대 심도로 렌더
+ 	Render Audio	오디오 렌더
+@@ -2525,33 +2927,50 @@
+ 	Rendered preview	렌더된 미리 보기
+ 	Renderer:	렌더러:
+ 	Rendering:	렌더링:
++	Reorder Script Candle	테이크 선 순서 변경
+ 	Repair	복구
+ 	Repeat Edge Pixels	가장자리 픽셀 반복
+ 	Replace Color	색상 바꾸기
++	Replace Fonts	글꼴 바꾸기
+ 	Replace Fonts in Projects	프로젝트의 글꼴 바꾸기
+ 	Replace Fonts in Projects…	프로젝트 글꼴 바꾸기…
++	Replace Footage…	푸티지 바꾸기…
++	Replace With	바꿀 글꼴
+ 	Replace With Clip	클립으로 바꾸기
+ 	Replace With Clip From Source Monitor	소스 모니터의 클립으로 바꾸기
++	Replace {chord} for {label}	{label}의 {chord} 바꾸기
++	Replace {old} for {command} with {chord}, which is used by {label}	{command}: {old} 대신 {label}에서 쓰는 {chord} 지정
+ 	Replace:	바꾸기:
+ 	Replaced {n} font uses	글꼴 사용 {n}곳 바꿈
+ 	Replicate	복제
++	reserved by the system	시스템에서 쓰는 키
+ 	Reset	재설정
++	Reset All	모두 초기화
+ 	Reset All Parameters	모든 매개변수 재설정
++	Reset All…	모두 초기화…
++	Reset bar position	막대 위치 초기화
+ 	Reset Duration	지속 시간 재설정
+ 	Reset Effect	효과 재설정
+ 	Reset Parameter	매개변수 재설정
++	Reset Preferences	설정 초기화
+ 	Reset to Grid	격자로 재설정
+ 	Reset to Saved Layout	저장된 레이아웃으로 재설정
++	Reset View	보기 초기화
+ 	Reset…	재설정…
+ 	Resize floating panel	플로팅 패널 크기 조정
++	Resize Windows to Fit	창 크기를 맞춤
+ 	Responsive Design - Position	반응형 디자인 - 위치
+ 	Responsive Design - Time	반응형 디자인 - 시간
+ 	Restore	복원
+ 	Restore Arrangement	배열 복원
+ 	Restore Captions from Source Clip	소스 클립에서 자막 복원
++	Restore Defaults	기본값 복원
++	Restore every default shortcut in this set?	이 세트의 모든 기본 단축키를 복원할까요?
+ 	Restore Frame	프레임 복원
+ 	Restore open sequences when opening projects	프로젝트 열 때 열린 시퀀스 복원
+ 	Restore Original	원래대로 복원
++	Restore Sequence as Copy	시퀀스를 사본으로 복원
++	Restore the default for {label}	{label} 기본값 복원
+ 	Restore View Preset	보기 사전 설정 복원
+ 	Restore Workspace	작업 영역 복원
+ 	Restrict Trims To Subclip Boundaries	트림을 하위 클립 경계로 제한
+@@ -2575,6 +2994,7 @@
+ 	Reverse the order	순서 반대로
+ 	Revert	되돌리기
+ 	Revert Remix	리믹스 되돌리기
++	Revert Set	세트 되돌리기
+ 	Revert to the preset's colors and names	사전 설정의 색상과 이름으로 되돌리기
+ 	Review	검토
+ 	RGB	RGB
+@@ -2588,32 +3008,46 @@
+ 	Right Align Text	텍스트 오른쪽 정렬
+ 	Right align text	텍스트 오른쪽 정렬
+ 	Right channel to device output	오른쪽 채널을 장치 출력으로
++	Right edge	오른쪽 가장자리
+ 	Right to left	오른쪽에서 왼쪽
+ 	Ripple Delete	리플 삭제
++	Ripple Delete Captions	자막 리플 삭제
+ 	Ripple Delete Head Frame	앞 프레임 리플 삭제
+ 	Ripple Edit Tool	리플 편집 도구
+ 	Ripple Edit, Shifting Trailing Clips	리플 편집, 뒤 클립 이동
+ 	Ripple Sequence Markers	시퀀스 마커 리플
++	Ripple Trim	리플 트림
+ 	Ripple trim adds edits to keep both sides of trim in sync	리플 트림 시 편집점을 추가해 양쪽 동기화 유지
+ 	Ripple Trim In	시작 리플 트림
+ 	Ripple Trim Next Edit to Playhead	다음 편집점을 재생 헤드까지 리플 트림
+ 	Ripple Trim Out	끝 리플 트림
+ 	Ripple Trim Previous Edit to Playhead	이전 편집점을 재생 헤드까지 리플 트림
+ 	Role	직함
++	Roles	역할
+ 	Roll	롤
+ 	Roll (Z Axis)	롤(Z축)
+ 	Roll Edit	롤 편집
++	Roll/Crawl Options	롤/크롤 옵션
++	Rolling Edit	롤 편집
+ 	Rolling Edit Tool	롤 편집 도구
+ 	Room Size	공간 크기
+ 	Rose	로즈
++	Rotate	회전
++	Rotate all open document windows when using the Rotate View tool	보기 회전 도구를 쓸 때 열려 있는 모든 문서 창을 함께 회전합니다
++	Rotate All Windows	모든 창 회전
++	rotate, turn, spin	회전, 돌리기
+ 	Rotation	회전
+ 	Rotation Amount	회전량
++	Rotation Angle	회전 각도
++	Rotation compass	회전 나침반
+ 	Roughen	거칠게 하기
+ 	Roughen Color	거칠기 색상
+ 	Roughen Edges	가장자리 거칠게
+ 	Round cap	둥근 끝
+ 	Round join	둥근 연결
++	Round Mask Corners	마스크 모서리 둥글리기
+ 	Rounded Crop	둥근 자르기
++	Rounded Rectangle	둥근 사각형
+ 	Roundness	둥글기
+ 	Rows	행
+ 	Rule Color	선 색상
+@@ -2636,6 +3070,7 @@
+ 	Save All	모두 저장
+ 	Save Arrangement	배열 저장
+ 	Save Arrangement…	배열 저장…
++	Save As	다른 이름으로 저장
+ 	Save As New View Preset	새 보기 사전 설정으로 저장
+ 	Save as New Workspace…	새 작업 영역으로 저장…
+ 	Save as Template	템플릿으로 저장
+@@ -2643,6 +3078,7 @@
+ 	Save As…	다른 이름으로 저장…
+ 	Save Changes to this Workspace	이 작업 영역에 변경 사항 저장
+ 	Save changes to “{project_name}” before closing?	닫기 전에 “{project_name}” 변경 사항을 저장할까요?
++	Save changes to “{set}”?	“{set}”의 변경 사항을 저장할까요?
+ 	Save current settings as:	현재 설정 저장 이름:
+ 	Save Current View Preset	현재 보기 사전 설정 저장
+ 	Save Guides as Template	안내선을 템플릿으로 저장
+@@ -2669,9 +3105,11 @@
+ 	Scale to Frame Size	프레임 크기로 비율 조정
+ 	Scale to frame size	프레임 크기로 비율 조정
+ 	Scale Width	비율 너비
++	scale, resize	크기, 비율, 배율
+ 	Scaling	비율 조정
+ 	Scan Lines	주사선
+ 	Scene	장면
++	Scene Edit	장면 편집
+ 	Scene Edit Detection	장면 편집 감지
+ 	Scene Edit Detection: analysing in the background (see Progress)	장면 편집 감지: 백그라운드에서 분석 중(진행률 참조)
+ 	Scene Edit Detection…	장면 편집 감지…
+@@ -2679,15 +3117,27 @@
+ 	Scientific Filter	과학 필터
+ 	Scratch Disks	스크래치 디스크
+ 	Scratch Disks…	스크래치 디스크…
++	Scratch Sizes	스크래치 크기
++	Scratch: {used}/{available}	스크래치: {used}/{available}
+ 	Screen	스크린
++	Script marks require review	스크립트 표시를 검토해야 합니다
++	Scroll all open document windows when using the hand tool	손 도구를 쓸 때 열려 있는 모든 문서 창을 함께 스크롤합니다
++	Scroll All Windows	모든 창 스크롤
++	Scrubby Zoom	끌어서 확대/축소
+ 	Search	검색
+ 	Search Bin	빈 검색
++	Search by key	키로 검색
++	Search commands	명령 검색
+ 	Search commands or keys	명령 또는 키 검색
++	Search commands, tools and panels…	명령, 도구, 패널 검색…
+ 	Search effects	효과 검색
++	Search entries	항목 검색
+ 	Search fields	검색 필드
++	Search for Media	미디어 검색
+ 	Search in:	검색 위치:
+ 	Search presets	사전 설정 검색
+ 	Search templates	템플릿 검색
++	Search Tools	도구 검색
+ 	Search:	검색:
+ 	second(s)	초
+ 	Seconds	초
+@@ -2698,11 +3148,14 @@
+ 	Select a clip to grade	색보정할 클립 선택
+ 	Select a clip to see its properties	속성을 볼 클립 선택
+ 	Select a clip to view its metadata.	클립을 선택하면 메타데이터가 표시됩니다.
++	Select a command first	먼저 명령을 선택하세요
++	Select a command to see and change its shortcuts	단축키를 보고 바꾸려면 명령을 선택하세요
+ 	Select a graphic clip, or use the Type tool (T) on the Program monitor	그래픽 클립을 선택하거나 프로그램 모니터에서 문자 도구(T) 사용
+ 	Select a layer to edit its properties.	속성을 편집할 레이어를 선택하세요.
+ 	Select All	모두 선택
+ 	Select All Matching	일치 항목 모두 선택
+ 	Select All Project Items	모든 프로젝트 항목 선택
++	Select an artboard or a layer inside one.	아트보드나 아트보드 안의 레이어를 선택하세요.
+ 	Select an item to preview it	항목을 선택하면 미리 봅니다
+ 	Select audio clips to edit them here	여기서 편집할 오디오 클립을 선택하세요
+ 	Select audio clips, then click a preset to apply it.	오디오 클립을 선택한 뒤 사전 설정을 클릭해 적용합니다.
+@@ -2716,9 +3169,11 @@
+ 	Select Camera 8	카메라 8 선택
+ 	Select Camera 9	카메라 9 선택
+ 	Select Clip at Playhead	재생 헤드 위치 클립 선택
++	Select Effect	효과 선택
+ 	Select Find Box	찾기 상자 선택
+ 	Select one clip (or a linked clip) in the Timeline, or one item in the Project panel, to rename	이름을 바꾸려면 타임라인에서 클립(또는 연결된 클립) 하나나 프로젝트 패널에서 항목 하나를 선택하세요
+ 	Select Label Group	레이블 그룹 선택
++	Select Mask	마스크 선택
+ 	Select Next Clip	다음 클립 선택
+ 	Select Next Graphic	다음 그래픽 선택
+ 	Select Next Layer	다음 레이어 선택
+@@ -2733,6 +3188,7 @@
+ 	Select to Previous Word	이전 단어까지 선택
+ 	Select to Segment End	세그먼트 끝까지 선택
+ 	Select to Segment Start	세그먼트 시작까지 선택
++	Selected Artboards	선택한 아트보드
+ 	Selected: {command}	선택됨: {command}
+ 	Selection as Filmvisor Project…	선택 항목을 Filmvisor 프로젝트로…
+ 	Selection Follows Playhead	재생 헤드 따라 선택
+@@ -2742,6 +3198,7 @@
+ 	Semi-tones	반음
+ 	Send Backward	뒤로 보내기
+ 	Send exports here with Send to Queue, then start the queue.	대기열로 보내기로 내보내기를 추가한 뒤 대기열을 시작하세요.
++	Send Settings	전송 설정
+ 	Send to Back	맨 뒤로 보내기
+ 	Send to Queue	대기열로 보내기
+ 	Send {n} Level	보내기 {n} 레벨
+@@ -2752,6 +3209,7 @@
+ 	Sepia Tone	세피아 톤
+ 	Sequence	시퀀스
+ 	Sequence Color Management	시퀀스 색상 관리
++	Sequence Color Settings	시퀀스 색상 설정
+ 	Sequence From Clip	클립으로 시퀀스 만들기
+ 	Sequence Name	시퀀스 이름
+ 	Sequence name	시퀀스 이름
+@@ -2770,12 +3228,25 @@
+ 	Set focus on the Timeline when performing Insert/Overwrite edits	삽입/덮어쓰기 편집 시 타임라인에 포커스
+ 	Set Gain to:	게인 설정:
+ 	Set Input LUT	입력 LUT 설정
++	Set Mixer Control	믹서 컨트롤 설정
++	Set name:	세트 이름:
+ 	Set Poster Frame	포스터 프레임 설정
+ 	Set Project Panel View	프로젝트 패널 보기 설정
++	Set Script Mark Time	스크립트 표시 시간 설정
++	Set Script Scene/Page	스크립트 장면/페이지 설정
++	Set Script Take Coverage	스크립트 테이크 범위 설정
++	Set Script Take Style	스크립트 테이크 스타일 설정
++	Set Script Thumbnail Frame	스크립트 썸네일 프레임 설정
++	Set Selected as Default Transition	선택한 전환을 기본 전환으로 설정
+ 	Set the reference to the playhead	재생 헤드를 참조로 설정
+ 	Set Timecode:	타임코드 설정:
+ 	Set to frame size	프레임 크기로 설정
++	Set Transcript	대본 설정
+ 	Set Transition Duration	전환 지속 시간 설정
++	Set Tree Outline Color	트리 윤곽선 색상 설정
++	Set Work Area	작업 영역 설정
++	Set {row} as History Brush Source	{row} 상태를 작업 내역 브러시 소스로 설정
++	Set:	세트:
+ 	Setting	설정
+ 	Settings	설정
+ 	Settings:	설정:
+@@ -2801,9 +3272,11 @@
+ 	Shape Size	모양 크기
+ 	Shapes	모양
+ 	Shard Size	파편 크기
++	Shares a shortcut with another command	다른 명령과 단축키를 함께 씁니다
+ 	Sharp Colors	선명한 색상
+ 	Sharpen	선명하게
+ 	Sharpen Amount	선명하게 양
++	Sheet {p} of {n}	{n}장 중 {p}장
+ 	Shift Center To	중심 이동 위치
+ 	Shift clips that overlap trim point during ripple trimming	리플 트림 시 트림 지점과 겹치는 클립 이동
+ 	Shortcut	단축키
+@@ -2829,8 +3302,10 @@
+ 	Show Home	홈 표시
+ 	Show in the Preset menu	사전 설정 메뉴에 표시
+ 	Show Keyframes	키프레임 표시
++	Show less	간략히 보기
+ 	Show Mask	마스크 표시
+ 	Show Mask Tracker Preview	마스크 추적기 미리 보기 표시
++	Show more	더 보기
+ 	Show Multi-Camera Preview Monitor	멀티 카메라 미리보기 모니터 표시
+ 	Show Next Screen	다음 화면 표시
+ 	Show Only Noise	노이즈만 표시
+@@ -2854,6 +3329,7 @@
+ 	Show/Hide Tracks	트랙 표시/숨기기
+ 	Show/Hide Tracks…	트랙 표시/숨기기…
+ 	Show:	표시:
++	Showing the first {count} items.	처음 {count}개 항목만 표시합니다.
+ 	Shrink	축소
+ 	Shutter Angle	셔터 각도
+ 	Shuttle Left	왼쪽으로 셔틀
+@@ -2877,6 +3353,9 @@
+ 	Size / Opacity	크기/불투명도
+ 	Skew	기울이기
+ 	Skew Axis	기울이기 축
++	Skip Tour	둘러보기 건너뛰기
++	Skipped	건너뜀
++	Sky	하늘색
+ 	Slab Color	판 색상
+ 	Slats	슬랫
+ 	Slice	조각
+@@ -2888,6 +3367,7 @@
+ 	Slide Clip Selection Right Five Frames	클립 선택 오른쪽으로 5프레임 슬라이드
+ 	Slide Clip Selection Right One Frame	클립 선택 오른쪽으로 1프레임 슬라이드
+ 	Slide Tool	슬라이드 도구
++	Slip	슬립
+ 	Slip Clip Selection Left Five Frames	클립 선택 왼쪽으로 5프레임 슬립
+ 	Slip Clip Selection Left One Frame	클립 선택 왼쪽으로 1프레임 슬립
+ 	Slip Clip Selection Right Five Frames	클립 선택 오른쪽으로 5프레임 슬립
+@@ -2896,6 +3376,7 @@
+ 	Slope	기울기
+ 	Slow	느리게
+ 	Slower Motion	더 느린 동작
++	Small	작게
+ 	Small Caps	작은 대문자
+ 	Small Room	작은 방
+ 	Smaller	작게
+@@ -2932,8 +3413,10 @@
+ 	Solo safe	솔로 보호
+ 	Something went wrong while drawing the window. Your project is still open; save it to be safe.	창을 그리는 중 문제가 발생했습니다. 프로젝트는 열려 있으니 안전을 위해 저장하세요.
+ 	Sort	정렬
++	Sort By Name	이름순 정렬
+ 	Sort Icons	아이콘 정렬
+ 	Sort Order	정렬 순서
++	Sound Effects	효과음
+ 	Source	소스
+ 	Source channels the selected audio clips play:	선택한 오디오 클립이 재생할 소스 채널:
+ 	Source In/Out	소스 시작/끝
+@@ -2954,6 +3437,7 @@
+ 	Speech-to-text turns the dialogue into editable text.	음성 인식으로 대화를 편집 가능한 텍스트로 변환합니다.
+ 	Speed	속도
+ 	Speed {n}%	속도 {n}%
++	Speed/Duration	속도/지속 시간
+ 	Speed/Duration…	속도/지속 시간…
+ 	Speed:	속도:
+ 	Spherize	구형화
+@@ -2967,6 +3451,7 @@
+ 	Split (Legacy)	분할(레거시)
+ 	Split Caption	자막 분할
+ 	Split caption at playhead	재생 헤드에서 자막 분할
++	Split Script Line	스크립트 줄 나누기
+ 	Spotlight	스포트라이트
+ 	Spread	확산
+ 	Spring Motion	스프링 동작
+@@ -2975,6 +3460,7 @@
+ 	Square 1:1	정사각형 1:1
+ 	Square Pixels (1.0)	정사각형 픽셀 (1.0)
+ 	Stabilization	안정화
++	Stabilize Clip	클립 흔들림 보정
+ 	Stabilize Only	안정화만
+ 	Stabilize, Crop	안정화, 자르기
+ 	Stabilize, Crop, Auto-scale	안정화, 자르기, 자동 비율
+@@ -2988,8 +3474,10 @@
+ 	Start Angle	시작 각도
+ 	Start at 0	0에서 시작
+ 	Start at 1	1에서 시작
++	Start Automation Pass	자동화 기록 시작
+ 	Start Color	시작 색상
+ 	Start Export Queue	내보내기 대기열 시작
++	Start Multi-Camera Recording	멀티 카메라 녹화 시작
+ 	Start of Ramp	램프 시작
+ 	Start Off Screen	화면 밖에서 시작
+ 	Start Point	시작 지점
+@@ -3020,12 +3508,16 @@
+ 	Stereoscopic - Over/Under	입체 - 위/아래
+ 	Stereoscopic - Side by Side	입체 - 좌우
+ 	Still	정지
++	Still Image	스틸 이미지
+ 	Still Image Default Duration	스틸 이미지 기본 길이
++	Still Images	스틸 이미지
++	Stock	스톡
+ 	Stone Church	석조 교회
+ 	Stop	중지
+ 	Stop Export Queue	내보내기 대기열 중지
+ 	Stop Multi-Camera Recording	멀티 카메라 녹화 중지
+ 	Stop Source	소스 정지
++	Stop Stabilizing	흔들림 보정 중지
+ 	Stop tracking	추적 중지
+ 	Stop Voice-over Recording	보이스오버 녹음 중지
+ 	Stopband Attenuation	저지 대역 감쇠
+@@ -3062,7 +3554,9 @@
+ 	Stroke Width	선 너비
+ 	Studio Reverb	스튜디오 리버브
+ 	Style	스타일
++	Style Options…	스타일 옵션…
+ 	Stylize	스타일화
++	Subclip	하위 클립
+ 	Subclip End	하위 클립 끝
+ 	Subclip Start	하위 클립 시작
+ 	Subclip: {name}	하위 클립: {name}
+@@ -3070,7 +3564,9 @@
+ 	Subspace Warp	하위 공간 왜곡
+ 	Subtitle	부제
+ 	Subtract	빼기
++	Suggestions ({n})	제안({n})
+ 	Sum multichannel outputs to mono in Source Monitor	소스 모니터에서 다채널 출력을 모노로 합산
++	Summarize…	요약…
+ 	Summary	요약
+ 	Super Narrow	매우 좁음
+ 	Surface Gloss	표면 광택
+@@ -3078,7 +3574,9 @@
+ 	Surround Reverb	서라운드 리버브
+ 	Swap	바꾸기
+ 	Swap Channels	채널 바꾸기
++	swatch, palette	견본, 팔레트, 스와치
+ 	Switch Audio	오디오 전환
++	Switch Multi-Camera Angle	멀티 카메라 앵글 전환
+ 	Swivel	회전축
+ 	Sync Voice-over Capture	보이스오버 캡처 동기화
+ 	Sync with system	시스템과 동기화
+@@ -3087,6 +3585,7 @@
+ 	Synchronized {n} clip group(s)	클립 그룹 {n}개 동기화됨
+ 	Synchronized {n} clip group(s). {skipped} clip(s) left in place because their audio did not match.	클립 그룹 {n}개 동기화됨. 오디오가 일치하지 않아 클립 {skipped}개는 제자리에 남음.
+ 	Synchronize…	동기화…
++	Synthesize Narration	내레이션 합성
+ 	Synthetic	합성
+ 	System Compatibility Report	시스템 호환성 보고서
+ 	System Compatibility Report…	시스템 호환성 보고서…
+@@ -3094,6 +3593,10 @@
+ 	System Language	시스템 언어
+ 	Table	표
+ 	Tag Color	태그 색상
++	Take It	가져와서 지정
++	taken by a later entry	뒤에 나온 항목이 가져감
++	taken by {label}	{label}에서 가져감
++	Taken from other commands	다른 명령에서 가져옴
+ 	Tan	황갈색
+ 	Tape	테이프
+ 	Tape Name	테이프 이름
+@@ -3118,6 +3621,7 @@
+ 	Template Properties	템플릿 속성
+ 	Text	텍스트
+ 	Text (graphics and captions)	텍스트(그래픽 및 자막)
++	Text Alignment	텍스트 정렬
+ 	Text Animator	텍스트 애니메이터
+ 	Text Box Height	텍스트 상자 높이
+ 	Text Box Width	텍스트 상자 너비
+@@ -3126,15 +3630,41 @@
+ 	Text Properties	텍스트 속성
+ 	Text Styling	텍스트 스타일
+ 	Text to Speech	텍스트 음성 변환
++	text, type	텍스트, 글자, 문자
+ 	TextPanel	텍스트 패널
++	The columns or rows, their size and gutter must fit inside the margins.	열이나 행의 크기와 간격은 여백 안에 들어가야 합니다.
+ 	The default graphics are used from the next start.	다음 시작부터 기본 그래픽을 사용합니다.
++	The file is larger than a keyboard shortcut set can be.	키보드 단축키 세트로 쓰기에는 파일이 너무 큽니다.
++	The file is too large	파일이 너무 큽니다
+ 	The language changed but could not be saved: {e}	언어가 변경되었으나 저장하지 못했습니다: {e}
++	The layout would make too many guides.	이 레이아웃은 안내선을 너무 많이 만듭니다.
++	The margins must leave space inside the target.	여백을 뺀 안쪽 공간이 남아야 합니다.
+ 	The media cache holds render previews of unsaved projects and other files Filmvisor can recreate. Deleting them is always safe; Filmvisor rebuilds them as needed.	미디어 캐시에는 저장되지 않은 프로젝트의 렌더 미리 보기 등 Filmvisor가 다시 만들 수 있는 파일이 있습니다. 삭제해도 안전하며 필요 시 Filmvisor가 다시 생성합니다.
++	The name is empty, too long or has control characters	이름이 비어 있거나 너무 길거나 제어 문자가 들어 있습니다
++	The newest {shown} of {total}	전체 {total}개 중 최신 {shown}개
+ 	The project had not been saved yet.	프로젝트가 아직 저장되지 않았습니다.
++	the scope is unknown	알 수 없는 적용 범위
++	the scope name is not valid	적용 범위 이름이 올바르지 않습니다
++	The scope {scope} is unknown	{scope}: 알 수 없는 적용 범위입니다
+ 	The selected clips have different audio types. Assign one type to edit them together.	선택한 클립의 오디오 유형이 다릅니다. 함께 편집하려면 한 유형을 지정하세요.
+ 	The sequence has no caption track.	시퀀스에 자막 트랙이 없습니다.
++	The set was not found	세트를 찾을 수 없습니다
++	the set's shortcuts could not be added	세트의 단축키를 추가할 수 없음
++	the shortcut has no key	단축키에 키가 없습니다
++	the shortcut is too long	단축키가 너무 깁니다
++	The shortcuts changed. Try the replacement again.	단축키가 바뀌었습니다. 다시 바꿔 보세요.
++	the shortcuts could not be removed	단축키를 제거할 수 없음
++	There are too many sets	세트가 너무 많습니다
+ 	Thickness	두께
+ 	This build has no speech-to-text; import a transcript with transcript.set.	이 빌드에는 음성 인식이 없습니다. transcript.set으로 기록을 가져오세요.
++	This command is unknown	알 수 없는 명령입니다
++	This file is from a newer version (format {n})	더 새로운 버전에서 만든 파일입니다(형식 {n})
++	This folder can't be read: {error}	이 폴더를 읽을 수 없습니다: {error}
++	This is not a craft-keymap file	craft-keymap 파일이 아닙니다
++	This is not a shortcut set file	단축키 세트 파일이 아닙니다
++	This saved text is not a shortcut and is not used.	저장된 이 텍스트는 단축키가 아니어서 쓰지 않습니다.
++	This tool is already on the toolbar, grouped with other tools. To remove it, close this drawer, pick the tool from its group on the toolbar, then reopen the drawer and drag the tool's button into this list.	이 도구는 이미 도구 모음에 다른 도구와 함께 묶여 있습니다. 제거하려면 이 서랍을 닫고 도구 모음의 묶음에서 이 도구를 고른 다음, 서랍을 다시 열고 도구 단추를 이 목록으로 끌어 놓으세요.
++	This tool is already on the toolbar. To remove it, drag it from the toolbar into this list.	이 도구는 이미 도구 모음에 있습니다. 제거하려면 도구 모음에서 이 목록으로 끌어 놓으세요.
+ 	Thr	임계
+ 	Threshold	임계값
+ 	Thumbnail controls for all pointing devices	모든 포인팅 장치용 썸네일 컨트롤
+@@ -3165,6 +3695,8 @@
+ 	Timeline Playback Auto-Scrolling	타임라인 재생 자동 스크롤
+ 	Timeline: (no sequences)	타임라인: (시퀀스 없음)
+ 	Timeline…	타임라인…
++	Timing	소요 시간
++	Timing: {value}	소요 시간: {value}
+ 	Tint	색조
+ 	Tint Color	색조 색상
+ 	Title	제목
+@@ -3176,15 +3708,20 @@
+ 	Titles	제목
+ 	To	끝
+ 	To {name}	{name}(으)로
++	Today	오늘
+ 	Toggle All Audio Targets	모든 오디오 대상 전환
+ 	Toggle All Source Audio	모든 소스 오디오 전환
+ 	Toggle All Source Video	모든 소스 비디오 전환
+ 	Toggle All Video Targets	모든 비디오 대상 전환
++	Toggle Animation	애니메이션 전환
+ 	Toggle animation	애니메이션 전환
+ 	Toggle Audio During Scrubbing	스크러빙 중 오디오 전환
++	Toggle Effect	효과 전환
+ 	Toggle Full Screen	전체 화면 전환
++	Toggle Mute	음소거 전환
+ 	Toggle Mute for All Targeted Audio Tracks	대상 오디오 트랙 모두 음소거 전환
+ 	Toggle Proxies	프록시 전환
++	Toggle Solo	솔로 전환
+ 	Toggle Solo for All Targeted Audio Tracks	대상 오디오 트랙 모두 솔로 전환
+ 	Toggle Source/Program Monitor Focus	소스/프로그램 모니터 포커스 전환
+ 	Toggle Target Audio 1	대상 오디오 1 전환
+@@ -3208,16 +3745,25 @@
+ 	Toggle View	보기 전환
+ 	Tolerance	허용치
+ 	Tone	톤
++	Too many shortcuts are assigned	지정된 단축키가 너무 많습니다
+ 	Tools	도구
+ 	Top	위쪽
+ 	Top Center	위쪽 가운데
++	Top edge	위쪽 가장자리
+ 	Top Left	왼쪽 위
++	Top left corner	왼쪽 위 모서리
+ 	Top Right	오른쪽 위
++	Top right corner	오른쪽 위 모서리
+ 	Total Duration	총 길이
+ 	Touch	터치
++	trace, vectorize	추적, 벡터화
++	Track Effect Settings	트랙 효과 설정
+ 	Track Fx Editor	트랙 Fx 편집기
+ 	Track Keyframes	트랙 키프레임
++	Track Mask	마스크 추적
+ 	Track Matte Key	트랙 매트 키
++	Track Mixer Adjust	트랙 믹서 조정
++	Track Mixer Settings	트랙 믹서 설정
+ 	Track Select Backward Tool	뒤로 트랙 선택 도구
+ 	Track Select Forward Tool	앞으로 트랙 선택 도구
+ 	Track Selected Mask	선택한 마스크 추적
+@@ -3225,6 +3771,7 @@
+ 	Track selected mask backward 1 frame	선택한 마스크 뒤로 1프레임 추적
+ 	Track selected mask forward	선택한 마스크 앞으로 추적
+ 	Track selected mask forward 1 frame	선택한 마스크 앞으로 1프레임 추적
++	Track Settings	트랙 설정
+ 	Track type	트랙 유형
+ 	Tracking	자간
+ 	Tracking method: {method}	추적 방식: {method}
+@@ -3247,6 +3794,7 @@
+ 	Transitions	전환
+ 	Transmit Multi-Camera View	멀티 카메라 보기 전송
+ 	Transparency	투명도
++	Transparent Video	투명 비디오
+ 	Transparent Video…	투명 비디오…
+ 	Trash	휴지통
+ 	Travel Motion	이동 동작
+@@ -3256,6 +3804,8 @@
+ 	Trim audio files	오디오 파일 트림
+ 	Trim Backward	뒤로 트림
+ 	Trim Backward Many	여러 프레임 뒤로 트림
++	Trim by Frames	프레임 단위 트림
++	Trim Caption	자막 트림
+ 	Trim Edit	트림 편집
+ 	Trim Forward	앞으로 트림
+ 	Trim Forward Many	여러 프레임 앞으로 트림
+@@ -3275,6 +3825,7 @@
+ 	Turbulent Smooth	난류 부드럽게
+ 	Turbulent Smoother	난류 더 부드럽게
+ 	Turn on animation and add keyframe	애니메이션 켜고 키프레임 추가
++	Turn on Columns, Rows or Margin.	열, 행, 여백 중 하나를 켜세요.
+ 	TV Power	TV 전원
+ 	Tweed	트위드
+ 	Twirl	소용돌이
+@@ -3288,6 +3839,7 @@
+ 	Type Tool	문자 도구
+ 	Type:	유형:
+ 	Typewriter	타자기
++	Type…	직접 입력…
+ 	UI Scale	UI 배율
+ 	UI:	UI:
+ 	Chroma Key	크로마 키
+@@ -3295,23 +3847,32 @@
+ 	Underline	밑줄
+ 	Strikethrough	취소선
+ 	Undo	실행 취소
++	Undo Changes	변경 취소
+ 	Undock Panel	패널 도킹 해제
+ 	Ungroup	그룹 해제
+ 	Uniform Scale	균일 비율
+ 	Uniform Spacing	균일 간격
++	unite, combine	합치기, 결합, 병합
++	Universal Counting Leader	범용 카운트다운 리더
+ 	Universal Counting Leader…	범용 카운트다운 리더…
++	unknown key {key}	알 수 없는 키 {key}
++	unknown modifier {key}	알 수 없는 보조키 {key}
+ 	Unlink	연결 해제
++	Unpin	고정 해제
++	Unpin {name}	{name} 고정 해제
+ 	Unreadable	읽을 수 없음
+ 	Unrendered: render to play back in real time	렌더 안 됨: 실시간 재생하려면 렌더 필요
+ 	Unrendered: should play back in real time	렌더 안 됨: 실시간 재생 가능
+ 	Unsharp Mask	언샤프 마스크
+ 	Unstack	쌓기 해제
+ 	Unstack Clips	클립 쌓기 해제
++	unsupported modifier {key}	지원하지 않는 보조키 {key}
+ 	Untagged	태그 없음
+ 	Untitled	제목 없음
+ 	Untitled Workspace	제목 없는 작업 영역
+ 	Up One Level	한 단계 위로
+ 	Up one level	한 단계 위로
++	Up to 3 inputs	최대 3개까지 입력
+ 	Update it at least every	최소 업데이트 간격
+ 	Update Metadata	메타데이터 업데이트
+ 	Update Metadata…	메타데이터 업데이트…
+@@ -3323,6 +3884,7 @@
+ 	Upper Left	왼쪽 위
+ 	Upper Right	오른쪽 위
+ 	Use Color Noise	색상 노이즈 사용
++	Use Default	기본값 사용
+ 	Use Default Graphics	기본 그래픽 사용
+ 	Use Effect Shutter Angle	효과 셔터 각도 사용
+ 	Use End Color	끝 색상 사용
+@@ -3333,6 +3895,8 @@
+ 	Use Media Source	미디어 소스 사용
+ 	Use the file's timecode	파일 타임코드 사용
+ 	Use Tint Color	색조 색상 사용
++	Use:	사용:
++	USER	사용자
+ 	User	사용자
+ 	User Order	사용자 순서
+ 	Username	사용자 이름
+@@ -3379,10 +3943,12 @@
+ 	Video and Audio Waveform Split	비디오/오디오 파형 분할
+ 	Video and Waveform	비디오 및 파형
+ 	Video Attributes	비디오 속성
++	Video Bitrate	비디오 비트 전송률
+ 	Video Codec	비디오 코덱
+ 	Video Duration	비디오 길이
+ 	Video Effects	비디오 효과
+ 	Video effects	비디오 효과
++	Video Files	비디오 파일
+ 	Video Frame	비디오 프레임
+ 	Video In	비디오 입력
+ 	Video In Point	비디오 시작 표시(In)
+@@ -3408,11 +3974,13 @@
+ 	Vimeo 1080p Full HD	Vimeo 1080p Full HD
+ 	Vimeo 2160p 4K Ultra HD	Vimeo 2160p 4K Ultra HD
+ 	Violet	바이올렛
++	Visual Effects	시각 효과
+ 	Vivid Light	선명한 라이트
+ 	Vocal Booth	보컬 부스
+ 	Vocal Enhancer	보컬 향상
+ 	Voice	음성
+ 	Voice in a Hall	홀 속 음성
++	Voice-Over	보이스오버
+ 	Voice-over Record	보이스오버 녹음
+ 	Voice-over record (right-click: Voice-Over Record Settings…)	보이스오버 녹음(오른쪽 클릭: 보이스오버 녹음 설정…)
+ 	Voice-Over Record Settings	보이스오버 녹음 설정
+@@ -3476,6 +4044,7 @@
+ 	Wet	웻
+ 	Wet Out	웻 출력
+ 	When Opening a Project	프로젝트 열 때
++	When {app} is closed	{app} 앱이 닫혀 있을 때
+ 	Whip	휩
+ 	Whip (Legacy)	휩(레거시)
+ 	Whisper base (balanced)	Whisper base(균형)
+@@ -3486,25 +4055,30 @@
+ 	White Is High	흰색이 높음
+ 	White/Black	흰색/검정
+ 	Whites	흰색
++	Whole box	상자 전체
+ 	Wide gamut color (composite in BT.2020)	광색역 색상(BT.2020으로 합성)
+ 	Wide Outdoor	넓은 야외
+ 	Widener	와이드너
+ 	Width	너비
+ 	Width:	너비:
+ 	Wiggle	흔들기
++	Will change	변경 예정
+ 	Window	창
+ 	Wipe	와이프
+ 	Wipe Angle	와이프 각도
++	With Shortcut	단축키 있음
+ 	with:	사용:
+ 	Without keyframes	키프레임 없이
+ 	Wonder Glow	원더 글로우
+ 	Work Area	작업 영역
++	Work without a window	창 없이 작업
+ 	Working Color Space	작업 색 공간
+ 	Working Color Space:	작업 색 공간:
+ 	Workspaces	작업 영역
+ 	Wrap Back	뒤로 감기
+ 	Write	쓰기
+ 	Write Automation	자동화 쓰기
++	Write Automation Points	자동화 점 쓰기
+ 	Write clip markers to XMP	클립 마커를 XMP에 쓰기
+ 	Write keyframes	키프레임 쓰기
+ 	Write the metadata of the selected clip(s) ({n}) to XMP files next to their media?	선택한 클립({n})의 메타데이터를 미디어 옆 XMP 파일에 쓸까요?
+@@ -3512,8 +4086,10 @@
+ 	Write-on	쓰기 효과
+ 	X Rotation	X 회전
+ 	Y Rotation	Y 회전
++	Yards	야드
+ 	YC	YC
+ 	YC no Chroma	YC(크로마 없음)
++	Year	연
+ 	Yellow	노랑
+ 	Yellow-green highlights and blue-lifted shadows from crossed channel curves	교차 채널 커브로 황록색 하이라이트와 푸른빛 섀도
+ 	Yes	예
+@@ -3525,8 +4101,11 @@
+ 	ZIP (1 scan line)	ZIP (스캔 라인 1개)
+ 	ZIP (16 scan lines)	ZIP (스캔 라인 16개)
+ 	Zoom	확대/축소
++	Zoom all open document windows when using the Zoom Tool	확대/축소 도구를 쓸 때 열려 있는 모든 문서 창을 함께 확대/축소합니다
++	Zoom All Windows	모든 창 확대/축소
+ 	Zoom Amount	확대/축소 양
+ 	Zoom Blur	확대 흐림
++	Zoom direction	확대/축소 방향
+ 	Zoom In	확대
+ 	Zoom Out	축소
+ 	Zoom Program Monitor to 100%	프로그램 모니터 100%로 확대/축소
+@@ -3536,14 +4115,40 @@
+ 	Zoom Strength	확대 강도
+ 	Zoom to Sequence	시퀀스에 맞게 확대/축소
+ 	Zoom Tool	확대/축소 도구
++	zoom, magnify	확대, 축소, 줌
+ 	{active} (modified)	{active}(수정됨)
++	{app} {running} is the newest version.	{app} {running}이 최신 버전입니다.
+ 	{category} · My Template	{category} · 내 템플릿
++	{chord} (Default)	{chord}(기본값)
++	{chord} (press again for a double press)	{chord}(두 번 누르기로 지정하려면 다시 누르세요)
++	{chord} for {command} cannot be saved in its current scope	{command}의 {chord} 단축키는 현재 적용 범위에 저장할 수 없습니다
++	{chord} is reserved by the system	{chord} 키는 시스템에서 씁니다
++	{chord} is used by {label}	{chord}: {label}에서 사용 중
++	{chord} is used by {label}. Accept keeps both.	{chord}: {label}에서 사용 중입니다. 수락하면 둘 다 유지됩니다.
++	{chord} is used by {label}. Accept takes it from there.	{chord}: {label}에서 사용 중입니다. 수락하면 이 명령으로 옮겨집니다.
++	{chord} was removed from {label}	{label}에서 {chord} 단축키를 제거했습니다
++	{chord}: hold shortcuts use a letter, digit, or punctuation key (except Backtick) with optional Shift and Alt	{chord}: 길게 누르기 단축키에는 글자, 숫자, 문장 부호 키(백틱 제외)를 쓰며 Shift와 Alt를 더할 수 있습니다
+ 	{codec} · {rate} Hz · {n} channel(s)	{codec} · {rate} Hz · {n}채널
++	{family} isn't installed on this computer, so its text is shown in {face}. Line breaks and page count can differ from where the document was made.	이 컴퓨터에 {family} 글꼴이 없어 해당 텍스트를 {face} 글꼴로 표시합니다. 줄 바꿈과 페이지 수가 문서를 만든 곳과 다를 수 있습니다.
+ 	{first} - Merged	{first} - 병합됨
+ 	{first} Multicam	{first} 멀티캠
+ 	{fps} fps · {n} frames queued	{fps} fps · 대기 프레임 {n}개
+ 	{f} (missing)	{f}(누락)
+ 	{key} can't be used as a shortcut	{key}은(는) 단축키로 사용할 수 없음
++	{key}: listed more than once	{key}: 두 번 이상 나옵니다
++	{key}: no command has this name	{key}: 이 이름의 명령이 없습니다
++	{key}: part of the entry was dropped	{key}: 항목의 일부를 뺐습니다
++	{key}: the scope in “{text}” is unknown	{key}: “{text}”의 적용 범위를 알 수 없습니다
++	{key}: {text} is reserved by the system	{key}: {text} 키는 시스템에서 씁니다
++	{key}: “{text}” is not a shortcut ({error})	{key}: 단축키가 아닙니다 - “{text}”({error})
++	{label} (Changed)	{label}(변경됨)
++	{label} (cycles)	{label}(번갈아 전환)
++	{label} ({scope}, both work)	{label}({scope}, 둘 다 작동)
++	{label} keeps its shortcuts (matched by a panel menu name)	{label}: 기존 단축키 유지(패널 메뉴 이름으로 일치)
++	{label}: press a mouse button	{label}: 마우스 단추를 누르세요
++	{label}: press keys	{label}: 키를 누르세요
++	{label}: {chord} (Now used by {holder})	{label}: {chord}(지금은 {holder}에서 사용)
++	{menu} Menu	{menu} 메뉴
+ 	{mode} · no clip	{mode} · 클립 없음
+ 	{mode} · no sequence	{mode} · 시퀀스 없음
+ 	{name} (copy)	{name}(사본)
+@@ -3552,6 +4157,8 @@
+ 	{name} (user)	{name}(사용자)
+ 	{name} - Edited	{name} - 편집됨
+ 	{name} Selection.fcproj	{name} 선택.fcproj
++	{name} wasn't found.	{name} 항목을 찾을 수 없습니다.
++	{name} {row}, {column}	{name} {row}행 {column}열
+ 	{n} clip(s) can't find their media. Locate them, search a folder, or leave them offline.	클립 {n}개의 미디어를 찾을 수 없습니다. 찾기, 폴더 검색 또는 오프라인 유지를 선택하세요.
+ 	{n} clip(s) selected.	클립 {n}개 선택됨.
+ 	{n} clip(s) selected; the clip on the reference track stays put.	클립 {n}개 선택됨. 기준 트랙의 클립은 고정됩니다.
+@@ -3561,8 +4168,11 @@
+ 	{n} files	파일 {n}개
+ 	{n} Font	{n} 글꼴
+ 	{n} h ago	{n}시간 전
++	{n} hyphens	{n}하이픈
+ 	{n} items	항목 {n}개
++	{n} letters	{n}글자
+ 	{n} min ago	{n}분 전
++	{n} of {total}	{total}개 중 {n}번째
+ 	{n} Position	{n} 위치
+ 	{n} s ago	{n}초 전
+ 	{n} sessions have unsaved changes:	세션 {n}개에 저장 안 된 변경 사항이 있습니다:
+@@ -4477,20 +5087,35 @@
+ 	{n} bins	빈 {n}개
+ 	{n} clips	클립 {n}개
+ 	{seconds} s	{seconds}초
++	{set} (modified)	{set}(수정됨)
++	{set} Copy	{set} 사본
+ 	{set}: {keys} now runs {runs}, not {command}.	{set}: {keys}은(는) 이제 {command} 대신 {runs}을(를) 실행합니다.
++	{shown} of {n} results. Keep typing to narrow them.	결과 {n}개 중 {shown}개입니다. 더 입력하면 범위가 좁혀집니다.
+ 	{status} The language preference could not be saved: {e}	{status} 언어 설정을 저장하지 못했습니다: {e}
+ 	{voice} (download)	{voice}(다운로드)
+ 	{v}/s	{v}/초
++	{width} × {height} at {x}, {y}	{x}, {y} 위치에 {width} × {height}
++	ΔLOC	Δ코드 줄
+ 	“{name}” already exists in this folder	이 폴더에 “{name}”이(가) 이미 있습니다
+ 
+ # Words of the shared craft-ui panels, shown through the host (framework.rs).
+ @plural	{n} minute ago|{n} minutes ago	{n}분 전
+ @plural	{n} hour ago|{n} hours ago	{n}시간 전
++@plural	Constraints ({n})|Constraints ({n})	제한 조건({n})
++@plural	{n} command changed|{n} commands changed	명령 {n}개 변경됨
++@plural	{n} command will change|{n} commands will change	명령 {n}개가 바뀝니다
+ @plural	{n} day ago|{n} days ago	{n}일 전
++@plural	{n} entry beyond the suggestion limit|{n} entries beyond the suggestion limit	제안 한도를 넘은 항목 {n}개
++@plural	{n} entry cut at a limit|{n} entries cut at a limit	한도를 넘어 잘린 항목 {n}개
++@plural	{n} entry was ignored: too many commands|{n} entries were ignored: too many commands	명령이 너무 많아 항목 {n}개를 무시했습니다
++@plural	{n} font used in this document is not installed.|{n} fonts used in this document are not installed.	이 문서에 쓰인 글꼴 {n}개가 설치되어 있지 않습니다.
+ @plural	{n} month ago|{n} months ago	{n}개월 전
+ @plural	{n} year ago|{n} years ago	{n}년 전
+ @plural	{n} min ago|{n} min ago	{n}분 전
+ @plural	{n} h ago|{n} h ago	{n}시간 전
++@plural	{n} item could not be read|{n} items could not be read	항목 {n}개를 읽을 수 없습니다
++@plural	{n} item not matched|{n} items not matched	항목 {n}개가 일치하지 않음
++@plural	{n} item without a shortcut|{n} items without a shortcut	단축키 없는 항목 {n}개
+ @plural	{n} PR|{n} PRs	PR {n}개
+ 	Just now	방금
+ 	Yesterday	어제
+@@ -4522,6 +5147,8 @@
+ 	Bin path	빈 경로
+ 	{selected} of {total} items selected	{total}개 중 {selected}개 선택
+ @plural	{n} item|{n} items	항목 {n}개
++@plural	{n} key read approximately|{n} keys read approximately	키 {n}개를 비슷한 키로 읽음
++@plural	{n} Layer|{n} Layers	레이어 {n}개
+ 	No items match the search	검색과 일치하는 항목이 없습니다
+ 	This bin is empty	이 빈은 비어 있습니다
+ 	Thumbnail Size	썸네일 크기
+@@ -4640,6 +5267,8 @@
+ @id	fontPicker.weightRegular	보통
+ @id	fontPicker.weightHeavy	두껍게
+ @id	fontPicker.widthWide	넓게
++@id	keyboardShortcuts.theFileIsNotAPhotoshop	키보드 단축키 세트 파일이 아닙니다: {message}
++@id	keyboardShortcuts.typeMore	직접 입력…
+ @id	fontPicker.case	대소문자
+ 	Caps Only	대문자만
+ @id	fontPicker.figures	숫자
+@@ -4945,6 +5574,10 @@
+ 	{name} selected	{name} 선택됨
+ @plural	{n} preset selected|{n} presets selected	사전 설정 {n}개 선택
+ @plural	{n} preset|{n} presets	사전 설정 {n}개
++@plural	{n} result|{n} results	결과 {n}개
++@plural	{n} saved shortcut could not be used|{n} saved shortcuts could not be used	저장된 단축키 {n}개를 쓸 수 없습니다
++@plural	{n} shortcut also works in another scope|{n} shortcuts also work in another scope	단축키 {n}개가 다른 적용 범위에서도 작동합니다
++@plural	{n} shortcut is assigned more than once|{n} shortcuts are assigned more than once	단축키 {n}개가 두 번 이상 지정되어 있습니다
+ 	Preset actions	사전 설정 동작
+ 	New Group	새 그룹
+ 	Loaded {file}	{file}을(를) 불러왔습니다
+@@ -5018,6 +5651,8 @@
+ 	Close Tab Group	탭 그룹 닫기
+ 	Show All Menu Items	모든 메뉴 항목 표시
+ 	…and {n} more	…외 {n}개
++	−Bin	−바이너리
++	−LOC	−코드 줄
+ 	The app	앱
+ 	Preferences saved	환경 설정을 저장했습니다
+ 	Preferences can't be saved	환경 설정을 저장할 수 없습니다
+@@ -5489,6 +6124,11 @@
+ @msg	job: Done in {secs}s	job: {secs}초 만에 끝남
+ @msg	job: Done in {secs}s ({encoder} - {why})	job: {secs}초 만에 끝남({encoder} - {why})
+ @msg	job: Done in {secs}s ({encoder})	job: {secs}초 만에 끝남({encoder})
++@msg	job: Done in {secs}s (software {format} - {why})	job: {secs}초 만에 끝남(소프트웨어 {format} - {why})
++@msg	job: Done in {secs}s (software {format})	job: {secs}초 만에 끝남(소프트웨어 {format})
++@msg	hardware encoding declined ({why}); the software {format} encoder ran	하드웨어 인코더를 쓸 수 없어({why}) 소프트웨어 {format} 인코더로 만들었습니다
++@msg	no NVIDIA encoder driver	NVIDIA 인코더 드라이버가 없습니다
++@msg	no NVIDIA adapter	NVIDIA 그래픽 카드가 없습니다
+ @msg	job: Exporting {n} frames ({format})	job: {n}프레임 내보내는 중({format})
+ @msg	job: Exporting audio ({format})	job: 소리 내보내는 중({format})
+ @msg	job: Measuring loudness	job: 라우드니스 측정 중
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index 18ac6bf83f94a1f93837b7264b46ea764c896da8..6164754daeb160d0689c630d07881f2126d0f8a3 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -170,6 +170,13 @@ mod tests {
+         }
+         assert_eq!(shown("Rendering segment 2 of 7"), "7개 구간 중 2번째 렌더 중");
+         assert_eq!(shown("clip.mov (1 of 3)"), "clip.mov(3개 중 1번째)");
++        // a computer without a hardware encoder
++        let declined = "hardware encoding declined (NVENC: no NVIDIA encoder driver); the software H.264 encoder ran";
++        let told = "하드웨어 인코더를 쓸 수 없어(NVENC: NVIDIA 인코더 드라이버가 없습니다) 소프트웨어 H.264 인코더로 만들었습니다";
++        assert_eq!(shown(&format!("Done in 3.8s (software H.264 - {declined})")), format!("3.8초 만에 끝남(소프트웨어 H.264 - {told})"));
++        assert_eq!(shown("Done in 3.8s (software H.264)"), "3.8초 만에 끝남(소프트웨어 H.264)");
++        assert_eq!(shown("Done in 0.6s (NVENC H.264)"), "0.6초 만에 끝남(NVENC H.264)");
++        assert_eq!(shown_event(&jobs, &format!("Export a.mp4: {declined}")), format!("a.mp4 내보내기: {told}"));
+     }
+ 
+     #[test]
