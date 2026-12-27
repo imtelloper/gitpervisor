@@ -33085,6 +33085,11 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/src/framework_ko.tsv
       vendor/os-still/src/image_io.rs
       vendor/os-still/src/tests.rs
+  0015-copied-picture-files.patch — picture files copied in a file manager are pasted.
+      apps/figcraft/src/services.rs
+      crates/ui-egui/src/menus/clipboard.rs
+      crates/ui-egui/src/paste_image_tests.rs
+      crates/ui-egui/src/services.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),
@@ -89162,6 +89167,8 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/create/src/lib.rs
       crates/create/src/tests.rs
   0039-more-korean.patch — the words that stayed English in the Korean interface
+      crates/create/src/system_picture/tests.rs
+      crates/ocr/src/system.rs
       crates/ui-egui/src/app/prefs.rs
       crates/ui-egui/src/canvas.rs
       crates/ui-egui/src/dialogs/properties.rs
@@ -89174,6 +89181,17 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       i18n/locales/ko/pdfcraft.tsv
       vendor/os-still/src/image_io.rs
       vendor/os-still/src/tests.rs
+  0040-short-ctrl-v.patch — a short Ctrl+V pastes copied picture files
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/clipboard.rs
+      crates/ui-egui/src/app/frame.rs
+      crates/ui-egui/src/lib.rs
+  0041-ages-in-korean-and-text-from-the-palette.patch — the age of a recovered file in Korean, and a command palette that finds text
+      crates/ui-egui/src/chrome/mode_bar.rs
+      crates/ui-egui/src/i18n.rs
+      crates/ui-egui/tests/it/ui.rs
+      i18n/locales/ko/common.tsv
+      i18n/locales/ko/pdfcraft.tsv
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition

@@ -19,7 +19,7 @@ egui-wgpu · vello_* · edit-session · craft-image-codecs · os-still(MIT, 이 
 모두 MIT 또는 Apache-2.0 이다.
 
 0011 이 더한 의존성은 `objc2-vision` 0.3.2(Zlib OR Apache-2.0 OR MIT, macOS 전용) 하나이고 허용 목록 안이다. 0013 이 `Cargo.lock` 에 더한 꾸러미는 경로 크레이트 `os-still` 하나이고,
-0014 는 `craft-theme` 의, 0018 은 `craft-pages` 의, 0032 는 `craft-review` 의 출처를 git 에서 `vendor/` 로 바꿀 뿐이다. 0019 ~ 0031 과 0033 ~ 0039 에 새 외부 의존성은 없다.
+0014 는 `craft-theme` 의, 0018 은 `craft-pages` 의, 0032 는 `craft-review` 의 출처를 git 에서 `vendor/` 로 바꿀 뿐이다. 0019 ~ 0031 과 0033 ~ 0041 에 새 외부 의존성은 없다.
 
 ## 비코드 에셋
 

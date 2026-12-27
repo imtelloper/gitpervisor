@@ -30,9 +30,9 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 ## 패치가 고친 원본 파일
 
-`patches/*.patch` 열네 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
-영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0014 를 차례로 걸면 트리가 `27e75978f3043e9c227d9daf8b04ed81d5caecc1` 이 된다
-(2026-12-26 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0013 까지의 트리는 `e4d25a2e9467904e9d45bec9e6c28be1b57968f0`,
+`patches/*.patch` 열다섯 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
+영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0015 를 차례로 걸면 트리가 `ce9530fe56ab4497f6fd9ebac89297f6bb7d424e` 이 된다
+(2026-12-27 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0014 까지의 트리는 `27e75978f3043e9c227d9daf8b04ed81d5caecc1`, 0001→0013 까지의 트리는 `e4d25a2e9467904e9d45bec9e6c28be1b57968f0`,
 0001→0012 까지는 `78a98cc43c74a2f242daf8b4f62296a7b83ed6d6`, 0001→0011 까지는 `7fafba8e9759c69014be69a82ab8f785ce3a7f1a`,
 0001→0010 까지는 `59552fba33d7915d9d09861fe1c558b71e0e9f50`, 0001→0009 까지의 트리는 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3`, 0001→0008 까지는
 `15587e0f536a155b034ce9821ce846a034adba43`, 0001→0007 까지는
@@ -256,6 +256,15 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 | `crates/ui-egui/locales/ko.toml` | 640개를 더하고 27개를 고쳤다 |
 | `vendor/os-still` | 사본 갱신. macOS 에서 이름이 `.tif` 인 RAW 가 보통 TIFF 로 열리지 않게 한다 |
 
+### 0015-copied-picture-files.patch — 탐색기에서 복사한 그림 파일 붙여넣기
+
+근거: 업스트림은 복사한 파일을 macOS 에서만, 그것도 하나일 때만 읽는다. Windows 에서는 탐색기에서 그림을 복사하고 Ctrl+V 를 누르면 클립보드가 비었다고 했다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `apps/figcraft/src/services.rs`, `crates/ui-egui/src/services.rs` | 복사한 파일 목록을 세 OS 에서 모두 읽는다 |
+| `crates/ui-egui/src/menus/clipboard.rs` | 그림 하나는 전처럼 고른 레이어의 채우기나 마인드맵 노드로도 들어간다. 여러 개는 한 번의 실행 취소로 되돌릴 수 있게 나란히 놓고, SVG · HEIC · AVIF · RAW 는 끌어다 놓은 것처럼 연다. 그림이 아닌 파일은 건너뛴다 |
+
 빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
 가 컴파일 때 읽는다).
 
@@ -304,6 +313,8 @@ Leica RWL · PowerShot G5 CRW 를 열어 봤다. 이미지 확장이 없는 상�
 
 0010 까지 넣은 Windows 릴리스 빌드는 2026-12-25 에 만들어 `build.mjs` 의 검사를 통과했고, 그 창에서 투명한 AVIF 가 비쳐 보이는 것과 투명을 못
 읽은 AVIF 의 한국어 알림을 봤다. 0014 까지 넣은 것(2026-12-26)에서는 투명한 PNG 와, 환경설정 · AI 에이전트 창이 한국어인 것을 봤고, 그래픽 카드가 없는 Windows 10(22H2 가상 컴퓨터)에서 사진 하나를 열었다.
+0015 까지 넣은 것(2026-12-27)은 Windows 11 가상 컴퓨터에서 탐색기로 복사한 파일을 실제 키로 붙여 봤다: 그림 하나, 그림 둘과 txt(그림 둘만 나란히 놓이고 실행 취소 한 번에 둘 다 사라짐). macOS · Linux 의 파일
+관리자에서 복사한 것은 보지 못했다.
 macOS · Linux 는 CI 가 빌드하고 창을 띄워 사진 하나를 여는 데까지 본다. 사진 디코더(`vendor/os-still`)의 HEIC · 투명 AVIF · DNG 시험은 다른 두 편집기의 CI 가 macOS 에서 돌린다.
 
 ## 판 올리기
