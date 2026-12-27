@@ -1028,7 +1028,8 @@ uprobe:/lib/x86_64-linux-gnu/libc.so.6:exit, uprobe:/lib/x86_64-linux-gnu/libc.s
      (지우지 않는다 — 옮긴 폴더는 확인 뒤 손으로 지운다).
    - `busy` — 이미 다른 뷰어가 로그인 화면 세션을 쓰고 있다(새 접속은 거절된다).
    - 화면이 안 오고 `captureFailed` 가 보이면: 꺼진 모니터는 도우미가 첫 프레임 없이 끝난 캡쳐를 세기 전에 화면을 한 번 깨우고 다시 띄운다
-     (0.95.8 부터, 후보마다 한 번). GPU 없는 PC 는 하드웨어 인코더(h264_mf)를 깨우기 없이 건너뛰고 Windows 내장 소프트웨어 인코더(h264_mf_sw)로 간다.
+     (0.95.8 부터, 후보마다 한 번). v0.30 까지의 GPU 없는 PC 는 하드웨어 인코더(h264_mf)를 깨우기 없이 건너뛰고
+     Windows 내장 소프트웨어 인코더(h264_mf_sw)로 간다. 그 뒤 판의 H.264 후보는 h264_mf_sw 하나다.
    - 툴바 [Ctrl+Alt+Del]이 안 먹고 `logon-child …: Ctrl+Alt+Del was not raised: --input-relay-sas could not be started in session 0: Access is
      denied. (os error 5)` 가 보이면 VM 시험 판 0.95.14 까지의 결함이다 — 도우미가 서비스의 잡 안에서 세션 0 자식을 띄우려 했다. 로그온 전
      Ctrl+Alt+Del 을 요구하는 PC(Windows Server 기본 · 그 정책을 켠 회사 · 도메인 PC)는 원격이 로그온 화면을 지나가지 못한다. 그 뒤 판은 서비스가
@@ -1069,8 +1070,8 @@ uprobe:/lib/x86_64-linux-gnu/libc.so.6:exit, uprobe:/lib/x86_64-linux-gnu/libc.s
 ## 22. 원격: 화면이 안 온다 — 인코더(H.264 · Windows N/KN 판)
 
 이 판의 뷰어에는 모든 OS 의 호스트가 먼저 자체 화면 코덱(gsc1)으로 보낸다 — 아래 H.264 인코더는 H.264 안전망(뷰어의 화면 코덱 디코드가 거듭 실패했을 때) · 옛 판 뷰어 · 호스트가
-gsc1 캡쳐를 못 띄웠을 때만 쓴다. H.264 가 필요하면 호스트는 인코더를 차례로 시도한다: Windows 는 GPU 인코더 → Windows 내장 소프트웨어
-인코더, macOS 는 VideoToolbox 이고, Linux 에는 H.264 인코더가 없다. 앱은 H.264 코덱을 싣지도 받지도 않는다(H.264 특허 — 설계
+gsc1 캡쳐를 못 띄웠을 때만 쓴다. 그때 쓰는 인코더는 Windows 가 내장 소프트웨어 인코더(v0.30 까지는 GPU 인코더가 먼저였다),
+macOS 가 VideoToolbox 이고, Linux 에는 H.264 인코더가 없다. 앱은 H.264 코덱을 싣지도 받지도 않는다(H.264 특허 — 설계
 `DOCS/remote-native-capture-design.md` §3.1 · §5). H.264 인코더가 하나도 없는 호스트는 옛 판 뷰어가 [동영상 모드]를 켜도 자체 화면 코덱으로 이어서 보낸다.
 
 - **뷰어에 "원격 PC의 앱이 옛 버전이라 쓸 수 있는 H.264 인코더가 없습니다"**: v0.29 까지의 호스트가 보내는 알림이다(그 판은 H.264 를

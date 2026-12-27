@@ -43,7 +43,7 @@ windows-sys = { version = "0.59", features = ["Wdk_System_Threading", "Win32_Fou
 # DXGI 는 COM 이라 windows-sys 로는 못 부른다(인터페이스가 맨 포인터다). 메인 패키지가 같은 일(commands/record.rs 의
 # dxgi_output_index)에 쓰는 0.61 을 그대로 쓴다 — Cargo.lock 에 새 크레이트가 생기지 않는다. 쓰는 곳: displays_windows.rs(디스플레이
 # 열거 — 어댑터 · 출력 번호 · 가상 데스크톱 좌표. Graphics_Gdi 는 DXGI_OUTPUT_DESC 의 HMONITOR 타입), `--capture` 의 Windows 원본
-# capture_dxgi_windows.rs(Desktop Duplication · Direct3D11 비디오 프로세서)와 하드웨어 인코더 h264_mf_windows.rs(Media Foundation MFT —
+# capture_dxgi_windows.rs(Desktop Duplication · Direct3D11 비디오 프로세서)와 소프트웨어 H.264 인코더 h264_mf_software_windows.rs(Media Foundation MFT —
 # System_Com 은 COM 초기화, System_Variant · System_Ole 은 ICodecAPI 의 VARIANT 값).
 windows = { version = "0.61", features = [
     "Win32_Foundation",

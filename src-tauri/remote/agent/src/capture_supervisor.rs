@@ -74,7 +74,7 @@ fn display_wake_before_counting_failure() -> Option<fn()> {
         None
     }
 }
-/// 화면이 꺼져서는 날 수 없는 끝. `ENCODER_OPEN_FAILED` 는 원본을 연 뒤에만 나온다(`open_bgra_h264_encoder` · 하드웨어 경로의 MFT 열기).
+/// 화면이 꺼져서는 날 수 없는 끝. `ENCODER_OPEN_FAILED` 는 원본을 연 뒤에만 나온다(`open_bgra_h264_encoder`).
 /// 원본 열기 실패(`SOURCE_OPEN_FAILED`)는 넣지 않는다 — 잠든 모니터가 출력에서 빠지면 출력 열거부터 실패하고, 깨우면 돌아온다.
 fn capture_exit_is_not_about_the_screen(code: Option<i32>) -> bool {
     matches!(code, Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED | CAPTURE_EXIT_NOT_IN_THIS_BUILD | CAPTURE_EXIT_BAD_ARGS))
@@ -88,7 +88,8 @@ enum FailedCaptureRunVerdict {
 }
 
 /// 첫 프레임 전후로 실패한 실행을 어떻게 볼지. 입력 데스크톱이 딴 데 있어도 자식이 "인코더 탓"을 종료 코드로 말하면 센다 — 화면 탓으로 보고
-/// 같은 인코더를 기다리면 GPU 없는 PC 의 잠금 화면에서 h264_mf 가 24 로 끝나기를 끝없이 되풀이했다(2026-12-11 gpv-win11 VM, 2/2).
+/// 같은 인코더를 기다리면 잠금 화면에서 열 수 없는 인코더가 24 로 끝나기를 끝없이 되풀이한다(2026-12-11 gpv-win11 VM, 2/2 — GPU 없는 PC 에서
+/// 그때의 첫 H.264 후보였던 하드웨어 MFT).
 /// 그때 "이 사용자로 한 번"도 보내지 않는다: 잠긴 동안 사용자 실행은 22 로 끝나 같은 고리로 돌아온다.
 fn judge_failed_capture_run(code: Option<i32>, desktop_is_elsewhere: bool, relayed_without_a_frame: bool) -> FailedCaptureRunVerdict {
     let source_was_the_cause = matches!(code, Some(CAPTURE_EXIT_SOURCE_ACCESS_DENIED | CAPTURE_EXIT_SOURCE_CHANGED));
@@ -279,8 +280,8 @@ struct WantedCapture {
     fallback: EncoderFallback,
     /// 입력 데스크톱이 돌아오기를 기다리는 중이면 지금의 재시도 간격. 기다리기 시작할 때 로그를 한 번만 남기고, 첫 프레임에서 비운다.
     desktop_retry_ms: Option<u64>,
-    /// 화면 깨우기 재시도를 이미 쓴 후보. 요청마다 한 번이면 GPU 없는 PC 에서 첫 후보(h264_mf)가 그것을 써 버려, 세션 시작의 깨우기가
-    /// 듣지 않았을 때 다음 후보에는 남지 않는다(0.95.8 VM — 설계서 D-9 의 알려진 한계).
+    /// 화면 깨우기 재시도를 이미 쓴 후보. 요청마다 한 번이면 첫 후보가 그것을 써 버려, 세션 시작의 깨우기가 듣지 않았을 때 다음 후보에는
+    /// 남지 않는다(0.95.8 VM — 설계서 D-9 의 알려진 한계).
     display_woken_for_candidate: Option<usize>,
 }
 
@@ -431,7 +432,7 @@ impl CaptureSupervision {
         let code = child.reap(exit_grace);
         self.net.send_message(&AgentToNetMessage::CaptureExited { code });
         let Some(wanted) = &mut self.wanted else { return };
-        // 화면 보호기 · UAC 동안 캡쳐는 인코더와 상관없이 바로 끝난다. 이것을 실패로 세면 하드웨어 → 소프트웨어로 내려가고 끝내 세션을
+        // 화면 보호기 · UAC 동안 캡쳐는 인코더와 상관없이 바로 끝난다. 이것을 실패로 세면 다음 후보로 내려가고 끝내 세션을
         // 끊는다(2026-11-30 ffmpeg 실측) — 후보를 그대로 두고 데스크톱이 돌아오기를 기다린다. `--capture` 자식은 원본 탓인 끝을 종료
         // 코드로 직접 말한다(접근 거부 · 모드 변경) — 입력 데스크톱을 다시 재기 전에 끝나도 같은 취급이다.
         let desktop_is_elsewhere = (self.desktop_is_elsewhere)();
@@ -453,7 +454,7 @@ impl CaptureSupervision {
         }
         if verdict == FailedCaptureRunVerdict::StartAsThisUserOnce {
             // 화면 탓이 아닌데 SYSTEM 캡쳐가 한 장도 못 냈다 — 이 PC 에서는 SYSTEM 이 복제 · 인코딩을 못 하는 것일 수 있다(부록 D-7 의 가정).
-            // 인코더 탓으로 세면 하드웨어 인코더를 버리거나 세션을 끊는다 — 세지 않고 다음 한 번은 이 사용자로 띄운다.
+            // 인코더 탓으로 세면 후보를 버리거나 세션을 끊는다 — 세지 않고 다음 한 번은 이 사용자로 띄운다.
             agent_log!("the SYSTEM capture child ended (exit code {code:?}) without a frame for a reason other than the screen; the next try starts the capture child as this user");
             self.relay_choice.skip_once = true;
             return self.launch_current_candidate();
@@ -1119,8 +1120,8 @@ mod tests {
     #[test]
     fn a_failed_capture_run_is_one_line_and_only_screen_codec_runs_carry_the_screen_codec_tag() {
         assert_eq!(
-            capture_run_failure_line("gsc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited, EncoderFallbackStep::NextCandidate { candidate: 1 }, (0, 2), Some("mf-hw")),
-            format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit={CAPTURE_EXIT_ENCODER_OPEN_FAILED} then=next-candidate encoder=mf-hw")
+            capture_run_failure_line("gsc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited, EncoderFallbackStep::NextCandidate { candidate: 1 }, (0, 2), Some("h264_mf_sw")),
+            format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit={CAPTURE_EXIT_ENCODER_OPEN_FAILED} then=next-candidate encoder=h264_mf_sw")
         );
         assert_eq!(
             capture_run_failure_line("gsc", None, CaptureRunEnd::FirstFrameTimeout, EncoderFallbackStep::Retry { delay_ms: 500 }, (2, 5), None),
@@ -1186,19 +1187,19 @@ mod tests {
         };
         let mut supervisor = supervisor_for_stand_ins(net, || false, Some(wake), |_| {});
         let program = Some(std::env::current_exe().unwrap());
-        supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("hardware", 7), stand_in_exiting_with("software", 7)] });
-        // 후보마다: 깨우기 재시도(1초) 뒤 둘째 실행도 끝나면 그때 센다 — 하드웨어는 다음 후보로, 마지막 후보는 백오프 재시도로
+        supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("first", 7), stand_in_exiting_with("second", 7)] });
+        // 후보마다: 깨우기 재시도(1초) 뒤 둘째 실행도 끝나면 그때 센다 — 첫 후보는 다음 후보로, 마지막 후보는 백오프 재시도로
         wait_for_messages(&written, "two runs of each candidate", |messages| messages.len() >= 5);
         supervisor.stop_and_wait();
 
         let written = written_net_frames(&written);
         let messages = exited_frames(&written);
-        assert_eq!(messages[..5], [&exited_with(7), &exited_with(7), &fell_back_to("software"), &exited_with(7), &exited_with(7)], "{messages:?}");
-        // 요청마다 한 번이던 때는 1 — 소프트웨어 후보에는 깨우기가 남지 않았다
+        assert_eq!(messages[..5], [&exited_with(7), &exited_with(7), &fell_back_to("second"), &exited_with(7), &exited_with(7)], "{messages:?}");
+        // 요청마다 한 번이던 때는 1 — 둘째 후보에는 깨우기가 남지 않았다
         assert_eq!(DISPLAY_WAKES_FOR_AMBIGUOUS_EXIT_TEST.load(Ordering::SeqCst), 2, "{messages:?}");
     }
 
-    /// GPU 없는 PC 의 순서 — 하드웨어 후보가 인코더를 못 열어 끝나면 깨우기를 쓰지 않고 다음 후보로 가고, 그 후보가 프레임 없이 끝날 때 쓴다.
+    /// 첫 후보가 인코더를 못 열어 끝나면 깨우기를 쓰지 않고 다음 후보로 가고, 그 후보가 프레임 없이 끝날 때 쓴다.
     #[test]
     fn an_encoder_that_cannot_open_falls_back_without_waking_the_display() {
         use std::sync::atomic::Ordering;
@@ -1208,15 +1209,15 @@ mod tests {
         };
         let mut supervisor = supervisor_for_stand_ins(net, || false, Some(wake), |_| {});
         let program = Some(std::env::current_exe().unwrap());
-        let candidates = vec![stand_in_exiting_with("hardware", CAPTURE_EXIT_ENCODER_OPEN_FAILED), stand_in_exiting_with("software", 7)];
+        let candidates = vec![stand_in_exiting_with("first", CAPTURE_EXIT_ENCODER_OPEN_FAILED), stand_in_exiting_with("second", 7)];
         supervisor.start(CaptureRequest { program, candidates });
-        wait_for_messages(&written, "the software candidate's wake retry", |messages| messages.len() >= 4);
+        wait_for_messages(&written, "the second candidate's wake retry", |messages| messages.len() >= 4);
         supervisor.stop_and_wait();
 
         let written = written_net_frames(&written);
         let messages = exited_frames(&written);
-        // 깨우기를 썼다면 하드웨어가 한 번 더 돌아 둘째가 24 였다
-        assert_eq!(messages[..4], [&exited_with(CAPTURE_EXIT_ENCODER_OPEN_FAILED), &fell_back_to("software"), &exited_with(7), &exited_with(7)], "{messages:?}");
+        // 깨우기를 썼다면 첫 후보가 한 번 더 돌아 둘째 메시지가 24 였다
+        assert_eq!(messages[..4], [&exited_with(CAPTURE_EXIT_ENCODER_OPEN_FAILED), &fell_back_to("second"), &exited_with(7), &exited_with(7)], "{messages:?}");
         assert_eq!(DISPLAY_WAKES_FOR_ENCODER_OPEN_FAILURE_TEST.load(Ordering::SeqCst), 1, "{messages:?}");
     }
 
@@ -1255,21 +1256,21 @@ mod tests {
         assert!(matches!(messages[0], AgentToNetMessage::CaptureExited { code: Some(_) }), "{messages:?}");
     }
 
-    /// 잠긴 GPU 없는 PC 의 순서(2026-12-11 VM) — 하드웨어 후보가 인코더를 못 열었다고 말하면 데스크톱이 딴 데 있어도 다음 후보로 간다.
+    /// 잠긴 PC 의 순서(2026-12-11 VM) — 첫 후보가 인코더를 못 열었다고 말하면 데스크톱이 딴 데 있어도 다음 후보로 간다.
     #[test]
     fn an_encoder_exit_while_the_desktop_is_elsewhere_falls_back_instead_of_waiting() {
         for code in [CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_NOT_IN_THIS_BUILD, CAPTURE_EXIT_BAD_ARGS] {
             let (net, written) = memory_net_writer();
             let mut supervisor = supervisor_for_stand_ins(net, || true, None, |_| {});
             let program = Some(std::env::current_exe().unwrap());
-            supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("hardware", code), stand_in_exiting_with("software", 7)] });
-            // 옛 동작이면 하드웨어를 1초 뒤 다시 띄워 둘째도 같은 코드였다
+            supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("first", code), stand_in_exiting_with("second", 7)] });
+            // 옛 동작이면 첫 후보를 1초 뒤 다시 띄워 둘째도 같은 코드였다
             wait_for_messages(&written, "the end after the first run", |messages| messages.len() >= 2);
             supervisor.stop_and_wait();
 
             let written = written_net_frames(&written);
             let messages = exited_frames(&written);
-            assert_eq!(messages[..2], [&exited_with(code), &fell_back_to("software")], "exit code {code}: {messages:?}");
+            assert_eq!(messages[..2], [&exited_with(code), &fell_back_to("second")], "exit code {code}: {messages:?}");
         }
     }
 
@@ -1406,8 +1407,8 @@ mod tests {
             // 입력 데스크톱은 사용자 것이다 — 원본이 거부된 것은 자식의 종료 코드로만 안다
             let mut supervisor = supervisor_for_stand_ins(net, || false, None, |_| panic!("an unavailable screen is not an encoder failure"));
             let program = Some(std::env::current_exe().unwrap());
-            supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("hardware", code), stand_in_exiting_with("software", code)] });
-            // 인코더 탓으로 셌다면 첫 실행 뒤 곧바로 둘째 후보로 넘어간다(알림) — 하드웨어에서 소프트웨어로 잘못 내려앉는다
+            supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("first", code), stand_in_exiting_with("second", code)] });
+            // 인코더 탓으로 셌다면 첫 실행 뒤 곧바로 둘째 후보로 잘못 넘어간다(알림)
             wait_for_messages(&written, "two ends or a fallback", |messages| messages.len() >= 2);
             supervisor.stop_and_wait();
 
@@ -1747,14 +1748,14 @@ mod tests {
         }
     }
 
-    /// 주 모니터를 품질 단마다, 후보 목록 그대로 한 번 · 소프트웨어 후보(MFT)만으로 한 번 잡는다(여섯 번 × 3초) — 띄우는 것은
-    /// 도우미 자신의 `--capture` 다(ffmpeg 없음). 화면이 실제로 이 프로세스의 메모리를 지나가므로 평소에는 돌지 않는다:
+    /// 주 모니터를 품질 단마다 H.264 후보(소프트웨어 MFT)로 한 번씩 잡는다(세 번 × 3초) — 띄우는 것은 도우미 자신의 `--capture` 다
+    /// (ffmpeg 없음). 화면이 실제로 이 프로세스의 메모리를 지나가므로 평소에는 돌지 않는다:
     /// `cargo build -p gpv-remote-bins` 뒤 `cargo test -p gpv-remote-agent -- --ignored --nocapture the_real_primary_display`
     #[cfg(windows)]
     #[test]
     #[ignore = "captures the real screen"]
     fn the_real_primary_display_is_captured_as_flv_the_viewer_accepts() {
-        use crate::capture_args::{capture_frame_size, software_encoder_frame_size};
+        use crate::capture_args::software_encoder_frame_size;
         use crate::desktop_backend::DesktopBackend;
         use gpv_remote_core::wire::{VIEWER_MAX_HEIGHT_DEFAULT, VIEWER_MAX_WIDTH_DEFAULT};
         const CAPTURE_FOR: Duration = Duration::from_millis(3_000);
@@ -1769,35 +1770,28 @@ mod tests {
         let _flashing = FlashingTestWindow::show_at(40, 40);
         let viewer_box = crate::desktop_backend::ViewerCaptureBox { max_width: VIEWER_MAX_WIDTH_DEFAULT, max_height: VIEWER_MAX_HEIGHT_DEFAULT };
         for rung in 0..=2u8 {
-            // 소프트웨어 후보(Windows 의 MFT)도 따로 — 목록 그대로면 앞 후보가 채택돼 뒤 후보를 재지 않는다
-            let mf_software_only: Vec<_> = backend.capture_child_specs(primary.id, rung, viewer_box, false).into_iter().filter(|spec| spec.encoder_name == "h264_mf_sw").collect();
-            for candidates in [backend.capture_child_specs(primary.id, rung, viewer_box, false), mf_software_only] {
-                let candidate_names: Vec<&str> = candidates.iter().map(|spec| spec.encoder_name).collect();
-                let run = capture_the_real_screen(&agent, candidates, CAPTURE_FOR);
-                let streamed_for = CAPTURE_FOR.saturating_sub(run.first_frame_after);
-                let kbps = run.flv_bytes as u64 * 8 / streamed_for.as_millis().max(1) as u64;
-                println!(
-                    "  rung {rung} {candidate_names:?} -> {}: first frame after {:?}, {} frames ({:.1} fps), {kbps} kbps, {}x{} {}",
-                    run.adopted_encoder,
-                    run.first_frame_after,
-                    run.frames,
-                    run.frames as f64 / streamed_for.as_secs_f64(),
-                    run.picture.0,
-                    run.picture.1,
-                    run.codec
-                );
-                // 열거한 크기가 물리 픽셀이 아니면(DPI 인식 선언이 빠지면) 여기서 어긋난다 — Desktop Duplication 은 언제나 물리 픽셀을 낸다
-                let software = run.adopted_encoder != "h264_mf";
-                let expected_size = if software { software_encoder_frame_size } else { capture_frame_size }(primary.width, primary.height, rung, viewer_box);
-                assert_eq!(run.picture, expected_size, "rung {rung} {}", run.adopted_encoder);
-                // 감독 루프의 첫 프레임 기한(2초) — 넘기면 실제 세션에서는 다음 후보로 내려간다
-                assert!(run.first_frame_after < Duration::from_millis(ENCODER_FIRST_FRAME_TIMEOUT_MS), "rung {rung} {}: {:?}", run.adopted_encoder, run.first_frame_after);
-                // 창이 계속 바뀌므로 상한 fps 의 1/4 은 넘게 나온다.
-                let least_fps = f64::from(if software { [30, 30, 15] } else { [60, 30, 15] }[usize::from(rung)]) / 4.0;
-                assert!(run.frames as f64 >= least_fps * streamed_for.as_secs_f64(), "rung {rung} {}: {} frames", run.adopted_encoder, run.frames);
-                let max_kbps = MAX_KBPS_BY_RUNG[usize::from(rung)];
-                assert!(kbps <= max_kbps * 13 / 10, "rung {rung} {}: {kbps} kbps over the {max_kbps} kbps cap", run.adopted_encoder);
-            }
+            let run = capture_the_real_screen(&agent, backend.capture_child_specs(primary.id, rung, viewer_box, false), CAPTURE_FOR);
+            let streamed_for = CAPTURE_FOR.saturating_sub(run.first_frame_after);
+            let kbps = run.flv_bytes as u64 * 8 / streamed_for.as_millis().max(1) as u64;
+            println!(
+                "  rung {rung} {}: first frame after {:?}, {} frames ({:.1} fps), {kbps} kbps, {}x{} {}",
+                run.adopted_encoder,
+                run.first_frame_after,
+                run.frames,
+                run.frames as f64 / streamed_for.as_secs_f64(),
+                run.picture.0,
+                run.picture.1,
+                run.codec
+            );
+            // 열거한 크기가 물리 픽셀이 아니면(DPI 인식 선언이 빠지면) 여기서 어긋난다 — Desktop Duplication 은 언제나 물리 픽셀을 낸다
+            assert_eq!(run.picture, software_encoder_frame_size(primary.width, primary.height, rung, viewer_box), "rung {rung} {}", run.adopted_encoder);
+            // 감독 루프의 첫 프레임 기한(2초) — 넘기면 실제 세션에서는 실패로 센다
+            assert!(run.first_frame_after < Duration::from_millis(ENCODER_FIRST_FRAME_TIMEOUT_MS), "rung {rung} {}: {:?}", run.adopted_encoder, run.first_frame_after);
+            // 창이 계속 바뀌므로 상한 fps 의 1/4 은 넘게 나온다.
+            let least_fps = f64::from([30, 30, 15][usize::from(rung)]) / 4.0;
+            assert!(run.frames as f64 >= least_fps * streamed_for.as_secs_f64(), "rung {rung} {}: {} frames", run.adopted_encoder, run.frames);
+            let max_kbps = MAX_KBPS_BY_RUNG[usize::from(rung)];
+            assert!(kbps <= max_kbps * 13 / 10, "rung {rung} {}: {kbps} kbps over the {max_kbps} kbps cap", run.adopted_encoder);
         }
     }
 

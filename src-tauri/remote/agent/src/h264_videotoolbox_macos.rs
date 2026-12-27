@@ -16,7 +16,7 @@ struct VideoToolboxRateControl {
     limit_bytes_per_second: i64,
 }
 
-/// 하드웨어 MFT 경로(`mf_hardware_rate_control` — 평균 3/4 · 최대 = 단의 상한)와 같은 비율. VideoToolbox 의 평균은 목표일 뿐 상한이
+/// 소프트웨어 MFT 경로(`mf_software_rate_control` — 평균 3/4 · 최대 = 단의 상한)와 같은 비율. VideoToolbox 의 평균은 목표일 뿐 상한이
 /// 아니라서 상한은 `DataRateLimits` 의 1초 구간으로 건다. [미실측] 상한이 실제로 지켜지는지는 Mac 에서 잰다.
 fn videotoolbox_rate_control(max_kbps: u32) -> VideoToolboxRateControl {
     let max_bps = i64::from(max_kbps) * 1000;
@@ -438,7 +438,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_rate_follows_the_rungs_cap_like_the_hardware_mft() {
+    fn the_rate_follows_the_rungs_cap_like_the_software_mft() {
         assert_eq!(videotoolbox_rate_control(8_000), VideoToolboxRateControl { average_bps: 6_000_000, limit_bytes_per_second: 1_000_000 });
         assert_eq!(videotoolbox_rate_control(1_500), VideoToolboxRateControl { average_bps: 1_125_000, limit_bytes_per_second: 187_500 });
         // 직결 최고 상한(16000k)도 넘치지 않는다

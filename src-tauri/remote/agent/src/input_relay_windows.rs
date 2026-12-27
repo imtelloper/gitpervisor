@@ -1726,7 +1726,7 @@ mod tests {
 
     /// `capture_args` 가 조립하는 모양 그대로.
     fn canonical_capture_args() -> Vec<String> {
-        strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "mf-hw", "--size", "1920x1080", "--fps", "60", "--max-kbps", "8000"])
+        strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "mf-sw", "--size", "1920x1080", "--fps", "60", "--max-kbps", "8000"])
     }
 
     #[test]

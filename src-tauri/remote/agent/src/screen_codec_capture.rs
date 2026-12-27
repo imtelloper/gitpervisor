@@ -526,7 +526,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
                 None
             }
             Some((Ok((kind, quality)), capture_took, encode_took)) => {
-                stats.on_frame(capture_took, encode_took, Some(out.len()));
+                stats.on_frame(capture_took, encode_took, out.len());
                 // 띠는 첫 장의 그림을 나눠 내는 동안 원본이 더 바뀌었을 수 있다 — 바뀐 때를 싣지 않는다
                 let changed = if is_strip { None } else { source.shown_picture_changed_at() };
                 frame_log.on_frame(ts_ms, capture_took, encode_took, out.len(), Some(quality), kind == EncodedScreenFrame::Reset, changed, Some(request_window));

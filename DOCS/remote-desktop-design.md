@@ -871,7 +871,7 @@ ffmpeg의 `ddagrab`·인코더가 실시간으로 도는가다 — 실기 필수
 
 ### 6.1 계약 하나 — "캡쳐 자식의 stdout = FLV에 담긴 H.264"
 
-> **2026-12-01**: 캡쳐 자식을 ffmpeg 에서 도우미 자신의 `--capture` 모드(OS 캡쳐 API + 하드웨어 MFT / OpenH264)로 바꾸는 설계가
+> **2026-12-01**: 캡쳐 자식을 ffmpeg 에서 도우미 자신의 `--capture` 모드(OS 캡쳐 API + 자체 화면 코덱 · OS 의 H.264 인코더)로 바꾸는 설계가
 > `DOCS/remote-native-capture-design.md` 에 있다 — 이 절의 계약(stdout = FLV)은 그대로고 자식만 바뀐다. **N1~N4 구현됨(2026-12-02)** — 아래
 > §6.1~§6.3 의 ffmpeg 서술은 역사 기록이고, 지금 동작은 그 문서가 기준이다.
 
@@ -3715,7 +3715,7 @@ SYSTEM 캡쳐로 보안 데스크톱 화면도 그 프로그램이 받는다. **
 닫지 않는다.
 
 **미실측(실기 필요 — 격리 VM)**: SYSTEM DXGI 복제가 **Winlogon(UAC · 암호 입력) · 잠긴 Default(LockApp)**에서 프레임을 주는가(가장 덜 확인된 고리 —
-§5.6 4) · SYSTEM 토큰으로 하드웨어 MFT · D3D 장치가 열리는가 · 데스크톱 전환 복귀 시간(통과 기준 1초) · 중계 스레드의 `SetThreadDesktop` 성공 여부와
+§5.6 4) · SYSTEM 토큰으로 D3D 장치가 열리는가 · 데스크톱 전환 복귀 시간(통과 기준 1초) · 중계 스레드의 `SetThreadDesktop` 성공 여부와
 Winlogon에서의 `SendInput` · `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 상속과 동기 파이프 읽기 · 잡에 든 자식이 중계 종료와 같이 끝나는지 · 잠금 화면에서
 LockApp → LogonUI 전환 · Windows 10 · Server에서의 같은 흐름.
 

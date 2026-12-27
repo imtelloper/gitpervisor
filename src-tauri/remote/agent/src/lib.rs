@@ -73,8 +73,6 @@ mod displays_windows;
 #[cfg(target_os = "linux")]
 mod displays_x11;
 #[cfg(windows)]
-mod h264_mf_windows;
-#[cfg(windows)]
 mod h264_mf_software_windows;
 // 세션 · FFI 는 macOS 에만 있다 — 순수 함수(Annex B 변환 등)의 테스트는 어느 OS 에서나 돈다.
 #[cfg(any(target_os = "macos", test))]

@@ -2,7 +2,7 @@
 //! 감독 루프(`capture_supervisor`)가 도우미 자신을 이 모드로 띄운다 — stdout 계약은 ffmpeg 를 띄우던 때(N1 이전)와 같다(머리 9B →
 //! avcC 태그 → 영상 태그 …). stderr 에는 사유 한 줄만 쓴다. 화면 내용 · 픽셀은 어디에도 찍지 않는다(본 설계서 §11.6).
 //!
-//! 도는 조합: Windows 의 `dxgi:` + `mf-hw` · `mf-sw`, macOS 의 `macos:` + `vt`, `fake-agent` 빌드의 `test-pattern` + `mf-sw`(Windows) · `vt`(macOS),
+//! 도는 조합: Windows 의 `dxgi:` + `mf-sw`, macOS 의 `macos:` + `vt`, `fake-agent` 빌드의 `test-pattern` + `mf-sw`(Windows) · `vt`(macOS),
 //! 그리고 어느 원본이든 `gsc`(Linux 의 `x11:` · `pipewire:` 는 `gsc` 뿐 — Wayland 는 포털의 PipeWire 연결을 `--source-fd` 로 물려받는다).
 //! 그 밖(다른 OS 의 원본 · 이 OS 에 없는 인코더)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
 
@@ -55,8 +55,6 @@ pub(crate) enum NativeCaptureSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeCaptureEncoder {
-    /// Media Foundation 하드웨어 H.264 MFT(N2).
-    MfHardware,
     /// Windows 에 들어 있는 Microsoft H.264 소프트웨어 인코더 MFT(`h264_mf_software_windows`).
     MfSoftware,
     /// macOS 의 VideoToolbox H.264 인코더(`h264_videotoolbox_macos`).
@@ -69,7 +67,6 @@ impl NativeCaptureEncoder {
     /// `--encoder` 의 값이자 `HostNotice { encoderFallback }.detail` 과 로그에 싣는 이름.
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::MfHardware => "mf-hw",
             Self::MfSoftware => "mf-sw",
             Self::VideoToolbox => "vt",
             Self::ScreenCodec => "gsc",
@@ -203,7 +200,6 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
             "--source" => source.replace(parse_native_capture_source(value).ok_or_else(invalid)?).is_some(),
             "--encoder" => {
                 let parsed = match value.as_str() {
-                    "mf-hw" => NativeCaptureEncoder::MfHardware,
                     "mf-sw" => NativeCaptureEncoder::MfSoftware,
                     "vt" => NativeCaptureEncoder::VideoToolbox,
                     "gsc" => NativeCaptureEncoder::ScreenCodec,
@@ -290,7 +286,7 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
     };
     match (request.source, request.encoder) {
         #[cfg(feature = "fake-agent")]
-        (NativeCaptureSource::TestPattern, NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::VideoToolbox | NativeCaptureEncoder::ScreenCodec) => {
+        (NativeCaptureSource::TestPattern, _) => {
             // 벤치(`tests/bench/remote-fps.mjs`)가 장면 파일을 주면 시험 무늬 대신 그것을 띄운다
             match crate::capture_corpus::CorpusSource::from_env(request.width, request.height) {
                 Some(Ok(mut corpus)) => encode(&mut corpus),
@@ -324,10 +320,6 @@ pub(crate) fn run_native_capture(args: &[String]) -> i32 {
             }
         }
         #[cfg(windows)]
-        (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::MfHardware) => {
-            crate::capture_dxgi_windows::run_dxgi_capture_with_hardware_h264(adapter_index, output_index, &request)
-        }
-        #[cfg(windows)]
         (NativeCaptureSource::Dxgi { adapter_index, output_index }, NativeCaptureEncoder::MfSoftware | NativeCaptureEncoder::ScreenCodec) => {
             match crate::capture_dxgi_windows::DxgiBgraSource::open(adapter_index, output_index, &request, request.encoder == NativeCaptureEncoder::ScreenCodec) {
                 Ok(mut source) => encode(&mut source),
@@ -357,7 +349,7 @@ pub(crate) fn open_x11_capture_source(left: u32, top: u32, width: u32, height: u
     crate::capture_x11::X11CaptureSource::open(&display, rect, request)
 }
 
-/// BGRA 프레임을 내는 캡쳐 원본 — 시험 무늬 · X11 · Windows 의 CPU 경로가 구현한다.
+/// BGRA 프레임을 내는 캡쳐 원본 — DXGI · X11 · PipeWire · macOS · 시험 무늬가 구현한다.
 pub(crate) trait CaptureBgraSource {
     /// `wait_until` 까지 새 그림을 기다린다.
     /// Ok(Some(bgra)) = 내보낼 크기(`--size`)의 BGRA 한 장(행 간격 = 폭 × 4), Ok(None) = 그때까지 화면이 바뀌지 않았다(아무것도 내지 않는다),
@@ -391,36 +383,19 @@ pub(crate) trait CaptureBgraSource {
     }
 }
 
-/// 다음 프레임 태그 앞에 쓸 커서 모양 — 밀린 것은 버리고 최신 것 하나만 둔다. 하드웨어 경로는 인코더 이벤트 스레드가 쓰므로 나눠 쥔다.
-#[derive(Clone, Default)]
-pub(crate) struct CursorShapeInbox(std::sync::Arc<std::sync::Mutex<Option<gpv_remote_core::flv::FlvCursorShape>>>);
-
-impl CursorShapeInbox {
-    pub(crate) fn put(&self, shape: gpv_remote_core::flv::FlvCursorShape) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(shape);
-    }
-
-    fn take(&self) -> Option<gpv_remote_core::flv::FlvCursorShape> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-}
-
 /// 인코더가 낸 액세스 유닛(Annex B)을 FLV 로 쓴다 — 첫 SPS/PPS 로 파일 머리 + avcC 태그를 한 번, 그 뒤로는 프레임 태그만.
 /// 커서 모양은 script 태그로 프레임 태그 바로 앞, 같은 쓰기에 끼운다 — 새 실행의 첫 조각이 파일 머리로 시작한다는 계약(net 이 실행을
 /// 그것으로 가른다)을 깨지 않는다.
 pub(crate) struct FlvStreamWriter<W: std::io::Write> {
     output: W,
     wrote_config: bool,
-    cursor_shapes: CursorShapeInbox,
+    /// 다음 프레임 태그 앞에 쓸 커서 모양 — 밀린 것은 버리고 최신 것 하나만 둔다.
+    cursor_shape: Option<gpv_remote_core::flv::FlvCursorShape>,
 }
 
 impl<W: std::io::Write> FlvStreamWriter<W> {
     pub(crate) fn new(output: W) -> Self {
-        Self { output, wrote_config: false, cursor_shapes: CursorShapeInbox::default() }
-    }
-
-    pub(crate) fn cursor_shape_inbox(&self) -> CursorShapeInbox {
-        self.cursor_shapes.clone()
+        Self { output, wrote_config: false, cursor_shape: None }
     }
 
     /// 빈 유닛(건너뛴 장)은 아무것도 쓰지 않는다. Err(code) = 그 종료 코드로 끝낸다 — 파이프가 닫힌 것은 `CAPTURE_EXIT_OK`.
@@ -455,7 +430,7 @@ impl<W: std::io::Write> FlvStreamWriter<W> {
             return Err(CAPTURE_EXIT_ENCODE_FAILED);
         }
         if !unit.avcc_frame.is_empty() {
-            if let Some(shape) = self.cursor_shapes.take() {
+            if let Some(shape) = self.cursor_shape.take() {
                 match gpv_remote_core::flv::flv_cursor_shape_tag(&shape, ts_ms) {
                     Some(tag) => chunk.extend(tag),
                     None => agent_log!("capture: a cursor shape {shape:?} does not fit the tag limits; not sent"),
@@ -473,7 +448,6 @@ impl<W: std::io::Write> FlvStreamWriter<W> {
 }
 
 /// CPU 의 BGRA 를 받는 H.264 인코더 — Windows 의 MF 소프트웨어 MFT · macOS 의 VideoToolbox 가 구현하고 `run_bgra_capture` 가 쓴다.
-/// 하드웨어 MFT(`h264_mf_windows`)는 GPU 텍스처를 받고 출력을 스스로 써서 모양이 달라 여기 들지 않는다.
 pub(crate) trait BgraH264Encoder {
     /// `bgra` = 내보낼 크기의 BGRA 한 장(행 간격 = 폭 × 4). 돌려주는 것은 그 장의 Annex B 접근 단위 — 비어 있으면 이 장은 나가지 않았다
     /// (레이트 컨트롤이 건너뜀). `ts_ms` 는 실행 시작부터의 캡쳐 시각이다.
@@ -510,7 +484,6 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
     use std::time::{Duration, Instant};
 
     let mut writer = FlvStreamWriter::new(output);
-    let cursor_shapes = writer.cursor_shape_inbox();
     let frame_interval = Duration::from_secs(1) / request.fps;
     let started = Instant::now();
     let mut next_request = started;
@@ -574,11 +547,11 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
             }
         };
         let encode_took = encode_started.elapsed();
-        stats.on_frame(capture_took, encode_took, Some(annexb.len()));
+        stats.on_frame(capture_took, encode_took, annexb.len());
         frame_log.on_frame(ts_ms, capture_took, encode_took, annexb.len(), None, false, source.shown_picture_changed_at(), None);
         refine.on_real_frame(annexb.len());
         if let Some(shape) = source.take_cursor_shape() {
-            cursor_shapes.put(shape);
+            writer.cursor_shape = Some(shape);
         }
         if let Err(code) = writer.write_access_unit(annexb, ts_ms) {
             return code;
@@ -590,12 +563,13 @@ pub(crate) fn run_bgra_capture(source: &mut dyn CaptureBgraSource, request: &Nat
 /// (30fps 4000k · 15fps 1500k 의 54px)은 레이트 컨트롤이 움직임 마지막 장을 건너뛰어 화면에 앞 그림이 남고, 다시 넣으면 그 그림이 나온
 /// 뒤 +3.4~+6.8dB 오른다 — 마지막으로 바이트가 나온 장이 늦게는 +36장(1440p 15fps). 그 뒤는 13B 짜리 건너뛴 장뿐이다.
 const SOFTWARE_STILL_REFINE_FRAMES: u32 = 40;
-/// 실제 장의 출력이 장당 예산(상한 / fps)의 이 분의 일 이상이면 "눌렸다"로 본다 — 하드웨어 경로(`DXGI_STILL_REFINE_HEAVY_DIVISOR`)와 같은 기준.
+/// 실제 장의 출력이 장당 예산(상한 / fps)의 이 분의 일 이상이면 "눌렸다"로 본다 — 2026-12-08 1080p 글자 문서에서 예산 12.5KB 일 때 스크롤
+/// 장은 중앙값 6.3~15.8KB, 수렴한 화면의 깜빡이는 커서 장은 120~670B 였다(§8 표 1 · 4). 그 사이를 가른다.
 const SOFTWARE_STILL_REFINE_HEAVY_DIVISOR: u64 = 4;
 
-/// 정지 직후 화질 보정 장을 몇 장 더 넣을지(하드웨어 경로의 `DxgiStillRefine` 과 같은 규칙). BGRA 인코더는 한 장 넣고 그 장을 받으므로
-/// 출력 크기를 넣은 장마다 곧바로 안다. 하드웨어와 다른 점 하나: 레이트 컨트롤이 실제 장을 건너뛰면(빈 출력) 그 그림은 뷰어에 가지 않았다 — 눌린 것으로 보고
-/// 채운다. 보정 장의 출력은 아무리 커도 채우지 않고, 가벼운 실제 장(깜빡이는 커서)은 남은 수를 그대로 둔다.
+/// 정지 직후 화질 보정 장을 몇 장 더 넣을지. BGRA 인코더는 한 장 넣고 그 장을 받으므로 출력 크기를 넣은 장마다 곧바로 안다. 레이트 컨트롤이
+/// 실제 장을 건너뛰면(빈 출력) 그 그림은 뷰어에 가지 않았다 — 눌린 것으로 보고 채운다. 보정 장의 출력은 아무리 커도 채우지 않고, 가벼운 실제
+/// 장(깜빡이는 커서)은 남은 수를 그대로 둔다.
 #[derive(Debug)]
 pub(crate) struct SoftwareStillRefine {
     remaining: u32,
@@ -623,10 +597,9 @@ impl SoftwareStillRefine {
     }
 }
 
-/// 하드웨어 루프의 다음 캡쳐 시각. 눈금은 고정 간격으로 나아간다 — 잡은 시각부터 다시 세면 장마다 잡기 + 인코딩(1~2ms)만큼 주기가
+/// gsc 루프의 다음 캡쳐 시각. 눈금은 고정 간격으로 나아간다 — 잡은 시각부터 다시 세면 장마다 잡기 + 인코딩(1~2ms)만큼 주기가
 /// 밀려 60Hz 화면에서 몇 장에 한 번씩 수직 동기를 건너뛰었다(2026-12-08 실사용 로그: 1080p 60fps 요청이 54~57fps). 한 간격 넘게
 /// 늦었을 때만(멈춘 화면 · 느린 인코더 뒤) 잡은 시각부터 다시 센다 — 밀린 장을 몰아 내지 않는다.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn next_capture_due(due: std::time::Instant, captured_at: std::time::Instant, frame_interval: std::time::Duration) -> std::time::Instant {
     if captured_at > due + frame_interval {
         captured_at + frame_interval
@@ -643,45 +616,36 @@ pub(crate) struct CaptureLoopStats {
     since: std::time::Instant,
     frames: u32,
     unchanged: u32,
-    /// 하드웨어 루프의 정지 직후 화질 보정 장(같은 그림을 다시 넣은 장) — 낸 장(fps)에 섞지 않는다.
+    /// H.264 루프의 정지 직후 화질 보정 장(같은 그림을 다시 넣은 장) — 낸 장(fps)에 섞지 않는다.
     refine: u32,
     capture_total: std::time::Duration,
     capture_max: std::time::Duration,
     encode_total: std::time::Duration,
     encode_max: std::time::Duration,
-    /// 하드웨어 인코더는 출력을 직접 쓴다 — 그 경로에서는 None.
-    bytes: Option<u64>,
+    bytes: u64,
 }
 
 impl CaptureLoopStats {
     pub(crate) fn new(since: std::time::Instant) -> Self {
-        Self { since, frames: 0, unchanged: 0, refine: 0, capture_total: Default::default(), capture_max: Default::default(), encode_total: Default::default(), encode_max: Default::default(), bytes: None }
+        Self { since, frames: 0, unchanged: 0, refine: 0, capture_total: Default::default(), capture_max: Default::default(), encode_total: Default::default(), encode_max: Default::default(), bytes: 0 }
     }
 
     pub(crate) fn on_unchanged(&mut self) {
         self.unchanged += 1;
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn on_refine(&mut self) {
-        self.refine += 1;
-    }
-
-    /// 소프트웨어 루프의 보정 장 — 그 경로는 출력 바이트를 알아 kbps 에 넣는다(하드웨어는 `on_refine`).
     pub(crate) fn on_refine_output(&mut self, bytes: usize) {
         self.refine += 1;
-        self.bytes = Some(self.bytes.unwrap_or(0) + bytes as u64);
+        self.bytes += bytes as u64;
     }
 
-    pub(crate) fn on_frame(&mut self, capture: std::time::Duration, encode: std::time::Duration, bytes: Option<usize>) {
+    pub(crate) fn on_frame(&mut self, capture: std::time::Duration, encode: std::time::Duration, bytes: usize) {
         self.frames += 1;
         self.capture_total += capture;
         self.capture_max = self.capture_max.max(capture);
         self.encode_total += encode;
         self.encode_max = self.encode_max.max(encode);
-        if let Some(bytes) = bytes {
-            self.bytes = Some(self.bytes.unwrap_or(0) + bytes as u64);
-        }
+        self.bytes += bytes as u64;
     }
 
     /// 주기가 찼으면 한 줄을 돌려주고 새로 센다. 한 장도 안 낸 주기(화면이 멈춰 있음)는 알리지 않는다 — 보정 장만 나간 주기도 그렇다:
@@ -695,7 +659,7 @@ impl CaptureLoopStats {
             let secs = elapsed.as_secs_f64();
             let avg_ms = |total: std::time::Duration| total.as_secs_f64() * 1000.0 / f64::from(self.frames);
             format!(
-                "stats {:.1}s: sent {:.1} fps ({} frames, {} unchanged), grab avg {:.1} ms max {:.1} ms, encode avg {:.1} ms max {:.1} ms, {}{}",
+                "stats {:.1}s: sent {:.1} fps ({} frames, {} unchanged), grab avg {:.1} ms max {:.1} ms, encode avg {:.1} ms max {:.1} ms, {:.0} kbps{}",
                 secs,
                 f64::from(self.frames) / secs,
                 self.frames,
@@ -704,7 +668,7 @@ impl CaptureLoopStats {
                 self.capture_max.as_secs_f64() * 1000.0,
                 avg_ms(self.encode_total),
                 self.encode_max.as_secs_f64() * 1000.0,
-                self.bytes.map_or_else(|| "kbps unknown".to_owned(), |bytes| format!("{:.0} kbps", bytes as f64 * 8.0 / secs / 1000.0)),
+                self.bytes as f64 * 8.0 / secs / 1000.0,
                 if self.refine > 0 { format!(", {} refine", self.refine) } else { String::new() },
             )
         });
@@ -841,7 +805,7 @@ mod tests {
         let start = Instant::now();
         let mut stats = CaptureLoopStats::new(start);
         for _ in 0..100 {
-            stats.on_frame(Duration::from_millis(5), Duration::from_millis(15), Some(12_500));
+            stats.on_frame(Duration::from_millis(5), Duration::from_millis(15), 12_500);
         }
         stats.on_unchanged();
         assert_eq!(stats.report_if_due(start + Duration::from_secs(9)), None);
@@ -850,15 +814,15 @@ mod tests {
         // 멈춘 화면의 주기는 알리지 않는다
         stats.on_unchanged();
         assert_eq!(stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 2), None);
-        // 보정 장은 낸 장에 섞지 않고 끝에 따로 적는다
-        stats.on_frame(Duration::from_millis(1), Duration::from_millis(2), None);
+        // 보정 장은 낸 장에 섞지 않고 끝에 따로 적는다 — 바이트는 같이 센다
+        stats.on_frame(Duration::from_millis(1), Duration::from_millis(2), 5_000);
         for _ in 0..60 {
-            stats.on_refine();
+            stats.on_refine_output(2_000);
         }
         let line = stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 3).unwrap();
-        assert!(line.contains("sent 0.1 fps (1 frames, 0 unchanged)") && line.ends_with("kbps unknown, 60 refine"), "{line}");
+        assert!(line.contains("sent 0.1 fps (1 frames, 0 unchanged)") && line.ends_with(", 100 kbps, 60 refine"), "{line}");
         // 보정 장만 나간 주기도 알리지 않는다
-        stats.on_refine();
+        stats.on_refine_output(2_000);
         assert_eq!(stats.report_if_due(start + CAPTURE_STATS_INTERVAL * 4), None);
     }
 
@@ -921,7 +885,7 @@ mod tests {
             NativeCaptureArgs { source: NativeCaptureSource::TestPattern, encoder: NativeCaptureEncoder::MfSoftware, width: 1280, height: 720, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
             NativeCaptureArgs {
                 source: NativeCaptureSource::Dxgi { adapter_index: 1, output_index: 2 },
-                encoder: NativeCaptureEncoder::MfHardware,
+                encoder: NativeCaptureEncoder::MfSoftware,
                 width: 2560,
                 height: 1080,
                 fps: 60,
@@ -961,7 +925,7 @@ mod tests {
         }
         assert_eq!(
             requests[1].to_child_args().join(" "),
-            "--capture --source dxgi:1:2 --encoder mf-hw --size 2560x1080 --fps 60 --max-kbps 8000"
+            "--capture --source dxgi:1:2 --encoder mf-sw --size 2560x1080 --fps 60 --max-kbps 8000"
         );
         assert_eq!(requests[2].to_child_args()[2], "x11:1920,0,2560x1440");
         // gsc 의 스레드 몫 · 기둥 수 · 요청 창 보정 · 스트림 프로필은 상한 뒤 · `--no-cursor` 앞이다 — SYSTEM 캡쳐의 정규형 검사가 이 자리를 본다
@@ -1045,6 +1009,8 @@ mod tests {
             ("--fps", "0"),
             ("--max-kbps", "-5"),
             ("--encoder", "x264"),
+            // 하드웨어 MFT 경로는 걷어 냈다(2026-12-27) — 되살리지 않는다
+            ("--encoder", "mf-hw"),
             ("--source", "dxgi:1"),
             ("--source", "x11:0,0,0x720"),
             ("--source", "screen"),
@@ -1060,15 +1026,13 @@ mod tests {
         let line = |source: &str, encoder: &str| args(&format!("--source {source} --encoder {encoder} --size 640x360 --fps 30 --max-kbps 1500"));
         // Windows 에서는 화면을 잡는다(그 시험은 capture_supervisor.rs 의 #[ignore]) — 여기서는 없는 어댑터로 여는 데서 끝나는 것만 본다.
         #[cfg(not(windows))]
-        for encoder in ["mf-hw", "mf-sw"] {
+        for encoder in ["mf-sw", "gsc"] {
             assert_eq!(run_native_capture(&line("dxgi:0:0", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
         }
         #[cfg(windows)]
-        for encoder in ["mf-hw", "mf-sw", "gsc"] {
+        for encoder in ["mf-sw", "gsc"] {
             assert_eq!(run_native_capture(&line("dxgi:99:0", encoder)), CAPTURE_EXIT_SOURCE_OPEN_FAILED, "{encoder}");
         }
-        #[cfg(not(windows))]
-        assert_eq!(run_native_capture(&line("dxgi:0:0", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         // Linux 에서는 화면을 잡는다(그 시험은 tests/x11_capture_process.rs) — 여기서 부르면 테스트의 stdout 에 FLV 를 쏟는다.
         #[cfg(not(target_os = "linux"))]
         assert_eq!(run_native_capture(&line("x11:0,0,640x360", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
@@ -1088,7 +1052,6 @@ mod tests {
         assert_eq!(run_native_capture(&line("pipewire:63", "gsc")), CAPTURE_EXIT_BAD_ARGS);
         #[cfg(not(target_os = "linux"))]
         assert_eq!(run_native_capture(&line("pipewire:63", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
-        assert_eq!(run_native_capture(&line("test-pattern", "mf-hw")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         #[cfg(not(feature = "fake-agent"))]
         for encoder in ["gsc", "mf-sw", "vt"] {
             assert_eq!(run_native_capture(&line("test-pattern", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
@@ -1222,9 +1185,8 @@ mod tests {
         let p_frame: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x04];
         let shape = |hot_x: u16| FlvCursorShape { width: 2, height: 2, hot_x, hot_y: 0, rgba: vec![255; 16] };
         let mut writer = FlvStreamWriter::new(Vec::new());
-        let inbox = writer.cursor_shape_inbox();
-        inbox.put(shape(0));
-        inbox.put(shape(1));
+        writer.cursor_shape = Some(shape(0));
+        writer.cursor_shape = Some(shape(1));
         assert_eq!(writer.write_access_unit(&[], 0), Ok(()));
         assert!(writer.output.is_empty(), "no shape tag before the file head");
         assert_eq!(writer.write_access_unit(idr, 0), Ok(()));
@@ -1232,7 +1194,7 @@ mod tests {
         assert!(flv_chunk_starts_new_file(&writer.output));
         assert_eq!(writer.write_access_unit(&[], 33), Ok(()));
         // 틀린 모양은 쓰지 않고 다음 프레임은 그대로 나간다
-        inbox.put(FlvCursorShape { width: 200, ..shape(0) });
+        writer.cursor_shape = Some(FlvCursorShape { width: 200, ..shape(0) });
         assert_eq!(writer.write_access_unit(p_frame, 33), Ok(()));
         let mut parser = FlvVideoParser::new();
         parser.feed(&writer.output);

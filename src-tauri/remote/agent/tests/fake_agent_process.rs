@@ -363,8 +363,11 @@ fn the_screen_step_picks_the_stream_profile_and_the_switch_only_forces_it() {
             let AgentOutput::Video(chunk) = agent.next_output() else { continue };
             parser.feed(&chunk);
             while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
-                if let FlvVideoItem::ScreenConfig(bytes) = item {
-                    break 'header bytes;
+                match item {
+                    FlvVideoItem::ScreenConfig(bytes) => break 'header bytes,
+                    // PC 가 바쁘면 gsc 자식이 첫 장 기한(2초)을 넘겨 H.264 로 내려간다 — 그 뒤로는 gsc 머리가 오지 않는다(2026-12-27 에 끝없이 기다렸다)
+                    FlvVideoItem::AvcConfig(_) => panic!("case {index}: the run fell back to H.264 before its first gsc frame"),
+                    _ => {}
                 }
             }
         };

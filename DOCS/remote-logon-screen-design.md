@@ -712,7 +712,7 @@ macOS 13+는 `/Library/LaunchDaemons`에 항목이 생기면 "백그라운드 �
 
 각 단계 = 커밋 하나 이상 · 단계마다 자동 검사(`cargo test` · `tsc --noEmit` · 관련 스위트)를 같이 남긴다. **실기는 격리 VM에서만**(`F:\gpv-update-test` ·
 `scripts/update-test` — win11 · win10 VM. 이 PC에서 서비스 등록 · 예약 작업 · 설치 파일 실행 금지). **VM은 Hyper-V 확장 세션을 끄고 기본 콘솔로** 연다 — 확장
-세션은 RDP라 "콘솔 세션"이 아니게 되어 잰 것이 무효다. 입력은 VM 가상 키보드로. **VM에는 GPU가 없어 하드웨어 인코더 경로는 잴 수 없다**(소프트웨어 인코더만).
+세션은 RDP라 "콘솔 세션"이 아니게 되어 잰 것이 무효다. 입력은 VM 가상 키보드로. **VM에는 GPU가 없다** — GPU 가 있는 PC의 캡쳐 경로(비디오 프로세서 · 변화 지도)는 잴 수 없다.
 Server VM은 없다 → Server 항목은 전부 "미실측".
 
 ### 8.1 P0 확인 표(스파이크 — `.spike/`, 제품 코드 아님)
@@ -796,7 +796,7 @@ L 단계의 자동 테스트는 이 개발기(Windows)의 `cargo test`로 도는
 
 ## 10. 미실측 목록(실기에서 채운다)
 
-§8.1 가운데 남은 것(P0 9 같은 호스트 키 · P0 10 빠른 시작 · P0 12의 `TOKEN_IMPERSONATE`) + 인계 공백(목표 10초) · 로그온 화면 상한의 실제 사용감 · LocalService 프로세스의 방화벽 · 프록시 동작(홀펀칭 · 릴레이 폴백) · 하드웨어 인코더
+§8.1 가운데 남은 것(P0 9 같은 호스트 키 · P0 10 빠른 시작 · P0 12의 `TOKEN_IMPERSONATE`) + 인계 공백(목표 10초) · 로그온 화면 상한의 실제 사용감 · LocalService 프로세스의 방화벽 · 프록시 동작(홀펀칭 · 릴레이 폴백) · GPU 가 있는 PC의 캡쳐
 경로(VM에 GPU 없음) · Windows 10 · 11 각각 · **Server 전부**(VM 없음) · 백신(V3 · Defender)이 무서명 서비스를 막는가 · Tauri/tao의 세션 종료 통지.
 
 **macOS(장비 없음 — 전부 L0 · L2~L5 실기)**: LoginWindow 에이전트의 기동 · 로그인 때 종료 · 로그인 창에서 `CGDisplayCreateImage`가 실제 화면을 담는가(macOS 14 · 15 ·

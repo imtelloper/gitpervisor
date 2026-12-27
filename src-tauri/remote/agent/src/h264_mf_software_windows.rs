@@ -1,6 +1,6 @@
 //! `--capture --encoder mf-sw`: Windows 에 들어 있는 Microsoft H.264 소프트웨어 인코더 MFT(동기 — `CLSID_MSH264EncoderMFT`).
 //! Windows 라이선스로 덮이고 받을 것이 없어서 권한 있는 프로세스(로그온 화면 서비스 · 권한 입력 중계가 띄운 SYSTEM 캡쳐)에서도 쓴다.
-//! 후보 순서는 하드웨어 MFT → 이것(capture_args.rs).
+//! Windows 의 H.264 후보는 이것 하나다(capture_args.rs).
 //! 이 MFT 가 없는 판(Windows N · KN, Media Foundation 기능이 없는 Server)에서는 열기 실패(`CAPTURE_EXIT_ENCODER_OPEN_FAILED`)로 끝나
 //! 감독 루프가 다음 후보로 간다.
 //!
@@ -8,24 +8,27 @@
 
 use std::mem::ManuallyDrop;
 
-use windows::core::Interface;
+use windows::core::{Interface, GUID, PWSTR};
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH264VProfile_High, IMFActivate, IMFTransform, MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_IYUV,
-    MFMediaType_Video, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncNumWorkerThreads, CODECAPI_AVLowLatencyMode, ICodecAPI, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High, ICodecAPI, IMFActivate, IMFMediaType, IMFTransform, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_IYUV,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, CLSID_MSH264EncoderMFT,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncNumWorkerThreads,
+    CODECAPI_AVLowLatencyMode, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_MT_AVG_BITRATE, MF_MT_MPEG2_PROFILE, MF_VERSION,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_VERSION,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 
-use crate::h264_mf_windows::{
-    join_com_multithreaded_apartment, media_foundation_available, mf_hardware_rate_control, mf_variant_bool, mf_variant_u32, mft_friendly_name,
-    video_media_type, MfCodecProperty, MfHardwareRateControl, MF_TICKS_PER_MS,
-};
 use crate::native_capture::BgraH264Encoder;
+
+/// MF 샘플 시각의 단위(100ns)로 1ms.
+const MF_TICKS_PER_MS: i64 = 10_000;
 
 /// 이 MFT 의 워커 스레드 수 — 논리 프로세서의 절반(1~4). 원격 화면을 보내는 동안에도 호스트 사용자가 PC 를 쓴다.
 fn mf_software_worker_threads(logical_processors: usize) -> u32 {
@@ -33,17 +36,113 @@ fn mf_software_worker_threads(logical_processors: usize) -> u32 {
 }
 
 /// `AVEncCommonQualityVsSpeed`. 이 MFT 는 0~33 · 34~66 · 67~100 세 구간으로만 가른다(값마다 바이트까지 같다). 0~33 은 1080p 30fps
-/// 4000k 의 가혹한 무늬(움직이는 글자 + 잡음, `still_picture_measure`)에서 상한을 지키지 못하고(30670 kbps) 화질이 14dB 로 무너졌다 —
+/// 4000k 의 가혹한 무늬(움직이는 글자 + 잡음, `measure_tests::moving_screen_luma`)에서 상한을 지키지 못하고(30670 kbps) 화질이 14dB 로 무너졌다 —
 /// 34~66 은 2641 kbps · 27.8dB, 장당 9~10ms(2026-12-15 실측 — 버퍼 250ms 때, 이 PC 24 논리 프로세서 · 워커 4). 67~100 은 느리기만 하고
 /// 낫지 않다.
 const MF_SOFTWARE_QUALITY_VS_SPEED: u32 = 50;
 
-/// 하드웨어 경로의 값(`mf_hardware_rate_control` — PeakConstrainedVBR, 평균 3/4 · 최대 = 단의 상한)에서 버퍼만 500ms 로 늘린다. 250ms 면
-/// 이 MFT 의 레이트 컨트롤이 무너진다: 1080p 글자 문서를 장마다 54px 스크롤할 때 15fps 1500k 가 6190 kbps(1초 창 최대 10391) · 22dB,
-/// 2560×1440 은 8482 kbps 였다. 500ms 는 1228 kbps(1초 창 최대 1776) · 27.9dB, 30fps 4000k · 8000k 는 250ms 와 같거나 낫다
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MfRateControl {
+    mean_bps: u32,
+    max_bps: u32,
+    buffer_bits: u32,
+}
+
+/// PeakConstrainedVBR 의 값: 최대 = 단의 상한, 평균 = 그 3/4, 버퍼 = 상한의 500ms. 버퍼가 250ms 면 이 MFT 의 레이트 컨트롤이 무너진다:
+/// 1080p 글자 문서를 장마다 54px 스크롤할 때 15fps 1500k 가 6190 kbps(1초 창 최대 10391) · 22dB, 2560×1440 은 8482 kbps 였다.
+/// 500ms 는 1228 kbps(1초 창 최대 1776) · 27.9dB, 30fps 4000k · 8000k 는 250ms 와 같거나 낫다
 /// (400ms 1220 · 750ms 1352 · 1s 1490 kbps — 1s 는 UnconstrainedVBR 과 바이트까지 같다. 2026-12-15 실측).
-fn mf_software_rate_control(max_kbps: u32) -> MfHardwareRateControl {
-    MfHardwareRateControl { buffer_bits: max_kbps.saturating_mul(500), ..mf_hardware_rate_control(max_kbps) }
+fn mf_software_rate_control(max_kbps: u32) -> MfRateControl {
+    let max_bps = max_kbps.saturating_mul(1000);
+    MfRateControl { mean_bps: max_bps / 4 * 3, max_bps, buffer_bits: max_kbps.saturating_mul(500) }
+}
+
+fn mf_variant_u32(value: u32) -> VARIANT {
+    let mut variant = VARIANT::default();
+    // SAFETY: 기본값(VT_EMPTY)에 형과 값을 같이 적는다 — 해제할 자원이 없는 형이다.
+    unsafe {
+        (*variant.Anonymous.Anonymous).vt = VT_UI4;
+        (*variant.Anonymous.Anonymous).Anonymous.ulVal = value;
+    }
+    variant
+}
+
+fn mf_variant_bool(value: bool) -> VARIANT {
+    let mut variant = VARIANT::default();
+    // SAFETY: 위와 같다.
+    unsafe {
+        (*variant.Anonymous.Anonymous).vt = VT_BOOL;
+        (*variant.Anonymous.Anonymous).Anonymous.boolVal = value.into();
+    }
+    variant
+}
+
+/// 인코더 속성 하나. `required` 가 거부되면 이 MFT 로는 상한을 지킬 수 없다 — 열지 못한 것으로 친다.
+struct MfCodecProperty {
+    name: &'static str,
+    key: GUID,
+    value: VARIANT,
+    required: bool,
+}
+
+/// Windows N · KN 판은 Media Feature Pack 이 없으면 mfplat.dll 이 없다. 도우미 exe 는 그것을 지연 로드하므로(remote/bins/build.rs) MF 함수를
+/// 처음 부르기 전에 반드시 이것을 거친다 — 건너뛰면 지연 로드 실패 예외(0xC06D007E)로 캡쳐 자식이 죽어, 열기 실패 종료 코드로 다음 인코더
+/// 후보로 넘어가지 못한다.
+fn media_foundation_available() -> Result<(), String> {
+    system32_library_loads("mfplat.dll")
+        .map_err(|error| format!("Media Foundation is not on this Windows (mfplat.dll: {error}) — N and KN editions need the Media Feature Pack"))
+}
+
+fn system32_library_loads(name: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // System32 에서만 찾는다 — 작업 폴더 · PATH 의 같은 이름 DLL 을 읽으면 안 된다. 놓지 않는다: 곧 지연 로드가 이 모듈을 그대로 쓴다.
+    // SAFETY: wide 는 NUL 로 끝난다.
+    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn join_com_multithreaded_apartment() -> Result<(), String> {
+    // S_FALSE(이미 MTA)도 성공이다.
+    // SAFETY: 이 스레드의 COM 을 여는 호출이고 넘기는 포인터가 없다.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(|error| format!("COM did not start in the multithreaded apartment: {error}"))
+}
+
+fn mft_friendly_name(activate: &IMFActivate) -> String {
+    let (mut text, mut length) = (PWSTR::null(), 0);
+    // SAFETY: 출력 포인터 둘은 이 함수의 지역 변수이고, 받은 문자열은 아래에서 한 번 놓는다.
+    match unsafe { activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut text, &mut length) } {
+        Ok(()) => {
+            // SAFETY: 성공했으면 NUL 로 끝나는 문자열이다.
+            let name = unsafe { text.to_string() }.unwrap_or_else(|error| format!("(name not UTF-16: {error})"));
+            // SAFETY: GetAllocatedString 이 CoTaskMemAlloc 으로 준 것이다.
+            unsafe { CoTaskMemFree(Some(text.0 as _)) };
+            name
+        }
+        Err(error) => format!("(no name: {error})"),
+    }
+}
+
+/// 색은 BT.709 제한 범위 — `bgra_to_i420_bt709` 와 같다.
+fn video_media_type(subtype: &GUID, (width, height): (u32, u32), fps: u32) -> windows::core::Result<IMFMediaType> {
+    // SAFETY: 새 IMFMediaType 을 만들고 그것에 값만 적는다(아래 블록도).
+    let media_type = unsafe { MFCreateMediaType()? };
+    unsafe {
+        media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        media_type.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+        media_type.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(width) << 32) | u64::from(height))?;
+        media_type.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(fps) << 32) | 1)?;
+        media_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
+        media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+    }
+    Ok(media_type)
 }
 
 /// BGRA(sRGB) → I420(Y · U · V 평면을 행 간격 없이 잇댄 것), BT.709 제한 범위(Y 16–235 · 색 16–240). 색은 2×2 마다 평균 하나.
@@ -71,16 +170,16 @@ fn bgra_to_i420_bt709(bgra: &[u8], width: usize, height: usize, i420: &mut [u8])
     }
 }
 
-fn mf_software_codec_properties(rate: MfHardwareRateControl, worker_threads: u32) -> Vec<MfCodecProperty> {
+fn mf_software_codec_properties(rate: MfRateControl, worker_threads: u32) -> Vec<MfCodecProperty> {
     let property = |name, key, value, required| MfCodecProperty { name, key, value, required };
     vec![
         // B 프레임 없이 넣은 장마다 그 장을 곧바로 낸다 — `encode_bgra` 의 "한 장 넣고 그 장을 받는다"가 이것에 기댄다.
         property("AVLowLatencyMode", CODECAPI_AVLowLatencyMode, mf_variant_bool(true), false),
-        property("AVEncCommonRateControlMode", CODECAPI_AVEncCommonRateControlMode, mf_variant_u32(rate.mode), true),
+        property("AVEncCommonRateControlMode", CODECAPI_AVEncCommonRateControlMode, mf_variant_u32(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32), true),
         property("AVEncCommonMeanBitRate", CODECAPI_AVEncCommonMeanBitRate, mf_variant_u32(rate.mean_bps), true),
         property("AVEncCommonMaxBitRate", CODECAPI_AVEncCommonMaxBitRate, mf_variant_u32(rate.max_bps), true),
         property("AVEncCommonBufferSize", CODECAPI_AVEncCommonBufferSize, mf_variant_u32(rate.buffer_bits), false),
-        // 실행 머리의 IDR 하나(하드웨어 경로와 같은 계약). 뷰어가 키프레임이 필요하면 net 이 캡쳐를 다시 띄운다.
+        // 실행 머리의 IDR 하나(§4 — 무한 GOP). 뷰어가 키프레임이 필요하면 net 이 캡쳐를 다시 띄운다.
         property("AVEncMPVGOPSize", CODECAPI_AVEncMPVGOPSize, mf_variant_u32(u32::MAX), false),
         property("AVEncMPVDefaultBPictureCount", CODECAPI_AVEncMPVDefaultBPictureCount, mf_variant_u32(0), false),
         property("AVEncCommonQualityVsSpeed", CODECAPI_AVEncCommonQualityVsSpeed, mf_variant_u32(MF_SOFTWARE_QUALITY_VS_SPEED), false),
@@ -142,7 +241,7 @@ impl MfSoftwareH264Encoder {
         let rate = mf_software_rate_control(max_kbps);
         media_foundation_available()?;
         join_com_multithreaded_apartment()?;
-        // SAFETY: 프로세스에 한 번이든 여러 번이든 받는다(참조 수를 센다). 끝에 MFShutdown 은 부르지 않는다 — 하드웨어 경로와 같다.
+        // SAFETY: 프로세스에 한 번이든 여러 번이든 받는다(참조 수를 센다). 끝에 MFShutdown 은 부르지 않는다 — 인코더를 놓으면 캡쳐 자식이 곧 끝난다.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|error| format!("MFStartup failed: {error}"))?;
         let activate = microsoft_h264_software_encoder()?;
         let name = mft_friendly_name(&activate);
@@ -150,7 +249,7 @@ impl MfSoftwareH264Encoder {
         // SAFETY: 아래 COM 호출은 전부 살아 있는 인터페이스에 값 인자만 넘긴다.
         let transform: IMFTransform = unsafe { activate.ActivateObject() }.map_err(|error| failed("ActivateObject", error))?;
         let codec: ICodecAPI = transform.cast().map_err(|error| failed("ICodecAPI", error))?;
-        // 하드웨어 경로처럼 형식을 정하기 전과 뒤에 한 번씩 건다 — 형식을 정한 뒤에야 받는 속성이 있을 수 있다.
+        // 형식을 정하기 전과 뒤에 한 번씩 건다 — 형식을 정한 뒤에야 받는 속성이 있을 수 있다.
         let mut accepted = vec![false; properties.len()];
         let set_all = |accepted: &mut [bool]| {
             for (property, accepted) in properties.iter().zip(accepted.iter_mut()) {
@@ -170,7 +269,6 @@ impl MfSoftwareH264Encoder {
             .map_err(|error| failed("the H.264 media type", error))?;
         // SAFETY: 살아 있는 IMFTransform 에 형식을 넘긴다(이하 같은 꼴의 COM 호출).
         unsafe { transform.SetOutputType(0, &output_type, 0) }.map_err(|error| failed(&format!("SetOutputType(H.264 {width}x{height} {fps}fps High)"), error))?;
-        // 형식의 색(`video_media_type` — BT.709 제한 범위)은 `bgra_to_i420_bt709` 와 같다.
         let input_type = video_media_type(&MFVideoFormat_IYUV, size, fps).map_err(|error| failed("the I420 media type", error))?;
         unsafe { transform.SetInputType(0, &input_type, 0) }.map_err(|error| failed("SetInputType(I420)", error))?;
         set_all(&mut accepted);
@@ -322,9 +420,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_software_encoder_keeps_the_hardware_rate_control_and_leaves_half_the_cpu() {
-        // 버퍼만 하드웨어 경로의 두 배(500ms)
-        assert_eq!(mf_software_rate_control(1_500), MfHardwareRateControl { buffer_bits: 750_000, ..mf_hardware_rate_control(1_500) });
+    fn a_missing_system32_library_is_reported_not_loaded() {
+        // N · KN 판의 mfplat.dll 이 없는 경우를 흉내 낸다 — 확인이 실패를 돌려줘야 지연 로드 예외 대신 다음 인코더로 간다.
+        assert!(system32_library_loads("gpv-no-such-library-for-test.dll").is_err());
+        assert!(system32_library_loads("kernel32.dll").is_ok());
+    }
+
+    #[test]
+    fn the_software_encoder_is_peak_constrained_with_a_half_second_buffer_and_leaves_half_the_cpu() {
+        assert_eq!(mf_software_rate_control(8_000), MfRateControl { mean_bps: 6_000_000, max_bps: 8_000_000, buffer_bits: 4_000_000 });
+        assert_eq!(mf_software_rate_control(1_500), MfRateControl { mean_bps: 1_125_000, max_bps: 1_500_000, buffer_bits: 750_000 });
         let required: Vec<&str> = mf_software_codec_properties(mf_software_rate_control(4_000), 2).into_iter().filter(|property| property.required).map(|property| property.name).collect();
         assert_eq!(required, ["AVEncCommonRateControlMode", "AVEncCommonMeanBitRate", "AVEncCommonMaxBitRate"]);
         let value = |key| {
@@ -333,6 +438,7 @@ mod tests {
             // SAFETY: `mf_variant_u32` 가 만든 VT_UI4 VARIANT 다.
             unsafe { property.value.Anonymous.Anonymous.Anonymous.ulVal }
         };
+        assert_eq!(value(CODECAPI_AVEncCommonRateControlMode), eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
         assert_eq!((value(CODECAPI_AVEncCommonMeanBitRate), value(CODECAPI_AVEncCommonMaxBitRate)), (6_000_000, 8_000_000));
         assert_eq!((value(CODECAPI_AVEncNumWorkerThreads), value(CODECAPI_AVEncCommonQualityVsSpeed)), (3, 50));
         assert_eq!([1, 2, 3, 8, 16, 64].map(mf_software_worker_threads), [1, 1, 1, 4, 4, 4]);
@@ -433,7 +539,87 @@ mod tests {
 #[cfg(all(test, feature = "fake-agent"))]
 mod measure_tests {
     use super::*;
-    use crate::h264_mf_windows::still_picture_measure::{measure_file, psnr_y};
+
+    const MEASURE_SIZE: (usize, usize) = (1920, 1080);
+
+    /// 움직임 구간 `index` 번째 장의 Y 평면. 위 3/4 은 가는 글자 줄 비슷한 무늬를 장마다 아래로 37 · 옆으로 11 픽셀 밀고, 아래 1/4 은
+    /// 장마다 바뀌는 약한 잡음(±8)이다 — 상한에 붙어 QP 가 오르게.
+    fn moving_screen_luma(index: usize) -> Vec<u8> {
+        let (width, height) = MEASURE_SIZE;
+        let noise_from = height * 3 / 4;
+        (0..width * height)
+            .map(|at| {
+                let (x, y) = (at % width, at / width);
+                if y < noise_from {
+                    let (tx, ty) = (x + index * 11, y + index * 37);
+                    let mut h = ((tx / 6) as u32).wrapping_mul(0x9e37_79b9) ^ ((ty / 14) as u32).wrapping_mul(0x85eb_ca6b);
+                    h ^= h >> 13;
+                    if ty % 14 < 10 && tx % 6 < 4 && h % 3 != 0 { 220 } else { 30 }
+                } else {
+                    let mut h = (at as u32).wrapping_mul(0x9e37_79b9) ^ (index as u32).wrapping_mul(0x85eb_ca6b);
+                    h ^= h >> 15;
+                    120 + (h.wrapping_mul(0x2c1b_3c6d) >> 28) as u8
+                }
+            })
+            .collect()
+    }
+
+    fn psnr_y(decoded: &[u8], reference: &[u8]) -> f64 {
+        let squared: u64 = decoded.iter().zip(reference).map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2)).sum();
+        let mse = squared as f64 / reference.len() as f64;
+        if mse == 0.0 { 99.0 } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+    }
+
+    /// 측정 파일을 둘 곳 — `GPV_MEASURE_DIR`, 없으면 임시 폴더. 측정이 끝나면 지운다.
+    fn measure_file(name: &str) -> std::path::PathBuf {
+        std::env::var_os("GPV_MEASURE_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from).join(name)
+    }
+
+    const SCROLL_LINE_HEIGHT: usize = 18;
+    const SCROLL_CELL_WIDTH: usize = 9;
+    fn scroll_mix(mut x: u64) -> u64 {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ (x >> 33)
+    }
+
+    /// 어두운 바탕(30)에 밝은(220) "글자 줄" 문서 — 줄 높이 18, 글자 칸 9 마다 무작위 5×9 점 무늬, 줄 길이 · 빈 줄 · 낱말 사이 빈칸도
+    /// 무작위(같은 시드라 늘 같은 문서). 장은 이 문서를 세로로만 정수 픽셀 민 창이다 — 순수 평행 이동이라 움직임 예측이 먹어야 한다.
+    struct ScrollDocument {
+        size: (usize, usize),
+        luma: Vec<u8>,
+    }
+
+    impl ScrollDocument {
+        fn new(size: (usize, usize), rows: usize) -> Self {
+            let width = size.0;
+            let luma = (0..width * rows)
+                .map(|at| {
+                    let (x, y) = (at % width, at / width);
+                    let (line, row, cell, column) = (y / SCROLL_LINE_HEIGHT, y % SCROLL_LINE_HEIGHT, x / SCROLL_CELL_WIDTH, x % SCROLL_CELL_WIDTH);
+                    if !(4..13).contains(&row) || !(2..7).contains(&column) {
+                        return 30;
+                    }
+                    let line_hash = scroll_mix(line as u64 ^ 0x5eed);
+                    if line_hash % 7 == 0 || cell as u64 >= 20 + line_hash % 194 {
+                        return 30;
+                    }
+                    let glyph = scroll_mix(((line as u64) << 20) ^ cell as u64 ^ 0x9e37_79b9);
+                    let bit = 8 + (row - 4) * 5 + (column - 2);
+                    if glyph % 6 != 0 && (glyph >> bit) & 1 == 1 { 220 } else { 30 }
+                })
+                .collect();
+            Self { size, luma }
+        }
+
+        /// 문서의 `top` 줄부터 한 화면(Y 평면).
+        fn view(&self, top: usize) -> &[u8] {
+            let (width, height) = self.size;
+            &self.luma[top * width..(top + height) * width]
+        }
+    }
 
     fn open_encoder((width, height): (usize, usize), fps: u32, max_kbps: u32) -> MfSoftwareH264Encoder {
         MfSoftwareH264Encoder::open(width as u32, height as u32, fps, max_kbps).unwrap()
@@ -524,11 +710,10 @@ mod measure_tests {
         }
     }
 
-    /// 실제 화면에 가까운 글자 문서 스크롤(하드웨어 §8 표 1 과 같은 문서) 2초 뒤 같은 그림 2초 — 상한 · 화질 · 시간 · 보정 장.
+    /// 실제 화면에 가까운 글자 문서 스크롤(설계서 §8 표 1 과 같은 문서) 2초 뒤 같은 그림 2초 — 상한 · 화질 · 시간 · 보정 장.
     #[test]
     #[ignore = "measures the Microsoft software H.264 encoder on a scrolled page — run by hand (needs ffmpeg)"]
     fn mf_software_measure_scrolled_page() {
-        use crate::h264_mf_windows::still_picture_measure::{ScrollDocument, SCROLL_LINE_HEIGHT};
         for size in [(1920usize, 1080usize), (2560, 1440)] {
             let document = ScrollDocument::new(size, size.1 + 2 * 30 * 3 * SCROLL_LINE_HEIGHT);
             for step in [3 * SCROLL_LINE_HEIGHT, SCROLL_LINE_HEIGHT] {
@@ -590,7 +775,6 @@ mod measure_tests {
     #[test]
     #[ignore = "measures how the Microsoft software H.264 encoder treats a repeated picture — run by hand (needs ffmpeg)"]
     fn mf_software_measure_still_refine() {
-        use crate::h264_mf_windows::still_picture_measure::{moving_screen_luma, MEASURE_SIZE};
         const STILL: usize = 40;
         let size = MEASURE_SIZE;
         let bgra_of = |index: usize| -> Vec<u8> { moving_screen_luma(index).into_iter().flat_map(|v| [v, v, v, 255]).collect() };

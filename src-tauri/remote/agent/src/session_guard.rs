@@ -124,7 +124,7 @@ const RESTARTING_SCREEN_GRACE: Duration = Duration::from_secs(3);
 
 impl ActiveSession {
     /// gsc 부호화 스레드 몫을 나눌 화면 수 — 띄우는 화면(`starting`, 0 = 주 화면) 자신 + 그 밖에 gsc 가 앞인 화면(도는 것과 net 이 방금 멈춘 것).
-    /// H.264 가 앞인 화면은 세지 않는다 — gsc 스레드 풀을 쓰지 않는다(하드웨어 MFT 는 GPU 다).
+    /// H.264 가 앞인 화면은 세지 않는다 — gsc 스레드 풀을 쓰지 않는다.
     fn screen_codec_screens(&self, starting: u8, now: Instant) -> usize {
         let mut others: Vec<u8> = self.views.iter().filter(|running| running.leads_with_screen_codec).map(|running| running.view).collect();
         if self.capture.is_some_and(|capture| capture.screens.is_some()) {
@@ -1759,10 +1759,10 @@ mod encoder_candidate_tests {
         assert_eq!(ScreenCodecCandidate::of_capture_start(true, true), ScreenCodecCandidate::First);
         assert_eq!(ScreenCodecCandidate::of_capture_start(false, false), ScreenCodecCandidate::Absent);
 
-        // Windows 의 꼴: H.264 후보끼리의 순서(하드웨어 MFT → 소프트웨어 MFT)는 그대로, gsc 만 맨 뒤로
-        let windows = || vec![spec("gsc"), spec("h264_mf"), spec("h264_mf_sw")];
-        assert_eq!(names(ScreenCodecCandidate::Last.place(windows())), ["h264_mf", "h264_mf_sw", "gsc"]);
-        assert_eq!(names(ScreenCodecCandidate::First.place(windows())), ["gsc", "h264_mf", "h264_mf_sw"]);
+        // Windows 의 꼴
+        let windows = || vec![spec("gsc"), spec("h264_mf_sw")];
+        assert_eq!(names(ScreenCodecCandidate::Last.place(windows())), ["h264_mf_sw", "gsc"]);
+        assert_eq!(names(ScreenCodecCandidate::First.place(windows())), ["gsc", "h264_mf_sw"]);
         // Linux 의 꼴: H.264 후보가 없어 gsc 하나다
         assert_eq!(names(ScreenCodecCandidate::Last.place(vec![spec("gsc")])), ["gsc"]);
         // 그때만 [동영상 모드]가 곧바로 gsc 라고 알린다 — H.264 후보가 있으면 내려가는 것은 감독 루프가 알린다

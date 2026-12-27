@@ -30,7 +30,7 @@ ffmpeg 를 떼면 따라오는 것:
 
 ```
 지금:  도우미(--child) ──spawn──▶ ffmpeg -f … ddagrab … -c:v h264_nvenc … -f flv pipe:1
-바뀜:  도우미(--child) ──spawn──▶ gitpervisor-remote-agent --capture --display 0 --encoder mf-hw --size 2560x1080 --fps 60 --max-kbps 8000
+바뀜:  도우미(--child) ──spawn──▶ gitpervisor-remote-agent --capture --source dxgi:0:0 --encoder mf-sw --size 2560x1080 --fps 30 --max-kbps 8000
                                    └ stdout: 같은 FLV(머리 9B → avcC 태그 → 영상 태그 …)
 ```
 
@@ -75,43 +75,46 @@ ffmpeg 를 떼면 따라오는 것:
 |---|---|---|
 | 캡쳐 | DXGI Desktop Duplication(`IDXGIOutputDuplication`) — ffmpeg `ddagrab` 이 쓰던 그 API | 디스플레이 열거(`displays_windows.rs`)가 이미 어댑터 · 출력 번호를 안다. 변화가 있을 때만 프레임이 온다 |
 | 커서 | `GetFramePointerShape`(단색 · 컬러 · 마스크 컬러) + 위치 → **커서 사각형만** CPU 로 읽어 섞고 다시 올린다 | 셰이더를 쓰지 않는다(HLSL 컴파일 의존이 없다). 프레임당 64×64 안팎 |
-| 변환(GPU 경로) | D3D11 비디오 프로세서(`ID3D11VideoProcessor`) — BGRA → NV12, 축소도 여기서 | 프레임이 GPU 를 떠나지 않는다 |
-| 변환(CPU 경로) | 스테이징 텍스처로 읽어 공용 BGRA → I420 | |
-| 인코더 ① | **Media Foundation 하드웨어 H.264 MFT** — 캡쳐 어댑터와 같은 어댑터의 것(NVIDIA NVENC · Intel QSV · AMD AMF 가 전부 MFT 로 나온다) | OS 내장. 벤더별 SDK 셋 대신 인터페이스 하나 |
-| 인코더 ② | **Microsoft H.264 소프트웨어 MFT**(`h264_mf_software_windows.rs`) | OS 내장 · 받을 것 없음. Windows N/KN · Media Foundation 없는 Server 에는 없다 |
+| 축소 · 회전 | D3D11 비디오 프로세서(`ID3D11VideoProcessor`) — BGRA → 내보낼 크기의 BGRA | 줄이거나 돌릴 것이 없으면 거치지 않는다. 비디오 프로세서가 없는 PC 는 CPU 가 줄인다(아래) |
+| CPU 로 읽기 | 스테이징 텍스처로 읽은 BGRA 를 화면 코덱(gsc) · H.264 인코더에 넘긴다 | 바뀐 곳만 읽는 길은 `DOCS/remote-screen-codec-design.md` §6.4 |
+| H.264 인코더 | **Microsoft H.264 소프트웨어 MFT**(`h264_mf_software_windows.rs`) — BGRA → I420 도 여기서 | OS 내장 · 받을 것 없음. Windows N/KN · Media Foundation 없는 Server 에는 없다 |
 
-**인코더 후보(2026-12-20 — OS 마다 시도 순서, `capture_args.rs`)**
+**H.264 인코더 후보(2026-12-27 — OS 마다 많아야 하나, `capture_args.rs`)**
 
 | OS | 후보(`encoder_name`) | `--encoder` |
 |---|---|---|
-| Windows | `h264_mf` → `h264_mf_sw` | `mf-hw` · `mf-sw` |
+| Windows | `h264_mf_sw` | `mf-sw` |
 | macOS | `h264_videotoolbox` | `vt` |
 | Linux(X11 · Wayland) | 없음 | — |
 
 - H.264 후보는 H.264 안전망(뷰어의 gsc 디코드가 거듭 실패) · 옛 판 뷰어의 [동영상 모드] · 자체 화면 코덱(gsc) 자식이 실패했을 때만 쓴다 — 새 판 뷰어의 화면은 gsc 가 먼저다
   (`DOCS/remote-screen-codec-design.md` §7). H.264 를 청할 때(`VideoMode.on`)도 뷰어가 gsc 를 알렸으면 H.264 후보 뒤에 gsc 가 마지막 후보로 붙는다
   (`session_guard.rs` 의 `ScreenCodecCandidate::Last`) — H.264 후보가 없는 호스트(Linux · Windows N/KN)도 화면이 이어진다.
-- 두 MFT · VideoToolbox 는 OS 것이라 권한 있는 프로세스(Windows 로그온 화면 · 권한 입력 중계, 맥 로그인 창)에서도 후보에 남는다.
-- 어댑터 벤더로 거르는 표는 없다(하드웨어 MFT 열거가 어댑터 LUID 로 거른다). 소프트웨어 후보(`h264_mf_sw` · macOS VideoToolbox)는
-  2560×1440 상자 · 소프트웨어 fps 다.
+- 둘 다 OS 것이라 권한 있는 프로세스(Windows 로그온 화면 · 권한 입력 중계, 맥 로그인 창)에서도 후보에 남는다.
+- 둘 다 2560×1440 상자 안 · 30fps(가장 낮은 단은 15fps)다.
+- **2026-12-27 Windows 의 하드웨어 H.264 MFT(`h264_mf` · `--encoder mf-hw`)를 걷어냈다.** 원격의 H.264 의존을 줄이는 길이다. 새 판끼리의 화면은 gsc 로
+  가고 H.264 는 위의 경우에만 쓰이며, 그 자리에는 소프트웨어 MFT 하나로 넉넉하다 — 1080p 전체 화면 동영상(초당 30장짜리)을 4코어를 흉내 낸 조건에서도
+  초당 30장으로 보냈다(`DOCS/remote-screen-codec-design.md` §7.1). 잃은 것: 그 경우의 60fps 와 2560×1440 을 넘는 크기, GPU 에 맡겨 아끼던 CPU.
+  함께 지운 것: `h264_mf_windows.rs`, 캡쳐 루프의 GPU 경로(BGRA → NV12 텍스처 → MFT)와 그 정지 보정(`DxgiStillRefine`).
+  이 문서에서 하드웨어 MFT 를 말하는 다른 곳(§6 · §7 의 N0 · N2 · §8 의 측정과 표 1 ~ 7)은 그 전의 기록이다.
 - **2026-12-20 Cisco OpenH264 를 걷어냈다.** 앱은 H.264 코덱을 싣지도 받지도 않는다(H.264 특허 — CLAUDE.md 「라이선스」). 그와 함께 권한 화면의
   "OpenH264 대신 `h264_mf_sw` 를 중계로 띄우는 대역" 규칙도 사라졌다 — 지금 후보를 그대로 중계에 넘긴다. 앱은 시작 때 v0.29 까지 받아 두던
   `<앱 로컬 데이터>/openh264/` 폴더를 지운다(`lib.rs` 의 `remove_leftover_cisco_openh264_dir`). 아래 0.96.1 측정은 그 전의 기록이다.
 - **macOS VideoToolbox — GitHub 러너(macOS arm64) 실측 통과(2026-12-15, `platform-probe`)**: 넣은 장마다 그 장이 곧바로 나오고 첫 장만
   SPS · PPS · IDR 이다(`videotoolbox_returns_each_picture_at_once_with_one_idr_at_the_head`).
   `[미실측]` 실제 Mac 의 화면 · 로그인 창(LaunchDaemon/Agent) 컨텍스트 · Intel Mac · 상한(`DataRateLimits`)이 실제 화면에서 지켜지는가.
-  크기 · fps 는 잰 뒤에 하드웨어 값으로 올린다.
-- **Windows N · KN 판(Media Feature Pack 없음 — mfplat.dll 이 없다)**: 도우미는 `mfplat.dll` 을 지연 로드하고(`remote/bins/build.rs`) 두 MFT 는
+  크기 · fps 를 더 올릴지는 잰 뒤에 정한다.
+- **Windows N · KN 판(Media Feature Pack 없음 — mfplat.dll 이 없다)**: 도우미는 `mfplat.dll` 을 지연 로드하고(`remote/bins/build.rs`) 소프트웨어 MFT 는
   열기 전에 DLL 유무를 본다(`media_foundation_available`) — 없으면 종료 코드 24 로 끝난다. H.264 후보가 하나도 남지 않는다: 새 판 뷰어는 gsc 로
   평소 데스크톱 · 잠금 화면 · UAC 창 · 로그온 화면을 다 받고, 옛 판 뷰어(gsc 를 모른다)는 화면을 받지 못한다. 해결은 그 PC 에 Media Feature
   Pack 을 까는 것이다(`DOCS/TROUBLESHOOTING.md` §22).
 
 **GPU 가 없는 PC**(가상 머신 · 기본 디스플레이 어댑터로 도는 서버): `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` 를 단 11.x 장치를 만들지 못한다
 (`DXGI_ERROR_UNSUPPORTED`) — 접속하자마자 `captureFailed` 로 끝났다(2026-12-08 Hyper-V VM 실기). 그 플래그 없이 다시 만들면 소프트웨어
-렌더러 장치가 나오고 Desktop Duplication 은 그대로 된다. 그 장치에는 비디오 프로세서가 없으므로 인코더 ①은 바로 실패해 ②로 내려가고,
+렌더러 장치가 나오고 Desktop Duplication 은 그대로 된다. 그 장치에는 비디오 프로세서가 없으므로
 축소는 CPU(`capture_frame_scale.rs` — X11 · macOS 가 쓰는 것)가 한다. 회전한 화면은 이 경로에서 열지 않는다(CPU 회전이 없다 — 그런
 PC 가 나오면 붙인다). 실측: Windows 11 VM 1024×768, OpenH264 로 세션이 붙고 화면이 나온다(뷰어에는 "인코더가 바뀌었습니다" 안내가 한 번 뜬다).
-2026-12-16 다시 잰 것(시험 판 0.96.0, Windows 11 VM 호스트 ↔ Windows 10 VM 뷰어): 평소 데스크톱 · UAC 창 · 잠금 화면(접속한 채 잠그기 ·
+2026-12-16 다시 잰 것(하드웨어 후보가 앞에 있던 때다 — 시험 판 0.96.0, Windows 11 VM 호스트 ↔ Windows 10 VM 뷰어): 평소 데스크톱 · UAC 창 · 잠금 화면(접속한 채 잠그기 ·
 잠긴 상태에서 새 접속) · 로그온 화면(로그오프 · 재부팅 직후 · 원격 로그온 뒤 인계) 모두 `h264_mf` 실패(24) → `h264_mf_sw` 로 화면이 왔다 —
 SYSTEM 프로세스에서도 Microsoft 소프트웨어 MFT 가 열린다. 로그온 화면 첫 키프레임 684~722ms. SYSTEM 캡쳐 자식에 `--encoder openh264` 를
 주면 스스로 거절한다(24). 증거: `F:\gpv-update-test\results\remote-session\mfsw-20261216\`.
@@ -151,17 +154,16 @@ Microsoft 소프트웨어 H.264 MFT 는 처음엔 넣지 않았다(OpenH264 가 
 ```
 gitpervisor-remote-agent --capture
     --source   dxgi:<어댑터>:<출력> | x11:<x>,<y>,<w>x<h> | test-pattern
-    --encoder  mf-hw | mf-sw | vt | gsc
+    --encoder  mf-sw | vt | gsc
     --size     <W>x<H>        # 내보낼 크기(짝수) — capture_frame_size 가 정한 값 그대로
     --fps      <n>            # 상한. 화면이 안 바뀌면 프레임을 내지 않는다
-    --max-kbps <n>            # 단의 상한(8000 · 4000 · 1500). mf-hw 는 PeakConstrainedVBR/CBR + 버퍼 — 품질 모드는 상한을 안 지킨다(§8)
+    --max-kbps <n>            # 단의 상한(8000 · 4000 · 1500). mf-sw 는 PeakConstrainedVBR + 버퍼 500ms
 ```
 
 - **인자 조립은 지금처럼 순수 함수**(`capture_args.rs`)이고 테스트가 문자열을 본다. 파싱도 순수 함수로 두고 왕복을 잰다.
 - **첫 프레임은 즉시.** 복제를 열면 화면이 멈춰 있어도 첫 장이 온다 — avcC + IDR 을 바로 낸다(감독 루프의 2초 기한).
-- **정지 화면에서는 프레임을 내지 않는다.** net · 뷰어에 "프레임이 끊기면 끊는다"는 기한은 없다 `[확인 — grep]`. 하드웨어 MFT 가
-  뒤따르는 입력 없이도 마지막 프레임을 내놓는지는 재야 한다 — M0 에서 ffmpeg + nvenc 의 `dup_frames=0` 이 혼자 나온 프레임을 p50 75ms,
-  나쁘면 1.2초 늦게 냈다(§6.2). 안 되면 하드웨어 경로만 "마지막 프레임 되풀이"로 간다 `[가정 — N0]`.
+- **정지 화면에서는 프레임을 내지 않는다.** net · 뷰어에 "프레임이 끊기면 끊는다"는 기한은 없다 `[확인 — grep]`. 인코더는
+  넣은 장을 뒤따르는 입력 없이 곧바로 내야 한다 — 소프트웨어 MFT · VideoToolbox 둘 다 시험이 지킨다(`…_returns_each_picture_at_once_with_one_idr_at_the_head`).
 - **종료 코드**가 감독 루프의 말이다: 인코더를 못 엶 / 원본을 못 엶(접근 거부 = 보안 데스크톱) / 원본이 바뀜(해상도 · 회전 · 모드
   변경 — 다시 띄우면 된다) / stdout 이 닫힘. `DXGI_ERROR_ACCESS_LOST` 는 몇 번 다시 열어 보고 안 되면 끝낸다 — "입력 데스크톱이 다른
   곳이면 실패로 세지 않는다"(§13-Q46)가 그대로 받는다.
@@ -183,7 +185,7 @@ gitpervisor-remote-agent --capture
 | `agent/src/capture_test_pattern.rs` | 시험 무늬 원본(`fake-agent` 피처) |
 | `agent/src/h264_openh264.rs` | OpenH264 인코더 |
 | `agent/src/capture_dxgi_windows.rs` | Desktop Duplication · 커서 · 비디오 프로세서 |
-| `agent/src/h264_mf_windows.rs` | 하드웨어 MFT |
+| `agent/src/h264_mf_software_windows.rs` | Windows 에 들어 있는 H.264 소프트웨어 MFT |
 | `agent/src/capture_x11.rs` | XShm · XFixes 커서 |
 | `agent/src/capture_args.rs` | ffmpeg 인자 → `--capture` 인자(후보 표가 줄어든다) |
 | `bins/…/gitpervisor-remote-agent.rs` | `--capture` 분기 |
@@ -235,7 +237,7 @@ CI 의 NASM 설치 · 어셈블리 판 확인 단계와 `remote/bins/build.rs` �
 - 색: `read_bgra8` 는 BT.601 제한 범위 행렬이다(§8 의 "BT.709" 와 다르다) — VUI 의 행렬을 BT.601(SMPTE 170M)로, 원색 · 전달 특성은 BT.709 로 적는다.
 - 빌드: `openh264-sys2` 는 aarch64(리눅스 · macOS)에서 NASM 을 쓰지 않고 NEON `.S` 를 C 컴파일러로 넣는다(Windows ARM64 는 C 로만). x86 계열은 `remote/bins/build.rs` 가 release 에서 NASM 이 없으면 멈추고, 릴리스 CI 세 OS 가 NASM 을 깐다. 디버그(dev 앱 · e2e)는 `profile.dev.package` 로 OpenH264 계열만 최적화한다(720p 한 장 110 → 17ms).
 
-**N2 구현 기록(2026-12-02)** — Windows.
+**N2 구현 기록(2026-12-02)** — Windows. 하드웨어 MFT 이야기는 2026-12-27 에 걷어 내기 전의 기록이다(§3.1).
 - 파일: agent `capture_dxgi_windows.rs`(Desktop Duplication · 커서 세 종류 섞기 — 순수 함수 · D3D11 비디오 프로세서 · 하드웨어 경로 루프 · 소프트웨어 경로의 `DxgiBgraSource`), `h264_mf_windows.rs`(MFTEnum2 + 캡쳐 어댑터 LUID, 비동기 MFT, 이벤트 스레드가 바로 FLV 를 쓴다), `capture_args.rs` 의 `windows_capture_child_specs_for_source`(후보 `[h264_mf, openh264]` — 소프트웨어는 `software_encoder_frame_size`), `desktop_backend.rs` 의 Windows → `ThisAgent`, 감독 루프는 `CAPTURE_EXIT_SOURCE_ACCESS_DENIED` · `SOURCE_CHANGED` 를 "입력 데스크톱이 다른 곳"과 같이 받는다(같은 후보로 1초 뒤). ddagrab 후보 · 어댑터 제조사 표 · ffmpeg 실행 시험 · `DxgiDisplayOutput.adapter_vendor_id` 를 지웠다(D2).
 - 레이트 컨트롤: **PeakConstrainedVBR — 평균 = 상한 × 3/4, 최대 = 상한, `AVEncCommonBufferSize` = 상한 × 250ms**(스파이크 `vbv` 의 비율). 레이트 컨트롤 · 평균 · 최대가 거부되면 연 것으로 치지 않는다(`ENCODER_OPEN_FAILED`). NVIDIA 는 `AVEncMPVDefaultBPictureCount` 만 거부한다(B 프레임은 그래도 없다).
 - 잠금 화면(LockApp)은 입력 데스크톱을 바꾸지 않는다 — 잠긴 동안 `OpenInputDesktop` 은 "Default" 인데 복제는 열리고 프레임은 한 장도 오지 않았다. 세션의 잠김 표시(`WTSSessionInfoEx`)도 같이 보고 `SOURCE_ACCESS_DENIED` 로 끝낸다(열 때 · 화면이 멈춘 동안의 시간 초과 때).
@@ -287,6 +289,7 @@ CI 의 NASM 설치 · 어셈블리 판 확인 단계와 `remote/bins/build.rs` �
 ## 8. N0 실측(2026-12-01)
 
 이 개발기(Windows 11 · NVIDIA · WebView2 158). 스파이크 코드는 `.spike/native-capture/`(커밋하지 않는다).
+하드웨어 MFT 를 잰 것(아래 Desktop Duplication → MFT 한 줄 · 2026-12-08 의 하드웨어 루프 · 표 1 ~ 7)은 2026-12-27 에 그 경로를 걷어 내기 전의 기록이다 — 재던 시험도 함께 지웠다(§3.1).
 
 **OpenH264 0.9.10 — NASM 없이 C 로만 빌드한 판**(합성 화면: 어두운 바탕의 글자 줄, 프레임 90장, 상한 8Mbps):
 
@@ -568,11 +571,7 @@ GPU 를 65~80% 쓰던 상태. 로그 `.spike/native-capture/win-mf/runs/`, 노�
 
 ## 9. 위험
 
-- **하드웨어 MFT 는 벤더마다 다르게 군다**(받아 주는 `ICodecAPI` 속성 · 출력에 파라미터 셋을 끼우는 방식 · 비동기 이벤트 순서). 잴 수
-  있는 것은 이 개발기의 NVIDIA 뿐이다 — Intel · AMD 는 지금의 ffmpeg 후보도 "실기 필수 · 미실측"이었다. 그래서 OpenH264 가 반드시 뒤에
-  있고, 하드웨어가 첫 프레임 2초를 못 맞추면 감독 루프가 알아서 내려간다.
-- **하이브리드 GPU 노트북**: 화면을 구동하는 어댑터와 인코더의 어댑터가 다르면 텍스처를 넘기지 못한다 — MFT 를 캡쳐 어댑터의 LUID 로
-  골라야 한다(없으면 OpenH264).
+- 하드웨어 MFT 의 벤더 차이 · 하이브리드 GPU 노트북의 위험은 그 경로와 함께 없어졌다(2026-12-27, §3.1).
 - **OpenH264 의 화질 · 속도**는 x264 보다 못하다. 글자 선명도는 화면 내용 모드(`SCREEN_CONTENT_REAL_TIME`)와 품질 상한으로 맞춘다
   `[가정 — N0]`.
 - **N2 가 끝날 때까지 v0.18.0 Windows 호스트는 ffmpeg 가 필요하다**(D3).

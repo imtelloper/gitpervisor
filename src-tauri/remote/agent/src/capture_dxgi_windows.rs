@@ -1,17 +1,15 @@
 //! `--capture --source dxgi:<어댑터>:<출력>` 의 원본(DOCS/remote-native-capture-design.md §3.1 · §8): DXGI Desktop Duplication 으로 그
-//! 출력을 복제하고, 커서를 섞고, D3D11 비디오 프로세서로 내보낼 크기로 바꾼다. 하드웨어 경로는 NV12 텍스처를 GPU 에 둔 채 MFT
-//! (`h264_mf_windows`)에 넘기고, 소프트웨어 경로는 BGRA 를 CPU 로 읽어 소프트웨어 MFT · 화면 코덱에 넘긴다 — 축소는 두 경로 모두 GPU 가 한다.
+//! 출력을 복제하고, 커서를 섞고, D3D11 비디오 프로세서로 내보낼 크기로 바꾼 BGRA 를 CPU 로 읽어 화면 코덱 · 소프트웨어 MFT 에 넘긴다.
 //! 화면 내용은 이 프로세스의 메모리를 지나 stdout 으로만 간다. 로그에는 크기 · 결과 코드만 쓴다(본 설계서 §11.6).
 
-use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, HRESULT};
-use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LUID};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_FLAG, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
@@ -23,7 +21,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
     DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -35,8 +33,7 @@ use windows::Win32::Graphics::Dxgi::{
 use crate::capture_dxgi_change_map::{dxgi_change_map_refusal, read_frame_through_change_map, DxgiChangeMap};
 use crate::capture_frame_scale::BgraBoxScaler;
 use crate::native_capture::{
-    CaptureBgraSource, NativeCaptureArgs, CAPTURE_EXIT_ENCODER_OPEN_FAILED, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED,
-    CAPTURE_EXIT_SOURCE_OPEN_FAILED,
+    CaptureBgraSource, NativeCaptureArgs, CAPTURE_EXIT_ENCODE_FAILED, CAPTURE_EXIT_SOURCE_ACCESS_DENIED, CAPTURE_EXIT_SOURCE_CHANGED, CAPTURE_EXIT_SOURCE_OPEN_FAILED,
 };
 use crate::screen_codec_capture::ScreenChangesSinceHanded;
 
@@ -44,20 +41,6 @@ use crate::screen_codec_capture::ScreenChangesSinceHanded;
 /// 넘어간 것이면 계속 거부된다 — 그때는 끝내고 감독 루프가 데스크톱이 돌아오기를 기다린다.
 const DXGI_DUPLICATE_AGAIN_ATTEMPTS: u32 = 5;
 const DXGI_DUPLICATE_AGAIN_INTERVAL: Duration = Duration::from_millis(100);
-/// 하드웨어 경로의 NV12 출력 텍스처 수. MFT 는 다음 입력을 청할 때까지 넣은 텍스처를 읽을 수 있다 — 한 번에 한 장만 받으므로(§8)
-/// 둘이면 되지만, 출력과 다음 청함 사이의 순서를 벤더마다 재지 못해 넉넉히 둔다.
-const DXGI_NV12_RING_SLOTS: usize = 4;
-/// 화면이 멈춰 있는 동안 인코더 이벤트 스레드의 끝(파이프 닫힘 · 인코딩 실패)을 보러 깨어나는 간격.
-const DXGI_IDLE_WAKE: Duration = Duration::from_millis(250);
-/// 상한에 눌린 움직임이 멈춘 뒤 같은 그림을 더 넣는 장 수(정지 직후 화질 보정 장). 하드웨어 MFT 의 레이트 컨트롤은 시각이 아니라 장 수로
-/// 움직여 남는 비트를 이 장들에 나눠 쓴다 — 2026-12-08 NVIDIA 1080p 60fps 8000k 글자 문서 스크롤(§8 표 1): 장마다 54px 이면 +60장에
-/// +18.3dB(누적 296KB), 18px 이면 +8장에 +4.8dB · +60장에 +5.7dB(102KB). 수렴한 뒤의 장은 70B 안팎의 건너뛴 장이다.
-const DXGI_STILL_REFINE_FRAMES: u32 = 60;
-/// 실제 변화 장의 출력이 장당 평균 예산(`mean_frame_bytes`)의 이 분의 일 이상이면 "인코더가 눌렸다"로 보고 보정 장을 채운다.
-/// 같은 측정에서 스크롤 장은 중앙값 6.3~15.8KB(예산 12.5KB), 수렴한 화면의 깜빡이는 커서 장은 120~670B 였다 — 문턱 3.1KB 가 둘을 가른다.
-/// 오래 멈춘 뒤 첫 작은 변화는 인코더가 남은 비트를 몰아 써 14~20KB 로 나와 한 번 더 채우지만, 그 뒤의 깜빡임은 다시 가볍다(§8 표 4).
-/// NVIDIA 에 QualityVsSpeed 33 을 건 뒤에도 같다(§8 표 7 — 스크롤 장 중앙값 6.4~8.4KB, 커서 장 73~135B, 54px +60장 +19.3dB · 321KB).
-const DXGI_STILL_REFINE_HEAVY_DIVISOR: usize = 4;
 
 // ───────────────────────── 순수 계산: 회전 · 크기 · 커서 ─────────────────────────
 
@@ -469,7 +452,7 @@ impl DxgiPointerState {
 }
 
 /// 한 출력의 복제와 "커서를 섞은 지금 화면"(`composed`). 장치는 그 출력의 어댑터 것이다 — 하이브리드 GPU 에서 다른 어댑터의 장치로는
-/// 복제가 안 되고(DXGI_ERROR_UNSUPPORTED), MFT 도 같은 어댑터의 것을 골라야 텍스처를 넘길 수 있다(§9).
+/// 복제가 안 된다(DXGI_ERROR_UNSUPPORTED).
 struct DxgiDesktopDuplication {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -483,7 +466,6 @@ struct DxgiDesktopDuplication {
     composed: ID3D11Texture2D,
     surface: (u32, u32),
     rotation: DxgiSurfaceRotation,
-    adapter_luid: LUID,
     /// 벤더 · 장치 번호와 DXGI_ADAPTER_FLAG — GPU 변화 지도를 켤지 정한다(`dxgi_change_map_refusal`).
     adapter_id: (u32, u32),
     adapter_flags: u32,
@@ -575,10 +557,6 @@ impl DxgiDesktopDuplication {
             agent_log!("capture: D3D11CreateDevice returned no device");
             return Err(CAPTURE_EXIT_SOURCE_OPEN_FAILED);
         };
-        // MFT 는 자기 스레드에서 같은 장치 · 즉시 컨텍스트를 쓴다 — 보호를 켜지 않으면 커서 섞기의 Map 과 인코더가 컨텍스트를 동시에 만진다.
-        let multithread: ID3D11Multithread = device.cast().map_err(|error| open_failed("ID3D11Multithread", error))?;
-        // 돌려주는 값은 이전 설정이다(실패를 알리지 않는다).
-        let _ = unsafe { multithread.SetMultithreadProtected(true) };
         let duplication = unsafe { output.DuplicateOutput(&device) }.map_err(|error| open_failed("DuplicateOutput", error))?;
         let description = unsafe { duplication.GetDesc() };
         let surface = (description.ModeDesc.Width, description.ModeDesc.Height);
@@ -601,7 +579,6 @@ impl DxgiDesktopDuplication {
             composed,
             surface,
             rotation,
-            adapter_luid: adapter_description.AdapterLuid,
             adapter_id: (adapter_description.VendorId, adapter_description.DeviceId),
             adapter_flags: adapter_description.Flags,
             runs_as_system,
@@ -855,7 +832,7 @@ pub(crate) unsafe fn read_staging_boxes(context: &ID3D11DeviceContext, staging: 
 
 // ───────────────────────── 비디오 프로세서 ─────────────────────────
 
-/// `composed`(복제 표면 크기의 BGRA) → 내보낼 크기의 NV12(하드웨어 경로) 또는 BGRA(소프트웨어 경로). 회전도 여기서 세운다.
+/// `composed`(복제 표면 크기의 BGRA) → 내보낼 크기의 BGRA. 회전도 여기서 세운다.
 struct DxgiVideoProcessor {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
@@ -865,7 +842,7 @@ struct DxgiVideoProcessor {
 }
 
 impl DxgiVideoProcessor {
-    fn open(picture: &DxgiComposedTexture, output_size: (u32, u32), fps: u32, output_format: DXGI_FORMAT) -> Result<Self, i32> {
+    fn open(picture: &DxgiComposedTexture, output_size: (u32, u32), fps: u32) -> Result<Self, i32> {
         let failed = |what: &str, error: windows::core::Error| {
             log_dxgi_failure(what, &error);
             CAPTURE_EXIT_SOURCE_OPEN_FAILED
@@ -884,9 +861,9 @@ impl DxgiVideoProcessor {
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content) }.map_err(|error| failed("CreateVideoProcessorEnumerator", error))?;
-        let supports = |format: DXGI_FORMAT, flag: i32| unsafe { enumerator.CheckVideoProcessorFormat(format) }.is_ok_and(|flags| flags & flag as u32 != 0);
-        if !supports(DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0) || !supports(output_format, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0) {
-            agent_log!("capture: the video processor of this adapter cannot turn BGRA into {output_format:?}");
+        let supports_bgra = |flag: i32| unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM) }.is_ok_and(|flags| flags & flag as u32 != 0);
+        if !supports_bgra(D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0) || !supports_bgra(D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0) {
+            agent_log!("capture: the video processor of this adapter cannot scale BGRA pictures");
             return Err(CAPTURE_EXIT_SOURCE_OPEN_FAILED);
         }
         if picture.rotation != DxgiSurfaceRotation::Identity {
@@ -898,12 +875,10 @@ impl DxgiVideoProcessor {
             }
         }
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }.map_err(|error| failed("CreateVideoProcessor", error))?;
-        // 색 공간 비트(D3D11_VIDEO_PROCESSOR_COLOR_SPACE): 0 = RGB 전범위(0-255). NV12 출력은 YCbCr_Matrix(비트 2) = BT.709,
-        // Nominal_Range(비트 4..5) = 1(16-235) — MFT 의 입력 형식(MF_MT_YUV_MATRIX · NOMINAL_RANGE)과 같게 적는다(§4 · §8 의 색 막대 실측).
-        let output_color_space = if output_format == DXGI_FORMAT_NV12 { (1 << 2) | (1 << 4) } else { 0 };
+        // 색 공간 비트(D3D11_VIDEO_PROCESSOR_COLOR_SPACE): 0 = RGB 전범위(0-255) — 들어오는 것도 나가는 것도 RGB 다.
         unsafe {
             video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
-            video_context.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: output_color_space });
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 });
             // 자동 처리(잡음 제거 · 경계 강화 등)가 글자를 뭉갠다.
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             video_context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -948,145 +923,7 @@ impl DxgiVideoProcessor {
     }
 }
 
-// ───────────────────────── 하드웨어 경로: NV12 → MFT ─────────────────────────
-
-/// 정지 직후 화질 보정 장을 몇 장 더 넣을지. 아무 변화에나 채우지 않는다 — 깜빡이는 커서(0.5초마다 작은 장)에도 60장씩 보내면 호스트
-/// 인코더와 뷰어가 쉬지 못한다. 실제 변화 장의 출력이 무거웠을 때(상한에 눌렸을 때)만 채우고, 가벼운 장은 남은 수를 그대로 둔다 —
-/// 스크롤의 마지막 장은 가벼워도 흐리다(측정: 2.8KB 에 22.7dB).
-#[derive(Debug)]
-pub(crate) struct DxgiStillRefine {
-    remaining: u32,
-    heavy_bytes: usize,
-    /// 넣었지만 출력 크기를 아직 받지 못한 장(true = 실제 화면 변화, false = 보정 장). MFT 는 넣은 순서대로 낸다(B 프레임 없음 — §8).
-    /// 장을 버리는 MFT 를 만나면 짝이 한 칸 밀린다 — 그래도 보정 장의 큰 출력이 실제 장으로 읽혀 한 번 더 채울 뿐이고, 수렴한 뒤의 장은
-    /// 가벼워 저절로 멎는다.
-    in_flight: VecDeque<bool>,
-}
-
-impl DxgiStillRefine {
-    pub(crate) fn new(mean_frame_bytes: usize) -> Self {
-        Self { remaining: 0, heavy_bytes: mean_frame_bytes / DXGI_STILL_REFINE_HEAVY_DIVISOR, in_flight: VecDeque::new() }
-    }
-
-    pub(crate) fn on_submitted(&mut self, real_change: bool) {
-        self.in_flight.push_back(real_change);
-        if !real_change {
-            self.remaining = self.remaining.saturating_sub(1);
-        }
-    }
-
-    pub(crate) fn on_output(&mut self, bytes: usize) {
-        if self.in_flight.pop_front() == Some(true) && bytes >= self.heavy_bytes {
-            self.remaining = DXGI_STILL_REFINE_FRAMES;
-        }
-    }
-
-    pub(crate) fn wants_refine(&self) -> bool {
-        self.remaining > 0
-    }
-}
-
-/// `--source dxgi:… --encoder mf-hw`. 돌려주는 값이 종료 코드다.
-pub(crate) fn run_dxgi_capture_with_hardware_h264(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs) -> i32 {
-    match capture_dxgi_with_hardware_h264(adapter_index, output_index, request) {
-        Ok(never) => match never {},
-        Err(code) => code,
-    }
-}
-
-fn capture_dxgi_with_hardware_h264(adapter_index: u32, output_index: u32, request: &NativeCaptureArgs) -> Result<std::convert::Infallible, i32> {
-    let output_size = (request.width, request.height);
-    let mut duplication = DxgiDesktopDuplication::open(adapter_index, output_index, output_size, !request.no_cursor)?;
-    if !duplication.has_video_processor {
-        // GPU 없는 어댑터에는 하드웨어 H.264 도 없다 — 인코더 실패(24)로 끝내야 감독 루프가 화면 깨우기 재시도 없이 다음 후보로 간다.
-        // 영상 프로세서를 열다 실패하면 원본 실패(21)라 꺼진 화면으로 보고 1초를 더 썼다(0.95.8 VM: 첫 키프레임 ~1초 늦음)
-        agent_log!("capture: display adapter {adapter_index} has no video processor — no hardware H.264 here");
-        return Err(CAPTURE_EXIT_ENCODER_OPEN_FAILED);
-    }
-    let processor = DxgiVideoProcessor::open(&duplication.composed_texture(), output_size, request.fps, DXGI_FORMAT_NV12)?;
-    let mut ring = Vec::with_capacity(DXGI_NV12_RING_SLOTS);
-    for _ in 0..DXGI_NV12_RING_SLOTS {
-        let texture = create_dxgi_texture(&duplication.device, output_size, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, false).map_err(|error| {
-            log_dxgi_failure("an NV12 texture", &error);
-            CAPTURE_EXIT_SOURCE_OPEN_FAILED
-        })?;
-        let view = processor.output_view(&texture)?;
-        ring.push((texture, view));
-    }
-    let mut encoder =
-        crate::h264_mf_windows::MfHardwareH264Encoder::open(duplication.adapter_luid, &duplication.device, output_size, request.fps, request.max_kbps, std::io::stdout())
-            .map_err(|problem| {
-                agent_log!("capture: {problem}");
-                CAPTURE_EXIT_ENCODER_OPEN_FAILED
-            })?;
-    // 출력 태그는 인코더 이벤트 스레드가 쓴다 — 모양은 그쪽 writer 의 받는 칸에 넣어 다음 출력 앞에 실린다.
-    let cursor_shapes = encoder.cursor_shape_inbox();
-    let frame_interval = Duration::from_secs(1) / request.fps;
-    let started = Instant::now();
-    let (mut due, mut last_ts_ms, mut next_slot) = (started, None::<u32>, 0);
-    let mut stats = crate::native_capture::CaptureLoopStats::new(started);
-    let mut refine = DxgiStillRefine::new(encoder.mean_frame_bytes());
-    loop {
-        if let Some(line) = stats.report_if_due(Instant::now()) {
-            agent_log!("capture: {line}");
-        }
-        // MFT 는 한 번에 한 장만 받는다(출력 뒤에야 다음 입력을 청한다 — §8). 기다리는 동안 Desktop Duplication 이 갱신을 모아 두므로,
-        // 청한 뒤에 잡는 그림이 곧 "가장 새 그림"이다.
-        encoder.wait_for_input_request()?;
-        while let Some(bytes) = encoder.take_output_bytes() {
-            refine.on_output(bytes);
-        }
-        let now = Instant::now();
-        if due > now {
-            std::thread::sleep(due - now);
-        }
-        // 화면이 멈춰 있으면 내지 않는다 — 하드웨어 MFT 는 뒤따르는 입력 없이도 마지막 장을 내놓는다(§8: 10/10). 다만 상한에 눌린 장
-        // 뒤에는 이 눈금까지 변화가 없으면 보정 장을 넣는다(`DxgiStillRefine`) — Desktop Duplication 이 갱신을 모아 두므로 눈금에서 한 번
-        // 보는 것으로 충분하다.
-        let changed = loop {
-            if refine.wants_refine() {
-                break duplication.wait_for_change(Instant::now())?;
-            }
-            if duplication.wait_for_change(Instant::now() + DXGI_IDLE_WAKE)? {
-                break true;
-            }
-            encoder.check_still_running()?;
-            // ponytail: 출력보다 입력을 먼저 청하는 MFT 라면 무거운 장의 크기가 여기서야 와 보정이 이 간격(최대 250ms)만큼 늦는다.
-            while let Some(bytes) = encoder.take_output_bytes() {
-                refine.on_output(bytes);
-            }
-        };
-        due = crate::native_capture::next_capture_due(due, Instant::now(), frame_interval);
-        // FLV 타임스탬프는 32비트 ms 다(49일 뒤 되돌아간다 — 파서도 같은 폭). 뷰어의 디코더는 장마다 다른 값을 요구한다.
-        let captured_ms = started.elapsed().as_millis() as u32;
-        let ts_ms = last_ts_ms.map_or(captured_ms, |last| captured_ms.max(last.wrapping_add(1)));
-        last_ts_ms = Some(ts_ms);
-        if !changed {
-            // 마지막으로 인코딩한 슬롯을 compose · convert 없이 다시 넣는다. 링은 비디오 프로세서가 MFT 가 아직 읽는 텍스처에 쓰지 않게
-            // 돌리는 것이다 — 이 장은 아무것도 쓰지 않고, 다음 실제 장은 여전히 `next_slot`(이 슬롯이 아니다)에 쓴다.
-            let (texture, _) = &ring[(next_slot + ring.len() - 1) % ring.len()];
-            encoder.encode_texture(texture, ts_ms)?;
-            refine.on_submitted(false);
-            stats.on_refine();
-            continue;
-        }
-        let capture_started = Instant::now();
-        duplication.compose()?;
-        if let Some(shape) = duplication.take_cursor_shape() {
-            cursor_shapes.put(shape);
-        }
-        let (texture, view) = &ring[next_slot];
-        next_slot = (next_slot + 1) % ring.len();
-        processor.convert(view)?;
-        let encode_started = Instant::now();
-        encoder.encode_texture(texture, ts_ms)?;
-        refine.on_submitted(true);
-        // 하드웨어 인코더는 출력을 직접 stdout 에 쓴다 — 바이트 수는 장이 나온 뒤에야 오고(`take_output_bytes`) 보정 판단에만 쓴다.
-        stats.on_frame(encode_started - capture_started, encode_started.elapsed(), None);
-    }
-}
-
-// ───────────────────────── 소프트웨어 경로: BGRA → CPU ─────────────────────────
+// ───────────────────────── 원본: BGRA → CPU ─────────────────────────
 
 /// `--source dxgi:… --encoder mf-sw · gsc` 의 원본. 내보낼 크기의 BGRA 를 스테이징으로 읽어 낸다 — 축소는 GPU 가 하고, 비디오
 /// 프로세서가 없는 장치(GPU 없는 PC)에서만 CPU 가 한다.
@@ -1134,7 +971,7 @@ impl DxgiFrameReader {
         let mut scaler = if output_size == picture.surface && unrotated {
             DxgiBgraScaler::None
         } else if picture.has_video_processor {
-            let processor = DxgiVideoProcessor::open(&picture, output_size, fps, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+            let processor = DxgiVideoProcessor::open(&picture, output_size, fps)?;
             // 셰이더가 읽을 SRV 바인드는 GPU 길일 때만 — 비디오 프로세서 출력 뷰가 그 바인드를 거절하는 드라이버에서 지금 길까지 열기에
             // 실패하면 안 된다. 거절되면 바인드 없이 다시 만들고 GPU 길을 끈다.
             let readable = want_change_map.then(|| {

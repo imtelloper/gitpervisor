@@ -26,8 +26,7 @@
 //   --host-load <코어>    호스트 코어에 묶인 바쁜 스레드(호스트가 동영상을 트는 부하 흉내). 1.5 = 스레드 둘이 75%씩.
 //   --profile textFirst|videoSharp|videoSmooth|slowLink|h264   잴 [화면] 단계(쉼표로 여럿, 차례로). 단계는 툴바의 [화면] 고르기로 고른다.
 //                         h264 = 화면 코덱 실패의 안전망(remote_viewer_screen_profile 에 h264Fallback) — Windows 에 든 소프트웨어 H.264 MFT. 장면이면
-//                         Windows 소프트웨어 후보와 같은 크기 · fps · 상한 · 단, 시험 무늬면 단 없이 — 하드웨어 MFT 는 못 잰다(가짜 원본은 GPU 텍스처가
-//                         아니다). H.264 길은 H.264 를 걷어낼 때(M7)까지 남는다.
+//                         제품 후보와 같은 크기 · fps · 상한 · 단, 시험 무늬면 단 없이. H.264 길은 H.264 를 걷어낼 때(M7)까지 남는다.
 //   --mode gsc|h264|both  옛 이름: gsc = textFirst, h264 = h264, both = textFirst,h264(기본). --profile 을 주면 무시한다.
 //   --codec-profile screen|video|large-block  주 화면 gsc 실행의 프로필 강제 — 가짜 도우미의 측정용 스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE,
 //                         remote/agent/src/capture_corpus.rs). 안 주면 [화면] 단계가 정한 그대로(capture_args.rs screen_codec_profile_for_step), screen = 모든

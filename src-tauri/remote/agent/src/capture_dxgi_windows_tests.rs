@@ -772,39 +772,6 @@ fn secure_desktop_errors_are_access_denied_and_the_rest_keep_their_code() {
     assert_eq!(dxgi_exit_code_for(windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED, CAPTURE_EXIT_SOURCE_OPEN_FAILED), CAPTURE_EXIT_SOURCE_OPEN_FAILED);
 }
 
-#[test]
-fn still_refine_frames_follow_only_heavy_real_changes() {
-    // 1080p 60fps 8000k: 평균 6M → 장당 12500B, 문턱 3125B
-    let mut refine = DxgiStillRefine::new(12_500);
-    assert!(!refine.wants_refine(), "nothing before the first frame");
-    // 가벼운 실제 장(깜빡이는 커서)은 채우지 않는다
-    refine.on_submitted(true);
-    refine.on_output(400);
-    assert!(!refine.wants_refine());
-    // 무거운 실제 장(스크롤) → 60장, 마지막 스크롤 장이 가벼워도 남은 수를 그대로 둔다
-    refine.on_submitted(true);
-    refine.on_output(3_125);
-    refine.on_submitted(true);
-    refine.on_output(2_800);
-    let mut sent = 0;
-    while refine.wants_refine() {
-        refine.on_submitted(false);
-        // 보정 장의 출력은 무거워도 다시 채우지 않는다
-        refine.on_output(18_000);
-        sent += 1;
-    }
-    assert_eq!(sent, DXGI_STILL_REFINE_FRAMES);
-    // 출력이 늦게 오는 MFT: 넣은 순서대로 짝을 짓는다 — 보정 장 · 실제 장이 겹쳐 있어도 실제 장의 크기로만 채운다
-    refine.on_submitted(true);
-    refine.on_submitted(false);
-    refine.on_output(20_000);
-    assert!(refine.wants_refine(), "the heavy output belonged to the real change");
-    let left = refine.remaining;
-    refine.on_output(20_000);
-    assert_eq!(refine.remaining, left, "the refine frame's output does not refill");
-    assert_eq!(left, DXGI_STILL_REFINE_FRAMES, "the refine frame put in before the heavy output arrived does not count against the new fill");
-}
-
 /// RGBA 를 한 줄에 한 글자씩: `#` 검은 불투명 · `o` 흰 불투명 · `.` 투명 · 그 밖은 `?`.
 fn rgba_rows(rgba: &[u8], width: usize) -> Vec<String> {
     let glyph = |pixel: &[u8]| match pixel {

@@ -897,9 +897,9 @@ mod windows_tests {
                 .map(|spec| (spec.encoder_name, spec.args.windows(2).find(|pair| pair[0] == "--source").map(|pair| pair[1].clone()).unwrap_or_default()))
                 .collect()
         };
-        // 제조사와 상관없이 하드웨어 MFT → 소프트웨어 MFT — MFT 는 자식이 캡쳐 어댑터의 LUID 로 고른다
-        assert_eq!(names_and_source(0), [("h264_mf", "dxgi:0:0".to_string()), ("h264_mf_sw", "dxgi:0:0".to_string())]);
-        assert_eq!(names_and_source(2), [("h264_mf", "dxgi:1:1".to_string()), ("h264_mf_sw", "dxgi:1:1".to_string())]);
+        // 어댑터 제조사와 상관없이 소프트웨어 MFT 하나다
+        assert_eq!(names_and_source(0), [("h264_mf_sw", "dxgi:0:0".to_string())]);
+        assert_eq!(names_and_source(2), [("h264_mf_sw", "dxgi:1:1".to_string())]);
         // 사라진 번호는 주 모니터(원점의 출력)로 돌아간다
         assert_eq!(names_and_source(9), names_and_source(1));
         assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX, false).is_empty());
@@ -923,7 +923,7 @@ mod windows_tests {
         let sizes = |outputs: &[DxgiDisplayOutput]| -> Vec<String> {
             windows_capture_child_specs(outputs, 0, 0, DEFAULT_BOX, false).into_iter().map(|spec| spec.args.windows(2).find(|pair| pair[0] == "--size").map(|pair| pair[1].clone()).unwrap_or_default()).collect()
         };
-        assert_eq!(sizes(&before), ["1024x768", "1024x768"]);
-        assert_eq!(sizes(&after), ["1600x900", "1600x900"]);
+        assert_eq!(sizes(&before), ["1024x768"]);
+        assert_eq!(sizes(&after), ["1600x900"]);
     }
 }
