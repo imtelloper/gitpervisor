@@ -273,6 +273,11 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/src/framework_ko.tsv
       vendor/os-still/src/image_io.rs
       vendor/os-still/src/tests.rs
+  0015-copied-picture-files.patch — picture files copied in a file manager are pasted.
+      apps/figcraft/src/services.rs
+      crates/ui-egui/src/menus/clipboard.rs
+      crates/ui-egui/src/paste_image_tests.rs
+      crates/ui-egui/src/services.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),

@@ -1,0 +1,172 @@
+Pdfvisor patch 0040 — a short Ctrl+V pastes copied picture files
+
+Base: v0.23.2 + 0001-0039.
+
+Patch 0035 asked at each frame whether Ctrl+V was down, since egui says nothing of the keys when files are all the
+clipboard holds on Windows. A press shorter than a frame did nothing: on a computer without a graphics processor one of
+30 ms was lost. The key messages the window takes are looked at instead, so each press counts, once. Shift+Insert pastes
+the files too, as it does a text.
+
+- crates/ui-egui/src/app/clipboard.rs: `paste_keys_struck`, a keyboard hook of the window's own thread; app/frame.rs,
+  app.rs, lib.rs.
+
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 73d2ea4c1..6805f5ba1 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -470,8 +470,6 @@ impl PdfCraftApp {
+             organize_zoom: 1.0,
+             image_import: None,
+             custom_stamps: Vec::new(),
+-            #[cfg(windows)]
+-            paste_keys_down: false,
+             stamp_dialog: None,
+             optimize_run: None,
+             scan_clean_draft: scan_clean_ui::ScanCleanDraft::default(),
+diff --git a/crates/ui-egui/src/app/clipboard.rs b/crates/ui-egui/src/app/clipboard.rs
+index c1ccc0801..23844d631 100644
+--- a/crates/ui-egui/src/app/clipboard.rs
++++ b/crates/ui-egui/src/app/clipboard.rs
+@@ -64,12 +64,40 @@ fn color_image(image: &ClipboardImage) -> Option<egui::ColorImage> {
+     (bytes == image.rgba.len()).then(|| egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba))
+ }
+ 
+-/// Whether Ctrl+V is down, as of the last message this thread took.
++/// Whether the key message `flags` of `key` is Ctrl+V or Shift+Insert going down, with `[ctrl, shift, alt]` down. A key
++/// that stays down repeats itself, which is no second press.
+ #[cfg(windows)]
+-pub(super) fn paste_keys_held() -> bool {
+-    use winsafe::{GetKeyState, co::VK};
+-    let down = |key| GetKeyState(key).0;
+-    down(VK::CONTROL) && down(VK::CHAR_V) && !down(VK::SHIFT) && !down(VK::MENU)
++fn is_paste_press(key: usize, flags: isize, modifiers: [bool; 3]) -> bool {
++    use winsafe::co::VK;
++    const WAS_DOWN: isize = 1 << 30;
++    const GOES_UP: isize = 1 << 31;
++    let with = |vk: VK| key == usize::from(vk.raw());
++    let keys = (with(VK::CHAR_V) && modifiers == [true, false, false]) || (with(VK::INSERT) && modifiers == [false, true, false]);
++    keys && flags & (WAS_DOWN | GOES_UP) == 0
++}
++
++/// Whether the paste keys went down since the last call. Every key message this thread takes is looked at: a frame that
++/// asks which keys are down misses a press shorter than itself.
++#[cfg(windows)]
++pub(super) fn paste_keys_struck() -> bool {
++    use std::cell::Cell;
++    use winsafe::{CallNextHookEx, GetCurrentThreadId, GetKeyState, HHOOK, co};
++    extern "system" fn on_key(code: i32, key: usize, flags: isize) -> isize {
++        const HC_ACTION: i32 = 0;
++        let modifiers = || [co::VK::CONTROL, co::VK::SHIFT, co::VK::MENU].map(|key| GetKeyState(key).0);
++        if code == HC_ACTION && is_paste_press(key, flags, modifiers()) {
++            let _ = STRUCK.try_with(|struck| struck.set(true));
++        }
++        CallNextHookEx(code, key, flags)
++    }
++    thread_local! {
++        static STRUCK: Cell<bool> = const { Cell::new(false) };
++        // Windows takes the hook away with the thread.
++        static HOOKED: () = if let Err(error) = HHOOK::SetWindowsHookEx(co::WH::KEYBOARD, on_key, None, Some(GetCurrentThreadId())) {
++            log::warn!("copied picture files are pasted from the menu alone: {error}");
++        };
++    }
++    HOOKED.with(|()| STRUCK.take())
+ }
+ 
+ impl PdfCraftApp {
+@@ -228,12 +256,11 @@ impl PdfCraftApp {
+     }
+ 
+     /// Windows: egui turns Ctrl+V into a paste of the clipboard's text or picture, and says nothing when files are all
+-    /// it holds. The paste of picture files is then an empty one, which a text field ignores. `held` says whether the
+-    /// keys are down.
++    /// it holds. The paste of picture files is then an empty one, which a text field ignores. `struck` says whether the
++    /// keys went down since the last frame.
+     #[cfg(windows)]
+-    pub(super) fn paste_copied_files(&mut self, raw: &mut egui::RawInput, held: bool) {
+-        let held = raw.focused && held;
+-        if std::mem::replace(&mut self.paste_keys_down, held) || !held {
++    pub(super) fn paste_copied_files(&mut self, raw: &mut egui::RawInput, struck: bool) {
++        if !raw.focused || !struck {
+             return;
+         }
+         let pasted = raw.events.iter().any(|event| matches!(event, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
+@@ -654,8 +681,8 @@ mod review_tests {
+         assert_ne!(images[0].rect[0] + 20.0, images[1].rect[0] + 60.0, "they do not lie on one another");
+     }
+ 
+-    /// Ctrl+V with picture files alone on the clipboard is one paste however long the keys are down, and none beside the
+-    /// paste egui makes of a text.
++    /// The paste keys with picture files alone on the clipboard are one paste, and none beside the paste egui makes of a
++    /// text.
+     #[cfg(windows)]
+     #[test]
+     fn paste_keys_with_copied_picture_files_are_one_paste() {
+@@ -663,22 +690,37 @@ mod review_tests {
+         std::fs::write(&file, b"\x89PNG").unwrap();
+         let (mut app, _) = app_with_clipboard();
+         app.clipboard.offer_paste(vec![Flavor::files(std::slice::from_ref(&file))]);
+-        let mut pastes = |held, focused, events: Vec<egui::Event>| {
++        let mut pastes = |struck, focused, events: Vec<egui::Event>| {
+             let mut raw = egui::RawInput { focused, events, ..Default::default() };
+-            app.paste_copied_files(&mut raw, held);
++            app.paste_copied_files(&mut raw, struck);
+             raw.events
+         };
+         let paste = |text: &str| egui::Event::Paste(text.to_owned());
+         assert_eq!(pastes(true, false, Vec::new()), [], "another window has the keys");
+         assert_eq!(pastes(true, true, Vec::new()), [paste("")]);
+-        assert_eq!(pastes(true, true, Vec::new()), [], "still down");
+         assert_eq!(pastes(false, true, Vec::new()), []);
+         assert_eq!(pastes(true, true, vec![paste("a.png")]), [paste("a.png")], "egui made one");
+         std::fs::remove_file(&file).unwrap();
+-        assert_eq!(pastes(false, true, Vec::new()), []);
+         assert_eq!(pastes(true, true, Vec::new()), [], "no picture files");
+     }
+ 
++    /// The press of the paste keys alone: not their repeats while they stay down, their release or another shortcut.
++    #[cfg(windows)]
++    #[test]
++    fn the_paste_keys_count_once_as_they_go_down() {
++        const V: usize = 0x56;
++        const INSERT: usize = 0x2D;
++        let (ctrl, shift) = ([true, false, false], [false, true, false]);
++        let scan = 0x2F_0001;
++        assert!(super::is_paste_press(V, scan, ctrl));
++        assert!(super::is_paste_press(INSERT, scan | 1 << 24, shift));
++        assert!(!super::is_paste_press(V, scan | 1 << 30, ctrl), "a repeat");
++        assert!(!super::is_paste_press(V, scan | 0b11 << 30, ctrl), "the release");
++        for (key, modifiers) in [(V, [false; 3]), (V, shift), (V, [true, true, false]), (V, [true, false, true]), (INSERT, ctrl), (0x43, ctrl)] {
++            assert!(!super::is_paste_press(key, scan, modifiers), "{key:#x} {modifiers:?}");
++        }
++    }
++
+     #[test]
+     fn separate_delivered_images_in_one_batch_each_paste_once() {
+         let (mut app, _) = app_with_clipboard();
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index 119f8e283..a799f4493 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -10,7 +10,7 @@ impl PdfCraftApp {
+     /// a second pass of the same frame runs on what this call set and fires nothing twice.
+     pub(super) fn prepare_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+         #[cfg(windows)]
+-        self.paste_copied_files(raw, super::clipboard::paste_keys_held());
++        self.paste_copied_files(raw, super::clipboard::paste_keys_struck());
+         // A file name copied on macOS has its Korean syllables as separate letters, which no field shows
+         // or searches for as the word it is.
+         for event in &mut raw.events {
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 22f291aa1..7522ee3de 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -643,9 +643,6 @@ pub struct PdfCraftApp {
+     pub image_import: Option<create_ui::ImageImport>,
+     /// The custom stamp library.
+     pub custom_stamps: Vec<stamps_ui::CustomStamp>,
+-    /// Whether Ctrl+V was down at the last frame.
+-    #[cfg(windows)]
+-    pub(crate) paste_keys_down: bool,
+     /// Create custom stamp, while it is open.
+     pub(crate) stamp_dialog: Option<stamps_ui::CreateStampDialog>,
+     /// The running optimization (Optimize PDF ▸ Advanced optimization).

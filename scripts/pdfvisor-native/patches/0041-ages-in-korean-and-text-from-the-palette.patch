@@ -1,0 +1,115 @@
+Pdfvisor patch 0041 — the age of a recovered file in Korean, and a command palette that finds text
+
+Base: v0.23.2 + 0001-0040.
+
+"2 minutes ago" and the other counted ages stayed English in the Korean interface (the dialog that offers unsaved work
+of an earlier run, the lists of files).
+
+With no command to show, the command palette of craft-libs is too low for "No matching commands", which lands on the
+key hint. With a document open its last row now looks for the words in the document, so the list is never empty there.
+
+- i18n/locales/ko/{common,pdfcraft}.tsv
+- crates/ui-egui/src/chrome/mode_bar.rs, i18n.rs; tests/it/ui.rs
+
+diff --git a/crates/ui-egui/src/chrome/mode_bar.rs b/crates/ui-egui/src/chrome/mode_bar.rs
+index c22a375ca..ab6674323 100644
+--- a/crates/ui-egui/src/chrome/mode_bar.rs
++++ b/crates/ui-egui/src/chrome/mode_bar.rs
+@@ -100,7 +100,16 @@ pub(super) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+     if app.palette_open {
+         let ctx = ui.ctx().clone();
+         let entries = palette_entries(app, &ctx);
+-        CommandPalette::new(tl!("Find tools and commands"), &entries, Bind::bound(&mut app.palette_open)).show(ui);
++        let mut palette = CommandPalette::new(tl!("Find tools and commands"), &entries, Bind::bound(&mut app.palette_open));
++        // A list of nothing is too low for the words that say so, which land on the key hint below it.
++        if app.active.is_some() {
++            palette = palette.fallback(craft_i18n::WordTemplate::new(tl!("Find “{text}” in the document")));
++        }
++        if let Some(text) = palette.show(ui).fallback
++            && let Err(why) = app.set_option(&ctx, "find", &text)
++        {
++            log::warn!("find from the command palette: {why}");
++        }
+     }
+ }
+ 
+diff --git a/crates/ui-egui/src/i18n.rs b/crates/ui-egui/src/i18n.rs
+index d26b0ca9c..a4a9cad1e 100644
+--- a/crates/ui-egui/src/i18n.rs
++++ b/crates/ui-egui/src/i18n.rs
+@@ -789,6 +789,17 @@ mod picker_order_tests {
+         assert_eq!(tr(Lang::EN, "Open file"), "Open file");
+     }
+ 
++    /// Pdfvisor: the recovery dialog says when a file was last saved in Korean too.
++    #[test]
++    fn ages_are_korean() {
++        let words = host_catalogs();
++        let Some(ko) = words.from_code("ko") else { return };
++        let at = [30, 120, 7200, 100_000, 300_000, 6_000_000, 90_000_000];
++        let long = at.map(|seconds| words.relative_age(ko, seconds, craft_i18n::AgeStyle::Long));
++        assert_eq!(long, ["방금 전", "2분 전", "2시간 전", "어제", "3일 전", "2개월 전", "2년 전"]);
++        assert_eq!([120, 7200].map(|seconds| words.relative_age(ko, seconds, craft_i18n::AgeStyle::Short)), ["2분 전", "2시간 전"]);
++    }
++
+     #[test]
+     fn picker_lists_english_first_then_names_alphabetically() {
+         let order = Lang::for_picker();
+diff --git a/crates/ui-egui/tests/it/ui.rs b/crates/ui-egui/tests/it/ui.rs
+index e3d135789..a096f428d 100644
+--- a/crates/ui-egui/tests/it/ui.rs
++++ b/crates/ui-egui/tests/it/ui.rs
+@@ -1075,6 +1075,23 @@ fn find_reports_no_matches() {
+     h.get_by_label("No matches");
+ }
+ 
++/// Pdfvisor: the command palette ends with a row that looks for its words in the document, so it is never empty there.
++#[test]
++fn the_command_palette_looks_for_its_words_in_the_document() {
++    let mut h = harness(|app| {
++        app.open_bytes(&egui::Context::default(), "text.pdf", None, TEXT_FIXTURE.to_vec()).expect("opens");
++        app.palette_open = true;
++    });
++    crate::support::settle(&mut h);
++    h.event(egui::Event::Text("brown".into()));
++    crate::support::settle(&mut h);
++    h.get_by_label("Find “brown” in the document").click();
++    crate::support::settle(&mut h);
++    assert!(!h.state().palette_open);
++    let f = h.state().views[0].find.as_ref().expect("find open");
++    assert_eq!((f.query.as_str(), f.matches.len()), ("brown", 2));
++}
++
+ #[test]
+ fn drag_selects_text_and_copy_returns_it() {
+     let mut h = harness(|app| {
+diff --git a/i18n/locales/ko/common.tsv b/i18n/locales/ko/common.tsv
+index e3badb368..81e12bef3 100644
+--- a/i18n/locales/ko/common.tsv
++++ b/i18n/locales/ko/common.tsv
+@@ -1568,6 +1568,13 @@ theme	Appearance	외관
+ @plural	{n} item without a shortcut|{n} items without a shortcut	단축키 없는 항목 {n}개
+ 	{n} files	파일 {n}개
+ 	{n} h ago	{n}시간 전
++@plural	{n} day ago|{n} days ago	{n}일 전
++@plural	{n} h ago|{n} h ago	{n}시간 전
++@plural	{n} hour ago|{n} hours ago	{n}시간 전
++@plural	{n} min ago|{n} min ago	{n}분 전
++@plural	{n} minute ago|{n} minutes ago	{n}분 전
++@plural	{n} month ago|{n} months ago	{n}개월 전
++@plural	{n} year ago|{n} years ago	{n}년 전
+ 	{n} min	{n}분
+ @plural	{n} item|{n} items	항목 {n}개
+ @plural	{n} key read approximately|{n} keys read approximately	키 {n}개를 비슷한 키로 읽음
+diff --git a/i18n/locales/ko/pdfcraft.tsv b/i18n/locales/ko/pdfcraft.tsv
+index 912aca8fb..26001d1c0 100644
+--- a/i18n/locales/ko/pdfcraft.tsv
++++ b/i18n/locales/ko/pdfcraft.tsv
+@@ -1183,6 +1183,7 @@ calendar date	February	2월
+ 	Find tools and commands	도구 및 명령 찾기
+ 	Find tools and commands…	도구 및 명령 찾기…
+ 	Find untagged content	태그 없는 콘텐츠 찾기
++	Find “{text}” in the document	문서에서 “{text}” 찾기
+ 	Finding document fonts…	문서 글꼴을 찾는 중…
+ 	Finish	마침
+ 	Finish or discard the text being edited before selecting several objects.	여러 개체를 선택하기 전에 편집 중인 텍스트를 완료하거나 취소하세요.

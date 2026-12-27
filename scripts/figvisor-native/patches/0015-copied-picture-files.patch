@@ -1,0 +1,201 @@
+Figvisor patch 0015 — picture files copied in a file manager are pasted.
+Base: 8484515 + 0001-0014. Apply with git apply.
+Why: upstream reads a copied file on macOS alone, and one at that. On Windows and Linux Ctrl+V after copying a picture
+in the file manager said that the clipboard was empty, and several files were never pasted anywhere.
+- apps/figcraft/src/services.rs, crates/ui-egui/src/services.rs: the copied files, on every system.
+- crates/ui-egui/src/menus/clipboard.rs: one picture is pasted as before (into the selected layer, onto a mind map node);
+  several come side by side in one undo step, and an SVG, HEIC, AVIF or camera raw file as a dropped one does.
+- crates/ui-egui/src/paste_image_tests.rs.
+
+diff --git a/apps/figcraft/src/services.rs b/apps/figcraft/src/services.rs
+index e2800df0b..8c87ba559 100644
+--- a/apps/figcraft/src/services.rs
++++ b/apps/figcraft/src/services.rs
+@@ -931,11 +931,8 @@ impl Services for Desktop {
+         }
+         Some((w, h, img.bytes.into_owned()))
+     }
+-    #[cfg(target_os = "macos")]
+-    fn clipboard_image_file(&mut self) -> Option<PathBuf> {
+-        let files = self.clipboard.as_mut()?.get().file_list().ok()?;
+-        let [path] = files.as_slice() else { return None };
+-        image::ImageFormat::from_path(path).ok()?.reading_enabled().then(|| path.clone())
++    fn clipboard_files(&mut self) -> Vec<PathBuf> {
++        self.clipboard.as_mut().and_then(|c| read_clipboard(c, |c| c.get().file_list().ok())).unwrap_or_default()
+     }
+     #[cfg(target_os = "macos")]
+     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
+diff --git a/crates/ui-egui/src/menus/clipboard.rs b/crates/ui-egui/src/menus/clipboard.rs
+index 83798b3fe..1170bccd0 100644
+--- a/crates/ui-egui/src/menus/clipboard.rs
++++ b/crates/ui-egui/src/menus/clipboard.rs
+@@ -1,3 +1,5 @@
++use std::path::{Path, PathBuf};
++
+ use serde_json::Value;
+ 
+ use super::{FigApp, dev_mode_refuses, json};
+@@ -53,7 +55,14 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
+     // user's own text is pasted instead of the programmatic selection.
+     let ours = sys_text.as_deref().is_some_and(|t| our_copy(app, t));
+     let (cx, cy) = at.or_else(|| app.session.ds().ok().map(|d| (d.view.cx, d.view.cy))).unwrap_or((0.0, 0.0));
+-    let file = app.services.clipboard_image_file();
++    let files = copied_pictures(app);
++    let file = one_image(&files);
++    if file.is_none() && !files.is_empty() {
++        if !dev_mode_refuses(app, "edit.paste") {
++            paste_files(app, &files, at);
++        }
++        return;
++    }
+     if file.is_some() || !ours {
+         // Finder also offers a filename and a TIFF icon. A copied image file supplies its own
+         // pixels; a read error must not turn it into a successful paste of the icon.
+@@ -135,6 +144,38 @@ pub(crate) fn paste_event(app: &mut FigApp, event_text: Option<&str>, at: Option
+     }
+ }
+ 
++/// The pictures among the files copied in a file manager, or the one SVG they are.
++fn copied_pictures(app: &mut FigApp) -> Vec<PathBuf> {
++    let mut files = app.services.clipboard_files();
++    let named = |path: &Path, extensions: &[&str]| {
++        path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.iter().any(|known| known.eq_ignore_ascii_case(e)))
++    };
++    if !matches!(&files[..], [one] if named(one, &["svg"])) {
++        files.retain(|path| named(path, &crate::colorpicker::IMAGE_FILES) || named(path, figcraft_format::raw::openable_extensions()));
++    }
++    files
++}
++
++/// The one file of `files`, when it is an image that needs no opening by the operating system.
++fn one_image(files: &[PathBuf]) -> Option<PathBuf> {
++    let [path] = files else { return None };
++    image::ImageFormat::from_path(path).ok()?.reading_enabled().then(|| path.clone())
++}
++
++/// Pastes the copied `files` as dropped ones come in, several side by side in one step: from the page point `at`, else
++/// the middle of the view.
++fn paste_files(app: &mut FigApp, files: &[PathBuf], at: Option<(f64, f64)>) {
++    let mut params = match files {
++        [one] => json!({"path": one.to_string_lossy(), "center": at.is_none()}),
++        _ => json!({"files": files.iter().map(|f| json!({"path": f.to_string_lossy()})).collect::<Vec<_>>()}),
++    };
++    if let Some((x, y)) = at {
++        params["x"] = json!(x);
++        params["y"] = json!(y);
++    }
++    app.run_user("file.import", params);
++}
++
+ /// The mind map node a pasted image goes on: the one being typed in, else the one selected layer
+ /// when it is a node (with several layers selected, none).
+ fn mind_image_target(app: &FigApp) -> Option<figcraft_doc::NodeId> {
+@@ -149,7 +190,8 @@ pub(crate) fn paste_mind_image(app: &mut FigApp) -> bool {
+         return false;
+     }
+     let Some(node) = mind_image_target(app) else { return false };
+-    let bytes = match app.services.clipboard_image_file() {
++    let files = copied_pictures(app);
++    let bytes = match one_image(&files) {
+         Some(path) => match figcraft_engine::file_access::read_capped(&path, figcraft_doc::ImageData::MAX_BYTES) {
+             Ok(bytes) => bytes,
+             Err(e) => {
+diff --git a/crates/ui-egui/src/paste_image_tests.rs b/crates/ui-egui/src/paste_image_tests.rs
+index f873b7300..ff70c5b83 100644
+--- a/crates/ui-egui/src/paste_image_tests.rs
++++ b/crates/ui-egui/src/paste_image_tests.rs
+@@ -28,7 +28,7 @@ const HELD: [Held; 3] = [Held::Ours, Held::Text, Held::Image];
+ 
+ #[derive(Default)]
+ struct Clip {
+-    file: Option<std::path::PathBuf>,
++    files: Vec<std::path::PathBuf>,
+     text: Option<String>,
+     html: Option<String>,
+     svg: Option<String>,
+@@ -58,8 +58,8 @@ impl Services for Desktop {
+     fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+         self.0.borrow().image.clone()
+     }
+-    fn clipboard_image_file(&mut self) -> Option<std::path::PathBuf> {
+-        self.0.borrow().file.clone()
++    fn clipboard_files(&mut self) -> Vec<std::path::PathBuf> {
++        self.0.borrow().files.clone()
+     }
+     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
+         self.0.borrow().png.clone()
+@@ -121,8 +121,9 @@ impl Win {
+         let text = clip.text.clone().filter(|t| !t.is_empty());
+         let image = clip.image.is_some() || clip.png.is_some();
+         drop(clip);
+-        let event = text.map(Event::Paste).or(image.then(|| Event::PasteImage(Arc::default())));
+-        self.frame(event.into_iter().collect());
++        // With neither (files alone, too) egui-winit sends an empty text.
++        let event = text.map(Event::Paste).or(image.then(|| Event::PasteImage(Arc::default()))).unwrap_or_else(|| Event::Paste(String::new()));
++        self.frame(vec![event]);
+         self.frame(vec![]);
+     }
+ 
+@@ -213,7 +214,7 @@ fn a_copied_image_file_pastes_its_contents_even_when_the_clipboard_offers_a_file
+     let mut w = Win::new();
+     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/app-icon/figcraft-48.png");
+     *w.clip.borrow_mut() =
+-        Clip { file: Some(file.clone()), text: Some("figcraft-48.png".into()), image: Some((2, 2, vec![255; 16])), ..Clip::default() };
++        Clip { files: vec![file.clone()], text: Some("figcraft-48.png".into()), image: Some((2, 2, vec![255; 16])), ..Clip::default() };
+     w.cmd_v();
+     let doc = w.app.session.doc().unwrap();
+     assert_eq!(w.named("Pasted image"), 1);
+@@ -221,6 +222,36 @@ fn a_copied_image_file_pastes_its_contents_even_when_the_clipboard_offers_a_file
+     assert_eq!(stored.bytes().as_deref().map(Vec::as_slice), Some(std::fs::read(file).unwrap().as_slice()));
+ }
+ 
++/// Several picture files copied in a file manager are pasted side by side in one undo step, without what else was
++/// copied with them; an SVG alone as a frame.
++#[test]
++fn copied_picture_files_paste_side_by_side_and_an_svg_as_a_frame() {
++    let mut w = Win::new();
++    let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/app-icon/figcraft-48.png");
++    *w.clip.borrow_mut() = Clip { files: vec![icon.clone(), "C:/notes.txt".into(), icon], ..Clip::default() };
++    let before = w.app.session.doc().unwrap().node_count();
++    w.cmd_v();
++    let doc = w.app.session.doc().unwrap();
++    let placed = w.app.session.selection().to_vec();
++    assert_eq!((doc.node_count(), placed.len()), (before + 2, 2));
++    let [left, right] = [placed[0], placed[1]].map(|id| doc.world_bounds(id).unwrap());
++    assert!(left.x1 < right.x0 && left.y0 == right.y0, "{left:?} {right:?}");
++    w.app.session.undo().unwrap();
++    assert_eq!(w.app.session.doc().unwrap().node_count(), before);
++
++    let svg = std::env::temp_dir().join(format!("figvisor-paste-{}.svg", std::process::id()));
++    std::fs::write(&svg, r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#f00"/></svg>"##)
++        .unwrap();
++    *w.clip.borrow_mut() = Clip { files: vec![svg.clone()], ..Clip::default() };
++    w.cmd_v();
++    std::fs::remove_file(&svg).unwrap();
++    assert!(w.app.session.doc().unwrap().node_count() > before, "the SVG came in");
++
++    *w.clip.borrow_mut() = Clip { files: vec!["C:/notes.txt".into()], text: Some("notes".into()), ..Clip::default() };
++    w.cmd_v();
++    assert_eq!(w.texts(), 1, "files that are no pictures leave the text");
++}
++
+ #[test]
+ fn cmd_v_fills_a_selected_oval_without_adding_a_layer() {
+     let mut w = Win::new();
+diff --git a/crates/ui-egui/src/services.rs b/crates/ui-egui/src/services.rs
+index fac6fbd02..9dd9c97ea 100644
+--- a/crates/ui-egui/src/services.rs
++++ b/crates/ui-egui/src/services.rs
+@@ -100,9 +100,9 @@ pub trait Services {
+     fn clipboard_get_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+         None
+     }
+-    /// One supported raster image copied as a file, separate from its clipboard icon or filename.
+-    fn clipboard_image_file(&mut self) -> Option<PathBuf> {
+-        None
++    /// The files copied in a file manager, separate from the icon or filenames the clipboard holds with them.
++    fn clipboard_files(&mut self) -> Vec<PathBuf> {
++        Vec::new()
+     }
+     fn clipboard_get_png(&mut self) -> Option<Vec<u8>> {
+         None
