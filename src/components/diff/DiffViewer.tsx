@@ -47,7 +47,7 @@ import type { DiffTarget } from "../../lib/ipc";
 import { isMod } from "../../lib/platform";
 import { isDocx, isImage, isOffice, isPdf, isPlayable, isPptx, isXlsx, languageOf, opensInOwnViewer } from "../../lib/language-map";
 import { translateRequest } from "../../lib/translate";
-import { useDiff, useReopenWithEncoding, useSettings, useWriteFile } from "../../queries";
+import { useDiff, useLargeFileStamp, useReopenWithEncoding, useSettings, useWriteFile } from "../../queries";
 import { useUi } from "../../stores/ui";
 import { EmptyState } from "../common/EmptyState";
 import DocxView from "../office/DocxView";
@@ -733,8 +733,13 @@ export default function DiffViewer({
   // .md 파일은 기본 미리보기(렌더). 파일이 바뀌면 다시 미리보기로 돌아간다.
   const [mdRaw, setMdRaw] = useState(false);
   useEffect(() => setMdRaw(false), [editorKey]);
-  const [htmlLive, setHtmlLive] = useState(false);
-  useEffect(() => setHtmlLive(false), [editorKey]);
+  const [htmlLiveToggled, setHtmlLiveToggled] = useState(false);
+  useEffect(() => setHtmlLiveToggled(false), [editorKey]);
+  // 1.5MB 를 넘는 HTML 은 원본 편집기를 못 띄우지만 바로보기는 프리뷰 서버가 파일을 직접 내주므로 크기와 무관하다
+  // (이미지를 본문에 품은 4MB 짜리 index.html 이 "너무 큽니다"로 막혔다 — 2026-12-28). 바꿀 원본이 없으니 토글도 없다.
+  const htmlLiveOnly = isHtml && !!diff?.tooLarge && !isPlaceholderData;
+  const htmlLive = htmlLiveToggled || htmlLiveOnly;
+  const largeHtmlStamp = useLargeFileStamp(projectId, path, htmlLiveOnly);
 
   // 파일 전환 시 "펼쳐진 채 잠깐 보였다가 접히는" 깜빡임을 없앤다:
   // 대상이 바뀌면 에디터를 숨기고(opacity-0), 접기가 적용된 뒤 다시 보여준다.
@@ -844,9 +849,9 @@ export default function DiffViewer({
             {mdRaw ? <Eye size={14} /> : <Code2 size={14} />}
           </button>
         )}
-        {isHtml && (
+        {isHtml && !htmlLiveOnly && (
           <button
-            onClick={() => setHtmlLive((v) => !v)}
+            onClick={() => setHtmlLiveToggled((v) => !v)}
             title={htmlLive ? msg.git.diff.htmlSourceTitle : msg.git.diff.htmlLiveTitle}
             className={`flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-xs hover:bg-raised ${
               htmlLive ? "bg-raised text-accent" : "text-fg-dim hover:text-fg"
@@ -958,6 +963,13 @@ export default function DiffViewer({
             title={msg.git.diff.binaryTitle}
             desc={msg.git.diff.binaryDesc}
           />
+        ) : htmlLiveOnly ? (
+          // 스탬프를 기다렸다 그린다 — 먼저 그리면 스탬프가 도착할 때 페이지를 한 번 더 읽는다.
+          largeHtmlStamp.isPending ? (
+            <EmptyState title={msg.git.diff.diffLoading} />
+          ) : (
+            <HtmlLiveView projectId={projectId} path={path} version={largeHtmlStamp.data} dirty={false} />
+          )
         ) : diff?.tooLarge ? (
           <EmptyState
             icon={FileWarning}

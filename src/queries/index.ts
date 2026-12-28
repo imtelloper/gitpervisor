@@ -900,6 +900,19 @@ export function useDiff(projectId: string | null, target: DiffTarget | null) {
   });
 }
 
+/**
+ * 내용을 안 받아 오는 큰 파일(`tooLarge`)이 바뀌었는지 — `<mtime_ms>:<len>`. 그런 파일은 diff 가 늘 같은 값이라 갱신 신호가 없다.
+ * 키를 `diff` 아래에 두어 워처 · 저장의 diff 무효화를 그대로 탄다.
+ */
+export function useLargeFileStamp(projectId: string, path: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["diff", projectId, "large-file-stamp", path],
+    queryFn: () => ipc.fileStamp(projectId, path),
+    enabled,
+    staleTime: Infinity,
+  });
+}
+
 /** ffmpeg 발견 상태 — 편집 UI 게이트. 설치 직후 반영되도록 60초만 신선. */
 export function useVideoToolStatus() {
   return useQuery({
