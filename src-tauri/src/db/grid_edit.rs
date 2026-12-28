@@ -359,19 +359,25 @@ fn pick_row_key(meta: &TableMeta, columns: &[String]) -> Result<Vec<String>, Str
     if !pk.is_empty() && pk.iter().all(has) {
         return Ok(pk);
     }
-    let uniques: Vec<&Vec<String>> = meta
+    let uniques: Vec<Vec<String>> = meta
         .keys
         .iter()
         .filter(|k| k.kind == "UNIQUE")
-        .map(|k| &k.columns)
-        .chain(meta.indexes.iter().filter(|x| x.unique).map(|x| &x.columns))
-        // 식 인덱스는 컬럼 이름이 비어 온다 — 값으로 행을 고를 수 없다.
-        .filter(|cols| !cols.is_empty() && cols.iter().all(|c| !c.is_empty()))
+        .map(|k| k.columns.clone())
+        .chain(
+            meta.indexes
+                .iter()
+                // 필터링된(부분) 고유 인덱스는 조건에 맞는 행끼리만 고유하고, 꺼진 인덱스는 아무것도 지키지 않는다.
+                .filter(|x| x.unique && x.filter.is_none() && !x.disabled)
+                .map(|x| x.columns.iter().map(|c| c.name.clone()).collect()),
+        )
+        // 식 인덱스의 "컬럼"은 식 글자이거나 비어 있다 — 값으로 행을 고를 수 없으니 실제 컬럼만 있는 것만.
+        .filter(|cols: &Vec<String>| !cols.is_empty() && cols.iter().all(|c| meta.columns.iter().any(|m| m.name == *c)))
         .collect();
     if let Some(best) = uniques.iter().filter(|cols| cols.iter().all(has)).min_by_key(|cols| cols.len()) {
-        return Ok((*best).clone());
+        return Ok(best.clone());
     }
-    let wanted = if pk.is_empty() { uniques.first().map(|c| (*c).clone()) } else { Some(pk) };
+    let wanted = if pk.is_empty() { uniques.first().cloned() } else { Some(pk) };
     match wanted {
         None => Err(text_db::db_grid_edit_no_key().into()),
         Some(cols) => {
@@ -569,7 +575,7 @@ async fn pg_column_types(pool: &sqlx::AnyPool, table: &str) -> Result<HashMap<St
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ColumnInfo, IndexInfo, KeyInfo};
+    use super::super::{ColumnInfo, IndexColumn, IndexInfo, KeyInfo};
     use super::*;
     use serde_json::json;
 
@@ -676,6 +682,7 @@ mod tests {
                     pk: *pk,
                     identity: false,
                     has_default: false,
+                    max_bytes: None,
                 })
                 .collect(),
             keys: keys
@@ -690,10 +697,9 @@ mod tests {
             indexes: indexes
                 .iter()
                 .map(|(c, unique)| IndexInfo {
-                    name: String::new(),
-                    kind: String::new(),
                     unique: *unique,
-                    columns: c.iter().map(|s| s.to_string()).collect(),
+                    columns: c.iter().map(|s| IndexColumn { name: s.to_string(), descending: false }).collect(),
+                    ..Default::default()
                 })
                 .collect(),
             constraints: Vec::new(),
@@ -712,6 +718,16 @@ mod tests {
         // 키가 아예 없으면 전 컬럼 일치 같은 추측 없이 거절
         let none = meta(&[("x", false), ("y", false)], &[], &[(&["x"][..], false), (&[""][..], true)]);
         assert!(pick_row_key(&none, &cols(&["x", "y"])).is_err());
+        // 필터링된 고유 인덱스 · 꺼진 고유 인덱스 · 식 컬럼은 행 하나를 가리키지 못한다
+        let mut part = meta(&[("host", false)], &[], &[(&["host"][..], true)]);
+        assert_eq!(pick_row_key(&part, &cols(&["host"])), Ok(cols(&["host"])));
+        part.indexes[0].filter = Some("connect = 'N'".into());
+        assert!(pick_row_key(&part, &cols(&["host"])).is_err());
+        part.indexes[0].filter = None;
+        part.indexes[0].disabled = true;
+        assert!(pick_row_key(&part, &cols(&["host"])).is_err());
+        let expr = meta(&[("email", false)], &[], &[(&["lower(email)"][..], true)]);
+        assert!(pick_row_key(&expr, &cols(&["lower(email)"])).is_err());
         // MSSQL 의 UNIQUE 제약
         let uq = meta(&[("code", false)], &[("UNIQUE", &["code"][..])], &[]);
         assert_eq!(pick_row_key(&uq, &cols(&["code"])), Ok(cols(&["code"])));

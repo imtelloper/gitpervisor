@@ -151,6 +151,20 @@ pub fn db_meta_query_failed(e: impl Display) -> String {
     }
 }
 
+pub fn db_fragmentation_mssql_only() -> &'static str {
+    match lang() {
+        Lang::Ko => "조각화 측정은 SQL Server 연결에서만 됩니다",
+        Lang::En => "Fragmentation can only be measured on SQL Server connections",
+    }
+}
+
+pub fn db_fragmentation_timed_out(index: &str, secs: u64) -> String {
+    match lang() {
+        Lang::Ko => format!("{index}의 조각화를 {secs}초 안에 재지 못했습니다 — 인덱스가 크거나 다른 작업이 잠그고 있습니다"),
+        Lang::En => format!("Couldn't measure fragmentation of {index} within {secs} s — the index is large or locked by other work"),
+    }
+}
+
 pub fn db_meta_collect_failed(e: impl Display) -> String {
     match lang() {
         Lang::Ko => format!("메타 수집 실패: {e}"),

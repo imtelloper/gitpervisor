@@ -20,6 +20,7 @@ use crate::error::{ErrorCode, IpcError};
 pub mod grid_edit;
 /// ERD 용 스키마 읽기(테이블·컬럼·PK·FK·주석 한 번에).
 pub mod erd_schema;
+pub mod index_detail;
 
 /// SQL Server(TDS) 클라이언트 — 단일 연결이라 &mut가 필요해 tokio Mutex로 감싼다.
 type MssqlClient = tiberius::Client<Compat<TcpStream>>;
@@ -104,6 +105,8 @@ pub struct ColumnInfo {
     pub identity: bool,
     /// 기본값 제약 있음 — INSERT에서 생략 가능
     pub has_default: bool,
+    /// 저장 크기(바이트, -1 = MAX) — MSSQL 만. 나머지 엔진은 고정된 값이 없다.
+    pub max_bytes: Option<i32>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,12 +120,80 @@ pub struct KeyInfo {
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IndexColumn {
+    /// 컬럼 이름. 식이면 식 글자 그대로(PG `lower(email)`), 식을 알 수 없는 엔진(SQLite·MySQL)은 빈 문자열.
+    pub name: String,
+    pub descending: bool,
+}
+/// 엔진 옵션 하나 — 이름은 그 엔진의 SQL 옵션 이름 그대로(FILLFACTOR …)라 번역하지 않는다.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexOption {
+    pub name: String,
+    pub value: String,
+}
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IndexInfo {
     pub name: String,
-    /// "CLUSTERED" | "NONCLUSTERED" 등
+    /// MSSQL "CLUSTERED"·"NONCLUSTERED"·"NONCLUSTERED COLUMNSTORE" …, 그 외 엔진은 접근 방식 "BTREE"·"GIN" …
     pub kind: String,
     pub unique: bool,
-    pub columns: Vec<String>,
+    pub primary: bool,
+    /// 키 컬럼(순서대로). columnstore 는 키가 없어 비고 전부 `included` 로 간다.
+    pub columns: Vec<IndexColumn>,
+    /// 포괄(INCLUDE) 컬럼
+    pub included: Vec<String>,
+    /// 필터링된(부분) 인덱스의 조건 — 있으면 `unique` 여도 테이블 전체에서는 고유하지 않다.
+    pub filter: Option<String>,
+    pub disabled: bool,
+    pub size_bytes: Option<i64>,
+    pub options: Vec<IndexOption>,
+    /// MSSQL 확장 속성(MS_Description …). PG·MySQL 은 인덱스 주석이 그 자리다.
+    pub properties: Vec<IndexOption>,
+    /// 이 인덱스를 다시 만드는 문장. 만들 수 없는 종류(SQLite 자동 인덱스 · MSSQL XML/공간 …)는 None.
+    pub script: Option<String>,
+}
+
+impl IndexInfo {
+    fn option(&mut self, name: &str, value: impl ToString) {
+        self.options.push(IndexOption { name: name.to_string(), value: value.to_string() });
+    }
+}
+
+/// 이름순으로 온 (인덱스 × 컬럼) 행을 인덱스별로 묶는다 — 새 이름이면 `make` 로 하나 만든다.
+fn index_group<'a>(list: &'a mut Vec<IndexInfo>, name: &str, make: impl FnOnce() -> IndexInfo) -> &'a mut IndexInfo {
+    let at = list.iter().position(|x| x.name == name).unwrap_or_else(|| {
+        list.push(make());
+        list.len() - 1
+    });
+    &mut list[at]
+}
+
+/// 부분 인덱스의 CREATE INDEX 문에서 WHERE 조건 — 컬럼 목록 괄호가 닫힌 바로 뒤만 본다(이름·식 속의 where 에 속지 않게).
+fn sqlite_index_filter(sql: &str) -> Option<&str> {
+    let (mut depth, mut quote) = (0i32, None);
+    for (i, c) in sql.char_indices() {
+        match (quote, c) {
+            (Some(q), _) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '[') => quote = Some(']'),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth -= 1;
+                if depth == 0 {
+                    let rest = sql[i + 1..].trim_start();
+                    return rest.get(..5).filter(|w| w.eq_ignore_ascii_case("where")).map(|_| rest[5..].trim());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,14 +329,7 @@ pub fn db_delete_connection(
 // ---- 커맨드: 연결/조회 ----
 #[tauri::command]
 pub async fn db_connect(state: State<'_, DbState>, id: String) -> Result<(), IpcError> {
-    let conn = state
-        .connections
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|c| c.id == id)
-        .cloned()
-        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, crate::i18n::text_db::db_connection_not_found()))?;
+    let conn = connection_of(&state, &id)?;
 
     let password = read_password(&conn.id);
     let client = match conn.engine {
@@ -550,6 +614,17 @@ fn read_only_of(state: &State<'_, DbState>, id: &str) -> bool {
         .find(|c| c.id == id)
         .map(|c| c.read_only)
         .unwrap_or(false)
+}
+
+fn connection_of(state: &State<'_, DbState>, id: &str) -> Result<DbConnection, IpcError> {
+    state
+        .connections
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|c| c.id == id)
+        .cloned()
+        .ok_or_else(|| IpcError::new(ErrorCode::NotFound, crate::i18n::text_db::db_connection_not_found()))
 }
 
 fn client_of(state: &State<'_, DbState>, id: &str) -> Result<DbClient, IpcError> {
@@ -1119,7 +1194,8 @@ async fn mssql_table_meta(
         "SELECT COLUMN_NAME, DATA_TYPE, CAST(CHARACTER_MAXIMUM_LENGTH AS int), \
          CAST(NUMERIC_PRECISION AS int), CAST(NUMERIC_SCALE AS int), IS_NULLABLE, \
          COLUMNPROPERTY(OBJECT_ID(N'{obj}'), COLUMN_NAME, 'IsIdentity'), \
-         CASE WHEN COLUMN_DEFAULT IS NULL THEN 0 ELSE 1 END \
+         CASE WHEN COLUMN_DEFAULT IS NULL THEN 0 ELSE 1 END, \
+         CAST(COL_LENGTH(N'{obj}', COLUMN_NAME) AS int) \
          FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=N'{sch_l}' AND TABLE_NAME=N'{tab_l}' \
          ORDER BY ORDINAL_POSITION"
     );
@@ -1142,12 +1218,39 @@ async fn mssql_table_meta(
          WHERE fk.parent_object_id=OBJECT_ID(N'{obj}') ORDER BY fk.name, fkc.constraint_column_id"
     );
     let idx_sql = format!(
-        "SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, c.name \
+        "SELECT i.name, i.is_unique, i.is_primary_key, i.type_desc, c.name, \
+           CAST(ic.key_ordinal AS int), ic.is_descending_key, i.filter_definition, i.is_disabled, \
+           CAST(i.fill_factor AS int), i.is_padded, i.ignore_dup_key, i.allow_row_locks, i.allow_page_locks, \
+           ds.name, CASE ds.type WHEN 'PS' THEN 1 ELSE 0 END, i.is_unique_constraint, st.no_recompute, \
+           OBJECTPROPERTY(i.object_id, 'TableIsMemoryOptimized'), \
+           INDEXPROPERTY(i.object_id, i.name, 'IsOptimizedForSequentialKey'), \
+           ic.is_included_column, CAST(ic.partition_ordinal AS int) \
          FROM sys.indexes i \
          JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id \
          JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id \
-         WHERE i.object_id=OBJECT_ID(N'{obj}') AND i.type>0 AND i.is_hypothetical=0 AND ic.is_included_column=0 \
-         ORDER BY i.name, ic.key_ordinal"
+         LEFT JOIN sys.data_spaces ds ON ds.data_space_id=i.data_space_id \
+         LEFT JOIN sys.stats st ON st.object_id=i.object_id AND st.stats_id=i.index_id \
+         WHERE i.object_id=OBJECT_ID(N'{obj}') AND i.type>0 AND i.is_hypothetical=0 \
+         ORDER BY i.name, CASE WHEN ic.key_ordinal=0 THEN 1 ELSE 0 END, ic.key_ordinal, ic.index_column_id"
+    );
+    // dm_db_partition_stats 는 VIEW DATABASE STATE 권한이 필요하다 — 카탈로그 뷰로 센다.
+    let idx_size_sql = format!(
+        "SELECT i.name, SUM(a.used_pages)*8192, \
+           CASE WHEN MIN(p.data_compression)=MAX(p.data_compression) THEN MAX(p.data_compression_desc) ELSE '{mixed}' END \
+         FROM sys.indexes i \
+         JOIN sys.partitions p ON p.object_id=i.object_id AND p.index_id=i.index_id \
+         JOIN sys.allocation_units a ON a.container_id=p.partition_id \
+         WHERE i.object_id=OBJECT_ID(N'{obj}') AND i.type>0 GROUP BY i.name",
+        mixed = index_detail::MIXED_COMPRESSION
+    );
+    // 인덱스 자체(class 7)와, 그 인덱스가 떠받치는 PK·UNIQUE 제약(class 1 — 이름이 인덱스와 같다)에 붙은 것.
+    let idx_prop_sql = format!(
+        "SELECT i.name, ep.name, CAST(ep.value AS nvarchar(4000)) FROM sys.extended_properties ep \
+         JOIN sys.indexes i ON i.object_id=ep.major_id AND i.index_id=ep.minor_id \
+         WHERE ep.class=7 AND ep.major_id=OBJECT_ID(N'{obj}') \
+         UNION ALL SELECT kc.name, ep.name, CAST(ep.value AS nvarchar(4000)) FROM sys.extended_properties ep \
+         JOIN sys.key_constraints kc ON kc.object_id=ep.major_id \
+         WHERE ep.class=1 AND ep.minor_id=0 AND kc.parent_object_id=OBJECT_ID(N'{obj}') ORDER BY 1, 2"
     );
     let chk_sql = format!(
         "SELECT name, definition FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'{obj}') ORDER BY name"
@@ -1176,6 +1279,15 @@ async fn mssql_table_meta(
     let key_rows = run_rows(&mut client, &keys_sql).await?;
     let fk_rows = run_rows(&mut client, &fk_sql).await?;
     let idx_rows = run_rows(&mut client, &idx_sql).await?;
+    // 크기·압축은 덤이다 — 못 읽어도 인덱스 목록은 보인다(화면엔 그 줄만 빠진다).
+    let idx_size_rows = run_rows(&mut client, &idx_size_sql).await.unwrap_or_else(|e| {
+        log::warn!("[db] {table} 인덱스 크기 조회 실패: {}", e.message);
+        Vec::new()
+    });
+    let idx_prop_rows = run_rows(&mut client, &idx_prop_sql).await.unwrap_or_else(|e| {
+        log::warn!("[db] {table} 인덱스 확장 속성 조회 실패: {}", e.message);
+        Vec::new()
+    });
     let chk_rows = run_rows(&mut client, &chk_sql).await?;
     let def_rows = run_rows(&mut client, &def_sql).await?;
     let trg_rows = run_rows(&mut client, &trg_sql).await?;
@@ -1228,6 +1340,7 @@ async fn mssql_table_meta(
                 nullable: gstr(r, 5) == "YES",
                 identity: r.try_get::<i32, _>(6).ok().flatten().unwrap_or(0) == 1,
                 has_default: r.try_get::<i32, _>(7).ok().flatten().unwrap_or(0) == 1,
+                max_bytes: r.try_get::<i32, _>(8).ok().flatten(),
                 name,
                 type_name,
             }
@@ -1235,23 +1348,72 @@ async fn mssql_table_meta(
         .collect();
     // 인덱스
     let mut indexes: Vec<IndexInfo> = Vec::new();
+    let mut extras: HashMap<String, index_detail::MssqlIndexExtra> = HashMap::new();
     for r in &idx_rows {
         let iname = gstr(r, 0);
         if iname.is_empty() {
             continue;
         }
-        let unique = r.try_get::<bool, _>(1).ok().flatten().unwrap_or(false);
-        let kind = gstr(r, 3);
+        let flag = |i: usize| r.try_get::<bool, _>(i).ok().flatten().unwrap_or(false);
+        let int = |i: usize| r.try_get::<i32, _>(i).ok().flatten().unwrap_or(0);
+        let on_off = |i: usize| if flag(i) { "ON" } else { "OFF" };
+        let x = index_group(&mut indexes, &iname, || {
+            let mut x = IndexInfo {
+                name: iname.clone(),
+                kind: gstr(r, 3),
+                unique: flag(1),
+                primary: flag(2),
+                filter: Some(gstr(r, 7)).filter(|f| !f.is_empty()),
+                disabled: flag(8),
+                ..Default::default()
+            };
+            x.option("FILLFACTOR", int(9));
+            x.option("PAD_INDEX", on_off(10));
+            x.option("IGNORE_DUP_KEY", on_off(11));
+            x.option("ALLOW_ROW_LOCKS", on_off(12));
+            x.option("ALLOW_PAGE_LOCKS", on_off(13));
+            x.option("STATISTICS_NORECOMPUTE", on_off(17));
+            // 옛 서버(2019 이전)는 이 속성을 몰라 NULL — 그때는 줄 자체를 빼 둔다.
+            if let Some(v) = r.try_get::<i32, _>(19).ok().flatten() {
+                x.option("OPTIMIZE_FOR_SEQUENTIAL_KEY", if v == 1 { "ON" } else { "OFF" });
+            }
+            x.option(if int(15) == 1 { "PARTITION SCHEME" } else { "FILEGROUP" }, gstr(r, 14));
+            x
+        });
+        let extra = extras.entry(iname).or_insert_with(|| index_detail::MssqlIndexExtra {
+            unique_constraint: flag(16),
+            memory_optimized: int(18) == 1,
+            data_space: gstr(r, 14),
+            partition_column: None,
+        });
         let col = gstr(r, 4);
-        match indexes.iter_mut().find(|x| x.name == iname) {
-            Some(x) => x.columns.push(col),
-            None => indexes.push(IndexInfo {
-                name: iname,
-                kind,
-                unique,
-                columns: vec![col],
-            }),
+        if int(15) == 1 && int(21) > 0 {
+            extra.partition_column = Some(col.clone());
         }
+        // key_ordinal 0 = 키가 아니다: INCLUDE 컬럼 · columnstore 의 전 컬럼. 파티션 때문에 서버가 저절로 붙인 컬럼은 사용자가
+        // 정한 것이 아니라 싣지 않는다(SSMS 도 안 보인다).
+        if int(5) > 0 {
+            x.columns.push(IndexColumn { name: col, descending: flag(6) });
+        } else if flag(20) || x.kind.ends_with("COLUMNSTORE") {
+            x.included.push(col);
+        }
+    }
+    for r in &idx_size_rows {
+        let iname = gstr(r, 0);
+        if let Some(x) = indexes.iter_mut().find(|x| x.name == iname) {
+            x.size_bytes = r.try_get::<i64, _>(1).ok().flatten();
+            x.option("DATA_COMPRESSION", gstr(r, 2));
+        }
+    }
+    for r in &idx_prop_rows {
+        let iname = gstr(r, 0);
+        if let Some(x) = indexes.iter_mut().find(|x| x.name == iname) {
+            x.properties.push(IndexOption { name: gstr(r, 1), value: gstr(r, 2) });
+        }
+    }
+    let quoted = format!("{}.{}", index_detail::bracket(schema), index_detail::bracket(name));
+    for x in &mut indexes {
+        x.script = extras.get(&x.name).and_then(|e| index_detail::mssql_index_script(&quoted, x, e));
     }
     // 제약(CHECK/DEFAULT)
     let mut constraints: Vec<ConstraintInfo> = Vec::new();
@@ -1716,6 +1878,7 @@ async fn sqlite_table_meta(pool: &sqlx::AnyPool, table: &str) -> Result<TableMet
             // INTEGER PRIMARY KEY는 rowid 별칭(자동 증가) → INSERT에서 생략 가능하게 identity 처리.
             identity: pkpos > 0 && ctype.to_ascii_uppercase().contains("INT"),
             has_default,
+            max_bytes: None,
             name: cname,
             type_name: ctype,
         });
@@ -1766,19 +1929,42 @@ async fn sqlite_table_meta(pool: &sqlx::AnyPool, table: &str) -> Result<TableMet
         }
         let unique = r.try_get::<i64, _>("unique").unwrap_or(0) != 0;
         let qi = format!("\"{}\"", iname.replace('"', "\"\""));
-        let info = sqlx::query(&format!("PRAGMA index_info({qi})"))
+        // xinfo 는 키가 아닌 행(rowid)도 준다 — key=1 만. 식 컬럼은 name 이 NULL 이라 빈 이름으로 남긴다.
+        let columns = sqlx::query(&format!("PRAGMA index_xinfo({qi})"))
             .fetch_all(pool)
             .await
-            .unwrap_or_default();
-        let cols = info
+            .unwrap_or_default()
             .iter()
-            .filter_map(|r| r.try_get::<Option<String>, _>("name").ok().flatten())
+            .filter(|c| c.try_get::<i64, _>("key").unwrap_or(0) != 0)
+            .map(|c| IndexColumn {
+                name: c.try_get::<Option<String>, _>("name").ok().flatten().unwrap_or_default(),
+                descending: c.try_get::<i64, _>("desc").unwrap_or(0) != 0,
+            })
             .collect();
+        // PK·UNIQUE 가 저절로 만든 인덱스는 sql 이 NULL 이다 — 테이블 정의의 일부라 따로 만드는 문장이 없다.
+        let sql = sqlx::query("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?")
+            .bind(&iname)
+            .fetch_one(pool)
+            .await
+            .and_then(|s| s.try_get::<Option<String>, _>(0))
+            .unwrap_or_else(|e| {
+                log::warn!("[db] {table}.{iname} 인덱스 정의 조회 실패: {e}");
+                None
+            });
+        // 조건을 못 뽑아도 "필터링됨"은 사라지면 안 된다 — 고유 여부 판정(grid_edit)이 여기 걸려 있다.
+        let filter = (r.try_get::<i64, _>("partial").unwrap_or(0) != 0).then(|| {
+            let sql = sql.as_deref().unwrap_or_default();
+            sqlite_index_filter(sql).unwrap_or(sql).to_string()
+        });
         indexes.push(IndexInfo {
             name: iname,
-            kind: if unique { "UNIQUE" } else { "INDEX" }.to_string(),
+            kind: "BTREE".to_string(),
             unique,
-            columns: cols,
+            primary: r.try_get::<String, _>("origin").is_ok_and(|o| o == "pk"),
+            columns,
+            filter,
+            script: sql.map(|s| format!("{s};")),
+            ..Default::default()
         });
     }
 
@@ -1837,6 +2023,7 @@ async fn pg_table_meta(pool: &sqlx::AnyPool, table: &str) -> Result<TableMeta, I
                 nullable: r.try_get::<String, _>(2).unwrap_or_default() == "YES",
                 identity: is_identity,
                 has_default: r.try_get::<bool, _>("has_default").unwrap_or(false),
+                max_bytes: None,
                 type_name: r.try_get::<String, _>(1).unwrap_or_default(),
                 name: cn,
             }
@@ -1884,36 +2071,69 @@ async fn pg_table_meta(pool: &sqlx::AnyPool, table: &str) -> Result<TableMeta, I
             }),
         }
     }
-    // 인덱스 (pg_catalog)
+    // 인덱스 (pg_catalog). 식 컬럼은 indkey 가 0 이라 정의 글자로 받는다 — 컬럼만 조인하면 (lower(email), port) 가
+    // port 하나짜리로 보인다. indnkeyatts(INCLUDE 구분)는 PG 11+ 라 to_jsonb 로 읽어 옛 서버에서도 쿼리가 산다.
     let idx_rows = sqlx::query(
-        "SELECT i.relname::text, ix.indisunique, a.attname::text \
-         FROM pg_class t JOIN pg_index ix ON ix.indrelid = t.oid \
+        "SELECT i.relname::text, ix.indisunique, ix.indisprimary, upper(am.amname)::text, \
+           COALESCE(a.attname::text, pg_get_indexdef(ix.indexrelid, k.n, true)), \
+           k.n > COALESCE((to_jsonb(ix)->>'indnkeyatts')::int, ix.indnatts), \
+           COALESCE(ix.indoption[k.n - 1] & 1, 0) = 1, \
+           pg_get_expr(ix.indpred, ix.indrelid, true), NOT ix.indisvalid, \
+           pg_relation_size(i.oid), array_to_string(i.reloptions, ','), obj_description(i.oid, 'pg_class'), \
+           COALESCE((SELECT format('ALTER TABLE %I.%I ADD CONSTRAINT %I %s', ns.nspname, t.relname, c.conname, \
+             pg_get_constraintdef(c.oid)) FROM pg_constraint c \
+             WHERE c.conindid = ix.indexrelid AND c.contype IN ('p', 'u', 'x') LIMIT 1), \
+             pg_get_indexdef(ix.indexrelid)) \
+         FROM pg_index ix \
          JOIN pg_class i ON i.oid = ix.indexrelid \
-         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey::int2[]) \
-         WHERE t.relname = $2 AND t.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1) \
-         ORDER BY i.relname, array_position(ix.indkey::int2[], a.attnum)",
+         JOIN pg_class t ON t.oid = ix.indrelid \
+         JOIN pg_namespace ns ON ns.oid = t.relnamespace \
+         JOIN pg_am am ON am.oid = i.relam \
+         CROSS JOIN LATERAL generate_series(1, ix.indnatts::int) AS k(n) \
+         LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ix.indkey[k.n - 1] AND a.attnum <> 0 \
+         WHERE ns.nspname = $1 AND t.relname = $2 ORDER BY i.relname, k.n",
     )
     .bind(schema)
     .bind(name)
     .fetch_all(pool)
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|e| {
+        log::warn!("[db] {table} 인덱스 조회 실패: {e}");
+        Vec::new()
+    });
     let mut indexes: Vec<IndexInfo> = Vec::new();
     for r in &idx_rows {
         let iname = r.try_get::<String, _>(0).unwrap_or_default();
         if iname.is_empty() {
             continue;
         }
-        let unique = r.try_get::<bool, _>(1).unwrap_or(false);
-        let col = r.try_get::<String, _>(2).unwrap_or_default();
-        match indexes.iter_mut().find(|x| x.name == iname) {
-            Some(x) => x.columns.push(col),
-            None => indexes.push(IndexInfo {
-                name: iname,
-                kind: if unique { "UNIQUE" } else { "INDEX" }.to_string(),
-                unique,
-                columns: vec![col],
-            }),
+        let flag = |i: usize| r.try_get::<bool, _>(i).unwrap_or(false);
+        let text = |i: usize| r.try_get::<Option<String>, _>(i).ok().flatten();
+        let x = index_group(&mut indexes, &iname, || {
+            let mut x = IndexInfo {
+                name: iname.clone(),
+                kind: text(3).unwrap_or_default(),
+                unique: flag(1),
+                primary: flag(2),
+                filter: text(7),
+                disabled: flag(8),
+                size_bytes: r.try_get::<i64, _>(9).ok(),
+                script: text(12).map(|s| format!("{s};")),
+                ..Default::default()
+            };
+            for (k, v) in text(10).unwrap_or_default().split(',').filter_map(|o| o.split_once('=')) {
+                x.option(k, v);
+            }
+            if let Some(comment) = text(11) {
+                x.properties.push(IndexOption { name: "COMMENT".into(), value: comment });
+            }
+            x
+        });
+        let col = text(4).unwrap_or_default();
+        if flag(5) {
+            x.included.push(col);
+        } else {
+            x.columns.push(IndexColumn { name: col, descending: flag(6) });
         }
     }
 
@@ -1924,6 +2144,22 @@ async fn pg_table_meta(pool: &sqlx::AnyPool, table: &str) -> Result<TableMeta, I
         constraints: Vec::new(),
         triggers: Vec::new(),
     })
+}
+
+/// `CREATE … INDEX … ON t (` 까지 — 컬럼은 부르는 쪽이 이어 붙인다.
+fn mysql_index_script_head(table: &str, x: &IndexInfo) -> String {
+    let q = |s: &str| quote_ident(DbEngine::Mysql, s);
+    if x.primary {
+        return format!("ALTER TABLE {} ADD PRIMARY KEY (", q(table));
+    }
+    // FULLTEXT·SPATIAL 은 종류가 키워드 자리에, BTREE·HASH 는 엔진이 정하는 기본이라 HASH 만 적는다.
+    let (word, using) = match x.kind.as_str() {
+        "FULLTEXT" | "SPATIAL" => (format!("{} ", x.kind), ""),
+        "HASH" => (String::new(), " USING HASH"),
+        _ => (String::new(), ""),
+    };
+    let unique = if x.unique { "UNIQUE " } else { "" };
+    format!("CREATE {unique}{word}INDEX {}{using} ON {} (", q(&x.name), q(table))
 }
 
 async fn mysql_table_meta(pool: &sqlx::AnyPool, table: &str) -> Result<TableMeta, IpcError> {
@@ -1961,6 +2197,7 @@ async fn mysql_table_meta(pool: &sqlx::AnyPool, table: &str) -> Result<TableMeta
                 .ok()
                 .flatten()
                 .is_some(),
+            max_bytes: None,
             type_name: r.try_get::<String, _>(1).unwrap_or_default(),
             name: cn,
         });
@@ -2000,32 +2237,57 @@ async fn mysql_table_meta(pool: &sqlx::AnyPool, table: &str) -> Result<TableMeta
             }),
         }
     }
-    // 인덱스
+    // 인덱스. 주석은 512자까지만 — 그보다 긴 CHAR 는 서버가 TEXT 로 돌려줘 sqlx Any 가 문자열로 읽지 못한다.
     let idx_rows = sqlx::query(
-        "SELECT index_name, non_unique, column_name FROM information_schema.statistics \
+        "SELECT index_name, non_unique, column_name, CAST(index_type AS CHAR), CAST(collation AS CHAR), \
+           CAST(sub_part AS SIGNED), CAST(index_comment AS CHAR(512)) FROM information_schema.statistics \
          WHERE table_schema = DATABASE() AND table_name = ? ORDER BY index_name, seq_in_index",
     )
     .bind(name)
     .fetch_all(pool)
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|e| {
+        log::warn!("[db] {table} 인덱스 조회 실패: {e}");
+        Vec::new()
+    });
     let mut indexes: Vec<IndexInfo> = Vec::new();
     for r in &idx_rows {
         let iname = r.try_get::<String, _>(0).unwrap_or_default();
         if iname.is_empty() {
             continue;
         }
-        let unique = r.try_get::<i64, _>(1).unwrap_or(1) == 0;
+        // 식 컬럼(MySQL 8 함수 인덱스)은 column_name 이 NULL — 빈 이름으로 남긴다.
         let col = r.try_get::<String, _>(2).unwrap_or_default();
-        match indexes.iter_mut().find(|x| x.name == iname) {
-            Some(x) => x.columns.push(col),
-            None => indexes.push(IndexInfo {
-                name: iname,
-                kind: if unique { "UNIQUE" } else { "INDEX" }.to_string(),
-                unique,
-                columns: vec![col],
-            }),
+        let x = index_group(&mut indexes, &iname, || IndexInfo {
+            name: iname.clone(),
+            kind: r.try_get::<String, _>(3).unwrap_or_default(),
+            unique: r.try_get::<i64, _>(1).unwrap_or(1) == 0,
+            primary: iname == "PRIMARY",
+            properties: r
+                .try_get::<String, _>(6)
+                .ok()
+                .filter(|c| !c.is_empty())
+                .map(|value| IndexOption { name: "COMMENT".into(), value })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        // SPATIAL 의 sub_part(32)는 서버가 붙인 값이라 그대로 적으면 만들 수 없는 문장이 된다.
+        let prefix = r.try_get::<Option<i64>, _>(5).ok().flatten().filter(|_| x.kind != "SPATIAL");
+        if let Some(n) = prefix {
+            x.option("PREFIX", format!("{col}({n})"));
         }
+        let descending = r.try_get::<String, _>(4).is_ok_and(|c| c == "D");
+        // 앞 컬럼까지 만든 문장에 이어 붙인다. 식 컬럼은 식을 몰라 문장을 만들 수 없다 — 한 번 None 이면 끝까지 None.
+        let head = if x.columns.is_empty() { Some(mysql_index_script_head(name, x)) } else { x.script.take().map(|s| s + ", ") };
+        x.script = head.filter(|_| !col.is_empty()).map(|s| {
+            let len = prefix.map(|n| format!("({n})")).unwrap_or_default();
+            format!("{s}{}{len}{}", quote_ident(DbEngine::Mysql, &col), if descending { " DESC" } else { "" })
+        });
+        x.columns.push(IndexColumn { name: col, descending });
+    }
+    for x in &mut indexes {
+        x.script = x.script.take().map(|s| s + ");");
     }
 
     Ok(TableMeta {
@@ -3025,6 +3287,41 @@ fn normalize_mongo(input: &str) -> String {
 mod tests {
     use super::*;
     use mongodb::bson::doc;
+
+    #[test]
+    fn sqlite_index_filter_takes_only_the_trailing_where() {
+        let f = sqlite_index_filter;
+        assert_eq!(f("CREATE UNIQUE INDEX u ON t (host)\n WHERE connect = 'N'"), Some("connect = 'N'"));
+        assert_eq!(f("create index \"a (where\" on [t)] (lower(x), 'where (') where(y > 0)"), Some("(y > 0)"));
+        assert_eq!(f("CREATE INDEX i ON t (a, b)"), None);
+        assert_eq!(f(""), None);
+    }
+
+    /// 실제 SQLite 로 — 이름·정렬 방향·식·필터·PK 가 메타에 그대로 온다.
+    #[tokio::test]
+    async fn sqlite_table_meta_describes_indexes() {
+        ensure_sql_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        for q in [
+            "CREATE TABLE w (uid TEXT, host TEXT, connect TEXT, PRIMARY KEY (uid, host))",
+            "CREATE INDEX ix_user ON w (uid, connect DESC)",
+            "CREATE UNIQUE INDEX ux_wait ON w (host) WHERE connect = 'N'",
+            "CREATE UNIQUE INDEX ux_expr ON w (lower(uid), host)",
+        ] {
+            sqlx::query(q).execute(&pool).await.unwrap();
+        }
+        let meta = sqlite_table_meta(&pool, "w").await.unwrap();
+        let ix = |n: &str| meta.indexes.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("{n} 없음: {:?}", meta.indexes));
+        let cols = |n: &str| ix(n).columns.iter().map(|c| (c.name.as_str(), c.descending)).collect::<Vec<_>>();
+        assert_eq!(cols("ix_user"), [("uid", false), ("connect", true)]);
+        assert!(!ix("ix_user").unique && !ix("ix_user").primary && ix("ix_user").filter.is_none());
+        assert_eq!(ix("ux_wait").filter.as_deref(), Some("connect = 'N'"));
+        assert_eq!(ix("ix_user").script.as_deref(), Some("CREATE INDEX ix_user ON w (uid, connect DESC);"));
+        assert!(meta.indexes.iter().filter(|x| x.primary).all(|x| x.script.is_none()));
+        // 식 컬럼을 빼먹으면 (lower(uid), host) 가 host 하나짜리 고유 인덱스로 보인다
+        assert_eq!(cols("ux_expr"), [("", false), ("host", false)]);
+        assert!(meta.indexes.iter().any(|x| x.primary && x.unique && x.columns.len() == 2));
+    }
 
     /// BLOB 셀은 **상한을 넘으면 자른다.** 상한이 없으면 큰 BLOB 한 줄이 앱을 수 분간 멈춘다.
     #[test]

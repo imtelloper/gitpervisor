@@ -23,7 +23,7 @@ import { SiMongodb, SiPostgresql, SiRedis, SiSqlite } from "react-icons/si";
 import { TbBrandMysql } from "react-icons/tb";
 
 import { useMessages } from "../../i18n/ui-language";
-import type { DbConnection, DbEngine } from "../../lib/ipc";
+import type { DbConnection, DbEngine, IndexInfo } from "../../lib/ipc";
 import { isSqlEngine } from "../../lib/ipc";
 import { usePanelWidth } from "../../lib/use-panel-width";
 import {
@@ -40,6 +40,7 @@ import { useErd } from "../../stores/erd";
 import { useUi } from "../../stores/ui";
 import { ResizeHandle } from "../common/ResizeHandle";
 import { MenuItem } from "../workspace/TerminalPane";
+import { IndexIcon, IndexPropertiesDialog, indexSummary, indexTooltip } from "./IndexPropertiesDialog";
 
 /** 테이블 행 클릭·우클릭 — 선택은 DB 노드 하나 안에서만 모인다(다른 DB 테이블과 섞어 지우지 않게). */
 interface TablePick {
@@ -157,6 +158,7 @@ function SqlTableNode({
   const [open, setOpen] = useState(false);
   const openCollection = useDb((s) => s.openCollection);
   const { data: meta, isLoading } = useTableMeta(connId, database, coll, open);
+  const [indexProps, setIndexProps] = useState<IndexInfo | null>(null);
   return (
     <>
       <div
@@ -251,13 +253,18 @@ function SqlTableNode({
                 </MetaRow>
               ) : (
                 meta.indexes.map((i) => (
-                  <MetaRow key={i.name} pad={66} title={i.name}>
-                    <span>{i.columns.join(", ")}</span>
-                    <span className="text-[10px] text-fg-dim">
-                      {i.unique ? "UNIQUE " : ""}
-                      {i.kind}
-                    </span>
-                  </MetaRow>
+                  <button
+                    key={i.name}
+                    type="button"
+                    onClick={() => setIndexProps(i)}
+                    style={{ paddingLeft: 66 }}
+                    title={indexTooltip(msg.db.indexProps, i)}
+                    className="flex min-w-full items-center gap-1.5 whitespace-nowrap py-0.5 pr-2 text-left text-[12px] hover:bg-raised"
+                  >
+                    <IndexIcon index={i} />
+                    <span className={i.disabled ? "text-fg-dim line-through" : ""}>{i.name}</span>
+                    <span className="text-[11px] text-fg-dim">({indexSummary(msg.db.indexProps, i)})</span>
+                  </button>
                 ))
               )}
             </MetaSection>
@@ -310,6 +317,17 @@ function SqlTableNode({
             </MetaSection>
           </>
         ) : null)}
+      {indexProps && meta && (
+        <IndexPropertiesDialog
+          connId={connId}
+          database={database}
+          engine={engine}
+          table={coll}
+          index={indexProps}
+          meta={meta}
+          onClose={() => setIndexProps(null)}
+        />
+      )}
     </>
   );
 }

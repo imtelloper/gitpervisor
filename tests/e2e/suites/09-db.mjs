@@ -44,6 +44,7 @@ export async function run({ cdp, report: r, fix }) {
     ["db_tables", { id: CONN_ID, database: "x" }],
     ["db_query", { id: CONN_ID, database: "x", query: "select 1", limit: 10 }],
     ["db_table_meta", { id: CONN_ID, database: "x", table: "t" }],
+    ["db_index_fragmentation", { id: CONN_ID, database: "x", table: "t", index: "i" }],
     ["db_explain", { id: CONN_ID, database: "x", query: "select 1" }],
     ["db_procedures", { id: CONN_ID, database: "x" }],
     ["db_proc_params", { id: CONN_ID, database: "x", proc: "p" }],
@@ -114,6 +115,16 @@ export async function run({ cdp, report: r, fix }) {
       JSON.stringify(meta.r?.columns?.map((c) => [c.name, c.pk])),
     );
 
+    // 아래 "SQLite로 열기" 블록이 이 인덱스를 사이드바 → 속성 창으로 연다.
+    await cdp.try("db_query", Q("CREATE UNIQUE INDEX ix_e2e ON t(name DESC, id) WHERE id > 0"), { timeoutMs: 12000 });
+    const im = await cdp.try("db_table_meta", { id: SQLITE_ID, database: "main", table: "t" }, { timeoutMs: 12000 });
+    const ix = im.r?.indexes?.find((i) => i.name === "ix_e2e");
+    r.check(
+      "sqlite: 인덱스 메타(정렬 방향·고유·필터·생성 문)",
+      ix?.unique === true && ix.filter === "id > 0" && ix.script === "CREATE UNIQUE INDEX ix_e2e ON t(name DESC, id) WHERE id > 0;" && JSON.stringify(ix.columns) === '[{"name":"name","descending":true},{"name":"id","descending":false}]',
+      JSON.stringify(ix ?? im.code),
+    );
+
     const exp = await cdp.try("db_explain", { id: SQLITE_ID, database: "main", query: "SELECT * FROM t WHERE id=1" }, { timeoutMs: 12000 });
     r.check("sqlite: db_explain(QUERY PLAN)", exp.ok && typeof exp.r === "string" && exp.r.length > 0, exp.ok ? "(계획 반환)" : exp.code);
 
@@ -158,6 +169,36 @@ export async function run({ cdp, report: r, fix }) {
           `(async()=>{ const useDb = window.__gpv.db; const s = useDb.getState(); return { connected: s.connectedIds.includes(${J(c.id)}), expanded: s.expandedConns.includes(${J(c.id)}), db: s.expandedDbs.some((k) => k.startsWith(${J(c.id)}) && k.endsWith("main")) }; })()`,
         );
         r.check("SQLite로 열기: 사이드바에 접속·main 이 펼쳐진다", st?.connected && st?.expanded && st?.db, J(st));
+        // 인덱스는 이름과 종류로 보이고, 누르면 속성 창이 열리고, Esc 로 닫힌다(2026-12-28 — 컬럼 이름만 있어 무슨 인덱스인지 몰랐다).
+        const ui = await cdp.eval(
+          `(async()=>{
+            const until = async (f) => { for (let i = 0; i < 40; i++) { const v = f(); if (v) return v; await new Promise((r) => setTimeout(r, 100)); } return null; };
+            const btn = (re) => [...document.querySelectorAll("aside button")].find((b) => re.test(b.innerText));
+            (await until(() => document.querySelector('aside button[title="컬럼/키/인덱스"]')))?.click();
+            (await until(() => [...document.querySelectorAll("aside div.cursor-pointer")].find((d) => /^Indexes \\(1\\)$/.test(d.innerText.trim()))))?.click();
+            const row = await until(() => btn(/ix_e2e/));
+            row?.click();
+            const dlg = await until(() => document.querySelector('[data-testid="index-properties"]'));
+            const text = dlg?.innerText ?? "";
+            const script = dlg?.querySelector('[data-testid="index-script"]')?.innerText ?? null;
+            const measures = !!dlg?.querySelector('[data-testid="index-fragmentation"]');
+            document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            const closed = await until(() => !document.querySelector('[data-testid="index-properties"]'));
+            return { row: row?.innerText.replace(/\\s+/g, " ") ?? null, text, script, measures, closed: !!closed };
+          })()`,
+          { timeoutMs: 20000 },
+        );
+        r.check("인덱스 트리: 이름(고유 여부, 종류, 필터링됨)", ui.row === "ix_e2e (고유, BTREE, 필터링됨)", J(ui.row));
+        r.check(
+          "인덱스 속성 창: 키 컬럼의 정렬·형식과 필터가 보이고 Esc 로 닫힌다",
+          ["키 컬럼 (2)", "내림차순", "오름차순", "TEXT", "id > 0"].every((x) => ui.text.includes(x)) && ui.closed,
+          J(ui.text.slice(0, 200)),
+        );
+        r.check(
+          "인덱스 속성 창: 생성 스크립트가 보이고, 조각화는 MSSQL 에서만 나온다",
+          ui.script?.startsWith("CREATE UNIQUE INDEX ix_e2e ON t") && !ui.measures,
+          J({ script: ui.script, measures: ui.measures }),
+        );
         await cdp.try("db_disconnect", { id: c.id });
         await cdp.invoke("db_delete_connection", { id: c.id });
         await cdp.eval(`(async()=>{ const useDb = window.__gpv.db; useDb.getState().onConnectionRemoved(${J(c.id)}); })()`).catch(() => {});

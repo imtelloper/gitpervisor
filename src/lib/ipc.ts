@@ -1260,6 +1260,8 @@ export interface ColumnInfo {
   pk: boolean;
   identity: boolean;
   hasDefault: boolean;
+  /** 저장 크기(바이트, -1 = MAX) — MSSQL 만 */
+  maxBytes: number | null;
 }
 export interface KeyInfo {
   name: string;
@@ -1267,11 +1269,37 @@ export interface KeyInfo {
   columns: string[];
   references: string | null;
 }
+export interface IndexOption {
+  name: string;
+  value: string;
+}
 export interface IndexInfo {
   name: string;
-  kind: string; // CLUSTERED | NONCLUSTERED …
+  kind: string; // MSSQL: CLUSTERED | NONCLUSTERED …, 그 외: BTREE | GIN …
   unique: boolean;
-  columns: string[];
+  primary: boolean;
+  /** 키 컬럼(순서대로) — 식을 알 수 없는 엔진의 식 컬럼은 name 이 빈 문자열 */
+  columns: { name: string; descending: boolean }[];
+  included: string[];
+  /** 필터링된(부분) 인덱스의 조건 */
+  filter: string | null;
+  disabled: boolean;
+  sizeBytes: number | null;
+  /** 이름은 엔진의 SQL 옵션 이름 그대로 */
+  options: IndexOption[];
+  /** MSSQL 확장 속성, PG·MySQL 인덱스 주석 */
+  properties: IndexOption[];
+  /** 다시 만드는 문장 — 만들 수 없는 종류면 null */
+  script: string | null;
+}
+/** 리프 수준 조각화(MSSQL) — 파티션이 여럿이면 페이지 수로 가중 평균 */
+export interface IndexFragmentation {
+  fragmentationPct: number;
+  pageFullnessPct: number | null;
+  pages: number;
+  depth: number;
+  rows: number | null;
+  ghostRows: number | null;
 }
 export interface ConstraintInfo {
   name: string;
@@ -3145,6 +3173,9 @@ export const ipc = {
     callMutating<DbResult>("db_query", { id, database, query, limit }, 120_000),
   dbTableMeta: (id: string, database: string, table: string) =>
     callMutating<TableMeta>("db_table_meta", { id, database, table }, 60_000),
+  // 조회지만 서버가 인덱스를 훑는다 — 재시도하면 같은 일을 겹쳐 시킨다. Rust 쪽 제한(120초)보다 길게 둔다.
+  dbIndexFragmentation: (id: string, database: string, table: string, index: string) =>
+    callMutating<IndexFragmentation | null>("db_index_fragmentation", { id, database, table, index }, 130_000),
   dbExplain: (id: string, database: string, query: string) =>
     callMutating<string>("db_explain", { id, database, query }, 60_000),
   // 결과가 한 테이블의 행인지·어느 키로 행을 겨냥할지 판정(조회만). 느린 DB 메타 조회라 재시도하지 않는다.

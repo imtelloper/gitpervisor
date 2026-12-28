@@ -1990,6 +1990,7 @@ pub fn run() {
             db::db_table_counts,
             db::db_query,
             db::db_table_meta,
+            db::index_detail::db_index_fragmentation,
             db::db_explain,
             db::grid_edit::db_edit_target,
             db::grid_edit::db_update_row,
