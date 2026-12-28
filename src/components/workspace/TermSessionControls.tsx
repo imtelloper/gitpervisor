@@ -14,10 +14,12 @@ import {
   Globe,
   History,
   Loader2,
+  MessageSquareText,
   MessagesSquare,
   Palette,
   Server,
   Sparkles,
+  SquareTerminal,
   Tag,
   Trash2,
   X,
@@ -35,10 +37,12 @@ import { relativeTime } from "../../lib/format";
 import { errorMessage, ipc } from "../../lib/ipc";
 import { classifyMode } from "../../stores/browser";
 import { TERM_SCHEMES } from "../../lib/term-color-schemes";
-import { prefetchGitDialog, useAgentTermModels, useTermSshSessions } from "../../queries";
+import { showTerminalAsChat } from "../../lib/terminal";
+import { prefetchGitDialog, useAgentChatTerms, useAgentTermModels, useTermSshSessions } from "../../queries";
 import { GitDialogBody } from "../git/GitDialog";
 import { prefetchSessionList, SessionHistoryBody } from "../sessions/SessionHistoryDialog";
 import { FileTreePanel } from "../tree/FileTreePanel";
+import { useAgentChatView } from "../../stores/agentChatView";
 import { useOccludesWebview } from "../../stores/occlusion";
 import { usePromptHistory, type PromptEntry } from "../../stores/promptHistory";
 import { useTermThemes } from "../../stores/termThemes";
@@ -610,6 +614,28 @@ export function GitDialogButton({ projectId }: { projectId: string }) {
       width={1000}
       height={600}
       panel={(close) => <GitDialogBody projectId={projectId} initialTab="changes" onClose={close} />}
+    />
+  );
+}
+
+/**
+ * 이 칸을 채팅 ↔ 터미널로 바꾼다(AgentChatView). 에이전트가 없는 칸에는 없다 — 셸을 대화로 볼 수는 없다.
+ */
+export function AgentChatButton({ termId }: { termId: string }) {
+  const msg = useMessages();
+  const agent = useAgentChatTerms().data?.[termId];
+  const open = useAgentChatView((s) => !!s.open[termId]);
+  const pushToast = useUi((s) => s.pushToast);
+  if (!agent && !open) return null;
+  const blocked = agent === "ambiguous" && !open;
+  return (
+    <HoverActionButton
+      icon={open ? <SquareTerminal size={12} /> : <MessageSquareText size={12} />}
+      label={blocked ? msg.agentChat.ambiguous : open ? msg.agentChat.showTerminal : msg.agentChat.showChat}
+      onClick={() => (blocked ? pushToast("info", msg.agentChat.ambiguous) : showTerminalAsChat(termId, !open))}
+      className={`flex shrink-0 items-center rounded p-0.5 hover:bg-raised ${
+        open ? "bg-raised text-accent" : blocked ? "text-fg-dim/40" : "text-fg-dim hover:text-fg"
+      }`}
     />
   );
 }

@@ -6,6 +6,7 @@ import type { Terminal } from "@xterm/xterm";
 
 import { pathKey, SESSION_ID } from "../components/sessions/session-history";
 import { currentMessages } from "../i18n/ui-language";
+import { agentChatComposer, useAgentChatView, type AgentChatComposer } from "../stores/agentChatView";
 import { useUi } from "../stores/ui";
 import { copyFailMessage, copyText, readClipboardText } from "./clipboard";
 import { type AgentResumeRec, errorMessage, type SessionAgent } from "./ipc";
@@ -516,6 +517,32 @@ function fitTerminalToContainer(inst: TermInstance): void {
   inst.fit.fit();
 }
 
+/** 키 입력 · 붙여넣기를 받을 채팅 입력칸. 채팅이 아니거나, 승인하려고 드러난 터미널을 사용자가 직접 눌러 쓰는 중이면 없다. */
+export function activeChatComposer(id: string): AgentChatComposer | undefined {
+  return registry.get(id)?.host.contains(document.activeElement) ? undefined : agentChatComposer(id);
+}
+
+/** 이 칸에 키보드 초점을 준다 — 채팅으로 보는 중이면 채팅 입력칸에. 밑에 깔린 터미널로 키가 새면 승인 창의 답이 될 수 있어,
+ *  `term.focus()` 를 직접 부르지 않고 여기로 모은다. */
+export function focusTerminalInput(id: string): void {
+  const composer = activeChatComposer(id);
+  if (composer) composer.focus();
+  else registry.get(id)?.term.focus();
+}
+
+/** 이 칸을 채팅으로 / 터미널로 본다. 터미널로 돌아가면 초점도 돌려준다. */
+export function showTerminalAsChat(id: string, on: boolean): void {
+  useAgentChatView.getState().setChatOpen(id, on);
+  if (!on) requestAnimationFrame(() => focusTerminalInput(id));
+}
+
+/** 글(경로 등)을 이 칸에 넣는다 — 채팅으로 보는 중이면 채팅 입력칸에. */
+export function insertTerminalText(id: string, text: string): void {
+  const composer = activeChatComposer(id);
+  if (composer) composer.insert(text);
+  else registry.get(id)?.term.paste(text);
+}
+
 /** host를 컨테이너에 붙이고 맞춘다. 탭 활성화 시 호출. */
 export function attachTerminal(id: string, container: HTMLElement) {
   const inst = registry.get(id);
@@ -529,7 +556,7 @@ export function attachTerminal(id: string, container: HTMLElement) {
   requestAnimationFrame(() => {
     try {
       fitTerminalToContainer(inst);
-      inst.term.focus();
+      focusTerminalInput(id);
     } catch {
       /* 컨테이너가 아직 0크기일 수 있다 — 다음 ResizeObserver가 보정 */
     }
@@ -625,6 +652,9 @@ export function installTerminalCopyFallback(): void {
         active.isContentEditable)
     )
       return;
+    // 채팅 보기에서 고른 글이면 브라우저 복사에 맡긴다 — 밑에 깔린 터미널에 남은 옛 선택이 대신 복사되지 않게.
+    const dom = window.getSelection();
+    if (dom && !dom.isCollapsed && dom.anchorNode?.parentElement?.closest("[data-agent-chat]")) return;
     // 포커스가 비-편집 요소일 때: 선택이 있는 터미널을 찾아 복사.
     const withSel = listTerminals().find(
       (t) => t.status === "live" && t.term.hasSelection(),
@@ -672,8 +702,7 @@ export async function pasteIntoTerminal(id: string) {
       text = await readClipboardText();
       if (!text) failure = errorMessage(e);
     }
-    const inst = getTerminal(id);
-    if (text) inst?.term.paste(text);
+    if (text) insertTerminalText(id, text);
     else if (failure) {
       useUi
         .getState()
@@ -685,7 +714,7 @@ export async function pasteIntoTerminal(id: string) {
       useUi.getState().pushToast("info", currentMessages().lib.terminal.clipboardEmpty);
     }
     // 포커스는 **어느 갈래에서든** 돌려준다 — 안 돌려주면 다음 키 입력이 PTY로 안 간다.
-    inst?.term.focus();
+    focusTerminalInput(id);
   } catch {
     /* noop */
   } finally {
@@ -700,6 +729,7 @@ export async function pasteIntoTerminal(id: string) {
  *  `onSelectionChange` 등록부 주석), 라이브 값은 **언제나** 빈 문자열이다. 마우스 모드가 아닐
  *  때까지 스태시를 쓰면 "아까 선택했던 것"이 되살아나 사용자가 지운 선택이 복사된다. */
 export function snapshotSelection(id: string): string {
+  if (activeChatComposer(id)) return window.getSelection()?.toString() ?? "";
   const inst = registry.get(id);
   if (!inst) return "";
   if (inst.term.hasSelection()) return inst.term.getSelection();

@@ -323,7 +323,7 @@ const NOISE_TAGS: &[&str] = &["<bash-input>", "</bash-input>"];
 
 /// 앱이 끼운 줄(작업 알림·명령 출력·인자 없는 슬래시 명령)은 None — `report::typed_request` 와 같은 판정이다.
 /// 이미지만 붙인 프롬프트처럼 걷고 나면 빈 글이면 걷기 전 글을 남긴다(사람 프롬프트이긴 하다).
-fn clean_prompt(raw: &str) -> Option<String> {
+pub(crate) fn clean_prompt(raw: &str) -> Option<String> {
     let typed = crate::report::typed_request(raw.trim())?;
     let mut s = typed.clone();
     for (open, close) in NOISE_SPANS {

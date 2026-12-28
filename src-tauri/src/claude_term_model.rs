@@ -70,7 +70,7 @@ pub fn agent_term_models(state: State<'_, AppState>) -> Result<BTreeMap<String, 
 }
 
 /// 전사는 `projects/<인코딩된 cwd>/<id>.jsonl` — 인코딩 규칙을 흉내 내지 않고 폴더를 훑는다(수십 개, stat 만).
-fn transcript_path(projects: &Path, session_id: &str) -> Option<PathBuf> {
+pub(crate) fn transcript_path(projects: &Path, session_id: &str) -> Option<PathBuf> {
     // 레지스트리 파일에서 온 값이다 — 경로 조각이 섞여 있으면 폴더 밖을 가리킨다.
     if session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;

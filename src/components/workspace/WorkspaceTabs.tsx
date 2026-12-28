@@ -22,7 +22,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "re
 
 import { useMessages } from "../../i18n/ui-language";
 import { openTerminalWith } from "../../lib/agent-launch";
-import { getTerminal } from "../../lib/terminal";
+import { focusTerminalInput } from "../../lib/terminal";
 import type { SplitDir } from "../../lib/pane-tree";
 import { useSettings } from "../../queries";
 import { useAgentActivity } from "../../stores/agentActivity";
@@ -112,7 +112,7 @@ export function WorkspaceTabs({ projectId }: { projectId: string }) {
   // 탭 줄·단축키로 쓰는 쪽을 바꾸면 키 입력도 따라간다(반대로 눌러서 바꾼 쪽은 아래 onFocusCapture 가 activeTab 에 적는다).
   useEffect(() => {
     const inside = !!sideRef.current?.contains(document.activeElement);
-    if (sideFocused && !inside && sidePaneId) getTerminal(sidePaneId)?.term.focus();
+    if (sideFocused && !inside && sidePaneId) focusTerminalInput(sidePaneId);
     else if (!sideFocused && inside && document.activeElement instanceof HTMLElement) document.activeElement.blur();
     // sidePaneId 는 일부러 뺐다 — 칸을 눌러 활성 칸이 바뀔 때는 xterm 이 스스로 포커스를 잡는다.
     // eslint-disable-next-line react-hooks/exhaustive-deps

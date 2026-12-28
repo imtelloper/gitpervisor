@@ -36,7 +36,7 @@ import {
   type SessionAgent,
 } from "../../lib/ipc";
 import { isMod, modLabel } from "../../lib/platform";
-import { formatAgentResume, getTerminal, queueInitialInput, resumeCommand } from "../../lib/terminal";
+import { focusTerminalInput, formatAgentResume, getTerminal, queueInitialInput, resumeCommand } from "../../lib/terminal";
 import { useProjects } from "../../queries";
 import { IS_AGGREGATE_WINDOW, useTerminals } from "../../stores/terminals";
 import { useUi } from "../../stores/ui";
@@ -222,7 +222,7 @@ export function SessionHistoryBody({
       if (inst?.status !== "live") return void pushToast("error", t.resumeHereGone);
       // 키 입력과 같은 경로(onData → ptyWrite)라 순서·프롬프트 기록이 그대로다(launchAgentInTerminal 과 같다).
       inst.term.input(line);
-      inst.term.focus();
+      focusTerminalInput(opener.termId);
       onClose();
       return;
     }

@@ -7,10 +7,12 @@ import {
   Languages,
   LayoutGrid,
   Maximize2,
+  MessageSquareText,
   Minimize2,
   RotateCw,
   SplitSquareHorizontal,
   SplitSquareVertical,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -20,6 +22,7 @@ import { useMessages } from "../../i18n/ui-language";
 import { splitPaneWith, useStartAgent } from "../../lib/agent-launch";
 import { isMac } from "../../lib/platform";
 import {
+  activeChatComposer,
   attachTerminal,
   copyTerminalText,
   createTerminal,
@@ -27,15 +30,19 @@ import {
   fitTerminal,
   getTerminal,
   pasteIntoTerminal,
+  showTerminalAsChat,
   snapshotSelection,
   unmountTerminalView,
 } from "../../lib/terminal";
 import { useProjectWindows } from "../../lib/project-window";
 import { translateRequest } from "../../lib/translate";
+import { useAgentChatTerms } from "../../queries";
+import { useAgentChatView } from "../../stores/agentChatView";
 import { useOccludesWebview } from "../../stores/occlusion";
 import { usePromptHistory } from "../../stores/promptHistory";
 import { terminalLabel, useTerminals } from "../../stores/terminals";
 import { useUi } from "../../stores/ui";
+import { AgentChatView } from "./AgentChatView";
 import { PromptSidePanel } from "./TermSessionControls";
 import { modLabel } from "../../lib/platform";
 
@@ -118,6 +125,7 @@ export function TerminalPane({
     >
       <div className="relative h-full min-w-0 flex-1">
         <div ref={ref} className="h-full w-full" />
+        {!takenByWindow && status === "live" && <AgentChatView termId={paneId} />}
         {/* 세션 컨트롤(테마·프롬프트 기록)과 PaneControls를 **이 오버레이 하나에** 담는다 — 예전엔
             둘이 같은 자리에 따로 떠 있어서 z-30 쪽이 z-10 쪽을 완전히 덮어 클릭이 닿지 않았다.
             앵커가 pane 루트가 아니라 **xterm 호스트 래퍼**인 이유: pane 루트 기준이면 프롬프트
@@ -206,6 +214,8 @@ function PaneMenu({
   const promptOpen = usePromptHistory((s) => !!s.openPanels[paneId]);
   const togglePanel = usePromptHistory((s) => s.togglePanel);
   const openTranslate = useUi((s) => s.openTranslate);
+  const chatOpen = useAgentChatView((s) => !!s.open[paneId]);
+  const chatReady = useAgentChatTerms().data?.[paneId] === "ready" || chatOpen;
   // 메뉴가 **열린 순간**의 선택(태스크 61) — 선택이 없으면 비활성이 아니라 항목 자체가 없다.
   // 마우스 추적 중이면 라이브 선택은 우클릭 자체에 지워진 뒤라 스태시로 내려간다(snapshotSelection).
   const [selection] = useState(() => snapshotSelection(paneId));
@@ -239,8 +249,8 @@ function PaneMenu({
         // max(0, …)은 창이 메뉴보다 낮을 때 — 플로팅 창은 min_inner_size 360×240이라 448px보다
         // 낮을 수 있고, 그러면 top이 음수가 되어 위쪽 항목(복사·붙여넣기)이 화면 밖으로 잘린다.
         // ponytail: 상수 클램프 — 항목이 또 늘면 ref 실측(useLayoutEffect)으로 바꾼다.
-        // 번역 항목(선택이 있을 때만)이 한 줄 더 붙으므로 그때는 32px을 더 잡는다.
-        top: Math.max(0, Math.min(y, window.innerHeight - (selection ? 544 : 512))),
+        // 번역(선택이 있을 때만) · 채팅 전환(에이전트가 돌 때만) 항목이 붙으면 32px씩 더 잡는다.
+        top: Math.max(0, Math.min(y, window.innerHeight - 512 - (selection ? 32 : 0) - (chatReady ? 32 : 0))),
       }}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
@@ -309,6 +319,13 @@ function PaneMenu({
         label={maximized ? msg.git.paneMenu.unmaximize : msg.git.paneMenu.maximize}
         onClick={run(() => ts.toggleMaximize(tabId, paneId))}
       />
+      {chatReady && (
+        <MenuItem
+          icon={chatOpen ? <SquareTerminal size={14} /> : <MessageSquareText size={14} />}
+          label={chatOpen ? msg.agentChat.showTerminal : msg.agentChat.showChat}
+          onClick={run(() => showTerminalAsChat(paneId, !chatOpen))}
+        />
+      )}
       <MenuItem
         icon={<History size={14} />}
         label={promptOpen ? msg.git.paneMenu.closePromptList : msg.git.paneMenu.openPromptList}
@@ -383,6 +400,8 @@ export function TermClipboardItems({
  *  마우스 리포트가 선택을 지운다(terminal-engine `onSelectionChange` 주석). 스태시 덕에 우클릭
  *  메뉴도 이제 동작하지만, 손이 이미 키보드에 있으면 키 한 번이 왕복 없이 끝난다. */
 function noSelectionHint(termId: string, msg: Messages): string {
+  // 채팅으로 보는 중이면 끌어서 고르면 된다 — 터미널의 마우스 모드 안내는 틀린 말이 된다.
+  if (activeChatComposer(termId)) return msg.git.terminalPane.noSelection;
   const mouse = getTerminal(termId)?.term.modes.mouseTrackingMode;
   if (!mouse || mouse === "none") return msg.git.terminalPane.noSelection;
   return isMac ? msg.git.terminalPane.mouseModeHintMac : msg.git.terminalPane.mouseModeHint;

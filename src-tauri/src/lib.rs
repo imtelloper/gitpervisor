@@ -1,3 +1,4 @@
+mod agent_chat;
 mod claude_resume;
 mod claude_sessions;
 mod claude_term_model;
@@ -1979,6 +1980,8 @@ pub fn run() {
             claude_resume::agent_resume_take,
             claude_resume::agent_resume_forget,
             claude_term_model::agent_term_models,
+            agent_chat::agent_chat_read,
+            agent_chat::agent_chat_terms,
             term_ssh::term_ssh_sessions,
             commands::ssh_hosts_list,
             commands::ssh_host_save,
@@ -2784,6 +2787,8 @@ mod tests {
             ("claude_resume.rs", "agent_resume_take"),
             ("claude_resume.rs", "agent_resume_forget"),
             ("claude_term_model.rs", "agent_term_models"),
+            ("agent_chat.rs", "agent_chat_terms"), // 프로세스 표를 훑는다
+            ("agent_chat.rs", "agent_chat_read"), // 채팅이 보이는 칸마다 0.7초에 한 번 — 처음엔 기록 파일 수십 MB
             ("commands/terminal.rs", "term_paste"),
             // SSH 호스트 목록 — 디스크 읽기·원자적 쓰기, ~/.ssh/config 읽기.
             ("commands/ssh.rs", "ssh_hosts_list"),

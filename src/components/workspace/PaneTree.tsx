@@ -20,6 +20,7 @@ import { BrowserPane } from "./BrowserPane";
 import { PaneControls } from "./PaneControls";
 import { SplitView } from "./SplitView";
 import {
+  AgentChatButton,
   AgentLaunchButton,
   AgentModelChip,
   FileTreeButton,
@@ -193,6 +194,7 @@ function LeafView({
 
   const sessionButtons = (
     <>
+      <AgentChatButton termId={leaf.paneId} />
       <AgentLaunchButton termId={leaf.paneId} />
       <ThemeButton termId={leaf.paneId} />
       <PromptLogButton termId={leaf.paneId} />

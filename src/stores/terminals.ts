@@ -17,6 +17,7 @@ import {
 import { PROJECT_WINDOW_LABEL_PREFIX, THIS_PROJECT_WINDOW_ID } from "../lib/project-window";
 import { detachTerminalKeepPty, disposeTerminal, onTermExit } from "../lib/terminal";
 import { readZoomWidth, type ZoomWidth } from "../lib/zoom-width";
+import { useAgentChatView } from "./agentChatView";
 import { usePromptHistory } from "./promptHistory";
 import { useTermThemes } from "./termThemes";
 import { useTermTitles } from "./termTitles";
@@ -30,6 +31,7 @@ function dropPane(paneId: string): void {
     console.warn(`[claude-resume] forget 실패 term=${paneId.slice(0, 8)}: ${errorMessage(e)}`),
   );
   usePromptHistory.getState().clear(paneId);
+  useAgentChatView.getState().forgetChat(paneId);
   useTermThemes.getState().clear(paneId);
   useTermTitles.getState().clear(paneId);
 }

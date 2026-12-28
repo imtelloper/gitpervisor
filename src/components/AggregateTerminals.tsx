@@ -80,8 +80,10 @@ import { ReportView } from "./report/ReportView";
 const DbWorkspace = lazy(() => import("./db/DbWorkspace").then((m) => ({ default: m.DbWorkspace })));
 const ErdWorkspace = lazy(() => import("./erd/ErdWorkspace").then((m) => ({ default: m.ErdWorkspace })));
 import { ProjectLogo } from "./common/ProjectLogo";
+import { AgentChatView } from "./workspace/AgentChatView";
 import { BrowserPane } from "./workspace/BrowserPane";
 import {
+  AgentChatButton,
   AgentLaunchButton,
   AgentModelChip,
   FileTreeButton,
@@ -2177,6 +2179,7 @@ function AggregateCell({
         <SshChip termId={meta.id} />
         {/* 가운데 — 세션 제목(제목 버튼만 클릭 편집, 나머지 칸은 드래그 손잡이). */}
         <SessionTitle termId={meta.id} />
+        <AgentChatButton termId={meta.id} />
         <AgentLaunchButton termId={meta.id} />
         <ThemeButton termId={meta.id} />
         <PromptLogButton termId={meta.id} />
@@ -2207,7 +2210,10 @@ function AggregateCell({
       {/* 본문: xterm + (켜져 있으면) 우측 프롬프트 컬럼. 패널이 여닫히면 host 크기가 변해
           위 ResizeObserver가 refit한다 — xterm 배선 추가 없이 크기가 따라온다. */}
       <div className="relative flex min-h-0 flex-1">
-        <div ref={ref} className="min-h-0 min-w-0 flex-1" />
+        <div className="relative min-h-0 min-w-0 flex-1">
+          <div ref={ref} className="h-full w-full" />
+          {!exited && <AgentChatView termId={meta.id} />}
+        </div>
         {promptPanelOpen && <PromptSidePanel termId={meta.id} />}
         {/* 끝난 칸의 다시 시작 — 프로젝트 탭(TerminalPane)에만 있어서 모아보기에서는 끊긴 SSH 칸을 다시 붙일 길이 없었다
             (2026-12-03 화면 확인에서 발견). 화면은 가리지 않는다: 왜 끝났는지(접속 거절·종료 코드)가 그 위에 적혀 있다. z-10: xterm 의 링크 캔버스(z-index 가 있다)가

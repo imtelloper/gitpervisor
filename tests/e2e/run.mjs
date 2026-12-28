@@ -114,6 +114,8 @@ const SUITES = [
   "./suites/86-large-html.mjs",
   // 프리뷰 외부 링크 — 공유 픽스처에 자기 폴더(preview-links) 하나만 만들고 지운다. 실제 브라우저는 띄우지 않는다.
   "./suites/87-preview-links.mjs",
+  // 채팅 보기 — 자기 최소 레포 · 자기 터미널에서 가짜 에이전트를 띄운다. ~/.claude 에는 자기 이름의 파일만 만들고 지운다.
+  "./suites/88-agent-chat.mjs",
   // 잔디·요약. 자기 전용 레포를 따로 만들어 쓴다(공유 픽스처엔 앞선 스위트의 오늘 커밋이 쌓인다).
   "./suites/48-report.mjs",
   // 번역 본문 단언은 LLM(런타임+모델)이 준비된 경우에만 — 아니면 그 부분만 skip 한다.

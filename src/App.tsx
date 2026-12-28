@@ -40,7 +40,7 @@ import { isWindows } from "./lib/platform";
 import { isRemoteFeatureVisible } from "./lib/remote-availability";
 import { useReportSchedule } from "./lib/report-schedule";
 import { joinPathsForPrompt } from "./lib/path";
-import { getTerminal, listTerminals, refreshTerminalThemes } from "./lib/terminal";
+import { focusTerminalInput, getTerminal, insertTerminalText, listTerminals, refreshTerminalThemes } from "./lib/terminal";
 import {
   keys,
   useProjectRootsPrefetch,
@@ -244,8 +244,8 @@ export default function App() {
       }
       const paths = e.payload.paths ?? (e.payload.path ? [e.payload.path] : []);
       if (!paths.length) return;
-      inst.term.paste(joinPathsForPrompt(paths));
-      inst.term.focus();
+      insertTerminalText(inst.id, joinPathsForPrompt(paths));
+      focusTerminalInput(inst.id);
     });
     return () => void un.then((f) => f());
   }, []);

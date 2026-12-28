@@ -1644,6 +1644,16 @@ export function useAgentTermModels() {
   });
 }
 
+/** 채팅으로 볼 수 있는 터미널(에이전트가 도는 것) — 모든 칸의 전환 버튼이 이 쿼리 하나를 나눠 쓴다. 모델 칩과 달리 첫 응답 전에도 잡힌다. */
+export function useAgentChatTerms() {
+  return useQuery({
+    queryKey: ["agent-chat-terms"],
+    queryFn: ipc.agentChatTerms,
+    refetchInterval: 8_000,
+    staleTime: 5_000,
+  });
+}
+
 /** 터미널별 ssh 접속 대상 — 칸 헤더의 SSH 칩이 이 쿼리 하나를 나눠 쓴다(모델 칩과 같은 꼴). 백엔드가 프로세스 표를
  *  한 번 훑는 일이라 촘촘히 돌리지 않는다 — 접속·종료가 칩에 보이기까지 최대 이만큼 늦는다. */
 export function useTermSshSessions() {

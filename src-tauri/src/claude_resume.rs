@@ -78,6 +78,9 @@ struct RegEntry {
     updated_at: Option<i64>,
     #[serde(default)]
     name: Option<String>,
+    /// `idle`·`busy`·`shell`·`waiting`(승인·질문·메뉴 — 실측 2.1.358). 옛 버전에는 없다.
+    #[serde(default)]
+    status: Option<String>,
 }
 
 impl RegEntry {
@@ -103,6 +106,17 @@ fn sessions_dir() -> Option<PathBuf> {
 /// `-p` 같은 비대화 실행은 이어서 열 대상이 아니다.
 fn parse_registry(bytes: &[u8]) -> Option<RegEntry> {
     serde_json::from_slice::<RegEntry>(bytes).ok().filter(|r| r.kind.as_deref() == Some("interactive"))
+}
+
+/// 한 Claude 프로세스의 지금 세션과 상태 — 채팅 보기가 자주 묻는다(파일 하나 읽기). 끝났거나 쓰는 중이면 None.
+pub(crate) struct ClaudeRegStatus {
+    pub(crate) session_id: String,
+    pub(crate) status: Option<String>,
+}
+
+pub(crate) fn claude_reg_status(pid: u32) -> Option<ClaudeRegStatus> {
+    let bytes = std::fs::read(sessions_dir()?.join(format!("{pid}.json"))).ok()?;
+    parse_registry(&bytes).filter(|r| r.pid == pid).map(|r| ClaudeRegStatus { session_id: r.session_id, status: r.status })
 }
 
 fn read_registry(dir: &Path) -> Vec<RegEntry> {
@@ -473,18 +487,39 @@ fn codex_picks(codex: &[CodexProc]) -> HashMap<u32, CodexPick> {
 
 /// 지금 도는 Claude·Codex 를 터미널에 붙인다. `terms` = (termId, 셸 pid — 0 은 모름).
 pub(crate) fn live_agents_by_term(terms: &[(String, u32)]) -> BTreeMap<String, LiveAgent> {
+    live_agents(terms).0
+}
+
+/// [`live_agents_by_term`] + Claude 의 pid(상태 파일 이름 — [`claude_reg_status`]). Codex 는 상태 파일이 없어 None.
+pub(crate) fn live_agents_with_pid(terms: &[(String, u32)]) -> Vec<(String, LiveAgent, Option<u32>)> {
+    let (live, regs) = live_agents(terms);
+    live.into_iter()
+        .map(|(term, agent)| {
+            let pid = match &agent {
+                LiveAgent::Claude(rec) => {
+                    regs.iter().find(|r| r.session_id == rec.session_id && r.updated_ms() == rec.updated_at_ms).map(|r| r.pid)
+                }
+                LiveAgent::Codex(..) => None,
+            };
+            (term, agent, pid)
+        })
+        .collect()
+}
+
+fn live_agents(terms: &[(String, u32)]) -> (BTreeMap<String, LiveAgent>, Vec<RegEntry>) {
     let shells: HashMap<u32, &str> = terms.iter().filter(|(_, p)| *p != 0).map(|(t, p)| (*p, t.as_str())).collect();
     if shells.is_empty() {
-        return BTreeMap::new();
+        return (BTreeMap::new(), Vec::new());
     }
     let regs = sessions_dir().map_or_else(Vec::new, |d| read_registry(&d));
     let table = ProcTable::new();
     let codex = codex_tui_procs(&table);
     if regs.is_empty() && codex.is_empty() {
-        return BTreeMap::new();
+        return (BTreeMap::new(), Vec::new());
     }
     let picks = codex_picks(&codex);
-    map_live(&regs, &codex, &shells, &|pid| table.get(pid), &same_process, &|c| picks.get(&c.pid).cloned().unwrap_or(CodexPick::Unknown))
+    let live = map_live(&regs, &codex, &shells, &|pid| table.get(pid), &same_process, &|c| picks.get(&c.pid).cloned().unwrap_or(CodexPick::Unknown));
+    (live, regs)
 }
 
 /// 터미널별 이어서 열 수 있는 세션(스레드를 못 정한 Codex 는 빠진다).
@@ -836,6 +871,7 @@ mod tests {
             started_at: None,
             updated_at: Some(updated),
             name: None,
+            status: None,
         }
     }
 

@@ -1921,6 +1921,34 @@ export interface AgentTermModel {
   ultracode: boolean;
 }
 
+// ---- 에이전트 채팅 보기(agent_chat.rs · DOCS/agent-chat-view-design.md §7) ----
+export interface AgentChatCursor {
+  sessionId: string;
+  offset: number;
+}
+export type AgentChatItem =
+  | { kind: "userPrompt"; id: string; text: string; atMs: number | null }
+  | { kind: "agentReply"; id: string; markdown: string; atMs: number | null }
+  | { kind: "toolCall"; id: string; callId: string; name: string; summary: string; atMs: number | null }
+  | { kind: "toolOutcome"; id: string; callId: string; failed: boolean; preview: string }
+  | { kind: "chatNotice"; id: string; notice: "compacted" | "interrupted" | "apiError"; text: string };
+/** 채팅으로 볼 수 있는 터미널 — `ambiguous` 는 같은 폴더에 Codex 가 여럿이라 어느 대화인지 모른다. */
+export type AgentChatTermAgent = "ready" | "ambiguous";
+/** `unknown` = 상태를 말해 주는 파일이 없다(Codex · 옛 Claude) — 화면으로 판정한다. */
+export type AgentChatState = "idle" | "busy" | "waiting" | "unknown";
+export type AgentChatRead =
+  | { kind: "noAgent" }
+  | { kind: "ambiguous" }
+  | {
+      kind: "page";
+      agent: SessionAgent;
+      state: AgentChatState;
+      items: AgentChatItem[];
+      cursor: AgentChatCursor;
+      olderFrom: number | null;
+      reset: boolean;
+    };
+
 // ---- 코드 지도(commands/code_map.rs · DOCS/code-map-design.md §5) ----
 // 합계 · 단계 · 정렬은 Rust 가 한다 — 프런트는 배치(squarify)와 "바뀐 곳만" 거르기만 한다.
 export type CodeMapSource =
@@ -3581,6 +3609,16 @@ export const ipc = {
   agentResumeForget: (termId: string) =>
     callMutating<void>("agent_resume_forget", { termId }),
   agentTermModels: () => call<Record<string, AgentTermModel>>("agent_term_models"),
+  /** termId → 채팅으로 볼 수 있는가. 에이전트가 없는 터미널은 빠진다. */
+  agentChatTerms: () => call<Record<string, AgentChatTermAgent>>("agent_chat_terms"),
+  /** 이 터미널의 에이전트 대화 — `after` 뒤에 붙은 것, `before` 는 그 앞의 것. `fresh` 는 터미널 → 세션 캐시(5초)를 건너뛴다(보내기 직전).
+   *  부르는 쪽이 0.7초마다 다시 묻는다 — 실패해도 재시도하지 않는다. */
+  agentChatRead: (termId: string, q: { after?: AgentChatCursor; before?: number; fresh?: boolean } = {}) =>
+    call<AgentChatRead>(
+      "agent_chat_read",
+      { termId, after: q.after ?? null, before: q.before ?? null, fresh: q.fresh ?? false },
+      { attempts: 1, timeoutMs: 15_000 },
+    ),
   /** termId → 그 터미널 셸에서 지금 도는 ssh 의 접속 대상(`user@host` 꼴, 못 읽었으면 빈 문자열). ssh 가 없으면 키가 없다. */
   termSshSessions: () => call<Record<string, string>>("term_ssh_sessions"),
 
