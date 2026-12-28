@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 
@@ -224,17 +224,28 @@ function powershell(script) {
 }
 
 /** 탐색기 · Finder · 노틸러스가 하는 대로 클립보드에 파일을 둔다. */
-function copyFiles(paths) {
+async function copyFiles(paths) {
   if (process.platform === "win32") {
     powershell(`Set-Clipboard -LiteralPath ${paths.map((path) => `'${path.replaceAll("'", "''")}'`).join(",")}`);
   } else if (process.platform === "darwin") {
-    const urls = paths.map((path) => `$.NSURL.fileURLWithPath(${JSON.stringify(path)})`).join(", ");
-    const script = `ObjC.import("AppKit"); const pb = $.NSPasteboard.generalPasteboard; pb.clearContents; pb.writeObjects($([${urls}]));`;
-    execFileSync("osascript", ["-l", "JavaScript", "-e", script], { stdio: "inherit" });
-    // 앱이 못 붙였을 때 클립보드 탓인지 가리려고, 다른 프로세스에서 본 것을 남긴다.
-    const look = `ObjC.import("AppKit"); const items = $.NSPasteboard.generalPasteboard.pasteboardItems.js;
-      items.map((item) => ObjC.deepUnwrap(item.types).join(" ") + " = " + ObjC.unwrap(item.stringForType("public.file-url"))).join("\\n");`;
-    say("clipboard", execFileSync("osascript", ["-l", "JavaScript", "-e", look], { encoding: "utf8" }).trim());
+    // Finder 처럼 붙이는 동안 떠 있는다 — 바로 끝나는 osascript 는 셋 가운데 하나만 남겼다(macOS 26, 2026-12-29).
+    const script = `ObjC.import("AppKit"); const pb = $.NSPasteboard.generalPasteboard; pb.clearContents;
+      pb.writeObjects($(${JSON.stringify(paths)}.map((path) => {
+        const item = $.NSPasteboardItem.alloc.init;
+        item.setStringForType($.NSURL.fileURLWithPath(path).absoluteString, "public.file-url");
+        return item;
+      })));
+      delay(20);`;
+    spawn("osascript", ["-l", "JavaScript", "-e", script], { stdio: ["ignore", "ignore", "inherit"] });
+    const look = `ObjC.import("AppKit"); const items = $.NSPasteboard.generalPasteboard.pasteboardItems.js || [];
+      items.map((item) => ObjC.unwrap(item.stringForType("public.file-url"))).filter(Boolean).join("\\n");`;
+    let there = [];
+    for (let tries = 0; there.length < paths.length && tries < 20; tries += 1) {
+      await sleep(500);
+      const seen = execFileSync("osascript", ["-l", "JavaScript", "-e", look], { encoding: "utf8" });
+      there = seen.split("\n").filter((url) => paths.some((path) => url.endsWith(encodeURI(basename(path)))));
+    }
+    if (there.length !== paths.length) throw new Error(`only ${there.length} of ${paths.length} files reached the clipboard`);
   } else {
     const input = paths.map((path) => `${pathToFileURL(path)}\r\n`).join("");
     // wl-copy 는 노틸러스처럼 같은 내용을 글로도 내놓고, xclip 은 파일 목록만 둔다.
@@ -278,7 +289,7 @@ async function pasteCopiedFiles() {
   });
   const notes = join(work, "notes.txt");
   writeFileSync(notes, "not a picture");
-  copyFiles([...files, notes]);
+  await copyFiles([...files, notes]);
   pressPaste();
   await sleep(3000);
   if (editor === "figvisor") await call("ui.menu.invoke", { id: "view.zoomFit" });
