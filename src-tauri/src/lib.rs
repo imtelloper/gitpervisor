@@ -1938,6 +1938,7 @@ pub fn run() {
             pc_care::startup_items::startup_set_enabled,
             pc_care::scheduled_tasks::scheduled_tasks_list,
             pc_care::scheduled_tasks::scheduled_task_set_enabled,
+            pc_care::scheduled_tasks::scheduled_task_run,
             // pc_care: services
             pc_care::services::services_list,
             pc_care::services::services_control_batch,

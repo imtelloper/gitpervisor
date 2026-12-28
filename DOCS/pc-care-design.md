@@ -26,13 +26,14 @@ REA + Ghidra 12.1.4로 `C:\Program Files (x86)\GoClean\GoClean.exe`(x86 MFC, sha
 
 ## 1. 화면 배치
 
-리소스 모니터 탭: `프로세스 · 디스크 · 시작프로그램 · 서비스 · 프로그램 · 건강 · 시스템 정보`.
+리소스 모니터 탭: `프로세스 · 디스크 · 시작프로그램 · 스케줄러 · 서비스 · 네트워크 · 프로그램 · 건강 · 시스템 정보`.
 
 | 탭 | 내용 | 컴포넌트 |
 |---|---|---|
 | 프로세스 | 헤더에 [파일 잠금 찾기] 버튼 → 대화상자 | `FileLockDialog.tsx` |
 | 디스크 | 빈 상태(드라이브 선택 전) 아래 "정리 가능 공간" 패널 | `CleanupPanel.tsx` |
-| 시작프로그램 | 위: 시작프로그램, 아래: 예약 작업 | `StartupView.tsx` |
+| 시작프로그램 | 로그인할 때 실행되는 항목 | `StartupView.tsx` |
+| 스케줄러 | 예약 작업(Windows 작업 스케줄러 · systemd 타이머 · crontab). 2026-12-28 까지 시작프로그램 탭 아래 절반이라 찾기 어려웠다 | `StartupView.tsx`의 `ScheduledTasksView` |
 | 서비스 | 서비스 목록 + 시작/중지 | `ServicesView.tsx` |
 | 프로그램 | 설치된 프로그램(분류 필터) + ActiveX(Windows) | `ProgramsView.tsx` |
 | 건강 | 디스크 건강 카드 · GPU 온도 · 비정상 종료 이력 | `HealthView.tsx` |
@@ -126,12 +127,15 @@ interface DiskHealth { index: number; model: string; serial: string | null; bus:
   `Hidden=true`(XDG 규칙 — 시스템 파일은 건드리지 않는다).
 - `id` = `<location>|<이름>` 그대로(조립 규칙은 Rust 한 곳, 프런트는 불투명 값으로 다룬다).
 
-### 4.5 예약 작업 (`scheduled_tasks.rs`, `scheduled_tasks_list(includeMicrosoft)` / `scheduled_task_set_enabled(path, enabled, elevate)`)
+### 4.5 예약 작업 (`scheduled_tasks.rs`, `scheduled_tasks_list(includeMicrosoft)` / `scheduled_task_set_enabled(path, enabled, elevate)` / `scheduled_task_run(path, elevate)`)
 
-`{ path: string; name: string; enabled: boolean; state: "ready" | "running" | "disabled" | "queued" | "unknown"; lastRunMs: number | null; nextRunMs: number | null; lastResult: number | null; author: string | null; command: string | null }`
+`{ path: string; name: string; enabled: boolean; state: "ready" | "running" | "disabled" | "queued" | "unknown"; lastRunMs: number | null; nextRunMs: number | null; lastResult: number | null; lastResultText: string | null; triggers: string[]; author: string | null; command: string | null; canToggle: boolean; canRun: boolean }`
 - Windows: Task Scheduler COM(`windows` 크레이트 `ITaskService`) 재귀 열거. `\Microsoft\` 아래는 기본 숨김.
   끄기/켜기 = `IRegisteredTask::SetEnabled`; 거부(E_ACCESSDENIED)면 `PermissionDenied`, 승격은 `schtasks.exe /Change /TN <path> /DISABLE|/ENABLE`.
+  지금 실행 = `IRegisteredTask::Run`(화면이 먼저 묻는다), 승격은 `schtasks.exe /Run /TN <path>`.
+  실행 조건은 트리거마다 한 줄(`trigger_line`), 결과 코드의 뜻은 시스템 메시지 표에서 찾는다 — 0xFFFF 이하는 프로그램의 종료 코드라 풀지 않는다.
 - Linux: `systemctl --user list-timers --all -o json` + `crontab -l`(읽기 전용, `enabled`는 timer만 토글: `systemctl --user enable|disable`).
+  지금 실행은 타이머가 아니라 타이머의 `Unit=` 을 시작한다. 실행 조건은 `systemctl --user show -p TimersCalendar,TimersMonotonic`.
 - macOS: `crontab -l`(읽기 전용) — launchd 주기 작업은 시작프로그램 목록에 이미 나온다.
 
 ### 4.6 서비스 (`services.rs`, `services_list(includeMicrosoft)` / `service_control(name, action: "start"|"stop"|"restart", elevate)` / `service_set_start_type(name, "auto"|"manual"|"disabled", elevate)`)

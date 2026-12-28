@@ -15,6 +15,7 @@ export type SysmonView =
   | "proc"
   | "disk"
   | "startup"
+  | "tasks"
   | "services"
   | "net"
   | "programs"
@@ -25,6 +26,7 @@ const SYSMON_VIEWS: readonly SysmonView[] = [
   "proc",
   "disk",
   "startup",
+  "tasks",
   "services",
   "net",
   "programs",

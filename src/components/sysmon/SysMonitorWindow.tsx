@@ -19,7 +19,7 @@ import { HealthView } from "./HealthView";
 import { NetworkView } from "./NetworkView";
 import { ProgramsView } from "./ProgramsView";
 import { ServicesView } from "./ServicesView";
-import { StartupView } from "./StartupView";
+import { ScheduledTasksView, StartupView } from "./StartupView";
 import type { SysmonView } from "./prefs";
 import { loadSysmonPrefs, saveSysmonPrefs, sysmonGotoFromStorage } from "./prefs";
 import { SystemInfoView } from "./SystemInfoView";
@@ -400,12 +400,13 @@ export function SysMonitorWindow() {
 
       {/* 뷰 전환 탭 — 프로세스 목록 ⇄ 디스크 용량 분석(disk-usage 설계 §3.4)
           ⇄ 시스템 정보(태스크 31 §3.3) */}
-      <div className="flex shrink-0 items-center gap-0.5 border-b border-edge bg-panel px-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-edge bg-panel px-2">
         {(
           [
             ["proc", msg.sysmon.window.tabProcesses],
             ["disk", msg.sysmon.window.tabDisk],
             ["startup", msg.sysmon.window.tabStartup],
+            ["tasks", msg.sysmon.window.tabTasks],
             ["services", msg.sysmon.window.tabServices],
             ["net", msg.sysmon.window.tabNetwork],
             ["programs", msg.sysmon.window.tabPrograms],
@@ -430,6 +431,7 @@ export function SysMonitorWindow() {
 
       {view === "disk" ? <DiskUsageView /> : null}
       {view === "startup" ? <StartupView /> : null}
+      {view === "tasks" ? <ScheduledTasksView /> : null}
       {view === "services" ? <ServicesView /> : null}
       {view === "net" ? <NetworkView /> : null}
       {view === "programs" ? <ProgramsView /> : null}

@@ -43,6 +43,11 @@ const ko = {
   doneOff: (name: string) => `${name}: 사용 안 함`,
   retryElevated: "관리자 권한으로 다시 시도",
   authorTip: (author: string) => `작성자: ${author}`,
+  runNow: "지금 실행",
+  runDisabledTitle: "사용 안 함인 작업은 켠 뒤에 실행할 수 있습니다",
+  confirmRun: (name: string) => `예약 작업 '${name}'을(를) 지금 한 번 실행할까요? 일정은 그대로입니다.`,
+  runStarted: (name: string) => `${name}: 실행을 시작했습니다`,
+  noTriggers: "실행 조건 없음",
 };
 
 export const pccareStartupText = defineText(ko, {
@@ -86,5 +91,10 @@ export const pccareStartupText = defineText(ko, {
     doneOff: (name: string) => `${name}: disabled`,
     retryElevated: "Retry as administrator",
     authorTip: (author: string) => `Author: ${author}`,
+    runNow: "Run now",
+    runDisabledTitle: "Enable the task before running it",
+    confirmRun: (name: string) => `Run the scheduled task '${name}' once now? Its schedule does not change.`,
+    runStarted: (name: string) => `${name}: started`,
+    noTriggers: "No triggers",
   },
 });

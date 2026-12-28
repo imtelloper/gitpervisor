@@ -1,13 +1,13 @@
-// 리소스 모니터 시작프로그램 탭 — 위: 시작프로그램(§4.4), 아래: 예약 작업(§4.5). DOCS/pc-care-design.md.
+// 리소스 모니터 시작프로그램 탭(StartupView, §4.4)과 스케줄러 탭(ScheduledTasksView, §4.5). DOCS/pc-care-design.md.
 
-import { RefreshCw } from "lucide-react";
+import { Play, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import type { ReactNode } from "react";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type { Messages } from "../../i18n/messages";
-import { fmtDateTime } from "../../i18n/format-locale";
+import { fmtDate, fmtDateTime } from "../../i18n/format-locale";
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, ipc, isIpcError } from "../../lib/ipc";
 import type { ScheduledTaskState, StartupScope } from "../../lib/ipc";
@@ -48,8 +48,14 @@ function stateLabel(t: Text, s: ScheduledTaskState): string {
   }
 }
 
-function fmtWhen(ms: number | null): string {
-  return ms == null ? "—" : fmtDateTime(new Date(ms));
+/** 좁은 칸에서도 분까지 보이게 짧게 쓴다(기본 창 폭에서 "오후 1:3…"로 잘렸다) — 초까지는 툴팁에. */
+function WhenCell({ ms }: { ms: number | null }) {
+  const d = ms == null ? null : new Date(ms);
+  return (
+    <td className="truncate px-2 py-1 tabular-nums text-fg-dim" title={d ? fmtDateTime(d) : undefined}>
+      {d ? `${fmtDate(d)} ${d.toTimeString().slice(0, 5)}` : "—"}
+    </td>
+  );
 }
 
 function fmtHex(n: number | null): string {
@@ -133,36 +139,17 @@ function Notes({ lines }: { lines: string[] }) {
   );
 }
 
-export function StartupView() {
-  const msg = useMessages();
-  const t = msg.pccareStartup;
-  const qc = useQueryClient();
-  const askConfirm = useUi((s) => s.askConfirm);
+/** 켜고 끄기 실행. 관리자 권한이 필요하면 같은 호출을 elevate:true 로 다시 부를 수 있게 토스트에 버튼을 단다. */
+function useElevatableToggle(refresh: () => void) {
+  const t = useMessages().pccareStartup;
   const pushToast = useUi((s) => s.pushToast);
-  const [includeMicrosoft, setIncludeMicrosoft] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
-  // 시작프로그램·예약 작업은 저절로 바뀌는 일이 드물다 — 폴링 없이 열 때와 새로고침·토글 뒤에만 읽는다.
-  const startup = useQuery({
-    queryKey: ["pccare-startup"],
-    queryFn: () => ipc.startupList(),
-    retry: false,
-  });
-  const tasks = useQuery({
-    queryKey: ["pccare-tasks", includeMicrosoft],
-    queryFn: () => ipc.scheduledTasksList(includeMicrosoft),
-    retry: false,
-  });
-  const refreshStartup = () => void qc.invalidateQueries({ queryKey: ["pccare-startup"] });
-  const refreshTasks = () => void qc.invalidateQueries({ queryKey: ["pccare-tasks"] });
-
-  // 관리자 권한이 필요하면 같은 호출을 elevate:true 로 다시 부를 수 있게 토스트에 버튼을 단다.
   const execute = (
     key: string,
     run: (elevate: boolean) => Promise<void>,
     done: string,
-    refresh: () => void,
-    elevate: boolean,
+    elevate = false,
   ) => {
     setBusy(key);
     run(elevate)
@@ -172,7 +159,7 @@ export function StartupView() {
           pushToast(
             "error",
             e.message,
-            { label: t.retryElevated, run: () => execute(key, run, done, refresh, true) },
+            { label: t.retryElevated, run: () => execute(key, run, done, true) },
             { durationMs: 15_000 },
           );
         } else {
@@ -184,6 +171,23 @@ export function StartupView() {
         refresh();
       });
   };
+
+  return { busy, execute };
+}
+
+export function StartupView() {
+  const t = useMessages().pccareStartup;
+  const qc = useQueryClient();
+  const askConfirm = useUi((s) => s.askConfirm);
+
+  // 시작프로그램은 저절로 바뀌는 일이 드물다 — 폴링 없이 열 때와 새로고침·토글 뒤에만 읽는다.
+  const startup = useQuery({
+    queryKey: ["pccare-startup"],
+    queryFn: () => ipc.startupList(),
+    retry: false,
+  });
+  const refreshStartup = () => void qc.invalidateQueries({ queryKey: ["pccare-startup"] });
+  const { busy, execute } = useElevatableToggle(refreshStartup);
 
   const toggleStartup = (id: string, name: string, enabled: boolean) => {
     const next = !enabled;
@@ -197,11 +201,100 @@ export function StartupView() {
           id,
           (elevate) => ipc.startupSetEnabled(id, next, elevate),
           next ? t.doneOn(name) : t.doneOff(name),
-          refreshStartup,
-          false,
         ),
     });
   };
+
+  const startupItems = startup.data?.items ?? [];
+  const startupNotes = [
+    ...(startup.error ? [t.loadFailed(errorMessage(startup.error))] : []),
+    ...(startup.data?.unreadable ?? []),
+    ...(startup.data && startupItems.length === 0 ? [t.empty] : []),
+    ...(startup.isLoading ? [t.loading] : []),
+  ];
+  const startupSort = useTableSort(
+    "startup",
+    startupItems,
+    {
+      enabled: (r) => r.enabled,
+      name: (r) => r.name,
+      command: (r) => r.command,
+      location: (r) => `${scopeLabel(t, r.scope)} · ${r.location}`,
+    },
+    { key: "name", dir: "asc" },
+  );
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <SectionHeader
+        title={t.startupTitle}
+        count={startup.data ? t.count(startupItems.length) : null}
+        fetching={startup.isFetching}
+        onRefresh={refreshStartup}
+        refreshLabel={t.refresh}
+      />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <table className="w-full table-fixed border-collapse text-[11px]">
+          <thead className="sticky top-0 z-10 bg-panel">
+            <tr className="border-b border-edge text-fg-dim">
+              <th className="w-[56px] px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnEnabled} k="enabled" sort={startupSort.sort} onSort={startupSort.toggle} />
+              </th>
+              <th className="w-[28%] px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnName} k="name" sort={startupSort.sort} onSort={startupSort.toggle} />
+              </th>
+              <th className="px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnCommand} k="command" sort={startupSort.sort} onSort={startupSort.toggle} />
+              </th>
+              <th className="w-[24%] px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnLocation} k="location" sort={startupSort.sort} onSort={startupSort.toggle} />
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {startupSort.sorted.map((it) => (
+              <tr key={it.id} className="border-b border-edge/50 hover:bg-raised/50">
+                <td className="px-2 py-1">
+                  <Toggle
+                    on={it.enabled}
+                    disabled={busy === it.id}
+                    title={it.enabled ? t.toggleOnTitle : t.toggleOffTitle}
+                    onClick={() => toggleStartup(it.id, it.name, it.enabled)}
+                  />
+                </td>
+                <td className={`truncate px-2 py-1 ${it.enabled ? "text-fg" : "text-fg-dim"}`} title={it.name}>
+                  {it.name}
+                </td>
+                <td className="truncate px-2 py-1 font-mono text-[10px] text-fg-dim" title={it.command}>
+                  {it.command}
+                </td>
+                <td className="truncate px-2 py-1 text-fg-dim" title={it.location}>
+                  {scopeLabel(t, it.scope)} · {it.location}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <Notes lines={startupNotes} />
+      </div>
+    </div>
+  );
+}
+
+export function ScheduledTasksView() {
+  const t = useMessages().pccareStartup;
+  const qc = useQueryClient();
+  const askConfirm = useUi((s) => s.askConfirm);
+  const [includeMicrosoft, setIncludeMicrosoft] = useState(false);
+
+  // 폴링하지 않는다(StartupView 와 같은 이유) — 마지막·다음 실행 시각은 새로고침으로 갱신한다.
+  const tasks = useQuery({
+    queryKey: ["pccare-tasks", includeMicrosoft],
+    queryFn: () => ipc.scheduledTasksList(includeMicrosoft),
+    retry: false,
+  });
+  const refreshTasks = () => void qc.invalidateQueries({ queryKey: ["pccare-tasks"] });
+  const { busy, execute } = useElevatableToggle(refreshTasks);
 
   const toggleTask = (path: string, name: string, enabled: boolean) => {
     const next = !enabled;
@@ -216,31 +309,20 @@ export function StartupView() {
           path,
           (elevate) => ipc.scheduledTaskSetEnabled(path, next, elevate),
           next ? t.doneOn(name) : t.doneOff(name),
-          refreshTasks,
-          false,
         ),
     });
   };
 
-  const startupItems = startup.data?.items ?? [];
-  const startupNotes = [
-    ...(startup.error ? [t.loadFailed(errorMessage(startup.error))] : []),
-    ...(startup.data?.unreadable ?? []),
-    ...(startup.data && startupItems.length === 0 ? [t.empty] : []),
-    ...(startup.isLoading ? [t.loading] : []),
-  ];
+  const runTask = (path: string, name: string) =>
+    askConfirm({
+      title: t.runNow,
+      message: t.confirmRun(name),
+      detail: path,
+      confirmLabel: t.runNow,
+      onConfirm: () => execute(path, (elevate) => ipc.scheduledTaskRun(path, elevate), t.runStarted(name)),
+    });
+
   const taskItems = tasks.data?.tasks ?? [];
-  const startupSort = useTableSort(
-    "startup",
-    startupItems,
-    {
-      enabled: (r) => r.enabled,
-      name: (r) => r.name,
-      command: (r) => r.command,
-      location: (r) => `${scopeLabel(t, r.scope)} · ${r.location}`,
-    },
-    { key: "name", dir: "asc" },
-  );
   const taskSort = useTableSort(
     "tasks",
     taskItems,
@@ -263,144 +345,103 @@ export function StartupView() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* ── 시작프로그램 ── */}
-      <div className="flex min-h-0 flex-1 flex-col">
-        <SectionHeader
-          title={t.startupTitle}
-          count={startup.data ? t.count(startupItems.length) : null}
-          fetching={startup.isFetching}
-          onRefresh={refreshStartup}
-          refreshLabel={t.refresh}
-        />
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <table className="w-full table-fixed border-collapse text-[11px]">
-            <thead className="sticky top-0 z-10 bg-panel">
-              <tr className="border-b border-edge text-fg-dim">
-                <th className="w-[56px] px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnEnabled} k="enabled" sort={startupSort.sort} onSort={startupSort.toggle} />
-                </th>
-                <th className="w-[28%] px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnName} k="name" sort={startupSort.sort} onSort={startupSort.toggle} />
-                </th>
-                <th className="px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnCommand} k="command" sort={startupSort.sort} onSort={startupSort.toggle} />
-                </th>
-                <th className="w-[24%] px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnLocation} k="location" sort={startupSort.sort} onSort={startupSort.toggle} />
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {startupSort.sorted.map((it) => (
-                <tr key={it.id} className="border-b border-edge/50 hover:bg-raised/50">
-                  <td className="px-2 py-1">
-                    <Toggle
-                      on={it.enabled}
-                      disabled={busy === it.id}
-                      title={it.enabled ? t.toggleOnTitle : t.toggleOffTitle}
-                      onClick={() => toggleStartup(it.id, it.name, it.enabled)}
-                    />
-                  </td>
-                  <td className={`truncate px-2 py-1 ${it.enabled ? "text-fg" : "text-fg-dim"}`} title={it.name}>
-                    {it.name}
-                  </td>
-                  <td className="truncate px-2 py-1 font-mono text-[10px] text-fg-dim" title={it.command}>
-                    {it.command}
-                  </td>
-                  <td className="truncate px-2 py-1 text-fg-dim" title={it.location}>
-                    {scopeLabel(t, it.scope)} · {it.location}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <Notes lines={startupNotes} />
-        </div>
-      </div>
-
-      {/* ── 예약 작업 ── */}
-      <div className="flex min-h-0 flex-1 flex-col border-t border-edge">
-        <SectionHeader
-          title={t.tasksTitle}
-          count={tasks.data ? t.count(taskItems.length) : null}
-          fetching={tasks.isFetching}
-          onRefresh={refreshTasks}
-          refreshLabel={t.refresh}
-        >
-          <label className="flex items-center gap-1 text-fg-dim" title={t.showMicrosoftTitle}>
-            <input
-              type="checkbox"
-              checked={includeMicrosoft}
-              onChange={(e) => setIncludeMicrosoft(e.target.checked)}
-              className="accent-accent"
-            />
-            {t.showMicrosoft}
-          </label>
-        </SectionHeader>
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <table className="w-full table-fixed border-collapse text-[11px]">
-            <thead className="sticky top-0 z-10 bg-panel">
-              <tr className="border-b border-edge text-fg-dim">
-                <th className="w-[56px] px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnEnabled} k="enabled" sort={taskSort.sort} onSort={taskSort.toggle} />
-                </th>
-                <th className="px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnName} k="name" sort={taskSort.sort} onSort={taskSort.toggle} />
-                </th>
-                <th className="w-[72px] px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnState} k="state" sort={taskSort.sort} onSort={taskSort.toggle} />
-                </th>
-                <th className="w-[132px] px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnLastRun} k="lastRun" sort={taskSort.sort} onSort={taskSort.toggle} />
-                </th>
-                <th className="w-[132px] px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnNextRun} k="nextRun" sort={taskSort.sort} onSort={taskSort.toggle} />
-                </th>
-                <th className="w-[84px] px-2 py-1.5 text-left font-medium">
-                  <SortLabel label={t.columnLastResult} k="lastResult" sort={taskSort.sort} onSort={taskSort.toggle} />
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {taskSort.sorted.map((task) => (
-                <tr key={task.path} className="border-b border-edge/50 hover:bg-raised/50">
-                  <td className="px-2 py-1">
-                    <Toggle
-                      on={task.enabled}
-                      disabled={!task.canToggle || busy === task.path}
-                      title={
-                        !task.canToggle
-                          ? t.readOnlyTitle
-                          : task.enabled
-                            ? t.toggleOnTitle
-                            : t.toggleOffTitle
-                      }
-                      onClick={() => toggleTask(task.path, task.name, task.enabled)}
-                    />
-                  </td>
-                  <td
-                    className="truncate px-2 py-1"
-                    title={[task.path, task.command, task.author ? t.authorTip(task.author) : null]
-                      .filter(Boolean)
-                      .join("\n")}
+      <SectionHeader
+        title={t.tasksTitle}
+        count={tasks.data ? t.count(taskItems.length) : null}
+        fetching={tasks.isFetching}
+        onRefresh={refreshTasks}
+        refreshLabel={t.refresh}
+      >
+        <label className="flex items-center gap-1 text-fg-dim" title={t.showMicrosoftTitle}>
+          <input
+            type="checkbox"
+            checked={includeMicrosoft}
+            onChange={(e) => setIncludeMicrosoft(e.target.checked)}
+            className="accent-accent"
+          />
+          {t.showMicrosoft}
+        </label>
+      </SectionHeader>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <table className="w-full min-w-[644px] table-fixed border-collapse text-[11px]">
+          <thead className="sticky top-0 z-10 bg-panel">
+            <tr className="border-b border-edge text-fg-dim">
+              <th className="w-[68px] px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnEnabled} k="enabled" sort={taskSort.sort} onSort={taskSort.toggle} />
+              </th>
+              <th className="px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnName} k="name" sort={taskSort.sort} onSort={taskSort.toggle} />
+              </th>
+              <th className="w-[72px] px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnState} k="state" sort={taskSort.sort} onSort={taskSort.toggle} />
+              </th>
+              <th className="w-[116px] px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnLastRun} k="lastRun" sort={taskSort.sort} onSort={taskSort.toggle} />
+              </th>
+              <th className="w-[116px] px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnNextRun} k="nextRun" sort={taskSort.sort} onSort={taskSort.toggle} />
+              </th>
+              <th className="w-[96px] px-2 py-1.5 text-left font-medium">
+                <SortLabel label={t.columnLastResult} k="lastResult" sort={taskSort.sort} onSort={taskSort.toggle} />
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {taskSort.sorted.map((task) => (
+              <tr key={task.path} className="border-b border-edge/50 hover:bg-raised/50">
+                <td className="px-2 py-1">
+                  <Toggle
+                    on={task.enabled}
+                    disabled={!task.canToggle || busy === task.path}
+                    title={
+                      !task.canToggle
+                        ? t.readOnlyTitle
+                        : task.enabled
+                          ? t.toggleOnTitle
+                          : t.toggleOffTitle
+                    }
+                    onClick={() => toggleTask(task.path, task.name, task.enabled)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => runTask(task.path, task.name)}
+                    disabled={!task.canRun || busy === task.path}
+                    title={task.canRun ? t.runNow : task.canToggle ? t.runDisabledTitle : t.readOnlyTitle}
+                    aria-label={`${t.runNow} — ${task.name}`}
+                    className="ml-1.5 rounded p-0.5 align-top text-fg-dim hover:bg-raised hover:text-fg disabled:opacity-30"
                   >
-                    <span className={task.enabled ? "text-fg" : "text-fg-dim"}>{task.name}</span>
-                    {task.path !== task.name ? (
-                      <span className="ml-1.5 text-[10px] text-fg-dim">{task.path}</span>
-                    ) : null}
-                  </td>
-                  <td className="truncate px-2 py-1 text-fg-dim">{stateLabel(t, task.state)}</td>
-                  <td className="truncate px-2 py-1 tabular-nums text-fg-dim">{fmtWhen(task.lastRunMs)}</td>
-                  <td className="truncate px-2 py-1 tabular-nums text-fg-dim">{fmtWhen(task.nextRunMs)}</td>
-                  <td className="truncate px-2 py-1 font-mono text-[10px] text-fg-dim">
-                    {fmtHex(task.lastResult)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          <Notes lines={taskNotes} />
-        </div>
+                    <Play size={11} />
+                  </button>
+                </td>
+                <td
+                  className="truncate px-2 py-1"
+                  title={[task.path, task.command, task.author ? t.authorTip(task.author) : null, ...task.triggers]
+                    .filter(Boolean)
+                    .join("\n")}
+                >
+                  <span className={task.enabled ? "text-fg" : "text-fg-dim"}>{task.name}</span>
+                  {task.path !== task.name ? (
+                    <span className="ml-1.5 text-[10px] text-fg-dim">{task.path}</span>
+                  ) : null}
+                  {/* crontab 줄은 이름이 곧 일정이라 조건 줄이 따로 없다 */}
+                  {task.canToggle ? (
+                    <div className="truncate text-[10px] text-fg-dim">{task.triggers.join(" / ") || t.noTriggers}</div>
+                  ) : null}
+                </td>
+                <td className="truncate px-2 py-1 text-fg-dim">{stateLabel(t, task.state)}</td>
+                <WhenCell ms={task.lastRunMs} />
+                <WhenCell ms={task.nextRunMs} />
+                <td
+                  className="truncate px-2 py-1 text-fg-dim"
+                  title={[task.lastResultText, fmtHex(task.lastResult)].filter(Boolean).join("\n")}
+                >
+                  {task.lastResultText ?? fmtHex(task.lastResult)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <Notes lines={taskNotes} />
       </div>
     </div>
   );

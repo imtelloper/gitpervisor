@@ -1589,9 +1589,14 @@ export interface ScheduledTask {
   lastRunMs: number | null;
   nextRunMs: number | null;
   lastResult: number | null;
+  /** 결과 코드의 뜻 — 시스템이 모르는 코드면 null */
+  lastResultText: string | null;
+  /** 실행 조건 하나에 한 줄 */
+  triggers: string[];
   author: string | null;
   command: string | null;
   canToggle: boolean;
+  canRun: boolean;
 }
 export interface ScheduledTaskList {
   tasks: ScheduledTask[];
@@ -3353,6 +3358,8 @@ export const ipc = {
     ),
   scheduledTaskSetEnabled: (path: string, enabled: boolean, elevate: boolean) =>
     callMutating<void>("scheduled_task_set_enabled", { path, enabled, elevate }),
+  scheduledTaskRun: (path: string, elevate: boolean) =>
+    callMutating<void>("scheduled_task_run", { path, elevate }),
   // ── pc_care: services ──
   servicesList: (includeMicrosoft: boolean) =>
     call<ServicesList>(

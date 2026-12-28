@@ -6,7 +6,7 @@
 
 import { connectLabel } from "../lib/cdp.mjs";
 
-export const name = "리소스 모니터 (sys_process_snapshot / open_sysmon_window · 서비스 다중 선택)";
+export const name = "리소스 모니터 (sys_process_snapshot / open_sysmon_window · 서비스 다중 선택 · 스케줄러 탭)";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const WIN_API = "/node_modules/@tauri-apps/api/webviewWindow.js";
@@ -73,6 +73,59 @@ async function servicesSelectionBlock(cdp, r) {
     r.check("서비스: Shift+클릭 = 기준점부터 범위", (await sel()) === "[1,2,3,4]", await sel());
     await press(await xy(2), 2);
     r.check("서비스: Ctrl+클릭 = 그 행만 빼기", (await sel()) === "[1,3,4]", await sel());
+  } finally {
+    win.close();
+  }
+}
+
+/** 스케줄러 탭 — 예약 작업이 시작프로그램 탭 아래에 묻혀 있어 사용자가 있는 줄 몰랐다(2026-12-28). 자기 탭에 커맨드가 준 만큼 그려지는가. */
+async function schedulerTabBlock(cdp, r) {
+  const { tasks } = await cdp.invoke("scheduled_tasks_list", { includeMicrosoft: false }, { timeoutMs: 30000 });
+  const want = tasks.length;
+  if (process.platform === "win32") {
+    // 실제로 있는 작업은 실행하지 않는다 — 없는 이름으로 커맨드가 살아 있고 이유를 돌려주는 것까지만 본다.
+    const miss = await cdp.try("scheduled_task_run", { path: "\\gpv-e2e-no-such-task", elevate: false }, { timeoutMs: 15000 });
+    r.check("scheduled_task_run: 없는 작업은 NOT_FOUND", !miss.ok && miss.code === "NOT_FOUND", miss.code || miss.message);
+  }
+  if (want === 0) {
+    r.skip("스케줄러 탭", "이 머신에 예약 작업이 없다");
+    return;
+  }
+  const win = await connectLabel("sysmon", { port: cdp.cdpPort });
+  try {
+    const open = (label) =>
+      win.eval(`(()=>{ const b=[...document.querySelectorAll("button")].find((b)=>b.innerText.trim()===${JSON.stringify(label)}); b?.click(); return !!b; })()`);
+    const state = () =>
+      win.eval(`({ rows: document.querySelectorAll("tbody tr").length, title: document.body.innerText.includes("예약 작업") })`);
+    const tab = await open("스케줄러");
+    let s = await state();
+    for (let i = 0; i < 40 && s.rows !== want; i++) {
+      await sleep(250);
+      s = await state();
+    }
+    r.check("스케줄러 탭: 예약 작업이 커맨드가 준 수만큼 보인다", tab && s.title && s.rows === want, `탭 ${tab} · 행 ${s.rows}/${want}`);
+    // 조건이 있는 작업 하나를 골라 그 문장이 화면에 그대로 있는지, [지금 실행]이 바로 돌리지 않고 되묻는지.
+    const probe = tasks.find((t) => t.canRun && t.triggers.length > 0);
+    if (probe) {
+      const ui = await win.eval(`(async()=>{
+        const btn = [...document.querySelectorAll("tbody button")].find((b)=>b.getAttribute("aria-label")===${JSON.stringify(`지금 실행 — ${probe.name}`)});
+        const line = btn?.closest("tr")?.innerText.includes(${JSON.stringify(probe.triggers.join(" / "))}) ?? false;
+        btn?.click();
+        for (let i = 0; i < 20; i++) {
+          if (document.body.innerText.includes("지금 한 번 실행할까요?")) break;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        const asked = document.body.innerText.includes("지금 한 번 실행할까요?");
+        [...document.querySelectorAll("button")].find((b)=>b.innerText.trim()==="취소")?.click();
+        await new Promise((r) => setTimeout(r, 200));
+        return { line, asked, closed: !document.body.innerText.includes("지금 한 번 실행할까요?") };
+      })()`);
+      r.check("스케줄러 탭: 실행 조건이 보이고 [지금 실행]은 먼저 묻는다", ui.line && ui.asked && ui.closed, `${JSON.stringify(ui)} ${probe.triggers[0]}`);
+    }
+    await open("시작프로그램");
+    await sleep(300);
+    s = await state();
+    r.check("시작프로그램 탭: 예약 작업은 더 이상 여기 없다", !s.title, `행 ${s.rows}`);
   } finally {
     win.close();
   }
@@ -199,6 +252,7 @@ export async function run({ cdp, report: r }) {
       );
 
       await servicesSelectionBlock(cdp, r);
+      await schedulerTabBlock(cdp, r);
 
       // close() → 소멸 폴링 (Destroyed 훅은 main/float-* 외 no-op — 정리 코드 불필요)
       await closeSysmon();
