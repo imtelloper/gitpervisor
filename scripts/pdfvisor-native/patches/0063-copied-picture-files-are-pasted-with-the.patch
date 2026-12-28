@@ -1,0 +1,89 @@
+Pdfvisor patch 0063 — copied picture files are pasted with the keys under Wayland
+
+Base: v0.23.2 + 0001-0062.
+
+Under Wayland a paste comes as an event of text or a picture, and the app then read nothing but that event: the files a
+file manager copied, with their names as the text beside them, were never seen. Pasting them did nothing.
+
+- app/clipboard/wayland.rs: while a paste event is read, the files on the clipboard's other connection count too, when the
+  text there is the text that was delivered (or neither has one). Another text there is another copy, which must not take
+  the place of the pasted one. Whether files are there is asked first, so a copy of the app's own is not read back.
+- Test: files_beside, with the names as text, without a text, beside a delivered picture and beside another copy.
+
+diff --git a/crates/ui-egui/src/app/clipboard/wayland.rs b/crates/ui-egui/src/app/clipboard/wayland.rs
+index dfb5ce1fe..efd4d6157 100644
+--- a/crates/ui-egui/src/app/clipboard/wayland.rs
++++ b/crates/ui-egui/src/app/clipboard/wayland.rs
+@@ -1,6 +1,6 @@
+ //! The focused Wayland seat owns regular Copy and Paste. Access to the compositor's
+ //! separate data-control protocol (used for richer offers) is optional in a sandbox.
+-use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, RGBA8, SystemClipboard, TEXT};
++use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, RGBA8, SystemClipboard, TEXT, URI_LIST};
+ use std::path::PathBuf;
+ 
+ struct WaylandClipboard {
+@@ -52,6 +52,24 @@ impl WaylandClipboard {
+     }
+ }
+ 
++const TEXT_LIMIT: u64 = 1 << 20;
++
++/// The files copied with `delivered`, the text a paste event brought: an event brings no files, and a file manager's copy
++/// has their names as its text or none. The `direct` connection holds that same copy when its text is the same one.
++fn files_beside(delivered: Option<&Flavor>, direct: &mut dyn ClipboardBackend, limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
++    // Asked first: it moves no data, which this window would have to send itself for a copy of its own.
++    if !direct.has(&[URI_LIST]) {
++        return Ok(None);
++    }
++    // As the event's text was written before it came here.
++    let text = |flavor: Option<&Flavor>| {
++        let text = flavor.map(|f| String::from_utf8_lossy(&f.data).replace("\r\n", "\n")).unwrap_or_default();
++        pdfcraft_fonts::whole_syllables(&text).into_owned()
++    };
++    let beside = direct.read(&[TEXT], TEXT_LIMIT)?;
++    if text(delivered) == text(beside.as_ref()) { direct.read_files(limit) } else { Ok(None) }
++}
++
+ impl ClipboardBackend for WaylandClipboard {
+     fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+         // Keep a rich offer where the compositor grants data-control. The ordinary
+@@ -78,7 +96,11 @@ impl ClipboardBackend for WaylandClipboard {
+     }
+ 
+     fn read_files(&mut self, limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
+-        self.reader().read_files(limit)
++        if self.window.formats().is_empty() {
++            return self.direct.read_files(limit);
++        }
++        let delivered = self.window.read(&[TEXT], TEXT_LIMIT)?;
++        files_beside(delivered.as_ref(), &mut self.direct, limit)
+     }
+ 
+     fn has(&mut self, mimes: &[&str]) -> bool {
+@@ -116,6 +138,26 @@ mod tests {
+         assert!(ctx.output(|out| !out.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "injected"))));
+     }
+ 
++    /// Files copied in a file manager come with their names as text, or with none; an older copy on the other connection
++    /// does not take the place of the text that was pasted.
++    #[test]
++    fn copied_files_are_read_beside_the_text_a_paste_brought() {
++        let files = [PathBuf::from("/tmp/scan 1.png")];
++        let mut found = |delivered: Option<&str>, beside: Option<&str>| {
++            let mut direct = EventClipboard::new(|| 0, |_| Ok(0));
++            direct.offer([Some(Flavor::files(&files)), beside.map(Flavor::text)].into_iter().flatten().collect());
++            files_beside(delivered.map(Flavor::text).as_ref(), &mut direct, 10).unwrap()
++        };
++        let read = Some(files.to_vec());
++        assert_eq!(found(Some("/tmp/scan 1.png\n"), Some("/tmp/scan 1.png\r\n")), read);
++        assert_eq!(found(Some(""), None), read, "no text at all");
++        assert_eq!(found(None, None), read, "a picture was delivered");
++        assert_eq!(found(Some("another copy"), Some("/tmp/scan 1.png")), None);
++        let mut words = EventClipboard::new(|| 0, |_| Ok(0));
++        words.offer(vec![Flavor::text("words")]);
++        assert_eq!(files_beside(Some(&Flavor::text("words")), &mut words, 10).unwrap(), None);
++    }
++
+     #[test]
+     fn window_image_offers_keep_the_pixels_and_respect_read_limits() {
+         let ctx = egui::Context::default();

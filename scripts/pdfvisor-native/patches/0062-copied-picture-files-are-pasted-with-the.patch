@@ -1,0 +1,390 @@
+Pdfvisor patch 0062 — copied picture files are pasted with the keys on macOS and Linux
+
+Base: v0.23.2 + 0001-0061.
+
+Picture files copied in Finder or a Linux file manager were pasted from the menu and not with ⌘V or Ctrl+V: egui told
+the app nothing of a paste when the clipboard held neither text nor a picture. Patch 0060 waited for the release of V to
+come alone, but this egui keeps that back too, so its fix never took effect; launching the app and striking the real keys
+on Linux showed it.
+
+- vendor/egui-winit: the commits 30bd6dd1 and c4550042 of storytold/egui, as they are upstream, with their tests. A
+  paste of a clipboard without text or a picture is an empty Event::Paste, on Wayland too; a transfer that failed is none.
+- The app already runs Paste on an empty paste, and a text field ignores it. The keyboard hook of patch 0040 (Windows)
+  and the release detector of patch 0060 made that event by hand and are gone.
+- Test: the picture files are pasted with the empty text the keys bring.
+
+diff --git a/crates/ui-egui/src/app/clipboard.rs b/crates/ui-egui/src/app/clipboard.rs
+index 1fa98d3fb..c722593db 100644
+--- a/crates/ui-egui/src/app/clipboard.rs
++++ b/crates/ui-egui/src/app/clipboard.rs
+@@ -1,7 +1,5 @@
+ use craft::host::queue::Priority;
+ // PLAN: needs the `platform-clipboard` feature on the `craft` dependency in crates/ui-egui/Cargo.toml (owner: pdf-hub-w1); `craft::platform::clipboard` exists only with it
+-#[cfg(not(target_arch = "wasm32"))]
+-use craft::platform::clipboard::URI_LIST;
+ use craft::platform::clipboard::{ClipboardImage, Flavor, HTML, RGBA8, TEXT};
+ 
+ #[cfg(target_os = "linux")]
+@@ -64,63 +62,6 @@ fn color_image(image: &ClipboardImage) -> Option<egui::ColorImage> {
+     (bytes == image.rgba.len()).then(|| egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba))
+ }
+ 
+-/// Whether the key message `flags` of `key` is Ctrl+V or Shift+Insert going down, with `[ctrl, shift, alt]` down. A key
+-/// that stays down repeats itself, which is no second press.
+-#[cfg(windows)]
+-fn is_paste_press(key: usize, flags: isize, modifiers: [bool; 3]) -> bool {
+-    use winsafe::co::VK;
+-    const WAS_DOWN: isize = 1 << 30;
+-    const GOES_UP: isize = 1 << 31;
+-    let with = |vk: VK| key == usize::from(vk.raw());
+-    let keys = (with(VK::CHAR_V) && modifiers == [true, false, false]) || (with(VK::INSERT) && modifiers == [false, true, false]);
+-    keys && flags & (WAS_DOWN | GOES_UP) == 0
+-}
+-
+-/// Whether `events` let go of a Ctrl+V (⌘V) whose press never came: egui drops the press when the clipboard holds
+-/// neither text nor a picture, and still passes the release. `held` are the modifiers before them, and `v_down` keeps the
+-/// key's state from one frame to the next.
+-#[cfg(any(test, not(any(windows, target_arch = "wasm32"))))]
+-pub(super) fn paste_press_dropped(v_down: &mut bool, events: &[egui::Event], mut held: egui::Modifiers) -> bool {
+-    let mut dropped = false;
+-    for event in events {
+-        match event {
+-            egui::Event::ModifiersChanged(modifiers) => held = *modifiers,
+-            egui::Event::Key { key: egui::Key::V, pressed, modifiers, .. } => {
+-                dropped |= !pressed && !*v_down && (modifiers.command || held.command);
+-                *v_down = *pressed;
+-            }
+-            // The press of a paste egui made; its release is no second one.
+-            egui::Event::Paste(_) | egui::Event::PasteImage(_) if held.command => *v_down = true,
+-            _ => {}
+-        }
+-    }
+-    dropped
+-}
+-
+-/// Whether the paste keys went down since the last call. Every key message this thread takes is looked at: a frame that
+-/// asks which keys are down misses a press shorter than itself.
+-#[cfg(windows)]
+-pub(super) fn paste_keys_struck() -> bool {
+-    use std::cell::Cell;
+-    use winsafe::{CallNextHookEx, GetCurrentThreadId, GetKeyState, HHOOK, co};
+-    extern "system" fn on_key(code: i32, key: usize, flags: isize) -> isize {
+-        const HC_ACTION: i32 = 0;
+-        let modifiers = || [co::VK::CONTROL, co::VK::SHIFT, co::VK::MENU].map(|key| GetKeyState(key).0);
+-        if code == HC_ACTION && is_paste_press(key, flags, modifiers()) {
+-            let _ = STRUCK.try_with(|struck| struck.set(true));
+-        }
+-        CallNextHookEx(code, key, flags)
+-    }
+-    thread_local! {
+-        static STRUCK: Cell<bool> = const { Cell::new(false) };
+-        // Windows takes the hook away with the thread.
+-        static HOOKED: () = if let Err(error) = HHOOK::SetWindowsHookEx(co::WH::KEYBOARD, on_key, None, Some(GetCurrentThreadId())) {
+-            log::warn!("copied picture files are pasted from the menu alone: {error}");
+-        };
+-    }
+-    HOOKED.with(|()| STRUCK.take())
+-}
+-
+ impl PdfCraftApp {
+     /// Use the window's selection seat for regular clipboard transfers under Wayland.
+     #[cfg(target_os = "linux")]
+@@ -274,20 +215,6 @@ impl PdfCraftApp {
+         });
+     }
+ 
+-    /// egui turns Ctrl+V into a paste of the clipboard's text or picture, and says nothing when files are all it holds.
+-    /// The paste of picture files is then an empty one, which a text field ignores. `struck` says whether the keys were
+-    /// struck since the last frame.
+-    #[cfg(not(target_arch = "wasm32"))]
+-    pub(super) fn paste_copied_files(&mut self, raw: &mut egui::RawInput, struck: bool) {
+-        if !raw.focused || !struck {
+-            return;
+-        }
+-        let pasted = raw.events.iter().any(|event| matches!(event, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
+-        if !pasted && self.clipboard.has(&[URI_LIST]) && !self.copied_pictures().is_empty() {
+-            raw.events.push(egui::Event::Paste(String::new()));
+-        }
+-    }
+-
+     /// Paste on the canvas, in this order: the picture files the clipboard holds; the objects copied in Edit a PDF while
+     /// it still holds their copy; a picture it holds; its text (XFDF is pasted as
+     /// comments, and text beats an image the app only remembers); else the remembered image.
+@@ -686,7 +613,10 @@ mod review_tests {
+         app.photos = crate::app::picks::Photos::new(&host, Wake::none());
+         let ctx = egui::Context::default();
+         app.clipboard.offer_paste(vec![Flavor::files(&paths), Flavor::text("scan.png photo.nef notes.pdf")]);
+-        app.paste_from_clipboard_at(&ctx, 0, None, None);
++        // What the paste keys bring when files are all the clipboard holds.
++        let mut keys = craft::ui::runtime::commands::ClipContent::default();
++        keys.text = Some("".into());
++        app.paste_from_clipboard_at(&ctx, 0, Some(&keys), None);
+         let sizes = |app: &PdfCraftApp| -> Vec<_> {
+             let images = app.session.get(app.views[0].id).unwrap().page_images(0);
+             images.iter().map(|image| [image.rect[2] - image.rect[0], image.rect[3] - image.rect[1]].map(|side| side.round() as i32)).collect()
+@@ -725,64 +655,6 @@ mod review_tests {
+         assert_eq!(pasted(&file, true), [[10, 10]]);
+     }
+ 
+-    /// The paste keys with picture files alone on the clipboard are one paste, and none beside the paste egui makes of a
+-    /// text.
+-    #[test]
+-    fn paste_keys_with_copied_picture_files_are_one_paste() {
+-        let file = std::env::temp_dir().join(format!("pdfcraft-paste-keys-{}.png", std::process::id()));
+-        std::fs::write(&file, b"\x89PNG").unwrap();
+-        let (mut app, _) = app_with_clipboard();
+-        app.clipboard.offer_paste(vec![Flavor::files(std::slice::from_ref(&file))]);
+-        let mut pastes = |struck, focused, events: Vec<egui::Event>| {
+-            let mut raw = egui::RawInput { focused, events, ..Default::default() };
+-            app.paste_copied_files(&mut raw, struck);
+-            raw.events
+-        };
+-        let paste = |text: &str| egui::Event::Paste(text.to_owned());
+-        assert_eq!(pastes(true, false, Vec::new()), [], "another window has the keys");
+-        assert_eq!(pastes(true, true, Vec::new()), [paste("")]);
+-        assert_eq!(pastes(false, true, Vec::new()), []);
+-        assert_eq!(pastes(true, true, vec![paste("a.png")]), [paste("a.png")], "egui made one");
+-        std::fs::remove_file(&file).unwrap();
+-        assert_eq!(pastes(true, true, Vec::new()), [], "no picture files");
+-    }
+-
+-    /// Ctrl+V with neither text nor a picture on the clipboard comes as the release of V alone; a paste egui made and a
+-    /// typed v do not count.
+-    #[test]
+-    fn a_v_that_only_goes_up_is_a_dropped_paste_press() {
+-        const NONE: egui::Modifiers = egui::Modifiers::NONE;
+-        const CTRL: egui::Modifiers = egui::Modifiers::COMMAND;
+-        let v = |pressed, modifiers| egui::Event::Key { key: egui::Key::V, physical_key: None, pressed, repeat: false, modifiers };
+-        let held = |modifiers| egui::Event::ModifiersChanged(modifiers);
+-        let mut v_down = false;
+-        let mut dropped = |before, events: &[egui::Event]| super::paste_press_dropped(&mut v_down, events, before);
+-        assert!(dropped(NONE, &[held(CTRL), v(false, CTRL), held(NONE)]), "a tap within one frame");
+-        assert!(dropped(CTRL, &[v(false, CTRL)]), "a second tap while Ctrl stays down");
+-        assert!(!dropped(NONE, &[held(CTRL), egui::Event::Paste("text".into())]));
+-        assert!(!dropped(CTRL, &[v(false, CTRL), held(NONE)]), "egui made that paste");
+-        assert!(!dropped(NONE, &[v(true, NONE), v(false, NONE)]), "a typed v");
+-        assert!(!dropped(NONE, &[v(true, NONE)]));
+-        assert!(!dropped(NONE, &[held(CTRL), v(false, CTRL)]), "a v typed before Ctrl went down");
+-    }
+-
+-    /// The press of the paste keys alone: not their repeats while they stay down, their release or another shortcut.
+-    #[cfg(windows)]
+-    #[test]
+-    fn the_paste_keys_count_once_as_they_go_down() {
+-        const V: usize = 0x56;
+-        const INSERT: usize = 0x2D;
+-        let (ctrl, shift) = ([true, false, false], [false, true, false]);
+-        let scan = 0x2F_0001;
+-        assert!(super::is_paste_press(V, scan, ctrl));
+-        assert!(super::is_paste_press(INSERT, scan | 1 << 24, shift));
+-        assert!(!super::is_paste_press(V, scan | 1 << 30, ctrl), "a repeat");
+-        assert!(!super::is_paste_press(V, scan | 0b11 << 30, ctrl), "the release");
+-        for (key, modifiers) in [(V, [false; 3]), (V, shift), (V, [true, true, false]), (V, [true, false, true]), (INSERT, ctrl), (0x43, ctrl)] {
+-            assert!(!super::is_paste_press(key, scan, modifiers), "{key:#x} {modifiers:?}");
+-        }
+-    }
+-
+     #[test]
+     fn separate_delivered_images_in_one_batch_each_paste_once() {
+         let (mut app, _) = app_with_clipboard();
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index ddcac0146..f72b2573a 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -9,15 +9,6 @@ impl PdfCraftApp {
+     /// command states and host. eframe calls the hook once per frame, before the first pass, so
+     /// a second pass of the same frame runs on what this call set and fires nothing twice.
+     pub(super) fn prepare_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+-        #[cfg(windows)]
+-        self.paste_copied_files(raw, super::clipboard::paste_keys_struck());
+-        #[cfg(not(any(windows, target_arch = "wasm32")))]
+-        {
+-            let held = ctx.input(|input| input.modifiers);
+-            let v_down = egui::Id::unique("pdfcraft-v-down");
+-            let struck = ctx.data_mut(|data| super::clipboard::paste_press_dropped(data.get_temp_mut_or_default(v_down), &raw.events, held));
+-            self.paste_copied_files(raw, struck);
+-        }
+         // A file name copied on macOS has its Korean syllables as separate letters, which no field shows
+         // or searches for as the word it is.
+         for event in &mut raw.events {
+diff --git a/vendor/README.md b/vendor/README.md
+index 2826d926b..63027670e 100644
+--- a/vendor/README.md
++++ b/vendor/README.md
+@@ -25,6 +25,14 @@ can't open gives the JPEG preview its camera saved in the file. The original is
+ `scripts/native-editor-shared/os-still` in the gitpervisor repository; change it there and copy it here.
+ Its pictures in `testdata` were made for its tests.
+ 
++## egui-winit
++
++A copy of `crates/egui-winit` of [storytold/egui](https://github.com/storytold/egui) at
++`f5025284445ea19c35f746d96fc0b75468b3f560`, the revision of the other egui crates, with two later commits of that
++repository: `30bd6dd1` and `c4550042`, which send the app an empty paste when the clipboard holds neither text nor a
++picture. It takes the place of the git crate through the `[patch]` tables of the workspace `Cargo.toml`; drop it once
++the revision there has both commits.
++
+ ## Window-stack provenance after the egui 0.37 migration
+ 
+ The checked-in, resolved Cargo graph pins `winit` to storytold/winit
+diff --git a/vendor/egui-winit/Cargo.toml b/vendor/egui-winit/Cargo.toml
+index 14cccbf5e..339a7e1f7 100644
+--- a/vendor/egui-winit/Cargo.toml
++++ b/vendor/egui-winit/Cargo.toml
+@@ -1,6 +1,7 @@
+-# A copy of crates/egui-winit of storytold/egui at f5025284 (Pdfvisor patch 0061), so that a paste of files alone can reach
+-# the app (patch 0062). Update it with the egui rev in the workspace Cargo.toml, and drop it once that rev has 30bd6dd1 and
+-# c4550042. Left out: the clipboard probe example with its dev-dependency, and the changelog.
++# A copy of crates/egui-winit of storytold/egui at f5025284 (Pdfvisor patch 0061), with its commits 30bd6dd1 and c4550042,
++# through which a paste of files alone reaches the app (patch 0062). Update it with the egui rev in the workspace
++# Cargo.toml, and drop it once that rev has the two commits. Left out: the clipboard probe example with its
++# dev-dependency, and the changelog.
+ [package]
+ name = "egui-winit"
+ version = "0.37.0"
+diff --git a/vendor/egui-winit/src/lib.rs b/vendor/egui-winit/src/lib.rs
+index de014b140..4948f180d 100644
+--- a/vendor/egui-winit/src/lib.rs
++++ b/vendor/egui-winit/src/lib.rs
+@@ -1541,6 +1541,9 @@ impl State {
+                     // regular offer (including `InvalidData` from a stale self-source) is a
+                     // failed paste, never a synchronous arboard read on the event path.
+                     self.record_clipboard_failure("regular paste request", &err.to_io_error());
++                    self.egui_input
++                        .events
++                        .extend(regular_paste_failure_event(err.kind()));
+                 }
+             }
+             return;
+@@ -1561,25 +1564,18 @@ impl State {
+             // No winit clipboard means no validated asynchronous transport. Do not substitute a
+             // blocking arboard/data-control read on the Wayland event path.
+             self.clipboard_failures = self.clipboard_failures.wrapping_add(1);
+-            log::warn!("winit Wayland clipboard is unavailable; ignoring paste request");
++            log::warn!("winit Wayland clipboard is unavailable; sending an empty paste");
++            // The app may still paste from its own clipboard: see `regular_paste_event`.
++            self.egui_input
++                .events
++                .push(egui::Event::Paste(String::new()));
+             return;
+         }
+ 
+         // Non-Wayland platforms retain their existing synchronous clipboard behavior.
+-        if let Some(contents) = self.clipboard.get() {
+-            let contents = contents.replace("\r\n", "\n");
+-            if !contents.is_empty() {
+-                self.egui_input.events.push(egui::Event::Paste(contents));
+-            }
+-        } else if let Some(image) = self.clipboard.get_image() {
+-            // No usable text on the clipboard (e.g. an image was copied with
+-            // mspaint/Snipping Tool, which never puts a text representation
+-            // alongside it) — fall back to an image paste rather than doing
+-            // nothing, mirroring `Event::Copy`/`OutputCommand::CopyImage`.
+-            self.egui_input
+-                .events
+-                .push(egui::Event::PasteImage(std::sync::Arc::new(image)));
+-        }
++        let text = self.clipboard.get();
++        let event = regular_paste_event(text, || self.clipboard.get_image());
++        self.egui_input.events.push(event);
+     }
+ 
+     /// Start a non-blocking PRIMARY paste for a middle-click on Wayland.
+@@ -1648,16 +1644,17 @@ impl State {
+         for outcome in outcomes {
+             match outcome {
+                 clipboard_bridge::PasteOutcome::Regular(Ok(text)) => {
+-                    // A present empty text is a successful read. Preserve egui's existing
+-                    // no-op-for-empty paste behavior without treating it as absent content.
++                    // A present empty text is a successful read; it is sent like the synchronous
++                    // path's empty paste, which `TextEdit` ignores.
+                     let text = text.replace("\r\n", "\n");
+-                    if !text.is_empty() {
+-                        self.egui_input.events.push(egui::Event::Paste(text));
+-                    }
++                    self.egui_input.events.push(egui::Event::Paste(text));
+                 }
+                 clipboard_bridge::PasteOutcome::Regular(Err(err)) => {
+                     // No image fallback here: see `begin_regular_clipboard_paste`.
+                     self.record_clipboard_failure("regular paste", &err.to_io_error());
++                    self.egui_input
++                        .events
++                        .extend(regular_paste_failure_event(err.kind()));
+                 }
+                 clipboard_bridge::PasteOutcome::RegularImage(decoded) => {
+                     let clipboard_bridge::DecodedPasteImage {
+@@ -3747,6 +3744,36 @@ fn open_url_in_browser(_url: &str) {
+     }
+ }
+ 
++/// The one event a synchronous regular paste sends: the clipboard text, else its image (e.g. one
++/// copied with mspaint/Snipping Tool, which puts no text alongside it, mirroring
++/// `Event::Copy`/`OutputCommand::CopyImage`), else an empty [`egui::Event::Paste`].
++///
++/// The paste shortcut sends no key press, so without an event the app never learns of it: a file
++/// copied in Explorer (only a file list on the clipboard) left Ctrl+V doing nothing, while the
++/// app could read the files itself. `TextEdit` ignores an empty paste.
++fn regular_paste_event(
++    text: Option<String>,
++    image: impl FnOnce() -> Option<egui::ColorImage>,
++) -> egui::Event {
++    match text {
++        Some(text) => egui::Event::Paste(text.replace("\r\n", "\n")),
++        None => image().map_or_else(
++            || egui::Event::Paste(String::new()),
++            |image| egui::Event::PasteImage(std::sync::Arc::new(image)),
++        ),
++    }
++}
++
++/// The event a failed asynchronous (Wayland) regular paste sends: an empty [`egui::Event::Paste`]
++/// when the clipboard simply holds no text (no offer, only other types such as a copied file
++/// list, or a stale offer of our own), as [`regular_paste_event`] does; nothing when the transfer
++/// itself failed (interrupted by a focus or window change, timed out, busy, …).
++fn regular_paste_failure_event(kind: clipboard_bridge::PasteErrorKind) -> Option<egui::Event> {
++    use clipboard_bridge::PasteErrorKind as K;
++    matches!(kind, K::Absent | K::NotOffered | K::StaleSelfSource)
++        .then(|| egui::Event::Paste(String::new()))
++}
++
+ /// Winit sends special keys (backspace, delete, F1, …) as characters.
+ /// Ignore those.
+ /// We also ignore '\r', '\n', '\t'.
+@@ -5144,6 +5171,38 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_paste_with_neither_text_nor_an_image_still_sends_a_paste() {
++        let event = regular_paste_event(None, || None);
++        assert!(matches!(event, egui::Event::Paste(text) if text.is_empty()));
++    }
++
++    #[test]
++    fn a_wayland_paste_without_text_still_sends_a_paste_but_a_failed_transfer_does_not() {
++        use clipboard_bridge::PasteErrorKind as K;
++        for kind in [K::Absent, K::NotOffered, K::StaleSelfSource] {
++            let event = regular_paste_failure_event(kind);
++            assert!(
++                matches!(&event, Some(egui::Event::Paste(text)) if text.is_empty()),
++                "{kind:?}: {event:?}"
++            );
++        }
++        for kind in [K::Interrupted, K::TimedOut, K::Busy, K::Disconnected] {
++            assert!(regular_paste_failure_event(kind).is_none(), "{kind:?}");
++        }
++    }
++
++    #[test]
++    fn a_paste_prefers_text_then_the_image() {
++        let image = || Some(egui::ColorImage::filled([1, 1], egui::Color32::RED));
++        let text = regular_paste_event(Some("a\r\nb".to_owned()), image);
++        assert!(matches!(text, egui::Event::Paste(text) if text == "a\nb"));
++        assert!(matches!(
++            regular_paste_event(None, image),
++            egui::Event::PasteImage(_)
++        ));
++    }
++
+     #[test]
+     fn destroyed_window_resets_ime_cursor_purpose_and_allow_on_every_platform() {
+         let mut allow_ime = true;

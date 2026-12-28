@@ -17,6 +17,7 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 |---|---|---|
 | https://github.com/storytold/pdfcraft | `1955e5635f37405e001a086eb00f06762d3296a7` (태그 v0.23.2) | 소스를 받아 `patches/` 를 차례로 건 뒤 `-p pdfcraft` 만 빌드한다 |
 | https://github.com/storytold/craft-libs | `9888a585552d872ec94734daf064f96a0a25c41e` | cargo git 의존성. 고치지 않는다. 넷만 `vendor/` 에 사본을 둔다 — `crates/image-codecs`(0007 이 모듈을 뺀다) · `crates/theme`(0014 가 테마 둘을 뺀다) · `crates/pages`(0018 이 사본을 두고 0019 · 0022 가 고친다) · `crates/review`(0032 가 사본을 두고 0033 이 고친다) |
+| https://github.com/storytold/egui | `f5025284445ea19c35f746d96fc0b75468b3f560` | cargo git 의존성(업스트림 그대로). `crates/egui-winit` 하나만 `vendor/` 에 사본을 두고(0061) 같은 저장소의 뒤 커밋 `30bd6dd1` · `c4550042` 를 건다(0062) |
 | https://github.com/storytold/craft-i18n | `866aff71dd63d8369eb100b9c432b5af1400c22a` (업스트림 `craft-i18n.rev`) | `locales/ko` 의 두 파일만 0009 가 `i18n/` 에 옮기고 빠진 번역을 채웠다. 빌드 때 받지 않는다 |
 | https://github.com/storytold/craft-fonts | — | **쓰지 않는다**(`CRAFT_FONTS_DIR` 을 없는 경로로 덮는다). 한글 등은 시스템 글꼴로 그리고, PDF 에 쓸 때도 그 글꼴에서 쓴 글자만 넣는다(0010) |
 
@@ -85,7 +86,10 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 | 0057 | 0048 을 잇는다. CFF 형 한글 글꼴(Pretendard 등)의 조각도 글꼴 프로그램을 읽어, 모양이 비었거나 없는 글자는 다른 글꼴로 쓴다(무작위로 고친 180쪽의 3,315자 가운데 안 보이던 글자 65 → 0) |
 | 0058 | 0051 을 고친다. 글자 인식이 붙여 읽은 낱말 위에 같은 낱말을 한 번 더 적거나, 20pt 이상의 큰 글자 조각을 낱말로 적던 것을 막는다(합성 한글 6쪽에서 겹친 낱말 166 → 0. 양식 칸 이름의 정확도는 그대로) |
 | 0059 | 0056 을 고친다. 저장하던 폴더가 다음 시작 때 없거나(USB · 네트워크 드라이브) 임시 파일을 지울 수 없으면 기록을 남겨 두고, 폴더가 돌아온 뒤 시작할 때 치운다 |
-| 0060 | 0040 을 macOS · Linux 로 잇는다. 파일 관리자에서 복사한 그림 파일을 ⌘V · Ctrl+V 로 붙인다(egui 가 누름을 버리고 뗌만 넘기는 것을 본다). 글자 인식 · 접근성 창의 「현재 쪽」이 다음 쪽을 가리키던 것도 고친다 |
+| 0060 | 글자 인식 · 접근성 창의 「현재 쪽」이 다음 쪽을 가리키던 것을 고친다. 0040 을 macOS · Linux 로 잇는 붙여넣기도 들었지만 듣지 않았다 — 이 egui 판은 V 를 뗀 것도 앱에 넘기지 않는다(CI 의 실제 키 확인에서 드러남). 0062 가 갈음한다 |
+| 0061 | `egui-winit`(창의 입력을 egui 로 넘기는 크레이트)를 `vendor/egui-winit` 사본으로 둔다. 동작은 달라지지 않는다 |
+| 0062 | 파일 관리자에서 복사한 그림 파일을 macOS · Linux 에서도 ⌘V · Ctrl+V 로 붙인다. 클립보드에 글도 그림도 없으면 egui 가 앱에 아무것도 알리지 않던 것을, 빈 붙여넣기를 알리는 egui 의 뒤 커밋 둘로 고친다. Windows 의 키 메시지 보기(0040)와 0060 의 붙여넣기는 필요 없어져 뺀다 |
+| 0063 | 0062 를 Wayland 로 잇는다. 붙여넣기 이벤트로 온 글만 읽고 그 옆의 파일 목록은 보지 않던 것을, 두 번째 연결의 글이 온 글과 같을 때(같은 복사일 때) 거기 있는 파일도 읽게 한다 |
 
 `vendor/os-still` 은 `scripts/native-editor-shared/os-still` 의 사본이다 — 원본을 고치면 다시 복사해 패치를 다시 뽑는다.
 
@@ -197,7 +201,13 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
 - 확인(2026-12-29): MuPDF 로 조각낸 글꼴이 든 쪽을 무작위로 고쳐 글자마다 잉크를 쟀고, 그 가운데 두 파일은 pdf.js 로도 글자를 뽑아 견줬다. 글자 인식은 Windows 11 한국어 엔진과 합성 스캔(줄글 6쪽 · 양식 48장)으로 고치기 전과 견줬다.
   360MB PDF 를 저장하다 강제로 끄고, 폴더가 없을 때와 돌아온 뒤에 디버그 앱을 켜 보았다.
 - 2026-12-29 릴리스 실행 파일(0060 까지)로 Windows 11 에서 본 것: HDR(PQ) AVIF 와 OpenEXR 을 PDF 로 열기, 문서 없는 홈의 명령 검색, 쪽에 글 추가로 이모지(국기 · 하트 · 키캡)와 옛한글 쓰기.
-- 못 본 것: 실물 스캔. macOS · Linux 는 이 PC 에서 engine 크레이트의 교차 컴파일이 `aws-lc-sys` 에서 멈춰, 컴파일과 키로 붙이는 것을 CI(`native-editors.yml` 의 Launch smoke)로만 확인한다.
+- 못 본 것: 실물 스캔. macOS 는 이 PC 에서 교차 컴파일이 되지 않아(engine 크레이트의 `aws-lc-sys`) CI(`native-editors.yml` 의 Launch)로만 확인한다.
+
+## 확인한 것과 못 본 것(0061 ~ 0063)
+
+- 확인(2026-12-29): WSL(Ubuntu 24.04)에서 빌드한 디버그 실행 파일을 화면 없는 X11(Xvfb) · Wayland(sway) · GNOME 의 창 관리자(mutter)에 띄우고, 그림 파일 둘과 글 파일 하나를 클립보드에 둔 뒤 실제 키 Ctrl+V 로 붙여 두 그림이 쪽에 놓이는 것을 봤다
+  (`scripts/native-editor-smoke.mjs` — CI 의 Linux 작업이 같은 것을 X11 과 sway 에서 한다). 0063 을 넣기 전에는 sway 에서 붙지 않았다.
+- 못 본 것: 노틸러스 · Dolphin 같은 파일 관리자에서 사람이 복사해 붙이는 것.
 
 ## 시험이 실패하는 자리(0010 이후)
 
@@ -226,6 +236,7 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
    스크롤 폭을 보이는 쪽으로 잡게 되면 0018 · 0019 · 0022 의 제품 코드를 빼고 시험은 남긴다. 사본의 시험은 이 작업공간에서 컴파일되지 않으므로, 같은
    `[patch]` 표와 Cargo.lock 을 가진 별도 작업공간에 사본을 두고 `cargo test -p craft-pages --features suite` 로 돌린다(221건).
    0032 의 `vendor/craft-review` 도 새 rev 의 `crates/review` 에서 다시 만들고(Cargo.toml 의 작업공간 값을 풀어 적는다) 0033 을 다시 건다.
+   0061 의 `vendor/egui-winit` 은 새 판의 egui rev 에 `30bd6dd1` · `c4550042` 가 있으면 사본과 `[patch]` 두 줄을 지운다. 없으면 그 rev 에서 다시 만든다.
 3. 0009 의 `i18n/locales/ko` 는 새 `craft-i18n.rev` 의 두 파일에서 다시 만들고, 우리가 채운 번역(업스트림에 없는 열쇠)을 옮긴다.
 4. `cargo test -p pdfcraft -p pdfcraft-ui-egui -p pdfcraft-engine -p pdfcraft-redact -p pdfcraft-fonts -p pdfcraft-sign` 이 초록인지 본다.
    운영체제 디코더가 필요한 시험(0013)은 기본으로 무시되므로 `cargo test -p pdfcraft-create -p pdfcraft-automation -- --ignored` 로 따로 돌린다.

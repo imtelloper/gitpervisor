@@ -89490,6 +89490,33 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/src/app/frame.rs
       crates/ui-egui/src/workflows/a11y_ui.rs
       crates/ui-egui/src/workflows/ocr_ui.rs
+  0061-egui-winit-as-a-vendored-copy.patch — egui-winit as a vendored copy
+      Cargo.lock
+      Cargo.toml
+      vendor/egui-winit/Cargo.toml
+      vendor/egui-winit/LICENSE-APACHE
+      vendor/egui-winit/LICENSE-MIT
+      vendor/egui-winit/README.md
+      vendor/egui-winit/src/clipboard.rs
+      vendor/egui-winit/src/clipboard_bridge.rs
+      vendor/egui-winit/src/clipboard_image.rs
+      vendor/egui-winit/src/dropped_file.rs
+      vendor/egui-winit/src/held_keys.rs
+      vendor/egui-winit/src/ime_reset.rs
+      vendor/egui-winit/src/ime_surrounding.rs
+      vendor/egui-winit/src/lib.rs
+      vendor/egui-winit/src/macos_scroll_momentum.rs
+      vendor/egui-winit/src/output_selector.rs
+      vendor/egui-winit/src/safe_area.rs
+      vendor/egui-winit/src/window_settings.rs
+  0062-copied-picture-files-are-pasted-with-the.patch — copied picture files are pasted with the keys on macOS and Linux
+      crates/ui-egui/src/app/clipboard.rs
+      crates/ui-egui/src/app/frame.rs
+      vendor/README.md
+      vendor/egui-winit/Cargo.toml
+      vendor/egui-winit/src/lib.rs
+  0063-copied-picture-files-are-pasted-with-the.patch — copied picture files are pasted with the keys under Wayland
+      crates/ui-egui/src/app/clipboard/wayland.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
@@ -89502,7 +89529,8 @@ Among the crates listed below as "workspace", these come from the patches: craft
 craft-pages and craft-review are copies of the crates of the same craft-libs rev (https://github.com/storytold/craft-libs, rev 9888a585,
 MIT OR Apache-2.0) - the first without modules, the second without its Adwaita and Breeze built-in themes, the third
 with another way of scrolling documents of mixed page sizes, the fourth with more kinds of photos in its signature
-window. os-still is Gitpervisor's own crate.
+window. egui-winit is a copy of the crate of the same egui rev (https://github.com/storytold/egui, rev f5025284, MIT OR
+Apache-2.0) with two later commits of that repository. os-still is Gitpervisor's own crate.
 
 Fonts compiled in: Inter (SIL Open Font License 1.1), the Foxit substitutes for the standard PDF fonts (BSD-3-Clause)
 and egui's defaults (Ubuntu Light, Hack, Noto Emoji, emoji-icon-font, egui-icons). The upstream files below also name
@@ -104587,7 +104615,7 @@ egui-wgpu 0.37.0 — MIT OR Apache-2.0 — https://github.com/storytold/egui@f50
 --- LICENSE-MIT: same text as ecolor 0.37.0: LICENSE-MIT
 
 ==============================================================================
-egui-winit 0.37.0 — MIT OR Apache-2.0 — https://github.com/storytold/egui@f502528
+egui-winit 0.37.0 — MIT OR Apache-2.0 — workspace
 ==============================================================================
 --- LICENSE-APACHE: same text as aes 0.9.3: LICENSE-APACHE
 

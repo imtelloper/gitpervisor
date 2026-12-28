@@ -4,7 +4,7 @@
 //   node scripts/native-editor-smoke.mjs <figvisor|filmvisor|pdfvisor> <실행 파일> <갈무리를 둘 폴더>
 //
 // 앱의 자동화 통로(--control, 127.0.0.1)로 몬다. 견본은 여기서 만든다(macOS 의 HEIC 는 그 Mac 의 sips 가 만든다).
-// Linux 는 화면이 없으면 xvfb-run 아래에서 부른다.
+// Linux 는 화면이 없으면 xvfb-run(X11) 이나 scripts/wayland-headless.sh(Wayland) 아래에서 부른다.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -108,7 +108,8 @@ const data = join(work, "data");
 mkdirSync(data);
 const args = {
   figvisor: ["--fresh", "--control", `${port}`],
-  filmvisor: ["--control", `${port}`, "--control-input-only", "--empty", "--no-recover", "--data-dir", data],
+  // --control-input-only 를 넣으면 운영체제의 키를 버려 붙여넣기를 볼 수 없다.
+  filmvisor: ["--control", `${port}`, "--empty", "--no-recover", "--data-dir", data],
   pdfvisor: ["--control", `${port}`],
 }[editor];
 const app = spawn(exe, args, {
@@ -210,30 +211,51 @@ if (process.platform === "darwin") {
 }
 
 // 파일 관리자에서 복사한 파일을 실제 키로 붙여 본다. 2026-12-27 까지 Figvisor 는 Windows · Linux 에서, Pdfvisor 는 키를 짧게 누르면 안 됐는데
-// 시험은 초록이었다 — 클립보드에 파일이 든 상태와 진짜 키 누름은 여기서만 만난다. Windows 는 가상 컴퓨터에서 봤고 여기서는 건너뛴다.
+// 시험은 초록이었다 — 클립보드에 파일이 든 상태와 진짜 키 누름은 여기서만 만난다. Windows 는 쓰는 사람의 클립보드를 덮으므로 CI 에서만 한다.
+const WAYLAND = process.platform === "linux" && Boolean(process.env.WAYLAND_DISPLAY);
 const COPIED = { magenta: [230, 20, 190], teal: [10, 190, 170] };
 
-/** Finder · 노틸러스가 하는 대로 클립보드에 파일을 둔다. */
+function powershell(script) {
+  const env = { ...process.env };
+  delete env.PSModulePath; // PowerShell 7 아래에서 불리면 그쪽 모듈을 읽다 실패한다
+  execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { env, stdio: "inherit", timeout: 60_000 });
+}
+
+/** 탐색기 · Finder · 노틸러스가 하는 대로 클립보드에 파일을 둔다. */
 function copyFiles(paths) {
-  if (process.platform === "darwin") {
+  if (process.platform === "win32") {
+    powershell(`Set-Clipboard -LiteralPath ${paths.map((path) => `'${path.replaceAll("'", "''")}'`).join(",")}`);
+  } else if (process.platform === "darwin") {
     const urls = paths.map((path) => `$.NSURL.fileURLWithPath(${JSON.stringify(path)})`).join(", ");
     const script = `ObjC.import("AppKit"); const pb = $.NSPasteboard.generalPasteboard; pb.clearContents; pb.writeObjects($([${urls}]));`;
     execFileSync("osascript", ["-l", "JavaScript", "-e", script], { stdio: "inherit" });
   } else {
     const input = paths.map((path) => `${pathToFileURL(path)}\r\n`).join("");
-    execFileSync("xclip", ["-selection", "clipboard", "-t", "text/uri-list"], { input, stdio: ["pipe", "ignore", "inherit"] });
+    // wl-copy 는 노틸러스처럼 같은 내용을 글로도 내놓고, xclip 은 파일 목록만 둔다.
+    const [tool, ...toolArgs] = WAYLAND ? ["wl-copy", "-t", "text/uri-list"] : ["xclip", "-selection", "clipboard", "-t", "text/uri-list"];
+    execFileSync(tool, toolArgs, { input, stdio: ["pipe", "ignore", "inherit"] });
   }
 }
 
 /** 창을 앞에 두고 운영체제의 키로 붙여넣기를 누른다. 앱이 자신을 다시 띄웠을 수 있어 PID 가 아니라 이름으로 찾는다. */
 function pressPaste() {
-  if (process.platform === "darwin") {
+  if (process.platform === "win32") {
+    powershell(`$ErrorActionPreference = 'Stop'
+      Add-Type -AssemblyName Microsoft.VisualBasic, System.Windows.Forms
+      $app = Get-Process | Where-Object { $_.ProcessName -like '${editor}*' -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+      [Microsoft.VisualBasic.Interaction]::AppActivate($app.Id)
+      Start-Sleep 1
+      [System.Windows.Forms.SendKeys]::SendWait('^v')`);
+  } else if (process.platform === "darwin") {
     const script = `tell application "System Events"
       set frontmost of (first process whose name contains "${editor}") to true
       delay 1
       keystroke "v" using command down
     end tell`;
     execFileSync("osascript", ["-e", script], { stdio: "inherit", timeout: 60_000 });
+  } else if (WAYLAND) {
+    // 창 하나뿐이라 그것이 앞에 있다. 자판이 없던 화면이라 앱이 새 자판을 알아볼 때까지 기다렸다 누른다.
+    execFileSync("wtype", ["-s", "1000", "-M", "ctrl", "v", "-m", "ctrl", "-s", "500"], { stdio: "inherit", timeout: 60_000 });
   } else {
     const windows = execFileSync("xdotool", ["search", "--onlyvisible", "--name", "."], { encoding: "utf8" }).trim().split("\n");
     execFileSync("xdotool", ["windowfocus", "--sync", windows.at(-1), "key", "ctrl+v"], { stdio: "inherit", timeout: 60_000 });
@@ -242,7 +264,7 @@ function pressPaste() {
 
 /** 그림 둘과 글 파일 하나를 복사해 붙이면 두 그림이 보여야 한다. */
 async function pasteCopiedFiles() {
-  if (process.platform === "win32") return;
+  if (process.platform === "win32" && !process.env.CI) return;
   const files = Object.entries(COPIED).map(([name, color]) => {
     const path = join(work, `copied ${name}.png`);
     writeFileSync(path, rgbaPng(240, 160, () => [...color, 255]));

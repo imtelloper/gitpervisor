@@ -15,6 +15,7 @@ on:
     paths:
       - scripts/figvisor-native/build.mjs
       - scripts/native-editor-smoke.mjs
+      - scripts/wayland-headless.sh
       - scripts/figvisor-native/license-inventory.mjs
       - scripts/figvisor-native/patches/**
       - .github/actions/figvisor-bin/**
@@ -80,8 +81,9 @@ jobs:
           case "$RUNNER_OS" in
             Linux)
               sudo apt-get update
-              sudo apt-get install -y --no-install-recommends xvfb xclip xdotool libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0 fonts-noto-cjk
-              xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/native-editor-smoke.mjs figvisor "$(ls -d $BIN/figvisor-*)" smoke ;;
+              sudo apt-get install -y --no-install-recommends xvfb xclip xdotool sway wl-clipboard wtype libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0 fonts-noto-cjk
+              xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/native-editor-smoke.mjs figvisor "$(ls -d $BIN/figvisor-*)" smoke
+              bash scripts/wayland-headless.sh node scripts/native-editor-smoke.mjs figvisor "$(ls -d $BIN/figvisor-*)" smoke/wayland ;;
             macOS)
               defaults write -g AppleLanguages -array ko; defaults write -g AppleLocale ko_KR
               node scripts/native-editor-smoke.mjs figvisor "$BIN/figvisor-universal-apple-darwin" smoke ;;
