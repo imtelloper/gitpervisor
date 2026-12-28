@@ -1,5 +1,6 @@
 import { Agents } from "@/components/Agents";
 import { DownloadSection } from "@/components/DownloadSection";
+import { Editors } from "@/components/Editors";
 import { Footer } from "@/components/Footer";
 import { GitLoop } from "@/components/GitLoop";
 import { Hero } from "@/components/Hero";
@@ -28,6 +29,7 @@ export default async function Home() {
         <GitLoop />
         <Remote />
         <Tools />
+        <Editors />
         <DownloadSection release={release} />
       </main>
       <Footer />

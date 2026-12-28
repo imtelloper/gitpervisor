@@ -1,38 +1,8 @@
-import type { StaticImageData } from "next/image";
-
 import { Section, SectionHead } from "@/components/Section";
-import { Shot } from "@/components/Shot";
+import { ShotCard } from "@/components/ShotCard";
 import api from "@/shots/api.webp";
 import database from "@/shots/database.webp";
 import report from "@/shots/report.webp";
-
-const FLUSH = "rounded-tl-xl border-l border-t border-line";
-
-function ShotCard({
-  title,
-  text,
-  src,
-  alt,
-  className,
-  sizes = "(min-width: 1024px) 700px, 640px",
-}: {
-  title: string;
-  text: string;
-  src: StaticImageData;
-  alt: string;
-  className: string;
-  sizes?: string;
-}) {
-  return (
-    <div className="flex flex-col overflow-hidden rounded-2xl border border-line bg-card pl-7 pt-7 sm:pl-8 sm:pt-8">
-      <h3 className="pr-7 font-display text-xl font-semibold tracking-tight text-ink">{title}</h3>
-      <p className="mb-8 mt-2 max-w-2xl pr-7 text-[15px] leading-relaxed text-muted">{text}</p>
-      <div className="mt-auto">
-        <Shot src={src} alt={alt} sizes={sizes} frameClassName={FLUSH} className={className} />
-      </div>
-    </div>
-  );
-}
 
 const MORE = [
   { title: "Code editor", text: "Language servers for 11 language families, quick open, and find in files." },
@@ -40,7 +10,7 @@ const MORE = [
   { title: "Design tool", text: "Figvisor, a modified build of the open-source FigCraft, for screens, prototypes and vectors." },
   { title: "Schema diagrams", text: "Draw an ER diagram or generate one from a live database, then export the SQL." },
   { title: "Images and video", text: "Edit images in layers, trim video, and caption it on your own machine. Video tools use FFmpeg, a separate download." },
-  { title: "PDF and Office files", text: "Annotate PDFs, rearrange their pages, and open Word, Excel and PowerPoint files." },
+  { title: "File viewers", text: "Read PDFs, Word, Excel and PowerPoint files in a tab, and annotate PDFs without leaving the project." },
   { title: "Notes and to-dos", text: "Markdown notes for each project, a daily to-do list, and note links your agents can read." },
   { title: "Resource monitor", text: "Processor, GPU, memory and disk use for every process, plus a map of what fills your drive." },
 ];
