@@ -539,7 +539,8 @@ export async function run({ cdp, report: r }) {
     await toolbar("새로고침");
     const g8 = await poll(
       grid,
-      (g) => !!g.src["c.png"] && g.src["c.png"] !== src0 && g.w["c.png"] > 0,
+      // isThumb 까지 본다 — 새 썸네일이 올 때까지 칸은 유형 아이콘(data URL)을 그려, "주소가 바뀌었다"만으로는 그것을 집는다.
+      (g) => isThumb(g.src["c.png"]) && g.src["c.png"] !== src0 && g.w["c.png"] > 0,
       40,
       250,
     );
