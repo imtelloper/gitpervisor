@@ -518,7 +518,7 @@ pub enum LogonServiceToNetMessage {
     /// `host_secret_key` = 사용자 `host.key` 와 같은 표기(비밀키 32바이트의 base64url) — 같은 호스트 주소로 받는다.
     LogonBootstrap { host_secret_key: Redacted<String>, relay_urls: Vec<String>, peers: Vec<HostPeerRecord> },
     /// `LogonNetToServiceMessage::LogonLaunchAgent` 의 답. `pipe` = net 이 열 두 파이프의 바탕 이름([`logon_agent_pipe_names`]). None = 파이프를 만들지 못했거나 도우미 기동
-    /// 제한(remote-logon-screen §4.2)에 걸렸다.
+    /// 제한(remote-logon-screen §4.2)에 걸렸다. 콘솔이 끝나는 중 · 전환 중이면 답이 [`LOGON_AGENT_HOLD_MAX_MS`] 까지 늦는다.
     LogonAgentPipe {
         number: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -589,7 +589,17 @@ pub enum LogonLeaseRequest {
     Status,
     RevokePeer { viewer_id: String },
     Disable,
+    /// 이 GUI 의 Windows 세션이 끝나는 중이다(로그오프 · 시스템 종료) — 임대를 놓기 직전에 보낸다. 서비스는 그 세션이 콘솔인 동안 새 뷰어
+    /// 세션의 도우미를 띄우지 않고 새 콘솔이 설 때까지 접속을 쥔다(remote-logon-screen §4.3 끝나는 콘솔). 어느 세션인지는 싣지 않는다 —
+    /// 서비스가 파이프 클라이언트의 세션 번호를 직접 읽는다. 받기를 줄이는 쪽으로만 쓰인다.
+    SessionEnding,
 }
+
+/// 끝나는 콘솔에서 서비스가 도우미 기동을 미루는 상한(`LogonLeaseRequest::SessionEnding` 을 받은 때부터). 지나면 그 콘솔에 그대로 띄운다 —
+/// 로그오프가 취소됐으면 세션이 살아 있고, 정말 끝나는 중이면 지금까지의 길(도우미가 걷힌 뒤 `hostHandover`)로 떨어진다. 잰 것은
+/// 로그오프 → 새 로그온 화면 세션 7.4 ~ 12.7초(VM, 종료가 느린 앱 다섯 — remote-logon-screen 부록 D-9 0.96.5 · 0.96.6)다. net 의 답 대기
+/// (`LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS`)가 이 값을 넘게 잡는다.
+pub const LOGON_AGENT_HOLD_MAX_MS: u64 = 60_000;
 
 /// 서비스 → GUI(임대 파이프).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,7 +621,7 @@ pub enum LogonLeaseReply {
         app_version: String,
         receiving: bool,
     },
-    /// `RevokePeer` · `Disable` 을 사본에 적용했다.
+    /// `RevokePeer` · `Disable` 을 사본에 적용했다 · `SessionEnding` 을 적었다.
     Applied,
 }
 
@@ -963,7 +973,7 @@ mod tests {
 
     #[test]
     fn logon_lease_messages_keep_their_json_shape_and_relay_hash_ignores_order() {
-        let requests: [(LogonLeaseRequest, &str); 5] = [
+        let requests: [(LogonLeaseRequest, &str); 6] = [
             (
                 LogonLeaseRequest::Acquire { endpoint_id: Some("EP".into()), logon_peers: vec!["gpv-rv1:AA".into()], relay_urls_hash: "h".into() },
                 r#"{"type":"Acquire","endpointId":"EP","logonPeers":["gpv-rv1:AA"],"relayUrlsHash":"h"}"#,
@@ -972,6 +982,7 @@ mod tests {
             (LogonLeaseRequest::Status, r#"{"type":"Status"}"#),
             (LogonLeaseRequest::RevokePeer { viewer_id: "gpv-rv1:AA".into() }, r#"{"type":"RevokePeer","viewerId":"gpv-rv1:AA"}"#),
             (LogonLeaseRequest::Disable, r#"{"type":"Disable"}"#),
+            (LogonLeaseRequest::SessionEnding, r#"{"type":"SessionEnding"}"#),
         ];
         for (message, expected) in requests {
             assert_eq!(serde_json::to_string(&message).unwrap(), expected);

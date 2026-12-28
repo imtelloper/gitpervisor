@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpv_remote_core::host_address::{decode_viewer_id, validate_relay_urls};
 use gpv_remote_core::host_config_file::{HostConfigFile, HostPeerRecord};
-use gpv_remote_core::local_frame::LogonNetToServiceMessage;
+use gpv_remote_core::local_frame::{LogonNetToServiceMessage, LOGON_AGENT_HOLD_MAX_MS};
 use iroh::SecretKey;
 use tokio::sync::oneshot;
 
@@ -18,9 +18,11 @@ use crate::host_agent_link::{HostAgentLauncher, HostAgentLink};
 use crate::host_control::HostGuiSender;
 use crate::net_endpoint::secret_key_from_text;
 
-/// 도우미를 청한 뒤 서비스가 파이프 이름을 답하기까지`[가정]`. 서비스는 파이프만 만들어 답하고 도우미는 net 이 붙은 뒤에 띄우므로
-/// 답 자체는 빠르다 — 넘기면 그 세션은 캡쳐 실패로 끝난다.
-pub const LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS: u64 = 10_000;
+/// 도우미를 청한 뒤 서비스가 파이프 이름을 답하기까지. 서비스는 파이프만 만들어 답하고 도우미는 net 이 붙은 뒤에 띄우므로 답 자체는
+/// 빠르다 — 다만 콘솔이 끝나는 중(로그오프) · 전환 중이면 서비스가 새 콘솔이 설 때까지 답을 미룬다(remote-logon-screen §4.3 끝나는 콘솔).
+/// 그 상한에 여유 10초`[가정]`를 더했다 — 넘기면 그 세션은 캡쳐 실패로 끝난다. 기다리는 동안에도 세션은 서비스의 끝내기 · 뷰어의
+/// 떠남으로 곧바로 끝난다(`host_session` 의 `agent_link_or_session_end`).
+pub const LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS: u64 = LOGON_AGENT_HOLD_MAX_MS + 10_000;
 const LOGON_AGENT_PIPE_PREFIX: &str = r"\\.\pipe\";
 
 /// 시작 프레임을 메모리 상태로 옮긴다. 받기는 켜진 채로 시작한다(서비스가 net 을 띄웠다 = 받을 때다). 유휴 끊김은 끈다 — 사용자의
@@ -81,21 +83,31 @@ impl HostLogonAgentPipes {
     }
 }
 
+struct ForgetLogonAgentRequest<'a> {
+    pipes: &'a HostLogonAgentPipes,
+    number: u32,
+}
+
+impl Drop for ForgetLogonAgentRequest<'_> {
+    fn drop(&mut self) {
+        self.pipes.forget(self.number);
+    }
+}
+
 /// 세션마다 서비스에 도우미를 청하고, 답으로 온 파이프에 붙는다. 링크의 `child` 는 None — 도우미 수명은 서비스가 쥔다.
 pub fn logon_service_agent_launcher(service: HostGuiSender, pipes: HostLogonAgentPipes) -> HostAgentLauncher {
     Arc::new(move || {
         let (service, pipes) = (service.clone(), pipes.clone());
         Box::pin(async move {
             let (number, reply) = pipes.ask();
+            // 답을 받지 못하고 끝나는 길(기한 · 기다리는 사이 세션이 끝나 이 future 가 버려짐)에서 대기표를 지운다 — 답을 받았으면 이미 없다
+            let _waiting = ForgetLogonAgentRequest { pipes: &pipes, number };
             service.send_to_logon_service(LogonNetToServiceMessage::LogonLaunchAgent { number });
             let pipe = match tokio::time::timeout(Duration::from_millis(LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS), reply).await {
                 Ok(Ok(Some(pipe))) => pipe,
                 Ok(Ok(None)) => return Err(io::Error::other(format!("the logon service did not start agent {number}"))),
                 Ok(Err(_)) => return Err(io::Error::other(format!("the logon service link closed before agent {number} was answered"))),
-                Err(_) => {
-                    pipes.forget(number);
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, format!("the logon service did not answer agent request {number} within {LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS}ms")));
-                }
+                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, format!("the logon service did not answer agent request {number} within {LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS}ms"))),
             };
             if !logon_agent_pipe_name_is_a_pipe(&pipe) {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the logon service answered agent request {number} with {pipe}, which is not a pipe name")));
@@ -180,5 +192,20 @@ mod tests {
         pipes.forget(third);
         pipes.answer(third, Some(r"\\.\pipe\late".into()));
         assert!(third_reply.await.is_err());
+    }
+
+    /// 서비스가 답을 미루는 동안 세션이 끝나면(서비스가 끝냄 · 뷰어가 떠남) 세션은 런처의 future 를 버린다 — 그때 대기표가 남지 않아야 한다.
+    /// 남으면 버려진 요청마다 net 수명 동안 쌓인다.
+    #[tokio::test]
+    async fn an_abandoned_agent_request_leaves_no_waiter_behind() {
+        let pipes = HostLogonAgentPipes::default();
+        let waiting = |pipes: &HostLogonAgentPipes| pipes.inner.lock().unwrap_or_else(|e| e.into_inner()).waiting.len();
+        let launcher = logon_service_agent_launcher(HostGuiSender::detached(), pipes.clone());
+        let mut launch = launcher();
+        // 요청이 나가고 답을 기다리는 데까지 돌린다
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut launch).await.is_err());
+        assert_eq!(waiting(&pipes), 1);
+        drop(launch);
+        assert_eq!(waiting(&pipes), 0);
     }
 }

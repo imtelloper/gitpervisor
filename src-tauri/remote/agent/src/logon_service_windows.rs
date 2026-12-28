@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpv_remote_core::host_control_messages::{GuiToHostNetMessage, HostControlRequest, HostNetToGuiMessage, RemoteApprovalDecision, RemoteAuditEntry};
 use gpv_remote_core::local_frame::{
     check_local_version, decode_local_json_body, encode_local_json_frame, encode_local_version_frame, logon_agent_pipe_names, logon_relay_urls_hash, LogonAgentPipeNames,
-    LogonLeaseReply, LogonLeaseRequest, LogonNetToServiceMessage, LogonServiceToNetMessage, LOGON_LEASE_PIPE_NAME, LOGON_SERVICE_NAME,
+    LogonLeaseReply, LogonLeaseRequest, LogonNetToServiceMessage, LogonServiceToNetMessage, LOGON_AGENT_HOLD_MAX_MS, LOGON_LEASE_PIPE_NAME, LOGON_SERVICE_NAME,
 };
 use gpv_remote_core::redacted::Redacted;
 use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR, WAIT_OBJECT_0};
@@ -43,8 +43,8 @@ use crate::logon_revoke_reconcile::{
 };
 use gpv_remote_core::logon_revoke_request::{parse_logon_revoke_request, LogonRevokeRequest};
 use crate::logon_service_decision::{
-    classify_logon_console_user, decide_logon_service, logon_console_lock_method, logon_service_startup_actions, LogonConsoleLockMethod, LogonConsoleUser, LogonHandoverOutcome, LogonLeaseState,
-    LogonServiceAction, LogonServiceByeReason, LogonServiceObservation, LogonServicePhase, LogonStoreState,
+    classify_logon_console_user, decide_logon_service, logon_agent_launch_waits, logon_console_lock_method, logon_held_agent_may_start, logon_owner_confirmed_reaches_net,
+    logon_service_startup_actions, LogonConsoleLockMethod, LogonConsoleUser, LogonEndingConsole, LogonHandoverOutcome, LogonLeaseState, LogonServiceAction, LogonServiceByeReason, LogonServiceObservation, LogonServicePhase, LogonStoreState,
 };
 use crate::logon_service_plan::{
     encode_logon_handover_file, encode_logon_sas_policy_file, logon_agent_pipe_name, logon_bye_reason_on_wire, logon_secure_attention_refusal, logon_host_key_text, logon_lease_pipe_sddl, logon_net_audit_line, logon_service_audit_line,
@@ -53,7 +53,7 @@ use crate::logon_service_plan::{
 };
 use gpv_remote_core::logon_store_config::{encode_logon_store_config, logon_store_paths, parse_logon_store_config, LogonStoreConfig, LogonStorePaths};
 use crate::logon_service_win32::{
-    active_console_session, append_logon_store_log_line, create_logon_pipe_server, disconnect_logon_pipe_client, disconnect_session, launch_user_app_in_session,
+    active_console_session, append_logon_store_log_line, create_logon_pipe_server, disconnect_logon_pipe_client, disconnect_session, launch_user_app_in_session, logon_pipe_client_session,
     observe_logon_store_directory, poke_logon_pipe, read_checked_logon_store_file, read_logon_json_frame, replace_logon_store_file, session_is_locked, session_user_token,
     spawn_logon_child, spawn_logon_net, terminate_stale_logon_children, token_user_sid, wait_for_logon_pipe_client, LogonEventLog, LogonPipeIo,
 };
@@ -78,7 +78,7 @@ const LOGON_NET_STOP_WAIT_MS: u32 = 5_000;
 const LOGON_NET_EOF_WAIT_AFTER_BYE_MS: u32 = 2_000;
 /// 정지 처리 때 도우미가 정리(눌린 키 해제 · 잠금)를 끝내기를 기다리는 상한`[가정]`(§4.1).
 const LOGON_CHILD_STOP_WAIT_MS: u32 = 5_000;
-/// net 이 파이프 이름을 받은 뒤 붙기까지 — net 쪽 기한(`LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS` 10초)과 같다.
+/// net 이 파이프 이름을 받은 뒤 붙기까지 — net 은 이름을 받으면 곧바로 연다.
 const LOGON_AGENT_PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 도우미가 `LockWorkStation` 으로 잠갔어야 할 시간 — 지나도 풀려 있으면 서비스가 `WTSDisconnectSession`(§4.5 잠금 방법).
 const LOGON_HELPER_LOCK_GRACE: Duration = Duration::from_secs(6);
@@ -92,7 +92,8 @@ enum LogonServiceEvent {
     Recheck,
     ReloadStore,
     Stop,
-    LeaseConnected,
+    /// `client_session` = 붙은 GUI 의 Windows 세션 번호(못 읽었으면 그 까닭).
+    LeaseConnected { client_session: Result<u32, String> },
     LeaseRequest { request: LogonLeaseRequest, reply: Sender<LogonLeaseReply> },
     LeaseDisconnected,
     NetToGui(HostNetToGuiMessage),
@@ -306,6 +307,12 @@ struct LogonServiceRuntime {
     relay_mismatch: bool,
     lease_pipe_owner: Option<String>,
     lease_connected: bool,
+    /// 임대 파이프에 붙은 GUI 의 Windows 세션 번호 — 그 GUI 가 `SessionEnding` 을 보내면 이 번호를 끝나는 콘솔로 적는다.
+    lease_client_session: Option<u32>,
+    /// 끝나는 콘솔(§4.3) — 콘솔이 다른 번호로 넘어가거나 기한이 지나면 지운다.
+    ending_console: Option<LogonEndingConsole>,
+    /// net 이 청했지만 아직 띄우지 않은 도우미의 요청 번호([`logon_agent_launch_waits`]). 그 뷰어 세션이 끝나거나 net 이 내려가면 지운다.
+    held_agent_request: Option<u32>,
     lease: LogonLeaseState,
     pending_lease_reply: Option<Sender<LogonLeaseReply>>,
     net: Option<LogonRunningNet>,
@@ -362,6 +369,9 @@ impl LogonServiceRuntime {
             relay_mismatch: false,
             lease_pipe_owner: None,
             lease_connected: false,
+            lease_client_session: None,
+            ending_console: None,
+            held_agent_request: None,
             lease: LogonLeaseState::Free,
             pending_lease_reply: None,
             net: None,
@@ -430,6 +440,7 @@ impl LogonServiceRuntime {
             }
             self.check_pending_lock();
             self.decide_and_execute();
+            self.launch_held_logon_child();
             if self.stopping && self.net.is_none() {
                 break;
             }
@@ -446,9 +457,20 @@ impl LogonServiceRuntime {
                 self.stopping = true;
                 report_logon_service_status(SERVICE_STOP_PENDING, LOGON_SERVICE_STOP_WAIT_HINT_MS, NO_ERROR, 0);
             }
-            LogonServiceEvent::LeaseConnected => self.lease_connected = true,
+            LogonServiceEvent::LeaseConnected { client_session } => {
+                self.lease_connected = true;
+                self.lease_client_session = match client_session {
+                    Ok(session) => Some(session),
+                    Err(error) => {
+                        // 임대는 그대로 준다 — 잃는 것은 이 GUI 의 "세션이 끝난다" 알림뿐이다(끝나는 콘솔에 도우미를 띄우던 예전 길로 간다)
+                        self.log.line(&format!("lease client: {error}"));
+                        None
+                    }
+                };
+            }
             LogonServiceEvent::LeaseDisconnected => {
                 self.lease_connected = false;
+                self.lease_client_session = None;
                 self.lease = LogonLeaseState::Free;
                 self.pending_lease_reply = None;
             }
@@ -568,6 +590,7 @@ impl LogonServiceRuntime {
             net_running: self.net.is_some(),
             viewer_session_active: self.viewer_session_active,
             logon_agent_session: self.logon_agent_session,
+            agent_launch_held: self.held_agent_request.is_some(),
             locked_owner_session_receivable: true,
             now_ms: self.now_ms(),
         }
@@ -575,6 +598,12 @@ impl LogonServiceRuntime {
 
     fn decide_and_execute(&mut self) {
         let observation = self.observe();
+        if let (Some(ending), Some(console_session)) = (self.ending_console, observation.console_session) {
+            // 콘솔이 넘어갔다 = 그 세션의 로그오프가 끝났다. 번호는 다시 쓰일 수 있어 표시를 남겨 두지 않는다
+            if console_session != ending.session {
+                self.ending_console = None;
+            }
+        }
         let previous = self.phase;
         let decision = decide_logon_service(previous, &observation);
         for action in decision.actions {
@@ -613,7 +642,9 @@ impl LogonServiceRuntime {
             if let Some(console_session) = console_session {
                 self.log.audit(LogonServiceAuditEvent::OwnerConfirmed { console_session });
             }
-            self.write_to_net(encode_local_json_frame(&LogonServiceToNetMessage::LogonUserDesktopReached));
+            if logon_owner_confirmed_reaches_net(self.held_agent_request.is_some()) {
+                self.write_to_net(encode_local_json_frame(&LogonServiceToNetMessage::LogonUserDesktopReached));
+            }
         }
     }
 
@@ -920,6 +951,16 @@ impl LogonServiceRuntime {
                 }
                 LogonLeaseReply::Applied
             }
+            LogonLeaseRequest::SessionEnding => {
+                match self.lease_client_session {
+                    Some(session) => {
+                        self.ending_console = Some(LogonEndingConsole { session, until_ms: self.now_ms() + LOGON_AGENT_HOLD_MAX_MS });
+                        self.log.line(&format!("session {session} is ending (its owner app said so) — agents for it are held until the console moves on, for up to {LOGON_AGENT_HOLD_MAX_MS} ms"));
+                    }
+                    None => self.log.line("the lease client said its session is ending, but its session number is unknown — agents are not held"),
+                }
+                LogonLeaseReply::Applied
+            }
         };
         if reply.send(immediate).is_err() {
             self.log.line("lease client left before its reply");
@@ -966,6 +1007,7 @@ impl LogonServiceRuntime {
         self.net = Some(LogonRunningNet { process: spawned.process, process_id, stdin: spawned.stdin, started_at: Instant::now(), agent_launches: LogonAgentLaunchLimiter::default(), next_request_id: 1 });
         self.viewer_session_active = false;
         self.logon_agent_session = None;
+        self.held_agent_request = None;
         self.last_bye_reason = None;
         let version = encode_local_version_frame(&self.app_version).map_err(|e| e.to_string());
         let bootstrap = LogonServiceToNetMessage::LogonBootstrap { host_secret_key: Redacted::new(host_key), relay_urls: config.relay_urls.clone(), peers: config.peers.clone() };
@@ -1009,6 +1051,7 @@ impl LogonServiceRuntime {
         self.net_restarts.note_exit(lived, now);
         self.viewer_session_active = false;
         self.logon_agent_session = None;
+        self.held_agent_request = None;
         let reason = self.last_bye_reason.take().map(|reason| match reason {
             LogonServiceByeReason::HostHandover => "hostHandover",
             LogonServiceByeReason::ConsoleUserChanged => "consoleUserChanged",
@@ -1040,6 +1083,10 @@ impl LogonServiceRuntime {
         if active && !self.viewer_session_active {
             self.logon_agent_session = None;
         }
+        if !active {
+            // 쥐고 있던 요청의 세션이 끝났다(뷰어가 떠났다) — net 은 그 답을 더 기다리지 않는다
+            self.held_agent_request = None;
+        }
         self.viewer_session_active = active;
     }
 
@@ -1047,10 +1094,36 @@ impl LogonServiceRuntime {
         match message {
             LogonNetToServiceMessage::LogonAuditLine { entry } => self.log.net_audit(&entry),
             LogonNetToServiceMessage::LogonLaunchAgent { number } => {
-                let pipe = self.prepare_logon_child(number);
-                self.write_to_net(encode_local_json_frame(&LogonServiceToNetMessage::LogonAgentPipe { number, pipe }));
+                let launch_console = self.phase_console_session();
+                if logon_agent_launch_waits(launch_console, self.ending_console, self.now_ms()) {
+                    // 답을 미룬다 — 주 루프가 판정마다 다시 본다(`launch_held_logon_child`). 실기에서 쥔 시간을 이 줄과 "held agent" 줄의 차로 잰다
+                    self.log.line(&format!("agent {number} is held: console session {launch_console:?} is ending or changing"));
+                    if let Some(previous) = self.held_agent_request.replace(number) {
+                        self.log.line(&format!("agent {previous} was still held when agent {number} was asked for"));
+                    }
+                } else {
+                    self.answer_logon_agent_request(number);
+                }
             }
         }
+    }
+
+    fn answer_logon_agent_request(&mut self, number: u32) {
+        let pipe = self.prepare_logon_child(number);
+        self.write_to_net(encode_local_json_frame(&LogonServiceToNetMessage::LogonAgentPipe { number, pipe }));
+    }
+
+    /// 쥐고 있던 도우미 요청을 띄울 수 있게 됐으면(새 콘솔이 섰다 · 기한이 지났다) 띄운다. 판정 뒤에 부른다 — 판정이 콘솔 번호 바뀜을 먼저
+    /// 받아들여야 새 번호에 띄운다.
+    fn launch_held_logon_child(&mut self) {
+        let Some(number) = self.held_agent_request else { return };
+        let launch_console = self.phase_console_session();
+        if !logon_held_agent_may_start(self.phase) || logon_agent_launch_waits(launch_console, self.ending_console, self.now_ms()) {
+            return;
+        }
+        self.held_agent_request = None;
+        self.log.line(&format!("held agent {number} starts on console session {launch_console:?}"));
+        self.answer_logon_agent_request(number);
     }
 
     /// 도우미 파이프를 만들고 연결 대기 · 기동은 뒤 스레드에 맡긴다(§4.1 ②ⓑ~ⓕ). 돌려주는 것 = net 에 답할 파이프 이름.
@@ -1280,7 +1353,8 @@ fn serve_logon_lease_client(io: &mut LogonPipeIo, app_version: &str, events: &Se
     io.write_all(&encode_local_version_frame(app_version).map_err(invalid)?)?;
     let Some(first) = read_logon_json_frame(io, LOGON_LEASE_FRAME_MAX_BYTES)? else { return Ok(()) };
     check_local_version(&first, app_version).map_err(invalid)?;
-    if events.send(LogonServiceEvent::LeaseConnected).is_err() {
+    let client_session = logon_pipe_client_session(io.0, LOGON_LEASE_PIPE_NAME).map_err(|error| error.to_string());
+    if events.send(LogonServiceEvent::LeaseConnected { client_session }).is_err() {
         return Ok(());
     }
     while let Some(body) = read_logon_json_frame(io, LOGON_LEASE_FRAME_MAX_BYTES)? {

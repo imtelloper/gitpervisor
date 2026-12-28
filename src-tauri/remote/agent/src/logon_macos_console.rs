@@ -90,6 +90,7 @@ mod tests {
             net_running,
             viewer_session_active,
             logon_agent_session: None,
+            agent_launch_held: false,
             locked_owner_session_receivable: MACOS_LOCKED_OWNER_SESSION_RECEIVABLE,
             now_ms: T0,
         }

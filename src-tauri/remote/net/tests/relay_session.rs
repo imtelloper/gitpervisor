@@ -3316,12 +3316,27 @@ struct LogonSessionUp {
     _dir: ScratchDir,
 }
 
+/// 로그온 net 에 허용 기기 하나가 들어와 net 이 서비스에 도우미를 청한 데까지 — 서비스는 아직 답하지 않았다(뷰어는 `Granted` 만 받았다).
+#[cfg(windows)]
+struct LogonAgentAsked {
+    service: LogonService,
+    viewer: ViewerGui,
+    viewer_id: String,
+    number: u32,
+    label: String,
+    relay: TestRelay,
+    dir: ScratchDir,
+}
+
 #[cfg(windows)]
 async fn logon_session_up(label: &str, displays: bool) -> LogonSessionUp {
+    logon_agent_answered(logon_agent_asked(label).await, displays).await
+}
+
+#[cfg(windows)]
+async fn logon_agent_asked(label: &str) -> LogonAgentAsked {
     use gpv_remote_core::host_config_file::HostPeerRecord;
     use gpv_remote_core::host_control_messages::RemoteHostPeer;
-    use gpv_remote_core::local_frame::{logon_agent_pipe_names, LogonServiceToNetMessage};
-    use tokio::net::windows::named_pipe::ServerOptions;
 
     let dir = ScratchDir::new(label);
     let relay = TestRelay::start().await;
@@ -3353,6 +3368,16 @@ async fn logon_session_up(label: &str, displays: bool) -> LogonSessionUp {
     assert!(viewer.next_state().await == RemoteViewerLinkState::AwaitingApproval);
     let number = within("the logon net to ask for an agent", service.agent_request()).await;
     assert_eq!(number, 1);
+    LogonAgentAsked { service, viewer, viewer_id, number, label: label.to_string(), relay, dir }
+}
+
+/// 서비스가 도우미 요청에 답한다 — 방향마다 만든 파이프에 가짜 도우미가 붙고 세션이 선다.
+#[cfg(windows)]
+async fn logon_agent_answered(asked: LogonAgentAsked, displays: bool) -> LogonSessionUp {
+    use gpv_remote_core::local_frame::{logon_agent_pipe_names, LogonServiceToNetMessage};
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let LogonAgentAsked { mut service, mut viewer, viewer_id, number, label, relay, dir } = asked;
     // 테스트끼리 같은 프로세스에서 돈다 — 이름에 label 을 넣어 첫 인스턴스 생성이 겹치지 않게
     let pipe_name = format!(r"\\.\pipe\gpv-rnet-it-{label}-agent-{}-{number}", std::process::id());
     // 서비스처럼 방향마다 파이프 하나 — 도우미 stdin 은 to_agent, stdout 은 from_agent
@@ -3485,6 +3510,75 @@ async fn a_logon_mode_session_waiting_for_the_handover_ends_at_once_when_the_vie
     }
     assert!(left_at.elapsed() < Duration::from_millis(5_000), "{:?}", left_at.elapsed());
     assert!(service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::ViewerLeft, .. })), "{:?}", service.audit);
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostShutdown }).await;
+    let (exit_code, _) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+}
+
+/// 끝나는 콘솔(remote-logon-screen §4.3): 서비스는 로그오프 중인 세션에 도우미를 띄우지 않고 새 로그온 화면이 설 때까지 답을 미룬다.
+/// 그동안 뷰어는 붙은 채 기다리고(끝나지 않는다), 답이 오면 세션이 그대로 선다. 옛 답 기한(10초)을 넘겨 답해 그 기한이 되살아나면 잡는다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_waits_for_an_agent_the_service_holds_back() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let mut asked = logon_agent_asked("logon-agent-held").await;
+    let held_until = tokio::time::Instant::now() + Duration::from_millis(11_000);
+    // 쥐고 있는 동안 net 은 세션을 끝내지 않고 받기도 이어 간다
+    while tokio::time::Instant::now() < held_until {
+        assert!(matches!(asked.service.request(HostControlRequest::Status).await, Ok(HostControlReply::Status { status }) if status.listening && status.session.is_some()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(!asked.service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { .. })), "{:?}", asked.service.audit);
+
+    // 새 콘솔이 섰다 — 서비스가 답하고, 세션은 처음부터 거기서 선 것처럼 이어진다(logon_agent_answered 가 Connected 까지 잰다)
+    let LogonSessionUp { mut service, mut viewer, mut agent, _relay, _dir, .. } = logon_agent_answered(asked, true).await;
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostShutdown }).await;
+    assert_eq!(agent.next().await, Some(NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::HostShutdown }));
+    agent.send(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::HostShutdown }).await;
+    assert!(viewer.disconnect_reason().await == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostShutdown });
+    let (exit_code, _) = service.exit_code().await;
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+}
+
+/// 도우미를 기다리는 세션도 서비스가 끝내면 곧바로 그 사유로 끝난다 — 기다림이 끝나기를 기다리면 멈추는 서비스(시스템 종료)가 net 을
+/// 제때 내리지 못하고, 뷰어는 사유 없이 끊긴다. 따라가는 뷰어는 이 `hostShutdown` 을 공백으로 읽고 다시 건다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_waiting_for_its_agent_ends_at_once_when_the_service_ends_it() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonAgentAsked { mut service, mut viewer, .. } = logon_agent_asked("logon-agent-held-stop").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ended_at = std::time::Instant::now();
+    service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostShutdown }).await;
+    let reason = viewer.disconnect_reason().await;
+    assert!(reason == RemoteViewerDisconnectReason::Bye { reason: RemoteSessionEndReason::HostShutdown }, "{reason:?}");
+    let (exit_code, audit) = service.exit_code().await;
+    assert!(ended_at.elapsed() < Duration::from_millis(5_000), "{:?}", ended_at.elapsed());
+    assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
+    assert!(audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::HostShutdown, .. })), "{audit:?}");
+}
+
+/// 도우미를 기다리는 동안 뷰어가 떠나면 곧바로 끝난다 — 쥔 채 남으면 그 뷰어의 다음 접속(따라가는 묶음의 다음 시도)이 Busy 로 거절된다.
+/// 늦게 온 서비스의 답은 받을 세션이 없어 버려지고, net 은 다음 접속을 받는다.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_mode_session_waiting_for_its_agent_ends_at_once_when_the_viewer_leaves() {
+    use gpv_remote_core::local_frame::LogonServiceToNetMessage;
+
+    let LogonAgentAsked { mut service, mut viewer, number, .. } = logon_agent_asked("logon-agent-held-left").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let left_at = std::time::Instant::now();
+    viewer.send(GuiToViewerNetMessage::Stop).await;
+    while !service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { .. })) {
+        service.pump().await.expect("logon net closed its link");
+    }
+    assert!(left_at.elapsed() < Duration::from_millis(5_000), "{:?}", left_at.elapsed());
+    assert!(service.audit.iter().any(|event| matches!(event, RemoteAuditEvent::SessionEnded { reason: RemoteSessionEndReason::ViewerLeft, .. })), "{:?}", service.audit);
+    // 서비스가 뒤늦게 답해도(없는 파이프 이름) net 은 그것을 열지 않고 받기를 이어 간다
+    service.send(&LogonServiceToNetMessage::LogonAgentPipe { number, pipe: Some(r"\\.\pipe\gpv-rnet-it-logon-agent-held-left-late".into()) }).await;
+    assert!(matches!(service.request(HostControlRequest::Status).await, Ok(HostControlReply::Status { status }) if status.listening && status.session.is_none()));
     service.send(&LogonServiceToNetMessage::LogonStopReceiving { reason: RemoteSessionEndReason::HostShutdown }).await;
     let (exit_code, _) = service.exit_code().await;
     assert_eq!(exit_code, REMOTE_NET_EXIT_OK);
