@@ -309,7 +309,8 @@ struct LogonServiceRuntime {
     lease_connected: bool,
     /// 임대 파이프에 붙은 GUI 의 Windows 세션 번호 — 그 GUI 가 `SessionEnding` 을 보내면 이 번호를 끝나는 콘솔로 적는다.
     lease_client_session: Option<u32>,
-    /// 끝나는 콘솔(§4.3) — 콘솔이 다른 번호로 넘어가거나 기한이 지나면 지운다.
+    /// 끝나는 콘솔(§4.3) — 콘솔이 다른 번호로 넘어가거나 주인 앱이 임대를 다시 쥐면(로그오프가 취소됐다) 지운다. 기한이 지나도 남긴다:
+    /// 판정이 "끝난다고 했지만 기한을 넘긴 콘솔"을 표시 없는 콘솔과 가른다.
     ending_console: Option<LogonEndingConsole>,
     /// net 이 청했지만 아직 띄우지 않은 도우미의 요청 번호([`logon_agent_launch_waits`]). 그 뷰어 세션이 끝나거나 net 이 내려가면 지운다.
     held_agent_request: Option<u32>,
@@ -462,7 +463,8 @@ impl LogonServiceRuntime {
                 self.lease_client_session = match client_session {
                     Ok(session) => Some(session),
                     Err(error) => {
-                        // 임대는 그대로 준다 — 잃는 것은 이 GUI 의 "세션이 끝난다" 알림뿐이다(끝나는 콘솔에 도우미를 띄우던 예전 길로 간다)
+                        // 임대는 그대로 준다 — 잃는 것은 이 GUI 의 "세션이 끝난다" 알림뿐이다(끝나는 콘솔에 도우미를 띄우고, 직접 로그온한
+                        // 세션이면 사용자가 사라진 뒤에야 받기를 시작하던 예전 길로 간다)
                         self.log.line(&format!("lease client: {error}"));
                         None
                     }
@@ -580,6 +582,12 @@ impl LogonServiceRuntime {
             };
             self.log.audit(LogonServiceAuditEvent::ConsoleUserJudged { console_session, judgement });
         }
+        if let (Some(ending), Some(console_session)) = (self.ending_console, console_session) {
+            // 콘솔이 넘어갔다 = 그 세션의 로그오프가 끝났다. 번호는 다시 쓰일 수 있어 표시를 남겨 두지 않는다
+            if console_session != ending.session {
+                self.ending_console = None;
+            }
+        }
         LogonServiceObservation {
             store: if self.relay_mismatch { LogonStoreState::Rejected } else { self.store_state },
             lease_pipe_ready: self.lease_pipe_owner.is_some(),
@@ -591,6 +599,7 @@ impl LogonServiceRuntime {
             viewer_session_active: self.viewer_session_active,
             logon_agent_session: self.logon_agent_session,
             agent_launch_held: self.held_agent_request.is_some(),
+            ending_console: self.ending_console,
             locked_owner_session_receivable: true,
             now_ms: self.now_ms(),
         }
@@ -598,12 +607,6 @@ impl LogonServiceRuntime {
 
     fn decide_and_execute(&mut self) {
         let observation = self.observe();
-        if let (Some(ending), Some(console_session)) = (self.ending_console, observation.console_session) {
-            // 콘솔이 넘어갔다 = 그 세션의 로그오프가 끝났다. 번호는 다시 쓰일 수 있어 표시를 남겨 두지 않는다
-            if console_session != ending.session {
-                self.ending_console = None;
-            }
-        }
         let previous = self.phase;
         let decision = decide_logon_service(previous, &observation);
         for action in decision.actions {
@@ -689,6 +692,8 @@ impl LogonServiceRuntime {
             LogonServiceAction::DeleteHandoverFile => remove_store_file_logged(&self.paths.handover, &self.log),
             LogonServiceAction::GrantLease { lock_on_session_end, lock_if_no_session_within_ms } => {
                 self.lease = LogonLeaseState::Held;
+                // 주인 앱이 돌아왔다 — 끝난다던 세션이 살아 있다(로그오프 취소). 다음 로그오프는 그 앱이 다시 알린다
+                self.ending_console = None;
                 self.log.audit(LogonServiceAuditEvent::LeaseGranted { lock_on_session_end });
                 match self.pending_lease_reply.take() {
                     Some(reply) => {
@@ -955,7 +960,7 @@ impl LogonServiceRuntime {
                 match self.lease_client_session {
                     Some(session) => {
                         self.ending_console = Some(LogonEndingConsole { session, until_ms: self.now_ms() + LOGON_AGENT_HOLD_MAX_MS });
-                        self.log.line(&format!("session {session} is ending (its owner app said so) — agents for it are held until the console moves on, for up to {LOGON_AGENT_HOLD_MAX_MS} ms"));
+                        self.log.line(&format!("session {session} is ending (its owner app said so) — it is received even while its owner is still unlocked, and agents for it are held until the console moves on, for up to {LOGON_AGENT_HOLD_MAX_MS} ms"));
                     }
                     None => self.log.line("the lease client said its session is ending, but its session number is unknown — agents are not held"),
                 }
@@ -1095,7 +1100,7 @@ impl LogonServiceRuntime {
             LogonNetToServiceMessage::LogonAuditLine { entry } => self.log.net_audit(&entry),
             LogonNetToServiceMessage::LogonLaunchAgent { number } => {
                 let launch_console = self.phase_console_session();
-                if logon_agent_launch_waits(launch_console, self.ending_console, self.now_ms()) {
+                if !self.logon_agent_may_start_now() || logon_agent_launch_waits(launch_console, self.ending_console, self.now_ms()) {
                     // 답을 미룬다 — 주 루프가 판정마다 다시 본다(`launch_held_logon_child`). 실기에서 쥔 시간을 이 줄과 "held agent" 줄의 차로 잰다
                     self.log.line(&format!("agent {number} is held: console session {launch_console:?} is ending or changing"));
                     if let Some(previous) = self.held_agent_request.replace(number) {
@@ -1108,6 +1113,11 @@ impl LogonServiceRuntime {
         }
     }
 
+    /// 마지막 판정이 본 콘솔이 도우미가 떠도 되는 화면인가([`logon_held_agent_may_start`]). 아직 판정한 적이 없으면 띄우지 않는다.
+    fn logon_agent_may_start_now(&self) -> bool {
+        self.last_console_judgement.is_some_and(|(_, console_user)| logon_held_agent_may_start(self.phase, console_user))
+    }
+
     fn answer_logon_agent_request(&mut self, number: u32) {
         let pipe = self.prepare_logon_child(number);
         self.write_to_net(encode_local_json_frame(&LogonServiceToNetMessage::LogonAgentPipe { number, pipe }));
@@ -1118,7 +1128,7 @@ impl LogonServiceRuntime {
     fn launch_held_logon_child(&mut self) {
         let Some(number) = self.held_agent_request else { return };
         let launch_console = self.phase_console_session();
-        if !logon_held_agent_may_start(self.phase) || logon_agent_launch_waits(launch_console, self.ending_console, self.now_ms()) {
+        if !self.logon_agent_may_start_now() || logon_agent_launch_waits(launch_console, self.ending_console, self.now_ms()) {
             return;
         }
         self.held_agent_request = None;
