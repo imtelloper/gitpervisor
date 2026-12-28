@@ -1,0 +1,559 @@
+Pdfvisor patch 0051 — words that stand alone are read again, and I and l are put right (Windows)
+
+Base: v0.23.2 + 0001-0050.
+
+Windows' text recognition passes over many short Korean words that stand alone, as labels do, or misreads them: it is made
+for lines of text. Such words are now set one after the other in lines on a blank sheet and read once more. For the
+names of form fields that reading is taken; for text recognition it only adds what was missing, as running text comes out
+a little better the usual way. The Korean engine also confuses a capital I with a small l. In English words where no word
+could have the other one it is put right ("lnstall", "EmaiI").
+
+Measured with the engine of Windows 11 on made-up scans: labels read right 54% -> 88% at 300 dpi, and 77% -> 93% as names
+of fields; fields named right 77% -> 94%; English words with an I or l in many of them 76% -> 88%; words of running text
+91.5% -> 91.9%. A page takes about a third longer.
+
+- crates/engine: new src/ocr/short_text.rs; src/ocr.rs, src/scan_fields.rs
+- crates/forms/src/detect/raster.rs: `phrases`
+- crates/ocr/src/system.rs: `put_i_and_l_right`
+
+diff --git a/crates/engine/src/ocr.rs b/crates/engine/src/ocr.rs
+index 5f7463cd6..ff78ec6e6 100644
+--- a/crates/engine/src/ocr.rs
++++ b/crates/engine/src/ocr.rs
+@@ -23,6 +23,7 @@ use crate::{DocId, Edit, EditError, Session};
+ 
+ pub mod dictionary;
+ pub(crate) mod layer;
++mod short_text;
+ 
+ /// Bound recognition/review inputs before cloning or planning glyphs.
+ pub fn validate_ocr_words<'a>(words: impl IntoIterator<Item = &'a PlacedWord>) -> Result<usize, String> {
+@@ -120,6 +121,9 @@ pub struct OcrSettings {
+     /// that is read, so a scan with a few comments on it is still a scan. `false`: everything
+     /// the page shows.
+     pub native_text_only: bool,
++    /// The pages are read for the labels of their form fields: words that stand alone matter more than running text
++    /// ([`short_text`]).
++    pub labels: bool,
+     /// Leave whole files that already have text alone (the batch flow's "Skip files that
+     /// already contain text"; a skipped file is its own result bucket, never an OCR success).
+     pub skip_text_files: bool,
+@@ -198,6 +202,7 @@ impl Default for OcrSettings {
+             language: default_language().into(),
+             skip_text_pages: true,
+             native_text_only: false,
++            labels: false,
+             skip_text_files: false,
+             force_ocr: false,
+             engine: EngineChoice::default(),
+@@ -879,6 +884,7 @@ impl OcrSteps {
+             info,
+             existing,
+             strategy: settings.strategy,
++            labels: settings.labels,
+             options: pdfcraft_ocr::RecognizeOptions { language: settings.language.clone() },
+             output_mode: settings.output_mode,
+         })
+@@ -902,6 +908,7 @@ pub struct OcrShot {
+     /// The boxes of the page's own text, in view space.
+     existing: Vec<[f32; 4]>,
+     strategy: MergeStrategy,
++    labels: bool,
+     options: pdfcraft_ocr::RecognizeOptions,
+     output_mode: OutputMode,
+ }
+@@ -921,13 +928,16 @@ impl OcrShot {
+     /// Recognise the image with `recognizers` (per the job's strategy) and place the words.
+     pub fn read(&self, recognizers: &Recognizers) -> OcrPage {
+         let Some(image) = &self.image else { return self.place(Err("the page's image was handed to another reader".into())) };
+-        let outcome = pdfcraft_ocr::recognize_with_strategy(
+-            recognizers.primary.as_ref(),
+-            recognizers.secondary.as_deref(),
+-            self.strategy,
+-            image,
+-            &self.options,
+-        );
++        let primary = recognizers.primary.as_ref();
++        let mut outcome = pdfcraft_ocr::recognize_with_strategy(primary, recognizers.secondary.as_deref(), self.strategy, image, &self.options);
++        // (Measured with Windows' engine only.)
++        if let Ok(outcome) = &mut outcome
++            && cfg!(windows)
++            && primary.id() == "system"
++            && !outcome.secondary_ran
++        {
++            short_text::read_again(image, f64::from(self.pixels_per_point), &mut outcome.lines, primary, &self.options, self.labels);
++        }
+         self.place(outcome.map_err(|e| e.to_string()))
+     }
+ 
+diff --git a/crates/engine/src/ocr/short_text.rs b/crates/engine/src/ocr/short_text.rs
+new file mode 100644
+index 000000000..1b6b422c2
+--- /dev/null
++++ b/crates/engine/src/ocr/short_text.rs
+@@ -0,0 +1,222 @@
++//! Reading the words of a page that stand alone, such as the labels of a form, once more. Windows' engine passes over many
++//! of them, the more the larger they are, and misreads others: it is made for lines of running text. Set out one after
++//! the other like the words of such lines, on blank paper and all about as large as it reads best, it reads most of them.
++//! (Of 1586 Korean and English labels on 108 made-up scans of forms it read 54 % at 300 dpi and 77 % at 150, and 93 %
++//! of them this way. The words of running text it reads a little worse this way, so there it only adds what was missing.)
++
++use pdfcraft_forms::detect::raster;
++use pdfcraft_ocr::{Line, OcrImage, RecognizeOptions, Recognizer, Word};
++
++/// The height the phrases are set in, in pixels, and how far their lines are apart.
++const HEIGHT: f64 = 28.0;
++const LEADING: usize = 56;
++/// The space between two phrases, in pixels.
++const SPACE: usize = 34;
++/// How many phrases make a line at most, and how wide it gets, in pixels.
++const PER_LINE: usize = 12;
++const WIDTH: usize = 2400;
++/// A page with more pieces than this is a picture or noise.
++const MAX_PHRASES: usize = 1000;
++/// A phrase wider than this (points) is running text, which the page's own reading gets right.
++const SHORT: f64 = 120.0;
++
++/// A phrase on the page and where it is set again, in pixels: [x0, y0, x1, y1) with y down.
++struct Spot {
++    page: [usize; 4],
++    sheet: [usize; 4],
++}
++
++/// Read the short phrases of `image`, which has `px_per_pt` pixels to the point, again with `recognizer`, and add to
++/// `lines` those they have nothing of; for a page of `labels`, put what it reads in place of what they have too. Whatever
++/// fails leaves `lines` as they are.
++pub(super) fn read_again(
++    image: &OcrImage,
++    px_per_pt: f64,
++    lines: &mut Vec<Line>,
++    recognizer: &dyn Recognizer,
++    options: &RecognizeOptions,
++    labels: bool,
++) {
++    let Some(raster::Print { mut phrases, lines: drawn }) = raster::phrases(image.rgba(), image.width(), image.height(), px_per_pt) else { return };
++    phrases.retain(|p| (p[2] - p[0]) as f64 <= SHORT * px_per_pt);
++    if phrases.is_empty() || phrases.len() > MAX_PHRASES {
++        return;
++    }
++    let row = (6.0 * px_per_pt).max(1.0) as usize;
++    phrases.sort_by_key(|p| (p[1] / row, p[0]));
++    let Some((sheet, spots)) = set(image, &drawn, &phrases) else { return };
++    let Ok(read) = recognizer.recognize(&sheet, options) else { return };
++    let mut words: Vec<Vec<Word>> = vec![Vec::new(); spots.len()];
++    for mut word in read.into_iter().flat_map(|l| l.words) {
++        let [x, y] = middle(&word);
++        let margin = SPACE as f32 / 2.0;
++        let on = |s: &Spot| {
++            let [x0, y0, x1, y1] = s.sheet.map(|v| v as f32);
++            x >= x0 - margin && x < x1 + margin && y >= y0 - margin && y < y1 + margin
++        };
++        let Some(i) = spots.iter().position(on) else { continue };
++        let (Some(spot), Some(words)) = (spots.get(i), words.get_mut(i)) else { continue };
++        let scale = (spot.page[3] - spot.page[1]) as f32 / (spot.sheet[3] - spot.sheet[1]).max(1) as f32;
++        let back = |v: f32, axis: usize| (v - spot.sheet[axis] as f32) * scale + spot.page[axis] as f32;
++        let [l, t, r, b] = word.rect;
++        word.rect = [back(l, 0), back(t, 1), back(r, 0), back(b, 1)];
++        words.push(word);
++    }
++    for (spot, words) in spots.iter().zip(words) {
++        let there: Vec<&Word> = lines.iter().flat_map(|l| &l.words).filter(|w| within(w, spot.page)).collect();
++        // The spaces between the words of a phrase come out better in the page's own reading.
++        let keep = !there.is_empty() && (!labels || letters(there.into_iter()) == letters(words.iter()));
++        if !words.is_empty() && !keep {
++            replace(lines, spot.page, words);
++        }
++    }
++}
++
++fn middle(word: &Word) -> [f32; 2] {
++    let [l, t, r, b] = word.rect;
++    [(l + r) / 2.0, (t + b) / 2.0]
++}
++
++/// Whether the middle of `word` is in the box `at`.
++fn within(word: &Word, at: [usize; 4]) -> bool {
++    let ([x, y], [x0, y0, x1, y1]) = (middle(word), at.map(|v| v as f32));
++    (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
++}
++
++fn letters<'a>(words: impl Iterator<Item = &'a Word>) -> String {
++    words.flat_map(|w| w.text.chars()).filter(|c| !c.is_whitespace()).collect()
++}
++
++/// Put `words` in place of those of `lines` inside `at`, or where the page has them when there are none.
++fn replace(lines: &mut Vec<Line>, at: [usize; 4], words: Vec<Word>) {
++    let mut words = Some(words);
++    for line in lines.iter_mut() {
++        let Some(first) = line.words.iter().position(|w| within(w, at)) else { continue };
++        line.words.retain(|w| !within(w, at));
++        line.words.splice(first..first, words.take().unwrap_or_default());
++    }
++    lines.retain(|l| !l.words.is_empty());
++    if let Some(words) = words {
++        let below = |l: &Line| l.words.first().is_some_and(|w| middle(w)[1] > (at[1] + at[3]) as f32 / 2.0);
++        let next = lines.iter().position(below).unwrap_or(lines.len());
++        lines.insert(next, Line { words });
++    }
++}
++
++/// `phrases` of `image` set in lines on a sheet of blank paper, without the pixels of `drawn` lines.
++fn set(image: &OcrImage, drawn: &[bool], phrases: &[[usize; 4]]) -> Option<(OcrImage, Vec<Spot>)> {
++    let height = |p: &[usize; 4]| p[3] - p[1];
++    let mut heights: Vec<usize> = phrases.iter().map(height).collect();
++    heights.sort_unstable();
++    let typical = heights.get(heights.len() / 2).copied()?.max(1);
++    let mut spots: Vec<Spot> = Vec::new();
++    let (mut x, mut y, mut on_line, mut widest) = (LEADING, LEADING, 0, 0);
++    for p in phrases {
++        // One size for all, that small letters stay small, but for what would reach into the line above.
++        let scale = (HEIGHT / typical as f64).min(LEADING as f64 * 0.8 / height(p).max(1) as f64);
++        let (w, h) = (((p[2] - p[0]) as f64 * scale).ceil() as usize, (height(p) as f64 * scale).ceil() as usize);
++        if on_line == PER_LINE || (on_line > 0 && x + w > WIDTH) {
++            (x, y, on_line) = (LEADING, y + LEADING, 0);
++        }
++        let bottom = y + LEADING * 4 / 5;
++        spots.push(Spot { page: *p, sheet: [x, bottom - h, x + w, bottom] });
++        x += w + SPACE;
++        on_line += 1;
++        widest = widest.max(x);
++    }
++    let (width, rows) = (widest + LEADING, y + 2 * LEADING);
++    let mut sheet = vec![255u8; width.checked_mul(rows)?.checked_mul(4)?];
++    let (w, h) = (image.width() as usize, image.height() as usize);
++    for Spot { page: p, sheet: s } in &spots {
++        let scale = height(p) as f64 / height(s).max(1) as f64;
++        // The paper around the phrase and in place of a line is blank.
++        let at = |x: usize, y: usize, c: usize| {
++            let i = y * w + x;
++            if x >= p[2].min(w) || y >= p[3].min(h) || drawn.get(i).copied().unwrap_or(true) {
++                return 255.0;
++            }
++            image.rgba().get(i * 4 + c).copied().map_or(255.0, f64::from)
++        };
++        for sy in s[1]..s[3] {
++            let fy = (sy - s[1]) as f64 * scale;
++            let (y0, fy) = (p[1] + fy as usize, fy.fract());
++            for sx in s[0]..s[2] {
++                let fx = (sx - s[0]) as f64 * scale;
++                let (x0, fx) = (p[0] + fx as usize, fx.fract());
++                for c in 0..3 {
++                    let top = at(x0, y0, c) * (1.0 - fx) + at(x0 + 1, y0, c) * fx;
++                    let bottom = at(x0, y0 + 1, c) * (1.0 - fx) + at(x0 + 1, y0 + 1, c) * fx;
++                    if let Some(px) = sheet.get_mut((sy * width + sx) * 4 + c) {
++                        *px = (top * (1.0 - fy) + bottom * fy).round() as u8;
++                    }
++                }
++            }
++        }
++    }
++    Some((OcrImage::new(u32::try_from(width).ok()?, u32::try_from(rows).ok()?, sheet).ok()?, spots))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pdfcraft_ocr::OcrError;
++
++    /// Reads "new" for each phrase, where its ink is.
++    struct EachPhrase;
++
++    impl Recognizer for EachPhrase {
++        fn id(&self) -> &'static str {
++            "system"
++        }
++        fn available(&self) -> bool {
++            true
++        }
++        fn languages(&self) -> Vec<(String, String)> {
++            Vec::new()
++        }
++        fn recognize(&self, image: &OcrImage, _: &RecognizeOptions) -> Result<Vec<Line>, OcrError> {
++            let read = raster::phrases(image.rgba(), image.width(), image.height(), 2.0).unwrap();
++            assert!(!read.lines.contains(&true), "the lines of a table stay on the page");
++            let word = |p: &[usize; 4]| Word::new("new", p.map(|v| v as f32), "system");
++            Ok(vec![Line { words: read.phrases.iter().map(word).collect() }])
++        }
++    }
++
++    #[test]
++    fn words_that_stand_alone_are_read_again_and_running_text_is_not() {
++        let (w, h) = (640usize, 300usize);
++        let mut px = vec![255u8; w * h * 4];
++        let mut fill = |[x0, y0, x1, y1]: [usize; 4]| {
++            for y in y0..y1 {
++                for x in x0..x1 {
++                    px[(y * w + x) * 4..][..3].fill(20);
++                }
++            }
++        };
++        let mut word = |x: usize, y: usize, letters: usize| {
++            for x in (x..x + letters * 12).step_by(12) {
++                fill([x, y, x + 2, y + 16]);
++                fill([x + 4, y + 6, x + 9, y + 8]);
++            }
++            [x, y, x + letters * 12 - 3, y + 16].map(|v| v as f32)
++        };
++        // Two label cells side by side, one larger than the other text, and a line of text across the page.
++        let (first, second) = (word(30, 30, 3), word(330, 30, 4));
++        let text = word(30, 200, 48);
++        for line in [[20, 20, 620, 22], [20, 60, 620, 62], [20, 20, 22, 62], [300, 20, 302, 62], [618, 20, 620, 62]] {
++            fill(line);
++        }
++        let image = OcrImage::new(w as u32, h as u32, px).unwrap();
++        let at = |text: &str, rect: [f32; 4]| Line { words: vec![Word::new(text, rect, "system")] };
++        // The page's own reading misread the first label and passed over the second.
++        for (labels, want) in [(true, ["new", "new", "running"]), (false, ["wrong", "new", "running"])] {
++            let mut lines = vec![at("wrong", first), at("running", text)];
++            read_again(&image, 2.0, &mut lines, &EachPhrase, &RecognizeOptions { language: "ko".into() }, labels);
++            let words: Vec<&Word> = lines.iter().flat_map(|l| &l.words).collect();
++            assert_eq!(words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), want);
++            for (word, want) in words.iter().zip([first, second, text]) {
++                assert!(word.rect.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0), "{:?} for {want:?}", word.rect);
++            }
++        }
++    }
++}
+diff --git a/crates/engine/src/scan_fields.rs b/crates/engine/src/scan_fields.rs
+index a0974513c..e798d91bb 100644
+--- a/crates/engine/src/scan_fields.rs
++++ b/crates/engine/src/scan_fields.rs
+@@ -31,7 +31,8 @@ const MIN_WORD_HEIGHT: f64 = 4.0;
+ const MAX_LETTER_WIDTH: f64 = 40.0;
+ /// The resolution labels are read at. Windows' engine misses more short words standing alone, as
+ /// labels do, the larger they are: of ten Korean labels it read 8 at 150 dpi and 5 to 7 at 300 (six
+-/// layouts of a form). Running text it reads as well or better at the usual resolution.
++/// layouts of a form). Read once more by themselves (`ocr/short_text.rs`) they come out as well at either, and this is the
++/// faster. Running text it reads as well or better at the usual resolution.
+ const LABEL_DPI: f32 = if cfg!(windows) { 150.0 } else { 300.0 };
+ 
+ /// Whether `page` is a picture of a page: images cover most of it.
+@@ -158,7 +159,7 @@ impl Session {
+     pub fn scan_labels_job(&self, id: DocId, pages: &[usize], language: &str) -> Option<ocr::OcrJob> {
+         let doc = self.get(id)?;
+         let cos = &doc.editor.as_ref()?.cos;
+-        let settings = ocr::OcrSettings { language: language.into(), native_text_only: true, dpi: LABEL_DPI, ..Default::default() };
++        let settings = ocr::OcrSettings { language: language.into(), native_text_only: true, labels: true, dpi: LABEL_DPI, ..Default::default() };
+         if ocr::engine_unavailable_reason(settings.engine, language).is_some() {
+             return None;
+         }
+diff --git a/crates/forms/src/detect/raster.rs b/crates/forms/src/detect/raster.rs
+index 291810447..eab080ab4 100644
+--- a/crates/forms/src/detect/raster.rs
++++ b/crates/forms/src/detect/raster.rs
+@@ -47,13 +47,7 @@ struct Grey {
+ /// picture is malformed or larger than [`MAX_PIXELS`].
+ pub fn shapes(rgba: &[u8], width: u32, height: u32, px_per_pt: f64) -> Shapes {
+     let (w, h) = (width as usize, height as usize);
+-    let valid = w >= 8
+-        && h >= 8
+-        && px_per_pt.is_finite()
+-        && (0.25..=20.0).contains(&px_per_pt)
+-        && w.checked_mul(h).is_some_and(|n| n <= MAX_PIXELS)
+-        && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(rgba.len());
+-    if !valid {
++    if !usable(rgba, w, h, px_per_pt) {
+         return Shapes::default();
+     }
+     let grey = grey(rgba, w, h);
+@@ -101,6 +95,65 @@ pub fn shapes(rgba: &[u8], width: u32, height: u32, px_per_pt: f64) -> Shapes {
+     out
+ }
+ 
++/// Whether `rgba` is a picture of `w` × `h` pixels that is neither tiny nor larger than [`MAX_PIXELS`].
++fn usable(rgba: &[u8], w: usize, h: usize, px_per_pt: f64) -> bool {
++    w >= 8
++        && h >= 8
++        && px_per_pt.is_finite()
++        && (0.25..=20.0).contains(&px_per_pt)
++        && w.checked_mul(h).is_some_and(|n| n <= MAX_PIXELS)
++        && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(rgba.len())
++}
++
++/// The print on a page without its lines ([`phrases`]).
++pub struct Print {
++    /// The boxes around the phrases, in pixels: [x0, y0, x1, y1) with y down.
++    pub phrases: Vec<[usize; 4]>,
++    /// Which pixels belong to a table's or a frame's lines or to a rule.
++    pub lines: Vec<bool>,
++}
++
++/// The phrases in `rgba` (as [`shapes`] takes it): words with no more than a space between them, whatever is around
++/// them. `None` for a picture [`shapes`] would refuse.
++pub fn phrases(rgba: &[u8], width: u32, height: u32, px_per_pt: f64) -> Option<Print> {
++    let (w, h) = (width as usize, height as usize);
++    if !usable(rgba, w, h, px_per_pt) {
++        return None;
++    }
++    let ink = ink(&grey(rgba, w, h), px_per_pt);
++    let px = |pt: f64| (pt * px_per_pt).round().max(1.0) as usize;
++    let at = |mask: &[bool], i: usize| mask.get(i).copied().unwrap_or(false);
++    // Longer than any stroke of a letter in the text of a form.
++    let across = runs(&ink, w, h, px(20.0), px(GAP), true);
++    let down = runs(&ink, w, h, px(20.0), px(GAP), false);
++    let lines = dilate(&across.iter().zip(&down).map(|(a, b)| *a || *b).collect::<Vec<_>>(), w, h);
++    let print: Vec<bool> = ink.iter().zip(&lines).map(|(ink, line)| *ink && !*line).collect();
++    // Each letter, or piece of one, filled in together with the space after it (up to a line) and a little below it.
++    let (space, below) = (px(6.0), px(1.5));
++    let mut filled = vec![false; w * h];
++    for c in components(&print, w, h) {
++        if (c.count as f64) < 0.25 * px_per_pt * px_per_pt || c.y1 - c.y0 > px(40.0) {
++            continue;
++        }
++        let row = (c.y0 + c.y1) / 2 * w;
++        let end = (c.x1 + space).min(w);
++        let end = (c.x1..end).find(|x| at(&down, row + x)).unwrap_or(end);
++        for y in c.y0..(c.y1 + below).min(h) {
++            if let Some(run) = filled.get_mut(y * w + c.x0..y * w + end) {
++                run.fill(true);
++            }
++        }
++    }
++    let phrases = components(&filled, w, h).into_iter().filter_map(|c| {
++        let row = |y: &usize| (c.x0..c.x1).any(|x| at(&print, y * w + x));
++        let column = |x: &usize| (c.y0..c.y1).any(|y| at(&print, y * w + x));
++        let (y0, y1) = ((c.y0..c.y1).find(row)?, (c.y0..c.y1).rev().find(row)? + 1);
++        let (x0, x1) = ((c.x0..c.x1).find(column)?, (c.x0..c.x1).rev().find(column)? + 1);
++        (y1 - y0 >= px(MIN_LINE) && x1 - x0 >= px(3.0)).then_some([x0, y0, x1, y1])
++    });
++    Some(Print { phrases: phrases.collect(), lines })
++}
++
+ /// Luminance over white paper (a transparent pixel is paper).
+ fn grey(rgba: &[u8], w: usize, h: usize) -> Grey {
+     let v = rgba
+@@ -612,6 +665,25 @@ mod tests {
+         assert_eq!(labelled.len(), 5, "{labelled:?}");
+     }
+ 
++    #[test]
++    fn phrases_are_words_a_space_apart_without_the_lines_around_them() {
++        let mut p = Page::new(800, 300);
++        // Two cells of a table; the second holds two words. The first word stands close to the line.
++        p.frame(20, 20, 302, 70, 2);
++        p.frame(300, 20, 602, 70, 2);
++        p.word(262, 36, 3);
++        p.word(310, 36, 3);
++        p.word(310 + 36 + 8, 36, 2);
++        // A word far from the others, on a rule, and a speck.
++        p.word(660, 120, 4);
++        p.fill(640, 136, 780, 138, 0);
++        p.fill(100, 200, 101, 201, 0);
++        let Print { mut phrases, lines } = phrases(&p.px, 800, 300, S).unwrap();
++        phrases.sort();
++        assert_eq!(phrases, [[262, 36, 295, 50], [310, 36, 375, 50], [660, 120, 705, 134]]);
++        assert!(lines[20 * 800 + 100] && lines[40 * 800 + 301] && lines[136 * 800 + 700] && !lines[40 * 800 + 263]);
++    }
++
+     #[test]
+     fn text_and_a_frame_around_the_page_are_not_shapes() {
+         let mut p = Page::new(400, 300);
+diff --git a/crates/ocr/src/system.rs b/crates/ocr/src/system.rs
+index 8f5c5ef42..18ffb3347 100644
+--- a/crates/ocr/src/system.rs
++++ b/crates/ocr/src/system.rs
+@@ -132,6 +132,62 @@ fn without_letter_gaps(words: Vec<Word>) -> Vec<Word> {
+     out
+ }
+ 
++/// A capital I and a small l put right in the English words of a line, where no word could have the other one: Windows'
++/// Korean engine reads nearly every I at the start of a word as l ("lnstall", "lt is"), and many an l as I ("EmaiI").
++#[cfg(windows)]
++fn put_i_and_l_right(words: &mut [Word]) {
++    // A word without the marks around it, when it is all Latin letters.
++    let letters = |w: &Word| {
++        let word = w.text.trim_matches(|c: char| !c.is_alphanumeric());
++        (!word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic())).then(|| word.to_owned())
++    };
++    let small = |word: &str| word.bytes().all(|b| b.is_ascii_lowercase());
++    // (From the end, that the word after each is right already.)
++    for i in (0..words.len()).rev() {
++        let Some(word) = words.get(i).and_then(letters) else { continue };
++        let next = words.get(i + 1).and_then(letters).filter(|next| next.len() > 1);
++        let opens = next.is_some() && i.checked_sub(1).and_then(|i| words.get(i)).is_none_or(|w| w.text.ends_with(['.', '!', '?', ':']));
++        let right = put_right(&word, opens, next.is_some_and(|next| small(&next)));
++        if right != word
++            && let Some(w) = words.get_mut(i)
++        {
++            w.text = w.text.replacen(&word, &right, 1);
++        }
++    }
++}
++
++/// `word`, of Latin letters, with its I and l put right. It `opens` a sentence, or stands `before_a_word` in small letters.
++#[cfg(windows)]
++fn put_right(word: &str, opens: bool, before_a_word: bool) -> String {
++    let mut letters: Vec<u8> = word.bytes().collect();
++    // No English word starts with an l and one of these ("lb", "ln" and "ltd" are shorter).
++    let not_after_l = |b: &u8| b"bcdfgkmnprstvz".contains(b);
++    if let [b'l', rest @ ..] = letters.as_slice()
++        && rest.iter().all(u8::is_ascii_lowercase)
++        && (rest.len() >= 3 && (rest.first().is_some_and(not_after_l) || rest.starts_with(b"ll"))
++            || matches!(rest, b"ts" | b"nc")
++            || opens && matches!(rest, b"n" | b"s" | b"t" | b"f"))
++    {
++        letters[0] = b'I';
++    }
++    if letters == b"AII" && before_a_word {
++        return "All".into();
++    }
++    // An I, or two, after a small letter and before a vowel or the end; or after the capital of "Please" and the like.
++    let mut at = 1;
++    while at < letters.len() {
++        let many = letters[at..].iter().take_while(|b| **b == b'I').count();
++        let (before, after) = (letters[at - 1], letters.get(at + many).copied());
++        let vowel = after.is_some_and(|b| b"aeiouy".contains(&b));
++        let inside = before.is_ascii_lowercase() && (after.is_none() || vowel || many > 1 && after == Some(b's'));
++        if inside || many == 1 && at == 1 && vowel && b"BCFGKLPS".contains(&before) {
++            letters[at..at + many].fill(b'l');
++        }
++        at += many.max(1);
++    }
++    letters.into_iter().map(char::from).collect()
++}
++
+ #[cfg(windows)]
+ mod platform {
+     use windows::Globalization::Language;
+@@ -196,7 +252,12 @@ mod platform {
+                 words.push(Word::new(text.to_string(), [x - w, y - h, x + w, y + h], ID));
+             }
+             // (Korean is written with spaces, which its Hanja keep.)
+-            lines.push(Line { words: if matches!(language, "ja" | "zh") { super::without_letter_gaps(words) } else { words } });
++            let mut words = if matches!(language, "ja" | "zh") { super::without_letter_gaps(words) } else { words };
++            // (Of the other languages some have such words.)
++            if matches!(language, "en" | "ko" | "ja" | "zh") {
++                super::put_i_and_l_right(&mut words);
++            }
++            lines.push(Line { words });
+         }
+         Ok(lines)
+     }
+@@ -372,6 +433,27 @@ mod tests {
+         assert_eq!(apart.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["山", "川", "한국", "말"]);
+     }
+ 
++    #[test]
++    fn i_and_l_are_put_right_where_no_word_has_the_other() {
++        let line = |text: &str| {
++            let mut words: Vec<Word> = text.split(' ').map(|w| Word::new(w, [0.0; 4], ID)).collect();
++            put_i_and_l_right(&mut words);
++            words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
++        };
++        for (read, right) in [
++            ("lnstall the tooI, (lmage) and ltems.", "Install the tool, (Image) and Items."),
++            ("lt is lssue 2. ln JuIy AII biIIs of BiIIy", "It is Issue 2. In July All bills of Billy"),
++            ("lllness lnc. PIease LIoyd: SpeciaI TabIe", "Illness Inc. Please Lloyd: Special Table"),
++        ] {
++            assert_eq!(line(read), right);
++            assert_eq!(line(right), right);
++        }
++        // Words that are right, and what no rule is sure of.
++        for text in ["the ln function, 12 lbs of llama", "McIntosh getItem userId APIs AIs OpenAI WiFi", "World War II AII A1I 주소I lㅣ"] {
++            assert_eq!(line(text), text);
++        }
++    }
++
+     /// A page wider than the engine takes is read in tiles side by side: its lines still come one
+     /// after the other, each from left to right, and columns stay columns.
+     #[test]

@@ -278,6 +278,47 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/src/menus/clipboard.rs
       crates/ui-egui/src/paste_image_tests.rs
       crates/ui-egui/src/services.rs
+  0016-hdr-jxl-exr-pictures.patch — HDR, JPEG XL and OpenEXR pictures open.
+      crates/engine/src/cmd/create.rs
+      crates/engine/src/cmd/file/load.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/src/codec_free_tests.rs
+      crates/format/src/lib.rs
+      crates/format/src/raw.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/thumbnail.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/open.rs
+      crates/ui-egui/src/widgets/colorpicker.rs
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/exr.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/light.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/hdr-hlg.avif
+      vendor/os-still/testdata/hdr-pq.avif
+  0017-exr-parts-hlg-memory-hif.patch — wrong pictures and large memory of 0016, and .hif photos.
+      crates/engine/src/cmd/file/load.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/thumbnail.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/open.rs
+      crates/ui-egui/src/widgets/colorpicker.rs
+      vendor/os-still/src/exr.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/light.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),

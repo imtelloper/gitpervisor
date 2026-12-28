@@ -1,0 +1,72 @@
+Filmvisor patch 0081 — files pasted with no sequence.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Picture files copied in the file manager and pasted with no sequence open were refused with "no active sequence". They make one now, end to
+end, as files dropped on the empty Timeline do, and one undo step takes it and them back. The launch smoke test of the CI pastes copied
+files with real keys on macOS and Linux, and was the one to find it.
+
+diff --git a/crates/engine/src/paste_media.rs b/crates/engine/src/paste_media.rs
+index e8888d0..cb7dfce 100644
+--- a/crates/engine/src/paste_media.rs
++++ b/crates/engine/src/paste_media.rs
+@@ -6,7 +6,8 @@
+ //! `edit.pasteMedia` imports the files and puts them on the Timeline at the playhead, end to end,
+ //! without overwriting anything: each clip goes on the first free track from the targeted one
+ //! outward (up for video, down for audio), and a track is added when every track is busy there.
+-//! With `insert` they are inserted on the targeted tracks instead, as Paste Insert does.
++//! With `insert` they are inserted on the targeted tracks instead, as Paste Insert does. With no
++//! sequence open they make one, as files dropped on the empty Timeline do.
+ 
+ use filmcraft_project::{BinId, ClipId, ItemId, TrackId, TrackKind};
+ use filmcraft_time::Tick;
+@@ -53,9 +54,6 @@ fn paste_media(s: &mut Session, p: &Value) -> Result<Value> {
+         return Err(bad(cmd, skipped.join("; ")));
+     }
+     let place = bool_p(p, "place").unwrap_or(true);
+-    if place && s.active_sequence().is_none() {
+-        return Err(EngineError::NoSequence);
+-    }
+     let insert = bool_p(p, "insert").unwrap_or(false);
+     let label = if insert { "Paste Insert" } else { "Paste" };
+     let mut result = s.one_undo_step(label, |s| import_and_place(s, &paths, u64_p(p, "bin").map(BinId), place, insert))?;
+@@ -81,9 +79,14 @@ fn import_and_place(s: &mut Session, paths: &[String], bin: Option<BinId>, place
+         }
+         r
+     };
+-    if !place {
++    if !place || items.is_empty() {
+         return Ok(result(&[]));
+     }
++    if s.active_sequence().is_none() {
++        let made = s.execute("file.newSequenceFromClip", json!({"items": items.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
++        let clips: Vec<ClipId> = made["clips"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(ClipId).collect();
++        return Ok(result(&clips));
++    }
+     let mut at = s.playhead();
+     let mut clips: Vec<ClipId> = Vec::new();
+     for item in &items {
+diff --git a/crates/engine/src/paste_media_tests.rs b/crates/engine/src/paste_media_tests.rs
+index 539e0cb..bd4e24a 100644
+--- a/crates/engine/src/paste_media_tests.rs
++++ b/crates/engine/src/paste_media_tests.rs
+@@ -36,6 +36,21 @@ fn pasted(r: &Value) -> Vec<u64> {
+     r["clips"].as_array().unwrap().iter().map(|c| c.as_u64().unwrap()).collect()
+ }
+ 
++/// With no sequence open the files make one, end to end, and one undo step takes it and them back.
++#[test]
++fn files_pasted_with_no_sequence_open_make_one() {
++    let dir = tmp_dir("paste-media-no-sequence");
++    let mut s = Session::default();
++    let paths = ["a.png", "b.png"].map(|name| write_png(&dir.join(name)));
++    let r = s.execute("edit.pasteMedia", json!({"paths": paths})).unwrap();
++    let placed: Vec<_> = clips(&s).into_iter().map(|c| (c.0, c.1, c.2)).collect();
++    assert_eq!(placed, pasted(&r).into_iter().map(|id| (TrackKind::Video, 0, id)).collect::<Vec<_>>());
++    assert_eq!((placed.len(), s.project.items.len()), (2, 3), "the pictures and their sequence");
++    assert_eq!(s.undo().as_deref(), Some("Paste"));
++    assert!(s.active_sequence().is_none() && s.project.items.is_empty());
++    let _ = std::fs::remove_dir_all(&dir);
++}
++
+ /// An image pasted over footage goes on the first video track that is free there, from the
+ /// targeted one up; every clip already on the Timeline stays as it was. One undo step takes the
+ /// clip and the imported item back; the playhead moves to its end, as after Paste.

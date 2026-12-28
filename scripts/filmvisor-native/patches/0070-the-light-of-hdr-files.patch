@@ -1,0 +1,737 @@
+Filmvisor patch 0070 — the light of hdr files.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Proxies, transcodes and the copies FFmpeg makes name the display their original was mastered on, as exports did. All of them
+keep its colours too, where the media agree on them, instead of BT.2020. MaxCLL and MaxFALL are measured from the pictures as they are
+rendered and put into the container at the end: they were always unknown. The NVENC stream no longer calls them
+unknown itself, which hid the container's from players that believe the stream first.
+
+diff --git a/crates/codecs/src/mkv.rs b/crates/codecs/src/mkv.rs
+index a880ded..93e756e 100644
+--- a/crates/codecs/src/mkv.rs
++++ b/crates/codecs/src/mkv.rs
+@@ -406,6 +406,10 @@ fn hdr_metadata(c: &filmcraft_matroska::Color) -> Option<filmcraft_color::HdrMet
+     Some(filmcraft_color::HdrMetadata {
+         mastering_max_nits: c.mastering.as_ref().and_then(|m| nz(m.luminance_max)),
+         mastering_min_nits: c.mastering.as_ref().map(|m| m.luminance_min as f32),
++        mastering_primaries: c.mastering.as_ref().map(|m| {
++            let [r, g, b] = m.primaries;
++            [r, g, b, m.white_point].map(|(x, y)| (x as f32, y as f32))
++        }),
+         max_cll: c.max_cll.and_then(|v| nz(v as f64)),
+         max_fall: c.max_fall.and_then(|v| nz(v as f64)),
+     })
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index a15e825..9f3f66b 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -213,6 +213,10 @@ fn hdr_metadata(md: Option<&filmcraft_isobmff::MasteringDisplay>, cll: Option<(u
+     Some(filmcraft_color::HdrMetadata {
+         mastering_max_nits: md.and_then(|m| nz(m.max_nits() as f32)),
+         mastering_min_nits: md.map(|m| m.min_luminance as f32 / 10_000.0),
++        mastering_primaries: md.map(|m| {
++            let [g, b, r] = m.primaries;
++            [r, g, b, m.white_point].map(|(x, y)| (f32::from(x) / 50_000.0, f32::from(y) / 50_000.0))
++        }),
+         max_cll: cll.and_then(|c| nz(c.0 as f32)),
+         max_fall: cll.and_then(|c| nz(c.1 as f32)),
+     })
+diff --git a/crates/color/src/lib.rs b/crates/color/src/lib.rs
+index 73e9a80..0dc7f91 100644
+--- a/crates/color/src/lib.rs
++++ b/crates/color/src/lib.rs
+@@ -32,6 +32,9 @@ pub use craft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
+ pub struct HdrMetadata {
+     pub mastering_max_nits: Option<f32>,
+     pub mastering_min_nits: Option<f32>,
++    /// The mastering display's colours as CIE x and y: red, green, blue and white.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub mastering_primaries: Option<[(f32, f32); 4]>,
+     pub max_cll: Option<f32>,
+     pub max_fall: Option<f32>,
+ }
+diff --git a/crates/engine/src/proxies_tests.rs b/crates/engine/src/proxies_tests.rs
+index 0ca9170..77d415b 100644
+--- a/crates/engine/src/proxies_tests.rs
++++ b/crates/engine/src/proxies_tests.rs
+@@ -654,10 +654,11 @@ impl filmcraft_media::MediaSource for Ramp {
+ }
+ 
+ /// A copy has its original's numbers and says of their color what that says: HDR stays HDR, and what Interpret Footage
+-/// says of the original, which goes for the copy too, isn't applied to it twice.
++/// says of the original, which goes for the copy too, isn't applied to it twice. A copy in PQ names the display that its
++/// original was mastered on.
+ #[test]
+ fn a_copy_has_the_colors_of_its_original() {
+-    use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
++    use filmcraft_color::{ColorInfo, HdrMetadata, Matrix, Primaries, Range, Transfer};
+     use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+     let root = tmp_dir("proxy-colors");
+     let file = root.join("a.y4m");
+@@ -670,7 +671,14 @@ fn a_copy_has_the_colors_of_its_original() {
+         let (mut s, items, _) = session_with(&[&file]);
+         s.execute("clip.interpretFootage", json!({"items": [items[0].0], "colorSpace": interpreted})).unwrap();
+         let mut info = s.project.item(items[0]).unwrap().as_media().unwrap().info.clone();
+-        info.video.as_mut().unwrap().color = color;
++        let mastered = HdrMetadata {
++            mastering_max_nits: Some(4000.0),
++            mastering_min_nits: Some(0.005),
++            mastering_primaries: Some([(0.68, 0.32), (0.265, 0.69), (0.15, 0.06), (0.3127, 0.329)]),
++            ..Default::default()
++        };
++        let video = info.video.as_mut().unwrap();
++        (video.color, video.hdr) = (color, (color.transfer == Transfer::Pq).then_some(mastered));
+         let data = PixelData::Yuv16 { planes: planes.clone().map(Arc::new), bits: 10, chroma: Chroma::C422, alpha: None };
+         let frame = VideoFrame { width: w as u32, height: h as u32, data, color, par: (1, 1), pts: Tick::ZERO };
+         let src = Arc::new(Ramp { info, frame: Arc::new(frame) });
+@@ -678,7 +686,10 @@ fn a_copy_has_the_colors_of_its_original() {
+         let source = s.project.item(items[0]).unwrap().clone();
+         crate::proxies::transcode(&source, src, None, &out.to_string_lossy(), crate::proxies::preset("prores_hq").unwrap(), &Default::default()).unwrap();
+         let copy = filmcraft_codecs::open_bytes("x.mov", std::fs::read(&out).unwrap().into()).unwrap();
+-        assert_eq!(copy.info().video.as_ref().unwrap().color, color, "{interpreted}");
++        let video = copy.info().video.clone().unwrap();
++        assert_eq!(video.color, color, "{interpreted}");
++        assert_eq!(video.hdr.map(|hdr| HdrMetadata { max_cll: None, max_fall: None, ..hdr }), (color.transfer == Transfer::Pq).then_some(mastered));
++        assert_eq!(video.hdr.is_some_and(|hdr| hdr.max_cll > hdr.max_fall && hdr.max_fall > Some(0.0)), color.transfer == Transfer::Pq);
+         let got = copy.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
+         let PixelData::Yuv16 { planes: read, bits: 10, .. } = &got.data else { panic!("not 10 bits") };
+         let worst = [0, 1, 2].map(|p| read[p].iter().zip(&planes[p]).map(|(a, b)| a.abs_diff(*b)).max().unwrap());
+diff --git a/crates/export/src/encoders.rs b/crates/export/src/encoders.rs
+index b2f3f98..a572ff0 100644
+--- a/crates/export/src/encoders.rs
++++ b/crates/export/src/encoders.rs
+@@ -5,6 +5,7 @@ use super::settings::intermediate_step;
+ use super::stats::{Stage, timed};
+ use super::{ExportError, FrameRate, Result, SampleEntry, SampleFormat, UncompressedPixelFormat};
+ use craft_video::rawvideo;
++use filmcraft_isobmff::MasteringDisplay;
+ 
+ #[path = "mjpeg.rs"]
+ mod mjpeg;
+@@ -69,27 +70,55 @@ struct IntermediateEncoder {
+ }
+ 
+ /// The sample description of a movie of [`filmcraft_intermediate`] frames. `color` is primaries,
+-/// transfer and matrix as in ITU-T H.273.
+-pub(crate) fn intermediate_description(w: u16, h: u16, config: filmcraft_intermediate::Config, color: [u16; 3], full_range: bool) -> SampleEntry {
++/// transfer and matrix as in ITU-T H.273, `hdr` the mastering display with MaxCLL and MaxFALL.
++pub(crate) fn intermediate_description(
++    w: u16,
++    h: u16,
++    config: filmcraft_intermediate::Config,
++    color: [u16; 3],
++    full_range: bool,
++    hdr: Option<(MasteringDisplay, (u16, u16))>,
++) -> SampleEntry {
+     let mut raw = video_description(0, w, h, if config.alpha { 32 } else { 24 });
+     raw.extend_from_slice(&config.to_box());
+     raw.extend_from_slice(b"\0\0\0\x13colrnclx");
+     raw.extend(color.iter().flat_map(|code| code.to_be_bytes()));
+     raw.push(if full_range { 0x80 } else { 0 });
++    if let Some((display, (cll, fall))) = hdr {
++        raw.extend_from_slice(b"\0\0\0\x20mdcv");
++        raw.extend_from_slice(&display.to_bytes());
++        raw.extend_from_slice(b"\0\0\0\x0cclli");
++        raw.extend([cll, fall].iter().flat_map(|level| level.to_be_bytes()));
++    }
+     let fourcc = filmcraft_isobmff::FourCc(filmcraft_intermediate::FOURCC);
+     let mut e = SampleEntry::video(fourcc, filmcraft_isobmff::CodecConfig::Unknown { fourcc, raw }, w, h);
+     if let Some(v) = e.video.as_mut() {
+         let [primaries, transfer, matrix] = color;
+         v.color = Some(filmcraft_isobmff::ColorInfo::Nclx { primaries, transfer, matrix, full_range });
++        (v.mastering_display, v.content_light) = hdr.unzip();
+     }
+     e
+ }
+ 
++/// State the levels of the pictures, which are known once all are rendered, in a sample entry that has room for them.
++pub(crate) fn state_light(entry: &mut SampleEntry, (cll, fall): (u16, u16)) {
++    let Some(light) = entry.video.as_mut().and_then(|v| v.content_light.as_mut()) else { return };
++    *light = (cll, fall);
++    if let filmcraft_isobmff::CodecConfig::Unknown { raw, .. } = &mut entry.codec
++        && let Some(at) = raw.windows(4).rposition(|kind| kind == b"clli")
++        && let Some(levels) = raw.get_mut(at + 4..at + 8)
++    {
++        let ([c0, c1], [f0, f1]) = (cll.to_be_bytes(), fall.to_be_bytes());
++        levels.copy_from_slice(&[c0, c1, f0, f1]);
++    }
++}
++
+ impl VideoEncoder for IntermediateEncoder {
+     fn sample_entry(&self) -> SampleEntry {
+         let filmcraft_intermediate::Frame { width, height, chroma, bits, ref alpha, .. } = self.frame;
+         let color = [self.signal.primaries, self.signal.transfer, self.signal.matrix].map(u16::from);
+-        intermediate_description(width as u16, height as u16, filmcraft_intermediate::Config { chroma, bits, alpha: alpha.is_some() }, color, false)
++        let config = filmcraft_intermediate::Config { chroma, bits, alpha: alpha.is_some() };
++        intermediate_description(width as u16, height as u16, config, color, false, self.signal.static_metadata())
+     }
+     fn timescale(&self) -> u32 {
+         self.rate.num as u32
+diff --git a/crates/export/src/format.rs b/crates/export/src/format.rs
+index 420bf97..987f15a 100644
+--- a/crates/export/src/format.rs
++++ b/crates/export/src/format.rs
+@@ -1,3 +1,5 @@
++use filmcraft_isobmff::MasteringDisplay;
++
+ use super::output::OutputSink;
+ use super::run::validate_range;
+ use super::{
+@@ -422,18 +424,30 @@ pub struct ColorSignal {
+     pub primaries: u8,
+     pub transfer: u8,
+     pub matrix: u8,
+-    /// The display a PQ picture was mastered on: its peak in cd/m² and its black in 0.0001 cd/m².
+-    pub mastering: (u32, u32),
++    /// The display a PQ picture was mastered on.
++    pub mastering: MasteringDisplay,
+ }
+ 
+ impl Default for ColorSignal {
+     fn default() -> Self {
+-        ColorSignal { primaries: 1, transfer: 1, matrix: 1, mastering: (1000, 1) }
++        ColorSignal { primaries: 1, transfer: 1, matrix: 1, ..ColorSignal::PQ }
+     }
+ }
+ 
+ impl ColorSignal {
+-    pub const PQ: ColorSignal = ColorSignal { primaries: 9, transfer: 16, matrix: 9, mastering: (1000, 1) };
++    /// Mastered on the display HDR sequences are graded for where nothing names another: BT.2020 with D65 as its white,
++    /// 1000 cd/m² and a black of 0.0001 cd/m².
++    pub const PQ: ColorSignal = ColorSignal {
++        primaries: 9,
++        transfer: 16,
++        matrix: 9,
++        mastering: MasteringDisplay {
++            primaries: [(8_500, 39_850), (6_550, 2_300), (35_400, 14_600)],
++            white_point: (15_635, 16_450),
++            max_luminance: 10_000_000,
++            min_luminance: 1,
++        },
++    };
+     pub const HLG: ColorSignal = ColorSignal { transfer: 18, ..ColorSignal::PQ };
+     pub fn is_hdr(&self) -> bool {
+         matches!(self.transfer, 16 | 18)
+@@ -460,13 +474,12 @@ impl ColorSignal {
+             }
+         }
+     }
+-    /// HDR10 static metadata of a PQ signal: the mastering display (BT.2020/D65, [`Self::mastering`])
+-    /// and (MaxCLL, MaxFALL) = (0, 0), unknown: the levels a source states are not those of the edited
+-    /// pictures. `None` for HLG and SDR. The one definition of these values: the `mdcv` / `clli` boxes
+-    /// and the SEI messages of every encoder come from here.
+-    pub fn static_metadata(&self) -> Option<(filmcraft_isobmff::MasteringDisplay, (u16, u16))> {
+-        let (peak, black) = (f64::from(self.mastering.0), f64::from(self.mastering.1) / 10_000.0);
+-        (self.transfer == 16).then(|| (filmcraft_isobmff::MasteringDisplay::bt2020(peak, black), (0, 0)))
++    /// HDR10 static metadata of a PQ signal: the mastering display and (MaxCLL, MaxFALL) = (0, 0),
++    /// unknown: the levels a source states are not those of the edited pictures, whose own are known once
++    /// they are all rendered, when the exporter puts them into the container. `None` for HLG and SDR. The one
++    /// definition of these values: the `mdcv` / `clli` boxes and the SEI messages of every encoder come from here.
++    pub fn static_metadata(&self) -> Option<(MasteringDisplay, (u16, u16))> {
++        (self.transfer == 16).then_some((self.mastering, (0, 0)))
+     }
+ }
+ 
+diff --git a/crates/export/src/hdr_tests.rs b/crates/export/src/hdr_tests.rs
+index 898931d..472f333 100644
+--- a/crates/export/src/hdr_tests.rs
++++ b/crates/export/src/hdr_tests.rs
+@@ -164,24 +164,38 @@ fn only_pq_has_static_metadata() {
+ /// and subclips they are.
+ #[test]
+ fn the_mastering_display_is_that_of_the_media() {
+-    use crate::job::mastering_display;
++    use filmcraft_isobmff::MasteringDisplay;
+     use filmcraft_project::{ItemKind, TrackKind};
+     let (p, seq, _) = tests::project();
+     let mut p = Arc::unwrap_or_clone(p);
+     let clip = p.sequence(seq).unwrap().video_tracks[0].items[0].item;
+     let rate = FrameRate::FPS_24;
+-    let name = |p: &mut Project, item, peak, black| {
+-        let hdr = filmcraft_color::HdrMetadata { mastering_max_nits: peak, mastering_min_nits: black, max_cll: Some(700.0), max_fall: None };
++    const P3: [(f32, f32); 4] = [(0.68, 0.32), (0.265, 0.69), (0.15, 0.06), (0.3127, 0.329)];
++    let mastering_display = |p: &Project, seq| {
++        let MasteringDisplay { max_luminance, min_luminance, .. } = crate::job::mastering_display(p, seq);
++        (max_luminance / 10_000, min_luminance)
++    };
++    let colours = |p: &Project| {
++        let MasteringDisplay { primaries, white_point, .. } = crate::job::mastering_display(p, seq);
++        (primaries, white_point)
++    };
++    let bt2020 = (ColorSignal::PQ.mastering.primaries, ColorSignal::PQ.mastering.white_point);
++    let name = |p: &mut Project, item, peak: Option<f32>, black| {
++        let mastering_primaries = peak.map(|_| P3);
++        let hdr =
++            filmcraft_color::HdrMetadata { mastering_max_nits: peak, mastering_min_nits: black, max_cll: Some(700.0), max_fall: None, mastering_primaries };
+         p.item_mut(item).unwrap().as_media_mut().unwrap().info.video.as_mut().unwrap().hdr = Some(hdr);
+     };
+     assert_eq!(mastering_display(&p, seq), (1000, 1), "none named");
+     // a level without a display, and peaks no display has
+     for peak in [None, Some(0.0), Some(f32::NAN), Some(20_000.0)] {
+         name(&mut p, clip, peak, Some(0.005));
+-        assert_eq!(mastering_display(&p, seq), (1000, 1), "{peak:?}");
++        assert_eq!((mastering_display(&p, seq), colours(&p)), ((1000, 1), bt2020), "{peak:?}");
+     }
+     name(&mut p, clip, Some(600.0), None);
+     assert_eq!(mastering_display(&p, seq), (600, 1));
++    // green, blue, red, as files have them
++    assert_eq!(colours(&p), ([(13_250, 34_500), (7_500, 3_000), (34_000, 16_000)], (15_635, 16_450)));
+     // a brighter one in a subclip of a sequence nested in this one
+     let kind = p.item(clip).unwrap().kind.clone();
+     let bright = p.add_item("bright", filmcraft_project::Label::Iris, kind, None);
+@@ -195,8 +209,49 @@ fn the_mastering_display_is_that_of_the_media() {
+         p.sequence_mut(outer).unwrap().video_tracks[0].items.push(used);
+     }
+     assert_eq!(mastering_display(&p, seq), (4000, 50));
+-    let signal = ColorSignal { mastering: (4000, 50), ..ColorSignal::PQ };
+-    assert_eq!(signal.static_metadata(), Some((filmcraft_isobmff::MasteringDisplay::bt2020(4000.0, 0.005), (0, 0))));
++    assert_ne!(colours(&p), bt2020, "both name the same colours");
++    // one that names others, or none
++    for other in [Some([(0.708, 0.292), (0.17, 0.797), (0.131, 0.046), (0.3127, 0.329)]), None] {
++        p.item_mut(bright).unwrap().as_media_mut().unwrap().info.video.as_mut().unwrap().hdr.as_mut().unwrap().mastering_primaries = other;
++        assert_eq!((mastering_display(&p, seq), colours(&p)), ((4000, 50), bt2020), "{other:?}");
++    }
++}
++
++/// A PQ movie states the light of its own pictures, in every container and in the app's own format, and says
++/// on which display they were mastered.
++#[test]
++fn a_pq_movie_states_the_light_of_its_pictures() {
++    use crate::encoders::{intermediate_description, state_light};
++    let nits = |nits: f32| filmcraft_color::pq_inverse_eotf(nits / 10_000.0);
++    let mut light = crate::job::Light::default();
++    assert_eq!(light.levels(), (0, 0), "no picture");
++    // the brightest channel counts, whichever it is, but not the alpha; NaN is black
++    let picture = [[nits(1000.0), nits(20.0), 0.0, 1.0], [0.0, nits(100.0), f32::NAN, 1.0], [f32::NAN, 0.0, nits(500.0), 1.0], [0.0, 0.0, 0.0, 1.0]];
++    light.add(&picture.concat(), 4);
++    let near = |(cll, fall): (u16, u16), want: (f32, f32)| (f32::from(cll) / want.0 - 1.0).abs() < 0.01 && (f32::from(fall) / want.1 - 1.0).abs() < 0.01;
++    assert!(near(light.levels(), (1000.0, 400.0)), "{:?}", light.levels());
++    // a darker picture, but brighter on average
++    light.add(&[nits(600.0); 12], 3);
++    assert!(near(light.levels(), (1000.0, 600.0)), "{:?}", light.levels());
++
++    let config = filmcraft_intermediate::Config { chroma: filmcraft_intermediate::Chroma::C422, bits: 10, alpha: false };
++    let mut own = intermediate_description(64, 32, config, [9, 16, 9], false, ColorSignal::PQ.static_metadata());
++    state_light(&mut own, (1000, 400));
++    let mut hevc = filmcraft_isobmff::SampleEntry::hevc(Default::default(), 64, 32);
++    ColorSignal::PQ.apply_to(&mut hevc, false);
++    state_light(&mut hevc, (1000, 400));
++    let mut hlg = filmcraft_isobmff::SampleEntry::hevc(Default::default(), 64, 32);
++    ColorSignal::HLG.apply_to(&mut hlg, false);
++    state_light(&mut hlg, (1000, 400));
++    for (entry, want) in [(own, true), (hevc, true), (hlg, false)] {
++        let mut mux =
++            filmcraft_isobmff::Mp4Writer::new(std::io::Cursor::new(Vec::new()), filmcraft_isobmff::WriterOptions::new(filmcraft_isobmff::Brand::Mov)).unwrap();
++        let track = mux.add_track(filmcraft_isobmff::TrackConfig::new(entry, 24)).unwrap();
++        mux.write_sample(track, filmcraft_isobmff::WriteSample { data: &[0; 8], duration: 1, composition_offset: 0, is_sync: true }).unwrap();
++        let file = filmcraft_isobmff::open(&mux.finish().unwrap().into_inner()[..]).unwrap();
++        let v = file.tracks[0].entries[0].video.clone().unwrap();
++        assert_eq!((v.mastering_display, v.content_light), (want.then_some(ColorSignal::PQ.mastering), want.then_some((1000, 400))));
++    }
+ }
+ 
+ /// #2142: SDR gets its `colr` box as well (nclc in MOV, nclx in MP4), and no HDR metadata.
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index 3005da2..5e0709a 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -66,13 +66,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+-use filmcraft_isobmff::{Brand, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
++use filmcraft_isobmff::{Brand, MasteringDisplay, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+ use filmcraft_project::{ItemId, Project, Sequence};
+ use filmcraft_render::SourceProvider;
+ use filmcraft_time::FrameRate;
+ use rayon::prelude::*;
+ 
+ use crate::audio_out::AudioOut;
++use crate::encoders::state_light;
+ use crate::mkv_out::{EncodedAudio, MkvMux};
+ use crate::pipeline::{Frame, Pipeline};
+ use crate::settings::{AudioCodec, BitrateMode, HardwareEncoding};
+@@ -178,6 +179,8 @@ pub struct Exporter {
+     measured: bool,
+     /// The pass over the pictures under way, from 0 ([`VideoEncoder::passes`]).
+     pass: u32,
++    /// The light of a PQ export's pictures so far.
++    light: Light,
+     /// For the report: this computer's software encoder ran after its hardware encoder declined ([`software_fallback`]),
+     /// or the two passes that were asked for are one.
+     warnings: Vec<String>,
+@@ -234,16 +237,21 @@ pub(crate) fn hdr_output(working_hdr: bool, sdr: bool, format: Format, hdr_avail
+ 
+ /// [`ColorSignal::mastering`] of an HDR export: the brightest of the displays the sequence's media say
+ /// they were mastered on, through nested sequences and subclips. A display named darker than the one the
+-/// pictures were made for has its viewers' screens clip their highlights. Without one, or with a peak no
+-/// PQ display has, the 1000 cd/m² HDR sequences are graded for.
+-pub(crate) fn mastering_display(project: &Project, seq: ItemId) -> (u32, u32) {
++/// pictures were made for has its viewers' screens clip their highlights. Its colours are theirs where all of
++/// them agree, else those of BT.2020. Without a display, or with a peak no PQ display has, the 1000 cd/m² HDR
++/// sequences are graded for.
++pub(crate) fn mastering_display(project: &Project, seq: ItemId) -> MasteringDisplay {
+     let (mut seen, mut pending) = (HashSet::from([seq]), vec![seq]);
+     let mut brightest = None;
++    let mut colours = HashSet::new();
+     while let Some(item) = pending.pop().and_then(|id| project.item(id)) {
+         let hdr = item.as_media().and_then(|m| m.info.video.as_ref()?.hdr);
+         if let Some(peak) = hdr.and_then(|h| h.mastering_max_nits).filter(|n| (1.0..=10_000.0).contains(n)) {
+             let black = hdr.and_then(|h| h.mastering_min_nits).filter(|n| (0.0..peak).contains(n)).map_or(1, |n| (n * 10_000.0).round() as u32);
+-            brightest = brightest.max(Some((peak.round() as u32, black)));
++            brightest = brightest.max(Some(((peak * 10_000.0).round() as u32, black)));
++            let code = |(x, y): (f32, f32)| ((x * 50_000.0).round() as u16, (y * 50_000.0).round() as u16);
++            // no colour lies at 0, which some files say where they don't know
++            colours.insert(hdr.and_then(|h| h.mastering_primaries).map(|xy| xy.map(code)).filter(|xy| xy.iter().all(|(x, y)| *x > 0 && *y > 0)));
+         }
+         item.visit_source_items(|source| {
+             if seen.insert(source) {
+@@ -251,7 +259,51 @@ pub(crate) fn mastering_display(project: &Project, seq: ItemId) -> (u32, u32) {
+             }
+         });
+     }
+-    brightest.unwrap_or(ColorSignal::PQ.mastering)
++    let mut display = ColorSignal::PQ.mastering;
++    if let Some(named) = brightest {
++        (display.max_luminance, display.min_luminance) = named;
++    }
++    let mut colours = colours.into_iter();
++    if let (Some(Some([red, green, blue, white])), None) = (colours.next(), colours.next()) {
++        (display.primaries, display.white_point) = ([green, blue, red], white);
++    }
++    display
++}
++
++/// MaxCLL and MaxFALL of PQ pictures (CTA-861.3): the brightest channel of any pixel, and the largest average over
++/// a picture of the brightest channel of each pixel, in cd/m².
++#[derive(Default)]
++pub(crate) struct Light {
++    brightest: f64,
++    average: f64,
++}
++
++impl Light {
++    /// Take in a picture of `values` floats a pixel, R'G'B' first. They are counted in 12-bit steps: the PQ curve of
++    /// every pixel takes many times as long, and a step is half a percent of the light at most.
++    pub(crate) fn add(&mut self, picture: &[f32], values: usize) {
++        const TOP: usize = 4095;
++        let count = |mut n: Vec<u32>, pixel: &[f32]| {
++            // NaN is black, as in the file
++            let brightest = pixel.iter().take(3).copied().fold(0.0, f32::max).min(1.0);
++            if let Some(n) = n.get_mut((brightest * TOP as f32).round() as usize) {
++                *n += 1;
++            }
++            n
++        };
++        let sum = |a: Vec<u32>, b: Vec<u32>| a.iter().zip(&b).map(|(a, b)| a + b).collect();
++        let none = || vec![0; TOP + 1];
++        let counts = picture.par_chunks(values << 16).map(|part| part.chunks(values).fold(none(), count)).reduce(none, sum);
++        let nits = |code: usize| 10_000.0 * f64::from(filmcraft_color::pq_eotf(code as f32 / TOP as f32));
++        let total: f64 = counts.iter().enumerate().map(|(code, n)| nits(code) * f64::from(*n)).sum();
++        self.brightest = self.brightest.max(counts.iter().rposition(|n| *n > 0).map_or(0.0, nits));
++        self.average = self.average.max(total / (picture.len() / values).max(1) as f64);
++    }
++
++    /// As files state them, in whole cd/m². Of black pictures they are 0, which says unknown.
++    pub(crate) fn levels(&self) -> (u16, u16) {
++        (self.brightest.ceil() as u16, self.average.ceil() as u16)
++    }
+ }
+ 
+ /// The encoder of an export: the user's FFmpeg for what only it writes, else this computer's, else FFmpeg where the computer
+@@ -404,6 +456,7 @@ impl Exporter {
+             audio,
+             measured,
+             pass: 0,
++            light: Light::default(),
+             warnings,
+             queued: Vec::new(),
+             mux: None,
+@@ -689,8 +742,10 @@ impl Exporter {
+             tail.extend(self.venc.flush()?);
+         }
+         // The encoder has its codec headers now, where the track was opened before them (a QSV one errors in
+-        // flush when it never had any), and knows the level of all of the stream.
+-        let entry = self.venc.sample_entry();
++        // flush when it never had any), and knows the level of all of the stream. The light of all its
++        // pictures is known only now too.
++        let mut entry = self.venc.sample_entry();
++        state_light(&mut entry, self.light.levels());
+         if let Some(mux) = self.mux.as_mut() {
+             mux.set_sample_entry(self.vt, entry.clone()).map_err(|e| ExportError::Io(e.to_string()))?;
+         }
+@@ -882,6 +937,9 @@ impl Exporter {
+                 }
+             }
+         };
++        if self.settings.signal.static_metadata().is_some() {
++            timed(Stage::Convert, || self.light.add(&hdr, if self.pipe.alpha { 4 } else { 3 }));
++        }
+         self.venc.encode(&EncoderFrame { width: self.pipe.w, height: self.pipe.h, rgba: &rgba, hdr: self.pipe.float_frames.then_some(hdr.as_slice()), index })
+     }
+ }
+diff --git a/crates/export/src/mkv_out.rs b/crates/export/src/mkv_out.rs
+index 0f6f5ba..8d4d8f1 100644
+--- a/crates/export/src/mkv_out.rs
++++ b/crates/export/src/mkv_out.rs
+@@ -20,6 +20,12 @@ use crate::{AudioCodec, EncodedPacket, ExportError, ExportSettings, Format, Resu
+ /// per-block overhead stays far below the sample data.
+ pub const PCM_BLOCK: usize = 1024;
+ 
++/// The MaxCLL and MaxFALL elements of a track's colour, one after the other, with values of two bytes.
++fn light_elements(cll: u16, fall: u16) -> [u8; 10] {
++    let ([c0, c1], [f0, f1]) = (cll.to_be_bytes(), fall.to_be_bytes());
++    [0x55, 0xBC, 0x82, c0, c1, 0x55, 0xBD, 0x82, f0, f1]
++}
++
+ /// The Matroska track writer of one export.
+ pub struct MkvMux {
+     w: MkvWriter<Out>,
+@@ -208,6 +214,9 @@ impl MkvMux {
+                     luminance_min: f64::from(md.min_luminance) / 10_000.0,
+                 }
+             }),
++            // room for the levels, which `finish` states
++            max_cll: settings.signal.static_metadata().map(|_| u64::from(u16::MAX)),
++            max_fall: settings.signal.static_metadata().map(|_| u64::from(u16::MAX)),
+             ..Color::default()
+         });
+         if !name.is_empty() {
+@@ -336,6 +345,10 @@ impl MkvMux {
+         if private != self.private {
+             out.replace_near_start(&self.private, &private).map_err(|e| ExportError::Io(e.to_string()))?;
+         }
++        if settings.signal.static_metadata().is_some() {
++            let (cll, fall) = entry.video.as_ref().and_then(|v| v.content_light).unwrap_or_default();
++            out.replace_near_start(&light_elements(u16::MAX, u16::MAX), &light_elements(cll, fall)).map_err(|e| ExportError::Io(e.to_string()))?;
++        }
+         out.finish(settings)
+     }
+ }
+diff --git a/crates/export/src/raw_movie.rs b/crates/export/src/raw_movie.rs
+index 69e132c..1a2814a 100644
+--- a/crates/export/src/raw_movie.rs
++++ b/crates/export/src/raw_movie.rs
+@@ -9,7 +9,7 @@ use craft_media::matroska::ebml::{self, Size};
+ use craft_media::matroska::{self, OpenOptions, Track, TrackKind, element_ids as ids};
+ use filmcraft_color::{ColorInfo, Range};
+ use filmcraft_intermediate::{Chroma, Config, Encoder, Frame, MAX_PIXELS, Settings, fits};
+-use filmcraft_isobmff::{Brand, CodecConfig, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
++use filmcraft_isobmff::{Brand, CodecConfig, MasteringDisplay, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+ use filmcraft_time::FrameRate;
+ use rayon::prelude::*;
+ 
+@@ -207,6 +207,22 @@ fn write_picture<W: Write + Seek>(mux: &mut Mp4Writer<W>, track: usize, data: &[
+     mux.write_sample(track, WriteSample { data, duration, composition_offset: 0, is_sync: true }).map_err(|e| ExportError::Io(e.to_string()))
+ }
+ 
++/// The mastering display and the content's levels, if the stream names a display.
++fn mastered(color: &matroska::Color) -> Option<(MasteringDisplay, (u16, u16))> {
++    let named = color.mastering.as_ref()?;
++    let xy = |(x, y): (f64, f64)| ((x * 50_000.0).round() as u16, (y * 50_000.0).round() as u16);
++    let nits = |nits: f64| (nits * 10_000.0).round() as u32;
++    let [red, green, blue] = named.primaries.map(xy);
++    let display = MasteringDisplay {
++        primaries: [green, blue, red],
++        white_point: xy(named.white_point),
++        max_luminance: nits(named.luminance_max),
++        min_luminance: nits(named.luminance_min),
++    };
++    let level = |level: Option<u64>| level.and_then(|l| u16::try_from(l).ok()).unwrap_or(0);
++    Some((display, (level(color.max_cll), level(color.max_fall))))
++}
++
+ fn description(video: &matroska::VideoInfo, config: Config, color: Option<ColorInfo>) -> SampleEntry {
+     // H.273: 2 is unspecified
+     let stated = |code: Option<u64>| code.and_then(|c| u16::try_from(c).ok()).unwrap_or(2);
+@@ -215,7 +231,8 @@ fn description(video: &matroska::VideoInfo, config: Config, color: Option<ColorI
+         (None, Some(c)) => ([stated(c.primaries), stated(c.transfer_characteristics), stated(c.matrix_coefficients)], c.range == Some(2)),
+         (None, None) => ([2; 3], false),
+     };
+-    let mut entry = intermediate_description(video.pixel_width as u16, video.pixel_height as u16, config, codes, full_range);
++    let hdr = video.color.as_ref().filter(|_| codes[1] == 16).and_then(mastered);
++    let mut entry = intermediate_description(video.pixel_width as u16, video.pixel_height as u16, config, codes, full_range, hdr);
+     let (h, v) = video.pixel_aspect();
+     if let (true, CodecConfig::Unknown { raw, .. }, Some(params)) = (h != v, &mut entry.codec, &mut entry.video) {
+         raw.extend_from_slice(b"\0\0\0\x10pasp");
+@@ -303,10 +320,18 @@ mod tests {
+     /// there from its time to the next one's, with its values, transparency and color, beside the sound.
+     #[test]
+     fn a_stream_becomes_a_movie_of_the_same_pictures() {
+-        use craft_media::matroska::{Color, MkvWriter, MuxOptions, TrackSpec};
++        use craft_media::matroska::{Color, MasteringMetadata, MkvWriter, MuxOptions, TrackSpec};
+         const W: u16 = 64;
+         const H: usize = 16;
+-        let hdr = Color { matrix_coefficients: Some(9), primaries: Some(9), transfer_characteristics: Some(16), range: Some(1), ..Default::default() };
++        // a display of P3 colours
++        let mastering = MasteringMetadata {
++            primaries: [(0.68, 0.32), (0.265, 0.69), (0.15, 0.06)],
++            white_point: (0.3127, 0.329),
++            luminance_max: 4000.0,
++            luminance_min: 0.005,
++        };
++        let light = Color { mastering: Some(mastering), max_cll: Some(900), max_fall: Some(300), ..Default::default() };
++        let hdr = Color { matrix_coefficients: Some(9), primaries: Some(9), transfer_characteristics: Some(16), range: Some(1), ..light };
+         let video = TrackSpec {
+             video_size: Some((64, 16)),
+             color: Some(hdr),
+@@ -330,7 +355,16 @@ mod tests {
+         assert_eq!(told.into_inner(), [0, 42, 125]);
+         let movie = filmcraft_codecs::open_bytes("x.mov", movie.into()).unwrap();
+         let (info, rate) = (movie.info(), FrameRate::FPS_23_976);
+-        assert_eq!((info.video.as_ref().unwrap().frame_rate, info.duration), (rate, rate.tick_of(4)));
++        let video = info.video.as_ref().unwrap();
++        assert_eq!((video.frame_rate, info.duration), (rate, rate.tick_of(4)));
++        let mastered = filmcraft_color::HdrMetadata {
++            mastering_max_nits: Some(4000.0),
++            mastering_min_nits: Some(0.005),
++            mastering_primaries: Some([(0.68, 0.32), (0.265, 0.69), (0.15, 0.06), (0.3127, 0.329)]),
++            max_cll: Some(900.0),
++            max_fall: Some(300.0),
++        };
++        assert_eq!(video.hdr, Some(mastered));
+         for (at, n) in [0, 1, 1, 3].into_iter().enumerate() {
+             let f = movie.video_frame(filmcraft_media::FrameRequest::full(rate.tick_of(at as i64))).unwrap();
+             assert_eq!((f.color.matrix, f.color.transfer, f.color.range), (filmcraft_color::Matrix::Bt2020Ncl, filmcraft_color::Transfer::Pq, Range::Limited));
+diff --git a/crates/export/src/ten_bit_tests.rs b/crates/export/src/ten_bit_tests.rs
+index d8cf407..1750826 100644
+--- a/crates/export/src/ten_bit_tests.rs
++++ b/crates/export/src/ten_bit_tests.rs
+@@ -333,7 +333,7 @@ fn color_depth_and_alpha_come_back_from_the_apps_own_format() {
+         let cw = chroma.width(w);
+         let matte: Vec<u16> = (0..w * h).map(|i| (i * 7 % (usize::from(top) + 1)) as u16).collect();
+         let frame = |alpha| Frame { width: w, height: h, chroma, bits, planes: [vec![top / 3; w * h], vec![top / 2; cw * h], vec![top / 4; cw * h]], alpha };
+-        let entry = intermediate_description(w as u16, h as u16, Config { chroma, bits, alpha: true }, codes, full);
++        let entry = intermediate_description(w as u16, h as u16, Config { chroma, bits, alpha: true }, codes, full, None);
+         let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+         let track = mux.add_track(TrackConfig::new(entry, 25)).unwrap();
+         for alpha in [matte.clone(), vec![top; w * h]] {
+@@ -397,7 +397,7 @@ fn decode_time_of_the_apps_own_format() {
+     for alpha in [false, true] {
+         let frame = Frame { width: w, height: h, chroma, bits: 10, planes: planes.clone(), alpha: alpha.then(|| matte.clone()) };
+         let data = Encoder::default().encode(&frame, &Settings { step: 16, band_rows: 1 }).unwrap();
+-        let entry = intermediate_description(w as u16, h as u16, Config { chroma, bits: 10, alpha }, [1, 1, 1], false);
++        let entry = intermediate_description(w as u16, h as u16, Config { chroma, bits: 10, alpha }, [1, 1, 1], false, None);
+         let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+         let track = mux.add_track(TrackConfig::new(entry, 25)).unwrap();
+         for _ in 0..120 {
+diff --git a/crates/platform/src/nvenc/export.rs b/crates/platform/src/nvenc/export.rs
+index 642afac..77076a4 100644
+--- a/crates/platform/src/nvenc/export.rs
++++ b/crates/platform/src/nvenc/export.rs
+@@ -40,21 +40,17 @@ struct NvencEncoder {
+     v16: Vec<u16>,
+ }
+ 
+-/// SEI payload types of the HDR10 static metadata (H.265 Annex D): mastering display colour volume
+-/// and content light level information.
++/// SEI payload type of the mastering display colour volume (H.265 Annex D).
+ const SEI_MASTERING_DISPLAY: u32 = 137;
+-const SEI_CONTENT_LIGHT_LEVEL: u32 = 144;
+ 
+-/// The encoder's signal for an export's colour signal: the VUI code points and, for PQ, the HDR10
+-/// static metadata as SEI messages (the same values and bytes the `mdcv` / `clli` boxes carry:
+-/// [`ColorSignal::static_metadata`]). HLG has no static metadata.
++/// The encoder's signal for an export's colour signal: the VUI code points and, for PQ, the mastering
++/// display as an SEI message (the bytes of the `mdcv` box: [`ColorSignal::static_metadata`]). The light levels,
++/// known only at the end of the export, are in the `clli` box alone: a message that calls them unknown
++/// would hide them from players that believe the stream first. HLG has no static metadata.
+ pub fn nvenc_signal(signal: &ColorSignal) -> Signal {
+     let mut sei = Vec::new();
+-    if let Some((md, (max_cll, max_fall))) = signal.static_metadata() {
++    if let Some((md, _)) = signal.static_metadata() {
+         sei.push(Sei { payload_type: SEI_MASTERING_DISPLAY, payload: md.to_bytes() });
+-        let mut cll = max_cll.to_be_bytes().to_vec();
+-        cll.extend_from_slice(&max_fall.to_be_bytes());
+-        sei.push(Sei { payload_type: SEI_CONTENT_LIGHT_LEVEL, payload: cll });
+     }
+     Signal { primaries: signal.primaries, transfer: signal.transfer, matrix: signal.matrix, sei }
+ }
+@@ -463,7 +459,7 @@ mod tests {
+     fn the_sei_messages_are_the_hdr10_static_metadata() {
+         let pq = nvenc_signal(&ColorSignal::PQ);
+         assert_eq!((pq.primaries, pq.transfer, pq.matrix), (9, 16, 9));
+-        assert_eq!(pq.sei.len(), 2);
++        assert_eq!(pq.sei.len(), 1);
+         // mastering display colour volume (137): the 24-byte payload of ST 2086, the `mdcv` box's bytes
+         let (md, _) = ColorSignal::PQ.static_metadata().unwrap();
+         assert_eq!((pq.sei[0].payload_type, pq.sei[0].payload.as_slice()), (137, md.to_bytes().as_slice()));
+@@ -473,13 +469,6 @@ mod tests {
+             pq.sei[0].payload,
+             [0x21, 0x34, 0x9B, 0xAA, 0x19, 0x96, 0x08, 0xFC, 0x8A, 0x48, 0x39, 0x08, 0x3D, 0x13, 0x40, 0x42, 0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x01]
+         );
+-        // content light level (144): MaxCLL 0, MaxFALL 0 (unknown)
+-        assert_eq!((pq.sei[1].payload_type, pq.sei[1].payload.as_slice()), (144, &[0u8, 0, 0, 0][..]));
+-        // laid out as one SEI RBSP: type, size, payload, ...
+-        let rbsp: Vec<u8> =
+-            pq.sei.iter().flat_map(|m| [m.payload_type as u8, m.payload.len() as u8].into_iter().chain(m.payload.iter().copied())).chain([0x80]).collect();
+-        assert_eq!(&rbsp[..2], &[137, 24]);
+-        assert_eq!(&rbsp[26..], &[144, 4, 0, 0, 0, 0, 0x80]);
+         // HLG: the colour description only; SDR: BT.709, no messages
+         let hlg = nvenc_signal(&ColorSignal::HLG);
+         assert_eq!((hlg.primaries, hlg.transfer, hlg.matrix, hlg.sei.len()), (9, 18, 9, 0));
+diff --git a/crates/platform/tests/nvenc_hevc_hdr_export.rs b/crates/platform/tests/nvenc_hevc_hdr_export.rs
+index a0e124a..d151bcb 100644
+--- a/crates/platform/tests/nvenc_hevc_hdr_export.rs
++++ b/crates/platform/tests/nvenc_hevc_hdr_export.rs
+@@ -179,14 +179,17 @@ fn hdr_sequences_export_as_main_10() {
+         );
+         if want_hdr {
+             let hdr = v.hdr.unwrap_or_else(|| panic!("{name}: no HDR metadata"));
+-            assert_eq!((hdr.mastering_max_nits, hdr.max_cll, hdr.peak_nits()), (Some(1000.0), None, Some(1000.0)), "{name}");
++            assert_eq!(hdr.mastering_max_nits, Some(1000.0), "{name}");
++            // the light of the pictures: no brighter than their display, and brighter than their average
++            let (cll, fall) = (hdr.max_cll.expect("MaxCLL"), hdr.max_fall.expect("MaxFALL"));
++            assert!(cll <= 1010.0 && fall < cll, "{name}: {cll} and {fall}");
+         }
+         // and the sample entry boxes
+         let file = filmcraft_isobmff::open(&bytes[..]).unwrap();
+         let vt = file.track_of_kind(filmcraft_isobmff::TrackKind::Video).expect("a video track");
+         let ve = file.tracks[vt].entries[0].video.clone().expect("a video sample entry");
+         assert!(matches!(ve.color, Some(filmcraft_isobmff::ColorInfo::Nclx { primaries: 9, matrix: 9, full_range: false, .. })), "{name}: {:?}", ve.color);
+-        assert_eq!(ve.mastering_display.is_some() && ve.content_light == Some((0, 0)), pq, "{name}: mdcv / clli");
++        assert_eq!(ve.mastering_display.is_some() && ve.content_light.is_some_and(|(cll, fall)| cll > 0 && fall > 0), pq, "{name}: mdcv / clli");
+ 
+         let pictures = decode_export(&path);
+         if let Some(pictures) = &pictures {
+@@ -223,7 +226,8 @@ fn hdr_sequences_export_as_main_10() {
+                 side.contains("Mastering display metadata") && side.contains("max_luminance=10000000/10000") && side.contains("min_luminance=1/10000"),
+                 "{name}: {side}"
+             );
+-            assert!(side.contains("Content light level metadata") && side.contains("max_content=0") && side.contains("max_average=0"), "{name}: {side}");
++            let (cll, fall) = ve.content_light.unwrap();
++            assert!(side.contains(&format!("max_content={cll}")) && side.contains(&format!("max_average={fall}")), "{name}: {side}");
+         } else {
+             assert!(!side.contains("Mastering display") && !side.contains("Content light level"), "{name}: {side}");
+         }
+@@ -256,18 +260,28 @@ fn the_mastering_display_of_the_source_is_kept() {
+     }
+     let (mut p, seq, m) = project(WorkingSpace::Rec2100Pq);
+     let clip = *m.0.keys().next().unwrap();
+-    let hdr = filmcraft_color::HdrMetadata { mastering_max_nits: Some(4000.0), mastering_min_nits: Some(0.005), max_cll: Some(900.0), max_fall: None };
++    // of P3 colours with D65
++    let hdr = filmcraft_color::HdrMetadata {
++        mastering_max_nits: Some(4000.0),
++        mastering_min_nits: Some(0.005),
++        mastering_primaries: Some([(0.68, 0.32), (0.265, 0.69), (0.15, 0.06), (0.3127, 0.329)]),
++        max_cll: Some(9000.0),
++        max_fall: None,
++    };
+     Arc::make_mut(&mut p).item_mut(clip).unwrap().as_media_mut().unwrap().info.video.as_mut().unwrap().hdr = Some(hdr);
+     for multiplexer in [Multiplexer::Mp4, Multiplexer::Mkv] {
+         let path = tmp(&format!("mastered-{multiplexer:?}"));
+         export(&p, seq, &ExportSettings { multiplexer, ..hevc(path.clone()) }, &m, &Progress::default()).unwrap();
+         let src = filmcraft_codecs::open_bytes(&path, std::fs::read(&path).unwrap().into()).unwrap();
+         // the light levels of the source are not those of the edited pictures
+-        let want = filmcraft_color::HdrMetadata { max_cll: None, ..hdr };
+-        assert_eq!(src.info().video.as_ref().unwrap().hdr, Some(want), "{multiplexer:?}");
++        let got = src.info().video.as_ref().unwrap().hdr.unwrap();
++        assert_eq!(filmcraft_color::HdrMetadata { max_cll: hdr.max_cll, max_fall: None, ..got }, hdr, "{multiplexer:?}");
++        let (cll, fall) = (got.max_cll.unwrap(), got.max_fall.unwrap());
++        assert!(fall < cll && cll < 9000.0, "{multiplexer:?}: {cll} and {fall}");
+         if let Some(ffprobe) = filmcraft_testkit::ffprobe() {
+             let side = first_frame_side_data(&ffprobe, &path);
+             assert!(side.contains("max_luminance=40000000/10000") && side.contains("min_luminance=50/10000"), "{multiplexer:?}: {side}");
++            assert!(side.contains("red_x=34000/50000") && side.contains("green_y=34500/50000"), "{multiplexer:?}: {side}");
+         }
+     }
+ }

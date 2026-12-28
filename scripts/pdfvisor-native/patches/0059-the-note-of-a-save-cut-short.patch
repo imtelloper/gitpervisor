@@ -1,0 +1,88 @@
+Pdfvisor patch 0059 — the note of a save cut short stays while its folder is away
+
+Base: v0.23.2 + 0001-0058.
+
+The next start removed the note of a save (0056) even when the folder could not be read, as with a USB or network drive that
+is not there yet, or when the file it left was still in use. That file then stayed until the same document was saved a day
+later. The note stays now until the file is gone.
+
+- crates/platform/src/leftovers.rs
+
+diff --git a/crates/platform/src/leftovers.rs b/crates/platform/src/leftovers.rs
+index 87ca518d9..0c6d57564 100644
+--- a/crates/platform/src/leftovers.rs
++++ b/crates/platform/src/leftovers.rs
+@@ -37,21 +37,29 @@ fn clear_older(file: &Path, age: Duration) {
+ }
+ 
+ /// Remove the leftovers of saves of `file` that `gone` picks by the process that wrote them and by how long ago, unless
+-/// somebody still writes them.
+-fn remove(file: &Path, gone: impl Fn(u32, Option<Duration>) -> bool) {
+-    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else { return };
+-    let Ok(entries) = std::fs::read_dir(dir) else { return };
++/// somebody still writes them. Whether none of them is left: the folder may be on a drive that is not there now.
++fn remove(file: &Path, gone: impl Fn(u32, Option<Duration>) -> bool) -> bool {
++    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else { return true };
++    let Ok(entries) = std::fs::read_dir(dir) else { return false };
++    let mut all = true;
+     for entry in entries.flatten() {
+         let Some(writer) = entry.file_name().to_str().and_then(|temp| writer_of(temp, name)) else { continue };
+         let Some(plain) = entry.metadata().ok().filter(std::fs::Metadata::is_file) else { continue };
+         let left = plain.modified().ok().and_then(|t| t.elapsed().ok());
+-        if gone(writer, left) && abandoned(&entry.path(), writer) {
+-            match std::fs::remove_file(entry.path()) {
++        if !gone(writer, left) {
++            continue;
++        }
++        let removed = abandoned(&entry.path(), writer) && {
++            let removed = std::fs::remove_file(entry.path());
++            match &removed {
+                 Ok(()) => log::info!("removed what an interrupted save left: {}", entry.path().display()),
+                 Err(e) => log::debug!("{}: {e}", entry.path().display()),
+             }
+-        }
++            removed.is_ok()
++        };
++        all &= removed;
+     }
++    all
+ }
+ 
+ /// Where this process notes its saves.
+@@ -103,7 +111,8 @@ fn note(notes: &Path, dest: &Path) -> std::io::Result<Saving> {
+     Ok(saving)
+ }
+ 
+-/// Remove what the saves noted in `notes` left, but for those of an app that still runs.
++/// Remove what the saves noted in `notes` left, but for those of an app that still runs. The note of one that can't be
++/// removed now stays for the next start.
+ fn clear_noted(notes: &Path) {
+     let Ok(entries) = std::fs::read_dir(notes) else { return };
+     for note in entries.flatten().map(|entry| entry.path()) {
+@@ -114,8 +123,8 @@ fn clear_noted(notes: &Path) {
+             continue;
+         }
+         let mut dest = String::new();
+-        if held.read_to_string(&mut dest).is_ok() && !dest.is_empty() {
+-            remove(Path::new(&dest), |writer, _| writer == noted);
++        if held.read_to_string(&mut dest).is_ok() && !dest.is_empty() && !remove(Path::new(&dest), |writer, _| writer == noted) {
++            continue;
+         }
+         if let Err(e) = std::fs::remove_file(&note) {
+             log::debug!("{}: {e}", note.display());
+@@ -203,6 +212,15 @@ mod tests {
+         assert_eq!(files(&notes), 1, "the note of the save under way stays");
+         drop(running);
+         assert_eq!(files(&notes), 0);
++        // What is on a drive that is not there now is looked for again.
++        let away = dir.join("usb");
++        std::fs::write(notes.join("2147483647-0.saving"), away.join("다.pdf").to_str().unwrap()).unwrap();
++        clear_noted(&notes);
++        assert_eq!(files(&notes), 1);
++        std::fs::create_dir(&away).unwrap();
++        std::fs::write(away.join(".다.pdf.2147483647-0.craft_tmp"), b"half").unwrap();
++        clear_noted(&notes);
++        assert_eq!((files(&away), files(&notes)), (0, 0));
+         // Notes are kept in a folder: a save goes on where that cannot be.
+         assert!(note(&saved, &new).is_err());
+         std::fs::remove_dir_all(&dir).unwrap();

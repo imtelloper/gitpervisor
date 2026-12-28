@@ -58,6 +58,7 @@ import {
   type FileKindSort,
   type FileKindTab,
 } from "../../lib/fileKinds";
+import { offerFfmpegForFilmvisor } from "../../lib/filmvisor-ffmpeg-offer";
 import { openDocWindow, openFolderWindow } from "../../lib/floating";
 import { formatBytes } from "../../lib/format";
 import { errorMessage, ipc, isIpcError } from "../../lib/ipc";
@@ -890,6 +891,7 @@ export function FileTreePanel({
       if (filmvisorAvailable && name.toLowerCase().endsWith(".fcproj")) {
         void ipc
           .filmvisorOpenProjectFile(projectId, path)
+          .then(() => void offerFfmpegForFilmvisor())
           .catch((err: unknown) => pushToast("error", currentMessages().filmvisor.launchFailed(errorMessage(err))));
         return;
       }

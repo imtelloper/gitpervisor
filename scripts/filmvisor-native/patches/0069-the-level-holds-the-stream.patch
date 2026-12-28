@@ -1,0 +1,488 @@
+Filmvisor patch 0069 — the level holds the stream.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+The Quick Sync and Media Foundation encoders state a level for the size of the pictures alone. A quality, or noise, takes many
+times the bits that level allows, and players that go by it refuse the file. The busiest second is measured now, and the
+level (for H.265 the tier too) raised where it is too low, in the container's record and in the parameter sets within it. A Matroska
+header is corrected in place, as the sample entry of an MP4 file was already.
+
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index d4f8890..3005da2 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -185,9 +185,6 @@ pub struct Exporter {
+     queued: Vec<EncodedPacket>,
+     /// Created after the first group was encoded (encoders may finalise their codec config then).
+     mux: Option<Mp4Writer<Out>>,
+-    /// The video track was opened before the encoder knew its codec headers: replace its sample
+-    /// entry once they exist (the `moov` is written at the end, [`Mp4Writer::set_sample_entry`]).
+-    mux_entry_pending: bool,
+     /// Matroska exports write through this instead of `mux`.
+     mkv: Option<MkvMux>,
+     seq: ItemId,
+@@ -410,7 +407,6 @@ impl Exporter {
+             warnings,
+             queued: Vec::new(),
+             mux: None,
+-            mux_entry_pending: false,
+             mkv: None,
+             seq,
+             project: project.clone(),
+@@ -587,11 +583,8 @@ impl Exporter {
+             )?);
+             return Ok(());
+         }
+-        if !self.venc.sample_entry_ready() {
+-            // A hardware encoder may hold its first packet until it is flushed: the track is
+-            // opened with what is known now, and its sample entry is replaced after the flush.
+-            self.mux_entry_pending = true;
+-        }
++        // A hardware encoder may hold its first packet until it is flushed: the track is
++        // opened with what is known now, and its sample entry is replaced after the flush.
+         let file = Out::create(&self.settings)?;
+         let mut opts = WriterOptions::new(self.brand);
+         opts.metadata = self.settings.metadata.udta();
+@@ -695,14 +688,11 @@ impl Exporter {
+         if !flush_first {
+             tail.extend(self.venc.flush()?);
+         }
+-        if self.mux_entry_pending {
+-            // The encoder has its codec headers now (a QSV one errors in flush when it never
+-            // had any): the track opened before them gets the real sample entry.
+-            let entry = self.venc.sample_entry();
+-            if let Some(mux) = self.mux.as_mut() {
+-                mux.set_sample_entry(self.vt, entry).map_err(|e| ExportError::Io(e.to_string()))?;
+-            }
+-            self.mux_entry_pending = false;
++        // The encoder has its codec headers now, where the track was opened before them (a QSV one errors in
++        // flush when it never had any), and knows the level of all of the stream.
++        let entry = self.venc.sample_entry();
++        if let Some(mux) = self.mux.as_mut() {
++            mux.set_sample_entry(self.vt, entry.clone()).map_err(|e| ExportError::Io(e.to_string()))?;
+         }
+         self.write_video(tail)?;
+         self.write_audio(mixed)?;
+@@ -722,7 +712,7 @@ impl Exporter {
+             }
+         }
+         let bytes = match self.mkv.take() {
+-            Some(m) => m.finish(&self.settings)?,
++            Some(m) => m.finish(&self.settings, &entry)?,
+             None => {
+                 let mux = self.mux.take().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
+                 // Upload services and progressive players need the MP4 metadata before media.
+@@ -992,6 +982,41 @@ mod tests {
+         assert_eq!(readbacks.load(Ordering::Relaxed), 2);
+     }
+ 
++    /// What the encoder knows only when it is done, here a higher level, is in the header of either container.
++    #[test]
++    fn the_header_is_that_of_the_encoder_at_its_end() {
++        struct Late(u8);
++        impl VideoEncoder for Late {
++            fn sample_entry(&self) -> SampleEntry {
++                SampleEntry::avc(filmcraft_isobmff::AvcConfig::new(vec![vec![0x67, 100, 0, self.0]], vec![vec![0x68, 1]], 4), 320, 180)
++            }
++            fn timescale(&self) -> u32 {
++                24
++            }
++            fn encode(&mut self, _: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
++                Ok(vec![EncodedPacket { data: vec![0, 0, 0, 1, 0x65], key: true, duration: 1, composition_offset: 0 }])
++            }
++            fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
++                self.0 = 41;
++                Ok(Vec::new())
++            }
++        }
++        let (project, seq, sources) = crate::tests::project();
++        for multiplexer in [crate::Multiplexer::Mp4, crate::Multiplexer::Mkv] {
++            let path = std::env::temp_dir().join(format!("fc-late-header-{}-{multiplexer:?}", std::process::id())).to_string_lossy().into_owned();
++            let gpu_rendering = crate::GpuRendering::Off;
++            let settings = ExportSettings { path: path.clone(), format: Format::Mjpeg, include_audio: false, gpu_rendering, ..Default::default() };
++            let mut job = Exporter::new(project.clone(), seq, &settings, &Progress::default()).unwrap();
++            job.venc = Box::new(Late(30));
++            (job.settings.format, job.settings.multiplexer) = (Format::H264, multiplexer);
++            while !matches!(job.step(&sources, &Progress::default()).unwrap(), Step::Done(_)) {}
++            let file = std::fs::read(&path).unwrap();
++            std::fs::remove_file(&path).unwrap();
++            let sets = [30, 41].map(|level| file.windows(4).filter(|w| *w == [0x67, 100, 0, level]).count());
++            assert_eq!(sets, [0, 1], "{multiplexer:?}");
++        }
++    }
++
+     /// A renderer whose plan fell back to one CPU image hands that picture over with its decline,
+     /// and the export uses it: the frame is drawn once, not again by the host path.
+     pub(crate) fn a_frame_the_renderer_already_drew_on_the_cpu_is_not_rendered_again() {
+diff --git a/crates/export/src/mkv_out.rs b/crates/export/src/mkv_out.rs
+index f03bb1c..0f6f5ba 100644
+--- a/crates/export/src/mkv_out.rs
++++ b/crates/export/src/mkv_out.rs
+@@ -32,6 +32,8 @@ pub struct MkvMux {
+     /// shown is this late on the encoder's clock, and the file's first timestamp is 0.
+     video_delay: i64,
+     audio: Option<AudioTrack>,
++    /// The video track's codec private data, as it is in the header.
++    private: Vec<u8>,
+ }
+ 
+ /// An encoded audio track's initial state, read from its encoder.
+@@ -187,7 +189,7 @@ impl MkvMux {
+         let frame_duration_ns = u64::try_from(frame_duration_ns).map_err(|_| ExportError::Unsupported("Matroska: the frame duration is negative".into()))?;
+         let (codec_id, private) = video_codec(settings, entry)?;
+         let mut video = TrackSpec::new(TrackKind::Video, codec_id);
+-        video.codec_private = private;
++        video.codec_private = private.clone();
+         video.default_duration_ns = Some(frame_duration_ns);
+         video.video_size = Some((width, height));
+         // The encoder's sample entry carries the export signal, but Matroska readers take the
+@@ -229,7 +231,7 @@ impl MkvMux {
+         // every refusal is above: a refused export must not truncate the file already at the path
+         let out = Out::create(settings)?;
+         let w = MkvWriter::new(out, tracks, opts).map_err(io)?;
+-        Ok(MkvMux { w, vt: 0, at, rate, frame_duration_ns, packets: 0, video_delay, audio: audio_track })
++        Ok(MkvMux { w, vt: 0, at, rate, frame_duration_ns, packets: 0, video_delay, audio: audio_track, private })
+     }
+ 
+     pub fn write_video(&mut self, packets: Vec<EncodedPacket>) -> Result<()> {
+@@ -327,8 +329,14 @@ impl MkvMux {
+         Ok(())
+     }
+ 
+-    pub fn finish(self, settings: &ExportSettings) -> Result<u64> {
+-        self.w.finish().map_err(io)?.finish(settings)
++    /// `entry` is the video encoder's now that it is done.
++    pub fn finish(self, settings: &ExportSettings, entry: &SampleEntry) -> Result<u64> {
++        let mut out = self.w.finish().map_err(io)?;
++        let (_, private) = video_codec(settings, entry)?;
++        if private != self.private {
++            out.replace_near_start(&self.private, &private).map_err(|e| ExportError::Io(e.to_string()))?;
++        }
++        out.finish(settings)
+     }
+ }
+ 
+diff --git a/crates/export/src/output.rs b/crates/export/src/output.rs
+index 7452f40..4316865 100644
+--- a/crates/export/src/output.rs
++++ b/crates/export/src/output.rs
+@@ -1,3 +1,5 @@
++use std::io::{Read, Seek};
++
+ use super::format::ExportSettings;
+ use super::{Arc, ExportError, Mutex, PoisonError, Result, Write, pcm};
+ 
+@@ -36,6 +38,20 @@ impl Out {
+         Ok(Out::File(std::io::BufWriter::new(f)))
+     }
+ 
++    /// Put `new` in the place of `old`, which is as long, not empty and in the first 64 KiB.
++    pub(crate) fn replace_near_start(&mut self, old: &[u8], new: &[u8]) -> std::io::Result<()> {
++        self.rewind()?;
++        let mut start = Vec::new();
++        match self {
++            Out::File(w) => w.get_mut().take(1 << 16).read_to_end(&mut start)?,
++            Out::Mem(w) => w.take(1 << 16).read_to_end(&mut start)?,
++        };
++        let at = start.windows(old.len().max(1)).position(|part| part == old).filter(|_| new.len() == old.len());
++        let at = at.ok_or_else(|| std::io::Error::other("internal: the header of the file is not the one that was written"))?;
++        self.seek(std::io::SeekFrom::Start(at as u64))?;
++        self.write_all(new)
++    }
++
+     /// Flush (and hand in-memory output to the sink); returns the file size.
+     pub(crate) fn finish(self, settings: &ExportSettings) -> Result<u64> {
+         let path = &settings.path;
+@@ -57,7 +73,8 @@ impl Out {
+ 
+ fn open_output_file(settings: &ExportSettings, path: &str) -> std::io::Result<std::fs::File> {
+     let mut options = std::fs::OpenOptions::new();
+-    options.read(settings.format.is_mp4_with(settings.effective_multiplexer())).write(true);
++    // what is written is read again: MP4 moves its index to the front, Matroska corrects its header
++    options.read(true).write(true);
+     if settings.exclusive_output {
+         options.create_new(true);
+     } else {
+diff --git a/crates/platform/src/nvenc/hevc.rs b/crates/platform/src/nvenc/hevc.rs
+index 4b2d7a8..ca26a27 100644
+--- a/crates/platform/src/nvenc/hevc.rs
++++ b/crates/platform/src/nvenc/hevc.rs
+@@ -28,21 +28,26 @@ pub fn level_code(level_x10: u8) -> Option<u8> {
+ /// Main / Main 10 profiles: `MaxLumaPs`, `MaxLumaSr`, `MaxBR`, and pictures no wider or taller than
+ /// `sqrt(8 × MaxLumaPs)`). `None` when no Main tier level does (the encoder then chooses).
+ pub fn main_tier_level(width: u32, height: u32, fps: (u32, u32), max_kbps: u32) -> Option<u8> {
+-    // (level × 10, MaxLumaPs, MaxLumaSr, Main tier MaxBR = MaxCPB in kbit/s)
+-    const LEVELS: [(u8, u64, u64, u64); 13] = [
+-        (10, 36_864, 552_960, 128),
+-        (20, 122_880, 3_686_400, 1_500),
+-        (21, 245_760, 7_372_800, 3_000),
+-        (30, 552_960, 16_588_800, 6_000),
+-        (31, 983_040, 33_177_600, 10_000),
+-        (40, 2_228_224, 66_846_720, 12_000),
+-        (41, 2_228_224, 133_693_440, 20_000),
+-        (50, 8_912_896, 267_386_880, 25_000),
+-        (51, 8_912_896, 534_773_760, 40_000),
+-        (52, 8_912_896, 1_069_547_520, 60_000),
+-        (60, 35_651_584, 1_069_547_520, 60_000),
+-        (61, 35_651_584, 2_139_095_040, 120_000),
+-        (62, 35_651_584, 4_278_190_080, 240_000),
++    lowest_level((width, height), fps, max_kbps, false, 0)
++}
++
++/// [`main_tier_level`] in either tier, from the level `least` up.
++fn lowest_level((width, height): (u32, u32), fps: (u32, u32), max_kbps: u32, high_tier: bool, least: u8) -> Option<u8> {
++    // (level × 10, MaxLumaPs, MaxLumaSr, MaxBR = MaxCPB in kbit/s of the Main and the High tier)
++    const LEVELS: [(u8, u64, u64, u64, u64); 13] = [
++        (10, 36_864, 552_960, 128, 0),
++        (20, 122_880, 3_686_400, 1_500, 0),
++        (21, 245_760, 7_372_800, 3_000, 0),
++        (30, 552_960, 16_588_800, 6_000, 0),
++        (31, 983_040, 33_177_600, 10_000, 0),
++        (40, 2_228_224, 66_846_720, 12_000, 30_000),
++        (41, 2_228_224, 133_693_440, 20_000, 50_000),
++        (50, 8_912_896, 267_386_880, 25_000, 100_000),
++        (51, 8_912_896, 534_773_760, 40_000, 160_000),
++        (52, 8_912_896, 1_069_547_520, 60_000, 240_000),
++        (60, 35_651_584, 1_069_547_520, 60_000, 240_000),
++        (61, 35_651_584, 2_139_095_040, 120_000, 480_000),
++        (62, 35_651_584, 4_278_190_080, 240_000, 800_000),
+     ];
+     if fps.1 == 0 {
+         return None;
+@@ -53,13 +58,56 @@ pub fn main_tier_level(width: u32, height: u32, fps: (u32, u32), max_kbps: u32)
+     let side = u64::from(width.max(height));
+     LEVELS
+         .iter()
+-        .find(|(_, max_ps, max_sr, max_br)| {
++        .find(|(level, max_ps, max_sr, main, high)| {
++            let max_br = if high_tier { *high } else { *main };
+             // side² ≤ 8 × MaxLumaPs: the dimension limit without a square root
+-            ps <= *max_ps && sr <= *max_sr && u64::from(max_kbps) <= *max_br && side.saturating_mul(side) <= max_ps.saturating_mul(8)
++            *level >= least && ps <= *max_ps && sr <= *max_sr && u64::from(max_kbps) <= max_br && side.saturating_mul(side) <= max_ps.saturating_mul(8)
+         })
+         .map(|(l, ..)| *l)
+ }
+ 
++/// Raise the level that `config` states where its stream of `size` pictures takes `kbps` in its busiest second and
++/// the level holds less: to the lowest one that does, in the Main tier, which more decoders take, unless that is
++/// beyond 5.2 and the High tier has a lower one. What no level holds is left as it is.
++pub fn raise_level(config: &mut HevcConfig, size: (u32, u32), fps: (u32, u32), kbps: u32) {
++    let stated = config.general_level_idc / 3;
++    let lowest = |high| lowest_level(size, fps, kbps, high, stated);
++    if lowest(config.general_tier_flag) == Some(stated) {
++        return;
++    }
++    let (high, level) = match (lowest(false), lowest(true)) {
++        (Some(main), Some(high)) if main > 52 && high < main => (true, high),
++        (Some(main), _) => (false, main),
++        (None, Some(high)) => (true, high),
++        (None, None) => return,
++    };
++    let Some(code) = level_code(level) else { return };
++    (config.general_tier_flag, config.general_level_idc) = (high, code);
++    // the VPS has two bytes more than the SPS before the record
++    for (kind, start) in [(32, 4), (33, PTL_START)] {
++        for nal in config.arrays.iter_mut().filter(|a| a.nal_type == kind).flat_map(|a| &mut a.nalus) {
++            if let Some(tier) = rbsp_byte(nal, start) {
++                *tier = (*tier & !0x20) | (u8::from(high) << 5);
++            }
++            if let Some(idc) = rbsp_byte(nal, start + PTL_LEN - 1) {
++                *idc = code;
++            }
++        }
++    }
++}
++
++/// Byte `at` of the RBSP of a NAL unit with a header of two bytes, past the emulation prevention bytes before it.
++/// Neither the tier nor the level follows two zeros, so that a change of them asks for no such byte.
++fn rbsp_byte(nal: &mut [u8], at: usize) -> Option<&mut u8> {
++    let mut zeros = 0;
++    let mut kept = 0..=at;
++    nal.get_mut(2..)?.iter_mut().find(|byte| {
++        let prevention = zeros >= 2 && **byte == 3;
++        zeros = if **byte == 0 { zeros + 1 } else { 0 };
++        !prevention && kept.next() == Some(at)
++    })
++}
++
+ /// Bytes of the SPS RBSP before the general profile / tier / level record: `sps_video_parameter_set_id`,
+ /// `sps_max_sub_layers_minus1` and `sps_temporal_id_nesting_flag` share the first one.
+ const PTL_START: usize = 1;
+@@ -189,6 +237,42 @@ mod tests {
+         assert!(main_tier_level(1920, 1080, (30, 1), 18_000).and_then(level_code).is_some());
+     }
+ 
++    /// The level of a stream that takes more than its encoder said is raised in all three places, and nothing else changes.
++    #[test]
++    fn a_level_that_does_not_hold_the_stream_is_raised() {
++        // both have emulation prevention bytes between the tier and the level
++        for (high, sets, depth) in [(false, [VPS, SPS, PPS], 8), (true, [VPS10, SPS10, PPS10], 10)] {
++            let [v, s, p] = sets.map(unhex);
++            let stated = hevc_config(&v, &s, &p, (1280, 720), depth).unwrap();
++            let level = stated.general_level_idc / 3;
++            assert_eq!((stated.general_tier_flag, level), (high, if high { 40 } else { 31 }));
++            for (kbps, want) in [
++                (if high { 30_000 } else { 10_000 }, (high, level)),
++                (35_000, (false, 51)),
++                (60_000, (false, 52)),
++                (100_000, (true, 50)),
++                (200_000, (true, 52)),
++                (700_000, (true, 62)),
++                // no level holds it
++                (900_000, (high, level)),
++            ] {
++                let mut raised = stated.clone();
++                raise_level(&mut raised, (1280, 720), (24, 1), kbps);
++                assert_eq!((raised.general_tier_flag, raised.general_level_idc / 3), want, "{kbps}");
++                // the parameter sets say the same, and so does a record made from them
++                let sets = [raised.vps()[0].to_vec(), raised.sps()[0].to_vec(), raised.pps()[0].to_vec()];
++                assert_eq!(hevc_config(&sets[0], &sets[1], &sets[2], (1280, 720), depth).unwrap(), raised);
++                assert_eq!(sets[2], p);
++                let vps = unescape_rbsp(&sets[0][2..]);
++                assert_eq!(((vps[4] >> 5) & 1 == 1, vps[15] / 3), want, "{kbps}");
++                for (new, old) in sets.iter().zip([&v, &s]) {
++                    assert_eq!(new.len(), old.len());
++                    assert!(new.iter().zip(old).filter(|(a, b)| a != b).count() <= 2);
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn the_record_is_the_sps_it_came_from() {
+         let c = record();
+diff --git a/crates/platform/src/qsv/export.rs b/crates/platform/src/qsv/export.rs
+index 0629347..e38f584 100644
+--- a/crates/platform/src/qsv/export.rs
++++ b/crates/platform/src/qsv/export.rs
+@@ -4,10 +4,12 @@
+ //!
+ //! Both are registered with `filmcraft_export::register_encoder`.
+ 
++use std::collections::VecDeque;
++
+ use filmcraft_export::{
+-    BitrateMode, ColorSignal, EncodedPacket, EncoderFrame, ExportError, ExportSettings, FieldOrder, Format, H264Profile, Result, VideoEncoder,
++    BitrateMode, ColorSignal, EncodedPacket, EncoderFrame, ExportError, ExportSettings, FieldOrder, Format, H264Profile, Result, VideoEncoder, h264_level,
+ };
+-use filmcraft_isobmff::{AvcConfig, SampleEntry};
++use filmcraft_isobmff::{AvcConfig, CodecConfig, SampleEntry};
+ use filmcraft_time::FrameRate;
+ 
+ use super::session::{Codec, Config, MfSource, Packet, Profile, QsvSession};
+@@ -30,6 +32,24 @@ struct QsvEncoder {
+     u16: Vec<u16>,
+     v16: Vec<u16>,
+     sample_entry: Option<SampleEntry>,
++    /// Bytes of the pictures of the last second, and the most a second has had.
++    second: VecDeque<usize>,
++    busiest: usize,
++}
++
++/// Raise the level in `entry` to one that holds `kbps`, what the stream takes in its busiest second. These encoders
++/// choose it from the size alone: a quality, or noise, takes more than that level allows, and strict players refuse the file.
++fn raise_level(entry: &mut SampleEntry, (w, h): (u32, u32), rate: FrameRate, kbps: u32) {
++    match &mut entry.codec {
++        CodecConfig::Avc(c) => {
++            let factor = if c.profile == 100 { H264Profile::High } else { H264Profile::Main }.peak_factor();
++            c.level = c.level.max(h264_level((w, h), rate, kbps, factor));
++            c.sps.iter_mut().filter_map(|sps| sps.get_mut(3)).for_each(|level| *level = c.level);
++        }
++        CodecConfig::Hevc(c) => crate::nvenc::hevc::raise_level(c, (w, h), (rate.num as u32, rate.den as u32), kbps),
++        // AV1 would need its sequence header rewritten in every key picture
++        _ => {}
++    }
+ }
+ 
+ impl QsvEncoder {
+@@ -50,6 +70,8 @@ impl QsvEncoder {
+             u16: Vec::new(),
+             v16: Vec::new(),
+             sample_entry: None,
++            second: VecDeque::new(),
++            busiest: 0,
+         }
+     }
+ 
+@@ -73,6 +95,11 @@ impl QsvEncoder {
+                     .map_err(|e| ExportError::Encode(format!("{name} HEVC Annex B conversion failed: {e}")))?,
+                 Codec::Av1 => p.data,
+             };
++            self.second.push_back(data.len());
++            if self.second.len() as f64 > self.rate.as_f64().ceil() {
++                self.second.pop_front();
++            }
++            self.busiest = self.busiest.max(self.second.iter().sum());
+             out.push(EncodedPacket { data, key: p.key, duration, composition_offset: comp_offset });
+         }
+         Ok(out)
+@@ -252,9 +279,10 @@ impl VideoEncoder for QsvEncoder {
+     fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
+         let packets = self.session.flush().map_err(|e| ExportError::Encode(format!("{} flush failed: {e}", self.source.name())))?;
+         let out = self.make_encoded_packets(packets)?;
+-        if self.sample_entry.is_none() {
++        let Some(entry) = &mut self.sample_entry else {
+             return Err(ExportError::Encode(format!("{} produced no codec sequence header before end of stream", self.source.name())));
+-        }
++        };
++        raise_level(entry, (self.w, self.h), self.rate, u32::try_from(self.busiest / 125 + 1).unwrap_or(u32::MAX));
+         Ok(out)
+     }
+ 
+diff --git a/crates/platform/tests/it/qsv_export.rs b/crates/platform/tests/it/qsv_export.rs
+index 107ae70..a431176 100644
+--- a/crates/platform/tests/it/qsv_export.rs
++++ b/crates/platform/tests/it/qsv_export.rs
+@@ -223,3 +223,54 @@ fn non_windows_qsv_probes_report_unavailable() {
+     assert!(!filmcraft_platform::qsv::av1_hdr_available());
+     assert!(!filmcraft_platform::qsv::is_available());
+ }
++
++/// Players that go by the level refuse a file that breaks it: it holds what the busiest second takes, in the
++/// container and in the parameter sets.
++#[cfg(target_os = "windows")]
++#[test]
++fn the_level_holds_the_stream() {
++    use filmcraft_export::BitrateMode::Crf;
++    use filmcraft_isobmff::CodecConfig;
++    let (w, h, fps) = (640u32, 360u32, 30);
++    let mut x = 1u64;
++    let mut next = || {
++        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
++        (x >> 56) as u8
++    };
++    let noise: Vec<u8> = (0..w * h).flat_map(|_| [next(), next(), next(), 255]).collect();
++    let soft = filmcraft_platform::qsv::export::mf_software_factory as filmcraft_export::EncoderFactory;
++    for (factory, format) in [(factory as filmcraft_export::EncoderFactory, Format::Hevc), (factory, Format::H264), (soft, Format::H264)] {
++        let s = ExportSettings { format, bitrate_mode: Crf, qp: Some(12), include_audio: false, ..Default::default() };
++        let Some(Ok(mut enc)) = factory(format, w, h, FrameRate::new(fps, 1), &s) else {
++            eprintln!("SKIPPED: no such encoder for {format:?} here");
++            continue;
++        };
++        // the pictures roll, for a repeated one takes nothing
++        let mut packets = Vec::new();
++        for index in 0..45u64 {
++            let mut rgba = noise.clone();
++            rgba.rotate_left(index as usize * 4 * 1_237);
++            packets.extend(enc.encode(&filmcraft_export::EncoderFrame { width: w, height: h, rgba: &rgba, hdr: None, index }).unwrap());
++        }
++        let stated = |enc: &dyn filmcraft_export::VideoEncoder| match enc.sample_entry().codec {
++            CodecConfig::Hevc(c) => (c.general_level_idc / 3, c.general_tier_flag, c.sps()[0].to_vec()),
++            CodecConfig::Avc(c) => (c.level, false, c.sps[0].clone()),
++            other => panic!("{other:?}"),
++        };
++        let before = stated(&*enc);
++        packets.extend(enc.flush().unwrap());
++        assert_eq!(packets.len(), 45);
++        let (level, high, sps) = stated(&*enc);
++        let second = |p: &[filmcraft_export::EncodedPacket]| p.iter().map(|p| p.data.len()).sum::<usize>();
++        let kbps = (packets.windows(fps as usize).map(second).max().unwrap() / 125) as u32;
++        eprintln!("{format:?} by {}: {kbps} kbit/s, level {} raised to {level}, high tier {high}", enc.id(), before.0);
++        assert_eq!(sps.len(), before.2.len());
++        if format == Format::H264 {
++            assert_eq!((level, sps[3]), (level.max(filmcraft_export::h264_level((w, h), FrameRate::new(fps, 1), kbps, 1.25)), level));
++        } else {
++            assert!(high || filmcraft_platform::nvenc::hevc::main_tier_level(w, h, (30, 1), kbps).is_some_and(|needed| needed <= level), "{level}");
++        }
++        // noise in this quality is beyond the level that the size asks for
++        assert!(level > before.0, "{format:?}: {level}");
++    }
++}

@@ -1,0 +1,2665 @@
+Filmvisor patch 0068 — export with the users ffmpeg.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+10-bit H.264, two passes over the whole export and MXF (OP1a) go through the FFmpeg the user got: no encoder is
+shipped. Where the system and the drivers have no encoder for H.264, H.265 or AAC it stands in for them, and comes last.
+Two passes render twice, for the pictures of the first would take the space of a raw export. Without FFmpeg, or with one that lacks
+the encoder, the export window and the commands say why.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 04f9531..ca2b167 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -2321,7 +2321,7 @@ fn build() -> Vec<CommandSpec> {
+             "Media…",
+             ["File", "Export"],
+             None,
+-            r#"{"path":str,"preset":str?,"settings":ExportSettings?,"format":"h264|hevc|av1|mjpeg|uncompressed|png|tiff|bmp|jpg|tga|dpx|gif|wav|aiff|aac|mp3|flac"?,"audioCodec":"auto|aac|pcm|flac"?,"flacLevel":0..8=5,"width":u32?,"height":u32?,"fps":f64?,"bitrateKbps":u32?,"bitrateMode":"cbr|vbr1Pass|crf|cqp"?,"crf":0..51?,"qp":0..51?,"multipass":bool?,"spatialAq":bool?,"lookahead":u32?,"scale":f32=1,"audio":bool=true,"quality":0..100,"burnCaptions":bool=false,"alpha":bool=false,"captionSidecar":"srt|vtt|scc|mcc|stl|ttml|dfxp"?,"captionSidecarEveryFrame":bool=false,"loudnessLufs":f64?,"uncompressedPixelFormat":"uyvy8|v210|rgb24"?,"h264Profile":"baseline|main|high"?,"sequence":id?,"range":"entire|inOut|workArea|custom"?,"startSeconds":f64?,"endSeconds":f64?,"wait":bool=false}"#,
++            r#"{"path":str,"preset":str?,"settings":ExportSettings?,"format":"h264|hevc|av1|mjpeg|uncompressed|mxf-op1a|png|tiff|bmp|jpg|tga|dpx|gif|wav|aiff|aac|mp3|flac"?,"audioCodec":"auto|aac|pcm|flac"?,"flacLevel":0..8=5,"width":u32?,"height":u32?,"fps":f64?,"bitrateKbps":u32?,"bitrateMode":"cbr|vbr1Pass|vbr2Pass|crf|cqp"?,"crf":0..51?,"qp":0..51?,"multipass":bool?,"spatialAq":bool?,"lookahead":u32?,"scale":f32=1,"audio":bool=true,"quality":0..100,"burnCaptions":bool=false,"alpha":bool=false,"captionSidecar":"srt|vtt|scc|mcc|stl|ttml|dfxp"?,"captionSidecarEveryFrame":bool=false,"loudnessLufs":f64?,"uncompressedPixelFormat":"uyvy8|v210|rgb24"?,"h264Profile":"baseline|main|high|high10"?,"mxfVideo":"mpeg2|h264"?,"sequence":id?,"range":"entire|inOut|workArea|custom"?,"startSeconds":f64?,"endSeconds":f64?,"wait":bool=false}"#,
+             has_seq,
+             crate::export_tools::export_media
+         ),
+diff --git a/crates/engine/src/export_tests.rs b/crates/engine/src/export_tests.rs
+index 3236519..e149257 100644
+--- a/crates/engine/src/export_tests.rs
++++ b/crates/engine/src/export_tests.rs
+@@ -437,8 +437,9 @@ fn export_integer_parameters_cannot_wrap_or_overflow() {
+     assert!(s.execute("export.resolve", json!({"bitrateKbps":8000.0, "keyframeDistance":48.0})).is_ok(), "integer-valued floats are integers");
+ }
+ 
+-/// `h264Profile` chooses among the profiles there are encoders for; High 10 and all-intra, which
+-/// older settings can hold, are refused by name, and so is a profile that does not exist (#1221).
++/// `h264Profile` chooses among the profiles there are encoders for; High 10, which takes an FFmpeg there is
++/// none of here, and all-intra, which older settings can hold, are refused by name, and so is a profile that
++/// does not exist (#1221).
+ #[test]
+ fn h264_profile_parameters() {
+     let mut s = demo();
+@@ -448,7 +449,7 @@ fn h264_profile_parameters() {
+         let mut p = old.clone();
+         p["format"] = json!("h264");
+         let e = s.execute("export.resolve", p).unwrap_err().to_string();
+-        assert!(e.contains("High 10 and all-intra"), "{old}: {e}");
++        assert!(e.contains("High 10: This takes FFmpeg") || e.contains("all-intra"), "{old}: {e}");
+     }
+     for bad in [json!({"h264Profile": "high12"}), json!({"settings": {"h264Profile": "high444"}})] {
+         assert!(s.execute("export.resolve", bad.clone()).is_err(), "{bad}");
+diff --git a/crates/engine/src/export_tools.rs b/crates/engine/src/export_tools.rs
+index 3884576..610a79a 100644
+--- a/crates/engine/src/export_tools.rs
++++ b/crates/engine/src/export_tools.rs
+@@ -251,7 +251,7 @@ fn apply_rate_control_overrides(settings: &mut ExportSettings, p: &Value, cmd: &
+         settings.max_bitrate_kbps = Some(v);
+     }
+     if let Some(v) = str_p(p, "bitrateMode") {
+-        settings.bitrate_mode = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "bitrateMode: cbr | vbr1Pass | crf | cqp"))?;
++        settings.bitrate_mode = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "bitrateMode: cbr | vbr1Pass | vbr2Pass | crf | cqp"))?;
+     }
+     // either number names its mode, unless one is asked for by name
+     for (key, mode) in [("crf", BitrateMode::Crf), ("qp", BitrateMode::Cqp)] {
+@@ -305,8 +305,11 @@ fn apply_flat_overrides(settings: &mut ExportSettings, p: &Value, cmd: &str) ->
+     if let Some(v) = p.get("uncompressedPixelFormat") {
+         settings.uncompressed_pixel_format = serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "uncompressedPixelFormat: uyvy8 | v210 | rgb24"))?;
+     }
++    if let Some(v) = str_p(p, "mxfVideo") {
++        settings.mxf_video = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "mxfVideo: mpeg2 | h264"))?;
++    }
+     if let Some(v) = str_p(p, "h264Profile") {
+-        settings.h264_profile = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "h264Profile: baseline | main | high"))?;
++        settings.h264_profile = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "h264Profile: baseline | main | high | high10"))?;
+     }
+     if let Some(v) = str_p(p, "audioCodec") {
+         settings.audio.codec = serde_json::from_value(json!(v)).map_err(|_| bad(cmd, "audioCodec: auto | aac | pcm | flac"))?;
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index a1efa64..14fecb7 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -1306,6 +1306,7 @@ pub(crate) fn configure(s: &Session, cache: &Path) {
+     }
+     let ffmpeg = std::env::var_os(FFMPEG_ENV).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
+     trim(&dir, None, MAX_BYTES, SystemTime::now());
++    filmcraft_export::set_ffmpeg(ffmpeg.clone());
+     let bridge = ffmpeg.map(|ffmpeg| Arc::new(Bridge::new(ffmpeg, dir)));
+     if let Some(bridge) = bridge.clone() {
+         filmcraft_media::still::system::set_ffmpeg(bridge.ffmpeg.clone());
+diff --git a/crates/export/src/aac_out.rs b/crates/export/src/aac_out.rs
+index 01a450c..827bd68 100644
+--- a/crates/export/src/aac_out.rs
++++ b/crates/export/src/aac_out.rs
+@@ -13,7 +13,7 @@ use filmcraft_render::SourceProvider;
+ use filmcraft_time::TimeRange;
+ 
+ use crate::audio_out::AudioOut;
+-use crate::{AudioEncoder, ExportError, ExportSettings, Format, Out, Progress, Result, audio_factories};
++use crate::{AudioEncoder, ExportError, ExportSettings, Format, Out, Progress, Result};
+ 
+ /// Whether `path` asks for a raw ADTS stream rather than an MPEG-4 file.
+ pub(crate) fn is_adts_path(path: &str) -> bool {
+@@ -106,12 +106,8 @@ pub(crate) fn export(
+ ) -> Result<(u64, u64)> {
+     let cancelled = || progress.cancel.load(Ordering::Relaxed);
+     let mut a = AudioOut::new(project.clone(), seq, settings, range)?;
+-    let mut enc: Box<dyn AudioEncoder> = audio_factories()
+-        .read()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .iter()
+-        .find_map(|f| f(Format::Aac, a.sr, a.channels as u32, settings))
+-        .ok_or_else(|| ExportError::Unsupported("AAC encoder not available".into()))??;
++    let mut enc: Box<dyn AudioEncoder> =
++        crate::aac_encoder(Format::Aac, a.sr, a.channels as u32, settings).ok_or_else(|| ExportError::Unsupported("AAC encoder not available".into()))??;
+     let entry = enc.sample_entry();
+     let frames = a.remaining();
+     // one second per chunk: memory stays flat however long the range is
+diff --git a/crates/export/src/ffmpeg.rs b/crates/export/src/ffmpeg.rs
+new file mode 100644
+index 0000000..9b2bee1
+--- /dev/null
++++ b/crates/export/src/ffmpeg.rs
+@@ -0,0 +1,745 @@
++//! Encoders of the user's own FFmpeg, for what no encoder of this computer writes: 10-bit H.264, two passes
++//! over the whole export and MXF. Where neither the system nor a driver has an encoder at all, it stands in
++//! for H.264, H.265 and AAC too, and comes last. Nothing of FFmpeg is shipped: [`set_ffmpeg`] names the
++//! program, and without one such exports say where to get it ([`MISSING`]).
++//!
++//! The pictures go into the program raw, through a pipe. The stream it makes of them comes back through
++//! another as Matroska, and goes into the file as that of any other encoder does. An MXF file the program
++//! writes itself, under a name of its own until it is whole ([`Part`]).
++//!
++//! In two passes the pictures are rendered twice. Kept in between they would take the space of the raw or
++//! lightly packed export; what the first pass notes of each picture takes a few kilobytes.
++
++use std::ffi::OsString;
++use std::io::{BufRead, BufReader, Error as IoError, ErrorKind, Read, Write};
++use std::path::{Path, PathBuf};
++use std::process::{Child, Command, Stdio};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
++use std::sync::{Arc, OnceLock, PoisonError, RwLock};
++use std::thread::JoinHandle;
++use std::time::Duration;
++
++use filmcraft_isobmff::{AvcConfig, HevcConfig, SampleEntry};
++use filmcraft_time::FrameRate;
++
++use crate::convert::{rgba_to_yuv422_8, rgbf_to_yuv422_10};
++use crate::raw_movie::{Piece, read_stream};
++use crate::settings::h264_level;
++use crate::{
++    AudioEncoder, BitrateMode, EncodedPacket, EncoderFrame, ExportError, ExportSettings, Format, H264Profile, Matrix, MxfVideo, Result, VideoEncoder,
++    rgba_to_yuv420_8, rgbf_to_yuv420_10,
++};
++
++/// Why an export that takes FFmpeg can't be made without one. The interface translates it.
++pub const MISSING: &str = "This takes FFmpeg. Get it in Gitpervisor and restart Filmvisor.";
++
++/// Why it can't be made with this one. The interface translates it.
++pub const NO_ENCODER: &str = "The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.";
++
++/// The encoders used here, by FFmpeg's names.
++const ENCODERS: [&str; 4] = ["libx264", "libx265", "mpeg2video", "aac"];
++
++/// How many seconds FFmpeg may go without taking a picture, giving one back or ending.
++const PATIENCE: u32 = 120;
++
++/// Pictures handed to FFmpeg that it has yet to read: it goes on while the next is rendered.
++const AHEAD: usize = 2;
++
++/// B-frames in a row, and how many pictures the first one is held back for them (they refer to each other).
++const B_FRAMES: u32 = 3;
++const DELAY: i64 = 2;
++
++/// Samples FFmpeg's AAC encoder puts before the sound.
++const AAC_PRIMING: u32 = 1024;
++
++/// The user's FFmpeg.
++struct Program {
++    path: PathBuf,
++    /// Those of [`ENCODERS`] it has, once asked.
++    encoders: OnceLock<Vec<&'static str>>,
++}
++
++static PROGRAM: RwLock<Option<Arc<Program>>> = RwLock::new(None);
++
++/// The FFmpeg to use, an absolute path; `None` for none.
++pub fn set_ffmpeg(path: Option<PathBuf>) {
++    let program = path.filter(|p| p.is_absolute()).map(|path| Arc::new(Program { path, encoders: OnceLock::new() }));
++    if let Some(program) = program.clone() {
++        // asked now, so that the list of formats needn't wait for the answer; a thread that can't start leaves it to the list
++        let _ = std::thread::Builder::new().name("filmcraft-ffmpeg".into()).spawn(move || {
++            let _ = program.encoders();
++        });
++    }
++    *PROGRAM.write().unwrap_or_else(PoisonError::into_inner) = program;
++}
++
++fn program() -> Option<Arc<Program>> {
++    PROGRAM.read().unwrap_or_else(PoisonError::into_inner).clone()
++}
++
++/// Why FFmpeg's `encoder` can't be used here; `None` when it can.
++pub(crate) fn refusal(encoder: &str) -> Option<&'static str> {
++    match program() {
++        None => Some(MISSING),
++        Some(p) if p.encoders().contains(&encoder) => None,
++        Some(_) => Some(NO_ENCODER),
++    }
++}
++
++/// FFmpeg's encoder for `format`, for a computer that has none.
++pub(crate) fn encoder_of(format: Format) -> Option<&'static str> {
++    Some(match format {
++        Format::H264 => "libx264",
++        Format::Hevc => "libx265",
++        Format::MxfOp1a => "mpeg2video",
++        Format::Aac => "aac",
++        _ => return None,
++    })
++}
++
++impl Program {
++    fn encoders(&self) -> &[&'static str] {
++        self.encoders.get_or_init(|| {
++            let list = self.answer(&["-encoders"]);
++            let listed = |name: &&str| list.lines().any(|line| line.split_whitespace().nth(1) == Some(*name));
++            // x264 and x265 can be built for 8 bits only
++            let deep = |name: &&str| !name.starts_with("libx26") || self.answer(&["-h", &format!("encoder={name}")]).contains("yuv420p10le");
++            let found: Vec<_> = ENCODERS.into_iter().filter(listed).filter(deep).collect();
++            log::info!("{}: encoders {found:?}", self.path.display());
++            found
++        })
++    }
++
++    /// What it writes when asked for `what`; nothing if it doesn't start or end.
++    fn answer(&self, what: &[&str]) -> String {
++        let mut asked = self.command();
++        asked.args(["-hide_banner", "-loglevel", "error"]).args(what).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
++        let mut child = match asked.spawn() {
++            Ok(child) => child,
++            Err(e) => {
++                log::warn!("{}: {e}", self.path.display());
++                return String::new();
++            }
++        };
++        let (sent, got) = channel();
++        if let Some(mut out) = child.stdout.take() {
++            std::thread::spawn(move || {
++                let mut said = Vec::new();
++                let _ = out.read_to_end(&mut said);
++                let _ = sent.send(said);
++            });
++        }
++        let said = got.recv_timeout(Duration::from_secs(20)).unwrap_or_default();
++        let _ = child.kill();
++        let _ = child.wait();
++        String::from_utf8_lossy(&said).into_owned()
++    }
++
++    fn command(&self) -> Command {
++        #[allow(unused_mut)]
++        let mut command = Command::new(&self.path);
++        #[cfg(windows)]
++        {
++            // no console window, and below the priority of the interface
++            use std::os::windows::process::CommandExt;
++            command.creation_flags(0x0800_0000 | 0x0000_4000);
++        }
++        command
++    }
++}
++
++fn io(e: IoError) -> ExportError {
++    ExportError::Io(e.to_string())
++}
++
++fn failed(why: &str) -> ExportError {
++    ExportError::Encode(format!("FFmpeg: {why}"))
++}
++
++/// FFmpeg as it encodes: ended when dropped.
++struct Running {
++    child: Child,
++    /// `None` once it has all of its input.
++    input: Option<Sender<Vec<u8>>>,
++    /// One for each piece of input it has read.
++    taken: Receiver<()>,
++    ahead: usize,
++    stream: Receiver<Piece>,
++    reading: Option<JoinHandle<std::io::Result<()>>>,
++    said: Option<JoinHandle<String>>,
++}
++
++impl Drop for Running {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++    }
++}
++
++/// The next of `from`. It is waited for in steps: a computer that slept meanwhile is not an FFmpeg that hangs.
++fn next<T>(from: &Receiver<T>) -> std::result::Result<T, RecvTimeoutError> {
++    let mut steps = (0..PATIENCE).map(|_| from.recv_timeout(Duration::from_secs(1)));
++    steps.find(|got| !matches!(got, Err(RecvTimeoutError::Timeout))).unwrap_or(Err(RecvTimeoutError::Timeout))
++}
++
++impl Running {
++    /// Start it on `args` in `folder`; `streams`: a Matroska stream comes back.
++    fn start(program: &Program, args: &[OsString], folder: &Path, streams: bool) -> Result<Self> {
++        let mut command = program.command();
++        command.args(args).current_dir(folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
++        let mut child = command.spawn().map_err(|e| failed(&format!("it did not start: {e}")))?;
++        let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
++            return Err(failed("it did not start"));
++        };
++        let (input, pieces) = channel::<Vec<u8>>();
++        let (take, taken) = channel();
++        // ends with the input, or when FFmpeg stops reading
++        std::thread::spawn(move || pieces.iter().take_while(|piece| stdin.write_all(piece).is_ok() && take.send(()).is_ok()).for_each(drop));
++        let (send, stream) = channel();
++        let reading = std::thread::spawn(move || {
++            // a pass that writes no stream ends its output as it ends
++            if streams {
++                read_stream(stdout, |piece| send.send(piece).is_ok())
++            } else {
++                BufReader::new(stdout).read_to_end(&mut Vec::new()).map(|_| drop(send))
++            }
++        });
++        let said = std::thread::spawn(move || {
++            // the first is the cause, the rest what follows from it
++            let mut errors = Vec::new();
++            for line in BufReader::new(stderr).split(b'\n').map_while(std::result::Result::ok) {
++                let line = String::from_utf8_lossy(&line);
++                if errors.len() < 2
++                    && let Some((_, why)) = line.split_once("[error] ").or_else(|| line.split_once("[fatal] "))
++                {
++                    errors.push(why.trim().to_string());
++                }
++            }
++            errors.join("; ")
++        });
++        Ok(Self { child, input: Some(input), taken, ahead: 0, stream, reading: Some(reading), said: Some(said) })
++    }
++
++    fn give(&mut self, piece: Vec<u8>) -> Result<()> {
++        while self.ahead >= AHEAD {
++            next(&self.taken).map_err(|e| self.why(e))?;
++            self.ahead -= 1;
++        }
++        match self.input.as_ref().map(|input| input.send(piece)) {
++            Some(Ok(())) => self.ahead += 1,
++            _ => return Err(self.why(RecvTimeoutError::Disconnected)),
++        }
++        Ok(())
++    }
++
++    /// Why it stopped, or doesn't go on.
++    fn why(&mut self, e: RecvTimeoutError) -> ExportError {
++        if e == RecvTimeoutError::Timeout {
++            return failed("it takes too long");
++        }
++        let _ = self.child.kill();
++        let said = self.said.take().and_then(|said| said.join().ok()).filter(|said| !said.is_empty());
++        failed(&said.unwrap_or_else(|| "it stopped without saying why".into()))
++    }
++
++    /// End its input, and take what is still to come.
++    fn finish(mut self) -> Result<Vec<Piece>> {
++        self.input = None;
++        let mut rest = Vec::new();
++        loop {
++            match next(&self.stream) {
++                Ok(piece) => rest.push(piece),
++                Err(RecvTimeoutError::Disconnected) => break,
++                Err(e) => return Err(self.why(e)),
++            }
++        }
++        let read = self.reading.take().and_then(|reading| reading.join().ok());
++        // its output is at its end, so all that is left is to exit
++        let ended = (0..PATIENCE * 20).find_map(|_| match self.child.try_wait() {
++            Ok(None) => {
++                std::thread::sleep(Duration::from_millis(50));
++                None
++            }
++            ended => ended.ok().flatten(),
++        });
++        match (ended, read) {
++            (Some(status), Some(Ok(()))) if status.success() => Ok(rest),
++            (Some(status), Some(Err(e))) if status.success() => Err(io(e)),
++            (None, _) => Err(self.why(RecvTimeoutError::Timeout)),
++            _ => Err(self.why(RecvTimeoutError::Disconnected)),
++        }
++    }
++}
++
++/// A folder for what an export keeps beside its file, removed with it.
++struct Folder(PathBuf);
++
++impl Folder {
++    fn new() -> Result<Self> {
++        static MADE: AtomicU64 = AtomicU64::new(0);
++        loop {
++            let folder = std::env::temp_dir().join(format!("filmvisor-encode-{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
++            #[allow(unused_mut)]
++            let mut make = std::fs::DirBuilder::new();
++            // the sound of the export is in it: other users must not read it from a shared temporary folder
++            #[cfg(unix)]
++            std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
++            match make.create(&folder) {
++                // one that a process of the same number left
++                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
++                made => return made.map(|()| Self(folder.clone())).map_err(|e| ExportError::Io(format!("{}: {e}", folder.display()))),
++            }
++        }
++    }
++}
++
++impl Drop for Folder {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// The file FFmpeg writes itself, beside the one it becomes; removed unless it does.
++struct Part {
++    at: PathBuf,
++    to: PathBuf,
++}
++
++impl Part {
++    fn of(settings: &ExportSettings) -> Result<Self> {
++        if settings.sink.is_some() || settings.output_file.is_some() {
++            return Err(ExportError::Unsupported(format!("{} is written to a file of its own", settings.format.label())));
++        }
++        let to = std::path::absolute(&settings.path).map_err(|e| ExportError::Io(format!("{}: {e}", settings.path)))?;
++        let mut at = to.clone().into_os_string();
++        at.push(format!(".{}.part", std::process::id()));
++        Ok(Self { at: at.into(), to })
++    }
++
++    /// Give it its name, which with `anew` no other file may have.
++    fn keep(&self, anew: bool) -> Result<()> {
++        let named = |e: IoError| ExportError::Io(format!("{}: {e}", self.to.display()));
++        if std::fs::metadata(&self.at).map_or(0, |m| m.len()) == 0 {
++            return Err(failed("it wrote nothing"));
++        }
++        if anew {
++            std::fs::OpenOptions::new().write(true).create_new(true).open(&self.to).map_err(named)?;
++        }
++        std::fs::rename(&self.at, &self.to).map_err(|e| {
++            if anew {
++                let _ = std::fs::remove_file(&self.to);
++            }
++            named(e)
++        })
++    }
++}
++
++impl Drop for Part {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_file(&self.at);
++    }
++}
++
++/// The frame rates MXF has an edit unit for.
++const MXF_RATES: [FrameRate; 8] = [
++    FrameRate::FPS_23_976,
++    FrameRate::FPS_24,
++    FrameRate::FPS_25,
++    FrameRate::FPS_29_97,
++    FrameRate::FPS_30,
++    FrameRate::FPS_50,
++    FrameRate::FPS_59_94,
++    FrameRate::FPS_60,
++];
++
++/// A video encoder of FFmpeg's.
++struct Video {
++    program: Arc<Program>,
++    encoder: &'static str,
++    settings: ExportSettings,
++    w: u32,
++    h: u32,
++    rate: FrameRate,
++    /// The timecode of the first picture, for a file FFmpeg writes.
++    timecode: String,
++    /// Before what it has open, for they are dropped in this order: a file in use can't be removed on Windows.
++    running: Option<Running>,
++    folder: Folder,
++    part: Option<Part>,
++    /// The pass under way, from 0.
++    pass: u32,
++    /// What the stream says of its codec.
++    config: Option<SampleEntry>,
++    /// Pictures given in this pass, and packets that came back.
++    given: u64,
++    coded: i64,
++}
++
++/// FFmpeg's `encoder` for an export of `w`x`h` pictures with resolved `settings`.
++pub(crate) fn video_encoder(
++    encoder: &'static str,
++    settings: &ExportSettings,
++    (w, h): (u32, u32),
++    rate: FrameRate,
++    timecode: String,
++) -> Result<Box<dyn VideoEncoder>> {
++    let program = program().ok_or_else(|| ExportError::Unsupported(MISSING.into()))?;
++    if let Some(why) = refusal(encoder) {
++        return Err(ExportError::Unsupported(why.into()));
++    }
++    let mut part = None;
++    if settings.format.is_mxf() {
++        if !MXF_RATES.iter().any(|r| r.num.saturating_mul(rate.den) == rate.num.saturating_mul(r.den)) {
++            return Err(ExportError::Unsupported("MXF holds 23.976, 24, 25, 29.97, 30, 50, 59.94 or 60 frames a second".into()));
++        }
++        // High level, whose samples a second are those of 1920x1088 at 30 frames
++        let samples = f64::from(w) * f64::from(h) * rate.as_f64();
++        if settings.mxf_video == MxfVideo::Mpeg2 && (w > 1920 || h > 1088 || samples > 62_668_800.0) {
++            let why = "MPEG-2 4:2:2 holds pictures up to 1920x1080 at 30 frames a second, or 1280x720 at 60: choose H.264 4:2:2";
++            return Err(ExportError::Unsupported(why.into()));
++        }
++        part = Some(Part::of(settings)?);
++    }
++    let folder = Folder::new()?;
++    Ok(Box::new(Video {
++        program,
++        encoder,
++        settings: settings.clone(),
++        w,
++        h,
++        rate,
++        timecode,
++        running: None,
++        folder,
++        part,
++        pass: 0,
++        config: None,
++        given: 0,
++        coded: 0,
++    }))
++}
++
++/// `line` in words, for what holds no text of the user's.
++fn words(line: &str) -> impl Iterator<Item = OsString> {
++    line.split_whitespace().map(OsString::from)
++}
++
++fn file(path: &Path) -> OsString {
++    let mut file = OsString::from("file:");
++    file.push(path);
++    file
++}
++
++const INPUT: &str = "-hide_banner -nostdin -nostats -loglevel level+error -y -protocol_whitelist pipe";
++
++/// Sound as it is in the file [`Video::sound_file`].
++const SOUND: &str = "sound.raw";
++
++impl Video {
++    /// Whether the pictures come in more than 8 bits.
++    fn deep(&self) -> bool {
++        self.settings.encodes_above_8_bit() || self.settings.signal.is_hdr()
++    }
++
++    fn half_height(&self) -> bool {
++        !self.settings.format.is_mxf()
++    }
++
++    fn arguments(&self) -> Vec<OsString> {
++        let Self { settings: s, w, h, encoder, .. } = self;
++        let pixels = format!("yuv42{}p{}", if self.half_height() { 0 } else { 2 }, if self.deep() { "10le" } else { "" });
++        let mut a: Vec<OsString> =
++            words(&format!("{INPUT} -f rawvideo -pix_fmt {pixels} -s {w}x{h} -r {}/{} -i pipe:0", self.rate.num, self.rate.den)).collect();
++        let sound = s.format.is_mxf() && s.has_audio();
++        if sound {
++            a.extend(words(&format!("-protocol_whitelist file -f s24le -ar 48000 -ac {} -i", s.audio.channels)));
++            a.push(file(&self.folder.0.join(SOUND)));
++        }
++        let (primaries, transfer, matrix) = match s.signal.transfer {
++            16 => ("bt2020", "smpte2084", "bt2020nc"),
++            18 => ("bt2020", "arib-std-b67", "bt2020nc"),
++            _ => ("bt709", "bt709", "bt709"),
++        };
++        let aspect = s.pixel_aspect.map(|(n, d)| format!(",setsar={n}/{d}")).unwrap_or_default();
++        a.extend(words(&format!(
++            "-map 0:v:0 {} -vf setparams=range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}{aspect} -c:v {encoder} -pix_fmt {pixels}",
++            if sound { "-map 1:a:0 -c:a pcm_s24le" } else { "" }
++        )));
++        if s.max_threads > 0 {
++            a.extend(words(&format!("-threads {}", s.max_threads)));
++        }
++        a.extend(words(&match *encoder {
++            "mpeg2video" => {
++                // half a second at 24, 25 and 30 frames
++                let group = if (self.rate.as_f64().round() as u32).is_multiple_of(15) { 15 } else { 12 };
++                format!(
++                    "-b:v 50M -minrate 50M -maxrate 50M -bufsize 17825792 -rc_init_occupancy 17825792 -g {group} -bf 2 -flags +cgop -sc_threshold 1000000000"
++                )
++            }
++            "libx265" => self.x265(),
++            _ => self.x264(),
++        }));
++        match &self.part {
++            Some(part) => {
++                // drop-frame is told by the last separator alone
++                a.extend(words(&format!("-timecode {} -f mxf", self.timecode.replacen(';', ":", 2))));
++                a.push(file(&part.at));
++            }
++            None if self.pass + 1 < self.passes() => a.extend(words("-f null -")),
++            None => a.extend(words("-write_crc32 0 -f matroska pipe:1")),
++        }
++        a
++    }
++
++    fn keyint(&self) -> u32 {
++        self.settings.keyframe_distance.unwrap_or(48)
++    }
++
++    /// The buffer holds a second of the peak: a larger one asks for a higher level.
++    fn bitrate(&self) -> String {
++        let s = &self.settings;
++        let (target, max) = (s.bitrate_kbps, s.max_bitrate_kbps.unwrap_or(s.bitrate_kbps));
++        let min = if s.bitrate_mode == BitrateMode::Cbr { format!("-minrate {target}k") } else { String::new() };
++        format!("-b:v {target}k {min} -maxrate {max}k -bufsize {max}k")
++    }
++
++    fn x264(&self) -> String {
++        let s = &self.settings;
++        let profile = match s.h264_profile {
++            _ if !self.half_height() => "high422",
++            H264Profile::Baseline => "baseline",
++            H264Profile::Main => "main",
++            H264Profile::High => "high",
++            H264Profile::High10 => "high10",
++        };
++        let peak = s.max_bitrate_kbps.unwrap_or(s.bitrate_kbps);
++        // x264 writes the level it is told even when the stream is beyond it
++        let level = h264_level((self.w, self.h), self.rate, peak, if self.half_height() { s.h264_profile.peak_factor() } else { 4.0 });
++        let level = level.max(s.h264_level.unwrap_or(0));
++        let rate = match s.bitrate_mode {
++            BitrateMode::Crf => format!("-crf {}", s.qp.unwrap_or(23).min(51)),
++            BitrateMode::Cqp => format!("-qp {}", s.qp.unwrap_or(23).min(51)),
++            _ => self.bitrate(),
++        };
++        let pass = if self.passes() > 1 { format!("-pass {} -passlogfile pass", self.pass + 1) } else { String::new() };
++        format!("-profile:v {profile} -level:v {level} -g {} -bf {} {rate} {pass}", self.keyint(), self.b_frames())
++    }
++
++    fn x265(&self) -> String {
++        let s = &self.settings;
++        let mut p = format!("log-level=error:open-gop=0:bframes={B_FRAMES}:keyint={}", self.keyint());
++        if self.passes() > 1 {
++            p += &format!(":pass={}:stats=pass.log", self.pass + 1);
++        }
++        if let Some((md, (cll, fall))) = s.signal.static_metadata() {
++            let [g, b, r] = md.primaries.map(|(x, y)| format!("({x},{y})"));
++            let (x, y) = md.white_point;
++            p += &format!(":hdr10=1:master-display=G{g}B{b}R{r}WP({x},{y})L({},{}):max-cll={cll},{fall}", md.max_luminance, md.min_luminance);
++        }
++        let rate = match s.bitrate_mode {
++            BitrateMode::Crf => format!("-crf {}", s.qp.unwrap_or(23).min(51)),
++            BitrateMode::Cqp => {
++                p += &format!(":qp={}", s.qp.unwrap_or(23).min(51));
++                String::new()
++            }
++            _ => self.bitrate(),
++        };
++        format!("{rate} -x265-params {p}")
++    }
++
++    fn b_frames(&self) -> u32 {
++        if self.half_height() && self.settings.h264_profile == H264Profile::Baseline && self.encoder == "libx264" { 0 } else { B_FRAMES }
++    }
++
++    /// The picture's planes as FFmpeg reads them.
++    fn raw(&self, f: &EncoderFrame) -> Result<Vec<u8>> {
++        if (f.width, f.height, f.hdr.is_some()) != (self.w, self.h, self.deep()) {
++            return Err(failed("a picture isn't what the export was set up for"));
++        }
++        let (w, h) = (self.w as usize, self.h as usize);
++        let (kr, kb) = self.settings.signal.kr_kb();
++        let matrix = Matrix::new(kr, kb);
++        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
++        if !self.half_height() {
++            (y, u, v) = (vec![0; w * h], vec![0; w / 2 * h], vec![0; w / 2 * h]);
++        }
++        match (f.hdr, self.half_height()) {
++            (None, true) => {
++                let (mut raw, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
++                rgba_to_yuv420_8(f.rgba, w, h, &mut raw, &mut u, &mut v);
++                raw.append(&mut u);
++                raw.append(&mut v);
++                return Ok(raw);
++            }
++            (None, false) => {
++                rgba_to_yuv422_8(f.rgba, w, h, &mut y, &mut u, &mut v);
++                return Ok([y, u, v].iter().flat_map(|plane| plane.iter().map(|code| *code as u8)).collect());
++            }
++            (Some(rgb), true) => rgbf_to_yuv420_10(rgb, w, h, matrix, &mut y, &mut u, &mut v)?,
++            (Some(rgb), false) => rgbf_to_yuv422_10::<3>(rgb, w, h, matrix, &mut y, &mut u, &mut v),
++        }
++        let mut raw = vec![0; (y.len() + u.len() + v.len()) * 2];
++        let mut rest = raw.as_mut_slice();
++        for plane in [y, u, v] {
++            let (bytes, more) = rest.split_at_mut(plane.len() * 2);
++            for (to, code) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&plane) {
++                *to = code.to_le_bytes();
++            }
++            rest = more;
++        }
++        Ok(raw)
++    }
++
++    /// The packets among `pieces`. Their times are the pictures' in whole milliseconds; they come in the order they are decoded.
++    fn packets(&mut self, pieces: impl IntoIterator<Item = Piece>) -> Vec<EncodedPacket> {
++        let FrameRate { num, den } = self.rate;
++        let delay = self.media_start().unwrap_or(0) / den.max(1);
++        let mut packets = Vec::new();
++        for piece in pieces {
++            if let Piece::Block { ms, key, data, .. } = piece {
++                let shown = (ms * num + 500 * den).div_euclid(1000 * den);
++                let offset = (shown - self.coded + delay) * den;
++                packets.push(EncodedPacket { data, key, duration: den as u32, composition_offset: offset as i32 });
++                self.coded += 1;
++            }
++        }
++        packets
++    }
++
++    /// The codec's description, which the stream begins with.
++    fn described(&self, piece: &Piece) -> Result<SampleEntry> {
++        let Piece::Tracks(tracks) = piece else { return Err(failed("its stream doesn't say what it is")) };
++        let private = tracks.first().map(|t| t.codec_private.as_slice()).unwrap_or_default();
++        let (w, h) = (self.w as u16, self.h as u16);
++        let bad = |e: filmcraft_isobmff::Error| failed(&e.to_string());
++        let mut entry = if self.encoder == "libx265" {
++            SampleEntry::hevc(HevcConfig::parse(private).map_err(bad)?, w, h)
++        } else {
++            SampleEntry::avc(AvcConfig::parse(private).map_err(bad)?, w, h)
++        };
++        self.settings.signal.apply_to(&mut entry, false);
++        Ok(entry)
++    }
++}
++
++impl VideoEncoder for Video {
++    fn sample_entry(&self) -> SampleEntry {
++        self.config.clone().unwrap_or_else(|| SampleEntry::avc(AvcConfig::default(), self.w as u16, self.h as u16))
++    }
++
++    fn sample_entry_ready(&self) -> bool {
++        self.config.is_some()
++    }
++
++    fn timescale(&self) -> u32 {
++        self.rate.num as u32
++    }
++
++    fn encode(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
++        let raw = crate::timed(crate::Stage::Convert, || self.raw(f))?;
++        let streams = self.part.is_none() && self.pass + 1 == self.passes();
++        let mut running = match self.running.take() {
++            Some(running) => running,
++            None => Running::start(&self.program, &self.arguments(), &self.folder.0, streams)?,
++        };
++        running.give(raw)?;
++        self.given += 1;
++        if streams && self.config.is_none() {
++            let first = next(&running.stream).map_err(|e| running.why(e))?;
++            self.config = Some(self.described(&first)?);
++        }
++        let ready: Vec<Piece> = running.stream.try_iter().collect();
++        self.running = Some(running);
++        Ok(self.packets(ready))
++    }
++
++    fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
++        let running = self.running.take().ok_or_else(|| failed("it got no picture"))?;
++        let rest = running.finish()?;
++        let packets = self.packets(rest);
++        match self.part.take() {
++            Some(part) => part.keep(self.settings.exclusive_output)?,
++            None if self.coded != self.given as i64 => return Err(failed(&format!("it gave {} of {} pictures", self.coded, self.given))),
++            None => {}
++        }
++        Ok(packets)
++    }
++
++    fn media_start(&self) -> Option<i64> {
++        (self.b_frames() > 0).then_some(DELAY * self.rate.den)
++    }
++
++    fn passes(&self) -> u32 {
++        if self.settings.bitrate_mode == BitrateMode::Vbr2Pass { 2 } else { 1 }
++    }
++
++    fn next_pass(&mut self) -> Result<()> {
++        let running = self.running.take().ok_or_else(|| failed("it got no picture"))?;
++        running.finish()?;
++        (self.pass, self.given) = (self.pass + 1, 0);
++        Ok(())
++    }
++
++    fn sound_file(&self) -> Option<PathBuf> {
++        self.part.as_ref().map(|_| self.folder.0.join(SOUND))
++    }
++
++    fn hardware(&self) -> Option<&'static str> {
++        Some("FFmpeg")
++    }
++
++    fn id(&self) -> &'static str {
++        "ffmpeg"
++    }
++}
++
++/// FFmpeg's own AAC encoder.
++struct Aac {
++    /// `None` once it is at its end.
++    running: Option<Running>,
++    rate: u32,
++    channels: u32,
++}
++
++pub(crate) fn aac_encoder(rate: u32, channels: u32, settings: &ExportSettings) -> Result<Box<dyn AudioEncoder>> {
++    let program = program().ok_or_else(|| ExportError::Unsupported(MISSING.into()))?;
++    let kbps = settings.audio.bitrate_kbps;
++    let args = format!("{INPUT} -f f32le -ar {rate} -ac {channels} -i pipe:0 -map 0:a:0 -c:a aac -b:a {kbps}k -write_crc32 0 -f matroska pipe:1");
++    let running = Running::start(&program, &words(&args).collect::<Vec<_>>(), &std::env::temp_dir(), true)?;
++    Ok(Box::new(Aac { running: Some(running), rate, channels }))
++}
++
++fn units(pieces: impl IntoIterator<Item = Piece>) -> Vec<Vec<u8>> {
++    let unit = |piece| if let Piece::Block { data, .. } = piece { Some(data) } else { None };
++    pieces.into_iter().filter_map(unit).collect()
++}
++
++impl AudioEncoder for Aac {
++    fn sample_entry(&self) -> SampleEntry {
++        // ISO/IEC 14496-3: AAC-LC (2), the index of the rate, the channels
++        let index: u8 = if self.rate == 44_100 { 4 } else { 3 };
++        SampleEntry::aac(vec![2 << 3 | index >> 1, (index & 1) << 7 | (self.channels as u8) << 3], self.channels, self.rate)
++    }
++
++    fn encode(&mut self, planar: &[Vec<f32>]) -> Result<Vec<Vec<u8>>> {
++        let running = self.running.as_mut().ok_or_else(|| failed("it is at its end"))?;
++        let sound = crate::audio_out::interleave(planar);
++        if !sound.is_empty() {
++            running.give(sound.iter().flat_map(|s| s.to_le_bytes()).collect())?;
++        }
++        Ok(units(running.stream.try_iter()))
++    }
++
++    fn flush(&mut self) -> Result<Vec<Vec<u8>>> {
++        self.running.take().map_or(Ok(Vec::new()), |running| running.finish().map(units))
++    }
++
++    fn priming(&self) -> u32 {
++        AAC_PRIMING
++    }
++
++    fn frame_size(&self) -> u32 {
++        1024
++    }
++}
+diff --git a/crates/export/src/format.rs b/crates/export/src/format.rs
+index 8877493..420bf97 100644
+--- a/crates/export/src/format.rs
++++ b/crates/export/src/format.rs
+@@ -2,7 +2,7 @@ use super::output::OutputSink;
+ use super::run::validate_range;
+ use super::{
+     Arc, AudioCodec, AudioSettings, BitrateMode, Deserialize, ExportEffects, ExportError, ExportMetadata, FieldOrder, FrameRate, GpuRendering, H264Profile,
+-    HardwareEncoding, Multiplexer, Result, SampleEntry, Scaling, Serialize, Tick, TimeRange, UncompressedPixelFormat,
++    HardwareEncoding, Multiplexer, MxfVideo, Result, SampleEntry, Scaling, Serialize, Tick, TimeRange, UncompressedPixelFormat,
+ };
+ 
+ /// An export format. A variant missing from [`Format::ALL`] is one this version does not offer: it
+@@ -75,7 +75,8 @@ pub enum Format {
+     /// FLAC (RFC 9639): lossless compressed audio.
+     #[serde(rename = "flac", alias = "Flac")]
+     Flac,
+-    /// Not written by this version.
++    /// MXF OP1a: MPEG-2 4:2:2 or 10-bit H.264 4:2:2 ([`ExportSettings::mxf_video`]) + 24-bit PCM at 48 kHz, written by
++    /// the user's FFmpeg. SDR.
+     #[serde(rename = "mxf-op1a", alias = "MxfOp1a")]
+     MxfOp1a,
+     /// Not written by this version.
+@@ -228,9 +229,10 @@ impl Format {
+         Format::ALL.contains(&self) || self == Format::Intermediate
+     }
+     /// Whether the crate carries an encoder for the format; H.264, H.265, AV1 and AAC use this
+-    /// computer's, registered at runtime ([`register_format_probe`](crate::register_format_probe)).
++    /// computer's, registered at runtime ([`register_format_probe`](crate::register_format_probe)), and MXF the
++    /// user's FFmpeg.
+     pub fn has_builtin_encoder(self) -> bool {
+-        self.is_supported() && !self.is_mp4_video() && self != Format::Aac
++        self.is_supported() && !self.is_mp4_video() && !self.is_mxf() && self != Format::Aac
+     }
+     /// Sound without picture: Waveform Audio, AIFF, AAC Audio, MP3 and FLAC.
+     pub fn is_audio_only(self) -> bool {
+@@ -256,12 +258,13 @@ impl Format {
+         self == Format::Av1 || (self.is_h26x() && mux == Multiplexer::Mp4)
+     }
+     /// The formats this version offers, in the order they are listed.
+-    pub const ALL: [Format; 17] = [
++    pub const ALL: [Format; 18] = [
+         Format::H264,
+         Format::Hevc,
+         Format::Av1,
+         Format::Mjpeg,
+         Format::Uncompressed,
++        Format::MxfOp1a,
+         Format::PngSequence,
+         Format::TiffSequence,
+         Format::BmpSequence,
+@@ -316,6 +319,9 @@ pub struct ExportSettings {
+     /// Uncompressed QuickTime pixel layout ([`Format::Uncompressed`]).
+     #[serde(default)]
+     pub uncompressed_pixel_format: UncompressedPixelFormat,
++    /// The picture of an MXF file ([`Format::MxfOp1a`]).
++    #[serde(default)]
++    pub mxf_video: MxfVideo,
+     /// Encode display-referred SDR (Rec. 709, tone mapped) even when the sequence works in
+     /// Rec. 2100 PQ/HLG. Otherwise an HDR sequence is encoded in its HDR space, and signals it (VUI /
+     /// `colr` / `mdcv` / `clli` / SEI), where this computer's encoder writes HDR
+@@ -478,6 +484,7 @@ impl Default for ExportSettings {
+             part_of_batch: false,
+             max_threads: 0,
+             uncompressed_pixel_format: UncompressedPixelFormat::default(),
++            mxf_video: MxfVideo::default(),
+             sdr: false,
+             alpha: false,
+             frame_size: None,
+@@ -529,7 +536,7 @@ impl ExportSettings {
+         if self.audio.float && self.audio.bits != 32 {
+             return Err(ExportError::Unsupported("floating-point audio is 32-bit: set the sample size to 32".into()));
+         }
+-        let sample_format = self.audio.sample_format();
++        let sample_format = self.sample_format();
+         if (self.has_audio() || self.format.is_audio_only())
+             && !matches!(self.audio_codec(), AudioCodec::Aac | AudioCodec::Mp3)
+             && !self.supports_sample_format(sample_format)
+@@ -556,13 +563,19 @@ impl ExportSettings {
+         Ok(())
+     }
+ 
+-    /// The bitrate settings this computer's encoders have no mode for. Two passes are not among them:
++    /// The bitrate settings no encoder here has a mode for. Two passes are not among them: without FFmpeg
+     /// the export encodes in one ([`BitrateMode::Vbr2Pass`]).
+     fn validate_bitrate_mode(&self) -> Result<()> {
+-        if self.format == Format::H264 && (self.h264_profile == H264Profile::High10 || self.h264_intra_only) {
+-            return Err(ExportError::Unsupported("H.264 High 10 and all-intra export are not supported in this version: choose the High profile".into()));
++        if self.format == Format::H264 && self.h264_intra_only {
++            return Err(ExportError::Unsupported("H.264 all-intra export is not supported in this version".into()));
+         }
+-        if self.bitrate_mode == BitrateMode::Cqp && !crate::cqp_available(self.format) {
++        if self.format == Format::H264
++            && self.h264_profile == H264Profile::High10
++            && let Some(why) = self.ffmpeg_refusal()
++        {
++            return Err(ExportError::Unsupported(format!("H.264 High 10: {why}")));
++        }
++        if self.bitrate_mode == BitrateMode::Cqp && self.ffmpeg_encoder().is_none() && !crate::cqp_available(self.format) {
+             return Err(ExportError::Unsupported(format!(
+                 "{} export does not support CQP (constant quantizer) without an active hardware encoder: choose CBR or VBR",
+                 self.format.label()
+@@ -575,6 +588,24 @@ impl ExportSettings {
+         Ok(())
+     }
+ 
++    /// The encoder of the user's FFmpeg that these settings take, where no encoder of the computer's writes them.
++    pub fn ffmpeg_encoder(&self) -> Option<&'static str> {
++        let two_passes = self.bitrate_mode == BitrateMode::Vbr2Pass;
++        match self.format {
++            Format::MxfOp1a if self.mxf_video == MxfVideo::Mpeg2 => Some("mpeg2video"),
++            Format::MxfOp1a => Some("libx264"),
++            Format::H264 if two_passes || self.h264_profile == H264Profile::High10 => Some("libx264"),
++            Format::Hevc if two_passes => Some("libx265"),
++            _ => None,
++        }
++    }
++
++    /// Why the user's FFmpeg can't write these settings, which nothing else here does; `None` when it can, or isn't
++    /// asked to.
++    pub fn ffmpeg_refusal(&self) -> Option<&'static str> {
++        self.ffmpeg_encoder().and_then(super::ffmpeg::refusal)
++    }
++
+     /// The quality [`BitrateMode::Crf`] asks an encoder to hold, 0 (best) to 51 (smallest); None in the other modes.
+     pub fn constant_quality(&self) -> Option<u32> {
+         (self.bitrate_mode == BitrateMode::Crf).then(|| self.qp.unwrap_or(23).min(51))
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index c92b8f5..d4f8890 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -16,6 +16,10 @@
+ //! web): packets go to the muxer in fixed groups of [`INTERLEAVE`] output frames, each followed by
+ //! the audio up to its end, so the same project and settings give the same bytes on any machine.
+ //!
++//! An encoder may take the pictures more than once ([`VideoEncoder::passes`]): they are rendered again for each
++//! pass, and the sound and the file come with the last. One that writes the file itself, as the user's FFmpeg does
++//! MXF, gets all of the sound first ([`VideoEncoder::sound_file`]).
++//!
+ //! # Overlapping render and encode
+ //!
+ //! Rendering a batch is parallel (rayon); encoding, muxing and the audio are serial and own the
+@@ -57,12 +61,13 @@
+ //!   waiting for the render (large: render-bound; near zero: encode-bound).
+ 
+ use std::collections::HashSet;
++use std::io::Write;
+ use std::panic::{AssertUnwindSafe, catch_unwind};
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use filmcraft_isobmff::{Brand, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+-use filmcraft_project::{ItemId, Project};
++use filmcraft_project::{ItemId, Project, Sequence};
+ use filmcraft_render::SourceProvider;
+ use filmcraft_time::FrameRate;
+ use rayon::prelude::*;
+@@ -74,7 +79,7 @@ use crate::settings::{AudioCodec, BitrateMode, HardwareEncoding};
+ use crate::stats::note_hw_resident_frame;
+ use crate::{
+     AudioEncoder, ColorSignal, EncodedPacket, EncoderFactory, EncoderFrame, ExportError, ExportSettings, Format, HwEncodeWalk, Out, Progress, Report, Result,
+-    Stage, VideoEncoder, audio_factories, export_range, frame_span, note_stage, sound_span, timed, video_factories,
++    Stage, VideoEncoder, aac_encoder, export_range, ffmpeg, frame_span, note_stage, sound_span, stand_in, timed, video_factories,
+ };
+ 
+ /// Output frames per interleaved group: the video packets of these frames, then the audio up to
+@@ -169,9 +174,12 @@ pub struct Exporter {
+     venc: Box<dyn VideoEncoder>,
+     aenc: Option<Box<dyn AudioEncoder>>,
+     audio: Option<AudioOut>,
+-    /// The loudness pass ran (or is not needed).
++    /// The loudness pass ran (or is not needed), and an encoder that writes the file has the sound.
+     measured: bool,
+-    /// For the report: this computer's software encoder ran after its hardware encoder declined ([`software_fallback`]).
++    /// The pass over the pictures under way, from 0 ([`VideoEncoder::passes`]).
++    pass: u32,
++    /// For the report: this computer's software encoder ran after its hardware encoder declined ([`software_fallback`]),
++    /// or the two passes that were asked for are one.
+     warnings: Vec<String>,
+     /// Encoded video packets not written yet (the current [`INTERLEAVE`] group).
+     queued: Vec<EncodedPacket>,
+@@ -191,7 +199,7 @@ pub struct Exporter {
+ 
+ /// Whether [`Exporter`] handles a format.
+ pub fn stepped(format: Format) -> bool {
+-    format.is_mp4_video() || matches!(format, Format::Mjpeg | Format::Uncompressed | Format::Intermediate)
++    format.is_mp4_video() || matches!(format, Format::Mjpeg | Format::Uncompressed | Format::Intermediate | Format::MxfOp1a)
+ }
+ 
+ /// The sample description of a timecode track at `rate` (QuickTime File Format `tmcd`: flag 1
+@@ -203,6 +211,11 @@ pub fn timecode_track_supported(rate: FrameRate) -> bool {
+     timecode_config(rate, false, "").is_some()
+ }
+ 
++/// Start timecode of the first exported frame, `f0` at the output rate, and whether the sequence counts it drop-frame.
++fn start_timecode(q: &Sequence, rate: FrameRate, f0: i64) -> (i64, bool) {
++    (rate.frame_at(q.settings.frame_rate.tick_of(q.start_timecode)).saturating_add(f0), q.settings.drop_frame)
++}
++
+ fn timecode_config(rate: FrameRate, drop_frame: bool, reel: &str) -> Option<filmcraft_isobmff::TimecodeConfig> {
+     let rate = rate.sane();
+     Some(filmcraft_isobmff::TimecodeConfig {
+@@ -244,8 +257,18 @@ pub(crate) fn mastering_display(project: &Project, seq: ItemId) -> (u32, u32) {
+     brightest.unwrap_or(ColorSignal::PQ.mastering)
+ }
+ 
+-fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> Result<(Box<dyn VideoEncoder>, Option<String>)> {
+-    pick_encoder(&video_factories().read().unwrap_or_else(|e| e.into_inner()).clone(), settings.format, w, h, rate, settings)
++/// The encoder of an export: the user's FFmpeg for what only it writes, else this computer's, else FFmpeg where the computer
++/// has none for the format ([`stand_in`]). `timecode` is that of the first picture.
++fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate, timecode: String) -> Result<(Box<dyn VideoEncoder>, Option<String>)> {
++    let by_ffmpeg = |encoder| ffmpeg::video_encoder(encoder, settings, (w, h), rate, timecode);
++    if let Some(encoder) = settings.ffmpeg_encoder() {
++        return by_ffmpeg(encoder).map(|encoder| (encoder, None));
++    }
++    let picked = pick_encoder(&video_factories().read().unwrap_or_else(|e| e.into_inner()).clone(), settings.format, w, h, rate, settings);
++    match stand_in(settings.format) {
++        Some(encoder) if picked.is_err() => by_ffmpeg(encoder).map(|encoder| (encoder, None)),
++        _ => picked,
++    }
+ }
+ 
+ /// What the report says when this computer's software encoder runs after its hardware encoder
+@@ -318,8 +341,16 @@ impl Exporter {
+         let mut settings = settings.clone();
+         // older settings: the computer's encoder is the only one there is, and it encodes in one pass
+         settings.hardware_encoding = HardwareEncoding::Auto;
+-        if settings.bitrate_mode == BitrateMode::Vbr2Pass {
+-            settings.bitrate_mode = BitrateMode::Vbr1Pass;
++        let mut warnings = Vec::new();
++        if settings.format.is_mxf() {
++            settings.bitrate_mode = BitrateMode::Cbr;
++        } else if settings.bitrate_mode == BitrateMode::Vbr2Pass {
++            if let Some(why) = settings.ffmpeg_refusal() {
++                warnings.push(format!("encoded in one pass instead of two: {why}"));
++            }
++            if settings.ffmpeg_encoder().is_none() || !warnings.is_empty() {
++                settings.bitrate_mode = BitrateMode::Vbr1Pass;
++            }
+         }
+         settings.signal = match (hdr_out, pipe.working) {
+             (true, filmcraft_color::WorkingSpace::Rec2100Pq) => ColorSignal { mastering: mastering_display(&project, seq), ..ColorSignal::PQ },
+@@ -332,17 +363,19 @@ impl Exporter {
+         settings.max_bitrate_kbps = Some(r.max_kbps);
+         settings.keyframe_distance = Some(r.keyint);
+         settings.adaptive_bitrate = None;
++        settings.audio.channels = r.channels;
+         let range = export_range(&project, seq, &settings)?;
+         let pipe = Arc::new(Pipeline::new(project.clone(), seq, &settings, hdr_out)?);
+         let (f0, f1) = frame_span(pipe.rate, range);
+         let nframes = (f1 - f0) as u64;
++        let (start, drop_frame) = start_timecode(q, pipe.rate, f0);
++        let timecode = filmcraft_time::format_timecode_frames(start, pipe.rate, drop_frame);
++        let (venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate, timecode)?;
+         if !settings.part_of_batch {
+-            progress.total.store(nframes, Ordering::Relaxed);
+-            progress.set_status(format!("Exporting {} frames ({})", nframes, settings.format.label()));
++            progress.total.store(nframes * u64::from(venc.passes()), Ordering::Relaxed);
+         }
+-        let (venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
+         log::info!("{} export: {} encoder", settings.format.label(), venc.hardware().unwrap_or("software"));
+-        let warnings: Vec<String> = software_fallback(settings.format, declined).into_iter().collect();
++        warnings.extend(software_fallback(settings.format, declined));
+         for w in &warnings {
+             log::warn!("{w}");
+         }
+@@ -351,15 +384,14 @@ impl Exporter {
+         let audio = if settings.has_audio() { Some(AudioOut::new(project.clone(), seq, &settings, sound_span(pipe.rate, range))?) } else { None };
+         let aenc: Option<Box<dyn AudioEncoder>> = match (&audio, settings.audio_codec()) {
+             (Some(a), AudioCodec::Aac) => {
+-                let found =
+-                    audio_factories().read().unwrap_or_else(|e| e.into_inner()).iter().find_map(|f| f(settings.format, a.sr, a.channels as u32, &settings));
++                let found = aac_encoder(settings.format, a.sr, a.channels as u32, &settings);
+                 Some(found.ok_or_else(|| ExportError::Unsupported("this computer's AAC encoder does not take these settings: choose FLAC audio".into()))??)
+             }
+             (Some(a), AudioCodec::Flac) => Some(Box::new(crate::FlacAudio::new(a.sr, a.channels as u32, &settings)?)),
+             _ => None,
+         };
+-        let measured = !settings.effects.loudness.enabled || audio.is_none();
+-        Ok(Self {
++        let measured = audio.is_none() || !settings.effects.loudness.enabled && venc.sound_file().is_none();
++        let job = Self {
+             pipe,
+             f0,
+             f1,
+@@ -374,6 +406,7 @@ impl Exporter {
+             aenc,
+             audio,
+             measured,
++            pass: 0,
+             warnings,
+             queued: Vec::new(),
+             mux: None,
+@@ -385,7 +418,43 @@ impl Exporter {
+             at: None,
+             t0: web_time::Instant::now(),
+             settings,
+-        })
++        };
++        job.tell_what(progress);
++        Ok(job)
++    }
++
++    /// Say what is under way.
++    fn tell_what(&self, progress: &Progress) {
++        if self.settings.part_of_batch {
++            return;
++        }
++        let (n, format, k) = (self.frames(), self.settings.format.label(), self.pass + 1);
++        progress.set_status(match self.venc.passes() {
++            1 => format!("Exporting {n} frames ({format})"),
++            of => format!("Exporting {n} frames ({format}), pass {k} of {of}"),
++        });
++    }
++
++    /// Whether the file is written by this exporter in this pass, from the packets of its encoder.
++    fn muxes(&self) -> bool {
++        self.pass + 1 == self.venc.passes() && self.venc.sound_file().is_none()
++    }
++
++    /// Write all of the sound to `path`, for an encoder that writes the file itself.
++    fn write_sound(&mut self, path: &std::path::Path, sources: &dyn SourceProvider, progress: &Progress) -> Result<()> {
++        let Some(audio) = self.audio.as_mut() else { return Ok(()) };
++        let io = |e: std::io::Error| ExportError::Io(e.to_string());
++        let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(io)?);
++        let mut pcm = Vec::new();
++        while let Some(planar) = audio.pull(audio.out.saturating_add(i64::from(audio.sr)), sources) {
++            if progress.cancel.load(Ordering::Relaxed) {
++                return Err(ExportError::Cancelled);
++            }
++            pcm.clear();
++            crate::pcm::encode(crate::pcm::PcmContainer::Wav, &crate::audio_out::interleave(&planar), self.settings.sample_format(), &mut pcm);
++            out.write_all(&pcm).map_err(io)?;
++        }
++        out.flush().map_err(io)
+     }
+ 
+     /// Frames in the export.
+@@ -489,14 +558,6 @@ impl Exporter {
+         Ok(())
+     }
+ 
+-    /// Start timecode of the first exported frame, at the output rate, and whether the sequence
+-    /// counts it drop-frame.
+-    fn start_timecode(&self) -> Result<(i64, bool)> {
+-        let q = self.project.sequence(self.seq).ok_or(ExportError::NoSequence)?;
+-        let start = self.pipe.rate.frame_at(q.settings.frame_rate.tick_of(q.start_timecode)).saturating_add(self.f0);
+-        Ok((start, q.settings.drop_frame))
+-    }
+-
+     /// Create the muxer and its tracks (after the first batch was encoded).
+     fn open_mux(&mut self) -> Result<()> {
+         if self.settings.effective_multiplexer() == crate::Multiplexer::Mkv {
+@@ -539,8 +600,8 @@ impl Exporter {
+         vcfg.media_start = self.venc.media_start();
+         self.vt = mux.add_track(vcfg).map_err(|e| ExportError::Io(e.to_string()))?;
+         if self.settings.timecode_track {
+-            let (start, drop) = self.start_timecode()?;
+             let rate = self.pipe.rate;
++            let (start, drop) = start_timecode(self.project.sequence(self.seq).ok_or(ExportError::NoSequence)?, rate, self.f0);
+             let tc = timecode_config(rate, drop && rate.supports_drop_frame(), &self.settings.reel_name)
+                 .ok_or_else(|| ExportError::Unsupported(format!("a timecode track can't describe {}/{} fps", rate.num, rate.den)))?;
+             let start = u32::try_from(start).map_err(|_| ExportError::Unsupported(format!("start timecode frame {start} doesn't fit a timecode track")))?;
+@@ -578,7 +639,7 @@ impl Exporter {
+         }
+         let _ = filmcraft_media::pending::take();
+         if !self.measured {
+-            if !self.settings.part_of_batch {
++            if !self.settings.part_of_batch && self.settings.effects.loudness.enabled {
+                 progress.set_status("Measuring loudness");
+             }
+             let a = self.audio.as_mut().ok_or_else(|| ExportError::Encode("internal: the audio pipeline was not created".into()))?;
+@@ -588,17 +649,34 @@ impl Exporter {
+                 return Ok(Step::Pending);
+             }
+             *progress.loudness.lock().unwrap_or_else(|e| e.into_inner()) = a.loudness;
+-            self.measured = true;
+-            if !self.settings.part_of_batch {
+-                progress.set_status(format!("Exporting {} frames ({})", self.frames(), self.settings.format.label()));
++            if let Some(path) = self.venc.sound_file() {
++                if !self.settings.part_of_batch {
++                    progress.set_status(format!("Exporting audio ({})", self.settings.format.label()));
++                }
++                self.write_sound(&path, sources, progress)?;
+             }
++            self.measured = true;
++            self.tell_what(progress);
+             return Ok(Step::Progress);
+         }
+         if self.next < self.f1 {
+             return self.step_batch(sources, progress);
+         }
+         self.ahead = None;
++        if self.pass + 1 < self.venc.passes() {
++            self.venc.next_pass()?;
++            self.pass += 1;
++            self.next = self.f0;
++            self.tell_what(progress);
++            return Ok(Step::Progress);
++        }
+         let finishing = web_time::Instant::now();
++        if !self.muxes() {
++            self.venc.flush()?;
++            let bytes = std::fs::metadata(&self.settings.path).map(|m| m.len()).unwrap_or(0);
++            note_stage(Stage::Finish, finishing.elapsed());
++            return Ok(self.done(bytes, progress));
++        }
+         let mixed = self.audio.as_mut().and_then(|a| a.rest(sources));
+         if filmcraft_media::pending::take() {
+             return Ok(Step::Pending);
+@@ -654,6 +732,11 @@ impl Exporter {
+             }
+         };
+         note_stage(Stage::Finish, finishing.elapsed());
++        Ok(self.done(bytes, progress))
++    }
++
++    /// The file is complete, with `bytes`: say so.
++    fn done(&mut self, bytes: u64, progress: &Progress) -> Step {
+         let secs = self.t0.elapsed().as_secs_f64();
+         let nframes = self.frames();
+         if !self.settings.part_of_batch {
+@@ -666,7 +749,7 @@ impl Exporter {
+                 None => format!("Done in {secs:.1}s ({encoder})"),
+             });
+         }
+-        Ok(Step::Done(Report {
++        Step::Done(Report {
+             path: self.settings.path.clone(),
+             frames: nframes,
+             seconds: secs,
+@@ -675,7 +758,7 @@ impl Exporter {
+             encoder: Some(self.venc.hardware().unwrap_or("software").to_string()),
+             encoder_id: self.venc.id().to_string(),
+             warnings: std::mem::take(&mut self.warnings),
+-        }))
++        })
+     }
+ 
+     /// Encode (and mux) the batch starting at `self.next`, rendering the one after it meanwhile.
+@@ -748,7 +831,8 @@ impl Exporter {
+         // the audio of every interleave group that ends in this batch, mixed before encoding so a
+         // pending source stops the step before any frame of the batch is encoded (the audio position has
+         // already moved though: known web issue, see the module docs)
+-        let cuts: Vec<i64> = (f + 1..=end).filter(|&g| (g - self.f0) % INTERLEAVE == 0).collect();
++        let muxes = self.muxes();
++        let cuts: Vec<i64> = (f + 1..=end).filter(|&g| muxes && (g - self.f0) % INTERLEAVE == 0).collect();
+         let mut mixed = Vec::with_capacity(cuts.len());
+         if let Some(sr) = self.audio.as_ref().map(|a| a.sr) {
+             let t = web_time::Instant::now();
+diff --git a/crates/export/src/lib.rs b/crates/export/src/lib.rs
+index 5c8cce1..f74f55b 100644
+--- a/crates/export/src/lib.rs
++++ b/crates/export/src/lib.rs
+@@ -5,7 +5,8 @@
+ //! are shared atomics so the UI (Export mode, header progress) and MCP can observe/cancel jobs.
+ //!
+ //! Video encoders implement [`VideoEncoder`]; the platform layer registers this computer's with
+-//! [`register_encoder`] (H.264, H.265, AV1) and [`register_audio_encoder`] (AAC). Built in:
++//! [`register_encoder`] (H.264, H.265, AV1) and [`register_audio_encoder`] (AAC). The user's own FFmpeg, if
++//! the host names one ([`set_ffmpeg`]), encodes what they don't and writes MXF. Built in:
+ //! Motion-JPEG and uncompressed video (MOV), PNG / TIFF / BMP / JPEG / Targa / DPX sequences, GIF,
+ //! WAV, AIFF, FLAC and MP3.
+ //!
+@@ -49,6 +50,7 @@ use serde::{Deserialize, Serialize};
+ 
+ mod convert;
+ mod encoders;
++mod ffmpeg;
+ mod format;
+ mod output;
+ mod registry;
+@@ -59,6 +61,7 @@ mod still_encode;
+ pub use convert::{Matrix, rgba_to_yuv420_8, rgbf_to_yuv420_10};
+ pub use filmcraft_intermediate as intermediate;
+ pub(crate) use encoders::FlacAudio;
++pub use ffmpeg::{MISSING, NO_ENCODER, set_ffmpeg};
+ pub use format::{ColorSignal, ExportSettings, Format, H264Pass};
+ use output::Out;
+ pub use output::{OutputSink, path_is_file};
+@@ -70,7 +73,7 @@ pub use registry::{
+     idle_renderer_count, register_audio_encoder, register_background_thread_start, register_cqp_probe, register_encoder, register_format_probe,
+     register_frame_renderer, register_hdr_probe, release_idle_renderers, unavailable_reason,
+ };
+-use registry::{audio_factories, video_factories};
++use registry::{aac_encoder, stand_in, video_factories};
+ pub(crate) use registry::{keep_idle_renderers, take_frame_renderer};
+ #[cfg(test)]
+ use run::gif_delay_cs;
+@@ -167,18 +170,18 @@ pub struct Report {
+     pub seconds: f64,
+     pub bytes: u64,
+     pub render_fps: f64,
+-    /// The video encoder that ran: the hardware encoder's name ("NVENC", "VideoToolbox"), or
++    /// The video encoder that ran: the hardware encoder's name ("NVENC", "VideoToolbox"), "FFmpeg", or
+     /// "software" for a software one. `None` for exports without one (audio, image sequences, GIF).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub encoder: Option<String>,
+     /// A stable identifier of the encoder that wrote the stream: "software", "nvenc",
+-    /// "videotoolbox", "media_foundation". A consumer compares this; `encoder` is the
++    /// "videotoolbox", "media_foundation", "ffmpeg". A consumer compares this; `encoder` is the
+     /// readable text. An image sequence, and every report that is not an export, leaves it
+     /// empty.
+     #[serde(skip_serializing_if = "String::is_empty")]
+     pub encoder_id: String,
+     /// What the user should know about how the export ran: the hardware encoder declined it (and
+-    /// why), and this computer's software encoder ran instead.
++    /// why), and this computer's software encoder ran instead; it was encoded in one pass, not two.
+     #[serde(skip_serializing_if = "Vec::is_empty")]
+     pub warnings: Vec<String>,
+ }
+diff --git a/crates/export/src/raw_movie.rs b/crates/export/src/raw_movie.rs
+index 6a1fcea..69e132c 100644
+--- a/crates/export/src/raw_movie.rs
++++ b/crates/export/src/raw_movie.rs
+@@ -3,7 +3,7 @@
+ //! is read as it comes, so the raw pictures, gigabytes a minute, are never in a file.
+ 
+ use std::io::{BufReader, Error as IoError, ErrorKind, Read, Seek, Write};
+-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
++use std::sync::mpsc::{Receiver, sync_channel};
+ 
+ use craft_media::matroska::ebml::{self, Size};
+ use craft_media::matroska::{self, OpenOptions, Track, TrackKind, element_ids as ids};
+@@ -41,7 +41,7 @@ pub fn write_raw_movie<W: Write + Seek>(from: impl Read + Send, to: W, config: C
+     // two pictures ahead: FFmpeg goes on while one is encoded
+     let (pieces, taken) = sync_channel(2);
+     std::thread::scope(|scope| {
+-        let reading = scope.spawn(move || read_stream(from, &pieces));
++        let reading = scope.spawn(move || read_stream(from, |piece| pieces.send(piece).is_ok()));
+         // ends the reading as well when it fails: `taken` is gone then
+         let written = write_movie(taken, to, config, color, at);
+         reading.join().map_err(|_| ExportError::Io("reading the raw pictures failed".into()))?.map_err(|e| ExportError::Io(e.to_string()))?;
+@@ -49,34 +49,30 @@ pub fn write_raw_movie<W: Write + Seek>(from: impl Read + Send, to: W, config: C
+     })
+ }
+ 
+-enum Piece {
++/// What [`read_stream`] finds.
++pub(crate) enum Piece {
+     Tracks(Vec<Track>),
+-    /// The track's number, the time in milliseconds and the data.
+-    Block(u64, i64, Vec<u8>),
++    Block {
++        /// The track's number.
++        of: u64,
++        ms: i64,
++        key: bool,
++        data: Vec<u8>,
++    },
+ }
+ 
+ fn invalid(what: &str) -> IoError {
+     IoError::new(ErrorKind::InvalidData, format!("the raw stream {what}"))
+ }
+ 
+-/// Hand on what `from` holds until it ends, or nobody takes it any more.
+-fn read_stream(from: impl Read, to: &SyncSender<Piece>) -> std::io::Result<()> {
++/// Hand on what `from` holds until it ends, or `to` takes no more. The tracks come as soon as they are described,
++/// which an encoder does with its first picture and long before it gives one back.
++pub(crate) fn read_stream(from: impl Read, mut to: impl FnMut(Piece) -> bool) -> std::io::Result<()> {
+     let mut from = BufReader::new(from);
+-    // everything ahead of the first cluster, in which the tracks are described
++    // everything up to the description of the tracks
+     let mut head = Some(Vec::new());
+     let mut cluster = 0;
+     while let Some((id, size, bytes)) = element(&mut from)? {
+-        if id == ids::CLUSTER
+-            && let Some(head) = head.take()
+-        {
+-            let file = matroska::open_with(head, &OpenOptions { index: false, ..Default::default() }).map_err(|e| invalid(&e.to_string()))?;
+-            if file.info.timestamp_scale != 1_000_000 {
+-                return Err(invalid("doesn't count in milliseconds"));
+-            }
+-            if to.send(Piece::Tracks(file.tracks)).is_err() {
+-                return Ok(());
+-            }
+-        }
+         if let Some(head) = &mut head {
+             head.extend_from_slice(&bytes);
+         }
+@@ -94,7 +90,9 @@ fn read_stream(from: impl Read, to: &SyncSender<Piece>) -> std::io::Result<()> {
+                 return Err(invalid("has a block of an unknown kind"));
+             }
+             let data = take(&mut from, size.saturating_sub(4))?;
+-            if to.send(Piece::Block(u64::from(track & 0x7f), cluster + i64::from(i16::from_be_bytes([t0, t1])), data)).is_err() {
++            // a block in a group says elsewhere whether others are needed to decode it; FFmpeg puts those of video on their own
++            let key = id == ids::SIMPLE_BLOCK && flags & 0x80 != 0;
++            if !to(Piece::Block { of: u64::from(track & 0x7f), ms: cluster + i64::from(i16::from_be_bytes([t0, t1])), key, data }) {
+                 return Ok(());
+             }
+             continue;
+@@ -105,6 +103,17 @@ fn read_stream(from: impl Read, to: &SyncSender<Piece>) -> std::io::Result<()> {
+             (_, Some(head)) => head.extend_from_slice(&data),
+             _ => {}
+         }
++        if id == ids::TRACKS
++            && let Some(head) = head.take()
++        {
++            let file = matroska::open_with(head, &OpenOptions { index: false, ..Default::default() }).map_err(|e| invalid(&e.to_string()))?;
++            if file.info.timestamp_scale != 1_000_000 {
++                return Err(invalid("doesn't count in milliseconds"));
++            }
++            if !to(Piece::Tracks(file.tracks)) {
++                return Ok(());
++            }
++        }
+     }
+     if head.is_some() { Err(invalid("has no pictures")) } else { Ok(()) }
+ }
+@@ -172,7 +181,7 @@ fn write_movie<W: Write + Seek>(pieces: Receiver<Piece>, to: W, config: Config,
+     let mut held: Option<(i64, Vec<u8>)> = None;
+     let mut last = clock.frame;
+     for piece in pieces {
+-        let Piece::Block(of, ms, data) = piece else { continue };
++        let Piece::Block { of, ms, data, .. } = piece else { continue };
+         if of == number {
+             at(ms.max(0) as u64);
+             let picture = on_own_threads(0, || {
+diff --git a/crates/export/src/registry.rs b/crates/export/src/registry.rs
+index 93b9d6e..55888f3 100644
+--- a/crates/export/src/registry.rs
++++ b/crates/export/src/registry.rs
+@@ -1,6 +1,7 @@
+ #[cfg(test)]
+ use super::Ordering;
+ use super::encoders::{intermediate_factory, mjpeg_factory, uncompressed_factory};
++use super::ffmpeg;
+ use super::format::{ExportSettings, Format};
+ #[cfg(test)]
+ use super::stats::{GPU_FALLBACKS, GPU_FRAMES};
+@@ -74,13 +75,26 @@ pub trait VideoEncoder: Send {
+     fn media_start(&self) -> Option<i64> {
+         None
+     }
+-    /// The hardware encoder doing the work ("NVENC", "VideoToolbox"), `None` for the built-in
+-    /// encoders: what the export's [`crate::Report::encoder`] names.
++    /// How often it takes all the pictures of the export. Only the last pass gives packets.
++    fn passes(&self) -> u32 {
++        1
++    }
++    /// Every picture was given: the first one comes next, once more.
++    fn next_pass(&mut self) -> Result<()> {
++        Ok(())
++    }
++    /// Where an encoder that writes the export's file itself reads all of the sound, as interleaved 24-bit samples,
++    /// when it gets its first picture. Such an encoder gives no packets, and the file is there after its flush.
++    fn sound_file(&self) -> Option<std::path::PathBuf> {
++        None
++    }
++    /// The hardware encoder doing the work ("NVENC", "VideoToolbox") or the program that does ("FFmpeg"),
++    /// `None` for the built-in encoders: what the export's [`crate::Report::encoder`] names.
+     fn hardware(&self) -> Option<&'static str> {
+         None
+     }
+     /// A stable identifier of the encoder for [`crate::Report::encoder_id`]: "software",
+-    /// "nvenc", "videotoolbox", "media_foundation". Machine-readable where
++    /// "nvenc", "videotoolbox", "media_foundation", "ffmpeg". Machine-readable where
+     /// [`VideoEncoder::hardware`] is the display name, so a consumer can compare it without
+     /// matching text. A hardware encoder that overrides `hardware` must override this too,
+     /// or its export is reported as software.
+@@ -288,9 +302,18 @@ pub fn register_audio_encoder(f: AudioEncoderFactory) {
+ }
+ 
+ /// Whether AAC sound can be written here: the platform layer registers an encoder only where this
+-/// computer has one. Without it compressed sound is FLAC.
++/// computer has one, and else the user's FFmpeg does it. Without either compressed sound is FLAC.
+ pub fn aac_encoder_available() -> bool {
+-    !audio_factories().read().unwrap_or_else(PoisonError::into_inner).is_empty()
++    !audio_factories().read().unwrap_or_else(PoisonError::into_inner).is_empty() || ffmpeg::refusal("aac").is_none()
++}
++
++/// This computer's AAC encoder for these settings, or the user's FFmpeg where it has none; `None` when neither takes them.
++pub(crate) fn aac_encoder(format: Format, rate: u32, channels: u32, s: &ExportSettings) -> Option<Result<Box<dyn AudioEncoder>>> {
++    let factories = audio_factories().read().unwrap_or_else(PoisonError::into_inner);
++    if factories.is_empty() && ffmpeg::refusal("aac").is_none() {
++        return Some(ffmpeg::aac_encoder(rate, channels, s));
++    }
++    factories.iter().find_map(|f| f(format, rate, channels, s))
+ }
+ 
+ type FormatProbe = (Format, fn() -> bool);
+@@ -346,11 +369,12 @@ pub fn register_hdr_probe(format: Format, probe: fn() -> bool) {
+     }
+ }
+ 
+-/// Whether a registered probe says the encoder of `format` writes HDR here (false without one).
++/// Whether a registered probe says the encoder of `format` writes HDR here (false without one, but for the H.265
++/// of the user's FFmpeg where it stands in).
+ pub fn hdr_available(format: Format) -> bool {
+     // the probes run outside the lock: one may take a while
+     let probes: Vec<fn() -> bool> = hdr_probes().read().unwrap_or_else(PoisonError::into_inner).iter().filter(|(f, _)| *f == format).map(|(_, p)| *p).collect();
+-    probes.into_iter().any(|p| p())
++    probes.into_iter().any(|p| p()) || format == Format::Hevc && stand_in(format).is_some()
+ }
+ 
+ fn cqp_probes() -> &'static RwLock<Vec<FormatProbe>> {
+@@ -366,17 +390,28 @@ pub fn register_cqp_probe(format: Format, probe: fn() -> bool) {
+     }
+ }
+ 
+-/// Whether a registered probe says the encoder of `format` supports CQP mode on this machine.
++/// Whether a registered probe says the encoder of `format` supports CQP mode on this machine, or the user's FFmpeg
++/// stands in for it.
+ pub fn cqp_available(format: Format) -> bool {
+     let probes: Vec<fn() -> bool> = cqp_probes().read().unwrap_or_else(PoisonError::into_inner).iter().filter(|(f, _)| *f == format).map(|(_, p)| *p).collect();
+-    probes.into_iter().any(|p| p())
++    probes.into_iter().any(|p| p()) || stand_in(format).is_some()
++}
++
++/// Whether a registered probe says that this computer, its system or a driver, has an encoder for `format`.
++fn computer_has(format: Format) -> bool {
++    format_probes().read().unwrap_or_else(PoisonError::into_inner).iter().any(|(f, probe)| *f == format && probe())
+ }
+ 
+-/// Whether a format can currently be exported: it has a built-in encoder, or a registered probe
+-/// says its encoder works here. A format this version does not write never is.
++/// The encoder of the user's FFmpeg that is used for `format` where the computer has none at all. Where it has one
++/// that turns the settings down, the export says so instead.
++pub(crate) fn stand_in(format: Format) -> Option<&'static str> {
++    ffmpeg::encoder_of(format).filter(|_| !computer_has(format)).filter(|encoder| ffmpeg::refusal(encoder).is_none())
++}
++
++/// Whether a format can currently be exported: it has a built-in encoder, a registered probe says its encoder
++/// works here, or the user's FFmpeg has one. A format this version does not write never is.
+ pub fn available(format: Format) -> bool {
+-    format.is_supported()
+-        && (format.has_builtin_encoder() || format_probes().read().unwrap_or_else(PoisonError::into_inner).iter().any(|(f, probe)| *f == format && probe()))
++    format.is_supported() && (format.has_builtin_encoder() || computer_has(format) || stand_in(format).is_some())
+ }
+ 
+ /// Why `format` cannot be exported here, for the user; `None` when it can.
+@@ -386,9 +421,12 @@ pub fn unavailable_reason(format: Format) -> Option<&'static str> {
+     }
+     Some(match format {
+         Format::H264 | Format::Hevc | Format::Av1 => {
+-            "This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card. QuickTime (Motion JPEG) works on every computer."
++            "This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card, or FFmpeg for H.264 and H.265: get it in Gitpervisor and restart Filmvisor. QuickTime (Motion JPEG) works on every computer."
++        }
++        Format::Aac => {
++            "This computer has no AAC encoder. Windows and macOS supply one with the system; elsewhere FFmpeg does: get it in Gitpervisor and restart Filmvisor. FLAC and MP3 work on every computer."
+         }
+-        Format::Aac => "This computer has no AAC encoder. Windows and macOS supply one with the system; Linux has none. FLAC and MP3 work on every computer.",
++        Format::MxfOp1a => return ffmpeg::encoder_of(format).and_then(ffmpeg::refusal),
+         _ => "Not supported in this version: choose another format.",
+     })
+ }
+diff --git a/crates/export/src/settings.rs b/crates/export/src/settings.rs
+index c5b36fc..41c092e 100644
+--- a/crates/export/src/settings.rs
++++ b/crates/export/src/settings.rs
+@@ -49,7 +49,7 @@ pub enum H264Profile {
+     Main,
+     #[default]
+     High,
+-    /// High 10 (10-bit 4:2:0). No encoder here takes it: kept so older settings load, and refused.
++    /// High 10 (10-bit 4:2:0), SDR, encoded by the user's FFmpeg.
+     #[serde(rename = "high10")]
+     High10,
+ }
+@@ -68,6 +68,70 @@ impl H264Profile {
+     pub fn bit_depth(self) -> u8 {
+         if self == H264Profile::High10 { 10 } else { 8 }
+     }
++
++    /// How many times the peak bitrate of a level in the Main profile this one may have at it.
++    pub fn peak_factor(self) -> f64 {
++        match self {
++            H264Profile::Baseline | H264Profile::Main => 1.0,
++            H264Profile::High => 1.25,
++            H264Profile::High10 => 3.0,
++        }
++    }
++}
++
++/// The lowest H.264 level × 10 from 3.0 that a stream keeps to: the macroblocks of a picture and of a second, and
++/// the peak bitrate, which `factor` ([`H264Profile::peak_factor`], 4 for High 4:2:2) raises (H.264 table A-1).
++pub fn h264_level((w, h): (u32, u32), rate: FrameRate, peak_kbps: u32, factor: f64) -> u8 {
++    /// Level, macroblocks a second and a picture, and the Main profile's kbit/s.
++    const LEVELS: [(u8, u32, u32, u32); 13] = [
++        (30, 40_500, 1_620, 10_000),
++        (31, 108_000, 3_600, 14_000),
++        (32, 216_000, 5_120, 20_000),
++        (40, 245_760, 8_192, 20_000),
++        (41, 245_760, 8_192, 50_000),
++        (42, 522_240, 8_704, 50_000),
++        (50, 589_824, 22_080, 135_000),
++        (51, 983_040, 36_864, 240_000),
++        (52, 2_073_600, 36_864, 240_000),
++        (60, 4_177_920, 139_264, 240_000),
++        (61, 8_355_840, 139_264, 480_000),
++        (62, 16_711_680, 139_264, 800_000),
++        // the highest there is, for a stream beyond them all
++        (62, u32::MAX, u32::MAX, u32::MAX),
++    ];
++    let (across, down) = (w.div_ceil(16), h.div_ceil(16));
++    let picture = f64::from(across) * f64::from(down);
++    let fits = |&&(_, second, most, kbps): &&(u8, u32, u32, u32)| {
++        // no side longer than the square root of eight pictures
++        let side = f64::from(across.max(down));
++        picture <= f64::from(most)
++            && side * side <= 8.0 * f64::from(most)
++            && picture * rate.as_f64() <= f64::from(second)
++            && f64::from(peak_kbps) <= f64::from(kbps) * factor
++    };
++    LEVELS.iter().find(fits).map_or(62, |level| level.0)
++}
++
++/// The picture of an MXF file ([`Format::MxfOp1a`]).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum MxfVideo {
++    /// MPEG-2 4:2:2, 8 bits, a constant 50 Mbps.
++    #[default]
++    Mpeg2,
++    /// H.264 4:2:2, 10 bits, at the constant bitrate of [`ExportSettings::bitrate_kbps`].
++    H264,
++}
++
++impl MxfVideo {
++    pub const ALL: [MxfVideo; 2] = [MxfVideo::Mpeg2, MxfVideo::H264];
++
++    pub fn label(self) -> &'static str {
++        match self {
++            MxfVideo::Mpeg2 => "MPEG-2 4:2:2 8-bit, 50 Mbps",
++            MxfVideo::H264 => "H.264 4:2:2 10-bit",
++        }
++    }
+ }
+ 
+ /// Whether an export may use this computer's video encoders. There is nothing else to encode H.264,
+@@ -105,7 +169,8 @@ pub enum BitrateMode {
+     /// Variable bitrate, one pass.
+     #[default]
+     Vbr1Pass,
+-    /// Kept so older settings load: exports encode in one pass, so this runs as [`Self::Vbr1Pass`].
++    /// Variable bitrate, the export rendered and encoded twice: H.264 and H.265 with the user's FFmpeg. Elsewhere it runs
++    /// as [`Self::Vbr1Pass`], and an export that would have been encoded twice says so.
+     Vbr2Pass,
+     /// Constant quality ([`ExportSettings::qp`]): the computer's encoder spends what each picture needs
+     /// and holds no bitrate.
+@@ -586,8 +651,18 @@ impl ExportSettings {
+     /// Whether the file holds more than 8 bits per sample. An SDR export takes these from the float
+     /// picture instead of RGBA8, which would leave 8-bit content in a 10-bit file.
+     pub fn encodes_above_8_bit(&self) -> bool {
+-        matches!(self.format, Format::Intermediate | Format::DpxSequence)
+-            || self.format == Format::Uncompressed && self.uncompressed_pixel_format == UncompressedPixelFormat::V210
++        match self.format {
++            Format::Intermediate | Format::DpxSequence => true,
++            Format::Uncompressed => self.uncompressed_pixel_format == UncompressedPixelFormat::V210,
++            Format::H264 => self.h264_profile == H264Profile::High10,
++            Format::MxfOp1a => self.mxf_video == MxfVideo::H264,
++            _ => false,
++        }
++    }
++
++    /// The samples of uncompressed sound: MXF holds 24 bits.
++    pub fn sample_format(&self) -> SampleFormat {
++        if self.format.is_mxf() { SampleFormat::Int24 } else { self.audio.sample_format() }
+     }
+ 
+     /// Whether the output is a numbered image sequence.
+@@ -609,14 +684,22 @@ impl ExportSettings {
+         let fps = rate.num as f64 / rate.den as f64;
+         // a quality has no bitrate of its own: what pictures usually take at it, and room for four times that
+         let by_quality = self.format.is_mp4_video() && matches!(self.bitrate_mode, BitrateMode::Crf | BitrateMode::Cqp);
+-        let adaptive = if by_quality { Some(constant_quality_bits_per_pixel(self.qp.unwrap_or(23)) as f32) } else { self.adaptive_bitrate };
++        let adaptive = if self.format.is_mxf() {
++            None
++        } else if by_quality {
++            Some(constant_quality_bits_per_pixel(self.qp.unwrap_or(23)) as f32)
++        } else {
++            self.adaptive_bitrate
++        };
+         let target = match adaptive {
+             Some(bpp) if bpp > 0.0 => ((w as f64 * h as f64 * fps * bpp as f64) / 1000.0).round() as u32,
++            _ if self.format.is_mxf() && self.mxf_video == MxfVideo::Mpeg2 => 50_000,
+             _ => self.bitrate_kbps,
+         }
+         .max(100);
+         let max = match self.bitrate_mode {
+             BitrateMode::Cbr => target,
++            _ if self.format.is_mxf() => target,
+             _ if by_quality => {
+                 let room = target.saturating_mul(4);
+                 // the peaks of H.265 levels 5.1, which televisions and phones play, and 5.2
+@@ -634,6 +717,8 @@ impl ExportSettings {
+         let mut sample_rate = self.audio.sample_rate.unwrap_or(seq_sr);
+         if self.audio_codec() == AudioCodec::Aac {
+             sample_rate = aac_sample_rate(sample_rate);
++        } else if self.format.is_mxf() {
++            sample_rate = 48_000;
+         }
+         Resolved { width: w, height: h, rate, sample_rate, channels, target_kbps: target, max_kbps: max, keyint }
+     }
+@@ -649,13 +734,13 @@ impl ExportSettings {
+         (rate, channels, kbps)
+     }
+ 
+-    /// Whether the audio codec of this export stores samples as `f`: PCM takes all four, FLAC
+-    /// integers only, AAC and MP3 none.
++    /// Whether the audio codec of this export stores samples as `f`: PCM takes all four (24-bit ones in
++    /// MXF), FLAC integers only, AAC and MP3 none.
+     pub fn supports_sample_format(&self, f: SampleFormat) -> bool {
+         match self.audio_codec() {
+             AudioCodec::Aac | AudioCodec::Mp3 => false,
+             AudioCodec::Flac => !f.is_float(),
+-            AudioCodec::Pcm | AudioCodec::Auto => true,
++            AudioCodec::Pcm | AudioCodec::Auto => !self.format.is_mxf() || f == SampleFormat::Int24,
+         }
+     }
+ 
+@@ -673,7 +758,7 @@ impl ExportSettings {
+         }
+         match (self.format, self.audio.codec) {
+             (Format::Flac, _) => AudioCodec::Flac,
+-            (Format::Wav | Format::Aiff, _) => AudioCodec::Pcm,
++            (Format::Wav | Format::Aiff | Format::MxfOp1a, _) => AudioCodec::Pcm,
+             (Format::Aac, _) => AudioCodec::Aac,
+             (Format::Mp3, _) => AudioCodec::Mp3,
+             // MP4 and QuickTime both carry FLAC (`fLaC` + `dfLa`)
+@@ -714,7 +799,7 @@ impl ExportSettings {
+         let fps = r.rate.num as f64 / r.rate.den as f64;
+         let px = r.width as f64 * r.height as f64;
+         let video_bps = match self.format {
+-            Format::H264 | Format::Hevc | Format::Av1 => r.target_kbps as f64 * 1000.0,
++            Format::H264 | Format::Hevc | Format::Av1 | Format::MxfOp1a => r.target_kbps as f64 * 1000.0,
+             Format::Mjpeg | Format::JpegSequence => px * mjpeg_bits_per_pixel(self.quality) * fps,
+             Format::Intermediate => px * intermediate_bits_per_pixel(self.quality) * fps,
+             Format::PngSequence => px * if self.keeps_alpha() { 4.0 } else { 3.0 } * 0.45 * 8.0 * fps,
+@@ -728,10 +813,10 @@ impl ExportSettings {
+             Format::Gif => px * 0.6 * 8.0 * fps,
+             Format::Wav | Format::Aiff | Format::Aac | Format::Mp3 | Format::Flac => 0.0,
+             // not written by this version
+-            Format::ProRes | Format::DnxHr | Format::Apv | Format::ExrSequence | Format::MxfOp1a | Format::MxfOpAtom => 0.0,
++            Format::ProRes | Format::DnxHr | Format::Apv | Format::ExrSequence | Format::MxfOpAtom => 0.0,
+         };
+         let audio_bps = if self.has_audio() || self.format.is_audio_only() {
+-            let pcm = r.sample_rate as f64 * r.channels as f64 * f64::from(self.audio.sample_format().bits());
++            let pcm = r.sample_rate as f64 * r.channels as f64 * f64::from(self.sample_format().bits());
+             match self.audio_codec() {
+                 AudioCodec::Aac => self.audio.bitrate_kbps as f64 * 1000.0,
+                 AudioCodec::Mp3 => self.mp3_stream(seq_sr).2 as f64 * 1000.0,
+@@ -809,6 +894,8 @@ impl ExportSettings {
+                 Format::Mjpeg | Format::JpegSequence => v += &format!(", quality {}", self.quality),
+                 Format::Uncompressed => v += &format!(", {}", self.uncompressed_pixel_format.label()),
+                 Format::DpxSequence => v += ", 10-bit RGB",
++                Format::MxfOp1a if self.mxf_video == MxfVideo::Mpeg2 => v += &format!(", {}", self.mxf_video.label()),
++                Format::MxfOp1a => v += &format!(", {}, {}, keyframe every {} frames", self.mxf_video.label(), mbps(r.target_kbps), r.keyint),
+                 _ => {}
+             }
+             v
+@@ -829,7 +916,7 @@ impl ExportSettings {
+                     format!("FLAC (lossless) {}-bit, level {}, {} Hz, {ch}", self.audio.sample_format().bits(), self.audio.flac_level.min(8), r.sample_rate)
+                 }
+                 _ => {
+-                    let f = self.audio.sample_format();
++                    let f = self.sample_format();
+                     format!("Uncompressed {}-bit{} PCM, {} Hz, {ch}", f.bits(), if f.is_float() { " float" } else { "" }, r.sample_rate)
+                 }
+             }
+diff --git a/crates/export/src/settings_tests.rs b/crates/export/src/settings_tests.rs
+index 53563a3..376b116 100644
+--- a/crates/export/src/settings_tests.rs
++++ b/crates/export/src/settings_tests.rs
+@@ -930,7 +930,7 @@ fn settings_serde_and_estimates() {
+ /// refused in words, and nothing offers them.
+ #[test]
+ fn formats_no_longer_written_load_and_are_refused() {
+-    for (id, label) in [("prores", "ProRes"), ("dnxhr", "DNxHR"), ("apv", "APV"), ("exr", "OpenEXR"), ("mxf-op1a", "MXF OP1a"), ("mxf-opatom", "MXF OP-Atom")] {
++    for (id, label) in [("prores", "ProRes"), ("dnxhr", "DNxHR"), ("apv", "APV"), ("exr", "OpenEXR"), ("mxf-opatom", "MXF OP-Atom")] {
+         let saved = serde_json::json!({
+             "format": id, "proresProfile": "hq", "dnxProfile": "hqx", "apvProfile": "422-10", "mxfVideoCodec": "h264", "exrCompression": "zip", "crf": 18.0
+         });
+@@ -943,6 +943,53 @@ fn formats_no_longer_written_load_and_are_refused() {
+     }
+ }
+ 
++/// MXF says what is written whatever else the settings hold, those of older versions among them.
++#[test]
++fn mxf_is_what_its_settings_say() {
++    let saved = serde_json::json!({"format": "mxf-op1a", "mxfVideoCodec": "dnxhr", "adaptiveBitrate": 0.3, "audio": {"sample_rate": 44_100, "bits": 16}});
++    let mpeg: ExportSettings = serde_json::from_value(saved).unwrap();
++    let avc = ExportSettings { mxf_video: MxfVideo::H264, bitrate_kbps: 100_000, bitrate_mode: BitrateMode::Crf, ..mpeg.clone() };
++    for (s, kbps, told) in [(&mpeg, 50_000, "MPEG-2 4:2:2 8-bit, 50 Mbps"), (&avc, 100_000, "H.264 4:2:2 10-bit, 100.00 Mbps")] {
++        assert!(s.validate().is_ok() && !s.effective_multiplexer().eq(&Multiplexer::Mkv));
++        let r = s.resolve(1920, 1080, FrameRate::FPS_25, 44_100);
++        assert_eq!((r.target_kbps, r.max_kbps, r.sample_rate, s.audio_codec(), s.sample_format()), (kbps, kbps, 48_000, AudioCodec::Pcm, SampleFormat::Int24));
++        // the pictures and three bytes for each sample of two channels
++        let ten = s.estimate_bytes(1920, 1080, FrameRate::FPS_25, 44_100, Tick(10 * TICKS_PER_SECOND));
++        assert_eq!(ten, u64::from(kbps) * 1250 + 48_000 * 6 * 10);
++        let summary = s.summary(1920, 1080, FrameRate::FPS_25, 44_100, Tick(10 * TICKS_PER_SECOND));
++        assert!(summary.video.contains(told) && summary.audio.contains("48000 Hz") && summary.audio.contains("24-bit"), "{summary:?}");
++        assert_eq!(s.extension(), "mxf");
++    }
++    assert!(avc.encodes_above_8_bit() && !mpeg.encodes_above_8_bit());
++}
++
++/// The levels of table A-1 that sizes, rates and bitrates of everyday exports need.
++#[test]
++fn the_h264_level_is_the_lowest_that_fits() {
++    let (hd, uhd) = ((1920, 1080), (3840, 2160));
++    let (high, high10) = (H264Profile::High.peak_factor(), H264Profile::High10.peak_factor());
++    for (size, rate, kbps, factor, level) in [
++        ((640, 360), FrameRate::FPS_30, 2_000, 1.0, 30),
++        ((1280, 720), FrameRate::FPS_30, 14_000, 1.0, 31),
++        ((1280, 720), FrameRate::FPS_60, 14_000, 1.0, 32),
++        (hd, FrameRate::FPS_30, 20_000, 1.0, 40),
++        // the bitrate alone, which High raises by a quarter and High 10 to three times
++        (hd, FrameRate::FPS_30, 26_000, 1.0, 41),
++        (hd, FrameRate::FPS_30, 25_000, high, 40),
++        (hd, FrameRate::FPS_30, 60_000, high10, 40),
++        (hd, FrameRate::FPS_30, 60_001, high10, 41),
++        (hd, FrameRate::FPS_60, 20_000, high, 42),
++        (uhd, FrameRate::FPS_30, 60_000, high, 51),
++        (uhd, FrameRate::FPS_60, 60_000, high, 52),
++        ((7680, 4320), FrameRate::FPS_30, 60_000, high, 60),
++        // a side longer than a level takes, and more than the highest has
++        ((8192, 64), FrameRate::FPS_24, 2_000, high, 51),
++        ((7680, 4320), FrameRate::FPS_120, 4_000_000, high, 62),
++    ] {
++        assert_eq!(h264_level(size, rate, kbps, factor), level, "{size:?} {rate:?} {kbps}");
++    }
++}
++
+ /// H.264 settings only the removed built-in encoder honoured are refused, not quietly changed.
+ #[test]
+ fn h264_settings_no_encoder_here_takes_are_refused() {
+diff --git a/crates/export/tests/ffmpeg.rs b/crates/export/tests/ffmpeg.rs
+new file mode 100644
+index 0000000..edec360
+--- /dev/null
++++ b/crates/export/tests/ffmpeg.rs
+@@ -0,0 +1,463 @@
++//! Exports with the user's FFmpeg: 10-bit H.264, two passes, MXF, and H.264, H.265 and AAC on a computer that has no
++//! encoder for them. Skipped where there is no FFmpeg. A binary of its own: which FFmpeg is used, and the encoders of
++//! the computer, are one per process.
++
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
++
++use filmcraft_color::ColorInfo;
++use filmcraft_export::{
++    BitrateMode, EncodedPacket, EncoderFrame, ExportError, ExportSettings, Exporter, Format, H264Profile, MISSING, Multiplexer, MxfVideo, NO_ENCODER, Progress,
++    Report, Result, Step, VideoEncoder, available, export, register_encoder, register_format_probe, set_ffmpeg, unavailable_reason,
++};
++use filmcraft_frame::{AudioBuffer, Chroma, PixelData, VideoFrame};
++use filmcraft_isobmff::{AvcConfig, SampleEntry};
++use filmcraft_media::generators::GeneratorSource;
++use filmcraft_media::{FrameRequest, Generator, MediaInfo, MediaSource};
++use filmcraft_project::{ItemId, ItemKind, Label, MediaClip, MediaRef, Project, SequenceSettings, TrackKind};
++use filmcraft_render::SourceMap;
++use filmcraft_testkit::oracle;
++use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
++
++const RATE: FrameRate = FrameRate::FPS_29_97;
++const W: u32 = 640;
++const H: u32 = 360;
++const FRAMES: i64 = 90;
++
++/// 10-bit luma of the test picture: a ramp that moves, and from the middle on grain over it.
++fn luma(x: u32, y: u32, frame: i64) -> u16 {
++    let n = frame as u32;
++    let ramp = 200 + (x + 4 * n) % W * 600 / W;
++    let grain = (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ n.wrapping_mul(83_492_791)).wrapping_mul(2_654_435_761) >> 26;
++    (if frame < FRAMES / 2 { ramp } else { ramp + grain }) as u16
++}
++
++struct Moving(MediaInfo, GeneratorSource);
++
++impl MediaSource for Moving {
++    fn info(&self) -> &MediaInfo {
++        &self.0
++    }
++    fn video_frame(&self, req: FrameRequest) -> filmcraft_media::Result<Arc<VideoFrame>> {
++        let frame = RATE.frame_at(req.time);
++        let y = (0..H).flat_map(|y| (0..W).map(move |x| luma(x, y, frame))).collect();
++        let c = Arc::new(vec![512u16; (W / 2 * H) as usize]);
++        let data = PixelData::Yuv16 { planes: [Arc::new(y), c.clone(), c], chroma: Chroma::C422, bits: 10, alpha: None };
++        Ok(Arc::new(VideoFrame { width: W, height: H, data, color: ColorInfo::REC709, par: (1, 1), pts: req.time }))
++    }
++    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
++        self.1.audio(start, frames, sample_rate)
++    }
++}
++
++/// The test picture with a tone, from an hour on the sequence's clock.
++fn project() -> (Arc<Project>, ItemId, SourceMap) {
++    let tone = |g| GeneratorSource::new(g, W, H, RATE, Tick(4 * TICKS_PER_SECOND));
++    let info = tone(Generator::BarsAndTone).info().clone();
++    let source = Moving(info.clone(), tone(Generator::BarsAndTone));
++    let mut p = Project::new("ffmpeg");
++    let clip = MediaClip {
++        media: MediaRef::Generator(Generator::BarsAndTone),
++        info: info.clone(),
++        interpret: Default::default(),
++        mark_in: None,
++        mark_out: None,
++        markers: vec![],
++        offline: false,
++        proxy: None,
++        proxy_made_from: None,
++        identity: None,
++        last_read: None,
++    };
++    let item = p.add_item(&info.name, Label::Iris, ItemKind::Media(Box::new(clip)), None);
++    let settings = SequenceSettings { width: W, height: H, frame_rate: RATE, drop_frame: true, ..Default::default() };
++    let seq = p.new_sequence("s", settings, 1, 1, None);
++    let range = TimeRange::new(Tick::ZERO, RATE.tick_of(FRAMES));
++    let parts = [TrackKind::Video, TrackKind::Audio].map(|kind| p.make_track_item(item, kind, Tick::ZERO, range, RATE).unwrap());
++    let q = p.sequence_mut(seq).unwrap();
++    let [video, audio] = parts;
++    q.video_tracks[0].items.push(video);
++    q.audio_tracks[0].items.push(audio);
++    q.start_timecode = 107_892;
++    let mut sources = SourceMap::default();
++    sources.0.insert(item, Arc::new(source));
++    (Arc::new(p), seq, sources)
++}
++
++/// A folder of its own, removed when the test ends.
++struct Scratch(PathBuf);
++
++impl Scratch {
++    fn new(name: &str) -> Self {
++        let dir = std::env::temp_dir().join(format!("fc-export-ffmpeg-{name}-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        Self(dir)
++    }
++    fn path(&self, name: &str) -> String {
++        self.0.join(name).to_string_lossy().into_owned()
++    }
++    fn names(&self) -> Vec<String> {
++        std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
++    }
++}
++
++impl Drop for Scratch {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// Folders that an export under way keeps. One is the current folder of its FFmpeg, so on Windows none is left only once that ended.
++fn kept() -> Vec<PathBuf> {
++    let ours = format!("filmvisor-encode-{}-", std::process::id());
++    let all = std::fs::read_dir(std::env::temp_dir()).unwrap().map(|e| e.unwrap());
++    all.filter(|e| e.file_name().to_string_lossy().starts_with(&ours)).map(|e| e.path()).collect()
++}
++
++/// Whether the computer has an H.264 encoder ([`Computers`]), and whether that takes the export.
++static HAS_H264: AtomicBool = AtomicBool::new(false);
++static DECLINES: AtomicBool = AtomicBool::new(false);
++
++/// Stands for an H.264 encoder of the system or a driver.
++struct Computers;
++
++impl VideoEncoder for Computers {
++    fn sample_entry(&self) -> SampleEntry {
++        SampleEntry::avc(AvcConfig::new(vec![vec![0x67, 0x64, 0x00, 0x28]], vec![vec![0x68, 0xee, 0x3c, 0x80]], 4), W as u16, H as u16)
++    }
++    fn timescale(&self) -> u32 {
++        30_000
++    }
++    fn encode(&mut self, _: &EncoderFrame<'_>) -> Result<Vec<EncodedPacket>> {
++        Ok(vec![EncodedPacket { data: vec![0, 0, 0, 1, 0x65], key: true, duration: 1001, composition_offset: 0 }])
++    }
++    fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
++        Ok(Vec::new())
++    }
++    fn id(&self) -> &'static str {
++        "computer"
++    }
++}
++
++/// One test at a time, with the encoders of the computer that `Computers` stands for; it has none to begin with.
++fn alone() -> MutexGuard<'static, ()> {
++    static ONE: Mutex<()> = Mutex::new(());
++    static ONCE: Once = Once::new();
++    let held = ONE.lock().unwrap_or_else(PoisonError::into_inner);
++    ONCE.call_once(|| {
++        register_format_probe(Format::H264, || HAS_H264.load(Ordering::Relaxed));
++        register_encoder(|format, _, _, _, _| {
++            let made = if DECLINES.load(Ordering::Relaxed) { Err(ExportError::Unsupported("not this one".into())) } else { Ok(Box::new(Computers) as _) };
++            (format == Format::H264 && HAS_H264.load(Ordering::Relaxed)).then_some(made)
++        });
++    });
++    HAS_H264.store(false, Ordering::Relaxed);
++    DECLINES.store(false, Ordering::Relaxed);
++    set_ffmpeg(None);
++    held
++}
++
++/// The tests' FFmpeg, set as the user's, and its ffprobe. `None` where the tests are to be skipped.
++fn tools(context: &str) -> Option<(PathBuf, PathBuf)> {
++    let found = (oracle::ffmpeg_or_skip(context)?, oracle::ffprobe_or_skip(context)?);
++    if ["libx264", "libx265"].iter().any(|encoder| !oracle::ffmpeg_has_encoder(&found.0, encoder)) {
++        oracle::skip(context, "this FFmpeg has no x264 or x265");
++        return None;
++    }
++    set_ffmpeg(Some(found.0.clone()));
++    Some(found)
++}
++
++fn run(settings: &ExportSettings) -> Report {
++    let (p, seq, sources) = project();
++    export(&p, seq, settings, &sources, &Progress::default()).unwrap()
++}
++
++/// ffprobe's answer about stream `stream` ("v" or "a") of `path`: the values of `entries` in a line.
++fn probe(ffprobe: &Path, path: &str, stream: &str, entries: &str) -> String {
++    let out = Command::new(ffprobe)
++        .args(["-v", "error", "-count_frames", "-select_streams", stream, "-show_entries", &format!("stream={entries}"), "-of", "csv=p=0", path])
++        .output()
++        .unwrap();
++    assert!(out.status.success() && out.stderr.is_empty(), "{path}: {}", String::from_utf8_lossy(&out.stderr));
++    String::from_utf8(out.stdout).unwrap().lines().next().unwrap_or_default().trim_end_matches(',').to_string()
++}
++
++/// FFmpeg's decode of `path`, as raw samples of `format`.
++fn decoded(ffmpeg: &Path, path: &str, args: &[&str]) -> Vec<u8> {
++    let out = Command::new(ffmpeg).args(["-v", "error", "-nostdin", "-i", path]).args(args).arg("pipe:1").output().unwrap();
++    assert!(out.status.success() && out.stderr.is_empty(), "{path}: {}", String::from_utf8_lossy(&out.stderr));
++    out.stdout
++}
++
++/// The mean square error of a 10-bit luma decode against the test picture in `frames`, and its PSNR.
++fn psnr(raw: &[u8], frame_bytes: usize, frames: std::ops::Range<i64>) -> f64 {
++    let mut sum = 0.0;
++    let count = (frames.end - frames.start) as f64 * f64::from(W * H);
++    for n in frames {
++        let picture = &raw[n as usize * frame_bytes..][..(W * H * 2) as usize];
++        for (i, code) in picture.as_chunks::<2>().0.iter().enumerate() {
++            let d = f64::from(u16::from_le_bytes(*code)) - f64::from(luma(i as u32 % W, i as u32 / W, n));
++            sum += d * d;
++        }
++    }
++    10.0 * (1023.0f64.powi(2) / (sum / count)).log10()
++}
++
++const DEEP_420: usize = (W * H * 3) as usize;
++
++/// Every picture comes back at its own place, in 10 bits, from MP4 and from Matroska.
++#[test]
++fn ten_bit_h264_keeps_the_pictures() {
++    let _alone = alone();
++    let Some((ffmpeg, ffprobe)) = tools("10-bit H.264") else { return };
++    let dir = Scratch::new("ten");
++    for (name, multiplexer) in [("a.mp4", Multiplexer::Mp4), ("a.mkv", Multiplexer::Mkv)] {
++        let path = dir.path(name);
++        let s = ExportSettings {
++            path: path.clone(),
++            format: Format::H264,
++            h264_profile: H264Profile::High10,
++            bitrate_mode: BitrateMode::Crf,
++            qp: Some(12),
++            multiplexer,
++            ..Default::default()
++        };
++        let report = run(&s);
++        assert_eq!((report.encoder.as_deref(), report.encoder_id.as_str(), report.warnings.len()), (Some("FFmpeg"), "ffmpeg", 0), "{:?}", report.warnings);
++        assert_eq!(
++            probe(&ffprobe, &path, "v", "codec_name,profile,pix_fmt,level,color_range,color_space,color_transfer,color_primaries,nb_read_frames"),
++            "h264,High 10,yuv420p10le,30,tv,bt709,bt709,bt709,90",
++            "{name}"
++        );
++        let raw = decoded(&ffmpeg, &path, &["-map", "0:v", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p10le"]);
++        assert_eq!(raw.len(), DEEP_420 * FRAMES as usize, "{name}");
++        let (plain, grain) = (psnr(&raw, DEEP_420, 0..FRAMES / 2), psnr(&raw, DEEP_420, FRAMES / 2..FRAMES));
++        println!("{name}: luma PSNR {plain:.2} dB, with grain {grain:.2} dB");
++        assert!(plain > 50.0 && grain > 42.0, "{name}: {plain} {grain}");
++        // an 8-bit stage leaves a quarter of the codes
++        let codes: std::collections::BTreeSet<u8> = raw[..(W * H * 2) as usize].as_chunks::<2>().0.iter().map(|c| c[0] & 3).collect();
++        assert_eq!(codes.len(), 4);
++        // the first picture is shown at 0 and the sound begins with it
++        assert_eq!(probe(&ffprobe, &path, "v", "start_time"), "0.000000", "{name}");
++    }
++    assert_eq!(kept(), Vec::<PathBuf>::new());
++}
++
++/// The second pass has read what the first noted, the file keeps to the bitrate, and the job goes twice over the frames.
++#[test]
++fn two_passes_are_two() {
++    let _alone = alone();
++    let Some((ffmpeg, ffprobe)) = tools("two passes") else { return };
++    let dir = Scratch::new("two");
++    let (p, seq, sources) = project();
++    for (format, name, said) in [(Format::H264, "a.mp4", "rc=2pass"), (Format::Hevc, "b.mp4", "stats-read=2")] {
++        let path = dir.path(name);
++        let s = ExportSettings {
++            path: path.clone(),
++            format,
++            bitrate_mode: BitrateMode::Vbr2Pass,
++            bitrate_kbps: 3_000,
++            max_bitrate_kbps: Some(12_000),
++            ..Default::default()
++        };
++        let progress = Progress::default();
++        let mut job = Exporter::new(p.clone(), seq, &s, &progress).unwrap();
++        let mut told = vec![progress.status.lock().unwrap().clone()];
++        let report = loop {
++            let step = job.step(&sources, &progress).unwrap();
++            let status = progress.status.lock().unwrap().clone();
++            if told.last() != Some(&status) {
++                told.push(status);
++            }
++            if let Step::Done(report) = step {
++                break report;
++            }
++        };
++        let label = format.label();
++        assert_eq!(told[..2], [1, 2].map(|k| format!("Exporting 90 frames ({label}), pass {k} of 2")), "{told:?}");
++        assert_eq!((progress.total.load(Ordering::Relaxed), progress.done.load(Ordering::Relaxed)), (180, 180));
++        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
++        // both write their options into the stream
++        let bytes = std::fs::read(&path).unwrap();
++        assert!(bytes.windows(said.len()).any(|w| w == said.as_bytes()), "{name} doesn't say {said}");
++        let kbps = |path: &str| probe(&ffprobe, path, "v", "bit_rate").parse::<f64>().unwrap() / 1000.0;
++        // one pass learns of the hard second half only when it gets there
++        let once = dir.path(&format!("once-{name}"));
++        let report = run(&ExportSettings { path: once.clone(), bitrate_mode: BitrateMode::Vbr1Pass, ..s.clone() });
++        assert_eq!(report.encoder_id, "ffmpeg");
++        let (two, one) = (kbps(&path), kbps(&once));
++        println!("{name}: {two:.0} kbit/s of 3000, in one pass {one:.0}");
++        assert!((two - 3_000.0).abs() < 600.0 && (two - 3_000.0).abs() < (one - 3_000.0).abs(), "{name}: {two} {one}");
++        let raw = decoded(&ffmpeg, &path, &["-map", "0:v", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p10le"]);
++        assert_eq!(raw.len(), DEEP_420 * FRAMES as usize, "{name}");
++        let plain = psnr(&raw, DEEP_420, 0..FRAMES / 2);
++        assert!(plain > 40.0, "{name}: {plain}");
++    }
++    assert_eq!(kept(), Vec::<PathBuf>::new());
++}
++
++/// Both pictures of MXF, the sound to the sample, and the timecode, read by ffprobe and by this program.
++#[test]
++fn mxf_holds_the_pictures_and_the_sound() {
++    let _alone = alone();
++    let Some((ffmpeg, ffprobe)) = tools("MXF") else { return };
++    let dir = Scratch::new("mxf");
++    let (_, _, sources) = project();
++    let stated = "codec_name,profile,pix_fmt,color_range,color_space,color_transfer,color_primaries,nb_read_frames";
++    for (video, name, told) in [
++        (MxfVideo::Mpeg2, "a.mxf", "mpeg2video,4:2:2,yuv422p,tv,bt709,bt709,bt709,90"),
++        (MxfVideo::H264, "b.mxf", "h264,High 4:2:2,yuv422p10le,tv,bt709,bt709,bt709,90"),
++    ] {
++        let path = dir.path(name);
++        // the sample rate and size of MXF, whatever the settings say; a bitrate mode it hasn't either
++        let mut s = ExportSettings { path: path.clone(), format: Format::MxfOp1a, mxf_video: video, bitrate_mode: BitrateMode::Vbr2Pass, ..Default::default() };
++        s.bitrate_kbps = 40_000;
++        s.audio.sample_rate = Some(44_100);
++        let report = run(&s);
++        assert_eq!((report.encoder_id.as_str(), report.frames, report.warnings.len()), ("ffmpeg", 90, 0), "{:?}", report.warnings);
++        assert_eq!(report.bytes, std::fs::metadata(&path).unwrap().len());
++        assert_eq!(probe(&ffprobe, &path, "v", stated), told);
++        assert_eq!(probe(&ffprobe, &path, "a", "codec_name,sample_rate,channels"), "pcm_s24le,48000,2");
++        let entries = ["-show_entries", "format_tags=timecode,operational_pattern_ul", "-of", "json"];
++        let out = Command::new(&ffprobe).args(["-v", "error"]).args(entries).arg(&path).output().unwrap();
++        let tags = String::from_utf8_lossy(&out.stdout).to_string();
++        assert!(tags.contains("01:00:00;00") && tags.contains("0d010201.01"), "{tags}");
++        let raw = decoded(&ffmpeg, &path, &["-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv422p10le"]);
++        let size = (W * H * 4) as usize;
++        assert_eq!(raw.len(), size * FRAMES as usize);
++        let quality = psnr(&raw, size, 0..FRAMES);
++        println!("{name}: luma PSNR {quality:.2} dB, {:.1} Mbit/s", report.bytes as f64 * 8.0 / 3.003 / 1e6);
++        assert!(quality > 40.0, "{name}: {quality}");
++        // the sound: as long as the pictures, and that of the source to a step of 24 bits and the render's own
++        let sound = decoded(&ffmpeg, &path, &["-map", "0:a", "-f", "f32le", "-c:a", "pcm_f32le"]);
++        let samples = 144_144;
++        assert_eq!(sound.len(), samples * 2 * 4);
++        let source = sources.0.values().next().unwrap().audio(0, samples, 48_000).unwrap();
++        let worst = sound.as_chunks::<8>().0.iter().zip(&source.channels[0]).map(|(got, want)| {
++            let [a, b, c, d, ..] = *got;
++            (f32::from_le_bytes([a, b, c, d]) - want).abs()
++        });
++        let worst = worst.fold(0.0f32, f32::max);
++        assert!(worst < 1e-5, "{name}: {worst}");
++        // this program finds the same in it
++        let ours = filmcraft_codecs::mxf::MxfSource::open(name, std::fs::read(&path).unwrap().into()).unwrap();
++        assert_eq!((ours.info().duration, ours.info().frame_rate()), (RATE.tick_of(FRAMES), RATE), "{name}");
++    }
++    assert_eq!(dir.names().len(), 2);
++    assert_eq!(kept(), Vec::<PathBuf>::new());
++}
++
++/// The computer's encoder comes first; FFmpeg's only where it has none, and not where it has one that declines.
++#[test]
++fn ffmpeg_comes_last() {
++    let _alone = alone();
++    let s = |format, path: String| ExportSettings { path, format, bitrate_mode: BitrateMode::Crf, ..Default::default() };
++    assert!(!available(Format::H264) && !available(Format::Aac));
++    assert!(unavailable_reason(Format::H264).unwrap().contains("FFmpeg") && unavailable_reason(Format::Aac).unwrap().contains("FFmpeg"));
++    let Some((_, ffprobe)) = tools("H.264 without an encoder of the computer's") else { return };
++    let dir = Scratch::new("last");
++    assert!(available(Format::H264) && available(Format::Hevc) && available(Format::Aac) && !available(Format::Av1));
++    for (format, name, told) in [(Format::H264, "a.mp4", "h264,High,yuv420p,90"), (Format::Hevc, "b.mp4", "hevc,Main,yuv420p,90")] {
++        let path = dir.path(name);
++        assert_eq!(run(&s(format, path.clone())).encoder_id, "ffmpeg");
++        assert_eq!(probe(&ffprobe, &path, "v", "codec_name,profile,pix_fmt,nb_read_frames"), told);
++        assert_eq!(probe(&ffprobe, &path, "a", "codec_name,profile,sample_rate,channels"), "aac,LC,48000,2");
++    }
++    HAS_H264.store(true, Ordering::Relaxed);
++    assert_eq!(run(&s(Format::H264, dir.path("c.mp4"))).encoder_id, "computer");
++    // what that has no mode for takes FFmpeg all the same
++    let two = ExportSettings { bitrate_mode: BitrateMode::Vbr2Pass, ..s(Format::H264, dir.path("d.mp4")) };
++    assert_eq!(run(&two).encoder_id, "ffmpeg");
++    DECLINES.store(true, Ordering::Relaxed);
++    let (p, seq, sources) = project();
++    let e = export(&p, seq, &s(Format::H264, dir.path("e.mp4")), &sources, &Progress::default()).unwrap_err().to_string();
++    assert!(e.contains("not this one"), "{e}");
++}
++
++/// AAC of FFmpeg's begins where the sound does.
++#[test]
++fn aac_of_ffmpeg_is_in_time() {
++    let _alone = alone();
++    let Some((ffmpeg, _)) = tools("AAC") else { return };
++    let dir = Scratch::new("aac");
++    let (_, _, sources) = project();
++    let source = sources.0.values().next().unwrap().audio(0, 144_144, 48_000).unwrap();
++    for (format, name) in [(Format::H264, "a.mp4"), (Format::Aac, "a.m4a")] {
++        let path = dir.path(name);
++        run(&ExportSettings { path: path.clone(), format, bitrate_mode: BitrateMode::Crf, ..Default::default() });
++        let raw = decoded(&ffmpeg, &path, &["-map", "0:a", "-f", "f32le", "-c:a", "pcm_f32le"]);
++        let sound: Vec<f32> = raw.as_chunks::<8>().0.iter().map(|&[a, b, c, d, ..]| f32::from_le_bytes([a, b, c, d])).collect();
++        assert!(sound.len().abs_diff(144_144) < 1024, "{name}: {} samples", sound.len());
++        // the tone is a kilohertz: one sample of delay takes an eighth of its height off the match
++        let error = |by: usize| -> f32 {
++            let (a, b) = (&sound[4_800 + by..][..48_000], &source.channels[0][4_800..][..48_000]);
++            a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / b.iter().map(|b| b.abs()).sum::<f32>()
++        };
++        println!("{name}: error {:.4}, a sample late {:.4}", error(0), error(1));
++        assert!(error(0) < 0.05 && error(1) > 0.08, "{name}: {} {}", error(0), error(1));
++    }
++}
++
++/// Without FFmpeg, or with one that lacks the encoder, the export says so before it makes a file.
++#[test]
++fn an_export_that_takes_ffmpeg_says_so() {
++    let _alone = alone();
++    let (p, seq, sources) = project();
++    let dir = Scratch::new("without");
++    let ten = ExportSettings { format: Format::H264, h264_profile: H264Profile::High10, ..Default::default() };
++    let mxf = ExportSettings { format: Format::MxfOp1a, ..Default::default() };
++    let two = ExportSettings { format: Format::H264, bitrate_mode: BitrateMode::Vbr2Pass, ..Default::default() };
++    // this program itself is no FFmpeg
++    for (program, why) in [(None, MISSING), (Some(std::env::current_exe().unwrap()), NO_ENCODER), (Some("ffmpeg".into()), MISSING)] {
++        set_ffmpeg(program);
++        assert_eq!(unavailable_reason(Format::MxfOp1a), Some(why));
++        for s in [&ten, &mxf] {
++            assert_eq!(s.ffmpeg_refusal(), Some(why));
++            let s = ExportSettings { path: dir.path("a"), ..s.clone() };
++            let e = export(&p, seq, &s, &sources, &Progress::default()).unwrap_err().to_string();
++            assert!(e.contains(why), "{e}");
++        }
++        // settings with two passes, which older versions wrote, still run: in one, and say so
++        HAS_H264.store(true, Ordering::Relaxed);
++        let report = run(&ExportSettings { path: dir.path("b.mp4"), ..two.clone() });
++        assert_eq!(report.encoder_id, "computer");
++        assert!(report.warnings.iter().any(|w| w.contains("one pass") && w.contains(why)), "{:?}", report.warnings);
++        assert_eq!(dir.names(), ["b.mp4"]);
++    }
++}
++
++/// An export that is stopped, or whose FFmpeg fails, leaves neither files nor the program.
++#[test]
++fn nothing_is_left_of_an_export_that_stops() {
++    let _alone = alone();
++    let Some(_) = tools("stopping an export") else { return };
++    let (p, seq, sources) = project();
++    let dir = Scratch::new("stop");
++    let mxf = ExportSettings { path: dir.path("a.mxf"), format: Format::MxfOp1a, ..Default::default() };
++    let two = ExportSettings { path: dir.path("a.mp4"), format: Format::H264, bitrate_mode: BitrateMode::Vbr2Pass, ..Default::default() };
++    for s in [mxf.clone(), two] {
++        let progress = Progress::default();
++        let mut job = Exporter::new(p.clone(), seq, &s, &progress).unwrap();
++        while progress.done.load(Ordering::Relaxed) < 40 {
++            job.step(&sources, &progress).unwrap();
++        }
++        assert_eq!(kept().len(), 1);
++        progress.cancel.store(true, Ordering::Relaxed);
++        assert!(matches!(job.step(&sources, &progress), Err(ExportError::Cancelled)));
++        drop(job);
++        assert_eq!((dir.names(), kept()), (vec![], vec![]));
++    }
++    // a file that can't be made
++    let s = ExportSettings { path: dir.path("no folder/a.mxf"), ..mxf.clone() };
++    let e = export(&p, seq, &s, &sources, &Progress::default()).unwrap_err().to_string();
++    assert!(e.contains("FFmpeg: ") && e.contains("No such file"), "{e}");
++    assert_eq!((dir.names(), kept()), (vec![], vec![]));
++    // one that is there already stays as it is
++    std::fs::write(dir.path("a.mxf"), "mine").unwrap();
++    let s = ExportSettings { exclusive_output: true, ..mxf };
++    export(&p, seq, &s, &sources, &Progress::default()).unwrap_err();
++    assert_eq!((dir.names(), std::fs::read(dir.path("a.mxf")).unwrap()), (vec!["a.mxf".into()], b"mine".to_vec()));
++}
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 566af4f..f0028b4 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -4329,8 +4329,12 @@
+ 	bin must be a Project bin id, not {value}	빈에는 프로젝트 빈 ID를 지정해야 합니다({value}은(는) 사용할 수 없음)
+ 	A non-linear video editor. Based on FilmCraft, dual-licensed MIT OR Apache-2.0.	비선형 비디오 편집기. FilmCraft(MIT OR Apache-2.0)를 바탕으로 만들었습니다.
+ 	Shows the version and the project this app is based on.	버전과, 이 앱의 바탕이 된 프로젝트를 표시합니다.
+-	This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card. QuickTime (Motion JPEG) works on every computer.	이 컴퓨터에는 이 형식의 인코더가 없습니다. Windows와 macOS는 시스템이나 그래픽 드라이버가 제공하고, Linux에서는 NVIDIA 그래픽 카드가 필요합니다. QuickTime (Motion JPEG)은 모든 컴퓨터에서 됩니다.
+-	This computer has no AAC encoder. Windows and macOS supply one with the system; Linux has none. FLAC and MP3 work on every computer.	이 컴퓨터에는 AAC 인코더가 없습니다. Windows와 macOS는 시스템이 제공하고, Linux에는 없습니다. FLAC과 MP3는 모든 컴퓨터에서 됩니다.
++	This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card, or FFmpeg for H.264 and H.265: get it in Gitpervisor and restart Filmvisor. QuickTime (Motion JPEG) works on every computer.	이 컴퓨터에는 이 형식의 인코더가 없습니다. Windows와 macOS는 시스템이나 그래픽 드라이버가 제공합니다. Linux에서는 NVIDIA 그래픽 카드가 필요하고, H.264와 H.265는 FFmpeg로도 됩니다. FFmpeg는 Gitpervisor에서 받고 Filmvisor를 다시 시작하세요. QuickTime (Motion JPEG)은 모든 컴퓨터에서 됩니다.
++	This computer has no AAC encoder. Windows and macOS supply one with the system; elsewhere FFmpeg does: get it in Gitpervisor and restart Filmvisor. FLAC and MP3 work on every computer.	이 컴퓨터에는 AAC 인코더가 없습니다. Windows와 macOS는 시스템이 제공하고, 그 밖에서는 FFmpeg로 만듭니다. FFmpeg는 Gitpervisor에서 받고 Filmvisor를 다시 시작하세요. FLAC과 MP3는 모든 컴퓨터에서 됩니다.
++	This takes FFmpeg. Get it in Gitpervisor and restart Filmvisor.	FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요.
++	The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 컴퓨터의 FFmpeg에는 여기에 쓸 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
++	MPEG-2 4:2:2 8-bit, 50 Mbps	MPEG-2 4:2:2 8비트, 50 Mbps
++	H.264 4:2:2 10-bit	H.264 4:2:2 10비트
+ 	QuickTime Motion JPEG	QuickTime Motion JPEG
+ 	QuickTime, Motion JPEG at quality 95, 24-bit 48 kHz PCM; every computer writes it	QuickTime, Motion JPEG 품질 95, 24비트 48 kHz PCM. 모든 컴퓨터에서 만들 수 있습니다
+ 	QuickTime, Motion JPEG at the sequence's frame size and rate, quality 90 (this computer has no H.264 encoder)	QuickTime, 시퀀스의 프레임 크기와 속도 그대로 Motion JPEG, 품질 90 (이 컴퓨터에는 H.264 인코더가 없습니다)
+@@ -6081,7 +6085,19 @@
+ @msg	16-bit stills require PNG or TIFF; JPEG and BMP support 8 bits per channel	16비트 사진은 PNG나 TIFF로만 저장할 수 있습니다. JPEG와 BMP는 채널마다 8비트입니다
+ @msg	AAC encoder not available	AAC 인코더를 쓸 수 없습니다
+ @msg	FLAC: too many audio channels	FLAC에 담기에는 소리 채널이 너무 많습니다
+-@msg	H.264 High 10 and all-intra export are not supported in this version: choose the High profile	H.264 High 10과 올인트라 내보내기는 이 버전에서 지원하지 않습니다. High 프로필을 고르세요
++@msg	H.264 all-intra export is not supported in this version	H.264 올인트라 내보내기는 이 버전에서 지원하지 않습니다
++@msg	H.264 High 10: {why}	H.264 High 10: {why}
++@msg	This takes FFmpeg. Get it in Gitpervisor and restart Filmvisor.	FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요.
++@msg	The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 컴퓨터의 FFmpeg에는 여기에 쓸 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
++@msg	encoded in one pass instead of two: {why}	2패스 대신 1패스로 만들었습니다. {why}
++@msg	MXF holds 23.976, 24, 25, 29.97, 30, 50, 59.94 or 60 frames a second	MXF는 초당 23.976, 24, 25, 29.97, 30, 50, 59.94, 60프레임만 담습니다
++@msg	MPEG-2 4:2:2 holds pictures up to 1920x1080 at 30 frames a second, or 1280x720 at 60: choose H.264 4:2:2	MPEG-2 4:2:2는 1920x1080 30fps 또는 1280x720 60fps까지 담습니다. H.264 4:2:2를 고르세요
++@msg	FFmpeg: {why}	FFmpeg: {why}
++@msg	it takes too long	응답이 너무 오래 없습니다
++@msg	it wrote nothing	아무것도 쓰지 않았습니다
++@msg	it stopped without saying why	까닭 없이 멈췄습니다
++@msg	it did not start: {why}	실행하지 못했습니다: {why}
++@msg	it gave {n} of {all} pictures	그림 {all}장 중 {n}장만 돌려주었습니다
+ @msg	MP3 audio cannot be written in Matroska: choose AAC, FLAC or PCM	Matroska에는 MP3 소리를 담을 수 없습니다. AAC · FLAC · PCM 중에서 고르세요
+ @msg	Matroska: the output frame rate must be positive	출력 프레임 속도는 0보다 커야 합니다
+ @msg	QP must be between 0 and 51	QP는 0에서 51 사이여야 합니다
+@@ -6130,6 +6146,7 @@
+ @msg	no NVIDIA encoder driver	NVIDIA 인코더 드라이버가 없습니다
+ @msg	no NVIDIA adapter	NVIDIA 그래픽 카드가 없습니다
+ @msg	job: Exporting {n} frames ({format})	job: {n}프레임 내보내는 중({format})
++@msg	job: Exporting {n} frames ({format}), pass {k} of {of}	job: {n}프레임 내보내는 중({format}), {of}패스 중 {k}번째
+ @msg	job: Exporting audio ({format})	job: 소리 내보내는 중({format})
+ @msg	job: Measuring loudness	job: 라우드니스 측정 중
+ @msg	job: Loading the speech model	job: 음성 모델 불러오는 중
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index c2acf78..1604498 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -648,8 +648,11 @@ fn dynamic_names() -> Vec<String> {
+     filmcraft_engine::proxies::presets().for_each(|p| push(&mut out, p.label));
+     ex::Placement::ALL.iter().for_each(|p| push(&mut out, p.label()));
+     [ex::FieldOrder::Progressive, ex::FieldOrder::UpperFirst, ex::FieldOrder::LowerFirst].iter().for_each(|f| push(&mut out, f.label()));
+-    [ex::BitrateMode::Cbr, ex::BitrateMode::Vbr1Pass, ex::BitrateMode::Crf, ex::BitrateMode::Cqp].iter().for_each(|m| push(&mut out, m.label()));
+-    [ex::H264Profile::Baseline, ex::H264Profile::Main, ex::H264Profile::High].iter().for_each(|p| push(&mut out, p.label()));
++    let modes = [ex::BitrateMode::Cbr, ex::BitrateMode::Vbr1Pass, ex::BitrateMode::Vbr2Pass, ex::BitrateMode::Crf, ex::BitrateMode::Cqp];
++    modes.iter().for_each(|m| push(&mut out, m.label()));
++    [ex::H264Profile::Baseline, ex::H264Profile::Main, ex::H264Profile::High, ex::H264Profile::High10].iter().for_each(|p| push(&mut out, p.label()));
++    ex::MxfVideo::ALL.iter().for_each(|v| push(&mut out, v.label()));
++    [ex::MISSING, ex::NO_ENCODER].iter().for_each(|why| push(&mut out, why));
+     crate::panels::export_mode::RANGES.iter().for_each(|(_, l)| push(&mut out, l));
+     crate::panels::export_mode::PARS.iter().for_each(|(l, _)| push(&mut out, l));
+     for template in filmcraft_project::gtemplate::builtin_templates() {
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index 6164754..c856a4e 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -177,6 +177,11 @@ mod tests {
+         assert_eq!(shown("Done in 3.8s (software H.264)"), "3.8초 만에 끝남(소프트웨어 H.264)");
+         assert_eq!(shown("Done in 0.6s (NVENC H.264)"), "0.6초 만에 끝남(NVENC H.264)");
+         assert_eq!(shown_event(&jobs, &format!("Export a.mp4: {declined}")), format!("a.mp4 내보내기: {told}"));
++        // two passes, and the one that two became without FFmpeg
++        assert_eq!(shown("Exporting 90 frames (H.264), pass 2 of 2"), "90프레임 내보내는 중(H.264), 2패스 중 2번째");
++        let one = format!("Done in 0.6s (NVENC H.264 - encoded in one pass instead of two: {})", filmcraft_engine::export::MISSING);
++        let told = "0.6초 만에 끝남(NVENC H.264 - 2패스 대신 1패스로 만들었습니다. FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요.)";
++        assert_eq!(shown(&one), told);
+     }
+ 
+     #[test]
+diff --git a/crates/ui-egui/src/panels/export_mode.rs b/crates/ui-egui/src/panels/export_mode.rs
+index e14f26e..65f8f63 100644
+--- a/crates/ui-egui/src/panels/export_mode.rs
++++ b/crates/ui-egui/src/panels/export_mode.rs
+@@ -15,8 +15,8 @@
+ //! `export.preview.scrub`, `export.preview.timecode`, `export.scaling`, `export.summary`, `export.estimate`, `export.sendToQueue`, `export.button`.
+ use filmcraft_engine::export::presets::{DEFAULT_PRESET, preset_key};
+ use filmcraft_engine::export::{
+-    AudioCodec, BitrateMode, ExportSettings, FieldOrder, Format, GpuRendering, H264Profile, Multiplexer, Placement, SampleFormat, Scaling, TextOverlay,
+-    UncompressedPixelFormat, builtin_presets, format_bytes,
++    AudioCodec, BitrateMode, ExportSettings, FieldOrder, Format, GpuRendering, H264Profile, Multiplexer, MxfVideo, Placement, SampleFormat, Scaling,
++    TextOverlay, UncompressedPixelFormat, builtin_presets, format_bytes,
+ };
+ use filmcraft_engine::time::{FrameRate, Tick};
+ use serde::{Deserialize, Serialize};
+diff --git a/crates/ui-egui/src/panels/export_mode/settings.rs b/crates/ui-egui/src/panels/export_mode/settings.rs
+index b151034..0adda9a 100644
+--- a/crates/ui-egui/src/panels/export_mode/settings.rs
++++ b/crates/ui-egui/src/panels/export_mode/settings.rs
+@@ -1,6 +1,6 @@
+ use super::{
+-    AudioCodec, BitrateMode, ExportSettings, FieldOrder, FilmcraftApp, Format, FrameRate, GpuRendering, H264Profile, Multiplexer, Placement, SampleFormat,
+-    TextOverlay, UncompressedPixelFormat, apply_preset,
++    AudioCodec, BitrateMode, ExportSettings, FieldOrder, FilmcraftApp, Format, FrameRate, GpuRendering, H264Profile, Multiplexer, MxfVideo, Placement,
++    SampleFormat, TextOverlay, UncompressedPixelFormat, apply_preset,
+ };
+ use craft::host::PickRequest;
+ use craft::theme::variant::Tone;
+@@ -123,6 +123,25 @@ fn unavailable_why(format: Format) -> Option<&'static str> {
+     filmcraft_engine::export::unavailable_reason(format).map(crate::i18n::t)
+ }
+ 
++/// Why the user's FFmpeg can't write these settings where nothing else here does, or None.
++fn ffmpeg_why(settings: ExportSettings) -> Option<&'static str> {
++    settings.ffmpeg_refusal().map(crate::i18n::t)
++}
++
++fn target_bitrate(ui: &mut egui::Ui, s: &mut ExportSettings) {
++    Field::new(tl!("Target Bitrate")).show(ui, |ui, _| {
++        let field = NumberField::new(tl!("Target"), Bind::given(Some(s.bitrate_kbps as f64 / 1000.0)))
++            .range(0.1..=800.0)
++            .scrub_step(0.1)
++            .unit("Mbps")
++            .fixed_decimals(1)
++            .automation_key("export.video.target");
++        if let Some(mbps) = edited(ui, field) {
++            s.bitrate_kbps = (mbps * 1000.0).round() as u32;
++        }
++    });
++}
++
+ fn opts(labels: &[&str]) -> Vec<(String, bool)> {
+     labels.iter().map(|l| (l.to_string(), true)).collect()
+ }
+@@ -501,9 +520,11 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
+                 });
+             } else {
+                 Field::new(tl!("Profile")).show(ui, |ui, _| {
+-                    let o = [H264Profile::Baseline, H264Profile::Main, H264Profile::High];
+-                    let labels: Vec<(String, bool)> = o.iter().map(|p| (p.label().to_string(), true)).collect();
+-                    if let Some(i) = select_enabled(ui, tl!("Profile"), "export.video.profile", s.h264_profile.label(), &labels, |_| None) {
++                    let o = [H264Profile::Baseline, H264Profile::Main, H264Profile::High, H264Profile::High10];
++                    // a rate that takes FFmpeg too has its reason in its own list
++                    let why = |p| ffmpeg_why(ExportSettings { format: f, h264_profile: p, ..Default::default() });
++                    let labels: Vec<_> = o.iter().map(|p| (p.label().to_string(), why(*p))).collect();
++                    if let Some(i) = select_reasons(ui, tl!("Profile"), "export.video.profile", s.h264_profile.label(), &labels, |_| None) {
+                         // an older preset's all-intra has no switch here: choosing a profile leaves it
+                         (s.h264_profile, s.h264_intra_only) = (o[i], false);
+                     }
+@@ -518,15 +539,25 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
+                     }
+                 });
+             }
+-            // constant QP and the rate controls below need an encoder that takes them
+-            let hw_rate_control = filmcraft_engine::export::cqp_available(f);
++            // constant QP needs an encoder that takes it, the rate controls below one of the computer's
++            let by_ffmpeg = s.ffmpeg_encoder().is_some();
++            let cqp = by_ffmpeg || filmcraft_engine::export::cqp_available(f);
++            let hw_rate_control = cqp && !by_ffmpeg;
+             Field::new(tl!("Bitrate Encoding")).show(ui, |ui, _| {
+-                let o = [BitrateMode::Cbr, BitrateMode::Vbr1Pass, BitrateMode::Crf, BitrateMode::Cqp];
+-                let no_cqp = (!hw_rate_control).then(|| tl!("Constant QP needs a hardware encoder that takes these settings"));
+-                let labels: Vec<(String, Option<&str>)> =
+-                    o.iter().map(|m| (m.label().to_string(), if *m == BitrateMode::Cqp { no_cqp } else { None })).collect();
+-                // a preset's two passes are encoded as one
+-                let current = if s.bitrate_mode == BitrateMode::Vbr2Pass { BitrateMode::Vbr1Pass } else { s.bitrate_mode };
++                let mut o = vec![BitrateMode::Cbr, BitrateMode::Vbr1Pass, BitrateMode::Crf, BitrateMode::Cqp];
++                if f != Format::Av1 {
++                    o.insert(2, BitrateMode::Vbr2Pass);
++                }
++                let no_cqp = (!cqp).then(|| tl!("Constant QP needs a hardware encoder that takes these settings"));
++                let why = |m| match m {
++                    BitrateMode::Cqp => no_cqp,
++                    BitrateMode::Vbr2Pass => ffmpeg_why(ExportSettings { format: f, bitrate_mode: m, ..Default::default() }),
++                    _ => None,
++                };
++                let labels: Vec<(String, Option<&str>)> = o.iter().map(|m| (m.label().to_string(), why(*m))).collect();
++                // the two passes of a preset are encoded as one where nothing encodes two
++                let one = s.bitrate_mode == BitrateMode::Vbr2Pass && (!by_ffmpeg || s.ffmpeg_refusal().is_some());
++                let current = if one { BitrateMode::Vbr1Pass } else { s.bitrate_mode };
+                 if let Some(i) = select_reasons(ui, tl!("Bitrate Encoding"), "export.video.bitrateMode", current.label(), &labels, |_| None) {
+                     s.bitrate_mode = o[i];
+                 }
+@@ -556,17 +587,7 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
+                     });
+                 });
+             } else {
+-                Field::new(tl!("Target Bitrate")).show(ui, |ui, _| {
+-                    let field = NumberField::new(tl!("Target"), Bind::given(Some(s.bitrate_kbps as f64 / 1000.0)))
+-                        .range(0.1..=800.0)
+-                        .scrub_step(0.1)
+-                        .unit("Mbps")
+-                        .fixed_decimals(1)
+-                        .automation_key("export.video.target");
+-                    if let Some(mbps) = edited(ui, field) {
+-                        s.bitrate_kbps = (mbps * 1000.0).round() as u32;
+-                    }
+-                });
++                target_bitrate(ui, s);
+                 if s.bitrate_mode != BitrateMode::Cbr {
+                     Field::new(tl!("Maximum Bitrate")).show(ui, |ui, _| {
+                         let mbps = s.max_bitrate_kbps.unwrap_or(s.bitrate_kbps * 3 / 2) as f64 / 1000.0;
+@@ -651,6 +672,18 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
+                 });
+             }
+         }
++        Format::MxfOp1a => {
++            Field::new(tl!("Video Codec")).show(ui, |ui, _| {
++                let why = |v| ffmpeg_why(ExportSettings { format: Format::MxfOp1a, mxf_video: v, ..Default::default() });
++                let labels: Vec<_> = MxfVideo::ALL.iter().map(|v| (v.label().to_string(), why(*v))).collect();
++                if let Some(i) = select_reasons(ui, tl!("Video Codec"), "export.video.mxfVideo", s.mxf_video.label(), &labels, |_| None) {
++                    s.mxf_video = MxfVideo::ALL[i];
++                }
++            });
++            if s.mxf_video == MxfVideo::H264 {
++                target_bitrate(ui, s);
++            }
++        }
+         Format::Uncompressed => {
+             let label = tl!("Pixel Format");
+             Field::new(label).show(ui, |ui, _| {
+@@ -710,8 +743,10 @@ fn audio_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_sr: u32) {
+         AudioCodec::Flac => tl!("FLAC (lossless)"),
+         _ => tl!("Uncompressed (PCM)"),
+     };
++    // MXF has one sound: 24-bit samples at 48 kHz
++    let mxf = s.format.is_mxf();
+     let mut audio_field = Field::new(tl!("Audio Format"));
+-    if audio_only {
++    if audio_only || mxf {
+         audio_field = audio_field.value(cur);
+     }
+     audio_field.show(ui, |ui, _| {
+@@ -722,7 +757,7 @@ fn audio_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_sr: u32) {
+             (tl!("Uncompressed (PCM)").to_string(), mp4.then(|| tl!("Not supported by Filmvisor's encoders yet"))),
+             (tl!("FLAC (lossless)").to_string(), None),
+         ];
+-        if audio_only {
++        if audio_only || mxf {
+             readout(ui, cur);
+         } else if let Some(i) = select_reasons(ui, tl!("Audio Format"), "export.audio.codec", cur, &labels, |_| None) {
+             s.audio.codec = [AudioCodec::Aac, AudioCodec::Pcm, AudioCodec::Flac][i.min(2)];
+@@ -732,11 +767,13 @@ fn audio_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_sr: u32) {
+         // AAC is written at 44.1 or 48 kHz: another rate would be resampled to one of them
+         let rates: &[Option<u32>] = match s.audio_codec() {
+             AudioCodec::Aac => &[None, Some(44_100), Some(48_000)],
++            _ if mxf => &[Some(48_000)],
+             _ => &[None, Some(32_000), Some(44_100), Some(48_000), Some(96_000)],
+         };
+         let lab = |r: &Option<u32>| r.map(|r| format!("{r} Hz")).unwrap_or_else(|| tlf!("Match Source ({seq_sr} Hz)", seq_sr));
+         let labels: Vec<(String, bool)> = rates.iter().map(|r| (lab(r), true)).collect();
+-        if let Some(i) = select_enabled(ui, tl!("Sample Rate"), "export.audio.sampleRate", &lab(&s.audio.sample_rate), &labels, |_| None) {
++        let current = lab(if mxf { &rates[0] } else { &s.audio.sample_rate });
++        if let Some(i) = select_enabled(ui, tl!("Sample Rate"), "export.audio.sampleRate", &current, &labels, |_| None) {
+             s.audio.sample_rate = rates[i];
+         }
+     });
+@@ -766,7 +803,7 @@ fn audio_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_sr: u32) {
+         Field::new(tl!("Sample Size")).show(ui, |ui, _| {
+             // every size, the ones this codec and container cannot store greyed out; a size the
+             // audio format no longer takes (float after switching to FLAC) becomes 32-bit integer
+-            if !s.supports_sample_format(s.audio.sample_format()) {
++            if !s.supports_sample_format(s.sample_format()) {
+                 s.audio.set_sample_format(SampleFormat::Int32);
+             }
+             let sizes = [tl!("16 bit"), tl!("24 bit"), tl!("32 bit"), tl!("32 bit float")];
+@@ -776,7 +813,7 @@ fn audio_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_sr: u32) {
+                 (false, _) => Some(tl!("Not supported by Filmvisor's encoders yet")),
+             };
+             let labels: Vec<(String, Option<&str>)> = SampleFormat::ALL.iter().zip(sizes).map(|(&f, l)| (l.to_string(), why(f))).collect();
+-            let cur = SampleFormat::ALL.iter().position(|&f| f == s.audio.sample_format()).and_then(|i| sizes.get(i).copied()).unwrap_or(sizes[0]);
++            let cur = SampleFormat::ALL.iter().position(|&f| f == s.sample_format()).and_then(|i| sizes.get(i).copied()).unwrap_or(sizes[0]);
+             if let Some(&f) = select_reasons(ui, tl!("Sample Size"), "export.audio.bits", cur, &labels, |_| None).and_then(|i| SampleFormat::ALL.get(i)) {
+                 s.audio.set_sample_format(f);
+             }
+diff --git a/crates/ui-egui/tests/it/export_ui.rs b/crates/ui-egui/tests/it/export_ui.rs
+index 1055d86..5d13ce7 100644
+--- a/crates/ui-egui/tests/it/export_ui.rs
++++ b/crates/ui-egui/tests/it/export_ui.rs
+@@ -212,6 +212,7 @@ fn a_format_shows_its_own_video_and_audio_rows() {
+         ("h264", &["export.video.profile", "export.video.level", "export.audio.sampleRate"][..], &["export.video.alpha"][..]),
+         ("hevc", &["export.video.bitrateMode", "export.audio.sampleRate"][..], &["export.video.profile", "export.video.level"][..]),
+         ("wav", &["export.audio.sampleRate", "export.audio.bits"][..], &["export.video.alpha", "export.video.profile"][..]),
++        ("mxf-op1a", &["export.video.mxfVideo"][..], &["export.video.profile", "export.video.bitrateMode"][..]),
+     ] {
+         d.ok("ui.set", json!({"mode":"export", "export":{"settings":{"format":format}}}));
+         d.frames(4);
+@@ -230,11 +231,15 @@ fn a_format_shows_its_own_video_and_audio_rows() {
+             assert!(!d.app().ui.export.settings.keeps_alpha());
+         }
+         // these tests register none of the computer's encoders: the format says what is missing, and what works
+-        assert_eq!(d.has("export.format.unavailable"), matches!(format, "h264" | "hevc"), "{format}");
++        assert_eq!(d.has("export.format.unavailable"), matches!(format, "h264" | "hevc" | "mxf-op1a"), "{format}");
+         if format == "h264" {
+             let why = d.find_element("export.format.unavailable").unwrap()["label"].as_str().unwrap().to_owned();
+             assert!(why.contains("no encoder for this format") && why.contains("Motion JPEG"), "{why}");
+         }
++        if format == "mxf-op1a" {
++            let why = d.find_element("export.format.unavailable").unwrap()["label"].as_str().unwrap().to_owned();
++            assert_eq!(why, filmcraft_engine::export::MISSING);
++        }
+     }
+ }
+ 

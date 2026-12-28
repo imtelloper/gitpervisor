@@ -1,0 +1,304 @@
+Filmvisor patch 0075 — more scripts and emoji in titles.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+A title in bold takes the bold face of the installed font that has its characters, not a thickened regular one. Arabic, Hebrew, Thai
+and the other scripts the shaper knows are drawn with installed fonts as well, each by its own rules, and emoji and signs with the
+font of one color that is compiled in: all of them were boxes. The parts of an emoji, and the marks on a letter, stay with what
+they belong to instead of falling to another font, and a color of skin, which that font has as a pattern of its own, is left out.
+The panels show emoji with the same font.
+
+diff --git a/crates/text/src/fonts.rs b/crates/text/src/fonts.rs
+index 4af3ee2..a7043a3 100644
+--- a/crates/text/src/fonts.rs
++++ b/crates/text/src/fonts.rs
+@@ -733,6 +733,51 @@ fn is_serif(family: &str) -> bool {
+     (f.contains("serif") && !f.contains("sans")) || f.contains("mincho")
+ }
+ 
++/// The script (ISO 15924) of `c`, of those the bundled faces lack and an installed font may have; symbols and emoji are "Zsye".
++/// `None` for any other character, and for one that belongs to no script.
++pub fn script_of(c: char) -> Option<&'static str> {
++    Some(match u32::from(c) {
++        0x0530..=0x058F | 0xFB13..=0xFB17 => "Armn",
++        0x0590..=0x05FF | 0xFB1D..=0xFB4F => "Hebr",
++        0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE => "Arab",
++        0x0900..=0x097F | 0xA8E0..=0xA8FF => "Deva",
++        0x0980..=0x09FF => "Beng",
++        0x0A00..=0x0A7F => "Guru",
++        0x0A80..=0x0AFF => "Gujr",
++        0x0B00..=0x0B7F => "Orya",
++        0x0B80..=0x0BFF => "Taml",
++        0x0C00..=0x0C7F => "Telu",
++        0x0C80..=0x0CFF => "Knda",
++        0x0D00..=0x0D7F => "Mlym",
++        0x0D80..=0x0DFF => "Sinh",
++        0x0E00..=0x0E7F => "Thai",
++        0x0E80..=0x0EFF => "Laoo",
++        0x0F00..=0x0FFF => "Tibt",
++        0x1000..=0x109F | 0xA9E0..=0xA9FF | 0xAA60..=0xAA7F => "Mymr",
++        0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => "Geor",
++        0x1200..=0x139F | 0x2D80..=0x2DDF | 0xAB00..=0xAB2F => "Ethi",
++        0x1780..=0x17FF | 0x19E0..=0x19FF => "Khmr",
++        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xFFA0..=0xFFDC => "Hang",
++        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF61..=0xFF9F => "Kana",
++        0x2E80..=0x303F | 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF => "Hani",
++        0x2190..=0x21FF | 0x2300..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF => "Zsye",
++        _ => return None,
++    })
++}
++
++/// `found`, which has `c`, or the face of its family that is as bold as the text `p` was chosen for, where one is installed.
++fn as_bold(found: &Face, p: &Face, c: char) -> FaceId {
++    let bold = |f: &Face| f.info.weight >= 600;
++    if bold(found) != bold(p) {
++        let other = resolve(&found.info.family, if bold(p) { "Bold" } else { "Regular" });
++        let face = face(other.face);
++        if !other.missing && bold(&face) == bold(p) && face.has_char(c) {
++            return other.face;
++        }
++    }
++    found.id
++}
++
+ /// A face that covers `c`, preferring `prefer`; bundled, craft-fonts and already-registered faces
+ /// are searched, in that order.
+ pub fn fallback_for(c: char, prefer: FaceId) -> FaceId {
+@@ -759,13 +804,13 @@ pub fn fallback_for(c: char, prefer: FaceId) -> FaceId {
+     // a file is not read for this, one a face was drawn with or given from memory is there already
+     let covers = |f: &&Arc<Face>| (f.bytes.get().is_some() || matches!(f.info.data, FaceData::Shared(_))) && f.has_char(c);
+     if let Some(f) = faces.iter().filter(|f| f.info.origin != "bundled").find(covers) {
+-        return f.id;
++        return as_bold(f, &p, c);
+     }
+     if let Some(hook) = missing_char_hook().get() {
+         hook(c);
+         // what it added, or another thread meanwhile
+         if let Some(f) = all_faces().iter().skip(faces.len()).find(covers) {
+-            return f.id;
++            return as_bold(f, &p, c);
+         }
+     }
+     prefer
+diff --git a/crates/text/src/layout.rs b/crates/text/src/layout.rs
+index 6c8f874..cd72ddd 100644
+--- a/crates/text/src/layout.rs
++++ b/crates/text/src/layout.rs
+@@ -475,8 +475,16 @@ fn paragraph(text: &str, base: usize, sty: &Styles, para: &ParagraphStyle) -> Ve
+     ranges.into_iter().enumerate().map(|(li, r)| p.line(li, nlines, r)).collect()
+ }
+ 
++/// A character without a shape of its own, which chooses among those of the letters beside it or joins them. A face draws them
++/// without it as well.
++fn joins_or_selects(c: char) -> bool {
++    matches!(c, '\u{34f}' | '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
++}
++
+ /// Resolve each character's style, shaped form, face and bidi direction.
+ fn classify_chars(text: &str, base: usize, sty: &Styles, bidi: &BidiInfo) -> Vec<CharInfo> {
++    let mut clusters = text.grapheme_indices(true).map(|(b, _)| b).peekable();
++    let mut before = None;
+     text.char_indices()
+         .map(|(b, c)| {
+             let si = sty.at(base + b);
+@@ -487,20 +495,45 @@ fn classify_chars(text: &str, base: usize, sty: &Styles, bidi: &BidiInfo) -> Vec
+                 Caps::Small => (c, false),
+             };
+             let pf = sty.prim[si].face;
+-            let face = if sc.is_whitespace() { pf } else { fonts::fallback_for(sc, pf) };
++            // what goes on a cluster is drawn with its beginning, by one face: a mark on its letter, an emoji of several parts
++            let goes_on = clusters.next_if_eq(&b).is_none();
++            // text is of one color: a color of skin would be a pattern beside its emoji
++            let sc = if goes_on && matches!(sc, '\u{1f3fb}'..='\u{1f3ff}') { '\u{fe0f}' } else { sc };
++            let whole = before.filter(|&(face, style)| goes_on && style == si && (joins_or_selects(sc) || fonts::face(face).has_char(sc)));
++            let face = match whole {
++                Some((face, _)) => face,
++                None if sc.is_whitespace() => pf,
++                None => fonts::fallback_for(sc, pf),
++            };
++            before = Some((face, si));
+             CharInfo { byte: b, ch: c, shaped: sc, face, rtl: bidi.levels[b].is_rtl(), small, style: si }
+         })
+         .collect()
+ }
+ 
+-/// Shape runs of equal (face, rtl, small, style) into items.
++/// The script whose rules shape `c`: "" for the letters of those that need none, and `None` for what is shaped as the letters beside it.
++fn shaped_as(c: char) -> Option<&'static str> {
++    match fonts::script_of(c) {
++        None | Some("Hang" | "Kana" | "Hani" | "Zsye") => c.is_alphabetic().then_some(""),
++        script => script,
++    }
++}
++
++/// Shape runs of equal (face, rtl, small, style) and script into items.
+ fn shape_items(text: &str, chars: &[CharInfo], sty: &Styles, para: &ParagraphStyle) -> Vec<Item> {
+     let mut items: Vec<Item> = Vec::new();
+     let mut i = 0;
+     while i < chars.len() {
+         let (face, rtl, small, si) = (chars[i].face, chars[i].rtl, chars[i].small, chars[i].style);
++        let mut script = shaped_as(chars[i].ch);
+         let mut j = i + 1;
+-        while j < chars.len() && chars[j].face == face && chars[j].rtl == rtl && chars[j].small == small && chars[j].style == si {
++        while j < chars.len()
++            && chars[j].face == face
++            && chars[j].rtl == rtl
++            && chars[j].small == small
++            && chars[j].style == si
++            && shaped_as(chars[j].ch).is_none_or(|s| *script.get_or_insert(s) == s)
++        {
+             j += 1;
+         }
+         let st = sty.list[si];
+diff --git a/crates/text/tests/missing_char_font.rs b/crates/text/tests/missing_char_font.rs
+index 3e73a26..2116833 100644
+--- a/crates/text/tests/missing_char_font.rs
++++ b/crates/text/tests/missing_char_font.rs
+@@ -2,20 +2,39 @@
+ //! The font it reads is bundled in the builds for the other crates' tests, so this runs with `-p filmcraft-text` alone.
+ #![cfg(not(feature = "test-faces"))]
+ 
+-use filmcraft_text::fonts::{add_font_data, set_missing_char_hook};
++use filmcraft_text::fonts::{FaceData, FaceInfo, FontSource, add_font_data, add_source, face, set_missing_char_hook};
+ use filmcraft_text::{ParagraphStyle, TextStyle, layout};
+ 
++const JETBRAINS: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
++
++/// An installed bold face of the family that the hook reads.
++struct Bold;
++
++impl FontSource for Bold {
++    fn faces(&self) -> Vec<FaceInfo> {
++        let (family, style, data) = ("JetBrains Mono".into(), "Bold".into(), FaceData::Static(JETBRAINS));
++        vec![FaceInfo { family, style, weight: 700, italic: false, index: 0, data, origin: "system" }]
++    }
++}
++
+ /// The font the hook adds draws the character the first time it is laid out, not only once
+-/// something else asks for a new layout.
++/// something else asks for a new layout; and text in bold takes the bold face of its family.
+ #[test]
+ fn a_font_the_hook_reads_draws_the_character_at_once() {
+     let missing = || layout("\u{256c}", &TextStyle::default(), &ParagraphStyle::default()).glyphs.iter().any(|g| g.id == 0);
+     assert!(missing(), "the premise: no bundled face has it");
+     set_missing_char_hook(|_| {
+-        add_font_data(include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf").to_vec());
++        add_font_data(JETBRAINS.to_vec());
+     });
+     // another size: the layout above is kept
+     let l = layout("\u{256c}", &TextStyle { size: 31.0, ..Default::default() }, &ParagraphStyle::default());
+     assert!(l.glyphs.iter().all(|g| g.id != 0));
+     assert!(!missing());
++
++    assert_eq!(add_source(&Bold), 1);
++    let weight = |style: &str| {
++        let style = TextStyle { style: style.into(), ..Default::default() };
++        face(layout("\u{256c}", &style, &ParagraphStyle::default()).glyphs[0].face).info.weight
++    };
++    assert_eq!((weight("Bold"), weight("Regular"), weight("SemiBold")), (700, 400, 700));
+ }
+diff --git a/crates/ui-egui/src/appearance.rs b/crates/ui-egui/src/appearance.rs
+index 20438b6..99e24ca 100644
+--- a/crates/ui-egui/src/appearance.rs
++++ b/crates/ui-egui/src/appearance.rs
+@@ -378,6 +378,16 @@ fn installed_font(script: &str, han: Option<craft::i18n::Han>, text: &str) -> Op
+     })
+ }
+ 
++/// The first font that draws the emoji or symbol `c`: the interface's own, whose are of one color, then those Windows has.
++#[cfg(not(target_arch = "wasm32"))]
++fn emoji_font(c: char) -> Option<Vec<u8>> {
++    use craft::ui::fonts::{emoji_icon_font, noto_emoji};
++    let ours = [noto_emoji, emoji_icon_font].into_iter().filter_map(|font| Some((*font()?.font).as_ref().to_vec()));
++    let dirs = filmcraft_text::fonts::DirectorySource::system().dirs;
++    let installed = dirs.into_iter().flat_map(|dir| ["seguiemj.ttf", "seguisym.ttf"].map(|name| dir.join(name))).filter_map(|path| std::fs::read(path).ok());
++    ours.chain(installed).find(|font| filmcraft_text::fonts::font_bytes_cover(font, c.encode_utf8(&mut [0; 4])))
++}
++
+ impl FontSource {
+     /// A source of the craft faces `craft` whose system fallback faces come from `system`: a
+     /// machine with other fonts installed.
+@@ -418,18 +428,12 @@ impl FontSource {
+         }
+         *HAN.lock().unwrap_or_else(PoisonError::into_inner) = craft::i18n::han(code);
+         filmcraft_text::fonts::set_missing_char_hook(|c| {
+-            let script = match c {
+-                '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7ff}' => "Hang",
+-                '\u{3040}'..='\u{30ff}' | '\u{ff61}'..='\u{ff9f}' => "Kana",
+-                '\u{2e80}'..='\u{303f}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}' => "Hani",
+-                '\u{900}'..='\u{97f}' => "Deva",
+-                _ => return,
+-            };
++            let Some(script) = filmcraft_text::fonts::script_of(c) else { return };
+             // Held while a font is read: a thread that needs the same one waits for it instead of drawing a box.
+             let mut tried = TRIED.lock().unwrap_or_else(PoisonError::into_inner);
+             let han = *HAN.lock().unwrap_or_else(PoisonError::into_inner);
+             if tried.insert(c)
+-                && let Some(font) = installed_font(script, han, c.encode_utf8(&mut [0; 4]))
++                && let Some(font) = if script == "Zsye" { emoji_font(c) } else { installed_font(script, han, c.encode_utf8(&mut [0; 4])) }
+             {
+                 filmcraft_text::fonts::add_font_data(font);
+             }
+@@ -495,7 +499,10 @@ fn with_installed_faces(fonts: UiFonts<'_>) -> UiFonts<'_> {
+ pub(crate) fn fonts_with<'a>(scripts: &'a I18nScripts, ui_language: &str, craft: &[EmbeddedFace]) -> UiFonts<'a> {
+     use filmcraft_text::fonts::{INTER_MEDIUM, INTER_REGULAR, INTER_SEMIBOLD};
+     let languages: Vec<&str> = crate::i18n::LANGUAGES.iter().map(|(code, _)| *code).collect();
++    let mut emoji = craft::ui::fonts::Emoji::default();
++    emoji.monochrome = craft::ui::fonts::noto_emoji();
+     UiFonts::new(scripts)
++        .emoji(emoji)
+         .app_face(INTER, egui::FontData::from_static(INTER_REGULAR), &[FontRef::proportional()])
+         .app_face(INTER_MEDIUM_FACE, egui::FontData::from_static(INTER_MEDIUM), &[FontRef::named(MEDIUM)])
+         .app_face(INTER_SEMIBOLD_FACE, egui::FontData::from_static(INTER_SEMIBOLD), &[FontRef::named(SEMIBOLD)])
+diff --git a/crates/ui-egui/src/i18n/tests.rs b/crates/ui-egui/src/i18n/tests.rs
+index 1604498..252f6ae 100644
+--- a/crates/ui-egui/src/i18n/tests.rs
++++ b/crates/ui-egui/src/i18n/tests.rs
+@@ -317,6 +317,49 @@ fn documents_draw_korean_with_an_installed_font() {
+         let laid_out = filmcraft_text::layout(text, &Default::default(), &Default::default());
+         assert!(!text.is_ascii() && laid_out.glyphs.iter().all(|g| g.id != 0), "{text}");
+     }
++    // text in bold takes the bold face of that family, and the other text still the regular one
++    let weights = |style: &str| {
++        let style = filmcraft_text::TextStyle { style: style.into(), ..Default::default() };
++        let laid_out = filmcraft_text::layout("굵은제목", &style, &Default::default());
++        laid_out.glyphs.iter().map(|g| filmcraft_text::fonts::face(g.face).info.weight).collect::<Vec<_>>()
++    };
++    if cfg!(any(windows, target_os = "macos")) {
++        assert!(weights("Bold").iter().all(|w| *w >= 600), "{:?}", weights("Bold"));
++    }
++    assert!(weights("Regular").iter().all(|w| *w < 600), "{:?}", weights("Regular"));
++}
++
++/// And the letters of other scripts, in the shapes they have beside each other, with emoji in the interface's own font.
++#[cfg(not(target_arch = "wasm32"))]
++#[test]
++fn documents_draw_other_scripts_and_emoji() {
++    crate::appearance::FontSource::default().read_for_documents("ko");
++    let glyphs = |text: &str, family: &str| {
++        let style = filmcraft_text::TextStyle { family: family.into(), ..Default::default() };
++        filmcraft_text::layout(text, &style, &Default::default()).glyphs.iter().map(|g| (g.face, g.id)).collect::<Vec<_>>()
++    };
++    let drawn = |text: &str| glyphs(text, "Inter").iter().all(|(_, id)| *id != 0);
++    // an emoji of several parts, one with a color of skin, and a sign that is chosen as an emoji
++    for text in ["\u{1f600}", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "\u{1f44d}\u{1f3fd}", "\u{2615}\u{fe0f}"] {
++        assert!(drawn(text), "{text}: {:?}", glyphs(text, "Inter"));
++    }
++    assert_eq!(glyphs("\u{1f44d}\u{1f3fd}", "Inter"), glyphs("\u{1f44d}\u{fe0f}", "Inter"));
++    let words = [("Arab", "\u{633}\u{644}\u{627}\u{645}"), ("Hebr", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}"), ("Thai", "\u{e17}\u{e35}\u{e48}\u{e19}\u{e35}\u{e48}")];
++    for (script, text) in words {
++        if !drawn(text) {
++            assert!(cfg!(target_os = "linux"), "{script}");
++            eprintln!("skipped: no installed font for {script}");
++        } else if script == "Arab" {
++            // the first letter is joined to the next, which it isn't alone
++            let (word, letter) = (glyphs(text, "Inter"), glyphs("\u{633}", "Inter"));
++            assert!(!word.contains(&letter[0]), "{word:?} {letter:?}");
++        }
++    }
++    // a font of two scripts shapes each by its own rules, whatever comes before
++    if !filmcraft_text::fonts::resolve("Nirmala UI", "Regular").missing {
++        let hindi = "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}";
++        assert_eq!(glyphs(&format!("a{hindi}"), "Nirmala UI")[1..], glyphs(hindi, "Nirmala UI"));
++    }
+ }
+ 
+ /// Records the font requests the app makes through its host hook, as (language code, id).

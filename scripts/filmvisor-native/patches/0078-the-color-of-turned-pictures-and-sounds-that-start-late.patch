@@ -1,0 +1,222 @@
+Filmvisor patch 0078 — the color of turned pictures and sounds that start late.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+Of a picture of more than 8 bits that its file has turned by a quarter, a copy keeps 4:4:4. FFmpeg turns it as it reads, and the color
+of 4:2:2, whole from top to bottom, came from side to side then, where a copy of 4:2:2 has room for half: a quarter was left of
+the color. FFmpeg 8 and 9 tell of the turn in words of their own, and both are understood.
+
+A sound that is announced and starts behind the first 100 MB of a file is in its copy too. FFmpeg looks further, up to 1000 MB, only
+where a sound is missing after the first look and the picture is copied as it is. FFmpeg holds in memory what it looks at.
+
+The test of a trimmed movie takes the units of time of FFmpeg 9 as well.
+
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 3f42576..cd46b9d 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -380,7 +380,7 @@ impl Bridge {
+         let hear = |decoder, picture, seconds, heard: &mut Heard| {
+             self.run(&arguments(&input, &part.0, decoder, picture, &[], Some(seconds)), progress, heard, ignored)
+         };
+-        let (mut heard, mut decoder, mut clear, mut views) = (Heard::default(), None, false, None);
++        let (mut heard, mut decoder, mut clear, mut views, mut further) = (Heard::default(), None, false, None, false);
+         let (mut picture, sound, left) = match &mut missing {
+             Missing::Nothing => return Err(NOTHING_LACKS.into()),
+             Missing::Parts { picture, .. } if let Some(eyes) = eyes => {
+@@ -459,6 +459,16 @@ impl Bridge {
+                     }
+                     _ => Picture::Encode(None),
+                 };
++                if matches!(picture, Picture::Copy) && heard.awaits_sound {
++                    let mut anew = Heard::default();
++                    let args = looking_further(arguments(&input, &part.0, None, Picture::Copy, &[], Some(0)));
++                    if matches!(self.run(&args, progress, &mut anew, ignored), Err(e) if e == "cancelled") {
++                        return Err("cancelled".into());
++                    }
++                    if anew.sound().0.len() > heard.sound().0.len() {
++                        (heard, further) = (anew, true);
++                    }
++                }
+                 let (reads, left) = heard.sound();
+                 (picture, reads, left)
+             }
+@@ -468,12 +478,13 @@ impl Bridge {
+         {
+             color.range = Range::Full;
+         }
+-        let deep = heard.picture.as_deref().and_then(Deep::of).filter(|_| matches!(picture, Picture::Encode(_)));
++        let deep = heard.deep().filter(|_| matches!(picture, Picture::Encode(_)));
+         let done = |ms| progress.done.store(ms, Ordering::Relaxed);
+         let write = |settled: Option<Matrix>| {
+             let args = |picture| {
+                 let args = arguments(&input, &part.0, decoder, picture, &sound, None);
+                 let args = if let Some(views) = views { with_views(args, views) } else { args };
++                let args = if further { looking_further(args) } else { args };
+                 if let Some(matrix) = settled { with_one_matrix(args, matrix) } else { args }
+             };
+             if let (Some(deep), Picture::Encode(color)) = (deep.filter(|d| d.fits), picture) {
+@@ -666,6 +677,10 @@ pub(crate) struct Heard {
+     guesses_length: bool,
+     /// The HEVC or OpenEXR decoder can't read all it gets.
+     decoder_errors: bool,
++    /// The file has its picture turned by a quarter, and FFmpeg turns it back.
++    turned: bool,
++    /// A sound is announced that hasn't come as far as FFmpeg looked.
++    awaits_sound: bool,
+ }
+ 
+ impl Heard {
+@@ -683,6 +698,9 @@ impl Heard {
+         if let Some((_, format)) = line.split_once("Input #0, ") {
+             self.states_length = ["asf", "avi", "flv", "matroska", "mov", "mxf"].iter().any(|f| format.starts_with(f)) && !self.guesses_length;
+         }
++        // FFmpeg 8 has "displaymatrix: " before it and 9 "Display Matrix: "
++        let degrees = line.split_once("rotation of ").and_then(|(_, of)| of.split(' ').next()?.parse::<f64>().ok());
++        self.turned |= degrees.is_some_and(|d| (d.abs() % 180.0 - 90.0).abs() < 1.0);
+         let Some((_, stream)) = line.split_once("Stream #0:") else { return };
+         if stream.contains(": Video: ") && !stream.contains("(attached pic)") {
+             self.picture.get_or_insert_with(|| line.to_string());
+@@ -695,11 +713,24 @@ impl Heard {
+             // One announced that never came, as many a broadcast has, is without a rate or of 0 channels, and one it has no decoder
+             // for is without a sample format. Asked for one of them, FFmpeg writes nothing at all.
+             let format = |part: &str| ["u8", "s16", "s32", "s64", "flt", "dbl"].iter().any(|f| part.starts_with(f));
+-            let reads = parts.iter().any(|p| p.ends_with(" Hz")) && !parts.contains(&"0 channels") && parts.iter().any(|p| format(p));
++            let came = parts.iter().any(|p| p.ends_with(" Hz")) && !parts.contains(&"0 channels");
++            self.awaits_sound |= !came;
++            let reads = came && parts.iter().any(|p| format(p));
+             self.sounds.extend(number.map(|n: usize| (n, reads)));
+         }
+     }
+ 
++    /// How the app's own format keeps the picture ([`Deep::of`]). One of 4:2:2 has all of its color from top to bottom, which is
++    /// from side to side once it is turned, where a copy of 4:2:2 has room for half of it.
++    pub(crate) fn deep(&self) -> Option<Deep> {
++        let line = self.picture.as_deref()?;
++        let mut deep = Deep::of(line)?;
++        if self.turned && !["420", " p010", " p012", " p016"].iter().any(|name| line.contains(name)) {
++            deep.config.chroma = Chroma::C444;
++        }
++        Some(deep)
++    }
++
+     /// Whether Avid's own word in a QuickTime file, which this app does not read, is that its DNxHD is full range. Of other
+     /// pictures FFmpeg's word doesn't count: it has AVC-Intra for full range as well.
+     fn says_full_range(&self) -> bool {
+@@ -1000,6 +1031,16 @@ fn reads_webm_alpha(line: &str) -> Option<&'static str> {
+ /// that its filters don't take it.
+ const NO_SUCH_COLOR: [&str; 2] = ["fmt:yuv", "Error reinitializing filters!"];
+ 
++/// How much of a file FFmpeg looks at for its streams, all of which it holds in memory then.
++const LOOKS_AT: &str = "100M";
++
++/// `args`, with a longer look for a sound that is announced and hasn't come by then. That is for a picture copied alone: one that
++/// is encoded waits for the first of every sound in memory too, and is many times as large.
++pub(crate) fn looking_further(mut args: Vec<OsString>) -> Vec<OsString> {
++    args.iter_mut().filter(|a| *a == LOOKS_AT).for_each(|a| *a = "1000M".into());
++    args
++}
++
+ /// `args`, with every picture taken for one of `matrix`, whatever it states itself.
+ fn with_one_matrix(mut args: Vec<OsString>, matrix: Matrix) -> Vec<OsString> {
+     let name = match matrix {
+@@ -1060,7 +1101,7 @@ pub(crate) fn arguments(file: &str, out: &Path, decoder: Option<&str>, picture:
+     add(&["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]);
+     // A disc's sound, or a broadcast's second one, can start late in its file, and one FFmpeg finds nothing of here is left out:
+     // the size alone ends the search, not the time.
+-    add(&["-probesize", "100M", "-analyzeduration", "10000M", "-fflags", "+genpts"]);
++    add(&["-probesize", LOOKS_AT, "-analyzeduration", "10000M", "-fflags", "+genpts"]);
+     if let Some(seconds) = seconds {
+         add(&["-t", &seconds.to_string()]);
+     }
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 0736134..390206d 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -108,6 +108,73 @@ fn a_picture_with_more_than_8_bits_or_transparency_is_told() {
+         assert_eq!(format(name), None, "{name}");
+     }
+     assert_eq!(of("[info]   Stream #0:1: Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s"), None);
++    // a picture turned by a quarter has the color of its height from side to side
++    let turned = |name: &str, rotation: &str| {
++        let mut heard = Heard::default();
++        heard.line(&format!("[info]   Stream #0:0: Video: x (y / 0x1), {name}, 320x180"));
++        heard.line(&format!("[info]       {rotation} degrees"));
++        heard.deep().map(|d| d.config.chroma)
++    };
++    for (name, chroma) in [("yuv422p10le", full), ("p210le", full), ("yuv420p10le(tv)", half), ("p010le", half), ("yuv444p10le", full)] {
++        // in the words of FFmpeg 8 and of 9
++        let of = [
++            "displaymatrix: rotation of -90.00",
++            "Display Matrix: rotation of 90.00",
++            "Display Matrix: rotation of -180.00",
++            "displaymatrix: rotation of 0.00",
++        ]
++        .map(|rotation| turned(name, rotation));
++        let upright = Deep::of(&format!(": Video: x, {name}, 320x180")).map(|d| d.config.chroma);
++        assert_eq!(of, [Some(chroma), Some(chroma), upright, upright], "{name}");
++    }
++}
++
++/// A picture that was filmed upright, in 4:2:2, keeps the color of all its lines, which are its columns now.
++#[test]
++#[ignore = "needs an FFmpeg with a ProRes encoder"]
++fn a_turned_picture_keeps_its_color() {
++    let rig = Rig::new("ffmpeg-turned").expect("an FFmpeg");
++    let (lying, path) = (rig.dir.join("lying.mov"), rig.dir.join("turned.mov"));
++    // every other line is of another color
++    let picture = "color=size=128x64:rate=25,format=yuv422p10le,geq=lum=500:cb='if(mod(Y,2),300,700)':cr=512,setparams=range=tv:colorspace=bt709";
++    for args in [
++        &["-f", "lavfi", "-i", picture, "-frames:v", "5", "-c:v", "prores_ks", "-profile:v", "3", "-qscale:v", "2", lying.to_str().unwrap()][..],
++        &["-display_rotation", "90", "-i", lying.to_str().unwrap(), "-c", "copy", path.to_str().unwrap()],
++    ] {
++        assert!(std::process::Command::new(&rig.ffmpeg).args(["-y", "-nostdin", "-loglevel", "error"]).args(args).status().unwrap().success());
++    }
++    let mut s = rig.session();
++    let item = rig.import(&mut s, path.to_str().unwrap());
++    let frame = source(&s, item).video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++    assert_eq!((frame.width, frame.height), (64, 128));
++    let PixelData::Yuv16 { planes, chroma, .. } = &frame.data else { panic!("8 bits") };
++    let row = &planes[1][planes[1].len() / 2..][..64];
++    let apart = row.windows(2).map(|w| w[0].abs_diff(w[1])).min().unwrap();
++    assert!(*chroma == filmcraft_frame::Chroma::C444 && apart > 200, "{chroma:?}: {row:?}");
++}
++
++/// A sound that starts behind the part of the file FFmpeg looks at first is there, in its place, and one that never comes doesn't
++/// have the copy made with a longer look.
++#[test]
++fn a_sound_that_starts_late_is_there() {
++    let Some(rig) = Rig::new("ffmpeg-late-sound") else { return };
++    // a picture of noise is large: some 150 MB of three seconds
++    let noise = ["-vf", "scale=1280:720,noise=alls=100:allf=t", "-c:v", "mpeg2video", "-g", "1", "-qmin", "1", "-q:v", "1", "-threads", "4"];
++    let bytes = std::fs::read(rig.make("noise.ts", "25", 3, &[&["-map", "0:v", "-map", "1:a", "-map", "1:a"][..], &noise, &["-c:a", "ac3"]].concat())).unwrap();
++    let packets = bytes.as_chunks::<188>().0;
++    let there = packets.len() * 7 / 8;
++    assert!(there * 188 > 110_000_000, "{} bytes are too few", bytes.len());
++    let path = rig.dir.join("late.ts");
++    let kept = packets.iter().enumerate().filter(|(i, p)| *i >= there || u16::from_be_bytes([p[1] & 0x1F, p[2]]) != 0x101);
++    std::fs::write(&path, kept.flat_map(|(_, p)| *p).collect::<Vec<u8>>()).unwrap();
++    let mut s = rig.session();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    run_jobs(&mut s);
++    assert!(notices(&mut s).contains(&Notice::Ready { name: "late.ts".into(), eight_bit: false, sounds: None, milliseconds: None }));
++    let src = source(&s, only_item(&s));
++    let loud = |stream, tenth: i64| src.audio_stream(stream, tenth * 4_800, 4_800, 48_000).unwrap().channels[0].iter().any(|x| x.abs() > 0.05);
++    let starts = (0..30).find(|tenth| loud(0, *tenth)).unwrap();
++    assert!((24..29).contains(&starts) && loud(1, 5), "the first sound starts at {starts}/10 s");
+ }
+ 
+ /// Only the audio streams FFmpeg reads are asked for: with any other one it writes nothing.
+@@ -305,9 +372,11 @@ fn a_copy_that_ends_early_says_so() {
+         let edits: Vec<usize> = bytes.windows(4).enumerate().filter(|(_, w)| w == b"elst").map(|(i, _)| i).collect();
+         assert_eq!(edits.len(), 2);
+         for i in edits {
+-            // the length, in the milliseconds of the movie, of its one edit
+-            assert_eq!(bytes[i + 8..i + 16], [0, 0, 0, 1, 0, 0, 0x27, 0x10]);
+-            bytes[i + 12..i + 16].copy_from_slice(&3_000_u32.to_be_bytes());
++            // the length of its one edit, in the movie's units: milliseconds of FFmpeg 8, and those of the sound of 9
++            assert_eq!(bytes[i + 8..i + 12], [0, 0, 0, 1]);
++            let length = u32::from_be_bytes(bytes[i + 12..i + 16].try_into().unwrap());
++            assert!([10_000, 480_000].contains(&length), "{length}");
++            bytes[i + 12..i + 16].copy_from_slice(&(length / 10 * 3).to_be_bytes());
+         }
+     });
+     assert_eq!(trimmed, None);

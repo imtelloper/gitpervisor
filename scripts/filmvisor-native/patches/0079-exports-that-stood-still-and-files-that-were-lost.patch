@@ -1,0 +1,432 @@
+Filmvisor patch 0079 — exports that stood still and files that were lost.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+An export through FFmpeg at more than 100 or less than 5 frames a second stood still for two minutes and failed: FFmpeg read dozens of
+pictures to check the rate it had been told, while the export waited for the first of the stream. It takes the rate as it is told now.
+An encoder that doesn't open is told of at once, with its reason, for the same wait. The best quality, 0, was such a case: x264 takes it
+for a stream without loss, which none of these profiles has.
+
+An MXF file that can't have its name at the end, for another program has it open or a folder took the name, stays under the name it was
+written in, and the message says which: it was removed, however long it had taken. One that can't be written from the start, or may
+not replace another, is refused then. A name of nearly 255 characters leaves room for the one it is written in.
+
+Closing the app ends its exports, and what they keep beside their files goes with them. What a crash left is removed after a week.
+
+MPEG-2 states the shape of a picture and not of its pixels: 2:1 pixels in a picture of 16:9 came out as others, without a word. Such an
+export is refused, and H.264 4:2:2 holds it.
+
+diff --git a/crates/engine/src/export_tests.rs b/crates/engine/src/export_tests.rs
+index e149257..7deac6e 100644
+--- a/crates/engine/src/export_tests.rs
++++ b/crates/engine/src/export_tests.rs
+@@ -65,6 +65,19 @@ fn export_without_wait_says_where_to_poll() {
+     assert!(r.get("poll").is_none() && r["result"].is_object(), "{r}");
+ }
+ 
++/// Closing the app ends an export under way: its FFmpeg would go on, and what it keeps beside its file would stay.
++#[test]
++fn closing_the_session_ends_its_exports() {
++    use std::sync::atomic::Ordering;
++    let mut s = demo();
++    let dir = Scratch::new("closing");
++    let r = s.execute("file.exportMedia", json!({"path": dir.path("Demo.mov"), "format": "mjpeg"})).unwrap();
++    let progress = s.jobs.iter().find(|j| r["job"] == j.id).unwrap().progress.clone();
++    assert!(!progress.finished.load(Ordering::Acquire));
++    s.shutdown();
++    assert!(progress.finished.load(Ordering::Acquire) && progress.cancel.load(Ordering::Relaxed));
++}
++
+ /// An export reads its own copy of each file, not the source the monitors read: the two would
+ /// otherwise take turns on one decoder, seeking it between the export's frame and the playhead's
+ /// (93 % of a 4K60 playback's frames dropped while an export of the same file ran).
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index cd46b9d..821c9c5 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -1510,10 +1510,12 @@ fn start(s: &mut Session, bridge: &Arc<Bridge>, file: String, copy: PathBuf) {
+     }
+ }
+ 
+-/// End the copies under way with the session: FFmpeg would go on writing after the app is gone.
++/// End the copies and the exports under way with the session: FFmpeg would go on writing after the app is gone, and what
++/// an export keeps beside its file until it is whole would stay.
+ pub(crate) fn stop(s: &Session) {
++    use crate::JobKind::{Export, Queue, QuickExport};
+     let ids: Vec<u64> = s.copies.jobs.iter().map(|p| p.job).collect();
+-    let jobs: Vec<&crate::Job> = s.jobs.iter().filter(|j| ids.contains(&j.id)).collect();
++    let jobs: Vec<&crate::Job> = s.jobs.iter().filter(|j| ids.contains(&j.id) || matches!(j.kind, Export | QuickExport | Queue)).collect();
+     jobs.iter().for_each(|j| j.progress.cancel.store(true, Ordering::Relaxed));
+     let t0 = web_time::Instant::now();
+     while jobs.iter().any(|j| !j.progress.finished.load(Ordering::Acquire)) && t0.elapsed() < Duration::from_secs(3) {
+diff --git a/crates/export/src/ffmpeg.rs b/crates/export/src/ffmpeg.rs
+index c49ecfb..da67244 100644
+--- a/crates/export/src/ffmpeg.rs
++++ b/crates/export/src/ffmpeg.rs
+@@ -14,11 +14,11 @@ use std::ffi::OsString;
+ use std::io::{BufRead, BufReader, Error as IoError, ErrorKind, Read, Write};
+ use std::path::{Path, PathBuf};
+ use std::process::{Child, Command, Stdio};
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+ use std::thread::JoinHandle;
+-use std::time::Duration;
++use std::time::{Duration, SystemTime};
+ 
+ use filmcraft_isobmff::{AvcConfig, HevcConfig, SampleEntry};
+ use filmcraft_time::FrameRate;
+@@ -168,6 +168,8 @@ struct Running {
+     stream: Receiver<Piece>,
+     reading: Option<JoinHandle<std::io::Result<()>>>,
+     said: Option<JoinHandle<String>>,
++    /// Whether it has said that something is wrong.
++    complained: Arc<AtomicBool>,
+ }
+ 
+ impl Drop for Running {
+@@ -205,6 +207,8 @@ impl Running {
+                 BufReader::new(stdout).read_to_end(&mut Vec::new()).map(|_| drop(send))
+             }
+         });
++        let complained = Arc::new(AtomicBool::new(false));
++        let wrong = complained.clone();
+         let said = std::thread::spawn(move || {
+             // the first is the cause, the rest what follows from it
+             let mut errors = Vec::new();
+@@ -214,11 +218,24 @@ impl Running {
+                     && let Some((_, why)) = line.split_once("[error] ").or_else(|| line.split_once("[fatal] "))
+                 {
+                     errors.push(why.trim().to_string());
++                    wrong.store(true, Ordering::Relaxed);
+                 }
+             }
+             errors.join("; ")
+         });
+-        Ok(Self { child, input: Some(input), taken, ahead: 0, stream, reading: Some(reading), said: Some(said) })
++        Ok(Self { child, input: Some(input), taken, ahead: 0, stream, reading: Some(reading), said: Some(said), complained })
++    }
++
++    /// What its stream begins with. Where its encoder doesn't open it says so, and then waits for more pictures: it ends with them.
++    fn first(&mut self) -> Result<Piece> {
++        for _ in 0..PATIENCE {
++            match self.stream.recv_timeout(Duration::from_secs(1)) {
++                Err(RecvTimeoutError::Timeout) if self.complained.load(Ordering::Relaxed) => self.input = None,
++                Err(RecvTimeoutError::Timeout) => {}
++                got => return got.map_err(|e| self.why(e)),
++            }
++        }
++        Err(self.why(RecvTimeoutError::Timeout))
+     }
+ 
+     fn give(&mut self, piece: Vec<u8>) -> Result<()> {
+@@ -275,11 +292,29 @@ impl Running {
+ /// A folder for what an export keeps beside its file, removed with it.
+ struct Folder(PathBuf);
+ 
++/// How the names of these folders begin.
++const FOLDER: &str = "filmvisor-encode-";
++
++/// The number of this process and one that is new in it.
++fn unique() -> String {
++    static MADE: AtomicU64 = AtomicU64::new(0);
++    format!("{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed))
++}
++
++/// Remove the folders in `dir` of exports that were cut off with the whole program: those a week old, which no export takes.
++fn sweep(dir: &Path, now: SystemTime) {
++    let ours = |e: &std::fs::DirEntry| e.file_name().to_string_lossy().starts_with(FOLDER);
++    let old = |e: &std::fs::DirEntry| e.metadata().and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age.as_secs() > 604_800));
++    for left in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(ours).filter(old) {
++        let _ = std::fs::remove_dir_all(left.path());
++    }
++}
++
+ impl Folder {
+     fn new() -> Result<Self> {
+-        static MADE: AtomicU64 = AtomicU64::new(0);
++        sweep(&std::env::temp_dir(), SystemTime::now());
+         loop {
+-            let folder = std::env::temp_dir().join(format!("filmvisor-encode-{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
++            let folder = std::env::temp_dir().join(format!("{FOLDER}{}", unique()));
+             #[allow(unused_mut)]
+             let mut make = std::fs::DirBuilder::new();
+             // the sound of the export is in it: other users must not read it from a shared temporary folder
+@@ -311,26 +346,38 @@ impl Part {
+         if settings.sink.is_some() || settings.output_file.is_some() {
+             return Err(ExportError::Unsupported(format!("{} is written to a file of its own", settings.format.label())));
+         }
+-        let to = std::path::absolute(&settings.path).map_err(|e| ExportError::Io(format!("{}: {e}", settings.path)))?;
+-        let mut at = to.clone().into_os_string();
+-        at.push(format!(".{}.part", std::process::id()));
+-        Ok(Self { at: at.into(), to })
++        let named = |e: IoError| ExportError::Io(format!("{}: {e}", settings.path));
++        let to = std::path::absolute(&settings.path).map_err(named)?;
++        // a file that can't be replaced is known now, not once all is rendered
++        match std::fs::OpenOptions::new().write(true).open(&to) {
++            Ok(_) if settings.exclusive_output => return Err(named(ErrorKind::AlreadyExists.into())),
++            Err(e) if e.kind() != ErrorKind::NotFound => return Err(named(e)),
++            _ => {}
++        }
++        // the whole of a long name would leave no room for the rest
++        let name: String = to.file_name().unwrap_or_default().to_string_lossy().chars().take(50).collect();
++        Ok(Self { at: to.with_file_name(format!("{name}.{}.part", unique())), to })
+     }
+ 
+-    /// Give it its name, which with `anew` no other file may have.
+-    fn keep(&self, anew: bool) -> Result<()> {
+-        let named = |e: IoError| ExportError::Io(format!("{}: {e}", self.to.display()));
++    /// Give it its name, which with `anew` no other file may have. It stays under its own where that can't be: it is whole.
++    fn keep(self, anew: bool) -> Result<()> {
+         if std::fs::metadata(&self.at).map_or(0, |m| m.len()) == 0 {
+             return Err(failed("it wrote nothing"));
+         }
+-        if anew {
+-            std::fs::OpenOptions::new().write(true).create_new(true).open(&self.to).map_err(named)?;
+-        }
+-        std::fs::rename(&self.at, &self.to).map_err(|e| {
++        let name = || {
+             if anew {
+-                let _ = std::fs::remove_file(&self.to);
++                std::fs::OpenOptions::new().write(true).create_new(true).open(&self.to)?;
+             }
+-            named(e)
++            std::fs::rename(&self.at, &self.to).inspect_err(|_| {
++                if anew {
++                    let _ = std::fs::remove_file(&self.to);
++                }
++            })
++        };
++        name().map_err(|e: IoError| {
++            let error = ExportError::Io(format!("{}: {e}; the export is kept as {}", self.to.display(), self.at.display()));
++            std::mem::forget(self);
++            error
+         })
+     }
+ }
+@@ -399,6 +446,14 @@ pub(crate) fn video_encoder(
+             let why = "MPEG-2 4:2:2 holds pictures up to 1920x1080 at 30 frames a second, or 1280x720 at 60: choose H.264 4:2:2";
+             return Err(ExportError::Unsupported(why.into()));
+         }
++        // it states the shape of the picture, to the nearest there is a code for, and of pixels only that they are square
++        let (across, down) = settings.pixel_aspect.unwrap_or((1, 1));
++        let shape = f64::from(w) * f64::from(across) / (f64::from(h) * f64::from(down));
++        let stated = across == down || [4.0 / 3.0, 16.0 / 9.0, 2.21].iter().any(|there_is| (shape / there_is - 1.0).abs() < 0.03);
++        if settings.mxf_video == MxfVideo::Mpeg2 && !stated {
++            let why = "MPEG-2 4:2:2 holds square pixels, or others in a picture of 4:3, 16:9 or 2.21:1: choose H.264 4:2:2";
++            return Err(ExportError::Unsupported(why.into()));
++        }
+         part = Some(Part::of(settings)?);
+     }
+     let folder = Folder::new()?;
+@@ -449,8 +504,9 @@ impl Video {
+     fn arguments(&self) -> Vec<OsString> {
+         let Self { settings: s, w, h, encoder, .. } = self;
+         let pixels = format!("yuv42{}p{}", if self.half_height() { 0 } else { 2 }, if self.deep() { "10le" } else { "" });
++        // FFmpeg would read dozens of pictures of a rate over 100 or under 5 to check it, and say nothing meanwhile
+         let mut a: Vec<OsString> =
+-            words(&format!("{INPUT} -f rawvideo -pix_fmt {pixels} -s {w}x{h} -r {}/{} -i pipe:0", self.rate.num, self.rate.den)).collect();
++            words(&format!("{INPUT} -f rawvideo -fpsprobesize 0 -pix_fmt {pixels} -s {w}x{h} -r {}/{} -i pipe:0", self.rate.num, self.rate.den)).collect();
+         let sound = s.format.is_mxf() && s.has_audio();
+         if sound {
+             a.extend(words(&format!("-protocol_whitelist file -f s24le -ar 48000 -ac {} -i", s.audio.channels)));
+@@ -517,9 +573,10 @@ impl Video {
+         // x264 writes the level it is told even when the stream is beyond it
+         let level = h264_level((self.w, self.h), self.rate, peak, if self.half_height() { s.h264_profile.peak_factor() } else { 4.0 });
+         let level = level.max(s.h264_level.unwrap_or(0));
++        // 0 asks for a stream without loss, which none of these profiles has
+         let rate = match s.bitrate_mode {
+-            BitrateMode::Crf => format!("-crf {}", s.qp.unwrap_or(23).min(51)),
+-            BitrateMode::Cqp => format!("-qp {}", s.qp.unwrap_or(23).min(51)),
++            BitrateMode::Crf => format!("-crf {}", s.qp.unwrap_or(23).clamp(1, 51)),
++            BitrateMode::Cqp => format!("-qp {}", s.qp.unwrap_or(23).clamp(1, 51)),
+             _ => self.bitrate(),
+         };
+         let pass = if self.passes() > 1 { format!("-pass {} -passlogfile pass", self.pass + 1) } else { String::new() };
+@@ -648,7 +705,7 @@ impl VideoEncoder for Video {
+         running.give(raw)?;
+         self.given += 1;
+         if streams && self.config.is_none() {
+-            let first = next(&running.stream).map_err(|e| running.why(e))?;
++            let first = running.first()?;
+             self.config = Some(self.described(&first)?);
+         }
+         let ready: Vec<Piece> = running.stream.try_iter().collect();
+@@ -745,3 +802,38 @@ impl AudioEncoder for Aac {
+         1024
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn folders_of_exports_long_gone_are_removed() {
++        let dir = Folder::new().unwrap();
++        let names = || std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
++        for name in ["filmvisor-encode-1-0", "another"] {
++            std::fs::create_dir(dir.0.join(name)).unwrap();
++            std::fs::write(dir.0.join(name).join(SOUND), "sound").unwrap();
++        }
++        sweep(&dir.0, SystemTime::now());
++        assert_eq!(names().len(), 2, "one that may be under way stays");
++        sweep(&dir.0, SystemTime::now() + Duration::from_secs(8 * 86_400));
++        assert_eq!(names(), ["another"]);
++    }
++
++    /// An encoder that doesn't open is told of as FFmpeg does, and not after two minutes in which it waits for more pictures.
++    #[test]
++    fn an_encoder_that_does_not_open_says_why() {
++        let Some(path) = filmcraft_testkit::oracle::ffmpeg_or_skip("an encoder that doesn't open") else { return };
++        let program = Program { path, encoders: OnceLock::new() };
++        if !program.encoders().contains(&"libx264") {
++            return filmcraft_testkit::oracle::skip("an encoder that doesn't open", "this FFmpeg has no x264");
++        }
++        let args = format!("{INPUT} -f rawvideo -pix_fmt yuv420p -s 64x64 -r 25 -i pipe:0 -c:v libx264 -profile:v high -qp 0 -f matroska pipe:1");
++        let mut running = Running::start(&program, &words(&args).collect::<Vec<_>>(), &std::env::temp_dir(), true).unwrap();
++        running.give(vec![0; 64 * 64 * 3 / 2]).unwrap();
++        let started = std::time::Instant::now();
++        let why = running.first().err().unwrap().to_string();
++        assert!(why.contains("profile") && started.elapsed().as_secs() < 60, "{why}");
++    }
++}
+diff --git a/crates/export/tests/ffmpeg.rs b/crates/export/tests/ffmpeg.rs
+index 2d26a60..da8ecb7 100644
+--- a/crates/export/tests/ffmpeg.rs
++++ b/crates/export/tests/ffmpeg.rs
+@@ -299,6 +299,38 @@ fn two_passes_are_two() {
+     assert_eq!(kept(), Vec::<PathBuf>::new());
+ }
+ 
++/// A frame rate that FFmpeg would check over many pictures first, and give nothing meanwhile, goes like any other.
++#[test]
++fn unusual_frame_rates_go_on() {
++    let _alone = alone();
++    let Some((_, ffprobe)) = tools("frame rates") else { return };
++    let dir = Scratch::new("rates");
++    let range = Some(TimeRange::new(Tick::ZERO, Tick(TICKS_PER_SECOND / 4)));
++    for (rate, frames) in [(FrameRate::new(120, 1), 30), (FrameRate::new(4, 1), 1)] {
++        let path = dir.path("a.mp4");
++        let started = std::time::Instant::now();
++        run(&ExportSettings { path: path.clone(), format: Format::H264, frame_rate: Some(rate), range, ..Default::default() });
++        assert!(started.elapsed().as_secs() < 60, "{rate:?}: it waited");
++        assert_eq!(probe(&ffprobe, &path, "v", "r_frame_rate,nb_read_frames"), format!("{}/1,{frames}", rate.num));
++    }
++}
++
++/// The best quality there is to choose is one that every profile has.
++#[test]
++fn the_best_quality_goes() {
++    let _alone = alone();
++    let Some((_, ffprobe)) = tools("the best quality") else { return };
++    let dir = Scratch::new("best");
++    for bitrate_mode in [BitrateMode::Crf, BitrateMode::Cqp] {
++        for (format, h264_profile) in [(Format::H264, H264Profile::High), (Format::H264, H264Profile::High10), (Format::Hevc, H264Profile::High)] {
++            let path = dir.path("a.mp4");
++            let range = Some(TimeRange::new(Tick::ZERO, RATE.tick_of(5)));
++            run(&ExportSettings { path: path.clone(), format, h264_profile, bitrate_mode, qp: Some(0), range, ..Default::default() });
++            assert_eq!(probe(&ffprobe, &path, "v", "nb_read_frames"), "5", "{format:?} {h264_profile:?} {bitrate_mode:?}");
++        }
++    }
++}
++
+ /// Both pictures of MXF, the sound to the sample, and the timecode, read by ffprobe and by this program.
+ #[test]
+ fn mxf_holds_the_pictures_and_the_sound() {
+@@ -352,6 +384,28 @@ fn mxf_holds_the_pictures_and_the_sound() {
+     assert_eq!(kept(), Vec::<PathBuf>::new());
+ }
+ 
++/// Pixels that aren't square stay as they are, or the export says that this kind of picture has none like them.
++#[test]
++fn mxf_keeps_the_shape_of_the_pixels() {
++    let _alone = alone();
++    let Some((_, ffprobe)) = tools("the pixels of MXF") else { return };
++    let dir = Scratch::new("shape");
++    let (p, seq, sources) = project();
++    for (mxf_video, size, pixel_aspect, told) in
++        [(MxfVideo::Mpeg2, (640, 480), (4, 3), Some("4:3")), (MxfVideo::Mpeg2, (640, 360), (2, 1), None), (MxfVideo::H264, (640, 360), (2, 1), Some("2:1"))]
++    {
++        let path = dir.path("a.mxf");
++        let range = Some(TimeRange::new(Tick::ZERO, RATE.tick_of(5)));
++        let (frame_size, pixel_aspect) = (Some(size), Some(pixel_aspect));
++        let s = ExportSettings { path: path.clone(), format: Format::MxfOp1a, mxf_video, frame_size, pixel_aspect, range, ..Default::default() };
++        let made = export(&p, seq, &s, &sources, &Progress::default()).map(|_| probe(&ffprobe, &path, "v", "sample_aspect_ratio"));
++        match told {
++            Some(told) => assert_eq!(made.unwrap(), told),
++            None => assert!(made.unwrap_err().to_string().contains("square pixels")),
++        }
++    }
++}
++
+ /// The computer's encoder comes first; FFmpeg's only where it has none, and not where it has one that declines.
+ #[test]
+ fn ffmpeg_comes_last() {
+@@ -460,6 +514,35 @@ fn nothing_is_left_of_an_export_that_stops() {
+     // one that is there already stays as it is
+     std::fs::write(dir.path("a.mxf"), "mine").unwrap();
+     let s = ExportSettings { exclusive_output: true, ..mxf };
+-    export(&p, seq, &s, &sources, &Progress::default()).unwrap_err();
++    assert!(Exporter::new(p.clone(), seq, &s, &Progress::default()).is_err());
+     assert_eq!((dir.names(), std::fs::read(dir.path("a.mxf")).unwrap()), (vec!["a.mxf".into()], b"mine".to_vec()));
+ }
++
++/// A name the file can't have is told before anything is rendered, and where that shows only at the end the file is kept.
++#[test]
++fn a_whole_export_is_not_thrown_away() {
++    let _alone = alone();
++    let Some((_, ffprobe)) = tools("a name that is taken") else { return };
++    let (p, seq, sources) = project();
++    let dir = Scratch::new("taken");
++    // as long a name as there can be
++    let path = dir.path(&format!("{}.mxf", "a".repeat(251)));
++    let s = ExportSettings { path: path.clone(), format: Format::MxfOp1a, ..Default::default() };
++    let progress = Progress::default();
++    let mut job = Exporter::new(p.clone(), seq, &s, &progress).unwrap();
++    job.step(&sources, &progress).unwrap();
++    std::fs::create_dir(&path).unwrap();
++    std::fs::write(Path::new(&path).join("b"), "mine").unwrap();
++    let e = loop {
++        match job.step(&sources, &progress) {
++            Ok(Step::Done(_)) => panic!("written over a folder"),
++            Ok(_) => {}
++            Err(e) => break e.to_string(),
++        }
++    };
++    drop(job);
++    let (_, kept_as) = e.split_once("; the export is kept as ").expect(&e);
++    assert_eq!(probe(&ffprobe, kept_as, "v", "codec_name,nb_read_frames"), "mpeg2video,90");
++    assert_eq!(kept(), Vec::<PathBuf>::new());
++    assert!(Exporter::new(p, seq, &s, &progress).is_err());
++}
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index caa905e..02bcdba 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -6098,9 +6098,11 @@
+ @msg	encoded in one pass instead of two: {why}	2패스 대신 1패스로 만들었습니다. {why}
+ @msg	MXF holds 23.976, 24, 25, 29.97, 30, 50, 59.94 or 60 frames a second	MXF는 초당 23.976, 24, 25, 29.97, 30, 50, 59.94, 60프레임만 담습니다
+ @msg	MPEG-2 4:2:2 holds pictures up to 1920x1080 at 30 frames a second, or 1280x720 at 60: choose H.264 4:2:2	MPEG-2 4:2:2는 1920x1080 30fps 또는 1280x720 60fps까지 담습니다. H.264 4:2:2를 고르세요
++@msg	MPEG-2 4:2:2 holds square pixels, or others in a picture of 4:3, 16:9 or 2.21:1: choose H.264 4:2:2	MPEG-2 4:2:2는 정사각형이 아닌 픽셀을 화면 비율 4:3, 16:9, 2.21:1에서만 담습니다. H.264 4:2:2를 고르세요
+ @msg	FFmpeg: {why}	FFmpeg: {why}
+ @msg	it takes too long	응답이 너무 오래 없습니다
+ @msg	it wrote nothing	아무것도 쓰지 않았습니다
++@msg	{why}; the export is kept as {path}	{why}. 내보낸 파일은 {path}(으)로 남겨 두었습니다
+ @msg	it stopped without saying why	까닭 없이 멈췄습니다
+ @msg	it did not start: {why}	실행하지 못했습니다: {why}
+ @msg	it gave {n} of {all} pictures	그림 {all}장 중 {n}장만 돌려주었습니다
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index c856a4e..c61e351 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -160,6 +160,10 @@ mod tests {
+             ("Finished: Create Proxies (2 clips)", "완료: 프록시 만들기(클립 2개)"),
+             ("Create Proxies (2 clips): Export.mov: its file has no video", "프록시 만들기(클립 2개): Export.mov: 파일에 영상이 없습니다"),
+             ("Cancelled: Opening files", "취소됨: 파일 열기"),
++            (
++                "Failed: Export a.mp4: I/O: D:\\a.mxf: denied; the export is kept as D:\\a.mxf.7-1.part",
++                "실패: a.mp4 내보내기: 파일을 읽거나 쓰지 못했습니다: D:\\a.mxf: denied. 내보낸 파일은 D:\\a.mxf.7-1.part(으)로 남겨 두었습니다",
++            ),
+             ("Convert with FFmpeg: the original could not be read to its end", "FFmpeg로 변환: 원본을 끝까지 읽지 못했습니다"),
+             (
+                 "Convert with FFmpeg: the picture is read from an 8-bit copy, without transparency",

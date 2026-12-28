@@ -1,0 +1,82 @@
+Pdfvisor patch 0048 — a character whose glyph a subset emptied is written in another font
+
+Base: v0.23.2 + 0001-0047.
+
+A writer may subset a font by emptying the glyphs it drops and keep their codes, text and widths (MuPDF does). A
+character typed into such a paragraph was written with the empty glyph: it was copied, and nothing showed. The font has
+no such character now, so that it is written as any other the font lacks. Only for a TrueType subset under a Type 0
+font, the one the program is read for; a space, and what has no width, is as before.
+
+- crates/fonts/src/pdf.rs (`Metrics::shows`)
+- crates/edit/src/text_regions/styled.rs (comment), tests.rs
+
+diff --git a/crates/edit/src/tests.rs b/crates/edit/src/tests.rs
+index ce08d490a..f5707d5dc 100644
+--- a/crates/edit/src/tests.rs
++++ b/crates/edit/src/tests.rs
+@@ -17025,6 +17025,22 @@ fn editing_legacy_thai_skips_a_subset_whose_glyph_is_empty() {
+     assert!(!shown.contains(&("F1".into(), vec![0x00, 0x24])), "not from the one that emptied it: {shown:?}");
+ }
+ 
++/// Pdfvisor: a character whose glyph the paragraph's subset emptied, keeping its text and its width,
++/// is written in another font, as one the subset has no code for: it was written as nothing.
++#[test]
++fn a_character_whose_glyph_the_subset_emptied_is_written_in_another_font() {
++    let mut empty_a = pdfcraft_fonts::INTER_REGULAR.to_vec();
++    drop_sfnt_glyph(&mut empty_a, 36);
++    let mut doc = text_page("BT /F1 16 Tf 50 650 Td <0025> Tj ET");
++    let font = legacy_thai_font(&mut doc, "ABCDEF+Sample", &empty_a, b"2 beginbfchar <0024> <0041> <0025> <0042> endbfchar");
++    doc.set(pdfcraft_cos::ObjRef::new(5, 0), Object::Dict(font));
++    text::rewrite_block(&mut doc, 0, 0, Some("BB A"), &text::BlockStyle::default()).unwrap();
++    let doc = reopen(&doc);
++    assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, "BB A");
++    let shown = shown_codes(&doc);
++    assert!(!shown.contains(&("F1".into(), vec![0x00, 0x24])), "A in the subset's font would show nothing: {shown:?}");
++}
++
+ /// Each two-byte code a page's content shows, with the font resource it is shown in.
+ fn shown_codes(doc: &Document) -> Vec<(String, Vec<u8>)> {
+     let mut font = String::new();
+diff --git a/crates/edit/src/text_regions/styled.rs b/crates/edit/src/text_regions/styled.rs
+index 59fcbef12..06a48ea8e 100644
+--- a/crates/edit/src/text_regions/styled.rs
++++ b/crates/edit/src/text_regions/styled.rs
+@@ -1138,7 +1138,7 @@ fn shape_existing_thai(cache: &HashMap<String, LegacyFace>, primary: &str, text:
+             let found = candidates.iter().find_map(|(name, face)| {
+                 let code = face.metrics.encode(&logical)?;
+                 let first = face.metrics.codes(&code).first()?.0;
+-                // `encode` accepts a CID the subset emptied (#1443): drawing it would show nothing.
++                // `encode` accepts a mark the subset emptied: drawing it would show nothing.
+                 // Try the next subset; a space then falls back to its measured gap below.
+                 if face.metrics.has_outline(first) == Some(false) {
+                     return None;
+diff --git a/crates/fonts/src/pdf.rs b/crates/fonts/src/pdf.rs
+index 4833471eb..fa29c62e7 100644
+--- a/crates/fonts/src/pdf.rs
++++ b/crates/fonts/src/pdf.rs
+@@ -1360,8 +1360,8 @@ impl Metrics {
+     /// Whether the embedded program draws an outline for `code`. Known (`Some`) only for a subset
+     /// Type 0 font over a readable TrueType program, where a dropped glyph is left empty; `None`
+     /// when the program can't tell, for example a simple or CFF font. [`Metrics::encode`] accepts
+-    /// any code with a `/W` entry (#1443), so a caller that would rather use another subset of the
+-    /// same face than draw nothing asks this too. An empty space glyph is normal.
++    /// an emptied glyph of no width, a mark's, so a caller that would rather use another subset of
++    /// the same face than draw nothing asks this too. An empty space glyph is normal.
+     pub fn has_outline(&self, code: u32) -> Option<bool> {
+         if !self.composite || self.outlined_cids.is_empty() {
+             return None;
+@@ -1370,9 +1370,12 @@ impl Metrics {
+         Some(self.outlined_cids.get(cid as usize / 64).is_some_and(|w| (*w >> (cid % 64)) & 1 == 1))
+     }
+ 
+-    /// Whether `code` shows exactly `c` and has a glyph for it.
++    /// Whether `code` shows exactly `c` and has a glyph for it. Not one the subset has emptied: a
++    /// writer may keep the text and the width of every glyph it drops (MuPDF does), and `c` typed
++    /// with it would show nothing. What has no width is let through: it may have no outline to show.
+     fn shows(&self, code: u32, c: char) -> bool {
+-        self.unicode.text(code).is_some_and(|t| t.chars().eq(std::iter::once(c))) && self.has_glyph(code)
++        let emptied = || self.has_outline(code) == Some(false) && self.width(code) > 0.0 && !c.is_whitespace();
++        self.unicode.text(code).is_some_and(|t| t.chars().eq(std::iter::once(c))) && self.has_glyph(code) && !emptied()
+     }
+ 
+     /// The bytes that show `text` in this font, or `None` if some character has no code or

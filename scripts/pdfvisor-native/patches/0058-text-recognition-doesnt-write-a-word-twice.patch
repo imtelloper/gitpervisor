@@ -1,0 +1,179 @@
+Pdfvisor patch 0058 — text recognition doesn't write a word twice, nor pieces of large letters
+
+Base: v0.23.2 + 0001-0057.
+
+0051 reads words that stand alone once more and adds those the page's own reading passed over. It took a word for missing
+when the page's reading had it as one with its neighbour, and wrote it again over that ("제1장총칙" and "총칙"). From about
+20 points on it also took the parts of a syllable for words of their own ("人", "0"). A word is there now when the middle of
+either lies in the other, and what has other print close by is left to the page's own reading.
+
+On six made-up scans of Korean text of 12 to 30 points (1,186 words) with the engine of Windows 11, words written
+over other words went from 166 to 0; at 30 points 218 letters were read where there are 128, and now 128 are. The labels of
+48 made-up forms are read as before (622 and 621 of 716).
+
+- crates/engine/src/ocr/short_text.rs: `over`, `near`
+- crates/forms/src/detect/raster.rs: `Print::marks`
+
+diff --git a/crates/engine/src/ocr/short_text.rs b/crates/engine/src/ocr/short_text.rs
+index 1b6b422c2..ed6cbeb2e 100644
+--- a/crates/engine/src/ocr/short_text.rs
++++ b/crates/engine/src/ocr/short_text.rs
+@@ -37,9 +37,16 @@ pub(super) fn read_again(
+     options: &RecognizeOptions,
+     labels: bool,
+ ) {
+-    let Some(raster::Print { mut phrases, lines: drawn }) = raster::phrases(image.rgba(), image.width(), image.height(), px_per_pt) else { return };
++    let Some(print) = raster::phrases(image.rgba(), image.width(), image.height(), px_per_pt) else { return };
++    let raster::Print { mut phrases, lines: drawn, marks } = print;
+     phrases.retain(|p| (p[2] - p[0]) as f64 <= SHORT * px_per_pt);
+-    if phrases.is_empty() || phrases.len() > MAX_PHRASES {
++    if phrases.len() > MAX_PHRASES {
++        return;
++    }
++    if !labels {
++        phrases.retain(|p| !marks.iter().any(|m| near(m, *p, px_per_pt)));
++    }
++    if phrases.is_empty() {
+         return;
+     }
+     let row = (6.0 * px_per_pt).max(1.0) as usize;
+@@ -63,7 +70,7 @@ pub(super) fn read_again(
+         words.push(word);
+     }
+     for (spot, words) in spots.iter().zip(words) {
+-        let there: Vec<&Word> = lines.iter().flat_map(|l| &l.words).filter(|w| within(w, spot.page)).collect();
++        let there: Vec<&Word> = lines.iter().flat_map(|l| &l.words).filter(|w| over(w, spot.page)).collect();
+         // The spaces between the words of a phrase come out better in the page's own reading.
+         let keep = !there.is_empty() && (!labels || letters(there.into_iter()) == letters(words.iter()));
+         if !words.is_empty() && !keep {
+@@ -72,27 +79,39 @@ pub(super) fn read_again(
+     }
+ }
+ 
++/// Whether `mark` is other print close to the phrase `at`, which then is part of running text, or a piece of a letter too
++/// large for [`raster::phrases`] and would be read as another one. The lines of a table are longer than those of a letter.
++fn near(mark: &[usize; 4], at: [usize; 4], px_per_pt: f64) -> bool {
++    let ([l, t, r, b], [x0, y0, x1, y1]) = (*mark, at);
++    let height = y1 - y0;
++    let room = (height * 2 / 5).max((3.0 * px_per_pt) as usize);
++    let inside = l >= x0 && t >= y0 && r <= x1 && b <= y1;
++    let beside = l < x1 + room && x0 < r + room && t < y1 + room && y0 < b + room;
++    !inside && beside && (r - l).max(b - t) <= (height * 4).max((80.0 * px_per_pt) as usize)
++}
++
+ fn middle(word: &Word) -> [f32; 2] {
+     let [l, t, r, b] = word.rect;
+     [(l + r) / 2.0, (t + b) / 2.0]
+ }
+ 
+-/// Whether the middle of `word` is in the box `at`.
+-fn within(word: &Word, at: [usize; 4]) -> bool {
+-    let ([x, y], [x0, y0, x1, y1]) = (middle(word), at.map(|v| v as f32));
+-    (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
++/// Whether the middle of `word` is in the box `at`, or that of the box in `word`, which may be several read as one.
++fn over(word: &Word, at: [usize; 4]) -> bool {
++    let has = |[x0, y0, x1, y1]: [f32; 4], [x, y]: [f32; 2]| (x0..=x1).contains(&x) && (y0..=y1).contains(&y);
++    let at = at.map(|v| v as f32);
++    has(at, middle(word)) || has(word.rect, [(at[0] + at[2]) / 2.0, (at[1] + at[3]) / 2.0])
+ }
+ 
+ fn letters<'a>(words: impl Iterator<Item = &'a Word>) -> String {
+     words.flat_map(|w| w.text.chars()).filter(|c| !c.is_whitespace()).collect()
+ }
+ 
+-/// Put `words` in place of those of `lines` inside `at`, or where the page has them when there are none.
++/// Put `words` in place of those of `lines` over `at`, or where the page has them when there are none.
+ fn replace(lines: &mut Vec<Line>, at: [usize; 4], words: Vec<Word>) {
+     let mut words = Some(words);
+     for line in lines.iter_mut() {
+-        let Some(first) = line.words.iter().position(|w| within(w, at)) else { continue };
+-        line.words.retain(|w| !within(w, at));
++        let Some(first) = line.words.iter().position(|w| over(w, at)) else { continue };
++        line.words.retain(|w| !over(w, at));
+         line.words.splice(first..first, words.take().unwrap_or_default());
+     }
+     lines.retain(|l| !l.words.is_empty());
+@@ -161,6 +180,24 @@ mod tests {
+     use super::*;
+     use pdfcraft_ocr::OcrError;
+ 
++    #[test]
++    fn a_piece_of_a_large_letter_is_not_a_word_that_was_missed() {
++        // At 2 pixels to the point: the upper half of a letter over its long stroke, and a word in a cell as close to its lines.
++        for (below, want) in [([95, 138, 155, 142], 0), ([20, 138, 620, 142], 1)] {
++            let (w, h) = (640usize, 300usize);
++            let mut px = vec![255u8; w * h * 4];
++            for [x0, y0, x1, y1] in [[100, 100, 104, 130], [104, 100, 134, 104], [134, 100, 138, 130], below] {
++                for y in y0..y1 {
++                    px[(y * w + x0) * 4..(y * w + x1) * 4].chunks_exact_mut(4).for_each(|px| px[..3].fill(20));
++                }
++            }
++            let mut lines = Vec::new();
++            let image = OcrImage::new(w as u32, h as u32, px).unwrap();
++            read_again(&image, 2.0, &mut lines, &EachPhrase, &RecognizeOptions { language: "ko".into() }, false);
++            assert_eq!(lines.len(), want, "{below:?}");
++        }
++    }
++
+     /// Reads "new" for each phrase, where its ink is.
+     struct EachPhrase;
+ 
+@@ -218,5 +255,11 @@ mod tests {
+                 assert!(word.rect.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0), "{:?} for {want:?}", word.rect);
+             }
+         }
++        // Its own reading took the two for one word: none of it is missing.
++        for (labels, want) in [(true, vec!["new", "new", "running"]), (false, vec!["both", "running"])] {
++            let mut lines = vec![at("both", [first[0], first[1], second[2], second[3]]), at("running", text)];
++            read_again(&image, 2.0, &mut lines, &EachPhrase, &RecognizeOptions { language: "ko".into() }, labels);
++            assert_eq!(lines.iter().flat_map(|l| &l.words).map(|w| w.text.as_str()).collect::<Vec<_>>(), want);
++        }
+     }
+ }
+diff --git a/crates/forms/src/detect/raster.rs b/crates/forms/src/detect/raster.rs
+index eab080ab4..94663a973 100644
+--- a/crates/forms/src/detect/raster.rs
++++ b/crates/forms/src/detect/raster.rs
+@@ -111,6 +111,8 @@ pub struct Print {
+     pub phrases: Vec<[usize; 4]>,
+     /// Which pixels belong to a table's or a frame's lines or to a rule.
+     pub lines: Vec<bool>,
++    /// The boxes around all that hangs together in ink, lines too, but for specks.
++    pub marks: Vec<[usize; 4]>,
+ }
+ 
+ /// The phrases in `rgba` (as [`shapes`] takes it): words with no more than a space between them, whatever is around
+@@ -128,11 +130,12 @@ pub fn phrases(rgba: &[u8], width: u32, height: u32, px_per_pt: f64) -> Option<P
+     let down = runs(&ink, w, h, px(20.0), px(GAP), false);
+     let lines = dilate(&across.iter().zip(&down).map(|(a, b)| *a || *b).collect::<Vec<_>>(), w, h);
+     let print: Vec<bool> = ink.iter().zip(&lines).map(|(ink, line)| *ink && !*line).collect();
++    let speck = |c: &Component| (c.count as f64) < 0.25 * px_per_pt * px_per_pt;
+     // Each letter, or piece of one, filled in together with the space after it (up to a line) and a little below it.
+     let (space, below) = (px(6.0), px(1.5));
+     let mut filled = vec![false; w * h];
+     for c in components(&print, w, h) {
+-        if (c.count as f64) < 0.25 * px_per_pt * px_per_pt || c.y1 - c.y0 > px(40.0) {
++        if speck(&c) || c.y1 - c.y0 > px(40.0) {
+             continue;
+         }
+         let row = (c.y0 + c.y1) / 2 * w;
+@@ -151,7 +154,8 @@ pub fn phrases(rgba: &[u8], width: u32, height: u32, px_per_pt: f64) -> Option<P
+         let (x0, x1) = ((c.x0..c.x1).find(column)?, (c.x0..c.x1).rev().find(column)? + 1);
+         (y1 - y0 >= px(MIN_LINE) && x1 - x0 >= px(3.0)).then_some([x0, y0, x1, y1])
+     });
+-    Some(Print { phrases: phrases.collect(), lines })
++    let marks = components(&ink, w, h).iter().filter(|c| !speck(c)).map(|c| [c.x0, c.y0, c.x1, c.y1]).collect();
++    Some(Print { phrases: phrases.collect(), lines, marks })
+ }
+ 
+ /// Luminance over white paper (a transparent pixel is paper).
+@@ -678,7 +682,8 @@ mod tests {
+         p.word(660, 120, 4);
+         p.fill(640, 136, 780, 138, 0);
+         p.fill(100, 200, 101, 201, 0);
+-        let Print { mut phrases, lines } = phrases(&p.px, 800, 300, S).unwrap();
++        let Print { mut phrases, lines, marks } = phrases(&p.px, 800, 300, S).unwrap();
++        assert!(marks.contains(&[20, 20, 602, 70]) && marks.contains(&[262, 36, 264, 50]), "{marks:?}");
+         phrases.sort();
+         assert_eq!(phrases, [[262, 36, 295, 50], [310, 36, 375, 50], [660, 120, 705, 134]]);
+         assert!(lines[20 * 800 + 100] && lines[40 * 800 + 301] && lines[136 * 800 + 700] && !lines[40 * 800 + 263]);

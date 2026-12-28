@@ -10,7 +10,7 @@ Pdfvisor 실행 파일(PdfCraft v0.23.2 `apps/pdfcraft` + `patches/`)에 실제�
 
 | 크레이트 | 라이선스 | 판정 |
 |---|---|---|
-| `epaint_default_fonts` | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 | **통과** — Figvisor 와 같은 글꼴(Ubuntu Light · Noto Emoji · Hack · emoji-icon-font). 사용자가 Figvisor 에서 싣기로 했다(2026-12-19). 전문을 고지에 싣는다 |
+| `epaint_default_fonts` | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 | **통과** — Figvisor 와 같은 글꼴(Ubuntu Light · Noto Emoji · Hack · emoji-icon-font). 사용자가 Figvisor 에서 싣기로 했다(2026-12-19). 전문을 고지에 싣는다. 0042 부터 Noto Emoji 에서 쓴 글자만 사용자의 문서에도 넣는다(OFL 1.1 은 문서에 넣기를 허락한다) |
 | `jpeg-encoder` 0.6.1 | (MIT OR Apache-2.0) AND IJG | **통과(조건 이행)** — "based in part on the work of the Independent JPEG Group" 을 고지 머리에 적는다 |
 | `webpki-roots` | CDLA-Permissive-2.0 | **통과(조건 이행)** — 루트 인증서 목록(데이터). 전문을 고지에 싣는다. Figvisor 와 같다 |
 
@@ -45,7 +45,7 @@ egui-wgpu · vello_* · edit-session · craft-image-codecs · os-still(MIT, 이 
 
 영상 · 소리 코덱, OpenEXR · JPEG XL · PRC 3D(0007), HEIF · AVIF · 카메라 RAW 는 컴파일되지 않는다. `build.mjs` 의 `leftOut` 이 빌드마다 검사한다.
 HEIC · AVIF · 카메라 RAW 사진은 운영체제의 디코더가 연다(0013, `vendor/os-still`). Linux 는 RAW 안의 카메라 미리보기만 연다.
-운영체제가 열지 못하는 HEIC · AVIF 는 사용자가 따로 받은 FFmpeg 가 연다(0031). FFmpeg 는 싣지 않는다.
+운영체제가 열지 못하는 HEIC · AVIF(0031) · JPEG XL 과 OpenEXR(0049)은 사용자가 따로 받은 FFmpeg 가 연다. FFmpeg 는 싣지 않는다.
 
 ## 남은 원본 이름 — 실행 파일 문자열 검사(Windows x64)
 

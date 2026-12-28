@@ -40,7 +40,7 @@ fn plain(bytes: &[u8]) -> Option<Picture> {
         rgb.extend_from_slice(bytes.get(at..at.checked_add(usize::try_from(length).ok()?)?)?);
     }
     let rgba = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
-    Some(Picture { width, height, rgba, icc: None, camera_preview: true, alpha_lost: false, cut_short: false }.upright(container_orientation(bytes)))
+    Some(Picture { width, height, rgba, icc: None, camera_preview: true, ..Picture::default() }.upright(container_orientation(bytes)))
 }
 
 fn jpeg(bytes: &[u8]) -> Option<Picture> {
@@ -55,7 +55,7 @@ fn jpeg(bytes: &[u8]) -> Option<Picture> {
         own => own,
     };
     let rgba = DynamicImage::from_decoder(jpeg).ok()?.into_rgba8().into_raw();
-    Some(Picture { width, height, rgba, icc, camera_preview: true, alpha_lost: false, cut_short: false }.upright(orientation))
+    Some(Picture { width, height, rgba, icc, camera_preview: true, ..Picture::default() }.upright(orientation))
 }
 
 /// 넓이가 가장 큰 JPEG 의 (시작, 가로, 세로).

@@ -1,0 +1,279 @@
+Pdfvisor patch 0056 — the next start removes what a save cut short left behind
+
+Base: v0.23.2 + 0001-0055.
+
+An app killed while it saved left a `.craft_tmp` file beside the document until the same file was saved a day later
+(0029). Each save is now noted in the app's own folder while it runs, and the next start removes what the noted ones
+left, on a thread of its own. Notes of an app that still runs are left alone. A save goes on where no note can be made.
+The rule of 0029 stays for what is not noted: files the command line and the automation server write without a window.
+
+- crates/platform/src/leftovers.rs: `keep_notes`, `saving`
+- crates/ui-egui: new src/platform/noted_files.rs; src/platform.rs, src/app.rs, src/tools/sign_ui.rs
+
+diff --git a/crates/platform/src/leftovers.rs b/crates/platform/src/leftovers.rs
+index b5c606d28..87ca518d9 100644
+--- a/crates/platform/src/leftovers.rs
++++ b/crates/platform/src/leftovers.rs
+@@ -1,8 +1,15 @@
+ //! What an interrupted save leaves behind. A save writes `.{file}.{pid}-{n}.craft_tmp` beside the
+ //! file and renames it into place (`craft::atomic`); an app that is killed in between never comes
+ //! back for it, and the next save takes another name.
++//!
++//! The app notes each save while it runs ([`saving`]), so its next start knows where to look. What was
++//! not noted goes with the next save of the same file ([`clear`]).
+ 
+-use std::path::Path;
++use std::fs::File;
++use std::io::{Read as _, Write as _};
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::time::Duration;
+ 
+ /// How long such a file must have been left: as long as the framework waits with those in its own
+@@ -26,13 +33,19 @@ pub fn clear_in_background(file: &Path) {
+ fn clear_older(file: &Path, age: Duration) {
+     // A save through a link writes beside the file the link names.
+     let Ok(file) = std::fs::canonicalize(file) else { return };
++    remove(&file, |_, left| left.is_some_and(|left| left >= age));
++}
++
++/// Remove the leftovers of saves of `file` that `gone` picks by the process that wrote them and by how long ago, unless
++/// somebody still writes them.
++fn remove(file: &Path, gone: impl Fn(u32, Option<Duration>) -> bool) {
+     let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else { return };
+     let Ok(entries) = std::fs::read_dir(dir) else { return };
+     for entry in entries.flatten() {
+         let Some(writer) = entry.file_name().to_str().and_then(|temp| writer_of(temp, name)) else { continue };
+-        let plain = entry.metadata().ok().filter(std::fs::Metadata::is_file);
+-        let left = plain.and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
+-        if left.is_some_and(|left| left >= age) && abandoned(&entry.path(), writer) {
++        let Some(plain) = entry.metadata().ok().filter(std::fs::Metadata::is_file) else { continue };
++        let left = plain.modified().ok().and_then(|t| t.elapsed().ok());
++        if gone(writer, left) && abandoned(&entry.path(), writer) {
+             match std::fs::remove_file(entry.path()) {
+                 Ok(()) => log::info!("removed what an interrupted save left: {}", entry.path().display()),
+                 Err(e) => log::debug!("{}: {e}", entry.path().display()),
+@@ -41,6 +54,75 @@ fn clear_older(file: &Path, age: Duration) {
+     }
+ }
+ 
++/// Where this process notes its saves.
++static NOTES: OnceLock<PathBuf> = OnceLock::new();
++
++/// Note the saves of this process in `folder`, which is the app's own, and remove what the saves noted there left when an
++/// earlier run ended in the middle of them. That is done on a thread of its own, as their files may be on a slow network
++/// drive.
++pub fn keep_notes(folder: PathBuf) {
++    let notes = NOTES.get_or_init(|| folder).clone();
++    if let Err(e) = std::thread::Builder::new().name("interrupted-saves".into()).spawn(move || clear_noted(&notes)) {
++        log::debug!("interrupted saves were not looked for: {e}");
++    }
++}
++
++/// The note of a save, which goes with this value. An app that ends before that leaves it.
++#[derive(Debug)]
++pub struct Saving {
++    note: PathBuf,
++    /// Locked for as long as the app runs, so that another one starting now leaves the save alone.
++    held: File,
++}
++
++impl Drop for Saving {
++    fn drop(&mut self) {
++        if let Err(e) = std::fs::remove_file(&self.note) {
++            log::debug!("{}: {e}", self.note.display());
++        }
++    }
++}
++
++/// Note that `dest` is about to be written, until the value returned is dropped. `None` where no note can be made: the
++/// save does not depend on it.
++pub fn saving(dest: &Path) -> Option<Saving> {
++    note(NOTES.get()?, dest).inspect_err(|e| log::debug!("the save of {} is not noted: {e}", dest.display())).ok()
++}
++
++fn note(notes: &Path, dest: &Path) -> std::io::Result<Saving> {
++    static COUNTER: AtomicU64 = AtomicU64::new(0);
++    // As in `clear_older`; a new file has no link to follow.
++    let dest = std::fs::canonicalize(dest).or_else(|_| std::path::absolute(dest))?;
++    let dest = dest.to_str().ok_or(std::io::ErrorKind::InvalidFilename)?;
++    std::fs::create_dir_all(notes)?;
++    let note = notes.join(format!("{}-{}.saving", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
++    let held = File::options().write(true).create_new(true).open(&note)?;
++    let mut saving = Saving { note, held };
++    saving.held.try_lock()?;
++    saving.held.write_all(dest.as_bytes())?;
++    Ok(saving)
++}
++
++/// Remove what the saves noted in `notes` left, but for those of an app that still runs.
++fn clear_noted(notes: &Path) {
++    let Ok(entries) = std::fs::read_dir(notes) else { return };
++    for note in entries.flatten().map(|entry| entry.path()) {
++        let name = note.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".saving"));
++        let Some(noted) = name.and_then(|n| n.split_once('-')?.0.parse::<u32>().ok()) else { continue };
++        let Ok(mut held) = File::options().read(true).write(true).open(&note) else { continue };
++        if held.try_lock().is_err() {
++            continue;
++        }
++        let mut dest = String::new();
++        if held.read_to_string(&mut dest).is_ok() && !dest.is_empty() {
++            remove(Path::new(&dest), |writer, _| writer == noted);
++        }
++        if let Err(e) = std::fs::remove_file(&note) {
++            log::debug!("{}: {e}", note.display());
++        }
++    }
++}
++
+ /// The process that wrote `temp` to save a file called `name`; `None` for any other file. The names
+ /// are those of `craft::atomic::temp_name`, which keeps the first 128 bytes of `name`.
+ fn writer_of(temp: &str, name: &str) -> Option<u32> {
+@@ -94,6 +176,38 @@ mod tests {
+         assert_eq!(writer_of(&format!(".{long}.1-0.craft_tmp"), &long), None);
+     }
+ 
++    /// The next start removes what a noted save left, however fresh: not that of an app still running, of another process
++    /// or of another file. A save that ends takes its note with it.
++    #[test]
++    fn the_next_start_removes_what_a_noted_save_left() {
++        let dir = std::env::temp_dir().join(format!("pdfcraft-noted-saves-{}", std::process::id()));
++        let (notes, documents) = (dir.join("saving"), dir.join("문서"));
++        std::fs::create_dir_all(&documents).unwrap();
++        let (saved, new) = (documents.join("가.pdf"), documents.join("새.pdf"));
++        std::fs::write(&saved, b"as it was").unwrap();
++        // No system gives out this process number.
++        let temp = |name: &str, pid: u32| documents.join(format!(".{name}.{pid}-0.craft_tmp"));
++        let files = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
++        let running = note(&notes, &saved).unwrap();
++        // The app ended with a saved and a new document half written: nobody holds its notes.
++        for (n, file) in [&saved, &new].into_iter().enumerate() {
++            std::fs::write(notes.join(format!("2147483647-{n}.saving")), file.to_str().unwrap()).unwrap();
++        }
++        let left = [temp("가.pdf", 2_147_483_647), temp("새.pdf", 2_147_483_647)];
++        let others = [temp("나.pdf", 2_147_483_647), temp("가.pdf", 2_147_483_646), temp("가.pdf", std::process::id())];
++        left.iter().chain(&others).for_each(|path| std::fs::write(path, b"half").unwrap());
++        clear_noted(&notes);
++        assert!(left.iter().all(|path| !path.exists()));
++        assert!(others.iter().all(|path| path.exists()));
++        assert_eq!(std::fs::read(&saved).unwrap(), b"as it was");
++        assert_eq!(files(&notes), 1, "the note of the save under way stays");
++        drop(running);
++        assert_eq!(files(&notes), 0);
++        // Notes are kept in a folder: a save goes on where that cannot be.
++        assert!(note(&saved, &new).is_err());
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
+     /// A day-old leftover of the file goes; a fresh one, one still open and other files stay.
+     #[test]
+     fn leftovers_go_once_they_are_old_and_nobody_writes_them() {
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 6805f5ba1..536213c56 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -177,8 +177,11 @@ impl PdfCraftApp {
+     #[cfg(not(target_arch = "wasm32"))]
+     pub fn with_intake(ctx: &egui::Context, intake: FileIntake) -> Self {
+         let services = AppServices::system(ctx, intake);
++        if let Some(recovery) = &services.recovery_dir {
++            pdfcraft_platform::leftovers::keep_notes(recovery.with_file_name("saving"));
++        }
+         let (files, panels) = craft::dialogs::service::FileService::new(services.wake.clone());
+-        let host = Host::builder(APP_INFO).files(Arc::new(files)).i18n(i18n::host_catalogs()).build();
++        let host = Host::builder(APP_INFO).files(Arc::new(crate::platform::noted_files::NotedFiles(files))).i18n(i18n::host_catalogs()).build();
+         let mut app = Self::with_host(Arc::new(host), services);
+         app.file_panels = Some(panels);
+         app
+diff --git a/crates/ui-egui/src/platform.rs b/crates/ui-egui/src/platform.rs
+index b2bd2e978..74d397faf 100644
+--- a/crates/ui-egui/src/platform.rs
++++ b/crates/ui-egui/src/platform.rs
+@@ -1,6 +1,8 @@
+ #[cfg(target_os = "macos")]
+ pub(super) mod macos_association;
+ #[cfg(not(target_arch = "wasm32"))]
++pub(super) mod noted_files;
++#[cfg(not(target_arch = "wasm32"))]
+ pub(super) mod open_worker;
+ pub mod ui_scale;
+ pub mod updates;
+diff --git a/crates/ui-egui/src/platform/noted_files.rs b/crates/ui-egui/src/platform/noted_files.rs
+new file mode 100644
+index 000000000..b8805b5f7
+--- /dev/null
++++ b/crates/ui-egui/src/platform/noted_files.rs
+@@ -0,0 +1,59 @@
++//! The desktop's file service with a note of every file while it is written, so that the next start removes what an end in
++//! the middle of it leaves ([`pdfcraft_platform::leftovers`]).
++
++use std::path::{Path, PathBuf};
++
++use craft::host::{FileError, Files, PickId, PickRequest, Picked, WriteIntent};
++
++pub(crate) struct NotedFiles<F>(pub F);
++
++impl<F: Files> Files for NotedFiles<F> {
++    fn write(&self, path: &Path, bytes: &[u8], intent: WriteIntent) -> Result<bool, FileError> {
++        let _saving = pdfcraft_platform::leftovers::saving(path);
++        self.0.write(path, bytes, intent)
++    }
++
++    fn pick(&self, request: PickRequest) -> PickId {
++        self.0.pick(request)
++    }
++
++    fn take_answer(&self, id: PickId) -> Option<Picked> {
++        self.0.take_answer(id)
++    }
++
++    fn forget(&self, id: PickId) {
++        self.0.forget(id);
++    }
++
++    fn pick_pending(&self) -> bool {
++        self.0.pick_pending()
++    }
++
++    fn read(&self, path: &Path) -> Result<Vec<u8>, FileError> {
++        self.0.read(path)
++    }
++
++    fn exists(&self, path: &Path) -> bool {
++        self.0.exists(path)
++    }
++
++    fn last_folder(&self, purpose: &str) -> Option<PathBuf> {
++        self.0.last_folder(purpose)
++    }
++
++    fn save(&self, request: PickRequest, bytes: Vec<u8>) -> PickId {
++        self.0.save(request, bytes)
++    }
++
++    fn can_pick(&self) -> bool {
++        self.0.can_pick()
++    }
++
++    fn browser_saves(&self) -> bool {
++        self.0.browser_saves()
++    }
++
++    fn answer_next(&self, picked: Picked) -> Result<(), FileError> {
++        self.0.answer_next(picked)
++    }
++}
+diff --git a/crates/ui-egui/src/tools/sign_ui.rs b/crates/ui-egui/src/tools/sign_ui.rs
+index 592db652a..56348c6f3 100644
+--- a/crates/ui-egui/src/tools/sign_ui.rs
++++ b/crates/ui-egui/src/tools/sign_ui.rs
+@@ -532,6 +532,8 @@ impl PdfCraftApp {
+                     return Err(e.to_string());
+                 }
+             };
++            #[cfg(not(target_arch = "wasm32"))]
++            let _saving = pdfcraft_platform::leftovers::saving(&path);
+             if let Err(e) = craft::atomic::atomic_write(&path, signed.as_slice()) {
+                 // Not saved, so not signed: the preSign step stays pending as well.
+                 app.presign = pending;

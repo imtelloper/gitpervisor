@@ -1,0 +1,150 @@
+Pdfvisor patch 0060 — copied picture files are pasted with the keys on macOS and Linux
+
+Base: v0.23.2 + 0001-0059.
+
+0035 pastes picture files copied in a file manager, and 0040 made the keys do it on Windows. On macOS and Linux they did
+nothing: egui drops the press of Ctrl+V (Cmd+V) when the clipboard holds neither text nor a picture, and passes its
+release alone. That release is now taken for the paste. A paste egui made itself and a v typed before Ctrl went down are
+not counted.
+
+"Current page" in the windows for text recognition and accessibility options also named the page after the one shown.
+
+- crates/ui-egui/src/app/clipboard.rs: `paste_press_dropped`
+- crates/ui-egui/src/app/frame.rs
+- crates/ui-egui/src/workflows/ocr_ui.rs
+- crates/ui-egui/src/workflows/a11y_ui.rs
+
+diff --git a/crates/ui-egui/src/app/clipboard.rs b/crates/ui-egui/src/app/clipboard.rs
+index 4078b72ba..1fa98d3fb 100644
+--- a/crates/ui-egui/src/app/clipboard.rs
++++ b/crates/ui-egui/src/app/clipboard.rs
+@@ -76,6 +76,27 @@ fn is_paste_press(key: usize, flags: isize, modifiers: [bool; 3]) -> bool {
+     keys && flags & (WAS_DOWN | GOES_UP) == 0
+ }
+ 
++/// Whether `events` let go of a Ctrl+V (⌘V) whose press never came: egui drops the press when the clipboard holds
++/// neither text nor a picture, and still passes the release. `held` are the modifiers before them, and `v_down` keeps the
++/// key's state from one frame to the next.
++#[cfg(any(test, not(any(windows, target_arch = "wasm32"))))]
++pub(super) fn paste_press_dropped(v_down: &mut bool, events: &[egui::Event], mut held: egui::Modifiers) -> bool {
++    let mut dropped = false;
++    for event in events {
++        match event {
++            egui::Event::ModifiersChanged(modifiers) => held = *modifiers,
++            egui::Event::Key { key: egui::Key::V, pressed, modifiers, .. } => {
++                dropped |= !pressed && !*v_down && (modifiers.command || held.command);
++                *v_down = *pressed;
++            }
++            // The press of a paste egui made; its release is no second one.
++            egui::Event::Paste(_) | egui::Event::PasteImage(_) if held.command => *v_down = true,
++            _ => {}
++        }
++    }
++    dropped
++}
++
+ /// Whether the paste keys went down since the last call. Every key message this thread takes is looked at: a frame that
+ /// asks which keys are down misses a press shorter than itself.
+ #[cfg(windows)]
+@@ -253,10 +274,10 @@ impl PdfCraftApp {
+         });
+     }
+ 
+-    /// Windows: egui turns Ctrl+V into a paste of the clipboard's text or picture, and says nothing when files are all
+-    /// it holds. The paste of picture files is then an empty one, which a text field ignores. `struck` says whether the
+-    /// keys went down since the last frame.
+-    #[cfg(windows)]
++    /// egui turns Ctrl+V into a paste of the clipboard's text or picture, and says nothing when files are all it holds.
++    /// The paste of picture files is then an empty one, which a text field ignores. `struck` says whether the keys were
++    /// struck since the last frame.
++    #[cfg(not(target_arch = "wasm32"))]
+     pub(super) fn paste_copied_files(&mut self, raw: &mut egui::RawInput, struck: bool) {
+         if !raw.focused || !struck {
+             return;
+@@ -706,7 +727,6 @@ mod review_tests {
+ 
+     /// The paste keys with picture files alone on the clipboard are one paste, and none beside the paste egui makes of a
+     /// text.
+-    #[cfg(windows)]
+     #[test]
+     fn paste_keys_with_copied_picture_files_are_one_paste() {
+         let file = std::env::temp_dir().join(format!("pdfcraft-paste-keys-{}.png", std::process::id()));
+@@ -727,6 +747,25 @@ mod review_tests {
+         assert_eq!(pastes(true, true, Vec::new()), [], "no picture files");
+     }
+ 
++    /// Ctrl+V with neither text nor a picture on the clipboard comes as the release of V alone; a paste egui made and a
++    /// typed v do not count.
++    #[test]
++    fn a_v_that_only_goes_up_is_a_dropped_paste_press() {
++        const NONE: egui::Modifiers = egui::Modifiers::NONE;
++        const CTRL: egui::Modifiers = egui::Modifiers::COMMAND;
++        let v = |pressed, modifiers| egui::Event::Key { key: egui::Key::V, physical_key: None, pressed, repeat: false, modifiers };
++        let held = |modifiers| egui::Event::ModifiersChanged(modifiers);
++        let mut v_down = false;
++        let mut dropped = |before, events: &[egui::Event]| super::paste_press_dropped(&mut v_down, events, before);
++        assert!(dropped(NONE, &[held(CTRL), v(false, CTRL), held(NONE)]), "a tap within one frame");
++        assert!(dropped(CTRL, &[v(false, CTRL)]), "a second tap while Ctrl stays down");
++        assert!(!dropped(NONE, &[held(CTRL), egui::Event::Paste("text".into())]));
++        assert!(!dropped(CTRL, &[v(false, CTRL), held(NONE)]), "egui made that paste");
++        assert!(!dropped(NONE, &[v(true, NONE), v(false, NONE)]), "a typed v");
++        assert!(!dropped(NONE, &[v(true, NONE)]));
++        assert!(!dropped(NONE, &[held(CTRL), v(false, CTRL)]), "a v typed before Ctrl went down");
++    }
++
+     /// The press of the paste keys alone: not their repeats while they stay down, their release or another shortcut.
+     #[cfg(windows)]
+     #[test]
+diff --git a/crates/ui-egui/src/app/frame.rs b/crates/ui-egui/src/app/frame.rs
+index a799f4493..ddcac0146 100644
+--- a/crates/ui-egui/src/app/frame.rs
++++ b/crates/ui-egui/src/app/frame.rs
+@@ -11,6 +11,13 @@ impl PdfCraftApp {
+     pub(super) fn prepare_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+         #[cfg(windows)]
+         self.paste_copied_files(raw, super::clipboard::paste_keys_struck());
++        #[cfg(not(any(windows, target_arch = "wasm32")))]
++        {
++            let held = ctx.input(|input| input.modifiers);
++            let v_down = egui::Id::unique("pdfcraft-v-down");
++            let struck = ctx.data_mut(|data| super::clipboard::paste_press_dropped(data.get_temp_mut_or_default(v_down), &raw.events, held));
++            self.paste_copied_files(raw, struck);
++        }
+         // A file name copied on macOS has its Korean syllables as separate letters, which no field shows
+         // or searches for as the word it is.
+         for event in &mut raw.events {
+diff --git a/crates/ui-egui/src/workflows/a11y_ui.rs b/crates/ui-egui/src/workflows/a11y_ui.rs
+index 9b2965a31..3f14ad3ad 100644
+--- a/crates/ui-egui/src/workflows/a11y_ui.rs
++++ b/crates/ui-egui/src/workflows/a11y_ui.rs
+@@ -177,7 +177,7 @@ pub(crate) fn open_a11y_options(app: &mut PdfCraftApp, ctx: &egui::Context) {
+     let Some((index, id)) = app.active_ids() else { return };
+     let Some(doc) = app.session.get(id) else { return };
+     let pages = doc.info.pages.len().max(1);
+-    let current = app.views.get(index).map_or(1, |v| v.current() + 1);
++    let current = app.views.get(index).map_or(0, |v| v.current());
+     let fields = options_fields(&app.a11y_options, pages);
+     app.dialogs.open(HostedParamDialog::new(ctx, "a11y.options", fields, move |fields| options_dialog(fields, pages, current)));
+ }
+diff --git a/crates/ui-egui/src/workflows/ocr_ui.rs b/crates/ui-egui/src/workflows/ocr_ui.rs
+index d1e357d17..9b66ebdf7 100644
+--- a/crates/ui-egui/src/workflows/ocr_ui.rs
++++ b/crates/ui-egui/src/workflows/ocr_ui.rs
+@@ -350,7 +350,7 @@ fn draft_from(d: &mut OcrDraft, fields: &DialogFields, count: usize) {
+ }
+ 
+ /// The Recognize Text dialog over `fields`, in a document of `count` pages whose current page is
+-/// `current` (1-based): the pages, the settings, the skip options and the output folder, with the
++/// `current` (0-based): the pages, the settings, the skip options and the output folder, with the
+ /// engine notice under them and OK off while the chosen engine cannot run.
+ fn recognize_dialog(fields: &mut DialogFields, count: usize, current: usize) -> ParamDialog<'_> {
+     let engine = EngineChoice::parse(fields.text("engine").unwrap_or_default());
+@@ -498,7 +498,7 @@ impl PdfCraftApp {
+             return;
+         }
+         let count = self.session.get(id).map_or(1, |d| d.info.pages.len().max(1));
+-        let current = self.views[vi].current() + 1;
++        let current = self.views[vi].current();
+         let fields = fields_from(&self.ocr_draft, count);
+         let dialog = HostedParamDialog::new(ctx, "ocr.recognize", fields, move |f| recognize_dialog(f, count, current)).held_ok();
+         // PLAN: assumed `crate::dialogs::host::open(app: &mut PdfCraftApp, dialog: HostedParamDialog)` from pdf-dialogs-w4.

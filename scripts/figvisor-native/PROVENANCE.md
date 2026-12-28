@@ -30,9 +30,9 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 ## 패치가 고친 원본 파일
 
-`patches/*.patch` 열다섯 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
-영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0015 를 차례로 걸면 트리가 `ce9530fe56ab4497f6fd9ebac89297f6bb7d424e` 이 된다
-(2026-12-27 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0014 까지의 트리는 `27e75978f3043e9c227d9daf8b04ed81d5caecc1`, 0001→0013 까지의 트리는 `e4d25a2e9467904e9d45bec9e6c28be1b57968f0`,
+`patches/*.patch` 열일곱 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 · 0016 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
+영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0017 을 차례로 걸면 트리가 `73d1966f0aee94849a598c1876857e006391c50d` 이 된다
+(2026-12-28 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0015 까지의 트리는 `ce9530fe56ab4497f6fd9ebac89297f6bb7d424e`, 0001→0014 까지의 트리는 `27e75978f3043e9c227d9daf8b04ed81d5caecc1`, 0001→0013 까지의 트리는 `e4d25a2e9467904e9d45bec9e6c28be1b57968f0`,
 0001→0012 까지는 `78a98cc43c74a2f242daf8b4f62296a7b83ed6d6`, 0001→0011 까지는 `7fafba8e9759c69014be69a82ab8f785ce3a7f1a`,
 0001→0010 까지는 `59552fba33d7915d9d09861fe1c558b71e0e9f50`, 0001→0009 까지의 트리는 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3`, 0001→0008 까지는
 `15587e0f536a155b034ce9821ce846a034adba43`, 0001→0007 까지는
@@ -122,8 +122,8 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 근거: CLAUDE.md 「라이선스」(걸릴 수 있으면 피한다). 공개된 지 20년이 안 됐거나 제조사 독점 압축이 섞인 형식이라, 하나씩 확인되지
 않은 것은 싣지 않는다(2026-12-19 사용자 결정: 걸리는 형식만 빼고 싣는다). 업스트림 데스크톱 판은 이것들을 모두 켜고 컴파일한다. 카메라 RAW 는
 형식별 피처 대신 craft-raw 를 통째로 뺐고(남길 형식을 하나씩 확인하지 않아도 된다), exr 크레이트에는 압축 방식 하나만 끄는 피처가
-없어 OpenEXR 도 통째로 뺀다. WebP 는 남긴다(사용자 결정 — 본체 앱도 같은 디코더를 싣는다). 아래 표의 RAW 거절은 0008 이 OS 디코더로
-여는 것으로 바꿨다(JPEG XL · OpenEXR 은 계속 거절).
+없어 OpenEXR 도 통째로 뺀다. WebP 는 남긴다(사용자 결정 — 본체 앱도 같은 디코더를 싣는다). 아래 표의 거절은 0008(RAW)과
+0016(JPEG XL · OpenEXR)이 운영체제나 사용자의 FFmpeg 로 여는 것으로 바꿨다. 디코더는 계속 싣지 않는다.
 
 | 원본 파일 | 변경 |
 |---|---|
@@ -142,11 +142,11 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 | OS | 동작 |
 |---|---|
-| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). 디코더가 8비트다. HEIC · AVIF 의 투명은 Windows 가 주는 대로 살리고, 주지 않으면 불투명하게 열고 알린다(0010). 이미지 확장이 없어도 FFmpeg 8.0 이상이 있으면 HEIC · AVIF 는 열린다(0011) |
+| Windows | WIC + Microsoft Store 의 이미지 확장(없으면 어떤 확장을 받으라는 이유가 뜬다). HDR 은 16비트로 받아 sRGB 로 옮기고(0016), 나머지는 8비트다. HEIC · AVIF 의 투명은 Windows 가 주는 대로 살리고, 주지 않으면 불투명하게 열고 알린다(0010). 이미지 확장이 없어도 FFmpeg 8.0 이상이 있으면 HEIC · AVIF 는 열린다(0011) |
 | macOS | ImageIO |
 | Linux | HEIC · AVIF 는 Gitpervisor 에서 받은 FFmpeg 가 8.0 이상일 때 열린다(0011). RAW 는 파일 속 카메라 미리보기로만 열린다 |
 
-가져온 사진은 문서에 JPEG(투명이 있으면 PNG)로 들어간다. JPEG XL · OpenEXR 은 계속 거절한다.
+가져온 사진은 문서에 JPEG(투명이 있으면 PNG)로 들어간다. JPEG XL · OpenEXR 도 0016 부터 같은 길로 연다.
 
 | 원본 파일 | 변경 |
 |---|---|
@@ -193,8 +193,8 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 
 한계:
 
-- 뒤가 잘려도 알리지 못하는 RAW 가 있다 — 옛 Hasselblad 3FR(거의 다 잘렸을 때만 안다), Kodak EasyShare KDC, Canon EOS-1D · 1Ds 의 `.TIF`,
-  Sony DSC-F828 · DSLR-A100, Minolta RD-175 MDC. 끝이 조금만 잘렸거나 작은 그림만 잘린 파일도 알리지 않는다.
+- 뒤가 잘려도 알리지 못하는 RAW 가 있다 — 옛 Hasselblad 3FR(거의 다 잘렸을 때만 안다), Sony DSC-F828 · DSLR-A100,
+  Minolta RD-175 MDC(Kodak EasyShare KDC, Canon EOS-1D · 1Ds, 라즈베리파이 카메라의 `.raw` 는 0016 부터 안다). 끝이 조금만 잘렸거나 작은 그림만 잘린 파일도 알리지 않는다.
 - 색만 180도 돌리거나 뒤집고 투명은 그대로 둔 옛 인코더의 HEIC · AVIF 는 투명이 어긋날 수 있고, 투명을 미리 곱해 저장한 파일은 가장자리가
   어둡게 나올 수 있다. 가려내려면 HEIF 상자를 우리 코드로 풀어야 해서 하지 않는다(견본으로 재지 않았다).
 
@@ -218,12 +218,11 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 
 한계:
 
-- HDR(PQ · HLG · linear) HEIC · AVIF 는 FFmpeg 로 열지 않는다. 밝기가 틀리게 나온다. 여러 장을 합쳐 만든 그림이거나 본그림이 어느 것인지
-  FFmpeg 가 말하지 않는 파일도 거절한다 — 가려내려면 HEIF 상자를 우리 코드로 풀어야 한다.
+- 여러 장을 합쳐 만든 그림이거나 본그림이 어느 것인지 FFmpeg 가 말하지 않는 파일은 거절한다 — 가려내려면 HEIF 상자를 우리 코드로 풀어야 한다.
 - FFmpeg 7.x 이하는 쓰지 않는다. 회전 · 자르기를 말없이 빼먹고, 투명 있는 HEIC 견본에서 본그림과 투명을 서로 바꿔 줬다.
 - 본그림과 투명의 방향이 다른 파일은 불투명하게 열고 알린다.
-- 초기 Sigma X3F(SD9 · SD10)와 GoPro GPR 은 Windows 도 열지 못하고 파일 안에 JPEG 미리보기도 없어 열리지 않는다. 이때도 이미지 확장을
-  설치하라는 안내가 뜬다. 머리 정보가 없는 RAW(CHDK 의 `.crw`, Kodak C330 의 `.raw`)와 Minolta MDC 는 사진으로 알아보지 못한다.
+- 초기 Sigma X3F(SD9 · SD10)와 GoPro GPR 은 Windows 도 열지 못하고 파일 안에 JPEG 미리보기도 없어 열리지 않는다. 이때는 이 컴퓨터가
+  모르는 카메라 형식이거나 손상된 파일이라고 알린다(0016). 머리 정보가 없는 RAW(CHDK 의 `.crw`, Kodak C330 의 `.raw`)와 Minolta MDC 는 사진으로 알아보지 못한다.
 
 ### 0012-one-window-only.patch — 응답 없는 창이 있으면 따로 열지 않는다
 
@@ -264,6 +263,56 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 |---|---|
 | `apps/figcraft/src/services.rs`, `crates/ui-egui/src/services.rs` | 복사한 파일 목록을 세 OS 에서 모두 읽는다 |
 | `crates/ui-egui/src/menus/clipboard.rs` | 그림 하나는 전처럼 고른 레이어의 채우기나 마인드맵 노드로도 들어간다. 여러 개는 한 번의 실행 취소로 되돌릴 수 있게 나란히 놓고, SVG · HEIC · AVIF · RAW 는 끌어다 놓은 것처럼 연다. 그림이 아닌 파일은 건너뛴다 |
+
+### 0016-hdr-jxl-exr-pictures.patch — HDR · JPEG XL · OpenEXR 그림
+
+근거: HDR 사진은 FFmpeg 로 열리지 않았고 Windows 에서는 어둡게 열렸다. JPEG XL 과 OpenEXR 은 언제나 거절됐고, 이미지 확장이 깔린 PC 에서도 못
+여는 RAW 에 확장을 설치하라고 했다. 디코더는 여전히 싣지 않는다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `vendor/os-still` | 사본 갱신. HDR(PQ · HLG · 선형)을 기준 흰색 203 cd/m² 로 sRGB 에 옮긴다(`src/light.rs`, 공개 표준의 식만). JPEG XL 은 운영체제가, 못 열면 libjxl 이 든 FFmpeg 가 연다. OpenEXR 은 머리글만 읽어 FFmpeg 가 맞게 푸는 모양인지 본 뒤 실수 값을 받아 옮긴다(`src/exr.rs`). 8비트를 넘는 그림의 16비트 값(`rgba16`), 모르는 카메라라는 답(`UnknownCamera`), KDC · EOS-1D · 1Ds · 라즈베리파이 RAW 의 잘림 |
+| `crates/format/src/{system_picture,raw,lib,thumbnail}.rs`, `crates/engine/src/cmd/{create,file/load}.rs` | JPEG XL · OpenEXR 을 HEIC 처럼 열어 JPEG 나 PNG 로 담는다. RAW 확장자에 gpr |
+| `crates/ui-egui/src/{open,app/files,widgets/colorpicker}.rs`, `crates/ui-egui/locales/{en,ko}.toml` | 열기 · 놓기 · 채우기 목록에 jxl · exr, 안내 문구 |
+
+2026-12-28 에 잰 것: HDR 견본 58개 중 FFmpeg 8.0 만으로 56개가 열렸고, 기준 흰색은 253~255, 그 18% 는 117~118 로 나온다. JPEG XL 46개 중
+32개가 열렸다(나머지는 그림이 아닌 파일 13개와 CMYK 1개). RAW 는 온전한 19개에 잘림 알림 0개, 뒤를 자른 38개 중 36개를 알아봤다.
+
+한계:
+
+- FFmpeg 가 없는 Windows 에서는 색을 나누지 않고 RGB 로 담은 HDR AVIF 가 틀린 색으로, 선형 HDR 이 어둡게 열린다. 곡선을 적지 않고 마스터링
+  정보만 있는 HDR 은 FFmpeg 로 열지 않는다.
+- JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows, macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다. Gitpervisor 가 받는
+  FFmpeg 9.0.1 에는 그 디코더가 없다(Windows essentials, Linux amd64 · macOS arm64 판에서 확인). 투명한 JPEG XL 은 FFmpeg 8.1 이상이 필요하고
+  CMYK 는 열지 않는다. 확장이 깔린 Windows 와 macOS 에서는 보지 못했다.
+- Windows 와 Linux 에서 OpenEXR 은 FFmpeg 8.0 이상이 있어야 열린다. macOS 는 FFmpeg 가 없거나 못 열면 운영체제가 여는데, 이때 흰색보다 밝은
+  곳은 잘린다(코드로 본 것이고 macOS 에서 재지는 않았다). 표시 창이 0,0 에서 시작하지 않는 것, 휘도 · 색차로 담은 것, 깊은(deep) 데이터, 타일로
+  저장한 DWAA · DWAB 는 FFmpeg 가 틀린 그림을 내므로 거절한다. 여러 장이 든 파일은 색이 있는 첫 장만 연다.
+- 투명 칸이 통째로 0 인 OpenEXR 은 불투명한 그림으로 연다.
+- macOS 에서 HDR 밝기는 CI 의 합성 견본으로만 본다.
+
+패치는 `git -c core.autocrlf=false diff --binary <0015 커밋> <0016 커밋>` 으로 뽑는다(`vendor/os-still/testdata/hdr-*.avif` 가 바이너리다).
+
+### 0017-exr-parts-hlg-memory-hif.patch — 0016 의 틀린 그림과 큰 메모리, `.hif`
+
+근거: 부분이 여럿인 OpenEXR 은 색이 첫 부분이 아니면 검게 또는 다른 부분의 그림으로 열렸다(FFmpeg 8.0 · 9.0.1 이 오류 없이 그렇게 낸다). FFmpeg 가
+없는 Windows 에서는 밝은 곳만 또는 어두운 곳만 있는 HLG 를 PQ 로 잘못 알았다. 100MB 짜리 OpenEXR 이 메모리 3.3GB 를 잡았다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `vendor/os-still` | 사본 갱신. 부분이 여럿인 OpenEXR 은 보일 부분만 담은 파일로 고쳐 FFmpeg 에 준다. 부분은 4096개까지, 조각 길이의 합은 파일 크기까지만 받는다. HLG 와 PQ 를 빛의 범위 전체에서 가린다. 셈할 수 없는 색도는 BT.709 로 본다. 1억 3421만 화소(2^27)를 넘는 그림은 8비트로만 받는다. macOS 의 8비트 길에서도 HDR 을 sRGB 로 옮긴다 |
+| `crates/format/src/{system_picture,thumbnail}.rs`, `crates/engine/src/cmd/file/load.rs`, `crates/ui-egui/src/{open,app/files,widgets/colorpicker}.rs` | 카메라가 HEIC 에 붙이는 이름 `.hif` 를 그림으로 연다 |
+
+2026-12-28 에 잰 것: 부분이 여럿인 합성 OpenEXR 11개가 FFmpeg 8.0 · 9.0.1 에서 바른 색으로 열렸다. 공개 OpenEXR 94개(12MB 이하) 중 65개가
+열렸고 거절한 29개는 모두 까닭이 나왔다. 부분만 잔뜩 적은 100MB 파일의 최대 메모리는 3368MB 에서 96MB 가 됐다. 16384 × 8192 OpenEXR(half)은
+24.5초 · 2.6GB 다.
+
+한계:
+
+- 1억 3421만 화소를 넘는 OpenEXR 은 너무 크다고 거절한다. 그보다 큰 HDR HEIC · AVIF 는 8비트로만 받아 색이 조금 틀어지고(9000 × 9000 견본에서
+  180 이어야 할 회색이 185 · 174 · 182), FFmpeg 가 없는 Windows 에서는 어둡게 열린다(181 이 172).
+- Windows 의 디코더는 큰 HDR AVIF 를 푸는 동안 메모리를 많이 쓴다. 1.4KB 짜리 8192 × 8192 파일이 4.4GB 를 쓴다.
+- macOS 의 8비트 HDR 길은 타입 검사만 했고, 카메라가 만든 실제 `.hif` 는 열어 보지 못했다.
 
 빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
 가 컴파일 때 읽는다).
@@ -315,6 +364,7 @@ Leica RWL · PowerShot G5 CRW 를 열어 봤다. 이미지 확장이 없는 상�
 읽은 AVIF 의 한국어 알림을 봤다. 0014 까지 넣은 것(2026-12-26)에서는 투명한 PNG 와, 환경설정 · AI 에이전트 창이 한국어인 것을 봤고, 그래픽 카드가 없는 Windows 10(22H2 가상 컴퓨터)에서 사진 하나를 열었다.
 0015 까지 넣은 것(2026-12-27)은 Windows 11 가상 컴퓨터에서 탐색기로 복사한 파일을 실제 키로 붙여 봤다: 그림 하나, 그림 둘과 txt(그림 둘만 나란히 놓이고 실행 취소 한 번에 둘 다 사라짐). macOS · Linux 의 파일
 관리자에서 복사한 것은 보지 못했다.
+0017 까지 넣은 것(2026-12-28)에서는 FFmpeg 8.0 을 넘겨 주고 PQ · HLG AVIF, 투명한 AVIF, OpenEXR, 이름이 `.hif` 인 HEIC(합성 견본)를 놓은 화면을 봤다.
 macOS · Linux 는 CI 가 빌드하고 창을 띄워 사진 하나를 여는 데까지 본다. 사진 디코더(`vendor/os-still`)의 HEIC · 투명 AVIF · DNG 시험은 다른 두 편집기의 CI 가 macOS 에서 돌린다.
 
 ## 판 올리기

@@ -1,0 +1,588 @@
+Filmvisor patch 0076 — damage told from the bytes.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+A TS, M2TS or PS file that ends inside a packet says that it breaks off. Such files don't say how long they are, and one whose copy was
+cut off half way looked whole. Zeros in the middle of an H.264 or HEVC movie are told too, with the time they start at: a thread looks at the
+first bytes of the pictures, for four seconds at most, once the file is in. A movie without its index says that, and what it
+comes from, in place of "no moov box found".
+
+diff --git a/crates/codecs/src/cut_off_tests.rs b/crates/codecs/src/cut_off_tests.rs
+index 9218f6b..e8779dc 100644
+--- a/crates/codecs/src/cut_off_tests.rs
++++ b/crates/codecs/src/cut_off_tests.rs
+@@ -117,6 +117,15 @@ fn zeros_in_place_of_the_last_pictures_are_none() {
+     let mut bytes = mux.finish_faststart().unwrap().into_inner();
+     assert_eq!(told(&bytes, 100), None);
+     let first = at(&bytes, &data);
++    // in the middle they are not the end, and are found by a look at every picture, or at some all over the file
++    let empty = |bytes: &[u8], looks: usize| {
++        let left = std::cell::Cell::new(looks);
++        open(bytes).empty_part(&|| left.replace(left.get().saturating_sub(1)) == 0).map(Tick::seconds)
++    };
++    let mut hole = bytes.clone();
++    hole[first + 30 * data.len()..first + 72 * data.len()].fill(0);
++    assert_eq!((told(&hole, 100), open(&bytes).empty_part(&|| false)), (None, None));
++    assert_eq!((empty(&hole, 1000), empty(&hole, 2), empty(&hole, 0)), (Some(30.0 / 25.0), Some(64.0 / 25.0), None));
+     bytes[first + 60 * data.len() + 50..].fill(0);
+     let Some((read, Some(all))) = told(&bytes, 100) else { panic!("{:?}", told(&bytes, 100)) };
+     assert!((read - 61.0 / 25.0).abs() < 0.01 && (all - 4.0).abs() < 0.01, "{read} of {all}");
+diff --git a/crates/codecs/src/mp4.rs b/crates/codecs/src/mp4.rs
+index 9f3f66b..16b6b7a 100644
+--- a/crates/codecs/src/mp4.rs
++++ b/crates/codecs/src/mp4.rs
+@@ -100,6 +100,9 @@ pub struct Mp4Source {
+     cut_off: Option<(Tick, Option<Tick>)>,
+ }
+ 
++/// What is said of a file without its `moov` box, which is written last. The interface translates it.
++pub const NO_INDEX: &str = "the file has no index (moov), without which it can't be read: its recording, or a copy of it, was not finished";
++
+ pub fn sniff(b: &[u8]) -> bool {
+     // pictures in the same boxes (AVIF, HEIF) are refused before any opener runs
+     b.len() >= 12 && matches!(&b[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
+@@ -118,12 +121,20 @@ pub fn sniff(b: &[u8]) -> bool {
+ fn samples_held(t: &filmcraft_isobmff::Track, bytes: &crate::Src) -> usize {
+     let len = bytes.0.len();
+     let held = t.samples.iter().rposition(|s| s.offset.checked_add(u64::from(s.size)).is_some_and(|end| end <= len)).map_or(0, |i| i + 1);
+-    let is_zero = |s: &&Sample| s.size >= 4 && filmcraft_media::reader::read_range(&*bytes.0, s.offset, 4).is_ok_and(|b| b == [0; 4]);
+-    let has_lengths = t.decoded_entry().is_some_and(|e| matches!(e.codec, CodecConfig::Avc(_) | CodecConfig::Hevc(_)));
+-    let lost = if has_lengths { t.samples[held.min(1)..held].iter().rev().take_while(is_zero).count() } else { 0 };
++    let lost = if has_lengths(t) { t.samples[held.min(1)..held].iter().rev().take_while(|s| is_zero(bytes, s)).count() } else { 0 };
+     held - lost
+ }
+ 
++/// Whether the samples of `t` begin with a length, which is never zero.
++fn has_lengths(t: &filmcraft_isobmff::Track) -> bool {
++    t.decoded_entry().is_some_and(|e| matches!(e.codec, CodecConfig::Avc(_) | CodecConfig::Hevc(_)))
++}
++
++/// Whether the file has zeros in place of the sample `s` of such a track.
++fn is_zero(bytes: &crate::Src, s: &Sample) -> bool {
++    s.size >= 4 && filmcraft_media::reader::read_range(&*bytes.0, s.offset, 4).is_ok_and(|b| b == [0; 4])
++}
++
+ /// Whether the last fragment of a file goes on behind the file's end. The tracks have nothing of what is missing then.
+ fn breaks_off(bytes: &crate::Src) -> bool {
+     let mut at = 0u64;
+@@ -301,7 +312,10 @@ impl Mp4Source {
+     /// Open from a random-access reader: only the index is read now, samples on demand.
+     pub fn open_reader(name: &str, reader: filmcraft_media::SharedReader) -> crate::Result<Self> {
+         let bytes = crate::Src(reader);
+-        let mut file = filmcraft_isobmff::open(&bytes).map_err(|e| CodecError::Container(e.to_string()))?;
++        let mut file = filmcraft_isobmff::open(&bytes).map_err(|e| match e {
++            filmcraft_isobmff::Error::NoMoov => CodecError::Decode(NO_INDEX.into()),
++            e => CodecError::Container(e.to_string()),
++        })?;
+         read_gapless_comment(&mut file);
+         // per track: the samples the file holds (all of them unless it was cut short)
+         let held: Vec<usize> = file.tracks.iter().map(|t| samples_held(t, &bytes)).collect();
+@@ -649,6 +663,19 @@ impl MediaSource for Mp4Source {
+         Some((t.samples.iter().take(self.video_held).filter(shown).count(), self.info.duration))
+     }
+ 
++    fn has_marked_pictures(&self) -> bool {
++        self.vtrack.and_then(|i| self.file.tracks.get(i)).is_some_and(has_lengths)
++    }
++    fn empty_part(&self, stop: &dyn Fn() -> bool) -> Option<Tick> {
++        let t = self.file.tracks.get(self.vtrack?).filter(|t| has_lengths(t) && t.timescale > 0)?;
++        let held = t.samples.get(..self.video_held)?;
++        // far apart first, then those between: a stop leaves none of the file without a look
++        let far = (0..held.len()).step_by(64);
++        let nearer = [(8, 64), (1, 8)].into_iter().flat_map(|(step, seen)| (0..held.len()).step_by(step).filter(move |i| i % seen != 0));
++        let empty = far.chain(nearer).take_while(|_| !stop()).filter(|i| is_zero(&self.bytes, &held[*i]));
++        let first = empty.map(|i| held[i].pts).min()?;
++        Some(Tick::from_rational(first.saturating_add(t.edit_offset).max(0), 1, i64::from(t.timescale)))
++    }
+     fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
+         self.cut_off
+     }
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index 60ad5ec..d9dc9f1 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1350,6 +1350,7 @@ fn import_paths(
+     errors.extend(silent_imports(s, &ids));
+     errors.extend(cut_off(s, &ids));
+     errors.extend(photo_shortfalls(s, &ids));
++    crate::damage::look(s, &ids);
+     // Project Settings ▸ Ingest: copy / transcode / create proxies
+     // (image sequences are many files: ingest copies and transcodes single files only)
+     let item_ids: Vec<ItemId> = ids.iter().filter(|i| !image_sequences.iter().any(|q| q["item"].as_u64() == Some(**i))).map(|i| ItemId(*i)).collect();
+diff --git a/crates/engine/src/damage.rs b/crates/engine/src/damage.rs
+new file mode 100644
+index 0000000..16a869a
+--- /dev/null
++++ b/crates/engine/src/damage.rs
+@@ -0,0 +1,170 @@
++//! What of a damaged file its reader doesn't find as it opens: that a broadcast recording ends inside a packet, and that there are
++//! empty parts in the middle of a movie. Only what the bytes leave no doubt of is told.
++
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::thread::JoinHandle;
++use std::time::Duration;
++
++pub use filmcraft_codecs::mp4::NO_INDEX;
++use filmcraft_media::reader::read_range;
++use filmcraft_media::{ByteReader, MediaKind, SharedSource};
++use filmcraft_project::{ItemId, ProjectItem};
++
++use crate::Session;
++
++/// What is said of a movie with zeros in place of some of its pictures, as a download leaves that didn't finish. The interface
++/// translates it.
++pub const EMPTY_PARTS: &str = "there are empty parts in it, the first at {at} seconds, and the file may be damaged";
++
++/// How long it looks at one file: a slow drive takes longer for a long movie, of which it looks at fewer places then.
++const LOOK: Duration = Duration::from_secs(4);
++
++/// Whether a transport stream (TS, M2TS) or program stream ends inside one of its packets.
++pub(crate) fn ends_in_a_packet(file: &dyn ByteReader) -> bool {
++    ends_in_a_transport_packet(file) || ends_in_a_program_packet(file)
++}
++
++/// The packets are all of one size, and begin alike. In an M2TS file four bytes stand before each.
++fn ends_in_a_transport_packet(file: &dyn ByteReader) -> bool {
++    let begins = |at: u64| read_range(file, at, 1).is_ok_and(|b| b == [0x47]);
++    [(188, 0), (192, 4)].into_iter().any(|(size, before)| {
++        let rest = file.len() % size;
++        let end = file.len() - rest;
++        rest > before && end >= 5 * size && (0..5).all(|k| begins(k * size + before) && begins(end - (k + 1) * size + before)) && begins(end + before)
++    })
++}
++
++/// Each packet says how long it is: those near the end are followed to it.
++fn ends_in_a_program_packet(file: &dyn ByteReader) -> bool {
++    const PACK: [u8; 4] = [0, 0, 1, 0xBA];
++    let from = file.len().saturating_sub(1 << 20);
++    if !read_range(file, 0, 4).is_ok_and(|b| b == PACK) {
++        return false;
++    }
++    let tail = read_range(file, from, (file.len() - from) as usize).unwrap_or_default();
++    // the first of these can be four bytes of a picture or a sound
++    let packs = (0..tail.len()).filter(|&at| tail[at..].starts_with(&PACK)).take(16);
++    packs.filter_map(|at| goes_on_behind(&tail[at..])).next().unwrap_or(false)
++}
++
++/// Whether the last of `packets` goes on behind their end; `None` where they are none.
++fn goes_on_behind(mut packets: &[u8]) -> Option<bool> {
++    loop {
++        let size = match packets {
++            // the last sector is filled up
++            _ if packets.iter().all(|b| *b == 0) => return Some(false),
++            [0, 0, 1, 0xB9, ..] => 4,
++            [0, 0, 1, 0xBA, kind, ..] if kind >> 6 == 1 => 14 + usize::from(packets.get(13).map_or(0, |b| b & 7)),
++            [0, 0, 1, 0xBA, kind, ..] if kind >> 4 == 2 => 12,
++            [0, 0, 1, 0xBB..=0xFF, high, low, ..] => 6 + usize::from(u16::from_be_bytes([*high, *low])),
++            // less of one than it takes to say how long it is
++            [0, 0, 1] | [0, 0, 1, 0xBA..=0xFF] | [0, 0, 1, 0xBA..=0xFF, _] => return Some(true),
++            _ => return None,
++        };
++        match packets.get(size..) {
++            Some(rest) => packets = rest,
++            None => return Some(true),
++        }
++    }
++}
++
++/// Movies being looked at, and the project that was open.
++pub(crate) struct Look {
++    epoch: u64,
++    stop: Arc<AtomicBool>,
++    thread: JoinHandle<Vec<String>>,
++}
++
++/// Look for empty parts in the movies just imported as `items`, on a thread: that reads a little of every picture.
++pub(crate) fn look(s: &mut Session, items: &[u64]) {
++    let movie = |item: &ProjectItem| s.media.cached(item.id).filter(|src| src.info().kind == MediaKind::Movie && src.has_marked_pictures());
++    let items = items.iter().filter_map(|i| s.project.item(ItemId(*i)));
++    let movies: Vec<(String, SharedSource)> = items.filter_map(|item| Some((item.name.clone(), movie(item)?))).collect();
++    if movies.is_empty() {
++        return;
++    }
++    let stop = Arc::new(AtomicBool::new(false));
++    let stopped = stop.clone();
++    let run = move || {
++        let empty_part = |(name, movie): (String, SharedSource)| {
++            let t0 = web_time::Instant::now();
++            let at = movie.empty_part(&|| stopped.load(Ordering::Relaxed) || t0.elapsed() > LOOK)?;
++            Some(format!("{name}: {}", EMPTY_PARTS.replace("{at}", &format!("{:.1}", at.seconds()))))
++        };
++        movies.into_iter().filter_map(empty_part).collect()
++    };
++    // without a thread nothing is told
++    if let Ok(thread) = std::thread::Builder::new().name("filmcraft-damage".into()).spawn(run) {
++        s.looks.push(Look { epoch: s.document_epoch, stop, thread });
++    }
++}
++
++/// Whether movies are being looked at, so that [`poll`] will have something to tell.
++pub fn is_looking(s: &Session) -> bool {
++    !s.looks.is_empty()
++}
++
++/// Tell what was found. Called on every frame.
++pub(crate) fn poll(s: &mut Session) {
++    s.looks.iter().filter(|look| look.epoch != s.document_epoch).for_each(|look| look.stop.store(true, Ordering::Relaxed));
++    while let Some(i) = s.looks.iter().position(|look| look.thread.is_finished()) {
++        let look = s.looks.remove(i);
++        let found = look.thread.join().unwrap_or_default();
++        if !found.is_empty() && look.epoch == s.document_epoch {
++            s.error_toast("file.import", found.join("; "));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use filmcraft_media::reader::MemReader;
++
++    use super::ends_in_a_packet;
++
++    fn ends(bytes: &[u8]) -> bool {
++        ends_in_a_packet(&MemReader(bytes.into()))
++    }
++
++    /// `n` packets of `size` bytes, the sync byte of each behind `before` others.
++    fn transport(n: usize, size: usize, before: usize) -> Vec<u8> {
++        let mut packet = vec![0x55; size];
++        packet[before] = 0x47;
++        packet.repeat(n)
++    }
++
++    /// `n` packs of a picture's packet and a sound's, as MPEG-2 has them or MPEG-1.
++    fn program(n: usize, old: bool) -> Vec<u8> {
++        let head: &[u8] = if old { &[0, 0, 1, 0xBA, 0x21, 0, 1, 0, 1, 0x80, 0, 1] } else { &[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xFA, 0xFF, 0xFF] };
++        let packet = |id: u8, size: u16| [&[0, 0, 1, id][..], &size.to_be_bytes(), &vec![0x33; size.into()]].concat();
++        [head, &packet(0xE0, 2000), &packet(0xC0, 300)].concat().repeat(n)
++    }
++
++    #[test]
++    fn a_stream_that_ends_inside_a_packet_is_known() {
++        for (size, before) in [(188, 0), (192, 4)] {
++            let whole = transport(40, size, before);
++            assert!(!ends(&whole), "{size}");
++            assert!((before + 1..size).all(|cut| ends(&whole[..39 * size + cut])), "{size}");
++            // what stands behind the last packet is none of it
++            for more in [&[0u8; 100][..], b"TAG"] {
++                assert!(!ends(&[&whole[..], &[0; 4], more].concat()), "{size}");
++            }
++            // and what isn't packets throughout says nothing
++            assert!(!ends(&[&whole[..20 * size + 7], &whole].concat()), "{size}");
++        }
++        for old in [false, true] {
++            let whole = program(600, old);
++            let pack = whole.len() / 600;
++            let ended = [&whole[..], &[0, 0, 1, 0xB9]].concat();
++            assert!(whole.len() > 1 << 20 && !ends(&whole) && !ends(&ended) && !ends(&[&ended[..], &[0; 900]].concat()), "{old}");
++            // two zeros may fill up a sector, and a packet's end is the start of the next
++            let packets = whole[whole.len() - pack..].windows(3).enumerate().filter(|(_, w)| *w == [0, 0, 1]).map(|(at, _)| at).collect::<Vec<_>>();
++            let sure = |cut: &usize| packets.iter().all(|at| !(*at..at + 3).contains(cut));
++            assert!((1..pack).filter(sure).all(|cut| ends(&whole[..whole.len() - pack + cut])), "{old}");
++            assert!(packets.iter().all(|at| !ends(&whole[..whole.len() - pack + at])), "{old}");
++        }
++        assert!(!ends(b"") && !ends(&[0; 3000]) && !ends(&[0x47; 100]));
++    }
++}
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 14fecb7..3f42576 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -159,8 +159,8 @@ pub enum Notice {
+     Converting { name: String },
+     /// The copy is in use; `eight_bit`: its picture lost depth and transparency. `sounds`: how many of how many audio
+     /// streams play, where some could not be read. `milliseconds`: how much of how much the copy has, where that is
+-    /// clearly less.
+-    Ready { name: String, eight_bit: bool, sounds: Option<(usize, usize)>, milliseconds: Option<(u64, u64)> },
++    /// clearly less; without the second, of a file that breaks off and doesn't tell.
++    Ready { name: String, eight_bit: bool, sounds: Option<(usize, usize)>, milliseconds: Option<(u64, Option<u64>)> },
+ }
+ 
+ /// Whether a movie or sound shows the slate for want of a reader or a decoder, which FFmpeg may have.
+@@ -516,9 +516,12 @@ impl Bridge {
+             }
+             _ => None,
+         };
+-        let milliseconds = all.and_then(|(all, read)| cut_short(all, read));
++        let milliseconds = all.and_then(|(all, read)| cut_short(all, read)).map(|(read, all)| (read, Some(all))).or_else(|| {
++            let breaks_off = matches!(missing, Missing::Whole) && reader(Path::new(file)).is_ok_and(|file| crate::damage::ends_in_a_packet(&*file));
++            breaks_off.then(|| ((made.info().duration.seconds() * 1000.0) as u64, None))
++        });
+         if let Some((read, all)) = milliseconds {
+-            log::warn!("{name}: its copy has {read} of {all} ms");
++            log::warn!("{name}: its copy has {read} of {all:?} ms");
+         }
+         let lacks = Lacks { eight_bit: deep.map_or(clear, |d| !d.fits), streams: heard.sounds.len(), left, milliseconds };
+         let told = [(lacks.eight_bit, EIGHT_BIT), (lacks.milliseconds.is_some(), CUT_SHORT)];
+@@ -722,8 +725,8 @@ struct Lacks {
+     /// How many audio streams the original has, and the numbers of those left out.
+     streams: usize,
+     left: Vec<usize>,
+-    /// How much of how much was read, where that is clearly less.
+-    milliseconds: Option<(u64, u64)>,
++    /// How much of how much was read, where that is clearly less, or where the original breaks off.
++    milliseconds: Option<(u64, Option<u64>)>,
+ }
+ 
+ impl Lacks {
+@@ -754,7 +757,7 @@ impl Lacks {
+         let with = |text: &str, read: String, all: String| text.replace("{read}", &read).replace("{all}", &all);
+         let seconds = |ms: u64| ms as f64 / 1000.0;
+         let sounds = self.sounds().map(|(read, all)| if read == 0 { NO_SOUND.into() } else { with(FEWER_SOUNDS, read.to_string(), all.to_string()) });
+-        let time = self.milliseconds.map(|(read, all)| less_time(seconds(read), Some(seconds(all))));
++        let time = self.milliseconds.map(|(read, all)| less_time(seconds(read), all.map(seconds)));
+         self.eight_bit.then(|| FEWER_BITS.into()).into_iter().chain(sounds).chain(time).collect()
+     }
+ }
+@@ -1296,6 +1299,12 @@ impl MediaSource for Filled {
+     fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
+         self.original.as_ref().and_then(|o| o.cut_off())
+     }
++    fn has_marked_pictures(&self) -> bool {
++        self.original.as_ref().is_some_and(|o| o.has_marked_pictures())
++    }
++    fn empty_part(&self, stop: &dyn Fn() -> bool) -> Option<Tick> {
++        self.original.as_ref().and_then(|o| o.empty_part(stop))
++    }
+ }
+ 
+ /// Take the FFmpeg the environment names, with its copies in the media cache `cache`.
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index c308e2e..0736134 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -265,7 +265,10 @@ fn a_copy_that_ends_early_says_so() {
+         let ready = told.iter().find_map(|n| if let Notice::Ready { milliseconds, .. } = n { Some(*milliseconds) } else { None });
+         let ready = ready.unwrap_or_else(|| panic!("{name}: {told:?}"));
+         let seconds = |ms: u64| format!("{:.1}", ms as f64 / 1000.0);
+-        let why = |(read, all)| format!("{name}: only {} of its {} seconds can be read, and the file may be damaged", seconds(read), seconds(all));
++        let why = |(read, all): (u64, Option<u64>)| match all {
++            Some(all) => format!("{name}: only {} of its {} seconds can be read, and the file may be damaged", seconds(read), seconds(all)),
++            None => format!("{name}: it breaks off before its end, and the file may be damaged"),
++        };
+         assert_eq!(told_again(&rig, &path), ready.map(why).into_iter().collect::<Vec<_>>());
+         ready
+     };
+@@ -273,13 +276,28 @@ fn a_copy_that_ends_early_says_so() {
+     let flv = ["-c:v", "flv1", "-c:a", "libmp3lame", "-ar", "44100"];
+     assert_eq!(milliseconds("whole.flv", &flv, |_| ()), None);
+     let cut = milliseconds("cut.flv", &flv, half);
+-    assert!(cut.is_some_and(|(read, all)| (3_000..7_000).contains(&read) && (9_900..10_300).contains(&all)), "{cut:?}");
+-    assert_eq!(milliseconds("cut.ts", &["-c:v", "mpeg2video", "-c:a", "mp2"], half), None);
++    let within = |cut: Option<(u64, Option<u64>)>, whole: std::ops::Range<u64>| {
++        cut.is_some_and(|(read, all)| (3_000..7_000).contains(&read) && all.is_some_and(|all| whole.contains(&all)))
++    };
++    assert!(within(cut, 9_900..10_300), "{cut:?}");
++    // these don't, but end in the middle of a packet
++    for name in ["cut.ts", "cut.m2ts", "cut.mpg"] {
++        let mpeg2 = ["-c:v", "mpeg2video", "-c:a", "mp2"];
++        assert_eq!(milliseconds(&format!("whole-{name}"), &mpeg2, |_| ()), None);
++        let cut = milliseconds(name, &mpeg2, |bytes| bytes.truncate(bytes.len() / 2 / 192 / 188 * 192 * 188 + 100));
++        assert!(matches!(cut, Some((3_000..7_000, None))), "{name}: {cut:?}");
++        // where one ends nothing says that there was more
++        let between = milliseconds(&format!("between-{name}"), &mpeg2, |bytes| {
++            let pack = bytes.windows(4).rposition(|w| w == [0, 0, 1, 0xBA]);
++            bytes.truncate(pack.filter(|_| bytes[0] == 0).unwrap_or(bytes.len() / 2 / 192 / 188 * 192 * 188));
++        });
++        assert_eq!(between, None, "{name}");
++    }
+     // of one that is shorter than it says FFmpeg keeps the length to itself
+     let wmv = ["-c:v", "wmv2", "-c:a", "wmav2"];
+     assert_eq!(milliseconds("whole.wmv", &wmv, |_| ()), None);
+     let cut = milliseconds("cut.wmv", &wmv, half);
+-    assert!(cut.is_some_and(|(read, all)| (3_000..7_000).contains(&read) && (9_900..10_200).contains(&all)), "{cut:?}");
++    assert!(within(cut, 9_900..10_200), "{cut:?}");
+     let prores = ["-c:v", "prores_ks", "-c:a", "pcm_s16le"];
+     assert_eq!(milliseconds("whole.mov", &prores, |_| ()), None);
+     // trimmed to three of its ten seconds, as QuickTime Player does: the rest stays in the file
+@@ -299,7 +317,41 @@ fn a_copy_that_ends_early_says_so() {
+         assert_eq!(pictures.len(), 250);
+         pictures[125..].iter().for_each(|i| bytes[*i..i + 4].fill(0));
+     });
+-    assert!(lost.is_some_and(|(read, all)| read.abs_diff(5_000) <= 100 && all == 10_000), "{lost:?}");
++    assert!(lost.is_some_and(|(read, all)| read.abs_diff(5_000) <= 100 && all == Some(10_000)), "{lost:?}");
++}
++
++/// Zeros in the middle of a movie are found as it comes in, and told once; a file without its index says that it has none.
++#[test]
++fn a_movie_with_empty_parts_says_so() {
++    let Some(rig) = Rig::new("ffmpeg-empty") else { return };
++    let told = |path: &str| {
++        let mut s = rig.session();
++        assert_eq!(s.execute("file.import", json!({"paths": [path]})).unwrap()["errors"], json!([]));
++        let t0 = std::time::Instant::now();
++        while !s.looks.is_empty() {
++            assert!(t0.elapsed() < Duration::from_secs(30), "it is taking too long");
++            crate::damage::poll(&mut s);
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        toasts(&mut s)
++    };
++    for (name, codec) in [("a.mp4", "libx264"), ("a.mov", "libx265")] {
++        let path = rig.make(name, "25", 10, &["-c:v", codec, "-preset", "ultrafast", "-c:a", "aac"]);
++        assert_eq!(told(&path), [""; 0], "{name}");
++        let mut bytes = std::fs::read(&path).unwrap();
++        let of = |bytes: &[u8], what: &[u8]| bytes.windows(4).position(|w| w == what).unwrap() - 4;
++        let (data, index) = (of(&bytes, b"mdat"), of(&bytes, b"moov"));
++        let middle = data + (index - data) / 2;
++        bytes[middle..middle + (index - data) / 10].fill(0);
++        std::fs::write(&path, &bytes).unwrap();
++        let said = told(&path);
++        let at = said[0].strip_prefix(&format!("{name}: there are empty parts in it, the first at "));
++        let at = at.and_then(|rest| rest.split_once(' ')?.0.parse::<f64>().ok());
++        assert!(said.len() == 1 && at.is_some_and(|at| (4.0..6.5).contains(&at)), "{said:?}");
++        std::fs::write(&path, &bytes[..index]).unwrap();
++        let refused = rig.session().execute("file.import", json!({"paths": [path]})).unwrap_err().to_string();
++        assert!(refused.contains(filmcraft_codecs::mp4::NO_INDEX), "{refused}");
++    }
+ }
+ 
+ /// One that opens here says so as it comes in, FFmpeg or not, and is as long as what is there.
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 97bbe76..632d5cc 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -16,6 +16,7 @@ pub mod captions;
+ pub mod clip_ops;
+ pub mod color;
+ pub mod commands;
++pub mod damage;
+ pub mod demo;
+ pub mod doc_path;
+ pub mod dolby_vision;
+@@ -726,6 +727,8 @@ pub struct Session {
+     pub media_jobs: Vec<proxies::PendingJob>,
+     /// Copies the user's FFmpeg is making of files this build can't read.
+     pub(crate) copies: ffmpeg_bridge::Work,
++    /// Imported movies that are looked at for damage ([`damage`]).
++    pub(crate) looks: Vec<damage::Look>,
+     /// Mask tracking jobs whose keyframes are still being written.
+     pub mask_jobs: Vec<masks::PendingTrack>,
+     /// Scene Edit Detection jobs whose results are applied when they finish.
+@@ -916,6 +919,7 @@ impl Session {
+             offline: Default::default(),
+             media_jobs: Vec::new(),
+             copies: Default::default(),
++            looks: Vec::new(),
+             mask_jobs: Vec::new(),
+             scene_jobs: Vec::new(),
+             stabilizer_jobs: Vec::new(),
+@@ -1026,6 +1030,7 @@ impl Session {
+     pub fn poll_persistence(&mut self) {
+         proxies::poll(self);
+         ffmpeg_bridge::poll(self);
++        damage::poll(self);
+         masks::poll(self);
+         scene_detect::poll(self);
+         stabilizer::poll(self);
+diff --git a/crates/engine/src/media_pool.rs b/crates/engine/src/media_pool.rs
+index 64fb833..ed88f9c 100644
+--- a/crates/engine/src/media_pool.rs
++++ b/crates/engine/src/media_pool.rs
+@@ -1470,6 +1470,12 @@ impl MediaSource for UnsupportedAsSlate {
+     fn cut_off(&self) -> Option<(filmcraft_time::Tick, Option<filmcraft_time::Tick>)> {
+         self.inner.cut_off()
+     }
++    fn has_marked_pictures(&self) -> bool {
++        self.inner.has_marked_pictures()
++    }
++    fn empty_part(&self, stop: &dyn Fn() -> bool) -> Option<filmcraft_time::Tick> {
++        self.inner.empty_part(stop)
++    }
+     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
+         self.note_silent(stream);
+         self.inner.audio_stream(stream, start, frames, sample_rate)
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index f154820..41a945d 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -321,6 +321,16 @@ pub trait MediaSource: Send + Sync {
+     fn cut_off(&self) -> Option<(Tick, Option<Tick>)> {
+         None
+     }
++    /// Whether each picture of the file begins with bytes that are never all zero, by which [`Self::empty_part`] knows where some
++    /// of them are missing.
++    fn has_marked_pictures(&self) -> bool {
++        false
++    }
++    /// When the first picture is due that the file has zeros in place of, before its end. It reads a little of every one, until
++    /// `stop`, which leaves some out all over the file.
++    fn empty_part(&self, _stop: &dyn Fn() -> bool) -> Option<Tick> {
++        None
++    }
+     /// The number of audio stream `stream` among the file's own sounds, for a source that reads several of those as one stream.
+     fn sound_in_file(&self, stream: usize) -> usize {
+         stream
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index ffb964c..9669c28 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -385,6 +385,9 @@ impl FilmcraftApp {
+         self.frames.set_context(ctx);
+         self.frames.pump(std::time::Duration::from_millis(if self.playback.playing { 24 } else { 40 }));
+         self.session.poll_persistence();
++        if filmcraft_engine::damage::is_looking(&self.session) {
++            ctx.request_repaint_after(std::time::Duration::from_millis(250));
++        }
+         self.poll_photos();
+         if !self.photos.is_empty() {
+             // poll_jobs asks for the next pass only while a job runs: one that ends before it looks
+@@ -471,7 +474,12 @@ impl FilmcraftApp {
+                 });
+                 let of_time = milliseconds.map(|(read, all)| {
+                     let seconds = |ms: u64| format!("{:.1}", ms as f64 / 1000.0);
+-                    tlf!("Only {read} of its {all} seconds could be read, and the file may be damaged.", read = seconds(read), all = seconds(all))
++                    match all {
++                        Some(all) => {
++                            tlf!("Only {read} of its {all} seconds could be read, and the file may be damaged.", read = seconds(read), all = seconds(all))
++                        }
++                        None => tl!("The file breaks off before its end, and may be damaged.").to_string(),
++                    }
+                 });
+                 for more in [of_sounds, of_time].into_iter().flatten() {
+                     told = format!("{told} {more}");
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 3f76145..d90e975 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -338,12 +338,13 @@ mod tests {
+         };
+         assert_eq!(told(None, None), "a.ts: read from a copy made with FFmpeg.");
+         assert_eq!(told(Some((2, 3)), None), "a.ts: read from a copy made with FFmpeg. Only 2 of its 3 sound tracks could be read.");
+-        let cut = Some((4_300, 60_000));
++        let cut = Some((4_300, Some(60_000)));
+         assert!(told(None, cut).ends_with("with FFmpeg. Only 4.3 of its 60.0 seconds could be read, and the file may be damaged."));
+         crate::i18n::set_lang(&egui::Context::default(), crate::i18n::code_lang("ko").unwrap());
+         assert_eq!(told(Some((2, 3)), None), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 소리 트랙 3개 중 2개만 가져왔습니다.");
+         assert_eq!(told(Some((0, 1)), None), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 소리는 읽지 못했습니다.");
+         assert_eq!(told(None, cut), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 전체 60.0초 중 4.3초만 읽었습니다. 파일이 손상되었을 수 있습니다.");
++        assert_eq!(told(None, Some((4_300, None))), "a.ts: FFmpeg로 만든 사본으로 읽습니다. 파일이 중간에 끊겨 있습니다. 파일이 손상되었을 수 있습니다.");
+     }
+ 
+     /// A Locate pick's relink hint belongs to the file that answers the pick: a file dropped while the pick is open
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 78fee4d..6a64551 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -66,6 +66,8 @@ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+         ffmpeg_bridge::NO_OTHER_EYE,
+         ffmpeg_bridge::UNDECODABLE,
+         ffmpeg_bridge::LINK_LATER,
++        filmcraft_engine::damage::EMPTY_PARTS,
++        filmcraft_engine::damage::NO_INDEX,
+     ];
+     system::texts().chain(exr::TEXTS).chain(others).chain(ffmpeg_bridge::SHORTFALLS).chain(ffmpeg_bridge::FAILURES).chain(UNREAD.map(|(_, text)| text))
+ }
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index e4403f8..caa905e 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5756,6 +5756,9 @@
+ 	none of its sound can be read	소리를 읽지 못했습니다
+ 	only {read} of its {all} sound tracks can be read	소리 트랙 {all}개 중 {read}개만 가져왔습니다
+ 	only {read} of its {all} seconds can be read, and the file may be damaged	전체 {all}초 중 {read}초만 읽었습니다. 파일이 손상되었을 수 있습니다
++	The file breaks off before its end, and may be damaged.	파일이 중간에 끊겨 있습니다. 파일이 손상되었을 수 있습니다.
++	there are empty parts in it, the first at {at} seconds, and the file may be damaged	중간에 비어 있는 부분이 있습니다(처음은 {at}초). 파일이 손상되었을 수 있습니다
++	the file has no index (moov), without which it can't be read: its recording, or a copy of it, was not finished	파일에 색인(moov)이 없어 열 수 없습니다. 녹화나 복사가 끝나지 않은 파일입니다
+ 	it breaks off before its end, and the file may be damaged	파일이 끝까지 들어 있지 않습니다. 파일이 손상되었을 수 있습니다
+ 	FFmpeg did not start	FFmpeg를 실행하지 못했습니다
+ 	it stopped without saying why	까닭을 알리지 않고 멈췄습니다

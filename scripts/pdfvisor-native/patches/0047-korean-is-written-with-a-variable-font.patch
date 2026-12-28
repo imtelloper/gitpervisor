@@ -1,0 +1,454 @@
+Pdfvisor patch 0047 — Korean is written with a variable font where no other is installed
+
+Base: v0.23.2 + 0001-0046.
+
+A computer whose only Korean fonts are variable ones (Noto Sans KR of Google Fonts) could not write Korean. A PDF font
+can't vary, so one weight is made of it: the outlines and widths at 400, and at 700 for bold, rather than at the
+font's default, which is its lightest in Noto Sans KR. Only TrueType outlines (glyf and gvar), not CFF2. The rule for
+what may be embedded stays, and fonts that don't vary come first.
+
+- crates/fonts: new src/instance.rs; korean.rs, lib.rs
+
+diff --git a/crates/fonts/src/instance.rs b/crates/fonts/src/instance.rs
+new file mode 100644
+index 000000000..113e75e4b
+--- /dev/null
++++ b/crates/fonts/src/instance.rs
+@@ -0,0 +1,261 @@
++//! One weight of a variable font, as a font file of its own. PDF fonts can't vary (ISO 32000-2
++//! §9.9), and the default of a variable font is its lightest weight as often as its regular one.
++
++use skrifa::instance::{LocationRef, Size};
++use skrifa::outline::{DrawSettings, OutlinePen};
++use skrifa::raw::{TableProvider, types::Tag};
++use skrifa::{FontRef, GlyphId, MetadataProvider};
++
++use crate::korean::assemble;
++
++/// Tables [`at_weight`] takes over as they are. The rest hold what varies, instructions for the
++/// outlines before they varied, or nothing text is written with.
++const KEPT: [&[u8; 4]; 6] = [b"GDEF", b"GPOS", b"GSUB", b"cmap", b"name", b"post"];
++
++/// `font` at `weight`, or the nearest it has. `None` for a font without TrueType outlines that
++/// vary in weight, or a damaged one.
++pub(crate) fn at_weight(font: &FontRef, weight: f32) -> Option<Vec<u8>> {
++    // As for any installed face: read-fonts can panic on damaged glyphs (`shaping::glyph`).
++    std::panic::catch_unwind(|| drawn_at(font, weight)).ok().flatten()
++}
++
++fn drawn_at(font: &FontRef, weight: f32) -> Option<Vec<u8>> {
++    let table = |tag: &[u8; 4]| font.table_data(Tag::new(tag)).map(|d| d.as_bytes().to_vec());
++    font.glyf().ok()?;
++    let axis = font.axes().iter().find(|a| a.tag() == Tag::new(b"wght"))?;
++    let weight = weight.max(axis.min_value()).min(axis.max_value());
++    let location = font.axes().location([("wght", weight)]);
++    let at = LocationRef::from(&location);
++    let (outlines, metrics) = (font.outline_glyphs(), font.glyph_metrics(Size::unscaled(), at));
++    let count = font.maxp().ok()?.num_glyphs();
++    let (mut glyf, mut loca, mut hmtx) = (Vec::new(), Vec::new(), Vec::new());
++    let (mut max_points, mut max_contours) = (0usize, 0usize);
++    for id in 0..count {
++        let id = GlyphId::from(id);
++        let mut pen = Points::default();
++        if let Some(glyph) = outlines.get(id) {
++            glyph.draw(DrawSettings::unhinted(Size::unscaled(), at), &mut pen).ok()?;
++        }
++        loca.extend(u32::try_from(glyf.len()).ok()?.to_be_bytes());
++        let left = pen.write(&mut glyf)?;
++        glyf.resize(glyf.len().next_multiple_of(4), 0);
++        max_points = max_points.max(pen.contours.iter().map(Vec::len).sum());
++        max_contours = max_contours.max(pen.contours.len());
++        hmtx.extend((metrics.advance_width(id)?.round() as u16).to_be_bytes());
++        hmtx.extend(left.to_be_bytes());
++    }
++    loca.extend(u32::try_from(glyf.len()).ok()?.to_be_bytes());
++
++    let set = |mut table: Vec<u8>, at: usize, value: u16| -> Option<Vec<u8>> {
++        table.get_mut(at..at + 2)?.copy_from_slice(&value.to_be_bytes());
++        Some(table)
++    };
++    let maxp = set(set(table(b"maxp")?, 6, u16::try_from(max_points).ok()?)?, 8, u16::try_from(max_contours).ok()?)?;
++    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
++        (b"OS/2", set(table(b"OS/2")?, 4, weight as u16)?), // usWeightClass
++        (b"glyf", glyf),
++        (b"head", set(table(b"head")?, 50, 1)?),     // long offsets
++        (b"hhea", set(table(b"hhea")?, 34, count)?), // every glyph has a full entry
++        (b"hmtx", hmtx),
++        (b"loca", loca),
++        (b"maxp", maxp),
++    ];
++    tables.extend(KEPT.into_iter().filter_map(|tag| table(tag).map(|t| (tag, t))));
++    tables.sort_by_key(|(tag, _)| **tag);
++    assemble(&tables)
++}
++
++/// The points of a glyph's contours, and whether each is on the curve.
++#[derive(Default)]
++struct Points {
++    contours: Vec<Vec<(i16, i16, bool)>>,
++}
++
++impl Points {
++    fn add(&mut self, x: f32, y: f32, on: bool) {
++        if let Some(contour) = self.contours.last_mut() {
++            contour.push((x.round() as i16, y.round() as i16, on));
++        }
++    }
++
++    /// Append the glyph to a `glyf` table, nothing for an empty one; its left edge.
++    fn write(&self, glyf: &mut Vec<u8>) -> Option<i16> {
++        let points = || self.contours.iter().flatten();
++        let (Some(left), Some(right)) = (points().map(|p| p.0).min(), points().map(|p| p.0).max()) else { return Some(0) };
++        let (bottom, top) = (points().map(|p| p.1).min()?, points().map(|p| p.1).max()?);
++        for v in [i16::try_from(self.contours.len()).ok()?, left, bottom, right, top] {
++            glyf.extend(v.to_be_bytes());
++        }
++        let mut end = 0;
++        for contour in &self.contours {
++            end += contour.len();
++            glyf.extend(u16::try_from(end.checked_sub(1)?).ok()?.to_be_bytes());
++        }
++        glyf.extend(0u16.to_be_bytes()); // no instructions
++        // Every coordinate as two bytes; the contours of a variable font may overlap (0x40).
++        glyf.extend(points().map(|p| u8::from(p.2) | 0x40));
++        let xs = points().map(|p| p.0).collect::<Vec<_>>();
++        for along in [xs, points().map(|p| p.1).collect()] {
++            let mut before = 0i16;
++            for v in along {
++                glyf.extend(v.wrapping_sub(before).to_be_bytes());
++                before = v;
++            }
++        }
++        Some(left)
++    }
++}
++
++impl OutlinePen for Points {
++    fn move_to(&mut self, x: f32, y: f32) {
++        self.contours.push(Vec::new());
++        self.add(x, y, true);
++    }
++    fn line_to(&mut self, x: f32, y: f32) {
++        self.add(x, y, true);
++    }
++    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
++        self.add(cx, cy, false);
++        self.add(x, y, true);
++    }
++    // TrueType outlines have none.
++    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, x: f32, y: f32) {
++        self.add(x, y, true);
++    }
++    /// A contour closes by itself: the curve back to its first point needs no point again.
++    fn close(&mut self) {
++        if let Some(contour) = self.contours.last_mut()
++            && contour.len() > 1
++            && contour.first() == contour.last()
++        {
++            contour.pop();
++        }
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use super::*;
++    use crate::korean::tests::{made_font, table_at};
++    use crate::shaping::glyph;
++
++    fn i16s(values: &[i16]) -> Vec<u8> {
++        values.iter().flat_map(|v| v.to_be_bytes()).collect()
++    }
++
++    /// The font of `made_font` with a weight axis, from 100 (its outlines) to 900, where each point of
++    /// its one glyph, 한, has moved `by` to the right for each before it on the glyph.
++    pub(crate) fn varying_font(by: i16) -> Vec<u8> {
++        let plain = made_font();
++        let font = FontRef::new(&plain).unwrap();
++        let count = font.maxp().unwrap().num_glyphs();
++        let id = font.charmap().map('한').unwrap().to_u32() as usize;
++        let mut pen = Points::default();
++        let _ = font
++            .outline_glyphs()
++            .get(GlyphId::new(id as u32))
++            .unwrap()
++            .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen);
++        let points = u16::from_be_bytes({
++            let at = table_at(&plain, b"glyf") + font.loca(None).unwrap().get_raw(id).unwrap() as usize;
++            let contours = u16::from_be_bytes(plain[at..at + 2].try_into().unwrap()) as usize;
++            plain[at + 10 + contours * 2 - 2..at + 10 + contours * 2].try_into().unwrap()
++        }) as usize
++            + 1;
++        let fixed = |v: i32| (v << 16).to_be_bytes();
++        let mut fvar = i16s(&[1, 0, 16, 2, 1, 20, 0, 8]);
++        fvar.extend(b"wght");
++        for v in [100, 100, 900] {
++            fvar.extend(fixed(v));
++        }
++        fvar.extend(i16s(&[0, 256]));
++        // One tuple with its peak at the heaviest, for all points (and the four of the metrics).
++        let deltas = |values: Vec<i16>| -> Vec<u8> {
++            values.chunks(64).flat_map(|run| std::iter::once(0x40 | (run.len() - 1) as u8).chain(i16s(run))).collect()
++        };
++        let mut data = vec![0u8]; // the point count 0: all of them
++        data.extend(deltas((0..points as i16).map(|i| i * by).chain([0, by * 10, 0, 0]).collect()));
++        data.extend(deltas(vec![0; points + 4]));
++        let mut one = i16s(&[1, 10, data.len() as i16]);
++        one.extend((0x8000u16 | 0x2000).to_be_bytes()); // the peak is here, and so are the points
++        one.extend(0x4000u16.to_be_bytes());
++        one.extend(data);
++        one.resize(one.len().next_multiple_of(4), 0);
++        let mut gvar = i16s(&[1, 0, 1, 0]);
++        let start = 20 + (usize::from(count) + 1) * 4;
++        gvar.extend((start as u32).to_be_bytes());
++        gvar.extend(count.to_be_bytes());
++        gvar.extend(1u16.to_be_bytes()); // long offsets
++        gvar.extend((start as u32).to_be_bytes());
++        for i in 0..=usize::from(count) {
++            gvar.extend((if i > id { one.len() as u32 } else { 0 }).to_be_bytes());
++        }
++        gvar.extend(one);
++        let mut tables: Vec<([u8; 4], Vec<u8>)> = font
++            .table_directory()
++            .table_records()
++            .iter()
++            .map(|r| (r.tag().to_be_bytes(), font.table_data(r.tag()).unwrap().as_bytes().to_vec()))
++            .collect();
++        tables.extend([(*b"fvar", fvar), (*b"gvar", gvar)]);
++        tables.sort();
++        assemble(&tables.iter().map(|(tag, data)| (tag, data.clone())).collect::<Vec<_>>()).unwrap()
++    }
++
++    fn width(font: &FontRef) -> f64 {
++        let glyph = glyph(font, font.charmap().map('한').unwrap().to_u32()).unwrap();
++        assert!(glyph.width > 0.0, "it has a place on the line");
++        glyph.bbox[2] - glyph.bbox[0]
++    }
++
++    #[test]
++    fn a_font_is_drawn_at_the_weight_asked_for() {
++        let bytes = varying_font(12);
++        let font = FontRef::new(&bytes).unwrap();
++        let made = [100.0, 400.0, 700.0, 2000.0].map(|w| at_weight(&font, w).unwrap());
++        let made = made.each_ref().map(|b| FontRef::new(b).unwrap());
++        assert!(made.iter().all(|f| f.fvar().is_err() && f.gvar().is_err()));
++        assert_eq!(width(&made[0]), width(&font), "the lightest is as the font has it");
++        assert!(made.windows(2).all(|w| width(&w[0]) < width(&w[1])), "{:?}", made.each_ref().map(width));
++        let advance = |f: &FontRef| glyph(f, f.charmap().map('한').unwrap().to_u32()).unwrap().width;
++        assert!(advance(&made[0]) < advance(&made[3]), "the widths vary, too");
++        assert_eq!(made.each_ref().map(|f| f.os2().unwrap().us_weight_class()), [100, 400, 700, 900], "no heavier than the font goes");
++    }
++
++    #[test]
++    fn a_font_without_weights_and_a_damaged_one_are_refused() {
++        assert_eq!(at_weight(&FontRef::new(&made_font()).unwrap(), 400.0), None);
++        let good = varying_font(12);
++        for tag in [b"fvar", b"gvar", b"glyf", b"loca", b"maxp"] {
++            let at = table_at(&good, tag);
++            for i in 0..60 {
++                let mut bad = good.clone();
++                bad[at + i] ^= 0xFF;
++                // Whatever comes of it, it is no panic.
++                let _ = FontRef::new(&bad).ok().and_then(|f| at_weight(&f, 400.0));
++            }
++        }
++    }
++
++    /// The glyphs of the variable Noto Sans KR of Windows: as many, and as wide, as before.
++    #[test]
++    fn the_variable_korean_font_of_windows_is_drawn_whole() {
++        let Some(bytes) = crate::installed::file_bytes(&crate::installed::windows_fonts().join("NotoSansKR-VF.ttf")) else {
++            eprintln!("skipped: NotoSansKR-VF.ttf is not installed");
++            return;
++        };
++        let font = FontRef::new(&bytes).unwrap();
++        let started = std::time::Instant::now();
++        let made = at_weight(&font, 400.0).unwrap();
++        eprintln!("{} glyphs in {:?}, {} bytes from {}", font.maxp().unwrap().num_glyphs(), started.elapsed(), made.len(), bytes.len());
++        let made = FontRef::new(&made).unwrap();
++        for c in "한글각A가힣韓國\u{1112}\u{119E}".chars() {
++            let gid = font.charmap().map(c).unwrap();
++            assert_eq!(made.charmap().map(c), Some(gid), "{c}");
++            let (thin, regular) = (glyph(&font, gid.to_u32()).unwrap(), glyph(&made, gid.to_u32()).unwrap());
++            assert_eq!(thin.contours.len(), regular.contours.len(), "{c}");
++            assert!((thin.width - regular.width).abs() < 0.1, "{c}: {} and {}", thin.width, regular.width);
++            assert_ne!(thin.contours, regular.contours, "{c} is heavier");
++        }
++    }
++}
+diff --git a/crates/fonts/src/korean.rs b/crates/fonts/src/korean.rs
+index 64834a4d4..b5ae8826e 100644
+--- a/crates/fonts/src/korean.rs
++++ b/crates/fonts/src/korean.rs
+@@ -2,8 +2,9 @@
+ //!
+ //! Finds a Korean face whose OS/2 table lets it be embedded in editable documents. From a TrueType
+ //! face the PDF gets a copy with only the outlines of the characters used ([`subset`]), as a
+-//! Type 0 font; a CFF face is drawn as Type 3 outlines instead ([`crate::shaped_text`]), which only
+-//! a face under the SIL Open Font License is used for, as that puts its outlines in another format.
++//! Type 0 font (of a variable font, one weight: [`crate::instance`]); a CFF face is drawn as Type 3
++//! outlines instead ([`crate::shaped_text`]), which only a face under the SIL Open Font License is
++//! used for, as that puts its outlines in another format.
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::path::{Path, PathBuf};
+@@ -16,6 +17,7 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
+ 
+ use crate::emoji::{emoji_has, joins_emoji};
+ use crate::installed::{file_bytes, macos_font_asset_dirs, pick_face, windows_fonts};
++use crate::instance::at_weight;
+ use crate::shaping::{is_old_hangul, joins_old_hangul};
+ use crate::{EmbeddedFace, GlyphError, ShapedCluster, ShapedScript, embedding};
+ 
+@@ -24,8 +26,9 @@ use crate::{EmbeddedFace, GlyphError, ShapedCluster, ShapedScript, embedding};
+ const FS_TYPE_BLOCKED: u16 = 0x0002 | 0x0004 | 0x0100 | 0x0200;
+ 
+ /// File names of the faces to write with, best first: TrueType before CFF, as its glyphs stay the
+-/// font's own; Pretendard last, as it has no Hanja.
+-const FILES: [&str; 16] = [
++/// font's own, and variable fonts after those, as they take a while to read; Pretendard last, as it
++/// has no Hanja.
++const FILES: [&str; 23] = [
+     "malgun.ttf",
+     "applesdgothicneo.ttc",
+     "nanumgothic.ttf",
+@@ -40,12 +43,20 @@ const FILES: [&str; 16] = [
+     "applegothic.ttf",
+     "undotum.ttf",
+     "gulim.ttf",
++    "notosanskr-vf.ttf",
++    "notosanskr-variablefont_wght.ttf",
++    "notosanskr[wght].ttf",
++    "notosanscjkkr-vf.ttf",
++    "notosanscjk-vf.ttf.ttc",
++    "notosanscjk-vf.ttc",
+     "pretendard-regular.ttf",
+     "pretendard-regular.otf",
++    "pretendardvariable.ttf",
+ ];
+ 
+-/// The bold faces that go with [`FILES`], in its order; the collections hold their own.
+-const BOLD_FILES: [&str; 13] = [
++/// The bold faces that go with [`FILES`], in its order; the collections and the variable fonts hold
++/// their own.
++const BOLD_FILES: [&str; 20] = [
+     "malgunbd.ttf",
+     "applesdgothicneo.ttc",
+     "nanumgothicbold.ttf",
+@@ -57,8 +68,15 @@ const BOLD_FILES: [&str; 13] = [
+     "notosanskr-bold.otf",
+     "notosanscjkkr-bold.otf",
+     "notosanscjk-bold.ttc",
++    "notosanskr-vf.ttf",
++    "notosanskr-variablefont_wght.ttf",
++    "notosanskr[wght].ttf",
++    "notosanscjkkr-vf.ttf",
++    "notosanscjk-vf.ttf.ttc",
++    "notosanscjk-vf.ttc",
+     "pretendard-bold.ttf",
+     "pretendard-bold.otf",
++    "pretendardvariable.ttf",
+ ];
+ 
+ /// Folders below a font folder, and entries in all, looked at: a folder can hold anything.
+@@ -160,6 +178,7 @@ fn candidates(dirs: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {
+ /// that may not be embedded, only passes the turn to the next, as does one without a `bold` face.
+ fn first_usable(mut files: impl Iterator<Item = Arc<Vec<u8>>>, bold: bool) -> Option<EmbeddedFace> {
+     files.find_map(|file| {
++        let file = one_weight(&file, bold).map_or(file, Arc::new);
+         // Kept for the life of the process, as the cache of installed files keeps it anyway.
+         let index = usable_face(&file, bold)?;
+         let bytes: &'static [u8] = Box::leak(Box::new(file)).as_slice();
+@@ -171,6 +190,12 @@ fn first_usable(mut files: impl Iterator<Item = Arc<Vec<u8>>>, bold: bool) -> Op
+     })
+ }
+ 
++/// The regular or `bold` weight of the Korean face of a variable font, as a font of its own.
++fn one_weight(bytes: &[u8], bold: bool) -> Option<Vec<u8>> {
++    let font = FontRef::from_index(bytes, pick_face(bytes, '한', &["KR", "Korean"], bold)?).ok()?;
++    at_weight(&font, if bold { 700.0 } else { 400.0 })
++}
++
+ /// The Korean face of a font file, when it may be embedded and its glyphs can be written: static
+ /// TrueType outlines, or CFF ones under the SIL Open Font License. A `bold` one must say it is.
+ fn usable_face(bytes: &[u8], bold: bool) -> Option<u32> {
+@@ -203,8 +228,8 @@ pub(crate) fn writes_type0(script: ShapedScript) -> bool {
+         && script.font().and_then(|f| FontRef::from_index(f.bytes, f.index).ok()).is_some_and(|f| is_truetype(&f))
+ }
+ 
+-/// The Type 0 font that shows `clusters` (at most one glyph each, all of `script`) as the two-byte codes 1…,
+-/// with everything it refers to put through `store`. Nothing is stored on an error.
++/// The Type 0 font that shows `clusters` (at most one glyph each, all of `script`) as the two-byte
++/// codes 1…, with everything it refers to put through `store`. Nothing is stored on an error.
+ pub(crate) fn type0_font(script: ShapedScript, clusters: &[&ShapedCluster], store: &mut dyn FnMut(Object) -> Object) -> Result<Dict, GlyphError> {
+     let face = script.font().ok_or(GlyphError::NoFont)?;
+     // `usable_face` wrote a character with this face already, so only a damaged glyph gets here.
+@@ -392,7 +417,7 @@ fn cmap(used: &BTreeMap<char, GlyphId>) -> Option<Vec<u8>> {
+ }
+ 
+ /// A font file of `tables`, which are in tag order.
+-fn assemble(tables: &[(&[u8; 4], Vec<u8>)]) -> Option<Vec<u8>> {
++pub(crate) fn assemble(tables: &[(&[u8; 4], Vec<u8>)]) -> Option<Vec<u8>> {
+     let count = u16::try_from(tables.len()).ok().filter(|n| *n > 0)?;
+     let log = count.ilog2() as u16;
+     let range = 16u16 << log;
+@@ -438,7 +463,7 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+ 
+     fn inter() -> FontRef<'static> {
+@@ -450,11 +475,11 @@ mod tests {
+     }
+ 
+     /// A small TrueType font with a glyph for 한 (Inter's A), so that no installed font is needed.
+-    fn made_font() -> Vec<u8> {
++    pub(crate) fn made_font() -> Vec<u8> {
+         subset(&inter(), &BTreeMap::from([('한', gid(&inter(), 'A'))]), []).unwrap()
+     }
+ 
+-    fn table_at(font: &[u8], tag: &[u8; 4]) -> usize {
++    pub(crate) fn table_at(font: &[u8], tag: &[u8; 4]) -> usize {
+         let record = font[12..].chunks(16).find(|r| &r[..4] == tag).unwrap();
+         u32_at(record, 8).unwrap() as usize
+     }
+@@ -514,6 +539,24 @@ mod tests {
+         assert!(first_usable(std::iter::empty(), false).is_none());
+     }
+ 
++    /// Pdfvisor: a computer with only a variable Korean font writes with its regular and bold
++    /// weights, not its lightest, under the same rule of what may be embedded.
++    #[test]
++    fn a_variable_font_is_written_with_at_its_regular_and_bold_weights() {
++        let varying = crate::instance::tests::varying_font(12);
++        assert_eq!(usable_face(&varying, false), None, "no PDF font varies");
++        let weight = |bold| {
++            let face = first_usable(std::iter::once(Arc::new(varying.clone())), bold).unwrap();
++            assert_eq!(face.style, if bold { "Bold" } else { "Regular" });
++            FontRef::from_index(face.bytes, face.index).unwrap().os2().unwrap().us_weight_class()
++        };
++        assert_eq!((weight(false), weight(true)), (400, 700));
++        let mut restricted = varying.clone();
++        let at = table_at(&restricted, b"OS/2") + 8;
++        restricted[at..at + 2].copy_from_slice(&0x0002u16.to_be_bytes());
++        assert!(first_usable(std::iter::once(Arc::new(restricted)), false).is_none());
++    }
++
+     #[test]
+     fn damaged_fonts_never_panic() {
+         let good = made_font();
+diff --git a/crates/fonts/src/lib.rs b/crates/fonts/src/lib.rs
+index f4fc0268e..de464446d 100644
+--- a/crates/fonts/src/lib.rs
++++ b/crates/fonts/src/lib.rs
+@@ -14,6 +14,7 @@ pub mod embedding;
+ mod emoji;
+ pub mod fallback;
+ pub mod installed;
++mod instance;
+ pub mod korean;
+ pub mod pdf;
+ pub mod plan;

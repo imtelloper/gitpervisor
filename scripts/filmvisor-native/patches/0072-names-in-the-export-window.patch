@@ -1,0 +1,66 @@
+Filmvisor patch 0072 — names in the export window.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+The names of H.264 profiles are not translated: "High", now beside "High 10", was the word for a high quality. The codec of an MXF file
+has the width of the column, for its name was cut off.
+
+diff --git a/crates/ui-egui/src/panels/export_mode/settings.rs b/crates/ui-egui/src/panels/export_mode/settings.rs
+index 0adda9a..ea45042 100644
+--- a/crates/ui-egui/src/panels/export_mode/settings.rs
++++ b/crates/ui-egui/src/panels/export_mode/settings.rs
+@@ -73,11 +73,13 @@ fn select_listing(
+     description: impl Fn(usize) -> Option<&'static str>,
+     (listing, width): (Listing, Width),
+ ) -> Option<usize> {
++    // the names of profiles are not words: "High" isn't the quality of that name
++    let said = |text: &str| if key == "export.video.profile" { text.to_owned() } else { crate::i18n::t(text).to_owned() };
+     let entries: Vec<_> = choices
+         .iter()
+         .enumerate()
+         .map(|(index, (choice, reason))| {
+-            let mut entry = Entry::new(index, crate::i18n::t(choice).to_string()).key(format!("option.{index}"));
++            let mut entry = Entry::new(index, said(choice)).key(format!("option.{index}"));
+             if let Some(reason) = reason {
+                 entry = entry.disabled_reason(reason.to_string());
+             }
+@@ -92,7 +94,7 @@ fn select_listing(
+     let listed = choices.iter().position(|(choice, _)| choice == selected);
+     let mut select = Select::new(label.to_owned(), Bind::given(listed.unwrap_or(choices.len())), &entries).automation_key(key.to_owned());
+     if listed.is_none() {
+-        select = select.placeholder(crate::i18n::t(selected).to_string());
++        select = select.placeholder(said(selected));
+     }
+     if listing == Listing::Whole {
+         select = select.lists_every_option();
+@@ -676,7 +678,8 @@ fn video_section(ui: &mut egui::Ui, s: &mut ExportSettings, seq_w: u32, seq_h: u
+             Field::new(tl!("Video Codec")).show(ui, |ui, _| {
+                 let why = |v| ffmpeg_why(ExportSettings { format: Format::MxfOp1a, mxf_video: v, ..Default::default() });
+                 let labels: Vec<_> = MxfVideo::ALL.iter().map(|v| (v.label().to_string(), why(*v))).collect();
+-                if let Some(i) = select_reasons(ui, tl!("Video Codec"), "export.video.mxfVideo", s.mxf_video.label(), &labels, |_| None) {
++                let wide = (Listing::Capped, Width::Column);
++                if let Some(i) = select_listing(ui, tl!("Video Codec"), "export.video.mxfVideo", s.mxf_video.label(), &labels, |_| None, wide) {
+                     s.mxf_video = MxfVideo::ALL[i];
+                 }
+             });
+diff --git a/crates/ui-egui/tests/it/export_ui.rs b/crates/ui-egui/tests/it/export_ui.rs
+index 5d13ce7..a77565f 100644
+--- a/crates/ui-egui/tests/it/export_ui.rs
++++ b/crates/ui-egui/tests/it/export_ui.rs
+@@ -243,6 +243,18 @@ fn a_format_shows_its_own_video_and_audio_rows() {
+     }
+ }
+ 
++/// "High" is the name of a profile, not the quality that other lists call so.
++#[test]
++fn the_names_of_profiles_are_not_translated() {
++    use filmcraft_ui_egui::i18n::{I18N, code_lang};
++    let mut d = Driver::new("profile-names");
++    assert_ne!(I18N.t(code_lang("de").unwrap(), "High"), "High");
++    d.exec("prefs.set", json!({"key": "general.interfaceLanguage", "value": "de"}));
++    d.ok("ui.set", json!({"mode": "export", "export": {"settings": {"format": "h264"}}}));
++    d.frames(4);
++    assert_eq!(d.find_element("export.video.profile").unwrap()["value"], json!("High"));
++}
++
+ #[test]
+ fn uncompressed_export_keeps_audio_toggle_and_shows_metadata() {
+     use egui::accesskit::{Role, Toggled};

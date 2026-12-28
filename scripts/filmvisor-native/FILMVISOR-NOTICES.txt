@@ -1201,6 +1201,125 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/ui-egui/src/app/photos.rs
       crates/ui-egui/src/i18n/ko.tsv
       crates/ui-egui/src/jobs.rs
+  0068-export-with-the-users-ffmpeg.patch — export with the users ffmpeg.
+      crates/engine/src/commands.rs
+      crates/engine/src/export_tests.rs
+      crates/engine/src/export_tools.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/export/src/aac_out.rs
+      crates/export/src/ffmpeg.rs
+      crates/export/src/format.rs
+      crates/export/src/job.rs
+      crates/export/src/lib.rs
+      crates/export/src/raw_movie.rs
+      crates/export/src/registry.rs
+      crates/export/src/settings.rs
+      crates/export/src/settings_tests.rs
+      crates/export/tests/ffmpeg.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/jobs.rs
+      crates/ui-egui/src/panels/export_mode.rs
+      crates/ui-egui/src/panels/export_mode/settings.rs
+      crates/ui-egui/tests/it/export_ui.rs
+  0069-the-level-holds-the-stream.patch — the level holds the stream.
+      crates/export/src/job.rs
+      crates/export/src/mkv_out.rs
+      crates/export/src/output.rs
+      crates/platform/src/nvenc/hevc.rs
+      crates/platform/src/qsv/export.rs
+      crates/platform/tests/it/qsv_export.rs
+  0070-the-light-of-hdr-files.patch — the light of hdr files.
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/color/src/lib.rs
+      crates/engine/src/proxies_tests.rs
+      crates/export/src/encoders.rs
+      crates/export/src/format.rs
+      crates/export/src/hdr_tests.rs
+      crates/export/src/job.rs
+      crates/export/src/mkv_out.rs
+      crates/export/src/raw_movie.rs
+      crates/export/src/ten_bit_tests.rs
+      crates/platform/src/nvenc/export.rs
+      crates/platform/tests/nvenc_hevc_hdr_export.rs
+  0071-h264-in-mxf-in-the-order-shown.patch — h264 in mxf in the order shown.
+      crates/export/src/ffmpeg.rs
+      crates/export/tests/ffmpeg.rs
+  0072-names-in-the-export-window.patch — names in the export window.
+      crates/ui-egui/src/panels/export_mode/settings.rs
+      crates/ui-egui/tests/it/export_ui.rs
+  0073-hdr-and-ten-bit-photos.patch — hdr and ten bit photos.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/relink.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/src/lib.rs
+      crates/media/src/reader.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/src/still/refused.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/exr.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/light.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/hdr-hlg.avif
+      vendor/os-still/testdata/hdr-pq.avif
+  0074-a-computer-without-decoders.patch — a computer without decoders.
+      crates/platform/src/lib.rs
+  0075-more-scripts-and-emoji-in-titles.patch — more scripts and emoji in titles.
+      crates/text/src/fonts.rs
+      crates/text/src/layout.rs
+      crates/text/tests/missing_char_font.rs
+      crates/ui-egui/src/appearance.rs
+      crates/ui-egui/src/i18n/tests.rs
+  0076-damage-told-from-the-bytes.patch — damage told from the bytes.
+      crates/codecs/src/cut_off_tests.rs
+      crates/codecs/src/mp4.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/damage.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/lib.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0077-large-pictures-in-the-media-browser.patch — large pictures in the media browser.
+      crates/engine/src/media_browser_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/engine/src/system_photos_tests.rs
+  0078-the-color-of-turned-pictures-and-sounds-that-start-late.patch — the color of turned pictures and sounds that start late.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+  0079-exports-that-stood-still-and-files-that-were-lost.patch — exports that stood still and files that were lost.
+      crates/engine/src/export_tests.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/export/src/ffmpeg.rs
+      crates/export/tests/ffmpeg.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
+  0080-the-level-of-a-quality-through-ffmpeg.patch — the level of a quality through ffmpeg.
+      crates/export/src/ffmpeg.rs
+      crates/export/src/level.rs
+      crates/export/src/lib.rs
+      crates/export/tests/ffmpeg.rs
+      crates/platform/src/nvenc/hevc.rs
+      crates/platform/src/qsv/export.rs
+  0081-files-pasted-with-no-sequence.patch — files pasted with no sequence.
+      crates/engine/src/paste_media.rs
+      crates/engine/src/paste_media_tests.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3

@@ -1,18 +1,20 @@
-//! OS 로 사진 열기 — HEIC · AVIF · 카메라 RAW 를 우리 코드로 풀지 않고 Windows 는 WIC, macOS 는 ImageIO 에 맡긴다(우리 배포물에 디코더를
-//! 싣지 않는다). 세 편집기가 한 벌을 같이 쓴다.
+//! OS 로 사진 열기 — HEIC · AVIF · JPEG XL · 카메라 RAW 를 우리 코드로 풀지 않고 Windows 는 WIC, macOS 는 ImageIO 에 맡긴다(우리 배포물에
+//! 디코더를 싣지 않는다). 세 편집기가 한 벌을 같이 쓴다.
 //!
-//! 부르는 쪽은 스스로 못 여는 형식만 넘긴다. OS 가 HEIC · AVIF 를 못 열면(없는 확장 · Linux) 사용자가 받은 FFmpeg 에 파일째 넘긴다. 카메라 RAW 를
-//! 못 열면(없는 확장 · 모르는 기종 · Linux) 파일 속 미리보기를 돌려주고 [`Picture::camera_preview`] 로 밝힌다 — FFmpeg 는 RAW 를 카메라처럼
-//! 현상하지 못해 쓰지 않는다. 사진이 온전하지 않다는 칸([`Picture::camera_preview`] · [`Picture::alpha_lost`] · [`Picture::cut_short`])이 켜져
-//! 있으면 화면에도 적어야 한다.
+//! 부르는 쪽은 스스로 못 여는 형식만 넘긴다. OS 가 HEIC · AVIF · JPEG XL 을 못 열면(없는 확장 · Linux) 사용자가 받은 FFmpeg 에 파일째 넘긴다.
+//! OpenEXR 은 처음부터 FFmpeg 로 연다. 카메라 RAW 를 못 열면(없는 확장 · 모르는 기종 · Linux) 파일 속 미리보기를 돌려주고
+//! [`Picture::camera_preview`] 로 밝힌다 — FFmpeg 는 RAW 를 카메라처럼 현상하지 못해 쓰지 않는다. HDR 그림은 sRGB 로 옮겨 준다. 사진이 온전하지
+//! 않다는 칸([`Picture::camera_preview`] · [`Picture::alpha_lost`] · [`Picture::cut_short`])이 켜져 있으면 화면에도 적어야 한다.
 
 use std::path::Path;
 
 use image::metadata::Orientation;
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, ImageBuffer, RgbaImage};
 
 mod cut_short;
+mod exr;
 mod ffmpeg;
+mod light;
 mod preview;
 mod tiff;
 
@@ -29,14 +31,20 @@ pub const MAX_BYTES: usize = 1 << 30;
 pub const MAX_SIDE: u32 = 65_535;
 /// 픽셀 수 상한 — RGBA 로 1GiB. 작은 파일이 큰 크기를 적어 메모리를 채우는 것을 막는다.
 pub const MAX_PIXELS: u64 = 1 << 28;
+/// 16비트나 실수로 받는 픽셀 수의 상한 — 옮기는 동안 픽셀마다 28바이트까지 쓴다. 이보다 크면 8비트로만 받는다. 1억 200만 화소 카메라와 16384 × 8192 짜리
+/// 배경 그림까지는 든다.
+const DEEP_PIXELS: u64 = 1 << 27;
 
 /// 바로 세운 그림(회전값을 이미 적용했다 — 다시 돌리지 말 것).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,
-    /// 위 줄부터, 알파를 곱하지 않은 RGBA 8비트. 10비트 AVIF 와 RAW 도 Windows 디코더는 8비트로만 준다(실측) — 더 넓은 칸을 둘 까닭이 없다.
+    /// 위 줄부터, 알파를 곱하지 않은 RGBA 8비트.
     pub rgba: Vec<u8>,
+    /// 원본이 8비트를 넘고 디코더가 그만큼 준 그림이면, 같은 픽셀의 16비트 값(0 ~ 65535). 색은 `rgba` 와 같은 `icc` 로 읽는다.
+    /// 1억 3400만 화소를 넘는 그림에는 없다.
+    pub rgba16: Option<Vec<u16>>,
     /// 픽셀의 ICC 프로필. 없으면 sRGB 로 본다.
     pub icc: Option<Vec<u8>>,
     /// 본그림이 아니라 카메라가 파일에 넣어 둔 미리보기다 — 본그림보다 작을 수 있고, 카메라가 색과 노출을 이미 정한 그림이다.
@@ -45,29 +53,48 @@ pub struct Picture {
     pub alpha_lost: bool,
     /// RAW 파일의 뒷부분이 없다 — 그림 일부가 비거나 깨져 있을 수 있다. 확실할 때만 켠다.
     pub cut_short: bool,
+    /// HDR 그림인데 OS 가 어떤 곡선인지 말하지 않아 밝기를 짐작했다.
+    light_guessed: bool,
 }
 
 impl Picture {
     /// 저장된 방향의 그림을 세운다.
     fn upright(mut self, orientation: Orientation) -> Self {
         if orientation != Orientation::NoTransforms {
-            let stored = RgbaImage::from_raw(self.width, self.height, self.rgba).expect("rgba holds width * height pixels");
-            let mut turned = DynamicImage::ImageRgba8(stored);
+            let whole = "the pixels are width * height";
+            let mut turned = DynamicImage::ImageRgba8(RgbaImage::from_raw(self.width, self.height, self.rgba).expect(whole));
             turned.apply_orientation(orientation);
+            self.rgba16 = self.rgba16.map(|deep| {
+                let mut turned = DynamicImage::ImageRgba16(ImageBuffer::from_raw(self.width, self.height, deep).expect(whole));
+                turned.apply_orientation(orientation);
+                turned.into_rgba16().into_raw()
+            });
             (self.width, self.height) = (turned.width(), turned.height());
             self.rgba = turned.into_rgba8().into_raw();
         }
         self
     }
 
+    /// 픽셀을 16비트 값 `deep` 으로 채운다. 8비트 칸은 거기서 셈한다.
+    fn with_deep(self, deep: Vec<u16>) -> Self {
+        Self { rgba: deep.iter().map(|v| ((u32::from(*v) + 128) / 257) as u8).collect(), rgba16: Some(deep), ..self }
+    }
+
     /// 불투명하게 온 이 그림에 `also` 의 투명을 입힌다. 색과 방향은 그대로 둔다. 다른 그림이거나 거기에도 투명이 없으면 그대로다.
     fn with_alpha_of(mut self, also: &Self) -> Self {
         let size = (self.width, self.height);
         if !also.alpha_lost && size == (also.width, also.height) && same_picture(size, &self.rgba, &also.rgba) {
-            self.rgba.chunks_exact_mut(4).zip(also.rgba.chunks_exact(4)).for_each(|(pixel, also)| pixel[3] = also[3]);
+            self.set_alpha(also.rgba.chunks_exact(4).map(|pixel| pixel[3]));
             self.alpha_lost = false;
         }
         self
+    }
+
+    fn set_alpha(&mut self, alpha: impl Iterator<Item = u8> + Clone) {
+        self.rgba.chunks_exact_mut(4).zip(alpha.clone()).for_each(|(pixel, alpha)| pixel[3] = alpha);
+        if let Some(deep) = &mut self.rgba16 {
+            deep.chunks_exact_mut(4).zip(alpha).for_each(|(pixel, alpha)| pixel[3] = u16::from(alpha) * 257);
+        }
     }
 }
 
@@ -86,6 +113,8 @@ pub enum Error {
     CutShort,
     /// 이 컴퓨터로는 못 연다(까닭은 로그용 영어).
     CannotOpen(String),
+    /// RAW 디코더가 있는데 이 파일은 열지 못한다(모르는 기종이거나 망가진 파일) — 이미지 확장을 받아도 열리지 않는다.
+    UnknownCamera(String),
 }
 
 impl std::fmt::Display for Error {
@@ -94,11 +123,22 @@ impl std::fmt::Display for Error {
             Self::TooLarge => f.write_str("the picture is too large"),
             Self::CutShort => f.write_str("the end of the raw file is missing"),
             Self::CannotOpen(why) => write!(f, "the operating system can't open the picture: {why}"),
+            Self::UnknownCamera(why) => write!(f, "the operating system doesn't know this camera's raw files: {why}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// 앞서 부른 디코더가 못 연 까닭을 앞에 붙인다.
+    fn after(self, first: &str) -> Self {
+        match self {
+            Self::CannotOpen(why) => Self::CannotOpen(format!("{first}; {why}")),
+            e => e,
+        }
+    }
+}
 
 /// `bytes` 를 연다. `name` 은 확장자만 쓴다 — RAW 는 대부분 TIFF 라 내용만으로는 OS 가 알아보지 못하는 것이 있다.
 /// `ffmpeg` 는 사용자가 받은 FFmpeg 실행 파일의 절대 경로다. 없으면 OS 가 여는 것만 연다.
@@ -110,30 +150,70 @@ pub fn decode(bytes: &[u8], name: &str, ffmpeg: Option<&Path>) -> Result<Picture
     let extension = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
     let raw = may_be_camera_raw(bytes);
     // 디버그 빌드에서만 있는 스위치 — 디코더가 없는 컴퓨터의 화면을 이 컴퓨터에서 본다.
-    let opened = if cfg!(debug_assertions) && std::env::var_os("OS_STILL_NO_SYSTEM").is_some() {
-        Err(Error::CannotOpen("OS_STILL_NO_SYSTEM is set".into()))
-    } else {
-        os::decode(bytes, &extension, raw)
+    let by_system = || {
+        if cfg!(debug_assertions) && std::env::var_os("OS_STILL_NO_SYSTEM").is_some() {
+            Err(Error::CannotOpen("OS_STILL_NO_SYSTEM is set".into()))
+        } else {
+            os::decode(bytes, &extension, raw)
+        }
     };
     if raw {
         let cut_short = cut_short::is_cut_short(bytes);
-        return match opened {
-            Err(Error::CannotOpen(why)) => preview::decode(bytes).ok_or(if cut_short { Error::CutShort } else { Error::CannotOpen(why) }),
+        return match by_system() {
+            Err(why @ (Error::CannotOpen(_) | Error::UnknownCamera(_))) => {
+                preview::decode(bytes).ok_or(if cut_short { Error::CutShort } else { why })
+            }
             opened => opened,
         }
         .map(|picture| Picture { cut_short, ..picture });
     }
+    let by_ffmpeg = |ffmpeg| ffmpeg::decode(ffmpeg, bytes, false);
+    // OpenEXR 은 FFmpeg 가 먼저다 — Windows 에는 여는 디코더가 없고, macOS 의 것은 정수로 받으면 흰색보다 밝은 곳이 잘린다.
+    if is_exr(bytes) {
+        return match ffmpeg.map(by_ffmpeg) {
+            Some(Err(Error::CannotOpen(why))) => by_system().map_err(|e| e.after(&why)),
+            Some(done) => done,
+            None => by_system(),
+        };
+    }
     // HEIF · AVIF 에서는 미리보기를 찾지 않는다 — EXIF 에 든 손톱만 한 그림을 사진이라고 돌려주게 된다.
-    match (opened, ffmpeg) {
-        (Err(Error::CannotOpen(why)), Some(ffmpeg)) => ffmpeg::decode(ffmpeg, bytes).map_err(|e| match e {
-            Error::CannotOpen(also) => Error::CannotOpen(format!("{why}; {also}")),
-            e => e,
+    match (by_system(), ffmpeg) {
+        (Err(Error::CannotOpen(why)), Some(ffmpeg)) => by_ffmpeg(ffmpeg).map_err(|e| e.after(&why)),
+        // Windows 는 곡선을 말하지 않고, 색을 나누지 않고 담은 HDR 그림은 틀린 색으로 준다(실측). FFmpeg 는 둘 다 안다.
+        (Ok(picture), Some(ffmpeg)) if picture.light_guessed => Ok(match by_ffmpeg(ffmpeg) {
+            Ok(exact) if (exact.width, exact.height) == (picture.width, picture.height) => {
+                if exact.alpha_lost {
+                    exact.with_alpha_of(&picture)
+                } else {
+                    exact
+                }
+            }
+            _ => picture,
         }),
-        (Ok(picture), Some(ffmpeg)) if picture.alpha_lost => Ok(match ffmpeg::decode(ffmpeg, bytes) {
+        (Ok(picture), Some(ffmpeg)) if picture.alpha_lost => Ok(match by_ffmpeg(ffmpeg) {
             Ok(also) => picture.with_alpha_of(&also),
             Err(_) => picture,
         }),
         (opened, _) => opened,
+    }
+}
+
+/// [`decode`] 가 8비트로 준 `picture` 의 16비트 값을 `ffmpeg` 에게 받는다 — Windows 의 디코더는 HDR 이 아니면 10 · 12비트 AVIF · HEIC 도 8비트로만
+/// 준다(실측). 8비트로 충분한 편집기는 부르지 않는다. `bytes` 가 8비트 그림이거나 FFmpeg 가 다른 그림을 주면 `picture` 그대로다.
+pub fn deepen(picture: Picture, bytes: &[u8], ffmpeg: &Path) -> Picture {
+    let size = (picture.width, picture.height);
+    if picture.rgba16.is_some() || may_be_camera_raw(bytes) {
+        return picture;
+    }
+    match ffmpeg::decode(ffmpeg, bytes, true) {
+        Ok(deep) if size == (deep.width, deep.height) && same_picture(size, &deep.rgba, &picture.rgba) => {
+            if deep.alpha_lost {
+                deep.with_alpha_of(&picture)
+            } else {
+                deep
+            }
+        }
+        _ => picture,
     }
 }
 
@@ -151,7 +231,16 @@ fn names(bytes: &[u8], names: &[&[u8]]) -> bool {
 /// HEIF · AVIF · JPEG XL · OpenEXR 이 아니면 카메라 RAW 로 본다. RAW 앞머리는 제조사마다 달라 다 적을 수 없고, 어떤 형식인지는 부르는 쪽이 이미 가렸다.
 fn may_be_camera_raw(bytes: &[u8]) -> bool {
     let iso_picture = bytes.get(4..8) == Some(b"ftyp") && bytes.get(8..12) != Some(b"crx ");
-    !(iso_picture || bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL ") || bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]))
+    !(iso_picture || is_jxl(bytes) || is_exr(bytes))
+}
+
+/// JPEG XL 의 두 앞머리 — 그림만 담은 것과 상자에 담은 것.
+fn is_jxl(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
+}
+
+fn is_exr(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01])
 }
 
 /// 픽셀을 풀기 전에 부른다.

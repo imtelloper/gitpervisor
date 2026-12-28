@@ -32,7 +32,7 @@ function checkTranslations(src) {
     "This Mac can't open this photo. Convert it to PNG or JPEG.",
     "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.",
     "The end of this camera raw file is missing, so it can't be opened. Copy it from the camera or memory card again.",
-    "Choose a PNG, JPEG, HEIC, AVIF or camera raw image. A PNG or JPEG can be up to 4 MiB. Transparency is preserved.",
+    "Choose a PNG, JPEG, HEIC, AVIF, JPEG XL, OpenEXR or camera raw image. A PNG or JPEG can be up to 4 MiB. Transparency is preserved.",
     "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.",
     "This photo is too large to open."];
   const missing = changed.filter((s) => !known.has(s));

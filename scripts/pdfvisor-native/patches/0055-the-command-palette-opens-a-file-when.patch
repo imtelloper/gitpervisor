@@ -1,0 +1,74 @@
+Pdfvisor patch 0055 — the command palette opens a file when no document is open
+
+Base: v0.23.2 + 0001-0054.
+
+With no document open and no command found, "No matching commands" lay over the key hint below it, as the list is too low
+for it. The palette now ends with a row that opens a file, as it ends with one that searches the document when there is
+one (0041), so it is never empty. One new text.
+
+- crates/ui-egui/src/chrome/mode_bar.rs, tests/it/pickers.rs; i18n/locales/ko/pdfcraft.tsv
+
+diff --git a/crates/ui-egui/src/chrome/mode_bar.rs b/crates/ui-egui/src/chrome/mode_bar.rs
+index ab6674323..6e61b896d 100644
+--- a/crates/ui-egui/src/chrome/mode_bar.rs
++++ b/crates/ui-egui/src/chrome/mode_bar.rs
+@@ -102,13 +102,15 @@ pub(super) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+         let entries = palette_entries(app, &ctx);
+         let mut palette = CommandPalette::new(tl!("Find tools and commands"), &entries, Bind::bound(&mut app.palette_open));
+         // A list of nothing is too low for the words that say so, which land on the key hint below it.
+-        if app.active.is_some() {
+-            palette = palette.fallback(craft_i18n::WordTemplate::new(tl!("Find “{text}” in the document")));
+-        }
+-        if let Some(text) = palette.show(ui).fallback
+-            && let Err(why) = app.set_option(&ctx, "find", &text)
+-        {
+-            log::warn!("find from the command palette: {why}");
++        let document = app.active.is_some();
++        let last = if document { tl!("Find “{text}” in the document") } else { tl!("No such command? Open a file…") };
++        palette = palette.fallback(craft_i18n::WordTemplate::new(last));
++        if let Some(text) = palette.show(ui).fallback {
++            if !document {
++                app.open_dialog();
++            } else if let Err(why) = app.set_option(&ctx, "find", &text) {
++                log::warn!("find from the command palette: {why}");
++            }
+         }
+     }
+ }
+diff --git a/crates/ui-egui/tests/it/pickers.rs b/crates/ui-egui/tests/it/pickers.rs
+index 00938b983..be27b4c3b 100644
+--- a/crates/ui-egui/tests/it/pickers.rs
++++ b/crates/ui-egui/tests/it/pickers.rs
+@@ -186,6 +186,20 @@ fn file_open_returns_at_once_and_opens_the_pick_when_preparation_finishes() {
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+ 
++/// Pdfvisor: with no document open, the command palette ends with a row that opens a file, so it is never empty.
++#[test]
++fn the_command_palette_opens_a_file_with_no_document_open() {
++    let mut h = harness(&[]);
++    h.state_mut().palette_open = true;
++    crate::support::settle(&mut h);
++    h.event(egui::Event::Text("no command is called this".into()));
++    crate::support::settle(&mut h);
++    h.get_by_label("No such command? Open a file…").click();
++    crate::support::settle(&mut h);
++    assert!(!h.state().palette_open);
++    assert!(matches!(h.files.requests().first().map(|r| r.kind), Some(PickKind::Open | PickKind::OpenMany)));
++}
++
+ #[test]
+ fn insert_from_file_uses_the_pick_on_the_next_frame() {
+     let dir = scratch("insert");
+diff --git a/i18n/locales/ko/pdfcraft.tsv b/i18n/locales/ko/pdfcraft.tsv
+index 837124fc1..6a287dddf 100644
+--- a/i18n/locales/ko/pdfcraft.tsv
++++ b/i18n/locales/ko/pdfcraft.tsv
+@@ -1745,6 +1745,7 @@ calendar weekday	Mo	월
+ 	No signing certificate was found on this device. Is it connected?	이 장치에서 서명 인증서를 찾지 못했습니다. 연결되어 있나요?
+ 	No status has been set.	상태가 설정되지 않았습니다.
+ 	no such document	해당 문서 없음
++	No such command? Open a file…	찾는 명령이 없나요? 파일 열기…
+ 	No suggestions	제안 없음
+ 	no summary	요약 없음
+ 	No tools are shown. Choose them in Preferences.	표시된 도구가 없습니다. 환경설정에서 선택하세요.

@@ -1,0 +1,244 @@
+Pdfvisor patch 0050 — the label cell of a scanned table is not a place to write
+
+Base: v0.23.2 + 0001-0049.
+
+Detecting the fields of a scan made one of the blank a label leaves in its own cell when that was wide or high enough,
+beside the one in the empty cell the label is for. A cell with words in it now has none when an empty cell that is wide
+enough stands beside it, or a row of them or a tall one under it. A box to write in with its label in the corner, as
+official forms have them, keeps its field, and so does one whose neighbour goes on with the answer. On a page scanned a
+little askew the lines that run into an empty cell no longer pass for words.
+
+On 108 made-up scans with 1586 places to write, all found before and after, the fields too many went from 522 to 19. On
+10 forms of US authorities (41 pages, 1088 fields) two changed places, both the blank of a heading.
+
+- crates/forms/src/detect/raster.rs: `labels_another`, `writing_area`
+
+diff --git a/crates/forms/src/detect/raster.rs b/crates/forms/src/detect/raster.rs
+index d54e36e5c..291810447 100644
+--- a/crates/forms/src/detect/raster.rs
++++ b/crates/forms/src/detect/raster.rs
+@@ -8,7 +8,8 @@
+ //!   short gaps (noise, a faint print) bridged.
+ //! - A box is a patch of paper that the lines enclose and that is close to a rectangle. Its
+ //!   writing area is the whole box when it is empty, or else the largest band of empty rows or
+-//!   columns in it (many official forms print a small label in the corner of each box).
++//!   columns in it (many official forms print a small label in the corner of each box). The blank
++//!   beside the words of a table's label cell is none, when the cell to write in is next to it.
+ //! - The remaining horizontal lines, the ones that are not the edge of a box, are rules.
+ //!
+ //! Everything is bounded: pictures larger than [`MAX_PIXELS`] are refused (the caller renders
+@@ -222,11 +223,21 @@ fn dilate(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
+     out
+ }
+ 
++/// A rectangular patch of paper that lines enclose, in pixels.
++struct Cell {
++    /// [x0, y0, x1, y1) with y down.
++    rect: [usize; 4],
++    /// There is no print in it.
++    empty: bool,
++    /// Where to write in it.
++    area: Option<[usize; 4]>,
++}
++
+ /// Where to write in the rectangular patches of paper that `lines` enclose (none that touch
+ /// the picture's edge), in pixels: [x0, y0, x1, y1) with y down.
+ fn enclosed(lines: &[bool], ink: &[bool], w: usize, h: usize, px_per_pt: f64) -> Vec<[usize; 4]> {
+     let mut label = vec![0u32; w * h];
+-    let mut out = Vec::new();
++    let mut cells: Vec<Cell> = Vec::new();
+     let mut stack: Vec<usize> = Vec::new();
+     let mut next: u32 = 0;
+     let max_h = (MAX_BOX_HEIGHT * px_per_pt) as usize;
+@@ -275,20 +286,49 @@ fn enclosed(lines: &[bool], ink: &[bool], w: usize, h: usize, px_per_pt: f64) ->
+         }
+         let (bw, bh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+         let min = (MIN_LINE * px_per_pt) as usize;
+-        if border || bw < min || bh < min || bh > max_h || (count as f64) < RECTANGULAR * (bw * bh) as f64 {
++        if border || bw < min || bh < min || (count as f64) < RECTANGULAR * (bw * bh) as f64 {
+             continue;
+         }
+-        if let Some(area) = writing_area(&label, ink, [w, h], [x0, y0, x1, y1], next, px_per_pt) {
+-            out.push(area);
++        let rect = [x0, y0, x1, y1];
++        let (empty, area) = writing_area(&label, ink, [w, h], rect, next, px_per_pt);
++        let area = area.filter(|_| bh <= max_h);
++        if empty || area.is_some() {
++            cells.push(Cell { rect, empty, area });
+         }
+-        if out.len() >= MAX_SHAPES {
++        if cells.len() >= MAX_SHAPES {
+             break;
+         }
+     }
+-    out
++    cells.iter().filter(|cell| !labels_another(cell, &cells, px_per_pt)).filter_map(|cell| cell.area).collect()
++}
++
++/// Whether the words in `cell` are the label of an empty cell beside or below it, as in a table, and the blank around them
++/// is only what they leave of their own cell.
++fn labels_another(cell: &Cell, cells: &[Cell], px_per_pt: f64) -> bool {
++    let Some(area) = cell.area.filter(|_| !cell.empty) else { return false };
++    let near = |a: usize, b: usize, pt: f64| a.abs_diff(b) as f64 <= pt * px_per_pt;
++    // How far apart the cells on both sides of a line are at most: a thick or a double one.
++    let line = 6.0;
++    let [x0, y0, x1, y1] = cell.rect;
++    let (width, height) = (x1 - x0, y1 - y0);
++    // Words in the top corner over a blank band: a box to write in with its label inside, as official forms have them, but
++    // for a narrow one beside a much wider empty cell.
++    let corner = area[1] > y0 && area[3] >= y1 && (area[1] - y0) * 2 < height;
++    let wide = if corner { width * 3 / 2 } else { (area[2] - area[0]) * 2 / 3 };
++    let empty = || cells.iter().filter(|other| other.empty).map(|other| other.rect);
++    let beside = |[a0, b0, a1, b1]: [usize; 4]| {
++        let shared = b1.min(y1).saturating_sub(b0.max(y0));
++        near(a0, x1, line) && a1 - a0 >= wide && shared * 2 >= b1 - b0 && (b1 - b0) as f64 >= 8.0 * px_per_pt
++    };
++    // The cell under a column's heading: one of a row, or a tall one. Another line as wide goes on with this one.
++    let below = |[a0, b0, a1, b1]: [usize; 4]| {
++        let in_a_row = |[c0, d0, c1, d1]: [usize; 4]| (near(c0, a1, line) || near(c1, a0, line)) && near(d0, b0, 3.0) && near(d1, b1, 3.0);
++        !corner && near(b0, y1, line) && near(a0, x0, 3.0) && near(a1, x1, 3.0) && ((b1 - b0) * 2 >= height * 3 || empty().any(in_a_row))
++    };
++    empty().any(|other| beside(other) || below(other))
+ }
+ 
+-/// Where to write in the region `id` with bounding rectangle `rect`, in pixels: all of it when it is empty,
++/// Whether the region `id` with bounding rectangle `rect` is empty, and where to write in it, in pixels: all of it when it is,
+ /// else the largest band of empty rows big enough for a line of handwriting (below or above a
+ /// label), else the largest such band of columns (beside one). A small square (a check box)
+ /// with ink in it is already ticked or is a letter, not a blank. Ink counts anywhere in the
+@@ -297,7 +337,7 @@ fn enclosed(lines: &[bool], ink: &[bool], w: usize, h: usize, px_per_pt: f64) ->
+ /// A side of the area that is a side of the region reaches out to the middle of the line around
+ /// it (the region stops short of it by the dilation and half a line); a side that faces a label
+ /// keeps a point away from it.
+-fn writing_area(label: &[u32], ink: &[bool], [w, h]: [usize; 2], rect: [usize; 4], id: u32, px_per_pt: f64) -> Option<[usize; 4]> {
++fn writing_area(label: &[u32], ink: &[bool], [w, h]: [usize; 2], rect: [usize; 4], id: u32, px_per_pt: f64) -> (bool, Option<[usize; 4]>) {
+     let [x0, y0, x1, y1] = rect;
+     let px = |pt: f64| (pt * px_per_pt).round().max(1.0) as usize;
+     let (pad, gap) = (1 + px(0.5), px(1.0));
+@@ -311,6 +351,8 @@ fn writing_area(label: &[u32], ink: &[bool], [w, h]: [usize; 2], rect: [usize; 4
+     let (bw, bh) = (x1 - x0, y1 - y0);
+     let mut rows = vec![0usize; bh];
+     let mut cols = vec![0usize; bw];
++    // The ink that is on no line.
++    let mut print = vec![0usize; bh];
+     for y in y0..y1 {
+         for x in x0..x1 {
+             let i = y * w + x;
+@@ -322,16 +364,21 @@ fn writing_area(label: &[u32], ink: &[bool], [w, h]: [usize; 2], rect: [usize; 4
+                 if let Some(c) = cols.get_mut(x - x0) {
+                     *c += 1;
+                 }
++                if label.get(i) == Some(&id)
++                    && let Some(p) = print.get_mut(y - y0)
++                {
++                    *p += 1;
++                }
+             }
+         }
+     }
+     // A few specks per row are noise, not print.
+     let (row_noise, col_noise) = ((bw / 200).max(1), (bh / 200).max(1));
+     if rows.iter().all(|n| *n <= row_noise) {
+-        return place(rect);
++        return (true, place(rect));
+     }
+     if bw as f64 <= 24.0 * px_per_pt && bh as f64 <= 24.0 * px_per_pt {
+-        return None;
++        return (false, None);
+     }
+     let longest = |counts: &[usize], allowed: usize| {
+         let (mut best, mut start) = ((0, 0), None);
+@@ -355,7 +402,9 @@ fn writing_area(label: &[u32], ink: &[bool], [w, h]: [usize; 2], rect: [usize; 4
+     let wide = |n: usize| n as f64 >= 40.0 * px_per_pt;
+     let band = (tall(r1 - r0) && wide(bw)).then_some([x0, y0 + r0, x1, y0 + r1]);
+     let column = (wide(c1 - c0) && tall(bh)).then_some([x0 + c0, y0, x0 + c1, y1]);
+-    band.or(column).and_then(place)
++    // On a page scanned a little askew the lines around an empty cell run into its rectangle.
++    let askew = (r1 - r0) * 2 >= bh && print.iter().all(|n| *n <= row_noise);
++    (askew, band.or(column).and_then(place))
+ }
+ 
+ /// A connected piece of a line mask.
+@@ -453,6 +502,14 @@ mod tests {
+                 self.fill(x + i * 12 + 4, y + 6, x + i * 12 + 9, y + 8, 30);
+             }
+         }
++        /// The page as a scanner takes it up a little askew: a pixel lower every 60 across.
++        fn askew(&mut self) {
++            let straight = self.px.clone();
++            for (i, px) in self.px.chunks_exact_mut(4).enumerate() {
++                let from = (i / self.w).checked_sub(i % self.w / 60).map(|y| (y * self.w + i % self.w) * 4);
++                px.copy_from_slice(from.and_then(|f| straight.get(f..f + 4)).unwrap_or(&[255; 4]));
++            }
++        }
+         fn shapes(&self) -> Shapes {
+             shapes(&self.px, self.w as u32, self.h as u32, S)
+         }
+@@ -494,6 +551,67 @@ mod tests {
+         assert!(s.boxes.iter().any(|b| near(*b, pt(400, [20, 300, 40, 320]), 1.5)), "{s:?}");
+     }
+ 
++    /// The blank beside or around the words of a table's label cell is not a second place to write.
++    #[test]
++    fn a_label_cell_next_to_an_empty_one_is_not_a_place_to_write() {
++        let boxes = |draw: &dyn Fn(&mut Page)| {
++            let mut p = Page::new(1000, 400);
++            draw(&mut p);
++            let mut boxes = p.shapes().boxes;
++            boxes.sort_by(|a, b| a[0].total_cmp(&b[0]));
++            boxes
++        };
++        // Two rows of a label at the left of a wide cell, or in the middle of a tall one, and an empty cell; twice across,
++        // and scanned askew.
++        for (height, at, askew) in [(50, [10, 18], false), (90, [100, 38], false), (50, [10, 18], true)] {
++            let table = boxes(&|p| {
++                for x in [20, 460] {
++                    for y in [40, 40 + height - 2] {
++                        p.frame(x, y, x + 202, y + height, 2);
++                        p.frame(x + 200, y, x + 440, y + height, 2);
++                        p.word(x + at[0], y + at[1], 3);
++                    }
++                }
++                if askew {
++                    p.askew();
++                }
++            });
++            assert_eq!(table.len(), 4, "{table:?}");
++            assert!(table.iter().all(|b| (b[2] - b[0] - 119.0).abs() < 2.0), "the empty cells: {table:?}");
++        }
++        // Headings over a row of empty cells, and one over a tall cell.
++        let row = |p: &mut Page, y: usize, height: usize, words: bool| {
++            for x in [20, 320, 620] {
++                p.frame(x, y, x + 302, y + height, 2);
++                words.then(|| p.word(x + 10, y + 16, 4));
++            }
++        };
++        let headed = boxes(&|p| {
++            row(p, 40, 50, true);
++            row(p, 88, 50, false);
++        });
++        assert_eq!(headed.len(), 3, "{headed:?}");
++        assert!(headed.iter().all(|b| b[3] <= (400.0 - 86.0) / S), "{headed:?}");
++        let tall = boxes(&|p| {
++            p.frame(20, 40, 500, 90, 2);
++            p.word(30, 56, 4);
++            p.frame(20, 88, 500, 260, 2);
++        });
++        assert_eq!(tall.len(), 1, "{tall:?}");
++        // Boxes with their label inside, in the corner or before the blank, are written in: next to each other, next to an
++        // empty one, and over a second line for the same answer.
++        let labelled = boxes(&|p| {
++            for (x, words) in [(20, 3), (320, 4), (620, 0)] {
++                p.frame(x, 40, x + 302, 120, 2);
++                p.word(x + 8, 46, words);
++            }
++            p.frame(20, 200, 500, 250, 2);
++            p.word(30, 216, 4);
++            p.frame(20, 248, 500, 298, 2);
++        });
++        assert_eq!(labelled.len(), 5, "{labelled:?}");
++    }
++
+     #[test]
+     fn text_and_a_frame_around_the_page_are_not_shapes() {
+         let mut p = Page::new(400, 300);

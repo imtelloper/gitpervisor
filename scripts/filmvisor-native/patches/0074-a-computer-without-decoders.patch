@@ -1,0 +1,44 @@
+Filmvisor patch 0074 — a computer without decoders.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+H.264, HEVC, VP9, AV1 and AAC come in through the FFmpeg of the user where the system has no decoder for them, as on a Linux
+without VA-API or NVIDIA. That works already, as what a file lacks is found by decoding a picture of it, but nothing tested it and
+the notes said otherwise. With `FILMVISOR_NO_SYSTEM_DECODERS` set a debug build has none of the decoders of the system; the tests
+register none.
+
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index 1929bd9..9e1842f 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -266,7 +266,7 @@ fn register_aac() {
+             log::warn!("looking for the system's AAC codecs panicked; going on without AAC");
+             return;
+         };
+-        if decodes {
++        if decodes && !without_decoders() {
+             filmcraft_codecs::register_aac_decoder(aac::aac_decoder_factory);
+         }
+         if encodes {
+@@ -276,6 +276,13 @@ fn register_aac() {
+     });
+ }
+ 
++/// Whether a debug build is to be as it is on a computer that decodes neither video nor AAC, a Linux without a driver for one:
++/// `FILMVISOR_NO_SYSTEM_DECODERS` is set.
++#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
++fn without_decoders() -> bool {
++    cfg!(debug_assertions) && std::env::var_os("FILMVISOR_NO_SYSTEM_DECODERS").is_some()
++}
++
+ /// What the video decoder factories return: `None` for a codec that is not theirs.
+ type FactoryAnswer = Option<filmcraft_codecs::Result<Box<dyn VideoDecoder>>>;
+ 
+@@ -293,6 +300,9 @@ pub fn stream_info(entry: &SampleEntry) -> Option<filmcraft_codecs::Result<Strea
+ #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+ fn open(entry: &SampleEntry, make: MakeDecoder) -> Option<Result<RestartingDecoder, String>> {
+     let info = stream_info(entry)?.map_err(restarting::reason);
++    if without_decoders() {
++        return Some(Err("FILMVISOR_NO_SYSTEM_DECODERS is set".into()));
++    }
+     Some(info.and_then(|info| Ok(RestartingDecoder::new(make(info.clone(), false)?, entry.clone(), info, make))))
+ }
+ 

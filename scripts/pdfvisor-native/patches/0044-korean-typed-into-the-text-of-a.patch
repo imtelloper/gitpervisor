@@ -1,0 +1,1082 @@
+Pdfvisor patch 0044 — Korean typed into the text of a page is a font, not outlines
+
+Base: v0.23.2 + 0001-0043.
+
+Changing text a page already has wrote Hangul and Hanja as Type 3 outlines, unlike every other place. They are written
+as a subset of the installed font now, emoji as one of theirs. The font program is stored once for the same characters,
+however many edits use it, and an edit that leaves a font unused takes it out. A paragraph with a sequence that is
+shaped as a whole (old Hangul, a flag) keeps it together; in turned text, or in another font family, old Hangul is
+refused, as its letters would come apart.
+
+A subset has no space, so an edit of text written in one moves over it. MuPDF copied what follows such a move inside
+one ActualText span twice: each word has a span of its own now, with the spaces after it.
+
+The editor over a paragraph in an embedded font drew Hangul as boxes until it was on the page (before this patch too):
+the family of such a font has the app's own faces behind it, and not the installed ones. What it lacks is laid out in
+the interface's font. So is what a subset of ours has, which is that font's.
+
+- crates/edit/src/text/fallback.rs, rewrite.rs, blocks.rs; src/text_regions/styled.rs
+- crates/edit/src/text/editor.rs; crates/ui-egui/src/tools/edit_text_ui/layout.rs (`runs_lacked`)
+- crates/fonts/src/shaped_text.rs (`shaped_together`, `ShapedFonts::shown`), shaping.rs (`face_char`)
+- docs/editing-existing-text.md
+
+diff --git a/crates/edit/src/tests.rs b/crates/edit/src/tests.rs
+index 547dca1f9..ce08d490a 100644
+--- a/crates/edit/src/tests.rs
++++ b/crates/edit/src/tests.rs
+@@ -2695,10 +2695,11 @@ fn rewriting_japanese_twice_keeps_only_the_fallback_fonts_it_shows() {
+         eprintln!("built without a craft-fonts Japanese face: the Type 3 path is checked with CRAFT_FONTS_DIR");
+         return;
+     }
+-    let first: Vec<_> = fallback_fonts(&doc).into_iter().map(|(_, f)| f).collect();
+-    text::rewrite_block(&mut doc, 0, 0, Some("別の文章です"), &text::BlockStyle::default()).unwrap();
++    let first: Vec<_> = fonts_named(&doc, b"PC").into_iter().map(|(_, f)| f).collect();
++    // No character of the first: the Korean font's subset, where that drew it, would show it still.
++    text::rewrite_block(&mut doc, 0, 0, Some("ほかです"), &text::BlockStyle::default()).unwrap();
+     let doc = reopen(&doc);
+-    let after = fallback_fonts(&doc);
++    let after = fonts_named(&doc, b"PC");
+     assert!(!after.is_empty());
+     assert!(after.iter().all(|(_, f)| !first.contains(f)), "the first rewrite's fonts are gone");
+     let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+@@ -2707,6 +2708,11 @@ fn rewriting_japanese_twice_keeps_only_the_fallback_fonts_it_shows() {
+ 
+ /// The page's Type 3 fallback fonts (`PCJp`, `PCJp1`, ...) by resource name.
+ fn fallback_fonts(doc: &Document) -> Vec<(Vec<u8>, Dict)> {
++    fonts_named(doc, b"PCJp")
++}
++
++/// The page's fonts whose resource names start with `prefix`.
++fn fonts_named(doc: &Document, prefix: &[u8]) -> Vec<(Vec<u8>, Dict)> {
+     let p = pdfcraft_model::pages(doc).swap_remove(0);
+     let res = doc.resolve(p.dict.get(b"Resources").unwrap());
+     let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap());
+@@ -2714,7 +2720,7 @@ fn fallback_fonts(doc: &Document) -> Vec<(Vec<u8>, Dict)> {
+         .as_dict()
+         .unwrap()
+         .iter()
+-        .filter(|(name, _)| name.starts_with(b"PCJp"))
++        .filter(|(name, _)| name.starts_with(prefix))
+         .map(|(name, font)| (name.clone(), doc.resolve(font).as_dict().unwrap().clone()))
+         .collect()
+ }
+@@ -3715,9 +3721,9 @@ fn replacing_a_mixed_font_line_again_replaces_its_sequence() {
+     let count = |content: &str, op: &str| content.split_whitespace().filter(|w| *w == op).count();
+     let mut sizes = Vec::new();
+     // Since #4514 a source-font run whose spaces the subset lacks is wrapped in a
+-    // `/Span <</ActualText …>> BDC … EMC` of its own, so the spaces read back. `spans` is how
+-    // many each edit writes: every `EMC` is a sequence's or one of those spans'.
+-    for (text, spans) in [("ab ba cab ba", 2), ("cab ab", 1), ("ab cab", 0), ("ab cab", 0), ("ab ba", 1), ("ba ab", 1)] {
++    // `/Span <</ActualText …>> BDC … EMC` of its own, one for each word, so the spaces read back.
++    // `spans` is how many each edit writes: every `EMC` is a sequence's or one of those spans'.
++    for (text, spans) in [("ab ba cab ba", 3), ("cab ab", 1), ("ab cab", 0), ("ab cab", 0), ("ab ba", 2), ("ba ab", 2)] {
+         text::replace_line(&mut doc, 0, 0, text).unwrap();
+         doc = reopen(&doc);
+         let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+@@ -3747,9 +3753,9 @@ fn replacing_a_mixed_font_line_again_replaces_its_sequence() {
+         let doc = reopen(&doc);
+         let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+         // The old sequence and the span inside it are gone; what is left is the new text's own
+-        // `/ActualText` span for the space its subset lacks (#4514).
++        // `/ActualText` spans for the space its subset lacks (#4514).
+         assert!(!content.contains("/PCEdLine") && !content.contains("/Span <<>>"), "{after}: {content}");
+-        assert_eq!((count(&content, "BMC"), count(&content, "BDC"), count(&content, "EMC")), (0, 1, 1), "{after}: {content}");
++        assert_eq!((count(&content, "BMC"), count(&content, "BDC"), count(&content, "EMC")), (0, 2, 2), "{after}: {content}");
+         let lines = text::text_lines(&doc, 0).unwrap();
+         let read: Vec<(&str, &str, f64)> = lines.iter().map(|l| (l.text.trim(), l.font.as_str(), l.size)).collect();
+         assert_eq!(read, [("ab ab", "F2", 10.0), ("ba", font, size)], "{after}: {content}");
+@@ -3783,7 +3789,9 @@ fn a_leading_space_does_not_make_a_source_font_run() {
+     let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+     text::replace_line(&mut doc, 0, 0, "ab  ba cab").unwrap();
+     let doc = reopen(&doc);
+-    assert!(flat(&doc).contains("(ab) Tj [-330] TJ [-330] TJ (ba) Tj"), "{}", flat(&doc));
++    // Each word is a span with the spaces after it: MuPDF copies what follows a move inside one twice.
++    let spans = "/Span <</ActualText (ab )>> BDC (ab) Tj [-330] TJ [-330] TJ EMC /Span <</ActualText (ba)>> BDC (ba) Tj EMC";
++    assert!(flat(&doc).contains(spans), "{}", flat(&doc));
+     // Before a substitute word, the leading spaces are the substitute's to show, all of them.
+     let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+     text::replace_line(&mut doc, 0, 0, "  cab ab").unwrap();
+@@ -8773,15 +8781,26 @@ fn text_on_the_page_is_replaced_with_korean() {
+         assert!(err.contains(pdfcraft_fonts::korean::NO_KOREAN_FONT), "{err}");
+         return;
+     }
++    // The base fonts of the subsets the content selects: none is left over, and nothing is outlined.
+     let base_fonts = |doc: &Document| -> Vec<String> {
+-        fallback_fonts(doc).iter().map(|(_, f)| pdfcraft_fonts::pdf::Metrics::from_dict(doc, f).base_font).collect()
++        let content = String::from_utf8_lossy(&page_content_bytes(doc, 0)).into_owned();
++        assert!(fallback_fonts(doc).is_empty(), "outlines, not a font");
++        let shown = |(name, f): (Vec<u8>, Dict)| {
++            assert_eq!(f.get(b"Subtype").and_then(|o| o.as_name()), Some(b"Type0".as_slice()));
++            assert!(content.contains(&format!("/{} ", String::from_utf8_lossy(&name))), "{content}");
++            pdfcraft_fonts::pdf::Metrics::from_dict(doc, &f).base_font
++        };
++        fonts_named(doc, b"PCKo").into_iter().map(shown).collect()
+     };
+     let whole = "안녕하세요, 世界! Hello 123";
+     text::replace_line(&mut doc, 0, 0, whole).unwrap();
+     let mut doc = reopen(&doc);
+     assert_eq!(text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), [whole]);
+-    text::replace_line(&mut doc, 0, 0, "다시 고친 글").unwrap();
+-    assert_eq!(text::text_lines(&reopen(&doc), 0).unwrap()[0].text, "다시 고친 글");
++    assert_eq!(base_fonts(&doc).len(), 1);
++    text::replace_line(&mut doc, 0, 0, "다시 고친 글 😀").unwrap();
++    let doc = reopen(&doc);
++    assert_eq!(text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["다시 고친 글 😀"]);
++    assert!(base_fonts(&doc).iter().any(|n| n.contains("Emoji")), "{:?}", base_fonts(&doc));
+     // A paragraph, bold.
+     let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Original) Tj ET");
+     let bold = text::BlockStyle { family: Some((added::Family::Helvetica, true, false)), width: Some(90.0), ..Default::default() };
+@@ -8792,7 +8811,7 @@ fn text_on_the_page_is_replaced_with_korean() {
+     assert_eq!((blocks.len(), blocks[0].text.as_str()), (1, paragraph));
+     assert!(blocks[0].lines.len() > 1, "wrapped");
+     if pdfcraft_fonts::korean::korean_bold_font().is_some() {
+-        assert!(base_fonts(&doc).iter().all(|n| n.ends_with("-Bold")), "{:?}", base_fonts(&doc));
++        assert!(!base_fonts(&doc).is_empty() && base_fonts(&doc).iter().all(|n| n.ends_with("-Bold")), "{:?}", base_fonts(&doc));
+     }
+     // Typed as the letters of its syllables, as macOS names files: 한글 파일, with 파일 in red.
+     let apart = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF} \u{1111}\u{1161}\u{110B}\u{1175}\u{11AF}";
+@@ -8819,6 +8838,82 @@ fn text_on_the_page_is_replaced_with_korean() {
+     assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), before);
+ }
+ 
++/// Pdfvisor: characters drawn together stay together in text already on a page, beside text that
++/// keeps its own font: the letters of old Hangul are a syllable, an emoji sequence its picture. They
++/// read back as typed, more is typed after them, and paragraphs with the same characters show one
++/// copy of each font.
++#[test]
++fn old_hangul_and_emoji_are_written_into_page_text() {
++    let page = "BT /F1 12 Tf 72 700 Td (First) Tj ET BT /F1 12 Tf 72 500 Td (Second) Tj ET";
++    let old = if pdfcraft_fonts::korean::korean_fallback('\u{119E}') { " 나\u{302E}랏말\u{110A}\u{119E}미" } else { "" };
++    let korean = if pdfcraft_fonts::korean::korean_font().is_some() { "계약서 " } else { "" };
++    let typed = format!("Paid {korean}😀🇰🇷 ❤\u{FE0F} 1\u{FE0F}\u{20E3}{old} on time");
++    let mut doc = text_page(page);
++    for block in 0..2 {
++        text::rewrite_block(&mut doc, 0, block, Some(&typed), &text::BlockStyle::default()).unwrap();
++    }
++    let programs = |doc: &Document| -> (usize, usize) {
++        let fonts = fonts_named(doc, b"PCKo");
++        let program = |f: &Dict| {
++            let below = doc.resolve(f.get(b"DescendantFonts").unwrap()).as_array().unwrap()[0].clone();
++            let descriptor = doc.dict(doc.dict(&below).unwrap().get(b"FontDescriptor").unwrap()).unwrap();
++            let Some(Object::Ref(program)) = descriptor.get(b"FontFile2") else { panic!("no font program: {descriptor:?}") };
++            *program
++        };
++        let of = |emoji: bool| {
++            let all = fonts.iter().filter(|(_, f)| pdfcraft_fonts::pdf::Metrics::from_dict(doc, f).base_font.contains("Emoji") == emoji);
++            all.map(|(_, f)| program(f)).collect::<std::collections::HashSet<_>>().len()
++        };
++        (of(true), of(false))
++    };
++    let mut doc = reopen(&doc);
++    let read = |doc: &Document| text::text_blocks(doc, 0).unwrap().into_iter().map(|b| b.text).collect::<Vec<_>>();
++    assert_eq!(read(&doc), [typed.clone(), typed.clone()]);
++    assert_eq!(programs(&doc), (1, usize::from(!korean.is_empty())), "two paragraphs, one copy of each font");
++    assert!(fallback_fonts(&doc).is_empty(), "outlines, not a font");
++    let offered = text::text_editor_fonts(&doc, 0).unwrap();
++    assert!(offered.iter().all(|f| !f.resource.starts_with("PCKo")), "the editor draws them with the interface's own");
++    let lines = text::text_lines(&doc, 0).unwrap();
++    let kept = lines.iter().filter(|l| l.base_font == "Helvetica").map(|l| l.text.trim()).collect::<Vec<_>>();
++    assert!(kept.contains(&"Paid") && kept.iter().any(|t| t.ends_with("on time")), "the rest keeps its font: {kept:?}");
++    // The letters of a syllable are drawn over one another, so it is about as wide as one of today's.
++    if !old.is_empty() {
++        let width = |text: &str| {
++            let mut doc = text_page(page);
++            text::rewrite_block(&mut doc, 0, 0, Some(text), &text::BlockStyle::default()).unwrap();
++            let line = &text::text_lines(&doc, 0).unwrap()[0];
++            line.rect[2] - line.rect[0]
++        };
++        assert!(width("\u{1112}\u{119E}\u{11AB}") < width("한") * 1.5);
++        // Turned text is written a character at a time, which would take the syllable apart.
++        let mut turned = text_page("BT /F1 12 Tf 0 1 -1 0 72 400 Tm (Turned) Tj ET");
++        let before = write_incremental(&turned, &SaveOptions::default()).unwrap();
++        let err = text::rewrite_block(&mut turned, 0, 0, Some(old), &text::BlockStyle::default()).unwrap_err().to_string();
++        assert!(err.contains("old Hangul"), "{err}");
++        assert_eq!(write_incremental(&turned, &SaveOptions::default()).unwrap(), before);
++    }
++    // More is typed after it.
++    let more = format!("{typed} 😄");
++    text::rewrite_block(&mut doc, 0, 0, Some(&more), &text::BlockStyle::default()).unwrap();
++    assert_eq!(read(&reopen(&doc)), [more, typed]);
++}
++
++/// Pdfvisor: a Korean word typed over another, in a paragraph with a font of its own too, takes the
++/// place of the other's font: the fonts of every edit before would stay in the file.
++#[test]
++fn a_korean_word_typed_over_another_leaves_no_font_behind() {
++    if pdfcraft_fonts::korean::korean_font().is_none() {
++        return;
++    }
++    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Paid) Tj ET");
++    for typed in ["Paid 계약 on time", "Paid 송장 on time"] {
++        text::rewrite_block(&mut doc, 0, 0, Some(typed), &text::BlockStyle::default()).unwrap();
++        let doc = reopen(&doc);
++        assert_eq!(text::text_blocks(&doc, 0).unwrap()[0].text, typed);
++        assert_eq!(fonts_named(&doc, b"PCKo").len(), 1, "after {typed:?}");
++    }
++}
++
+ #[test]
+ fn added_thai_text_wraps_between_dictionary_words() {
+     if pdfcraft_fonts::document_thai_font().is_none() {
+diff --git a/crates/edit/src/text/blocks.rs b/crates/edit/src/text/blocks.rs
+index 9593b184c..2911429c0 100644
+--- a/crates/edit/src/text/blocks.rs
++++ b/crates/edit/src/text/blocks.rs
+@@ -561,3 +561,11 @@ pub struct RangeStyle {
+     pub char_spacing: Option<f64>,
+     pub scale: Option<f64>,
+ }
++
++impl RangeStyle {
++    /// `range` in the style it has. A paragraph with ranges is written run by run: a character one
++    /// run's font lacks takes another font without the rest of the paragraph.
++    pub fn unchanged(range: std::ops::Range<usize>) -> Self {
++        Self { range, family: None, resource: None, size: None, color: None, underline: None, char_spacing: None, scale: None }
++    }
++}
+diff --git a/crates/edit/src/text/editor.rs b/crates/edit/src/text/editor.rs
+index e6df1dbfe..59104be0f 100644
+--- a/crates/edit/src/text/editor.rs
++++ b/crates/edit/src/text/editor.rs
+@@ -1,5 +1,5 @@
+ use super::blocks::{BlockStyle, TextBlock};
+-use super::fallback::MAX_TYPE3_GLYPHS;
++use super::fallback::{MAX_TYPE3_GLYPHS, OWN_FONT_PREFIX};
+ use super::lines::{page_dict, text_lines};
+ use super::rewrite::rewrite_block_from;
+ use super::{DecodeBudget, Dict, Document, EditError, Object, TextLine, TextSession};
+@@ -37,6 +37,10 @@ pub fn text_editor_fonts(doc: &Document, page: usize) -> Result<Vec<TextEditorFo
+     let mut decode = DecodeBudget::new(2 * budget, 0);
+     let mut result = Vec::new();
+     for (name, font) in fonts.iter().take(128) {
++        // One of ours has only the characters typed, and the interface draws those with the same font.
++        if name.starts_with(OWN_FONT_PREFIX.as_bytes()) {
++            continue;
++        }
+         let Some(font) = doc.dict(font) else { continue };
+         let Some(bytes) = pdfcraft_fonts::pdf::embedded_sfnt_within(doc, &font, &mut decode) else { continue };
+         if bytes.len() > budget {
+diff --git a/crates/edit/src/text/fallback.rs b/crates/edit/src/text/fallback.rs
+index 3a2f2f87d..8221de7a0 100644
+--- a/crates/edit/src/text/fallback.rs
++++ b/crates/edit/src/text/fallback.rs
+@@ -2,6 +2,8 @@ use super::HashSet;
+ use super::interp::{Shown, Ts};
+ use super::lines::page_dict;
+ use pdfcraft_fonts::korean::{NO_KOREAN_FONT, korean_bold_font, korean_fallback, korean_font, needs_korean_font};
++use pdfcraft_fonts::shaped_text::{ShapedFonts, shaped_message, store_object};
++use pdfcraft_fonts::{ShapedCluster, ShapedScript, shaped_glyph};
+ 
+ use super::{
+     Dict, Document, EditError, EmbeddedFace, GlyphError, HashMap, Metrics, Object, Op, PdfString, Stream, TextLine, japanese_glyph_from, parse,
+@@ -47,6 +49,10 @@ const HEBREW_FONT_NAME: &str = "PCHebrew";
+ /// The `/Name` of the Type 3 fonts generated from the bundled Latin (Inter) face.
+ const LATIN_FONT_NAME: &str = "PCLatin";
+ 
++/// How the resource names of the Korean and emoji fonts a rewrite adds start. They are subsets of
++/// the fonts themselves, not outlines ([`write_own_fonts`]).
++pub(super) const OWN_FONT_PREFIX: &str = "PCKo";
++
+ /// Whether `font` is one of those generated fonts (Latin, Japanese, Hebrew or Thai): a replacement longer
+ /// than one of them is split across several, which read back as one line (see [`same_font`]).
+ pub(super) fn is_type3_fallback(font: &Dict) -> bool {
+@@ -68,7 +74,8 @@ fn fallback_names(face: &EmbeddedFace, hebrew: bool) -> (&'static str, &'static
+     }
+ }
+ 
+-/// Drops the generated fallback fonts ([`is_type3_fallback`]) that nothing on `page` shows any more.
++/// Drops the generated fallback fonts ([`is_type3_fallback`], [`write_own_fonts`]) that nothing on
++/// `page` shows any more.
+ /// Each rewrite generates its own, with the outlines of every character it draws, so without this
+ /// an earlier rewrite's fonts stay in the page's resources and the file. Only a font dictionary the
+ /// page owns is changed (a rewrite gives the page its own), and nothing is dropped unless every
+@@ -78,8 +85,8 @@ pub(super) fn drop_unused_fallback_fonts(doc: &mut Document, page: usize) {
+     let Ok(p) = page_dict(doc, page) else { return };
+     let Some(Object::Dict(mut resources)) = p.dict.get(b"Resources").cloned() else { return };
+     let Some(mut fonts) = resources.get(b"Font").and_then(|f| doc.dict(f)) else { return };
+-    let generated: Vec<Vec<u8>> =
+-        fonts.iter().filter(|(_, f)| doc.dict(f).is_some_and(|d| is_type3_fallback(&d))).map(|(name, _)| name.clone()).collect();
++    let ours = |name: &[u8], f: &Object| name.starts_with(OWN_FONT_PREFIX.as_bytes()) || doc.dict(f).is_some_and(|d| is_type3_fallback(&d));
++    let generated: Vec<Vec<u8>> = fonts.iter().filter(|(name, f)| ours(name, f)).map(|(name, _)| name.clone()).collect();
+     if generated.is_empty() {
+         return;
+     }
+@@ -96,6 +103,28 @@ pub(super) fn drop_unused_fallback_fonts(doc: &mut Document, page: usize) {
+     let _ = doc.update_dict(p.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(resources)));
+ }
+ 
++/// Adds to `dropped` the operators of `ops` that select one of our own fonts ([`write_own_fonts`])
++/// for no text but what is dropped, so that the font does not stay with the page for them.
++pub(super) fn drop_own_selections(ops: &[Op], dropped: &mut std::collections::HashSet<usize>) {
++    let (mut own, mut shown) = (Vec::new(), std::collections::HashSet::new());
++    let mut selected: Vec<Option<usize>> = vec![None];
++    for (i, op) in ops.iter().enumerate() {
++        let now = selected.last().copied().flatten();
++        match op.op.as_slice() {
++            b"q" => selected.push(now),
++            b"Q" if selected.len() > 1 => _ = selected.pop(),
++            b"Tf" => {
++                let ours = op.name(0).is_some_and(|name| name.starts_with(OWN_FONT_PREFIX.as_bytes()));
++                own.extend(ours.then_some(i));
++                selected.last_mut().into_iter().for_each(|s| *s = ours.then_some(i));
++            }
++            b"Tj" | b"TJ" | b"'" | b"\"" | b"Do" if !dropped.contains(&i) => shown.extend(now),
++            _ => {}
++        }
++    }
++    dropped.extend(own.into_iter().filter(|i| !shown.contains(i)));
++}
++
+ /// The font resource names `Tf` selects in the page's content and in the content that uses the
+ /// page's resources (see [`drop_unused_fallback_fonts`]), or `None` if any of it can't be read.
+ fn fonts_shown(doc: &Document, page: &Dict, resources: &Dict) -> Option<std::collections::HashSet<Vec<u8>>> {
+@@ -235,8 +264,9 @@ pub(crate) struct Type3Fallback {
+     pub(crate) names: Vec<String>,
+     /// Every unique character with its advance (em), in order of first appearance.
+     pub(super) widths: Vec<(char, f64)>,
+-    /// Where each character is shown: the index of its font in `names`, and its code there.
+-    pub(crate) codes: HashMap<char, (usize, u8)>,
++    /// Where each character is shown: the index of its font in `names`, and the bytes for it there
++    /// (two in a subset of an installed font).
++    pub(crate) codes: HashMap<char, (usize, Vec<u8>)>,
+ }
+ 
+ /// One glyph of a generated font: its code there, its character, its glyph procedure and advance.
+@@ -384,6 +414,35 @@ fn no_hebrew_font() -> EditError {
+     )
+ }
+ 
++/// `ch` in `face`, when that is the Korean font installed on this machine: text in it goes into the
++/// document as a subset of the font, not as outlines.
++fn own_font_glyph(face: &EmbeddedFace, ch: char) -> Option<ShapedCluster> {
++    let script = [ShapedScript::Korean, ShapedScript::KoreanBold].into_iter().find(|s| s.font().is_some_and(|f| std::ptr::eq(f, face)))?;
++    pdfcraft_fonts::face_char(script, ch).ok()
++}
++
++/// Whether `ch` is drawn with the installed Korean font or the bundled emoji one: neither the
++/// standard fonts nor any of the outline faces ([`type3_faces`]) before them has it.
++pub(crate) fn in_own_font(ch: char, family: crate::added::Family, bold: bool) -> Result<bool, EditError> {
++    if !korean_fallback(ch) {
++        return Ok(false);
++    }
++    let (faces, _) = type3_faces(ch.encode_utf8(&mut [0; 4]), family, bold)?;
++    Ok(!faces.iter().any(|f| own_font_glyph(f, ch).is_none() && japanese_glyph_from(f, ch).is_ok()))
++}
++
++/// The fonts that show `clusters`, Korean and emoji ones, as page resources: subsets of the fonts
++/// themselves. A subset the document already has, from an edit with the same characters, is shared.
++/// The document is unchanged after an error.
++pub(crate) fn write_own_fonts<'a>(
++    doc: &mut Document,
++    fonts_res: &mut Dict,
++    clusters: impl IntoIterator<Item = &'a ShapedCluster>,
++) -> Result<ShapedFonts, EditError> {
++    ShapedFonts::new(clusters, shaped_glyph, &Dict::new(), fonts_res, OWN_FONT_PREFIX, &mut |o| store_object(doc, o))
++        .map_err(|(e, c)| EditError::Invalid(shaped_message(c.script, e, &c.text)))
++}
++
+ /// The faces a Type 3 replacement may draw `text` with, best first. Text with Hebrew takes the
+ /// Hebrew face first (its Latin and digits too, so a line keeps one look), then the Japanese faces
+ /// and the bundled Latin one for anything it lacks; other text takes the Japanese faces, and the
+@@ -414,6 +473,14 @@ pub(super) fn type3_font(
+     bold: bool,
+     max_glyphs: usize,
+ ) -> Result<Type3Fallback, EditError> {
++    if let Some(ch) = text.chars().find(|c| pdfcraft_fonts::is_old_hangul(*c)) {
++        // One glyph for each character would draw the letters of a syllable side by side.
++        return Err(EditError::Invalid(format!(
++            "the letters of old Hangul ({ch}, U+{:04X}) can't be written into turned text or one line of it, nor in another font family; \
++             edit the paragraph as it is",
++            u32::from(ch)
++        )));
++    }
+     let (faces, hebrew) = type3_faces(text, family, bold)?;
+     // Each unique character once, in order of first appearance.
+     let mut chars = Vec::new();
+@@ -443,28 +510,51 @@ pub(super) fn type3_font(
+     // as it was. Each font takes the next `per_font` characters; codes restart at 1 in each.
+     let per_font = max_glyphs.clamp(1, MAX_TYPE3_GLYPHS);
+     let mut glyphs = Vec::with_capacity(chars.len());
+-    for (i, ch) in chars.into_iter().enumerate() {
+-        let drawn = if is_variation_selector(ch) {
+-            Some((SELECTOR_GLYPH_PROC.to_vec(), 0.0))
++    let mut own: Vec<(char, ShapedCluster)> = Vec::new();
++    for ch in chars {
++        let (path, width) = if is_variation_selector(ch) {
++            (SELECTOR_GLYPH_PROC.to_vec(), 0.0)
+         } else {
+             // The chosen face first, then the faces after it (Hebrew text takes a character the
+-            // Hebrew face lacks from the next face that has it, as Korean text does); a character no
+-            // face draws is reported once.
+-            let mut drawn = type3_glyph(face, ch)?;
+-            for f in others.iter().copied() {
+-                if drawn.is_some() {
++            // Hebrew face lacks from the next face that has it, as Korean text does), then the
++            // emoji face; a character no face draws is reported once.
++            let mut drawn = None;
++            let mut shaped = None;
++            for f in std::iter::once(face).chain(others.iter().copied()) {
++                shaped = own_font_glyph(f, ch);
++                if shaped.is_some() {
+                     break;
+                 }
+                 drawn = type3_glyph(f, ch)?;
++                if drawn.is_some() {
++                    break;
++                }
++            }
++            if drawn.is_none() && shaped.is_none() && korean_fallback(ch) {
++                shaped = pdfcraft_fonts::face_char(ShapedScript::Emoji, ch).ok();
++            }
++            if let Some(cluster) = shaped {
++                own.push((ch, cluster));
++                continue;
+             }
+-            drawn
++            drawn.ok_or_else(|| no_glyph_for(face, ch))?
+         };
+-        let Some((path, width)) = drawn else { return Err(no_glyph_for(face, ch)) };
+-        let code = u8::try_from((i % per_font).saturating_add(1))
++        let code = u8::try_from((glyphs.len() % per_font).saturating_add(1))
+             .map_err(|_| EditError::Invalid("replacement text has too many unique characters".into()))?;
+         glyphs.push(Type3Glyph { code, ch, path, width });
+     }
+-    Ok(write_type3_glyphs(doc, fonts_res, face, hebrew, glyphs, per_font))
++    let own_fonts = write_own_fonts(doc, fonts_res, own.iter().map(|(_, c)| c))?;
++    let mut made = write_type3_glyphs(doc, fonts_res, face, hebrew, glyphs, per_font);
++    for (ch, cluster) in own {
++        let Some((name, bytes)) = own_fonts.shown(&cluster) else { continue };
++        let font = made.names.iter().position(|n| n == name).unwrap_or_else(|| {
++            made.names.push(name.to_owned());
++            made.names.len() - 1
++        });
++        made.codes.insert(ch, (font, bytes));
++        made.widths.push((ch, cluster.advance));
++    }
++    Ok(made)
+ }
+ 
+ /// Write already validated outlines; callers can prepare every face before adding any objects.
+@@ -487,7 +577,7 @@ pub(crate) fn write_type3_glyphs(
+             break;
+         }
+         for glyph in &group {
+-            codes.insert(glyph.ch, (names.len(), glyph.code));
++            codes.insert(glyph.ch, (names.len(), vec![glyph.code]));
+             widths.push((glyph.ch, glyph.width));
+         }
+         names.push(add_type3_font(doc, fonts_res, face, hebrew, group));
+@@ -650,14 +740,14 @@ pub(crate) fn type3_font_dict(doc: &mut Document, glyphs: &[(char, Vec<u8>, f64)
+ pub(super) fn type3_encode(fallback: &Type3Fallback, text: &str) -> Option<Vec<Type3Run>> {
+     let mut runs: Vec<(usize, Vec<u8>, Option<f64>)> = Vec::new();
+     for ch in text.chars() {
+-        let (font, code) = *fallback.codes.get(&ch)?;
++        let (font, code) = fallback.codes.get(&ch)?;
+         if is_variation_selector(ch) {
+-            runs.push((font, vec![code], Some(0.0)));
++            runs.push((*font, code.clone(), Some(0.0)));
+             continue;
+         }
+         match runs.last_mut() {
+-            Some((last, bytes, None)) if *last == font => bytes.push(code),
+-            _ => runs.push((font, vec![code], None)),
++            Some((last, bytes, None)) if last == font => bytes.extend(code),
++            _ => runs.push((*font, code.clone(), None)),
+         }
+     }
+     runs.into_iter().map(|(font, bytes, spacing)| Some(Type3Run { name: fallback.names.get(font)?.clone(), bytes, spacing })).collect()
+@@ -778,22 +868,37 @@ pub(crate) fn source_show(metrics: &Metrics, text: &str, size: f64, space: f64,
+     if !adjustment.is_finite() {
+         return Err(EditError::Invalid("the source font's space advance is invalid".into()));
+     }
++    let logical = crate::bidi::to_logical(&if metrics.visual_order { crate::indic::to_logical(text) } else { text.to_owned() });
++    // One span for each word with the spaces after it, as MuPDF copies what follows a displacement
++    // inside a span twice; one for all where the text isn't drawn in the order it is read.
++    let apart = logical == text;
++    let mut parts: Vec<String> = Vec::new();
++    for piece in text.split_inclusive(' ') {
++        match parts.last_mut() {
++            Some(last) if !apart || piece == " " || last.chars().all(|c| c == ' ') => last.push_str(piece),
++            _ => parts.push(piece.to_owned()),
++        }
++    }
+     let mut out = Vec::new();
+-    for (i, word) in text.split(' ').enumerate() {
+-        if i > 0 {
+-            out.push(Op::new("TJ", vec![Object::Array(vec![pdfcraft_content::num(adjustment)])]));
++    for part in parts {
++        let copied = if apart { &part } else { &logical };
++        let mut ops = Vec::new();
++        for (i, word) in part.split(' ').enumerate() {
++            if i > 0 {
++                ops.push(Op::new("TJ", vec![Object::Array(vec![pdfcraft_content::num(adjustment)])]));
++            }
++            if !word.is_empty() {
++                let bytes = metrics.encode(word).ok_or_else(|| EditError::Invalid("the source font cannot show the replacement text".into()))?;
++                ops.push(Op::new("Tj", vec![Object::String(PdfString::literal(bytes))]));
++            }
+         }
+-        if !word.is_empty() {
+-            let bytes = metrics.encode(word).ok_or_else(|| EditError::Invalid("the source font cannot show the replacement text".into()))?;
+-            out.push(Op::new("Tj", vec![Object::String(PdfString::literal(bytes))]));
++        if ops.iter().any(|op| op.is("Tj")) {
++            let mut properties = Dict::new();
++            properties.set(b"ActualText".to_vec(), Object::String(PdfString::text(copied)));
++            ops.insert(0, Op::new("BDC", vec![Object::name("Span"), Object::Dict(properties)]));
++            ops.push(Op::new("EMC", Vec::new()));
+         }
+-    }
+-    if out.iter().any(|op| op.is("Tj")) {
+-        let logical = crate::bidi::to_logical(&if metrics.visual_order { crate::indic::to_logical(text) } else { text.to_owned() });
+-        let mut properties = Dict::new();
+-        properties.set(b"ActualText".to_vec(), Object::String(PdfString::text(&logical)));
+-        out.insert(0, Op::new("BDC", vec![Object::name("Span"), Object::Dict(properties)]));
+-        out.push(Op::new("EMC", Vec::new()));
++        out.append(&mut ops);
+     }
+     Ok(out)
+ }
+@@ -834,7 +939,7 @@ mod tests {
+             family: "Inter",
+             names: vec!["PCLat".into()],
+             widths: vec![('1', 0.556), ('\u{FE0F}', 0.0)],
+-            codes: [('1', (0, 1)), ('\u{FE0F}', (0, 2))].into_iter().collect(),
++            codes: [('1', (0, vec![1])), ('\u{FE0F}', (0, vec![2]))].into_iter().collect(),
+         };
+         let runs = type3_encode(&fallback, "1\u{FE0F}").expect("the selector after a drawn base is kept, not an error");
+         assert_eq!(runs.len(), 2, "the selector forms its own run");
+diff --git a/crates/edit/src/text/rewrite.rs b/crates/edit/src/text/rewrite.rs
+index d54311753..65f176c2f 100644
+--- a/crates/edit/src/text/rewrite.rs
++++ b/crates/edit/src/text/rewrite.rs
+@@ -1,8 +1,8 @@
+ use super::blocks::{BlockStyle, TextBlock, paragraph_separator, row_break, wrap};
+ use super::fallback::{
+-    Encoder, MAX_TYPE3_GLYPHS, Type3Fallback, Type3Run, drop_unused_fallback_fonts, is_variation_selector, needs_type3, no_japanese_font,
+-    source_character_advance, source_encodes, source_fallback_runs, source_family, source_program_completes, source_runs, source_show, source_space,
+-    source_width, type3_encode, type3_font,
++    Encoder, MAX_TYPE3_GLYPHS, Type3Fallback, Type3Run, drop_own_selections, drop_unused_fallback_fonts, is_variation_selector, needs_type3,
++    no_japanese_font, source_character_advance, source_encodes, source_fallback_runs, source_family, source_program_completes, source_runs,
++    source_show, source_space, source_width, type3_encode, type3_font,
+ };
+ use super::interp::{Carry, Origin, TextState, interpret};
+ use super::lines::{
+@@ -91,6 +91,11 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
+                     .ok_or_else(|| EditError::Invalid(format!("\"{text}\" can't be shown by the {} fallback", fallback.family)))?;
+                 let size = font_size_before(&ops, first).unwrap_or(target.size);
+                 let spacing = target.origin.state.char_spacing;
++                // Several fonts read back as one line when marked as one (see `continues_font`).
++                let marked = fallback.names.len() > 1;
++                if marked {
++                    replacement.push(Op::new("BMC", vec![Object::name("PCEdLine")]));
++                }
+                 for run in runs {
+                     replacement.push(Op::new("Tf", vec![Object::name(&run.name), pdfcraft_content::num(size)]));
+                     if let Some(tc) = run.spacing {
+@@ -103,6 +108,9 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
+                         replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
+                     }
+                 }
++                if marked {
++                    replacement.push(Op::new("EMC", Vec::new()));
++                }
+                 replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
+                 substituted = Some(format!("{} Type3", fallback.family));
+             } else {
+@@ -356,6 +364,7 @@ fn choose_rewrite_path(
+         return Err(EditError::Invalid("formatting part of turned text, or choosing a document font for it, isn't supported yet".into()));
+     }
+     let visual_indic = members.iter().any(|line| line.visual_order);
++    let shaped_together = !pdfcraft_fonts::shaped_text::shaped_together(text.unwrap_or(&block.text)).is_empty();
+     let has_special_text = text.is_some_and(|draft| {
+         draft.contains(row_break)
+             || pdfcraft_fonts::source_shaping::required(draft)
+@@ -363,8 +372,11 @@ fn choose_rewrite_path(
+     });
+     let has_multiple_runs = block.rows.iter().any(|row| row.len() > 1)
+         || members.iter().any(|line| line.font != first.font || line.size != first.size || line.color != first.color);
+-    let source_requires_styled_path =
+-        has_special_text || registered_face || text.is_some_and(|draft| source_program_completes(doc, fonts, first, draft)) || has_multiple_runs;
++    let source_requires_styled_path = shaped_together
++        || has_special_text
++        || registered_face
++        || text.is_some_and(|draft| source_program_completes(doc, fonts, first, draft))
++        || has_multiple_runs;
+     let explicit_styled_text = !style.ranges.is_empty() || style.resource.is_some();
+     Ok(RewriteDispatch {
+         upright,
+@@ -1260,6 +1272,7 @@ pub(crate) fn rewrite_block_from(
+         block_ops.extend(reopen_text_object(emit.tlm, emit.tm, after.font.as_ref().map(|(_, size)| *size), after.scale));
+     }
+     let mut advances = dropped_advances(doc, &ops, &res, &dropped);
++    drop_own_selections(&ops, &mut dropped);
+     let new_data = splice(&pieces, &ops, |i| {
+         let mut insert = if i == at { std::mem::take(&mut block_ops) } else { Vec::new() };
+         let keep = !dropped.contains(&i);
+diff --git a/crates/edit/src/text_regions/styled.rs b/crates/edit/src/text_regions/styled.rs
+index ff475f4e2..b388b8947 100644
+--- a/crates/edit/src/text_regions/styled.rs
++++ b/crates/edit/src/text_regions/styled.rs
+@@ -1,5 +1,8 @@
++use super::super::fallback::{drop_own_selections, in_own_font, write_own_fonts};
+ use super::super::interp::TextState;
+ use super::grouping::{across, is_centred, row_rect};
++use pdfcraft_fonts::{ShapedCluster, ShapedScript};
++
+ use super::{
+     BlockStyle, Dict, Document, EditError, EmbeddedFace, HashMap, LineEdit, MAX_TYPE3_GLYPHS, Matrix, Metrics, Object, Op, PdfString, Pieces,
+     RangeStyle, TextBlock, TextLine, Type3Glyph, builtin_thai_choice, coincident_ops, content_streams, fallback_face, japanese_glyph_from,
+@@ -139,6 +142,9 @@ struct ThaiShaping {
+     /// Draft-only names whose rows, Latin ones included, are shaped and embedded with the
+     /// complete program of this same-face resource: a span its subsets can't show in place.
+     program: HashMap<String, String>,
++    /// Draft-only names for the Korean and emoji the source fonts lack, shaped with the installed
++    /// Korean font and the bundled emoji one, and whether they are bold.
++    korean: HashMap<String, bool>,
+ }
+ 
+ /// How a Thai span keeps its source face ([`legacy_thai_font`]).
+@@ -171,6 +177,7 @@ impl CharacterPreparation<'_> {
+         let mut chars = Vec::new();
+         let mut substituted = None;
+         let mut fallback = FallbackBuilder::new(max_glyphs);
++        let shaped_together = pdfcraft_fonts::shaped_text::shaped_together(draft);
+         let mut resolver = FontResolver { doc, fonts, metrics, full_faces: HashMap::new(), programs: HashMap::new() };
+         for (range, index) in spans {
+             let source = lines.get(index).unwrap_or(first);
+@@ -265,12 +272,18 @@ impl CharacterPreparation<'_> {
+                     continue;
+                 }
+                 let text = ch.to_string();
++                let together = start.checked_add(offset).is_some_and(|at| shaped_together.contains(&at));
+                 let requested = overrides.get(&index).and_then(|range| range.resource.as_deref()).or(style.resource.as_deref());
+                 let name = if let Some(name) = outline_name.as_ref().or(program_name.as_ref()) {
+                     name.clone()
+                 } else if let Some(name) = &existing_thai {
+                     name.clone()
+-                } else if let Some(name) = resolver.encodable_font(source, &text, requested)? {
++                } else if let Some(name) = if together { None } else { resolver.encodable_font(source, &text, requested)? } {
++                    name
++                } else if together || in_own_font(ch, source_family(&source.base_font), source.bold)? {
++                    let name = thai.korean_name(source.bold, resolver.metrics);
++                    let script = if source.bold { ShapedScript::KoreanBold } else { ShapedScript::Korean };
++                    substituted = script.font().or(ShapedScript::Korean.font()).or(ShapedScript::Emoji.font()).map(|f| f.family.to_owned());
+                     name
+                 } else if needs_type3(&text) {
+                     fallback.prepare(source, ch, &text, chars.len())?
+@@ -283,6 +296,9 @@ impl CharacterPreparation<'_> {
+             }
+         }
+         drop(resolver);
++        for name in thai.korean.keys() {
++            metrics.insert(name.clone(), Metrics::fallback());
++        }
+         for group in fallback.groups {
+             let written = write_type3_glyphs(doc, fonts, group.face, false, group.glyphs, fallback.per_font);
+             for name in &written.names {
+@@ -303,6 +319,22 @@ impl CharacterPreparation<'_> {
+     }
+ }
+ 
++impl ThaiShaping {
++    /// The name the characters drawn with the Korean font, `bold` or regular, carry: one that no font
++    /// in `metrics` has.
++    fn korean_name(&mut self, bold: bool, metrics: &std::collections::BTreeMap<String, Metrics>) -> String {
++        if let Some((name, _)) = self.korean.iter().find(|(_, b)| **b == bold) {
++            return name.clone();
++        }
++        let mut name = String::from(if bold { "PCKoreanBold" } else { "PCKoreanRegular" });
++        while metrics.contains_key(&name) {
++            name.push('_');
++        }
++        self.korean.insert(name.clone(), bold);
++        name
++    }
++}
++
+ impl FallbackBuilder {
+     fn new(max_glyphs: usize) -> Self {
+         let per_font = max_glyphs.clamp(1, MAX_TYPE3_GLYPHS);
+@@ -374,8 +406,13 @@ type RowRanges = Vec<std::ops::Range<usize>>;
+ type ExplicitRows = Vec<bool>;
+ enum ShapedFont {
+     Existing(Vec<(String, Vec<u8>)>),
+-    Program { bytes: Vec<u8>, family: String },
++    Program {
++        bytes: Vec<u8>,
++        family: String,
++    },
+     ThaiOutlines,
++    /// These clusters, one for each glyph, in fonts all the runs share ([`write_own_fonts`]).
++    Korean(Vec<ShapedCluster>),
+ }
+ struct ShapedText {
+     run: pdfcraft_fonts::source_shaping::ShapedRun,
+@@ -422,8 +459,14 @@ type ShapedResources = HashMap<(usize, usize), Vec<(String, Vec<u8>)>>;
+ 
+ fn embed_shaped_resources(doc: &mut Document, fonts: &mut Dict, runs: &ShapedRunCache) -> Result<ShapedResources, EditError> {
+     let mut resources = HashMap::new();
++    let mut korean: Vec<_> =
++        runs.iter().filter_map(|(key, run)| if let ShapedFont::Korean(clusters) = &run.font { Some((key, clusters)) } else { None }).collect();
++    // The order on the page, so the same edit writes the same fonts every time.
++    korean.sort_by_key(|(key, _)| **key);
++    let korean = write_own_fonts(doc, fonts, korean.into_iter().flat_map(|(_, clusters)| clusters))?;
+     for (key, shaped) in runs {
+         let glyphs = match &shaped.font {
++            ShapedFont::Korean(clusters) => clusters.iter().filter_map(|c| korean.shown(c)).map(|(name, code)| (name.to_owned(), code)).collect(),
+             ShapedFont::Existing(codes) => codes.clone(),
+             ShapedFont::ThaiOutlines => crate::added::thai_glyph_resources(doc, fonts, &shaped.run)?,
+             ShapedFont::Program { bytes, family } => {
+@@ -459,6 +502,10 @@ impl ShapedRunDrawing<'_> {
+     fn draw(&self, block_ops: &mut Vec<Op>, state: &mut TextState) -> Result<f64, EditError> {
+         let Self { doc, fonts, shaped, resources, text, matrix: tm, size, thai } = *self;
+         let n = pdfcraft_content::num;
++        // Only characters that draw nothing: an emoji's variation selector without the emoji.
++        if shaped.glyphs.is_empty() {
++            return Ok(0.0);
++        }
+         let (resource, _) = self.resources.first().ok_or_else(|| EditError::Invalid("shaped run has no glyphs".into()))?;
+         let mut properties = Dict::new();
+         properties.set(b"ActualText".to_vec(), Object::String(PdfString::text(text)));
+@@ -502,9 +549,12 @@ impl ShapedRunDrawing<'_> {
+                 current_resource = name;
+             }
+             if thai && !glyph.text.is_empty() {
+-                // Apply spacing only after a whole cluster, keeping marks on their base.
+-                extra += cluster_spacing;
+-                cluster_spacing = char_spacing * glyph.text.chars().count() as f64 + word_spacing * glyph.text.matches(' ').count() as f64;
++                // Apply spacing only after a whole cluster, keeping marks on their base, and the
++                // letters of an old Hangul syllable together.
++                if !glyph.text.starts_with(pdfcraft_fonts::shaped_text::joins_previous) {
++                    extra += std::mem::take(&mut cluster_spacing);
++                }
++                cluster_spacing += char_spacing * glyph.text.chars().count() as f64 + word_spacing * glyph.text.matches(' ').count() as f64;
+             }
+             let target = (glyph.position[0] * size + extra) * per_unit;
+             let glyph_rise = rise + glyph.position[1] * size;
+@@ -550,8 +600,10 @@ impl ShapedRunDrawing<'_> {
+     }
+ }
+ 
+-fn validate_contextual_rows(rows: &[Vec<StyledChar>], kept: &[bool]) -> Result<(), EditError> {
++fn validate_contextual_rows(rows: &[Vec<StyledChar>], kept: &[bool], thai: &ThaiShaping) -> Result<(), EditError> {
+     for (row, _) in rows.iter().zip(kept).filter(|(_, retained)| !**retained) {
++        // Korean and emoji are shaped apart from the text around them, joiners and all.
++        let row: Vec<&StyledChar> = row.iter().filter(|character| !thai.korean.contains_key(&character.2)).collect();
+         let text: String = row.iter().map(|character| character.0).collect();
+         if pdfcraft_fonts::source_shaping::required(&text)
+             && row.first().is_some_and(|first| row.iter().any(|character| character.1 != first.1 || character.2 != first.2))
+@@ -1203,10 +1255,15 @@ fn shape_thai_row(text: &str) -> Result<pdfcraft_fonts::source_shaping::ShapedRu
+     }
+     let clusters =
+         pdfcraft_fonts::shape_thai(text).map_err(|e| EditError::Invalid(format!("the matching Thai font cannot shape this text ({e:?})")))?;
++    positioned(&clusters)
++}
++
++/// `clusters` one after another as the glyphs of one run.
++fn positioned(clusters: &[ShapedCluster]) -> Result<pdfcraft_fonts::source_shaping::ShapedRun, EditError> {
+     let mut glyphs = Vec::new();
+     let mut advance = 0.0;
+     for cluster in clusters {
+-        for (i, (id, [x, y])) in cluster.glyphs.into_iter().enumerate() {
++        for (i, &(id, [x, y])) in cluster.glyphs.iter().enumerate() {
+             if glyphs.len() >= 65_534 {
+                 return Err(EditError::Invalid("shaped row exceeds its geometry budget".into()));
+             }
+@@ -1282,6 +1339,11 @@ fn shape_source(doc: &Document, fonts: &Dict, thai: &ThaiShaping, name: &str, te
+         let shaped = shape_thai_row(text)?;
+         return Ok(Some(ShapedText { run: shaped, font: ShapedFont::ThaiOutlines }));
+     }
++    if let Some(&bold) = thai.korean.get(name) {
++        let shape = if bold { pdfcraft_fonts::shape_korean_bold } else { pdfcraft_fonts::shape_korean };
++        let clusters = shape(text).map_err(|e| EditError::Invalid(pdfcraft_fonts::shaped_text::shaped_message(ShapedScript::Korean, e, text)))?;
++        return Ok(Some(ShapedText { run: positioned(&clusters)?, font: ShapedFont::Korean(clusters) }));
++    }
+     if let Some(resource) = thai.program.get(name) {
+         let font = fonts
+             .get(resource.as_bytes())
+@@ -1457,12 +1519,14 @@ fn segment_underline_runs(
+     pos: usize,
+ ) -> Vec<(usize, f64, f64)> {
+     let width_sum = widths.iter().copied().sum::<f64>();
+-    let width_scale = if width_sum > 1e-6 { segment_width / width_sum } else { 0.0 };
++    // Characters shaped in a font of their own have no widths in the source's: they share the run's.
++    let even = (width_sum <= 1e-6).then(|| segment_width / widths.len().max(1) as f64);
++    let width_scale = segment_width / width_sum;
+     let mut cursor = x;
+     let mut runs: Vec<(usize, f64, f64)> = Vec::new();
+     for (offset, width) in widths.iter().enumerate() {
+         let style_index = row_styles.and_then(|styles| styles.get(pos.saturating_add(offset))).and_then(|style| *style).unwrap_or(default_style);
+-        let next = cursor + *width * width_scale;
++        let next = cursor + even.unwrap_or(*width * width_scale);
+         match runs.last_mut() {
+             Some((prev, _, to)) if *prev == style_index => *to = next,
+             _ => runs.push((style_index, cursor, next)),
+@@ -2025,12 +2089,12 @@ pub(crate) fn rewrite_styled_block(
+     // The rewrite is placed after the last rewritten row unless a text-show operator there
+     // would make a kept following row depend on that position.
+     let anchor = rewrite_anchor(block, lines, first, &ops, &kept_lines, &mut kept);
+-    let RewriteAnchor { lead, drop, start, split } = anchor;
++    let RewriteAnchor { lead, mut drop, start, split } = anchor;
+     let o = &lead.origin;
+     // What is in force where the rewrite is drawn, and what the text after it expects.
+     let after = if split { &o.state } else { &o.bt_state };
+     let at = if split { start } else { o.bt_op };
+-    validate_contextual_rows(&rows, &kept)?;
++    validate_contextual_rows(&rows, &kept, &thai)?;
+     let measured: Vec<_> = rows.iter().map(|row| measure(row)).collect::<Result<_, _>>()?;
+     let shaped = prepare_shaped_rows(doc, &fonts, &thai, &rows, &kept, advance)?;
+     let ShapedRows { runs: shaped_runs, advances: segment_advances, char_advances } = shaped;
+@@ -2144,7 +2208,7 @@ pub(crate) fn rewrite_styled_block(
+                     text: &string,
+                     matrix: tm,
+                     size: size_of(source, item.1),
+-                    thai: string.chars().any(|c| matches!(u32::from(c), 0x0e00..=0x0e7f)),
++                    thai: string.chars().any(|c| matches!(u32::from(c), 0x0e00..=0x0e7f)) || matches!(shaped.font, ShapedFont::Korean(_)),
+                 };
+                 segment_width = drawing.draw(&mut block_ops, &mut state)? * state.scale * source.origin.k;
+             } else {
+@@ -2201,6 +2265,7 @@ pub(crate) fn rewrite_styled_block(
+     let marker = if marked { None } else { paragraph_marker(block, lines, &ops) };
+     // A dropped `'` or `"` leaves its line move and spacing, and a dropped show its advance.
+     let mut advances = crate::text::dropped_advances(doc, &ops, &res, &drop);
++    drop_own_selections(&ops, &mut drop);
+     let split_at = split.then_some(start);
+     let left_behind = |i: usize, keep: bool| {
+         let mut out = crate::text::dropped_side_effects(&ops, i, keep, split_at);
+diff --git a/crates/fonts/src/emoji.rs b/crates/fonts/src/emoji.rs
+index 1505a10ea..b4388da75 100644
+--- a/crates/fonts/src/emoji.rs
++++ b/crates/fonts/src/emoji.rs
+@@ -105,6 +105,14 @@ mod tests {
+         assert!(matches!(&pieces[..], [Piece::Latin(a), Piece::Shaped(k), Piece::Latin(b)] if a == "1" && k.len() == 1 && b == " 3 ©"), "{pieces:?}");
+     }
+ 
++    #[test]
++    fn what_must_be_shaped_together_is_the_sequences() {
++        let text = "a 1\u{FE0F} 😀 ❤\u{FE0F}🇰🇷 #\u{20E3} © ©\u{FE0F}";
++        let together = crate::shaped_text::shaped_together(text);
++        let shown: String = text.char_indices().filter(|(at, _)| together.contains(at)).map(|(_, c)| c).collect();
++        assert_eq!(shown, "❤\u{FE0F}🇰🇷#\u{20E3}©\u{FE0F}");
++    }
++
+     #[test]
+     fn a_line_never_ends_inside_a_sequence() {
+         let word = "👨\u{200D}👩\u{200D}👧🇰🇷🇯🇵1\u{FE0F}\u{20E3}👍🏽".repeat(3);
+diff --git a/crates/fonts/src/lib.rs b/crates/fonts/src/lib.rs
+index ed8b1a8fe..f4fc0268e 100644
+--- a/crates/fonts/src/lib.rs
++++ b/crates/fonts/src/lib.rs
+@@ -36,8 +36,8 @@ pub use script::{
+     script_missing, script_outline,
+ };
+ pub use shaping::{
+-    ShapedCluster, ShapedScript, arabic_glyph, arabic_has, face_glyph, hebrew_has, is_old_hangul, latin_has, shape_arabic, shape_hebrew, shape_korean,
+-    shape_korean_bold, shape_latin, shape_thai, shaped_glyph, thai_has, whole_syllables,
++    ShapedCluster, ShapedScript, arabic_glyph, arabic_has, face_char, face_glyph, hebrew_has, is_old_hangul, latin_has, shape_arabic, shape_hebrew,
++    shape_korean, shape_korean_bold, shape_latin, shape_thai, shaped_glyph, thai_has, whole_syllables,
+ };
+ 
+ /// Advance of `s` in Helvetica at `size` points, using the exact standard-14 metrics.
+diff --git a/crates/fonts/src/shaped_text.rs b/crates/fonts/src/shaped_text.rs
+index 0fc333ec6..1c81d6ad7 100644
+--- a/crates/fonts/src/shaped_text.rs
++++ b/crates/fonts/src/shaped_text.rs
+@@ -16,6 +16,7 @@ use pdfcraft_cos::{Dict, Document, Object, PdfString, Stream};
+ 
+ use crate::emoji::{emoji_style, is_flag_letter, joins_emoji};
+ use crate::korean::{NO_KOREAN_FONT, korean_fallback, type0_font, writes_type0};
++use crate::shaping::{emoji_glyph, is_old_hangul};
+ use crate::{
+     GlyphError, GlyphOutline, ShapedCluster, ShapedScript, latin_has, literal, shape_korean, shape_korean_bold, shape_latin, shape_thai, shaped_glyph,
+ };
+@@ -52,6 +53,30 @@ pub fn may_cut(unit: &str, c: char) -> bool {
+     !joins_previous(c) && !unit.ends_with('\u{200D}') && !half_flag
+ }
+ 
++/// The byte offsets of the characters of `text` that take their glyphs from those beside them as
++/// [`shape_korean`] shapes them: a syllable with letters or a tone mark of old Hangul, and an emoji of
++/// several characters. Drawn a character at a time, they would come apart.
++pub fn shaped_together(text: &str) -> HashSet<usize> {
++    let joins = |c: char| is_old_hangul(c) || joins_emoji(c) || is_flag_letter(c) || c == '\u{20E3}';
++    let drawn = |c: char| korean_fallback(c) || emoji_glyph(c);
++    // Not a digit with a selector and no keycap, which stays in its own font.
++    let picture = |unit: &str| {
++        let mut rest = unit.chars();
++        rest.next().is_some_and(|c| korean_fallback(c) || emoji_style(c, rest.as_str()))
++    };
++    let mut out = HashSet::new();
++    let mut start = 0;
++    while let Some(rest) = text.get(start..).filter(|r| !r.is_empty()) {
++        let cut = rest.char_indices().skip(1).find(|(at, c)| rest.get(..*at).is_some_and(|unit| may_cut(unit, *c)));
++        let unit = rest.get(..cut.map_or(rest.len(), |(at, _)| at)).unwrap_or(rest);
++        if unit.contains(joins) && unit.chars().all(drawn) && picture(unit) {
++            out.extend(unit.char_indices().map(|(at, _)| start + at));
++        }
++        start += unit.len();
++    }
++    out
++}
++
+ /// Why Thai text can't be drawn, for a message an agent or user can act on.
+ pub fn thai_message(e: GlyphError, text: &str) -> String {
+     match e {
+@@ -362,7 +387,7 @@ impl ShapedFonts {
+     }
+ 
+     /// The font resource name and the bytes a `Tj` shows `c` with, if it was one of the clusters.
+-    fn shown(&self, c: &ShapedCluster) -> Option<(&str, Vec<u8>)> {
++    pub fn shown(&self, c: &ShapedCluster) -> Option<(&str, Vec<u8>)> {
+         let &(font, code) = self.index.get(&cluster_key(c))?;
+         let (name, wide) = self.names.get(font)?;
+         // A Type 3 font's codes are at most 240: the low byte is all of one.
+diff --git a/crates/fonts/src/shaping.rs b/crates/fonts/src/shaping.rs
+index 98b6df43a..55c6a8a36 100644
+--- a/crates/fonts/src/shaping.rs
++++ b/crates/fonts/src/shaping.rs
+@@ -282,7 +282,7 @@ fn old_letters(run: &str, script: ShapedScript) -> Option<Vec<ShapedCluster>> {
+ }
+ 
+ /// The glyph `script`'s face has for `c` by itself.
+-fn face_char(script: ShapedScript, c: char) -> Result<ShapedCluster, GlyphError> {
++pub fn face_char(script: ShapedScript, c: char) -> Result<ShapedCluster, GlyphError> {
+     let (font, _) = face(script).ok_or(GlyphError::NoFont)?;
+     let loc = LocationRef::default();
+     let scale = 1.0 / f64::from(font.metrics(Size::unscaled(), loc).units_per_em.max(1));
+diff --git a/crates/ui-egui/src/tools/edit_text_ui.rs b/crates/ui-egui/src/tools/edit_text_ui.rs
+index faec4b8f9..a9babd589 100644
+--- a/crates/ui-egui/src/tools/edit_text_ui.rs
++++ b/crates/ui-egui/src/tools/edit_text_ui.rs
+@@ -1680,6 +1680,36 @@ mod tests {
+         assert!(sizes.iter().all(|size| (size - 11.0).abs() < 0.05), "every word at the phrase's 11 pt: {sizes:?}");
+     }
+ 
++    /// Pdfvisor: a font embedded in a PDF often has no more characters than its pages show. What is
++    /// typed beside them is laid out in the interface's font, not as boxes.
++    #[test]
++    fn what_a_source_font_lacks_is_laid_out_in_the_interface_font() {
++        let (app, mut ed) = preview_app();
++        let doc = app.session.get(app.views[0].id).unwrap();
++        let lines = doc.text_lines(0);
++        let source = egui::FontFamily::Name("source".into());
++        let faces = BTreeMap::from([(lines[0].font.clone(), craft::ui::fonts::FontRef::named("source"))]);
++        ed.source = Some((doc.text_blocks(0).remove(0), lines));
++
++        // A face with digits and pictures, and no letters.
++        let mut fonts = crate::fonts::ui_fonts(crate::i18n::Lang::EN).stack().flat_definitions();
++        fonts.families.insert(source.clone(), vec!["Pictures".into()]);
++        let ctx = egui::Context::default();
++        ctx.set_fonts(fonts);
++        let mut runs = Vec::new();
++        ctx.run_ui(egui::RawInput::default(), |ui| {
++            let job = editor_job(ui.ctx(), &ed, &faces, "42 Preview text 7", 1.0, f32::INFINITY);
++            runs = job
++                .sections
++                .iter()
++                .map(|s| (job.text[s.byte_range.start.0..s.byte_range.end.0].to_owned(), s.format.font_id.family == source))
++                .collect();
++        })
++        .textures_delta
++        .clear();
++        assert_eq!(runs, [("42 ".to_owned(), true), ("Preview text ".to_owned(), false), ("7".to_owned(), true)]);
++    }
++
+     #[test]
+     fn a_refused_paragraph_stays_open_with_its_text() {
+         let (mut app, mut ed) = preview_app();
+diff --git a/crates/ui-egui/src/tools/edit_text_ui/layout.rs b/crates/ui-egui/src/tools/edit_text_ui/layout.rs
+index 0153da1fa..2be70bc79 100644
+--- a/crates/ui-egui/src/tools/edit_text_ui/layout.rs
++++ b/crates/ui-egui/src/tools/edit_text_ui/layout.rs
+@@ -103,6 +103,25 @@ pub(crate) fn source_faces(cx: &impl FacesCx, doc: &pdfcraft_engine::Document, p
+     faces
+ }
+ 
++/// Where each run of `text` starts that a source face draws whole, and each one it lacks a character
++/// of, which the interface family draws until the page has it: a face embedded in a PDF often has no
++/// more characters than the page shows. What is drawn together stays in one run.
++fn runs_lacked(text: &str, mut has: impl FnMut(char) -> bool) -> Vec<(usize, bool)> {
++    let mut runs: Vec<(usize, bool)> = Vec::new();
++    for (at, c) in text.char_indices() {
++        let unit = runs.last().map_or("", |last| text.get(last.0..at).unwrap_or_default());
++        if runs.is_empty() || pdfcraft_fonts::shaped_text::may_cut(unit, c) {
++            // A space stays in the run before it.
++            runs.push((at, c.is_whitespace() && runs.last().is_some_and(|run| run.1)));
++        }
++        if let Some(last) = runs.last_mut() {
++            last.1 |= !(c.is_whitespace() || has(c));
++        }
++    }
++    runs.dedup_by_key(|run| run.1);
++    runs
++}
++
+ pub(super) fn editor_job(
+     ctx: &egui::Context,
+     ed: &LineEditor,
+@@ -154,25 +173,32 @@ pub(super) fn editor_job(
+             if ed.look.size != ed.look0.size {
+                 look.size = ed.look.size;
+             }
+-            let mut font = editor_font(&look, (look.size as f32 * scale).clamp(1.0, 300.0));
++            let stand_in = editor_font(&look, (look.size as f32 * scale).clamp(1.0, 300.0));
+             let original_face =
+                 ed.look.family == ed.look0.family && !ed.family_chosen && ed.look.bold == ed.look0.bold && ed.look.italic == ed.look0.italic;
+             let source_face = faces.get(&line.font).filter(|_| original_face);
+-            let embedded = source_face.is_some();
+-            if let Some(face) = source_face {
+-                font.family = face.family();
+-            }
+-            let native_width = ctx.fonts_mut(|f| f.layout_no_wrap(line.text.clone(), font.clone(), Color32::BLACK).size().x);
++            let font = source_face.map(|face| FontId::new(stand_in.size, face.family()));
++            let append = |job: &mut egui::text::LayoutJob, text: &str, format: &egui::TextFormat| {
++                let runs = font.as_ref().map_or_else(|| vec![(0, true)], |font| ctx.fonts_mut(|f| runs_lacked(text, |c| f.has_glyph(font, c))));
++                for (i, (start, lacked)) in runs.iter().enumerate() {
++                    let run = text.get(*start..runs.get(i + 1).map_or(text.len(), |next| next.0)).unwrap_or_default();
++                    let source = font.as_ref().filter(|_| !lacked);
++                    let format =
++                        egui::TextFormat { font_id: source.unwrap_or(&stand_in).clone(), italics: look.italic && source.is_none(), ..format.clone() };
++                    job.append(run, 0.0, format);
++                }
++            };
++            let mut native = egui::text::LayoutJob::default();
++            append(&mut native, &line.text, &egui::TextFormat::default());
++            let native_width = ctx.fonts_mut(|f| f.layout_job(native).size().x);
+             let target_width = ((line.rect[2] - line.rect[0]) * look.size / base.max(0.01)) as f32 * scale;
+             let spacing = if original_face { (target_width - native_width) / line.text.chars().count().saturating_sub(1).max(1) as f32 } else { 0.0 };
+-            job.append(
++            append(
++                &mut job,
+                 text.get(range).unwrap_or_default(),
+-                0.0,
+-                egui::TextFormat {
+-                    font_id: font,
++                &egui::TextFormat {
+                     extra_letter_spacing: spacing + ed.extras.char_spacing as f32 * scale,
+                     color: color32(look.color),
+-                    italics: look.italic && !embedded,
+                     ..Default::default()
+                 },
+             );
+diff --git a/docs/editing-existing-text.md b/docs/editing-existing-text.md
+index 31289fad6..7ec411e27 100644
+--- a/docs/editing-existing-text.md
++++ b/docs/editing-existing-text.md
+@@ -52,9 +52,15 @@ character no available face has is refused with an error that names it, and a CJ
+ without a craft-fonts build says so. Replacement text takes the craft-fonts Japanese faces when
+ they can draw all of it, and the bundled Inter face (`assets/fonts`) for the Latin, Greek and
+ Cyrillic letters they lack (Uzbek `қизил`, Kazakh `әже`): that face needs no build input, so
+-these work in every build, the web one included. Choosing another face
++these work in every build, the web one included. Hangul, and Hanja no Japanese face draws, come from
++the Korean font installed on the computer, and emoji from the bundled Noto Emoji: only the
++characters used go into the document, as a subset of the font itself (Type 0), which every
++edit with the same characters shares. The letters of old Hangul are put together into syllables
++as that font's `ljmo`, `vjmo` and `tjmo` features say, and an emoji of several characters is one
++picture where the face has it; both need the styled path below, so turned text, or a paragraph
++given another family, refuses old Hangul. Choosing another face
+ is explicit. Fonts with restricted embedding, unsupported collections, excluded families or
+-no open-licence declaration are refused. Interface fallback fonts are never exported.
++no open-licence declaration are refused. The other interface fallback fonts are never exported.
+ 
+ The full selected program, glyph mappings, widths and Unicode text are embedded in the PDF.
+ Saving and reopening therefore needs no locally installed font. Editing the same text again

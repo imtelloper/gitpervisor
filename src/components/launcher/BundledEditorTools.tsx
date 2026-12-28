@@ -3,6 +3,7 @@ import { Clapperboard, FilePenLine, PenTool, type LucideIcon } from "lucide-reac
 import { useRef } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
+import { offerFfmpegForFilmvisor } from "../../lib/filmvisor-ffmpeg-offer";
 import { errorMessage, ipc } from "../../lib/ipc";
 import { useUi } from "../../stores/ui";
 
@@ -100,7 +101,7 @@ export function FilmvisorToolButton({ className }: { className?: string }) {
       Icon={Clapperboard}
       name={filmvisor.name}
       title={filmvisor.buttonTitle}
-      launch={ipc.filmvisorLaunch}
+      launch={() => ipc.filmvisorLaunch().then(() => void offerFfmpegForFilmvisor())}
       launchFailed={filmvisor.launchFailed}
       className={className}
     />

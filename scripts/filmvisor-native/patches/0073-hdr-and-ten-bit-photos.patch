@@ -1,0 +1,3039 @@
+Filmvisor patch 0073 — hdr and ten bit photos.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+HDR HEIC and AVIF photos, JPEG XL and the camera files of a new kind open: `vendor/os-still` is made anew from
+`scripts/native-editor-shared/os-still`. HDR photos come in sRGB, with their highlights drawn in instead of cut off. HEIC and AVIF
+of 10 bits and more come in 16 bits, as PNG and TIFF of that depth do, where the system or the FFmpeg gives as many: they were
+rounded to 8 before anything was done to them. The refusal of the formats that open now is gone.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index ca2b167..60ad5ec 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1302,7 +1302,7 @@ fn import_paths(
+             continue;
+         }
+         // Media files through the host's reader (no whole-file read) when it has one.
+-        let streamed = filmcraft_media::is_media(std::path::Path::new(&path)) && s.services.reader(&path).is_some();
++        let streamed = filmcraft_media::is_importable(std::path::Path::new(&path)) && s.services.reader(&path).is_some();
+         let read = if streamed { Ok(Vec::new()) } else { s.services.read_file(&path) };
+         match read {
+             Ok(_) if streamed => match import_streamed(s, &path, bin, whole) {
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 1dc8291..c308e2e 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -464,13 +464,16 @@ fn assert_tone(src: &SharedSource) {
+ #[test]
+ fn files_ffmpeg_can_read_come_in() {
+     let Some(rig) = Rig::new("ffmpeg-import") else { return };
+-    let cases: [(&str, &str, i64, &str, &[&str]); 5] = [
++    let cases: [(&str, &str, i64, &str, &[&str]); 7] = [
+         ("-한글 이름 1.ts", "30000/1001", 90, "8-bit", &["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"]),
+         ("vp9 opus.mkv", "25", 75, "8-bit", &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-b:v", "500k", "-c:a", "libopus"]),
+         ("prores.mov", "24", 72, "10-bit", &["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s16le"]),
+         ("prores.mxf", "25", 75, "10-bit", &["-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s24le"]),
+         // AVC-Intra: the picture is 4:2:2, which the system's decoders turn down
+         ("avc intra.mxf", "25", 75, "10-bit", &["-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s24le"]),
++        // what nearly every computer decodes by itself, on one that doesn't: these tests register none of the system's decoders
++        ("h264.mp4", "25", 75, "8-bit", &["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"]),
++        ("hevc.mkv", "25", 75, "10-bit", &["-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-c:a", "aac"]),
+     ];
+     for (name, rate, frames, depth, args) in cases {
+         let path = rig.make(name, rate, 3, args);
+@@ -523,6 +526,24 @@ fn files_ffmpeg_can_read_come_in() {
+     }
+ }
+ 
++/// AAC alone, on a computer without a decoder for it, as Linux is.
++#[test]
++fn a_sound_file_comes_in_where_the_system_cant_play_it() {
++    let Some(rig) = Rig::new("ffmpeg-aac") else { return };
++    for name in ["a.aac", "a.m4a"] {
++        let path = rig.make(name, "25", 3, &["-vn", "-c:a", "aac"]);
++        let mut s = rig.session();
++        assert_eq!(s.execute("file.import", json!({"paths": [path]})).unwrap()["errors"], json!([]), "{name}");
++        if let Some(item) = s.project.items.values().find(|i| i.as_media().is_some()).map(|i| i.id) {
++            let _ = source(&s, item).audio(0, 480, 48_000);
++        }
++        run_jobs(&mut s);
++        let src = source(&s, only_item(&s));
++        assert!((src.info().duration.seconds() - 3.0).abs() < 0.1 && src.info().audio_streams.len() == 1, "{name}: {:?}", src.info());
++        assert_tone(&src);
++    }
++}
++
+ /// A copy from a version that decoded less holds a picture that this one shows as it is: the original's own is shown,
+ /// beside the sound that is still missing, and a copy with nothing else to give goes.
+ #[test]
+diff --git a/crates/engine/src/relink.rs b/crates/engine/src/relink.rs
+index 0b51985..aca0b78 100644
+--- a/crates/engine/src/relink.rs
++++ b/crates/engine/src/relink.rs
+@@ -623,7 +623,7 @@ pub fn relink(s: &mut Session, p: &Value) -> Result<Value> {
+             .media
+             .open_file_recorded(&path, &*s.services, crate::media_pool::Identify::IfReadable)
+             .and_then(|(src, record)| Ok((crate::dolby_vision::showable(src)?, record)))
+-            .map_err(|e| EngineError::Other(format!("{path} can't be opened: {}", crate::ffmpeg_bridge::unlinkable(s, &path, &e))))?;
++            .map_err(|e| EngineError::Other(format!("{path} could not be opened: {}", crate::ffmpeg_bridge::unlinkable(s, &path, &e))))?;
+         c.info = Some(src.info().clone());
+         c.source = Some(src);
+         c.record = Some(record);
+diff --git a/crates/engine/src/system_photos_tests.rs b/crates/engine/src/system_photos_tests.rs
+index 315b1a1..5e36a78 100644
+--- a/crates/engine/src/system_photos_tests.rs
++++ b/crates/engine/src/system_photos_tests.rs
+@@ -226,6 +226,34 @@ fn a_photo_whose_file_breaks_off_says_so() {
+     std::fs::remove_dir_all(dir).unwrap();
+ }
+ 
++/// An AVIF of 10 bits comes in with all of them, which Windows' own decoder gives 8 of, through FFmpeg.
++#[test]
++#[ignore = "needs the system's AV1 image decoder or none, and an FFmpeg 8 with an AV1 encoder"]
++fn a_photo_of_10_bits_keeps_them() {
++    let dir = tmp_dir("system-photos-deep");
++    let ffmpeg = filmcraft_testkit::oracle::ffmpeg_or_skip("system_photos").expect("an FFmpeg");
++    let photo = dir.join("ramp.avif");
++    let made = std::process::Command::new(&ffmpeg)
++        .args(["-y", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
++        .arg("color=size=1024x64,format=yuv420p10le,geq=lum='64+X*876/1023':cb=512:cr=512,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709")
++        .args(["-frames:v", "1", "-c:v", "libaom-av1", "-crf", "1", "-cpu-used", "8", "-still-picture", "1"])
++        .arg(&photo)
++        .status();
++    assert!(made.unwrap().success());
++    filmcraft_media::still::system::set_ffmpeg(ffmpeg);
++    let mut s = Session::default();
++    let r = s.execute("file.import", json!({"paths": [photo.to_string_lossy()]})).unwrap();
++    assert_eq!(r["errors"], json!([]));
++    let item = filmcraft_project::ItemId(r["items"][0].as_u64().unwrap());
++    assert_eq!(s.project.item(item).unwrap().as_media().unwrap().info.video.as_ref().unwrap().pixel_format, "RGB 16-bit");
++    let source = s.media.source_for(&s.project, item, &*s.services).unwrap();
++    let frame = source.video_frame(filmcraft_media::FrameRequest::full(filmcraft_time::Tick::ZERO)).unwrap();
++    let filmcraft_frame::PixelData::Yuv16 { planes, bits: 16, .. } = &frame.data else { panic!("16 bits") };
++    // 876 steps of the ramp, where 8 bits have 219 of them
++    let steps: std::collections::BTreeSet<u16> = planes[0][32 * 1024..33 * 1024].iter().map(|y| y >> 4).collect();
++    assert!(steps.len() > 600, "{}", steps.len());
++}
++
+ /// HEIC and AVIF on the timeline and out again as a picture, with the system's own decoders, or with the user's FFmpeg: that is
+ /// `OS_STILL_NO_SYSTEM=1 FILMVISOR_FFMPEG=<path>`, and all there is on Linux.
+ #[test]
+diff --git a/crates/media/src/lib.rs b/crates/media/src/lib.rs
+index 6797e95..f154820 100644
+--- a/crates/media/src/lib.rs
++++ b/crates/media/src/lib.rs
+@@ -362,8 +362,8 @@ pub type SharedSource = Arc<dyn MediaSource>;
+ pub const STILL_EXTENSIONS: &[&str] = &[
+     "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "dpx", "exr", "hdr", "psd", "pcraft",
+     // the operating system's ([`still::system`])
+-    "heic", "heif", "avif",
+-    "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl",
++    "heic", "heif", "hif", "avif", "jxl",
++    "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "gpr", "iiq", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl",
+     "sr2", "srf", "srw", "x3f",
+ ];
+ pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "wave", "bwf", "aif", "aiff", "mp3", "mp2", "m4a", "aac", "ac3", "flac", "ogg"];
+@@ -403,6 +403,8 @@ fn extension(name: &Path) -> String {
+     name.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+ }
+ 
++/// Whether `path` names a media file by its extension, one this build opens or one it can only name in its refusal. Such a file is
++/// read through a reader, never whole just to be refused.
+ pub fn is_importable(path: &Path) -> bool {
+     let ext = extension(path);
+     STILL_EXTENSIONS.contains(&ext.as_str()) || is_movie_or_sound(path)
+@@ -414,14 +416,7 @@ pub fn is_movie_or_sound(path: &Path) -> bool {
+     AUDIO_EXTENSIONS.contains(&ext.as_str()) || VIDEO_EXTENSIONS.contains(&ext.as_str()) || unsupported_format(path).is_some()
+ }
+ 
+-/// Whether `path` names a media file by its extension, one this build opens or one it can only
+-/// name in its refusal. Such a file is read through a reader, never whole just to be refused.
+-pub fn is_media(path: &Path) -> bool {
+-    is_importable(path) || still::refused::EXTENSIONS.contains(&extension(path).as_str())
+-}
+-
+ /// The movie or sound format `name`'s extension says, when it is one this build does not open.
+-/// (Pictures of such formats are known by their first bytes: [`still::refused`].)
+ fn unsupported_format(name: &Path) -> Option<&'static str> {
+     let ext = extension(name);
+     CONVERTED.iter().find(|(e, _)| *e == ext).map(|(_, format)| *format)
+@@ -450,8 +445,7 @@ pub(crate) fn unrecognised(name: &str) -> MediaError {
+ pub type Opener = fn(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource>>;
+ 
+ /// Open media from bytes, trying `extra` openers first, then the built-in ones (WAV, animated
+-/// images, stills). Pictures this build refuses by name, and those the operating system opens,
+-/// never reach an opener.
++/// images, stills). Pictures the operating system opens never reach an opener.
+ pub fn open_bytes(name: &str, bytes: Arc<[u8]>, extra: &[Opener]) -> Result<SharedSource> {
+     open_read(name, bytes, extra, None)
+ }
+@@ -459,7 +453,6 @@ pub fn open_bytes(name: &str, bytes: Arc<[u8]>, extra: &[Opener]) -> Result<Shar
+ /// [`open_bytes`] of all of `file`, which a still reads its picture from again.
+ pub(crate) fn open_read(name: &str, bytes: Arc<[u8]>, extra: &[Opener], file: Option<SharedReader>) -> Result<SharedSource> {
+     let still = |opened: Result<still::StillSource>| opened.map(|still| Arc::new(still.kept_in(file)) as SharedSource);
+-    still::refused::check(name, &bytes)?;
+     if still::system::sniff(&bytes) {
+         return still(still::StillSource::decode(name, &bytes));
+     }
+@@ -539,9 +532,9 @@ mod importable_tests {
+     #[test]
+     fn camera_extensions_match_regardless_of_case() {
+         for name in ["clip.mov", "clip.MOV", "clip.Mov", "shot.MP4", "IMG_0001.JPG", "sound.WAV"] {
+-            assert!(is_importable(Path::new(name)) && is_media(Path::new(name)), "{name}");
++            assert!(is_importable(Path::new(name)), "{name}");
+         }
+-        assert!(!is_importable(Path::new("notes.txt")) && !is_media(Path::new("notes.txt")));
++        assert!(!is_importable(Path::new("notes.txt")));
+     }
+ 
+     /// A file of a format this build dropped is refused by that format's name, without being read
+@@ -560,7 +553,7 @@ mod importable_tests {
+             }
+         }
+         for (name, format) in [("take.M2TS", "MPEG transport stream"), ("disc.vob", "MPEG program stream"), ("a.apv", "APV"), ("a.opus", "Opus")] {
+-            assert!(is_importable(Path::new(name)) && is_media(Path::new(name)), "{name}");
++            assert!(is_importable(Path::new(name)), "{name}");
+             let want = format!("unsupported media: {name}: {format} files are not supported in this version");
+             assert_eq!(reader::open_reader(name, Arc::new(HeadOnly), &[], &[]).err().expect(name).to_string(), want);
+             assert_eq!(open_bytes(name, Arc::from([0x47; 4]), &[]).err().expect(name).to_string(), want);
+diff --git a/crates/media/src/reader.rs b/crates/media/src/reader.rs
+index 375c292..89d8e30 100644
+--- a/crates/media/src/reader.rs
++++ b/crates/media/src/reader.rs
+@@ -385,7 +385,6 @@ pub fn open_reader(name: &str, reader: SharedReader, reader_openers: &[ReaderOpe
+ /// system decodes ([`crate::still::system`]) has only that limit: a camera raw file is often larger than what is asked for here.
+ pub fn open_reader_within(name: &str, reader: SharedReader, reader_openers: &[ReaderOpener], extra: &[Opener], max_whole: u64) -> Result<SharedSource> {
+     let head = read_range(&*reader, 0, HEAD_LEN).map_err(|e| MediaError::Io(format!("{name}: {e}")))?;
+-    crate::still::refused::check(name, &head)?;
+     if let Some(opened) = crate::ahead::opened(name, &head, &*reader) {
+         return opened;
+     }
+diff --git a/crates/media/src/sequence.rs b/crates/media/src/sequence.rs
+index d15197f..fcd8795 100644
+--- a/crates/media/src/sequence.rs
++++ b/crates/media/src/sequence.rs
+@@ -3,7 +3,7 @@
+ //! - [`Numbered`] splits a file name around its last run of digits; [`sequence_frames`] lists the
+ //!   frames from the chosen file's number up to the highest number present (gaps are `None`).
+ //! - [`ImageSequenceSource`] decodes frames on demand through a [`FrameLoader`] (the host's file
+-//!   access) with the still decoders (PNG, JPEG, TIFF, BMP, WebP, GIF, Targa, DPX, CinemaDNG through
++//!   access) with the still decoders (PNG, JPEG, TIFF, BMP, WebP, GIF, Targa, DPX, HEIC, AVIF, JPEG XL and CinemaDNG through
+ //!   the operating system; OpenEXR and Radiance HDR as linear float frames), keeps recently used
+ //!   frames in a byte-budgeted [`FrameCache`], and shows the nearest earlier frame for a missing or
+ //!   undecodable one (the nearest later frame before the first).
+@@ -34,14 +34,13 @@ pub struct Numbered {
+ 
+ impl Numbered {
+     /// Split `path` at the last run of digits in its file stem. `None` when the stem has no digits
+-    /// or the file is not a still image. A still this build refuses counts as one, so opening the
+-    /// sequence says which format it is.
++    /// or the file is not a still image.
+     pub fn parse(path: &str) -> Option<Numbered> {
+         let cut = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+         let (dir, name) = path.split_at(cut);
+         let ext_at = name.rfind('.').filter(|&i| i > 0)?;
+         let ext = name[ext_at + 1..].to_ascii_lowercase();
+-        if !crate::STILL_EXTENSIONS.contains(&ext.as_str()) && !crate::still::refused::EXTENSIONS.contains(&ext.as_str()) {
++        if !crate::STILL_EXTENSIONS.contains(&ext.as_str()) {
+             return None;
+         }
+         let stem = &name[..ext_at];
+@@ -227,7 +226,7 @@ impl MediaSource for ImageSequenceSource {
+ }
+ 
+ /// Decode one frame file: OpenEXR and Radiance HDR as linear floats, every other format through the still
+-/// decoders as RGBA8. Returns the frame, whether it has alpha, its pixel format for the media
++/// decoders. Returns the frame, whether it has alpha, its pixel format for the media
+ /// info, and what its codec says it lacks of the photo ([`crate::still::system::SHORTFALLS`]).
+ pub(crate) fn decode_frame(name: &str, bytes: &[u8]) -> Result<(VideoFrame, bool, String, String)> {
+     if crate::still::exr::sniff(bytes) {
+@@ -238,13 +237,9 @@ pub(crate) fn decode_frame(name: &str, bytes: &[u8]) -> Result<(VideoFrame, bool
+         let frame = crate::still::hdr::decode(name, bytes)?;
+         return Ok((frame, false, "RGB 32-bit float (RGBE)".to_string(), String::new()));
+     }
+-    if let Some(deep) = crate::still::deep(name, bytes) {
+-        let (frame, has_alpha, _) = deep?;
+-        return Ok((frame, has_alpha, if has_alpha { "RGBA 16-bit" } else { "RGB 16-bit" }.to_string(), String::new()));
+-    }
+-    let (img, noted) = crate::still::decode_raster_noted(name, bytes)?;
+-    let pixel_format = if img.has_alpha { "RGBA 8-bit" } else { "RGB 8-bit" }.to_string();
+-    Ok((VideoFrame::rgba8(img.width, img.height, img.rgba), img.has_alpha, pixel_format, noted))
++    let shown = crate::still::decode_shown(name, bytes)?;
++    let pixel_format = shown.pixel_format();
++    Ok((shown.frame, shown.has_alpha, pixel_format, shown.noted))
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/media/src/still.rs b/crates/media/src/still.rs
+index 5b076c9..0ee57fd 100644
+--- a/crates/media/src/still.rs
++++ b/crates/media/src/still.rs
+@@ -1,7 +1,7 @@
+ //! Still images (PNG, JPEG, GIF, WebP, TIFF, BMP, Targa, DPX, Radiance HDR, OpenEXR, PSD, PhotoCraft) as media
+ //! sources. Animated PNG and GIF files open as movies instead ([`crate::animated`]); here they would
+-//! show their first frame. HEIC, AVIF and camera raw pictures are opened by the operating system
+-//! ([`system`]); JPEG XL is refused by name (`refused`).
++//! show their first frame. HEIC, AVIF, JPEG XL and camera raw pictures are opened by the operating system
++//! ([`system`]).
+ //!
+ //! JPEG, PNG, WebP and TIFF stills (including the uncompressed / PackBits YCbCr TIFFs read by our
+ //! own decoder) are turned upright by their EXIF Orientation (a phone photo stored sideways
+@@ -23,7 +23,6 @@ pub mod hdr;
+ pub mod kept;
+ mod pcraft;
+ pub mod psd;
+-pub mod refused;
+ pub mod system;
+ mod ycbcr_tiff;
+ 
+@@ -59,21 +58,38 @@ pub struct Raster {
+     pub orientation: Orientation,
+ }
+ 
+-/// Decode a still image file. Targa and PhotoCraft bundles also use the file name.
+-pub fn decode_raster(name: &str, bytes: &[u8]) -> Result<Raster> {
+-    decode_raster_noted(name, bytes).map(|(raster, _)| raster)
++/// A picture as it is shown: upright, with 16 bits a channel where its file has more than 8.
++pub(crate) struct Shown {
++    pub frame: VideoFrame,
++    pub has_alpha: bool,
++    pub bits: u32,
++    /// As [`Raster::orientation`].
++    pub orientation: Orientation,
++    /// What the picture's codec says it lacks of the photo ([`system::SHORTFALLS`]).
++    pub noted: String,
+ }
+ 
+-/// [`decode_raster`], and what the picture's codec says it lacks of the photo ([`system::SHORTFALLS`]).
+-pub(crate) fn decode_raster_noted(name: &str, bytes: &[u8]) -> Result<(Raster, String)> {
+-    refused::check(name, bytes)?;
+-    match system::format(bytes) {
+-        Some(format) => system::decode(name, bytes, format),
+-        None => decode_own(name, bytes).map(|raster| (raster, String::new())),
++impl Shown {
++    pub fn pixel_format(&self) -> String {
++        format!("{} {}-bit", if self.has_alpha { "RGBA" } else { "RGB" }, self.bits)
+     }
+ }
+ 
+-fn decode_own(name: &str, bytes: &[u8]) -> Result<Raster> {
++/// Decode a still image file of integers. Radiance HDR and OpenEXR hold floats and have decoders of their own.
++pub(crate) fn decode_shown(name: &str, bytes: &[u8]) -> Result<Shown> {
++    if let Some(format) = system::format(bytes) {
++        return system::decode(name, bytes, format);
++    }
++    if let Some(deep) = deep(name, bytes) {
++        let (frame, has_alpha, orientation) = deep?;
++        return Ok(Shown { frame, has_alpha, bits: 16, orientation, noted: String::new() });
++    }
++    let r = decode_raster(name, bytes)?;
++    Ok(Shown { frame: VideoFrame::rgba8(r.width, r.height, r.rgba), has_alpha: r.has_alpha, bits: 8, orientation: r.orientation, noted: String::new() })
++}
++
++/// Decode a still image file this app reads itself. Targa and PhotoCraft bundles also use the file name.
++pub fn decode_raster(name: &str, bytes: &[u8]) -> Result<Raster> {
+     if crate::dpx::sniff(bytes) {
+         return crate::dpx::decode(name, bytes);
+     }
+@@ -107,7 +123,7 @@ pub(crate) fn deep(name: &str, bytes: &[u8]) -> Option<Result<(VideoFrame, bool,
+     if crate::dpx::sniff(bytes) {
+         return crate::dpx::deep(name, bytes);
+     }
+-    if !ours || pcraft::sniff(name, bytes) || ycbcr_tiff::sniff(bytes) || system::sniff(bytes) {
++    if !ours || pcraft::sniff(name, bytes) || ycbcr_tiff::sniff(bytes) {
+         return None;
+     }
+     let decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+@@ -184,7 +200,7 @@ fn transposes(orientation: Orientation) -> bool {
+ /// come from its embedded PNG, which requires opening the bundle, and only the operating system
+ /// knows the size of the pictures it opens.
+ pub fn probe_geometry(name: &str, bytes: &[u8]) -> Option<(u32, u32, Orientation)> {
+-    if hdr::sniff(bytes) || pcraft::sniff(name, bytes) || refused::format_name(bytes).is_some() || system::sniff(bytes) {
++    if hdr::sniff(bytes) || pcraft::sniff(name, bytes) || system::sniff(bytes) {
+         return None;
+     }
+     if exr::sniff(bytes) {
+@@ -278,7 +294,7 @@ pub fn probe_geometry_reader(name: &str, r: &dyn crate::ByteReader) -> Option<(u
+ 
+     let mut prefix = vec![0u8; SNIFF_MAX as usize];
+     r.read_at(0, &mut prefix).ok()?;
+-    if hdr::sniff(&prefix) || pcraft::sniff(name, &prefix) || refused::format_name(&prefix).is_some() || system::sniff(&prefix) {
++    if hdr::sniff(&prefix) || pcraft::sniff(name, &prefix) || system::sniff(&prefix) {
+         return None;
+     }
+     if exr::sniff(&prefix) || crate::dpx::sniff(&prefix) || crate::tga::sniff(name, &prefix) || psd::sniff(&prefix) || ycbcr_tiff::sniff(&prefix) {
+@@ -321,14 +337,11 @@ impl StillSource {
+         if hdr::sniff(bytes) {
+             return hdr::still(name, bytes);
+         }
+-        if let Some(deep) = deep(name, bytes) {
+-            let (frame, has_alpha, orientation) = deep?;
+-            return Ok(Self::from_frame(name, frame, has_alpha, 16, bytes.len() as u64).with_orientation(orientation));
+-        }
+-        let (r, noted) = decode_raster_noted(name, bytes)?;
+-        let mut still = Self::from_rgba(name, r.width, r.height, r.rgba, r.has_alpha, bytes.len() as u64).with_orientation(r.orientation);
++        let s = decode_shown(name, bytes)?;
++        let mut still = Self::from_frame(name, s.frame, s.has_alpha, s.bits, bytes.len() as u64);
++        still.orientation = s.orientation;
+         if let Some(video) = still.info.video.as_mut() {
+-            video.codec.push_str(&noted);
++            video.codec.push_str(&s.noted);
+         }
+         Ok(still)
+     }
+@@ -342,13 +355,6 @@ impl StillSource {
+         Self { picture, ..self }
+     }
+ 
+-    /// Record the orientation the decoder applied; `from_rgba` pictures are already
+-    /// upright, so they keep `NoTransforms`.
+-    fn with_orientation(mut self, orientation: Orientation) -> Self {
+-        self.orientation = orientation;
+-        self
+-    }
+-
+     pub fn from_rgba(name: &str, w: u32, h: u32, rgba: Vec<u8>, has_alpha: bool, file_size: u64) -> Self {
+         Self::from_frame(name, VideoFrame::rgba8(w, h, rgba), has_alpha, 8, file_size)
+     }
+diff --git a/crates/media/src/still/refused.rs b/crates/media/src/still/refused.rs
+deleted file mode 100644
+index 343702c..0000000
+--- a/crates/media/src/still/refused.rs
++++ /dev/null
+@@ -1,55 +0,0 @@
+-//! Picture formats this build recognises only to refuse them by name: JPEG XL. The check runs before every
+-//! opener.
+-
+-use crate::{MediaError, NOT_SUPPORTED, Result};
+-
+-/// The file extensions of these formats, lower case. No picker lists them. A numbered file of one still names an image
+-/// sequence ([`crate::sequence::Numbered`]), so a project saved with one says why it doesn't open.
+-pub const EXTENSIONS: &[&str] = &["jxl"];
+-
+-/// What such a file says after [`NOT_SUPPORTED`]. The interface translates it.
+-pub const CONVERT: &str = "; convert to PNG, TIFF, JPEG or WebP";
+-
+-/// Refuse `bytes` (the file `name`, or its first part) when they start like one of these formats.
+-pub fn check(name: &str, bytes: &[u8]) -> Result<()> {
+-    match format_name(bytes) {
+-        Some(format) => Err(MediaError::Unsupported(format!("{name}: {format} {NOT_SUPPORTED}{CONVERT}"))),
+-        None => Ok(()),
+-    }
+-}
+-
+-/// The name of the refused format `bytes` start like.
+-pub(super) fn format_name(bytes: &[u8]) -> Option<&'static str> {
+-    // a bare codestream, or one in a box file
+-    if bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+-        return Some("JPEG XL");
+-    }
+-    None
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use std::sync::Arc;
+-
+-    use crate::sequence::{FrameLoader, ImageSequenceSource};
+-
+-    #[test]
+-    fn refused_formats_are_named_wherever_they_open() {
+-        let cases: [(&str, Vec<u8>, &str); 2] =
+-            [("a_0001.jxl", vec![0xff, 0x0a, 0, 0], "JPEG XL"), ("a_0001.jxl", b"\0\0\0\x0cJXL \r\n\x87\n".to_vec(), "JPEG XL")];
+-        for (name, bytes, format) in cases {
+-            let opened = crate::open_bytes(name, bytes.clone().into(), &[]).err().expect(name).to_string();
+-            assert!(opened.contains(&format!("{format} files are not supported")), "{name}: {opened}");
+-            let reader = Arc::new(crate::reader::MemReader(bytes.clone().into()));
+-            assert_eq!(crate::reader::open_reader(name, reader, &[], &[]).err().expect(name).to_string(), opened);
+-            assert!(crate::still::probe_geometry(name, &bytes).is_none(), "{name}");
+-            // a frame of a sequence, which a project saved with one opens
+-            assert!(crate::sequence::Numbered::parse(name).is_some(), "{name}");
+-            let loader: FrameLoader = Arc::new(move |_: &str| Ok(bytes.clone()));
+-            let frames = vec![Some(name.to_string()), None];
+-            let e = ImageSequenceSource::new(name, frames, filmcraft_time::FrameRate::FPS_24, loader).err().expect(name).to_string();
+-            assert_eq!(e, opened);
+-            assert!(!crate::is_importable(std::path::Path::new(name)), "{name}");
+-        }
+-    }
+-}
+diff --git a/crates/media/src/still/system.rs b/crates/media/src/still/system.rs
+index 470d172..d9945ab 100644
+--- a/crates/media/src/still/system.rs
++++ b/crates/media/src/still/system.rs
+@@ -1,7 +1,7 @@
+-//! HEIC, AVIF and camera raw pictures (DNG, CinemaDNG and the camera makers' own formats), opened by the operating
++//! HEIC, AVIF, JPEG XL and camera raw pictures (DNG, CinemaDNG and the camera makers' own formats), opened by the operating
+ //! system: this build ships no decoder for them. `os-still` hands the file to Windows' imaging component or macOS'
+-//! Image I/O; Linux has neither. A HEIC or AVIF picture the system can't open, or opens without its transparency, goes to the
+-//! user's FFmpeg ([`set_ffmpeg`]). A raw file the system can't open gives the JPEG preview its camera saved in it. That, and
++//! Image I/O; Linux has neither. One the system can't open, or opens without its transparency or with 8 bits of its 10, goes to
++//! the user's FFmpeg ([`set_ffmpeg`]), but for a raw file. HDR pictures come as sRGB, their light folded into its range. A raw file the system can't open gives the JPEG preview its camera saved in it. That, and
+ //! what else the picture lacks of the photo, the item's codec says ([`SHORTFALLS`]).
+ //!
+ //! These files are known by their first bytes, before every opener is asked. Most raw files are TIFFs, whose small
+@@ -12,11 +12,12 @@ use std::sync::{PoisonError, RwLock};
+ 
+ use craft_image_codecs::{ChannelLayout, Image, Limits, ftyp_brands};
+ use craft_tiff_ycbcr::{Tiff, tags};
++use filmcraft_frame::VideoFrame;
+ use image::metadata::Orientation;
+ /// The largest file the system is given.
+ pub use os_still::MAX_BYTES;
+ 
+-use super::{MAX_PIXELS, Raster, exr};
++use super::{MAX_PIXELS, Shown, deep_frame, exr};
+ use crate::{MediaError, Result};
+ 
+ /// In the codec of a picture that is the preview a camera saved in its raw file, not the photo.
+@@ -40,11 +41,16 @@ pub const SHORTFALLS: [(&str, &str); 3] = [
+ pub(crate) enum Format {
+     Heif,
+     Avif,
++    Jxl,
+     Raw,
+ }
+ 
+ /// The format of these that `bytes` (a file, or its first part) start like.
+ pub(crate) fn format(bytes: &[u8]) -> Option<Format> {
++    // a bare codestream, or one in a box file
++    if bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
++        return Some(Format::Jxl);
++    }
+     if is_camera_raw(bytes) { Some(Format::Raw) } else { iso_picture(&bytes[..bytes.len().min(crate::reader::HEAD_LEN)]) }
+ }
+ 
+@@ -100,24 +106,47 @@ fn tiff_is_raw(t: &Tiff) -> bool {
+ 
+ /// Every text of this module that ends up inside a message, for the interface to translate there.
+ pub fn texts() -> impl Iterator<Item = &'static str> {
+-    [NO_HEIF_WINDOWS, NO_AVIF_WINDOWS, NO_RAW_WINDOWS, NO_PICTURE_MACOS, NO_HEIF_OR_AVIF, NOT_WITH_FFMPEG, NO_RAW, RAW_CUT_SHORT, TOO_LARGE]
+-        .into_iter()
+-        .chain(SHORTFALLS.into_iter().flat_map(|(noted, told)| [noted, told]))
++    [
++        NO_HEIF_WINDOWS,
++        NO_AVIF_WINDOWS,
++        NO_JXL_WINDOWS,
++        NO_RAW_WINDOWS,
++        NO_PICTURE_MACOS,
++        NO_JXL_MACOS,
++        NO_HEIF_OR_AVIF,
++        NO_JXL,
++        NOT_WITH_FFMPEG,
++        NO_RAW,
++        UNKNOWN_CAMERA,
++        RAW_CUT_SHORT,
++        TOO_LARGE,
++    ]
++    .into_iter()
++    .chain(SHORTFALLS.into_iter().flat_map(|(noted, told)| [noted, told]))
+ }
+ const NO_HEIF_WINDOWS: &str = "this computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Filmvisor. You can also convert the photo to PNG or JPEG.";
+ const NO_AVIF_WINDOWS: &str = "this computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Filmvisor. You can also convert the image to PNG or JPEG.";
++// not the FFmpeg of Gitpervisor: the one it gets has no JPEG XL decoder
++const NO_JXL_WINDOWS: &str = "this computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG.";
+ const NO_RAW_WINDOWS: &str =
+-    "this camera raw photo can't be opened. It is damaged, or this computer needs Raw Image Extension from the Microsoft Store or a newer version of it.";
+-const NO_PICTURE_MACOS: &str = "this Mac can't open the photo. It is damaged, or its camera is newer than this macOS.";
++    "this computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG.";
++const NO_PICTURE_MACOS: &str = "this Mac can't open the photo. Convert it to PNG or JPEG.";
++const NO_JXL_MACOS: &str = "this Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.";
+ const NO_HEIF_OR_AVIF: &str =
+     "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.";
+-const NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later, and HDR images don't open. Convert the image to PNG or JPEG.";
++const NO_JXL: &str = "JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.";
++const NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.";
+ const NO_RAW: &str = "on this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.";
++const UNKNOWN_CAMERA: &str =
++    "this camera raw photo can't be opened: this computer doesn't know the camera's format, or the file is damaged. Convert it to PNG or JPEG.";
+ const RAW_CUT_SHORT: &str = "the end of this camera raw file is missing, so it can't be opened. Copy it from the camera or memory card again.";
+ const TOO_LARGE: &str = "the picture is too large to open.";
+ 
+ fn refusal(format: Format) -> &'static str {
+     match format {
++        Format::Jxl if cfg!(target_os = "macos") => NO_JXL_MACOS,
++        Format::Jxl if cfg!(windows) => NO_JXL_WINDOWS,
++        Format::Jxl => NO_JXL,
+         _ if cfg!(target_os = "macos") => NO_PICTURE_MACOS,
+         Format::Heif if cfg!(windows) => NO_HEIF_WINDOWS,
+         Format::Avif if cfg!(windows) => NO_AVIF_WINDOWS,
+@@ -141,23 +170,57 @@ fn ffmpeg() -> Option<PathBuf> {
+ 
+ /// Decode the picture file `name`, whose bytes start like `format`. With what its codec says it lacks: a space before each of
+ /// [`SHORTFALLS`].
+-pub(crate) fn decode(name: &str, bytes: &[u8], format: Format) -> Result<(Raster, String)> {
++pub(crate) fn decode(name: &str, bytes: &[u8], format: Format) -> Result<Shown> {
+     // the system knows such a raw file by its extension alone
+     let plain = os_still::raw_in_plain_tiff(bytes).map(|usual| format!("raw.{usual}"));
+-    let picture = os_still::decode(bytes, plain.as_deref().unwrap_or(name), ffmpeg().as_deref()).map_err(|e| {
++    let ffmpeg = ffmpeg();
++    let picture = os_still::decode(bytes, plain.as_deref().unwrap_or(name), ffmpeg.as_deref()).map_err(|e| {
+         MediaError::Unsupported(match e {
+             os_still::Error::TooLarge => format!("{name}: {TOO_LARGE}"),
+             os_still::Error::CutShort => format!("{name}: {RAW_CUT_SHORT}"),
++            os_still::Error::UnknownCamera(why) => format!("{name}: {UNKNOWN_CAMERA} ({why})"),
+             os_still::Error::CannotOpen(why) => format!("{name}: {} ({why})", refusal(format)),
+         })
+     })?;
++    let picture = match ffmpeg {
++        Some(ffmpeg) if format != Format::Raw && !of_8_bits(bytes) => os_still::deepen(picture, bytes, &ffmpeg),
++        _ => picture,
++    };
++    shown(name, picture)
++}
++
++fn shown(name: &str, picture: os_still::Picture) -> Result<Shown> {
+     let (width, height) = (picture.width, picture.height);
+-    let rgba = to_srgb(width, height, picture.rgba, picture.icc).map_err(|e| MediaError::Decode(format!("{name}: {e}")))?;
+-    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
+     let lacks = [(picture.camera_preview, CAMERA_PREVIEW), (picture.cut_short, END_MISSING), (picture.alpha_lost, TRANSPARENCY_LOST)];
+     let noted = lacks.into_iter().filter(|(lacks, _)| *lacks).map(|(_, noted)| format!(" {noted}")).collect();
++    let (frame, has_alpha, bits) = if let Some(deep) = picture.rgba16 {
++        let deep = to_srgb_16(deep, picture.icc.as_deref());
++        let pixels = deep.as_chunks::<4>().0;
++        let has_alpha = pixels.iter().any(|p| p[3] != u16::MAX);
++        (deep_frame(width, height, pixels, has_alpha), has_alpha, 16)
++    } else {
++        let rgba = to_srgb(width, height, picture.rgba, picture.icc).map_err(|e| MediaError::Decode(format!("{name}: {e}")))?;
++        let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 255);
++        (VideoFrame::rgba8(width, height, rgba), has_alpha, 8)
++    };
+     // upright already
+-    Ok((Raster { width, height, rgba, has_alpha, orientation: Orientation::NoTransforms }, noted))
++    Ok(Shown { frame, has_alpha, bits, orientation: Orientation::NoTransforms, noted })
++}
++
++/// Whether a HEIF file says with its brands that its picture is HEVC of 8 bits, as a phone's photos do: FFmpeg isn't started to find
++/// that out of each.
++fn of_8_bits(bytes: &[u8]) -> bool {
++    let brands = || ftyp_brands(&bytes[..bytes.len().min(crate::reader::HEAD_LEN)]);
++    brands().any(|b| b == b"heic") && !brands().any(|b| b == b"heix")
++}
++
++/// [`to_srgb`] of 16-bit pixels.
++fn to_srgb_16(deep: Vec<u16>, icc: Option<&[u8]>) -> Vec<u16> {
++    let Some(profile) = icc.filter(|icc| icc.get(16..20) == Some(b"RGB ")).and_then(|icc| craft_cms::Profile::parse(icc).ok()) else { return deep };
++    let mut shown = vec![0; deep.len()];
++    let converted = craft_cms::cached(&profile, craft_cms::builtin::srgb(), craft_cms::TransformOptions::default())
++        .and_then(|transform| transform.convert_u16(&deep, 4, &mut shown, 4, true));
++    if converted.is_ok() { shown } else { deep }
+ }
+ 
+ /// `rgba` in sRGB, which stills are shown as, from the color space its `icc` profile describes.
+diff --git a/crates/media/src/still/system/tests.rs b/crates/media/src/still/system/tests.rs
+index 6eb6e6d..f90c981 100644
+--- a/crates/media/src/still/system/tests.rs
++++ b/crates/media/src/still/system/tests.rs
+@@ -61,16 +61,21 @@ fn pixel(src: &SharedSource, x: f64, y: f64) -> [u8; 4] {
+ 
+ #[test]
+ fn formats_are_known_by_their_first_bytes() {
+-    let cases: [(&str, Vec<u8>, Format); 15] = [
++    let cases: [(&str, Vec<u8>, Format); 19] = [
+         ("a_0001.avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1miaf".to_vec(), Format::Avif),
+         ("a_0001.avif", b"\0\0\0\x18ftypmif1\0\0\0\0miafavif".to_vec(), Format::Avif),
+         ("a_0001.avif", b"\0\0\0\x14ftypavis\0\0\0\0msf1".to_vec(), Format::Avif),
+         ("a_0001.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1miaf".to_vec(), Format::Heif),
+         ("a_0001.heif", b"\0\0\0\x14ftypmif1\0\0\0\0heic".to_vec(), Format::Heif),
++        ("a_0001.HIF", b"\0\0\0\x18ftypheix\0\0\0\0mif1heix".to_vec(), Format::Heif),
++        // the codestream alone, and in a box
++        ("a_0001.jxl", vec![0xff, 0x0a, 0, 0], Format::Jxl),
++        ("a_0001.jxl", b"\0\0\0\x0cJXL \r\n\x87\n".to_vec(), Format::Jxl),
+         ("a_0001.cr3", b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom".to_vec(), Format::Raw),
+         ("a_0001.raf", b"FUJIFILMCCD-RAW 0201".to_vec(), Format::Raw),
+         // DNGVersion, a sensor mosaic, and a maker's compression under a TIFF's name
+         ("a_0001.dng", tiff(&[(50706, 1, 0x0401)]), Format::Raw),
++        ("a_0001.gpr", tiff(&[(50706, 1, 0x0401)]), Format::Raw),
+         ("a_0001.nef", tiff(&[(262, 3, 32803)]), Format::Raw),
+         ("a_0001.tif", tiff(&[(259, 3, 34713)]), Format::Raw),
+         // raw files whose tags are an ordinary TIFF's: Phase One's and Canon's
+@@ -107,13 +112,16 @@ fn a_damaged_file_says_why_wherever_it_opens() {
+     for (name, bytes, format) in [
+         ("a.heic", &b"\0\0\0\x18ftypheic\0\0\0\0mif1miaf"[..], Format::Heif),
+         ("a.avif", b"\0\0\0\x18ftypavif\0\0\0\0mif1miaf", Format::Avif),
++        ("a.jxl", b"\0\0\0\x0cJXL \r\n\x87\n", Format::Jxl),
+         ("a.cr3", b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom", Format::Raw),
+         ("a.raf", b"FUJIFILMCCD-RAW 0201", Format::Raw),
+     ] {
+         let opened = crate::open_bytes(name, bytes.into(), &[]).err().expect(name);
+         assert!(matches!(opened, MediaError::Unsupported(_)), "{opened}");
+         let opened = opened.to_string();
+-        assert!(opened.contains(&format!("{name}: {}", refusal(format))) && texts().any(|text| text == refusal(format)), "{opened}");
++        // a computer that opens such files knows no camera that made this one
++        let why = [refusal(format), UNKNOWN_CAMERA].into_iter().find(|why| opened.contains(&format!("{name}: {why}")));
++        assert!(why.is_some_and(|why| (format == Format::Raw || why == refusal(format)) && texts().any(|text| text == why)), "{opened}");
+         let reader = Arc::new(MemReader(bytes.into()));
+         let over = Arc::new(Long(MemReader([bytes, &[0; HEAD_LEN]].concat().into())));
+         assert_eq!(open_reader(name, reader.clone(), &[grab], &[]).err().expect(name).to_string(), opened);
+@@ -158,6 +166,36 @@ fn pixels_are_shown_by_their_profile() {
+     }
+ }
+ 
++/// The depth a decoder gives is kept, in the picture and in what is said of it.
++#[test]
++fn sixteen_bits_stay_sixteen() {
++    let deep: Vec<u16> = (0..64u16).flat_map(|i| [i * 1000 + 3, 65535 - i * 7, i * 11, if i < 32 { 65535 } else { 1234 }]).collect();
++    let mut picture = os_still::Picture::default();
++    (picture.width, picture.height, picture.rgba, picture.rgba16) = (8, 8, vec![255; 256], Some(deep.clone()));
++    let kept = shown("a.avif", picture.clone()).unwrap();
++    assert_eq!((kept.bits, kept.has_alpha, kept.pixel_format().as_str()), (16, true, "RGBA 16-bit"));
++    let PixelData::Yuv16 { planes, bits: 16, alpha: Some(alpha), .. } = &kept.frame.data else { panic!("16 bits") };
++    assert!(alpha.iter().zip(deep.as_chunks::<4>().0).all(|(a, p)| *a == p[3]) && planes[0].iter().any(|y| y % 257 != 0));
++    assert!(kept.frame.to_rgba8().iter().zip(&deep).all(|(shown, code)| shown.abs_diff((code / 257) as u8) < 2));
++    // by its profile too, and at more than 8 bits
++    let p3 = craft_cms::Builtin::DisplayP3.profile().to_bytes().to_vec();
++    let red: Vec<u16> = [234, 51, 35, 128].map(|v| v * 257).to_vec();
++    let [r, g, b, a] = to_srgb_16(red.clone(), Some(&p3))[..] else { panic!() };
++    assert!(r > 64000 && g < 3000 && b < 3000 && a == 128 * 257, "{:?}", (r, g, b, a));
++    assert_eq!(to_srgb_16(red.clone(), Some(&p3[..60])), red);
++    // one of 8 bits stays so
++    picture.rgba16 = None;
++    assert_eq!(shown("a.avif", picture).unwrap().pixel_format(), "RGB 8-bit");
++}
++
++/// FFmpeg isn't started to find out that a phone's photo has 8 bits.
++#[test]
++fn brands_tell_a_heic_of_8_bits() {
++    let of = |brands: &str| of_8_bits(&[&(8 + brands.len() as u32).to_be_bytes()[..], b"ftyp", brands.as_bytes()].concat());
++    assert!(of("heic\0\0\0\0mif1heic") && of("mif1\0\0\0\0mif1heic"));
++    assert!(!of("heix\0\0\0\0mif1heix") && !of("mif1\0\0\0\0heicheix") && !of("avif\0\0\0\0mif1miaf"));
++}
++
+ /// The file's own picture comes back once it had to make room, unless the file isn't the same any more.
+ #[cfg(not(target_arch = "wasm32"))]
+ #[test]
+@@ -251,6 +289,25 @@ fn heic_and_avif_open_whole_and_upright() {
+     }
+ }
+ 
++/// An HDR picture is shown as sRGB, at the depth it has: white is white, and gray of 18% its light.
++#[cfg(any(windows, target_os = "macos"))]
++#[test]
++#[ignore = "needs the system's AV1 image decoder"]
++fn an_hdr_picture_is_shown_as_srgb_at_its_depth() {
++    const PQ: &[u8] = include_bytes!("../../../../../vendor/os-still/testdata/hdr-pq.avif");
++    const HLG: &[u8] = include_bytes!("../../../../../vendor/os-still/testdata/hdr-hlg.avif");
++    for bytes in [PQ, HLG] {
++        let src = crate::open_bytes("a.avif", bytes.into(), &[]).unwrap();
++        assert_eq!(src.info().video.as_ref().unwrap().pixel_format, "RGB 16-bit");
++        let frame = src.video_frame(FrameRequest::full(Tick::ZERO)).unwrap();
++        let rgba = frame.to_rgba8();
++        for (x, want) in [(0.25, 255u8), (0.75, 118)] {
++            let i = ((frame.height / 2) as usize * frame.width as usize + (f64::from(frame.width) * x) as usize) * 4;
++            assert!(rgba[i..i + 3].iter().all(|v| v.abs_diff(want) < 5), "{x}: {:?}", &rgba[i..i + 4]);
++        }
++    }
++}
++
+ /// A transparency the system gives is in the picture, and one it doesn't give is told.
+ #[cfg(any(windows, target_os = "macos"))]
+ #[test]
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 9b02c33..78fee4d 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -7,7 +7,7 @@ use std::collections::HashMap;
+ use craft::i18n::Lang;
+ use filmcraft_engine::ffmpeg_bridge;
+ use filmcraft_engine::system_photos::{self, Opening};
+-use filmcraft_media::still::{exr, refused, system};
++use filmcraft_media::still::{exr, system};
+ 
+ use crate::FilmcraftApp;
+ use crate::i18n::{I18N, lang};
+@@ -52,7 +52,6 @@ pub(crate) fn refusals() -> impl Iterator<Item = &'static str> {
+     let others = [
+         SILENT_IN_MXF,
+         filmcraft_media::NOT_SUPPORTED,
+-        refused::CONVERT,
+         filmcraft_media::UNRECOGNISED,
+         filmcraft_media::VENDOR_PICTURE,
+         ffmpeg_bridge::SILENT,
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index f0028b4..e4403f8 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5709,10 +5709,14 @@
+ 	{name}: read from a copy made with FFmpeg. Its picture has 8 bits per channel and no transparency.	{name}: FFmpeg로 만든 사본으로 읽습니다. 그림은 채널당 8비트이고 투명도가 없습니다.
+ 	this computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Filmvisor. You can also convert the photo to PNG or JPEG.	이 컴퓨터에서는 이 HEIC 사진을 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 HEVC 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요. 사진을 PNG 또는 JPEG로 변환해도 됩니다.
+ 	this computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Filmvisor. You can also convert the image to PNG or JPEG.	이 컴퓨터에서는 이 AVIF 이미지를 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 AV1 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
+-	this camera raw photo can't be opened. It is damaged, or this computer needs Raw Image Extension from the Microsoft Store or a newer version of it.	이 카메라 RAW 사진을 열 수 없습니다. 파일이 손상되었거나, Microsoft Store에서 Raw 이미지 확장을 설치하거나 업데이트해야 합니다.
+-	this Mac can't open the photo. It is damaged, or its camera is newer than this macOS.	이 Mac에서 열 수 없는 사진입니다. 파일이 손상되었거나, 카메라가 이 macOS보다 새 기종입니다.
++	this computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG.	이 컴퓨터에서는 이 JPEG XL 이미지를 열 수 없습니다. Microsoft Store에서 JPEG XL 이미지 확장을 설치하거나(Windows 11 버전 24H2 이상), 이미지를 PNG 또는 JPEG로 변환하세요.
++	this computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG.	이 컴퓨터에서는 이 카메라 RAW 사진을 열 수 없습니다. Microsoft Store에서 Raw 이미지 확장을 설치하거나, 사진을 PNG 또는 JPEG로 변환하세요.
++	this camera raw photo can't be opened: this computer doesn't know the camera's format, or the file is damaged. Convert it to PNG or JPEG.	이 카메라 RAW 사진을 열 수 없습니다. 이 컴퓨터가 모르는 카메라 형식이거나 파일이 손상되었습니다. PNG 또는 JPEG로 변환하세요.
++	this Mac can't open the photo. Convert it to PNG or JPEG.	이 Mac에서 열 수 없는 사진입니다. PNG 또는 JPEG로 변환하세요.
++	this Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.	이 Mac에서는 이 JPEG XL 이미지를 열 수 없습니다. macOS 14 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
+ 	HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.	이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+-	FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later, and HDR images don't open. Convert the image to PNG or JPEG.	FFmpeg로 이 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요하고, HDR 이미지는 열리지 않습니다. 이미지를 PNG 또는 JPEG로 변환하세요.
++	JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.	이 시스템에서 JPEG XL 이미지를 열려면 JPEG XL 지원(libjxl)을 넣어 만든 FFmpeg 8.1 이상이 필요합니다. Gitpervisor 설정에서 그런 FFmpeg를 고르고 Filmvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
++	FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.	FFmpeg로 이 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	the end of this camera raw file is missing, so it can't be opened. Copy it from the camera or memory card again.	이 카메라 RAW 파일은 뒷부분이 없어 열 수 없습니다. 카메라나 메모리 카드에서 다시 복사하세요.
+ 	on this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.	이 운영체제에서는 카메라 RAW 사진을 카메라가 저장해 둔 미리보기로 여는데, 이 파일에는 미리보기가 없습니다. PNG나 JPEG로 변환해 주세요.
+ 	the picture is too large to open.	그림이 너무 커서 열 수 없습니다.
+@@ -5728,7 +5732,6 @@
+ 	EXR has no R, G, B or Y channel	이 EXR에는 R · G · B · Y 채널이 없습니다.
+ 	the EXR file is cut off	EXR 파일이 중간에 끊겨 있습니다.
+ 	files are not supported in this version	파일은 이 버전에서 열 수 없습니다
+-	; convert to PNG, TIFF, JPEG or WebP	. PNG · TIFF · JPEG · WebP 가운데 하나로 변환해 주세요.
+ 	unrecognised format	알 수 없는 형식입니다
+ 	its picture is in its maker's own format, which this version can't open	그림이 제조사 고유 형식이라 이 버전에서 열 수 없습니다
+ 	sound is not supported in this version, and stays silent	소리는 이 버전에서 재생할 수 없어 무음으로 둡니다
+@@ -5975,7 +5978,7 @@
+ @msg	can't read {path}: {why}	읽을 수 없습니다({path}): {why}
+ @msg	can't open {path}: {why}	열 수 없습니다({path}): {why}
+ @msg	{new} doesn't match {old}: {why}	{new} 파일은 원래 파일({old})과 맞지 않습니다: {why}
+-@msg	{path} can't be opened: {why}	{path} 파일을 열 수 없습니다: {why}
++@msg	{path} could not be opened: {why}	{path} 파일을 열 수 없습니다: {why}
+ @msg	this edit would break sync: {track} is sync-locked and has a clip in the way (turn off its sync lock, or lock the track, to make this edit)	이 편집을 하면 동기화가 깨집니다. 동기화 잠금이 걸린 {track} 트랙의 클립이 그 자리에 있습니다(편집하려면 동기화 잠금을 끄거나 트랙을 잠그세요)
+ @msg	media offline: {path}	미디어가 오프라인입니다: {path}
+ @msg	no streaming reader for this format, and it is too large to read whole here	통째로 읽어야 하는 형식인데, 여기서 읽기에는 파일이 너무 큽니다
+diff --git a/vendor/os-still/src/cut_short.rs b/vendor/os-still/src/cut_short.rs
+index 337451d..6db3640 100644
+--- a/vendor/os-still/src/cut_short.rs
++++ b/vendor/os-still/src/cut_short.rs
+@@ -3,7 +3,7 @@
+ //! 모르는 형식이거나 표가 이상하면 "잘리지 않았다"로 둔다. 멀쩡한 사진에 붙는 틀린 알림이 놓친 알림보다 나쁘다.
+ 
+ use crate::preview::{ciff, le32};
+-use crate::tiff::Tiff;
++use crate::tiff::{Tiff, raw_in_plain_tiff};
+ 
+ /// 따라가 볼 TIFF 목록(IFD) 수. 실제 파일은 열 개 안쪽이고, 서로 가리키는 목록에 갇히지 않게 한다.
+ const MAX_IFDS: usize = 64;
+@@ -22,6 +22,12 @@ pub(crate) fn is_cut_short(bytes: &[u8]) -> bool {
+         mrw_end(bytes)
+     } else if bytes.get(4..12) == Some(b"ftypcrx ") {
+         boxes_end(bytes)
++    } else if bytes.starts_with(&[0xff, 0xd8]) {
++        pi_end(bytes)
++    } else if bytes.get(8..12) == Some(&[0xba, 0xb0, 0xac, 0xbb]) {
++        canon_1d_end(bytes)
++    } else if raw_in_plain_tiff(bytes) == Some("kdc") {
++        kdc_end(bytes)
+     } else {
+         tiff_end(bytes)
+     };
+@@ -80,6 +86,37 @@ fn boxes_end(bytes: &[u8]) -> Option<u64> {
+     Some(at)
+ }
+ 
++/// 라즈베리파이 카메라의 `.raw` — JPEG 바로 뒤에 `@BRCM` 으로 시작하는 32KB 머리와 압축하지 않은 센서 데이터가 붙는다. 줄 길이는 서른둘, 줄 수는 열여섯의
++/// 배수로 올린다(센서 세 가지의 공개 견본 일곱으로 확인한 셈). 머리까지 잘리면 보통 JPEG 와 같아 알 수 없다.
++fn pi_end(bytes: &[u8]) -> Option<u64> {
++    let head = bytes.windows(7).position(|w| w == b"\xff\xd9@BRCM")? + 3;
++    let number = |at: usize| Some(u64::from(u16::from_le_bytes(bytes.get(head + at..head + at + 2)?.try_into().ok()?)));
++    let (width, height) = (number(208)? + number(212)?, number(210)? + number(214)?);
++    let bits = match bytes.get(head + 245)? {
++        3 => 10,
++        4 => 12,
++        _ => return None,
++    };
++    Some(head as u64 + 32_768 + (width * bits).div_ceil(8).next_multiple_of(32) * height.next_multiple_of(16))
++}
++
++/// Canon EOS-1D · 1Ds — 제조사 정보에 센서 데이터(0x81)와, 있으면 그 뒤의 미리보기(0x82) 자리만 있다. 둘 다 JPEG 이라 끝 표시가 있어야 온전하다.
++fn canon_1d_end(bytes: &[u8]) -> Option<u64> {
++    let tiff = Tiff::new(bytes)?;
++    let exif = usize::try_from(tiff.one(usize::try_from(tiff.first()?).ok()?, 0x8769)?).ok()?;
++    let maker = tiff.value(exif, 0x927c)?.1.start;
++    let last = [0x81, 0x82].into_iter().filter_map(|tag| tiff.one(maker, tag)).max()?;
++    let ends = bytes.get(usize::try_from(last).ok()?..).is_some_and(|jpeg| jpeg.windows(2).any(|w| w == [0xff, 0xd9]));
++    Some(if ends { 0 } else { u64::MAX })
++}
++
++/// Kodak EasyShare KDC — 센서 데이터 뒤, 파일 끝에 큰 미리보기가 있고 첫 목록에 그 자리와 길이가 있다. 센서 데이터의 길이는 어디에도 없다.
++fn kdc_end(bytes: &[u8]) -> Option<u64> {
++    let tiff = Tiff::new(bytes)?;
++    let first = usize::try_from(tiff.first()?).ok()?;
++    Some(tiff.one(first, 513)? + tiff.one(first, 514)?)
++}
++
+ /// TIFF 계열 — 가장 큰 그림(센서 데이터)의 띠(strip) · 타일 가운데 가장 뒤에서 끝나는 자리. 작은 그림의 자리는 보지 않는다: 갤럭시 S9 · S10 의
+ /// DNG 는 멀쩡한데도 손톱 그림의 길이가 두 배로 적혀 파일 끝을 넘고(실측), 손톱 그림만 잘린 사진은 온전하다.
+ fn tiff_end(bytes: &[u8]) -> Option<u64> {
+diff --git a/vendor/os-still/src/exr.rs b/vendor/os-still/src/exr.rs
+new file mode 100644
+index 0000000..ef427f1
+--- /dev/null
++++ b/vendor/os-still/src/exr.rs
+@@ -0,0 +1,272 @@
++//! OpenEXR — 머리글만 읽고, 그림은 사용자의 FFmpeg 가 푼 실수 값을 받아 sRGB 로 옮긴다. 압축을 푸는 코드는 두지 않는다.
++//!
++//! FFmpeg 는 머리글의 일부만 본다. 앞 조각만 있는 파일의 나머지를 검게, 밝기와 색 차이로 담은 그림을 흑백으로, 일부 DWA 를 다른 그림으로, 첫 부분이
++//! 아닌 부분(part)을 검게 또는 다른 부분의 그림으로 내면서 아무 말도 하지 않는다(8.0 · 9.0.1 실측). 그래서 바르게 푸는 모양인지 여기서 먼저 보고,
++//! 부분이 여럿이면 보일 것 하나만 담은 파일로 고쳐 준다.
++
++use std::path::Path;
++
++use crate::ffmpeg::{PHOTO, cannot, check_version, input, run, words};
++use crate::light::{Chroma, chroma, from_light, half};
++use crate::{DEEP_PIXELS, Error, Picture, check_size};
++
++/// 부분의 수 상한. 층마다 부분을 나눈 렌더링도 백 개 안팎이다. 부분 하나는 아홉 바이트로도 적을 수 있어, 읽는 동안의 메모리가 파일의 수십 배가 된다.
++const MAX_PARTS: usize = 4096;
++
++/// 보일 그림이 든 부분(part)의 머리글.
++#[derive(Debug, PartialEq)]
++pub(crate) struct Head {
++    pub size: (u32, u32),
++    pub chroma: Chroma,
++    /// 부분이 여럿인 파일이면, 이 부분만 담은 파일
++    pub alone: Option<Vec<u8>>,
++}
++
++/// 그림 칸(channel)의 표본 종류
++const HALF: u32 = 1;
++const FLOAT: u32 = 2;
++
++/// 부분 하나의 머리글에서 쓰는 칸들
++#[derive(Default)]
++struct Part<'a> {
++    /// 이 부분의 머리글 전체(끝의 0 까지)
++    head: &'a [u8],
++    /// (이름, 종류)
++    channels: Vec<(&'a [u8], u32)>,
++    subsampled: bool,
++    compression: u8,
++    /// x · y 의 처음, x · y 의 끝(그 자리를 포함한다)
++    data: [i32; 4],
++    display: [i32; 4],
++    tile: Option<[u32; 2]>,
++    kind: &'a [u8],
++    chunks: Option<u32>,
++    chroma: Option<Chroma>,
++}
++
++struct Reader<'a>(&'a [u8]);
++
++impl<'a> Reader<'a> {
++    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
++        let (taken, rest) = self.0.split_at_checked(count)?;
++        self.0 = rest;
++        Some(taken)
++    }
++
++    /// 0 으로 끝나는 이름
++    fn text(&mut self) -> Option<&'a [u8]> {
++        let text = self.take(self.0.iter().position(|b| *b == 0)?)?;
++        self.take(1)?;
++        Some(text)
++    }
++
++    fn number(&mut self) -> Option<u32> {
++        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
++    }
++
++    fn numbers<const N: usize>(&mut self) -> Option<[u32; N]> {
++        let mut all = [0; N];
++        for one in &mut all {
++            *one = self.number()?;
++        }
++        Some(all)
++    }
++}
++
++/// 머리글이 끊겼거나 표준과 다르면 없다.
++fn part<'a>(file: &mut Reader<'a>) -> Option<Part<'a>> {
++    let mut part = Part::default();
++    let start = file.0;
++    loop {
++        let name = file.text()?;
++        if name.is_empty() {
++            return Some(Part { head: &start[..start.len() - file.0.len()], ..part });
++        }
++        let _kind = file.text()?;
++        let size = file.number()?;
++        let mut value = Reader(file.take(size as usize)?);
++        let window = |mut value: Reader<'_>| Some(value.numbers::<4>()?.map(|v| v as i32));
++        match name {
++            b"channels" => loop {
++                let name = value.text()?;
++                if name.is_empty() {
++                    break;
++                }
++                let [kind, _, across, down] = value.numbers()?;
++                part.channels.push((name, kind));
++                part.subsampled |= [across, down] != [1, 1];
++            },
++            b"compression" => part.compression = *value.0.first()?,
++            b"dataWindow" => part.data = window(value)?,
++            b"displayWindow" => part.display = window(value)?,
++            b"tiles" => part.tile = Some(value.numbers()?),
++            b"type" => part.kind = value.0,
++            b"chunkCount" => part.chunks = Some(value.number()?),
++            b"chromaticities" => {
++                let [rx, ry, gx, gy, bx, by, wx, wy] = value.numbers()?.map(f32::from_bits);
++                part.chroma = Some([[rx, ry], [gx, gy], [bx, by], [wx, wy]]);
++            }
++            _ => {}
++        }
++    }
++}
++
++/// FFmpeg 에 맡겨도 되는 그림을 찾는다. 아니면 까닭(로그용 영어)을 댄다.
++pub(crate) fn head(bytes: &[u8]) -> Result<Head, Error> {
++    let broken = || cannot("the head of the OpenEXR file is broken");
++    let mut file = Reader(bytes.get(4..).ok_or_else(broken)?);
++    let flags = file.number().ok_or_else(broken)?;
++    let several = flags & 0x1000 != 0;
++    let mut parts = Vec::new();
++    // 부분이 여럿이면 빈 머리글이 끝을 알린다.
++    while parts.is_empty() || (several && file.0.first().ok_or_else(broken)? != &0) {
++        if parts.len() == MAX_PARTS {
++            return Err(cannot("the OpenEXR file has too many parts"));
++        }
++        parts.push(part(&mut file).ok_or_else(broken)?);
++    }
++    if several {
++        file.take(1);
++    }
++    let has = |part: &Part, name: &[u8]| part.channels.iter().any(|(c, _)| *c == name);
++    let shows = |part: &Part, names: &[&[u8]]| names.iter().all(|name| has(part, name));
++    let shown = parts.iter().position(|p| shows(p, &[b"R", b"G", b"B"])).or_else(|| parts.iter().position(|p| shows(p, &[b"Y"])));
++    let number = shown.ok_or_else(|| cannot("the OpenEXR file has no R, G, B or Y channel of its own"))?;
++    let shown = &parts[number];
++    // 줄로 담은 그림에도 타일 크기 칸이 남아 있을 수 있다. 부분이 하나면 앞머리의 표시가, 여럿이면 종류가 말한다.
++    let tile = shown.tile.filter(|_| if several { shown.kind.starts_with(b"tiled") } else { flags & 0x200 != 0 });
++
++    // FFmpeg 는 칸 이름의 첫 글자 여럿을 색 하나로 본다(X · U 도 빨강, V · Y 도 초록, Z · W 도 파랑) — 앞선 것이 이긴다.
++    let colors: &[&[u8]] = if has(shown, b"R") { &[b"R", b"G", b"B", b"A"] } else { &[b"Y", b"A"] };
++    let kinds: Vec<(&[u8], u32)> = shown.channels.iter().copied().filter(|(name, _)| colors.contains(name)).collect();
++    let taken_for_a_color =
++        |name: &[u8]| matches!(name, [c] if b"XUVYWZxuvywzrgba".contains(c)) && !colors.contains(&name) && !name.eq_ignore_ascii_case(b"z");
++    let unlike = shown.channels.iter().any(|(name, _)| taken_for_a_color(name) || [&b"RY"[..], b"BY"].contains(name));
++    let kind = kinds[0].1;
++    if unlike || shown.subsampled || !matches!(kind, HALF | FLOAT) || kinds.iter().any(|(_, k)| *k != kind) || shown.kind.starts_with(b"deep") {
++        return Err(cannot("FFmpeg can't show the channels of this OpenEXR file"));
++    }
++    let lines = match shown.compression {
++        // 없음 · RLE · ZIPS / ZIP · PXR24 / PIZ · B44 · B44A
++        0..=2 => 1,
++        3 | 5 => 16,
++        4 | 6 | 7 => 32,
++        // DWAA · DWAB — 색 셋만 든 줄 그림과, 투명까지 든 half 줄 그림만 맞게 푼다.
++        8 | 9 if tile.is_none() && shown.channels.len() == kinds.len() && matches!((kinds.len(), kind), (3, _) | (4, HALF)) => {
++            [32, 256][usize::from(shown.compression) - 8]
++        }
++        _ => return Err(cannot("FFmpeg can't decompress this OpenEXR file")),
++    };
++
++    let side = |from: i32, to: i32| u32::try_from(i64::from(to) - i64::from(from) + 1).unwrap_or(0);
++    let size = |[left, top, right, bottom]: [i32; 4]| (side(left, right), side(top, bottom));
++    let (shown_size, stored) = (size(shown.display), size(shown.data));
++    for (width, height) in [shown_size, stored] {
++        check_size(width, height)?;
++        if u64::from(width) * u64::from(height) > DEEP_PIXELS {
++            return Err(Error::TooLarge);
++        }
++    }
++    // FFmpeg 는 보이는 창이 0, 0 에서 시작하는 것으로 본다.
++    if shown.display[..2] != [0, 0] {
++        return Err(cannot("the picture of this OpenEXR file doesn't start at 0, 0"));
++    }
++    let count = match tile {
++        Some([width, height]) if width != 0 && height != 0 => u64::from(stored.0.div_ceil(width)) * u64::from(stored.1.div_ceil(height)),
++        Some(_) => return Err(broken()),
++        None => u64::from(stored.1.div_ceil(lines)),
++    };
++    // 부분마다 조각의 자리 표가 머리글 뒤에 차례로 있다.
++    let before = parts[..number].iter().try_fold(0u64, |sum, p| Some(sum + u64::from(p.chunks?) * 8)).ok_or_else(broken)?;
++    let table = usize::try_from(before).ok().and_then(|before| file.0.get(before..)).ok_or_else(broken)?;
++    // 조각의 머리: 부분 번호(여럿일 때), 줄 번호나 타일 자리 넷, 길이. 부분 번호는 떼고 본다.
++    let sized = if tile.is_some() { 16 } else { 4 };
++    let block = |offset: &[u8]| {
++        let at = usize::try_from(u64::from_le_bytes(offset.try_into().ok()?)).ok().filter(|at| *at != 0)?;
++        let block = bytes.get(at.checked_add(if several { 4 } else { 0 })?..)?;
++        let size = Reader(block.get(sized..)?).number()? as usize;
++        block.get(..size.checked_add(sized + 4)?)
++    };
++    let table_size = usize::try_from(count * 8).map_err(|_| broken())?;
++    let blocks = table.get(..table_size).and_then(|table| table.chunks_exact(8).map(block).collect::<Option<Vec<_>>>());
++    let blocks = blocks.ok_or_else(|| cannot("a part of the OpenEXR file is missing"))?;
++    // 같은 조각을 여러 번 적은 표가 파일보다 많은 메모리를 잡게 하지 않는다.
++    if blocks.iter().map(|block| block.len()).sum::<usize>() > bytes.len() {
++        return Err(broken());
++    }
++    let alone = several.then(|| {
++        let flags = flags & !0x1000 | if tile.is_some() { 0x200 } else { 0 };
++        let mut file = [&bytes[..4], &flags.to_le_bytes(), shown.head].concat();
++        let mut at = file.len() + table_size;
++        for block in &blocks {
++            file.extend((at as u64).to_le_bytes());
++            at += block.len();
++        }
++        blocks.iter().for_each(|block| file.extend_from_slice(block));
++        file
++    });
++    Ok(Head { size: shown_size, chroma: shown.chroma.unwrap_or_else(|| chroma("")), alone })
++}
++
++pub(crate) fn decode(ffmpeg: &Path, folder: &Path, bytes: &[u8]) -> Result<Picture, Error> {
++    let head = head(bytes)?;
++    if let Some(alone) = &head.alone {
++        let photo = folder.join(PHOTO);
++        std::fs::write(&photo, alone).map_err(|e| cannot(format!("{}: {e}", photo.display())))?;
++    }
++    // 형식을 바꾸는 필터는 실수를 0 ~ 1 의 정수로 잘라 버린다. 푼 그대로 받는다.
++    let mut args = words(&["-nostdin", "-nostats", "-loglevel", "level+info", "-xerror"]);
++    args.extend(input(folder, "exr_pipe"));
++    args.extend(words(&["-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"]));
++    let (width, height) = head.size;
++    let ran = run(ffmpeg, &args, u64::from(width) * u64::from(height) * 16 + 1)?;
++    check_version(&ran.said)?;
++    // 깨진 조각은 검게 두고 오류라고 적기만 한다.
++    if let Some(trouble) = ran.trouble().or((!ran.well).then_some("it stopped")) {
++        return Err(cannot(format!("FFmpeg: {trouble}")));
++    }
++    let written = ran.said.lines().filter_map(|line| line.split_once(": Video: rawvideo")).next_back();
++    let format = written.and_then(|(_, rest)| rest.split(", ").nth(1)?.split('(').next()).unwrap_or_default();
++    picture(&head, format, &ran.out).ok_or_else(|| cannot(format!("FFmpeg gave no whole picture ({format})")))
++}
++
++/// FFmpeg 가 `format` 으로 낸 표본들(색마다 한 판씩)로 그림을 만든다.
++pub(crate) fn picture(head: &Head, format: &str, samples: &[u8]) -> Option<Picture> {
++    let (order, deep) = format.strip_suffix("le")?.split_at_checked(format.len().checked_sub(5)?)?;
++    // 빨강 · 초록 · 파랑 · 투명이 몇 번째 판에 있는지. 흑백에 투명이 있으면 두 값이 픽셀마다 나란히 온다.
++    let (places, side_by_side): (&[usize], bool) = match order {
++        "gbrap" => (&[2, 0, 1, 3], false),
++        "gbrp" => (&[2, 0, 1], false),
++        "gray" => (&[0, 0, 0], false),
++        "ya" => (&[0, 0, 0, 1], true),
++        _ => return None,
++    };
++    let bytes = match deep {
++        "f16" => 2,
++        "f32" => 4,
++        _ => return None,
++    };
++    let (width, height) = head.size;
++    let pixels = width as usize * height as usize;
++    let planes = places.iter().max()? + 1;
++    if samples.len() != pixels * planes * bytes {
++        return None;
++    }
++    let sample = |place: usize, i: usize| {
++        let at = if side_by_side { i * planes + place } else { place * pixels + i } * bytes;
++        match samples[at..at + bytes] {
++            [a, b] => half(u16::from_le_bytes([a, b])),
++            [a, b, c, d] => f32::from_le_bytes([a, b, c, d]),
++            _ => 0.0,
++        }
++    };
++    // 투명 칸을 비워 둔 채 색만 채운 파일이 있다(실측). 그대로 따르면 아무것도 보이지 않는다.
++    let alpha = places.get(3).filter(|place| (0..pixels).any(|i| sample(**place, i) > 0.0));
++    let pixel = |i: usize| {
++        // 투명은 색에 미리 곱해져 있다.
++        let alpha = alpha.map_or(1.0, |place| sample(*place, i).clamp(0.0, 1.0));
++        let color = |place: usize| if alpha > 0.0 { sample(places[place], i) / alpha } else { 0.0 };
++        [color(0), color(1), color(2), alpha]
++    };
++    Some(Picture { width, height, ..Picture::default() }.with_deep(from_light((0..pixels).map(pixel), &head.chroma)))
++}
+diff --git a/vendor/os-still/src/ffmpeg.rs b/vendor/os-still/src/ffmpeg.rs
+index 70c16fa..7c39ef0 100644
+--- a/vendor/os-still/src/ffmpeg.rs
++++ b/vendor/os-still/src/ffmpeg.rs
+@@ -1,5 +1,5 @@
+-//! 사용자가 받은 FFmpeg 로 열기 — OS 디코더가 없는 Linux 와 이미지 확장이 없는 Windows 에서 HEIC · AVIF 를 파일째 넘겨 그림만 돌려받는다.
+-//! FFmpeg 는 싣지도 받지도 않는다. 부르는 쪽이 경로를 준다.
++//! 사용자가 받은 FFmpeg 로 열기 — OS 디코더가 없는 Linux 와 이미지 확장이 없는 Windows 에서 HEIC · AVIF · JPEG XL 을, 어디서나 OpenEXR([`exr`]) 을
++//! 파일째 넘겨 그림만 돌려받는다. FFmpeg 는 싣지도 받지도 않는다. 부르는 쪽이 경로를 준다. JPEG XL 은 libjxl 을 넣어 만든 FFmpeg 라야 풀고, 투명하면 8.1 이상이라야 한다.
+ //!
+ //! 그릇을 우리가 풀지 않으므로, 무엇이 들었는지는 FFmpeg 가 적는 말로 안다. FFmpeg 는 본그림 · 투명 · 깊이 · 손톱 그림을 구별 없이 늘어놓고
+ //! 아무 말 없이 고르게 하면 가장 큰 한 장을 고르는데, 그것이 아이폰 사진에서는 밝기 보탬 그림이거나 타일 한 장이다(실측 7.0 · 8.0). 그래서 파일이
+@@ -19,8 +19,11 @@ use std::time::{Duration, Instant};
+ use image::ImageDecoder;
+ use image::codecs::jpeg::JpegDecoder;
+ 
+-use crate::{Error, MAX_PIXELS, Picture, check_size, names, names_alpha};
++use crate::light::{Chroma, Curve, chroma, to_srgb};
++use crate::{DEEP_PIXELS, Error, MAX_PIXELS, Picture, check_size, exr, is_exr, is_jxl, names, names_alpha};
+ 
++/// 임시 폴더에 두는 사진 사본의 이름.
++pub(crate) const PHOTO: &str = "photo";
+ /// 한 번 부를 때의 시간 상한. 4800만 화소 HEIC 가 5초쯤이다(실측).
+ const TIME_LIMIT: Duration = Duration::from_secs(60);
+ /// 타일 수 상한. 4800만 화소 아이폰 사진이 200개 안쪽이고, Windows 의 명령줄 길이(32767자) 안에 들어야 한다.
+@@ -30,27 +33,37 @@ const MAX_WORDS: u64 = 4 << 20;
+ /// FFmpeg 8.0 의 libavformat 번호.
+ const OLDEST: u32 = 62;
+ 
+-fn cannot(why: impl Into<String>) -> Error {
++pub(crate) fn cannot(why: impl Into<String>) -> Error {
+     Error::CannotOpen(why.into())
+ }
+ 
+-pub(crate) fn decode(ffmpeg: &Path, bytes: &[u8]) -> Result<Picture, Error> {
++/// `only_deep`: 8비트 그림이면 풀지 않고 거절한다.
++pub(crate) fn decode(ffmpeg: &Path, bytes: &[u8], only_deep: bool) -> Result<Picture, Error> {
+     // 상대 경로는 지금 폴더의 엉뚱한 실행 파일일 수 있다.
+     if !ffmpeg.is_absolute() {
+         return Err(cannot("the path of FFmpeg isn't absolute"));
+     }
+     let folder = Folder::new().map_err(|e| cannot(format!("no temporary folder: {e}")))?;
+-    let photo = folder.0.join("photo");
++    let photo = folder.0.join(PHOTO);
+     std::fs::write(&photo, bytes).map_err(|e| cannot(format!("{}: {e}", photo.display())))?;
+ 
++    if is_exr(bytes) {
++        return exr::decode(ffmpeg, &folder.0, bytes);
++    }
++    let kind = if is_jxl(bytes) { "jpegxl_pipe" } else { "mov" };
+     let mut look = words(&["-nostdin", "-loglevel", "verbose"]);
+-    look.extend(input(&photo));
++    look.extend(input(&folder.0, kind));
+     // 내보낼 파일을 주지 않아 늘 실패로 끝난다. 적는 말만 본다.
+     let Plan { main, color, alpha } = plan(&run(ffmpeg, &look, 0)?.said, bytes)?;
+-    let opened = |graph: &str| render(ffmpeg, &folder.0, &main, graph);
++    if only_deep && !main.deep {
++        return Err(cannot("the picture has eight bits"));
++    }
++    let opened = |graph: &str| render(ffmpeg, &folder.0, kind, &main, graph);
++    // 투명을 한 장으로 합치는 필터가 8비트와 16비트에 따로 있다.
++    let merge = if main.deep { "mergeplanes=map0p=0:map1p=1:map2p=2:map3s=1:map3p=0:format=gbrap16" } else { "alphamerge" };
+     if let Some(alpha) = alpha
+         // 자르거나 뒤집은 뒤의 크기가 다르면 합쳐지지 않는다. 그때는 투명 없이 연다.
+-        && let Ok(picture) = opened(&format!("{color}[p];{alpha}[a];[p][a]alphamerge,format=rgba"))
++        && let Ok(picture) = opened(&format!("{color}{}[p];{alpha}[a];[p][a]{merge},format={}", if main.deep { ",format=gbrp16" } else { "" }, main.pixels()))
+     {
+         return Ok(picture);
+     }
+@@ -68,21 +81,31 @@ pub(crate) struct Plan {
+ 
+ /// FFmpeg 가 `bytes` 를 보고 적은 말(`said`)로 본그림을 부르는 법을 정한다. 바르게 그릴 수 있는지 확실하지 않으면 거절한다.
+ pub(crate) fn plan(said: &str, bytes: &[u8]) -> Result<Plan, Error> {
+-    if libavformat(said).is_none_or(|version| version < OLDEST) {
+-        return Err(cannot("this FFmpeg is older than 8.0"));
+-    }
++    check_version(said)?;
+     let mut shown = pictures(said);
+-    let [main] = shown.extract_if(.., |p| p.main).collect::<Vec<_>>().try_into().map_err(|_| cannot("FFmpeg doesn't say which picture of the file is the main one"))?;
++    // JPEG XL 은 늘 한 장이라 어느 것이 본그림인지 따로 적지 않는다.
++    let [main] = shown
++        .extract_if(.., |p| p.main || is_jxl(bytes))
++        .collect::<Vec<_>>()
++        .try_into()
++        .map_err(|_| cannot("FFmpeg doesn't say which picture of the file is the main one"))?;
+     check_size(main.size.0, main.size.1)?;
+-    // HDR(PQ · HLG)을 이대로 8비트로 옮기면 뿌옇게 나온다(실측). 밝기를 내리는 필터는 판마다 있고 없고가 다르다.
+-    if !matches!(main.transfer.as_str(), "" | "bt709" | "smpte170m" | "iec61966-2-1" | "bt470m" | "bt470bg" | "bt2020-10" | "bt2020-12") {
+-        return Err(cannot(format!("the picture is HDR ({}), which FFmpeg would show with the wrong brightness", main.transfer)));
+-    }
+     let mirrored = names(bytes, &[b"imir"]);
+-    let pixels = if main.unnamed_709 { "scale=in_color_matrix=bt709,format=rgba" } else { "format=rgba" };
+-    let color = filter(&main, mirrored, pixels).ok_or_else(|| cannot("FFmpeg can't put the tiles of the picture together"))?;
++    let matrix = match main.matrix.as_str() {
++        _ if main.unnamed_709 => "scale=in_color_matrix=bt709,",
++        "chroma-derived-nc" => main.renamed(),
++        "" | "gbr" | "bt709" | "fcc" | "bt470bg" | "smpte170m" | "smpte240m" | "bt2020nc" => "",
++        // FFmpeg 는 모르는 행렬을 말없이 BT.601 로 푼다.
++        other => return Err(cannot(format!("FFmpeg would show the picture with the wrong colors ({other})"))),
++    };
++    // JPEG XL 에는 투명을 색에 미리 곱해 둔 것이 있고 FFmpeg 는 그것을 말없이 그대로 준다(실측). 풀어 달라는 말은 8.1 부터 알아들으므로, 8.0 은
++    // 투명한 JPEG XL 을 열지 못한다.
++    let straight = if is_jxl(bytes) && main.clear { ":alpha_modes=straight" } else { "" };
++    let color = filter(&main, mirrored, &format!("{matrix}format={}{straight}", main.pixels()))
++        .ok_or_else(|| cannot("FFmpeg can't put the tiles of the picture together"))?;
+     // 투명이라고 적어 주지 않으므로, 투명이 있는 파일에서 본그림과 크기 · 방향이 같은 그림이 하나뿐일 때 그것으로 본다.
+-    let gray = |picture: &Shown| filter(picture, mirrored, "scale=out_range=full,format=gray");
++    let grays = format!("scale=out_range=full,format={}", if main.deep { "gray16" } else { "gray" });
++    let gray = |picture: &Shown| filter(picture, mirrored, &grays);
+     let whole: Vec<&Shown> = shown.iter().filter(|p| (p.size, p.turn) == (main.size, main.turn)).collect();
+     let alpha = match whole[..] {
+         _ if !names_alpha(bytes) => None,
+@@ -90,20 +113,29 @@ pub(crate) fn plan(said: &str, bytes: &[u8]) -> Result<Plan, Error> {
+         // 투명을 타일마다 따로 붙인 파일은 묶음 없이 늘어놓는다. 타일과 크기 · 수가 같으면 타일과 같은 자리에 놓는다.
+         [] if main.group.is_some() && !mirrored => {
+             let streams: Vec<_> = shown.iter().filter(|p| p.group.is_none() && p.size == main.streams[0].1).flat_map(|p| p.streams.clone()).collect();
+-            if streams.len() == main.streams.len() { gray(&Shown { streams, size: main.size, turn: main.turn, group: main.group, ..Default::default() }) } else { None }
++            if streams.len() == main.streams.len() {
++                gray(&Shown { streams, size: main.size, turn: main.turn, group: main.group, ..Default::default() })
++            } else {
++                None
++            }
+         }
+         _ => None,
+     };
+     Ok(Plan { main, color, alpha })
+ }
+ 
+-fn words(all: &[&str]) -> Vec<OsString> {
++pub(crate) fn check_version(said: &str) -> Result<(), Error> {
++    if libavformat(said).is_none_or(|version| version < OLDEST) { Err(cannot("this FFmpeg is older than 8.0")) } else { Ok(()) }
++}
++
++pub(crate) fn words(all: &[&str]) -> Vec<OsString> {
+     all.iter().map(OsString::from).collect()
+ }
+ 
+-fn input(photo: &Path) -> Vec<OsString> {
+-    let mut args = words(&["-protocol_whitelist", "file", "-format_whitelist", "mov", "-i"]);
+-    args.push(at(photo));
++/// `folder` 에 둔 사본을 `kind` 그릇으로 읽게 하는 인자.
++pub(crate) fn input(folder: &Path, kind: &str) -> Vec<OsString> {
++    let mut args = words(&["-protocol_whitelist", "file", "-format_whitelist", kind, "-f", kind, "-i"]);
++    args.push(at(&folder.join(PHOTO)));
+     args
+ }
+ 
+@@ -115,37 +147,88 @@ fn at(path: &Path) -> OsString {
+ }
+ 
+ /// 필터 `graph` 가 낸 그림. ICC 는 타일을 이어 붙이면 사라져서(실측), 본그림의 첫 스트림을 작은 JPEG 으로 한 번 더 받아 거기서 읽는다.
+-fn render(ffmpeg: &Path, folder: &Path, main: &Shown, graph: &str) -> Result<Picture, Error> {
++fn render(ffmpeg: &Path, folder: &Path, kind: &str, main: &Shown, graph: &str) -> Result<Picture, Error> {
+     let colors = folder.join("colors.jpg");
+     let _ = std::fs::remove_file(&colors);
+     // 끊긴 파일에서 읽힌 데까지만 그린 그림이 온전한 척 나오지 않게 첫 오류에서 멈춘다.
+-    let mut args = words(&["-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-max_pixels", &MAX_PIXELS.to_string()]);
++    let mut args = words(&["-hide_banner", "-nostdin", "-nostats", "-loglevel", "level+info", "-xerror", "-max_pixels", &MAX_PIXELS.to_string()]);
+     if main.group.is_some() {
+         // 타일마다 디코더가 하나씩 뜬다. 스레드를 코어 수만큼씩 잡으면 메모리가 세 배가 된다(실측 309 → 926MB).
+         args.extend(words(&["-threads", "1"]));
+     }
+-    args.extend(input(&folder.join("photo")));
+-    args.extend(words(&["-filter_complex", &format!("{graph}[whole]"), "-map", "[whole]", "-frames:v", "1", "-c:v", "pam", "-f", "image2pipe", "pipe:1"]));
+-    args.extend(words(&["-map", &format!("0:{}", main.streams[0].0), "-vf", "scale=16:16", "-frames:v", "1", "-c:v", "mjpeg", "-f", "image2pipe"]));
++    args.extend(input(folder, kind));
++    args.extend(words(&[
++        "-filter_complex",
++        &format!("{graph}[whole]"),
++        "-map",
++        "[whole]",
++        "-frames:v",
++        "1",
++        "-c:v",
++        "pam",
++        "-f",
++        "image2pipe",
++        "pipe:1",
++    ]));
++    args.extend(words(&[
++        "-map",
++        &format!("0:{}", main.streams[0].0),
++        "-vf",
++        &format!("{}scale=16:16", main.renamed()),
++        "-frames:v",
++        "1",
++        "-c:v",
++        "mjpeg",
++        "-f",
++        "image2pipe",
++    ]));
+     args.push(at(&colors));
+ 
+-    let most = u64::from(main.size.0) * u64::from(main.size.1) * 4 + 256;
++    let most = u64::from(main.size.0) * u64::from(main.size.1) * if main.deep { 8 } else { 4 } + 256;
+     let ran = run(ffmpeg, &args, most)?;
+     if !ran.well {
+-        return Err(cannot(format!("FFmpeg: {}", ran.said.lines().next().unwrap_or("it stopped"))));
++        return Err(cannot(format!("FFmpeg: {}", ran.trouble().unwrap_or("it stopped"))));
+     }
+-    let (width, height, mut rgba) = pam(ran.out).ok_or_else(|| cannot("FFmpeg gave no whole picture"))?;
++    let (width, height, pixels) = pam(ran.out).ok_or_else(|| cannot("FFmpeg gave no whole picture"))?;
+     check_size(width, height)?;
+     // 묶음을 모르는 판은 타일 한 장을 전체인 것처럼 준다.
+     let upright = if main.turn.abs() == 90 { (main.size.1, main.size.0) } else { main.size };
+     if main.group.is_some() && (width, height) != upright {
+         return Err(cannot("FFmpeg gave a part of the picture"));
+     }
++    let (curve, from) = light(main, &ran.said)?;
+     let icc = std::fs::File::open(&colors).ok().and_then(|file| JpegDecoder::new(BufReader::new(file)).ok()?.icc_profile().ok()?);
+-    if icc.is_none() {
+-        to_srgb(&mut rgba, &main.primaries);
++    // 잉크 넷으로 담은 JPEG XL — 검정은 따로 남고 셋만 온다.
++    if icc.as_ref().is_some_and(|icc| icc.get(16..20) == Some(b"CMYK")) {
++        return Err(cannot("FFmpeg can't show CMYK pictures"));
+     }
+-    Ok(Picture { width, height, rgba, icc, camera_preview: false, alpha_lost: false, cut_short: false })
++    // 프로필은 HDR 의 밝기를 말하지 못한다. HDR 이면 우리가 sRGB 로 옮긴 값에 옛 프로필을 붙이지 않는다.
++    let icc = icc.filter(|_| curve == Curve::Srgb);
++    let picture = Picture { width, height, icc, ..Picture::default() };
++    Ok(match pixels {
++        Pixels::Eight(mut rgba) => {
++            if picture.icc.is_none() {
++                to_srgb(&mut rgba, 255, curve, &from);
++            }
++            Picture { rgba, ..picture }
++        }
++        Pixels::Sixteen(mut rgba) => {
++            if picture.icc.is_none() {
++                to_srgb(&mut rgba, 65535, curve, &from);
++            }
++            picture.with_deep(rgba)
++        }
++    })
++}
++
++/// 본그림의 밝기 곡선과 삼원색. 그릇에 적지 않은 파일은 그림을 풀고서야 알게 되어, 그림을 내보내며 적은 말(`said`)을 먼저 본다.
++pub(crate) fn light(main: &Shown, said: &str) -> Result<(Curve, Chroma), Error> {
++    let written = said.split_once("Output #0").and_then(|(_, after)| after.lines().find(|line| line.contains(": Video: ")));
++    let [_, primaries, transfer] = written.map(colors).unwrap_or_default();
++    let transfer = if transfer.is_empty() { &main.transfer } else { &transfer };
++    let curve = Curve::named(transfer)
++        .ok_or_else(|| cannot(format!("the picture is HDR ({transfer}), which FFmpeg would show with the wrong brightness")))?;
++    Ok((curve, chroma(if primaries.is_empty() { &main.primaries } else { &primaries })))
+ }
+ 
+ /// FFmpeg 가 파일에서 찾았다고 적은 그림 하나.
+@@ -159,7 +242,12 @@ pub(crate) struct Shown {
+     /// 색을 나눠 담은 행렬을 적지 않은 HEVC 인데 삼원색은 BT.709 다. Windows 의 인코더가 만든 HEIC 가 그렇고, 담은 행렬도 BT.709 다. FFmpeg 는
+     /// 적지 않은 것을 BT.601 로 읽어 색이 틀어진다(실측). AVIF 에서는 적지 않은 것이 BT.601 이라는 뜻이다.
+     pub unnamed_709: bool,
+-    /// 삼원색 · 밝기 곡선의 이름. 파일이 적지 않았으면 비어 있고, sRGB 로 본다.
++    /// 값이 8비트를 넘고, 16비트로 받아도 될 크기다.
++    pub deep: bool,
++    /// 투명이 한 스트림에 같이 들었다.
++    pub clear: bool,
++    /// 색을 나눠 담은 행렬 · 삼원색 · 밝기 곡선의 이름. 파일이 적지 않았으면 비어 있고, 삼원색과 곡선은 sRGB 로 본다.
++    pub matrix: String,
+     pub primaries: String,
+     pub transfer: String,
+     /// 타일로 나뉜 그림이면 묶음의 번호.
+@@ -168,34 +256,73 @@ pub(crate) struct Shown {
+     pub streams: Vec<(usize, (u32, u32))>,
+ }
+ 
++impl Shown {
++    /// 삼원색에서 셈하는 행렬이면, 같은 값의 이름으로 고쳐 부르는 필터 — FFmpeg 의 크기 필터는 그런 행렬을 받지 않는다(실측).
++    /// BT.709 · BT.2020 의 것은 그 표준의 행렬과 같고, P3 의 것은 BT.709 와 색값 넷(255 가운데) 안으로 같다.
++    fn renamed(&self) -> &'static str {
++        match (self.matrix.as_str(), self.primaries.as_str()) {
++            ("chroma-derived-nc", "bt2020") => "setparams=colorspace=bt2020nc,",
++            ("chroma-derived-nc", _) => "setparams=colorspace=bt709,",
++            _ => "",
++        }
++    }
++
++    /// FFmpeg 에게 달라고 할 픽셀 형식.
++    fn pixels(&self) -> &'static str {
++        if self.deep { "rgba64" } else { "rgba" }
++    }
++}
++
+ /// `Stream group #0:1[0x6]: Tile Grid: …, 80x80 (128x128)` 과 그 아래 `Stream #0:4[0x7]: Video: …, 64x64, … (dependent)` 줄들을 읽는다.
+ pub(crate) fn pictures(said: &str) -> Vec<Shown> {
+     let mut all: Vec<Shown> = Vec::new();
++    // 9.1 은 투명 · 밝기 보탬도 묶음으로 적고 그 안에 앞에서 적은 그림을 다시 늘어놓는다(실측). 처음 보는 그림과 타일 묶음만 센다.
++    let mut new = false;
+     for line in said.lines().map(str::trim_start) {
+         let number = |rest: &str| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
+         let shown = |rest: &str| {
+             let [matrix, primaries, transfer] = colors(rest);
+             let unnamed_709 = matrix.is_empty() && primaries == "bt709" && rest.contains(": hevc");
+-            Shown { main: rest.contains("(default)"), size: size(rest), unnamed_709, primaries, transfer, ..Default::default() }
++            let size = size(rest);
++            Shown {
++                main: rest.contains("(default)"),
++                size,
++                unnamed_709,
++                deep: deep(rest) && u64::from(size.0) * u64::from(size.1) <= DEEP_PIXELS,
++                clear: formats(rest).any(|name| name.starts_with("rgba") || name.starts_with("ya")),
++                matrix,
++                primaries,
++                transfer,
++                ..Default::default()
++            }
+         };
+         if let Some(rest) = line.strip_prefix("Stream group #0:") {
+-            all.push(Shown { group: number(rest), ..shown(rest) });
+-        } else if let Some((rest, number)) = line.strip_prefix("Stream #0:").filter(|rest| rest.contains(": Video: ")).and_then(|rest| Some((rest, number(rest)?))) {
++            let group = number(rest);
++            new = rest.contains(": Tile Grid: ") && all.iter().all(|p| p.group != group);
++            if new {
++                all.push(Shown { group, ..shown(rest) });
++            }
++        } else if let Some((rest, number)) =
++            line.strip_prefix("Stream #0:").filter(|rest| rest.contains(": Video: ")).and_then(|rest| Some((rest, number(rest)?)))
++        {
+             if !rest.contains("(dependent)") {
+                 // 사진 파일에 동영상(움직이는 사진 · 연속 사진)이 같이 들었으면 그것도 "(default)" 다. 시간 단위가 1초인 것이 사진이다(실측).
+                 let still = rest.contains(", 1 tbn");
+-                all.push(Shown { main: still && rest.contains("(default)"), streams: vec![(number, size(rest))], ..shown(rest) });
+-            } else if let Some(grid) = all.last_mut().filter(|p| p.group.is_some()) {
++                new = all.iter().all(|p| p.streams.iter().all(|(stream, _)| *stream != number));
++                if new {
++                    all.push(Shown { main: still && rest.contains("(default)"), streams: vec![(number, size(rest))], ..shown(rest) });
++                }
++            } else if let Some(grid) = all.last_mut().filter(|p| new && p.group.is_some()) {
+                 grid.streams.push((number, size(rest)));
+             }
+         } else if let Some((_, turn)) = line.split_once("rotation of ")
+-            && let Some(last) = all.last_mut().filter(|p| p.group.is_none() || p.streams.is_empty())
++            && let Some(last) = all.last_mut().filter(|p| new && (p.group.is_none() || p.streams.is_empty()))
+         {
+             last.turn = turn.split(' ').next().and_then(|degrees| degrees.parse::<f64>().ok()).map_or(0, |degrees| degrees.round() as i32);
+         } else if line.starts_with("Mastering ")
+-            && let Some(last) = all.last_mut()
++            && let Some(last) = all.last_mut().filter(|p| new && p.transfer.is_empty())
+         {
+-            // 밝기 곡선은 안 적고 HDR 화면의 밝기만 적는 판이 있다(8.0 실측).
++            // 그릇에 밝기 곡선이 없으면 이것만 적힌다(실측). 그림을 푼 뒤에도 곡선을 모르면 열지 않는다.
+             last.transfer = "mastering display metadata".into();
+         }
+     }
+@@ -211,13 +338,25 @@ fn size(line: &str) -> (u32, u32) {
+     line.split(", ").find_map(sized).unwrap_or_default()
+ }
+ 
++/// 쉼표로 나눈 칸마다의 첫 낱말. 그 가운데 하나가 픽셀 형식이다.
++fn formats(line: &str) -> impl Iterator<Item = &str> {
++    line.split(", ").filter_map(|item| item.split(|c: char| !c.is_ascii_alphanumeric()).next())
++}
++
++/// 칸 하나에 두 바이트 넘게 쓰는 픽셀 형식인지. 그런 이름은 `yuv420p10le` · `rgba64le` 처럼 바이트 순서로 끝난다.
++fn deep(line: &str) -> bool {
++    formats(line).any(|name| name.ends_with("le") || name.ends_with("be"))
++}
++
+ /// 픽셀 형식 뒤 괄호의 `(pc, smpte170m/smpte432/bt709, left)` 에서 행렬 · 삼원색 · 밝기 곡선. 셋이 같으면 이름 하나만 적는다.
+ fn colors(line: &str) -> [String; 3] {
+     let named = || {
+         // 다른 괄호 앞에는 빈칸이 있다.
+         let open = line.match_indices('(').find(|(at, _)| line[..*at].ends_with(|c: char| c.is_ascii_alphanumeric()))?.0 + 1;
+         let items = line[open..].split(')').next()?.split(", ");
+-        items.into_iter().find(|item| !matches!(*item, "tv" | "pc" | "left" | "center" | "topleft" | "top" | "bottomleft" | "bottom" | "progressive"))
++        items.into_iter().find(|item| {
++            !item.ends_with(" bpc") && !matches!(*item, "tv" | "pc" | "left" | "center" | "topleft" | "top" | "bottomleft" | "bottom" | "progressive")
++        })
+     };
+     let mut names = named().unwrap_or_default().split('/').map(|name| if name == "unknown" { "" } else { name }.to_string());
+     let matrix = names.next().unwrap_or_default();
+@@ -226,33 +365,10 @@ fn colors(line: &str) -> [String; 3] {
+     [matrix, primaries, transfer]
+ }
+ 
+-/// 넓은 색(P3 · BT.2020)으로 담긴 그림을 sRGB 로 옮긴다. sRGB 가 담지 못하는 색은 가장 가까운 끝 색이 된다.
+-pub(crate) fn to_srgb(rgba: &mut [u8], primaries: &str) {
+-    // 두 삼원색의 색도 좌표(D65 흰색)에서 셈한 행렬이다.
+-    let matrix: [[f32; 3]; 3] = match primaries {
+-        "smpte432" => [[1.22494, -0.22494, 0.0], [-0.04206, 1.04206, 0.0], [-0.01964, -0.07864, 1.09827]],
+-        "bt2020" => [[1.66049, -0.58764, -0.07285], [-0.12455, 1.1329, -0.00835], [-0.01815, -0.10058, 1.11873]],
+-        _ => return,
+-    };
+-    let light: [f32; 256] = std::array::from_fn(|v| match v as f32 / 255.0 {
+-        v if v <= 0.04045 => v / 12.92,
+-        v => ((v + 0.055) / 1.055).powf(2.4),
+-    });
+-    const STEPS: f32 = 16383.0;
+-    let value = |v: f32| if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+-    let values: Vec<u8> = (0..=STEPS as u32).map(|v| (value(v as f32 / STEPS) * 255.0).round() as u8).collect();
+-    for pixel in rgba.chunks_exact_mut(4) {
+-        let from = [0, 1, 2].map(|c| light[usize::from(pixel[c])]);
+-        for (to, row) in pixel.iter_mut().zip(matrix) {
+-            let light = row.iter().zip(from).map(|(m, v)| m * v).sum::<f32>().clamp(0.0, 1.0);
+-            *to = values[(light * STEPS).round() as usize];
+-        }
+-    }
+-}
+-
+ /// 머리말의 `libavformat    62.  3.100 / 62.  3.100` 에서 앞 번호.
+ pub(crate) fn libavformat(said: &str) -> Option<u32> {
+-    said.lines().find_map(|line| line.trim_start().strip_prefix("libavformat")?.trim_start().split('.').next()?.parse().ok())
++    said.lines()
++        .find_map(|line| line.trim_start_matches("[info]").trim_start().strip_prefix("libavformat")?.trim_start().split('.').next()?.parse().ok())
+ }
+ 
+ /// `picture` 를 바로 세운 한 장으로 만드는 필터. `pixels` 는 픽셀 형식을 바꾸는 필터다.
+@@ -263,7 +379,8 @@ pub(crate) fn filter(picture: &Shown, mirrored: bool, pixels: &str) -> Option<St
+     };
+     let (width, height) = picture.size;
+     let tile = picture.streams.first()?.1;
+-    let (columns, rows) = (width.checked_div(tile.0)? + u32::from(width % tile.0 != 0), height.checked_div(tile.1)? + u32::from(height % tile.1 != 0));
++    let (columns, rows) =
++        (width.checked_div(tile.0)? + u32::from(width % tile.0 != 0), height.checked_div(tile.1)? + u32::from(height % tile.1 != 0));
+     let count = picture.streams.len();
+     // 같은 타일을 여러 자리에 쓴 묶음은 스트림이 자리보다 적다.
+     if count > MAX_TILES || u64::from(columns) * u64::from(rows) != count as u64 || picture.streams.iter().any(|(_, size)| *size != tile) {
+@@ -287,29 +404,51 @@ pub(crate) fn filter(picture: &Shown, mirrored: bool, pixels: &str) -> Option<St
+     Some(format!("{inputs}{stack}{pixels},crop={width}:{height}:0:0{turn}"))
+ }
+ 
++#[derive(Debug, PartialEq)]
++pub(crate) enum Pixels {
++    Eight(Vec<u8>),
++    Sixteen(Vec<u16>),
++}
++
+ /// PAM 의 (가로, 세로, RGBA). 끝까지 오지 않았으면 없다.
+-pub(crate) fn pam(mut file: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
++pub(crate) fn pam(mut file: Vec<u8>) -> Option<(u32, u32, Pixels)> {
+     const END: &[u8] = b"ENDHDR\n";
+     let start = file.windows(END.len()).take(256).position(|w| w == END)? + END.len();
+     let head = std::str::from_utf8(&file[..start]).ok()?;
+     let value = |name: &str| head.lines().find_map(|line| line.strip_prefix(name)?.trim().parse::<u32>().ok());
+     let (width, height) = (value("WIDTH ")?, value("HEIGHT ")?);
+-    let whole = u64::from(width) * u64::from(height) * 4 == (file.len() - start) as u64;
+-    if !head.starts_with("P7\n") || value("DEPTH ") != Some(4) || value("MAXVAL ") != Some(255) || !whole {
++    let bytes = match value("MAXVAL ")? {
++        255 => 1,
++        65535 => 2,
++        _ => return None,
++    };
++    if !head.starts_with("P7\n") || value("DEPTH ") != Some(4) || u64::from(width) * u64::from(height) * 4 * bytes != (file.len() - start) as u64 {
+         return None;
+     }
+-    file.drain(..start);
+-    Some((width, height, file))
++    let pixels = if bytes == 2 {
++        Pixels::Sixteen(file[start..].chunks_exact(2).map(|v| u16::from_be_bytes([v[0], v[1]])).collect())
++    } else {
++        file.drain(..start);
++        Pixels::Eight(file)
++    };
++    Some((width, height, pixels))
+ }
+ 
+-struct Ran {
+-    well: bool,
+-    out: Vec<u8>,
+-    said: String,
++pub(crate) struct Ran {
++    pub well: bool,
++    pub out: Vec<u8>,
++    pub said: String,
++}
++
++impl Ran {
++    /// 잘못됐다고 적은 첫 줄(`-loglevel level+…` 으로 불렀을 때).
++    pub(crate) fn trouble(&self) -> Option<&str> {
++        self.said.lines().find(|line| line.contains("[error]") || line.contains("[fatal]"))
++    }
+ }
+ 
+ /// FFmpeg 를 끝까지 돌린다. 표준 출력은 `most` 바이트까지만 읽는다 — 더 쓰면 파이프가 끊겨 스스로 끝난다.
+-fn run(ffmpeg: &Path, args: &[OsString], most: u64) -> Result<Ran, Error> {
++pub(crate) fn run(ffmpeg: &Path, args: &[OsString], most: u64) -> Result<Ran, Error> {
+     let mut command = Command::new(ffmpeg);
+     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+     #[cfg(windows)]
+diff --git a/vendor/os-still/src/image_io.rs b/vendor/os-still/src/image_io.rs
+index e150b66..846374c 100644
+--- a/vendor/os-still/src/image_io.rs
++++ b/vendor/os-still/src/image_io.rs
+@@ -1,4 +1,4 @@
+-//! macOS — ImageIO. HEIC · AVIF · RAW 를 시스템이 푼다. RAW 는 macOS 판마다 여는 기종이 다르다.
++//! macOS — ImageIO. HEIC · AVIF · RAW 와, macOS 14 부터 JPEG XL 을 시스템이 푼다. RAW 는 macOS 판마다 여는 기종이 다르다.
+ //!
+ //! 회전 · 색 · 투명 · DNG 크기는 CI 의 macOS 실행기에서 시험이 본다. 실물 카메라 RAW 는 Mac 에서 열어 보지 못했다.
+ 
+@@ -6,10 +6,11 @@ use std::ptr::NonNull;
+ 
+ use image::metadata::Orientation;
+ use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize};
+-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB};
++use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB};
+ use objc2_image_io::{CGImageSource, kCGImagePropertyOrientation, kCGImageSourceTypeIdentifierHint};
+ 
+-use crate::{Error, Picture, check_size, names_alpha};
++use crate::light::{Chroma, Curve, chroma, to_srgb};
++use crate::{DEEP_PIXELS, Error, Picture, check_size, names_alpha};
+ 
+ #[link(name = "CoreServices", kind = "framework")]
+ unsafe extern "C" {
+@@ -18,7 +19,8 @@ unsafe extern "C" {
+ }
+ 
+ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture, Error> {
+-    let cannot = |why: &str| Error::CannotOpen(why.into());
++    // RAW 디코더는 늘 있다.
++    let cannot = |why: &str| if raw { Error::UnknownCamera(why.into()) } else { Error::CannotOpen(why.into()) };
+     let data = CFData::from_bytes(bytes);
+     // 확장자로 형식을 귀띔한다 — RAW 는 겉이 TIFF 라 내용만 주면 못 알아보는 것이 있다. 이름이 `.tif` 인 RAW 는 그 귀띔 때문에 보통 TIFF 로 열린다.
+     let extension = if raw && matches!(extension, "tif" | "tiff") { "dng" } else { extension };
+@@ -47,38 +49,66 @@ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture
+     let (stored_width, stored_height) = (width.try_into().unwrap_or(u32::MAX), height.try_into().unwrap_or(u32::MAX));
+     check_size(stored_width, stored_height)?;
+ 
+-    // 픽셀은 파일의 색 공간 그대로 받고 ICC 를 함께 준다. 그 공간에 8비트 RGBA 로 그릴 수 없으면(회색조 · CMYK · 확장 범위) sRGB 로 바꿔 받는다.
++    // 픽셀은 파일의 색 공간 그대로 받고 ICC 를 함께 준다. 그 공간의 RGBA 로 그릴 수 없으면(회색조 · CMYK · 확장 범위) sRGB 로 바꿔 받는다.
+     // SAFETY: 프레임워크가 주는 상수다.
+     let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
+-    let (rgba, space) = [CGImage::color_space(Some(&image)), srgb]
+-        .into_iter()
+-        .flatten()
+-        .find_map(|space| Some((draw(&image, width, height, &space)?, space)))
+-        .ok_or_else(|| cannot("CoreGraphics can't draw the picture"))?;
+-    let icc = CGColorSpace::icc_data(Some(&space)).map(|d| d.to_vec());
++    let spaces = [CGImage::color_space(Some(&image)), srgb];
++    let empty = Picture { width: stored_width, height: stored_height, ..Picture::default() };
++    let deep = CGImage::bits_per_component(Some(&image)) > 8 && width as u64 * height as u64 <= DEEP_PIXELS;
++    let picture = if let Some((deep, icc)) = deep.then(|| drawn::<u16>(&image, &spaces)).flatten() {
++        Picture { icc, ..empty.with_deep(deep) }
++    } else {
++        let (rgba, icc) = drawn::<u8>(&image, &spaces).ok_or_else(|| cannot("CoreGraphics can't draw the picture"))?;
++        Picture { rgba, icc, ..empty }
++    };
+ 
+     // ImageIO 는 저장된 방향 그대로 주고 회전값을 따로 알려 준다.
+     let orientation = orientation.and_then(|o| Orientation::from_exif(o.try_into().ok()?)).unwrap_or(Orientation::NoTransforms);
+     // ImageIO 는 AVIF 의 투명 보조 그림을 합쳐 준다(macOS 26 에서 시험이 본다). 합치지 않은 그림이 왔을 때만 알린다.
+     let opaque = matches!(CGImage::alpha_info(Some(&image)), CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipFirst | CGImageAlphaInfo::NoneSkipLast);
+     let alpha_lost = !raw && opaque && names_alpha(bytes);
+-    Ok(Picture { width: stored_width, height: stored_height, rgba, icc, camera_preview: false, alpha_lost, cut_short: false }.upright(orientation))
++    Ok(Picture { alpha_lost, ..picture }.upright(orientation))
++}
++
++/// HDR 인 색 공간의 밝기 곡선과 삼원색. CoreGraphics 가 붙인 이름(`kCGColorSpaceITUR_2100_PQ` 등)으로 안다 — 물어보는 함수는 옛 macOS 에 없어, 부르면 앱이 뜨지 않는다.
++fn hdr(space: &CGColorSpace) -> Option<(Curve, Chroma)> {
++    let name = CGColorSpace::name(Some(space))?.to_string();
++    let curve = [("_PQ", Curve::Pq), ("_HLG", Curve::Hlg)].into_iter().find(|(mark, _)| name.contains(mark))?.1;
++    let primaries = [("P3", "smpte432"), ("709", "bt709")].into_iter().find(|(mark, _)| name.contains(mark)).map_or("bt2020", |(_, name)| name);
++    Some((curve, chroma(primaries)))
++}
++
++/// `spaces` 가운데 그릴 수 있는 첫 색 공간의 픽셀과 ICC 프로필. 프로필은 HDR 의 밝기를 말하지 못하므로, 그런 그림은 여기서 sRGB 로 옮긴다.
++fn drawn<T: Copy + Default + Into<u32> + TryFrom<u32>>(
++    image: &CGImage,
++    spaces: &[Option<CFRetained<CGColorSpace>>],
++) -> Option<(Vec<T>, Option<Vec<u8>>)> {
++    let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
++    let (mut rgba, space) = spaces.iter().flatten().find_map(|space| Some((draw::<T>(image, width, height, space)?, space)))?;
++    if let Some((curve, from)) = hdr(space) {
++        to_srgb(&mut rgba, if size_of::<T>() == 2 { 65535 } else { 255 }, curve, &from);
++        return Some((rgba, None));
++    }
++    Some((rgba, CGColorSpace::icc_data(Some(space)).map(|d| d.to_vec())))
+ }
+ 
+-/// `image` 를 `space` 의 RGBA 8비트로 그린다. CoreGraphics 는 알파를 곱한 형식으로만 그려 주므로 뒤에 되돌린다.
+-fn draw(image: &CGImage, width: usize, height: usize, space: &CGColorSpace) -> Option<Vec<u8>> {
+-    let mut rgba = vec![0u8; width * height * 4];
++/// `image` 를 `space` 의 RGBA 로 그린다(`T` 는 u8 이나 u16). CoreGraphics 는 알파를 곱한 형식으로만 그려 주므로 뒤에 되돌린다.
++fn draw<T: Copy + Default + Into<u32> + TryFrom<u32>>(image: &CGImage, width: usize, height: usize, space: &CGColorSpace) -> Option<Vec<T>> {
++    let bytes = size_of::<T>();
++    let (order, most) = if bytes == 2 { (CGImageByteOrderInfo::Order16Little.0, 65535) } else { (0, 255) };
++    let mut rgba = vec![T::default(); width * height * 4];
+     // SAFETY: 버퍼는 줄 길이 × 줄 수만큼이고, 그림판은 이 블록에서 끝난다.
+     unsafe {
+-        let canvas = CGBitmapContextCreate(rgba.as_mut_ptr().cast(), width, height, 8, width * 4, Some(space), CGImageAlphaInfo::PremultipliedLast.0)?;
++        let form = CGImageAlphaInfo::PremultipliedLast.0 | order;
++        let canvas = CGBitmapContextCreate(rgba.as_mut_ptr().cast(), width, height, bytes * 8, width * 4 * bytes, Some(space), form)?;
+         let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(width as f64, height as f64));
+         CGContext::draw_image(Some(&canvas), whole, Some(image));
+     }
+     for pixel in rgba.chunks_exact_mut(4) {
+-        let alpha = u32::from(pixel[3]);
+-        if alpha != 0 && alpha != 255 {
++        let alpha: u32 = pixel[3].into();
++        if alpha != 0 && alpha != most {
+             for c in &mut pixel[..3] {
+-                *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
++                *c = T::try_from((((*c).into() * most + alpha / 2) / alpha).min(most)).unwrap_or(*c);
+             }
+         }
+     }
+diff --git a/vendor/os-still/src/lib.rs b/vendor/os-still/src/lib.rs
+index 6807940..93a8dbb 100644
+--- a/vendor/os-still/src/lib.rs
++++ b/vendor/os-still/src/lib.rs
+@@ -1,18 +1,20 @@
+-//! OS 로 사진 열기 — HEIC · AVIF · 카메라 RAW 를 우리 코드로 풀지 않고 Windows 는 WIC, macOS 는 ImageIO 에 맡긴다(우리 배포물에 디코더를
+-//! 싣지 않는다). 세 편집기가 한 벌을 같이 쓴다.
++//! OS 로 사진 열기 — HEIC · AVIF · JPEG XL · 카메라 RAW 를 우리 코드로 풀지 않고 Windows 는 WIC, macOS 는 ImageIO 에 맡긴다(우리 배포물에
++//! 디코더를 싣지 않는다). 세 편집기가 한 벌을 같이 쓴다.
+ //!
+-//! 부르는 쪽은 스스로 못 여는 형식만 넘긴다. OS 가 HEIC · AVIF 를 못 열면(없는 확장 · Linux) 사용자가 받은 FFmpeg 에 파일째 넘긴다. 카메라 RAW 를
+-//! 못 열면(없는 확장 · 모르는 기종 · Linux) 파일 속 미리보기를 돌려주고 [`Picture::camera_preview`] 로 밝힌다 — FFmpeg 는 RAW 를 카메라처럼
+-//! 현상하지 못해 쓰지 않는다. 사진이 온전하지 않다는 칸([`Picture::camera_preview`] · [`Picture::alpha_lost`] · [`Picture::cut_short`])이 켜져
+-//! 있으면 화면에도 적어야 한다.
++//! 부르는 쪽은 스스로 못 여는 형식만 넘긴다. OS 가 HEIC · AVIF · JPEG XL 을 못 열면(없는 확장 · Linux) 사용자가 받은 FFmpeg 에 파일째 넘긴다.
++//! OpenEXR 은 처음부터 FFmpeg 로 연다. 카메라 RAW 를 못 열면(없는 확장 · 모르는 기종 · Linux) 파일 속 미리보기를 돌려주고
++//! [`Picture::camera_preview`] 로 밝힌다 — FFmpeg 는 RAW 를 카메라처럼 현상하지 못해 쓰지 않는다. HDR 그림은 sRGB 로 옮겨 준다. 사진이 온전하지
++//! 않다는 칸([`Picture::camera_preview`] · [`Picture::alpha_lost`] · [`Picture::cut_short`])이 켜져 있으면 화면에도 적어야 한다.
+ 
+ use std::path::Path;
+ 
+ use image::metadata::Orientation;
+-use image::{DynamicImage, RgbaImage};
++use image::{DynamicImage, ImageBuffer, RgbaImage};
+ 
+ mod cut_short;
++mod exr;
+ mod ffmpeg;
++mod light;
+ mod preview;
+ mod tiff;
+ 
+@@ -29,14 +31,20 @@ pub const MAX_BYTES: usize = 1 << 30;
+ pub const MAX_SIDE: u32 = 65_535;
+ /// 픽셀 수 상한 — RGBA 로 1GiB. 작은 파일이 큰 크기를 적어 메모리를 채우는 것을 막는다.
+ pub const MAX_PIXELS: u64 = 1 << 28;
++/// 16비트나 실수로 받는 픽셀 수의 상한 — 옮기는 동안 픽셀마다 28바이트까지 쓴다. 이보다 크면 8비트로만 받는다. 1억 200만 화소 카메라와 16384 × 8192 짜리
++/// 배경 그림까지는 든다.
++const DEEP_PIXELS: u64 = 1 << 27;
+ 
+ /// 바로 세운 그림(회전값을 이미 적용했다 — 다시 돌리지 말 것).
+-#[derive(Debug, Clone, PartialEq, Eq)]
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub struct Picture {
+     pub width: u32,
+     pub height: u32,
+-    /// 위 줄부터, 알파를 곱하지 않은 RGBA 8비트. 10비트 AVIF 와 RAW 도 Windows 디코더는 8비트로만 준다(실측) — 더 넓은 칸을 둘 까닭이 없다.
++    /// 위 줄부터, 알파를 곱하지 않은 RGBA 8비트.
+     pub rgba: Vec<u8>,
++    /// 원본이 8비트를 넘고 디코더가 그만큼 준 그림이면, 같은 픽셀의 16비트 값(0 ~ 65535). 색은 `rgba` 와 같은 `icc` 로 읽는다.
++    /// 1억 3400만 화소를 넘는 그림에는 없다.
++    pub rgba16: Option<Vec<u16>>,
+     /// 픽셀의 ICC 프로필. 없으면 sRGB 로 본다.
+     pub icc: Option<Vec<u8>>,
+     /// 본그림이 아니라 카메라가 파일에 넣어 둔 미리보기다 — 본그림보다 작을 수 있고, 카메라가 색과 노출을 이미 정한 그림이다.
+@@ -45,30 +53,49 @@ pub struct Picture {
+     pub alpha_lost: bool,
+     /// RAW 파일의 뒷부분이 없다 — 그림 일부가 비거나 깨져 있을 수 있다. 확실할 때만 켠다.
+     pub cut_short: bool,
++    /// HDR 그림인데 OS 가 어떤 곡선인지 말하지 않아 밝기를 짐작했다.
++    light_guessed: bool,
+ }
+ 
+ impl Picture {
+     /// 저장된 방향의 그림을 세운다.
+     fn upright(mut self, orientation: Orientation) -> Self {
+         if orientation != Orientation::NoTransforms {
+-            let stored = RgbaImage::from_raw(self.width, self.height, self.rgba).expect("rgba holds width * height pixels");
+-            let mut turned = DynamicImage::ImageRgba8(stored);
++            let whole = "the pixels are width * height";
++            let mut turned = DynamicImage::ImageRgba8(RgbaImage::from_raw(self.width, self.height, self.rgba).expect(whole));
+             turned.apply_orientation(orientation);
++            self.rgba16 = self.rgba16.map(|deep| {
++                let mut turned = DynamicImage::ImageRgba16(ImageBuffer::from_raw(self.width, self.height, deep).expect(whole));
++                turned.apply_orientation(orientation);
++                turned.into_rgba16().into_raw()
++            });
+             (self.width, self.height) = (turned.width(), turned.height());
+             self.rgba = turned.into_rgba8().into_raw();
+         }
+         self
+     }
+ 
++    /// 픽셀을 16비트 값 `deep` 으로 채운다. 8비트 칸은 거기서 셈한다.
++    fn with_deep(self, deep: Vec<u16>) -> Self {
++        Self { rgba: deep.iter().map(|v| ((u32::from(*v) + 128) / 257) as u8).collect(), rgba16: Some(deep), ..self }
++    }
++
+     /// 불투명하게 온 이 그림에 `also` 의 투명을 입힌다. 색과 방향은 그대로 둔다. 다른 그림이거나 거기에도 투명이 없으면 그대로다.
+     fn with_alpha_of(mut self, also: &Self) -> Self {
+         let size = (self.width, self.height);
+         if !also.alpha_lost && size == (also.width, also.height) && same_picture(size, &self.rgba, &also.rgba) {
+-            self.rgba.chunks_exact_mut(4).zip(also.rgba.chunks_exact(4)).for_each(|(pixel, also)| pixel[3] = also[3]);
++            self.set_alpha(also.rgba.chunks_exact(4).map(|pixel| pixel[3]));
+             self.alpha_lost = false;
+         }
+         self
+     }
++
++    fn set_alpha(&mut self, alpha: impl Iterator<Item = u8> + Clone) {
++        self.rgba.chunks_exact_mut(4).zip(alpha.clone()).for_each(|(pixel, alpha)| pixel[3] = alpha);
++        if let Some(deep) = &mut self.rgba16 {
++            deep.chunks_exact_mut(4).zip(alpha).for_each(|(pixel, alpha)| pixel[3] = u16::from(alpha) * 257);
++        }
++    }
+ }
+ 
+ /// 크기가 같은 두 RGBA 그림이 같은 자리에 같은 것을 보이는지(투명은 빼고).
+@@ -86,6 +113,8 @@ pub enum Error {
+     CutShort,
+     /// 이 컴퓨터로는 못 연다(까닭은 로그용 영어).
+     CannotOpen(String),
++    /// RAW 디코더가 있는데 이 파일은 열지 못한다(모르는 기종이거나 망가진 파일) — 이미지 확장을 받아도 열리지 않는다.
++    UnknownCamera(String),
+ }
+ 
+ impl std::fmt::Display for Error {
+@@ -94,12 +123,23 @@ impl std::fmt::Display for Error {
+             Self::TooLarge => f.write_str("the picture is too large"),
+             Self::CutShort => f.write_str("the end of the raw file is missing"),
+             Self::CannotOpen(why) => write!(f, "the operating system can't open the picture: {why}"),
++            Self::UnknownCamera(why) => write!(f, "the operating system doesn't know this camera's raw files: {why}"),
+         }
+     }
+ }
+ 
+ impl std::error::Error for Error {}
+ 
++impl Error {
++    /// 앞서 부른 디코더가 못 연 까닭을 앞에 붙인다.
++    fn after(self, first: &str) -> Self {
++        match self {
++            Self::CannotOpen(why) => Self::CannotOpen(format!("{first}; {why}")),
++            e => e,
++        }
++    }
++}
++
+ /// `bytes` 를 연다. `name` 은 확장자만 쓴다 — RAW 는 대부분 TIFF 라 내용만으로는 OS 가 알아보지 못하는 것이 있다.
+ /// `ffmpeg` 는 사용자가 받은 FFmpeg 실행 파일의 절대 경로다. 없으면 OS 가 여는 것만 연다.
+ /// 2400만 화소 RAW 에 1초 넘게 걸린다(실측) — 창 스레드에서 부르지 말 것.
+@@ -110,26 +150,47 @@ pub fn decode(bytes: &[u8], name: &str, ffmpeg: Option<&Path>) -> Result<Picture
+     let extension = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+     let raw = may_be_camera_raw(bytes);
+     // 디버그 빌드에서만 있는 스위치 — 디코더가 없는 컴퓨터의 화면을 이 컴퓨터에서 본다.
+-    let opened = if cfg!(debug_assertions) && std::env::var_os("OS_STILL_NO_SYSTEM").is_some() {
+-        Err(Error::CannotOpen("OS_STILL_NO_SYSTEM is set".into()))
+-    } else {
+-        os::decode(bytes, &extension, raw)
++    let by_system = || {
++        if cfg!(debug_assertions) && std::env::var_os("OS_STILL_NO_SYSTEM").is_some() {
++            Err(Error::CannotOpen("OS_STILL_NO_SYSTEM is set".into()))
++        } else {
++            os::decode(bytes, &extension, raw)
++        }
+     };
+     if raw {
+         let cut_short = cut_short::is_cut_short(bytes);
+-        return match opened {
+-            Err(Error::CannotOpen(why)) => preview::decode(bytes).ok_or(if cut_short { Error::CutShort } else { Error::CannotOpen(why) }),
++        return match by_system() {
++            Err(why @ (Error::CannotOpen(_) | Error::UnknownCamera(_))) => {
++                preview::decode(bytes).ok_or(if cut_short { Error::CutShort } else { why })
++            }
+             opened => opened,
+         }
+         .map(|picture| Picture { cut_short, ..picture });
+     }
++    let by_ffmpeg = |ffmpeg| ffmpeg::decode(ffmpeg, bytes, false);
++    // OpenEXR 은 FFmpeg 가 먼저다 — Windows 에는 여는 디코더가 없고, macOS 의 것은 정수로 받으면 흰색보다 밝은 곳이 잘린다.
++    if is_exr(bytes) {
++        return match ffmpeg.map(by_ffmpeg) {
++            Some(Err(Error::CannotOpen(why))) => by_system().map_err(|e| e.after(&why)),
++            Some(done) => done,
++            None => by_system(),
++        };
++    }
+     // HEIF · AVIF 에서는 미리보기를 찾지 않는다 — EXIF 에 든 손톱만 한 그림을 사진이라고 돌려주게 된다.
+-    match (opened, ffmpeg) {
+-        (Err(Error::CannotOpen(why)), Some(ffmpeg)) => ffmpeg::decode(ffmpeg, bytes).map_err(|e| match e {
+-            Error::CannotOpen(also) => Error::CannotOpen(format!("{why}; {also}")),
+-            e => e,
++    match (by_system(), ffmpeg) {
++        (Err(Error::CannotOpen(why)), Some(ffmpeg)) => by_ffmpeg(ffmpeg).map_err(|e| e.after(&why)),
++        // Windows 는 곡선을 말하지 않고, 색을 나누지 않고 담은 HDR 그림은 틀린 색으로 준다(실측). FFmpeg 는 둘 다 안다.
++        (Ok(picture), Some(ffmpeg)) if picture.light_guessed => Ok(match by_ffmpeg(ffmpeg) {
++            Ok(exact) if (exact.width, exact.height) == (picture.width, picture.height) => {
++                if exact.alpha_lost {
++                    exact.with_alpha_of(&picture)
++                } else {
++                    exact
++                }
++            }
++            _ => picture,
+         }),
+-        (Ok(picture), Some(ffmpeg)) if picture.alpha_lost => Ok(match ffmpeg::decode(ffmpeg, bytes) {
++        (Ok(picture), Some(ffmpeg)) if picture.alpha_lost => Ok(match by_ffmpeg(ffmpeg) {
+             Ok(also) => picture.with_alpha_of(&also),
+             Err(_) => picture,
+         }),
+@@ -137,6 +198,25 @@ pub fn decode(bytes: &[u8], name: &str, ffmpeg: Option<&Path>) -> Result<Picture
+     }
+ }
+ 
++/// [`decode`] 가 8비트로 준 `picture` 의 16비트 값을 `ffmpeg` 에게 받는다 — Windows 의 디코더는 HDR 이 아니면 10 · 12비트 AVIF · HEIC 도 8비트로만
++/// 준다(실측). 8비트로 충분한 편집기는 부르지 않는다. `bytes` 가 8비트 그림이거나 FFmpeg 가 다른 그림을 주면 `picture` 그대로다.
++pub fn deepen(picture: Picture, bytes: &[u8], ffmpeg: &Path) -> Picture {
++    let size = (picture.width, picture.height);
++    if picture.rgba16.is_some() || may_be_camera_raw(bytes) {
++        return picture;
++    }
++    match ffmpeg::decode(ffmpeg, bytes, true) {
++        Ok(deep) if size == (deep.width, deep.height) && same_picture(size, &deep.rgba, &picture.rgba) => {
++            if deep.alpha_lost {
++                deep.with_alpha_of(&picture)
++            } else {
++                deep
++            }
++        }
++        _ => picture,
++    }
++}
++
+ /// HEIF · AVIF 에 투명 보조 그림이 있는지 — 표준이 그 그림에 붙이게 한 이름만 찾는다.
+ fn names_alpha(bytes: &[u8]) -> bool {
+     // 차례로 MIAF(AVIF 와 새 HEIC) · HEVC · AVC 의 이름. 끝의 0 까지 본다 — 같은 앞머리의 다른 번호는 깊이 같은 다른 그림이다.
+@@ -151,7 +231,16 @@ fn names(bytes: &[u8], names: &[&[u8]]) -> bool {
+ /// HEIF · AVIF · JPEG XL · OpenEXR 이 아니면 카메라 RAW 로 본다. RAW 앞머리는 제조사마다 달라 다 적을 수 없고, 어떤 형식인지는 부르는 쪽이 이미 가렸다.
+ fn may_be_camera_raw(bytes: &[u8]) -> bool {
+     let iso_picture = bytes.get(4..8) == Some(b"ftyp") && bytes.get(8..12) != Some(b"crx ");
+-    !(iso_picture || bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL ") || bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]))
++    !(iso_picture || is_jxl(bytes) || is_exr(bytes))
++}
++
++/// JPEG XL 의 두 앞머리 — 그림만 담은 것과 상자에 담은 것.
++fn is_jxl(bytes: &[u8]) -> bool {
++    bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
++}
++
++fn is_exr(bytes: &[u8]) -> bool {
++    bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01])
+ }
+ 
+ /// 픽셀을 풀기 전에 부른다.
+diff --git a/vendor/os-still/src/light.rs b/vendor/os-still/src/light.rs
+new file mode 100644
+index 0000000..0af84c1
+--- /dev/null
++++ b/vendor/os-still/src/light.rs
+@@ -0,0 +1,356 @@
++//! 빛의 양으로 풀어 sRGB 로 옮기기 — 넓은 색(P3 · BT.2020 · 파일이 적은 색도)과 HDR(PQ · HLG · 선형). 식과 상수는 모두 공개 표준의 것이다:
++//! IEC 61966-2-1(sRGB), ITU-R BT.2100(PQ · HLG), BT.2408(기준 흰색 203 cd/m²), BT.2390(밝은 쪽을 접는 EETF).
++
++/// 색도 좌표 넷: 빨강 · 초록 · 파랑 · 흰색의 (x, y).
++pub(crate) type Chroma = [[f32; 2]; 4];
++type Matrix = [[f32; 3]; 3];
++
++const D65: [f32; 2] = [0.3127, 0.3290];
++const BT709: Chroma = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06], D65];
++const P3: Chroma = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060], D65];
++const BT2020: Chroma = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046], D65];
++/// 색 대신 CIE XYZ 를 그대로 담았다는 표시. 흰색이 (1/3, 1/3)이라고 적지만 그것에 맞춰 옮기면 색이 틀어진다.
++const XYZ: Chroma = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [1.0 / 3.0; 2]];
++
++/// 1.0 = 흰색으로 두는 밝기(cd/m²)와, HDR 그림의 가장 밝은 곳으로 보는 밝기.
++pub(crate) const WHITE: f32 = 203.0;
++const BRIGHTEST: f32 = 1000.0;
++
++/// 값을 빛의 양으로 푸는 곡선.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Curve {
++    /// sRGB 와, 같은 것으로 보는 SDR 곡선들
++    Srgb,
++    Linear,
++    Pq,
++    Hlg,
++}
++
++impl Curve {
++    /// FFmpeg 가 적는 이름에서. 모르는 곡선이면 없다.
++    pub(crate) fn named(name: &str) -> Option<Self> {
++        Some(match name {
++            "" | "bt709" | "smpte170m" | "iec61966-2-1" | "bt470m" | "bt470bg" | "bt2020-10" | "bt2020-12" => Self::Srgb,
++            "linear" => Self::Linear,
++            "smpte2084" => Self::Pq,
++            "arib-std-b67" => Self::Hlg,
++            _ => return None,
++        })
++    }
++
++    /// 0 ~ 1 의 값 하나를 빛의 양으로(1.0 = 흰색). HLG 는 여기까지가 장면의 빛이고, 화면의 빛은 [`hlg_screen`] 이 낸다.
++    fn light(self, v: f32) -> f32 {
++        match self {
++            Self::Linear => v,
++            Self::Srgb if v <= 0.04045 => v / 12.92,
++            Self::Srgb => ((v + 0.055) / 1.055).powf(2.4),
++            Self::Pq => pq_light(v) / WHITE,
++            Self::Hlg if v <= 0.5 => v * v / 3.0,
++            Self::Hlg => (((v - HLG_C) / HLG_A).exp() + HLG_B) / 12.0,
++        }
++    }
++}
++
++const PQ_M: [f32; 2] = [2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0];
++const PQ_C: [f32; 3] = [3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0];
++const HLG_A: f32 = 0.178_832_77;
++const HLG_B: f32 = 1.0 - 4.0 * HLG_A;
++const HLG_C: f32 = 0.559_910_7;
++
++/// PQ 값 → cd/m²
++fn pq_light(v: f32) -> f32 {
++    let v = v.powf(1.0 / PQ_M[1]);
++    10_000.0 * ((v - PQ_C[0]).max(0.0) / (PQ_C[1] - PQ_C[2] * v)).powf(1.0 / PQ_M[0])
++}
++
++/// cd/m² → PQ 값
++fn pq(light: f32) -> f32 {
++    let v = (light / 10_000.0).max(0.0).powf(PQ_M[0]);
++    ((PQ_C[0] + PQ_C[1] * v) / (1.0 + PQ_C[2] * v)).powf(PQ_M[1])
++}
++
++/// HLG 의 장면 빛 → 1000 cd/m² 화면의 빛(1.0 = 흰색).
++fn hlg_screen(scene: [f32; 3]) -> [f32; 3] {
++    let luminance = 0.2627 * scene[0] + 0.678 * scene[1] + 0.0593 * scene[2];
++    scene.map(|c| c * luminance.max(0.0).powf(0.2) * BRIGHTEST / WHITE)
++}
++
++/// 가장 밝은 곳이 `peak`(1.0 = 흰색)인 그림을 1.0 안으로 접는 배율 — 빛의 양(제곱근으로 나눈 칸)마다. 흰색보다 밝은 곳이 없으면 접지 않는다.
++struct Fold {
++    peak: f32,
++    scale: Vec<f32>,
++}
++
++impl Fold {
++    fn new(peak: f32) -> Option<Self> {
++        let peak = peak.min(BRIGHTEST / WHITE);
++        if peak <= 1.0 {
++            return None;
++        }
++        let top = pq(peak * WHITE);
++        let most = pq(WHITE) / top;
++        let knee = 1.5 * most - 0.5;
++        let fold = |light: f32| {
++            let v = pq(light * WHITE) / top;
++            if v <= knee {
++                return light;
++            }
++            let t = (v - knee) / (1.0 - knee);
++            let (t2, t3) = (t * t, t * t * t);
++            let v = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) + (3.0 * t2 - 2.0 * t3) * most;
++            pq_light(v * top) / WHITE
++        };
++        let scale = (0..=STEPS)
++            .map(|i| i as f32 / STEPS as f32)
++            .map(|root| if root == 0.0 { 1.0 } else { fold(root * root * peak) / (root * root * peak) })
++            .collect();
++        Some(Self { peak, scale })
++    }
++
++    /// 색조가 틀어지지 않게 셋을 같은 배율로 줄인다.
++    fn apply(&self, light: [f32; 3]) -> [f32; 3] {
++        let brightest = light[0].max(light[1]).max(light[2]);
++        if brightest <= 0.0 {
++            return light;
++        }
++        // 흰색 다섯 배(1000 cd/m²)보다 밝은 곳은 흰색이 된다.
++        let scale = if brightest < self.peak { read(&self.scale, (brightest / self.peak).sqrt()) } else { self.scale[STEPS] * self.peak / brightest };
++        light.map(|c| c * scale)
++    }
++}
++
++const STEPS: usize = 4096;
++
++/// 같은 간격으로 잰 표에서 `at`(0 ~ 1)의 값.
++fn read(table: &[f32], at: f32) -> f32 {
++    let at = at * (table.len() - 1) as f32;
++    let left = (at as usize).min(table.len() - 2);
++    table[left] + (table[left + 1] - table[left]) * (at - left as f32)
++}
++
++/// 빛의 양을 sRGB 값으로 옮기는 셈. 그림 하나에 하나씩 만든다.
++struct ToSrgb {
++    matrix: Option<Matrix>,
++    fold: Option<Fold>,
++    /// sRGB 곡선 — 어두운 쪽이 촘촘하게 빛의 양의 제곱근으로 나눴다.
++    value: Vec<f32>,
++}
++
++impl ToSrgb {
++    /// `brightest`: 그림에서 가장 밝은 값(1.0 = 흰색).
++    fn new(from: &Chroma, brightest: f32) -> Self {
++        let value = |light: f32| if light <= 0.003_130_8 { light * 12.92 } else { 1.055 * light.powf(1.0 / 2.4) - 0.055 };
++        let value = (0..=STEPS).map(|i| value((i as f32 / STEPS as f32).powi(2))).collect();
++        // 파일이 적은 색도가 삼원색을 이루지 않으면(모두 0 등) 셈할 수 없다. 적지 않은 것으로 본다.
++        let matrix = (*from != BT709).then(|| to_bt709(from)).filter(|matrix| matrix.iter().flatten().all(|v| v.is_finite()));
++        Self { matrix, fold: Fold::new(brightest), value }
++    }
++
++    /// sRGB 가 담지 못하는 색은 가장 가까운 끝 색이 된다.
++    fn pixel(&self, light: [f32; 3]) -> [f32; 3] {
++        let light = self.fold.as_ref().map_or(light, |fold| fold.apply(light));
++        let light = self.matrix.as_ref().map_or(light, |matrix| times(matrix, light));
++        light.map(|c| read(&self.value, c.max(0.0).min(1.0).sqrt()))
++    }
++}
++
++/// 빛의 양(1.0 = 흰색)을 실수로 담은, 알파를 곱하지 않은 RGBA 를 16비트 sRGB 로 옮긴다.
++pub(crate) fn from_light(pixels: impl Iterator<Item = [f32; 4]> + Clone, from: &Chroma) -> Vec<u16> {
++    // 셀 수 없는 값은 0, 끝없는 값은 16비트 실수가 담는 가장 큰 값
++    let pixels = pixels.map(|pixel| pixel.map(|v| if v.is_nan() { 0.0 } else { v.clamp(-65504.0, 65504.0) }));
++    // 거의 다 비치는 곳의 터무니없이 밝은 색은 세지 않는다.
++    let brightest = pixels.clone().map(|[r, g, b, alpha]| r.max(g).max(b) * alpha).fold(0.0, f32::max);
++    let to = ToSrgb::new(from, brightest);
++    pixels
++        .flat_map(|[r, g, b, alpha]| {
++            let [r, g, b] = to.pixel([r, g, b]);
++            [r, g, b, alpha].map(|v| (v * 65535.0).round() as u16)
++        })
++        .collect()
++}
++
++/// IEEE 754 의 16비트 실수
++pub(crate) fn half(bits: u16) -> f32 {
++    let (exponent, fraction) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023));
++    let size = match exponent {
++        0 => fraction / 16_777_216.0,
++        31 if fraction == 0.0 => f32::INFINITY,
++        31 => f32::NAN,
++        _ => (1.0 + fraction / 1024.0) * 2f32.powi(exponent - 15),
++    };
++    if bits >> 15 == 0 { size } else { -size }
++}
++
++/// FFmpeg 가 적는 삼원색 이름에서. 적지 않았거나 BT.709 와 거의 같은 것은 BT.709 로 본다.
++pub(crate) fn chroma(name: &str) -> Chroma {
++    match name {
++        "smpte432" => P3,
++        "bt2020" => BT2020,
++        _ => BT709,
++    }
++}
++
++/// `curve` · `from` 으로 담긴 RGBA 를 sRGB 로 옮긴다. `most` 는 칸 하나의 가장 큰 값이다.
++pub(crate) fn to_srgb<T: Copy + Into<u32> + TryFrom<u32>>(rgba: &mut [T], most: u32, curve: Curve, from: &Chroma) {
++    if curve == Curve::Srgb && *from == BT709 {
++        return;
++    }
++    let lights: Vec<f32> = (0..=most).map(|v| curve.light(v as f32 / most as f32)).collect();
++    let light = |pixel: &[T]| {
++        let light = [0, 1, 2].map(|c| lights[pixel[c].into() as usize]);
++        if curve == Curve::Hlg { hlg_screen(light) } else { light }
++    };
++    let brightest = if matches!(curve, Curve::Pq | Curve::Hlg) { rgba.chunks_exact(4).flat_map(light).fold(0.0, f32::max) } else { 1.0 };
++    let to = ToSrgb::new(from, brightest);
++    for pixel in rgba.chunks_exact_mut(4) {
++        for (c, v) in to.pixel(light(pixel)).into_iter().enumerate() {
++            if let Ok(v) = T::try_from((v * most as f32).round() as u32) {
++                pixel[c] = v;
++            }
++        }
++    }
++}
++
++fn times(m: &Matrix, v: [f32; 3]) -> [f32; 3] {
++    [0, 1, 2].map(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2])
++}
++
++fn product(a: &Matrix, b: &Matrix) -> Matrix {
++    let column = |c: usize| times(a, [b[0][c], b[1][c], b[2][c]]);
++    let [x, y, z] = [column(0), column(1), column(2)];
++    [0, 1, 2].map(|r| [x[r], y[r], z[r]])
++}
++
++fn inverse(m: &Matrix) -> Matrix {
++    let minor = |r: usize, c: usize| {
++        let at = |i: usize, j: usize| m[(r + i) % 3][(c + j) % 3];
++        at(1, 1) * at(2, 2) - at(1, 2) * at(2, 1)
++    };
++    let size = (0..3).map(|c| m[0][c] * minor(0, c)).sum::<f32>();
++    [0, 1, 2].map(|r| [0, 1, 2].map(|c| minor(c, r) / size))
++}
++
++/// 색도 (x, y)의 XYZ(밝기 1).
++fn xyz([x, y]: [f32; 2]) -> [f32; 3] {
++    [x / y, 1.0, (1.0 - x - y) / y]
++}
++
++/// 삼원색의 빛 → XYZ
++fn to_xyz(from: &Chroma) -> Matrix {
++    let [r, g, b] = [from[0], from[1], from[2]].map(|[x, y]| [x, y, 1.0 - x - y]);
++    let columns = [0, 1, 2].map(|i| [r[i], g[i], b[i]]);
++    let amounts = times(&inverse(&columns), xyz(from[3]));
++    columns.map(|row| [row[0] * amounts[0], row[1] * amounts[1], row[2] * amounts[2]])
++}
++
++/// 삼원색의 빛 → BT.709(sRGB)의 빛. 흰색이 다르면 흰색이 흰색으로 보이게 옮긴다(Bradford).
++fn to_bt709(from: &Chroma) -> Matrix {
++    const EYE: Matrix = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
++    let mut to = to_xyz(from);
++    if from[3] != D65 && *from != XYZ {
++        let (had, wanted) = (times(&EYE, xyz(from[3])), times(&EYE, xyz(D65)));
++        let scale = [0, 1, 2].map(|r| [0, 1, 2].map(|c| if r == c { wanted[r] / had[r] } else { 0.0 }));
++        to = product(&product(&inverse(&EYE), &product(&scale, &EYE)), &to);
++    }
++    product(&inverse(&to_xyz(&BT709)), &to)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn close(got: [f32; 3], want: [f32; 3], by: f32) -> bool {
++        got.iter().zip(want).all(|(g, w)| (g - w).abs() <= by)
++    }
++
++    #[test]
++    fn the_curves_meet_the_values_the_standards_give() {
++        // BT.2408 표: 기준 흰색은 PQ 58%, HLG 75%. 1000 cd/m² 는 PQ 75%, HLG 100%.
++        assert!((Curve::Pq.light(0.5807) - 1.0).abs() < 0.01 && (pq(1000.0) - 0.7518).abs() < 0.001 && (pq_light(pq(203.0)) - 203.0).abs() < 0.5);
++        let hlg = |v: f32| hlg_screen([Curve::Hlg.light(v); 3]);
++        assert!(
++            close(hlg(0.75), [1.0; 3], 0.01) && close(hlg(1.0), [BRIGHTEST / WHITE; 3], 0.01) && close(hlg(0.0), [0.0; 3], 0.0),
++            "{:?}",
++            hlg(0.75)
++        );
++        assert!((Curve::Hlg.light(0.5) - 1.0 / 12.0).abs() < 1e-6 && (Curve::Srgb.light(1.0) - 1.0).abs() < 1e-6);
++        for (name, curve) in [("smpte2084", Some(Curve::Pq)), ("", Some(Curve::Srgb)), ("log316", None), ("mastering display metadata", None)] {
++            assert_eq!(Curve::named(name), curve, "{name}");
++        }
++    }
++
++    #[test]
++    fn colours_keep_their_place_between_primaries() {
++        // P3 로 적은 sRGB 의 빨강 · 초록(sRGB 표준의 원색을 색도 좌표에서 셈한 값), 회색은 어느 쪽에서나 회색이다.
++        let to = |from: &Chroma, light| times(&to_bt709(from), light);
++        assert!(close(to(&P3, [0.8225, 0.0332, 0.0171]), [1.0, 0.0, 0.0], 0.002) && close(to(&P3, [0.1774, 0.9669, 0.0724]), [0.0, 1.0, 0.0], 0.002));
++        assert!(close(to(&BT2020, [0.6274, 0.0691, 0.0164]), [1.0, 0.0, 0.0], 0.002));
++        let aces: Chroma = [[0.7347, 0.2653], [0.0, 1.0], [0.0001, -0.077], [0.32168, 0.33767]];
++        for from in [&P3, &BT2020, &BT709, &aces] {
++            assert!(close(to(from, [0.5; 3]), [0.5; 3], 0.002), "{from:?}: {:?}", to(from, [0.5; 3]));
++        }
++        assert!(close(to(&XYZ, xyz(D65)), [1.0; 3], 0.002));
++        // 셈할 수 없는 색도는 적지 않은 것과 같다. 그림이 검게 나오지 않는다.
++        for odd in [[[0.0; 2]; 4], [[0.3; 2]; 4], [[f32::NAN; 2]; 4]] {
++            assert_eq!(from_light([[0.5, 0.2, 0.1, 1.0]].into_iter(), &odd), from_light([[0.5, 0.2, 0.1, 1.0]].into_iter(), &BT709), "{odd:?}");
++        }
++    }
++
++    #[test]
++    fn a_picture_brighter_than_white_is_folded_and_any_other_is_not() {
++        let grey = |to: &ToSrgb, light: f32| to.pixel([light; 3])[0];
++        let plain = ToSrgb::new(&BT709, 1.0);
++        for light in [0.0f32, 0.001, 0.0031, 0.18, 0.5, 1.0] {
++            let want = if light <= 0.003_130_8 { light * 12.92 } else { 1.055 * light.powf(1.0 / 2.4) - 0.055 };
++            assert!((grey(&plain, light) - want).abs() < 1.0 / 65535.0, "{light}");
++        }
++        assert!(close(plain.pixel([2.0, f32::NAN, -1.0]), [1.0, 0.0, 0.0], 1e-6));
++        // 가장 밝은 곳이 흰색 끝이 되고, 어두운 곳은 그대로이며, 밝을수록 밝다.
++        let hdr = ToSrgb::new(&BT709, 50.0);
++        assert!((grey(&hdr, BRIGHTEST / WHITE) - 1.0).abs() < 0.001 && grey(&hdr, 50.0) > 0.999);
++        assert!((grey(&hdr, 0.18) - grey(&plain, 0.18)).abs() < 0.001, "{} {}", grey(&hdr, 0.18), grey(&plain, 0.18));
++        let ramp: Vec<f32> = (1..500).map(|i| grey(&hdr, i as f32 / 100.0)).collect();
++        assert!(ramp.windows(2).all(|two| two[1] > two[0] - 1e-6) && ramp[99] > 0.8 && ramp[99] < 0.97, "{}", ramp[99]);
++        // 색조는 그대로다: 셋의 비가 남는다.
++        let folded = Fold::new(4.0).expect("a fold").apply([4.0, 2.0, 1.0]);
++        assert!(close(folded, [1.0, 0.5, 0.25], 0.002), "{folded:?}");
++    }
++
++    #[test]
++    fn light_in_half_floats_comes_out_as_srgb_whatever_is_in_it() {
++        for (bits, value) in [(0x3c00, 1.0), (0xc000, -2.0), (0x3555, 0.33325195), (0x0001, 5.9604645e-8), (0x7bff, 65504.0), (0x7c00, f32::INFINITY)]
++        {
++            assert_eq!(half(bits), value);
++        }
++        assert!(half(0x7e00).is_nan());
++        // 거의 비치는 곳의 밝은 색은 다른 곳을 어둡게 하지 않고, 끝없는 값은 흰색, 셀 수 없는 값은 검정이 된다.
++        let pixels = [[1.0, 0.0, 0.18, 1.0], [900.0, 0.0, 0.0, 0.001], [f32::NAN, -1.0, 0.0, 0.0]];
++        assert_eq!(from_light(pixels.into_iter(), &BT709), [65535, 0, 30235, 65535, 65535, 0, 0, 66, 0, 0, 0, 0]);
++        let endless = from_light([[f32::INFINITY, 0.0, 0.0, 1.0], [1.0; 4]].into_iter(), &BT709);
++        assert!(endless[0] == 65535 && (50_000..64_000).contains(&endless[4]), "{endless:?}");
++    }
++
++    #[test]
++    fn values_come_out_as_srgb_and_transparency_stays() {
++        // P3 로 적은 sRGB 의 빨강 · 초록, 회색, sRGB 밖의 초록
++        for (from, to) in [
++            ([234u8, 51, 35, 7], [255, 0, 0, 7]),
++            ([117, 251, 76, 255], [0, 255, 0, 255]),
++            ([90, 90, 90, 0], [90, 90, 90, 0]),
++            ([0, 255, 0, 255], [0, 255, 0, 255]),
++        ] {
++            let mut pixel = from;
++            to_srgb(&mut pixel, 255, Curve::Srgb, &P3);
++            assert!(pixel.iter().zip(to).all(|(got, want)| got.abs_diff(want) <= 4), "{from:?}: {pixel:?}");
++            let mut kept = from;
++            to_srgb(&mut kept, 255, Curve::Srgb, &BT709);
++            assert_eq!(kept, from);
++        }
++        // 흰색(203 cd/m²)까지만 있는 PQ 그림은 흰색이 흰색으로, 18% 회색이 그 회색으로 남는다.
++        let code = |light: f32| (pq(light * WHITE) * 65535.0).round() as u16;
++        let mut pixels = [code(1.0), code(1.0), code(1.0), 9, code(0.18), code(0.18), code(0.18), 65535];
++        to_srgb(&mut pixels, 65535, Curve::Pq, &BT2020);
++        let want = [65535u16, 65535, 65535, 9, 30266, 30266, 30266, 65535];
++        assert!(pixels.iter().zip(want).all(|(got, want)| got.abs_diff(want) < 160), "{pixels:?}");
++    }
++}
+diff --git a/vendor/os-still/src/preview.rs b/vendor/os-still/src/preview.rs
+index b958ee8..bce849d 100644
+--- a/vendor/os-still/src/preview.rs
++++ b/vendor/os-still/src/preview.rs
+@@ -40,7 +40,7 @@ fn plain(bytes: &[u8]) -> Option<Picture> {
+         rgb.extend_from_slice(bytes.get(at..at.checked_add(usize::try_from(length).ok()?)?)?);
+     }
+     let rgba = rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+-    Some(Picture { width, height, rgba, icc: None, camera_preview: true, alpha_lost: false, cut_short: false }.upright(container_orientation(bytes)))
++    Some(Picture { width, height, rgba, icc: None, camera_preview: true, ..Picture::default() }.upright(container_orientation(bytes)))
+ }
+ 
+ fn jpeg(bytes: &[u8]) -> Option<Picture> {
+@@ -55,7 +55,7 @@ fn jpeg(bytes: &[u8]) -> Option<Picture> {
+         own => own,
+     };
+     let rgba = DynamicImage::from_decoder(jpeg).ok()?.into_rgba8().into_raw();
+-    Some(Picture { width, height, rgba, icc, camera_preview: true, alpha_lost: false, cut_short: false }.upright(orientation))
++    Some(Picture { width, height, rgba, icc, camera_preview: true, ..Picture::default() }.upright(orientation))
+ }
+ 
+ /// 넓이가 가장 큰 JPEG 의 (시작, 가로, 세로).
+diff --git a/vendor/os-still/src/tests.rs b/vendor/os-still/src/tests.rs
+index 71c0d4b..9847c28 100644
+--- a/vendor/os-still/src/tests.rs
++++ b/vendor/os-still/src/tests.rs
+@@ -221,7 +221,41 @@ fn a_raw_file_whose_end_is_missing_says_so_and_a_whole_one_does_not() {
+         out.extend([&b"SECd\0\0\x02\0"[..], &1u32.to_le_bytes(), &[0; 12], &3000u32.to_le_bytes()].concat());
+         out
+     };
++    let kdc = table(b"II*\0", vec![longs(330, &[200]), longs(513, &[3000]), longs(514, &[2000])], 200);
++    let kdc = {
++        let mut out = kdc;
++        write_ifd(&mut out, vec![shorts(0xfd03, &[32803])]);
++        out.resize(5000, 0);
++        out
++    };
++    // 센서 데이터(0x81)와 그 뒤 미리보기(0x82)의 자리만 있고, 길이는 없다.
++    let canon_1d = {
++        let mut out = b"II*\0\x10\0\0\0\xba\xb0\xac\xbb\0\0\0\0".to_vec();
++        write_ifd(&mut out, vec![longs(0x8769, &[100])]);
++        out.resize(100, 0);
++        write_ifd(&mut out, vec![(0x927c, 7, vec![0; 60])]);
++        let maker = out.len() - 60;
++        out.truncate(maker);
++        write_ifd(&mut out, vec![longs(0x81, &[400]), longs(0x82, &[3000])]);
++        out.resize(2990, 0);
++        out.extend([0xff, 0xd9, 0, 0, 0, 0, 0, 0, 0, 0]);
++        out.resize(4000, 0);
++        out.extend([0xff, 0xd9]);
++        out
++    };
++    let pi = {
++        let mut out = [&b"\xff\xd8\xff\xe0"[..], &[0; 90], b"\xff\xd9@BRCMo"].concat();
++        let head = out.len() - 5;
++        out.resize(head + 32_768 + 128 * 64, 0);
++        // 가로 98 + 2, 세로 50 + 2, 10비트
++        out[head + 208..head + 216].copy_from_slice(&[98, 0, 50, 0, 2, 0, 2, 0]);
++        out[head + 245] = 3;
++        out
++    };
+     let wholes = [
++        ("kdc", kdc),
++        ("canon_1d", canon_1d),
++        ("pi", pi),
+         ("tiff", camera_tiff()),
+         ("orf", orf),
+         ("raf", raf),
+@@ -273,6 +307,9 @@ fn a_raw_table_that_makes_no_sense_is_not_a_cut_file() {
+         b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\xff\xff\xff\xff\x01\x02\x03\x04".to_vec(),
+         b"\0\0\0\x18ftypcrx \0\0\0\x01crx isom\0\0\0\0mdat".to_vec(),
+         crw(90, &jpeg(16, 8, [9; 3])),
++        // 보통 JPEG 와, 제조사 정보가 없는 Canon
++        jpeg(16, 8, [9; 3]),
++        b"MM\0*\0\0\0\x10\xba\xb0\xac\xbb\0\x02\xad\0\0\0".to_vec(),
+     ];
+     for (i, bytes) in odd.iter().enumerate() {
+         assert!(!cut_short::is_cut_short(bytes), "{i}");
+@@ -291,7 +328,7 @@ fn an_opened_raw_photo_tells_that_its_file_is_cut() {
+     let ifd = write_ifd(&mut no_preview, vec![longs(273, &[1000]), longs(279, &[5000])]);
+     no_preview[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
+     no_preview.resize(6000, 0);
+-    assert!(matches!(decode(&no_preview, "a.nef", None), Err(Error::CannotOpen(_))));
++    assert!(matches!(decode(&no_preview, "a.nef", None), Err(Error::CannotOpen(_) | Error::UnknownCamera(_))));
+     assert_eq!(decode(&no_preview[..4000], "a.nef", None), Err(Error::CutShort));
+ }
+ 
+@@ -372,7 +409,8 @@ fn a_camera_raw_that_looks_like_a_plain_tiff_is_told_from_an_exported_one() {
+ /// FFmpeg 가 스스로 적는 말(9.0.1 에서 옮겨 줄였다).
+ mod ffmpeg_words {
+     use super::*;
+-    use crate::ffmpeg::{decode, pam, plan, to_srgb};
++    use crate::ffmpeg::{Pixels, decode, light, pam, plan};
++    use crate::light::{Curve, chroma};
+ 
+     const VERSION: &str = "  libavutil      60.  8.100 / 60.  8.100\n  libavformat    62.  3.100 / 62.  3.100\n";
+     const ALPHA: &[u8] = b"urn:mpeg:hevc:2015:auxid:1\0";
+@@ -415,18 +453,21 @@ mod ffmpeg_words {
+         for old in [VERSION.replace("62.", "61."), String::new()] {
+             assert!(plan(&format!("{old}{STILL}"), b"").is_err_and(|e| e.to_string().contains("older than 8.0")));
+         }
++        assert!(crate::ffmpeg::check_version(&VERSION.replace("  lib", "[info]   lib")).is_ok(), "with the level in front of each line");
+         // 행렬을 적지 않은 HEVC 는 BT.709 로, AVIF 는 FFmpeg 가 읽는 대로 BT.601 로 푼다.
+         let unnamed = STILL.replace("bt709/bt709", "unknown/bt709");
+         assert_eq!(color(&unnamed, b"").as_deref(), Ok("[0:0]format=rgba"));
+         assert_eq!(color(&unnamed.replace("av1 (libdav1d)", "hevc"), b"").as_deref(), Ok("[0:0]scale=in_color_matrix=bt709,format=rgba"));
+-        for hdr in ["smpte2084", "arib-std-b67", "linear"] {
+-            assert!(color(&STILL.replace("iec61966-2-1", hdr), b"").is_err_and(|e| e.contains(hdr)));
++        // 삼원색에서 셈하는 행렬은 같은 것으로 바꿔 부르고, 모르는 행렬은 말없이 BT.601 로 풀리므로 거절한다.
++        for (matrix, how) in [("chroma-derived-nc/bt2020", "bt2020nc"), ("chroma-derived-nc/smpte432", "bt709")] {
++            assert_eq!(color(&STILL.replace("bt709/bt709", matrix), b"").as_deref(), Ok(format!("[0:0]setparams=colorspace={how},format=rgba").as_str()));
++        }
++        for matrix in ["ictcp", "bt2020c", "ycgco"] {
++            assert!(color(&STILL.replace("bt709/bt709", &format!("{matrix}/bt2020")), b"").is_err_and(|e| e.contains(matrix)));
+         }
+-        let mastered = STILL.replace("bt709/bt709/iec61966-2-1", "left") + "    Side data:\n      Mastering Display Metadata, has_primaries:1 has_luminance:1\n";
+-        assert!(color(&mastered, b"").is_err_and(|e| e.contains("HDR")));
+         // 본그림이 없거나 둘이다.
+         assert!(color(&STILL.replace(" (default)", ""), b"").is_err());
+-        assert!(color(&STILL.repeat(2), b"").is_err());
++        assert!(color(&format!("{STILL}{}", STILL.replace("#0:0", "#0:1")), b"").is_err());
+         assert!(color("", b"").is_err());
+         assert_eq!(plan(&format!("{VERSION}{}", STILL.replace("64x48", "70000x48")), b"").err(), Some(Error::TooLarge));
+         // 움직이는 사진 — 같이 든 동영상도 "(default)" 다.
+@@ -434,13 +475,58 @@ mod ffmpeg_words {
+         assert_eq!(color(&format!("{movie}{STILL}"), b"").as_deref(), Ok("[0:0]format=rgba"));
+     }
+ 
++    /// 그림을 내보내며 적는 말.
++    fn written(colors: &str) -> String {
++        format!("[info]   Stream #0:0[0x1]: Video: av1, yuv420p(tv, left), 64x48\n[info] Output #0, image2pipe, to 'pipe:1':\n[info]   Stream #0:0: Video: pam, rgba64be(pc, {colors}, progressive), 64x48\n")
++    }
++
++    #[test]
++    fn the_curve_is_the_one_of_the_decoded_picture_or_else_of_the_file() {
++        let how = |file: &str, picture: &str| light(&plan(&format!("{VERSION}{file}"), b"").expect("a plan").main, &written(picture)).map_err(|e| e.to_string());
++        let of = |curve, primaries| Ok((curve, chroma(primaries)));
++        let hdr = STILL.replace("bt709/bt709/iec61966-2-1", "bt2020nc/bt2020/smpte2084");
++        assert_eq!(how(STILL, "gbr/bt709/iec61966-2-1"), of(Curve::Srgb, "bt709"));
++        assert_eq!(how(&hdr, "gbr/unknown/unknown"), of(Curve::Pq, "bt2020"));
++        assert_eq!(how(&hdr.replace("smpte2084", "arib-std-b67"), "gbr/bt2020/arib-std-b67"), of(Curve::Hlg, "bt2020"));
++        assert_eq!(how(&STILL.replace("iec61966-2-1", "linear"), "gbr/bt709/linear"), of(Curve::Linear, "bt709"));
++        // 그릇에는 HDR 화면의 밝기만 적혀 있다. 그림을 풀어 곡선을 알게 되면 열고, 끝내 모르면 열지 않는다.
++        let mastered = STILL.replace("bt709/bt709/iec61966-2-1", "left") + "    Side data:\n      Mastering Display Metadata, has_primaries:1 has_luminance:1\n";
++        assert_eq!(how(&mastered, "gbr/bt2020/smpte2084"), of(Curve::Pq, "bt2020"));
++        assert!(how(&mastered, "gbr/unknown/unknown").is_err_and(|e| e.contains("HDR")));
++        assert!(how(&STILL.replace("iec61966-2-1", "log316"), "gbr/bt709/log316").is_err_and(|e| e.contains("log316")));
++    }
++
++    #[test]
++    fn a_picture_of_more_than_eight_bits_is_asked_for_in_sixteen() {
++        let ten = STILL.replace("yuv420p(tv", "yuv420p10le(tv");
++        assert_eq!(color(&ten, b"").as_deref(), Ok("[0:0]format=rgba64"));
++        // 작은 파일이 큰 크기를 적어 메모리를 채우지 않게, 큰 그림은 8비트로 받는다.
++        assert_eq!(color(&ten.replace("64x48", "16385x8192"), b"").as_deref(), Ok("[0:0]format=rgba"));
++        let alpha = ten.replace("#0:0", "#0:1").replace(" (default)", "");
++        assert_eq!(plan(&format!("{VERSION}{ten}{alpha}"), ALPHA).expect("a plan").alpha.as_deref(), Some("[0:1]scale=out_range=full,format=gray16"));
++    }
++
++    /// 9.1 이 적은 말(libjxl 을 넣은 것과 넣지 않은 것).
++    #[test]
++    fn a_jpeg_xl_picture_is_the_only_one_of_its_file() {
++        const JXL: &[u8] = b"\xff\x0a";
++        let deep = "  Stream #0:0: Video: jpegxl (libjxl), rgba64le(12 bpc, pc, gbr/bt709/iec61966-2-1), 1024x1024, 25 fps, 25 tbr, 25 tbn\n";
++        let plain = "  Stream #0:0: Video: jpegxl (libjxl), rgb24(pc, gbr/smpte432/iec61966-2-1), 50x80, 25 fps, 25 tbr, 25 tbn\n";
++        let main = |said: &str| plan(&format!("{VERSION}{said}"), JXL).expect("a plan").main;
++        assert_eq!((color(deep, JXL).as_deref(), main(deep).size, main(deep).primaries.as_str()), (Ok("[0:0]format=rgba64:alpha_modes=straight"), (1024, 1024), "bt709"));
++        assert_eq!((color(plain, JXL).as_deref(), main(plain).primaries.as_str()), (Ok("[0:0]format=rgba"), "smpte432"));
++        // HEIC 에서는 이런 줄이 본그림이 아니다.
++        assert!(color(plain, b"").is_err());
++    }
++
+     #[test]
+     fn only_a_single_picture_of_the_same_size_is_taken_for_the_transparency() {
+         let other = |size: &str| STILL.replace("#0:0", "#0:1").replace("64x48", size).replace(" (default)", "");
+         let alpha = |said: String, bytes: &[u8]| plan(&format!("{VERSION}{STILL}{said}"), bytes).expect("a plan").alpha;
+         assert_eq!(alpha(other("64x48"), ALPHA).as_deref(), Some("[0:1]scale=out_range=full,format=gray"));
+-        assert_eq!(alpha(other("64x48") + &other("32x24"), ALPHA).as_deref(), Some("[0:1]scale=out_range=full,format=gray"));
+-        for (said, bytes) in [(other("64x48"), &b"no names"[..]), (other("64x48").repeat(2), ALPHA), (other("32x24"), ALPHA), (String::new(), ALPHA)] {
++        let and = |size: &str| other("64x48") + &other(size).replace("#0:1", "#0:2");
++        assert_eq!(alpha(and("32x24"), ALPHA).as_deref(), Some("[0:1]scale=out_range=full,format=gray"));
++        for (said, bytes) in [(other("64x48"), &b"no names"[..]), (and("64x48"), ALPHA), (other("32x24"), ALPHA), (String::new(), ALPHA)] {
+             assert_eq!(alpha(said, bytes), None);
+         }
+     }
+@@ -454,28 +540,36 @@ mod ffmpeg_words {
+         assert_eq!((alpha(3, ALPHA), alpha(4, b"no names"), alpha(4, &[ALPHA, b"imir"].concat())), (None, None, None));
+     }
+ 
++    /// 9.1 이 적는 꼴 — 투명이 묶음이고, 그 안에 본그림(또는 본그림의 타일)이 다시 나온다.
+     #[test]
+-    fn the_name_of_the_wide_colors_is_read_and_brought_to_srgb() {
++    fn a_picture_told_again_inside_a_group_is_counted_once() {
++        let alpha = STILL.replace("#0:0", "#0:1").replace(" (default)", "");
++        let group = "  Stream group #0:0[0x2]: Alpha: av1 (Main), yuv420p(tv, bt709/bt709/iec61966-2-1), 64x48 [SAR 1:1 DAR 4:3]\n";
++        let made = plan(&format!("{VERSION}{group}{STILL}{alpha}"), ALPHA).expect("a plan");
++        assert_eq!((made.color.as_str(), made.alpha.as_deref()), ("[0:0]format=rgba", Some("[0:1]scale=out_range=full,format=gray")));
++
++        let tile = |n: usize, whose: &str| format!("    Stream #0:{n}[0x9]: Video: hevc (Main), gray(pc), 64x64, 1 fps, 1 tbr, 1 tbn{whose}\n");
++        let groups: String = (0..4).map(|n| format!("  Stream group #0:{}[0x5]: Alpha: hevc (Main), 64x64\n{}{}", n + 1, tile(n, " (dependent)"), tile(n + 5, ""))).collect();
++        let whole = plan(&format!("{VERSION}{TILES}{groups}"), ALPHA).expect("a plan");
++        assert_eq!(whole.main.streams.len(), 4);
++        assert!(whole.alpha.is_some_and(|a| a.starts_with("[0:5][0:6][0:7][0:8]xstack=")));
++    }
++
++    #[test]
++    fn the_name_of_the_wide_colors_is_read() {
+         let primaries = |said: &str| plan(&format!("{VERSION}{said}"), b"").expect("a plan").main.primaries;
+         assert_eq!(primaries(TILES), "smpte432");
+         for (written, read) in [("tv, bt709/bt709/iec61966-2-1", "bt709"), ("tv, bt709, progressive", "bt709"), ("pc", ""), ("tv, left", ""), ("pc, unknown/bt2020/unknown", "bt2020")] {
+             assert_eq!(primaries(&STILL.replace("tv, bt709/bt709/iec61966-2-1", written)), read, "{written}");
+         }
+-        // P3 로 적은 sRGB 의 빨강 · 초록, 회색, sRGB 밖의 초록. 투명은 그대로다.
+-        for (from, to) in [([234, 51, 35, 7], [255, 0, 0, 7]), ([117, 251, 76, 255], [0, 255, 0, 255]), ([90, 90, 90, 0], [90, 90, 90, 0]), ([0, 255, 0, 255], [0, 255, 0, 255])] {
+-            let mut pixel = from;
+-            to_srgb(&mut pixel, "smpte432");
+-            assert!(pixel.iter().zip(to).all(|(got, want)| got.abs_diff(want) <= 4), "{from:?}: {pixel:?}");
+-            let mut kept = from;
+-            to_srgb(&mut kept, "bt709");
+-            assert_eq!(kept, from);
+-        }
+     }
+ 
+     #[test]
+     fn only_a_whole_picture_is_taken_from_the_pipe() {
+         let file = [&b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n"[..], &[1, 2, 3, 4, 5, 6, 7, 8]].concat();
+-        assert_eq!(pam(file.clone()), Some((2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8])));
++        assert_eq!(pam(file.clone()), Some((2, 1, Pixels::Eight(vec![1, 2, 3, 4, 5, 6, 7, 8]))));
++        let deep = [&b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n"[..], &[1, 2, 3, 4, 5, 6, 255, 255]].concat();
++        assert_eq!(pam(deep), Some((1, 1, Pixels::Sixteen(vec![0x0102, 0x0304, 0x0506, 65535]))));
+         assert_eq!(pam(file[..file.len() - 1].to_vec()), None);
+         assert_eq!(pam([&file[..], b"x"].concat()), None);
+         assert_eq!(pam(Vec::new()), None);
+@@ -484,15 +578,15 @@ mod ffmpeg_words {
+     #[test]
+     fn a_program_named_without_its_whole_path_is_never_started() {
+         for path in ["ffmpeg", "./ffmpeg", ""] {
+-            assert!(decode(path.as_ref(), b"").is_err_and(|e| e.to_string().contains("absolute")), "{path}");
++            assert!(decode(path.as_ref(), b"", false).is_err_and(|e| e.to_string().contains("absolute")), "{path}");
+         }
+-        assert!(decode(&std::env::temp_dir().join("no such ffmpeg"), b"").is_err_and(|e| e.to_string().contains("didn't start")));
++        assert!(decode(&std::env::temp_dir().join("no such ffmpeg"), b"", false).is_err_and(|e| e.to_string().contains("didn't start")));
+     }
+ }
+ 
+ #[test]
+ fn a_lost_transparency_is_taken_only_from_the_same_picture() {
+-    let picture = |rgba: [u8; 4], alpha_lost| Picture { width: 40, height: 40, rgba: rgba.repeat(1600), icc: Some(vec![1]), camera_preview: false, alpha_lost, cut_short: false };
++    let picture = |rgba: [u8; 4], alpha_lost| Picture { width: 40, height: 40, rgba: rgba.repeat(1600), icc: Some(vec![1]), alpha_lost, ..Picture::default() };
+     let opaque = picture([200, 90, 30, 255], true);
+     let mended = opaque.clone().with_alpha_of(&picture([190, 95, 40, 100], false));
+     assert_eq!((at(&mended, 0.5, 0.5), mended.alpha_lost, mended.icc.is_some()), ([200, 90, 30, 100], false, true));
+@@ -502,6 +596,146 @@ fn a_lost_transparency_is_taken_only_from_the_same_picture() {
+     }
+ }
+ 
++#[test]
++fn both_depths_of_a_picture_are_turned_and_given_their_transparency_alike() {
++    let deep: Vec<u16> = (0..32 * 16 * 4).map(|i| if i % 4 == 3 { 65535 } else { (i * 31) as u16 }).collect();
++    let picture = Picture { width: 32, height: 16, alpha_lost: true, ..Picture::default() }.with_deep(deep);
++    let clear = Picture { alpha_lost: false, ..Picture { width: 32, height: 16, rgba: picture.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 51]).collect(), ..Picture::default() } };
++    let turned = picture.with_alpha_of(&clear).upright(Orientation::Rotate90);
++    assert_eq!((turned.width, turned.height), (16, 32));
++    let deep = turned.rgba16.expect("sixteen bits");
++    assert!(deep.iter().zip(&turned.rgba).all(|(deep, v)| ((u32::from(*deep) + 128) / 257) as u8 == *v));
++    // 왼쪽 아래였던 것이 왼쪽 위로 간다.
++    assert_eq!(deep[..4], [32 * 15 * 4 * 31, (32 * 15 * 4 + 1) * 31, (32 * 15 * 4 + 2) * 31, 51 * 257].map(|v| v as u16));
++}
++
++/// 색마다 half 인 칸들을 압축 없이 담은 OpenEXR. 픽셀 `i` 의 칸 `c` 값은 `value(c, i)` 다.
++fn exr(channels: &[&str], data: [i32; 4], display: [i32; 4], compression: u8, value: impl Fn(usize, usize) -> u16) -> Vec<u8> {
++    exr_file(2, &[exr_part(channels, data, display, compression, value)])
++}
++
++/// 부분(머리글, 조각들)으로 만든 파일. 부분이 여럿이면 조각마다 부분 번호가 앞에 붙는다.
++fn exr_file(flags: u32, parts: &[(Vec<u8>, Vec<Vec<u8>>)]) -> Vec<u8> {
++    let several = flags & 0x1000 != 0;
++    let heads: Vec<u8> = parts.iter().flat_map(|(head, _)| head.iter().copied()).chain(several.then_some(0)).collect();
++    let numbered = |(number, (_, blocks)): (usize, &(Vec<u8>, Vec<Vec<u8>>))| {
++        let number = if several { (number as u32).to_le_bytes().to_vec() } else { Vec::new() };
++        blocks.iter().map(|block| [&number[..], block].concat()).collect::<Vec<_>>()
++    };
++    let blocks: Vec<Vec<u8>> = parts.iter().enumerate().flat_map(numbered).collect();
++    let mut file = [&b"\x76\x2f\x31\x01"[..], &flags.to_le_bytes(), &heads].concat();
++    let mut at = file.len() + blocks.len() * 8;
++    for block in &blocks {
++        file.extend((at as u64).to_le_bytes());
++        at += block.len();
++    }
++    [file, blocks.concat()].concat()
++}
++
++/// [`exr`] 파일의 머리글과, 줄마다 하나인 조각들.
++fn exr_part(channels: &[&str], data: [i32; 4], display: [i32; 4], compression: u8, value: impl Fn(usize, usize) -> u16) -> (Vec<u8>, Vec<Vec<u8>>) {
++    let (width, height) = ((data[2] - data[0] + 1) as usize, (data[3] - data[1] + 1) as usize);
++    let attribute = |name: &str, kind: &str, value: &[u8]| [name.as_bytes(), b"\0", kind.as_bytes(), b"\0", &(value.len() as u32).to_le_bytes(), value].concat();
++    let window = |w: [i32; 4]| w.map(i32::to_le_bytes).concat();
++    let list = channels.iter().flat_map(|name| [name.as_bytes(), b"\0", &[1u32, 0, 1, 1].map(u32::to_le_bytes).concat()].concat()).chain([0]).collect::<Vec<_>>();
++    let head = [
++        attribute("chunkCount", "int", &(height as u32).to_le_bytes()),
++        attribute("type", "string", b"scanlineimage"),
++        attribute("channels", "chlist", &list),
++        attribute("compression", "compression", &[compression]),
++        attribute("dataWindow", "box2i", &window(data)),
++        attribute("displayWindow", "box2i", &window(display)),
++        attribute("lineOrder", "lineOrder", &[0]),
++        attribute("pixelAspectRatio", "float", &1f32.to_le_bytes()),
++        attribute("screenWindowCenter", "v2f", &[0; 8]),
++        attribute("screenWindowWidth", "float", &1f32.to_le_bytes()),
++        vec![0],
++    ]
++    .concat();
++    let line = |y: usize| (0..channels.len()).flat_map(|c| (0..width).map(move |x| (c, y * width + x))).flat_map(|(c, i)| value(c, i).to_le_bytes()).collect::<Vec<_>>();
++    let lines: Vec<Vec<u8>> = (0..height).map(|y| [&(data[1] + y as i32).to_le_bytes()[..], &((width * channels.len() * 2) as u32).to_le_bytes(), &line(y)].concat()).collect();
++    (head, lines)
++}
++
++const HALF_ONE: u16 = 0x3c00;
++
++#[test]
++fn an_openexr_file_is_given_to_ffmpeg_only_when_it_decodes_it_right() {
++    use crate::exr::head;
++    let window = [0, 0, 7, 5];
++    let rgb = ["B", "G", "R"];
++    let plain = |channels: &[&str], compression| exr(channels, window, window, compression, |_, _| HALF_ONE);
++    let found = head(&plain(&rgb, 0)).expect("a head");
++    assert_eq!((found.size, found.alone), ((8, 6), None));
++    for channels in [&["A", "B", "G", "R"][..], &["B", "G", "R", "Z"], &["B", "G", "R", "diffuse.R"], &["Y"], &["A", "Y"]] {
++        assert!(head(&plain(channels, 0)).is_ok(), "{channels:?}");
++    }
++    let why = |bytes: &[u8]| head(bytes).expect_err("refused").to_string();
++    // 밝기와 색 차이로 나눈 그림, 이름 있는 층만 있는 그림, 빨강으로 잘못 읽히는 칸, DWA 에 다른 칸이 딸린 것, 모르는 압축
++    for (channels, compression) in [(&["BY", "RY", "Y"][..], 0), (&["a.B", "a.G", "a.R"], 0), (&["G", "R"], 0), (&["B", "G", "R", "X"], 0), (&["B", "G", "R", "Z"], 8), (&["Y"], 9), (&rgb, 10)] {
++        why(&plain(channels, compression));
++    }
++    // 앞 조각만 있는 파일을 FFmpeg 는 나머지가 검은 그림으로 연다.
++    let whole = plain(&rgb, 0);
++    for cut in [whole.len() - 1, whole.len() / 2, 100, 5] {
++        why(&whole[..cut]);
++    }
++    let line = whole.len() / 2;
++    let mut unfinished = whole.clone();
++    let table = whole.len() - 6 * (8 + 8 * 6) - 6 * 8;
++    unfinished[table + 8..table + 16].fill(0);
++    assert!(why(&unfinished).contains("missing") && line > 0);
++    // 보이는 창은 0, 0 에서 시작해야 하고, 담은 창은 어디 있어도 된다.
++    assert!(head(&exr(&rgb, [-2, 3, 20, 4], window, 0, |_, _| 0)).is_ok());
++    why(&exr(&rgb, window, [1, 0, 7, 5], 0, |_, _| 0));
++    assert_eq!(head(&exr(&rgb, [0, 0, 0, 0], [0, 0, 60_000, 3000], 0, |_, _| 0)), Err(Error::TooLarge));
++    // 부분이 여럿이면 색이 있는 부분만 담은 파일을 만든다. 조각 하나를 여러 번 적은 표와 끝없는 부분에는 메모리를 쓰지 않는다.
++    let part = |channels: &[&str], value| exr_part(channels, window, window, 0, move |_, _| value);
++    let parts = [part(&["Z"], 7), part(&rgb, HALF_ONE), part(&rgb, 9)];
++    let several = exr_file(0x1002, &parts);
++    assert_eq!(head(&several).expect("a head").alone, Some(exr_file(2, &parts[1..2])));
++    let mut repeated = exr_file(0x1002, &parts[1..2]);
++    let blocks = repeated.len() - 6 * (12 + 8 * 6);
++    assert!(head(&repeated).is_ok());
++    let rest = (repeated.len() - blocks - 12) as u32;
++    repeated[blocks + 8..blocks + 12].copy_from_slice(&rest.to_le_bytes());
++    assert!(head(&repeated).is_ok(), "one long line");
++    repeated[blocks - 48..blocks].copy_from_slice(&(blocks as u64).to_le_bytes().repeat(6));
++    why(&repeated);
++    assert!(why(&[&b"\x76\x2f\x31\x01\x02\x10\0\0"[..], &b"a\0b\0\0\0\0\0\0".repeat(5000)].concat()).contains("too many"));
++    // 줄로 담은 그림에 남은 타일 크기 칸은 뜻이 없다.
++    let (mut left, lines) = part(&rgb, HALF_ONE);
++    left.splice(0..0, *b"tiles\0tiledesc\0\x09\0\0\0\x10\0\0\0\x10\0\0\0\0");
++    assert!(head(&exr_file(2, &[(left, lines)])).is_ok());
++    // 망가진 머리글에서 죽지 않는다.
++    let mut seed = 0x5eed_0003;
++    for file in [&whole, &several] {
++        (0..20_000).for_each(|_| drop(head(&damaged(file, &mut seed))));
++    }
++}
++
++#[test]
++fn openexr_light_becomes_srgb_and_its_transparency_is_taken_out_of_the_color() {
++    let head = exr::head(&exr(&["B", "G", "R"], [0, 0, 1, 0], [0, 0, 1, 0], 0, |_, _| 0)).expect("a head");
++    let floats = |all: &[f32]| all.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
++    // 색마다 한 판: 초록 · 파랑 · 빨강 · 투명. 첫 픽셀은 반쯤 비치는 흰색, 둘째는 18% 회색
++    let p = exr::picture(&head, "gbrapf32le", &floats(&[0.5, 0.18, 0.5, 0.18, 0.5, 0.18, 0.5, 1.0])).expect("a picture");
++    assert_eq!((p.width, p.height, &p.rgba[..]), (2, 1, &[255, 255, 255, 128, 118, 118, 118, 255][..]));
++    // half 와 흑백, 픽셀마다 나란한 흑백 · 투명
++    let halves = [HALF_ONE, 0x3400].map(u16::to_le_bytes).concat();
++    assert_eq!(exr::picture(&head, "grayf16le", &halves).expect("a picture").rgba, [255, 255, 255, 255, 137, 137, 137, 255]);
++    assert_eq!(exr::picture(&head, "yaf32le", &floats(&[1.0, 1.0, 0.0, 0.0])).expect("a picture").rgba, [255, 255, 255, 255, 0, 0, 0, 0]);
++    // 투명 칸이 통째로 비었으면 투명이 아니다.
++    assert_eq!(exr::picture(&head, "yaf32le", &floats(&[1.0, 0.0, 0.18, 0.0])).expect("a picture").rgba, [255, 255, 255, 255, 118, 118, 118, 255]);
++    // 흰색보다 밝은 곳이 있으면 접는다: 밝은 곳이 흰색 끝이고, 흰색은 그보다 어둡다.
++    let bright = exr::picture(&head, "grayf32le", &floats(&[4.0, 1.0])).expect("a picture").rgba;
++    assert!(bright[0] == 255 && (200..250).contains(&bright[4]), "{bright:?}");
++    // 색 순서와 크기가 맞지 않는 것은 그림이 아니다.
++    for (format, count) in [("gbrpf32le", 5), ("gbrp10le", 6), ("rgbf32le", 6), ("", 6)] {
++        assert!(exr::picture(&head, format, &floats(&vec![0.0; count])).is_none(), "{format}");
++    }
++}
++
+ #[test]
+ fn only_the_standard_names_tell_of_a_transparency() {
+     for name in ["urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0", "urn:mpeg:hevc:2015:auxid:1\0"] {
+@@ -516,7 +750,8 @@ fn only_the_standard_names_tell_of_a_transparency() {
+ #[test]
+ fn a_picture_the_system_cannot_open_says_so() {
+     for (name, bytes) in [("a.nef", &b""[..]), ("a.nef", b"II"), ("a", b"II*\0\xff\xff\xff\xff"), ("a.dng", b"II*\0\x08\0\0\0\0\0"), ("a.heic", b"\0\0\0\x18ftypheic\0\0\0\0mif1heic")] {
+-        assert!(matches!(decode(bytes, name, None), Err(Error::CannotOpen(_))), "{name} {bytes:?}");
++        // RAW 디코더가 깔린 Windows 는 파일 탓이라고 말한다.
++        assert!(matches!(decode(bytes, name, None), Err(Error::CannotOpen(_) | Error::UnknownCamera(_))), "{name} {bytes:?}");
+     }
+     // HEIF 속 손톱 그림은 사진 대신 내놓지 않는다.
+     let mut heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec();
+@@ -612,10 +847,56 @@ fn opens_the_samples(open: impl Fn(&[u8], &str) -> Result<Picture, Error>) {
+ #[ignore = "FFmpeg 8.0 이상이 있어야 한다"]
+ fn ffmpeg_opens_them_as_the_system_does() {
+     let ffmpeg = std::path::PathBuf::from(std::env::var_os("OS_STILL_FFMPEG").expect("OS_STILL_FFMPEG"));
+-    opens_the_samples(|bytes, _| ffmpeg::decode(&ffmpeg, bytes));
++    opens_the_samples(|bytes, _| ffmpeg::decode(&ffmpeg, bytes, false));
+     // 뒤가 없는 파일은 읽힌 데까지 그린 그림을 온전한 것처럼 주지 않는다.
+-    assert!(ffmpeg::decode(&ffmpeg, &AVIF[..AVIF.len() * 9 / 10]).is_err());
+-    assert!(ffmpeg::decode(&ffmpeg, &HEIC[..HEIC.len() * 9 / 10]).is_err());
++    assert!(ffmpeg::decode(&ffmpeg, &AVIF[..AVIF.len() * 9 / 10], false).is_err());
++    assert!(ffmpeg::decode(&ffmpeg, &HEIC[..HEIC.len() * 9 / 10], false).is_err());
++}
++
++/// FFmpeg 로 만든 HDR AVIF(왼쪽은 기준 흰색 203 cd/m², 오른쪽은 그 18%)와 손으로 쓴 OpenEXR 이 sRGB 로, 16비트로 열린다.
++#[test]
++#[ignore = "FFmpeg 8.0 이상이 있어야 한다"]
++fn hdr_pictures_and_openexr_come_out_of_ffmpeg_as_srgb() {
++    let ffmpeg = std::path::PathBuf::from(std::env::var_os("OS_STILL_FFMPEG").expect("OS_STILL_FFMPEG"));
++    let file = std::env::temp_dir().join(format!("os-still-hdr-{}.avif", std::process::id()));
++    for (curve, white, grey) in [("smpte2084", 573, 424), ("arib-std-b67", 721, 446)] {
++        let source = format!(
++            "color=s=64x64,format=yuv444p10le,geq=lum='if(lt(X,32),{white},{grey})':cb=512:cr=512,setparams=range=tv:color_primaries=bt2020:color_trc={curve}:colorspace=bt2020nc"
++        );
++        let mut make = std::process::Command::new(&ffmpeg);
++        make.args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", &source, "-frames:v", "1", "-c:v", "libaom-av1", "-still-picture", "1"]).arg(&file);
++        assert!(make.status().expect("ffmpeg").success());
++        let hdr = std::fs::read(&file).expect("the file");
++        std::fs::remove_file(&file).expect("the file");
++        let p = ffmpeg::decode(&ffmpeg, &hdr, false).expect(curve);
++        // Windows 는 곡선을 말하지 않는다 — FFmpeg 가 있으면 FFmpeg 의 그림을 쓴다.
++        #[cfg(windows)]
++        assert!(decode(&hdr, "a.avif", Some(&ffmpeg)).is_ok_and(|shown| shown == p), "{curve}");
++        for (x, want) in [(0.25, 255u8), (0.75, 118)] {
++            assert!(at(&p, x, 0.5)[..3].iter().all(|v| v.abs_diff(want) < 5), "{curve}: {:?}", at(&p, x, 0.5));
++        }
++        assert!(p.icc.is_none() && p.rgba16.is_some_and(|deep| deep.iter().any(|v| v % 257 != 0)), "{curve}");
++    }
++
++    // 파랑 · 초록 · 빨강 순서로 담긴 half. 왼쪽 반은 빨강(1, 0, 0), 오른쪽 반은 회색(0.25)이고, 담은 창은 보이는 창보다 작다.
++    let half = |c: usize, i: usize| if i % 8 >= 4 { 0x3400 } else if c == 2 { HALF_ONE } else { 0 };
++    for compression in [0, 1, 2, 3, 4, 5, 6, 7] {
++        let whole = exr(&["B", "G", "R"], [0, 0, 7, 5], [0, 0, 7, 9], compression, half);
++        // 압축 번호만 바꾼 파일이라 압축 없음 말고는 깨진 파일이다 — 검은 그림을 주지 않고 거절해야 한다.
++        match (compression, ffmpeg::decode(&ffmpeg, &whole, false)) {
++            (0, opened) => {
++                let p = opened.expect("a picture");
++                assert_eq!((p.width, p.height, at(&p, 0.2, 0.2), at(&p, 0.8, 0.2), at(&p, 0.2, 0.9)), (8, 10, [255, 0, 0, 255], [137, 137, 137, 255], [0, 0, 0, 255]));
++            }
++            (_, opened) => assert!(opened.is_err() || opened.is_ok_and(|p| at(&p, 0.2, 0.2) == [255, 0, 0, 255]), "{compression}"),
++        }
++        assert!(ffmpeg::decode(&ffmpeg, &whole[..whole.len() - 1], false).is_err());
++    }
++    // 깊이 뒤에 색이 있는 파일 — FFmpeg 는 첫 부분이 아닌 부분을 말없이 틀리게 준다.
++    let window = [0, 0, 7, 5];
++    let several = exr_file(0x1002, &[exr_part(&["Z"], window, window, 0, |_, _| 7), exr_part(&["B", "G", "R"], window, window, 0, half)]);
++    let p = ffmpeg::decode(&ffmpeg, &several, false).expect("a picture");
++    assert_eq!((p.width, p.height, at(&p, 0.2, 0.2), at(&p, 0.8, 0.2)), (8, 6, [255, 0, 0, 255], [137, 137, 137, 255]));
+ }
+ 
+ /// Windows 는 이미지 확장이 있어야 해서 JPEG 하나 말고는 평소에 건너뛴다 — `cargo test -- --ignored`. macOS 는 CI 가 전부 돌린다.
+@@ -700,6 +981,19 @@ mod system_decoders {
+         opens_the_samples(|bytes, name| decode(bytes, name, None));
+     }
+ 
++    /// 왼쪽은 기준 흰색(203 cd/m²), 오른쪽은 그 18% 인 그림. FFmpeg 로 만들었다.
++    #[test]
++    #[ignore = "HEIF · AV1 이미지 확장이 있어야 한다"]
++    fn hdr_pictures_come_out_as_srgb() {
++        for (name, bytes) in [("PQ", &include_bytes!("../testdata/hdr-pq.avif")[..]), ("HLG", include_bytes!("../testdata/hdr-hlg.avif"))] {
++            let p = decode(bytes, "a.avif", None).expect(name);
++            for (x, want) in [(0.25, 255u8), (0.75, 118)] {
++                assert!(at(&p, x, 0.5)[..3].iter().all(|v| v.abs_diff(want) < 5), "{name}: {:?}", at(&p, x, 0.5));
++            }
++            assert!(p.icc.is_none() && p.rgba16.is_some(), "{name}");
++        }
++    }
++
+     /// 투명을 따로 주지 않는 디코더(JPEG 것)로 "파일에는 투명이 있다는데 불투명하게 나온" 경우를 만든다 — 옛 Windows 의 HEIF 확장이 그렇다.
+     #[cfg(windows)]
+     #[test]
+@@ -710,6 +1004,26 @@ mod system_decoders {
+         assert!(os::decode(&file, "heic", false).expect("a picture").alpha_lost);
+     }
+ 
++    /// WIC 가 기준 흰색(203 cd/m²)과 그 18% 를 어떻게 주는지 잰 값 — 실수로 준 빛과 8비트로 누른 값.
++    #[cfg(windows)]
++    #[test]
++    fn the_light_of_hdr_pictures_comes_out_as_srgb() {
++        let pq = [(2.544_921_9f32, 0x4117, 223), (0.457_031_25, 0x3750, 112)];
++        let hlg = [(29.0, 0x4f40, 132), (6.011_718_8, 0x4603, 66)];
++        // 밝은 곳만 있거나 어두운 곳만 있어도 어느 곡선인지 안다(차례로 HLG 62% · 14%, PQ 38%).
++        for (bits, shown, want) in [(0x4b3e, 95, 181), (0x3831, 28, 29), (0x3558, 96, 101)] {
++            let srgb = os::from_scrgb(&[bits, bits, bits, HALF_ONE], &[shown, shown, shown, 255]);
++            assert!((srgb[1] / 257).abs_diff(want) < 2, "{shown}: {}", srgb[1] / 257);
++        }
++        for (name, white_and_grey) in [("PQ", pq), ("HLG", hlg)] {
++            assert!(white_and_grey.iter().all(|(value, bits, _)| crate::light::half(*bits) == *value));
++            let light: Vec<u16> = white_and_grey.iter().flat_map(|(_, bits, _)| [*bits, *bits, *bits, HALF_ONE]).collect();
++            let shown: Vec<u8> = white_and_grey.iter().flat_map(|(.., v)| [*v, *v, *v, 255]).collect();
++            let srgb: Vec<u16> = os::from_scrgb(&light, &shown).chunks_exact(4).map(|p| p[1].div_ceil(257)).collect();
++            assert_eq!(srgb, [255, 118], "{name}");
++        }
++    }
++
+     /// 기본 호출은 48×36 짜리를 본그림이라고 준다 — RAW 디코더를 콕 집어 불러야 센서 크기가 나온다.
+     #[test]
+     #[ignore = "RAW 이미지 확장이 있어야 한다"]
+@@ -734,7 +1048,7 @@ mod system_decoders {
+         let p = decode(&damaged, "a.dng", None).expect("the preview");
+         assert_eq!((p.width, p.height, p.camera_preview), (36, 48, true));
+         // 다른 RAW 는 TIFF 첫 칸의 작은 그림을 본그림이라고 내놓지 않는다.
+-        assert!(matches!(os::decode(&damaged, "nef", true), Err(Error::CannotOpen(_))));
++        assert!(matches!(os::decode(&damaged, "nef", true), Err(Error::UnknownCamera(_))));
+     }
+ 
+     #[test]
+@@ -775,7 +1089,7 @@ mod system_decoders {
+             }
+             let Some(ffmpeg) = &ffmpeg else { continue };
+             let started = std::time::Instant::now();
+-            let by_ffmpeg = ffmpeg::decode(ffmpeg, &bytes);
++            let by_ffmpeg = ffmpeg::decode(ffmpeg, &bytes, false);
+             println!("    FFmpeg {}", shown(by_ffmpeg.clone(), started.elapsed()));
+             let (Ok(a), Ok(b)) = (by_os, by_ffmpeg) else { continue };
+             if (a.width, a.height) != (b.width, b.height) {
+diff --git a/vendor/os-still/src/wic.rs b/vendor/os-still/src/wic.rs
+index cd713cd..9618412 100644
+--- a/vendor/os-still/src/wic.rs
++++ b/vendor/os-still/src/wic.rs
+@@ -5,14 +5,16 @@ use std::ffi::c_void;
+ use image::metadata::Orientation;
+ use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+ use windows::Win32::Graphics::Imaging::{
+-    CLSID_WICImagingFactory, GUID_ContainerFormatRaw, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoder, IWICBitmapFrameDecode,
+-    IWICImagingFactory, IWICStream, WICColorContextProfile, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
++    CLSID_WICImagingFactory, GUID_ContainerFormatRaw, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat32bppRGBA, GUID_WICPixelFormat64bppRGBA,
++    GUID_WICPixelFormat64bppRGBAHalf, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICImagingFactory, IWICPixelFormatInfo2, IWICStream,
++    WICColorContextProfile, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand, WICPixelFormatNumericRepresentationFloat,
+ };
+ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+ use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, Result as ComResult, w};
+ 
+-use crate::{Error, Picture, check_size, names_alpha};
++use crate::light::{WHITE, chroma, from_light, half};
++use crate::{DEEP_PIXELS, Error, Picture, check_size, names_alpha};
+ 
+ impl From<windows::core::Error> for Error {
+     fn from(e: windows::core::Error) -> Self {
+@@ -30,11 +32,25 @@ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture
+     }
+     // RAW 는 디코더를 콕 집어 부른다. 고르기를 WIC 에 맡기면 DNG 는 320×240 같은 미리보기가 본그림인 것처럼 나오고(실측), 다른 RAW 도 겉이
+     // TIFF 라 TIFF 디코더가 첫 칸의 작은 그림을 낼 수 있다.
+-    match open_raw(&wic, bytes).map_err(Error::from).and_then(|d| read_picture(&wic, d, true)) {
++    // SAFETY: 부를 수 있는 WIC 다.
++    let decoder = unsafe { wic.CreateDecoder(&GUID_ContainerFormatRaw, std::ptr::null()) };
++    // 이미지 확장이 없으면 디코더를 부르는 것부터 안 된다(실측). 불렀는데 못 열면 모르는 기종이거나 망가진 파일이다.
++    let installed = decoder.is_ok();
++    // SAFETY: 살아 있는 스트림을 넘긴다.
++    let opened = decoder.and_then(|d| unsafe { d.Initialize(&stream(&wic, bytes)?, WICDecodeMetadataCacheOnDemand).map(|()| d) });
++    match opened.map_err(Error::from).and_then(|d| read_picture(&wic, d, true)) {
+         // 센서 데이터가 손실 압축인 DNG 등 — 기본 DNG 디코더가 미리보기라도 크게 준다.
+-        Err(Error::CannotOpen(_)) if extension == "dng" => Ok(Picture { camera_preview: true, ..read_picture(&wic, open_any(&wic, bytes)?, true)? }),
++        Err(Error::CannotOpen(why)) if extension == "dng" => open_any(&wic, bytes)
++            .map_err(Error::from)
++            .and_then(|d| read_picture(&wic, d, true))
++            .map(|p| Picture { camera_preview: true, ..p })
++            .map_err(|_| Error::CannotOpen(why)),
+         opened => opened,
+     }
++    .map_err(|e| match e {
++        Error::CannotOpen(why) if installed => Error::UnknownCamera(why),
++        e => e,
++    })
+ }
+ 
+ fn stream(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICStream> {
+@@ -51,15 +67,6 @@ fn open_any(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICBitmapDecod
+     unsafe { wic.CreateDecoderFromStream(&stream(wic, bytes)?, std::ptr::null(), WICDecodeMetadataCacheOnDemand) }
+ }
+ 
+-fn open_raw(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICBitmapDecoder> {
+-    // SAFETY: 살아 있는 스트림을 넘긴다.
+-    unsafe {
+-        let decoder = wic.CreateDecoder(&GUID_ContainerFormatRaw, std::ptr::null())?;
+-        decoder.Initialize(&stream(wic, bytes)?, WICDecodeMetadataCacheOnDemand)?;
+-        Ok(decoder)
+-    }
+-}
+-
+ /// 첫 장을 읽는다. HEIF 는 디코더가 회전까지 해서 주고, RAW 는 센서 방향 그대로 주며 회전값만 따로 알린다(실측) — `raw` 에만 돌린다.
+ /// `alpha_lost` 는 "OS 가 투명을 주지 않았다"는 뜻일 뿐이다 — 파일에 투명이 있었는지는 부르는 쪽이 본다.
+ fn read_picture(wic: &IWICImagingFactory, decoder: IWICBitmapDecoder, raw: bool) -> Result<Picture, Error> {
+@@ -69,24 +76,69 @@ fn read_picture(wic: &IWICImagingFactory, decoder: IWICBitmapDecoder, raw: bool)
+         let (mut width, mut height) = (0, 0);
+         frame.GetSize(&mut width, &mut height)?;
+         check_size(width, height)?;
+-        let pixels = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
+-        let mut rgba = vec![0; width as usize * height as usize * 4];
+-        pixels.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
+-        // 색 정보를 못 읽는다고 그림까지 버리지는 않는다 — sRGB 로 본다.
+-        let icc = icc_profile(wic, &frame).unwrap_or(None);
+-        let mut alpha_lost = false;
++        let size = width as usize * height as usize;
++        let sixteens = |form: &GUID| -> ComResult<Vec<u16>> {
++            let mut pixels = vec![0u16; size * 4];
++            let (_, bytes, _) = pixels.align_to_mut::<u8>();
++            WICConvertBitmapSource(form, &frame)?.CopyPixels(std::ptr::null(), width * 8, bytes)?;
++            Ok(pixels)
++        };
++        let eights = || -> ComResult<Vec<u8>> {
++            let mut rgba = vec![0; size * 4];
++            WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
++            Ok(rgba)
++        };
++        let form: IWICPixelFormatInfo2 = wic.CreateComponentInfo(&frame.GetPixelFormat()?)?.cast()?;
++        let empty = Picture { width, height, ..Picture::default() };
++        let small = size as u64 <= DEEP_PIXELS;
++        let mut picture = if form.GetNumericRepresentation()? == WICPixelFormatNumericRepresentationFloat {
++            // HDR 그림은 빛의 양을 실수로 준다. 8비트로 달라고 하면 WIC 가 제 식으로 누르는데, 기준 흰색이 255 가 아니라 PQ 는 223, HLG 는
++            // 132 가 된다(실측). 그래도 실수로 받기에 너무 큰 그림은 그렇게 연다.
++            let picture = if small {
++                empty.with_deep(from_scrgb(&sixteens(&GUID_WICPixelFormat64bppRGBAHalf)?, &eights()?))
++            } else {
++                Picture { rgba: eights()?, ..empty }
++            };
++            Picture { light_guessed: true, ..picture }
++        } else {
++            // 색 정보를 못 읽는다고 그림까지 버리지는 않는다 — sRGB 로 본다.
++            let empty = Picture { icc: icc_profile(wic, &frame).unwrap_or(None), ..empty };
++            // 색 셋을 네 바이트에 담는 8비트 형식(32bppBGR)도 있다.
++            if small && form.GetBitsPerPixel()? >= form.GetChannelCount()? * 16 {
++                empty.with_deep(sixteens(&GUID_WICPixelFormat64bppRGBA)?)
++            } else {
++                Picture { rgba: eights()?, ..empty }
++            }
++        };
+         let mut stored = None;
+         if raw {
+             stored = orientation(&frame);
+         } else if let Some(alpha) = alpha_map(&frame, width, height) {
+-            rgba.chunks_exact_mut(4).zip(alpha).for_each(|(pixel, alpha)| pixel[3] = alpha);
++            picture.set_alpha(alpha.into_iter());
+         } else {
+-            alpha_lost = rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
++            picture.alpha_lost = picture.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
+         }
+-        Ok(Picture { width, height, rgba, icc, camera_preview: false, alpha_lost, cut_short: false }.upright(stored.unwrap_or(Orientation::NoTransforms)))
++        Ok(picture.upright(stored.unwrap_or(Orientation::NoTransforms)))
+     }
+ }
+ 
++/// WIC 가 16비트 실수로 준 HDR 그림(sRGB 의 삼원색, 1.0 = 80 cd/m²)을 sRGB 로 옮긴다.
++/// PQ 는 그 빛 그대로지만 HLG 는 10000 cd/m² 짜리 화면에 낸 빛이라(실측: 장면 빛의 밝기에 1.1 제곱) 1000 cd/m² 화면의 것으로 되돌린다.
++/// 어느 쪽인지 WIC 는 말하지 않으므로, WIC 가 누른 8비트 값 `shown` 으로 가린다 — 같은 빛이 PQ 에서 훨씬 밝다. 가장 밝은 색의 빛이 0.2 · 1 · 12 · 60 일 때
++/// PQ 는 75 · 155 · 249 · 254 이상, HLG 는 17 · 37 · 103 · 186 이하다(회색 · 원색 · 살색으로 잰 값). 그 사이를 95 × 빛^0.2 가 지난다.
++/// 선형으로 담은 그림은 PQ 와 구별되지 않아 어둡게 나온다.
++pub(crate) fn from_scrgb(light: &[u16], shown: &[u8]) -> Vec<u16> {
++    let light = light.chunks_exact(4).map(|p| [half(p[0]), half(p[1]), half(p[2]), half(p[3])]);
++    let told = light.clone().map(|[r, g, b, _]| r.max(g).max(b)).zip(shown.chunks_exact(4)).filter(|(light, _)| (0.2..60.0).contains(light));
++    let hlg = told.map(|(light, p)| if f32::from(p[0].max(p[1]).max(p[2])) < 95.0 * light.powf(0.2) { 1i64 } else { -1 }).sum::<i64>() > 0;
++    let to_white = |[r, g, b, alpha]: [f32; 4]| {
++        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
++        let scale = 80.0 / WHITE * if hlg { 0.1 * (luminance.max(0.0) / 125.0).powf(1.0 / 11.0) } else { 1.0 };
++        [r * scale, g * scale, b * scale, alpha]
++    };
++    from_light(light.map(to_white), &chroma("bt709"))
++}
++
+ /// `IWICBitmapFrameChainReader`(Windows SDK 26100 의 wincodec.h) — 본그림에 딸린 그림을 꺼내는 길. windows 0.62 바인딩에는 아직 없다.
+ #[repr(C)]
+ struct ChainReaderVtbl {
+diff --git a/vendor/os-still/testdata/hdr-hlg.avif b/vendor/os-still/testdata/hdr-hlg.avif
+new file mode 100644
+index 0000000000000000000000000000000000000000..d10de6d8557d6b36c00ddff1e96f1309be2e75ff
+GIT binary patch
+literal 320
+zcmXv|%}N6?5T32QbP>_22p;Sf3VO5a$zw`A6h!b9LN;4RlFhKjrJhuL1YgIq7xCuH
+zco3Y4_6sxL&kRWbps3>m=?-gP2z#tckGj5^l{1dMy^UICjMJOSwSN+T(8RSCzGi>l
+z+J$Z^XVcaeVf1Mw<9>uL7;zT>86WA8jhRPWCx}h@LYf@1u|1B(>26xigA3`-Tcnma
+zzeF;Dc@OW%$|6Jk*EZn_CD_RGoM}^c<@~u&678Dc+QzsQ3}DE`I6(4R1cN`;&w4L?
+imdC!*F&~`oKmNQ;787+g+)?Qb_4+mapwHrc`Sc5NtvmYw
+
+literal 0
+HcmV?d00001
+
+diff --git a/vendor/os-still/testdata/hdr-pq.avif b/vendor/os-still/testdata/hdr-pq.avif
+new file mode 100644
+index 0000000000000000000000000000000000000000..88e5fdebe2b55f3136d6bf474421450ceb5c2a57
+GIT binary patch
+literal 319
+zcmXv|%}N6?5T0#&=_1lnMeraMiU=O;dh(c34}u6jf+3rwBgtk+<5EweK7y~~V|ePD
+zco3Y4`h}VAXNDvIFm2Kk=?)uU2zzWQkGi>CR11#2yiHnWjPq6P;;#fCH0fUp-?4v;
+z_FA{Kvw3TmF!{Vva6dv9jJPX+f{%14j%C7iirD5a<jEl$+v8ZA?&j4pxRCFBK#Iiq
+z4U!4Wd$=YmiwyNwBf<?z&@ao9X-9X}@@1+dnwa2XYupBgFydkyAbBl<!5<qGy|)3&
+g6JP684lnngzdvSbrY^=~mETbBpYv^eot)kO05WDeg#Z8m
+
+literal 0
+HcmV?d00001
+

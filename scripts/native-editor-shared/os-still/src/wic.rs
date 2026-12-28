@@ -5,14 +5,16 @@ use std::ffi::c_void;
 use image::metadata::Orientation;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatRaw, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoder, IWICBitmapFrameDecode,
-    IWICImagingFactory, IWICStream, WICColorContextProfile, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatRaw, GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat32bppRGBA, GUID_WICPixelFormat64bppRGBA,
+    GUID_WICPixelFormat64bppRGBAHalf, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICImagingFactory, IWICPixelFormatInfo2, IWICStream,
+    WICColorContextProfile, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand, WICPixelFormatNumericRepresentationFloat,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, Result as ComResult, w};
 
-use crate::{Error, Picture, check_size, names_alpha};
+use crate::light::{WHITE, chroma, from_light, half};
+use crate::{DEEP_PIXELS, Error, Picture, check_size, names_alpha};
 
 impl From<windows::core::Error> for Error {
     fn from(e: windows::core::Error) -> Self {
@@ -30,11 +32,25 @@ pub(crate) fn decode(bytes: &[u8], extension: &str, raw: bool) -> Result<Picture
     }
     // RAW 는 디코더를 콕 집어 부른다. 고르기를 WIC 에 맡기면 DNG 는 320×240 같은 미리보기가 본그림인 것처럼 나오고(실측), 다른 RAW 도 겉이
     // TIFF 라 TIFF 디코더가 첫 칸의 작은 그림을 낼 수 있다.
-    match open_raw(&wic, bytes).map_err(Error::from).and_then(|d| read_picture(&wic, d, true)) {
+    // SAFETY: 부를 수 있는 WIC 다.
+    let decoder = unsafe { wic.CreateDecoder(&GUID_ContainerFormatRaw, std::ptr::null()) };
+    // 이미지 확장이 없으면 디코더를 부르는 것부터 안 된다(실측). 불렀는데 못 열면 모르는 기종이거나 망가진 파일이다.
+    let installed = decoder.is_ok();
+    // SAFETY: 살아 있는 스트림을 넘긴다.
+    let opened = decoder.and_then(|d| unsafe { d.Initialize(&stream(&wic, bytes)?, WICDecodeMetadataCacheOnDemand).map(|()| d) });
+    match opened.map_err(Error::from).and_then(|d| read_picture(&wic, d, true)) {
         // 센서 데이터가 손실 압축인 DNG 등 — 기본 DNG 디코더가 미리보기라도 크게 준다.
-        Err(Error::CannotOpen(_)) if extension == "dng" => Ok(Picture { camera_preview: true, ..read_picture(&wic, open_any(&wic, bytes)?, true)? }),
+        Err(Error::CannotOpen(why)) if extension == "dng" => open_any(&wic, bytes)
+            .map_err(Error::from)
+            .and_then(|d| read_picture(&wic, d, true))
+            .map(|p| Picture { camera_preview: true, ..p })
+            .map_err(|_| Error::CannotOpen(why)),
         opened => opened,
     }
+    .map_err(|e| match e {
+        Error::CannotOpen(why) if installed => Error::UnknownCamera(why),
+        e => e,
+    })
 }
 
 fn stream(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICStream> {
@@ -51,15 +67,6 @@ fn open_any(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICBitmapDecod
     unsafe { wic.CreateDecoderFromStream(&stream(wic, bytes)?, std::ptr::null(), WICDecodeMetadataCacheOnDemand) }
 }
 
-fn open_raw(wic: &IWICImagingFactory, bytes: &[u8]) -> ComResult<IWICBitmapDecoder> {
-    // SAFETY: 살아 있는 스트림을 넘긴다.
-    unsafe {
-        let decoder = wic.CreateDecoder(&GUID_ContainerFormatRaw, std::ptr::null())?;
-        decoder.Initialize(&stream(wic, bytes)?, WICDecodeMetadataCacheOnDemand)?;
-        Ok(decoder)
-    }
-}
-
 /// 첫 장을 읽는다. HEIF 는 디코더가 회전까지 해서 주고, RAW 는 센서 방향 그대로 주며 회전값만 따로 알린다(실측) — `raw` 에만 돌린다.
 /// `alpha_lost` 는 "OS 가 투명을 주지 않았다"는 뜻일 뿐이다 — 파일에 투명이 있었는지는 부르는 쪽이 본다.
 fn read_picture(wic: &IWICImagingFactory, decoder: IWICBitmapDecoder, raw: bool) -> Result<Picture, Error> {
@@ -69,22 +76,67 @@ fn read_picture(wic: &IWICImagingFactory, decoder: IWICBitmapDecoder, raw: bool)
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
         check_size(width, height)?;
-        let pixels = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
-        let mut rgba = vec![0; width as usize * height as usize * 4];
-        pixels.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
-        // 색 정보를 못 읽는다고 그림까지 버리지는 않는다 — sRGB 로 본다.
-        let icc = icc_profile(wic, &frame).unwrap_or(None);
-        let mut alpha_lost = false;
+        let size = width as usize * height as usize;
+        let sixteens = |form: &GUID| -> ComResult<Vec<u16>> {
+            let mut pixels = vec![0u16; size * 4];
+            let (_, bytes, _) = pixels.align_to_mut::<u8>();
+            WICConvertBitmapSource(form, &frame)?.CopyPixels(std::ptr::null(), width * 8, bytes)?;
+            Ok(pixels)
+        };
+        let eights = || -> ComResult<Vec<u8>> {
+            let mut rgba = vec![0; size * 4];
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
+            Ok(rgba)
+        };
+        let form: IWICPixelFormatInfo2 = wic.CreateComponentInfo(&frame.GetPixelFormat()?)?.cast()?;
+        let empty = Picture { width, height, ..Picture::default() };
+        let small = size as u64 <= DEEP_PIXELS;
+        let mut picture = if form.GetNumericRepresentation()? == WICPixelFormatNumericRepresentationFloat {
+            // HDR 그림은 빛의 양을 실수로 준다. 8비트로 달라고 하면 WIC 가 제 식으로 누르는데, 기준 흰색이 255 가 아니라 PQ 는 223, HLG 는
+            // 132 가 된다(실측). 그래도 실수로 받기에 너무 큰 그림은 그렇게 연다.
+            let picture = if small {
+                empty.with_deep(from_scrgb(&sixteens(&GUID_WICPixelFormat64bppRGBAHalf)?, &eights()?))
+            } else {
+                Picture { rgba: eights()?, ..empty }
+            };
+            Picture { light_guessed: true, ..picture }
+        } else {
+            // 색 정보를 못 읽는다고 그림까지 버리지는 않는다 — sRGB 로 본다.
+            let empty = Picture { icc: icc_profile(wic, &frame).unwrap_or(None), ..empty };
+            // 색 셋을 네 바이트에 담는 8비트 형식(32bppBGR)도 있다.
+            if small && form.GetBitsPerPixel()? >= form.GetChannelCount()? * 16 {
+                empty.with_deep(sixteens(&GUID_WICPixelFormat64bppRGBA)?)
+            } else {
+                Picture { rgba: eights()?, ..empty }
+            }
+        };
         let mut stored = None;
         if raw {
             stored = orientation(&frame);
         } else if let Some(alpha) = alpha_map(&frame, width, height) {
-            rgba.chunks_exact_mut(4).zip(alpha).for_each(|(pixel, alpha)| pixel[3] = alpha);
+            picture.set_alpha(alpha.into_iter());
         } else {
-            alpha_lost = rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
+            picture.alpha_lost = picture.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
         }
-        Ok(Picture { width, height, rgba, icc, camera_preview: false, alpha_lost, cut_short: false }.upright(stored.unwrap_or(Orientation::NoTransforms)))
+        Ok(picture.upright(stored.unwrap_or(Orientation::NoTransforms)))
     }
+}
+
+/// WIC 가 16비트 실수로 준 HDR 그림(sRGB 의 삼원색, 1.0 = 80 cd/m²)을 sRGB 로 옮긴다.
+/// PQ 는 그 빛 그대로지만 HLG 는 10000 cd/m² 짜리 화면에 낸 빛이라(실측: 장면 빛의 밝기에 1.1 제곱) 1000 cd/m² 화면의 것으로 되돌린다.
+/// 어느 쪽인지 WIC 는 말하지 않으므로, WIC 가 누른 8비트 값 `shown` 으로 가린다 — 같은 빛이 PQ 에서 훨씬 밝다. 가장 밝은 색의 빛이 0.2 · 1 · 12 · 60 일 때
+/// PQ 는 75 · 155 · 249 · 254 이상, HLG 는 17 · 37 · 103 · 186 이하다(회색 · 원색 · 살색으로 잰 값). 그 사이를 95 × 빛^0.2 가 지난다.
+/// 선형으로 담은 그림은 PQ 와 구별되지 않아 어둡게 나온다.
+pub(crate) fn from_scrgb(light: &[u16], shown: &[u8]) -> Vec<u16> {
+    let light = light.chunks_exact(4).map(|p| [half(p[0]), half(p[1]), half(p[2]), half(p[3])]);
+    let told = light.clone().map(|[r, g, b, _]| r.max(g).max(b)).zip(shown.chunks_exact(4)).filter(|(light, _)| (0.2..60.0).contains(light));
+    let hlg = told.map(|(light, p)| if f32::from(p[0].max(p[1]).max(p[2])) < 95.0 * light.powf(0.2) { 1i64 } else { -1 }).sum::<i64>() > 0;
+    let to_white = |[r, g, b, alpha]: [f32; 4]| {
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let scale = 80.0 / WHITE * if hlg { 0.1 * (luminance.max(0.0) / 125.0).powf(1.0 / 11.0) } else { 1.0 };
+        [r * scale, g * scale, b * scale, alpha]
+    };
+    from_light(light.map(to_white), &chroma("bt709"))
 }
 
 /// `IWICBitmapFrameChainReader`(Windows SDK 26100 의 wincodec.h) — 본그림에 딸린 그림을 꺼내는 길. windows 0.62 바인딩에는 아직 없다.

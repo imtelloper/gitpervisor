@@ -1,0 +1,77 @@
+Pdfvisor patch 0053 — a page alone in two-page view scrolls as far as a spread
+
+Base: v0.23.2 + 0001-0052.
+
+Zoomed in on two pages at a time, the horizontal scroll bar shrank to one page on a cover and on the page left over at the
+end (0019), and jumped on the way there and back. Such a page that is wider than the window now has the room of a second
+one beside it. One that fits stays in the middle, without a bar.
+
+- vendor/craft-pages/src/ui/view.rs: `Geometry::build`; crates/ui-egui/tests/it/view.rs
+
+diff --git a/crates/ui-egui/tests/it/view.rs b/crates/ui-egui/tests/it/view.rs
+index 737f63342..8c2b7b121 100644
+--- a/crates/ui-egui/tests/it/view.rs
++++ b/crates/ui-egui/tests/it/view.rs
+@@ -1152,6 +1152,32 @@ fn a_page_that_fits_the_window_has_nowhere_to_scroll() {
+     assert!(room < 0.5, "{room} points to scroll: {:?} in {:?}", rect(&h, 0), h.state().views[0].viewport_rect());
+ }
+ 
++/// Zoomed in on two pages at a time, the cover and the page left over at the end scroll as far across as the pages between
++/// them, and a turn to them shows the page, not the room beside it.
++#[test]
++fn a_page_alone_in_two_page_view_scrolls_as_far_as_a_spread() {
++    let across = |h: &Harness<'static, PdfCraftApp>| scroll_room(h, "Horizontal scroll bar");
++    let cover = [("layout", "two-page"), ("cover", "on"), ("zoom", "300")];
++    // Without a cover the last of three pages is alone; with one, the first and the last of four are.
++    for (pages, options, alone) in [(3, &[("layout", "two-page"), ("zoom", "300")][..], &[3][..]), (4, &cover[..], &[1, 4][..])] {
++        let mut h = sized_harness(&vec![(600, 800); pages], options);
++        h.set_option("page", "2").unwrap();
++        h.run_steps(4);
++        let spread = across(&h).expect("a bar");
++        for &page in alone {
++            h.set_option("page", &page.to_string()).unwrap();
++            h.run_steps(4);
++            assert!((across(&h).expect("a bar") - spread).abs() < 1.0, "page {page} of {pages}: {:?} and {spread}", across(&h));
++            let (shown, vp) = (rect(&h, page - 1).expect("shown"), h.state().views[0].viewport_rect());
++            assert!(shown.x_range().contains(vp.center().x), "page {page} of {pages}: {shown:?} in {vp:?}");
++        }
++        // Two pages that don't fit beside each other leave one that does alone in the middle.
++        h.set_option("zoom", "100").unwrap();
++        h.run_steps(4);
++        assert_eq!(across(&h), None, "page {pages}");
++    }
++}
++
+ /// A drag of the vertical thumb goes through pages of other widths and zooms without letting go of it.
+ #[test]
+ fn one_drag_of_the_scroll_bar_reaches_the_last_page_of_mixed_sizes() {
+diff --git a/vendor/craft-pages/src/ui/view.rs b/vendor/craft-pages/src/ui/view.rs
+index bb0b54145..a1a84cdfc 100644
+--- a/vendor/craft-pages/src/ui/view.rs
++++ b/vendor/craft-pages/src/ui/view.rs
+@@ -1887,7 +1887,7 @@ struct Placed {
+     row: Range<usize>,
+     /// The scroll area in content coordinates: the pages that show with the margins above and below them (less of them
+     /// where the pages fit the view's height only without), and across, the whole content when continuous, else the row
+-    /// that shows with the gutters beside it.
++    /// that shows with the gutters beside it, and with the room of a second page beside one that is alone in two-page view.
+     doc: DocRect,
+     /// The offsets the view can take across. Showing one row at a time, one that fits has those that show it whole: in
+     /// a document of wider pages a zoom about the pointer can leave it off the middle.
+@@ -2106,7 +2106,15 @@ impl Geometry<'_> {
+         let doc = pages.map_or(whole, |shown| {
+             let spare = vh - shown.height();
+             let margin = if spare >= 0.0 { self.spacing.margin.min(spare / 2.0) } else { self.spacing.margin };
+-            let (x0, x1) = if state.continuous { (0.0, layout.size.width) } else { (shown.x0 - self.spacing.side, shown.x1 + self.spacing.side) };
++            let (mut x0, mut x1) =
++                if state.continuous { (0.0, layout.size.width) } else { (shown.x0 - self.spacing.side, shown.x1 + self.spacing.side) };
++            // A cover, or the page left over at the end, that is wider than the view alone: as wide as if it had one beside
++            // it, for the scroll bar not to change on the way to it and back.
++            if !spread && layout.columns == 2 && options.display == PageDisplay::TwoUp && row.len() == 1 && x1 - x0 > vw + OFFSET_EPSILON {
++                let gap = if options.page_gaps { self.spacing.gap } else { 0.0 };
++                let (middle, half) = (layout.size.width / 2.0, shown.width() + gap / 2.0 + self.spacing.side);
++                (x0, x1) = (x0.min((middle - half).max(0.0)), x1.max((middle + half).min(layout.size.width)));
++            }
+             DocRect::new(x0, shown.y0 - margin, x1, shown.y1 + margin)
+         });
+         let fits_across = !state.continuous && doc.width() <= vw + OFFSET_EPSILON;

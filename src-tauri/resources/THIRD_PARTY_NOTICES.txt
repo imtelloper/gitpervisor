@@ -33090,6 +33090,47 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/src/menus/clipboard.rs
       crates/ui-egui/src/paste_image_tests.rs
       crates/ui-egui/src/services.rs
+  0016-hdr-jxl-exr-pictures.patch — HDR, JPEG XL and OpenEXR pictures open.
+      crates/engine/src/cmd/create.rs
+      crates/engine/src/cmd/file/load.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/src/codec_free_tests.rs
+      crates/format/src/lib.rs
+      crates/format/src/raw.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/thumbnail.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/open.rs
+      crates/ui-egui/src/widgets/colorpicker.rs
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/exr.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/light.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/hdr-hlg.avif
+      vendor/os-still/testdata/hdr-pq.avif
+  0017-exr-parts-hlg-memory-hif.patch — wrong pictures and large memory of 0016, and .hif photos.
+      crates/engine/src/cmd/file/load.rs
+      crates/engine/src/system_picture_tests.rs
+      crates/format/src/system_picture.rs
+      crates/format/src/thumbnail.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/open.rs
+      crates/ui-egui/src/widgets/colorpicker.rs
+      vendor/os-still/src/exr.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/light.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),
@@ -60918,6 +60959,125 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/ui-egui/src/app/photos.rs
       crates/ui-egui/src/i18n/ko.tsv
       crates/ui-egui/src/jobs.rs
+  0068-export-with-the-users-ffmpeg.patch — export with the users ffmpeg.
+      crates/engine/src/commands.rs
+      crates/engine/src/export_tests.rs
+      crates/engine/src/export_tools.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/export/src/aac_out.rs
+      crates/export/src/ffmpeg.rs
+      crates/export/src/format.rs
+      crates/export/src/job.rs
+      crates/export/src/lib.rs
+      crates/export/src/raw_movie.rs
+      crates/export/src/registry.rs
+      crates/export/src/settings.rs
+      crates/export/src/settings_tests.rs
+      crates/export/tests/ffmpeg.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/i18n/tests.rs
+      crates/ui-egui/src/jobs.rs
+      crates/ui-egui/src/panels/export_mode.rs
+      crates/ui-egui/src/panels/export_mode/settings.rs
+      crates/ui-egui/tests/it/export_ui.rs
+  0069-the-level-holds-the-stream.patch — the level holds the stream.
+      crates/export/src/job.rs
+      crates/export/src/mkv_out.rs
+      crates/export/src/output.rs
+      crates/platform/src/nvenc/hevc.rs
+      crates/platform/src/qsv/export.rs
+      crates/platform/tests/it/qsv_export.rs
+  0070-the-light-of-hdr-files.patch — the light of hdr files.
+      crates/codecs/src/mkv.rs
+      crates/codecs/src/mp4.rs
+      crates/color/src/lib.rs
+      crates/engine/src/proxies_tests.rs
+      crates/export/src/encoders.rs
+      crates/export/src/format.rs
+      crates/export/src/hdr_tests.rs
+      crates/export/src/job.rs
+      crates/export/src/mkv_out.rs
+      crates/export/src/raw_movie.rs
+      crates/export/src/ten_bit_tests.rs
+      crates/platform/src/nvenc/export.rs
+      crates/platform/tests/nvenc_hevc_hdr_export.rs
+  0071-h264-in-mxf-in-the-order-shown.patch — h264 in mxf in the order shown.
+      crates/export/src/ffmpeg.rs
+      crates/export/tests/ffmpeg.rs
+  0072-names-in-the-export-window.patch — names in the export window.
+      crates/ui-egui/src/panels/export_mode/settings.rs
+      crates/ui-egui/tests/it/export_ui.rs
+  0073-hdr-and-ten-bit-photos.patch — hdr and ten bit photos.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/relink.rs
+      crates/engine/src/system_photos_tests.rs
+      crates/media/src/lib.rs
+      crates/media/src/reader.rs
+      crates/media/src/sequence.rs
+      crates/media/src/still.rs
+      crates/media/src/still/refused.rs
+      crates/media/src/still/system.rs
+      crates/media/src/still/system/tests.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/exr.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/light.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/hdr-hlg.avif
+      vendor/os-still/testdata/hdr-pq.avif
+  0074-a-computer-without-decoders.patch — a computer without decoders.
+      crates/platform/src/lib.rs
+  0075-more-scripts-and-emoji-in-titles.patch — more scripts and emoji in titles.
+      crates/text/src/fonts.rs
+      crates/text/src/layout.rs
+      crates/text/tests/missing_char_font.rs
+      crates/ui-egui/src/appearance.rs
+      crates/ui-egui/src/i18n/tests.rs
+  0076-damage-told-from-the-bytes.patch — damage told from the bytes.
+      crates/codecs/src/cut_off_tests.rs
+      crates/codecs/src/mp4.rs
+      crates/engine/src/commands.rs
+      crates/engine/src/damage.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/lib.rs
+      crates/engine/src/media_pool.rs
+      crates/media/src/lib.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/photos.rs
+      crates/ui-egui/src/i18n/ko.tsv
+  0077-large-pictures-in-the-media-browser.patch — large pictures in the media browser.
+      crates/engine/src/media_browser_tests.rs
+      crates/engine/src/media_pool.rs
+      crates/engine/src/system_photos_tests.rs
+  0078-the-color-of-turned-pictures-and-sounds-that-start-late.patch — the color of turned pictures and sounds that start late.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+  0079-exports-that-stood-still-and-files-that-were-lost.patch — exports that stood still and files that were lost.
+      crates/engine/src/export_tests.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/export/src/ffmpeg.rs
+      crates/export/tests/ffmpeg.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
+  0080-the-level-of-a-quality-through-ffmpeg.patch — the level of a quality through ffmpeg.
+      crates/export/src/ffmpeg.rs
+      crates/export/src/level.rs
+      crates/export/src/lib.rs
+      crates/export/tests/ffmpeg.rs
+      crates/platform/src/nvenc/hevc.rs
+      crates/platform/src/qsv/export.rs
+  0081-files-pasted-with-no-sequence.patch — files pasted with no sequence.
+      crates/engine/src/paste_media.rs
+      crates/engine/src/paste_media_tests.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
@@ -89192,6 +89352,144 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/tests/it/ui.rs
       i18n/locales/ko/common.tsv
       i18n/locales/ko/pdfcraft.tsv
+  0042-emoji-are-written-into-documents.patch — emoji are written into documents
+      ATTRIBUTION.md
+      ATTRIBUTION.toml
+      Cargo.lock
+      crates/annot/src/tests.rs
+      crates/automation/tests/it/action_failures.rs
+      crates/automation/tests/it/automation.rs
+      crates/automation/tests/it/button_caption.rs
+      crates/create/src/tests.rs
+      crates/edit/src/added/draw.rs
+      crates/edit/src/added/layout.rs
+      crates/edit/src/tests.rs
+      crates/edit/tests/flatten_optional_content.rs
+      crates/engine/src/find_replace/tests.rs
+      crates/engine/src/tests.rs
+      crates/fonts/Cargo.toml
+      crates/fonts/src/emoji.rs
+      crates/fonts/src/korean.rs
+      crates/fonts/src/lib.rs
+      crates/fonts/src/plan.rs
+      crates/fonts/src/script.rs
+      crates/fonts/src/shaped_text.rs
+      crates/fonts/src/shaping.rs
+      crates/forms/src/tests.rs
+      crates/ocr/src/lib.rs
+      crates/redact/src/tests.rs
+      crates/sign/tests/it/pdf.rs
+      crates/ui-egui/src/editing.rs
+      crates/ui-egui/src/fonts.rs
+      crates/ui-egui/src/tools/content_ui.rs
+      crates/ui-egui/src/tools/edit_text_ui/layout.rs
+      crates/ui-egui/src/tools/forms_ui/editor.rs
+      crates/ui-egui/tests/it/content.rs
+  0043-old-hangul-is-put-together-into-syllables.patch — old Hangul is put together into syllables
+      crates/automation/tests/it/automation.rs
+      crates/edit/src/added/layout.rs
+      crates/fonts/src/korean.rs
+      crates/fonts/src/lib.rs
+      crates/fonts/src/shaped_text.rs
+      crates/fonts/src/shaping.rs
+  0044-korean-typed-into-the-text-of-a.patch — Korean typed into the text of a page is a font, not outlines
+      crates/edit/src/tests.rs
+      crates/edit/src/text/blocks.rs
+      crates/edit/src/text/editor.rs
+      crates/edit/src/text/fallback.rs
+      crates/edit/src/text/rewrite.rs
+      crates/edit/src/text_regions/styled.rs
+      crates/fonts/src/emoji.rs
+      crates/fonts/src/lib.rs
+      crates/fonts/src/shaped_text.rs
+      crates/fonts/src/shaping.rs
+      crates/ui-egui/src/tools/edit_text_ui.rs
+      crates/ui-egui/src/tools/edit_text_ui/layout.rs
+      docs/editing-existing-text.md
+  0045-replace-takes-characters-the-paragraphs-font-lacks.patch — Replace takes characters the paragraph's font lacks
+      crates/automation/src/tools.rs
+      crates/edit/src/lib.rs
+      crates/edit/src/text.rs
+      crates/edit/src/text/fallback.rs
+      crates/edit/src/text/rewrite.rs
+      crates/edit/src/text_regions/ocr_words.rs
+      crates/edit/src/text_regions/styled.rs
+      crates/engine/src/find_replace.rs
+      crates/engine/src/find_replace/tests.rs
+      parity/acrobat-features.toml
+  0046-a-form-in-xfa-has-one-korean.patch — a form in XFA has one Korean font, not one for each page
+      crates/xfa/src/pdf.rs
+      crates/xfa/src/tests.rs
+  0047-korean-is-written-with-a-variable-font.patch — Korean is written with a variable font where no other is installed
+      crates/fonts/src/instance.rs
+      crates/fonts/src/korean.rs
+      crates/fonts/src/lib.rs
+  0048-a-character-whose-glyph-a-subset-emptied.patch — a character whose glyph a subset emptied is written in another font
+      crates/edit/src/tests.rs
+      crates/edit/src/text_regions/styled.rs
+      crates/fonts/src/pdf.rs
+  0049-hdr-heic-and-avif-photos-jpeg-xl.patch — HDR HEIC and AVIF photos, JPEG XL and OpenEXR go into PDFs
+      crates/automation/src/mcp.rs
+      crates/automation/src/tools.rs
+      crates/create/Cargo.toml
+      crates/create/README.md
+      crates/create/src/lib.rs
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      crates/engine/src/signature_image.rs
+      crates/ui-egui/src/app/picks.rs
+      crates/ui-egui/src/dialogs/signature.rs
+      docs/file-format-parity.md
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/os-still/src/cut_short.rs
+      vendor/os-still/src/exr.rs
+      vendor/os-still/src/ffmpeg.rs
+      vendor/os-still/src/image_io.rs
+      vendor/os-still/src/lib.rs
+      vendor/os-still/src/light.rs
+      vendor/os-still/src/preview.rs
+      vendor/os-still/src/tests.rs
+      vendor/os-still/src/wic.rs
+      vendor/os-still/testdata/hdr-hlg.avif
+      vendor/os-still/testdata/hdr-pq.avif
+  0050-the-label-cell-of-a-scanned-table.patch — the label cell of a scanned table is not a place to write
+      crates/forms/src/detect/raster.rs
+  0051-words-that-stand-alone-are-read-again.patch — words that stand alone are read again, and I and l are put right (Windows)
+      crates/engine/src/ocr.rs
+      crates/engine/src/ocr/short_text.rs
+      crates/engine/src/scan_fields.rs
+      crates/forms/src/detect/raster.rs
+      crates/ocr/src/system.rs
+  0052-the-words-of-a-line-of-editable.patch — the words of a line of editable text are of one size
+      crates/ocr/src/lib.rs
+  0053-a-page-alone-in-two-page-view.patch — a page alone in two-page view scrolls as far as a spread
+      crates/ui-egui/tests/it/view.rs
+      vendor/craft-pages/src/ui/view.rs
+  0054-a-copied-picture-file-is-pasted-rather.patch — a copied picture file is pasted rather than the pixels beside it
+      crates/ui-egui/src/app/clipboard.rs
+  0055-the-command-palette-opens-a-file-when.patch — the command palette opens a file when no document is open
+      crates/ui-egui/src/chrome/mode_bar.rs
+      crates/ui-egui/tests/it/pickers.rs
+      i18n/locales/ko/pdfcraft.tsv
+  0056-the-next-start-removes-what-a-save.patch — the next start removes what a save cut short left behind
+      crates/platform/src/leftovers.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/platform.rs
+      crates/ui-egui/src/platform/noted_files.rs
+      crates/ui-egui/src/tools/sign_ui.rs
+  0057-a-character-a-cff-subset-doesnt-draw.patch — a character a CFF subset doesn't draw is written in another font
+      crates/edit/src/tests.rs
+      crates/fonts/src/pdf.rs
+  0058-text-recognition-doesnt-write-a-word-twice.patch — text recognition doesn't write a word twice, nor pieces of large letters
+      crates/engine/src/ocr/short_text.rs
+      crates/forms/src/detect/raster.rs
+  0059-the-note-of-a-save-cut-short.patch — the note of a save cut short stays while its folder is away
+      crates/platform/src/leftovers.rs
+  0060-copied-picture-files-are-pasted-with-the.patch — copied picture files are pasted with the keys on macOS and Linux
+      crates/ui-egui/src/app/clipboard.rs
+      crates/ui-egui/src/app/frame.rs
+      crates/ui-egui/src/workflows/a11y_ui.rs
+      crates/ui-egui/src/workflows/ocr_ui.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
@@ -89718,7 +90016,7 @@ Every asset PdfCraft includes, bundles or uses to build its published material, 
 | `craft-prc` 0.1.0 | `src/acof/table.rs` | PRC Double prefix-code table (as a Rust table) | Kristof Ralovich (prc-rs); the code table itself is defined by the PRC format (ISO 14739-1, working draft clause 11.17.2) | MIT | Rows taken from prc-rs src/double.rs at commit 287b671bb5b31b05efb5ec1b98f7c359b9e4dd7d (https://github.com/ralovich/prc-rs), mechanically reformatted into (code length, code, entry) tuples; checked to be a complete prefix code by the tests in craft-prc src/acof.rs. Data only: the code that reads the table lives in acof.rs. The MIT notice is kept in the file header. | Decodes every PRC Double (coordinates, transforms, colours) in 3D annotations' PRC streams. Non-visual data. |
 | `epaint_default_fonts` 0.37.0 | `fonts/Ubuntu-Light.ttf` | Ubuntu Light | Canonical Ltd. / Dalton Maag | Ubuntu-font-1.0 | https://design.ubuntu.com/font | egui fallback fonts (eframe feature default_fonts) |
 | `epaint_default_fonts` 0.37.0 | `fonts/Hack-Regular.ttf` | Hack Regular | Source Foundry Authors (derived from Bitstream Vera / DejaVu) | MIT AND Bitstream-Vera | https://github.com/source-foundry/Hack | egui fallback fonts (eframe feature default_fonts) |
-| `epaint_default_fonts` 0.37.0 | `fonts/NotoEmoji-Regular.ttf` | Noto Emoji (monochrome) | Google Inc. | OFL-1.1 | https://github.com/googlefonts/noto-emoji | egui monochrome fallback font (egui feature monochrome_emoji_fonts) |
+| `epaint_default_fonts` 0.37.0 | `fonts/NotoEmoji-Regular.ttf` | Noto Emoji (monochrome) | Google Inc. | OFL-1.1 | https://github.com/googlefonts/noto-emoji | egui monochrome fallback font (egui feature monochrome_emoji_fonts); the emoji a user writes go into the PDF as a subset of it |
 | `epaint_default_fonts` 0.37.0 | `fonts/emoji-icon-font.ttf` | emoji-icon-font | John Slegers | MIT | https://github.com/jslegers/emoji-icon-font | egui monochrome fallback font (egui feature monochrome_emoji_fonts) |
 | `epaint_default_fonts` 0.37.0 | `fonts/egui-icons.ttf` | egui icons (monochrome emoji-icon-font subset) | John Slegers | MIT | https://github.com/jslegers/emoji-icon-font | Small special-icon subset embedded by egui default_fonts; retained in FontDefinitions::default(). Provenance: https://github.com/storytold/egui/blob/725a39fca940f77149ffbb9c58eef405a16997bc/crates/epaint_default_fonts/fonts/egui-icons.txt; complete MIT copyright and permission text in NOTICE. |
 | `hayro-cmap` 0.1.0 | `assets/cmaps.brotli` | Adobe CMap resources (predefined CJK CMaps) (non-visual data, AGENTS.md §1.1) | Adobe | BSD-3-Clause | https://github.com/adobe-type-tools/cmap-resources (via hayro-cmap 0.1.0 assets/) | Character-code mapping tables required to read CJK PDFs. Non-visual data, allowed by AGENTS.md §1.1 |

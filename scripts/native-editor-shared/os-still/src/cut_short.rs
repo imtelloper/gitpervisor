@@ -3,7 +3,7 @@
 //! 모르는 형식이거나 표가 이상하면 "잘리지 않았다"로 둔다. 멀쩡한 사진에 붙는 틀린 알림이 놓친 알림보다 나쁘다.
 
 use crate::preview::{ciff, le32};
-use crate::tiff::Tiff;
+use crate::tiff::{Tiff, raw_in_plain_tiff};
 
 /// 따라가 볼 TIFF 목록(IFD) 수. 실제 파일은 열 개 안쪽이고, 서로 가리키는 목록에 갇히지 않게 한다.
 const MAX_IFDS: usize = 64;
@@ -22,6 +22,12 @@ pub(crate) fn is_cut_short(bytes: &[u8]) -> bool {
         mrw_end(bytes)
     } else if bytes.get(4..12) == Some(b"ftypcrx ") {
         boxes_end(bytes)
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        pi_end(bytes)
+    } else if bytes.get(8..12) == Some(&[0xba, 0xb0, 0xac, 0xbb]) {
+        canon_1d_end(bytes)
+    } else if raw_in_plain_tiff(bytes) == Some("kdc") {
+        kdc_end(bytes)
     } else {
         tiff_end(bytes)
     };
@@ -78,6 +84,37 @@ fn boxes_end(bytes: &[u8]) -> Option<u64> {
         at = at.checked_add(size)?;
     }
     Some(at)
+}
+
+/// 라즈베리파이 카메라의 `.raw` — JPEG 바로 뒤에 `@BRCM` 으로 시작하는 32KB 머리와 압축하지 않은 센서 데이터가 붙는다. 줄 길이는 서른둘, 줄 수는 열여섯의
+/// 배수로 올린다(센서 세 가지의 공개 견본 일곱으로 확인한 셈). 머리까지 잘리면 보통 JPEG 와 같아 알 수 없다.
+fn pi_end(bytes: &[u8]) -> Option<u64> {
+    let head = bytes.windows(7).position(|w| w == b"\xff\xd9@BRCM")? + 3;
+    let number = |at: usize| Some(u64::from(u16::from_le_bytes(bytes.get(head + at..head + at + 2)?.try_into().ok()?)));
+    let (width, height) = (number(208)? + number(212)?, number(210)? + number(214)?);
+    let bits = match bytes.get(head + 245)? {
+        3 => 10,
+        4 => 12,
+        _ => return None,
+    };
+    Some(head as u64 + 32_768 + (width * bits).div_ceil(8).next_multiple_of(32) * height.next_multiple_of(16))
+}
+
+/// Canon EOS-1D · 1Ds — 제조사 정보에 센서 데이터(0x81)와, 있으면 그 뒤의 미리보기(0x82) 자리만 있다. 둘 다 JPEG 이라 끝 표시가 있어야 온전하다.
+fn canon_1d_end(bytes: &[u8]) -> Option<u64> {
+    let tiff = Tiff::new(bytes)?;
+    let exif = usize::try_from(tiff.one(usize::try_from(tiff.first()?).ok()?, 0x8769)?).ok()?;
+    let maker = tiff.value(exif, 0x927c)?.1.start;
+    let last = [0x81, 0x82].into_iter().filter_map(|tag| tiff.one(maker, tag)).max()?;
+    let ends = bytes.get(usize::try_from(last).ok()?..).is_some_and(|jpeg| jpeg.windows(2).any(|w| w == [0xff, 0xd9]));
+    Some(if ends { 0 } else { u64::MAX })
+}
+
+/// Kodak EasyShare KDC — 센서 데이터 뒤, 파일 끝에 큰 미리보기가 있고 첫 목록에 그 자리와 길이가 있다. 센서 데이터의 길이는 어디에도 없다.
+fn kdc_end(bytes: &[u8]) -> Option<u64> {
+    let tiff = Tiff::new(bytes)?;
+    let first = usize::try_from(tiff.first()?).ok()?;
+    Some(tiff.one(first, 513)? + tiff.one(first, 514)?)
 }
 
 /// TIFF 계열 — 가장 큰 그림(센서 데이터)의 띠(strip) · 타일 가운데 가장 뒤에서 끝나는 자리. 작은 그림의 자리는 보지 않는다: 갤럭시 S9 · S10 의

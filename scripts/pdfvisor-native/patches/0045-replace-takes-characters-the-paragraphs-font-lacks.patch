@@ -1,0 +1,371 @@
+Pdfvisor patch 0045 — Replace takes characters the paragraph's font lacks
+
+Base: v0.23.2 + 0001-0044.
+
+A replacement with a character the paragraph's own font can't draw was skipped. That character alone now comes from
+another font, as when the paragraph is edited by hand, and the rest of the paragraph keeps its own. Still left alone,
+and counted: a character no font here has, and a match for which the whole paragraph would change its font (turned
+text).
+
+- crates/engine/src/find_replace.rs
+- crates/edit/src/text/fallback.rs (`first_unwritable`), rewrite.rs (`LineEdit::whole`), text.rs, lib.rs;
+  src/text_regions/styled.rs, ocr_words.rs
+- crates/automation/src/tools.rs, parity/acrobat-features.toml
+
+diff --git a/crates/automation/src/tools.rs b/crates/automation/src/tools.rs
+index 6df9537fc..c906af899 100644
+--- a/crates/automation/src/tools.rs
++++ b/crates/automation/src/tools.rs
+@@ -267,7 +267,7 @@ pub fn tools() -> Vec<ToolDef> {
+                 "start_page": { "type": "integer", "minimum": 1, "description": "Page to start searching from (default 1)." },
+                 "skip": { "type": "integer", "minimum": 0, "description": "Matches to pass over on start_page before returning any (default 0)." },
+                 "stop_at_limit": { "type": "boolean", "description": "Stop at the limit-th match without looking for another (default false). The answer then has stopped_at_limit; when true, complete is false and next is only where to resume, so following it may find nothing more." } }), &["doc", "query"])),
+-        t("text_replace", "Replace text", "Find and replace (Edit text ▸ Replace): each match of find, with the find bar's rules (whitespace-normalised; case-insensitive unless case_sensitive; whole_words: no letter or digit may adjoin a match), is rewritten inside its own paragraph, which keeps its fonts, sizes and colours and rewraps; the replacement takes the style of the run it lands in. A longer replacement is measured in the paragraph's fonts and is not shrunk or hyphenated: one row grows right to the page's margin, then wraps; several rows keep their width. New rows go below and nothing else moves, so they can overlap what follows, unreported; a word wider than the width overruns it. replace may be empty (deletes the match). all (default true) replaces every match on pages (default all) as one undo step; false only the first match the find bar shows (page text order; when no paragraph holds it nothing is replaced and it is reported as not_editable). Matches are left alone and counted in skipped_by when they span two paragraphs (spans_paragraphs), are invisible text over a scan (scanned_text), would need another font because the paragraph's own can't draw the new text (missing_glyphs), the paragraph can't be rewritten (refused, with refusals), or the page text holds them outside any editable paragraph, such as form fields, comments or text inside a form XObject (not_editable, counted when all). A page whose text can't be read is counted once as refused and named in refusals. Returns replaced, skipped, skipped_by, the 1-based pages changed and whether the document changed.")
++        t("text_replace", "Replace text", "Find and replace (Edit text ▸ Replace): each match of find, with the find bar's rules (whitespace-normalised; case-insensitive unless case_sensitive; whole_words: no letter or digit may adjoin a match), is rewritten inside its own paragraph, which keeps its fonts, sizes and colours and rewraps; the replacement takes the style of the run it lands in. A longer replacement is measured in the paragraph's fonts and is not shrunk or hyphenated: one row grows right to the page's margin, then wraps; several rows keep their width. New rows go below and nothing else moves, so they can overlap what follows, unreported; a word wider than the width overruns it. replace may be empty (deletes the match). all (default true) replaces every match on pages (default all) as one undo step; false only the first match the find bar shows (page text order; when no paragraph holds it nothing is replaced and it is reported as not_editable). Matches are left alone and counted in skipped_by when they span two paragraphs (spans_paragraphs), are invisible text over a scan (scanned_text), have new text no font can draw, or that would put the whole paragraph in another font (missing_glyphs; a character only the paragraph's own font lacks is drawn from another font by itself), the paragraph can't be rewritten (refused, with refusals), or the page text holds them outside any editable paragraph, such as form fields, comments or text inside a form XObject (not_editable, counted when all). A page whose text can't be read is counted once as refused and named in refusals. Returns replaced, skipped, skipped_by, the 1-based pages changed and whether the document changed.")
+             .cmd("edit.replace")
+             .with(schema(
+                 json!({
+diff --git a/crates/edit/src/lib.rs b/crates/edit/src/lib.rs
+index 1aea6c05a..1b83edd54 100644
+--- a/crates/edit/src/lib.rs
++++ b/crates/edit/src/lib.rs
+@@ -40,7 +40,7 @@ pub type Rgb = [f64; 3];
+ 
+ pub mod backdrop;
+ pub use backdrop::{Backdrop, backdrops_left_off, page_backdrop, page_backdrops};
+-pub use text::strip_subset_tag;
++pub use text::{first_unwritable, strip_subset_tag};
+ mod background;
+ pub use background::page_background;
+ mod rules;
+diff --git a/crates/edit/src/text.rs b/crates/edit/src/text.rs
+index 01a736ef9..7a8fbc93f 100644
+--- a/crates/edit/src/text.rs
++++ b/crates/edit/src/text.rs
+@@ -25,7 +25,7 @@ use crate::EditError;
+ mod regions;
+ #[path = "text_session.rs"]
+ mod session;
+-pub use fallback::strip_subset_tag;
++pub use fallback::{first_unwritable, strip_subset_tag};
+ use regions::{alignment_frame, existing_gap, group_blocks, is_centred, rewrite_changed_words, rewrite_styled_block, row_sources, source_row_step};
+ pub use session::TextSession;
+ 
+diff --git a/crates/edit/src/text/fallback.rs b/crates/edit/src/text/fallback.rs
+index 8221de7a0..356c2e900 100644
+--- a/crates/edit/src/text/fallback.rs
++++ b/crates/edit/src/text/fallback.rs
+@@ -7,6 +7,7 @@ use pdfcraft_fonts::{ShapedCluster, ShapedScript, shaped_glyph};
+ 
+ use super::{
+     Dict, Document, EditError, EmbeddedFace, GlyphError, HashMap, Metrics, Object, Op, PdfString, Stream, TextLine, japanese_glyph_from, parse,
++    row_break,
+ };
+ 
+ /// Text → the runs that show it: each run's font resource name and the bytes shown in that font.
+@@ -443,6 +444,14 @@ pub(crate) fn write_own_fonts<'a>(
+         .map_err(|(e, c)| EditError::Invalid(shaped_message(c.script, e, &c.text)))
+ }
+ 
++/// The first character of `text` that no font a rewrite can write with has, whatever the font of the
++/// text it goes into.
++pub fn first_unwritable(text: &str) -> Option<char> {
++    let faces = |c: char| type3_faces(c.encode_utf8(&mut [0; 4]), crate::added::Family::Helvetica, false).map(|(faces, _)| faces);
++    let outlined = |c: char| faces(c).is_ok_and(|faces| faces.iter().any(|f| japanese_glyph_from(f, c).is_ok()));
++    text.chars().find(|c| !row_break(*c) && !is_variation_selector(*c) && !is_win_ansi_char(*c) && !korean_fallback(*c) && !outlined(*c))
++}
++
+ /// The faces a Type 3 replacement may draw `text` with, best first. Text with Hebrew takes the
+ /// Hebrew face first (its Latin and digits too, so a line keeps one look), then the Japanese faces
+ /// and the bundled Latin one for anything it lacks; other text takes the Japanese faces, and the
+diff --git a/crates/edit/src/text/rewrite.rs b/crates/edit/src/text/rewrite.rs
+index 65f176c2f..f5e44f2d1 100644
+--- a/crates/edit/src/text/rewrite.rs
++++ b/crates/edit/src/text/rewrite.rs
+@@ -19,6 +19,8 @@ use super::{
+ pub struct LineEdit {
+     /// `Some(font)` when the line's font couldn't show the new text and Helvetica was used.
+     pub substituted: Option<String>,
++    /// Whether all of the text went to that font, not only what its own can't show.
++    pub whole: bool,
+ }
+ 
+ /// Replace the text of line `line` (an index into [`text_lines`]) on `page` with `text`.
+@@ -71,6 +73,7 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
+     let shown = crate::bidi::to_visual(&indic_text);
+     let reused = font.as_ref().filter(|m| source_encodes(m, &shown));
+     let mut substituted = None;
++    let mut whole = false;
+     let mut replacement: Vec<Op> = Vec::new();
+     // ' and " also move to the next line (and " sets the spacing); keep that.
+     replacement.extend(ops.get(first).map(show_side_effects).unwrap_or_default());
+@@ -113,6 +116,7 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
+                 }
+                 replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
+                 substituted = Some(format!("{} Type3", fallback.family));
++                whole = true;
+             } else {
+                 // The words the line's font can show keep it; only the others are set in the
+                 // substitute (#2378): a subset without `V` or `ü` no longer turns the whole line
+@@ -139,6 +143,7 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
+                 let family = source_family(&target.base_font);
+                 let base = family.base_font(target.bold, target.italic);
+                 let substitute_name = format!("PCEd{}", base.replace('-', ""));
++                whole = mixed.is_none();
+                 match mixed {
+                     Some(runs) => {
+                         let space = font.as_ref().map_or(0.33, |m| source_space(doc, &fonts_res, m));
+@@ -245,7 +250,7 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
+             d.set(b"Resources".to_vec(), Object::Dict(res));
+         }
+     })?;
+-    Ok(LineEdit { substituted })
++    Ok(LineEdit { substituted, whole })
+ }
+ 
+ /// The `EMC` that closes the marked-content sequence `BMC`/`BDC` operator `open` begins.
+@@ -1293,7 +1298,7 @@ pub(crate) fn rewrite_block_from(
+         }
+     })?;
+     crate::draw_on_top(doc, &p, emit.ctm, &on_top)?;
+-    Ok(LineEdit { substituted: font.substituted })
++    Ok(LineEdit { whole: font.substituted.is_some() && !partial_reuse, substituted: font.substituted })
+ }
+ 
+ /// The cover (when [`BlockStyle::cover`] asks for one) and visible rendering that start a
+diff --git a/crates/edit/src/text_regions/ocr_words.rs b/crates/edit/src/text_regions/ocr_words.rs
+index 518fa4a3c..47b83a3ae 100644
+--- a/crates/edit/src/text_regions/ocr_words.rs
++++ b/crates/edit/src/text_regions/ocr_words.rs
+@@ -321,7 +321,7 @@ pub(crate) fn rewrite_changed_words(
+         }
+         if !again {
+             *doc = trial;
+-            return Some(LineEdit { substituted });
++            return Some(LineEdit { substituted, whole: false });
+         }
+     }
+     None
+diff --git a/crates/edit/src/text_regions/styled.rs b/crates/edit/src/text_regions/styled.rs
+index b388b8947..59fcbef12 100644
+--- a/crates/edit/src/text_regions/styled.rs
++++ b/crates/edit/src/text_regions/styled.rs
+@@ -1966,7 +1966,7 @@ pub(crate) fn rewrite_styled_block(
+     let first = block.lines.first().and_then(|i| lines.get(*i)).ok_or_else(|| EditError::Invalid("the paragraph has no source runs".into()))?;
+     let draft = replacement_text(block, text)?;
+     if has_no_effective_style_change(block, draft, style) {
+-        return Ok(LineEdit { substituted: None });
++        return Ok(LineEdit { substituted: None, whole: false });
+     }
+     let ranges = validated_ranges(draft, style)?;
+     let source_count = lines.len();
+@@ -2280,7 +2280,7 @@ pub(crate) fn rewrite_styled_block(
+         d.set(b"Resources".to_vec(), Object::Dict(res));
+     })?;
+     crate::draw_on_top(doc, &p, o.ctm, &on_top)?;
+-    Ok(LineEdit { substituted })
++    Ok(LineEdit { substituted, whole: false })
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/engine/src/find_replace.rs b/crates/engine/src/find_replace.rs
+index 006a53bb2..43d595752 100644
+--- a/crates/engine/src/find_replace.rs
++++ b/crates/engine/src/find_replace.rs
+@@ -14,11 +14,12 @@
+ //! without being reported. A word wider than the width stays whole, past the box.
+ //!
+ //! A match is left alone, and counted, when it runs from one paragraph into the next, lies in
+-//! invisible text over a scan, would need another font (the paragraph's own can't draw the new
+-//! text, see [`pdfcraft_edit::LineEdit::substituted`]) or is not page text the paragraphs hold
+-//! (a form field, a comment, text drawn inside a form XObject). Each paragraph is rewritten on a
+-//! copy first, so the edit returned is exactly what will apply: [`Edit::Batch`] for Replace all,
+-//! one undo step.
++//! invisible text over a scan, has new text no font can draw, or is not page text the paragraphs
++//! hold (a form field, a comment, text drawn inside a form XObject). A character the paragraph's own
++//! font lacks is drawn in another one, by itself: a match for which the whole paragraph would go to
++//! another font (turned text, see [`pdfcraft_edit::LineEdit::whole`]) is left alone. Each paragraph is
++//! rewritten on a copy first, so the edit returned is exactly what will apply: [`Edit::Batch`] for
++//! Replace all, one undo step.
+ 
+ use std::collections::BTreeMap;
+ use std::ops::Range;
+@@ -68,7 +69,8 @@ pub enum Skip {
+     SpansParagraphs,
+     /// It is invisible text over a scanned image (recognized text).
+     ScannedText,
+-    /// The paragraph's font can't draw the new text; another font would have stepped in.
++    /// No font has a character of the new text, or only the whole paragraph in another font could
++    /// show it (turned text). Elsewhere a character the paragraph's font lacks takes another font.
+     MissingGlyphs,
+     /// The paragraph couldn't be rewritten (see [`Replacement::refusals`]).
+     Refused,
+@@ -233,10 +235,22 @@ impl Document {
+                     out.replaced = out.replaced.saturating_add(count);
+                     continue;
+                 }
+-                let style = pdfcraft_edit::BlockStyle { sources, ..Default::default() };
++                let mut style = pdfcraft_edit::BlockStyle { sources, ..Default::default() };
+                 let mut trial = work.clone();
+-                match guard(|| pdfcraft_edit::rewrite_block(&mut trial, page, k, Some(&text), &style)) {
+-                    Ok(Ok(pdfcraft_edit::LineEdit { substituted: None })) => {
++                let mut wrote = guard(|| pdfcraft_edit::rewrite_block(&mut trial, page, k, Some(&text), &style));
++                if matches!(&wrote, Ok(Ok(edit)) if edit.whole) {
++                    // The paragraph went to another font for a character its own lacks. Written run
++                    // by run, as text with formatting is, only that character does.
++                    style.ranges = vec![pdfcraft_edit::RangeStyle::unchanged(0..text.len())];
++                    trial = work.clone();
++                    wrote = guard(|| pdfcraft_edit::rewrite_block(&mut trial, page, k, Some(&text), &style));
++                    if !matches!(&wrote, Ok(Ok(edit)) if !edit.whole) {
++                        out.skip(Skip::MissingGlyphs, count);
++                        continue;
++                    }
++                }
++                match wrote {
++                    Ok(Ok(_)) => {
+                         work = trial;
+                         rewrote = true;
+                         edits.push(Edit::EditTextBlock { page, block: k, text, style });
+@@ -245,8 +259,10 @@ impl Document {
+                             out.pages.push(page);
+                         }
+                     }
+-                    Ok(Ok(pdfcraft_edit::LineEdit { substituted: Some(_) })) => out.skip(Skip::MissingGlyphs, count),
+-                    Ok(Err(e)) => refused(&mut out, count, page, e.to_string()),
++                    Ok(Err(e)) => {
++                        let why = if pdfcraft_edit::first_unwritable(&query.with).is_some() { Skip::MissingGlyphs } else { Skip::Refused };
++                        refused_for(&mut out, why, count, page, e.to_string());
++                    }
+                     Err(panic) => refused(&mut out, count, page, panic),
+                 }
+             }
+@@ -266,7 +282,12 @@ fn find(text: &str, query: &Replace, limit: usize) -> Vec<Range<usize>> {
+ }
+ 
+ fn refused(out: &mut Replacement, count: usize, page: usize, why: String) {
+-    out.skip(Skip::Refused, count);
++    refused_for(out, Skip::Refused, count, page, why);
++}
++
++/// Count `count` matches as skipped for `reason`, and keep what the engine said (`why`).
++fn refused_for(out: &mut Replacement, reason: Skip, count: usize, page: usize, why: String) {
++    out.skip(reason, count);
+     if out.refusals.len() < MAX_REFUSALS {
+         out.refusals.push(format!("page {}: {why}", page.saturating_add(1)));
+     }
+diff --git a/crates/engine/src/find_replace/tests.rs b/crates/engine/src/find_replace/tests.rs
+index ba72d241e..cd77e0ee9 100644
+--- a/crates/engine/src/find_replace/tests.rs
++++ b/crates/engine/src/find_replace/tests.rs
+@@ -149,50 +149,72 @@ fn a_match_spanning_two_paragraphs_is_skipped_and_counted() {
+     assert_eq!(texts(&s, id, 0), ["The first ends here", "second starts there"]);
+ }
+ 
+-/// The subset in `F3` has glyphs for `a` and `b` only, from a face no computer has: a `c` would
+-/// be drawn in Helvetica instead. That paragraph is left alone and counted, the other replaced.
++/// The subset in `F3` has glyphs for `a` and `b` only, from a face no computer has: a `c` is drawn
++/// in Helvetica, and what the subset can draw keeps it.
+ #[test]
+-fn a_character_the_font_cannot_draw_is_skipped_and_counted() {
++fn a_character_the_paragraphs_font_lacks_is_drawn_in_another() {
+     let content = "BT /F3 12 Tf 72 700 Td (ab ba) Tj ET BT /F1 12 Tf 72 500 Td (ab in Helvetica) Tj ET";
+     let (mut s, id) = open(pdf(content));
+     let before = texts(&s, id, 0);
+     assert_eq!(before, ["ab ba", "ab in Helvetica"]);
+     let plan = replace_all(&mut s, id, &query("ab", "cb"));
+-    assert_eq!(plan.replaced, 1);
+-    assert_eq!(plan.skipped, BTreeMap::from([(Skip::MissingGlyphs, 1)]));
+-    assert_eq!(texts(&s, id, 0), ["ab ba", "cb in Helvetica"]);
++    assert_eq!((plan.replaced, plan.skipped_total()), (2, 0), "{plan:?}");
++    assert_eq!(texts(&s, id, 0), ["cb ba", "cb in Helvetica"]);
+     let lines = s.get(id).unwrap().text_lines(0);
+-    assert!(lines.iter().filter(|l| l.text.contains("ab ba")).all(|l| l.font == "F3"), "the subset paragraph keeps its font: {lines:?}");
+-    // What the subset can draw still goes in.
+-    let plan = replace_all(&mut s, id, &query("ab ba", "ba ab"));
++    let own: Vec<&str> = lines.iter().filter(|l| l.font == "F3").map(|l| l.text.trim()).collect();
++    assert_eq!(own, ["b ba"], "the rest of the subset paragraph keeps its font: {lines:?}");
++    // What the subset can draw goes in as it always did.
++    let plan = replace_all(&mut s, id, &query("b ba", "ba ab"));
+     assert_eq!((plan.replaced, plan.skipped_total()), (1, 0));
+-    assert_eq!(texts(&s, id, 0)[0], "ba ab");
++    assert_eq!(texts(&s, id, 0)[0], "cba ab");
+ }
+ 
+-/// The styled rewrite (a paragraph of several runs) reports the missing character as the
+-/// one-style rewrite above does.
++/// The styled rewrite (a paragraph of several runs) draws the missing character as the one-style
++/// rewrite above does.
+ #[test]
+-fn a_character_the_font_cannot_draw_is_skipped_in_a_paragraph_of_several_runs() {
++fn a_character_the_font_lacks_is_drawn_in_another_in_a_paragraph_of_several_runs() {
+     let (mut s, id) = open(pdf("BT /F3 12 Tf 72 700 Td (ab ) Tj /F1 12 Tf (and Helvetica) Tj ET"));
+     let plan = replace_all(&mut s, id, &query("ab", "cb"));
+-    assert_eq!(plan.replaced, 0);
+-    assert_eq!(plan.skipped, BTreeMap::from([(Skip::MissingGlyphs, 1)]));
+-    assert!(plan.edit.is_none());
++    assert_eq!((plan.replaced, plan.skipped_total()), (1, 0), "{plan:?}");
++    assert_eq!(texts(&s, id, 0), ["cb and Helvetica"]);
+ }
+ 
+-/// A character Helvetica has no code for is never written as a box or a `?`: whether another font
+-/// has it or none does, the match is left alone and reported.
++/// Pdfvisor: Korean, old Hangul and emoji in the new text come from the installed font and the
++/// bundled one; what they are put into keeps its font.
+ #[test]
+-fn a_replacement_outside_the_fonts_encoding_is_reported_and_changes_nothing() {
+-    for with in ["\u{65E5}\u{672C}", "\u{1F923}"] {
+-        let (mut s, id) = open(pdf("BT /F1 12 Tf 72 700 Td (one cat) Tj ET"));
++fn korean_and_emoji_replace_text_of_a_font_without_them() {
++    let mut words = vec!["😀🇰🇷"];
++    if pdfcraft_fonts::korean::korean_font().is_some() {
++        words.push("고양이");
++    }
++    if pdfcraft_fonts::korean::korean_fallback('\u{119E}') {
++        words.push("\u{110A}\u{119E}");
++    }
++    for with in words {
++        let (mut s, id) = open(pdf("BT /F1 12 Tf 72 700 Td (one cat sat) Tj ET BT /F3 12 Tf 72 500 Td (cat ab) Tj ET"));
+         let plan = replace_all(&mut s, id, &query("cat", with));
+-        assert_eq!((plan.replaced, plan.skipped_total()), (0, 1), "{with}: {plan:?}");
+-        assert!(plan.edit.is_none(), "{with}");
+-        assert_eq!(texts(&s, id, 0), ["one cat"]);
++        assert_eq!((plan.replaced, plan.skipped_total()), (2, 0), "{with}: {plan:?}");
++        assert_eq!(texts(&s, id, 0), [format!("one {with} sat"), format!("{with} ab")]);
++        let lines = s.get(id).unwrap().text_lines(0);
++        let in_font = |font: &str| lines.iter().filter(|l| l.font == font).map(|l| l.text.trim()).collect::<Vec<_>>();
++        assert_eq!((in_font("F1"), in_font("F3")), (vec!["one", "sat"], vec!["ab"]), "{with}");
++        // The find bar finds it on the page.
++        assert_eq!(page_text(&s, id, 0).find(with).len(), 2, "{with}");
+     }
+ }
+ 
++/// A character no font has is never written as a box or a `?`: the match is left alone and counted,
++/// with what was missing.
++#[test]
++fn a_replacement_no_font_can_draw_is_reported_and_changes_nothing() {
++    let (mut s, id) = open(pdf("BT /F1 12 Tf 72 700 Td (one cat) Tj ET"));
++    let plan = replace_all(&mut s, id, &query("cat", "\u{1F923}"));
++    assert_eq!((plan.replaced, plan.skipped.clone()), (0, BTreeMap::from([(Skip::MissingGlyphs, 1)])), "{plan:?}");
++    assert!(plan.refusals.iter().any(|r| r.contains("U+1F923")), "{plan:?}");
++    assert!(plan.edit.is_none());
++    assert_eq!(texts(&s, id, 0), ["one cat"]);
++}
++
+ /// The rects of the page's text lines holding `word`.
+ fn line_rects(s: &Session, id: DocId, word: &str) -> Vec<[f64; 4]> {
+     s.get(id).unwrap().text_lines(0).into_iter().filter(|l| l.text.contains(word)).map(|l| l.rect).collect()
+diff --git a/parity/acrobat-features.toml b/parity/acrobat-features.toml
+index d6ef607f2..a834c2c58 100644
+--- a/parity/acrobat-features.toml
++++ b/parity/acrobat-features.toml
+@@ -2072,8 +2072,8 @@ milestone = "M7"
+ status = "partial"
+ commands = ["edit.replace"]
+ tools = ["text_replace"]
+-evidence = ["crates/engine/src/find_replace/tests.rs::a_replaced_word_keeps_its_paragraphs_font_and_size", "crates/engine/src/find_replace/tests.rs::a_mixed_style_paragraph_keeps_the_other_runs_styles", "crates/engine/src/find_replace/tests.rs::replace_all_across_pages_is_one_undo_step", "crates/engine/src/find_replace/tests.rs::whole_words_and_case_follow_the_find_options", "crates/engine/src/find_replace/tests.rs::a_match_spanning_two_paragraphs_is_skipped_and_counted", "crates/engine/src/find_replace/tests.rs::a_character_the_font_cannot_draw_is_skipped_and_counted", "crates/engine/src/find_replace/tests.rs::a_character_the_font_cannot_draw_is_skipped_in_a_paragraph_of_several_runs", "crates/engine/src/find_replace/tests.rs::a_replacement_outside_the_fonts_encoding_is_reported_and_changes_nothing", "crates/engine/src/find_replace/tests.rs::a_longer_replacement_adds_rows_and_moves_nothing_else", "crates/engine/src/find_replace/tests.rs::a_longer_replacement_grows_one_row_to_the_margin", "crates/engine/src/find_replace/tests.rs::case_insensitive_replace_all_takes_a_match_across_a_hyphenated_row_end", "crates/engine/src/find_replace/tests.rs::invisible_text_over_a_scan_is_skipped", "crates/engine/src/find_replace/tests.rs::the_highlighted_match_is_the_one_replaced", "crates/engine/src/find_replace/tests.rs::matches_the_paragraphs_dont_hold_are_counted_as_not_editable", "crates/engine/src/find_replace/tests.rs::first_replaces_only_the_first_match_in_document_order", "crates/edit/src/tests.rs::replacing_words_apart_in_a_paragraph_keeps_every_run_between_them", "crates/edit/src/tests.rs::style_sources_must_cover_the_text_with_the_paragraphs_runs", "crates/render/src/text/tests.rs::text_search_agrees_with_the_page_search", "crates/ui-egui/tests/it/find_replace.rs::replace_all_from_the_find_bar_is_one_undo_step", "crates/ui-egui/tests/it/find_replace.rs::replace_changes_the_highlighted_match", "crates/automation/tests/it/automation.rs::replacing_text_through_tools"]
+-notes = "in Edit text mode the floating Find box (⌘F) gains a Replace with row (⇧⌘H / Ctrl+Shift+H, Edit ▸ Replace…, which turns Edit text on; ⌘H is macOS's Hide and Ctrl+H Read mode): Replace changes the highlighted match, Replace all every match in the document as one undo step. Matching is the find bar's own (case-sensitive and whole-words options, whitespace runs as one space). Each match is rewritten inside its own paragraph through Edit text's paragraph rewrite, which keeps the paragraph's fonts, sizes and colours and rewraps it; the replacement takes the run it lands in and every other run keeps its own style. A longer replacement is not shrunk or hyphenated: one row grows to the page's margin and then wraps, several rows keep their width, and new rows go below without moving anything else, so they can overlap what follows and that is not reported. Left alone and counted in the notice (and text_replace's skipped_by): a match spanning two paragraphs, invisible OCR text, a paragraph whose own font can't draw the new text (no silent switch to another font), a paragraph the engine refuses, and matches the find bar sees outside editable paragraphs (form fields, comments, text inside form XObjects). Missing: replacing inside form fields, comments and form XObjects, matches across paragraphs, a word broken by a hyphen at a row's end found by its unhyphenated spelling (the find bar reads it with a space there), regular expressions and Acrobat's other search options (diacritics, bookmarks, comments), offering a substitute font for a skipped paragraph, and right-to-left (Hebrew) paragraphs of several styles (the paragraph rewrite rewrites them in one style). The highlighted match is mapped to its paragraph by position (paragraph box and an estimate along its run), so two overlapping paragraphs may pick the nearer one."
++evidence = ["crates/engine/src/find_replace/tests.rs::a_replaced_word_keeps_its_paragraphs_font_and_size", "crates/engine/src/find_replace/tests.rs::a_mixed_style_paragraph_keeps_the_other_runs_styles", "crates/engine/src/find_replace/tests.rs::replace_all_across_pages_is_one_undo_step", "crates/engine/src/find_replace/tests.rs::whole_words_and_case_follow_the_find_options", "crates/engine/src/find_replace/tests.rs::a_match_spanning_two_paragraphs_is_skipped_and_counted", "crates/engine/src/find_replace/tests.rs::a_character_the_paragraphs_font_lacks_is_drawn_in_another", "crates/engine/src/find_replace/tests.rs::a_character_the_font_lacks_is_drawn_in_another_in_a_paragraph_of_several_runs", "crates/engine/src/find_replace/tests.rs::korean_and_emoji_replace_text_of_a_font_without_them", "crates/engine/src/find_replace/tests.rs::a_replacement_no_font_can_draw_is_reported_and_changes_nothing", "crates/engine/src/find_replace/tests.rs::a_longer_replacement_adds_rows_and_moves_nothing_else", "crates/engine/src/find_replace/tests.rs::a_longer_replacement_grows_one_row_to_the_margin", "crates/engine/src/find_replace/tests.rs::case_insensitive_replace_all_takes_a_match_across_a_hyphenated_row_end", "crates/engine/src/find_replace/tests.rs::invisible_text_over_a_scan_is_skipped", "crates/engine/src/find_replace/tests.rs::the_highlighted_match_is_the_one_replaced", "crates/engine/src/find_replace/tests.rs::matches_the_paragraphs_dont_hold_are_counted_as_not_editable", "crates/engine/src/find_replace/tests.rs::first_replaces_only_the_first_match_in_document_order", "crates/edit/src/tests.rs::replacing_words_apart_in_a_paragraph_keeps_every_run_between_them", "crates/edit/src/tests.rs::style_sources_must_cover_the_text_with_the_paragraphs_runs", "crates/render/src/text/tests.rs::text_search_agrees_with_the_page_search", "crates/ui-egui/tests/it/find_replace.rs::replace_all_from_the_find_bar_is_one_undo_step", "crates/ui-egui/tests/it/find_replace.rs::replace_changes_the_highlighted_match", "crates/automation/tests/it/automation.rs::replacing_text_through_tools"]
++notes = "in Edit text mode the floating Find box (⌘F) gains a Replace with row (⇧⌘H / Ctrl+Shift+H, Edit ▸ Replace…, which turns Edit text on; ⌘H is macOS's Hide and Ctrl+H Read mode): Replace changes the highlighted match, Replace all every match in the document as one undo step. Matching is the find bar's own (case-sensitive and whole-words options, whitespace runs as one space). Each match is rewritten inside its own paragraph through Edit text's paragraph rewrite, which keeps the paragraph's fonts, sizes and colours and rewraps it; the replacement takes the run it lands in and every other run keeps its own style. A longer replacement is not shrunk or hyphenated: one row grows to the page's margin and then wraps, several rows keep their width, and new rows go below without moving anything else, so they can overlap what follows and that is not reported. Left alone and counted in the notice (and text_replace's skipped_by): a match spanning two paragraphs, invisible OCR text, new text no font can draw, or for which the whole paragraph would go to another font (a character only its own font lacks is drawn in another font by itself), a paragraph the engine refuses, and matches the find bar sees outside editable paragraphs (form fields, comments, text inside form XObjects). Missing: replacing inside form fields, comments and form XObjects, matches across paragraphs, a word broken by a hyphen at a row's end found by its unhyphenated spelling (the find bar reads it with a space there), regular expressions and Acrobat's other search options (diacritics, bookmarks, comments), and right-to-left (Hebrew) paragraphs of several styles (the paragraph rewrite rewrites them in one style). The highlighted match is mapped to its paragraph by position (paragraph box and an estimate along its run), so two overlapping paragraphs may pick the nearer one."
+ 
+ [[feature]]
+ id = "edit.rtl-cjk-editing"

@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 
 const [editor, exeArg, outArg] = process.argv.slice(2);
@@ -35,16 +36,10 @@ function pngChunk(type, data) {
   return chunk;
 }
 
-/** 왼쪽 위 빨강 · 오른쪽 위 초록 · 왼쪽 아래 파랑 · 오른쪽 아래 투명. 뒤집히거나 투명을 잃으면 갈무리에서 보인다. */
-function quadrantsPng(width, height) {
+function rgbaPng(width, height, pixelAt) {
   const rows = Buffer.alloc(height * (1 + width * 4));
   for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const shade = 155 + Math.floor((100 * x) / width);
-      const [right, bottom] = [x >= width / 2, y >= height / 2];
-      const pixel = right && bottom ? [0, 0, 0, 0] : [!right && !bottom ? shade : 0, right ? shade : 0, bottom ? shade : 0, 255];
-      rows.set(pixel, y * (1 + width * 4) + 1 + x * 4);
-    }
+    for (let x = 0; x < width; x += 1) rows.set(pixelAt(x, y), y * (1 + width * 4) + 1 + x * 4);
   }
   const head = Buffer.alloc(13);
   head.writeUInt32BE(width, 0);
@@ -58,7 +53,15 @@ function quadrantsPng(width, height) {
   ]);
 }
 
-/** 8비트 RGB · RGBA PNG 의 크기와 서로 다른 색의 수. 빈 창 · 한 색 창을 가려낸다. */
+/** 왼쪽 위 빨강 · 오른쪽 위 초록 · 왼쪽 아래 파랑 · 오른쪽 아래 투명. 뒤집히거나 투명을 잃으면 갈무리에서 보인다. */
+const quadrantsPng = (width, height) =>
+  rgbaPng(width, height, (x, y) => {
+    const shade = 155 + Math.floor((100 * x) / width);
+    const [right, bottom] = [x >= width / 2, y >= height / 2];
+    return right && bottom ? [0, 0, 0, 0] : [!right && !bottom ? shade : 0, right ? shade : 0, bottom ? shade : 0, 255];
+  });
+
+/** 8비트 RGB · RGBA PNG 의 크기와 색마다의 화소 수(열쇠는 0xRRGGBB). 색이 몇 없으면 빈 창 · 한 색 창이다. */
 function countPngColors(png) {
   const [width, height, depth, type] = [png.readUInt32BE(16), png.readUInt32BE(20), png[24], png[25]];
   const bytes = { 2: 3, 6: 4 }[type];
@@ -70,7 +73,7 @@ function countPngColors(png) {
   const raw = inflateSync(Buffer.concat(idat));
   const stride = width * bytes;
   let above = Buffer.alloc(stride);
-  const colors = new Set();
+  const colors = new Map();
   for (let y = 0; y < height; y += 1) {
     const filter = raw[y * (stride + 1)];
     const row = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
@@ -81,10 +84,13 @@ function countPngColors(png) {
       const paeth = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
       row[i] += [0, a, b, (a + b) >> 1, paeth][filter];
     }
-    for (let i = 0; i < stride; i += bytes) colors.add(row.readUIntBE(i, 3));
+    for (let i = 0; i < stride; i += bytes) {
+      const color = row.readUIntBE(i, 3);
+      colors.set(color, (colors.get(color) ?? 0) + 1);
+    }
     above = row;
   }
-  return { width, height, colors: colors.size };
+  return { width, height, colors };
 }
 
 const freePort = () =>
@@ -189,8 +195,9 @@ async function screenshot(name) {
   const path = join(out, `${editor}-${name}.png`);
   await call("ui.screenshot", { path });
   const { width, height, colors } = countPngColors(readFileSync(path));
-  say(`screenshot ${name}: ${width}x${height}, ${colors} colours`);
-  if (width < 400 || height < 300 || colors < 100) throw new Error(`screenshot ${name} looks blank`);
+  say(`screenshot ${name}: ${width}x${height}, ${colors.size} colours`);
+  if (width < 400 || height < 300 || colors.size < 100) throw new Error(`screenshot ${name} looks blank`);
+  return colors;
 }
 
 const png = join(work, "quadrants.png");
@@ -200,6 +207,97 @@ if (process.platform === "darwin") {
   const heic = join(work, "quadrants.heic");
   execFileSync("sips", ["-s", "format", "heic", png, "--out", heic], { stdio: "inherit" });
   pictures.push(heic);
+}
+
+// 파일 관리자에서 복사한 파일을 실제 키로 붙여 본다. 2026-12-27 까지 Figvisor 는 Windows · Linux 에서, Pdfvisor 는 키를 짧게 누르면 안 됐는데
+// 시험은 초록이었다 — 클립보드에 파일이 든 상태와 진짜 키 누름은 여기서만 만난다. Windows 는 가상 컴퓨터에서 봤고 여기서는 건너뛴다.
+const COPIED = { magenta: [230, 20, 190], teal: [10, 190, 170] };
+
+/** Finder · 노틸러스가 하는 대로 클립보드에 파일을 둔다. */
+function copyFiles(paths) {
+  if (process.platform === "darwin") {
+    const urls = paths.map((path) => `$.NSURL.fileURLWithPath(${JSON.stringify(path)})`).join(", ");
+    const script = `ObjC.import("AppKit"); const pb = $.NSPasteboard.generalPasteboard; pb.clearContents; pb.writeObjects($([${urls}]));`;
+    execFileSync("osascript", ["-l", "JavaScript", "-e", script], { stdio: "inherit" });
+  } else {
+    const input = paths.map((path) => `${pathToFileURL(path)}\r\n`).join("");
+    execFileSync("xclip", ["-selection", "clipboard", "-t", "text/uri-list"], { input, stdio: ["pipe", "ignore", "inherit"] });
+  }
+}
+
+/** 창을 앞에 두고 운영체제의 키로 붙여넣기를 누른다. 앱이 자신을 다시 띄웠을 수 있어 PID 가 아니라 이름으로 찾는다. */
+function pressPaste() {
+  if (process.platform === "darwin") {
+    const script = `tell application "System Events"
+      set frontmost of (first process whose name contains "${editor}") to true
+      delay 1
+      keystroke "v" using command down
+    end tell`;
+    execFileSync("osascript", ["-e", script], { stdio: "inherit", timeout: 60_000 });
+  } else {
+    const windows = execFileSync("xdotool", ["search", "--onlyvisible", "--name", "."], { encoding: "utf8" }).trim().split("\n");
+    execFileSync("xdotool", ["windowfocus", "--sync", windows.at(-1), "key", "ctrl+v"], { stdio: "inherit", timeout: 60_000 });
+  }
+}
+
+/** 그림 둘과 글 파일 하나를 복사해 붙이면 두 그림이 보여야 한다. */
+async function pasteCopiedFiles() {
+  if (process.platform === "win32") return;
+  const files = Object.entries(COPIED).map(([name, color]) => {
+    const path = join(work, `copied ${name}.png`);
+    writeFileSync(path, rgbaPng(240, 160, () => [...color, 255]));
+    return path;
+  });
+  const notes = join(work, "notes.txt");
+  writeFileSync(notes, "not a picture");
+  copyFiles([...files, notes]);
+  pressPaste();
+  await sleep(3000);
+  if (editor === "figvisor") await call("ui.menu.invoke", { id: "view.zoomFit" });
+  await sleep(1500);
+  const colors = await screenshot("pasted");
+  for (const [name, wanted] of Object.entries(COPIED)) {
+    let pixels = 0;
+    // 창의 색 공간에 따라 조금 달라진다(macOS)
+    for (const [color, count] of colors) if ([16, 8, 0].every((shift, i) => Math.abs(((color >> shift) & 255) - wanted[i]) < 45)) pixels += count;
+    say(`pasted ${name}: ${pixels} pixels`);
+    if (pixels < 300) throw new Error(`the copied ${name} picture is not on the screen after paste`);
+  }
+}
+
+/** 그 Mac 의 시스템 글꼴로 한글을 그린 그림을 열고, 운영체제의 글자 인식(Vision)이 읽은 낱말을 문서에서 찾는다. Windows · Linux 러너에는
+ *  한국어 인식이 깔려 있지 않다. */
+async function recognizeKorean() {
+  if (process.platform !== "darwin") return;
+  const path = join(work, "korean.png");
+  const draw = `ObjC.import("AppKit");
+    const image = $.NSImage.alloc.initWithSize($.NSMakeSize(1400, 400));
+    image.lockFocus;
+    $.NSColor.whiteColor.set;
+    $.NSRectFill($.NSMakeRect(0, 0, 1400, 400));
+    const look = $.NSDictionary.dictionaryWithObjectForKey($.NSFont.systemFontOfSize(80), $.NSFontAttributeName);
+    $("대한민국 서울특별시").drawAtPointWithAttributes($.NSMakePoint(60, 150), look);
+    image.unlockFocus;
+    const rep = $.NSBitmapImageRep.imageRepWithData(image.TIFFRepresentation);
+    rep.representationUsingTypeProperties(4, $.NSDictionary.dictionary).writeToFileAtomically(${JSON.stringify(path)}, true);`; // 4 = PNG
+  execFileSync("osascript", ["-l", "JavaScript", "-e", draw], { stdio: "inherit" });
+  await call("ui.set", { key: "language", value: "ko" });
+  await call("ui.open", { path });
+  await sleep(3000);
+  await call("ui.command", { id: "ocr.recognize" });
+  await sleep(1500);
+  const labels = async (query) => (await call("ui.inspect", query)).widgets;
+  const start = (await labels({ role: "Button" })).findLast((button) => button.label === "텍스트 인식");
+  await call("ui.click", { id: start.id });
+  await sleep(8000);
+  await screenshot("recognized");
+  for (const word of ["대한민국", "서울특별시"]) {
+    await call("ui.set", { key: "find", value: word });
+    await sleep(1500);
+    const answer = (await labels({})).map((widget) => widget.label).find((label) => /^\d+\/\d+$|일치 항목 없음/.test(label));
+    say(`find ${word}: ${answer}`);
+    if (answer !== "1/1") throw new Error(`the recognized page has no ${word}: ${answer}`);
+  }
 }
 
 /** 가져오기는 못 읽은 것이 있어도 성공하고 까닭만 errors 에 담는다(「AAC sound is not supported …」). 여기서는 그것도 실패다. */
@@ -218,12 +316,14 @@ const scenarios = {
     await call("ui.menu.invoke", { id: "view.zoomFit" });
     await sleep(1500);
     await screenshot("pictures");
+    await pasteCopiedFiles();
   },
   async filmvisor() {
     await run("prefs.set", { key: "general.interfaceLanguage", value: "ko" });
     await importIntoFilmvisor(pictures);
     await sleep(2000);
     await screenshot("pictures");
+    await pasteCopiedFiles();
     await run("file.openDemoProject");
     await sleep(2000);
     await screenshot("demo");
@@ -254,6 +354,8 @@ const scenarios = {
       await sleep(3000);
       await screenshot(path.split(".").pop());
     }
+    await recognizeKorean();
+    await pasteCopiedFiles();
   },
 };
 

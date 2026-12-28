@@ -7,6 +7,10 @@ const ko = {
   name: "Filmvisor",
   buttonTitle: "Filmvisor — 영상 편집 · 색 보정 · 오디오 · 자막 (별도 창)",
   launchFailed: (reason: string) => `Filmvisor 를 열지 못했습니다: ${reason}`,
+  ffmpegOffer: "FFmpeg가 없어 캠코더 · 방송용 영상은 열지 못하고, 일부 형식으로는 내보낼 수 없습니다.",
+  ffmpegGet: "FFmpeg 받기",
+  ffmpegReady: "FFmpeg를 받았습니다. Filmvisor를 다시 켜면 적용됩니다.",
+  ffmpegFailed: (reason: string) => `FFmpeg를 받지 못했습니다: ${reason}`,
 };
 
 export const filmvisorText = defineText(ko, {
@@ -14,5 +18,9 @@ export const filmvisorText = defineText(ko, {
     name: "Filmvisor",
     buttonTitle: "Filmvisor — video editing · color · audio · captions (separate window)",
     launchFailed: (reason) => `Couldn't open Filmvisor: ${reason}`,
+    ffmpegOffer: "Without FFmpeg, camcorder and broadcast footage won't open and some export formats aren't available.",
+    ffmpegGet: "Get FFmpeg",
+    ffmpegReady: "FFmpeg is ready. Restart Filmvisor to use it.",
+    ffmpegFailed: (reason) => `Couldn't download FFmpeg: ${reason}`,
   },
 });

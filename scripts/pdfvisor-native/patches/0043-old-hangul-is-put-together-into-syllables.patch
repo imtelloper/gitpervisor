@@ -1,0 +1,411 @@
+Pdfvisor patch 0043 — old Hangul is put together into syllables
+
+Base: v0.23.2 + 0001-0042.
+
+The letters of old Hangul (U+1113 and so on, with the tone marks U+302E and U+302F) have no character for their
+syllables, and were refused. A font with the features for them (ljmo, vjmo and tjmo; Malgun Gothic has them) says which
+form of each letter fits the others: harfrust, which shapes the other scripts here, now picks them. Each glyph shows
+one character, so the text copies as the letters it was typed with. Letter spacing goes between syllables, not into
+one. Without such a font the letters are refused as before.
+
+- crates/fonts/src/shaping.rs, korean.rs, shaped_text.rs, lib.rs
+- crates/edit/src/added/layout.rs
+- crates/automation/tests/it/automation.rs
+
+diff --git a/crates/automation/tests/it/automation.rs b/crates/automation/tests/it/automation.rs
+index 5a66db0d2..37743c93e 100644
+--- a/crates/automation/tests/it/automation.rs
++++ b/crates/automation/tests/it/automation.rs
+@@ -12135,7 +12135,9 @@ fn korean_everywhere_is_drawn_with_the_installed_font_and_found() {
+     let dir = workdir("korean-everywhere");
+     let mut a = auto(&dir);
+     let doc = ok(&mut a, "doc_open", json!({"path": "a.pdf"}))["doc"].as_u64().unwrap();
+-    let korean = "계약 韓 😀🇰🇷 Ab1 힣";
++    // Old Hangul too, where that font puts its letters together.
++    let old = if pdfcraft_fonts::korean::korean_fallback('\u{119E}') { " 나\u{302E}말\u{110A}\u{119E}" } else { "" };
++    let korean = &format!("계약 韓 😀🇰🇷 Ab1 힣{old}");
+     let added = json!({"doc": doc, "page": 1, "text": korean, "at": [10, 230], "size": 9});
+     if pdfcraft_fonts::korean::korean_font().is_none() {
+         let err = a.call("page_add_text", &added).unwrap_err().to_string();
+@@ -12178,7 +12180,7 @@ fn korean_everywhere_is_drawn_with_the_installed_font_and_found() {
+     assert!(rendered.iter().any(|c| matches!(c, Content::Png { data, .. } if !data.is_empty())));
+     ok(&mut a, "doc_flatten", json!({"doc": reopened}));
+     let text = page_text(&mut a, reopened).remove(0);
+-    assert_eq!(text.matches(korean).count(), 8, "{text}");
++    assert_eq!(text.matches(korean.as_str()).count(), 8, "{text}");
+     for said in ["전자 서명:", "홍길동 Hong", "이유: 내용을 확인함"] {
+         assert!(text.contains(said), "{said}: {text}");
+     }
+diff --git a/crates/edit/src/added/layout.rs b/crates/edit/src/added/layout.rs
+index 4435b2a1b..d98767607 100644
+--- a/crates/edit/src/added/layout.rs
++++ b/crates/edit/src/added/layout.rs
+@@ -92,14 +92,15 @@ fn thai_lines(t: &AddedText, para: &str, width: f64) -> Result<Vec<String>, Edit
+         match piece {
+             Piece::Shaped(clusters) => {
+                 for c in clusters {
+-                    let advance = c.advance * t.size + t.char_spacing;
++                    let advance = c.advance * t.size;
+                     match (atoms.last_mut(), c.text.chars().next()) {
+-                        // The pictures of one emoji sequence stay on one row.
++                        // The pictures of one emoji sequence stay on one row, and the letters of a
++                        // syllable, which the letter spacing doesn't part.
+                         (Some((text, w)), Some(next)) if !may_cut(text, next) => {
+                             text.push_str(&c.text);
+-                            *w += advance;
++                            *w += advance + if joins_previous(next) { 0.0 } else { t.char_spacing };
+                         }
+-                        _ => atoms.push((c.text, advance)),
++                        _ => atoms.push((c.text, advance + t.char_spacing)),
+                     }
+                 }
+             }
+@@ -190,8 +191,8 @@ fn thai_words(atoms: Vec<(String, f64)>) -> Vec<Vec<(String, f64)>> {
+     words
+ }
+ 
+-use pdfcraft_fonts::shaped_text::may_cut;
+ pub(super) use pdfcraft_fonts::shaped_text::{Piece, is_thai};
++use pdfcraft_fonts::shaped_text::{joins_previous, may_cut};
+ 
+ /// Arabic letters, marks, digits and punctuation: an item with any of them is shaped with the
+ /// craft-fonts Arabic face.
+diff --git a/crates/fonts/src/korean.rs b/crates/fonts/src/korean.rs
+index b1c7137e7..64834a4d4 100644
+--- a/crates/fonts/src/korean.rs
++++ b/crates/fonts/src/korean.rs
+@@ -16,6 +16,7 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
+ 
+ use crate::emoji::{emoji_has, joins_emoji};
+ use crate::installed::{file_bytes, macos_font_asset_dirs, pick_face, windows_fonts};
++use crate::shaping::{is_old_hangul, joins_old_hangul};
+ use crate::{EmbeddedFace, GlyphError, ShapedCluster, ShapedScript, embedding};
+ 
+ /// OS/2 `fsType` bits that rule a face out: restricted licence, preview and print only, no
+@@ -70,8 +71,8 @@ pub const NO_KOREAN_FONT: &str =
+ 
+ /// Characters the Korean face may draw: Hangul syllables and letters (also a syllable's own, which
+ /// are put together: [`crate::shape_korean`]), Hanja, kana, full-width forms and the symbols Korean
+-/// text uses. The letters and tone marks of old Hangul are not among them, as they need shaping; nor
+-/// is any script another face here draws.
++/// text uses. The letters and tone marks of old Hangul are not among them, as few fonts can put them
++/// together ([`korean_fallback`]); nor is any script another face here draws.
+ fn in_range(c: char) -> bool {
+     matches!(u32::from(c),
+         0x1100..=0x1112 | 0x1161..=0x1175 | 0x11A8..=0x11C2
+@@ -81,9 +82,10 @@ fn in_range(c: char) -> bool {
+ 
+ /// Whether [`crate::shape_korean`] draws `c` beside the standard fonts: they lack it, and the
+ /// installed Korean font or the bundled emoji face ([`crate::emoji_font`]) has it, or it only joins
+-/// emoji and needs no glyph.
++/// emoji and needs no glyph. The letters of old Hangul are drawn where the font puts them together.
+ pub fn korean_fallback(c: char) -> bool {
+-    !crate::win_ansi_encodable(c) && ((in_range(c) && crate::shaping::korean_has(c)) || emoji_has(c) || joins_emoji(c))
++    let korean = || in_range(c) || (is_old_hangul(c) && joins_old_hangul(ShapedScript::Korean));
++    !crate::win_ansi_encodable(c) && ((korean() && crate::shaping::korean_has(c)) || emoji_has(c) || joins_emoji(c))
+ }
+ 
+ /// Whether `c` can't be drawn only because no usable Korean font is installed.
+diff --git a/crates/fonts/src/lib.rs b/crates/fonts/src/lib.rs
+index 034d27225..ed8b1a8fe 100644
+--- a/crates/fonts/src/lib.rs
++++ b/crates/fonts/src/lib.rs
+@@ -36,7 +36,7 @@ pub use script::{
+     script_missing, script_outline,
+ };
+ pub use shaping::{
+-    ShapedCluster, ShapedScript, arabic_glyph, arabic_has, face_glyph, hebrew_has, latin_has, shape_arabic, shape_hebrew, shape_korean,
++    ShapedCluster, ShapedScript, arabic_glyph, arabic_has, face_glyph, hebrew_has, is_old_hangul, latin_has, shape_arabic, shape_hebrew, shape_korean,
+     shape_korean_bold, shape_latin, shape_thai, shaped_glyph, thai_has, whole_syllables,
+ };
+ 
+diff --git a/crates/fonts/src/shaped_text.rs b/crates/fonts/src/shaped_text.rs
+index ebebd3fb2..0fc333ec6 100644
+--- a/crates/fonts/src/shaped_text.rs
++++ b/crates/fonts/src/shaped_text.rs
+@@ -40,7 +40,8 @@ pub fn is_shaped(c: char) -> bool {
+ /// letters, and what changes or joins the emoji before it: a line never breaks before one, so a
+ /// mark stays on its letter.
+ pub fn joins_previous(c: char) -> bool {
+-    matches!(u32::from(c), 0x0E31 | 0x0E33..=0x0E3A | 0x0E47..=0x0E4E | 0x1160..=0x11FF | 0x20E3) || joins_emoji(c)
++    matches!(u32::from(c), 0x0E31 | 0x0E33..=0x0E3A | 0x0E47..=0x0E4E | 0x1160..=0x11FF | 0x20E3 | 0x302E..=0x302F | 0xD7B0..=0xD7FB)
++        || joins_emoji(c)
+ }
+ 
+ /// Whether a line of a word broken between its characters may end after `unit`, the characters
+@@ -190,15 +191,16 @@ pub fn thai_pieces(line: &str) -> Result<Vec<Piece>, GlyphError> {
+ 
+ /// `pieces` with their Korean in the bold face, where one is installed ([`shape_korean_bold`]).
+ pub fn bold_korean(pieces: Vec<Piece>) -> Vec<Piece> {
+-    let bold = |c: ShapedCluster| match c.script {
+-        ShapedScript::Korean => shape_korean_bold(&c.text).unwrap_or_else(|_| vec![c]),
+-        _ => vec![c],
++    // A run as a whole, as the letters of old Hangul take their forms from those beside them.
++    let bold = |clusters: Vec<ShapedCluster>| {
++        let text: String = clusters.iter().map(|c| c.text.as_str()).collect();
++        shape_korean_bold(&text).unwrap_or(clusters)
+     };
+     pieces
+         .into_iter()
+         .map(|p| match p {
+-            Piece::Shaped(clusters) => Piece::Shaped(clusters.into_iter().flat_map(bold).collect()),
+-            latin => latin,
++            Piece::Shaped(clusters) if clusters.iter().any(|c| c.script == ShapedScript::Korean) => Piece::Shaped(bold(clusters)),
++            other => other,
+         })
+         .collect()
+ }
+@@ -225,11 +227,19 @@ pub fn pieces_width(pieces: &[Piece], size: f64, spacing: f64, latin: impl Fn(&s
+         .map(|p| match p {
+             Piece::Latin(s) => latin(s, size),
+             // Each cluster is shown on its own, so the spacing follows each once.
+-            Piece::Shaped(clusters) => clusters.iter().map(|c| c.advance * size + spacing).sum::<f64>(),
++            Piece::Shaped(clusters) => {
++                clusters.iter().enumerate().map(|(i, c)| c.advance * size + if spaced_after(clusters, i) { spacing } else { 0.0 }).sum::<f64>()
++            }
+         })
+         .sum()
+ }
+ 
++/// Whether the letter spacing goes between cluster `i` and the next: not inside a syllable of old
++/// Hangul, whose letters are clusters of their own.
++fn spaced_after(clusters: &[ShapedCluster], i: usize) -> bool {
++    clusters.get(i + 1).is_none_or(|next| !next.text.starts_with(joins_previous))
++}
++
+ /// The shaped clusters of `lines`' pieces, for [`ShapedFonts::new`].
+ pub fn clusters<'a>(lines: impl IntoIterator<Item = &'a [Piece]>) -> impl Iterator<Item = &'a ShapedCluster> {
+     lines.into_iter().flatten().flat_map(|p| match p {
+@@ -351,6 +361,15 @@ impl ShapedFonts {
+         Some((self.names.get(font)?.0.as_str(), code))
+     }
+ 
++    /// The font resource name and the bytes a `Tj` shows `c` with, if it was one of the clusters.
++    fn shown(&self, c: &ShapedCluster) -> Option<(&str, Vec<u8>)> {
++        let &(font, code) = self.index.get(&cluster_key(c))?;
++        let (name, wide) = self.names.get(font)?;
++        // A Type 3 font's codes are at most 240: the low byte is all of one.
++        let [high, low] = code.to_be_bytes();
++        Some((name.as_str(), if *wide { vec![high, low] } else { vec![low] }))
++    }
++
+     /// Show `clusters` inside `BT … ET` from `pen` on baseline `y` at `size`, each placed with its
+     /// own `Tm`, `spacing` after each and `word_spacing` more after a space. `current` is the
+     /// shaped font the text state has selected (`None` after another font); returns the pen
+@@ -367,20 +386,18 @@ impl ShapedFonts {
+         word_spacing: f64,
+         current: &mut Option<usize>,
+     ) -> f64 {
+-        for c in clusters {
+-            let Some(&(font, code)) = self.index.get(&cluster_key(c)) else { continue };
+-            let Some((name, wide)) = self.names.get(font) else { continue };
++        for (i, c) in clusters.iter().enumerate() {
++            let Some(&(font, _)) = self.index.get(&cluster_key(c)) else { continue };
++            let Some((name, bytes)) = self.shown(c) else { continue };
+             if *current != Some(font) {
+                 out.extend(format!("/{name} {} Tf ", n(size)).bytes());
+                 *current = Some(font);
+             }
+             let slant = if matches!(c.script, ShapedScript::Korean | ShapedScript::KoreanBold) { self.slant } else { 0.0 };
+             out.extend(format!("1 0 {} 1 {} {} Tm ", n(slant), n(pen), n(y)).bytes());
+-            // A Type 3 font's codes are at most 240: the low byte is all of one.
+-            let [high, low] = code.to_be_bytes();
+-            out.extend(if *wide { literal(&[high, low]) } else { literal(&[low]) });
++            out.extend(literal(&bytes));
+             out.extend_from_slice(b" Tj\n");
+-            pen += c.advance * size + spacing + if c.text == " " { word_spacing } else { 0.0 };
++            pen += c.advance * size + if spaced_after(clusters, i) { spacing } else { 0.0 } + if c.text == " " { word_spacing } else { 0.0 };
+         }
+         pen
+     }
+@@ -705,6 +722,60 @@ mod tests {
+         assert!(procs.iter().count() == 2 && procs.iter().all(|(_, v)| matches!(v, Object::Ref(_))));
+     }
+ 
++    /// Old Hangul, where the installed font has the forms for it (else it is refused): a syllable's
++    /// letters take one syllable's room, each drawn in the form that fits the others, and a tone
++    /// mark stands to its left. The text copies as it was typed.
++    #[test]
++    fn old_hangul_is_put_together_and_copies_as_typed() {
++        // Its letters, a modern syllable with a tone mark, and one with an old last letter.
++        let line = "ㄱ \u{1112}\u{119E}\u{11AB}글 나\u{302E}랏\u{B4C0}\u{11F0}";
++        if !korean_fallback('\u{119E}') {
++            eprintln!("skipping the old Hangul checks: no installed Korean font puts its letters together");
++            let refused = if crate::korean::korean_font().is_some() { '\u{119E}' } else { 'ㄱ' };
++            assert_eq!(first_undrawable(line), Some(refused));
++            return;
++        }
++        assert_eq!(first_undrawable(line), None);
++        let shaped = |text: &str| match thai_pieces(text).unwrap().remove(0) {
++            Piece::Shaped(clusters) => clusters,
++            other => panic!("{other:?}"),
++        };
++        let width = |c: &[ShapedCluster]| c.iter().map(|c| c.advance).sum::<f64>();
++        let syllable = shaped("\u{1112}\u{119E}\u{11AB}");
++        assert_eq!(syllable.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["\u{1112}", "\u{119E}", "\u{11AB}"]);
++        assert!(width(&syllable) < 1.5 * width(&shaped("한")), "{syllable:?}");
++        // Without a last letter the vowel is drawn elsewhere.
++        assert_ne!(shaped("\u{1112}\u{119E}")[1].glyphs, syllable[1].glyphs);
++        let toned = shaped("나\u{302E}");
++        assert_eq!((toned[0].text.as_str(), toned[1].text.as_str()), ("나", "\u{302E}"));
++        assert_eq!(toned[1].glyphs, shaped("나")[0].glyphs, "the mark is drawn first");
++        // The bold face, a letter at a time, would draw every letter in a syllable of its own.
++        let bold = bold_korean(vec![Piece::Shaped(syllable.clone())]);
++        assert!(matches!(&bold[..], [Piece::Shaped(c)] if width(c) < 1.5 * width(&syllable)), "{bold:?}");
++        assert!(!may_cut("\u{1112}", '\u{119E}') && !may_cut("나", '\u{302E}') && may_cut("\u{1112}\u{119E}\u{11AB}", '글'));
++
++        let mut fonts = Dict::new();
++        let (pieces, made) = appearance_lines(&[line.to_owned()], false, &mut fonts);
++        let (mut doc, mut res) = (Document::new_empty(), Dict::new());
++        res.set(b"Font".to_vec(), Object::Dict(fonts));
++        store_streams(&mut doc, &mut res);
++        let fonts = doc.dict(res.get(b"Font").unwrap()).unwrap();
++        let copied: String = pieces[0]
++            .iter()
++            .flat_map(|p| match p {
++                Piece::Latin(s) => vec![s.clone()],
++                Piece::Shaped(clusters) => clusters
++                    .iter()
++                    .map(|c| {
++                        let (name, code) = made.code(c).unwrap();
++                        crate::pdf::Metrics::from_dict(&doc, &doc.dict(fonts.get(name.as_bytes()).unwrap()).unwrap()).decode(&code.to_be_bytes())
++                    })
++                    .collect(),
++            })
++            .collect();
++        assert_eq!(crate::whole_syllables(&copied), line);
++    }
++
+     /// Hangul, Hanja, Latin and digits on one line: the Korean is drawn from a subset of the
+     /// installed font, which a second appearance with the same characters shares.
+     #[test]
+@@ -716,7 +787,6 @@ mod tests {
+             return;
+         };
+         assert_eq!(first_undrawable(line), None);
+-        assert_eq!(first_undrawable("\u{1112}\u{119E}\u{11AB}"), Some('\u{119E}'), "old Hangul letters");
+         assert_eq!(first_undrawable("한🤣"), Some('🤣'));
+         assert_eq!(thai_refusal(line), None);
+         assert!(thai_width("한글", 10.0, |_, _| 0.0) > 10.0);
+diff --git a/crates/fonts/src/shaping.rs b/crates/fonts/src/shaping.rs
+index 89376c24e..98b6df43a 100644
+--- a/crates/fonts/src/shaping.rs
++++ b/crates/fonts/src/shaping.rs
+@@ -140,10 +140,11 @@ pub(crate) fn emoji_glyph(c: char) -> bool {
+ 
+ /// Korean `text` in the installed font, one glyph for each character: modern Hangul and Hanja
+ /// need no shaping, and a glyph that stands for one character is all a subset has to keep. A
+-/// syllable written as its letters (as macOS writes file names) is put together first. Emoji come
+-/// in the bundled emoji face, one glyph for each picture: a flag or keycap the face draws whole
+-/// is one, and a sequence it doesn't (a family) shows its pictures side by side. A character that
+-/// joins emoji and stands before the first of them is left out.
++/// syllable written as its letters (as macOS writes file names) is put together first; the letters
++/// of an old one, which has no character of its own, take the forms that fit together
++/// ([`old_hangul`]). Emoji come in the bundled emoji face, one glyph for each picture: a flag or
++/// keycap the face draws whole is one, and a sequence it doesn't (a family) shows its pictures side
++/// by side. A character that joins emoji and stands before the first of them is left out.
+ /// [`GlyphError::Missing`] when the fonts lack a character.
+ pub fn shape_korean(text: &str) -> Result<Vec<ShapedCluster>, GlyphError> {
+     korean_clusters(text, false)
+@@ -157,8 +158,23 @@ pub fn shape_korean_bold(text: &str) -> Result<Vec<ShapedCluster>, GlyphError> {
+ 
+ fn korean_clusters(text: &str, bold: bool) -> Result<Vec<ShapedCluster>, GlyphError> {
+     let text: String = composed(text).into_iter().collect();
+-    let mut rest = text.chars();
+     let mut out: Vec<ShapedCluster> = Vec::new();
++    let mut left = text.as_str();
++    while let Some(first) = left.chars().next() {
++        let end = left.find(|c| is_hangul(c) != is_hangul(first)).unwrap_or(left.len());
++        let Some((run, after)) = left.split_at_checked(end) else { break };
++        left = after;
++        match old_hangul(run, bold) {
++            Some(letters) => out.extend(letters),
++            None => modern_clusters(run, bold, &mut out)?,
++        }
++    }
++    Ok(out)
++}
++
++/// [`korean_clusters`] of a run without old Hangul, after the clusters `out` before it.
++fn modern_clusters(run: &str, bold: bool, out: &mut Vec<ShapedCluster>) -> Result<(), GlyphError> {
++    let mut rest = run.chars();
+     let mut joiner = String::new();
+     while let Some(c) = rest.next() {
+         // Copied with the picture after it: pdf.js leaves out the text of a glyph that ends in one.
+@@ -194,7 +210,75 @@ fn korean_clusters(text: &str, bold: bool) -> Result<Vec<ShapedCluster>, GlyphEr
+         cluster.text.insert_str(0, &std::mem::take(&mut joiner));
+         out.push(cluster);
+     }
+-    Ok(out)
++    Ok(())
++}
++
++/// Hangul syllables and letters, and the tone marks of old Hangul.
++fn is_hangul(c: char) -> bool {
++    matches!(u32::from(c), 0x1100..=0x11FF | 0x302E..=0x302F | 0xA960..=0xA97C | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FB)
++}
++
++/// Whether `c` is only written in old Hangul: a syllable's letter that modern ones don't have, or a
++/// tone mark.
++pub fn is_old_hangul(c: char) -> bool {
++    is_hangul(c) && !matches!(u32::from(c), 0x1100..=0x1112 | 0x1161..=0x1175 | 0x11A8..=0x11C2 | 0xAC00..=0xD7A3)
++}
++
++/// Whether `script`'s face has forms of the letters of old syllables that fit together, rather than
++/// only each letter by itself.
++pub(crate) fn joins_old_hangul(script: ShapedScript) -> bool {
++    static REGULAR: OnceLock<bool> = OnceLock::new();
++    static BOLD: OnceLock<bool> = OnceLock::new();
++    let cache = if script == ShapedScript::KoreanBold { &BOLD } else { &REGULAR };
++    *cache.get_or_init(|| {
++        // One syllable: beside its first letter, the vowel and the last letter take no room.
++        let width = |c: &[ShapedCluster]| c.iter().map(|c| c.advance).sum::<f64>();
++        old_letters("\u{1112}\u{119E}\u{11AB}", script).is_some_and(|c| c.first().is_some_and(|first| width(&c) < 1.5 * first.advance))
++    })
++}
++
++/// The clusters of `run`, Hangul without a break, when some of it is old: each glyph with one
++/// character, in the bold face when `bold` and it has the forms. Characters the font's forms don't
++/// come one for one with (a tone mark on nothing) are each drawn by themselves. `None` for modern
++/// Hangul.
++fn old_hangul(run: &str, bold: bool) -> Option<Vec<ShapedCluster>> {
++    if !run.contains(is_old_hangul) {
++        return None;
++    }
++    let script = if bold && joins_old_hangul(ShapedScript::KoreanBold) { ShapedScript::KoreanBold } else { ShapedScript::Korean };
++    old_letters(run, script)
++}
++
++/// `run` shaped in `script`'s face, which picks each letter's form by its syllable. The glyphs come
++/// in the order they are drawn, a tone mark before its syllable, and take the characters in the
++/// order they are typed, so a reader puts the text together as it was: each glyph is shown by itself,
++/// and only the order of its characters is copied.
++fn old_letters(run: &str, script: ShapedScript) -> Option<Vec<ShapedCluster>> {
++    let mut letters = String::new();
++    let mut chars = run.chars().peekable();
++    while let Some(c) = chars.next() {
++        // A modern syllable with an old last letter is drawn from its letters too.
++        if chars.peek().is_some_and(|next| matches!(u32::from(*next), 0x11C3..=0x11FF | 0xD7CB..=0xD7FB)) {
++            unicode_normalization::char::decompose_canonical(c, |letter| letters.push(letter));
++        } else {
++            letters.push(c);
++        }
++    }
++    let (font, _) = face(script)?;
++    let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
++    let scale = 1.0 / f64::from(font.metrics(Size::unscaled(), LocationRef::default()).units_per_em.max(1));
++    let shaped = shape_script(&letters, false, script).ok()?;
++    let glyphs: Vec<u32> = shaped.iter().flat_map(|c| &c.glyphs).map(|(id, _)| *id).collect();
++    if glyphs.len() != letters.chars().count() {
++        return None;
++    }
++    let cluster = |(id, c): (u32, char)| ShapedCluster {
++        script,
++        glyphs: vec![(id, [0.0; 2])],
++        advance: f64::from(metrics.advance_width(GlyphId::new(id)).unwrap_or(0.0)) * scale,
++        text: c.into(),
++    };
++    Some(glyphs.into_iter().zip(letters.chars()).map(cluster).collect())
+ }
+ 
+ /// The glyph `script`'s face has for `c` by itself.

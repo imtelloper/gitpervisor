@@ -1,0 +1,116 @@
+Pdfvisor patch 0054 — a copied picture file is pasted rather than the pixels beside it
+
+Base: v0.23.2 + 0001-0053.
+
+Some programs put a picture on the clipboard as a file and as pixels. The pixels were pasted, without the file's name,
+resolution and compression. The file comes first now; the pixels are pasted when it isn't a picture or is gone.
+
+- crates/ui-egui/src/app/clipboard.rs
+
+diff --git a/crates/ui-egui/src/app/clipboard.rs b/crates/ui-egui/src/app/clipboard.rs
+index 23844d631..4078b72ba 100644
+--- a/crates/ui-egui/src/app/clipboard.rs
++++ b/crates/ui-egui/src/app/clipboard.rs
+@@ -1,8 +1,8 @@
+ use craft::host::queue::Priority;
+ // PLAN: needs the `platform-clipboard` feature on the `craft` dependency in crates/ui-egui/Cargo.toml (owner: pdf-hub-w1); `craft::platform::clipboard` exists only with it
+-use craft::platform::clipboard::{ClipboardImage, Flavor, HTML, RGBA8, TEXT};
+ #[cfg(not(target_arch = "wasm32"))]
+-use craft::platform::clipboard::{BITMAP, URI_LIST};
++use craft::platform::clipboard::URI_LIST;
++use craft::platform::clipboard::{ClipboardImage, Flavor, HTML, RGBA8, TEXT};
+ 
+ #[cfg(target_os = "linux")]
+ mod wayland;
+@@ -215,16 +215,14 @@ impl PdfCraftApp {
+         false
+     }
+ 
+-    /// The picture files the clipboard holds, copied in a file manager.
++    /// The picture files the clipboard holds, copied in a file manager. They come before the pixels some programs put
++    /// beside them, which are the same picture without its name, resolution and own compression.
+     #[cfg(not(target_arch = "wasm32"))]
+     pub(crate) fn copied_pictures(&mut self) -> Vec<std::path::PathBuf> {
+         let picture = |path: &std::path::PathBuf| {
+             let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+             pdfcraft_engine::IMAGE_EXTENSIONS.contains(&extension.as_str()) && path.is_file()
+         };
+-        if self.clipboard.has(&[BITMAP]) {
+-            return Vec::new();
+-        }
+         self.clipboard.read_files().ok().flatten().unwrap_or_default().into_iter().filter(picture).collect()
+     }
+ 
+@@ -269,8 +267,8 @@ impl PdfCraftApp {
+         }
+     }
+ 
+-    /// Paste on the canvas, in this order: the objects copied in Edit a PDF while the clipboard
+-    /// still holds their copy; a picture the clipboard holds; the picture files it holds; its text (XFDF is pasted as
++    /// Paste on the canvas, in this order: the picture files the clipboard holds; the objects copied in Edit a PDF while
++    /// it still holds their copy; a picture it holds; its text (XFDF is pasted as
+     /// comments, and text beats an image the app only remembers); else the remembered image.
+     pub(crate) fn paste_from_clipboard(&mut self, ctx: &egui::Context, i: usize) {
+         self.paste_from_clipboard_with(ctx, i, None);
+@@ -298,6 +296,14 @@ impl PdfCraftApp {
+             view.session.user_point_at(view.geometry(), &doc.info, at)
+         });
+         let page = target.map_or_else(|| self.views.get(i).map_or(0, |v| v.current()), |(page, _)| page);
++        // Before the text: some file managers put the files' names there too.
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let pictures = self.copied_pictures();
++            if !pictures.is_empty() {
++                return self.paste_picture_files(ctx, page, pictures, target.map(|(_, at)| at));
++            }
++        }
+         let delivered_text = pasted.and_then(|c| c.text.as_deref()).filter(|t| !t.is_empty()).map(str::to_owned);
+         let delivered_image = pasted.and_then(|c| c.image.as_ref()).and_then(|img| {
+             let (width, height) = (u32::try_from(img.size[0]).ok()?, u32::try_from(img.size[1]).ok()?);
+@@ -324,14 +330,6 @@ impl PdfCraftApp {
+             }
+             return;
+         }
+-        // Before the text: some file managers put the files' names there too.
+-        #[cfg(not(target_arch = "wasm32"))]
+-        {
+-            let pictures = self.copied_pictures();
+-            if !pictures.is_empty() {
+-                return self.paste_picture_files(ctx, page, pictures, target.map(|(_, at)| at));
+-            }
+-        }
+         // An explicit empty paste can fall back to the app's copied comments, after object and
+         // image precedence has been resolved using the actual clipboard contents.
+         let text = pasted.and_then(|c| c.text.as_deref()).filter(|t| t.is_empty()).map(str::to_owned).or(text);
+@@ -681,6 +679,31 @@ mod review_tests {
+         assert_ne!(images[0].rect[0] + 20.0, images[1].rect[0] + 60.0, "they do not lie on one another");
+     }
+ 
++    /// Some programs put a picture's file and its pixels on the clipboard together: the file is pasted, and the pixels when
++    /// it isn't a picture or is gone.
++    #[test]
++    fn a_picture_file_is_pasted_rather_than_the_pixels_beside_it() {
++        let file = std::env::temp_dir().join(format!("pdfcraft-paste-both-{}.png", std::process::id()));
++        let picture = craft_image_codecs::Image::from_u8(40, 20, craft_image_codecs::ChannelLayout::Rgb, vec![90; 40 * 20 * 3]).unwrap();
++        std::fs::write(&file, craft_image_codecs::encode(&picture, craft_image_codecs::Format::Png, &Default::default()).unwrap()).unwrap();
++        let pixels = ClipboardImage { width: 10, height: 10, rgba: [0, 255, 0, 255].repeat(100) };
++        // The pixels come with the keys' paste, or are read from the clipboard.
++        let pasted = |path: &std::path::Path, delivered: bool| {
++            let (mut app, _) = app_with_clipboard();
++            app.clipboard.offer_paste(vec![Flavor::files(&[path.to_path_buf()]), Flavor::rgba8(&pixels)]);
++            let mut content = craft::ui::runtime::commands::ClipContent::default();
++            content.image = delivered.then(|| Arc::new(color_image(&pixels).unwrap()));
++            app.paste_from_clipboard_at(&egui::Context::default(), 0, delivered.then_some(&content), None);
++            app.session.get(app.views[0].id).unwrap().page_images(0).iter().map(|image| [image.width, image.height]).collect::<Vec<_>>()
++        };
++        for delivered in [false, true] {
++            assert_eq!(pasted(&file, delivered), [[40, 20]]);
++            assert_eq!(pasted(&file.with_extension("txt"), delivered), [[10, 10]]);
++        }
++        std::fs::remove_file(&file).unwrap();
++        assert_eq!(pasted(&file, true), [[10, 10]]);
++    }
++
+     /// The paste keys with picture files alone on the clipboard are one paste, and none beside the paste egui makes of a
+     /// text.
+     #[cfg(windows)]

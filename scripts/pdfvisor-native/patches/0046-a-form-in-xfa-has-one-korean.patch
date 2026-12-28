@@ -1,0 +1,179 @@
+Pdfvisor patch 0046 — a form in XFA has one Korean font, not one for each page
+
+Base: v0.23.2 + 0001-0045.
+
+Each page of an XFA form was drawn with a subset of its own. The subset is made once now, of the characters of all
+pages, and the pages share it.
+
+- crates/xfa/src/pdf.rs, tests.rs
+
+diff --git a/crates/xfa/src/pdf.rs b/crates/xfa/src/pdf.rs
+index 16b81e7a2..5b53c36e0 100644
+--- a/crates/xfa/src/pdf.rs
++++ b/crates/xfa/src/pdf.rs
+@@ -106,6 +106,9 @@ struct Emitter<'a> {
+     /// The fields above the signature fields named by their SOM paths, by the path they name:
+     /// each one's object and the fields it holds.
+     nodes: HashMap<String, (ObjRef, Vec<ObjRef>)>,
++    /// The fonts for the form's Korean and Thai ([`Self::shape`]), and the resources that name them.
++    shaped: ShapedFonts,
++    shaped_fonts: Dict,
+ }
+ 
+ /// A signature field of the file that has been signed.
+@@ -709,24 +712,19 @@ impl Emitter<'_> {
+         r
+     }
+ 
+-    /// The texts of `steps` with Korean or Thai, by step, in the pieces they are drawn in, and the
+-    /// fonts for them, which go into `font_dict`.
+-    fn shaped(&mut self, steps: &[Step], font_dict: &mut Dict) -> (BTreeMap<usize, Vec<Piece>>, ShapedFonts) {
+-        let mut pieces = BTreeMap::new();
+-        for (i, step) in steps.iter().enumerate() {
+-            if let Some(Item::Text(s)) = step.item().map(bare)
+-                && s.text.chars().any(shaped_text::is_shaped)
+-                && let Ok(split) = shaped_text::thai_pieces(&s.text)
+-            {
+-                pieces.insert(i, if s.face.bold { shaped_text::bold_korean(split) } else { split });
+-            }
+-        }
+-        let clusters = shaped_text::clusters(pieces.values().map(Vec::as_slice));
++    /// Build the fonts for the Korean and Thai of all of `form`, once: each page naming its own
++    /// would store a font for every page.
++    fn shape(&mut self, form: &Form) {
++        let texts = form
++            .pages
++            .iter()
++            .flat_map(|p| steps(&p.items))
++            .filter_map(|step| if let Some(Item::Text(s)) = step.item().map(bare) { Some(s) } else { None });
++        let clusters = shaped_text::distinct_clusters(texts.filter_map(shaped_pieces));
+         let store = &mut |o| shaped_text::store_object(self.doc, o);
+-        match ShapedFonts::new(clusters, pdfcraft_fonts::shaped_glyph, &Dict::new(), font_dict, "PCXf", store) {
+-            Ok(fonts) => (pieces, fonts),
+-            // A glyph that can't be read leaves the page to the standard fonts.
+-            Err(_) => Default::default(),
++        // A glyph that can't be read leaves the form to the standard fonts.
++        if let Ok(fonts) = ShapedFonts::new(&clusters, pdfcraft_fonts::shaped_glyph, &Dict::new(), &mut self.shaped_fonts, "PCXf", store) {
++            self.shaped = fonts;
+         }
+     }
+ 
+@@ -747,7 +745,6 @@ impl Emitter<'_> {
+         let mut last_link: Option<LinkPiece> = None;
+         let steps = steps(&page.items);
+         let mut font_dict = Dict::new();
+-        let (pieces, mut shaped) = self.shaped(&steps, &mut font_dict);
+         let mut turn = None;
+         for (i, step) in steps.iter().enumerate() {
+             let item = match step {
+@@ -840,12 +837,13 @@ impl Emitter<'_> {
+                     }
+                     let name = s.face.resource_name();
+                     fonts.insert(name, s.face.family.base_font(s.face.bold, s.face.italic));
+-                    if let Some(pieces) = pieces.get(&i) {
++                    if let Some(pieces) = shaped_pieces(s).filter(|_| !self.shaped_fonts.is_empty()) {
+                         // Each piece is placed by itself: a condensed span is narrowed as a whole.
+                         let (at, face) = (format!("{} 0 0 1 {} {}", n(s.face.h_scale), n(s.x), n(h - s.baseline)), s.face.clone().unscaled());
+                         content.extend(format!("q {at} cm BT /{name} {} Tf {} rg ", n(face.size), rgb(face.color)).bytes());
+-                        shaped = shaped.italic(face.italic);
+-                        shaped.show_line(&mut content, pieces, 0.0, 0.0, face.size, name, win_ansi, |t| face.width(t), &mut None);
++                        self.shaped = std::mem::take(&mut self.shaped).italic(face.italic);
++                        font_dict = self.shaped_fonts.clone();
++                        self.shaped.show_line(&mut content, &pieces, 0.0, 0.0, face.size, name, win_ansi, |t| face.width(t), &mut None);
+                         content.extend_from_slice(b"ET Q\n");
+                     } else {
+                         // Horizontal scaling is text state, which outlives the text object: a
+@@ -1054,6 +1052,12 @@ impl<'a> Step<'a> {
+     }
+ }
+ 
++/// The pieces `s` is drawn in when it has Korean or Thai.
++fn shaped_pieces(s: &Span) -> Option<Vec<Piece>> {
++    let pieces = s.text.chars().any(shaped_text::is_shaped).then(|| shaped_text::thai_pieces(&s.text).ok()).flatten()?;
++    Some(if s.face.bold { shaped_text::bold_korean(pieces) } else { pieces })
++}
++
+ fn steps(items: &[Item]) -> Vec<Step<'_>> {
+     let mut out = Vec::with_capacity(items.len());
+     for item in items {
+@@ -1188,7 +1192,10 @@ pub fn write_form(doc: &mut Document, form: &Form) -> Result<Written, XfaError>
+         used: [false; 2],
+         taken,
+         nodes: HashMap::new(),
++        shaped: ShapedFonts::default(),
++        shaped_fonts: Dict::new(),
+     };
++    em.shape(form);
+     // Every name a field of this pass takes at the top, wherever and in whatever order it is
+     // written: a signature field named by its SOM path must not repeat one.
+     for w in form.pages.iter().flat_map(|p| &p.items).filter_map(|i| if let Item::Widget(w) = i { Some(w) } else { None }) {
+@@ -1565,6 +1572,8 @@ mod tests {
+             used: [false; 2],
+             taken: Default::default(),
+             nodes: HashMap::new(),
++            shaped: ShapedFonts::default(),
++            shaped_fonts: Dict::new(),
+         };
+         let png = crate::fixtures::tiny_png();
+         let picture = |i: u32| [png.clone(), i.to_be_bytes().to_vec()].concat();
+diff --git a/crates/xfa/src/tests.rs b/crates/xfa/src/tests.rs
+index 11749a049..7f9ac5683 100644
+--- a/crates/xfa/src/tests.rs
++++ b/crates/xfa/src/tests.rs
+@@ -762,15 +762,15 @@ fn fields_that_must_be_filled_in_are_required() {
+ fn form_text_the_standard_fonts_cannot_draw_is_reported() {
+     let xdp = r##"<?xml version="1.0" encoding="UTF-8"?>
+ <xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form" layout="tb">
+-<draw w="3in" h="0.3in"><value><text>😀 form</text></value></draw><draw w="3in" h="0.3in"><value><text>😁</text></value></draw><draw w="3in" h="0.3in"><value><text>Name</text></value></draw>
++<draw w="3in" h="0.3in"><value><text>🤣 form</text></value></draw><draw w="3in" h="0.3in"><value><text>🤩</text></value></draw><draw w="3in" h="0.3in"><value><text>Name</text></value></draw>
+ </subform></template></xdp:xdp>"##;
+     let mut doc = Document::open(Arc::new(shell(xdp))).unwrap();
+     let report = render_into(&mut doc).unwrap();
+     let hits: Vec<&String> = report.warnings.iter().filter(|w| w.contains("standard fonts can't draw")).collect();
+     assert_eq!(hits.len(), 1, "reported once: {:?}", report.warnings);
+-    assert!(hits[0].contains("(U+1F600)"), "{hits:?}");
++    assert!(hits[0].contains("(U+1F923)"), "{hits:?}");
+     // Latin text alone reports nothing.
+-    let latin = xdp.replace("😀 form", "Application").replace("😁", "Signature");
++    let latin = xdp.replace("🤣 form", "Application").replace("🤩", "Signature");
+     let mut doc = Document::open(Arc::new(shell(&latin))).unwrap();
+     assert!(!render_into(&mut doc).unwrap().warnings.iter().any(|w| w.contains("standard fonts")));
+ }
+@@ -809,6 +809,37 @@ fn korean_form_text_is_drawn_from_the_installed_font() {
+     assert!(content.matches("q 1 0 0 1 ").count() >= 2, "wrapped: {content}");
+ }
+ 
++/// Pdfvisor: a form's pages share one Korean font, which has the characters of all of them.
++#[test]
++fn the_pages_of_a_form_share_one_korean_font() {
++    if pdfcraft_fonts::korean::korean_font().is_none() {
++        eprintln!("skipping the_pages_of_a_form_share_one_korean_font: no Korean font on this machine");
++        return;
++    }
++    let draw = |text: &str| format!(r#"<draw w="4in" h="7in"><font size="12pt" typeface="Arial"/><value><text>{text}</text></value></draw>"#);
++    let xdp = format!(
++        r#"<?xml version="1.0" encoding="UTF-8"?>
++<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form" layout="tb">{}{}{}</subform></template></xdp:xdp>"#,
++        draw("첫째 쪽"),
++        draw("둘째 면"),
++        draw("Plain text"),
++    );
++    let mut doc = Document::open(Arc::new(shell(&xdp))).unwrap();
++    render_into(&mut doc).unwrap();
++    let programs = doc.scan_objects().filter(|(_, o)| matches!(o.as_ref(), Object::Stream(s) if s.dict.contains(b"PCFullFont"))).count();
++    let catalog = doc.dict(&Object::Ref(doc.root().unwrap())).unwrap();
++    let pages = doc.resolve(doc.dict(catalog.get(b"Pages").unwrap()).unwrap().get(b"Kids").unwrap()).as_array().unwrap().clone();
++    let fonts = |page: usize| {
++        let resources = doc.dict(doc.dict(&pages[page]).unwrap().get(b"Resources").unwrap()).unwrap();
++        let fonts = doc.dict(resources.get(b"Font").unwrap()).unwrap();
++        fonts.iter().filter(|(name, _)| name.starts_with(b"PCXf")).map(|(_, f)| f.as_ref().unwrap()).collect::<Vec<_>>()
++    };
++    assert_eq!((pages.len(), programs), (3, 1));
++    assert_eq!(fonts(0).len(), 1);
++    assert_eq!(fonts(0), fonts(1), "the same font object");
++    assert!(fonts(2).is_empty(), "a page without Korean names no Korean font");
++}
++
+ /// A template whose page shows objects only on screen (`relevant="-print"`), only in print
+ /// (`presence="invisible" relevant="+print"`) and everywhere, as fields and as draws, some of
+ /// them inside a screen-only subform. `others` is put in the catalog (its own layers).

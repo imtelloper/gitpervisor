@@ -1,0 +1,51 @@
+Filmvisor patch 0071 — h264 in mxf in the order shown.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+FFmpeg gives the index of an MXF file the order of MPEG-2 pictures alone. H.264 with B-frames came out with the times of the
+order it is decoded in, so that whatever goes by them, FFmpeg itself among it, showed pictures out of turn. It is written without
+B-frames now.
+
+diff --git a/crates/export/src/ffmpeg.rs b/crates/export/src/ffmpeg.rs
+index 9b2bee1..c49ecfb 100644
+--- a/crates/export/src/ffmpeg.rs
++++ b/crates/export/src/ffmpeg.rs
+@@ -548,8 +548,10 @@ impl Video {
+         format!("{rate} -x265-params {p}")
+     }
+ 
++    /// None in the H.264 of an MXF file, whose index FFmpeg gives the order of MPEG-2 pictures alone: whatever goes
++    /// by it would show them in the order they are decoded.
+     fn b_frames(&self) -> u32 {
+-        if self.half_height() && self.settings.h264_profile == H264Profile::Baseline && self.encoder == "libx264" { 0 } else { B_FRAMES }
++        if self.encoder == "libx264" && (!self.half_height() || self.settings.h264_profile == H264Profile::Baseline) { 0 } else { B_FRAMES }
+     }
+ 
+     /// The picture's planes as FFmpeg reads them.
+diff --git a/crates/export/tests/ffmpeg.rs b/crates/export/tests/ffmpeg.rs
+index edec360..2d26a60 100644
+--- a/crates/export/tests/ffmpeg.rs
++++ b/crates/export/tests/ffmpeg.rs
+@@ -306,10 +306,11 @@ fn mxf_holds_the_pictures_and_the_sound() {
+     let Some((ffmpeg, ffprobe)) = tools("MXF") else { return };
+     let dir = Scratch::new("mxf");
+     let (_, _, sources) = project();
+-    let stated = "codec_name,profile,pix_fmt,color_range,color_space,color_transfer,color_primaries,nb_read_frames";
++    let stated = "codec_name,profile,has_b_frames,pix_fmt,color_range,color_space,color_transfer,color_primaries,nb_read_frames";
++    // the index has the order of MPEG-2 pictures alone: those of H.264 are to be in the order they are shown
+     for (video, name, told) in [
+-        (MxfVideo::Mpeg2, "a.mxf", "mpeg2video,4:2:2,yuv422p,tv,bt709,bt709,bt709,90"),
+-        (MxfVideo::H264, "b.mxf", "h264,High 4:2:2,yuv422p10le,tv,bt709,bt709,bt709,90"),
++        (MxfVideo::Mpeg2, "a.mxf", "mpeg2video,4:2:2,1,yuv422p,tv,bt709,bt709,bt709,90"),
++        (MxfVideo::H264, "b.mxf", "h264,High 4:2:2,0,yuv422p10le,tv,bt709,bt709,bt709,90"),
+     ] {
+         let path = dir.path(name);
+         // the sample rate and size of MXF, whatever the settings say; a bitrate mode it hasn't either
+@@ -325,7 +326,8 @@ fn mxf_holds_the_pictures_and_the_sound() {
+         let out = Command::new(&ffprobe).args(["-v", "error"]).args(entries).arg(&path).output().unwrap();
+         let tags = String::from_utf8_lossy(&out.stdout).to_string();
+         assert!(tags.contains("01:00:00;00") && tags.contains("0d010201.01"), "{tags}");
+-        let raw = decoded(&ffmpeg, &path, &["-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv422p10le"]);
++        // each picture at its time, as whatever goes by the file's index shows it
++        let raw = decoded(&ffmpeg, &path, &["-map", "0:v", "-fps_mode", "cfr", "-f", "rawvideo", "-pix_fmt", "yuv422p10le"]);
+         let size = (W * H * 4) as usize;
+         assert_eq!(raw.len(), size * FRAMES as usize);
+         let quality = psnr(&raw, size, 0..FRAMES);

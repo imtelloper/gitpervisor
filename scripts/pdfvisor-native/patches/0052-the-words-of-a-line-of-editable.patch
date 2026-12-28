@@ -1,0 +1,176 @@
+Pdfvisor patch 0052 — the words of a line of editable text are of one size
+
+Base: v0.23.2 + 0001-0051.
+
+The editable text of a recognised page took the size of each word from the height of its box, which is tight around the
+ink: "new" came out small and wide beside "plan", and a syllable like "그" smaller than its neighbours. The size and the
+baseline are now the line's, the middle of what its words say given the letters they have; a word of a clearly different
+size in the same line keeps its own.
+
+On 48 made-up scans with the engine of Windows 11, words within 15% of their real size went from 86% to 97%, and
+lines with words of clearly different sizes from 425 to 65 of 1667.
+
+- crates/ocr/src/lib.rs: `set_in_lines`, `visible_text_layer_at`
+
+diff --git a/crates/ocr/src/lib.rs b/crates/ocr/src/lib.rs
+index 3996c78bc..2dabcc1ab 100644
+--- a/crates/ocr/src/lib.rs
++++ b/crates/ocr/src/lib.rs
+@@ -315,10 +315,77 @@ fn planned_runs(plan: &pdfcraft_fonts::TextPlan, word: usize) -> Option<(Vec<Pla
+     (total.is_finite() && total > 0.0).then_some((runs, total))
+ }
+ 
++/// The font size of a word and how far its baseline is above the bottom of its box.
++#[derive(Clone, Copy)]
++struct Set {
++    size: f64,
++    rise: f64,
++}
++
++/// How each of `words` is set by its own box: `drawn` ([`ink_extent`], or the whole height for a face Helvetica's letter
++/// heights do not describe) is what of the font its ink spans.
++fn set_alone(w: &PlacedWord, drawn: (f64, f64)) -> Set {
++    let size = w.up[0].hypot(w.up[1]) / (drawn.0 - drawn.1);
++    Set { size, rise: -drawn.1 * size }
++}
++
++/// How `words` are set: those of a line in one size on one baseline, the middle one of what each word's box says. A box is
++/// tight around the ink, so that of a word without tall letters, of a dash or of a syllable like "그" says little about the
++/// size of the text. A word of a clearly different size in the same line, a heading beside small print, keeps its own.
++fn set_in_lines(words: &[PlacedWord], drawn: impl Fn(&PlacedWord) -> (f64, f64)) -> Vec<Set> {
++    let mut sets: Vec<Set> = words.iter().map(|w| set_alone(w, drawn(w))).collect();
++    // Where along `v`, the direction up from the line `i` starts, the box of word `j` is: its bottom and top.
++    let span = |v: [f64; 2], w: &PlacedWord| {
++        let bottom = w.origin[0] * v[0] + w.origin[1] * v[1];
++        (bottom, bottom + w.up[0] * v[0] + w.up[1] * v[1])
++    };
++    let mut start = 0;
++    while let Some(first) = words.get(start) {
++        let height = first.up[0].hypot(first.up[1]);
++        let v = [first.up[0] / height, first.up[1] / height];
++        // Words follow one another in their line. One is on it when half of the lower box is beside the higher one.
++        let (mut low, mut high) = span(v, first);
++        let on_line = |w: &&PlacedWord| {
++            let (b, t) = span(v, w);
++            let same = t - b > 0.0 && (t - b - w.up[0].hypot(w.up[1])).abs() < 1e-3 * (t - b);
++            let on = same && (t.min(high) - b.max(low)) * 2.0 >= (t - b).min(high - low);
++            if on {
++                (low, high) = (low.min(b), high.max(t));
++            }
++            on
++        };
++        let end = start + 1 + words.get(start + 1..).unwrap_or_default().iter().take_while(on_line).count();
++        let line = start..end;
++        start = end;
++        let mut said: Vec<(f64, f64)> = line
++            .clone()
++            .filter_map(|i| {
++                let (w, set) = (words.get(i)?, sets.get(i)?);
++                (w.text.chars().any(char::is_alphanumeric) && set.size.is_finite()).then(|| (set.size, span(v, w).0 + set.rise))
++            })
++            .collect();
++        let middle = |said: &mut Vec<(f64, f64)>, by: fn(&(f64, f64)) -> f64| {
++            said.sort_by(|a, b| by(a).total_cmp(&by(b)));
++            said.get(said.len() / 2).map(by)
++        };
++        let Some(size) = middle(&mut said, |s| s.0) else { continue };
++        let alike = |s: f64| (size * 0.7..=size * 1.4).contains(&s);
++        said.retain(|s| alike(s.0));
++        let Some(baseline) = middle(&mut said, |s| s.1) else { continue };
++        for i in line {
++            let (Some(w), Some(set)) = (words.get(i), sets.get_mut(i)) else { continue };
++            if alike(set.size) || !w.text.chars().any(char::is_alphanumeric) {
++                *set = Set { size, rise: baseline - span(v, w).0 };
++            }
++        }
++    }
++    sets
++}
++
+ /// Page content that writes `words` as VISIBLE text at their original boxes: the
+ /// editable-text output's page content. WinAnsi words are set in `/PCHelv` (standard
+ /// Helvetica); words with characters beyond WinAnsi are set in the plan's Type3 fonts, one run
+-/// per font. Each word fills its box — the font size comes from the box height and the
++/// per font. The words of a line are of one size ([`set_in_lines`]) and each is as wide as its box: the
+ /// horizontal scaling is computed from the real advances of the font that draws the word
+ /// (Helvetica's approximated, the Type3 faces' exact) and emitted as an explicit `Tz`
+ /// percentage. A word no Type3 face covers is drawn as [`pdfcraft_fonts::TextPlan::beside`] splits
+@@ -338,7 +405,8 @@ pub fn visible_text_layer_at(words: &[PlacedWord], plan: &pdfcraft_fonts::TextPl
+     // The font and size the text state is set in, so a Tf is written only when they change.
+     // (The header's size-1 Helvetica covers layers of WinAnsi words only.)
+     let mut current: Option<(String, f64)> = Some(("PCHelv".to_string(), 1.0));
+-    for (i, w) in words.iter().enumerate() {
++    let sets = set_in_lines(words, |w| if pdfcraft_fonts::fits_win_ansi(&w.text) { ink_extent(&w.text) } else { (BOX_EM - DESCENT, -DESCENT) });
++    for (i, (w, Set { size, rise })) in words.iter().zip(sets).enumerate() {
+         let height = w.up[0].hypot(w.up[1]);
+         let across = w.across[0].hypot(w.across[1]);
+         let (ux, uy) = (w.across[0] / across, w.across[1] / across);
+@@ -353,9 +421,7 @@ pub fn visible_text_layer_at(words: &[PlacedWord], plan: &pdfcraft_fonts::TextPl
+         {
+             continue;
+         }
+-        let size = height / BOX_EM;
+-        // The baseline sits above the box's bottom edge by the descender depth.
+-        let o = [w.origin[0] + vx * DESCENT * size, w.origin[1] + vy * DESCENT * size];
++        let o = [w.origin[0] + vx * rise, w.origin[1] + vy * rise];
+         let runs = planned_runs(plan, word_offset.saturating_add(i));
+         if runs.is_none()
+             && let Some((fonts, pieces)) = plan.beside(&w.text)
+@@ -677,7 +743,8 @@ mod tests {
+         let w = PlacedWord { text: "Hi".into(), origin: [10.0, 20.0], across: [40.0, 0.0], up: [0.0, 9.3], confidence: None, source: "ocrs".into() };
+         let s = String::from_utf8(visible_text_layer(&[w], &TextPlan::default())).unwrap();
+         assert!(s.contains("0 Tr"), "visible, not invisible: {s}");
+-        let size = 9.3 / BOX_EM;
++        // The box is tight around the ink, which is as high as the capital.
++        let size = 9.3 / CAP_HEIGHT;
+         let natural = helvetica_width("Hi", size);
+         let tz = 40.0 / natural * 100.0;
+         assert!(s.contains(&format!("{} Tz", num(tz))), "{s}");
+@@ -685,6 +752,47 @@ mod tests {
+         assert!(s.starts_with("/OCR BMC") && s.ends_with("EMC\n"));
+     }
+ 
++    /// The words of a line are of one size and stand on one line, whichever letters they have; a word of another size
++    /// beside them, and the next line, keep their own.
++    #[test]
++    fn the_words_of_a_line_are_as_large_as_one_another() {
++        let of = |text: &str, x: f64, baseline: f64, size: f64, (top, bottom): (f64, f64)| PlacedWord {
++            text: text.into(),
++            origin: [x, baseline + bottom * size],
++            across: [size, 0.0],
++            up: [0.0, (top - bottom) * size],
++            confidence: None,
++            source: "system".into(),
++        };
++        let word = |text: &str, x: f64, baseline: f64, size: f64| of(text, x, baseline, size, ink_extent(text));
++        let words = [
++            word("The", 10.0, 100.0, 10.0),
++            word("gap", 40.0, 100.0, 10.0),
++            // A dash, a letter read as an l ("tl" for "to" is boxed as high as it is), and a box a little off.
++            of("-", 60.0, 100.0, 10.0, (0.3, 0.24)),
++            of("tl", 70.0, 100.0, 10.0, (0.6, 0.0)),
++            word("sun", 80.0, 100.3, 10.4),
++            word("BIG", 100.0, 98.0, 20.0),
++            word("next", 10.0, 84.0, 8.0),
++        ];
++        let s = String::from_utf8(visible_text_layer(&words, &TextPlan::default())).unwrap();
++        // The size and the baseline each word is shown with.
++        let (mut size, mut got) = (0.0f64, Vec::new());
++        for line in s.lines() {
++            let parts: Vec<&str> = line.split(' ').collect();
++            if let Some(at) = parts.iter().position(|p| *p == "Tf") {
++                size = parts[at - 1].parse().unwrap();
++            }
++            if let Some(at) = parts.iter().position(|p| *p == "Tm") {
++                got.push((size, parts[at - 1].parse::<f64>().unwrap()));
++            }
++        }
++        assert_eq!(got.len(), words.len(), "{s}");
++        for ((size, baseline), want) in got.iter().zip([(10.0, 100.0); 5].into_iter().chain([(20.0, 98.0), (8.0, 84.0)])) {
++            assert!((size - want.0).abs() < 0.05 && (baseline - want.1).abs() < 0.05, "{got:?}");
++        }
++    }
++
+     /// Degenerate boxes and words with no measurable width are skipped, never divide by zero.
+     #[test]
+     fn visible_text_layer_skips_degenerate_words() {

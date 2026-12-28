@@ -1,0 +1,497 @@
+Filmvisor patch 0080 — the level of a quality through ffmpeg.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+An H.264 or H.265 export of a constant quality through FFmpeg stated a level that had nothing to do with its stream: x265 that of the
+size of the pictures, 2.1 for 39 Mbit/s, and x264 that of four times what pictures usually take, 5.0 for 38 kbit/s. The busiest second is measured
+and the level raised to it, as 0069 does for Quick Sync and Media Foundation. What does that moves from the platform crate to the
+export crate, where both have it.
+
+diff --git a/crates/export/src/ffmpeg.rs b/crates/export/src/ffmpeg.rs
+index da67244..76edeb1 100644
+--- a/crates/export/src/ffmpeg.rs
++++ b/crates/export/src/ffmpeg.rs
+@@ -24,6 +24,7 @@ use filmcraft_isobmff::{AvcConfig, HevcConfig, SampleEntry};
+ use filmcraft_time::FrameRate;
+ 
+ use crate::convert::{rgba_to_yuv422_8, rgbf_to_yuv422_10};
++use crate::level::Busiest;
+ use crate::raw_movie::{Piece, read_stream};
+ use crate::settings::h264_level;
+ use crate::{
+@@ -418,6 +419,7 @@ struct Video {
+     pass: u32,
+     /// What the stream says of its codec.
+     config: Option<SampleEntry>,
++    busiest: Busiest,
+     /// Pictures given in this pass, and packets that came back.
+     given: u64,
+     coded: i64,
+@@ -470,6 +472,7 @@ pub(crate) fn video_encoder(
+         part,
+         pass: 0,
+         config: None,
++        busiest: Busiest::default(),
+         given: 0,
+         coded: 0,
+     }))
+@@ -497,6 +500,11 @@ impl Video {
+         self.settings.encodes_above_8_bit() || self.settings.signal.is_hdr()
+     }
+ 
++    /// Whether the stream takes what its quality does, rather than a bitrate.
++    fn by_quality(&self) -> bool {
++        matches!(self.settings.bitrate_mode, BitrateMode::Crf | BitrateMode::Cqp)
++    }
++
+     fn half_height(&self) -> bool {
+         !self.settings.format.is_mxf()
+     }
+@@ -569,7 +577,8 @@ impl Video {
+             H264Profile::High => "high",
+             H264Profile::High10 => "high10",
+         };
+-        let peak = s.max_bitrate_kbps.unwrap_or(s.bitrate_kbps);
++        // what a quality takes is known at the end alone ([`Busiest::raise_level`])
++        let peak = if self.by_quality() { 0 } else { s.max_bitrate_kbps.unwrap_or(s.bitrate_kbps) };
+         // x264 writes the level it is told even when the stream is beyond it
+         let level = h264_level((self.w, self.h), self.rate, peak, if self.half_height() { s.h264_profile.peak_factor() } else { 4.0 });
+         let level = level.max(s.h264_level.unwrap_or(0));
+@@ -659,6 +668,7 @@ impl Video {
+             if let Piece::Block { ms, key, data, .. } = piece {
+                 let shown = (ms * num + 500 * den).div_euclid(1000 * den);
+                 let offset = (shown - self.coded + delay) * den;
++                self.busiest.add(data.len(), self.rate);
+                 packets.push(EncodedPacket { data, key, duration: den as u32, composition_offset: offset as i32 });
+                 self.coded += 1;
+             }
+@@ -722,6 +732,11 @@ impl VideoEncoder for Video {
+             None if self.coded != self.given as i64 => return Err(failed(&format!("it gave {} of {} pictures", self.coded, self.given))),
+             None => {}
+         }
++        if self.by_quality()
++            && let Some(entry) = &mut self.config
++        {
++            self.busiest.raise_level(entry, (self.w, self.h), self.rate);
++        }
+         Ok(packets)
+     }
+ 
+diff --git a/crates/export/src/level.rs b/crates/export/src/level.rs
+new file mode 100644
+index 0000000..c7eca36
+--- /dev/null
++++ b/crates/export/src/level.rs
+@@ -0,0 +1,143 @@
++//! The level an H.264 or H.265 stream states. An encoder that is given a quality chooses it from the size of the pictures alone:
++//! a high quality, or noise, takes more bits than that level allows, and players that go by it refuse the file.
++
++use std::collections::VecDeque;
++
++use filmcraft_isobmff::{CodecConfig, HevcConfig, SampleEntry};
++use filmcraft_time::FrameRate;
++
++use crate::settings::{H264Profile, h264_level};
++
++/// What the busiest second of a stream takes.
++#[derive(Default)]
++pub struct Busiest {
++    /// Bytes of the pictures of the last second, and the most a second has had.
++    second: VecDeque<usize>,
++    most: usize,
++}
++
++impl Busiest {
++    pub fn add(&mut self, bytes: usize, rate: FrameRate) {
++        self.second.push_back(bytes);
++        if self.second.len() as f64 > rate.as_f64().ceil() {
++            self.second.pop_front();
++        }
++        self.most = self.most.max(self.second.iter().sum());
++    }
++
++    /// Raise the level in `entry`, of a stream of `size` pictures, to one that holds the busiest second.
++    pub fn raise_level(&self, entry: &mut SampleEntry, size: (u32, u32), rate: FrameRate) {
++        let kbps = u32::try_from(self.most / 125 + 1).unwrap_or(u32::MAX);
++        match &mut entry.codec {
++            CodecConfig::Avc(c) => {
++                let profile = match c.profile {
++                    100 => H264Profile::High,
++                    110 => H264Profile::High10,
++                    _ => H264Profile::Main,
++                };
++                c.level = c.level.max(h264_level(size, rate, kbps, profile.peak_factor()));
++                c.sps.iter_mut().filter_map(|sps| sps.get_mut(3)).for_each(|level| *level = c.level);
++            }
++            CodecConfig::Hevc(c) => raise_hevc(c, size, (rate.num as u32, rate.den as u32), kbps),
++            // AV1 would need its sequence header rewritten in every key picture
++            _ => {}
++        }
++    }
++}
++
++/// `general_level_idc` for a level × 10 (4.1 is 41): HEVC levels are numbered `level × 30`.
++/// `None` for a number that is not an HEVC level.
++pub fn level_code(level_x10: u8) -> Option<u8> {
++    matches!(level_x10, 10 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62).then(|| level_x10.saturating_mul(3))
++}
++
++/// The lowest HEVC level (× 10) whose **Main tier** limits take `width × height` pictures at `fps`
++/// and a peak bitrate (and, with the one-second VBV buffer, a CPB) of `max_kbps` (H.265 Table A.8,
++/// Main / Main 10 profiles: `MaxLumaPs`, `MaxLumaSr`, `MaxBR`, and pictures no wider or taller than
++/// `sqrt(8 × MaxLumaPs)`). `None` when no Main tier level does (the encoder then chooses).
++pub fn main_tier_level(width: u32, height: u32, fps: (u32, u32), max_kbps: u32) -> Option<u8> {
++    lowest_level((width, height), fps, max_kbps, false, 0)
++}
++
++/// [`main_tier_level`] in either tier, from the level `least` up.
++fn lowest_level((width, height): (u32, u32), fps: (u32, u32), max_kbps: u32, high_tier: bool, least: u8) -> Option<u8> {
++    // (level × 10, MaxLumaPs, MaxLumaSr, MaxBR = MaxCPB in kbit/s of the Main and the High tier)
++    const LEVELS: [(u8, u64, u64, u64, u64); 13] = [
++        (10, 36_864, 552_960, 128, 0),
++        (20, 122_880, 3_686_400, 1_500, 0),
++        (21, 245_760, 7_372_800, 3_000, 0),
++        (30, 552_960, 16_588_800, 6_000, 0),
++        (31, 983_040, 33_177_600, 10_000, 0),
++        (40, 2_228_224, 66_846_720, 12_000, 30_000),
++        (41, 2_228_224, 133_693_440, 20_000, 50_000),
++        (50, 8_912_896, 267_386_880, 25_000, 100_000),
++        (51, 8_912_896, 534_773_760, 40_000, 160_000),
++        (52, 8_912_896, 1_069_547_520, 60_000, 240_000),
++        (60, 35_651_584, 1_069_547_520, 60_000, 240_000),
++        (61, 35_651_584, 2_139_095_040, 120_000, 480_000),
++        (62, 35_651_584, 4_278_190_080, 240_000, 800_000),
++    ];
++    if fps.1 == 0 {
++        return None;
++    }
++    let ps = u64::from(width).checked_mul(u64::from(height))?;
++    // luma samples per second, rounded up
++    let sr = ps.checked_mul(u64::from(fps.0))?.div_ceil(u64::from(fps.1));
++    let side = u64::from(width.max(height));
++    LEVELS
++        .iter()
++        .find(|(level, max_ps, max_sr, main, high)| {
++            let max_br = if high_tier { *high } else { *main };
++            // side² ≤ 8 × MaxLumaPs: the dimension limit without a square root
++            *level >= least && ps <= *max_ps && sr <= *max_sr && u64::from(max_kbps) <= max_br && side.saturating_mul(side) <= max_ps.saturating_mul(8)
++        })
++        .map(|(l, ..)| *l)
++}
++
++/// Raise the level that `config` states where its stream of `size` pictures takes `kbps` in its busiest second and
++/// the level holds less: to the lowest one that does, in the Main tier, which more decoders take, unless that is
++/// beyond 5.2 and the High tier has a lower one. What no level holds is left as it is.
++pub fn raise_hevc(config: &mut HevcConfig, size: (u32, u32), fps: (u32, u32), kbps: u32) {
++    let stated = config.general_level_idc / 3;
++    let lowest = |high| lowest_level(size, fps, kbps, high, stated);
++    if lowest(config.general_tier_flag) == Some(stated) {
++        return;
++    }
++    let (high, level) = match (lowest(false), lowest(true)) {
++        (Some(main), Some(high)) if main > 52 && high < main => (true, high),
++        (Some(main), _) => (false, main),
++        (None, Some(high)) => (true, high),
++        (None, None) => return,
++    };
++    let Some(code) = level_code(level) else { return };
++    (config.general_tier_flag, config.general_level_idc) = (high, code);
++    // the VPS has two bytes more than the SPS before the record
++    for (kind, start) in [(32, 4), (33, PTL_START)] {
++        for nal in config.arrays.iter_mut().filter(|a| a.nal_type == kind).flat_map(|a| &mut a.nalus) {
++            if let Some(tier) = rbsp_byte(nal, start) {
++                *tier = (*tier & !0x20) | (u8::from(high) << 5);
++            }
++            if let Some(idc) = rbsp_byte(nal, start + PTL_LEN - 1) {
++                *idc = code;
++            }
++        }
++    }
++}
++
++/// Byte `at` of the RBSP of a NAL unit with a header of two bytes, past the emulation prevention bytes before it.
++/// Neither the tier nor the level follows two zeros, so that a change of them asks for no such byte.
++fn rbsp_byte(nal: &mut [u8], at: usize) -> Option<&mut u8> {
++    let mut zeros = 0;
++    let mut kept = 0..=at;
++    nal.get_mut(2..)?.iter_mut().find(|byte| {
++        let prevention = zeros >= 2 && **byte == 3;
++        zeros = if **byte == 0 { zeros + 1 } else { 0 };
++        !prevention && kept.next() == Some(at)
++    })
++}
++
++/// Bytes of the SPS RBSP before the general profile / tier / level record: `sps_video_parameter_set_id`,
++/// `sps_max_sub_layers_minus1` and `sps_temporal_id_nesting_flag` share the first one.
++pub const PTL_START: usize = 1;
++/// General profile space / tier / profile (1 byte), compatibility flags (4), constraint flags (6), level (1).
++pub const PTL_LEN: usize = 12;
+diff --git a/crates/export/src/lib.rs b/crates/export/src/lib.rs
+index f74f55b..4a96bfd 100644
+--- a/crates/export/src/lib.rs
++++ b/crates/export/src/lib.rs
+@@ -20,6 +20,7 @@ use std::io::Write;
+ mod aac_out;
+ mod audio_out;
+ mod job;
++pub mod level;
+ mod mix_store;
+ mod mkv_out;
+ mod mp3_out;
+diff --git a/crates/export/tests/ffmpeg.rs b/crates/export/tests/ffmpeg.rs
+index da8ecb7..9212fae 100644
+--- a/crates/export/tests/ffmpeg.rs
++++ b/crates/export/tests/ffmpeg.rs
+@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+ 
+ use filmcraft_color::ColorInfo;
++use filmcraft_export::level::main_tier_level;
+ use filmcraft_export::{
+     BitrateMode, EncodedPacket, EncoderFrame, ExportError, ExportSettings, Exporter, Format, H264Profile, MISSING, Multiplexer, MxfVideo, NO_ENCODER, Progress,
+-    Report, Result, Step, VideoEncoder, available, export, register_encoder, register_format_probe, set_ffmpeg, unavailable_reason,
++    Report, Result, Step, VideoEncoder, available, export, h264_level, register_encoder, register_format_probe, set_ffmpeg, unavailable_reason,
+ };
+ use filmcraft_frame::{AudioBuffer, Chroma, PixelData, VideoFrame};
+ use filmcraft_isobmff::{AvcConfig, SampleEntry};
+@@ -315,7 +316,7 @@ fn unusual_frame_rates_go_on() {
+     }
+ }
+ 
+-/// The best quality there is to choose is one that every profile has.
++/// The best quality there is to choose is one that every profile has, and the level says how much that takes.
+ #[test]
+ fn the_best_quality_goes() {
+     let _alone = alone();
+@@ -324,9 +325,19 @@ fn the_best_quality_goes() {
+     for bitrate_mode in [BitrateMode::Crf, BitrateMode::Cqp] {
+         for (format, h264_profile) in [(Format::H264, H264Profile::High), (Format::H264, H264Profile::High10), (Format::Hevc, H264Profile::High)] {
+             let path = dir.path("a.mp4");
+-            let range = Some(TimeRange::new(Tick::ZERO, RATE.tick_of(5)));
+-            run(&ExportSettings { path: path.clone(), format, h264_profile, bitrate_mode, qp: Some(0), range, ..Default::default() });
+-            assert_eq!(probe(&ffprobe, &path, "v", "nb_read_frames"), "5", "{format:?} {h264_profile:?} {bitrate_mode:?}");
++            // a second of grain
++            let range = Some(TimeRange::new(RATE.tick_of(FRAMES / 2), RATE.tick_of(30)));
++            run(&ExportSettings { path: path.clone(), format, h264_profile, bitrate_mode, qp: Some(0), range, include_audio: false, ..Default::default() });
++            assert_eq!(probe(&ffprobe, &path, "v", "nb_read_frames"), "30", "{format:?} {h264_profile:?} {bitrate_mode:?}");
++            let level: u32 = probe(&ffprobe, &path, "v", "level").parse().unwrap();
++            let kbps = (std::fs::metadata(&path).unwrap().len() / 125) as u32;
++            let least = |kbps| match format {
++                Format::Hevc => u32::from(main_tier_level(W, H, (30, 1), kbps).unwrap()) * 3,
++                _ => u32::from(h264_level((W, H), RATE, kbps, h264_profile.peak_factor())),
++            };
++            println!("{format:?} {h264_profile:?} {bitrate_mode:?}: {kbps} kbit/s, level {level}, that of the size {}", least(0));
++            // neither less than it takes nor more
++            assert!((least(kbps - kbps / 20)..=least(kbps + kbps / 20)).contains(&level) && level > least(0));
+         }
+     }
+ }
+diff --git a/crates/platform/src/nvenc/hevc.rs b/crates/platform/src/nvenc/hevc.rs
+index ca26a27..be0b3da 100644
+--- a/crates/platform/src/nvenc/hevc.rs
++++ b/crates/platform/src/nvenc/hevc.rs
+@@ -12,108 +12,13 @@
+ //! (the `hvc1` sample entry).
+ 
+ use filmcraft_bitstream::unescape_rbsp;
++use filmcraft_export::level::{PTL_LEN, PTL_START};
++pub use filmcraft_export::level::{level_code, main_tier_level};
+ use filmcraft_isobmff::{HevcConfig, HevcNalArray};
+ use filmcraft_stream_headers::hevc::params::Sps;
+ 
+ use super::{Codec, nal_type};
+ 
+-/// `NV_ENC_LEVEL_HEVC_*` for a level × 10 (4.1 is 41): HEVC levels are numbered `level × 30`.
+-/// `None` for a number that is not an HEVC level.
+-pub fn level_code(level_x10: u8) -> Option<u8> {
+-    matches!(level_x10, 10 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62).then(|| level_x10.saturating_mul(3))
+-}
+-
+-/// The lowest HEVC level (× 10) whose **Main tier** limits take `width × height` pictures at `fps`
+-/// and a peak bitrate (and, with the one-second VBV buffer, a CPB) of `max_kbps` (H.265 Table A.8,
+-/// Main / Main 10 profiles: `MaxLumaPs`, `MaxLumaSr`, `MaxBR`, and pictures no wider or taller than
+-/// `sqrt(8 × MaxLumaPs)`). `None` when no Main tier level does (the encoder then chooses).
+-pub fn main_tier_level(width: u32, height: u32, fps: (u32, u32), max_kbps: u32) -> Option<u8> {
+-    lowest_level((width, height), fps, max_kbps, false, 0)
+-}
+-
+-/// [`main_tier_level`] in either tier, from the level `least` up.
+-fn lowest_level((width, height): (u32, u32), fps: (u32, u32), max_kbps: u32, high_tier: bool, least: u8) -> Option<u8> {
+-    // (level × 10, MaxLumaPs, MaxLumaSr, MaxBR = MaxCPB in kbit/s of the Main and the High tier)
+-    const LEVELS: [(u8, u64, u64, u64, u64); 13] = [
+-        (10, 36_864, 552_960, 128, 0),
+-        (20, 122_880, 3_686_400, 1_500, 0),
+-        (21, 245_760, 7_372_800, 3_000, 0),
+-        (30, 552_960, 16_588_800, 6_000, 0),
+-        (31, 983_040, 33_177_600, 10_000, 0),
+-        (40, 2_228_224, 66_846_720, 12_000, 30_000),
+-        (41, 2_228_224, 133_693_440, 20_000, 50_000),
+-        (50, 8_912_896, 267_386_880, 25_000, 100_000),
+-        (51, 8_912_896, 534_773_760, 40_000, 160_000),
+-        (52, 8_912_896, 1_069_547_520, 60_000, 240_000),
+-        (60, 35_651_584, 1_069_547_520, 60_000, 240_000),
+-        (61, 35_651_584, 2_139_095_040, 120_000, 480_000),
+-        (62, 35_651_584, 4_278_190_080, 240_000, 800_000),
+-    ];
+-    if fps.1 == 0 {
+-        return None;
+-    }
+-    let ps = u64::from(width).checked_mul(u64::from(height))?;
+-    // luma samples per second, rounded up
+-    let sr = ps.checked_mul(u64::from(fps.0))?.div_ceil(u64::from(fps.1));
+-    let side = u64::from(width.max(height));
+-    LEVELS
+-        .iter()
+-        .find(|(level, max_ps, max_sr, main, high)| {
+-            let max_br = if high_tier { *high } else { *main };
+-            // side² ≤ 8 × MaxLumaPs: the dimension limit without a square root
+-            *level >= least && ps <= *max_ps && sr <= *max_sr && u64::from(max_kbps) <= max_br && side.saturating_mul(side) <= max_ps.saturating_mul(8)
+-        })
+-        .map(|(l, ..)| *l)
+-}
+-
+-/// Raise the level that `config` states where its stream of `size` pictures takes `kbps` in its busiest second and
+-/// the level holds less: to the lowest one that does, in the Main tier, which more decoders take, unless that is
+-/// beyond 5.2 and the High tier has a lower one. What no level holds is left as it is.
+-pub fn raise_level(config: &mut HevcConfig, size: (u32, u32), fps: (u32, u32), kbps: u32) {
+-    let stated = config.general_level_idc / 3;
+-    let lowest = |high| lowest_level(size, fps, kbps, high, stated);
+-    if lowest(config.general_tier_flag) == Some(stated) {
+-        return;
+-    }
+-    let (high, level) = match (lowest(false), lowest(true)) {
+-        (Some(main), Some(high)) if main > 52 && high < main => (true, high),
+-        (Some(main), _) => (false, main),
+-        (None, Some(high)) => (true, high),
+-        (None, None) => return,
+-    };
+-    let Some(code) = level_code(level) else { return };
+-    (config.general_tier_flag, config.general_level_idc) = (high, code);
+-    // the VPS has two bytes more than the SPS before the record
+-    for (kind, start) in [(32, 4), (33, PTL_START)] {
+-        for nal in config.arrays.iter_mut().filter(|a| a.nal_type == kind).flat_map(|a| &mut a.nalus) {
+-            if let Some(tier) = rbsp_byte(nal, start) {
+-                *tier = (*tier & !0x20) | (u8::from(high) << 5);
+-            }
+-            if let Some(idc) = rbsp_byte(nal, start + PTL_LEN - 1) {
+-                *idc = code;
+-            }
+-        }
+-    }
+-}
+-
+-/// Byte `at` of the RBSP of a NAL unit with a header of two bytes, past the emulation prevention bytes before it.
+-/// Neither the tier nor the level follows two zeros, so that a change of them asks for no such byte.
+-fn rbsp_byte(nal: &mut [u8], at: usize) -> Option<&mut u8> {
+-    let mut zeros = 0;
+-    let mut kept = 0..=at;
+-    nal.get_mut(2..)?.iter_mut().find(|byte| {
+-        let prevention = zeros >= 2 && **byte == 3;
+-        zeros = if **byte == 0 { zeros + 1 } else { 0 };
+-        !prevention && kept.next() == Some(at)
+-    })
+-}
+-
+-/// Bytes of the SPS RBSP before the general profile / tier / level record: `sps_video_parameter_set_id`,
+-/// `sps_max_sub_layers_minus1` and `sps_temporal_id_nesting_flag` share the first one.
+-const PTL_START: usize = 1;
+-/// General profile space / tier / profile (1 byte), compatibility flags (4), constraint flags (6), level (1).
+-const PTL_LEN: usize = 12;
+-
+ /// The `hvcC` record of a stream of `size` pictures (width, height) whose parameter sets are `vps`,
+ /// `sps` and `pps` (NAL units with their headers, without start codes or length prefixes). An error
+ /// says why the stream is not the one that was asked for: `bit_depth` 8 is HEVC Main (profile 1),
+@@ -185,6 +90,8 @@ pub fn hevc_config(vps: &[u8], sps: &[u8], pps: &[u8], size: (u32, u32), bit_dep
+ 
+ #[cfg(test)]
+ mod tests {
++    use filmcraft_export::level::raise_hevc;
++
+     use super::*;
+ 
+     // The parameter sets NVENC wrote for a 1280x720, 24 fps, B-frame HEVC Main stream (RTX 5060, driver
+@@ -257,7 +164,7 @@ mod tests {
+                 (900_000, (high, level)),
+             ] {
+                 let mut raised = stated.clone();
+-                raise_level(&mut raised, (1280, 720), (24, 1), kbps);
++                raise_hevc(&mut raised, (1280, 720), (24, 1), kbps);
+                 assert_eq!((raised.general_tier_flag, raised.general_level_idc / 3), want, "{kbps}");
+                 // the parameter sets say the same, and so does a record made from them
+                 let sets = [raised.vps()[0].to_vec(), raised.sps()[0].to_vec(), raised.pps()[0].to_vec()];
+diff --git a/crates/platform/src/qsv/export.rs b/crates/platform/src/qsv/export.rs
+index e38f584..5ff8165 100644
+--- a/crates/platform/src/qsv/export.rs
++++ b/crates/platform/src/qsv/export.rs
+@@ -4,12 +4,11 @@
+ //!
+ //! Both are registered with `filmcraft_export::register_encoder`.
+ 
+-use std::collections::VecDeque;
+-
++use filmcraft_export::level::Busiest;
+ use filmcraft_export::{
+-    BitrateMode, ColorSignal, EncodedPacket, EncoderFrame, ExportError, ExportSettings, FieldOrder, Format, H264Profile, Result, VideoEncoder, h264_level,
++    BitrateMode, ColorSignal, EncodedPacket, EncoderFrame, ExportError, ExportSettings, FieldOrder, Format, H264Profile, Result, VideoEncoder,
+ };
+-use filmcraft_isobmff::{AvcConfig, CodecConfig, SampleEntry};
++use filmcraft_isobmff::{AvcConfig, SampleEntry};
+ use filmcraft_time::FrameRate;
+ 
+ use super::session::{Codec, Config, MfSource, Packet, Profile, QsvSession};
+@@ -32,24 +31,7 @@ struct QsvEncoder {
+     u16: Vec<u16>,
+     v16: Vec<u16>,
+     sample_entry: Option<SampleEntry>,
+-    /// Bytes of the pictures of the last second, and the most a second has had.
+-    second: VecDeque<usize>,
+-    busiest: usize,
+-}
+-
+-/// Raise the level in `entry` to one that holds `kbps`, what the stream takes in its busiest second. These encoders
+-/// choose it from the size alone: a quality, or noise, takes more than that level allows, and strict players refuse the file.
+-fn raise_level(entry: &mut SampleEntry, (w, h): (u32, u32), rate: FrameRate, kbps: u32) {
+-    match &mut entry.codec {
+-        CodecConfig::Avc(c) => {
+-            let factor = if c.profile == 100 { H264Profile::High } else { H264Profile::Main }.peak_factor();
+-            c.level = c.level.max(h264_level((w, h), rate, kbps, factor));
+-            c.sps.iter_mut().filter_map(|sps| sps.get_mut(3)).for_each(|level| *level = c.level);
+-        }
+-        CodecConfig::Hevc(c) => crate::nvenc::hevc::raise_level(c, (w, h), (rate.num as u32, rate.den as u32), kbps),
+-        // AV1 would need its sequence header rewritten in every key picture
+-        _ => {}
+-    }
++    busiest: Busiest,
+ }
+ 
+ impl QsvEncoder {
+@@ -70,8 +52,7 @@ impl QsvEncoder {
+             u16: Vec::new(),
+             v16: Vec::new(),
+             sample_entry: None,
+-            second: VecDeque::new(),
+-            busiest: 0,
++            busiest: Busiest::default(),
+         }
+     }
+ 
+@@ -95,11 +76,7 @@ impl QsvEncoder {
+                     .map_err(|e| ExportError::Encode(format!("{name} HEVC Annex B conversion failed: {e}")))?,
+                 Codec::Av1 => p.data,
+             };
+-            self.second.push_back(data.len());
+-            if self.second.len() as f64 > self.rate.as_f64().ceil() {
+-                self.second.pop_front();
+-            }
+-            self.busiest = self.busiest.max(self.second.iter().sum());
++            self.busiest.add(data.len(), self.rate);
+             out.push(EncodedPacket { data, key: p.key, duration, composition_offset: comp_offset });
+         }
+         Ok(out)
+@@ -282,7 +259,7 @@ impl VideoEncoder for QsvEncoder {
+         let Some(entry) = &mut self.sample_entry else {
+             return Err(ExportError::Encode(format!("{} produced no codec sequence header before end of stream", self.source.name())));
+         };
+-        raise_level(entry, (self.w, self.h), self.rate, u32::try_from(self.busiest / 125 + 1).unwrap_or(u32::MAX));
++        self.busiest.raise_level(entry, (self.w, self.h), self.rate);
+         Ok(out)
+     }
+ 
