@@ -9,6 +9,7 @@ import wordvisor from "@/shots/wordvisor.webp";
 const HALF = "h-[230px] w-full max-w-none object-cover object-left-top sm:h-auto";
 const HALF_SIZES = "(min-width: 1024px) 700px, 100vw";
 
+/** Hidden for now: not rendered until the editors have been tried in real use. To show it, add <Editors /> after <Tools /> in app/page.tsx and a Nav link. */
 export function Editors() {
   return (
     <Section id="editors">
