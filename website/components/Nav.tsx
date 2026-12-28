@@ -6,7 +6,6 @@ const LINKS = [
   { href: "#git", label: "Git" },
   { href: "#remote", label: "Remote" },
   { href: "#tools", label: "Tools" },
-  { href: "#editors", label: "Editors" },
 ];
 
 export function Nav() {
