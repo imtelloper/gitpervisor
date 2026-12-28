@@ -24,6 +24,8 @@ export const metadata: Metadata = {
     "Codex",
     "remote desktop",
     "SSH client",
+    "video editor",
+    "PDF editor",
     "developer tools",
     "open source",
     "Tauri",
