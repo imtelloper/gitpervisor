@@ -394,3 +394,13 @@ CREATE TABLE turn_fact (turn_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT 
 로컬 llama-server(Qwen3-8B · Gemma 4 12B)로는 재지 않았다 — 실기 당시 커밋 여유가 14GB 라 미뤘다. 이 PC 한 달치(약 1,900턴)는 LAN 서버로
 약 1시간 10분이다.
 
+
+**다음에 직접 써 보며 다듬을 것**(2026-12-23 사용자: "다음에 이 기능 직접 사용해보고 테스트하고 개발할 때 참고하게"):
+- **분석 전용 공급자** — 지금은 LLM 공급자 설정이 하나뿐이라, LAN 서버를 쓰려고 외부 모드로 바꾸면 요약 · 번역 · 리포트도 그 서버로 간다.
+  분석만 LAN 서버로 보내고 나머지는 로컬 모델에 두는 설정을 제안해 뒀다(미구현). 넣는다면 `session_analysis_*` 설정 몇 개(주소 · 모델 · 키) +
+  `llm_background_json` 이 `ensure_server` 대신 그 주소로 `background_json_request` 를 부르는 정도다. 서버 주소 · 키는 공개 저장소에 적지 않는다.
+- **사소한 턴의 사실** — 보정 뒤에도 하나씩 나온다. 실제로 쌓인 `session_facts` 를 훑어 잡음이면 프롬프트를 더 조이고
+  `SESSION_ANALYSIS_VERSION` 을 올린다.
+- **로컬 llama-server 로 실측** — 여유 메모리가 20GB 넘을 때 `session_analysis_real_machine`(`GPV_SESSION_ANALYSIS_MODEL`)으로 속도 · 품질을 잰다.
+- **화면 확인** — 설정 › AI › 세션 검색의 켜기 · 진행 줄, 세션 기록 창의 ★배지 · "뽑은 사실"은 dev 앱에서 아직 눈으로 보지 않았다.
+- **e2e 67 · 80** — AI 하위 탭 구조(42bfd1b)에 맞춰 고치기만 했다. 다음 회차에 돌려 본다.
