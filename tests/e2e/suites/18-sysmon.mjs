@@ -251,6 +251,27 @@ export async function run({ cdp, report: r }) {
         `${Array.isArray(ls) ? ls.join(",") : String(ls)}${added.length ? ` · 새로 생김: ${added.join(",")}` : ""}`,
       );
 
+      // 최소화해 둔 창도 제목줄 지표를 누르면 나타나야 한다 — 포커스만 주면 최소화된 창에는 아무 일도 일어나지 않는다.
+      const sysmonWin = (expr) =>
+        cdp.eval(
+          `(async()=>{ const m=await import(${JSON.stringify(WIN_API)}); const w=(await m.getAllWebviewWindows()).find((w)=>w.label===${JSON.stringify(label)}); return ${expr}; })()`,
+        );
+      const untilMinimized = async (want) => {
+        for (let i = 0; i < 30; i++) {
+          if ((await sysmonWin("await w.isMinimized()")) === want) return true;
+          await sleep(100);
+        }
+        return false;
+      };
+      await sysmonWin("await w.minimize()");
+      const wentDown = await untilMinimized(true);
+      await cdp.eval(`document.querySelector('[data-gpv="sysmon-metrics"] button').click()`);
+      r.check(
+        "제목줄 지표: 최소화해 둔 리소스 모니터가 다시 나타난다",
+        wentDown && (await untilMinimized(false)),
+        `최소화됨=${wentDown}`,
+      );
+
       await servicesSelectionBlock(cdp, r);
       await schedulerTabBlock(cdp, r);
 

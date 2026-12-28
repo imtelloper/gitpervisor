@@ -293,7 +293,13 @@ pub(crate) fn is_e2e_shard_instance() -> bool {
 /// `force_window_active`). 사용자가 설치본에서 타이핑하는 중에 샤드 앱들이 그러면 입력이 테스트
 /// 창으로 새고 Alt 가 섞인다. 스위트는 CDP 로 입력하므로 창 활성화가 필요 없고, 웹뷰 포커스는 러너가
 /// 전경을 안 뺏는 MoveFocus 로 되돌린다(`tests/e2e/run.mjs` restoreMainWebviewFocus).
+///
+/// 최소화된 창은 먼저 되살린다 — tao 의 `set_focus` 는 최소화된 창이면 세 OS 모두 조용히 아무 일도 하지 않는다. 작업 표시줄로
+/// 내려 둔 리소스 모니터는 제목줄 지표를 눌러도 나타나지 않아 버튼이 고장 난 것처럼 보였다(2026-12-28 사용자 보고).
 pub(crate) fn focus_window<R: tauri::Runtime>(win: &tauri::WebviewWindow<R>) {
+    if let Err(e) = win.unminimize() {
+        log::warn!("[window] {} 최소화 해제 실패: {e}", win.label());
+    }
     if !is_e2e_shard_instance() {
         let _ = win.set_focus();
     }
