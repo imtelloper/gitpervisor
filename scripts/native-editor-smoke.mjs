@@ -5,7 +5,7 @@
 //
 // 앱의 자동화 통로(--control, 127.0.0.1)로 몬다. 견본은 여기서 만든다(macOS 의 HEIC 는 그 Mac 의 sips 가 만든다).
 // Linux 는 화면이 없으면 xvfb-run(X11) 이나 scripts/wayland-headless.sh(Wayland) 아래에서 부른다.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
@@ -176,8 +176,10 @@ async function connect() {
   throw new Error(`no window answered in 180 s: ${why}`);
 }
 
-/** 요청 하나를 보내고 result 를 돌려준다. 앱이 거절하면 던진다. */
-function call(method, params = {}, seconds = 90) {
+/** 요청 하나를 보내고 result 를 돌려준다. 앱이 거절하면 던진다. Windows 의 Figvisor 는 5초 동안 조용한 연결을 끊는다(업스트림의
+ *  control_server.rs 가 첫 요청 뒤 늘린 시간 제한이 복제한 소켓에는 걸리지 않는다). 그때는 다시 붙는다. */
+async function call(method, params = {}, seconds = 90) {
+  if (socket.destroyed) await connect();
   const id = (nextId += 1);
   return new Promise((done, fail) => {
     const timer = setTimeout(() => fail(new Error(`${method}: no answer in ${seconds} s`)), seconds * 1000);
@@ -229,6 +231,10 @@ function copyFiles(paths) {
     const urls = paths.map((path) => `$.NSURL.fileURLWithPath(${JSON.stringify(path)})`).join(", ");
     const script = `ObjC.import("AppKit"); const pb = $.NSPasteboard.generalPasteboard; pb.clearContents; pb.writeObjects($([${urls}]));`;
     execFileSync("osascript", ["-l", "JavaScript", "-e", script], { stdio: "inherit" });
+    // 앱이 못 붙였을 때 클립보드 탓인지 가리려고, 다른 프로세스에서 본 것을 남긴다.
+    const look = `ObjC.import("AppKit"); const items = $.NSPasteboard.generalPasteboard.pasteboardItems.js;
+      items.map((item) => ObjC.deepUnwrap(item.types).join(" ") + " = " + ObjC.unwrap(item.stringForType("public.file-url"))).join("\\n");`;
+    say("clipboard", execFileSync("osascript", ["-l", "JavaScript", "-e", look], { encoding: "utf8" }).trim());
   } else {
     const input = paths.map((path) => `${pathToFileURL(path)}\r\n`).join("");
     // wl-copy 는 노틸러스처럼 같은 내용을 글로도 내놓고, xclip 은 파일 목록만 둔다.
@@ -406,6 +412,8 @@ try {
   if (ended !== null && ended !== "code 0") throw new Error(`the app ended with ${ended}`);
 } catch (error) {
   failure = error;
+  // 앱의 갈무리에는 운영체제가 띄운 창(권한 묻기 등)이 없다.
+  if (process.platform === "darwin") spawnSync("screencapture", ["-x", join(out, `${editor}-whole-screen.png`)]);
 }
 if (ended === null) app.kill("SIGKILL");
 for (let tries = 0; ended === null && tries < 20; tries += 1) await sleep(250);
