@@ -1,5 +1,5 @@
-// 로그온 화면 세션이 로그온한 사용자의 앱으로 넘어갈 때(`hostHandover`) 스스로 다시 붙을지(DOCS/remote-logon-screen-design.md §4.5 (1) 3 ·
-// §11 H3) — 순수 함수.
+// 로그온 화면 세션이 로그온한 사용자의 앱으로 넘어갈 때(`hostHandover`), 그리고 로그온 화면 서비스가 멈추며 세션을 끝낼 때
+// (`hostShutdown` — 원격 PC 가 꺼지거나 다시 시작한다) 스스로 다시 붙을지(DOCS/remote-logon-screen-design.md §4.5 (1) 3 · (2) · §11 H3) — 순수 함수.
 //
 // "같은 주소로만"은 여기서 따로 재지 않는다: 다시 걸기는 같은 탭에서만 하고, 탭은 Rust 쪽에서 호스트 키(`ViewerTab.host_id`)에 묶여
 // 있어 다른 호스트로 갈 길이 없다. 인계 공백(서비스 net 이 Bye 를 보내고 사용자 net 이 뜨기까지)에는 아무도 그 키로 받지 않아
@@ -17,6 +17,22 @@ export const REMOTE_VIEWER_HANDOVER_INTERVALS_MS = [500, 1_000, 1_000, 2_000, 4_
 /** 인계로 끊긴 때부터 이만큼 지난 뒤에는 새 시도를 시작하지 않는다 — 서비스의 인계 대기 기한(120초)과 같다. */
 export const REMOTE_VIEWER_HANDOVER_LIMIT_MS = 120_000;
 
+/** 이 묶음이 무엇을 기다리는가 — 문구만 가른다(간격 · 기한 · 짧은 다이얼은 같다). */
+export type RemoteViewerHandoverFollow = "userApp" | "hostRestart";
+
+/**
+ * 끊긴 세션이 스스로 따라갈 끝인가. `logonScreen` = 끊긴 세션이 로그온 화면 세션이었다(`RemoteViewerLinkView` 의 disconnected.logonScreen).
+ * `hostShutdown` 은 로그온 화면 세션일 때만 따라간다 — 그 세션에 이 사유를 보내는 것은 멈추는 서비스뿐이고(시스템 종료 · 다시 시작 ·
+ * 업데이트), 켜지면 같은 키로 다시 받는다. 사용자 앱의 `hostShutdown`(앱을 껐다 · 서비스 없는 PC 의 로그오프)은 받을 쪽이 다시 서지 않는다.
+ * 0.96.7 VM: 다시 시작 2회 중 1회, 뷰어가 끝나는 서비스 세션에 붙어 있다가 이 Bye 를 받고 [다시 접속]에서 멈췄다.
+ */
+export function remoteViewerHandoverFollowOf(reason: RemoteViewerEndReason, logonScreen: boolean): RemoteViewerHandoverFollow | null {
+  if (reason.kind !== "bye") return null;
+  if (reason.reason === "hostHandover") return "userApp";
+  if (reason.reason === "hostShutdown" && logonScreen) return "hostRestart";
+  return null;
+}
+
 export type RemoteViewerHandoverReconnectPlan =
   /** 인계로 끊긴 것이 아니다 — 바로 접속 재접속(`remote-viewer-reconnect.ts`)이나 [다시 접속] 버튼에 맡긴다. */
   | { kind: "none" }
@@ -31,9 +47,9 @@ function remoteViewerHandoverGapReason(reason: RemoteViewerEndReason): boolean {
       return true;
     case "denied":
       return reason.reason === "busy";
-    // 서비스가 인계 대기 중에 다시 선 세션을 또 인계로 끝냈다
+    // 서비스가 인계 대기 중에 다시 선 세션을 또 인계로 끝냈다 · 멈추는 서비스가 막 받은 접속을 `hostShutdown` 으로 끝냈다
     case "bye":
-      return reason.reason === "hostHandover";
+      return reason.reason === "hostHandover" || reason.reason === "hostShutdown";
     // 원격 PC 를 다시 시작하면 멈추는 서비스 net 이 막 붙은 연결을 말없이 닫는다. 뷰어 net 은 그것을 "이 기기를 모름"으로 읽는다
     // (닫는 코드가 같다) — 방금까지 세션을 주던 호스트라 인계를 따라가는 중에는 공백으로 본다(0.96.4 VM: 여기서 멈췄다).
     // 정말 페어가 지워졌으면 기한(`REMOTE_VIEWER_HANDOVER_LIMIT_MS`)에서 멈춘다
@@ -56,15 +72,18 @@ function remoteViewerHandoverGapReason(reason: RemoteViewerEndReason): boolean {
 
 /**
  * `attempts` = 이 인계로 이미 다시 건 횟수(인계 Bye 를 막 받았으면 0). `sinceHandoverMs` = 인계 Bye 를 받은 때부터 지난 시간.
+ * `logonScreen` = 끊긴 세션이 로그온 화면 세션이었다 — 묶음을 시작할지 정할 때만 본다(`remoteViewerHandoverFollowOf`).
  * 간격은 `REMOTE_VIEWER_HANDOVER_INTERVALS_MS` 차례, 그 뒤로 마지막 값.
+ * 다시 시작을 따라가는 묶음도 기한이 같다 — VM 의 다시 시작은 11 ~ 57초였고(0.96.8) 실제 PC 는 재지 않았다. 2분을 넘기면 [다시 접속] 버튼이다.
  */
 export function planRemoteViewerHandoverReconnect(input: {
   reason: RemoteViewerEndReason;
+  logonScreen: boolean;
   attempts: number;
   sinceHandoverMs: number;
 }): RemoteViewerHandoverReconnectPlan {
   if (input.attempts === 0) {
-    if (input.reason.kind !== "bye" || input.reason.reason !== "hostHandover") return { kind: "none" };
+    if (remoteViewerHandoverFollowOf(input.reason, input.logonScreen) === null) return { kind: "none" };
   } else if (!remoteViewerHandoverGapReason(input.reason)) {
     return { kind: "giveUp" };
   }

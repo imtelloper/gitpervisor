@@ -1154,7 +1154,8 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
 {
   const handover = await load("remote-viewer-handover-reconnect.ts");
   const session = await load("remote-viewer-session.ts");
-  const plan = (reason, attempts = 0, sinceHandoverMs = 0) => handover.planRemoteViewerHandoverReconnect({ reason, attempts, sinceHandoverMs });
+  const plan = (reason, attempts = 0, sinceHandoverMs = 0, logonScreen = false) =>
+    handover.planRemoteViewerHandoverReconnect({ reason, logonScreen, attempts, sinceHandoverMs });
   const bye = (reason) => ({ kind: "bye", reason });
   const denied = (reason) => ({ kind: "denied", reason });
   const lost = { kind: "connectionLost" };
@@ -1182,6 +1183,7 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     [bye("consoleUserChanged"), 1, 1_000, "giveUp"],
     [bye("hostStopped"), 1, 1_000, "giveUp"],
     [bye("connectionLost"), 1, 1_000, "giveUp"],
+    [bye("hostDisabled"), 1, 1_000, "giveUp"],
     // 멈추는 서비스 net 은 말없이 닫는다 — 뷰어 net 은 그것을 "이 기기를 모름"과 가르지 못한다(0.96.4 VM: 다시 시작)
     [{ kind: "unknownToHost" }, 1, 1_000, "retry 1000"],
     [{ kind: "unknownToHost" }, 0, 0, "none"],
@@ -1192,6 +1194,7 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     [bye("consoleUserChanged"), 0, 0, "none"],
     [bye("unknown"), 0, 0, "none"],
     [bye("hostStopped"), 0, 0, "none"],
+    [bye("hostShutdown"), 0, 0, "none"],
     [lost, 0, 0, "none"],
     [denied("busy"), 0, 0, "none"],
     [denied("rejected"), 0, 0, "none"],
@@ -1199,6 +1202,46 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
   for (const [reason, attempts, since, want] of table) {
     const got = show(plan(reason, attempts, since));
     check(`${session.remoteViewerEndReasonCode(reason)} · ${attempts}회 · ${since}ms → ${want}`, got === want, got);
+  }
+
+  // 원격 PC 다시 시작 — 로그온 화면 세션을 서비스가 `hostShutdown` 으로 끝내면 따라간다(§4.5 (2). 0.96.7 VM: 여기서 [다시 접속]에 멈췄다)
+  const onLogonScreen = [
+    [bye("hostShutdown"), "retry 500", "hostRestart"],
+    [bye("hostHandover"), "retry 500", "userApp"],
+    // 로그온 화면 세션이어도 그 밖의 끝은 이 정책의 몫이 아니다
+    [bye("hostDisabled"), "none", null],
+    [bye("consoleUserChanged"), "none", null],
+    [bye("captureFailed"), "none", null],
+    [bye("viewerLeft"), "none", null],
+    [lost, "none", null],
+    [{ kind: "stopped" }, "none", null],
+  ];
+  for (const [reason, want, follow] of onLogonScreen) {
+    const got = show(plan(reason, 0, 0, true));
+    const gotFollow = handover.remoteViewerHandoverFollowOf(reason, true);
+    check(`로그온 화면 세션 · ${session.remoteViewerEndReasonCode(reason)} → ${want} · ${follow}`, got === want && gotFollow === follow, `${got} · ${gotFollow}`);
+  }
+  check(
+    "사용자 앱 세션의 hostShutdown(앱을 껐다 · 서비스 없는 로그오프)은 따라가지 않는다",
+    plan(bye("hostShutdown"), 0, 0, false).kind === "none" && handover.remoteViewerHandoverFollowOf(bye("hostShutdown"), false) === null,
+  );
+  check("사용자 앱 세션의 hostHandover 는 그대로 따라간다", handover.remoteViewerHandoverFollowOf(bye("hostHandover"), false) === "userApp");
+  check("따라가는 중에 받은 hostShutdown(멈추는 서비스가 막 받은 접속을 끝냈다)은 공백이다", show(plan(bye("hostShutdown"), 1, 1_000)) === "retry 1000");
+  check("따라가는 중의 판정은 로그온 화면 여부를 보지 않는다", show(plan(lost, 2, 1_500, true)) === show(plan(lost, 2, 1_500, false)));
+  check("다시 시작을 따라가는 묶음도 기한에서 멈춘다", plan(lost, 9, limit, true).kind === "giveUp" && plan({ kind: "unknownToHost" }, 9, limit - 7_999, true).kind === "giveUp");
+  // 다시 시작 한 번의 흐름: Bye → (멈추는 서비스가 말없이 닫음) → (꺼져 있어 답 없음) … → 붙는다. 붙기 전까지 한 번도 멈추지 않는다
+  {
+    const during = [{ kind: "unknownToHost" }, lost, lost, denied("busy"), lost];
+    let attempts = 0;
+    let since = 0;
+    let p = plan(bye("hostShutdown"), 0, 0, true);
+    for (const reason of during) {
+      if (p.kind !== "retry") break;
+      since += p.retryInMs + 20_000; // 답 없는 시도는 뷰어 net 기한(20초)까지 버틴다
+      attempts += 1;
+      p = plan(reason, attempts, since);
+    }
+    check("다시 시작 흐름(말없이 닫힘 → 답 없음 ×2 → Busy → 답 없음)에서 계속 다시 건다", p.kind === "retry" && attempts === during.length, `${show(p)} · ${attempts}회 · ${since}ms`);
   }
   check("인계 기한은 서비스의 인계 대기와 같은 120초다", limit === 120_000);
   // 시도가 곧바로 끝나는(Busy) 최악에서 120초 안에 거는 횟수 — 원격 PC 상한에는 안 들어가도 시도마다 뷰어 net 기동 · 릴레이 접속이 든다
@@ -1219,8 +1262,8 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     const ipcSource = read("src/lib/ipc.ts");
     const command = read("src-tauri/src/commands/remote.rs");
     check(
-      "인계 묶음의 시도만 handover 로 접속한다",
-      /const handover = reconnectSeriesRef\.current\?\.handover === true;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover, videoCursor, screenCodec, h264Fallback, screenProfileRef\.current\)/.test(viewerSession),
+      "따라가는 묶음(인계 · 다시 시작)의 시도만 handover 로 접속한다",
+      /const handover = \(reconnectSeriesRef\.current\?\.follow \?\? null\) !== null;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover, videoCursor, screenCodec, h264Fallback, screenProfileRef\.current\)/.test(viewerSession),
     );
     check("ipc 래퍼가 handover 를 remote_viewer_connect 에 싣는다", /callMutating<void>\("remote_viewer_connect", \{ sessionId, onMessage, handover, videoCursor, screenCodec, h264Fallback, screenProfile \}\)/.test(ipcSource));
     // [화면] 고르기는 원격 PC 의 minor 만 본다(remoteScreenProfilesOffered) — 그것이 min(원격 PC, 이 PC) 와 같으려면 이 판의 와이어 minor 가 문턱 이상이어야 한다

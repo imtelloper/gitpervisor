@@ -43,7 +43,12 @@ import {
   type RemoteVideoStats,
   type RemoteViewerScale,
 } from "../../lib/remote-video-decoder";
-import { planRemoteViewerHandoverReconnect, type RemoteViewerHandoverReconnectPlan } from "../../lib/remote-viewer-handover-reconnect";
+import {
+  planRemoteViewerHandoverReconnect,
+  remoteViewerHandoverFollowOf,
+  type RemoteViewerHandoverFollow,
+  type RemoteViewerHandoverReconnectPlan,
+} from "../../lib/remote-viewer-handover-reconnect";
 import { isRemoteScreenCodecName, remoteScreenCodecAvailable } from "../../lib/screen-codec-client";
 import { planRemoteViewerReconnect, type RemoteViewerReconnectPlan } from "../../lib/remote-viewer-reconnect";
 import {
@@ -211,11 +216,12 @@ export function RemoteViewerSession({
   // 지운다 — 닫은 탭이 되살아나면 안 된다.
   const frozenCanvasRef = useRef<HTMLCanvasElement>(null);
   const autoApprovedRef = useRef(false);
-  // `handover` = 로그온 화면 세션의 인계(`remote-viewer-handover-reconnect.ts`)로 시작한 묶음 — 바로 접속 재접속과 정책 · 문구가 다르다.
-  const reconnectSeriesRef = useRef<{ attempts: number; firstDropAtMs: number; handover: boolean } | null>(null);
+  // `follow` = 로그온 화면 세션의 인계 · 원격 PC 다시 시작(`remote-viewer-handover-reconnect.ts`)을 따라가는 묶음 — 바로 접속 재접속(null)과
+  // 정책 · 문구가 다르다.
+  const reconnectSeriesRef = useRef<{ attempts: number; firstDropAtMs: number; follow: RemoteViewerHandoverFollow | null } | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
-  const [reconnect, setReconnect] = useState<{ attempt: number; retryAtMs: number; handover: boolean } | null>(null);
-  const [handoverGaveUp, setHandoverGaveUp] = useState(false);
+  const [reconnect, setReconnect] = useState<{ attempt: number; retryAtMs: number; follow: RemoteViewerHandoverFollow | null } | null>(null);
+  const [handoverGaveUp, setHandoverGaveUp] = useState<RemoteViewerHandoverFollow | null>(null);
   const [reconnectNowMs, setReconnectNowMs] = useState(0);
 
   const clearReconnectTimer = () => {
@@ -239,21 +245,26 @@ export function RemoteViewerSession({
       autoApprovedRef.current = link.autoApproved;
       reconnectSeriesRef.current = null;
       setReconnect(null);
-      setHandoverGaveUp(false);
+      setHandoverGaveUp(null);
       return;
     }
     if (link.phase !== "disconnected") return;
     const nowMs = performance.now();
     const previous = reconnectSeriesRef.current;
     const handoverPlan: RemoteViewerHandoverReconnectPlan =
-      previous === null || previous.handover
+      previous === null || previous.follow !== null
         ? planRemoteViewerHandoverReconnect({
             reason: link.reason,
+            logonScreen: link.logonScreen,
             attempts: previous?.attempts ?? 0,
             sinceHandoverMs: previous === null ? 0 : nowMs - previous.firstDropAtMs,
           })
         : { kind: "none" };
-    const series = previous ?? { attempts: 0, firstDropAtMs: nowMs, handover: handoverPlan.kind === "retry" };
+    const series = previous ?? {
+      attempts: 0,
+      firstDropAtMs: nowMs,
+      follow: handoverPlan.kind === "retry" ? remoteViewerHandoverFollowOf(link.reason, link.logonScreen) : null,
+    };
     const plan: RemoteViewerReconnectPlan =
       handoverPlan.kind === "none"
         ? planRemoteViewerReconnect({
@@ -265,7 +276,7 @@ export function RemoteViewerSession({
         : handoverPlan.kind === "retry"
           ? handoverPlan
           : { kind: "stop" };
-    setHandoverGaveUp(handoverPlan.kind === "giveUp");
+    setHandoverGaveUp(handoverPlan.kind === "giveUp" ? series.follow : null);
     if (plan.kind === "stop") {
       reconnectSeriesRef.current = null;
       setReconnect(null);
@@ -273,7 +284,7 @@ export function RemoteViewerSession({
     }
     if (series.attempts === 0) freezeLastFrame();
     reconnectSeriesRef.current = series;
-    setReconnect({ attempt: series.attempts + 1, retryAtMs: nowMs + plan.retryInMs, handover: series.handover });
+    setReconnect({ attempt: series.attempts + 1, retryAtMs: nowMs + plan.retryInMs, follow: series.follow });
     reconnectTimerRef.current = window.setTimeout(() => {
       reconnectTimerRef.current = null;
       series.attempts += 1;
@@ -500,7 +511,7 @@ export function RemoteViewerSession({
         return;
       }
       // 인계 묶음의 시도만 짧은 다이얼로 건다 — 첫 접속 · [다시 접속] · 바로 접속 재접속은 느린 중계를 위해 기한 20초를 그대로 쓴다
-      const handover = reconnectSeriesRef.current?.handover === true;
+      const handover = (reconnectSeriesRef.current?.follow ?? null) !== null;
       const videoCursor = remoteViewerWantsVideoCursor(cursorShapeRef.current);
       const h264Fallback = h264 && h264FallbackRef.current;
       enqueueRemoteViewerCommand("connect", () =>
@@ -861,8 +872,10 @@ export function RemoteViewerSession({
             className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-6 text-center"
           >
             <span className="rounded bg-black/70 px-3 py-1.5 text-[12px] text-white">
-              {reconnect.handover
+              {reconnect.follow === "userApp"
                 ? t.handoverReconnecting(reconnect.attempt)
+                : reconnect.follow === "hostRestart"
+                ? t.hostRestartReconnecting(reconnect.attempt)
                 : link.phase === "disconnected"
                 ? t.autoReconnectIn(Math.max(0, Math.ceil((reconnect.retryAtMs - reconnectNowMs) / 1000)), reconnect.attempt)
                 : t.autoReconnectNow(reconnect.attempt)}
@@ -917,9 +930,9 @@ export function RemoteViewerSession({
               >
                 {t.endReason(link.reason)}
               </div>
-              {handoverGaveUp && (
-                <div data-gpv="remote-viewer-handover-gave-up" className="break-words text-fg-muted">
-                  {t.handoverGaveUp}
+              {handoverGaveUp !== null && (
+                <div data-gpv="remote-viewer-handover-gave-up" data-follow={handoverGaveUp} className="break-words text-fg-muted">
+                  {handoverGaveUp === "userApp" ? t.handoverGaveUp : t.hostRestartGaveUp}
                 </div>
               )}
               {!link.logonScreen && <div className="text-[11px] text-fg-dim">{t.reconnectHint}</div>}
