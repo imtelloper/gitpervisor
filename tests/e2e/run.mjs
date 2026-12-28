@@ -500,6 +500,17 @@ async function restoreMainWebviewFocus() {
   }
 }
 
+/**
+ * 앞 스위트가 띄운 알림을 치운다. 알림은 6초 동안 화면 오른쪽 아래에 쌓이며 그 자리의 누름을 가져간다. Office(78)가 남긴
+ * 여섯 장이 바로 뒤 82 의 오른쪽 터미널 가운데를 덮었는데, 맨 위 장이 사라지는 때와 누르는 때가 거의 같아 빠른 회차에서만
+ * 빨갰다(2026-12-25 · 12-28). prod 모드에는 훅이 없어 아무 일도 하지 않는다.
+ */
+async function clearLeftoverToasts() {
+  await cdp
+    .eval(`window.__gpv?.ui.setState({ toasts: [] })`)
+    .catch((e) => console.error("앞 스위트 알림 정리 경고:", e.message));
+}
+
 async function main() {
   console.log(`\x1b[1m\x1b[36mgitpervisor E2E\x1b[0m  — gitpervisor 디버그 창 탐색 중...\n`);
 
@@ -645,6 +656,7 @@ async function main() {
     report.suite(mod.name || path);
     if (shard) await restoreMainWebviewFocus();
     await clearRestoreKeys();
+    await clearLeftoverToasts();
     try {
       await mod.run({ cdp, report, fix, snapshot, port: cdp.cdpPort, devPort: cdp.devPort });
     } catch (e) {

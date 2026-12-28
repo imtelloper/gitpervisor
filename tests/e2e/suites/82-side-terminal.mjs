@@ -101,8 +101,13 @@ export async function run({ cdp, report: r }) {
     await click(await rect(editorIn));
     r.check("왼쪽 코드를 누르면 쓰는 쪽이 뷰어가 된다", (await poll(active, (v) => v === "viewer")) === "viewer");
     r.check("…포커스도 오른쪽을 떠났다", (await cdp.eval(`${SIDE}.contains(document.activeElement)`)) === false);
-    await click(await rect(`${SIDE}.querySelector('.xterm')`));
-    r.check("오른쪽 터미널을 누르면 쓰는 쪽이 터미널 2다", (await poll(active, (v) => v === t2.tabId)) === t2.tabId);
+    // 누를 자리를 다른 것(알림 · 카드)이 덮으면 누름은 그쪽으로 간다 — 무엇이 덮었는지 실패 줄에 남긴다.
+    const xterm = await rect(`${SIDE}.querySelector('.xterm')`);
+    const under = await cdp.eval(`(()=>{ const el=document.elementFromPoint(${xterm.x + xterm.w / 2}, ${xterm.y + xterm.h / 2});
+      return ${SIDE}.contains(el) ? '오른쪽 터미널' : (el?.textContent || el?.tagName || '없음').slice(0, 80); })()`);
+    await click(xterm);
+    const using = await poll(active, (v) => v === t2.tabId);
+    r.check("오른쪽 터미널을 누르면 쓰는 쪽이 터미널 2다", using === t2.tabId, `쓰는 쪽=${using} · 누른 자리=${under}`);
     await click(await rect(chip(n1)));
     const both = await poll(async () => (await termIn(MAIN, t1.paneId)) && (await termIn(SIDE, t2.paneId)));
     r.check("터미널 1 탭을 누르면 왼쪽만 터미널 1로 바뀐다", both === true);
