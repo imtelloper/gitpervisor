@@ -146,7 +146,13 @@ const AGENT_NET_BACKLOG_MAX_MESSAGES: usize = 8_192;
 
 fn write_agent_log(message: std::fmt::Arguments) {
     // 이유는 `agent_log!` 위 주석 — stderr 가 끊겼으면 적을 곳이 없다.
-    let _ = writeln!(io::stderr(), "gpv-remote-agent: {message}");
+    let _ = write_agent_log_line(&mut io::stderr(), message);
+}
+
+/// 줄을 다 만든 뒤 한 번에 쓴다. 캡쳐 자식들은 도우미의 stderr 를 물려받아 같은 파이프에 쓰는데, stderr 에는 버퍼가 없어 `writeln!` 은 조각마다
+/// 따로 쓴다 — 화면 둘이 같은 순간에 다시 뜨면 두 자식의 줄이 글자째 섞였다(2026-12-28, e2e 74 의 로그 단언이 그래서 빨갰다).
+fn write_agent_log_line(out: &mut impl Write, message: std::fmt::Arguments) -> io::Result<()> {
+    out.write_all(format!("gpv-remote-agent: {message}\n").as_bytes())
 }
 
 /// `args` 는 실행 파일 이름을 뺀 인자(argv[1..])다. 돌려주는 값이 프로세스 종료 코드다(`AGENT_EXIT_*`).
@@ -801,6 +807,23 @@ mod tests {
     use super::*;
     use gpv_remote_core::redacted::Redacted;
     use gpv_remote_core::wire::{RemoteHostNotice, RemoteHostNoticeKind, RemoteInputEvent, RemotePermission, RemoteScreenProfile, RemoteSessionEndReason};
+
+    #[test]
+    fn an_agent_log_line_is_one_write() {
+        struct Writes(Vec<String>);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.push(String::from_utf8_lossy(bytes).into_owned());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writes = Writes(Vec::new());
+        write_agent_log_line(&mut writes, format_args!("capture: screen codec {}x{}, at most {} fps", 1280, 720, 60)).unwrap();
+        assert_eq!(writes.0, ["gpv-remote-agent: capture: screen codec 1280x720, at most 60 fps\n"]);
+    }
 
     /// 보조 화면 감독의 사본은 영상을 `ViewVideo`(앞에 번호)로, 실행 끝을 `ViewCaptureExited` 로 쓴다 — 주 화면의 것과 섞이면 net 이 다른
     /// 창의 영상을 주 화면 실행에 이어 붙인다.
