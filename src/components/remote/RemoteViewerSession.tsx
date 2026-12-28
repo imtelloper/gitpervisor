@@ -45,6 +45,7 @@ import {
 } from "../../lib/remote-video-decoder";
 import {
   planRemoteViewerHandoverReconnect,
+  remoteViewerApprovalWaitIsReconnect,
   remoteViewerHandoverFollowOf,
   type RemoteViewerHandoverFollow,
   type RemoteViewerHandoverReconnectPlan,
@@ -293,6 +294,7 @@ export function RemoteViewerSession({
     return clearReconnectTimer;
   }, [link]);
 
+  const approvalWaitIsReconnect = remoteViewerApprovalWaitIsReconnect(link.phase, reconnect?.follow ?? null);
   const reconnectWaiting = reconnect !== null && link.phase === "disconnected";
   useEffect(() => {
     if (!reconnectWaiting) return;
@@ -865,7 +867,7 @@ export function RemoteViewerSession({
           aria-hidden
           className={`pointer-events-none absolute inset-0 h-full w-full object-contain opacity-50 blur-sm ${reconnect !== null && !connected ? "" : "hidden"}`}
         />
-        {reconnect !== null && (link.phase === "disconnected" || link.phase === "connecting") && (
+        {reconnect !== null && (link.phase === "disconnected" || link.phase === "connecting" || approvalWaitIsReconnect) && (
           <div
             data-gpv="remote-viewer-reconnecting"
             data-attempt={reconnect.attempt}
@@ -886,7 +888,7 @@ export function RemoteViewerSession({
             </button>
           </div>
         )}
-        {(link.phase === "awaitingApproval" || (link.phase === "connecting" && reconnect === null)) && (
+        {((link.phase === "awaitingApproval" && !approvalWaitIsReconnect) || (link.phase === "connecting" && reconnect === null)) && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 p-6 text-center text-[12px]">
             <div className="text-fg">
               {link.phase === "connecting" ? t.connecting(tab.hostName) : t.awaitingApproval(tab.hostName)}

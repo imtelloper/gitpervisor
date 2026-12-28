@@ -352,6 +352,29 @@ Win10 · 11에서도 그 정책을 켠 PC는 같다). 잡에 `BREAKAWAY_OK`를 �
   뷰어가 1초 안에 다시 걸어 서비스가 잠깐 받는 **끝나는 옛 세션**에 붙었다가 번호가 바뀌며 `consoleUserChanged`로 끝나 자동 재접속이 멈췄다(3회 중 1회).
   사유만 다르다 — 잠금 · net · 다음 상태는 같고, 다시 건 접속은 받기 판정을 처음부터 거친다. **예외 — 새 콘솔이 주인의 풀린 세션이면**(끊긴 주인 세션으로
   다시 로그온, §4.5 (5)) 세션을 끝내지 않고 새 번호에서 같은 번호의 로그온처럼 판정한다 → 인계 대기. 인계 대기 중의 번호 바뀜은 예외 없이 끝내고 잠근다.
+- **끝나는 콘솔**(로그오프 · 시스템 종료 중인 세션 — 2026-12-28): 그 세션은 끝까지 "주인 · 잠김"으로 보여 서비스가 잠긴 주인 세션(ARSO · 잠근 채
+  앱 종료)과 가르지 못한다. 그래서 인계 `Bye` 를 받고 다시 건 뷰어가 끝나는 세션의 도우미에 붙었다가, 그 도우미가 세션과 함께 걷힌 뒤 새 로그온 화면이
+  서면 한 번 더 걸어야 했다(0.96.5 ~ 0.96.7 실기 — 옛 세션에 약 3초 머물고 다시 걸어 약 3초, 로그온 화면 시간당 상한도 한 칸 더 쓴다). 가르는 사실은
+  세션 안의 프로세스만 안다(`GetSystemMetrics(SM_SHUTTINGDOWN)`) — 주인 GUI 가 종료 통지에서 임대를 놓기 **전에**, 그리고 net 에 인계를 청하기 전에
+  임대 파이프로 `SessionEnding` 을 보낸다(§4.4). 서비스는 파이프 클라이언트의 세션 번호(`GetNamedPipeClientSessionId` — 요청에 실린 값이 아니다)를 끝나는
+  콘솔로 적는다. 받기는 그대로 한다(net 을 띄우고 뷰어를 받는다) — **도우미만 띄우지 않고 쥔다**: net 의 `LogonLaunchAgent` 에 답을 미루고, 판정마다 다시
+  본다. 콘솔 번호가 새 로그온 화면으로 넘어가면 판정은 그 세션을 **끝내지 않고** 새 번호에서 이어 가고(`agent_launch_held` — 옛 콘솔에 보여 준 것도 걷을
+  도우미도 없다), 실행부가 새 번호에 도우미를 띄워 답한다. 뷰어는 붙은 채 기다리다 새 로그온 화면의 첫 영상을 받는다 — net 을 다시 띄우지도, 다이얼을 한 번
+  더 돌지도 않는다. 새 콘솔이 다른 사용자면 쥔 세션도 위 규칙대로 `consoleUserChanged` 로 끝낸다. 콘솔 번호를 모르는 동안(전환 중)에 온 도우미 요청도 같은
+  길로 쥔다(전에는 곧바로 `captureFailed` 였다). 쥐는 상한은 `SessionEnding` 을 받은 때부터 60초(`local_frame.rs:LOGON_AGENT_HOLD_MAX_MS`) — 지나면 그
+  콘솔에 그대로 띄운다: 로그오프가 취소됐으면 세션이 살아 있고, 정말 끝나는 중이면 아래의 옛 길(도우미가 걷힌 뒤 `hostHandover`)로 떨어진다. 표시는 콘솔이
+  다른 번호가 되면 지운다(세션 번호는 다시 쓰인다). net 은 그 답을 70초까지 기다리고(`host_logon_mode.rs:LOGON_AGENT_PIPE_REPLY_TIMEOUT_MS`), 기다리는
+  동안에도 서비스의 끝내기(`LogonStopReceiving` — 시스템 종료면 `hostShutdown`) · 뷰어의 떠남으로 곧바로 끝난다(`host_session.rs:agent_link_or_session_end`).
+  뷰어 화면은 그동안 "승인을 기다리는 중"이 아니라 따라가는 중 카드를 그린다(뷰어 net 의 상태는 `Granted` 뒤 `HelloAck` 전까지 승인 대기에 머문다 —
+  `remoteViewerApprovalWaitIsReconnect`). GUI 가 알리지 못한 경우(임대가 없다 · 연결이 다른 요청에 묶였다 · 답 1초 초과 · GUI 가 먼저 죽었다)는 옛 길
+  그대로다. 쥔 요청의 두 규칙(검토 2026-12-28): ① **인계 대기에서는 띄우지 않는다**(`logon_held_agent_may_start`) — 쥔 세션이 주인의 풀린 데스크톱을
+  만나면(로그오프가 취소됐다 · 콘솔이 바뀌는 틈에 호스트 앞에서 로그온했다) 판정은 지금처럼 인계 대기로 가지만, 암호를 친 적 없는 뷰어에게 SYSTEM 도우미로
+  그 데스크톱을 보내지 않는다. 그 세션은 주인 앱의 임대(인계 → 사용자 앱으로 다시 건다)나 인계 기한이 끝낸다 ② **쥔 동안에는 net 에 "사용자 데스크톱에
+  닿았다"를 알리지 않는다**(`logon_owner_confirmed_reaches_net`) — 끝나는 주인 콘솔에서 켜진 표시를 들고 새 로그온 화면으로 넘어가면 그 세션은 15분
+  시계(§4.6) 없이 로그온 화면에 머문다. 남은 한계: 따라가는 묶음이 아닌 접속(따라가기를 [취소]한 뒤의 [다시 접속] · 새 탭)이 쥔 상태에 걸리면 뷰어는 그동안
+  "승인을 기다리는 중" 안내를 그린다 — 뷰어 net 이 `Granted` 를 따로 알리지 않아 창이 둘을 가르지 못한다. 판정 표: `a_session_whose_agent_is_held_follows_the_console_to_the_new_logon_screen` · `an_agent_launch_waits_for_an_ending_or_unknown_console_only` ·
+  `a_held_agent_starts_only_while_receiving_and_does_not_stop_the_logon_screen_clock`, net: `a_logon_mode_session_waits_for_an_agent_the_service_holds_back` 외 둘 ·
+  `an_abandoned_agent_request_leaves_no_waiter_behind`.
 - **콘솔 ID 모름**(전환 중): 뷰어 세션 · 인계 대기가 있으면 위 표의 "콘솔 모름"으로 기다린다. 끝낼 때 잠글 대상을 몰라 원격이 푼 데스크톱이 잠기지
   않고 남기 때문이다(0.95.9 실기 — 아래 §4.5 (5)). 이어 갈 세션도 잠글 책임도 없으면 지금처럼 쉼으로 간다.
 - **임대 요청이 인계 대기보다 먼저 오면**: "받음" + 뷰어 세션 + 콘솔 = 주인 · 풀림인 판정에 GUI의 `Acquire`가 이미 와 있으면 인계 대기를 거치지 않아도
@@ -380,7 +403,9 @@ Win10 · 11에서도 그 정책을 켠 PC는 같다). 잡에 `BREAKAWAY_OK`를 �
     띄우고 로그(남이 선점해도 할 수 있는 것은 지연뿐 — 서비스는 위 규칙으로 그때 받지 않는다).
   - 메인 앱의 `windows-sys`에 `Win32_System_Pipes`를 더한다(지금 없다 — `src-tauri/Cargo.toml`).
 - 요청: `Acquire { endpointId, logonPeers, relayUrlsHash }`(§3.3 2의 스냅숏) → `Granted { lockOnSessionEnd, lockIfNoSessionWithinMs }`(인계일 때만 참 —
-  §4.5) · `Status` · `RevokePeer { viewerId }` · `Disable`. 올리는 변경은 이 파이프로 받지 않는다.
+  §4.5) · `Status` · `RevokePeer { viewerId }` · `Disable` · `SessionEnding`(이 GUI 의 세션이 끝난다 — §4.3 끝나는 콘솔. 답 `Applied` 를 1초까지
+  기다리고, 연결이 다른 요청에 묶여 있으면 보내지 않는다 — 종료 통지의 몇 초 안에 인계 요청과 `Bye` 가 나가야 한다). 올리는 변경은 이 파이프로 받지
+  않는다. `SessionEnding` 도 받기를 줄이는 쪽이다 — 주인 GUI 는 임대를 쥐어 이미 서비스를 쉬게 할 수 있다.
 
 ### 4.5 시나리오
 
@@ -388,7 +413,7 @@ Win10 · 11에서도 그 정책을 켠 PC는 같다). 잡에 `BREAKAWAY_OK`를 �
 
 | # | 무엇 |
 |---|---|
-| 1 | 원격으로 [로그아웃]. 통지를 받는 것은 **GUI**다 — tao가 `WM_ENDSESSION`을 `RunEvent::Exit`로 주고, 앱 종료 정리(`shutdown_children`)가 `GetSystemMetrics(SM_SHUTTINGDOWN)`으로 로그오프 · 시스템 종료임을 알면 터미널 정리보다 먼저 호스트 net을 내린다(검토 19). 임대를 쥐고 있으면(`Held`) stdin에 "인계로 끝내라"(`ExitForLogonHandover`)를 쓰고 곧바로 EOF — net이 `Bye { hostHandover }`를 보낸 뒤 끝난다. 임대가 없으면 EOF만 → `Bye { hostShutdown }`(뷰어는 곧바로 끝을 알고 [다시 접속]). net 자신은 통지를 받지 못한다: shell32 · ole32 가 user32 를 실어 Windows 응용으로 취급돼 `CTRL_LOGOFF_EVENT`가 오지 않고(SetConsoleCtrlHandler 문서), 차례가 오면 말없이 끝난다(2026-12-24 실기: 종료 코드 0x40010004, Bye 없음 → 뷰어가 33초 뒤 끊김). 그래서 GUI가 종료 차례를 net보다 앞에 둔다(`SetProcessShutdownParameters(0x300)`, 기본 0x280). 한계: GUI가 차례를 받기 전에 net이 먼저 끝나거나 GUI 정리가 시스템 기한(약 5초)을 넘기면 Bye가 없다 → 뷰어는 연결 시간 초과(실기 약 33초) 뒤 끊김만 보고 자동 재접속하지 않는다. 실기(0.96.4 · 0.96.5 — 로그오프 10회 · 다시 시작 2회): 12회 모두 Bye 가 나갔고 net 종료 코드 0, 앱 정리 0.3 ~ 1.2초(부록 D-9) |
+| 1 | 원격으로 [로그아웃]. 통지를 받는 것은 **GUI**다 — tao가 `WM_ENDSESSION`을 `RunEvent::Exit`로 주고, 앱 종료 정리(`shutdown_children`)가 `GetSystemMetrics(SM_SHUTTINGDOWN)`으로 로그오프 · 시스템 종료임을 알면 터미널 정리보다 먼저 호스트 net을 내린다(검토 19). 임대를 쥐고 있으면(`Held`) 먼저 임대 파이프로 서비스에 `SessionEnding` 을 알리고(§4.3 끝나는 콘솔) stdin에 "인계로 끝내라"(`ExitForLogonHandover`)를 쓰고 곧바로 EOF — net이 `Bye { hostHandover }`를 보낸 뒤 끝난다. 임대가 없으면 EOF만 → `Bye { hostShutdown }`(뷰어는 곧바로 끝을 알고 [다시 접속]). net 자신은 통지를 받지 못한다: shell32 · ole32 가 user32 를 실어 Windows 응용으로 취급돼 `CTRL_LOGOFF_EVENT`가 오지 않고(SetConsoleCtrlHandler 문서), 차례가 오면 말없이 끝난다(2026-12-24 실기: 종료 코드 0x40010004, Bye 없음 → 뷰어가 33초 뒤 끊김). 그래서 GUI가 종료 차례를 net보다 앞에 둔다(`SetProcessShutdownParameters(0x300)`, 기본 0x280). 한계: GUI가 차례를 받기 전에 net이 먼저 끝나거나 GUI 정리가 시스템 기한(약 5초)을 넘기면 Bye가 없다 → 뷰어는 연결 시간 초과(실기 약 33초) 뒤 끊김만 보고 자동 재접속하지 않는다. 실기(0.96.4 · 0.96.5 — 로그오프 10회 · 다시 시작 2회): 12회 모두 Bye 가 나갔고 net 종료 코드 0, 앱 정리 0.3 ~ 1.2초(부록 D-9) |
 | 2 | 서비스: 임대 끊김 + `WTS_SESSION_LOGOFF` → 콘솔에 사용자 없음 → **받음**. `revoke-queue\` 적용 → net 기동(같은 키 · 같은 릴레이). 끝나는 옛 세션도 잠깐(0.96.4 실기 1.4 ~ 4.4초) 받는다 — 뷰어가 거기 붙으면 콘솔 번호가 새 로그온 화면 세션으로 바뀔 때 `Bye { hostHandover }`로 끝내 다시 걸게 한다(§4.3) |
 | 3 | 뷰어: 직전 세션이 **같은 호스트 주소**이고 사유가 **`hostHandover`**일 때만 자동 재접속(백오프 1→2→4→8초, 2분 뒤 포기). `Denied(Busy)` · 연결 끊김 · **말없이 닫힘(`unknownToHost`)**도 그 2분 안에서는 다시 시도한다 — 원격 PC 를 다시 시작하면 멈추는 서비스 net 이 막 붙은 연결을 말없이 닫는데, 뷰어 net 은 그것을 "이 기기를 모름"과 가르지 못한다(닫는 코드가 같다. 0.96.4 실기: 거기서 멈췄다). **로그온 화면 세션이 `hostShutdown` 으로 끝나도 같은 묶음으로 다시 건다**(원격 PC 가 꺼지거나 다시 시작한다 — (2)). 그 밖의 사유는 지금처럼 [다시 접속] 버튼(검토 H3) |
 | 4 | 서비스 net이 `HelloAck.notices`에 `logonScreen` → 뷰어는 "이 PC에 로그인한 사용자가 없습니다 — 로그인하면 잠시 끊겼다가 다시 이어집니다"를 보이고 파일 · 클립보드 UI를 숨긴다 |
@@ -515,6 +540,7 @@ LOCK 사이 최대 1초는 "주인 · 풀림"으로 보이므로 상태 기계�
 |---|---|---|
 | `wire.rs:RemoteSessionEndReason` | `HostHandover` · `ConsoleUserChanged` | `#[serde(other)] Unknown` — 옛 뷰어는 "알 수 없는 사유"로 끝나고 자동 재접속을 안 할 뿐 |
 | `wire.rs:RemoteHostNoticeKind` | `LogonScreen` · `HandingOver` | 같다 |
+| `local_frame.rs`(GUI ↔ 서비스 임대 파이프) | `LogonLeaseRequest::SessionEnding`(2026-12-28) | 같은 설치본의 같은 판끼리만 — 첫 프레임 `Version` 이 다르면 임대 연결이 서지 않는다 |
 | `local_frame.rs`(net ↔ 서비스) | 서비스 → net 시작 프레임 · "받기 끄고 끝내라" · "인계로 끝내라"(사용자 net용, GUI가 보냄), net → 서비스 "도우미 띄워라 { 번호 }" · 감사 줄 | 같은 exe 묶음의 같은 판끼리만 — 서비스가 net의 판(본 설계서 §8.5)을 확인하고 다르면 띄우지 않는다 |
 | `core`로 이동 | `HostConfigFile` · `HostPeerRecord`(지금 `net/src/host_peers.rs`) — 서비스(도우미 크레이트)가 시작 프레임을 만들게. **로직 변경 없는 이동 커밋**으로 먼저(저장소 지침) | — |
 

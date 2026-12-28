@@ -84,6 +84,9 @@ pub struct LogonServiceObservation {
     /// 진행 중인 뷰어 세션의 도우미가 뜬 콘솔 세션 — 도우미가 끝나도 그 세션 동안 남는다. `None` = 아직 모름(띄우는 중) · 세션 없음.
     /// 인계 대기의 콘솔과 다르면 도우미는 사라지는 옛 로그온 화면 세션에 있다(끊긴 주인 세션 복귀, §4.5 (5)).
     pub logon_agent_session: Option<u32>,
+    /// 진행 중인 뷰어 세션이 청한 도우미를 아직 띄우지 않고 쥐고 있다([`logon_agent_launch_waits`]) — 그 세션은 옛 콘솔에서 아무것도 보지
+    /// 않았고 걷을 도우미도 없다.
+    pub agent_launch_held: bool,
     /// macOS 는 거짓 — 맥의 잠금 화면은 사용자 세션 안이라 로그인 창 에이전트가 없다(§7.1 끝).
     pub locked_owner_session_receivable: bool,
     /// 단조 시계(ms). 인계 기한만 이것으로 잰다.
@@ -330,6 +333,12 @@ fn logon_service_step(phase: LogonServicePhase, obs: &LogonServiceObservation, a
         // 원격 로그온 표시를 잇는다 — 풀리기 전에 세션이 끝나도 이어지는 "풀림"을 잠근다. 표시가 없으면 호스트 앞의 로그온이다
         return LogonServicePhase::Receiving { console_session: current_console, remote_logon_until_ms: remote_logon_mark };
     }
+    if current_console != console_session && session_active && obs.agent_launch_held && !in_handover && obs.console_user == LogonConsoleUser::NoUser {
+        // 끝나는 콘솔 · 전환 중이라 도우미를 쥐고 있던 세션이다(§4.3 끝나는 콘솔) — 옛 콘솔에 보여 준 것도 걷을 도우미도 없으니 끝내지 않고
+        // 새 로그온 화면에서 이어 간다. 실행부가 이 번호에 도우미를 띄운다. 아래처럼 끝내고 다시 걸게 하면 뷰어가 옛 세션에 붙었다 넘어오던
+        // 때와 같이 net 을 다시 띄우고 다이얼을 한 번 더 도는 몇 초가 든다(0.96.5 실기 약 3초). 다른 사용자 · 주인의 콘솔은 아래 갈래 그대로다
+        return LogonServicePhase::Receiving { console_session: current_console, remote_logon_until_ms: remote_logon_mark };
+    }
     if current_console != console_session {
         // 로그오프 → 새 로그온 화면 · 빠른 사용자 전환(§4.3). 받을 수 있으면 net 은 그대로 두고 세션만 끝낸 뒤 새 번호로 다시 판정한다.
         // 새 콘솔이 사용자 없는 로그온 화면이면 hostHandover 로 끝내 뷰어가 스스로 다시 걸게 한다 — 0.96.4 실기: 로그오프 Bye 를 받고
@@ -460,6 +469,38 @@ pub fn logon_service_startup_actions(handover_file_present: bool, observation: &
     actions
 }
 
+/// 끝나는 콘솔 — 그 세션의 주인 GUI 가 임대를 놓기 직전에 알렸다(`LogonLeaseRequest::SessionEnding`). `until_ms` 뒤에는 믿지 않는다:
+/// 로그오프가 취소되면 세션은 살아 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogonEndingConsole {
+    pub session: u32,
+    pub until_ms: u64,
+}
+
+/// 뷰어 세션이 청한 도우미를 지금 띄우지 않고 쥐는가(§4.3 끝나는 콘솔). 띄울 콘솔을 모르거나(전환 중) 그 콘솔이 끝나는 중이면 쥔다 —
+/// 끝나는 세션에 띄운 도우미는 몇 초 뒤 세션과 함께 걷히고, 뷰어는 그 화면에 붙었다가 새 로그온 화면이 선 뒤 다시 걸어야 했다
+/// (0.96.5 ~ 0.96.7 실기). 쥐는 동안 뷰어의 연결은 살아 있고, 새 콘솔이 서면 거기에 띄운다.
+pub fn logon_agent_launch_waits(launch_console: Option<u32>, ending: Option<LogonEndingConsole>, now_ms: u64) -> bool {
+    match launch_console {
+        None => true,
+        Some(console) => ending.is_some_and(|ending| ending.session == console && now_ms < ending.until_ms),
+    }
+}
+
+/// 쥐고 있던 요청을 지금 띄워도 되는가. 인계 대기에서는 띄우지 않는다 — 콘솔이 주인의 풀린 데스크톱이고 주인 확인이 켜져 있어, 거기 뜬
+/// 도우미는 그 데스크톱을 곧바로 보낸다. 쥔 뷰어는 아무 화면도 보지 않았고 암호를 친 적도 없다(콘솔이 바뀌는 틈에 들어온 접속은 전에는
+/// "콘솔 모름"으로 거절됐다). 그 세션은 주인 앱의 임대(인계)나 인계 기한이 끝낸다.
+pub fn logon_held_agent_may_start(phase: LogonServicePhase) -> bool {
+    !matches!(phase, LogonServicePhase::HandoverPending { .. })
+}
+
+/// 주인 확인이 켜질 때 net 에 "이 세션이 사용자 데스크톱에 닿았다"를 알리는가 — net 은 그것으로 로그온 화면 15분 시계를 멈춘다(§4.6).
+/// 도우미를 쥔 세션은 닿은 화면이 없다: 끝나는 주인 콘솔에서 켜진 표시를 들고 새 로그온 화면으로 넘어가면 그 세션은 시계 없이 로그온 화면에
+/// 머문다.
+pub fn logon_owner_confirmed_reaches_net(agent_launch_held: bool) -> bool {
+    !agent_launch_held
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogonConsoleLockMethod {
     /// 도우미가 그 세션에 살아 있다 — 세션 정리에서 `LockWorkStation`(P0 8: 콘솔 번호가 그대로라 상태 기계가 흔들리지 않는다).
@@ -498,6 +539,7 @@ mod tests {
             net_running: false,
             viewer_session_active: false,
             logon_agent_session: None,
+            agent_launch_held: false,
             locked_owner_session_receivable: true,
             now_ms: T0,
         }
@@ -835,6 +877,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 끝나는 콘솔(§4.3): 주인 GUI 가 로그오프를 알린 세션에서는 서비스가 뷰어 세션의 도우미를 띄우지 않고 쥔다. 콘솔이 새 로그온 화면으로
+    /// 넘어가면 그 세션을 끝내지 않고 이어 간다 — 끝내면 뷰어가 다시 걸어야 한다(옛 세션에 붙었다 넘어오던 때와 같은 몇 초).
+    #[test]
+    fn a_session_whose_agent_is_held_follows_the_console_to_the_new_logon_screen() {
+        const NEW: u32 = 3;
+        let held = |console_session: Option<u32>, user: LogonConsoleUser, now_ms: u64| LogonServiceObservation { agent_launch_held: true, ..at(console_session, user, now_ms) };
+        let mark = |now_ms: u64| Some(now_ms + LOGON_REMOTE_LOGON_GRACE_MS);
+
+        // 끝나는 세션은 "주인 · 잠김"으로 보인다(0.96.6 실기) — 받는 중 그대로
+        let ending = decide_logon_service(receiving(), &held(Some(CONSOLE), OWNER_LOCKED, T0));
+        assert_eq!((ending.next, ending.actions.as_slice()), (LogonServicePhase::Receiving { console_session: CONSOLE, remote_logon_until_ms: mark(T0) }, &[][..]));
+
+        // 곧바로 새 번호 — 세션을 끝내지 않는다
+        let moved = decide_logon_service(ending.next, &held(Some(NEW), NO_USER, T0 + 7_000));
+        assert_eq!((moved.next, moved.actions.as_slice()), (LogonServicePhase::Receiving { console_session: NEW, remote_logon_until_ms: mark(T0 + 7_000) }, &[][..]));
+
+        // 번호 사이의 모름(0.1초 남짓)을 거쳐도 같다
+        let gap = decide_logon_service(ending.next, &held(None, NO_USER, T0 + 6_900));
+        assert!(matches!(gap.next, LogonServicePhase::ConsoleUnknown { console_session: CONSOLE, handover_deadline_ms: None, .. }), "{:?}", gap.next);
+        assert_eq!(gap.actions, vec![]);
+        let settled = decide_logon_service(gap.next, &held(Some(NEW), NO_USER, T0 + 7_000));
+        assert_eq!((settled.next, settled.actions.as_slice()), (LogonServicePhase::Receiving { console_session: NEW, remote_logon_until_ms: mark(T0 + 7_000) }, &[][..]));
+
+        // 도우미가 이미 뜬 세션(쥐지 않음)은 지금처럼 hostHandover 로 끝내 뷰어가 다시 걸게 한다 — 도우미가 옛 세션에 있다
+        let launched = decide_logon_service(ending.next, &at(Some(NEW), NO_USER, T0 + 7_000));
+        assert_eq!(launched.actions, vec![A::EndViewerSession(R::HostHandover)]);
+
+        // 새 콘솔이 다른 사용자면 쥔 세션도 끝낸다 — 그 사용자의 화면을 보여 줄 수 없다
+        let other = decide_logon_service(ending.next, &held(Some(NEW), OTHER_UNLOCKED, T0 + 7_000));
+        assert_eq!((other.next, other.actions), (LogonServicePhase::Resting, vec![A::EndViewerSession(R::ConsoleUserChanged), A::LockConsoleIfUnlocked { console_session: NEW }, A::StopNet]));
+
+        // 인계 대기 중의 번호 바뀜은 쥔 세션이어도 인계 실패다
+        let in_handover = decide_logon_service(handover(), &held(Some(NEW), NO_USER, T0 + 7_000));
+        assert_eq!(in_handover.actions, vec![A::EndViewerSession(R::ConsoleUserChanged), A::DeleteHandoverFile]);
+    }
+
+    #[test]
+    fn an_agent_launch_waits_for_an_ending_or_unknown_console_only() {
+        let ending = Some(LogonEndingConsole { session: CONSOLE, until_ms: T0 + 60_000 });
+        // 띄울 콘솔을 모른다(전환 중) — 표시가 없어도 쥔다
+        assert!(logon_agent_launch_waits(None, None, T0));
+        assert!(logon_agent_launch_waits(None, ending, T0));
+        // 표시가 없으면 곧바로 띄운다(지금까지의 길)
+        assert!(!logon_agent_launch_waits(Some(CONSOLE), None, T0));
+        // 끝나는 콘솔이면 쥔다 — 기한까지만(로그오프가 취소됐으면 세션은 살아 있다)
+        assert!(logon_agent_launch_waits(Some(CONSOLE), ending, T0));
+        assert!(logon_agent_launch_waits(Some(CONSOLE), ending, T0 + 59_999));
+        assert!(!logon_agent_launch_waits(Some(CONSOLE), ending, T0 + 60_000));
+        // 콘솔이 새 번호로 넘어갔다 — 거기에 띄운다
+        assert!(!logon_agent_launch_waits(Some(CONSOLE + 1), ending, T0));
+    }
+
+    /// 쥔 요청은 로그온 화면 · 잠긴 주인 화면(받는 중)에서만 풀린다 — 주인의 풀린 데스크톱(인계 대기)에는 띄우지 않고, 쥔 동안에는 net 의
+    /// 로그온 화면 시계를 멈추지 않는다.
+    #[test]
+    fn a_held_agent_starts_only_while_receiving_and_does_not_stop_the_logon_screen_clock() {
+        assert!(logon_held_agent_may_start(receiving()));
+        assert!(logon_held_agent_may_start(marked_receiving()));
+        assert!(!logon_held_agent_may_start(handover()));
+        assert!(!logon_held_agent_may_start(LogonServicePhase::HandoverPending { console_session: CONSOLE, deadline_ms: T0, viewer_released: true }));
+        // 콘솔 모름 · 쉼은 띄울 콘솔이 없어 `logon_agent_launch_waits` 가 먼저 쥔다 — 여기서는 막지 않는다
+        assert!(logon_held_agent_may_start(unknown(None)));
+        assert!(logon_held_agent_may_start(LogonServicePhase::Resting));
+
+        assert!(logon_owner_confirmed_reaches_net(false));
+        assert!(!logon_owner_confirmed_reaches_net(true));
+
+        // 쥔 세션이 주인의 풀린 데스크톱을 만나면(로그오프가 취소됐다 · 바뀌는 틈에 호스트 앞에서 로그온했다) 판정은 인계 대기로 간다 —
+        // 그 상태에서 쥔 요청은 풀리지 않는다
+        let held_unlocked = LogonServiceObservation { agent_launch_held: true, ..running(obs(OWNER_UNLOCKED), true) };
+        let d = decide_logon_service(receiving(), &held_unlocked);
+        assert!(matches!(d.next, LogonServicePhase::HandoverPending { console_session: CONSOLE, viewer_released: false, .. }), "{:?}", d.next);
+        assert!(!logon_held_agent_may_start(d.next));
     }
 
     #[test]
@@ -1392,19 +1509,22 @@ mod tests {
                                     for viewer_session_active in [false, true] {
                                         for logon_agent_session in [None, Some(CONSOLE), Some(OWNER_SESSION), Some(LOGON_SCREEN_SESSION)] {
                                             for locked_owner_session_receivable in [true, false] {
-                                                observations.push(LogonServiceObservation {
-                                                    store,
-                                                    lease_pipe_ready,
-                                                    service_stopping,
-                                                    console_session,
-                                                    console_user,
-                                                    lease,
-                                                    net_running,
-                                                    viewer_session_active,
-                                                    logon_agent_session,
-                                                    locked_owner_session_receivable,
-                                                    now_ms: T0,
-                                                });
+                                                for agent_launch_held in [false, true] {
+                                                    observations.push(LogonServiceObservation {
+                                                        store,
+                                                        lease_pipe_ready,
+                                                        service_stopping,
+                                                        console_session,
+                                                        console_user,
+                                                        lease,
+                                                        net_running,
+                                                        viewer_session_active,
+                                                        logon_agent_session,
+                                                        agent_launch_held,
+                                                        locked_owner_session_receivable,
+                                                        now_ms: T0,
+                                                    });
+                                                }
                                             }
                                         }
                                     }
@@ -1441,13 +1561,13 @@ mod tests {
         }
     }
 
-    /// 출발 상태 76 × 관찰 18,432 = 1,400,832 판정(+ 고정점 확인 판정 같은 수).
+    /// 출발 상태 76 × 관찰 36,864 = 2,801,664 판정(+ 고정점 확인 판정 같은 수).
     #[test]
     fn exhaustive_decisions_keep_the_state_machine_invariants() {
         let phases = exhaustive_phases();
         let observations = exhaustive_observations();
         // 열거가 줄면 이 검사가 조용히 얇아진다
-        assert_eq!((phases.len(), observations.len()), (76, 18_432));
+        assert_eq!((phases.len(), observations.len()), (76, 36_864));
         let mut violations = ExhaustiveViolations::default();
         let mut checked = 0u64;
         for &phase in &phases {
@@ -1491,13 +1611,13 @@ mod tests {
 
     /// 콘솔에 **다른 사용자**(주인이 아닌 계정 — 풀림 · 잠김 둘 다)가 있으면 어느 출발 상태 · 어느 관찰에서도 받지 않는다: net 을 띄우지 않고
     /// (= 도우미도 뜨지 않는다), 떠 있던 net · 뷰어 세션은 내리며, 쉼으로 간다. 주인 앱을 그 콘솔에 띄우거나 뷰어를 `hostHandover` 로 넘기는
-    /// 것(뷰어가 자동 재접속한다) · 그 사람의 데스크톱을 원격이 넘겨받은 것으로 보는 것("인계됨" · 인계 파일)도 금지. 출발 상태 76 × 관찰 6,912.
+    /// 것(뷰어가 자동 재접속한다) · 그 사람의 데스크톱을 원격이 넘겨받은 것으로 보는 것("인계됨" · 인계 파일)도 금지. 출발 상태 76 × 관찰 13,824.
     #[test]
     fn exhaustive_another_users_console_is_never_received() {
         let phases = exhaustive_phases();
         let observations: Vec<_> =
             exhaustive_observations().into_iter().filter(|o| o.console_session.is_some() && matches!(o.console_user, LogonConsoleUser::OtherUser { .. })).collect();
-        assert_eq!(observations.len(), 6_912);
+        assert_eq!(observations.len(), 13_824);
         let mut violations = ExhaustiveViolations::default();
         let mut checked = 0u64;
         for &phase in &phases {

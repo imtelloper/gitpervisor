@@ -38,6 +38,9 @@ pub(crate) enum LogonLeaseConnection {}
 pub(crate) const LOGON_LEASE_GRANT_TIMEOUT: Duration = Duration::from_secs(15);
 /// `Status` · `RevokePeer` · `Disable` — 서비스가 곧바로 답한다.
 pub(crate) const LOGON_LEASE_QUICK_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
+/// `SessionEnding` 의 답 — 앱이 로그오프 통지를 받고 끝나는 길이라 짧다. Windows 는 그 통지 뒤 약 5초면 앱을 끝내고, 그 안에 인계 요청과
+/// net 의 `Bye` 까지 나가야 한다(잰 앱 정리 0.3 ~ 1.2초, remote-logon-screen §4.5 (1) 1).
+pub(crate) const LOGON_LEASE_SESSION_ENDING_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -318,6 +321,31 @@ fn exchange_on_lease(connection: &Mutex<LogonLeaseConnection>, request: &LogonLe
         let _ = (connection, request);
         None
     }
+}
+
+/// 이 Windows 세션이 끝난다고 서비스에 알린다(remote-logon-screen §4.3 끝나는 콘솔) — 임대를 쥔 연결로만. 못 알려도 끝나는 길은 그대로
+/// 간다: 서비스가 끝나는 세션에 도우미를 띄우고 뷰어가 그 화면에 붙었다 넘어오던 예전 길이다.
+pub(crate) fn announce_session_ending(lease: &LogonLease) {
+    #[cfg(windows)]
+    {
+        let Some(connection) = lease.connection_for_requests() else { return };
+        // 연결을 기다리지 않는다 — 다른 요청(설정 화면의 상태 조회 등)이 쓰는 중이면 그 답 기한(3초)만큼 인계 요청이 밀린다
+        let mut connection = match connection.try_lock() {
+            Ok(connection) => connection,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                log::warn!("[remote-logon] the lease connection is busy — the logon service is not told that this session is ending");
+                return;
+            }
+        };
+        match connection.exchange(&LogonLeaseRequest::SessionEnding, LOGON_LEASE_SESSION_ENDING_REPLY_TIMEOUT) {
+            Ok(LogonLeaseReply::Applied) => log::info!("[remote-logon] told the logon service that this Windows session is ending"),
+            Ok(reply) => log::warn!("[remote-logon] the logon service answered SessionEnding with {reply:?}"),
+            Err(e) => log::warn!("[remote-logon] the logon service was not told that this session is ending: {e}"),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = lease;
 }
 
 /// net 이 막 떴다 — 서비스가 맡긴 잠금을 걸고, 사본의 키가 이 net 의 키와 다르면 사본을 끈다(§3.3 2 · §4.5 (1) 8). 링크 락을 쥔 채

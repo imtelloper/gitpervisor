@@ -1031,8 +1031,14 @@ pub(crate) fn host_net_shutdown() {
     let Some(HostNetChild { mut process, mut stdin, reply_waiters, logon_lease, .. }) = child else {
         return;
     };
+    let handover_request = host_net_exit_request(windows_session_is_ending(), logon_lease.state);
+    if handover_request.is_some() {
+        // 인계를 청하기 **전에** 알린다 — 뷰어는 인계 Bye 를 받자마자 다시 걸고, 그때 서비스가 이 세션이 끝나는 중임을 알아야 여기에 도우미를
+        // 띄우지 않고 새 로그온 화면이 설 때까지 그 접속을 쥔다(remote-logon-screen §4.3 끝나는 콘솔)
+        crate::remote_logon_lease::announce_session_ending(&logon_lease);
+    }
     // 답은 기다리지 않고 받을 자리만 쥔다(놓으면 읽기 스레드가 "늦은 답"으로 적는다) — net 은 요청을 뒤의 EOF 보다 먼저 읽어 인계로 끝난다
-    let _handover_reply = host_net_exit_request(windows_session_is_ending(), logon_lease.state).and_then(|request| {
+    let _handover_reply = handover_request.and_then(|request| {
         let Some((request_id, reply_rx)) = reply_waiters.lock().unwrap_or_else(|e| e.into_inner()).register() else {
             log::warn!("[remote-logon] this Windows session is ending, but the host net link is already closed — no handover request");
             return None;

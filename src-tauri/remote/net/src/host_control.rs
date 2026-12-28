@@ -35,6 +35,14 @@ impl HostGuiSender {
     }
 }
 
+#[cfg(test)]
+impl HostGuiSender {
+    /// 받는 곳이 없는 송신자 — 보낸 것은 버려진다.
+    pub(crate) fn detached() -> Self {
+        Self(mpsc::unbounded_channel().0)
+    }
+}
+
 pub struct HostGuiLink {
     /// 채널이 닫히면 GUI 가 떠난 것이다(stdin EOF · 링크 오류).
     pub requests: mpsc::Receiver<GuiToHostNetMessage>,

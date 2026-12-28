@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnv
 use windows_sys::Win32::System::EventLog::{RegisterEventSourceW, ReportEventW, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE};
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, CreatePipe, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, CreatePipe, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSDisconnectSession, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx, WTSINFOEXW,
@@ -703,6 +703,16 @@ pub(crate) fn wait_for_logon_pipe_client(pipe: HANDLE, name: &str) -> io::Result
         return Err(os_error(&format!("client of {name}")));
     }
     Ok(client)
+}
+
+/// 붙어 있는 클라이언트 프로세스의 Windows 세션 번호 — 클라이언트가 보낸 값이 아니라 커널이 아는 값이다.
+pub(crate) fn logon_pipe_client_session(pipe: HANDLE, name: &str) -> io::Result<u32> {
+    let mut session = 0u32;
+    // SAFETY: 클라이언트가 붙은 파이프 서버 핸들.
+    if unsafe { GetNamedPipeClientSessionId(pipe, &mut session) } == 0 {
+        return Err(os_error(&format!("session of the client of {name}")));
+    }
+    Ok(session)
 }
 
 pub(crate) fn disconnect_logon_pipe_client(pipe: HANDLE, name: &str) -> io::Result<()> {

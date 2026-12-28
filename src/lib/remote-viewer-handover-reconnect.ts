@@ -5,7 +5,7 @@
 // 있어 다른 호스트로 갈 길이 없다. 인계 공백(서비스 net 이 Bye 를 보내고 사용자 net 이 뜨기까지)에는 아무도 그 키로 받지 않아
 // 시도가 connectionLost 로 끝나고, 서비스가 아직 인계 대기 중이면 Busy 로 거절된다 — 둘 다 계속할 사유다. 시간당 상한 초과
 // (`denied:rejected`)를 비롯한 나머지는 다시 걸어도 같으므로 멈춘다.
-import type { RemoteViewerEndReason } from "./remote-viewer-session";
+import type { RemoteViewerEndReason, RemoteViewerLinkView } from "./remote-viewer-session";
 
 // 사용자 net 은 Bye 뒤 0.5~2.2초에 선다(0.95.12 VM 실측). 그 안에 끝나는 시도는 Busy(서비스가 아직 키를 쥠)뿐이라 초반을 촘촘히 둔다 —
 // 아무도 키를 안 쥔 공백의 시도는 끝나지 않고 뷰어 net 기한(`VIEWER_CONNECT_TIMEOUT_MS` 20초)까지 버틴다. 그 안에서 QUIC Initial
@@ -31,6 +31,17 @@ export function remoteViewerHandoverFollowOf(reason: RemoteViewerEndReason, logo
   if (reason.reason === "hostHandover") return "userApp";
   if (reason.reason === "hostShutdown" && logonScreen) return "hostRestart";
   return null;
+}
+
+/**
+ * "승인을 기다리는 중" 대신 다시 접속 중 카드를 그리는가. `follow` = 지금 묶음이 따라가는 것(묶음이 없거나 바로 접속 재접속이면 null).
+ * 로그온 화면 서비스는 끝나는 콘솔(로그오프 중) · 전환 중인 콘솔에서 접속을 받은 채 새 로그온 화면이 설 때까지 쥔다
+ * (DOCS/remote-logon-screen-design.md §4.3 끝나는 콘솔) — 그동안 뷰어 net 의 상태는 승인 대기에 머문다(`Granted` 뒤 `HelloAck` 전).
+ * 그때 "원격 PC 에 승인 창이 떠 있다"는 틀린 안내다. 따라가는 묶음은 로그온 접속을 켠 기기에서만 열리고 그 기기는 바로 접속 기기라
+ * 승인 창을 기다릴 일이 없다.
+ */
+export function remoteViewerApprovalWaitIsReconnect(phase: RemoteViewerLinkView["phase"], follow: RemoteViewerHandoverFollow | null): boolean {
+  return phase === "awaitingApproval" && follow !== null;
 }
 
 export type RemoteViewerHandoverReconnectPlan =

@@ -1261,6 +1261,22 @@ console.log("뷰어 창 — 로그온 화면 인계 자동 재접속");
     const viewerSession = read("src/components/remote/RemoteViewerSession.tsx");
     const ipcSource = read("src/lib/ipc.ts");
     const command = read("src-tauri/src/commands/remote.rs");
+    // 서비스가 접속을 쥐고 새 로그온 화면을 기다리는 동안(끝나는 콘솔) 뷰어 net 은 승인 대기에 머문다 — 따라가는 묶음에서는 그것도 다시 접속 중이다
+    check(
+      "따라가는 묶음의 승인 대기는 다시 접속 중으로 그린다(승인 창 안내가 아니다)",
+      handover.remoteViewerApprovalWaitIsReconnect("awaitingApproval", "userApp") &&
+        handover.remoteViewerApprovalWaitIsReconnect("awaitingApproval", "hostRestart") &&
+        !handover.remoteViewerApprovalWaitIsReconnect("awaitingApproval", null) &&
+        !handover.remoteViewerApprovalWaitIsReconnect("connecting", "userApp") &&
+        !handover.remoteViewerApprovalWaitIsReconnect("connected", "userApp") &&
+        !handover.remoteViewerApprovalWaitIsReconnect("disconnected", "userApp"),
+    );
+    check(
+      "다시 접속 중 카드와 승인 대기 안내가 그 판정을 같이 쓴다(둘이 겹치거나 둘 다 빠지지 않는다)",
+      /const approvalWaitIsReconnect = remoteViewerApprovalWaitIsReconnect\(link\.phase, reconnect\?\.follow \?\? null\);/.test(viewerSession) &&
+        /\{reconnect !== null && \(link\.phase === "disconnected" \|\| link\.phase === "connecting" \|\| approvalWaitIsReconnect\) && \(/.test(viewerSession) &&
+        /\{\(\(link\.phase === "awaitingApproval" && !approvalWaitIsReconnect\) \|\| \(link\.phase === "connecting" && reconnect === null\)\) && \(/.test(viewerSession),
+    );
     check(
       "따라가는 묶음(인계 · 다시 시작)의 시도만 handover 로 접속한다",
       /const handover = \(reconnectSeriesRef\.current\?\.follow \?\? null\) !== null;/.test(viewerSession) && /ipc\.remoteViewerConnect\(sessionId, onLinkMessage, handover, videoCursor, screenCodec, h264Fallback, screenProfileRef\.current\)/.test(viewerSession),

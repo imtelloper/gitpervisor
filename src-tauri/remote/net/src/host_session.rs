@@ -3,6 +3,7 @@
 //! 판단은 여기서 하지 않는다. 누구를 받을지는 코어(`host_runtime`)가 `HostPolicy` 에 묻고, 뷰어가 보낸 메시지를 어떻게
 //! 다룰지는 `host::route_viewer_message` 가 정한다 — 이 파일은 그 결과를 스트림과 도우미 링크로 옮긴다.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1093,6 +1094,48 @@ async fn agent_loss_end_reason(
     }
 }
 
+/// 세션 시작에서 도우미 링크를 기다린다. 로그온 모드에서는 서비스가 끝나는 콘솔 · 전환 중인 콘솔에 도우미를 띄우지 않고 답을 미루므로
+/// (remote-logon-screen §4.3 끝나는 콘솔 — 수십 초까지) 그동안 서비스의 끝내기와 뷰어의 떠남을 같이 본다: 안 보면 멈추는 서비스가 이 세션을
+/// 끝내지 못하고, 떠난 뷰어의 다음 접속이 Busy 로 거절된다. `Err` = 도우미가 서기 전에 세션이 그 사유로 끝났다. `End` 가 아닌 명령은
+/// `deferred` 에 모아 세션 루프가 먼저 꺼내 쓴다([`next_host_conn_command`]). 사용자 앱의 net 은 도우미를 스스로 띄워 곧 끝나므로 그대로 기다린다.
+async fn agent_link_or_session_end(
+    launch: impl std::future::Future<Output = std::io::Result<HostAgentLink>>,
+    commands: &mut mpsc::UnboundedReceiver<HostConnCommand>,
+    viewer_messages: &mut mpsc::Receiver<ViewerToHostMessage>,
+    deferred: &mut VecDeque<HostConnCommand>,
+    logon_screen: bool,
+) -> Result<std::io::Result<HostAgentLink>, RemoteSessionEndReason> {
+    if !logon_screen {
+        return Ok(launch.await);
+    }
+    tokio::pin!(launch);
+    loop {
+        tokio::select! {
+            launched = &mut launch => return Ok(launched),
+            command = commands.recv() => match command {
+                Some(HostConnCommand::End(reason)) => return Err(reason),
+                None => return Err(RemoteSessionEndReason::HostShutdown),
+                Some(command) => deferred.push_back(command),
+            },
+            message = viewer_messages.recv() => match message {
+                None => return Err(RemoteSessionEndReason::ConnectionLost),
+                Some(ViewerToHostMessage::Bye { .. }) => return Err(RemoteSessionEndReason::ViewerLeft),
+                // `HelloAck` 전의 뷰어는 세션 메시지를 보내지 않는다 — 와도 따를 도우미가 없다
+                Some(_) => {}
+            },
+        }
+    }
+}
+
+/// 세션 루프의 다음 명령 — 도우미를 기다리는 동안 미뤄 둔 것이 먼저다. 미룬 것을 꺼내는 일은 첫 poll 에서 끝나므로 select 가 이 갈래를
+/// 버려도 잃는 명령이 없다.
+async fn next_host_conn_command(deferred: &mut VecDeque<HostConnCommand>, commands: &mut mpsc::UnboundedReceiver<HostConnCommand>) -> Option<HostConnCommand> {
+    match deferred.pop_front() {
+        Some(command) => Some(command),
+        None => commands.recv().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_host_session(
     ctx: &HostConnectionContext,
@@ -1116,8 +1159,24 @@ async fn run_host_session(
 
     // 도우미는 세션이 시작될 때 띄운다. 캡쳐는 HelloAck 뒤에만 시작한다(§5.2 5번 줄)
     let ready_wait = Duration::from_millis(AGENT_READY_TIMEOUT_MS);
+    let mut deferred_commands = VecDeque::new();
+    let launched = match agent_link_or_session_end((ctx.agent_launcher)(), &mut commands, &mut viewer_messages, &mut deferred_commands, logon_screen).await {
+        Ok(launched) => launched,
+        Err(reason) => {
+            // 뜬 도우미가 없으니 정리할 것도 없다 — 끝 알림과 작별 인사만 한다
+            eprintln!("remote-net: session {} ended while it waited for its agent: {}", session.session_id, conn_log_value(&reason));
+            announce_session_ending(ctx);
+            let viewer_already_gone = matches!(reason, RemoteSessionEndReason::ViewerLeft | RemoteSessionEndReason::ConnectionLost);
+            if !viewer_already_gone && write_control_message(&mut control_tx, &HostToViewerMessage::Bye { reason }).await.is_ok() {
+                close_after_last_message(conn, control_tx).await;
+            } else {
+                close_connection_now(conn);
+            }
+            return (reason, None, false);
+        }
+    };
     let started_agent = async {
-        let HostAgentLink { mut reader, mut writer, child } = (ctx.agent_launcher)().await.map_err(|e| format!("agent could not be started: {e}"))?;
+        let HostAgentLink { mut reader, mut writer, child } = launched.map_err(|e| format!("agent could not be started: {e}"))?;
         note_agent_pid(ctx, child.as_ref().and_then(|child| Some((child.process.id()?, child.exe.as_path()))));
         let opened = tokio::time::timeout(ready_wait, open_local_link(&mut reader, &mut writer, &ctx.app_version)).await;
         let start = NetToAgentMessage::SessionStart { label: session.name.clone(), permission, unattended: false };
@@ -1273,7 +1332,7 @@ async fn run_host_session(
             let screen_reset_wait = std::iter::once(&video).chain(&extra_views.relays).filter_map(|relay| relay.screen_reset.wait_ms(relay.session_ms())).min();
             // 도우미 링크에 쓰다 실패 = 도우미가 죽었다, 제어 스트림에 쓰다 실패 = 뷰어가 사라졌다
             let (agent_write, viewer_write): (std::io::Result<()>, std::io::Result<()>) = tokio::select! {
-                command = commands.recv() => match command {
+                command = next_host_conn_command(&mut deferred_commands, &mut commands) => match command {
                     Some(HostConnCommand::End(reason)) => break 'session reason,
                     // 코어가 사라졌다 = 프로세스가 내려가는 중
                     None => break 'session RemoteSessionEndReason::HostShutdown,
