@@ -287,11 +287,21 @@ export function ScheduledTasksView() {
   const askConfirm = useUi((s) => s.askConfirm);
   const [includeMicrosoft, setIncludeMicrosoft] = useState(false);
 
-  // 폴링하지 않는다(StartupView 와 같은 이유) — 마지막·다음 실행 시각은 새로고침으로 갱신한다.
+  /** 여기서 방금 실행한 작업 — 끝날 때까지만 다시 읽는다. */
+  const [launched, setLaunched] = useState<{ path: string; until: number } | null>(null);
+
+  // 평소에는 폴링하지 않는다(StartupView 와 같은 이유). [지금 실행]한 작업이 도는 동안만 예외다 — 안 그러면 끝난 뒤에도
+  // "실행 중"으로 남아 결과를 볼 수 없다. 끝나지 않는 작업도 있어 1분에서 그만둔다.
   const tasks = useQuery({
     queryKey: ["pccare-tasks", includeMicrosoft],
     queryFn: () => ipc.scheduledTasksList(includeMicrosoft),
     retry: false,
+    refetchInterval: (q) =>
+      launched &&
+      Date.now() < launched.until &&
+      q.state.data?.tasks.some((r) => r.path === launched.path && (r.state === "running" || r.state === "queued"))
+        ? 2000
+        : false,
   });
   const refreshTasks = () => void qc.invalidateQueries({ queryKey: ["pccare-tasks"] });
   const { busy, execute } = useElevatableToggle(refreshTasks);
@@ -319,7 +329,13 @@ export function ScheduledTasksView() {
       message: t.confirmRun(name),
       detail: path,
       confirmLabel: t.runNow,
-      onConfirm: () => execute(path, (elevate) => ipc.scheduledTaskRun(path, elevate), t.runStarted(name)),
+      onConfirm: () =>
+        execute(
+          path,
+          (elevate) =>
+            ipc.scheduledTaskRun(path, elevate).then(() => setLaunched({ path, until: Date.now() + 60_000 })),
+          t.runStarted(name),
+        ),
     });
 
   const taskItems = tasks.data?.tasks ?? [];
