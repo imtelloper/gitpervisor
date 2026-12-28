@@ -222,8 +222,9 @@ struct ScreenProfileCapture {
     window_extra: u32,
 }
 
-/// 단계 → 캡쳐 인자. 화소 예산은 짧은 변이 아니라 화소 수다 — 인코드 · 디코드 시간이 화소 수를 따라 울트라와이드 · 16:10 · 세로 화면도 같은 장 수가 나온다.
-fn screen_profile_capture(profile: RemoteScreenProfile) -> ScreenProfileCapture {
+/// 단계(와 그 실행의 스트림 프로필) → 캡쳐 인자. 화소 예산은 짧은 변이 아니라 화소 수다 — 인코드 · 디코드 시간이 화소 수를 따라 울트라와이드 · 16:10 ·
+/// 세로 화면도 같은 장 수가 나온다.
+fn screen_profile_capture(profile: RemoteScreenProfile, codec_profile: gpv_screen_codec::ScreenCodecProfile) -> ScreenProfileCapture {
     const PIXELS_1080P: u64 = 1920 * 1080;
     const PIXELS_720P: u64 = 1280 * 720;
     // 느린 회선: 2Mbps(RTT 40ms)에서 1080p 전체 화면 동영상을 720p 로 보내면 화질 눈금이 가장 거친 값(44)에 붙어 초당 6~8장 · 지연 p50 0.3초대였다.
@@ -242,6 +243,11 @@ fn screen_profile_capture(profile: RemoteScreenProfile) -> ScreenProfileCapture 
         RemoteScreenProfile::TextFirst | RemoteScreenProfile::Unknown => ScreenProfileCapture { pixels_max: None, fps: None, columns_min: 1, window_extra: 0 },
         RemoteScreenProfile::VideoSharp => ScreenProfileCapture { pixels_max: Some(PIXELS_1080P), fps: Some(30), columns_min: VIDEO_COLUMNS_MIN, window_extra: VIDEO_WINDOW_EXTRA },
         RemoteScreenProfile::VideoSmooth => ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(60), columns_min: VIDEO_COLUMNS_MIN, window_extra: VIDEO_WINDOW_EXTRA },
+        // 큰 블록 프로필은 같은 2Mbps 에 720p 가 들어간다 — 요청 창 +1 · 가장 거친 눈금(`SCREEN_RATE_COARSEST_QUALITY_LARGE_BLOCK`)과 함께 재서 정했다
+        // (2026-12-27, 설계서 §4.8). 창 +0 은 링크 모의에서 장마다 많이 바뀌는 동영상이 초당 12장에 못 닿았다.
+        RemoteScreenProfile::SlowLink if codec_profile == gpv_screen_codec::ScreenCodecProfile::LargeBlock => {
+            ScreenProfileCapture { pixels_max: Some(PIXELS_720P), fps: Some(20), columns_min: 1, window_extra: 1 }
+        }
         RemoteScreenProfile::SlowLink => ScreenProfileCapture { pixels_max: Some(PIXELS_432P), fps: Some(20), columns_min: 2, window_extra: 0 },
     };
     // 측정용 — 가짜 도우미 빌드에만 있다(느린 회선의 크기 · 기둥 · 창을 바꿔 재려고)
@@ -283,7 +289,7 @@ pub(crate) fn capture_spec_with_screen_profile(
     if args.encoder != NativeCaptureEncoder::ScreenCodec {
         return spec;
     }
-    let shape = screen_profile_capture(profile);
+    let shape = screen_profile_capture(profile, args.codec_profile);
     (args.width, args.height) = screen_profile_frame_size(args.width, args.height, shape.pixels_max);
     if let Some(fps) = shape.fps {
         args.fps = fps;
@@ -301,12 +307,12 @@ pub(crate) fn capture_spec_with_screen_profile(
 /// (보조 화면 경로는 이것을 부르지 않는다). H.264 후보 · 읽히지 않는 인자 · 보정 0 은 그대로 둔다.
 pub(crate) fn capture_spec_with_screen_window_extra(spec: crate::capture_supervisor::CaptureChildSpec, profile: RemoteScreenProfile) -> crate::capture_supervisor::CaptureChildSpec {
     use crate::native_capture::{parse_native_capture_args, NativeCaptureEncoder, NATIVE_CAPTURE_ARG};
-    let window_extra = screen_profile_capture(profile).window_extra;
-    if window_extra == 0 || spec.args.first().map(String::as_str) != Some(NATIVE_CAPTURE_ARG) {
+    if spec.args.first().map(String::as_str) != Some(NATIVE_CAPTURE_ARG) {
         return spec;
     }
     let Ok(mut args) = parse_native_capture_args(&spec.args[1..]) else { return spec };
-    if args.encoder != NativeCaptureEncoder::ScreenCodec {
+    let window_extra = screen_profile_capture(profile, args.codec_profile).window_extra;
+    if window_extra == 0 || args.encoder != NativeCaptureEncoder::ScreenCodec {
         return spec;
     }
     args.window_extra = window_extra;
@@ -320,13 +326,11 @@ pub(crate) fn capture_spec_with_screen_window_extra(spec: crate::capture_supervi
 const SCREEN_CODEC_VIDEO_STEPS: &[RemoteScreenProfile] = &[RemoteScreenProfile::VideoSmooth, RemoteScreenProfile::SlowLink];
 
 /// 큰 블록 프로필(stc3)로 보내는 [화면] 단계 — `SCREEN_CODEC_VIDEO_STEPS` 와 같은 규칙이고, 뷰어가 stc3 을 알렸으면 이 표가 먼저다.
-/// 지금은 비어 있다: 화질 눈금 범위가 모든 단계에 같은 동안(가장 거친 값 44)에는 그림을 키우면 장 수가 모자라고, 432p 그대로면 이득이 눈에 안 보인다
-/// (설계서 §4.8). 느린 회선을 여기에 넣는 것은 그 범위와 함께 정한다(§12).
-const SCREEN_CODEC_LARGE_BLOCK_STEPS: &[RemoteScreenProfile] = &[];
+const SCREEN_CODEC_LARGE_BLOCK_STEPS: &[RemoteScreenProfile] = &[RemoteScreenProfile::SlowLink];
 
 /// 주 화면 stc 실행의 스트림 프로필 — 사용자가 고른 [화면] 단계와 뷰어가 stc2 · stc3 을 알렸는가(`CaptureStart.screen_codec_video` · `screen_codec_large_block`)의
 /// 함수 하나다. 망 상태 · 처리 시간 · 화면 내용 · 해상도로 고르지 않는다(단계가 바뀌지 않으면 프로필도 그대로다). stc2 를 알리지 않은 뷰어에게는 늘
-/// stc1 이고, stc3 을 알리지 않은 뷰어(지금의 출하 빌드)에게는 stc2 까지다.
+/// stc1 이고, stc3 을 알리지 않은 뷰어(v0.31.0 까지)에게는 stc2 까지다.
 pub(crate) fn screen_codec_profile_for_step(profile: RemoteScreenProfile, viewer_accepts_video: bool, viewer_accepts_large_block: bool) -> gpv_screen_codec::ScreenCodecProfile {
     if viewer_accepts_large_block && SCREEN_CODEC_LARGE_BLOCK_STEPS.contains(&profile) {
         gpv_screen_codec::ScreenCodecProfile::LargeBlock
@@ -578,7 +582,7 @@ mod screen_profile_tests {
         }
     }
 
-    /// 요청 창 보정은 동영상 두 단계의 stc 후보에만 붙는다 — 다른 단계 · H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로.
+    /// 요청 창 보정은 동영상 두 단계의 stc 후보에 붙는다(stc3 느린 회선은 아래 시험) — 다른 단계 · H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로.
     /// 붙은 인자는 SYSTEM 캡쳐 중계가 받는 정규형이다.
     #[test]
     fn the_request_window_extra_goes_only_on_the_video_screen_codec_candidates() {
@@ -603,13 +607,13 @@ mod screen_profile_tests {
     /// 얼린 계약: 단계 × 뷰어가 알린 이름(stc1 만 · stc2 까지 · stc3 까지). 단계 표 둘을 바꾸면 이 표가 빨개진다 — 표와 설계서 §7 을 같이 고친다.
     #[test]
     fn the_stream_profile_is_a_function_of_the_screen_step_and_the_viewers_announcement() {
-        use gpv_screen_codec::ScreenCodecProfile::{Screen, Video};
+        use gpv_screen_codec::ScreenCodecProfile::{LargeBlock, Screen, Video};
         use RemoteScreenProfile::{SlowLink, TextFirst, Unknown, VideoSharp, VideoSmooth};
         for (profile, want) in [
             (TextFirst, [Screen, Screen, Screen]),
             (VideoSharp, [Screen, Screen, Screen]),
             (VideoSmooth, [Screen, Video, Video]),
-            (SlowLink, [Screen, Video, Video]),
+            (SlowLink, [Screen, Video, LargeBlock]),
             (Unknown, [Screen, Screen, Screen]),
         ] {
             let got = [(false, false), (true, false), (true, true)].map(|(video, large_block)| screen_codec_profile_for_step(profile, video, large_block));
@@ -617,22 +621,21 @@ mod screen_profile_tests {
         }
     }
 
-    /// 큰 블록 프로필의 실행은 단계의 크기 · 장 수 · 요청 창을 그대로 따르되 기둥은 늘 하나(싣지 않는다)이고, 스레드 몫은 기둥 여럿인 실행과 같다.
+    /// 느린 회선의 크기 · 기둥 · 스레드 · 요청 창은 스트림 프로필까지 보고 정한다: stc3 은 큰 그림 · 기둥 하나 · 넓은 스레드 몫 · 창 +1, 나머지는 옛 모양 그대로다.
     #[test]
-    fn a_large_block_run_keeps_the_step_but_has_one_column_and_the_wide_thread_share() {
+    fn the_slow_link_step_sends_a_larger_picture_with_the_large_block_profile() {
         use gpv_screen_codec::ScreenCodecProfile::{LargeBlock, Video};
-        let line = |codec_profile, profile, screens| {
-            let stc = screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, 1920, 1080, DEFAULT_BOX);
-            let spec = capture_spec_with_screen_profile(capture_spec_with_codec_profile(stc, codec_profile), profile, DESKTOP, screens);
-            let args = capture_spec_with_screen_window_extra(spec, profile).args;
+        let line = |codec_profile, (width, height), screens| {
+            let stc = screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, width, height, DEFAULT_BOX);
+            let spec = capture_spec_with_screen_profile(capture_spec_with_codec_profile(stc, codec_profile), RemoteScreenProfile::SlowLink, DESKTOP, screens);
+            let args = capture_spec_with_screen_window_extra(spec, RemoteScreenProfile::SlowLink).args;
             assert_eq!(parse_native_capture_args(&args[1..]).unwrap().to_child_args(), args);
             args[5..].join(" ")
         };
-        let (slow, smooth) = (RemoteScreenProfile::SlowLink, RemoteScreenProfile::VideoSmooth);
-        assert_eq!(line(Video, slow, 1), "--size 768x432 --fps 20 --max-kbps 8000 --threads 10 --columns 2 --codec-profile video");
-        assert_eq!(line(LargeBlock, slow, 1), "--size 768x432 --fps 20 --max-kbps 8000 --threads 10 --codec-profile large-block");
-        assert_eq!(line(LargeBlock, slow, 2), "--size 768x432 --fps 20 --max-kbps 8000 --threads 5 --codec-profile large-block");
-        assert_eq!(line(LargeBlock, smooth, 1), "--size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --window-extra 1 --codec-profile large-block");
+        assert_eq!(line(Video, (1920, 1080), 1), "--size 768x432 --fps 20 --max-kbps 8000 --threads 10 --columns 2 --codec-profile video");
+        assert_eq!(line(LargeBlock, (1920, 1080), 1), "--size 1280x720 --fps 20 --max-kbps 8000 --threads 10 --window-extra 1 --codec-profile large-block");
+        assert_eq!(line(LargeBlock, (3840, 2160), 2), "--size 1280x720 --fps 20 --max-kbps 8000 --threads 5 --window-extra 1 --codec-profile large-block");
+        assert_eq!(line(LargeBlock, (1024, 768), 1), "--size 1024x768 --fps 20 --max-kbps 8000 --threads 10 --window-extra 1 --codec-profile large-block");
     }
 
     /// 동영상 프로필은 stc 후보에만 정규형 자리(`--window-extra` 뒤 · `--no-cursor` 앞)로 실린다. 화면 프로필 · H.264 후보 · 읽히지 않는 인자는 그대로.

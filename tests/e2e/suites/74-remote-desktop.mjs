@@ -53,7 +53,7 @@ const SCREEN_PROFILE_EXPECT = {
   textFirst: { fps: 60, budget: null, columnsMin: 1 },
   videoSharp: { fps: 30, budget: [1920, 1080], columnsMin: 4 },
   videoSmooth: { fps: 60, budget: [1280, 720], columnsMin: 4 },
-  slowLink: { fps: 20, budget: [768, 432], columnsMin: 2 },
+  slowLink: { fps: 20, budget: [1280, 720], columnsMin: 2 },
 };
 // stc3(큰 블록 프로필) · stc2(동영상 프로필)로 보내는 [화면] 단계 — 도우미의 표 두 줄(capture_args.rs)을 읽는다. stc3 표가 먼저다. 그 표를 바꿔도
 // 이 스위트는 고치지 않는다. 주 화면만이다 — 보조 화면 창은 어느 단계든 stc1 이다.

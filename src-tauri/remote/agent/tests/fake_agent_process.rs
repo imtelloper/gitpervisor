@@ -321,7 +321,7 @@ fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
     assert!(log.iter().any(|line| line.contains("capture: screen codec 768x432, at most 20 fps, 2 columns")), "{log:#?}");
 }
 
-/// 스트림 프로필은 [화면] 단계가 정한다 — 스위치 없이 부드럽게 · 느린 회선은 stc2, 글자 우선 · 선명은 stc1 이다(stc3 으로 보내는 단계는 아직 없다).
+/// 스트림 프로필은 [화면] 단계가 정한다 — 스위치 없이 부드럽게는 stc2, 느린 회선은 stc3(그 이름을 모르는 뷰어에게는 stc2), 글자 우선 · 선명은 stc1 이다.
 /// 뷰어가 알리지 않은 이름(`CaptureStart.screen_codec_video` · `screen_codec_large_block` 꺼짐)은 어느 단계 · 스위치에서도 나오지 않는다. 측정용 강제:
 /// `screen` 은 얼린 단계도 stc1, `video` · `large-block` 은 글자 우선 밖을 stc2 · stc3 으로.
 fn the_screen_step_picks_the_stream_profile_and_the_switch_only_forces_it() {
@@ -329,7 +329,7 @@ fn the_screen_step_picks_the_stream_profile_and_the_switch_only_forces_it() {
     // 둘째 칸 = 뷰어가 아는 가장 새 이름
     let cases = [
         (None, "stc3", RemoteScreenProfile::VideoSmooth, "stc2"),
-        (None, "stc3", RemoteScreenProfile::SlowLink, "stc2"),
+        (None, "stc3", RemoteScreenProfile::SlowLink, "stc3"),
         (None, "stc3", RemoteScreenProfile::VideoSharp, "stc1"),
         (None, "stc3", RemoteScreenProfile::TextFirst, "stc1"),
         (None, "stc2", RemoteScreenProfile::VideoSmooth, "stc2"),

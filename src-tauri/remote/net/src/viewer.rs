@@ -465,10 +465,8 @@ fn viewer_screen_pull_to_host(pull: &GuiToViewerNetMessage) -> Option<ViewerToHo
     }
 }
 
-/// 이 뷰어가 받는 화면 코덱 이름 — `Hello.screen_codecs` 로 알리는 것과 받는 것이 이 목록 하나다. 창의 디코더는 stc3 도 풀지만 그것을 보내는 [화면] 단계가
-/// 아직 없어(도우미의 `SCREEN_CODEC_LARGE_BLOCK_STEPS` 가 비어 있다) 시험 빌드만 알린다: 알리는 판이 나가는 날부터 그 이름의 문법을 못 바꾼다(설계서 §4.6).
-const VIEWER_SCREEN_CODECS: &[&str] =
-    if cfg!(feature = "local-test-relay") { &[SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME, SCREEN_CODEC_LARGE_BLOCK_NAME] } else { &[SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME] };
+/// 이 뷰어가 받는 화면 코덱 이름 — `Hello.screen_codecs` 로 알리는 것과 받는 것이 이 목록 하나다. 이름을 알린 판이 나간 뒤에는 그 이름의 문법을 바꾸지 않는다(설계서 §4.6).
+const VIEWER_SCREEN_CODECS: &[&str] = &[SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME, SCREEN_CODEC_LARGE_BLOCK_NAME];
 
 /// 머리가 말하는 실행이 이 뷰어가 받을 수 있는 것인지 — 받을 수 있으면 GUI 에 넘길 크기와, H.264 면 프레임 검사에 쓸 NAL 길이 바이트 수.
 /// 크기는 호스트가 적은 숫자가 아니라 avcC 의 SPS · 화면 코덱의 스트림 머리에서 읽는다. `screen_codec_announced` = `Hello.screen_codecs` 로
@@ -1359,9 +1357,7 @@ mod tests {
         };
         match viewer_hello(&start) {
             ViewerToHostMessage::Hello { minor, app, hide_video_cursor, screen_codecs, video_mode, screen_profile, .. } => {
-                // 출하 빌드는 보내는 단계가 없는 stc3 을 알리지 않는다
-                let names = if cfg!(feature = "local-test-relay") { "stc1 stc2 stc3" } else { "stc1 stc2" };
-                assert_eq!((minor, app.as_deref(), hide_video_cursor, screen_codecs.join(" ").as_str()), (REMOTE_WIRE_MINOR, Some("0.30.0"), false, names));
+                assert_eq!((minor, app.as_deref(), hide_video_cursor, screen_codecs.join(" ").as_str()), (REMOTE_WIRE_MINOR, Some("0.30.0"), false, "stc1 stc2 stc3"));
                 // 단계는 늘 싣는다(옛 호스트는 버린다) — 안전망은 `video_mode` 로 간다
                 assert_eq!((video_mode, screen_profile), (false, Some(RemoteScreenProfile::VideoSharp)));
             }
@@ -1677,13 +1673,9 @@ mod tests {
         assert!(matches!(forward_test_run(&mut h264.as_slice(), &sink, 3840, 2160, true, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
         assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(sent)), SentToGui::Video(11)] if sent.screen.is_none() && sent.width == 1920));
 
-        // 동영상 프로필(stc2) · 큰 블록 프로필(stc3) — 알린 이름이면 받고, 알리지 않은 이름(출하 빌드의 stc3)이면 끊는다
+        // 동영상 프로필(stc2) · 큰 블록 프로필(stc3) — 이 뷰어는 그 이름도 알리므로 받는다
         for (name, profile_header) in &profiles {
             let run_header = RemoteVideoStreamHeader { run_id: 12, screen: Some(RemoteScreenStreamConfig::new(name, profile_header)), ..header.clone() };
-            if !VIEWER_SCREEN_CODECS.contains(name) {
-                assert!(violates(run_header, true, (3840, 2160)).await);
-                continue;
-            }
             let run = screen_stream_bytes(run_header, &[&[3]]);
             assert!(matches!(forward_test_run(&mut run.as_slice(), &sink, 3840, 2160, true, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
             assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(sent)), SentToGui::Video(_)] if sent.screen.as_ref().is_some_and(|screen| screen.codec == *name)));

@@ -386,7 +386,7 @@ pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, reque
     let started = Instant::now();
     let mut next_capture = started;
     let mut last_grab: Option<Instant> = None;
-    let mut rate = ScreenRateControl::new(started);
+    let mut rate = ScreenRateControl::new(started, profile);
     let mut stats = CaptureLoopStats::new(started);
     let mut frame_log = CaptureFrameLog::from_env(request, started, Some(threads));
     // 몫이 없을 때 잡힌 그림 — 몫이 오면 그때까지 새 그림이 없으면 이것을 낸다.
@@ -993,7 +993,7 @@ mod tests {
     fn a_picture_known_to_be_unchanged_never_reaches_the_encoder_but_resets_strips_and_unknowns_do() {
         let (width, height) = (64u32, 64u32);
         let mut encoder = ScreenEncoder::new(width, height, 1).unwrap();
-        let mut rate = ScreenRateControl::new(Instant::now());
+        let mut rate = ScreenRateControl::new(Instant::now(), gpv_screen_codec::ScreenCodecProfile::Screen);
         let mut out = Vec::new();
         let mut changes = ScreenChangesSinceHanded::default();
         let first = pattern_picture(64, 64, 1);
@@ -1020,7 +1020,7 @@ mod tests {
     fn a_known_map_reaches_the_encoder() {
         let (width, height) = (64u32, 64u32);
         let mut encoder = ScreenEncoder::new(width, height, 1).unwrap();
-        let mut rate = ScreenRateControl::new(Instant::now());
+        let mut rate = ScreenRateControl::new(Instant::now(), gpv_screen_codec::ScreenCodecProfile::Screen);
         let mut out = Vec::new();
         let mut changes = ScreenChangesSinceHanded::default();
         let mut picture = pattern_picture(64, 64, 1);

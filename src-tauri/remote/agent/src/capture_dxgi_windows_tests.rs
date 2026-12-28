@@ -242,7 +242,7 @@ impl EncodeTestPath {
         Self {
             reader,
             encoder: gpv_screen_codec::ScreenEncoder::new_with_profile(size.0, size.1, threads, columns, profile).expect("encoder"),
-            rate: crate::screen_rate_control::ScreenRateControl::new(Instant::now()),
+            rate: crate::screen_rate_control::ScreenRateControl::new(Instant::now(), gpv_screen_codec::ScreenCodecProfile::Screen),
             changes: Default::default(),
             out: Vec::new(),
             latest: Vec::new(),
@@ -407,7 +407,7 @@ impl CpuLoadMeter {
 #[test]
 #[ignore = "timing probe, run by hand with --ignored --nocapture"]
 fn change_map_capture_and_encode_timing_probe() {
-    let first_quality = crate::screen_rate_control::ScreenRateControl::new(Instant::now()).quality();
+    let first_quality = crate::screen_rate_control::ScreenRateControl::new(Instant::now(), gpv_screen_codec::ScreenCodecProfile::Screen).quality();
     for device in reader_test_devices() {
         let description = {
             let adapter: IDXGIAdapter1 = unsafe { device.device.cast::<IDXGIDevice>().and_then(|dxgi| dxgi.GetAdapter()) }.and_then(|adapter| adapter.cast()).expect("adapter");

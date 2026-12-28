@@ -69,7 +69,7 @@ fn run_random_capture(device: &TestDevice, plan: &RunPlan) -> Coverage {
     }
     let path = || LoopPath {
         encoder: ScreenEncoder::new_with_profile(width, height, plan.threads, plan.columns, plan.profile).expect("encoder"),
-        rate: ScreenRateControl::new(Instant::now()),
+        rate: ScreenRateControl::new(Instant::now(), gpv_screen_codec::ScreenCodecProfile::Screen),
         changes: ScreenChangesSinceHanded::default(),
         out: Vec::new(),
         latest: Vec::new(),

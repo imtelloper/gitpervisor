@@ -948,7 +948,7 @@ const ko = {
     inputEchoTitle: (medianMs: number, maxMs: number, count: number) =>
       `입력한 뒤 화면이 바뀌어 그려지기까지 — 최근 10초의 중앙값 / 최댓값: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (표본 ${fmtInt(count)}개)`,
     videoStatsTitle:
-      "코덱: stc1(자체 화면 코덱, Super Tokki Codec) · stc2(그 동영상 프로필 — [화면] 단계에 따라 씁니다) 또는 H.264(옛 버전 원격 PC · 화면 코덱이 실패했을 때) · fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리거나 [화면] 단계가 줄여 보내면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
+      "코덱: stc1(자체 화면 코덱, Super Tokki Codec) · stc2 · stc3(그 코덱의 동영상용 · 느린 회선용 프로필 — [화면] 단계에 따라 씁니다) 또는 H.264(옛 버전 원격 PC · 화면 코덱이 실패했을 때) · fps: 1초에 그린 화면 수(화면이 멈춰 있으면 원격 PC가 보내지 않아 낮게 나옵니다) · 받은 데이터량 · 영상 크기(원격 PC가 화질 단을 내리거나 [화면] 단계가 줄여 보내면 작아집니다) · 디코드: 받아서 그리기까지 · 밀림: 이 접속에서 가장 빨랐던 장보다 늦게 그려진 시간의 평균/최대(원격 PC의 인코딩 대기 · 망 · 디코드 포함)",
     qualityLine: (rung: number, boost: boolean, encoderFallback: string | null) =>
       `단 ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
     qualityTitle:
@@ -986,7 +986,7 @@ const ko = {
     screenProfileTextFirst: "글자 우선",
     screenProfileVideoSharp: "동영상 선명 · 1080p",
     screenProfileVideoSmooth: "동영상 부드럽게 · 720p",
-    screenProfileSlowLink: "느린 회선 · 432p",
+    screenProfileSlowLink: "느린 회선 · 720p",
     screenProfileTitle: (profile: RemoteScreenProfile, now: { width: number; height: number } | null) => {
       const what = ((): string => {
         switch (profile) {
@@ -997,7 +997,7 @@ const ko = {
           case "videoSmooth":
             return "동영상 · 게임용 — 720p 만큼으로 줄여 초당 60장까지 보냅니다. 움직임이 가장 매끄럽고 글자는 흐립니다.";
           case "slowLink":
-            return "회선이 느릴 때 — 432p 만큼으로 줄여 초당 20장까지 보냅니다. 글자는 흐립니다.";
+            return "회선이 느릴 때 — 720p 만큼으로 줄여 초당 20장까지 보냅니다. 글자는 흐립니다. 원격 PC의 Gitpervisor가 옛 버전이면 432p로 옵니다.";
           default: {
             const unreachable: never = profile;
             return unreachable;
@@ -1337,7 +1337,7 @@ export const remoteText = defineText(ko, {
       inputEchoTitle: (medianMs, maxMs, count) =>
         `From input to the changed screen being drawn — median / maximum over the last 10 s: ${Math.round(medianMs)} / ${Math.round(maxMs)}ms (${fmtInt(count)} ${plural(count, "sample", "samples")})`,
       videoStatsTitle:
-        "codec: stc1 (our screen codec, Super Tokki Codec), stc2 (its video profile — used depending on the [Screen] setting) or H.264 (older remote PC, or after the screen codec failed) · fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · picture size (smaller when the remote PC lowers its quality step or the [Screen] setting scales it down) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
+        "codec: stc1 (our screen codec, Super Tokki Codec), stc2 and stc3 (its profiles for video and for slow connections — used depending on the [Screen] setting) or H.264 (older remote PC, or after the screen codec failed) · fps: frames drawn per second (low while the screen is still — the remote PC sends nothing then) · data received · picture size (smaller when the remote PC lowers its quality step or the [Screen] setting scales it down) · decode: from receiving to drawing · lag: average/maximum of how much later than the fastest frame of this connection a frame was drawn (includes encoding wait, network and decode on both sides)",
       qualityLine: (rung, boost, encoderFallback) => `step ${rung}${boost ? "+" : ""}${encoderFallback ? ` · ${encoderFallback}` : ""}`,
       qualityTitle:
         "step: the quality step the remote PC chose (0 is the highest; the number grows when the network backs up) · +: direct connection, using double the top bitrate · the encoder name shows only when the remote PC fell back to another encoder",
@@ -1373,7 +1373,7 @@ export const remoteText = defineText(ko, {
       screenProfileTextFirst: "Text first",
       screenProfileVideoSharp: "Video, sharp · 1080p",
       screenProfileVideoSmooth: "Video, smooth · 720p",
-      screenProfileSlowLink: "Slow connection · 432p",
+      screenProfileSlowLink: "Slow connection · 720p",
       screenProfileTitle: (profile, now) => {
         const what = ((): string => {
           switch (profile) {
@@ -1384,7 +1384,7 @@ export const remoteText = defineText(ko, {
             case "videoSmooth":
               return "For video and games — scales down to about 720p and sends up to 60 frames a second. Smoothest motion; text is blurry.";
             case "slowLink":
-              return "For slow connections — scales down to about 432p and sends up to 20 frames a second. Text is blurry.";
+              return "For slow connections — scales down to about 720p and sends up to 20 frames a second. Text is blurry. A remote PC with an older Gitpervisor sends 432p.";
             default: {
               const unreachable: never = profile;
               return unreachable;

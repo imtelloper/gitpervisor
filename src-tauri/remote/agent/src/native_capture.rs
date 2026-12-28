@@ -1212,7 +1212,7 @@ mod tests {
 
     /// 얼린 계약: 진짜 캡쳐 길은 스트림 프로필을 [화면] 단계 함수(`capture_args::screen_codec_profile_for_step`) 하나로만 정하고, 측정용 프로필
     /// 강제(환경 변수)는 가짜 도우미 빌드에만 있다. 도우미 소스(시험 모듈 · 시험 전용 파일 밖)에서 `ScreenCodecProfile::Video` 는 그 함수와 캡쳐 자식이
-    /// `--codec-profile` 의 값을 읽는 표(SYSTEM 캡쳐 중계가 그 인자를 받아야 하므로 모든 빌드에 있다) 둘뿐이고(큰 블록 프로필은 그 밖에 단계의 모양이
+    /// `--codec-profile` 의 값을 읽는 표(SYSTEM 캡쳐 중계가 그 인자를 받아야 하므로 모든 빌드에 있다) 둘뿐이고(큰 블록 프로필은 그 밖에 단계의 모양과 눈금 범위가
     /// 읽는다), 인자 이름 문자열도 이 파일의 상수 하나뿐이며(문자열로 인자를 이어 붙이는 길도 막는다), 환경 변수 이름은 가짜 도우미 전용 모듈 밖에 없고, 그 모듈의 강제 함수를 부르는 줄은
     /// 바로 윗줄이 fake-agent 의 cfg 다. 기본 피처에서도 돌도록 이 모듈에 둔다.
     #[test]
@@ -1291,7 +1291,7 @@ mod tests {
         }
         video_sites.sort();
         assert_eq!(video_sites.iter().map(|site| site.split(':').next().unwrap()).collect::<Vec<_>>(), ["capture_args.rs", "native_capture.rs"], "{video_sites:?}");
-        assert!(!large_block_sites.is_empty() && large_block_sites.iter().all(|site| ["capture_args.rs", "native_capture.rs"].contains(&site.split(':').next().unwrap())), "{large_block_sites:?}");
+        assert!(!large_block_sites.is_empty() && large_block_sites.iter().all(|site| ["capture_args.rs", "native_capture.rs", "screen_rate_control.rs"].contains(&site.split(':').next().unwrap())), "{large_block_sites:?}");
         assert!(switch_sites.is_empty(), "the measurement switch leaked out of the fake-agent module: {switch_sites:?}");
         assert!(include_str!("capture_corpus.rs").contains(&switch), "the switch moved — update this test");
         assert_eq!(step_calls.iter().map(|site| site.split(':').next().unwrap()).collect::<Vec<_>>(), ["session_guard.rs"], "{step_calls:?}");

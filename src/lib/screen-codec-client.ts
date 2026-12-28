@@ -15,7 +15,7 @@ export const REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME = "stc3";
 const REMOTE_SCREEN_CODEC_NAMES = [REMOTE_SCREEN_CODEC_NAME, REMOTE_SCREEN_CODEC_VIDEO_NAME, REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME] as const;
 export type RemoteScreenCodecName = (typeof REMOTE_SCREEN_CODEC_NAMES)[number];
 
-/** 이 창의 디코더가 푸는 화면 코덱 이름인가 — 뷰어 net 이 알리는 이름(viewer.rs `VIEWER_SCREEN_CODECS` — 출하 빌드는 stc3 을 뺀다)은 이 안에 있다. */
+/** 이 창의 디코더가 푸는 화면 코덱 이름인가 — 뷰어 net 이 알리는 이름(viewer.rs `VIEWER_SCREEN_CODECS`)과 같은 셋이다. */
 export function isRemoteScreenCodecName(name: string | null | undefined): name is RemoteScreenCodecName {
   return REMOTE_SCREEN_CODEC_NAMES.some((known) => known === name);
 }

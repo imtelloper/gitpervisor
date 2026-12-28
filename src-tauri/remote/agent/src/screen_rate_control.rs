@@ -10,6 +10,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use gpv_screen_codec::ScreenCodecProfile;
+
 /// 실행의 첫 눈금. 12 로 시작하면 첫 장(초기화 장)이 사진 많은 화면에서 1.5MB 라 8Mbps 에서 1.5초 걸렸다.
 const SCREEN_RATE_START_QUALITY: u8 = 40;
 /// 가장 고운 눈금 — 쉬는 동안도, 빠른 길에서도 이보다 내리지 않는다. 0 까지 내리면 읽느라 멈춘 뒤 바뀌는 첫 화면이 그 눈금으로 나가,
@@ -18,6 +20,9 @@ const SCREEN_RATE_FINEST_QUALITY: u8 = 36;
 /// 가장 거친 눈금. 48 에서는 글자가 읽히지만 흰 바탕에 격자 잡음이 보였고, 멈춘 곳은 다시 보내지 않으므로 그 흠집이 화면에 남는다.
 /// 모의에서 44 · 48 · 63 의 지연 차이는 잡음 안이었다.
 const SCREEN_RATE_COARSEST_QUALITY: u8 = 44;
+/// 큰 블록 프로필의 가장 거친 눈금 — 그림을 432p 에서 720p 로 키운 만큼 눈금이 더 거칠어져야 장 수가 남는다(52 면 2Mbps 군중 동영상이 7장이었다).
+/// 멈춘 곳은 다시 보내지 않으므로 흠집이 남는 것은 같다 — 8화소 격자의 얼룩이 stc2 432p 눈금 44 를 넘지 않는 가장 거친 값이 58 이다(거르기가 지운다. 60 은 넘는다).
+const SCREEN_RATE_COARSEST_QUALITY_LARGE_BLOCK: u8 = 58;
 /// 초기화 장(뷰어의 [새로 고침] · 디코드 실패 뒤)의 눈금. 사진도 45dB 이상이고, 1080p 사진 전체 화면(약 1.1MB)이 2Mbps 에서도 뷰어가
 /// 초기화를 다시 청하는 간격(`REMOTE_SCREEN_RESET_REPEAT_MS` 5초) 안에 닿는다.
 const SCREEN_RATE_RESET_QUALITY: u8 = 28;
@@ -61,7 +66,7 @@ struct ScreenFrameInFlight {
 #[derive(Debug)]
 pub(crate) struct ScreenRateControl {
     quality: u8,
-    /// 가장 거친 눈금 — 제품은 늘 `SCREEN_RATE_COARSEST_QUALITY` 다. 측정 틀(가짜 도우미 빌드)만 바꾼다.
+    /// 가장 거친 눈금 — 스트림 프로필이 정한다. 측정 틀(가짜 도우미 빌드)만 바꾼다.
     coarsest: u8,
     /// 보냈는데 아직 그려졌다는 소식이 없는 장. 앞이 가장 오래된 장이다.
     in_flight: VecDeque<ScreenFrameInFlight>,
@@ -78,8 +83,8 @@ pub(crate) struct ScreenRateControl {
 }
 
 impl ScreenRateControl {
-    pub(crate) fn new(now: Instant) -> Self {
-        let coarsest = SCREEN_RATE_COARSEST_QUALITY;
+    pub(crate) fn new(now: Instant, profile: ScreenCodecProfile) -> Self {
+        let coarsest = if profile == ScreenCodecProfile::LargeBlock { SCREEN_RATE_COARSEST_QUALITY_LARGE_BLOCK } else { SCREEN_RATE_COARSEST_QUALITY };
         #[cfg(feature = "fake-agent")]
         let coarsest = crate::capture_corpus::fake_coarsest_quality().unwrap_or(coarsest);
         Self { quality: SCREEN_RATE_START_QUALITY, coarsest, in_flight: VecDeque::new(), drawn: 0, floor: None, stuck: None, last_change: now, link_empty_since: now }
@@ -203,7 +208,7 @@ mod tests {
         const FRAME_INTERVAL_MS: u64 = 33;
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut control = ScreenRateControl::new(start);
+        let mut control = ScreenRateControl::new(start, ScreenCodecProfile::Screen);
         let (mut sent, mut up_to, mut link_free_ms, mut viewer_free_ms, mut next_capture_ms) = (0u32, 2 + window_extra, 0u64, 0u64, 0u64);
         // 호스트에 닿을 요청: (닿는 시각, drawn, 창, 뷰어 안에서 쓴 ms)
         let mut requests: VecDeque<(u64, u32, u32, u64)> = VecDeque::new();
@@ -294,7 +299,7 @@ mod tests {
     fn a_link_that_only_carries_lone_big_frames_still_climbs() {
         // 1초에 한 장, 장마다 400ms — 줄은 안 서지만 느린 길이다. 가장 작은 밀림을 그대로 바닥으로 쓰면 밀린 시간이 0 으로 보여 거꾸로 내려갔다.
         let start = Instant::now();
-        let mut control = ScreenRateControl::new(start);
+        let mut control = ScreenRateControl::new(start, ScreenCodecProfile::Screen);
         for n in 0..5u32 {
             let sent = start + Duration::from_secs(u64::from(n));
             control.on_frame_sent(control.quality(), false, sent);
@@ -320,7 +325,7 @@ mod tests {
     fn waiting_for_the_viewer_is_not_idle_time() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut control = ScreenRateControl::new(start);
+        let mut control = ScreenRateControl::new(start, ScreenCodecProfile::Screen);
         control.raise_to(SCREEN_RATE_COARSEST_QUALITY, start);
         control.on_frame_sent(control.quality(), false, start);
         // 보낸 지 3초 만에 그려졌다는 소식 — 그 3초는 길이 막혀 기다린 것이지 쉰 것이 아니다
@@ -358,7 +363,7 @@ mod tests {
     fn a_big_reset_frame_and_the_frames_queued_behind_it_do_not_make_the_screen_coarser() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut control = ScreenRateControl::new(start);
+        let mut control = ScreenRateControl::new(start, ScreenCodecProfile::Screen);
         // 첫 장(초기화 장)이 400ms, 그동안 친 글자 한 장이 그 뒤에 줄을 섰다
         control.on_frame_sent(control.quality(), true, at(0));
         control.on_frame_sent(control.quality(), false, at(50));
@@ -388,7 +393,7 @@ mod tests {
     #[test]
     fn drawn_counts_are_clamped_and_a_raise_only_goes_up() {
         let start = Instant::now();
-        let mut control = ScreenRateControl::new(start);
+        let mut control = ScreenRateControl::new(start, ScreenCodecProfile::Screen);
         // 보내지 않은 장의 drawn · 줄어든 drawn 은 아무것도 하지 않는다
         control.on_drawn(5, 2, Duration::ZERO, start);
         assert_eq!((control.drawn, control.quality()), (0, SCREEN_RATE_START_QUALITY));
@@ -403,5 +408,9 @@ mod tests {
         assert_eq!(control.quality(), 44);
         control.raise_to(200, start);
         assert_eq!(control.quality(), SCREEN_RATE_COARSEST_QUALITY);
+        // 가장 거친 눈금은 스트림 프로필이 정한다
+        let mut large_block = ScreenRateControl::new(start, ScreenCodecProfile::LargeBlock);
+        large_block.raise_to(200, start);
+        assert_eq!(large_block.quality(), SCREEN_RATE_COARSEST_QUALITY_LARGE_BLOCK);
     }
 }
