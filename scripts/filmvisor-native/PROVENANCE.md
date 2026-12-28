@@ -114,7 +114,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 | HEIC · AVIF · 카메라 RAW 사진(읽기만) | Windows Imaging Component(Microsoft Store 이미지 확장). 확장이 없으면 HEIC · AVIF 는 사용자의 FFmpeg 8.0 이상 | Image I/O | HEIC · AVIF 는 사용자의 FFmpeg 8.0 이상이 있을 때만. RAW 는 카메라 미리보기만 |
 
 맡을 코덱이 없으면 까닭과 함께 거절한다. 소리만 못 읽는 파일(E-AC-3 · Opus 등)은 그림만으로 열리고, 가져올 때와 내보낼 때 어느 클립의 소리가
-빠지는지 알린다. 자체 화면 코덱(gsc1 · gsc2)은 여기에 쓰지 않는다 — 화면 전송용이라 편집 중간 파일에 필요한 화질 단계 · 다른 도구와의 호환이 없다.
+빠지는지 알린다. 자체 화면 코덱(stc1 · stc2)은 여기에 쓰지 않는다 — 화면 전송용이라 편집 중간 파일에 필요한 화질 단계 · 다른 도구와의 호환이 없다.
 
 ## 알려진 한계
 

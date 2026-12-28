@@ -3845,7 +3845,7 @@ export const ipc = {
   // 메시지 하나 = [u8 종류][본문]. 푸는 곳은 lib/remote-video-decoder.ts 의 parseRemoteViewerLinkMessage.
   // `handover` = 로그온 화면 세션의 인계 뒤 다시 거는 접속 — 뷰어 net 이 다이얼을 짧게 끊어 다시 건다(remote-viewer-handover-reconnect.ts).
   // `videoCursor` = 영상에 커서를 그리기를 바라는가(§10-P, `remoteViewerWantsVideoCursor`) — 제어를 청하는 접속에만 실린다.
-  // `screenCodec` = 이 창이 자체 화면 코덱(gsc1)을 풀 수 있다(Hello 에 싣는다) · `h264Fallback` = 화면 코덱이 거듭 실패해 H.264 로 받는다 ·
+  // `screenCodec` = 이 창이 자체 화면 코덱(stc1)을 풀 수 있다(Hello 에 싣는다) · `h264Fallback` = 화면 코덱이 거듭 실패해 H.264 로 받는다 ·
   // `screenProfile` = 탭의 [화면] 단계. 이미 접속해 있어 갈아 타는 경우(새 창으로 옮김)에는 쓰이지 않는다 — remoteViewerScreenProfile 로 다시 맞춘다.
   remoteViewerConnect: (
     sessionId: number,
@@ -3860,10 +3860,10 @@ export const ipc = {
     onMessage.onmessage = onLinkMessage;
     return callMutating<void>("remote_viewer_connect", { sessionId, onMessage, handover, videoCursor, screenCodec, h264Fallback, screenProfile });
   },
-  // gsc 실행의 당김 — 장 하나를 그렸거나 버릴 때마다 부른다(초당 수십 회). 누계라 다시 불려도 · 순서가 바뀌어도 해가 없어 invoke 그대로.
+  // stc 실행의 당김 — 장 하나를 그렸거나 버릴 때마다 부른다(초당 수십 회). 누계라 다시 불려도 · 순서가 바뀌어도 해가 없어 invoke 그대로.
   remoteViewerScreenRequest: (sessionId: number, runId: number, drawn: number, upTo: number, viewerMs: number) =>
     invoke<void>("remote_viewer_screen_request", { sessionId, runId, drawn, upTo, viewerMs }),
-  // gsc 실행의 초기화 장 요청 — 디코드 실패 · 그림을 잃음 · 툴바 [새로 고침].
+  // stc 실행의 초기화 장 요청 — 디코드 실패 · 그림을 잃음 · 툴바 [새로 고침].
   remoteViewerScreenReset: (sessionId: number, runId: number) =>
     callMutating<void>("remote_viewer_screen_reset", { sessionId, runId }),
   // [화면] 단계 · H.264 안전망 — 호스트가 청할 것이 바뀌면 캡쳐를 다시 띄운다(새 run). 같으면 아무 일도 없다.
@@ -4531,7 +4531,7 @@ export type RemoteHostNoticeKind =
   | "hostOutdated"
   /** 원격 PC 의 판이 이 PC 보다 높다 — 이 PC 를 올리라는 알림. `detail` 은 위와 같다. */
   | "viewerOutdated"
-  /** 원격 PC 의 화면 캡쳐가 되풀이해 끝나 그 PC 가 포기했다 — 곧 세션이 `captureFailed` 로 끝난다. `detail` = 원인(`"gsc exit 101 (panic)"` 꼴). */
+  /** 원격 PC 의 화면 캡쳐가 되풀이해 끝나 그 PC 가 포기했다 — 곧 세션이 `captureFailed` 로 끝난다. `detail` = 원인(`"stc exit 101 (panic)"` 꼴). */
   | "captureGaveUp"
   | "unknown";
 

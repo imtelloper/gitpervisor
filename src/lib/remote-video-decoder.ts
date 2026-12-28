@@ -9,7 +9,7 @@
 //  · decodeQueueSize 는 하드웨어 디코드에서 밀려도 0 이다 — 밀림은 "마지막으로 그린 프레임"으로 알린다.
 //  · 설정이 끝난 디코더도 프레임 안에 낀 SPS 로 해상도가 바뀐다 — 나온 프레임의 크기를 매번 다시 잰다.
 //
-// 머리에 `screen` 이 있는 실행은 자체 화면 코덱(gsc1)이다 — Worker 의 WASM 이 바뀐 사각형만 풀고 이 파일의 화가가 그 자리만 올린다
+// 머리에 `screen` 이 있는 실행은 자체 화면 코덱(stc1)이다 — Worker 의 WASM 이 바뀐 사각형만 풀고 이 파일의 화가가 그 자리만 올린다
 // (screen-codec-client.ts). 장은 당겨 온다: 그렸거나 버린 장마다 곧바로 다음 장을 청한다(onScreenRequest).
 import type {
   RemoteScreenStreamConfig,
@@ -66,7 +66,7 @@ export const REMOTE_VIDEO_RECOVERY_MAX = 5;
 /** 접속 전에 "이 WebView 가 H.264 를 푸는가"만 묻는 데 쓴다(High 4.0). 실제 설정은 스트림의 avcC 로 한다. */
 const REMOTE_VIDEO_PROBE_CODEC = "avc1.640028";
 /**
- * gsc 는 화면이 안 바뀌면 장이 안 오는 것이 정상이다 — 멎음은 "Worker 에 넣은 장이 이만큼 안 나온다"로만 본다. 멎음도 실패로 센다 — 안
+ * stc 는 화면이 안 바뀌면 장이 안 오는 것이 정상이다 — 멎음은 "Worker 에 넣은 장이 이만큼 안 나온다"로만 본다. 멎음도 실패로 센다 — 안
  * 세면 같은 장에서 늘 멎는 세션이 5초마다 Worker 를 갈며 끝없이 돈다. [가정 — 실측 없음]
  */
 export const REMOTE_SCREEN_WORKER_STALL_MS = 5_000;
@@ -78,7 +78,7 @@ export type RemoteVideoCodecName = "H.264" | RemoteScreenCodecName;
 
 export type RemoteViewerLinkMessage =
   | { kind: "json"; message: ViewerNetToGuiMessage }
-  /** `payload` = H.264 실행이면 AVCC 접근 단위, gsc 실행이면 그 코덱의 장. 어느 쪽인지는 그 실행의 머리가 정한다. */
+  /** `payload` = H.264 실행이면 AVCC 접근 단위, stc 실행이면 그 코덱의 장. 어느 쪽인지는 그 실행의 머리가 정한다. */
   | { kind: "video"; keyframe: boolean; tsMs: number; payload: Uint8Array }
   | { kind: "invalid"; why: string };
 
@@ -234,7 +234,7 @@ export class RemoteVideoPendingBytes {
     return this.entries[0]?.submittedAtMs ?? null;
   }
 
-  /** 아직 끝나지 않은 장 수 — gsc 는 Worker 를 버릴 때 이만큼을 버린 장으로 센다. */
+  /** 아직 끝나지 않은 장 수 — stc 는 Worker 를 버릴 때 이만큼을 버린 장으로 센다. */
   get size(): number {
     return this.entries.length;
   }
@@ -269,7 +269,7 @@ export interface RemoteVideoStats {
   inputEchoMs: number | null;
   inputEchoMaxMs: number | null;
   inputEchoCount: number;
-  /** gsc 실행이 지금 청하는 요청 창(왕복으로 정한 것 — [화면] 단계의 보정은 호스트 캡쳐 자식이 더한다)과 그 창을 정한 왕복 바닥(RemoteScreenRttFloor) — gsc 가 아니면 null. 벤치가 canvas 에서 읽는다. */
+  /** stc 실행이 지금 청하는 요청 창(왕복으로 정한 것 — [화면] 단계의 보정은 호스트 캡쳐 자식이 더한다)과 그 창을 정한 왕복 바닥(RemoteScreenRttFloor) — stc 가 아니면 null. 벤치가 canvas 에서 읽는다. */
   screenRequestWindow: number | null;
   rttFloorMs: number | null;
 }
@@ -447,27 +447,27 @@ export interface RemoteVideoCanvasDecoderHooks {
   onFatal(reason: "decoderUnsupported" | "protocolViolation", detail: string): void;
   /** 1초마다 툴바 측정 한 줄. */
   onStats(stats: RemoteVideoStats): void;
-  /** gsc 실행: 장 하나를 그렸거나 버렸다 — 곧바로 보낸다(250ms 묶음에 태우면 그만큼 다음 장이 늦는다). 누계라 겹쳐도 안전하다. */
+  /** stc 실행: 장 하나를 그렸거나 버렸다 — 곧바로 보낸다(250ms 묶음에 태우면 그만큼 다음 장이 늦는다). 누계라 겹쳐도 안전하다. */
   onScreenRequest(runId: number, drawn: number, upTo: number, viewerMs: number): void;
-  /** gsc 실행: 그림을 잃었다(디코드 실패 · Worker 교체 · WebGL 컨텍스트) — 초기화 장을 청한다. */
+  /** stc 실행: 그림을 잃었다(디코드 실패 · Worker 교체 · WebGL 컨텍스트) — 초기화 장을 청한다. */
   onScreenReset(runId: number): void;
-  /** gsc 사다리의 끝 — 이 디코더로는 더 못 푼다(planRemoteScreenRecovery 의 giveUp · giveUpLoad). 주 창은 H.264 안전망 · 접속 끝, 보조 창은 실패 단계. */
+  /** stc 사다리의 끝 — 이 디코더로는 더 못 푼다(planRemoteScreenRecovery 의 giveUp · giveUpLoad). 주 창은 H.264 안전망 · 접속 끝, 보조 창은 실패 단계. */
   onScreenCodecGaveUp(giveUp: RemoteScreenGiveUp): void;
   /** SIMD 판을 버렸다 — 부른 쪽이 탭에 기억해 다음 디코더(다시 접속 · 다시 붙기)도 스칼라로 시작하게 한다. */
   onScreenScalarChosen(): void;
-  /** gsc 실행: 실패 · 그림 잃음 뒤 초기화 장을 1초 넘게 기다린다(true) · 그림이 돌아왔다(false). 바뀔 때만 불린다. */
+  /** stc 실행: 실패 · 그림 잃음 뒤 초기화 장을 1초 넘게 기다린다(true) · 그림이 돌아왔다(false). 바뀔 때만 불린다. */
   onScreenRecovering(recovering: boolean): void;
-  /** gsc 사건(실패 · 멎음 · 그림 잃음) — 앱 로그 한 줄로 보낸다. 장마다가 아니라 사건 때만 불린다. */
+  /** stc 사건(실패 · 멎음 · 그림 잃음) — 앱 로그 한 줄로 보낸다. 장마다가 아니라 사건 때만 불린다. */
   onScreenCodecEvent(event: RemoteScreenCodecLogEvent): void;
 }
 
 /** 디코드된 프레임 한 장을 canvas 에 그리는 쪽 — canvas 의 크기도 이쪽이 정한다(영상 크기는 디코더가 따로 쥔다). */
 interface RemoteVideoFramePainter {
   readonly kind: "webgl" | "2d";
-  /** gsc 화소를 어떤 바이트 순서로 받나 — Worker 를 열 때 넘긴다(screen-codec.worker.ts 의 RemoteScreenPixelOrder). */
+  /** stc 화소를 어떤 바이트 순서로 받나 — Worker 를 열 때 넘긴다(screen-codec.worker.ts 의 RemoteScreenPixelOrder). */
   readonly screenPixelOrder: RemoteScreenPixelOrder;
   paint(frame: VideoFrame, width: number, height: number): void;
-  /** gsc: 앞 그림 위에 바뀐 사각형만 올린다(기둥들의 사각형을 한 번에). 크기가 바뀌면 그림을 새로 잡는다(초기화 장). */
+  /** stc: 앞 그림 위에 바뀐 사각형만 올린다(기둥들의 사각형을 한 번에). 크기가 바뀌면 그림을 새로 잡는다(초기화 장). */
   paintScreenRects(uploads: readonly RemoteScreenRectUpload[], width: number, height: number): void;
   /** null = 창에 맞춤, 수 = 영상 화소 하나를 장치 화소 몇 개로 그릴지(1 = 원본 1:1). 새 장을 기다리지 않고 다시 놓는다. */
   setScale(scale: number | null): void;
@@ -651,7 +651,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
   let middleSize = { width: 0, height: 0 };
   /** 지금 텍스처에 올라가 있는 그림의 크기 — 없으면 null. 상자 크기가 바뀌면 이 텍스처로 다시 그린다. */
   let video: { width: number; height: number } | null = null;
-  /** 텍스처가 gsc 의 그림(사각형을 쌓아 가는 것)이면 그 크기 — H.264 장이 덮으면 null(다음 gsc 장이 텍스처를 새로 잡는다). */
+  /** 텍스처가 stc 의 그림(사각형을 쌓아 가는 것)이면 그 크기 — H.264 장이 덮으면 null(다음 stc 장이 텍스처를 새로 잡는다). */
   let screenTexture: { width: number; height: number } | null = null;
   let fixedScale: number | null = null;
   const parentBox = parent.getBoundingClientRect();
@@ -703,7 +703,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
     gl.uniform1i(res.lod, layout.lod);
     gl.uniform2i(res.axis, 1, 0);
     gl.uniform1f(res.stretch, Math.max(1, layout.sourceWidth / layout.width));
-    // gsc 의 그림은 디코더 캔버스의 바이트 순서(B G R x)로 올라가 있다 — 첫 패스에서 RGB 로 바로잡는다
+    // stc 의 그림은 디코더 캔버스의 바이트 순서(B G R x)로 올라가 있다 — 첫 패스에서 RGB 로 바로잡는다
     gl.uniform1i(res.swapRedBlue, screenTexture ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     // 세로: 중간 버퍼 → canvas
@@ -727,7 +727,7 @@ function createRemoteVideoWebGlPainter(canvas: HTMLCanvasElement, onPictureLost:
   const onContextRestored = () => {
     resources = setUp();
     middleSize = { width: 0, height: 0 };
-    // gsc 의 그림은 텍스처에만 있었다 — 새 텍스처는 비어 있으니 초기화 장을 받아야 다시 보인다(H.264 는 다음 장이 통째로 온다).
+    // stc 의 그림은 텍스처에만 있었다 — 새 텍스처는 비어 있으니 초기화 장을 받아야 다시 보인다(H.264 는 다음 장이 통째로 온다).
     screenTexture = null;
     onPictureLost();
   };
@@ -856,7 +856,7 @@ interface RemoteScreenHeldPaint {
   submittedAtMs: number | null;
 }
 
-/** gsc 실행 하나. `header` 는 Worker 를 갈아 끼울 때 디코더를 다시 여는 데 쓴다. */
+/** stc 실행 하나. `header` 는 Worker 를 갈아 끼울 때 디코더를 다시 여는 데 쓴다. */
 interface RemoteScreenRun {
   ledger: RemoteScreenRunLedger;
   header: Uint8Array;
@@ -912,7 +912,7 @@ export class RemoteVideoCanvasDecoder {
   /** 지금 canvas 에 그려져 있는 원격 화면의 크기(canvas 의 화소 크기와는 다를 수 있다 — WebGL 은 창 크기로 그린다). */
   private videoSize: { width: number; height: number } | null = null;
   private drawnCodec: RemoteVideoCodecName | null = null;
-  /** 지금 gsc 실행 — H.264 실행이거나 머리 전이면 null. */
+  /** 지금 stc 실행 — H.264 실행이거나 머리 전이면 null. */
   private screenRun: RemoteScreenRun | null = null;
   /** 첫 화면 모으기의 기한 타이머 — 실행이 바뀌거나 멈추면 지운다. */
   private screenFirstScreenTimer: number | null = null;
@@ -922,13 +922,13 @@ export class RemoteVideoCanvasDecoder {
   private readonly screenLadder: RemoteScreenLadderMemory;
   private screenScalar: boolean;
   private screenSimd: boolean | null = null;
-  /** 사다리의 끝에 닿았다 — 그 뒤로 오는 gsc 장은 버린다(retryScreenCodec 이 비운다). */
+  /** 사다리의 끝에 닿았다 — 그 뒤로 오는 stc 장은 버린다(retryScreenCodec 이 비운다). */
   private screenGaveUp: RemoteScreenGiveUp | null = null;
   /** 초기화 장을 기다리기 시작한 시각(실패 · 그림 잃음) — 그렸으면 null. */
   private screenRecoveringSinceMs: number | null = null;
   private screenRecoveringShown = false;
   private readonly now: () => number;
-  /** 개발 빌드의 결함 주입(remote-screen-fault.ts) — 릴리스에서는 Vite 가 읽는 코드째 지운다. 장 번호는 이 창에서 넘긴 gsc 장(1부터). */
+  /** 개발 빌드의 결함 주입(remote-screen-fault.ts) — 릴리스에서는 Vite 가 읽는 코드째 지운다. 장 번호는 이 창에서 넘긴 stc 장(1부터). */
   private readonly screenFault: RemoteScreenFault | null = import.meta.env?.DEV ? readRemoteScreenFault() : null;
   private screenFaultFrames = 0;
   private readonly rttFloor = new RemoteScreenRttFloor();
@@ -974,12 +974,12 @@ export class RemoteVideoCanvasDecoder {
     this.painter?.setScale(scale === "fit" ? null : scale / 100);
   }
 
-  /** 링크의 왕복 시간 — gsc 의 요청 창을 정한다(screenRequestWindow). 모르면 null. */
+  /** 링크의 왕복 시간 — stc 의 요청 창을 정한다(screenRequestWindow). 모르면 null. */
   setRttMs(rttMs: number | null): void {
     this.rttFloor.note(rttMs, performance.now());
   }
 
-  /** [새로 고침] — gsc 실행이면 초기화 장을 청하고 true. H.264 실행 · 머리 전이면 false. */
+  /** [새로 고침] — stc 실행이면 초기화 장을 청하고 true. H.264 실행 · 머리 전이면 false. */
   requestScreenRefresh(): boolean {
     const run = this.screenRun;
     if (this.stopped || !run) return false;
@@ -987,21 +987,21 @@ export class RemoteVideoCanvasDecoder {
     return true;
   }
 
-  /** gsc 사다리의 끝에 닿았으면 그 요약 — 그동안 오는 gsc 실행의 장은 버린다. 아니면 null. */
+  /** stc 사다리의 끝에 닿았으면 그 요약 — 그동안 오는 stc 실행의 장은 버린다. 아니면 null. */
   screenCodecGaveUp(): RemoteScreenGiveUp | null {
     return this.screenGaveUp;
   }
 
-  /** 10초 통계 줄에 싣는 이 접속의 gsc 누계. */
+  /** 10초 통계 줄에 싣는 이 접속의 stc 누계. */
   screenCodecTotals(): { simd: boolean | null; failures: number; stalls: number } {
     return { simd: this.screenSimd, failures: this.screenLadder.failuresTotal, stalls: this.screenLadder.stalls };
   }
 
-  /** 사용자가 H.264 안전망에서 [화면] 단계를 다시 골랐다 — 포기했던 gsc 를 사다리 처음부터 다시 쓴다. 스칼라 선택은 남긴다(탭이 기억한다). */
+  /** 사용자가 H.264 안전망에서 [화면] 단계를 다시 골랐다 — 포기했던 stc 를 사다리 처음부터 다시 쓴다. 스칼라 선택은 남긴다(탭이 기억한다). */
   retryScreenCodec(): void {
     this.screenGaveUp = null;
     this.screenLadder.restart();
-    // 포기한 뒤에도 gsc 실행이 그대로 온다(안전망 요청이 호스트에 닿기 전에 단계를 골랐다) — 호스트는 이미 gsc 라 새 실행을 열지 않으므로
+    // 포기한 뒤에도 stc 실행이 그대로 온다(안전망 요청이 호스트에 닿기 전에 단계를 골랐다) — 호스트는 이미 stc 라 새 실행을 열지 않으므로
     // 이 실행을 Worker 부터 다시 띄워 초기화 장으로 잇는다. 안 그러면 장을 버리기만 해 화면이 멎는다.
     const run = this.screenRun;
     if (this.stopped || !run || this.screenWorker) return;
@@ -1043,7 +1043,7 @@ export class RemoteVideoCanvasDecoder {
       this.hooks.onFatal("decoderUnsupported", "canvas context is unavailable");
       return;
     }
-    // WebCodecs 가 없는 WebView 도 gsc 로는 접속한다 — 옛 호스트 · gsc 를 못 띄운 호스트가 H.264 를 보내면 여기서 끝을 알린다(안 그러면
+    // WebCodecs 가 없는 WebView 도 stc 로는 접속한다 — 옛 호스트 · stc 를 못 띄운 호스트가 H.264 를 보내면 여기서 끝을 알린다(안 그러면
     // ReferenceError 가 메시지 처리 밖으로 빠져 '접속됨'인 채 화면이 빈다).
     if (typeof VideoDecoder !== "function") {
       this.hooks.onFatal("decoderUnsupported", "WebCodecs VideoDecoder is not available");
@@ -1137,7 +1137,7 @@ export class RemoteVideoCanvasDecoder {
     this.updateScreenRecovering(this.now());
   }
 
-  // ── gsc 실행 ──────────────────────────────────────────────────────────────
+  // ── stc 실행 ──────────────────────────────────────────────────────────────
 
   private startScreenRun(runId: number, screen: RemoteScreenStreamConfig): void {
     // 뷰어 net 이 이미 이름 · 크기를 봤다 — 여기서는 모르는 이름을 받아 엉뚱한 디코더에 넣지 않을 만큼만 본다.
@@ -1152,7 +1152,7 @@ export class RemoteVideoCanvasDecoder {
       return;
     }
     if (this.screenGaveUp) {
-      // H.264 안전망으로 내려가는 중에 온 gsc 실행(요청이 닿기 전) — 장은 버리고 센다(submitScreenFrame 에 Worker 가 없다).
+      // H.264 안전망으로 내려가는 중에 온 stc 실행(요청이 닿기 전) — 장은 버리고 센다(submitScreenFrame 에 Worker 가 없다).
       this.screenRun = { ledger: new RemoteScreenRunLedger(runId), header, codec, firstScreen: new RemoteScreenFirstScreenGather() };
       return;
     }

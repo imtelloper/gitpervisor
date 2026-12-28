@@ -21,7 +21,7 @@ use gpv_remote_core::wire::{RemoteDisplay, RemoteDisplayMode, RemoteHostNotice, 
 use serde_json::json;
 
 const TEST_APP_VERSION: &str = "0.0.0-test";
-/// 가짜 호스트는 그 OS 의 실제 호스트를 본뜬다 — H.264 후보(소프트웨어 MFT)는 Windows 에만 있고, 그 밖에서는 화면 코덱(gsc)으로 청한다.
+/// 가짜 호스트는 그 OS 의 실제 호스트를 본뜬다 — H.264 후보(소프트웨어 MFT)는 Windows 에만 있고, 그 밖에서는 화면 코덱(stc)으로 청한다.
 const FAKE_HOST_HAS_H264: bool = cfg!(windows);
 /// 가짜 도우미에 이 환경 변수를 주면 그것이 띄우는 캡쳐 자식(이 바이너리의 `--capture`)이 "화면이 멈춰 아무것도 쓰지 않는
 /// 캡쳐 자식" 역을 한다 — 환경 변수는 도우미에서 캡쳐 자식으로 물려 내려간다.
@@ -68,7 +68,7 @@ fn main() {
 }
 
 /// 결함 주입(피처 `remote-fault-injection`, 도우미 src/capture_fault_injection.rs)이 실제 프로세스에서 감독의 복구 갈래를 태우고, 갈래마다 앱 로그의
-/// `[screen-codec] host …` 줄이 남는다. 주입은 도우미에 준 환경 변수가 캡쳐 자식(이 바이너리의 `--capture` · 시험 무늬 · gsc)으로 물려 내려가 걸린다.
+/// `[screen-codec] host …` 줄이 남는다. 주입은 도우미에 준 환경 변수가 캡쳐 자식(이 바이너리의 `--capture` · 시험 무늬 · stc)으로 물려 내려가 걸린다.
 #[cfg(feature = "remote-fault-injection")]
 fn injected_screen_codec_faults_take_the_supervisors_recovery_paths() {
     use gpv_screen_codec::ScreenDecoder;
@@ -77,10 +77,10 @@ fn injected_screen_codec_faults_take_the_supervisors_recovery_paths() {
         other => panic!("the outputs do not end with an encoder fallback: {other:?}"),
     };
 
-    // 장을 낸 뒤 죽는 gsc 자식: 같은 gsc 를 200ms 뒤 다시 띄우기를 끝없이 되풀이한다 — 첫 장이 연속 실패 수를 0 으로 되돌려
+    // 장을 낸 뒤 죽는 stc 자식: 같은 stc 를 200ms 뒤 다시 띄우기를 끝없이 되풀이한다 — 첫 장이 연속 실패 수를 0 으로 되돌려
     // (EncoderFallback::on_first_frame) 다음 후보로도, 세션 끝으로도 가지 않는다. 지금 동작을 적어 둔 것이다(바꾸면 이 단언을 고친다).
     let mut exits = 0;
-    let (outputs, log) = FaultedScreenCodecSession::run("gsc-exit@1:101", |message| {
+    let (outputs, log) = FaultedScreenCodecSession::run("stc-exit@1:101", |message| {
         exits += usize::from(matches!(message, AgentToNetMessage::CaptureExited { .. }));
         exits == 6
     });
@@ -89,36 +89,36 @@ fn injected_screen_codec_faults_take_the_supervisors_recovery_paths() {
     // 끝날 때마다 새 실행이 FLV 머리(새 스트림 머리 · 초기화 장)부터 다시 오고, 세션은 산다(끝 메시지가 없다)
     let runs = outputs.split(|output| matches!(output, AgentOutput::Message(_))).take(6).collect::<Vec<_>>();
     assert!(runs.iter().all(|run| matches!(run, [AgentOutput::Video(chunk)] if chunk.starts_with(b"FLV"))), "a run did not start again from the FLV header: {outputs:?}");
-    // H.264 후보가 뒤에 있으면 gsc 는 연속 2번, 마지막 후보면 5번까지 버틴다
+    // H.264 후보가 뒤에 있으면 stc 는 연속 2번, 마지막 후보면 5번까지 버틴다
     let allowed = if FAKE_HOST_HAS_H264 { 2 } else { 5 };
-    assert!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit=101 then=retry-same 1/{allowed} in 200 ms")) >= 6, "{log:#?}");
+    assert!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=stc ended=exited exit=101 then=retry-same 1/{allowed} in 200 ms")) >= 6, "{log:#?}");
     assert_eq!(count_lines(&log, "then=next-candidate"), 0, "{log:#?}");
 
-    // 인코더를 못 연 gsc 자식: 장을 낸 적이 없어 곧바로 다음 후보로
+    // 인코더를 못 연 stc 자식: 장을 낸 적이 없어 곧바로 다음 후보로
     if FAKE_HOST_HAS_H264 {
-        let (outputs, log) = FaultedScreenCodecSession::run("gsc-open-fail", |message| matches!(message, AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, .. })));
+        let (outputs, log) = FaultedScreenCodecSession::run("stc-open-fail", |message| matches!(message, AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, .. })));
         assert!(matches!(outputs[..], [AgentOutput::Message(AgentToNetMessage::CaptureExited { code: Some(24) }), AgentOutput::Message(_)]), "{outputs:?}");
         let next = fallback_encoder(&outputs);
-        assert_eq!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit=24 then=next-candidate encoder={next}")), 1, "{log:#?}");
+        assert_eq!(count_lines(&log, &format!("[screen-codec] host capture-failed encoder=stc ended=exited exit=24 then=next-candidate encoder={next}")), 1, "{log:#?}");
     } else {
-        // 다음 후보가 없다(H.264 없는 호스트) — 같은 gsc 를 물러나며 다시 띄우다 원인을 알리고 포기해 세션을 끝낸다
-        let (outputs, log) = FaultedScreenCodecSession::run("gsc-open-fail", |message| matches!(message, AgentToNetMessage::SessionEnded { .. }));
-        println!("  fault gsc-open-fail without a next candidate: {:?}", outputs.last());
+        // 다음 후보가 없다(H.264 없는 호스트) — 같은 stc 를 물러나며 다시 띄우다 원인을 알리고 포기해 세션을 끝낸다
+        let (outputs, log) = FaultedScreenCodecSession::run("stc-open-fail", |message| matches!(message, AgentToNetMessage::SessionEnded { .. }));
+        println!("  fault stc-open-fail without a next candidate: {:?}", outputs.last());
         assert!(matches!(outputs.last(), Some(AgentOutput::Message(AgentToNetMessage::SessionEnded { .. }))), "{outputs:?}");
-        let gave_up = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some("gsc exit 24 (encoder did not open)".into()) });
+        let gave_up = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some("stc exit 24 (encoder did not open)".into()) });
         assert!(outputs.iter().any(|output| matches!(output, AgentOutput::Message(message) if *message == gave_up)), "{outputs:?}");
         assert_eq!(count_lines(&log, "then=next-candidate"), 0, "{log:#?}");
-        assert_eq!(count_lines(&log, "[screen-codec] host capture-failed encoder=gsc ended=exited exit=24 then=end-session"), 1, "{log:#?}");
+        assert_eq!(count_lines(&log, "[screen-codec] host capture-failed encoder=stc ended=exited exit=24 then=end-session"), 1, "{log:#?}");
     }
 
-    // 띄우지 못한 gsc 자식: 인코더 탓이 아니라 다시 하지 않고 포기한다 — 이 끝에는 `[screen-codec]` 꼬리표가 없다(감독이 인코더 탓으로 세지 않는다)
-    let (outputs, log) = FaultedScreenCodecSession::run("gsc-spawn-fail", |message| matches!(message, AgentToNetMessage::CaptureExited { .. }));
+    // 띄우지 못한 stc 자식: 인코더 탓이 아니라 다시 하지 않고 포기한다 — 이 끝에는 `[screen-codec]` 꼬리표가 없다(감독이 인코더 탓으로 세지 않는다)
+    let (outputs, log) = FaultedScreenCodecSession::run("stc-spawn-fail", |message| matches!(message, AgentToNetMessage::CaptureExited { .. }));
     assert!(matches!(outputs[..], [AgentOutput::Message(AgentToNetMessage::CaptureExited { code: None })]), "{outputs:?}");
     assert_eq!(count_lines(&log, "capture gave up: the capture child"), 1, "{log:#?}");
     assert_eq!(count_lines(&log, "[screen-codec]"), 0, "{log:#?}");
 
     // 첫 장을 뒤집어 낸 자식: 진짜 디코더가 그 장을 거절한다(뷰어에서는 `decode-failed` 로 센다)
-    let session = FaultedScreenCodecSession::start("gsc-corrupt@1");
+    let session = FaultedScreenCodecSession::start("stc-corrupt@1");
     let mut parser = FlvVideoParser::new();
     let mut decoder = None;
     let refused = 'frames: loop {
@@ -126,26 +126,26 @@ fn injected_screen_codec_faults_take_the_supervisors_recovery_paths() {
             parser.feed(&chunk);
             while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
                 match item {
-                    FlvVideoItem::ScreenConfig(header) => decoder = Some(ScreenDecoder::new(&header).expect("the stream header is not gsc1")),
+                    FlvVideoItem::ScreenConfig(header) => decoder = Some(ScreenDecoder::new(&header).expect("the stream header is not stc1")),
                     FlvVideoItem::Frame { data, .. } => break 'frames decoder.as_mut().expect("a frame came before the stream header").decode(&data),
                     FlvVideoItem::CursorShape(_) | FlvVideoItem::AvcConfig(_) => {}
                 }
             }
         }
     };
-    println!("  fault gsc-corrupt@1: the decoder says {refused:?}");
+    println!("  fault stc-corrupt@1: the decoder says {refused:?}");
     assert!(refused.is_err(), "the corrupted first frame decoded");
     session.finish();
 
     // 첫 장 뒤에 잠든 자식: 지금의 감독은 이것을 못 잡는다(첫 장 기한은 첫 장까지만 본다) — 잡게 되면 이 단언을 바꾼다
-    let session = FaultedScreenCodecSession::start("gsc-hang@1");
+    let session = FaultedScreenCodecSession::start("stc-hang@1");
     loop {
         if let AgentOutput::Video(_) = session.agent.next_output() {
             break;
         }
     }
     let quiet = session.agent.from_agent.recv_timeout(Duration::from_secs(3));
-    assert!(!matches!(quiet, Ok(AgentOutput::Message(AgentToNetMessage::CaptureExited { .. }))), "the supervisor now notices a hung gsc child: {quiet:?}");
+    assert!(!matches!(quiet, Ok(AgentOutput::Message(AgentToNetMessage::CaptureExited { .. }))), "the supervisor now notices a hung stc child: {quiet:?}");
     session.finish();
 }
 
@@ -154,7 +154,7 @@ fn count_lines(log: &[String], needle: &str) -> usize {
     log.iter().filter(|line| line.contains(needle)).count()
 }
 
-/// gsc 를 청한 보기 세션 하나 — 도우미에 결함 주입 환경 변수를 준다.
+/// stc 를 청한 보기 세션 하나 — 도우미에 결함 주입 환경 변수를 준다.
 #[cfg(feature = "remote-fault-injection")]
 struct FaultedScreenCodecSession {
     agent: AgentUnderTest,
@@ -213,7 +213,7 @@ impl FaultedScreenCodecSession {
     }
 }
 
-/// 뷰어가 gsc1 을 풀 수 있으면(`CaptureStart.screen_codec`) 캡쳐 자식은 gsc 로 돌고, 장은 요청한 만큼만 나간다(계약 §1): 요청 없이 첫 화면의
+/// 뷰어가 stc1 을 풀 수 있으면(`CaptureStart.screen_codec`) 캡쳐 자식은 stc 로 돌고, 장은 요청한 만큼만 나간다(계약 §1): 요청 없이 첫 화면의
 /// 띠들(`SCREEN_FIRST_SCREEN_STRIPS`) → 멈춤 → `ScreenRequest` 만큼 → `ScreenReset` 에 초기화 장 하나(나누지 않는다). 요청은 도우미 → 캡쳐 자식의 stdin 으로 가는 실제 파이프를 지난다.
 fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
     use gpv_screen_codec::ScreenDecoder;
@@ -239,7 +239,7 @@ fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
                 match item {
                     FlvVideoItem::ScreenConfig(header) => {
                         assert!(decoder.is_none(), "a second stream header in one run");
-                        decoder = Some(ScreenDecoder::new(&header).expect("the stream header is not gsc1"));
+                        decoder = Some(ScreenDecoder::new(&header).expect("the stream header is not stc1"));
                     }
                     FlvVideoItem::Frame { keyframe, data, .. } => {
                         let decoder = decoder.as_mut().expect("a frame came before the stream header");
@@ -271,7 +271,7 @@ fn a_screen_codec_capture_sends_only_what_the_viewer_asked_for() {
 }
 
 /// [화면] 단계(`CaptureStart.screen_profile`)가 실제 캡쳐 자식까지 닿는다: 1920x1080 가짜 화면을 느린 회선으로 청하면 768x432 · 기둥 둘 ·
-/// 초당 20장 상한의 gsc 실행이 오고 장이 풀린다. 시험 무늬는 요청 크기로 그리므로 축소기(D3D11 · 면적 평균)는 지나지 않는다 — 인자 · 스트림
+/// 초당 20장 상한의 stc 실행이 오고 장이 풀린다. 시험 무늬는 요청 크기로 그리므로 축소기(D3D11 · 면적 평균)는 지나지 않는다 — 인자 · 스트림
 /// 머리까지를 잰다(축소 화질은 capture_frame_scale 시험과 실기).
 fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
     use gpv_screen_codec::ScreenDecoder;
@@ -291,7 +291,7 @@ fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
         parser.feed(&chunk);
         while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
             match item {
-                FlvVideoItem::ScreenConfig(bytes) => header = Some((ScreenDecoder::new(&bytes).expect("the stream header is not gsc1"), bytes)),
+                FlvVideoItem::ScreenConfig(bytes) => header = Some((ScreenDecoder::new(&bytes).expect("the stream header is not stc1"), bytes)),
                 FlvVideoItem::Frame { data, .. } => {
                     let (decoder, _) = header.as_mut().expect("a frame came before the stream header");
                     decoder.decode(&data).unwrap_or_else(|problem| panic!("frame {decoded} does not decode: {problem}"));
@@ -321,31 +321,31 @@ fn a_screen_profile_shapes_the_screen_codec_run_of_a_real_capture_child() {
     assert!(log.iter().any(|line| line.contains("capture: screen codec 768x432, at most 20 fps, 2 columns")), "{log:#?}");
 }
 
-/// 스트림 프로필은 [화면] 단계가 정한다 — 스위치 없이 부드럽게 · 느린 회선은 gsc2, 글자 우선 · 선명은 gsc1 이다(gsc3 으로 보내는 단계는 아직 없다).
+/// 스트림 프로필은 [화면] 단계가 정한다 — 스위치 없이 부드럽게 · 느린 회선은 stc2, 글자 우선 · 선명은 stc1 이다(stc3 으로 보내는 단계는 아직 없다).
 /// 뷰어가 알리지 않은 이름(`CaptureStart.screen_codec_video` · `screen_codec_large_block` 꺼짐)은 어느 단계 · 스위치에서도 나오지 않는다. 측정용 강제:
-/// `screen` 은 얼린 단계도 gsc1, `video` · `large-block` 은 글자 우선 밖을 gsc2 · gsc3 으로.
+/// `screen` 은 얼린 단계도 stc1, `video` · `large-block` 은 글자 우선 밖을 stc2 · stc3 으로.
 fn the_screen_step_picks_the_stream_profile_and_the_switch_only_forces_it() {
     use gpv_screen_codec::screen_stream_codec_name;
     // 둘째 칸 = 뷰어가 아는 가장 새 이름
     let cases = [
-        (None, "gsc3", RemoteScreenProfile::VideoSmooth, "gsc2"),
-        (None, "gsc3", RemoteScreenProfile::SlowLink, "gsc2"),
-        (None, "gsc3", RemoteScreenProfile::VideoSharp, "gsc1"),
-        (None, "gsc3", RemoteScreenProfile::TextFirst, "gsc1"),
-        (None, "gsc2", RemoteScreenProfile::VideoSmooth, "gsc2"),
-        (None, "gsc2", RemoteScreenProfile::SlowLink, "gsc2"),
-        (None, "gsc1", RemoteScreenProfile::VideoSmooth, "gsc1"),
-        (None, "gsc1", RemoteScreenProfile::SlowLink, "gsc1"),
-        (Some("screen"), "gsc3", RemoteScreenProfile::VideoSmooth, "gsc1"),
-        (Some("screen"), "gsc3", RemoteScreenProfile::SlowLink, "gsc1"),
-        (Some("video"), "gsc3", RemoteScreenProfile::VideoSharp, "gsc2"),
-        (Some("video"), "gsc3", RemoteScreenProfile::SlowLink, "gsc2"),
-        (Some("video"), "gsc1", RemoteScreenProfile::VideoSharp, "gsc1"),
-        (Some("video"), "gsc3", RemoteScreenProfile::TextFirst, "gsc1"),
-        (Some("large-block"), "gsc3", RemoteScreenProfile::VideoSharp, "gsc3"),
-        (Some("large-block"), "gsc3", RemoteScreenProfile::SlowLink, "gsc3"),
-        (Some("large-block"), "gsc2", RemoteScreenProfile::VideoSharp, "gsc1"),
-        (Some("large-block"), "gsc3", RemoteScreenProfile::TextFirst, "gsc1"),
+        (None, "stc3", RemoteScreenProfile::VideoSmooth, "stc2"),
+        (None, "stc3", RemoteScreenProfile::SlowLink, "stc2"),
+        (None, "stc3", RemoteScreenProfile::VideoSharp, "stc1"),
+        (None, "stc3", RemoteScreenProfile::TextFirst, "stc1"),
+        (None, "stc2", RemoteScreenProfile::VideoSmooth, "stc2"),
+        (None, "stc2", RemoteScreenProfile::SlowLink, "stc2"),
+        (None, "stc1", RemoteScreenProfile::VideoSmooth, "stc1"),
+        (None, "stc1", RemoteScreenProfile::SlowLink, "stc1"),
+        (Some("screen"), "stc3", RemoteScreenProfile::VideoSmooth, "stc1"),
+        (Some("screen"), "stc3", RemoteScreenProfile::SlowLink, "stc1"),
+        (Some("video"), "stc3", RemoteScreenProfile::VideoSharp, "stc2"),
+        (Some("video"), "stc3", RemoteScreenProfile::SlowLink, "stc2"),
+        (Some("video"), "stc1", RemoteScreenProfile::VideoSharp, "stc1"),
+        (Some("video"), "stc3", RemoteScreenProfile::TextFirst, "stc1"),
+        (Some("large-block"), "stc3", RemoteScreenProfile::VideoSharp, "stc3"),
+        (Some("large-block"), "stc3", RemoteScreenProfile::SlowLink, "stc3"),
+        (Some("large-block"), "stc2", RemoteScreenProfile::VideoSharp, "stc1"),
+        (Some("large-block"), "stc3", RemoteScreenProfile::TextFirst, "stc1"),
     ];
     for (index, (switch, newest, profile, want)) in cases.into_iter().enumerate() {
         let input_log = HarnessInputLog::new(&format!("video-profile-{index}"));
@@ -357,7 +357,7 @@ fn the_screen_step_picks_the_stream_profile_and_the_switch_only_forces_it() {
         };
         let mut agent = AgentUnderTest::spawn(&mut fake_agent);
         agent.send(&NetToAgentMessage::SessionStart { label: "harness".into(), permission: RemotePermission::View, unattended: false });
-        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: profile, screen_codec_video: newest != "gsc1", screen_codec_large_block: newest == "gsc3" });
+        agent.send(&NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: profile, screen_codec_video: newest != "stc1", screen_codec_large_block: newest == "stc3" });
         let mut parser = FlvVideoParser::new();
         let header = 'header: loop {
             let AgentOutput::Video(chunk) = agent.next_output() else { continue };
@@ -365,8 +365,8 @@ fn the_screen_step_picks_the_stream_profile_and_the_switch_only_forces_it() {
             while let Some(item) = parser.next_item().expect("the agent's video frames are not FLV") {
                 match item {
                     FlvVideoItem::ScreenConfig(bytes) => break 'header bytes,
-                    // PC 가 바쁘면 gsc 자식이 첫 장 기한(2초)을 넘겨 H.264 로 내려간다 — 그 뒤로는 gsc 머리가 오지 않는다(2026-12-27 에 끝없이 기다렸다)
-                    FlvVideoItem::AvcConfig(_) => panic!("case {index}: the run fell back to H.264 before its first gsc frame"),
+                    // PC 가 바쁘면 stc 자식이 첫 장 기한(2초)을 넘겨 H.264 로 내려간다 — 그 뒤로는 stc 머리가 오지 않는다(2026-12-27 에 끝없이 기다렸다)
+                    FlvVideoItem::AvcConfig(_) => panic!("case {index}: the run fell back to H.264 before its first stc frame"),
                     _ => {}
                 }
             }
@@ -431,7 +431,7 @@ fn the_real_backend_lists_displays_without_capturing_or_locking() {
         Some(primary) => {
             assert_eq!(displays.iter().filter(|display| display.primary).count(), 1, "{displays:?}");
             assert!(displays.iter().enumerate().all(|(index, display)| display.id == index as u32 && display.width >= 2 && display.height >= 2), "{displays:?}");
-            // Linux 호스트에는 H.264 인코더가 없다 — 화면 코덱을 푸는 뷰어여야 후보(gsc 하나)가 생겨 캡쳐 자식이 뜬다
+            // Linux 호스트에는 H.264 인코더가 없다 — 화면 코덱을 푸는 뷰어여야 후보(stc 하나)가 생겨 캡쳐 자식이 뜬다
             agent.send(&NetToAgentMessage::CaptureStart { display_id: primary.id, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: cfg!(target_os = "linux"), screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false });
             // 캡쳐 자식은 도우미 자신이다(여기서는 조용한 대역) — 따로 넘겨받는 실행 파일이 없다
             let silent_child = WatchedProcess::open(agent.0.capture_child_pid());
@@ -540,7 +540,7 @@ fn a_capture_child_without_a_first_frame_is_killed_at_the_deadline() {
 /// 가짜 도우미가 띄우는 캡쳐 자식이 무엇을 하는가.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptureChild {
-    /// 시험 무늬를 낸다(제품의 가짜 모드 그대로 — Windows 는 소프트웨어 MFT 의 H.264, 그 밖은 gsc).
+    /// 시험 무늬를 낸다(제품의 가짜 모드 그대로 — Windows 는 소프트웨어 MFT 의 H.264, 그 밖은 stc).
     TestPattern,
     /// 아무것도 쓰지 않고 `SILENT_CAPTURE_TOOL_LIFETIME` 동안 산다.
     Silent,
@@ -637,7 +637,7 @@ impl AgentUnderTest {
         }
     }
 
-    /// 프레임 태그 `count` 개가 올 때까지 읽는다. 돌려주는 값은 (코덱, 첫 프레임부터 마지막 프레임까지 걸린 시간). gsc 실행은 청한 만큼만
+    /// 프레임 태그 `count` 개가 올 때까지 읽는다. 돌려주는 값은 (코덱, 첫 프레임부터 마지막 프레임까지 걸린 시간). stc 실행은 청한 만큼만
     /// 오므로 장을 받을 때마다 뷰어처럼 다음 장을 청한다.
     fn read_video_frames(&mut self, count: usize) -> (String, Duration) {
         use gpv_remote_core::wire::SCREEN_FRAMES_IN_FLIGHT_MAX;
@@ -820,7 +820,7 @@ fn closing_the_link_stops_capture_then_ends_the_session() {
 
     let (codec, thirty_frames_took) = agent.read_video_frames(31);
     println!("  link-closed: codec {codec}, 30 frame intervals in {thirty_frames_took:?}");
-    // 후보의 fps(H.264 30 · gsc 60)로 흐른다 — 인코더가 낼 수 있는 만큼 쏟아내는 것이 아니다
+    // 후보의 fps(H.264 30 · stc 60)로 흐른다 — 인코더가 낼 수 있는 만큼 쏟아내는 것이 아니다
     assert!(thirty_frames_took >= Duration::from_millis(if FAKE_HOST_HAS_H264 { 700 } else { 400 }), "{thirty_frames_took:?}");
 
     agent.send(&control_left_down());
@@ -835,7 +835,7 @@ fn closing_the_link_stops_capture_then_ends_the_session() {
             AgentOutput::Version(_) => panic!("a second version frame"),
         }
     }
-    // gsc 자식은 장 요청 파이프가 닫히면 스스로 끝으로 가므로 거두기 전에 끝났을 수도 있다(0)
+    // stc 자식은 장 요청 파이프가 닫히면 스스로 끝으로 가므로 거두기 전에 끝났을 수도 있다(0)
     assert!(
         matches!(closing_messages[..], [AgentToNetMessage::CaptureExited { code: None | Some(0) }, AgentToNetMessage::SessionEnded { locked: true, reason: gpv_remote_core::wire::RemoteSessionEndReason::ConnectionLost }]),
         "{closing_messages:?}"

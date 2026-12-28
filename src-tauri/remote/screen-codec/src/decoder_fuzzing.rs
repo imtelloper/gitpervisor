@@ -1,8 +1,8 @@
 //! 디코더 퍼징(손으로 돌린다) — 진짜 스트림을 비트 뒤집기 · 바이트 끼우기 · 지우기 · 자르기 · 다른 장 붙이기로 망가뜨려 디코더에 넣는다.
 //! 패닉하면 실패, 망가진 장과 멀쩡한 장의 디코드 시간 최댓값을 따로 찍고 네 배를 넘으면 실패다(적대적 입력이 디코더를 오래 붙잡을 수 있는지).
 //!   CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true cargo test --release --lib decoder_fuzzing -- --ignored --nocapture
-//! GSC_FUZZ_CASES = 작은 그림의 경우 수(기본 10000). 1080p 는 그 1/50, 2560x1600(기둥 둘) · 4K(기둥 넷)는 1/200 만큼 돈다(한 번이 길다).
-//! 작은 그림은 기둥 하나와 넷 두 벌에 동영상 프로필(머리 `GSC2`) 기둥 넷 한 벌 · 큰 블록 프로필(머리 `GSC3`) 한 벌이다 — 기둥 길이 머리 · 일부만 초기화 장도 망가뜨린다.
+//! STC_FUZZ_CASES = 작은 그림의 경우 수(기본 10000). 1080p 는 그 1/50, 2560x1600(기둥 둘) · 4K(기둥 넷)는 1/200 만큼 돈다(한 번이 길다).
+//! 작은 그림은 기둥 하나와 넷 두 벌에 동영상 프로필(머리 `STC2`) 기둥 넷 한 벌 · 큰 블록 프로필(머리 `STC3`) 한 벌이다 — 기둥 길이 머리 · 일부만 초기화 장도 망가뜨린다.
 
 use crate::*;
 use std::time::Instant;
@@ -86,9 +86,9 @@ fn mutate(frame: &[u8], other: &[u8], noise: &mut FuzzNoise) -> Vec<u8> {
 
 /// 망가뜨린 장을 받은 디코더 상태 그대로 다음 장(망가지지 않은 것 · 망가진 것)을 계속 넣는다 — 오류 뒤 상태도 시험한다.
 /// 돌려주는 것: (거절된 장 수, 망가진 장의 최장 ms, 망가지지 않은 장의 최장 ms)
-/// `GSC_FUZZ_THREADS` 가 있으면 그만큼의 스레드가 저마다 다른 씨앗으로 나눠 돈다(시간은 서로 밀려 부푼다).
+/// `STC_FUZZ_THREADS` 가 있으면 그만큼의 스레드가 저마다 다른 씨앗으로 나눠 돈다(시간은 서로 밀려 부푼다).
 fn fuzz_stream(header: &[u8], frames: &[Vec<u8>], cases: usize, seed: u64) -> (usize, f64, f64) {
-    let threads: usize = std::env::var("GSC_FUZZ_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let threads: usize = std::env::var("STC_FUZZ_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     std::thread::scope(|scope| {
         let parts: Vec<_> = (0..threads as u64).map(|part| scope.spawn(move || fuzz_part(header, frames, cases.div_ceil(threads), seed + (part << 32)))).collect();
         parts.into_iter().map(|part| part.join().unwrap()).fold((0, 0.0, 0.0), |a, b| (a.0 + b.0, f64::max(a.1, b.1), f64::max(a.2, b.2)))
@@ -123,7 +123,7 @@ fn fuzz_part(header: &[u8], frames: &[Vec<u8>], cases: usize, seed: u64) -> (usi
 #[test]
 #[ignore]
 fn decoder_fuzzing_never_panics_and_reports_the_slowest_frame() {
-    let cases: usize = std::env::var("GSC_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let cases: usize = std::env::var("STC_FUZZ_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
     // 동영상 프로필은 368 폭 — 기둥 경계(64 · 64 · 128 · 112)가 화면 프로필(64 · 64 · 64 · 176)과 다르다
     let small = [
         (160, 1, ScreenCodecProfile::Screen, 0x5eed_0001),
@@ -137,14 +137,14 @@ fn decoder_fuzzing_never_panics_and_reports_the_slowest_frame() {
         println!("{width}x96 in {columns} columns, {profile:?}: {cases} cases, {refused} frames refused, slowest broken frame {broken:.2} ms, slowest intact frame {intact:.2} ms");
         assert!(broken < 4.0 * intact.max(5.0), "a broken frame held the decoder for {broken:.1} ms, an intact one {intact:.1} ms");
     }
-    // 동영상 프로필(gsc2)은 [화면] 동영상 단계의 크기(1080p 기둥 넷)에서도 — 반 해상도 색 잔차 · 고른 기둥 경계가 큰 화면의 가장자리를 지난다
+    // 동영상 프로필(stc2)은 [화면] 동영상 단계의 크기(1080p 기둥 넷)에서도 — 반 해상도 색 잔차 · 고른 기둥 경계가 큰 화면의 가장자리를 지난다
     let big = [
         (1920, 1080, None, ScreenCodecProfile::Screen, "1080p"),
-        (1920, 1080, Some(4), ScreenCodecProfile::Video, "1080p gsc2"),
-        (1920, 1080, Some(1), ScreenCodecProfile::LargeBlock, "1080p gsc3"),
+        (1920, 1080, Some(4), ScreenCodecProfile::Video, "1080p stc2"),
+        (1920, 1080, Some(1), ScreenCodecProfile::LargeBlock, "1080p stc3"),
         (2560, 1600, None, ScreenCodecProfile::Screen, "2560x1600"),
         (3840, 2160, None, ScreenCodecProfile::Screen, "4K"),
-        (3840, 2160, Some(1), ScreenCodecProfile::LargeBlock, "4K gsc3"),
+        (3840, 2160, Some(1), ScreenCodecProfile::LargeBlock, "4K stc3"),
     ];
     for (width, height, columns, profile, label) in big {
         let (header, frames) = fuzz_seed_stream(width, height, &[0, 0, 32, 48], columns, profile);

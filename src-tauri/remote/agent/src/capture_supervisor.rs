@@ -153,7 +153,7 @@ enum CaptureSupervisorEvent {
     NoRelay,
 }
 
-/// 지금 도는 gsc 캡쳐 자식의 stdin(계약 §1 의 13바이트 메시지). H.264 자식 · 자식이 없을 때는 None.
+/// 지금 도는 stc 캡쳐 자식의 stdin(계약 §1 의 13바이트 메시지). H.264 자식 · 자식이 없을 때는 None.
 type ScreenRequestPipe = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
 
 pub(crate) struct CaptureSupervisor {
@@ -223,7 +223,7 @@ impl CaptureSupervisor {
         request_id
     }
 
-    /// 뷰어의 누계 요청(`NetToAgentMessage::ScreenRequest`)을 지금 gsc 자식에 넘긴다. 감독 스레드를 거치지 않는다 — 그 스레드는 자식을
+    /// 뷰어의 누계 요청(`NetToAgentMessage::ScreenRequest`)을 지금 stc 자식에 넘긴다. 감독 스레드를 거치지 않는다 — 그 스레드는 자식을
     /// 거두는 동안(최대 수 초) 막히고, 그 사이의 요청이 줄 서면 장이 그만큼 늦는다.
     pub(crate) fn request_screen_frames(&self, drawn: u32, up_to: u32, viewer_ms: u32) {
         self.write_screen_request(&crate::screen_codec_capture::screen_pull_request_message(drawn, up_to, viewer_ms));
@@ -296,7 +296,7 @@ enum CapturePhase {
 struct CaptureSupervision {
     /// 캡쳐 출력 읽기 스레드에 넘길 사본.
     events: mpsc::Sender<CaptureSupervisorEvent>,
-    /// 자식을 띄울 때 채우고 거두기 전에 비운다 — 비우면(stdin 이 닫히면) gsc 자식은 스스로 정상 끝으로 간다.
+    /// 자식을 띄울 때 채우고 거두기 전에 비운다 — 비우면(stdin 이 닫히면) stc 자식은 스스로 정상 끝으로 간다.
     screen_requests: ScreenRequestPipe,
     net: NetFrameWriter,
     desktop_is_elsewhere: fn() -> bool,
@@ -551,7 +551,7 @@ impl CaptureSupervision {
                     Some(relayed) => Ok(relayed),
                     None => {
                         #[cfg(feature = "remote-fault-injection")]
-                        let program = &crate::capture_fault_injection::capture_program_for_fault(program, spec.encoder_name, (spec.encoder_name == "gsc").then(crate::capture_fault_injection::capture_fault_from_env).flatten());
+                        let program = &crate::capture_fault_injection::capture_program_for_fault(program, spec.encoder_name, (spec.encoder_name == "stc").then(crate::capture_fault_injection::capture_fault_from_env).flatten());
                         RunningCaptureChild::spawn(program, spec, run, self.net.clone(), self.events.clone()).map_err(|error| format!("the capture child {} did not start: {error}", program.display()))
                     }
                 }
@@ -583,7 +583,7 @@ enum CaptureRunEnd {
 }
 
 /// 인코더 탓으로 센 끝 하나와 감독의 다음 걸음 — 로그 한 줄. 화면 코덱 자식이면 `[screen-codec] host` 꼬리표를 붙인다: 뷰어의 사건 줄과
-/// 같이 grep 해 "gsc 가 몇 번 죽었고 H.264 로 몇 번 내려갔나"를 센다(`then=next-candidate encoder=…` 가 내려간 것이다).
+/// 같이 grep 해 "stc 가 몇 번 죽었고 H.264 로 몇 번 내려갔나"를 센다(`then=next-candidate encoder=…` 가 내려간 것이다).
 /// `failures` = (지금 후보의 연속 실패 수, 그 후보가 버틸 수 — `EncoderFallback::failures_allowed`).
 fn capture_run_failure_line(encoder: &str, code: Option<i32>, ended: CaptureRunEnd, step: EncoderFallbackStep, failures: (u32, u32), next_encoder: Option<&str>) -> String {
     let tag = if encoder == crate::native_capture::NativeCaptureEncoder::ScreenCodec.name() { "[screen-codec] host " } else { "" };
@@ -600,7 +600,7 @@ fn capture_run_failure_line(encoder: &str, code: Option<i32>, ended: CaptureRunE
     format!("{tag}capture-failed encoder={encoder} ended={ended} exit={code} then={then}")
 }
 
-/// 감독이 포기할 때 뷰어에 보이는 원인(`"gsc exit 101 (panic)"` 꼴). 상대 PC 가 보내는 진단 낱말이라 영어 고정이다 — 뷰어 문구가 그 둘레를 번역한다.
+/// 감독이 포기할 때 뷰어에 보이는 원인(`"stc exit 101 (panic)"` 꼴). 상대 PC 가 보내는 진단 낱말이라 영어 고정이다 — 뷰어 문구가 그 둘레를 번역한다.
 fn capture_gave_up_cause(encoder: &str, code: Option<i32>, ended: CaptureRunEnd) -> String {
     let Some(code) = code else {
         return match ended {
@@ -670,7 +670,7 @@ struct RunningCaptureChild {
     run: u64,
     child: CaptureChildProcess,
     output_pump: Option<JoinHandle<()>>,
-    /// gsc 자식의 stdin — 감독 루프가 띄운 직후 꺼내 `CaptureSupervisor` 와 나눠 쥔다.
+    /// stc 자식의 stdin — 감독 루프가 띄운 직후 꺼내 `CaptureSupervisor` 와 나눠 쥔다.
     screen_requests: Option<Box<dyn Write + Send>>,
 }
 
@@ -794,7 +794,7 @@ impl Drop for RunningCaptureChild {
 pub(crate) fn capture_child_command(program: &Path, args: &[String]) -> Command {
     let mut command = Command::new(program);
     // stderr 는 물려준다 — 인코더가 왜 안 열렸는지(드라이버 DLL 없음 등)가 도우미 로그에 남는다. 화면 내용은 stdout 으로만 간다.
-    // stdin 은 gsc 자식만 받는다(뷰어의 장 요청) — H.264 자식에는 예전대로 아무것도 물려주지 않는다.
+    // stdin 은 stc 자식만 받는다(뷰어의 장 요청) — H.264 자식에는 예전대로 아무것도 물려주지 않는다.
     let stdin = if crate::native_capture::capture_args_take_screen_requests(args) { Stdio::piped() } else { Stdio::null() };
     command.args(args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::inherit());
     #[cfg(windows)]
@@ -1065,7 +1065,7 @@ mod tests {
         assert!(matches!(messages[7], AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some(cause) }) if cause.starts_with("second exit ")), "{messages:?}");
     }
 
-    /// H.264 없는 호스트(후보가 gsc 하나)에서 gsc 자식이 패닉(101)으로 되풀이해 끝난다 — 물러나며 다섯 번 띄운 뒤 원인을 알리고 포기한다.
+    /// H.264 없는 호스트(후보가 stc 하나)에서 stc 자식이 패닉(101)으로 되풀이해 끝난다 — 물러나며 다섯 번 띄운 뒤 원인을 알리고 포기한다.
     /// 화면이 없어서 끝난 것(22 · 23)은 세지 않는다 — `a_capture_that_ends_because_its_screen_is_unavailable_keeps_its_encoder_and_waits`.
     #[test]
     fn a_lone_screen_codec_child_that_keeps_panicking_gives_up_after_five_runs_and_says_why() {
@@ -1073,22 +1073,22 @@ mod tests {
         let (gave_up, wait_gave_up) = mpsc::channel();
         let mut supervisor = supervisor_for_stand_ins(net, || false, None, move |request_id| gave_up.send(request_id).expect("the test is still waiting"));
         let program = Some(std::env::current_exe().unwrap());
-        let request_id = supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("gsc", 101)] });
+        let request_id = supervisor.start(CaptureRequest { program, candidates: vec![stand_in_exiting_with("stc", 101)] });
         assert_eq!(wait_gave_up.recv_timeout(STAND_IN_WAIT_LIMIT), Ok(request_id));
         supervisor.stop_and_wait();
 
         let written = written_net_frames(&written);
         let messages = exited_frames(&written);
-        let gave_up_notice = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some("gsc exit 101 (panic)".into()) });
+        let gave_up_notice = AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::CaptureGaveUp, detail: Some("stc exit 101 (panic)".into()) });
         assert_eq!(messages, [&exited_with(101), &exited_with(101), &exited_with(101), &exited_with(101), &exited_with(101), &gave_up_notice], "{messages:?}");
     }
 
     #[test]
     fn the_cause_of_giving_up_names_the_encoder_and_what_its_exit_code_means() {
-        assert_eq!(capture_gave_up_cause("gsc", Some(101), CaptureRunEnd::Exited), "gsc exit 101 (panic)");
-        assert_eq!(capture_gave_up_cause("gsc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited), "gsc exit 24 (encoder did not open)");
+        assert_eq!(capture_gave_up_cause("stc", Some(101), CaptureRunEnd::Exited), "stc exit 101 (panic)");
+        assert_eq!(capture_gave_up_cause("stc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited), "stc exit 24 (encoder did not open)");
         assert_eq!(capture_gave_up_cause("mf-sw", Some(-1073741819), CaptureRunEnd::Exited), "mf-sw exit -1073741819 (unexpected exit)");
-        assert_eq!(capture_gave_up_cause("gsc", None, CaptureRunEnd::FirstFrameTimeout), format!("gsc sent no first frame within {ENCODER_FIRST_FRAME_TIMEOUT_MS} ms"));
+        assert_eq!(capture_gave_up_cause("stc", None, CaptureRunEnd::FirstFrameTimeout), format!("stc sent no first frame within {ENCODER_FIRST_FRAME_TIMEOUT_MS} ms"));
     }
 
     /// 보조 화면의 포기는 그 창만 닫는다 — 세션 끝을 알리는 알림을 보내지 않는다.
@@ -1097,7 +1097,7 @@ mod tests {
         let (net, written) = memory_net_writer();
         let (gave_up, wait_gave_up) = mpsc::channel();
         let mut supervisor = CaptureSupervisor::spawn_view_thread(net.for_view(1), || false, move |request_id| gave_up.send(request_id).expect("the test is still waiting")).unwrap();
-        let request_id = supervisor.start(CaptureRequest { program: None, candidates: vec![stand_in_exiting_with("gsc", 101)] });
+        let request_id = supervisor.start(CaptureRequest { program: None, candidates: vec![stand_in_exiting_with("stc", 101)] });
         assert_eq!(wait_gave_up.recv_timeout(STAND_IN_WAIT_LIMIT), Ok(request_id));
         supervisor.stop_and_wait();
         assert_eq!(written_net_frames(&written), [WrittenNetFrame::Message(AgentToNetMessage::ViewCaptureExited { view: 1, code: None })]);
@@ -1108,7 +1108,7 @@ mod tests {
         let (net, written) = memory_net_writer();
         let mut supervisor = supervisor_for_stand_ins(net, || false, None, |_| panic!("the H.264 candidate is still there"));
         let program = Some(std::env::current_exe().unwrap());
-        let candidates = vec![stand_in_exiting_with("gsc", CAPTURE_EXIT_ENCODER_OPEN_FAILED), stand_in_exiting_with("h264_mf_sw", 7)];
+        let candidates = vec![stand_in_exiting_with("stc", CAPTURE_EXIT_ENCODER_OPEN_FAILED), stand_in_exiting_with("h264_mf_sw", 7)];
         supervisor.start(CaptureRequest { program, candidates });
         wait_for_messages(&written, "the fallback to h264_mf_sw", |messages| messages.len() >= 2);
         supervisor.stop_and_wait();
@@ -1120,12 +1120,12 @@ mod tests {
     #[test]
     fn a_failed_capture_run_is_one_line_and_only_screen_codec_runs_carry_the_screen_codec_tag() {
         assert_eq!(
-            capture_run_failure_line("gsc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited, EncoderFallbackStep::NextCandidate { candidate: 1 }, (0, 2), Some("h264_mf_sw")),
-            format!("[screen-codec] host capture-failed encoder=gsc ended=exited exit={CAPTURE_EXIT_ENCODER_OPEN_FAILED} then=next-candidate encoder=h264_mf_sw")
+            capture_run_failure_line("stc", Some(CAPTURE_EXIT_ENCODER_OPEN_FAILED), CaptureRunEnd::Exited, EncoderFallbackStep::NextCandidate { candidate: 1 }, (0, 2), Some("h264_mf_sw")),
+            format!("[screen-codec] host capture-failed encoder=stc ended=exited exit={CAPTURE_EXIT_ENCODER_OPEN_FAILED} then=next-candidate encoder=h264_mf_sw")
         );
         assert_eq!(
-            capture_run_failure_line("gsc", None, CaptureRunEnd::FirstFrameTimeout, EncoderFallbackStep::Retry { delay_ms: 500 }, (2, 5), None),
-            "[screen-codec] host capture-failed encoder=gsc ended=first-frame-timeout exit=none then=retry-same 2/5 in 500 ms"
+            capture_run_failure_line("stc", None, CaptureRunEnd::FirstFrameTimeout, EncoderFallbackStep::Retry { delay_ms: 500 }, (2, 5), None),
+            "[screen-codec] host capture-failed encoder=stc ended=first-frame-timeout exit=none then=retry-same 2/5 in 500 ms"
         );
         assert_eq!(
             capture_run_failure_line("mf-sw", Some(101), CaptureRunEnd::Exited, EncoderFallbackStep::EndSession, (5, 5), None),
@@ -1134,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_requests_reach_the_gsc_childs_stdin_as_thirteen_byte_messages_until_a_write_fails() {
+    fn screen_requests_reach_the_stc_childs_stdin_as_thirteen_byte_messages_until_a_write_fails() {
         struct Ended;
         impl Write for Ended {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -1146,7 +1146,7 @@ mod tests {
         }
         let (net, _) = memory_net_writer();
         let supervisor = supervisor_for_stand_ins(net, || false, None, |_| {});
-        // gsc 자식이 없으면(H.264 · 자식 없음) 버린다
+        // stc 자식이 없으면(H.264 · 자식 없음) 버린다
         supervisor.request_screen_frames(1, 3, 0);
         let recorded = supervisor.record_screen_requests_for_test();
         supervisor.request_screen_frames(2, 0x0102_0304, 9);
@@ -1156,10 +1156,10 @@ mod tests {
         *supervisor.screen_requests.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(Ended));
         supervisor.reset_screen();
         assert!(supervisor.screen_requests.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-        // H.264 자식은 stdin 을 받지 않는다 — gsc 인자만 파이프를 연다
-        assert!(crate::native_capture::capture_args_take_screen_requests(&args_of("--capture --source dxgi:0:0 --encoder gsc --size 1366x767 --fps 60 --max-kbps 8000")));
+        // H.264 자식은 stdin 을 받지 않는다 — stc 인자만 파이프를 연다
+        assert!(crate::native_capture::capture_args_take_screen_requests(&args_of("--capture --source dxgi:0:0 --encoder stc --size 1366x767 --fps 60 --max-kbps 8000")));
         assert!(!crate::native_capture::capture_args_take_screen_requests(&args_of("--capture --source dxgi:0:0 --encoder mf-sw --size 1366x766 --fps 30 --max-kbps 8000")));
-        assert!(!crate::native_capture::capture_args_take_screen_requests(&args_of("--encoder gsc")));
+        assert!(!crate::native_capture::capture_args_take_screen_requests(&args_of("--encoder stc")));
     }
 
     fn args_of(line: &str) -> Vec<String> {

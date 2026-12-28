@@ -151,22 +151,23 @@ test("사각형 올리기 자리 — 화면 밖 · 빈 사각형 · 바이트 �
 });
 
 test("스트림 머리의 기둥 수 — 아홉째 바이트, 1 ~ 4 밖이거나 없으면 null", () => {
-  const header = (columns: number[]) => new Uint8Array([0x47, 0x53, 0x43, 0x31, 0, 15, 112, 8, ...columns]);
+  const header = (columns: number[]) => new Uint8Array([0x53, 0x54, 0x43, 0x31, 0, 15, 112, 8, ...columns]);
   assert.equal(remoteScreenColumnCount(header([1])), 1);
   assert.equal(remoteScreenColumnCount(header([4])), 4);
   assert.equal(remoteScreenColumnCount(header([2, 7])), 2);
   assert.equal(remoteScreenColumnCount(header([])), null);
   assert.equal(remoteScreenColumnCount(header([0])), null);
   assert.equal(remoteScreenColumnCount(header([5])), null);
-  // 동영상 프로필 머리(`GSC2` · … · 기둥 수 · 프로필 1)도 기둥 수는 같은 자리다
-  assert.equal(remoteScreenColumnCount(new Uint8Array([0x47, 0x53, 0x43, 0x32, 0, 15, 112, 8, 4, 1])), 4);
-  // 큰 블록 프로필 머리(`GSC3` · 폭 · 높이)에는 기둥 수가 없다 — 늘 하나다
-  assert.equal(remoteScreenColumnCount(new Uint8Array([0x47, 0x53, 0x43, 0x33, 0, 5, 208, 2])), 1);
+  // 동영상 프로필 머리(`STC2` · … · 기둥 수 · 프로필 1)도 기둥 수는 같은 자리다
+  assert.equal(remoteScreenColumnCount(new Uint8Array([0x53, 0x54, 0x43, 0x32, 0, 15, 112, 8, 4, 1])), 4);
+  // 큰 블록 프로필 머리(`STC3` · 폭 · 높이)에는 기둥 수가 없다 — 늘 하나다
+  assert.equal(remoteScreenColumnCount(new Uint8Array([0x53, 0x54, 0x43, 0x33, 0, 5, 208, 2])), 1);
 });
 
-test("창이 푸는 화면 코덱 이름은 gsc1 · gsc2(동영상 프로필) · gsc3(큰 블록 프로필) 셋이다", () => {
+test("창이 푸는 화면 코덱 이름은 stc1 · stc2(동영상 프로필) · stc3(큰 블록 프로필) 셋이다", () => {
   for (const name of [REMOTE_SCREEN_CODEC_NAME, REMOTE_SCREEN_CODEC_VIDEO_NAME, REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME]) assert.ok(isRemoteScreenCodecName(name), name);
-  for (const name of ["gsc2 ", "gsc4", "H.264", "", null, undefined]) assert.equal(isRemoteScreenCodecName(name), false, String(name));
+  // gsc1 = v0.29.0 · v0.30.0 이 쓰던 이름 — 알아듣지 않는다
+  for (const name of ["stc2 ", "stc4", "gsc1", "H.264", "", null, undefined]) assert.equal(isRemoteScreenCodecName(name), false, String(name));
   // Rust 쪽 이름과 같다(공유 상수가 없어 소스를 읽는다)
   const rust = readFileSync(new URL("../../src-tauri/remote/screen-codec/src/lib.rs", import.meta.url), "utf8");
   assert.ok(rust.includes(`pub const SCREEN_CODEC_NAME: &str = "${REMOTE_SCREEN_CODEC_NAME}";`));

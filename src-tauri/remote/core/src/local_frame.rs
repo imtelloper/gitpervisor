@@ -198,12 +198,12 @@ pub enum NetToAgentMessage {
         /// 호스트에서 토글 하나로 화면을 잃지 않게. `screen_codec` 과 함께 켜지 않는다.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         screen_codec_last: bool,
-        /// 뷰어가 고른 [화면] 단계 — gsc 후보에만 걸린다(`capture_args::capture_spec_with_screen_profile`). net 은 gsc 를 먼저 청할 때만
+        /// 뷰어가 고른 [화면] 단계 — stc 후보에만 걸린다(`capture_args::capture_spec_with_screen_profile`). net 은 stc 를 먼저 청할 때만
         /// 글자 우선 밖의 단계를 싣는다(`host_capture_request`). 글자 우선이면 싣지 않는다 — 이 필드 전과 JSON 이 같다.
         #[serde(default, skip_serializing_if = "RemoteScreenProfile::is_text_first")]
         screen_profile: RemoteScreenProfile,
         /// 뷰어가 `Hello.screen_codecs` 에 동영상 프로필의 이름(`gpv_screen_codec::SCREEN_CODEC_VIDEO_NAME`)도 알렸다 — 그 실행을 낼지는
-        /// 도우미가 [화면] 단계로 정한다(`capture_args::screen_codec_profile_for_step`). 주 화면 gsc 를 먼저 청하는 실행에만 싣는다(`host_capture_request`).
+        /// 도우미가 [화면] 단계로 정한다(`capture_args::screen_codec_profile_for_step`). 주 화면 stc 를 먼저 청하는 실행에만 싣는다(`host_capture_request`).
         /// false 면 이 필드 전과 JSON 이 같다.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         screen_codec_video: bool,
@@ -694,12 +694,12 @@ mod tests {
                 NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::SlowLink, screen_codec_video: false, screen_codec_large_block: false },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true,"screenProfile":"slowLink"}"#[..],
             ),
-            // gsc2 를 아는 뷰어 — 켜진 때만 싣는다
+            // stc2 를 아는 뷰어 — 켜진 때만 싣는다
             (
                 NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::VideoSharp, screen_codec_video: true, screen_codec_large_block: false },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true,"screenProfile":"videoSharp","screenCodecVideo":true}"#[..],
             ),
-            // gsc3 도 아는 뷰어
+            // stc3 도 아는 뷰어
             (
                 NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 1920, max_height: 1080, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::SlowLink, screen_codec_video: true, screen_codec_large_block: true },
                 &br#"{"type":"CaptureStart","displayId":0,"rung":0,"maxWidth":1920,"maxHeight":1080,"screenCodec":true,"screenProfile":"slowLink","screenCodecVideo":true,"screenCodecLargeBlock":true}"#[..],

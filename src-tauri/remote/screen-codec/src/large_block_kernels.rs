@@ -1232,7 +1232,7 @@ large_block_kernel! {
     fn wide_distances(block: &[u8; 64], reference: &[u8], at: usize, stride: usize, distances: &mut [u16; WIDE_SPAN * WIDE_SPAN]) = wide_distances_body;
 }
 
-/// `gsc_kernel_self_check`(wasm_abi)의 몫: 디코더가 부르는 커널이 배열로 쓴 본문과 같은가. 네이티브 시험은 wasm 의 손 커널을 보지 못한다.
+/// `stc_kernel_self_check`(wasm_abi)의 몫: 디코더가 부르는 커널이 배열로 쓴 본문과 같은가. 네이티브 시험은 wasm 의 손 커널을 보지 못한다.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 pub(crate) fn decoder_kernels_agree() -> bool {
     use crate::large_block_lanes::Portable;

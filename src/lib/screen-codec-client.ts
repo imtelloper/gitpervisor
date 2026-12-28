@@ -1,5 +1,5 @@
-// 자체 화면 코덱(gsc1) 실행 하나를 뷰어 창에서 끌고 가는 쪽 — Worker(screen-codec.worker.ts)를 띄우고, 장마다 다음 장을 청하는 수를
-// 정하고(당김 · pull), 실패하면 초기화 장 → 스칼라 판 → 새 Worker → 새 캡쳐 실행 → 끝 순으로 물러난다(planRemoteScreenRecovery). 계약: 설계서의 "gsc1 통합 계약" §1 · §5.
+// 자체 화면 코덱(stc1) 실행 하나를 뷰어 창에서 끌고 가는 쪽 — Worker(screen-codec.worker.ts)를 띄우고, 장마다 다음 장을 청하는 수를
+// 정하고(당김 · pull), 실패하면 초기화 장 → 스칼라 판 → 새 Worker → 새 캡쳐 실행 → 끝 순으로 물러난다(planRemoteScreenRecovery). 계약: 설계서의 "stc1 통합 계약" §1 · §5.
 //
 // 순수한 부분(요청 창 · 장 장부 · 사각형 좌표 · 기둥 수 · 기둥 답 모으기 · 실패 단계)은 tests/unit/screen-codec-client.test.ts 가 잰다. Worker 를 만드는 것은
 // 부를 때뿐이라 node 에서 이 파일을 불러도 된다.
@@ -7,15 +7,15 @@ import type { RemoteScreenWorkerFault } from "./remote-screen-fault.ts";
 import type { RemoteScreenPixelOrder, ScreenCodecWorkerRequest, ScreenCodecWorkerResponse } from "./screen-codec.worker";
 
 /** `Hello.screenCodecs` 에 싣는 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_NAME`. */
-export const REMOTE_SCREEN_CODEC_NAME = "gsc1";
+export const REMOTE_SCREEN_CODEC_NAME = "stc1";
 /** 동영상 프로필의 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_VIDEO_NAME`. 디코더는 같다(스트림 머리가 프로필을 말한다). */
-export const REMOTE_SCREEN_CODEC_VIDEO_NAME = "gsc2";
+export const REMOTE_SCREEN_CODEC_VIDEO_NAME = "stc2";
 /** 큰 블록 프로필의 이름 — Rust `gpv_screen_codec::SCREEN_CODEC_LARGE_BLOCK_NAME`. */
-export const REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME = "gsc3";
+export const REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME = "stc3";
 const REMOTE_SCREEN_CODEC_NAMES = [REMOTE_SCREEN_CODEC_NAME, REMOTE_SCREEN_CODEC_VIDEO_NAME, REMOTE_SCREEN_CODEC_LARGE_BLOCK_NAME] as const;
 export type RemoteScreenCodecName = (typeof REMOTE_SCREEN_CODEC_NAMES)[number];
 
-/** 이 창의 디코더가 푸는 화면 코덱 이름인가 — 뷰어 net 이 알리는 이름(viewer.rs `VIEWER_SCREEN_CODECS` — 출하 빌드는 gsc3 을 뺀다)은 이 안에 있다. */
+/** 이 창의 디코더가 푸는 화면 코덱 이름인가 — 뷰어 net 이 알리는 이름(viewer.rs `VIEWER_SCREEN_CODECS` — 출하 빌드는 stc3 을 뺀다)은 이 안에 있다. */
 export function isRemoteScreenCodecName(name: string | null | undefined): name is RemoteScreenCodecName {
   return REMOTE_SCREEN_CODEC_NAMES.some((known) => known === name);
 }
@@ -208,7 +208,7 @@ export type RemoteScreenCodecLogEvent =
   | { kind: "gaveUp"; count: number; then: "h264" | "endSession" | "viewFailed" };
 
 /**
- * gsc 실행 하나의 장부(순수). `drawn` 은 그렸거나 **버린** 장의 누계다 — 호스트는 이 수로 몫을 내주므로 버린 장을 안 세면 요청이
+ * stc 실행 하나의 장부(순수). `drawn` 은 그렸거나 **버린** 장의 누계다 — 호스트는 이 수로 몫을 내주므로 버린 장을 안 세면 요청이
  * 영영 모자라 화면이 멎는다. 실패 뒤로는 초기화 장(keyframe)이 올 때까지 버리고, 그 사이 Worker 에서 같이 실패해 나오는 장(이미 넣어
  * 둔 것)은 새 실패로 세지 않는다.
  */
@@ -370,11 +370,11 @@ export function remoteScreenRectUploads(rects: Uint32Array, rgba: ArrayBuffer, w
   return byteOffset === rgba.byteLength ? uploads : null;
 }
 
-// 크레이트 screen_columns.rs 의 SCREEN_COLUMNS_MAX 와 스트림 머리 모양(`GSC1` · 폭 u16 · 높이 u16 · 기둥 수 u8, `GSC2` 는 그 뒤에 프로필 바이트,
-// `GSC3` 은 높이에서 끝난다 — 늘 기둥 하나다).
+// 크레이트 screen_columns.rs 의 SCREEN_COLUMNS_MAX 와 스트림 머리 모양(`STC1` · 폭 u16 · 높이 u16 · 기둥 수 u8, `STC2` 는 그 뒤에 프로필 바이트,
+// `STC3` 은 높이에서 끝난다 — 늘 기둥 하나다).
 const REMOTE_SCREEN_COLUMNS_MAX = 4;
 const REMOTE_SCREEN_HEADER_COLUMNS_AT = 8;
-const REMOTE_SCREEN_ONE_COLUMN_MAGIC = "GSC3";
+const REMOTE_SCREEN_ONE_COLUMN_MAGIC = "STC3";
 
 /** 스트림 머리의 기둥 수(1 ~ 4) — 그만큼 Worker 를 띄운다. 읽을 수 없으면 null(Worker 하나가 열기를 거절해 실패로 이어진다). */
 export function remoteScreenColumnCount(streamHeader: Uint8Array): number | null {
@@ -460,7 +460,7 @@ export class RemoteScreenColumnGather {
   }
 }
 
-/** 이 웹뷰가 화면 코덱을 돌릴 수 있는가 — 접속 전에 묻는다(Hello 에 gsc1 을 실을지). */
+/** 이 웹뷰가 화면 코덱을 돌릴 수 있는가 — 접속 전에 묻는다(Hello 에 stc1 을 실을지). */
 export function remoteScreenCodecAvailable(): boolean {
   return typeof Worker === "function" && typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function";
 }

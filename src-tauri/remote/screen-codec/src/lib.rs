@@ -1,4 +1,4 @@
-//! 자체 화면 코덱 gsc1 — 뷰어가 가진 화면과 지금 화면의 차이만 보낸다. 설계 · 비트열 명세 · 지킬 규칙은 DOCS/remote-screen-codec-design.md.
+//! 자체 화면 코덱 stc1 — 뷰어가 가진 화면과 지금 화면의 차이만 보낸다. 설계 · 비트열 명세 · 지킬 규칙은 DOCS/remote-screen-codec-design.md.
 //!
 //! 이 파일은 바깥이 쓰는 겉면이다: 크기 맞추기(8의 배수로 채움), BGRA 입력, 스트림 머리, 세로 기둥(`screen_columns`), 바뀐 사각형.
 //! 압축은 `difference` 가 기둥마다 한다.
@@ -68,13 +68,15 @@ pub fn screen_encoder_thread_accounting() -> ([u64; 6], [u64; 8]) {
 #[doc(hidden)]
 pub const SCREEN_ENCODER_THREAD_ACCOUNTING_NAMES: [&str; 6] = thread_accounting::NAMES;
 
-/// `Hello.screenCodecs` · 영상 스트림 머리에 실리는 이름. 비트열이 바뀌면 새 이름을 쓴다(gsc2 는 동영상 프로필이 쓴다) — 옛 이름의 뜻은 바꾸지 않는다.
-pub const SCREEN_CODEC_NAME: &str = "gsc1";
+/// `Hello.screenCodecs` · 영상 스트림 머리에 실리는 이름. STC = Super Tokki Codec(앱 로고의 토끼). 비트열이 바뀌면 새 이름을 쓴다(다음은 stc4) —
+/// 옛 이름의 뜻은 바꾸지 않는다. v0.29.0 · v0.30.0 은 같은 비트열을 `gsc1` · `gsc2`(머리 `GSC1` · `GSC2`)로 냈다. 그 이름은 알아듣지 않고 다시 쓰지도
+/// 않는다(DOCS/remote-screen-codec-design.md §4.6).
+pub const SCREEN_CODEC_NAME: &str = "stc1";
 /// 동영상 프로필(`ScreenCodecProfile::Video`)의 이름 — 2026-12-23 얼렸다. 뜻을 바꾸려면 이름을 올린다(DOCS/remote-screen-codec-design.md §4.6).
-/// 와이어 minor 는 그대로다 — 호환은 `Hello.screenCodecs` 의 이름 목록이 정한다(§5.1).
-pub const SCREEN_CODEC_VIDEO_NAME: &str = "gsc2";
+/// 이 이름을 더할 때 와이어 minor 는 올리지 않았다 — 호환은 `Hello.screenCodecs` 의 이름 목록이 정한다(§5.1).
+pub const SCREEN_CODEC_VIDEO_NAME: &str = "stc2";
 /// 큰 블록 프로필(`ScreenCodecProfile::LargeBlock`)의 이름.
-pub const SCREEN_CODEC_LARGE_BLOCK_NAME: &str = "gsc3";
+pub const SCREEN_CODEC_LARGE_BLOCK_NAME: &str = "stc3";
 /// 한 변의 상한(화소).
 pub const SCREEN_EDGE_MAX: u32 = 8192;
 /// 화질 눈금 — 작을수록 좋다. 글자 · 단색은 어느 눈금에서도 대개 무손실이고, 사진 · 영상 조각만 거칠어진다.
@@ -83,12 +85,12 @@ pub const SCREEN_QUALITY_COARSEST: u8 = 63;
 
 /// 안쪽 그림은 이 배수로 채운다(오른쪽 · 아래 가장자리 화소를 되풀이).
 const SCREEN_BLOCK: usize = 8;
-const STREAM_HEADER_MAGIC: &[u8; 4] = b"GSC1";
-/// 프로필 바이트를 싣는 머리. 프로필 0(화면)은 이 머리를 쓰지 않는다 — 그 스트림은 gsc1 머리 · 비트열 그대로다.
-const STREAM_HEADER_MAGIC_PROFILED: &[u8; 4] = b"GSC2";
+const STREAM_HEADER_MAGIC: &[u8; 4] = b"STC1";
+/// 프로필 바이트를 싣는 머리. 프로필 0(화면)은 이 머리를 쓰지 않는다 — 그 스트림은 stc1 머리 · 비트열 그대로다.
+const STREAM_HEADER_MAGIC_PROFILED: &[u8; 4] = b"STC2";
 const STREAM_PROFILE_VIDEO: u8 = 1;
 /// 큰 블록 프로필의 머리 — 표시 크기뿐이다(기둥은 늘 하나).
-const STREAM_HEADER_MAGIC_LARGE_BLOCK: &[u8; 4] = b"GSC3";
+const STREAM_HEADER_MAGIC_LARGE_BLOCK: &[u8; 4] = b"STC3";
 /// 큰 블록 프로필의 채운 화소 수 상한. 화소마다 약 50바이트를 잡고 기둥이 하나라 4K 스트림이 뷰어 메모리 약 500MB 다 — 줄여 보내는 단계에만 쓰므로 그 위는 받지 않는다.
 const LARGE_BLOCK_PIXELS_MAX: usize = 4096 * 2304;
 const STREAM_HEADER_FIXED_BYTES: usize = 8;
@@ -96,12 +98,12 @@ const STREAM_HEADER_FIXED_BYTES: usize = 8;
 /// 스트림 하나의 부호화 프로필 — 스트림 머리가 정하고 스트림 전체에 하나다(MB · 블록마다 고르지 않는다).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenCodecProfile {
-    /// 글자 우선 — gsc1 의 머리 · 비트열 그대로.
+    /// 글자 우선 — stc1 의 머리 · 비트열 그대로.
     Screen,
-    /// 동영상 프로필(머리 `GSC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_NAME`) — 변환층이 색 잔차만 반 해상도로
+    /// 동영상 프로필(머리 `STC2` · 프로필 바이트 1, 이름 `SCREEN_CODEC_VIDEO_NAME`) — 변환층이 색 잔차만 반 해상도로
     /// 보낸다(`transform_layer` 머리 주석). 평면 · 예측 · 무손실층 · 구조층은 `Screen` 과 같다. 기둥 경계는 고르게 나눈다(`screen_column_edges`).
     Video,
-    /// 큰 블록 프로필(머리 `GSC3`, 이름 `SCREEN_CODEC_LARGE_BLOCK_NAME`) — 변환층이 32×32 매크로블록의 새것이고, 구조층 · 무손실층은 위의 것에서 벡터 목록 · 띠 · 확률 섞기를 뺀 꼴이다
+    /// 큰 블록 프로필(머리 `STC3`, 이름 `SCREEN_CODEC_LARGE_BLOCK_NAME`) — 변환층이 32×32 매크로블록의 새것이고, 구조층 · 무손실층은 위의 것에서 벡터 목록 · 띠 · 확률 섞기를 뺀 꼴이다
     /// (`large_block_layer` 머리 주석). 기둥은 늘 하나다.
     LargeBlock,
 }
@@ -154,14 +156,14 @@ pub struct ScreenStreamSize {
 pub fn screen_stream_size(stream_header: &[u8]) -> Result<ScreenStreamSize, ScreenCodecError> {
     let fixed = stream_header.get(..STREAM_HEADER_FIXED_BYTES).ok_or_else(|| ScreenCodecError::BadStreamHeader(format!("{} bytes is too short", stream_header.len())))?;
     if ![STREAM_HEADER_MAGIC, STREAM_HEADER_MAGIC_PROFILED, STREAM_HEADER_MAGIC_LARGE_BLOCK].iter().any(|magic| fixed[..4] == magic[..]) {
-        return Err(ScreenCodecError::BadStreamHeader("not a gsc stream".into()));
+        return Err(ScreenCodecError::BadStreamHeader("not a stream of this screen codec".into()));
     }
     let (width, height) = (u32::from(u16::from_le_bytes([fixed[4], fixed[5]])), u32::from(u16::from_le_bytes([fixed[6], fixed[7]])));
     check_screen_edges(width, height).map_err(|_| ScreenCodecError::BadStreamHeader(format!("{width}x{height} is out of range")))?;
     Ok(ScreenStreamSize { width, height })
 }
 
-/// 스트림 머리를 끝까지 읽는다 — (표시 크기, 기둥 수, 프로필). `GSC1` 은 코덱 인자가 0바이트, `GSC2` 는 프로필 바이트 하나(1)뿐이다. `GSC3` 은
+/// 스트림 머리를 끝까지 읽는다 — (표시 크기, 기둥 수, 프로필). `STC1` 은 코덱 인자가 0바이트, `STC2` 는 프로필 바이트 하나(1)뿐이다. `STC3` 은
 /// 표시 크기에서 끝난다. 남는 바이트 · 모르는 프로필은 거절한다.
 fn read_stream_header(stream_header: &[u8]) -> Result<(ScreenStreamSize, usize, ScreenCodecProfile), ScreenCodecError> {
     let size = screen_stream_size(stream_header)?;

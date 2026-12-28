@@ -135,7 +135,7 @@ fn elevated_input_relay_pipe_name(session_id: u32) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayCaptureStream {
-    /// gsc 자식만(`capture_args_take_screen_requests`) — 뷰어의 장 요청이 도우미에서 자식으로 간다.
+    /// stc 자식만(`capture_args_take_screen_requests`) — 뷰어의 장 요청이 도우미에서 자식으로 간다.
     Stdin,
     Stdout,
     Stderr,
@@ -661,7 +661,7 @@ fn open_relay_capture_pipe(name: &str, access: u32, agent_process_id: u32, sessi
     Ok(pipe)
 }
 
-/// 이 실행 파일을 `desktop` 에 멈춘 채로 띄운다. 물려주는 핸들은 stdout · stderr 와 (gsc 자식이면) stdin 뿐이다. 돌려주는 것은 (프로세스, 첫 스레드).
+/// 이 실행 파일을 `desktop` 에 멈춘 채로 띄운다. 물려주는 핸들은 stdout · stderr 와 (stc 자식이면) stdin 뿐이다. 돌려주는 것은 (프로세스, 첫 스레드).
 fn create_suspended_relay_capture_child(
     own_exe: &Path,
     args: &[String],
@@ -1254,7 +1254,7 @@ pub(crate) struct RelayedCaptureChild {
     pub(crate) stdout: File,
     /// 캡쳐 자식의 사유 줄 — 감독 루프가 도우미 로그로 옮긴다.
     pub(crate) stderr: File,
-    /// gsc 자식의 장 요청(9바이트 메시지) — 감독 루프가 쓴다. H.264 자식은 None.
+    /// stc 자식의 장 요청(9바이트 메시지) — 감독 루프가 쓴다. H.264 자식은 None.
     pub(crate) stdin: Option<File>,
 }
 
@@ -1990,32 +1990,32 @@ mod tests {
         let mut no_cursor = canonical_capture_args();
         no_cursor.push("--no-cursor".to_string());
         assert_eq!(relay_capture_args_refusal(&no_cursor), None);
-        // gsc(홀수 크기 그대로)도 받는다 — 그 실행만 stdin 파이프(`-in`)를 단다
-        let screen_codec = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000"]);
+        // stc(홀수 크기 그대로)도 받는다 — 그 실행만 stdin 파이프(`-in`)를 단다
+        let screen_codec = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000"]);
         assert_eq!(relay_capture_args_refusal(&screen_codec), None);
         assert!(crate::native_capture::capture_args_take_screen_requests(&screen_codec));
-        // 도우미가 싣는 스레드 몫(`--threads`)도 정규형 자리면 받는다 — 빠지면 UAC · 잠금 · 로그온 화면의 gsc 캡처가 말없이 거절된다
-        let shared = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--no-cursor"]);
+        // 도우미가 싣는 스레드 몫(`--threads`)도 정규형 자리면 받는다 — 빠지면 UAC · 잠금 · 로그온 화면의 stc 캡처가 말없이 거절된다
+        let shared = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--no-cursor"]);
         assert_eq!(relay_capture_args_refusal(&shared), None);
-        let threads_last = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000", "--no-cursor", "--threads", "3"]);
+        let threads_last = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1366x767", "--fps", "60", "--max-kbps", "8000", "--no-cursor", "--threads", "3"]);
         assert_eq!(relay_capture_args_refusal(&threads_last).as_deref(), Some("the capture arguments are not in their canonical form"));
         // [화면] 단계의 기둥 수(`--columns`)도 — 스레드 몫 뒤가 정규형 자리다
-        let profiled = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--columns", "2", "--no-cursor"]);
+        let profiled = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--columns", "2", "--no-cursor"]);
         assert_eq!(relay_capture_args_refusal(&profiled), None);
-        let columns_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--columns", "2", "--threads", "3"]);
+        let columns_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--columns", "2", "--threads", "3"]);
         assert_eq!(relay_capture_args_refusal(&columns_first).as_deref(), Some("the capture arguments are not in their canonical form"));
-        // [화면] 단계의 요청 창 보정(`--window-extra`)도 — 기둥 수 뒤가 정규형 자리다. 빠지면 동영상 단계의 UAC · 잠금 · 로그온 화면 gsc 캡처가 말없이 거절된다
-        let widened = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--columns", "4", "--window-extra", "1", "--no-cursor"]);
+        // [화면] 단계의 요청 창 보정(`--window-extra`)도 — 기둥 수 뒤가 정규형 자리다. 빠지면 동영상 단계의 UAC · 잠금 · 로그온 화면 stc 캡처가 말없이 거절된다
+        let widened = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--threads", "3", "--columns", "4", "--window-extra", "1", "--no-cursor"]);
         assert_eq!(relay_capture_args_refusal(&widened), None);
-        let sharp = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--threads", "10", "--columns", "4", "--window-extra", "1", "--no-cursor"]);
+        let sharp = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--threads", "10", "--columns", "4", "--window-extra", "1", "--no-cursor"]);
         assert_eq!(relay_capture_args_refusal(&sharp), None);
-        let window_extra_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--window-extra", "1", "--columns", "2"]);
+        let window_extra_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1280x718", "--fps", "60", "--max-kbps", "8000", "--window-extra", "1", "--columns", "2"]);
         assert_eq!(relay_capture_args_refusal(&window_extra_first).as_deref(), Some("the capture arguments are not in their canonical form"));
-        // 스트림 프로필(`--codec-profile`)도 — 요청 창 보정 뒤가 정규형 자리다. 빠지면 동영상 프로필의 UAC · 잠금 · 로그온 화면 gsc 캡처가 말없이 거절된다
-        let video_profile = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--threads", "10", "--columns", "4", "--window-extra", "1", "--codec-profile", "video", "--no-cursor"]);
+        // 스트림 프로필(`--codec-profile`)도 — 요청 창 보정 뒤가 정규형 자리다. 빠지면 동영상 프로필의 UAC · 잠금 · 로그온 화면 stc 캡처가 말없이 거절된다
+        let video_profile = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--threads", "10", "--columns", "4", "--window-extra", "1", "--codec-profile", "video", "--no-cursor"]);
         assert_eq!(relay_capture_args_refusal(&video_profile), None);
         assert!(crate::native_capture::capture_args_take_screen_requests(&video_profile));
-        let profile_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "gsc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--codec-profile", "video", "--window-extra", "1"]);
+        let profile_first = strings(&["--capture", "--source", "dxgi:0:1", "--encoder", "stc", "--size", "1920x1080", "--fps", "30", "--max-kbps", "8000", "--codec-profile", "video", "--window-extra", "1"]);
         assert_eq!(relay_capture_args_refusal(&profile_first).as_deref(), Some("the capture arguments are not in their canonical form"));
         assert!(!crate::native_capture::capture_args_take_screen_requests(&canonical_capture_args()));
         // 같은 인자라도 자리가 정규형과 다르면 받지 않는다

@@ -19,7 +19,7 @@
 //   --size 1920x1080      파일 한 장의 크기.     --tile 1|2   2 = 2×2 로 붙여 4K.     --scene-fps 30   장면의 장 속도.
 //   --host all|p4|e4|p8|p8e8|<16진 마스크>   호스트 프로세스(net · 도우미 · 캡쳐 자식)를 묶을 논리 프로세서.
 //   --logical <n>         호스트가 "자기 논리 프로세서 수"로 볼 값. 기본 = 마스크의 코어 수.
-//   --physical <n>        호스트가 "자기 물리 코어 수"로 볼 값. 기본 = min(마스크의 코어 수, --logical). 둘로 gsc 부호화 스레드 몫을 정한다
+//   --physical <n>        호스트가 "자기 물리 코어 수"로 볼 값. 기본 = min(마스크의 코어 수, --logical). 둘로 stc 부호화 스레드 몫을 정한다
 //                         (remote/agent/src/screen_codec_capture.rs screen_codec_threads — SMT 가 없으면 물리 − 1). 8코어 16스레드 PC = --host p8 --logical 16.
 //   --link fast|kbps:<n>,rtt:<ms>   회선 흉내(호스트 net 안 — dev_link_emulation.rs).
 //   --viewer p4|e4|p8|<16진 마스크>   뷰어 프로세스(앱 · WebView2 · 뷰어 net)를 묶을 논리 프로세서. 기본 = 호스트가 안 쓰는 코어 여덟.
@@ -27,10 +27,10 @@
 //   --profile textFirst|videoSharp|videoSmooth|slowLink|h264   잴 [화면] 단계(쉼표로 여럿, 차례로). 단계는 툴바의 [화면] 고르기로 고른다.
 //                         h264 = 화면 코덱 실패의 안전망(remote_viewer_screen_profile 에 h264Fallback) — Windows 에 든 소프트웨어 H.264 MFT. 장면이면
 //                         제품 후보와 같은 크기 · fps · 상한 · 단, 시험 무늬면 단 없이. H.264 길은 H.264 를 걷어낼 때(M7)까지 남는다.
-//   --mode gsc|h264|both  옛 이름: gsc = textFirst, h264 = h264, both = textFirst,h264(기본). --profile 을 주면 무시한다.
-//   --codec-profile screen|video|large-block  주 화면 gsc 실행의 프로필 강제 — 가짜 도우미의 측정용 스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE,
+//   --mode stc|h264|both  옛 이름: stc = textFirst, h264 = h264, both = textFirst,h264(기본). --profile 을 주면 무시한다.
+//   --codec-profile screen|video|large-block  주 화면 stc 실행의 프로필 강제 — 가짜 도우미의 측정용 스위치(GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE,
 //                         remote/agent/src/capture_corpus.rs). 안 주면 [화면] 단계가 정한 그대로(capture_args.rs screen_codec_profile_for_step), screen = 모든
-//                         단계를 gsc1, video · large-block = 글자 우선이 아닌 단계(videoSharp · videoSmooth · slowLink)를 gsc2 · gsc3 으로 — 얼리지 않은 단계를
+//                         단계를 stc1, video · large-block = 글자 우선이 아닌 단계(videoSharp · videoSmooth · slowLink)를 stc2 · stc3 으로 — 얼리지 않은 단계를
 //                         다시 재려고. 표 · 결과 줄의 codec 이 실제로 그린 실행의 이름이다.
 //   --slow-link 1280x720:4:1   느린 회선 단계의 크기 : 기둥 하한 : 요청 창 보정을 바꿔 잰다(가짜 도우미의 측정용 스위치 — capture_corpus.rs).
 //   --coarsest 48         화질 눈금 제어의 가장 거친 값을 바꿔 잰다(〃).
@@ -84,7 +84,7 @@ const HOST_PRESETS = {
 };
 
 /** `--codec-profile` 의 값 → 그 강제로 뷰어가 그리는 코덱 이름. */
-const FORCED_CODECS = { screen: "gsc1", video: "gsc2", "large-block": "gsc3" };
+const FORCED_CODECS = { screen: "stc1", video: "stc2", "large-block": "stc3" };
 
 function parseArgs(argv) {
   const a = { scene: null, size: "1920x1080", tile: 1, sceneFps: 30, host: "p8", logical: null, physical: null, viewer: null, hostLoad: 0, link: "fast", mode: "both", profile: null, codecProfile: null, slowLink: null, coarsest: null, shot: null, seconds: 20, warmup: 5, build: false, check: false };
@@ -120,7 +120,7 @@ function parseArgs(argv) {
 // [화면] 단계마다 캡쳐 자식의 장 수 상한(remote/agent/src/capture_args.rs `screen_profile_capture`) — 단계를 바꾼 뒤 새 실행을 기록의 머리(fps)로
 // 가린다(글자 우선 · 부드럽게는 둘 다 60 이라 못 가린다). 표의 상한은 머리에서 읽고, 머리에 fps 가 없는 옛 도우미일 때만 이 값으로 물러난다.
 const PROFILE_FPS = { textFirst: 60, videoSharp: 30, videoSmooth: 60, slowLink: 20 };
-const MODE_PROFILES = { gsc: ["textFirst"], h264: ["h264"], both: ["textFirst", "h264"] };
+const MODE_PROFILES = { stc: ["textFirst"], h264: ["h264"], both: ["textFirst", "h264"] };
 
 function profilesOf(a) {
   const profiles = a.profile ? a.profile.split(",") : MODE_PROFILES[a.mode];
@@ -284,8 +284,8 @@ function readFrameLogs(dir) {
   });
 }
 
-/** 긁기 시작(실행 기준 ms) — gsc 루프는 긁기 전에, H.264 루프는 긁은 뒤에 ts 를 찍는다. */
-const grabStartMs = (f, encoder) => f.ts - (encoder === "gsc" ? 0 : f.grab);
+/** 긁기 시작(실행 기준 ms) — stc 루프는 긁기 전에, H.264 루프는 긁은 뒤에 ts 를 찍는다. */
+const grabStartMs = (f, encoder) => f.ts - (encoder === "stc" ? 0 : f.grab);
 /** 긁기 비용 — 장면 원본은 다음 눈금까지 잠들고 돌아오므로 그 대기(긁기 시작 → 바뀐 때)를 뺀다. */
 const grabCostMs = (f, encoder) => (f.chg == null ? f.grab : Math.max(0, f.grab - Math.max(0, f.chg - grabStartMs(f, encoder))));
 
@@ -305,7 +305,7 @@ function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs, linkKbps, 
   const done = [];
   // 기둥 수는 실행마다 다르다([화면] 단계가 기둥을 늘린다) — 실행 번호별로 센다
   const columnsOfRun = new Map();
-  if (encoder === "gsc") {
+  if (encoder === "stc") {
     for (const d of viewer.decoded) columnsOfRun.set(d[1], Math.max(columnsOfRun.get(d[1]) ?? 1, d[2] + 1));
     const frames = new Map();
     for (const [t, runId, , seq, tsMs, decodeMs] of viewer.decoded) {
@@ -356,7 +356,7 @@ function summarize({ logs, viewer, fromAbs, toAbs, encoder, oneWayMs, linkKbps, 
     size: `${runs.at(-1).head.width}x${runs.at(-1).head.height}`,
     threads: runs.at(-1).head.threads,
     fpsCap: runs.at(-1).head.fps ?? fallbackFps ?? null,
-    columns: encoder === "gsc" ? (columnsOfRun.get(inWindow.at(-1)?.runId) ?? null) : null,
+    columns: encoder === "stc" ? (columnsOfRun.get(inWindow.at(-1)?.runId) ?? null) : null,
     hostFps: hostFrames.length / seconds,
     decodedFps: inWindow.length / seconds,
     paintedFps: paints.length / seconds,
@@ -528,12 +528,12 @@ async function runCell(a) {
       // 강제하면 그 이름을 기다린다(capture_corpus.rs forced_screen_codec_profile — 글자 우선에는 걸리지 않는다). 강제하지 않으면 어느 단계가
       // 어느 코덱인지는 도우미의 표라 여기서 되풀이하지 않는다 — 화면 코덱이면 기다림을 끝내고, 그린 이름은 결과 줄의 codec 이 말한다
       const videoStep = profile === "videoSharp" || profile === "videoSmooth" || profile === "slowLink";
-      const codec = wantH264 ? "H.264" : a.codecProfile === null ? null : videoStep ? FORCED_CODECS[a.codecProfile] : "gsc1";
+      const codec = wantH264 ? "H.264" : a.codecProfile === null ? null : videoStep ? FORCED_CODECS[a.codecProfile] : "stc1";
       await poll(() => drain().then((d) => d.canvas?.codec), (c) => (codec === null ? Object.values(FORCED_CODECS).includes(c) : c === codec), 120);
       // 단계를 바꿨으면 그 단계의 새 실행이 떠야 한다(호스트의 다시 띄우기 관문 1초) — 옛 실행을 재지 않게 기록의 머리(뜬 시각 · fps)로 기다린다.
       // 바꾼 뒤에 떴어도 옛 단계일 수 있다(단계 동기화가 BUSY 로 다시 보내는 사이 도우미가 스스로 다시 띄움). 머리에 fps 가 없는 옛 도우미만 시각으로 본다
       if (profile !== applied) {
-        const encoderOf = wantH264 ? "mf-sw" : "gsc";
+        const encoderOf = wantH264 ? "mf-sw" : "stc";
         await poll(
           () => readFrameLogs(frameLogDir).some((l) => l.head.encoder === encoderOf && l.head.startUnixMs >= switchedAt && (wantH264 || l.head.fps == null || l.head.fps === PROFILE_FPS[profile])),
           (x) => x,
@@ -556,13 +556,13 @@ async function runCell(a) {
       const drawnCodec = (await drain()).canvas?.codec ?? null;
       if (a.shot) writeFileSync(a.shot, Buffer.from((await viewer._send("Page.captureScreenshot", { format: "png" })).result.data, "base64"));
       // 가짜의 H.264 후보는 장면이든 시험 무늬든 소프트웨어 MFT 다(capture_args.rs `fake_capture_child_spec`)
-      const encoder = wantH264 ? "mf-sw" : "gsc";
+      const encoder = wantH264 ? "mf-sw" : "stc";
       const s = summarize({ logs: readFrameLogs(frameLogDir), viewer: viewerLog, fromAbs, toAbs, encoder, oneWayMs, linkKbps, fallbackFps: PROFILE_FPS[profile] });
       const hostAffinities = [...new Set(after.tree.filter(isHostProcess).map((p) => p.affinity))];
       // 부하가 정말 호스트 코어에 묶여 돌았는지 — 코어 몫(loadCores)과 선호도를 표에 남긴다
       const loadAffinity = hostLoad ? ps(`[int64](Get-Process -Id ${hostLoad.load.pid}).ProcessorAffinity | ConvertTo-Json`) : null;
-      // mode 는 옛 결과 줄과 견주려고 남긴다(gsc · h264)
-      rows.push({ ...s, ...cpuDelta(before, after, (toAbs - fromAbs) / 1000, hostLoad?.load.pid), hostAffinities, loadAffinity, profile, codec: drawnCodec, mode: wantH264 ? "h264" : "gsc" });
+      // mode 는 옛 결과 줄과 견주려고 남긴다(stc · h264)
+      rows.push({ ...s, ...cpuDelta(before, after, (toAbs - fromAbs) / 1000, hostLoad?.load.pid), hostAffinities, loadAffinity, profile, codec: drawnCodec, mode: wantH264 ? "h264" : "stc" });
     }
   } finally {
     hostLoad?.load.kill();
@@ -611,8 +611,8 @@ function printCell({ cell, rows }) {
 
 // ── 틀 검증: 알려진 속도의 장면 ──────────────────────────────────────────────
 // ① 시험 무늬 · H.264 안전망: 가짜 H.264 는 30fps 고정 · 가벼움 → 그린 장 30.0±0.5, 세 셈(host · decoded · painted)이 1% 안.
-// ② 장면 10fps · 호스트 전체: 장면이 1초에 10번만 바뀐다 → gsc 도 10.0±0.3 를 넘지 못하고, 세 셈이 맞는다. 15fps 로 두면 1080p 동영상
-//    장면의 gsc 인코드 p95(바쁜 PC 에서 80ms 안팎 — 2026-12-20)가 눈금 66.7ms 를 넘어 장면이 아니라 코덱이 상한이 된다 — 틀이 아니라 코덱을 잰다.
+// ② 장면 10fps · 호스트 전체: 장면이 1초에 10번만 바뀐다 → stc 도 10.0±0.3 를 넘지 못하고, 세 셈이 맞는다. 15fps 로 두면 1080p 동영상
+//    장면의 stc 인코드 p95(바쁜 PC 에서 80ms 안팎 — 2026-12-20)가 눈금 66.7ms 를 넘어 장면이 아니라 코덱이 상한이 된다 — 틀이 아니라 코덱을 잰다.
 // ③ 회선 kbps:2000: 잰 kbps ≤ 2040 + 한 장(병목을 넘지 못한다). 잰 kbps 는 창 안에서 호스트가 낸 장의 바이트 합이라, 2fps 안팎인 이 칸은
 //    창 끝에 걸린 한 장이 20초 평균의 2% 를 넘는다(같은 코드로 2038 · 2045 · 2067 — 2026-12-21).
 // 어긋나면 틀이 틀린 것이다 — 그 칸의 수를 믿지 마라.
@@ -623,16 +623,16 @@ async function selfCheck() {
   const one = await runCell(parseArgs(["--mode", "h264", "--host", "all", "--seconds", "20"]));
   printCell(one);
   checks.push(["① 시험 무늬 H.264 30fps", near(one.rows[0]?.paintedFps, 30, 0.5) && agree(one.rows[0])]);
-  const scene = await runCell(parseArgs(["--scene", "video_full", "--scene-fps", "10", "--mode", "gsc", "--host", "all", "--seconds", "20"]));
+  const scene = await runCell(parseArgs(["--scene", "video_full", "--scene-fps", "10", "--mode", "stc", "--host", "all", "--seconds", "20"]));
   printCell(scene);
-  checks.push(["② 장면 10fps → gsc 10fps", near(scene.rows[0]?.paintedFps, 10, 0.3) && agree(scene.rows[0]) && scene.rows[0].latNegative === 0]);
-  const link = await runCell(parseArgs(["--scene", "video_full", "--mode", "gsc", "--host", "all", "--link", "kbps:2000,rtt:40", "--seconds", "20"]));
+  checks.push(["② 장면 10fps → stc 10fps", near(scene.rows[0]?.paintedFps, 10, 0.3) && agree(scene.rows[0]) && scene.rows[0].latNegative === 0]);
+  const link = await runCell(parseArgs(["--scene", "video_full", "--mode", "stc", "--host", "all", "--link", "kbps:2000,rtt:40", "--seconds", "20"]));
   printCell(link);
   const linkRow = link.rows[0];
   const oneFrameKbps = linkRow ? linkRow.kbps / Math.max(1, linkRow.hostFps * 20) : 0;
   checks.push(["③ 2000kbps 를 넘지 않는다", linkRow?.kbps <= 2040 + oneFrameKbps]);
   // ④ 코어 흉내: P 코어 넷(논리 0 1 10 11 = 0xc03)에 묶였고, SMT 없는 4코어 · 1080p 기둥 하나라 인코더 스레드 = 물리 4 − 1 = 3
-  const p4 = await runCell(parseArgs(["--scene", "video_full", "--mode", "gsc", "--host", "p4", "--seconds", "10"]));
+  const p4 = await runCell(parseArgs(["--scene", "video_full", "--mode", "stc", "--host", "p4", "--seconds", "10"]));
   printCell(p4);
   checks.push(["④ 호스트 프로세스가 0xc03 에 묶이고 스레드 3", J(p4.rows[0]?.hostAffinities) === J([0xc03]) && p4.rows[0]?.threads === 3 && p4.rows[0]?.hostCores <= 4.1]);
   for (const [name, ok] of checks) console.log(`${ok ? "통과" : "실패"}  ${name}`);

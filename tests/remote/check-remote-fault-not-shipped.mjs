@@ -19,7 +19,7 @@ const FAULT_MARKERS = [
 ];
 // 번들에 있어야 하는 것 — 주입 곁의 코드가 실제로 실렸는지(엉뚱한 폴더를 훑지 않았는지)
 const SHIPPED_NEIGHBOURS = [
-  { text: "gsc_decoder_open", where: "the screen codec worker" },
+  { text: "stc_decoder_open", where: "the screen codec worker" },
   { text: "no frame came out of the worker for", where: "the remote video decoder" },
 ];
 

@@ -114,8 +114,8 @@ impl X11Desktop {
         }
     }
 
-    /// 후보는 도우미 자신의 `--capture` gsc 하나다(뷰어가 gsc1 을 풀 수 있을 때) — Linux 에는 H.264 인코더가 없다. 비어 있으면 잡을 모니터가
-    /// 없거나 뷰어가 gsc1 을 모른다. 포인터 기준은 후보와 상관없이 그 모니터로 옮긴다.
+    /// 후보는 도우미 자신의 `--capture` stc 하나다(뷰어가 stc1 을 풀 수 있을 때) — Linux 에는 H.264 인코더가 없다. 비어 있으면 잡을 모니터가
+    /// 없거나 뷰어가 stc1 을 모른다. 포인터 기준은 후보와 상관없이 그 모니터로 옮긴다.
     pub(crate) fn capture_child_specs(&mut self, display_id: u32, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         let monitors = enumerate_x11_monitors(&self.x);
         let display_id = current_display_id(&self.offered, &monitors, display_id);
@@ -295,10 +295,10 @@ mod tests {
         // 캡쳐 전의 이동은 버려진다
         desktop.inject(&[RemoteInputEvent::Move { x: 65535, y: 65535 }]);
         assert!(recorded.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        // H.264 후보는 없다 — gsc1 을 모르는 뷰어에게는 후보가 없어도 포인터 기준은 그 모니터로 간다(아래 이동)
+        // H.264 후보는 없다 — stc1 을 모르는 뷰어에게는 후보가 없어도 포인터 기준은 그 모니터로 간다(아래 이동)
         assert!(desktop.capture_child_specs(0, DEFAULT_BOX, false).is_empty());
         let specs = desktop.capture_child_specs(0, DEFAULT_BOX, true);
-        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["gsc"]);
+        assert_eq!(specs.iter().map(|spec| spec.encoder_name).collect::<Vec<_>>(), ["stc"]);
         assert!(specs[0].args.windows(2).any(|pair| pair[0] == "--source" && pair[1] == "x11:0,0,1280x720"), "{:?}", specs[0].args);
         // 사라진 번호는 주 모니터로 간다
         assert_eq!(desktop.capture_child_specs(7, DEFAULT_BOX, true)[0].args, specs[0].args);

@@ -65,8 +65,8 @@ import { RemoteViewerSessionControls, type RemoteViewerSnapshotResult, type Remo
 const remoteViewerCardBtnCls = "shrink-0 rounded border border-edge px-3 py-1.5 text-[12px] hover:bg-raised";
 // 원격 PC 는 모니터마다 캡쳐 자식을 차례로 띄운다(한 장에 첫 장 기다림 3초까지) — 모니터 셋이 다 늦어도 들어오는 기한.
 const REMOTE_DISPLAY_THUMBNAILS_WAIT_MS = 12_000;
-// 도우미의 gsc 인코더 이름(`NativeCaptureEncoder::ScreenCodec.name()`) — `encoderFallback` 알림의 detail 로 온다.
-const REMOTE_HOST_SCREEN_CODEC_ENCODER = "gsc";
+// 도우미의 stc 인코더 이름(`NativeCaptureEncoder::ScreenCodec.name()`) — `encoderFallback` 알림의 detail 로 온다.
+const REMOTE_HOST_SCREEN_CODEC_ENCODER = "stc";
 
 export function RemoteViewerSession({
   tab,
@@ -103,12 +103,12 @@ export function RemoteViewerSession({
   // [다시 접속]과 메인 창의 [접속](끝난 탭)이 올린다. 다시 접속은 처음부터다(§11.1) — 새 Channel · 새 디코더 · 호스트의 승인도 다시.
   const [attempt, setAttempt] = useState(0);
   const [view, setView] = useState<RemoteViewerSessionView>(REMOTE_VIEWER_SESSION_START);
-  // H.264 안전망을 청해도 원격 PC 가 gsc 로 보낸다(H.264 인코더가 없는 Linux 호스트 · H.264 후보가 다 실패한 Windows) — gsc 를 포기하면 내려갈 곳이 없다.
+  // H.264 안전망을 청해도 원격 PC 가 stc 로 보낸다(H.264 인코더가 없는 Linux 호스트 · H.264 후보가 다 실패한 Windows) — stc 를 포기하면 내려갈 곳이 없다.
   const hostVideoModeIsScreenCodec = view.encoderFallback === REMOTE_HOST_SCREEN_CODEC_ENCODER;
   const hostVideoModeIsScreenCodecRef = useRef(hostVideoModeIsScreenCodec);
   useEffect(() => {
     hostVideoModeIsScreenCodecRef.current = hostVideoModeIsScreenCodec;
-    // 포기하고 H.264 안전망을 청했는데 다시 gsc 가 온다 — 디코더는 그 장을 버리므로 화면이 아무 말 없이 멎는다. 끝내고 까닭을 보인다.
+    // 포기하고 H.264 안전망을 청했는데 다시 stc 가 온다 — 디코더는 그 장을 버리므로 화면이 아무 말 없이 멎는다. 끝내고 까닭을 보인다.
     const gaveUp = decoderRef.current?.screenCodecGaveUp() ?? null;
     if (hostVideoModeIsScreenCodec && gaveUp) endSessionRef.current?.({ kind: "decoderFailed", screen: gaveUp });
   }, [hostVideoModeIsScreenCodec]);
@@ -537,7 +537,7 @@ export function RemoteViewerSession({
     decoderRef.current?.setViewScale(scale);
   }, [scale, attempt, sessionId]);
 
-  // gsc 의 요청 창은 왕복 시간으로 정한다 — 앱 수준 왕복(Ping)이 있으면 그것, 없으면 경로의 RTT.
+  // stc 의 요청 창은 왕복 시간으로 정한다 — 앱 수준 왕복(Ping)이 있으면 그것, 없으면 경로의 RTT.
   const rttMs = view.linkHealth?.rttMs ?? view.path?.rttMs ?? null;
   useEffect(() => {
     decoderRef.current?.setRttMs(rttMs);
@@ -838,11 +838,11 @@ export function RemoteViewerSession({
           <canvas
             ref={canvasRef}
             data-gpv="remote-viewer-canvas"
-            // 마지막으로 그린 장의 코덱(1초 묶음 측정) — e2e 가 훅 없이 "gsc1 로 그려졌다"를 읽는다.
+            // 마지막으로 그린 장의 코덱(1초 묶음 측정) — e2e 가 훅 없이 "stc1 로 그려졌다"를 읽는다.
             data-codec={videoStats?.codec ?? ""}
             // 지금 받는 영상의 크기(1초 묶음 측정) — e2e 가 훅 없이 "[화면] 단계가 줄여 보냈다"를 읽는다.
             data-video-size={videoStats?.size ? `${videoStats.size.width}x${videoStats.size.height}` : ""}
-            // gsc 요청 창과 그 창을 정한 왕복 바닥(1초 묶음) — 원격 장 수 벤치가 "요청 창이 막는가"를 훅 없이 읽는다.
+            // stc 요청 창과 그 창을 정한 왕복 바닥(1초 묶음) — 원격 장 수 벤치가 "요청 창이 막는가"를 훅 없이 읽는다.
             data-screen-window={videoStats?.screenRequestWindow ?? ""}
             data-rtt-floor={videoStats?.rttFloorMs ?? ""}
             tabIndex={0}

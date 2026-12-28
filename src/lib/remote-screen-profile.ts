@@ -1,5 +1,5 @@
 // 탭의 [화면] 단계(DOCS/remote-screen-codec-design.md §7)와 H.264 안전망을 호스트에 맞춘다. remote_viewer_screen_profile 은 뷰어 net
-// 대기열이 차 있으면 BUSY 로 실패한다 — 장마다 가는 요청 · 입력 묶음이 대기열을 채운 순간이면 고르기와 호스트가 어긋난 채 남고, gsc 를
+// 대기열이 차 있으면 BUSY 로 실패한다 — 장마다 가는 요청 · 입력 묶음이 대기열을 채운 순간이면 고르기와 호스트가 어긋난 채 남고, stc 를
 // 포기한 뒤라면 화면이 멎는다. 그래서 실패하면 맞을 때까지 다시 보낸다. 늘 **지금** 바라는 값을 보내므로 늦게 닿아도 되돌리지 않고,
 // 호스트는 청할 것이 같으면 아무것도 하지 않는다.
 
@@ -7,9 +7,9 @@ import type { RemoteScreenProfile } from "./ipc";
 
 export const REMOTE_SCREEN_PROFILES: readonly RemoteScreenProfile[] = ["textFirst", "videoSharp", "videoSmooth", "slowLink"];
 
-/** 원격 PC 가 [화면] 단계를 아는 와이어 minor — 그 아래 호스트는 단계를 버리고 원래 크기로 보내므로 고르기를 숨긴다. 이 판의 뷰어도 2 라
- *  `min(원격 PC, 이 PC) ≥ 2` 는 원격 PC 의 minor 만 보면 된다(Rust `REMOTE_WIRE_MINOR`). */
-export const REMOTE_SCREEN_PROFILES_MIN_WIRE_MINOR = 2;
+/** 원격 PC 에서 [화면] 단계가 듣는 와이어 minor — 그 아래 호스트는 단계를 모르거나(1 까지) 화면 코덱의 이름이 달라(2 = v0.30.0) 원래 크기의 H.264 로
+ *  보내므로 고르기를 숨긴다. 이 판의 뷰어도 3 이라 `min(원격 PC, 이 PC) ≥ 3` 은 원격 PC 의 minor 만 보면 된다(Rust `REMOTE_WIRE_MINOR`). */
+export const REMOTE_SCREEN_PROFILES_MIN_WIRE_MINOR = 3;
 
 export function remoteScreenProfilesOffered(hostMinor: number): boolean {
   return hostMinor >= REMOTE_SCREEN_PROFILES_MIN_WIRE_MINOR;

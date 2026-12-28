@@ -1,4 +1,4 @@
-//! 화면 코덱(gsc) 캡쳐 자식의 결함 주입 — 개발 빌드 전용(피처 `remote-fault-injection`, 메인 크레이트의
+//! 화면 코덱(stc) 캡쳐 자식의 결함 주입 — 개발 빌드 전용(피처 `remote-fault-injection`, 메인 크레이트의
 //! `remote_fault_injection_never_reaches_a_release_build` 가 릴리스 빌드 설정에 이 피처가 없음을 지킨다).
 //!
 //! 진짜 실패는 드물어 복구 사다리(감독의 다시 띄우기 · 다음 후보, 뷰어의 초기화 장 · 스칼라 Worker)를 실기에서 잴 수 없었다. 환경 변수
@@ -6,11 +6,11 @@
 //!
 //! | 값 | 하는 일 |
 //! |---|---|
-//! | `gsc-corrupt@N` · `gsc-corrupt@every:K` | N번째(또는 K번째마다) 장의 본문 바이트 하나를 뒤집어 낸다 — 뷰어의 진짜 WASM 디코더까지 간다 |
-//! | `gsc-exit@N:code` | N번째 장을 낸 뒤 그 코드로 끝난다 |
-//! | `gsc-open-fail` | 인코더를 열지 못한 것처럼 첫 장 전에 끝난다 |
-//! | `gsc-spawn-fail` | 감독이 gsc 자식을 없는 경로로 띄운다(띄우기 실패) |
-//! | `gsc-hang@N` | N번째 장을 낸 뒤 잠든다(교착 — 지금 감독은 첫 장 뒤의 멎음을 못 잡는다) |
+//! | `stc-corrupt@N` · `stc-corrupt@every:K` | N번째(또는 K번째마다) 장의 본문 바이트 하나를 뒤집어 낸다 — 뷰어의 진짜 WASM 디코더까지 간다 |
+//! | `stc-exit@N:code` | N번째 장을 낸 뒤 그 코드로 끝난다 |
+//! | `stc-open-fail` | 인코더를 열지 못한 것처럼 첫 장 전에 끝난다 |
+//! | `stc-spawn-fail` | 감독이 stc 자식을 없는 경로로 띄운다(띄우기 실패) |
+//! | `stc-hang@N` | N번째 장을 낸 뒤 잠든다(교착 — 지금 감독은 첫 장 뒤의 멎음을 못 잡는다) |
 //!
 //! 값을 `file:<경로>` 로 주면 자식이 뜰 때마다 그 파일의 내용을 위 값으로 읽는다(없거나 비었으면 주입 없음) — e2e 74 가 앱을 다시 띄우지
 //! 않고 캡쳐 실행마다 주입을 걸고 푼다. 환경은 앱을 띄울 때 정해져 세션 중에 못 바꾼다.
@@ -37,18 +37,18 @@ pub(crate) enum CaptureFault {
 pub(crate) fn parse_capture_fault(text: &str) -> Result<CaptureFault, String> {
     let positive = |number: &str| number.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("{text:?}: {number:?} is not a frame number (1, 2, ...)"));
     match text.trim().split_once('@') {
-        None if text.trim() == "gsc-open-fail" => Ok(CaptureFault::OpenFail),
-        None if text.trim() == "gsc-spawn-fail" => Ok(CaptureFault::SpawnFail),
-        Some(("gsc-corrupt", rest)) => match rest.strip_prefix("every:") {
+        None if text.trim() == "stc-open-fail" => Ok(CaptureFault::OpenFail),
+        None if text.trim() == "stc-spawn-fail" => Ok(CaptureFault::SpawnFail),
+        Some(("stc-corrupt", rest)) => match rest.strip_prefix("every:") {
             Some(every) => Ok(CaptureFault::Corrupt { at: 0, every: Some(positive(every)?) }),
             None => Ok(CaptureFault::Corrupt { at: positive(rest)?, every: None }),
         },
-        Some(("gsc-exit", rest)) => {
-            let (after, code) = rest.split_once(':').ok_or_else(|| format!("{text:?}: gsc-exit needs @<frame>:<exit code>"))?;
+        Some(("stc-exit", rest)) => {
+            let (after, code) = rest.split_once(':').ok_or_else(|| format!("{text:?}: stc-exit needs @<frame>:<exit code>"))?;
             Ok(CaptureFault::Exit { after: positive(after)?, code: code.parse().map_err(|_| format!("{text:?}: {code:?} is not an exit code"))? })
         }
-        Some(("gsc-hang", rest)) => Ok(CaptureFault::Hang { after: positive(rest)? }),
-        _ => Err(format!("{text:?} is not a capture fault (gsc-corrupt@N · gsc-corrupt@every:K · gsc-exit@N:code · gsc-open-fail · gsc-spawn-fail · gsc-hang@N)")),
+        Some(("stc-hang", rest)) => Ok(CaptureFault::Hang { after: positive(rest)? }),
+        _ => Err(format!("{text:?} is not a capture fault (stc-corrupt@N · stc-corrupt@every:K · stc-exit@N:code · stc-open-fail · stc-spawn-fail · stc-hang@N)")),
     }
 }
 
@@ -94,7 +94,7 @@ pub(crate) enum AfterScreenFrame {
     Hang,
 }
 
-/// 캡쳐 자식 하나의 주입 상태 — 장 번호는 이 자식이 낸 gsc 장(1부터)이다. 감독이 다시 띄운 자식은 다시 1부터 센다.
+/// 캡쳐 자식 하나의 주입 상태 — 장 번호는 이 자식이 낸 stc 장(1부터)이다. 감독이 다시 띄운 자식은 다시 1부터 센다.
 pub(crate) struct ScreenCaptureFaults {
     fault: Option<CaptureFault>,
     frames: u64,
@@ -117,7 +117,7 @@ impl ScreenCaptureFaults {
             CaptureFault::Corrupt { at, every } => {
                 if every.map_or(n == at, |every| n % every == 0) {
                     corrupt_screen_frame(frame);
-                    agent_log!("capture: fault injection corrupted gsc frame {n}");
+                    agent_log!("capture: fault injection corrupted stc frame {n}");
                 }
                 None
             }
@@ -151,10 +151,10 @@ pub(crate) fn finish_after_screen_frame(after: AfterScreenFrame) -> i32 {
     }
 }
 
-/// `gsc-spawn-fail` 이면 gsc 자식만 없는 경로로 띄운다 — 띄우기 실패 갈래가 진짜 `spawn` 오류로 돈다.
+/// `stc-spawn-fail` 이면 stc 자식만 없는 경로로 띄운다 — 띄우기 실패 갈래가 진짜 `spawn` 오류로 돈다.
 pub(crate) fn capture_program_for_fault(program: &Path, encoder_name: &str, fault: Option<CaptureFault>) -> PathBuf {
-    if fault == Some(CaptureFault::SpawnFail) && encoder_name == "gsc" {
-        agent_log!("capture: fault injection starts the gsc capture child from a path that does not exist");
+    if fault == Some(CaptureFault::SpawnFail) && encoder_name == "stc" {
+        agent_log!("capture: fault injection starts the stc capture child from a path that does not exist");
         return program.with_file_name("gpv-fault-injection-no-such-capture-child");
     }
     program.to_path_buf()
@@ -186,13 +186,13 @@ mod tests {
 
     #[test]
     fn capture_faults_parse_and_bad_values_are_refused() {
-        assert_eq!(parse_capture_fault("gsc-corrupt@3"), Ok(CaptureFault::Corrupt { at: 3, every: None }));
-        assert_eq!(parse_capture_fault("gsc-corrupt@every:4"), Ok(CaptureFault::Corrupt { at: 0, every: Some(4) }));
-        assert_eq!(parse_capture_fault("gsc-exit@2:101"), Ok(CaptureFault::Exit { after: 2, code: 101 }));
-        assert_eq!(parse_capture_fault(" gsc-open-fail "), Ok(CaptureFault::OpenFail));
-        assert_eq!(parse_capture_fault("gsc-spawn-fail"), Ok(CaptureFault::SpawnFail));
-        assert_eq!(parse_capture_fault("gsc-hang@5"), Ok(CaptureFault::Hang { after: 5 }));
-        for bad in ["", "gsc-corrupt@0", "gsc-corrupt@every:0", "gsc-exit@2", "gsc-exit@2:x", "gsc-hang", "corrupt@1", "gsc-open-fail@1"] {
+        assert_eq!(parse_capture_fault("stc-corrupt@3"), Ok(CaptureFault::Corrupt { at: 3, every: None }));
+        assert_eq!(parse_capture_fault("stc-corrupt@every:4"), Ok(CaptureFault::Corrupt { at: 0, every: Some(4) }));
+        assert_eq!(parse_capture_fault("stc-exit@2:101"), Ok(CaptureFault::Exit { after: 2, code: 101 }));
+        assert_eq!(parse_capture_fault(" stc-open-fail "), Ok(CaptureFault::OpenFail));
+        assert_eq!(parse_capture_fault("stc-spawn-fail"), Ok(CaptureFault::SpawnFail));
+        assert_eq!(parse_capture_fault("stc-hang@5"), Ok(CaptureFault::Hang { after: 5 }));
+        for bad in ["", "stc-corrupt@0", "stc-corrupt@every:0", "stc-exit@2", "stc-exit@2:x", "stc-hang", "corrupt@1", "stc-open-fail@1"] {
             assert!(parse_capture_fault(bad).is_err(), "{bad:?}");
         }
     }
@@ -203,12 +203,12 @@ mod tests {
         let value = format!("file:{}", path.display());
         let _ = std::fs::remove_file(&path);
         assert_eq!(capture_fault_text(&value), Ok(None), "missing file");
-        std::fs::write(&path, "gsc-corrupt@30\n").unwrap();
+        std::fs::write(&path, "stc-corrupt@30\n").unwrap();
         assert_eq!(capture_fault_text(&value).unwrap().as_deref().map(parse_capture_fault), Some(Ok(CaptureFault::Corrupt { at: 30, every: None })));
         std::fs::write(&path, " \n").unwrap();
         assert_eq!(capture_fault_text(&value), Ok(None), "emptied file");
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(capture_fault_text("gsc-open-fail"), Ok(Some("gsc-open-fail".to_string())));
+        assert_eq!(capture_fault_text("stc-open-fail"), Ok(Some("stc-open-fail".to_string())));
     }
 
     #[test]
@@ -232,14 +232,14 @@ mod tests {
         assert!(!ScreenCaptureFaults::new(None).open_fails());
 
         let program = Path::new("bin").join("agent.exe");
-        assert_ne!(capture_program_for_fault(&program, "gsc", Some(CaptureFault::SpawnFail)), program);
-        assert_eq!(capture_program_for_fault(&program, "h264_mf_sw", Some(CaptureFault::SpawnFail)), program, "only the gsc child");
-        assert_eq!(capture_program_for_fault(&program, "gsc", None), program);
+        assert_ne!(capture_program_for_fault(&program, "stc", Some(CaptureFault::SpawnFail)), program);
+        assert_eq!(capture_program_for_fault(&program, "h264_mf_sw", Some(CaptureFault::SpawnFail)), program, "only the stc child");
+        assert_eq!(capture_program_for_fault(&program, "stc", None), program);
     }
 
     /// 뒤집은 장은 진짜 디코더가 거절해야 주입이 뷰어의 실패 갈래(`decode-failed`)를 탄다 — 그 사유 문구가 뷰어의 실패 종류를 가른다.
     #[test]
-    fn a_corrupted_gsc_frame_is_refused_by_the_real_decoder() {
+    fn a_corrupted_stc_frame_is_refused_by_the_real_decoder() {
         let (width, height) = (96u32, 64u32);
         let picture = |shift: u32| -> Vec<u8> { (0..width * height).flat_map(|i| [(i * 7 + shift) as u8, (i / 3) as u8, (i * 13 / 5 + shift) as u8, 0xff]).collect() };
         let mut encoder = ScreenEncoder::new(width, height, 1).unwrap();

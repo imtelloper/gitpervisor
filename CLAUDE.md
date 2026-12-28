@@ -156,7 +156,7 @@ New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\com.greathoon.gitpervisor.d
   코덱은 OS 것(Media Foundation · VideoToolbox)만 쓴다 — macOS 는 VideoToolbox 하나, Windows 는 내장 소프트웨어 MFT 하나,
   Linux 는 H.264 인코더가 없다(설계 `DOCS/remote-native-capture-design.md` §3.1). 원격의 최종 목표는 H.264 의존을 없애는 것이다 —
   2026-12-27 에 걷어낸 하드웨어 MFT(GPU H.264 인코더) 경로를 사용자에게 묻지 않고 되살리지 마라.
-  - 예외는 자체 화면 코덱(gsc1 · 동영상 프로필 gsc2 · 큰 블록 프로필 gsc3 — `src-tauri/remote/screen-codec`) 하나다 — 의존성 없이 새로 썼고 원격 화면의 기본이다.
+  - 예외는 자체 화면 코덱(STC = Super Tokki Codec: stc1 · 동영상 프로필 stc2 · 큰 블록 프로필 stc3 — `src-tauri/remote/screen-codec`. 2026-12-28 까지의 이름은 gsc) 하나다 — 의존성 없이 새로 썼고 원격 화면의 기본이다.
     고치기 전에 `DOCS/remote-screen-codec-design.md` §8(지키는 규칙)과 §4.6(비트열을 바꿀 때)을 읽어라. 남의 코덱 소스에서 표 · 상수를 옮기지 않는다.
   - 원격은 Cisco OpenH264 를 싣지도 실행 중에 받지도 않는다(2026-12-20 걷어냄, 사용자 결정). 되살리지 마라 — 도우미 Cargo.toml 에 openh264 줄이 생기거나
     Cargo.lock 에 openh264 · openh264-sys2 · nasm-rs 가 나타나면 `remote_agent_openh264_is_never_built_from_source` 테스트가 빨갛다.

@@ -21,7 +21,7 @@ import { closeRemoteViewerWindow, sendRemoteViewerScreenEvent, warnRemoteViewerH
 
 // "silent" = 기다린 지 오래인데 영상 머리도 ViewEnded 도 없다. v0.28.0 이하 호스트는 OpenView 를 모르는 메시지로 조용히 버리고,
 // HelloAck 에 보조 화면 능력 표시가 없어 미리 알 수 없다. 표시만 바꾸고 수신은 그대로라 늦게라도 영상이 오면 "showing" 이 된다.
-// "needsH264" = 옛 호스트(또는 gsc 를 못 띄운 호스트)가 이 모니터를 H.264 로 보내는데 이 PC 에 H.264 디코더가 없다.
+// "needsH264" = 옛 호스트(또는 stc 를 못 띄운 호스트)가 이 모니터를 H.264 로 보내는데 이 PC 에 H.264 디코더가 없다.
 // "failed" 의 `screen` = 화면 코덱 사다리의 끝(요약 · 적재 실패) — 없으면 붙기 · 디코더의 다른 실패다.
 type RemoteViewWindowPhase =
   | { kind: "waiting" }

@@ -12,16 +12,16 @@ pub struct WasmScreenDecoder {
     last_error: String,
 }
 
-/// 받을 바이트를 놓을 자리. `gsc_bytes_free` 로 같은 길이를 돌려준다.
+/// 받을 바이트를 놓을 자리. `stc_bytes_free` 로 같은 길이를 돌려준다.
 #[no_mangle]
-pub extern "C" fn gsc_bytes_alloc(len: usize) -> *mut u8 {
+pub extern "C" fn stc_bytes_alloc(len: usize) -> *mut u8 {
     Box::into_raw(vec![0u8; len].into_boxed_slice()).cast()
 }
 
 /// # Safety
-/// `pointer` · `len` 은 `gsc_bytes_alloc` 의 것이고 한 번만 돌려준다.
+/// `pointer` · `len` 은 `stc_bytes_alloc` 의 것이고 한 번만 돌려준다.
 #[no_mangle]
-pub unsafe extern "C" fn gsc_bytes_free(pointer: *mut u8, len: usize) {
+pub unsafe extern "C" fn stc_bytes_free(pointer: *mut u8, len: usize) {
     drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, len)));
 }
 
@@ -31,7 +31,7 @@ pub unsafe extern "C" fn gsc_bytes_free(pointer: *mut u8, len: usize) {
 /// # Safety
 /// `header` 부터 `len` 바이트를 읽을 수 있어야 한다.
 #[no_mangle]
-pub unsafe extern "C" fn gsc_decoder_open(header: *const u8, len: usize, column: usize) -> *mut WasmScreenDecoder {
+pub unsafe extern "C" fn stc_decoder_open(header: *const u8, len: usize, column: usize) -> *mut WasmScreenDecoder {
     match ScreenDecoder::for_column(std::slice::from_raw_parts(header, len), column) {
         Ok(decoder) => Box::into_raw(Box::new(WasmScreenDecoder { decoder, rects: Vec::new(), rgba: Vec::new(), last_error: String::new() })),
         Err(_) => std::ptr::null_mut(),
@@ -39,19 +39,19 @@ pub unsafe extern "C" fn gsc_decoder_open(header: *const u8, len: usize, column:
 }
 
 /// # Safety
-/// `handle` 은 `gsc_decoder_open` 의 것이고 한 번만 닫는다.
+/// `handle` 은 `stc_decoder_open` 의 것이고 한 번만 닫는다.
 #[no_mangle]
-pub unsafe extern "C" fn gsc_decoder_close(handle: *mut WasmScreenDecoder) {
+pub unsafe extern "C" fn stc_decoder_close(handle: *mut WasmScreenDecoder) {
     drop(Box::from_raw(handle));
 }
 
 /// `frame` 은 장 전체다(맡은 기둥의 구간은 디코더가 찾는다). 1 = 풀었다(사각형 · 화소가 새것이다 — 이 기둥이 그대로면 사각형 0개),
-/// 0 = 못 풀었다(`gsc_error_*` 가 이유) — 초기화 장을 청해야 한다.
+/// 0 = 못 풀었다(`stc_error_*` 가 이유) — 초기화 장을 청해야 한다.
 ///
 /// # Safety
 /// `handle` 은 열린 디코더, `frame` 부터 `len` 바이트를 읽을 수 있어야 한다.
 #[no_mangle]
-pub unsafe extern "C" fn gsc_decode(handle: *mut WasmScreenDecoder, frame: *const u8, len: usize) -> u32 {
+pub unsafe extern "C" fn stc_decode(handle: *mut WasmScreenDecoder, frame: *const u8, len: usize) -> u32 {
     let state = &mut *handle;
     if !decode_rects(state, std::slice::from_raw_parts(frame, len)) {
         return 0;
@@ -60,13 +60,13 @@ pub unsafe extern "C" fn gsc_decode(handle: *mut WasmScreenDecoder, frame: *cons
     1
 }
 
-/// `gsc_decode` 에서 RGBA 만들기를 뺀 것 — 사각형만 낸다(`gsc_rgba_len` 은 0). 화소는 부르는 쪽이 `gsc_canvas_*` 의 캔버스에서 바이트 순서
+/// `stc_decode` 에서 RGBA 만들기를 뺀 것 — 사각형만 낸다(`stc_rgba_len` 은 0). 화소는 부르는 쪽이 `stc_canvas_*` 의 캔버스에서 바이트 순서
 /// (B G R x) 그대로 옮기고 WebGL 셰이더가 채널을 바꿔 읽는다 — RGBA 로 바꿔 한 벌 더 쓰는 일(1080p 전체 화면에 약 0.8ms)이 빠진다.
 ///
 /// # Safety
-/// `gsc_decode` 와 같다.
+/// `stc_decode` 와 같다.
 #[no_mangle]
-pub unsafe extern "C" fn gsc_decode_rects(handle: *mut WasmScreenDecoder, frame: *const u8, len: usize) -> u32 {
+pub unsafe extern "C" fn stc_decode_rects(handle: *mut WasmScreenDecoder, frame: *const u8, len: usize) -> u32 {
     decode_rects(&mut *handle, std::slice::from_raw_parts(frame, len)) as u32
 }
 
@@ -84,7 +84,7 @@ fn decode_rects(state: &mut WasmScreenDecoder, frame: &[u8]) -> bool {
 /// wasm simd128 손 커널이 스칼라 본문과 같은 값을 내는지 결정적 입력으로 견준다 — 네이티브 `cargo test` 는 wasm 에서만 컴파일되는 커널을
 /// 보지 못한다(tests/unit/screen-codec-wasm.test.ts 가 두 판에서 부른다). 0 = 모두 같다, 아니면 처음 어긋난 커널 번호.
 #[no_mangle]
-pub extern "C" fn gsc_kernel_self_check() -> u32 {
+pub extern "C" fn stc_kernel_self_check() -> u32 {
     #[cfg(target_feature = "simd128")]
     let mismatch = match crate::transform_kernels::kernel_self_check() {
         0 if !crate::reconstruction_hash::block_lanes_self_check() => 6,
@@ -109,16 +109,16 @@ macro_rules! decoder_getter {
     };
 }
 
-decoder_getter!(gsc_width, state => state.decoder.size().width, u32);
-decoder_getter!(gsc_height, state => state.decoder.size().height, u32);
-decoder_getter!(gsc_rects_pointer, state => state.rects.as_ptr(), *const u32);
-decoder_getter!(gsc_rects_count, state => state.rects.len() / 4, usize);
-decoder_getter!(gsc_rgba_pointer, state => state.rgba.as_ptr(), *const u8);
-decoder_getter!(gsc_rgba_len, state => state.rgba.len(), usize);
+decoder_getter!(stc_width, state => state.decoder.size().width, u32);
+decoder_getter!(stc_height, state => state.decoder.size().height, u32);
+decoder_getter!(stc_rects_pointer, state => state.rects.as_ptr(), *const u32);
+decoder_getter!(stc_rects_count, state => state.rects.len() / 4, usize);
+decoder_getter!(stc_rgba_pointer, state => state.rgba.as_ptr(), *const u8);
+decoder_getter!(stc_rgba_len, state => state.rgba.len(), usize);
 // 기둥 하나의 캔버스(`ScreenDecoder::column_canvas`) — 화소 수 · 행 간격(기둥 폭)은 화소 단위다. 기둥이 여럿이면 주소 0 · 길이 0.
-decoder_getter!(gsc_canvas_pointer, state => state.decoder.column_canvas().map_or(std::ptr::null(), |(_, _, canvas)| canvas.as_ptr()), *const u32);
-decoder_getter!(gsc_canvas_len, state => state.decoder.column_canvas().map_or(0, |(_, _, canvas)| canvas.len()), usize);
-decoder_getter!(gsc_canvas_left, state => state.decoder.column_canvas().map_or(0, |(left, _, _)| left), usize);
-decoder_getter!(gsc_canvas_stride, state => state.decoder.column_canvas().map_or(0, |(_, width, _)| width), usize);
-decoder_getter!(gsc_error_pointer, state => state.last_error.as_ptr(), *const u8);
-decoder_getter!(gsc_error_len, state => state.last_error.len(), usize);
+decoder_getter!(stc_canvas_pointer, state => state.decoder.column_canvas().map_or(std::ptr::null(), |(_, _, canvas)| canvas.as_ptr()), *const u32);
+decoder_getter!(stc_canvas_len, state => state.decoder.column_canvas().map_or(0, |(_, _, canvas)| canvas.len()), usize);
+decoder_getter!(stc_canvas_left, state => state.decoder.column_canvas().map_or(0, |(left, _, _)| left), usize);
+decoder_getter!(stc_canvas_stride, state => state.decoder.column_canvas().map_or(0, |(_, width, _)| width), usize);
+decoder_getter!(stc_error_pointer, state => state.last_error.as_ptr(), *const u8);
+decoder_getter!(stc_error_len, state => state.last_error.len(), usize);

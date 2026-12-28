@@ -2,7 +2,7 @@
 //! `displays_windows` · `displays_x11` · `displays_macos` 가 한다.
 //!
 //! H.264 후보는 있는 곳마다 하나다: Windows 에 든 소프트웨어 MFT, macOS 의 VideoToolbox, 가짜 모드(Windows)의 시험 무늬(도우미 자신의
-//! `--capture` — `native_capture`). Linux(X11 · Wayland)에는 H.264 후보가 없다 — 화면 코덱(gsc) 후보뿐이다. H.264 는 의존을 없애 가는
+//! `--capture` — `native_capture`). Linux(X11 · Wayland)에는 H.264 후보가 없다 — 화면 코덱(stc) 후보뿐이다. H.264 는 의존을 없애 가는
 //! 중이라 후보를 더하지 않는다(CLAUDE.md 「라이선스」).
 
 use crate::desktop_backend::ViewerCaptureBox;
@@ -55,12 +55,12 @@ fn fit_inside_viewer_box(width: u64, height: u64, viewer_box: ViewerCaptureBox) 
     (even(width), even(height))
 }
 
-/// gsc 후보의 fps 상한 [가정] — 실제로 나가는 장은 뷰어의 요청이 정한다(`screen_codec_capture`).
+/// stc 후보의 fps 상한 [가정] — 실제로 나가는 장은 뷰어의 요청이 정한다(`screen_codec_capture`).
 const SCREEN_CODEC_CAPTURE_FPS: u32 = 60;
-/// gsc 는 비트레이트를 쓰지 않는다(눈금은 밀림으로 정한다). `--max-kbps` 가 빠지면 파서가 거절하므로 단 0 의 값을 싣는다.
+/// stc 는 비트레이트를 쓰지 않는다(눈금은 밀림으로 정한다). `--max-kbps` 가 빠지면 파서가 거절하므로 단 0 의 값을 싣는다.
 const SCREEN_CODEC_CAPTURE_MAX_KBPS: u32 = 8_000;
 
-/// 자체 화면 코덱(gsc1) 후보: 품질 단과 상관없이 화면 크기 그대로(뷰어 상자보다 크면 그 안으로만 — 짝수로 내리지 않는다). 크기는 사용자가 고른
+/// 자체 화면 코덱(stc1) 후보: 품질 단과 상관없이 화면 크기 그대로(뷰어 상자보다 크면 그 안으로만 — 짝수로 내리지 않는다). 크기는 사용자가 고른
 /// [화면] 단계만 줄인다(`capture_spec_with_screen_profile` — 글자 우선은 원래 크기), 그 밖은 화질 눈금으로만 맞춘다(설계서 §5.2 · 계약 §3).
 /// H.264 후보 앞에 둔다 — 실패하면 감독 루프가 그 뒤로 내려간다(H.264 후보가 없는 호스트 — Linux — 에서는 이것 하나다).
 pub(crate) fn screen_codec_capture_child_spec(
@@ -95,7 +95,7 @@ pub(crate) fn screen_codec_capture_child_spec(
     }
 }
 
-/// Wayland 후보: PipeWire 스트림을 gsc 로 잡는다. 실행마다 새 PipeWire 연결을 여는 것을 싣는다 — 없으면 자식이 `--source-fd` 없이 떠서
+/// Wayland 후보: PipeWire 스트림을 stc 로 잡는다. 실행마다 새 PipeWire 연결을 여는 것을 싣는다 — 없으면 자식이 `--source-fd` 없이 떠서
 /// 곧바로 끝난다.
 #[cfg(target_os = "linux")]
 pub(crate) fn pipewire_screen_codec_capture_child_spec(
@@ -112,7 +112,7 @@ pub(crate) fn pipewire_screen_codec_capture_child_spec(
 }
 
 /// 화면을 잡지 않는 시험 무늬 → Windows 에 든 소프트웨어 MFT(가짜 모드). 띄우는 것은 다른 후보처럼 도우미 자신이다. 가짜 호스트는 그 OS 의
-/// 실제 호스트를 본뜬다 — H.264 인코더가 없는 OS(Linux)와 macOS 의 가짜에는 H.264 후보가 없다(gsc 뿐).
+/// 실제 호스트를 본뜬다 — H.264 인코더가 없는 OS(Linux)와 macOS 의 가짜에는 H.264 후보가 없다(stc 뿐).
 /// 장면 벤치(`capture_corpus` — 환경 변수로 장면 파일을 줬을 때)는 H.264 의 소프트웨어 기준선을 재므로 Windows 의 소프트웨어 후보와 같은
 /// 크기 · fps · 상한을 쓰고 품질 단을 따른다(`windows_capture_child_specs_for_source`). 시험 무늬(e2e 74)는 단이 없다.
 #[cfg(all(feature = "fake-agent", windows))]
@@ -137,14 +137,14 @@ fn fake_capture_child_spec_for(viewer_box: ViewerCaptureBox, rung: u8, corpus_sc
     crate::capture_supervisor::CaptureChildSpec { encoder_name: WINDOWS_SOFTWARE_MF_ENCODER_NAME, args: args.to_child_args() }
 }
 
-/// 가짜 모드의 gsc 후보 — 시험 무늬를 gsc 로.
+/// 가짜 모드의 stc 후보 — 시험 무늬를 stc 로.
 #[cfg(feature = "fake-agent")]
 pub(crate) fn fake_screen_codec_capture_child_spec(viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
     let (width, height) = fake_capture_size();
     screen_codec_capture_child_spec(crate::native_capture::NativeCaptureSource::TestPattern, width, height, viewer_box)
 }
 
-/// 가짜 모드의 후보 — 뷰어가 gsc1 을 풀 수 있으면 gsc 가 앞, 그 뒤 H.264 하나(Windows 만 — 주 화면 · 보조 화면이 같다).
+/// 가짜 모드의 후보 — 뷰어가 stc1 을 풀 수 있으면 stc 가 앞, 그 뒤 H.264 하나(Windows 만 — 주 화면 · 보조 화면이 같다).
 #[cfg(feature = "fake-agent")]
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub(crate) fn fake_capture_child_specs(viewer_box: ViewerCaptureBox, rung: u8, screen_codec: bool) -> Vec<crate::capture_supervisor::CaptureChildSpec> {
@@ -207,7 +207,7 @@ pub(crate) fn capture_spec_with_video_cursor(spec: crate::capture_supervisor::Ca
     capture_spec_with_args(spec, &args)
 }
 
-/// [화면] 단계 하나가 gsc 실행에 거는 것(DOCS/remote-screen-codec-design.md §7). 화질 눈금 범위 · 색 표본은 단계와 상관없이 지금 값이다 —
+/// [화면] 단계 하나가 stc 실행에 거는 것(DOCS/remote-screen-codec-design.md §7). 화질 눈금 범위 · 색 표본은 단계와 상관없이 지금 값이다 —
 /// 단계마다 달리하게 되면 이 구조체에 칸을 더한다(눈금 범위는 `ScreenRateControl::new` 가).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScreenProfileCapture {
@@ -253,7 +253,7 @@ fn screen_profile_capture(profile: RemoteScreenProfile) -> ScreenProfileCapture 
 }
 
 /// 화소 수가 예산을 넘을 때만 종횡비대로 줄인다 — 키우지 않고, 결과 화소 ≤ 예산. 줄일 때는 두 변을 짝수로 내린다: 줄이는 길(D3D11 비디오
-/// 프로세서)은 지금까지 짝수 출력으로만 지나갔다(H.264 후보). 줄이지 않는 크기는 홀수여도 그대로다(gsc 는 화소마다 담는다).
+/// 프로세서)은 지금까지 짝수 출력으로만 지나갔다(H.264 후보). 줄이지 않는 크기는 홀수여도 그대로다(stc 는 화소마다 담는다).
 fn screen_profile_frame_size(width: u32, height: u32, pixels_max: Option<u64>) -> (u32, u32) {
     let (w, h) = (u64::from(width), u64::from(height));
     let Some(max) = pixels_max.filter(|&max| w * h > max) else { return (width, height) };
@@ -264,7 +264,7 @@ fn screen_profile_frame_size(width: u32, height: u32, pixels_max: Option<u64>) -
     (even(new_w), even(new_h))
 }
 
-/// gsc 후보에 [화면] 단계(크기 · 장 수 · 기둥 수)와 부호화 스레드 몫(`--threads`)을 싣는다. 캡쳐 자식은 같은 세션의 다른 화면을 모른다(SYSTEM
+/// stc 후보에 [화면] 단계(크기 · 장 수 · 기둥 수)와 부호화 스레드 몫(`--threads`)을 싣는다. 캡쳐 자식은 같은 세션의 다른 화면을 모른다(SYSTEM
 /// 중계 자식이면 다른 프로세스 트리다) — `screens` = 이 세션에서 동시에 도는 화면 수. 기둥 수는 자식과 같은 판정(`screen_codec_columns`)에
 /// 단계의 하한을 건 것이고, 크기로 고른 수와 같으면 `--columns` 를 싣지 않는다 — 글자 우선의 인자는 `--threads` 하나만 더해져 비트열이
 /// 이 단계 전과 같다(스레드 수는 비트열을 바꾸지 않는다). 크기는 이미 있는 축소 길(원본이 `--size` 로 줄인다)을 쓴다. H.264 후보 · 읽히지
@@ -297,7 +297,7 @@ pub(crate) fn capture_spec_with_screen_profile(
     capture_spec_with_args(spec, &args)
 }
 
-/// 주 화면 gsc 후보에 [화면] 단계의 요청 창 보정(`--window-extra`)을 싣는다. 보조 화면 창은 왕복을 모른다(늘 창 2) — 그 실행에는 싣지 않는다
+/// 주 화면 stc 후보에 [화면] 단계의 요청 창 보정(`--window-extra`)을 싣는다. 보조 화면 창은 왕복을 모른다(늘 창 2) — 그 실행에는 싣지 않는다
 /// (보조 화면 경로는 이것을 부르지 않는다). H.264 후보 · 읽히지 않는 인자 · 보정 0 은 그대로 둔다.
 pub(crate) fn capture_spec_with_screen_window_extra(spec: crate::capture_supervisor::CaptureChildSpec, profile: RemoteScreenProfile) -> crate::capture_supervisor::CaptureChildSpec {
     use crate::native_capture::{parse_native_capture_args, NativeCaptureEncoder, NATIVE_CAPTURE_ARG};
@@ -313,20 +313,20 @@ pub(crate) fn capture_spec_with_screen_window_extra(spec: crate::capture_supervi
     capture_spec_with_args(spec, &args)
 }
 
-/// 동영상 프로필(gsc2)로 보내는 [화면] 단계 — 얼린 단계 집합은 이 표 하나다. 바꾸면 `screen_codec_profile_for_step` 의 여덟 경우 시험과
+/// 동영상 프로필(stc2)로 보내는 [화면] 단계 — 얼린 단계 집합은 이 표 하나다. 바꾸면 `screen_codec_profile_for_step` 의 여덟 경우 시험과
 /// 설계서 §7 의 표를 같이 고친다. 2026-12-23 밤 앱 측정(PC 부하 60% 아래, 설계서 §4.7): 부드럽게 · 느린 회선은 잰 모든 칸에서 장 수가 내리거나
 /// 지연이 나빠지지 않았다. 선명은 내린 칸은 없지만 주 칸(8코어 · 빠른 회선 · 1080p 동영상)의 장 수가 1.01배라 재기 전에 정한 조건(1.03배)에
 /// 못 미쳐 넣지 않았다.
 const SCREEN_CODEC_VIDEO_STEPS: &[RemoteScreenProfile] = &[RemoteScreenProfile::VideoSmooth, RemoteScreenProfile::SlowLink];
 
-/// 큰 블록 프로필(gsc3)로 보내는 [화면] 단계 — `SCREEN_CODEC_VIDEO_STEPS` 와 같은 규칙이고, 뷰어가 gsc3 을 알렸으면 이 표가 먼저다.
+/// 큰 블록 프로필(stc3)로 보내는 [화면] 단계 — `SCREEN_CODEC_VIDEO_STEPS` 와 같은 규칙이고, 뷰어가 stc3 을 알렸으면 이 표가 먼저다.
 /// 지금은 비어 있다: 화질 눈금 범위가 모든 단계에 같은 동안(가장 거친 값 44)에는 그림을 키우면 장 수가 모자라고, 432p 그대로면 이득이 눈에 안 보인다
 /// (설계서 §4.8). 느린 회선을 여기에 넣는 것은 그 범위와 함께 정한다(§12).
 const SCREEN_CODEC_LARGE_BLOCK_STEPS: &[RemoteScreenProfile] = &[];
 
-/// 주 화면 gsc 실행의 스트림 프로필 — 사용자가 고른 [화면] 단계와 뷰어가 gsc2 · gsc3 을 알렸는가(`CaptureStart.screen_codec_video` · `screen_codec_large_block`)의
-/// 함수 하나다. 망 상태 · 처리 시간 · 화면 내용 · 해상도로 고르지 않는다(단계가 바뀌지 않으면 프로필도 그대로다). gsc2 를 모르는 뷰어(v0.29.0 까지)에게는 늘
-/// gsc1 이고, gsc3 을 모르는 뷰어(v0.30.0)에게는 gsc2 까지다.
+/// 주 화면 stc 실행의 스트림 프로필 — 사용자가 고른 [화면] 단계와 뷰어가 stc2 · stc3 을 알렸는가(`CaptureStart.screen_codec_video` · `screen_codec_large_block`)의
+/// 함수 하나다. 망 상태 · 처리 시간 · 화면 내용 · 해상도로 고르지 않는다(단계가 바뀌지 않으면 프로필도 그대로다). stc2 를 알리지 않은 뷰어에게는 늘
+/// stc1 이고, stc3 을 알리지 않은 뷰어(지금의 출하 빌드)에게는 stc2 까지다.
 pub(crate) fn screen_codec_profile_for_step(profile: RemoteScreenProfile, viewer_accepts_video: bool, viewer_accepts_large_block: bool) -> gpv_screen_codec::ScreenCodecProfile {
     if viewer_accepts_large_block && SCREEN_CODEC_LARGE_BLOCK_STEPS.contains(&profile) {
         gpv_screen_codec::ScreenCodecProfile::LargeBlock
@@ -337,7 +337,7 @@ pub(crate) fn screen_codec_profile_for_step(profile: RemoteScreenProfile, viewer
     }
 }
 
-/// gsc 후보에 스트림 프로필(`--codec-profile`)을 싣는다. 화면 프로필이면 후보를 건드리지 않는다 — 글자 우선 · 선명의 인자는 이 길 전과 같다.
+/// stc 후보에 스트림 프로필(`--codec-profile`)을 싣는다. 화면 프로필이면 후보를 건드리지 않는다 — 글자 우선 · 선명의 인자는 이 길 전과 같다.
 /// H.264 후보 · 읽히지 않는 인자도 그대로 둔다.
 pub(crate) fn capture_spec_with_codec_profile(spec: crate::capture_supervisor::CaptureChildSpec, codec_profile: gpv_screen_codec::ScreenCodecProfile) -> crate::capture_supervisor::CaptureChildSpec {
     use crate::native_capture::{parse_native_capture_args, NativeCaptureEncoder, NATIVE_CAPTURE_ARG};
@@ -421,7 +421,7 @@ pub(crate) fn windows_capture_child_specs_for_source(source: &WindowsCaptureSour
     vec![CaptureChildSpec { encoder_name: WINDOWS_SOFTWARE_MF_ENCODER_NAME, args: software_mf.to_child_args() }]
 }
 
-/// X11 모니터 하나의 gsc 후보 — 주 화면과 보조 화면이 같이 쓴다.
+/// X11 모니터 하나의 stc 후보 — 주 화면과 보조 화면이 같이 쓴다.
 #[cfg(target_os = "linux")]
 pub(crate) fn x11_screen_codec_capture_child_spec(monitor: gpv_remote_core::pointer::DesktopPixelRect, viewer_box: ViewerCaptureBox) -> crate::capture_supervisor::CaptureChildSpec {
     let source = crate::native_capture::NativeCaptureSource::X11 { left: monitor.left.max(0) as u32, top: monitor.top.max(0) as u32, width: monitor.width, height: monitor.height };
@@ -465,7 +465,7 @@ mod screen_profile_tests {
         }
     }
 
-    fn gsc_line(width: u32, height: u32, profile: RemoteScreenProfile, cpus: HostCpus, screens: usize) -> String {
+    fn stc_line(width: u32, height: u32, profile: RemoteScreenProfile, cpus: HostCpus, screens: usize) -> String {
         let spec = screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, width, height, DEFAULT_BOX);
         capture_spec_with_screen_profile(spec, profile, cpus, screens).args.join(" ")
     }
@@ -523,7 +523,7 @@ mod screen_profile_tests {
     #[test]
     fn each_screen_profile_sets_size_fps_columns_and_threads_of_the_screen_codec_run() {
         use RemoteScreenProfile::{SlowLink, TextFirst, VideoSharp, VideoSmooth};
-        let head = "--capture --source dxgi:0:1 --encoder gsc --size";
+        let head = "--capture --source dxgi:0:1 --encoder stc --size";
         let table = [
             ((1920, 1080), TextFirst, "1920x1080 --fps 60 --max-kbps 8000 --threads 8"),
             ((2560, 1440), TextFirst, "2560x1440 --fps 60 --max-kbps 8000 --threads 10"),
@@ -547,25 +547,25 @@ mod screen_profile_tests {
             ((1080, 1920), SlowLink, "432x768 --fps 20 --max-kbps 8000 --threads 10 --columns 2"),
         ];
         for ((width, height), profile, rest) in table {
-            let line = gsc_line(width, height, profile, DESKTOP, 1);
+            let line = stc_line(width, height, profile, DESKTOP, 1);
             assert_eq!(line, format!("{head} {rest}"), "{width}x{height} {profile:?}");
             // SYSTEM 캡쳐 중계가 받는 정규형이다
             let args: Vec<String> = line.split(' ').map(str::to_string).collect();
             assert_eq!(parse_native_capture_args(&args[1..]).unwrap().to_child_args(), args);
         }
         // 모르는 단계는 글자 우선이다
-        assert_eq!(gsc_line(3840, 2160, RemoteScreenProfile::Unknown, DESKTOP, 1), gsc_line(3840, 2160, TextFirst, DESKTOP, 1));
+        assert_eq!(stc_line(3840, 2160, RemoteScreenProfile::Unknown, DESKTOP, 1), stc_line(3840, 2160, TextFirst, DESKTOP, 1));
         // 보조 화면이 함께 돌면 몫을 나눈다(기둥 여럿 식 10 → 5)
-        assert!(gsc_line(1920, 1080, VideoSmooth, DESKTOP, 2).ends_with("--threads 5 --columns 4"));
+        assert!(stc_line(1920, 1080, VideoSmooth, DESKTOP, 2).ends_with("--threads 5 --columns 4"));
     }
 
-    /// 단계는 gsc 후보에만 걸린다 — H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로. 커서 인자는 끝에 남는다.
+    /// 단계는 stc 후보에만 걸린다 — H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로. 커서 인자는 끝에 남는다.
     #[test]
     fn the_screen_profile_shapes_only_the_screen_codec_candidate() {
-        let gsc = capture_spec_with_video_cursor(screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, 3840, 2160, DEFAULT_BOX), false);
+        let stc = capture_spec_with_video_cursor(screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, 3840, 2160, DEFAULT_BOX), false);
         assert_eq!(
-            capture_spec_with_screen_profile(gsc, RemoteScreenProfile::VideoSmooth, DESKTOP, 1).args.join(" "),
-            "--capture --source dxgi:0:1 --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4 --no-cursor"
+            capture_spec_with_screen_profile(stc, RemoteScreenProfile::VideoSmooth, DESKTOP, 1).args.join(" "),
+            "--capture --source dxgi:0:1 --encoder stc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4 --no-cursor"
         );
         for args in [
             "--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 8000 --no-cursor",
@@ -578,29 +578,29 @@ mod screen_profile_tests {
         }
     }
 
-    /// 요청 창 보정은 동영상 두 단계의 gsc 후보에만 붙는다 — 다른 단계 · H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로.
+    /// 요청 창 보정은 동영상 두 단계의 stc 후보에만 붙는다 — 다른 단계 · H.264 후보 · 읽히지 않는 인자는 바이트까지 그대로.
     /// 붙은 인자는 SYSTEM 캡쳐 중계가 받는 정규형이다.
     #[test]
     fn the_request_window_extra_goes_only_on_the_video_screen_codec_candidates() {
         use RemoteScreenProfile::{SlowLink, TextFirst, Unknown, VideoSharp, VideoSmooth};
-        let gsc = |profile| capture_spec_with_screen_profile(capture_spec_with_video_cursor(screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, 1920, 1080, DEFAULT_BOX), false), profile, DESKTOP, 1);
+        let stc = |profile| capture_spec_with_screen_profile(capture_spec_with_video_cursor(screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, 1920, 1080, DEFAULT_BOX), false), profile, DESKTOP, 1);
         for (profile, line) in [
-            (VideoSharp, "--capture --source dxgi:0:0 --encoder gsc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 4 --window-extra 1 --no-cursor"),
-            (VideoSmooth, "--capture --source dxgi:0:0 --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4 --window-extra 1 --no-cursor"),
+            (VideoSharp, "--capture --source dxgi:0:0 --encoder stc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 10 --columns 4 --window-extra 1 --no-cursor"),
+            (VideoSmooth, "--capture --source dxgi:0:0 --encoder stc --size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --columns 4 --window-extra 1 --no-cursor"),
         ] {
-            let args = capture_spec_with_screen_window_extra(gsc(profile), profile).args;
+            let args = capture_spec_with_screen_window_extra(stc(profile), profile).args;
             assert_eq!(args.join(" "), line, "{profile:?}");
             assert_eq!(parse_native_capture_args(&args[1..]).unwrap().to_child_args(), args, "{profile:?}");
         }
         for profile in [TextFirst, SlowLink, Unknown] {
-            assert_eq!(capture_spec_with_screen_window_extra(gsc(profile), profile).args, gsc(profile).args, "{profile:?}");
+            assert_eq!(capture_spec_with_screen_window_extra(stc(profile), profile).args, stc(profile).args, "{profile:?}");
         }
         for args in ["--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 4000", "--sleep 5"] {
             assert_eq!(capture_spec_with_screen_window_extra(spec(args), VideoSmooth).args.join(" "), args);
         }
     }
 
-    /// 얼린 계약: 단계 × 뷰어가 알린 이름(gsc1 만 · gsc2 까지 · gsc3 까지). 단계 표 둘을 바꾸면 이 표가 빨개진다 — 표와 설계서 §7 을 같이 고친다.
+    /// 얼린 계약: 단계 × 뷰어가 알린 이름(stc1 만 · stc2 까지 · stc3 까지). 단계 표 둘을 바꾸면 이 표가 빨개진다 — 표와 설계서 §7 을 같이 고친다.
     #[test]
     fn the_stream_profile_is_a_function_of_the_screen_step_and_the_viewers_announcement() {
         use gpv_screen_codec::ScreenCodecProfile::{Screen, Video};
@@ -613,7 +613,7 @@ mod screen_profile_tests {
             (Unknown, [Screen, Screen, Screen]),
         ] {
             let got = [(false, false), (true, false), (true, true)].map(|(video, large_block)| screen_codec_profile_for_step(profile, video, large_block));
-            assert_eq!(got, want, "{profile:?}: a viewer that knows gsc1, gsc2 too, gsc3 too");
+            assert_eq!(got, want, "{profile:?}: a viewer that knows stc1, stc2 too, stc3 too");
         }
     }
 
@@ -622,8 +622,8 @@ mod screen_profile_tests {
     fn a_large_block_run_keeps_the_step_but_has_one_column_and_the_wide_thread_share() {
         use gpv_screen_codec::ScreenCodecProfile::{LargeBlock, Video};
         let line = |codec_profile, profile, screens| {
-            let gsc = screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, 1920, 1080, DEFAULT_BOX);
-            let spec = capture_spec_with_screen_profile(capture_spec_with_codec_profile(gsc, codec_profile), profile, DESKTOP, screens);
+            let stc = screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, 1920, 1080, DEFAULT_BOX);
+            let spec = capture_spec_with_screen_profile(capture_spec_with_codec_profile(stc, codec_profile), profile, DESKTOP, screens);
             let args = capture_spec_with_screen_window_extra(spec, profile).args;
             assert_eq!(parse_native_capture_args(&args[1..]).unwrap().to_child_args(), args);
             args[5..].join(" ")
@@ -635,15 +635,15 @@ mod screen_profile_tests {
         assert_eq!(line(LargeBlock, smooth, 1), "--size 1280x720 --fps 60 --max-kbps 8000 --threads 10 --window-extra 1 --codec-profile large-block");
     }
 
-    /// 동영상 프로필은 gsc 후보에만 정규형 자리(`--window-extra` 뒤 · `--no-cursor` 앞)로 실린다. 화면 프로필 · H.264 후보 · 읽히지 않는 인자는 그대로.
+    /// 동영상 프로필은 stc 후보에만 정규형 자리(`--window-extra` 뒤 · `--no-cursor` 앞)로 실린다. 화면 프로필 · H.264 후보 · 읽히지 않는 인자는 그대로.
     #[test]
     fn the_codec_profile_goes_only_on_the_screen_codec_candidate() {
         use gpv_screen_codec::ScreenCodecProfile::{Screen, Video};
-        let gsc_line = "--capture --source test-pattern --encoder gsc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1 --no-cursor";
-        let args = capture_spec_with_codec_profile(spec(gsc_line), Video).args;
-        assert_eq!(args.join(" "), "--capture --source test-pattern --encoder gsc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1 --codec-profile video --no-cursor");
+        let stc_line = "--capture --source test-pattern --encoder stc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1 --no-cursor";
+        let args = capture_spec_with_codec_profile(spec(stc_line), Video).args;
+        assert_eq!(args.join(" "), "--capture --source test-pattern --encoder stc --size 1920x1080 --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1 --codec-profile video --no-cursor");
         assert_eq!(parse_native_capture_args(&args[1..]).unwrap().to_child_args(), args);
-        assert_eq!(capture_spec_with_codec_profile(spec(gsc_line), Screen).args.join(" "), gsc_line);
+        assert_eq!(capture_spec_with_codec_profile(spec(stc_line), Screen).args.join(" "), stc_line);
         for line in ["--capture --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000", "--sleep 5"] {
             assert_eq!(capture_spec_with_codec_profile(spec(line), Video).args.join(" "), line);
         }
@@ -668,14 +668,14 @@ mod macos_tests {
 mod fake_tests {
     use super::*;
 
-    /// 가짜 호스트는 그 OS 의 실제 호스트를 본뜬다 — H.264 후보는 Windows 에만 있고(소프트웨어 MFT), 그 밖에서는 gsc 뿐이다.
+    /// 가짜 호스트는 그 OS 의 실제 호스트를 본뜬다 — H.264 후보는 Windows 에만 있고(소프트웨어 MFT), 그 밖에서는 stc 뿐이다.
     #[test]
     fn the_fake_candidates_are_the_screen_codec_and_on_windows_the_software_mft() {
         let names = |screen_codec| fake_capture_child_specs(ViewerCaptureBox { max_width: 3840, max_height: 2160 }, 0, screen_codec).into_iter().map(|spec| spec.encoder_name).collect::<Vec<_>>();
         #[cfg(windows)]
-        assert_eq!((names(true), names(false)), (vec!["gsc", "h264_mf_sw"], vec!["h264_mf_sw"]));
+        assert_eq!((names(true), names(false)), (vec!["stc", "h264_mf_sw"], vec!["h264_mf_sw"]));
         #[cfg(not(windows))]
-        assert_eq!((names(true), names(false)), (vec!["gsc"], Vec::<&str>::new()));
+        assert_eq!((names(true), names(false)), (vec!["stc"], Vec::<&str>::new()));
     }
 
     #[cfg(windows)]
@@ -719,19 +719,19 @@ mod fake_tests {
         use crate::native_capture::NativeCaptureSource;
         let line = |width, height, max_width, max_height| {
             let spec = screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, width, height, ViewerCaptureBox { max_width, max_height });
-            assert_eq!(spec.encoder_name, "gsc");
+            assert_eq!(spec.encoder_name, "stc");
             spec.args.join(" ")
         };
-        assert_eq!(line(1366, 767, 3840, 2160), "--capture --source dxgi:0:1 --encoder gsc --size 1366x767 --fps 60 --max-kbps 8000");
+        assert_eq!(line(1366, 767, 3840, 2160), "--capture --source dxgi:0:1 --encoder stc --size 1366x767 --fps 60 --max-kbps 8000");
         // 뷰어 상자 · 기본 상자보다 크면 그 안으로만 — 짝수로 내리지 않는다
-        assert_eq!(line(3840, 2160, 1921, 1081), "--capture --source dxgi:0:1 --encoder gsc --size 1921x1080 --fps 60 --max-kbps 8000");
-        assert_eq!(line(5120, 2880, 7680, 4320), "--capture --source dxgi:0:1 --encoder gsc --size 3840x2160 --fps 60 --max-kbps 8000");
+        assert_eq!(line(3840, 2160, 1921, 1081), "--capture --source dxgi:0:1 --encoder stc --size 1921x1080 --fps 60 --max-kbps 8000");
+        assert_eq!(line(5120, 2880, 7680, 4320), "--capture --source dxgi:0:1 --encoder stc --size 3840x2160 --fps 60 --max-kbps 8000");
         // 0 을 실은 상자도 1 화소는 남는다(코덱이 0 을 거절한다)
-        assert_eq!(line(1920, 1080, 0, 0), "--capture --source dxgi:0:1 --encoder gsc --size 1x1 --fps 60 --max-kbps 8000");
-        assert_eq!(fake_screen_codec_capture_child_spec(ViewerCaptureBox { max_width: 3840, max_height: 2160 }).args.join(" "), "--capture --source test-pattern --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000");
+        assert_eq!(line(1920, 1080, 0, 0), "--capture --source dxgi:0:1 --encoder stc --size 1x1 --fps 60 --max-kbps 8000");
+        assert_eq!(fake_screen_codec_capture_child_spec(ViewerCaptureBox { max_width: 3840, max_height: 2160 }).args.join(" "), "--capture --source test-pattern --encoder stc --size 1280x720 --fps 60 --max-kbps 8000");
     }
 
-    /// 스레드 몫은 gsc 후보에만 붙고(H.264 인자는 바이트까지 그대로) 기둥 수는 자식과 같은 판정이다. 결과는 파서 → `to_child_args` 의
+    /// 스레드 몫은 stc 후보에만 붙고(H.264 인자는 바이트까지 그대로) 기둥 수는 자식과 같은 판정이다. 결과는 파서 → `to_child_args` 의
     /// 정규형이라 SYSTEM 캡쳐 중계(`relay_capture_args_refusal`)도 받는다.
     #[test]
     fn the_thread_share_goes_only_on_the_screen_codec_candidate() {
@@ -739,16 +739,16 @@ mod fake_tests {
         use crate::native_capture::{parse_native_capture_args, NativeCaptureSource};
         let box_ = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
         let eight = HostCpus { logical: 8, physical: 8 };
-        let gsc = |width, height, cpus, screens| {
+        let stc = |width, height, cpus, screens| {
             let spec = screen_codec_capture_child_spec(NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, width, height, box_);
             let spec = capture_spec_with_video_cursor(spec, false);
             capture_spec_with_screen_profile(spec, RemoteScreenProfile::TextFirst, cpus, screens).args.join(" ")
         };
-        assert_eq!(gsc(1920, 1080, eight, 1), "--capture --source dxgi:0:1 --encoder gsc --size 1920x1080 --fps 60 --max-kbps 8000 --threads 7 --no-cursor");
-        assert_eq!(gsc(1920, 1080, eight, 2), "--capture --source dxgi:0:1 --encoder gsc --size 1920x1080 --fps 60 --max-kbps 8000 --threads 3 --no-cursor");
+        assert_eq!(stc(1920, 1080, eight, 1), "--capture --source dxgi:0:1 --encoder stc --size 1920x1080 --fps 60 --max-kbps 8000 --threads 7 --no-cursor");
+        assert_eq!(stc(1920, 1080, eight, 2), "--capture --source dxgi:0:1 --encoder stc --size 1920x1080 --fps 60 --max-kbps 8000 --threads 3 --no-cursor");
         // 4K 는 기둥이 여럿이라 그 식(SMT 있는 8C/16T: 논리의 2/3 = 10)
-        assert_eq!(gsc(3840, 2160, HostCpus { logical: 16, physical: 8 }, 1), "--capture --source dxgi:0:1 --encoder gsc --size 3840x2160 --fps 60 --max-kbps 8000 --threads 10 --no-cursor");
-        let line = gsc(1366, 767, eight, 3).split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(stc(3840, 2160, HostCpus { logical: 16, physical: 8 }, 1), "--capture --source dxgi:0:1 --encoder stc --size 3840x2160 --fps 60 --max-kbps 8000 --threads 10 --no-cursor");
+        let line = stc(1366, 767, eight, 3).split(' ').map(str::to_string).collect::<Vec<_>>();
         assert_eq!(parse_native_capture_args(&line[1..]).unwrap().to_child_args(), line);
         // H.264 후보 · 읽히지 않는 인자는 그대로
         for args in [
@@ -948,15 +948,15 @@ mod x11_tests {
     use crate::native_capture::{parse_native_capture_args, NativeCaptureEncoder, NativeCaptureSource};
     use gpv_remote_core::pointer::DesktopPixelRect;
 
-    /// X11 모니터의 후보는 gsc 하나다 — 잡는 것은 모니터 전체, 크기는 뷰어 상자 안으로만(짝수로 내리지 않는다).
+    /// X11 모니터의 후보는 stc 하나다 — 잡는 것은 모니터 전체, 크기는 뷰어 상자 안으로만(짝수로 내리지 않는다).
     #[test]
     fn the_x11_candidate_is_this_agents_capture_mode_with_the_screen_codec() {
         let line = |monitor, max_width, max_height| x11_screen_codec_capture_child_spec(monitor, ViewerCaptureBox { max_width, max_height }).args.join(" ");
         let spec = x11_screen_codec_capture_child_spec(DesktopPixelRect { left: 1920, top: 0, width: 1920, height: 1080 }, ViewerCaptureBox { max_width: 3840, max_height: 2160 });
-        assert_eq!(spec.encoder_name, "gsc");
-        assert_eq!(spec.args.join(" "), "--capture --source x11:1920,0,1920x1080 --encoder gsc --size 1920x1080 --fps 60 --max-kbps 8000");
-        assert_eq!(line(DesktopPixelRect { left: 0, top: 0, width: 1366, height: 767 }, 3840, 2160), "--capture --source x11:0,0,1366x767 --encoder gsc --size 1366x767 --fps 60 --max-kbps 8000");
-        assert_eq!(line(DesktopPixelRect { left: 0, top: 360, width: 5120, height: 2880 }, 1280, 800), "--capture --source x11:0,360,5120x2880 --encoder gsc --size 1280x720 --fps 60 --max-kbps 8000");
+        assert_eq!(spec.encoder_name, "stc");
+        assert_eq!(spec.args.join(" "), "--capture --source x11:1920,0,1920x1080 --encoder stc --size 1920x1080 --fps 60 --max-kbps 8000");
+        assert_eq!(line(DesktopPixelRect { left: 0, top: 0, width: 1366, height: 767 }, 3840, 2160), "--capture --source x11:0,0,1366x767 --encoder stc --size 1366x767 --fps 60 --max-kbps 8000");
+        assert_eq!(line(DesktopPixelRect { left: 0, top: 360, width: 5120, height: 2880 }, 1280, 800), "--capture --source x11:0,360,5120x2880 --encoder stc --size 1280x720 --fps 60 --max-kbps 8000");
         let parsed = parse_native_capture_args(&spec.args[1..]).unwrap();
         assert_eq!((parsed.source, parsed.encoder), (NativeCaptureSource::X11 { left: 1920, top: 0, width: 1920, height: 1080 }, NativeCaptureEncoder::ScreenCodec));
     }
@@ -968,8 +968,8 @@ mod x11_tests {
         let opened = |spec: &crate::capture_supervisor::CaptureChildSpec| spec.source_fd.as_ref().map(|open| open().unwrap_err());
         let box_ = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
         let spec = pipewire_screen_codec_capture_child_spec(63, 1600, 900, box_, opener);
-        assert_eq!(spec.encoder_name, "gsc");
-        assert_eq!(spec.args.join(" "), "--capture --source pipewire:63 --encoder gsc --size 1600x900 --fps 60 --max-kbps 8000");
+        assert_eq!(spec.encoder_name, "stc");
+        assert_eq!(spec.args.join(" "), "--capture --source pipewire:63 --encoder stc --size 1600x900 --fps 60 --max-kbps 8000");
         assert_eq!(opened(&spec), Some("sentinel opener".to_string()));
         let boosted = capture_spec_with_peak_boost(spec, 0, true);
         assert!(boosted.args.join(" ").ends_with("--max-kbps 16000"), "{:?}", boosted.args);

@@ -526,7 +526,7 @@ impl PairedHost {
         let request = self.approval_request().await;
         assert_eq!(self.host.request(HostControlRequest::SessionDecide { request_id: request.request_id, decision: RemoteApprovalDecision::View, remember: false }).await, Ok(HostControlReply::Done));
         // 보기 전용 세션도 화면 코덱을 받는다 — 단 0 · boost 없이
-        // 제품 뷰어는 동영상 · 큰 블록 프로필의 이름(gsc2 · gsc3)도 알린다 — 화면 코덱을 먼저 청하는 실행에 실린다
+        // 제품 뷰어는 동영상 · 큰 블록 프로필의 이름(stc2 · stc3)도 알린다 — 화면 코덱을 먼저 청하는 실행에 실린다
         let screen_capture = NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: true, screen_codec_large_block: true };
         let (viewer, agent, _session) = self.session_comes_up_starting(viewer, false, false, screen_capture).await;
         (viewer, agent)
@@ -1033,7 +1033,7 @@ async fn a_screen_codec_run_is_pulled_by_the_viewer_and_video_mode_falls_back_to
     let (header, got) = viewer.video_run(2).await;
     assert_eq!((header.run_id, header.width, header.height, header.rung, header.boost, header.avcc.as_str()), (1, 320, 240, 0, false, ""));
     let screen = header.screen.expect("화면 코덱 실행의 머리");
-    assert_eq!((screen.codec.as_str(), screen.stream_header_bytes().unwrap()), ("gsc1", stream_header));
+    assert_eq!((screen.codec.as_str(), screen.stream_header_bytes().unwrap()), ("stc1", stream_header));
     assert_eq!(got, frames[..2]);
 
     // 요청은 넘긴 장(2)에 맞춰 잘린다: 그린 수 ≤ 2, 청한 끝 ≤ 2 + 8. 지난 실행의 요청 · 같은 요청은 도우미에 가지 않는다
@@ -1090,14 +1090,14 @@ async fn a_screen_codec_run_is_pulled_by_the_viewer_and_video_mode_falls_back_to
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
-/// 동영상 프로필(gsc2) · 큰 블록 프로필(gsc3): 그 이름을 알린 제품 뷰어는 그 실행을 받고, 이름이 실행 머리에서 나온다. 그 이름을 모르는 뷰어(gsc1 만
-/// 알린 v0.29.0, gsc2 까지 알린 v0.30.0)에게는 어떤 [화면] 단계에서도 도우미에 청하지 않고(`screenCodecVideo` · `screenCodecLargeBlock` 없음),
-/// 도우미가 내더라도 호스트가 버린다 — 뒤이은 gsc1 실행은 그대로 간다.
+/// 동영상 프로필(stc2) · 큰 블록 프로필(stc3): 그 이름을 알린 제품 뷰어는 그 실행을 받고, 이름이 실행 머리에서 나온다. 그 이름을 알리지 않은 뷰어(stc1 만,
+/// 또는 stc2 까지 알린 뷰어)에게는 어떤 [화면] 단계에서도 도우미에 청하지 않고(`screenCodecVideo` · `screenCodecLargeBlock` 없음),
+/// 도우미가 내더라도 호스트가 버린다 — 뒤이은 stc1 실행은 그대로 간다.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_run_goes_only_to_a_viewer_that_announced_it() {
     use gpv_screen_codec::{ScreenCodecProfile, SCREEN_CODEC_LARGE_BLOCK_NAME, SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME};
-    the_profile_run_goes_only_to_a_viewer_that_announced_it("screen-codec-gsc2", ScreenCodecProfile::Video, SCREEN_CODEC_VIDEO_NAME, &[SCREEN_CODEC_NAME]).await;
-    the_profile_run_goes_only_to_a_viewer_that_announced_it("screen-codec-gsc3", ScreenCodecProfile::LargeBlock, SCREEN_CODEC_LARGE_BLOCK_NAME, &[SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME]).await;
+    the_profile_run_goes_only_to_a_viewer_that_announced_it("screen-codec-stc2", ScreenCodecProfile::Video, SCREEN_CODEC_VIDEO_NAME, &[SCREEN_CODEC_NAME]).await;
+    the_profile_run_goes_only_to_a_viewer_that_announced_it("screen-codec-stc3", ScreenCodecProfile::LargeBlock, SCREEN_CODEC_LARGE_BLOCK_NAME, &[SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME]).await;
 }
 
 /// `older` = 이 이름을 모르는 뷰어가 알리는 이름들.
@@ -1145,9 +1145,9 @@ async fn the_profile_run_goes_only_to_a_viewer_that_announced_it(test_name: &str
     raw.agent.send_capture_output(&output).await;
     let dropped = tokio::time::timeout(Duration::from_millis(1_500), raw.conn.accept_uni()).await;
     assert!(dropped.is_err(), "a {name} run reached a viewer that only knows {older:?}");
-    let (gsc1, _, _) = screen_codec_capture_output(320, 240, 2);
-    raw.agent.send_capture_output(&gsc1).await;
-    within("the gsc1 run to reach the viewer", raw.conn.accept_uni()).await.unwrap();
+    let (stc1, _, _) = screen_codec_capture_output(320, 240, 2);
+    raw.agent.send_capture_output(&stc1).await;
+    within("the stc1 run to reach the viewer", raw.conn.accept_uni()).await.unwrap();
     // 나머지 단계에서도 그 프로필을 청하지 않는다
     for step in [RemoteScreenProfile::TextFirst, RemoteScreenProfile::VideoSharp, RemoteScreenProfile::VideoSmooth, RemoteScreenProfile::SlowLink] {
         write_control_message(&mut raw.control_tx, &ViewerToHostMessage::VideoMode { on: false, screen_profile: Some(step) }).await.unwrap();
@@ -1204,7 +1204,7 @@ async fn a_screen_reset_waits_until_the_reset_frame_on_its_way_is_drawn() {
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
-/// 화면 코덱을 청했는데 도우미가 H.264 로 내려갔다(gsc 캡쳐 자식이 안 뜬다) — 그 세션은 다시 띄울 때 gsc 를 청하지 않고, [동영상 모드]를
+/// 화면 코덱을 청했는데 도우미가 H.264 로 내려갔다(stc 캡쳐 자식이 안 뜬다) — 그 세션은 다시 띄울 때 stc 를 청하지 않고, [동영상 모드]를
 /// 바꿔도 다시 띄우지 않는다.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_whose_agent_fell_back_to_h264_stops_asking_for_the_screen_codec() {
@@ -1271,10 +1271,10 @@ async fn video_mode_on_a_host_without_h264_keeps_the_screen_on_the_screen_codec(
 
     // 도우미: H.264 후보가 하나씩 실패하고(끝 · 내려감 알림) 마지막 후보인 화면 코덱이 떴다
     agent.send(AgentToNetMessage::CaptureExited { code: Some(3) }).await;
-    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("gsc".into()) })).await;
+    agent.send(AgentToNetMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some("stc".into()) })).await;
     loop {
         match viewer.next().await {
-            ViewerOutput::Message(ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some(detail) })) => break assert_eq!(detail, "gsc"),
+            ViewerOutput::Message(ViewerNetToGuiMessage::Notice(RemoteHostNotice { kind: RemoteHostNoticeKind::EncoderFallback, detail: Some(detail) })) => break assert_eq!(detail, "stc"),
             ViewerOutput::Message(ViewerNetToGuiMessage::Path { .. } | ViewerNetToGuiMessage::LinkHealth { .. }) => {}
             ViewerOutput::Message(other) => panic!("내려감 알림을 기다리는데 {other:?}"),
             ViewerOutput::Video { view, .. } => panic!("내려감 알림을 기다리는데 화면 {view} 의 프레임이 왔다"),
@@ -1350,7 +1350,7 @@ async fn an_extra_view_gets_the_screen_codec_and_is_pulled_on_its_own() {
     let (header, got) = viewer.video_run_of(1, 2).await;
     assert_eq!((header.run_id, header.display_id, header.avcc.as_str()), (1, 3, ""));
     let screen = header.screen.expect("보조 화면의 화면 코덱 실행 머리");
-    assert_eq!((screen.codec.as_str(), screen.stream_header_bytes().unwrap()), ("gsc1", stream_header));
+    assert_eq!((screen.codec.as_str(), screen.stream_header_bytes().unwrap()), ("stc1", stream_header));
     assert_eq!(got, frames);
 
     // 당김: 같은 요청이 두 화면에 각각 한 번씩 간다 — 보조 화면 요청이 주 화면 누계를 올렸다면 주 화면 것은 "같은 요청"으로 버려진다.
@@ -1496,8 +1496,8 @@ async fn a_viewer_without_screen_profiles_keeps_the_old_video_mode_and_unknown_p
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
-/// v0.29.0 뷰어(주 화면 코덱은 알리고 `screenCodecViews` 는 없다)에게는 보조 화면을 H.264 로 청한다 — 그 판은 보조 화면의 화면 코덱 실행을
-/// 받으면 세션을 통째로 끊는다.
+/// 주 화면 코덱은 알리고 `screenCodecViews` 는 싣지 않은 뷰어에게는 보조 화면을 H.264 로 청한다 — 그 표시가 생기기 전의 뷰어는 보조 화면의
+/// 화면 코덱 실행을 받으면 세션을 통째로 끊었다.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_viewer_that_did_not_announce_views_gets_h264_on_its_extra_views() {
     let mut paired = PairedHost::start("screen-codec-old-viewer", false).await;
@@ -1523,58 +1523,57 @@ async fn a_viewer_that_did_not_announce_views_gets_h264_on_its_extra_views() {
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
-/// v0.29.0 · v0.28.0 뷰어(minor 0 · `app` 없음)가 새 호스트에 붙는다 — 판으로 거절하지 않고, 호스트는 자기 minor 와 앱 판을 알리며
-/// 화면은 그 뷰어가 알린 대로 간다(v0.29.0 = 화면 코덱, v0.28.0 = H.264). 보내는 Hello 는 옛 판이 쓰던 JSON 과 같은 바이트다(wire.rs
-/// 의 `old_viewers_and_hosts_still_read_each_other` 가 잰다).
+/// v0.30.0 · v0.29.0 · v0.28.0 뷰어가 새 호스트에 붙는다 — 판으로 거절하지 않고, 호스트는 자기 minor 와 앱 판을 알리며 화면은 H.264 로 간다:
+/// 앞의 둘은 화면 코덱을 옛 이름(gsc1 · gsc2)으로만 알리고 v0.28.0 은 알리지 않는다. 그래서 v0.30.0 이 고른 [화면] 단계도 싣지 않는다.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_v029_or_v028_viewer_connects_and_hears_the_hosts_own_minor_and_app() {
+async fn an_older_viewer_connects_over_h264_and_hears_the_hosts_own_minor_and_app() {
     let mut paired = PairedHost::start("old-viewers", false).await;
     let displays = vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
-    for (screen_codecs, screen_codec) in [(vec!["gsc1".to_string()], gpv_screen_codec::SCREEN_CODEC_NAME == "gsc1"), (Vec::new(), false)] {
+    for (minor, app, screen_codecs) in [(2, Some("0.30.0"), vec!["gsc1", "gsc2"]), (0, None, vec!["gsc1"]), (0, None, vec![])] {
         let hello = ViewerToHostMessage::Hello {
-            minor: 0,
-            app: None,
+            minor,
+            app: app.map(str::to_string),
             want: RemotePermission::View,
             max_width: 3840,
             max_height: 2160,
             want_files: false,
             hide_video_cursor: false,
-            screen_codecs,
+            screen_codecs: screen_codecs.into_iter().map(str::to_string).collect(),
             video_mode: false,
-            screen_codec_views: false,
-            screen_profile: None,
+            screen_codec_views: minor == 2,
+            screen_profile: (minor == 2).then_some(RemoteScreenProfile::VideoSmooth),
         };
         let (raw, first_capture) = RawSession::start_sending(&mut paired, RemoteApprovalDecision::View, &hello, displays.clone()).await;
         assert_eq!(raw.host_version, (REMOTE_WIRE_MINOR, Some(APP_VERSION.to_string())));
-        assert_eq!(first_capture, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
+        assert_eq!(first_capture, Some(NetToAgentMessage::CaptureStart { display_id: FAKE_DISPLAY_ID, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: false, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false }));
         raw.end().await;
     }
     assert_eq!(paired.host.quit().await, REMOTE_NET_EXIT_OK);
 }
 
-/// H.264 인코더가 없는 호스트(Linux)에 자체 화면 코덱을 모르는 v0.28.0 뷰어가 오면 `Hello` 에서 `peerOutdated` 로 거절한다 — 승인 창도
-/// 도우미도 없고, 접속 기록에 그 기기가 남는다. v0.28.0 이 이 사유를 "모르는 사유"로 읽는 것은 wire.rs 의
-/// `old_viewers_and_hosts_still_read_each_other` 가 잰다. 화면 코덱을 알리는 v0.29.0 뷰어와 제품 뷰어는 같은 호스트에 그대로 들어온다.
+/// H.264 인코더가 없는 호스트(Linux)에 이 판의 화면 코덱 이름을 모르는 뷰어(v0.30.0 까지 — 옛 이름 gsc1 · gsc2 를 알리거나 아무것도 알리지
+/// 않는다)가 오면 `Hello` 에서 `peerOutdated` 로 거절한다 — 승인 창도 도우미도 없고, 접속 기록에 그 기기가 남는다. v0.29.0 까지가 이 사유를
+/// "모르는 사유"로 읽는 것은 wire.rs 의 `old_viewers_and_hosts_still_read_each_other` 가 잰다. 알리는 이름만 지금 것으로 바꾼 같은 Hello 는 들어온다.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_outdated_viewer_a_host_without_h264_cannot_serve_is_refused_and_audited() {
     let mut paired = PairedHost::start_hosting(TestRelay::start().await, "outdated-viewer", false, false).await;
-    let v028_hello = |screen_codecs: Vec<String>| ViewerToHostMessage::Hello {
-        minor: 0,
-        app: None,
+    let v030_hello = |screen_codecs: &[&str]| ViewerToHostMessage::Hello {
+        minor: 2,
+        app: Some("0.30.0".into()),
         want: RemotePermission::View,
         max_width: 3840,
         max_height: 2160,
         want_files: false,
         hide_video_cursor: false,
-        screen_codecs,
+        screen_codecs: screen_codecs.iter().map(|name| name.to_string()).collect(),
         video_mode: false,
-        screen_codec_views: false,
-        screen_profile: None,
+        screen_codec_views: true,
+        screen_profile: Some(RemoteScreenProfile::TextFirst),
     };
     let endpoint = bare_viewer_endpoint(&paired.viewer_key_file, &paired.relay).await;
-    let conn = within("the v0.28 viewer to connect", endpoint.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
+    let conn = within("the v0.30 viewer to connect", endpoint.connect(host_addr_on_relay(&paired.host_address, &paired.relay), REMOTE_ALPN)).await.unwrap();
     let (mut control_tx, mut control_rx) = conn.open_bi().await.unwrap();
-    write_control_message(&mut control_tx, &v028_hello(Vec::new())).await.unwrap();
+    write_control_message(&mut control_tx, &v030_hello(&["gsc1", "gsc2"])).await.unwrap();
     let answer = within("the host's answer", read_control_message::<_, HostToViewerMessage>(&mut control_rx)).await.unwrap();
     assert_eq!(answer, Some(HostToViewerMessage::Denied { reason: RemoteDeniedReason::PeerOutdated }));
     endpoint.close().await;
@@ -1585,7 +1584,7 @@ async fn an_outdated_viewer_a_host_without_h264_cannot_serve_is_refused_and_audi
 
     // 화면 코덱을 아는 뷰어는 같은 호스트에 들어와 화면 코덱을 받는다 — 거절은 판이 아니라 능력으로 한다
     let displays = vec![RemoteDisplay { id: FAKE_DISPLAY_ID, width: 1920, height: 1080, primary: true, modes: Vec::new() }];
-    let (raw, first_capture) = RawSession::start_sending(&mut paired, RemoteApprovalDecision::View, &v028_hello(vec![gpv_screen_codec::SCREEN_CODEC_NAME.to_string()]), displays).await;
+    let (raw, first_capture) = RawSession::start_sending(&mut paired, RemoteApprovalDecision::View, &v030_hello(&[gpv_screen_codec::SCREEN_CODEC_NAME]), displays).await;
     assert!(matches!(first_capture, Some(NetToAgentMessage::CaptureStart { screen_codec: true, .. })), "{first_capture:?}");
     raw.end().await;
     let (mut viewer, mut agent) = paired.screen_codec_session().await;

@@ -1,4 +1,4 @@
-// 원격 뷰어의 화면 코덱(gsc) 결함 주입 — **개발 빌드 전용**. 부르는 쪽은 전부 `import.meta.env?.DEV` 분기 안이라 릴리스 번들에서는 이 모듈째
+// 원격 뷰어의 화면 코덱(stc) 결함 주입 — **개발 빌드 전용**. 부르는 쪽은 전부 `import.meta.env?.DEV` 분기 안이라 릴리스 번들에서는 이 모듈째
 // 빠진다(tests/remote/check-remote-fault-not-shipped.mjs 가 릴리스 번들을 구워 이 키 · 문구가 없음을 본다). `?.` 는 node 로 TS 원본을 바로
 // 돌리는 검사들 때문이다 — 거기에는 `import.meta.env` 가 없다(Vite 는 `?.` 꼴도 상수로 바꿔 지운다).
 //
@@ -7,7 +7,7 @@
 //
 // | 값 | 하는 일 |
 // |---|---|
-// | `corrupt@N` · `corrupt@every:K` | N번째(또는 K번째마다) gsc 장의 바이트 하나를 뒤집어 Worker 에 넘긴다 |
+// | `corrupt@N` · `corrupt@every:K` | N번째(또는 K번째마다) stc 장의 바이트 하나를 뒤집어 Worker 에 넘긴다 |
 // | `drop@N` | N번째 장을 Worker 에 넘기지 않고 버린 것으로 센다 — 다음 장이 순번 어긋남으로 실패한다 |
 // | `stall@N` | Worker 가 N번째 장부터 답하지 않는다 |
 // | `trap@N` | Worker 가 N번째 장에서 멈춘다(WASM trap 과 같은 갈래) |
@@ -65,7 +65,7 @@ export function readRemoteScreenFault(): RemoteScreenFault | null {
   return fault;
 }
 
-/** 이 창에서 `n` 번째(1부터) gsc 장에 할 일. */
+/** 이 창에서 `n` 번째(1부터) stc 장에 할 일. */
 export function remoteScreenFaultFrameAction(fault: RemoteScreenFault, n: number): "corrupt" | "drop" | null {
   if (fault.kind === "corrupt") return (fault.every === null ? n === fault.at : n % fault.every === 0) ? "corrupt" : null;
   if (fault.kind === "drop") return n === fault.at ? "drop" : null;

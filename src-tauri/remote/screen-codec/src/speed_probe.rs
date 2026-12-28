@@ -2,15 +2,15 @@
 //! Linux ARM)를 CI 러너(`.github/workflows/screen-codec-arch.yml`)에서 재려고 둔다. 공개 저장소라 큰 장면 파일을 싣지 않는다.
 //!
 //! 돌리기: `cargo test -p gpv-screen-codec --lib --release screen_codec_speed_probe -- --ignored --nocapture`
-//! 환경 변수(기본값): `GSC_PROBE_SIZE=1920x1080` · `GSC_PROBE_FRAMES=60` · `GSC_PROBE_THREADS=1,<코어 수>` · `GSC_PROBE_REPEAT=3` ·
-//! `GSC_PROBE_QUALITY=40` · `GSC_PROBE_SCENES=video,text_scroll,typing` · `GSC_PROBE_PROFILE=screen`(`video` 면 동영상 프로필 — 줄에
-//! `"profile":"video"` 가 붙는다. 반 해상도 색 잔차 커널은 그 프로필에서만 돈다) · `GSC_PROBE_COLUMNS=<크기로 고른 수>`(1 ~ 4 — 앱의
+//! 환경 변수(기본값): `STC_PROBE_SIZE=1920x1080` · `STC_PROBE_FRAMES=60` · `STC_PROBE_THREADS=1,<코어 수>` · `STC_PROBE_REPEAT=3` ·
+//! `STC_PROBE_QUALITY=40` · `STC_PROBE_SCENES=video,text_scroll,typing` · `STC_PROBE_PROFILE=screen`(`video` 면 동영상 프로필 — 줄에
+//! `"profile":"video"` 가 붙는다. 반 해상도 색 잔차 커널은 그 프로필에서만 돈다) · `STC_PROBE_COLUMNS=<크기로 고른 수>`(1 ~ 4 — 앱의
 //! 동영상 단계는 1080p 를 기둥 넷으로 연다. 크기로 고르면 1080p 는 기둥 하나라 그 길의 스레드 나눔을 재지 못한다).
 //! 기능 `thread-accounting` 을 켜고 빌드하면 줄에 `"accounting_ms"` 가 붙는다 — 남긴 장(회차 가운데 가장 짧은 것)들에 걸쳐 모든 스레드의
 //! 갈래별 시간 합(일 · W1 ~ W4 · 잠, 기둥마다 몰이 스레드의 회차 밖 시간)과 그 장들의 인코드 벽시계 합(`wall`). 스레드 수 × `wall` 이 나눌 몫이다.
 //! 스레드 기본값이 4 가 아니라 코어 수인 것은 macOS 러너가 3 vCPU 라서다 — 코어보다 많이 띄우면 스레드끼리 코어를 다투어 값이 흔들린다.
 //!
-//! 출력: 장면 × 스레드마다 `{` 로 시작하는 JSON 한 줄. 시간은 장마다 회차(`GSC_PROBE_REPEAT`) 가운데 가장 짧은 값을 남긴 뒤 장들에 걸쳐
+//! 출력: 장면 × 스레드마다 `{` 로 시작하는 JSON 한 줄. 시간은 장마다 회차(`STC_PROBE_REPEAT`) 가운데 가장 짧은 값을 남긴 뒤 장들에 걸쳐
 //! min · p50 · p95 를 낸다(공유 러너의 잡음을 덜 탄다). `hash` 는 그 설정의 모든 장 비트열 해시다 — 같은 장면 · 크기 · 눈금이면
 //! x86_64 · aarch64 에서 같아야 한다(러너들의 줄을 나란히 놓고 본다).
 //! 스레드 수는 비트열을 바꾸지 않는다(`difference` 의 1 · 8 스레드 대조 시험, 고정 벡터 시험이 박아 둔 계약) — 그래서 한 장면의 스레드별 줄은
@@ -43,7 +43,7 @@ impl ProbeScene {
     }
 
     fn parse(name: &str) -> Self {
-        Self::ALL.into_iter().find(|scene| scene.name() == name).unwrap_or_else(|| panic!("GSC_PROBE_SCENES: unknown scene {name:?}"))
+        Self::ALL.into_iter().find(|scene| scene.name() == name).unwrap_or_else(|| panic!("STC_PROBE_SCENES: unknown scene {name:?}"))
     }
 }
 
@@ -79,27 +79,27 @@ fn probe_cores() -> usize {
 }
 
 fn probe_settings_from_env() -> ProbeSettings {
-    let size = probe_env("GSC_PROBE_SIZE", "1920x1080");
-    let (width, height) = size.split_once('x').unwrap_or_else(|| panic!("GSC_PROBE_SIZE={size:?}: expected WIDTHxHEIGHT"));
+    let size = probe_env("STC_PROBE_SIZE", "1920x1080");
+    let (width, height) = size.split_once('x').unwrap_or_else(|| panic!("STC_PROBE_SIZE={size:?}: expected WIDTHxHEIGHT"));
     let cores = probe_cores();
     let default_threads = if cores > 1 { format!("1,{cores}") } else { "1".to_string() };
-    let threads = probe_env("GSC_PROBE_THREADS", &default_threads);
-    let scenes = probe_env("GSC_PROBE_SCENES", "video,text_scroll,typing");
-    let (width, height) = (probe_number("GSC_PROBE_SIZE", width), probe_number("GSC_PROBE_SIZE", height));
+    let threads = probe_env("STC_PROBE_THREADS", &default_threads);
+    let scenes = probe_env("STC_PROBE_SCENES", "video,text_scroll,typing");
+    let (width, height) = (probe_number("STC_PROBE_SIZE", width), probe_number("STC_PROBE_SIZE", height));
     ProbeSettings {
         width,
         height,
-        frames: probe_number("GSC_PROBE_FRAMES", &probe_env("GSC_PROBE_FRAMES", "60")),
-        threads: threads.split(',').map(|count| probe_number("GSC_PROBE_THREADS", count)).collect(),
-        repeat: probe_number("GSC_PROBE_REPEAT", &probe_env("GSC_PROBE_REPEAT", "3")),
-        quality: probe_number("GSC_PROBE_QUALITY", &probe_env("GSC_PROBE_QUALITY", "40")),
+        frames: probe_number("STC_PROBE_FRAMES", &probe_env("STC_PROBE_FRAMES", "60")),
+        threads: threads.split(',').map(|count| probe_number("STC_PROBE_THREADS", count)).collect(),
+        repeat: probe_number("STC_PROBE_REPEAT", &probe_env("STC_PROBE_REPEAT", "3")),
+        quality: probe_number("STC_PROBE_QUALITY", &probe_env("STC_PROBE_QUALITY", "40")),
         scenes: scenes.split(',').map(|name| ProbeScene::parse(name.trim())).collect(),
-        profile: match probe_env("GSC_PROBE_PROFILE", "screen").as_str() {
+        profile: match probe_env("STC_PROBE_PROFILE", "screen").as_str() {
             "screen" => ScreenCodecProfile::Screen,
             "video" => ScreenCodecProfile::Video,
-            other => panic!("GSC_PROBE_PROFILE={other:?}: expected screen or video"),
+            other => panic!("STC_PROBE_PROFILE={other:?}: expected screen or video"),
         },
-        columns: probe_number("GSC_PROBE_COLUMNS", &probe_env("GSC_PROBE_COLUMNS", &screen_codec_columns(width, height).to_string())),
+        columns: probe_number("STC_PROBE_COLUMNS", &probe_env("STC_PROBE_COLUMNS", &screen_codec_columns(width, height).to_string())),
     }
 }
 

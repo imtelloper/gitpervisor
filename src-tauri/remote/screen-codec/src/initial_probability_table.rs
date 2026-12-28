@@ -10,7 +10,7 @@
 
 use crate::binary_range_coder::AdaptiveBit;
 
-/// 무손실 화소층과 gsc1 · gsc2 의 변환층이 시작값을 몇 번 본 것으로 치나.
+/// 무손실 화소층과 stc1 · stc2 의 변환층이 시작값을 몇 번 본 것으로 치나.
 pub(crate) const TRAINED_OBSERVATIONS: u16 = 2;
 
 /// `bytes` 를 `tables` 에 차례로 채운다. 표가 모자라면 남은 비트는 반반이다. `observations` = 시작값을 몇 번 본 것으로 치나 —

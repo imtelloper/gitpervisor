@@ -2231,7 +2231,7 @@ mod ycbcr_simd128 {
     }
 }
 
-/// `gsc_kernel_self_check`(wasm_abi)의 몫: 디코더가 부르는 커널(디스패치)을 스칼라 본문과 결정적 의사 난수 입력으로 견준다.
+/// `stc_kernel_self_check`(wasm_abi)의 몫: 디코더가 부르는 커널(디스패치)을 스칼라 본문과 결정적 의사 난수 입력으로 견준다.
 /// 0 = 모두 같다, 아니면 처음 어긋난 커널 번호 — 1 보간(1/4 화소), 2 YCbCr → RGB, 3 · 4 디블로킹(세로 · 가로 경계), 5 RGB → YCbCr.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) fn kernel_self_check() -> u32 {

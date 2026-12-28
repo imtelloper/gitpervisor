@@ -1329,7 +1329,7 @@ nvenc `-maxrate`와 x264 `-maxrate`/`-bufsize`에 실린다 — **qsv(ICQ)와 am
   승인 · 배너 · 끝날 때 잠그기를 하나로 두려고 접속을 따로 걸지 않는다(같은 뷰어 키의 두 번째 접속은 릴레이 수신을 빼앗는다). 호스트는
   화면마다 캡쳐 실행 · 단방향 스트림을 따로 열고(머리의 `view`), 도우미는 화면마다 감독자를 하나씩 둔다(권한 있는 입력 중계 파이프는 실행
   번호로 짝지어 주 감독자와 겹치므로 보조 화면은 쓰지 않는다). 보조 화면은 사다리 · Ack 없이 연 순간 주 화면의 단을 쓰고 커서를 영상에 굽는다.
-  **보조 화면도 자체 화면 코덱(gsc1)으로 보낸다**(2026-12-19) — 뷰어가 `Hello.screenCodecViews` 로 알렸을 때만이고, 당김은 화면 번호를 단
+  **보조 화면도 자체 화면 코덱(stc1)으로 보낸다**(2026-12-19) — 뷰어가 `Hello.screenCodecViews` 로 알렸을 때만이고, 당김은 화면 번호를 단
   `ViewScreenRequest` · `ViewScreenReset` 이다(`remote-screen-codec-design.md` §6.3). 그때는 품질 단을 쓰지 않는다. 옛 판(v0.29.0 이하)과는 보조 화면이 H.264 라
   H.264 디코더가 없는 뷰어에서는 그 창이 열리지 않고 원격 PC 업데이트 안내를 보인다.
   뷰어 net은 머리를 읽어 화면별로 나눠 차례로 넘기고(`ViewVideo` 로컬 프레임 `[view][meta][AVCC]`), 앱은 그 접속의 보조 창으로 보낸다.
@@ -1338,7 +1338,7 @@ nvenc `-maxrate`와 x264 `-maxrate`/`-bufsize`에 실린다 — **qsv(ICQ)와 am
   `ViewEnded`. 접속이 끝나면 보조 창은 끊김을 받고 스스로 닫는다.
   2026-12-19 에 보조 화면 결함 넷을 고쳤다(자세히는 `remote-screen-codec-design.md` §6.3): 닫았다 같은 번호로 다시 열면 실행 번호가 처음부터라 화면이 안 나옴 ·
   같은 모니터로 다시 청해도 호스트가 새 실행을 띄우지 않아 보조 창 디코더 복구가 안 됨 · 다시 붙을 때 받지 못한 바이트가 역압 셈에 남음 · 회복 횟수 장부가 다시 붙을 때마다 비워짐.
-  미실측: 실제 다중 모니터 원격 PC에서의 동작(gsc 보조 화면 둘 이상 동시 부호화 포함) · H.264 디코더가 없는 실제 뷰어 · macOS/Linux 실기. `ddagrab`의 출력 번호를 해상도로 맞추면 안 된다는 기존 교훈(`record.rs:327`)이 그대로 적용된다.
+  미실측: 실제 다중 모니터 원격 PC에서의 동작(stc 보조 화면 둘 이상 동시 부호화 포함) · H.264 디코더가 없는 실제 뷰어 · macOS/Linux 실기. `ddagrab`의 출력 번호를 해상도로 맞추면 안 된다는 기존 교훈(`record.rs:327`)이 그대로 적용된다.
 - **`output_idx`는 DXGI 쪽 번호이고, 어댑터가 갈리면 인자 모양이 달라진다**`[실측 ①]`. 하이브리드 노트북에서는 DXGI 열거와
   GDI(`EnumDisplayDevices`)가 다르게 보고한다 — 이 PC의 DisplayLink 모니터는 GDI에서는 "DisplayLink USB Device"지만 DXGI에서는
   NVIDIA 어댑터의 출력 4이고, `ddagrab` + nvenc 직결로 잡혔다(첫 프레임 290~390ms). 이 PC는 출력 5개가 전부 DXGI 어댑터 0 밑이라
@@ -1783,10 +1783,12 @@ ALPN은 `gpv-rd/1` 하나다 — 페어링에는 연결이 없어(§5.1) 페어�
   (2026-12-20 — 그 전 판(v0.29.0 이하)의 호스트는 `HelloAck.minor` 에 둘 중 작은 값을 실었다. 그 판들은 늘 0 이라 뜻이 겹치지 않는다).
   **상대가 알아야 하는 것이 바뀔 때만 올린다** — 1 = 앱 판을 와이어에 실은 판(`Hello.app` · `HelloAck.app`, 로그 · 문구용, 받는 쪽이
   `remote_peer_app_version` 으로 판 글자 32자까지만 받는다), 2 = [화면] 단계(`Hello.screenProfile` · `VideoMode.screenProfile` — 선택 필드라
-  옛 호스트는 버린다. 그래서 뷰어는 둘 중 작은 값이 2 이상일 때만 단계 고르기를 보인다. `VideoMode.on` 의 뜻 "H.264 로 보내라"는 그대로다 —
-  옛 뷰어의 [동영상 모드] · 실패 안전망이 이 뜻에 기댄다). 다음은 다음 화면 형식(3)에서 올린다. 화면 형식 이름을
+  옛 호스트는 버린다. `VideoMode.on` 의 뜻 "H.264 로 보내라"는 그대로다 —
+  옛 뷰어의 [동영상 모드] · 실패 안전망이 이 뜻에 기댄다), 3 = 화면 형식의 이름이 `stc1` · `stc2` 가 된 판(2026-12-28 —
+  v0.29.0 · v0.30.0 은 `gsc1` · `gsc2`, remote-screen-codec-design §4.6). 그 아래 판과는 서로의 이름을 몰라 H.264 로 이어지고 단계도 듣지 않으므로,
+  뷰어는 둘 중 작은 값이 3 이상일 때만 단계 고르기를 보인다. 화면 형식 이름을
   올리면 minor 도 같이 올리고, 옛 이름의 디코더는 얼려 한동안 같이 싣는다 — 옛 원격 PC 에 업데이트하러 들어갈 화면이 남게(묶음 시험
-  `the_screen_codec_name_and_the_wire_minor_move_together`, 비트열 규칙은 remote-screen-codec-design §4.6).
+  `the_screen_codec_name_and_the_wire_minor_move_together`, 비트열 규칙은 remote-screen-codec-design §4.6). 3 은 예외다 — 옛 판을 설치해 쓰는 다른 PC 가 없어 옛 이름을 싣지 않았다(사용자 결정).
 - **뷰어는 판으로 호스트를 거절하지 않는다**(2026-12-20 사용자 결정 — 모든 PC 를 새 판으로 올리되, 원격으로만 닿는 PC 에 못 들어가는 일은
   없게). 흔한 순서는 "앞에 앉은 뷰어 PC 가 먼저 오르고, 원격으로만 닿는 호스트는 누가 들어가 눌러 줘야 오른다"다 — 이때 뷰어가 판
   하한으로 끊으면 그 호스트를 업데이트할 유일한 길(원격 접속)이 막힌다`[무인 0-5]`. 대신 뷰어 net 이 `HelloAck.minor` 를 보고 알림을
@@ -3752,7 +3754,7 @@ Ubuntu Desktop 24.04.5(GNOME 46 · Hyper-V VM)를 호스트로, Windows 11 의 �
 | 동의 거절 · 공유 중지(비워 둠) | 동의 창 [Cancel] 과 GNOME 상단 표시줄의 공유 중지 둘 다 세션을 끝낸다 — `host_stopped_sharing()` → `SessionEndTrigger::HostStoppedSharing` → 뷰어에 `bye:hostStopped` | 호스트 사용자가 끊은 것이다. 세션의 `Closed` 신호를 스레드 하나가 듣고, 1초 점검이 그 깃발을 본다 |
 | `restore_token` 저장 위치(§10 의 호스트 상태 폴더) | 도우미가 직접 `$XDG_STATE_HOME`(없으면 `~/.local/state`)`/gitpervisor/remote-desktop-portal-token` 에 둔다(폴더 0700 · 파일 0600). `Start` 응답을 풀기 **전에** 저장한다(1회용이라 잃으면 다음 접속에 동의 창이 다시 뜬다) | 도우미는 net 의 상태 폴더를 모른다. 같은 계정의 프로세스는 이 토큰으로 동의 창 없이 화면 · 입력 세션을 열 수 있다(§2.1 의 그 격리 저하) — 그래서 "제어 권한 없음"으로 끝난 세션은 토큰을 지운다 |
 | 토큰의 주인(비워 둠) | 포털은 토큰을 **앱 id 별로** 둔다. 앱 id 는 systemd scope 이름에서 나온다 — 그놈 메뉴로 띄운 앱은 "Gitpervisor", 셸 · ssh 로 띄운 앱은 빈 id 다 | 실기: ssh 로 심은 토큰을 메뉴로 띄운 앱이 못 썼다(동의 창이 떴다). 시험 때 앱을 어떻게 띄웠는지가 결과를 바꾼다 |
-| 캡쳐 | 자식 `--capture --source pipewire:<node> --source-fd <n>` 이 `gst-launch-1.0 -q pipewiresrc fd=… path=… ! videoconvert ! videoscale ! BGRx ! fdsink` 를 띄워 원시 프레임을 읽고 자체 화면 코덱(gsc)으로 인코드한다(H.264 인코더는 없다 — 2026-12-20 OpenH264 제거). PipeWire fd 는 **캡쳐 자식을 띄울 때마다** `OpenPipeWireRemote` 로 새로 받아 자식의 `pre_exec` 에서만 상속시킨다 | fd 는 한 번 쓰면 끝난 연결이다(감독이 자식을 다시 띄워도 붙어야 한다). 부모에서 `FD_CLOEXEC` 를 풀면 다른 자식에게도 샌다. 포인터는 `cursor_mode=embedded` 로 화면에 그려져 온다 |
+| 캡쳐 | 자식 `--capture --source pipewire:<node> --source-fd <n>` 이 `gst-launch-1.0 -q pipewiresrc fd=… path=… ! videoconvert ! videoscale ! BGRx ! fdsink` 를 띄워 원시 프레임을 읽고 자체 화면 코덱(stc)으로 인코드한다(H.264 인코더는 없다 — 2026-12-20 OpenH264 제거). PipeWire fd 는 **캡쳐 자식을 띄울 때마다** `OpenPipeWireRemote` 로 새로 받아 자식의 `pre_exec` 에서만 상속시킨다 | fd 는 한 번 쓰면 끝난 연결이다(감독이 자식을 다시 띄워도 붙어야 한다). 부모에서 `FD_CLOEXEC` 를 풀면 다른 자식에게도 샌다. 포인터는 `cursor_mode=embedded` 로 화면에 그려져 온다 |
 | 입력 | `NotifyPointerMotionAbsolute`(스트림 좌표) · `NotifyPointerButton`(evdev `BTN_*`) · `NotifyPointerAxisDiscrete`(칸당 ±1) · `NotifyKeyboardKeycode`(evdev) · 툴바 [한/영] = `NotifyKeyboardKeysym(0xff31)`. 전부 회신을 기다리지 않는다(`call_noreply`) | 설계 그대로. [한/영]은 호스트의 현재 입력 소스가 ibus-hangul 일 때만 먹는다(소스가 `us` 면 Hangul 키를 버린다 — 실기) |
 | 제어 권한 조사(비워 둠) | `Start` 가 돌려준 `devices` 에 키보드 · 포인터가 없으면 `PermissionNeeded` 알림 + 입력을 버린다(10초에 한 줄 로그) + 토큰을 지운다 | GNOME 동의 창의 "Allow Remote Interaction"이 기본 꺼짐이다 — 그대로 [Share] 하면 `devices 0x0` 이 온다(실기) |
 | 알림 배너 · [끊기](§5.4) | 만들지 않았다 | GNOME 이 공유 중 상단 표시줄에 표시를 띄우고 그 멈춤 단추가 세션을 끝낸다(위 행). 세션이 끝나면 표시가 내려간다(실기) |

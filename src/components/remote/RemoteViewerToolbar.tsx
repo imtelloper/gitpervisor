@@ -288,7 +288,7 @@ export function RemoteViewerSessionControls({
     now: { width: number; height: number } | null;
     onChange: (profile: RemoteScreenProfile) => void;
   };
-  /** [새로 고침](초기화 장) — 지금 그리는 것이 자체 화면 코덱(gsc1)일 때만 준다. */
+  /** [새로 고침](초기화 장) — 지금 그리는 것이 자체 화면 코덱(stc1)일 때만 준다. */
   onScreenRefresh?: () => void;
   /** 한/영과 같은 조건에 호스트가 Windows 일 때만 준다(SAS 는 Windows 호스트만 낸다) — 없으면 버튼을 그리지 않는다. */
   onSecureAttention?: () => void;

@@ -925,7 +925,7 @@ impl DxgiVideoProcessor {
 
 // ───────────────────────── 원본: BGRA → CPU ─────────────────────────
 
-/// `--source dxgi:… --encoder mf-sw · gsc` 의 원본. 내보낼 크기의 BGRA 를 스테이징으로 읽어 낸다 — 축소는 GPU 가 하고, 비디오
+/// `--source dxgi:… --encoder mf-sw · stc` 의 원본. 내보낼 크기의 BGRA 를 스테이징으로 읽어 낸다 — 축소는 GPU 가 하고, 비디오
 /// 프로세서가 없는 장치(GPU 없는 PC)에서만 CPU 가 한다.
 pub(crate) struct DxgiBgraSource {
     duplication: DxgiDesktopDuplication,
@@ -1103,7 +1103,7 @@ impl DxgiBgraSource {
 }
 
 impl CaptureBgraSource for DxgiBgraSource {
-    // 부르지 않는 동안의 변화는 잃지 않는다 — DXGI 가 AcquireNextFrame 사이의 갱신을 쌓아 두고 `take_frame` 이 화면 전체를 복사한다(gsc 가 몫을 기다리는 동안).
+    // 부르지 않는 동안의 변화는 잃지 않는다 — DXGI 가 AcquireNextFrame 사이의 갱신을 쌓아 두고 `take_frame` 이 화면 전체를 복사한다(stc 가 몫을 기다리는 동안).
     fn next_frame(&mut self, wait_until: Instant) -> Result<Option<&[u8]>, i32> {
         Ok(self.grab(wait_until)?.then(|| self.reader.pixels()))
     }

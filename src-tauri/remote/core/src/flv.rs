@@ -14,7 +14,7 @@ const FLV_TAG_SCRIPT: u8 = 18;
 /// 영상 태그 본문의 고정부: 프레임 종류·코덱(1) + AVC 패킷 종류(1) + 합성 시각 오프셋(3).
 const FLV_AVC_VIDEO_HEAD_BYTES: usize = 5;
 const FLV_CODEC_AVC: u8 = 7;
-/// 자체 화면 코덱(gsc1) — FLV 에 없는 번호다. 이 FLV 는 캡쳐 자식 → 도우미 → 호스트 net 사이의 틀일 뿐 파일로 남지 않는다.
+/// 자체 화면 코덱(stc1) — FLV 에 없는 번호다. 이 FLV 는 캡쳐 자식 → 도우미 → 호스트 net 사이의 틀일 뿐 파일로 남지 않는다.
 const FLV_CODEC_SCREEN: u8 = 15;
 const FLV_FRAME_TYPE_KEY: u8 = 1;
 const FLV_AVC_PACKET_CONFIG: u8 = 0;
@@ -421,14 +421,14 @@ pub(crate) mod tests {
     #[test]
     fn a_screen_codec_run_parses_back_with_its_own_head_and_reset_marks() {
         let mut bytes = flv_file_header();
-        bytes.extend(flv_screen_config_tag(b"GSC1\x10\x00\x08\x00"));
+        bytes.extend(flv_screen_config_tag(b"STC1\x10\x00\x08\x00"));
         bytes.extend(flv_screen_frame_tag(true, 0, &[1, 2, 3]));
         bytes.extend(flv_cursor_shape_tag(&sample_cursor_shape(), 0).unwrap());
         bytes.extend(flv_screen_frame_tag(false, 17, &[4]));
         // 빈 장은 AVC 처럼 내보내지 않는다 — 와이어가 길이 0 프레임을 거절한다
         bytes.extend(flv_screen_frame_tag(false, 33, &[]));
         let expected = vec![
-            FlvVideoItem::ScreenConfig(b"GSC1\x10\x00\x08\x00".to_vec()),
+            FlvVideoItem::ScreenConfig(b"STC1\x10\x00\x08\x00".to_vec()),
             FlvVideoItem::Frame { keyframe: true, ts_ms: 0, data: vec![1, 2, 3] },
             FlvVideoItem::CursorShape(sample_cursor_shape()),
             FlvVideoItem::Frame { keyframe: false, ts_ms: 17, data: vec![4] },
@@ -438,7 +438,7 @@ pub(crate) mod tests {
         }
         // H.264 머리와 번호가 다르다 — 화면 코덱 머리가 avcC 로 읽히면 호스트 net 이 그것을 SPS 로 풀려 든다
         let mut h264 = flv_file_header();
-        h264.extend(flv_avc_config_tag(b"GSC1\x10\x00\x08\x00"));
+        h264.extend(flv_avc_config_tag(b"STC1\x10\x00\x08\x00"));
         assert!(matches!(parse_flv_in_chunks(&h264, h264.len())[..], [FlvVideoItem::AvcConfig(_)]));
     }
 

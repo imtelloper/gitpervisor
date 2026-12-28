@@ -25,7 +25,7 @@ test("주입 값을 읽는다 — 틀린 값은 null", () => {
   assert.deepEqual(parseRemoteScreenFault("slow@250"), { kind: "slow", ms: 250 });
   assert.deepEqual(parseRemoteScreenFault("load"), { kind: "load", simdOnly: false });
   assert.deepEqual(parseRemoteScreenFault("loadSimd"), { kind: "load", simdOnly: true });
-  for (const bad of ["", "corrupt", "corrupt@0", "drop@every:2", "stall@-1", "trap@1.5", "gsc-corrupt@1", "load@1", "slow@x"]) {
+  for (const bad of ["", "corrupt", "corrupt@0", "drop@every:2", "stall@-1", "trap@1.5", "stc-corrupt@1", "load@1", "slow@x"]) {
     assert.equal(parseRemoteScreenFault(bad), null, bad);
   }
 });
@@ -60,7 +60,7 @@ for (const [file, guarded] of [
   writeFileSync(join(devCopy, file), source.replaceAll(DEV_GUARD, "true"));
 }
 mkdirSync(join(devCopy, "screen-codec-wasm"));
-for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) copyFileSync(join(LIB, "screen-codec-wasm", file), join(devCopy, "screen-codec-wasm", file));
+for (const file of ["stc-relaxed.wasm", "stc-simd.wasm", "stc-scalar.wasm"]) copyFileSync(join(LIB, "screen-codec-wasm", file), join(devCopy, "screen-codec-wasm", file));
 let devImports = 0;
 /** 부를 때마다 새 모듈(모듈 전역 상태가 시험끼리 섞이지 않게). */
 const importDevCopy = (file: string) => import(`${pathToFileURL(join(devCopy, file)).href}?n=${++devImports}`);
@@ -73,7 +73,7 @@ g.fetch = async (url: URL) => {
   return { ok: true, status: 200, arrayBuffer: async () => bytes.buffer };
 };
 
-const header64 = () => new Uint8Array([0x47, 0x53, 0x43, 0x31, 64, 0, 64, 0, 1]).buffer;
+const header64 = () => new Uint8Array([0x53, 0x54, 0x43, 0x31, 64, 0, 64, 0, 1]).buffer;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** 개발 빌드의 Worker 하나 — 보낸 것을 받은 순서대로 풀고 답을 모은다. */
@@ -185,7 +185,7 @@ g.Worker = class {
   terminate(): void {}
 };
 
-/** 주입 값 `fault` 로 개발 빌드의 디코더를 만들고 gsc 장 `count` 개(장 i 의 내용은 [i, i, i])를 넣은 뒤 Worker 로 간 것을 돌려준다. */
+/** 주입 값 `fault` 로 개발 빌드의 디코더를 만들고 stc 장 `count` 개(장 i 의 내용은 [i, i, i])를 넣은 뒤 Worker 로 간 것을 돌려준다. */
 async function devDecoderFrames(fault: string | null, count: number) {
   storedFault = fault;
   posted.length = 0;
@@ -206,8 +206,8 @@ async function devDecoderFrames(fault: string | null, count: number) {
   };
   const decoder = new RemoteVideoCanvasDecoder(canvas, { maxWidth: 3840, maxHeight: 2160 }, hooks);
   console.warn = warned;
-  const streamHeader = Buffer.from([0x47, 0x53, 0x43, 0x31, 64, 0, 64, 0, 1]).toString("base64");
-  decoder.startVideoRun({ runId: 7, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "gsc1", streamHeader } });
+  const streamHeader = Buffer.from([0x53, 0x54, 0x43, 0x31, 64, 0, 64, 0, 1]).toString("base64");
+  decoder.startVideoRun({ runId: 7, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "stc1", streamHeader } });
   for (let i = 1; i <= count; i++) {
     await sleep(0);
     decoder.submitVideoFrame(true, i, new Uint8Array([i, i, i]), 10);
@@ -303,7 +303,7 @@ async function devLogEvents(fault: string, frames = 1) {
     };
     const decoder = new RemoteVideoCanvasDecoder(canvas, { maxWidth: 3840, maxHeight: 2160 }, hooks);
     const streamHeader = Buffer.from(new Uint8Array(header64())).toString("base64");
-    decoder.startVideoRun({ runId: 9, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "gsc1", streamHeader } });
+    decoder.startVideoRun({ runId: 9, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "stc1", streamHeader } });
     if (frames > 0) decoder.submitVideoFrame(true, 1, new Uint8Array([1, 2, 3]), 10);
     for (let waited = 0; events.length === 0 && waited < 300; waited += 5) await sleep(5);
     return { decoder, events, gaveUp };

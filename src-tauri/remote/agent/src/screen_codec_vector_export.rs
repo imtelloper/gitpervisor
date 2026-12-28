@@ -4,7 +4,7 @@
 //! 그 크레이트의 그림 · 돌리기 함수는 시험 모듈 안이라 밖에서 부를 수 없어 여기 옮겨 두었다. 옮긴 것이 어긋나면 검사 스크립트가 비트열
 //! 해시로 잡는다(표의 비트열 해시와 다르다) — 그러면 크레이트 쪽을 보고 이 파일을 맞춘다.
 //!
-//! `GSC_VECTOR_EXPORT_FILE=<경로> cargo test -p gpv-remote-agent --lib export_screen_codec_fixed_vectors -- --ignored`
+//! `STC_VECTOR_EXPORT_FILE=<경로> cargo test -p gpv-remote-agent --lib export_screen_codec_fixed_vectors -- --ignored`
 
 use gpv_screen_codec::{EncodedScreenFrame, ScreenCodecProfile, ScreenDecoder, ScreenEncoder};
 
@@ -58,7 +58,7 @@ const FIXED_VECTOR_CASES: [(u32, u32, &[u8]); 3] = [(64, 48, &[0, 0, 0]), (200, 
 /// 기둥 넷이면 가운데 두 기둥(왼쪽 64 · 128)이 화면 오른쪽 끝에 닿지 않아 기둥 폭 전체 사각형이 나온다.
 const COLUMN_VECTOR_CASES: [(u32, u32, usize, &[u8]); 1] = [(333, 190, 4, &[0, 20, 8, 63, 16])];
 
-/// 동영상 프로필(gsc2 — 머리 `GSC2`, 변환층 색 잔차 반 해상도)의 경우 — 뷰어의 WASM · Worker 가 그 머리를 열고 반 해상도 색 잔차를 네이티브와
+/// 동영상 프로필(stc2 — 머리 `STC2`, 변환층 색 잔차 반 해상도)의 경우 — 뷰어의 WASM · Worker 가 그 머리를 열고 반 해상도 색 잔차를 네이티브와
 /// 같은 화소로 푸는지 본다. 첫 경우는 위의 기둥 경우와 같은 그림 · 기둥 · 눈금이라 검사 스크립트가 두 경우의 화소가 다른지(반 해상도 길을 지났는지)도 본다.
 /// 둘째는 동영상 프로필의 기둥 경계가 화면 프로필과 다른 폭이다(720 → 128 · 192 · 192 · 208 — 크레이트 `VIDEO_COLUMNS_FIXED_VECTOR_CASE` 와 같아야 한다 — 검사 스크립트가 크레이트 표와 견준다).
 const VIDEO_PROFILE_VECTOR_CASES: [(u32, u32, usize, &[u8]); 2] = [(333, 190, 4, &[0, 20, 8, 63, 16]), (720, 64, 4, &[0, 20, 40, 8])];
@@ -75,7 +75,7 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 #[ignore = "writes a file for tests/remote/check-screen-codec-native-wasm.mjs"]
 fn export_screen_codec_fixed_vectors() {
-    let path = std::env::var_os("GSC_VECTOR_EXPORT_FILE").expect("set GSC_VECTOR_EXPORT_FILE to the JSON file to write");
+    let path = std::env::var_os("STC_VECTOR_EXPORT_FILE").expect("set STC_VECTOR_EXPORT_FILE to the JSON file to write");
     // `fixed_vector_run` 과 같은 순서 · 같은 스레드 수(1) · 크기로 고른 기둥 수
     let fixed_cases = |profile: ScreenCodecProfile| -> Vec<serde_json::Value> {
         FIXED_VECTOR_CASES

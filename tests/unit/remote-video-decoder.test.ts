@@ -1,4 +1,4 @@
-// RemoteVideoCanvasDecoder 의 끝 처리와 gsc 복구 사다리 — 창 없이 돌린다(canvas · Worker · 타이머는 가짜, 사다리의 시계도 가짜). `npm run test:unit`.
+// RemoteVideoCanvasDecoder 의 끝 처리와 stc 복구 사다리 — 창 없이 돌린다(canvas · Worker · 타이머는 가짜, 사다리의 시계도 가짜). `npm run test:unit`.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -87,7 +87,7 @@ const silenceWarnings = () => {
   };
 };
 
-// 앱 로그로 가는 gsc 사건 — 시험마다 비우고 본다.
+// 앱 로그로 가는 stc 사건 — 시험마다 비우고 본다.
 const screenEvents: Array<{ kind: string; [field: string]: unknown }> = [];
 let lastGiveUp: unknown = null;
 
@@ -129,7 +129,7 @@ function screenRun(decoder: Decoder, runId: number): void {
     rung: 0,
     boost: false,
     avcc: "",
-    screen: { codec: "gsc1", streamHeader: b64([0x47, 0x53, 0x43, 0x31, 64, 0, 64, 0, 1]) },
+    screen: { codec: "stc1", streamHeader: b64([0x53, 0x54, 0x43, 0x31, 64, 0, 64, 0, 1]) },
   });
 }
 
@@ -190,7 +190,7 @@ test("U1 ~ U5 되풀이한 디코드 실패: 초기화 → 스칼라 Worker → 
   assert.deepEqual(steps().slice(5), ["giveUp"]);
   assert.ok(log.includes("gaveUp"), log.join("\n"));
   assert.deepEqual(lastGiveUp, { summary: { checksum: 0, sequence: 0, stalled: 0, error: 6, scalar: true }, loadDetail: null });
-  // 뷰어는 이것으로 "포기한 뒤 호스트가 H.264 안전망에도 gsc 를 보낸다"를 알아채 세션을 끝낸다(RemoteViewerSession)
+  // 뷰어는 이것으로 "포기한 뒤 호스트가 H.264 안전망에도 stc 를 보낸다"를 알아채 세션을 끝낸다(RemoteViewerSession)
   assert.deepEqual(decoder.screenCodecGaveUp(), lastGiveUp);
   assert.deepEqual(decoder.screenCodecTotals(), { simd: false, failures: 6, stalls: 0 });
   decoder.stop();
@@ -369,7 +369,7 @@ test("기둥이 여럿인 실행은 기둥마다 Worker 를 띄우고, 기둥들
     rung: 0,
     boost: false,
     avcc: "",
-    screen: { codec: "gsc1", streamHeader: b64([0x47, 0x53, 0x43, 0x31, 64, 0, 64, 0, 4]) },
+    screen: { codec: "stc1", streamHeader: b64([0x53, 0x54, 0x43, 0x31, 64, 0, 64, 0, 4]) },
   });
   assert.equal(workersMade, made + 4);
   const before = painted;
@@ -384,7 +384,7 @@ test("기둥이 여럿인 실행은 기둥마다 Worker 를 띄우고, 기둥들
   decoder.stop();
 });
 
-test("gsc 실패는 사건마다 앱 로그로 한 줄 — 종류 · 횟수 · 단계 · 실행 · WASM 판이 실리고, 같은 사고의 꼬리 · 성공한 장은 보내지 않는다", async () => {
+test("stc 실패는 사건마다 앱 로그로 한 줄 — 종류 · 횟수 · 단계 · 실행 · WASM 판이 실리고, 같은 사고의 꼬리 · 성공한 장은 보내지 않는다", async () => {
   const restore = silenceWarnings();
   const log: string[] = [];
   screenEvents.length = 0;
@@ -434,11 +434,11 @@ test("첫 화면의 띠가 다 풀리면 기한 전에 한 번에 그리고, 그
   decoder.stop();
 });
 
-test("동영상 · 큰 블록 프로필(gsc2 · gsc3) 실행도 같은 Worker 로 풀어 그리고 통계에 그 이름을 싣는다 — 모르는 이름은 끊는다", async () => {
+test("동영상 · 큰 블록 프로필(stc2 · stc3) 실행도 같은 Worker 로 풀어 그리고 통계에 그 이름을 싣는다 — 모르는 이름은 끊는다", async () => {
   const runs = [
-    // 머리 `GSC2` · 64x64 · 기둥 둘 · 프로필 1 — 기둥 수는 프로필 머리에서도 아홉째 바이트다. `GSC3` 은 크기까지뿐이고 기둥 하나다
-    { codec: "gsc2", header: [0x47, 0x53, 0x43, 0x32, 64, 0, 64, 0, 2, 1], workers: 2 },
-    { codec: "gsc3", header: [0x47, 0x53, 0x43, 0x33, 64, 0, 64, 0], workers: 1 },
+    // 머리 `STC2` · 64x64 · 기둥 둘 · 프로필 1 — 기둥 수는 프로필 머리에서도 아홉째 바이트다. `STC3` 은 크기까지뿐이고 기둥 하나다
+    { codec: "stc2", header: [0x53, 0x54, 0x43, 0x32, 64, 0, 64, 0, 2, 1], workers: 2 },
+    { codec: "stc3", header: [0x53, 0x54, 0x43, 0x33, 64, 0, 64, 0], workers: 1 },
   ];
   for (const { codec, header, workers } of runs) {
     const log: string[] = [];
@@ -463,7 +463,7 @@ test("동영상 · 큰 블록 프로필(gsc2 · gsc3) 실행도 같은 Worker �
 
   const unknown: string[] = [];
   const other = newDecoder(unknown);
-  other.startVideoRun({ runId: 4, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "gsc9", streamHeader: b64([0x47, 0x53, 0x43, 0x31, 64, 0, 64, 0, 1]) } });
+  other.startVideoRun({ runId: 4, displayId: 0, width: 64, height: 64, fps: 60, rung: 0, boost: false, avcc: "", screen: { codec: "stc9", streamHeader: b64([0x53, 0x54, 0x43, 0x31, 64, 0, 64, 0, 1]) } });
   assert.ok(unknown.some((line) => line.startsWith("fatal protocolViolation")), JSON.stringify(unknown));
   other.stop();
 });

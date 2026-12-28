@@ -1,4 +1,4 @@
-// 화면 코덱(gsc1 · gsc2 · gsc3)의 네이티브 = WASM 대조 — 호스트(네이티브 인코더 · 디코더)와 뷰어 창(WASM 디코더, relaxed SIMD · SIMD · 스칼라 세 판)이 같은 장에서 같은
+// 화면 코덱(stc1 · stc2 · stc3)의 네이티브 = WASM 대조 — 호스트(네이티브 인코더 · 디코더)와 뷰어 창(WASM 디코더, relaxed SIMD · SIMD · 스칼라 세 판)이 같은 장에서 같은
 // 화소를 내는지 고정 벡터로 본다. 네이티브 쪽 값은 코덱 크레이트의 bitstream_fixed_vectors.rs 표(비트열 해시 · 복원 화소 해시)다.
 //
 //   node tests/remote/check-screen-codec-native-wasm.mjs        (실패하면 비 0 종료 · cargo 와 wasm32 타깃이 있어야 한다)
@@ -8,7 +8,7 @@
 // 2. 뷰어 WASM(scripts/build-screen-codec-wasm.mjs 가 굽는다)으로 장을 풀어 화면 전체를 다시 짜고, 그 화소 해시가 표와 같은지 본다.
 // 3. 뷰어 Worker(src/lib/screen-codec.worker.ts)를 그대로 올려 두 바이트 순서("rgba" · "bgrx")로 풀어도 화면이 네이티브와 같은지 본다 —
 //    기둥이 여럿인 경우(도우미 시험이 네이티브 해시를 같이 낸다)를 더해, 캔버스에서 기둥 왼쪽을 빼고 옮기는 길과 돌려받은 버퍼를 다시 쓰는 길까지.
-//    동영상 프로필 gsc2(머리 `GSC2` · 프로필 바이트 1)의 경우도 같이 — WASM 이 그 머리를 열고 네이티브와 같은 화소를 내는지.
+//    동영상 프로필 stc2(머리 `STC2` · 프로필 바이트 1)의 경우도 같이 — WASM 이 그 머리를 열고 네이티브와 같은 화소를 내는지.
 // 4. 뷰어 결함 주입(src/lib/remote-screen-fault.ts)의 corrupt · drop 이 진짜 디코더에서 어느 실패 종류(앱 로그의 kind=)가 되는지 본다.
 
 import { execFileSync } from "node:child_process";
@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const TAURI = join(ROOT, "src-tauri");
 const VECTORS_SOURCE = join(TAURI, "remote", "screen-codec", "src", "bitstream_fixed_vectors.rs");
-const EXPORT_FILE = join(TAURI, "target", "gsc-fixed-vectors", "vectors.json");
+const EXPORT_FILE = join(TAURI, "target", "stc-fixed-vectors", "vectors.json");
 const WASM_DIR = join(ROOT, "src", "lib", "screen-codec-wasm");
 
 let failed = 0;
@@ -84,7 +84,7 @@ function exportVectors() {
   mkdirSync(dirname(EXPORT_FILE), { recursive: true });
   execFileSync(cargo, ["test", "--manifest-path", join(TAURI, "Cargo.toml"), "-p", "gpv-remote-agent", "--lib", "export_screen_codec_fixed_vectors", "--", "--ignored"], {
     stdio: ["ignore", "ignore", "inherit"],
-    env: { ...process.env, GSC_VECTOR_EXPORT_FILE: EXPORT_FILE },
+    env: { ...process.env, STC_VECTOR_EXPORT_FILE: EXPORT_FILE },
   });
   const exported = JSON.parse(readFileSync(EXPORT_FILE, "utf8"));
   const parse = (c) => ({
@@ -109,38 +109,38 @@ async function loadWasm(file) {
 }
 
 function withBytes(wasm, bytes, use) {
-  const pointer = wasm.gsc_bytes_alloc(bytes.length);
+  const pointer = wasm.stc_bytes_alloc(bytes.length);
   try {
     new Uint8Array(wasm.memory.buffer, pointer, bytes.length).set(bytes);
     return use(pointer, bytes.length);
   } finally {
-    wasm.gsc_bytes_free(pointer, bytes.length);
+    wasm.stc_bytes_free(pointer, bytes.length);
   }
 }
 
-/** 스트림 머리의 기둥 수 — 큰 블록 프로필(`GSC3`)의 머리는 크기까지뿐이고 늘 기둥 하나다. */
+/** 스트림 머리의 기둥 수 — 큰 블록 프로필(`STC3`)의 머리는 크기까지뿐이고 늘 기둥 하나다. */
 const headerColumns = (streamHeader) => streamHeader[8] ?? 1;
 
 /**
- * Worker 와 같이 기둥마다 디코더 하나를 열고(`gsc_decoder_open`), 장마다 바뀐 사각형의 RGBA 를 화면 전체(0x00RRGGBB — 크레이트의
+ * Worker 와 같이 기둥마다 디코더 하나를 열고(`stc_decoder_open`), 장마다 바뀐 사각형의 RGBA 를 화면 전체(0x00RRGGBB — 크레이트의
  * `ScreenDecoder::picture` 모양)에 옮겨 붙인다. 장을 못 풀면 그 사유를 던진다.
  */
 function openWasmScreen(wasm, streamHeader, width, height) {
   const columns = headerColumns(streamHeader);
   const handles = [];
   for (let column = 0; column < columns; column++) {
-    const handle = withBytes(wasm, streamHeader, (p, n) => wasm.gsc_decoder_open(p, n, column));
+    const handle = withBytes(wasm, streamHeader, (p, n) => wasm.stc_decoder_open(p, n, column));
     if (handle === 0) throw new Error(`column ${column} of ${columns} did not open`);
     handles.push(handle);
   }
   const picture = new Uint32Array(width * height);
-  const errorText = (handle) => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, wasm.gsc_error_pointer(handle), wasm.gsc_error_len(handle)));
+  const errorText = (handle) => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, wasm.stc_error_pointer(handle), wasm.stc_error_len(handle)));
   return {
     decode(frame) {
       for (const handle of handles) {
-        if (withBytes(wasm, frame, (p, n) => wasm.gsc_decode(handle, p, n)) !== 1) throw new Error(errorText(handle));
-        const rects = new Uint32Array(wasm.memory.buffer, wasm.gsc_rects_pointer(handle), wasm.gsc_rects_count(handle) * 4).slice();
-        const rgba = new Uint8Array(wasm.memory.buffer, wasm.gsc_rgba_pointer(handle), wasm.gsc_rgba_len(handle)).slice();
+        if (withBytes(wasm, frame, (p, n) => wasm.stc_decode(handle, p, n)) !== 1) throw new Error(errorText(handle));
+        const rects = new Uint32Array(wasm.memory.buffer, wasm.stc_rects_pointer(handle), wasm.stc_rects_count(handle) * 4).slice();
+        const rgba = new Uint8Array(wasm.memory.buffer, wasm.stc_rgba_pointer(handle), wasm.stc_rgba_len(handle)).slice();
         let at = 0;
         for (let r = 0; r < rects.length; r += 4) {
           const [x, y, w, h] = rects.subarray(r, r + 4);
@@ -152,7 +152,7 @@ function openWasmScreen(wasm, streamHeader, width, height) {
     },
     pictureHash: () => fnv1a64(new Uint8Array(picture.buffer)),
     close() {
-      for (const handle of handles) wasm.gsc_decoder_close(handle);
+      for (const handle of handles) wasm.stc_decoder_close(handle);
     },
   };
 }
@@ -163,11 +163,11 @@ check("크레이트 표를 읽었다(경우 3 · 장 12)", table.cases.length ==
 check("크레이트 동영상 프로필 표를 읽었다(VIDEO_FIXED_VECTOR_EXPECTED — 경우 3 · 장 12)", table.videoExpected.length === 3 && table.videoExpected.flat().length === 12);
 check("크레이트 큰 블록 프로필 표를 읽었다(LARGE_BLOCK_FIXED_VECTOR_EXPECTED — 경우 3 · 장 12)", table.largeBlockExpected.length === 3 && table.largeBlockExpected.flat().length === 12);
 const { vectors, videoVectors, largeBlockVectors, columnVectors, videoProfileVectors } = exportVectors();
-// 같은 세 경우를 세 프로필로 — 화면 프로필은 FIXED_VECTOR_EXPECTED, 나머지(gsc2 · gsc3)는 제 이름의 표에 맞춘다
+// 같은 세 경우를 세 프로필로 — 화면 프로필은 FIXED_VECTOR_EXPECTED, 나머지(stc2 · stc3)는 제 이름의 표에 맞춘다
 const fixedSets = [
   { label: "", vectors, expected: table.expected },
-  { label: "gsc2 ", vectors: videoVectors, expected: table.videoExpected },
-  { label: "gsc3 ", vectors: largeBlockVectors, expected: table.largeBlockExpected },
+  { label: "stc2 ", vectors: videoVectors, expected: table.videoExpected },
+  { label: "stc3 ", vectors: largeBlockVectors, expected: table.largeBlockExpected },
 ];
 for (const { label, vectors: set, expected: expectedTable } of fixedSets) {
   check(
@@ -186,7 +186,7 @@ for (const { label, vectors: set, expected: expectedTable } of fixedSets) {
 }
 
 execFileSync(process.execPath, [join(ROOT, "scripts", "build-screen-codec-wasm.mjs")], { stdio: "inherit" });
-for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) {
+for (const file of ["stc-relaxed.wasm", "stc-simd.wasm", "stc-scalar.wasm"]) {
   const wasm = await loadWasm(file);
   for (const { label, vectors: set, expected: expectedTable } of fixedSets) {
     for (const [index, vector] of set.entries()) {
@@ -212,11 +212,11 @@ for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) {
   }
 }
 
-// 동영상 프로필 머리: `GSC2` · 폭 · 높이 · 기둥 수 · 프로필 1 — WASM(두 판)이 열고 장마다 네이티브와 같은 화면을 낸다
+// 동영상 프로필 머리: `STC2` · 폭 · 높이 · 기둥 수 · 프로필 1 — WASM(두 판)이 열고 장마다 네이티브와 같은 화면을 낸다
 check(
-  "도우미 시험이 동영상 프로필 경우(머리 GSC2 · 프로필 1)를 냈다",
+  "도우미 시험이 동영상 프로필 경우(머리 STC2 · 프로필 1)를 냈다",
   videoProfileVectors.length === 2 &&
-    videoProfileVectors.every((v) => v.streamHeader.subarray(0, 4).toString("latin1") === "GSC2" && v.streamHeader.length === 10 && v.streamHeader[9] === 1 && v.frames.every((f) => typeof f.pixels === "bigint")),
+    videoProfileVectors.every((v) => v.streamHeader.subarray(0, 4).toString("latin1") === "STC2" && v.streamHeader.length === 10 && v.streamHeader[9] === 1 && v.frames.every((f) => typeof f.pixels === "bigint")),
   JSON.stringify(videoProfileVectors.map((v) => v.streamHeader.toString("hex"))),
 );
 {
@@ -246,7 +246,7 @@ check(
   videoProfileVectors.some((v) => screenColumnEdges(v.width, v.columns, true).join() !== screenColumnEdges(v.width, v.columns, false).join()),
   JSON.stringify(videoProfileVectors.map((v) => screenColumnEdges(v.width, v.columns, true))),
 );
-for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) {
+for (const file of ["stc-relaxed.wasm", "stc-simd.wasm", "stc-scalar.wasm"]) {
   const wasm = await loadWasm(file);
   for (const vector of videoProfileVectors) {
     const screen = openWasmScreen(wasm, vector.streamHeader, vector.width, vector.height);
@@ -396,7 +396,7 @@ for (const scalar of [false, true]) {
 // 뷰어 결함 주입이 진짜 디코더에서 어느 실패가 되는가 — 앱 로그의 `decode-failed kind=` 가 이것으로 갈린다(failure-logs 의 세는 법)
 const { corruptRemoteScreenFrame } = await import(pathToFileURL(join(ROOT, "src", "lib", "remote-screen-fault.ts")).href);
 const { remoteScreenDecodeFailureKind } = await import(pathToFileURL(join(ROOT, "src", "lib", "screen-codec-client.ts")).href);
-const wasm0 = await loadWasm("gsc-simd.wasm");
+const wasm0 = await loadWasm("stc-simd.wasm");
 const injected = (frames) => {
   const vector = vectors[2];
   const screen = openWasmScreen(wasm0, vector.streamHeader, vector.width, vector.height);

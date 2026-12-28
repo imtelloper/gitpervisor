@@ -55,22 +55,22 @@ const SCREEN_PROFILE_EXPECT = {
   videoSmooth: { fps: 60, budget: [1280, 720], columnsMin: 4 },
   slowLink: { fps: 20, budget: [768, 432], columnsMin: 2 },
 };
-// gsc3(큰 블록 프로필) · gsc2(동영상 프로필)로 보내는 [화면] 단계 — 도우미의 표 두 줄(capture_args.rs)을 읽는다. gsc3 표가 먼저다. 그 표를 바꿔도
-// 이 스위트는 고치지 않는다. 주 화면만이다 — 보조 화면 창은 어느 단계든 gsc1 이다.
+// stc3(큰 블록 프로필) · stc2(동영상 프로필)로 보내는 [화면] 단계 — 도우미의 표 두 줄(capture_args.rs)을 읽는다. stc3 표가 먼저다. 그 표를 바꿔도
+// 이 스위트는 고치지 않는다. 주 화면만이다 — 보조 화면 창은 어느 단계든 stc1 이다.
 const screenCodecSteps = (name) => {
   const src = readFileSync(new URL("../../../src-tauri/remote/agent/src/capture_args.rs", import.meta.url), "utf8");
   const table = src.match(new RegExp(`const ${name}: &\\[RemoteScreenProfile\\] = &\\[([^\\]]*)\\];`));
   if (!table) throw new Error(`capture_args.rs ${name} not found — update this suite`);
   return [...table[1].matchAll(/RemoteScreenProfile::(\w+)/g)].map((m) => m[1][0].toLowerCase() + m[1].slice(1));
 };
-// 어느 단계에도 켜지 않은 프로필의 앱 경로(Worker · WASM · CSP)는 측정용 강제를 걸고 돌려 본다: GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE=large-block(가짜 도우미가 동영상 단계를 모두 gsc3 으로 연다)
-const GSC3_FORCED = process.env.GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE === "large-block";
-const GSC3_STEPS = GSC3_FORCED ? ["videoSmooth", "videoSharp", "slowLink"] : screenCodecSteps("SCREEN_CODEC_LARGE_BLOCK_STEPS");
-const GSC2_STEPS = screenCodecSteps("SCREEN_CODEC_VIDEO_STEPS").filter((step) => !GSC3_STEPS.includes(step));
+// 어느 단계에도 켜지 않은 프로필의 앱 경로(Worker · WASM · CSP)는 측정용 강제를 걸고 돌려 본다: GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE=large-block(가짜 도우미가 동영상 단계를 모두 stc3 으로 연다)
+const STC3_FORCED = process.env.GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE === "large-block";
+const STC3_STEPS = STC3_FORCED ? ["videoSmooth", "videoSharp", "slowLink"] : screenCodecSteps("SCREEN_CODEC_LARGE_BLOCK_STEPS");
+const STC2_STEPS = screenCodecSteps("SCREEN_CODEC_VIDEO_STEPS").filter((step) => !STC3_STEPS.includes(step));
 // prod 블록이 고를 단계 — 프로필마다 하나씩. 하나도 없으면 undefined 로 엉뚱한 곳에서 깨지기 전에 까닭을 말한다
-const PROD_STEPS = [GSC2_STEPS[0], GSC3_STEPS[0]].filter(Boolean);
-if (!PROD_STEPS.length) throw new Error("capture_args.rs has no gsc2 or gsc3 step — the prod block needs one, update this suite");
-const mainScreenCodecOf = (profile) => (GSC3_STEPS.includes(profile) ? "gsc3" : GSC2_STEPS.includes(profile) ? "gsc2" : "gsc1");
+const PROD_STEPS = [STC2_STEPS[0], STC3_STEPS[0]].filter(Boolean);
+if (!PROD_STEPS.length) throw new Error("capture_args.rs has no stc2 or stc3 step — the prod block needs one, update this suite");
+const mainScreenCodecOf = (profile) => (STC3_STEPS.includes(profile) ? "stc3" : STC2_STEPS.includes(profile) ? "stc2" : "stc1");
 function screenProfileSize(profile) {
   const budget = SCREEN_PROFILE_EXPECT[profile].budget;
   if (!budget || FAKE_W * FAKE_H <= budget[0] * budget[1]) return `${FAKE_W}x${FAKE_H}`;
@@ -348,7 +348,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
   // canvas 크기는 영상 크기(1280×720)가 아닐 수 있다 — WebGL 화가(맥 · Windows)는 canvas 를 창의 장치 화소에 맞춘다. 비율만 본다.
   const showsTestPattern = (s) => !!s && s.w > 0 && s.h > 0 && Math.abs(s.w / s.h - 1280 / 720) < 0.02 && s.colors >= 12 && s.saturated >= 200;
   const waitForPicture = () => poll(() => viewer.eval(SAMPLE_CANVAS).catch(() => null), showsTestPattern, 80, 250);
-  /** 마지막으로 그린 장의 코덱("gsc1" · "H.264") — 아직 못 그렸으면 "". */
+  /** 마지막으로 그린 장의 코덱("stc1" · "H.264") — 아직 못 그렸으면 "". */
   const canvasCodec = () => dom(viewer, '[data-gpv="remote-viewer-canvas"]').then((d) => d?.data.codec ?? null);
   const pictureDetail = (s) => (s ? `${s.w}×${s.h} · 색 ${s.colors}가지 · 채도 높은 점 ${s.saturated}/5184` : "canvas 를 읽지 못함");
   /** 그 뒤로도 **계속** 그려지는가 — 간격을 두고 세 번 읽어 전부 달라야 한다(시험 무늬는 매 프레임 움직인다). */
@@ -383,13 +383,13 @@ export async function run({ cdp: main, report: r, fix, port }) {
     }));
   const canvasVideoSize = (c = viewer, sel = '[data-gpv="remote-viewer-canvas"]') => dom(c, sel).then((d) => d?.data.videoSize ?? null);
   /** 단계를 고르고, 주 화면(+ 보조 창들)의 캡쳐 자식이 그 단계의 인자로 다시 떴는지 · 받은 영상의 크기와 코덱을 잰다 — 주 화면은 그 단계의
-   *  코덱(`mainScreenCodecOf`), 보조 창은 늘 gsc1. 그린 장이 있어야 data-codec 이 서고 화면이 계속 움직인다.
+   *  코덱(`mainScreenCodecOf`), 보조 창은 늘 stc1. 그린 장이 있어야 data-codec 이 서고 화면이 계속 움직인다.
    *  `sizedColumns` = 원래 크기에서 크기로 고른 기둥 수(글자 우선 실행의 수). 다른 단계는 그 하한이다 — 줄인 크기(1080p 예산 이하)는 크기로
-   *  고르면 기둥 하나라 하한(동영상 4 · 느린 회선 2)이 이긴다(screen-codec screen_column_count). gsc3 은 늘 하나다. */
+   *  고르면 기둥 하나라 하한(동영상 4 · 느린 회선 2)이 이긴다(screen-codec screen_column_count). stc3 은 늘 하나다. */
   const checkScreenProfilePick = async (tag, profile, sizedColumns, views = []) => {
     const before = screenCodecRuns().length;
     const picked = await pickProfile(profile);
-    const columns = profile === "textFirst" ? sizedColumns : mainScreenCodecOf(profile) === "gsc3" ? 1 : SCREEN_PROFILE_EXPECT[profile].columnsMin;
+    const columns = profile === "textFirst" ? sizedColumns : mainScreenCodecOf(profile) === "stc3" ? 1 : SCREEN_PROFILE_EXPECT[profile].columnsMin;
     const want = { ...SCREEN_PROFILE_EXPECT[profile], columns, size: screenProfileSize(profile) };
     const matches = (run) => run.fps === want.fps && run.columns === want.columns && (want.size === null || run.size === want.size);
     // 주 화면과 보조 창마다 새 실행 하나씩 — 단계는 세션 단위라 같이 다시 뜬다
@@ -403,9 +403,9 @@ export async function run({ cdp: main, report: r, fix, port }) {
     const value = (await dom(viewer, PROFILE_SEL))?.value ?? null;
     const accented = await profileAccented();
     return r.check(
-      `${tag}[화면] ${profile} 고르기 → 캡쳐 자식이 ${want.size ?? "(크기는 안 봄)"} · 초당 ${want.fps}장 상한 · 기둥 ${want.columns}로 다시 뜨고${views.length ? ` (보조 창 ${views.length}개도)` : ""}, 받은 영상이 그 크기의 ${wantCodec} 로 그려지며 이어진다${views.length ? "(보조 창은 gsc1)" : ""} · 상자 강조색은 글자 우선이 아닐 때만`,
+      `${tag}[화면] ${profile} 고르기 → 캡쳐 자식이 ${want.size ?? "(크기는 안 봄)"} · 초당 ${want.fps}장 상한 · 기둥 ${want.columns}로 다시 뜨고${views.length ? ` (보조 창 ${views.length}개도)` : ""}, 받은 영상이 그 크기의 ${wantCodec} 로 그려지며 이어진다${views.length ? "(보조 창은 stc1)" : ""} · 상자 강조색은 글자 우선이 아닐 때만`,
       picked && value === profile && runs.length >= 1 + views.length && runs.every(matches) && (want.size === null || size === want.size) && codec === wantCodec && moving.ok &&
-        viewSizes.every(([s, c]) => (want.size === null || s === want.size) && c === "gsc1") && accented === (profile !== "textFirst"),
+        viewSizes.every(([s, c]) => (want.size === null || s === want.size) && c === "stc1") && accented === (profile !== "textFirst"),
       `골랐음=${picked} · 값=${value} · 새 실행 ${J(runs)} · data-video-size=${J(size)} · data-codec=${J(codec)} · ${J(moving.hashes)} · 보조 ${J(viewSizes)} · 강조=${accented}`,
     );
   };
@@ -435,16 +435,16 @@ export async function run({ cdp: main, report: r, fix, port }) {
     c.close();
     return (await poll(() => windowGone(c.label), (v) => v === true, 20, 250)) === true;
   };
-  /** 보조 창이 둘째 모니터를 gsc1 로 그리는지 — 판정은 그 창의 DOM(data-codec · data-state)과 canvas 화소로 한다. */
+  /** 보조 창이 둘째 모니터를 stc1 로 그리는지 — 판정은 그 창의 DOM(data-codec · data-state)과 canvas 화소로 한다. */
   const checkViewShowsScreenCodec = async (c, what) => {
     // dev 창은 StrictMode 라 붙기가 두 번 간다 — 첫 화면이 1~2초 늦을 수 있어 넉넉히 기다린다
     const pic = await poll(() => c.eval(SAMPLE_VIEW_CANVAS).catch(() => null), showsTestPattern, 120, 250);
     const moving = await pictureKeepsMoving(c, SAMPLE_VIEW_CANVAS);
-    const codec = await poll(() => viewCodec(c), (v) => v === "gsc1", 40, 250);
+    const codec = await poll(() => viewCodec(c), (v) => v === "stc1", 40, 250);
     const phase = await viewPhase(c);
     return r.check(
-      `${what} — 보조 창 canvas 에 둘째 모니터의 시험 무늬가 자체 화면 코덱(gsc1)으로 그려지고 계속 움직인다(data-state=showing · data-codec=gsc1)`,
-      showsTestPattern(pic) && pic.invisible === false && moving.ok && codec === "gsc1" && phase === "showing",
+      `${what} — 보조 창 canvas 에 둘째 모니터의 시험 무늬가 자체 화면 코덱(stc1)으로 그려지고 계속 움직인다(data-state=showing · data-codec=stc1)`,
+      showsTestPattern(pic) && pic.invisible === false && moving.ok && codec === "stc1" && phase === "showing",
       `${pictureDetail(pic)} · ${J(moving.hashes)} · data-codec=${J(codec)} · data-state=${phase}`,
     );
   };
@@ -481,8 +481,8 @@ export async function run({ cdp: main, report: r, fix, port }) {
     const refreshClicked = await click(view, '[data-gpv="remote-viewer-view-refresh"]');
     const afterRefresh = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
     r.check(
-      `${tag}보조 창 [새로 고침]이 있고, 누른 뒤에도 영상이 gsc1 로 이어진다`,
-      refreshClicked && afterRefresh.ok && (await viewCodec(view)) === "gsc1",
+      `${tag}보조 창 [새로 고침]이 있고, 누른 뒤에도 영상이 stc1 로 이어진다`,
+      refreshClicked && afterRefresh.ok && (await viewCodec(view)) === "stc1",
       `눌림=${refreshClicked} · ${J(afterRefresh.hashes)} · data-codec=${J(await viewCodec(view))}`,
     );
     const mainMoving = await pictureKeepsMoving();
@@ -503,7 +503,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
       const movingView = await pictureKeepsMoving(view, SAMPLE_VIEW_CANVAS);
       r.check(`${tag}단계를 바꾼 뒤에도 보조 창 영상이 이어진다`, movingView.ok && (await viewPhase(view)) === "showing", J(movingView.hashes));
       if (FAKE_HOST_HAS_H264) {
-        // H.264 안전망도 세션 단위다 — 보조 창도 H.264 로 그려야 한다(그 창의 needsH264 길). 이어지는 고르기가 둘 다 gsc1 로 되돌린다
+        // H.264 안전망도 세션 단위다 — 보조 창도 H.264 로 그려야 한다(그 창의 needsH264 길). 이어지는 고르기가 둘 다 stc1 로 되돌린다
         const fallbackSent = await callIn(viewer, "remote_viewer_screen_profile", { sessionId: await viewerSessionId(), profile: "videoSmooth", h264Fallback: true });
         const onMain = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
         const onView = await poll(() => viewCodec(view), (c) => c === "H.264", 80, 250);
@@ -829,12 +829,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     return showsTestPattern(pic) ? null : pictureDetail(pic);
   };
   const disconnectViewer = async () => (await click(viewer, '[data-gpv="remote-viewer-disconnect"]')) && (await poll(endReason, (v) => v === "stopped", 40, 250)) === "stopped";
-  /** 사다리가 돈 뒤에도 화면이 산다 — 계속 움직이고 · gsc1 이고 · 접속이 그대로다. */
+  /** 사다리가 돈 뒤에도 화면이 산다 — 계속 움직이고 · stc1 이고 · 접속이 그대로다. */
   const screenIsBack = async () => {
     const moving = await pictureKeepsMoving();
-    const codec = await poll(canvasCodec, (c) => c === "gsc1", 40, 250);
+    const codec = await poll(canvasCodec, (c) => c === "stc1", 40, 250);
     const state = await viewerState();
-    return { ok: moving.ok && codec === "gsc1" && state === "connected", detail: `${J(moving.hashes)} · data-codec=${J(codec)} · ${state}` };
+    return { ok: moving.ok && codec === "stc1" && state === "connected", detail: `${J(moving.hashes)} · data-codec=${J(codec)} · ${state}` };
   };
 
   /** 뷰어 주입 stall — Worker 가 300번째 장부터 답하지 않는다. 새 Worker 도 같은 주입을 받아 장 번호를 처음부터 세므로, 한 번 회복을 본 뒤
@@ -875,22 +875,22 @@ export async function run({ cdp: main, report: r, fix, port }) {
     // ① 장 하나가 깨져 온다 — 뷰어의 진짜 WASM 디코더가 거절하고, 1번째 실패라 초기화 장으로 돌아온다
     {
       const failuresBefore = viewerFailures().length;
-      const corruptedBefore = logCount(/fault injection corrupted gsc frame 30\b/g);
+      const corruptedBefore = logCount(/fault injection corrupted stc frame 30\b/g);
       const resetsBefore = logCount(HOST_RESET_FOLLOWED);
-      setHostFault("gsc-corrupt@30");
+      setHostFault("stc-corrupt@30");
       let started;
       try {
         started = await freshCaptureRun();
       } finally {
         setHostFault("");
       }
-      const corrupted = await poll(() => logCount(/fault injection corrupted gsc frame 30\b/g), (n) => n > corruptedBefore, 40, 250);
+      const corrupted = await poll(() => logCount(/fault injection corrupted stc frame 30\b/g), (n) => n > corruptedBefore, 40, 250);
       const failed = await poll(() => viewerFailures().slice(failuresBefore), (l) => l.length >= 1, 40, 250);
       const resets = await poll(() => logCount(HOST_RESET_FOLLOWED), (n) => n > resetsBefore, 20, 250);
       const back = await screenIsBack();
       const failures = viewerFailures().slice(failuresBefore);
       r.check(
-        "호스트 주입 gsc-corrupt@30: 새 캡쳐 실행의 30번째 장이 깨져 오면 뷰어가 실패로 센다(1번째 · 단계 reset) → 호스트가 초기화 장을 보내고 화면이 돌아온다 — 더 세는 실패 없이",
+        "호스트 주입 stc-corrupt@30: 새 캡쳐 실행의 30번째 장이 깨져 오면 뷰어가 실패로 센다(1번째 · 단계 reset) → 호스트가 초기화 장을 보내고 화면이 돌아온다 — 더 세는 실패 없이",
         started && corrupted > corruptedBefore && failures.length === 1 && /^(corrupt|checksum)$/.test(failures[0].kind) && failures[0].n === 1 && failures[0].step === "reset" &&
           resets > resetsBefore && back.ok,
         `새 실행=${started} · 도우미가 깬 장 ${corruptedBefore}→${corrupted} · 실패 줄 ${J(failed)} → ${J(failures)} · reset-followed ${resetsBefore}→${resets} · ${back.detail}`,
@@ -900,12 +900,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     // ② 캡쳐 자식이 90번째 장 뒤 패닉 코드로 끝난다 — 감독이 같은 후보를 다시 띄우고(새 실행) 화면이 돌아온다
     {
       const exitRe = /fault injection ends the capture with exit code 101/g;
-      const retryRe = /\[screen-codec\] host capture-failed encoder=gsc ended=exited exit=101 then=retry-same 1\/\d+ in \d+ ms/g;
+      const retryRe = /\[screen-codec\] host capture-failed encoder=stc ended=exited exit=101 then=retry-same 1\/\d+ in \d+ ms/g;
       const exitsBefore = logCount(exitRe);
       const retriesBefore = logCount(retryRe);
       const runsBefore = screenCodecRuns().length;
       const failuresBefore = viewerFailures().length;
-      setHostFault("gsc-exit@90:101");
+      setHostFault("stc-exit@90:101");
       let started;
       try {
         started = await freshCaptureRun();
@@ -918,7 +918,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
       const runs = await poll(() => screenCodecRuns().length, (n) => n >= runsBefore + 2, 40, 250);
       const back = await screenIsBack();
       r.check(
-        "호스트 주입 gsc-exit@90:101: 캡쳐 자식이 중간에 죽으면 감독이 판정 줄(exit=101 · retry-same 1/n)을 남기고 새 자식을 띄워 화면이 돌아온다(접속은 그대로)",
+        "호스트 주입 stc-exit@90:101: 캡쳐 자식이 중간에 죽으면 감독이 판정 줄(exit=101 · retry-same 1/n)을 남기고 새 자식을 띄워 화면이 돌아온다(접속은 그대로)",
         started && exited > exitsBefore && retried > retriesBefore && runs >= runsBefore + 2 && back.ok,
         `새 실행=${started} · 죽음 ${exitsBefore}→${exited} · 판정 줄 ${retriesBefore}→${retried} · 실행 ${runsBefore}→${runs} · 뷰어 실패 줄 ${J(viewerFailures().slice(failuresBefore))} · ${back.detail}`,
       );
@@ -929,7 +929,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
     {
       const failuresBefore = viewerFailures().length;
       const gaveUpsBefore = viewerGaveUps().length;
-      setHostFault("gsc-corrupt@every:1");
+      setHostFault("stc-corrupt@every:1");
       let started;
       let gaveUp;
       try {
@@ -946,7 +946,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
         const moving = await pictureKeepsMoving();
         const select = await dom(viewer, PROFILE_SEL);
         r.check(
-          "호스트 주입 gsc-corrupt@every:1: 사다리가 스칼라 판 → 새 Worker → 새 캡쳐 실행을 거쳐 끝에 닿고, 원격 PC 가 H.264 를 내므로 H.264 안전망으로 이어진다(gave-up then=h264 · data-codec=H.264 · [화면] 안전망 표시) — 접속은 그대로",
+          "호스트 주입 stc-corrupt@every:1: 사다리가 스칼라 판 → 새 Worker → 새 캡쳐 실행을 거쳐 끝에 닿고, 원격 PC 가 H.264 를 내므로 H.264 안전망으로 이어진다(gave-up then=h264 · data-codec=H.264 · [화면] 안전망 표시) — 접속은 그대로",
           started && ladder && gaveUp[0]?.then === "h264" && codec === "H.264" && moving.ok && select?.data.h264Fallback === "true" && (await viewerState()) === "connected",
           `새 실행=${started} · 단계 ${J(steps)} · ${J(gaveUp)} · data-codec=${J(codec)} · ${J(moving.hashes)} · 안전망=${select?.data.h264Fallback}`,
         );
@@ -957,7 +957,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
         const ended = await poll(endReason, (v) => v === "decoderFailed", 40, 250);
         const text = (await dom(viewer, '[data-gpv="remote-viewer-end-reason"]'))?.text ?? "";
         r.check(
-          "호스트 주입 gsc-corrupt@every:1(H.264 인코더가 없는 호스트): 사다리가 스칼라 판 → 새 Worker → 새 캡쳐 실행을 거쳐 끝에 닿아 접속을 끝내고(gave-up then=end-session · decoderFailed) 끝 화면에 요약을 보인다",
+          "호스트 주입 stc-corrupt@every:1(H.264 인코더가 없는 호스트): 사다리가 스칼라 판 → 새 Worker → 새 캡쳐 실행을 거쳐 끝에 닿아 접속을 끝내고(gave-up then=end-session · decoderFailed) 끝 화면에 요약을 보인다",
           started && ladder && gaveUp[0]?.then === "end-session" && ended === "decoderFailed" && text.includes("되풀이해 실패") && text.includes("스칼라 판"),
           `새 실행=${started} · 단계 ${J(steps)} · ${J(gaveUp)} · 끝 사유=${ended} · ${text.slice(0, 160)}`,
         );
@@ -1138,15 +1138,15 @@ export async function run({ cdp: main, report: r, fix, port }) {
     );
     const moving1 = await pictureKeepsMoving();
     r.check(`${prod ? "(prod) " : ""}그 뒤로도 프레임이 계속 그려진다(1.2초 간격 세 번이 전부 다르다 — 첫 장에서 멎으면 같다)`, moving1.ok, J(moving1.hashes));
-    // 새 앱끼리는 자체 화면 코덱(gsc1)이 기본이다 — 장은 같은 출처 Worker 의 WASM 이 푼다. prod 는 릴리스 CSP 아래에서 그것이 되는지다
+    // 새 앱끼리는 자체 화면 코덱(stc1)이 기본이다 — 장은 같은 출처 Worker 의 WASM 이 푼다. prod 는 릴리스 CSP 아래에서 그것이 되는지다
     // (메인 스레드 WASM 은 아래 대조처럼 거절된다). data-codec 은 마지막으로 **그린** 장의 코덱이다(1초 묶음 측정).
-    const codec1 = await poll(canvasCodec, (c) => c === "gsc1", 40, 250);
+    const codec1 = await poll(canvasCodec, (c) => c === "stc1", 40, 250);
     r.check(
-      `${prod ? "(prod · CSP 아래) " : ""}위 화면은 자체 화면 코덱(gsc1)으로 그려졌다 — Worker 의 WASM 이 장을 풀었다(canvas data-codec)`,
-      codec1 === "gsc1",
+      `${prod ? "(prod · CSP 아래) " : ""}위 화면은 자체 화면 코덱(stc1)으로 그려졌다 — Worker 의 WASM 이 장을 풀었다(canvas data-codec)`,
+      codec1 === "stc1",
       `data-codec=${J(codec1)}`,
     );
-    // gsc 화소는 WebGL 화가에게 디코더 캔버스의 바이트 순서(B G R x)로 가고 셰이더가 바로잡는다 — 빠뜨리면 빨강 · 파랑이 바뀐 채 그려진다
+    // stc 화소는 WebGL 화가에게 디코더 캔버스의 바이트 순서(B G R x)로 가고 셰이더가 바로잡는다 — 빠뜨리면 빨강 · 파랑이 바뀐 채 그려진다
     const barOrder1 = await poll(() => viewer.eval(SAMPLE_BAR_ORDER).catch(() => null), (o) => o !== null, 20, 250);
     r.check(`${prod ? "(prod) " : ""}색 막대가 제 색 차례로 그려진다 — 흰 막대 오른쪽이 노랑(빨강 · 파랑이 바뀌면 청록)`, barOrder1 === "yellow", J(barOrder1));
     await shot(viewer, prod ? "04-viewer-test-pattern-prod.png" : "04-viewer-test-pattern.png");
@@ -1175,7 +1175,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
           for (const m of text.matchAll(/\\/assets\\/screen-codec\\.worker-[\\w-]+\\.js/g)) add(m[0]);
           for (const marker of ["gpv.remoteFault", "fault injection", "loadSimd"]) if (text.includes(marker)) found.markers.push(marker + " @ " + url.slice(location.origin.length));
           found.decoder ||= text.includes("no frame came out of the worker for");
-          found.worker ||= text.includes("gsc_decoder_open");
+          found.worker ||= text.includes("stc_decoder_open");
         }
         return { ...found, files };
       })()`).catch((e) => ({ error: e.message }));
@@ -1204,12 +1204,12 @@ export async function run({ cdp: main, report: r, fix, port }) {
     await checkViewerWindowBoundary(prod ? "(prod) 뷰어 창 경계 " : "뷰어 창 경계 ");
 
     if (prod) {
-      // [화면] 고르기 — 훅 없이(DOM · 앱 로그) gsc1 이 아닌 단계를 프로필마다 하나씩 고르고 글자 우선으로 되돌린다: 같은 Worker · WASM 이 CSP 아래에서
-      // 그것을 그리고, 되돌리면 gsc1 이다(H.264 로 가지 않는다)
+      // [화면] 고르기 — 훅 없이(DOM · 앱 로그) stc1 이 아닌 단계를 프로필마다 하나씩 고르고 글자 우선으로 되돌린다: 같은 Worker · WASM 이 CSP 아래에서
+      // 그것을 그리고, 되돌리면 stc1 이다(H.264 로 가지 않는다)
       const sizedProd = screenCodecRuns()[0]?.columns ?? 1;
       for (const profile of PROD_STEPS) await checkScreenProfilePick("(prod · CSP 아래) ", profile, sizedProd);
       await checkScreenProfilePick("(prod) ", "textFirst", sizedProd);
-      // 보조 화면 창도 CSP 아래에서 gsc1 로 그린다 — 창 종류는 같아도 페이지(?remoteView=1)가 달라 Worker · WASM 을 따로 띄운다
+      // 보조 화면 창도 CSP 아래에서 stc1 로 그린다 — 창 종류는 같아도 페이지(?remoteView=1)가 달라 Worker · WASM 을 따로 띄운다
       await checkExtraViewWindow("(prod · CSP 아래) ", { screenProfiles: false });
       // 끊고 닫는다 — prod 블록은 여기까지다
       await click(viewer, '[data-gpv="remote-viewer-disconnect"]');
@@ -1439,33 +1439,33 @@ export async function run({ cdp: main, report: r, fix, port }) {
       `처음=${statsBefore} · 누른 뒤=${statsOpened} · 다시 누른 뒤=${statsClosed}`,
     );
 
-    // [새로 고침]은 gsc1 일 때만 있다 — 누르면 초기화 장을 받고 영상은 그대로 이어진다.
+    // [새로 고침]은 stc1 일 때만 있다 — 누르면 초기화 장을 받고 영상은 그대로 이어진다.
     const refreshShown = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !!v, 20, 250);
     const refreshClicked = await click(viewer, '[data-gpv="remote-viewer-screen-refresh"]');
     const afterRefresh = await pictureKeepsMoving();
     r.check(
-      "gsc1 세션: 툴바 [새로 고침]이 있고, 누른 뒤에도 영상이 gsc1 로 이어진다",
-      !!refreshShown && refreshClicked && afterRefresh.ok && (await canvasCodec()) === "gsc1",
+      "stc1 세션: 툴바 [새로 고침]이 있고, 누른 뒤에도 영상이 stc1 로 이어진다",
+      !!refreshShown && refreshClicked && afterRefresh.ok && (await canvasCodec()) === "stc1",
       `버튼=${!!refreshShown} · 눌림=${refreshClicked} · ${J(afterRefresh.hashes)} · data-codec=${J(await canvasCodec())}`,
     );
     // [화면] 고르기 — 처음은 글자 우선이고 원래 크기다. 단계를 고르면 같은 세션의 캡쳐가 그 단계의 인자로 다시 뜨고(호스트가 캡쳐를 다시
-    // 띄운다), 주 화면은 그 단계의 자체 화면 코덱(gsc1 · gsc2 · gsc3)이다. 접속은 끊기지 않는다.
+    // 띄운다), 주 화면은 그 단계의 자체 화면 코덱(stc1 · stc2 · stc3)이다. 접속은 끊기지 않는다.
     const profileStart = await poll(() => dom(viewer, PROFILE_SEL), (v) => !!v, 20, 250);
     const sizeStart = await poll(() => canvasVideoSize(), (v) => !!v, 20, 250);
     const sized = screenCodecRuns()[0]?.columns ?? null;
     r.check(
-      "[화면] 고르기가 있고 처음은 글자 우선이다 — 원래 크기의 gsc1 · 상자 강조색 없음 · H.264 안전망 꺼짐",
-      profileStart?.value === "textFirst" && profileStart.data.h264Fallback === "false" && sizeStart === `${FAKE_W}x${FAKE_H}` && (await canvasCodec()) === "gsc1" && (await profileAccented()) === false && sized !== null,
+      "[화면] 고르기가 있고 처음은 글자 우선이다 — 원래 크기의 stc1 · 상자 강조색 없음 · H.264 안전망 꺼짐",
+      profileStart?.value === "textFirst" && profileStart.data.h264Fallback === "false" && sizeStart === `${FAKE_W}x${FAKE_H}` && (await canvasCodec()) === "stc1" && (await profileAccented()) === false && sized !== null,
       `${J(profileStart && { value: profileStart.value, ...profileStart.data })} · data-video-size=${J(sizeStart)} · 첫 실행 ${J(screenCodecRuns()[0])}`,
     );
-    // gsc1 이 아닌 단계로 시작해 글자 우선으로 끝난다 — 단계마다 주 화면이 그 단계의 코덱으로 그려진다
-    const notGsc1 = [...GSC2_STEPS, ...GSC3_STEPS];
-    const profileOrder = [...notGsc1, ...["videoSmooth", "videoSharp", "slowLink"].filter((p) => !notGsc1.includes(p)), "textFirst"];
+    // stc1 이 아닌 단계로 시작해 글자 우선으로 끝난다 — 단계마다 주 화면이 그 단계의 코덱으로 그려진다
+    const notStc1 = [...STC2_STEPS, ...STC3_STEPS];
+    const profileOrder = [...notStc1, ...["videoSmooth", "videoSharp", "slowLink"].filter((p) => !notStc1.includes(p)), "textFirst"];
     for (const profile of profileOrder) await checkScreenProfilePick("", profile, sized ?? 1);
     const refreshInVideo = await poll(() => dom(viewer, '[data-gpv="remote-viewer-screen-refresh"]'), (v) => !!v, 20, 250);
     r.check("동영상 단계를 지나도 [새로 고침]은 남는다(네 단계 모두 자체 화면 코덱 실행이다)", !!refreshInVideo, `[새로 고침]=${!!refreshInVideo}`);
 
-    // H.264 안전망 — 화면 코덱이 거듭 실패했을 때 창이 보내는 커맨드를 직접 부른다(고르기에는 H.264 자리가 없다). 단계를 다시 고르면 gsc1 로 돌아온다.
+    // H.264 안전망 — 화면 코덱이 거듭 실패했을 때 창이 보내는 커맨드를 직접 부른다(고르기에는 H.264 자리가 없다). 단계를 다시 고르면 stc1 로 돌아온다.
     const fallbackSent = await callIn(viewer, "remote_viewer_screen_profile", { sessionId: await viewerSessionId(), profile: "textFirst", h264Fallback: true });
     if (FAKE_HOST_HAS_H264) {
       const codecH264 = await poll(canvasCodec, (c) => c === "H.264", 80, 250);
@@ -1481,7 +1481,7 @@ export async function run({ cdp: main, report: r, fix, port }) {
       const movingTail = await pictureKeepsMoving();
       r.check(
         "H.264 안전망(H.264 인코더가 없는 호스트) → 자체 화면 코덱이 화면을 잇고 접속은 그대로다",
-        fallbackSent.ok && movingTail.ok && (await canvasCodec()) === "gsc1" && (await viewerState()) === "connected",
+        fallbackSent.ok && movingTail.ok && (await canvasCodec()) === "stc1" && (await viewerState()) === "connected",
         `${fallbackSent.ok ? "ok" : fallbackSent.message} · data-codec=${J(await canvasCodec())} · ${J(movingTail.hashes)} · ${await viewerState()}`,
       );
     }

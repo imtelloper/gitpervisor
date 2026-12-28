@@ -1,5 +1,5 @@
-//! X11 캡쳐 자식(`--capture --source x11:… --encoder gsc` — capture_x11.rs · screen_codec_capture.rs)을 실제 프로세스로 띄워 stdout 의 FLV 를
-//! 화면 코덱 디코더로 푼다. Linux 의 후보는 gsc 뿐이다. 장은 청한 만큼만 나오므로 뷰어처럼 stdin 으로 다음 장을 청한다. 이 바이너리가
+//! X11 캡쳐 자식(`--capture --source x11:… --encoder stc` — capture_x11.rs · screen_codec_capture.rs)을 실제 프로세스로 띄워 stdout 의 FLV 를
+//! 화면 코덱 디코더로 푼다. Linux 의 후보는 stc 뿐이다. 장은 청한 만큼만 나오므로 뷰어처럼 stdin 으로 다음 장을 청한다. 이 바이너리가
 //! 자기 자신을 캡쳐 자식으로 다시 띄운다 — libtest 하네스는 `--capture` 를 모르는 옵션으로 거절하므로 하네스를 끈다.
 //!
 //! 기본은 이 시험만의 Xvfb 화면이다(Xvfb 가 없으면 SKIPPED). `-- --ignored` 는 지금 쓰는 X 화면(`$DISPLAY`)을 잡는다 — **사용자가
@@ -76,7 +76,7 @@ mod x11 {
 
     impl CaptureChild {
         fn spawn(display: &str, source: &str, (width, height): (u32, u32), fps: u32, max_kbps: u32) -> Self {
-            let args = format!("--capture --source {source} --encoder gsc --size {width}x{height} --fps {fps} --max-kbps {max_kbps}");
+            let args = format!("--capture --source {source} --encoder stc --size {width}x{height} --fps {fps} --max-kbps {max_kbps}");
             let started = Instant::now();
             let mut process = Command::new(std::env::current_exe().unwrap())
                 .args(args.split(' '))

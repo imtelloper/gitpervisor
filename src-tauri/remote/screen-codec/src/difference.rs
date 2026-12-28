@@ -16,11 +16,11 @@
 //! 화질 눈금 0 은 무손실이다 — 변환 후보를 만들지 않을 뿐 나머지는 같다. 1 ~ 63 은 변환 양자화 눈금 그대로다.
 //! 변환 눈금 0(간격 0.5)도 원본과 다른 화소를 내므로 "가장 좋은 눈금 = 원본 그대로" 를 지키려면 0 을 무손실에 줘야 한다.
 //!
-//! ## 비트열 명세(gsc1)
-//! 스트림 머리(`lib.rs`): `GSC1` · 표시 폭 u16 LE · 높이 u16 LE(1 ~ 8192) · 세로 기둥 수 u8(1 ~ 4) · 코덱 인자(지금은 0바이트 — 남으면 열기 거절).
-//! 동영상 프로필(gsc2)은 머리가 `GSC2` 이고 기둥 수 뒤에 프로필 바이트 1 이 붙는다 — 장 문법은 아래 그대로이고 변환층 안만 다르다(색 잔차가
+//! ## 비트열 명세(stc1)
+//! 스트림 머리(`lib.rs`): `STC1` · 표시 폭 u16 LE · 높이 u16 LE(1 ~ 8192) · 세로 기둥 수 u8(1 ~ 4) · 코덱 인자(지금은 0바이트 — 남으면 열기 거절).
+//! 동영상 프로필(stc2)은 머리가 `STC2` 이고 기둥 수 뒤에 프로필 바이트 1 이 붙는다 — 장 문법은 아래 그대로이고 변환층 안만 다르다(색 잔차가
 //! 반 해상도, `transform_layer` 머리 주석).
-//! 큰 블록 프로필(gsc3)은 머리가 `GSC3` · 폭 · 높이뿐이고 기둥은 늘 하나다. 장 문법에서 다른 곳은 넷이다: q 자리의 바이트가 간격 번호(0 ~ 127,
+//! 큰 블록 프로필(stc3)은 머리가 `STC3` · 폭 · 높이뿐이고 기둥은 늘 하나다. 장 문법에서 다른 곳은 넷이다: q 자리의 바이트가 간격 번호(0 ~ 127,
 //! `large_block_tables`)이고, 구조층에 벡터 목록이 없고(`structure_layer` 머리 주석), 무손실 화소층이 띠 머리 없는 띠 하나이고 확률을 섞지 않으며
 //! (`exact_layer` 머리 주석), 변환층 구간이 큰 블록 변환층(`large_block_syntax` 머리 주석)이다.
 //! 안쪽 그림은 두 변을 8의 배수(최소 16)로 채운 크기다. 정수는 모두 LE, varint 는 7비트씩 아래부터(최대 5바이트).
@@ -477,9 +477,9 @@ fn elapsed_ms(_: StageClock, _: StageClock) -> f64 {
 
 /// 변환층 자리에 앉는 것 — 프로필이 정한다.
 enum TransformEncoder {
-    /// gsc1 · gsc2
+    /// stc1 · stc2
     Macroblock(TransformLayer),
-    /// gsc3
+    /// stc3
     LargeBlock(Box<LargeBlockEncoder>),
 }
 
@@ -1039,9 +1039,9 @@ impl MacroblockBundleCosts {
 
 /// 변환층 자리에 앉는 것 — 프로필이 정한다.
 enum TransformDecoder {
-    /// gsc1 · gsc2
+    /// stc1 · stc2
     Macroblock(TransformLayer),
-    /// gsc3
+    /// stc3
     LargeBlock(Box<LargeBlockLayer>),
 }
 
@@ -1246,7 +1246,7 @@ mod tests {
     /// 변환층이 다른 두 프로필.
     const LAYERS: [ScreenCodecProfile; 2] = [ScreenCodecProfile::Screen, ScreenCodecProfile::LargeBlock];
 
-    /// gsc1 · gsc2 의 변환층.
+    /// stc1 · stc2 의 변환층.
     fn macroblock_layer(encoder: &mut DifferenceEncoder) -> &mut TransformLayer {
         match &mut encoder.core.transform {
             TransformEncoder::Macroblock(layer) => layer,
@@ -1593,13 +1593,13 @@ mod tests {
 
     /// 장을 (머리, 층 구간들, 해시)로 나눈다 — 머리 = 종류 · 순번 · q.
     /// 무손실 층 시작 확률 표를 만든다(손으로 돌린다 — crate/train-initial-state 의 안내대로).
-    /// GSC_TRAINING_SCENES = 1920x1080 BGR 원본 파일들(';' 로 구분), GSC_TRAINING_OUT = 쓸 표 파일. 각 장면의 첫 장(초기화 장)만 센다.
+    /// STC_TRAINING_SCENES = 1920x1080 BGR 원본 파일들(';' 로 구분), STC_TRAINING_OUT = 쓸 표 파일. 각 장면의 첫 장(초기화 장)만 센다.
     #[test]
     #[ignore]
     fn train_exact_initial_probabilities() {
         let (width, height) = (1920, 1080);
-        let scenes = std::env::var("GSC_TRAINING_SCENES").expect("GSC_TRAINING_SCENES");
-        let out = std::env::var("GSC_TRAINING_OUT").expect("GSC_TRAINING_OUT");
+        let scenes = std::env::var("STC_TRAINING_SCENES").expect("STC_TRAINING_SCENES");
+        let out = std::env::var("STC_TRAINING_OUT").expect("STC_TRAINING_OUT");
         let mut totals: Vec<[u64; 2]> = Vec::new();
         for path in scenes.split(';').filter(|p| !p.is_empty()) {
             let mut bgr = vec![0u8; width * height * 3];
@@ -1635,8 +1635,8 @@ mod tests {
 
     fn train_transform_initial_probabilities_for(profile: ScreenCodecProfile) {
         let (width, height) = (1920, 1080);
-        let scenes = std::env::var("GSC_TRAINING_SCENES").expect("GSC_TRAINING_SCENES");
-        let out = std::env::var("GSC_TRAINING_OUT").expect("GSC_TRAINING_OUT");
+        let scenes = std::env::var("STC_TRAINING_SCENES").expect("STC_TRAINING_SCENES");
+        let out = std::env::var("STC_TRAINING_OUT").expect("STC_TRAINING_OUT");
         let mut totals: Vec<[u64; 2]> = Vec::new();
         for path in scenes.split(';').filter(|p| !p.is_empty()) {
             let mut bgr = vec![0u8; width * height * 3];

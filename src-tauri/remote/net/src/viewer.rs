@@ -465,7 +465,7 @@ fn viewer_screen_pull_to_host(pull: &GuiToViewerNetMessage) -> Option<ViewerToHo
     }
 }
 
-/// 이 뷰어가 받는 화면 코덱 이름 — `Hello.screen_codecs` 로 알리는 것과 받는 것이 이 목록 하나다. 창의 디코더는 gsc3 도 풀지만 그것을 보내는 [화면] 단계가
+/// 이 뷰어가 받는 화면 코덱 이름 — `Hello.screen_codecs` 로 알리는 것과 받는 것이 이 목록 하나다. 창의 디코더는 stc3 도 풀지만 그것을 보내는 [화면] 단계가
 /// 아직 없어(도우미의 `SCREEN_CODEC_LARGE_BLOCK_STEPS` 가 비어 있다) 시험 빌드만 알린다: 알리는 판이 나가는 날부터 그 이름의 문법을 못 바꾼다(설계서 §4.6).
 const VIEWER_SCREEN_CODECS: &[&str] =
     if cfg!(feature = "local-test-relay") { &[SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME, SCREEN_CODEC_LARGE_BLOCK_NAME] } else { &[SCREEN_CODEC_NAME, SCREEN_CODEC_VIDEO_NAME] };
@@ -1359,8 +1359,8 @@ mod tests {
         };
         match viewer_hello(&start) {
             ViewerToHostMessage::Hello { minor, app, hide_video_cursor, screen_codecs, video_mode, screen_profile, .. } => {
-                // 출하 빌드는 보내는 단계가 없는 gsc3 을 알리지 않는다
-                let names = if cfg!(feature = "local-test-relay") { "gsc1 gsc2 gsc3" } else { "gsc1 gsc2" };
+                // 출하 빌드는 보내는 단계가 없는 stc3 을 알리지 않는다
+                let names = if cfg!(feature = "local-test-relay") { "stc1 stc2 stc3" } else { "stc1 stc2" };
                 assert_eq!((minor, app.as_deref(), hide_video_cursor, screen_codecs.join(" ").as_str()), (REMOTE_WIRE_MINOR, Some("0.30.0"), false, names));
                 // 단계는 늘 싣는다(옛 호스트는 버린다) — 안전망은 `video_mode` 로 간다
                 assert_eq!((video_mode, screen_profile), (false, Some(RemoteScreenProfile::VideoSharp)));
@@ -1374,7 +1374,7 @@ mod tests {
     fn the_screen_codec_name_and_the_wire_minor_move_together() {
         assert_eq!(
             (REMOTE_WIRE_MINOR, SCREEN_CODEC_NAME),
-            (2, "gsc1"),
+            (3, "stc1"),
             "형식 이름을 올렸으면 minor 를 올리고 옛 이름의 디코더를 얼려 실어라(remote-desktop-design §8.4, remote-screen-codec-design §4.6)"
         );
     }
@@ -1651,14 +1651,14 @@ mod tests {
         assert!(violates(RemoteVideoStreamHeader { view: 1, ..header.clone() }, false, (3840, 2160)).await);
         // 모르는 코덱 이름 · avcC 를 같이 실은 머리 · 길이를 넘는 머리 · 읽을 수 없는 머리
         let with_screen = |config: RemoteScreenStreamConfig| RemoteVideoStreamHeader { screen: Some(config), ..header.clone() };
-        assert!(violates(with_screen(RemoteScreenStreamConfig::new("gsc4", &stream_header)), true, (3840, 2160)).await);
+        assert!(violates(with_screen(RemoteScreenStreamConfig::new("stc4", &stream_header)), true, (3840, 2160)).await);
         assert!(violates(RemoteVideoStreamHeader { avcc: RemoteVideoStreamHeader::encode_avcc(&AVCC_1080P), ..header.clone() }, true, (3840, 2160)).await);
         let mut long = stream_header.clone();
         long.resize(SCREEN_STREAM_HEADER_MAX_BYTES + 1, 0);
         assert!(violates(with_screen(RemoteScreenStreamConfig::new(SCREEN_CODEC_NAME, &long)), true, (3840, 2160)).await);
-        assert!(violates(with_screen(RemoteScreenStreamConfig::new(SCREEN_CODEC_NAME, b"GSC1")), true, (3840, 2160)).await);
+        assert!(violates(with_screen(RemoteScreenStreamConfig::new(SCREEN_CODEC_NAME, b"STC1")), true, (3840, 2160)).await);
         assert!(violates(with_screen(RemoteScreenStreamConfig { codec: SCREEN_CODEC_NAME.into(), stream_header: "%%".into() }), true, (3840, 2160)).await);
-        // 이름과 머리가 다른 실행 — gsc2 · gsc3 이름에 gsc1 머리, gsc1 이름에 그 프로필들의 머리
+        // 이름과 머리가 다른 실행 — stc2 · stc3 이름에 stc1 머리, stc1 이름에 그 프로필들의 머리
         let profiles = [(SCREEN_CODEC_VIDEO_NAME, gpv_screen_codec::ScreenCodecProfile::Video), (SCREEN_CODEC_LARGE_BLOCK_NAME, gpv_screen_codec::ScreenCodecProfile::LargeBlock)]
             .map(|(name, profile)| (name, gpv_screen_codec::ScreenEncoder::new_with_profile(1920, 1080, 1, 1, profile).unwrap().stream_header()));
         for (name, profile_header) in &profiles {
@@ -1677,7 +1677,7 @@ mod tests {
         assert!(matches!(forward_test_run(&mut h264.as_slice(), &sink, 3840, 2160, true, &progress, &mut run_starts, 0).await, ViewerVideoRunEnd::StreamOver));
         assert!(matches!(&sent_to_gui(&mut frames)[..], [SentToGui::Message(ViewerNetToGuiMessage::VideoHeader(sent)), SentToGui::Video(11)] if sent.screen.is_none() && sent.width == 1920));
 
-        // 동영상 프로필(gsc2) · 큰 블록 프로필(gsc3) — 알린 이름이면 받고, 알리지 않은 이름(출하 빌드의 gsc3)이면 끊는다
+        // 동영상 프로필(stc2) · 큰 블록 프로필(stc3) — 알린 이름이면 받고, 알리지 않은 이름(출하 빌드의 stc3)이면 끊는다
         for (name, profile_header) in &profiles {
             let run_header = RemoteVideoStreamHeader { run_id: 12, screen: Some(RemoteScreenStreamConfig::new(name, profile_header)), ..header.clone() };
             if !VIEWER_SCREEN_CODECS.contains(name) {

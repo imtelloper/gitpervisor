@@ -1,4 +1,4 @@
-# 원격 뷰어의 자체 화면 코덱(gsc1 · gsc2) Worker 가 WebKit 에서 설치본 CSP 아래 WASM 을 올리고 네이티브와 같은 화소를 내는지 잰다.
+# 원격 뷰어의 자체 화면 코덱(stc1 · stc2) Worker 가 WebKit 에서 설치본 CSP 아래 WASM 을 올리고 네이티브와 같은 화소를 내는지 잰다.
 # 설치본의 문서 CSP 에는 'wasm-unsafe-eval' 이 없고, Worker 는 "같은 출처 파일로 만든 전용 Worker 는 문서 CSP 를 물려받지 않는다"에 기댄다 —
 # WebView2(Chromium)에서는 e2e 74 prod 로 확인했지만 macOS 의 WKWebView · Linux 의 WebKitGTK 에서는 잰 적이 없다. H.264 안전망을 걷기 전에
 # 러너의 실제 Safari(WKWebView 와 같은 WebKit)와 WebKitGTK(Tauri 가 쓰는 webkit2gtk-4.1)로 확인한다. 무엇을 재고 못 재는지는

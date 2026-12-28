@@ -33,7 +33,7 @@ pub(crate) fn screen_column_count(padded_width: usize, padded_height: usize) -> 
 
 /// 기둥 경계 x(K + 1 개, 0 과 채운 폭 포함). 큰 블록 프로필은 K = 1 뿐이다. 안쪽 경계는 64의 배수다. 채운 폭이 64·K 보다 좁으면 None — 그 위에서는 어느 기둥도 64 이상이고
 /// 채운 폭이 8의 배수라 8의 배수다.
-/// - 화면 프로필(gsc1): 앞 기둥들은 같은 폭 ⌊W/K/64⌋·64, 마지막이 나머지(그래서 가장 넓다 — 1080p 넷이면 448 · 448 · 448 · 576).
+/// - 화면 프로필(stc1): 앞 기둥들은 같은 폭 ⌊W/K/64⌋·64, 마지막이 나머지(그래서 가장 넓다 — 1080p 넷이면 448 · 448 · 448 · 576).
 /// - 동영상 프로필: 경계 k = ⌊k·W/(K·64)⌋·64 — 가장 넓은 기둥과 가장 좁은 기둥의 차가 128 미만으로 고르다(448 · 512 · 448 · 512). 뷰어는 기둥마다 Worker 하나로 푸니 가장 넓은 기둥이
 ///   장의 디코드 시간을 정한다(1080p 넷 전체 화면 동영상 WASM −10 ~ −12%, 크기 +0.1% — 2026-12-22 실측). W ≥ 64·K 면 ⌊(k+1)x⌋ − ⌊kx⌋ ≥ ⌊x⌋ ≥ 1
 ///   (x = W/(64K))이고 마지막 기둥은 W/K 이상이라, 쓸 수 있는 (W, K)와 최소 폭이 화면 프로필과 같다.
@@ -148,10 +148,10 @@ mod tests {
                 let video = screen_column_edges(width, columns, Video);
                 // 기둥 수는 프로필과 무관하게 고른다(`screen_column_count`) — 쓸 수 있는 (폭, K)가 같아야 한다
                 assert_eq!(screen.is_some(), video.is_some(), "{width} / {columns}");
-                // 화면 프로필은 gsc1 의 식 그대로다
+                // 화면 프로필은 stc1 의 식 그대로다
                 let step = width / columns / SCREEN_COLUMN_ALIGN * SCREEN_COLUMN_ALIGN;
-                let gsc1 = (columns == 1 || step > 0).then(|| (0..columns).map(|column| column * step).chain([width]).collect::<Vec<_>>());
-                assert_eq!(screen, gsc1, "{width} / {columns}");
+                let stc1 = (columns == 1 || step > 0).then(|| (0..columns).map(|column| column * step).chain([width]).collect::<Vec<_>>());
+                assert_eq!(screen, stc1, "{width} / {columns}");
                 for edges in [screen, video].into_iter().flatten() {
                     assert_eq!((edges.len(), edges[0], edges[columns]), (columns + 1, 0, width), "{width} / {columns}: {edges:?}");
                     assert!(edges[1..columns].iter().all(|&edge| edge % SCREEN_COLUMN_ALIGN == 0), "{width} / {columns}: {edges:?}");

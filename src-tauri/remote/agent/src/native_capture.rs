@@ -3,7 +3,7 @@
 //! avcC 태그 → 영상 태그 …). stderr 에는 사유 한 줄만 쓴다. 화면 내용 · 픽셀은 어디에도 찍지 않는다(본 설계서 §11.6).
 //!
 //! 도는 조합: Windows 의 `dxgi:` + `mf-sw`, macOS 의 `macos:` + `vt`, `fake-agent` 빌드의 `test-pattern` + `mf-sw`(Windows) · `vt`(macOS),
-//! 그리고 어느 원본이든 `gsc`(Linux 의 `x11:` · `pipewire:` 는 `gsc` 뿐 — Wayland 는 포털의 PipeWire 연결을 `--source-fd` 로 물려받는다).
+//! 그리고 어느 원본이든 `stc`(Linux 의 `x11:` · `pipewire:` 는 `stc` 뿐 — Wayland 는 포털의 PipeWire 연결을 `--source-fd` 로 물려받는다).
 //! 그 밖(다른 OS 의 원본 · 이 OS 에 없는 인코더)은 인자로는 읽고 `CAPTURE_EXIT_NOT_IN_THIS_BUILD` 로 끝난다.
 
 use gpv_screen_codec::ScreenCodecProfile;
@@ -34,7 +34,7 @@ const NATIVE_CAPTURE_COLUMNS_MAX: usize = 4;
 const NATIVE_CAPTURE_WINDOW_EXTRA_ARG: &str = "--window-extra";
 /// `--window-extra` 의 상한 — 단계 표(`capture_args::screen_profile_capture`)의 값보다 넉넉하지만 SYSTEM 캡쳐 자식에 닿는 인자라 묶는다.
 const NATIVE_CAPTURE_WINDOW_EXTRA_MAX: u32 = 3;
-/// gsc 스트림의 프로필(`NativeCaptureArgs::codec_profile`).
+/// stc 스트림의 프로필(`NativeCaptureArgs::codec_profile`).
 const NATIVE_CAPTURE_CODEC_PROFILE_ARG: &str = "--codec-profile";
 /// 그 값. 화면 프로필은 싣지 않는 값이라 없다 — 받으면 정규형이 둘이 된다.
 const NATIVE_CAPTURE_CODEC_PROFILES: [(&str, ScreenCodecProfile); 2] = [("video", ScreenCodecProfile::Video), ("large-block", ScreenCodecProfile::LargeBlock)];
@@ -59,7 +59,7 @@ pub(crate) enum NativeCaptureEncoder {
     MfSoftware,
     /// macOS 의 VideoToolbox H.264 인코더(`h264_videotoolbox_macos`).
     VideoToolbox,
-    /// 자체 화면 코덱 gsc1(`screen_codec_capture`) — 뷰어가 당긴 만큼만 내고, stdin 으로 요청을 받는다.
+    /// 자체 화면 코덱 stc1(`screen_codec_capture`) — 뷰어가 당긴 만큼만 내고, stdin 으로 요청을 받는다.
     ScreenCodec,
 }
 
@@ -69,7 +69,7 @@ impl NativeCaptureEncoder {
         match self {
             Self::MfSoftware => "mf-sw",
             Self::VideoToolbox => "vt",
-            Self::ScreenCodec => "gsc",
+            Self::ScreenCodec => "stc",
         }
     }
 }
@@ -92,10 +92,10 @@ pub(crate) struct NativeCaptureArgs {
     /// 원본(PipeWire · macOS · 시험 무늬)은 받고 무시한다. SYSTEM 캡처의 정규형 검사(`relay_capture_args_refusal`)가 이 필드 · 파서 ·
     /// `to_child_args` 의 왕복을 보므로 셋을 같이 고친다.
     pub(crate) no_cursor: bool,
-    /// gsc 부호화 스레드(`--threads`) — 도우미가 세션의 화면 수로 나눈 몫(`screen_codec_threads`). None 이면 자식이 이 화면 혼자로 본다.
+    /// stc 부호화 스레드(`--threads`) — 도우미가 세션의 화면 수로 나눈 몫(`screen_codec_threads`). None 이면 자식이 이 화면 혼자로 본다.
     /// H.264 인코더는 받지 않는다. `relay_capture_args_refusal` 이 왕복을 보므로 파서 · `to_child_args` 와 같이 고친다.
     pub(crate) threads: Option<usize>,
-    /// gsc 세로 기둥 수(`--columns`) — [화면] 단계가 크기로 고른 수보다 늘릴 때만 싣는다(`capture_spec_with_screen_profile`). None 이면 크기로
+    /// stc 세로 기둥 수(`--columns`) — [화면] 단계가 크기로 고른 수보다 늘릴 때만 싣는다(`capture_spec_with_screen_profile`). None 이면 크기로
     /// 고른다(`screen_codec_columns` — 글자 우선의 비트열이 이 필드 전과 같다). `threads` 와 같은 규칙으로 파서 · `to_child_args` 와 같이 고친다.
     pub(crate) columns: Option<usize>,
     /// 이 실행이 뷰어가 청한 `upTo` 위로 더 내는 장 수(`--window-extra` — [화면] 단계의 보정, `capture_args::screen_profile_capture`).
@@ -103,7 +103,7 @@ pub(crate) struct NativeCaptureArgs {
     /// 정한 그대로다. 0 이면 싣지 않는다(글자 우선의 인자가 이 필드 전과 같다).
     /// `threads` 와 같은 규칙으로 파서 · `to_child_args` 와 같이 고친다.
     pub(crate) window_extra: u32,
-    /// gsc 스트림의 프로필(`--codec-profile video|large-block`) — 화면 프로필(gsc1)이면 싣지 않는다(인자가 이 필드 전과 같다). 나머지 둘은 [화면]
+    /// stc 스트림의 프로필(`--codec-profile video|large-block`) — 화면 프로필(stc1)이면 싣지 않는다(인자가 이 필드 전과 같다). 나머지 둘은 [화면]
     /// 단계가 정한다(`capture_args::screen_codec_profile_for_step`). `threads` 와 같은 규칙으로 파서 ·
     /// `to_child_args` 와 같이 고친다.
     pub(crate) codec_profile: ScreenCodecProfile,
@@ -202,7 +202,7 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
                 let parsed = match value.as_str() {
                     "mf-sw" => NativeCaptureEncoder::MfSoftware,
                     "vt" => NativeCaptureEncoder::VideoToolbox,
-                    "gsc" => NativeCaptureEncoder::ScreenCodec,
+                    "stc" => NativeCaptureEncoder::ScreenCodec,
                     _ => return Err(invalid()),
                 };
                 encoder.replace(parsed).is_some()
@@ -226,22 +226,22 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
     let missing = |flag: &str| format!("{NATIVE_CAPTURE_ARG} needs {flag}");
     let (width, height) = size.ok_or_else(|| missing("--size"))?;
     let encoder = encoder.ok_or_else(|| missing("--encoder"))?;
-    // H.264 의 4:2:0 은 홀수 크기를 담지 못한다. gsc 는 화소마다 담으므로 화면 크기 그대로다(뷰어가 1:1 로 그린다).
+    // H.264 의 4:2:0 은 홀수 크기를 담지 못한다. stc 는 화소마다 담으므로 화면 크기 그대로다(뷰어가 1:1 로 그린다).
     if encoder != NativeCaptureEncoder::ScreenCodec && (width % 2 != 0 || height % 2 != 0) {
         return Err(format!("--size \"{width}x{height}\" is not valid"));
     }
     if encoder != NativeCaptureEncoder::ScreenCodec {
         if threads.is_some() {
-            return Err(format!("{NATIVE_CAPTURE_THREADS_ARG} is only for the gsc encoder"));
+            return Err(format!("{NATIVE_CAPTURE_THREADS_ARG} is only for the stc encoder"));
         }
         if columns.is_some() {
-            return Err(format!("{NATIVE_CAPTURE_COLUMNS_ARG} is only for the gsc encoder"));
+            return Err(format!("{NATIVE_CAPTURE_COLUMNS_ARG} is only for the stc encoder"));
         }
         if window_extra.is_some() {
-            return Err(format!("{NATIVE_CAPTURE_WINDOW_EXTRA_ARG} is only for the gsc encoder"));
+            return Err(format!("{NATIVE_CAPTURE_WINDOW_EXTRA_ARG} is only for the stc encoder"));
         }
         if codec_profile.is_some() {
-            return Err(format!("{NATIVE_CAPTURE_CODEC_PROFILE_ARG} is only for the gsc encoder"));
+            return Err(format!("{NATIVE_CAPTURE_CODEC_PROFILE_ARG} is only for the stc encoder"));
         }
     }
     Ok(NativeCaptureArgs {
@@ -260,7 +260,7 @@ pub(crate) fn parse_native_capture_args(args: &[String]) -> Result<NativeCapture
     })
 }
 
-/// 이 캡쳐 자식 인자(`NATIVE_CAPTURE_ARG` 부터)가 gsc 실행인가 — 그 자식만 stdin 으로 장 요청을 받는다. 감독 루프 · 권한 입력 중계 · 로그온
+/// 이 캡쳐 자식 인자(`NATIVE_CAPTURE_ARG` 부터)가 stc 실행인가 — 그 자식만 stdin 으로 장 요청을 받는다. 감독 루프 · 권한 입력 중계 · 로그온
 /// 화면 경로가 각자 이것으로 stdin 파이프를 만들지 정한다(중계는 인자만 받으므로 양쪽이 같은 판정을 해야 파이프가 짝지어진다).
 pub(crate) fn capture_args_take_screen_requests(args: &[String]) -> bool {
     args.split_first().is_some_and(|(mode, rest)| mode == NATIVE_CAPTURE_ARG && parse_native_capture_args(rest).is_ok_and(|parsed| parsed.encoder == NativeCaptureEncoder::ScreenCodec))
@@ -597,7 +597,7 @@ impl SoftwareStillRefine {
     }
 }
 
-/// gsc 루프의 다음 캡쳐 시각. 눈금은 고정 간격으로 나아간다 — 잡은 시각부터 다시 세면 장마다 잡기 + 인코딩(1~2ms)만큼 주기가
+/// stc 루프의 다음 캡쳐 시각. 눈금은 고정 간격으로 나아간다 — 잡은 시각부터 다시 세면 장마다 잡기 + 인코딩(1~2ms)만큼 주기가
 /// 밀려 60Hz 화면에서 몇 장에 한 번씩 수직 동기를 건너뛰었다(2026-12-08 실사용 로그: 1080p 60fps 요청이 54~57fps). 한 간격 넘게
 /// 늦었을 때만(멈춘 화면 · 느린 인코더 뒤) 잡은 시각부터 다시 센다 — 밀린 장을 몰아 내지 않는다.
 pub(crate) fn next_capture_due(due: std::time::Instant, captured_at: std::time::Instant, frame_interval: std::time::Duration) -> std::time::Instant {
@@ -731,9 +731,9 @@ impl CaptureFrameLog {
         Self { file: None, started }
     }
 
-    /// `ts_ms` = 그 장의 FLV 타임스탬프. H.264 루프는 긁은 뒤, gsc 루프는 긁기 전에 찍는다 — 벤치가 `grab` 으로 맞춘다.
+    /// `ts_ms` = 그 장의 FLV 타임스탬프. H.264 루프는 긁은 뒤, stc 루프는 긁기 전에 찍는다 — 벤치가 `grab` 으로 맞춘다.
     /// `changed` = 원본에서 그 그림이 바뀐 시각(`shown_picture_changed_at`) — `chg`(started 기준 ms)로 적고, 벤치는 지연을 여기서 잰다.
-    /// `window` = 그 장을 내기 직전 요청의 창(`up_to − drawn`, gsc 만) — 벤치가 "요청 창이 막는가"를 가른다.
+    /// `window` = 그 장을 내기 직전 요청의 창(`up_to − drawn`, stc 만) — 벤치가 "요청 창이 막는가"를 가른다.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_frame(&mut self, ts_ms: u32, grab: std::time::Duration, encode: std::time::Duration, bytes: usize, quality: Option<u8>, reset: bool, changed: Option<std::time::Instant>, window: Option<u32>) {
         if self.file.is_none() {
@@ -915,7 +915,7 @@ mod tests {
             NativeCaptureArgs { source: NativeCaptureSource::PipeWire { node_id: 63 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1600, height: 900, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
             NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 0 }, encoder: NativeCaptureEncoder::MfSoftware, width: 2560, height: 1440, fps: 30, max_kbps: 4000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
             NativeCaptureArgs { source: NativeCaptureSource::MacDisplay { display_id: 1 }, encoder: NativeCaptureEncoder::VideoToolbox, width: 2218, height: 1440, fps: 30, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
-            // gsc 는 홀수 크기를 그대로 받는다
+            // stc 는 홀수 크기를 그대로 받는다
             NativeCaptureArgs { source: NativeCaptureSource::Dxgi { adapter_index: 0, output_index: 1 }, encoder: NativeCaptureEncoder::ScreenCodec, width: 1366, height: 767, fps: 60, max_kbps: 8000, source_fd: None, no_cursor: false, threads: None, columns: None, window_extra: 0, codec_profile: ScreenCodecProfile::Screen },
         ];
         for request in requests {
@@ -928,8 +928,8 @@ mod tests {
             "--capture --source dxgi:1:2 --encoder mf-sw --size 2560x1080 --fps 60 --max-kbps 8000"
         );
         assert_eq!(requests[2].to_child_args()[2], "x11:1920,0,2560x1440");
-        // gsc 의 스레드 몫 · 기둥 수 · 요청 창 보정 · 스트림 프로필은 상한 뒤 · `--no-cursor` 앞이다 — SYSTEM 캡쳐의 정규형 검사가 이 자리를 본다
-        assert_eq!(requests[2].to_child_args().join(" "), "--capture --source x11:1920,0,2560x1440 --encoder gsc --size 1280x720 --fps 15 --max-kbps 1500 --threads 4 --columns 2 --window-extra 1 --codec-profile video --no-cursor");
+        // stc 의 스레드 몫 · 기둥 수 · 요청 창 보정 · 스트림 프로필은 상한 뒤 · `--no-cursor` 앞이다 — SYSTEM 캡쳐의 정규형 검사가 이 자리를 본다
+        assert_eq!(requests[2].to_child_args().join(" "), "--capture --source x11:1920,0,2560x1440 --encoder stc --size 1280x720 --fps 15 --max-kbps 1500 --threads 4 --columns 2 --window-extra 1 --codec-profile video --no-cursor");
         // 커서를 그리지 않는 실행(§10-P)만 끝에 값 없는 인자가 붙는다 — 어디에 와도 읽는다
         assert_eq!(requests[2].to_child_args().last().map(String::as_str), Some("--no-cursor"));
         assert_eq!(parse_native_capture_args(&args("--no-cursor --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000")), Ok(NativeCaptureArgs { no_cursor: true, ..requests[0] }));
@@ -937,7 +937,7 @@ mod tests {
         assert_eq!(requests[4].to_child_args()[2], "pipewire:63");
         assert_eq!(requests[5].to_child_args().join(" "), "--capture --source dxgi:0:0 --encoder mf-sw --size 2560x1440 --fps 30 --max-kbps 4000");
         assert_eq!(requests[6].to_child_args().join(" "), "--capture --source macos:1 --encoder vt --size 2218x1440 --fps 30 --max-kbps 8000");
-        assert_eq!(requests[7].to_child_args().join(" "), "--capture --source dxgi:0:1 --encoder gsc --size 1366x767 --fps 60 --max-kbps 8000");
+        assert_eq!(requests[7].to_child_args().join(" "), "--capture --source dxgi:0:1 --encoder stc --size 1366x767 --fps 60 --max-kbps 8000");
         // 순서는 상관없다
         assert_eq!(parse_native_capture_args(&args("--fps 30 --max-kbps 4000 --size 1280x720 --encoder mf-sw --source test-pattern")), Ok(requests[0]));
         // 물려받은 fd 는 감독 루프가 띄울 때 끝에 붙인다 — 조립한 줄에는 없다
@@ -960,42 +960,42 @@ mod tests {
         assert_eq!(refused(&[line_with("", ""), args("--fps")].concat()), "--fps needs a value");
         assert_eq!(refused(&[line_with("", ""), args("--source-fd 5 --source-fd 6")].concat()), "--source-fd was given twice");
         assert_eq!(refused(&[line_with("", ""), args("--no-cursor --no-cursor")].concat()), "--no-cursor was given twice");
-        // 스레드 몫은 gsc 만 받는다 · 1 ~ 64 · 한 번
-        assert_eq!(refused(&[line_with("", ""), args("--threads 4")].concat()), "--threads is only for the gsc encoder");
-        let gsc = line_with("--encoder", "gsc");
-        assert_eq!(parse_native_capture_args(&[gsc.clone(), args("--threads 64")].concat()).map(|parsed| parsed.threads), Ok(Some(64)));
-        assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.threads), Ok(None));
-        assert_eq!(refused(&[gsc.clone(), args("--threads 3 --threads 4")].concat()), "--threads was given twice");
+        // 스레드 몫은 stc 만 받는다 · 1 ~ 64 · 한 번
+        assert_eq!(refused(&[line_with("", ""), args("--threads 4")].concat()), "--threads is only for the stc encoder");
+        let stc = line_with("--encoder", "stc");
+        assert_eq!(parse_native_capture_args(&[stc.clone(), args("--threads 64")].concat()).map(|parsed| parsed.threads), Ok(Some(64)));
+        assert_eq!(parse_native_capture_args(&stc).map(|parsed| parsed.threads), Ok(None));
+        assert_eq!(refused(&[stc.clone(), args("--threads 3 --threads 4")].concat()), "--threads was given twice");
         for threads in ["0", "65", "-1", "x"] {
-            assert_eq!(refused(&[gsc.clone(), args(&format!("--threads {threads}"))].concat()), format!("--threads {threads:?} is not valid"));
+            assert_eq!(refused(&[stc.clone(), args(&format!("--threads {threads}"))].concat()), format!("--threads {threads:?} is not valid"));
         }
-        // 기둥 수도 gsc 만 · 1 ~ 4 · 한 번
-        assert_eq!(refused(&[line_with("", ""), args("--columns 2")].concat()), "--columns is only for the gsc encoder");
-        assert_eq!(parse_native_capture_args(&[gsc.clone(), args("--columns 4")].concat()).map(|parsed| parsed.columns), Ok(Some(4)));
-        assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.columns), Ok(None));
-        assert_eq!(refused(&[gsc.clone(), args("--columns 2 --columns 2")].concat()), "--columns was given twice");
+        // 기둥 수도 stc 만 · 1 ~ 4 · 한 번
+        assert_eq!(refused(&[line_with("", ""), args("--columns 2")].concat()), "--columns is only for the stc encoder");
+        assert_eq!(parse_native_capture_args(&[stc.clone(), args("--columns 4")].concat()).map(|parsed| parsed.columns), Ok(Some(4)));
+        assert_eq!(parse_native_capture_args(&stc).map(|parsed| parsed.columns), Ok(None));
+        assert_eq!(refused(&[stc.clone(), args("--columns 2 --columns 2")].concat()), "--columns was given twice");
         for columns in ["0", "5", "-1", "x"] {
-            assert_eq!(refused(&[gsc.clone(), args(&format!("--columns {columns}"))].concat()), format!("--columns {columns:?} is not valid"));
+            assert_eq!(refused(&[stc.clone(), args(&format!("--columns {columns}"))].concat()), format!("--columns {columns:?} is not valid"));
         }
-        // 요청 창 보정도 gsc 만 · 1 ~ 3(0 은 싣지 않는 값) · 한 번
-        assert_eq!(refused(&[line_with("", ""), args("--window-extra 1")].concat()), "--window-extra is only for the gsc encoder");
-        assert_eq!(parse_native_capture_args(&[gsc.clone(), args("--window-extra 3")].concat()).map(|parsed| parsed.window_extra), Ok(3));
-        assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.window_extra), Ok(0));
-        assert_eq!(refused(&[gsc.clone(), args("--window-extra 1 --window-extra 1")].concat()), "--window-extra was given twice");
+        // 요청 창 보정도 stc 만 · 1 ~ 3(0 은 싣지 않는 값) · 한 번
+        assert_eq!(refused(&[line_with("", ""), args("--window-extra 1")].concat()), "--window-extra is only for the stc encoder");
+        assert_eq!(parse_native_capture_args(&[stc.clone(), args("--window-extra 3")].concat()).map(|parsed| parsed.window_extra), Ok(3));
+        assert_eq!(parse_native_capture_args(&stc).map(|parsed| parsed.window_extra), Ok(0));
+        assert_eq!(refused(&[stc.clone(), args("--window-extra 1 --window-extra 1")].concat()), "--window-extra was given twice");
         for extra in ["0", "4", "-1", "x"] {
-            assert_eq!(refused(&[gsc.clone(), args(&format!("--window-extra {extra}"))].concat()), format!("--window-extra {extra:?} is not valid"));
+            assert_eq!(refused(&[stc.clone(), args(&format!("--window-extra {extra}"))].concat()), format!("--window-extra {extra:?} is not valid"));
         }
-        // 스트림 프로필도 gsc 만 · 값은 둘(화면 프로필은 싣지 않는 값) · 한 번
-        assert_eq!(refused(&[line_with("", ""), args("--codec-profile video")].concat()), "--codec-profile is only for the gsc encoder");
+        // 스트림 프로필도 stc 만 · 값은 둘(화면 프로필은 싣지 않는 값) · 한 번
+        assert_eq!(refused(&[line_with("", ""), args("--codec-profile video")].concat()), "--codec-profile is only for the stc encoder");
         for (value, profile) in [("video", ScreenCodecProfile::Video), ("large-block", ScreenCodecProfile::LargeBlock)] {
-            let line = [gsc.clone(), args(&format!("--codec-profile {value}"))].concat();
+            let line = [stc.clone(), args(&format!("--codec-profile {value}"))].concat();
             let parsed = parse_native_capture_args(&line).unwrap();
             assert_eq!((parsed.codec_profile, &parsed.to_child_args()[1..]), (profile, &line[..]));
         }
-        assert_eq!(parse_native_capture_args(&gsc).map(|parsed| parsed.codec_profile), Ok(ScreenCodecProfile::Screen));
-        assert_eq!(refused(&[gsc.clone(), args("--codec-profile video --codec-profile video")].concat()), "--codec-profile was given twice");
-        for profile in ["screen", "Video", "1", "gsc2", "gsc3", "largeBlock"] {
-            assert_eq!(refused(&[gsc.clone(), args(&format!("--codec-profile {profile}"))].concat()), format!("--codec-profile {profile:?} is not valid"));
+        assert_eq!(parse_native_capture_args(&stc).map(|parsed| parsed.codec_profile), Ok(ScreenCodecProfile::Screen));
+        assert_eq!(refused(&[stc.clone(), args("--codec-profile video --codec-profile video")].concat()), "--codec-profile was given twice");
+        for profile in ["screen", "Video", "1", "stc2", "stc3", "largeBlock"] {
+            assert_eq!(refused(&[stc.clone(), args(&format!("--codec-profile {profile}"))].concat()), format!("--codec-profile {profile:?} is not valid"));
         }
         // 0 · 1 · 2 는 표준 입출력이다 — 그것을 PipeWire 연결로 읽으면 프레임 스트림이 깨진다
         for fd in ["2", "-1", "x"] {
@@ -1026,34 +1026,34 @@ mod tests {
         let line = |source: &str, encoder: &str| args(&format!("--source {source} --encoder {encoder} --size 640x360 --fps 30 --max-kbps 1500"));
         // Windows 에서는 화면을 잡는다(그 시험은 capture_supervisor.rs 의 #[ignore]) — 여기서는 없는 어댑터로 여는 데서 끝나는 것만 본다.
         #[cfg(not(windows))]
-        for encoder in ["mf-sw", "gsc"] {
+        for encoder in ["mf-sw", "stc"] {
             assert_eq!(run_native_capture(&line("dxgi:0:0", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
         }
         #[cfg(windows)]
-        for encoder in ["mf-sw", "gsc"] {
+        for encoder in ["mf-sw", "stc"] {
             assert_eq!(run_native_capture(&line("dxgi:99:0", encoder)), CAPTURE_EXIT_SOURCE_OPEN_FAILED, "{encoder}");
         }
         // Linux 에서는 화면을 잡는다(그 시험은 tests/x11_capture_process.rs) — 여기서 부르면 테스트의 stdout 에 FLV 를 쏟는다.
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(run_native_capture(&line("x11:0,0,640x360", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
+        assert_eq!(run_native_capture(&line("x11:0,0,640x360", "stc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         // macOS 에서는 없는 디스플레이 번호로 여는 데서 끝난다(화면을 잡는 시험은 capture_macos.rs)
         #[cfg(target_os = "macos")]
-        for encoder in ["gsc", "vt"] {
+        for encoder in ["stc", "vt"] {
             assert_eq!(run_native_capture(&line("macos:4294967290", encoder)), CAPTURE_EXIT_SOURCE_OPEN_FAILED, "{encoder}");
         }
         #[cfg(not(target_os = "macos"))]
-        for encoder in ["gsc", "vt"] {
+        for encoder in ["stc", "vt"] {
             assert_eq!(run_native_capture(&line("macos:1", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
         }
         // VideoToolbox 는 macOS 에만 있다 — 다른 OS 의 원본과는 묶이지 않는다
         assert_eq!(run_native_capture(&line("dxgi:0:0", "vt")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         // Linux 에서는 물려받은 PipeWire 연결 없이는 띄우지 않는다(화면을 잡는 시험은 desktop_wayland.rs 의 #[ignore])
         #[cfg(target_os = "linux")]
-        assert_eq!(run_native_capture(&line("pipewire:63", "gsc")), CAPTURE_EXIT_BAD_ARGS);
+        assert_eq!(run_native_capture(&line("pipewire:63", "stc")), CAPTURE_EXIT_BAD_ARGS);
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(run_native_capture(&line("pipewire:63", "gsc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
+        assert_eq!(run_native_capture(&line("pipewire:63", "stc")), CAPTURE_EXIT_NOT_IN_THIS_BUILD);
         #[cfg(not(feature = "fake-agent"))]
-        for encoder in ["gsc", "mf-sw", "vt"] {
+        for encoder in ["stc", "mf-sw", "vt"] {
             assert_eq!(run_native_capture(&line("test-pattern", encoder)), CAPTURE_EXIT_NOT_IN_THIS_BUILD, "{encoder}");
         }
         // 소프트웨어 MFT 는 Windows 에만 · VideoToolbox 는 macOS 에만 있다 — 시험 무늬를 연 뒤 인코더를 열 때 끝난다(stdout 에는 아무것도 쓰지 않는다)
@@ -1229,7 +1229,7 @@ mod tests {
         let step_function = ["screen_codec_profile_for_step", "("].concat();
         let switch = ["GPV_REMOTE_FAKE_", "SCREEN_CODEC_PROFILE"].concat();
         let argument = ["\"--codec", "-profile\""].concat();
-        // 단계 함수의 나머지 입력(뷰어가 gsc2 · gsc3 을 알렸는가)은 `CaptureStart.screen_codec_video` · `screen_codec_large_block` 그대로만 흐른다 — 다른
+        // 단계 함수의 나머지 입력(뷰어가 stc2 · stc3 을 알렸는가)은 `CaptureStart.screen_codec_video` · `screen_codec_large_block` 그대로만 흐른다 — 다른
         // 이름의 환경 변수 · 값이 섞이면(`|| …` · 덮어쓰기 · 지역 변수로 갈아 끼우기) 아래 모양 밖이라 빨개진다
         let fields = [("video", "VIDEO"), ("large_block", "LARGE_BLOCK")].map(|(name, steps)| {
             let field = ["viewer_accepts", "_", name].concat();

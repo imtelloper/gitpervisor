@@ -72,7 +72,7 @@ fn block_lanes_simd128(rows: &[[u32; 8]; 8]) -> [u32; 8] {
     ]
 }
 
-/// `gsc_kernel_self_check`(wasm_abi)의 몫: 손 커널이 본문과 같은가.
+/// `stc_kernel_self_check`(wasm_abi)의 몫: 손 커널이 본문과 같은가.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) fn block_lanes_self_check() -> bool {
     let mut seed = 0x6A09_E667u32;

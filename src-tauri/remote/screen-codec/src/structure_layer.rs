@@ -18,7 +18,7 @@ use crate::ScreenCodecProfile;
 
 pub(crate) const TILE_EDGE: usize = 64;
 pub(crate) const TILE_PIXELS: usize = TILE_EDGE * TILE_EDGE;
-/// 타일 기억 64MB — `gsc1` 에 못 박은 크기다(바꾸면 판 이름이 바뀐다).
+/// 타일 기억 64MB — `stc1` 에 못 박은 크기다(바꾸면 판 이름이 바뀐다).
 pub(crate) const TILE_MEMORY_SLOTS: usize = (64 << 20) / (TILE_PIXELS * 4);
 /// "통째로 그대로" 한 비트로 묶는 단위(블록 8x8 = 64화소). 타일과 같은 격자라 타일 넣기 문법이 이 비트를 문맥으로 쓴다.
 pub(crate) const SUPERBLOCK_BLOCKS: usize = TILE_EDGE / 8;
@@ -1151,7 +1151,7 @@ mod tests {
                 assert!((GAMMA_GROUP..GAMMA_GROUP + GAMMA_TREE).contains(&slot) && taken.insert(slot), "length {length}, prefix {prefix:b}: slot {slot}");
             }
         }
-        // 나무가 없는 묶음(gsc1 · gsc2)과 긴 수는 비트 자리마다 한 칸이다
+        // 나무가 없는 묶음(stc1 · stc2)과 긴 수는 비트 자리마다 한 칸이다
         assert_eq!(low_bit_slot(GAMMA_GROUP, 5, 2, 2), 34);
         assert_eq!(low_bit_slot(GAMMA_GROUP + GAMMA_TREE, GAMMA_TREE_LENGTH_MOST + 1, 1, 10), 42);
     }

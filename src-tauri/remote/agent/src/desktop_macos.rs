@@ -15,7 +15,7 @@ fn pointer_target_of(display: &MacDisplay) -> MacPointerTarget {
     MacPointerTarget { origin: (display.bounds.origin.x, display.bounds.origin.y), size: (display.bounds.size.width, display.bounds.size.height) }
 }
 
-/// 한 디스플레이의 후보 — 뷰어가 gsc1 을 풀 수 있으면 gsc 가 앞. 주 화면과 보조 화면이 같이 쓴다.
+/// 한 디스플레이의 후보 — 뷰어가 stc1 을 풀 수 있으면 stc 가 앞. 주 화면과 보조 화면이 같이 쓴다.
 fn macos_display_capture_child_specs(display: &MacDisplay, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
     let source = crate::native_capture::NativeCaptureSource::MacDisplay { display_id: display.id };
     let screen_codec = screen_codec.then(|| crate::capture_args::screen_codec_capture_child_spec(source, display.pixel_width, display.pixel_height, viewer_box));

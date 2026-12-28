@@ -113,7 +113,7 @@ struct ActiveSession {
     views: Vec<SessionViewCapture>,
     /// 지금 포인터 좌표가 어느 화면 기준인가(`InputView`) — 0 = 주 화면.
     input_view: u8,
-    /// net 이 멈춘 gsc 화면(0 = 주 화면)과 그 시각 — `screen_codec_screens` 가 `RESTARTING_SCREEN_GRACE` 동안 센다.
+    /// net 이 멈춘 stc 화면(0 = 주 화면)과 그 시각 — `screen_codec_screens` 가 `RESTARTING_SCREEN_GRACE` 동안 센다.
     stopped_screen_codec_screens: Vec<(u8, Instant)>,
 }
 
@@ -123,8 +123,8 @@ struct ActiveSession {
 const RESTARTING_SCREEN_GRACE: Duration = Duration::from_secs(3);
 
 impl ActiveSession {
-    /// gsc 부호화 스레드 몫을 나눌 화면 수 — 띄우는 화면(`starting`, 0 = 주 화면) 자신 + 그 밖에 gsc 가 앞인 화면(도는 것과 net 이 방금 멈춘 것).
-    /// H.264 가 앞인 화면은 세지 않는다 — gsc 스레드 풀을 쓰지 않는다.
+    /// stc 부호화 스레드 몫을 나눌 화면 수 — 띄우는 화면(`starting`, 0 = 주 화면) 자신 + 그 밖에 stc 가 앞인 화면(도는 것과 net 이 방금 멈춘 것).
+    /// H.264 가 앞인 화면은 세지 않는다 — stc 스레드 풀을 쓰지 않는다.
     fn screen_codec_screens(&self, starting: u8, now: Instant) -> usize {
         let mut others: Vec<u8> = self.views.iter().filter(|running| running.leads_with_screen_codec).map(|running| running.view).collect();
         if self.capture.is_some_and(|capture| capture.screens.is_some()) {
@@ -150,7 +150,7 @@ struct SessionViewCapture {
     view: u8,
     display_id: u32,
     request_id: u64,
-    /// 첫 후보가 gsc 다 — 주 화면과 gsc 스레드 몫을 나눈다.
+    /// 첫 후보가 stc 다 — 주 화면과 stc 스레드 몫을 나눈다.
     leads_with_screen_codec: bool,
 }
 
@@ -165,10 +165,10 @@ struct SessionCapture {
     /// 영상에 커서를 그리는가(`CaptureStart.cursor`) — 모니터가 바뀌어 다시 띄울 때도 그대로 싣는다.
     cursor: bool,
     viewer_box: ViewerCaptureBox,
-    /// gsc 후보의 자리와 [화면] 단계 — 다시 띄울 때도 같게 둔다.
+    /// stc 후보의 자리와 [화면] 단계 — 다시 띄울 때도 같게 둔다.
     screen_codec: ScreenCodecPlan,
     /// 띄울 때 스레드 몫을 나눈 화면 수 — 보조 화면이 늘어 이보다 많아지면 다시 나눠 띄운다(`resplit_main_capture_threads`). None = 첫 후보가
-    /// gsc 가 아니다([동영상 모드]의 H.264) — 몫을 쓰지 않으니 보조 화면 때문에 다시 띄우지 않는다.
+    /// stc 가 아니다([동영상 모드]의 H.264) — 몫을 쓰지 않으니 보조 화면 때문에 다시 띄우지 않는다.
     screens: Option<usize>,
 }
 
@@ -186,7 +186,7 @@ pub(crate) struct SessionGuard {
     spawn_view_capture: Option<ViewCaptureSpawner>,
     /// 보조 화면 번호(1..)마다 감독 하나 — 처음 쓸 때 띄우고 프로세스와 같이 산다(감독 스레드는 끝나지 않는다).
     view_captures: Vec<Option<CaptureSupervisor>>,
-    /// gsc 부호화 스레드 몫의 재료 — 시작할 때 한 번 센다.
+    /// stc 부호화 스레드 몫의 재료 — 시작할 때 한 번 센다.
     host_cpus: HostCpus,
 }
 
@@ -223,7 +223,7 @@ impl SessionGuard {
                 let screen = ScreenCodecPlan { candidate: ScreenCodecCandidate::of_capture_start(screen_codec, screen_codec_last), profile: screen_profile, viewer_accepts_video: screen_codec_video, viewer_accepts_large_block: screen_codec_large_block };
                 self.start_capture(display_id, rung, boost, cursor, ViewerCaptureBox { max_width, max_height }, screen)
             }
-            // 지금 자식이 gsc 가 아니면(H.264 로 내려갔으면) 쓸 곳이 없어 버려진다 — net 은 실행 머리로 그것을 안다.
+            // 지금 자식이 stc 가 아니면(H.264 로 내려갔으면) 쓸 곳이 없어 버려진다 — net 은 실행 머리로 그것을 안다.
             NetToAgentMessage::ScreenRequest { view, drawn, up_to, viewer_ms } => {
                 if let Some(capture) = self.screen_capture_for_view(view) {
                     capture.request_screen_frames(drawn, up_to, viewer_ms);
@@ -280,7 +280,7 @@ impl SessionGuard {
     }
 
     /// 보조 화면(모니터를 새 창으로)을 띄운다. 띄우지 못하면 `ViewEnded` — net 이 뷰어 창에 알린다.
-    /// `screen_codec` = 뷰어가 보조 화면도 gsc1 로 받으면 gsc 후보의 자리와 단계(주 화면과 같은 규칙 — net 이 주 화면의 단계를 싣는다).
+    /// `screen_codec` = 뷰어가 보조 화면도 stc1 로 받으면 stc 후보의 자리와 단계(주 화면과 같은 규칙 — net 이 주 화면의 단계를 싣는다).
     fn start_view_capture(&mut self, view: u8, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: ScreenCodecPlan) {
         let ended = |net: &NetFrameWriter, why: &str| {
             agent_log!("view {view} on display {display_id} was not started: {why}");
@@ -337,7 +337,7 @@ impl SessionGuard {
     /// ponytail: 보조 화면을 닫아도 주 화면은 다음 재시작까지 나눈 몫으로 돈다(코어를 넘기지는 않는다). 보조 화면끼리도 다시 나누지 않는다 —
     /// 셋째 화면이 열리면 먼저 연 보조 화면은 옛 몫을 들고 있어 합이 세션 몫의 7/6 까지 간다. 주 화면이 `RESTARTING_SCREEN_GRACE` 넘게 멈춰
     /// 있는 동안(탭 숨김 · 일시정지) 다시 뜬 보조 화면은 혼자 몫을 쥐어, 주 화면이 돌아오면 합이 세션 몫의 1.5배까지 간다(8C/8T: 7 + 3).
-    /// H.264 안전망에서 gsc 로 돌아올 때 보조 화면이 열려 있으면 주 화면이 한 번 더 뜬다 — 주 화면이 먼저 뜰 때 보조 화면은 아직 H.264 라
+    /// H.264 안전망에서 stc 로 돌아올 때 보조 화면이 열려 있으면 주 화면이 한 번 더 뜬다 — 주 화면이 먼저 뜰 때 보조 화면은 아직 H.264 라
     /// 세지 않는다. 보조 화면 여럿이 느리다는 보고가 오면 보조 화면도 띄울 인자를 들고 있다가 같이 다시 띄운다.
     fn resplit_main_capture_threads(&mut self) {
         let Some(session) = &self.active else { return };
@@ -608,13 +608,13 @@ impl SessionGuard {
             .backend
             .capture_child_specs(display_id, rung, viewer_box, screen_codec.candidate != ScreenCodecCandidate::Absent)
             .into_iter()
-            // 스트림 프로필이 먼저다 — 단계의 크기 · 기둥 · 요청 창 보정이 그것까지 보고 정해진다. 프로필과 창 보정은 주 화면만이다(보조 화면은 늘 gsc1)
+            // 스트림 프로필이 먼저다 — 단계의 크기 · 기둥 · 요청 창 보정이 그것까지 보고 정해진다. 프로필과 창 보정은 주 화면만이다(보조 화면은 늘 stc1)
             .map(|spec| capture_spec_with_codec_profile(capture_spec_with_video_cursor(capture_spec_with_peak_boost(spec, rung, boost), cursor), codec_profile))
             .map(|spec| capture_spec_with_screen_profile(spec, screen_codec.profile, self.host_cpus, screens))
             .map(|spec| capture_spec_with_screen_window_extra(spec, screen_codec.profile))
             .collect();
         let candidates = screen_codec.candidate.place(candidates);
-        // ponytail: H.264 후보가 없는 호스트(Linux)에서 gsc 를 청하지 않은 캡쳐도 여기로 와 "디스플레이 없음"으로 보인다. gsc1 을 모르는
+        // ponytail: H.264 후보가 없는 호스트(Linux)에서 stc 를 청하지 않은 캡쳐도 여기로 와 "디스플레이 없음"으로 보인다. stc1 을 모르는
         // 뷰어는 net 이 `Hello` 에서 거절한다(`host_can_serve_viewer`) — 남는 것은 세션 도중 화면 코덱을 버린 세션(`screen_codec_unavailable`)뿐이다.
         if candidates.is_empty() {
             return Err(Some(RemoteHostNotice { kind: RemoteHostNoticeKind::NoDisplay, detail: None }));
@@ -785,20 +785,20 @@ impl SessionGuard {
     }
 }
 
-/// net 이 청한 gsc 실행 — 후보의 자리와 [화면] 단계(gsc 후보에만 걸린다).
+/// net 이 청한 stc 실행 — 후보의 자리와 [화면] 단계(stc 후보에만 걸린다).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScreenCodecPlan {
     candidate: ScreenCodecCandidate,
     profile: RemoteScreenProfile,
-    /// `CaptureStart.screen_codec_video` · `screen_codec_large_block` — 뷰어가 gsc2 · gsc3 을 알렸다. 주 화면만(`screen_codec_profile_for_step`).
+    /// `CaptureStart.screen_codec_video` · `screen_codec_large_block` — 뷰어가 stc2 · stc3 을 알렸다. 주 화면만(`screen_codec_profile_for_step`).
     viewer_accepts_video: bool,
     viewer_accepts_large_block: bool,
 }
 
-/// gsc 후보의 자리. 백엔드는 gsc 를 맨 앞에 둔다(`capture_child_specs`) — `Last` 는 그것을 H.264 후보들 뒤로 옮긴다.
+/// stc 후보의 자리. 백엔드는 stc 를 맨 앞에 둔다(`capture_child_specs`) — `Last` 는 그것을 H.264 후보들 뒤로 옮긴다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScreenCodecCandidate {
-    /// 뷰어가 gsc1 을 알리지 않았다(또는 이 호스트에서 gsc 가 안 떴다) — H.264 후보만.
+    /// 뷰어가 stc1 을 알리지 않았다(또는 이 호스트에서 stc 가 안 떴다) — H.264 후보만.
     Absent,
     First,
     /// [동영상 모드] — H.264 후보가 다 실패한 호스트에서도 화면이 이어진다.
@@ -823,8 +823,8 @@ impl ScreenCodecCandidate {
         candidates
     }
 
-    /// [동영상 모드]인데 H.264 후보가 없어 gsc 가 첫 후보다(Linux). H.264 후보가 다 실패해 gsc 로 내려간 Windows 와 같은 `EncoderFallback`
-    /// 알림을 보낸다 — 화면 코덱을 포기하고 [동영상 모드]로 온 뷰어는 이것으로 갈 곳이 없다는 것을 안다(모르면 버릴 gsc 장만 받아 화면이 멎는다).
+    /// [동영상 모드]인데 H.264 후보가 없어 stc 가 첫 후보다(Linux). H.264 후보가 다 실패해 stc 로 내려간 Windows 와 같은 `EncoderFallback`
+    /// 알림을 보낸다 — 화면 코덱을 포기하고 [동영상 모드]로 온 뷰어는 이것으로 갈 곳이 없다는 것을 안다(모르면 버릴 stc 장만 받아 화면이 멎는다).
     fn lands_on_screen_codec(self, candidates: &[crate::capture_supervisor::CaptureChildSpec]) -> bool {
         self == Self::Last && candidates.first().is_some_and(|spec| spec.encoder_name == crate::native_capture::NativeCaptureEncoder::ScreenCodec.name())
     }
@@ -1159,7 +1159,7 @@ mod tests {
         let missing_child = std::env::temp_dir().join("gpv-remote-agent-test-no-such-capture-child");
         let (mut guard, written) = fake_guard(&input_log, Some(missing_child));
         guard.on_net_message(session_start(RemotePermission::View, false));
-        // gsc 후보는 어느 OS 의 가짜 백엔드에도 있다(H.264 후보는 Windows 에만)
+        // stc 후보는 어느 OS 의 가짜 백엔드에도 있다(H.264 후보는 Windows 에만)
         guard.on_net_message(NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false });
         guard.on_capture_gave_up(41);
         assert_eq!(markers(&input_log), ["sessionStart"]);
@@ -1349,11 +1349,11 @@ mod tests {
         let box_ = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
         let view_start = |view, display_id| NetToAgentMessage::ViewCaptureStart { view, display_id, rung: 0, max_width: 3840, max_height: 2160, screen_codec: true, screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst };
         let main = |guard: &SessionGuard| guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screens));
-        // 그 몫으로 다시 띄우면 gsc 후보에 실릴 스레드
+        // 그 몫으로 다시 띄우면 stc 후보에 실릴 스레드
         let threads_for = |guard: &mut SessionGuard, screens| {
             let request = guard.capture_request_for_session(0, 0, false, true, box_, ScreenCodecPlan { candidate: ScreenCodecCandidate::First, profile: RemoteScreenProfile::TextFirst, viewer_accepts_video: false, viewer_accepts_large_block: false }, screens).unwrap();
-            let gsc = request.candidates.iter().find(|spec| spec.encoder_name == "gsc").unwrap();
-            crate::native_capture::parse_native_capture_args(&gsc.args[1..]).unwrap().threads
+            let stc = request.candidates.iter().find(|spec| spec.encoder_name == "stc").unwrap();
+            crate::native_capture::parse_native_capture_args(&stc.args[1..]).unwrap().threads
         };
 
         guard.on_net_message(session_start(RemotePermission::View, false));
@@ -1418,7 +1418,7 @@ mod tests {
         assert_eq!(guard.capture.start(CaptureRequest { program: None, candidates: Vec::new() }), 3, "the main supervisor was started three times");
     }
 
-    /// [화면] 단계는 gsc 후보의 인자(장 수 · 기둥 · 크기)가 되고 H.264 후보에는 걸리지 않는다. 도우미가 스스로 다시 띄울 때(보조 화면 몫 ·
+    /// [화면] 단계는 stc 후보의 인자(장 수 · 기둥 · 크기)가 되고 H.264 후보에는 걸리지 않는다. 도우미가 스스로 다시 띄울 때(보조 화면 몫 ·
     /// 모니터 구성)도 단계는 그대로 간다 — 잃으면 보조 화면을 연 순간 주 화면이 말없이 글자 우선으로 돌아간다.
     #[test]
     fn the_screen_profile_reaches_the_screen_codec_candidate_and_survives_restarts_by_the_agent() {
@@ -1440,12 +1440,12 @@ mod tests {
 
         guard.on_net_message(session_start(RemotePermission::View, false));
         // 가짜 화면 1280x720 은 동영상 두 단계의 예산 안이다 — 장 수 · 기둥만 바뀐다. 느린 회선만 432p 예산으로 줄인다(크기 표는 capture_args)
-        let test_pattern = "--capture --source test-pattern --encoder gsc --size 1280x720";
-        assert_eq!(lines(&mut guard, RemoteScreenProfile::TextFirst)[0], ("gsc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7")));
-        assert_eq!(lines(&mut guard, RemoteScreenProfile::SlowLink)[0], ("gsc", "--capture --source test-pattern --encoder gsc --size 768x432 --fps 20 --max-kbps 8000 --threads 7 --columns 2".to_string()));
+        let test_pattern = "--capture --source test-pattern --encoder stc --size 1280x720";
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::TextFirst)[0], ("stc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7")));
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::SlowLink)[0], ("stc", "--capture --source test-pattern --encoder stc --size 768x432 --fps 20 --max-kbps 8000 --threads 7 --columns 2".to_string()));
         // 동영상 두 단계는 주 화면에 요청 창 보정이 붙는다 — 캡쳐 자식이 청한 창보다 한 장 더 낸다
-        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSharp)[0], ("gsc", format!("{test_pattern} --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1")));
-        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[0], ("gsc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1")));
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSharp)[0], ("stc", format!("{test_pattern} --fps 30 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1")));
+        assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[0], ("stc", format!("{test_pattern} --fps 60 --max-kbps 8000 --threads 7 --columns 4 --window-extra 1")));
         #[cfg(windows)]
         assert_eq!(lines(&mut guard, RemoteScreenProfile::VideoSmooth)[1], ("h264_mf_sw", "--capture --source test-pattern --encoder mf-sw --size 1280x720 --fps 30 --max-kbps 4000".to_string()));
 
@@ -1477,7 +1477,7 @@ mod tests {
         assert_eq!(guard.active.as_ref().and_then(|session| session.capture).map(|capture| (capture.request_id, capture.screens)), Some((0, None)));
     }
 
-    /// 거꾸로 H.264 로 도는 보조 화면(보조 화면을 gsc1 로 못 받는 옛 뷰어)도 gsc 주 화면의 몫을 나누지 않는다 — 열어도 주 화면은 그대로다.
+    /// 거꾸로 H.264 로 도는 보조 화면(보조 화면을 stc1 로 못 받는 옛 뷰어)도 stc 주 화면의 몫을 나누지 않는다 — 열어도 주 화면은 그대로다.
     #[cfg(windows)]
     #[test]
     fn an_extra_view_led_by_h264_leaves_the_main_screen_codec_run_alone() {
@@ -1750,8 +1750,8 @@ mod encoder_candidate_tests {
         specs.iter().map(|spec| spec.encoder_name).collect()
     }
 
-    /// [동영상 모드](`screen_codec_last`): gsc 는 H.264 후보들 뒤의 마지막 후보다 — H.264 를 쓸 수 있으면 그것이 먼저고, H.264 후보가 없는
-    /// 호스트(Linux)에서도 gsc 가 남아 화면이 이어진다. 화면 코덱을 알리지 않은 뷰어(둘 다 false)에게는 H.264 후보뿐이다.
+    /// [동영상 모드](`screen_codec_last`): stc 는 H.264 후보들 뒤의 마지막 후보다 — H.264 를 쓸 수 있으면 그것이 먼저고, H.264 후보가 없는
+    /// 호스트(Linux)에서도 stc 가 남아 화면이 이어진다. 화면 코덱을 알리지 않은 뷰어(둘 다 false)에게는 H.264 후보뿐이다.
     #[test]
     fn video_mode_keeps_the_screen_codec_as_the_last_candidate() {
         assert_eq!(ScreenCodecCandidate::of_capture_start(false, true), ScreenCodecCandidate::Last);
@@ -1760,13 +1760,13 @@ mod encoder_candidate_tests {
         assert_eq!(ScreenCodecCandidate::of_capture_start(false, false), ScreenCodecCandidate::Absent);
 
         // Windows 의 꼴
-        let windows = || vec![spec("gsc"), spec("h264_mf_sw")];
-        assert_eq!(names(ScreenCodecCandidate::Last.place(windows())), ["h264_mf_sw", "gsc"]);
-        assert_eq!(names(ScreenCodecCandidate::First.place(windows())), ["gsc", "h264_mf_sw"]);
-        // Linux 의 꼴: H.264 후보가 없어 gsc 하나다
-        assert_eq!(names(ScreenCodecCandidate::Last.place(vec![spec("gsc")])), ["gsc"]);
-        // 그때만 [동영상 모드]가 곧바로 gsc 라고 알린다 — H.264 후보가 있으면 내려가는 것은 감독 루프가 알린다
-        assert!(ScreenCodecCandidate::Last.lands_on_screen_codec(&ScreenCodecCandidate::Last.place(vec![spec("gsc")])));
+        let windows = || vec![spec("stc"), spec("h264_mf_sw")];
+        assert_eq!(names(ScreenCodecCandidate::Last.place(windows())), ["h264_mf_sw", "stc"]);
+        assert_eq!(names(ScreenCodecCandidate::First.place(windows())), ["stc", "h264_mf_sw"]);
+        // Linux 의 꼴: H.264 후보가 없어 stc 하나다
+        assert_eq!(names(ScreenCodecCandidate::Last.place(vec![spec("stc")])), ["stc"]);
+        // 그때만 [동영상 모드]가 곧바로 stc 라고 알린다 — H.264 후보가 있으면 내려가는 것은 감독 루프가 알린다
+        assert!(ScreenCodecCandidate::Last.lands_on_screen_codec(&ScreenCodecCandidate::Last.place(vec![spec("stc")])));
         assert!(!ScreenCodecCandidate::Last.lands_on_screen_codec(&ScreenCodecCandidate::Last.place(windows())));
         assert!(!ScreenCodecCandidate::First.lands_on_screen_codec(&ScreenCodecCandidate::First.place(windows())));
         assert!(!ScreenCodecCandidate::Last.lands_on_screen_codec(&[]));
@@ -1781,14 +1781,14 @@ mod encoder_candidate_tests {
             let box_ = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
             let main = |backend: &mut DesktopBackend, place: ScreenCodecCandidate| names(place.place(backend.capture_child_specs(0, 0, box_, place != ScreenCodecCandidate::Absent)));
             #[cfg(windows)]
-            assert_eq!(main(&mut backend, ScreenCodecCandidate::Last), ["h264_mf_sw", "gsc"]);
+            assert_eq!(main(&mut backend, ScreenCodecCandidate::Last), ["h264_mf_sw", "stc"]);
             #[cfg(not(windows))]
-            assert_eq!(main(&mut backend, ScreenCodecCandidate::Last), ["gsc"]);
+            assert_eq!(main(&mut backend, ScreenCodecCandidate::Last), ["stc"]);
             // 보조 화면도 같은 규칙
             let DesktopBackend::Fake(fake) = &mut backend else { unreachable!() };
             fake.display_count = 2;
             let view = names(ScreenCodecCandidate::Last.place(backend.view_capture_child_specs(1, 0, box_, true)));
-            assert_eq!(view.last(), Some(&"gsc"));
+            assert_eq!(view.last(), Some(&"stc"));
         }
     }
 }

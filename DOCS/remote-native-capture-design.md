@@ -76,7 +76,7 @@ ffmpeg 를 떼면 따라오는 것:
 | 캡쳐 | DXGI Desktop Duplication(`IDXGIOutputDuplication`) — ffmpeg `ddagrab` 이 쓰던 그 API | 디스플레이 열거(`displays_windows.rs`)가 이미 어댑터 · 출력 번호를 안다. 변화가 있을 때만 프레임이 온다 |
 | 커서 | `GetFramePointerShape`(단색 · 컬러 · 마스크 컬러) + 위치 → **커서 사각형만** CPU 로 읽어 섞고 다시 올린다 | 셰이더를 쓰지 않는다(HLSL 컴파일 의존이 없다). 프레임당 64×64 안팎 |
 | 축소 · 회전 | D3D11 비디오 프로세서(`ID3D11VideoProcessor`) — BGRA → 내보낼 크기의 BGRA | 줄이거나 돌릴 것이 없으면 거치지 않는다. 비디오 프로세서가 없는 PC 는 CPU 가 줄인다(아래) |
-| CPU 로 읽기 | 스테이징 텍스처로 읽은 BGRA 를 화면 코덱(gsc) · H.264 인코더에 넘긴다 | 바뀐 곳만 읽는 길은 `DOCS/remote-screen-codec-design.md` §6.4 |
+| CPU 로 읽기 | 스테이징 텍스처로 읽은 BGRA 를 화면 코덱(stc) · H.264 인코더에 넘긴다 | 바뀐 곳만 읽는 길은 `DOCS/remote-screen-codec-design.md` §6.4 |
 | H.264 인코더 | **Microsoft H.264 소프트웨어 MFT**(`h264_mf_software_windows.rs`) — BGRA → I420 도 여기서 | OS 내장 · 받을 것 없음. Windows N/KN · Media Foundation 없는 Server 에는 없다 |
 
 **H.264 인코더 후보(2026-12-27 — OS 마다 많아야 하나, `capture_args.rs`)**
@@ -87,12 +87,12 @@ ffmpeg 를 떼면 따라오는 것:
 | macOS | `h264_videotoolbox` | `vt` |
 | Linux(X11 · Wayland) | 없음 | — |
 
-- H.264 후보는 H.264 안전망(뷰어의 gsc 디코드가 거듭 실패) · 옛 판 뷰어의 [동영상 모드] · 자체 화면 코덱(gsc) 자식이 실패했을 때만 쓴다 — 새 판 뷰어의 화면은 gsc 가 먼저다
-  (`DOCS/remote-screen-codec-design.md` §7). H.264 를 청할 때(`VideoMode.on`)도 뷰어가 gsc 를 알렸으면 H.264 후보 뒤에 gsc 가 마지막 후보로 붙는다
+- H.264 후보는 H.264 안전망(뷰어의 stc 디코드가 거듭 실패) · 옛 판 뷰어(v0.30.0 까지 — 화면 코덱의 이름이 달라 서로 모른다) · 자체 화면 코덱(stc) 자식이 실패했을 때만 쓴다 — 새 판 뷰어의 화면은 stc 가 먼저다
+  (`DOCS/remote-screen-codec-design.md` §7). H.264 를 청할 때(`VideoMode.on`)도 뷰어가 stc 를 알렸으면 H.264 후보 뒤에 stc 가 마지막 후보로 붙는다
   (`session_guard.rs` 의 `ScreenCodecCandidate::Last`) — H.264 후보가 없는 호스트(Linux · Windows N/KN)도 화면이 이어진다.
 - 둘 다 OS 것이라 권한 있는 프로세스(Windows 로그온 화면 · 권한 입력 중계, 맥 로그인 창)에서도 후보에 남는다.
 - 둘 다 2560×1440 상자 안 · 30fps(가장 낮은 단은 15fps)다.
-- **2026-12-27 Windows 의 하드웨어 H.264 MFT(`h264_mf` · `--encoder mf-hw`)를 걷어냈다.** 원격의 H.264 의존을 줄이는 길이다. 새 판끼리의 화면은 gsc 로
+- **2026-12-27 Windows 의 하드웨어 H.264 MFT(`h264_mf` · `--encoder mf-hw`)를 걷어냈다.** 원격의 H.264 의존을 줄이는 길이다. 새 판끼리의 화면은 stc 로
   가고 H.264 는 위의 경우에만 쓰이며, 그 자리에는 소프트웨어 MFT 하나로 넉넉하다 — 1080p 전체 화면 동영상(초당 30장짜리)을 4코어를 흉내 낸 조건에서도
   초당 30장으로 보냈다(`DOCS/remote-screen-codec-design.md` §7.1). 잃은 것: 그 경우의 60fps 와 2560×1440 을 넘는 크기, GPU 에 맡겨 아끼던 CPU.
   함께 지운 것: `h264_mf_windows.rs`, 캡쳐 루프의 GPU 경로(BGRA → NV12 텍스처 → MFT)와 그 정지 보정(`DxgiStillRefine`).
@@ -105,8 +105,8 @@ ffmpeg 를 떼면 따라오는 것:
   `[미실측]` 실제 Mac 의 화면 · 로그인 창(LaunchDaemon/Agent) 컨텍스트 · Intel Mac · 상한(`DataRateLimits`)이 실제 화면에서 지켜지는가.
   크기 · fps 를 더 올릴지는 잰 뒤에 정한다.
 - **Windows N · KN 판(Media Feature Pack 없음 — mfplat.dll 이 없다)**: 도우미는 `mfplat.dll` 을 지연 로드하고(`remote/bins/build.rs`) 소프트웨어 MFT 는
-  열기 전에 DLL 유무를 본다(`media_foundation_available`) — 없으면 종료 코드 24 로 끝난다. H.264 후보가 하나도 남지 않는다: 새 판 뷰어는 gsc 로
-  평소 데스크톱 · 잠금 화면 · UAC 창 · 로그온 화면을 다 받고, 옛 판 뷰어(gsc 를 모른다)는 화면을 받지 못한다. 해결은 그 PC 에 Media Feature
+  열기 전에 DLL 유무를 본다(`media_foundation_available`) — 없으면 종료 코드 24 로 끝난다. H.264 후보가 하나도 남지 않는다: 새 판 뷰어는 stc 로
+  평소 데스크톱 · 잠금 화면 · UAC 창 · 로그온 화면을 다 받고, 옛 판 뷰어(stc 를 모른다)는 화면을 받지 못한다. 해결은 그 PC 에 Media Feature
   Pack 을 까는 것이다(`DOCS/TROUBLESHOOTING.md` §22).
 
 **GPU 가 없는 PC**(가상 머신 · 기본 디스플레이 어댑터로 도는 서버): `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` 를 단 11.x 장치를 만들지 못한다
@@ -138,7 +138,7 @@ Microsoft 소프트웨어 H.264 MFT 는 처음엔 넣지 않았다(OpenH264 가 
 | 캡쳐 | XShm(`x11rb` 의 `shm` 피처 — 이미 쓰는 크레이트, 순수 Rust) — 모니터 사각형을 공유 메모리로 | ffmpeg `x11grab` 이 하던 일 |
 | 커서 | XFixes `GetCursorImage` → CPU 로 섞는다 | |
 | 변환 | 공용 BGRA → I420 | |
-| 인코더 | 자체 화면 코덱(gsc) — H.264 인코더는 없다(2026-12-20 OpenH264 제거, §3.1) | VAAPI 는 실기에서 잰 뒤(§13-Q43 그대로) |
+| 인코더 | 자체 화면 코덱(stc) — H.264 인코더는 없다(2026-12-20 OpenH264 제거, §3.1) | VAAPI 는 실기에서 잰 뒤(§13-Q43 그대로) |
 
 고정 fps 로 긁는 것은 지금과 같다. XDamage 로 "바뀐 때만"은 재서 넣는다(정지 화면의 CPU).
 
@@ -154,7 +154,7 @@ Microsoft 소프트웨어 H.264 MFT 는 처음엔 넣지 않았다(OpenH264 가 
 ```
 gitpervisor-remote-agent --capture
     --source   dxgi:<어댑터>:<출력> | x11:<x>,<y>,<w>x<h> | test-pattern
-    --encoder  mf-sw | vt | gsc
+    --encoder  mf-sw | vt | stc
     --size     <W>x<H>        # 내보낼 크기(짝수) — capture_frame_size 가 정한 값 그대로
     --fps      <n>            # 상한. 화면이 안 바뀌면 프레임을 내지 않는다
     --max-kbps <n>            # 단의 상한(8000 · 4000 · 1500). mf-sw 는 PeakConstrainedVBR + 버퍼 500ms

@@ -149,7 +149,7 @@ fn garbage_never_panics_the_decoder() {
         }
         // 풀리든 거절하든 좋다 — 패닉만 아니면 된다
         let _ = decoder.decode(&broken);
-        // 세 머리 모양(`GSC1` · 프로필 바이트가 붙은 `GSC2` · 크기에서 끝나는 `GSC3`)을 번갈아 망가뜨리고, 바이트를 더하거나 잘라 길이도 흔든다
+        // 세 머리 모양(`STC1` · 프로필 바이트가 붙은 `STC2` · 크기에서 끝나는 `STC3`)을 번갈아 망가뜨리고, 바이트를 더하거나 잘라 길이도 흔든다
         let mut broken_header = [&header, &video_header, &large_header][round as usize % 3].clone();
         let at = noise.next() as usize % broken_header.len();
         broken_header[at] ^= noise.next() as u8;
@@ -165,7 +165,7 @@ fn garbage_never_panics_the_decoder() {
         let _ = screen_stream_codec_name(&broken_header);
         let _ = screen_stream_size(&broken_header);
     }
-    for wrong in [&b""[..], b"GSC", b"GSC1", b"GSC1\0\0\x10\0", b"AVC1\x10\0\x10\0"] {
+    for wrong in [&b""[..], b"STC", b"STC1", b"STC1\0\0\x10\0", b"AVC1\x10\0\x10\0"] {
         assert!(screen_stream_size(wrong).is_err(), "{wrong:?}");
     }
 }
@@ -241,7 +241,7 @@ fn columns_round_trip_to_the_encoder_canvas_and_split_decoders_add_up_to_the_who
             }
             assert_eq!(rects, whole.changed_rects(), "{columns} columns frame {index}");
             assert!(rgba == whole_rgba, "{columns} columns frame {index}");
-            // 뷰어 Worker 가 RGBA 대신 캔버스에서 바로 옮기는 화소(gsc_decode_rects) — 바이트 순서만 다르고 같은 화소다
+            // 뷰어 Worker 가 RGBA 대신 캔버스에서 바로 옮기는 화소(stc_decode_rects) — 바이트 순서만 다르고 같은 화소다
             let mut from_canvas = Vec::new();
             for part in &parts {
                 let (left, stride, pixels) = part.column_canvas().expect("one column");
@@ -409,7 +409,7 @@ fn broken_column_lengths_counts_and_partial_resets_are_refused_without_panicking
     bad_headers.push(header[..8].to_vec());
     bad_headers.push([&header[..], &[0]].concat());
     // 폭 16 은 기둥 넷으로 못 나눈다
-    bad_headers.push([&b"GSC1\x10\0\x10\0"[..], &[4]].concat());
+    bad_headers.push([&b"STC1\x10\0\x10\0"[..], &[4]].concat());
     for bad in &bad_headers {
         assert!(ScreenDecoder::new(bad).is_err(), "{bad:?}");
     }
@@ -418,7 +418,7 @@ fn broken_column_lengths_counts_and_partial_resets_are_refused_without_panicking
     assert!(ScreenEncoder::new_with_columns(16, 16, 1, 2).is_err());
 }
 
-/// 프로필은 스트림 머리 하나에만 있다 — 화면 프로필은 gsc1 머리 그대로(`GSC1`, 코덱 인자 0바이트), 동영상 프로필은 `GSC2` + 프로필 바이트 1.
+/// 프로필은 스트림 머리 하나에만 있다 — 화면 프로필은 stc1 머리 그대로(`STC1`, 코덱 인자 0바이트), 동영상 프로필은 `STC2` + 프로필 바이트 1.
 /// 동영상 프로필은 변환층의 색 잔차가 반 해상도라 변환 MB 가 있는 장의 바이트 · 화소가 화면 프로필과 다르다 — 그 장들이 홀수 크기 · 기둥
 /// 하나 · 넷에서 인코더가 쥔 화면 그대로 풀리고, 스레드 수(1 · 3 · 8 · 16)와 무관하게 같은 바이트다. 720 폭 넷은 동영상 프로필의 경계가 화면 프로필과
 /// 다른 폭이다(128 · 192 · 192 · 208 — `screen_column_edges`).
@@ -428,9 +428,9 @@ fn the_profile_lives_in_the_stream_header_and_video_frames_decode_to_the_encoder
     let screen = ScreenEncoder::new_with_columns(width, height, 2, 4).unwrap();
     let video = ScreenEncoder::new_with_profile(width, height, 2, 4, ScreenCodecProfile::Video).unwrap();
     let (screen_header, video_header) = (screen.stream_header(), video.stream_header());
-    assert_eq!(screen_header, [&b"GSC1"[..], &(width as u16).to_le_bytes(), &(height as u16).to_le_bytes(), &[4]].concat());
+    assert_eq!(screen_header, [&b"STC1"[..], &(width as u16).to_le_bytes(), &(height as u16).to_le_bytes(), &[4]].concat());
     assert_eq!(ScreenEncoder::new_with_profile(width, height, 2, 4, ScreenCodecProfile::Screen).unwrap().stream_header(), screen_header);
-    assert_eq!(video_header, [&b"GSC2"[..], &screen_header[4..], &[1]].concat());
+    assert_eq!(video_header, [&b"STC2"[..], &screen_header[4..], &[1]].concat());
     assert_eq!((screen_stream_codec_name(&screen_header), screen_stream_codec_name(&video_header)), (Ok(SCREEN_CODEC_NAME), Ok(SCREEN_CODEC_VIDEO_NAME)));
     assert_eq!(screen_stream_size(&video_header), screen_stream_size(&screen_header));
     // 눈금 40 · 48 · 36 의 장에는 변환 MB 가 있다(눈금 24 · 8 인 `column_test_stream` 에는 없어 두 프로필이 같은 바이트다)
@@ -459,26 +459,26 @@ fn the_profile_lives_in_the_stream_header_and_video_frames_decode_to_the_encoder
     }
     assert!(differs, "the video profile codes some transform frame differently");
 
-    // 프로필 바이트는 정확히 하나 · 값 1 만. GSC1 머리에 붙은 바이트 · 다른 매직도 거절한다
+    // 프로필 바이트는 정확히 하나 · 값 1 만. STC1 머리에 붙은 바이트 · 다른 매직도 거절한다
     let fixed = &screen_header[4..];
-    let mut refused: Vec<Vec<u8>> = [0u8, 2, 255].iter().map(|&profile| [&b"GSC2"[..], fixed, &[profile]].concat()).collect();
-    refused.push([&b"GSC2"[..], fixed].concat());
-    refused.push([&b"GSC2"[..], fixed, &[1, 1]].concat());
-    refused.push([&b"GSC1"[..], fixed, &[1]].concat());
-    refused.push([&b"GSC4"[..], fixed, &[1]].concat());
+    let mut refused: Vec<Vec<u8>> = [0u8, 2, 255].iter().map(|&profile| [&b"STC2"[..], fixed, &[profile]].concat()).collect();
+    refused.push([&b"STC2"[..], fixed].concat());
+    refused.push([&b"STC2"[..], fixed, &[1, 1]].concat());
+    refused.push([&b"STC1"[..], fixed, &[1]].concat());
+    refused.push([&b"STC4"[..], fixed, &[1]].concat());
     for header in &refused {
         assert!(ScreenDecoder::new(header).is_err(), "{header:?}");
         assert!(screen_stream_codec_name(header).is_err(), "{header:?}");
     }
 }
 
-/// 큰 블록 프로필의 머리는 `GSC3` · 폭 · 높이뿐이고 기둥은 하나다. 홀수 크기 · 아주 작은 크기에서 부호기가 쥔 화면 그대로 풀리고 스레드 수와
+/// 큰 블록 프로필의 머리는 `STC3` · 폭 · 높이뿐이고 기둥은 하나다. 홀수 크기 · 아주 작은 크기에서 부호기가 쥔 화면 그대로 풀리고 스레드 수와
 /// 무관하게 같은 바이트다. 너무 큰 화면은 부호기 · 복호기 모두 거절한다.
 #[test]
 fn the_large_block_profile_has_a_bare_header_one_column_and_decodes_to_the_encoder_picture() {
     let large = |width, height, threads, columns| ScreenEncoder::new_with_profile(width, height, threads, columns, ScreenCodecProfile::LargeBlock);
     let header = large(520, 150, 2, 1).unwrap().stream_header();
-    assert_eq!(header, [&b"GSC3"[..], &520u16.to_le_bytes(), &150u16.to_le_bytes()].concat());
+    assert_eq!(header, [&b"STC3"[..], &520u16.to_le_bytes(), &150u16.to_le_bytes()].concat());
     assert_eq!(screen_stream_codec_name(&header), Ok(SCREEN_CODEC_LARGE_BLOCK_NAME));
     assert_eq!(screen_stream_size(&header), Ok(ScreenStreamSize { width: 520, height: 150 }));
     for refused in [[&header[..], &[1]].concat(), header[..7].to_vec()] {
@@ -486,7 +486,7 @@ fn the_large_block_profile_has_a_bare_header_one_column_and_decodes_to_the_encod
     }
     assert!(large(520, 150, 2, 2).is_err(), "one column only");
     assert!(ScreenDecoder::for_column(&header, 1).is_err());
-    assert!(large(8192, 8192, 1, 1).is_err() && ScreenDecoder::new(&[&b"GSC3"[..], &8192u16.to_le_bytes(), &8192u16.to_le_bytes()].concat()).is_err(), "too large");
+    assert!(large(8192, 8192, 1, 1).is_err() && ScreenDecoder::new(&[&b"STC3"[..], &8192u16.to_le_bytes(), &8192u16.to_le_bytes()].concat()).is_err(), "too large");
     for (width, height) in [(1, 1), (9, 7), (17, 33), (97, 61), (333, 190), (720, 70)] {
         let streams = [1, 3, 8].map(|threads| test_stream(&mut large(width, height, threads, 1).unwrap(), width, height, &[0, 40, 48, 40, 32, 36]));
         assert!(streams[1..].iter().all(|stream| stream.iter().map(|f| &f.1).eq(streams[0].iter().map(|f| &f.1))), "{width}x{height}: thread count");

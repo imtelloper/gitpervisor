@@ -22,9 +22,9 @@ const ARTIFACT = "gpv_screen_codec.wasm";
 // 스칼라 판은 기본 target 폴더에 — prod e2e 빌드처럼 CARGO_TARGET_DIR 을 준 회차는 그쪽에 굽는다.
 const DEFAULT_TARGET_DIR = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(REPO, "src-tauri", "target");
 const BUILDS = [
-  { out: "gsc-relaxed.wasm", targetDir: join(REPO, "src-tauri", "target", "wasm-relaxed-simd"), rustflags: "-C target-feature=+simd128,+relaxed-simd" },
-  { out: "gsc-simd.wasm", targetDir: join(REPO, "src-tauri", "target", "wasm-simd"), rustflags: "-C target-feature=+simd128" },
-  { out: "gsc-scalar.wasm", targetDir: DEFAULT_TARGET_DIR, rustflags: null },
+  { out: "stc-relaxed.wasm", targetDir: join(REPO, "src-tauri", "target", "wasm-relaxed-simd"), rustflags: "-C target-feature=+simd128,+relaxed-simd" },
+  { out: "stc-simd.wasm", targetDir: join(REPO, "src-tauri", "target", "wasm-simd"), rustflags: "-C target-feature=+simd128" },
+  { out: "stc-scalar.wasm", targetDir: DEFAULT_TARGET_DIR, rustflags: null },
 ];
 
 // cargo 는 기본 PATH 에 없을 수 있다(CLAUDE.md 「빌드」).

@@ -83,14 +83,15 @@ fn announce_session_ending(ctx: &HostConnectionContext) {
 }
 
 /// `Hello` 의 화면 코덱 능력 — (주 화면, 보조 화면). 보조 화면은 주 화면 코덱을 알렸고 `screen_codec_views` 도 실은 뷰어만이다 —
-/// v0.29.0 뷰어는 보조 화면의 화면 코덱 실행을 받으면 세션을 끊는다.
+/// 그 표시가 생기기 전의 뷰어는 보조 화면의 화면 코덱 실행을 받으면 세션을 끊었다. v0.29.0 · v0.30.0 뷰어는 옛 이름(gsc1 · gsc2)만 알려
+/// 화면 코덱을 모르는 뷰어와 같다.
 fn host_viewer_screen_codecs(screen_codecs: &[String], screen_codec_views: bool) -> (bool, bool) {
     let main = screen_codecs.iter().any(|name| name == SCREEN_CODEC_NAME);
     (main, main && screen_codec_views)
 }
 
-/// `Hello.screen_codecs` 에 그 프로필의 이름(gsc2 · gsc3)도 있다 — 그 이름을 모르는 뷰어(gsc2 는 v0.29.0 까지, gsc3 은 v0.30.0 까지)에게는 그
-/// 실행을 청하지도 넘기지도 않는다.
+/// `Hello.screen_codecs` 에 그 프로필의 이름(stc2 · stc3)도 있다 — 알리지 않은 뷰어에게는 그 실행을 청하지도 넘기지도
+/// 않는다.
 fn host_viewer_announced(screen_codecs: &[String], profile_name: &str) -> bool {
     screen_codecs.iter().any(|name| name == profile_name)
 }
@@ -117,7 +118,7 @@ struct HostViewerHello {
     screen_codec: bool,
     /// 보조 화면에도 화면 코덱을 청해도 된다(`host_viewer_screen_codecs`).
     screen_codec_views: bool,
-    /// `host_viewer_announced` — gsc2 · gsc3.
+    /// `host_viewer_announced` — stc2 · stc3.
     screen_codec_video: bool,
     screen_codec_large_block: bool,
     /// `Hello.video_mode` — 세션 도중에는 `VideoMode` 가 바꾼다.
@@ -448,7 +449,7 @@ struct HostVideoRelay {
     view_rung: Option<u8>,
     /// 뷰어가 `Hello.screen_codecs` 로 자체 화면 코덱을 알렸다.
     viewer_screen_codec: bool,
-    /// 뷰어가 동영상 프로필(gsc2) · 큰 블록 프로필(gsc3)의 이름도 알렸다(`host_viewer_announced`) — 주 화면만 켠다. 꺼져 있으면 그 이름의 실행은 버린다.
+    /// 뷰어가 동영상 프로필(stc2) · 큰 블록 프로필(stc3)의 이름도 알렸다(`host_viewer_announced`) — 주 화면만 켠다. 꺼져 있으면 그 이름의 실행은 버린다.
     viewer_screen_codec_video: bool,
     viewer_screen_codec_large_block: bool,
     /// 지금 화면 코덱 실행의 이름 — 그 실행의 스트림 머리에서 읽었다(`screen_stream_codec_name`).
@@ -469,9 +470,9 @@ struct HostVideoRelay {
     /// `CaptureStart` 부터는 [동영상 모드]여도 화면 코덱을 먼저 청하고, 토글은 다시 띄우지 않는다(어느 쪽이든 화면 코덱이다).
     /// ponytail: `screen_codec_unavailable` 와 같이 세션이 끝날 때까지다. H.264 가 일시적으로 실패한 것이면 다시 접속해야 H.264 로 돌아간다.
     h264_unavailable: bool,
-    /// 화면 코덱을 청했는데 도우미가 H.264 실행을 냈다(그 PC 에서 gsc 캡쳐가 안 뜬다 · 옛 도우미). 이 세션의 다음 `CaptureStart` 부터는
-    /// 청하지 않는다 — 다시 띄울 때마다 실패할 gsc 를 먼저 시도하지 않게.
-    /// ponytail: 세션이 끝날 때까지 H.264 다. 도우미가 일시적으로 실패한 것이면 다시 접속해야 gsc 로 돌아간다.
+    /// 화면 코덱을 청했는데 도우미가 H.264 실행을 냈다(그 PC 에서 stc 캡쳐가 안 뜬다 · 옛 도우미). 이 세션의 다음 `CaptureStart` 부터는
+    /// 청하지 않는다 — 다시 띄울 때마다 실패할 stc 를 먼저 시도하지 않게.
+    /// ponytail: 세션이 끝날 때까지 H.264 다. 도우미가 일시적으로 실패한 것이면 다시 접속해야 stc 로 돌아간다.
     screen_codec_unavailable: bool,
     /// 지금 실행이 화면 코덱 실행이다.
     run_is_screen: bool,
@@ -1694,18 +1695,19 @@ mod tests {
     #[test]
     fn only_a_viewer_that_announced_views_gets_the_screen_codec_on_extra_views() {
         use super::{host_viewer_screen_codecs, SCREEN_CODEC_NAME};
-        let gsc = [SCREEN_CODEC_NAME.to_string()];
-        // v0.29.0 뷰어: 주 화면만 — 보조 화면 gsc 실행을 받으면 그 뷰어는 세션을 끊는다
-        assert_eq!(host_viewer_screen_codecs(&gsc, false), (true, false));
+        let stc = [SCREEN_CODEC_NAME.to_string()];
+        // 보조 화면 표시를 싣지 않은 뷰어: 주 화면만
+        assert_eq!(host_viewer_screen_codecs(&stc, false), (true, false));
         assert_eq!(host_viewer_screen_codecs(&[], true), (false, false));
-        assert_eq!(host_viewer_screen_codecs(&["gsc9".to_string()], true), (false, false));
-        assert_eq!(host_viewer_screen_codecs(&gsc, true), (true, true));
-        // gsc2 · gsc3 은 따로 본다 — 그 이름을 모르는 옛 뷰어에게는 그 실행을 보내지 않고, 옛 호스트는 모르는 이름을 지나친다(위의 any)
+        // v0.30.0 뷰어가 알리는 옛 이름은 모르는 이름이다
+        assert_eq!(host_viewer_screen_codecs(&["gsc1".to_string(), "gsc2".to_string()], true), (false, false));
+        assert_eq!(host_viewer_screen_codecs(&stc, true), (true, true));
+        // stc2 · stc3 은 따로 본다 — 알리지 않은 뷰어에게는 그 실행을 보내지 않고, 모르는 이름은 지나친다(위의 any)
         use super::{host_viewer_announced, SCREEN_CODEC_LARGE_BLOCK_NAME, SCREEN_CODEC_VIDEO_NAME};
         let both = [SCREEN_CODEC_NAME.to_string(), SCREEN_CODEC_VIDEO_NAME.to_string()];
         assert_eq!(host_viewer_screen_codecs(&both, true), (true, true));
         assert!(host_viewer_announced(&both, SCREEN_CODEC_VIDEO_NAME));
-        assert!(!host_viewer_announced(&gsc, SCREEN_CODEC_VIDEO_NAME));
+        assert!(!host_viewer_announced(&stc, SCREEN_CODEC_VIDEO_NAME));
         assert!(!host_viewer_announced(&both, SCREEN_CODEC_LARGE_BLOCK_NAME));
     }
 
@@ -1713,12 +1715,12 @@ mod tests {
     fn a_viewer_is_served_when_it_knows_the_screen_codec_or_this_host_has_h264() {
         use super::{host_can_serve_viewer, host_viewer_screen_codecs, SCREEN_CODEC_NAME};
         let served = |screen_codecs: &[String], host_has_h264: bool| host_can_serve_viewer(host_viewer_screen_codecs(screen_codecs, false).0, host_has_h264);
-        // v0.28 뷰어(코덱 없음): H.264 가 있는 호스트만 섬긴다
-        assert!(served(&[], true));
-        assert!(!served(&[], false));
-        // v0.29 이상 뷰어: H.264 없이도 섬긴다 — 이름이 이 빌드의 것과 다르면 모르는 것과 같다
+        // 이 빌드의 이름을 모르는 뷰어(v0.28 은 알리는 것이 없고, v0.29 · v0.30 은 옛 이름뿐이다): H.264 가 있는 호스트만 섬긴다
+        for unknown in [vec![], vec!["gsc1".to_string()], vec!["gsc1".to_string(), "gsc2".to_string()]] {
+            assert!(served(&unknown, true), "{unknown:?}");
+            assert!(!served(&unknown, false), "{unknown:?}");
+        }
         assert!(served(&[SCREEN_CODEC_NAME.to_string()], false));
-        assert!(!served(&["gsc9".to_string()], false));
     }
 
     /// 청할 것의 표 — 단계는 화면 코덱을 먼저 청할 때만 실린다. 옛 뷰어의 [동영상 모드](`on`)는 지금처럼 H.264 먼저 · 화면 코덱은 꼬리다.
@@ -1726,7 +1728,7 @@ mod tests {
     fn host_capture_request_table() {
         use super::{host_capture_request as request, HostCaptureRequest as Want, RemoteScreenProfile as P};
         let want = |screen_codec, screen_codec_last, screen_profile| Want { screen_codec, screen_codec_last, screen_profile };
-        // (뷰어가 알림, 이 세션에서 gsc 가 안 뜸, H.264 가 다 실패함, 동영상 모드, 단계)
+        // (뷰어가 알림, 이 세션에서 stc 가 안 뜸, H.264 가 다 실패함, 동영상 모드, 단계)
         let table = [
             ((true, false, false, false, P::VideoSmooth), want(true, false, P::VideoSmooth)),
             ((true, false, false, false, P::Unknown), want(true, false, P::TextFirst)),
@@ -1734,7 +1736,7 @@ mod tests {
             ((true, false, false, true, P::VideoSharp), want(false, true, P::TextFirst)),
             // H.264 가 다 실패한 호스트 — 동영상 모드여도 화면 코덱이 먼저고 단계가 산다
             ((true, false, true, true, P::SlowLink), want(true, false, P::SlowLink)),
-            // 화면 코덱을 모르는 뷰어 · 이 세션에서 gsc 가 안 뜸 — 단계는 뜻이 없다
+            // 화면 코덱을 모르는 뷰어 · 이 세션에서 stc 가 안 뜸 — 단계는 뜻이 없다
             ((false, false, false, false, P::VideoSmooth), want(false, false, P::TextFirst)),
             ((true, true, false, false, P::VideoSmooth), want(false, false, P::TextFirst)),
             ((true, true, true, true, P::VideoSmooth), want(false, false, P::TextFirst)),

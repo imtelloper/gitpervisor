@@ -1,4 +1,4 @@
-//! `--capture --encoder gsc` 의 당김 루프(계약 §1 · 설계서 §5.2): 뷰어가 달라고 한 만큼만 장을 낸다. 시계로 밀어내지 않는다.
+//! `--capture --encoder stc` 의 당김 루프(계약 §1 · 설계서 §5.2): 뷰어가 달라고 한 만큼만 장을 낸다. 시계로 밀어내지 않는다.
 //!
 //! stdout 은 H.264 경로와 같은 FLV 틀이다(파일 머리 → 스트림 머리 태그 `ScreenConfig` → 커서 모양 · 장 태그 …) — 감독 루프 · net 의 실행
 //! 가르기가 그대로 산다. stdin 은 13바이트 고정 메시지 `[u8 종류][u32 LE drawn][u32 LE up_to][u32 LE viewer_ms]` 의 열이다(종류 1 = 요청, 2 = 초기화).
@@ -338,7 +338,7 @@ fn encode_screen_frame_within_limit(
     Ok((kind, quality))
 }
 
-/// BGRA 원본을 gsc 로 부호화해 FLV 로 낸다. `requests` 는 감독 루프가 쓰는 stdin 이다. 돌려주는 값이 종료 코드다.
+/// BGRA 원본을 stc 로 부호화해 FLV 로 낸다. `requests` 는 감독 루프가 쓰는 stdin 이다. 돌려주는 값이 종료 코드다.
 pub(crate) fn run_screen_codec_capture(source: &mut dyn CaptureBgraSource, request: &NativeCaptureArgs, requests: impl Read + Send + 'static, output: impl Write) -> i32 {
     #[cfg(feature = "remote-fault-injection")]
     let mut faults = crate::capture_fault_injection::ScreenCaptureFaults::new(crate::capture_fault_injection::capture_fault_from_env());
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn the_pull_loop_stops_after_the_free_frames_follows_requests_resets_and_ends_at_eof() {
-        // 홀수 크기 — gsc 는 4:2:0 이 아니다
+        // 홀수 크기 — stc 는 4:2:0 이 아니다
         let (width, height) = (37, 21);
         let (to_child, incoming) = mpsc::channel();
         let output = SharedOutput::default();

@@ -465,7 +465,7 @@ function ensurePdfjsAssets() {
 }
 
 /** 뷰어 창의 화면 코덱 WASM(`src/lib/screen-codec-wasm/`) — pdf.js 자산과 같은 이유로 predev 훅을 대신 부른다(vite 를 직접 띄우므로).
- *  스크립트가 크레이트 소스보다 새것이면 건너뛴다. 없으면 74 의 원격 화면이 gsc1 로 그려지지 않는다. prod 모드는 빌드의 prebuild 가 굽는다. */
+ *  스크립트가 크레이트 소스보다 새것이면 건너뛴다. 없으면 74 의 원격 화면이 stc1 로 그려지지 않는다. prod 모드는 빌드의 prebuild 가 굽는다. */
 function ensureScreenCodecWasm() {
   const r = spawnSync(process.execPath, [join(REPO, "scripts", "build-screen-codec-wasm.mjs")], {
     cwd: REPO,

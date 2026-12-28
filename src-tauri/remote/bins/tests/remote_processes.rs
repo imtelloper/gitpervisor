@@ -46,7 +46,7 @@ const PEER_NAME: &str = "process-test";
 const CAPTURE_CHILD_PID_LOG: &str = "capture child spawned pid=";
 /// GUI 가 싣는 값(`VIEWER_MAX_WIDTH_DEFAULT` × `VIEWER_MAX_HEIGHT_DEFAULT`).
 const VIEWER_BOX_DEFAULT: (u32, u32) = (VIEWER_MAX_WIDTH_DEFAULT, VIEWER_MAX_HEIGHT_DEFAULT);
-/// 가짜 도우미는 그 OS 의 실제 호스트를 본뜬다 — H.264 후보(소프트웨어 MFT)는 Windows 에만 있고, 그 밖에서는 뷰어가 화면 코덱(gsc)으로 청한다.
+/// 가짜 도우미는 그 OS 의 실제 호스트를 본뜬다 — H.264 후보(소프트웨어 MFT)는 Windows 에만 있고, 그 밖에서는 뷰어가 화면 코덱(stc)으로 청한다.
 const FAKE_HOST_HAS_H264: bool = cfg!(windows);
 
 /// 시나리오마다 릴레이 · net 둘 · 도우미 · 캡쳐 자식이 뜬다. 겹쳐 돌리면 느린 회차에서 기한 단언이 서로를 깨뜨린다.

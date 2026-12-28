@@ -256,8 +256,8 @@ impl DesktopBackend {
 
     /// 그 디스플레이를 그 품질 단으로, 뷰어 상자 안으로 잡는 캡쳐 자식의 인코더 후보를 시도 순서대로(§6.2). 비어 있으면 띄울 캡쳐가 없다.
     /// 이 호출부터 포인터 좌표는 그 디스플레이 안의 자리로 읽힌다 — 뷰어가 보는 화면과 포인터가 가는 화면이 같아야 한다.
-    /// `screen_codec` = 뷰어가 gsc1 을 풀 수 있다(`CaptureStart.screen_codec`) — gsc 후보를 맨 앞에 둔다.
-    // 품질 단은 H.264 후보가 있는 백엔드(Windows · macOS · Windows 의 가짜)만 쓴다 — Linux 의 후보는 gsc 뿐이다.
+    /// `screen_codec` = 뷰어가 stc1 을 풀 수 있다(`CaptureStart.screen_codec`) — stc 후보를 맨 앞에 둔다.
+    // 품질 단은 H.264 후보가 있는 백엔드(Windows · macOS · Windows 의 가짜)만 쓴다 — Linux 의 후보는 stc 뿐이다.
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
     pub(crate) fn capture_child_specs(&mut self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         match self {
@@ -285,7 +285,7 @@ impl DesktopBackend {
 
     /// 보조 화면(모니터를 새 창으로)의 인코더 후보 — `capture_child_specs` 와 달리 주 화면의 캡쳐 대상 · 포인터 기준을 건드리지 않는다.
     /// 번호는 마지막으로 알린 목록의 것이다. 비어 있으면 그 모니터를 따로 잡을 수 없다(Wayland 는 포털이 고른 하나뿐).
-    /// `screen_codec` = 뷰어가 보조 화면도 gsc1 로 받는다(`ViewCaptureStart.screen_codec`) — 주 화면과 같이 gsc 후보를 맨 앞에 둔다. 당김은
+    /// `screen_codec` = 뷰어가 보조 화면도 stc1 로 받는다(`ViewCaptureStart.screen_codec`) — 주 화면과 같이 stc 후보를 맨 앞에 둔다. 당김은
     /// 화면 번호를 단 `ScreenRequest` 가 그 화면 감독의 자식 stdin 으로 간다(`SessionGuard::screen_capture_for_view`).
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_variables))]
     pub(crate) fn view_capture_child_specs(&self, display_id: u32, rung: u8, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
@@ -848,7 +848,7 @@ mod fake_tests {
 
     const DEFAULT_BOX: ViewerCaptureBox = ViewerCaptureBox { max_width: 3840, max_height: 2160 };
 
-    /// 가짜 모니터 둘(`GPV_REMOTE_FAKE_DISPLAY_COUNT=2`)이면 둘째 모니터를 보조 화면으로 열 수 있고, 뷰어가 보조 화면도 gsc1 로 받으면 gsc 가
+    /// 가짜 모니터 둘(`GPV_REMOTE_FAKE_DISPLAY_COUNT=2`)이면 둘째 모니터를 보조 화면으로 열 수 있고, 뷰어가 보조 화면도 stc1 로 받으면 stc 가
     /// 앞이다(주 화면과 같은 순서). 없는 번호는 후보가 없다.
     #[test]
     fn extra_view_candidates_lead_with_the_screen_codec_only_when_asked() {
@@ -865,11 +865,11 @@ mod fake_tests {
         assert_eq!(displays.iter().map(|display| (display.id, display.primary)).collect::<Vec<_>>(), [(0, true), (1, false)]);
         // H.264 후보는 Windows 의 가짜에만 있다(소프트웨어 MFT — 그 OS 의 호스트를 본뜬다)
         let h264: &[&str] = if cfg!(windows) { &["h264_mf_sw"] } else { &[] };
-        assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, true)), [&["gsc"][..], h264].concat());
+        assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, true)), [&["stc"][..], h264].concat());
         assert_eq!(names(backend.view_capture_child_specs(1, 0, DEFAULT_BOX, false)), h264);
         assert!(backend.view_capture_child_specs(2, 0, DEFAULT_BOX, true).is_empty());
         // 주 화면과 같은 후보다
-        assert_eq!(names(backend.capture_child_specs(0, 0, DEFAULT_BOX, true)), [&["gsc"][..], h264].concat());
+        assert_eq!(names(backend.capture_child_specs(0, 0, DEFAULT_BOX, true)), [&["stc"][..], h264].concat());
     }
 }
 
@@ -904,10 +904,10 @@ mod windows_tests {
         assert_eq!(names_and_source(9), names_and_source(1));
         assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX, false).is_empty());
         assert!(windows_capture_child_specs(&[], 0, 0, DEFAULT_BOX, true).is_empty());
-        // 뷰어가 gsc1 을 풀 수 있으면 gsc 가 맨 앞이고, 그 뒤는 H.264 후보 그대로다(gsc 가 실패하면 내려간다)
+        // 뷰어가 stc1 을 풀 수 있으면 stc 가 맨 앞이고, 그 뒤는 H.264 후보 그대로다(stc 가 실패하면 내려간다)
         let with_screen_codec: Vec<_> = windows_capture_child_specs(&outputs, 2, 1, DEFAULT_BOX, true).into_iter().map(|spec| (spec.encoder_name, spec.args.join(" "))).collect();
         let without: Vec<_> = windows_capture_child_specs(&outputs, 2, 1, DEFAULT_BOX, false).into_iter().map(|spec| (spec.encoder_name, spec.args.join(" "))).collect();
-        assert_eq!(with_screen_codec[0], ("gsc", "--capture --source dxgi:1:1 --encoder gsc --size 1920x1080 --fps 60 --max-kbps 8000".to_string()));
+        assert_eq!(with_screen_codec[0], ("stc", "--capture --source dxgi:1:1 --encoder stc --size 1920x1080 --fps 60 --max-kbps 8000".to_string()));
         assert_eq!(with_screen_codec[1..], without);
     }
 

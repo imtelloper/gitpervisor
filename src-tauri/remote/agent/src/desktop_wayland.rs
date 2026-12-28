@@ -253,7 +253,7 @@ impl WaylandDesktop {
         self.input = WaylandInputInjector::not_connected();
     }
 
-    /// 후보는 그 디스플레이의 PipeWire 스트림을 gsc 로 잡는 하나다(뷰어가 gsc1 을 풀 수 있을 때 — Linux 에는 H.264 인코더가 없다). 없는 번호는
+    /// 후보는 그 디스플레이의 PipeWire 스트림을 stc 로 잡는 하나다(뷰어가 stc1 을 풀 수 있을 때 — Linux 에는 H.264 인코더가 없다). 없는 번호는
     /// 주 모니터로 간다(X11 과 같다). 포인터도 이 스트림을 가리킨다. 세션이 없거나 닫혔으면 빈 목록.
     pub(crate) fn capture_child_specs(&mut self, display_id: u32, viewer_box: ViewerCaptureBox, screen_codec: bool) -> Vec<CaptureChildSpec> {
         let stream = display_output_for_id(&self.streams, display_id).copied();

@@ -1006,7 +1006,7 @@ mod tests {
         ];
         let messages = vec![
             NetToAgentMessage::SessionStart { label: "desk\u{202e}\r\n".into(), permission: RemotePermission::Control, unattended: false },
-            // 가짜 호스트의 H.264 후보는 Windows 에만 있다 — 그 밖에서 gsc 를 청하지 않으면 띄울 후보가 없어 NoDisplay 가 끼어든다
+            // 가짜 호스트의 H.264 후보는 Windows 에만 있다 — 그 밖에서 stc 를 청하지 않으면 띄울 후보가 없어 NoDisplay 가 끼어든다
             NetToAgentMessage::CaptureStart { display_id: 0, rung: 0, max_width: 3840, max_height: 2160, boost: false, cursor: true, screen_codec: !cfg!(windows), screen_codec_last: false, screen_profile: RemoteScreenProfile::TextFirst, screen_codec_video: false, screen_codec_large_block: false },
             NetToAgentMessage::Inject { events: Redacted::new(events) },
             NetToAgentMessage::SessionEnd { reason: RemoteSessionEndReason::ViewerLeft },
@@ -1025,7 +1025,7 @@ mod tests {
                 WrittenNetFrame::Message(AgentToNetMessage::CaptureExited { code: None }),
                 WrittenNetFrame::Message(AgentToNetMessage::Notice(RemoteHostNotice {
                     kind: RemoteHostNoticeKind::CaptureGaveUp,
-                    detail: Some(format!("{} did not start", if cfg!(windows) { "h264_mf_sw" } else { "gsc" })),
+                    detail: Some(format!("{} did not start", if cfg!(windows) { "h264_mf_sw" } else { "stc" })),
                 })),
                 WrittenNetFrame::Message(AgentToNetMessage::SessionEnded { locked: false, reason: RemoteSessionEndReason::ViewerLeft }),
             ]

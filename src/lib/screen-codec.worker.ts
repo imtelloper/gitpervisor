@@ -1,4 +1,4 @@
-// 원격 뷰어 창의 자체 화면 코덱(gsc1) 디코더 Worker — 부르는 쪽은 screen-codec-client.ts.
+// 원격 뷰어 창의 자체 화면 코덱(stc1) 디코더 Worker — 부르는 쪽은 screen-codec-client.ts.
 //
 // **WASM 은 이 Worker 안에서만 올린다.** 릴리스의 문서 CSP 에는 'wasm-unsafe-eval' 이 없어 메인 스레드 · blob: · inline Worker 의 WASM
 // 컴파일은 거절된다 — 같은 출처 파일로 만든 전용 Worker 만 자기 응답 헤더로 정책을 만들어 그 CSP 를 물려받지 않는다(Tauri 는 CSP 를 HTML
@@ -43,24 +43,24 @@ export type ScreenCodecWorkerResponse =
 
 interface ScreenCodecExports {
   memory: WebAssembly.Memory;
-  gsc_bytes_alloc(len: number): number;
-  gsc_bytes_free(pointer: number, len: number): void;
-  gsc_decoder_open(header: number, len: number, column: number): number;
-  gsc_decoder_close(handle: number): void;
-  gsc_decode(handle: number, frame: number, len: number): number;
-  gsc_decode_rects(handle: number, frame: number, len: number): number;
-  gsc_width(handle: number): number;
-  gsc_height(handle: number): number;
-  gsc_rects_pointer(handle: number): number;
-  gsc_rects_count(handle: number): number;
-  gsc_rgba_pointer(handle: number): number;
-  gsc_rgba_len(handle: number): number;
-  gsc_canvas_pointer(handle: number): number;
-  gsc_canvas_len(handle: number): number;
-  gsc_canvas_left(handle: number): number;
-  gsc_canvas_stride(handle: number): number;
-  gsc_error_pointer(handle: number): number;
-  gsc_error_len(handle: number): number;
+  stc_bytes_alloc(len: number): number;
+  stc_bytes_free(pointer: number, len: number): void;
+  stc_decoder_open(header: number, len: number, column: number): number;
+  stc_decoder_close(handle: number): void;
+  stc_decode(handle: number, frame: number, len: number): number;
+  stc_decode_rects(handle: number, frame: number, len: number): number;
+  stc_width(handle: number): number;
+  stc_height(handle: number): number;
+  stc_rects_pointer(handle: number): number;
+  stc_rects_count(handle: number): number;
+  stc_rgba_pointer(handle: number): number;
+  stc_rgba_len(handle: number): number;
+  stc_canvas_pointer(handle: number): number;
+  stc_canvas_len(handle: number): number;
+  stc_canvas_left(handle: number): number;
+  stc_canvas_stride(handle: number): number;
+  stc_error_pointer(handle: number): number;
+  stc_error_len(handle: number): number;
 }
 
 // 이 프로젝트의 tsconfig 는 DOM lib 만 쓴다 — Worker 전역 타입 대신 Window 와 겹치는 모양만 써서 lib 를 늘리지 않는다. 런타임은 DedicatedWorkerGlobalScope 다.
@@ -85,8 +85,8 @@ async function fetchScreenCodecWasm(url: URL): Promise<ArrayBuffer> {
 // instantiateStreaming 을 쓰지 않는다 — 자산 응답의 MIME 이 application/wasm 이 아닌 웹뷰(서빙 경로)에서 그것만 거절된다.
 async function loadScreenCodec(scalar: boolean): Promise<{ exports: ScreenCodecExports; simd: boolean }> {
   let bytes: ArrayBuffer | null = null;
-  // 빠른 판부터 — relaxed-simd 는 Chromium(WebView2)에 있고 WebKit 에는 없을 수 있다. gsc3 을 푸는 시간이 그 판에서 4분의 1쯤 짧다.
-  const simdBuilds = scalar ? [] : [new URL("./screen-codec-wasm/gsc-relaxed.wasm", import.meta.url), new URL("./screen-codec-wasm/gsc-simd.wasm", import.meta.url)];
+  // 빠른 판부터 — relaxed-simd 는 Chromium(WebView2)에 있고 WebKit 에는 없을 수 있다. stc3 을 푸는 시간이 그 판에서 4분의 1쯤 짧다.
+  const simdBuilds = scalar ? [] : [new URL("./screen-codec-wasm/stc-relaxed.wasm", import.meta.url), new URL("./screen-codec-wasm/stc-simd.wasm", import.meta.url)];
   for (const url of simdBuilds) {
     const simdBytes = await fetchScreenCodecWasm(url);
     if (!WebAssembly.validate(simdBytes)) continue;
@@ -94,26 +94,26 @@ async function loadScreenCodec(scalar: boolean): Promise<{ exports: ScreenCodecE
     break;
   }
   const simd = bytes !== null;
-  bytes ??= await fetchScreenCodecWasm(new URL("./screen-codec-wasm/gsc-scalar.wasm", import.meta.url));
+  bytes ??= await fetchScreenCodecWasm(new URL("./screen-codec-wasm/stc-scalar.wasm", import.meta.url));
   const { instance } = await WebAssembly.instantiate(bytes, {});
   return { exports: instance.exports as unknown as ScreenCodecExports, simd };
 }
 
 function screenCodecError(exports: ScreenCodecExports, handle: number): string {
-  const len = exports.gsc_error_len(handle);
-  return screenCodecText.decode(new Uint8Array(exports.memory.buffer, exports.gsc_error_pointer(handle), len)) || "decode failed without a reason";
+  const len = exports.stc_error_len(handle);
+  return screenCodecText.decode(new Uint8Array(exports.memory.buffer, exports.stc_error_pointer(handle), len)) || "decode failed without a reason";
 }
 
 /** `bytes` 를 WASM 메모리에 놓고 `use` 를 부른 뒤 놓는다. */
 function withScreenCodecBytes<T>(exports: ScreenCodecExports, bytes: ArrayBuffer, use: (pointer: number, len: number) => T): T {
   const len = bytes.byteLength;
   // 길이 0 도 할당자에 넘긴다 — Rust 의 빈 Box 는 0 이 아닌 매달린 주소라 그대로 돌려주면 된다.
-  const pointer = exports.gsc_bytes_alloc(len);
+  const pointer = exports.stc_bytes_alloc(len);
   try {
     new Uint8Array(exports.memory.buffer, pointer, len).set(new Uint8Array(bytes));
     return use(pointer, len);
   } finally {
-    exports.gsc_bytes_free(pointer, len);
+    exports.stc_bytes_free(pointer, len);
   }
 }
 
@@ -128,8 +128,8 @@ function takeScreenPixelBuffer(byteLength: number): ArrayBuffer {
  * 한 번에 옮긴다(동영상 장). 사각형이 캔버스 밖이면 null — WASM 의 결함이 남의 메모리를 넘기게 두지 않는다.
  */
 function copyScreenCanvasPixels(exports: ScreenCodecExports, handle: number, rects: Uint32Array): ArrayBuffer | null {
-  const [left, stride, pixels] = [exports.gsc_canvas_left(handle), exports.gsc_canvas_stride(handle), exports.gsc_canvas_len(handle)];
-  const canvas = new Uint8Array(exports.memory.buffer, exports.gsc_canvas_pointer(handle), pixels * 4);
+  const [left, stride, pixels] = [exports.stc_canvas_left(handle), exports.stc_canvas_stride(handle), exports.stc_canvas_len(handle)];
+  const canvas = new Uint8Array(exports.memory.buffer, exports.stc_canvas_pointer(handle), pixels * 4);
   let byteLength = 0;
   for (let i = 0; i < rects.length; i += 4) {
     const [x, y, w, h] = [rects[i], rects[i + 1], rects[i + 2], rects[i + 3]];
@@ -155,7 +155,7 @@ function copyScreenCanvasPixels(exports: ScreenCodecExports, handle: number, rec
 }
 
 function closeScreenDecoder(exports: ScreenCodecExports): void {
-  if (screenDecoder) exports.gsc_decoder_close(screenDecoder.handle);
+  if (screenDecoder) exports.stc_decoder_close(screenDecoder.handle);
   screenDecoder = null;
 }
 
@@ -169,14 +169,14 @@ function decodeScreenFrame(exports: ScreenCodecExports, request: Extract<ScreenC
   const started = performance.now();
   const bgrx = decoder.pixelOrder === "bgrx";
   const ok = withScreenCodecBytes(exports, request.bytes, (pointer, len) =>
-    bgrx ? exports.gsc_decode_rects(decoder.handle, pointer, len) : exports.gsc_decode(decoder.handle, pointer, len),
+    bgrx ? exports.stc_decode_rects(decoder.handle, pointer, len) : exports.stc_decode(decoder.handle, pointer, len),
   );
   if (ok !== 1) {
     replyToScreenCodecClient({ kind: "failed", runId: request.runId, column: decoder.column, seq: request.seq, error: screenCodecError(exports, decoder.handle) });
     return;
   }
   // 복사해서 넘긴다 — WASM 메모리의 뷰는 다음 호출에서 바뀌고, 메모리 자체는 넘길(transfer) 수 없다.
-  const rects = new Uint32Array(exports.memory.buffer, exports.gsc_rects_pointer(decoder.handle), exports.gsc_rects_count(decoder.handle) * 4).slice();
+  const rects = new Uint32Array(exports.memory.buffer, exports.stc_rects_pointer(decoder.handle), exports.stc_rects_count(decoder.handle) * 4).slice();
   let rgba: ArrayBuffer;
   if (bgrx) {
     const copied = copyScreenCanvasPixels(exports, decoder.handle, rects);
@@ -186,7 +186,7 @@ function decodeScreenFrame(exports: ScreenCodecExports, request: Extract<ScreenC
     }
     rgba = copied;
   } else {
-    const pixels = new Uint8Array(exports.memory.buffer, exports.gsc_rgba_pointer(decoder.handle), exports.gsc_rgba_len(decoder.handle));
+    const pixels = new Uint8Array(exports.memory.buffer, exports.stc_rgba_pointer(decoder.handle), exports.stc_rgba_len(decoder.handle));
     rgba = takeScreenPixelBuffer(pixels.byteLength);
     new Uint8Array(rgba).set(pixels);
   }
@@ -199,8 +199,8 @@ function decodeScreenFrame(exports: ScreenCodecExports, request: Extract<ScreenC
       tsMs: request.tsMs,
       rects,
       rgba,
-      width: exports.gsc_width(decoder.handle),
-      height: exports.gsc_height(decoder.handle),
+      width: exports.stc_width(decoder.handle),
+      height: exports.stc_height(decoder.handle),
       decodeMs: performance.now() - started,
     },
     [rects.buffer, rgba],
@@ -257,13 +257,13 @@ self.onmessage = (e: MessageEvent<ScreenCodecWorkerRequest>) => {
       }
       closeScreenDecoder(exports);
       const { runId, column } = request;
-      const handle = withScreenCodecBytes(exports, request.streamHeader, (pointer, len) => exports.gsc_decoder_open(pointer, len, column));
+      const handle = withScreenCodecBytes(exports, request.streamHeader, (pointer, len) => exports.stc_decoder_open(pointer, len, column));
       if (handle === 0) {
         replyToScreenCodecClient({ kind: "openFailed", runId, column, error: `run ${runId}: the stream header does not open a decoder for column ${column}` });
         return;
       }
       screenDecoder = { runId, column, handle, pixelOrder: request.pixelOrder };
-      replyToScreenCodecClient({ kind: "opened", runId, column, width: exports.gsc_width(handle), height: exports.gsc_height(handle), simd });
+      replyToScreenCodecClient({ kind: "opened", runId, column, width: exports.stc_width(handle), height: exports.stc_height(handle), simd });
     } catch (err) {
       // 디코더는 어떤 바이트에도 패닉하지 않게 짰다 — 그래도 멈췄으면 할당자 상태를 믿을 수 없으니 Worker 째 버린다.
       replyToScreenCodecClient({ kind: "broken", error: err instanceof Error ? `${err.name}: ${err.message}` : String(err), stage: "decode" });

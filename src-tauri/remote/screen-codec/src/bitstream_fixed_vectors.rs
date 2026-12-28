@@ -1,8 +1,11 @@
 //! 고정 벡터 — 작은 그림 몇 장의 비트열과 복원 화소를 해시로 박아 둔다. 비트열(또는 복원 화소)이 바뀌면 이 시험이 빨개진다.
 //!
-//! **값을 고치기 전에**: 비트열이 바뀌는 변경이면 그 프로필의 이름(`SCREEN_CODEC_NAME` · `SCREEN_CODEC_VIDEO_NAME` · `SCREEN_CODEC_LARGE_BLOCK_NAME`)을 새 이름으로 올려야 한다(gsc2 · gsc3 은 이미 다른 프로필의 것이다). 배포된 뷰어는 이름으로 디코더를 고르므로,
+//! **값을 고치기 전에**: 비트열이 바뀌는 변경이면 그 프로필의 이름(`SCREEN_CODEC_NAME` · `SCREEN_CODEC_VIDEO_NAME` · `SCREEN_CODEC_LARGE_BLOCK_NAME`)을 새 이름으로 올려야 한다(stc2 · stc3 은 이미 다른 프로필의 것이다). 배포된 뷰어는 이름으로 디코더를 고르므로,
 //! 이름은 그대로 두고 값만 고치면 옛 뷰어가 새 스트림을 틀리게 푼다. 같은 벡터가 x86_64(AVX2 · 스칼라) · aarch64 · wasm32 에서
 //! 같은 해시를 내야 한다 — 세 아키텍처가 같은 화소를 낸다는 근거가 이 표다.
+//!
+//! 장면 열 · 요약의 비트열 해시는 스트림 머리부터 센다 — 머리의 이름(매직)만 바꿔도 달라진다. 2026-12-28 에 GSC → STC 로 바꿀 때는 새 스트림에 옛 매직을
+//! 넣어 옛 값이 그대로 나오는 것을 본 뒤에 옮겨 적었다(바이트 합 · 화소 해시는 하나도 바뀌지 않았다).
 
 use crate::*;
 
@@ -94,8 +97,8 @@ fn fixed_vectors_keep_their_bitstream_and_pixels_on_every_architecture() {
     assert_fixed_vectors(ScreenCodecProfile::Screen, &FIXED_VECTOR_EXPECTED);
 }
 
-/// 동영상 프로필(색 잔차 반 해상도)의 같은 세 경우(첫 경우는 무손실 장뿐이라 화면 프로필과 같은 장이다) — gsc2 비트열의 닻이다(2026-12-23 얼림). 이 값이
-/// 바뀌면 gsc2 비트열이 바뀐 것이다 — 값을 고치지 말고 DOCS/remote-screen-codec-design.md §4.6 대로 이름을 올린다. 커널 벌(AVX2 · wasm simd128)이 스칼라와 같은 화소를 내는지도 이것으로 본다.
+/// 동영상 프로필(색 잔차 반 해상도)의 같은 세 경우(첫 경우는 무손실 장뿐이라 화면 프로필과 같은 장이다) — stc2 비트열의 닻이다(2026-12-23 얼림). 이 값이
+/// 바뀌면 stc2 비트열이 바뀐 것이다 — 값을 고치지 말고 DOCS/remote-screen-codec-design.md §4.6 대로 이름을 올린다. 커널 벌(AVX2 · wasm simd128)이 스칼라와 같은 화소를 내는지도 이것으로 본다.
 const VIDEO_FIXED_VECTOR_EXPECTED: [&[(usize, u64, u64)]; 3] = [
     &[(727, 0x2c758cb9bc11fad3, 0x3fb08d658e56fbf5), (253, 0x57d91ef24449aa9d, 0x02aebe0a68e68923), (131, 0x76ab1fc53c8d2050, 0x2d784b9160ecddff)],
     &[
@@ -118,7 +121,7 @@ fn video_profile_fixed_vectors_keep_their_bitstream_and_pixels_on_every_architec
     assert_fixed_vectors(ScreenCodecProfile::Video, &VIDEO_FIXED_VECTOR_EXPECTED);
 }
 
-/// 큰 블록 프로필(gsc3)의 같은 세 경우 — gsc3 비트열의 닻이다. 값이 바뀌면 gsc3 비트열이 바뀐 것이다(위와 같은 규칙).
+/// 큰 블록 프로필(stc3)의 같은 세 경우 — stc3 비트열의 닻이다. 값이 바뀌면 stc3 비트열이 바뀐 것이다(위와 같은 규칙).
 const LARGE_BLOCK_FIXED_VECTOR_EXPECTED: [&[(usize, u64, u64)]; 3] = [
     &[
         (783, 0xd61c0ea56f0ee51d, 0x2124d4eddb816087),
@@ -146,7 +149,7 @@ fn large_block_profile_fixed_vectors_keep_their_bitstream_and_pixels_on_every_ar
 }
 
 /// 동영상 프로필 · 기둥 넷 · 고르지 않은 폭 — 위 표는 모두 기둥 하나라 동영상 프로필의 기둥 경계 식을 보지 못한다. 720 폭이면 경계가
-/// 128 · 192 · 192 · 208 이다(화면 프로필은 128 · 128 · 128 · 336). 경계 식을 바꾸면 값이 바뀐다 — gsc2 비트열의 일부라(2026-12-23 얼림) 값이 바뀌면 §4.6 대로 이름을 올린다.
+/// 128 · 192 · 192 · 208 이다(화면 프로필은 128 · 128 · 128 · 336). 경계 식을 바꾸면 값이 바뀐다 — stc2 비트열의 일부라(2026-12-23 얼림) 값이 바뀌면 §4.6 대로 이름을 올린다.
 const VIDEO_COLUMNS_FIXED_VECTOR_CASE: (u32, u32, usize, &[u8]) = (720, 64, 4, &[0, 20, 40, 8]);
 const VIDEO_COLUMNS_FIXED_VECTOR_EXPECTED: &[(usize, u64, u64)] = &[
     (10245, 0x59f3a09e97bb7239, 0x4a87f5fdd513294f),
@@ -424,16 +427,16 @@ fn fixed_sequence_cases() -> Vec<SequenceCase> {
 
 /// 아래 표는 `cargo test fixed_sequences -- --nocapture` 가 찍는 값을 옮긴 것이다(머리 주석의 규칙을 먼저 읽을 것). (바이트 합, 비트열 해시, 화면 해시)
 const SEQUENCE_EXPECTED: [(usize, u64, u64); 10] = [
-    (30817, 0x3210559924f28052, 0x081ec901b3c84ff4),
-    (108994, 0x185744671eb5f3a6, 0xff19b6a6236d7547),
-    (966115, 0xa09b7de563a933ff, 0x22af46a1f659eb90),
-    (37235, 0xca983e690441e2f8, 0x850a5335660b5dd2),
-    (183109, 0xf0a9d0ec5a8f4d3a, 0x080cfab861e5af65),
-    (1366263, 0x5558cf3915da8692, 0x03aac9b27ce6e114),
-    (1793269, 0xd34bc02356d31d52, 0xd6a21a1616cc2b65),
-    (80345, 0xbf4dd6980126014a, 0x6c1b72307973401d),
-    (184344, 0x02bd43bfcb41aecf, 0xa404f6f0f8ecfc64),
-    (62254, 0x1cfa60d8af11b9a6, 0x742212c35f10ea4f),
+    (30817, 0xca10d6a8e55fdf3b, 0x081ec901b3c84ff4),
+    (108994, 0xdb067772871c0f31, 0xff19b6a6236d7547),
+    (966115, 0xb35e8647de6a143a, 0x22af46a1f659eb90),
+    (37235, 0xef108a0d26716ba1, 0x850a5335660b5dd2),
+    (183109, 0x61d717d275dd8b0b, 0x080cfab861e5af65),
+    (1366263, 0x5deadba9c6ab3ddd, 0x03aac9b27ce6e114),
+    (1793269, 0xb231882964d88291, 0xd6a21a1616cc2b65),
+    (80345, 0xef11431132dca989, 0x6c1b72307973401d),
+    (184344, 0xb8e54ac36b082bda, 0xa404f6f0f8ecfc64),
+    (62254, 0x0fa79f98189f1af3, 0x742212c35f10ea4f),
 ];
 
 #[test]
@@ -456,7 +459,7 @@ fn fixed_sequences_keep_their_bitstream_and_pixels_at_any_thread_count() {
     }
 }
 
-/// 위의 gsc3 열들이 큰 블록 문법의 표를 모두 지나는가 — 지나지 않는 표는 어느 아키텍처에서 어긋나도 위 시험이 모른다.
+/// 위의 stc3 열들이 큰 블록 문법의 표를 모두 지나는가 — 지나지 않는 표는 어느 아키텍처에서 어긋나도 위 시험이 모른다.
 #[test]
 fn large_block_sequences_reach_every_table_of_the_grammar() {
     use crate::large_block_syntax::LargeBlockModel;
@@ -522,8 +525,8 @@ fn random_sequences_summary(seed: u64, streams: usize, max_width: u32, max_heigh
     (total, fnv1a64(hashes))
 }
 
-const RANDOM_SEQUENCES_SHORT_EXPECTED: (usize, u64) = (750232, 0xdcf20704b99ceb45);
-const RANDOM_SEQUENCES_LONG_EXPECTED: (usize, u64) = (266868447, 0x6b2ae381917836c6);
+const RANDOM_SEQUENCES_SHORT_EXPECTED: (usize, u64) = (750232, 0xf5610668fc3d47ad);
+const RANDOM_SEQUENCES_LONG_EXPECTED: (usize, u64) = (266868447, 0x74fae8afb3be3eff);
 
 #[test]
 fn random_sequences_keep_their_summary() {
@@ -811,11 +814,12 @@ fn review_cases_summary(cases: Vec<ReviewCase>) -> u64 {
     fnv1a64(all)
 }
 
-// 기대값은 3ec7c67(origin/main 9c81ddc 코드 + 시험) 이 낸 값이다 — 2248273 도 같다.
+// 겨눈 열 · 무작위 열의 값은 61ab1ba(화소 아래 다듬기)에서 이미 달라졌는데 `#[ignore]` 라 그때 지나쳤다(2026-12-28 에 찾아 고쳤다) —
+// 부호기의 판단을 바꾸면 `--ignored` 까지 돌리고 여기도 옮겨 적는다.
 // 한 변이 8 이하인 화면에서 그림 견주기를 켜면(아래 채움 줄이 다음 블록 줄에 있다) 이 짧은 시험만 빨개진다 — 위의 고정 벡터 · 요약값은 못 잡았다.
-const REVIEW_TINY_EXPECTED: u64 = 0xbd1e_f4ef_ab05_2625;
-const REVIEW_TARGETED_EXPECTED: u64 = 0x6177_4616_2bf4_232d;
-const REVIEW_RANDOM_EXPECTED: u64 = 0x18f2_a524_4b2c_4885;
+const REVIEW_TINY_EXPECTED: u64 = 0xcecf_40d1_43e1_1555;
+const REVIEW_TARGETED_EXPECTED: u64 = 0xa762_2465_1a03_40a5;
+const REVIEW_RANDOM_EXPECTED: u64 = 0xe1fc_9732_1587_2605;
 
 #[test]
 fn small_screens_keep_their_review_summary() {

@@ -81,19 +81,21 @@ test("단계 이름은 넷이고, 모르는 값(더 새 판 · 망가진 저장�
   for (const raw of ["unknown", "videoUltra", "", null, undefined, 3]) assert.equal(parseRemoteScreenProfile(raw), "textFirst");
 });
 
-test("[화면] 고르기는 단계를 아는 원격 PC(와이어 minor 2 이상)에만 내놓는다", () => {
-  // v0.29.0 이하(0) · 판을 알리기 시작한 판(1)은 단계를 버린다 — 고르기를 보이면 골라도 아무 일이 없다
+test("[화면] 고르기는 단계가 듣는 원격 PC(와이어 minor 3 이상)에만 내놓는다", () => {
+  // v0.29.0 이하(0) · 판을 알리기 시작한 판(1)은 단계를 버리고, v0.30.0(2)은 화면 코덱의 이름이 달라 H.264 로 보낸다 — 고르기를 보이면 골라도
+  // 아무 일이 없다
   assert.equal(remoteScreenProfilesOffered(0), false);
   assert.equal(remoteScreenProfilesOffered(1), false);
-  assert.equal(remoteScreenProfilesOffered(2), true);
+  assert.equal(remoteScreenProfilesOffered(2), false);
+  assert.equal(remoteScreenProfilesOffered(3), true);
   assert.equal(remoteScreenProfilesOffered(7), true);
 });
 
 test("H.264 안전망 중에는 고를 수 있는 단계가 모두 지금 보이는 값과 달라 change 가 난다 · 옛 원격 PC 도 글자 우선으로 돌아올 수 있다", () => {
-  assert.deepEqual(remoteScreenProfileChoices(2, false), REMOTE_SCREEN_PROFILES);
-  assert.deepEqual(remoteScreenProfileChoices(2, true), REMOTE_SCREEN_PROFILES);
-  assert.equal(remoteScreenProfileChoices(1, false), null);
-  assert.deepEqual(remoteScreenProfileChoices(1, true), ["textFirst"]);
+  assert.deepEqual(remoteScreenProfileChoices(3, false), REMOTE_SCREEN_PROFILES);
+  assert.deepEqual(remoteScreenProfileChoices(3, true), REMOTE_SCREEN_PROFILES);
+  assert.equal(remoteScreenProfileChoices(2, false), null);
+  assert.deepEqual(remoteScreenProfileChoices(2, true), ["textFirst"]);
   assert.deepEqual(remoteScreenProfileChoices(0, true), ["textFirst"]);
   for (const profile of REMOTE_SCREEN_PROFILES) assert.notEqual(profile, REMOTE_SCREEN_PROFILE_H264_FALLBACK_VALUE);
 });

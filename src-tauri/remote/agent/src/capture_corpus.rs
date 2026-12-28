@@ -8,8 +8,8 @@
 //!   GPV_REMOTE_FAKE_CORPUS_FPS   장면의 장 속도(기본 30) — 화면이 1초에 몇 번 바뀌는가. 캡쳐가 더 자주 보면 그 사이는 "안 바뀜"이다.
 //!   GPV_REMOTE_FAKE_CORPUS_TILE  2 면 2×2 로 붙여 네 배 크기(1080p → 4K). 칸마다 장 번호를 1/4 바퀴씩 어긋내 네 칸이 서로 다르다.
 //!
-//!   GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE  주 화면 gsc 실행의 프로필 강제(`fake_forced_screen_codec_profile`). 없으면 [화면] 단계가 정한
-//!                                그대로, `screen` 이면 모든 단계를 gsc1 로, `video` · `large-block` 이면 뷰어가 gsc2 · gsc3 을 알렸을 때 선명 ·
+//!   GPV_REMOTE_FAKE_SCREEN_CODEC_PROFILE  주 화면 stc 실행의 프로필 강제(`fake_forced_screen_codec_profile`). 없으면 [화면] 단계가 정한
+//!                                그대로, `screen` 이면 모든 단계를 stc1 로, `video` · `large-block` 이면 뷰어가 stc2 · stc3 을 알렸을 때 선명 ·
 //!                                부드럽게 · 느린 회선을 그 프로필로 연다(얼리지 않은 단계를 다시 재려고). 그 밖의 값은 없는 것과 같다. 장면 파일과 따로 쓴다.
 //!
 //!   GPV_REMOTE_FAKE_SLOW_LINK    느린 회선 단계의 모양을 바꿔 잰다 — `<폭>x<높이>:<기둥 하한>:<요청 창 보정>`(예: 1280x720:4:1). 없거나 못 읽으면 단계 그대로다.
@@ -242,7 +242,7 @@ mod tests {
                 let chosen = crate::capture_args::screen_codec_profile_for_step(profile, video, large_block);
                 let forced = |switch| forced_screen_codec_profile(switch, chosen, profile, video, large_block);
                 // 없거나 모르는 값이면 단계가 고른 그대로
-                for switch in [None, Some(""), Some("Video"), Some("video "), Some("gsc2")] {
+                for switch in [None, Some(""), Some("Video"), Some("video "), Some("stc2")] {
                     assert_eq!(forced(switch), chosen, "{profile:?} {video} {large_block} {switch:?}");
                 }
                 assert_eq!(forced(Some("screen")), Screen, "{profile:?} {video} {large_block}");

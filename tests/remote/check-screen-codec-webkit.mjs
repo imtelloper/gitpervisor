@@ -1,4 +1,4 @@
-// 화면 코덱(gsc1 · gsc2 · gsc3) 뷰어 Worker 가 WebKit 에서 설치본 CSP 아래 WASM 을 올리고 네이티브와 같은 화소를 내는지 잰다.
+// 화면 코덱(stc1 · stc2 · stc3) 뷰어 Worker 가 WebKit 에서 설치본 CSP 아래 WASM 을 올리고 네이티브와 같은 화소를 내는지 잰다.
 //
 //   node tests/remote/check-screen-codec-webkit.mjs                          (macOS: safaridriver 를 띄워 Safari 로)
 //   node tests/remote/check-screen-codec-webkit.mjs --driver-url http://…    (이미 떠 있는 W3C WebDriver 로 — Linux 의 WebKitWebDriver 등)
@@ -14,7 +14,7 @@
 //   csp-wasm-unsafe-eval  prod-csp 의 script-src 에 'wasm-unsafe-eval' 을 더한 것      — 판정에 넣지 않고 찍기만(막힐 때 그 한 낱말로 풀리는지)
 //   csp-worker-none       prod-csp 의 worker-src 를 'none' 으로 바꾼 것                  — 전부 막혀야 한다(브라우저가 이 서버의 CSP 헤더를
 //                         실제로 따르고 이 검사가 막힌 것을 빨갛게 내는지 — 이것이 통과하면 위 세 줄의 "ok" 는 아무것도 말하지 않는다)
-// 조건마다 SIMD 판(Worker 가 고른 것 — relaxed SIMD 를 아는 웹뷰면 그 판) · 스칼라 판으로 고정 벡터(gsc1 · gsc2 · gsc3 세 경우씩)를 진짜 Worker 메시지로
+// 조건마다 SIMD 판(Worker 가 고른 것 — relaxed SIMD 를 아는 웹뷰면 그 판) · 스칼라 판으로 고정 벡터(stc1 · stc2 · stc3 세 경우씩)를 진짜 Worker 메시지로
 // 열고 풀어, 장마다 화면 전체의 화소 해시를 코덱 크레이트 표(bitstream_fixed_vectors.rs 의 FIXED_VECTOR_EXPECTED · VIDEO_… · LARGE_BLOCK_…)와 견준다.
 //
 // 못 재는 것:
@@ -41,7 +41,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const TAURI = join(ROOT, "src-tauri");
 const VECTORS_SOURCE = join(TAURI, "remote", "screen-codec", "src", "bitstream_fixed_vectors.rs");
 // 기존 검사(vectors.json)와 이름을 달리한다 — 두 검사가 같이 돌아도 서로의 파일을 덮지 않게
-const EXPORT_FILE = join(TAURI, "target", "gsc-fixed-vectors", "webkit-vectors.json");
+const EXPORT_FILE = join(TAURI, "target", "stc-fixed-vectors", "webkit-vectors.json");
 const WASM_DIR = join(ROOT, "src", "lib", "screen-codec-wasm");
 const WORKER_SOURCE = join(ROOT, "src", "lib", "screen-codec.worker.ts");
 const PAGE_TIMEOUT_MS = 60_000;
@@ -82,13 +82,13 @@ function exportFixedVectors() {
   mkdirSync(dirname(EXPORT_FILE), { recursive: true });
   execFileSync(cargo, ["test", "--manifest-path", join(TAURI, "Cargo.toml"), "-p", "gpv-remote-agent", "--lib", "export_screen_codec_fixed_vectors", "--", "--ignored"], {
     stdio: ["ignore", "ignore", "inherit"],
-    env: { ...process.env, GSC_VECTOR_EXPORT_FILE: EXPORT_FILE },
+    env: { ...process.env, STC_VECTOR_EXPORT_FILE: EXPORT_FILE },
   });
   const exported = JSON.parse(readFileSync(EXPORT_FILE, "utf8"));
   const sets = [
-    { set: "gsc1", cases: exported.cases, expected: readExpectedTable("FIXED_VECTOR_EXPECTED") },
-    { set: "gsc2", cases: exported.videoCases ?? [], expected: readExpectedTable("VIDEO_FIXED_VECTOR_EXPECTED") },
-    { set: "gsc3", cases: exported.largeBlockCases ?? [], expected: readExpectedTable("LARGE_BLOCK_FIXED_VECTOR_EXPECTED") },
+    { set: "stc1", cases: exported.cases, expected: readExpectedTable("FIXED_VECTOR_EXPECTED") },
+    { set: "stc2", cases: exported.videoCases ?? [], expected: readExpectedTable("VIDEO_FIXED_VECTOR_EXPECTED") },
+    { set: "stc3", cases: exported.largeBlockCases ?? [], expected: readExpectedTable("LARGE_BLOCK_FIXED_VECTOR_EXPECTED") },
   ];
   // 내보낸 장이 표의 장과 다르면 브라우저 탓으로 보이는 어긋남이 난다 — 브라우저 전에 막는다
   for (const { set, cases, expected } of sets) {
@@ -128,7 +128,7 @@ const CONDITIONS = [
 // ── 정적 사이트 ─────────────────────────────────────────────────────────────
 const PAGE_HTML = `<!doctype html>
 <meta charset="utf-8">
-<title>gsc webkit check</title>
+<title>stc webkit check</title>
 <script type="module" src="./page.js"></script>
 `;
 
@@ -145,7 +145,7 @@ document.addEventListener("securitypolicyviolation", (e) => result.violations.pu
 const finish = (status) => {
   if (result.status !== "running") return;
   result.status = status;
-  window.__gscWebkitResult = result;
+  window.__stcWebkitResult = result;
 };
 setTimeout(() => finish("timeout"), ${PAGE_TIMEOUT_MS});
 
@@ -192,7 +192,7 @@ function startWorker(label) {
 
 async function decodeCase(vector, scalar, label) {
   const header = hexBytes(vector.streamHeader);
-  // 큰 블록 프로필(GSC3)의 머리는 크기까지뿐이고 늘 기둥 하나다
+  // 큰 블록 프로필(STC3)의 머리는 크기까지뿐이고 늘 기둥 하나다
   const columns = header[8] ?? 1;
   const out = { width: vector.width, height: vector.height, columns, simd: null, hashes: [], error: null };
   const picture = new Uint32Array(vector.width * vector.height);
@@ -253,14 +253,14 @@ try {
 `;
 
 async function buildSite(sets) {
-  const site = mkdtempSync(join(tmpdir(), "gsc-webkit-"));
+  const site = mkdtempSync(join(tmpdir(), "stc-webkit-"));
   const { code: workerJs } = await transform(readFileSync(WORKER_SOURCE, "utf8"), { loader: "ts", format: "esm", sourcefile: "screen-codec.worker.ts" });
   writeFileSync(join(site, "index.html"), PAGE_HTML);
   writeFileSync(join(site, "page.js"), PAGE_JS);
   writeFileSync(join(site, "screen-codec.worker.js"), WORKER_PRELUDE + workerJs);
-  // Worker 가 `new URL("./screen-codec-wasm/gsc-*.wasm", import.meta.url)` 로 받는다 — 소스(src/lib)에서와 같은 상대 경로
+  // Worker 가 `new URL("./screen-codec-wasm/stc-*.wasm", import.meta.url)` 로 받는다 — 소스(src/lib)에서와 같은 상대 경로
   mkdirSync(join(site, "screen-codec-wasm"));
-  for (const file of ["gsc-relaxed.wasm", "gsc-simd.wasm", "gsc-scalar.wasm"]) writeFileSync(join(site, "screen-codec-wasm", file), readFileSync(join(WASM_DIR, file)));
+  for (const file of ["stc-relaxed.wasm", "stc-simd.wasm", "stc-scalar.wasm"]) writeFileSync(join(site, "screen-codec-wasm", file), readFileSync(join(WASM_DIR, file)));
   writeFileSync(join(site, "vectors.json"), JSON.stringify({ sets: sets.map(({ set, cases }) => ({ set, cases })) }));
   return site;
 }
@@ -271,9 +271,9 @@ const SITE_FILES = new Map([
   ["index.html", { file: "index.html", type: "text/html; charset=utf-8" }],
   ["page.js", { file: "page.js", type: "text/javascript; charset=utf-8" }],
   ["screen-codec.worker.js", { file: "screen-codec.worker.js", type: "text/javascript; charset=utf-8" }],
-  ["screen-codec-wasm/gsc-relaxed.wasm", { file: join("screen-codec-wasm", "gsc-relaxed.wasm"), type: "application/wasm" }],
-  ["screen-codec-wasm/gsc-simd.wasm", { file: join("screen-codec-wasm", "gsc-simd.wasm"), type: "application/wasm" }],
-  ["screen-codec-wasm/gsc-scalar.wasm", { file: join("screen-codec-wasm", "gsc-scalar.wasm"), type: "application/wasm" }],
+  ["screen-codec-wasm/stc-relaxed.wasm", { file: join("screen-codec-wasm", "stc-relaxed.wasm"), type: "application/wasm" }],
+  ["screen-codec-wasm/stc-simd.wasm", { file: join("screen-codec-wasm", "stc-simd.wasm"), type: "application/wasm" }],
+  ["screen-codec-wasm/stc-scalar.wasm", { file: join("screen-codec-wasm", "stc-scalar.wasm"), type: "application/wasm" }],
   ["vectors.json", { file: "vectors.json", type: "application/json" }],
 ]);
 
@@ -355,7 +355,7 @@ async function startSafariDriver() {
   throw new Error(`safaridriver on port ${port} was not ready within 20 s`);
 }
 
-/** 조건마다 페이지를 열고 `window.__gscWebkitResult` 가 생길 때까지 기다린다. */
+/** 조건마다 페이지를 열고 `window.__stcWebkitResult` 가 생길 때까지 기다린다. */
 async function runInBrowser(driverUrl, spawned, origin) {
   const session = await webdriver(driverUrl, "POST", "/session", { capabilities: { alwaysMatch: spawned ? { browserName: "safari" } : {} } });
   const browser = { name: session.capabilities?.browserName, version: session.capabilities?.browserVersion };
@@ -368,11 +368,11 @@ async function runInBrowser(driverUrl, spawned, origin) {
       const deadline = Date.now() + PAGE_TIMEOUT_MS + 30_000;
       let result = null;
       while (result === null && Date.now() < deadline) {
-        const value = await webdriver(driverUrl, "POST", `/session/${session.sessionId}/execute/sync`, { script: "return JSON.stringify(window.__gscWebkitResult ?? null);", args: [] });
+        const value = await webdriver(driverUrl, "POST", `/session/${session.sessionId}/execute/sync`, { script: "return JSON.stringify(window.__stcWebkitResult ?? null);", args: [] });
         result = JSON.parse(value);
         if (result === null) await new Promise((resolve) => setTimeout(resolve, 500));
       }
-      results.set(condition.name, result ?? { status: "no result (page never set window.__gscWebkitResult)", runs: [], workerEvents: [], violations: [] });
+      results.set(condition.name, result ?? { status: "no result (page never set window.__stcWebkitResult)", runs: [], workerEvents: [], violations: [] });
     }
   } finally {
     await webdriver(driverUrl, "DELETE", `/session/${session.sessionId}`).catch((error) => console.error(`  could not delete the WebDriver session: ${error.message}`));
@@ -382,12 +382,12 @@ async function runInBrowser(driverUrl, spawned, origin) {
 
 // ── 판정 · 표 ───────────────────────────────────────────────────────────────
 const CELLS = [
-  ["simd", "gsc1"],
-  ["simd", "gsc2"],
-  ["simd", "gsc3"],
-  ["scalar", "gsc1"],
-  ["scalar", "gsc2"],
-  ["scalar", "gsc3"],
+  ["simd", "stc1"],
+  ["simd", "stc2"],
+  ["simd", "stc3"],
+  ["scalar", "stc1"],
+  ["scalar", "stc2"],
+  ["scalar", "stc3"],
 ];
 
 /** 한 칸(판 · 프로필)의 판정과 어긋난 사유들. */
