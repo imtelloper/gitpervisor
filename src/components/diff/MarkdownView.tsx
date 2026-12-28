@@ -1,27 +1,55 @@
 import { Check, Copy } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import { useMessages } from "../../i18n/ui-language";
 import { copyText } from "../../lib/clipboard";
 import { useUi } from "../../stores/ui";
+import { MarkdownFileImage } from "./MarkdownFileImage";
 
-/** 트리에서 연 .md 파일을 GitHub 스타일로 렌더한다(GFM 표·체크박스 지원). */
-export default function MarkdownView({ content }: { content: string }) {
+/** 트리에서 연 .md 파일을 GitHub 스타일로 렌더한다(GFM 표·체크박스 지원).
+ *  file 은 이 본문이 든 파일이다 — 본문의 상대경로 이미지를 그 폴더 기준으로 읽는다. 파일이 아닌 본문(보고서)은 비운다. */
+export default function MarkdownView({
+  content,
+  file,
+}: {
+  content: string;
+  file?: { projectId: string; path: string };
+}) {
+  const projectId = file?.projectId;
+  const docPath = file?.path;
+  // 렌더마다 새 함수를 넘기면 React 가 다른 컴포넌트로 보고 이미지를 매번 다시 붙인다.
+  const components = useMemo<Components | undefined>(
+    () =>
+      projectId !== undefined && docPath !== undefined
+        ? {
+            img: ({ src, alt, title }) => (
+              <MarkdownFileImage
+                projectId={projectId}
+                docPath={docPath}
+                src={typeof src === "string" ? src : undefined}
+                alt={alt}
+                title={title}
+              />
+            ),
+          }
+        : undefined,
+    [projectId, docPath],
+  );
   return (
     <div className="relative h-full overflow-auto bg-base">
       {/* 렌더된 문서는 드래그로 통째 선택하기 번거로워 원문을 한 번에 집어가는 버튼을 둔다.
           스크롤되는 본문과 달리 컨테이너 기준 absolute라 긴 문서에서도 우측 상단에 남는다. */}
       <CopyAllButton content={content} />
-      <MarkdownBody content={content} />
+      <MarkdownBody content={content} components={components} />
     </div>
   );
 }
 
 /** 렌더 본문만 — 파일 뷰어(위)와 메모장 MD 모드가 같은 `.md-body` 스타일을 공유한다.
  *  className으로 껍데기별 여백 보정을 얹는다(메모장은 `.memo-md`).
- *  components 는 껍데기가 얹는 렌더 교체다(메모장의 이미지) — 아래 `a` 는 덮지 못한다. */
+ *  components 는 껍데기가 얹는 렌더 교체다(이미지) — 아래 `a` 는 덮지 못한다. */
 export function MarkdownBody({
   content,
   className,

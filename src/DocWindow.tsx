@@ -528,7 +528,7 @@ function MarkdownDoc({ projectId, path }: { projectId: string; path: string }) {
           </pre>
         ) : (
           <Suspense fallback={<Loading />}>
-            <MarkdownView content={content} />
+            <MarkdownView content={content} file={{ projectId, path }} />
           </Suspense>
         )}
       </div>

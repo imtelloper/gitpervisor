@@ -965,7 +965,7 @@ export default function DiffViewer({
             desc={msg.git.diff.tooLargeDesc}
           />
         ) : diff && isMarkdown && !mdRaw ? (
-          <MarkdownView content={diff.newContent ?? ""} />
+          <MarkdownView content={diff.newContent ?? ""} file={{ projectId, path }} />
         ) : diff && isFileView ? (
           <>
             {/* 바로보기 중에도 편집기는 숨기기만 한다 — 언마운트하면 저장 안 한 편집이 사라진다. */}
