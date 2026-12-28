@@ -1,9 +1,10 @@
 import { FileWarning } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
 import { errorMessage, ipc } from "../../lib/ipc";
 import { EmptyState } from "../common/EmptyState";
+import { usePreviewExternalLinks } from "../common/usePreviewExternalLinks";
 
 /**
  * HTML 바로보기 — 파일 트리의 "브라우저로 열기"와 같은 루프백 프리뷰(commands/preview.rs)를 이 자리 iframe 에 띄운다.
@@ -29,6 +30,8 @@ export function HtmlLiveView({
   const [url, setUrl] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [gen, setGen] = useState(0);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  usePreviewExternalLinks(iframeRef);
 
   useEffect(() => {
     let alive = true;
@@ -58,6 +61,7 @@ export function HtmlLiveView({
       {url && (
         <iframe
           key={gen}
+          ref={iframeRef}
           title={path}
           src={url}
           className="min-h-0 w-full flex-1 border-0 bg-white"

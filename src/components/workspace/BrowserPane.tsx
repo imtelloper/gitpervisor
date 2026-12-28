@@ -43,6 +43,7 @@ import {
 } from "../../stores/browser";
 import { useOccludesWebview, useWebviewBlocked } from "../../stores/occlusion";
 import { EmptyState } from "../common/EmptyState";
+import { usePreviewExternalLinks } from "../common/usePreviewExternalLinks";
 import { Favicon } from "./Favicon";
 
 /** 자동완성에 채워 넣는 모양 — scheme·www 를 뺀 주소(사람이 치는 모양). */
@@ -92,6 +93,8 @@ export function BrowserPane({
   const msg = useMessages();
   const viewportRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  usePreviewExternalLinks(iframeRef);
 
   const item: BrowserItem = useBrowsers((s) => s.items[id]) ?? {
     ...EMPTY_ITEM,
@@ -413,6 +416,7 @@ export function BrowserPane({
         ) : mode === "iframe" ? (
           <iframe
             key={iframeGen}
+            ref={iframeRef}
             title={item.title}
             src={url}
             className="h-full w-full border-0 bg-white"

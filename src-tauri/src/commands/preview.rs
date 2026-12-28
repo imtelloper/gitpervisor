@@ -456,6 +456,24 @@ fn resolve_request_path(base: &Path, path_part: &str) -> Option<PathBuf> {
     Some(resolved)
 }
 
+/// HTML 응답 끝에 붙이는 스크립트 — iframe 안에서 누른 외부 링크를 앱 창에 알린다(받는 쪽 `usePreviewExternalLinks.ts`).
+/// 앱은 출처가 다른 iframe 안의 클릭을 볼 수 없고, 샌드박스가 팝업을 막아 링크가 갈 곳이 없다.
+/// 맨 앞이 아니라 **끝**에 붙인다 — doctype 앞에 무엇이 오면 페이지가 호환 모드로 그려진다. 버블 끝(window)에서 듣는 것은
+/// 페이지가 직접 처리한 클릭(preventDefault)을 가로채지 않으려는 것이다.
+const LINK_BRIDGE: &str = r#"<script>(()=>{document.currentScript.remove();if(parent===window)return;const f=e=>{if(e.defaultPrevented||e.button>1)return;const a=e.composedPath().find(n=>n instanceof HTMLAnchorElement||n instanceof HTMLAreaElement);if(!a||!/^(https?|mailto):$/.test(a.protocol)||a.origin===location.origin)return;e.preventDefault();parent.postMessage({type:"gpv-preview-external-link",url:a.href},{targetOrigin:"*",includeUserActivation:true})};addEventListener("click",f);addEventListener("auxclick",f)})()</script>"#;
+
+/// 이 응답 끝에 붙일 것 — HTML 문서만. XHTML 은 루트 뒤에 무엇이 오면 XML 오류로 페이지가 통째로 안 뜨고,
+/// UTF-16 문서에 ASCII 를 붙이면 끝에 깨진 글자가 보인다. 읽은 위치는 처음으로 되돌려 둔다.
+fn link_bridge_for(file: &mut std::fs::File, ctype: &str) -> std::io::Result<&'static str> {
+    if !ctype.starts_with("text/html") {
+        return Ok("");
+    }
+    let mut bom = Vec::new();
+    Read::by_ref(file).take(2).read_to_end(&mut bom)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(if bom == [0xFF, 0xFE] || bom == [0xFE, 0xFF] { "" } else { LINK_BRIDGE })
+}
+
 /// 한 커넥션 처리 — 요청 라인/헤더를 읽고 base 안의 파일 하나를 응답한다. keep-alive 없음,
 /// Range는 단일 범위만(WKWebView 미디어 재생에 필요).
 fn handle_conn(
@@ -620,11 +638,14 @@ fn handle_conn(
         ),
         _ => ("200 OK", 0, len, String::new()),
     };
+    // 구간 요청에는 붙이지 않는다 — 그쪽은 파일의 바이트 위치가 계약이다.
+    let tail = if range_hdr.is_empty() { link_bridge_for(&mut file, ctype)? } else { "" };
 
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {body_len}\r\n{extra}\
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{extra}\
          {}Accept-Ranges: bytes\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
          Connection: close\r\n\r\n",
+        body_len + tail.len() as u64,
         csp_header(&resolved)
     );
     stream.write_all(header.as_bytes())?;
@@ -653,6 +674,10 @@ fn handle_conn(
         }
         stream.write_all(&buf[..n])?;
         remaining -= n as u64;
+    }
+    // 보내는 사이 파일이 짧아졌으면(remaining > 0) 붙이지 않는다 — 문서 중간에 끼어든다.
+    if remaining == 0 {
+        stream.write_all(tail.as_bytes())?;
     }
     Ok(())
 }
@@ -901,6 +926,31 @@ mod tests {
         let (head, _) = get(port, &format!("/.hls/{sid}/999.ts?t={token}"));
         assert!(head.starts_with("HTTP/1.1 404"), "헤더: {head}");
 
+        entry.alive.store(false, Ordering::Relaxed);
+    }
+
+    /// 외부 링크 스크립트는 HTML 끝에만 붙고 Content-Length 가 실제 본문과 맞는다 — 어긋나면 브라우저가 스크립트를 자르거나
+    /// 응답을 오류로 본다. 나머지 파일은 바이트 그대로여야 한다.
+    #[test]
+    fn link_bridge_is_appended_only_to_html_documents() {
+        let dir = tempfile::tempdir().expect("임시 폴더");
+        let base = dunce::canonicalize(dir.path()).expect("정규화");
+        let html = b"<!doctype html><p>\xea\xb0\x80</p></html>";
+        let utf16 = b"\xff\xfe<\0p\0>\0";
+        for (name, body) in [("a.html", &html[..]), ("a.xhtml", html), ("a.css", html), ("u16.html", utf16), ("empty.html", b"")] {
+            std::fs::write(base.join(name), body).expect("파일");
+        }
+        let entry = start_server(base, "tok".to_string()).expect("서버");
+        let served = |name: &str| {
+            let (head, body) = get(entry.port, &format!("/{name}?t=tok"));
+            assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())), "{name} 헤더: {head}");
+            body
+        };
+        assert_eq!(served("a.html"), [html, LINK_BRIDGE.as_bytes()].concat());
+        assert_eq!(served("empty.html"), LINK_BRIDGE.as_bytes());
+        assert_eq!(served("a.xhtml"), html);
+        assert_eq!(served("a.css"), html);
+        assert_eq!(served("u16.html"), utf16);
         entry.alive.store(false, Ordering::Relaxed);
     }
 
