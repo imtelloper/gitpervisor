@@ -79,7 +79,9 @@
 
 - **Claude**: `~/.claude/projects/<폴더>/<세션>.jsonl` 최상위만. 사람 프롬프트 판정은 `claude_sessions.rs` 의
   `human_prompt`·`clean_prompt` 를 그대로 쓴다(`isSidechain`·`isMeta`·`isCompactSummary` 제외, 태그 구간 제거).
-- **Codex**: `codex_sessions::list_rollouts` 중 `is_interactive_root` 인 것만 — 세션 기록 창과 같은 범위다.
+- **Codex**: `codex_sessions::list_all_rollouts` 중 `is_interactive_root` 인 것만 — 세션 기록 창과 같은 범위다.
+  Codex 는 한동안 안 쓴 기록을 `.jsonl.zst` 로 압축해 두므로 풀면서 읽는다(2026-12-29 — 그 전에는 이 기계의 대화 7개 가운데 1개만 보였다).
+  색인의 키는 `.zst` 를 뗀 경로이고 턴의 위치는 푼 뒤의 바이트라, 압축되거나 다시 풀려도 같은 대화로 이어진다.
   이 기계에선 163개 중 161개가 `codex exec`(이미지 생성)이라 빠진다.
 
 ### 3.2 한 턴에서 본문 둘을 만든다

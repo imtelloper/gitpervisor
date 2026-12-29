@@ -3056,6 +3056,7 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.59.0",
  "zip 2.4.2",
+ "zstd",
 ]
 
 [[package]]

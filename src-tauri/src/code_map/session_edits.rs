@@ -11,7 +11,7 @@ use memchr::memmem;
 use serde_json::Value;
 
 use crate::claude_sessions::line_kinds;
-use crate::codex_sessions::{for_each_line_capped_at, strip_verbatim};
+use crate::codex_sessions::{for_each_line_capped_at, open_rollout, strip_verbatim};
 
 /// 모으는 한 줄의 상한(turns.rs 와 같은 값). 넘는 줄은 Write 로 거대한 파일을 쓴 호출이거나 그림 · compact 줄이다 —
 /// 앞쪽은 놓치지만 메모리를 파일 크기만큼 잡지 않는다.
@@ -88,7 +88,7 @@ fn claude_edit_line(line: &[u8], seen_ids: &mut HashSet<String>, edits: &mut BTr
 /// apply_patch 의 경로는 세션 cwd 기준 상대경로로 오는 일이 많다(실측: `*** Update File: tools/x.py`) — `cwd` 로 붙인다.
 pub(crate) fn codex_session_edits(rollout: &Path, cwd: Option<&str>) -> std::io::Result<BTreeMap<String, u32>> {
     let mut edits = BTreeMap::new();
-    for_each_line_capped_at(std::fs::File::open(rollout)?, SESSION_LINE_MAX_BYTES, |_, line, _| {
+    for_each_line_capped_at(open_rollout(rollout, 0)?, SESSION_LINE_MAX_BYTES, |_, line, _| {
         if let Some(line) = line {
             for p in codex_patch_paths(line) {
                 let abs = match cwd {

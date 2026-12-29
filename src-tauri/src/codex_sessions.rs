@@ -8,8 +8,8 @@
 //! rollout 한 줄이 수백 MB 일 수 있어(world_state·compacted, 실측 파일 155MB) 첫 줄은 상한을 두고, 나머지는 끝에서부터만 읽는다.
 //! 세션 기록 대화상자(목록·상세)와 작업 리포트의 Codex 프롬프트도 여기서 읽는다 — 앞에서부터 읽을 때는 긴 줄을 모으지 않고 건너뛴다.
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,7 +86,7 @@ static LAST_LINE_CACHE: Mutex<BTreeMap<PathBuf, (u64, Option<i64>)>> = Mutex::ne
 
 fn raise_to_last_line(rollouts: &mut [Rollout]) {
     let mut cache = LAST_LINE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let grown: Vec<&Rollout> = rollouts.iter().filter(|r| cache.get(&r.path).is_none_or(|(size, _)| *size != r.size)).collect();
+    let grown: Vec<&Rollout> = rollouts.iter().filter(|r| !is_compressed(&r.path) && cache.get(&r.path).is_none_or(|(size, _)| *size != r.size)).collect();
     for (r, ms) in read_parallel(&grown, |r| last_line_ms(&r.path)) {
         cache.insert(r.path.clone(), (r.size, ms));
     }
@@ -95,10 +95,41 @@ fn raise_to_last_line(rollouts: &mut [Rollout]) {
     }
 }
 
-/// `sessions/YYYY/MM/DD/rollout-*-<uuid>.jsonl` 전부. 날짜 폴더로 자르지 않는다 — 이어서 연 옛 세션은 처음 만든 날짜 폴더에
-/// 계속 쌓인다. 심볼릭 링크는 따라가지 않는다(폴더 밖을 가리킬 수 있다).
-/// ponytail: 회차마다 전부 stat 한다(이 기계 132개) — 수천 개가 돼 느려지면 (경로, mtime) 캐시를 둔다.
+/// Codex 는 한동안 안 쓴 rollout 을 `.jsonl.zst` 로 바꿔 두고, 이어서 열면 스스로 찾아 푼다(codex 0.180, 2026-12-29 실측).
+fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "zst")
+}
+
+/// rollout 을 `offset`(압축을 푼 뒤의 바이트)부터 읽는다. 끝에서부터 읽는 길(`scan_lines_from_end`)은 압축된 파일에 쓸 수 없다.
+pub(crate) fn open_rollout(path: &Path, offset: u64) -> std::io::Result<Box<dyn Read>> {
+    let mut f = std::fs::File::open(path)?;
+    if !is_compressed(path) {
+        f.seek(SeekFrom::Start(offset))?;
+        return Ok(Box::new(f));
+    }
+    let mut rd = zstd::Decoder::new(f)?;
+    std::io::copy(&mut rd.by_ref().take(offset), &mut std::io::sink())?;
+    Ok(Box::new(rd))
+}
+
+/// 지금 쓰이고 있을 수 있는 rollout — 터미널에 뜬 Codex 와 짝지을 후보. 압축된 것은 넣지 않는다.
 pub(crate) fn list_rollouts(home: &Path) -> Vec<Rollout> {
+    scan_rollouts(home, false)
+}
+
+/// 압축된 것까지 — 지난 대화를 보여 주고 찾는 쪽(세션 기록 · 검색 · 작업 리포트)이 쓴다.
+pub(crate) fn list_all_rollouts(home: &Path) -> Vec<Rollout> {
+    let mut all = scan_rollouts(home, true);
+    // 압축하거나 푸는 중에는 둘 다 있을 수 있다 — 안 압축된 쪽만 남긴다.
+    let plain: HashSet<String> = all.iter().filter(|r| !is_compressed(&r.path)).map(|r| r.id.clone()).collect();
+    all.retain(|r| !is_compressed(&r.path) || !plain.contains(&r.id));
+    all
+}
+
+/// `sessions/YYYY/MM/DD/rollout-*-<uuid>.jsonl`(`compressed` 면 `.jsonl.zst` 도) 전부. 날짜 폴더로 자르지 않는다 — 이어서 연 옛 세션은
+/// 처음 만든 날짜 폴더에 계속 쌓인다. 심볼릭 링크는 따라가지 않는다(폴더 밖을 가리킬 수 있다).
+/// ponytail: 회차마다 전부 stat 한다(이 기계 132개) — 수천 개가 돼 느려지면 (경로, mtime) 캐시를 둔다.
+fn scan_rollouts(home: &Path, compressed: bool) -> Vec<Rollout> {
     let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
     let subdirs = |dir: &Path, n: usize| -> Vec<PathBuf> {
         match std::fs::read_dir(dir) {
@@ -120,6 +151,9 @@ pub(crate) fn list_rollouts(home: &Path) -> Vec<Rollout> {
         let Ok(rd) = std::fs::read_dir(&day) else { continue };
         for e in rd.flatten() {
             let Some(id) = e.file_name().to_str().and_then(rollout_id) else { continue };
+            if !compressed && is_compressed(&e.path()) {
+                continue;
+            }
             // 지우는 중이거나 링크면 건너뛴다 — 다음 회차에 다시 본다. `e.metadata()` 는 Windows 에서 폴더 항목에 적힌 크기라 남이 연 채
             // 덧붙이는 파일에서는 옛 값일 수 있다 — 파일을 열어 묻는다.
             let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
@@ -133,9 +167,9 @@ pub(crate) fn list_rollouts(home: &Path) -> Vec<Rollout> {
     out
 }
 
-/// `rollout-<시각>-<uuid>.jsonl` → uuid(소문자). 그 밖의 이름은 None.
+/// `rollout-<시각>-<uuid>.jsonl[.zst]` → uuid(소문자). 그 밖의 이름은 None.
 fn rollout_id(name: &str) -> Option<String> {
-    let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    let stem = name.strip_prefix("rollout-")?.trim_end_matches(".zst").strip_suffix(".jsonl")?;
     let id = stem.get(stem.len().checked_sub(36)?..)?;
     is_session_id(id).then(|| id.to_ascii_lowercase())
 }
@@ -145,7 +179,7 @@ pub(crate) fn find_rollout(home: &Path, id: &str) -> Option<Rollout> {
     if !is_session_id(id) {
         return None;
     }
-    list_rollouts(home).into_iter().find(|r| r.id.eq_ignore_ascii_case(id))
+    list_all_rollouts(home).into_iter().find(|r| r.id.eq_ignore_ascii_case(id))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,7 +229,7 @@ fn parse_meta(line: &str) -> Option<SessionMeta> {
 
 /// 첫 줄만, [`META_MAX_BYTES`] 까지.
 fn read_meta(path: &Path) -> Option<SessionMeta> {
-    let f = std::fs::File::open(path).ok()?;
+    let f = open_rollout(path, 0).ok()?;
     let mut line = Vec::new();
     BufReader::new(f.take(META_MAX_BYTES)).read_until(b'\n', &mut line).ok()?;
     parse_meta(std::str::from_utf8(&line).ok()?.trim_end())
@@ -886,7 +920,8 @@ fn read_history_session(path: &Path, id: &str, mtime_ms: i64, size: u64) -> std:
     let (mut messages, mut prompts) = (0u32, 0u32);
     let (mut first, mut last): (Option<HistoryMessage>, Option<HistoryMessage>) = (None, None);
     let (mut reply, mut model): (Option<String>, Option<String>) = (None, None);
-    for_each_line_capped(std::fs::File::open(path)?, HISTORY_MAX_LINE, |line| {
+    let mut last_at = None;
+    for_each_line_capped(open_rollout(path, 0)?, HISTORY_MAX_LINE, |line| {
         if std::mem::take(&mut first_line) {
             head = line.and_then(|l| history_head(l, id));
             return head.is_some();
@@ -894,6 +929,7 @@ fn read_history_session(path: &Path, id: &str, mtime_ms: i64, size: u64) -> std:
         let Some(line) = line else { return true };
         if let Some(m) = history_message(line) {
             messages += 1;
+            last_at = last_at.max(m.at_ms);
             match m.role {
                 AgentSessionRole::User => {
                     prompts += 1;
@@ -930,7 +966,8 @@ fn read_history_session(path: &Path, id: &str, mtime_ms: i64, size: u64) -> std:
         human_prompt_count: prompts,
         subagent_count: 0,
         started_at_ms: head.started_at_ms.or(first.at_ms),
-        updated_at_ms: mtime_ms,
+        // 압축된 파일은 만든 때에 멈춘 수정 시각을 물려받는다([`last_line_ms`]) — 마지막 말의 시각이 더 늦으면 그것이다.
+        updated_at_ms: last_at.map_or(mtime_ms, |at| mtime_ms.max(at)),
         size_bytes: size,
     }))
 }
@@ -975,7 +1012,7 @@ pub(crate) fn history_sessions(home: &Path) -> (Vec<AgentSession>, u32) {
 }
 
 fn history_sessions_in(home: &Path, cache: &mut BTreeMap<PathBuf, CachedHistory>) -> (Vec<AgentSession>, u32) {
-    let found = list_rollouts(home);
+    let found = list_all_rollouts(home);
     let mut stale: Vec<&Rollout> =
         found.iter().filter(|r| !cache.get(&r.path).is_some_and(|c| c.mtime_ms == r.mtime_ms && c.size == r.size)).collect();
     stale.sort_by_key(|r| std::cmp::Reverse(r.size));
@@ -1030,7 +1067,7 @@ pub(crate) fn history_detail_in(home: &Path, id: &str) -> Result<AgentSessionDet
     let (mut cwd, mut git_branch) = (None, None);
     let mut first: Option<HistoryMessage> = None;
     let mut first_line = true;
-    let file = std::fs::File::open(&r.path).map_err(read_err)?;
+    let file = open_rollout(&r.path, 0).map_err(read_err)?;
     for_each_line_capped(file.take(DETAIL_HEAD_BYTES), HISTORY_MAX_LINE, |line| {
         if std::mem::take(&mut first_line) {
             if let Some(h) = line.and_then(|l| history_head(l, id)) {
@@ -1048,8 +1085,7 @@ pub(crate) fn history_detail_in(home: &Path, id: &str) -> Result<AgentSessionDet
     let mut recent: Vec<AgentSessionMessage> = Vec::new();
     let mut has_user = false;
     let mut last_user: Option<AgentSessionMessage> = None;
-    let _: Option<()> = scan_lines_from_end_capped(&r.path, DETAIL_TAIL_BYTES, |l| {
-        let m = history_message(l.as_bytes())?;
+    let mut take_older = |m: HistoryMessage| -> Option<()> {
         let full = recent.len() >= DETAIL_RECENT_COUNT;
         if full && m.role == AgentSessionRole::Assistant {
             return None;
@@ -1062,7 +1098,19 @@ pub(crate) fn history_detail_in(home: &Path, id: &str) -> Result<AgentSessionDet
         has_user |= m.role == AgentSessionRole::User;
         recent.push(msg);
         (recent.len() >= DETAIL_RECENT_COUNT && has_user).then_some(())
-    });
+    };
+    if is_compressed(&r.path) {
+        // 뒤에서부터 못 읽는다 — 끝까지 풀며 글만 모은 뒤 거꾸로 넘긴다.
+        let mut all = Vec::new();
+        for_each_line_capped(open_rollout(&r.path, 0).map_err(read_err)?, HISTORY_MAX_LINE, |line| {
+            all.extend(line.and_then(history_message));
+            true
+        })
+        .map_err(read_err)?;
+        let _: Option<()> = all.into_iter().rev().find_map(take_older);
+    } else {
+        let _: Option<()> = scan_lines_from_end_capped(&r.path, DETAIL_TAIL_BYTES, |l| take_older(history_message(l.as_bytes())?));
+    }
     if let Some(u) = last_user {
         recent.pop();
         recent.push(u);
@@ -1124,7 +1172,7 @@ fn build_prompt_index(home: &Path, path: &Path) -> Vec<(String, i64, String)> {
             return Vec::new();
         }
     };
-    let rollouts: HashMap<String, PathBuf> = list_rollouts(home).into_iter().map(|r| (r.id, r.path)).collect();
+    let rollouts: HashMap<String, PathBuf> = list_all_rollouts(home).into_iter().map(|r| (r.id, r.path)).collect();
     let mut cwd_of: HashMap<String, Option<String>> = HashMap::new();
     let mut out = Vec::new();
     for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
@@ -1699,6 +1747,48 @@ mod tests {
             assert!(matches!(history_detail_in(home, missing).unwrap_err().code, ErrorCode::NotFound), "{missing}");
         }
         assert_eq!(history_rollout(home, U1).unwrap().id, U1);
+    }
+
+    /// `.jsonl` 을 Codex 가 하듯 `.jsonl.zst` 로 바꾼다.
+    fn compress(path: &Path) -> PathBuf {
+        let zst = path.with_extension("jsonl.zst");
+        std::fs::write(&zst, zstd::encode_all(std::fs::File::open(path).unwrap(), 3).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        zst
+    }
+
+    #[test]
+    fn codex_sessions_compressed_rollouts_show_in_history_but_never_match_a_live_tui() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut lines = vec![tui_meta(U1, r"F:\work"), item("UserMessage", "first", "2026-11-25T08:00:00.000Z")];
+        for i in 0..10 {
+            lines.push(format!(r#"{{"type":"compacted","payload":{{"x":"{}"}}}}"#, "z".repeat(1000)));
+            lines.push(item("AgentMessage", &format!("step {i}"), &format!("2026-11-25T09:0{i}:00.000Z")));
+        }
+        let plain = write_rollout(home, U1, &lines);
+        let list = || history_sessions_in(home, &mut BTreeMap::new()).0;
+        let (before, detail) = (list(), history_detail_in(home, U1).unwrap());
+        let zst = compress(&plain);
+        set_mtime(&zst, UNIX_EPOCH + std::time::Duration::from_secs(1)); // 만든 때에 멈춘 시각을 물려받은 파일
+
+        let after = list();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].updated_at_ms, parse_rfc3339_ms("2026-11-25T09:09:00.000Z").unwrap(), "마지막 말의 시각");
+        let same = |s: &AgentSession| AgentSession { updated_at_ms: 0, size_bytes: 0, ..s.clone() };
+        assert_eq!(same(&after[0]), same(&before[0]));
+        let d = history_detail_in(home, U1).unwrap();
+        assert_eq!((d.first_prompt, d.recent, d.cwd), (detail.first_prompt, detail.recent, detail.cwd), "압축 전과 같은 상세");
+        assert_eq!(history_rollout(home, U1).unwrap().path, zst);
+        let hist = home.join("history.jsonl");
+        std::fs::write(&hist, format!("{{\"session_id\":\"{U1}\",\"ts\":5,\"text\":\"first\"}}\n")).unwrap();
+        // `project_prompts` 는 전역 캐시를 한 칸만 쓴다 — 나란히 도는 캐시 시험을 밀어내지 않게 바로 만든다.
+        assert_eq!(build_prompt_index(home, &hist), [(cwd_key(r"F:\work"), 5, "first".to_string())], "작업 리포트에서도 빠지지 않는다");
+
+        assert!(list_rollouts(home).is_empty() && newest_rollout_for_cwd(home, r"F:\work").is_none(), "뜬 터미널의 후보는 아니다");
+        // 푸는 중이라 둘 다 있으면 안 압축된 쪽 하나만.
+        write_rollout(home, U1, &lines);
+        assert_eq!(list_all_rollouts(home).iter().map(|r| r.path.clone()).collect::<Vec<_>>(), [plain]);
     }
 
     /// 실제 `~/.codex` 로 기록 목록·상세를 잰다(읽기만 한다). 대화 내용은 비공개라 개수·시간만 찍는다.

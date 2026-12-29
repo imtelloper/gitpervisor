@@ -353,12 +353,13 @@ fn list_session_files(claude_projects_root: Option<&Path>, codex_home: Option<&P
         }
     }
     if let Some(home) = codex_home {
-        for r in codex_sessions::list_rollouts(home) {
+        for r in codex_sessions::list_all_rollouts(home) {
             let Some(meta) = codex_sessions::meta_cached(&r.path).filter(|m| m.interactive_root && m.id == r.id) else {
                 continue;
             };
             files.push(SessionFile {
-                key: r.path.to_string_lossy().into_owned(),
+                // Codex 가 나중에 `.zst` 로 압축해도 같은 대화다 — 이름이 바뀌었다고 두 번 색인하지 않는다.
+                key: r.path.to_string_lossy().trim_end_matches(".zst").to_string(),
                 path: r.path,
                 agent: SessionAgent::Codex,
                 session_id: r.id,
@@ -375,11 +376,13 @@ fn list_session_files(claude_projects_root: Option<&Path>, codex_home: Option<&P
 }
 
 fn read_session_turns(path: &Path, agent: SessionAgent, offset: u64, first_turn_no: u32) -> std::io::Result<Vec<SessionTurn>> {
-    let mut f = std::fs::File::open(path)?;
-    f.seek(SeekFrom::Start(offset))?;
     match agent {
-        SessionAgent::Claude => turns::claude_turns(f, offset, first_turn_no),
-        SessionAgent::Codex => turns::codex_turns(f, offset, first_turn_no),
+        SessionAgent::Claude => {
+            let mut f = std::fs::File::open(path)?;
+            f.seek(SeekFrom::Start(offset))?;
+            turns::claude_turns(f, offset, first_turn_no)
+        }
+        SessionAgent::Codex => turns::codex_turns(codex_sessions::open_rollout(path, offset)?, offset, first_turn_no),
     }
 }
 
@@ -964,6 +967,46 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert!(!back[0].source_missing);
         assert!(!index_db::indexed_session_files(&index.pool).await.unwrap()[&file_key(&file)].source_missing);
+    }
+
+    /// Codex 가 안 쓰는 대화를 `.zst` 로 압축해도 같은 대화다 — 두 번 들어가지도, "원본 없음"이 되지도 않고, 이어서 열면 이어 읽는다.
+    #[tokio::test]
+    async fn session_search_compressed_codex_rollout_stays_one_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = test_index(dir.path()).await;
+        let home = dir.path().join("codex");
+        let file = home.join("sessions/2026/12/01").join(format!("rollout-2026-12-01T00-00-00-{A}.jsonl"));
+        let item = |kind: &str, text: &str| {
+            json!({"timestamp": "2026-12-01T00:01:00.000Z", "type": "event_msg",
+                "payload": {"type": "item_completed", "item": {"type": kind, "content": [{"type": "text", "text": text}]}}})
+        };
+        let meta = json!({"timestamp": "2026-12-01T00:00:00.000Z", "type": "session_meta",
+            "payload": {"id": A, "cwd": "F:\\repo", "originator": "codex-tui", "source": "vscode", "thread_source": "user"}});
+        write_lines(&file, &[meta, item("UserMessage", "첫 firstword"), item("AgentMessage", "첫 답"), item("UserMessage", "둘째 secondword")], false);
+        let sync = || async {
+            if let Some(job) = begin_session_sync(&index, None, Some(&home)).await.unwrap() {
+                run_session_sync(&index, job).await.unwrap();
+            }
+            let hits = search(&index, "secondword").await;
+            assert_eq!(hits.iter().map(|h| (h.turn_no, h.source_missing)).collect::<Vec<_>>(), [(1, false)]);
+            turn_rows(&index).await.into_iter().map(|(_, no, text)| (no, text)).collect::<Vec<_>>()
+        };
+        let before = sync().await;
+        assert_eq!(before.len(), 2);
+
+        let all = read_session_turns(&file, SessionAgent::Codex, 0, 0).unwrap();
+        let body = std::fs::read(&file).unwrap();
+        let zst = file.with_extension("jsonl.zst");
+        std::fs::write(&zst, zstd::encode_all(&body[..], 3).unwrap()).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read_session_turns(&zst, SessionAgent::Codex, all[1].start_offset, 1).unwrap(), all[1..], "위치는 푼 뒤의 바이트");
+        assert_eq!(sync().await, before);
+        assert_eq!(index_db::session_index_counts(&index.pool).await.unwrap().1, 1, "파일 하나");
+
+        std::fs::write(&file, &body).unwrap();
+        std::fs::remove_file(&zst).unwrap();
+        write_lines(&file, &[item("AgentMessage", "둘째 답"), item("UserMessage", "셋째")], true);
+        assert_eq!(sync().await, [before[0].clone(), (1, "둘째 secondword\n둘째 답".into()), (2, "셋째\n".into())]);
     }
 
     fn file_key(path: &Path) -> String {
