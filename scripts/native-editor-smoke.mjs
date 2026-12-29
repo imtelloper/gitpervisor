@@ -337,6 +337,8 @@ async function recognizeKorean() {
     say(`find ${word}: ${answer}`);
     if (answer !== "1/1") throw new Error(`the recognized page has no ${word}: ${answer}`);
   }
+  await call("ui.open", { path: pictures[0] }); // 찾기 막대가 열린 문서에 있으면 다음 키가 그 글 상자로 간다
+  await sleep(1500);
 }
 
 /** 가져오기는 못 읽은 것이 있어도 성공하고 까닭만 errors 에 담는다(「AAC sound is not supported …」). 여기서는 그것도 실패다. */
