@@ -207,6 +207,10 @@ const png = join(work, "quadrants.png");
 writeFileSync(png, quadrantsPng(640, 480));
 const pictures = [png];
 if (process.platform === "darwin") {
+  // JPEG XL 은 운영체제(macOS 14 이상)가 푼다. 왼쪽 주황 · 오른쪽 보라 640×480 을 libjxl 로 만든 것이다(sips 는 쓰지 못한다).
+  const jxl = join(work, "two-colours.jxl");
+  writeFileSync(jxl, Buffer.from("/wr4PhAJCAIBAIQAAABABETAAjxABCwASxiLFQDUiBtj3Lh7gRAAAAmAJsABiN4AhEeAgc8HAIAFk1obANAEM75zhrtSPChkkwFDhPO0oQlmfOcMd6V4UMgmAwMQoLVlpXhQyCYDYxlSAjC+c4a7UjwoZJMBs0ckABCGbXznDHeleFDIJgMDEE4acCNsUMgmAw==", "base64"));
+  pictures.push(jxl);
   const heic = join(work, "quadrants.heic");
   execFileSync("sips", ["-s", "format", "heic", png, "--out", heic], { stdio: "inherit" });
   pictures.push(heic);
@@ -215,6 +219,7 @@ if (process.platform === "darwin") {
 // 파일 관리자에서 복사한 파일을 실제 키로 붙여 본다. 2026-12-27 까지 Figvisor 는 Windows · Linux 에서, Pdfvisor 는 키를 짧게 누르면 안 됐는데
 // 시험은 초록이었다 — 클립보드에 파일이 든 상태와 진짜 키 누름은 여기서만 만난다. Windows 는 쓰는 사람의 클립보드를 덮으므로 CI 에서만 한다.
 const WAYLAND = process.platform === "linux" && Boolean(process.env.WAYLAND_DISPLAY);
+const JPEG_XL = { orange: [240, 140, 20], violet: [120, 40, 200] };
 const COPIED = { magenta: [230, 20, 190], teal: [10, 190, 170] };
 
 function powershell(script) {
@@ -279,6 +284,16 @@ function pressPaste() {
   }
 }
 
+/** 갈무리에 그 색이 보여야 한다. 창의 색 공간에 따라 조금 달라진다(macOS). */
+function expectColours(what, colors, wantedByName) {
+  for (const [name, wanted] of Object.entries(wantedByName)) {
+    let pixels = 0;
+    for (const [color, count] of colors) if ([16, 8, 0].every((shift, i) => Math.abs(((color >> shift) & 255) - wanted[i]) < 45)) pixels += count;
+    say(`${what} ${name}: ${pixels} pixels`);
+    if (pixels < 300) throw new Error(`the ${what} ${name} picture is not on the screen`);
+  }
+}
+
 /** 그림 둘과 글 파일 하나를 복사해 붙이면 두 그림이 보여야 한다. */
 async function pasteCopiedFiles() {
   if (process.platform === "win32" && !process.env.CI) return;
@@ -294,14 +309,7 @@ async function pasteCopiedFiles() {
   await sleep(3000);
   if (editor === "figvisor") await call("ui.menu.invoke", { id: "view.zoomFit" });
   await sleep(1500);
-  const colors = await screenshot("pasted");
-  for (const [name, wanted] of Object.entries(COPIED)) {
-    let pixels = 0;
-    // 창의 색 공간에 따라 조금 달라진다(macOS)
-    for (const [color, count] of colors) if ([16, 8, 0].every((shift, i) => Math.abs(((color >> shift) & 255) - wanted[i]) < 45)) pixels += count;
-    say(`pasted ${name}: ${pixels} pixels`);
-    if (pixels < 300) throw new Error(`the copied ${name} picture is not on the screen after paste`);
-  }
+  expectColours("pasted", await screenshot("pasted"), COPIED);
 }
 
 /** 그 Mac 의 시스템 글꼴로 한글을 그린 그림을 열고, 운영체제의 글자 인식(Vision)이 읽은 낱말을 문서에서 찾는다. Windows · Linux 러너에는
@@ -356,7 +364,8 @@ const scenarios = {
     }
     await call("ui.menu.invoke", { id: "view.zoomFit" });
     await sleep(1500);
-    await screenshot("pictures");
+    const colors = await screenshot("pictures");
+    if (process.platform === "darwin") expectColours("JPEG XL", colors, JPEG_XL);
     await pasteCopiedFiles();
   },
   async filmvisor() {
@@ -393,7 +402,8 @@ const scenarios = {
     for (const path of pictures) {
       await call("ui.open", { path });
       await sleep(3000);
-      await screenshot(path.split(".").pop());
+      const colors = await screenshot(path.split(".").pop());
+      if (path.endsWith(".jxl")) expectColours("JPEG XL", colors, JPEG_XL);
     }
     await recognizeKorean();
     await pasteCopiedFiles();

@@ -1,0 +1,48 @@
+# Intel Mac 에서 함께 싣는 편집기 셋을 띄워 본다. universal 실행 파일의 x86_64 쪽은 여기서만 실제로 돈다(다른 macOS 러너는 Apple Silicon 이다).
+# 손으로만 돌린다 — macOS 러너가 모자라 푸시마다 돌리면 빌드가 밀린다. 실행 파일은 두 워크플로가 마지막으로 성공한 실행의 산출물이다(7일 보관).
+name: native-editors-intel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  launch:
+    strategy:
+      fail-fast: false
+      matrix:
+        editor: [figvisor, filmvisor, pdfvisor]
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Launch
+        env:
+          EDITOR_NAME: ${{ matrix.editor }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          WORKFLOW=native-editors.yml; [ "$EDITOR_NAME" = figvisor ] && WORKFLOW=figvisor.yml
+          RUN="$(gh run list --workflow "$WORKFLOW" --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          gh run download "$RUN" --name "$EDITOR_NAME-macos-latest" --dir bin
+          APP="bin/$EDITOR_NAME-universal-apple-darwin"
+          chmod +x "$APP"; uname -m; sw_vers; lipo -archs "$APP"
+          defaults write -g AppleLanguages -array ko; defaults write -g AppleLocale ko_KR
+          node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$APP" smoke
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.editor }}-screens-intel
+          path: smoke
+          if-no-files-found: ignore
+          retention-days: 7
