@@ -469,7 +469,8 @@ fn codex_tui_procs(table: &ProcTable) -> Vec<CodexProc> {
             // cwd 를 못 읽으면(권한) 스레드를 고를 근거가 없다 — 후보에서 뺀다.
             let cwd = codex_sessions::effective_cwd(&cwd?, argv.cd.as_deref());
             let info = table.get(pid)?;
-            Some(CodexProc { pid, info, start_ms: start_unix_ms(info.start), cwd, resume_id: argv.resume_id, start: argv.start })
+            let start = CodexStart { cwd: cwd.clone(), ..argv.start };
+            Some(CodexProc { pid, info, start_ms: start_unix_ms(info.start), cwd, resume_id: argv.resume_id, start })
         })
         .collect()
 }

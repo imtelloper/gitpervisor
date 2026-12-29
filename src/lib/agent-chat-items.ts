@@ -1,9 +1,10 @@
 // 채팅 항목 합치기 · 묶기(DOCS/agent-chat-view-design.md §5·§7) — 순수 함수.
 // 도구 호출과 결과는 따로 온다(결과는 보통 다음 조회에) — 짝은 여기서 짓는다.
 
+import { canAnswerInCard } from "./agent-chat-answer.ts";
 import type { AgentChatItem } from "./ipc.ts";
 
-type ItemOf<K extends AgentChatItem["kind"]> = Extract<AgentChatItem, { kind: K }>;
+export type ItemOf<K extends AgentChatItem["kind"]> = Extract<AgentChatItem, { kind: K }>;
 
 export interface ChatToolRun {
   call: ItemOf<"toolCall">;
@@ -15,6 +16,8 @@ export type ChatRow =
   | { kind: "prompt"; id: string; item: ItemOf<"userPrompt"> }
   | { kind: "reply"; id: string; item: ItemOf<"agentReply"> }
   | { kind: "tools"; id: string; runs: ChatToolRun[] }
+  /** 사람에게 물은 것 — 도구 묶음에 접어 두지 않는다. */
+  | { kind: "question"; id: string; run: ChatToolRun }
   | { kind: "notice"; id: string; item: ItemOf<"chatNotice"> };
 
 /** 새로 온 항목을 뒤에 붙인다(`older` 는 앞에). 같은 id 는 한 번만 — 조회가 겹쳐도 두 번 그리지 않는다. */
@@ -45,7 +48,8 @@ export function chatRows(items: AgentChatItem[]): ChatRow[] {
       case "toolCall": {
         const run = { call: item, outcome: outcomes.get(item.callId) };
         const last = rows[rows.length - 1];
-        if (last?.kind === "tools") last.runs.push(run);
+        if (item.questions?.length) rows.push({ kind: "question", id: item.id, run });
+        else if (last?.kind === "tools") last.runs.push(run);
         else rows.push({ kind: "tools", id: item.id, runs: [run] });
         break;
       }
@@ -60,6 +64,22 @@ export function chatRows(items: AgentChatItem[]): ChatRow[] {
   return rows;
 }
 
+/** 답을 기다리는 질문 — 카드로 답할 수 있는 것만. Claude 는 창이 떠 있는 동안, Codex 의 비동기 질문은 다음 말을 하기 전까지다. */
+export function openQuestion(items: AgentChatItem[], waiting: boolean): ItemOf<"toolCall"> | null {
+  const since = items.slice(items.map((i) => i.kind).lastIndexOf("userPrompt") + 1);
+  const done = new Set(since.map((i) => (i.kind === "toolOutcome" ? i.callId : "")));
+  const asked = since.filter((i): i is ItemOf<"toolCall"> => i.kind === "toolCall" && canAnswerInCard(i.questions ?? []));
+  return (
+    // 한꺼번에 둘을 물으면 먼저 물은 창부터 뜬다.
+    (waiting ? asked.find((c) => c.name === CLAUDE_QUESTION && !done.has(c.callId)) : undefined) ??
+    asked.filter((c) => c.name === "request_user_input_async").pop() ??
+    null
+  );
+}
+
+/** 창을 띄우고 답을 기다리는 도구 — 키를 눌러 답한다. */
+export const CLAUDE_QUESTION = "AskUserQuestion";
+
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
 export interface ToolGroupSummary {
@@ -71,7 +91,11 @@ export interface ToolGroupSummary {
 }
 
 export function summarizeTools(runs: ChatToolRun[]): ToolGroupSummary {
-  const edited = new Set(runs.filter((r) => EDIT_TOOLS.has(r.call.name) && !r.outcome?.failed).map((r) => r.call.summary));
+  const edited = new Set(
+    runs
+      .filter((r) => !r.outcome?.failed)
+      .flatMap((r) => r.outcome?.edits?.map((e) => e.path) ?? (EDIT_TOOLS.has(r.call.name) ? [r.call.summary] : [])),
+  );
   const pending = runs.filter((r) => !r.outcome);
   return {
     total: runs.length,

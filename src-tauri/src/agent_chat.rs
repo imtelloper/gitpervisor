@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::State;
 
+use crate::agent_chat_edits::{claude_answers, claude_edits, codex_edits, tool_questions, ChatFileEdit, ChatQuestion};
 use crate::claude_resume::{claude_reg_status, ClaudeRegStatus, LiveAgent, SessionAgent};
 use crate::claude_sessions::{clean_prompt, human_prompt, line_kinds, message_text, parse_rfc3339_ms, truncate_chars, AgentSessionRole};
 use crate::codex_sessions::{for_each_line_capped_at, history_message, CodexPick};
@@ -57,8 +58,28 @@ pub enum ChatNoticeKind {
 pub enum ChatItem {
     UserPrompt { id: String, text: String, at_ms: Option<i64> },
     AgentReply { id: String, markdown: String, at_ms: Option<i64> },
-    ToolCall { id: String, call_id: String, name: String, summary: String, at_ms: Option<i64> },
-    ToolOutcome { id: String, call_id: String, failed: bool, preview: String },
+    ToolCall {
+        id: String,
+        call_id: String,
+        name: String,
+        summary: String,
+        at_ms: Option<i64>,
+        /// 사람에게 묻는 도구일 때만.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<ChatQuestion>,
+    },
+    ToolOutcome {
+        id: String,
+        call_id: String,
+        failed: bool,
+        preview: String,
+        /// 파일을 고친 도구일 때만.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        edits: Vec<ChatFileEdit>,
+        /// 질문 → 고른 답.
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        answers: BTreeMap<String, String>,
+    },
     ChatNotice { id: String, notice: ChatNoticeKind, text: String },
 }
 
@@ -103,6 +124,8 @@ struct ChatTarget {
     path: Option<PathBuf>,
     /// Claude 프로세스 — 상태 파일 `sessions/<pid>.json` 의 이름이다.
     pid: Option<u32>,
+    /// 에이전트가 일하는 폴더.
+    cwd: PathBuf,
 }
 
 #[derive(Clone)]
@@ -121,14 +144,14 @@ fn resolve_all(state: &AppState) -> HashMap<String, Resolved> {
         .map(|(term, agent, pid)| {
             let r = match agent {
                 LiveAgent::Claude(rec) => {
-                    Resolved::Target(ChatTarget { agent: SessionAgent::Claude, session_id: rec.session_id, path: None, pid })
+                    Resolved::Target(ChatTarget { agent: SessionAgent::Claude, session_id: rec.session_id, path: None, pid, cwd: rec.cwd.into() })
                 }
                 LiveAgent::Codex(CodexPick::Thread(t), _) => {
-                    Resolved::Target(ChatTarget { agent: SessionAgent::Codex, session_id: t.id, path: Some(t.rollout), pid: None })
+                    Resolved::Target(ChatTarget { agent: SessionAgent::Codex, session_id: t.id, path: Some(t.rollout), pid: None, cwd: t.cwd.into() })
                 }
                 // 첫 말을 하기 전이라 기록이 없다 — 빈 대화로 보인다. 말을 하면 다음 회차에 스레드가 잡혀 갈아탄다.
-                LiveAgent::Codex(CodexPick::Fresh, _) => {
-                    Resolved::Target(ChatTarget { agent: SessionAgent::Codex, session_id: String::new(), path: None, pid: None })
+                LiveAgent::Codex(CodexPick::Fresh, start) => {
+                    Resolved::Target(ChatTarget { agent: SessionAgent::Codex, session_id: String::new(), path: None, pid: None, cwd: start.cwd.into() })
                 }
                 LiveAgent::Codex(CodexPick::Unknown, _) => Resolved::Ambiguous,
             };
@@ -154,6 +177,20 @@ fn with_resolved<T>(state: &AppState, fresh: bool, pick: impl FnOnce(&HashMap<St
             got
         }
     }
+}
+
+/// 이 터미널의 에이전트가 어디서 무엇을 하는가 — 입력칸의 `/` · `@` 목록과 파일 찾기가 쓴다(agent_chat_assist.rs).
+pub(crate) struct ChatPlace {
+    pub(crate) agent: SessionAgent,
+    pub(crate) session_id: String,
+    pub(crate) cwd: PathBuf,
+}
+
+pub(crate) fn chat_place(state: &AppState, term_id: &str) -> Option<ChatPlace> {
+    let Resolved::Target(t) = resolve(state, term_id, false) else { return None };
+    // `/clear` 뒤에는 같은 프로세스의 세션 id 가 다르다.
+    let session_id = t.pid.and_then(claude_reg_status).map_or(t.session_id, |r| r.session_id);
+    Some(ChatPlace { agent: t.agent, session_id, cwd: t.cwd })
 }
 
 /// 채팅으로 볼 수 있는 터미널 — 전환 버튼이 이것으로 뜬다. 없는 터미널에는 에이전트가 없다.
@@ -356,6 +393,7 @@ fn tool_summary(input: &Value) -> String {
         // 질문은 물음 자체가 가장 쓸모 있다.
         _ => input
             .pointer("/questions/0/question")
+            .or_else(|| input.pointer("/questions/0/title"))
             .and_then(Value::as_str)
             .or_else(|| SUMMARY_KEYS.iter().find_map(|k| input[*k].as_str().filter(|s| !s.trim().is_empty()))),
     };
@@ -415,13 +453,17 @@ fn claude_chat_line(offset: u64, line: &[u8], out: &mut Vec<ChatItem>) {
                         out.push(ChatItem::AgentReply { id: id(n), markdown: markdown.to_string(), at_ms: at });
                     }
                 }
-                Some("tool_use") => out.push(ChatItem::ToolCall {
-                    id: id(n),
-                    call_id: b["id"].as_str().unwrap_or_default().to_string(),
-                    name: b["name"].as_str().unwrap_or_default().to_string(),
-                    summary: tool_summary(&b["input"]),
-                    at_ms: at,
-                }),
+                Some("tool_use") => {
+                    let name = b["name"].as_str().unwrap_or_default();
+                    out.push(ChatItem::ToolCall {
+                        id: id(n),
+                        call_id: b["id"].as_str().unwrap_or_default().to_string(),
+                        name: name.to_string(),
+                        summary: tool_summary(&b["input"]),
+                        at_ms: at,
+                        questions: tool_questions(name, &b["input"]),
+                    });
+                }
                 _ => {}
             }
         }
@@ -438,6 +480,8 @@ fn claude_chat_line(offset: u64, line: &[u8], out: &mut Vec<ChatItem>) {
                 call_id: b["tool_use_id"].as_str().unwrap_or_default().to_string(),
                 failed: b["is_error"] == true,
                 preview: outcome_text(&b["content"]),
+                edits: claude_edits(&v["toolUseResult"]),
+                answers: claude_answers(&v["toolUseResult"]),
             });
         }
         interrupted |= b["text"].as_str().is_some_and(|s| s.starts_with(INTERRUPTED_PREFIX));
@@ -467,7 +511,7 @@ fn codex_chat_line(offset: u64, line: &[u8], out: &mut Vec<ChatItem>) {
         });
     }
     let has = |s: &[u8]| memmem::find(line, s).is_some();
-    if !(has(b"_call") || has(br#""type":"turn_aborted""#) || has(br#""type":"task_complete""#) || has(br#""type":"compacted""#)) {
+    if !(has(b"_call") || has(br#""type":"turn_aborted""#) || has(br#""type":"task_complete""#) || has(br#""type":"compacted""#) || has(br#""type":"FileChange""#)) {
         return;
     }
     let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
@@ -478,17 +522,42 @@ fn codex_chat_line(offset: u64, line: &[u8], out: &mut Vec<ChatItem>) {
             // function_call 의 인자는 JSON 문자열이다 — 풀리면 그 안에서 고르고, 아니면 글 그대로.
             let raw = if p["input"].is_string() { &p["input"] } else { &p["arguments"] };
             let input = raw.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(Value::is_object);
+            let name = p["name"].as_str().unwrap_or_default();
             out.push(ChatItem::ToolCall {
                 id,
                 call_id: call_id(),
-                name: p["name"].as_str().unwrap_or_default().to_string(),
+                name: name.to_string(),
                 summary: tool_summary(input.as_ref().unwrap_or(raw)),
                 at_ms: at_ms(&v),
+                questions: input.as_ref().map(|i| tool_questions(name, i)).unwrap_or_default(),
             });
         }
         (Some("response_item"), Some("custom_tool_call_output" | "function_call_output")) => {
             // Codex 는 실패를 따로 적지 않는다(출력 글에만 있다) — 지어내지 않고 끝난 것으로만 보인다.
-            out.push(ChatItem::ToolOutcome { id, call_id: call_id(), failed: false, preview: outcome_text(&p["output"]) });
+            out.push(ChatItem::ToolOutcome { id, call_id: call_id(), failed: false, preview: outcome_text(&p["output"]), edits: Vec::new(), answers: BTreeMap::new() });
+        }
+        // 파일을 고친 기록은 부른 줄(`exec` 안의 자바스크립트)과 다른 id 로 따로 온다 — 호출과 결과를 한 번에 낸다.
+        (Some("event_msg"), Some("item_completed")) if p["item"]["type"] == "FileChange" => {
+            let item = &p["item"];
+            let edits = codex_edits(&item["changes"]);
+            let call_id = item["id"].as_str().unwrap_or_default().to_string();
+            let summary = edits.iter().map(|e| e.path.as_str()).collect::<Vec<_>>().join(", ");
+            out.push(ChatItem::ToolCall {
+                id,
+                call_id: call_id.clone(),
+                name: "apply_patch".to_string(),
+                summary: truncate_chars(&summary, TOOL_SUMMARY_CHARS),
+                at_ms: at_ms(&v),
+                questions: Vec::new(),
+            });
+            out.push(ChatItem::ToolOutcome {
+                id: format!("{offset}:1"),
+                call_id,
+                failed: item["status"] != "completed",
+                preview: outcome_text(if item["status"] == "completed" { &item["stdout"] } else { &item["stderr"] }),
+                edits,
+                answers: BTreeMap::new(),
+            });
         }
         (Some("event_msg"), Some("turn_aborted")) => {
             out.push(ChatItem::ChatNotice { id, notice: ChatNoticeKind::Interrupted, text: String::new() });
@@ -541,7 +610,11 @@ mod tests {
                 ChatItem::UserPrompt { text, .. } => format!("나:{text}"),
                 ChatItem::AgentReply { markdown, .. } => format!("답:{markdown}"),
                 ChatItem::ToolCall { name, summary, call_id, .. } => format!("호출:{name}:{summary}:{call_id}"),
-                ChatItem::ToolOutcome { call_id, failed, preview, .. } => format!("결과:{call_id}:{failed}:{preview}"),
+                ChatItem::ToolOutcome { call_id, failed, preview, edits, answers, .. } => {
+                    let edits: String = edits.iter().map(|e| format!(":{}+{}-{}", e.path, e.added, e.removed)).collect();
+                    let answers: String = answers.iter().map(|(q, a)| format!(":{q}={a}")).collect();
+                    format!("결과:{call_id}:{failed}:{preview}{edits}{answers}")
+                }
                 ChatItem::ChatNotice { notice, .. } => format!("알림:{notice:?}"),
             })
             .collect()
@@ -569,6 +642,10 @@ mod tests {
                 json!({"type":"system","subtype":"compact_boundary"}),
                 json!({"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}),
                 json!({"type":"assistant","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error"}]}}),
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"q1","name":"AskUserQuestion","input":{"questions":[{"question":"색은?","header":"색","options":[{"label":"파랑"}]}]}}]}}),
+                json!({"type":"user","toolUseResult":{"answers":{"색은?":"파랑"}},"message":{"content":[{"type":"tool_result","tool_use_id":"q1","content":"답함"}]}}),
+                json!({"type":"user","toolUseResult":{"filePath":"a.ts","structuredPatch":[{"oldStart":1,"newStart":1,"lines":["-옛","+새"]}]},
+                    "message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"고침"}]}}),
             ],
         );
         let p = first(&f, SessionAgent::Claude);
@@ -582,11 +659,16 @@ mod tests {
                 "나:테스트도 해줘",
                 "알림:Compacted",
                 "알림:Interrupted",
-                "알림:ApiError"
+                "알림:ApiError",
+                "호출:AskUserQuestion:색은?:q1",
+                "결과:q1:false:답함:색은?=파랑",
+                "결과:e1:false:고침:a.ts+1-1"
             ]
         );
         assert!(p.reset && p.older_from.is_none());
         assert!(matches!(&p.items[7], ChatItem::ChatNotice { text, .. } if text == "API Error"), "오류 글을 그대로 보인다");
+        assert!(matches!(&p.items[8], ChatItem::ToolCall { questions, .. } if questions[0].options[0].label == "파랑"));
+        assert!(matches!(&p.items[2], ChatItem::ToolCall { questions, .. } if questions.is_empty()));
     }
 
     #[test]
@@ -603,12 +685,21 @@ mod tests {
                 json!({"type":"event_msg","payload":{"type":"task_complete","error":null}}),
                 json!({"type":"event_msg","payload":{"type":"task_complete","error":{"message":"You’ve hit your usage limit."}}}),
                 json!({"type":"event_msg","payload":{"type":"turn_aborted"}}),
+                json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f1","status":"completed","stdout":"됨",
+                    "changes":{"a.ts":{"type":"add","content":"하나\n"}}}}}),
+                json!({"type":"response_item","payload":{"type":"function_call","call_id":"q1","name":"request_user_input_async",
+                    "arguments":"{\"questions\":[{\"title\":\"크기\",\"options\":[\"작게\"]}]}"}}),
             ],
         );
+        let items = first(&f, SessionAgent::Codex).items;
         assert_eq!(
-            brief(&first(&f, SessionAgent::Codex).items),
-            ["나:고쳐줘", "호출:exec:const r = 1:c1", "결과:c1:false:끝", "호출:wait:1:c2", "답:고쳤습니다", "알림:ApiError", "알림:Interrupted"]
+            brief(&items),
+            [
+                "나:고쳐줘", "호출:exec:const r = 1:c1", "결과:c1:false:끝", "호출:wait:1:c2", "답:고쳤습니다", "알림:ApiError", "알림:Interrupted",
+                "호출:apply_patch:a.ts:f1", "결과:f1:false:됨:a.ts+1-0", "호출:request_user_input_async:크기:q1"
+            ]
         );
+        assert!(matches!(items.last(), Some(ChatItem::ToolCall { questions, .. }) if questions[0].question == "크기"));
     }
 
     #[test]

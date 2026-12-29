@@ -1926,12 +1926,50 @@ export interface AgentChatCursor {
   sessionId: string;
   offset: number;
 }
+export interface AgentChatQuestion {
+  question: string;
+  /** Codex 의 비동기 질문에는 없다(빈 글). */
+  header: string;
+  multiSelect: boolean;
+  options: { label: string; description: string }[];
+  /** 보기마다 미리보기 그림이 딸렸다 — 터미널에서만 답한다. */
+  hasPreview: boolean;
+}
+export interface AgentChatFileEdit {
+  path: string;
+  /** 자르기 전의 줄 수. */
+  added: number;
+  removed: number;
+  /** 줄은 ` ` · `-` · `+` 로 시작한다. */
+  hunks: { oldStart: number; newStart: number; lines: string[] }[];
+  /** 길어서 앞부분만 왔다. */
+  cut: boolean;
+}
 export type AgentChatItem =
   | { kind: "userPrompt"; id: string; text: string; atMs: number | null }
   | { kind: "agentReply"; id: string; markdown: string; atMs: number | null }
-  | { kind: "toolCall"; id: string; callId: string; name: string; summary: string; atMs: number | null }
-  | { kind: "toolOutcome"; id: string; callId: string; failed: boolean; preview: string }
+  | { kind: "toolCall"; id: string; callId: string; name: string; summary: string; atMs: number | null; questions?: AgentChatQuestion[] }
+  | {
+      kind: "toolOutcome";
+      id: string;
+      callId: string;
+      failed: boolean;
+      preview: string;
+      edits?: AgentChatFileEdit[];
+      /** 질문 → 고른 답. */
+      answers?: Record<string, string>;
+    }
   | { kind: "chatNotice"; id: string; notice: "compacted" | "interrupted" | "apiError"; text: string };
+export interface AgentChatFiles {
+  /** 에이전트가 일하는 폴더 기준, `/` 구분. */
+  files: string[];
+  truncated: boolean;
+}
+/** `/` 목록의 한 줄 — `name` 은 앞의 `/` 없이. */
+export interface AgentChatCommand {
+  name: string;
+  description: string;
+}
 /** 채팅으로 볼 수 있는 터미널 — `ambiguous` 는 같은 폴더에 Codex 가 여럿이라 어느 대화인지 모른다. */
 export type AgentChatTermAgent = "ready" | "ambiguous";
 /** `unknown` = 상태를 말해 주는 파일이 없다(Codex · 옛 Claude) — 화면으로 판정한다. */
@@ -3619,6 +3657,11 @@ export const ipc = {
       { termId, after: q.after ?? null, before: q.before ?? null, fresh: q.fresh ?? false },
       { attempts: 1, timeoutMs: 15_000 },
     ),
+  /** 채팅 입력칸의 `@` 목록 · `/` 목록(스킬 등 이 PC 에서 더해진 것) · 답 속의 경로가 가리키는 파일. */
+  agentChatFiles: (termId: string) => call<AgentChatFiles>("agent_chat_files", { termId }, { timeoutMs: 20_000 }),
+  agentChatCommands: (termId: string) => call<AgentChatCommand[]>("agent_chat_commands", { termId }),
+  agentChatFindFile: (termId: string, path: string) =>
+    call<{ projectId: string; path: string } | null>("agent_chat_find_file", { termId, path }, { timeoutMs: 20_000 }),
   /** termId → 그 터미널 셸에서 지금 도는 ssh 의 접속 대상(`user@host` 꼴, 못 읽었으면 빈 문자열). ssh 가 없으면 키가 없다. */
   termSshSessions: () => call<Record<string, string>>("term_ssh_sessions"),
 

@@ -866,6 +866,30 @@ pub struct RepoFileList {
 
 const MAX_REPO_FILES: usize = 50_000;
 
+/// `dir` 아래에서 git 이 보는 파일(추적 + 무시되지 않은 새 파일), `dir` 기준 `/` 구분. 둘째 값은 상한에 걸려 잘렸는가.
+/// 저장소가 아닌 폴더(exit 128)는 오류다 — 빈 목록으로 주면 Quick Open 이 "일치 없음"으로 보인다.
+pub(crate) async fn git_visible_files(dir: &Path) -> Result<(Vec<String>, bool), String> {
+    let args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+    let out = runner::run_git(Some(dir), &args, runner::READ_TIMEOUT_SECS).await.map_err(|e| e.message)?;
+    if out.code != 0 {
+        let stderr = out.stderr.trim();
+        return Err(if stderr.is_empty() { crate::i18n::text_tools::search_failed().to_string() } else { stderr.to_string() });
+    }
+    let mut files: Vec<String> = Vec::new();
+    for raw in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let rel = String::from_utf8_lossy(raw).replace('\\', "/");
+        // 임베디드 저장소 디렉토리(후행 '/')는 파일이 아니므로 제외
+        if rel.ends_with('/') {
+            continue;
+        }
+        if files.len() >= MAX_REPO_FILES {
+            return Ok((files, true));
+        }
+        files.push(rel);
+    }
+    Ok((files, false))
+}
+
 #[tauri::command]
 pub async fn list_repo_files(
     state: State<'_, AppState>,
@@ -893,59 +917,22 @@ pub async fn list_repo_files(
                     error: Some(crate::i18n::text_git_net::project_path_not_found().to_string()),
                 };
             };
-            match runner::run_git(
-                Some(&p),
-                &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                runner::READ_TIMEOUT_SECS,
-            )
-            .await
-            {
-                // 저장소가 아닌 폴더(exit 128) 등 — 빈 목록이면 Quick Open 이 "일치 없음"으로 보인다.
-                Ok(out) if out.code != 0 => {
-                    let stderr = out.stderr.trim();
-                    log::warn!("[ls-files] {} code={} {}", p.display(), out.code, stderr);
+            match git_visible_files(&p).await {
+                Ok((files, truncated)) => RepoFileList {
+                    project_id: id,
+                    files,
+                    truncated,
+                    error: None,
+                },
+                Err(message) => {
+                    log::warn!("[ls-files] {}: {message}", p.display());
                     RepoFileList {
                         project_id: id,
                         files: Vec::new(),
                         truncated: false,
-                        error: Some(if stderr.is_empty() {
-                            crate::i18n::text_tools::search_failed().to_string()
-                        } else {
-                            stderr.to_string()
-                        }),
+                        error: Some(message),
                     }
                 }
-                Ok(out) => {
-                    let mut files: Vec<String> = Vec::new();
-                    let mut truncated = false;
-                    for raw in out.stdout.split(|&b| b == 0) {
-                        if raw.is_empty() {
-                            continue;
-                        }
-                        let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-                        // 임베디드 저장소 디렉토리(후행 '/')는 파일이 아니므로 제외
-                        if rel.ends_with('/') {
-                            continue;
-                        }
-                        if files.len() >= MAX_REPO_FILES {
-                            truncated = true;
-                            break;
-                        }
-                        files.push(rel);
-                    }
-                    RepoFileList {
-                        project_id: id,
-                        files,
-                        truncated,
-                        error: None,
-                    }
-                }
-                Err(e) => RepoFileList {
-                    project_id: id,
-                    files: Vec::new(),
-                    truncated: false,
-                    error: Some(e.message),
-                },
             }
         })
         .buffer_unordered(CONCURRENCY)

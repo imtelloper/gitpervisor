@@ -23,7 +23,7 @@ use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_files;
 use crate::state::AppState;
 
-const SKIP_DIRS: &[&str] = &[".git", "node_modules", "__pycache__", ".venv"];
+pub(crate) const SKIP_DIRS: &[&str] = &[".git", "node_modules", "__pycache__", ".venv"];
 /// 걷는 항목 상한 — 등록 폴더가 드라이브 루트처럼 거대해도 수 초 안에 끝나게.
 const MAX_VISITED: usize = 300_000;
 /// 목록 상한 — 한 탭에 이보다 많으면 앞의 것만(개수는 끝까지 센다).

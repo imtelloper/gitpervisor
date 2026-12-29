@@ -1,15 +1,21 @@
 // 터미널 칸을 대화로 보는 덮개(DOCS/agent-chat-view-design.md) — 밑의 xterm 은 떼지도 줄이지도 않는다. 승인 · 질문이 뜨면
 // 덮개가 위로 줄어 진짜 터미널의 아랫부분이 드러나고, 사용자는 거기서 답한다.
 import { ArrowDown, ArrowUp, ChevronRight, CircleAlert, Loader2, Square, SquareTerminal } from "lucide-react";
-import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
+import { parseChatFileRef, shortChatPath } from "../../lib/agent-chat-file-ref";
 import { summarizeTools, type ChatRow, type ChatToolRun } from "../../lib/agent-chat-items";
+import { openChatFile } from "../../lib/agent-chat-open-file";
 import { errorMessage, ipc, type SessionAgent } from "../../lib/ipc";
 import { getTerminal, pasteIntoTerminal } from "../../lib/terminal";
-import { registerAgentChatComposer, useAgentChatView } from "../../stores/agentChatView";
+import { agentChatComposer, registerAgentChatComposer, useAgentChatView } from "../../stores/agentChatView";
 import { useUi } from "../../stores/ui";
 import { MarkdownBody } from "../diff/MarkdownView";
+import { useChatCompletion } from "./AgentChatCompletion";
+import { EditCounts, FileEditView, FilePathLink } from "./AgentChatFileEdit";
+import { AnsweredQuestions, QuestionCard } from "./AgentChatQuestion";
+import { AgentChatRail } from "./AgentChatRail";
 import { AgentModelChip } from "./TermSessionControls";
 import { useAgentChat } from "./useAgentChat";
 
@@ -26,7 +32,7 @@ export function AgentChatView({ termId }: { termId: string }) {
 function AgentChatOverlay({ termId }: { termId: string }) {
   const msg = useMessages();
   const chat = useAgentChat(termId);
-  const { page, rows, sent, revealPx, busy, running } = chat;
+  const { page, rows, sent, revealPx, busy, running, question } = chat;
   const scroller = useRef<HTMLDivElement>(null);
   const [atBottom, setAtBottom] = useState(true);
   // 앞쪽에 감춰 둔 줄 수. 새 줄은 뒤에 붙으므로 읽던 자리가 밀리지 않는다.
@@ -45,22 +51,53 @@ function AgentChatOverlay({ termId }: { termId: string }) {
     if (skip > 0) return setHidden(Math.max(0, skip - ROWS_STEP));
     await chat.loadOlder();
   };
+  /** 눈금에서 고른 말 — 감춘 줄이면 먼저 펼친 뒤에 간다. */
+  const [jumpTo, setJumpTo] = useState<string | null>(null);
+  const jump = (id: string) => {
+    setHidden(Math.min(skip, rows.findIndex((r) => r.id === id)));
+    setAtBottom(false);
+    setJumpTo(id);
+    scroller.current?.focus({ preventScroll: true }); // 초점이 목록에 남으면 펼쳐진 채로 있다
+  };
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    if (keepFromBottom.current !== null) {
+    if (jumpTo !== null) {
+      el.querySelector(`[data-chat-row="${CSS.escape(jumpTo)}"]`)?.scrollIntoView({ block: "start" });
+      setJumpTo(null);
+    } else if (keepFromBottom.current !== null) {
       el.scrollTop = el.scrollHeight - keepFromBottom.current;
       if (!chat.olderLoading) keepFromBottom.current = null;
     } else if (atBottom) el.scrollTop = el.scrollHeight;
-  }, [page?.items, sent, skip, revealPx, busy, atBottom, chat.olderLoading]);
+  }, [page?.items, sent, skip, revealPx, busy, atBottom, chat.olderLoading, jumpTo, question?.id]);
+  // 카드의 단추는 답하면 사라진다 — 초점이 떠돌지 않게 입력칸으로 옮긴다.
+  useEffect(() => {
+    if (!question) return;
+    return () => {
+      if (document.activeElement === document.body) agentChatComposer(termId)?.focus();
+    };
+  }, [question?.id, termId]);
+  const prompts = useMemo(() => rows.flatMap((r) => (r.kind === "prompt" ? [{ id: r.id, text: r.item.text }] : [])), [page?.items]);
 
   if (!page) return null; // 첫 답이 오기 전에는 덮지 않는다 — 에이전트가 없으면 터미널이 그대로 보여야 한다
 
-  const openLink = (e: MouseEvent) => {
-    const href = e.target instanceof Element ? e.target.closest("a[href]")?.getAttribute("href") : null;
-    if (!href) return;
+  const openLink = (e: SyntheticEvent) => {
+    if (!(e.target instanceof Element)) return;
+    const link = e.target.closest("a[href]");
+    const href = link?.getAttribute("href") ?? "";
+    if (/^https?:\/\//i.test(href)) {
+      e.preventDefault();
+      ipc.openExternalUrl(href).catch((err) => useUi.getState().pushToast("error", errorMessage(err)));
+      return;
+    }
+    const file = e.target.closest<HTMLElement>("[data-chat-file]");
+    if (!link && !file) return;
     e.preventDefault();
-    if (/^https?:\/\//i.test(href)) ipc.openExternalUrl(href).catch((err) => useUi.getState().pushToast("error", errorMessage(err)));
+    // 글을 긁어 고르는 중이면 여는 것이 아니다.
+    if (e.type === "click" && window.getSelection()?.toString()) return;
+    // `[이름](F:\폴더\a.ts)` 는 마크다운이 주소를 비운다 — 보이는 글에서라도 찾는다.
+    const text = [file?.dataset.chatFile, safeDecode(href), link?.textContent].find((t) => t && parseChatFileRef(t));
+    if (text) void openChatFile(termId, text);
   };
 
   return (
@@ -76,11 +113,14 @@ function AgentChatOverlay({ termId }: { termId: string }) {
         aria-label={msg.agentChat.conversation(page.agent)}
         tabIndex={0}
         onClick={openLink}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && e.target instanceof Element && e.target.matches("code[data-chat-file]")) openLink(e);
+        }}
         onScroll={(e) => {
           const el = e.currentTarget;
           setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < AT_BOTTOM_PX);
         }}
-        className="min-h-0 flex-1 select-text space-y-3 overflow-y-auto px-4 py-3 outline-none [overflow-anchor:none]"
+        className="min-h-0 flex-1 select-text space-y-3 overflow-y-auto py-3 pl-4 pr-8 outline-none [overflow-anchor:none]"
       >
         {(skip > 0 || page.olderFrom !== null) && (
           <button
@@ -92,9 +132,13 @@ function AgentChatOverlay({ termId }: { termId: string }) {
           </button>
         )}
         {rows.length === 0 && sent.length === 0 && <p className="py-8 text-center text-fg-dim">{msg.agentChat.empty}</p>}
-        {rows.slice(skip).map((row) => (
-          <ChatRowView key={row.id} row={row} />
-        ))}
+        {rows.slice(skip).map((row) =>
+          row.id === question?.id && question.questions ? (
+            <QuestionCard key={row.id} questions={question.questions} busy={chat.answering || chat.sending} onAnswer={(picks) => void chat.answer(picks)} />
+          ) : (
+            <ChatRowView key={row.id} row={row} />
+          ),
+        )}
         {sent.map((m) => (
           <div key={m.id} className="flex flex-col items-end gap-0.5">
             <PromptBubble text={m.text} dim />
@@ -126,6 +170,7 @@ function AgentChatOverlay({ termId }: { termId: string }) {
         </div>
       )}
       <ChatComposer termId={termId} agent={page.agent} chat={chat} />
+      <AgentChatRail prompts={prompts} onJump={jump} />
     </div>
   );
 }
@@ -140,15 +185,34 @@ const PromptBubble = ({ text, dim }: { text: string; dim?: boolean }) => (
   </div>
 );
 
+/** 주소 속의 한글 · 빈칸은 `%xx` 로 와 있다. */
+function safeDecode(href: string): string {
+  try {
+    return decodeURIComponent(href);
+  } catch {
+    return href; // `%` 가 든 진짜 파일 이름
+  }
+}
+
 /** 답 속의 그림은 주소만 링크로 보인다 — 앱 CSP 가 `https:` 그림을 허용해서, 그리는 것만으로 밖에 요청이 나간다. */
 const REPLY_COMPONENTS = {
   img: ({ src, alt }: { src?: string | Blob; alt?: string }) => {
     const url = typeof src === "string" ? src : "";
     return <a href={url}>{alt || url}</a>;
   },
+  // 파일 경로로 보이는 코드 글은 눌러서 연다.
+  code: ({ className, children }: { className?: string; children?: ReactNode }) =>
+    typeof children === "string" && !className && !children.includes("\n") && parseChatFileRef(children) ? (
+      <code role="link" tabIndex={0} data-chat-file={children} className="cursor-pointer hover:text-accent hover:underline">
+        {children}
+      </code>
+    ) : (
+      <code className={className}>{children}</code>
+    ),
 };
 
 const sameRow = (a: { row: ChatRow }, b: { row: ChatRow }): boolean => {
+  if (a.row.kind === "question" && b.row.kind === "question") return a.row.id === b.row.id && a.row.run.outcome?.id === b.row.run.outcome?.id;
   if (a.row.kind !== "tools" || b.row.kind !== "tools") return a.row.id === b.row.id;
   const [x, y] = [a.row.runs, b.row.runs];
   return a.row.id === b.row.id && x.length === y.length && x.every((r, i) => r.outcome?.id === y[i].outcome?.id);
@@ -160,7 +224,7 @@ const ChatRowView = memo(function ChatRowView({ row }: { row: ChatRow }) {
   switch (row.kind) {
     case "prompt":
       return (
-        <div className="flex justify-end">
+        <div data-chat-row={row.id} className="flex scroll-mt-10 justify-end">
           <PromptBubble text={row.item.text} />
         </div>
       );
@@ -168,6 +232,8 @@ const ChatRowView = memo(function ChatRowView({ row }: { row: ChatRow }) {
       return <MarkdownBody content={row.item.markdown} className="chat-md" components={REPLY_COMPONENTS} />;
     case "tools":
       return <ToolRuns runs={row.runs} />;
+    case "question":
+      return <AnsweredQuestions run={row.run} />;
     case "notice": {
       const { notice, text } = row.item;
       if (notice === "apiError")
@@ -213,6 +279,9 @@ function ToolRuns({ runs }: { runs: ChatToolRun[] }) {
   );
 }
 
+/** 요약이 파일 경로 하나인 도구. */
+const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
+
 function ToolRun({ run: { call, outcome } }: { run: ChatToolRun }) {
   const msg = useMessages();
   return (
@@ -220,12 +289,16 @@ function ToolRun({ run: { call, outcome } }: { run: ChatToolRun }) {
       <summary className="flex cursor-pointer list-none items-baseline gap-2 rounded hover:text-fg">
         <span className="shrink-0 text-fg-muted">{call.name}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={call.summary}>
-          {call.summary}
+          {outcome?.edits || FILE_TOOLS.has(call.name) ? shortChatPath(call.summary) : call.summary}
         </span>
+        {outcome?.edits && <EditCounts edits={outcome.edits} />}
         {outcome?.failed && <span className="shrink-0 text-danger">{msg.agentChat.toolFailed}</span>}
         {!outcome && <span className="shrink-0">{msg.agentChat.toolRunning}</span>}
       </summary>
-      {outcome && (
+      {outcome?.edits?.map((e) => <FileEditView key={e.path} edit={e} />)}
+      {/* 위의 줄은 펼치기만 한다 — 거기 링크를 두면 펼치려다 파일이 열린다. */}
+      {!outcome?.edits && FILE_TOOLS.has(call.name) && <FilePathLink path={call.summary} className="block font-mono text-[11px]" />}
+      {outcome && (!outcome.edits || outcome.failed) && (
         <pre className="my-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-panel p-2 font-mono text-[11px] text-fg-muted">
           {outcome.preview || msg.agentChat.toolNoOutput}
         </pre>
@@ -256,6 +329,13 @@ function ChatComposer({ termId, agent, chat }: { termId: string; agent: SessionA
     return unregister;
   }, [termId, setChatDraft]);
 
+  const completion = useChatCompletion(termId, agent, draft, (from, to, text) => {
+    const el = ref.current;
+    if (!el) return;
+    el.setRangeText(text, from, to, "end");
+    setChatDraft(termId, el.value);
+  });
+
   // 승인을 마치면 덮개가 터미널을 다시 가린다 — 초점이 거기 남으면 다음 글자가 안 보이는 곳으로 들어간다. 거꾸로 드러날 때는 옮기지
   // 않는다: 막 쓰기 시작한 "1번 …" 의 1 이 새 승인 창의 선택이 된다.
   const { revealed } = chat;
@@ -263,11 +343,17 @@ function ChatComposer({ termId, agent, chat }: { termId: string; agent: SessionA
     if (!revealed && getTerminal(termId)?.host.contains(document.activeElement)) ref.current?.focus();
   }, [revealed, termId]);
 
-  const status = chat.waiting ? msg.agentChat.waiting : (chat.notice ?? (chat.ambiguous ? msg.agentChat.ambiguous : null));
+  const status =
+    chat.waiting && !chat.asking
+      ? chat.handedOver
+        ? msg.agentChat.answerStopped
+        : msg.agentChat.waiting
+      : (chat.notice ?? (chat.ambiguous ? msg.agentChat.ambiguous : null));
   const warn = chat.readError ? msg.agentChat.readFailed(chat.readError) : status;
   const revealLabel = chat.revealed ? msg.agentChat.hideTerminal : msg.agentChat.revealTerminal;
   return (
-    <div className="shrink-0 border-t border-edge bg-panel px-3 py-2">
+    <div className="relative shrink-0 border-t border-edge bg-panel px-3 py-2">
+      {completion.open && completion.list}
       {warn && (
         <p role="status" className="mb-1.5 flex gap-1.5 text-xs text-warn">
           <CircleAlert size={13} className="mt-px shrink-0" /> {warn}
@@ -281,8 +367,13 @@ function ChatComposer({ termId, agent, chat }: { termId: string; agent: SessionA
         spellCheck={false}
         aria-label={msg.agentChat.placeholder(agent)}
         placeholder={msg.agentChat.placeholder(agent)}
-        onChange={(e) => setChatDraft(termId, e.target.value)}
+        {...completion.field}
+        onChange={(e) => {
+          setChatDraft(termId, e.target.value);
+          completion.caretMoved(e);
+        }}
         onKeyDown={(e) => {
+          if (completion.onKeyDown(e)) return;
           // 한글 조합을 끝내는 Enter 는 보내기가 아니다(WebKit 은 isComposing 없이 229 로만 온다).
           if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
           e.preventDefault();
@@ -299,7 +390,7 @@ function ChatComposer({ termId, agent, chat }: { termId: string; agent: SessionA
       <div className="mt-1 flex items-center gap-1.5">
         <AgentModelChip termId={termId} />
         <span className="flex-1" />
-        {!chat.waiting && (
+        {(!chat.waiting || chat.asking) && (
           <button
             onClick={chat.toggleReveal}
             title={revealLabel}

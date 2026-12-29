@@ -46,6 +46,12 @@ export function screenAwaitsChoice(s: AgentScreen): boolean {
   return last !== undefined && /^›\s+\d+\.\s/.test(last);
 }
 
+/** 떠 있는 창(질문)의 줄 — 마지막 칸막이 줄 아래 전부. 입력칸이 있는 평소 화면이면 칸막이 아래가 상태 줄뿐이다. */
+export function dialogLines(s: AgentScreen): string[] | null {
+  for (let r = s.lines.length - 1; r >= 0; r--) if (RULE_RE.test(s.lines[r])) return s.lines.slice(r + 1);
+  return null;
+}
+
 /** 창을 드러낼 줄 수 — 마지막 칸막이 줄부터 화면 끝까지. 창 안에 입력칸이 또 있으면(승인 창에 글을 쓴 때) 더 위의 줄을 쓴다.
  *  못 찾으면 화면의 60%. */
 export function dialogRows(s: AgentScreen): number {

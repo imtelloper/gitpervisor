@@ -53,6 +53,8 @@ export interface DocTarget {
    * readDocs 는 JSON 파싱만 검사하지 필드 유무는 못 본다.
    */
   edit?: boolean;
+  /** 처음 보여 줄 줄(1부터). `edit` 과 같은 이유로 옵셔널이어야 한다. */
+  line?: number;
   /**
    * 있으면 이 창은 **파일 하나가 아니라 폴더**를 연다(태스크 66 — 즐겨찾기 폴더 창).
    * 값은 그 폴더의 절대경로. 이때 `projectId` 는 빈 문자열이고 `path` 는 같은 절대경로다
@@ -175,10 +177,10 @@ function putDocTarget(id: string, target: DocTarget): void {
 export function openDocWindow(
   projectId: string,
   path: string,
-  opts?: { size?: [number, number]; edit?: boolean },
+  opts?: { size?: [number, number]; edit?: boolean; line?: number },
 ): void {
   const id = crypto.randomUUID().replace(/-/g, "");
-  putDocTarget(id, { projectId, path, edit: opts?.edit });
+  putDocTarget(id, { projectId, path, edit: opts?.edit, line: opts?.line });
   // `size`는 Rust가 창 내부 크기로 받는다(`lib.rs` open_doc_window — 생략하면 900×760,
   // 값은 420..3000으로 클램프된다: 화면 밖으로 나간 커스텀 타이틀바는 움직일 수도 닫을 수도 없다).
   void invoke("open_doc_window", {

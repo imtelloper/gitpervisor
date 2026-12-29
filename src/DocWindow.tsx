@@ -457,7 +457,7 @@ function FileDocWindow({ docId }: { docId: string }) {
           <Suspense fallback={<Loading />}>
             <DiffViewer
               projectId={target.projectId}
-              target={{ mode: "file", path: shownPath ?? target.path }}
+              target={{ mode: "file", path: shownPath ?? target.path, line: navPath ? undefined : target.line }}
               onOpenFile={openInWindow}
             />
           </Suspense>

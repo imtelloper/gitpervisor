@@ -62,6 +62,7 @@ const WINDOW_LABEL = (() => {
 })();
 const ROLE: WindowRole =
   WINDOW_LABEL === "main" ? "main" : WINDOW_LABEL.startsWith("float-") ? "float" : "mirror";
+export const IS_MAIN_WINDOW = ROLE === "main";
 /** 모아보기를 그리는 별도 창 — 전체 모아보기(`aggregate`) 또는 프로젝트 하나만 거른 프로젝트 창(`project-<id>`).
  *  둘 다 헤더 닫기 = 창 닫기이고, 세션 이어서 열기가 메인의 선택 프로젝트를 바꾸지 않는다. */
 export const IS_AGGREGATE_WINDOW =

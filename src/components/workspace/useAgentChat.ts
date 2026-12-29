@@ -1,8 +1,9 @@
 // 채팅 보기의 상태 — 기록 조회 · 보내기 · 터미널 드러내기(DOCS/agent-chat-view-design.md §6). 그리는 일은 AgentChatView 가 한다.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useMessages } from "../../i18n/ui-language";
-import { chatRows, mergeChatItems, promptLanded, summarizeTools, type ChatRow } from "../../lib/agent-chat-items";
+import { answerAsMessage, answerQuestions, type ChatQuestionPick } from "../../lib/agent-chat-answer";
+import { chatRows, CLAUDE_QUESTION, mergeChatItems, openQuestion, promptLanded, summarizeTools, type ChatRow } from "../../lib/agent-chat-items";
 import { dialogRows, screenAwaitsChoice, type AgentScreen } from "../../lib/agent-chat-screen";
 import { cleanChatText, sendChatMessage } from "../../lib/agent-chat-send";
 import { errorMessage, ipc, type AgentChatCursor, type AgentChatItem, type AgentChatState, type SessionAgent } from "../../lib/ipc";
@@ -17,6 +18,8 @@ const NO_AGENT_GIVE_UP_MS = 60_000;
 const STALLED_MS = 1_500;
 /** 보낸 말이 이만큼 지나도 기록에 없으면 알린다. 기록은 몇 초 늦게 써진다 — Codex 새 대화의 첫 말은 28초 걸린 적이 있어(실측), 알린 뒤에도 계속 기다린다. */
 const LAND_MS = 10_000;
+/** 질문 창에 답을 다 넣었는데 이만큼 지나도 기록에 없으면 터미널을 드러낸다. */
+const ANSWER_LAND_MS = 6_000;
 /** 채팅 쪽에 남겨 둘 높이 — 입력칸은 늘 보여야 한다. */
 const MIN_CHAT_PX = 110;
 
@@ -74,6 +77,10 @@ export function useAgentChat(termId: string) {
   const [sending, setSending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [olderLoading, setOlderLoading] = useState(false);
+  /** 답을 옮기는 질문(호출 id) — `done` 은 다 넣고 기록을 기다리는 중. */
+  const [answering, setAnswering] = useState<{ id: string; done: boolean } | null>(null);
+  /** 카드로 답하지 못한 질문 — 나머지는 드러난 터미널에서 한다. */
+  const [handedOver, setHandedOver] = useState<string | null>(null);
   const cursor = useRef<AgentChatCursor>(undefined);
   const activity = useAgentActivity((s) => s.byTerminal[termId]);
 
@@ -125,10 +132,18 @@ export function useAgentChat(termId: string) {
 
   const items = page?.items;
   const rows: ChatRow[] = items ? chatRows(items) : [];
+  // 보내기가 끝났다고 알기 전에 기록에 먼저 나타날 수 있다 — 그릴 때마다 걸러야 "보내는 중"이 깜빡이지 않는다.
+  const notLanded = useMemo(() => (items ? sent.filter((m) => !promptLanded(items, m.text, m.at)) : sent), [items, sent]);
   const lastRow = rows[rows.length - 1];
-  const running = lastRow?.kind === "tools" ? summarizeTools(lastRow.runs).running : undefined;
+  const running =
+    lastRow?.kind === "tools" ? summarizeTools(lastRow.runs).running : lastRow?.kind === "question" && !lastRow.run.outcome ? lastRow.run.call : undefined;
   const busy = page?.state === "busy" || (page?.state === "unknown" && activity === "working");
   const waiting = page?.state === "waiting" || choice;
+  const open = items ? openQuestion(items, waiting) : null;
+  // 이미 답을 보냈으면(Codex) 기록에 나타날 때까지 다시 묻지 않는다.
+  const question = open && open.id !== handedOver && (open.name === CLAUDE_QUESTION || notLanded.length === 0) ? open : null;
+  /** 창이 떠 있는 질문을 카드로 보이는 중 — 터미널을 드러내지 않는다. */
+  const asking = question?.name === CLAUDE_QUESTION;
 
   const stalledCall = page?.state === "unknown" && !busy ? running?.id : undefined;
   useEffect(() => {
@@ -145,15 +160,13 @@ export function useAgentChat(termId: string) {
   }, [lastReplyId]);
 
   useEffect(() => {
-    if (!items) return;
-    const left = sent.filter((m) => !promptLanded(items, m.text, m.at));
-    if (left.length === sent.length) return;
-    setSent(left);
+    if (notLanded.length === sent.length) return;
+    setSent(notLanded);
     if (sent.some((m) => m.late)) {
       setNotice(null);
       setReveal((r) => (r === "untilReply" ? null : r));
     }
-  }, [items, sent]);
+  }, [notLanded, sent]);
 
   // `/model` 같은 메뉴를 닫았다 — 메뉴 때문에 드러낸 터미널도 접는다.
   useEffect(() => {
@@ -172,7 +185,7 @@ export function useAgentChat(termId: string) {
     return () => window.clearTimeout(t);
   }, [unlanded, busy, waiting, msg]);
 
-  const revealed = waiting || reveal !== null;
+  const revealed = (waiting && !asking) || reveal !== null;
   useEffect(() => {
     if (!revealed) return;
     const measure = () => setRevealPx(revealHeight(termId));
@@ -181,9 +194,11 @@ export function useAgentChat(termId: string) {
     return () => window.clearInterval(t);
   }, [revealed, termId]);
 
-  const send = useCallback(async () => {
-    const text = useAgentChatView.getState().drafts[termId] ?? "";
+  /** `message` 가 없으면 입력칸의 글을 보낸다. */
+  const send = useCallback(async (message?: string) => {
+    const text = message ?? useAgentChatView.getState().drafts[termId] ?? "";
     if (sending || !text.trim()) return;
+    if (asking) return setNotice(msg.agentChat.answerFirst);
     setSending(true);
     setNotice(null);
     const at = Date.now();
@@ -205,7 +220,7 @@ export function useAgentChat(termId: string) {
         if (result !== "noAgent") setReveal("untilReply");
         return;
       }
-      useAgentChatView.getState().setChatDraft(termId, "");
+      if (message === undefined) useAgentChatView.getState().setChatDraft(termId, "");
       const said = cleanChatText(text);
       // `/` 명령의 결과는 대개 터미널 화면에만 나온다.
       if (said.startsWith("/")) setReveal("untilReply");
@@ -215,7 +230,47 @@ export function useAgentChat(termId: string) {
     } finally {
       setSending(false);
     }
-  }, [termId, sending, busy, msg]);
+  }, [termId, sending, busy, asking, msg]);
+
+  const answer = useCallback(
+    async (picks: ChatQuestionPick[]) => {
+      if (!question?.questions || answering) return;
+      if (!asking) return send(answerAsMessage(question.questions, picks));
+      const { id, questions } = question;
+      setAnswering({ id, done: false });
+      setNotice(null);
+      // 까닭이 무엇이든 끝은 하나다 — 누르다 만 창을 사용자에게 넘긴다.
+      const got = await answerQuestions(questions, picks, {
+        waiting: async () => {
+          const now = await ipc.agentChatRead(termId, { after: cursor.current, fresh: true });
+          return now.kind === "page" && now.state === "waiting";
+        },
+        screen: () => readAgentScreen(termId),
+        write: (data) => getTerminal(termId)?.term.input(data),
+        sleep: (ms) => new Promise((r) => window.setTimeout(r, ms)),
+      }).catch((e: unknown) => {
+        setReadError(errorMessage(e));
+        return "stopped" as const;
+      });
+      if (got === "answered") return setAnswering({ id, done: true });
+      setAnswering(null);
+      setHandedOver(id);
+    },
+    [termId, question, asking, answering, send],
+  );
+  useEffect(() => {
+    if (!answering?.done) return;
+    // 답이 기록에 나타나 카드가 사라졌다.
+    if (question?.id !== answering.id) return setAnswering(null);
+    const t = window.setTimeout(() => {
+      setAnswering(null);
+      setHandedOver(answering.id);
+    }, ANSWER_LAND_MS);
+    return () => window.clearTimeout(t);
+  }, [answering, question?.id]);
+  useEffect(() => {
+    if (!asking) setNotice((n) => (n === msg.agentChat.answerFirst ? null : n));
+  }, [asking, msg]);
 
   const stop = useCallback(() => getTerminal(termId)?.term.input("\x1b"), [termId]);
 
@@ -236,7 +291,10 @@ export function useAgentChat(termId: string) {
   }, [termId, olderFrom]);
 
   return {
-    page, rows, running, ambiguous, readError, busy, waiting, sent, sending, notice, send, stop,
+    page, rows, running, ambiguous, readError, busy, waiting, sent: notLanded, sending, notice, send, stop,
+    question, asking, answer, answering: answering !== null,
+    /** 카드로 답하다 멈춘 질문이 터미널에 떠 있다. */
+    handedOver: waiting && open !== null && open.id === handedOver,
     olderLoading, loadOlder,
     revealed, revealPx: revealed ? revealPx : 0,
     toggleReveal: () => setReveal((r) => (r === null ? "user" : null)),

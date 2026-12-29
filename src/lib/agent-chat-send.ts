@@ -42,7 +42,8 @@ export function cleanChatText(text: string): string {
   // eslint-disable-next-line no-control-regex
   const clean = text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").trim();
   // 끝이 `@이름` 이면 파일 고르기 목록이 떠서 Enter 가 "고르기"가 된다 — 빈칸 하나로 닫는다.
-  return /(?:^|\s)@\S*$/.test(clean) ? `${clean} ` : clean;
+  // 정규식 속 따옴표는 \x22 로 적는다 — 한글 문구 검사(e2e 66)가 짝 없는 따옴표를 문자열의 시작으로 읽는다.
+  return /(?:^|\s)@(?:\x22[^\x22\n]*\x22|\S*)$/.test(clean) ? `${clean} ` : clean;
 }
 
 export async function sendChatMessage(raw: string, io: ChatSendIo): Promise<ChatSendResult> {

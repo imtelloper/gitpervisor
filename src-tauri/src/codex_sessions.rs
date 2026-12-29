@@ -221,6 +221,8 @@ pub(crate) struct CodexStart {
     pub setting: ModelSetting,
     /// `-p/--profile` 로 떴다 — 프로필이 모델을 정할 수 있는데 프로필 표는 읽지 않는다.
     pub profile: bool,
+    /// 일하는 폴더 — 첫 말을 하기 전에는 스레드가 없어 여기서만 안다(채팅의 `@` 목록). 명령줄만 풀었을 때는 빈 글.
+    pub cwd: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1189,7 +1191,7 @@ mod tests {
         let plain = Some(CodexArgv::default());
         assert_eq!(argv("codex.exe"), plain);
         let started = |model: Option<&str>, effort: Option<&str>, profile: bool| {
-            Some(CodexArgv { start: CodexStart { setting: ModelSetting { model: model.map(Into::into), effort: effort.map(Into::into) }, profile }, ..Default::default() })
+            Some(CodexArgv { start: CodexStart { setting: ModelSetting { model: model.map(Into::into), effort: effort.map(Into::into) }, profile, ..Default::default() }, ..Default::default() })
         };
         // 시작 모델 — 첫 기록 전의 칩은 이것으로 그린다(config 기본값이 아니라).
         assert_eq!(argv("codex -m gpt-6-luna fix the bug"), started(Some("gpt-6-luna"), None, false));
