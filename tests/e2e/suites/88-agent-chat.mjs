@@ -96,6 +96,9 @@ export async function run({ cdp, report: r }) {
     r.check("누르면 지난 대화가 보인다", /빌드해줘[\s\S]*고쳤습니다/.test(first || ""), J((first || "").slice(0, 200)));
     r.check("도구 호출은 한 줄로 접고 실패는 접혀 있어도 센다", /도구 2개\s*· 파일 1개 수정\s*· 1개 실패/.test(first || "") && !/Bash/.test(first || ""), J((first || "").slice(0, 200)));
     r.check("답 속의 외부 그림은 그리지 않는다(밖으로 요청이 나간다)", (await cdp.eval(`${CHAT()}.querySelectorAll('img').length`)) === 0);
+    await cdp._send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2, button: "none" }); // 단추 위에 있으면 title 이 빈다
+    const bar = await poll(() => cdp.eval(`(()=>{ const s=${CHAT()}.querySelector('[role="log"]'); return { under: ${button("터미널로 보기")}.closest('.absolute').getBoundingClientRect().bottom, first: s.querySelector('[data-chat-row]').getBoundingClientRect().top + s.scrollTop }; })()`));
+    r.check("칸 위쪽 도구 줄이 첫 말을 가리지 않는다", bar?.first >= bar?.under, J(bar));
     r.check("터미널 크기는 그대로다", (await size()) === before, `${before} → ${await size()}`);
     await click(`[...${CHAT()}.querySelectorAll('summary')][0]`);
     const run1 = await poll(chatText, (t) => /Bash\s*npm run build/.test(t || ""));

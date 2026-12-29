@@ -120,7 +120,7 @@ function AgentChatOverlay({ termId }: { termId: string }) {
           const el = e.currentTarget;
           setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < AT_BOTTOM_PX);
         }}
-        className="min-h-0 flex-1 select-text space-y-3 overflow-y-auto py-3 pl-4 pr-8 outline-none [overflow-anchor:none]"
+        className="min-h-0 flex-1 select-text space-y-3 overflow-y-auto pb-3 pl-4 pr-8 pt-10 outline-none [overflow-anchor:none]"
       >
         {(skip > 0 || page.olderFrom !== null) && (
           <button

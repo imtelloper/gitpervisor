@@ -46,6 +46,9 @@ test("입력칸에 우리 글만 있을 때만 참이다", () => {
 
 test("Codex 의 고르는 창과 입력칸을 가른다", () => {
   assert.equal(screenAwaitsChoice(CODEX_TRUST), true);
+  // Codex 0.180.0 의 묻는 창(2026-12-29 실화면) — 고르는 줄이 두 칸 들여져 있다.
+  const asks = ["› 무엇이든 물어봐", "", "  Question 1/2 (2 unanswered)", "  어떤 색으로 할까요?", "", "  › 1. 파랑               차분함", "    2. 빨강               눈에 띔", "", "  tab to add notes | enter to submit answer"];
+  assert.equal(screenAwaitsChoice({ lines: asks, cursorRow: 8, cursorCol: 0 }), true, "들여 그린 묻는 창");
   assert.equal(screenAwaitsChoice({ lines: ["› 1. 먼저 이것부터", "", "› Ask Codex to do anything"], cursorRow: 2, cursorCol: 2 }), false, "지난 내 말은 창이 아니다");
 });
 

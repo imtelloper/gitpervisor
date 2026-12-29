@@ -66,9 +66,33 @@ pub(crate) struct Rollout {
     pub path: PathBuf,
     /// 파일 이름 끝의 uuid(소문자) — `session_meta.payload.id` 와 같다.
     pub id: String,
+    /// 마지막으로 쓰인 시각 — 파일의 수정 시각과 마지막 줄의 시각 가운데 늦은 쪽([`last_line_ms`]).
     pub mtime_ms: i64,
     /// 세션 기록 목록 캐시의 키(경로·mtime·크기) — 진행 중인 세션은 자라므로 mtime 만으로는 모자랄 수 있다.
     pub size: u64,
+}
+
+/// 마지막 줄을 찾는 꼬리 창 — 끝난 턴의 마지막 줄은 수백 바이트다. 이 안에 없으면 수정 시각만 믿는다.
+const LAST_LINE_BYTES: u64 = 1024 * 1024;
+
+/// 마지막 줄의 시각. Windows 는 데몬이 파일을 연 채 덧붙이면 수정 시각이 만든 때에 멈춘다 — 끝난 세션도 그대로다(codex 0.180,
+/// 2026-12-29 실측: 이 기계 653개 가운데 257개). 그 값만 보던 동안 같은 폴더에서 Codex 를 끄고 곧바로 다시 켜면 새 대화를 끝내 못 찾았다.
+fn last_line_ms(path: &Path) -> Option<i64> {
+    scan_lines_from_end_capped(path, LAST_LINE_BYTES, |l| parse_rfc3339_ms(l.strip_prefix(r#"{"timestamp":""#)?.split('"').next()?))
+}
+
+/// 경로 → (크기, 마지막 줄의 시각) — 자라지 않은 파일은 다시 열지 않는다.
+static LAST_LINE_CACHE: Mutex<BTreeMap<PathBuf, (u64, Option<i64>)>> = Mutex::new(BTreeMap::new());
+
+fn raise_to_last_line(rollouts: &mut [Rollout]) {
+    let mut cache = LAST_LINE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let grown: Vec<&Rollout> = rollouts.iter().filter(|r| cache.get(&r.path).is_none_or(|(size, _)| *size != r.size)).collect();
+    for (r, ms) in read_parallel(&grown, |r| last_line_ms(&r.path)) {
+        cache.insert(r.path.clone(), (r.size, ms));
+    }
+    for r in rollouts {
+        r.mtime_ms = r.mtime_ms.max(cache.get(&r.path).and_then(|(_, ms)| *ms).unwrap_or(0));
+    }
 }
 
 /// `sessions/YYYY/MM/DD/rollout-*-<uuid>.jsonl` 전부. 날짜 폴더로 자르지 않는다 — 이어서 연 옛 세션은 처음 만든 날짜 폴더에
@@ -96,14 +120,16 @@ pub(crate) fn list_rollouts(home: &Path) -> Vec<Rollout> {
         let Ok(rd) = std::fs::read_dir(&day) else { continue };
         for e in rd.flatten() {
             let Some(id) = e.file_name().to_str().and_then(rollout_id) else { continue };
-            // 지우는 중이거나 링크면 건너뛴다 — 다음 회차에 다시 본다.
-            let Ok(meta) = e.metadata() else { continue };
+            // 지우는 중이거나 링크면 건너뛴다 — 다음 회차에 다시 본다. `e.metadata()` 는 Windows 에서 폴더 항목에 적힌 크기라 남이 연 채
+            // 덧붙이는 파일에서는 옛 값일 수 있다 — 파일을 열어 묻는다.
+            let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
             if !meta.is_file() {
                 continue;
             }
             out.push(Rollout { path: e.path(), id, mtime_ms: meta.modified().map_or(0, mtime_ms), size: meta.len() });
         }
     }
+    raise_to_last_line(&mut out);
     out
 }
 
@@ -359,6 +385,8 @@ pub(crate) enum CodexPick {
 /// 꺼진 TUI 가 마지막으로 보인 뒤에도 그것의 쓰기로 칠 시간 — 관찰은 폴링(15~20초) 사이로만 하므로 실제 종료는 마지막
 /// 관찰보다 늦고, 데몬이 그 뒤에 rollout 을 한 번 더 쓸 수 있다.
 const GONE_GRACE_MS: i64 = 30_000;
+/// 안 보이는 것을 확인한 뒤의 여유 — 그때는 이미 꺼져 있었으므로 데몬이 남은 줄을 마저 쓸 시간만 준다.
+const GONE_FLUSH_MS: i64 = 2_000;
 /// 꺼진 TUI 의 관찰 기록을 들고 있는 기간(관찰 메모리가 끝없이 자라지 않게).
 const OBS_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -376,6 +404,15 @@ struct TuiSeen {
     pid: u32,
     start_ms: i64,
     last_seen_ms: i64,
+    /// 처음으로 안 보인 회차.
+    gone_ms: Option<i64>,
+}
+
+impl TuiSeen {
+    /// 이때까지 쓰인 것은 이 TUI 의 것일 수 있다.
+    fn may_write_until(&self) -> i64 {
+        (self.last_seen_ms + GONE_GRACE_MS).min(self.gone_ms.map_or(i64::MAX, |g| g + GONE_FLUSH_MS))
+    }
 }
 
 /// 프로세스 수명 동안만 드는 관찰 메모리(저장하지 않는다) — cwd 별로 본 TUI 전부와, TUI 마다 마지막으로 모호하지 않게 고른 스레드.
@@ -388,7 +425,7 @@ pub(crate) struct CodexObs {
 
 /// 실행 중인 Codex TUI 의 스레드를 고른다. 같은 cwd 에 TUI 가 둘 이상 살아 있으면 모두 Unknown. 하나(A)뿐이면:
 /// 1) 같은 cwd·TUI 가 쓴 대화형 최상위 스레드 중 A 시작 −2초 뒤 수정됐고, 같은 cwd 의 다른 TUI B 가 살아 있던 구간
-///    [B 시작 −2초, B 마지막 관찰 +30초] 밖에서 수정된 가장 최근 것 — TUI 안의 /resume·/new 를 따라간다. 고르면 기억한다.
+///    [B 시작 −2초, B 마지막 관찰 +30초 또는 안 보이는 것을 확인한 때 +2초 가운데 이른 쪽] 밖에서 수정된 가장 최근 것 — TUI 안의 /resume·/new 를 따라간다. 고르면 기억한다.
 /// 2) 없으면 기억해 둔 A 의 스레드(경합 전에 고른 것). 3) 없으면 argv 의 `resume <uuid>`(기록이 없으면 Unknown).
 /// 4) 그것도 없으면 Fresh — 단 A 와 수명이 겹친 다른 TUI 가 그 cwd 에 있었으면 Unknown(그 TUI 의 쓰기를 못 가른다).
 /// ponytail: 남은 천장 — 두 폴링 사이(~20초 안)에 떠서 rollout 을 쓰고 꺼진 TUI 는 관찰에 안 잡혀 그 스레드가 A 에 붙을 수
@@ -405,8 +442,11 @@ impl CodexObs {
             let seen = self.by_cwd.entry(cwd_key(t.cwd)).or_default();
             match seen.iter_mut().find(|s| (s.pid, s.start_ms) == (t.pid, t.start_ms)) {
                 Some(s) => s.last_seen_ms = now_ms,
-                None => seen.push(TuiSeen { pid: t.pid, start_ms: t.start_ms, last_seen_ms: now_ms }),
+                None => seen.push(TuiSeen { pid: t.pid, start_ms: t.start_ms, last_seen_ms: now_ms, gone_ms: None }),
             }
+        }
+        for s in self.by_cwd.values_mut().flatten().filter(|s| !alive.contains(&(s.pid, s.start_ms))) {
+            s.gone_ms.get_or_insert(now_ms);
         }
         // 오래전에 꺼진 것은 버린다 — 단 지금 살아 있는 TUI 와 수명이 겹쳤던 것은 그 TUI 가 살아 있는 동안 남긴다(그동안 쓰인
         // rollout 을 계속 빼야 한다).
@@ -431,7 +471,7 @@ impl CodexObs {
         if others.iter().any(|s| alive.contains(&(s.pid, s.start_ms))) {
             return CodexPick::Unknown;
         }
-        let contested = |mtime: i64| others.iter().any(|s| (s.start_ms - START_TOLERANCE_MS..=s.last_seen_ms + GONE_GRACE_MS).contains(&mtime));
+        let contested = |mtime: i64| others.iter().any(|s| (s.start_ms - START_TOLERANCE_MS..=s.may_write_until()).contains(&mtime));
         let usable = |r: &Rollout, m: &SessionMeta| m.interactive_root && m.tui && m.id == r.id;
         let thread = |r: &Rollout, m: &SessionMeta| CodexThread { id: r.id.clone(), cwd: strip_verbatim(&m.cwd), rollout: r.path.clone(), mtime_ms: r.mtime_ms };
         let recent = cands
@@ -1340,6 +1380,42 @@ mod tests {
         // A 와 수명이 겹치지 않은 새 TUI 는 기록이 없으면 Fresh 다.
         let d = tui(4, b.start_ms + 500 * s, cwd);
         assert_eq!(obs.pick_all(d.start_ms + 5 * s, &[d], &[(&tb, &m2)])[&4], CodexPick::Fresh, "B was last seen long before D started");
+    }
+
+    /// 끄고 곧바로 다시 켠 Codex — 앞의 것이 꺼진 것을 확인한 뒤에 쓰인 기록은 새 것의 대화다(30초를 기다리지 않는다).
+    #[test]
+    fn codex_sessions_pick_finds_the_new_tui_right_after_the_old_one_quit() {
+        let cwd = r"F:\work";
+        let t0 = 1_800_000_000_000;
+        let (old, new) = (tui(1, t0, cwd), tui(2, t0 + 60_000, cwd));
+        let (m1, m2) = (meta(U1, cwd, true), meta(U2, cwd, true));
+        let ta = rollout(U1, t0 + 50_000);
+        let mut obs = CodexObs::new();
+        obs.pick_all(t0 + 58_000, &[old], &[(&ta, &m1)]);
+        // 첫 줄은 앞의 것이 살아 있었을 수도 있는 때에 쓰였다.
+        let tb = rollout(U2, t0 + 61_000);
+        assert_ne!(id_of(&obs.pick_all(t0 + 62_000, &[new], &[(&ta, &m1), (&tb, &m2)])[&2]), U1);
+        let tb = rollout(U2, t0 + 65_000);
+        assert_eq!(id_of(&obs.pick_all(t0 + 66_000, &[new], &[(&ta, &m1), (&tb, &m2)])[&2]), U2);
+    }
+
+    #[test]
+    fn codex_sessions_last_write_comes_from_the_last_line_when_mtime_is_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions").join("2026").join("12").join("29");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-2026-12-29T11-52-58-{U1}.jsonl"));
+        let line = |at: &str| format!("{{\"timestamp\":\"{at}\",\"type\":\"event_msg\",\"payload\":{{}}}}\n");
+        let stuck = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let write = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(stuck).unwrap();
+            list_rollouts(dir.path())[0].mtime_ms
+        };
+        let (first, later) = ("2026-12-29T02:53:01.056Z", "2026-12-29T02:53:11.177Z");
+        assert_eq!(Some(write(line(first))), parse_rfc3339_ms(first));
+        assert_eq!(Some(write(line(first) + &line(later))), parse_rfc3339_ms(later), "a grown file is read again");
+        assert_eq!(write("garbage\n".into()), 1_000_000, "falls back to the file time");
     }
 
     #[test]

@@ -40,10 +40,11 @@ export function inputBoxHoldsOnly(s: AgentScreen, text: string): boolean {
   return box === squash(text) || /^\[Pasted[^[\]]*\]$/.test(box);
 }
 
-/** 화면으로 보는 "사람을 기다리는 중" — 상태 파일이 없는 Codex 용. 고르는 창은 마지막 `›` 줄이 `› 1. …` 꼴이다(신뢰 확인 창 실화면). */
+/** 화면으로 보는 "사람을 기다리는 중" — 상태 파일이 없는 Codex 용. 고르는 창은 마지막 `›` 줄이 `› 1. …` 꼴이다(신뢰 확인 · 승인 창 실화면).
+ *  묻는 창(`request_user_input`)은 두 칸 들여 그린다. */
 export function screenAwaitsChoice(s: AgentScreen): boolean {
-  const last = s.lines.filter((l) => /^›\s/.test(l)).pop();
-  return last !== undefined && /^›\s+\d+\.\s/.test(last);
+  const last = s.lines.filter((l) => /^\s*›\s/.test(l)).pop();
+  return last !== undefined && /^\s*›\s+\d+\.\s/.test(last);
 }
 
 /** 떠 있는 창(질문)의 줄 — 마지막 칸막이 줄 아래 전부. 입력칸이 있는 평소 화면이면 칸막이 아래가 상태 줄뿐이다. */

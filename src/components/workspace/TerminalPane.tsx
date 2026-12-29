@@ -137,7 +137,7 @@ export function TerminalPane({
             투명해지지 않게 하는 대비책이다 — 메뉴는 버튼의 형제라 부모 opacity를 그대로 받는다. */}
         {/* 칸 헤더가 컨트롤을 맡은 칸(플로팅 창 분할 — PaneTree `headers`)은 빈 상자가 뜨지 않게 아예 그리지 않는다. */}
         {controls && (
-          <div className="absolute right-1 top-1 z-30 flex items-center gap-0.5 rounded-md border border-edge bg-panel/95 p-0.5 opacity-0 shadow-lg transition-opacity focus-within:opacity-100 group-hover/pane:opacity-100">
+          <div className="absolute right-1 top-1 z-30 flex flex-wrap items-center justify-end gap-0.5 rounded-md border border-edge bg-panel/95 p-0.5 opacity-0 shadow-lg transition-opacity focus-within:opacity-100 group-hover/pane:opacity-100">
             {controls}
           </div>
         )}
