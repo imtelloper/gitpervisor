@@ -70,11 +70,12 @@ function AgentChatOverlay({ termId }: { termId: string }) {
       if (!chat.olderLoading) keepFromBottom.current = null;
     } else if (atBottom) el.scrollTop = el.scrollHeight;
   }, [page?.items, sent, skip, revealPx, busy, atBottom, chat.olderLoading, jumpTo, question?.id]);
-  // 카드의 단추는 답하면 사라진다 — 초점이 떠돌지 않게 입력칸으로 옮긴다.
+  // 카드의 단추는 답하면 사라진다 — 초점이 떠돌지 않게 입력칸으로 옮긴다. macOS 의 웹뷰는 누른 단추에 초점을 주지 않고 그것을 담은 목록에 준다.
   useEffect(() => {
     if (!question) return;
     return () => {
-      if (document.activeElement === document.body) agentChatComposer(termId)?.focus();
+      const at = document.activeElement;
+      if (at === document.body || at === scroller.current) agentChatComposer(termId)?.focus();
     };
   }, [question?.id, termId]);
   const prompts = useMemo(() => rows.flatMap((r) => (r.kind === "prompt" ? [{ id: r.id, text: r.item.text }] : [])), [page?.items]);

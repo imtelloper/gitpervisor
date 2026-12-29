@@ -1,0 +1,67 @@
+# 채팅 보기 e2e(88)를 Linux(WebKitGTK) · macOS(WKWebView)의 실제 앱 창에서 돌린다 — 손으로만(Actions › chat-webkit › Run workflow).
+# 이 웹뷰들에는 CDP 가 없어 개발기의 shard.mjs 로는 못 본다. 단언마다 찍은 화면이 shots-* 로 남는다. 설계 DOCS/agent-chat-view-design.md §9.
+name: chat-webkit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+
+      - uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: chat-webkit-${{ matrix.platform }}
+
+      - name: Install Ubuntu system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential libxdo-dev xvfb xdotool openbox imagemagick dbus-x11 fonts-noto-cjk
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      # 대화 기록 읽기 · Codex 세션 찾기 — 경로와 프로세스 표가 OS 마다 다르다.
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --lib -- agent_chat codex_ claude_resume
+
+      # 설치본과 다른 identifier 로 굽는다 — 앱이 설치본 것으로 구운 e2e 실행을 거절한다(lib.rs).
+      - name: Build the debug app
+        working-directory: src-tauri
+        run: TAURI_CONFIG="$(cat tauri.dev.conf.json)" cargo build
+
+      - name: Chat view in the real window
+        timeout-minutes: 15
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- bash -c 'openbox & sleep 1; node tests/e2e/webkit.mjs src-tauri/target/debug/gitpervisor shots'
+          else
+            node tests/e2e/webkit.mjs src-tauri/target/debug/gitpervisor shots
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: shots-${{ matrix.platform }}
+          path: shots

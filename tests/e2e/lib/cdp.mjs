@@ -54,7 +54,7 @@ async function locate(explicitPort) {
   );
 }
 
-class Cdp {
+export class Cdp {
   constructor(ws) {
     this._ws = ws;
     this._id = 0;

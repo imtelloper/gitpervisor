@@ -129,7 +129,7 @@ export async function run({ cdp, report: r }) {
     const clearDraft = () => cdp.eval(`(()=>{ const t=${CHAT()}.querySelector('textarea'); t.focus(); t.select(); document.execCommand('delete'); })()`);
     await click(`${CHAT()}.querySelector('textarea')`);
     await type("/gpv");
-    const skills = await poll(options, (o) => o?.some((x) => /gpv-e2e/.test(x)));
+    const skills = await poll(options, (o) => /gpv-e2e/.test(o?.[0] ?? "")); // 한 글자씩 들어가면 `/g` 의 목록이 먼저 보인다
     r.check("/ 를 치면 더해진 스킬이 설명과 함께 뜬다", skills?.[0] === "/gpv-e2e:살피기 가짜 스킬 설명", J(skills));
     await enter();
     r.check("Enter 는 고르기다 — 글에 넣기만 하고 보내지 않는다", (await poll(draft, (d) => /살피기 $/.test(d || ""))) === "/gpv-e2e:살피기 " && keys().length === 0, J([await draft(), keys()]));
