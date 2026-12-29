@@ -284,7 +284,7 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
   정보만 있는 HDR 은 FFmpeg 로 열지 않는다.
 - JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows, macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다. Gitpervisor 가 받는
   FFmpeg 9.0.1 에는 그 디코더가 없다(Windows essentials, Linux amd64 · macOS arm64 판에서 확인). 투명한 JPEG XL 은 FFmpeg 8.1 이상이 필요하고
-  CMYK 는 열지 않는다. 확장이 깔린 Windows 와 macOS 에서는 보지 못했다.
+  CMYK 는 열지 않는다. macOS 에서 열리는 것은 CI 에서 봤고(2026-12-29), 확장이 깔린 Windows 에서는 보지 못했다.
 - Windows 와 Linux 에서 OpenEXR 은 FFmpeg 8.0 이상이 있어야 열린다. macOS 는 FFmpeg 가 없거나 못 열면 운영체제가 여는데, 이때 흰색보다 밝은
   곳은 잘린다(코드로 본 것이고 macOS 에서 재지는 않았다). 표시 창이 0,0 에서 시작하지 않는 것, 휘도 · 색차로 담은 것, 깊은(deep) 데이터, 타일로
   저장한 DWAA · DWAB 는 FFmpeg 가 틀린 그림을 내므로 거절한다. 여러 장이 든 파일은 색이 있는 첫 장만 연다.
@@ -365,7 +365,8 @@ Leica RWL · PowerShot G5 CRW 를 열어 봤다. 이미지 확장이 없는 상�
 0015 까지 넣은 것(2026-12-27)은 Windows 11 가상 컴퓨터에서 탐색기로 복사한 파일을 실제 키로 붙여 봤다: 그림 하나, 그림 둘과 txt(그림 둘만 나란히 놓이고 실행 취소 한 번에 둘 다 사라짐).
 Linux 는 2026-12-29 에 CI 가 만든 실행 파일(0017 까지)을 화면 없는 X11(Xvfb) · sway · GNOME 의 창 관리자(mutter)에 띄워, 클립보드에 둔 그림 파일 둘과 글 파일 하나를 실제 키로 붙이면 그림 둘이 나란히 놓이는 것을 봤다.
 0017 까지 넣은 것(2026-12-28)에서는 FFmpeg 8.0 을 넘겨 주고 PQ · HLG AVIF, 투명한 AVIF, OpenEXR, 이름이 `.hif` 인 HEIC(합성 견본)를 놓은 화면을 봤다.
-세 OS 의 CI(`figvisor.yml`)가 실행 파일마다 창을 띄워 사진을 열고, 복사한 그림 파일 둘과 글 파일 하나를 운영체제의 키로 붙여 그림 둘이 놓이는지 본다(2026-12-29 네 러너 모두 통과). 사진 디코더(`vendor/os-still`)의 HEIC · 투명 AVIF · DNG 시험은 다른 두 편집기의 CI 가 macOS 에서 돌린다.
+세 OS 의 CI(`figvisor.yml`)가 실행 파일마다 창을 띄워 사진을 열고, 복사한 그림 파일 둘과 글 파일 하나를 운영체제의 키로 붙여 그림 둘이 놓이는지 본다(2026-12-29 네 러너 모두 통과). macOS 에서는 JPEG XL 견본의 두 색이 화면에 나오는지도 본다.
+Intel Mac 은 손으로 돌리는 `native-editors-intel.yml` 이 같은 것을 한다(2026-12-29 macOS 15 의 x86_64 러너에서 통과). 사진 디코더(`vendor/os-still`)의 HEIC · 투명 AVIF · DNG 시험은 다른 두 편집기의 CI 가 macOS 에서 돌린다.
 
 ## 판 올리기
 

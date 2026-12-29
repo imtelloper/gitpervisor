@@ -356,6 +356,22 @@ async function importIntoFilmvisor(paths) {
   if (result.errors.length) throw new Error(`import: ${result.errors.join(" / ")}`);
 }
 
+/** 열린 시퀀스의 1초를 내보내고 그 파일의 경로를 준다. */
+async function exportSecond(name, settings) {
+  const path = join(work, name);
+  const range = { range: "custom", startSeconds: 2, endSeconds: 3 }; // 첫 1초는 검은 화면에서 밝아진다
+  const { job } = await run("file.exportMedia", { path, ...settings, ...range, wait: false });
+  let state;
+  for (let tries = 0; tries < 240; tries += 1) {
+    state = (await run("jobs.list")).find((entry) => entry.id === job);
+    if (!state || state.finished) break;
+    await sleep(500);
+  }
+  say("exported", name, JSON.stringify(state));
+  if (!existsSync(path) || statSync(path).size < 10_000) throw new Error(`the export left no movie: ${name} ${JSON.stringify(state)}`);
+  return path;
+}
+
 const scenarios = {
   async figvisor() {
     await run("file.new");
@@ -383,18 +399,14 @@ const scenarios = {
       say("no H.264 encoder here:", h264?.reason);
       return;
     }
-    const path = join(work, "demo.mp4");
-    const range = { range: "custom", startSeconds: 2, endSeconds: 3 }; // 첫 1초는 검은 화면에서 밝아진다
-    const { job } = await run("file.exportMedia", { path, format: "h264", ...range, wait: false });
-    let state;
-    for (let tries = 0; tries < 240; tries += 1) {
-      state = (await run("jobs.list")).find((entry) => entry.id === job);
-      if (!state || state.finished) break;
-      await sleep(500);
+    const movies = [await exportSecond("demo.mp4", { format: "h264" })];
+    if (process.platform === "darwin") {
+      // 화질 기준과 HEVC 는 까닭을 적고 거절하는 Mac 이 있다: 나온 것만 다시 연다.
+      for (const [name, settings] of [["quality.mp4", { format: "h264", crf: 23 }], ["hevc.mp4", { format: "hevc" }]]) {
+        await exportSecond(name, settings).then((path) => movies.push(path), (error) => say("declined:", error.message));
+      }
     }
-    say("exported", JSON.stringify(state));
-    if (!existsSync(path) || statSync(path).size < 10_000) throw new Error(`the H.264 export left no movie: ${JSON.stringify(state)}`);
-    await importIntoFilmvisor([path]); // 제 손으로 쓴 그림과 소리를 다시 읽지 못하면 이 컴퓨터의 코덱 연결이 고장난 것이다
+    await importIntoFilmvisor(movies); // 제 손으로 쓴 그림과 소리를 다시 읽지 못하면 이 컴퓨터의 코덱 연결이 고장난 것이다
     await sleep(2000);
     await screenshot("reimported");
   },

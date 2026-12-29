@@ -865,6 +865,16 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       vendor/egui-winit/src/lib.rs
   0063-copied-picture-files-are-pasted-with-the.patch — copied picture files are pasted with the keys under Wayland
       crates/ui-egui/src/app/clipboard/wayland.rs
+  0064-rewrite-turned-text-the-way-upright-text.patch — rewrite turned text the way upright text is
+      crates/edit/src/tests.rs
+      crates/edit/src/text/interp.rs
+      crates/edit/src/text/lines.rs
+      crates/edit/src/text/rewrite.rs
+      crates/edit/src/text_regions/styled.rs
+      crates/engine/src/find_replace.rs
+      crates/engine/src/find_replace/tests.rs
+  0065-put-right-a-euro-sign-windows-reads.patch — put right a euro sign Windows reads as another character
+      crates/ocr/src/system.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition

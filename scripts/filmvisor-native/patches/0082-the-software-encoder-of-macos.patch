@@ -1,0 +1,264 @@
+Filmvisor patch 0082 — the software encoder of macos.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+H.264 and HEVC exports were declined on a Mac whose hardware encoder is missing or does not take the settings.
+The session is asked for with a hardware encoder required first, as before, and then without: the system's own
+software encoder runs, and the job says so and why.
+
+diff --git a/crates/platform/src/hardware_encode.rs b/crates/platform/src/hardware_encode.rs
+index b1699d5..9eb6866 100644
+--- a/crates/platform/src/hardware_encode.rs
++++ b/crates/platform/src/hardware_encode.rs
+@@ -3,7 +3,8 @@
+ //!
+ //! It is the only encoder of these formats on a Mac. The factory declines what it does not take
+ //! (HDR, odd picture sizes, non-square pixels, constant quality, and any configuration VideoToolbox
+-//! cannot create a hardware session for) and notes why, which is the error the export ends with.
++//! cannot create a session for) and notes why, which is the error the export ends with. Where the
++//! hardware does not take the export the system's software encoder does, and the report says so.
+ //! An encoder that fails in the middle of an export reports an error too (the export stops).
+ //! [`h264_available`] and [`hevc_available`] tell the format list whether this machine can do it
+ //! at all.
+@@ -76,18 +77,18 @@ fn opens(profile: VtProfile) -> bool {
+     };
+     let result = VtEncoder::new(probe);
+     if let Err(why) = &result {
+-        log::info!("no hardware encoder for {profile:?}: {why}");
++        log::info!("no encoder for {profile:?}: {why}");
+     }
+     result.is_ok()
+ }
+ 
+-/// Whether this machine has a hardware H.264 encoder (asked once): what makes `Format::H264`
++/// Whether this machine has an H.264 encoder (asked once): what makes `Format::H264`
+ /// available. [`warm_probes`] asks it ahead of the first caller.
+ pub fn h264_available() -> bool {
+     *H264_PROBE.get_or_init(|| opens(VtProfile::High))
+ }
+ 
+-/// Whether this machine has a hardware HEVC encoder (asked once): what makes `Format::Hevc`
++/// Whether this machine has an HEVC encoder (asked once): what makes `Format::Hevc`
+ /// available. [`warm_probes`] asks it ahead of the first caller.
+ pub fn hevc_available() -> bool {
+     *HEVC_PROBE.get_or_init(|| opens(VtProfile::HevcMain))
+@@ -142,7 +143,13 @@ pub fn videotoolbox_encoder_factory(
+     };
+     match HardwareEncoder::open(config) {
+         Ok(enc) => {
+-            filmcraft_export::note_hw_encode_session();
++            match enc.vt.software_because() {
++                Some(why) => {
++                    log::info!("hardware {name} encoding declined: {why}");
++                    filmcraft_export::note_hw_encode_declined_by("VideoToolbox", why);
++                }
++                None => filmcraft_export::note_hw_encode_session(),
++            }
+             Some(Ok(Box::new(enc)))
+         }
+         Err(why) => {
+@@ -293,7 +300,9 @@ impl VideoEncoder for HardwareEncoder {
+         } else {
+             self.encode_planar(f)?
+         };
+-        filmcraft_export::note_hw_encode_frame();
++        if self.hardware().is_some() {
++            filmcraft_export::note_hw_encode_frame();
++        }
+         // the muxer needs the parameter sets after the first group of pictures
+         if f.index == 0 {
+             let params = self.vt.parameter_sets().ok_or_else(|| ExportError::Encode("VideoToolbox returned no parameter sets for the first frame".into()))?;
+@@ -310,7 +319,7 @@ impl VideoEncoder for HardwareEncoder {
+     }
+ 
+     fn hardware(&self) -> Option<&'static str> {
+-        Some("VideoToolbox")
++        self.vt.software_because().is_none().then_some("VideoToolbox")
+     }
+ }
+ 
+@@ -366,13 +375,30 @@ mod tests {
+     fn the_encoder_names_itself_videotoolbox() {
+         match HardwareEncoder::open(config()) {
+             Ok(enc) => {
+-                assert_eq!(enc.hardware(), Some("VideoToolbox"));
++                assert_eq!(enc.hardware(), enc.vt.uses_hardware().then_some("VideoToolbox"));
+                 assert_eq!(enc.id(), "videotoolbox", "the stable identifier");
+             }
+             Err(why) => eprintln!("SKIPPED: no VideoToolbox hardware encoder ({why})"),
+         }
+     }
+ 
++    /// The hardware encodes wherever it can, and the system's software encoder never passes for it.
++    #[test]
++    fn the_hardware_encoder_comes_first_and_the_software_one_says_so() {
++        for profile in [VtProfile::High, VtProfile::HevcMain] {
++            let config = VtConfig { profile, ..config() };
++            let hardware = VtEncoder::on(config.clone(), VtInput::Nv12, true);
++            assert!(hardware.as_ref().is_ok_and(VtEncoder::uses_hardware) || hardware.is_err(), "{profile:?}: a requirement that is not kept");
++            match VtEncoder::new(config) {
++                Ok(enc) => {
++                    assert!(enc.uses_hardware() || hardware.is_err(), "{profile:?}: the software encoder ran beside a hardware one");
++                    assert_eq!(enc.software_because().is_none(), enc.uses_hardware(), "{profile:?}");
++                }
++                Err(why) => eprintln!("SKIPPED {profile:?}: no VideoToolbox encoder ({why})"),
++            }
++        }
++    }
++
+     #[test]
+     fn rgba_input_is_tried_first() {
+         let mut attempted = false;
+diff --git a/crates/platform/src/videotoolbox_encode.rs b/crates/platform/src/videotoolbox_encode.rs
+index 813694b..a069580 100644
+--- a/crates/platform/src/videotoolbox_encode.rs
++++ b/crates/platform/src/videotoolbox_encode.rs
+@@ -1,13 +1,14 @@
+-//! VideoToolbox (macOS) hardware H.264 and HEVC encoding.
++//! VideoToolbox (macOS) H.264 and HEVC encoding.
+ //!
+ //! An FFI module of this crate (docs/adr/0001-platform-ffi.md): every `unsafe` block has a
+ //! `// SAFETY:` comment, no panic may unwind into VideoToolbox (the output callback runs under
+ //! `catch_unwind`), and every failure is a `Result` whose reason the
+ //! export shows.
+ //!
+-//! A compression session is created with a hardware encoder *required*, so a machine without one
+-//! is declined up front. Frame reordering (B-frames) is off, so compressed frames come out in
+-//! presentation order with decode time = presentation time.
++//! A compression session is created with a hardware encoder *required* first; where there is none, or
++//! it does not take the configuration, the system's own software encoder is asked, and
++//! [`VtEncoder::software_because`] says why. Frame reordering (B-frames) is off, so compressed
++//! frames come out in presentation order with decode time = presentation time.
+ //!
+ //! Pictures go in one of two ways ([`VtInput`]). On the RGB path ([`VtEncoder::with_rgba_input`],
+ //! [`VtEncoder::encode_rgba`]) the export's straight sRGB RGBA8 picture is copied into a `32BGRA`
+@@ -461,6 +462,8 @@ pub struct VtEncoder {
+     attrs: CFRetained<CFDictionary<CFString, CFType>>,
+     /// Pictures submitted so far.
+     submitted: u64,
++    /// Why no hardware encoder runs this session, when the system's software one does.
++    software_because: Option<String>,
+ }
+ 
+ // SAFETY: the session and its callback state are `Send` (see `Session`); the dictionary of source
+@@ -521,6 +524,18 @@ impl VtEncoder {
+     }
+ 
+     fn with_input(config: VtConfig, input: VtInput) -> Result<VtEncoder, String> {
++        Self::on(config.clone(), input, true).or_else(|why| {
++            let mut encoder = Self::on(config, input, false).map_err(|software| format!("{why}; the system's software encoder: {software}"))?;
++            // Without the requirement VideoToolbox may still pick the hardware.
++            if !encoder.uses_hardware() {
++                encoder.software_because = Some(why);
++            }
++            Ok(encoder)
++        })
++    }
++
++    /// A session on a hardware encoder, or on whichever one the system picks.
++    pub(crate) fn on(config: VtConfig, input: VtInput, hardware: bool) -> Result<VtEncoder, String> {
+         let (w, h) = (config.width, config.height);
+         if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+             return Err(format!("picture size {w}x{h}"));
+@@ -563,7 +578,7 @@ impl VtEncoder {
+                     VtCodec::H264 => kCMVideoCodecType_H264,
+                     VtCodec::Hevc => kCMVideoCodecType_HEVC,
+                 },
+-                Some(spec.as_ref()),
++                hardware.then_some(spec.as_ref()),
+                 Some(attrs.as_ref()),
+                 None,
+                 Some(output_callback),
+@@ -571,7 +586,10 @@ impl VtEncoder {
+                 NonNull::from(&mut out),
+             )
+         };
+-        let session = NonNull::new(out).filter(|_| status == 0).ok_or_else(|| format!("VTCompressionSessionCreate failed ({status})"))?;
++        let session = NonNull::new(out).filter(|_| status == 0).ok_or_else(|| {
++            log::info!("VTCompressionSessionCreate failed ({status}) for {codec:?} {w}x{h}, hardware required: {hardware}");
++            if hardware { "this Mac has no hardware encoder for it" } else { "macOS has no encoder for it" }.to_string()
++        })?;
+         // SAFETY: a created session is returned retained (+1); `CFRetained` takes that reference over.
+         let session = Session { session: unsafe { CFRetained::from_raw(session) }, shared };
+         Self::configure(&session.session, &config)?;
+@@ -580,7 +598,7 @@ impl VtEncoder {
+         require(unsafe { session.session.prepare_to_encode_frames() }, "to prepare the encoder")?;
+         // SAFETY: the session is valid; the pool (if any) is returned retained.
+         let pool = unsafe { session.session.pixel_buffer_pool() };
+-        Ok(VtEncoder { session, config, input, pool, attrs, submitted: 0 })
++        Ok(VtEncoder { session, config, input, pool, attrs, submitted: 0, software_because: None })
+     }
+ 
+     fn configure(session: &VTCompressionSession, c: &VtConfig) -> Result<(), String> {
+@@ -664,9 +682,12 @@ impl VtEncoder {
+         Ok(())
+     }
+ 
+-    /// Whether VideoToolbox says this session runs on a hardware encoder. The session is created
+-    /// with one required, so it should always hold; asking (and testing it) means a requirement
+-    /// dropped by accident could never turn into a silent software encode.
++    /// Why the system's software encoder runs and not a hardware one; `None` on the hardware.
++    pub fn software_because(&self) -> Option<&str> {
++        self.software_because.as_deref()
++    }
++
++    /// Whether VideoToolbox says this session runs on a hardware encoder.
+     pub fn uses_hardware(&self) -> bool {
+         // SAFETY: reading an immutable framework constant.
+         let key: &CFString = unsafe { kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder };
+diff --git a/crates/platform/tests/it/hardware_encode.rs b/crates/platform/tests/it/hardware_encode.rs
+index 72ab85c..2c48f01 100644
+--- a/crates/platform/tests/it/hardware_encode.rs
++++ b/crates/platform/tests/it/hardware_encode.rs
+@@ -749,24 +749,3 @@ fn ffmpeg_decodes_what_the_hevc_encoder_writes() {
+         }
+     }
+ }
+-
+-/// The sessions are created with a hardware encoder required; ask VideoToolbox whether it agrees, so
+-/// that a requirement dropped by accident could never become a silent software encode.
+-#[test]
+-fn the_sessions_run_on_the_hardware_encoder() {
+-    let config = |profile| VtConfig {
+-        width: W,
+-        height: H,
+-        timescale: 30,
+-        frame_duration: 1,
+-        keyframe_interval: 30,
+-        profile,
+-        rate: VtRate::Vbr { target_kbps: 6000, max_kbps: 9000 },
+-    };
+-    for (name, profile) in [("H.264", VtProfile::High), ("HEVC", VtProfile::HevcMain)] {
+-        match VtEncoder::new(config(profile)) {
+-            Ok(enc) => assert!(enc.uses_hardware(), "{name}: VideoToolbox does not report a hardware encoder for the session"),
+-            Err(why) => eprintln!("SKIPPED {name}: no hardware encoder ({why})"),
+-        }
+-    }
+-}
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 02bcdba..e680328 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -6153,6 +6153,9 @@
+ @msg	hardware encoding declined ({why}); the software {format} encoder ran	하드웨어 인코더를 쓸 수 없어({why}) 소프트웨어 {format} 인코더로 만들었습니다
+ @msg	no NVIDIA encoder driver	NVIDIA 인코더 드라이버가 없습니다
+ @msg	no NVIDIA adapter	NVIDIA 그래픽 카드가 없습니다
++@msg	this Mac has no hardware encoder for it	이 Mac에는 하드웨어 인코더가 없습니다
++@msg	macOS has no encoder for it	macOS에 인코더가 없습니다
++@msg	the system's software encoder: {why}	시스템의 소프트웨어 인코더: {why}
+ @msg	job: Exporting {n} frames ({format})	job: {n}프레임 내보내는 중({format})
+ @msg	job: Exporting {n} frames ({format}), pass {k} of {of}	job: {n}프레임 내보내는 중({format}), {of}패스 중 {k}번째
+ @msg	job: Exporting audio ({format})	job: 소리 내보내는 중({format})
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index c61e351..74621a7 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -178,6 +178,10 @@ mod tests {
+         let declined = "hardware encoding declined (NVENC: no NVIDIA encoder driver); the software H.264 encoder ran";
+         let told = "하드웨어 인코더를 쓸 수 없어(NVENC: NVIDIA 인코더 드라이버가 없습니다) 소프트웨어 H.264 인코더로 만들었습니다";
+         assert_eq!(shown(&format!("Done in 3.8s (software H.264 - {declined})")), format!("3.8초 만에 끝남(소프트웨어 H.264 - {told})"));
++        assert_eq!(
++            shown("Done in 9.1s (software H.265 - hardware encoding declined (VideoToolbox: this Mac has no hardware encoder for it); the software H.265 encoder ran)"),
++            "9.1초 만에 끝남(소프트웨어 H.265 - 하드웨어 인코더를 쓸 수 없어(VideoToolbox: 이 Mac에는 하드웨어 인코더가 없습니다) 소프트웨어 H.265 인코더로 만들었습니다)"
++        );
+         assert_eq!(shown("Done in 3.8s (software H.264)"), "3.8초 만에 끝남(소프트웨어 H.264)");
+         assert_eq!(shown("Done in 0.6s (NVENC H.264)"), "0.6초 만에 끝남(NVENC H.264)");
+         assert_eq!(shown_event(&jobs, &format!("Export a.mp4: {declined}")), format!("a.mp4 내보내기: {told}"));

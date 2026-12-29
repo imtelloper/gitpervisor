@@ -1,0 +1,378 @@
+Pdfvisor patch 0064 — rewrite turned text the way upright text is
+
+Base: v0.23.2 + 0001-0063.
+
+A turned paragraph went through the single-style path: mixed fonts, sizes and colours became one, a character the
+font lacks took the whole paragraph to another font (so Find and replace skipped it), and formatting part of it or
+typing Old Hangul was refused. Its lines are now read with the page turned so that they run along the x axis, and the
+styled path lays them out. Recognized (invisible) text and justified paragraphs stay on the single-style path.
+
+A run replaced under /ActualText also starts and ends along its baseline now, not at the sides of its upright box:
+a turned paragraph with Hangul in it reopened as several.
+
+- Test: one paragraph upright and turned by 30, 90, 180 and 270 degrees is rewritten alike, run by run; Find and replace
+  keeps the font of a turned match beside a character it lacks.
+
+diff --git a/crates/edit/src/tests.rs b/crates/edit/src/tests.rs
+index f104c2f7f..31b9ee25d 100644
+--- a/crates/edit/src/tests.rs
++++ b/crates/edit/src/tests.rs
+@@ -8885,12 +8885,10 @@ fn old_hangul_and_emoji_are_written_into_page_text() {
+             line.rect[2] - line.rect[0]
+         };
+         assert!(width("\u{1112}\u{119E}\u{11AB}") < width("한") * 1.5);
+-        // Turned text is written a character at a time, which would take the syllable apart.
++        // Turned text takes them too.
+         let mut turned = text_page("BT /F1 12 Tf 0 1 -1 0 72 400 Tm (Turned) Tj ET");
+-        let before = write_incremental(&turned, &SaveOptions::default()).unwrap();
+-        let err = text::rewrite_block(&mut turned, 0, 0, Some(old), &text::BlockStyle::default()).unwrap_err().to_string();
+-        assert!(err.contains("old Hangul"), "{err}");
+-        assert_eq!(write_incremental(&turned, &SaveOptions::default()).unwrap(), before);
++        text::rewrite_block(&mut turned, 0, 0, Some(old.trim()), &text::BlockStyle::default()).unwrap();
++        assert_eq!(read(&reopen(&turned)), [old.trim()]);
+     }
+     // More is typed after it.
+     let more = format!("{typed} 😄");
+@@ -10379,20 +10377,77 @@ fn turned_paragraph_keeps_its_line_breaks_when_a_word_is_added() {
+     text::rewrite_block(&mut doc, 0, 0, Some("Only line with several more words added"), &text::BlockStyle::default()).unwrap();
+     let blocks = text::text_blocks(&reopen(&doc), 0).unwrap();
+     assert_eq!(blocks[0].editor_text, "Only line with several more words added");
+-    // Formatting part of turned text isn't laid out yet: refused, not drawn along the page's x axis.
+-    let mut doc = text_page("BT /F1 12 Tf 0 1 -1 0 300 300 Tm (Only line) Tj ET");
+-    let range = text::RangeStyle {
+-        range: 0..4,
++}
++
++/// Pdfvisor: a paragraph drawn turned is rewritten as the same paragraph is upright: the runs keep their fonts, sizes and
++/// colours, a character the font lacks is drawn in another one, part of it is formatted, and every run lands where it does
++/// upright, turned.
++#[test]
++fn a_turned_paragraph_is_rewritten_as_it_is_upright() {
++    let content = "BT /F1 12 Tf 40 60 Td (Plain, ) Tj /F4 15 Tf 1 0 0 rg (large red ) Tj /F1 12 Tf 0 g (and more) Tj 0 -16 Td \
++        (a second row of the paragraph) Tj 0 -16 Td (and the last) Tj ET BT /F1 12 Tf 40 -60 Td (Another paragraph) Tj ET";
++    let range = |range, size, color, underline| text::RangeStyle {
++        range,
+         family: None,
+         resource: None,
+-        size: Some(20.0),
+-        color: None,
+-        underline: None,
++        size,
++        color,
++        underline,
+         char_spacing: None,
+         scale: None,
+     };
+-    let style = text::BlockStyle { ranges: vec![range], ..Default::default() };
+-    assert!(text::rewrite_block(&mut doc, 0, 0, Some("Only line"), &style).is_err());
++    let before = "Plain, large red and more\na second row of the paragraph\nand the last";
++    let korean = if pdfcraft_fonts::korean::korean_font().is_some() { "계약서" } else { "жук" };
++    let more = before.replace("more", &format!("{korean} more"));
++    let longer = before.replace("a second row", "a second row that is a good deal longer than it was");
++    let cases = [
++        ("typed", before.replace("last", "last word"), text::BlockStyle::default()),
++        ("other letters", more, text::BlockStyle::default()),
++        ("wrapped", longer, text::BlockStyle::default()),
++        (
++            "formatted",
++            before.into(),
++            text::BlockStyle { ranges: vec![range(0..5, Some(20.0), None, Some(true)), range(6..11, None, Some([0.0, 0.0, 1.0]), None)], ..Default::default() },
++        ),
++        ("moved", before.replace("last", "end"), text::BlockStyle { offset: Some([30.0, -12.0]), width: Some(150.0), ..Default::default() }),
++    ];
++    // Each run: its text, font, size and colour, and where it starts and ends along the baseline, and the baseline.
++    type Run = (String, String, f64, [f64; 3], [f64; 3]);
++    let runs = |doc: &Document| -> Vec<Run> {
++        let run = |l: text::TextLine| {
++            let ([left, _, right, _], (_, across)) = (l.frame_rect(), l.frame_origin());
++            (l.text, l.base_font, l.size, l.color, [left, right, across])
++        };
++        text::text_lines(doc, 0).unwrap().into_iter().map(run).collect()
++    };
++    for (case, draft, style) in cases {
++        let mut upright = text_page(&format!("q 1 0 0 1 60 500 cm {content} Q"));
++        text::rewrite_block(&mut upright, 0, 0, Some(&draft), &style).unwrap();
++        let upright = reopen(&upright);
++        let paragraphs = |doc: &Document| text::text_blocks(doc, 0).unwrap().into_iter().map(|b| b.text).collect::<Vec<_>>();
++        let (told, upright) = (paragraphs(&upright), runs(&upright));
++        // (Words set larger wrap the row, and its rows are no longer one paragraph's.)
++        assert!(case == "formatted" || told == [draft.replace('\n', " ").as_str(), "Another paragraph"], "{case}: {told:?}");
++        for degrees in [30.0_f64, 90.0, 180.0, 270.0] {
++            let (sin, cos) = degrees.to_radians().sin_cos();
++            let mut doc = text_page(&format!("q {cos:.8} {sin:.8} {:.8} {cos:.8} 300 400 cm {content} Q", -sin));
++            let offset = style.offset.map(|[x, y]| [x * cos - y * sin, x * sin + y * cos]);
++            text::rewrite_block(&mut doc, 0, 0, Some(&draft), &text::BlockStyle { offset, ..style.clone() }).unwrap();
++            let doc = reopen(&doc);
++            let turned = runs(&doc);
++            assert_eq!(paragraphs(&doc), told, "{case} {degrees}°");
++            // (300, 400) and (60, 500) along and across.
++            let shift = [300.0 * cos + 400.0 * sin - 60.0, 400.0 * cos - 300.0 * sin - 500.0];
++            assert_eq!(turned.len(), upright.len(), "{case} {degrees}°: {turned:?}");
++            for (t, u) in turned.iter().zip(&upright) {
++                assert_eq!((&t.0, &t.1, t.3), (&u.0, &u.1, u.3), "{case} {degrees}°");
++                assert!((t.2 - u.2).abs() < 0.01, "{case} {degrees}°: {t:?} {u:?}");
++                let [left, right, across] = u.4;
++                let want = [left + shift[0], right + shift[0], across + shift[1]];
++                assert!(t.4.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.05), "{case} {degrees}°: {t:?}, upright {u:?}, want {want:?}");
++            }
++        }
++    }
+ }
+ 
+ /// A paragraph drawn at a slant rewraps at the width its rows have along their baseline, as the
+diff --git a/crates/edit/src/text/interp.rs b/crates/edit/src/text/interp.rs
+index 284914d4f..7e3696a2c 100644
+--- a/crates/edit/src/text/interp.rs
++++ b/crates/edit/src/text/interp.rs
+@@ -748,10 +748,14 @@ impl MarkedContent {
+                     first.logical_order = logical.chars().any(crate::bidi::is_rtl);
+                     first.actual_text = true;
+                     first.text = logical;
+-                    first.start_x = first.rect[0];
+-                    first.end_x = first.rect[2];
+-                    first.end_y = first.baseline;
+-                    first.advance = (first.end_x - first.start_x) / first.tm.then(&first.state.ctm).0[0].abs().max(1e-6);
++                    // From end to end of its box along the baseline: turned text starts at no side of its upright box.
++                    let trm = first.tm.then(&first.state.ctm);
++                    let dir = direction(&trm);
++                    let across = to_frame(dir, (first.start_x, first.baseline)).1;
++                    let [start, _, end, _] = first.frame;
++                    (first.start_x, first.baseline) = to_frame((dir.0, -dir.1), (start, across));
++                    (first.end_x, first.end_y) = to_frame((dir.0, -dir.1), (end, across));
++                    first.advance = (end - start) / trm.0[0].hypot(trm.0[1]).max(1e-6);
+                     shown.push(first);
+                 }
+             }
+diff --git a/crates/edit/src/text/lines.rs b/crates/edit/src/text/lines.rs
+index 12f560a55..658b7dcd2 100644
+--- a/crates/edit/src/text/lines.rs
++++ b/crates/edit/src/text/lines.rs
+@@ -50,6 +50,24 @@ impl TextLine {
+         (x - 1.0).abs() < 1e-3 && y.abs() < 1e-3
+     }
+ 
++    /// The line with the page turned so that text running in the unit direction `along` runs along the x axis: what lays
++    /// text out reads the same for turned text then. Only what places the line changes (its words' boxes, `ink`, don't).
++    pub(crate) fn turned(&self, along: (f64, f64)) -> TextLine {
++        let mut line = self.clone();
++        let own = self.direction();
++        line.rect = if (own.0 - along.0).abs() < 1e-3 && (own.1 - along.1).abs() < 1e-3 {
++            self.frame
++        } else {
++            let [x0, y0, x1, y1] = self.rect;
++            let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|corner| to_frame(along, corner));
++            corners.iter().map(|(x, y)| [*x, *y, *x, *y]).reduce(union).unwrap_or(self.rect)
++        };
++        line.frame = line.rect;
++        (line.origin.x, line.origin.baseline) = to_frame(along, (self.origin.x, self.origin.baseline));
++        line.origin.ctm = Matrix(self.origin.ctm).then(&Matrix([along.0, -along.1, along.1, along.0, 0.0, 0.0])).0;
++        line
++    }
++
+     /// Where it starts as `(along, across)` its baseline: user space turned to the text's direction.
+     pub(crate) fn frame_origin(&self) -> (f64, f64) {
+         to_frame(self.direction(), (self.origin.x, self.origin.baseline))
+diff --git a/crates/edit/src/text/rewrite.rs b/crates/edit/src/text/rewrite.rs
+index f5e44f2d1..775d9b0a0 100644
+--- a/crates/edit/src/text/rewrite.rs
++++ b/crates/edit/src/text/rewrite.rs
+@@ -362,10 +362,11 @@ fn choose_rewrite_path(
+             "formatting part of right-to-left (Hebrew) text, or choosing a document font for it, isn't supported yet".into(),
+         ));
+     }
+-    // Turned text is rewritten in its own text space by the single-style path. Styled layout uses
+-    // page x-coordinates and cannot safely apply those operations to rotated runs.
+     let upright = members.iter().all(|line| line.upright());
+-    if !upright && (!style.ranges.is_empty() || style.resource.is_some()) {
++    // Turned text is laid out by the styled path with the page turned under it. Not recognized text, whose cover and
++    // place on top of the page are upright, nor a justified paragraph, which only the single-style path writes.
++    let turns = !block.invisible && style.align != Some(crate::added::Align::Justify);
++    if !upright && !turns && (!style.ranges.is_empty() || style.resource.is_some()) {
+         return Err(EditError::Invalid("formatting part of turned text, or choosing a document font for it, isn't supported yet".into()));
+     }
+     let visual_indic = members.iter().any(|line| line.visual_order);
+@@ -385,7 +386,7 @@ fn choose_rewrite_path(
+     let explicit_styled_text = !style.ranges.is_empty() || style.resource.is_some();
+     Ok(RewriteDispatch {
+         upright,
+-        use_styled_path: upright
++        use_styled_path: (upright || turns)
+             && !hebrew
+             && !visual_indic
+             && (explicit_styled_text || (source_requires_styled_path && style.family.is_none() && style.bold.is_none())),
+@@ -510,7 +511,7 @@ impl ParaGeometry {
+ 
+ /// How far a baseline starting at `origin` and running along `direction` goes before it is 36 pt
+ /// from the page edge `low` or `high`.
+-fn margin_reach(origin: f64, direction: f64, low: f64, high: f64) -> f64 {
++pub(super) fn margin_reach(origin: f64, direction: f64, low: f64, high: f64) -> f64 {
+     if direction > 1e-6 {
+         (high - 36.0 - origin) / direction
+     } else if direction < -1e-6 {
+diff --git a/crates/edit/src/text_regions/styled.rs b/crates/edit/src/text_regions/styled.rs
+index 06a48ea8e..3bddca35b 100644
+--- a/crates/edit/src/text_regions/styled.rs
++++ b/crates/edit/src/text_regions/styled.rs
+@@ -1,5 +1,6 @@
+ use super::super::fallback::{drop_own_selections, in_own_font, write_own_fonts};
+-use super::super::interp::TextState;
++use super::super::interp::{TextState, to_frame, union};
++use super::super::rewrite::margin_reach;
+ use super::grouping::{across, is_centred, row_rect};
+ use pdfcraft_fonts::{ShapedCluster, ShapedScript};
+ 
+@@ -760,7 +761,31 @@ fn page_font_metrics(
+     (fonts, metrics)
+ }
+ 
+-fn paragraph_geometry(doc: &Document, page: &pdfcraft_model::Page, block: &TextBlock, style: &BlockStyle) -> Result<(f64, f64, f64), EditError> {
++/// The paragraph with the page turned so that it reads along the x axis, for turned text.
++struct Turned {
++    block: TextBlock,
++    lines: Vec<TextLine>,
++    style: BlockStyle,
++}
++
++impl Turned {
++    fn new(block: &TextBlock, lines: &[TextLine], style: &BlockStyle, along: (f64, f64)) -> Self {
++        let lines: Vec<TextLine> = lines.iter().map(|line| line.turned(along)).collect();
++        let rect = block.lines.iter().filter_map(|i| lines.get(*i)).map(|line| line.rect).reduce(union).unwrap_or(block.rect);
++        let offset = style.offset.map(|[x, y]| to_frame(along, (x, y)).into());
++        Self { block: TextBlock { rect, ..block.clone() }, lines, style: BlockStyle { offset, ..style.clone() } }
++    }
++}
++
++/// Where a row starting at `(x, y)`, on the page turned so that `along` is its x axis, comes within 36 pt of the page's
++/// edge `crop`: on that turned page.
++fn turned_margin(crop: [f64; 4], along: (f64, f64), (x, y): (f64, f64)) -> f64 {
++    let (px, py) = to_frame((along.0, -along.1), (x, y));
++    x + margin_reach(px, along.0, crop[0], crop[2]).min(margin_reach(py, along.1, crop[1], crop[3])).min(14_400.0)
++}
++
++/// `right` is where a row reaches the page's margin.
++fn paragraph_geometry(right: f64, block: &TextBlock, style: &BlockStyle) -> Result<(f64, f64, f64), EditError> {
+     if [style.size, style.line_spacing, style.paragraph_spacing, style.char_spacing, style.scale, style.width]
+         .iter()
+         .flatten()
+@@ -774,7 +799,7 @@ fn paragraph_geometry(doc: &Document, page: &pdfcraft_model::Page, block: &TextB
+         return Err(EditError::Invalid("the paragraph's position and width must be finite".into()));
+     }
+     let natural = if block.invisible || block.rows.len() == 1 {
+-        (page.crop(doc)[2] - 36.0 - (block.rect[0] + dx)).max(block.rect[2] - block.rect[0])
++        (right - (block.rect[0] + dx)).max(block.rect[2] - block.rect[0])
+     } else {
+         block.rect[2] - block.rect[0]
+     };
+@@ -1964,6 +1989,10 @@ pub(crate) fn rewrite_styled_block(
+     max_glyphs: usize,
+ ) -> Result<LineEdit, EditError> {
+     let first = block.lines.first().and_then(|i| lines.get(*i)).ok_or_else(|| EditError::Invalid("the paragraph has no source runs".into()))?;
++    let along = if first.upright() { None } else { Some(first.direction()) };
++    let turned = along.map(|along| Turned::new(block, lines, style, along));
++    let (block, lines, style) = turned.as_ref().map_or((block, lines, style), |t| (&t.block, t.lines.as_slice(), &t.style));
++    let first = block.lines.first().and_then(|i| lines.get(*i)).unwrap_or(first);
+     let draft = replacement_text(block, text)?;
+     if has_no_effective_style_change(block, draft, style) {
+         return Ok(LineEdit { substituted: None, whole: false });
+@@ -1979,7 +2008,10 @@ pub(crate) fn rewrite_styled_block(
+     let p = page_dict(doc, page)?;
+     let mut res = p.dict.get(b"Resources").and_then(|resource| doc.resolve(resource).as_dict().cloned()).unwrap_or_default();
+     let (mut fonts, mut metrics) = page_font_metrics(doc, &res, block, lines);
+-    let (dx, dy, width) = paragraph_geometry(doc, &p, block, style)?;
++    let crop = p.crop(doc);
++    let [ox, oy] = style.offset.unwrap_or([0.0, 0.0]);
++    let right = along.map_or(crop[2] - 36.0, |along| turned_margin(crop, along, (block.rect[0] + ox, first.origin.baseline + oy)));
++    let (dx, dy, width) = paragraph_geometry(right, block, style)?;
+     let prepared = CharacterPreparation {
+         doc,
+         first,
+@@ -2107,15 +2139,17 @@ pub(crate) fn rewrite_styled_block(
+         .ok_or_else(|| EditError::Invalid("the paragraph is drawn in a space it cannot be edited in".into()))?;
+     let (tx, ty) = back.apply(dx, dy);
+     block_ops.push(Op::new("cm", vec![n(1.0), n(0.0), n(0.0), n(1.0), n(tx), n(ty)]));
+-    let run_ctm = Matrix([1.0, 0.0, 0.0, 1.0, tx, ty]).then(&Matrix(o.ctm)).0;
++    // (As the page is, not turned.)
++    let unturned = along.map_or(Matrix(o.ctm), |(x, y)| Matrix(o.ctm).then(&Matrix([x, y, -y, x, 0.0, 0.0])));
++    let run_ctm = Matrix([1.0, 0.0, 0.0, 1.0, tx, ty]).then(&unturned).0;
+     // A new row can land one leading above the next paragraph and look like the same
+     // paragraph. When every row is in this rewrite, a paragraph marker keeps them in one
+     // scope so the neighbour stays out (#2517). A row left in the source stream cannot share
+     // that marker, so it is omitted and geometry groups those rows as before.
+     let marked = kept.iter().all(|row| !*row);
+     push_whole_paragraph_marker(&mut block_ops, marked, "BMC");
+-    let crop = p.crop(doc);
+-    let centered = is_centred(block, lines, (crop[0] + crop[2]) / 2.0, first.size);
++    // (Turned text is left where it starts: the page's centre is not its own.)
++    let centered = along.is_none() && is_centred(block, lines, (crop[0] + crop[2]) / 2.0, first.size);
+     let source_leading = block
+         .rows
+         .windows(2)
+@@ -2135,7 +2169,7 @@ pub(crate) fn rewrite_styled_block(
+     const LINE_EM: f64 = 1.2;
+     let pitch = source_leading.max(row_step(style, largest, source_leading)).max(largest * LINE_EM);
+     let widest = measured.iter().copied().fold(width, f64::max);
+-    // This path lays rows out along user-space baselines, so the paragraph is upright here.
++    // This path lays rows out along user-space baselines, so the paragraph is upright here (turned text is never invisible).
+     let reach = crate::Reach { rect: block.rect, offset: [dx, dy], width: widest, rows: rows.len(), pitch, upright: true };
+     let over = crate::revealed_under_paint(doc, page, block.invisible, reach.bounds(), &ops, at);
+     let initial = TextState::initial();
+diff --git a/crates/engine/src/find_replace.rs b/crates/engine/src/find_replace.rs
+index 43d595752..7b891c50d 100644
+--- a/crates/engine/src/find_replace.rs
++++ b/crates/engine/src/find_replace.rs
+@@ -17,7 +17,7 @@
+ //! invisible text over a scan, has new text no font can draw, or is not page text the paragraphs
+ //! hold (a form field, a comment, text drawn inside a form XObject). A character the paragraph's own
+ //! font lacks is drawn in another one, by itself: a match for which the whole paragraph would go to
+-//! another font (turned text, see [`pdfcraft_edit::LineEdit::whole`]) is left alone. Each paragraph is
++//! another font (Hebrew, see [`pdfcraft_edit::LineEdit::whole`]) is left alone. Each paragraph is
+ //! rewritten on a copy first, so the edit returned is exactly what will apply: [`Edit::Batch`] for
+ //! Replace all, one undo step.
+ 
+@@ -70,7 +70,7 @@ pub enum Skip {
+     /// It is invisible text over a scanned image (recognized text).
+     ScannedText,
+     /// No font has a character of the new text, or only the whole paragraph in another font could
+-    /// show it (turned text). Elsewhere a character the paragraph's font lacks takes another font.
++    /// show it (Hebrew). Elsewhere a character the paragraph's font lacks takes another font.
+     MissingGlyphs,
+     /// The paragraph couldn't be rewritten (see [`Replacement::refusals`]).
+     Refused,
+diff --git a/crates/engine/src/find_replace/tests.rs b/crates/engine/src/find_replace/tests.rs
+index cd77e0ee9..42510d493 100644
+--- a/crates/engine/src/find_replace/tests.rs
++++ b/crates/engine/src/find_replace/tests.rs
+@@ -203,6 +203,33 @@ fn korean_and_emoji_replace_text_of_a_font_without_them() {
+     }
+ }
+ 
++/// Pdfvisor: in text turned on the page too, a character the font lacks is drawn in another one and the rest keeps
++/// its own, along the same baseline.
++#[test]
++fn turned_text_keeps_its_font_beside_a_character_it_lacks() {
++    let mut cases = vec![("F3", "ab ba", "ab", "cb", "cb ba", "b ba"), ("F1", "one cat sat", "cat", "\u{044F}\u{0436}", "one \u{044F}\u{0436} sat", "one sat")];
++    if pdfcraft_fonts::korean::korean_font().is_some() {
++        cases.push(("F1", "one cat sat", "cat", "고양이", "one 고양이 sat", "one sat"));
++        cases.push(("F1", "cat", "cat", "고양이", "고양이", ""));
++    }
++    for degrees in [30.0_f64, 90.0, 180.0, 270.0] {
++        let (sin, cos) = degrees.to_radians().sin_cos();
++        for (font, text, find, with, after, kept) in &cases {
++            let at = format!("{degrees}°: {text} -> {after}");
++            let (mut s, id) = open(pdf(&format!("BT /{font} 12 Tf {cos:.6} {sin:.6} {:.6} {cos:.6} 300 400 Tm ({text}) Tj ET", -sin)));
++            let start = s.get(id).unwrap().text_lines(0)[0].origin_baseline();
++            let plan = replace_all(&mut s, id, &query(find, with));
++            assert_eq!((plan.replaced, plan.skipped_total()), (1, 0), "{at}: {plan:?}");
++            assert_eq!(texts(&s, id, 0), [*after], "{at}");
++            let lines = s.get(id).unwrap().text_lines(0);
++            let own: Vec<&str> = lines.iter().filter(|l| l.font == *font).flat_map(|l| l.text.split_whitespace()).collect();
++            assert_eq!(own.join(" "), *kept, "{at}: {lines:?}");
++            assert!((lines[0].origin_baseline() - start).abs() < 0.01, "{at}: {lines:?}");
++            assert_eq!(page_text(&s, id, 0).find(with).len(), 1, "{at}: the find bar finds it on the page");
++        }
++    }
++}
++
+ /// A character no font has is never written as a box or a `?`: the match is left alone and counted,
+ /// with what was missing.
+ #[test]

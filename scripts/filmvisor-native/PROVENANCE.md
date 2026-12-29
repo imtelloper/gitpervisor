@@ -112,6 +112,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 | 0079 | 사용자의 FFmpeg 로 내보낼 때의 결함을 고친다. 초당 101장 이상 · 5장 미만과 화질 0 이 2분 멈췄다 실패하던 것, 끝에서 이름을 못 바꾼 MXF 를 지우던 것(이제 `.part` 로 남기고 알린다), 앱을 닫으면 임시 파일이 남던 것, 긴 이름이 MXF 에서만 실패하던 것. MPEG-2 가 담지 못하는 픽셀 비율은 거절한다 |
 | 0080 | FFmpeg(x264 · x265)로 만드는 화질 기준 H.264 · HEVC 의 레벨도 0069 처럼 가장 바쁜 1초의 실제 비트레이트에 맞춰 적는다. 그 일을 하는 코드를 `crates/platform` 에서 `crates/export/src/level.rs` 로 옮겼다 |
 | 0081 | 시퀀스를 열지 않은 채 탐색기에서 복사한 파일을 붙이면 거절하던 것을, 빈 타임라인에 끌어 놓을 때처럼 시퀀스를 만들어 놓는다 |
+| 0082 | macOS 에서 하드웨어 인코더가 없거나 설정을 받지 않으면 거절하던 H.264 · HEVC 내보내기를, 같은 VideoToolbox 의 소프트웨어 인코더로 넘긴다. 작업 결과에 까닭과 함께 소프트웨어로 만들었다고 적는다 |
 
 ## 코덱을 누가 맡는가
 
@@ -119,7 +120,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 |---|---|---|---|
 | H.264 · HEVC · VP9 · AV1 읽기 | Media Foundation(GPU → Microsoft 소프트웨어 변환). HEVC · VP9 · AV1 은 Microsoft Store 확장이 있어야 한다 | VideoToolbox(그 Mac 이 지원하는 것) | VA-API · NVDEC |
 | H.264 · HEVC · VP9 · AV1 읽기(위의 디코더가 없을 때) | 사용자의 FFmpeg 로 변환해 연다(0009, 시험은 0074) | 〃 | 〃 |
-| H.264 · HEVC · AV1 쓰기 | NVENC · AMF · Quick Sync → H.264 만 Microsoft 소프트웨어 인코더 | VideoToolbox(H.264 · HEVC) | NVENC |
+| H.264 · HEVC · AV1 쓰기 | NVENC · AMF · Quick Sync → H.264 만 Microsoft 소프트웨어 인코더 | VideoToolbox(H.264 · HEVC — 하드웨어, 없으면 시스템의 소프트웨어 인코더) | NVENC |
 | H.264 · HEVC 쓰기(위의 인코더가 하나도 없을 때) · 10비트 H.264 · 2패스 · MXF | 사용자의 FFmpeg(0068) | 〃 | 〃 |
 | AAC | Media Foundation(LC 5.1 까지) | AudioToolbox | 읽기는 사용자의 FFmpeg 로 변환해 연다(0009). 쓰기는 사용자의 FFmpeg(0068), 없으면 FLAC · MP3 · PCM |
 | Motion JPEG · 무압축 · PCM · MP3 · FLAC · Vorbis · ALAC | 내장(순수 Rust) | 〃 | 〃 |
@@ -182,6 +183,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 - 2026-12-29 릴리스 실행 파일(0081 까지)로 Windows 11 에서 본 것: 굵은 한글 · 한자 · 태국 · 히브리 · 아랍 글자와 이모지가 든 제목, HDR(PQ) AVIF 가져오기, 꾸러미 중간에서 끊긴 TS 의 한국어 알림, 10비트 H.264 2패스 MP4 와 MXF 두 가지(MPEG-2 · H.264 4:2:2) 내보내기(ffprobe 로 프로필 · 장 수 확인).
 - 2026-12-29 Linux: CI 가 만든 실행 파일(0081 까지)을 WSL 의 화면 없는 X11(Xvfb) · sway · GNOME 의 창 관리자(mutter)에 띄워, 클립보드에 둔 그림 파일 둘과 글 파일 하나를 실제 키로 빈 타임라인에 붙이면 시퀀스가 생기고 그림 둘이 이어 놓이는 것, NVENC 로 내보낸 H.264 MP4 를 다시 가져오는 것을 봤다.
 - 2026-12-29 CI(`native-editors.yml`)의 네 러너가 실행 파일마다 창을 띄워, 복사한 그림 둘을 운영체제의 키로 붙이는 것까지 통과했다. macOS(Apple Silicon)에서는 VideoToolbox 로 내보낸 H.264 MP4 를 다시 가져오는 것도 봤다.
+- 2026-12-29 Intel Mac(CI 의 x86_64 러너, macOS 15, 손으로 돌리는 `native-editors-intel.yml`)에서 창이 뜨고 PNG · HEIC · JPEG XL 을 가져오는 것과 ⌘V 로 그림 둘을 붙이는 것을 봤다. 이 러너에는 하드웨어 인코더가 없다.
 - 확인하지 못한 것: 듀얼 모노 · 듀얼 프라임 실제 파일, 이미지 확장이 없는 Windows, 투명을 따로 주지 않는 옛 Windows, macOS · Linux 에서 사람이 쓰는 것(CI 는 데모를 내보내 다시 가져오는 데까지 본다), 앱 창에서의
   자체 형식 재생과 파일 고르기 창 자체(끌어 놓기와 같은 명령을 지나는 것은 코드와 시험으로 확인), 8.0 · 9.0.1 이 아닌 FFmpeg.
 - 중간에 잘린 MOV · MP4 · AVI · MKV · MXF · WMV · FLV 는 짧다고 알린다(0028 · 0039). TS · M2TS · PS 는 길이를 적지 않으므로 마지막 꾸러미가 중간에서 끊긴 때만 알린다(0076). 꾸러미가 끝나는 자리에서 딱 끊긴 것은 알 수 없다. 크기를 적지 않은 파일(녹화를 끝내지 못한 AVI, 스트리밍으로 만든
@@ -208,7 +210,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 - 못 여는 미디어 자리의 그림은 화면 언어로 그려지고 내보낸 파일에도 그대로 들어간다.
 - HDR HEIC · AVIF 는 기준 흰색을 203 cd/m² 로 두고 sRGB 로 옮겨 연다. 그보다 밝은 곳은 접어 담으며 HDR 로 남지는 않는다. 1억 3421만 화소를 넘는 HDR HEIC · AVIF 는 8비트로만 받아 색이 조금 틀어지고, FFmpeg 가 없는 Windows 에서는 어둡게 열린다.
   FFmpeg 가 없는 Windows 에서는 색을 나누지 않고 RGB 로 담은 HDR AVIF 가 틀린 색으로, 선형 HDR 이 어둡게 열린다.
-- JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows, macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다(투명하면 FFmpeg 8.1 이상, CMYK 는 열지 않는다). Gitpervisor 가 받는 Windows 판 FFmpeg(essentials)에는 그 디코더가 없다. 앱 창에서 여는 것은 확인하지 못했다.
+- JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows, macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다(투명하면 FFmpeg 8.1 이상, CMYK 는 열지 않는다). Gitpervisor 가 받는 Windows 판 FFmpeg(essentials)에는 그 디코더가 없다. 앱 창에서 여는 것은 macOS 에서만 봤다.
 - 화질 기준(CRF) 방식에도 NVENC 와 Microsoft 소프트웨어 인코더에는 비트레이트 상한이 있다. 화질값으로 예상한 비트레이트의 4배이고, HEVC 는 예상값이 60 Mbps 이하이면 재생 기기의 레벨에 맞춰 40 또는 60 Mbps 다. 재생 기기가
   받는 레벨을 지키려고 둔 것이라 없애지 않는다. Quick Sync 는 상한을 따르지 않고(4K60 화질 18 에서 약 720 Mbps, 2026-12-28), macOS 에는 상한이 없다. 같은 숫자라도 인코더마다 크기와 화질이 다르다. 화질 0 · 1 은 파일이 아주 커진다 — 잡음 많은 4K 그림에서 NVENC 약 2 Gbps, Microsoft 소프트웨어 인코더 약 1.5 Gbps, Quick Sync 약 0.5~0.7
   Gbps 였다(2026-12-26).

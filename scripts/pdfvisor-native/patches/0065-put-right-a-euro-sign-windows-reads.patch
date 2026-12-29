@@ -1,0 +1,242 @@
+Pdfvisor patch 0065 — put right a euro sign Windows reads as another character
+
+Base: v0.23.2 + 0001-0064.
+
+The Korean recognizer of Windows has no euro sign and reads one as a pound sign, C, E or a syllable like it. Beside a
+number, or alone next to one, such a character is checked against its picture: four strokes down the middle, open
+corners on the left and an open right side make it a euro sign. Digits are never touched. One with a space between it
+and the number is often left out of the reading altogether: where nothing was read beside a number the same check puts it in.
+
+- Test: drawn shapes of a euro sign, a pound sign, C, E and 1, read as each other and left out.
+
+diff --git a/crates/ocr/src/system.rs b/crates/ocr/src/system.rs
+index 18ffb3347..cbe442460 100644
+--- a/crates/ocr/src/system.rs
++++ b/crates/ocr/src/system.rs
+@@ -51,13 +51,19 @@ impl Recognizer for SystemRecognizer {
+ 
+     fn recognize(&self, image: &OcrImage, options: &RecognizeOptions) -> Result<Vec<Line>, OcrError> {
+         let limit = platform::max_side()?;
+-        let lines = read_in_tiles(image, &options.language, limit)?;
++        let read = |image: &OcrImage| {
++            let lines = read_in_tiles(image, &options.language, limit)?;
++            #[cfg(windows)]
++            let lines = with_euro_signs(image, lines);
++            Ok::<_, OcrError>(lines)
++        };
++        let lines = read(image)?;
+         // Small letters read far better at twice the size: a 12 px line of Korean goes from half
+         // wrong to right.
+         let small = median_height(&lines).is_some_and(|h| h <= SMALL_TEXT);
+         // (A page too large to double keeps the first reading.)
+         let Some(twice) = small.then(|| resize_bilinear(image, 2.0).ok()).flatten() else { return Ok(lines) };
+-        let mut lines = read_in_tiles(&twice, &options.language, limit)?;
++        let mut lines = read(&twice)?;
+         for word in lines.iter_mut().flat_map(|l| &mut l.words) {
+             word.rect = word.rect.map(|v| v / 2.0);
+         }
+@@ -132,6 +138,117 @@ fn without_letter_gaps(words: Vec<Word>) -> Vec<Word> {
+     out
+ }
+ 
++/// What Windows' Korean engine, which has no euro sign, reads one as. (Now and then a 6 too, but a digit is never touched.)
++#[cfg(windows)]
++const EURO_READ_AS: [char; 11] = ['C', 'E', 'e', 't', 'f', '(', '트', '든', '른', '色', '£'];
++
++/// `lines` of `image` with the euro signs that were read as something else put right, and those left out put in: next to
++/// a number, by their shape.
++#[cfg(windows)]
++fn with_euro_signs(image: &OcrImage, mut lines: Vec<Line>) -> Vec<Line> {
++    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
++    for line in &mut lines {
++        for at in 0..line.words.len() {
++            let beside = digit(at.checked_sub(1).and_then(|i| line.words.get(i)).and_then(|w| w.text.chars().next_back()))
++                || digit(line.words.get(at + 1).and_then(|w| w.text.chars().next()));
++            let Some(word) = line.words.get_mut(at) else { continue };
++            for last in [false, true] {
++                let (read, next) = if last {
++                    let mut ends = word.text.chars().rev();
++                    (ends.next(), ends.next())
++                } else {
++                    let mut starts = word.text.chars();
++                    (starts.next(), starts.next())
++                };
++                let Some(read) = read.filter(|c| EURO_READ_AS.contains(c)) else { continue };
++                if !(digit(next) || next.is_none() && (beside || read == '£')) || euro_at_end(image, word.rect, last, read == '£').is_none()
++                {
++                    continue;
++                }
++                word.text = if last { format!("{}€", word.text.strip_suffix(read).unwrap_or_default()) } else { word.text.replacen(read, "€", 1) };
++            }
++        }
++    }
++    // One with a space between it and the number is often not read as anything.
++    let mut taken: Vec<[f32; 4]> = lines.iter().flat_map(|line| &line.words).map(|word| word.rect).collect();
++    for line in &mut lines {
++        for word in std::mem::take(&mut line.words) {
++            let mut left_out = |after: bool| {
++                let end = if after { word.text.chars().next_back() } else { word.text.chars().next() };
++                let [x0, y0, x1, y1] = word.rect;
++                let reach = (y1 - y0) * 1.6;
++                let beside = if after { [x1 + 3.0, y0, x1 + reach, y1] } else { [x0 - reach, y0, x0 - 4.0, y1] };
++                let [from, to] = digit(end).then(|| euro_at_end(image, beside, !after, false)).flatten()?;
++                let apart = |other: &[f32; 4]| other[2] <= from || other[0] >= to || other[3] <= y0 || other[1] >= y1;
++                // (Not one the reach cuts through, nor one that was read.)
++                if from < beside[0] || to > beside[2] || !taken.iter().all(apart) {
++                    return None;
++                }
++                let rect = [from, y0, to, y1];
++                taken.push(rect);
++                Some(Word { text: "€".into(), rect, ..word.clone() })
++            };
++            let (before, after) = (left_out(false), left_out(true));
++            line.words.extend(before.into_iter().chain([word]).chain(after));
++        }
++    }
++    lines
++}
++
++/// The left and the right side of the first character drawn in `rect`, or of the `last` one, if it is shaped as a euro
++/// sign: four strokes above each other in the middle, a curve on the left that leaves both corners empty, and nothing on
++/// the right between the ends of the curve. A `pound` sign is told by less: it stands on a stroke that reaches its lower
++/// left corner and is wider than its top. (In 190 fonts at four sizes 87% of the euro signs pass and no other sign it is
++/// read as; of the pound signs those of one font.)
++#[cfg(windows)]
++fn euro_at_end(image: &OcrImage, rect: [f32; 4], last: bool, pound: bool) -> Option<[f32; 2]> {
++    let side = |v: f32, max: u32| (v.max(0.0) as usize).min(max as usize);
++    let (x0, x1) = (side(rect[0] - 1.0, image.width()), side(rect[2] + 2.0, image.width()));
++    let (y0, y1) = (side(rect[1] - 1.0, image.height()), side(rect[3] + 2.0, image.height()));
++    let row = |y: usize| image.rgba().get((y * image.width() as usize + x0) * 4..(y * image.width() as usize + x1) * 4).unwrap_or_default();
++    let grey = |pixel: &[u8; 4]| pixel.iter().take(3).map(|v| u32::from(*v)).sum::<u32>() / 3;
++    let grey: Vec<Vec<u32>> = (y0..y1).map(|y| row(y).as_chunks::<4>().0.iter().map(grey).collect()).collect();
++    let (Some(dark), Some(light)) = (grey.iter().flatten().min(), grey.iter().flatten().max()) else { return None };
++    // Dark on light, with some contrast.
++    if light - dark < 60 {
++        return None;
++    }
++    let level = light - (light - dark) * 2 / 5;
++    let inked = |x: usize, y: usize| grey.get(y).and_then(|row| row.get(x)).is_some_and(|v| *v < level);
++    let (width, height) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
++    // Its columns, up to the first empty one.
++    let columns: Vec<usize> = if last { (0..width).rev().collect() } else { (0..width).collect() };
++    let column = |x: usize| (x, (0..height).any(|y| inked(x, y)));
++    let mut columns: Vec<usize> =
++        columns.into_iter().map(column).skip_while(|(_, ink)| !ink).take_while(|(_, ink)| *ink).map(|(x, _)| x).collect();
++    columns.sort_unstable();
++    let rows: Vec<usize> = (0..height).filter(|y| columns.iter().any(|x| inked(*x, *y))).collect();
++    let (Some(top), Some(bottom), Some(left)) = (rows.first(), rows.last(), columns.first()) else { return None };
++    let (w, h) = (columns.len(), bottom - top + 1);
++    // One character, not a part of one or two together.
++    if h < 8 || h * 2 < height || w * 5 < h * 2 || w * 10 > h * 11 {
++        return None;
++    }
++    let ink = |x: usize, y: usize| inked(left + x, top + y);
++    // The part of a box that is inked, all in hundredths of the character.
++    let share = |[x0, x1]: [usize; 2], [y0, y1]: [usize; 2]| {
++        let of = |from: usize, to: usize, size: usize| (size * from / 100)..(size * to).div_ceil(100).max(size * from / 100 + 1);
++        let dots: Vec<bool> = of(y0, y1, h).flat_map(|y| of(x0, x1, w).map(move |x| (x, y))).map(|(x, y)| ink(x, y)).collect();
++        dots.iter().filter(|v| **v).count() * 100 / dots.len().max(1)
++    };
++    let edge = (h * 3).div_ceil(25);
++    let across = |from: usize| (0..w).filter(|x| (from..from + edge).any(|y| ink(*x, y))).count();
++    let strokes = |x: usize| (0..h).filter(|y| ink(x, *y) && (*y == 0 || !ink(x, y - 1))).count();
++    let euro = share([0, 22], [85, 100]) < 30
++        && across(h - edge) * 4 < across(0) * 5
++        && (pound
++            || (w * 35 / 100..(w * 65).div_ceil(100)).map(strokes).max() == Some(4)
++                && share([0, 22], [0, 15]) < 15
++                && share([0, 25], [35, 65]) > 45
++                && share([88, 100], [36, 62]) < 30);
++    euro.then_some([(x0 + left) as f32, (x0 + left + w) as f32])
++}
++
+ /// A capital I and a small l put right in the English words of a line, where no word could have the other one: Windows'
+ /// Korean engine reads nearly every I at the start of a word as l ("lnstall", "lt is"), and many an l as I ("EmaiI").
+ #[cfg(windows)]
+@@ -454,6 +571,86 @@ mod tests {
+         }
+     }
+ 
++    /// The Korean engine reads a euro sign as another one: next to a number what is on the page decides, and what is not
++    /// shaped as a euro sign stays as it was read.
++    #[test]
++    fn a_euro_sign_read_as_another_one_is_put_right() {
++        const EURO: [&str; 12] =
++            ["....#####.", "..###...##", ".##.......", ".##.......", "########..", ".##.......", "########..", ".##.......", ".##.......", "..##......", "..###...##", "....#####."];
++        const POUND: [&str; 12] =
++            ["....#####.", "...##...##", "..##......", "..##......", "..##......", "########..", "..##......", "..##......", "..##......", ".##.......", ".##.....##", "##########"];
++        const CEE: [&str; 12] =
++            ["....#####.", "..###...##", ".##.......", ".##.......", ".##.......", ".##.......", ".##.......", ".##.......", ".##.......", "..##......", "..###...##", "....#####."];
++        const BIG_E: [&str; 12] =
++            ["##########", "##########", "##........", "##........", "##........", "#######...", "#######...", "##........", "##........", "##........", "##########", "##########"];
++        const ONE: [&str; 12] = ["..##", ".###", "####", "..##", "..##", "..##", "..##", "..##", "..##", "..##", "..##", "..##"];
++        // `glyphs` side by side, two pixels to a dot, and the box around them.
++        let draw = |glyphs: &[[&str; 12]]| {
++            let mut pixels = vec![255_u8; 200 * 60 * 4];
++            let mut left = 20;
++            for glyph in glyphs {
++                for (y, x) in (0..24).flat_map(|y| (0..glyph[0].len() * 2).map(move |x| (y, x))) {
++                    if glyph[y / 2].as_bytes()[x / 2] == b'#' {
++                        pixels[((y + 15) * 200 + left + x) * 4..][..3].fill(20);
++                    }
++                }
++                left += glyph[0].len() * 2 + 4;
++            }
++            (OcrImage::new(200, 60, pixels).unwrap(), [20.0, 15.0, (left - 4) as f32, 39.0])
++        };
++        for (glyphs, read, right) in [
++            (vec![EURO, ONE, ONE], "£11", "€11"),
++            (vec![ONE, ONE, EURO], "11£", "11€"),
++            (vec![EURO], "£", "€"),
++            (vec![POUND, ONE], "£1", "£1"),
++            (vec![ONE, POUND], "1£", "1£"),
++            (vec![ONE, EURO, ONE], "1£1", "1£1"),
++            (vec![EURO, ONE], "E1", "€1"),
++            (vec![EURO, ONE], "트1", "€1"),
++            (vec![ONE, EURO], "1C", "1€"),
++            (vec![CEE, ONE], "C1", "C1"),
++            (vec![ONE, CEE], "1C", "1C"),
++            (vec![BIG_E, ONE], "E1", "E1"),
++            (vec![POUND, ONE], "E1", "E1"),
++            // Not next to a number, or not what the engine reads one as.
++            (vec![EURO, CEE], "CC", "CC"),
++            (vec![EURO], "C", "C"),
++            (vec![EURO, ONE], "81", "81"),
++        ] {
++            let (image, rect) = draw(&glyphs);
++            let lines = with_euro_signs(&image, vec![Line { words: vec![Word::new(read, rect, ID)] }]);
++            assert_eq!(lines[0].words[0].text, right, "{read}");
++        }
++        // On its own, beside a number.
++        let (image, rect) = draw(&[EURO]);
++        for (words, right) in [(["C", "15"], "€ 15"), (["15", "C"], "15 €"), (["C", "of"], "C of")] {
++            let words = words.map(|text| Word::new(text, rect, ID)).to_vec();
++            let lines = with_euro_signs(&image, vec![Line { words }]);
++            assert_eq!(lines[0].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" "), right);
++        }
++        // One that was not read at all: beside a number, where nothing else was read.
++        let texts = |lines: &[Line]| lines.iter().flat_map(|l| &l.words).map(|w| w.text.clone()).collect::<Vec<_>>().join(" ");
++        let (after, before) = ([20.0, 15.0, 40.0, 39.0], [44.0, 15.0, 64.0, 39.0]);
++        for (glyphs, read, rect, right) in [
++            (vec![ONE, ONE, EURO], "11", after, "11 €"),
++            (vec![EURO, ONE, ONE], "11", before, "€ 11"),
++            (vec![ONE, ONE, CEE], "11", after, "11"),
++            (vec![ONE, ONE, POUND], "11", after, "11"),
++            (vec![ONE, ONE, EURO], "ll", after, "ll"),
++        ] {
++            let (image, _) = draw(&glyphs);
++            assert_eq!(texts(&with_euro_signs(&image, vec![Line { words: vec![Word::new(read, rect, ID)] }])), right);
++        }
++        let (image, _) = draw(&[ONE, ONE, EURO]);
++        let line = |text, rect| Line { words: vec![Word::new(text, rect, ID)] };
++        assert_eq!(texts(&with_euro_signs(&image, vec![line("11", after), line("of", before)])), "11 of");
++        // An empty box, or one off the page.
++        let (image, _) = draw(&[]);
++        for rect in [[0.0; 4], [5.0, 5.0, 30.0, 30.0], [500.0, 500.0, 520.0, 530.0], [f32::NAN; 4]] {
++            assert_eq!(with_euro_signs(&image, vec![Line { words: vec![Word::new("£5", rect, ID)] }])[0].words[0].text, "£5");
++        }
++    }
++
+     /// A page wider than the engine takes is read in tiles side by side: its lines still come one
+     /// after the other, each from left to right, and columns stay columns.
+     #[test]

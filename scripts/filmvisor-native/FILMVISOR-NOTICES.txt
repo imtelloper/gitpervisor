@@ -1320,6 +1320,12 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
   0081-files-pasted-with-no-sequence.patch — files pasted with no sequence.
       crates/engine/src/paste_media.rs
       crates/engine/src/paste_media_tests.rs
+  0082-the-software-encoder-of-macos.patch — the software encoder of macos.
+      crates/platform/src/hardware_encode.rs
+      crates/platform/src/videotoolbox_encode.rs
+      crates/platform/tests/it/hardware_encode.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
