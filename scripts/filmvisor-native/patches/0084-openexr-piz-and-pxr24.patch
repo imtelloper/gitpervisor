@@ -1,0 +1,1351 @@
+Filmvisor patch 0084 — openexr piz and pxr24.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+OpenEXR pictures and sequences packed with PIZ or PXR24 open without FFmpeg, uint channels and tiles among them. The
+decoders are those of the crate exr 1.74.3, put back into the copy of it in vendor/exr (reading only). B44 and DWA files
+are still read by the user's FFmpeg.
+
+A test that shares the process's OpenEXR reader waits for another one that is at work with it.
+
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 390206d..80bad35 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -1325,8 +1325,8 @@ fn an_exr_in_another_compression_is_read_by_ffmpeg() {
+     let mut exr = [
+         b"\x76\x2f\x31\x01\x02\0\0\0".to_vec(),
+         attribute("channels", "chlist", &[half("A"), half("B"), half("G"), half("R"), vec![0]].concat()),
+-        // PIZ
+-        attribute("compression", "compression", &[4]),
++        // B44
++        attribute("compression", "compression", &[6]),
+         attribute("dataWindow", "box2i", &window([20, 10, 23, 11])),
+         attribute("displayWindow", "box2i", &window([19, 10, 24, 12])),
+         attribute("lineOrder", "lineOrder", &[0]),
+@@ -1355,7 +1355,12 @@ fn an_exr_in_another_compression_is_read_by_ffmpeg() {
+         let row = [outside, inside, inside, inside, inside, outside];
+         assert_eq!((frame.width, frame.height, &px[..]), (6, 3, &[row, row, [outside; 6]].concat().concat()[..]));
+     }
+-    assert!(rig.copies().is_empty(), "it leaves nothing behind");
++    // the reader is the whole process's: a test beside this one may be at work with it
++    let t0 = std::time::Instant::now();
++    while !rig.copies().is_empty() {
++        assert!(t0.elapsed().as_secs() < 20, "it leaves nothing behind");
++        std::thread::sleep(std::time::Duration::from_millis(5));
++    }
+ }
+ 
+ /// AC-3 sound plays without FFmpeg, and nothing asks for one.
+diff --git a/crates/engine/src/image_sequence_tests.rs b/crates/engine/src/image_sequence_tests.rs
+index fc163a1..899bcc6 100644
+--- a/crates/engine/src/image_sequence_tests.rs
++++ b/crates/engine/src/image_sequence_tests.rs
+@@ -270,11 +270,11 @@ fn exr_stills_and_sequences_import_and_play() {
+         }
+ 
+         let mut other = bytes;
+-        other[at] = 4;
++        other[at] = 6;
+         std::fs::write(frame(1), other).unwrap();
+         for sequence in [false, true] {
+             let e = demo().execute("file.import", json!({"paths": [frame(1)], "imageSequence": sequence})).unwrap_err().to_string();
+-            assert!(e.contains(&format!("PIZ {NO_COMPRESSION}")), "{e}");
++            assert!(e.contains(&format!("B44 {NO_COMPRESSION}")), "{e}");
+         }
+     }
+ }
+diff --git a/crates/media/src/still/exr.rs b/crates/media/src/still/exr.rs
+index c4c471a..5c54ec4 100644
+--- a/crates/media/src/still/exr.rs
++++ b/crates/media/src/still/exr.rs
+@@ -1,6 +1,6 @@
+ //! OpenEXR stills (and the frames of EXR image sequences): scan-line and tiled parts, single- or
+-//! multi-part files, half, float or uint channels, stored uncompressed or with one of the lossless
+-//! compressions `filmvisor-exr` reads (RLE, ZIPS and ZIP). A file with another compression is decoded by
++//! multi-part files, half, float or uint channels, stored uncompressed or with one of the
++//! compressions `filmvisor-exr` reads (RLE, ZIPS, ZIP, PIZ and PXR24). A file with another compression is decoded by
+ //! the user's FFmpeg ([`Reader`]), or refused by its name ([`NO_COMPRESSION`]).
+ //!
+ //! What FilmCraft shows, and how, is decided here:
+@@ -79,7 +79,7 @@ fn reader() -> Option<Arc<Reader>> {
+ pub(super) fn takes_a_reader(head: &[u8]) -> bool {
+     let tag = b"compression\0compression\0\x01\0\0\0";
+     let code = || head.windows(tag.len() + 1).find(|w| w.starts_with(tag))?.last();
+-    sniff(head) && code().is_some_and(|code| *code > 3) && reader().is_some()
++    sniff(head) && code().is_some_and(|code| *code > 5) && reader().is_some()
+ }
+ 
+ /// The colour of EXR frames: scene-linear light, Rec.709 primaries.
+@@ -298,7 +298,7 @@ fn read_by_ffmpeg(header: &Header) -> bool {
+     let channels = &header.channels.list;
+     let only = |names: &[&[u8]], t| channels.iter().map(|c| (c.name.as_slice(), c.sample_type)).eq(names.iter().map(|n| (*n, t)));
+     match header.compression {
+-        Compression::PIZ | Compression::PXR24 | Compression::B44 | Compression::B44A => true,
++        Compression::B44 | Compression::B44A => true,
+         Compression::DWAA | Compression::DWAB => {
+             let colour = [&b"B"[..], b"G", b"R"];
+             header.blocks == BlockDescription::ScanLines
+diff --git a/crates/media/src/still/exr/samples/piz-ramp.exr b/crates/media/src/still/exr/samples/piz-ramp.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4ae9c1e9bfe2a89ae74f4d9a68b9899827d9298
+GIT binary patch
+literal 12758
+zcmeHNdu&rx7(ZR-Sez(xZ86RWa|Vf%M}brVMB0t_#>Td`gN;XT+uQc8?d{e!r4OTw
+zi3n5a<KA0z3XCbJQ*jInGL<chm^c$$`jEIk%z}wA{6UtP+6ORidrP28tN{~d!#U|a
+z_k8!9@9X#d?(KJf{c<de_^ccNfI@@dII1(z107~EgChFcHu_*1i#{a|pfKoLjHt<k
+z8Su1mVlr2Wn2`nyR~mK$xxu;w1G5q;sWwS3nM;qAn5jjF*#32$4#UwJqY^cO+oPll
+zEtnP6iA*i1!d!=#F#}NP42T)zCckITYLmi<qBvu|0>#a=0m~8<$WOVEINiCV0aKba
+zQ%sm`EhsRVjTo*5Gn4BPJmCbUN7N`NPkI5s!UeZY{#KS8=ii)!4I%&$fCxYYAOaA9
+z2Mqz%XemtuWHebC0N^q`G|pz&!lHjh;^w)dcTV0w7%8@oJ`3sNr#Z}pyX$ZKIC-(=
+zy7Jn^>df8USxv3JJbXR(P#zEtEeEWsM%kI~PUQG`hZpd%J%Yn$2C<H+hfXY5+$i@0
+zcE;Jf^u>BUwwE?jz~}&Oy7-ISpRmefbij%<kwv?Z(4$>Qm;gkY$fiA_^#*8<5++#b
+zVqVJilnHh{6G=*($wYEXXGXeMoE~3cx;O=lc^Si%WDNIwrf^vq!<`cSlyGNc3ir~g
+ziLCw%)l@C}6L$BEK~~><+W7%L?+E?7hy64mknPV8Oda=}I+D<3`~4qSmgEt3=H)vx
+z`G%$wN`m1q%;qFR2LMAM{$OYZRJz|lWczal^UMRDXQt`>44Dyw0L&i`_8+BezyAYi
+zwUQJmxmB`&bE%Tj{}-2RfBqnUf&2y5S*8yGm_HzY$>vf$tg~SEyJT`tki$F!^GsIf
+z8CYkTRs>-FfcYb<^T%9zOV6>yPUC#xf8OiMYGAf3gT(&pz4SJr93E|$Zn>v_n1B2r
+z{7f4H$G|K$ka5_1oIJMBT9_jf7qmGAGlY?nTp3Zc*C{O!S^0UgKyka%@|Y+h%11b*
+zuQ{ora%=6wh`4N@(>J?3f;@r{OJ8?}iYu(Gk0ODU`<>xA6_K`Ca!$n?E?(&xtLt&O
+zxblEY@Z6e67e`LiA9P8})>?ac@<3CE%d%)~Wbg?ENAaeMTDs0U@}xqneaq#0ab0BW
+zDFtDA+Z9^5-a7uYBH%dW3a?%tWzAJ`+MRA*#Rgm9GfHuX%Pm;HAzJdRlJL0Q(#nlC
+z{yb%%)8n?(Y>bNLqnvKSP1SF*)jp4kdq}shVN(=&0VVn<cc`h-*18Z4^n2amU6s+c
+z#VXFwVGmDHWpgc2iHG0u2-H>4u4O91|E@=>-E8X>r~;#%9*bdfba1(vbLBk`WvaG~
+ztWb-uzVGqvu8xkaQWFzLJRwJoZTuy5Ab!*nezhjX5^A{YV+5~#i@mU1BPr-21pBwd
+zO4ew|qT__Lqt?z}rwJB!6P81@G0_H$TlxV(dFt%7n=nb)hlI~t7elHra_I>o)LCzD
+zt;T{YPZHsy^|7`s&D@HQNM5(t?y75+RDMhfPKsk);%2h`6H?kEvG+=wgH1i8<&-2g
+zxK+zld`eP%Qu|1wR-*lk^qrN)#<puo)8}NUzrjAfQyX-gBEuIN;w+ht+x`W`8`|n9
+zl<OoNy_Delt??42j`W<Sq{G`Be3dTP*+*F}ZHtREdT#d_it;x)YMb?vo-Zli&y8_J
+zrziV-RA{ux(TeMX{b#B0uTAl`7MweD&da;9-QhCglHsqsg5S5tyUaN0Kkt=Z-Qno9
+z;K9*;ujSf~_@LFmz4En}n%L<Wu^S{;zw!G1+8G~v*+5Qw>kY+sImTZx1mhRH;Ys1&
+Dtr^i^
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/piz-tiles.exr b/crates/media/src/still/exr/samples/piz-tiles.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8e26f2de6c9d9e15b289532bbb62895dd2581d3
+GIT binary patch
+literal 12124
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/piz.exr b/crates/media/src/still/exr/samples/piz.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..28911c5cfc050b5b56ea5aa53332b331670eedbd
+GIT binary patch
+literal 8952
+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
+DKZ9a=
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/pxr24-tiles.exr b/crates/media/src/still/exr/samples/pxr24-tiles.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..267202b989c9f3ce4c3c596c4dd6550c97f0fda9
+GIT binary patch
+literal 1892
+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
+Lj{ut|MOOR`E!81a
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/pxr24.exr b/crates/media/src/still/exr/samples/pxr24.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc16e4970b0794cb2f3cf0c9abaab65b74038867
+GIT binary patch
+literal 1497
+zcmXTZH)LdDU|>kjNX*Mi%_#;lax#lc7(9Vujtq=I5(Gdr2s?o|U;q<w$50c*05T5*
+zU}_kW^K%P|Qj3c-^Yc*HAO)-`i6x2QnRzMs<qS#r6-Jp10$|M$LI+6M0C7rYaY0UE
+zB|&vLnR%)HMJcI83<ws;7KVb%iqss(;)2xVlAy$r%zTEloczQR1{RPULxX*Ba#3n(
+z9>jR()Vva)0cA#M3>;u-2!X65JTs*v1I>t%%7Rpe;*z4wymSU$pqAp~#5|BAGIJBt
+zQyDtIu3%u;1Pz?4%n(x_LR<jmC;`<}#J!#7-Noc6;Br{*x&7jGu1A=6lqg>6I$rql
+zQmXvH;7YlE1rLs}nKMFpowBYqD~NPnZT2#J9oBy3LFY>qvt<ms7_^oNt9C!rin#l)
+zZa&+ASu<TEV^n3&76>Hf%lWR?zgv71#GKc)HuKxU>V*<~N^j17K6cII_l3D%XK@#Q
+zj+v+8`?<OFy5(!O19AuYR=xK4x?^h|So^&4ZOd-9zni}Qu6&N~X8ybS^}FqF&PtQt
+zwK=XhF>jv!wq-x>nC@38{;9k)ZRTR>E4!Xn$-R`@dTp&F*pjn)yB<C)`@f+(uVTmD
+z{cjfi?n$!fFfczaf4kvb$~A^Q2D3jl-6j0dudng23x0d{GhO`dhl1VJZx%_*<(1Em
+zEnz;u*>QkD0+c+YAt5!@){8k%q}Bc?YetXZzvu`M=uqgGx^(GM??O&JMeh?rL8-El
+zUI`YO_X-Zz`jobp^UK%;%{kt(e#age*>%~cIf`}Uu6%H|UsW7`yF7W1dHn&dA6M0F
+zzsJpfUH>*p{(M1Tvb>#o(kr%#QXX;BZx4+HgUt`jPTsL%Bmewh!_x9Xpy;!Q#-hiU
+zR5R){%GX{Be!ul*!rgff7ag;!Id|lWFZcFpwPkrxJMKPDdiCy+gkIK}!|8fqFaKTX
+zf3;&4`^z}bpW939zs1ewyY^O6FYC?W=T1I%w-oHwKMK<N+so%}tjuB8-pU^_-N~2s
+zGX87Se_8ipubJeU+r}|hZnU58ov|zPVcGqzm9xe2zR#Vpi*eiC4Szo>0E37H8brIh
+zoPdcbd-`97$ElI)-hWp%5D+xHP;Y2r^5yj(y@x@b{JpjnllS?Ei?nlQO%gWQW`F<u
+zokguHPpp@j_w$6G`gZr!KW6+4>f5|#{hKF$dc%rM<@5C<cQGcUONfPjdv{sc*_`1G
+z@8LzK?$!QEd9f}TDEjQ3vBK>oyO|&OU2S*yTCaR}T4G@8dpl>NlEp2zZIztOy>{G9
+zHY&Mp$kVM={C(zx$X)t1DaWt;nfQ+DK<}>d&UgFWcIkpmT$b{}jdOdoTU*|gg5A&I
+z#%~51U(Ni$>+Wrr@A)v}y}`!sg&3c01WYd6i$b34GysOh2OtJ!tf_ms4mk+4xPN4H
+zanaG$(b4&1?lv(bD>HMZ`v=WhJ;j~}ty67%Hb4B<oVX)t-OsM0%dXcRWz$VL`0mJ;
+z*8YrN8!fpX&lh3v`o?tNiFWeC?-eG89b5KRPRqH@%P<p|mN%H6?|Qq7Q6U_hej_)>
+zmbXGu_;aSMp5J8;H1B$DdUvtgE>p0!Z8_I_Me@G)z1=nO(A#@(#s0_oF4aC&mJ0nG
+zzsp-opW#f_uJ+!N?6zi(>d!Ja)=6vLc{c~F#cmVa{LZ^-cl{a6U(LH#!Y}o*jyb|+
+G*Fyk5{Aw=%
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/tests.rs b/crates/media/src/still/exr/tests.rs
+index aa10528..aed7242 100644
+--- a/crates/media/src/still/exr/tests.rs
++++ b/crates/media/src/still/exr/tests.rs
+@@ -208,6 +208,38 @@ fn rgba_half_every_compression_we_read() {
+     }
+ }
+ 
++/// PIZ and PXR24 as OpenEXR's own library (3.5.5) writes them: scan lines and tiles, with a last block that isn't full, of
++/// half, uint and float channels; and a block of more values than PIZ's wavelets of 14 bits hold.
++#[test]
++fn piz_and_pxr24_of_openexr_itself() {
++    let step = |v: usize, by: usize| (v / by) as f32;
++    let mix = |x, y| [step(x, 4) / 8.0 + step(y, 4) / 64.0, step(x, 4) / 16.0 + step(y, 8), step(x, 8) + y as f32, ((x + y) % 4) as f32 / 4.0];
++    let ramp = |x, y| [[(1 + x + y * 512) as f32; 3].as_slice(), &[1.0]].concat().try_into().unwrap();
++    let mixed: [(&[u8], &str); 4] = [
++        (include_bytes!("samples/piz.exr"), "piz.exr"),
++        (include_bytes!("samples/piz-tiles.exr"), "piz-tiles.exr"),
++        (include_bytes!("samples/pxr24.exr"), "pxr24.exr"),
++        (include_bytes!("samples/pxr24-tiles.exr"), "pxr24-tiles.exr"),
++    ];
++    let shows = |(file, name): (&[u8], &str), (w, h): (usize, usize), want: &dyn Fn(usize, usize) -> [f32; 4]| {
++        let d = decode(name, file).unwrap();
++        assert_eq!((d.frame.width as usize, d.frame.height as usize), (w, h), "{name}");
++        for (i, p) in floats(&d).as_chunks().0.iter().enumerate() {
++            assert_eq!(*p, want(i % w, i / w), "{name}: pixel {i}");
++        }
++        assert!(!takes_a_reader(file), "{name}");
++        // damage is an error or another picture, never a panic
++        for at in (0..file.len()).step_by(7) {
++            let mut bad = file.to_vec();
++            bad[at] ^= 0x55;
++            let _ = decode(name, &bad);
++            assert!(decode(name, &file[..at]).is_err(), "{name}: cut at {at}");
++        }
++    };
++    mixed.into_iter().for_each(|sample| shows(sample, (45, 61), &mix));
++    shows((include_bytes!("samples/piz-ramp.exr"), "piz-ramp.exr"), (512, 33), &ramp);
++}
++
+ #[test]
+ fn luminance_only_is_grey_and_opaque() {
+     let f = exr_file(&[("Y", 2)], [0, 0, 3, 1], [0, 0, 3, 1], 2, |_, x, y| x as f32 * 0.25 + y as f32 * 4.0);
+@@ -388,22 +420,22 @@ fn uncompressed_chunk_of_the_wrong_size_is_an_error() {
+ /// What a [`Reader`] decodes looks as the same picture in ZIP does, wherever its windows are.
+ #[test]
+ fn another_compression_is_decoded_by_the_reader() {
+-    // stands in for FFmpeg: a block of PXR24 that didn't shrink is one of ZIP
++    // stands in for FFmpeg: a block of B44 that didn't shrink is one of PIZ
+     set_reader(Some(Arc::new(|file, part| {
+         // of the other tests' files it knows nothing
+         file.windows(7).find(|w| w == b"standIn")?;
+         let tag = b"compression\0compression\0\x01\0\0\0";
+         let code = file.windows(tag.len()).position(|w| w == tag)? + tag.len();
+-        let mut zip = file.to_vec();
+-        assert_eq!((std::mem::replace(&mut zip[code], 3), part), (5, 0));
+-        let d = decode("", &zip).unwrap();
++        let mut piz = file.to_vec();
++        assert_eq!((std::mem::replace(&mut piz[code], 4), part), (6, 0));
++        let d = decode("", &piz).unwrap();
+         assert_eq!((d.frame.width, d.frame.height), (7, 21), "the data window is all of the picture");
+         let plane = |c: usize| floats(&d).iter().skip(c).step_by(4).flat_map(|v| f16(*v).to_le_bytes()).collect::<Vec<_>>();
+         Some(("gbrapf16le".into(), [1, 2, 0, 3].map(plane).concat()))
+     })));
+     let make = |data, display, comp| exr_file_with(&[("standIn", "string", b"")], RGBA_HALF, data, display, comp, pattern);
+     for (data, display) in [([0, 0, 6, 20], [0, 0, 6, 20]), ([10, 8, 16, 28], [8, 3, 15, 40]), ([-3, -9, 3, 11], [-1, -1, 9, 5])] {
+-        let (zip, other) = (make(data, display, 3), make(data, display, 5));
++        let (zip, other) = (make(data, display, 3), make(data, display, 6));
+         let (want, got) = (decode("a.exr", &zip).unwrap(), decode("a.exr", &other).unwrap());
+         assert_eq!(floats(&got), floats(&want), "{data:?} of {display:?}");
+         assert_eq!((got.has_alpha, &got.pixel_format), (want.has_alpha, &want.pixel_format));
+@@ -421,7 +453,7 @@ fn another_compression_is_decoded_by_the_reader() {
+     for chans in [&[("B", 1), ("G", 1), ("R", 1), ("Z", 1)][..], &[("Y", 1)], &[("A", 2), ("B", 2), ("G", 2), ("R", 2)], &[("B", 2), ("G", 1), ("R", 1)]] {
+         let header = |f: &[u8]| Picture::find("d.exr", f).unwrap().header().clone();
+         assert!(!read_by_ffmpeg(&header(&exr_file(chans, whole, whole, 8, pattern))), "{chans:?}");
+-        assert!(read_by_ffmpeg(&header(&exr_file(chans, whole, whole, 4, pattern))), "{chans:?}");
++        assert!(read_by_ffmpeg(&header(&exr_file(chans, whole, whole, 6, pattern))), "{chans:?}");
+     }
+     assert!(read_by_ffmpeg(Picture::find("d.exr", &exr_file(RGBA_HALF, whole, whole, 8, pattern)).unwrap().header()));
+ }
+@@ -429,8 +461,8 @@ fn another_compression_is_decoded_by_the_reader() {
+ /// Every compression we don't read is named, wherever the file opens, with what to do about it.
+ #[test]
+ fn other_compressions_are_refused_by_name() {
+-    let names = ["PIZ", "PXR24", "B44", "B44A", "DWAA", "DWAB", "HTJ2K256", "HTJ2K32"];
+-    for (comp, compression) in (4..).zip(names) {
++    let names = ["B44", "B44A", "DWAA", "DWAB", "HTJ2K256", "HTJ2K32"];
++    for (comp, compression) in (6..).zip(names) {
+         let f = exr_file(RGBA_HALF, [0, 0, 5, 5], [0, 0, 5, 5], comp, pattern);
+         let why = format!("a_0001.exr: {compression} {NO_COMPRESSION}");
+         let e = crate::open_bytes("a_0001.exr", f.clone().into(), &[]).err().expect(compression);
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index d90e975..d1ed9a9 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -302,8 +302,8 @@ mod tests {
+         let exr = [
+             b"\x76\x2f\x31\x01\x02\0\0\0".to_vec(),
+             attribute("channels", "chlist", &[half("B"), half("G"), half("R"), vec![0]].concat()),
+-            // PIZ
+-            attribute("compression", "compression", &[4]),
++            // B44
++            attribute("compression", "compression", &[6]),
+             attribute("dataWindow", "box2i", &window),
+             attribute("displayWindow", "box2i", &window),
+             attribute("lineOrder", "lineOrder", &[0]),
+@@ -322,7 +322,7 @@ mod tests {
+         dropped.import_paths(&ctx, vec![path.to_string_lossy().into_owned()]);
+         crate::i18n::set_lang(&ctx, crate::i18n::code_lang("ko").unwrap());
+         let shown = [picked, dropped].map(|app| crate::app::photos::translated(app.ui.status));
+-        assert_eq!(shown[0], "smoke.exr: PIZ 압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. FFmpeg가 없거나 이 파일을 읽지 못했습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.");
++        assert_eq!(shown[0], "smoke.exr: B44 압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. FFmpeg가 없거나 이 파일을 읽지 못했습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.");
+         assert_eq!(shown[0], shown[1]);
+     }
+ 
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index f00af87..f101b8e 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -215,7 +215,7 @@ mod tests {
+     /// One sentence that names the file, whatever layers of the engine it came through.
+     #[test]
+     fn a_refusal_names_its_file_once() {
+-        let why = format!("PIZ {}", exr::TEXTS[0]);
++        let why = format!("B44 {}", exr::TEXTS[0]);
+         for (message, shown) in [
+             (format!(r"C:\a; b\한글 1.exr: media: unsupported media: 한글 1.exr: {why}"), format!(r"한글 1.exr: {why}")),
+             (format!("/a/1.exr: media: unsupported media: 1.exr: {why}; /b/2.ts: media: unsupported media: 2.ts: no"), format!("1.exr: {why}; 2.ts: no")),
+diff --git a/vendor/exr/Cargo.toml b/vendor/exr/Cargo.toml
+index ba08032..dfd98fd 100644
+--- a/vendor/exr/Cargo.toml
++++ b/vendor/exr/Cargo.toml
+@@ -3,19 +3,20 @@
+ # its file: the OpenEXR project's notice and the exrs project's).
+ #
+ # A copy, because that crate has no features that leave a compression out. It reads headers and the
+-# blocks of four lossless compressions: none, RLE, ZIPS and ZIP. Taken out: the code and the tables of
+-# PIZ, PXR24, B44, B44A, DWAA and DWAB (only their names and lines per block are left, to refuse such a
+-# file by name), all writing, the image module and the block reader, deep blocks, and the attributes
++# blocks of these compressions: none, RLE, ZIPS, ZIP, PIZ and PXR24. Taken out: the code and the tables
++# of B44, B44A, DWAA and DWAB (only their names and lines per block are left, to refuse such a file by
++# name), all writing, the image module and the block reader, deep blocks, and the attributes
+ # that don't lay out a picture. Dependencies: flate2 inflates instead of zune-inflate, the standard
+ # library reads the numbers instead of lebe and bit_field.
+ #
+ # Changed: a scan-line block must start at the first line of a block; a block's largest size is cut to
+ # the layer and can't overflow; a chunk that declares more bytes than the file holds no longer sets
+-# them all aside; RLE stops at the size it expects; the scratch buffer kept per thread stays small.
++# them all aside; RLE stops at the size it expects; PIZ reads as many bytes as its lengths say, not all
++# of the block; the scratch buffer kept per thread stays small.
+ # What it lists in src/ is otherwise the crate's own code (its CRLF line ends are LF here).
+ [package]
+ name = "filmvisor-exr"
+-description = "OpenEXR headers and losslessly compressed blocks (none, RLE, ZIPS, ZIP), read only."
++description = "OpenEXR headers and blocks (uncompressed, RLE, ZIPS, ZIP, PIZ and PXR24), read only."
+ version = "0.1.0"
+ edition = "2018"
+ license = "BSD-3-Clause"
+diff --git a/vendor/exr/src/compression/mod.rs b/vendor/exr/src/compression/mod.rs
+index acba50c..a7e41a0 100644
+--- a/vendor/exr/src/compression/mod.rs
++++ b/vendor/exr/src/compression/mod.rs
+@@ -1,6 +1,8 @@
+ //! Contains the compression attribute definition
+ //! and methods to decompress data.
+ 
++mod piz;
++mod pxr24;
+ mod rle;
+ mod zip;
+ 
+@@ -27,14 +29,15 @@ pub enum Compression {
+     /// A zlib stream for each block of 16 lines.
+     ZIP16,
+ 
+-    // Filmvisor: from here on only the name, for a refusal that says it, and
+-    // the lines of a block, for the size of the offset table.
+-    /// Not read here.
++    /// Wavelets and Huffman codes, for blocks of 32 lines.
+     PIZ,
+ 
+-    /// Not read here.
++    /// A zlib stream of differences for each block of 16 lines, the floats
++    /// among them cut to 24 bits.
+     PXR24,
+ 
++    // Filmvisor: from here on only the name, for a refusal that says it, and
++    // the lines of a block, for the size of the offset table.
+     /// Not read here.
+     B44,
+ 
+@@ -57,7 +60,8 @@ pub enum Compression {
+ impl Compression {
+     /// Whether `decompress_image_section_from_le` reads this method.
+     pub const fn is_read(self) -> bool {
+-        matches!(self, Self::Uncompressed | Self::RLE | Self::ZIP1 | Self::ZIP16)
++        use self::Compression::*;
++        matches!(self, Uncompressed | RLE | ZIP1 | ZIP16 | PIZ | PXR24)
+     }
+ 
+     /// Decompress the image section from bytes of little-endian format,
+@@ -88,6 +92,8 @@ impl Compression {
+                 Uncompressed => Ok(compressed_le),
+                 ZIP16 | ZIP1 => zip::decompress_bytes(&compressed_le, expected_byte_size),
+                 RLE => rle::decompress_bytes(&compressed_le, expected_byte_size),
++                PIZ => piz::decompress(&header.channels, &compressed_le, pixel_section, expected_byte_size),
++                PXR24 => pxr24::decompress(&header.channels, &compressed_le, pixel_section, expected_byte_size),
+                 _ => {
+                     return Err(Error::unsupported(format!(
+                         "yet unimplemented compression method: {self:?}"
+diff --git a/vendor/exr/src/compression/piz/huffman.rs b/vendor/exr/src/compression/piz/huffman.rs
+new file mode 100644
+index 0000000..26f0e84
+--- /dev/null
++++ b/vendor/exr/src/compression/piz/huffman.rs
+@@ -0,0 +1,436 @@
++//! 16-bit Huffman decompression.
++//! Huffman compression and decompression routines written
++//!    by Christian Rouet for his PIZ image file format.
++// see https://github.com/AcademySoftwareFoundation/openexr/blob/88246d991e0318c043e6f584f7493da08a31f9f8/OpenEXR/IlmImf/ImfHuf.cpp
++
++use std::convert::TryFrom;
++
++use smallvec::SmallVec;
++
++use crate::{
++    error::{u32_to_usize, u64_to_usize, Error, Result, UnitResult},
++    io::{Data, Read},
++    math::RoundingMode,
++};
++
++pub fn decompress(compressed: &[u8], expected_size: usize) -> Result<Vec<u16>> {
++    let mut remaining_compressed = compressed;
++
++    let min_code_index = usize::try_from(u32::read_le(&mut remaining_compressed)?)?;
++    let max_code_index_32 = u32::read_le(&mut remaining_compressed)?;
++    let _table_size = usize::try_from(u32::read_le(&mut remaining_compressed)?)?; // TODO check this and return Err?
++    let bit_count = usize::try_from(u32::read_le(&mut remaining_compressed)?)?;
++    let _skipped = u32::read_le(&mut remaining_compressed)?; // what is this
++
++    let max_code_index = usize::try_from(max_code_index_32)?;
++    if min_code_index >= ENCODING_TABLE_SIZE || max_code_index >= ENCODING_TABLE_SIZE {
++        return Err(Error::invalid(INVALID_TABLE_SIZE));
++    }
++
++    if RoundingMode::Up.divide(bit_count, 8) > remaining_compressed.len() {
++        return Err(Error::invalid(NOT_ENOUGH_DATA));
++    }
++
++    let encoding_table =
++        read_encoding_table(&mut remaining_compressed, min_code_index, max_code_index)?;
++    // Filmvisor: without what may follow the last bit
++    let remaining_compressed = remaining_compressed
++        .get(..RoundingMode::Up.divide(bit_count, 8))
++        .ok_or_else(|| Error::invalid(INVALID_BIT_COUNT))?;
++
++    let decoding_table = build_decoding_table(&encoding_table, min_code_index, max_code_index)?;
++
++    let result = decode_with_tables(
++        &encoding_table,
++        &decoding_table,
++        remaining_compressed,
++        i32::try_from(bit_count)?,
++        max_code_index_32,
++        expected_size,
++    )?;
++
++    Ok(result)
++}
++
++const ENCODE_BITS: u64 = 16; // literal (value) bit length
++const DECODE_BITS: u64 = 14; // decoding bit size (>= 8)
++
++const ENCODING_TABLE_SIZE: usize = ((1 << ENCODE_BITS) + 1) as usize;
++const DECODING_TABLE_SIZE: usize = (1 << DECODE_BITS) as usize;
++const DECODE_MASK: u64 = DECODING_TABLE_SIZE as u64 - 1;
++
++const SHORT_ZEROCODE_RUN: u64 = 59;
++const LONG_ZEROCODE_RUN: u64 = 63;
++const SHORTEST_LONG_RUN: u64 = 2 + LONG_ZEROCODE_RUN - SHORT_ZEROCODE_RUN;
++
++#[derive(Clone, Debug, Eq, PartialEq)]
++enum Code {
++    Empty,
++    Short(ShortCode),
++    Long(SmallVec<[u32; 2]>), // often 2, sometimes 4, rarely 8
++}
++
++#[derive(Clone, Debug, Eq, PartialEq)]
++struct ShortCode {
++    value: u32,
++    len: u8,
++}
++
++impl ShortCode {
++    #[inline]
++    fn len(&self) -> u64 {
++        u64::from(self.len)
++    }
++}
++
++/// Decode (uncompress) n bits based on encoding & decoding tables:
++fn decode_with_tables(
++    encoding_table: &[u64],
++    decoding_table: &[Code],
++    mut input: &[u8],
++    input_bit_count: i32,
++    run_length_code: u32,
++    expected_output_size: usize,
++) -> Result<Vec<u16>> {
++    // The expected size comes from the file, so only reserve a bounded amount
++    // up front; the vector grows as values are actually decoded, and the
++    // length is checked below.
++    let mut output = Vec::with_capacity(expected_output_size.min(1024 * 1024 * 4));
++    let mut code_bits = 0_u64;
++    let mut code_bit_count = 0_u64;
++
++    while !input.is_empty() {
++        read_byte(&mut code_bits, &mut code_bit_count, &mut input)?;
++
++        // Access decoding table
++        while code_bit_count >= DECODE_BITS {
++            let code_index = (code_bits >> (code_bit_count - DECODE_BITS)) & DECODE_MASK;
++            let code = &decoding_table[u64_to_usize(code_index, "huffman code index")?];
++
++            // Get short code
++            if let Code::Short(code) = code {
++                code_bit_count -= code.len();
++
++                read_code_into_vec(
++                    code.value,
++                    run_length_code,
++                    &mut code_bits,
++                    &mut code_bit_count,
++                    &mut input,
++                    &mut output,
++                    expected_output_size,
++                )?;
++            } else if let Code::Long(ref long_codes) = code {
++                debug_assert_ne!(long_codes.len(), 0);
++
++                let long_code = long_codes
++                    .iter()
++                    .filter_map(|&long_code| {
++                        let encoded_long_code =
++                            encoding_table[u32_to_usize(long_code, "huffman long code").ok()?];
++                        let length = length(encoded_long_code);
++
++                        while code_bit_count < length && !input.is_empty() {
++                            let err = read_byte(&mut code_bits, &mut code_bit_count, &mut input);
++                            if let Err(err) = err {
++                                return Some(Err(err));
++                            }
++                        }
++
++                        if code_bit_count >= length {
++                            let required_code =
++                                (code_bits >> (code_bit_count - length)) & ((1 << length) - 1);
++
++                            if self::code(encoded_long_code) == required_code {
++                                code_bit_count -= length;
++                                return Some(Ok(long_code));
++                            }
++                        }
++
++                        None
++                    })
++                    .next()
++                    .ok_or_else(|| Error::invalid(INVALID_CODE))?;
++
++                read_code_into_vec(
++                    long_code?,
++                    run_length_code,
++                    &mut code_bits,
++                    &mut code_bit_count,
++                    &mut input,
++                    &mut output,
++                    expected_output_size,
++                )?;
++            } else {
++                return Err(Error::invalid(INVALID_CODE));
++            }
++        }
++    }
++
++    let count = u64::try_from((8 - input_bit_count) & 7)?;
++    code_bits >>= count;
++
++    code_bit_count = code_bit_count.checked_sub(count).ok_or_else(|| Error::invalid("code"))?;
++
++    while code_bit_count > 0 {
++        let index = (code_bits << (DECODE_BITS - code_bit_count)) & DECODE_MASK;
++        let code = &decoding_table[u64_to_usize(index, "huffman code index")?];
++
++        if let Code::Short(short_code) = code {
++            if short_code.len() > code_bit_count {
++                return Err(Error::invalid("code"));
++            } // FIXME why does this happen??
++            code_bit_count -= short_code.len(); // FIXME may throw "attempted to
++                                                // subtract with overflow"
++
++            read_code_into_vec(
++                short_code.value,
++                run_length_code,
++                &mut code_bits,
++                &mut code_bit_count,
++                &mut input,
++                &mut output,
++                expected_output_size,
++            )?;
++        } else {
++            return Err(Error::invalid(INVALID_CODE));
++        }
++    }
++
++    if output.len() != expected_output_size {
++        return Err(Error::invalid(NOT_ENOUGH_DATA));
++    }
++
++    Ok(output)
++}
++
++/// Build a decoding hash table based on the encoding table code:
++///    - short codes (<= `HUF_DECBITS`) are resolved with a single table access;
++///    - long code entry allocations are not optimized, because long codes are
++///      unfrequent;
++///    - decoding tables are used by `hufDecode()`;
++fn build_decoding_table(
++    encoding_table: &[u64],
++    min_code_index: usize,
++    max_code_index: usize,
++) -> Result<Vec<Code>> {
++    let mut decoding_table = vec![Code::Empty; DECODING_TABLE_SIZE]; // not an array because of code not being copy
++
++    for (code_index, &encoded_code) in
++        encoding_table[..=max_code_index].iter().enumerate().skip(min_code_index)
++    {
++        let code_index = u32::try_from(code_index).unwrap();
++
++        let code = code(encoded_code);
++        let length = length(encoded_code);
++
++        if code >> length != 0 {
++            return Err(Error::invalid(INVALID_TABLE_ENTRY));
++        }
++
++        if length > DECODE_BITS {
++            let long_code = &mut decoding_table
++                [u64_to_usize(code >> (length - DECODE_BITS), "long code index")?];
++
++            match long_code {
++                Code::Empty => *long_code = Code::Long(smallvec![code_index]),
++                Code::Long(lits) => lits.push(code_index),
++                _ => {
++                    return Err(Error::invalid(INVALID_TABLE_ENTRY));
++                }
++            }
++        } else if length != 0 {
++            let default_value = Code::Short(ShortCode {
++                value: code_index,
++                len: length as u8,
++            });
++
++            let start_index = u64_to_usize(code << (DECODE_BITS - length), "huffman start index")?;
++            let count = u64_to_usize(1 << (DECODE_BITS - length), "huffman count")?;
++
++            for value in &mut decoding_table[start_index..start_index + count] {
++                *value = default_value.clone();
++            }
++        }
++    }
++
++    Ok(decoding_table)
++}
++
++/// Run-length-decompresses all zero runs from the packed table to the encoding
++/// table
++fn read_encoding_table(
++    packed: &mut impl Read,
++    min_code_index: usize,
++    max_code_index: usize,
++) -> Result<Vec<u64>> {
++    let mut code_bits = 0_u64;
++    let mut code_bit_count = 0_u64;
++
++    // TODO push() into encoding table instead of index stuff?
++    let mut encoding_table = vec![0_u64; ENCODING_TABLE_SIZE];
++    let mut code_index = min_code_index;
++    while code_index <= max_code_index {
++        let code_len = read_bits(6, &mut code_bits, &mut code_bit_count, packed)?;
++        encoding_table[code_index] = code_len;
++
++        if code_len == LONG_ZEROCODE_RUN {
++            let zerun_bits = read_bits(8, &mut code_bits, &mut code_bit_count, packed)?;
++            let zerun = usize::try_from(zerun_bits + SHORTEST_LONG_RUN).unwrap();
++
++            if code_index + zerun > max_code_index + 1 {
++                return Err(Error::invalid(TABLE_TOO_LONG));
++            }
++
++            for value in &mut encoding_table[code_index..code_index + zerun] {
++                *value = 0;
++            }
++
++            code_index += zerun;
++        } else if code_len >= SHORT_ZEROCODE_RUN {
++            let duplication_count = usize::try_from(code_len - SHORT_ZEROCODE_RUN + 2).unwrap();
++            if code_index + duplication_count > max_code_index + 1 {
++                return Err(Error::invalid(TABLE_TOO_LONG));
++            }
++
++            for value in &mut encoding_table[code_index..code_index + duplication_count] {
++                *value = 0;
++            }
++
++            code_index += duplication_count;
++        } else {
++            code_index += 1;
++        }
++    }
++
++    build_canonical_table(&mut encoding_table)?;
++    Ok(encoding_table)
++}
++
++// TODO Use BitStreamReader for all the bit reads?!
++#[inline]
++fn read_bits(
++    count: u64,
++    code_bits: &mut u64,
++    code_bit_count: &mut u64,
++    input: &mut impl Read,
++) -> Result<u64> {
++    while *code_bit_count < count {
++        read_byte(code_bits, code_bit_count, input)?;
++    }
++
++    *code_bit_count -= count;
++    Ok((*code_bits >> *code_bit_count) & ((1 << count) - 1))
++}
++
++#[inline]
++fn read_byte(code_bits: &mut u64, bit_count: &mut u64, input: &mut impl Read) -> UnitResult {
++    *code_bits = (*code_bits << 8) | u64::from(u8::read_le(input)?);
++    *bit_count += 8;
++    Ok(())
++}
++
++#[inline]
++fn read_code_into_vec(
++    code: u32,
++    run_length_code: u32,
++    code_bits: &mut u64,
++    code_bit_count: &mut u64,
++    read: &mut impl Read,
++    out: &mut Vec<u16>,
++    max_len: usize,
++) -> UnitResult {
++    if code == run_length_code {
++        // code may be too large for u16
++        if *code_bit_count < 8 {
++            read_byte(code_bits, code_bit_count, read)?;
++        }
++
++        *code_bit_count -= 8;
++
++        let code_repetitions = usize::from((*code_bits >> *code_bit_count) as u8);
++
++        if out.len() + code_repetitions > max_len {
++            return Err(Error::invalid(TOO_MUCH_DATA));
++        } else if out.is_empty() {
++            return Err(Error::invalid(NOT_ENOUGH_DATA));
++        }
++
++        let repeated_code = *out.last().unwrap();
++        out.extend(std::iter::repeat(repeated_code).take(code_repetitions));
++    } else if out.len() < max_len {
++        // implies that code is not larger than u16???
++        out.push(u16::try_from(code)?);
++    } else {
++        return Err(Error::invalid(TOO_MUCH_DATA));
++    }
++
++    Ok(())
++}
++
++/// Build a "canonical" Huffman code table:
++///    - for each (uncompressed) symbol, code contains the length of the
++///      corresponding code (in the compressed data)
++///    - canonical codes are computed and stored in code
++///    - the rules for constructing canonical codes are as follows:
++///      * shorter codes (if filled with zeroes to the right) have a numerically
++///        higher value than longer codes
++///      * for codes with the same length, numerical values increase with
++///        numerical symbol values
++///    - because the canonical code table can be constructed from symbol lengths
++///      alone, the code table can be transmitted without sending the actual
++///      code values
++///    - see <http://www.compressconsult.com/huffman>/
++fn build_canonical_table(code_table: &mut [u64]) -> UnitResult {
++    debug_assert_eq!(code_table.len(), ENCODING_TABLE_SIZE);
++
++    let mut count_per_code = [0_u64; 59];
++
++    for &code in code_table.iter() {
++        count_per_code[u64_to_usize(code, "table entry")?] += 1;
++    }
++
++    // For each i from 58 through 1, compute the
++    // numerically lowest code with length i, and
++    // store that code in n[i].
++    {
++        let mut code = 0_u64; // TODO use foldr?
++        for count in &mut count_per_code.iter_mut().rev() {
++            let next_code = (code + *count) >> 1;
++            *count = code;
++            code = next_code;
++        }
++    }
++
++    // code[i] contains the length, l, of the
++    // code for symbol i.  Assign the next available
++    // code of length l to the symbol and store both
++    // l and the code in code[i]. // TODO iter + filter ?
++    for symbol_length in code_table.iter_mut() {
++        let current_length = *symbol_length;
++        let code_index = u64_to_usize(current_length, "huffman code index")?;
++        if current_length > 0 {
++            *symbol_length = current_length | (count_per_code[code_index] << 6);
++            count_per_code[code_index] += 1;
++        }
++    }
++
++    Ok(())
++}
++
++#[inline]
++const fn length(code: u64) -> u64 {
++    code & 63
++}
++#[inline]
++const fn code(code: u64) -> u64 {
++    code >> 6
++}
++
++const INVALID_BIT_COUNT: &str = "invalid number of bits";
++const INVALID_TABLE_ENTRY: &str = "invalid code table entry";
++const NOT_ENOUGH_DATA: &str = "decoded data are shorter than expected";
++const INVALID_TABLE_SIZE: &str = "unexpected end of code table data";
++const TABLE_TOO_LONG: &str = "code table is longer than expected";
++const INVALID_CODE: &str = "invalid code";
++const TOO_MUCH_DATA: &str = "decoded data are longer than expected";
+diff --git a/vendor/exr/src/compression/piz/mod.rs b/vendor/exr/src/compression/piz/mod.rs
+new file mode 100644
+index 0000000..555cf0c
+--- /dev/null
++++ b/vendor/exr/src/compression/piz/mod.rs
+@@ -0,0 +1,102 @@
++//! The PIZ compression method is a wavelet compression,
++//! based on the PIZ image format, customized for `OpenEXR`.
++// inspired by  https://github.com/AcademySoftwareFoundation/openexr/blob/master/OpenEXR/IlmImf/ImfPizCompressor.cpp
++
++mod huffman;
++mod wavelet;
++
++use super::*;
++use crate::{error::i32_to_usize, io::Data, math::Vec2, meta::attribute::ChannelList};
++
++const U16_RANGE: usize = 1 << 16;
++const BITMAP_SIZE: usize = U16_RANGE >> 3;
++
++// Filmvisor: no channel is subsampled here, `Header::validate` refuses such a file
++pub fn decompress(
++    channels: &ChannelList,
++    compressed_le: &[u8],
++    rectangle: IntegerBounds,
++    expected_byte_size: usize,
++) -> Result<ByteVec> {
++    let mut bitmap = vec![0_u8; BITMAP_SIZE];
++
++    let mut remaining_input_le = compressed_le;
++    let min_non_zero = u16::read_le(&mut remaining_input_le)? as usize;
++    let max_non_zero = u16::read_le(&mut remaining_input_le)? as usize;
++
++    if max_non_zero >= BITMAP_SIZE || min_non_zero >= BITMAP_SIZE {
++        return Err(Error::invalid("compression data"));
++    }
++
++    if min_non_zero <= max_non_zero {
++        u8::read_slice_le(&mut remaining_input_le, &mut bitmap[min_non_zero..=max_non_zero])?;
++    }
++
++    let (lookup_table, max_value) = reverse_lookup_table_from_bitmap(&bitmap);
++
++    let length = i32_to_usize(i32::read_le(&mut remaining_input_le)?, "compression data")?;
++    let huffman_le =
++        remaining_input_le.get(..length).ok_or_else(|| Error::invalid("compression data"))?;
++
++    let mut tmp_u16_buffer = huffman::decompress(huffman_le, expected_byte_size / 2)?;
++
++    let Vec2(width, height) = rectangle.size;
++    // one channel after the other, the samples of 32 bits as two of 16 each
++    let samples_per_pixel = || channels.list.iter().map(|c| c.sample_type.bytes_per_sample() / 2);
++
++    let mut remaining_u16s = tmp_u16_buffer.as_mut_slice();
++    for samples_per_pixel in samples_per_pixel() {
++        let (u16s, rest) = remaining_u16s.split_at_mut(width * height * samples_per_pixel);
++        remaining_u16s = rest;
++
++        for offset in 0..samples_per_pixel {
++            // if channel is 32 bit, compress interleaved as two 16 bit values
++            wavelet::decode(
++                &mut u16s[offset..],
++                rectangle.size,
++                Vec2(samples_per_pixel, width * samples_per_pixel),
++                max_value,
++            );
++        }
++    }
++
++    // Expand the pixel data to their original range
++    apply_lookup_table(&mut tmp_u16_buffer, &lookup_table);
++
++    let mut out = Vec::with_capacity(expected_byte_size);
++    for y in 0..height {
++        let mut channel_start = 0;
++        for samples_per_pixel in samples_per_pixel() {
++            let u16s_per_line = width * samples_per_pixel;
++            let values = &tmp_u16_buffer[channel_start + y * u16s_per_line..][..u16s_per_line];
++            out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
++            channel_start += height * u16s_per_line;
++        }
++    }
++
++    Ok(out)
++}
++
++fn reverse_lookup_table_from_bitmap(bitmap: &[u8]) -> (Vec<u16>, u16) {
++    let mut table = Vec::with_capacity(U16_RANGE);
++
++    for index in 0..=u16::MAX {
++        if index == 0 || bitmap[usize::from(index >> 3)] & (1 << (index & 7)) != 0 {
++            table.push(index);
++        }
++    }
++
++    // fits, as there is an entry for 0 at least and for each u16 at most
++    let max_value = (table.len() - 1) as u16;
++
++    // fill remaining up to u16 range
++    table.resize(U16_RANGE, 0);
++
++    (table, max_value)
++}
++
++fn apply_lookup_table(data: &mut [u16], table: &[u16]) {
++    for data in data {
++        *data = table[*data as usize];
++    }
++}
+diff --git a/vendor/exr/src/compression/piz/wavelet.rs b/vendor/exr/src/compression/piz/wavelet.rs
+new file mode 100644
+index 0000000..d0ef588
+--- /dev/null
++++ b/vendor/exr/src/compression/piz/wavelet.rs
+@@ -0,0 +1,124 @@
++//! Wavelet decoding method.
++// see https://github.com/AcademySoftwareFoundation/openexr/blob/8cd1b9210855fa4f6923c1b94df8a86166be19b1/OpenEXR/IlmImf/ImfWav.cpp
++
++use crate::math::Vec2;
++
++pub fn decode(buffer: &mut [u16], count: Vec2<usize>, size: Vec2<usize>, max_value: u16) {
++    // true if maximum buffer[i] value < (1 << 14)
++    if max_value < (1 << 14) {
++        decode_with(buffer, count, size, decode_14bit);
++    } else {
++        decode_with(buffer, count, size, decode_16bit);
++    }
++}
++
++#[inline]
++fn decode_with(
++    buffer: &mut [u16],
++    Vec2(count_x, count_y): Vec2<usize>,
++    Vec2(offset_x, offset_y): Vec2<usize>,
++    decode: impl Fn(u16, u16) -> (u16, u16),
++) {
++    let count = count_x.min(count_y);
++
++    let mut p: usize = 1;
++    let mut p2: usize;
++
++    // search max level
++    while p <= count {
++        p <<= 1;
++    }
++
++    p >>= 1;
++    p2 = p;
++    p >>= 1;
++
++    while p >= 1 {
++        let mut position_y = 0;
++        let end_y = offset_y * (count_y - p2);
++
++        let (offset1_x, offset1_y) = (offset_x * p, offset_y * p);
++        let (offset2_x, offset2_y) = (offset_x * p2, offset_y * p2);
++
++        while position_y <= end_y {
++            let mut position_x = position_y;
++            let end_x = position_x + offset_x * (count_x - p2);
++
++            while position_x <= end_x {
++                let pos_right = position_x + offset1_x;
++                let pos_top = position_x + offset1_y;
++                let pos_top_right = pos_top + offset1_x;
++
++                let (center, top) = decode(buffer[position_x], buffer[pos_top]);
++                let (right, top_right) = decode(buffer[pos_right], buffer[pos_top_right]);
++
++                let (center, right) = decode(center, right);
++                let (top, top_right) = decode(top, top_right);
++
++                buffer[position_x] = center;
++                buffer[pos_top] = top;
++                buffer[pos_right] = right;
++                buffer[pos_top_right] = top_right;
++
++                position_x += offset2_x;
++            }
++
++            // decode last odd remaining x value
++            if count_x & p != 0 {
++                let pos_top = position_x + offset1_y;
++                let (center, top) = decode(buffer[position_x], buffer[pos_top]);
++
++                buffer[position_x] = center;
++                buffer[pos_top] = top;
++            }
++
++            position_y += offset2_y;
++        }
++
++        // decode remaining odd row
++        if count_y & p != 0 {
++            let mut position_x = position_y;
++            let end_x = position_x + offset_x * (count_x - p2);
++
++            while position_x <= end_x {
++                let pos_right = position_x + offset1_x;
++                let (center, right) = decode(buffer[position_x], buffer[pos_right]);
++
++                buffer[position_x] = center;
++                buffer[pos_right] = right;
++
++                position_x += offset2_x;
++            }
++        }
++
++        p2 = p;
++        p >>= 1;
++    }
++}
++
++#[inline]
++fn decode_14bit(l: u16, h: u16) -> (u16, u16) {
++    let (l, h) = (l as i16, h as i16);
++
++    let hi = h as i32;
++    let ai = l as i32 + (hi & 1) + (hi >> 1);
++
++    let a = ai as i16;
++    let b = (ai - hi) as i16;
++
++    (a as u16, b as u16)
++}
++
++const BIT_COUNT: i32 = 16;
++const OFFSET: i32 = 1 << (BIT_COUNT - 1);
++const MOD_MASK: i32 = (1 << BIT_COUNT) - 1;
++
++#[inline]
++fn decode_16bit(l: u16, h: u16) -> (u16, u16) {
++    let (m, d) = (l as i32, h as i32);
++
++    let b = (m - (d >> 1)) & MOD_MASK;
++    let a = (d + b - OFFSET) & MOD_MASK;
++
++    (a as u16, b as u16)
++}
+diff --git a/vendor/exr/src/compression/pxr24.rs b/vendor/exr/src/compression/pxr24.rs
+new file mode 100644
+index 0000000..c5874c5
+--- /dev/null
++++ b/vendor/exr/src/compression/pxr24.rs
+@@ -0,0 +1,82 @@
++//! Lossy compression for F32 data, but lossless compression for U32 and F16
++//! data.
++// see https://github.com/AcademySoftwareFoundation/openexr/blob/master/OpenEXR/IlmImf/ImfPxr24Compressor.cpp
++
++// This compressor is based on source code that was contributed to
++// OpenEXR by Pixar Animation Studios. The compression method was
++// developed by Loren Carpenter.
++
++//  The compressor preprocesses the pixel data to reduce entropy, and then calls
++// zlib. 	Compression of HALF and UINT channels is lossless, but compressing
++// 	FLOAT channels is lossy: 32-bit floating-point numbers are converted
++// 	to 24 bits by rounding the significand to 15 bits.
++//
++// 	When the compressor is invoked, the caller has already arranged
++// 	the pixel data so that the values for each channel appear in a
++// 	contiguous block of memory.  The compressor converts the pixel
++// 	values to unsigned integers: For UINT, this is a no-op.  HALF
++// 	values are simply re-interpreted as 16-bit integers.  FLOAT
++// 	values are converted to 24 bits, and the resulting bit patterns
++// 	are interpreted as integers.  The compressor then replaces each
++// 	value with the difference between the value and its left neighbor.
++// 	This turns flat fields in the image into zeroes, and ramps into
++// 	strings of similar values.  Next, each difference is split into
++// 	2, 3 or 4 bytes, and the bytes are transposed so that all the
++// 	most significant bytes end up in a contiguous block, followed
++// 	by the second most significant bytes, and so on.  The resulting
++// 	string of bytes is compressed with zlib.
++
++use super::*;
++use crate::meta::attribute::{ChannelList, SampleType};
++
++// Filmvisor: no channel is subsampled here, `Header::validate` refuses such a file
++pub fn decompress(
++    channels: &ChannelList,
++    compressed_le: &[u8],
++    area: IntegerBounds,
++    expected_byte_size: usize,
++) -> Result<ByteVec> {
++    // how many of a sample's bytes, from the most significant on, are stored
++    let stored = |sample_type| match sample_type {
++        SampleType::F16 => 2,
++        SampleType::F32 => 3,
++        SampleType::U32 => 4,
++    };
++    let bytes_per_pixel: usize = channels.list.iter().map(|c| stored(c.sample_type)).sum();
++    let encoded_be = zip::inflate(compressed_le, bytes_per_pixel * area.size.area())?;
++
++    let width = area.size.width();
++    let mut remaining_be = encoded_be.as_slice();
++    let mut out = Vec::with_capacity(expected_byte_size);
++
++    for _ in 0..area.size.height() {
++        for channel in &channels.list {
++            let (line, rest) = remaining_be.split_at(width * stored(channel.sample_type));
++            remaining_be = rest;
++
++            let mut pixel_accumulation: u32 = 0;
++            match channel.sample_type {
++                SampleType::F16 => {
++                    let (bytes_0, bytes_1) = line.split_at(width);
++                    for (&byte_0, &byte_1) in bytes_0.iter().zip(bytes_1) {
++                        let difference = u32::from(u16::from_be_bytes([byte_0, byte_1]));
++                        pixel_accumulation = pixel_accumulation.wrapping_add(difference);
++                        out.extend_from_slice(&(pixel_accumulation as u16).to_le_bytes());
++                    }
++                }
++
++                SampleType::F32 | SampleType::U32 => {
++                    for x in 0..width {
++                        // the last byte of a float isn't stored
++                        let byte = |plane| line.get(plane * width + x).copied().unwrap_or(0);
++                        let difference = u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)]);
++                        pixel_accumulation = pixel_accumulation.wrapping_add(difference);
++                        out.extend_from_slice(&pixel_accumulation.to_le_bytes());
++                    }
++                }
++            }
++        }
++    }
++
++    Ok(out)
++}
+diff --git a/vendor/exr/src/compression/zip.rs b/vendor/exr/src/compression/zip.rs
+index df68096..bc123b9 100644
+--- a/vendor/exr/src/compression/zip.rs
++++ b/vendor/exr/src/compression/zip.rs
+@@ -4,8 +4,15 @@ use flate2::{Decompress, FlushDecompress, Status};
+ 
+ use super::{optimize_bytes::*, *};
+ 
+-// Filmvisor: with the inflater the application has already
+ pub fn decompress_bytes(compressed_le: &[u8], expected_byte_size: usize) -> Result<ByteVec> {
++    let mut decompressed_le = inflate(compressed_le, expected_byte_size)?;
++    differences_to_samples(&mut decompressed_le);
++    interleave_byte_blocks(&mut decompressed_le);
++    Ok(decompressed_le)
++}
++
++// Filmvisor: with the inflater the application has already
++pub fn inflate(compressed_le: &[u8], expected_byte_size: usize) -> Result<ByteVec> {
+     let mut decompressed_le = vec![0; expected_byte_size];
+     let mut decoder = Decompress::new(true);
+     match decoder.decompress(compressed_le, &mut decompressed_le, FlushDecompress::Finish) {
+@@ -13,7 +20,5 @@ pub fn decompress_bytes(compressed_le: &[u8], expected_byte_size: usize) -> Resu
+         _ => return Err(Error::invalid("zlib-compressed data malformed")),
+     }
+ 
+-    differences_to_samples(&mut decompressed_le);
+-    interleave_byte_blocks(&mut decompressed_le);
+     Ok(decompressed_le)
+ }
+diff --git a/vendor/exr/src/error.rs b/vendor/exr/src/error.rs
+index f701996..3562bc3 100644
+--- a/vendor/exr/src/error.rs
++++ b/vendor/exr/src/error.rs
+@@ -95,6 +95,18 @@ pub(crate) fn i32_to_usize(value: i32, error_message: &'static str) -> Result<us
+     })
+ }
+ 
++/// Typically used during decoding. Return error on invalid range.
++#[inline]
++pub(crate) fn u32_to_usize(value: u32, error_message: &'static str) -> Result<usize> {
++    usize::try_from(value).map_err(|_| Error::unsupported(error_message))
++}
++
++/// Typically used during decoding. Return error on invalid range.
++#[inline]
++pub(crate) fn u64_to_usize(value: u64, error_message: &'static str) -> Result<usize> {
++    usize::try_from(value).map_err(|_| Error::unsupported(error_message))
++}
++
+ /// Typically used during encoding. Return error on invalid range.
+ #[inline]
+ pub(crate) fn usize_to_i32(value: usize, error_message: &'static str) -> Result<i32> {
+diff --git a/vendor/exr/src/io.rs b/vendor/exr/src/io.rs
+index 348574d..dd22525 100644
+--- a/vendor/exr/src/io.rs
++++ b/vendor/exr/src/io.rs
+@@ -239,5 +239,6 @@ macro_rules! implement_data_for_primitive {
+     };
+ }
+ 
++implement_data_for_primitive!(u16);
+ implement_data_for_primitive!(u32);
+ implement_data_for_primitive!(i32);
+diff --git a/vendor/exr/src/lib.rs b/vendor/exr/src/lib.rs
+index 92cf0b4..1da9ffe 100644
+--- a/vendor/exr/src/lib.rs
++++ b/vendor/exr/src/lib.rs
+@@ -1,5 +1,5 @@
+-//! Reads the headers of an OpenEXR file, and the pixel blocks it stores uncompressed, as run lengths
+-//! or as zlib streams. A cut copy: Cargo.toml says of what, and what was left out.
++//! Reads the headers of an OpenEXR file, and the pixel blocks it stores uncompressed, as run lengths,
++//! as zlib streams (PXR24 among them) or as PIZ. A cut copy: Cargo.toml says of what, and what was left out.
+ 
+ #![forbid(unsafe_code)]
+ // written to its own style, not the workspace's

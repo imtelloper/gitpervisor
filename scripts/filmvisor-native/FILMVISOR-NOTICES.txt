@@ -1335,13 +1335,35 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/ui-egui/src/app/photos.rs
       crates/ui-egui/src/i18n/ko.tsv
       crates/ui-egui/src/jobs.rs
+  0084-openexr-piz-and-pxr24.patch — openexr piz and pxr24.
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/image_sequence_tests.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/samples/piz-ramp.exr
+      crates/media/src/still/exr/samples/piz-tiles.exr
+      crates/media/src/still/exr/samples/piz.exr
+      crates/media/src/still/exr/samples/pxr24-tiles.exr
+      crates/media/src/still/exr/samples/pxr24.exr
+      crates/media/src/still/exr/tests.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/app/photos.rs
+      vendor/exr/Cargo.toml
+      vendor/exr/src/compression/mod.rs
+      vendor/exr/src/compression/piz/huffman.rs
+      vendor/exr/src/compression/piz/mod.rs
+      vendor/exr/src/compression/piz/wavelet.rs
+      vendor/exr/src/compression/pxr24.rs
+      vendor/exr/src/compression/zip.rs
+      vendor/exr/src/error.rs
+      vendor/exr/src/io.rs
+      vendor/exr/src/lib.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
-encoder, no MPEG-TS, JPEG XL, HEIF / AVIF or camera raw decoders, no OpenEXR compression other than RLE, ZIPS and ZIP
+encoder, no MPEG-TS, JPEG XL, HEIF / AVIF or camera raw decoders, no OpenEXR B44, DWA or HTJ2K compression
 and no OpenEXR writer. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM, Motion JPEG, Filmvisor's own intermediate format
 (10 / 12-bit JPEG pictures, ITU-T T.81, with lossless alpha), and for decoding only MPEG-1/2 video, AC-3 and OpenEXR
-(uncompressed, RLE, ZIPS, ZIP).
+(uncompressed, RLE, ZIPS, ZIP, PIZ, PXR24).
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
 ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
 HEIC and AVIF photos the system can't open, and OpenEXR files with other compressions, are read by the user's own
@@ -1352,7 +1374,7 @@ AC-3 decoder of craft-libs (https://github.com/storytold/craft-libs, rev 52b9746
 part, programme assembler and encoder taken out; craft-theme is a copy of the theme crate of the same craft-libs rev
 (MIT OR Apache-2.0) without its Adwaita and Breeze built-in themes; filmvisor-exr is a modified copy of the exr crate
 1.74.3 (https://github.com/johannesvollmer/exrs, BSD-3-Clause) that only reads files stored uncompressed or with RLE,
-ZIPS or ZIP, with the code of its other compressions and its writers taken out; filmcraft-intermediate and os-still
+ZIPS, ZIP, PIZ or PXR24, with the code of its other compressions and its writers taken out; filmcraft-intermediate and os-still
 are Gitpervisor's own crates.
 
 H.264, HEVC, VP9, AV1 and AAC are decoded and encoded only by the operating system (Media Foundation, VideoToolbox,

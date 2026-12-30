@@ -396,7 +396,7 @@ rm -f installers/Gitpervisor_<이전버전>*
 - **영상 · 소리 코덱은 OS 와 그래픽 드라이버 것만 부른다.** 예외는 **디코드만** 둘이다 — 0011 이 되살린 MPEG-1/2 영상(인코더 · TS/PS 분리는 계속 금지)과
   0013 의 AC-3 소리(`vendor/ac3` 사본 — E-AC-3 · 인코더는 뺐고 craft-audio 의 `ac3-decode` 는 계속 끈다).
   0006 이 뺀 나머지 구현(H.264 · HEVC · VP8/9 · AV1 · AAC · ProRes · DNx · E-AC-3 · Opus)과 0007 이 뺀 나머지 이미지 형식을 되살리지 마라 —
-  build.mjs 의 `leftOut` 검사가 잡는다. OpenEXR 은 0018 이 무압축 · RLE · ZIPS · ZIP 읽기만 되살렸다(`vendor/exr` 사본 — PIZ · PXR24 · B44 · DWA 구현과
+  build.mjs 의 `leftOut` 검사가 잡는다. OpenEXR 은 0018 · 0084 가 무압축 · RLE · ZIPS · ZIP · PIZ · PXR24 읽기만 되살렸다(`vendor/exr` 사본 — B44 · DWA 구현과
   쓰기는 되살리지 마라). 다른 압축은 사용자의 FFmpeg 가 파일째 푼다(0041). HEIC · AVIF · RAW 는 0014 가, JPEG XL 은 0073 이 운영체제 디코더로 열고, 운영체제가 못 여는
   HEIC · AVIF · JPEG XL 은 사용자의 FFmpeg 로 연다(0046 · 0073) — HEIF 그릇을 우리 코드로 풀지 않는다(`vendor/os-still` 사본 — 원본을 고치면 다시 복사해 패치를
   다시 뽑는다). `crates/stream-headers` 에는 머리 파서만 둔다(픽셀을 푸는 표 · 코드 금지).

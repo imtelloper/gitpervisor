@@ -114,6 +114,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 | 0081 | 시퀀스를 열지 않은 채 탐색기에서 복사한 파일을 붙이면 거절하던 것을, 빈 타임라인에 끌어 놓을 때처럼 시퀀스를 만들어 놓는다 |
 | 0082 | macOS 에서 하드웨어 인코더가 없거나 설정을 받지 않으면 거절하던 H.264 · HEVC 내보내기를, 같은 VideoToolbox 의 소프트웨어 인코더로 넘긴다. 작업 결과에 까닭과 함께 소프트웨어로 만들었다고 적는다 |
 | 0083 | 이 컴퓨터의 인코더가 화질 기준(CRF)을 받지 않으면 사용자의 FFmpeg 로 만든다(Intel Mac 의 H.264). FFmpeg 가 없으면 거절한 까닭에 받는 곳을 붙인다. macOS 의 소프트웨어 HEVC 인코더에는 화질값을 32비트 실수로 떨어지게 넘겨 거절되지 않게 한다. VideoToolbox 가 거절한 까닭을 한국어로도 보인다 |
+| 0084 | PIZ · PXR24 로 압축한 OpenEXR 그림 · 시퀀스를 FFmpeg 없이 연다(읽기만). `vendor/exr` 사본에 exr 1.74.3 의 푸는 코드를 되돌린 것이고, 정수(uint) 채널과 타일로 저장한 것도 읽는다. B44 · DWA 는 그대로 사용자의 FFmpeg 가 연다 |
 
 ## 코덱을 누가 맡는가
 
@@ -127,8 +128,8 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 | Motion JPEG · 무압축 · PCM · MP3 · FLAC · Vorbis · ALAC | 내장(순수 Rust) | 〃 | 〃 |
 | MPEG-1/2 영상 · AC-3 소리(읽기만) | 내장(순수 Rust) | 〃 | 〃 |
 | 자체 중간 형식(`fvi1`, 읽기 · 쓰기) | 내장(순수 Rust) | 〃 | 〃 |
-| OpenEXR 무압축 · RLE · ZIPS · ZIP(읽기만) | 내장(순수 Rust) | 〃 | 〃 |
-| OpenEXR PIZ · PXR24 · B44 · B44A · 일부 DWAA · DWAB(읽기만) | 사용자의 FFmpeg(0041) | 〃 | 〃 |
+| OpenEXR 무압축 · RLE · ZIPS · ZIP · PIZ · PXR24(읽기만) | 내장(순수 Rust, 0018 · 0084) | 〃 | 〃 |
+| OpenEXR B44 · B44A · 일부 DWAA · DWAB(읽기만) | 사용자의 FFmpeg(0041) | 〃 | 〃 |
 | HEIC · AVIF · 카메라 RAW 사진(읽기만) | Windows Imaging Component(Microsoft Store 이미지 확장). 확장이 없으면 HEIC · AVIF 는 사용자의 FFmpeg 8.0 이상 | Image I/O | HEIC · AVIF 는 사용자의 FFmpeg 8.0 이상이 있을 때만. RAW 는 카메라 미리보기만 |
 | JPEG XL 사진(읽기만, 0073) | JPEG XL 이미지 확장(Windows 11 24H2 이상)이나 libjxl 이 든 FFmpeg | macOS 14 이상의 Image I/O | libjxl 이 든 FFmpeg |
 
@@ -152,7 +153,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
   늦게 시작하는 원본은 변환하는 동안 FFmpeg 가 살펴보는 만큼 메모리를 쓴다. 보통은 앞 100MB 라 약 140MB 이고, 빠진 소리를 다시 찾을 때는 1000MB 까지라 약 1GB 다(770MB TS 로 795MB, FFmpeg 8.0, 2026-12-28).
 - AVI 속 10비트는 v210 만 10비트로 열고 나머지는 8비트로 다룬다. 옛 프로젝트에 저장된 MKV · AV1 은 파일을 다시 읽기 전까지 10비트 구간도 8비트 미리보기다. 다시
   읽으면 8비트 구간의 기존 미리보기도 한 번 무효가 된다.
-- PIZ · PXR24 · B44 · B44A 로 압축한 OpenEXR 은 FFmpeg 가 있어야 열린다. DWAA · DWAB 는 줄로 저장한 half RGB · RGBA 와 float RGB 만 열린다(나머지는 FFmpeg 8.0 · 9.0.1 이 틀린
+- B44 · B44A 로 압축한 OpenEXR 은 FFmpeg 가 있어야 열린다. DWAA · DWAB 는 줄로 저장한 half RGB · RGBA 와 float RGB 만 열린다(나머지는 FFmpeg 8.0 · 9.0.1 이 틀린
   그림을 내거나 풀지 못한다). HTJ2K 압축, 깊은(deep) 데이터, 휘도 · 색차(RY · BY) 파일은 거절한다. 표시 창이 큰 파일(6,710만 화소까지)은 한 장에 최대 1GiB 를 잡는다.
 - MXF 속 비월 · 10비트 · 4:2:2 H.264 는 직접 풀지 못해 다리로 보낸다(Windows 에서 확인).
 - 2.1 · 3.0 · 4.0 · 5.0 AC-3 는 빈 채널이 있는 5.1 로 열린다(앱이 1 · 2 · 6 채널만 안다). 원래 배치는 코덱 이름에 적힌다(AC-3 (4.0 in 5.1)).
@@ -178,6 +179,9 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 - 감시 녹화기 전용 형식(`iv8` 등)은 허용한 형식이 아니라 다리가 거절하고, 상태 줄에 변환할 수 없는 형식이라고 알린다.
 - 2026-12-24 에 공개 견본으로 확인한 것(Windows, 디버그 빌드, FFmpeg 8.0): 카메라 · 방송 MXF 58개, 10 · 12비트와 그 밖의 원본 44개, AC-3 29개,
   MPEG-1/2 · TS · PS · VOB 122개를 FFmpeg 의 같은 장면 · 소리와 견줬고, OpenEXR 은 연 54개 가운데 견줄 수 있는 53개가 FFmpeg 과 같은 값(색), 손상 파일 185개가 모두 거절이었다.
+  PIZ · PXR24(0084)는 OpenEXR 공식 라이브러리 3.5.5 가 푼 값과 견줬다. 공식 견본 가운데 PIZ · PXR24 인 44장에서 40장이 비트까지 같았고
+  나머지 4장은 전부터 열지 않는 휘도 · 색차 파일이다. 그 라이브러리로 만든 견본 300개(half · float · uint, 줄 · 타일)도 모두 같았고, 망가뜨린
+  파일 36만여 개에서 멈춘 일이 없었다.
   앱 창에서는 EXR 끌어 놓기와 거절 문구(한국어 · 영어), MXF · TS · VOB · AC-3 재생을 봤다.
 - 2026-12-26 릴리스 실행 파일로 본 것: Windows 11 에서 잘린 MP4 의 알림 · 16비트 PNG 가져오기 · 한글과 한자가 든 제목 · 화질 기준 내보내기(번역 다섯 줄을 더 넣기 직전 파일),
   그래픽 카드가 없는 Windows 10(22H2 가상 컴퓨터)에서 데모 프로젝트를 소프트웨어 H.264 로 내보내 다시 가져오기.
