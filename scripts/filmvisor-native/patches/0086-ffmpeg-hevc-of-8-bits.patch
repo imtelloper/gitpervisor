@@ -1,0 +1,214 @@
+Filmvisor patch 0086 — ffmpeg hevc of 8 bits.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+An FFmpeg whose x264 or x265 writes 8 bits only, as Gitpervisor's for Linux on ARM, is used for 8-bit H.264 and HEVC; it was
+taken for one without the encoder. HDR and 10-bit H.264 still ask for 10 bits: without them an HDR sequence is exported as SDR.
+
+diff --git a/crates/export/src/ffmpeg.rs b/crates/export/src/ffmpeg.rs
+index 76edeb1..14a8420 100644
+--- a/crates/export/src/ffmpeg.rs
++++ b/crates/export/src/ffmpeg.rs
+@@ -57,8 +57,8 @@ const AAC_PRIMING: u32 = 1024;
+ /// The user's FFmpeg.
+ struct Program {
+     path: PathBuf,
+-    /// Those of [`ENCODERS`] it has, once asked.
+-    encoders: OnceLock<Vec<&'static str>>,
++    /// Those of [`ENCODERS`] it has, once asked, and whether each writes 10 bits.
++    encoders: OnceLock<Vec<(&'static str, bool)>>,
+ }
+ 
+ static PROGRAM: RwLock<Option<Arc<Program>>> = RwLock::new(None);
+@@ -79,11 +79,11 @@ fn program() -> Option<Arc<Program>> {
+     PROGRAM.read().unwrap_or_else(PoisonError::into_inner).clone()
+ }
+ 
+-/// Why FFmpeg's `encoder` can't be used here; `None` when it can.
+-pub(crate) fn refusal(encoder: &str) -> Option<&'static str> {
++/// Why FFmpeg's `encoder` can't be used here, for 10 bits if `deep`; `None` when it can.
++pub(crate) fn refusal(encoder: &str, deep: bool) -> Option<&'static str> {
+     match program() {
+         None => Some(MISSING),
+-        Some(p) if p.encoders().contains(&encoder) => None,
++        Some(p) if p.encoders().iter().any(|(name, writes_deep)| *name == encoder && (*writes_deep || !deep)) => None,
+         Some(_) => Some(NO_ENCODER),
+     }
+ }
+@@ -99,15 +99,18 @@ pub(crate) fn encoder_of(format: Format) -> Option<&'static str> {
+     })
+ }
+ 
++/// Those of [`ENCODERS`] in FFmpeg's `list`, and whether each writes 10 bits, by what it says `about` it. x264 and x265 can be built
++/// for 8 bits only, as the x265 of the FFmpeg Gitpervisor gets for Linux on ARM is.
++fn encoders_told(list: &str, about: impl Fn(&str) -> String) -> Vec<(&'static str, bool)> {
++    let listed = |name: &&str| list.lines().any(|line| line.split_whitespace().nth(1) == Some(*name));
++    ENCODERS.into_iter().filter(listed).map(|name| (name, name.starts_with("libx26") && about(name).contains("yuv420p10le"))).collect()
++}
++
+ impl Program {
+-    fn encoders(&self) -> &[&'static str] {
++    fn encoders(&self) -> &[(&'static str, bool)] {
+         self.encoders.get_or_init(|| {
+-            let list = self.answer(&["-encoders"]);
+-            let listed = |name: &&str| list.lines().any(|line| line.split_whitespace().nth(1) == Some(*name));
+-            // x264 and x265 can be built for 8 bits only
+-            let deep = |name: &&str| !name.starts_with("libx26") || self.answer(&["-h", &format!("encoder={name}")]).contains("yuv420p10le");
+-            let found: Vec<_> = ENCODERS.into_iter().filter(listed).filter(deep).collect();
+-            log::info!("{}: encoders {found:?}", self.path.display());
++            let found = encoders_told(&self.answer(&["-encoders"]), |name| self.answer(&["-h", &format!("encoder={name}")]));
++            log::info!("{}: encoders, and whether of 10 bits: {found:?}", self.path.display());
+             found
+         })
+     }
+@@ -434,7 +437,7 @@ pub(crate) fn video_encoder(
+     timecode: String,
+ ) -> Result<Box<dyn VideoEncoder>> {
+     let program = program().ok_or_else(|| ExportError::Unsupported(MISSING.into()))?;
+-    if let Some(why) = refusal(encoder) {
++    if let Some(why) = refusal(encoder, settings.takes_ten_bits()) {
+         return Err(ExportError::Unsupported(why.into()));
+     }
+     let mut part = None;
+@@ -497,7 +500,7 @@ const SOUND: &str = "sound.raw";
+ impl Video {
+     /// Whether the pictures come in more than 8 bits.
+     fn deep(&self) -> bool {
+-        self.settings.encodes_above_8_bit() || self.settings.signal.is_hdr()
++        self.settings.takes_ten_bits()
+     }
+ 
+     /// Whether the stream takes what its quality does, rather than a bitrate.
+@@ -836,12 +839,20 @@ mod tests {
+         assert_eq!(names(), ["another"]);
+     }
+ 
++    /// What FFmpeg 9.0.1 for Linux on ARM says: its x265 is there for 8 bits, and for no more.
++    #[test]
++    fn an_encoder_of_8_bits_alone_is_one() {
++        let list = " V....D libx264              libx264 H.264\n V....D libx265              libx265 H.265 / HEVC\n A....D aac                  AAC\n";
++        let about = |name: &str| if name == "libx264" { "Supported pixel formats: yuv420p nv12 yuv420p10le" } else { "Supported pixel formats: yuv420p gbrp" }.into();
++        assert_eq!(encoders_told(list, about), [("libx264", true), ("libx265", false), ("aac", false)]);
++    }
++
+     /// An encoder that doesn't open is told of as FFmpeg does, and not after two minutes in which it waits for more pictures.
+     #[test]
+     fn an_encoder_that_does_not_open_says_why() {
+         let Some(path) = filmcraft_testkit::oracle::ffmpeg_or_skip("an encoder that doesn't open") else { return };
+         let program = Program { path, encoders: OnceLock::new() };
+-        if !program.encoders().contains(&"libx264") {
++        if !program.encoders().iter().any(|(name, _)| *name == "libx264") {
+             return filmcraft_testkit::oracle::skip("an encoder that doesn't open", "this FFmpeg has no x264");
+         }
+         let args = format!("{INPUT} -f rawvideo -pix_fmt yuv420p -s 64x64 -r 25 -i pipe:0 -c:v libx264 -profile:v high -qp 0 -f matroska pipe:1");
+diff --git a/crates/export/src/format.rs b/crates/export/src/format.rs
+index 987f15a..589418f 100644
+--- a/crates/export/src/format.rs
++++ b/crates/export/src/format.rs
+@@ -616,7 +616,7 @@ impl ExportSettings {
+     /// Why the user's FFmpeg can't write these settings, which nothing else here does; `None` when it can, or isn't
+     /// asked to.
+     pub fn ffmpeg_refusal(&self) -> Option<&'static str> {
+-        self.ffmpeg_encoder().and_then(super::ffmpeg::refusal)
++        self.ffmpeg_encoder().and_then(|encoder| super::ffmpeg::refusal(encoder, self.takes_ten_bits()))
+     }
+ 
+     /// The quality [`BitrateMode::Crf`] asks an encoder to hold, 0 (best) to 51 (smallest); None in the other modes.
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index d053e2a..7b18919 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -316,7 +316,7 @@ fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate, timecod
+     }
+     let picked = pick_encoder(&video_factories().read().unwrap_or_else(|e| e.into_inner()).clone(), settings.format, w, h, rate, settings);
+     let encoder = stand_in(settings.format).or_else(|| settings.constant_quality().and_then(|_| ffmpeg::encoder_of(settings.format)));
+-    match (picked, encoder.map(|encoder| (encoder, ffmpeg::refusal(encoder)))) {
++    match (picked, encoder.map(|encoder| (encoder, ffmpeg::refusal(encoder, settings.takes_ten_bits())))) {
+         (Err(_), Some((encoder, None))) => by_ffmpeg(encoder).map(|encoder| (encoder, None)),
+         (Err(ExportError::Unsupported(why)), Some((_, Some(missing)))) if computer_has(settings.format) => {
+             Err(ExportError::Unsupported(format!("{why}. {missing}")))
+@@ -396,6 +396,11 @@ impl Exporter {
+         // older settings: the computer's encoder is the only one there is, and it encodes in one pass
+         settings.hardware_encoding = HardwareEncoding::Auto;
+         let mut warnings = Vec::new();
++        settings.signal = match (hdr_out, pipe.working) {
++            (true, filmcraft_color::WorkingSpace::Rec2100Pq) => ColorSignal { mastering: mastering_display(&project, seq), ..ColorSignal::PQ },
++            (true, _) => ColorSignal::HLG,
++            _ => ColorSignal::default(),
++        };
+         if settings.format.is_mxf() {
+             settings.bitrate_mode = BitrateMode::Cbr;
+         } else if settings.bitrate_mode == BitrateMode::Vbr2Pass {
+@@ -406,11 +411,6 @@ impl Exporter {
+                 settings.bitrate_mode = BitrateMode::Vbr1Pass;
+             }
+         }
+-        settings.signal = match (hdr_out, pipe.working) {
+-            (true, filmcraft_color::WorkingSpace::Rec2100Pq) => ColorSignal { mastering: mastering_display(&project, seq), ..ColorSignal::PQ },
+-            (true, _) => ColorSignal::HLG,
+-            _ => ColorSignal::default(),
+-        };
+         // bake the derived bitrate / keyframe values in for the encoder factories
+         let r = settings.resolve(q.settings.width, q.settings.height, q.settings.frame_rate, q.settings.sample_rate);
+         settings.bitrate_kbps = r.target_kbps;
+diff --git a/crates/export/src/registry.rs b/crates/export/src/registry.rs
+index 57eecd6..919fcb0 100644
+--- a/crates/export/src/registry.rs
++++ b/crates/export/src/registry.rs
+@@ -304,13 +304,13 @@ pub fn register_audio_encoder(f: AudioEncoderFactory) {
+ /// Whether AAC sound can be written here: the platform layer registers an encoder only where this
+ /// computer has one, and else the user's FFmpeg does it. Without either compressed sound is FLAC.
+ pub fn aac_encoder_available() -> bool {
+-    !audio_factories().read().unwrap_or_else(PoisonError::into_inner).is_empty() || ffmpeg::refusal("aac").is_none()
++    !audio_factories().read().unwrap_or_else(PoisonError::into_inner).is_empty() || ffmpeg::refusal("aac", false).is_none()
+ }
+ 
+ /// This computer's AAC encoder for these settings, or the user's FFmpeg where it has none; `None` when neither takes them.
+ pub(crate) fn aac_encoder(format: Format, rate: u32, channels: u32, s: &ExportSettings) -> Option<Result<Box<dyn AudioEncoder>>> {
+     let factories = audio_factories().read().unwrap_or_else(PoisonError::into_inner);
+-    if factories.is_empty() && ffmpeg::refusal("aac").is_none() {
++    if factories.is_empty() && ffmpeg::refusal("aac", false).is_none() {
+         return Some(ffmpeg::aac_encoder(rate, channels, s));
+     }
+     factories.iter().find_map(|f| f(format, rate, channels, s))
+@@ -374,7 +374,7 @@ pub fn register_hdr_probe(format: Format, probe: fn() -> bool) {
+ pub fn hdr_available(format: Format) -> bool {
+     // the probes run outside the lock: one may take a while
+     let probes: Vec<fn() -> bool> = hdr_probes().read().unwrap_or_else(PoisonError::into_inner).iter().filter(|(f, _)| *f == format).map(|(_, p)| *p).collect();
+-    probes.into_iter().any(|p| p()) || format == Format::Hevc && stand_in(format).is_some()
++    probes.into_iter().any(|p| p()) || format == Format::Hevc && stand_in(format).is_some_and(|encoder| ffmpeg::refusal(encoder, true).is_none())
+ }
+ 
+ fn cqp_probes() -> &'static RwLock<Vec<FormatProbe>> {
+@@ -405,7 +405,7 @@ pub(crate) fn computer_has(format: Format) -> bool {
+ /// The encoder of the user's FFmpeg that is used for `format` where the computer has none at all. Where it has one
+ /// that turns the settings down, the export says so instead.
+ pub(crate) fn stand_in(format: Format) -> Option<&'static str> {
+-    ffmpeg::encoder_of(format).filter(|_| !computer_has(format)).filter(|encoder| ffmpeg::refusal(encoder).is_none())
++    ffmpeg::encoder_of(format).filter(|_| !computer_has(format)).filter(|encoder| ffmpeg::refusal(encoder, false).is_none())
+ }
+ 
+ /// Whether a format can currently be exported: it has a built-in encoder, a registered probe says its encoder
+@@ -426,7 +426,7 @@ pub fn unavailable_reason(format: Format) -> Option<&'static str> {
+         Format::Aac => {
+             "This computer has no AAC encoder. Windows and macOS supply one with the system; elsewhere FFmpeg does: get it in Gitpervisor and restart Filmvisor. FLAC and MP3 work on every computer."
+         }
+-        Format::MxfOp1a => return ffmpeg::encoder_of(format).and_then(ffmpeg::refusal),
++        Format::MxfOp1a => return ffmpeg::encoder_of(format).and_then(|encoder| ffmpeg::refusal(encoder, false)),
+         _ => "Not supported in this version: choose another format.",
+     })
+ }
+diff --git a/crates/export/src/settings.rs b/crates/export/src/settings.rs
+index 41c092e..524ea50 100644
+--- a/crates/export/src/settings.rs
++++ b/crates/export/src/settings.rs
+@@ -660,6 +660,11 @@ impl ExportSettings {
+         }
+     }
+ 
++    /// Whether its encoder takes 10 bits: [`Self::encodes_above_8_bit`], or HDR once [`Self::signal`] says so.
++    pub(crate) fn takes_ten_bits(&self) -> bool {
++        self.encodes_above_8_bit() || self.signal.is_hdr()
++    }
++
+     /// The samples of uncompressed sound: MXF holds 24 bits.
+     pub fn sample_format(&self) -> SampleFormat {
+         if self.format.is_mxf() { SampleFormat::Int24 } else { self.audio.sample_format() }

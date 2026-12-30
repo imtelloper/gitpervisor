@@ -61115,6 +61115,24 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       vendor/exr/src/error.rs
       vendor/exr/src/io.rs
       vendor/exr/src/lib.rs
+  0085-openexr-luminance-and-chroma.patch — openexr luminance and chroma.
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/samples/yc-piz.exr
+      crates/media/src/still/exr/samples/yc-pxr24.exr
+      crates/media/src/still/exr/tests.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      vendor/exr/Cargo.toml
+      vendor/exr/src/compression/mod.rs
+      vendor/exr/src/compression/piz/mod.rs
+      vendor/exr/src/compression/pxr24.rs
+      vendor/exr/src/meta/attribute.rs
+      vendor/exr/src/meta/header.rs
+  0086-ffmpeg-hevc-of-8-bits.patch — ffmpeg hevc of 8 bits.
+      crates/export/src/ffmpeg.rs
+      crates/export/src/format.rs
+      crates/export/src/job.rs
+      crates/export/src/registry.rs
+      crates/export/src/settings.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3

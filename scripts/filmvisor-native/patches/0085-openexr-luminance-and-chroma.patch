@@ -1,0 +1,803 @@
+Filmvisor patch 0085 — openexr luminance and chroma.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+OpenEXR pictures of luminance and chroma (Y, RY, BY) open in their colours: channels with one sample for several pixels are
+read, and spread evenly over the pixels between. The weights of the luminance are those of the primaries the file names, or
+Rec.709. A file whose blocks take more than 64 MiB is decoded a block at a time, up to 256 MiB, instead of being refused.
+
+diff --git a/crates/media/src/still/exr.rs b/crates/media/src/still/exr.rs
+index 5c54ec4..58ecb11 100644
+--- a/crates/media/src/still/exr.rs
++++ b/crates/media/src/still/exr.rs
+@@ -9,10 +9,11 @@
+ //!   of the first part that has all three, else the unprefixed Y (and A). Failing both, the first
+ //!   part with any unprefixed R, G or B is shown with its missing colour channels at 0. A file of
+ //!   named layers only, or of other channels only, is refused with a clear error, and so are deep
+-//!   parts, luminance / chroma (RY, BY) files and subsampled channels.
++//!   parts.
+ //! - R, G, B and A become the frame's channels (missing alpha is opaque); a luminance-only
+-//!   picture (Y) is shown grey. EXR values are scene-linear with premultiplied alpha, which is
+-//!   exactly the compositor's working format, so the frame keeps them as 32-bit floats (values
++//!   picture (Y) is shown grey, and one with chroma beside it (RY, BY) in the colours they stand for.
++//!   Between the samples of a subsampled channel, its value goes evenly from one to the next.
++//!   EXR values are scene-linear with premultiplied alpha, which is exactly the compositor's working format, so the frame keeps them as 32-bit floats (values
+ //!   above 1.0 survive into effects and colour work). NaN becomes 0, colour is kept within the
+ //!   half range and alpha within 0–1.
+ //! - The display window is the frame; pixels of the data window outside it are cut, and the parts
+@@ -23,6 +24,7 @@ use std::borrow::Cow;
+ use std::ops::Range;
+ use std::sync::{Arc, PoisonError, RwLock};
+ 
++use filmcraft_color::spaces::{Gamut, inverse, mul_vec};
+ use filmcraft_color::{ColorInfo, Transfer};
+ use filmcraft_frame::VideoFrame;
+ use filmcraft_time::FrameRate;
+@@ -41,17 +43,17 @@ use crate::{MediaError, MediaInfo, MediaKind, Result, VideoStreamInfo};
+ 
+ /// Largest data or display window we decode, in pixels (each takes 16 bytes as RGBA floats).
+ const MAX_PIXELS: usize = 1 << 26;
+-/// Largest decompressed block (a scan-line group or a tile, every channel of it) we decode. Each
+-/// thread decompresses one at a time, so this also bounds that memory: 64 MiB is an 8K ZIP block of
+-/// 256 half or 128 float channels.
+-const MAX_BLOCK_BYTES: usize = 64 << 20;
++/// Largest decompressed block (a scan-line group or a tile, every channel of it) we decode: 256 MiB
++/// is an 8K PIZ block of 512 half or 256 float channels.
++const MAX_BLOCK_BYTES: usize = 256 << 20;
++/// Largest block that each thread decompresses one of; larger ones are decompressed one after the other.
++const MAX_BLOCK_BYTES_AT_ONCE: usize = 64 << 20;
+ 
+ /// Every text of this module that ends up inside a message, for the interface to translate there.
+-pub const TEXTS: [&str; 5] = [NO_COMPRESSION, NO_CHROMA, NO_DEEP, NO_PICTURE, CUT_OFF];
++pub const TEXTS: [&str; 4] = [NO_COMPRESSION, NO_DEEP, NO_PICTURE, CUT_OFF];
+ /// What a file in a compression we don't read says after the compression's name.
+ pub const NO_COMPRESSION: &str =
+     "compression in OpenEXR files is read with FFmpeg, which is missing or can't read this file; save the file again with ZIP compression or none";
+-const NO_CHROMA: &str = "luminance / chroma OpenEXR is not supported yet";
+ const NO_DEEP: &str = "deep OpenEXR is not supported yet";
+ const NO_PICTURE: &str = "EXR has no R, G, B or Y channel";
+ const CUT_OFF: &str = "the EXR file is cut off";
+@@ -147,18 +149,24 @@ struct Picture {
+     part: usize,
+     /// Where the part's offset table starts in the file.
+     table: usize,
+-    channels: Vec<Shown>,
++    channels: Vec<Stored>,
++    /// Of a picture of luminance and chroma, how much R, G and B each add to the luminance. The frame's pixels hold RY, Y and BY
++    /// for R, G and B until every block is there.
++    weights: Option<[f32; 3]>,
+ }
+ 
+-/// A channel FilmCraft shows.
+-struct Shown {
+-    /// Bytes of the channels stored before it, per pixel.
+-    before: usize,
++/// A channel, as the blocks hold it: a line's samples of each channel that has some there, then the next line's.
++struct Stored {
+     sample: SampleType,
+-    /// Its place in the frame's pixels, 0–3 R, G, B, A; `None` for Y, shown grey.
+-    slot: Option<usize>,
++    /// It has one sample for so many pixels, across and down.
++    sampling: Vec2<usize>,
++    /// The values of the frame's pixels it goes to, of R, G, B and A: [`GREY`] of a luminance alone, none if it isn't shown.
++    slots: Range<usize>,
+ }
+ 
++const GREY: Range<usize> = 0..3;
++const ALPHA: Range<usize> = 3..4;
++
+ impl Picture {
+     /// Read the headers of `b` and pick the part. An error if it isn't one we decode.
+     fn find(name: &str, b: &[u8]) -> Result<Self> {
+@@ -171,9 +179,6 @@ impl Picture {
+             return Err(MediaError::Unsupported(format!("{name}: {NO_PICTURE}")));
+         };
+         let header = &meta.headers[part];
+-        if has(header, "RY") || has(header, "BY") {
+-            return Err(MediaError::Unsupported(format!("{name}: {NO_CHROMA}")));
+-        }
+         if header.deep {
+             return Err(MediaError::Unsupported(format!("{name}: {NO_DEEP}")));
+         }
+@@ -185,26 +190,26 @@ impl Picture {
+         }
+ 
+         // a part's Y is not traded for a lone R beside it
+-        let grey = !rgb(header) && has(header, "Y");
+-        let mut before = 0;
+-        let mut channels = Vec::new();
+-        for c in &header.channels.list {
+-            let slot = match c.name.as_slice() {
+-                b"Y" if grey => Some(None),
+-                b"R" if !grey => Some(Some(0)),
+-                b"G" if !grey => Some(Some(1)),
+-                b"B" if !grey => Some(Some(2)),
+-                b"A" => Some(Some(3)),
+-                _ => None,
+-            };
+-            channels.extend(slot.map(|slot| Shown { before, sample: c.sample_type, slot }));
+-            before += c.sample_type.bytes_per_sample();
+-        }
++        let luminance = !rgb(header) && has(header, "Y");
++        let chroma = luminance && (has(header, "RY") || has(header, "BY"));
++        let slots = |channel: &[u8]| match channel {
++            b"RY" if chroma => 0..1,
++            b"Y" if chroma => 1..2,
++            b"BY" if chroma => 2..3,
++            b"Y" if luminance => GREY,
++            b"R" if !luminance => 0..1,
++            b"G" if !luminance => 1..2,
++            b"B" if !luminance => 2..3,
++            b"A" => ALPHA,
++            _ => 0..0,
++        };
++        let channels = header.channels.list.iter().map(|c| Stored { sample: c.sample_type, sampling: c.sampling, slots: slots(c.name.as_slice()) }).collect();
++        let weights = chroma.then(|| luminance_weights(b, part));
+ 
+         // the tables follow the headers, one for each part, 8 bytes for each block
+         let table = meta.headers[..part].iter().try_fold(b.len() - rest.len(), |at, h| h.chunk_count.checked_mul(8)?.checked_add(at));
+         let table = table.ok_or_else(|| MediaError::Decode(format!("{name}: EXR offset table size")))?;
+-        Ok(Self { meta, part, table, channels })
++        Ok(Self { meta, part, table, channels, weights })
+     }
+ 
+     fn header(&self) -> &Header {
+@@ -258,7 +263,8 @@ impl Picture {
+         let offsets = self.offsets(b, compute_block_count(w, step_x), compute_block_count(h, step_y))?;
+         let mut moved = b.to_vec();
+         let window = [0, 0, i32::try_from(w).ok()? - 1, i32::try_from(h).ok()? - 1].map(i32::to_le_bytes);
+-        for at in windows(b, self.part)? {
++        for name in [&b"dataWindow\0"[..], b"displayWindow\0"] {
++            let at = attribute(b, self.part, name)?;
+             moved.get_mut(at..at + 16)?.copy_from_slice(window.as_flattened());
+         }
+         moved.get_mut(self.table..)?.get_mut(..offsets.len() * 8)?.copy_from_slice(offsets.as_flattened());
+@@ -308,43 +314,52 @@ fn read_by_ffmpeg(header: &Header) -> bool {
+     }
+ }
+ 
+-/// Where the data and the display window of part `part` stand in the file `b`.
+-fn windows(b: &[u8], part: usize) -> Option<[usize; 2]> {
++/// Where the value of the attribute `name`, which ends with its 0, of part `part` starts in the file `b`.
++fn attribute(b: &[u8], part: usize, name: &[u8]) -> Option<usize> {
+     let behind_text = |at: usize| Some(at + b.get(at..)?.iter().position(|c| *c == 0)? + 1);
+     // behind the magic number and the version
+-    let (mut at, mut seen, mut data, mut display) = (8, 0, None, None);
++    let (mut at, mut seen) = (8, 0);
+     loop {
+         let rest = b.get(at..)?;
+         if rest.first()? == &0 {
+             if seen == part {
+-                return Some([data?, display?]);
++                return None;
+             }
+             (at, seen) = (at + 1, seen + 1);
+             continue;
+         }
+         // its name, its type, its size and its value
+         let size = behind_text(behind_text(at)?)?;
+-        if seen == part && rest.starts_with(b"dataWindow\0") {
+-            data = Some(size + 4);
+-        }
+-        if seen == part && rest.starts_with(b"displayWindow\0") {
+-            display = Some(size + 4);
++        if seen == part && rest.starts_with(name) {
++            return Some(size + 4);
+         }
+         at = (size + 4).checked_add(u32::from_le_bytes(*b.get(size..)?.first_chunk()?) as usize)?;
+     }
+ }
+ 
++/// How much R, G and B each add to the luminance of part `part`: by the primaries and the white it names, else by those of Rec.709.
++fn luminance_weights(b: &[u8], part: usize) -> [f32; 3] {
++    let named = || {
++        let value: &[u8; 32] = b.get(attribute(b, part, b"chromaticities\0")?..)?.first_chunk()?;
++        let at = |k: usize| f64::from(f32::from_le_bytes(value.as_chunks().0[k]));
++        // x, y and z of R, G, B and white; a primary's y may be 0
++        let [r, g, b, w] = [0, 2, 4, 6].map(|k| [at(k), at(k + 1), 1.0 - at(k) - at(k + 1)]);
++        let light = mul_vec(&inverse(&[0, 1, 2].map(|k| [r[k], g[k], b[k]])), w.map(|v| v / w[1]));
++        Some([light[0] * r[1], light[1] * g[1], light[2] * b[1]].map(|v| v as f32))
++    };
++    named().filter(|w| w.iter().all(|v| v.is_finite()) && w[1] != 0.0).unwrap_or(Gamut::Bt709.luma().map(|v| v as f32))
++}
++
+ /// The picture a [`Reader`] decoded: every sample of one channel, then of the next.
+ struct Planes {
+-    channels: Vec<Shown>,
++    channels: Vec<Stored>,
+     bytes: Vec<u8>,
+-    count: usize,
+     bytes_per_sample: usize,
+ }
+ 
+ impl Planes {
+-    /// `None` if they aren't the samples of `shown`, or not of as many pixels as `size`.
+-    fn new((format, bytes): Samples, shown: &[Shown], Vec2(w, h): Vec2<usize>) -> Option<Self> {
++    /// `None` if the shown ones of the channels `stored` aren't among them, or they aren't of as many pixels as `size`.
++    fn new((format, bytes): Samples, stored: &[Stored], Vec2(w, h): Vec2<usize>) -> Option<Self> {
+         let format = format.strip_suffix("le")?;
+         let (order, sample) = format.split_at_checked(format.len().checked_sub(3)?)?;
+         let sample = match sample {
+@@ -352,31 +367,35 @@ impl Planes {
+             "f32" => SampleType::F32,
+             _ => return None,
+         };
+-        let order: &[Option<usize>] = match order {
+-            "gbrap" => &[Some(1), Some(2), Some(0), Some(3)],
+-            "gbrp" => &[Some(1), Some(2), Some(0)],
+-            "gray" => &[None],
+-            "ya" => &[None, Some(3)],
++        let order = match order {
++            "gbrap" => &[1..2, 2..3, 0..1, ALPHA][..],
++            "gbrp" => &[1..2, 2..3, 0..1],
++            "gray" => &[GREY],
++            "ya" => &[GREY, ALPHA],
+             _ => return None,
+         };
+         let (count, bytes_per_sample) = (order.len(), sample.bytes_per_sample());
+         if bytes.len() != w * h * count * bytes_per_sample {
+             return None;
+         }
+-        let place = |c: &Shown| Some(Shown { before: order.iter().position(|slot| *slot == c.slot)? * bytes_per_sample, sample, slot: c.slot });
+-        let channels = shown.iter().map(place).collect::<Option<_>>()?;
++        let shown = |slots: &Range<usize>| stored.iter().any(|c| c.slots == *slots);
++        if !stored.iter().all(|c| c.slots.is_empty() || order.contains(&c.slots)) {
++            return None;
++        }
++        let channels = order.iter().map(|slots| Stored { sample, sampling: Vec2(1, 1), slots: if shown(slots) { slots.clone() } else { 0..0 } }).collect();
+         // of these two, FFmpeg has each pixel's side by side
+         let each = |k| bytes.chunks_exact(bytes_per_sample).skip(k).step_by(count).flatten().copied();
+         let bytes = if count == 2 { each(0).chain(each(1)).collect() } else { bytes };
+-        Some(Self { channels, bytes, count, bytes_per_sample })
++        Some(Self { channels, bytes, bytes_per_sample })
+     }
+ 
+     /// `rows` of the picture, `width` pixels wide, as an [`UncompressedBlock`] has them.
+     fn lines(&self, width: usize, rows: Range<usize>) -> Vec<u8> {
+-        let (plane, line) = (self.bytes.len() / self.count, width * self.bytes_per_sample);
+-        let mut lines = Vec::with_capacity(rows.len() * line * self.count);
++        let count = self.channels.len();
++        let (plane, line) = (self.bytes.len() / count, width * self.bytes_per_sample);
++        let mut lines = Vec::with_capacity(rows.len() * line * count);
+         for y in rows {
+-            (0..self.count).for_each(|k| lines.extend_from_slice(&self.bytes[k * plane + y * line..][..line]));
++            (0..count).for_each(|k| lines.extend_from_slice(&self.bytes[k * plane + y * line..][..line]));
+         }
+         lines
+     }
+@@ -394,21 +413,63 @@ fn finite(v: f32) -> f32 {
+     if v.is_nan() { 0.0 } else { v.clamp(-65504.0, 65504.0) }
+ }
+ 
+-/// Put the samples `line` starts with into `pixels`.
+-fn put(pixels: &mut [[f32; 4]], channel: &Shown, line: &[u8]) {
+-    fn fill(pixels: &mut [[f32; 4]], slot: Option<usize>, samples: impl Iterator<Item = f32>) {
+-        for (p, v) in pixels.iter_mut().zip(samples) {
+-            match slot {
+-                Some(3) => p[3] = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) },
+-                Some(k) => p[k] = finite(v),
+-                None => p[..3].fill(finite(v)),
+-            }
++/// Put a channel's samples of a `line` into `pixels`, the first of which is the line's pixel `x`.
++fn put(pixels: &mut [[f32; 4]], channel: &Stored, line: &[u8], x: usize) {
++    fn fill<'a>(pixels: impl Iterator<Item = &'a mut [f32; 4]>, slots: Range<usize>, samples: impl Iterator<Item = f32>) {
++        // apart, for speed
++        match (slots.len(), slots.start) {
++            (1, 3) => pixels.zip(samples).for_each(|(p, v)| p[3] = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }),
++            (1, k) => pixels.zip(samples).for_each(|(p, v)| p[k] = finite(v)),
++            _ => pixels.zip(samples).for_each(|(p, v)| p[slots.clone()].fill(finite(v))),
+         }
+     }
++    fn of_type(pixels: &mut [[f32; 4]], every: usize, slots: Range<usize>, samples: impl Iterator<Item = f32>) {
++        if every == 1 { fill(pixels.iter_mut(), slots, samples) } else { fill(pixels.iter_mut().step_by(every), slots, samples) }
++    }
++    let every = channel.sampling.0;
++    let first = x.div_ceil(every);
++    let pixels = pixels.get_mut(first * every - x..).unwrap_or_default();
++    let line = &line[first * channel.sample.bytes_per_sample()..];
++    let slots = channel.slots.clone();
+     match channel.sample {
+-        SampleType::F16 => fill(pixels, channel.slot, line.as_chunks().0.iter().map(|b| half::f16::from_le_bytes(*b).to_f32())),
+-        SampleType::F32 => fill(pixels, channel.slot, line.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b))),
+-        SampleType::U32 => fill(pixels, channel.slot, line.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b) as f32)),
++        SampleType::F16 => of_type(pixels, every, slots, line.as_chunks().0.iter().map(|b| half::f16::from_le_bytes(*b).to_f32())),
++        SampleType::F32 => of_type(pixels, every, slots, line.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b))),
++        SampleType::U32 => of_type(pixels, every, slots, line.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b) as f32)),
++    }
++}
++
++/// Of `len` pixels in a row, the first of them pixel `start` of the data window, each without a sample of a channel that has one for
++/// every `step` pixels: its number, those of the samples before and behind it (at an end the same), and how far it is from the one to
++/// the other.
++fn between_samples(start: usize, len: usize, step: usize) -> impl Iterator<Item = (usize, usize, usize, f32)> {
++    let first = start.next_multiple_of(step) - start;
++    let gaps = (0..if first < len { len } else { 0 }).filter(move |i| !(start + i).is_multiple_of(step));
++    gaps.map(move |i| {
++        let Some(behind_first) = i.checked_sub(first) else { return (i, first, first, 0.0) };
++        let far = behind_first % step;
++        let before = i - far;
++        (i, before, if before + step < len { before + step } else { before }, far as f32 / step as f32)
++    })
++}
++
++/// Fill in the pixels between the samples of a subsampled channel, in the frame's `rows` and `columns` that the data window covers:
++/// its pixel `start` is the first of them. What lies outside of the frame is gone by now: at its edges the nearest sample counts.
++fn spread(px: &mut [[f32; 4]], width: usize, rows: Range<usize>, columns: Range<usize>, start: Vec2<usize>, channel: &Stored) {
++    let Vec2(across, down) = channel.sampling;
++    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
++    let px = &mut px[rows.start * width..rows.end * width];
++    for k in channel.slots.clone() {
++        px.par_chunks_mut(width).enumerate().filter(|(y, _)| (start.1 + y).is_multiple_of(down)).for_each(|(_, line)| {
++            let line = &mut line[columns.clone()];
++            for (i, a, b, t) in between_samples(start.0, line.len(), across) {
++                line[i][k] = mix(line[a][k], line[b][k], t);
++            }
++        });
++        for (i, a, b, t) in between_samples(start.1, rows.len(), down) {
++            for x in columns.clone() {
++                px[i * width + x][k] = mix(px[a * width + x][k], px[b * width + x][k], t);
++            }
++        }
+     }
+ }
+ 
+@@ -433,7 +494,7 @@ pub fn decode(name: &str, b: &[u8]) -> Result<Decoded> {
+     let offsets = offsets.ok_or_else(|| MediaError::Decode(format!("{name}: {CUT_OFF}")))?;
+     let origin = |data: i32, display: i32| i64::from(data) - i64::from(display);
+     let (left, top) = (origin(header.layer_position.0, header.display_window.position.0), origin(header.layer_position.1, header.display_window.position.1));
+-    let alpha = picture.channels.iter().any(|c| c.slot == Some(3));
++    let alpha = picture.channels.iter().any(|c| c.slots == ALPHA);
+ 
+     // the frame's rows, split among the lines of blocks that cover them
+     let mut px = vec![0f32; fw * fh * 4];
+@@ -445,48 +506,71 @@ pub fn decode(name: &str, b: &[u8]) -> Result<Decoded> {
+             bands.push((j, rows.start, band));
+         }
+     }
+-    bands.into_par_iter().try_for_each(|(j, row, band)| {
++    let fill = |(j, row, band): (usize, usize, &mut [[f32; 4]])| {
+         for i in 0..across {
+             let position = Vec2(i * step_x, j * step_y);
+             let columns = covered(left, position.0, step_x.min(w - position.0), fw);
+             if columns.is_empty() {
+                 continue;
+             }
+-            let (channels, block, width, bytes_per_pixel) = match &planes {
+-                Some(planes) => {
+-                    let lines = planes.lines(w, position.1..(position.1 + step_y).min(h));
+-                    (&planes.channels, lines, w, planes.count * planes.bytes_per_sample)
+-                }
++            let lines = position.1..(position.1 + step_y).min(h);
++            let (channels, block, width) = match &planes {
++                Some(planes) => (&planes.channels, planes.lines(w, lines.clone()), w),
+                 None => {
+                     let block = picture.block(name, b, offsets[j * across + i], position)?;
+-                    (&picture.channels, block.data, block.index.pixel_size.0, header.channels.bytes_per_pixel)
++                    (&picture.channels, block.data, block.index.pixel_size.0)
+                 }
+             };
+             // the first pixel of the block that is in the frame
+             let x = (columns.start as i64 - left) as usize - position.0;
+-            let y = (row as i64 - top) as usize - position.1;
+-            let lines = block.chunks_exact(width * bytes_per_pixel).skip(y);
+-            for (pixels, line) in band.chunks_exact_mut(fw).zip(lines) {
+-                let pixels = &mut pixels[columns.clone()];
+-                if !alpha {
++            let mut samples = block.as_slice();
++            for y in lines {
++                let in_band = usize::try_from(y as i64 + top - row as i64).ok();
++                let mut pixels = in_band.and_then(|n| band.get_mut(n * fw..)?.get_mut(columns.clone()));
++                if let Some(pixels) = pixels.as_mut().filter(|_| !alpha) {
+                     pixels.iter_mut().for_each(|p| p[3] = 1.0);
+                 }
+-                for c in channels {
+-                    put(pixels, c, &line[c.before * width + x * c.sample.bytes_per_sample()..]);
++                for c in channels.iter().filter(|c| y % c.sampling.1 == 0) {
++                    let (line, rest) = samples.split_at(width / c.sampling.0 * c.sample.bytes_per_sample());
++                    samples = rest;
++                    if let Some(pixels) = pixels.as_mut().filter(|_| !c.slots.is_empty()) {
++                        put(pixels, c, line, x);
++                    }
+                 }
+             }
+         }
+         Ok::<_, MediaError>(())
+-    })?;
++    };
++    if planes.is_none() && header.max_block_byte_size() > MAX_BLOCK_BYTES_AT_ONCE {
++        bands.into_iter().try_for_each(fill)?;
++    } else {
++        bands.into_par_iter().try_for_each(fill)?;
++    }
++
++    let (rows, columns) = (covered(top, 0, h, fh), covered(left, 0, w, fw));
++    // FFmpeg gives every pixel its own
++    if planes.is_none() && !rows.is_empty() && !columns.is_empty() {
++        let start = Vec2((columns.start as i64 - left) as usize, (rows.start as i64 - top) as usize);
++        for c in picture.channels.iter().filter(|c| c.sampling != Vec2(1, 1)) {
++            spread(px.as_chunks_mut().0, fw, rows.clone(), columns.clone(), start, c);
++        }
++    }
++    if let Some([red, green, blue]) = picture.weights {
++        px.as_chunks_mut::<4>().0.par_iter_mut().for_each(|p| {
++            let (r, b) = ((p[0] + 1.0) * p[1], (p[2] + 1.0) * p[1]);
++            let g = (p[1] - r * red - b * blue) / green;
++            p[..3].copy_from_slice(&[r, g, b].map(finite));
++        });
++    }
+ 
+     let has_alpha = px.par_chunks(4).any(|p| p[3] < 1.0);
+-    let any = |t: SampleType| picture.channels.iter().any(|c| c.sample == t);
++    let any = |t: SampleType| picture.channels.iter().any(|c| c.sample == t && !c.slots.is_empty());
+     let depth = match (any(SampleType::F32), any(SampleType::U32)) {
+         (true, _) => "32-bit float",
+         (false, true) => "32-bit integer",
+         (false, false) => "16-bit float",
+     };
+-    let layout = match (alpha, picture.channels.iter().any(|c| c.slot.is_none())) {
++    let layout = match (alpha, picture.channels.iter().any(|c| c.slots == GREY)) {
+         (true, _) => "RGBA",
+         (false, false) => "RGB",
+         (false, true) => "Y",
+diff --git a/crates/media/src/still/exr/samples/yc-piz.exr b/crates/media/src/still/exr/samples/yc-piz.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..c58cbdd81cbabcbe237350488afc8b8dd4cbf48a
+GIT binary patch
+literal 2396
+zcmXTZH)LdDU|>kjNX*Mi%_#;lax#lc7%YKePLT|ZKnesvN<cUWQwSjfQViCRoS$1z
+zlv-SznV-ji%mzuaq$HLkhG*ub<d-uf<yRPGG6(=g|NQ^|pAAUsLUBrFaY0UEB|&vL
+znR%)HMJcI83<wt32?d!IsX30t1*yp;L5U@q`3z|}`H3YAEI{)a7#i%0lZ#SQ^B~4M
+zr{<La4Jb28W8eTwLkMIg;h8BV8E8f@c!MosVEDue(ExJ)e4qslYz^!nDe7WIpm`)f
+zMhXDf9*CdFB^jqN!?ZFo`~rrA9S?-h;^-j1sq2rzdapPA2fThv;QGTd|9}_61g;P3
+zPJLLkTl>%+Fxss#@gy)wjDjH-0vA00OsPL~{Ex^a8|@E{zcrY4i%e?ZDLAUZcqUEa
+zSORCyVTm(R$p*)a8K#DUKp<a=<%DO>Gl5jA)+!KK=w>|QOkmG5W07Rbo&&C6RUu#n
+zV08%)RjW89&KLp}@gy5e1e*!gyQ-sD@l3ms%n2aH2G$ws)RS&FW3l9!G>v1$l8szo
+zWh<acfYgDl5DOT$oVd(#!<Wm&!AnV`qhZl$olSRvV0-S3jme%tAyXM!r$wfkmzS4k
+zF3+4O7$_(xD#*BWT4dh4ckkZr&ePTMnzUpEpU$RJAb~d`nN4fd8dzL31-V?DCJM+!
+zrtSuTyrbPxKy@p%Sh#hT0oA>GBbM3b;^GqG;^OM!&<Rnr?a?Km3a?2EJT}b+Y1-*{
+z$DjM@KlRp6AIgOf{j5A#lic*#$-=$;pK?n@{Uadb!3q5yo~F;P4`cj4eORadvm#vh
+z@WGmd4{;gx>>uS1f2bGy17yf3vVLq5h>K7IX2c|5?t~RnuzX4mO?eSVWRXTpX-0+z
+z7$ZTI8W=D#+y(l^0a|RaIPOv3_*eadP(7pi2PMxR6F3?AIg~fqDD<6Bs2_59a@4`V
+z5a6h1|B__QQ*cCqOR+<tO`%Al(IbgPv4h81Kon9^@CC^%vGgdK@Ko`XLn)+GV90EU
+zN>H1@yNo5VLz1t_uXxUL%X6R%e|y`Th>ep%#J~b6@7~x8A1RDM5DRx4<(&oqWpd8&
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/yc-pxr24.exr b/crates/media/src/still/exr/samples/yc-pxr24.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff37144e8df2840da62ac699c47ef87cf9ae693f
+GIT binary patch
+literal 931
+zcmXTZH)LdDU|>kjNX*Mi%_#;lax#lc7%YKePLT{CDG&hBARL4#gb-l_Dga@I<ow)%
+zqSWHz%=|nQHb{~+C9xziJTosPznmc{zrrY!K>#TF=l}ozY(QEUic>O+3vv=G398G<
+z%uDqzN=YqZK(N40D9Efx&2cO)NKGyYN-W9DXGqJ*Pb^_z0h-Ui&|qJjT$Gxc2Ql6`
+zHLnC{K$%e*0|!_dLLe&%&rB)FKr@0N7;F&(gBdiCWSAiuLH@W6#1(OGFE8XfWFT<t
+zV^^z>f&d50`9l?3xLBAP9TY0U`kvg%d;4^EPoAjocYm>KZ6?$IUTU0jC;Vh)>;bvw
+z)q&#7|9MX?&M133_wjQn`R~VfZOipDWw2SNti;s7&63Ylklw_*Jc#x8mrZdW^jL%!
+za4ss%UG=~&evNR=l!nKmCXQRy`HI?{=zZFBKB$1@3TykD+JDwdv-VBy-*1{*qQyDY
+zs>wEtrM)HOU^t^itfO#_k!Zmqzl45fkWjgz1>>xQ$txQK%h{@BEL4_o)fF9h!!;|R
+zdu3f)=jRqNp!e=Uyg1pAi^)-dMP1;dBpU=g`e`yhDFF-~+!v_|i&%2|_GCuhWe$D0
+zDeLmPU&=LUo@~(Ero!Crd2~h7pX)DAeg2#JYmc_Q@#fmcl^XT8x-6KCCoviwnaI{Z
+z^+2K28%usysX3E*CMfoqR0wI$U~`TVbWd<Ja%i)-^dNFgf)r1tt4yQnNe0PB9?jw#
+zo96RwyFYpA`+D2xcQ04(ewF)ia@Y~Uh=~yWqA>lw5dFR|{k#zU<r|wa4HjJ$J}~Kf
+zf*R0=^>AM{7znVe7x);e*4o<I|0z>UOzfX$qJHR|)|m8(jUu~Syc2eO;V^pHpqX~5
+zF<Fa8^vSy5{#EjSpWWqApPtNXdCI<iYKQWM34CC0h&3jg-<Yu2qgneU*xAz~4(3gG
+Zs&VOon-$nwx?vlnQ!Gz$FNyqX2mmGoMd<(l
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/tests.rs b/crates/media/src/still/exr/tests.rs
+index aed7242..94461ef 100644
+--- a/crates/media/src/still/exr/tests.rs
++++ b/crates/media/src/still/exr/tests.rs
+@@ -290,8 +290,6 @@ fn still_source_reports_exr() {
+ 
+ #[test]
+ fn unsupported_files_say_why() {
+-    let ry = exr_file(&[("BY", 1), ("RY", 1), ("Y", 1)], [0, 0, 1, 1], [0, 0, 1, 1], 0, pattern);
+-    assert!(matches!(decode("c.exr", &ry), Err(MediaError::Unsupported(_))));
+     let depth = exr_file(&[("Z", 2)], [0, 0, 1, 1], [0, 0, 1, 1], 0, pattern);
+     assert!(matches!(decode("z.exr", &depth), Err(MediaError::Unsupported(m)) if m.contains("no R, G, B or Y")));
+     // named layers alone are not the main picture
+@@ -374,21 +372,84 @@ fn a_large_plate_with_many_channels_is_not_refused_from_its_header() {
+     assert_eq!(geometry("p.exr", &g).map(|(w, h, _)| (w, h)), Some((8192, 4320)));
+ }
+ 
+-/// Each block holds every channel, kept or not, and several are decompressed at once: a part whose
+-/// blocks are too large is refused before decoding, however small the picture it shows.
++/// Each block holds every channel, kept or not: a part whose blocks are too large is refused before decoding, however small the
++/// picture it shows.
+ #[test]
+ fn oversized_blocks_are_refused_before_decoding() {
+     let names: Vec<String> = (0..255).map(|i| format!("A{i:03}")).collect();
+     let mut chans: Vec<Chan> = names.iter().map(|n| (&*n.clone().leak(), 2)).collect();
+     chans.push(("R", 2));
+     let f = exr_file(&chans, [0, 0, 0, 0], [0, 0, 0, 0], 3, pattern);
+-    let g = with_window(&f, [0, 0, 8191, 15]); // one ZIP block of 8192 × 16 × 256 floats
++    let g = with_window(&f, [0, 0, 32767, 15]); // one ZIP block of 32768 × 16 × 256 floats
+     assert!(matches!(decode("b.exr", &g), Err(MediaError::Unsupported(m)) if m.contains("block")));
+     // the same channels on a narrow part open
+     let small = exr_file(&chans, [0, 0, 3, 3], [0, 0, 3, 3], 3, pattern);
+     assert!(decode("s.exr", &small).is_ok());
+ }
+ 
++/// Blocks too large for each thread to hold one are decoded one after the other.
++#[test]
++fn a_block_too_large_for_every_thread_is_decoded() {
++    let last = 4_300_000;
++    let f = exr_file(&[("A", 2), ("B", 2), ("G", 2), ("R", 2)], [0, 0, last, 0], [0, 0, last, 0], 0, |c, x, _| if c == 0 { 1.0 } else { (x + c as i32) as f32 });
++    assert!(f.len() > MAX_BLOCK_BYTES_AT_ONCE);
++    let d = decode("w.exr", &f).unwrap();
++    assert!(floats(&d).as_chunks::<4>().0.iter().enumerate().all(|(x, p)| *p == [(x + 3) as f32, (x + 2) as f32, (x + 1) as f32, 1.0].map(finite)));
++}
++
++/// A picture of luminance and of chroma for every second pixel and line, as OpenEXR's own library (3.5.5) writes it, is shown in its
++/// colours, and part of it is that part of the whole.
++#[test]
++fn luminance_and_chroma_of_openexr_itself() {
++    let (w, h) = (50, 40);
++    // the chroma goes on evenly up to the last sample
++    let want = |x: usize, y: usize| {
++        let luminance = ((x / 4 + y / 8) % 4 + 1) as f32 / 4.0;
++        let (x, y) = (x.min(w - 2) as f32, y.min(h - 2) as f32);
++        let (r, b) = ((1.25 + x / 128.0 + y / 256.0) * luminance, (1.5 + y / 128.0 - x / 512.0) * luminance);
++        [r, (luminance - 0.212639 * r - 0.0721923 * b) / 0.7151687, b, 1.0]
++    };
++    let shows = |name: &str, d: &Decoded, left: usize, top: usize| {
++        let width = d.frame.width as usize;
++        for (i, p) in floats(d).as_chunks::<4>().0.iter().enumerate() {
++            let want = want(left + i % width, top + i / width);
++            assert!(p.iter().zip(want).all(|(p, v)| (p - v).abs() < 1e-4), "{name}: pixel {i} {p:?} {want:?}");
++        }
++    };
++    let samples: [(&str, &[u8], &str); 2] =
++        [("yc-piz.exr", include_bytes!("samples/yc-piz.exr"), "RGB 16-bit float"), ("yc-pxr24.exr", include_bytes!("samples/yc-pxr24.exr"), "RGB 32-bit float")];
++    for (name, file, format) in samples {
++        let d = decode(name, file).unwrap();
++        assert_eq!((d.frame.width as usize, d.frame.height as usize, d.has_alpha, d.pixel_format.as_str()), (w, h, false, format));
++        shows(name, &d, 0, 0);
++        // in a display window within the picture
++        let mut part = file.to_vec();
++        let at = attribute(file, 0, b"displayWindow\0").unwrap();
++        part[at..at + 16].copy_from_slice(&box2i([-4 + 12, 6 + 8, -4 + 30, 6 + 34]));
++        shows(name, &decode(name, &part).unwrap(), 12, 8);
++        for at in (0..file.len()).step_by(3) {
++            let mut bad = file.to_vec();
++            bad[at] ^= 0x55;
++            let _ = decode(name, &bad);
++            assert!(decode(name, &file[..at]).is_err(), "{name}: cut at {at}");
++        }
++    }
++}
++
++/// The colours of luminance and chroma go by the primaries the file names, even where one has no luminance at all.
++#[test]
++fn chroma_goes_by_the_primaries_named() {
++    let chans: &[Chan] = &[("BY", 2), ("RY", 2), ("Y", 2)];
++    let make = |extra: &[(&str, &str, &[u8])]| exr_file_with(extra, chans, [0, 0, 0, 0], [0, 0, 0, 0], 0, |c, _, _| [-0.5, 1.0, 0.5][c]);
++    let shown = |f: &[u8]| floats(&decode("c.exr", f).unwrap()).to_vec();
++    let xyz: Vec<u8> = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0].iter().flat_map(|v: &f32| v.to_le_bytes()).collect();
++    assert_eq!(shown(&make(&[("chromaticities", "chromaticities", &xyz)])), [1.0, 0.5, 0.25, 1.0]);
++    let rec709 = shown(&make(&[]));
++    assert!((rec709[1] - (0.5 - 0.212639 - 0.0721923 * 0.25) / 0.7151687).abs() < 1e-5, "{rec709:?}");
++    // primaries that make no colours are none
++    assert_eq!(shown(&make(&[("chromaticities", "chromaticities", &[0; 32])])), rec709);
++}
++
+ /// A part with Y and a lone R (no G or B) shows its Y grey, as the convention picks, not the R.
+ #[test]
+ fn luminance_beside_a_lone_red_is_shown_grey() {
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 023990f..a165da9 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -5727,7 +5727,6 @@
+ 	(transparency lost)	(투명 빠짐)
+ 	this computer can't read the picture's transparency, so its transparent parts are now opaque	이 컴퓨터에서 투명 정보를 읽을 수 없어 사진의 투명한 부분이 불투명하게 열렸습니다
+ 	compression in OpenEXR files is read with FFmpeg, which is missing or can't read this file; save the file again with ZIP compression or none	압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. FFmpeg가 없거나 이 파일을 읽지 못했습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.
+-	luminance / chroma OpenEXR is not supported yet	휘도 · 색차로 저장한 OpenEXR 파일은 아직 열 수 없습니다.
+ 	deep OpenEXR is not supported yet	픽셀마다 여러 깊이를 담은 딥(deep) OpenEXR 파일은 아직 열 수 없습니다.
+ 	EXR has no R, G, B or Y channel	이 EXR에는 R · G · B · Y 채널이 없습니다.
+ 	the EXR file is cut off	EXR 파일이 중간에 끊겨 있습니다.
+diff --git a/vendor/exr/Cargo.toml b/vendor/exr/Cargo.toml
+index dfd98fd..378ef51 100644
+--- a/vendor/exr/Cargo.toml
++++ b/vendor/exr/Cargo.toml
+@@ -12,7 +12,8 @@
+ # Changed: a scan-line block must start at the first line of a block; a block's largest size is cut to
+ # the layer and can't overflow; a chunk that declares more bytes than the file holds no longer sets
+ # them all aside; RLE stops at the size it expects; PIZ reads as many bytes as its lengths say, not all
+-# of the block; the scratch buffer kept per thread stays small.
++# of the block; the scratch buffer kept per thread stays small; a channel of a scan-line file may have
++# one sample for several pixels.
+ # What it lists in src/ is otherwise the crate's own code (its CRLF line ends are LF here).
+ [package]
+ name = "filmvisor-exr"
+diff --git a/vendor/exr/src/compression/mod.rs b/vendor/exr/src/compression/mod.rs
+index a7e41a0..4b28de9 100644
+--- a/vendor/exr/src/compression/mod.rs
++++ b/vendor/exr/src/compression/mod.rs
+@@ -79,7 +79,7 @@ impl Compression {
+             "decompress tile coordinate bug"
+         );
+ 
+-        let expected_byte_size = pixel_section.size.area() * header.channels.bytes_per_pixel; // FIXME this needs to account for subsampling anywhere
++        let expected_byte_size = header.channels.byte_size(pixel_section);
+ 
+         // note: always true where self == Uncompressed
+         if compressed_le.len() == expected_byte_size {
+diff --git a/vendor/exr/src/compression/piz/mod.rs b/vendor/exr/src/compression/piz/mod.rs
+index 555cf0c..acdc531 100644
+--- a/vendor/exr/src/compression/piz/mod.rs
++++ b/vendor/exr/src/compression/piz/mod.rs
+@@ -11,7 +11,6 @@ use crate::{error::i32_to_usize, io::Data, math::Vec2, meta::attribute::ChannelL
+ const U16_RANGE: usize = 1 << 16;
+ const BITMAP_SIZE: usize = U16_RANGE >> 3;
+ 
+-// Filmvisor: no channel is subsampled here, `Header::validate` refuses such a file
+ pub fn decompress(
+     channels: &ChannelList,
+     compressed_le: &[u8],
+@@ -40,21 +39,23 @@ pub fn decompress(
+ 
+     let mut tmp_u16_buffer = huffman::decompress(huffman_le, expected_byte_size / 2)?;
+ 
+-    let Vec2(width, height) = rectangle.size;
+     // one channel after the other, the samples of 32 bits as two of 16 each
+-    let samples_per_pixel = || channels.list.iter().map(|c| c.sample_type.bytes_per_sample() / 2);
+-
+-    let mut remaining_u16s = tmp_u16_buffer.as_mut_slice();
+-    for samples_per_pixel in samples_per_pixel() {
+-        let (u16s, rest) = remaining_u16s.split_at_mut(width * height * samples_per_pixel);
+-        remaining_u16s = rest;
+-
+-        for offset in 0..samples_per_pixel {
++    let mut channel_starts = Vec::with_capacity(channels.list.len());
++    let mut channel_start = 0;
++    for channel in &channels.list {
++        let size = channel.samples(rectangle);
++        let samples_per_pixel = channel.sample_type.bytes_per_sample() / 2;
++        let u16s = &mut tmp_u16_buffer[channel_start..][..size.area() * samples_per_pixel];
++        channel_starts.push(channel_start);
++        channel_start += u16s.len();
++
++        // a subsampled channel may have none in these lines
++        for offset in 0..samples_per_pixel.min(u16s.len()) {
+             // if channel is 32 bit, compress interleaved as two 16 bit values
+             wavelet::decode(
+                 &mut u16s[offset..],
+-                rectangle.size,
+-                Vec2(samples_per_pixel, width * samples_per_pixel),
++                size,
++                Vec2(samples_per_pixel, size.width() * samples_per_pixel),
+                 max_value,
+             );
+         }
+@@ -64,13 +65,16 @@ pub fn decompress(
+     apply_lookup_table(&mut tmp_u16_buffer, &lookup_table);
+ 
+     let mut out = Vec::with_capacity(expected_byte_size);
+-    for y in 0..height {
+-        let mut channel_start = 0;
+-        for samples_per_pixel in samples_per_pixel() {
+-            let u16s_per_line = width * samples_per_pixel;
+-            let values = &tmp_u16_buffer[channel_start + y * u16s_per_line..][..u16s_per_line];
+-            out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+-            channel_start += height * u16s_per_line;
++    let top = rectangle.position.y() as usize;
++    for y in top..top + rectangle.size.height() {
++        for (channel, start) in channels.list.iter().zip(&mut channel_starts) {
++            if y % channel.sampling.y() == 0 {
++                let samples_per_pixel = channel.sample_type.bytes_per_sample() / 2;
++                let u16s_per_line = channel.samples(rectangle).width() * samples_per_pixel;
++                let values = &tmp_u16_buffer[*start..][..u16s_per_line];
++                out.extend(values.iter().flat_map(|value| value.to_le_bytes()));
++                *start += u16s_per_line;
++            }
+         }
+     }
+ 
+diff --git a/vendor/exr/src/compression/pxr24.rs b/vendor/exr/src/compression/pxr24.rs
+index c5874c5..c99ecc2 100644
+--- a/vendor/exr/src/compression/pxr24.rs
++++ b/vendor/exr/src/compression/pxr24.rs
+@@ -29,7 +29,6 @@
+ use super::*;
+ use crate::meta::attribute::{ChannelList, SampleType};
+ 
+-// Filmvisor: no channel is subsampled here, `Header::validate` refuses such a file
+ pub fn decompress(
+     channels: &ChannelList,
+     compressed_le: &[u8],
+@@ -42,15 +41,17 @@ pub fn decompress(
+         SampleType::F32 => 3,
+         SampleType::U32 => 4,
+     };
+-    let bytes_per_pixel: usize = channels.list.iter().map(|c| stored(c.sample_type)).sum();
+-    let encoded_be = zip::inflate(compressed_le, bytes_per_pixel * area.size.area())?;
++    let encoded_size =
++        channels.list.iter().map(|c| c.samples(area).area() * stored(c.sample_type)).sum();
++    let encoded_be = zip::inflate(compressed_le, encoded_size)?;
+ 
+-    let width = area.size.width();
+     let mut remaining_be = encoded_be.as_slice();
+     let mut out = Vec::with_capacity(expected_byte_size);
+ 
+-    for _ in 0..area.size.height() {
+-        for channel in &channels.list {
++    let top = area.position.y() as usize;
++    for y in top..top + area.size.height() {
++        for channel in channels.list.iter().filter(|c| y % c.sampling.y() == 0) {
++            let width = channel.samples(area).width();
+             let (line, rest) = remaining_be.split_at(width * stored(channel.sample_type));
+             remaining_be = rest;
+ 
+diff --git a/vendor/exr/src/meta/attribute.rs b/vendor/exr/src/meta/attribute.rs
+index eb5c5b6..9b77282 100644
+--- a/vendor/exr/src/meta/attribute.rs
++++ b/vendor/exr/src/meta/attribute.rs
+@@ -90,8 +90,8 @@ pub struct ChannelList {
+     /// The channels in this list.
+     pub list: SmallVec<[ChannelDescription; 5]>,
+ 
+-    /// The number of bytes that one pixel in this image needs.
+-    // FIXME this needs to account for subsampling anywhere?
++    /// The number of bytes that one pixel in this image needs, where every
++    /// channel has a sample: less elsewhere, see `byte_size`.
+     pub bytes_per_pixel: usize, // FIXME only makes sense for flat images!
+ }
+ 
+@@ -260,6 +260,12 @@ impl ChannelList {
+             list: channels,
+         }
+     }
++
++    /// Filmvisor: how many bytes the samples in `area` take.
++    pub fn byte_size(&self, area: IntegerBounds) -> usize {
++        let bytes = |c: &ChannelDescription| c.samples(area).area() * c.sample_type.bytes_per_sample();
++        self.list.iter().map(bytes).sum()
++    }
+ }
+ 
+ impl BlockType {
+@@ -436,12 +442,17 @@ impl ChannelDescription {
+             return Err(Error::invalid("channel sampling factor not dividing data window size"));
+         }
+ 
+-        if self.sampling != Vec2(1, 1) {
+-            return Err(Error::unsupported("channel subsampling not supported yet"));
+-        }
+-
+         Ok(())
+     }
++
++    /// Filmvisor: how many samples of this channel lie in `area`, across and
++    /// down. The area counts from the data window, which starts at a sample,
++    /// and holds whole lines if the channel is subsampled.
++    pub fn samples(&self, area: IntegerBounds) -> Vec2<usize> {
++        let before = |y: usize| y.div_ceil(self.sampling.y());
++        let top = area.position.y() as usize;
++        Vec2(area.size.x() / self.sampling.x(), before(top + area.size.y()) - before(top))
++    }
+ }
+ 
+ impl ChannelList {
+diff --git a/vendor/exr/src/meta/header.rs b/vendor/exr/src/meta/header.rs
+index 88b8fb1..d094a5c 100644
+--- a/vendor/exr/src/meta/header.rs
++++ b/vendor/exr/src/meta/header.rs
+@@ -141,7 +141,13 @@ impl Header {
+     pub fn validate(&self) -> UnitResult {
+         self.data_window().validate(None)?;
+         self.display_window.validate(None)?;
+-        self.channels.validate(self.data_window())
++        self.channels.validate(self.data_window())?;
++
++        let subsampled = self.channels.list.iter().any(|c| c.sampling != Vec2(1, 1));
++        if subsampled && (self.deep || self.blocks != BlockDescription::ScanLines) {
++            return Err(Error::invalid("channel subsampling outside of flat scan lines"));
++        }
++        Ok(())
+     }
+ 
+     /// Read the headers without validating them.

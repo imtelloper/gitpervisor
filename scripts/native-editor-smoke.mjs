@@ -402,14 +402,14 @@ const scenarios = {
     await run("file.openDemoProject");
     await sleep(2000);
     await screenshot("demo");
-    // 이 컴퓨터의 인코더로 1초를 내보내고 그 파일을 다시 연다. H.264 를 맡을 것이 없는 컴퓨터(Linux 러너)는 까닭만 남긴다.
+    // 이 컴퓨터의 인코더로, 없으면 FILMVISOR_FFMPEG 로 1초를 내보내고 그 파일을 다시 연다. 둘 다 없는 컴퓨터는 까닭만 남긴다.
     const h264 = (await run("export.formats")).find((format) => format.id === "h264");
     if (!h264?.available) {
       say("no H.264 encoder here:", h264?.reason);
       return;
     }
     const movies = [await exportSecond("demo.mp4", { format: "h264" })];
-    if (process.platform === "darwin") {
+    if (process.platform !== "win32") {
       // 화질 기준 H.264 는 까닭을 적고 거절하는 Mac 이 있다(사용자의 FFmpeg 가 없을 때): 나온 것만 다시 연다.
       const more = [
         ["quality.mp4", { format: "h264", crf: 23 }],
@@ -417,7 +417,13 @@ const scenarios = {
         ["hevc-quality.mp4", { format: "hevc", crf: 23 }],
       ];
       for (const [name, settings] of more) {
-        await exportSecond(name, settings).then((path) => movies.push(path), (error) => say("declined:", error.message));
+        await exportSecond(name, settings).then(
+          (path) => movies.push(path),
+          (error) => {
+            if (process.env.FILMVISOR_FFMPEG) throw error; // FFmpeg 가 있으면 거절할 까닭이 없다
+            say("declined:", error.message);
+          },
+        );
       }
     }
     await importIntoFilmvisor(movies); // 제 손으로 쓴 그림과 소리를 다시 읽지 못하면 이 컴퓨터의 코덱 연결이 고장난 것이다

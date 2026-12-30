@@ -19,7 +19,7 @@ craft-libs(MIT OR Apache-2.0)에서 옮긴 것이다. 0013 의 `vendor/ac3`(`fil
 (MIT OR Apache-2.0, 원본의 `LICENSE-MIT` · `LICENSE-APACHE` 를 그대로 둔다), 0014 의 `vendor/os-still`(`os-still`, MIT)은 이 저장소의 자체
 크레이트(`scripts/native-editor-shared/os-still`) 사본이다. 두 전문은 고지 파일에 실린다.
 
-0015 의 `vendor/craft-theme` 는 craft-libs `crates/theme` 의 사본(MIT OR Apache-2.0)이다. 0018 · 0084 의 `vendor/exr`(`filmvisor-exr`)는 exr 1.74.3 에서
+0015 의 `vendor/craft-theme` 는 craft-libs `crates/theme` 의 사본(MIT OR Apache-2.0)이다. 0018 · 0084 · 0085 의 `vendor/exr`(`filmvisor-exr`)는 exr 1.74.3 에서
 읽기만 남겨 고친 사본이고 BSD-3-Clause 다(원본의 `LICENSE.md` 를 그대로 둔다 — 저작권 표기는 "Contributors to the OpenEXR Project" 와
 "Contributors to the exrs Project"). 0016 의 `crates/intermediate`(`filmcraft-intermediate`)는 우리가 새로 쓴 크레이트이고 새 의존성이 없다. 다른 코덱
 구현의 코드 · 표를 옮기지 않았고 구조는 공개 표준 ITU-T T.81 을 따랐다.

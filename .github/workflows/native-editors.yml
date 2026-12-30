@@ -92,6 +92,14 @@ jobs:
             Linux)
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends xvfb xclip xdotool sway wl-clipboard wtype libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0 fonts-noto-cjk
+              # 러너에는 그래픽 드라이버의 코덱이 없다. 앱이 받아 주는 것과 같은 FFmpeg(주소 · 해시는 video.rs)로 내보내고 다시 연다.
+              if [ "$EDITOR_NAME" = filmvisor ]; then
+                PINNED="$(grep -A1 "linux/$(dpkg --print-architecture)/.*/ffmpeg.zip" src-tauri/src/commands/video.rs)"
+                curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.zip" "$(grep -o 'https://[^"]*' <<<"$PINNED")"
+                echo "$(grep -oE '[0-9a-f]{64}' <<<"$PINNED")  $RUNNER_TEMP/ffmpeg.zip" | sha256sum -c
+                unzip -q "$RUNNER_TEMP/ffmpeg.zip" -d "$RUNNER_TEMP/ffmpeg"
+                export FILMVISOR_FFMPEG="$RUNNER_TEMP/ffmpeg/ffmpeg"
+              fi
               xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$(ls -d $BIN/$EDITOR_NAME-*)" smoke
               bash scripts/wayland-headless.sh node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$(ls -d $BIN/$EDITOR_NAME-*)" smoke/wayland ;;
             macOS)
