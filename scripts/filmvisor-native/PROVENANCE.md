@@ -211,7 +211,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 - 못 여는 미디어 자리의 그림은 화면 언어로 그려지고 내보낸 파일에도 그대로 들어간다.
 - HDR HEIC · AVIF 는 기준 흰색을 203 cd/m² 로 두고 sRGB 로 옮겨 연다. 그보다 밝은 곳은 접어 담으며 HDR 로 남지는 않는다. 1억 3421만 화소를 넘는 HDR HEIC · AVIF 는 8비트로만 받아 색이 조금 틀어지고, FFmpeg 가 없는 Windows 에서는 어둡게 열린다.
   FFmpeg 가 없는 Windows 에서는 색을 나누지 않고 RGB 로 담은 HDR AVIF 가 틀린 색으로, 선형 HDR 이 어둡게 열린다.
-- JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows, macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다(투명하면 FFmpeg 8.1 이상, CMYK 는 열지 않는다). Gitpervisor 가 받는 Windows 판 FFmpeg(essentials)에는 그 디코더가 없다. 앱 창에서 여는 것은 macOS 에서만 봤다.
+- JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows, macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다(투명하면 FFmpeg 8.1 이상, CMYK 는 열지 않는다). Gitpervisor 가 받는 Windows 판 FFmpeg(essentials)에는 그 디코더가 없다. 앱 창에서 여는 것은 macOS 와, 확장(1.2.73)이 깔린 Windows 11 24H2 에서 봤다(2026-12-30).
 - 화질 기준(CRF) 방식에도 NVENC 와 Microsoft 소프트웨어 인코더에는 비트레이트 상한이 있다. 화질값으로 예상한 비트레이트의 4배이고, HEVC 는 예상값이 60 Mbps 이하이면 재생 기기의 레벨에 맞춰 40 또는 60 Mbps 다. 재생 기기가
   받는 레벨을 지키려고 둔 것이라 없애지 않는다. Quick Sync 는 상한을 따르지 않고(4K60 화질 18 에서 약 720 Mbps, 2026-12-28), macOS 에는 상한이 없다. 같은 숫자라도 인코더마다 크기와 화질이 다르다. 화질 0 · 1 은 파일이 아주 커진다 — 잡음 많은 4K 그림에서 NVENC 약 2 Gbps, Microsoft 소프트웨어 인코더 약 1.5 Gbps, Quick Sync 약 0.5~0.7
   Gbps 였다(2026-12-26).

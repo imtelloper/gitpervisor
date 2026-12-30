@@ -26,11 +26,15 @@ jobs:
           node-version: 20
 
       # 이 러너의 H.264 인코더는 화질 기준을 받지 않는다: Filmvisor 가 사용자의 FFmpeg 로 넘기는 길을 본다(싣지 않고 여기서만 쓴다).
+      # 앱이 받는 것과 같은 파일이다(src-tauri/src/commands/video.rs). brew 는 이 러너에서 소스부터 빌드해 20분이 넘게 걸린다.
       - name: Install FFmpeg
         if: matrix.editor == 'filmvisor'
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet ffmpeg
-          echo "FILMVISOR_FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ffmpeg.zip" https://ffmpeg.martin-riedl.de/download/macos/amd64/1787081194_9.0.1/ffmpeg.zip
+          echo "5bdead62ff504ab9b447cc72b212c4fb481e3f7de5877d427a51bee8136dda40  $RUNNER_TEMP/ffmpeg.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/ffmpeg.zip" -d "$RUNNER_TEMP/ffmpeg"
+          "$RUNNER_TEMP/ffmpeg/ffmpeg" -version | head -1
+          echo "FILMVISOR_FFMPEG=$RUNNER_TEMP/ffmpeg/ffmpeg" >> "$GITHUB_ENV"
 
       - name: Launch
         env:

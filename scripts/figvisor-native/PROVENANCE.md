@@ -284,7 +284,7 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
   정보만 있는 HDR 은 FFmpeg 로 열지 않는다.
 - JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows, macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다. Gitpervisor 가 받는
   FFmpeg 9.0.1 에는 그 디코더가 없다(Windows essentials, Linux amd64 · macOS arm64 판에서 확인). 투명한 JPEG XL 은 FFmpeg 8.1 이상이 필요하고
-  CMYK 는 열지 않는다. macOS 에서 열리는 것은 CI 에서 봤고(2026-12-29), 확장이 깔린 Windows 에서는 보지 못했다.
+  CMYK 는 열지 않는다. macOS 에서 열리는 것은 CI 에서 봤고(2026-12-29), 확장(1.2.73)이 깔린 Windows 11 24H2 에서도 견본이 제 색으로 열렸다(2026-12-30).
 - Windows 와 Linux 에서 OpenEXR 은 FFmpeg 8.0 이상이 있어야 열린다. macOS 는 FFmpeg 가 없거나 못 열면 운영체제가 여는데, 이때 흰색보다 밝은
   곳은 잘린다(코드로 본 것이고 macOS 에서 재지는 않았다). 표시 창이 0,0 에서 시작하지 않는 것, 휘도 · 색차로 담은 것, 깊은(deep) 데이터, 타일로
   저장한 DWAA · DWAB 는 FFmpeg 가 틀린 그림을 내므로 거절한다. 여러 장이 든 파일은 색이 있는 첫 장만 연다.

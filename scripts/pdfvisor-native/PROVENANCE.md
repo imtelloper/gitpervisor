@@ -126,7 +126,7 @@ Pdfvisor 는 오픈소스 PdfCraft 의 **데스크톱 앱(`apps/pdfcraft`)** 을
   - 뒤가 잘린 것을 알아보지 못하는 RAW 가 남는다. 옛 Hasselblad 3FR 은 뒤가 잘려도 알림 없이 열린다(실물을 98% · 60% 로 잘라 확인.
     KDC · EOS-1D · 1Ds · 라즈베리파이는 알린다). 천 바이트쯤만 잘린 파일도 놓칠 수 있다. 잘린 RAW 가 카메라 미리보기로 열리거나 사진 뒤의 정보만 잘렸으면, 그림이 멀쩡해 보여도 알림이 뜬다.
   - 열리지 않는 RAW 가 남는다: Minolta RD-175 의 MDC, 머리 정보가 없는 액션캠 RAW, 미리보기가 없는 GoPro HERO10 의 GPR, Windows 가 풀지 못하는 옛 Sigma X3F(SD9 · SD10).
-  - JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows(11 24H2 이상), macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다(투명하면 FFmpeg 8.1 이상, CMYK 는 열지 않는다). Gitpervisor 가 받는 Windows 판 FFmpeg 에는 그 디코더가 없다. 확장이 깔린 Windows 에서는 보지 못했다.
+  - JPEG XL 은 JPEG XL 이미지 확장이 깔린 Windows(11 24H2 이상), macOS 14 이상, libjxl 을 넣어 만든 FFmpeg 가운데 하나가 있어야 열린다(투명하면 FFmpeg 8.1 이상, CMYK 는 열지 않는다). Gitpervisor 가 받는 Windows 판 FFmpeg 에는 그 디코더가 없다. 확장(1.2.73)이 깔린 Windows 11 24H2 에서 견본이 제 색으로 열리는 것을 봤다(2026-12-30).
   - OpenEXR 은 Windows · Linux 에서 FFmpeg 8.0 이상이 있어야 열린다(macOS 는 운영체제도 열지만 흰색보다 밝은 곳이 잘린다). 표시 창이 0,0 에서 시작하지 않거나, 휘도 · 색차로 담았거나, 1억 3421만 화소를 넘는 것은 거절한다.
   - HDR 사진은 sRGB 로 옮겨 넣으므로 PDF 안에서는 HDR 로 보이지 않는다. 1억 3421만 화소를 넘는 HDR HEIC · AVIF 는 8비트로만 받아 색이 조금 틀어지고, FFmpeg 가 없는 Windows 에서는 어둡게 열린다. FFmpeg 가 없는 Windows 에서는 RGB 로 담은 HDR AVIF 의 색이 틀리고, 선형 HDR 은 어둡게 열린다.
 - 저장 중에 강제로 끄면 같은 폴더에 `.craft_tmp` 파일이 남고, 앱을 다시 켤 때 지운다(0056). 그때 폴더가 없으면 폴더가 돌아온 뒤 켤 때 지운다(0059). 창 없이 도는 명령줄 · 자동화 서버의 저장은 기록하지 않아서, 24시간이 지난 뒤 같은 파일을 다시 저장할 때 지운다(0029).
