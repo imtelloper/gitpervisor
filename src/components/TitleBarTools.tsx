@@ -28,7 +28,7 @@ import {
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useMessages } from "../i18n/ui-language";
-import { isMac } from "../lib/platform";
+import { isMac, isWindows } from "../lib/platform";
 import { isRemoteFeatureVisible } from "../lib/remote-availability";
 import { useOccludesWebview } from "../stores/occlusion";
 import {
@@ -181,7 +181,7 @@ export function TitleBarTools({ withAggregate, dataGpv }: { withAggregate: boole
   // 모아보기 창(withAggregate=false)에는 코드 지도가 없다 — 그 창의 selectedProjectId 는 창을 연 순간 localStorage 에서
   // 읽은 값이라 메인 창의 선택을 따라가지 않는다("지금 프로젝트"가 아니다, code-map-design §7).
   const available = TITLEBAR_TOOL_IDS.filter(
-    (id) => (withAggregate || (id !== "aggregate" && id !== "codeMap")) && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (figvisorAvailable || id !== "figvisor") && (filmvisorAvailable || id !== "filmvisor") && (pdfvisorAvailable || id !== "pdfvisor") && ((id !== "sheetvisor" && id !== "wordvisor" && id !== "deckvisor") || officeApps.includes(id)) && (isMac || id !== "displaySleep"),
+    (id) => (withAggregate || (id !== "aggregate" && id !== "codeMap")) && (isRemoteFeatureVisible() || id !== "remote") && (hypervAvailable || id !== "hyperv") && (figvisorAvailable || id !== "figvisor") && (filmvisorAvailable || id !== "filmvisor") && (pdfvisorAvailable || id !== "pdfvisor") && ((id !== "sheetvisor" && id !== "wordvisor" && id !== "deckvisor") || officeApps.includes(id)) && (isMac || isWindows || id !== "displaySleep"),
   );
   const t = msg.app.titleBar;
   const label: Record<TitleBarToolId, string> = {

@@ -154,6 +154,8 @@ const ko = {
     networkTitle: "네트워크 연결 — 이 PC의 TCP · UDP 연결과 프로세스를 보고 연결을 끊습니다(리소스 모니터)",
     displaySleepButton: "화면 끄기",
     displaySleepTitle: "화면 끄기 — 화면만 끕니다. Mac은 잠들지 않아 터미널 · 빌드는 계속 돕니다(pmset displaysleepnow)",
+    displaySleepTitleWindows:
+      "화면 끄기 — 화면만 끕니다. PC는 잠들지 않아 터미널 · 빌드는 계속 돕니다. 마우스나 키보드를 쓰면 다시 켜집니다. 노트북을 배터리로 쓸 때는 몇 분 뒤 절전에 들어갈 수 있습니다",
     hypervButton: "Hyper-V",
     hypervTitle: "Hyper-V — 이 PC의 가상 머신 보기 · 켜기 · 끄기 · 화면 열기",
     hypervEmpty: "가상 머신이 없습니다",
@@ -417,6 +419,8 @@ export const appText = defineText(ko, {
       networkTitle: "Network connections — see this PC's TCP · UDP connections and their processes, and close them (Resource Monitor)",
       displaySleepButton: "Display off",
       displaySleepTitle: "Display off — turns off only the display. The Mac stays awake, so terminals and builds keep running (pmset displaysleepnow)",
+      displaySleepTitleWindows:
+        "Display off — turns off only the display. The PC stays awake, so terminals and builds keep running. Move the mouse or press a key to turn it back on. On battery, a laptop may still go to sleep after a few minutes",
       hypervButton: "Hyper-V",
       hypervTitle: "Hyper-V — view, start, stop and open this PC's virtual machines",
       hypervEmpty: "No virtual machines",
