@@ -25,6 +25,13 @@ jobs:
         with:
           node-version: 20
 
+      # 이 러너의 H.264 인코더는 화질 기준을 받지 않는다: Filmvisor 가 사용자의 FFmpeg 로 넘기는 길을 본다(싣지 않고 여기서만 쓴다).
+      - name: Install FFmpeg
+        if: matrix.editor == 'filmvisor'
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet ffmpeg
+          echo "FILMVISOR_FFMPEG=$(command -v ffmpeg)" >> "$GITHUB_ENV"
+
       - name: Launch
         env:
           EDITOR_NAME: ${{ matrix.editor }}

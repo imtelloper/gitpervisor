@@ -401,8 +401,13 @@ const scenarios = {
     }
     const movies = [await exportSecond("demo.mp4", { format: "h264" })];
     if (process.platform === "darwin") {
-      // 화질 기준과 HEVC 는 까닭을 적고 거절하는 Mac 이 있다: 나온 것만 다시 연다.
-      for (const [name, settings] of [["quality.mp4", { format: "h264", crf: 23 }], ["hevc.mp4", { format: "hevc" }]]) {
+      // 화질 기준 H.264 는 까닭을 적고 거절하는 Mac 이 있다(사용자의 FFmpeg 가 없을 때): 나온 것만 다시 연다.
+      const more = [
+        ["quality.mp4", { format: "h264", crf: 23 }],
+        ["hevc.mp4", { format: "hevc" }],
+        ["hevc-quality.mp4", { format: "hevc", crf: 23 }],
+      ];
+      for (const [name, settings] of more) {
         await exportSecond(name, settings).then((path) => movies.push(path), (error) => say("declined:", error.message));
       }
     }

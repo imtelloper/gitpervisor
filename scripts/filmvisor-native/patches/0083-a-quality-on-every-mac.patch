@@ -1,0 +1,205 @@
+Filmvisor patch 0083 — a quality on every mac.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+An export by quality (CRF) that no encoder of the computer takes is made by the user's FFmpeg, as one is where the computer
+has no encoder at all: the H.264 encoders of Intel Macs hold no quality. Without FFmpeg the export says why it was
+declined and where to get FFmpeg. Other settings an encoder declines are refused as before.
+
+The software HEVC encoder of macOS does hold a quality. It takes the number as an f32 and says no (-12902) to one that is
+none, although it goes by it: it is given one that is.
+
+What VideoToolbox refuses is said in Korean.
+
+diff --git a/crates/export/src/job.rs b/crates/export/src/job.rs
+index 5e0709a..d053e2a 100644
+--- a/crates/export/src/job.rs
++++ b/crates/export/src/job.rs
+@@ -80,7 +80,7 @@ use crate::settings::{AudioCodec, BitrateMode, HardwareEncoding};
+ use crate::stats::note_hw_resident_frame;
+ use crate::{
+     AudioEncoder, ColorSignal, EncodedPacket, EncoderFactory, EncoderFrame, ExportError, ExportSettings, Format, HwEncodeWalk, Out, Progress, Report, Result,
+-    Stage, VideoEncoder, aac_encoder, export_range, ffmpeg, frame_span, note_stage, sound_span, stand_in, timed, video_factories,
++    Stage, VideoEncoder, aac_encoder, computer_has, export_range, ffmpeg, frame_span, note_stage, sound_span, stand_in, timed, video_factories,
+ };
+ 
+ /// Output frames per interleaved group: the video packets of these frames, then the audio up to
+@@ -307,16 +307,21 @@ impl Light {
+ }
+ 
+ /// The encoder of an export: the user's FFmpeg for what only it writes, else this computer's, else FFmpeg where the computer
+-/// has none for the format ([`stand_in`]). `timecode` is that of the first picture.
++/// has none for the format ([`stand_in`]) or none that holds a quality, as the H.264 encoders of Intel Macs. `timecode` is
++/// that of the first picture.
+ fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate, timecode: String) -> Result<(Box<dyn VideoEncoder>, Option<String>)> {
+     let by_ffmpeg = |encoder| ffmpeg::video_encoder(encoder, settings, (w, h), rate, timecode);
+     if let Some(encoder) = settings.ffmpeg_encoder() {
+         return by_ffmpeg(encoder).map(|encoder| (encoder, None));
+     }
+     let picked = pick_encoder(&video_factories().read().unwrap_or_else(|e| e.into_inner()).clone(), settings.format, w, h, rate, settings);
+-    match stand_in(settings.format) {
+-        Some(encoder) if picked.is_err() => by_ffmpeg(encoder).map(|encoder| (encoder, None)),
+-        _ => picked,
++    let encoder = stand_in(settings.format).or_else(|| settings.constant_quality().and_then(|_| ffmpeg::encoder_of(settings.format)));
++    match (picked, encoder.map(|encoder| (encoder, ffmpeg::refusal(encoder)))) {
++        (Err(_), Some((encoder, None))) => by_ffmpeg(encoder).map(|encoder| (encoder, None)),
++        (Err(ExportError::Unsupported(why)), Some((_, Some(missing)))) if computer_has(settings.format) => {
++            Err(ExportError::Unsupported(format!("{why}. {missing}")))
++        }
++        (picked, _) => picked,
+     }
+ }
+ 
+diff --git a/crates/export/src/lib.rs b/crates/export/src/lib.rs
+index 4a96bfd..2888da2 100644
+--- a/crates/export/src/lib.rs
++++ b/crates/export/src/lib.rs
+@@ -74,7 +74,7 @@ pub use registry::{
+     idle_renderer_count, register_audio_encoder, register_background_thread_start, register_cqp_probe, register_encoder, register_format_probe,
+     register_frame_renderer, register_hdr_probe, release_idle_renderers, unavailable_reason,
+ };
+-use registry::{aac_encoder, stand_in, video_factories};
++use registry::{aac_encoder, computer_has, stand_in, video_factories};
+ pub(crate) use registry::{keep_idle_renderers, take_frame_renderer};
+ #[cfg(test)]
+ use run::gif_delay_cs;
+diff --git a/crates/export/src/registry.rs b/crates/export/src/registry.rs
+index 55888f3..57eecd6 100644
+--- a/crates/export/src/registry.rs
++++ b/crates/export/src/registry.rs
+@@ -398,7 +398,7 @@ pub fn cqp_available(format: Format) -> bool {
+ }
+ 
+ /// Whether a registered probe says that this computer, its system or a driver, has an encoder for `format`.
+-fn computer_has(format: Format) -> bool {
++pub(crate) fn computer_has(format: Format) -> bool {
+     format_probes().read().unwrap_or_else(PoisonError::into_inner).iter().any(|(f, probe)| *f == format && probe())
+ }
+ 
+diff --git a/crates/export/tests/ffmpeg.rs b/crates/export/tests/ffmpeg.rs
+index 9212fae..0957ad4 100644
+--- a/crates/export/tests/ffmpeg.rs
++++ b/crates/export/tests/ffmpeg.rs
+@@ -417,7 +417,7 @@ fn mxf_keeps_the_shape_of_the_pixels() {
+     }
+ }
+ 
+-/// The computer's encoder comes first; FFmpeg's only where it has none, and not where it has one that declines.
++/// The computer's encoder comes first; FFmpeg's only where it has none, or one that declines to hold a quality.
+ #[test]
+ fn ffmpeg_comes_last() {
+     let _alone = alone();
+@@ -440,8 +440,11 @@ fn ffmpeg_comes_last() {
+     assert_eq!(run(&two).encoder_id, "ffmpeg");
+     DECLINES.store(true, Ordering::Relaxed);
+     let (p, seq, sources) = project();
+-    let e = export(&p, seq, &s(Format::H264, dir.path("e.mp4")), &sources, &Progress::default()).unwrap_err().to_string();
+-    assert!(e.contains("not this one"), "{e}");
++    let quality = s(Format::H264, dir.path("e.mp4"));
++    let e = export(&p, seq, &ExportSettings { bitrate_mode: BitrateMode::Vbr1Pass, ..quality.clone() }, &sources, &Progress::default());
++    assert_eq!(e.unwrap_err().to_string(), "unsupported: not this one");
++    assert_eq!(run(&quality).encoder_id, "ffmpeg");
++    assert_eq!(probe(&ffprobe, &quality.path, "v", "codec_name,profile,pix_fmt,nb_read_frames"), "h264,High,yuv420p,90");
+ }
+ 
+ /// AAC of FFmpeg's begins where the sound does.
+@@ -477,6 +480,7 @@ fn an_export_that_takes_ffmpeg_says_so() {
+     let ten = ExportSettings { format: Format::H264, h264_profile: H264Profile::High10, ..Default::default() };
+     let mxf = ExportSettings { format: Format::MxfOp1a, ..Default::default() };
+     let two = ExportSettings { format: Format::H264, bitrate_mode: BitrateMode::Vbr2Pass, ..Default::default() };
++    let quality = ExportSettings { path: dir.path("c.mp4"), format: Format::H264, bitrate_mode: BitrateMode::Crf, ..Default::default() };
+     // this program itself is no FFmpeg
+     for (program, why) in [(None, MISSING), (Some(std::env::current_exe().unwrap()), NO_ENCODER), (Some("ffmpeg".into()), MISSING)] {
+         set_ffmpeg(program);
+@@ -492,6 +496,11 @@ fn an_export_that_takes_ffmpeg_says_so() {
+         let report = run(&ExportSettings { path: dir.path("b.mp4"), ..two.clone() });
+         assert_eq!(report.encoder_id, "computer");
+         assert!(report.warnings.iter().any(|w| w.contains("one pass") && w.contains(why)), "{:?}", report.warnings);
++        // a quality that the computer's encoder does not hold: what it says, and what else would make it
++        DECLINES.store(true, Ordering::Relaxed);
++        let e = export(&p, seq, &quality, &sources, &Progress::default()).unwrap_err().to_string();
++        assert_eq!(e, format!("unsupported: not this one. {why}"));
++        DECLINES.store(false, Ordering::Relaxed);
+         assert_eq!(dir.names(), ["b.mp4"]);
+     }
+ }
+diff --git a/crates/platform/src/videotoolbox_encode.rs b/crates/platform/src/videotoolbox_encode.rs
+index a069580..10fe1cb 100644
+--- a/crates/platform/src/videotoolbox_encode.rs
++++ b/crates/platform/src/videotoolbox_encode.rs
+@@ -96,7 +96,7 @@ pub enum VtRate {
+     Cbr { kbps: u32 },
+     /// Average bitrate with a ceiling over one second.
+     Vbr { target_kbps: u32, max_kbps: u32 },
+-    /// Constant quality, 0 (best) to 51 (smallest). Encoders of Intel Macs don't have it, and say so.
++    /// Constant quality, 0 (best) to 51 (smallest). The H.264 encoders of Intel Macs don't have it, and say so.
+     Quality { qp: u32 },
+ }
+ 
+@@ -658,8 +658,9 @@ impl VtEncoder {
+             VtRate::Quality { qp } => {
+                 // SAFETY: reading an immutable framework constant.
+                 let quality_key = unsafe { kVTCompressionPropertyKey_Quality };
+-                // the framework counts from 0 (smallest) to 1 (best)
+-                let quality = 1.0 - f64::from(qp.min(51)) / 51.0;
++                // the framework counts from 0 (smallest) to 1 (best); the system's software HEVC encoder reads it as an f32, and
++                // says no to a number that is none (although it goes by it)
++                let quality = f64::from(1.0 - qp.min(51) as f32 / 51.0);
+                 require(set_value(session, quality_key, CFNumber::new_f64(quality).as_ref()), "constant quality")?;
+             }
+         }
+diff --git a/crates/ui-egui/src/app/photos.rs b/crates/ui-egui/src/app/photos.rs
+index 6a64551..f00af87 100644
+--- a/crates/ui-egui/src/app/photos.rs
++++ b/crates/ui-egui/src/app/photos.rs
+@@ -317,7 +317,7 @@ mod tests {
+             }
+         }
+         // but for those the code puts together from parts
+-        let parts = ["no audio stream", "{codec} encoder not available: {why}", "job: Track {mask} (backward)", "job: Track {mask} (forward)", "job: Done in {secs}s (software {format} - {why})", "job: Done in {secs}s (software {format})"];
++        let parts = ["no audio stream", "the system's software encoder: VideoToolbox refused {what} ({status})", "{codec} encoder not available: {why}", "job: Track {mask} (backward)", "job: Track {mask} (forward)", "job: Done in {secs}s (software {format} - {why})", "job: Done in {secs}s (software {format})"];
+         gone.retain(|english| !parts.contains(english) && !english.contains(" for these settings"));
+         assert_eq!(gone, [""; 0]);
+     }
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index e680328..023990f 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -6155,6 +6155,17 @@
+ @msg	no NVIDIA adapter	NVIDIA 그래픽 카드가 없습니다
+ @msg	this Mac has no hardware encoder for it	이 Mac에는 하드웨어 인코더가 없습니다
+ @msg	macOS has no encoder for it	macOS에 인코더가 없습니다
++@msg	VideoToolbox refused {what} ({status})	VideoToolbox가 받지 않는 설정입니다: {what}({status})
++@msg	the system's software encoder: VideoToolbox refused {what} ({status})	시스템의 소프트웨어 인코더: VideoToolbox가 받지 않는 설정입니다: {what}({status})
++@msg	constant quality	화질 기준
++@msg	the bitrate	비트레이트
++@msg	the profile	프로파일
++@msg	offline encoding	오프라인 인코딩
++@msg	frame reordering	프레임 순서
++@msg	the keyframe interval	키프레임 간격
++@msg	to prepare the encoder	인코더 준비
++@msg	{codec} encoder not available for these settings ({why}). This takes FFmpeg. Get it in Gitpervisor and restart Filmvisor.	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why}). FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요.
++@msg	{codec} encoder not available for these settings ({why}). The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why}). 이 컴퓨터의 FFmpeg에는 필요한 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
+ @msg	the system's software encoder: {why}	시스템의 소프트웨어 인코더: {why}
+ @msg	job: Exporting {n} frames ({format})	job: {n}프레임 내보내는 중({format})
+ @msg	job: Exporting {n} frames ({format}), pass {k} of {of}	job: {n}프레임 내보내는 중({format}), {of}패스 중 {k}번째
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index 74621a7..f419311 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -185,6 +185,17 @@ mod tests {
+         assert_eq!(shown("Done in 3.8s (software H.264)"), "3.8초 만에 끝남(소프트웨어 H.264)");
+         assert_eq!(shown("Done in 0.6s (NVENC H.264)"), "0.6초 만에 끝남(NVENC H.264)");
+         assert_eq!(shown_event(&jobs, &format!("Export a.mp4: {declined}")), format!("a.mp4 내보내기: {told}"));
++        // a quality that no encoder of the Mac holds
++        let refused = "H.264 encoder not available for these settings (VideoToolbox: this Mac has no hardware encoder for it; the system's software encoder: VideoToolbox refused constant quality (-12900))";
++        let told = "이 설정으로는 H.264 인코더를 쓸 수 없습니다(VideoToolbox: 이 Mac에는 하드웨어 인코더가 없습니다; 시스템의 소프트웨어 인코더: VideoToolbox가 받지 않는 설정입니다: 화질 기준(-12900))";
++        assert_eq!(shown_event(&jobs, &format!("Failed: Export a.mp4: unsupported: {refused}")), format!("실패: a.mp4 내보내기: 지원하지 않습니다: {told}"));
++        for (missing, get) in [
++            (filmcraft_engine::export::MISSING, "FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요."),
++            (filmcraft_engine::export::NO_ENCODER, "이 컴퓨터의 FFmpeg에는 필요한 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요."),
++        ] {
++            let event = format!("Failed: Export a.mp4: unsupported: {refused}. {missing}");
++            assert_eq!(shown_event(&jobs, &event), format!("실패: a.mp4 내보내기: 지원하지 않습니다: {told}. {get}"));
++        }
+         // two passes, and the one that two became without FFmpeg
+         assert_eq!(shown("Exporting 90 frames (H.264), pass 2 of 2"), "90프레임 내보내는 중(H.264), 2패스 중 2번째");
+         let one = format!("Done in 0.6s (NVENC H.264 - encoded in one pass instead of two: {})", filmcraft_engine::export::MISSING);

@@ -875,6 +875,8 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/engine/src/find_replace/tests.rs
   0065-put-right-a-euro-sign-windows-reads.patch — put right a euro sign Windows reads as another character
       crates/ocr/src/system.rs
+  0066-tell-a-euro-sign-from-a-6.patch — tell a euro sign from a 6 and see one in italics
+      crates/ocr/src/system.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
