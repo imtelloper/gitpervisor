@@ -1,0 +1,678 @@
+Pdfvisor patch 0067 — edit turned text where it lies on the page
+
+Base: v0.23.2 + 0001-0066.
+
+The editor of a paragraph knew nothing of its direction: it laid the text out level, in the box around the turned one, so a
+click on a word put the caret in another, and what was typed showed level (over itself at 90 degrees, with the rows upside
+down at 180). It now lays the paragraph out as if the text ran to the right (TextBlock::turned, as the rewrite does) and turns
+the text, the caret, the frame and the cover about its top left. The same goes for upright text on a page or in a view turned
+by a quarter, whose scale was taken from the wrong side of the box. The sides of a turned paragraph's box are no width handles.
+
+Rewriting text whose `cm` is inside the text object (BT ... cm ... ET, as PyMuPDF writes) put the new text before the BT
+without that matrix: a turned line lay down level. The rewrite now gives it the matrix. And text shown before any colour
+operator stays black when coloured text follows it in the paragraph.
+
+- Test: crates/edit/src/tests.rs, text_with_its_matrix_inside_the_text_object_stays_where_it_is
+- Test: crates/edit/src/tests.rs, a_turned_paragraph_is_rewritten_as_it_is_upright (the direction too)
+- Test: crates/ui-egui/tests/it/editing.rs, a_turned_paragraph_is_typed_in_where_it_is
+- Test: crates/ui-egui/tests/it/editing.rs, the_side_of_a_turned_paragraph_is_no_width_handle
+
+diff --git a/crates/edit/src/tests.rs b/crates/edit/src/tests.rs
+index 31b9ee25d..79e37c02a 100644
+--- a/crates/edit/src/tests.rs
++++ b/crates/edit/src/tests.rs
+@@ -10434,6 +10434,9 @@ fn a_turned_paragraph_is_rewritten_as_it_is_upright() {
+             let offset = style.offset.map(|[x, y]| [x * cos - y * sin, x * sin + y * cos]);
+             text::rewrite_block(&mut doc, 0, 0, Some(&draft), &text::BlockStyle { offset, ..style.clone() }).unwrap();
+             let doc = reopen(&doc);
++            for line in text::text_lines(&doc, 0).unwrap() {
++                assert!((line.rotation() - degrees).rem_euclid(360.0).min((degrees - line.rotation()).rem_euclid(360.0)) < 0.01, "{case} {degrees}°: {line:?}");
++            }
+             let turned = runs(&doc);
+             assert_eq!(paragraphs(&doc), told, "{case} {degrees}°");
+             // (300, 400) and (60, 500) along and across.
+@@ -10450,6 +10453,41 @@ fn a_turned_paragraph_is_rewritten_as_it_is_upright() {
+     }
+ }
+ 
++/// Pdfvisor: some writers put the `cm` inside the text object, where it may not be. The text stays where it is all the
++/// same when it is typed in, on either path, and what is drawn after it too.
++#[test]
++fn text_with_its_matrix_inside_the_text_object_stays_where_it_is() {
++    let content = |cm: &str| {
++        let run = |x: f64, text: &str| format!("q BT {cm} cm 1 0 0 1 {x} 402 Tm /F1 16 Tf ({text}) Tj ET Q ");
++        run(80.0, "Second line of the ") + "1 0 0 rg " + &run(212.528, "paragraph") + "0 g BT /F1 12 Tf 60 700 Td (Another) Tj ET"
++    };
++    // Where it starts, along and across its baseline, and the way it runs.
++    let start = |doc: &Document, word: &str| -> [f64; 3] {
++        let lines = text::text_lines(doc, 0).unwrap();
++        let line = lines.iter().find(|l| l.text.starts_with(word)).unwrap_or_else(|| panic!("no {word:?} in {lines:?}"));
++        [line.frame_origin().0, line.frame_origin().1, line.rotation()]
++    };
++    // (In one font it is one run.)
++    let courier = text::BlockStyle { family: Some((added::Family::Courier, false, false)), ..Default::default() };
++    let cases = [(text::BlockStyle::default(), ["Second", "p", "Another"].as_slice()), (courier, &["Second", "Another"])];
++    for cm in ["1 0 0 1 50 60", ".8 0 0 .8 20 30", ".86603 .5 -.5 .86603 221.71797 16.53729", "0 1 -1 0 902 -58"] {
++        let original = text_page(&content(cm));
++        let block = text::text_blocks(&original, 0).unwrap().iter().position(|b| b.text.starts_with("Second")).unwrap();
++        for (style, words) in &cases {
++            let mut doc = original.clone();
++            text::rewrite_block(&mut doc, 0, block, Some("Second line of the paragraphs"), style).unwrap();
++            let doc = reopen(&doc);
++            let colours = text::text_lines(&doc, 0).unwrap().iter().map(|l| l.color).collect::<Vec<_>>();
++            assert_eq!(colours.contains(&[1.0, 0.0, 0.0]), words.len() == 3, "{cm}: {colours:?}");
++            assert_eq!(colours.first(), Some(&[0.0; 3]), "{cm}: text drawn before a colour was set stays black");
++            for word in *words {
++                let (before, after) = (start(&original, word), start(&doc, word));
++                assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 0.05), "{cm} {word}: {before:?} {after:?}");
++            }
++        }
++    }
++}
++
+ /// A paragraph drawn at a slant rewraps at the width its rows have along their baseline, as the
+ /// same paragraph upright does. Its upright bounding box turned into the baseline's frame is wider
+ /// by the rows' height times |sin 2θ|, which let a word that doesn't fit stay on its row.
+diff --git a/crates/edit/src/text/blocks.rs b/crates/edit/src/text/blocks.rs
+index 2911429c0..bd9771720 100644
+--- a/crates/edit/src/text/blocks.rs
++++ b/crates/edit/src/text/blocks.rs
+@@ -1,4 +1,4 @@
+-use super::interp::{Carry, interpret};
++use super::interp::{Carry, interpret, union};
+ use super::lines::{content_streams, joined, page_dict, reading_lines, rewritten_contents, show_side_effects, splice, text_lines};
+ use super::rewrite::{LineEdit, coincident_ops, rewrite_block};
+ use super::{Document, EditError, HashMap, Object, Op, TextLine, group_blocks, regions};
+@@ -37,6 +37,14 @@ pub struct TextBlock {
+ }
+ 
+ impl TextBlock {
++    /// The paragraph and the page's `lines` with the page turned so that the unit direction `along`, the paragraph's
++    /// own, is its x axis: what lays text out reads the same for turned text then.
++    pub fn turned(&self, lines: &[TextLine], along: (f64, f64)) -> (TextBlock, Vec<TextLine>) {
++        let lines: Vec<TextLine> = lines.iter().map(|line| line.turned(along)).collect();
++        let rect = self.lines.iter().filter_map(|i| lines.get(*i)).map(|line| line.rect).reduce(union).unwrap_or(self.rect);
++        (TextBlock { rect, ..self.clone() }, lines)
++    }
++
+     /// The one size a rewrite and the editor set an OCR phrase in, in place of each word's own
+     /// (#3313): the block's size, which for invisible text is its words' median. `None` for
+     /// visible text, whose runs keep their sizes.
+diff --git a/crates/edit/src/text/interp.rs b/crates/edit/src/text/interp.rs
+index 7e3696a2c..d5eddc347 100644
+--- a/crates/edit/src/text/interp.rs
++++ b/crates/edit/src/text/interp.rs
+@@ -88,6 +88,10 @@ impl TextState {
+         }
+         // A reselected ExtGState may set `/LW`, so the width (already the effective one) follows it.
+         let reselected = !v.is_empty();
++        // Text drawn before any fill colour was set, among text after one.
++        if self.fill.is_empty() && !current.fill.is_empty() {
++            v.push(Op::new("g", vec![n(0.0)]));
++        }
+         if self.stroke != current.stroke {
+             if self.stroke.is_empty() {
+                 // The initial stroke colour: black in DeviceGray.
+@@ -197,6 +201,16 @@ pub(super) struct Origin {
+     pub(crate) state: TextState,
+     pub(crate) bt_op: usize,
+     pub(crate) bt_state: TextState,
++    /// The CTM at its `BT`: another one where the text object has a `cm` of its own. (It may not, but PDFs have it.)
++    pub(crate) bt_ctm: [f64; 6],
++}
++
++impl Origin {
++    /// The `cm` that puts what is drawn before its `BT` where the text itself is, for one that needs it.
++    pub(crate) fn cm_since_bt(&self) -> Option<Op> {
++        let back = Matrix(self.bt_ctm).invert().filter(|_| self.bt_ctm != self.ctm)?;
++        Some(Op::new("cm", Matrix(self.ctm).then(&back).0.iter().map(|v| pdfcraft_content::num(*v)).collect()))
++    }
+ }
+ 
+ /// The unit x axis of a text rendering matrix in user space (`(1, 0)` when it is degenerate).
+diff --git a/crates/edit/src/text/lines.rs b/crates/edit/src/text/lines.rs
+index 658b7dcd2..6b01ef8ab 100644
+--- a/crates/edit/src/text/lines.rs
++++ b/crates/edit/src/text/lines.rs
+@@ -64,7 +64,8 @@ impl TextLine {
+         };
+         line.frame = line.rect;
+         (line.origin.x, line.origin.baseline) = to_frame(along, (self.origin.x, self.origin.baseline));
+-        line.origin.ctm = Matrix(self.origin.ctm).then(&Matrix([along.0, -along.1, along.1, along.0, 0.0, 0.0])).0;
++        let turn = Matrix([along.0, -along.1, along.1, along.0, 0.0, 0.0]);
++        [line.origin.ctm, line.origin.bt_ctm] = [self.origin.ctm, self.origin.bt_ctm].map(|ctm| Matrix(ctm).then(&turn).0);
+         line
+     }
+ 
+@@ -576,6 +577,7 @@ fn text_lines_in(doc: &Document, p: &pdfcraft_model::Page, actual_text: bool, in
+                     state: TextState::of(&s.state),
+                     bt_op: s.bt_op,
+                     bt_state: TextState::of(&s.bt_state),
++                    bt_ctm: s.bt_state.ctm.0,
+                 },
+             });
+         }
+@@ -696,6 +698,7 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<Pen>, s: Shown, stream
+                 state: TextState::of(&s.state),
+                 bt_op: s.bt_op,
+                 bt_state: TextState::of(&s.bt_state),
++                bt_ctm: s.bt_state.ctm.0,
+             },
+         });
+     }
+diff --git a/crates/edit/src/text/rewrite.rs b/crates/edit/src/text/rewrite.rs
+index 775d9b0a0..3a6f1f912 100644
+--- a/crates/edit/src/text/rewrite.rs
++++ b/crates/edit/src/text/rewrite.rs
+@@ -1272,6 +1272,9 @@ pub(crate) fn rewrite_block_from(
+     };
+     let mut block_ops = block_ops(&plan, &writer, &wrapped, &gaps, font.show_font.clone())?;
+     let on_top = crate::lift_on_top(over, &mut block_ops);
++    if !split && !over {
++        block_ops.splice(1..1, emit.cm_since_bt());
++    }
+     block_ops.extend(after.ops().into_iter().filter(|op| !op.is("Tf") || after.font.is_some()));
+     if split {
+         block_ops.insert(0, Op::new("ET", vec![]));
+diff --git a/crates/edit/src/text_regions/styled.rs b/crates/edit/src/text_regions/styled.rs
+index 3bddca35b..2346aa930 100644
+--- a/crates/edit/src/text_regions/styled.rs
++++ b/crates/edit/src/text_regions/styled.rs
+@@ -1,5 +1,5 @@
+ use super::super::fallback::{drop_own_selections, in_own_font, write_own_fonts};
+-use super::super::interp::{TextState, to_frame, union};
++use super::super::interp::{TextState, to_frame};
+ use super::super::rewrite::margin_reach;
+ use super::grouping::{across, is_centred, row_rect};
+ use pdfcraft_fonts::{ShapedCluster, ShapedScript};
+@@ -770,10 +770,9 @@ struct Turned {
+ 
+ impl Turned {
+     fn new(block: &TextBlock, lines: &[TextLine], style: &BlockStyle, along: (f64, f64)) -> Self {
+-        let lines: Vec<TextLine> = lines.iter().map(|line| line.turned(along)).collect();
+-        let rect = block.lines.iter().filter_map(|i| lines.get(*i)).map(|line| line.rect).reduce(union).unwrap_or(block.rect);
++        let (block, lines) = block.turned(lines, along);
+         let offset = style.offset.map(|[x, y]| to_frame(along, (x, y)).into());
+-        Self { block: TextBlock { rect, ..block.clone() }, lines, style: BlockStyle { offset, ..style.clone() } }
++        Self { block, lines, style: BlockStyle { offset, ..style.clone() } }
+     }
+ }
+ 
+@@ -2288,6 +2287,9 @@ pub(crate) fn rewrite_styled_block(
+     push_whole_paragraph_marker(&mut block_ops, marked, "EMC");
+     block_ops.push(Op::new("Q", vec![]));
+     let on_top = crate::lift_on_top(over, &mut block_ops);
++    if !split && !over {
++        block_ops.splice(1..1, o.cm_since_bt());
++    }
+     block_ops.extend(after.ops());
+     if split {
+         block_ops.insert(0, Op::new("ET", vec![]));
+diff --git a/crates/ui-egui/src/tools/edit_text_ui.rs b/crates/ui-egui/src/tools/edit_text_ui.rs
+index a9babd589..1cda4cac5 100644
+--- a/crates/ui-egui/src/tools/edit_text_ui.rs
++++ b/crates/ui-egui/src/tools/edit_text_ui.rs
+@@ -21,6 +21,8 @@ use craft::ui::canvas_controls::SelectionOutline;
+ use craft::ui::contract::{Bind, Props as _, Show as _};
+ use craft::ui::fonts::FontRef;
+ use craft::ui::runtime::focus::FocusRequest;
++use egui::emath::Rot2;
++use egui::epaint::TextShape;
+ use egui::epaint::text::CharIndex;
+ use egui::{Pos2, Rect, Vec2, pos2, vec2};
+ use pdfcraft_engine::{Edit, ObjectKind, ObjectTarget};
+@@ -273,9 +275,13 @@ pub struct LineEditor {
+     pub block: usize,
+     pub text: String,
+     original: String,
++    /// The paragraph's box in screen pixels as if its text ran to the right; the text is turned by `angle` about its top
++    /// left.
+     rect: Rect,
+-    /// The original PDF rectangle, in user space. It is converted again each frame so the editor
+-    /// stays attached while the page is zoomed, scrolled, or rotated.
++    /// How far the text is turned on screen, in radians clockwise: the page's turn and its own.
++    angle: f32,
++    /// The original PDF rectangle, in user space turned with the text ([`along_x`]). It is converted again each frame so
++    /// the editor stays attached while the page is zoomed, scrolled, or rotated.
+     source_rect: [f32; 4],
+     multiline: bool,
+     source: Option<(pdfcraft_engine::TextBlock, Vec<pdfcraft_engine::TextLine>)>,
+@@ -474,6 +480,7 @@ impl LineEditor {
+ 
+     /// Adopt the rewritten paragraph's current geometry before the next overlay frame.
+     pub(crate) fn refresh_source(&mut self, block: &pdfcraft_engine::TextBlock, lines: Vec<pdfcraft_engine::TextLine>) {
++        let (block, lines) = along_x(block, lines);
+         self.source_rect = block.rect.map(|v| v as f32);
+         self.multiline = block.rows.len() > 1;
+         self.source = Some((block.clone(), lines));
+@@ -633,10 +640,53 @@ fn paragraph_box(xf: &PageXform, info: &DocInfo, page: usize, rect: [f64; 4]) ->
+     xf.user_rect(info, page, rect.map(|v| v as f32)).expand(2.0)
+ }
+ 
++/// The paragraph and its page's lines as the editor lays them out: with the page turned so that the text runs along its x
++/// axis. The block's `rotation` says by how much, and is 0 where nothing was turned.
++fn along_x(block: &pdfcraft_engine::TextBlock, lines: Vec<pdfcraft_engine::TextLine>) -> (pdfcraft_engine::TextBlock, Vec<pdfcraft_engine::TextLine>) {
++    if block.rotation.abs() < 0.5 {
++        return (pdfcraft_engine::TextBlock { rotation: 0.0, ..block.clone() }, lines);
++    }
++    let (sin, cos) = block.rotation.to_radians().sin_cos();
++    block.turned(&lines, (cos, sin))
++}
++
++/// Where the box `rect` of text turned by `rotation` ([`along_x`]) is on screen: its rect as if the text ran to the right,
++/// the angle the text is turned by about that rect's top left (radians clockwise), and the screen pixels per page point.
++fn placed_box(xf: &PageXform, info: &DocInfo, page: usize, [left, bottom, right, top]: [f32; 4], rotation: f64) -> (Rect, f32, f32) {
++    let (sin, cos) = rotation.to_radians().sin_cos();
++    let at = |x: f32, y: f32| {
++        let (x, y) = (f64::from(x), f64::from(y));
++        user_to_screen(xf, info, page, x * cos - y * sin, x * sin + y * cos)
++    };
++    let corner = at(left, top);
++    let (along, down) = (at(right, top) - corner, at(left, bottom) - corner);
++    let angle = Some(along.angle()).filter(|angle| angle.abs() > 0.005).unwrap_or(0.0);
++    let scale = along.length() / (right - left).abs().max(0.01);
++    (Rect::from_min_size(corner, vec2(along.length(), down.length())), angle, scale.max(0.01))
++}
++
++/// The corners of `rect` turned by `angle` (radians clockwise) about `pivot`, from its top left on.
++fn turned_quad(rect: Rect, pivot: Pos2, angle: f32) -> [Pos2; 4] {
++    let turn = Rot2::from_angle(angle);
++    [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()].map(|corner| pivot + turn * (corner - pivot))
++}
++
++/// How far text from `start` may run at `angle` until it comes within `margin` of the edge of `page`.
++fn room_along(page: Rect, margin: f32, start: Pos2, angle: f32) -> f32 {
++    let (run, page) = (Vec2::angled(angle), page.shrink(margin));
++    let reach = |from: f32, run: f32, low: f32, high: f32| match run {
++        run if run > 1e-6 => (high - from) / run,
++        run if run < -1e-6 => (low - from) / run,
++        _ => f32::INFINITY,
++    };
++    reach(start.x, run.x, page.left(), page.right()).min(reach(start.y, run.y, page.top(), page.bottom()))
++}
++
+ /// The width handles need the page upright (or upside down): on a quarter-turned page the
+-/// screen's horizontal is the paragraph's vertical.
+-fn has_edges(info: &DocInfo, page: usize) -> bool {
+-    info.pages.get(page).is_some_and(|p| p.rotation % 180 == 0)
++/// screen's horizontal is the paragraph's vertical. And they need text that runs to the right on it: the sides of
++/// turned text's box are not where its rows start and end.
++fn has_edges(info: &DocInfo, page: usize, block: &pdfcraft_engine::TextBlock) -> bool {
++    info.pages.get(page).is_some_and(|p| p.rotation % 180 == 0) && block.rotation.abs() < 0.5
+ }
+ 
+ pub(crate) fn user_box(xf: &PageXform, info: &DocInfo, page: usize, r: Rect) -> [f64; 4] {
+@@ -709,14 +759,15 @@ pub(crate) fn page_parts(
+     let Some(xf) = session.page_xform(page, geo) else { return Vec::new() };
+     let info = &doc.info;
+     let open = session.line_editor.as_ref().filter(|e| e.page == page).map(|e| e.block);
+-    let boxes: Vec<Rect> = blocks_of(session, doc, page).iter().map(|l| paragraph_box(&xf, info, page, l.rect)).collect();
+-    let upright = has_edges(info, page);
++    let blocks = blocks_of(session, doc, page);
++    let boxes: Vec<Rect> = blocks.iter().map(|l| paragraph_box(&xf, info, page, l.rect)).collect();
+     let cursor = if open.is_some() { CursorIcon::Text } else { CursorIcon::Move };
+     boxes
+         .iter()
+         .enumerate()
+         .filter(|(block, _)| Some(*block) != open)
+         .filter_map(|(block, &bounds)| {
++            let upright = blocks.get(block).is_some_and(|l| has_edges(info, page, l));
+             let reach = if adding_text { bounds } else { reach_of(&boxes, block, upright) }.intersect(placed.rect);
+             if !reach.is_positive() {
+                 return None;
+@@ -830,17 +881,12 @@ fn open_editor(session: &mut PageSession, doc: &pdfcraft_engine::Document, page:
+     if doc.info.pages.get(page).is_none() {
+         return;
+     }
+-    let b = paragraph_box(&xf, &doc.info, page, l.rect);
+     session.image_selection = None;
+-    let source_lines = doc.text_lines(page);
++    let (l, source_lines) = along_x(l, doc.text_lines(page));
++    let source_rect = l.rect.map(|v| v as f32);
+     let text = l.editor_text.clone();
+-    // Screen pixels per point, from the box's width.
+-    let scale = (b.width() - 4.0) / ((l.rect[2] - l.rect[0]).max(1.0) as f32);
+-    // How far the editor box may grow: a single-line paragraph's rewrite grows to the
+-    // page's right edge, a multi-line paragraph rewraps to its own width.
+-    let right = xf.rect.right().min(geo.viewport.right()) - 6.0;
+-    let max_width = if l.rows.len() == 1 { (right - b.left()).max(b.width()) } else { b.width() };
+-    let look = look_of(l);
++    let (rect, angle, scale) = placed_box(&xf, &doc.info, page, source_rect, l.rotation);
++    let look = look_of(&l);
+     session.line_editor = Some(LineEditor {
+         selection: None,
+         font_resource: None,
+@@ -849,13 +895,14 @@ fn open_editor(session: &mut PageSession, doc: &pdfcraft_engine::Document, page:
+         history: TypingHistory::new(Typed::of(text.clone(), None, look.aligns.clone())),
+         text: text.clone(),
+         original: text,
+-        rect: b,
+-        source_rect: l.rect.map(|v| v as f32),
++        rect,
++        angle,
++        source_rect,
+         multiline: l.rows.len() > 1,
+-        source: Some((l.clone(), source_lines)),
+-        overflow: false,
+-        max_width,
+         size: (l.size as f32 * scale).clamp(8.0, 72.0),
++        source: Some((l, source_lines)),
++        overflow: false,
++        max_width: rect.width(),
+         focus: true,
+         look: look.clone(),
+         look0: look,
+@@ -1016,10 +1063,10 @@ fn width_frame(
+     let info = &doc.info;
+     let xf = session.page_xform(page, geo)?;
+     let open_here = session.line_editor.as_ref().is_some_and(|e| e.page == page);
+-    if open_here || !has_edges(info, page) || session.objects.holds(page) {
++    let (block, l, b) = framed?;
++    if open_here || !has_edges(info, page, l) || session.objects.holds(page) {
+         return None;
+     }
+-    let (block, l, b) = framed?;
+     let start = doc_rect(&body.view, b);
+     let state = BoxState::from_rect(start);
+     // `TransformBox::text_frame`'s rules, showing the left and right handles only, each side grabbed
+@@ -1071,8 +1118,9 @@ struct ParagraphHost<'a> {
+     scale: f32,
+     /// The layout width, in screen pixels.
+     width: f32,
+-    /// Where the laid-out text's top left is on screen.
++    /// Where the laid-out text's top left is on screen, and how the text is turned about it.
+     origin: Pos2,
++    turn: Rot2,
+     galley: Option<Arc<egui::Galley>>,
+ }
+ 
+@@ -1113,12 +1161,12 @@ impl ParagraphHost<'_> {
+ 
+     /// A point of the laid-out text (screen pixels from its top left) in document units.
+     fn to_doc(&self, p: Vec2) -> Point {
+-        self.view.to_doc(self.origin + p)
++        self.view.to_doc(self.origin + self.turn * p)
+     }
+ 
+     /// A point in document units as the laid-out text's screen pixels from its top left.
+     fn galley_offset(&self, p: Point) -> Vec2 {
+-        self.view.to_screen(p) - self.origin
++        self.turn.inverse() * (self.view.to_screen(p) - self.origin)
+     }
+ 
+     /// The cursor at char `offset` on laid-out line `line`: at a soft wrap the offset ends one line
+@@ -1205,7 +1253,9 @@ impl TextEditorHost for ParagraphHost<'_> {
+         let mut lines = Vec::new();
+         for (placed, chars) in galley.rows.iter().zip(row_ranges(&galley)) {
+             let line: String = text.chars().skip(chars.start).take(chars.len()).collect();
+-            let rect = Rect::from_two_pos(doc_pos(self.to_doc(placed.pos.to_vec2())), doc_pos(self.to_doc((placed.pos + placed.row.size).to_vec2())));
++            let row = Rect::from_min_size(placed.pos, placed.row.size);
++            let corners = [row.left_top(), row.right_top(), row.right_bottom(), row.left_bottom()];
++            let rect = Rect::from_points(&corners.map(|corner| doc_pos(self.to_doc(corner.to_vec2()))));
+             let baseline = placed.row.glyphs.first().map_or(placed.row.size.y, |g| g.pos.y);
+             let baseline = doc_pos(self.to_doc(vec2(placed.pos.x, placed.pos.y + baseline))).y;
+             let positions = placed.row.glyphs.iter().map(|g| self.view.doc_len(g.pos.x) as f32).collect();
+@@ -1269,34 +1319,41 @@ fn editor_session(
+     let ed = session.line_editor.as_mut()?;
+     // Reproject the source box every frame. The page may have been zoomed, scrolled or rotated
+     // while the format panel was open.
+-    ed.rect = xf.user_rect(info, ed.page, ed.source_rect);
++    let rotation = ed.source.as_ref().map_or(0.0, |(block, _)| block.rotation);
++    let scale;
++    (ed.rect, ed.angle, scale) = placed_box(&xf, info, ed.page, ed.source_rect, rotation);
+     ed.max_width = ed.rect.width();
+-    let scale = (ed.rect.width() / (ed.source_rect[2] - ed.source_rect[0]).abs().max(0.01)).max(0.01);
+     ed.size = (ed.look.size as f32 * scale).clamp(1.0, 300.0);
+     let text_color = color32(ed.look.color);
+-    // A one-row draft grows toward the page's right edge.
+-    let room = (xf.rect.right() - ed.rect.left() - 36.0 * scale).max(ed.rect.width());
++    let (origin, angle) = (ed.rect.min, ed.angle);
++    // A one-row draft grows toward the page's edge.
++    let room = room_along(xf.rect, 36.0 * scale, origin, angle).max(ed.rect.width());
++    // (The draft's measured extent is upright.)
++    let draft_rect = draft_rect.filter(|_| angle == 0.0);
+     // The layout in the paragraph's source faces, and the cover under the editor until the textless
+     // page is ready.
+     let cover = ed.has_changes() && !background_ready;
+     let laid = ParagraphCover::new(doc, ed, scale, room, draft_rect, cover).show_at(ui, page_clip);
+     let (faces, width, live) = (laid.faces, laid.width, laid.live);
+-    let frame = [rect_path(doc_rect(&body.view, live.expand(2.0)))];
+-    let _ = SelectionOutline::solid(tl!("Text editing line").to_string(), &frame).show_at(ui, page_clip);
++    let [first, rest @ ..] = turned_quad(live.expand(2.0), origin, angle).map(|corner| body.view.to_doc(corner));
++    let mut frame = BezPath::new();
++    frame.move_to(first);
++    rest.iter().for_each(|corner| frame.line_to(*corner));
++    frame.close_path();
++    let _ = SelectionOutline::solid(tl!("Text editing line").to_string(), &[frame]).show_at(ui, page_clip);
+     ed.overflow = laid.overflow;
+     // An editor entirely outside its page has no visible or interactive area.
+-    let editor_rect = live.intersect(page_clip);
++    let editor_rect = Rect::from_points(&turned_quad(live, origin, angle)).intersect(page_clip);
+     if !editor_rect.is_positive() {
+         return None;
+     }
+     let len = ed.text.chars().count();
+     let mut selection = ed.selection.map_or_else(|| TextSelection::caret_at(len), |s| TextSelection::new(s.anchor.min(len), s.caret.min(len)));
+-    let origin = ed.rect.min;
+     // An editor opened in this pass takes the keys at once. The press that opened it may lie in the
+     // paragraph's reach outside the editor, where the editor sees a click away: it doesn't apply it.
+     let fresh = std::mem::replace(&mut ed.focus, false);
+     let (output, galley) = {
+-        let mut host = ParagraphHost { ctx: &ctx, ed: &mut *ed, faces: &faces, view: body.view, scale, width, origin, galley: None };
++        let mut host = ParagraphHost { ctx: &ctx, ed: &mut *ed, faces: &faces, view: body.view, scale, width, origin, turn: Rot2::from_angle(angle), galley: None };
+         // Escape cancels and selects the paragraph's box (Acrobat); ⌘Enter and a press on the page
+         // background apply.
+         let editor = TextEditor::new(tl!("Text editing line").to_string(), &mut host, Bind::bound(&mut selection)).esc_commits(false);
+@@ -1305,11 +1362,12 @@ fn editor_session(
+         (output, host.galley())
+     };
+     ed.selection = Some(selection);
++    let text = TextShape::new(origin, galley, text_color).with_angle(angle);
+     if ed.has_changes() {
+-        ParagraphText::new(origin, Arc::clone(&galley), text_color).show_at(ui, page_clip);
++        ParagraphText::new(text.clone()).show_at(ui, page_clip);
+     }
+     let ended = output.ended.filter(|end| !(fresh && *end == EditorEnd::Commit));
+-    session.text_background.remember(&xf, page, block, galley, origin, text_color);
++    session.text_background.remember(&xf, page, block, text);
+     match ended {
+         None => None,
+         Some(EditorEnd::Cancel) => {
+@@ -1533,6 +1591,7 @@ mod tests {
+             text: block.text.clone(),
+             original: block.text.clone(),
+             rect: Rect::NOTHING,
++            angle: 0.0,
+             source_rect: block.rect.map(|v| v as f32),
+             multiline: block.rows.len() > 1,
+             source: None,
+@@ -1821,6 +1880,7 @@ mod tests {
+             text: "Paragraph text".to_string(),
+             original: "Paragraph text".to_string(),
+             rect: egui::Rect::ZERO,
++            angle: 0.0,
+             source_rect: [0.0; 4],
+             max_width: 100.0,
+             overflow: false,
+diff --git a/crates/ui-egui/src/tools/edit_text_ui/background.rs b/crates/ui-egui/src/tools/edit_text_ui/background.rs
+index 63fa477b8..49e860f91 100644
+--- a/crates/ui-egui/src/tools/edit_text_ui/background.rs
++++ b/crates/ui-egui/src/tools/edit_text_ui/background.rs
+@@ -44,6 +44,8 @@ struct EditorLook {
+     block: usize,
+     galley: Arc<egui::Galley>,
+     at: (f32, f32),
++    /// How far its rows are turned about `at`, in radians clockwise.
++    angle: f32,
+     color: Color32,
+     page_width: f32,
+     rot: u16,
+@@ -54,9 +56,10 @@ impl TextBackground {
+         self.renderer.is_some() && self.received != self.tag
+     }
+ 
+-    /// The open paragraph's editor drew `galley` at `pos` this frame.
+-    pub fn remember(&mut self, xf: &PageXform, page: usize, block: usize, galley: Arc<egui::Galley>, pos: Pos2, color: Color32) {
+-        self.look = Some(EditorLook { page, block, galley, at: xf.screen_to_norm(pos), color, page_width: xf.rect.width(), rot: xf.rot });
++    /// The open paragraph's editor drew `text` this frame.
++    pub fn remember(&mut self, xf: &PageXform, page: usize, block: usize, text: egui::epaint::TextShape) {
++        let (at, angle, color) = (xf.screen_to_norm(text.pos), text.angle, text.fallback_color);
++        self.look = Some(EditorLook { page, block, galley: text.galley, at, angle, color, page_width: xf.rect.width(), rot: xf.rot });
+     }
+ 
+     /// An edit was applied. When it is the open paragraph's, its last look stays up over the
+@@ -200,7 +203,8 @@ impl TextBackground {
+             xf.paint_image(&content.painter, tex.id, 0.0, 0.0, 1.0, 1.0);
+         }
+         if let Some(look) = settled {
+-            content.painter.galley(xf.norm_to_screen(look.at.0, look.at.1), Arc::clone(&look.galley), look.color);
++            let at = xf.norm_to_screen(look.at.0, look.at.1);
++            content.painter.add(egui::epaint::TextShape::new(at, Arc::clone(&look.galley), look.color).with_angle(look.angle));
+         }
+     }
+ }
+diff --git a/crates/ui-egui/src/tools/edit_text_ui/draft.rs b/crates/ui-egui/src/tools/edit_text_ui/draft.rs
+index f830e5527..b68e538ca 100644
+--- a/crates/ui-egui/src/tools/edit_text_ui/draft.rs
++++ b/crates/ui-egui/src/tools/edit_text_ui/draft.rs
+@@ -2,16 +2,16 @@
+ //! source faces, and the changed text over it.
+ 
+ use std::collections::BTreeMap;
+-use std::sync::Arc;
+ 
+ use craft::behavior::{Input, Sense};
+ use craft::ui::contract::{Access, Common, Component, Cx, DisabledLook, MeasureCx, NoValue, Outcome, PaintUi, Role};
+ use craft::ui::fonts::FontRef;
+ use craft::ui::primitives::FacesCx;
+ use craft::ui::style::{ComponentStyle, Metrics, StyleCx};
+-use egui::{Color32, CornerRadius, Pos2, Rect, Response, Shape, Vec2, vec2};
++use egui::epaint::TextShape;
++use egui::{Rect, Response, Shape, Stroke, Vec2, vec2};
+ 
+-use super::LineEditor;
++use super::{LineEditor, turned_quad};
+ use super::layout::{color32, editor_fill, editor_galley, editor_job, source_faces};
+ 
+ /// The style of the paragraph's paint: it paints the document's own colours and nothing of the theme.
+@@ -39,7 +39,8 @@ pub(super) struct ParagraphCoverOutput {
+     pub(super) width: f32,
+     /// The changed text no longer fits the source box.
+     pub(super) overflow: bool,
+-    /// Where the editor's text shows: the draft's extent, with the measured extent of the paragraph's draft.
++    /// Where the editor's text shows: the draft's extent, with the measured extent of the paragraph's draft. Turned with
++    /// the text (`LineEditor::angle`), as the editor's own box is.
+     pub(super) live: Rect,
+ }
+ 
+@@ -137,7 +138,8 @@ impl Component for ParagraphCover<'_> {
+         // that is ready, a cover over the entire source box, including lines the draft no longer occupies, so
+         // shrinking the text never exposes a copy.
+         let fill = editor_fill(color32(self.ed.look.color));
+-        ui.content_painter(cx).data_shapes([Shape::rect_filled(self.ed.rect.expand(1.0).union(live), CornerRadius::ZERO, fill)]);
++        let cover = turned_quad(self.ed.rect.expand(1.0).union(live), self.ed.rect.min, self.ed.angle);
++        ui.content_painter(cx).data_shapes([Shape::convex_polygon(cover.to_vec(), fill, Stroke::NONE)]);
+     }
+ 
+     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
+@@ -158,14 +160,12 @@ impl Component for ParagraphCover<'_> {
+ pub(super) struct ParagraphText {
+     #[common]
+     common: Common,
+-    origin: Pos2,
+-    galley: Arc<egui::Galley>,
+-    color: Color32,
++    text: TextShape,
+ }
+ 
+ impl ParagraphText {
+-    pub(super) fn new(origin: Pos2, galley: Arc<egui::Galley>, color: Color32) -> Self {
+-        ParagraphText { common: Common::new(), origin, galley, color }
++    pub(super) fn new(text: TextShape) -> Self {
++        ParagraphText { common: Common::new(), text }
+     }
+ }
+ 
+@@ -194,7 +194,7 @@ impl Component for ParagraphText {
+     }
+ 
+     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
+-        ui.content_painter(cx).data_shapes([Shape::galley(self.origin, Arc::clone(&self.galley), self.color)]);
++        ui.content_painter(cx).data_shapes([Shape::Text(self.text.clone())]);
+     }
+ 
+     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
+diff --git a/crates/ui-egui/tests/it/editing.rs b/crates/ui-egui/tests/it/editing.rs
+index 1e856cec6..aef5a5b5f 100644
+--- a/crates/ui-egui/tests/it/editing.rs
++++ b/crates/ui-egui/tests/it/editing.rs
+@@ -10742,6 +10742,69 @@ fn open_paragraph(h: &mut Harness<'static, PdfCraftApp>) {
+     assert!(h.state().views[0].session.line_editor.is_some(), "the paragraph opens for typing");
+ }
+ 
++/// Pdfvisor: the editor of a paragraph turned on the page, by its own matrix, the page's /Rotate or the view, lies on the
++/// text: a click on a word puts the caret in that word, and the edit leaves the text running as it did.
++#[test]
++fn a_turned_paragraph_is_typed_in_where_it_is() {
++    for (degrees, rotate, view) in [(0.0_f64, 0, 0), (30.0, 0, 0), (90.0, 0, 0), (180.0, 0, 0), (90.0, 90, 0), (0.0, 90, 0), (0.0, 0, 90), (30.0, 270, 180)] {
++        let at = format!("{degrees}° on a page turned {rotate}, seen turned {view}");
++        let (sin, cos) = degrees.to_radians().sin_cos();
++        let content = format!(
++            "q {cos:.8} {sin:.8} {:.8} {cos:.8} 200 250 cm BT /F1 12 Tf -60 5 Td (alpha bravo charlie) Tj 0 -14 Td (delta echo foxtrot) Tj ET Q",
++            -sin
++        );
++        let mut h = paragraph_drag_harness(paragraph_drag_fixture(&content, rotate, 1), view);
++        // Where a point of the paragraph's own space is on screen.
++        let screen = |h: &Harness<'static, PdfCraftApp>, x: f64, y: f64| {
++            let (view, doc) = (&h.state().views[0], h.state().session.get(h.state().views[0].id).unwrap());
++            let (pw, ph) = (doc.info.pages[0].width, doc.info.pages[0].height);
++            let xf = pdfcraft_ui_egui::canvas::PageXform { rect: view.page_screen_rect(0).unwrap(), rot: view.view.rotation, pw, ph };
++            let (x, y) = ((200.0 + x * cos - y * sin) as f32, (250.0 + x * sin + y * cos) as f32);
++            xf.user_rect(&doc.info, 0, [x, y, x, y]).center()
++        };
++        let before = dragged_paragraphs(&h).remove(0);
++        assert_eq!(before.editor_text, "alpha bravo charlie\ndelta echo foxtrot", "{at}");
++        let open = screen(&h, -10.0, 2.0);
++        click_at(&mut h, open);
++        assert!(h.state().views[0].session.line_editor.is_some(), "{at}: it opens");
++        // The middles of "bravo" and "echo", from Helvetica's widths.
++        for ((x, y), word) in [((-11.0, 9.0), 6..11), ((-17.5, -5.0), 26..30)] {
++            let point = screen(&h, x, y);
++            click_at(&mut h, point);
++            let caret = h.state().views[0].session.line_editor.as_ref().expect("still open").selection.expect("a caret").caret;
++            assert!(word.start < caret && caret < word.end, "{at}: the caret is at {caret}, not in {word:?}");
++        }
++        h.event(egui::Event::Text(".".into()));
++        h.run_steps(4);
++        h.key_press_modifiers(Modifiers::COMMAND, Key::Enter);
++        h.run_steps(8);
++        let after = dragged_paragraphs(&h).remove(0);
++        assert_eq!(after.editor_text.replace('.', ""), before.editor_text, "{at}");
++        assert_eq!(after.editor_text.matches('.').count(), 1, "{at}");
++        assert!((after.rotation - before.rotation).abs() < 0.01, "{at}: {} is {} now", before.rotation, after.rotation);
++    }
++}
++
++/// Pdfvisor: the side of a turned paragraph's box is not where its rows end: a drag there moves the paragraph, and doesn't
++/// rewrap it to the box's width.
++#[test]
++fn the_side_of_a_turned_paragraph_is_no_width_handle() {
++    let content = "BT /F1 12 Tf 0 1 -1 0 200 200 Tm 14 TL (alpha bravo charlie) Tj T* (delta echo foxtrot) Tj ET";
++    let mut h = paragraph_drag_harness(paragraph_drag_fixture(content, 0, 1), 0);
++    let before = dragged_paragraphs(&h).remove(0);
++    let (view, doc) = (&h.state().views[0], h.state().session.get(h.state().views[0].id).unwrap());
++    let (pw, ph) = (doc.info.pages[0].width, doc.info.pages[0].height);
++    let xf = pdfcraft_ui_egui::canvas::PageXform { rect: view.page_screen_rect(0).unwrap(), rot: 0, pw, ph };
++    let side = xf.user_rect(&doc.info, 0, before.rect.map(|v| v as f32)).right_center() + egui::vec2(1.0, 20.0);
++    h.hover_at(side);
++    h.run_steps(3);
++    drag(&mut h, side, side + egui::vec2(30.0, 0.0));
++    h.run_steps(4);
++    let after = dragged_paragraphs(&h).remove(0);
++    assert_eq!(after.editor_text, before.editor_text);
++    assert!(after.rect[0] > before.rect[0] + 10.0, "it moved: {:?} {:?}", before.rect, after.rect);
++}
++
+ /// Ctrl+Z after a formatting change, with the paragraph still open: the change is undone and
+ /// the editor closes. The box's own Undo used to take the key, putting back the text it had
+ /// before the change into a box laid out for the page after it, and the document kept the change.

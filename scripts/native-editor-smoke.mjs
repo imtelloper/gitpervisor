@@ -196,7 +196,16 @@ const run = (command, params = {}, seconds) => call("engine.execute", { command,
 
 async function screenshot(name) {
   const path = join(out, `${editor}-${name}.png`);
-  await call("ui.screenshot", { path });
+  // 갈무리를 기다리는 사이 문서가 바뀌면 앱이 거절한다. 느린 Intel Mac 러너에서 막 연 프로젝트가 그때 떴다(2026-12-30).
+  for (let left = 3; ; left -= 1) {
+    try {
+      await call("ui.screenshot", { path });
+      break;
+    } catch (error) {
+      if (left === 0 || !error.message.includes("the document changed while the capture was queued")) throw error;
+      await sleep(2000);
+    }
+  }
   const { width, height, colors } = countPngColors(readFileSync(path));
   say(`screenshot ${name}: ${width}x${height}, ${colors.size} colours`);
   if (width < 400 || height < 300 || colors.size < 100) throw new Error(`screenshot ${name} looks blank`);
