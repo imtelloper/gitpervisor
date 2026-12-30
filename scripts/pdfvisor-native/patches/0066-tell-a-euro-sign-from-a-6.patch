@@ -5,14 +5,17 @@ Base: v0.23.2 + 0001-0065.
 A euro sign read as a 6 makes the amount ten times as large. The picture tells the two apart: a 6 encloses something and
 has three strokes above each other, a euro sign encloses nothing and has four. So a 6 at either end of a number is now
 looked at as the other characters are. Italics are set upright first, by three slants, with what is between two dots.
+In small print the strokes run together: there the darkest ink alone is looked at too, and a c and a G as well.
 
+- On 286 scanned receipts read by Windows' Korean engine 234 euro signs are put right; one of them is none, in a word
+  that was read as "£00" before. On 111 of them there are 181 now, 130 with 0065.
+- Of 875 euro signs in 16 fonts 842 are right (751 before), of 871 in 16 italic ones 813 (500), with a 6 in their place 3
+  (72). None of 11,178 numbers with a 6 at an end was changed, nor on pages set askew.
 - In 215 installed fonts at six sizes no digit passes as a euro sign, and 94% of the euro signs do.
-- Read by Windows' Korean engine: of 875 euro signs in 16 fonts 826 are right (751 before), of 871 in 16 italic ones 799
-  (500), with a 6 in their place 3 (72). None of 11,178 numbers with a 6 at an end was changed, nor on pages set askew.
-- Test: the drawn shapes in italics too, a 6, and a euro sign read as one.
+- Test: the drawn shapes in italics too, a 6, a euro sign read as one, and one with its strokes run together.
 
 diff --git a/crates/ocr/src/system.rs b/crates/ocr/src/system.rs
-index cbe442460..6108cfbf9 100644
+index cbe442460..27c27fa0e 100644
 --- a/crates/ocr/src/system.rs
 +++ b/crates/ocr/src/system.rs
 @@ -138,9 +138,9 @@ fn without_letter_gaps(words: Vec<Word>) -> Vec<Word> {
@@ -23,11 +26,29 @@ index cbe442460..6108cfbf9 100644
 +/// What Windows' Korean engine, which has no euro sign, reads one as. (A 6 that is one makes the amount ten times as large.)
  #[cfg(windows)]
 -const EURO_READ_AS: [char; 11] = ['C', 'E', 'e', 't', 'f', '(', '트', '든', '른', '色', '£'];
-+const EURO_READ_AS: [char; 12] = ['C', 'E', 'e', 't', 'f', '(', '트', '든', '른', '色', '6', '£'];
++const EURO_READ_AS: [char; 14] = ['C', 'c', 'G', 'E', 'e', 't', 'f', '(', '트', '든', '른', '色', '6', '£'];
  
  /// `lines` of `image` with the euro signs that were read as something else put right, and those left out put in: next to
  /// a number, by their shape.
-@@ -196,26 +196,41 @@ fn with_euro_signs(image: &OcrImage, mut lines: Vec<Line>) -> Vec<Line> {
+@@ -161,7 +161,7 @@ fn with_euro_signs(image: &OcrImage, mut lines: Vec<Line>) -> Vec<Line> {
+                     (starts.next(), starts.next())
+                 };
+                 let Some(read) = read.filter(|c| EURO_READ_AS.contains(c)) else { continue };
+-                if !(digit(next) || next.is_none() && (beside || read == '£')) || euro_at_end(image, word.rect, last, read == '£').is_none()
++                if !(digit(next) || next.is_none() && (beside || read == '£')) || euro_at_end(image, word.rect, last, read).is_none()
+                 {
+                     continue;
+                 }
+@@ -178,7 +178,7 @@ fn with_euro_signs(image: &OcrImage, mut lines: Vec<Line>) -> Vec<Line> {
+                 let [x0, y0, x1, y1] = word.rect;
+                 let reach = (y1 - y0) * 1.6;
+                 let beside = if after { [x1 + 3.0, y0, x1 + reach, y1] } else { [x0 - reach, y0, x0 - 4.0, y1] };
+-                let [from, to] = digit(end).then(|| euro_at_end(image, beside, !after, false)).flatten()?;
++                let [from, to] = digit(end).then(|| euro_at_end(image, beside, !after, ' ')).flatten()?;
+                 let apart = |other: &[f32; 4]| other[2] <= from || other[0] >= to || other[3] <= y0 || other[1] >= y1;
+                 // (Not one the reach cuts through, nor one that was read.)
+                 if from < beside[0] || to > beside[2] || !taken.iter().all(apart) {
+@@ -196,26 +196,47 @@ fn with_euro_signs(image: &OcrImage, mut lines: Vec<Line>) -> Vec<Line> {
  }
  
  /// The left and the right side of the first character drawn in `rect`, or of the `last` one, if it is shaped as a euro
@@ -35,19 +56,26 @@ index cbe442460..6108cfbf9 100644
 -/// the right between the ends of the curve. A `pound` sign is told by less: it stands on a stroke that reaches its lower
 -/// left corner and is wider than its top. (In 190 fonts at four sizes 87% of the euro signs pass and no other sign it is
 -/// read as; of the pound signs those of one font.)
-+/// sign, upright or slanted as italics are. A `pound` sign is told by less, and upright alone.
++/// sign: upright, with only the darkest ink (in small print the strokes run together), or slanted as italics are. `read`
++/// is what it was read as, a space for nothing.
  #[cfg(windows)]
- fn euro_at_end(image: &OcrImage, rect: [f32; 4], last: bool, pound: bool) -> Option<[f32; 2]> {
-+    [0.0, 0.12, 0.2, 0.28].into_iter().find_map(|slant| slanted_euro_at_end(image, rect, last, pound && slant == 0.0, slant))
+-fn euro_at_end(image: &OcrImage, rect: [f32; 4], last: bool, pound: bool) -> Option<[f32; 2]> {
++fn euro_at_end(image: &OcrImage, rect: [f32; 4], last: bool, read: char) -> Option<[f32; 2]> {
++    let looks = [(0.0, 2), (0.0, 3), (0.12, 2), (0.2, 2), (0.28, 2)];
++    looks.into_iter().find_map(|(slant, ink)| slanted_euro_at_end(image, rect, last, read, slant, ink))
 +}
 +
-+/// [`euro_at_end`] of a character that leans to the right by `slant` of its height: four strokes above each other in the
-+/// middle, a curve on the left that leaves both corners empty, nothing on the right between the ends of the curve, and
-+/// nothing enclosed. A `pound` sign is told by less: it stands on a stroke that reaches its lower left corner and is wider
-+/// than its top. (In 215 fonts at six sizes 94% of the euro signs pass, and of 33,000 other signs, no digit among them, three
-+/// ornate G.)
++/// [`euro_at_end`] of a character that leans to the right by `slant` of its height, where what is darker than `ink` fifths
++/// is inked: four strokes above each other in the middle, a curve on the left that leaves both corners empty, and nothing
++/// on the right between the ends of the curve, the lower one at least half as wide as the upper (the tail of a ç is less,
++/// mostly). Of one that was read as a 6 or leans, more is asked: four strokes in more than a spot, and nothing enclosed.
++/// Of one read as a letter, as those in small print are, less. A pound sign is told by less still: it stands on a stroke
++/// that reaches its lower left corner and is wider than its top. (In 215 fonts at six sizes 94% of the euro signs pass,
++/// and no digit does.)
 +#[cfg(windows)]
-+fn slanted_euro_at_end(image: &OcrImage, rect: [f32; 4], last: bool, pound: bool, slant: f32) -> Option<[f32; 2]> {
++fn slanted_euro_at_end(image: &OcrImage, rect: [f32; 4], last: bool, read: char, slant: f32, ink: u32) -> Option<[f32; 2]> {
++    let (pound, strict) = (read == '£' && slant == 0.0 && ink == 2, read == '6' || slant > 0.0);
++    let small = !pound && !strict && read != ' ';
      let side = |v: f32, max: u32| (v.max(0.0) as usize).min(max as usize);
      let (x0, x1) = (side(rect[0] - 1.0, image.width()), side(rect[2] + 2.0, image.width()));
      let (y0, y1) = (side(rect[1] - 1.0, image.height()), side(rect[3] + 2.0, image.height()));
@@ -60,8 +88,9 @@ index cbe442460..6108cfbf9 100644
      if light - dark < 60 {
          return None;
      }
-     let level = light - (light - dark) * 2 / 5;
+-    let level = light - (light - dark) * 2 / 5;
 -    let inked = |x: usize, y: usize| grey.get(y).and_then(|row| row.get(x)).is_some_and(|v| *v < level);
++    let level = light - (light - dark) * ink / 5;
      let (width, height) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
 +    // (Between two dots what is there of each: whole dots would leave steps in a slanted stroke, which count as strokes.)
 +    let upright = |x: usize, y: usize| {
@@ -75,7 +104,7 @@ index cbe442460..6108cfbf9 100644
      // Its columns, up to the first empty one.
      let columns: Vec<usize> = if last { (0..width).rev().collect() } else { (0..width).collect() };
      let column = |x: usize| (x, (0..height).any(|y| inked(x, y)));
-@@ -239,10 +254,25 @@ fn euro_at_end(image: &OcrImage, rect: [f32; 4], last: bool, pound: bool) -> Opt
+@@ -239,11 +260,26 @@ fn euro_at_end(image: &OcrImage, rect: [f32; 4], last: bool, pound: bool) -> Opt
      let edge = (h * 3).div_ceil(25);
      let across = |from: usize| (0..w).filter(|x| (from..from + edge).any(|y| ink(*x, y))).count();
      let strokes = |x: usize| (0..h).filter(|y| ink(x, *y) && (*y == 0 || !ink(x, y - 1))).count();
@@ -93,16 +122,28 @@ index cbe442460..6108cfbf9 100644
 +    };
 +    let middle: Vec<usize> = (w * 35 / 100..(w * 65).div_ceil(100)).map(strokes).collect();
      let euro = share([0, 22], [85, 100]) < 30
-         && across(h - edge) * 4 < across(0) * 5
+-        && across(h - edge) * 4 < across(0) * 5
++        && across(h - edge) * 4 < across(0) * if small { 8 } else { 5 }
          && (pound
 -            || (w * 35 / 100..(w * 65).div_ceil(100)).map(strokes).max() == Some(4)
+-                && share([0, 22], [0, 15]) < 15
 +            || middle.iter().max() == Some(&4)
-+                && middle.iter().filter(|n| **n == 4).count() * 10 >= middle.len() * 3
-+                && enclosed() * 100 < w * h * 3
-                 && share([0, 22], [0, 15]) < 15
++                && across(h - edge) * 2 >= across(0)
++                && (!strict || middle.iter().filter(|n| **n == 4).count() * 10 >= middle.len() * 3 && enclosed() * 100 < w * h * 3)
++                && share([0, 22], [0, 15]) < if small { 30 } else { 15 }
                  && share([0, 25], [35, 65]) > 45
                  && share([88, 100], [36, 62]) < 30);
-@@ -583,21 +613,30 @@ mod tests {
+     euro.then_some([(x0 + left) as f32, (x0 + left + w) as f32])
+@@ -577,27 +613,41 @@ mod tests {
+     fn a_euro_sign_read_as_another_one_is_put_right() {
+         const EURO: [&str; 12] =
+             ["....#####.", "..###...##", ".##.......", ".##.......", "########..", ".##.......", "########..", ".##.......", ".##.......", "..##......", "..###...##", "....#####."];
++        // In small print: grey between the two strokes.
++        const BLURRED: [&str; 12] =
++            ["....#####.", "..###...##", ".##.......", ".##.......", "########..", ".##+++++..", "########..", ".##.......", ".##.......", "..##......", "..###...##", "....#####."];
+         const POUND: [&str; 12] =
+             ["....#####.", "...##...##", "..##......", "..##......", "..##......", "########..", "..##......", "..##......", "..##......", ".##.......", ".##.....##", "##########"];
+         const CEE: [&str; 12] =
              ["....#####.", "..###...##", ".##.......", ".##.......", ".##.......", ".##.......", ".##.......", ".##.......", ".##.......", "..##......", "..###...##", "....#####."];
          const BIG_E: [&str; 12] =
              ["##########", "##########", "##........", "##........", "##........", "#######...", "#######...", "##........", "##........", "##........", "##########", "##########"];
@@ -118,9 +159,12 @@ index cbe442460..6108cfbf9 100644
              let mut left = 20;
              for glyph in glyphs {
                  for (y, x) in (0..24).flat_map(|y| (0..glyph[0].len() * 2).map(move |x| (y, x))) {
-                     if glyph[y / 2].as_bytes()[x / 2] == b'#' {
+-                    if glyph[y / 2].as_bytes()[x / 2] == b'#' {
 -                        pixels[((y + 15) * 200 + left + x) * 4..][..3].fill(20);
-+                        page[y + 15][left + x] = 20.0;
++                    match glyph[y / 2].as_bytes()[x / 2] {
++                        b'#' => page[y + 15][left + x] = 20.0,
++                        b'+' => page[y + 15][left + x] = 130.0,
++                        _ => {}
                      }
                  }
                  left += glyph[0].len() * 2 + 4;
@@ -138,7 +182,7 @@ index cbe442460..6108cfbf9 100644
          for (glyphs, read, right) in [
              (vec![EURO, ONE, ONE], "£11", "€11"),
              (vec![ONE, ONE, EURO], "11£", "11€"),
-@@ -616,10 +655,22 @@ mod tests {
+@@ -616,10 +666,26 @@ mod tests {
              (vec![EURO, CEE], "CC", "CC"),
              (vec![EURO], "C", "C"),
              (vec![EURO, ONE], "81", "81"),
@@ -161,6 +205,10 @@ index cbe442460..6108cfbf9 100644
 +                let lines = with_euro_signs(&image, vec![Line { words: vec![Word::new(read, rect, ID)] }]);
 +                assert_eq!(lines[0].words[0].text, right, "{read}, slanted by {slant}");
 +            }
++        }
++        for (glyph, read, right) in [(BLURRED, "1t", "1€"), (BLURRED, "1c", "1€"), (CEE, "1c", "1c")] {
++            let (image, rect) = draw(&[ONE, glyph]);
++            assert_eq!(with_euro_signs(&image, vec![Line { words: vec![Word::new(read, rect, ID)] }])[0].words[0].text, right);
          }
          // On its own, beside a number.
          let (image, rect) = draw(&[EURO]);
