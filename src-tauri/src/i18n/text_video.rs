@@ -556,6 +556,13 @@ pub fn video_zip_extract_failed(err: &dyn Display) -> String {
     }
 }
 
+pub fn video_tar_xz_extract_failed(err: &dyn Display) -> String {
+    match lang() {
+        Lang::Ko => format!("tar.xz 해제 실패 — 시스템의 tar 와 xz 가 필요합니다: {err}"),
+        Lang::En => format!("Failed to extract tar.xz — the system's tar and xz are required: {err}"),
+    }
+}
+
 pub fn video_managed_download_unsupported() -> &'static str {
     match lang() {
         Lang::Ko => "이 플랫폼은 앱 내 다운로드를 지원하지 않습니다 — 패키지 관리자(brew/apt 등)로 ffmpeg를 설치하세요",

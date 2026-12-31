@@ -426,6 +426,16 @@ const scenarios = {
         );
       }
     }
+    if (process.env.FILMVISOR_FFMPEG) {
+      // HDR 은 10비트로만 나간다. ARM Linux 가 받던 앞선 FFmpeg 는 x265 가 8비트뿐이라 여기서 막혔다.
+      await run("sequence.colorSettings", { workingSpace: "rec2100-pq" });
+      const hdr = await exportSecond("hdr.mp4", { format: "hevc" });
+      const { stderr } = spawnSync(process.env.FILMVISOR_FFMPEG, ["-hide_banner", "-i", hdr], { encoding: "utf8" });
+      const picture = stderr.split("\n").find((line) => line.includes(": Video: "));
+      say("hdr:", picture);
+      if (!/yuv420p10le.*smpte2084/.test(picture)) throw new Error(`the HDR export is not one: ${picture}`);
+      movies.push(hdr);
+    }
     await importIntoFilmvisor(movies); // 제 손으로 쓴 그림과 소리를 다시 읽지 못하면 이 컴퓨터의 코덱 연결이 고장난 것이다
     await sleep(2000);
     await screenshot("reimported");

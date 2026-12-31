@@ -67,7 +67,7 @@ buildNativeEditor({
       // 카메라 RAW · JPEG XL · OpenEXR · HEIF/AVIF(0007). craft-develop 에는 CC BY 데이터 표도 들어 있다. craft-develop-model 은
       // 보정 설정의 자료형뿐이라(푸는 코드 · 표 없음) 남는다 — 색 보정 화면의 craft-imaging 이 쓴다.
       // HEIC · AVIF · 카메라 RAW 사진은 0014 가 운영체제 디코더로 연다(vendor/os-still).
-      // OpenEXR 은 0018 · 0084 · 0085 가 vendor/exr 사본(filmvisor-exr)으로 무압축 · RLE · ZIPS · ZIP · PIZ · PXR24 읽기만 되살렸다. exr · craft-exr 는 다른 압축까지 한 덩어리라 계속 막는다.
+      // OpenEXR 은 0018 · 0084 · 0085 · 0087 이 vendor/exr 사본(filmvisor-exr)으로 무압축 · RLE · ZIPS · ZIP · PIZ · PXR24 읽기만 되살렸다. exr · craft-exr 는 다른 압축까지 한 덩어리라 계속 막는다.
       what: "image formats patch 0007 leaves out",
       crates: /^(craft-raw|craft-crw|craft-develop|craft-jxl|jxl-.*|zune-jpegxl|exr|craft-exr|filmcraft-dng)$/,
       features: { "craft-image-codecs": ["heif", "avif-decode", "avif-encode", "craft-video", "exr", "jxl", "jxl-encode"] },
@@ -107,7 +107,7 @@ buildNativeEditor({
         "encoder, no MPEG-TS, JPEG XL, HEIF / AVIF or camera raw decoders, no OpenEXR B44, DWA or HTJ2K compression",
         "and no OpenEXR writer. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM, Motion JPEG, Filmvisor's own intermediate format",
         "(10 / 12-bit JPEG pictures, ITU-T T.81, with lossless alpha), and for decoding only MPEG-1/2 video, AC-3 and OpenEXR",
-        "(uncompressed, RLE, ZIPS, ZIP, PIZ, PXR24).",
+        "(uncompressed, RLE, ZIPS, ZIP, PIZ, PXR24, and deep pixels of them).",
         "HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and",
         "ImageIO; on Linux only the preview a camera saved inside a raw file is opened).",
         "HEIC and AVIF photos the system can't open, and OpenEXR files with other compressions, are read by the user's own",

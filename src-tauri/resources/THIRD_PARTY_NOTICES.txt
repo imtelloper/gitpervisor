@@ -61133,13 +61133,44 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/export/src/job.rs
       crates/export/src/registry.rs
       crates/export/src/settings.rs
+  0087-openexr-deep-colours-and-other-compressions.patch — openexr deep colours and other compressions.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/image_sequence_tests.rs
+      crates/media/Cargo.toml
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/colour.rs
+      crates/media/src/still/exr/deep.rs
+      crates/media/src/still/exr/packed.rs
+      crates/media/src/still/exr/samples/b44-chroma-zip.exr
+      crates/media/src/still/exr/samples/b44-chroma.exr
+      crates/media/src/still/exr/samples/deep-flat.exr
+      crates/media/src/still/exr/samples/deep-tiles-flat.exr
+      crates/media/src/still/exr/samples/deep-tiles.exr
+      crates/media/src/still/exr/samples/deep.exr
+      crates/media/src/still/exr/samples/dwaa-layers-zip.exr
+      crates/media/src/still/exr/samples/dwaa-layers.exr
+      crates/media/src/still/exr/samples/dwab-tiles-zip.exr
+      crates/media/src/still/exr/samples/dwab-tiles.exr
+      crates/media/src/still/exr/samples/htj2k-zip.exr
+      crates/media/src/still/exr/samples/htj2k.exr
+      crates/media/src/still/exr/tests.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      vendor/exr/Cargo.toml
+      vendor/exr/src/block/chunk.rs
+      vendor/exr/src/block/mod.rs
+      vendor/exr/src/compression/mod.rs
+      vendor/exr/src/compression/piz/mod.rs
+      vendor/exr/src/compression/rle.rs
+      vendor/exr/src/io.rs
+      vendor/exr/src/meta/attribute.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
 encoder, no MPEG-TS, JPEG XL, HEIF / AVIF or camera raw decoders, no OpenEXR B44, DWA or HTJ2K compression
 and no OpenEXR writer. Compiled in: MP3, FLAC, Vorbis, ALAC, PCM, Motion JPEG, Filmvisor's own intermediate format
 (10 / 12-bit JPEG pictures, ITU-T T.81, with lossless alpha), and for decoding only MPEG-1/2 video, AC-3 and OpenEXR
-(uncompressed, RLE, ZIPS, ZIP, PIZ, PXR24).
+(uncompressed, RLE, ZIPS, ZIP, PIZ, PXR24, and deep pixels of them).
 HEIC, AVIF and camera raw photos are opened by the operating system's own decoders (Windows Imaging Component and
 ImageIO; on Linux only the preview a camera saved inside a raw file is opened).
 HEIC and AVIF photos the system can't open, and OpenEXR files with other compressions, are read by the user's own
