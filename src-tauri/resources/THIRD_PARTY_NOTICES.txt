@@ -61182,6 +61182,19 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       vendor/exr/src/block/mod.rs
       vendor/exr/src/compression/mod.rs
       vendor/exr/src/compression/zstd.rs
+  0089-openexr-codestreams-of-more-channels.patch — openexr codestreams of more channels.
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/engine/src/image_sequence_tests.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/components.rs
+      crates/media/src/still/exr/packed.rs
+      crates/media/src/still/exr/samples/htj2k-channels-zip.exr
+      crates/media/src/still/exr/samples/htj2k-channels.exr
+      crates/media/src/still/exr/samples/lj2k-channels-zip.exr
+      crates/media/src/still/exr/samples/lj2k-channels.exr
+      crates/media/src/still/exr/tests.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/i18n/ko.tsv
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
