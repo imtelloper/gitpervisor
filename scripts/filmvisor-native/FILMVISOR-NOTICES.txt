@@ -1406,6 +1406,24 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       vendor/exr/src/compression/rle.rs
       vendor/exr/src/io.rs
       vendor/exr/src/meta/attribute.rs
+  0088-openexr-zstd-lj2k-and-volumes-through-each-other.patch — openexr zstd lj2k and volumes through each other.
+      Cargo.lock
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/deep.rs
+      crates/media/src/still/exr/packed.rs
+      crates/media/src/still/exr/samples/deep-tiles-flat.exr
+      crates/media/src/still/exr/samples/deep-volumes-flat.exr
+      crates/media/src/still/exr/samples/deep-volumes.exr
+      crates/media/src/still/exr/samples/lj2k-zip.exr
+      crates/media/src/still/exr/samples/lj2k.exr
+      crates/media/src/still/exr/samples/zstd-tiles.exr
+      crates/media/src/still/exr/samples/zstd.exr
+      crates/media/src/still/exr/tests.rs
+      vendor/exr/Cargo.toml
+      vendor/exr/src/block/mod.rs
+      vendor/exr/src/compression/mod.rs
+      vendor/exr/src/compression/zstd.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3

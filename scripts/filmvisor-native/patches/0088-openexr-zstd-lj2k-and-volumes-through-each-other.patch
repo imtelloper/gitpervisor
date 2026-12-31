@@ -1,0 +1,1299 @@
+Filmvisor patch 0088 — openexr zstd lj2k and volumes through each other.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+The two compressions that came with OpenEXR 3.5 open. ZSTD, flat or deep,
+is read here: the zstd frame by ruzstd, which the application had already
+for its fonts, and the order of bytes and the differences by the copy of
+exr. LJ2K goes the way of HTJ2K: the user's FFmpeg decodes the JPEG 2000
+codestream, and the curve that the file states for its numbers, which
+FFmpeg passes over, is applied here. Files of OpenEXR 3.5.0 and 3.5.1,
+which didn't state it, are refused.
+
+Deep samples with a ZBack that overlap or go through one another add up
+their densities and their light, as "Interpreting OpenEXR Deep Pixels" has
+it. They were put one behind the other by where they begin.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index bd8b22f..0128b9b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4578,6 +4578,7 @@ name = "filmvisor-exr"
+ version = "0.1.0"
+ dependencies = [
+  "flate2",
++ "ruzstd",
+  "smallvec",
+ ]
+ 
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index ce9ad0c..0eb76d3 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -1315,14 +1315,14 @@ fn a_makers_own_picture_leaves_its_sound() {
+ }
+ 
+ /// What OpenEXR files of other compressions lose, FFmpeg decodes, and they show what the format's own library makes of them (the
+-/// files beside them are its), above 1 as well: chroma, more layers than one, tiles and HTJ2K, as a still and in a sequence.
++/// files beside them are its), above 1 as well: chroma, more layers than one, tiles, HTJ2K and LJ2K, as a still and in a sequence.
+ #[test]
+ fn exrs_in_other_compressions_are_read_by_ffmpeg() {
+     let Some(rig) = Rig::new("ffmpeg-exr") else { return };
+     filmcraft_media::still::exr::set_reader(Some(exr_reader(Arc::new(Bridge::new(rig.ffmpeg.clone(), rig.cache())))));
+     let samples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/src/still/exr/samples");
+-    // how far apart they may be: the library and FFmpeg round DWA's cosines each its way
+-    for (name, most) in [("b44-chroma", 0.0), ("dwaa-layers", 0.004), ("dwab-tiles", 0.004), ("htj2k", 0.0)] {
++    // how far apart they may be: the library and FFmpeg round DWA's cosines and LJ2K's waves each its way
++    for (name, most) in [("b44-chroma", 0.0), ("dwaa-layers", 0.004), ("dwab-tiles", 0.004), ("htj2k", 0.0), ("lj2k", 0.01)] {
+         let of = |file: String, as_: &str| {
+             let path = rig.dir.join(as_).to_string_lossy().into_owned();
+             std::fs::copy(samples.join(file), &path).unwrap();
+diff --git a/crates/media/src/still/exr.rs b/crates/media/src/still/exr.rs
+index 42ed171..f8ae7f0 100644
+--- a/crates/media/src/still/exr.rs
++++ b/crates/media/src/still/exr.rs
+@@ -1,6 +1,6 @@
+ //! OpenEXR stills (and the frames of EXR image sequences): scan-line and tiled parts, single- or
+ //! multi-part files, half, float or uint channels, stored uncompressed or with one of the
+-//! compressions `filmvisor-exr` reads (RLE, ZIPS, ZIP, PIZ and PXR24). What another compression loses something in is decoded
++//! compressions `filmvisor-exr` reads (RLE, ZIPS, ZIP, PIZ, PXR24 and ZSTD). What another compression loses something in is decoded
+ //! by the user's FFmpeg ([`Reader`], see [`packed`]), or the file is refused by the compression's name ([`NO_COMPRESSION`]).
+ //!
+ //! What FilmCraft shows, and how, is decided here:
+@@ -87,7 +87,8 @@ fn reader() -> Option<Arc<Reader>> {
+ pub(super) fn takes_a_reader(head: &[u8]) -> bool {
+     let tag = b"compression\0compression\0\x01\0\0\0";
+     let code = || head.windows(tag.len() + 1).find(|w| w.starts_with(tag))?.last();
+-    sniff(head) && code().is_some_and(|code| *code > 5) && reader().is_some()
++    // from B44 on, but for ZSTD
++    sniff(head) && code().is_some_and(|code| *code > 5 && *code != 13) && reader().is_some()
+ }
+ 
+ /// The colour of EXR frames: scene-linear light, Rec.709 primaries.
+diff --git a/crates/media/src/still/exr/deep.rs b/crates/media/src/still/exr/deep.rs
+index 9805d66..085c33c 100644
+--- a/crates/media/src/still/exr/deep.rs
++++ b/crates/media/src/still/exr/deep.rs
+@@ -4,17 +4,34 @@ use filmvisor_exr::block::UncompressedDeepBlock;
+ 
+ use super::{SampleType, Vec2, finite};
+ 
++/// What is met on the way into a pixel, in this order where they are at one depth.
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++enum Met {
++    /// The far end of a volume.
++    End,
++    /// A sample without thickness, or one that nothing is seen through.
++    Surface,
++    /// The near end of a volume.
++    Start,
++}
++
+ /// The samples of `block` as an [`UncompressedBlock`] would hold one for each pixel, of floats, of the `shown` channels alone: what is
+ /// seen from the front, each sample over those behind it. Colours are premultiplied, and without an A everything is opaque.
+-// ponytail: volumes that overlap (ZBack behind the next sample's Z) go by where they begin; OpenEXR's own library cuts them where they
+-// meet first, for when smoke through smoke looks wrong
++///
++/// A sample from Z to ZBack is a volume that is as dense and as bright all the way. Where several are in the same place, their
++/// densities add up, and so does their light: ["Interpreting OpenEXR Deep Pixels"](https://openexr.com/en/latest/InterpretingDeepPixels.html)
++/// has this for two of the same extent.
++// ponytail: a pixel's densities are kept as one sum, which goes wrong where one volume is a billion times thinner than another it
++// lies in; sum up those of the volumes there anew at each step if such files turn up
+ pub(super) fn flatten(channels: &[filmvisor_exr::meta::attribute::ChannelDescription], shown: &[usize], block: &UncompressedDeepBlock) -> Vec<u8> {
+     let named = |name: &str| channels.iter().position(|c| c.name.as_slice() == name.as_bytes());
+-    let (alpha, depths) = (named("A"), [named("Z"), named("ZBack")]);
++    let (alpha, front, back) = (named("A"), named("Z"), named("ZBack"));
+     let Vec2(width, height) = block.index.pixel_size;
+     let mut flat = Vec::with_capacity(width * height * shown.len() * 4);
+     let mut rest = &block.data[..];
+-    let (mut order, mut pixels) = (Vec::new(), vec![0f32; shown.len() * width]);
++    let (mut met, mut pixels) = (Vec::new(), vec![0f64; shown.len() * width]);
++    // of the volumes there, for each unit of depth: the light of each shown channel, and the density
++    let (mut light, mut density) = (vec![0f64; shown.len()], 0f64);
+     for ends in block.ends.chunks_exact(width) {
+         let count = ends[width - 1] as usize;
+         // every sample of the line of one channel, then of the next
+@@ -34,27 +51,68 @@ pub(super) fn flatten(channels: &[filmvisor_exr::meta::attribute::ChannelDescrip
+                 SampleType::U32 => u32::from_le_bytes([at(4)[0], at(4)[1], at(4)[2], at(4)[3]]) as f32,
+             }
+         };
++        let opacity = |n: usize| alpha.map_or(1.0, |k| f64::from(finite(value(k, n)).clamp(0.0, 1.0)));
++        let extent = |n: usize| {
++            let near = front.map_or(0.0, |k| value(k, n));
++            (near, back.map_or(near, |k| value(k, n)))
++        };
+         pixels.fill(0.0);
+         let mut start = 0;
+         for (x, end) in ends.iter().enumerate() {
+-            order.clear();
+-            order.extend(start..*end as usize);
+-            for k in depths.into_iter().rev().flatten() {
+-                order.sort_by(|a, b| value(k, *a).total_cmp(&value(k, *b)));
++            met.clear();
++            for n in start..*end as usize {
++                let (near, far) = extent(n);
++                let thick = f64::from(far) - f64::from(near);
++                if thick.is_finite() && thick > 0.0 && opacity(n) < 1.0 {
++                    met.extend([(near, Met::Start, n), (far, Met::End, n)]);
++                } else {
++                    met.push((near, Met::Surface, n));
++                }
+             }
+-            let mut clear = 1.0;
+-            for n in &order {
+-                for (i, k) in shown.iter().enumerate() {
+-                    pixels[i * width + x] += finite(value(*k, *n)) * clear;
++            met.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
++
++            let (mut clear, mut volumes, mut depth) = (1f64, 0, 0f32);
++            for (at, what, n) in &met {
++                if volumes > 0 && *at > depth {
++                    let way = f64::from(*at) - f64::from(depth);
++                    let dimmed = (-density * way).exp_m1();
++                    // of the light on the way, what the rest of it lets through
++                    let seen = if density * way > 0.0 { -dimmed / density } else { way };
++                    for (i, light) in light.iter().enumerate() {
++                        pixels[i * width + x] += light * seen * clear;
++                    }
++                    clear *= 1.0 + dimmed;
++                }
++                depth = *at;
++                if *what == Met::Surface {
++                    for (i, k) in shown.iter().enumerate() {
++                        pixels[i * width + x] += f64::from(finite(value(*k, *n))) * clear;
++                    }
++                    clear *= 1.0 - opacity(*n);
++                } else {
++                    let (near, far) = extent(*n);
++                    let part = (if *what == Met::Start { 1.0 } else { -1.0 }) / (f64::from(far) - f64::from(near));
++                    let (opaque, whole) = (opacity(*n), -(-opacity(*n)).ln_1p());
++                    for (light, k) in light.iter_mut().zip(shown) {
++                        // before it dims itself
++                        *light += f64::from(finite(value(*k, *n))) * if opaque > 0.0 { whole / opaque } else { 1.0 } * part;
++                    }
++                    density += whole * part;
++                    if *what == Met::Start { volumes += 1 } else { volumes -= 1 }
++                    if volumes == 0 {
++                        light.fill(0.0);
++                        density = 0.0;
++                    }
+                 }
+-                clear *= 1.0 - alpha.map_or(1.0, |k| finite(value(k, *n)).clamp(0.0, 1.0));
+                 if clear <= 0.0 {
+                     break;
+                 }
+             }
++            light.fill(0.0);
++            density = 0.0;
+             start = *end as usize;
+         }
+-        flat.extend(pixels.iter().flat_map(|v| v.to_le_bytes()));
++        flat.extend(pixels.iter().flat_map(|v| (*v as f32).to_le_bytes()));
+     }
+     flat
+ }
+diff --git a/crates/media/src/still/exr/packed.rs b/crates/media/src/still/exr/packed.rs
+index c74ded9..b601099 100644
+--- a/crates/media/src/still/exr/packed.rs
++++ b/crates/media/src/still/exr/packed.rs
+@@ -1,9 +1,9 @@
+-//! Blocks of B44, B44A, DWAA, DWAB, HTJ2K256 and HTJ2K32, brought into the form that the other compressions' blocks have.
++//! Blocks of B44, B44A, DWAA, DWAB, HTJ2K256, HTJ2K32 and LJ2K, brought into the form that the other compressions' blocks have.
+ //!
+ //! What such a block holds without loss is taken from it here: channels stored as they are, or packed with zlib, run lengths or
+ //! Huffman codes. What isn't, squares of 4 x 4 or of 8 x 8 samples and JPEG 2000 codestreams, is decoded by the user's FFmpeg
+ //! ([`Reader`]), wrapped so that it reads them rightly: of the file itself it takes a picture of several layers, of tiles, with
+-//! other channels beside the colours, of luminance or in HTJ2K for another one, or for none (8.0 to 9.1).
++//! other channels beside the colours, of luminance, in HTJ2K or in LJ2K for another one, or for none (8.0 to 9.1).
+ 
+ use std::io::Write;
+ 
+@@ -44,7 +44,17 @@ enum Lossy {
+     /// Squares of 8 x 8 pixels of DWA: the numbers of each, of one channel and then the next, and apart from them, by channel, its
+     /// first; and whether some are more than halves hold (see [`without_curve`]).
+     Eights(Vec<u16>, [Vec<u16>; 3], bool),
+-    Codestream(Vec<u8>),
++    Codestream(Codestream),
++}
++
++/// A JPEG 2000 codestream of samples of 16 bits, and what its head says that FFmpeg passes over.
++struct Codestream {
++    bytes: Vec<u8>,
++    /// Of its picture, which may be larger than the block.
++    size: Vec2<usize>,
++    /// By component, the points of the curve that its numbers go through, evenly spread over all there are of them; none if they are
++    /// what they say.
++    curves: Vec<Vec<f32>>,
+ }
+ 
+ /// That a channel has no more numbers in a square of DWA.
+@@ -58,7 +68,9 @@ pub(super) fn unpack(header: &Header, shown: &[usize], blocks: &[Packed]) -> Opt
+         _ if bytes.len() == header.channels.byte_size(*area) => Some((stored(channels, shown, bytes, *area)?, Lossy::Nothing)),
+         Compression::B44 | Compression::B44A => fours(channels, shown, bytes, *area),
+         Compression::DWAA | Compression::DWAB => eights(channels, shown, bytes, *area),
+-        Compression::HTJ2K256 | Compression::HTJ2K32 => codestream(channels, shown, bytes),
++        Compression::HTJ2K256 | Compression::HTJ2K32 => codestream(channels, shown, bytes, *area, b"HT"),
++        // "HT" had it in the first two weeks (3.5.0 and 3.5.1), when the curve wasn't in the file
++        Compression::LJ2K => codestream(channels, shown, bytes, *area, b"HL"),
+         _ => None,
+     };
+     let taken: Vec<_> = if header.max_block_byte_size() > MAX_BLOCK_BYTES_AT_ONCE {
+@@ -67,8 +79,7 @@ pub(super) fn unpack(header: &Header, shown: &[usize], blocks: &[Packed]) -> Opt
+         blocks.par_iter().map(take).collect::<Option<_>>()?
+     };
+     let (planes, lossy): (Vec<_>, Vec<_>) = taken.into_iter().unzip();
+-    let sizes: Vec<_> = blocks.iter().map(|(_, area)| area.size).collect();
+-    let decoded = Decoded::of(&lossy, &sizes)?;
++    let decoded = Decoded::of(&lossy)?;
+     let whole = |(n, planes): (usize, Vec<Plane>)| {
+         let area = blocks[n].1;
+         let samples = |(plane, k): (Plane, &usize)| match plane {
+@@ -350,13 +361,13 @@ fn eights(channels: &[ChannelDescription], shown: &[usize], bytes: &[u8], area:
+     Some((shown.iter().map(plane).collect::<Option<_>>()?, lossy))
+ }
+ 
+-/// Take a block of HTJ2K apart: which channel each component of its codestream is, and that.
+-fn codestream(channels: &[ChannelDescription], shown: &[usize], bytes: &[u8]) -> Option<(Vec<Plane>, Lossy)> {
++/// Take a block of HTJ2K or LJ2K, which starts with `name`, apart: which channel each component of its codestream is, and that.
++fn codestream(channels: &[ChannelDescription], shown: &[usize], bytes: &[u8], area: IntegerBounds, name: &[u8]) -> Option<(Vec<Plane>, Lossy)> {
+     // more of them or other ones, FFmpeg doesn't read
+     if channels.len() > 4 || channels.iter().any(|c| c.sample_type != SampleType::F16 || c.sampling != Vec2(1, 1)) {
+         return None;
+     }
+-    let (size, rest) = bytes.strip_prefix(b"HT")?.split_first_chunk()?;
++    let (size, rest) = bytes.strip_prefix(name)?.split_first_chunk()?;
+     let (head, codestream) = rest.split_at_checked(usize::try_from(u32::from_be_bytes(*size)).ok()?)?;
+     let (count, order) = head.split_first_chunk()?;
+     let order: Vec<_> = order.as_chunks().0.iter().map(|b| usize::from(u16::from_be_bytes(*b))).collect();
+@@ -364,35 +375,84 @@ fn codestream(channels: &[ChannelDescription], shown: &[usize], bytes: &[u8]) ->
+         return None;
+     }
+     let plane = |k: &usize| Some(Plane::There(Place::Component(order[..channels.len().min(order.len())].iter().position(|n| n == k)?), as_half));
+-    Some((shown.iter().map(plane).collect::<Option<_>>()?, Lossy::Codestream(codestream.to_vec())))
++    let codestream = Codestream::of(codestream, channels.len())?;
++    // LJ2K repeats the last pixels, fewer than 32, to make a length that its waves fit in
++    let holds = |all: usize, of_block: usize| (of_block..of_block + 32).contains(&all);
++    let whole = holds(codestream.size.0, area.size.0) && holds(codestream.size.1, area.size.1);
++    whole.then_some((shown.iter().map(plane).collect::<Option<_>>()?, Lossy::Codestream(codestream)))
++}
++
++impl Codestream {
++    /// Read the head of a codestream of `components`: segments of a mark, a length and that many bytes.
++    fn of(bytes: &[u8], components: usize) -> Option<Self> {
++        let mut rest = bytes.strip_prefix(&[0xff, 0x4f])?;
++        let (mut size, mut curves) = (None, vec![Vec::new(); components]);
++        loop {
++            let mark = u16::from_be_bytes(*rest.split_off(..2)?.first_chunk()?);
++            // the first tile
++            if mark == 0xff90 {
++                return Some(Self { bytes: bytes.to_vec(), size: size?, curves });
++            }
++            let length = usize::from(u16::from_be_bytes(*rest.first_chunk()?));
++            let segment = rest.split_off(..length)?.get(2..)?;
++            if mark == 0xff51 {
++                let [across, down, 0, 0] = *segment.get(2..18)?.as_chunks().0.iter().map(|b| u32::from_be_bytes(*b)).collect::<Vec<_>>() else { return None };
++                size = Some(Vec2(usize::try_from(across).ok()?, usize::try_from(down).ok()?));
++            }
++            // which numbers of 16 bits those of a component stand for
++            if mark == 0xff76 {
++                let [a, b, 0x8f, kind] = *segment.first_chunk()? else { return None };
++                let curve = match kind {
++                    3 => Vec::new(),
++                    4 => {
++                        // how many points there are, less one, from the least number to the greatest, and that they have 16 bits
++                        let [c, d, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 16] = *segment[4..].first_chunk()? else { return None };
++                        let points = segment[15..].as_chunks().0.iter().map(|b| f32::from(u16::from_be_bytes(*b)) * (65536.0 / 65535.0));
++                        Some(points.collect::<Vec<_>>()).filter(|p| p.len() > 1 && p.len() - 1 == usize::from(u16::from_be_bytes([c, d])))?
++                    }
++                    _ => return None,
++                };
++                let of = usize::from(u16::from_be_bytes([a, b]));
++                curves.iter_mut().enumerate().filter(|(k, _)| of == *k || of == 0xffff).for_each(|(_, own)| own.clone_from(&curve));
++            }
++        }
++    }
++}
++
++/// `v` along the curve of these `points`.
++fn along(points: &[f32], v: u16) -> u16 {
++    let at = f32::from(v) / 65536.0 * (points.len() - 1) as f32;
++    let (a, b) = (points[at as usize], points[at as usize + 1]);
++    (a + (b - a) * at.fract()).round() as u16
+ }
+ 
+ /// What FFmpeg made of the blocks.
+-enum Decoded {
++enum Decoded<'a> {
+     Nothing,
+     /// A picture of a G, a B, an R and an A of halves or floats, `width` pixels in a line of each: the squares of a block side by side.
+     Squares { samples: Vec<u8>, floats: bool, edge: usize, width: usize, height: usize },
+-    /// A picture for each block, which starts there, of so many numbers for each pixel.
+-    Pictures { samples: Vec<u8>, starts: Vec<usize>, components: usize },
++    /// A picture for each block of a codestream, which starts there, of so many numbers for each pixel.
++    Pictures { samples: Vec<u8>, of: Vec<Option<(usize, &'a Codestream)>>, components: usize },
+ }
+ 
+-impl Decoded {
+-    /// `sizes` are the blocks' in pixels.
+-    fn of(lossy: &[Lossy], sizes: &[Vec2<usize>]) -> Option<Self> {
++impl<'a> Decoded<'a> {
++    fn of(lossy: &'a [Lossy]) -> Option<Self> {
+         if lossy.iter().all(|l| matches!(l, Lossy::Nothing)) {
+             return Some(Self::Nothing);
+         }
+         let reader = reader()?;
+         if lossy.iter().any(|l| matches!(l, Lossy::Codestream(_))) {
+-            let codestreams = lossy.iter().flat_map(|l| if let Lossy::Codestream(bytes) = l { &bytes[..] } else { &[] }).copied().collect::<Vec<_>>();
++            let codestreams = lossy.iter().flat_map(|l| if let Lossy::Codestream(own) = l { &own.bytes[..] } else { &[] }).copied().collect::<Vec<_>>();
+             let (format, samples) = reader("j2k_pipe", &codestreams)?;
+             let components = ["gray16le", "ya16le", "rgb48le", "rgba64le"].iter().position(|f| *f == format)? + 1;
+-            let mut starts = vec![0];
+-            for (l, size) in lossy.iter().zip(sizes) {
+-                let bytes = if matches!(l, Lossy::Nothing) { 0 } else { size.area() * components * 2 };
+-                starts.push(starts.last()? + bytes);
+-            }
+-            return (starts.last() == Some(&samples.len())).then_some(Self::Pictures { samples, starts, components });
++            let mut end = 0;
++            let mut place = |own: &'a Codestream| {
++                let start = end;
++                end += own.size.area() * components * 2;
++                (start, own)
++            };
++            let of = lossy.iter().map(|l| if let Lossy::Codestream(own) = l { Some(place(own)) } else { None }).collect();
++            return (end == samples.len()).then_some(Self::Pictures { samples, of, components });
+         }
+ 
+         // tiles of one line of squares, as wide as the most squares take
+@@ -414,11 +474,17 @@ impl Decoded {
+     /// What is at `place` of block `block`, of `size` samples.
+     fn values(&self, block: usize, place: Place, Vec2(width, height): Vec2<usize>) -> Option<Vec<f32>> {
+         match (self, place) {
+-            (Self::Pictures { samples, starts, components }, Place::Component(k)) => {
+-                let numbers = samples.get(starts[block]..starts[block + 1])?.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b));
++            (Self::Pictures { samples, of, components }, Place::Component(k)) => {
++                let (start, own) = of[block]?;
+                 // halves in the order of their values, numbered from 0
+                 let half = |v: u16| if v & 0x8000 == 0 { v ^ 0xffff } else { v ^ 0x8000 };
+-                Some(numbers.skip(k).step_by(*components).map(|v| f16::from_bits(half(v)).to_f32()).collect())
++                let (numbers, curve) = (samples.get(start..)?.as_chunks::<2>().0, own.curves.get(k)?);
++                let mut values = Vec::with_capacity(width * height);
++                for line in numbers.chunks(own.size.0 * components).take(height) {
++                    let line = line.iter().skip(k).step_by(*components).take(width).map(|b| u16::from_le_bytes(*b));
++                    values.extend(line.map(|v| f16::from_bits(half(if curve.is_empty() { v } else { along(curve, v) })).to_f32()));
++                }
++                Some(values)
+             }
+             (Self::Squares { samples, floats, edge, width: line, height: lines }, Place::Squares { plane, first }) => {
+                 let (across, of_line, size) = (width.div_ceil(*edge), line / edge, if *floats { 4 } else { 2 });
+diff --git a/crates/media/src/still/exr/samples/deep-tiles-flat.exr b/crates/media/src/still/exr/samples/deep-tiles-flat.exr
+index 0cc03e905bc0045aad3ff81e289e71a1c5f5d35e..12566366460fa5210293d357cefe3c5303d8a7c2 100644
+GIT binary patch
+delta 1529
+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
+
+delta 1415
+zcmV;21$g?}4(ScBbOC>H1pokeUQJaCOjBnR{>!tNmh!a4O(+7&RIn~ModbI>I42QB
+zGL6VwsO+U%jCHSo%jBS$kiDoeo9-ngbAVBUObx#1y&!WB$ta=(c}PVkMc!>A<<;&#
+z_ZGL_^v{3#oyT{+bJ`N4&Zrv?a7%!`oYEO@v&N#f%Ucu78nb^UbO_+g7DSSozWRU=
+zfbZW{SqU-frhO7`UC2OWUujh~fI)w1o8B-Q6yHAW6W58J08-~iUzjyKQ<5)rsx1$n
+z<r#)A&uvUb%;ja56QZ)(0vZ0~4zuR=(uEzrZbIZ%Vs)0@V9@i7SrazM@J&g2Lu?l!
+z|2%VaPoS+TTQPq|$m6*@)0o^F`Nt|m5^u@vU9smjFK=e})&z$PfM)<Ia%wUG)Ryxb
+zk@1x8XP>Z~h*W2V4*)QHcZ^fY@N#>`g`z_20bp56ehB~}dP7w<&rJI$``2DW8{p&5
+zzkL^@GcKS)CwE}o6M1-ARkxP{O!*Fm^+ljBdRtWhM%{n8&BGx8ev`o?JIesNW7HM^
+zjTw=We8m_*QQ^y1AI$@p{{UHG93ck|${YaKQ&iSZ4*~d37<KLOlYWGZDUfk{JRx1N
+z=xtG}EmheDJt3_L$g5)^9i$O+y!j&`I^)F+7Ij@3fLRkVOo-1k)^1ET=&Q0P{EfOm
+z8!EHz3c!EyU5H?1hs+`4nTnh<Tc&)SQUJSLWpzs`a!%wC(iz7y`wu^wm(Yrx1=_q^
+znKeV9bDng?${eFXp+gh?bDlIM0R)VH`JvxrWAcsFR#n3qWc=dqPATrt%@q-SHJM&6
+z<lY_Qkafo(>w2wQVo{F<6%=1u&+r(}@Zkf8_gjC|(LIA<*iUcduH)EMUxdn9lUbK$
+zQA?cz;XFgg;<gw5LgpdEk-ZP*FKgkM_rH$mM*Uy<jp6f42Er?H`jxm1IPoc8fHB40
+zMYh1}Da8eHdwMO-6X4I4Dl5S0tr2}PM{&V{gH1^Zt;htRHhpm$fY0>8j=``6_q<##
+zuYiB?H4TW|SdGf*jJf6a7EJp9j0O#bBFFInybpv=`ptOvMtaWx96T@-sxty`EKdFG
+ztKKs?6^rgl+yJ|eDf=yI%!ZR#awokux~E<{8U(;{!6QZ;P7Y&kFMT}s=8Ao#9Lq`E
+z+fLCuU@QwBVW};i_(<G)jv{idRBlV9we)|@Y+ag(-ngA*opFeel(Ib0W`)mLF1n{>
+z86wh^&)rF*_LzbqrY&djY|v5<ikbJ`kD@ozf*#hi{xU}GD-{uqqF#%cvZ`4wp%rg5
+zvw&PXRGv#QF0NCEp@@)!BCGsqMbV}w%_Qo=$?f#?u)=5eF~O$DhKo-T<YelNnvH+C
+zw4R=x9x<E5Mg1{G^r1b>A}kQ?(=4EllDKJo%rc93ypC5E6<&S?J*W+ribWsV3H7Si
+zQgx{A7~`Zq7(@BM<`LGk={yUTT;zRvtHA%iUW6VnJDpUWx7$+{xd}|EmuX-w%M}$O
+zBI@ahq0izrvAXE@e?;OIb=rDb?1+Cg<smZ>F*U47<;r#<qEWD1OJXYK=Z@?ZXV<Sp
+zWHgiIetJWwEX3HT=f?Ah=;#t|uN1h@YB;&{TCD#3-<ZFi=0=2Qv#KTTix~|4Z0$Ad
+z2sb1Ze{Z<u&CxyEE0H_L(wMrHH$AFwHJK9kYrmiZ?eRFD*MAnYpy)f_3H5)dPjnA%
+zZ@m_o;TBbH7k38)mGsS+L!7HARZxc_bO#|`nN?j>C~A0R-E2&GE>16aMB-NVqmt{c
+z((i?5gT@r)x&6wwevmoPqJIvezVt0~9NC+4y|`d746Se8^JJs(^B+oFZA+r=Q++8C
+VJdArI#!ULLrjQZ2?O)}Cf9%V#xZ3~#
+
+diff --git a/crates/media/src/still/exr/samples/deep-volumes-flat.exr b/crates/media/src/still/exr/samples/deep-volumes-flat.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e4c6224a0104b6538f791aa1d2c9370e215b7fc
+GIT binary patch
+literal 1870
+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
+KhP|>=BYy*=CnK-`
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/deep-volumes.exr b/crates/media/src/still/exr/samples/deep-volumes.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..4eb5cb99ebb452cefecd43254dfcb99bf9de8112
+GIT binary patch
+literal 5018
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/lj2k-zip.exr b/crates/media/src/still/exr/samples/lj2k-zip.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..65344212b5b01c0c37c4c5853b212f0de353e70d
+GIT binary patch
+literal 8069
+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
+zR{M1uhYI>FH#a2{3%0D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
+Mn6vEp<|Bmv0H-HMAOHXW
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/lj2k.exr b/crates/media/src/still/exr/samples/lj2k.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd4450a9d952c8d908cd6661670f5a0eaa52904c
+GIT binary patch
+literal 9787
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/zstd-tiles.exr b/crates/media/src/still/exr/samples/zstd-tiles.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..4516cc28e0bc2a31dac1de4e727dc138300af790
+GIT binary patch
+literal 2098
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/samples/zstd.exr b/crates/media/src/still/exr/samples/zstd.exr
+new file mode 100644
+index 0000000000000000000000000000000000000000..db50ff0d73b2730a023d1e116e18979c866fd079
+GIT binary patch
+literal 7468
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/crates/media/src/still/exr/tests.rs b/crates/media/src/still/exr/tests.rs
+index 1866677..616f8e7 100644
+--- a/crates/media/src/still/exr/tests.rs
++++ b/crates/media/src/still/exr/tests.rs
+@@ -208,18 +208,20 @@ fn rgba_half_every_compression_we_read() {
+     }
+ }
+ 
+-/// PIZ and PXR24 as OpenEXR's own library (3.5.5) writes them: scan lines and tiles, with a last block that isn't full, of
++/// PIZ, PXR24 and ZSTD as OpenEXR's own library (3.5.5) writes them: scan lines and tiles, with a last block that isn't full, of
+ /// half, uint and float channels; and a block of more values than PIZ's wavelets of 14 bits hold.
+ #[test]
+-fn piz_and_pxr24_of_openexr_itself() {
++fn piz_pxr24_and_zstd_of_openexr_itself() {
+     let step = |v: usize, by: usize| (v / by) as f32;
+     let mix = |x, y| [step(x, 4) / 8.0 + step(y, 4) / 64.0, step(x, 4) / 16.0 + step(y, 8), step(x, 8) + y as f32, ((x + y) % 4) as f32 / 4.0];
+     let ramp = |x, y| [[(1 + x + y * 512) as f32; 3].as_slice(), &[1.0]].concat().try_into().unwrap();
+-    let mixed: [(&[u8], &str); 4] = [
++    let mixed: [(&[u8], &str); 6] = [
+         (include_bytes!("samples/piz.exr"), "piz.exr"),
+         (include_bytes!("samples/piz-tiles.exr"), "piz-tiles.exr"),
+         (include_bytes!("samples/pxr24.exr"), "pxr24.exr"),
+         (include_bytes!("samples/pxr24-tiles.exr"), "pxr24-tiles.exr"),
++        (include_bytes!("samples/zstd.exr"), "zstd.exr"),
++        (include_bytes!("samples/zstd-tiles.exr"), "zstd-tiles.exr"),
+     ];
+     let shows = |(file, name): (&[u8], &str), (w, h): (usize, usize), want: &dyn Fn(usize, usize) -> [f32; 4]| {
+         let d = decode(name, file).unwrap();
+@@ -514,7 +516,7 @@ static READER_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+ fn blocks_that_did_not_shrink_take_no_reader() {
+     let _only = READER_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+     set_reader(None);
+-    for comp in 6..=11 {
++    for comp in 6..=13 {
+         for chans in [RGBA_HALF, &[("A", 2), ("B", 1), ("G", 0), ("R", 2), ("Z", 2)], &[("Y", 1)], &[("N.X", 2), ("R", 1)]] {
+             for (data, display) in [([0, 0, 6, 40], [0, 0, 6, 40]), ([10, 8, 16, 48], [8, 3, 15, 60]), ([-3, -9, 3, 31], [-1, -1, 9, 5])] {
+                 let (zip, other) = (exr_file(chans, data, display, 3, pattern), exr_file(chans, data, display, comp, pattern));
+@@ -535,18 +537,21 @@ fn blocks_that_did_not_shrink_take_no_reader() {
+ #[test]
+ fn damaged_blocks_of_other_compressions_are_no_panics() {
+     let _only = READER_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+-    let files: [(&str, &[u8]); 4] = [
++    let files: [(&str, &[u8]); 5] = [
+         ("b44", include_bytes!("samples/b44-chroma.exr")),
+         ("dwaa", include_bytes!("samples/dwaa-layers.exr")),
+         ("dwab", include_bytes!("samples/dwab-tiles.exr")),
+         ("htj2k", include_bytes!("samples/htj2k.exr")),
++        ("lj2k", include_bytes!("samples/lj2k.exr")),
+     ];
+     for (name, file) in files {
+         let Vec2(w, h) = Picture::find(name, file).unwrap().header().layer_size;
+         set_reader(Some(Arc::new(move |format, bytes| {
+             if format == "j2k_pipe" {
+-                // its last lines are stored as they are
+-                return Some(("rgba64le".into(), vec![0x80; w * 32 * 8]));
++                // each picture is as large as its head says, behind two marks, a length and two bytes more
++                let heads = bytes.windows(16).filter(|b| b.starts_with(&[0xff, 0x4f, 0xff, 0x51]));
++                let sizes = heads.map(|b| [8, 12].map(|at| u32::from_be_bytes(*b[at..].first_chunk().unwrap()) as usize));
++                return Some(("rgba64le".into(), vec![0x80; sizes.map(|[w, h]| w * h * 8).sum()]));
+             }
+             let made = Picture::find("made", bytes).expect("what it is given is a file");
+             let header = made.header();
+@@ -572,7 +577,7 @@ fn damaged_blocks_of_other_compressions_are_no_panics() {
+ fn other_compressions_are_refused_by_name() {
+     let _only = READER_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+     set_reader(None);
+-    let names = ["B44", "B44A", "DWAA", "DWAB", "HTJ2K256", "HTJ2K32", "LJ2K", "ZSTD"];
++    let names = ["B44", "B44A", "DWAA", "DWAB", "HTJ2K256", "HTJ2K32", "LJ2K"];
+     for (comp, compression) in (6..).zip(names) {
+         let mut f = exr_file(RGBA_HALF, [0, 0, 5, 0], [0, 0, 5, 0], comp, pattern);
+         // its one block shrank, by a byte
+@@ -590,13 +595,15 @@ fn other_compressions_are_refused_by_name() {
+     assert!(decode("u.exr", &unknown).is_err());
+ }
+ 
+-/// Deep pixels as OpenEXR's own library (3.5.5) writes them, scan lines with ZIPS and tiles with RLE, show what is seen from the front;
+-/// beside each is what another program made of the same samples.
++/// Deep pixels as OpenEXR's own library (3.5.5) writes them, scan lines with ZIPS or ZSTD and tiles with RLE, show what is seen from
++/// the front; beside each is what another program made of the same samples: of volumes that go through one another, by cutting them
++/// into thousands of slices.
+ #[test]
+ fn deep_pixels_show_what_is_seen_from_the_front() {
+-    let samples: [(&str, &[u8], &[u8]); 2] = [
++    let samples: [(&str, &[u8], &[u8]); 3] = [
+         ("deep", include_bytes!("samples/deep.exr"), include_bytes!("samples/deep-flat.exr")),
+         ("deep tiles", include_bytes!("samples/deep-tiles.exr"), include_bytes!("samples/deep-tiles-flat.exr")),
++        ("deep volumes", include_bytes!("samples/deep-volumes.exr"), include_bytes!("samples/deep-volumes-flat.exr")),
+     ];
+     for (name, file, flat) in samples {
+         let (got, want) = (decode(name, file).unwrap(), decode(name, flat).unwrap());
+diff --git a/vendor/exr/Cargo.toml b/vendor/exr/Cargo.toml
+index 72bba82..718a595 100644
+--- a/vendor/exr/Cargo.toml
++++ b/vendor/exr/Cargo.toml
+@@ -3,7 +3,7 @@
+ # its file: the OpenEXR project's notice and the exrs project's).
+ #
+ # A copy, because that crate has no features that leave a compression out. It reads headers and the
+-# blocks of these compressions: none, RLE, ZIPS, ZIP, PIZ and PXR24. Taken out: the code and the tables
++# blocks of these compressions: none, RLE, ZIPS, ZIP, PIZ, PXR24 and ZSTD. Taken out: the code and the tables
+ # of B44, B44A, DWAA and DWAB (only their names and lines per block are left, to refuse such a file by
+ # name), all writing, the image module and the block reader, and the attributes
+ # that don't lay out a picture. Dependencies: flate2 inflates instead of zune-inflate, the standard
+@@ -13,12 +13,13 @@
+ # the layer and can't overflow; a chunk that declares more bytes than the file holds no longer sets
+ # them all aside; RLE stops at the size it expects; PIZ reads as many bytes as its lengths say, not all
+ # of the block; the scratch buffer kept per thread stays small; a channel of a scan-line file may have
+-# one sample for several pixels; the blocks of deep parts are read, stored uncompressed or with RLE or ZIPS; the steps
+-# that lose nothing (zlib, run lengths, Huffman codes) are public, for the application to take blocks of B44 and DWA apart with.
++# one sample for several pixels; the blocks of deep parts are read, stored uncompressed or with RLE, ZIPS or ZSTD; the steps
++# that lose nothing (zlib, run lengths, Huffman codes) are public, for the application to take blocks of B44 and DWA apart with; ZSTD is read
++# (compression/zstd.rs, written for this copy: a zstd frame by ruzstd, and what OpenEXR does to the samples before it).
+ # What it lists in src/ is otherwise the crate's own code (its CRLF line ends are LF here).
+ [package]
+ name = "filmvisor-exr"
+-description = "OpenEXR headers and blocks (uncompressed, RLE, ZIPS, ZIP, PIZ and PXR24), read only."
++description = "OpenEXR headers and blocks (uncompressed, RLE, ZIPS, ZIP, PIZ, PXR24 and ZSTD), read only."
+ version = "0.1.0"
+ edition = "2018"
+ license = "BSD-3-Clause"
+@@ -28,4 +29,5 @@ publish = false
+ 
+ [dependencies]
+ flate2 = "1"
++ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+ smallvec = "1"
+diff --git a/vendor/exr/src/block/mod.rs b/vendor/exr/src/block/mod.rs
+index 3a22a1d..cc26b0a 100644
+--- a/vendor/exr/src/block/mod.rs
++++ b/vendor/exr/src/block/mod.rs
+@@ -84,7 +84,7 @@ impl UncompressedDeepBlock {
+             chunk.compressed_block;
+         let (table, samples) = compressed_pixels_le.split_at(sizes.table);
+ 
+-        let table = header.compression.decompress_deep(table, area.size.area() * 4)?;
++        let table = header.compression.decompress_deep(table, std::iter::repeat((4, area.size.width())).take(area.size.height()))?;
+         let ends: Vec<u32> = table
+             .chunks_exact(4)
+             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+@@ -102,8 +102,13 @@ impl UncompressedDeepBlock {
+             return Err(Error::invalid("deep sample count"));
+         }
+ 
++        let rows = ends.chunks_exact(area.size.width()).flat_map(|line| {
++            let count = line[line.len() - 1] as usize;
++            header.channels.list.iter().map(move |c| (c.sample_type.bytes_per_sample(), count))
++        });
++
+         Ok(Self {
+-            data: header.compression.decompress_deep(samples, sizes.samples)?,
++            data: header.compression.decompress_deep(samples, rows)?,
+             ends,
+             index: BlockIndex {
+                 layer: chunk.layer_index,
+diff --git a/vendor/exr/src/compression/mod.rs b/vendor/exr/src/compression/mod.rs
+index 250bd9c..8680508 100644
+--- a/vendor/exr/src/compression/mod.rs
++++ b/vendor/exr/src/compression/mod.rs
+@@ -5,6 +5,7 @@ mod piz;
+ mod pxr24;
+ mod rle;
+ mod zip;
++mod zstd;
+ 
+ use crate::{
+     error::{Error, Result},
+@@ -45,6 +46,10 @@ pub enum Compression {
+     /// among them cut to 24 bits.
+     PXR24,
+ 
++    // Filmvisor: the crate had none of this one
++    /// A zstd frame for each line.
++    ZSTD,
++
+     // Filmvisor: from here on only the name, for a refusal that says it, and
+     // the lines of a block, for the size of the offset table.
+     /// Not read here.
+@@ -67,16 +72,13 @@ pub enum Compression {
+ 
+     /// Not read here.
+     LJ2K,
+-
+-    /// Not read here.
+-    ZSTD,
+ }
+ 
+ impl Compression {
+     /// Whether `decompress_image_section_from_le` reads this method.
+     pub const fn is_read(self) -> bool {
+         use self::Compression::*;
+-        matches!(self, Uncompressed | RLE | ZIP1 | ZIP16 | PIZ | PXR24)
++        matches!(self, Uncompressed | RLE | ZIP1 | ZIP16 | PIZ | PXR24 | ZSTD)
+     }
+ 
+     /// Decompress the image section from bytes of little-endian format,
+@@ -109,6 +111,14 @@ impl Compression {
+                 RLE => rle::decompress_bytes(&compressed_le, expected_byte_size),
+                 PIZ => piz::decompress(&header.channels, &compressed_le, pixel_section, expected_byte_size),
+                 PXR24 => pxr24::decompress(&header.channels, &compressed_le, pixel_section, expected_byte_size),
++                ZSTD => {
++                    let lines = pixel_section.position.y() as usize..;
++                    let rows = lines.take(pixel_section.size.height()).flat_map(|y| {
++                        let there = header.channels.list.iter().filter(move |c| y % c.sampling.y() == 0);
++                        there.map(|c| (c.sample_type.bytes_per_sample(), c.samples(pixel_section).width()))
++                    });
++                    zstd::decompress_bytes(&compressed_le, rows)
++                }
+                 _ => {
+                     return Err(Error::unsupported(format!(
+                         "yet unimplemented compression method: {self:?}"
+@@ -129,14 +139,21 @@ impl Compression {
+     }
+ 
+     /// Decompress a table or the samples of a deep block, which may be packed
+-    /// with RLE or ZIPS.
+-    pub fn decompress_deep(self, compressed_le: &[u8], expected_byte_size: usize) -> Result<ByteVec> {
++    /// with RLE, ZIPS or ZSTD. `rows` are what it holds, line by line and
++    /// channel by channel: the bytes of a value, and how many there are.
++    pub fn decompress_deep(
++        self,
++        compressed_le: &[u8],
++        rows: impl Iterator<Item = (usize, usize)> + Clone,
++    ) -> Result<ByteVec> {
++        let expected_byte_size = rows.clone().map(|(size, count)| size * count).sum();
+         if compressed_le.len() == expected_byte_size {
+             return Ok(compressed_le.to_vec());
+         }
+         let bytes_le = match self {
+             Self::ZIP1 => zip::decompress_bytes(compressed_le, expected_byte_size)?,
+             Self::RLE => rle::decompress_bytes(compressed_le, expected_byte_size)?,
++            Self::ZSTD => zstd::decompress_bytes(compressed_le, rows)?,
+             _ => return Err(Error::invalid(format!("deep data in {self:?} compression"))),
+         };
+         if bytes_le.len() == expected_byte_size {
+diff --git a/vendor/exr/src/compression/zstd.rs b/vendor/exr/src/compression/zstd.rs
+new file mode 100644
+index 0000000..61f9663
+--- /dev/null
++++ b/vendor/exr/src/compression/zstd.rs
+@@ -0,0 +1,83 @@
++//! Filmvisor: the crate had only the name of this method, which came with OpenEXR 3.5.
++//!
++//! A block begins with a name of 8 bytes, which of two kinds it is, whether it holds differences, and the length of the zstd frame
++//! behind. What is in that are the samples of two bytes, and then those of four: their length, the first byte of each, the second
++//! byte of each and so on. Of differences, each is what a sample adds to the one before it in the line.
++
++use super::ByteVec;
++use crate::error::{Error, Result};
++use ruzstd::decoding::FrameDecoder;
++
++/// How much a frame may look back at least, whatever the size of the block: what the format asks of every reader.
++const WINDOW: usize = 8 << 20;
++
++/// `rows` are the lines of the block, channel by channel, as they are without compression: how many bytes a sample has, two or four,
++/// and how many there are.
++pub fn decompress_bytes(bytes: &[u8], rows: impl Iterator<Item = (usize, usize)> + Clone) -> Result<ByteVec> {
++    let damaged = || Error::invalid("zstd block");
++    let rest = bytes.strip_prefix(b"zstd-exr").ok_or_else(damaged)?;
++    let (kind, rest) = rest.split_first_chunk().ok_or_else(damaged)?;
++    let (flags, rest) = rest.split_first_chunk().ok_or_else(damaged)?;
++    let (length, frame) = rest.split_first_chunk().ok_or_else(damaged)?;
++    let differences = match (u32::from_le_bytes(*kind), u32::from_le_bytes(*flags)) {
++        (1 | 2, 0) => false,
++        (2, 1) => true,
++        _ => return Err(damaged()),
++    };
++    if u64::from_le_bytes(*length) != frame.len() as u64 {
++        return Err(damaged());
++    }
++
++    let sizes = [2, 4].map(|size| rows.clone().filter(|row| row.0 == size).map(|row| row.0 * row.1).sum::<usize>());
++    let parts = sizes.iter().filter(|size| **size > 0).count();
++    let mut unpacked = vec![0; sizes[0] + sizes[1] + parts * 8];
++    let mut decoder = FrameDecoder::new();
++    decoder.set_max_window_size(unpacked.len().max(WINDOW) as u64);
++    let count = decoder.decode_all(frame, &mut unpacked).map_err(|error| Error::invalid(format!("zstd frame ({error})")))?;
++    if count != unpacked.len() {
++        return Err(damaged());
++    }
++
++    let mut rest = &unpacked[..];
++    let mut parts = [&[][..]; 2];
++    for (part, size) in parts.iter_mut().zip(sizes).filter(|(_, size)| *size > 0) {
++        let (length, behind) = rest.split_first_chunk().ok_or_else(damaged)?;
++        if u64::from_le_bytes(*length) != size as u64 {
++            return Err(damaged());
++        }
++        let (bytes, behind) = behind.split_at(size);
++        *part = bytes;
++        rest = behind;
++    }
++
++    let mut whole = Vec::with_capacity(sizes[0] + sizes[1]);
++    let mut done = [0; 2];
++    for (size, count) in rows {
++        if size == 2 {
++            put_row::<2>(parts[0], done[0], count, differences, &mut whole);
++            done[0] += count;
++        } else {
++            put_row::<4>(parts[1], done[1], count, differences, &mut whole);
++            done[1] += count;
++        }
++    }
++    Ok(whole)
++}
++
++/// Put `count` samples of `N` bytes, from sample `first` of `part` on, behind `whole`.
++fn put_row<const N: usize>(part: &[u8], first: usize, count: usize, differences: bool, whole: &mut ByteVec) {
++    let all = part.len() / N;
++    let bytes: [&[u8]; N] = std::array::from_fn(|k| &part[k * all + first..][..count]);
++    let mut last = 0_u32;
++    for i in 0..count {
++        let mut sample = [0; 4];
++        for k in 0..N {
++            sample[k] = bytes[k][i];
++        }
++        if differences {
++            last = last.wrapping_add(u32::from_le_bytes(sample));
++            sample = last.to_le_bytes();
++        }
++        whole.extend_from_slice(&sample[..N]);
++    }
++}

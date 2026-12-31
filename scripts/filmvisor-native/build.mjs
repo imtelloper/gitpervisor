@@ -67,7 +67,7 @@ buildNativeEditor({
       // 카메라 RAW · JPEG XL · OpenEXR · HEIF/AVIF(0007). craft-develop 에는 CC BY 데이터 표도 들어 있다. craft-develop-model 은
       // 보정 설정의 자료형뿐이라(푸는 코드 · 표 없음) 남는다 — 색 보정 화면의 craft-imaging 이 쓴다.
       // HEIC · AVIF · 카메라 RAW 사진은 0014 가 운영체제 디코더로 연다(vendor/os-still).
-      // OpenEXR 은 0018 · 0084 · 0085 · 0087 이 vendor/exr 사본(filmvisor-exr)으로 무압축 · RLE · ZIPS · ZIP · PIZ · PXR24 읽기만 되살렸다. exr · craft-exr 는 다른 압축까지 한 덩어리라 계속 막는다.
+      // OpenEXR 은 0018 · 0084 · 0085 · 0087 · 0088 이 vendor/exr 사본(filmvisor-exr)으로 무압축 · RLE · ZIPS · ZIP · PIZ · PXR24 · ZSTD 읽기만 되살렸다. exr · craft-exr 는 다른 압축까지 한 덩어리라 계속 막는다.
       what: "image formats patch 0007 leaves out",
       crates: /^(craft-raw|craft-crw|craft-develop|craft-jxl|jxl-.*|zune-jpegxl|exr|craft-exr|filmcraft-dng)$/,
       features: { "craft-image-codecs": ["heif", "avif-decode", "avif-encode", "craft-video", "exr", "jxl", "jxl-encode"] },
