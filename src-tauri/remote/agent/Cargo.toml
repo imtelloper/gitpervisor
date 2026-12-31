@@ -75,6 +75,14 @@ x11rb = { version = "0.13", features = ["randr", "shm", "xfixes", "xtest"] }
 # 하나를 돌릴 뿐이다). 메인 패키지의 의존성이 이미 쓰는 5.16 이라 Cargo.lock 에 새 크레이트가 생기지 않는다.
 zbus = "5"
 
+# macOS 호스트의 화면 스트림(capture_macos_stream.rs — ScreenCaptureKit 은 Objective-C 라 C 함수로 부를 수 없다). 메인 패키지와 arboard 가
+# 이미 쓰는 판이라 Cargo.lock 에 새 크레이트가 생기지 않는다. objc2-screen-capture-kit 은 쓰지 않는다 — 프레임워크를 링크해 macOS 12.3 미만에서
+# 도우미가 뜨지 못한다.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSError", "NSString"] }
+
 # 실제 프로세스 시험: 이 테스트 바이너리가 자기 자신을 `--child --fake` 도우미로 다시 띄운다. libtest 가 stdout 에
 # 찍는 줄이 프레임 스트림을 깨므로 하네스를 끈다.
 [[test]]

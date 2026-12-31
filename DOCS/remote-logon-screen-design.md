@@ -701,6 +701,7 @@ macOS 13+는 `/Library/LaunchDaemons`에 항목이 생기면 "백그라운드 �
 - 지금 맥 캡쳐는 `capture_macos.rs`의 `CGDisplayCreateImage`(+ OpenH264)이고, macOS 27.2에서도 돈다`[실측 2026-12-02 — macos_sys.rs]`. 로그인 창 에이전트도 같은
   `--capture --source macos:<n>` 자식을 쓴다 — 새 캡쳐 백엔드를 만들지 않는다.
 - ScreenCaptureKit은 쓰지 않는다 — 사용자 세션의 WindowServer 연결 · 공유 선택기를 전제로 하는 API라 로그인 창 컨텍스트에서 되는지 근거가 없다`[미확인]`.
+  사용자 세션의 캡쳐는 2027-01-01부터 ScreenCaptureKit 스트림으로 갈아타지만, root로 도는 도우미는 `capture_macos.rs`가 긁기에 묶어 둔다.
   `CGDisplayStream`도 같은 이유로 대안 후보로만 둔다.
 - **TCC 화면 기록**: 화면 기록 허용(`kTCCServiceScreenCapture`)은 기기 전역 TCC 데이터베이스에 들고 실행 파일의 서명 신원에 묶인다`[공개 자료 — 확인 필요]`.
   지금 앱은 "자식은 앱의 권한으로 묻는다"(책임 프로세스)는 성질로 앱 본체가 청한다(`remote_host_permissions_macos.rs`). **launchd가 띄운 도우미는 책임 프로세스가

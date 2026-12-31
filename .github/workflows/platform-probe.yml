@@ -2,10 +2,11 @@
 # 지금 재는 것: 리소스 모니터 [네트워크] 탭의 Linux(/proc/net · ss -tinH) · macOS(lsof · nettop) 경로 —
 # 테스트가 직접 연 루프백 연결이 내 PID · ESTABLISHED · 보낸 바이트와 함께 나오는가(net_live_own_loopback_has_owner_state_and_bytes).
 # macOS nettop 출력 형식은 개발기에서 본 적이 없어, 실패하면 로그에 찍힌 원문으로 파서(pc_care/net_traffic.rs)를 고친다.
-# 원격 도우미의 인코더(DOCS/remote-native-capture-design.md §3.1) — 화면은 잡지 않는다(시험 무늬 · 합성 그림):
+# 원격 도우미의 인코더(DOCS/remote-native-capture-design.md §3.1) — 시험 무늬 · 합성 그림:
 #   · Linux: 도우미 캡쳐 자식이 Xvfb 화면을 잡아 화면 코덱(stc)으로 낸 FLV 를 뷰어의 디코더가 푸는가(x11_capture_process).
 #   · 가짜 백엔드 세션 시나리오 + 결함 주입(fake_agent_process) — H.264 후보가 없는 호스트의 포기 알림 갈래는 Windows 밖에서만 돈다.
 #   · macOS VideoToolbox 가 실제로 인코딩하는가 — 넣은 장마다 한 장, 첫 장만 SPS · PPS · IDR, 버려진 장 0, FLV 가 뷰어 검사를 지난다.
+# 원격 도우미의 화면 잡기 — macOS 러너의 실제 화면을 두 길(긁기 · ScreenCaptureKit)로 잡는다.
 name: platform-probe
 
 on:
@@ -43,13 +44,43 @@ jobs:
         working-directory: src-tauri
         run: cargo test --lib net_live -- --ignored --nocapture
 
-      # 인코더 · 시험 무늬 · 후보 인자 · 코어 세기(host_cpus — sysfs · sysctl 은 그 OS 에서만 돈다) 시험만 — 실제 화면 · X 서버가 필요한 것(capture_macos · desktop_* · x11_capture_process)은 이름으로 뺀다.
+      # 인코더 · 시험 무늬 · 후보 인자 · 코어 세기(host_cpus — sysfs · sysctl 은 그 OS 에서만 돈다) 시험만 — 실제 화면 · X 서버가 필요한 것(desktop_* · x11_capture_process)은 이름으로 빼고, capture_macos 는 아래 단계가 따로 돌린다.
       - name: Remote agent encoders (VideoToolbox, capture arguments)
         if: ${{ !cancelled() }}
         working-directory: src-tauri
         # 한 줄 스칼라로 쓰면 `:: ` 가 YAML 매핑으로 읽혀 워크플로 파일이 통째로 거절된다.
         run: |
           cargo test -p gpv-remote-agent --features fake-agent --lib -- --nocapture native_capture:: h264_ capture_args:: capture_test_pattern:: host_cpus:: screen_codec_capture::tests::thread_policy
+
+      # macOS 화면의 두 길(긁기 · ScreenCaptureKit 스트림) — 갈아타는가 · 색이 같은가 · 제때 멈추는가, 그리고 화면 전체가 계속 바뀔 때의 장 수.
+      # 디버그 빌드의 시험은 Objective-C 선언(인자 타입)도 런타임과 견준다.
+      - name: macOS screen capture (grab and ScreenCaptureKit stream)
+        if: ${{ !cancelled() && startsWith(matrix.platform, 'macos-') }}
+        working-directory: src-tauri
+        run: |
+          sw_vers
+          cargo test -p gpv-remote-agent --lib -- --nocapture --test-threads 1 capture_macos::
+          cat > "$RUNNER_TEMP/changing-screen.swift" <<'SWIFT'
+          import AppKit
+          let app = NSApplication.shared
+          app.setActivationPolicy(.accessory)
+          let window = NSWindow(contentRect: NSScreen.main!.frame, styleMask: .borderless, backing: .buffered, defer: false)
+          window.level = .floating
+          window.orderFrontRegardless()
+          var hue = 0.0
+          Timer.scheduledTimer(withTimeInterval: 1.0 / 120.0, repeats: true) { _ in
+            hue = (hue + 0.01).truncatingRemainder(dividingBy: 1.0)
+            window.backgroundColor = NSColor(hue: hue, saturation: 0.8, brightness: 0.8, alpha: 1)
+          }
+          app.run()
+          SWIFT
+          swiftc -o "$RUNNER_TEMP/changing-screen" "$RUNNER_TEMP/changing-screen.swift"
+          cargo test -p gpv-remote-agent --lib --release --no-run
+          "$RUNNER_TEMP/changing-screen" &
+          CHANGING=$!
+          trap 'kill $CHANGING' EXIT
+          sleep 2
+          cargo test -p gpv-remote-agent --lib --release -- --ignored --nocapture screen_source_pace_probe
 
       # 도우미를 실제 프로세스로 띄워 Xvfb 화면을 잡고 화면 코덱으로 낸다 — Linux 호스트의 유일한 인코더 길이다.
       - name: X11 capture child with the screen codec (Xvfb)

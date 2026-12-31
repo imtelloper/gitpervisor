@@ -41,6 +41,8 @@ mod capture_dxgi_windows;
 mod capture_frame_scale;
 #[cfg(target_os = "macos")]
 mod capture_macos;
+#[cfg(target_os = "macos")]
+mod capture_macos_stream;
 #[cfg(target_os = "linux")]
 mod capture_pipewire;
 mod capture_snapshot;

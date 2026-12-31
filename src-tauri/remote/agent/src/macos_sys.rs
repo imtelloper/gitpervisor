@@ -1,8 +1,8 @@
-//! macOS 호스트가 부르는 OS 함수(CoreGraphics · CoreFoundation · IOKit · 손쉬운 사용)의 C 선언 — 새 크레이트 없이 프레임워크를 직접
-//! 링크한다(objc2 계열은 메인 패키지만 쓰고, 이 도우미가 부르는 것은 C 함수뿐이다). 값과 이름은 SDK 헤더 그대로다.
+//! macOS 호스트가 부르는 OS 함수(CoreGraphics · CoreFoundation · IOKit · 손쉬운 사용)의 C 선언 — 프레임워크를 직접 링크한다. 값과 이름은
+//! SDK 헤더 그대로다. Objective-C 로만 부를 수 있는 것(ScreenCaptureKit)은 여기 없다 — `capture_macos_stream.rs` 가 objc2 로 부른다.
 //!
 //! `CGDisplayCreateImage` 는 macOS 14 에서 폐기 예정으로 표시됐지만 macOS 27.2 에서도 실행 중에 동작한다(2026-12-02 실측 — Retina
-//! 3024×1964 한 장 약 26ms). 대체(ScreenCaptureKit)는 비동기 콜백 · 새 크레이트가 들어 `capture_macos.rs` 하나를 바꾸면 되게 가둬 둔다.
+//! 3024×1964 한 장 약 26ms).
 
 #![allow(non_upper_case_globals, non_snake_case, non_camel_case_types)]
 
@@ -243,6 +243,7 @@ pub(crate) const kCMTimeInvalid: CMTime = CMTime { value: 0, timescale: 0, flags
 pub(crate) const kCMVideoCodecType_H264: CMVideoCodecType = u32::from_be_bytes(*b"avc1");
 pub(crate) const kCVPixelFormatType_32BGRA: OSType = u32::from_be_bytes(*b"BGRA");
 pub(crate) const kCVReturnSuccess: CVReturn = 0;
+pub(crate) const kCVPixelBufferLock_ReadOnly: CVOptionFlags = 1;
 pub(crate) const kVTEncodeInfo_FrameDropped: VTEncodeInfoFlags = 1 << 1;
 pub(crate) const kCFNumberSInt64Type: CFNumberType = 4;
 
@@ -295,6 +296,8 @@ extern "C" {
 extern "C" {
     pub(crate) fn CMSampleBufferDataIsReady(sbuf: CMSampleBufferRef) -> Boolean;
     pub(crate) fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
+    /// 그림이 없는 표본이면 NULL. 표본이 쥔 것이다(Get 규칙).
+    pub(crate) fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVPixelBufferRef;
     pub(crate) fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
     pub(crate) fn CMSampleBufferGetSampleAttachmentsArray(sbuf: CMSampleBufferRef, create_if_necessary: Boolean) -> CFArrayRef;
     pub(crate) fn CMBlockBufferGetDataLength(the_buffer: CMBlockBufferRef) -> usize;
@@ -326,6 +329,9 @@ extern "C" {
     pub(crate) fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVPixelBufferRef, unlock_flags: CVOptionFlags) -> CVReturn;
     pub(crate) fn CVPixelBufferGetBaseAddress(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
     pub(crate) fn CVPixelBufferGetBytesPerRow(pixel_buffer: CVPixelBufferRef) -> usize;
+    pub(crate) fn CVPixelBufferGetWidth(pixel_buffer: CVPixelBufferRef) -> usize;
+    pub(crate) fn CVPixelBufferGetHeight(pixel_buffer: CVPixelBufferRef) -> usize;
+    pub(crate) fn CVPixelBufferGetPixelFormatType(pixel_buffer: CVPixelBufferRef) -> OSType;
 
     pub(crate) static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
     pub(crate) static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;

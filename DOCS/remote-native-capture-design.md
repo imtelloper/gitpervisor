@@ -144,7 +144,7 @@ Microsoft 소프트웨어 H.264 MFT 는 처음엔 넣지 않았다(OpenH264 가 
 
 ### 3.3 아직 호스트가 없는 곳 — 같은 틀에 들어온다
 
-- **macOS**: 캡쳐 ScreenCaptureKit · 인코더 VideoToolbox(둘 다 시스템 프레임워크, 추가 설치 없음). 호스트를 만들 때 처음부터
+- **macOS**: 캡쳐 ScreenCaptureKit(2027-01-01 — 첫 장과 스트림이 안 될 때는 `CGDisplayCreateImage`, `DOCS/remote-screen-codec-design.md` §6.2) · 인코더 VideoToolbox(둘 다 시스템 프레임워크, 추가 설치 없음). 호스트를 만들 때 처음부터
   `--capture` 모드로 만든다 — ffmpeg `avfoundation` 후보는 만들지 않는다.
 - **GNOME Wayland**: 포털(ScreenCast)이 주는 PipeWire 프레임을 같은 변환 · 인코더에 물린다. 본 설계서의 `gst-launch` 자식 계획을
   이것으로 바꾼다 — GStreamer 플러그인 패키지 의존(`recommends`)도 같이 없어진다.

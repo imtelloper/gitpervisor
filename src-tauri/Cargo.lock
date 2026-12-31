@@ -3170,9 +3170,12 @@ name = "gpv-remote-agent"
 version = "0.0.0"
 dependencies = [
  "arboard",
+ "block2",
  "gpv-remote-core",
  "gpv-screen-codec",
  "libc",
+ "objc2",
+ "objc2-foundation",
  "serde_json",
  "windows 0.61.3",
  "windows-sys 0.59.0",
