@@ -30,9 +30,9 @@ git 의존성 rev 는 업스트림 `Cargo.lock` 의 `source = "git+…?rev=…"`
 
 ## 패치가 고친 원본 파일
 
-`patches/*.patch` 열일곱 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 · 0016 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
-영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0017 을 차례로 걸면 트리가 `73d1966f0aee94849a598c1876857e006391c50d` 이 된다
-(2026-12-28 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0015 까지의 트리는 `ce9530fe56ab4497f6fd9ebac89297f6bb7d424e`, 0001→0014 까지의 트리는 `27e75978f3043e9c227d9daf8b04ed81d5caecc1`, 0001→0013 까지의 트리는 `e4d25a2e9467904e9d45bec9e6c28be1b57968f0`,
+`patches/*.patch` 열여덟 개를 번호순으로 `git apply` 한다(0005 · 0008 · 0010 · 0016 은 바이너리 파일이 있어 `git diff --binary` 형식). 각 패치 머리에
+영어로 무엇 · 왜를 적었다. v0.21.0 에 0001→0018 을 차례로 걸면 트리가 `1afc7b94fd1056abf29433270727021e6bd4beff` 이 된다
+(2027-01-02 확인 — build.mjs 가 버리는 인덱스에 업스트림 SHA + 패치를 건 트리와 작업 사본 트리를 비교한다. 0001→0017 까지의 트리는 `73d1966f0aee94849a598c1876857e006391c50d`, 0001→0015 까지의 트리는 `ce9530fe56ab4497f6fd9ebac89297f6bb7d424e`, 0001→0014 까지의 트리는 `27e75978f3043e9c227d9daf8b04ed81d5caecc1`, 0001→0013 까지의 트리는 `e4d25a2e9467904e9d45bec9e6c28be1b57968f0`,
 0001→0012 까지는 `78a98cc43c74a2f242daf8b4f62296a7b83ed6d6`, 0001→0011 까지는 `7fafba8e9759c69014be69a82ab8f785ce3a7f1a`,
 0001→0010 까지는 `59552fba33d7915d9d09861fe1c558b71e0e9f50`, 0001→0009 까지의 트리는 `58146a63cfc1bc4bf1361590b566d7386ef5f1f3`, 0001→0008 까지는
 `15587e0f536a155b034ce9821ce846a034adba43`, 0001→0007 까지는
@@ -204,7 +204,7 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 ### 0011-pictures-through-ffmpeg.patch — 운영체제가 못 여는 HEIC · AVIF 를 사용자가 받은 FFmpeg 로
 
 근거: Linux 와 이미지 확장이 없는 Windows 에서 HEIC · AVIF 가 열리지 않았고, 잘린 RAW 와 겉이 보통 TIFF 인 RAW 를 알아보지 못했다. FFmpeg 는
-싣지 않는다. Gitpervisor 가 `FIGVISOR_FFMPEG` 로 넘긴 절대 경로의 것만 쓴다.
+싣지 않는다. Gitpervisor 가 `FIGVISOR_FFMPEG` 로 넘긴 절대 경로의 것만 쓴다. 아직 없으면 받을 때 놓일 자리를 넘긴다(0018).
 
 | 원본 파일 | 변경 |
 |---|---|
@@ -313,6 +313,15 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
   180 이어야 할 회색이 185 · 174 · 182), FFmpeg 가 없는 Windows 에서는 어둡게 열린다(181 이 172).
 - Windows 의 디코더는 큰 HDR AVIF 를 푸는 동안 메모리를 많이 쓴다. 1.4KB 짜리 8192 × 8192 파일이 4.4GB 를 쓴다.
 - macOS 의 8비트 HDR 길은 타입 검사만 했고, 카메라가 만든 실제 `.hif` 는 열어 보지 못했다.
+
+### 0018-an-ffmpeg-that-comes-later.patch — 켜 둔 동안 받은 FFmpeg 를 바로 쓴다
+
+근거: 환경변수를 한 번만 읽고, FFmpeg 없이 연 결과를 기억해 두어서 FFmpeg 를 받아도 Figvisor 를 다시 켜야 했다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `crates/format/src/system_picture.rs` | 사진을 열 때마다 `FIGVISOR_FFMPEG` 의 자리에 파일이 있는지 본다. FFmpeg 없이 열거나 거절한 결과는 FFmpeg 가 생기면 쓰지 않고 새로 연다 |
+| `crates/format/src/system_picture.rs`, `crates/ui-egui/locales/{en,ko}.toml` | 거절 문구 넷에서 Figvisor 를 다시 시작하라는 말을 뺐다. 쓰던 FFmpeg 를 다른 것으로 바꿔야 하는 JPEG XL 문구에는 남긴다 |
 
 빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
 가 컴파일 때 읽는다).

@@ -1,0 +1,209 @@
+Figvisor patch 0018 — an FFmpeg that comes later.
+Base: 8484515 + 0001-0017. Apply with git apply.
+Why: an FFmpeg got while the app runs was not seen until the app was started again. The app that starts this one now names
+the place where one is going to be.
+- crates/format/src/system_picture.rs: the named file is looked for each time a picture is opened, and a picture opened or
+  refused without an FFmpeg is opened anew once there is one.
+- The texts that said to restart the app no longer do, but for the one about another FFmpeg than the one in use (en, ko).
+- Test: crates/format/src/system_picture_tests.rs, an_ffmpeg_that_comes_later_is_used
+
+diff --git a/crates/format/src/system_picture.rs b/crates/format/src/system_picture.rs
+index 03775af6c..ff610e645 100644
+--- a/crates/format/src/system_picture.rs
++++ b/crates/format/src/system_picture.rs
+@@ -15,8 +15,8 @@
+ //! the picture.
+ 
+ use std::collections::VecDeque;
+-use std::path::{Path, PathBuf};
+-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
++use std::path::PathBuf;
++use std::sync::{Mutex, MutexGuard, PoisonError};
+ 
+ use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+ 
+@@ -71,18 +71,18 @@ pub const REFUSALS: [&str; 15] = [
+     RAW_CUT_SHORT,
+     TOO_LARGE,
+ ];
+-const NO_HEIF_WINDOWS: &str = "This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the photo to PNG or JPEG.";
+-const NO_AVIF_WINDOWS: &str = "This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the image to PNG or JPEG.";
++const NO_HEIF_WINDOWS: &str = "This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the photo to PNG or JPEG.";
++const NO_AVIF_WINDOWS: &str = "This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the image to PNG or JPEG.";
+ // Not the FFmpeg of Gitpervisor: the one it gets has no JPEG XL decoder.
+ const NO_JXL_WINDOWS: &str = "This computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG.";
+ const NO_RAW_WINDOWS: &str = "This computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG.";
+ const NO_PICTURE_MACOS: &str = "This Mac can't open this photo. Convert it to PNG or JPEG.";
+ const NO_JXL_MACOS: &str = "This Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.";
+ const NO_HEIF_OR_AVIF: &str =
+-    "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG.";
++    "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG.";
+ const NO_JXL: &str = "JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG.";
+ const NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.";
+-const NO_EXR: &str = "OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG.";
++const NO_EXR: &str = "OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor, or convert the image to PNG or JPEG.";
+ const EXR_NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this OpenEXR image. It takes FFmpeg 8.0 or later, and some kinds of OpenEXR files don't open. Convert the image to PNG or JPEG.";
+ const NO_RAW: &str = "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.";
+ const UNKNOWN_CAMERA: &str =
+@@ -108,21 +108,25 @@ fn refusal(kind: Kind) -> &'static str {
+ }
+ 
+ /// The FFmpeg the user got (patch 0011): the app that starts this one names it. Never looked for
+-/// anywhere else, so nothing runs that the user didn't choose.
+-fn ffmpeg() -> Option<&'static Path> {
+-    static FFMPEG: OnceLock<Option<PathBuf>> = OnceLock::new();
+-    FFMPEG.get_or_init(|| std::env::var_os("FIGVISOR_FFMPEG").filter(|path| !path.is_empty()).map(PathBuf::from)).as_deref()
++/// anywhere else, so nothing runs that the user didn't choose. Where there is none yet, that app
++/// names the one it would get, which is in use once it is there (patch 0018).
++fn ffmpeg() -> Option<PathBuf> {
++    std::env::var_os("FIGVISOR_FFMPEG").map(PathBuf::from).filter(|path| path.is_file())
+ }
+ 
+ /// The encoded picture a document keeps with its pixel size, or one of [`REFUSALS`].
+ type Opened = Result<(Vec<u8>, u32, u32), &'static str>;
+ 
+-/// The pictures opened ahead of the command that adds them, oldest first, by their file's hash.
+-static AHEAD: Mutex<VecDeque<(String, Opened)>> = Mutex::new(VecDeque::new());
++/// A file's hash, and whether there was an FFmpeg: what was opened or refused without one is tried
++/// anew once there is.
++type Key = (String, bool);
++
++/// The pictures opened ahead of the command that adds them, oldest first.
++static AHEAD: Mutex<VecDeque<(Key, Opened)>> = Mutex::new(VecDeque::new());
+ // ponytail: past this the oldest are opened again on the window's thread; split a drop that large when it matters.
+ const AHEAD_BYTES: usize = 512 << 20;
+ 
+-fn ahead() -> MutexGuard<'static, VecDeque<(String, Opened)>> {
++fn ahead() -> MutexGuard<'static, VecDeque<(Key, Opened)>> {
+     AHEAD.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
+@@ -130,8 +134,8 @@ fn ahead() -> MutexGuard<'static, VecDeque<(String, Opened)>> {
+ pub(crate) fn open(bytes: &[u8], kind: Kind, adding: bool) -> Opened {
+     // One at a time: each holds the whole photo unpacked, several times the file's size.
+     static OPENING: Mutex<()> = Mutex::new(());
+-    let key = crate::image_hash(bytes);
+-    let waiting = |key: &str| {
++    let key = (crate::image_hash(bytes), ffmpeg().is_some());
++    let waiting = |key: &Key| {
+         let mut ahead = ahead();
+         let at = ahead.iter().position(|(k, _)| k == key)?;
+         if adding { ahead.remove(at).map(|(_, opened)| opened) } else { Some(ahead[at].1.clone()) }
+@@ -164,7 +168,7 @@ fn convert(bytes: &[u8], kind: Kind) -> Opened {
+         Kind::Exr => "exr",
+         Kind::Raw => raw::usual_extension(bytes),
+     };
+-    let picture = os_still::decode(bytes, &format!("picture.{extension}"), ffmpeg()).map_err(|e| match e {
++    let picture = os_still::decode(bytes, &format!("picture.{extension}"), ffmpeg().as_deref()).map_err(|e| match e {
+         os_still::Error::TooLarge => TOO_LARGE,
+         os_still::Error::CutShort => RAW_CUT_SHORT,
+         os_still::Error::UnknownCamera(why) => {
+@@ -249,5 +253,5 @@ impl Shortfall {
+ /// Whether the file of hash `key` was opened ahead and nothing took it yet (for the tests).
+ #[doc(hidden)]
+ pub fn waits(key: &str) -> bool {
+-    ahead().iter().any(|(k, _)| k == key)
++    ahead().iter().any(|((hash, _), _)| hash == key)
+ }
+diff --git a/crates/format/src/system_picture_tests.rs b/crates/format/src/system_picture_tests.rs
+index 8cf4e0821..68d79daa1 100644
+--- a/crates/format/src/system_picture_tests.rs
++++ b/crates/format/src/system_picture_tests.rs
+@@ -185,6 +185,31 @@ fn a_picture_opened_ahead_is_not_opened_again_and_stops_waiting_once_added() {
+     assert!(!waits());
+ }
+ 
++/// An FFmpeg the user gets while the app runs is used from then on, also for a picture refused before. In a process of its own,
++/// whose environment names one that isn't there yet; what comes is no FFmpeg, which the refusal tells.
++#[test]
++fn an_ffmpeg_that_comes_later_is_used() {
++    const EXR: &[u8] = b"\x76\x2f\x31\x01\x02\0\0\0";
++    const SELF: &str = "system_picture_tests::an_ffmpeg_that_comes_later_is_used";
++    let named = std::env::var_os("FIGVISOR_FFMPEG").map(std::path::PathBuf::from);
++    if let Some(ffmpeg) = named.filter(|path| path.ends_with("to-come")) {
++        let why = || prepare_image(EXR.to_vec()).unwrap_err().to_string();
++        let without = why();
++        assert!(without.contains("in Gitpervisor") && without == why(), "{without}");
++        std::fs::write(ffmpeg, "").unwrap();
++        assert!(why().starts_with("FFmpeg couldn't open"), "{}", why());
++        return;
++    }
++    let dir = std::env::temp_dir().join(format!("figvisor-ffmpeg-{}", std::process::id()));
++    std::fs::create_dir(&dir).unwrap();
++    let ffmpeg = dir.join("to-come");
++    let itself = std::env::current_exe().unwrap();
++    let ran = std::process::Command::new(itself).args([SELF, "--exact"]).env("FIGVISOR_FFMPEG", &ffmpeg).output().unwrap();
++    let came = ffmpeg.is_file();
++    std::fs::remove_dir_all(dir).unwrap();
++    assert!(ran.status.success() && came, "{}", String::from_utf8_lossy(&ran.stdout));
++}
++
+ #[test]
+ #[ignore = "needs the system's HEIF, HEVC and AV1 decoders"]
+ fn heic_and_avif_photos_come_in_whole_upright_and_with_their_profile() {
+diff --git a/crates/ui-egui/locales/en.toml b/crates/ui-egui/locales/en.toml
+index 81e83d75b..d59300334 100644
+--- a/crates/ui-egui/locales/en.toml
++++ b/crates/ui-egui/locales/en.toml
+@@ -1290,7 +1290,7 @@ name = "English"
+ "Groups" = "Groups"
+ "Guidelines" = "Guidelines"
+ "Gutter" = "Gutter"
+-"HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG." = "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG."
++"HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG." = "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG."
+ "Hand tool" = "Hand tool"
+ "Hanging list" = "Hanging list"
+ "Hanging punctuation" = "Hanging punctuation"
+@@ -1774,7 +1774,7 @@ name = "English"
+ "Open overlay" = "Open overlay"
+ "Open prototype preview" = "Open prototype preview"
+ "Open variables ({count})" = "Open variables ({count})"
+-"OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG." = "OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG."
++"OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor, or convert the image to PNG or JPEG." = "OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor, or convert the image to PNG or JPEG."
+ "Opened as a new document" = "Opened as a new document"
+ "Opened the camera preview saved in the file, not the raw photo itself. It may be smaller than the photo." = "Opened the camera preview saved in the file, not the raw photo itself. It may be smaller than the photo."
+ "Opened “{name}” in a new tab" = "Opened “{name}” in a new tab"
+@@ -2466,8 +2466,8 @@ name = "English"
+ "Thickness" = "Thickness"
+ "This branch can't be reviewed: {e}" = "This branch can't be reviewed: {e}"
+ "This branch was merged or archived." = "This branch was merged or archived."
+-"This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the image to PNG or JPEG." = "This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the image to PNG or JPEG."
+-"This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the photo to PNG or JPEG." = "This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the photo to PNG or JPEG."
++"This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the image to PNG or JPEG." = "This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the image to PNG or JPEG."
++"This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the photo to PNG or JPEG." = "This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the photo to PNG or JPEG."
+ "This computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG." = "This computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG."
+ "This computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG." = "This computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG."
+ "This computer can't read the picture's transparency, so its transparent parts are now opaque." = "This computer can't read the picture's transparency, so its transparent parts are now opaque."
+diff --git a/crates/ui-egui/locales/ko.toml b/crates/ui-egui/locales/ko.toml
+index 4db69013b..b3c6a7ade 100644
+--- a/crates/ui-egui/locales/ko.toml
++++ b/crates/ui-egui/locales/ko.toml
+@@ -1059,7 +1059,7 @@ status = "draft — needs native review"
+ "Groups" = "그룹"
+ "Guidelines" = "가이드라인"
+ "Gutter" = "거터"
+-"HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG." = "이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받고 Figvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요."
++"HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG." = "이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받거나, 이미지를 PNG 또는 JPEG로 변환하세요."
+ "Hand tool" = "손 도구"
+ "Hanging list" = "내어쓰기 목록"
+ "Hanging punctuation" = "문장 부호 내어쓰기"
+@@ -1691,7 +1691,7 @@ status = "draft — needs native review"
+ "Open prototype preview" = "프로토타입 미리 보기 열기"
+ "Open the file this list came from to export it." = "내보내려면 이 목록을 만든 파일을 여세요."
+ "Open variables ({count})" = "변수 열기({count})"
+-"OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor and restart Figvisor, or convert the image to PNG or JPEG." = "OpenEXR 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받고 Figvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요."
++"OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor, or convert the image to PNG or JPEG." = "OpenEXR 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받거나, 이미지를 PNG 또는 JPEG로 변환하세요."
+ "Opened as a new document" = "새 문서로 열림"
+ "Opened the camera preview saved in the file, not the raw photo itself. It may be smaller than the photo." = "RAW 원본이 아니라 파일에 들어 있는 카메라 미리보기를 열었습니다. 원본보다 작을 수 있습니다."
+ "Opened “{name}” in a new tab" = "\"{name}\"을(를) 새 탭에서 열었음"
+@@ -2371,8 +2371,8 @@ status = "draft — needs native review"
+ "This address names no file to show." = "이 주소에는 표시할 파일이 지정되어 있지 않습니다."
+ "This branch can't be reviewed: {e}" = "이 브랜치를 검토할 수 없음: {e}"
+ "This branch was merged or archived." = "이 브랜치는 병합 또는 보관되었음."
+-"This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the image to PNG or JPEG." = "이 컴퓨터에서 이 AVIF 이미지를 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 AV1 Video Extension을 설치하거나, Gitpervisor에서 FFmpeg를 받고 Figvisor를 다시 시작하세요. 이미지를 PNG 또는 JPEG로 변환해도 됩니다."
+-"This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Figvisor. You can also convert the photo to PNG or JPEG." = "이 컴퓨터에서 이 HEIC 사진을 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 HEVC Video Extensions를 설치하거나, Gitpervisor에서 FFmpeg를 받고 Figvisor를 다시 시작하세요. 사진을 PNG 또는 JPEG로 변환해도 됩니다."
++"This computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the image to PNG or JPEG." = "이 컴퓨터에서 이 AVIF 이미지를 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 AV1 Video Extension을 설치하거나, Gitpervisor에서 FFmpeg를 받으세요. 이미지를 PNG 또는 JPEG로 변환해도 됩니다."
++"This computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the photo to PNG or JPEG." = "이 컴퓨터에서 이 HEIC 사진을 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 HEVC Video Extensions를 설치하거나, Gitpervisor에서 FFmpeg를 받으세요. 사진을 PNG 또는 JPEG로 변환해도 됩니다."
+ "This computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG." = "이 컴퓨터에서 이 JPEG XL 이미지를 열 수 없습니다. Microsoft Store에서 JPEG XL 이미지 확장을 설치하거나(Windows 11 버전 24H2 이상), 이미지를 PNG 또는 JPEG로 변환하세요."
+ "This computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG." = "이 컴퓨터에서 이 카메라 RAW 사진을 열 수 없습니다. Microsoft Store에서 Raw 이미지 확장을 설치하거나 사진을 PNG 또는 JPEG로 변환하세요."
+ "This computer can't read the picture's transparency, so its transparent parts are now opaque." = "이 컴퓨터에서 투명 정보를 읽을 수 없어 사진의 투명한 부분이 불투명하게 열렸습니다."

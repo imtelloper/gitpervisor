@@ -1,0 +1,160 @@
+Pdfvisor patch 0068 — an FFmpeg that comes later
+
+Base: v0.23.2 + 0001-0067.
+
+An FFmpeg got while the app runs was not seen until the app was started again. The app that starts this one now names the
+place where one is going to be: the named file is looked for each time a photo is opened, and a photo opened or refused without
+an FFmpeg is opened anew once there is one. The texts that said to restart the app no longer do, but for the one about another
+FFmpeg than the one in use.
+
+- Test: crates/create/src/system_picture/tests.rs, an_ffmpeg_that_comes_later_is_used
+
+diff --git a/crates/create/src/system_picture.rs b/crates/create/src/system_picture.rs
+index 5d4b70406..ac42e18bb 100644
+--- a/crates/create/src/system_picture.rs
++++ b/crates/create/src/system_picture.rs
+@@ -14,8 +14,8 @@
+ use std::cell::RefCell;
+ use std::collections::VecDeque;
+ use std::hash::{DefaultHasher, Hash, Hasher};
+-use std::path::{Path, PathBuf};
+-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
++use std::path::PathBuf;
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ 
+ use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+ 
+@@ -49,18 +49,18 @@ pub const REFUSALS: [&str; 15] = [
+     RAW_CUT_SHORT,
+     TOO_LARGE,
+ ];
+-const NO_HEIF_WINDOWS: &str = "This HEIC photo can't be opened. If other HEIC photos don't open either, install HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Pdfvisor. You can also convert the photo to PNG or JPEG.";
+-const NO_AVIF_WINDOWS: &str = "This AVIF image can't be opened. If other AVIF images don't open either, install HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Pdfvisor. You can also convert the image to PNG or JPEG.";
++const NO_HEIF_WINDOWS: &str = "This HEIC photo can't be opened. If other HEIC photos don't open either, install HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the photo to PNG or JPEG.";
++const NO_AVIF_WINDOWS: &str = "This AVIF image can't be opened. If other AVIF images don't open either, install HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the image to PNG or JPEG.";
+ // Not the FFmpeg of Gitpervisor: the one it gets has no JPEG XL decoder.
+ const NO_JXL_WINDOWS: &str = "This computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG.";
+ const NO_RAW_WINDOWS: &str = "This camera raw photo can't be opened, and it has no preview inside. If other raw photos don't open either, install Raw Image Extension from the Microsoft Store.";
+ const NO_PHOTO_MACOS: &str = "This Mac can't open this photo. Convert it to PNG or JPEG.";
+ const NO_JXL_MACOS: &str = "This Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.";
+ const NO_HEIF_OR_AVIF: &str =
+-    "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.";
++    "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG.";
+ const NO_JXL: &str = "JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.";
+ const NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.";
+-const NO_EXR: &str = "OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.";
++const NO_EXR: &str = "OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor, or convert the image to PNG or JPEG.";
+ const EXR_NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this OpenEXR image. It takes FFmpeg 8.0 or later, and some kinds of OpenEXR files don't open. Convert the image to PNG or JPEG.";
+ const NO_RAW: &str =
+     "On this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.";
+@@ -96,10 +96,10 @@ fn refusal(kind: Kind) -> &'static str {
+ }
+ 
+ /// The FFmpeg the user got: the app that starts this one names it. It is looked for nowhere else, so nothing
+-/// runs that the user didn't choose.
+-fn ffmpeg() -> Option<&'static Path> {
+-    static FFMPEG: OnceLock<Option<PathBuf>> = OnceLock::new();
+-    FFMPEG.get_or_init(|| std::env::var_os("PDFVISOR_FFMPEG").filter(|path| !path.is_empty()).map(PathBuf::from)).as_deref()
++/// runs that the user didn't choose. Where there is none yet, that app names the one it would get, which is in use
++/// once it is there.
++fn ffmpeg() -> Option<PathBuf> {
++    std::env::var_os("PDFVISOR_FFMPEG").map(PathBuf::from).filter(|path| path.is_file())
+ }
+ 
+ /// Whether `bytes`, or the file they are the start of, are a photo [`open`] hands to the operating system. The
+@@ -208,7 +208,7 @@ fn note(name: &str, what: Shortfall) {
+ pub type Outcome = Result<Opened, &'static str>;
+ 
+ struct Kept {
+-    /// The hash of the photo's file.
++    /// Of the photo's file ([`key`]).
+     key: u64,
+     outcome: Outcome,
+     /// Opened ahead ([`open_ahead`]) and not used yet.
+@@ -263,9 +263,11 @@ pub fn forget_unused() {
+     trim(&mut kept, KEPT_BYTES);
+ }
+ 
++/// The hash of a photo's file, and of whether there is an FFmpeg: what was opened or refused without one is tried anew once
++/// there is.
+ fn key(bytes: &[u8]) -> u64 {
+     let mut hasher = DefaultHasher::new();
+-    bytes.hash(&mut hasher);
++    (bytes, ffmpeg().is_some()).hash(&mut hasher);
+     hasher.finish()
+ }
+ 
+@@ -298,7 +300,7 @@ fn convert(kind: Kind, name: &str, bytes: &[u8]) -> Outcome {
+     let extension = os_still::raw_in_plain_tiff(bytes)
+         .or_else(|| (kind == Kind::Raw && crate::is_tiff(bytes) && craft_tiff::Tiff::parse(bytes).is_ok_and(|t| is_dng(&t))).then_some("dng"));
+     let named = extension.map(|extension| format!("photo.{extension}"));
+-    let picture = os_still::decode(bytes, named.as_deref().unwrap_or(name), ffmpeg()).map_err(|e| match e {
++    let picture = os_still::decode(bytes, named.as_deref().unwrap_or(name), ffmpeg().as_deref()).map_err(|e| match e {
+         os_still::Error::TooLarge => TOO_LARGE,
+         os_still::Error::CutShort => RAW_CUT_SHORT,
+         os_still::Error::CannotOpen(why) => {
+diff --git a/crates/create/src/system_picture/tests.rs b/crates/create/src/system_picture/tests.rs
+index 19db68087..fcb05aaac 100644
+--- a/crates/create/src/system_picture/tests.rs
++++ b/crates/create/src/system_picture/tests.rs
+@@ -245,6 +245,35 @@ fn a_raw_photo_that_lists_its_pictures_at_its_end_may_be_one() {
+     assert!(!lists_past(&scan) && !lists_past(b"\xff\xd8\xff\xe0"));
+ }
+ 
++/// An FFmpeg the user gets while the app runs is used from then on, also for a photo refused before. In a process of its own,
++/// whose environment names one that isn't there yet; what comes is no FFmpeg, which the refusal tells.
++#[test]
++fn an_ffmpeg_that_comes_later_is_used() {
++    const EXR: &[u8] = b"\x76\x2f\x31\x01\x02\0\0\0";
++    const SELF: &str = "system_picture::tests::an_ffmpeg_that_comes_later_is_used";
++    let named = std::env::var_os("PDFVISOR_FFMPEG").map(std::path::PathBuf::from);
++    if let Some(ffmpeg) = named.filter(|path| path.ends_with("to-come")) {
++        let why = || {
++            // as a window does: on another thread first
++            open_ahead("a.exr", EXR);
++            open("a.exr", EXR).unwrap().unwrap_err()
++        };
++        let without = why();
++        assert!(without.contains("in Gitpervisor") && without == why(), "{without}");
++        std::fs::write(ffmpeg, "").unwrap();
++        assert!(why().starts_with("FFmpeg couldn't open"), "{}", why());
++        return;
++    }
++    let dir = std::env::temp_dir().join(format!("pdfvisor-ffmpeg-{}", std::process::id()));
++    std::fs::create_dir(&dir).unwrap();
++    let ffmpeg = dir.join("to-come");
++    let itself = std::env::current_exe().unwrap();
++    let ran = std::process::Command::new(itself).args([SELF, "--exact"]).env("PDFVISOR_FFMPEG", &ffmpeg).output().unwrap();
++    let came = ffmpeg.is_file();
++    std::fs::remove_dir_all(dir).unwrap();
++    assert!(ran.status.success() && came, "{}", String::from_utf8_lossy(&ran.stdout));
++}
++
+ /// The pixel at `x`, `y` (0 to 1) of an embedded JPEG.
+ fn at(jpeg: &[u8], x: f64, y: f64) -> [u8; 3] {
+     let image = craft_image_codecs::decode(jpeg).unwrap();
+diff --git a/i18n/locales/ko/pdfcraft.tsv b/i18n/locales/ko/pdfcraft.tsv
+index 6a287dddf..f0c4c5eaf 100644
+--- a/i18n/locales/ko/pdfcraft.tsv
++++ b/i18n/locales/ko/pdfcraft.tsv
+@@ -3913,16 +3913,16 @@ calendar weekday	We	수
+ 	Opened the preview the camera saved in {name}. It may be smaller than the photo.	{name}에 카메라가 저장한 미리보기를 열었습니다. 사진 원본보다 작을 수 있습니다.
+ 	The end of {name} is missing, so part of the photo may be empty or broken.	{name}의 뒷부분이 잘려 있어 사진 일부가 비거나 깨져 보일 수 있습니다.
+ 	This computer can't read the transparency in {name}, so its transparent parts are now opaque.	이 컴퓨터에서 {name}의 투명 정보를 읽을 수 없어 사진의 투명한 부분이 불투명하게 열렸습니다.
+-	This HEIC photo can't be opened. If other HEIC photos don't open either, install HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Pdfvisor. You can also convert the photo to PNG or JPEG.	이 HEIC 사진을 열 수 없습니다. 다른 HEIC 사진도 열리지 않으면 Microsoft Store에서 HEIF 이미지 확장과 HEVC 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받고 Pdfvisor를 다시 시작하세요. 사진을 PNG 또는 JPEG로 변환해도 됩니다.
+-	This AVIF image can't be opened. If other AVIF images don't open either, install HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Pdfvisor. You can also convert the image to PNG or JPEG.	이 AVIF 이미지를 열 수 없습니다. 다른 AVIF 이미지도 열리지 않으면 Microsoft Store에서 HEIF 이미지 확장과 AV1 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받고 Pdfvisor를 다시 시작하세요. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
++	This HEIC photo can't be opened. If other HEIC photos don't open either, install HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the photo to PNG or JPEG.	이 HEIC 사진을 열 수 없습니다. 다른 HEIC 사진도 열리지 않으면 Microsoft Store에서 HEIF 이미지 확장과 HEVC 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받으세요. 사진을 PNG 또는 JPEG로 변환해도 됩니다.
++	This AVIF image can't be opened. If other AVIF images don't open either, install HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the image to PNG or JPEG.	이 AVIF 이미지를 열 수 없습니다. 다른 AVIF 이미지도 열리지 않으면 Microsoft Store에서 HEIF 이미지 확장과 AV1 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받으세요. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
+ 	This camera raw photo can't be opened, and it has no preview inside. If other raw photos don't open either, install Raw Image Extension from the Microsoft Store.	이 카메라 RAW 사진을 열 수 없고, 안에 미리보기도 없습니다. 다른 RAW 사진도 열리지 않으면 Microsoft Store에서 Raw 이미지 확장을 설치하세요.
+ 	This Mac can't open this photo. Convert it to PNG or JPEG.	이 Mac에서 이 사진을 열 수 없습니다. PNG나 JPEG로 바꾸세요.
+-	HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.	이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받고 Pdfvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
++	HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG.	이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.	FFmpeg로 이 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	This computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG.	이 컴퓨터에서 이 JPEG XL 이미지를 열 수 없습니다. Microsoft Store에서 JPEG XL 이미지 확장을 설치하거나(Windows 11 버전 24H2 이상), 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	This Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.	이 Mac에서 이 JPEG XL 이미지를 열 수 없습니다. macOS 14 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
+ 	JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.	이 시스템에서 JPEG XL 이미지를 열려면 JPEG XL 지원(libjxl)을 넣어 만든 FFmpeg 8.1 이상이 필요합니다. Gitpervisor 설정에서 그런 FFmpeg를 고르고 Pdfvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+-	OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.	OpenEXR 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받고 Pdfvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
++	OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor, or convert the image to PNG or JPEG.	OpenEXR 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	FFmpeg couldn't open this OpenEXR image. It takes FFmpeg 8.0 or later, and some kinds of OpenEXR files don't open. Convert the image to PNG or JPEG.	FFmpeg로 이 OpenEXR 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요하고, 열리지 않는 종류의 OpenEXR 파일도 있습니다. 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	This camera raw photo can't be opened: this computer doesn't know the camera's format, or the file is damaged. Convert it to PNG or JPEG.	이 카메라 RAW 사진을 열 수 없습니다. 이 컴퓨터가 모르는 카메라 형식이거나 파일이 손상되었습니다. PNG 또는 JPEG로 변환하세요.
+ 	The end of this camera raw file is missing, so it can't be opened. Copy it from the camera or memory card again.	이 카메라 RAW 파일은 뒷부분이 없어 열 수 없습니다. 카메라나 메모리 카드에서 다시 복사하세요.

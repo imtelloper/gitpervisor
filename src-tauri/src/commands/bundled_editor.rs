@@ -26,10 +26,9 @@ pub(super) struct BundledEditor {
     pub debug_exe_env: &'static str,
     /// 설정 · 최근 파일 · 복구 사본을 둘 폴더를 편집기에 알리는 환경변수(업스트림이 읽는 이름 그대로).
     pub data_dir_env: &'static str,
-    /// 사용자의 FFmpeg 실행 파일 경로를 편집기에 알리는 환경변수(그 편집기의 패치가 읽는 이름 그대로).
+    /// 사용자의 FFmpeg 실행 파일 경로를 편집기에 알리는 환경변수(그 편집기의 패치가 읽는 이름 그대로). 아직 없으면 받을 때 놓일
+    /// 자리를 넘기고, 켜 둔 편집기가 거기에 생긴 것을 알아챈다(figvisor 0018 · filmvisor 0090 · pdfvisor 0068).
     pub ffmpeg_env: &'static str,
-    /// 켜 둔 동안 `ffmpeg_env` 의 자리에 파일이 생기면 알아채는가. 아니면 지금 있는 FFmpeg 만 알린다.
-    pub notices_new_ffmpeg: bool,
     /// 파일을 열 때 `--` 앞에 붙이는 인자.
     pub open_file_args: &'static [&'static str],
 }
@@ -105,7 +104,7 @@ impl BundledEditor {
             Ok(found) => Some(found.ffmpeg),
             Err(e) => {
                 log::info!("{} 을 FFmpeg 없이 띄운다: {}", self.name, e.message);
-                self.notices_new_ffmpeg.then(|| ffmpeg_to_come(app, state.inner())).flatten()
+                ffmpeg_to_come(app, state.inner())
             }
         };
         // 자식을 떼어 띄울 뿐 Gitpervisor 가 꺼질 때 죽이지 않는다 — 편집기 창의 저장 안 한 작업을 잃는다.

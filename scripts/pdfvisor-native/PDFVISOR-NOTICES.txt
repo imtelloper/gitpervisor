@@ -888,6 +888,10 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/ui-egui/src/tools/edit_text_ui/background.rs
       crates/ui-egui/src/tools/edit_text_ui/draft.rs
       crates/ui-egui/tests/it/editing.rs
+  0068-an-ffmpeg-that-comes-later.patch — an FFmpeg that comes later
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      i18n/locales/ko/pdfcraft.tsv
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition
