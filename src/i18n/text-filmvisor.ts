@@ -9,7 +9,7 @@ const ko = {
   launchFailed: (reason: string) => `Filmvisor 를 열지 못했습니다: ${reason}`,
   ffmpegOffer: "FFmpeg가 없어 캠코더 · 방송용 영상과 일부 OpenEXR 이미지를 열지 못하고, 일부 형식으로는 내보낼 수 없습니다.",
   ffmpegGet: "FFmpeg 받기",
-  ffmpegReady: "FFmpeg를 받았습니다. Filmvisor를 다시 켜면 적용됩니다.",
+  ffmpegReady: "FFmpeg를 받았습니다. 열려 있는 Filmvisor에서 바로 쓸 수 있습니다.",
   ffmpegFailed: (reason: string) => `FFmpeg를 받지 못했습니다: ${reason}`,
 };
 
@@ -20,7 +20,7 @@ export const filmvisorText = defineText(ko, {
     launchFailed: (reason) => `Couldn't open Filmvisor: ${reason}`,
     ffmpegOffer: "Without FFmpeg, camcorder and broadcast footage and some OpenEXR images won't open, and some export formats aren't available.",
     ffmpegGet: "Get FFmpeg",
-    ffmpegReady: "FFmpeg is ready. Restart Filmvisor to use it.",
+    ffmpegReady: "FFmpeg is ready. You can use it in Filmvisor right away.",
     ffmpegFailed: (reason) => `Couldn't download FFmpeg: ${reason}`,
   },
 });

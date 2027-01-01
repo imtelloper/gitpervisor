@@ -126,22 +126,37 @@ fn managed_root(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_local_data_dir().ok().map(|d| d.join("tools"))
 }
 
-fn managed_ffmpeg(app: &AppHandle) -> Option<PathBuf> {
+/// 이 앱이 받는 FFmpeg 가 놓이는 자리. 아직 받지 않았을 수 있다.
+fn managed_target(root: &Path) -> Option<PathBuf> {
     let spec = ffmpeg_spec()?;
+    Some(root.join(format!("ffmpeg-{}", spec.version)).join(spec.exe_rel))
+}
+
+/// FFmpeg 를 못 찾았을 때, 받으면 놓일 자리 — 켜 둔 편집기가 받은 즉시 쓰게 미리 알려 준다.
+/// 설정에 경로를 적어 뒀으면 그것만 쓰므로(`find_ffmpeg` ①) 없다.
+pub(crate) fn ffmpeg_to_come(app: &AppHandle, state: &AppState) -> Option<PathBuf> {
+    if explicit_ffmpeg(state).is_some() {
+        return None;
+    }
+    managed_target(&managed_root(app)?)
+}
+
+fn managed_ffmpeg(app: &AppHandle) -> Option<PathBuf> {
     let root = managed_root(app)?;
-    let current = root.join(format!("ffmpeg-{}", spec.version)).join(spec.exe_rel);
+    let current = managed_target(&root)?;
     // Linux 는 앞선 판(ARM 의 9.0.1, 그 전의 7.0.2)을 받아 둔 사용자가 있다 — 새 판을 받기 전까지 그것을 계속 쓴다.
     [current, root.join("ffmpeg-9.0.1/ffmpeg"), root.join("ffmpeg-7.0.2/ffmpeg")].into_iter().find(|p| p.is_file())
 }
 
+/// 설정에 적은 FFmpeg 경로. 비어 있으면 없다.
+fn explicit_ffmpeg(state: &AppState) -> Option<PathBuf> {
+    let s = state.settings.read().unwrap_or_else(|e| e.into_inner());
+    s.video_ffmpeg_path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
 pub(crate) fn find_ffmpeg(app: &AppHandle, state: &AppState) -> Result<FfmpegBin, IpcError> {
     // ① 설정 명시 경로 — 지정했으면 그것만(조용한 폴백 금지, tools/runner.rs와 동일 원칙).
-    let explicit = {
-        let s = state.settings.read().unwrap_or_else(|e| e.into_inner());
-        s.video_ffmpeg_path.clone()
-    };
-    if let Some(e) = explicit.filter(|s| !s.trim().is_empty()) {
-        let p = PathBuf::from(e.trim());
+    if let Some(p) = explicit_ffmpeg(state) {
         if crate::tools::runner::is_real_exe(&p) {
             return Ok(FfmpegBin {
                 ffprobe: sibling_probe(&p),
@@ -2803,15 +2818,12 @@ async fn ensure_ffmpeg(app: &AppHandle, ch: &Channel<String>) -> Result<(), IpcE
         Some(inner) => temp.join(inner),
         None => temp.clone(),
     };
-    std::fs::remove_dir_all(&dest).ok();
-    std::fs::rename(&src, &dest).map_err(|e| io(text_video::video_install_move_failed(&e)))?;
-    std::fs::remove_dir_all(&temp).ok();
-
+    // 실행 권한은 옮기기 전에 준다 — 켜 둔 Filmvisor 는 dest 에 파일이 보이는 순간 실행한다.
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
         for rel in [spec.exe_rel, spec.probe_rel] {
-            let bin = dest.join(rel);
+            let bin = src.join(rel);
             if let Ok(meta) = std::fs::metadata(&bin) {
                 let mut perm = meta.permissions();
                 perm.set_mode(0o755);
@@ -2819,6 +2831,9 @@ async fn ensure_ffmpeg(app: &AppHandle, ch: &Channel<String>) -> Result<(), IpcE
             }
         }
     }
+    std::fs::remove_dir_all(&dest).ok();
+    std::fs::rename(&src, &dest).map_err(|e| io(text_video::video_install_move_failed(&e)))?;
+    std::fs::remove_dir_all(&temp).ok();
     std::fs::write(dest.join(".ok"), spec.version).map_err(|e| io(text_video::video_marker_write_failed(&e)))?;
     send_progress(ch, "done", None, None);
     Ok(())

@@ -10,7 +10,7 @@ use tauri::{AppHandle, Manager, State};
 use super::open::spawn_launcher;
 use super::projects::project_path;
 use super::tree::resolve_in_repo;
-use super::video::find_ffmpeg;
+use super::video::{ffmpeg_to_come, find_ffmpeg};
 use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_bundled_editor;
 use crate::state::AppState;
@@ -28,6 +28,8 @@ pub(super) struct BundledEditor {
     pub data_dir_env: &'static str,
     /// 사용자의 FFmpeg 실행 파일 경로를 편집기에 알리는 환경변수(그 편집기의 패치가 읽는 이름 그대로).
     pub ffmpeg_env: &'static str,
+    /// 켜 둔 동안 `ffmpeg_env` 의 자리에 파일이 생기면 알아채는가. 아니면 지금 있는 FFmpeg 만 알린다.
+    pub notices_new_ffmpeg: bool,
     /// 파일을 열 때 `--` 앞에 붙이는 인자.
     pub open_file_args: &'static [&'static str],
 }
@@ -98,11 +100,16 @@ impl BundledEditor {
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| IpcError::new(ErrorCode::Io, text_bundled_editor::data_dir_create_failed(self.name, &data_dir.display(), &e)))?;
         // FFmpeg 가 없어도 편집기는 뜬다 — 그것이 필요한 파일을 만났을 때 편집기가 스스로 안내한다.
-        let ffmpeg = find_ffmpeg(app, app.state::<AppState>().inner())
-            .map_err(|e| log::info!("{} 에 FFmpeg 를 알리지 않고 띄운다: {}", self.name, e.message))
-            .ok();
+        let state = app.state::<AppState>();
+        let ffmpeg = match find_ffmpeg(app, state.inner()) {
+            Ok(found) => Some(found.ffmpeg),
+            Err(e) => {
+                log::info!("{} 을 FFmpeg 없이 띄운다: {}", self.name, e.message);
+                self.notices_new_ffmpeg.then(|| ffmpeg_to_come(app, state.inner())).flatten()
+            }
+        };
         // 자식을 떼어 띄울 뿐 Gitpervisor 가 꺼질 때 죽이지 않는다 — 편집기 창의 저장 안 한 작업을 잃는다.
-        spawn_launcher(self.command(&exe, &data_dir, ffmpeg.as_ref().map(|f| f.ffmpeg.as_path()), file), self.name)
+        spawn_launcher(self.command(&exe, &data_dir, ffmpeg.as_deref(), file), self.name)
             .map_err(|e| IpcError::new(ErrorCode::Io, text_bundled_editor::launch_failed(self.name, &exe.display(), &e)))
     }
 

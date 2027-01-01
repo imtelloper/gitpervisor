@@ -61195,6 +61195,20 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/media/src/still/exr/tests.rs
       crates/ui-egui/src/app/files.rs
       crates/ui-egui/src/i18n/ko.tsv
+  0090-an-ffmpeg-that-comes-while-the-app-runs.patch — an ffmpeg that comes while the app runs.
+      crates/engine/src/commands.rs
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/export/src/ffmpeg.rs
+      crates/export/src/registry.rs
+      crates/media/src/still/exr.rs
+      crates/media/src/still/exr/packed.rs
+      crates/media/src/still/exr/tests.rs
+      crates/media/src/still/system.rs
+      crates/ui-egui/src/app.rs
+      crates/ui-egui/src/app/files.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/panels/project_views.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3

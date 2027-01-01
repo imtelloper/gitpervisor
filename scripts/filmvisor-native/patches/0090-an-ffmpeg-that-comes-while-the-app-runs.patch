@@ -1,0 +1,458 @@
+Filmvisor patch 0090 — an ffmpeg that comes while the app runs.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+An FFmpeg got while the app runs is used from then on. The environment may
+name the place where one is going to be: once a file is there, imports,
+exports, OpenEXR files and photos go through it, every file of the open
+project is opened anew when it is next shown, and the status line says that
+it is ready. The texts that said to restart the app no longer do, but for
+those about another FFmpeg than the one in use.
+
+An OpenEXR file that holds nothing FFmpeg could be given, such as colours
+of 32 bits in HTJ2K or LJ2K, no longer asks for FFmpeg.
+
+diff --git a/crates/engine/src/commands.rs b/crates/engine/src/commands.rs
+index d9dc9f1..ec2cffc 100644
+--- a/crates/engine/src/commands.rs
++++ b/crates/engine/src/commands.rs
+@@ -1275,6 +1275,7 @@ fn import_paths(
+     // Settings ▸ Media ▸ Import image sequences on, a single numbered still is detected.
+     let as_sequence = p.get("imageSequence").and_then(Value::as_bool).unwrap_or(false);
+     let detect = !as_sequence && s.prefs.media.import_image_sequences && paths.len() == 1;
++    crate::ffmpeg_bridge::look(s);
+     // FFmpeg may read a picture that nothing here does: what it leaves comes in by [`import_converted`]
+     let whole = s.media.converts() && !p.is_null();
+     for path in paths {
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 997d9ea..2521a6f 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -153,6 +153,8 @@ pub const FAILURES: [&str; 12] = [
+ /// What the interface tells about files that go through FFmpeg ([`Event::Ffmpeg`]).
+ #[derive(Clone, Debug, PartialEq, serde::Serialize)]
+ pub enum Notice {
++    /// FFmpeg was got while the app runs, and is in use from now on.
++    Found,
+     /// FFmpeg would open the file `reason` names, but there is none.
+     Missing { reason: String },
+     /// A copy of file `name` is being made.
+@@ -1355,7 +1357,36 @@ pub(crate) fn configure(s: &Session, cache: &Path) {
+     if s.media.bridge().is_some_and(|b| b.dir == dir) {
+         return;
+     }
+-    let ffmpeg = std::env::var_os(FFMPEG_ENV).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file());
++    connect(s, named(), dir);
++}
++
++/// The FFmpeg that [`FFMPEG_ENV`] names, if it is there: where none is, Gitpervisor names the one it would get.
++fn named() -> Option<PathBuf> {
++    std::env::var_os(FFMPEG_ENV).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file())
++}
++
++/// Take the named FFmpeg if it came since the app started.
++// ponytail: looks at one file in each frame, only where there is no FFmpeg; now and then if that is ever felt
++pub(crate) fn look(s: &mut Session) {
++    if s.media.converts() {
++        return;
++    }
++    if let (Some(ffmpeg), Some(cache)) = (named(), s.media_cache_dir()) {
++        connect(s, Some(ffmpeg), cache.join("ffmpeg-cache"));
++        open_anew(s);
++    }
++}
++
++/// Every file of the project is opened anew when it is next shown, as those of a project just opened are: with the FFmpeg that
++/// came more of them open, and copies of the others are asked for.
++pub(crate) fn open_anew(s: &mut Session) {
++    let files = s.project.items.values().filter(|i| i.as_media().is_some_and(|m| !m.offline && matches!(m.media, MediaRef::File { .. })));
++    files.for_each(|i| s.media.remove(i.id));
++    s.bump_view();
++    s.events.push(Event::Ffmpeg(Notice::Found));
++}
++
++fn connect(s: &Session, ffmpeg: Option<PathBuf>, dir: PathBuf) {
+     trim(&dir, None, MAX_BYTES, SystemTime::now());
+     filmcraft_export::set_ffmpeg(ffmpeg.clone());
+     let bridge = ffmpeg.map(|ffmpeg| Arc::new(Bridge::new(ffmpeg, dir)));
+@@ -1413,6 +1444,7 @@ pub(crate) fn shortfalls(s: &Session, items: &[u64]) -> Vec<String> {
+ 
+ /// Use the copies whose jobs ended, and start the jobs asked for since. Called on every frame.
+ pub(crate) fn poll(s: &mut Session) {
++    look(s);
+     let Some(bridge) = s.media.bridge() else { return };
+     let finished = |s: &Session, id: u64| s.jobs.iter().find(|j| j.id == id).is_none_or(|j| j.progress.finished.load(Ordering::Acquire));
+     while let Some(i) = s.copies.jobs.iter().position(|p| finished(s, p.job)) {
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 719fb5f..8967271 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -13,7 +13,7 @@ use serde_json::json;
+ 
+ use crate::ffmpeg_bridge::{
+     Bridge, DAMAGED, Deep, EYE_UNREAD, Heard, NO_DECODER, NO_OTHER_EYE, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, ONE_EYE, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms, exr_reader,
+-    no_picture, ours, poll, trim, with_views,
++    no_picture, open_anew, ours, poll, trim, with_views,
+ };
+ use crate::media_test_util::tmp_dir;
+ use crate::{Event, Session};
+@@ -470,6 +470,33 @@ fn without_ffmpeg_a_file_is_refused_by_name() {
+     assert!(matches!(&told[..], [Notice::Missing { reason }] if e.contains(reason.as_str())), "{told:?}");
+ }
+ 
++/// With an FFmpeg got since, what the project has of its files is opened anew, and files refused before come in.
++#[test]
++fn an_ffmpeg_that_comes_later_is_used() {
++    let Some(rig) = Rig::new("ffmpeg-later") else { return };
++    let silent = rig.make("eac3.mkv", "25", 2, &["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-c:a", "eac3"]);
++    let refused = rig.make("clip.ts", "25", 2, &["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"]);
++    let mut s = Session::default();
++    s.execute("file.import", json!({"paths": [silent]})).unwrap();
++    let item = only_item(&s);
++    assert!(source(&s, item).audio(48_000, 4_800, 48_000).is_err());
++    s.execute("file.import", json!({"paths": [refused]})).unwrap_err();
++    poll(&mut s);
++    assert!(notices(&mut s).iter().all(|n| matches!(n, Notice::Missing { .. })) && s.jobs.is_empty());
++
++    rig.attach(&s);
++    let clean = s.is_dirty();
++    open_anew(&mut s);
++    assert_eq!((notices(&mut s), s.is_dirty()), (vec![Notice::Found], clean));
++    source(&s, item);
++    run_jobs(&mut s);
++    assert_tone(&source(&s, item));
++    let r = s.execute("file.import", json!({"paths": [refused]})).unwrap();
++    assert_eq!(r["errors"], json!([]));
++    run_jobs(&mut s);
++    assert_eq!(s.project.items.values().filter(|i| i.as_media().is_some()).count(), 2);
++}
++
+ const TAGS: &str = "colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+ 
+ struct Rig {
+diff --git a/crates/export/src/ffmpeg.rs b/crates/export/src/ffmpeg.rs
+index 14a8420..10d0bfd 100644
+--- a/crates/export/src/ffmpeg.rs
++++ b/crates/export/src/ffmpeg.rs
+@@ -33,7 +33,7 @@ use crate::{
+ };
+ 
+ /// Why an export that takes FFmpeg can't be made without one. The interface translates it.
+-pub const MISSING: &str = "This takes FFmpeg. Get it in Gitpervisor and restart Filmvisor.";
++pub const MISSING: &str = "This takes FFmpeg. Get it in Gitpervisor.";
+ 
+ /// Why it can't be made with this one. The interface translates it.
+ pub const NO_ENCODER: &str = "The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.";
+diff --git a/crates/export/src/registry.rs b/crates/export/src/registry.rs
+index 919fcb0..7d2d5e3 100644
+--- a/crates/export/src/registry.rs
++++ b/crates/export/src/registry.rs
+@@ -421,10 +421,10 @@ pub fn unavailable_reason(format: Format) -> Option<&'static str> {
+     }
+     Some(match format {
+         Format::H264 | Format::Hevc | Format::Av1 => {
+-            "This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card, or FFmpeg for H.264 and H.265: get it in Gitpervisor and restart Filmvisor. QuickTime (Motion JPEG) works on every computer."
++            "This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card, or FFmpeg for H.264 and H.265: get it in Gitpervisor. QuickTime (Motion JPEG) works on every computer."
+         }
+         Format::Aac => {
+-            "This computer has no AAC encoder. Windows and macOS supply one with the system; elsewhere FFmpeg does: get it in Gitpervisor and restart Filmvisor. FLAC and MP3 work on every computer."
++            "This computer has no AAC encoder. Windows and macOS supply one with the system; elsewhere FFmpeg does: get it in Gitpervisor. FLAC and MP3 work on every computer."
+         }
+         Format::MxfOp1a => return ffmpeg::encoder_of(format).and_then(|encoder| ffmpeg::refusal(encoder, false)),
+         _ => "Not supported in this version: choose another format.",
+diff --git a/crates/media/src/still/exr.rs b/crates/media/src/still/exr.rs
+index fd4e864..229282d 100644
+--- a/crates/media/src/still/exr.rs
++++ b/crates/media/src/still/exr.rs
+@@ -59,11 +59,11 @@ const MAX_BLOCK_BYTES_AT_ONCE: usize = 64 << 20;
+ 
+ /// Every text of this module that ends up inside a message, for the interface to translate there.
+ pub const TEXTS: [&str; 4] = [NO_FFMPEG, NO_COMPRESSION, NO_PICTURE, CUT_OFF];
+-/// What a file in a compression that takes a [`Reader`] says after the compression's name where there is none.
++/// What a file in a compression that takes a [`Reader`] says after the compression's name where there is none, and it is all that lacks.
+ pub const NO_FFMPEG: &str =
+-    "compression in OpenEXR files is read with FFmpeg. Get it in Gitpervisor and restart Filmvisor, or save the file again with ZIP compression or none.";
+-/// And where there is one.
+-pub const NO_COMPRESSION: &str = "compression in this OpenEXR file could not be read with FFmpeg either. Save the file again with ZIP compression or none.";
++    "compression in OpenEXR files is read with FFmpeg. Get it in Gitpervisor, or save the file again with ZIP compression or none.";
++/// And where a reader doesn't help: it has nothing to be given of the file, or doesn't read it.
++pub const NO_COMPRESSION: &str = "compression in this OpenEXR file can't be read with FFmpeg either. Save the file again with ZIP compression or none.";
+ const NO_PICTURE: &str = "EXR has no R, G, B or Y channel";
+ const CUT_OFF: &str = "the EXR file is cut off";
+ 
+@@ -414,9 +414,8 @@ pub fn decode(name: &str, b: &[u8]) -> Result<Decoded> {
+             Ok((compressed_pixels_le, area))
+         };
+         let blocks = offsets.iter().enumerate().map(block).collect::<Result<Vec<_>>>()?;
+-        let unpacked = if header.deep { None } else { packed::unpack(header, &shown, &blocks) };
+-        let why = if reader().is_some() { NO_COMPRESSION } else { NO_FFMPEG };
+-        Some(unpacked.ok_or_else(|| MediaError::Unsupported(format!("{name}: {:?} {why}", header.compression)))?)
++        let unpacked = if header.deep { Err(NO_COMPRESSION) } else { packed::unpack(header, &shown, &blocks) };
++        Some(unpacked.map_err(|why| MediaError::Unsupported(format!("{name}: {:?} {why}", header.compression)))?)
+     };
+     let channels: Cow<[Stored]> = if unpacked.is_some() || header.deep { Cow::Owned(of_shown(header.deep)) } else { Cow::Borrowed(&picture.channels) };
+     let block = |n: usize| {
+diff --git a/crates/media/src/still/exr/packed.rs b/crates/media/src/still/exr/packed.rs
+index 8f9e4b4..6bed1d7 100644
+--- a/crates/media/src/still/exr/packed.rs
++++ b/crates/media/src/still/exr/packed.rs
+@@ -14,7 +14,7 @@ use flate2::write::ZlibEncoder;
+ use half::f16;
+ use rayon::prelude::*;
+ 
+-use super::{Compression, Header, MAX_BLOCK_BYTES_AT_ONCE, SampleType, Vec2, components, magic_number, reader};
++use super::{Compression, Header, MAX_BLOCK_BYTES_AT_ONCE, NO_COMPRESSION, NO_FFMPEG, SampleType, Vec2, components, magic_number, reader};
+ 
+ /// A block of the file: its bytes, and where its pixels lie in the data window.
+ pub(super) type Packed = (Vec<u8>, IntegerBounds);
+@@ -61,8 +61,9 @@ struct Codestream {
+ /// That a channel has no more numbers in a square of DWA.
+ const END: u16 = 0xff00;
+ 
+-/// The `blocks` of a part of flat pixels, each as an [`UncompressedBlock`] would hold it of the `shown` channels alone.
+-pub(super) fn unpack(header: &Header, shown: &[usize], blocks: &[Packed]) -> Option<Vec<Vec<u8>>> {
++/// The `blocks` of a part of flat pixels, each as an [`UncompressedBlock`] would hold it of the `shown` channels alone; or why not,
++/// which is [`NO_FFMPEG`] only where a [`Reader`] is what lacks.
++pub(super) fn unpack(header: &Header, shown: &[usize], blocks: &[Packed]) -> Result<Vec<Vec<u8>>, &'static str> {
+     let channels = &header.channels.list[..];
+     let take = |(bytes, area): &Packed| match header.compression {
+         // one that would not have shrunk
+@@ -75,12 +76,13 @@ pub(super) fn unpack(header: &Header, shown: &[usize], blocks: &[Packed]) -> Opt
+         _ => None,
+     };
+     let taken: Vec<_> = if header.max_block_byte_size() > MAX_BLOCK_BYTES_AT_ONCE {
+-        blocks.iter().map(take).collect::<Option<_>>()?
++        blocks.iter().map(take).collect::<Option<_>>()
+     } else {
+-        blocks.par_iter().map(take).collect::<Option<_>>()?
+-    };
++        blocks.par_iter().map(take).collect()
++    }
++    .ok_or(NO_COMPRESSION)?;
+     let (planes, lossy): (Vec<_>, Vec<_>) = taken.into_iter().unzip();
+-    let decoded = Decoded::of(&lossy)?;
++    let decoded = Decoded::of(&lossy).ok_or_else(|| if reader().is_some() { NO_COMPRESSION } else { NO_FFMPEG })?;
+     let whole = |(n, planes): (usize, Vec<Plane>)| {
+         let area = blocks[n].1;
+         let samples = |(plane, k): (Plane, &usize)| match plane {
+@@ -105,7 +107,7 @@ pub(super) fn unpack(header: &Header, shown: &[usize], blocks: &[Packed]) -> Opt
+         }
+         Some(whole)
+     };
+-    planes.into_par_iter().enumerate().map(whole).collect()
++    planes.into_par_iter().enumerate().map(whole).collect::<Option<_>>().ok_or(NO_COMPRESSION)
+ }
+ 
+ fn as_half(v: f32) -> Sample {
+diff --git a/crates/media/src/still/exr/tests.rs b/crates/media/src/still/exr/tests.rs
+index abb8c7a..ff359c6 100644
+--- a/crates/media/src/still/exr/tests.rs
++++ b/crates/media/src/still/exr/tests.rs
+@@ -574,14 +574,41 @@ fn damaged_blocks_of_other_compressions_are_no_panics() {
+     set_reader(None);
+ }
+ 
+-/// Every compression we don't read is named, wherever the file opens, with what to do about it: to get an FFmpeg only where there
+-/// is none.
++/// To get an FFmpeg is said only of files it would read: not of those whose colours have 32 bits, nor of one whose blocks nothing
++/// reads.
++#[test]
++fn an_ffmpeg_is_asked_for_only_where_it_helps() {
++    let _only = READER_TEST.lock().unwrap_or_else(PoisonError::into_inner);
++    set_reader(None);
++    let why = |f: &[u8]| decode("a.exr", f).err().map(|e| e.to_string()).unwrap();
++    for f in [
++        &include_bytes!("samples/b44-chroma.exr")[..],
++        include_bytes!("samples/dwaa-layers.exr"),
++        include_bytes!("samples/htj2k-channels.exr"),
++        include_bytes!("samples/lj2k-channels.exr"),
++    ] {
++        assert!(why(f).ends_with(NO_FFMPEG), "{}", why(f));
++    }
++    const RGBA_FLOAT: &[(&str, u32)] = &[("A", 2), ("B", 2), ("G", 2), ("R", 2)];
++    for (comp, name) in [(10, "HTJ2K256"), (11, "HTJ2K32"), (12, "LJ2K")] {
++        for channels in [RGBA_FLOAT, RGBA_HALF] {
++            let mut f = exr_file(channels, [0, 0, 5, 0], [0, 0, 5, 0], comp, pattern);
++            // its one block shrank, by a byte
++            let at = f.len() - channels.iter().map(|(_, kind)| if *kind == 1 { 12 } else { 24 }).sum::<usize>();
++            f.pop();
++            f[at - 4] -= 1;
++            assert!(why(&f).ends_with(&format!("{name} {NO_COMPRESSION}")), "{}", why(&f));
++        }
++    }
++}
++
++/// Every compression we don't read is named, wherever the file opens, with what to do about it.
+ #[test]
+ fn other_compressions_are_refused_by_name() {
+     let _only = READER_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+     let names = ["B44", "B44A", "DWAA", "DWAB", "HTJ2K256", "HTJ2K32", "LJ2K"];
+     let at_a_loss: Arc<Reader> = Arc::new(|_, _| None);
+-    for (reader, why) in [(None, NO_FFMPEG), (Some(at_a_loss), NO_COMPRESSION)] {
++    for (reader, whys) in [(None, &[NO_FFMPEG, NO_COMPRESSION][..]), (Some(at_a_loss), &[NO_COMPRESSION])] {
+         set_reader(reader);
+         for (comp, compression) in (6..).zip(names) {
+             let mut f = exr_file(RGBA_HALF, [0, 0, 5, 0], [0, 0, 5, 0], comp, pattern);
+@@ -589,12 +616,12 @@ fn other_compressions_are_refused_by_name() {
+             let at = f.len() - 48;
+             f.pop();
+             f[at - 4] -= 1;
+-            let why = format!("a_0001.exr: {compression} {why}");
++            let why = |m: &str| whys.iter().any(|why| m == format!("a_0001.exr: {compression} {why}"));
+             let e = crate::open_bytes("a_0001.exr", f.clone().into(), &[]).err().expect(compression);
+-            assert!(matches!(e, MediaError::Unsupported(m) if m == why));
++            assert!(matches!(e, MediaError::Unsupported(m) if why(&m)));
+             let loader: crate::sequence::FrameLoader = Arc::new(move |_: &str| Ok(f.clone()));
+             let e = crate::sequence::ImageSequenceSource::new("a", vec![Some("a_0001.exr".into())], FrameRate::FPS_24, loader).err().expect(compression);
+-            assert!(matches!(e, MediaError::Unsupported(m) if m == why));
++            assert!(matches!(e, MediaError::Unsupported(m) if why(&m)));
+         }
+     }
+     set_reader(None);
+diff --git a/crates/media/src/still/system.rs b/crates/media/src/still/system.rs
+index d9945ab..de4a8fd 100644
+--- a/crates/media/src/still/system.rs
++++ b/crates/media/src/still/system.rs
+@@ -124,8 +124,8 @@ pub fn texts() -> impl Iterator<Item = &'static str> {
+     .into_iter()
+     .chain(SHORTFALLS.into_iter().flat_map(|(noted, told)| [noted, told]))
+ }
+-const NO_HEIF_WINDOWS: &str = "this computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Filmvisor. You can also convert the photo to PNG or JPEG.";
+-const NO_AVIF_WINDOWS: &str = "this computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Filmvisor. You can also convert the image to PNG or JPEG.";
++const NO_HEIF_WINDOWS: &str = "this computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the photo to PNG or JPEG.";
++const NO_AVIF_WINDOWS: &str = "this computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the image to PNG or JPEG.";
+ // not the FFmpeg of Gitpervisor: the one it gets has no JPEG XL decoder
+ const NO_JXL_WINDOWS: &str = "this computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG.";
+ const NO_RAW_WINDOWS: &str =
+@@ -133,7 +133,7 @@ const NO_RAW_WINDOWS: &str =
+ const NO_PICTURE_MACOS: &str = "this Mac can't open the photo. Convert it to PNG or JPEG.";
+ const NO_JXL_MACOS: &str = "this Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.";
+ const NO_HEIF_OR_AVIF: &str =
+-    "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.";
++    "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG.";
+ const NO_JXL: &str = "JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.";
+ const NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.";
+ const NO_RAW: &str = "on this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.";
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 9669c28..a74a2a6 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -451,12 +451,13 @@ impl FilmcraftApp {
+     fn ffmpeg_status(&mut self, notice: filmcraft_engine::ffmpeg_bridge::Notice) {
+         use filmcraft_engine::ffmpeg_bridge::Notice;
+         match notice {
++            Notice::Found => self.status(tl!("FFmpeg is ready. Files that didn't open can be imported now.")),
+             // beside the refusals of the same import, once for all of them
+             Notice::Missing { reason } => {
+                 if !self.ui.status.contains(&reason) {
+                     self.ui.status = reason;
+                 }
+-                let hint = tl!("Get FFmpeg in Gitpervisor and restart Filmvisor to open such files.");
++                let hint = tl!("Get FFmpeg in Gitpervisor to open such files.");
+                 if !self.ui.status.contains(hint) {
+                     self.ui.status = format!("{}. {hint}", self.ui.status.trim_end_matches('.'));
+                 }
+diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+index 7facfc8..9bffa80 100644
+--- a/crates/ui-egui/src/app/files.rs
++++ b/crates/ui-egui/src/app/files.rs
+@@ -310,7 +310,8 @@ mod tests {
+             attribute("pixelAspectRatio", "float", &1f32.to_le_bytes()),
+             attribute("screenWindowCenter", "v2f", &[0; 8]),
+             attribute("screenWindowWidth", "float", &1f32.to_le_bytes()),
+-            vec![0; 200],
++            // the header's end, no offset, and the block at line 0: 14 bytes to each channel's 4 x 4
++            [vec![0; 13], 42i32.to_le_bytes().to_vec(), vec![0; 42]].concat(),
+         ];
+         let dir = tempfile::tempdir().unwrap();
+         let path = dir.path().join("smoke.exr");
+@@ -322,7 +323,7 @@ mod tests {
+         dropped.import_paths(&ctx, vec![path.to_string_lossy().into_owned()]);
+         crate::i18n::set_lang(&ctx, crate::i18n::code_lang("ko").unwrap());
+         let shown = [picked, dropped].map(|app| crate::app::photos::translated(app.ui.status));
+-        assert_eq!(shown[0], "smoke.exr: B44 압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하거나, 파일을 ZIP 압축이나 무압축으로 다시 저장해 주세요.");
++        assert_eq!(shown[0], "smoke.exr: B44 압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. Gitpervisor에서 FFmpeg를 받거나, 파일을 ZIP 압축이나 무압축으로 다시 저장해 주세요.");
+         assert_eq!(shown[0], shown[1]);
+     }
+ 
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 5829457..7d65dfe 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -4329,9 +4329,9 @@
+ 	bin must be a Project bin id, not {value}	빈에는 프로젝트 빈 ID를 지정해야 합니다({value}은(는) 사용할 수 없음)
+ 	A non-linear video editor. Based on FilmCraft, dual-licensed MIT OR Apache-2.0.	비선형 비디오 편집기. FilmCraft(MIT OR Apache-2.0)를 바탕으로 만들었습니다.
+ 	Shows the version and the project this app is based on.	버전과, 이 앱의 바탕이 된 프로젝트를 표시합니다.
+-	This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card, or FFmpeg for H.264 and H.265: get it in Gitpervisor and restart Filmvisor. QuickTime (Motion JPEG) works on every computer.	이 컴퓨터에는 이 형식의 인코더가 없습니다. Windows와 macOS는 시스템이나 그래픽 드라이버가 제공합니다. Linux에서는 NVIDIA 그래픽 카드가 필요하고, H.264와 H.265는 FFmpeg로도 됩니다. FFmpeg는 Gitpervisor에서 받고 Filmvisor를 다시 시작하세요. QuickTime (Motion JPEG)은 모든 컴퓨터에서 됩니다.
+-	This computer has no AAC encoder. Windows and macOS supply one with the system; elsewhere FFmpeg does: get it in Gitpervisor and restart Filmvisor. FLAC and MP3 work on every computer.	이 컴퓨터에는 AAC 인코더가 없습니다. Windows와 macOS는 시스템이 제공하고, 그 밖에서는 FFmpeg로 만듭니다. FFmpeg는 Gitpervisor에서 받고 Filmvisor를 다시 시작하세요. FLAC과 MP3는 모든 컴퓨터에서 됩니다.
+-	This takes FFmpeg. Get it in Gitpervisor and restart Filmvisor.	FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요.
++	This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card, or FFmpeg for H.264 and H.265: get it in Gitpervisor. QuickTime (Motion JPEG) works on every computer.	이 컴퓨터에는 이 형식의 인코더가 없습니다. Windows와 macOS는 시스템이나 그래픽 드라이버가 제공합니다. Linux에서는 NVIDIA 그래픽 카드가 필요하고, H.264와 H.265는 FFmpeg로도 됩니다. FFmpeg는 Gitpervisor에서 받을 수 있습니다. QuickTime (Motion JPEG)은 모든 컴퓨터에서 됩니다.
++	This computer has no AAC encoder. Windows and macOS supply one with the system; elsewhere FFmpeg does: get it in Gitpervisor. FLAC and MP3 work on every computer.	이 컴퓨터에는 AAC 인코더가 없습니다. Windows와 macOS는 시스템이 제공하고, 그 밖에서는 FFmpeg로 만듭니다. FFmpeg는 Gitpervisor에서 받을 수 있습니다. FLAC과 MP3는 모든 컴퓨터에서 됩니다.
++	This takes FFmpeg. Get it in Gitpervisor.	FFmpeg가 있어야 합니다. Gitpervisor에서 받으세요.
+ 	The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 컴퓨터의 FFmpeg에는 여기에 쓸 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
+ 	MPEG-2 4:2:2 8-bit, 50 Mbps	MPEG-2 4:2:2 8비트, 50 Mbps
+ 	H.264 4:2:2 10-bit	H.264 4:2:2 10비트
+@@ -5703,18 +5703,19 @@
+ 	{name} low	{name} 최솟값
+ 	{name} high	{name} 최댓값
+ 	Convert with FFmpeg	FFmpeg로 변환
+-	Get FFmpeg in Gitpervisor and restart Filmvisor to open such files.	Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하면 이런 파일을 열 수 있습니다.
++	Get FFmpeg in Gitpervisor to open such files.	Gitpervisor에서 FFmpeg를 받으면 이런 파일을 열 수 있습니다.
++	FFmpeg is ready. Files that didn't open can be imported now.	FFmpeg를 쓸 수 있습니다. 열지 못했던 파일을 지금 가져올 수 있습니다.
+ 	{name}: converting with FFmpeg. It opens once that is done.	{name}: FFmpeg로 변환하는 중입니다. 끝나면 열립니다.
+ 	{name}: read from a copy made with FFmpeg.	{name}: FFmpeg로 만든 사본으로 읽습니다.
+ 	{name}: read from a copy made with FFmpeg. Its picture has 8 bits per channel and no transparency.	{name}: FFmpeg로 만든 사본으로 읽습니다. 그림은 채널당 8비트이고 투명도가 없습니다.
+-	this computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Filmvisor. You can also convert the photo to PNG or JPEG.	이 컴퓨터에서는 이 HEIC 사진을 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 HEVC 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요. 사진을 PNG 또는 JPEG로 변환해도 됩니다.
+-	this computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor and restart Filmvisor. You can also convert the image to PNG or JPEG.	이 컴퓨터에서는 이 AVIF 이미지를 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 AV1 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
++	this computer can't open this HEIC photo. Get HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the photo to PNG or JPEG.	이 컴퓨터에서는 이 HEIC 사진을 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 HEVC 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받으세요. 사진을 PNG 또는 JPEG로 변환해도 됩니다.
++	this computer can't open this AVIF image. Get HEIF Image Extensions and AV1 Video Extension from the Microsoft Store, or get FFmpeg in Gitpervisor. You can also convert the image to PNG or JPEG.	이 컴퓨터에서는 이 AVIF 이미지를 열 수 없습니다. Microsoft Store에서 HEIF 이미지 확장과 AV1 비디오 확장을 설치하거나, Gitpervisor에서 FFmpeg를 받으세요. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
+ 	this computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG.	이 컴퓨터에서는 이 JPEG XL 이미지를 열 수 없습니다. Microsoft Store에서 JPEG XL 이미지 확장을 설치하거나(Windows 11 버전 24H2 이상), 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	this computer can't open this camera raw photo. Get Raw Image Extension from the Microsoft Store, or convert the photo to PNG or JPEG.	이 컴퓨터에서는 이 카메라 RAW 사진을 열 수 없습니다. Microsoft Store에서 Raw 이미지 확장을 설치하거나, 사진을 PNG 또는 JPEG로 변환하세요.
+ 	this camera raw photo can't be opened: this computer doesn't know the camera's format, or the file is damaged. Convert it to PNG or JPEG.	이 카메라 RAW 사진을 열 수 없습니다. 이 컴퓨터가 모르는 카메라 형식이거나 파일이 손상되었습니다. PNG 또는 JPEG로 변환하세요.
+ 	this Mac can't open the photo. Convert it to PNG or JPEG.	이 Mac에서 열 수 없는 사진입니다. PNG 또는 JPEG로 변환하세요.
+ 	this Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.	이 Mac에서는 이 JPEG XL 이미지를 열 수 없습니다. macOS 14 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
+-	HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.	이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
++	HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG.	이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.	이 시스템에서 JPEG XL 이미지를 열려면 JPEG XL 지원(libjxl)을 넣어 만든 FFmpeg 8.1 이상이 필요합니다. Gitpervisor 설정에서 그런 FFmpeg를 고르고 Filmvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.	FFmpeg로 이 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	the end of this camera raw file is missing, so it can't be opened. Copy it from the camera or memory card again.	이 카메라 RAW 파일은 뒷부분이 없어 열 수 없습니다. 카메라나 메모리 카드에서 다시 복사하세요.
+@@ -5726,8 +5727,8 @@
+ 	the end of the file is missing, so part of the photo may be empty or broken	파일 뒷부분이 잘려 있어 사진 일부가 비거나 깨져 보일 수 있습니다
+ 	(transparency lost)	(투명 빠짐)
+ 	this computer can't read the picture's transparency, so its transparent parts are now opaque	이 컴퓨터에서 투명 정보를 읽을 수 없어 사진의 투명한 부분이 불투명하게 열렸습니다
+-	compression in OpenEXR files is read with FFmpeg. Get it in Gitpervisor and restart Filmvisor, or save the file again with ZIP compression or none.	압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하거나, 파일을 ZIP 압축이나 무압축으로 다시 저장해 주세요.
+-	compression in this OpenEXR file could not be read with FFmpeg either. Save the file again with ZIP compression or none.	압축을 쓴 이 OpenEXR 파일은 FFmpeg로도 읽지 못했습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.
++	compression in OpenEXR files is read with FFmpeg. Get it in Gitpervisor, or save the file again with ZIP compression or none.	압축을 쓴 OpenEXR 파일은 FFmpeg로 엽니다. Gitpervisor에서 FFmpeg를 받거나, 파일을 ZIP 압축이나 무압축으로 다시 저장해 주세요.
++	compression in this OpenEXR file can't be read with FFmpeg either. Save the file again with ZIP compression or none.	압축을 쓴 이 OpenEXR 파일은 FFmpeg로도 읽을 수 없습니다. ZIP 압축이나 무압축으로 다시 저장해 주세요.
+ 	EXR has no R, G, B or Y channel	이 EXR에는 R · G · B · Y 채널이 없습니다.
+ 	the EXR file is cut off	EXR 파일이 중간에 끊겨 있습니다.
+ 	files are not supported in this version	파일은 이 버전에서 열 수 없습니다
+@@ -6092,7 +6093,7 @@
+ @msg	FLAC: too many audio channels	FLAC에 담기에는 소리 채널이 너무 많습니다
+ @msg	H.264 all-intra export is not supported in this version	H.264 올인트라 내보내기는 이 버전에서 지원하지 않습니다
+ @msg	H.264 High 10: {why}	H.264 High 10: {why}
+-@msg	This takes FFmpeg. Get it in Gitpervisor and restart Filmvisor.	FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요.
++@msg	This takes FFmpeg. Get it in Gitpervisor.	FFmpeg가 있어야 합니다. Gitpervisor에서 받으세요.
+ @msg	The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 컴퓨터의 FFmpeg에는 여기에 쓸 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
+ @msg	encoded in one pass instead of two: {why}	2패스 대신 1패스로 만들었습니다. {why}
+ @msg	MXF holds 23.976, 24, 25, 29.97, 30, 50, 59.94 or 60 frames a second	MXF는 초당 23.976, 24, 25, 29.97, 30, 50, 59.94, 60프레임만 담습니다
+@@ -6163,7 +6164,7 @@
+ @msg	frame reordering	프레임 순서
+ @msg	the keyframe interval	키프레임 간격
+ @msg	to prepare the encoder	인코더 준비
+-@msg	{codec} encoder not available for these settings ({why}). This takes FFmpeg. Get it in Gitpervisor and restart Filmvisor.	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why}). FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요.
++@msg	{codec} encoder not available for these settings ({why}). This takes FFmpeg. Get it in Gitpervisor.	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why}). FFmpeg가 있어야 합니다. Gitpervisor에서 받으세요.
+ @msg	{codec} encoder not available for these settings ({why}). The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why}). 이 컴퓨터의 FFmpeg에는 필요한 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
+ @msg	the system's software encoder: {why}	시스템의 소프트웨어 인코더: {why}
+ @msg	job: Exporting {n} frames ({format})	job: {n}프레임 내보내는 중({format})
+diff --git a/crates/ui-egui/src/panels/project_views.rs b/crates/ui-egui/src/panels/project_views.rs
+index 13bbb43..732fd2d 100644
+--- a/crates/ui-egui/src/panels/project_views.rs
++++ b/crates/ui-egui/src/panels/project_views.rs
+@@ -278,7 +278,7 @@ pub fn media_badge(app: &FilmcraftApp, it: &filmcraft_project::ProjectItem) -> B
+             let hint = !app.session.media.converts() && filmcraft_engine::ffmpeg_bridge::may_help(&st);
+             b.offline_reason = Some(crate::app::photos::translated(st.error)).filter(|e| !e.is_empty());
+             if let Some(reason) = b.offline_reason.as_mut().filter(|_| hint) {
+-                *reason = format!("{reason}. {}", tl!("Get FFmpeg in Gitpervisor and restart Filmvisor to open such files."));
++                *reason = format!("{reason}. {}", tl!("Get FFmpeg in Gitpervisor to open such files."));
+             }
+         } else {
+             b.offline_text = Some(tl!("Media missing"));

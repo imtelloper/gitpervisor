@@ -3,7 +3,7 @@
 Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 을 고쳐 빌드한 것이다. 실행 파일 `filmvisor[.exe]` 로 Gitpervisor
 설치 파일에 함께 실린다(Tauri externalBin, `src-tauri/binaries/filmvisor-<타깃 트리플>[.exe]`). Gitpervisor 는 그것을
 `FILMCRAFT_DATA_DIR=<Gitpervisor 데이터>/filmvisor` 와 함께, 인자 없이 또는 `-- <파일>` 로 띄운다(`src-tauri/src/commands/filmvisor.rs`).
-사용자가 받은 FFmpeg 를 찾았으면 그 절대 경로도 `FILMVISOR_FFMPEG` 로 넘긴다(0009 — FFmpeg 는 싣지도 받아 주지도 않는다).
+사용자가 받은 FFmpeg 를 찾았으면 그 절대 경로도 `FILMVISOR_FFMPEG` 로 넘긴다(0009 — FFmpeg 는 싣지도 받아 주지도 않는다). 없으면 Gitpervisor 가 받을 때 놓일 자리를 넘기고, Filmvisor 는 거기에 파일이 생기면 켜 둔 채로 쓰기 시작한다(0090).
 
 빌드는 `build.mjs` 가 재현하고(공용 부분은 `../native-editor-build.mjs`), 라이선스 검토는 `LICENSES.md`, 설치본에 싣는 고지 전문은
 `FILMVISOR-NOTICES.txt`(build.mjs 가 만든다)에 있다.
@@ -120,6 +120,7 @@ Filmvisor 는 오픈소스 FilmCraft 의 **데스크톱 앱(`apps/filmcraft`)** 
 | 0087 | 깊은(deep) OpenEXR 의 표본을 앞에서 본 그림 한 장으로 합쳐 열고, 파일이 적은 원색 · 흰점(`chromaticities` · `adoptedNeutral`, ACES 등)을 Rec.709 로 바꾼다. B44 · DWA · HTJ2K 는 파일째 넘기던 것을 그만두고, 무손실 부분(원본 그대로인 블록 · zlib · 반복 길이 · 허프만)은 이 앱이 풀고 손실 부분(4×4 · 8×8 칸, JPEG 2000 코드스트림)만 작은 파일로 다시 싸서 사용자의 FFmpeg 에 넘긴다 — 층 · 타일 · Z · float 알파 · 휘도 · 색차가 있어도 되고, FFmpeg 가 건너뛰던 B44 의 `pLinear` 채널도 제 값이다. 손실 칸을 푸는 코드는 여전히 갖지 않는다 |
 | 0088 | OpenEXR 3.5 의 새 압축 둘을 연다. ZSTD 는 FFmpeg 없이 풀고(이미 쓰던 순수 Rust 디코더 ruzstd — 새 의존성 없음, 깊은 데이터 · 타일도), LJ2K 는 HTJ2K 처럼 코드스트림을 사용자의 FFmpeg 에 넘긴 뒤 파일에 적힌 곡선 표를 이 앱이 적용한다. 깊은 데이터에서 앞뒤로 겹치거나 서로를 지나는 부피 표본(ZBack)은 밀도와 빛을 더해 합친다(전에는 시작하는 깊이 순서로만 놓았다) |
 | 0089 | 채널이 다섯 이상이거나 32비트 채널(Z · 물체 번호 등)이 섞인 HTJ2K · LJ2K OpenEXR 을 연다. JPEG 2000 코드스트림에서 묶음(packet) 머리만 읽어 보여 줄 채널의 묶음을 골라 네 성분 이하로 다시 싸고, 푸는 일은 여전히 사용자의 FFmpeg 가 한다. FFmpeg 가 없어서 못 여는 것과 있어도 못 여는 것을 다른 말로 알린다 |
+| 0090 | FFmpeg 를 켜 둔 동안 받아도 다시 시작하지 않고 쓴다. 환경변수가 가리키는 자리에 파일이 생기면 다리 · 내보내기 · OpenEXR · HEIC 가 함께 그것을 쓰고, 프로젝트의 파일을 다음에 보일 때 다시 연다(못 열던 것은 변환을 시작한다). OpenEXR 은 FFmpeg 가 풀 것이 나오기 전에 이미 못 여는 파일(색이 32비트인 HTJ2K · LJ2K 등)에 FFmpeg 를 받으라고 하지 않는다 |
 
 ## 코덱을 누가 맡는가
 

@@ -14,6 +14,7 @@ pub(super) const FIGVISOR: BundledEditor = BundledEditor {
     debug_exe_env: "GPV_FIGVISOR_EXE",
     data_dir_env: "FIGCRAFT_CONFIG_DIR",
     ffmpeg_env: "FIGVISOR_FFMPEG",
+    notices_new_ffmpeg: false,
     // 파일을 열라고 띄운 것이라 지난 세션의 문서까지 되살리지 않는다.
     open_file_args: &["--fresh"],
 };
