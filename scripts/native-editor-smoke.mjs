@@ -400,7 +400,6 @@ async function followFfmpeg() {
     ["useless", process.platform === "win32" ? "C:\\Windows\\System32\\where.exe" : "/usr/bin/true", { cyan: [0, 255, 255] }],
     ["real", real, { pink: [255, 0, 255] }],
   ];
-  if (process.env.FILMVISOR_FFMPEG) stages.shift(); // 쓰던 것이 사라지면 다음 것을 알려 줄 때까지 그것을 놓지 않는다
   for (const [index, [stage, ffmpeg, wanted]] of stages.entries()) {
     const [[color, rgb]] = Object.entries(wanted);
     const path = join(work, `${color}.${editor === "filmvisor" ? "ts" : "exr"}`);
@@ -433,6 +432,9 @@ async function followFfmpeg() {
   }
 }
 
+// Linux 러너에는 그래픽 드라이버의 코덱이 없다. Filmvisor 는 켜 둔 채 받은 FFmpeg 로 내보내기까지 한다.
+const ffmpegFirst = editor === "filmvisor" && process.platform === "linux";
+
 const scenarios = {
   async figvisor() {
     await run("file.new");
@@ -454,7 +456,8 @@ const scenarios = {
     await run("file.openDemoProject");
     await sleep(2000);
     await screenshot("demo");
-    // 이 컴퓨터의 인코더로, 없으면 FILMVISOR_FFMPEG 로 1초를 내보내고 그 파일을 다시 연다. 둘 다 없는 컴퓨터는 까닭만 남긴다.
+    const ffmpeg = process.env.FILMVISOR_FFMPEG ?? (ffmpegFirst ? process.env.SMOKE_FFMPEG : undefined);
+    // 이 컴퓨터의 인코더로, 없으면 그 FFmpeg 로 1초를 내보내고 그 파일을 다시 연다. 둘 다 없는 컴퓨터는 까닭만 남긴다.
     const h264 = (await run("export.formats")).find((format) => format.id === "h264");
     if (!h264?.available) {
       say("no H.264 encoder here:", h264?.reason);
@@ -472,17 +475,17 @@ const scenarios = {
         await exportSecond(name, settings).then(
           (path) => movies.push(path),
           (error) => {
-            if (process.env.FILMVISOR_FFMPEG) throw error; // FFmpeg 가 있으면 거절할 까닭이 없다
+            if (ffmpeg) throw error; // FFmpeg 가 있으면 거절할 까닭이 없다
             say("declined:", error.message);
           },
         );
       }
     }
-    if (process.env.FILMVISOR_FFMPEG) {
+    if (ffmpeg) {
       // HDR 은 10비트로만 나간다. ARM Linux 가 받던 앞선 FFmpeg 는 x265 가 8비트뿐이라 여기서 막혔다.
       await run("sequence.colorSettings", { workingSpace: "rec2100-pq" });
       const hdr = await exportSecond("hdr.mp4", { format: "hevc" });
-      const { stderr } = spawnSync(process.env.FILMVISOR_FFMPEG, ["-hide_banner", "-i", hdr], { encoding: "utf8" });
+      const { stderr } = spawnSync(ffmpeg, ["-hide_banner", "-i", hdr], { encoding: "utf8" });
       const picture = stderr.split("\n").find((line) => line.includes(": Video: "));
       say("hdr:", picture);
       if (!/yuv420p10le.*smpte2084/.test(picture)) throw new Error(`the HDR export is not one: ${picture}`);
@@ -516,8 +519,9 @@ let failure = null;
 try {
   await connect();
   await sleep(2000);
+  if (ffmpegFirst) await followFfmpeg();
   await scenarios[editor]();
-  await followFfmpeg();
+  if (!ffmpegFirst) await followFfmpeg();
   // 저장하지 않은 문서가 있으면 되묻고 떠 있는 것이 맞다(Pdfvisor). 그때는 아래에서 내린다.
   const asked = await call(editor === "pdfvisor" ? "ui.quit" : "app.quit").catch((error) => `${error}`);
   say("quit", JSON.stringify(asked));

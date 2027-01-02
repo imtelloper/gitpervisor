@@ -2776,7 +2776,7 @@ fn extract_ffmpeg(archive: &Path, url: &str, temp: &Path) -> Result<(), IpcError
         .map_err(|e| io(text_video::video_zip_extract_failed(&e)))
 }
 
-async fn ensure_ffmpeg(app: &AppHandle, ch: &Channel<String>) -> Result<(), IpcError> {
+async fn ensure_ffmpeg(root: &Path, ch: &Channel<String>) -> Result<(), IpcError> {
     let io = |e: String| IpcError::new(ErrorCode::Io, e);
     let spec = ffmpeg_spec().ok_or_else(|| {
         IpcError::new(
@@ -2784,8 +2784,7 @@ async fn ensure_ffmpeg(app: &AppHandle, ch: &Channel<String>) -> Result<(), IpcE
             text_video::video_managed_download_unsupported(),
         )
     })?;
-    let root = managed_root(app).ok_or_else(|| io(text_video::video_app_data_path_error().into()))?;
-    std::fs::create_dir_all(&root).ok();
+    std::fs::create_dir_all(root).ok();
     let dest = root.join(format!("ffmpeg-{}", spec.version));
     if dest.join(spec.exe_rel).is_file() && dest.join(spec.probe_rel).is_file() {
         send_progress(ch, "done", None, None);
@@ -2843,7 +2842,11 @@ pub async fn video_tool_ensure(
     state: State<'_, AppState>,
     on_progress: Channel<String>,
 ) -> Result<VideoToolStatus, IpcError> {
-    if let Err(e) = ensure_ffmpeg(&app, &on_progress).await {
+    let ensured = match managed_root(&app) {
+        Some(root) => ensure_ffmpeg(&root, &on_progress).await,
+        None => Err(IpcError::new(ErrorCode::Io, text_video::video_app_data_path_error())),
+    };
+    if let Err(e) = ensured {
         let msg = e.to_string().replace('"', "'");
         send_progress(&on_progress, "error", None, Some(&msg));
         return Err(e);
@@ -2896,6 +2899,33 @@ mod tests {
         let Some(current) = managed_target(dir.path()) else { return };
         put(current.clone());
         assert_eq!(first_ffmpeg(root, on_computer), Some((current, "managed")));
+    }
+
+    /// 받기 버튼이 하는 일 그대로: 받아서 해시를 보고, 풀어서 놓은 것이 이 운영체제에서 돈다.
+    /// macOS · Linux 것은 개발기에서 못 돌려 `platform-probe.yml` 이 러너에서 돌린다.
+    #[tokio::test]
+    #[ignore = "네트워크 — FFmpeg 를 실제로 받는다(40~200MB)"]
+    async fn the_ffmpeg_download_installs_one_that_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tools");
+        let (told, heard) = std::sync::mpsc::channel();
+        let progress = Channel::<String>::new(move |body| {
+            told.send(format!("{body:?}")).unwrap();
+            Ok(())
+        });
+        ensure_ffmpeg(&root, &progress).await.unwrap();
+        let (ffmpeg, source) = first_ffmpeg(Some(&root), || None).expect("받은 것을 찾지 못한다");
+        assert_eq!(source, "managed");
+        for tool in [sibling_probe(&ffmpeg).expect("ffprobe 가 옆에 없다"), ffmpeg] {
+            let ran = std::process::Command::new(&tool).arg("-version").output().unwrap();
+            let line = String::from_utf8_lossy(&ran.stdout).lines().next().unwrap_or_default().to_string();
+            println!("{}: {line}", tool.display());
+            assert!(ran.status.success() && line.contains(ffmpeg_spec().unwrap().version), "{line}");
+        }
+        let heard: Vec<String> = heard.try_iter().collect();
+        assert!(heard.iter().any(|m| m.contains("download")) && heard.last().unwrap().contains("done"), "{heard:?}");
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left.len(), 1, "임시 폴더가 남았다: {left:?}");
     }
 
     /// 음량 맞추기는 모든 오디오 경로에서 배속 뒤에 붙고(-af·컷 그래프·오디오 추출), copy와는 배타다.

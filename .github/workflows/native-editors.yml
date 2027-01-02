@@ -95,8 +95,6 @@ jobs:
             Linux)
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends xvfb xclip xdotool sway wl-clipboard wtype libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0 fonts-noto-cjk
-              # 러너에는 그래픽 드라이버의 코덱이 없다. 그 FFmpeg 로 내보내고 다시 연다.
-              if [ "$EDITOR_NAME" = filmvisor ]; then export FILMVISOR_FFMPEG="$SMOKE_FFMPEG"; fi
               xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$(ls -d $BIN/$EDITOR_NAME-*)" smoke
               bash scripts/wayland-headless.sh node scripts/native-editor-smoke.mjs "$EDITOR_NAME" "$(ls -d $BIN/$EDITOR_NAME-*)" smoke/wayland ;;
             macOS)
