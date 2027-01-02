@@ -10,6 +10,9 @@ mod codex_sessions;
 mod codex_usage;
 mod code_map;
 mod commands;
+// 콘솔 창이 닫힐 때 쓰던 창 대신 다른 우리 창이 앞으로 나오는 것을 되돌린다
+#[cfg(windows)]
+mod console_close_focus;
 mod db;
 mod disk_scan;
 mod error;
@@ -1564,6 +1567,8 @@ pub fn run() {
             // 사용한다. dev는 바로가기가 없어 일반 아이콘이 정상 — 실제 아이콘은 설치본에서 확인.
             #[cfg(windows)]
             set_app_user_model_id("com.greathoon.gitpervisor");
+            #[cfg(windows)]
+            console_close_focus::watch_console_close();
             // 첫 PTY 생성(term_open)보다 반드시 앞이어야 한다 — portable-pty의 conpty.dll 로드는
             // lazy_static이라 프로세스당 1회뿐이고, 그때 DLL 검색 경로가 확정된다.
             #[cfg(windows)]
