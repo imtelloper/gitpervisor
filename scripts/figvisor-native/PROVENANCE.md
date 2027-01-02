@@ -384,7 +384,9 @@ Leica RWL · PowerShot G5 CRW 를 열어 봤다. 이미지 확장이 없는 상�
 0015 까지 넣은 것(2026-12-27)은 Windows 11 가상 컴퓨터에서 탐색기로 복사한 파일을 실제 키로 붙여 봤다: 그림 하나, 그림 둘과 txt(그림 둘만 나란히 놓이고 실행 취소 한 번에 둘 다 사라짐).
 Linux 는 2026-12-29 에 CI 가 만든 실행 파일(0017 까지)을 화면 없는 X11(Xvfb) · sway · GNOME 의 창 관리자(mutter)에 띄워, 클립보드에 둔 그림 파일 둘과 글 파일 하나를 실제 키로 붙이면 그림 둘이 나란히 놓이는 것을 봤다.
 0017 까지 넣은 것(2026-12-28)에서는 FFmpeg 8.0 을 넘겨 주고 PQ · HLG AVIF, 투명한 AVIF, OpenEXR, 이름이 `.hif` 인 HEIC(합성 견본)를 놓은 화면을 봤다.
-0018 까지 넣은 것(2027-01-02)은 CI 의 Windows 실행 파일을 FFmpeg 없이 켜서 본 것이다: OpenEXR 을 거절하며 Gitpervisor 에서 받으라고 한국어로 알리고, FFmpeg 8.0 을 놓은 뒤 같은 창에서 같은 파일이 바른 색으로 놓였다. macOS · Linux 에서는 켜 둔 채 받는 것을 창에서 보지 못했다.
+0018 까지 넣은 것(2027-01-02)은 CI 의 Windows 실행 파일을 FFmpeg 없이 켜서 본 것이다: OpenEXR 을 거절하며 Gitpervisor 에서 받으라고 한국어로 알리고, FFmpeg 8.0 을 놓은 뒤 같은 창에서 같은 파일이 바른 색으로 놓였다.
+0019 까지 넣은 것(2027-01-02)은 Gitpervisor 디버그 빌드의 설정 화면에서 [ffmpeg 다운로드]를 누르고, 경로를 FFmpeg 가 아닌 실행 파일로, 다시 FFmpeg 8.0 으로 바꿔 저장하는 동안, 켜 둔 Figvisor(디버그 빌드)가 그때마다 따라와 OpenEXR 을 열거나 거절하는 것을 Windows 에서 봤다.
+세 OS 의 CI 가 켜 둔 창에서 FFmpeg 를 없음 → 쓸 수 없는 것 → 쓸 수 있는 것으로 바꿔, 앞의 둘에서는 OpenEXR 을 거절하고 마지막에는 바른 색으로 놓는지 본다(네 러너 모두 통과, Linux 는 X11 · Wayland 둘 다). macOS 는 OpenEXR 을 스스로 열어서, macOS 가 거절하도록 머리 칸 하나의 이름을 바꾼 파일을 쓴다.
 세 OS 의 CI(`figvisor.yml`)가 실행 파일마다 창을 띄워 사진을 열고, 복사한 그림 파일 둘과 글 파일 하나를 운영체제의 키로 붙여 그림 둘이 놓이는지 본다(2026-12-29 네 러너 모두 통과). macOS 에서는 JPEG XL 견본의 두 색이 화면에 나오는지도 본다.
 Intel Mac 은 손으로 돌리는 `native-editors-intel.yml` 이 같은 것을 한다(2026-12-29 macOS 15 의 x86_64 러너에서 통과). 사진 디코더(`vendor/os-still`)의 HEIC · 투명 AVIF · DNG 시험은 다른 두 편집기의 CI 가 macOS 에서 돌린다.
 
