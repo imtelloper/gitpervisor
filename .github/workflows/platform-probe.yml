@@ -6,7 +6,7 @@
 #   · Linux: 도우미 캡쳐 자식이 Xvfb 화면을 잡아 화면 코덱(stc)으로 낸 FLV 를 뷰어의 디코더가 푸는가(x11_capture_process).
 #   · 가짜 백엔드 세션 시나리오 + 결함 주입(fake_agent_process) — H.264 후보가 없는 호스트의 포기 알림 갈래는 Windows 밖에서만 돈다.
 #   · macOS VideoToolbox 가 실제로 인코딩하는가 — 넣은 장마다 한 장, 첫 장만 SPS · PPS · IDR, 버려진 장 0, FLV 가 뷰어 검사를 지난다.
-# 설정의 [ffmpeg 다운로드] — 그 OS 의 FFmpeg 를 실제로 받아 풀고 놓은 것이 도는가(ARM Linux 는 이것만).
+# 설정의 [ffmpeg 다운로드] — 그 OS 의 FFmpeg 를 실제로 받아 풀고 놓은 것이 도는가(ARM Linux · Intel Mac 은 이것만).
 # 원격 도우미의 화면 잡기 — macOS 러너의 실제 화면을 두 길(긁기 · ScreenCaptureKit)로 잡는다.
 name: platform-probe
 
@@ -21,7 +21,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        platform: [ubuntu-latest, macos-latest]
+        include:
+          - platform: ubuntu-24.04-arm
+            download_only: true
+          - platform: macos-15-intel
+            download_only: true
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v7
@@ -46,13 +51,13 @@ jobs:
         run: cargo test --lib the_ffmpeg_download_installs_one_that_runs -- --ignored --nocapture
 
       - name: Network tab live test
-        if: ${{ !cancelled() && !endsWith(matrix.platform, '-arm') }}
+        if: ${{ !cancelled() && !matrix.download_only }}
         working-directory: src-tauri
         run: cargo test --lib net_live -- --ignored --nocapture
 
       # 인코더 · 시험 무늬 · 후보 인자 · 코어 세기(host_cpus — sysfs · sysctl 은 그 OS 에서만 돈다) 시험만 — 실제 화면 · X 서버가 필요한 것(desktop_* · x11_capture_process)은 이름으로 빼고, capture_macos 는 아래 단계가 따로 돌린다.
       - name: Remote agent encoders (VideoToolbox, capture arguments)
-        if: ${{ !cancelled() && !endsWith(matrix.platform, '-arm') }}
+        if: ${{ !cancelled() && !matrix.download_only }}
         working-directory: src-tauri
         # 한 줄 스칼라로 쓰면 `:: ` 가 YAML 매핑으로 읽혀 워크플로 파일이 통째로 거절된다.
         run: |
@@ -61,7 +66,7 @@ jobs:
       # macOS 화면의 두 길(긁기 · ScreenCaptureKit 스트림) — 갈아타는가 · 색이 같은가 · 제때 멈추는가, 그리고 화면 전체가 계속 바뀔 때의 장 수.
       # 디버그 빌드의 시험은 Objective-C 선언(인자 타입)도 런타임과 견준다.
       - name: macOS screen capture (grab and ScreenCaptureKit stream)
-        if: ${{ !cancelled() && startsWith(matrix.platform, 'macos-') }}
+        if: ${{ !cancelled() && startsWith(matrix.platform, 'macos-') && !matrix.download_only }}
         working-directory: src-tauri
         run: |
           sw_vers
@@ -97,7 +102,7 @@ jobs:
       # 가짜 백엔드의 도우미를 실제 프로세스로 띄운 세션 시나리오 + 결함 주입. H.264 인코더 후보가 없는 호스트 갈래(stc 하나 — 연속 5번 뒤
       # captureGaveUp 알림)는 Windows 밖에서만 돈다. Linux 는 클립보드 · 디스플레이 열거가 X 서버를 찾으므로 Xvfb 안에서 돌린다.
       - name: Fake agent process scenarios with fault injection
-        if: ${{ !cancelled() && !endsWith(matrix.platform, '-arm') }}
+        if: ${{ !cancelled() && !matrix.download_only }}
         working-directory: src-tauri
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
