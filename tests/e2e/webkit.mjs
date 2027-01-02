@@ -1,19 +1,20 @@
-// 채팅 보기 e2e(88)를 Linux(WebKitGTK) · macOS(WKWebView)의 실제 앱 창에서 돌린다 — 이 웹뷰들에는 CDP 가 없어 shard.mjs 가 못 몬다.
-//   node tests/e2e/webkit.mjs <디버그 exe> <그림을 둘 폴더>
+// e2e 스위트 하나(기본은 88 채팅 보기)를 Linux(WebKitGTK) · macOS(WKWebView)의 실제 앱 창에서 돌린다 — 이 웹뷰들에는 CDP 가 없어 shard.mjs 가 못 몬다.
+//   node tests/e2e/webkit.mjs <디버그 exe> <그림을 둘 폴더> [스위트 파일]
 //
 // 식은 페이지에 끼운 조각이 vite 에서 받아 평가하고, 마우스와 영문 키는 운영체제에 넣는다(xdotool · CGEvent) — 초점 · 겹침까지 진짜와 같다.
 // 한글은 가상 키보드로 넣을 수 없어 execCommand 로 넣는다(Windows 판의 Input.insertText 와 같은 자리).
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createServer } from "vite";
 
 import { Cdp } from "./lib/cdp.mjs";
 import { createReport } from "./lib/report.mjs";
-import * as suite from "./suites/88-agent-chat.mjs";
 
-const [exe, out] = process.argv.slice(2);
+const [exe, out, suiteFile = "tests/e2e/suites/88-agent-chat.mjs"] = process.argv.slice(2);
+const suite = await import(pathToFileURL(resolve(suiteFile)));
 const MAC = process.platform === "darwin";
 const J = JSON.stringify;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

@@ -6,7 +6,8 @@
 #   · Linux: 도우미 캡쳐 자식이 Xvfb 화면을 잡아 화면 코덱(stc)으로 낸 FLV 를 뷰어의 디코더가 푸는가(x11_capture_process).
 #   · 가짜 백엔드 세션 시나리오 + 결함 주입(fake_agent_process) — H.264 후보가 없는 호스트의 포기 알림 갈래는 Windows 밖에서만 돈다.
 #   · macOS VideoToolbox 가 실제로 인코딩하는가 — 넣은 장마다 한 장, 첫 장만 SPS · PPS · IDR, 버려진 장 0, FLV 가 뷰어 검사를 지난다.
-# 설정의 [ffmpeg 다운로드] — 그 OS 의 FFmpeg 를 실제로 받아 풀고 놓은 것이 도는가(ARM Linux · Intel Mac 은 이것만).
+# FFmpeg 받기 — 그 OS 의 FFmpeg 를 실제로 받아 풀고 놓은 것이 도는가. 이어서 앱 창을 띄워 [ffmpeg 다운로드]와 Filmvisor 알림의 [FFmpeg 받기]를
+#   마우스로 누르고, 켜 둔 Filmvisor 가 그것을 쓰는지 본다(e2e 89, 찍은 화면은 ffmpeg-buttons-*). ARM Linux · Intel Mac 은 이것만.
 # 원격 도우미의 화면 잡기 — macOS 러너의 실제 화면을 두 길(긁기 · ScreenCaptureKit)로 잡는다.
 name: platform-probe
 
@@ -15,17 +16,25 @@ on:
 
 permissions:
   contents: read
+  actions: read # Filmvisor 실행 파일을 native-editors 의 산출물에서 받는다
 
 jobs:
   probe:
+    name: probe (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         platform: [ubuntu-latest, macos-latest]
         include:
+          - platform: ubuntu-latest
+            filmvisor: ubuntu-22.04
+          - platform: macos-latest
+            filmvisor: macos-latest
           - platform: ubuntu-24.04-arm
+            filmvisor: ubuntu-22.04-arm
             download_only: true
           - platform: macos-15-intel
+            filmvisor: macos-latest
             download_only: true
     runs-on: ${{ matrix.platform }}
     steps:
@@ -44,11 +53,57 @@ jobs:
         if: startsWith(matrix.platform, 'ubuntu-')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential libxdo-dev xvfb
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential libxdo-dev xvfb \
+            xdotool openbox imagemagick dbus-x11 fonts-noto-cjk libgl1-mesa-dri mesa-vulkan-drivers libxkbcommon-x11-0
 
       - name: FFmpeg download
         working-directory: src-tauri
         run: cargo test --lib the_ffmpeg_download_installs_one_that_runs -- --ignored --nocapture
+
+      - uses: actions/setup-node@v7
+        if: ${{ !cancelled() }}
+        with:
+          node-version: 22
+          cache: npm
+
+      # 설치본과 다른 identifier 로 굽는다 — 앱이 설치본 것으로 구운 e2e 실행을 거절한다(lib.rs).
+      - name: Build the debug app
+        if: ${{ !cancelled() }}
+        run: |
+          npm ci
+          cd src-tauri
+          TAURI_CONFIG="$(cat tauri.dev.conf.json)" cargo build
+
+      # Filmvisor 는 main 에서 마지막으로 성공한 native-editors 의 산출물이다(7일 보관). 껍데기가 자동화 통로를 열어 시험이 말을 건다.
+      - name: FFmpeg download buttons in the real window
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+          E2E_NET: "1"
+          GPV_FILMVISOR_CONTROL_PORT: "29556"
+        run: |
+          RUN="$(gh run list --workflow native-editors.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          gh run download "$RUN" --name "filmvisor-${{ matrix.filmvisor }}" --dir "$RUNNER_TEMP/filmvisor"
+          REAL="$(ls "$RUNNER_TEMP"/filmvisor/filmvisor-{universal-apple-darwin,*-linux-gnu} 2>/dev/null | head -1)"
+          export GPV_FILMVISOR_EXE="$RUNNER_TEMP/filmvisor-with-control"
+          printf '#!/bin/sh\nexec "%s" --control %s --empty --no-recover "$@"\n' "$REAL" "$GPV_FILMVISOR_CONTROL_PORT" > "$GPV_FILMVISOR_EXE"
+          chmod +x "$REAL" "$GPV_FILMVISOR_EXE"
+          export FILMCRAFT_CONTROL_TOKEN; FILMCRAFT_CONTROL_TOKEN="$(openssl rand -hex 32)"
+          SUITE="tests/e2e/webkit.mjs src-tauri/target/debug/gitpervisor shots tests/e2e/suites/89-ffmpeg-buttons.mjs"
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- bash -c "openbox & sleep 1; node $SUITE"
+          else
+            node $SUITE
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ffmpeg-buttons-${{ matrix.platform }}
+          path: shots
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Network tab live test
         if: ${{ !cancelled() && !matrix.download_only }}

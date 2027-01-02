@@ -153,7 +153,9 @@ Ctrl+W(탭 닫기) 등 전역 단축키와 충돌하지 않고, 맨 키(Space/�
   실행 파일을 인터넷에서 받아 실행하는 것이므로 전 플랫폼 핀 필수.
 - 확인: 받아서 풀어 놓은 ffmpeg · ffprobe 가 그 운영체제에서 도는지는 시험 `the_ffmpeg_download_installs_one_that_runs` 가 본다. 네트워크를 쓰므로 평소에는
   건너뛰고, 손으로 돌리는 `platform-probe.yml` 이 러너에서 돌린다 — 2027-01-02 에 Linux x86_64 · ARM 과 macOS(Apple Silicon · Intel)에서 통과했고 Windows 는 개발기에서 봤다.
-  **`ffmpeg_spec` 의 판을 올리면 한 번 돌린다.**
+  같은 워크플로가 앱 창도 띄워 단추를 마우스로 누른다(e2e 89): 설정의 [ffmpeg 다운로드], 그리고 FFmpeg 없이 Filmvisor 를 열면 뜨는 알림의
+  [FFmpeg 받기] — 켜 둔 그 Filmvisor 가 바로 MPEG-TS 를 여는 데까지. 2027-01-02 에 위 네 러너와 Windows 개발기에서 둘 다 됐다(디버그 빌드,
+  Linux 는 X11). **`ffmpeg_spec` 의 판을 올리면 한 번 돌린다.**
 - GPL 빌드 법적 문제 없음: 별도 프로세스 호출(링크 아님)이고 앱이 재배포하지 않는다(사용자 클릭으로
   공급원에서 직접 수신).
 - 설정 UI: CodeToolsSection에 LSP 행과 동일한 [상태 · 다운로드 버튼 · 명시 경로 입력] 행 추가

@@ -64,6 +64,8 @@ const SUITES = [
   "./suites/47-llm-runtime.mjs",
   // 음성 인식 자막 — 47과 같은 E2E_NET 게이트(엔진 다운로드). 모델은 E2E_STT_MODEL(ggml-tiny) 주입.
   "./suites/65-stt-captions.mjs",
+  // FFmpeg 받기 단추 둘 — 같은 E2E_NET 게이트. 이미 받아 둔 기계에서는 건너뛴다(도구 폴더를 dev 앱과 같이 쓴다).
+  "./suites/89-ffmpeg-buttons.mjs",
   "./suites/44-project-logo.mjs",
   "./suites/45-git-dialog.mjs",
   "./suites/50-file-tree-dialog.mjs",
