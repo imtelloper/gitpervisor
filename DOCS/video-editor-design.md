@@ -151,6 +151,9 @@ Ctrl+W(탭 닫기) 등 전역 단축키와 충돌하지 않고, 맨 키(Space/�
   기존 `Channel<String>` 프로토콜에 `{"phase":"download","percent":N}`으로 추가한다.
 - sha256 핀이 None이면 침묵 통과하는 기존 약점(acquire.rs:25-26)을 **ffmpeg에는 허용하지 않는다** —
   실행 파일을 인터넷에서 받아 실행하는 것이므로 전 플랫폼 핀 필수.
+- 확인: 받아서 풀어 놓은 ffmpeg · ffprobe 가 그 운영체제에서 도는지는 시험 `the_ffmpeg_download_installs_one_that_runs` 가 본다. 네트워크를 쓰므로 평소에는
+  건너뛰고, 손으로 돌리는 `platform-probe.yml` 이 러너에서 돌린다 — 2027-01-02 에 Linux x86_64 · ARM 과 macOS(Apple Silicon)에서 통과했고 Windows 는 개발기에서 봤다.
+  **`ffmpeg_spec` 의 판을 올리면 한 번 돌린다.**
 - GPL 빌드 법적 문제 없음: 별도 프로세스 호출(링크 아님)이고 앱이 재배포하지 않는다(사용자 클릭으로
   공급원에서 직접 수신).
 - 설정 UI: CodeToolsSection에 LSP 행과 동일한 [상태 · 다운로드 버튼 · 명시 경로 입력] 행 추가
