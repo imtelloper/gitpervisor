@@ -27,11 +27,11 @@ export function ConfirmHost() {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="font-semibold">{confirm.title}</div>
-        <div className="mt-2 break-all text-[13px] leading-5 text-fg-muted">
+        <div className="mt-2 break-words text-[13px] leading-5 text-fg-muted">
           {confirm.message}
         </div>
         {confirm.detail && (
-          <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded border border-edge bg-raised px-2.5 py-2 font-mono text-[12px] leading-5 text-fg-dim">
+          <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded border border-edge bg-raised px-2.5 py-2 font-mono text-[12px] leading-5 text-fg-dim">
             {confirm.detail}
           </pre>
         )}
