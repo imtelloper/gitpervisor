@@ -15,6 +15,7 @@ on:
     paths:
       - scripts/figvisor-native/build.mjs
       - scripts/native-editor-smoke.mjs
+      - scripts/pinned-ffmpeg.mjs
       - scripts/wayland-headless.sh
       - scripts/figvisor-native/license-inventory.mjs
       - scripts/figvisor-native/patches/**
@@ -78,6 +79,8 @@ jobs:
         run: |
           set -euo pipefail
           BIN=src-tauri/binaries
+          # 켜 둔 창이 새로 받은 FFmpeg 를 따라가는지 본다. 앱이 받아 주는 것과 같은 판이다.
+          export SMOKE_FFMPEG; SMOKE_FFMPEG="$(node scripts/pinned-ffmpeg.mjs "$RUNNER_TEMP/ffmpeg")"
           case "$RUNNER_OS" in
             Linux)
               sudo apt-get update

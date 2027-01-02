@@ -179,22 +179,26 @@ export function CodeToolsSection({
         <div className="flex items-center gap-2">
           <button
             onClick={onFfmpegDownload}
-            disabled={ffmpegBusy || !!ffTool.data?.found}
+            disabled={ffmpegBusy || !ffTool.data?.downloadHelps}
+            title={ffTool.data?.found && ffTool.data.downloadHelps ? msg.settings.codeTools.ffmpegDownloadInstead : undefined}
             className="shrink-0 rounded bg-accent/20 px-2 py-1 text-xs text-accent hover:bg-accent/30 disabled:opacity-50"
           >
             {ffmpegBusy ? msg.settings.codeTools.downloading : msg.settings.codeTools.ffmpegDownload}
           </button>
           <span className="truncate text-[11px] text-fg-dim">
             {ffmpegStatus ||
-              (ffTool.data?.found
-                ? msg.settings.codeTools.ffmpegFound(
-                    ffTool.data.version ?? "",
-                    ffmpegSourceLabel(msg, ffTool.data.source),
-                    ffTool.data.probeFound,
-                  )
-                : ffTool.data?.managedSupported
-                  ? msg.settings.codeTools.ffmpegMissingManaged
-                  : msg.settings.codeTools.ffmpegMissingUnsupported)}
+              (ffTool.data &&
+                (ffTool.data.found
+                  ? msg.settings.codeTools.ffmpegFound(
+                      ffTool.data.version ?? "",
+                      ffmpegSourceLabel(msg, ffTool.data.source),
+                      ffTool.data.probeFound,
+                    )
+                  : ffTool.data.source === "explicit"
+                    ? msg.settings.codeTools.ffmpegMissingExplicit
+                    : ffTool.data.managedSupported
+                      ? msg.settings.codeTools.ffmpegMissingManaged
+                      : msg.settings.codeTools.ffmpegMissingUnsupported))}
           </span>
         </div>
       </Hl>

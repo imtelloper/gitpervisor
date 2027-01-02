@@ -11,6 +11,7 @@ use std::path::Path;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageBuffer, RgbaImage};
 
+mod chosen;
 mod cut_short;
 mod exr;
 mod ffmpeg;
@@ -18,6 +19,7 @@ mod light;
 mod preview;
 mod tiff;
 
+pub use chosen::{CHOSEN_IN, Ffmpeg, chosen_ffmpeg};
 pub use tiff::raw_in_plain_tiff;
 
 #[cfg_attr(windows, path = "wic.rs")]

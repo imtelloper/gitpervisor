@@ -3,6 +3,7 @@
 //
 //   node scripts/native-editor-smoke.mjs <figvisor|filmvisor|pdfvisor> <실행 파일> <갈무리를 둘 폴더>
 //
+// SMOKE_FFMPEG 에 FFmpeg 의 경로를 주면(scripts/pinned-ffmpeg.mjs) 켜 둔 창이 새로 받거나 바꾼 FFmpeg 를 따라가는지도 본다.
 // 앱의 자동화 통로(--control, 127.0.0.1)로 몬다. 견본은 여기서 만든다(macOS 의 HEIC 는 그 Mac 의 sips 가 만든다).
 // Linux 는 화면이 없으면 xvfb-run(X11) 이나 scripts/wayland-headless.sh(Wayland) 아래에서 부른다.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -106,6 +107,7 @@ const token = randomBytes(32).toString("hex");
 const port = await freePort();
 const data = join(work, "data");
 mkdirSync(data);
+const ffmpegFile = join(work, "ffmpeg-path.txt");
 const args = {
   figvisor: ["--fresh", "--control", `${port}`],
   // --control-input-only 를 넣으면 운영체제의 키를 버려 붙여넣기를 볼 수 없다.
@@ -122,6 +124,7 @@ const app = spawn(exe, args, {
     [`${UPSTREAM}_DATA_DIR`]: data,
     [`${UPSTREAM}_CONFIG_DIR`]: data,
     [`${UPSTREAM}_CONTROL_DIR`]: data,
+    GITPERVISOR_FFMPEG_FILE: ffmpegFile,
   },
   stdio: ["ignore", "pipe", "pipe"],
 });
@@ -294,10 +297,16 @@ function pressPaste() {
 }
 
 /** 갈무리에 그 색이 보여야 한다. 창의 색 공간에 따라 조금 달라진다(macOS). */
+/** 갈무리에서 그 색에 가까운 화소의 수. */
+function count(colors, wanted) {
+  let pixels = 0;
+  for (const [color, many] of colors) if ([16, 8, 0].every((shift, i) => Math.abs(((color >> shift) & 255) - wanted[i]) < 45)) pixels += many;
+  return pixels;
+}
+
 function expectColours(what, colors, wantedByName) {
   for (const [name, wanted] of Object.entries(wantedByName)) {
-    let pixels = 0;
-    for (const [color, count] of colors) if ([16, 8, 0].every((shift, i) => Math.abs(((color >> shift) & 255) - wanted[i]) < 45)) pixels += count;
+    const pixels = count(colors, wanted);
     say(`${what} ${name}: ${pixels} pixels`);
     if (pixels < 300) throw new Error(`the ${what} ${name} picture is not on the screen`);
   }
@@ -379,6 +388,49 @@ async function exportSecond(name, settings) {
   say("exported", name, JSON.stringify(state));
   if (!existsSync(path) || statSync(path).size < 10_000) throw new Error(`the export left no movie: ${name} ${JSON.stringify(state)}`);
   return path;
+}
+
+/** 켜 둔 창이 Gitpervisor 가 그 파일(commands/bundled_editor.rs)에 적어 주는 FFmpeg 를 따라가는가: 아직 받지 않은 것 · FFmpeg 가 아닌 것을 고른
+ *  것 · 쓸 수 있는 것을 차례로 적고, 그때마다 새 파일을 연다. 색 하나짜리다. */
+async function followFfmpeg() {
+  const real = process.env.SMOKE_FFMPEG;
+  if (!real) return;
+  const stages = [
+    ["missing", join(work, "ffmpeg"), { yellow: [255, 255, 0] }],
+    ["useless", process.platform === "win32" ? "C:\\Windows\\System32\\where.exe" : "/usr/bin/true", { cyan: [0, 255, 255] }],
+    ["real", real, { pink: [255, 0, 255] }],
+  ];
+  if (process.env.FILMVISOR_FFMPEG) stages.shift(); // 쓰던 것이 사라지면 다음 것을 알려 줄 때까지 그것을 놓지 않는다
+  for (const [index, [stage, ffmpeg, wanted]] of stages.entries()) {
+    const [[color, rgb]] = Object.entries(wanted);
+    const path = join(work, `${color}.${editor === "filmvisor" ? "ts" : "exr"}`);
+    const drawn = `color=c=0x${Buffer.from(rgb).toString("hex")}:size=320x200:rate=25`;
+    if (editor === "filmvisor") {
+      execFileSync(real, ["-v", "error", "-f", "lavfi", "-i", drawn, "-t", "1", "-c:v", "mpeg2video", "-q:v", "2", path]);
+    } else {
+      execFileSync(real, ["-v", "error", "-f", "lavfi", "-i", `${drawn},format=gbrpf32`, "-frames:v", "1", path]);
+      // 꼭 있어야 하는 칸 하나를 모르는 이름으로 바꾼다 — macOS 는 OpenEXR 을 스스로 열지만 이런 것은 거절하고, FFmpeg 는 그 칸을 보지 않는다.
+      writeFileSync(path, readFileSync(path, "latin1").replace("screenWindowWidth\0", "screenWindowWidtX\0"), "latin1");
+    }
+    writeFileSync(ffmpegFile, ffmpeg);
+    const opening = {
+      figvisor: () => run("image.place", { path, x: index * 700, y: 1400, width: 640, height: 400 }),
+      filmvisor: () => run("file.import", { paths: [path] }),
+      pdfvisor: () => call("ui.open", { path }),
+    }[editor];
+    say(`FFmpeg ${stage}:`, await opening().then(JSON.stringify, (error) => error.message));
+    let opened = false;
+    for (let left = stage === "real" ? 6 : 1; left > 0 && !opened; left -= 1) {
+      await sleep(3000);
+      if (editor === "figvisor") await call("ui.menu.invoke", { id: "view.zoomFit" });
+      await sleep(500);
+      const pixels = count(await screenshot(`ffmpeg-${stage}`), rgb);
+      // Filmvisor 의 데모에는 온갖 색이 있다. 못 읽은 영상은 프로젝트에 들어오지 않는다.
+      opened = editor === "filmvisor" ? JSON.stringify(await run("project.items")).includes(basename(path)) : pixels >= 300;
+      say(`${color}: ${pixels} pixels, ${opened ? "opened" : "not opened"}`);
+    }
+    if (opened !== (stage === "real")) throw new Error(`with the ${stage} FFmpeg the ${color} file ${opened ? "opened" : "did not open"}`);
+  }
 }
 
 const scenarios = {
@@ -465,6 +517,7 @@ try {
   await connect();
   await sleep(2000);
   await scenarios[editor]();
+  await followFfmpeg();
   // 저장하지 않은 문서가 있으면 되묻고 떠 있는 것이 맞다(Pdfvisor). 그때는 아래에서 내린다.
   const asked = await call(editor === "pdfvisor" ? "ui.quit" : "app.quit").catch((error) => `${error}`);
   say("quit", JSON.stringify(asked));

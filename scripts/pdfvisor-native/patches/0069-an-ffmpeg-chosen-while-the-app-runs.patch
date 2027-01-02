@@ -1,0 +1,206 @@
+Pdfvisor patch 0069 — an FFmpeg chosen while the app runs
+
+Base: v0.23.2 + 0001-0068.
+
+An FFmpeg chosen in the settings of Gitpervisor, in place of the one in use, was not seen until the app was started again.
+Gitpervisor now writes the one to use down in a file, and names that file in GITPERVISOR_FFMPEG_FILE. It is read each time a
+photo is opened (vendor/os-still/src/chosen.rs), and a photo opened or refused with another FFmpeg is opened anew. Without
+that file, PDFVISOR_FFMPEG counts as before. The text about JPEG XL no longer says to restart the app.
+
+- Test: crates/create/src/system_picture/tests.rs, an_ffmpeg_that_comes_later_is_used
+
+diff --git a/crates/create/src/system_picture.rs b/crates/create/src/system_picture.rs
+index ac42e18bb..67172e26b 100644
+--- a/crates/create/src/system_picture.rs
++++ b/crates/create/src/system_picture.rs
+@@ -14,10 +14,10 @@
+ use std::cell::RefCell;
+ use std::collections::VecDeque;
+ use std::hash::{DefaultHasher, Hash, Hasher};
+-use std::path::PathBuf;
+ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+ 
+ use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
++use os_still::Ffmpeg;
+ 
+ /// File extensions of the photos the operating system opens. `raw` is left out: more disk images are
+ /// called that than photos.
+@@ -58,7 +58,7 @@ const NO_PHOTO_MACOS: &str = "This Mac can't open this photo. Convert it to PNG
+ const NO_JXL_MACOS: &str = "This Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.";
+ const NO_HEIF_OR_AVIF: &str =
+     "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG.";
+-const NO_JXL: &str = "JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.";
++const NO_JXL: &str = "JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor, or convert the image to PNG or JPEG.";
+ const NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.";
+ const NO_EXR: &str = "OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor, or convert the image to PNG or JPEG.";
+ const EXR_NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this OpenEXR image. It takes FFmpeg 8.0 or later, and some kinds of OpenEXR files don't open. Convert the image to PNG or JPEG.";
+@@ -96,10 +96,9 @@ fn refusal(kind: Kind) -> &'static str {
+ }
+ 
+ /// The FFmpeg the user got: the app that starts this one names it. It is looked for nowhere else, so nothing
+-/// runs that the user didn't choose. Where there is none yet, that app names the one it would get, which is in use
+-/// once it is there.
+-fn ffmpeg() -> Option<PathBuf> {
+-    std::env::var_os("PDFVISOR_FFMPEG").map(PathBuf::from).filter(|path| path.is_file())
++/// runs that the user didn't choose. One that is got or chosen while this app runs is in use at once.
++fn ffmpeg() -> Option<Ffmpeg> {
++    os_still::chosen_ffmpeg("PDFVISOR_FFMPEG")
+ }
+ 
+ /// Whether `bytes`, or the file they are the start of, are a photo [`open`] hands to the operating system. The
+@@ -263,11 +262,11 @@ pub fn forget_unused() {
+     trim(&mut kept, KEPT_BYTES);
+ }
+ 
+-/// The hash of a photo's file, and of whether there is an FFmpeg: what was opened or refused without one is tried anew once
+-/// there is.
++/// The hash of a photo's file, and of the FFmpeg there is: what was opened or refused without one, or with another, is tried
++/// anew.
+ fn key(bytes: &[u8]) -> u64 {
+     let mut hasher = DefaultHasher::new();
+-    (bytes, ffmpeg().is_some()).hash(&mut hasher);
++    (bytes, ffmpeg()).hash(&mut hasher);
+     hasher.finish()
+ }
+ 
+@@ -300,7 +299,7 @@ fn convert(kind: Kind, name: &str, bytes: &[u8]) -> Outcome {
+     let extension = os_still::raw_in_plain_tiff(bytes)
+         .or_else(|| (kind == Kind::Raw && crate::is_tiff(bytes) && craft_tiff::Tiff::parse(bytes).is_ok_and(|t| is_dng(&t))).then_some("dng"));
+     let named = extension.map(|extension| format!("photo.{extension}"));
+-    let picture = os_still::decode(bytes, named.as_deref().unwrap_or(name), ffmpeg().as_deref()).map_err(|e| match e {
++    let picture = os_still::decode(bytes, named.as_deref().unwrap_or(name), ffmpeg().as_ref().map(|ffmpeg| &*ffmpeg.path)).map_err(|e| match e {
+         os_still::Error::TooLarge => TOO_LARGE,
+         os_still::Error::CutShort => RAW_CUT_SHORT,
+         os_still::Error::CannotOpen(why) => {
+diff --git a/crates/create/src/system_picture/tests.rs b/crates/create/src/system_picture/tests.rs
+index fcb05aaac..166c7c6c8 100644
+--- a/crates/create/src/system_picture/tests.rs
++++ b/crates/create/src/system_picture/tests.rs
+@@ -260,7 +260,13 @@ fn an_ffmpeg_that_comes_later_is_used() {
+         };
+         let without = why();
+         assert!(without.contains("in Gitpervisor") && without == why(), "{without}");
+-        std::fs::write(ffmpeg, "").unwrap();
++        std::fs::write(&ffmpeg, "").unwrap();
++        assert!(why().starts_with("FFmpeg couldn't open"), "{}", why());
++        // what Gitpervisor writes down from then on goes before: none, and this one again
++        let chosen = ffmpeg.with_file_name("chosen");
++        std::fs::write(&chosen, "").unwrap();
++        assert_eq!(why(), without);
++        std::fs::write(chosen, ffmpeg.to_str().unwrap()).unwrap();
+         assert!(why().starts_with("FFmpeg couldn't open"), "{}", why());
+         return;
+     }
+@@ -268,7 +274,8 @@ fn an_ffmpeg_that_comes_later_is_used() {
+     std::fs::create_dir(&dir).unwrap();
+     let ffmpeg = dir.join("to-come");
+     let itself = std::env::current_exe().unwrap();
+-    let ran = std::process::Command::new(itself).args([SELF, "--exact"]).env("PDFVISOR_FFMPEG", &ffmpeg).output().unwrap();
++    let named = [("PDFVISOR_FFMPEG", &ffmpeg), (os_still::CHOSEN_IN, &dir.join("chosen"))];
++    let ran = std::process::Command::new(itself).args([SELF, "--exact"]).envs(named).output().unwrap();
+     let came = ffmpeg.is_file();
+     std::fs::remove_dir_all(dir).unwrap();
+     assert!(ran.status.success() && came, "{}", String::from_utf8_lossy(&ran.stdout));
+diff --git a/i18n/locales/ko/pdfcraft.tsv b/i18n/locales/ko/pdfcraft.tsv
+index f0c4c5eaf..509d4a962 100644
+--- a/i18n/locales/ko/pdfcraft.tsv
++++ b/i18n/locales/ko/pdfcraft.tsv
+@@ -3921,7 +3921,7 @@ calendar weekday	We	수
+ 	FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.	FFmpeg로 이 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	This computer can't open this JPEG XL image. Get JPEG XL Image Extension from the Microsoft Store (Windows 11 version 24H2 or later), or convert the image to PNG or JPEG.	이 컴퓨터에서 이 JPEG XL 이미지를 열 수 없습니다. Microsoft Store에서 JPEG XL 이미지 확장을 설치하거나(Windows 11 버전 24H2 이상), 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	This Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.	이 Mac에서 이 JPEG XL 이미지를 열 수 없습니다. macOS 14 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
+-	JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Pdfvisor, or convert the image to PNG or JPEG.	이 시스템에서 JPEG XL 이미지를 열려면 JPEG XL 지원(libjxl)을 넣어 만든 FFmpeg 8.1 이상이 필요합니다. Gitpervisor 설정에서 그런 FFmpeg를 고르고 Pdfvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
++	JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor, or convert the image to PNG or JPEG.	이 시스템에서 JPEG XL 이미지를 열려면 JPEG XL 지원(libjxl)을 넣어 만든 FFmpeg 8.1 이상이 필요합니다. Gitpervisor 설정에서 그런 FFmpeg를 고르거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	OpenEXR images take FFmpeg 8.0 or later. Get it in Gitpervisor, or convert the image to PNG or JPEG.	OpenEXR 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	FFmpeg couldn't open this OpenEXR image. It takes FFmpeg 8.0 or later, and some kinds of OpenEXR files don't open. Convert the image to PNG or JPEG.	FFmpeg로 이 OpenEXR 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요하고, 열리지 않는 종류의 OpenEXR 파일도 있습니다. 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	This camera raw photo can't be opened: this computer doesn't know the camera's format, or the file is damaged. Convert it to PNG or JPEG.	이 카메라 RAW 사진을 열 수 없습니다. 이 컴퓨터가 모르는 카메라 형식이거나 파일이 손상되었습니다. PNG 또는 JPEG로 변환하세요.
+diff --git a/vendor/os-still/src/chosen.rs b/vendor/os-still/src/chosen.rs
+new file mode 100644
+index 000000000..85e9a5b0e
+--- /dev/null
++++ b/vendor/os-still/src/chosen.rs
+@@ -0,0 +1,64 @@
++//! 사용자가 고른 FFmpeg — 편집기를 띄우는 Gitpervisor 가 알려 준 것만 쓴다. 스스로 찾지 않으므로 사용자가 고르지 않은 프로그램은 돌지 않는다.
++
++use std::ffi::OsString;
++use std::path::PathBuf;
++use std::time::SystemTime;
++
++/// Gitpervisor 가 지금 쓰는 FFmpeg 의 경로를 적어 두는 파일의 경로를 담은 환경변수. 새로 받거나 설정을 바꾸면 그 파일을 고쳐 쓴다 — 켜 둔
++/// 편집기가 그것을 따라간다. 내용은 UTF-8 경로 하나이고, 쓸 것이 없으면 비어 있다.
++pub const CHOSEN_IN: &str = "GITPERVISOR_FFMPEG_FILE";
++
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub struct Ffmpeg {
++    /// 실행 파일의 절대 경로.
++    pub path: PathBuf,
++    /// 그 파일이 바뀐 때 — 같은 자리에 다른 판을 덮어 깐 것을 알아본다.
++    changed: Option<SystemTime>,
++}
++
++impl Ffmpeg {
++    /// `path` 에 파일이 있으면 그것. 아직 받지 않은 것이면 없다.
++    pub fn at(path: PathBuf) -> Option<Self> {
++        let file = std::fs::metadata(&path).ok().filter(|file| path.is_absolute() && file.is_file())?;
++        Some(Self { path, changed: file.modified().ok() })
++    }
++}
++
++/// 지금 쓸 FFmpeg. [`CHOSEN_IN`] 의 파일이 없으면 편집기를 띄울 때 환경변수 `at_start` 로 알려 준 것이다. 부를 때마다 다시 본다.
++pub fn chosen_ffmpeg(at_start: &str) -> Option<Ffmpeg> {
++    chosen(std::env::var_os(CHOSEN_IN), std::env::var_os(at_start))
++}
++
++fn chosen(named_in: Option<OsString>, at_start: Option<OsString>) -> Option<Ffmpeg> {
++    let now = named_in.and_then(|file| std::fs::read_to_string(file).ok()).map(PathBuf::from);
++    Ffmpeg::at(now.or_else(|| at_start.map(PathBuf::from))?)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn what_gitpervisor_names_now_goes_before_what_it_named_at_the_start() {
++        let dir = std::env::temp_dir().join(format!("os-still-chosen-{}", std::process::id()));
++        std::fs::create_dir(&dir).unwrap();
++        let [named_in, first, second] = ["named-in", "first", "두 번째"].map(|name| dir.join(name));
++        std::fs::write(&first, "1").unwrap();
++        let now = || chosen(Some(named_in.clone().into()), Some(first.clone().into()));
++        let path = || now().map(|ffmpeg| ffmpeg.path);
++        assert_eq!(path().as_ref(), Some(&first), "파일이 없으면 띄울 때의 것");
++        std::fs::write(&named_in, second.to_str().unwrap()).unwrap();
++        assert_eq!(path(), None, "아직 받지 않은 것");
++        std::fs::write(&second, "2").unwrap();
++        assert_eq!(path().as_ref(), Some(&second));
++        let before = now();
++        std::fs::File::options().write(true).open(&second).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
++        assert_ne!(now(), before, "같은 자리의 다른 판");
++        for none in ["", "ffmpeg"] {
++            std::fs::write(&named_in, none).unwrap();
++            assert_eq!(path(), None, "{none:?}");
++        }
++        assert_eq!(chosen(None, None), None);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++}
+diff --git a/vendor/os-still/src/lib.rs b/vendor/os-still/src/lib.rs
+index 93a8dbb4c..ea9a9cabe 100644
+--- a/vendor/os-still/src/lib.rs
++++ b/vendor/os-still/src/lib.rs
+@@ -11,6 +11,7 @@ use std::path::Path;
+ use image::metadata::Orientation;
+ use image::{DynamicImage, ImageBuffer, RgbaImage};
+ 
++mod chosen;
+ mod cut_short;
+ mod exr;
+ mod ffmpeg;
+@@ -18,6 +19,7 @@ mod light;
+ mod preview;
+ mod tiff;
+ 
++pub use chosen::{CHOSEN_IN, Ffmpeg, chosen_ffmpeg};
+ pub use tiff::raw_in_plain_tiff;
+ 
+ #[cfg_attr(windows, path = "wic.rs")]

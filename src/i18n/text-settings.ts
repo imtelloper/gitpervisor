@@ -106,15 +106,17 @@ const ko = {
       "⚠ 레포가 심은 tsserver를 실행합니다 — 신뢰하는 프로젝트에서만. 끄면 번들 TS 사용.",
     videoHeading: "동영상 도구 (ffmpeg)",
     videoIntro:
-      "동영상 뷰어의 편집·내보내기(클립 추출·배속·화질·영역·GIF·프레임 캡처)에 씁니다. 발견 순서: 명시 경로 → PATH → 앱 내 다운로드 설치본.",
+      "동영상 뷰어의 편집·내보내기(클립 추출·배속·화질·영역·GIF·프레임 캡처)에 씁니다. 발견 순서: 명시 경로 → 앱 내 다운로드 설치본 → PATH. Figvisor · Filmvisor · Pdfvisor도 같은 것을 씁니다.",
     ffmpegPathLabel: "ffmpeg 경로",
     ffmpegPathHint: "비우면 자동 발견. ffprobe가 같은 폴더에 있어야 합니다",
     ffmpegPathPlaceholder: "(자동 발견)",
     ffmpegDownload: "ffmpeg 다운로드",
+    ffmpegDownloadInstead: "받으면 지금 발견된 것 대신 씁니다",
     ffmpegFound: (version: string, source: string | null, probeFound: boolean) =>
       `발견됨 ✓ ${version} (${source})${probeFound ? "" : " — ⚠ ffprobe 없음"}`,
     ffmpegSourceExplicit: "명시 경로",
     ffmpegSourceManaged: "앱 설치본",
+    ffmpegMissingExplicit: "⚠ 적어 둔 경로에 ffmpeg가 없습니다 — 경로를 고치거나 비우세요",
     ffmpegMissingManaged: "미발견 — 약 40~110MB 다운로드",
     ffmpegMissingUnsupported: "미발견 — 이 플랫폼은 패키지 관리자로 설치하세요 (brew/apt)",
   },
@@ -668,15 +670,17 @@ export const settingsText = defineText(ko, {
         "⚠ Runs the tsserver planted by the repository — only for projects you trust. When off, the bundled TS is used.",
       videoHeading: "Video tools (ffmpeg)",
       videoIntro:
-        "Used for editing and exporting in the video viewer (clip extraction, speed, quality, crop, GIF, frame capture). Lookup order: explicit path → PATH → in-app download.",
+        "Used for editing and exporting in the video viewer (clip extraction, speed, quality, crop, GIF, frame capture). Lookup order: explicit path → in-app download → PATH. Figvisor, Filmvisor and Pdfvisor use the same one.",
       ffmpegPathLabel: "ffmpeg path",
       ffmpegPathHint: "Leave empty to auto-detect. ffprobe must be in the same folder",
       ffmpegPathPlaceholder: "(auto-detect)",
       ffmpegDownload: "Download ffmpeg",
+      ffmpegDownloadInstead: "Once downloaded, it is used instead of the one found",
       ffmpegFound: (version, source, probeFound) =>
         `Found ✓ ${version} (${source})${probeFound ? "" : " — ⚠ ffprobe missing"}`,
       ffmpegSourceExplicit: "explicit path",
       ffmpegSourceManaged: "in-app download",
+      ffmpegMissingExplicit: "⚠ There is no ffmpeg at the path above — correct it, or leave it empty",
       ffmpegMissingManaged: "Not found — about a 40–110MB download",
       ffmpegMissingUnsupported:
         "Not found — install it with your package manager on this platform (brew/apt)",

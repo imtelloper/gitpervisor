@@ -26,8 +26,11 @@ pub fn set_settings(
     settings: Settings,
 ) -> Result<(), IpcError> {
     runner::set_git_override(settings.git_path.as_ref().map(PathBuf::from));
-    *state.settings.write().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+    let before = std::mem::replace(&mut *state.settings.write().unwrap_or_else(|e| e.into_inner()), settings.clone());
     state::save_settings(&app, &settings)?;
+    if before.video_ffmpeg_path != settings.video_ffmpeg_path {
+        super::bundled_editor::tell_editors_ffmpeg(&app, state.inner());
+    }
     crate::mcp::apply(&app, &settings);
     crate::session_search::session_analysis_wake(&app);
     // 아래 이벤트를 받은 창들이 `ui_language_resolved`를 다시 묻는다 — 그 전에 걸어 둬야 새 값을 받는다.

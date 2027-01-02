@@ -33136,6 +33136,13 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       crates/format/src/system_picture_tests.rs
       crates/ui-egui/locales/en.toml
       crates/ui-egui/locales/ko.toml
+  0019-an-ffmpeg-chosen-while-the-app-runs.patch — an FFmpeg chosen while the app runs.
+      crates/format/src/system_picture.rs
+      crates/format/src/system_picture_tests.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      vendor/os-still/src/chosen.rs
+      vendor/os-still/src/lib.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),
@@ -61214,6 +61221,15 @@ source, scripts/filmvisor-native/patches/). Everything else is the upstream code
       crates/ui-egui/src/app/files.rs
       crates/ui-egui/src/i18n/ko.tsv
       crates/ui-egui/src/panels/project_views.rs
+  0091-an-ffmpeg-chosen-while-the-app-runs.patch — an ffmpeg chosen while the app runs.
+      crates/engine/src/ffmpeg_bridge.rs
+      crates/engine/src/ffmpeg_bridge_tests.rs
+      crates/export/src/ffmpeg.rs
+      crates/media/src/still/system.rs
+      crates/ui-egui/src/i18n/ko.tsv
+      crates/ui-egui/src/jobs.rs
+      vendor/os-still/src/chosen.rs
+      vendor/os-still/src/lib.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the system's fonts), no updater, no
 H.264 / HEVC / AAC / VP8 / VP9 / AV1 / ProRes / DNx / APV / E-AC-3 / Opus implementations, no MPEG-1/2 video or AC-3
@@ -89680,6 +89696,12 @@ source, scripts/pdfvisor-native/patches/). Everything else is the upstream code,
       crates/create/src/system_picture.rs
       crates/create/src/system_picture/tests.rs
       i18n/locales/ko/pdfcraft.tsv
+  0069-an-ffmpeg-chosen-while-the-app-runs.patch — an FFmpeg chosen while the app runs
+      crates/create/src/system_picture.rs
+      crates/create/src/system_picture/tests.rs
+      i18n/locales/ko/pdfcraft.tsv
+      vendor/os-still/src/chosen.rs
+      vendor/os-still/src/lib.rs
 
 Build settings: no craft-fonts input (Korean, Chinese and Japanese use the fonts installed on the computer; none is
 included, and Korean text written into a PDF embeds the characters used from such a font), no text recognition

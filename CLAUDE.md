@@ -402,8 +402,8 @@ rm -f installers/Gitpervisor_<이전버전>*
   다시 뽑는다). `crates/stream-headers` 에는 머리 파서만 둔다(픽셀을 푸는 표 · 코드 금지).
 - 전체 시험은 `--test-threads 8` 이하로 돌린다. 24스레드면 프로세스 하나가 메모리 38GB 를 잡는다(2026-12-25, `PROVENANCE.md`).
 - 10비트 H.264 · 2패스 · MXF 내보내기와, 운영체제 · 드라이버 인코더가 하나도 없는 PC 의 H.264 · HEVC · AAC 쓰기도 사용자의 FFmpeg 에 맡긴다(0068). MXF 속 H.264 에 B 프레임을 되살리지 않는다(0071 — FFmpeg 의 MXF 색인이 표시 순서를 틀리게 적는다).
-- 앱이 못 여는 형식(TS/PS · ProRes · DNx · E-AC-3 등)은 사용자가 받은 FFmpeg 로 변환해 연다(0009 의 다리 — 환경변수 `FILMVISOR_FFMPEG` 로 경로를 넘긴다. 아직 없으면 받을 자리를 넘기고, 켜 둔 편집기가 알아챈다(0090 · Figvisor 0018 · Pdfvisor 0068),
-  `commands/filmvisor.rs`). FFmpeg 를 설치 파일에 싣지 않는다.
+- 앱이 못 여는 형식(TS/PS · ProRes · DNx · E-AC-3 등)은 사용자가 받은 FFmpeg 로 변환해 연다(0009 의 다리 — 환경변수 `FILMVISOR_FFMPEG` 로 경로를 넘긴다. 켜 둔 뒤에 받거나 바꾼 것은
+  `<데이터>/ffmpeg-path.txt` 에 적어 알리고 세 편집기가 따라간다 — 0091 · Figvisor 0019 · Pdfvisor 0069, `commands/bundled_editor.rs`). FFmpeg 를 설치 파일에 싣지 않는다.
 
 ## Pdfvisor — 함께 싣는 PDF 편집기
 

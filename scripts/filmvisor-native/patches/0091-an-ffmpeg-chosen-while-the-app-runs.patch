@@ -1,0 +1,501 @@
+Filmvisor patch 0091 — an ffmpeg chosen while the app runs.
+Base: storytold/filmcraft c4e987c11c3b06e9f2d337421b6697ce7bb081d0 (v0.21.1). Apply with git apply.
+An FFmpeg chosen in Gitpervisor in place of the one in use is used from
+then on. Gitpervisor writes the one to use down in a file, and names that
+file in GITPERVISOR_FFMPEG_FILE; the app reads it once a second, and as
+files are imported. Without that file, FILMVISOR_FFMPEG counts as before.
+
+Conversions under way are not started a second time. What the first FFmpeg
+failed at, and the sounds it left out of a copy, are asked for anew with
+the other one. An FFmpeg that is gone stays in use until another is named.
+
+The texts about another FFmpeg no longer say to restart the app.
+
+diff --git a/crates/engine/src/ffmpeg_bridge.rs b/crates/engine/src/ffmpeg_bridge.rs
+index 2521a6f..2ea21f3 100644
+--- a/crates/engine/src/ffmpeg_bridge.rs
++++ b/crates/engine/src/ffmpeg_bridge.rs
+@@ -34,6 +34,7 @@ use filmcraft_color::{ColorInfo, Matrix, Range};
+ use filmcraft_export::intermediate::{Chroma, Config, fits};
+ use filmcraft_export::{Format, Progress, Report};
+ use filmcraft_frame::{AudioBuffer, PixelData, VideoFrame};
++use filmcraft_media::still::system::{Ffmpeg, chosen_ffmpeg};
+ use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource, Opener, SharedReader, SharedSource, VENDOR_PICTURE};
+ use filmcraft_project::{BinId, Eyes, FileStamp, ItemId, MediaRef};
+ use filmcraft_time::Tick;
+@@ -42,7 +43,7 @@ use crate::media_pool::OfflineStatus;
+ use crate::settings::cleanable;
+ use crate::{Event, Session};
+ 
+-/// The FFmpeg program to run: an absolute path.
++/// The FFmpeg program to run, as the app starts: an absolute path.
+ pub const FFMPEG_ENV: &str = "FILMVISOR_FFMPEG";
+ 
+ /// The label of a job that makes a copy; its status names the file.
+@@ -56,6 +57,9 @@ const MAX_BYTES: u64 = 50_000_000_000;
+ /// How old a half-written copy is when no running job can still be writing it.
+ const ABANDONED: Duration = Duration::from_secs(24 * 3600);
+ 
++/// How often the FFmpeg to use is looked for, while the app is drawn.
++const LOOK_EVERY: Duration = Duration::from_secs(1);
++
+ /// The most that is read of a still picture: the largest OpenEXR one in floats.
+ const MAX_SAMPLES: usize = 1 << 30;
+ /// How long FFmpeg may take over one.
+@@ -153,7 +157,7 @@ pub const FAILURES: [&str; 12] = [
+ /// What the interface tells about files that go through FFmpeg ([`Event::Ffmpeg`]).
+ #[derive(Clone, Debug, PartialEq, serde::Serialize)]
+ pub enum Notice {
+-    /// FFmpeg was got while the app runs, and is in use from now on.
++    /// FFmpeg, or another one, was got or chosen while the app runs, and is in use from now on.
+     Found,
+     /// FFmpeg would open the file `reason` names, but there is none.
+     Missing { reason: String },
+@@ -183,6 +187,8 @@ pub(crate) fn unlinkable(s: &Session, path: &str, e: &MediaError) -> String {
+ /// The user's FFmpeg and the folder its copies go to.
+ pub(crate) struct Bridge {
+     ffmpeg: PathBuf,
++    /// The same, with what tells it from another in its place.
++    which: Option<Ffmpeg>,
+     dir: PathBuf,
+     asked: Mutex<Asked>,
+ }
+@@ -196,17 +202,27 @@ struct Asked {
+     copies: HashMap<PathBuf, bool>,
+ }
+ 
++impl Asked {
++    fn start(&mut self, file: String, copy: PathBuf) {
++        self.copies.insert(copy.clone(), true);
++        self.waiting.push((file, copy));
++    }
++}
++
+ /// The jobs and imports a session has under way.
+ #[derive(Default)]
+ pub(crate) struct Work {
+     pub(crate) jobs: Vec<PendingCopy>,
+     imports: Vec<PendingImport>,
++    /// When [`look`] last did.
++    looked: Option<web_time::Instant>,
+ }
+ 
+ pub(crate) struct PendingCopy {
+     job: u64,
+     file: String,
+     copy: PathBuf,
++    by: Arc<Bridge>,
+ }
+ 
+ /// A file to import once its copy is there.
+@@ -219,13 +235,25 @@ struct PendingImport {
+ 
+ impl Bridge {
+     pub(crate) fn new(ffmpeg: PathBuf, dir: PathBuf) -> Self {
+-        Self { ffmpeg, dir, asked: Mutex::default() }
++        Self { which: Ffmpeg::at(ffmpeg.clone()), ffmpeg, dir, asked: Mutex::default() }
+     }
+ 
+     fn asked(&self) -> MutexGuard<'_, Asked> {
+         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+     }
+ 
++    /// Go on with the copies `before`, another FFmpeg, was asked for; what it failed at can be asked for anew.
++    fn take_over(&self, before: &Bridge) {
++        let (mut asked, mut before) = (self.asked(), before.asked());
++        asked.waiting = std::mem::take(&mut before.waiting);
++        asked.copies = before.copies.iter().filter(|(_, on_its_way)| **on_its_way).map(|(copy, _)| (copy.clone(), true)).collect();
++    }
++
++    /// What [`Lacks::by`] says of copies made here.
++    pub(crate) fn signature(&self) -> String {
++        format!("{:?}", self.which)
++    }
++
+     /// Where the copy of `file` (its full path) goes, for the bytes `stamp` tells. The name ends the same
+     /// whichever container it is: it opens by its content.
+     pub(crate) fn copy_of(&self, file: &str, stamp: FileStamp) -> PathBuf {
+@@ -269,12 +297,11 @@ impl Bridge {
+         if let Some(on_its_way) = asked.copies.get(&copy) {
+             return *on_its_way;
+         }
+-        // made already: what it lacks, making it again won't add
+-        if copy.is_file() {
++        // made already: what it lacks, making it again won't add, but with another FFmpeg
++        if copy.is_file() && Lacks::of(&copy).by.is_none_or(|by| by == self.signature()) {
+             return false;
+         }
+-        asked.copies.insert(copy.clone(), true);
+-        asked.waiting.push((path.to_string(), copy));
++        asked.start(path.to_string(), copy);
+         true
+     }
+ 
+@@ -535,7 +562,7 @@ impl Bridge {
+         if let Some((read, all)) = milliseconds {
+             log::warn!("{name}: its copy has {read} of {all:?} ms");
+         }
+-        let lacks = Lacks { eight_bit: deep.map_or(clear, |d| !d.fits), streams: heard.sounds.len(), left, milliseconds };
++        let lacks = Lacks { eight_bit: deep.map_or(clear, |d| !d.fits), streams: heard.sounds.len(), left, milliseconds, by: Some(self.signature()) };
+         let told = [(lacks.eight_bit, EIGHT_BIT), (lacks.milliseconds.is_some(), CUT_SHORT)];
+         let warnings = told.into_iter().filter(|(lacks, _)| *lacks).map(|(_, what)| what.to_string()).collect();
+         drop(made);
+@@ -761,6 +788,9 @@ struct Lacks {
+     left: Vec<usize>,
+     /// How much of how much was read, where that is clearly less, or where the original breaks off.
+     milliseconds: Option<(u64, Option<u64>)>,
++    /// The FFmpeg that made it, by [`Bridge::signature`]: another may have more.
++    #[serde(default)]
++    by: Option<String>,
+ }
+ 
+ impl Lacks {
+@@ -1357,22 +1387,18 @@ pub(crate) fn configure(s: &Session, cache: &Path) {
+     if s.media.bridge().is_some_and(|b| b.dir == dir) {
+         return;
+     }
+-    connect(s, named(), dir);
++    connect(s, chosen_ffmpeg(FFMPEG_ENV).map(|ffmpeg| ffmpeg.path), dir);
+ }
+ 
+-/// The FFmpeg that [`FFMPEG_ENV`] names, if it is there: where none is, Gitpervisor names the one it would get.
+-fn named() -> Option<PathBuf> {
+-    std::env::var_os(FFMPEG_ENV).map(PathBuf::from).filter(|p| p.is_absolute() && p.is_file())
+-}
+-
+-/// Take the named FFmpeg if it came since the app started.
+-// ponytail: looks at one file in each frame, only where there is no FFmpeg; now and then if that is ever felt
++/// Take the FFmpeg that was got or chosen in Gitpervisor since the app started. One that is gone stays named until there is another.
+ pub(crate) fn look(s: &mut Session) {
+-    if s.media.converts() {
++    s.copies.looked = Some(web_time::Instant::now());
++    let Some(ffmpeg) = chosen_ffmpeg(FFMPEG_ENV) else { return };
++    if s.media.bridge().is_some_and(|b| b.which.as_ref() == Some(&ffmpeg)) {
+         return;
+     }
+-    if let (Some(ffmpeg), Some(cache)) = (named(), s.media_cache_dir()) {
+-        connect(s, Some(ffmpeg), cache.join("ffmpeg-cache"));
++    if let Some(cache) = s.media_cache_dir() {
++        connect(s, Some(ffmpeg.path), cache.join("ffmpeg-cache"));
+         open_anew(s);
+     }
+ }
+@@ -1386,10 +1412,13 @@ pub(crate) fn open_anew(s: &mut Session) {
+     s.events.push(Event::Ffmpeg(Notice::Found));
+ }
+ 
+-fn connect(s: &Session, ffmpeg: Option<PathBuf>, dir: PathBuf) {
++pub(crate) fn connect(s: &Session, ffmpeg: Option<PathBuf>, dir: PathBuf) {
+     trim(&dir, None, MAX_BYTES, SystemTime::now());
+     filmcraft_export::set_ffmpeg(ffmpeg.clone());
+     let bridge = ffmpeg.map(|ffmpeg| Arc::new(Bridge::new(ffmpeg, dir)));
++    if let Some((bridge, before)) = bridge.as_ref().zip(s.media.bridge()).filter(|(bridge, before)| bridge.dir == before.dir) {
++        bridge.take_over(&before);
++    }
+     if let Some(bridge) = bridge.clone() {
+         filmcraft_media::still::system::set_ffmpeg(bridge.ffmpeg.clone());
+         filmcraft_media::still::exr::set_reader(Some(exr_reader(bridge)));
+@@ -1444,7 +1473,9 @@ pub(crate) fn shortfalls(s: &Session, items: &[u64]) -> Vec<String> {
+ 
+ /// Use the copies whose jobs ended, and start the jobs asked for since. Called on every frame.
+ pub(crate) fn poll(s: &mut Session) {
+-    look(s);
++    if s.copies.looked.is_none_or(|at| at.elapsed() >= LOOK_EVERY) {
++        look(s);
++    }
+     let Some(bridge) = s.media.bridge() else { return };
+     let finished = |s: &Session, id: u64| s.jobs.iter().find(|j| j.id == id).is_none_or(|j| j.progress.finished.load(Ordering::Acquire));
+     while let Some(i) = s.copies.jobs.iter().position(|p| finished(s, p.job)) {
+@@ -1458,11 +1489,16 @@ pub(crate) fn poll(s: &mut Session) {
+ }
+ 
+ /// A job ended: its copy stands in for the items' file, and the imports waiting for it go on.
+-fn land(s: &mut Session, bridge: &Bridge, done: &PendingCopy) {
+-    let made = bridge.settle(&done.copy);
++fn land(s: &mut Session, bridge: &Arc<Bridge>, done: &PendingCopy) {
+     let name = crate::media_pool::file_name(&done.file);
+     let job = s.jobs.iter().find(|j| j.id == done.job);
+     let result = job.and_then(|j| j.result.lock().unwrap_or_else(PoisonError::into_inner).clone());
++    if matches!(&result, Some(Err(e)) if e != "cancelled") && !Arc::ptr_eq(bridge, &done.by) {
++        // another FFmpeg is in use by now, which may not fail
++        bridge.asked().start(done.file.clone(), done.copy.clone());
++        return;
++    }
++    let made = bridge.settle(&done.copy);
+     let (imports, others): (Vec<_>, Vec<_>) = std::mem::take(&mut s.copies.imports).into_iter().partition(|i| i.copy == done.copy);
+     s.copies.imports = others;
+     if !made {
+@@ -1536,7 +1572,7 @@ fn start(s: &mut Session, bridge: &Arc<Bridge>, file: String, copy: PathBuf) {
+         drop(ticket);
+     };
+     s.jobs.push(job);
+-    s.copies.jobs.push(PendingCopy { job: id, file, copy });
++    s.copies.jobs.push(PendingCopy { job: id, file, copy, by: bridge.clone() });
+     // a thread that can't start fails the job, which the next poll reports
+     if crate::export_tools::spawn_job(s, id, "filmcraft-ffmpeg", run).is_ok() {
+         s.events.push(Event::Ffmpeg(Notice::Converting { name }));
+diff --git a/crates/engine/src/ffmpeg_bridge_tests.rs b/crates/engine/src/ffmpeg_bridge_tests.rs
+index 8967271..b236223 100644
+--- a/crates/engine/src/ffmpeg_bridge_tests.rs
++++ b/crates/engine/src/ffmpeg_bridge_tests.rs
+@@ -12,7 +12,7 @@ use filmcraft_time::{FrameRate, Tick, TimeRange};
+ use serde_json::json;
+ 
+ use crate::ffmpeg_bridge::{
+-    Bridge, DAMAGED, Deep, EYE_UNREAD, Heard, NO_DECODER, NO_OTHER_EYE, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, ONE_EYE, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, cut_short, duration_ms, exr_reader,
++    Bridge, DAMAGED, Deep, EYE_UNREAD, Heard, NO_DECODER, NO_OTHER_EYE, NO_STREAMS, NOT_ONE_TO_CONVERT, Notice, ONE_EYE, OPAQUE, OPAQUE_TOO, Picture, SILENT_TOO, UNDECODABLE, add_error, arguments, connect, cut_short, duration_ms, exr_reader,
+     no_picture, open_anew, ours, poll, trim, with_views,
+ };
+ use crate::media_test_util::tmp_dir;
+@@ -497,6 +497,61 @@ fn an_ffmpeg_that_comes_later_is_used() {
+     assert_eq!(s.project.items.values().filter(|i| i.as_media().is_some()).count(), 2);
+ }
+ 
++/// Where another FFmpeg is chosen, what the first failed at is asked for anew: what it is at as the other comes, what it gave up, and
++/// the sound it left out of a copy. What the same one left out is not.
++#[test]
++fn another_ffmpeg_goes_on_where_the_first_failed() {
++    let Some(rig) = Rig::new("ffmpeg-another") else { return };
++    let path = rig.make("two.mkv", "25", 1, &["-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-c:a", "eac3"]);
++    let first = || {
++        let s = Session::default();
++        s.media.set_bridge(Some(Arc::new(Bridge::new(idle().into(), rig.cache()))));
++        s
++    };
++    let another = |s: &mut Session| {
++        connect(s, Some(rig.ffmpeg.clone()), rig.cache());
++        open_anew(s);
++    };
++    let sounds = |s: &Session| {
++        let src = source(s, only_item(s));
++        src.info().audio_streams.iter().filter(|a| a.undecodable().is_none()).count()
++    };
++    for given_up in [false, true] {
++        let mut s = first();
++        s.execute("file.import", json!({"paths": [path]})).unwrap();
++        poll(&mut s);
++        assert_eq!(s.copies.jobs.len(), 1);
++        if given_up {
++            run_jobs(&mut s);
++            assert_eq!((toasts(&mut s).len(), sounds(&s)), (1, 0));
++            poll(&mut s);
++            assert!(s.copies.jobs.is_empty(), "not again with the same");
++        }
++        another(&mut s);
++        sounds(&s);
++        run_jobs(&mut s);
++        assert_eq!((toasts(&mut s), sounds(&s)), (vec![], 2), "{given_up}");
++        std::fs::remove_dir_all(rig.cache()).unwrap();
++    }
++
++    // a copy with the first of the two sounds
++    let made = rig.make("made.mkv", "25", 1, &["-map", "1:a", "-c:a", "pcm_s16le"]);
++    let mut s = first();
++    let bridge = s.media.bridge().unwrap();
++    let copy = bridge.copy_for(&path, None).unwrap();
++    std::fs::create_dir_all(rig.cache()).unwrap();
++    std::fs::rename(made, &copy).unwrap();
++    let note = json!({"eight_bit": false, "streams": 2, "left": [1], "milliseconds": null, "by": bridge.signature()});
++    std::fs::write(copy.with_extension("sounds"), note.to_string()).unwrap();
++    s.execute("file.import", json!({"paths": [path]})).unwrap();
++    poll(&mut s);
++    assert_eq!((s.copies.jobs.len(), sounds(&s)), (0, 1), "the same FFmpeg has no more");
++    another(&mut s);
++    assert_eq!(sounds(&s), 1, "the copy serves until there is a better one");
++    run_jobs(&mut s);
++    assert_eq!((toasts(&mut s), sounds(&s), copy.with_extension("sounds").exists()), (vec![], 2, false));
++}
++
+ const TAGS: &str = "colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+ 
+ struct Rig {
+diff --git a/crates/export/src/ffmpeg.rs b/crates/export/src/ffmpeg.rs
+index 10d0bfd..84767d4 100644
+--- a/crates/export/src/ffmpeg.rs
++++ b/crates/export/src/ffmpeg.rs
+@@ -36,7 +36,7 @@ use crate::{
+ pub const MISSING: &str = "This takes FFmpeg. Get it in Gitpervisor.";
+ 
+ /// Why it can't be made with this one. The interface translates it.
+-pub const NO_ENCODER: &str = "The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.";
++pub const NO_ENCODER: &str = "The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor.";
+ 
+ /// The encoders used here, by FFmpeg's names.
+ const ENCODERS: [&str; 4] = ["libx264", "libx265", "mpeg2video", "aac"];
+diff --git a/crates/media/src/still/system.rs b/crates/media/src/still/system.rs
+index de4a8fd..b8695ed 100644
+--- a/crates/media/src/still/system.rs
++++ b/crates/media/src/still/system.rs
+@@ -134,7 +134,7 @@ const NO_PICTURE_MACOS: &str = "this Mac can't open the photo. Convert it to PNG
+ const NO_JXL_MACOS: &str = "this Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.";
+ const NO_HEIF_OR_AVIF: &str =
+     "HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG.";
+-const NO_JXL: &str = "JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.";
++const NO_JXL: &str = "JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor, or convert the image to PNG or JPEG.";
+ const NOT_WITH_FFMPEG: &str = "FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.";
+ const NO_RAW: &str = "on this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.";
+ const UNKNOWN_CAMERA: &str =
+@@ -159,6 +159,9 @@ fn refusal(format: Format) -> &'static str {
+ 
+ static FFMPEG: RwLock<Option<PathBuf>> = RwLock::new(None);
+ 
++/// The FFmpeg to use now, where `at_start` is the environment variable that named one as the app started.
++pub use os_still::{Ffmpeg, chosen_ffmpeg};
++
+ /// Name the user's FFmpeg, by an absolute path.
+ pub fn set_ffmpeg(program: PathBuf) {
+     *FFMPEG.write().unwrap_or_else(PoisonError::into_inner) = Some(program);
+diff --git a/crates/ui-egui/src/i18n/ko.tsv b/crates/ui-egui/src/i18n/ko.tsv
+index 7d65dfe..c29e840 100644
+--- a/crates/ui-egui/src/i18n/ko.tsv
++++ b/crates/ui-egui/src/i18n/ko.tsv
+@@ -4332,7 +4332,7 @@
+ 	This computer has no encoder for this format. Windows and macOS supply one with the system or the graphics driver; Linux needs an NVIDIA graphics card, or FFmpeg for H.264 and H.265: get it in Gitpervisor. QuickTime (Motion JPEG) works on every computer.	이 컴퓨터에는 이 형식의 인코더가 없습니다. Windows와 macOS는 시스템이나 그래픽 드라이버가 제공합니다. Linux에서는 NVIDIA 그래픽 카드가 필요하고, H.264와 H.265는 FFmpeg로도 됩니다. FFmpeg는 Gitpervisor에서 받을 수 있습니다. QuickTime (Motion JPEG)은 모든 컴퓨터에서 됩니다.
+ 	This computer has no AAC encoder. Windows and macOS supply one with the system; elsewhere FFmpeg does: get it in Gitpervisor. FLAC and MP3 work on every computer.	이 컴퓨터에는 AAC 인코더가 없습니다. Windows와 macOS는 시스템이 제공하고, 그 밖에서는 FFmpeg로 만듭니다. FFmpeg는 Gitpervisor에서 받을 수 있습니다. FLAC과 MP3는 모든 컴퓨터에서 됩니다.
+ 	This takes FFmpeg. Get it in Gitpervisor.	FFmpeg가 있어야 합니다. Gitpervisor에서 받으세요.
+-	The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 컴퓨터의 FFmpeg에는 여기에 쓸 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
++	The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor.	이 컴퓨터의 FFmpeg에는 여기에 쓸 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받으세요.
+ 	MPEG-2 4:2:2 8-bit, 50 Mbps	MPEG-2 4:2:2 8비트, 50 Mbps
+ 	H.264 4:2:2 10-bit	H.264 4:2:2 10비트
+ 	QuickTime Motion JPEG	QuickTime Motion JPEG
+@@ -5716,7 +5716,7 @@
+ 	this Mac can't open the photo. Convert it to PNG or JPEG.	이 Mac에서 열 수 없는 사진입니다. PNG 또는 JPEG로 변환하세요.
+ 	this Mac can't open this JPEG XL image. It takes macOS 14 or later. You can also convert the image to PNG or JPEG.	이 Mac에서는 이 JPEG XL 이미지를 열 수 없습니다. macOS 14 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환해도 됩니다.
+ 	HEIC and AVIF images take FFmpeg 8.0 or later on this system. Get it in Gitpervisor, or convert the image to PNG or JPEG.	이 시스템에서 HEIC 및 AVIF 이미지를 열려면 FFmpeg 8.0 이상이 필요합니다. Gitpervisor에서 받거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+-	JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor and restart Filmvisor, or convert the image to PNG or JPEG.	이 시스템에서 JPEG XL 이미지를 열려면 JPEG XL 지원(libjxl)을 넣어 만든 FFmpeg 8.1 이상이 필요합니다. Gitpervisor 설정에서 그런 FFmpeg를 고르고 Filmvisor를 다시 시작하거나, 이미지를 PNG 또는 JPEG로 변환하세요.
++	JPEG XL images take an FFmpeg 8.1 or later built with JPEG XL support (libjxl) on this system. Choose one in the settings of Gitpervisor, or convert the image to PNG or JPEG.	이 시스템에서 JPEG XL 이미지를 열려면 JPEG XL 지원(libjxl)을 넣어 만든 FFmpeg 8.1 이상이 필요합니다. Gitpervisor 설정에서 그런 FFmpeg를 고르거나, 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	FFmpeg couldn't open this image. It takes FFmpeg 8.0 or later. Convert the image to PNG or JPEG.	FFmpeg로 이 이미지를 열지 못했습니다. FFmpeg 8.0 이상이 필요합니다. 이미지를 PNG 또는 JPEG로 변환하세요.
+ 	the end of this camera raw file is missing, so it can't be opened. Copy it from the camera or memory card again.	이 카메라 RAW 파일은 뒷부분이 없어 열 수 없습니다. 카메라나 메모리 카드에서 다시 복사하세요.
+ 	on this system a camera raw photo opens as the preview its camera saved in it, and this one has none. Convert it to PNG or JPEG.	이 운영체제에서는 카메라 RAW 사진을 카메라가 저장해 둔 미리보기로 여는데, 이 파일에는 미리보기가 없습니다. PNG나 JPEG로 변환해 주세요.
+@@ -6094,7 +6094,7 @@
+ @msg	H.264 all-intra export is not supported in this version	H.264 올인트라 내보내기는 이 버전에서 지원하지 않습니다
+ @msg	H.264 High 10: {why}	H.264 High 10: {why}
+ @msg	This takes FFmpeg. Get it in Gitpervisor.	FFmpeg가 있어야 합니다. Gitpervisor에서 받으세요.
+-@msg	The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 컴퓨터의 FFmpeg에는 여기에 쓸 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
++@msg	The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor.	이 컴퓨터의 FFmpeg에는 여기에 쓸 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받으세요.
+ @msg	encoded in one pass instead of two: {why}	2패스 대신 1패스로 만들었습니다. {why}
+ @msg	MXF holds 23.976, 24, 25, 29.97, 30, 50, 59.94 or 60 frames a second	MXF는 초당 23.976, 24, 25, 29.97, 30, 50, 59.94, 60프레임만 담습니다
+ @msg	MPEG-2 4:2:2 holds pictures up to 1920x1080 at 30 frames a second, or 1280x720 at 60: choose H.264 4:2:2	MPEG-2 4:2:2는 1920x1080 30fps 또는 1280x720 60fps까지 담습니다. H.264 4:2:2를 고르세요
+@@ -6165,7 +6165,7 @@
+ @msg	the keyframe interval	키프레임 간격
+ @msg	to prepare the encoder	인코더 준비
+ @msg	{codec} encoder not available for these settings ({why}). This takes FFmpeg. Get it in Gitpervisor.	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why}). FFmpeg가 있어야 합니다. Gitpervisor에서 받으세요.
+-@msg	{codec} encoder not available for these settings ({why}). The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor and restart Filmvisor.	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why}). 이 컴퓨터의 FFmpeg에는 필요한 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요.
++@msg	{codec} encoder not available for these settings ({why}). The FFmpeg on this computer has no encoder for this. Get FFmpeg in Gitpervisor.	이 설정으로는 {codec} 인코더를 쓸 수 없습니다({why}). 이 컴퓨터의 FFmpeg에는 필요한 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받으세요.
+ @msg	the system's software encoder: {why}	시스템의 소프트웨어 인코더: {why}
+ @msg	job: Exporting {n} frames ({format})	job: {n}프레임 내보내는 중({format})
+ @msg	job: Exporting {n} frames ({format}), pass {k} of {of}	job: {n}프레임 내보내는 중({format}), {of}패스 중 {k}번째
+diff --git a/crates/ui-egui/src/jobs.rs b/crates/ui-egui/src/jobs.rs
+index f419311..de87694 100644
+--- a/crates/ui-egui/src/jobs.rs
++++ b/crates/ui-egui/src/jobs.rs
+@@ -190,8 +190,8 @@ mod tests {
+         let told = "이 설정으로는 H.264 인코더를 쓸 수 없습니다(VideoToolbox: 이 Mac에는 하드웨어 인코더가 없습니다; 시스템의 소프트웨어 인코더: VideoToolbox가 받지 않는 설정입니다: 화질 기준(-12900))";
+         assert_eq!(shown_event(&jobs, &format!("Failed: Export a.mp4: unsupported: {refused}")), format!("실패: a.mp4 내보내기: 지원하지 않습니다: {told}"));
+         for (missing, get) in [
+-            (filmcraft_engine::export::MISSING, "FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요."),
+-            (filmcraft_engine::export::NO_ENCODER, "이 컴퓨터의 FFmpeg에는 필요한 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받고 Filmvisor를 다시 시작하세요."),
++            (filmcraft_engine::export::MISSING, "FFmpeg가 있어야 합니다. Gitpervisor에서 받으세요."),
++            (filmcraft_engine::export::NO_ENCODER, "이 컴퓨터의 FFmpeg에는 필요한 인코더가 없습니다. Gitpervisor에서 FFmpeg를 받으세요."),
+         ] {
+             let event = format!("Failed: Export a.mp4: unsupported: {refused}. {missing}");
+             assert_eq!(shown_event(&jobs, &event), format!("실패: a.mp4 내보내기: 지원하지 않습니다: {told}. {get}"));
+@@ -199,7 +199,7 @@ mod tests {
+         // two passes, and the one that two became without FFmpeg
+         assert_eq!(shown("Exporting 90 frames (H.264), pass 2 of 2"), "90프레임 내보내는 중(H.264), 2패스 중 2번째");
+         let one = format!("Done in 0.6s (NVENC H.264 - encoded in one pass instead of two: {})", filmcraft_engine::export::MISSING);
+-        let told = "0.6초 만에 끝남(NVENC H.264 - 2패스 대신 1패스로 만들었습니다. FFmpeg가 있어야 합니다. Gitpervisor에서 받고 Filmvisor를 다시 시작하세요.)";
++        let told = "0.6초 만에 끝남(NVENC H.264 - 2패스 대신 1패스로 만들었습니다. FFmpeg가 있어야 합니다. Gitpervisor에서 받으세요.)";
+         assert_eq!(shown(&one), told);
+     }
+ 
+diff --git a/vendor/os-still/src/chosen.rs b/vendor/os-still/src/chosen.rs
+new file mode 100644
+index 0000000..85e9a5b
+--- /dev/null
++++ b/vendor/os-still/src/chosen.rs
+@@ -0,0 +1,64 @@
++//! 사용자가 고른 FFmpeg — 편집기를 띄우는 Gitpervisor 가 알려 준 것만 쓴다. 스스로 찾지 않으므로 사용자가 고르지 않은 프로그램은 돌지 않는다.
++
++use std::ffi::OsString;
++use std::path::PathBuf;
++use std::time::SystemTime;
++
++/// Gitpervisor 가 지금 쓰는 FFmpeg 의 경로를 적어 두는 파일의 경로를 담은 환경변수. 새로 받거나 설정을 바꾸면 그 파일을 고쳐 쓴다 — 켜 둔
++/// 편집기가 그것을 따라간다. 내용은 UTF-8 경로 하나이고, 쓸 것이 없으면 비어 있다.
++pub const CHOSEN_IN: &str = "GITPERVISOR_FFMPEG_FILE";
++
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub struct Ffmpeg {
++    /// 실행 파일의 절대 경로.
++    pub path: PathBuf,
++    /// 그 파일이 바뀐 때 — 같은 자리에 다른 판을 덮어 깐 것을 알아본다.
++    changed: Option<SystemTime>,
++}
++
++impl Ffmpeg {
++    /// `path` 에 파일이 있으면 그것. 아직 받지 않은 것이면 없다.
++    pub fn at(path: PathBuf) -> Option<Self> {
++        let file = std::fs::metadata(&path).ok().filter(|file| path.is_absolute() && file.is_file())?;
++        Some(Self { path, changed: file.modified().ok() })
++    }
++}
++
++/// 지금 쓸 FFmpeg. [`CHOSEN_IN`] 의 파일이 없으면 편집기를 띄울 때 환경변수 `at_start` 로 알려 준 것이다. 부를 때마다 다시 본다.
++pub fn chosen_ffmpeg(at_start: &str) -> Option<Ffmpeg> {
++    chosen(std::env::var_os(CHOSEN_IN), std::env::var_os(at_start))
++}
++
++fn chosen(named_in: Option<OsString>, at_start: Option<OsString>) -> Option<Ffmpeg> {
++    let now = named_in.and_then(|file| std::fs::read_to_string(file).ok()).map(PathBuf::from);
++    Ffmpeg::at(now.or_else(|| at_start.map(PathBuf::from))?)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn what_gitpervisor_names_now_goes_before_what_it_named_at_the_start() {
++        let dir = std::env::temp_dir().join(format!("os-still-chosen-{}", std::process::id()));
++        std::fs::create_dir(&dir).unwrap();
++        let [named_in, first, second] = ["named-in", "first", "두 번째"].map(|name| dir.join(name));
++        std::fs::write(&first, "1").unwrap();
++        let now = || chosen(Some(named_in.clone().into()), Some(first.clone().into()));
++        let path = || now().map(|ffmpeg| ffmpeg.path);
++        assert_eq!(path().as_ref(), Some(&first), "파일이 없으면 띄울 때의 것");
++        std::fs::write(&named_in, second.to_str().unwrap()).unwrap();
++        assert_eq!(path(), None, "아직 받지 않은 것");
++        std::fs::write(&second, "2").unwrap();
++        assert_eq!(path().as_ref(), Some(&second));
++        let before = now();
++        std::fs::File::options().write(true).open(&second).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
++        assert_ne!(now(), before, "같은 자리의 다른 판");
++        for none in ["", "ffmpeg"] {
++            std::fs::write(&named_in, none).unwrap();
++            assert_eq!(path(), None, "{none:?}");
++        }
++        assert_eq!(chosen(None, None), None);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++}
+diff --git a/vendor/os-still/src/lib.rs b/vendor/os-still/src/lib.rs
+index 93a8dbb..ea9a9ca 100644
+--- a/vendor/os-still/src/lib.rs
++++ b/vendor/os-still/src/lib.rs
+@@ -11,6 +11,7 @@ use std::path::Path;
+ use image::metadata::Orientation;
+ use image::{DynamicImage, ImageBuffer, RgbaImage};
+ 
++mod chosen;
+ mod cut_short;
+ mod exr;
+ mod ffmpeg;
+@@ -18,6 +19,7 @@ mod light;
+ mod preview;
+ mod tiff;
+ 
++pub use chosen::{CHOSEN_IN, Ffmpeg, chosen_ffmpeg};
+ pub use tiff::raw_in_plain_tiff;
+ 
+ #[cfg_attr(windows, path = "wic.rs")]

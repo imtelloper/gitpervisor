@@ -324,6 +324,13 @@ source, scripts/figvisor-native/patches/). Everything else is the upstream code,
       crates/format/src/system_picture_tests.rs
       crates/ui-egui/locales/en.toml
       crates/ui-egui/locales/ko.toml
+  0019-an-ffmpeg-chosen-while-the-app-runs.patch — an FFmpeg chosen while the app runs.
+      crates/format/src/system_picture.rs
+      crates/format/src/system_picture_tests.rs
+      crates/ui-egui/locales/en.toml
+      crates/ui-egui/locales/ko.toml
+      vendor/os-still/src/chosen.rs
+      vendor/os-still/src/lib.rs
 
 Build settings: no craft-fonts input (system fonts), no default sharing server, no updater, no
 video or audio codecs (H.264 / HEVC / AAC / AC-3 / VP8 / VP9 / AV1 video / MP3 / Opus / Vorbis / FLAC),

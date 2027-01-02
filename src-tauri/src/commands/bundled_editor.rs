@@ -15,6 +15,41 @@ use crate::error::{ErrorCode, IpcError};
 use crate::i18n::text_bundled_editor;
 use crate::state::AppState;
 
+/// 지금 쓸 FFmpeg 의 경로를 적어 두는 파일(데이터 폴더 아래)과, 그 자리를 편집기에 알리는 환경변수(세 편집기가 같이 쓰는 os-still 의
+/// `CHOSEN_IN`). 켜 둔 편집기가 이 파일을 다시 읽어, 그 뒤에 받거나 설정에서 바꾼 FFmpeg 로 옮겨 간다.
+const FFMPEG_FILE: &str = "ffmpeg-path.txt";
+const FFMPEG_FILE_ENV: &str = "GITPERVISOR_FFMPEG_FILE";
+
+/// 편집기가 쓸 FFmpeg. 없으면 받을 때 놓일 자리 — 거기에 생기면 편집기가 알아챈다.
+fn ffmpeg_for_editors(app: &AppHandle, state: &AppState) -> Option<PathBuf> {
+    match find_ffmpeg(app, state) {
+        Ok(found) => Some(found.ffmpeg),
+        Err(_) => ffmpeg_to_come(app, state),
+    }
+}
+
+/// 켜 둔 편집기에 지금 쓸 FFmpeg 를 알린다 — 설정을 바꿨거나 새로 받았거나 상태를 다시 봤을 때 부른다. 적은 파일을 돌려준다.
+/// 못 적으면 로그만 남긴다 — 편집기는 띄울 때 받은 것을 계속 쓴다.
+pub(crate) fn tell_editors_ffmpeg(app: &AppHandle, state: &AppState) -> Option<PathBuf> {
+    let file = crate::state::data_root(app)?.join(FFMPEG_FILE);
+    match write_ffmpeg_file(&file, ffmpeg_for_editors(app, state).as_deref()) {
+        Ok(()) => Some(file),
+        Err(e) => {
+            log::warn!("편집기가 쓸 FFmpeg 를 적지 못했다 {}: {e}", file.display());
+            None
+        }
+    }
+}
+
+fn write_ffmpeg_file(file: &Path, ffmpeg: Option<&Path>) -> std::io::Result<()> {
+    // 편집기는 UTF-8 로 읽는다.
+    let path = ffmpeg.map_or(Some(""), Path::to_str).ok_or(std::io::ErrorKind::InvalidFilename)?;
+    if std::fs::read_to_string(file).is_ok_and(|now| now == path) {
+        return Ok(());
+    }
+    crate::state::save_bytes_at(file, path.as_bytes())
+}
+
 pub(super) struct BundledEditor {
     /// externalBin 이름(확장자 없이). Gitpervisor 데이터 아래 그 편집기의 설정 폴더 이름이기도 하다.
     pub bin: &'static str,
@@ -26,8 +61,7 @@ pub(super) struct BundledEditor {
     pub debug_exe_env: &'static str,
     /// 설정 · 최근 파일 · 복구 사본을 둘 폴더를 편집기에 알리는 환경변수(업스트림이 읽는 이름 그대로).
     pub data_dir_env: &'static str,
-    /// 사용자의 FFmpeg 실행 파일 경로를 편집기에 알리는 환경변수(그 편집기의 패치가 읽는 이름 그대로). 아직 없으면 받을 때 놓일
-    /// 자리를 넘기고, 켜 둔 편집기가 거기에 생긴 것을 알아챈다(figvisor 0018 · filmvisor 0090 · pdfvisor 0068).
+    /// 띄울 때의 FFmpeg 실행 파일 경로를 편집기에 알리는 환경변수(그 편집기의 패치가 읽는 이름 그대로). [`FFMPEG_FILE`] 을 읽지 못할 때 쓴다.
     pub ffmpeg_env: &'static str,
     /// 파일을 열 때 `--` 앞에 붙이는 인자.
     pub open_file_args: &'static [&'static str],
@@ -70,13 +104,16 @@ impl BundledEditor {
     }
 
     /// `--` 뒤는 어느 편집기나 전부 파일로 읽는다 — `-` 로 시작하는 파일 이름이 플래그로 읽혀 시작을 거절하지 않게 한다.
-    fn command(&self, exe: &Path, data_dir: &Path, ffmpeg: Option<&Path>, file: Option<&Path>) -> Command {
+    fn command(&self, exe: &Path, data_dir: &Path, ffmpeg: Option<&Path>, ffmpeg_file: Option<&Path>, file: Option<&Path>) -> Command {
         let mut cmd = Command::new(exe);
         // 편집기의 데이터를 Gitpervisor 데이터 아래에 둔다 — 따로 설치한 원본 앱의 폴더와 섞이지 않고, dev(.dev identifier)와
         // 설치본도 저절로 갈린다.
         cmd.env(self.data_dir_env, data_dir);
         if let Some(ffmpeg) = ffmpeg {
             cmd.env(self.ffmpeg_env, ffmpeg);
+        }
+        if let Some(ffmpeg_file) = ffmpeg_file {
+            cmd.env(FFMPEG_FILE_ENV, ffmpeg_file);
         }
         // 편집기는 그래픽 시작에 실패하면 자신을 다시 띄우는데, APPIMAGE 가 있으면 그 파일을 띄운다. AppImage 로 도는 Gitpervisor 의
         // 값을 물려받으면 편집기 대신 Gitpervisor 가 한 번 더 뜬다.
@@ -100,15 +137,10 @@ impl BundledEditor {
             .map_err(|e| IpcError::new(ErrorCode::Io, text_bundled_editor::data_dir_create_failed(self.name, &data_dir.display(), &e)))?;
         // FFmpeg 가 없어도 편집기는 뜬다 — 그것이 필요한 파일을 만났을 때 편집기가 스스로 안내한다.
         let state = app.state::<AppState>();
-        let ffmpeg = match find_ffmpeg(app, state.inner()) {
-            Ok(found) => Some(found.ffmpeg),
-            Err(e) => {
-                log::info!("{} 을 FFmpeg 없이 띄운다: {}", self.name, e.message);
-                ffmpeg_to_come(app, state.inner())
-            }
-        };
+        let ffmpeg = ffmpeg_for_editors(app, state.inner());
+        let ffmpeg_file = tell_editors_ffmpeg(app, state.inner());
         // 자식을 떼어 띄울 뿐 Gitpervisor 가 꺼질 때 죽이지 않는다 — 편집기 창의 저장 안 한 작업을 잃는다.
-        spawn_launcher(self.command(&exe, &data_dir, ffmpeg.as_deref(), file), self.name)
+        spawn_launcher(self.command(&exe, &data_dir, ffmpeg.as_deref(), ffmpeg_file.as_deref(), file), self.name)
             .map_err(|e| IpcError::new(ErrorCode::Io, text_bundled_editor::launch_failed(self.name, &exe.display(), &e)))
     }
 
@@ -156,12 +188,12 @@ mod tests {
             (&PDFVISOR, "PDFCRAFT_CONFIG_DIR", &["--", "-odd name"]),
         ];
         for (editor, env, args) in cases {
-            let cmd = editor.command(Path::new("/opt/editor"), Path::new("/data/editor"), None, Some(Path::new("-odd name")));
+            let cmd = editor.command(Path::new("/opt/editor"), Path::new("/data/editor"), None, None, Some(Path::new("-odd name")));
             assert_eq!(cmd.get_program(), OsStr::new("/opt/editor"));
             assert_eq!(cmd.get_envs().collect::<Vec<_>>(), vec![(OsStr::new(env), Some(OsStr::new("/data/editor")))]);
             assert_eq!(cmd.get_args().collect::<Vec<_>>(), args.iter().map(OsStr::new).collect::<Vec<_>>());
 
-            let bare = editor.command(Path::new("editor"), Path::new("cfg"), None, None);
+            let bare = editor.command(Path::new("editor"), Path::new("cfg"), None, None, None);
             assert_eq!((bare.get_args().count(), bare.get_envs().count()), (0, 1), "{}", editor.name);
         }
     }
@@ -169,17 +201,31 @@ mod tests {
     /// 이름은 편집기 쪽 패치가 읽는 것과 같아야 한다 — 어긋나도 오류 없이 "FFmpeg 없음"으로만 보인다.
     #[test]
     fn every_editor_is_told_where_ffmpeg_is() {
-        let ffmpeg = "/opt/ff mpeg/ffmpeg";
+        let (ffmpeg, file) = ("/opt/ff mpeg/ffmpeg", "/data/ffmpeg-path.txt");
+        assert!(include_str!("../../../scripts/native-editor-shared/os-still/src/chosen.rs").contains(&format!("\"{FFMPEG_FILE_ENV}\"")));
         let cases: [(&BundledEditor, &[(&str, &str)]); 3] = [
-            (&FIGVISOR, &[("FIGCRAFT_CONFIG_DIR", "cfg"), ("FIGVISOR_FFMPEG", ffmpeg)]),
-            (&FILMVISOR, &[("FILMCRAFT_DATA_DIR", "cfg"), ("FILMVISOR_FFMPEG", ffmpeg)]),
-            (&PDFVISOR, &[("PDFCRAFT_CONFIG_DIR", "cfg"), ("PDFVISOR_FFMPEG", ffmpeg)]),
+            (&FIGVISOR, &[("FIGCRAFT_CONFIG_DIR", "cfg"), ("FIGVISOR_FFMPEG", ffmpeg), (FFMPEG_FILE_ENV, file)]),
+            (&FILMVISOR, &[("FILMCRAFT_DATA_DIR", "cfg"), ("FILMVISOR_FFMPEG", ffmpeg), (FFMPEG_FILE_ENV, file)]),
+            (&PDFVISOR, &[(FFMPEG_FILE_ENV, file), ("PDFCRAFT_CONFIG_DIR", "cfg"), ("PDFVISOR_FFMPEG", ffmpeg)]),
         ];
         for (editor, envs) in cases {
-            let cmd = editor.command(Path::new("editor"), Path::new("cfg"), Some(Path::new(ffmpeg)), None);
+            let cmd = editor.command(Path::new("editor"), Path::new("cfg"), Some(Path::new(ffmpeg)), Some(Path::new(file)), None);
             let want: Vec<_> = envs.iter().map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v)))).collect();
             assert_eq!(cmd.get_envs().collect::<Vec<_>>(), want, "{}", editor.name);
         }
+    }
+
+    #[test]
+    fn the_ffmpeg_file_follows_what_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FFMPEG_FILE);
+        for path in ["C:/도구/ffmpeg.exe", "/opt/ffmpeg", ""] {
+            write_ffmpeg_file(&file, Some(Path::new(path)).filter(|p| !p.as_os_str().is_empty())).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), path);
+        }
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+        write_ffmpeg_file(&file, None).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written, "같으면 다시 쓰지 않는다"); // i18n-ok: 테스트
     }
 
     /// 앱은 편집기를 끄지 않는다(저장 안 한 작업) — 설치 · 제거가 실행 중인 exe 를 만나면 비켜 두고 진행해야 한다.

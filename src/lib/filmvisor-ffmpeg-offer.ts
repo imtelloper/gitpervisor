@@ -14,7 +14,7 @@ export async function offerFfmpegForFilmvisor(): Promise<void> {
     console.warn("FFmpeg 상태를 읽지 못했다", errorMessage(e));
     return null;
   });
-  if (!tool || tool.found || !tool.managedSupported) return;
+  if (!tool || tool.found || !tool.downloadHelps) return;
   const t = currentMessages().filmvisor;
   useUi.getState().pushToast("info", t.ffmpegOffer, { label: t.ffmpegGet, run: () => void download() }, { durationMs: null });
 }

@@ -1,7 +1,7 @@
 // 동영상 프로브·내보내기·ffmpeg 획득 (DOCS/video-editor-design.md).
 //
 // 구조는 기존 선례의 조합이다 — 새 발명 없음:
-// - 발견 체인:   tools/runner.rs discover (①설정 명시 경로 → ②PATH → ③관리 설치본)
+// - 발견 체인:   tools/runner.rs discover (①설정 명시 경로 → ②앱에서 받은 것 → ③PATH)
 // - 다운로드:    lsp/acquire.rs ensure_native (+ 대용량이라 스트리밍·바이트 진행률만 확장)
 // - 장기 잡:     sync.rs (진행 이벤트 + 종결 이벤트 — 응답 유실 대비)
 // - 취소:        http.rs (프론트 생성 job id + 레지스트리 + RAII 가드 + 멱등 cancel)
@@ -132,7 +132,7 @@ fn managed_target(root: &Path) -> Option<PathBuf> {
     Some(root.join(format!("ffmpeg-{}", spec.version)).join(spec.exe_rel))
 }
 
-/// FFmpeg 를 못 찾았을 때, 받으면 놓일 자리 — 켜 둔 편집기가 받은 즉시 쓰게 미리 알려 준다.
+/// FFmpeg 를 못 찾았을 때, 받으면 놓일 자리 — 켜 둔 편집기가 받은 즉시 쓰게 미리 알려 준다(bundled_editor.rs).
 /// 설정에 경로를 적어 뒀으면 그것만 쓰므로(`find_ffmpeg` ①) 없다.
 pub(crate) fn ffmpeg_to_come(app: &AppHandle, state: &AppState) -> Option<PathBuf> {
     if explicit_ffmpeg(state).is_some() {
@@ -141,11 +141,18 @@ pub(crate) fn ffmpeg_to_come(app: &AppHandle, state: &AppState) -> Option<PathBu
     managed_target(&managed_root(app)?)
 }
 
-fn managed_ffmpeg(app: &AppHandle) -> Option<PathBuf> {
-    let root = managed_root(app)?;
-    let current = managed_target(&root)?;
-    // Linux 는 앞선 판(ARM 의 9.0.1, 그 전의 7.0.2)을 받아 둔 사용자가 있다 — 새 판을 받기 전까지 그것을 계속 쓴다.
-    [current, root.join("ffmpeg-9.0.1/ffmpeg"), root.join("ffmpeg-7.0.2/ffmpeg")].into_iter().find(|p| p.is_file())
+/// 설정에 경로를 적지 않았을 때 찾는 순서. 앱에서 받은 것이 컴퓨터에 깔린 것보다 먼저다 — 깔린 것이 오래됐거나 인코더가 빠져 있으면 편집기가
+/// Gitpervisor 에서 받으라고 안내하는데, 받아도 깔린 것을 쓰면 그 안내가 소용없다. `root` 는 받은 도구의 폴더.
+fn first_ffmpeg(root: Option<&Path>, on_computer: impl FnOnce() -> Option<(PathBuf, &'static str)>) -> Option<(PathBuf, &'static str)> {
+    let managed = |path: PathBuf| path.is_file().then_some((path, "managed"));
+    // Linux 는 앞선 판(ARM 의 9.0.1, 그 전의 7.0.2)을 받아 둔 사용자가 있다 — 새 판도 깔린 것도 없으면 그것을 계속 쓴다.
+    let older = || ["ffmpeg-9.0.1/ffmpeg", "ffmpeg-7.0.2/ffmpeg"].into_iter().find_map(|rel| managed(root?.join(rel)));
+    root.and_then(managed_target).and_then(managed).or_else(on_computer).or_else(older)
+}
+
+/// 앱에서 받으면 쓰는 것이 바뀌는가 — 설정에 적은 경로가 늘 먼저이고, 지금 판을 이미 받았으면 더 받을 것이 없다.
+fn download_helps(app: &AppHandle, state: &AppState) -> bool {
+    explicit_ffmpeg(state).is_none() && managed_root(app).as_deref().and_then(managed_target).is_some_and(|p| !p.is_file())
 }
 
 /// 설정에 적은 FFmpeg 경로. 비어 있으면 없다.
@@ -169,40 +176,22 @@ pub(crate) fn find_ffmpeg(app: &AppHandle, state: &AppState) -> Result<FfmpegBin
             text_video::video_ffmpeg_explicit_path_missing(),
         ));
     }
-    // ② PATH (60초 미스 캐시, 셸 스폰 없음 — tools/runner.rs).
-    if let Some(p) = crate::tools::runner::find_on_path("ffmpeg") {
-        let ffprobe = sibling_probe(&p).or_else(|| crate::tools::runner::find_on_path("ffprobe"));
-        return Ok(FfmpegBin {
-            ffprobe,
-            ffmpeg: p,
-            source: "path",
-        });
-    }
-    // ②′ 관례 설치 경로 — **PATH만 보면 GUI로 띄운 앱은 못 찾는다.**
+    // ② 앱에서 받은 지금 판 → PATH(60초 미스 캐시, 셸 스폰 없음 — tools/runner.rs) → 관례 설치 경로 → 앱에서 받은 옛 판.
+    //
+    // 관례 설치 경로 — **PATH만 보면 GUI로 띄운 앱은 못 찾는다.**
     // Finder/독/시작메뉴로 띄운 프로세스의 PATH는 launchd(macOS: /usr/bin:/bin:/usr/sbin:/sbin)나
     // systemd가 주는 최소 집합이라, 셸 프로필이 넣어 주던 Homebrew 경로가 통째로 빠진다.
     // 그래서 "터미널에선 ffmpeg -version이 되는데 앱은 못 찾는다"가 된다 — 실제로 이 기계가
     // 그 상태였다(/usr/local/bin/ffmpeg 존재, 앱에서는 편집·변환 기능이 통째로 비활성).
     // CLAUDE.md의 "dev는 되는데 설치본만 이상하다 = 런치 환경변수 차이"와 같은 부류다.
-    if let Some(p) = crate::tools::runner::find_in_wellknown_dirs("ffmpeg") {
-        return Ok(FfmpegBin {
-            ffprobe: sibling_probe(&p),
-            ffmpeg: p,
-            source: "wellknown",
-        });
-    }
-    // ③ 관리 설치본 (설정에서 다운로드).
-    if let Some(p) = managed_ffmpeg(app) {
-        return Ok(FfmpegBin {
-            ffprobe: sibling_probe(&p),
-            ffmpeg: p,
-            source: "managed",
-        });
-    }
-    Err(IpcError::new(
-        ErrorCode::ToolNotFound,
-        text_video::video_ffmpeg_not_found(),
-    ))
+    let on_computer = || {
+        let on_path = crate::tools::runner::find_on_path("ffmpeg").map(|p| (p, "path"));
+        on_path.or_else(|| crate::tools::runner::find_in_wellknown_dirs("ffmpeg").map(|p| (p, "wellknown")))
+    };
+    let (ffmpeg, source) = first_ffmpeg(managed_root(app).as_deref(), on_computer)
+        .ok_or_else(|| IpcError::new(ErrorCode::ToolNotFound, text_video::video_ffmpeg_not_found()))?;
+    let ffprobe = sibling_probe(&ffmpeg).or_else(|| (source == "path").then(|| crate::tools::runner::find_on_path("ffprobe"))?);
+    Ok(FfmpegBin { ffmpeg, ffprobe, source })
 }
 
 // ══════════════════════════ 공용 실행 헬퍼 ══════════════════════════
@@ -269,6 +258,8 @@ pub struct VideoToolStatus {
     pub version: Option<String>,
     /// 이 플랫폼에 앱 내 다운로드 스펙이 있는가 (없으면 UI가 패키지 관리자 안내).
     pub managed_supported: bool,
+    /// 앱에서 받으면 쓰는 것이 바뀌는가 — 받기 버튼을 켤지.
+    pub download_helps: bool,
     /// 자막 번인(libass `subtitles` 필터)이 되는 빌드인가 — 없으면 UI가 소프트 자막으로 안내(태스크 72 §3.6-5).
     pub has_subtitles_filter: bool,
 }
@@ -322,6 +313,9 @@ pub async fn video_tool_status(
     state: State<'_, AppState>,
 ) -> Result<VideoToolStatus, IpcError> {
     let managed_supported = ffmpeg_spec().is_some();
+    let download_helps = download_helps(&app, state.inner());
+    // 받은 직후와 설정을 연 때가 여기다 — 그사이 컴퓨터에 깐 것도 켜 둔 편집기가 알게 된다.
+    super::bundled_editor::tell_editors_ffmpeg(&app, state.inner());
     match find_ffmpeg(&app, state.inner()) {
         Ok(bin) => {
             let version = run_capture(&bin.ffmpeg, &["-version"], 5)
@@ -340,16 +334,19 @@ pub async fn video_tool_status(
                 probe_found: bin.ffprobe.is_some(),
                 version,
                 managed_supported,
+                download_helps,
                 has_subtitles_filter,
             })
         }
         Err(_) => Ok(VideoToolStatus {
             found: false,
-            source: None,
+            // 적어 둔 경로에 없는 것이면 받아도 소용없다 — 화면이 그 경로를 고치라고 안내한다.
+            source: explicit_ffmpeg(state.inner()).map(|_| "explicit".to_string()),
             path: None,
             probe_found: false,
             version: None,
             managed_supported,
+            download_helps,
             has_subtitles_filter: false,
         }),
     }
@@ -2880,6 +2877,25 @@ mod tests {
             caption_subs: None,
             loudnorm: false,
         }
+    }
+
+    /// 앱에서 받은 지금 판 → 컴퓨터에 깔린 것 → 앱에서 받은 옛 판.
+    #[test]
+    fn a_downloaded_ffmpeg_goes_before_the_computers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Some(dir.path());
+        let on_computer = || Some((PathBuf::from("/usr/bin/ffmpeg"), "path"));
+        let source = |on_computer: fn() -> Option<(PathBuf, &'static str)>| first_ffmpeg(root, on_computer).map(|(_, source)| source);
+        let put = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        };
+        assert_eq!((source(on_computer), source(|| None)), (Some("path"), None));
+        put(dir.path().join("ffmpeg-7.0.2/ffmpeg"));
+        assert_eq!((source(on_computer), source(|| None)), (Some("path"), Some("managed")));
+        let Some(current) = managed_target(dir.path()) else { return };
+        put(current.clone());
+        assert_eq!(first_ffmpeg(root, on_computer), Some((current, "managed")));
     }
 
     /// 음량 맞추기는 모든 오디오 경로에서 배속 뒤에 붙고(-af·컷 그래프·오디오 추출), copy와는 배타다.

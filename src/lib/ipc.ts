@@ -351,7 +351,7 @@ export interface Settings {
   lspEnabledProjects: string[]; // 옵트인 프로젝트 id 목록 — 기본 빈(전부 OFF)
   lspWorkspaceTsserver: boolean; // 워크스페이스 node_modules/typescript 사용 — 기본 false(공급망)
   // 동영상 편집 (video.rs)
-  videoFfmpegPath: string | null; // null/빈값 = 자동 발견(PATH → 관리 설치본). 지정 시 그것만.
+  videoFfmpegPath: string | null; // null/빈값 = 자동 발견(앱에서 받은 것 → PATH). 지정 시 그것만.
   // 로컬 LLM (태스크 59 §3.6 — llm/*.rs)
   llmProvider: "managed" | "external"; // managed=앱이 llama-server 관리, external=Ollama 등
   llmModel: string; // 카탈로그 id 또는 "custom"
@@ -647,7 +647,7 @@ export interface LspEnsureProgress {
 
 // ---- 동영상 편집 (commands/video.rs — DOCS/video-editor-design.md) ----
 
-/** ffmpeg 발견 상태. source: explicit(설정 경로) | path | managed(앱 내 다운로드). */
+/** ffmpeg 발견 상태. source: explicit(설정 경로) | path | wellknown(관례 설치 경로) | managed(앱 내 다운로드). 적어 둔 경로에 없으면 found 가 false 이고 source 는 explicit. */
 export interface VideoToolStatus {
   found: boolean;
   source: string | null;
@@ -655,6 +655,7 @@ export interface VideoToolStatus {
   probeFound: boolean; // ffprobe 동반 여부 — 없으면 프로브·편집 불가
   version: string | null;
   managedSupported: boolean; // 이 플랫폼에 앱 내 다운로드가 있는가
+  downloadHelps: boolean; // 앱에서 받으면 쓰는 것이 바뀌는가 — 컴퓨터에 깔린 것보다 먼저 쓴다
   /** 자막 번인(libass `subtitles` 필터)이 되는 빌드인가 — false면 소프트 자막으로 안내(태스크 72 §3.6-5). */
   hasSubtitlesFilter: boolean;
 }

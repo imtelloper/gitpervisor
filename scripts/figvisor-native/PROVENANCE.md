@@ -204,7 +204,7 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 ### 0011-pictures-through-ffmpeg.patch — 운영체제가 못 여는 HEIC · AVIF 를 사용자가 받은 FFmpeg 로
 
 근거: Linux 와 이미지 확장이 없는 Windows 에서 HEIC · AVIF 가 열리지 않았고, 잘린 RAW 와 겉이 보통 TIFF 인 RAW 를 알아보지 못했다. FFmpeg 는
-싣지 않는다. Gitpervisor 가 `FIGVISOR_FFMPEG` 로 넘긴 절대 경로의 것만 쓴다. 아직 없으면 받을 때 놓일 자리를 넘긴다(0018).
+싣지 않는다. Gitpervisor 가 알려 준 절대 경로의 것만 쓴다 — 띄울 때는 `FIGVISOR_FFMPEG`, 그 뒤로는 `GITPERVISOR_FFMPEG_FILE` 이 가리키는 파일에 적힌 것이다(0019). 아직 없으면 받을 때 놓일 자리를 알려 준다(0018).
 
 | 원본 파일 | 변경 |
 |---|---|
@@ -321,7 +321,17 @@ heic · avif 가 바이너리라 `--binary` 가 필수이고, `crates/engine/src
 | 원본 파일 | 변경 |
 |---|---|
 | `crates/format/src/system_picture.rs` | 사진을 열 때마다 `FIGVISOR_FFMPEG` 의 자리에 파일이 있는지 본다. FFmpeg 없이 열거나 거절한 결과는 FFmpeg 가 생기면 쓰지 않고 새로 연다 |
-| `crates/format/src/system_picture.rs`, `crates/ui-egui/locales/{en,ko}.toml` | 거절 문구 넷에서 Figvisor 를 다시 시작하라는 말을 뺐다. 쓰던 FFmpeg 를 다른 것으로 바꿔야 하는 JPEG XL 문구에는 남긴다 |
+| `crates/format/src/system_picture.rs`, `crates/ui-egui/locales/{en,ko}.toml` | 거절 문구 넷에서 Figvisor 를 다시 시작하라는 말을 뺐다. 쓰던 FFmpeg 를 다른 것으로 바꿔야 하는 JPEG XL 문구의 것은 0019 가 뺐다 |
+
+### 0019-an-ffmpeg-chosen-while-the-app-runs.patch — 켜 둔 동안 바꾼 FFmpeg 를 바로 쓴다
+
+근거: Gitpervisor 의 설정에서 FFmpeg 를 다른 것으로 바꾸면 Figvisor 를 다시 켜야 했다.
+
+| 원본 파일 | 변경 |
+|---|---|
+| `vendor/os-still/src/chosen.rs`(새 파일) | Gitpervisor 가 `GITPERVISOR_FFMPEG_FILE` 의 파일에 적어 둔 경로를 부를 때마다 읽는다. 그 파일이 없으면 전처럼 `FIGVISOR_FFMPEG` 를 쓴다 |
+| `crates/format/src/system_picture.rs` | 기억해 둔 결과의 열쇠에 FFmpeg 의 경로와 수정 시각을 넣는다 — 다른 FFmpeg 로 열거나 거절한 사진은 새로 연다 |
+| `crates/ui-egui/locales/{en,ko}.toml` | JPEG XL 문구에서 다시 시작하라는 말을 뺐다 |
 
 빌드 환경변수로만 처리하고 패치하지 않은 것: 기본 공유 서버(`FIGCRAFT_DEFAULT_SERVER=` 빈 값 — `crates/engine/src/sharing/live/types.rs`
 가 컴파일 때 읽는다).
